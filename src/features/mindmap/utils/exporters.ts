@@ -6,9 +6,7 @@
  * - Markdown (大纲格式，含子树导出)
  * - JSON (原生格式)
  * - .xmind（content.json 最小合法包，标题树 + 备注 + 任务 marker + 关联线）
- * - PNG 图片（使用 snapdom）
- * - SVG 矢量图（使用 snapdom）
- * - PDF（复用 snapdom PNG 管道 + 隐藏 iframe 系统打印，见 exportToImage format:'pdf'）
+ * - 大图复用布局直接输出 SVG、PNG 或打印，仅给公式、插图等富内容节点生成快照。
  */
 
 import { snapdom } from '@zumer/snapdom';
@@ -16,7 +14,14 @@ import { getNodesBounds, getViewportForBounds, type Node } from '@xyflow/react';
 import i18n from 'i18next';
 import JSZip from 'jszip';
 import { fileManager } from '@/utils/fileManager';
-import type { MindMapDocument, MindMapNode, MindMapSummaryBrace } from '../types';
+import type { CanvasExportLayout, MindMapDocument, MindMapNode, MindMapSummaryBrace } from '../types';
+import { containsLatex } from './renderLatex';
+import { LARGE_GRAPH_PROGRESSIVE_THRESHOLD } from '../constants/layout';
+import { exportLargePng, planLargePng } from './largePngExport';
+import type { NativeMathNode } from './nativeMathSvg';
+import { canEncodeLargePng, encodeLargePng } from './encodeLargePng';
+import { openPngFileSink, type PngFileSink } from './pngFileSink';
+import { exportBranchPng } from './branchPngExport';
 import { sanitizeDocumentSummaries } from './summaryBraces';
 import {
   defaultMindMapStore,
@@ -679,18 +684,22 @@ export async function exportToFreemindFile(
 }
 
 /**
- * 导出零 DOM 纯矢量几何 SVG 文件（.svg）
+ * 导出 SVG。画布中有富内容时只嵌入对应节点的图像，文本和连线仍是矢量。
  */
 export async function exportToPureVectorSvgFile(
   doc: MindMapDocument,
   filename = 'mindmap',
   svgOptions?: PureVectorSvgExportOptions,
+  isCancelled?: () => boolean,
 ): Promise<{ saved: boolean }> {
   const sanitized = sanitizeFilename(filename);
+  const layout = svgOptions?.layout;
+  const images = layout && !svgOptions?.nodeImages ? await captureRichNodes(layout, undefined, 2, isCancelled) : undefined;
+  if (isCancelled?.()) return { saved: false };
   const saveResult = await fileManager.saveTextFile({
     title: i18n.t('mindmap:export.dialogPureSvg'),
     defaultFileName: `${sanitized}.svg`,
-    content: exportToPureVectorSvg(doc, svgOptions),
+    content: exportToPureVectorSvg(doc, { ...svgOptions, ...images }),
     filters: [{ name: i18n.t('mindmap:export.filterSvg'), extensions: ['svg'] }],
   });
   return { saved: !saveResult.canceled };
@@ -723,23 +732,53 @@ export async function downloadAsFile(
 
 export type ImageFormat = 'png' | 'svg' | 'pdf';
 
+export interface PngSettings {
+  scale: 1 | 2 | 3;
+  byBranch: boolean;
+  /** 只在本次设置面板与确认导出之间复用，不跨文档保留。 */
+  prepared?: {
+    layout: CanvasExportLayout;
+    sampleScale: number;
+    images: NonNullable<Awaited<ReturnType<typeof captureRichNodes>>>;
+  };
+  /** 预览未就绪就点保存时，接手正在进行的离屏渲染。 */
+  takePreview?: (layout: CanvasExportLayout, options: ImageExportOptions) =>
+    ReturnType<typeof captureRichNodes> | undefined;
+}
+export type LargePngChoice = 'tiles' | 'overview' | 'svg' | 'branches' | 'cancel';
+export interface LargePngInfo {
+  width: number;
+  height: number;
+  total: number;
+  branches?: number;
+}
+
+export type ExportPhase = 'prepare' | 'capture' | 'branches' | 'tiles' | 'encode';
+
 export interface ImageExportOptions {
   format: ImageFormat;
   filename?: string;
   scale?: number;
+  /** 设置面板指定绝对像素倍率，快捷导出仍沿用原来的设备像素比。 */
+  pngSettings?: PngSettings;
   backgroundColor?: string;
   padding?: number;
   /** 指定导出的容器元素，避免多实例时全局选择器命中错误实例 */
   container?: HTMLElement | null;
   /** 当前 MindMapContentView 的实例 store；未传时兼容旧的默认 store。 */
   store?: MindMapStoreApi;
+  /** 仅交互导出展示分图选项。程序化调用仍默认返回单张 PNG。 */
+  chooseLargePng?: (info: LargePngInfo) => Promise<LargePngChoice>;
+  onPngProgress?: (done: number, total: number, phase?: ExportPhase) => boolean;
+  /** 有此回调时必须脱离实时画布。取消、卸载、切换文档都不再保存。 */
+  isCancelled?: () => boolean;
 }
 
-// 互斥锁：防止并发调用导致 viewport 状态竞态
-let _exportLock = false;
+// 同一份画布只启动一次导出，互不相关的标签可以并行。
+const exportingStores = new WeakSet<MindMapStoreApi>();
 
 /**
- * 零依赖 PDF 导出：把整图 PNG 装进隐藏 iframe 并触发系统打印，
+ * 零依赖 PDF 导出：把整图图片装进隐藏 iframe 并触发系统打印，
  * 用户在打印对话框中选择「另存为 PDF」即可得到 PDF 文件。
  *
  * 注意：macOS WKWebView 对 window.print() 支持有限（可能静默无效）；
@@ -771,7 +810,7 @@ async function printImageBlobAsPdf(blob: Blob, title: string): Promise<void> {
       idoc.write(
         '<!doctype html><html><head><style>'
         + '@page{margin:10mm}html,body{margin:0;padding:0}'
-        + 'img{max-width:100%;height:auto;display:block}'
+        + 'img{max-width:100%;max-height:100vh;object-fit:contain;display:block}'
         + '</style></head><body></body></html>',
       );
       idoc.close();
@@ -799,18 +838,225 @@ async function printImageBlobAsPdf(blob: Blob, title: string): Promise<void> {
 
 // 额外 padding 用于防止 bezier 曲线等 edge 被裁剪
 const EDGE_PADDING = 20;
+export const PNG_LAYOUT_PADDING = 40 + EDGE_PADDING;
 /** 浏览器/WebKit/Skia Canvas 单边最大安全像素上限与总面积上限 */
 export const MAX_CANVAS_DIMENSION = 16_384;
 export const MAX_CANVAS_AREA = 268_000_000;
 
+function imageScale(width: number, height: number, scale: number): number {
+  const limit = Math.min(
+    MAX_CANVAS_DIMENSION / Math.max(width, height),
+    Math.sqrt(MAX_CANVAS_AREA / (width * height)),
+  );
+  if (scale <= limit) return scale;
+  // 与原截图路径保持相同的缩放取整。特别长的图也要能生成完整概览。
+  return limit < 0.1 ? limit : Math.floor(limit * 100) / 100;
+}
+
+/** 设置页和最终文件共用同一限制，1× 表示每个布局像素对应一个输出像素。 */
+export function pngOutputSize(width: number, height: number, requested: number) {
+  const scale = imageScale(width, height, requested);
+  return {
+    scale,
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+/** 只检查当前分支中实际展开的节点。 */
+export function richNodeIds(layout: CanvasExportLayout): string[] {
+  const ids: string[] = [];
+  const stack = [layout.root];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.images?.length || node.refs?.length || node.excerpts?.length || node.anchors?.length ||
+        node.excerptQuote || node.imageAssetId || node.cardNote || node.isFlashcard ||
+        node.structureClass || containsLatex(node.text) ||
+        (node.note && containsLatex(node.note))) ids.push(node.id);
+    if (!node.collapsed) {
+      for (const child of node.children) stack.push(child);
+    }
+  }
+  return ids;
+}
+
+export function canRasterizeVectorLayout(doc: MindMapDocument, layout: CanvasExportLayout): boolean {
+  return layout.nodes.length > LARGE_GRAPH_PROGRESSIVE_THRESHOLD && !doc.associations?.length &&
+    richNodeIds(layout).length === 0;
+}
+
+export async function captureRichNodes(
+  layout: CanvasExportLayout, ids = richNodeIds(layout), scale = 2, isCancelled?: () => boolean,
+  onProgress?: (done: number, total: number) => void,
+) {
+  if (!ids.length) return undefined;
+  const { rasterizeRichNodes } = await import('./rasterizeRichNodes');
+  if (isCancelled?.()) throw new DOMException('Export cancelled', 'AbortError');
+  const measured = new Map<string, number>();
+  const nodeVectors = new Map<string, NativeMathNode>();
+  const nodeImages = await rasterizeRichNodes(
+    layout, ids, scale, (id, height) => measured.set(id, Math.ceil(height)), isCancelled, onProgress,
+    (id, vector) => nodeVectors.set(id, vector),
+  );
+  // 只更新导出的几何。屏幕外富节点此前可能只有单行估高，直接缩放会压扁插图。
+  for (const node of layout.nodes) {
+    if (measured.get(node.id) === node.height) measured.delete(node.id);
+  }
+  return { nodeImages, nodeVectors: nodeVectors.size ? nodeVectors : undefined, nodeHeights: measured.size ? Object.fromEntries(measured) : undefined };
+}
+
+function checkExport(options: ImageExportOptions) {
+  if (options.isCancelled?.()) throw new DOMException('Export cancelled', 'AbortError');
+}
+
+/** 有可写目标时边生成边写。系统不支持流时仍走已有的跨平台保存入口。 */
+async function saveGeneratedImage(
+  options: ImageExportOptions,
+  title: string,
+  filename: string,
+  extension: 'png' | 'zip',
+  generate: Blob | ((sink?: PngFileSink) => Promise<Uint8Array | Blob | void>),
+) {
+  checkExport(options);
+  const target = {
+    title,
+    defaultFileName: `${filename}.${extension}`,
+    filters: [{ name: extension === 'png' ? i18n.t('mindmap:export.filterPng') : 'ZIP', extensions: [extension] }],
+  };
+  const mimeType = extension === 'png' ? 'image/png' : 'application/zip';
+  // 导出库也可能在另一个窗口创建 Blob，不能依赖当前窗口的 instanceof。
+  const sink = await openPngFileSink({ ...target, mimeType, isCancelled: options.isCancelled }, typeof generate !== 'function');
+  try {
+    checkExport(options);
+    const output = typeof generate === 'function' ? await generate(sink) : generate;
+    if (sink && output && 'arrayBuffer' in output) {
+      const chunkSize = 256 * 1024;
+      for (let offset = 0; offset < output.size; offset += chunkSize) {
+        checkExport(options);
+        await sink.write(new Uint8Array(await output.slice(offset, offset + chunkSize).arrayBuffer()));
+      }
+    }
+    checkExport(options);
+    if (sink) return await sink.close();
+    if (!output) throw new Error('Missing image data');
+    const data = 'arrayBuffer' in output ? new Uint8Array(await output.arrayBuffer()) : output;
+    checkExport(options);
+    const result = await fileManager.saveBinaryFile({ ...target, data, mimeType });
+    return { saved: !result.canceled };
+  } catch (error) {
+    await sink?.abort();
+    throw error;
+  }
+}
+
+/** 整图只解码一次。直接绘制到目标像素大小，不创建文档原尺寸的位图。 */
+async function saveVectorPng(
+  svg: Blob, filename: string, options: ImageExportOptions,
+  branches?: { count: number; save: () => Promise<{ saved: boolean }> },
+) {
+  const url = URL.createObjectURL(svg);
+  const canvas = document.createElement('canvas');
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    checkExport(options);
+    const { naturalWidth: width, naturalHeight: height } = image;
+    if (!width || !height) throw new Error('Empty SVG');
+    const scale = imageScale(width, height, options.pngSettings?.scale ?? options.scale ?? 2);
+    // snapdom 也会乘设备像素比。高分屏保留同等精度，同时限制实际分配的像素。
+    const pixelScale = options.pngSettings ? scale : Math.min(
+      scale * Math.max(1, window.devicePixelRatio || 1),
+      32767 / Math.max(width, height),
+      Math.sqrt(MAX_CANVAS_AREA / (width * height)),
+    );
+    const pixelWidth = Math.max(1, Math.round(width * pixelScale));
+    const pixelHeight = Math.max(1, Math.round(height * pixelScale));
+    const plan = options.chooseLargePng && planLargePng(width, height, pixelScale);
+    if (plan && options.chooseLargePng) {
+      const choice = await options.chooseLargePng({
+        width: pixelWidth, height: pixelHeight, total: plan.total, branches: branches?.count,
+      });
+      if (choice === 'cancel') return { saved: false };
+      if (choice === 'branches') return branches ? await branches.save() : { saved: false };
+      if (choice === 'svg') {
+        const content = await svg.text();
+        checkExport(options);
+        const result = await fileManager.saveTextFile({
+          title: i18n.t('mindmap:export.dialogSvg'),
+          defaultFileName: `${filename}.svg`,
+          content,
+          filters: [{ name: i18n.t('mindmap:export.filterSvg'), extensions: ['svg'] }],
+        });
+        return { saved: !result.canceled };
+      }
+      if (choice === 'tiles') {
+        return await saveGeneratedImage(options, i18n.t('mindmap:export.splitPng'), filename, 'zip',
+          sink => exportLargePng(image, svg, plan, (done, total) =>
+            !options.isCancelled?.() && options.onPngProgress?.(done, total, 'tiles') !== false, sink));
+      }
+    }
+    checkExport(options);
+    if (canEncodeLargePng(pixelWidth, pixelHeight)) {
+      let useCanvas = false;
+      try {
+        const result = await saveGeneratedImage(options, i18n.t('mindmap:export.dialogPng'), filename, 'png',
+          async sink => {
+            try {
+              return await encodeLargePng(image, pixelWidth, pixelHeight, {
+                sink, isCancelled: options.isCancelled,
+                onProgress: (done, total) => options.onPngProgress?.(done, total, 'encode'),
+              });
+            } catch (error) {
+              // 只允许未打开写入目标的编码失败回退。写入错误或用户取消不可重新发起保存。
+              useCanvas = !sink && !(error instanceof DOMException && error.name === 'AbortError');
+              throw error;
+            }
+          });
+        return { ...result, overview: scale < 0.1 };
+      } catch (error) {
+        if (!useCanvas || options.isCancelled?.()) throw error;
+        console.warn('[MindMap] PNG worker unavailable, using canvas', error);
+      }
+    }
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Canvas unavailable');
+    // 超长图即使受单边上限缩到 1×，分配 RGBA 存储和整图栅格化也可能挤满一帧。
+    if (canvas.width * canvas.height * 4 > 64 * 1024 * 1024) {
+      context.clearRect(0, 0, 1, 1);
+      await afterExportPaint();
+    }
+    checkExport(options);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('Failed to encode PNG');
+    checkExport(options);
+    const result = await saveGeneratedImage(options, i18n.t('mindmap:export.dialogPng'), filename, 'png', blob);
+    return { ...result, overview: scale < 0.1 };
+  } finally {
+    canvas.width = canvas.height = 0;
+    URL.revokeObjectURL(url);
+  }
+}
+
+function afterExportPaint(): Promise<void> {
+  return new Promise(resolve => {
+    const frame = requestAnimationFrame(() => {
+      clearTimeout(fallback);
+      setTimeout(resolve, 0);
+    });
+    const fallback = setTimeout(() => {
+      cancelAnimationFrame(frame);
+      resolve();
+    }, 200);
+  });
+}
+
 // 等待所有节点完成 measured（DOM 渲染 + 尺寸测量），最长等待 maxMs
 async function waitForNodesMeasured(rfInstance: { getNodes: () => unknown[] }, maxMs = 2000): Promise<void> {
-  // 先让出控制权，确保 React 有机会处理 setIsExporting(true) 引起的重渲染
-  // （Zustand 同步更新 store，但 React re-render 是异步调度的）
-  await new Promise<void>(resolve => {
-    setTimeout(resolve, 200); // 兜底：如果 rAF 因窗口不可见等原因不触发
-    requestAnimationFrame(() => setTimeout(resolve, 0));
-  });
+  await afterExportPaint();
 
   const start = Date.now();
   while (Date.now() - start < maxMs) {
@@ -826,18 +1072,14 @@ async function waitForNodesMeasured(rfInstance: { getNodes: () => unknown[] }, m
 /**
  * 将 ReactFlow 画布导出为图片
  *
- * 使用 @zumer/snapdom 替代 html-to-image，性能提升 15-93 倍。
- * 截图前临时设置 viewport transform 使其精确 fit 到内容边界。
+ * 大图或含富内容的导图复用画布布局，只截取富节点，避免切换当前画布的交互状态。
  */
 export async function exportToImage(
   options: ImageExportOptions = { format: 'png' }
-): Promise<{ saved: boolean }> {
-  // [问题1修复] 互斥锁防止并发调用导致 viewport 状态竞态
-  if (_exportLock) {
-    throw new Error('Export already in progress');
-  }
-  _exportLock = true;
+): Promise<{ saved: boolean; overview?: boolean }> {
   const storeApi = options.store ?? defaultMindMapStore;
+  if (exportingStores.has(storeApi)) throw new Error('Export already in progress');
+  exportingStores.add(storeApi);
   // ★ 2026-07 加固：导出中断（尺寸超限/容器缺失等）时完整恢复交互状态。
   // 旧实现的各中断路径只重置 isExporting/progress，选中/焦点/背诵模式会永久丢失。
   let restoreInteractionState: (() => void) | null = null;
@@ -859,21 +1101,30 @@ export async function exportToImage(
   // 从 store 获取 ReactFlow 实例
   const rfGetter = currentState._reactFlowGetter;
   const rfInstance = rfGetter?.();
-  const initialNodes = rfInstance?.getNodes() ?? [];
+  const layout = rfInstance?.getExportLayout?.() ?? undefined;
+  const initialNodes = layout?.nodes ?? rfInstance?.getNodes() ?? [];
   const precheckScopeRoot =
     container || (typeof document !== 'undefined' ? document.querySelector('.mindmap-container') : null);
   const precheckReactFlowContainer = precheckScopeRoot?.querySelector('.react-flow') as HTMLElement | null;
 
-  // 万级大图或无挂载 DOM 容器的 SVG 导出自动切换纯矢量几何快路径（绕过虚拟化全量挂载与 snapdom 克隆）
+  // 在第一次异步操作之前取出同一版不可变文档和布局。后续编辑与大纲切换可以卸载整个画布。
+  checkExport(options);
+  const capture = (source: CanvasExportLayout, sampleScale = 2) =>
+    captureRichNodes(source, undefined, sampleScale, options.isCancelled,
+      (done, total) => options.onPngProgress?.(done, total, 'capture'));
   if (format === 'svg' && currentState.document?.root) {
-    const totalNodeCount = countDocumentNodes(currentState.document.root);
     if (
-      totalNodeCount > PURE_VECTOR_SVG_NODE_THRESHOLD ||
       initialNodes.length === 0 ||
-      !precheckReactFlowContainer
+      !precheckReactFlowContainer ||
+      layout ||
+      countDocumentNodes(currentState.document.root) > PURE_VECTOR_SVG_NODE_THRESHOLD
     ) {
       const sanitizedFilename = sanitizeFilename(filename);
+      const images = layout && precheckReactFlowContainer ? await capture(layout) : undefined;
+      checkExport(options);
       const svgContent = exportToPureVectorSvg(currentState.document, {
+        layout,
+        ...images,
         layoutId: currentState.layoutId,
         direction: currentState.layoutDirection,
         styleId: currentState.styleId,
@@ -894,6 +1145,38 @@ export async function exportToImage(
     throw new Error('No nodes to export');
   }
 
+  if (format !== 'svg' && layout && precheckReactFlowContainer) {
+    const prepared = options.pngSettings?.prepared;
+    const sampleScale = Math.max(2, options.pngSettings?.scale ?? 2);
+    const images = prepared?.layout === layout && prepared.sampleScale === sampleScale
+      ? prepared.images
+      : await (options.pngSettings?.takePreview?.(layout, options) ?? capture(layout, sampleScale));
+    checkExport(options);
+    const render = {
+      layout, ...images, forRasterization: format === 'png',
+      backgroundColor, layoutId: currentState.layoutId, padding: padding + EDGE_PADDING,
+    };
+    const sanitized = sanitizeFilename(filename);
+    const branchCount = layout.root.collapsed ? 0 : layout.root.children.length;
+    const saveBranches = (wholeSvg?: Blob) => saveGeneratedImage(
+      options, i18n.t('mindmap:export.pngBranchZip'), sanitized, 'zip',
+      sink => exportBranchPng(currentState.document, {
+        ...render, wholeSvg, scale: options.pngSettings?.scale ?? 2,
+      }, (done, total) => !options.isCancelled?.() && options.onPngProgress?.(done, total, 'branches') !== false, sink),
+    );
+    if (format === 'png' && options.pngSettings?.byBranch) return await saveBranches();
+    const svg = new Blob([exportToPureVectorSvg(currentState.document, render)], { type: 'image/svg+xml;charset=utf-8' });
+    if (format === 'pdf') {
+      await printImageBlobAsPdf(svg, sanitized);
+      return { saved: true };
+    }
+    return await saveVectorPng(svg, sanitized, options, branchCount > 1
+      ? { count: branchCount, save: () => saveBranches(svg) } : undefined);
+  }
+
+  // 没有布局的旧调用方才可使用实时 DOM。后台导出绝不能重置后来发生的选中和编辑。
+  if (options.pngSettings || options.isCancelled) throw new Error('Layout not ready for image export');
+
   // 导出前先禁用虚拟化，确保所有节点都被渲染
   // 清除选中和焦点状态，确保导出的是纯净的导图，没有高亮框和操作按钮
   const store = storeApi.getState();
@@ -903,7 +1186,6 @@ export async function exportToImage(
   const originalEditingNoteNodeId = store.editingNoteNodeId;
   const originalReciteMode = store.reciteMode;
 
-  // 幂等：inner finally 与 outer catch 可能各执行一次，重复恢复无副作用
   restoreInteractionState = () => {
     const current = storeApi.getState();
     current.setIsExporting(false);
@@ -940,7 +1222,6 @@ export async function exportToImage(
   // 重新获取节点数据，确保拿到虚拟化禁用后最新的 measured 尺寸
   const freshNodes = (rfInstance?.getNodes() ?? []) as Node[];
   if (freshNodes.length === 0) {
-    // 状态恢复与解锁统一由外层 catch 兜底
     throw new Error('No nodes to export after rendering');
   }
 
@@ -967,25 +1248,9 @@ export async function exportToImage(
 
   // [安全修复] 同时校验 Canvas 总像素上限 (~268MP) 与单边最大像素上限 (16384px)
   // 宽扁树或超深单链导图极易先触碰单边纹理上限而未超面积上限，必须双重钳制缩放比例
-  let safeScale = effectiveScale;
-  const maxDimension = Math.max(contentWidth, contentHeight);
-  const areaLimitScale =
-    contentWidth > 0 && contentHeight > 0
-      ? Math.sqrt(MAX_CANVAS_AREA / (contentWidth * contentHeight))
-      : effectiveScale;
-  const dimensionLimitScale =
-    maxDimension > 0 ? MAX_CANVAS_DIMENSION / maxDimension : effectiveScale;
-  const maxAllowedScale = Math.min(areaLimitScale, dimensionLimitScale);
-
-  if (effectiveScale > maxAllowedScale) {
-    // 向下取整保留 2 位小数，防止浮点精度微溢触发 Canvas 0x0 静默失败
-    safeScale = Math.floor(maxAllowedScale * 100) / 100;
-    console.warn(`Export size exceeds limit, downsizing scale from ${effectiveScale} to ${safeScale}`);
-
-    // 如果缩放后甚至小于 0.1，说明图太大无法导出清晰图，抛出错误让用户拆分
-    if (safeScale < 0.1) {
-      throw new Error('Mind map is too large to export as image. Please try splitting it.');
-    }
+  const safeScale = imageScale(contentWidth, contentHeight, effectiveScale);
+  if (safeScale < 0.1) {
+    throw new Error('Mind map is too large to export as image. Please try splitting it.');
   }
 
   // [问题2修复] container 已指定时，不回退到全局搜索
@@ -1048,7 +1313,12 @@ export async function exportToImage(
           '.react-flow__background',
           '.react-flow__controls',
           '.react-flow__minimap',
+          '.react-flow__handle',
           '.react-flow__attribution',
+          '.mm-canvas-mode-switch',
+          '.mm-canvas-touch-actions',
+          '.mm-node-actions',
+          '.mm-collapse-btn:not(.is-collapsed)',
         ],
       });
 
@@ -1086,15 +1356,7 @@ export async function exportToImage(
         storeApi.getState().setExportProgress(90);
         await new Promise(resolve => setTimeout(resolve, 50));
 
-        const arrayBuffer = await blob.arrayBuffer();
-        const imageData = new Uint8Array(arrayBuffer);
-        const saveResult = await fileManager.saveBinaryFile({
-          title: i18n.t('mindmap:export.dialogPng'),
-          defaultFileName: `${sanitizedFilename}.png`,
-          data: imageData,
-          filters: [{ name: i18n.t('mindmap:export.filterPng'), extensions: ['png'] }],
-        });
-        if (saveResult.canceled) return { saved: false };
+        return await saveGeneratedImage(options, i18n.t('mindmap:export.dialogPng'), sanitizedFilename, 'png', blob);
       }
       return { saved: true };
     } catch (error) {
@@ -1135,23 +1397,20 @@ export async function exportToImage(
     viewportEl.style.transform = originalTransform;
     reactFlowContainer.style.cssText = originalCssText;
     reactFlowContainer.className = originalClasses.join(' ');
-
-    // 恢复虚拟化、选中/焦点/编辑/背诵状态（此处必已赋值，可选调用仅为类型收窄）
-    restoreInteractionState?.();
-    _exportLock = false;
   }
 
-  } catch (unexpectedError) {
-    // 防御性兜底：捕获 setup 阶段（如 getNodesBounds / waitForNodesMeasured 等）的意外异常
-    // 内层 finally 可能已执行清理，此处调用为幂等安全
-    if (restoreInteractionState) {
-      restoreInteractionState();
-    } else {
-      storeApi.getState().setIsExporting(false);
-      storeApi.getState().setExportProgress(0);
+  } catch (error) {
+    if ((error instanceof DOMException && error.name === 'AbortError') || options.isCancelled?.()) {
+      return { saved: false };
     }
-    _exportLock = false;
-    throw unexpectedError;
+    throw error;
+  } finally {
+    // 矢量直出、取消保存和准备阶段失败也必须释放锁，只有 DOM 路径改过交互状态。
+    try {
+      restoreInteractionState?.();
+    } finally {
+      exportingStores.delete(storeApi);
+    }
   }
 }
 

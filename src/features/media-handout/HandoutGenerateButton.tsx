@@ -51,6 +51,7 @@ export const HandoutGenerateButton: React.FC<HandoutGenerateButtonProps> = ({
           size="sm"
           iconOnly
           onClick={cancel}
+          disabled={progress?.phase === 'saving' || progress?.phase === 'done'}
           aria-label={t('learningHub:mediaHandout.cancel')}
           title={t('learningHub:mediaHandout.cancel')}
           className="h-7 w-7 shrink-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"

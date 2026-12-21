@@ -15,7 +15,7 @@ import { AuthClient } from './bilibili-auth.ts';
 import { accountStatus, loadSession, loginQrPoll, logout, startLoginQr } from './bilibili-account.ts';
 import { currentAuthEpoch } from './bilibili-auth-generation.ts';
 import type { BiliRequest, BiliResponse } from './bilibili-attempt.ts';
-import { buildTranscriptView, importSubtitle, isLinkItem, loadMediaFile, readLinkDescriptor } from './media-commands.ts';
+import { buildTranscriptView, isLinkItem, loadMediaFile, readLinkDescriptor, replaceSubtitle } from './media-commands.ts';
 import type { PortableMediaDeps } from './register-media-portable.ts';
 import { MediaError } from './errors.ts';
 import { attachmentToDstuNode, createdEvent } from '../../vfs/api.ts';
@@ -169,7 +169,9 @@ export function registerMobileBilibili(ctx: Context, deps: Pick<PortableMediaDep
       }
       const [, bytes] = await client.subtitleBytes(result, lan ?? null);
       await client.attempt?.verifyIdentity();
-      importSubtitle(conn, repos.mediaTranscripts, repos.files, info, 'bilibili.json', bytes);
+      const tasks = (ctx.get('vfsIndex') as VfsIndexService | undefined)?.pdf;
+      if (tasks?.isRunning(info.fileId)) throw new MediaError('InvalidInput', '请先停止当前转写任务再导入字幕');
+      replaceSubtitle(conn, repos, info, 'bilibili.json', bytes);
       index(info.resourceId);
       return buildTranscriptView(conn, repos.mediaTranscripts, info, false, true);
     }));

@@ -126,11 +126,20 @@ function normalizeEventKey(key: string): string {
   }
 }
 
+/** 文本编辑与导航键即使被用户改绑也应先交给输入控件。 */
+export function isTextEditingShortcut(event: KeyboardEvent, element: Element | null): boolean {
+  if (!element?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) return false;
+  if (!event.metaKey && !event.ctrlKey) return !/^F\d{1,2}$/.test(event.key);
+  return !event.altKey && /^(a|c|v|x|y|z|backspace|delete|home|end|arrow(left|right|up|down))$/i.test(event.key);
+}
+
 /** A modal owns its keyboard events. The palette may still toggle itself. */
 export function isPaletteShortcutBlocked(event: KeyboardEvent): boolean {
-  if (event.isComposing || event.keyCode === 229) return true;
+  if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return true;
   const target = event.composedPath?.()[0] ?? event.target;
   const element = target instanceof Element ? target : document.activeElement;
+  if (isTextEditingShortcut(event, element)) return true;
+  if (element?.closest('.milkdown, .ProseMirror, .crepe-editor-wrapper, [data-rich-editor], .cm-editor, .monaco-editor, [inert]')) return true;
   const dialog = element?.closest('[aria-modal="true"], dialog[open]');
   return Boolean(dialog && !dialog.hasAttribute('data-command-palette'));
 }

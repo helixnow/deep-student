@@ -11,7 +11,9 @@ import {
   resolveSettingsStdioFraming,
 } from './constants';
 import { Info as InfoIcon } from '@phosphor-icons/react';
-import { saveSetting } from '@/utils/settingsApi';
+import { getSetting } from '@/utils/settingsApi';
+import { BUILTIN_SERVER_ID } from '@/mcp/searchEngineAvailability';
+import { normalizeMcpToolList } from './mcpUtils';
 import { useUnifiedErrorHandler } from '@/components/UnifiedErrorHandler';
 import type { UseMcpEditorSectionDeps, McpToolConfig } from './hookDepsTypes';
 import { invoke } from './mcp-editor/runtime';
@@ -21,12 +23,23 @@ import { renderMcpToolEditorModal } from './mcp-editor/McpToolEditorModal';
 import { renderMcpToolEditorEmbedded as renderMcpToolEditorEmbeddedPanel } from './mcp-editor/McpToolEditorEmbedded';
 import { renderMcpPolicyEditorEmbedded as renderMcpPolicyEditorEmbeddedPanel } from './mcp-editor/McpPolicyEditorEmbedded';
 import { useMcpWorkbenchDraft } from './mcp-editor/McpWorkbenchDraft';
+import type { McpToolSaveScope } from './mcp-editor/useMcpToolSubmit';
+import { browserToolList, saveMcpToolChange, settingsToolList } from './mcp-editor/mcpToolStorage';
 import { createMcpServerOps } from './mcp-editor/mcpServerOps';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 
 export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
-  const { config, setConfig, isSmallScreen, activeTab, setActiveTab, setScreenPosition, setRightPanelType, t, extra, setExtra, handleSave, normalizedMcpServers, setMcpStatusInfo, mcpStatusInfo } = deps;
+  const { config, setConfig, isSmallScreen, activeTab, setActiveTab, setScreenPosition, setRightPanelType, t, extra, setExtra, handleSave, setMcpStatusInfo, mcpStatusInfo } = deps;
+  const { tools, normalizedMcpServers } = useMemo(() => {
+    const localTools = browserToolList();
+    return {
+      tools: localTools ?? config.mcpTools ?? [],
+      normalizedMcpServers: localTools
+        ? [...deps.normalizedMcpServers.filter(server => server.id === BUILTIN_SERVER_ID), ...localTools]
+        : deps.normalizedMcpServers,
+    };
+  }, [config.mcpTools, deps.normalizedMcpServers]);
 
   const closeRightPanel = useCallback(() => {
     setRightPanelType('none');
@@ -42,6 +55,8 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
 
   // MCP 工具编辑模态
   const [mcpToolModal, setMcpToolModal] = useState<McpToolModalState>({ open: false, index: null, mode: 'json', jsonInput: '', draft: { id: '', name: '', transportType: 'stdio', command: 'npx', args: [], env: {}, cwd: '', framing: 'jsonl' }, error: null });
+  const toolSession = useRef(0);
+  const toolSaveScope = useRef<McpToolSaveScope>({});
   // MCP 全局策略模态（白/黑名单等）
   const [mcpPolicyModal, setMcpPolicyModal] = useState<McpPolicyModalState>({
     open: false,
@@ -122,7 +137,7 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
         <span>{label}</span>
         <Popover>
           <PopoverTrigger asChild>
-            <DsButton type="button" variant="ghost" iconOnly size="sm" className="h-6 w-6 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11 text-muted-foreground">
+            <DsButton type="button" variant="ghost" iconOnly size="sm" aria-label={label} className="text-muted-foreground">
               <InfoIcon size={16} />
             </DsButton>
           </PopoverTrigger>
@@ -197,20 +212,24 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
   // 经 chat_v2://settings_changed → systemSettingsChanged 同步刷新设置页服务器列表，
   // 不必重开设置页。value 缺失（如 mcpReloaded 广播）时回读一次 setting。
   useEffect(() => {
-    return addTypedEventListener<{ settingKey?: string; value?: unknown }>(
+    // A delayed read must not undo a newer event or a local editor save.
+    let revision = 0;
+    const unsubscribe = addTypedEventListener<{ settingKey?: string; value?: unknown }>(
       'systemSettingsChanged',
       (detail) => {
         if (detail?.settingKey !== 'mcp.tools.list') return;
+        const request = ++revision;
         void (async () => {
           try {
             const raw = typeof detail.value === 'string'
               ? detail.value
-              : (invoke ? await invoke<string | null>('get_setting', { key: 'mcp.tools.list' }) : null);
-            const parsed = (() => {
-              try { return raw ? JSON.parse(raw) : []; } catch { return null; }
-            })();
+              : invoke ? await invoke<string | null>('get_setting', { key: 'mcp.tools.list' })
+                : await getSetting('mcp.tools.list');
+            if (request !== revision) return;
+            const parsed: unknown = raw ? JSON.parse(raw) : [];
             if (Array.isArray(parsed)) {
-              setConfig(prev => ({ ...prev, mcpTools: parsed }));
+              const mcpTools = settingsToolList(normalizeMcpToolList(parsed));
+              setConfig(prev => ({ ...prev, mcpTools }));
             }
           } catch (e) {
             console.warn('[Settings] 同步外部 MCP 配置变更失败:', e);
@@ -218,8 +237,11 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
         })();
       },
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [setConfig]);
+    return () => {
+      revision++;
+      unsubscribe();
+    };
+  }, [setConfig, config.mcpTools]);
 
   // ★ 2026-01-15: 导师模式已迁移到 Skills 系统，相关状态和处理函数已删除
   // ★ 2026-01-19: Irec 模块已废弃，相关预设加载/保存逻辑已删除
@@ -250,7 +272,9 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
   // 保存出口在统一顶栏 Check）；桌面维持 McpToolsSection 的行内新建表单不变
   const handleCreateMcpTool = () => {
     const mobilePlatform = isMobilePlatform();
+    setShowMcpApiKey(false);
     setMcpToolModal({
+      sessionId: ++toolSession.current,
       open: true,
       index: null,
       mode: 'form',
@@ -269,10 +293,10 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
   const handleAddMcpTool = async (newServer: Partial<McpToolConfig>): Promise<boolean> => {
     try {
       const toolToSave: McpToolConfig = {
+        ...newServer,
         id: newServer.id || `mcp_${Date.now()}`,
         name: newServer.name || t('common:new_mcp_server'),
         transportType: newServer.transportType || 'sse',
-        ...newServer,
         // 后端 stdio 门禁要求 enabled == true；新增条目默认启用
         enabled: newServer.enabled ?? true,
       };
@@ -280,22 +304,13 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
       // 处理传输类型特定的字段
       if (toolToSave.transportType === 'sse' || toolToSave.transportType === 'streamable_http') {
         toolToSave.fetch = {
+          ...toolToSave.fetch,
           type: toolToSave.transportType,
-          url: toolToSave.url || '',
+          url: toolToSave.url || toolToSave.endpoint || toolToSave.fetch?.url || '',
         };
       }
 
-      // 先构建新列表用于持久化，再更新 React 状态（避免竞态）
-      const currentList = [...(config.mcpTools || [])];
-      currentList.push(toolToSave);
-      const newList = currentList;
-
-      // 先持久化
-      if (invoke) {
-        await saveSetting('mcp.tools.list', JSON.stringify(newList));
-      }
-      // 再更新状态
-      setConfig(prev => ({ ...prev, mcpTools: newList }));
+      await saveMcpToolChange(deps, { updated: toolToSave });
       try {
         await refreshSnapshots({ reload: true });
       } catch (e) {
@@ -305,7 +320,9 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
       showGlobalNotification('success', t('common:mcp_tool_saved'));
 
       // 添加后自动运行一次连通性测试以获取工具列表
-      handleTestServer(toolToSave).catch(() => { /* 静默处理测试失败 */ });
+      if (toolToSave.enabled !== false) {
+        handleTestServer(toolToSave).catch(() => { /* 静默处理测试失败 */ });
+      }
 
       return true;
     } catch (error) {
@@ -316,7 +333,9 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
   };
 
   const handleEditMcpTool = (tool: McpToolConfig, idx: number) => {
-    const jsonInput = buildToolJson(tool) || '{}';
+    const configIndex = tools.findIndex(entry => entry.id === tool.id);
+    const original = tools[configIndex];
+    const jsonInput = buildToolJson(original ?? tool) || '{}';
     const transportType = tool.transportType || 'stdio';
     const rawCommand = (tool.command as string) || 'npx';
     const deriveArgs = (): string[] | undefined => {
@@ -350,10 +369,12 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
       // 空 args 保持为空：仅 UI placeholder 提示，不隐式注入默认 filesystem args
     }
 
-    const configIndex = (config.mcpTools || []).findIndex((entry: McpToolConfig) => entry.id === tool.id);
     const resolvedIndex = configIndex >= 0 ? configIndex : idx;
 
+    setShowMcpApiKey(false);
     setMcpToolModal({
+      sessionId: ++toolSession.current,
+      original: original ?? tool,
       open: true,
       index: resolvedIndex,
       mode: 'json',
@@ -390,12 +411,10 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
   };
 
   const handleDeleteMcpTool = async (serverId: string): Promise<boolean> => {
-    const next = (config.mcpTools || []).filter((tool: McpToolConfig) => tool.id !== serverId);
     try {
-      if (invoke) {
-        await saveSetting('mcp.tools.list', JSON.stringify(next));
-      }
-      setConfig(prev => ({ ...prev, mcpTools: next }));
+      const original = tools.find(tool => tool.id === serverId);
+      if (!original) throw new Error(t('settings:mcp_descriptions.server_not_found'));
+      await saveMcpToolChange(deps, { original });
       try {
         await refreshSnapshots();
       } catch (e) {
@@ -414,17 +433,13 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
   // 内联编辑保存 MCP 服务器
   const handleSaveMcpServer = async (updatedData: Partial<McpToolConfig>, serverId: string): Promise<boolean> => {
     try {
-      const currentList = [...(config.mcpTools || [])];
-      const idx = currentList.findIndex((tool: McpToolConfig) => tool.id === serverId);
-      
-      if (idx === -1) {
+      const existing = tools.find(tool => tool.id === serverId);
+      if (!existing) {
         showGlobalNotification('error', t('settings:mcp_descriptions.server_not_found'));
         return false;
       }
       
-      const existing = currentList[idx];
-
-      // 合并更新数据，但清理非标准字段（如 mcpServers 残留）
+      // 行内表单不编辑 JSON 扩展。启停和改名时保留已有的扩展字段。
       const { mcpServers: _discardMcpServers, ...cleanUpdatedData } = updatedData;
       const enabledChanged =
         typeof cleanUpdatedData.enabled === 'boolean' &&
@@ -441,19 +456,13 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
       // 处理传输类型特定的字段
       if (updatedData.transportType === 'sse' || updatedData.transportType === 'streamable_http') {
         updated.fetch = {
+          ...existing.fetch,
           type: updatedData.transportType,
-          url: updatedData.url || '',
+          url: updatedData.url ?? existing.fetch?.url ?? existing.endpoint ?? existing.url ?? '',
         };
       }
 
-      // 清理存储中的 mcpServers 残留
-      delete updated.mcpServers;
-
-      currentList[idx] = updated;
-      if (invoke) {
-        await saveSetting('mcp.tools.list', JSON.stringify(currentList));
-      }
-      setConfig(prev => ({ ...prev, mcpTools: currentList }));
+      await saveMcpToolChange(deps, { original: existing, updated });
       if (enabledChanged) {
         // 启停切换需要重建前端连接（停用 → 断开；启用 → 建连），
         // 交给 main.tsx 的 systemSettingsChanged → bootstrapMcpFromSettings 统一处理
@@ -512,13 +521,13 @@ export function useMcpEditorSection(deps: UseMcpEditorSectionDeps) {
     }
   };
   const renderMcpToolEditor = () => renderMcpToolEditorModal({
-    config, setConfig, isSmallScreen, t, mcpToolModal, setMcpToolModal, showMcpApiKey, setShowMcpApiKey,
+    config, setConfig, tools, isSmallScreen, t, toolSaveScope, closeRightPanel, mcpToolModal, setMcpToolModal, showMcpApiKey, setShowMcpApiKey,
     describeToolCount, handleMcpTestResult, handleMcpTestError, renderInfoPopover, refreshSnapshots,
   });
 
   // ===== 移动端嵌入式 MCP 工具编辑器 =====
   const renderMcpToolEditorEmbedded = () => renderMcpToolEditorEmbeddedPanel({
-    config, setConfig, isSmallScreen, t, closeRightPanel, mcpToolSubmitRef, mcpToolModal, setMcpToolModal,
+    config, setConfig, tools, isSmallScreen, t, toolSaveScope, closeRightPanel, mcpToolSubmitRef, mcpToolModal, setMcpToolModal,
     showMcpApiKey, setShowMcpApiKey, refreshSnapshots,
   });
 

@@ -102,8 +102,9 @@ export class SessionManagerImpl implements ISessionManager {
     const existingStore = this.sessions.get(sessionId);
     if (existingStore) {
       const destruction = this.destroyingSessions.get(sessionId);
-      if (destruction?.store === existingStore) {
+      if (destruction?.store === existingStore && !destruction.cancelled) {
         destruction.cancelled = true;
+        existingStore.getState().setSessionClosing?.(false);
         console.log(`[SessionManager] Cancelled destroy for re-accessed session: ${sessionId}`);
       }
       // [FIX-LRU-EVICTION] Cancel pending eviction if user navigates back
@@ -250,6 +251,7 @@ export class SessionManagerImpl implements ISessionManager {
       (error) => {
         if (this.destroyingSessions.get(sessionId) === operation) {
           this.destroyingSessions.delete(sessionId);
+          store.getState().setSessionClosing?.(false);
         }
         rejectOperation(error);
       }
@@ -264,6 +266,11 @@ export class SessionManagerImpl implements ISessionManager {
   ): Promise<void> {
     const { store } = operation;
 
+    // abortStream can synchronously return to idle and start the next item.
+    // Park uncommitted work before that transition, even if re-access later
+    // cancels the final save. Keep the store usable until removal is certain.
+    store.getState().setSessionClosing?.(true);
+    if (operation.cancelled) return;
     const state = store.getState();
 
     // 如果正在流式，先中断
@@ -515,6 +522,7 @@ export class SessionManagerImpl implements ISessionManager {
         isMatureAdapterCache &&
         !hasActiveAdapterLease &&
         !isRuntimeBusy &&
+        !this.destroyingSessions.has(sessionId) &&
         !this.pendingEvictions.has(sessionId)
       ) {
         console.log(`[SessionManager] Evicting LRU session: ${sessionId}`);
@@ -696,7 +704,14 @@ export class SessionManagerImpl implements ISessionManager {
 
   private isRuntimeBusyForEviction(state: ChatStore): boolean {
     return (
-      state.sessionStatus === 'streaming' ||
+      state.sessionStatus !== 'idle' ||
+      // Preparing the request or steering an external turn can leave the
+      // session idle with no adapter lease. Eviction would cancel that send.
+      !!state.preparingQueuedMessage ||
+      !!state.queuedMessages?.some(item => item.status === 'steering') ||
+      (state.dequeuing && state.queuedMessages.length > 0) ||
+      // A quota failure can leave the only copy of a draft in this store.
+      (state.queueDraftSaveFailed && (state.unsentDrafts.length > 0 || state.queuedMessages.length > 0)) ||
       state.attachments.some((attachment) => attachment.status === 'uploading') ||
       // 🔧 P0-3 读路径收敛：经 readBlockingInteraction 单一入口读取，
       // 兼容 pendingBlockingInteraction（SSOT）与 pendingApprovalRequest（旧镜像）

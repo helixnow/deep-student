@@ -20,7 +20,13 @@ import {
 import type { InputBarUIProps } from './types';
 import type { SendBlockCode } from './sendAvailability';
 import { INPUT_BAR_CONFIG } from './inputBarConfig';
-import { clearComposerDraft, readPastedContents, writePastedContents } from './composerDraftStorage';
+import {
+  clearComposerDraft,
+  readComposerDraft,
+  readPastedContents,
+  writeComposerDraft,
+  writePastedContents,
+} from '@/shared/chat/composerDraftStorage';
 import {
   createPastedTextPill,
   expandInputWithPills,
@@ -182,11 +188,13 @@ export function useComposerSlashAndSend({
       }
 
       let draft = globalSessionDraftLru.getDraft(sessionId);
-      if (!draft && !isStreaming) {
+      if (!draft) {
         const contents = readPastedContents(sessionId);
         if (contents.length) {
           draft = globalSessionDraftLru.saveDraft(sessionId, {
-            text: inputValue, attachments: [], pastedPills: contents.map(createPastedTextPill),
+            text: inputValue || readComposerDraft(sessionId) || '',
+            attachments: [],
+            pastedPills: contents.map(createPastedTextPill),
           });
         }
       }
@@ -238,7 +246,8 @@ export function useComposerSlashAndSend({
 
     if (!sessionId) return;
 
-    if (lastSavedPills.current !== pastedPills) {
+    // 预检期间新粘贴的材料不属于已提交正文。移交清空正文时补回这些材料。
+    if (lastSavedPills.current !== pastedPills || (inputValue === '' && pastedPills.length > 0)) {
       lastSavedPills.current = pastedPills;
       if (!writePastedContents(sessionId, pastedPills.map((pill) => pill.content)) && pastedPills.length) {
         showGlobalNotification('warning', isZh
@@ -600,22 +609,15 @@ export function useComposerSlashAndSend({
     adjustTextareaHeight();
   }, [inputValue, adjustTextareaHeight]);
 
-  const flushPillsAndDraftForSend = useCallback(() => {
+  const submitWithPills = useCallback((submit: () => void | Promise<void>) => {
     const currentInput = inputValueRef.current;
     const currentPills = pastedPillsRef.current;
+    // 材料前置会把 /help、/compact 等指令变成普通消息，意外发送尚未提交的材料。
+    if (currentPills.length && parseSubmittedBuiltinSlashCommand(currentInput)) return submit();
     const expanded =
       currentPills.length > 0
         ? expandInputWithPills(currentInput, currentPills)
         : currentInput;
-    if (sessionId) {
-      suppressSentSnapshotRef.current = {
-        sessionId,
-        raw: currentInput,
-        expanded,
-      };
-      globalSessionDraftLru.deleteDraft(sessionId);
-      clearComposerDraft(sessionId);
-    }
     if (currentPills.length > 0) {
       pastedPillsRef.current = [];
       setPastedPills([]);
@@ -625,6 +627,17 @@ export function useComposerSlashAndSend({
     if (panelStatesRef.current.attachment) {
       onSetPanelState('attachment', false);
     }
+    // Enter 可能早于 300ms 的草稿写入。异步发送即使被守卫拒绝也会正常返回，
+    // 只能由 useInputBarV2 在实际移交草稿时清理，不能在回执到达时清掉下一条。
+    writeComposerDraft(sessionId, expanded);
+    const result = submit();
+    if (!result && sessionId) {
+      // 独立使用 InputBarUI 的同步回调没有 Store 的移交步骤。
+      suppressSentSnapshotRef.current = { sessionId, raw: currentInput, expanded };
+      globalSessionDraftLru.deleteDraft(sessionId);
+      clearComposerDraft(sessionId);
+    }
+    return result;
   }, [onInputChange, onSetPanelState, panelStatesRef, pastedPillsRef, sessionId, setLongPasteCandidate, setPastedPills]);
 
   const handleSend = useCallback(() => {
@@ -639,7 +652,6 @@ export function useComposerSlashAndSend({
       : null;
     if (submittedPlugin) {
       const { entry, strippedInput } = submittedPlugin;
-      flushPillsAndDraftForSend();
       liveSlashInputRef.current = strippedInput;
       onInputChange(strippedInput);
       setComposerCaretPos(strippedInput.length);
@@ -669,8 +681,12 @@ export function useComposerSlashAndSend({
       }
       return;
     }
-    flushPillsAndDraftForSend();
-    const result = onSend();
+    if (isStreaming && queueFull && !submittedBuiltin) {
+      writeComposerDraft(sessionId, currentRawText);
+      showGlobalNotification('warning', t('chatV2:queue.fullTooltip'));
+      return;
+    }
+    const result = submitWithPills(onSend);
     if (result && typeof result.catch === 'function') {
       result.catch(() => {});
     }
@@ -679,7 +695,11 @@ export function useComposerSlashAndSend({
     composerCommandEntries,
     configureApiKeyBtnRef,
     disabledSend,
-    flushPillsAndDraftForSend,
+    submitWithPills,
+    isStreaming,
+    queueFull,
+    sessionId,
+    t,
     isZh,
     missingApiKey,
     onInputChange,
@@ -702,36 +722,32 @@ export function useComposerSlashAndSend({
 
   const handleFloatingQueueSend = useCallback(() => {
     if (!queueEnabled || queueFull) return;
-    flushPillsAndDraftForSend();
-    const result = onSend();
+    const result = submitWithPills(onSend);
     if (result && typeof result.catch === 'function') {
       result.catch(() => {});
     }
-  }, [flushPillsAndDraftForSend, onSend, queueEnabled, queueFull]);
+  }, [submitWithPills, onSend, queueEnabled, queueFull]);
 
+  const steeringSessions = useRef(new Set<string | undefined>());
   const handleFloatingSteerSend = useCallback(async () => {
-    if (!canAbort || allowSteer === false) return;
-    if (onSteerSend) {
-      flushPillsAndDraftForSend();
-      try {
-        await Promise.resolve(onSteerSend());
-      } catch {
-        // 错误已在上层处理
+    if (!canAbort || allowSteer === false || steeringSessions.current.has(sessionId)) return;
+    steeringSessions.current.add(sessionId);
+    try {
+      if (!onSteerSend) {
+        const generation = commandGenerationRef.current;
+        const text = inputValueRef.current;
+        const pills = pastedPillsRef.current;
+        await onAbort();
+        if (generation !== commandGenerationRef.current || text !== inputValueRef.current ||
+            pills !== pastedPillsRef.current) return;
       }
-      return;
-    }
-    try {
-      await Promise.resolve(onAbort());
-    } catch {
-      return;
-    }
-    flushPillsAndDraftForSend();
-    try {
-      await Promise.resolve(onSend());
+      await submitWithPills(onSteerSend ?? onSend);
     } catch {
       // 错误已在上层处理
+    } finally {
+      steeringSessions.current.delete(sessionId);
     }
-  }, [allowSteer, canAbort, flushPillsAndDraftForSend, onAbort, onSend, onSteerSend]);
+  }, [allowSteer, canAbort, submitWithPills, onAbort, onSend, onSteerSend, sessionId, pastedPillsRef]);
 
   const handleStop = useCallback(() => {
     if (canAbort) {

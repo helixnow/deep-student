@@ -652,7 +652,9 @@
   background: transparent;
   pointer-events: none;
   align-items: stretch;
-  scroll-behavior: smooth;
+
+  /* 触控板高频滚动需要逐次累加，避免平滑动画抵消连续输入。 */
+  scroll-behavior: auto;
   overscroll-behavior-x: contain;
 }
 
@@ -946,26 +948,27 @@
   opacity: 1;
 }
 
-/* 触屏（仿 NotesWorkspaceTree .nwt-row-more）：hover 不可达，关闭按钮常显；
-   扩到 44px 触控目标，负 margin 抵消占位（视觉图标不变，横向仍占 24px + 4px 右距） */
+/* 触屏上整条可滑动，关闭按钮独立占位，避免触及标题尾部时误关笔记。 */
 @media (pointer: coarse) {
+  .notes-titlebar-tabs .notes-tabstrip {
+    pointer-events: auto;
+  }
+
+  .notes-titlebar-tabs .notes-tab {
+    flex: 1 0 min(160px, 100%);
+    min-width: min(160px, 100%);
+  }
+
   .notes-tab .notes-icon-button {
+    flex: 0 0 44px;
     width: 44px;
     height: 44px;
-    margin: -10px -6px -10px -10px;
+    margin: 0;
     opacity: 1;
   }
 
-  /* 标签选择钮受 36/40px 标签条（含标题栏内嵌模式）约束，不硬叠 44 视觉：
-     伪元素纵向外扩到 ≥44px 命中；关闭钮在 DOM 后位，重叠区命中不受影响 */
   .notes-tab > button:first-child {
-    position: relative;
-  }
-
-  .notes-tab > button:first-child::after {
-    content: '';
-    position: absolute;
-    inset: -4px 0;
+    height: 44px;
   }
 }
 
@@ -1361,10 +1364,6 @@
     animation: none;
   }
 
-  .notes-titlebar-tabs .notes-tabstrip {
-    scroll-behavior: auto;
-  }
-
   .notes-files-subscreen {
     animation: none;
   }
@@ -1601,7 +1600,8 @@
 @container notes-tabbar (max-width: 560px) {
   .notes-tab {
     min-width: 92px;
-    flex-basis: 132px;
+    flex-basis: min(132px, 100%);
+    flex-shrink: 0;
   }
 
   .notes-tab > button:first-child {
@@ -1645,7 +1645,7 @@
 
   .notes-tab {
     min-width: 72px;
-    flex-basis: 108px;
+    flex-basis: min(120px, 100%);
   }
 
   .notes-tabs-overflow {

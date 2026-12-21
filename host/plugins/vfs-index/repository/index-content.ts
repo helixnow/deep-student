@@ -511,3 +511,16 @@ export function countIndexedResources(db: SqlExecutor): number {
      FROM vfs_index_segments s JOIN vfs_index_units u ON s.unit_id = u.id`,
   ));
 }
+
+/** Old immediate memory indexing overwrote the content hash with a timestamp.
+ * Only live, enabled note resources are candidates. A mismatched hash is not
+ * evidence that the units, segments or Lance rows match the current content. */
+export function legacyMemoryIndexIds(db: SqlExecutor, limit: number): string[] {
+  return db.all<{ id: string }>(
+    `SELECT r.id FROM resources r
+     WHERE r.type = 'note' AND r.deleted_at IS NULL AND r.index_state = 'indexed'
+       AND r.index_hash GLOB 'mem_handler_*'
+       AND EXISTS (SELECT 1 FROM notes n WHERE n.resource_id = r.id AND n.deleted_at IS NULL)
+     ORDER BY r.id LIMIT ?1`, [limit],
+  ).map(row => row.id);
+}

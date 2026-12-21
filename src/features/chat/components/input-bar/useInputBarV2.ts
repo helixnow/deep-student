@@ -11,7 +11,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { resolveComposerRoute } from './resolveComposerRoute';
 import type { ChatStore } from '../../core/types/store';
 import { COMPOSER_PANEL_KEYS, type AttachmentMeta, type PanelStates, type PdfProcessingStatus } from '../../core/types/common';
-import { QUEUE_HARD_CAP } from '../../core/types/queue';
+import { QUEUE_HARD_CAP, RetiredDraftError } from '../../core/types/queue';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
@@ -25,11 +25,11 @@ import {
   getMissingInjectModesForAttachment,
   getMediaTypeForAttachment,
   hasAnySelectedInjectModeReady,
-  isTerminalProcessingStage,
+  isCompletedProcessingStage,
   resolveExplicitInjectModes,
 } from './injectModeUtils';
 import { keepsTurnsWithoutChatModel, resolveChatReadiness, triggerOpenSettingsModels } from '../../readiness/readinessGate';
-import { clearComposerDraft } from './composerDraftStorage';
+import { clearComposerDraft } from '@/shared/chat/composerDraftStorage';
 import { generateId } from '../../core/store/createChatStore';
 import { consumeSubmittedContext } from '../../core/store/attachmentBlobUtils';
 import { resetBridgeState } from '../../core/middleware/eventBridge';
@@ -193,6 +193,7 @@ export function useInputBarV2(
     }
 
     const state = store.getState();
+    const signal = state.getSendSignal?.();
 
     const resolveEffectiveSessionCli = (
       targetOpts: UseInputBarV2Options | undefined,
@@ -307,6 +308,10 @@ export function useInputBarV2(
     // While the composer still shows the draft, never submit edits made
     // after the click. Leave the new version intact for review.
     const draftChanged = () => {
+      // A separate session may continue sending, but a replacement with the same ID
+      // owns the shared draft keys as soon as the previous store is retired.
+      if (signal?.aborted || (activeStore.current !== store &&
+          activeStore.current.getState().sessionId === state.sessionId)) return true;
       const current = store.getState();
       if (current.inputValue === state.inputValue && current.attachments === state.attachments &&
           current.pendingContextRefs === state.pendingContextRefs) return false;
@@ -449,7 +454,7 @@ export function useInputBarV2(
         return false;
       }
       const status = getAttachmentStatus(attachment);
-      if (isTerminalProcessingStage(status?.stage)) {
+      if (isCompletedProcessingStage(status?.stage)) {
         return false;
       }
       return !hasAnySelectedInjectModeReady(attachment, status);
@@ -496,7 +501,7 @@ export function useInputBarV2(
       }
 
       const status = getAttachmentStatus(attachment);
-      if (status?.stage === 'completed' || status?.stage === 'completed_with_issues') {
+      if (isCompletedProcessingStage(status?.stage)) {
         return true;
       }
       return hasAnySelectedInjectModeReady(attachment, status);
@@ -993,6 +998,7 @@ export function useInputBarV2(
       }
       opts?.clearSelectedAgents?.();
     } catch (error: unknown) {
+      if (error instanceof RetiredDraftError) return;
       console.error('[useInputBarV2] Send message failed:', error);
       restoreUnsentDraft();
       throw error;
@@ -1050,6 +1056,7 @@ export function useInputBarV2(
     if (externalThread && state.inputValue.trim()) {
       const previousInput = state.inputValue;
       const steerText = previousInput.trim();
+      const signal = state.getSendSignal?.();
       try {
         const ok = await agentMeshHost.steerTurn({
           threadId: externalThread.threadId,
@@ -1058,18 +1065,13 @@ export function useInputBarV2(
           priority: 'correction',
         });
         if (ok === true) {
+          if (signal?.aborted || store.getState().inputValue !== previousInput ||
+              (activeStore.current !== store && activeStore.current.getState().sessionId === state.sessionId)) return;
           clearComposerDraft(state.sessionId);
           optionsRef.current?.onClearDraft?.(state.sessionId);
-          if (state.sessionId) {
-            sessionDraftLruClearer?.(state.sessionId);
-          }
-          if (store.getState().inputValue === previousInput) {
-            store.getState().setInputValue('');
-          }
+          if (state.sessionId) sessionDraftLruClearer?.(state.sessionId);
+          store.getState().setInputValue('');
         } else {
-          if (!store.getState().inputValue.trim()) {
-            store.getState().setInputValue(previousInput);
-          }
           showGlobalNotification(
             'error',
             i18n.t(
@@ -1079,9 +1081,7 @@ export function useInputBarV2(
           );
         }
       } catch (err) {
-        if (!store.getState().inputValue.trim()) {
-          store.getState().setInputValue(previousInput);
-        }
+        // Nothing was cleared before delivery. A blank field now is a user edit.
         showGlobalNotification('error', getErrorMessage(err));
       }
       return;

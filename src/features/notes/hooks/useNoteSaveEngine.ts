@@ -38,6 +38,7 @@ export type PendingSavePayload = {
   noteId: string;
   content: string;
   fullContent?: string;
+  conflictContent?: string;
   wasWindowed?: boolean;
 };
 
@@ -141,6 +142,9 @@ export function useNoteSaveEngine({
   const inFlightSaveRef = useRef<Promise<void> | null>(null);
   const inFlightErrorsRef = useRef<ReadonlyMap<string, unknown> | null>(null);
   const activeSavePayloadRef = useRef<PendingSavePayload | null>(null);
+  // A forced projection immediately followed by request-save is only a view
+  // change. Keep it dirty until the host actually acknowledges the write.
+  const unconfirmedRestoreRef = useRef<string | null>(null);
   const draftByNoteRef = useRef<Map<string, string>>(new Map());
   const lastSavedMapRef = useRef<Map<string, string>>(new Map());
   const saveByNoteRef = useRef<Map<string, (content: string) => Promise<void>>>(new Map());
@@ -159,6 +163,16 @@ export function useNoteSaveEngine({
   const [isSaving, setIsSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
   const [saveError, setSaveError] = useState<'failed' | 'conflict' | null>(null);
+
+  const handleConflictDetected = useCallback((fullLocalDraft?: string) => {
+    const active = activeSavePayloadRef.current;
+    // The host snapshots the editor just before applying the remote head.
+    // It may include newer keystrokes than the original in-flight write.
+    if (active && active.noteId === noteIdRef.current && typeof fullLocalDraft === 'string') {
+      active.conflictContent = fullLocalDraft;
+    }
+    setSaveError('conflict');
+  }, []);
 
   const tabKey = acrWindowId ? hostInstanceId : undefined;
   const recoveryDrafts = fullDocumentRecoveryStore(acrWindowId);
@@ -183,16 +197,33 @@ export function useNoteSaveEngine({
     if (inlineCardSyncTimerRef.current) { clearTimeout(inlineCardSyncTimerRef.current); inlineCardSyncTimerRef.current = null; }
   }, []);
 
+  const clearCheckpoint = useCallback((id: string) => {
+    const draft = debounceDraftByNoteRef.current.get(id);
+    if (!draft) return;
+    debounceDraftByNoteRef.current.delete(id);
+    void deleteNoteDraft(id, draft).catch((error) => {
+      if (!isUnmountedRef.current && currentRenderedNoteRef.current === id) {
+        setDraftPersistenceError(getErrorMessage(error));
+      }
+    });
+  }, [currentRenderedNoteRef]);
+
   const retainFailedDraft = useCallback(
     (targetNoteId: string, markdown: string, error: unknown, previousMarkdown?: string) => {
+      // Promote this write's crash checkpoint in place. A newer edit made
+      // during a slow save still owns its own, independent checkpoint.
+      const checkpoint = debounceDraftByNoteRef.current.get(targetNoteId);
+      const key = recoveryKey(targetNoteId);
+      const previous = checkpoint?.markdown === markdown ? checkpoint : recoveryDrafts.get(key);
+      if (previous === checkpoint) debounceDraftByNoteRef.current.delete(targetNoteId);
       const entry = { noteId: targetNoteId, ...newDurableDraft(
         markdown,
         getErrorMessage(error),
-        previousMarkdown,
+        previousMarkdown ?? (previous?.markdown === markdown ? previous.previousMarkdown : undefined),
         acrWindowId ?? hostInstanceId,
-        recoveryDrafts.get(recoveryKey(targetNoteId)),
+        previous,
       ) };
-      recoveryDrafts.set(recoveryKey(targetNoteId), entry);
+      recoveryDrafts.set(key, entry);
       void persistNoteDraft(targetNoteId, entry).catch((failure) => {
         if (!isUnmountedRef.current && currentRenderedNoteRef.current === targetNoteId &&
             recoveryDrafts.get(recoveryKey(targetNoteId)) === entry) {
@@ -255,11 +286,10 @@ export function useNoteSaveEngine({
         throw Object.assign(new Error(t('notes:host.stale_draft_blocked', '笔记等待刷新，已阻止过期草稿保存。')), { isNonRetryable: true });
       }
       if (readOnly) return;
-      // ★ Y8 修复：前端预检内容大小，与后端 1MB 限制对齐。
+      // Preflight the complete document. The queue retains a failed write once.
       try {
         assertNoteContentSize(fullContent ?? content);
       } catch (error) {
-        retainFailedDraft(targetNoteId, fullContent ?? content, error);
         if (!oversizeNotifiedRef.current.has(targetNoteId)) {
           oversizeNotifiedRef.current.add(targetNoteId);
           showGlobalNotification('error', t('notes:actions.content_too_large'));
@@ -274,11 +304,12 @@ export function useNoteSaveEngine({
       }
       await saveTarget(content);
 
+      if (unconfirmedRestoreRef.current === targetNoteId) unconfirmedRestoreRef.current = null;
       oversizeNotifiedRef.current.delete(targetNoteId);
       const pendingDebounceDraft = debounceDraftByNoteRef.current.get(targetNoteId);
-      if (pendingDebounceDraft?.markdown === (fullContent ?? content)) {
-        debounceDraftByNoteRef.current.delete(targetNoteId);
-        void deleteNoteDraft(targetNoteId, pendingDebounceDraft).catch(() => {});
+      if (pendingDebounceDraft?.markdown === (fullContent ?? content) ||
+          draftByNoteRef.current.get(targetNoteId) === content) {
+        clearCheckpoint(targetNoteId);
       }
       const retained = recoveryDrafts.get(recoveryKey(targetNoteId)) as DurableNoteDraft | undefined;
       if (retained?.markdown === (fullContent ?? content)) {
@@ -314,7 +345,7 @@ export function useNoteSaveEngine({
         setIsDirty(unsavedDocChangeRef.current || (typeof draft === 'string' && draft !== savedContent));
       }
     },
-    [readOnly, t, retainFailedDraft, currentRenderedNoteRef, lifecycleApiRef, editorNoteIdRef, recoveryDrafts, recoveryKey],
+    [readOnly, t, clearCheckpoint, currentRenderedNoteRef, lifecycleApiRef, editorNoteIdRef, recoveryDrafts, recoveryKey],
   );
 
   const runPendingSave = useCallback(() => {
@@ -339,8 +370,9 @@ export function useNoteSaveEngine({
             saveRetryCountRef.current = 0;
             terminalErrorsByNote.delete(payload.noteId);
           } catch (error) {
-            retainFailedDraft(payload.noteId, payload.fullContent ?? payload.content, error);
             const flagged = error as Error & { isNoteConflict?: boolean; isNonRetryable?: boolean };
+            const conflictDraft = flagged?.isNoteConflict ? payload.conflictContent : undefined;
+            retainFailedDraft(payload.noteId, conflictDraft ?? payload.fullContent ?? payload.content, error);
             if (flagged?.isNoteConflict || flagged?.isNonRetryable) {
               console.warn('[NotesCrepeEditor] [WARN] 保存已放弃（冲突或不可重试）:', error);
               saveRetryCountRef.current = 0;
@@ -406,13 +438,16 @@ export function useNoteSaveEngine({
       draftByNoteRef.current.set(resolvedNoteId, content);
       const lastSavedSnapshot = lastSavedMapRef.current.get(resolvedNoteId) ?? '';
       if (!isUnmountedRef.current && resolvedNoteId === noteIdRef.current) {
-        setIsDirty(unsavedDocChangeRef.current || lastSavedSnapshot !== content);
+        setIsDirty(unsavedDocChangeRef.current || unconfirmedRestoreRef.current === resolvedNoteId || lastSavedSnapshot !== content);
       }
 
       const queuedTarget = [...pendingSaveQueueRef.current].reverse().find((item) => item.noteId === resolvedNoteId);
       const activeTarget = activeSavePayloadRef.current?.noteId === resolvedNoteId ? activeSavePayloadRef.current : null;
       const pipelineTarget = queuedTarget?.content ?? activeTarget?.content ?? lastSavedSnapshot;
-      if (pipelineTarget === content) return waitForNoteSave(resolvedNoteId);
+      if (pipelineTarget === content && (queuedTarget || activeTarget || unconfirmedRestoreRef.current !== resolvedNoteId)) {
+        if (!queuedTarget && !activeTarget) clearCheckpoint(resolvedNoteId);
+        return waitForNoteSave(resolvedNoteId);
+      }
 
       pendingSaveQueueRef.current = pendingSaveQueueRef.current.filter((item) => item.noteId !== resolvedNoteId);
       const liveApi = lifecycleApiRef.current;
@@ -435,7 +470,7 @@ export function useNoteSaveEngine({
       pendingSaveQueueRef.current.push({ noteId: resolvedNoteId, content, fullContent, wasWindowed });
       return waitForNoteSave(resolvedNoteId);
     },
-    [waitForNoteSave, t, lifecycleApiRef, editorNoteIdRef, currentRenderedNoteRef, sourceModeRef],
+    [waitForNoteSave, t, lifecycleApiRef, editorNoteIdRef, currentRenderedNoteRef, sourceModeRef, clearCheckpoint],
   );
 
   const flushInlineCardSync = useCallback(
@@ -546,6 +581,7 @@ export function useNoteSaveEngine({
       } else {
         saveByNoteRef.current.delete(prevId);
       }
+      if (unconfirmedRestoreRef.current === prevId) unconfirmedRestoreRef.current = null;
       draftByNoteRef.current.delete(prevId);
       lastSavedMapRef.current.delete(prevId);
     }
@@ -583,7 +619,7 @@ export function useNoteSaveEngine({
       const isDraftEmpty =
         currentDraft === undefined ||
         (currentDraft === '' && lastSavedMapRef.current.get(noteId) === '' && !unsavedDocChangeRef.current);
-      if (isDraftEmpty && initialContent.length > 0) {
+      if (isDraftEmpty && initialContent.length > 0 && unconfirmedRestoreRef.current !== noteId) {
         contentRef.current = initialContent;
         draftByNoteRef.current.set(noteId, initialContent);
         lastSavedMapRef.current.set(noteId, initialContent);
@@ -649,6 +685,7 @@ export function useNoteSaveEngine({
 
   const handleChange = useCallback(
     (markdown: string) => {
+      if (isUnmountedRef.current || (noteId ?? null) !== currentRenderedNoteRef.current) return;
       if (projectingFullViewRef.current || projectedMarkdownRef.current === markdown) return;
       projectedMarkdownRef.current = null;
       if (effectiveReadOnly) return;
@@ -668,7 +705,14 @@ export function useNoteSaveEngine({
         draftByNoteRef.current.set(noteId, markdown);
         const lastSavedSnapshot = lastSavedMapRef.current.get(noteId) ?? '';
         // 打开即改写防护：编辑器把磁盘原文重新序列化不算用户修改（源码模式下为字面编辑，不适用）。
-        if (!sourceModeRef?.current && markdown !== lastSavedSnapshot && isPureReserialization(noteId, lastSavedSnapshot, markdown)) {
+        // An undo can look exactly like a clean reserialization. Cancel the
+        // superseded debounce, but let it undo a write already in the queue.
+        if (!sourceModeRef?.current && markdown !== lastSavedSnapshot && unconfirmedRestoreRef.current !== noteId &&
+            activeSavePayloadRef.current?.noteId !== noteId &&
+            !pendingSaveQueueRef.current.some(payload => payload.noteId === noteId) &&
+            isPureReserialization(noteId, lastSavedSnapshot, markdown)) {
+          cancelDebounce();
+          clearCheckpoint(noteId);
           lastSavedMapRef.current.set(noteId, markdown);
           setIsDirty(false);
           return;
@@ -749,18 +793,19 @@ export function useNoteSaveEngine({
         }, INLINE_CARD_SYNC_DEBOUNCE_MS);
       }
     },
-    [noteId, queueSave, effectiveReadOnly, isPureReserialization, flushInlineCardSync, cancelDebounce, programmaticUpdateRef, lifecycleApiRef, editorNoteIdRef, currentRenderedNoteRef, onCharCountChange, sourceModeRef, t, acrWindowId, hostInstanceId],
+    [noteId, queueSave, effectiveReadOnly, isPureReserialization, flushInlineCardSync, cancelDebounce, clearCheckpoint, programmaticUpdateRef, lifecycleApiRef, editorNoteIdRef, currentRenderedNoteRef, onCharCountChange, sourceModeRef, t, acrWindowId, hostInstanceId],
   );
 
   // C1：事务级同步通知（无需等待 250ms onChange）
   const handleDocumentChange = useCallback(() => {
+    if (isUnmountedRef.current || (noteId ?? null) !== currentRenderedNoteRef.current) return;
     if (projectingFullViewRef.current) return;
     projectedMarkdownRef.current = null;
     bumpDocumentRevision();
     if (effectiveReadOnly) return;
     unsavedDocChangeRef.current = true;
     if (!isUnmountedRef.current) setIsDirty(true);
-  }, [effectiveReadOnly, bumpDocumentRevision]);
+  }, [effectiveReadOnly, bumpDocumentRevision, noteId, currentRenderedNoteRef]);
 
   // Snapshot before the child editor's passive cleanup destroys its view.
   useLayoutEffect(() => () => { if (noteId) void flushNoteDraftRef.current(noteId).catch(() => {}); }, [noteId]);
@@ -821,6 +866,7 @@ export function useNoteSaveEngine({
         const lastSavedSnapshot = lastSavedMapRef.current.get(currentNoteId) ?? '';
         const dirty =
           unsavedDocChangeRef.current ||
+          unconfirmedRestoreRef.current === currentNoteId ||
           (typeof draft === 'string' && draft !== lastSavedSnapshot) ||
           pendingSaveQueueRef.current.some((p) => p.noteId === currentNoteId) ||
           inFlightSaveRef.current !== null;
@@ -854,18 +900,20 @@ export function useNoteSaveEngine({
       ({ noteId: targetNoteId, content: newContent, force, windowId: targetWindowId }) => {
         const currentNoteId = noteIdRef.current;
         if (!currentNoteId || targetNoteId !== currentNoteId) return;
-        if (force && targetWindowId && acrWindowId && targetWindowId !== acrWindowId) return;
+        if (force && targetWindowId && targetWindowId !== acrWindowId) return;
 
         if (!force) {
           const draft = draftByNoteRef.current.get(currentNoteId);
           const lastSavedSnapshot = lastSavedMapRef.current.get(currentNoteId) ?? '';
           const dirty =
             unsavedDocChangeRef.current ||
+            unconfirmedRestoreRef.current === currentNoteId ||
             (typeof draft === 'string' && draft !== lastSavedSnapshot) ||
             pendingSaveQueueRef.current.some((p) => p.noteId === currentNoteId) ||
             inFlightSaveRef.current !== null;
           if (dirty) return;
         } else {
+          unconfirmedRestoreRef.current = null;
           cancelDebounce();
           pendingSaveQueueRef.current = pendingSaveQueueRef.current.filter((p) => p.noteId !== currentNoteId);
         }
@@ -910,15 +958,16 @@ export function useNoteSaveEngine({
       'notes:request-save',
       ({ noteId: targetNoteId, content, windowId: targetWindowId }) => {
         if (!targetNoteId || targetNoteId !== noteIdRef.current) return;
-        if (targetWindowId && acrWindowId && targetWindowId !== acrWindowId) return;
+        if (targetWindowId && targetWindowId !== acrWindowId) return;
+        cancelDebounce();
+        unconfirmedRestoreRef.current = targetNoteId;
         contentRef.current = content;
-        draftByNoteRef.current.set(targetNoteId, content);
-        pendingSaveQueueRef.current = pendingSaveQueueRef.current.filter((p) => p.noteId !== targetNoteId);
-        pendingSaveQueueRef.current.push({ noteId: targetNoteId, content });
-        runPendingSave().catch(() => {});
+        // Use the regular projection and lock checks. A window prefix alone
+        // would truncate the recovery draft if this explicit write failed.
+        void queueSave(content, targetNoteId).catch(() => {});
       },
     );
-  }, [runPendingSave, acrWindowId]);
+  }, [queueSave, cancelDebounce, acrWindowId]);
 
   // 窗口隐藏时立即冲刷待保存草稿
   useEventRegistry(
@@ -944,7 +993,8 @@ export function useNoteSaveEngine({
         type: 'beforeunload',
         listener: (rawEvent) => {
           const event = rawEvent as BeforeUnloadEvent;
-          let hasPending = unsavedDocChangeRef.current || pendingSaveQueueRef.current.length > 0 || inFlightSaveRef.current !== null;
+          let hasPending = unsavedDocChangeRef.current || unconfirmedRestoreRef.current !== null ||
+            pendingSaveQueueRef.current.length > 0 || inFlightSaveRef.current !== null;
           const liveApi = lifecycleApiRef.current;
           const liveNoteId = editorNoteIdRef.current;
           if (!hasPending && !sourceModeRef?.current && liveNoteId && liveApi?.getCrepe()) {
@@ -978,6 +1028,7 @@ export function useNoteSaveEngine({
       : normalizeComparableNoteMarkdown(draft) !== normalizeComparableNoteMarkdown(lastSavedSnapshot));
     return (
       unsavedDocChangeRef.current ||
+      unconfirmedRestoreRef.current === currentNoteId ||
       hasDraftChange ||
       pendingSaveQueueRef.current.some((payload) => payload.noteId === currentNoteId) ||
       inFlightSaveRef.current !== null
@@ -1085,6 +1136,7 @@ export function useNoteSaveEngine({
     const resolvedNoteId = targetNoteId ?? noteIdRef.current;
     if (!resolvedNoteId) return;
     deletedNotesRef.current.add(resolvedNoteId);
+    if (unconfirmedRestoreRef.current === resolvedNoteId) unconfirmedRestoreRef.current = null;
     cancelDebounce();
     const pendingDebounce = debounceDraftByNoteRef.current.get(resolvedNoteId);
     if (pendingDebounce) {
@@ -1140,7 +1192,7 @@ export function useNoteSaveEngine({
     documentRevisionRef, bumpDocumentRevision,
     cancelDebounce, retainFailedDraft, queueSave, flushNoteDraft,
     discardDraftForDelete, clearDeleteGuard,
-    handleManualSave, handleChange, handleDocumentChange, isCurrentNoteDirty,
+    handleManualSave, handleChange, handleDocumentChange, handleConflictDetected, isCurrentNoteDirty,
     copyRecoveryDraft, restoreRecoveryDraft, discardRecoveryDraft, saveRecoveryAs, retryDraftPersistence,
   };
 }

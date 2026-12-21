@@ -36,6 +36,8 @@ import {
   parseImageAnswerEnvelope,
 } from '@/api/questionBankApi';
 import { PracticeAnswerInput } from './PracticeAnswerInput';
+import { matchesPracticeSource } from '@/services/practice/practiceSource';
+import { saveQuestionMetadata } from '@/services/practice/questionMetadata';
 import { DsButton } from '@/components/ui/DsButton';
 import { AppSelect } from '@/components/ui/app-menu';
 import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
@@ -85,6 +87,30 @@ function hasAnswer(raw: string | undefined): boolean {
   if (!isAnswered(raw)) return false;
   const envelope = parseImageAnswerEnvelope(raw);
   return envelope ? envelope.images.length > 0 || isAnswered(envelope.text) : true;
+}
+
+function matchesDraft(result: PracticeAttempt | null, draft: PracticeDraft): result is PracticeAttempt {
+  return Boolean(result?.submitted_at && result.id === draft.id &&
+    result.scope_id === draft.scope_id && result.created_at === draft.created_at);
+}
+
+async function openPractice(source: string | CreatePracticeRequest): Promise<PracticeDraft | PracticeAttempt> {
+  const request = typeof source === 'string' ? undefined : source;
+  const id = typeof source === 'string' ? source : source.id;
+  try {
+    return request ? await practiceApi.create(request) : await practiceApi.getDraft(id);
+  } catch (error) {
+    // A lost creation reply can leave a running clock, or even an already submitted paper.
+    if (request) {
+      const stored = await practiceApi.getDraft(id).catch(() => null);
+      if (stored?.id === id && stored.scope_id === request.scope_id) return stored;
+    }
+    const completed = await practiceApi.getAttempt(id).catch(() => null);
+    if (completed?.submitted_at && completed.id === id && (!request || completed.scope_id === request.scope_id)) {
+      return completed;
+    }
+    throw error;
+  }
 }
 
 async function savePracticeSnapshot(snapshot: PracticeDraft): Promise<PracticeDraft> {
@@ -213,12 +239,20 @@ export default function BatchPracticeWorkspace({
     if (!background || !drawerOpen || isActive === false) return;
     // 窄窗答题卡覆盖整个练习区。宽屏的并排答题卡则继续允许操作题目。
     background.inert = true;
-    return () => {
-      background.inert = false;
-      if (returnFocus.current?.isConnected) returnFocus.current.focus({ preventScroll: true });
-      returnFocus.current = null;
-    };
+    return () => { background.inert = false; };
   }, [drawerOpen, isActive]);
+  useEffect(() => {
+    if (!sheetOpen || isActive === false) return;
+    const question = questionRef.current;
+    return () => {
+      const target = returnFocus.current;
+      returnFocus.current = null;
+      // 并排答题卡关闭时保留题目输入焦点。若焦点随题号一起消失，则还给入口。
+      if (target?.isConnected && (target === question || document.activeElement === document.body)) {
+        target.focus({ preventScroll: true });
+      }
+    };
+  }, [sheetOpen, isActive]);
   const toggleSheet = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     // Safari 不一定在点击时聚焦按钮。记录实际触发处，包括移动端外层工具栏。
     event.currentTarget.focus({ preventScroll: true });
@@ -245,11 +279,16 @@ export default function BatchPracticeWorkspace({
   const [index, setIndex] = useState(0);
   const [filter, setFilter] = useState('all');
   const [tick, setTick] = useState(Date.now());
-  const [favorites, setFavorites] = useState<Record<string, boolean>>({});
-  const [aiFeedback, setAiFeedback] = useState<Record<string, string>>({});
-  const [liveSourceAvailable, setLiveSourceAvailable] = useState<Record<string, boolean>>({});
+  const [sourceLookup, setSourceLookup] = useState<{
+    questionId: string;
+    value: PracticeDraft['questions'][number] | null | 'failed';
+  }>();
   const [overrideOpen, setOverrideOpen] = useState(false);
   const [overrideScoreInput, setOverrideScoreInput] = useState('100');
+  const overrideScore = Number(overrideScoreInput);
+  const validScore = overrideScoreInput.trim() !== '' && Number.isInteger(overrideScore)
+    && overrideScore >= 0 && overrideScore <= 100;
+  const scoreHintId = React.useId();
   const [localOverrideMeta, setLocalOverrideMeta] = useState<Record<string, LocalOverrideMeta>>({});
   const [gradingCompleteBanner, setGradingCompleteBanner] = useState<{
     attemptId: string;
@@ -260,7 +299,7 @@ export default function BatchPracticeWorkspace({
   const dirtyRef = useRef(false);
   const changeRef = useRef(0);
   const saveRef = useRef<Promise<void> | null>(null);
-  const submitRef = useRef(false);
+  const submitRef = useRef<string | null>(null);
   const busyRef = useRef(false);
   busyRef.current = busy;
   const attemptMutationVersionRef = useRef(0);
@@ -294,6 +333,14 @@ export default function BatchPracticeWorkspace({
     setLocallySaved(!edits.length && stored.length > 0);
     dirtyRef.current = false;
     draftRef.current = null;
+    // A notification or a resume read can arrive before the IPC reply.
+    saveRef.current = null;
+    navigatingRef.current = false;
+    setNavigating(false);
+    if (submitRef.current === result.id) {
+      submitRef.current = null;
+      setBusy(false);
+    }
     setDraft(null);
     setAttempt(result);
     setSaveState('saved');
@@ -328,8 +375,8 @@ export default function BatchPracticeWorkspace({
             updated_at: saved.updated_at,
           };
           dirtyRef.current = changeRef.current !== generation;
-          dirtyCallbackRef.current?.(dirtyRef.current);
           if (mounted.current) {
+            dirtyCallbackRef.current?.(dirtyRef.current);
             setDraft(draftRef.current);
             setSaveState(dirtyRef.current ? 'dirty' : 'saved');
             setError(null);
@@ -340,8 +387,7 @@ export default function BatchPracticeWorkspace({
           if (draftRef.current?.id !== snapshot.id || !mounted.current) throw error;
           const completed = await practiceApi.getAttempt(snapshot.id).catch(() => null);
           if (draftRef.current?.id !== snapshot.id || !mounted.current) throw error;
-          if (completed?.submitted_at && completed.id === snapshot.id &&
-              completed.scope_id === snapshot.scope_id && completed.created_at === snapshot.created_at) {
+          if (matchesDraft(completed, snapshot)) {
             if (!uploadingRef.current) {
               showAttempt(completed);
               return;
@@ -400,30 +446,32 @@ export default function BatchPracticeWorkspace({
     };
   }, [flush, flushForExit, onFlushReady, t]);
 
-  useEventRegistry([{
-    target: 'document',
-    type: 'visibilitychange',
-    listener: () => {
-      if (document.visibilityState === 'hidden') void flush().catch(() => {});
-    },
-  }], [flush]);
-
-  const installDraft = useCallback((next: PracticeDraft) => {
+  const installPaper = useCallback((paper: PracticeDraft | PracticeAttempt) => {
+    const isResult = 'submitted_at' in paper;
+    const result = isResult ? paper : null;
+    const next = isResult ? null : paper;
+    const restored = result && !readOnly ? readUngradedDraft(result) : [];
     draftRef.current = next;
     dirtyRef.current = false;
     changeRef.current = 0;
     setDraft(next);
-    setAttempt(null);
-    setUngraded([]);
+    setTick(Date.now());
+    setAttempt(result);
+    setUngraded(restored);
+    setLocallySaved(restored.length > 0);
     setFilter('all');
     setSheetOpen(false);
-    setIndex(next.current_index);
+    setIndex(next?.current_index ?? 0);
     setSaveState('saved');
     setError(null);
-  }, []);
+  }, [readOnly]);
 
   const id = practiceId ?? request?.id;
+  // A parent can rebuild the same request on each render. Only a changed identity should reload the paper.
+  const launchRef = useRef({ request, t });
+  launchRef.current = { request, t };
   useEffect(() => {
+    const { request: initialRequest, t: translate } = launchRef.current;
     let cancelled = false;
     setLoading(true);
     setError(null);
@@ -433,32 +481,12 @@ export default function BatchPracticeWorkspace({
     setLocallySaved(false);
     setUngradedOpen(false);
     setSheetOpen(false);
-    const loadResult = (completed: PracticeAttempt) => {
-      if (cancelled) return;
-      const restored = readOnly ? [] : readUngradedDraft(completed);
-      setUngraded(restored);
-      setLocallySaved(restored.length > 0);
-      setAttempt(completed);
-      setDraft(null);
-      draftRef.current = null;
-      setIndex(0);
-    };
     const load = async () => {
       try {
-        if (readOnly && !submitted) throw new Error(t('batch.readOnly'));
-        if (submitted && id) {
-          const next = await practiceApi.getAttempt(id);
-          loadResult(next);
-        } else {
-          try {
-            const next = request ? await practiceApi.create(request) : await practiceApi.getDraft(id!);
-            if (!cancelled) installDraft(next);
-          } catch (error) {
-            if (!id) throw error;
-            const completed = await practiceApi.getAttempt(id).catch(() => { throw error; });
-            loadResult(completed);
-          }
-        }
+        if (readOnly && !submitted) throw new Error(translate('batch.readOnly'));
+        if (!id) throw new Error(translate('batch.noQuestions'));
+        const paper = submitted ? await practiceApi.getAttempt(id) : await openPractice(initialRequest ?? id);
+        if (!cancelled) installPaper(paper);
         void practiceApi.resumeGrading().catch(() => {});
       } catch (error) {
         if (!cancelled) setError(getErrorMessage(error));
@@ -470,8 +498,7 @@ export default function BatchPracticeWorkspace({
     return () => {
       cancelled = true;
     };
-    // Identity owns this surface; request object changes must not discard local input.
-  }, [id, submitted, installDraft, readOnly]);
+  }, [id, submitted, installPaper, readOnly]);
 
   // Polls, notifications and the initial read can finish out of order. Accept a
   // successful response until a newer one lands, even with a slow polling loop.
@@ -492,12 +519,22 @@ export default function BatchPracticeWorkspace({
     }
   }, []);
 
+  // A deadline or another window can commit while this surface still has the
+  // draft. A missing result is normal until submission, so keep any local error.
+  const reconcileDraft = useCallback(async (draftId: string) => {
+    const completed = await readAttempt(draftId).catch(() => null);
+    const local = draftRef.current;
+    if (local && !uploadingRef.current && matchesDraft(completed, local)) showAttempt(completed);
+  }, [readAttempt, showAttempt]);
+
   const attemptId = attempt?.id;
+  const draftId = draft?.id;
   useEffect(() => {
-    if (!attemptId) return;
+    if (!attemptId && !draftId) return;
     let stopped = false;
     const subscription = listen<string>('qbank-practice-updated', async (event) => {
-      if (event.payload !== attemptId) return;
+      if (stopped || event.payload !== (attemptId ?? draftId)) return;
+      if (!attemptId) return reconcileDraft(event.payload);
       try {
         const updated = await readAttempt(attemptId);
         if (!stopped && updated) {
@@ -511,7 +548,7 @@ export default function BatchPracticeWorkspace({
     // Reconcile after subscribing: a fast objective/AI result may have arrived
     // between the submit response and the listener registration.
     void subscription.then(async () => {
-      if (stopped) return;
+      if (stopped || !attemptId) return;
       const updated = await readAttempt(attemptId);
       if (!stopped && updated) {
         setAttempt(updated);
@@ -519,9 +556,37 @@ export default function BatchPracticeWorkspace({
     }).catch(() => {});
     return () => {
       stopped = true;
-      void subscription.then((unlisten) => unlisten());
+      void subscription.then((unlisten) => unlisten(), () => {});
     };
-  }, [attemptId, readAttempt]);
+  }, [attemptId, draftId, readAttempt, reconcileDraft]);
+
+  const suspend = useCallback(() => {
+    void flush().catch(() => {});
+  }, [flush]);
+  const resume = useCallback(() => {
+    const local = draftRef.current;
+    if (!local || isActive === false || document.visibilityState === 'hidden') return;
+    if (local.deadline) setTick(Date.now());
+    // The event or even our own submit reply can be lost while suspended.
+    void reconcileDraft(local.id);
+  }, [isActive, reconcileDraft]);
+  useEventRegistry([
+    { target: 'window', type: 'pagehide', listener: suspend },
+    { target: 'window', type: 'pageshow', listener: resume },
+    { target: 'window', type: 'focus', listener: resume },
+    {
+      target: 'document', type: 'visibilitychange',
+      listener: () => document.visibilityState === 'hidden' ? suspend() : resume(),
+    },
+  ], [resume, suspend]);
+  const wasActive = useRef(isActive);
+  useEffect(() => {
+    if (wasActive.current !== isActive) {
+      if (isActive === false) suspend();
+      else resume();
+      wasActive.current = isActive;
+    }
+  }, [isActive, resume, suspend]);
 
   useEffect(() => {
     if (!dirtyRef.current) return;
@@ -546,6 +611,7 @@ export default function BatchPracticeWorkspace({
       setTick(Date.now());
       if (
         isActive !== false &&
+        document.visibilityState !== 'hidden' &&
         !draftRef.current?.deadline &&
         draftRef.current &&
         !submitRef.current
@@ -564,17 +630,17 @@ export default function BatchPracticeWorkspace({
 
   const submit = useCallback(async () => {
     if (!draftRef.current || submitRef.current || navigatingRef.current || uploadingRef.current) return;
-    submitRef.current = true;
+    const id = draftRef.current.id;
+    submitRef.current = id;
     setBusy(true);
     setConfirmOpen(false);
     setSheetOpen(false);
-    const id = draftRef.current.id;
     try {
       if (submitError) {
         // 上次可能只是响应丢失，或到期任务已交卷。未送达的本地答案不能被旧成绩覆盖。
         const existing = await practiceApi.getAttempt(id).catch(() => null);
         if (draftRef.current?.id !== id) return;
-        if (existing) {
+        if (matchesDraft(existing, draftRef.current)) {
           showAttempt(existing);
           return;
         }
@@ -600,11 +666,13 @@ export default function BatchPracticeWorkspace({
       const completed = !dirtyRef.current
         ? await practiceApi.getAttempt(id).catch(() => null)
         : null;
-      if (completed) showAttempt(completed);
+      if (draftRef.current && matchesDraft(completed, draftRef.current)) showAttempt(completed);
       else if (draftRef.current?.id === id) setSubmitError(getErrorMessage(error));
     } finally {
-      submitRef.current = false;
-      setBusy(false);
+      if (submitRef.current === id) {
+        submitRef.current = null;
+        setBusy(false);
+      }
     }
   }, [flush, showAttempt, submitError]);
   const submitLatest = useRef(submit);
@@ -625,6 +693,7 @@ export default function BatchPracticeWorkspace({
   const leave = useCallback(async () => {
     if (uploadingRef.current || busyRef.current || submitRef.current || navigatingRef.current) return;
     // 返回也是一次导航。同步占用切题已有的入口，涵盖系统返回与同一帧的重复点击。
+    const draftId = draftRef.current?.id;
     navigatingRef.current = true;
     setNavigating(true);
     try {
@@ -635,8 +704,10 @@ export default function BatchPracticeWorkspace({
     } catch {
       /* Keep the unsaved answers visible. */
     } finally {
-      navigatingRef.current = false;
-      if (mounted.current) setNavigating(false);
+      if (draftRef.current?.id === draftId) {
+        navigatingRef.current = false;
+        if (mounted.current) setNavigating(false);
+      }
     }
   }, [flushForExit, onBack]);
   useEffect(() => {
@@ -693,34 +764,40 @@ export default function BatchPracticeWorkspace({
   }, [draft?.id, attempt?.id, isSmallScreen]);
   const results = attempt?.results ?? [];
   const result = results.find((r) => r.question_id === current?.id);
-  const canLoadAnalysis = Boolean(attempt && result?.source_available === true && !readOnly);
-  const canAnalyze = Boolean(canLoadAnalysis && current && liveSourceAvailable[current.id] === true);
-  useEffect(() => {
-    if (!current || readOnly || result?.source_available === false) return;
-    let cancelled = false;
-    void invoke<{ is_favorite: boolean; ai_feedback?: string | null } | null>('qbank_get_question', { questionId: current.id })
-      .then((live) => {
-        if (cancelled) return;
-        if (live) setFavorites((values) => ({ ...values, [current.id]: live.is_favorite }));
-        if (canLoadAnalysis) {
-          setLiveSourceAvailable((values) => ({ ...values, [current.id]: Boolean(live) }));
-          setAiFeedback((values) => ({ ...values, [current.id]: live?.ai_feedback ?? '' }));
-        }
-      }).catch(() => {
-        if (!cancelled && canLoadAnalysis) {
-          setLiveSourceAvailable((values) => ({ ...values, [current.id]: false }));
-        }
-      });
-    return () => { cancelled = true; };
-  }, [current?.id, readOnly, result?.source_available, canLoadAnalysis]);
-  const refreshExplanation = useCallback(async (questionId: string) => {
-    const live = await invoke<{ ai_feedback?: string | null } | null>('qbank_get_question', { questionId });
-    if (mounted.current) {
-      setLiveSourceAvailable((values) => ({ ...values, [questionId]: Boolean(live) }));
-      setAiFeedback((values) => ({ ...values, [questionId]: live?.ai_feedback ?? '' }));
-      callbackRef.current?.();
+  const question = useMemo(() => current ? asPracticeQuestion(current) : null, [current]);
+  const sourceEnabled = !readOnly && result?.source_available !== false;
+  const sourceId = sourceEnabled ? current?.id : undefined;
+  const liveSource = sourceId && sourceLookup?.questionId === sourceId ? sourceLookup.value : undefined;
+  const live = useMemo(() => {
+    if (!current || !question || liveSource === undefined || liveSource === 'failed') return undefined;
+    return matchesPracticeSource(question, current.exam_id, liveSource) ? liveSource : null;
+  }, [current, question, liveSource]);
+  const canAnalyze = Boolean(attempt && result?.source_available && live);
+  const canFavorite = Boolean(live);
+  const sourceRead = useRef(0);
+  const activeSource = useRef(sourceId);
+  activeSource.current = sourceId;
+  const loadSource = useCallback(async (questionId: string) => {
+    const request = ++sourceRead.current;
+    try {
+      const source = await invoke<PracticeDraft['questions'][number] | null>('qbank_get_question', { questionId });
+      if (request !== sourceRead.current) return;
+      setSourceLookup({ questionId, value: source ?? null });
+    } catch (error) {
+      if (request === sourceRead.current) setSourceLookup({ questionId, value: 'failed' });
+      throw error;
     }
   }, []);
+  useEffect(() => {
+    setSourceLookup(undefined);
+    if (sourceId) void loadSource(sourceId).catch(() => {});
+    return () => { sourceRead.current += 1; };
+  }, [sourceId, draft?.id, attempt?.id, loadSource]);
+  const refreshExplanation = useCallback(async (questionId: string) => {
+    if (activeSource.current !== questionId || !mounted.current) return;
+    await loadSource(questionId);
+    if (mounted.current) callbackRef.current?.();
+  }, [loadSource]);
   useEffect(() => {
     setOverrideOpen(false);
   }, [current?.id, attempt?.id]);
@@ -871,13 +948,17 @@ export default function BatchPracticeWorkspace({
       setIndex(next);
       return true;
     } catch {
+      // A deadline notification can replace the draft while the write is in flight.
+      if (!mounted.current || draftRef.current?.id !== draftId) return false;
       // Failed navigation must not resume at a question the user never reached.
       if (draftRef.current) change({ current_index: index });
       setSaveState('error');
       return false;
     } finally {
-      navigatingRef.current = false;
-      if (mounted.current) setNavigating(false);
+      if (draftRef.current?.id === draftId) {
+        navigatingRef.current = false;
+        if (mounted.current) setNavigating(false);
+      }
     }
   };
   const navigationRef = useRef(navigate);
@@ -926,7 +1007,6 @@ export default function BatchPracticeWorkspace({
     ? Math.max(0, Math.ceil((Date.parse(draft.deadline) - tick) / 1000))
     : (draftRef.current?.elapsed_seconds ?? attempt?.elapsed_seconds ?? 0);
   const imageAnswer = parseImageAnswerEnvelope(answers[current?.id] ?? '');
-  const question = useMemo(() => current ? asPracticeQuestion(current) : null, [current]);
 
   const changeAnswer = (value: string) => {
     const latest = draftRef.current;
@@ -938,14 +1018,20 @@ export default function BatchPracticeWorkspace({
     });
   };
   const toggleFavorite = async () => {
-    if (!current || readOnly || busy || favoriteRef.current || result?.source_available === false) return;
+    if (!current || !question || !live || busy || favoriteRef.current) return;
     favoriteRef.current = true;
     setBusy(true);
     try {
-      const updated = await invoke<{ is_favorite: boolean }>('qbank_toggle_favorite', { questionId: current.id });
-      setFavorites(values => ({ ...values, [current.id]: updated.is_favorite }));
-      callbackRef.current?.();
-    } catch (error) { setError(getErrorMessage(error)); }
+      const { source, saved } = await saveQuestionMetadata(question, current.exam_id, { favorite: !live.is_favorite });
+      if (mounted.current && activeSource.current === current.id) {
+        sourceRead.current += 1;
+        setSourceLookup({ questionId: current.id, value: source });
+      }
+      if (saved) callbackRef.current?.();
+      else showGlobalNotification('error', t('exam_sheet:errors.toggle_favorite_failed'));
+    } catch {
+      showGlobalNotification('error', t('exam_sheet:errors.toggle_favorite_failed'));
+    }
     finally { favoriteRef.current = false; setBusy(false); }
   };
   const atEnd = !!draft && nextIndex == null;
@@ -957,7 +1043,7 @@ export default function BatchPracticeWorkspace({
     else if (draft) setConfirmOpen(true);
   };
   const shortcutOptions: PracticeShortcutOptions = {
-    enabled: !isSmallScreen && isActive !== false && !loading && hasFilteredMatch && !!current && !busy && !uploading && !navigating && !confirmOpen && !ungradedOpen && !sheetOpen && !drawerOpen &&
+    enabled: !isSmallScreen && isActive !== false && !loading && hasFilteredMatch && !!current && !busy && !uploading && !navigating && !confirmOpen && !ungradedOpen && !drawerOpen &&
       !(draft?.deadline && Date.parse(draft.deadline) <= tick),
     rootRef,
     optionKeys: question?.options?.map(option => option.key),
@@ -968,7 +1054,7 @@ export default function BatchPracticeWorkspace({
       previous: previousIndex != null ? () => { void navigate(previousIndex); } : undefined,
       next: nextIndex != null ? () => { void navigate(nextIndex); } : undefined,
       primary: !attempt || nextIndex != null ? advance : undefined,
-      favorite: !readOnly && result?.source_available !== false ? () => { void toggleFavorite(); } : undefined,
+      favorite: canFavorite ? () => { void toggleFavorite(); } : undefined,
       ...(!attempt && !readOnly ? {
         selectOption: question && ['single_choice', 'multiple_choice', 'indefinite_choice'].includes(question.questionType) ? (key: string) => {
           if (question.questionType === 'single_choice') changeAnswer(key);
@@ -1045,8 +1131,10 @@ export default function BatchPracticeWorkspace({
               aria-current={i === index ? 'true' : undefined}
               disabled={navigating || busy || uploading}
               onClick={async () => {
+                const paper = surfaceId.current;
                 const moved = await navigate(i);
-                if (moved && drawerOpen && drawerRef.current) returnFocus.current = questionRef.current;
+                if (!mounted.current || surfaceId.current !== paper) return;
+                if (moved) returnFocus.current = questionRef.current;
                 setSheetOpen(false);
               }}
               className={cn(
@@ -1133,12 +1221,22 @@ export default function BatchPracticeWorkspace({
   const useShellMobileHeader = Boolean(mobileSubviewEnabled && hasMobileSubviewHost);
   const useDialogHeader = isSmallScreen && hideBackButton;
 
+  const pendingRestart = useRef<{ source: string; id: string } | null>(null);
   const handleRestartPractice = useCallback(async () => {
-    if (!attempt || !await flushForExit()) return;
+    if (!attempt || busyRef.current || navigatingRef.current) return;
+    // Claim the action before awaiting the unsaved-answer dialog.
+    busyRef.current = true;
     setBusy(true);
     try {
-      const next = await practiceApi.create({
-        id: newPracticeId(),
+      if (!await flushForExit() || !mounted.current || surfaceId.current !== attempt.id) return;
+      // Retry the same ID if both the create reply and recovery reads failed.
+      // The host reopens this draft with its original deadline.
+      if (pendingRestart.current?.source !== attempt.id) {
+        pendingRestart.current = { source: attempt.id, id: newPracticeId() };
+      }
+      const restartId = pendingRestart.current.id;
+      const next = await openPractice({
+        id: restartId,
         scope_id: attempt.scope_id,
         title: attempt.title,
         mode: attempt.mode,
@@ -1147,14 +1245,17 @@ export default function BatchPracticeWorkspace({
         paper_id: attempt.paper_id ?? undefined,
         duration_seconds: attempt.duration_seconds ?? undefined,
       });
-      installDraft(next);
+      if (!mounted.current || surfaceId.current !== attempt.id) return;
+      pendingRestart.current = null;
+      installPaper(next);
       callbackRef.current?.();
     } catch (error) {
-      setError(getErrorMessage(error));
+      if (mounted.current && surfaceId.current === attempt.id) setError(getErrorMessage(error));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
-  }, [attempt, flushForExit, installDraft]);
+  }, [attempt, flushForExit, installPaper]);
 
   if (loading)
     return (
@@ -1309,7 +1410,7 @@ export default function BatchPracticeWorkspace({
           data-testid="batch-desktop-toolbar"
           className={cn(
             '@container flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto scrollbar-none border-b border-border/35 bg-background/95 px-2.5',
-            hideBackButton ? 'h-12 pl-12' : 'h-10',
+            hideBackButton ? 'h-12 pl-12' : 'h-10 [@media(pointer:coarse)]:h-12',
           )}
         >
           {!hideBackButton && (
@@ -1321,10 +1422,7 @@ export default function BatchPracticeWorkspace({
               title={t('common:back')}
               disabled={busy || uploading || navigating}
               onClick={() => void leave()}
-              className={cn(
-                '!h-7 !w-7 !min-h-0 !min-w-0 shrink-0 !p-0 text-muted-foreground hover:text-foreground',
-                coarseHitClassFor28,
-              )}
+              className="!h-7 !w-7 shrink-0 !p-0 text-muted-foreground hover:text-foreground"
             >
               <ArrowLeft size={16} />
             </DsButton>
@@ -1401,10 +1499,7 @@ export default function BatchPracticeWorkspace({
                         size="icon"
                         iconOnly
                         aria-label={t('editor.shortcuts')}
-                        className={cn(
-                          '!h-7 !w-7 !min-h-0 !min-w-0 shrink-0 !p-0 text-muted-foreground hover:text-foreground',
-                          coarseHitClassFor28,
-                        )}
+                        className="!h-7 !w-7 shrink-0 !p-0 text-muted-foreground hover:text-foreground"
                       >
                         <Keyboard size={16} />
                       </DsButton>
@@ -1434,10 +1529,7 @@ export default function BatchPracticeWorkspace({
               aria-label={t('batch.answerSheet')}
               aria-expanded={sheetOpen}
               onClick={toggleSheet}
-              className={cn(
-                '!h-7 !min-h-0 shrink-0 gap-1 !px-2 text-xs text-muted-foreground hover:text-foreground',
-                coarseHitClassFor28,
-              )}
+              className="!h-7 shrink-0 gap-1 !px-2 text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:min-w-[var(--touch-target-size)]"
             >
               <ListNumbers size={15} />
               <span className="hidden @[680px]:inline">{t('batch.answerSheet')}</span>
@@ -1447,7 +1539,7 @@ export default function BatchPracticeWorkspace({
                 size="sm"
                 disabled={busy || uploading || navigating}
                 onClick={() => setConfirmOpen(true)}
-                className={cn('!h-7 !min-h-0 shrink-0 gap-1 !px-2.5 text-xs', coarseHitClassFor28)}
+                className="!h-7 shrink-0 gap-1 !px-2.5 text-xs"
               >
                 {busy ? (
                   <CircleNotch size={14} className="animate-spin motion-reduce:animate-none" />
@@ -1464,10 +1556,7 @@ export default function BatchPracticeWorkspace({
                 disabled={busy}
                 aria-label={t('batch.restart')}
                 onClick={() => void handleRestartPractice()}
-                className={cn(
-                  '!h-7 !min-h-0 shrink-0 gap-1 rounded-md border border-border/50 bg-foreground/[0.03] !px-2 text-xs font-medium text-foreground hover:bg-foreground/[0.07]',
-                  coarseHitClassFor28,
-                )}
+                className="!h-7 shrink-0 gap-1 rounded-md border border-border/50 bg-foreground/[0.03] !px-2 text-xs font-medium text-foreground hover:bg-foreground/[0.07]"
               >
                 <ArrowClockwise size={14} />
                 {t('batch.restart')}
@@ -1582,7 +1671,7 @@ export default function BatchPracticeWorkspace({
               </DsButton>
             </div>
           ) : (
-          <div className="mx-auto w-full max-w-[46rem] space-y-4 sm:space-y-5">
+          <div className="mx-auto w-full min-w-0 max-w-[46rem] space-y-4 [overflow-wrap:anywhere] sm:space-y-5">
             <div className="flex items-center gap-2">
               <span className="font-mono text-xs font-medium tabular-nums text-muted-foreground">
                 {t('batch.originalNumber', { index: index + 1 })}
@@ -1590,14 +1679,14 @@ export default function BatchPracticeWorkspace({
               <span className="mr-auto text-xs text-muted-foreground">
                 {t(`questionType.${question.questionType}`)}
               </span>
-              {!readOnly && result?.source_available !== false && (
+              {canFavorite && (
                 <DsButton variant="ghost" size="icon" iconOnly
                   aria-label={t('editor.favorite')} title={t('editor.favorite')}
-                  aria-pressed={favorites[question.id] ?? current.is_favorite}
+                  aria-pressed={live?.is_favorite}
                   disabled={busy}
                   onClick={() => void toggleFavorite()}
                   className="!h-9 !w-9 sm:!h-7 sm:!w-7 text-muted-foreground hover:text-foreground">
-                  <Star size={15} weight={(favorites[question.id] ?? current.is_favorite) ? 'fill' : 'regular'} className={(favorites[question.id] ?? current.is_favorite) ? 'text-warning' : undefined} />
+                  <Star size={15} weight={live?.is_favorite ? 'fill' : 'regular'} className={live?.is_favorite ? 'text-warning' : undefined} />
                 </DsButton>
               )}
               {!attempt && (
@@ -1777,8 +1866,23 @@ export default function BatchPracticeWorkspace({
                     </div>
                   );
                 })()}
-                {result && (!result.source_available || liveSourceAvailable[question.id] === false) && (
+                {result && (!result.source_available || live === null) && (
                   <p className="text-xs text-muted-foreground">{t('batch.sourceUnavailable')}</p>
+                )}
+                {result?.source_available && liveSource === 'failed' && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <p role="status">{t('exam_sheet:practiceSourceReadFailed')}</p>
+                    <DsButton
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setSourceLookup(undefined);
+                        void loadSource(question.id).catch(() => {});
+                      }}
+                    >
+                      {t('common:retry')}
+                    </DsButton>
+                  </div>
                 )}
                 {compactAnswer ? (
                   <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
@@ -1794,7 +1898,7 @@ export default function BatchPracticeWorkspace({
                   <div className="min-w-0 rounded-xl border border-border/40 bg-card/40 p-3.5">
                     <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">{t('batch.yourAnswer')}</h4>
                     {imageAnswer ? (
-                      <ImageAnswerDisplay images={imageAnswer.images} text={imageAnswer.text} />
+                      <ImageAnswerDisplay images={imageAnswer.images} text={practiceAnswerText(question, imageAnswer.text)} />
                     ) : hasAnswer(answers[question.id]) ? (
                       <div className="text-sm text-foreground">
                         <MarkdownRenderer
@@ -1843,7 +1947,9 @@ export default function BatchPracticeWorkspace({
                   key={`${attempt.id}:${question.id}`}
                   questionId={question.id}
                   explanation={question.explanation}
-                  aiFeedback={aiFeedback[question.id]}
+                  aiFeedback={live?.ai_feedback}
+                  writeTargetExplanation={live?.explanation ?? ''}
+                  updatedAt={live?.updated_at}
                   defaultExpanded
                   allowExplanationWrite={true}
                   onRefreshQuestion={canAnalyze ? refreshExplanation : undefined}
@@ -1974,6 +2080,7 @@ export default function BatchPracticeWorkspace({
                         const updated = await practiceApi.retry(attempt.id, question.id);
                         attemptMutationVersionRef.current += 1;
                         setAttempt(updated);
+                        setError(null);
                       } catch (error) {
                         suppressCompletionToastRef.current = false;
                         setError(getErrorMessage(error));
@@ -2014,6 +2121,7 @@ export default function BatchPracticeWorkspace({
                               },
                             }));
                             setAttempt(updated);
+                            setError(null);
                             callbackRef.current?.();
                           } catch (error) {
                             suppressCompletionToastRef.current = false;
@@ -2061,6 +2169,10 @@ export default function BatchPracticeWorkspace({
                           min={0}
                           max={100}
                           step={1}
+                          required
+                          disabled={busy}
+                          aria-invalid={!validScore}
+                          aria-describedby={validScore ? undefined : scoreHintId}
                           data-testid="practice-manual-override-score-input"
                           aria-label={t('batch.manualScoreInput')}
                           value={overrideScoreInput}
@@ -2076,7 +2188,7 @@ export default function BatchPracticeWorkspace({
                               )?.click();
                             }
                           }}
-                          className="h-8 w-20 rounded-md border border-border bg-background px-2 font-mono text-base sm:text-xs tabular-nums text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40"
+                          className="h-8 w-20 rounded-md border border-border bg-background px-2 font-mono text-base tabular-nums text-foreground focus:outline-none focus:ring-2 focus:ring-primary/40 aria-[invalid=true]:border-destructive lg:text-xs [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] [@media(pointer:coarse)]:text-base"
                         />
                         {(
                           [
@@ -2105,14 +2217,10 @@ export default function BatchPracticeWorkspace({
                           type="button"
                           variant="ghost"
                           size="sm"
-                          disabled={busy}
+                          disabled={busy || !validScore}
                           data-testid="practice-manual-override-save"
                           onClick={async () => {
-                            const trimmedInput = overrideScoreInput.trim();
-                            const parsed = trimmedInput === '' ? 0 : Number(trimmedInput);
-                            const clampedScore = Number.isFinite(parsed)
-                              ? Math.max(0, Math.min(100, Math.round(parsed)))
-                              : 0;
+                            if (!validScore) return;
                             const prevScore = result?.score ?? null;
                             const prevStatus = result?.status ?? null;
                             const existingPersisted = parsePracticeManualOverride(result?.feedback);
@@ -2123,8 +2231,8 @@ export default function BatchPracticeWorkspace({
                               const updated = await practiceApi.grade(
                                 attempt.id,
                                 question.id,
-                                clampedScore >= 80,
-                                clampedScore,
+                                overrideScore >= 80,
+                                overrideScore,
                               );
                               attemptMutationVersionRef.current += 1;
                               const key = `${attempt.id}:${question.id}`;
@@ -2132,8 +2240,8 @@ export default function BatchPracticeWorkspace({
                               setLocalOverrideMeta((prev) => ({
                                 ...prev,
                                 [key]: {
-                                  score: updatedResult?.score ?? clampedScore,
-                                  status: updatedResult?.status ?? (clampedScore === 0 ? 'incorrect' : clampedScore >= 80 ? 'correct' : 'partial'),
+                                  score: updatedResult?.score ?? overrideScore,
+                                  status: updatedResult?.status ?? (overrideScore === 0 ? 'incorrect' : overrideScore >= 80 ? 'correct' : 'partial'),
                                   originalScore:
                                     existingPersisted?.originalScore
                                     ?? prev[key]?.originalScore
@@ -2145,6 +2253,7 @@ export default function BatchPracticeWorkspace({
                                 },
                               }));
                               setAttempt(updated);
+                              setError(null);
                               setOverrideOpen(false);
                               showGlobalNotification(
                                 'success',
@@ -2171,18 +2280,26 @@ export default function BatchPracticeWorkspace({
                         >
                           {t('common:cancel')}
                         </DsButton>
+                        {!validScore && (
+                          <p id={scoreHintId} role="alert" className="w-full text-destructive">
+                            {t('exam_sheet:manualScoreInvalid')}
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>
                 )}
                 <QuestionFollowUpBar
                   key={question.id}
-                  question={question}
+                  question={live ? { ...question, tags: live.tags } : question}
                   examId={current.exam_id || attempt.scope_id}
                   userAnswer={answers[question.id]}
                   isCorrect={result?.is_correct}
                   readOnly={readOnly}
-                  sourceAvailable={result?.source_available !== false}
+                  sourceAvailable={canAnalyze}
+                  onSourceChange={source => {
+                    setSourceLookup(previous => previous?.value === live ? { questionId: question.id, value: source } : previous);
+                  }}
                 />
               </div>
             )}
@@ -2265,7 +2382,7 @@ export default function BatchPracticeWorkspace({
             aria-label={t('batch.answerSheet')}
             className="flex h-full w-72 max-w-[84%] flex-col border-l border-border/50 bg-background shadow-xl"
           >
-            <div className="flex h-10 shrink-0 items-center justify-between border-b border-border/35 px-3.5">
+            <div className="flex h-10 shrink-0 items-center justify-between border-b border-border/35 px-3.5 [@media(pointer:coarse)]:h-12">
               <span className="text-xs font-semibold text-foreground">{t('batch.answerSheet')}</span>
               <DsButton
                 type="button"
@@ -2296,7 +2413,7 @@ export default function BatchPracticeWorkspace({
             const item = questions[index];
             if (!item) return null;
             const image = parseImageAnswerEnvelope(answer);
-            const text = image ? image.text : practiceAnswerText(asPracticeQuestion(item), answer);
+            const text = practiceAnswerText(asPracticeQuestion(item), image?.text ?? answer);
             return (
               <div key={item.id} className="mt-3 rounded-xl border border-border/50 p-3">
                 <div className="flex items-center justify-between gap-2 text-sm font-medium">
@@ -2319,7 +2436,7 @@ export default function BatchPracticeWorkspace({
                   )}
                 </div>
                 {image ? (
-                  <ImageAnswerDisplay images={image.images} text={image.text} />
+                  <ImageAnswerDisplay images={image.images} text={text} />
                 ) : (
                   <p className="select-text whitespace-pre-wrap break-words text-sm">
                     {text || t('batch.localAnswerCleared')}

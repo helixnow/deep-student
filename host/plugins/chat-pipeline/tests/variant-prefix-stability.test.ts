@@ -362,7 +362,7 @@ describe('variant-run-single KV-cache prefix stability', () => {
       },
       model2: {
         callUnifiedModel2Stream: async (input: UnifiedModel2StreamInput) => {
-          sentRequests.push(structuredClone({ ...input, sink: null, window: null }) as unknown as UnifiedModel2StreamInput);
+          sentRequests.push(structuredClone({ ...input, isDeliveryCurrent: undefined, sink: null, window: null }) as unknown as UnifiedModel2StreamInput);
           const hooks = registeredHooks.get(input.streamEvent);
           round += 1;
           if (round <= 3) {
@@ -391,7 +391,10 @@ describe('variant-run-single KV-cache prefix stability', () => {
       readSetting: () => null,
       owner: { getSessionMessageIdsWithConn: () => [], getMessagesByIdsWithConn: () => [] } as never,
       createManager: () => ({} as never),
-      history: { loadVariantChatHistory: async () => structuredClone(baseHistory) } as never,
+      history: {
+        loadVariantChatHistory: async () => structuredClone(baseHistory),
+        evidence: { verifyPayload: () => true, current: (_session: string, resourceId: string) => ({ resourceId, revision: 'current' }) },
+      } as never,
       compilePorts: {
         resolveCanonicalImages: async () => [],
         observeImages: async () => '',
@@ -402,7 +405,9 @@ describe('variant-run-single KV-cache prefix stability', () => {
         advertisement: null,
         executeToolCalls: async (calls: readonly { id: string; name: string; arguments: unknown }[]) => calls.map(call => ({
           toolCallId: call.id, blockId: `blk_${call.id}`, toolName: call.name,
-          input: call.arguments, output: { ok: true }, success: true,
+          input: call.arguments, output: call.name === 'builtin-rag_search'
+            ? { sources: [{ evidence: { resourceId: 'res_pages', revision: 'current', payloadHash: 'page' } }] }
+            : { ok: true }, success: true,
         })),
       } as never,
       connection: () => ({} as never),

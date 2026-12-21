@@ -21,7 +21,7 @@ import { resolve } from 'node:path';
 const read = (relativePath: string) =>
   readFileSync(resolve(process.cwd(), relativePath), 'utf8');
 
-const coordinatorSource = read('src/app/navigation/androidBackCoordinator.ts');
+const coordinatorSource = read('src/platform/navigation/backHandlers.ts');
 const appMenuSource = read('src/components/ui/app-menu/AppMenu.tsx');
 const inputBarSource = read('src/features/chat/components/input-bar/InputBarUI.tsx');
 
@@ -48,7 +48,7 @@ describe('coordinator dispatch order: same priority, LIFO', () => {
 describe('AppMenu registers an overlay-tier back handler while open', () => {
   it('imports the coordinator API', () => {
     expect(appMenuSource).toMatch(
-      /import\s*\{[^}]*registerBackHandler[^}]*\}\s*from\s*'@\/app\/navigation\/androidBackCoordinator'/,
+      /import\s*\{[^}]*registerBackHandler[^}]*\}\s*from\s*'@\/platform\/navigation\/backHandlers'/,
     );
   });
 

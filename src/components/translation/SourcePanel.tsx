@@ -4,7 +4,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor24, coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { Textarea } from '../ui/shad/Textarea';
 import { CommonTooltip } from '../shared/CommonTooltip';
-import { FileArrowUp, Lightning, TextAa, Trash, X } from '@phosphor-icons/react';
+import { CircleNotch, FileArrowUp, Lightning, TextAa, Trash, X } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import UnifiedDragDropZone, { FILE_TYPES } from '../shared/UnifiedDragDropZone';
 
@@ -12,11 +12,13 @@ interface SourcePanelProps {
     split?: boolean;
     sourceText: string;
     setSourceText: (text: string) => void;
+    onCompositionChange?: (composing: boolean) => void;
     sourceMaxChars?: number;
     isSourceOverLimit?: boolean;
     editingTarget?: boolean;
     hasTranslation?: boolean;
     isTranslating: boolean;
+    isImporting?: boolean;
     onFilesDropped: (files: File[]) => void;
     onClear: () => void;
     onTranslate: () => void;
@@ -48,11 +50,13 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
     split = false,
     sourceText,
     setSourceText,
+    onCompositionChange,
     sourceMaxChars,
     isSourceOverLimit,
     editingTarget = false,
     hasTranslation = false,
     isTranslating,
+    isImporting = false,
     onFilesDropped,
     onClear,
     onTranslate,
@@ -68,6 +72,7 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
 
     // ===== 自动聚焦（合并转发 ref，触屏跳过避免键盘弹出） =====
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
     const setTextareaRef = useCallback((node: HTMLTextAreaElement | null) => {
         textareaRef.current = node;
         if (typeof ref === 'function') ref(node);
@@ -90,6 +95,17 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
     // ===== 内联清空确认（替代模态确认框） =====
     const [confirmingClear, setConfirmingClear] = useState(false);
     const confirmTimerRef = useRef<number | null>(null);
+    const mobileClearRef = useRef<HTMLButtonElement>(null);
+    const desktopClearRef = useRef<HTMLButtonElement>(null);
+    const clearOrigin = useRef<typeof mobileClearRef | null>(null);
+
+    useEffect(() => {
+        const origin = clearOrigin.current;
+        if (!origin) return;
+        // Focus the safe action in the same toolbar, without stealing focus back after a timeout.
+        if (confirmingClear || document.activeElement === document.body) origin.current?.focus();
+        if (!confirmingClear) clearOrigin.current = null;
+    }, [confirmingClear]);
 
     const dismissClearConfirm = useCallback(() => {
         setConfirmingClear(false);
@@ -99,7 +115,8 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
         }
     }, []);
 
-    const requestClear = useCallback(() => {
+    const requestClear = useCallback((origin: typeof mobileClearRef) => {
+        clearOrigin.current = origin;
         setConfirmingClear(true);
         if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
         confirmTimerRef.current = window.setTimeout(() => {
@@ -169,11 +186,17 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
         </span>
     );
 
-    const clearControl = editingTarget ? null : confirmingClear ? (
+    const clearControl = (buttonRef: typeof mobileClearRef) => editingTarget ? null : confirmingClear ? (
         <div
             className="flex items-center gap-1 rounded-md bg-destructive/10 pl-2 pr-0.5 py-0.5 text-xs text-destructive"
             role="alertdialog"
             aria-label={t('translation:panel_ux.clear_confirm')}
+            onKeyDown={event => {
+                if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+                event.preventDefault();
+                event.stopPropagation();
+                dismissClearConfirm();
+            }}
         >
             <span className="whitespace-nowrap">{t('translation:panel_ux.clear_confirm')}</span>
             <DsButton
@@ -187,6 +210,7 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
             <DsButton
                 variant="ghost"
                 size="icon"
+                ref={buttonRef}
                 onClick={dismissClearConfirm}
                 className={cn(coarseHitClassFor24, 'h-6 w-6 text-destructive/70 hover:text-destructive [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0')}
                 aria-label={t('common:cancel')}
@@ -199,7 +223,8 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
             <DsButton
                 variant="ghost"
                 size="icon"
-                onClick={requestClear}
+                ref={buttonRef}
+                onClick={() => requestClear(buttonRef)}
                 disabled={isTranslating || (!sourceText && !hasTranslation)}
                 className={cn(coarseHitClassFor28, 'h-7 w-7 [@media(pointer:coarse)]:!min-h-0 [@media(pointer:coarse)]:!min-w-0 text-muted-foreground/60 hover:text-destructive')}
                 aria-label={t('translation:actions.clear')}
@@ -221,7 +246,7 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                     {charCounter}
                 </span>
                 <div className="flex flex-1 items-center justify-end gap-0.5 shrink-0">
-                    {(sourceText || hasTranslation) && !isTranslating && clearControl}
+                    {(sourceText || hasTranslation) && !isTranslating && clearControl(mobileClearRef)}
                     {confirmingClear ? null : isTranslating ? (
                         <DsButton
                             variant="ghost"
@@ -238,7 +263,7 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                             variant="ghost"
                             size="sm"
                             onClick={onTranslate}
-                            disabled={editingTarget || !sourceText.trim()}
+                            disabled={isImporting || editingTarget || !sourceText.trim()}
                             className={cn(coarseHitClassFor32, 'h-8 [@media(pointer:coarse)]:!min-h-0 px-2 text-primary font-medium')}
                         >
                             {t('translation:actions.translate')}
@@ -248,7 +273,21 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
             </div>
 
             {/* 输入区 */}
-            <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
+            <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden" aria-busy={isImporting}>
+                <input
+                    ref={fileInputRef}
+                    type="file"
+                    hidden
+                    accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp"
+                    onChange={event => {
+                        const file = event.currentTarget.files?.[0];
+                        event.currentTarget.value = '';
+                        if (!file) return;
+                        // The empty-state trigger disappears when parsing succeeds.
+                        if (!isCoarsePointer()) textareaRef.current?.focus({ preventScroll: true });
+                        onFilesDropped([file]);
+                    }}
+                />
                 <UnifiedDragDropZone
                     zoneId="translate-upload"
                     onFilesDropped={onFilesDropped}
@@ -261,6 +300,9 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                         ref={setTextareaRef}
                         value={sourceText}
                         onChange={(e) => setSourceText(e.target.value)}
+                        onCompositionStart={() => onCompositionChange?.(true)}
+                        onCompositionEnd={() => onCompositionChange?.(false)}
+                        onBlur={() => onCompositionChange?.(false)}
                         onPaste={handlePaste}
                         placeholder={t('translation:source_section.placeholder')}
                         data-translation-scroll="source"
@@ -272,6 +314,19 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                 {/* 空状态引导：示例快捷入口 + 拖拽提示（不拦截输入区点击） */}
                 {!sourceText && !isTranslating && (
                     <div className="mx-4 mb-2 flex max-h-[58%] shrink-0 flex-wrap items-center gap-x-3 gap-y-1 overflow-y-auto ui-fade-in">
+                        <DsButton
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            disabled={editingTarget}
+                            className="max-w-full gap-1.5 px-1 text-xs text-primary [@media(pointer:coarse)]:!min-h-11"
+                        >
+                            {isImporting
+                                ? <CircleNotch size={15} aria-hidden="true" className="animate-spin motion-reduce:animate-none" />
+                                : <FileArrowUp size={15} aria-hidden="true" />}
+                            {t('translation:source_section.upload_file')}
+                        </DsButton>
                         <span className="flex items-center gap-1.5 text-xs text-muted-foreground/70 select-none">
                             <Lightning size={12} className="shrink-0" />
                             {t('translation:workbench_core.samples_label')}
@@ -296,7 +351,6 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                             ))}
                         </div>
                         <span className="hidden md:flex basis-full items-center gap-1.5 text-xs text-muted-foreground/50 select-none">
-                            <FileArrowUp size={12} className="shrink-0" />
                             {t('translation:workbench_core.drop_hint_inline')}
                         </span>
                     </div>
@@ -329,7 +383,7 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                             <span className="truncate">{charCounter}</span>
                         </span>
                     )}
-                    {clearControl}
+                    {clearControl(desktopClearRef)}
                 </div>
                 {isTranslating ? (
                     <DsButton
@@ -347,7 +401,7 @@ export const SourcePanel = React.forwardRef<HTMLTextAreaElement, SourcePanelProp
                         variant="primary"
                         size="sm"
                         onClick={onTranslate}
-                        disabled={editingTarget || !sourceText.trim()}
+                        disabled={isImporting || editingTarget || !sourceText.trim()}
                         className={split ? cn('shrink-0 !h-7 px-2', confirmingClear && 'hidden') : 'min-w-[108px]'}
                         title={`${t('translation:actions.translate')} · ${TRANSLATE_SHORTCUT}`}
                     >

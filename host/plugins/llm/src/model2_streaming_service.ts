@@ -13,7 +13,7 @@ import { runWithFailover } from './routing.ts';
 import { chatMessagesRequireMultimodal } from './input_guard.ts';
 import { applyRuntimeReasoningOverrides } from './runtime_reasoning.ts';
 import { buildModel2Request, readModel2Setting, type WebSearchFallback } from './model2_request.ts';
-import { establishModel2, readModel2, emitModel2, model2Timestamp } from './model2_transport.ts';
+import { assertCurrentDelivery, establishModel2, readModel2, emitModel2, model2Timestamp } from './model2_transport.ts';
 import { delay } from './delay.ts';
 import { extractReasoningSections } from './model2_reasoning.ts';
 import { computeReasoningStateScope } from './reasoning_state_scope.ts';
@@ -53,6 +53,7 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
     const usage = runtime.usage();
     if (input.taskContext !== 'chat_v2' && !usage) throw AppError.configuration('统一流式用量记录需要 F3 llmUsage.recordLlmUsageCacheExtWithIdentity 服务');
     if (runtimeEnv('CHAT_V2_CACHE_DEBUG') === '1' && !usage) throw AppError.configuration('Prompt-cache 调试需要 F3 llmUsage.cacheDebugEnabled 服务');
+    assertCurrentDelivery(input);
     const body = await buildModel2Request(config, input, runtime.settings, runtime.mcp, runtime.webSearch());
     const requestBytes = utf8ByteLength(JSON.stringify(body));
     const started = performance.now();
@@ -72,6 +73,7 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
       }
       const prepared = await runtime.requests.prepareModel2Async(config, body, input.streamEvent, input.messageId ?? null,
         usage?.cacheDebugEnabled() ?? false);
+      assertCurrentDelivery(input);
       const persist = readModel2Setting(runtime.settings, 'debug.persist_logs') === 'true'
         ? { log_dir: runtime.log?.debugLogs.ensureDir() ?? join(runtime.dataDir, 'logs', 'debug-logs') } : null;
       // Observations include accessibility text as well as images. Neither belongs in debug logs or events.

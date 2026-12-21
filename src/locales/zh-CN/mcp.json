@@ -270,6 +270,8 @@
     "index_status": "查看索引状态",
     "learner_profile_get": "获取学习者画像",
     "learner_profile_update": "更新学习者画像",
+    "study_evidence": "核对学习依据",
+    "study_publish": "保存或撤回学习结论",
     "memory_rule_list": "查看常驻互动规则",
     "memory_rule_upsert": "保存常驻互动规则",
     "memory_rule_remove": "删除常驻互动规则",

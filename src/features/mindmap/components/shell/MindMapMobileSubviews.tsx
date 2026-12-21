@@ -8,6 +8,7 @@ import {
   ArrowsOutLineVertical,
   BookOpen,
   Check,
+  CornersOut,
   ClockCounterClockwise,
   EyeSlash,
   FileCode,
@@ -25,12 +26,14 @@ import {
   Presentation,
   SelectionPlus,
   ShareNetwork,
+  SlidersHorizontal,
   TextAa,
   Tray,
   TreeStructure,
   Upload,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -54,6 +57,7 @@ export interface MindMapMobileSubviewsProps {
   showMasteryOverlay: boolean;
   mobileFormatOpen?: boolean;
   onToggleMobileFormat?: () => void;
+  onFitView?: () => void;
   onOpenSearch: () => void;
   onEnterPresentation: () => void;
   onToggleMasteryOverlay: () => void;
@@ -111,6 +115,7 @@ const MobileMorePanel: React.FC<{
   showMasteryOverlay: boolean;
   mobileFormatOpen?: boolean;
   onToggleMobileFormat?: () => void;
+  onFitView?: () => void;
   onClose: () => void;
   onOpenMobileStructure: () => void;
   onOpenMobileStyle: () => void;
@@ -128,6 +133,7 @@ const MobileMorePanel: React.FC<{
   showMasteryOverlay,
   mobileFormatOpen = false,
   onToggleMobileFormat,
+  onFitView,
   onClose,
   onOpenMobileStructure,
   onOpenMobileStyle,
@@ -248,6 +254,13 @@ const MobileMorePanel: React.FC<{
         <MobileMenuGroup title={t('mindmap:menu.groupView', { defaultValue: '视图' })}>
           {isMindMapView && (
             <>
+              {onFitView && (
+                <MobileMenuRow
+                  icon={<CornersOut size={18} />}
+                  label={t('mindmap:contextMenu.fitView')}
+                  onClick={closeThen(onFitView)}
+                />
+              )}
               <MobileMenuRow
                 icon={<GitBranch size={18} />}
                 label={t('mindmap:toolbar.structure')}
@@ -436,6 +449,13 @@ const MobileMorePanel: React.FC<{
             onClick={closeThen(() => onExport('png'))}
           />
           <MobileMenuRow
+            icon={<SlidersHorizontal size={18} />}
+            label={t('mindmap:export.pngOptions')}
+            disabled={exportBusy}
+            testId="mm-export-png-options"
+            onClick={closeThen(() => onExport('png-options'))}
+          />
+          <MobileMenuRow
             icon={<FileSvg size={18} />}
             label={t('mindmap:export.exportPureSvg')}
             disabled={exportBusy}
@@ -468,6 +488,7 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
     showMasteryOverlay,
     mobileFormatOpen,
     onToggleMobileFormat,
+    onFitView,
     onOpenSearch,
     onEnterPresentation,
     onToggleMasteryOverlay,
@@ -505,34 +526,37 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
           </div>
         )}
 
-        {currentView !== 'outline' && overlayPanel === 'structure' && (
+        {currentView === 'mindmap' && (overlayPanel === 'structure' || overlayPanel === 'style') && (
           <div
-            className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]"
-            data-testid="mm-mobile-structure-subview"
+            className="mm-mobile-subview mm-mobile-preview-panel relative z-50 flex flex-col"
+            data-testid={`mm-mobile-${overlayPanel}-subview`}
             role="region"
-            aria-label={t('mindmap:selectStructure')}
+            aria-label={t(overlayPanel === 'structure' ? 'mindmap:selectStructure' : 'mindmap:toolbar.styleSettings')}
           >
+            <div className="mm-preview-actions">
+              <SegmentedControl<'structure' | 'style'>
+                ariaLabel={t('mindmap:toolbar.view')}
+                size="compact"
+                value={overlayPanel}
+                onValueChange={onOverlayPanelChange}
+                options={[
+                  { value: 'structure', label: t('mindmap:toolbar.structure') },
+                  { value: 'style', label: t('mindmap:toolbar.style') },
+                ]}
+              />
+              <DsButton variant="ghost" onClick={close} data-testid="mm-mobile-preview-done">
+                <Check size={18} weight="bold" />
+                {t('mindmap:touchEdit.done')}
+              </DsButton>
+            </div>
             <ScrollArea
+              key={overlayPanel}
               className="flex-1 min-h-0"
               viewportClassName="mm-mobile-subview-scroll p-2"
             >
-              <StructureSelector placement="inline" onSelect={close} />
-            </ScrollArea>
-          </div>
-        )}
-
-        {currentView !== 'outline' && overlayPanel === 'style' && (
-          <div
-            className="mm-mobile-subview absolute inset-0 z-50 md:hidden flex flex-col bg-[var(--mm-bg)]"
-            data-testid="mm-mobile-style-subview"
-            role="region"
-            aria-label={t('mindmap:toolbar.styleSettings')}
-          >
-            <ScrollArea
-              className="flex-1 min-h-0"
-              viewportClassName="mm-mobile-subview-scroll p-2"
-            >
-              <StyleSettings placement="inline" />
+              {overlayPanel === 'structure'
+                ? <StructureSelector placement="inline" />
+                : <StyleSettings placement="inline" />}
             </ScrollArea>
           </div>
         )}
@@ -544,6 +568,7 @@ export const MindMapMobileSubviews: React.FC<MindMapMobileSubviewsProps> = React
             showMasteryOverlay={showMasteryOverlay}
             mobileFormatOpen={mobileFormatOpen}
             onToggleMobileFormat={onToggleMobileFormat}
+            onFitView={onFitView}
             onClose={close}
             onOpenMobileStructure={() => onOverlayPanelChange('structure')}
             onOpenMobileStyle={() => onOverlayPanelChange('style')}

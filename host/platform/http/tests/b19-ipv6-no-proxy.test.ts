@@ -16,6 +16,14 @@ describe('IPv6 local model endpoints bypass the proxy', () => {
     })).toBe('http://127.0.0.1:7890');
   });
 
+  it('matches local subnets on address boundaries and combines both NO_PROXY variables', () => {
+    const env = { HTTP_PROXY: 'proxy.invalid:8080', NO_PROXY: '10.8.0.0/16', no_proxy: '2001:db8::/32' };
+    expect(proxyUrlFor('http://10.8.0.1/v1', env)).toBeNull();
+    expect(proxyUrlFor('http://10.80.0.1/v1', env)).toBe('http://proxy.invalid:8080');
+    expect(proxyUrlFor('http://[2001:db8:1::1]/', env)).toBeNull();
+    expect(proxyUrlFor('http://[2001:db9::1]/', env)).toBe('http://proxy.invalid:8080');
+  });
+
   it('sends a real IPv6 loopback request directly, not to the configured proxy', async () => {
     let proxyRequests = 0;
     const proxy = createServer((_request, response) => { proxyRequests++; response.end('proxy'); });

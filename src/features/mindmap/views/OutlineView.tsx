@@ -32,6 +32,7 @@ import {
   isOutlineCompositionActive,
   parseOutlineAltCollapseLevel,
   resolveGoalEntryOffset,
+  takeOutlineSelection,
 } from '../utils/outlineCaret';
 import {
   consumeOutlineResumeIntent,
@@ -46,6 +47,7 @@ import {
 } from '../utils/searchFilter';
 import { resolveVisibleFocusId } from '../utils/hideCompleted';
 import { copyNodesWithSystemClipboard } from '../hooks/mindMapClipboardActions';
+import { useImeCompositionGuard } from '../hooks/useImeCompositionGuard';
 import { useMindMapIsActive } from '../MindMapActiveContext';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import '../styles/outline-enhancements.css';
@@ -174,7 +176,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   const currentSearchIndex = useMindMapStore(state => state.currentSearchIndex);
   const searchFilterMode = useMindMapStore(state => state.searchFilterMode);
   const moveNodes = useMindMapStore(state => state.moveNodes);
-  const addNode = useMindMapStore(state => state.addNode);
+  const insertNode = useMindMapStore(state => state.addNode);
   const setFocusedNodeId = useMindMapStore(state => state.setFocusedNodeId);
   const addNodeRef = useMindMapStore(state => state.addNodeRef);
   const selection = useMindMapStore(state => state.selection);
@@ -191,6 +193,25 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
 
   const isCoarsePointer = useSharedOutlineCoarsePointer();
 
+  // 触屏上恢复焦点只定位行。仅本次大纲内的新增和键盘操作可以请求打开编辑器。
+  const pendingEditRef = useRef<string | null>(null);
+  const requestEdit = useCallback((id: string, offset: number) => {
+    pendingEditRef.current = id;
+    caret.requestOutlineCaret(id, offset);
+  }, [caret]);
+  const takeEditRequest = useCallback((id: string) => {
+    if (pendingEditRef.current !== id) return false;
+    pendingEditRef.current = null;
+    return true;
+  }, []);
+  const addNode = useCallback((parentId: string, index?: number) => {
+    const id = insertNode(parentId, index);
+    // 搜索过滤可能已将焦点移回匹配项，不能留下稍后选中时才生效的编辑请求。
+    pendingEditRef.current = id && storeApi.getState().focusedNodeId === id ? id : null;
+    return id;
+  }, [insertNode, storeApi]);
+  const { onCompositionStart, onCompositionEnd, isComposingKeyEvent } = useImeCompositionGuard();
+
   const [activeId, setActiveId] = useState<UniqueIdentifier | null>(null);
   const [dragGroupIds, setDragGroupIds] = useState<string[]>([]);
   const [previewExpanded, setPreviewExpanded] = useState<ReadonlySet<string> | null>(null);
@@ -203,6 +224,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   touchSelectModeRef.current = touchSelectMode;
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const touchEditHostRef = useRef<HTMLDivElement>(null);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
 
@@ -371,13 +393,16 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     return allFlatNodes.filter(fn => !dragHiddenIds.has(fn.id));
   }, [allFlatNodes, dragHiddenIds]);
 
+  // 只有拖拽隐藏后代时，画面中的行和完整列表才需要不同的索引。
   const flatNodeById = useMemo(
-    () => new Map(flatNodes.map((node) => [node.id, node])),
-    [flatNodes],
+    () => flatNodes === allFlatNodes ? allFlatNodeById : new Map(flatNodes.map((node) => [node.id, node])),
+    [flatNodes, allFlatNodes, allFlatNodeById],
   );
   const flatNodeIndexById = useMemo(
-    () => new Map(flatNodes.map((node, index) => [node.id, index])),
-    [flatNodes],
+    () => flatNodes === allFlatNodes
+      ? allFlatNodeIndexById
+      : new Map(flatNodes.map((node, index) => [node.id, index])),
+    [flatNodes, allFlatNodes, allFlatNodeIndexById],
   );
 
   const allFlatNodesRef = useRef(allFlatNodes);
@@ -695,6 +720,18 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     const prevFocus = prevContinuityFocusRef.current;
     const isMountOrExternalFocusChange = prevFocus !== focusedNodeId;
     prevContinuityFocusRef.current = focusedNodeId;
+    if (pendingEditRef.current !== focusedNodeId || (focusedNodeId && searchPathIds && !flatNodeIndexById.has(focusedNodeId))) {
+      pendingEditRef.current = null;
+    }
+
+    // 触屏恢复不挂载输入框，将跨视图的选区收回当前实例，避免被其他大纲消费。
+    if (isCoarsePointer && focusedNodeId && isMountOrExternalFocusChange) {
+      const resuming = prevFocus === undefined
+        ? resumeIntentRef.current
+        : consumeOutlineResumeIntent(focusedNodeId);
+      const range = resuming && takeOutlineSelection(focusedNodeId);
+      if (range) caret.requestOutlineSelection(focusedNodeId, range.start, range.end);
+    }
 
     if (!focusedNodeId || searchPathIds !== null) {
       pendingCenterAfterExpandRef.current = null;
@@ -737,6 +774,8 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   }, [
     focusedNodeId,
     flatNodeIndexById,
+    caret,
+    isCoarsePointer,
     hasExplicitScrollContinuity,
     isIndexVisibleInScrollRange,
     reciteMode,
@@ -747,7 +786,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
 
   // 移动端虚拟键盘弹起适配
   useEffect(() => {
-    if (!window.matchMedia?.('(pointer: coarse)').matches) return;
+    if (!isCoarsePointer) return;
     const vv = window.visualViewport;
     if (!vv) return;
     const handleResize = () => {
@@ -762,7 +801,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     };
     vv.addEventListener('resize', handleResize);
     return () => vv.removeEventListener('resize', handleResize);
-  }, []);
+  }, [isCoarsePointer]);
 
   useEffect(() => {
     if (!virtualEnabled || !viewportEl) return;
@@ -868,9 +907,13 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       searchOptions: searchOptions ?? {},
       excerptById,
       caret,
+      addNode,
+      requestEdit,
+      takeEditRequest,
       measureRowRef,
+      touchEditHostRef,
     }),
-    [reciteMode, isCoarsePointer, searchOptions, excerptById, caret, measureRowRef],
+    [reciteMode, isCoarsePointer, searchOptions, excerptById, caret, addNode, requestEdit, takeEditRequest, measureRowRef],
   );
 
   const outlineKeyboardActive = useMindMapIsActive();
@@ -958,7 +1001,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     if (!outlineKeyboardActive || reciteMode) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      if (isOutlineCompositionActive(e)) return;
+      if (isComposingKeyEvent(e)) return;
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if (
         globalThis.document.querySelector(
@@ -980,18 +1023,19 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       if (list.length === 0) return;
       e.preventDefault();
       const entry = e.key === 'ArrowUp' ? list[list.length - 1] : list[0];
+      if (isCoarsePointer) requestEdit(entry.id, 0);
       setFocusedNodeId(entry.id);
     };
     globalThis.document.addEventListener('keydown', handleKeyDown);
     return () => globalThis.document.removeEventListener('keydown', handleKeyDown);
-  }, [outlineKeyboardActive, reciteMode, setFocusedNodeId, storeApi]);
+  }, [outlineKeyboardActive, reciteMode, isCoarsePointer, isComposingKeyEvent, requestEdit, setFocusedNodeId, storeApi]);
 
   // 有焦点但输入框未挂载/未聚焦时：Enter = 同级，Tab/Shift+Tab = 缩进/反缩进
   useEffect(() => {
     if (!outlineKeyboardActive || reciteMode) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      if (isOutlineCompositionActive(e)) return;
+      if (isComposingKeyEvent(e)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (
         globalThis.document.querySelector(
@@ -1029,29 +1073,32 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
         return;
       }
 
-      if (e.shiftKey) return;
+      // Esc 后的首个 Enter 由行级监听器恢复编辑。
+      if (e.shiftKey || containerRef.current?.querySelector('[data-outline-escaped="true"].focused')) return;
       e.preventDefault();
       e.stopPropagation();
       if (focusedId === root.id || focusedId === state.viewRootId) {
-        const newId = state.addNode(focusedId, 0);
-        if (newId) state.setFocusedNodeId(newId);
+        addNode(focusedId, 0);
         return;
       }
       const parent = findParentNode(root, focusedId);
       if (!parent) return;
       const idx = parent.children.findIndex((c) => c.id === focusedId);
-      const newId = state.addNode(parent.id, idx + 1);
-      if (newId) state.setFocusedNodeId(newId);
+      addNode(parent.id, idx + 1);
     };
     globalThis.document.addEventListener('keydown', onKeyDown);
     return () => globalThis.document.removeEventListener('keydown', onKeyDown);
-  }, [outlineKeyboardActive, reciteMode, storeApi]);
+  }, [outlineKeyboardActive, reciteMode, isComposingKeyEvent, storeApi, addNode]);
 
   const selectionSet = useMemo(() => new Set(selection), [selection]);
   const searchResultSet = useMemo(() => new Set(searchResults), [searchResults]);
   const currentSearchResultId =
     currentSearchIndex >= 0 ? (searchResults[currentSearchIndex] ?? null) : null;
   const isMultiSelectActive = selection.length > 1;
+  // 画布多选后回到大纲时，点下一行应追加选择，不能重置为单选。
+  useEffect(() => {
+    if (isMultiSelectActive && isCoarsePointer && !reciteMode) setTouchSelectMode(true);
+  }, [isMultiSelectActive, isCoarsePointer, reciteMode]);
   const isBatchSelectActive =
     isMultiSelectActive || (touchSelectMode && selection.length > 0);
   const rowsBlockEdit = isMultiSelectActive || touchSelectMode;
@@ -1363,7 +1410,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
           font: visual?.font ?? null,
         },
       );
-      caret.requestOutlineCaret(target.id, offset);
+      requestEdit(target.id, offset);
       scrollToIndex(targetIndex, { align: 'nearest' });
       focus(target.id);
       return;
@@ -1372,7 +1419,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       const prevIndex = index - 1;
       const prev = list[prevIndex];
       if (!prev) return;
-      caret.requestOutlineCaret(prev.id, (prev.node.text || '').length);
+      requestEdit(prev.id, (prev.node.text || '').length);
       scrollToIndex(prevIndex, { align: 'nearest' });
       focus(prev.id);
       return;
@@ -1380,10 +1427,10 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     const nextIndex = index + 1;
     const next = list[nextIndex];
     if (!next) return;
-    caret.requestOutlineCaret(next.id, 0);
+    requestEdit(next.id, 0);
     scrollToIndex(nextIndex, { align: 'nearest' });
     focus(next.id);
-  }, [storeApi, caret, scrollToIndex]);
+  }, [storeApi, caret, requestEdit, scrollToIndex]);
 
   const handleZoomIn = useCallback((nodeId: string) => {
     storeApi.getState().setViewRootId(nodeId);
@@ -1407,9 +1454,8 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
     const root = state.viewRootId
       ? findNodeById(state.document.root, state.viewRootId) || state.document.root
       : state.document.root;
-    const newId = state.addNode(root.id, root.children.length);
-    if (newId) state.setFocusedNodeId(newId);
-  }, [storeApi]);
+    addNode(root.id, root.children.length);
+  }, [storeApi, addNode]);
 
   const focusGuide = useMemo(() => {
     if (!focusedNodeId) return null;
@@ -1731,6 +1777,10 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
   return (
     <div
       ref={containerRef}
+      // 失焦卸载后，确认回车可能发到 document。与行内编辑共用同帧保护，避免慢帧误插行。
+      onCompositionStartCapture={onCompositionStart}
+      onCompositionEndCapture={onCompositionEnd}
+      onBlurCapture={() => { if (isComposingKeyEvent({})) onCompositionEnd(); }}
       onDragEnter={handleExcerptDragEnter}
       onDragOver={handleExcerptDragOver}
       onDragLeave={handleExcerptDragLeave}
@@ -1749,10 +1799,12 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
         onNavigate={setViewRootId}
       />
 
+      {/* 虚拟大纲切入时已有行高测量，使用原生滚动条避免再同步测量整个滚动区域。 */}
       <CustomScrollArea
-        className="flex-1"
+        nativeScrollbars={virtualEnabled || undefined}
+        className={cn('flex-1 outline-scroll-viewport', isCoarsePointer && 'mm-outline-touch')}
         viewportClassName={cn(
-          'p-4 md:px-12 md:py-8',
+          'mm-outline-list p-4 md:px-12 md:py-8',
           isBatchSelectActive && 'outline-has-multiselect',
         )}
         viewportRef={setScrollViewport}
@@ -1784,55 +1836,54 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
                 if (e.target === e.currentTarget) setSelection([]);
               }}
             >
+              {/* 行与占位块同级，避免虚拟窗口起点改变时重挂整组行、丢失正在编辑的光标。 */}
               {(outlineWindow?.blocks ?? [
                 { type: 'rows' as const, key: 'all', startIndex: 0, endIndex: flatNodes.length },
-              ]).map((block) =>
+              ]).flatMap((block) =>
                 block.type === 'spacer' ? (
                   <div key={block.key} style={{ height: block.height }} aria-hidden="true" />
                 ) : (
-                  <React.Fragment key={block.key}>
-                    {flatNodes.slice(block.startIndex, block.endIndex).map((flatNode, i) => {
-                      const index = block.startIndex + i;
-                      return (
-                        <SortableOutlineNode
-                          key={flatNode.id}
-                          flatNode={flatNode}
-                          isRoot={flatNode.level === 0}
-                          isDropTarget={indicatorRowId === flatNode.id}
-                          dropPosition={dropPosition}
-                          isBeingDragged={activeId === flatNode.id}
-                          projectedLevel={indicatorRowId === flatNode.id ? projectedLevel : null}
-                          isEntering={enteringNodeIds.has(flatNode.id)}
-                          isExiting={agentExitingIds.has(flatNode.id)}
-                          isUpdated={agentUpdatedIds.has(flatNode.id)}
-                          isSelected={selectionSet.has(flatNode.id)}
-                          isMultiSelectActive={rowsBlockEdit}
-                          isSelectMode={touchSelectMode}
-                          isSearchMatch={searchResultSet.has(flatNode.id)}
-                          isCurrentSearchMatch={currentSearchResultId === flatNode.id}
-                          searchQuery={searchQuery}
-                          nextVisibleNodeId={flatNodes[index + 1]?.id ?? null}
-                          prevVisibleNodeId={index > 0 ? flatNodes[index - 1].id : null}
-                          focusGuideIndex={
-                            focusGuide && focusGuide.ids.has(flatNode.id)
-                              ? focusGuide.guideIndex
-                              : null
-                          }
-                          keymap={keymap}
-                          descriptionPreview={descriptionPreview}
-                          onRowSelect={handleRowSelect}
-                          onNavigate={handleNavigate}
-                          onZoomIn={handleZoomIn}
-                          onZoomOut={handleZoomOut}
-                          onOpenResourcePicker={handleOpenResourcePicker}
-                          onBatchIndent={handleBatchIndent}
-                          onBatchOutdent={handleBatchOutdent}
-                          onBatchDelete={handleBatchDelete}
-                          onEnterSelectMode={handleEnterSelectMode}
-                        />
-                      );
-                    })}
-                  </React.Fragment>
+                  flatNodes.slice(block.startIndex, block.endIndex).map((flatNode, i) => {
+                    const index = block.startIndex + i;
+                    return (
+                      <SortableOutlineNode
+                        key={`row-${flatNode.id}`}
+                        flatNode={flatNode}
+                        isRoot={flatNode.level === 0}
+                        isDropTarget={indicatorRowId === flatNode.id}
+                        dropPosition={dropPosition}
+                        isBeingDragged={activeId === flatNode.id}
+                        projectedLevel={indicatorRowId === flatNode.id ? projectedLevel : null}
+                        isEntering={enteringNodeIds.has(flatNode.id)}
+                        isExiting={agentExitingIds.has(flatNode.id)}
+                        isUpdated={agentUpdatedIds.has(flatNode.id)}
+                        isSelected={selectionSet.has(flatNode.id)}
+                        isMultiSelectActive={rowsBlockEdit}
+                        isSelectMode={touchSelectMode}
+                        isSearchMatch={searchResultSet.has(flatNode.id)}
+                        isCurrentSearchMatch={currentSearchResultId === flatNode.id}
+                        searchQuery={searchQuery}
+                        nextVisibleNodeId={flatNodes[index + 1]?.id ?? null}
+                        prevVisibleNodeId={index > 0 ? flatNodes[index - 1].id : null}
+                        focusGuideIndex={
+                          focusGuide && focusGuide.ids.has(flatNode.id)
+                            ? focusGuide.guideIndex
+                            : null
+                        }
+                        keymap={keymap}
+                        descriptionPreview={descriptionPreview}
+                        onRowSelect={handleRowSelect}
+                        onNavigate={handleNavigate}
+                        onZoomIn={handleZoomIn}
+                        onZoomOut={handleZoomOut}
+                        onOpenResourcePicker={handleOpenResourcePicker}
+                        onBatchIndent={handleBatchIndent}
+                        onBatchOutdent={handleBatchOutdent}
+                        onBatchDelete={handleBatchDelete}
+                        onEnterSelectMode={handleEnterSelectMode}
+                      />
+                    );
+                  })
                 ),
               )}
 
@@ -1863,12 +1914,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
               {hasOnlyRoot && (
                 <div
                   className="outline-empty-action"
-                  onClick={() => {
-                    const newNodeId = addNode(document.root.id, 0);
-                    if (newNodeId) {
-                      setFocusedNodeId(newNodeId);
-                    }
-                  }}
+                  onClick={() => addNode(document.root.id, 0)}
                 >
                   <span className="outline-empty-icon" aria-hidden="true">
                     <ListBullets size={28} weight="light" />
@@ -1896,6 +1942,8 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
           )}
         </DndContext>
       </CustomScrollArea>
+
+      {isCoarsePointer && <div ref={touchEditHostRef} className="shrink-0" />}
 
       {isBatchSelectActive && (
         <OutlineMultiselectBar

@@ -44,14 +44,28 @@ it('matches actual consumer outputs captured from e73e0d98 (not the new capabili
     if (!row.calls.length) continue;
     const [[inject, payload]] = row.calls;
     const fileCue = type === 'file' || type === 'textbook' ? '#2' : '<undefined>';
-    expect(actual[pageKey]![type]).toEqual({
-      result: row.result,
-      calls: type === 'note' ? [
-        ['readNote', '/resource-id'],
-        [inject, { ...payload, fileCue, name: 'Saved title', metadata: { title: 'Saved title' } }],
-      ] : [[inject, { ...payload, fileCue }]],
-    });
+    const title = type === 'note' ? 'Saved title' : 'Title';
+    const calls: unknown[] = [];
+    if (type === 'note') calls.push(['readNote', '/resource-id']);
+    calls.push([inject, { ...payload, sessionId: 'session', fileCue, name: title, metadata: { title } }]);
+    if (type === 'note' || type === 'mindmap') {
+      calls.push(['companion', 'session', {
+        kind: type, id: 'resource-id', dirty: false,
+        ...(type === 'mindmap' ? { selectedNodeId: null, revision: null } : {}),
+      }, { spaceId: null, title, surfaceId: 'classic-tab:tab-id', allowSinglePaneDetached: false }]);
+    }
+    expect(actual[pageKey]![type]).toEqual({ result: row.result, calls });
     normalized[pageKey]![type] = row;
+  }
+  // Opening a composer panel now addresses only the session that received the attachment.
+  const injectKey = 'src/features/learning-hub/hooks/useVfsContextInject.ts:injectToChat';
+  for (const input of Object.keys(expected.consumers[injectKey])) {
+    const row = expected.consumers[injectKey][input];
+    const calls = row.calls.map((call: unknown[]) => call[0] === 'event'
+      ? ['event', { type: 'CHAT_V2_OPEN_ATTACHMENT_PANEL', detail: { sessionId: 'session' } }]
+      : call);
+    expect(actual[injectKey]![input]).toEqual({ result: row.result, calls });
+    normalized[injectKey]![input] = row;
   }
   // A successful sidebar reference now targets the owning space's chat session.
   // Keep the original type mapping, payload, callback and all rejection rows under comparison.

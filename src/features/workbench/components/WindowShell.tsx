@@ -517,8 +517,9 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
     desktopSize.h > 0 &&
     (desktopSize.w < 1040 || desktopSize.h < 640)
       ? (() => {
-          const maxW = Math.max(300, desktopSize.w - 16);
-          const maxH = Math.max(240, desktopSize.h - 16);
+          // 横屏或 Dock 展开后工作区本身可能低于最小尺寸，先让出留白再收进可视区。
+          const maxW = Math.min(desktopSize.w, Math.max(300, desktopSize.w - 16));
+          const maxH = Math.min(desktopSize.h, Math.max(240, desktopSize.h - 16));
           const w = Math.min(rawFloatingFrame.w, maxW);
           const h = Math.min(rawFloatingFrame.h, maxH);
           const x =
@@ -888,27 +889,41 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
    * tear-out / restoreToFloating 自管路径跳过。
    */
   useEffect(() => {
-    let prevMode = useWindowStore.getState().windows[windowId]?.displayMode;
-    return useWindowStore.subscribe((state) => {
+    let pending: number | undefined;
+    const cancelPending = () => {
+      if (pending !== undefined) cancelAnimationFrame(pending);
+      pending = undefined;
+    };
+    const unsubscribe = useWindowStore.subscribe((state, prev) => {
       const cur = state.windows[windowId];
-      if (!cur) {
-        prevMode = undefined;
-        return;
-      }
-      const before = prevMode;
-      prevMode = cur.displayMode;
-      if (!before || before === 'floating' || cur.displayMode !== 'floating') return;
+      const before = prev.windows[windowId];
+      const closing = state.transientPhases?.[windowId] === 'closing';
+      if (before?.displayMode === cur?.displayMode && before?.frame === cur?.frame &&
+          before?.minimized === cur?.minimized && !closing &&
+          prev.desktopSize.w === state.desktopSize.w && prev.desktopSize.h === state.desktopSize.h) return;
+      // A newer layout owns both the DOM bounds and the native-surface lease.
+      cancelPending();
+      cancelRestoreSettle();
+      if (!before || before.displayMode === 'floating' || cur?.displayMode !== 'floating' ||
+          cur.minimized || closing) return;
       if (ownedRestoreSettleRef.current || tearOutActiveRef.current || gestureRef.current) return;
       if (prefersReducedMotion()) return;
       const from = { ...frameRef.current };
-      const to = cur.frame;
       // 单 rAF 在 React 提交布局后、浏览器绘制前同步插入 FLIP，消除 1 帧闪跳抽搐
-      requestAnimationFrame(() => {
-        if (gestureRef.current || !rootRef.current) return;
-        runRestoreSettle(from, to);
+      const id = requestAnimationFrame(() => {
+        if (pending !== id) return;
+        pending = undefined;
+        if (gestureRef.current || tearOutActiveRef.current || !rootRef.current) return;
+        // React may have clamped the stored floating bounds to a small viewport.
+        runRestoreSettle(from, frameRef.current);
       });
+      pending = id;
     });
-  }, [windowId, runRestoreSettle]);
+    return () => {
+      unsubscribe();
+      cancelPending();
+    };
+  }, [windowId, cancelRestoreSettle, runRestoreSettle]);
 
   /**
    * 外部 focusWindow（Dock / 切换器 / 快捷键）：栈顶变为本窗时把 DOM 焦点带入壳。

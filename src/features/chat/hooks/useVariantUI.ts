@@ -9,6 +9,7 @@ import { useMemo, useCallback, useRef, useEffect } from 'react';
 import { useStore } from 'zustand';
 import type { StoreApi } from 'zustand';
 import type { ChatStore } from '../core/types/store';
+import { isUnfinishedVariant, resolveDisplayVariant } from '../core/store/variantActions';
 import type { Message, Variant, VariantStatus } from '../core/types/message';
 import type { Block } from '../core/types/block';
 import { logMultiVariant } from '@/shared/debug/channels/multiVariant';
@@ -53,6 +54,8 @@ export interface UseVariantUIResult {
   switchToNextVersion: () => void;
   /** 正在流式生成的变体数量 */
   streamingCount: number;
+  /** 仍有变体未收到终态，包括本机没有对应流的历史记录。 */
+  hasUnfinishedVariant: boolean;
 
   /** 获取当前应该显示的 blockIds */
   displayBlockIds: string[];
@@ -101,32 +104,6 @@ function isVariantRetryable(status: VariantStatus): boolean {
   return status === 'error' || status === 'cancelled';
 }
 
-/**
- * 判断变体是否可取消
- */
-function isVariantCancellable(status: VariantStatus): boolean {
-  return status === 'streaming' || status === 'pending';
-}
-
-// ============================================================================
-// 注意：displayBlockIds 的计算逻辑
-// ============================================================================
-// 
-// displayBlockIds 是决定消息显示哪些块的核心逻辑，需要确保前后端一致。
-// 
-// 【权威实现位置】：
-//   - 前端：src/features/chat/core/store/createChatStore.ts - getDisplayBlockIds()
-//   - 后端：src-tauri/src/chat_v2/types.rs - get_active_block_ids()
-// 
-// 【统一逻辑】：
-//   1. 无变体时：返回 message.blockIds
-//   2. 有变体时：返回 activeVariant.blockIds
-//   3. 找不到激活变体时：回退到 message.blockIds
-// 
-// 【重要】：本 Hook 应该使用 Store 的 getDisplayBlockIds() 方法，
-// 不要在此处重复实现逻辑，以确保一致性。
-// ============================================================================
-
 // ============================================================================
 // Hook 实现
 // ============================================================================
@@ -150,11 +127,11 @@ export function useVariantUI({
   // 派生状态
   const variants = useMemo(() => message?.variants ?? [], [message?.variants]);
 
-  const activeVariantId = message?.activeVariantId;
-
-  const activeVariant = useMemo(() => {
-    return variants.find((v) => v.id === activeVariantId);
-  }, [variants, activeVariantId]);
+  const activeVariant = useMemo(
+    () => resolveDisplayVariant(variants, message?.activeVariantId),
+    [variants, message?.activeVariantId],
+  );
+  const activeVariantId = activeVariant?.id;
 
   // 单模型重新生成的历史版本（variant.meta.versioned === true）走单列 1/2 切换，不进入并行分栏视图
   const isVersioned = variants.length > 1 && variants.every((v) => v.meta?.versioned === true);
@@ -166,10 +143,13 @@ export function useVariantUI({
     return idx >= 0 ? idx : Math.max(0, variants.length - 1);
   }, [isVersioned, variants, activeVariantId]);
 
-  const streamingCount = useMemo(
-    () => variants.filter((v) => v.status === 'streaming').length,
-    [variants]
+  const localIds = useStore(store, s => s.currentStreamingMessageId === messageId ? s.streamingVariantIds : undefined);
+  const hasUnfinishedVariant = variants.some(isUnfinishedVariant);
+  const canCancel = useCallback(
+    (variant: Variant) => !!localIds?.has(variant.id) && isUnfinishedVariant(variant),
+    [localIds]
   );
+  const streamingCount = localIds ? variants.filter(canCancel).length : 0;
 
   // 🔧 P2优化：稳定 displayBlockIds 引用，避免不必要的重渲染
   // 🔧 P3修复：使用 Store 的 getDisplayBlockIds（权威实现，不再排序；块顺序由创建时的有序插入与终态归一化维护）
@@ -295,11 +275,9 @@ export function useVariantUI({
 
   // 停止所有变体
   const stopAllVariants = useCallback(async () => {
-    const streamingVariants = variants.filter(
-      (v) => v.status === 'streaming' || v.status === 'pending'
-    );
+    const streamingVariants = variants.filter(canCancel);
     await Promise.all(streamingVariants.map((v) => cancelVariant(v.id)));
-  }, [variants, cancelVariant]);
+  }, [variants, canCancel, cancelVariant]);
 
   // 重试所有变体
   const retryAllVariants = useCallback(async () => {
@@ -313,24 +291,17 @@ export function useVariantUI({
   );
 
   const canRetry = useCallback(
-    (variant: Variant) => isVariantRetryable(variant.status),
-    []
-  );
-
-  const canCancel = useCallback(
-    (variant: Variant) => isVariantCancellable(variant.status),
-    []
+    (variant: Variant) => !hasUnfinishedVariant && isVariantRetryable(variant.status),
+    [hasUnfinishedVariant]
   );
 
   const canDelete = useCallback(
     (variant: Variant) => {
       // 不能删除最后一个变体
       if (variants.length <= 1) return false;
-      // 不能删除正在流式的变体
-      if (variant.status === 'streaming') return false;
-      return true;
+      return !hasUnfinishedVariant && !isUnfinishedVariant(variant);
     },
-    [variants.length]
+    [variants.length, hasUnfinishedVariant]
   );
 
   // 共享上下文（多变体检索结果）
@@ -350,6 +321,7 @@ export function useVariantUI({
     switchToPrevVersion,
     switchToNextVersion,
     streamingCount,
+    hasUnfinishedVariant,
     displayBlockIds,
     sharedContext,
     getVariantBlocks,

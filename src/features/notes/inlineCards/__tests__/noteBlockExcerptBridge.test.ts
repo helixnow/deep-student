@@ -138,3 +138,42 @@ describe('noteBlockExcerptBridge (Note Block DS_EXCERPT_MIME & Reveal Bridge)', 
     dispose();
   });
 });
+
+describe('note reveal lifetime', () => {
+  it.each(['abort', 'dispose'] as const)('stops before focusing a new note after %s', async (action) => {
+    const registry = new AnchorRegistry();
+    const controller = new AbortController();
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const focusBlock = vi.fn(() => true);
+    const pulseBlock = vi.fn();
+    const dispose = registerNoteBlockRevealHandler({
+      noteId: 'before', materializeFullDocument: () => pending, focusBlock, pulseBlock,
+    }, registry);
+    const result = registry.reveal({ kind: 'note', resourceId: 'before', blockId: 'shared' },
+      { signal: controller.signal, splitIfClosed: false });
+    if (action === 'abort') controller.abort();
+    else dispose();
+    finish();
+    expect((await result).ok).toBe(false);
+    expect(focusBlock).not.toHaveBeenCalled();
+    expect(pulseBlock).not.toHaveBeenCalled();
+    dispose();
+  });
+
+  it('does not jump to the top or report success for a missing block or heading', async () => {
+    const registry = new AnchorRegistry();
+    const scrollToTop = vi.fn();
+    const dispose = registerNoteBlockRevealHandler({
+      noteId: 'note', focusBlock: () => false, scrollToHeading: () => false, scrollToTop,
+    }, registry);
+    for (const target of [{ blockId: 'missing' }, { heading: 'removed' }]) {
+      const result = await registry.reveal({ kind: 'note', resourceId: 'note', ...target }, { splitIfClosed: false });
+      expect(result.ok).toBe(false);
+      expect(scrollToTop).not.toHaveBeenCalled();
+    }
+    expect((await registry.reveal({ kind: 'note', resourceId: 'note' })).ok).toBe(true);
+    expect(scrollToTop).toHaveBeenCalledTimes(1);
+    dispose();
+  });
+});

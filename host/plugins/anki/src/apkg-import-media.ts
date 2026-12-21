@@ -8,7 +8,6 @@ import {
   hasControlChar,
   rustFileName,
   trimWhitespace,
-  type ImportLimits,
 } from './apkg-import-types.ts';
 
 /** 媒体跳过统计（`MediaSkipTracker`）。 */
@@ -62,14 +61,19 @@ export function sanitizeMediaFilename(raw: string): string | null {
 }
 
 /** `src="..."` / `src='...'` / `src=...` / `[sound:...]` 引用的媒体文件名（保持出现顺序）。 */
-const srcPattern = /\bsrc(?:\s*=\s*(?:"([^"]+)"|'([^']+)')|=([^\s"'=<>`]+\.[a-z0-9]{1,8}))/gi;
+const srcPattern = /(?:^|\s)src(?:\s*=\s*(?:"([^"]+)"|'([^']+)')|=([^\s"'=<>`]+\.[a-z0-9]{1,8}))/gi;
 const soundPattern = /\[sound:([^\]]+)\]/gi;
+function decodeMediaAttribute(value: string): string {
+  return value.replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&#39;', "'")
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+}
+
 export function extractMediaFilenames(text: string): string[] {
   const names: string[] = [];
 
   for (const match of text.matchAll(srcPattern)) {
     const value = (match[1] ?? match[2] ?? match[3] ?? '').trim();
-    if (value !== '') names.push(value);
+    if (value !== '') names.push(decodeMediaAttribute(value));
   }
 
   for (const match of text.matchAll(soundPattern)) {
@@ -82,29 +86,34 @@ export function extractMediaFilenames(text: string): string[] {
 
 /** Rebind only the local references recognized by the APKG importer. A label,
  * a download URL or another field containing the filename is not a reference. */
-export function replaceApkgMedia(text: string, names: ReadonlyMap<string, string>): string {
-  const replace = (tag: string, token: string): string => {
-    if (/^(?!anki-media:)[a-z][a-z+.-]*:|^\/\//i.test(token.trim())) return tag;
-    const [replacement] = collectCardMediaPaths([tag], names);
-    if (!replacement) return tag;
+export function replaceApkgMedia(
+  text: string,
+  names: ReadonlyMap<string, string>,
+  exactSources?: ReadonlyMap<string, string>,
+): string {
+  const resolve = mediaResolver(names);
+  const replace = (tag: string, token: string, attribute: boolean): string => {
+    const raw = attribute ? decodeMediaAttribute(token.trim()) : token.trim();
+    const replacement = exactSources?.get(raw) ?? resolve(raw);
+    if (!replacement || replacement === raw) return tag;
+    let value = replacement;
+    if (attribute) {
+      value = value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll("'", '&#39;')
+        .replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+      if (!/["']/.test(tag) && /\s/.test(value)) value = '"' + value + '"';
+    }
     const start = tag.lastIndexOf(token);
-    return tag.slice(0, start) + replacement + tag.slice(start + token.length);
+    return tag.slice(0, start) + value + tag.slice(start + token.length);
   };
   return text
-    .replace(srcPattern, (tag, double, single, bare) => replace(tag, double ?? single ?? bare))
-    .replace(soundPattern, replace);
+    .replace(srcPattern, (tag, double, single, bare) => replace(tag, double ?? single ?? bare, true))
+    .replace(soundPattern, (tag, token) => replace(tag, token, false));
 }
 
-/** 收集卡片字段引用且已成功落盘的媒体绝对路径（去重、保持首次出现顺序）。 */
-export function collectCardMediaPaths(
-  fieldValues: readonly string[],
-  mediaPaths: ReadonlyMap<string, string>,
-): string[] {
-  if (mediaPaths.size === 0) return [];
-  const images: string[] = [];
-  const seen = new Set<string>();
+function mediaResolver(mediaPaths: ReadonlyMap<string, string>) {
   let lowerIndex: Map<string, string> | null = null;
-  const resolveTarget = (raw: string): string | undefined => {
+  return (raw: string): string | undefined => {
+    if (/^(?!anki-media:)[a-z][a-z+.-]*:|^\/\//i.test(raw)) return undefined;
     const stripped = raw.replace(/^anki-media:\/\/\/?/i, '');
     const candidates = [raw, stripped];
     try {
@@ -142,6 +151,17 @@ export function collectCardMediaPaths(
     }
     return undefined;
   };
+}
+
+/** 收集卡片字段引用且已成功落盘的媒体绝对路径（去重、保持首次出现顺序）。 */
+export function collectCardMediaPaths(
+  fieldValues: readonly string[],
+  mediaPaths: ReadonlyMap<string, string>,
+): string[] {
+  if (mediaPaths.size === 0) return [];
+  const images: string[] = [];
+  const seen = new Set<string>();
+  const resolveTarget = mediaResolver(mediaPaths);
   for (const value of fieldValues) {
     for (const name of extractMediaFilenames(value)) {
       const target = resolveTarget(name);

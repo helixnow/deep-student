@@ -228,8 +228,7 @@ export const ColorPalette: React.FC<{
             variant="ghost" size="icon" iconOnly
             {...{ [MENU_ITEM_ATTR]: '' }}
             className={cn(
-              '!w-[18px] !min-w-0 !p-0 aspect-square !rounded-full border-2 transition-colors motion-reduce:transition-none flex-shrink-0',
-              '[@media(pointer:coarse)]:!w-11',
+              '!min-w-0 !p-0 aspect-square !rounded-full border-2 transition-colors motion-reduce:transition-none flex-shrink-0',
               selected
                 ? 'border-primary ring-2 ring-primary/60 ring-offset-1 ring-offset-[var(--menu-shell-surface)]'
                 : 'border-transparent hover:border-[var(--mm-text-secondary)] hover:ring-2 hover:ring-[var(--mm-border-strong)]',
@@ -242,7 +241,7 @@ export const ColorPalette: React.FC<{
           />
         );
       })}
-      <DsButton variant="ghost" size="icon" iconOnly {...{ [MENU_ITEM_ATTR]: '' }} className="!w-[18px] !min-w-0 !p-0 aspect-square !rounded-full [@media(pointer:coarse)]:!w-11 border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)] flex-shrink-0" onClick={(e) => { e.stopPropagation(); onSelect(undefined); }} aria-label={t('contextMenu.clearColor', { defaultValue: '清除颜色' })}>
+      <DsButton variant="ghost" size="icon" iconOnly {...{ [MENU_ITEM_ATTR]: '' }} className="!min-w-0 !p-0 aspect-square !rounded-full border border-[var(--menu-shell-border)] text-muted-foreground hover:bg-[var(--menu-shell-row-hover)] flex-shrink-0" onClick={(e) => { e.stopPropagation(); onSelect(undefined); }} aria-label={t('contextMenu.clearColor', { defaultValue: '清除颜色' })}>
         <X className="w-2.5 h-2.5" />
       </DsButton>
     </div>

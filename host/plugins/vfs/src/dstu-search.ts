@@ -19,6 +19,8 @@ import {
   translationToDstuNode,
 } from './node-converters.ts';
 import { getFolderWithConn, listItemsByFolderWithConn } from '../repository/folders.ts';
+import { folderIndexHits, folderNoteBodyHits, memorySearchNoteIds } from '../repository/dstu-search.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import {
   getEssaySessionWithConn,
   getExamWithConn,
@@ -67,8 +69,10 @@ export function buildSnippet(text: string, query: string, maxLength: number): st
   const charIndex = Array.from(lowerText.slice(0, lowerText.indexOf(lowerQuery))).length;
   const chars = Array.from(text);
   if (chars.length === 0) return undefined;
-  const half = Math.floor(maxLength / 2);
-  const start = Math.max(0, charIndex - half);
+  // A long pasted phrase must still fit in the preview for Finder to bind the
+  // in-note search. Give up preceding context before clipping the match.
+  const before = Math.max(0, Math.min(Math.floor(maxLength / 2), maxLength - Array.from(trimmed).length));
+  const start = Math.max(0, charIndex - before);
   const end = Math.min(start + maxLength, chars.length);
   let snippet = chars.slice(start, end).join('');
   if (start > 0) snippet = `…${snippet}`;
@@ -128,6 +132,26 @@ function folderItemIds(deps: DstuSearchDeps, folderId: string): Set<string> {
   return new Set(listItemsByFolderWithConn(conn, folderId).map(item => item.itemId));
 }
 
+function metadataOf(node: DstuNode): Record<string, unknown> {
+  return typeof node.metadata === 'object' && node.metadata !== null
+    ? node.metadata as Record<string, unknown> : {};
+}
+
+function markMemoryNotes(conn: SqlExecutor, results: DstuNode[]): DstuNode[] {
+  const notes = results.filter(node => node.type === 'note');
+  const memoryIds = memorySearchNoteIds(conn, notes.map(node => node.id));
+  for (const note of notes) {
+    note.metadata = { ...metadataOf(note), isMemory: memoryIds.has(note.id) };
+  }
+  return results;
+}
+
+function liveNoteSnippet(conn: SqlExecutor, noteId: string, query: string): string | undefined {
+  if (!query) return undefined;
+  const content = getNoteContentWithConn(conn, noteId);
+  return content === undefined ? undefined : buildSnippet(content, query, 160);
+}
+
 /** `search_notes` (search_helpers.rs:124-244). */
 export function searchNotes(
   deps: DstuSearchDeps,
@@ -150,24 +174,15 @@ export function searchNotes(
   const offset = options.getOffset();
   const results: DstuNode[] = [];
 
-  const pushNote = (noteId: string, iterate: () => DstuNode): void => {
-    const node = iterate();
-    const content = getNoteContentWithConn(conn, noteId);
-    if (content !== undefined) {
-      const snippet = buildSnippet(content, query, 160);
-      if (snippet !== undefined) {
-        const metadata = typeof node.metadata === 'object' && node.metadata !== null
-          ? node.metadata as Record<string, unknown>
-          : {};
-        node.metadata = { ...metadata, snippet };
-      }
-    }
+  const pushNote = (node: DstuNode): void => {
+    const snippet = liveNoteSnippet(conn, node.id, query);
+    if (snippet !== undefined) node.metadata = { ...metadataOf(node), snippet };
     results.push(node);
   };
 
   if (!hasTagFilter && !hasPropFilter && !hasFolderFilter) {
     for (const note of listNotesWithConn(conn, query, limit, offset, deps.log)) {
-      pushNote(note.id, () => noteToDstuNode(note));
+      pushNote(noteToDstuNode(note));
     }
     return results;
   }
@@ -188,7 +203,7 @@ export function searchNotes(
         skipped += 1;
         continue;
       }
-      pushNote(note.id, () => noteToDstuNode(note));
+      pushNote(noteToDstuNode(note));
       if (results.length >= limit) break;
     }
     if (results.length >= limit) break;
@@ -247,9 +262,8 @@ export function searchAll(deps: DstuSearchDeps, query: string, options: DstuList
 
   const existingIds = new Set(filtered.map(node => node.id));
   const indexLimit = Math.max(options.getLimit() - filtered.length, 20);
-  let indexResults = options.getOffset() === 0 ? searchByIndex(deps, query, indexLimit, existingIds) : [];
-  if (folderIds !== undefined) indexResults = indexResults.filter(node => folderIds.has(node.id));
-  filtered = filtered.concat(indexResults);
+  const indexResults = options.getOffset() === 0 ? searchByIndex(deps, query, indexLimit, existingIds, folderId) : [];
+  filtered = filtered.concat(filterTypes(options, indexResults));
 
   // A PDF can match both files and textbooks. Prefer the textbook projection.
   const unique = new Map<string, DstuNode>();
@@ -304,9 +318,12 @@ export function searchByIndex(
   query: string,
   limit: number,
   existingIds: Set<string>,
+  folderId?: string,
 ): DstuNode[] {
   const conn = deps.database.getConnSafe();
-  const hits = searchIndexSegmentsWithConn(conn, query, limit);
+  const hits = folderId === undefined
+    ? searchIndexSegmentsWithConn(conn, query, limit)
+    : folderIndexHits(conn, folderId, query, limit);
   if (hits.length === 0) return [];
   const results: DstuNode[] = [];
   for (const hit of hits) {
@@ -315,12 +332,11 @@ export function searchByIndex(
     if (existingIds.has(resource.sourceId)) continue;
     const node = resolveSourceToNode(deps, resource.sourceId, resource.sourceTable);
     if (node === undefined) continue;
-    const snippet = buildSnippet(hit.contentText, query, 160);
+    // Only a hit verified against the current note can be targeted by the editor.
+    const live = node.type === 'note' ? liveNoteSnippet(conn, node.id, query) : undefined;
+    const snippet = live ?? buildSnippet(hit.contentText, query, 160);
     if (snippet !== undefined) {
-      const metadata = typeof node.metadata === 'object' && node.metadata !== null
-        ? node.metadata as Record<string, unknown>
-        : {};
-      node.metadata = { ...metadata, snippet, matchSource: 'index' };
+      node.metadata = { ...metadataOf(node), snippet, ...(live === undefined && { matchSource: 'index' }) };
     }
     existingIds.add(node.id);
     results.push(node);
@@ -350,9 +366,10 @@ export function searchCommand(
       if (!complete || page.length < size) break;
     }
     const visible = [...results.values()];
-    if (!opts.isFavorite) return visible;
     const offset = opts.getOffset();
-    return visible.slice(offset, opts.limit == null ? undefined : offset + opts.limit);
+    return markMemoryNotes(deps.database.getConnSafe(), opts.isFavorite
+      ? visible.slice(offset, opts.limit == null ? undefined : offset + opts.limit)
+      : visible);
   });
 }
 
@@ -375,8 +392,9 @@ export function searchInFolderCommand(
     if (getFolderWithConn(conn, folderId) === undefined) {
       throw new CommandError(`Folder not found: ${folderId}`);
     }
+    if (opts.limit === 0) return [];
     const items = listItemsByFolderWithConn(conn, folderId);
-    const itemIds = new Set(items.map(item => item.itemId));
+    const bodyHits = folderNoteBodyHits(conn, folderId, query);
     const queryLower = query.toLowerCase();
     const results: DstuNode[] = [];
 
@@ -385,7 +403,11 @@ export function searchInFolderCommand(
       switch (item.itemType) {
         case 'note': {
           const note = getNoteWithConn(conn, item.itemId);
-          if (note !== undefined && titleMatches(note.title, queryLower)) node = noteToDstuNode(note);
+          if (!note) break;
+          const snippet = bodyHits.has(note.id) ? liveNoteSnippet(conn, note.id, query) : undefined;
+          if (snippet === undefined && !titleMatches(note.title, queryLower)) break;
+          node = noteToDstuNode(note);
+          if (snippet !== undefined) node.metadata = { ...metadataOf(node), snippet };
           break;
         }
         case 'textbook': {
@@ -421,16 +443,23 @@ export function searchInFolderCommand(
     }
 
     const existingIds = new Set(results.map(node => node.id));
-    const indexLimit = opts.limit ?? 50;
-    for (const node of searchByIndex(deps, query, indexLimit, existingIds)) {
-      if (!itemIds.has(node.id) || isHidden(node.name)) continue;
-      results.push(node);
-    }
-
-    results.sort((left, right) => right.updatedAt - left.updatedAt);
-    return opts.limit === undefined || opts.limit === null
-      ? results
-      : results.slice(0, opts.limit);
+    // SQLite LIMIT -1 leaves paging to the filtered, sorted union below.
+    results.push(...searchByIndex(deps, query, -1, existingIds, folderId));
+    const type = typeFilterOf(opts);
+    const requiredProps = normalizePropFilters(opts);
+    const requiredTags = (opts.tags ?? []).map(tag => rustTrim(tag).toLowerCase()).filter(Boolean);
+    const visible = results.filter(node => {
+      if (isHidden(node.name) || (type && node.type !== type) || !typesAllow(opts, node.type)) return false;
+      if (opts.isFavorite && !isFavoriteMetadata(node)) return false;
+      const metadata = metadataOf(node);
+      if (!propsMatchFilters(metadata.props, requiredProps)) return false;
+      if (!requiredTags.length) return true;
+      const tags = Array.isArray(metadata.tags) ? metadata.tags.map(tag => rustTrim(tag).toLowerCase()) : [];
+      return requiredTags.every(tag => tags.includes(tag));
+    });
+    visible.sort((left, right) => right.updatedAt - left.updatedAt);
+    const offset = opts.getOffset();
+    return markMemoryNotes(conn, visible.slice(offset, opts.limit == null ? undefined : offset + opts.limit));
   });
 }
 

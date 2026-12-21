@@ -10,6 +10,7 @@ import { createStore, type StoreApi } from 'zustand/vanilla';
 import { immer } from 'zustand/middleware/immer';
 import { enableMapSet } from 'immer';
 import type { LayoutDirection, EdgeType, SpacingTier } from '../types';
+import { releaseNodeIndex } from '../utils/node/traverse';
 import type { MindMapStoreState } from './mindmapStoreTypes';
 import { createDefaultDocument } from './mindmapStoreHelpers';
 import { createMindMapStoreRuntime } from './mindmapStoreRuntime';
@@ -61,7 +62,7 @@ enableMapSet();
 export type MindMapStoreApi = StoreApi<MindMapStoreState>;
 
 export function createMindMapStore(): MindMapStoreApi {
-  return createStore<MindMapStoreState>()(
+  const store = createStore<MindMapStoreState>()(
     immer((set, get) => {
     const rt = createMindMapStoreRuntime(set, get);
 
@@ -75,6 +76,9 @@ export function createMindMapStore(): MindMapStoreApi {
       editingNodeId: null,
       editingNoteNodeId: null,
       selection: [],
+      touchMultiSelectMode: false,
+      touchMoveTargetPending: false,
+      touchMoveTargetInvalid: false,
       selectionAnchorId: null,
       agentEnteringIds: new Set<string>(),
       agentExitingIds: new Set<string>(),
@@ -150,6 +154,21 @@ export function createMindMapStore(): MindMapStoreApi {
     };
     })
   );
+  // 历史快照按引用保留文档。切换根时释放旧索引，撤销或其他窗口读取时再按需构建。
+  store.subscribe((next, previous) => {
+    if (next.document.root !== previous.document.root) releaseNodeIndex(previous.document.root);
+    if (!next.touchMultiSelectMode) return;
+    // 大纲、资源或编辑上下文切换时保留有效选区，但不能把「下一点」留给旧的移动操作。
+    if (next.currentView !== 'mindmap' || next.mindmapId !== previous.mindmapId ||
+        next.viewRootId !== previous.viewRootId || next.reciteMode || next.editingNodeId ||
+        next.editingNoteNodeId || next.nodeLocateRequest !== previous.nodeLocateRequest) {
+      store.setState({ touchMultiSelectMode: false, touchMoveTargetPending: false, touchMoveTargetInvalid: false });
+    } else if (next.touchMoveTargetPending &&
+        (next.selection !== previous.selection || next.document !== previous.document)) {
+      next.setTouchMoveTargetPending(false);
+    }
+  });
+  return store;
 }
 
 export const defaultMindMapStore = createMindMapStore();

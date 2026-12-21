@@ -313,6 +313,20 @@ describe('Fullstack Host <-> UI Seam (dstu.agent-mesh)', () => {
       expect(screen.queryByTestId('swarm-capsule-bar')).toBeNull();
       unmountSoloCapsule();
 
+      // Changing control through the registered host must reach both projections without losing the approval.
+      for (const humanControlled of [true, false]) {
+        expect(await agentMeshHost.setHumanControlled({
+          chatSessionId: 'sess-fullstack', threadId, humanControlled,
+        })).toBe(true);
+        await waitFor(() => {
+          expect(useAgentMeshStore.getState().threads[threadId]).toMatchObject({
+            humanControlled, pendingApproval: { requestId: 'req-seam-1' },
+          });
+          expect(useAgentMeshWorkbenchStore.getState().threadsBySession['sess-fullstack']
+            ?.find((thread) => thread.threadId === threadId)?.humanControlled).toBe(humanControlled);
+        });
+      }
+
       // 3) Respond approval using frontend `decision: 'allow_session'` -> Host translates to `{ approved: true, scope: 'session' }`!
       await agentMeshHost.respondApproval({
         threadId,
@@ -371,11 +385,24 @@ describe('Fullstack Host <-> UI Seam (dstu.agent-mesh)', () => {
       expect(screen.getByTestId('swarm-capsule-bar')).toBeTruthy();
       expect(screen.queryByTestId('swarm-capsule-open-workbench')).toBeNull();
 
+      const active = await agentMeshHost.startTurn({
+        chatSessionId: 'sess-fullstack', agentId: 'codex', cwd: '/tmp/raft-lab', prompt: 'Review the change',
+      });
+      await waitFor(() => {
+        expect(useAgentMeshStore.getState().threads[active!.threadId]?.status).toBe('waiting_approval');
+      });
       // Emergency stop from AgentControlCenter halts active external turns
       const stoppedCount = await useAgentMeshWorkbenchStore
         .getState()
         .emergencyStopAllExternal('test_emergency_stop');
       expect(stoppedCount).toBeGreaterThanOrEqual(0);
+      expect(stoppedCount).toBe(1);
+      await waitFor(() => {
+        expect(useAgentMeshStore.getState().threads[active!.threadId]).toMatchObject({
+          status: 'stopped', pendingApproval: null,
+        });
+        expect(useAgentMeshWorkbenchStore.getState().swarmBySession['sess-fullstack']?.status).toBe('paused');
+      });
     } finally {
       if (typeof stopHostRelay === 'function') {
         stopHostRelay();

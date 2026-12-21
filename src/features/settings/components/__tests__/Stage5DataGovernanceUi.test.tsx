@@ -231,9 +231,10 @@ describe('Stage 5 Data Governance UI & Locale contracts', () => {
 
   it('BackupTab renders visible Restore text label and WebUI staged file upload + empty path validation', async () => {
     (globalThis as { __DS_WEBUI__?: boolean }).__DS_WEBUI__ = true;
+    const fakeFile = new File([new Uint8Array([1, 2, 3])], 'backup.zip', { type: 'application/zip' });
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
-      json: async () => ({ path: '/tmp/staged/backup.zip', name: 'backup.zip', size: 100 }),
+      json: async () => ({ path: '/tmp/staged/backup.zip', name: 'backup.zip', size: fakeFile.size }),
     });
     vi.stubGlobal('fetch', fetchMock);
     const onImportZip = vi.fn();
@@ -289,7 +290,6 @@ describe('Stage 5 Data Governance UI & Locale contracts', () => {
 
       // Upload via <input type="file"> stages bytes to /api/files/stage and auto-fills path
       const fileInput = screen.getByLabelText('data:governance.import_file_label') as HTMLInputElement;
-      const fakeFile = new File([new Uint8Array([1, 2, 3])], 'backup.zip', { type: 'application/zip' });
       fireEvent.change(fileInput, { target: { files: [fakeFile] } });
 
       await waitFor(() => {

@@ -121,6 +121,12 @@ export function canSwitchToVariant(variant: Variant): boolean {
   return variant.status !== 'error';
 }
 
+/** A persisted reservation may belong to another device. Only the local
+ * streamingVariantIds for this message identify streams we can control. */
+export function isUnfinishedVariant(variant: Variant): boolean {
+  return variant.status === 'pending' || variant.status === 'streaming';
+}
+
 export interface VariantBlockCleanupResult {
   updatedCount: number;
   removedPreparingIds: string[];
@@ -181,11 +187,13 @@ export function cleanupVariantTerminalBlocks(
       continue;
     }
 
-    if (block.status === 'running') {
-      if (status === 'success') {
+    if (block.status === 'running' || block.status === 'pending') {
+      const keepStoppedText = status === 'cancelled' && (block.type === 'content' || block.type === 'thinking');
+      if (status === 'success' || keepStoppedText) {
         blocks.set(blockId, {
           ...block,
           status: 'success',
+          ...(keepStoppedText ? { aborted: true } : {}),
           endedAt: now,
         });
       } else {
@@ -204,25 +212,24 @@ export function cleanupVariantTerminalBlocks(
   return { updatedCount, removedPreparingIds };
 }
 
-/**
- * 确定 active_variant_id（按优先级）
- * 1. 第一个 success 变体
- * 2. 第一个 cancelled 变体
- * 3. 第一个变体（即使是 error）
- */
+/** 首路先失败时仍有未结束的候选，不能再次选中失败项。 */
 export function determineActiveVariantId(variants: Variant[]): string | undefined {
-  if (variants.length === 0) return undefined;
+  return (variants.find(v => v.status === 'success')
+    ?? variants.find(v => v.status === 'streaming' || v.status === 'pending')
+    ?? variants.find(v => v.status === 'cancelled')
+    ?? variants.find(canSwitchToVariant)
+    ?? variants[0])?.id;
+}
 
-  // 优先选择 success
-  const successVariant = variants.find((v) => v.status === 'success');
-  if (successVariant) return successVariant.id;
-
-  // 其次选择 cancelled
-  const cancelledVariant = variants.find((v) => v.status === 'cancelled');
-  if (cancelledVariant) return cancelledVariant.id;
-
-  // 兜底：第一个变体
-  return variants[0].id;
+/** 旧记录的 activeVariantId 可能不存在。正文、版本序号和模型信息须取同一个版本。 */
+export function resolveDisplayVariant(variants: Variant[], activeId?: string): Variant | undefined {
+  const selected = variants.find(v => v.id === activeId);
+  if (selected || !variants.length) return selected;
+  if (variants.every(v => v.meta?.versioned)) {
+    return [...variants].reverse().find(canSwitchToVariant) ?? variants[variants.length - 1];
+  }
+  const fallbackId = determineActiveVariantId(variants);
+  return variants.find(v => v.id === fallbackId);
 }
 
 // ============================================================================

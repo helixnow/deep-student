@@ -1041,3 +1041,14 @@ describe('Rust vfs/lance_store.rs tests', () => {
     expect(diagnostics.some((entry) => entry.tableName === broken.tableName)).toBe(false);
   });
 });
+
+it('coalesces cold profile creation and releases the table gate even after a failure', async () => {
+  const { store, connection } = await migratedDb();
+  const profile = store.ensureModelProfile('text', 64, 'cfg-cold', 'model-cold');
+  const create = vi.spyOn(connection, 'createTable').mockRejectedValueOnce(new Error('injected cold failure'));
+  const out = await Promise.allSettled(Array.from({ length: 6 }, () => store.ensureProfileReady(profile.id)));
+  expect(out.filter(x => x.status === 'rejected')).toHaveLength(1);
+  expect(out.filter(x => x.status === 'fulfilled')).toHaveLength(5);
+  expect(create).toHaveBeenCalledTimes(2);
+  expect(connection.tables.has(profile.lance_table_name)).toBe(true);
+});

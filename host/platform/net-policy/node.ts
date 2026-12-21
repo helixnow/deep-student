@@ -117,12 +117,12 @@ const binaryCache = new Map<string, CachedBinary>();
  * 先过 SSRF 判定；命中内存缓存直接返回。请求固定 10 秒超时、不跟随重定向，
  * 非 2xx、传输失败或超时都返回 null（Rust 的 `Option::None`）。
  */
-export async function fetchBinaryWithCache(url: string): Promise<CachedBinary | null> {
+export async function fetchBinaryWithCache(url: string, fetcher: typeof fetch = fetch): Promise<CachedBinary | null> {
   if (!(await isSafeRemoteUrl(url))) return null;
   const cached = binaryCache.get(url);
   if (cached !== undefined) return cached;
   try {
-    const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+    const response = await fetcher(url, { redirect: 'manual', signal: AbortSignal.timeout(10_000) });
     if (!response.ok) {
       // Unlike dropping Rust's Response, returning does not release a fetch body.
       void response.body?.cancel().catch(() => undefined);

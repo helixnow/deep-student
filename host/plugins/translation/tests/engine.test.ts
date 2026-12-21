@@ -66,3 +66,61 @@ describe('translation core shared corpus (static expected invariants)', () => {
     } finally { await host.dispose(); }
   });
 });
+
+describe('translation segment boundaries', () => {
+  it.each([
+    ['word spaces', 'word '.repeat(1050).trim()],
+    ['single line breaks', 'Line.\n'.repeat(800).trim()],
+    ['CRLF paragraphs', '甲'.repeat(2500) + '\r\n\r\n' + '乙'.repeat(2500)],
+    ['leading and trailing blank lines', '\r\n\r\n' + '甲'.repeat(2010) + '\r\n\r\n' + '乙'.repeat(2001) + '\n\n'],
+    ['whitespace spanning a hard split', 'a'.repeat(1995) + ' '.repeat(2010) + 'b'.repeat(2100)],
+    ['Unicode blank paragraph', 'A'.repeat(2200) + '\n\n\u3000\n\n' + 'B'.repeat(2200)],
+    ['Unicode indentation', 'A'.repeat(2200) + '\n\n\u3000\u3000' + 'B'.repeat(2200)],
+    ['indentation spanning a full chunk', 'A'.repeat(2200) + '\n\n' + '　'.repeat(2300) + 'B'.repeat(2400)],
+    ['oversize paragraph separator', 'A'.repeat(950) + '\n\n' + ' '.repeat(23000) + 'B'.repeat(1000)],
+    ['trailing whitespace before a paragraph', 'A'.repeat(4001) + ' '.repeat(2000) + '\n\n' + 'B'.repeat(2200)],
+  ])('preserves %s across streamed and final segments', async (_label, text) => {
+    let streamed = '';
+    let calls = 0;
+    const result = await runTranslation({ text, src_lang: 'auto', tgt_lang: 'zh-CN', session_id: 'boundary' }, {
+      async open() {},
+      async stream(segment, onChunk) {
+        calls++;
+        // Echo only this part. A provider need not reproduce padding adjacent to the prompt.
+        const part = segment.user_prompt.split('Text to translate:\n').at(-1)!.trim();
+        expect(part).not.toBe('');
+        onChunk(part);
+        return 'completed';
+      },
+      async pendingCancel() { return false; },
+      async cleanup() {},
+      async sleep() {},
+      nowMs: () => 0,
+      timestamp: () => '2026-12-21',
+      emit(event) { if (event.type === 'data') streamed += event.chunk; },
+    });
+    expect(calls).toBeGreaterThan(1);
+    expect(streamed).toEqual(text);
+    expect(result?.translated_text).toEqual(text);
+  });
+  it('preserves outer padding without sending it to the provider for a short document body', async () => {
+    const text = ' '.repeat(5000) + 'hello' + '\r\n'.repeat(2200);
+    let streamed = '';
+    const result = await runTranslation({ text, src_lang: 'auto', tgt_lang: 'zh-CN', session_id: 'padding' }, {
+      async open() {},
+      async stream(segment, onChunk) {
+        expect(segment.user_prompt.endsWith('\n\nhello')).toBe(true);
+        onChunk('你好');
+        return 'completed';
+      },
+      async pendingCancel() { return false; },
+      async cleanup() {},
+      async sleep() {},
+      nowMs: () => 0,
+      timestamp: () => '2026-12-21',
+      emit(event) { if (event.type === 'data') streamed += event.chunk; },
+    });
+    expect(streamed).toBe(text.replace('hello', '你好'));
+    expect(result?.translated_text).toBe(streamed);
+  });
+});

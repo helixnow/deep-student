@@ -45,6 +45,8 @@ export interface SkillUpdateParams {
   path: string;
   /** 新的文件内容 */
   content: string;
+  /** 编辑器上次读取的完整原文，供宿主在写入前检查并发修改。 */
+  expectedContent?: string;
 }
 
 // ============================================================================
@@ -105,6 +107,7 @@ export async function updateSkill(params: SkillUpdateParams): Promise<SkillFileC
   return invoke<SkillFileContent>('skill_update', {
     path: params.path,
     content: params.content,
+    ...(params.expectedContent !== undefined && { expectedContent: params.expectedContent }),
   });
 }
 

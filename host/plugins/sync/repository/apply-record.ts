@@ -1,5 +1,5 @@
 import { rustTrim } from '../../../platform/util/index.ts';
-import { discardUnknownFieldsThrough, vaultUnknownFields } from './unknown-fields.ts';
+import { discardUnknownFieldsThrough, readStoredUnknownFields, replaceStoredUnknownFields, vaultUnknownFields } from './unknown-fields.ts';
 import { blockedByOpaqueLegacyDelete } from './deletion-metadata.ts';
 export { rehydrateUnknownFieldsIfColumnsExist } from './unknown-fields.ts';
 import { getSafe } from './sqlite-values.ts';
@@ -14,12 +14,13 @@ import { ClockDriftSuspectedError, SyncError } from '../src/errors.ts';
 import { syncClassificationRegistry } from '../src/classification.ts';
 import { MAX_DRIFT_MS } from '../src/hlc.ts';
 import { isJsonFloat, isJsonObject, parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
-import { compareLwwTimestamps, lwwDevicePair, lwwTimestampMillis, timestampValueToLwwString } from '../src/lww.ts';
-import { chatCreationTime } from './apply-order.ts';
+import { canonicalLwwKey, compareLwwTimestamps, compareTimestamps, lwwDevicePair, lwwTimestampMillis, lwwWriterId, timestampValueToLwwString } from '../src/lww.ts';
+import { chatCreationTime, replayUpsertTime } from './apply-order.ts';
+import { forgetUpsertVersion, hasRowClock, readUpsertVersion, rememberUpsertVersion, rowClock } from './upsert-versions.ts';
 import { recomputeTodoCompletedPomodorosIfRelevant } from './pomodoro-counts.ts';
 import { snapshotRecordWithData } from './history.ts';
 import { newBatchId, REASON_POLICY_OVERRIDE } from '../src/history.ts';
-import { canonicalizeSyncValueForCompare, getRecordData, normalizeSqliteSecondDeleteTimestamp, recordsSemanticallyEqualForSync, SYNC_FIELD_DELTAS_KEY } from './record-data.ts';
+import { canonicalizeSyncValueForCompare, getRecordData, mayBeSqliteDeleteCeiling, normalizeSqliteSecondDeleteTimestamp, recordsSemanticallyEqualForSync, SYNC_FIELD_DELTAS_KEY } from './record-data.ts';
 import { saveConflictRecord, ensureConflictTable, resolveOne } from './conflict-resolver.ts';
 import {
   buildPrimaryKeyPredicate,
@@ -42,6 +43,7 @@ import {
   tableColumnNames,
   tableExists,
   tableHasColumn,
+  tableInfo,
 } from './sqlite-values.ts';
 import {
   type ApplyChangeFailure,
@@ -62,10 +64,12 @@ import {
 import { parseRfc3339, toRfc3339 } from '../../../platform/time/index.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
 
-interface DeleteVersion {
+interface RecordVersion {
   changedAt: string;
   sourceDeviceId: string;
   sourceSeq: bigint;
+  rowWriterId?: string | null;
+  sqliteDeleteCeiling?: boolean;
 }
 
 export function ensureDeleteVersionsTable(db: SqlExecutor): void {
@@ -148,7 +152,7 @@ function observedRemoteTimestampMillis(change: EngineChange): number | null {
     // `normalizeSqliteSecondDeleteTimestamp` pads second-precision SQLite DELETE timestamps
     // to `.999Z` for same-second LWW tie-breaking; strip that synthetic up-to-999ms future
     // ceiling so it does not push the HLC floor ahead of real wall-clock edits in the same second.
-    if (stripSyntheticDeleteCeiling && raw.trim().endsWith('.999Z')) {
+    if (stripSyntheticDeleteCeiling && mayBeSqliteDeleteCeiling(raw)) {
       asNum = Math.floor(asNum / 1000) * 1000;
     }
     if (maxMs === null || asNum > maxMs) maxMs = Math.trunc(asNum);
@@ -226,21 +230,55 @@ export function persistHlcFloorAcrossDatabases(
   }
 }
 
-function compareOperationVersions(left: DeleteVersion, right: DeleteVersion): number {
-  const base = compareLwwTimestamps(
-    left.changedAt,
-    left.sourceDeviceId,
-    '',
-    right.changedAt,
-    right.sourceDeviceId,
-    '',
-  );
-  if (base !== 0) return base;
-  if (left.sourceSeq === right.sourceSeq) return 0;
-  return left.sourceSeq < right.sourceSeq ? -1 : 1;
+// A writerless version with a proven publisher needs a fixed position
+// alongside that publisher's other operations. Otherwise A1 can beat Z,
+// Z beat A2, and A2 beat A1. Never replace an explicit row author with a
+// relay. Within SQLite's last millisecond, a truly fractional writerless
+// edit retains its existing rank above the artificial .999Z delete ceiling.
+function versionWriter(version: RecordVersion): string | null {
+  if (version.rowWriterId !== null) return version.rowWriterId ?? version.sourceDeviceId;
+  if (!version.sourceDeviceId || version.sourceSeq <= 0n) return null;
+  const key = canonicalLwwKey(version.changedAt, null, '');
+  return (key.millis + 1n) % 1000n === 0n && key.subMillisNanos > 0 ? null : version.sourceDeviceId;
 }
 
-function deleteVersionFromRow(row: Record<string, unknown>): DeleteVersion {
+function ownSequence(version: RecordVersion): bigint {
+  return version.rowWriterId == null || version.rowWriterId === version.sourceDeviceId ? version.sourceSeq : 0n;
+}
+
+function compareOperationVersions(left: RecordVersion, right: RecordVersion): number {
+  const a = versionWriter(left);
+  const b = versionWriter(right);
+  const base = compareLwwTimestamps(left.changedAt, a, '', right.changedAt, b, '');
+  if (base !== 0) return base;
+  if (a === null && b === null) {
+    const origin = compareUtf8(left.sourceSeq ? left.sourceDeviceId : '', right.sourceSeq ? right.sourceDeviceId : '');
+    if (origin) return origin;
+  }
+  // Sequence numbers are scoped to a publisher. A relay's shard number
+  // cannot supersede the original writer's deletion, however large it is.
+  const l = ownSequence(left);
+  const r = ownSequence(right);
+  if (l !== r) return l < r ? -1 : 1;
+  // An upsert in the same shard cannot undo its deletion.
+  return Number(left.rowWriterId === undefined) - Number(right.rowWriterId === undefined);
+}
+
+// Resolve proven history before comparing independent writers. A reset and
+// its undo can carry the same full-precision instant, even across schemas.
+function publicationOrder(left: RecordVersion, right: RecordVersion): number | undefined {
+  if (!left.sourceDeviceId || left.sourceDeviceId !== right.sourceDeviceId
+      || ownSequence(left) <= 0n || ownSequence(right) <= 0n
+      || lwwTimestampMillis(left.changedAt) === null || lwwTimestampMillis(right.changedAt) === null) return;
+  // Even if a legacy writer gained or lost its author column, an earlier
+  // instant cannot become a restore just because its shard number is larger.
+  const time = compareTimestamps(left.changedAt, right.changedAt);
+  if (time) return time;
+  if (left.sourceSeq !== right.sourceSeq) return left.sourceSeq < right.sourceSeq ? -1 : 1;
+  return Number(left.rowWriterId === undefined) - Number(right.rowWriterId === undefined);
+}
+
+function deleteVersionFromRow(row: Record<string, unknown>): RecordVersion {
   const seq = BigInt(row.source_seq as number | bigint);
   return {
     changedAt: String(row.changed_at),
@@ -257,11 +295,11 @@ function matchingStoredDeletes(db: SqlExecutor, tableName: string, recordId: str
   ).filter(row => logicalRecordId(tableName, String(row.record_id)) === key);
 }
 
-function storedDeleteVersion(db: SqlExecutor, tableName: string, recordId: string): DeleteVersion | null {
+function storedDeleteVersion(db: SqlExecutor, tableName: string, recordId: string): RecordVersion | null {
   ensureDeleteVersionsTable(db);
   try {
     if (syncCompositeKeyColumns(tableName)) {
-      let latest: DeleteVersion | null = null;
+      let latest: RecordVersion | null = null;
       for (const row of matchingStoredDeletes(db, tableName, recordId)) {
         const version = deleteVersionFromRow(row);
         if (latest === null || compareOperationVersions(version, latest) > 0) latest = version;
@@ -278,20 +316,30 @@ function storedDeleteVersion(db: SqlExecutor, tableName: string, recordId: strin
   }
 }
 
+function matchesStoredTombstone(value: DbJson | undefined, stored: RecordVersion): boolean {
+  const clock = timestampValueToLwwString(value);
+  if (clock === null) return false;
+  // INTEGER deleted_at stores only the physical milliseconds of the ledger.
+  return typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) === lwwTimestampMillis(stored.changedAt)
+    : compareTimestamps(clock, stored.changedAt) === 0;
+}
+
 function localDeleteVersion(
   db: SqlExecutor,
   tableName: string,
   recordId: string,
   idColumn: string,
   defaultDeviceId: string,
-  stored: DeleteVersion | null,
-): DeleteVersion | null {
-  let latest: DeleteVersion | null = null;
+  stored: RecordVersion | null,
+): RecordVersion | null {
+  let latest: RecordVersion | null = null;
   if (tableHasColumn(db, tableName, 'deleted_at')) {
     const local = getRecordData(db, tableName, recordId, idColumn);
     if (local !== null && typeof local === 'object' && !Array.isArray(local) && !isJsonFloat(local)) {
       const changedAt = timestampValueToLwwString(local.deleted_at);
-      if (changedAt !== null) {
+      // A generic remote DELETE only writes deleted_at. Neither the former
+      // editor nor the receiver is the author of that tombstone.
+      if (changedAt !== null && (!stored || !matchesStoredTombstone(local.deleted_at, stored))) {
         const device = typeof local.device_id === 'string' && rustTrim(local.device_id) !== ''
           ? local.device_id
           : defaultDeviceId;
@@ -315,7 +363,11 @@ function localDeleteVersion(
       ).filter(candidate => logicalRecordId(tableName, candidate.record_id) === key)
       : db.all<{ changed_at: string }>(`SELECT changed_at ${base} AND record_id=?${params.length + 1}`, [...params, recordId]);
     for (const row of rows) {
-      const version = { changedAt: normalizeSqliteSecondDeleteTimestamp(String(row.changed_at)), sourceDeviceId: defaultDeviceId, sourceSeq: 0n };
+      const changedAt = normalizeSqliteSecondDeleteTimestamp(String(row.changed_at));
+      const version = {
+        changedAt, sqliteDeleteCeiling: mayBeSqliteDeleteCeiling(changedAt),
+        sourceDeviceId: defaultDeviceId, sourceSeq: 0n,
+      };
       if (latest === null || compareOperationVersions(version, latest) > 0) latest = version;
     }
     return latest;
@@ -324,21 +376,15 @@ function localDeleteVersion(
   }
 }
 
-function changeVersion(change: EngineChange, defaultDeviceId: string): DeleteVersion {
-  let changedAt = change.operation === 'Delete'
-    ? normalizeSqliteSecondDeleteTimestamp(change.changed_at)
-    : change.changed_at;
-  if (change.data !== null && typeof change.data === 'object' && !Array.isArray(change.data) && !isJsonFloat(change.data)) {
-    const updatedAt = timestampValueToLwwString(change.data.updated_at);
-    if (updatedAt !== null) changedAt = updatedAt;
-  }
+function changeVersion(change: EngineChange, defaultDeviceId: string): RecordVersion {
+  const source = lwwWriterId(null, change.source_device_id);
+  const changedAt = change.operation === 'Delete' ? normalizeSqliteSecondDeleteTimestamp(change.changed_at)
+    : (source && change.source_seq ? replayUpsertTime(change) : cloudUpdatedAtString(change.data)) ?? change.changed_at;
   return {
     changedAt,
-    sourceDeviceId: change.source_device_id !== undefined && change.source_device_id !== null
-      && rustTrim(change.source_device_id) !== ''
-      ? change.source_device_id
-      : defaultDeviceId,
-    sourceSeq: BigInt(change.source_seq ?? 0),
+    sourceDeviceId: source || (change.operation === 'Delete' ? '' : defaultDeviceId),
+    rowWriterId: change.operation === 'Delete' ? undefined : lwwWriterId(change.data, null),
+    sourceSeq: source ? BigInt(change.source_seq ?? 0) : 0n,
   };
 }
 
@@ -348,23 +394,63 @@ export function comparePublishedVersions(left: EngineChange, right: EngineChange
   return compareOperationVersions(changeVersion(left, ''), changeVersion(right, ''));
 }
 
+/** A shard number only orders this publisher's own operations at this instant. */
+export function publicationInstantKey(change: EngineChange): string | undefined {
+  const version = changeVersion(change, '');
+  if (ownSequence(version) <= 0n || lwwTimestampMillis(version.changedAt) === null) return;
+  const clock = canonicalLwwKey(version.changedAt, null, '');
+  return JSON.stringify([change.table_name, logicalRecordId(change.table_name, change.record_id),
+    version.sourceDeviceId, String(clock.millis), clock.counter, clock.subMillisNanos]);
+}
+
+/** Reduce proven history before ranking independent writers. A writerless
+ * fractional edit can outrank an unrelated SQLite ceiling, but cannot
+ * outlive its own later deletion. */
+export function latestPublishedVersion(history: readonly EngineChange[]): EngineChange | undefined {
+  if (history.length < 2) return history[0];
+  const versions = new Map<string, { row: EngineChange; version: RecordVersion }>();
+  let latest: EngineChange | undefined;
+  const consider = (row: EngineChange) => {
+    if (!latest || comparePublishedVersions(row, latest) >= 0) latest = row;
+  };
+  for (const row of history) {
+    const version = changeVersion(row, '');
+    if (ownSequence(version) <= 0n || lwwTimestampMillis(version.changedAt) === null) {
+      consider(row);
+      continue;
+    }
+    const previous = versions.get(version.sourceDeviceId);
+    if (!previous || (publicationOrder(version, previous.version) || compareOperationVersions(version, previous.version)) > 0) {
+      versions.set(version.sourceDeviceId, { row, version });
+    }
+  }
+  for (const { row } of versions.values()) consider(row);
+  return latest;
+}
+
 export function upsertBlockedByDeleteVersion(
   db: SqlExecutor,
   change: EngineChange,
   idColumn: string,
   defaultDeviceId: string,
+  stored?: RecordVersion | null,
 ): boolean {
   // A release on one device does not invalidate the same immutable content
   // attached independently on another device, even when its upload is older.
   // The owner still has its own normal delete/version checks.
   if (change.table_name === 'blobs' && isJsonObject(change.data)
     && change.data.hash === change.record_id && /^[0-9a-f]{64}$/i.test(change.record_id)) return false;
-  const stored = storedDeleteVersion(db, change.table_name, change.record_id);
+  if (stored === undefined) stored = storedDeleteVersion(db, change.table_name, change.record_id);
   const local = localDeleteVersion(db, change.table_name, change.record_id, idColumn, defaultDeviceId, stored);
   const deleteVersion = local !== null && (stored === null || compareOperationVersions(local, stored) > 0) ? local : stored;
   if (deleteVersion === null) return false;
   const incoming = changeVersion(change, defaultDeviceId);
+  const published = publicationOrder(deleteVersion, incoming);
+  if (published !== undefined) return published >= 0;
+  // A journaled physical DELETE already has a version before archival.
+  // An ordinary upsert with deleted_at=null must not bypass its writer tie.
   const isExplicitTrashRestore = deleteVersion !== stored
+    && !deleteVersion.sqliteDeleteCeiling
     && isJsonObject(change.data)
     && Object.hasOwn(change.data, 'deleted_at')
     && change.data.deleted_at === null;
@@ -372,7 +458,7 @@ export function upsertBlockedByDeleteVersion(
     const delMs = lwwTimestampMillis(deleteVersion.changedAt);
     const incMs = lwwTimestampMillis(incoming.changedAt);
     if (delMs !== null && incMs !== null) {
-      return delMs > incMs;
+      return compareTimestamps(deleteVersion.changedAt, incoming.changedAt) > 0;
     }
     return compareOperationVersions(deleteVersion, incoming) > 0;
   }
@@ -422,7 +508,9 @@ function recordDeleteVersion(db: SqlExecutor, change: EngineChange, defaultDevic
         change.record_id,
         incoming.changedAt,
         incoming.sourceDeviceId,
-        incoming.sourceSeq > 2n ** 63n - 1n ? 2n ** 63n - 1n : incoming.sourceSeq,
+        // SQLite INTEGER affinity rounds oversized decimal strings to REAL.
+        // A hex string stays exact and is accepted by BigInt on readback.
+        incoming.sourceSeq > 2n ** 63n - 1n ? '0x' + incoming.sourceSeq.toString(16) : incoming.sourceSeq,
       ],
     );
   } catch (error) {
@@ -479,12 +567,16 @@ export function prepareDeleteVersionsForCleanup(db: SqlExecutor, localDeviceId: 
   }
 }
 
-function clearDeleteVersion(db: SqlExecutor, tableName: string, recordId: string): void {
-  ensureDeleteVersionsTable(db);
+function clearDeleteVersion(db: SqlExecutor, tableName: string, recordId: string, stored: RecordVersion): void {
   try {
     const ids = syncCompositeKeyColumns(tableName)
       ? matchingStoredDeletes(db, tableName, recordId).map(row => String(row.record_id)) : [recordId];
+    const hasEcho = stored.sourceSeq > 0n && tableHasColumn(db, '__change_log', 'sync_version');
     for (const id of ids) {
+      // Once the ledger is cleared, cleanup would mistake its synced echo for
+      // a new local delete. Retire only this exact echo, never a pending edit.
+      if (hasEcho) db.run(`DELETE FROM __change_log WHERE table_name=?1 AND record_id=?2
+        AND sync_version>0 AND UPPER(operation)='DELETE' AND changed_at=?3`, [tableName, id, stored.changedAt]);
       db.run('DELETE FROM __sync_delete_versions WHERE table_name=?1 AND record_id=?2', [tableName, id]);
     }
   } catch (error) {
@@ -495,6 +587,7 @@ function clearDeleteVersion(db: SqlExecutor, tableName: string, recordId: string
 type UpsertFreshness =
   | { kind: 'proceed' }
   | { kind: 'skipStale' }
+  | { kind: 'skipReplay' }
   | { kind: 'suspectDrift'; driftMs: number };
 
 function cloudUpdatedAtString(data: DbJson): string | null {
@@ -502,14 +595,22 @@ function cloudUpdatedAtString(data: DbJson): string | null {
   return timestampValueToLwwString(data.updated_at);
 }
 
+/** Positive means this publication supersedes the exact row still on disk. */
+export function upsertPublicationOrder(db: SqlExecutor, change: EngineChange, live: DbJson): number | undefined {
+  const incoming = changeVersion(change, '');
+  const local = readUpsertVersion(db, change, live, incoming.changedAt);
+  return local && publicationOrder(incoming, local);
+}
+
 function evaluateCloudUpsertFreshness(
   db: SqlExecutor,
   change: EngineChange,
   idColumn: string,
+  stored: RecordVersion | null,
 ): UpsertFreshness {
   if (change.data === null) return { kind: 'proceed' };
-  const cloudString = cloudUpdatedAtString(change.data)
-    ?? (change.operation === 'Insert' ? chatCreationTime(change.table_name, change.data) : null);
+  const cloudString = change.source_device_id && change.source_seq ? replayUpsertTime(change)
+    : cloudUpdatedAtString(change.data) ?? (change.operation === 'Insert' ? chatCreationTime(change.table_name, change.data) : null);
   if (cloudString === null) return { kind: 'proceed' };
 
   const cloudMillis = lwwTimestampMillis(cloudString);
@@ -519,18 +620,30 @@ function evaluateCloudUpsertFreshness(
     if (drift > MAX_DRIFT_MS) return { kind: 'suspectDrift', driftMs: drift };
   }
 
-  if (!tableHasColumn(db, change.table_name, 'updated_at')) return { kind: 'proceed' };
+  if (!hasRowClock(db, change.table_name)) return { kind: 'proceed' };
   const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
   if (localData === null) return { kind: 'proceed' };
-  const localString = cloudUpdatedAtString(localData) ?? chatCreationTime(change.table_name, localData);
+  const localString = rowClock(change.table_name, localData);
   if (localString === null) return { kind: 'proceed' };
-  const [localDevice, cloudDevice] = lwwDevicePair(localData, change.data, change.source_device_id ?? null);
+  // The delete guard already compared this restore to its tombstone. The
+  // retained pre-delete body cannot veto a proven later publication.
+  if (stored && isJsonObject(localData) && isJsonObject(change.data) && change.data.deleted_at === null
+    && matchesStoredTombstone(localData.deleted_at, stored)
+    && compareTimestamps(localString, stored.changedAt) <= 0
+    && (publicationOrder(changeVersion(change, ''), stored) ?? 0) > 0) return { kind: 'proceed' };
+  const incoming = changeVersion(change, '');
+  const local = readUpsertVersion(db, change, localData, cloudString);
+  const published = local && publicationOrder(incoming, local);
+  if (published) {
+    if (published > 0) return { kind: 'proceed' };
+    return { kind: compareTimestamps(cloudString, localString) === 0 ? 'skipReplay' : 'skipStale' };
+  }
   const order = compareLwwTimestamps(
     localString,
-    localDevice,
+    local ? versionWriter(local) : lwwWriterId(localData, null),
     stringifyJsonLossless(localData),
     cloudString,
-    cloudDevice,
+    versionWriter(incoming),
     stringifyJsonLossless(change.data),
   );
   return order > 0 ? { kind: 'skipStale' } : { kind: 'proceed' };
@@ -1070,20 +1183,25 @@ export function applySingleChange(
         throw new ClockDriftSuspectedError(change.table_name, change.record_id, drift);
       }
 
-      if (tableHasColumn(db, change.table_name, 'updated_at')) {
+      if (hasRowClock(db, change.table_name)) {
         const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
         if (localData !== null && typeof localData === 'object' && !Array.isArray(localData) && !isJsonFloat(localData)) {
-          const localTimestamp = timestampValueToLwwString(localData.updated_at);
+          const live = readUpsertVersion(db, change, localData, normalizedChangedAt);
+          const localTimestamp = live?.changedAt ?? rowClock(change.table_name, localData);
           if (localTimestamp !== null) {
             const [localDevice, cloudDevice] = lwwDevicePair(localData, null, change.source_device_id ?? null);
-            if (compareLwwTimestamps(
+            const deletion = changeVersion(change, '');
+            const order = live && publicationOrder(deletion, live);
+            if (order !== undefined && order < 0 && compareTimestamps(localTimestamp, normalizedChangedAt) === 0) return false;
+            const localOrder = order !== undefined ? -order : live ? compareOperationVersions(live, deletion) : compareLwwTimestamps(
               localTimestamp,
               localDevice,
               stringifyJsonLossless(localData),
               normalizedChangedAt,
               cloudDevice,
               '',
-            ) > 0) {
+            );
+            if (localOrder > 0) {
               const alreadyTombstoned = localData.deleted_at !== undefined && localData.deleted_at !== null;
               if (alreadyTombstoned && change.hard_delete === true) {
                 // Local row is already in Trash; explicit remote hard-purge supersedes Trash cleanly.
@@ -1160,12 +1278,14 @@ export function applySingleChange(
         databaseError(`删除记录失败: ${message(error)}`);
       }
     }
+    forgetUpsertVersion(db, change.table_name, change.record_id);
     recordDeleteVersion(db, change, context.deviceId);
     observeRemoteChangeTimestamp(db, change, context.deviceId);
     return true;
   }
 
-  if (upsertBlockedByDeleteVersion(db, change, idColumn, context.deviceId)) return false;
+  const stored = storedDeleteVersion(db, change.table_name, change.record_id);
+  if (upsertBlockedByDeleteVersion(db, change, idColumn, context.deviceId, stored)) return false;
   if (!skipLww && saveOpaqueDeleteUpsertConflict(db, change, idColumn, context.deviceId) !== null) return false;
 
   if (change.data === null) {
@@ -1188,10 +1308,11 @@ export function applySingleChange(
   }
 
   if (!skipLww) {
-    const freshness = evaluateCloudUpsertFreshness(db, change, idColumn);
+    const freshness = evaluateCloudUpsertFreshness(db, change, idColumn, stored);
     if (freshness.kind === 'suspectDrift') {
       throw new ClockDriftSuspectedError(change.table_name, change.record_id, freshness.driftMs);
     }
+    if (freshness.kind === 'skipReplay') return false;
     if (freshness.kind === 'skipStale') {
       const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
       const isSemanticEcho = localData !== null && recordsSemanticallyEqualForSync(localData, change.data, change.table_name);
@@ -1210,6 +1331,30 @@ export function applySingleChange(
   }
 
   const localData = getRecordData(db, change.table_name, change.record_id, idColumn);
+  const payload = change.data;
+  const cloudTime = cloudUpdatedAtString(payload);
+  const writerClock = cloudTime ?? (change.source_device_id && change.source_seq ? replayUpsertTime(change) : null);
+  // A legacy row can omit device_id altogether. Once its version wins LWW,
+  // retaining the previous writer would change its rank on the next replay.
+  let clearWriterColumn = false;
+  let clearedStoredWriter = false;
+  if (!skipLww && isJsonObject(payload) && !Object.hasOwn(payload, 'device_id')
+    && isJsonObject(localData) && typeof localData.device_id === 'string'
+    && writerClock !== null && lwwTimestampMillis(writerClock) !== null && hasRowClock(db, change.table_name)) {
+    const writer = tableInfo(db, change.table_name).find(column => column.name === 'device_id');
+    if (writer) {
+      clearWriterColumn = !writer.notNull && !writer.pkOrder;
+    } else {
+      // Old schemas round-trip device_id with other unknown fields. Drop
+      // only the legacy string, never a separately versioned V5 field.
+      const fields = readStoredUnknownFields(db, change.table_name, change.record_id);
+      if (typeof fields.device_id === 'string') {
+        delete fields.device_id;
+        replaceStoredUnknownFields(db, change.table_name, change.record_id, fields);
+        clearedStoredWriter = true;
+      }
+    }
+  }
   if (localData !== null && recordsSemanticallyEqualForSync(localData, change.data, change.table_name)) {
     const updatedAtChanged = forceMetadataRefresh
       && isJsonObject(localData)
@@ -1220,23 +1365,43 @@ export function applySingleChange(
       // An equal value can still supersede an older edit from a third writer.
       // Keep the causal timestamp without replacing local-only metadata, replaying
       // a partial upsert, or acknowledging an unsent local change as overwritten.
-      const cloudTime = cloudUpdatedAtString(change.data);
       const localTime = cloudUpdatedAtString(localData);
       if (!skipLww && cloudTime !== null && lwwTimestampMillis(cloudTime) !== null
-        && (localTime === null || compareLwwTimestamps(cloudTime, '', '', localTime, '', '') > 0)
+        && (clearWriterColumn || clearedStoredWriter || localTime === null || compareTimestamps(cloudTime, localTime) > 0)
         && tableHasColumn(db, change.table_name, 'updated_at')) {
         const pk = primaryKeyColumns(db, change.table_name);
-        db.run(`UPDATE ${quoteIdentifier(change.table_name)} SET updated_at=?1 WHERE ${buildPrimaryKeyPredicate(pk, 2)}`,
+        const set = clearWriterColumn ? 'updated_at=?1, device_id=NULL' : 'updated_at=?1';
+        db.run(`UPDATE ${quoteIdentifier(change.table_name)} SET ${set} WHERE ${buildPrimaryKeyPredicate(pk, 2)}`,
           [cloudTime, ...parseRecordKeyValues(change.table_name, change.record_id, pk)]);
+        if (!allowFieldMerge) rememberUpsertVersion(db, change, idColumn);
+      } else if (clearWriterColumn || clearedStoredWriter) {
+        // A creation clock proves the winning author without changing a
+        // legacy message's nullable edit clock or its displayed timestamp.
+        if (clearWriterColumn) {
+          const pk = primaryKeyColumns(db, change.table_name);
+          db.run(`UPDATE ${quoteIdentifier(change.table_name)} SET device_id=NULL WHERE ${buildPrimaryKeyPredicate(pk)}`,
+            parseRecordKeyValues(change.table_name, change.record_id, pk));
+        }
+        if (!allowFieldMerge) rememberUpsertVersion(db, change, idColumn);
+      } else if (!allowFieldMerge && change.source_seq) {
+        // The original publication may arrive after an identical relay, or
+        // the writer may have restored the exact same value after a delete.
+        const incoming = changeVersion(change, '');
+        const previous = readUpsertVersion(db, change, localData, incoming.changedAt);
+        if (previous && compareTimestamps(incoming.changedAt, previous.changedAt) === 0
+            && compareOperationVersions(incoming, previous) > 0) rememberUpsertVersion(db, change, idColumn);
       }
       observeRemoteChangeTimestamp(db, change, context.deviceId);
       return false;
     }
   }
 
-  applySingleRecord(db, change.table_name, change.record_id, change.data, allowFieldMerge, context,
+  const data = clearWriterColumn && isJsonObject(payload) ? { ...payload, device_id: null } : payload;
+  applySingleRecord(db, change.table_name, change.record_id, data, allowFieldMerge, context,
     changeVersion(change, context.deviceId).changedAt);
-  clearDeleteVersion(db, change.table_name, change.record_id);
+  if (stored) clearDeleteVersion(db, change.table_name, change.record_id, stored);
+  if (allowFieldMerge) forgetUpsertVersion(db, change.table_name, change.record_id);
+  else rememberUpsertVersion(db, change, idColumn);
   observeRemoteChangeTimestamp(db, change, context.deviceId);
   return true;
 }

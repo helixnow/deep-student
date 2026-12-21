@@ -23,6 +23,8 @@ import type { AttachmentConfig } from './attachment-config.ts';
 import { VfsError } from './error.ts';
 import { fs } from './local-runtime.ts';
 import { nanoid } from './nanoid.ts';
+import { classifyPdfContent } from './ocr.ts';
+import { fileImportKey, type FileDuplicateMode } from './file-import-mode.ts';
 import type { ResourceCreatedHooks } from './resource-created-hooks.ts';
 import type { UploadSaga } from './upload-saga.ts';
 import { decodeStandardBase64, imageNeedsCompression, ownerMediaKind, pdfPreviewNeedsCompression,
@@ -163,6 +165,8 @@ export interface VfsUploadFileParams {
   stagedUploadId?: string | null;
   fileType?: string | null;
   folderId?: string | null;
+  /** Independent imports never join the automatic content-deduplication group. */
+  duplicateMode?: FileDuplicateMode;
   /** Optional Study Space ID used when deduplicated blobs mount into an additional folder. */
   spaceId?: string | null;
   /** Host-internal pre-authorized local source path; never accepted directly from renderer IPC. */
@@ -319,8 +323,9 @@ export function loadOcrStrategyConfig(settings: SettingsReader) {
   const threshold = read('ocr.pdf_text_threshold');
   // usize::from_str: ASCII digits with optional leading '+', no whitespace.
   if (threshold !== null && /^\+?[0-9]+$/.test(threshold)) {
-    const n = Number(threshold.replace(/^\+/, ''));
-    if (Number.isSafeInteger(n)) config.pdfTextThreshold = n;
+    const n = BigInt(threshold);
+    // The pipeline accepts the full u64 range. No JS string can reach MAX_SAFE_INTEGER.
+    if (n <= 18446744073709551615n) config.pdfTextThreshold = Math.min(Number(n), Number.MAX_SAFE_INTEGER);
   }
   const images = read('ocr.images');
   if (images !== null) config.ocrImages = images.toLowerCase() === 'true';
@@ -411,6 +416,9 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
 
   const uploadId = params.stagedUploadId ?? null;
   const localSourcePath = params.localSourcePath ?? null;
+  if (!uploadId && !localSourcePath && typeof params.base64Content !== 'string') {
+    throw new Error('INVALID_ARGUMENT: base64Content or stagedUploadId is required');
+  }
   const staged = uploadId !== null && uploadId !== '' ? fs.takeStagedUpload(uploadId) : undefined;
   const blobsDir = deps.blobsDir();
   const mediaKind = deps.mediaKind ?? ownerMediaKind();
@@ -475,7 +483,8 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
 
   let conn = deps.conn();
   try {
-  const existing = repos.files.getBySha256(conn, sha256);
+  const fileKey = fileImportKey(sha256, params.duplicateMode);
+  const existing = repos.files.getBySha256(conn, fileKey);
   if (existing !== null && existing.status === 'active') {
     if (existing.blobHash) {
       if (stagedBlob !== null) {
@@ -484,6 +493,11 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
         await repos.blobs.persistBlob(conn, blobsDir, content, blobExtension, existing.blobHash);
       }
     }
+    // Persistence is asynchronous. A concurrently replaced/deleted file must not
+    // be linked to the destination under the old content hash.
+    const latest = repos.files.getBySha256(conn, fileKey);
+    if (latest?.id !== existing.id || latest.status !== 'active' || latest.deletedAt
+      || latest.blobHash !== existing.blobHash) throw new Error('CONFLICT(vfs.file.reimport)');
     let placementReceipt: VfsItemPlacementReceipt | null = null;
     if (folderIdParam !== null && folderIdParam !== '') {
       placementReceipt = ensureVfsItemFolderPlacement(conn, repos, {
@@ -519,7 +533,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     } else if (reusedImage) {
       needsProcessing = imageNeedsCompression(repos, conn, blobsDir, existing.id);
     }
-    if (needsProcessing) {
+    if (needsProcessing && (!reusedPdf || deps.pdf.getStatus(existing.id)?.stage !== 'cancelled')) {
       startPipeline(deps, existing.id, reusedPdf ? 'ocr_processing' : 'image_compression',
         '[VFS::handlers] Starting media pipeline for reused file: %s (pdf=%s, image=%s)', [reusedPdf, reusedImage],
         '[VFS::handlers] Failed to start media pipeline for reused file %s: %s');
@@ -561,6 +575,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   let pagedTextPages: string[] | null = null;
 
   let previewJson: string | null = null;
+  let hasPreviewPages = false;
   let extractedText: string | null = null;
   let pageCount: number | null = null;
   if (content !== null && isPdf) {
@@ -568,6 +583,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     const rendered = await renderPreview(deps, processing, conn, blobsDir, content, saga, '[VFS::handlers]');
     ({ previewJson, extractedText, pageCount } = rendered);
     if (rendered.rendered !== null) {
+      hasPreviewPages = Boolean(rendered.rendered.previewJson?.pages.length);
       log.info('[VFS::handlers] PDF preview rendered: %d pages, text_len=%d, has_preview=%s',
         rendered.rendered.pageCount, utf8ByteLength(rendered.extractedText ?? ''), previewJson !== null);
     }
@@ -622,7 +638,10 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
       const blobHash = stagedBlob !== null
         ? repos.blobs.storeStagedBlob(conn, blobsDir, stagedBlob, params.mimeType, blobExtension, persistedPath).hash
         : repos.blobs.storeBlob(conn, blobsDir, content!, params.mimeType, blobExtension, persistedPath).hash;
-      const [file, created] = repos.files.createFileWithDocDataInFolderOutcome(conn, sha256, params.name, size, fileType,
+      // A racing upload won the deduplication key. Do not let a late retry
+      // reassign its canonical folder or publish the losing request's extracts.
+      if (!existing && repos.files.getBySha256(conn, fileKey)) throw new Error('CONFLICT(vfs.file.reimport)');
+      const [file, created] = repos.files.createFileWithDocDataInFolderOutcome(conn, fileKey, params.name, size, fileType,
         params.mimeType, blobHash, null, targetFolderId, previewJson, extractedText, pageCount);
       return [blobHash, file, created] as [string | null, VfsFile, boolean];
     });
@@ -653,8 +672,8 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   }
 
   const needsImageOcr = isImage && ocrConfig.enabled && ocrConfig.ocrImages;
-  const needsPdfOcr = isPdf && ocrConfig.enabled && ocrConfig.ocrScannedPdf
-    && utf8ByteLength(extractedText ?? '') < ocrConfig.pdfTextThreshold;
+  const needsPdfOcr = isPdf && hasPreviewPages && ocrConfig.enabled && ocrConfig.ocrScannedPdf
+    && classifyPdfContent(extractedText, ocrConfig.pdfTextThreshold) === 'scanned';
   const needsOcr = needsImageOcr || needsPdfOcr;
   log.debug('[VFS::handlers] OCR config: enabled=%s, threshold=%d, images=%s, pdf=%s, needs_ocr=%s',
     ocrConfig.enabled, ocrConfig.pdfTextThreshold, ocrConfig.ocrImages, ocrConfig.ocrScannedPdf, needsOcr);
@@ -704,7 +723,8 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     indexStatus = { queued: indexQueued, unitsCreated: indexUnitsCreated, message: msg };
   }
 
-  try { await bindSiblingSubtitle(deps, file, params.name, [targetFolderId], content, isMedia); }
+  // An independent subtitle must not silently rewrite another file's transcript.
+  try { if (params.duplicateMode !== 'independent') await bindSiblingSubtitle(deps, file, params.name, [targetFolderId], content, isMedia); }
   catch (error) { log.warn('[VFS::handlers] Failed to attach sibling subtitle: %s', message(error)); }
 
   if (created && isMedia) {
@@ -720,7 +740,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
   const out: VfsUploadFileResult = {
     file,
     sourceId: file.id,
-    resourceHash: sha256,
+    resourceHash: file.sha256,
     isNew: created,
     placement: 'canonical',
   };

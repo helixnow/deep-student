@@ -21,9 +21,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useWindowStore } from '../core/windowStore';
-import { useWorkbenchOverlay } from '../core/shortcuts';
+import { isShortcutGuardedEvent, useWorkbenchOverlay } from '../core/shortcuts';
 import { appRegistry } from '../core/appRegistry';
 import type { WorkbenchWindow } from '../core/types';
 import { announceWorkbench } from '../hooks/useWorkbenchA11y';
@@ -134,7 +133,7 @@ const WindowSwitcherComponent: React.FC<WindowSwitcherProps> = ({ thumbnails = f
             type: 'keydown',
             listener: (event) => {
               const e = event as KeyboardEvent;
-              if (e.defaultPrevented || e.repeat || isComposingKeyEvent(e)) return;
+              if (e.defaultPrevented || e.repeat || isShortcutGuardedEvent(e)) return;
               if (e.altKey || e.shiftKey) return;
 
               const overlay = useWorkbenchOverlay.getState();
@@ -159,7 +158,12 @@ const WindowSwitcherComponent: React.FC<WindowSwitcherProps> = ({ thumbnails = f
                   if (remaining.length === 0) {
                     latestOverlay.closeSwitcher('cancel');
                   } else {
-                    const nextIndex = Math.min(latestOverlay.switcherIndex, remaining.length - 1);
+                    // canClose 等待期间用户可能继续切换。按 id 保留新选择，避免删除前项后错位。
+                    const selected = latestOverlay.switcherIds[latestOverlay.switcherIndex];
+                    const selectedIndex = remaining.indexOf(selected);
+                    const nextIndex = selectedIndex < 0
+                      ? Math.min(latestOverlay.switcherIndex, remaining.length - 1)
+                      : selectedIndex;
                     latestOverlay.openSwitcher(remaining, nextIndex);
                   }
                 });
@@ -341,6 +345,7 @@ const WindowSwitcherComponent: React.FC<WindowSwitcherProps> = ({ thumbnails = f
                   id={`wb-switcher-item-${id}`}
                   type="button"
                   role="option"
+                  aria-label={win.minimized ? `${label} · ${t('workbench:switcher.minimized')}` : label}
                   aria-selected={isSelected}
                   data-minimized={win.minimized ? 'true' : undefined}
                   title={label}

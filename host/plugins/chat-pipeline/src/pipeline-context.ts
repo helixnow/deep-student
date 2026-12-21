@@ -32,11 +32,15 @@ export class PipelineContext {
   static getBlockTypeForToolStatic = getBlockTypeForToolStatic;
   readonly sessionId: string;
   readonly userMessageId: string;
+  /** A rewind can replay an existing question without giving persistence a user row to update. */
+  readonly retrySourceUserId?: string;
   readonly assistantMessageId: string;
   userContent: string;
   runtimeFacts: string;
   attachments: AttachmentInput[] = [];
   chatHistory: LegacyChatMessage[] = [];
+  /** Bound to the exact history loaded for this execution, replaced on recompile. */
+  checkHistory?: () => void;
   compiledCurrentUserMessage: LegacyChatMessage | null = null;
   canonicalContent: CanonicalContentPart[] = [];
   executionSnapshot: ModelExecutionSnapshot | null = null;
@@ -97,6 +101,7 @@ export class PipelineContext {
   constructor(request: PipelineSendRequest) {
     this.sessionId = request.sessionId;
     this.userMessageId = request.userMessageId ?? `msg_${globalThis.crypto.randomUUID()}`;
+    this.retrySourceUserId = request.retrySourceUserId;
     this.assistantMessageId = request.assistantMessageId ?? `msg_${globalThis.crypto.randomUUID()}`;
     this.userContent = request.content;
     this.runtimeFacts = buildRuntimeFactsBlock(request.content);

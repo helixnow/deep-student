@@ -89,6 +89,7 @@ export const FillBlankAnswer: React.FC<FillBlankAnswerProps> = ({
                   data-blank-index={index}
                   onChange={(e) => handleChange(index, e.target.value)}
                   onKeyDown={handleKeyDown(index)}
+                  aria-label={t('editor.fillBlankPlaceholder', { n: index + 1 })}
                   placeholder={t('editor.fillBlankPlaceholder', { n: index + 1 })}
                   disabled={submitted}
                   autoComplete="off"

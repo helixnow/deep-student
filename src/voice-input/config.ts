@@ -1,5 +1,6 @@
-import { getSetting, saveSetting } from '@/utils/settingsApi';
+import { saveSetting } from '@/utils/settingsApi';
 
+import { readVoiceSetting } from './settings';
 import type { VoiceInputConfig, VoiceInputHotkeyMode, VoiceInputInsertMode } from './types';
 
 export const VOICE_INPUT_CONFIG_SETTING_KEY = 'voice_input.config';
@@ -107,12 +108,7 @@ export function parseVoiceInputConfig(raw: string | null | undefined): VoiceInpu
 }
 
 export async function loadVoiceInputConfig(): Promise<VoiceInputConfig> {
-  try {
-    const raw = await getSetting(VOICE_INPUT_CONFIG_SETTING_KEY);
-    return parseVoiceInputConfig(raw);
-  } catch {
-    return DEFAULT_VOICE_INPUT_CONFIG;
-  }
+  return parseVoiceInputConfig(await readVoiceSetting(VOICE_INPUT_CONFIG_SETTING_KEY));
 }
 
 export async function saveVoiceInputConfig(config: Partial<VoiceInputConfig>): Promise<VoiceInputConfig> {

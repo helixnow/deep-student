@@ -1,16 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Edge, Node } from '@xyflow/react';
+import { LARGE_GRAPH_PROGRESSIVE_THRESHOLD } from '../constants/layout';
 import {
   queryCrossViewportEdgeVisibility,
   queryVisibleSubtreeNodeIds,
   type SubtreeSpatialIndex,
 } from '../utils/layout/subtreeCulling';
 
-export const LARGE_GRAPH_PROGRESSIVE_THRESHOLD = 120;
+export { LARGE_GRAPH_PROGRESSIVE_THRESHOLD };
 export const LARGE_GRAPH_INITIAL_BATCH = 40;
 export const LARGE_GRAPH_BATCH_STEP = 35;
 export const LARGE_GRAPH_BATCH_DELAY_MS = 16;
 export const LARGE_GRAPH_MAX_BATCHES = 5;
+// 视口已知时，首屏之外的节点仅需注册到 React Flow，不会同时挂载 DOM。
+// 三千节点以内下一帧即可补齐，避免重复注册五次。更大图仍限制每批工作量。
+const SINGLE_FOLLOWUP_LIMIT = 3000;
 
 export interface LayoutNodesBounds {
   x: number;
@@ -139,8 +143,19 @@ interface PreparedProgressiveSchedule {
   orderedNodes: Node[];
   orderedEdges: Edge[];
   /** orderedNodes 前 (k+1) 个节点就绪时对应的 orderedEdges 前缀长度 */
-  edgePrefixCounts: Int32Array;
+  edgePrefixCounts: Int32Array | null;
   initialBatchCount: number;
+}
+
+function nodeLevel(node: Node): number {
+  if (node.type === 'rootNode' || node.type === 'root') return 0;
+  const level = node.data?.level;
+  return typeof level === 'number' ? level : -1;
+}
+
+function isBackboneNode(node: Node): boolean {
+  const level = nodeLevel(node);
+  return level >= 0 && level <= 2;
 }
 
 /**
@@ -156,7 +171,10 @@ function buildProgressiveSchedule(
   priorityBounds: LayoutNodesBounds | null | undefined,
   pinnedSet: ReadonlySet<string>,
   spatialIndex?: SubtreeSpatialIndex | null,
-): PreparedProgressiveSchedule {
+): PreparedProgressiveSchedule | null {
+  // 宽图或星形图全是首批主干，视口和跨屏边都不可能再提升节点。
+  if (nodes.every(isBackboneNode)) return null;
+
   const count = nodes.length;
   const nodeById = new Map<string, Node>();
   for (let i = 0; i < count; i += 1) {
@@ -175,21 +193,9 @@ function buildProgressiveSchedule(
     : null;
 
   const tier0Ids = new Set<string>();
-  let hasExplicitTier = false;
-  const levels = new Int16Array(count);
 
   for (let i = 0; i < count; i += 1) {
     const node = nodes[i]!;
-    const rawLevel = (node.data as { level?: unknown } | undefined)?.level;
-    const level =
-      node.type === 'rootNode' || node.type === 'root'
-        ? 0
-        : typeof rawLevel === 'number'
-          ? rawLevel
-          : -1;
-    levels[i] = level;
-    if (level >= 0) hasExplicitTier = true;
-
     const isPinned = pinnedSet.has(node.id);
     const inPriorityBounds = priorityBounds
       ? bvhVisibleIds
@@ -198,7 +204,7 @@ function buildProgressiveSchedule(
       : false;
     const inCrossEdge = crossViewportEdgeEndpoints ? crossViewportEdgeEndpoints.has(node.id) : false;
 
-    if (isPinned || inPriorityBounds || inCrossEdge || (level >= 0 && level <= 2)) {
+    if (isPinned || inPriorityBounds || inCrossEdge || isBackboneNode(node)) {
       tier0Ids.add(node.id);
     }
   }
@@ -213,12 +219,28 @@ function buildProgressiveSchedule(
     }
   }
 
+  // 浅层图首批已覆盖所有节点时，直接交付原始数组，不再为所有边排序、分桶。
+  if (tier0Ids.size === count) return null;
+
+  if (priorityBounds && count <= SINGLE_FOLLOWUP_LIMIT) {
+    for (const node of nodes) {
+      if (tier0Ids.size >= LARGE_GRAPH_INITIAL_BATCH) break;
+      tier0Ids.add(node.id);
+    }
+    return {
+      orderedNodes: nodes.filter(node => tier0Ids.has(node.id)),
+      orderedEdges: edges.filter(edge => tier0Ids.has(edge.source) && tier0Ids.has(edge.target)),
+      edgePrefixCounts: null,
+      initialBatchCount: tier0Ids.size,
+    };
+  }
+
   const tier0: Node[] = [];
   const tier1: Node[] = [];
   const tier2: Node[] = [];
   for (let i = 0; i < count; i += 1) {
     const node = nodes[i]!;
-    const level = levels[i]!;
+    const level = nodeLevel(node);
     if (tier0Ids.has(node.id)) {
       tier0.push(node);
     } else if (level >= 0 && level <= 4) {
@@ -228,10 +250,7 @@ function buildProgressiveSchedule(
     }
   }
 
-  const orderedNodes =
-    hasExplicitTier || priorityBounds || pinnedSet.size > 0
-      ? [...tier0, ...tier1, ...tier2]
-      : nodes;
+  const orderedNodes = tier0.length || tier1.length ? [...tier0, ...tier1, ...tier2] : nodes;
 
   const initialBatchCount = Math.min(
     count,
@@ -282,7 +301,7 @@ export function useProgressiveLargeGraph(
   options: UseProgressiveLargeGraphOptions,
 ): ProgressiveLargeGraphResult {
   const { enabled = true, resetKey, priorityBounds = null, pinnedNodeIds, spatialIndex = null } = options;
-  const shouldStage = enabled && nodes.length > LARGE_GRAPH_PROGRESSIVE_THRESHOLD;
+  const isLarge = nodes.length > LARGE_GRAPH_PROGRESSIVE_THRESHOLD;
 
   const pinnedKey = useMemo(() => {
     if (!pinnedNodeIds || pinnedNodeIds.length === 0) return '';
@@ -294,63 +313,46 @@ export function useProgressiveLargeGraph(
     return new Set(pinnedKey.split('\u0000'));
   }, [pinnedKey]);
 
-  // 仅锁定首轮进入 staging 时的视口包围盒，避免渐进期间视口微调反复重排批次
-  const lockedPriorityBoundsRef = useRef<LayoutNodesBounds | null>(priorityBounds);
-  const prevResetKeyRef = useRef(resetKey);
-  const prevWasLargeRef = useRef(shouldStage);
-
-  if (prevResetKeyRef.current !== resetKey || (!prevWasLargeRef.current && shouldStage)) {
-    lockedPriorityBoundsRef.current = priorityBounds;
-  }
-
-  const [visibleLimit, setVisibleLimit] = useState<number>(() =>
-    shouldStage ? LARGE_GRAPH_INITIAL_BATCH : Number.POSITIVE_INFINITY,
-  );
-
-  useEffect(() => {
-    const keyChanged = prevResetKeyRef.current !== resetKey;
-    const enteredLarge = !prevWasLargeRef.current && shouldStage;
-    prevResetKeyRef.current = resetKey;
-    prevWasLargeRef.current = shouldStage;
-
-    if (!shouldStage) {
-      setVisibleLimit(Number.POSITIVE_INFINITY);
-      return;
-    }
-    if (keyChanged || enteredLarge) {
-      setVisibleLimit(LARGE_GRAPH_INITIAL_BATCH);
-    }
-  }, [resetKey, shouldStage]);
-
-  const isComplete = !shouldStage || visibleLimit >= nodes.length;
+  // 空布局（等待 Worker）和小图不持有进度。新根在第一次渲染时就从首批开始，
+  // 避免先把上一轮的无限上限交给 React Flow，再通过 effect 缩回首批。
+  const [batch, setBatch] = useState<{
+    resetKey: string;
+    bounds: LayoutNodesBounds | null;
+    limit: number;
+  } | null>(null);
+  const current = batch?.resetKey === resetKey ? batch : null;
+  const bounds = current ? current.bounds : priorityBounds;
+  const visibleLimit = current?.limit ?? LARGE_GRAPH_INITIAL_BATCH;
+  const needsSchedule = enabled && isLarge && visibleLimit < nodes.length;
 
   const schedule = useMemo<PreparedProgressiveSchedule | null>(() => {
-    if (isComplete) return null;
-    return buildProgressiveSchedule(
-      nodes,
-      edges,
-      lockedPriorityBoundsRef.current,
-      pinnedSet,
-      spatialIndex,
-    );
-  }, [isComplete, nodes, edges, pinnedSet, spatialIndex]);
+    if (!needsSchedule) return null;
+    return buildProgressiveSchedule(nodes, edges, bounds, pinnedSet, spatialIndex);
+  }, [needsSchedule, nodes, edges, bounds, pinnedSet, spatialIndex]);
 
+  // 已经显示整图时也保留完成状态，后续选区变化、追加节点、退出导出都无需重新分批。
   const effectiveLimit = schedule
-    ? Math.min(nodes.length, Math.max(visibleLimit, schedule.initialBatchCount))
-    : nodes.length;
+    ? Math.max(visibleLimit, schedule.initialBatchCount)
+    : Number.POSITIVE_INFINITY;
+  const initialCount = schedule?.initialBatchCount;
+  const singleFollowup = schedule?.edgePrefixCounts === null;
 
   useEffect(() => {
-    if (!shouldStage || effectiveLimit >= nodes.length) return;
-    const initialCount = schedule?.initialBatchCount ?? LARGE_GRAPH_INITIAL_BATCH;
-    const step = resolveProgressiveBatchStep(nodes.length, initialCount);
+    if (!isLarge) {
+      if (batch) setBatch(null);
+      return;
+    }
+    if (current?.limit !== effectiveLimit) {
+      setBatch({ resetKey, bounds, limit: effectiveLimit });
+      return;
+    }
+    if (initialCount === undefined) return;
+    const step = singleFollowup ? nodes.length : resolveProgressiveBatchStep(nodes.length, initialCount);
     let rafId: number | null = null;
     const timer = setTimeout(() => {
       const advance = () => {
-        setVisibleLimit((prev) => {
-          const base = Math.max(prev, initialCount);
-          const next = base + step;
-          return next >= nodes.length ? Number.POSITIVE_INFINITY : next;
-        });
+        const next = effectiveLimit + step;
+        setBatch({ resetKey, bounds, limit: next >= nodes.length ? Number.POSITIVE_INFINITY : next });
       };
       if (typeof requestAnimationFrame === 'function') {
         rafId = requestAnimationFrame(advance);
@@ -364,15 +366,18 @@ export function useProgressiveLargeGraph(
         cancelAnimationFrame(rafId);
       }
     };
-  }, [shouldStage, effectiveLimit, nodes.length, schedule]);
+  }, [isLarge, batch, current, resetKey, bounds, effectiveLimit, nodes.length, initialCount, singleFollowup]);
 
   return useMemo(() => {
-    if (isComplete || !schedule || effectiveLimit >= nodes.length) {
+    if (!schedule) {
       return { nodes, edges, isComplete: true };
+    }
+    if (!schedule.edgePrefixCounts) {
+      return { nodes: schedule.orderedNodes, edges: schedule.orderedEdges, isComplete: false };
     }
     const stagedNodes = schedule.orderedNodes.slice(0, effectiveLimit);
     const edgeCount = effectiveLimit > 0 ? (schedule.edgePrefixCounts[effectiveLimit - 1] ?? 0) : 0;
     const stagedEdges = schedule.orderedEdges.slice(0, edgeCount);
     return { nodes: stagedNodes, edges: stagedEdges, isComplete: false };
-  }, [isComplete, nodes, edges, schedule, effectiveLimit]);
+  }, [nodes, edges, schedule, effectiveLimit]);
 }

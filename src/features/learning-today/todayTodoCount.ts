@@ -47,9 +47,25 @@ export function useTodayTodoCount(
   }, [usesExternal, reportFailure]);
 
   useEffect(() => {
-    if (usesExternal) reportFailure?.(null);
-    else void refresh();
-    return () => { request.current += 1; };
+    if (usesExternal) {
+      reportFailure?.(null);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout>;
+    const scheduleMidnight = () => {
+      const now = new Date();
+      const midnight = new Date(now).setHours(24, 0, 0, 0);
+      timer = setTimeout(() => {
+        if (!document.hidden) void refresh();
+        scheduleMidnight();
+      }, midnight - now.getTime());
+    };
+    void refresh();
+    scheduleMidnight();
+    return () => {
+      clearTimeout(timer);
+      request.current += 1;
+    };
   }, [usesExternal, refresh, reportFailure]);
 
   useEventRegistry(

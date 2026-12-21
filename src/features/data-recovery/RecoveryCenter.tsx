@@ -1,5 +1,5 @@
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowClockwise,
   CheckCircle,
@@ -21,6 +21,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/shad/T
 import { cn } from '@/lib/utils';
 import { formatBytes } from '@/types/dataGovernance';
 import { getMaintenanceStatus } from '@/api/dataGovernance';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { isMobilePlatform } from '@/utils/platform';
 import type { StartupComponentIssue } from '@/stores/systemStatusStore';
 import {
@@ -61,15 +62,16 @@ function formatDate(value: string | null, locale?: string) {
 const CandidateCard: React.FC<{
   candidate: RecoveryCandidateSummary;
   selected: boolean;
+  disabled: boolean;
   onSelect: () => void;
-}> = ({ candidate, selected, onSelect }) => {
+}> = ({ candidate, selected, disabled, onSelect }) => {
   const { t, i18n } = useTranslation(['data']);
-    const unavailable = !candidate.selectable;
+  const unavailable = !candidate.selectable;
 
   return (
     <button
       type="button"
-      disabled={unavailable}
+      disabled={disabled || unavailable}
       onClick={onSelect}
       aria-pressed={selected}
       className={cn(
@@ -82,7 +84,7 @@ const CandidateCard: React.FC<{
         unavailable && 'cursor-not-allowed opacity-50',
       )}
     >
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className={cn(
             'flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-shell-control)]',
@@ -91,7 +93,7 @@ const CandidateCard: React.FC<{
             <Database size={18} weight={selected ? 'fill' : 'regular'} />
           </div>
           <div className="min-w-0">
-            <div className="truncate text-sm font-semibold text-foreground">
+            <div className="text-sm font-semibold text-foreground [overflow-wrap:anywhere]">
               {candidateTitle(candidate.id, t)}
             </div>
             <div className="mt-0.5 text-xs text-muted-foreground">
@@ -101,8 +103,8 @@ const CandidateCard: React.FC<{
             </div>
           </div>
         </div>
-              {candidate.recommended && candidate.selectable && (
-          <span className="shrink-0 rounded-full bg-primary/10 px-2 py-1 text-[11px] font-medium text-primary">
+        {candidate.recommended && candidate.selectable && (
+          <span className="shrink-0 rounded-full bg-primary/10 px-2 py-1 text-2xs font-medium text-primary">
             {t('data:recovery.recommended')}
           </span>
         )}
@@ -115,19 +117,19 @@ const CandidateCard: React.FC<{
         </div>
         <div>
           <div className="text-muted-foreground">{t('data:recovery.last_modified')}</div>
-          <div className="mt-1 line-clamp-1 font-medium text-foreground">
+          <div className="mt-1 font-medium text-foreground [overflow-wrap:anywhere]">
             {formatDate(candidate.latest_modified_at, i18n.language)}
           </div>
         </div>
       </div>
 
-              {unavailable && (
-                <p className="mt-3 text-xs leading-5 text-warning">
-                  {t('data:recovery.candidate_no_core_database')}
-                </p>
-              )}
+      {unavailable && (
+        <p className="mt-3 text-xs leading-5 text-warning">
+          {t('data:recovery.candidate_no_core_database')}
+        </p>
+      )}
 
-              {candidate.recommended && candidate.selectable && (
+      {candidate.recommended && candidate.selectable && (
         <p className="mt-3 text-xs leading-5 text-muted-foreground">
           {t('data:recovery.recommended_reason')}
         </p>
@@ -159,8 +161,11 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
   const [retryingPreflight, setRetryingPreflight] = useState(false);
   const [recoveryAction, setRecoveryAction] = useState<string | null>(null);
   const [recoveryActionError, setRecoveryActionError] = useState<string | null>(null);
+  const refreshId = useRef(0);
+  const needsRestart = Boolean(result) || (mode === 'startup' && status?.recovery_required === false);
 
   const refresh = useCallback(async (previousIncidentId?: string) => {
+    const id = ++refreshId.current;
     setLoading(true);
     setLoadError(null);
     try {
@@ -169,6 +174,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
         mode === 'settings' ? getMaintenanceStatus().catch(() => null) : Promise.resolve(null),
         mode === 'settings' ? listStartupRecoveryIncidents().catch(() => []) : Promise.resolve([]),
       ]);
+      if (refreshId.current !== id) return;
       setStatus(next);
       setHistory(incidents);
       setComponentIssues(
@@ -187,15 +193,15 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
           : recommended?.id ?? null,
       );
     } catch (error) {
-      setLoadError(error instanceof Error ? error.message : String(error));
+      if (refreshId.current === id) setLoadError(getErrorMessage(error));
     } finally {
-      setLoading(false);
+      if (refreshId.current === id) setLoading(false);
     }
   }, [mode]);
 
   useRefreshOnReturn(
     () => refresh(status?.incident?.id),
-    !debugPreview && !loading && !confirming && !resolving && !retryingPreflight && !recoveryAction,
+    !debugPreview && !needsRestart && !loading && !confirming && !resolving && !retryingPreflight && !recoveryAction,
   );
 
   useEffect(() => {
@@ -210,12 +216,12 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
   }, [initialStatus, refresh]);
 
   const selectedCandidate = useMemo(
-    () => status?.incident?.candidates.find((candidate) => candidate.id === selected) ?? null,
+    () => status?.incident?.candidates.find((candidate) => candidate.id === selected && candidate.selectable) ?? null,
     [selected, status],
   );
 
   const handleResolve = useCallback(async () => {
-    if (!selected || resolving) return;
+    if (!selected || !selectedCandidate || resolving || retryingPreflight || result) return;
     setResolving(true);
     setResolveError(null);
     try {
@@ -227,24 +233,33 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
             incident_id: status?.incident?.id ?? 'debug-preview',
           }
         : await resolveStartupRecovery(selected);
+      if (!next.resolved || next.incident_id !== status?.incident?.id || next.selected_candidate !== selected) {
+        setLoadError('');
+        setConfirming(false);
+        return;
+      }
       setResult(next);
       setConfirming(false);
+      if (debugPreview) return;
       try {
         localStorage.setItem('deep-student.pending-recovery-receipt', '1');
       } catch {
         // Navigation receipt is best-effort; the durable incident remains on disk.
       }
     } catch (error) {
-      setResolveError(error instanceof Error ? error.message : String(error));
+      setResolveError(getErrorMessage(error));
+      setConfirming(false);
+      // Selection may already have been journaled before the failure.
+      await refresh(status?.incident?.id);
     } finally {
       setResolving(false);
     }
-  }, [debugPreview, resolving, selected, status?.incident?.id]);
+  }, [debugPreview, refresh, resolving, result, retryingPreflight, selected, selectedCandidate, status?.incident?.id]);
 
   const handleRetryPreflight = useCallback(async () => {
-    if (retryingPreflight) return;
+    if (retryingPreflight || resolving) return;
     setRetryingPreflight(true);
-    setLoadError(null);
+    setRecoveryActionError(null);
     try {
       if (debugPreview) {
         setStatus({ recovery_required: false, incident: null });
@@ -256,16 +271,18 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
       }
       const next = await retryStartupRecoveryPreflight();
       setStatus(next);
+      setResolveError(null);
+      setConfirming(false);
       const recommended = next.incident?.candidates.find(
         (candidate) => candidate.recommended && candidate.selectable,
       );
       setSelected(recommended?.id ?? null);
     } catch (error) {
-      setLoadError(error instanceof Error ? error.message : String(error));
+      setRecoveryActionError(getErrorMessage(error));
     } finally {
       setRetryingPreflight(false);
     }
-  }, [debugPreview, retryingPreflight, status?.incident?.retry_requires_restart]);
+  }, [debugPreview, resolving, retryingPreflight, status?.incident?.retry_requires_restart]);
 
   const runRecoveryAction = useCallback(async (key: string, action: () => Promise<unknown>) => {
     if (recoveryAction) return;
@@ -274,7 +291,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
     try {
       await action();
     } catch (error) {
-      setRecoveryActionError(error instanceof Error ? error.message : String(error));
+      setRecoveryActionError(getErrorMessage(error));
     } finally {
       setRecoveryAction(null);
     }
@@ -282,25 +299,104 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
 
   if (loading) {
     return (
-      <div className="flex min-h-[280px] items-center justify-center text-sm text-muted-foreground">
+      <div role="status" aria-busy="true" className="flex min-h-[280px] items-center justify-center text-sm text-muted-foreground">
         <CircleNotch className="mr-2 animate-spin" size={18} />
         {t('data:recovery.scanning')}
       </div>
     );
   }
 
-  if (loadError) {
+  if (loadError !== null || (status?.recovery_required && !status.incident)) {
     return (
-      <div className="rounded-[var(--radius-shell-panel)] border border-destructive/30 bg-destructive/5 p-5">
+      <div role="alert" className="rounded-[var(--radius-shell-panel)] border border-destructive/30 bg-destructive/5 p-5">
         <div className="flex items-center gap-2 font-medium text-destructive">
           <Warning size={18} />
           {t('data:recovery.scan_failed')}
         </div>
-        <p className="mt-2 break-words text-sm text-muted-foreground">{loadError}</p>
-        <DsButton className="mt-4 [@media(pointer:coarse)]:!min-h-11" variant="secondary" size="sm" onClick={() => void refresh(status?.incident?.id)}>
+        {loadError && (
+          <p className="mt-2 break-words text-sm text-muted-foreground">{loadError}</p>
+        )}
+        <DsButton className="mt-4" variant="secondary" size="sm" onClick={() => void refresh(status?.incident?.id)}>
           <ArrowClockwise size={15} className="mr-1.5" />
           {t('common:actions.retry')}
         </DsButton>
+      </div>
+    );
+  }
+
+  const renderIncidentActions = (incidentId: string) => (
+    <>
+      {canOpenIncidentFolder && (
+        <DsButton
+          size="sm"
+          variant="ghost"
+          className="max-w-full !whitespace-normal"
+          disabled={Boolean(recoveryAction) || resolving || retryingPreflight}
+          onClick={() => void runRecoveryAction(
+            `open-${incidentId}`,
+            () => openStartupRecoveryIncidentFolder(incidentId),
+          )}
+        >
+          <FolderOpen size={14} className="mr-1.5" />
+          {t('data:recovery.open_incident_folder')}
+        </DsButton>
+      )}
+      <DsButton
+        size="sm"
+        variant="secondary"
+        className="max-w-full !whitespace-normal"
+        disabled={Boolean(recoveryAction) || resolving || retryingPreflight}
+        onClick={() => void runRecoveryAction(
+          `export-${incidentId}`,
+          () => exportStartupRecoveryIncident(incidentId),
+        )}
+      >
+        <Export size={14} className="mr-1.5" />
+        {t('data:recovery.export_incident')}
+      </DsButton>
+    </>
+  );
+
+  if (needsRestart) {
+    const restarting = recoveryAction === 'restart';
+    return (
+      <div className="rounded-[var(--radius-shell-panel)] border border-success/30 bg-success/5 p-5">
+        <div className="flex items-start gap-3">
+          <CheckCircle className="mt-0.5 shrink-0 text-success" size={21} weight="fill" />
+          <div className="min-w-0 flex-1">
+            <div role="status">
+              <h2 className="font-semibold text-foreground">
+                {t(result ? 'data:recovery.resolved_title' : 'data:recovery.retry_startup')}
+              </h2>
+              {result && (
+                <p className="mt-1 text-sm font-medium">
+                  {t('data:recovery.selected_timeline', { name: candidateTitle(result.selected_candidate, t) })}
+                </p>
+              )}
+              <p className="mt-1 text-sm leading-6 text-muted-foreground">
+                {t(result ? 'data:recovery.resolved_description' : 'common:maintenance.recovery_required')}
+              </p>
+            </div>
+            <DsButton
+              autoFocus
+              className="mt-4"
+              disabled={restarting}
+              onClick={() => {
+                if (debugPreview) onDebugExit?.();
+                else void runRecoveryAction('restart', result ? restartAfterRecovery : retryRecoveryStartup);
+              }}
+            >
+              <ArrowClockwise size={16} className={cn('mr-1.5', restarting && 'animate-spin')} />
+              {debugPreview ? t('data:recovery.debug_exit_preview')
+                : t(restarting ? 'data:recovery.retrying_startup' : 'data:recovery.restart_now')}
+            </DsButton>
+            {recoveryActionError && (
+              <p role="alert" className="mt-2 break-words text-sm text-destructive">
+                {t('common:maintenance.restart_failed')} {recoveryActionError}
+              </p>
+            )}
+          </div>
+        </div>
       </div>
     );
   }
@@ -330,7 +426,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
               >
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-semibold text-foreground">{issue.component}</span>
-                  <span className="rounded-full bg-warning/10 px-2 py-0.5 text-[11px] font-medium text-warning">
+                  <span className="rounded-full bg-warning/10 px-2 py-0.5 text-2xs font-medium text-warning">
                     {issue.status}
                   </span>
                 </div>
@@ -382,7 +478,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
                           : t('data:recovery.history_unresolved')}
                       </span>
                       <span className={cn(
-                        'rounded-full px-2 py-0.5 text-[11px] font-medium',
+                        'rounded-full px-2 py-0.5 text-2xs font-medium',
                         item.status === 'resolved'
                           ? 'bg-success/10 text-success'
                           : 'bg-warning/10 text-warning',
@@ -397,93 +493,93 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    {canOpenIncidentFolder && <DsButton
-                      size="sm"
-                      variant="ghost"
-                      className="[@media(pointer:coarse)]:!min-h-11"
-                      disabled={Boolean(recoveryAction)}
-                      onClick={() => void runRecoveryAction(
-                        `open-${item.id}`,
-                        () => openStartupRecoveryIncidentFolder(item.id),
-                      )}
-                    >
-                      <FolderOpen size={14} className="mr-1.5" />
-                      {t('data:recovery.open_incident_folder')}
-                    </DsButton>}
-                    <DsButton
-                      size="sm"
-                      variant="secondary"
-                      className="[@media(pointer:coarse)]:!min-h-11"
-                      disabled={Boolean(recoveryAction)}
-                      onClick={() => void runRecoveryAction(
-                        `export-${item.id}`,
-                        () => exportStartupRecoveryIncident(item.id),
-                      )}
-                    >
-                      <Export size={14} className="mr-1.5" />
-                      {t('data:recovery.export_incident')}
-                    </DsButton>
+                    {renderIncidentActions(item.id)}
                   </div>
                 </div>
               ))}
             </div>
           </section>
         )}
-          {recoveryActionError && (
-            <p className="break-words text-sm text-destructive">{recoveryActionError}</p>
-          )}
+        {recoveryActionError && (
+          <p role="alert" className="break-words text-sm text-destructive">{recoveryActionError}</p>
+        )}
       </div>
     );
   }
 
   const incident = status.incident;
+  // A journaled selection can only be resumed by preflight. Choosing again would
+  // send a conflicting request while the previous files may still be in transit.
+  const canChoose = !incident.selected_candidate && !incident.retry_requires_restart && incident.candidates.length > 0;
+  const actionError = recoveryActionError && (
+    <p role="alert" className="break-words text-sm text-destructive">{recoveryActionError}</p>
+  );
+  const preflight = (!canChoose || incident.recovery_error) && (
+    <div className="rounded-[var(--radius-shell-panel)] border border-destructive/30 bg-destructive/5 p-5">
+      <div className="flex items-start gap-3">
+        <Warning className="mt-0.5 shrink-0 text-destructive" size={20} />
+        <div className="min-w-0 flex-1">
+          <h2 className="font-semibold text-foreground">
+            {t('data:recovery.preflight_failed_title')}
+          </h2>
+          <p className="mt-1 text-sm leading-6 text-muted-foreground">
+            {t('data:recovery.preflight_failed_description')}
+          </p>
+          {incident.selected_candidate && (
+            <p className="mt-2 text-sm font-medium">
+              {t('data:recovery.selected_timeline', { name: candidateTitle(incident.selected_candidate, t) })}
+            </p>
+          )}
+          {incident.recovery_error && (
+            <p role="alert" className="mt-2 rounded-[var(--radius-shell-control)] bg-background/60 px-3 py-2 font-mono text-xs text-destructive [overflow-wrap:anywhere]">
+              {incident.recovery_error}
+            </p>
+          )}
+          <div className="mt-4 flex flex-wrap gap-2">
+            <DsButton
+              className="max-w-full !whitespace-normal"
+              variant="secondary"
+              disabled={retryingPreflight || resolving || Boolean(recoveryAction)}
+              onClick={() => void handleRetryPreflight()}
+            >
+              <ArrowClockwise size={15} className={cn('mr-1.5', retryingPreflight && 'animate-spin')} />
+              {incident.retry_requires_restart ? t('data:recovery.retry_startup') : t('data:recovery.retry_preflight')}
+            </DsButton>
+            {!debugPreview && !canChoose && incident.selected_candidate && renderIncidentActions(incident.id)}
+            {!debugPreview && (
+              <DsButton
+                className="max-w-full !whitespace-normal"
+                variant="ghost"
+                disabled={retryingPreflight || resolving || Boolean(recoveryAction)}
+                onClick={() => void runRecoveryAction('report', exportStartupRecoveryReport)}
+              >
+                <Export size={15} className="mr-1.5" />
+                {t('data:recovery.export_diagnostic')}
+              </DsButton>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+  if (!canChoose) return <div className="space-y-5">{preflight}{actionError}</div>;
 
   return (
     <div className="space-y-5">
-        {incident.recovery_error && (
-          <div className="rounded-[var(--radius-shell-panel)] border border-destructive/30 bg-destructive/5 p-5">
-            <div className="flex items-start gap-3">
-              <Warning className="mt-0.5 shrink-0 text-destructive" size={20} />
-              <div className="min-w-0 flex-1">
-                <h2 className="font-semibold text-foreground">
-                  {t('data:recovery.preflight_failed_title')}
-                </h2>
-                <p className="mt-1 text-sm leading-6 text-muted-foreground">
-                  {t('data:recovery.preflight_failed_description')}
-                </p>
-                <p className="mt-2 break-words rounded-[var(--radius-shell-control)] bg-background/60 px-3 py-2 font-mono text-xs text-destructive">
-                  {incident.recovery_error}
-                </p>
-                <DsButton
-                  className="mt-4 [@media(pointer:coarse)]:!min-h-11"
-                  variant="secondary"
-                  disabled={retryingPreflight}
-                  onClick={() => void handleRetryPreflight()}
-                >
-                  <ArrowClockwise
-                    size={15}
-                    className={cn('mr-1.5', retryingPreflight && 'animate-spin')}
-                  />
-                  {incident.retry_requires_restart
-                    ? t('data:recovery.retry_startup')
-                    : t('data:recovery.retry_preflight')}
-                </DsButton>
-                {!debugPreview && (
-                  <DsButton
-                    className="mt-4 ml-2 [@media(pointer:coarse)]:!min-h-11"
-                    variant="ghost"
-                    disabled={Boolean(recoveryAction)}
-                    onClick={() => void runRecoveryAction('report', exportStartupRecoveryReport)}
-                  >
-                    <Export size={15} className="mr-1.5" />
-                    {t('data:recovery.export_diagnostic')}
-                  </DsButton>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
+      {mode === 'startup' && (
+        <div className="mb-7 max-w-3xl">
+          <p className="text-xs font-medium uppercase tracking-[0.16em] text-primary">
+            {t('data:recovery.eyebrow')}
+          </p>
+          <h1 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">
+            {t('data:recovery.startup_title')}
+          </h1>
+          <p className="mt-3 text-sm leading-6 text-muted-foreground sm:text-base">
+            {t('data:recovery.startup_description')}
+          </p>
+        </div>
+      )}
+      {preflight}
       <div className="rounded-[var(--radius-shell-panel)] border border-warning/30 bg-warning/5 p-5">
         <div className="flex items-start gap-3">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-warning/12 text-warning">
@@ -494,7 +590,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
               <h2 className="text-base font-semibold text-foreground">
                 {t('data:recovery.protected_title')}
               </h2>
-              <span className="rounded-full border border-warning/25 bg-background/50 px-2 py-0.5 text-[11px] text-warning">
+              <span className="rounded-full border border-warning/25 bg-background/50 px-2 py-0.5 text-2xs text-warning">
                 {t('data:recovery.awaiting_selection')}
               </span>
             </div>
@@ -508,7 +604,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
       </div>
 
       <Tabs defaultValue="choose">
-        <TabsList>
+        <TabsList aria-orientation="horizontal" aria-label={t('data:recovery.shell_title')}>
           <TabsTrigger value="choose">{t('data:recovery.tab_choose')}</TabsTrigger>
           <TabsTrigger value="safety">{t('data:recovery.tab_safety')}</TabsTrigger>
         </TabsList>
@@ -524,6 +620,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
               <CandidateCard
                 key={candidate.id}
                 candidate={candidate}
+                disabled={resolving || retryingPreflight}
                 selected={candidate.id === selected}
                 onSelect={() => {
                   setSelected(candidate.id);
@@ -534,7 +631,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
             ))}
           </div>
 
-          {selectedCandidate && !result && (
+          {selectedCandidate && (
             <div className="rounded-[var(--radius-shell-panel)] border border-[color:var(--shell-workspace-border)] bg-[color:var(--surface-panel)] p-4">
               <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
@@ -548,7 +645,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
                   </p>
                 </div>
                 {!confirming && (
-                  <DsButton className="[@media(pointer:coarse)]:!min-h-11" onClick={() => setConfirming(true)}>
+                  <DsButton disabled={retryingPreflight} className="max-w-full !whitespace-normal" onClick={() => setConfirming(true)}>
                     {t('data:recovery.continue')}
                   </DsButton>
                 )}
@@ -565,13 +662,18 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
                     </span>
                   </div>
                   <div className="mt-4 flex flex-wrap gap-2">
-                    <DsButton className="[@media(pointer:coarse)]:!min-h-11" disabled={resolving} onClick={() => void handleResolve()}>
+                    <DsButton
+                      className="max-w-full !whitespace-normal"
+                      disabled={resolving || retryingPreflight}
+                      onClick={() => void handleResolve()}
+                    >
                       {resolving && <CircleNotch size={16} className="mr-1.5 animate-spin" />}
                       {t('data:recovery.confirm_activate')}
                     </DsButton>
                     <DsButton
+                      autoFocus
                       variant="ghost"
-                      className="[@media(pointer:coarse)]:!min-h-11"
+                      className="max-w-full !whitespace-normal"
                       disabled={resolving}
                       onClick={() => setConfirming(false)}
                     >
@@ -582,39 +684,8 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
               )}
 
               {resolveError && (
-                <p className="mt-3 break-words text-sm text-destructive">{resolveError}</p>
+                <p role="alert" className="mt-3 break-words text-sm text-destructive">{resolveError}</p>
               )}
-            </div>
-          )}
-
-          {result && (
-            <div className="rounded-[var(--radius-shell-panel)] border border-success/30 bg-success/5 p-5">
-              <div className="flex items-start gap-3">
-                <CheckCircle className="mt-0.5 shrink-0 text-success" size={21} weight="fill" />
-                <div className="min-w-0 flex-1">
-                  <h3 className="font-semibold text-foreground">
-                    {t('data:recovery.resolved_title')}
-                  </h3>
-                  <p className="mt-1 text-sm leading-6 text-muted-foreground">
-                    {t('data:recovery.resolved_description')}
-                  </p>
-                  <DsButton
-                    className="mt-4 [@media(pointer:coarse)]:!min-h-11"
-                    onClick={() => {
-                      if (debugPreview) {
-                        onDebugExit?.();
-                      } else {
-                        void restartAfterRecovery();
-                      }
-                    }}
-                  >
-                    <ArrowClockwise size={16} className="mr-1.5" />
-                    {debugPreview
-                      ? t('data:recovery.debug_exit_preview')
-                      : t('data:recovery.restart_now')}
-                  </DsButton>
-                </div>
-              </div>
             </div>
           )}
         </TabsContent>
@@ -649,37 +720,12 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
               : t('data:recovery.settings_safety_note')}
           </p>
           {!debugPreview && <div className="mt-4 flex flex-wrap gap-2">
-            {canOpenIncidentFolder && <DsButton
-              size="sm"
-              variant="ghost"
-              className="[@media(pointer:coarse)]:!min-h-11"
-              disabled={Boolean(recoveryAction)}
-              onClick={() => void runRecoveryAction(
-                `open-${incident.id}`,
-                () => openStartupRecoveryIncidentFolder(incident.id),
-              )}
-            >
-              <FolderOpen size={14} className="mr-1.5" />
-              {t('data:recovery.open_incident_folder')}
-            </DsButton>}
+            {renderIncidentActions(incident.id)}
             <DsButton
               size="sm"
               variant="secondary"
-              className="[@media(pointer:coarse)]:!min-h-11"
-              disabled={Boolean(recoveryAction)}
-              onClick={() => void runRecoveryAction(
-                `export-${incident.id}`,
-                () => exportStartupRecoveryIncident(incident.id),
-              )}
-            >
-              <Export size={14} className="mr-1.5" />
-              {t('data:recovery.export_incident')}
-            </DsButton>
-            <DsButton
-              size="sm"
-              variant="secondary"
-              className="[@media(pointer:coarse)]:!min-h-11"
-              disabled={Boolean(recoveryAction)}
+              className="max-w-full !whitespace-normal"
+              disabled={Boolean(recoveryAction) || resolving || retryingPreflight}
               onClick={() => void runRecoveryAction('report', exportStartupRecoveryReport)}
             >
               <Export size={14} className="mr-1.5" />
@@ -688,9 +734,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
           </div>}
         </TabsContent>
       </Tabs>
-      {recoveryActionError && (
-        <p className="break-words text-sm text-destructive">{recoveryActionError}</p>
-      )}
+      {actionError}
     </div>
   );
 };

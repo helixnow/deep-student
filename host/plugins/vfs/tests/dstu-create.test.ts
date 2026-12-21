@@ -62,6 +62,21 @@ describe('dstu_create', { timeout: 30_000 }, () => {
     expect(other.id).not.toBe(first.id);
   });
 
+  it('grants share cleanup only on the call that creates a file, never on deduplication', async () => {
+    const input = {
+      type: 'file', name: 'notes.txt', fileBase64: Buffer.from('share notes').toString('base64'),
+      metadata: { mimeType: 'text/plain', incomingShareId: '56748dc2-deeb-4a2a-b342-b2336acd71b6' },
+    };
+    const first = await create(input);
+    expect(first.metadata).toMatchObject({ createdForShare: true, mimeType: 'text/plain' });
+    const copy = await create({ ...input, name: 'other.txt' });
+    expect(copy.id).toBe(first.id);
+    expect(copy.metadata).not.toHaveProperty('createdForShare');
+    const stored = await invoke<DstuNode>('dstu_get', { path: '/' + first.id });
+    expect(stored.metadata).not.toHaveProperty('createdForShare');
+    expect(conn.pluck('SELECT ref_count FROM blobs WHERE hash=(SELECT blob_hash FROM files WHERE id=?1)', [first.id])).toBe(1);
+  });
+
   it('creates notes with tags, folder membership, resources and a created event', async () => {
     const folder = await createFolder('数学');
     const before = Date.now();

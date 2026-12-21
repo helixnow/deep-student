@@ -404,7 +404,8 @@ describe('Notes Lifecycle End-to-End Regression Suite', () => {
       .mockResolvedValueOnce({ uploadId: 'a', size: 1 })
       .mockRejectedValueOnce(new Error('second file failed'));
     mocks.createFromStagedUpload.mockImplementation(async ({ uploadId, name }) =>
-      ({ ok: true, value: { id: uploadId, name, type: 'file' } }));
+      ({ ok: true, value: { id: uploadId, name, type: 'file', metadata: { createdForShare: true } } }));
+    mocks.get.mockResolvedValueOnce({ ok: true, value: { id: 'a', name: 'a.pdf', type: 'file' } });
     mocks.trash.mockResolvedValueOnce({ ok: true });
     mocks.finishIncomingShare.mockRejectedValueOnce(new Error('finish failed')).mockResolvedValueOnce(undefined);
     const first = open();

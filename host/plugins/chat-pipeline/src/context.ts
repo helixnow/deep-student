@@ -10,7 +10,7 @@ import type { ContentBlock__De, SendContextRef } from '../../../../contracts/ipc
 import type { ContextRef } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import { escapeXmlContent } from './prompt-builder.ts';
 import { localShellContractForPlatform } from './local-shell-contract.ts';
-import { civilTime, chronoStamp, toRfc3339, ymd } from '../../../platform/time/index.ts';
+import { civilTime, chronoStamp, localWeekCalendar, toRfc3339, ymd } from '../../../platform/time/index.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
 
 export type ContentBlock = ContentBlock__De;
@@ -116,6 +116,7 @@ export function buildRuntimeFactsBlock(userContent: string, options: RuntimeFact
 
   return '<runtime_facts>\n'
     + `${temporalFact}\n`
+    + `${localWeekCalendar(ymd(local))}\n`
     + `时区: ${toRfc3339(epochNanos, { local: true }).slice(-6)}\n`
     + `os: ${shell.os}\n`
     + `platform: ${platform}\n`

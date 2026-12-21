@@ -1,5 +1,6 @@
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createDesktopHttp } from '../../../platform/http/index.ts';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { defaultToolConfig, doSearch, type SearchInput } from '../api.ts';
 import mcpPlugin from '../index.ts';
@@ -14,11 +15,12 @@ afterEach(async () => {
   }
 });
 
-async function setup() {
+async function setup(http?: ReturnType<typeof createDesktopHttp>) {
   const logs: { target: string; level: string; message: string }[] = [];
   const host = await createTestHost({
     plugins: [mcpPlugin],
     provide: {
+      ...(http ? { http } : {}),
       settings: { get: () => null, save: () => undefined },
       secrets: { openStore: () => ({
         saveSecret: async () => undefined, getSecret: async () => null, deleteSecret: async () => undefined,
@@ -86,6 +88,29 @@ function expectWarnings(logs: { target: string; level: string; message: string }
 }
 
 describe('X6-LP-0172: test_helpers.rs map_env_to_headers through production commands and real HTTP/SSE', () => {
+  it('proxies configured MCP hosts while keeping loopback requests local', async () => {
+    const requests: string[] = [];
+    const base = await listen(createServer((req, res) => {
+      requests.push(req.url!);
+      let body = '';
+      req.on('data', chunk => { body += String(chunk); });
+      req.on('end', () => {
+        const message = JSON.parse(body);
+        if (message.id === undefined) { res.writeHead(202).end(); return; }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: rpcResult(message.method) }));
+      });
+    }));
+    const http = createDesktopHttp({ env: { HTTP_PROXY: base } });
+    try {
+      const { host } = await setup(http);
+      for (const endpoint of ['http://mcp.invalid/remote', base + '/local']) {
+        expect(await host.invoke('test_mcp_http', { endpoint, apiKey: '' })).toMatchObject({ success: true });
+      }
+      expect([...new Set(requests)]).toEqual(['http://mcp.invalid/remote', '/local']);
+    } finally { await http.close(); }
+  });
+
   it('test_mcp_http skips invalid headers with Rust warnings and still completes the probe', async () => {
     const { host, logs } = await setup();
     const requests: IncomingHttpHeaders[] = [];

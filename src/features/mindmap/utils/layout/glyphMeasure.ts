@@ -930,7 +930,8 @@ function measurePlainSegmentCached(
 ): number {
   if (!segment) return 0;
   if (segment.length <= MAX_CACHEABLE_TEXT_LENGTH) {
-    const hit = readLruNumber(bucket, segment);
+    // 中文折行每字查一次。仅整段标题命中时刷新 LRU，避免为每个字反复删除并重插 Map 条目。
+    const hit = bucket.get(segment);
     if (hit !== undefined) return hit;
     const width = measurePlainSegmentUncached(segment, fontSize, weight, bold);
     writeLruNumber(bucket, segment, width);
@@ -1203,18 +1204,13 @@ export function measureMindMapWrappedLines(
     }
   }
 
+  const widthBucket = getWidthBucket(`${weight}|${fontSize}`);
+  const bold = isBoldWeight(weight);
   let result: WrappedLineMetrics;
   if (text.indexOf('\n') === -1) {
-    const singleWidth = measureMindMapTextWidth(text, fontSize, weight);
-    if (singleWidth <= safeMaxWidth) {
-      result = { lines: 1, maxLineWidth: singleWidth };
-    } else {
-      const widthBucket = getWidthBucket(`${weight}|${fontSize}`);
-      result = layoutParagraphLines(text, safeMaxWidth, fontSize, weight, isBoldWeight(weight), widthBucket);
-    }
+    // layoutParagraphLines 已对能放入单行的段落做短路，超长未缓存段也只需测量一次。
+    result = layoutParagraphLines(text, safeMaxWidth, fontSize, weight, bold, widthBucket);
   } else {
-    const widthBucket = getWidthBucket(`${weight}|${fontSize}`);
-    const bold = isBoldWeight(weight);
     const paragraphs = text.split('\n');
     let totalLines = 0;
     let widest = 0;

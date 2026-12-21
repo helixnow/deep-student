@@ -313,6 +313,7 @@ export function insertApkgCards(db: SqlExecutor, rows: readonly ApkgCardInsert[]
 }
 
 export interface ExistingApkgCardFingerprint {
+  extraFieldsJson: string;
   documentId: string;
   modelId: string;
   noteId: string;
@@ -333,7 +334,7 @@ export function iterateExistingApkgCards(
            CAST(json_extract(ac.extra_fields_json, '$.AnkiNoteId') AS TEXT) AS noteId,
            CAST(json_extract(ac.extra_fields_json, '$.AnkiCardOrd') AS TEXT) AS cardOrd,
            json_extract(ac.extra_fields_json, '$._anki_guid') AS guid,
-           ac.front, ac.back, ac.text
+           ac.front, ac.back, ac.text, ac.extra_fields_json AS extraFieldsJson
     FROM anki_cards ac
     INNER JOIN document_tasks dt ON dt.id = ac.task_id
     WHERE ac.source_type = 'apkg_import'

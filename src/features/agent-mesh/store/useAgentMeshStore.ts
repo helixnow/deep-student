@@ -26,8 +26,25 @@ export function isExternalThreadActiveStatus(status: MeshThreadStatus | undefine
   return status !== undefined && ACTIVE_EXTERNAL_STATUSES.has(status);
 }
 
+// The host publishes the same prompt via thread_updated, approval_requested
+// and full snapshots. Keep the shared submission while the prompt is unchanged.
+function reconcileApproval(thread: MeshThreadState, previous?: MeshThreadState): MeshThreadState {
+  const prompt = thread.pendingApproval;
+  if (!prompt) return thread;
+  if (!isExternalThreadActiveStatus(thread.status)) return { ...thread, pendingApproval: null };
+  const prior = previous?.pendingApproval;
+  if (!previous || !prior || prior === prompt || previous.chatSessionId !== thread.chatSessionId
+    || previous.agentId !== thread.agentId || prior.threadId !== prompt.threadId
+    || prior.requestId !== prompt.requestId || prior.requestedAt !== prompt.requestedAt
+    || prior.toolName !== prompt.toolName || prior.targetPath !== prompt.targetPath
+    || prior.command !== prompt.command || prior.reason !== prompt.reason) return thread;
+  return { ...thread, pendingApproval: prior };
+}
+
 export interface AgentMeshStoreState {
   hostBridgeConnected: boolean;
+  hostBridgeVersion: number;
+  snapshotIssues: Record<string, 'failed' | 'retrying'>;
   agents: DetectedMeshAgent[];
   customTemplates: CustomCliTemplate[];
   workspaceBindings: Record<string, WorkspaceBinding>;
@@ -78,6 +95,8 @@ const INITIAL_WORKBENCH_STATE: WorkbenchOpenState = {
 function createInitialDataState() {
   return {
     hostBridgeConnected: false,
+    hostBridgeVersion: 0,
+    snapshotIssues: {} as Record<string, 'failed' | 'retrying'>,
     agents: [] as DetectedMeshAgent[],
     customTemplates: [] as CustomCliTemplate[],
     workspaceBindings: {} as Record<string, WorkspaceBinding>,
@@ -98,7 +117,7 @@ export const useAgentMeshStore = create<AgentMeshStoreState>((set) => ({
   ...createInitialDataState(),
 
   setHostBridgeConnected: (connected) => {
-    set({ hostBridgeConnected: connected });
+    set((state) => ({ hostBridgeConnected: connected, hostBridgeVersion: state.hostBridgeVersion + 1 }));
   },
 
   setAgents: (agents) => {
@@ -209,7 +228,7 @@ export const useAgentMeshStore = create<AgentMeshStoreState>((set) => ({
       return {
         threads: {
           ...state.threads,
-          [merged.threadId]: merged,
+          [merged.threadId]: reconcileApproval(merged, existing),
         },
         sessionThreadOrder: {
           ...state.sessionThreadOrder,
@@ -230,7 +249,7 @@ export const useAgentMeshStore = create<AgentMeshStoreState>((set) => ({
       return {
         threads: {
           ...state.threads,
-          [threadId]: updated,
+          [threadId]: reconcileApproval(updated, existing),
         },
       };
     });
@@ -397,15 +416,20 @@ export const useAgentMeshStore = create<AgentMeshStoreState>((set) => ({
         }
       }
 
-      const nextThreads = { ...state.threads };
-      const nextOrder = [...(state.sessionThreadOrder[chatSessionId] ?? [])];
-      if (snapshot.threads) {
-        for (const thread of snapshot.threads) {
-          nextThreads[thread.threadId] = thread;
-          if (!nextOrder.includes(thread.threadId)) {
-            nextOrder.push(thread.threadId);
-          }
+      let nextThreads = state.threads;
+      let nextOrder = state.sessionThreadOrder;
+      if (snapshot.threads !== undefined) {
+        nextThreads = { ...state.threads };
+        for (const id of state.sessionThreadOrder[chatSessionId] ?? []) {
+          if (nextThreads[id]?.chatSessionId === chatSessionId) delete nextThreads[id];
         }
+        const ids = new Set<string>();
+        for (const thread of snapshot.threads) {
+          if (thread.chatSessionId !== chatSessionId) continue;
+          nextThreads[thread.threadId] = reconcileApproval(thread, state.threads[thread.threadId]);
+          ids.add(thread.threadId);
+        }
+        nextOrder = { ...state.sessionThreadOrder, [chatSessionId]: Array.from(ids) };
       }
 
       const nextSwarm = { ...state.swarmBySession };
@@ -420,10 +444,7 @@ export const useAgentMeshStore = create<AgentMeshStoreState>((set) => ({
       return {
         workspaceBindings: nextBindings,
         threads: nextThreads,
-        sessionThreadOrder: {
-          ...state.sessionThreadOrder,
-          [chatSessionId]: nextOrder,
-        },
+        sessionThreadOrder: nextOrder,
         peerExchanges:
           snapshot.peerExchanges !== undefined
             ? { ...state.peerExchanges, [chatSessionId]: snapshot.peerExchanges }
@@ -484,13 +505,15 @@ export function selectActiveExternalThreadForSession(
   if (!chatSessionId) return null;
   const order = state.sessionThreadOrder[chatSessionId];
   if (!order || order.length === 0) return null;
+  let latest: MeshThreadState | null = null;
   for (let i = order.length - 1; i >= 0; i -= 1) {
     const thread = state.threads[order[i]];
-    if (thread && isExternalThreadActiveStatus(thread.status)) {
-      return thread;
+    if (thread?.chatSessionId === chatSessionId && isExternalThreadActiveStatus(thread.status)) {
+      if (thread.pendingApproval) return thread;
+      latest ??= thread;
     }
   }
-  return null;
+  return latest;
 }
 
 export function selectSessionThreads(

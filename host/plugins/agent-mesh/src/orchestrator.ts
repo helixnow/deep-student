@@ -198,6 +198,7 @@ interface ThreadActorState {
   queue: QueuedTurnTask[];
   processing: boolean;
   activeTurnAbort: AbortController | null;
+  interrupting?: Promise<void>;
   activeAdapter: ExternalCodingAdapter | null;
   activeTurnReadOnly: boolean;
   mainTurnSettled: boolean;
@@ -366,7 +367,9 @@ export class MeshOrchestrator implements AgentMeshService {
     for (const actor of this.actors.values()) {
       if (actor.processing || actor.activeTurnAbort) {
         cancelled += 1;
-        void this.interruptTurn({ threadId: actor.threadId, reason });
+        void this.interruptTurn({ threadId: actor.threadId, reason }).catch((error) => {
+          this.logger.warn(`[agent-mesh] emergency stop failed (${actor.threadId}): ${String(error)}`);
+        });
       }
     }
     return cancelled;
@@ -899,45 +902,35 @@ export class MeshOrchestrator implements AgentMeshService {
 
   async setHumanControlled(
     input: SetHumanControlledInput,
-  ): Promise<{ chatSessionId: string; target: string; humanControlled: boolean }> {
+  ): Promise<{ chatSessionId: string; threadId?: string; target: string; humanControlled: boolean }> {
     const chatSessionId = input.chatSessionId.trim();
     const humanControlled = Boolean(input.humanControlled);
-    let targetLabel = input.rosterName || input.agentId || input.threadId || '';
-
+    let threadId: string | undefined;
+    let target = (input.rosterName ?? input.agentId ?? '').trim().replace(/^@+/, '');
     if (input.threadId) {
       const owned = this.getOwnedThread(input.threadId, chatSessionId);
-      const updatedThread = owned && this.storage.updateThreadPatch(owned.threadId, { humanControlled });
-      if (updatedThread) {
-        targetLabel = updatedThread.rosterName;
-        if (this.isCurrentMemberThread(updatedThread)) {
-          this.swarm.setMemberHumanControlled(
-            updatedThread.chatSessionId,
-            updatedThread.rosterName,
-            humanControlled,
-          );
-        }
-        this.emitThreadUpdated(updatedThread.threadId);
+      const updated = owned && this.storage.updateThreadPatch(owned.threadId, { humanControlled });
+      if (!updated) throw new Error('AGENT_MESH_THREAD_NOT_FOUND: no thread to control');
+      target = updated.rosterName;
+      threadId = updated.threadId;
+      if (this.isCurrentMemberThread(updated)) {
+        this.swarm.setMemberHumanControlled(chatSessionId, target, humanControlled);
       }
-    } else if (input.rosterName || input.agentId) {
-      const handle = (input.rosterName ?? input.agentId ?? '').trim().replace(/^@+/, '');
-      targetLabel = handle;
-      this.swarm.setMemberHumanControlled(chatSessionId, handle, humanControlled);
+    } else {
+      const member = this.swarm.setMemberHumanControlled(chatSessionId, target, humanControlled);
       const thread = input.rosterName
-        ? this.storage.findLatestThreadForRoster(chatSessionId, handle.toLowerCase())
-        : this.storage.findLatestThreadForAgent(chatSessionId, handle);
+        ? this.storage.findLatestThreadForRoster(chatSessionId, target.toLowerCase())
+        : this.storage.findLatestThreadForAgent(chatSessionId, target);
+      if (!member && !thread) throw new Error('AGENT_MESH_THREAD_NOT_FOUND: no member to control');
       if (thread) {
-        this.storage.updateThreadPatch(thread.threadId, { humanControlled });
-        this.emitThreadUpdated(thread.threadId);
+        threadId = thread.threadId;
+        this.storage.updateThreadPatch(threadId, { humanControlled });
       }
     }
-
-    this.emit({
-      type: 'human_controlled_changed',
-      chatSessionId,
-      target: targetLabel,
-      humanControlled,
-    });
-    return { chatSessionId, target: targetLabel, humanControlled };
+    if (threadId) this.emitThreadUpdated(threadId);
+    const receipt = { chatSessionId, target, threadId, humanControlled };
+    this.emit({ type: 'human_controlled_changed', ...receipt });
+    return receipt;
   }
 
   // ---- 8. Session Snapshot, Checkpoints & In-Place Time Machine -------------
@@ -1276,10 +1269,11 @@ export class MeshOrchestrator implements AgentMeshService {
         this.swarm.resumeSwarm(chatSessionId);
         return this.swarm.getSnapshot(chatSessionId);
 
-      case 'emergency_stop_all':
+      case 'emergency_stop_all': {
         this.swarm.pauseSwarm(chatSessionId);
-        await this.interruptTurn({ chatSessionId, reason: 'emergency_stop_all' });
-        return this.swarm.getSnapshot(chatSessionId);
+        const receipt = await this.interruptTurn({ chatSessionId, reason: 'emergency_stop_all' });
+        return { ...this.swarm.getSnapshot(chatSessionId), ...receipt };
+      }
 
       case 'complete':
       case 'close':
@@ -1819,6 +1813,7 @@ export class MeshOrchestrator implements AgentMeshService {
       }
       task.signal?.removeEventListener('abort', onExternalAbort);
       actor.activeTurnAbort = null;
+      actor.interrupting = undefined;
       actor.activeAdapter = null;
       actor.activeTurnReadOnly = false;
     }
@@ -2122,13 +2117,19 @@ export class MeshOrchestrator implements AgentMeshService {
   }
 
   private async interruptActiveTaskOnly(actor: ThreadActorState, reason: string): Promise<void> {
-    actor.activeTurnAbort?.abort();
-    if (actor.activeAdapter) {
-      try {
-        await actor.activeAdapter.interrupt(actor.threadId, reason);
-      } catch (error) {
-        this.logger.warn(`[agent-mesh] adapter interrupt failed (${actor.threadId}): ${String(error)}`);
-      }
+    // The global emergency hook and the session command can target the same live turn.
+    if (actor.interrupting) return actor.interrupting;
+    const turn = actor.activeTurnAbort;
+    const adapter = actor.activeAdapter;
+    turn?.abort();
+    if (adapter) {
+      actor.interrupting = Promise.resolve()
+        .then(() => adapter.interrupt(actor.threadId, reason))
+        .catch((error) => {
+          this.logger.warn(`[agent-mesh] adapter interrupt failed (${actor.threadId}): ${String(error)}`);
+        });
+      await actor.interrupting;
+      if (actor.activeTurnAbort !== turn) return;
     }
     actor.activeBgTasks.clear();
     for (const child of actor.childSubagents.values()) {

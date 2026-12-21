@@ -107,6 +107,8 @@ export interface UnifiedSourceItem {
   path?: string;
   /** 页码（0-indexed，用于获取 PDF 页面图片） */
   pageIndex?: number;
+  /** 检索账本实际声明的分块序号，区别于 raw.chunk_index 的展示顺序兜底。 */
+  chunkIndex?: number;
   /** 资源类型（textbook/attachment/exam 等） */
   resourceType?: string;
   /** 音视频转写命中的时间窗（毫秒） */

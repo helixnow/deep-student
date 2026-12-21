@@ -93,3 +93,24 @@ describe('sanitizeDanglingMarkdown', () => {
     expect(text).toBe(input);
   });
 });
+
+describe('stream and stop preserve literal text around math and inline code', () => {
+  it.each([
+    '计算 $x_{i}$ 嗯',
+    '系数 3 * 4',
+    '值为 \\(x_{i}\\)',
+    '结果 \\[a_1+2',
+    '公式 $$\na_b * c\n$$',
+    'See `x[0` and $E_{1}$',
+    '示例 ``a`b * c``',
+  ])('does not add or remove punctuation in %s', (input) => {
+    expect(sanitizeDanglingMarkdown(input)).toEqual({ text: input, touched: false });
+    expect(sanitizeDanglingMarkdown(input, { preservePartialLinks: true }).text).toBe(input);
+  });
+
+  it('closes a code span before interpreting its contents as Markdown', () => {
+    expect(sanitizeDanglingMarkdown('检查 `arr[0').text).toBe('检查 `arr[0`');
+    expect(sanitizeDanglingMarkdown('检查 `a * b').text).toBe('检查 `a * b`');
+    expect(sanitizeDanglingMarkdown('**结论 $x_{i}$').text).toBe('**结论 $x_{i}$**');
+  });
+});

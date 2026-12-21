@@ -18,11 +18,18 @@ function SidebarHarness({
   unifiedMobileDrawer = false,
   fixedHeader = false,
   createSession = async () => undefined,
+  hasMoreSessions = false,
+  initialQuery = '',
+  loadMoreSessions = async () => undefined,
 }: {
   unifiedMobileDrawer?: boolean;
   fixedHeader?: boolean;
   createSession?: (groupId?: string) => Promise<void>;
+  hasMoreSessions?: boolean;
+  initialQuery?: string;
+  loadMoreSessions?: () => Promise<void>;
 }) {
+  const [query, setQuery] = React.useState(initialQuery);
   const groups: SessionGroup[] = [
     {
       id: 'group-1',
@@ -57,8 +64,8 @@ function SidebarHarness({
   } as ChatSession;
 
   const { renderSessionSidebarContent, renderSessionSidebarHeader } = useSessionSidebarContent({
-    searchQuery: '',
-    setSearchQuery: vi.fn(),
+    searchQuery: query,
+    setSearchQuery: setQuery,
     viewMode: 'sidebar',
     setViewMode: vi.fn(),
     setSessionSheetOpen: vi.fn(),
@@ -69,11 +76,11 @@ function SidebarHarness({
     onArchiveGroup: vi.fn(),
     isInitialLoading: false,
     sessions: [groupedSession, ungroupedSession],
-    visibleGroups: groups,
+    visibleGroups: groups.filter((group) => group.name.includes(query)),
     sessionsByGroup: new Map([[groups[0].id, [groupedSession]]]),
-    ungroupedSessions: [ungroupedSession],
+    ungroupedSessions: [ungroupedSession].filter((row) => row.title?.includes(query)),
     currentSessionId: groupedSession.id,
-    hasMoreSessions: false,
+    hasMoreSessions,
     isLoadingMore: false,
     t: ((key: string, fallback?: string) => {
       if (key === 'page.newChat') return '新对话';
@@ -88,11 +95,14 @@ function SidebarHarness({
       if (key === 'page.ungrouped') return '未分组';
       if (key === 'page.studySessionsEmpty') return '暂无课题';
       if (key === 'page.searchPlaceholder') return '搜索会话...';
+      if (key === 'page.loadMore') return '加载更多';
+      if (key === 'page.clearSearch') return '清除搜索';
+      if (key === 'browser.noResults') return '没有匹配的会话';
       return typeof fallback === 'string' ? fallback : '';
     }) as any,
     resetDeleteConfirmation: vi.fn(),
     createSession,
-    loadMoreSessions: vi.fn(async () => undefined),
+    loadMoreSessions,
     renderSessionItem: (session: ChatSession) => <div key={session.id}>{session.title}</div>,
   });
 
@@ -154,6 +164,29 @@ function EmptyTopicsSidebarHarness() {
 }
 
 describe('useSessionSidebarContent', () => {
+  it('keeps collapsed content out of the tab and accessibility order across parent renders', () => {
+    render(<SidebarHarness unifiedMobileDrawer />);
+    const folder = screen.getByRole('button', { name: '四级备考待办' });
+    expect(folder).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(folder);
+    expect(folder).toHaveAttribute('aria-expanded', 'false');
+    const row = screen.getAllByText('四级备考待办').find((item) => !folder.contains(item))!;
+    expect(row.closest('[inert]')).toHaveAttribute('aria-hidden', 'true');
+  });
+
+  it('keeps earlier pages reachable after a local miss and restores search focus on clear', () => {
+    const loadMore = vi.fn(async () => undefined);
+    render(<SidebarHarness initialQuery="earlier" hasMoreSessions loadMoreSessions={loadMore} />);
+    const search = screen.getByRole('searchbox');
+    fireEvent.keyDown(search, { key: 'Escape', isComposing: true });
+    expect(search).toHaveValue('earlier');
+    fireEvent.click(screen.getByRole('button', { name: '加载更多' }));
+    expect(loadMore).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: '清除搜索' }));
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue('');
+  });
+
   it('keeps the unified mobile drawer brand outside the scroll region', () => {
     const { container } = render(<SidebarHarness unifiedMobileDrawer fixedHeader />);
     const fixedRegion = container.querySelector('[data-mobile-sidebar-fixed-region="top"]');

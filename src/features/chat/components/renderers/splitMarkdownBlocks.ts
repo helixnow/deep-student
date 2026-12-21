@@ -18,6 +18,9 @@
  * 追溯影响不会越过倒数第二个块的起始行，因此保留 n-2 个前缀块是安全的。
  */
 
+import { isTableHeader, isTableSeparator } from './markdownTableRows';
+import { isCodeFenceClose, parseCodeFenceOpen } from './markdownCodeRanges';
+
 export type MarkdownBlockType =
   | 'paragraph'
   | 'heading'
@@ -48,37 +51,6 @@ interface CoreBlock {
   closed: boolean;
   /** 块首行在被解析文本中的字符偏移（用于增量重解析定位） */
   startOffset: number;
-}
-
-/** 检测行是否为代码围栏开始/结束 */
-function isCodeFence(line: string): boolean {
-  const trimmed = line.trimStart();
-  return trimmed.startsWith('```') || trimmed.startsWith('~~~');
-}
-
-interface CodeFenceInfo {
-  /** 围栏字符：` 或 ~ */
-  char: string;
-  /** 围栏长度（>=3） */
-  length: number;
-}
-
-/** 解析开栏行，返回围栏字符与长度 */
-function parseCodeFenceOpen(line: string): CodeFenceInfo | null {
-  const m = /^\s*(`{3,}|~{3,})/.exec(line);
-  if (!m) return null;
-  return { char: m[1][0], length: m[1].length };
-}
-
-/**
- * 检测行是否为对应开栏的合法闭栏。
- * CommonMark 规则：闭栏必须使用相同字符、长度不小于开栏、且后面只能有空白。
- * 这样 ```` ```` ```` 包裹的示例代码里嵌套的 ``` 不会提前闭合外层围栏。
- */
-function isCodeFenceClose(line: string, open: CodeFenceInfo): boolean {
-  const m = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
-  if (!m) return false;
-  return m[1][0] === open.char && m[1].length >= open.length;
 }
 
 /** 检测行是否为数学块分隔符 $$ */
@@ -112,11 +84,6 @@ function isListItem(line: string): boolean {
 function isTableRow(line: string): boolean {
   const trimmed = line.trim();
   return trimmed.startsWith('|') && trimmed.endsWith('|');
-}
-
-/** 检测行是否为表格分隔行 */
-function isTableSeparator(line: string): boolean {
-  return /^\|?[\s:-]+\|[\s|:-]*$/.test(line.trim());
 }
 
 /** 检测行是否为 blockquote */
@@ -158,14 +125,14 @@ function coreParse(content: string): CoreBlock[] {
     const line = lines[i];
 
     // --- 代码块（围栏） ---
-    if (isCodeFence(line)) {
-      const openFence = parseCodeFenceOpen(line);
+    const openFence = parseCodeFenceOpen(line);
+    if (openFence) {
       const startLine = i;
       i++;
       // 寻找闭合围栏（必须与开栏字符相同且长度不小于开栏）
       let closed = false;
       while (i < lines.length) {
-        if (openFence && isCodeFenceClose(lines[i], openFence)) {
+        if (isCodeFenceClose(lines[i], openFence)) {
           i++;
           closed = true;
           break;
@@ -229,9 +196,17 @@ function coreParse(content: string): CoreBlock[] {
     }
 
     // --- 表格（连续的表格行） ---
-    if (isTableRow(line) || isTableSeparator(line)) {
-      const startLine = i;
-      while (i < lines.length && (isTableRow(lines[i]) || isTableSeparator(lines[i]))) {
+    if (isTableRow(line) || isTableSeparator(line) || (isTableHeader(lines, i) && !isListItem(line) && !isBlockquote(line))) {
+      const startLine = i++;
+      let hasSeparator = isTableSeparator(line);
+      while (i < lines.length && lines[i].includes('|')) {
+        const row = lines[i];
+        if (isTableSeparator(row)) {
+          hasSeparator = true;
+        } else {
+          if (!hasSeparator && !isTableRow(row)) break;
+          if (parseCodeFenceOpen(row) || isHeading(row) || isBlockquote(row) || isListItem(row)) break;
+        }
         i++;
       }
       blocks.push({
@@ -267,7 +242,7 @@ function coreParse(content: string): CoreBlock[] {
     // --- Blockquote（连续的 > 行） ---
     if (isBlockquote(line)) {
       const startLine = i;
-      while (i < lines.length && (isBlockquote(lines[i]) || (lines[i].trim() !== '' && !isHeading(lines[i]) && !isCodeFence(lines[i]) && !isListItem(lines[i])))) {
+      while (i < lines.length && (isBlockquote(lines[i]) || (lines[i].trim() !== '' && !isHeading(lines[i]) && !parseCodeFenceOpen(lines[i]) && !isListItem(lines[i])))) {
         // 贪心：blockquote 内可以有非 > 开头的续行
         if (!isBlockquote(lines[i]) && lines[i].trim() === '') break;
         i++;
@@ -310,7 +285,7 @@ function coreParse(content: string): CoreBlock[] {
       while (i < lines.length) {
         const curr = lines[i];
         if (curr.trim() === '') break;
-        if (isHeading(curr) || isCodeFence(curr) || isMathFence(curr) || isHorizontalRule(curr) || isListItem(curr) || isTableRow(curr) || isBlockquote(curr) || isHtmlBlock(curr)) break;
+        if (isHeading(curr) || parseCodeFenceOpen(curr) || isMathFence(curr) || isHorizontalRule(curr) || isListItem(curr) || isTableRow(curr) || isTableHeader(lines, i) || isBlockquote(curr) || isHtmlBlock(curr)) break;
         i++;
       }
       blocks.push({

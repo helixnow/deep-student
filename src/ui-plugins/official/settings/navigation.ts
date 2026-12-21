@@ -9,9 +9,11 @@ export function settingsNavigation(slotEntries: readonly SlotEntry<SettingsSecti
   // `plugin-manager` absorbs the legacy WeChat channel page. Keeping the `plugins` definition intact
   // preserves `dstu.ui.settings` goldens, but when the manager is mounted the sidebar must show one
   // unified entry only. The id is a literal to keep the settings chunk free of plugin-manager code.
-  const hasPluginManager = slotEntries.some((entry) => entry.value.id === 'plugin-manager');
+  const isAvailable = (section: SettingsSection) =>
+    section.navigation && (section.visible?.(context) ?? true) && (section.contentVisible?.(context) ?? true);
+  const hasPluginManager = slotEntries.some((entry) => entry.value.id === 'plugin-manager' && isAvailable(entry.value));
   const visibleEntries = slotEntries.filter(({ value: section }) =>
-    !(hasPluginManager && section.id === 'plugins') && section.navigation && (section.visible?.(context) ?? true))
+    !(hasPluginManager && section.id === 'plugins') && isAvailable(section))
     .sort((a, b) => a.value.navigation!.order - b.value.navigation!.order);
   const visible = visibleEntries.map((entry) => entry.value);
   const sidebarNavGroups: SettingsSidebarNavItem[][] = [];
@@ -44,14 +46,16 @@ export function settingsNavigation(slotEntries: readonly SlotEntry<SettingsSecti
   }));
   const settingDetails = visible.flatMap((section) => (section.searchDetails ?? []).map((detail) => ({
     tab: section.id, order: detail.order,
-    label: detail.labelKey ? t(detail.labelKey, detail.defaultValue ? { defaultValue: detail.defaultValue } : {}) : detail.label!,
+    label: detail.labelKey ? t(detail.labelKey, detail.defaultValue ? { defaultValue: detail.defaultValue } : {}) : detail.label,
     keywords: detail.keywords,
   }))).sort((a, b) => a.order - b.order).map(({ order, ...detail }) => detail);
   const entries = new Map<string, SettingsSearchIndexItem>();
   for (const item of [...sectionEntries, ...settingDetails]) {
-    const key = `${item.tab}:${item.label}`;
+    const label = item.label?.trim();
+    if (!label) continue;
+    const key = `${item.tab}:${label}`;
     const existing = entries.get(key);
-    entries.set(key, { ...item, keywords: [...new Set([...(existing?.keywords ?? []), ...item.keywords])] });
+    entries.set(key, { ...item, label, keywords: [...new Set([...(existing?.keywords ?? []), ...item.keywords])] });
   }
   return { sidebarNavGroups, sidebarNavItems, sidebarCategories, settingsSearchIndex: [...entries.values()] };
 }

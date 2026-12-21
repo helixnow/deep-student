@@ -7,8 +7,8 @@
 import { create } from 'zustand';
 import { subscribeWithSelector } from 'zustand/middleware';
 
-/** 流阶段语义：空闲（挂载未开始）/流式中/终态完成/终态出错 */
-export type TranslationStreamPhase = 'idle' | 'streaming' | 'done' | 'error';
+/** 流阶段语义：空闲（挂载未开始）/流式中/中断预览/终态完成/终态出错 */
+export type TranslationStreamPhase = 'idle' | 'streaming' | 'partial' | 'done' | 'error';
 
 export interface TranslationStreamSnapshot {
   isTranslating: boolean;

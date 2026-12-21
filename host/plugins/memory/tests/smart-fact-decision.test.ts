@@ -73,7 +73,7 @@ describe('R5-M1 fact write through production commands', () => {
       || tag.startsWith('_last_hit:'))).toBe(false);
   });
 
-  it('low confidence returns NONE without mutating, and a foreign target degrades to ADD', async () => {
+  it('low confidence returns NONE without mutating, and a foreign target cannot create a duplicate', async () => {
     let confidence = 0.5;
     let target = '';
     current = await setupMemoryHost({ memoryDecision: () => JSON.stringify({
@@ -91,7 +91,8 @@ describe('R5-M1 fact write through production commands', () => {
     confidence = 0.9;
     target = 'note_outside_candidates';
     const foreign = await smart(current);
-    expect(foreign).toMatchObject({ event: 'ADD', reason: '矛盾（target_note_id 不在候选集中，降级为 ADD）' });
+    expect(foreign).toMatchObject({ event: 'NONE', downgraded: true, resourceId: null });
+    expect(current.db.pluck<number>("SELECT count(*) FROM notes WHERE title='偏好'")).toBe(0);
     expect(service(current).read(original.noteId)).not.toBeNull();
   });
 
@@ -105,13 +106,16 @@ describe('R5-M1 fact write through production commands', () => {
     const explicit = await smart(current);
     expect(explicit.event).toBe('ADD');
     expect(service(current).getTags(explicit.noteId)).toContain('_needs_dedup_review');
+    const before = current.retrieval.requests.length;
     current.retrieval.responder = () => { throw new Error('retrieval offline'); };
     const degraded = await service(current).writeSmart(null, '偏好', '我偏好图解',
       'fact', null, null, 'auto_extract');
-    expect(degraded).toMatchObject({ event: 'ADD', confidence: 1 });
-    expect(current.warnings.some(message => message.includes('Similar search failed')
-      && message.includes('retrieval offline'))).toBe(true);
-    expect(factDecisionCalls(current)).toHaveLength(0);
+    expect(degraded).toMatchObject({ event: 'SKIPPED', resourceId: null, noteId: '' });
+    expect(current.db.pluck<number>("SELECT count(*) FROM notes WHERE title='偏好'")).toBe(1);
+    expect(current.retrieval.requests.length).toBe(before);
+    // The exact target is already known, so the index is not consulted.
+    expect(factDecisionCalls(current)).toHaveLength(1);
+    expect(factDecisionCalls(current)[0]!.prompt).toContain(explicit.noteId);
   });
 
   it('a missing L02 role fails loudly on similar hits and clears the reservation', async () => {
@@ -154,15 +158,16 @@ describe('R5-M1 fact write through production commands', () => {
     const now = Date.now();
     for (let index = 0; index < 5; index += 1) {
       const output = await smart(current);
-      expect(output.event).toBe('ADD');
+      expect(output.event).toBe(index === 0 ? 'ADD' : 'NONE');
       expect(output.confidence).toBe(0.6); // command serializer follows Rust's f32 JSON output
-      expect(output.reason).toBe('LLM 决策失败（LLM 调用失败: model down），降级为新增');
+      if (!index) expect(output.reason).toBe('LLM 决策失败（LLM 调用失败: model down），降级为新增');
     }
     const skipped = await service(current).writeSmart(null, '自动', '我偏好图解',
       'fact', null, null, 'auto_extract');
     expect(skipped.event).toBe('SKIPPED');
     expect(factDecisionCalls(current)).toHaveLength(5);
-    expect((await smart(current)).reason).toContain('熔断冷却中');
+    expect((await smart(current)).event).toBe('NONE');
+    expect(current.db.pluck<number>("SELECT count(*) FROM notes WHERE title='偏好'")).toBe(1);
     expect(current.db.pluck<number>(
       "SELECT COUNT(*) FROM memory_audit_log WHERE event='DECISION_UNAVAILABLE'" )).toBe(1);
     failing = false;

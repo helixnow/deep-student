@@ -10,9 +10,14 @@ import React from 'react';
 import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ResourceListItem } from '@/features/learning-hub/types';
+import { addTypedEventListener } from '@/events';
+import {
+  clearPendingNotesFindQueriesForTests, consumeNotesFindRequest, NOTES_FIND_QUERY_EVENT, type NotesFindQuery,
+} from '@/events/notesFindQuery';
 
 const sidebarProps: Array<Record<string, unknown>> = [];
-const requestWorkspaceResource = vi.hoisted(() => vi.fn(async () => 'win_notes'));
+const requestWorkspaceResource = vi.hoisted(() =>
+  vi.fn<typeof import('../../notes/workspaceRegistry').requestWorkspaceResource>(async () => 'win_notes'));
 const finderMocks = vi.hoisted(() => {
   const state = {
     currentPath: { viewKind: 'folder' as const, folderId: null as string | null, breadcrumbs: [], typeFilter: null },
@@ -134,6 +139,7 @@ describe('FilesAppWindow', () => {
 
   afterEach(() => {
     cleanup();
+    clearPendingNotesFindQueriesForTests();
     workbenchBus.setEnabled(false);
     resetStore();
   });
@@ -176,6 +182,87 @@ describe('FilesAppWindow', () => {
       type: 'mindmap',
       id: 'map_2',
     });
+  });
+
+  it.each(['onOpenApp', 'onOpenPreview'])('delivers %s body matches only after the note opens', async (entry) => {
+    render(<FilesAppWindow {...makeWindowProps()} />);
+    const open = sidebarProps.at(-1)![entry] as (item: ResourceListItem) => void;
+    let resolve!: (id: string) => void;
+    const opening = new Promise<string>(done => { resolve = done; });
+    requestWorkspaceResource.mockReturnValueOnce(opening);
+    const listener = vi.fn();
+    const dispose = addTypedEventListener<NotesFindQuery>(NOTES_FIND_QUERY_EVENT, listener);
+    try {
+      open(makeItem({ snippetQuery: '  光合作用 ' }));
+      expect(consumeNotesFindRequest('note_1')).toBeNull();
+      resolve('win_notes');
+      await waitFor(() => expect(listener).toHaveBeenCalledTimes(1));
+      expect(listener.mock.calls[0][0]).toMatchObject({ noteId: 'note_1', query: '光合作用' });
+      expect(consumeNotesFindRequest('note_1')).toMatchObject({ query: '光合作用' });
+      expect(consumeNotesFindRequest('note_1')).toBeNull();
+    } finally {
+      dispose();
+    }
+  });
+
+  it('ignores a late open of the same note, failed opens, title-only hits and mind maps', async () => {
+    let resolve!: (id: string) => void;
+    const first = new Promise<string>(done => { resolve = done; });
+    requestWorkspaceResource.mockReturnValueOnce(first);
+    launchResourceItem(makeItem({ snippetQuery: 'old' }));
+    launchResourceItem(makeItem({ snippetQuery: 'new' }));
+    await waitFor(() => expect(consumeNotesFindRequest('note_1')?.query).toBe('new'));
+    resolve('win_notes');
+    await first;
+    requestWorkspaceResource.mockResolvedValueOnce(null);
+    launchResourceItem(makeItem({ id: 'missing', snippetQuery: 'not opened' }));
+    launchResourceItem(makeItem({ id: 'title-only' }));
+    launchResourceItem(makeItem({ id: 'map', type: 'mindmap', snippetQuery: 'map hit' }));
+    await Promise.resolve();
+    for (const id of ['note_1', 'missing', 'title-only', 'map']) {
+      expect(consumeNotesFindRequest(id)).toBeNull();
+    }
+  });
+
+  it('waits for the real cold workspace registration and preserves touch reading mode on a warm reopen', async () => {
+    const registry = await vi.importActual<typeof import('../../notes/workspaceRegistry')>('../../notes/workspaceRegistry');
+    requestWorkspaceResource.mockImplementationOnce(registry.requestWorkspaceResource)
+      .mockImplementationOnce(registry.requestWorkspaceResource);
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }));
+    let unregister: (() => void) | undefined;
+    try {
+      render(<FilesAppWindow {...makeWindowProps()} />);
+      const open = sidebarProps.at(-1)!.onOpenApp as (item: ResourceListItem) => void;
+      open(makeItem({ snippetQuery: 'first' }));
+      expect(consumeNotesFindRequest('note_1')).toBeNull();
+      const openResource = vi.fn();
+      unregister = registry.registerWorkspaceHost('win_notes', { openResource });
+      await waitFor(() => expect(consumeNotesFindRequest('note_1')).toMatchObject({ query: 'first', readFirst: true }));
+      open(makeItem({ snippetQuery: 'second' }));
+      await waitFor(() => expect(consumeNotesFindRequest('note_1')).toMatchObject({ query: 'second', readFirst: true }));
+      expect(openResource).toHaveBeenCalledTimes(2);
+    } finally {
+      unregister?.();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not queue a find when launch is disabled or the workspace rejects the request', async () => {
+    const item = makeItem({ snippetQuery: 'discard' });
+    workbenchBus.setEnabled(false);
+    expect(launchResourceItem(item)).toBeNull();
+    expect(requestWorkspaceResource).not.toHaveBeenCalled();
+    workbenchBus.setEnabled(true);
+    const failure = new Error('Open failed');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      requestWorkspaceResource.mockRejectedValueOnce(failure);
+      launchResourceItem(item);
+      await waitFor(() => expect(warn).toHaveBeenCalledWith(expect.any(String), failure));
+      expect(consumeNotesFindRequest(item.id)).toBeNull();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('不可开窗类型不 launch', () => {

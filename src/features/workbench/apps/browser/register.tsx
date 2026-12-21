@@ -78,6 +78,13 @@ export async function handleBrowserActivation(ctx: ActivationContext): Promise<A
       hint: blockedMsg,
     };
   }
+  if (
+    (ctx.action === 'goBack' && !api.canGoBack) ||
+    (ctx.action === 'goForward' && !api.canGoForward) ||
+    (!api.sessionId && ['goBack', 'goForward', 'reload', 'switchTab', 'closeTab'].includes(ctx.action))
+  ) {
+    return { handled: false, code: 'ACTION_UNAVAILABLE', message: browserMessages.operationFailed() };
+  }
   try {
     switch (ctx.action) {
       case 'navigate': {
@@ -147,7 +154,10 @@ export async function handleBrowserActivation(ctx: ActivationContext): Promise<A
         return { handled: true, acknowledged: true };
       case 'newTab': {
         const url = payloadUrl(ctx.payload) ?? undefined;
-        await api.createTab(url);
+        if (!api.sessionId && (!url || url === 'about:blank')) {
+          return { handled: false, code: 'ACTION_UNAVAILABLE', message: browserMessages.operationFailed() };
+        }
+        await api.createTab(url, { fromAgent: true });
         return { handled: true, acknowledged: true };
       }
       case 'switchTab': {

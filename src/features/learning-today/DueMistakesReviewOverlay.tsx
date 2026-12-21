@@ -14,8 +14,9 @@ import { refreshTodayLearning } from './todayLearningStore';
 
 type Phase =
   | { kind: 'loading' }
-  | { kind: 'ready'; missing: number }
-  | { kind: 'empty' }
+  | { kind: 'ready'; missing: number; failed?: number }
+  | { kind: 'empty'; missing: number }
+  | { kind: 'occupied' }
   | { kind: 'error'; message: string };
 
 /** 跨题目集的到期错题复习：挂在应用根部，经典壳 / 学习桌面 / 手机端共用。 */
@@ -23,6 +24,7 @@ export const DueMistakesReviewOverlay: React.FC = () => {
   const { t } = useTranslation(['review', 'common']);
   const { isSmallScreen } = useBreakpoint();
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' });
+  const [attempt, setAttempt] = useState(0);
   const [exitArmed, setExitArmed] = useState(false);
   const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startSession = useReviewPlanStore((state) => state.startSession);
@@ -33,24 +35,28 @@ export const DueMistakesReviewOverlay: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    loadDueMistakeItems()
-      .then(({ items, missing }) => {
-        if (cancelled) return;
+    const controller = new AbortController();
+    loadDueMistakeItems(controller.signal)
+      .then(({ items, missing, failed }) => {
+        if (controller.signal.aborted) return;
         if (items.length === 0) {
-          setPhase({ kind: 'empty' });
+          setPhase({ kind: 'empty', missing });
+          return;
+        }
+        // A question-set review can start while the cross-set queue is loading.
+        const session = useReviewPlanStore.getState().session;
+        if (session.isActive && session.examId !== DUE_MISTAKES_SESSION_KEY) {
+          setPhase({ kind: 'occupied' });
           return;
         }
         startSession(items, DUE_MISTAKES_SESSION_KEY);
-        setPhase({ kind: 'ready', missing });
+        setPhase({ kind: 'ready', missing, failed });
       })
       .catch((error: unknown) => {
-        if (!cancelled) setPhase({ kind: 'error', message: getErrorMessage(error) });
+        if (!controller.signal.aborted) setPhase({ kind: 'error', message: getErrorMessage(error) });
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [startSession]);
+    return () => controller.abort();
+  }, [startSession, attempt]);
 
   const disarmExit = useCallback(() => {
     if (exitTimerRef.current) {
@@ -101,7 +107,7 @@ export const DueMistakesReviewOverlay: React.FC = () => {
     void import('@/features/learning-hub/mistakeBook/mistakeBookNavigation').then(({ openMistakeBook }) => openMistakeBook());
   }, [close]);
 
-  // 复习中由 ReviewSession 自己的「退出」二次确认负责，Esc 只用来关掉加载 / 空 / 失败态
+  // 原生壳直接派发到 window 的 Escape，普通按键由 DsDialog 的焦点栈处理。
   useEventRegistry(
     phase.kind === 'ready'
       ? []
@@ -109,7 +115,7 @@ export const DueMistakesReviewOverlay: React.FC = () => {
           target: 'window',
           type: 'keydown',
           listener: (event) => {
-            if ((event as KeyboardEvent).key === 'Escape') close();
+            if (event.eventPhase === Event.AT_TARGET && (event as KeyboardEvent).key === 'Escape' && !event.defaultPrevented) close();
           },
         }],
     [close, phase.kind],
@@ -117,9 +123,11 @@ export const DueMistakesReviewOverlay: React.FC = () => {
 
   const title = t('review:dueAll.title', { defaultValue: '错题复习' });
   const baseSubtitle = t('review:dueAll.subtitle', { defaultValue: '所有题目集里今天到期的错题' });
-  const mobileSubtitle =
+  const subtitle =
     phase.kind === 'ready' && phase.missing > 0
-      ? t('review:dueAll.skipped', { count: phase.missing, defaultValue: '已跳过 {{count}} 道已删除的题' })
+      ? phase.failed
+        ? t('review:dueAll.unavailable', { count: phase.missing })
+        : t('review:dueAll.skipped', { count: phase.missing })
       : baseSubtitle;
 
   const handleDialogOpenChange = useCallback(
@@ -149,71 +157,60 @@ export const DueMistakesReviewOverlay: React.FC = () => {
         className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background"
       >
         {isSmallScreen ? (
-          <>
-            <UnifiedMobileHeader
-              className="relative shrink-0"
-              configOverride={{
-                title,
-                subtitle: mobileSubtitle,
-                showBackArrow: true,
-                onMenuClick: requestExitWithConfirm,
-              }}
-            />
-            {exitArmed ? (
-              <div
-                role="status"
-                data-testid="due-mistakes-exit-confirm"
-                className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-warning/30 bg-warning/10 px-3 py-2 text-xs text-foreground"
-              >
-                <span className="min-w-0 flex-1">
-                  {t('review:dueAll.exitConfirmHint', {
-                    defaultValue: '再按一次返回退出复习（已评题目已保存）',
-                  })}
-                </span>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <DsButton
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={disarmExit}
-                    className="px-2.5 text-xs"
-                  >
-                    {t('review:dueAll.continueReview', { defaultValue: '继续复习' })}
-                  </DsButton>
-                  <DsButton
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    data-testid="due-mistakes-confirm-exit"
-                    onClick={close}
-                    className="border-destructive/40 px-2.5 text-xs text-destructive hover:bg-destructive/10"
-                  >
-                    {t('review:dueAll.confirmExit', { defaultValue: '确认退出' })}
-                  </DsButton>
-                </div>
-              </div>
-            ) : null}
-          </>
+          <UnifiedMobileHeader
+            className="relative shrink-0"
+            configOverride={{
+              title,
+              subtitle,
+              showBackArrow: true,
+              onMenuClick: requestExitWithConfirm,
+            }}
+          />
         ) : (
-          <div className="flex flex-shrink-0 items-center gap-2 border-b border-border/50 px-4 py-2.5">
-            <h2 className="text-sm font-semibold text-foreground">{title}</h2>
-            <span className="truncate text-xs text-muted-foreground">
-              {baseSubtitle}
-            </span>
-            <div className="ml-auto flex flex-shrink-0 items-center gap-2">
-              {phase.kind === 'ready' && phase.missing > 0 && (
-                <span className="text-xs text-muted-foreground">
-                  {t('review:dueAll.skipped', { count: phase.missing, defaultValue: '已跳过 {{count}} 道已删除的题' })}
-                </span>
-              )}
-              {phase.kind === 'ready' && (
-                <DsButton variant="ghost" size="sm" onClick={openAllMistakes} className="lg:h-7 px-2 text-xs">
-                  {t('review:dueAll.openMistakeBook', { defaultValue: '查看全部错题' })}
-                </DsButton>
-              )}
-            </div>
+          <div className="flex shrink-0 items-center gap-2 border-b border-border/50 px-4 py-2.5">
+            <h2 className="shrink-0 text-sm font-semibold text-foreground">{title}</h2>
+            <span className="min-w-0 text-xs text-muted-foreground">{subtitle}</span>
+            {phase.kind === 'ready' && (
+              <DsButton variant="ghost" size="sm" onClick={openAllMistakes} className="ml-auto shrink-0 lg:h-7 px-2 text-xs">
+                {t('review:dueAll.openMistakeBook', { defaultValue: '查看全部错题' })}
+              </DsButton>
+            )}
           </div>
         )}
+        {exitArmed ? (
+          <div
+            role="status"
+            data-testid="due-mistakes-exit-confirm"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-warning/30 bg-warning/10 px-3 py-2 text-xs text-foreground"
+          >
+            <span className="min-w-0 flex-1">
+              {t('review:dueAll.exitConfirmHint', {
+                defaultValue: '再按一次返回退出复习（已评题目已保存）',
+              })}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={disarmExit}
+                className="px-2.5 text-xs"
+              >
+                {t('review:dueAll.continueReview', { defaultValue: '继续复习' })}
+              </DsButton>
+              <DsButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid="due-mistakes-confirm-exit"
+                onClick={close}
+                className="border-destructive/40 px-2.5 text-xs text-destructive hover:bg-destructive/10"
+              >
+                {t('review:dueAll.confirmExit', { defaultValue: '确认退出' })}
+              </DsButton>
+            </div>
+          </div>
+        ) : null}
         {phase.kind === 'ready' ? (
           <ReviewSession
             examId={DUE_MISTAKES_SESSION_KEY}
@@ -223,19 +220,23 @@ export const DueMistakesReviewOverlay: React.FC = () => {
             className="min-h-0 flex-1"
           />
         ) : (
-          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+          <div className="flex min-h-0 flex-1 flex-col items-center gap-3 overflow-y-auto p-4 text-center [&>*]:shrink-0 [&>:first-child]:mt-auto [&>:last-child]:mb-auto">
             {phase.kind === 'loading' && (
               <>
-                <CircleNotch size={24} className="animate-spin text-muted-foreground" aria-hidden="true" />
-                <p className="text-sm text-muted-foreground">
+                <CircleNotch size={24} className="motion-safe:animate-spin text-muted-foreground" aria-hidden="true" />
+                <p role="status" className="text-sm text-muted-foreground">
                   {t('review:dueAll.loading', { defaultValue: '正在准备到期错题…' })}
                 </p>
               </>
             )}
-            {phase.kind === 'empty' && (
+            {phase.kind === 'occupied' && <p role="status">{t('review:dueAll.occupied')}</p>}
+            {phase.kind === 'empty' && phase.missing > 0 && (
+              <p role="status" className="text-sm">{t('review:dueAll.skipped', { count: phase.missing })}</p>
+            )}
+            {phase.kind === 'empty' && !phase.missing && (
               <>
                 <CheckCircle size={28} weight="duotone" className="text-success" aria-hidden="true" />
-                <p className="text-sm font-medium text-foreground">
+                <p role="status" className="text-sm font-medium text-foreground">
                   {t('review:dueAll.empty', { defaultValue: '今天没有到期的错题' })}
                 </p>
                 <p className="max-w-sm text-xs text-muted-foreground">
@@ -246,24 +247,33 @@ export const DueMistakesReviewOverlay: React.FC = () => {
             {phase.kind === 'error' && (
               <>
                 <WarningCircle size={28} className="text-warning" aria-hidden="true" />
-                <p className="text-sm font-medium text-foreground">
+                <p role="alert" className="text-sm font-medium text-foreground">
                   {t('review:dueAll.loadFailed', { defaultValue: '加载到期错题失败' })}
                 </p>
-                <p className="max-w-sm break-words text-xs text-muted-foreground">{phase.message}</p>
+                <details className="w-full max-w-sm text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                  <summary className="cursor-pointer py-2">{t('review:dueAll.details')}</summary>
+                  <p>{phase.message}</p>
+                </details>
               </>
             )}
-            {phase.kind !== 'loading' && (
-              <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
-                {phase.kind === 'empty' && (
-                  <DsButton variant="ghost" size="sm" onClick={openAllMistakes}>
-                    {t('review:dueAll.openMistakeBook', { defaultValue: '查看全部错题' })}
-                  </DsButton>
-                )}
-                <DsButton variant="ghost" size="sm" onClick={close}>
-                  {t('common:close')}
+            <div className="mt-1 flex flex-wrap items-center justify-center gap-1.5">
+              {phase.kind === 'error' && (
+                <DsButton size="sm" onClick={() => {
+                  setPhase({ kind: 'loading' });
+                  setAttempt(value => value + 1);
+                }}>
+                  {t('common:retry')}
                 </DsButton>
-              </div>
-            )}
+              )}
+              {phase.kind === 'empty' && (
+                <DsButton variant="ghost" size="sm" onClick={openAllMistakes}>
+                  {t('review:dueAll.openMistakeBook', { defaultValue: '查看全部错题' })}
+                </DsButton>
+              )}
+              <DsButton variant="ghost" size="sm" onClick={close}>
+                {t('common:close')}
+              </DsButton>
+            </div>
           </div>
         )}
       </div>

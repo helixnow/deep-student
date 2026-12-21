@@ -18,11 +18,12 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { AgentVfsResolver, VfsContextRefData, VfsResourceRef } from '../../agent-workspace/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
+import { liveAttachment } from './live-attachment.ts';
 import { chatLocalFs } from './local-fs.ts';
 import {
   blocksToContent, escapeXmlAttr, escapeXmlContent, resolveImage, textBlock,
   resolveEssay, resolveInsightCard, resolveMindmap, resolveNote, resolveTranslation,
-  textbookFileRow, type ContentBlock,
+  captureVfsSource, fileExtractedTextRow, resolveVfsSource, textbookFileRow, type ContentBlock,
 } from '../../agent-workspace/portable.ts';
 
 function resolveRetrieval(ref: VfsResourceRef): ContentBlock[] {
@@ -36,9 +37,9 @@ function textFromStoredExtract(ctx: Context, ref: VfsResourceRef): string | null
   if (repo === undefined || vfs === undefined) return null;
   try {
     const db = vfs.database.getConnSafe();
-    const file = repo.attachments.getById(db, ref.sourceId, { resolveAlias: true });
-    if (file?.deletedAt != null) return null;
-    const text = file?.extractedText;
+    const file = liveAttachment(db, repo.attachments, repo.resources, ref.sourceId)?.file;
+    if (!file) return null;
+    const text = fileExtractedTextRow(db, file.id);
     return text !== undefined && text !== null && rustTrim(text) !== '' ? text : null;
   } catch {
     return null;
@@ -55,20 +56,20 @@ function textbookText(ctx: Context, db: SqlExecutor, ref: VfsResourceRef): strin
   }
 }
 
-async function resolveRef(ctx: Context, ref: VfsResourceRef, multimodal: boolean): Promise<ContentBlock[]> {
-  if (ref.type === 'image' && multimodal) await chatLocalFs().readyForAttachments?.();
+function resolveRef(ctx: Context, ref: VfsResourceRef | null, multimodal: boolean): ContentBlock[] {
   const vfs = ctx.get('vfs');
   const repo = ctx.get('vfsRepo');
   if (vfs === undefined || repo === undefined) {
     throw new Error('context dereference requires the vfs and vfsRepo services');
   }
   const db = vfs.database.getConnSafe();
+  if (!ref) return [];
   const blobsDir = vfs.database.blobsDir();
   switch (ref.type) {
     case 'image': {
-      const file = repo.attachments.getById(db, ref.sourceId, { resolveAlias: true });
-      if (file?.deletedAt != null) return [textBlock(`[图片加载失败: ${ref.name}]`)];
-      const imageRef = file && file.id !== ref.sourceId ? { ...ref, sourceId: file.id } : ref;
+      const file = liveAttachment(db, repo.attachments, repo.resources, ref.sourceId)?.file;
+      if (!file) return [textBlock(`[图片加载失败: ${ref.name}]`)];
+      const imageRef = file.id !== ref.sourceId ? { ...ref, sourceId: file.id } : ref;
       return resolveImage(db, blobsDir, imageRef, multimodal, ctx.logger, { vfsRepo: repo });
     }
     case 'note': return resolveNote(db, ref);
@@ -93,24 +94,33 @@ async function resolveRef(ctx: Context, ref: VfsResourceRef, multimodal: boolean
   }
 }
 
-async function resolveBlocks(ctx: Context, data: VfsContextRefData, multimodal: boolean): Promise<ContentBlock[]> {
-  const blocks: ContentBlock[] = [];
-  for (const ref of data.refs) blocks.push(...await resolveRef(ctx, ref, multimodal));
-  return blocks;
+/** OPFS hydration can yield to a delete or restore. Wait once, before reading
+ * any member, so both output formats see the same live collection. */
+async function resolveMembers(ctx: Context, refs: VfsResourceRef[], multimodal: boolean) {
+  const db = ctx.vfs.database.getConnSafe();
+  if (multimodal && refs.some(ref => ref.type === 'image')) {
+    const sources = refs.map(ref => captureVfsSource(db, ref));
+    await chatLocalFs().readyForAttachments?.();
+    return sources.map(read => resolveRef(ctx, read(), multimodal));
+  }
+  return refs.map(ref => resolveRef(ctx, resolveVfsSource(db, ref), multimodal));
 }
 
 /** `createVfsResolver`-shaped resolver backed only by VFS tables and blobs. */
 export function createMobileVfsResolver(ctx: Context): AgentVfsResolver {
-  return {
-    resolveVfsRefToBlocks: (ref, multimodal) => resolveRef(ctx, ref, multimodal),
-    resolveVfsRefToContent: async (ref, multimodal) => blocksToContent(await resolveRef(ctx, ref, multimodal), ref.name),
-    resolveContextRefDataToBlocks: (data, multimodal) => resolveBlocks(ctx, data, multimodal),
-    resolveContextRefDataToContent: (data, multimodal) => resolveContextRefDataToContent(ctx, data, multimodal),
+  const resolveBlocks = async (data: VfsContextRefData, multimodal: boolean) =>
+    (await resolveMembers(ctx, data.refs, multimodal)).flat();
+  const resolveContent = async (data: VfsContextRefData, multimodal: boolean) => {
+    const result = blocksToContent([], '');
+    const members = await resolveMembers(ctx, data.refs, multimodal);
+    members.forEach((blocks, i) => result.merge(blocksToContent(blocks, data.refs[i]!.name)));
+    return result;
   };
-}
-
-async function resolveContextRefDataToContent(ctx: Context, data: VfsContextRefData, multimodal: boolean) {
-  const result = blocksToContent([], '');
-  for (const ref of data.refs) result.merge(blocksToContent(await resolveRef(ctx, ref, multimodal), ref.name));
-  return result;
+  return {
+    resolveVfsRefToBlocks: (ref, multimodal) => resolveBlocks({ refs: [ref] }, multimodal),
+    resolveVfsRefToContent: (ref, multimodal) => resolveContent({ refs: [ref] }, multimodal),
+    resolveContextRefDataToMembers: (data, multimodal) => resolveMembers(ctx, data.refs, multimodal),
+    resolveContextRefDataToBlocks: resolveBlocks,
+    resolveContextRefDataToContent: resolveContent,
+  };
 }

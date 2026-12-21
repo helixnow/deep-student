@@ -78,7 +78,7 @@ vi.mock('@xyflow/react', async () => {
       getZoom: () => 1,
       setCenter: vi.fn(),
     }),
-    useStore: (selector: (s: { transform: [number, number, number] }) => unknown) =>
+    useViewportStore: (selector: (s: { transform: [number, number, number] }) => unknown) =>
       selector({ transform: [0, 0, 1] }),
   };
 });
@@ -521,7 +521,7 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
         data: {},
       };
       const rfMock = {
-        getNodes: () => [node],
+        getNode: (id: string) => id === node.id ? node : undefined,
         getZoom: () => currentZoom,
         setCenter,
       } as unknown as ReactFlowInstance;
@@ -556,8 +556,8 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
   });
 
   describe('5. Controls dedup & canvas contracts', () => {
-    it('folds zoom into the bottom-right capsule on desktop, removes wheel toggle, and hides duplicate FitView on coarse <Controls>', () => {
-      const { queryByTestId, getByTestId, container, rerender } = render(
+    it('keeps desktop controls while touch uses just the percentage reset and no zoom step buttons', () => {
+      const { queryByTestId, container, rerender } = render(
         <CanvasBottomControls
           isCoarsePointer={false}
           reciteMode={false}
@@ -585,7 +585,16 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
           onAddTopic={vi.fn()}
         />,
       );
-      expect(getByTestId('mock-rf-controls').getAttribute('data-show-fit-view')).toBe('false');
+      expect(queryByTestId('mock-rf-controls')).toBeNull();
+      expect(container.querySelector('.mm-canvas-mode-switch')).toBeNull();
+      expect(container.querySelector('.mm-canvas-zoom-indicator')).toHaveTextContent('100%');
+      expect(container.querySelectorAll('.mm-canvas-touch-actions button')).toHaveLength(2);
+      rerender(
+        <CanvasBottomControls isCoarsePointer reciteMode={false} showMobileToolbar
+          dragMode="select" setDragMode={vi.fn()} onFitView={vi.fn()} onAddTopic={vi.fn()} />,
+      );
+      expect(container.querySelectorAll('.mm-canvas-touch-actions button')).toHaveLength(1);
+      expect(container.querySelector('.mm-canvas-zoom-indicator')).toBeTruthy();
     });
 
     it('satisfies MindMapCanvas modular size (<1100 lines), multi-select menu retention, MiniMap glass, and Background dots contracts', () => {
@@ -861,7 +870,7 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
         data: {},
       };
       const rfMock = {
-        getNodes: () => [animatedNode],
+        getNode: (id: string) => id === animatedNode.id ? animatedNode : undefined,
         getZoom: () => 0.4,
         setCenter,
       } as unknown as ReactFlowInstance;

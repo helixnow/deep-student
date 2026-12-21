@@ -719,6 +719,78 @@ describe('Study Space profiles, zero-copy mounts, RAG mount scope, and anchor ed
     expect(() => repo.upsertProfile(conn, { spaceId: 'space_invalid', rootFolderId: 'fld_inbox' })).toThrow('VALIDATION_ERROR');
   });
 
+  it('keeps undefined desktop fields and existing layouts, while explicit null clears only the requested fields', async () => {
+    const root = await createFolder('资料');
+    const memory = await createFolder('记忆');
+    const repo = host.ctx.vfsRepo.studySpaces;
+    const key = { spaceId: 'space_layout', rootFolderId: root.id };
+    const plan = { ...key, memoryFolderId: memory.id, dailyBudgetMinutes: 95, targetRetention: 0.93,
+      defaultDeckId: '错题::数学', memoryScope: 'space_isolated', examDate: '2027-12-31' };
+    for (const workbenchLayoutPreset of ['chat_focus', 'split_reader_chat', 'split_notes_chat', 'practice_review', 'freeform_desktop']) {
+      repo.upsertProfile(conn, { ...plan, workbenchLayoutPreset });
+      expect(repo.upsertProfile(conn, {
+        ...key, examDate: undefined, dailyBudgetMinutes: undefined, defaultDeckId: undefined,
+        targetRetention: undefined, memoryScope: undefined, workbenchLayoutPreset: undefined, memoryFolderId: undefined,
+      })).toMatchObject({ ...plan, workbenchLayoutPreset });
+    }
+    expect(repo.upsertProfile(conn, { ...key, examDate: null, defaultDeckId: null }))
+      .toMatchObject({ ...plan, examDate: null, defaultDeckId: null, workbenchLayoutPreset: 'freeform_desktop' });
+  });
+
+  it('prevents root changes that turn a folder mount into a cycle or duplicate a canonical note', async () => {
+    const root = await createFolder('源目录');
+    const external = await createFolder('共享目录');
+    const nested = await createFolder('共享子目录', external.id);
+    const noteHome = await createFolder('笔记原处');
+    const repo = host.ctx.vfsRepo.studySpaces;
+    const spaceId = 'space_move';
+    repo.upsertProfile(conn, { spaceId, rootFolderId: root.id });
+    seedMembership(noteHome.id, 'note', 'note_user');
+    const folder = repo.addMount(conn, { spaceId, targetFolderId: root.id, itemType: 'folder', itemId: external.id });
+    const note = repo.addMount(conn, { spaceId, targetFolderId: root.id, itemType: 'note', itemId: 'note_user' });
+    for (const candidate of [external, nested, noteHome]) {
+      expect.soft(() => repo.upsertProfile(conn, { spaceId, rootFolderId: candidate.id })).toThrow('VALIDATION_ERROR');
+    }
+    expect(repo.getProfile(conn, spaceId)?.rootFolderId).toBe(root.id);
+    expect(repo.listMounts(conn, { spaceId })).toEqual(expect.arrayContaining([folder, note]));
+    expect(conn.pluck("SELECT folder_id FROM folder_items WHERE item_id = 'note_user'")).toBe(noteHome.id);
+  });
+
+  it('rolls back a failed root move inside an outer transaction and retries without moving child mounts', async () => {
+    const from = await createFolder('旧根');
+    const child = await createFolder('子目录', from.id);
+    const to = await createFolder('新根');
+    const repo = host.ctx.vfsRepo.studySpaces;
+    const spaceId = 'space_tx';
+    const plan = { spaceId, rootFolderId: from.id, dailyBudgetMinutes: 77 };
+    repo.upsertProfile(conn, plan);
+    const direct = repo.addMount(conn, { spaceId, targetFolderId: from.id, itemType: 'note', itemId: 'note_direct' });
+    const nested = repo.addMount(conn, { spaceId, targetFolderId: child.id, itemType: 'file', itemId: 'file_nested' });
+    conn.exec(`CREATE TEMP TRIGGER stop_move BEFORE UPDATE ON vfs_study_space_profiles
+      BEGIN SELECT RAISE(ABORT, 'write denied'); END`);
+    conn.transaction(tx => {
+      expect(() => repo.upsertProfile(tx, { spaceId, rootFolderId: to.id })).toThrow('write denied');
+      expect(repo.getProfile(tx, spaceId)).toMatchObject(plan);
+      expect(repo.listMounts(tx, { spaceId })).toEqual(expect.arrayContaining([direct, nested]));
+      tx.exec('DROP TRIGGER stop_move');
+      repo.upsertProfile(tx, { spaceId, rootFolderId: to.id });
+    }, { behavior: 'immediate' });
+    expect(repo.getProfile(conn, spaceId)).toMatchObject({ ...plan, rootFolderId: to.id });
+    expect(repo.listMounts(conn, { spaceId })).toEqual(expect.arrayContaining([{ ...direct, targetFolderId: to.id }, nested]));
+  });
+
+  it('never revives a removed mount ID into another space, even for a shared root', async () => {
+    const folder = await createFolder('Shared references');
+    const key = { targetFolderId: folder.id, itemType: 'note', itemId: 'note_shared' };
+    const repo = host.ctx.vfsRepo.studySpaces;
+    const a = repo.addMount(conn, { ...key, spaceId: 'space_a' });
+    expect(repo.removeMount(conn, { mountId: a.id })).toBe(true);
+    const b = repo.addMount(conn, { ...key, spaceId: 'space_b' });
+    expect(b.id).not.toBe(a.id);
+    expect(repo.removeMount(conn, { mountId: a.id })).toBe(false);
+    expect(repo.listMounts(conn, { spaceId: 'space_b' })).toEqual([b]);
+  });
+
   it('hides a mounted soft-deleted source even before its resource row is tombstoned', async () => {
     const root = await createFolder('目标');
     const resourceId = seedNoteWithIndex('note_soft_source', '草稿', 'softsourceunique');

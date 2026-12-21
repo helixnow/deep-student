@@ -73,8 +73,9 @@ export type SaveTextAsNoteResult =
    * landed = 实际落点，不是意图落点：
    * - 'folder'：已确认在所选目录里
    * - 'root'：在资源库根目录（用户选了根目录，或后端兼容形态忽略了 folderId）
+   * - 'unknown'：已创建，目录回查失败
    */
-  | { ok: true; noteId: string; title: string; landed: 'folder' | 'root' }
+  | { ok: true; noteId: string; title: string; landed: 'folder' | 'root' | 'unknown' }
   | { ok: false; error: string };
 
 /**
@@ -99,9 +100,10 @@ export function deriveNoteTitle(content: string, fallback?: string): string {
  */
 export function truncateNoteTitle(text: string, max = MAX_NOTE_TITLE_LENGTH): string {
   const cleaned = text.replace(/\s+/g, ' ').trim();
-  if (cleaned.length <= max) return cleaned;
-  let cut = cleaned.slice(0, max);
-  if (/[A-Za-z0-9]$/.test(cut) && /^[A-Za-z0-9]/.test(cleaned.slice(max))) {
+  const chars = Array.from(cleaned);
+  if (chars.length <= max) return cleaned;
+  let cut = chars.slice(0, max).join('');
+  if (/[A-Za-z0-9]$/.test(cut) && /^[A-Za-z0-9]/.test(chars[max] ?? '')) {
     const space = cut.lastIndexOf(' ');
     if (space >= max / 2) cut = cut.slice(0, space);
   }
@@ -121,13 +123,12 @@ export function openSavedNote(noteId: string, source = 'save-as-note'): void {
  *
  * 现行后端在 dstu_create 内单事务写入目录归属（目标目录不存在时整体失败），
  * 但兼容形态（旧后端 / folderId 形状不被识别）会静默落根且创建仍返回成功。
- * 因此创建成功后回查目标目录：只有确认在目录里才报 'folder'；查不到或回查
- * 失败一律按 'root' 报告——宁可把「可能已在目录里」说保守，也不再谎称已到
- * 所选目录。
+ * 回查失败时只确认创建成功，避免误报根目录或引导用户重复创建。
  */
-async function resolveLandedFolder(noteId: string, folderId: string): Promise<'folder' | 'root'> {
+async function resolveLandedFolder(noteId: string, folderId: string): Promise<'folder' | 'root' | 'unknown'> {
   const items = await folderApi.getFolderItems(folderId);
-  return items.ok && items.value.some((item) => item.itemId === noteId) ? 'folder' : 'root';
+  if (!items.ok) return 'unknown';
+  return items.value.some((item) => item.itemId === noteId) ? 'folder' : 'root';
 }
 
 function normalizeComparableTitle(value: string): string {
@@ -158,11 +159,8 @@ export function stripLeadingDuplicateTitle(content: string, title: string): stri
   if (!headingMatch) return content;
 
   const normalizedHeading = normalizeComparableTitle(headingMatch[1]);
-  const titleWithoutEllipsis = normalizedTitle.replace(/(?:\.\.\.|…)$/, '').trim();
-  const isDuplicateHeading =
-    normalizedHeading === normalizedTitle
-    || (titleWithoutEllipsis.length >= 12 && normalizedHeading.startsWith(titleWithoutEllipsis));
-  if (!isDuplicateHeading) return content;
+  // 标题可能经手动缩短，前缀相同（包括带省略号）不能证明整行重复。
+  if (normalizedHeading !== normalizedTitle) return content;
 
   const remaining = lines.slice(firstNonEmptyIdx + 1).join('\n').replace(/^\s*\n/, '').trimStart();
   return remaining.length > 0 ? remaining : content;
@@ -205,7 +203,9 @@ export async function saveTextAsNote(input: SaveTextAsNoteInput): Promise<SaveTe
       // PDF/EPUB 等资料摘录默认写入次日初次复习日期（遵循 study_review_date 格式）
       await scheduleExcerptNoteReview(noteId, input.reviewDate).catch(() => null);
     }
-    const landed = input.folderId ? await resolveLandedFolder(noteId, input.folderId) : 'root';
+    const landed = input.folderId
+      ? await resolveLandedFolder(noteId, input.folderId).catch(() => 'unknown' as const)
+      : 'root';
 
     if (landed === 'folder') {
       // 旧两步模型里 moveItem 会广播 item-moved 让目录树刷新；单次提交后由这里
@@ -239,10 +239,10 @@ export function notifySaveTextAsNoteResult(
   }
 
   const { noteId, title, landed } = result;
-  // toast 明示实际位置：落根目录时（无论是用户选的还是后端兼容降级）不再谎称
-  // 已到所选目录。两个 landed 键 zh/en 均已落库（chatV2.json），defaultValue 仅兜底。
+  // 目录回查失败时仅提示保存成功，仍可直接打开笔记。
   const message =
-    landed === 'folder'
+    landed === 'unknown' ? i18n.t('common:saveSuccess', '保存成功')
+    : landed === 'folder'
       ? i18n.t('chatV2:messageItem.actions.saveAsNoteSuccessInFolder', {
           defaultValue: '「{{title}}」已保存到所选目录',
           title,

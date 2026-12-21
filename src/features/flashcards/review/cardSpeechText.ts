@@ -1,3 +1,5 @@
+import { clozeIndexForCard } from '../../../../contracts/anki-cloze';
+import { extractAccessibleCardText } from '@/components/anki/utils/cardAccessibleText';
 import { humanizeCitationMarkers } from '@/components/anki/utils/cardCitations';
 import { soundNames } from '@/components/anki/utils/cardMedia';
 import { parseOcclusionSpec } from '@/components/anki/utils/imageOcclusion';
@@ -9,11 +11,11 @@ const AUDIO_FILE_EXT = /\.(?:mp3|wav|ogg|m4a|aac|flac|opus|webm)(?:$|[?#])/i;
 
 function stripToSpeakableText(value: string | null | undefined): string {
   if (!value) return '';
+  if (/<[a-z][^>]*>/i.test(value)) {
+    return humanizeCitationMarkers(extractAccessibleCardText(value)).replace(/\s+/g, ' ').trim();
+  }
   const cleaned = value
     .replace(/\[sound:[^\]]+\]/gi, ' ')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
@@ -52,18 +54,14 @@ export function getReviewCardSpeechText(
 ): string {
   if (!card) return '';
   const sanitized = withoutCardMediaSourceRefs(card);
-  const clozeRaw = hasValidCloze(sanitized.text)
-    ? sanitized.text!
-    : hasValidCloze(extraFieldLookup(sanitized.extraFields, ['Text']))
-      ? extraFieldLookup(sanitized.extraFields, ['Text'])
-      : '';
+  const clozeRaw = [extraFieldLookup(sanitized.extraFields, ['Text']), sanitized.text, sanitized.front]
+    .find(hasValidCloze);
 
   if (clozeRaw) {
-    const rendered = stripToSpeakableText(renderClozeText(clozeRaw, flipped));
+    const rendered = stripToSpeakableText(renderClozeText(clozeRaw, flipped, clozeIndexForCard(sanitized.extraFields)));
     if (!flipped) return rendered;
-    const extra = stripToSpeakableText(
-      extraFieldLookup(sanitized.extraFields, ['Extra']) || sanitized.back,
-    );
+    const explanation = extraFieldLookup(sanitized.extraFields, ['Extra']) || sanitized.back;
+    const extra = hasValidCloze(explanation) ? '' : stripToSpeakableText(explanation);
     return extra && extra !== rendered ? `${rendered}。${extra}` : rendered;
   }
 

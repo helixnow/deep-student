@@ -12,7 +12,9 @@ import { ChatV2Error } from '../src/error.ts';
 import { errorText, type ChatLogger } from '../src/logger.ts';
 import { databaseOperation } from './errors.ts';
 import { isMissingReplayColumn } from './block-replay.ts';
+import { liveRowSql, readableSessionSql } from './sessions.ts';
 import { now } from '../../../platform/time/index.ts';
+import { databaseNow } from '../src/types.ts';
 
 export const BLOCK_COLUMNS = 'id, message_id, block_type, status, block_index, content, tool_name, tool_input_json, tool_output_json, citations_json, error, started_at, ended_at, first_chunk_at';
 export const BLOCK_COLUMNS_QUALIFIED = 'b.id, b.message_id, b.block_type, b.status, b.block_index, b.content, b.tool_name, b.tool_input_json, b.tool_output_json, b.citations_json, b.error, b.started_at, b.ended_at, b.first_chunk_at';
@@ -100,17 +102,58 @@ function blockParams(block: BlockInput): SqlParam[] {
   ];
 }
 
+/** The executor can mutate its result after saving (for example, adding a
+ * retry count). Keep the exact persisted values, never the caller's object.
+ * Omit sync bookkeeping, and allow databases predating the replay columns. */
+export function checkpointBlocks(db: SqlExecutor, messageId: string, ids: readonly string[]) {
+  if (!ids.length) return new Map<string, string>();
+  const rows = db.all<BlockRow & { variant_id?: string; llm_content?: string; tool_call_id?: string; round_text?: string }>(
+    `SELECT b.* FROM chat_v2_blocks b WHERE b.message_id = ? AND ${liveRowSql(db, 'b')}
+      AND b.id IN (SELECT value FROM json_each(?))`, [messageId, JSON.stringify(ids)]);
+  return new Map(rows.map(b => [b.id, JSON.stringify([b.id, b.message_id, b.block_type, b.status,
+    b.block_index, b.content, b.tool_name, b.tool_input_json, b.tool_output_json, b.citations_json,
+    b.error, b.started_at, b.ended_at, b.first_chunk_at, b.variant_id, b.llm_content, b.tool_call_id, b.round_text])]));
+}
+
+export function toolReceipt(block: BlockInput, position: number) {
+  return { position, blockIndex: block.blockIndex ?? 0, snapshot: JSON.stringify([...blockParams(block), null, null, null, null]),
+    input: JSON.stringify([block.toolName, block.toolInput]),
+    result: JSON.stringify([block.status, block.toolOutput, block.error]) };
+}
+
+export type ToolReceipt = ReturnType<typeof toolReceipt>;
+
 export function createBlock(db: SqlExecutor, block: BlockInput): void {
   databaseOperation(() => db.run(UPSERT_BLOCK, blockParams(block)));
 }
 
 /** tools/executor.rs:558-623 returns raw SQL Display, unlike the repository ChatV2Error wrapper. */
-export function saveToolBlockRaw(db: SqlExecutor, sessionId: string, block: BlockInput): void {
+export function saveToolBlockRaw(db: DatabaseHandle, sessionId: string, block: BlockInput,
+  check?: (tx: TransactionScope, sessionId: string, block: MessageBlock) => void): void {
   const params = blockParams(block);
-  db.run(`INSERT OR IGNORE INTO chat_v2_messages (id, session_id, role, block_ids_json, timestamp)
-    VALUES (?1, ?2, 'assistant', '[]', ?3)`, [block.messageId, sessionId, now().millis]);
-  db.run(UPSERT_BLOCK, params);
-  appendBlockIdAtomically(db, block.messageId, block.id);
+  db.transaction(tx => {
+    // A reserved reply must already exist. Only a fresh send can have a
+    // tool receipt before the first assistant text checkpoint.
+    if (check) check(tx, sessionId, block);
+    else {
+      tx.run(`INSERT OR IGNORE INTO chat_v2_messages (id, session_id, role, block_ids_json, timestamp)
+        VALUES (?1, ?2, 'assistant', '[]', ?3)`, [block.messageId, sessionId, now().millis]);
+      if (!tx.pluck(`SELECT 1 FROM chat_v2_messages m JOIN chat_v2_sessions s ON s.id = m.session_id
+          WHERE m.id = ? AND m.session_id = ? AND m.role = 'assistant' AND ${liveRowSql(tx, 'm')} AND ${readableSessionSql(tx)}`,
+      [block.messageId, sessionId]) || tx.pluck(`SELECT 1 FROM chat_v2_blocks b WHERE b.id = ? AND NOT (${liveRowSql(tx, 'b')})`,
+      [block.id])) throw new ChatV2Error('MessageNotFound', block.messageId);
+    }
+    if (!tx.run(UPSERT_BLOCK + ' WHERE chat_v2_blocks.message_id = excluded.message_id', params).changes) {
+      throw new ChatV2Error('Validation', 'Could not save the tool result for this reply.');
+    }
+    if (check) {
+      appendBlockIdAtomically(tx, block.messageId, block.id);
+      if (!tx.pluck(`SELECT 1 FROM chat_v2_messages m, json_each(m.block_ids_json) b
+        WHERE m.id = ? AND b.value = ?`, [block.messageId, block.id])) throw new ChatV2Error('MessageNotFound', block.messageId);
+    }
+  }, { behavior: 'immediate' });
+  // Preserve the new-send crash receipt even if appending the ID fails.
+  if (!check) appendBlockIdAtomically(db, block.messageId, block.id);
 }
 
 /** Shared by tool crash persistence and the coordinator-sleep block pre-save path. */
@@ -196,6 +239,39 @@ export function getBlock(db: SqlExecutor, blockId: string): StoredBlock | null {
     const row = db.get<BlockRow>(`SELECT ${BLOCK_COLUMNS} FROM chat_v2_blocks WHERE id = ?1`, [blockId]);
     return row ? rowToBlock(row) : null;
   });
+}
+
+/** Point reads from a previously opened view must obey the same visibility
+ * rules as a fresh history page, including independently synced deletions. */
+function visibleBlocks(db: SqlExecutor) {
+  return `FROM chat_v2_blocks b JOIN chat_v2_messages m ON m.id = b.message_id
+    JOIN chat_v2_sessions s ON s.id = m.session_id
+    WHERE ${liveRowSql(db, 'b')} AND ${liveRowSql(db, 'm')} AND ${readableSessionSql(db)}`;
+}
+
+export function visibleBlock(db: SqlExecutor, id: string) {
+  return databaseOperation(() => {
+    const row = db.get<BlockRow & { session_id: string }>(
+      `SELECT ${BLOCK_COLUMNS_QUALIFIED}, m.session_id ${visibleBlocks(db)} AND b.id = ?`, [id]);
+    if (!row) throw new ChatV2Error('BlockNotFound', id);
+    return row;
+  });
+}
+
+/** Never round-trip unrelated JSON through JS numbers when editing a field.
+ * A saved model replay of the old value is no longer valid after the edit. */
+export function editBlockField(db: TransactionScope, id: string, field: 'content' | 'tool_output_json', value: string): void {
+  const clock = db.pluck("SELECT 1 FROM pragma_table_info('chat_v2_blocks') WHERE name = 'updated_at'");
+  const params = clock ? [value, id, databaseNow()] : [value, id];
+  const fields = `${field} = ?1${clock ? ', updated_at = ?3' : ''} WHERE id = ?2`;
+  let result;
+  try {
+    result = db.run(`UPDATE chat_v2_blocks SET llm_content = CASE WHEN ${field} IS ?1 THEN llm_content ELSE NULL END, ${fields}`, params);
+  } catch (error) {
+    if (!isMissingReplayColumn(error)) throw error;
+    result = db.run(`UPDATE chat_v2_blocks SET ${fields}`, params);
+  }
+  if (!result.changes) throw new ChatV2Error('BlockNotFound', id);
 }
 
 export function getMessageBlocks(db: SqlExecutor, messageId: string, log?: ChatLogger): StoredBlock[] {
@@ -331,10 +407,41 @@ export function appendBlockIdToMessage(db: SqlExecutor, messageId: string, block
   });
 }
 
-const UPSERT_STREAMING_BLOCK = `INSERT INTO chat_v2_blocks
-  (id, message_id, block_type, status, block_index, content, tool_name, tool_input_json, tool_output_json, citations_json, error, started_at, ended_at, first_chunk_at)
-  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+/** A delayed renderer save cannot transfer a block to another message,
+ * recreate a tombstone, or rewind text after a newer save or terminal event.
+ * Resolve the owner and write using the same immediate transaction. */
+export function streamingBlockTarget(db: TransactionScope, block: BlockInput, claimed?: string | null) {
+  const message = db.get<{ session_id: string; role: string; live: number }>(
+    `SELECT m.session_id, m.role, ${liveRowSql(db, 'm')} AS live FROM chat_v2_messages m WHERE m.id = ?`, [block.messageId]);
+  if (message && claimed && message.session_id !== claimed) {
+    throw new ChatV2Error('Validation', `Message ${block.messageId} does not belong to session ${claimed}`);
+  }
+  if (message && (!message.live || message.role !== 'assistant')) throw new ChatV2Error('MessageNotFound', block.messageId);
+  const sessionId = message?.session_id ?? claimed;
+  if (!sessionId) throw new ChatV2Error('MessageNotFound', block.messageId);
+  if (!db.pluck(`SELECT 1 FROM chat_v2_sessions s WHERE s.id = ? AND ${readableSessionSql(db)}`, [sessionId])) {
+    throw new ChatV2Error('SessionNotFound', sessionId);
+  }
+  const current = db.get<Pick<BlockRow, 'message_id' | 'block_type' | 'status' | 'tool_name' | 'tool_input_json' | 'content'>
+    & { live: number }>(`SELECT b.message_id, b.block_type, b.status, b.tool_name, b.tool_input_json, b.content,
+      ${liveRowSql(db, 'b')} AS live FROM chat_v2_blocks b WHERE b.id = ?`, [block.id]);
+  if (current) {
+    if (!message || !current.live || current.message_id !== block.messageId || current.block_type !== block.type
+      || current.tool_name !== (block.toolName ?? null) || current.tool_input_json !== jsonParam(block, 'toolInput')) {
+      throw new ChatV2Error('Validation', 'This block no longer belongs to the active reply.');
+    }
+    if (current.status === 'success' || current.status === 'error') return null;
+    if ((block.type === 'content' || block.type === 'thinking') && current.content
+      && current.content !== block.content && current.content.startsWith(block.content ?? '')) return null;
+  }
+  return { sessionId, create: !message };
+}
+
+const streamingBlockSql = (withOwner: boolean) => `INSERT INTO chat_v2_blocks
+  (id, message_id, block_type, status, block_index, content, tool_name, tool_input_json, tool_output_json, citations_json, error, started_at, ended_at, first_chunk_at${withOwner ? ', device_id' : ''})
+  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14${withOwner ? ', ?15' : ''})
   ON CONFLICT(id) DO UPDATE SET
+    ${withOwner ? 'device_id = excluded.device_id,' : ''}
     message_id = excluded.message_id,
     block_type = excluded.block_type,
     status = excluded.status,
@@ -351,17 +458,24 @@ const UPSERT_STREAMING_BLOCK = `INSERT INTO chat_v2_blocks
   WHERE chat_v2_blocks.status NOT IN ('success', 'error') OR excluded.status IN ('success', 'error')`;
 
 /** `upsert_block_in_db` (block_actions.rs:958-1015): crash-save upsert keeps the first started_at. */
-export function upsertStreamingBlock(db: SqlExecutor, block: BlockInput): void {
-  databaseOperation(() => db.run(UPSERT_STREAMING_BLOCK, blockParams(block)));
+export function upsertStreamingBlock(db: SqlExecutor, block: BlockInput, deviceId?: string): void {
+  databaseOperation(() => {
+    const withOwner = (block.status === 'running' || block.status === 'pending')
+      && !!db.pluck("SELECT 1 FROM pragma_table_info('chat_v2_blocks') WHERE name = 'device_id'");
+    const params = blockParams(block);
+    if (withOwner) params.push(deviceId ?? null);
+    if (!db.run(streamingBlockSql(withOwner), params).changes) {
+      throw new ChatV2Error('Validation', 'Could not save the streaming block.');
+    }
+  });
 }
 
 /** Candidate `anki_cards` tool outputs matching a LIKE pattern, newest rowid first. */
 export function ankiToolOutputsMatching(db: SqlExecutor, likePattern: string): string[] {
   return databaseOperation(() => db.all<{ tool_output_json: string }>(`
-    SELECT tool_output_json
-    FROM chat_v2_blocks
-    WHERE block_type = 'anki_cards'
-      AND tool_output_json IS NOT NULL
-      AND tool_output_json LIKE ?1 ESCAPE '\\'
-    ORDER BY rowid DESC`, [likePattern]).map(row => row.tool_output_json));
+    SELECT b.tool_output_json ${visibleBlocks(db)}
+      AND b.block_type = 'anki_cards'
+      AND b.tool_output_json IS NOT NULL
+      AND b.tool_output_json LIKE ?1 ESCAPE '\\'
+    ORDER BY b.rowid DESC`, [likePattern]).map(row => row.tool_output_json));
 }

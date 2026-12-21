@@ -117,6 +117,14 @@ export async function consumerMatrix(baseline: boolean, revision?: string, targe
       const effect = (name: string) => (...args: unknown[]) => { calls.push([name, ...args]); };
       const t = (key: string, options?: unknown) => options ? { key, options } : key;
       const injectToChat = async (...args: unknown[]) => { calls.push(['injectToChat', ...args]); return { success: true, contextRef: { resourceId: 'ref' } }; };
+      // get() and peek() must return the same composer across awaited resource reads.
+      const composer = {
+        getState: () => ({
+          sessionId: 'session', isDataLoaded: true, attachments: [], pendingContextRefs: [],
+          addContextRef: effect('contextRef'), addAttachment: effect('attachment'),
+        }),
+      };
+      const findSession = (id: string) => id === 'session' ? composer : undefined;
       const globals: Record<string, any> = {
         ...official, ...lookup, t,
         React: { createElement: (element: unknown, props: unknown, ...children: unknown[]) => ({ element, props, ...(children.length ? { children } : {}) }) },
@@ -147,7 +155,11 @@ export async function consumerMatrix(baseline: boolean, revision?: string, targe
           };
         },
         getActiveChatScope: () => ({ sessionId: null, spaceId: null }),
-        canInject: () => true, injectToChat, activeTab: { type, resourceId: 'resource-id', title: 'Title' },
+        getReferenceTarget: () => ({ sessionId: 'session', spaceId: null }),
+        isSmallScreen: false, onOpenChat: undefined, isTabDirty: () => false, getMindMapStoreForResource: () => null,
+        setExplicitCompanionForSession: effect('companion'),
+        dispatchTypedEvent: (type: string, detail: unknown) => calls.push(['event', { type, detail }]),
+        canInject: () => true, injectToChat, activeTab: { tabId: 'tab-id', type, resourceId: 'resource-id', title: 'Title' },
         hasContentSaveHandler, saveContentNow,
         dstu: { get: async (path: string) => {
           calls.push(['readNote', path]);
@@ -162,7 +174,10 @@ export async function consumerMatrix(baseline: boolean, revision?: string, targe
         debugLog: { log() {}, error() {}, warn() {} },
         getErrorMessage: (error: Error) => error.message,
         pLimit: () => (fn: () => unknown) => fn(),
-        sessionManager: { getCurrentSessionId: () => 'session', has: () => true, get: () => ({ getState: () => ({ attachments: [], addContextRef: effect('contextRef'), addAttachment: effect('attachment') }) }) },
+        sessionManager: {
+          getCurrentSessionId: () => 'session', has: (id: string) => !!findSession(id),
+          get: findSession, peek: findSession,
+        },
         getResourceRefsV2: async () => ({ ok: true, value: { refs: [{}], truncated: false } }),
         resourceStoreApi: { createOrReuse: async () => ({ resourceId: 'ref', hash: 'hash' }) },
         mimeTypeFromFileName: () => undefined,

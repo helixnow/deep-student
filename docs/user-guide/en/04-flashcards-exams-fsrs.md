@@ -1,6 +1,6 @@
 # 04 · Flashcards, FSRS-6, Exam Sprint & Question Sets
 
-> Remember what you learn with minimal daily effort: DeepStudent combines FSRS-6 spaced repetition, a unified pre-exam sprint queue, instant search across thousands of cards, Anki compatibility, and draft-checked Question Sets.
+> Start with a few cards from one chapter. Check what was saved, choose when to study it and use the source link when a question trips you up.
 
 ![FSRS-6 daily flashcard review dashboard](../images/en/flashcards-desktop-light.webp)
 
@@ -8,81 +8,74 @@
 
 ## 1. Daily Flashcard Review with FSRS-6
 
-**What you want to do**: Review cards right before you would forget them — with honest streaks and schedules that stay accurate even if you study past midnight or cross Daylight Saving Time.
+### Make and check a batch
 
-1. **Open your daily queue**: Open **Flashcards** → **Today** to see your **Today's progress** ring (**Due**, **New**, **Learning**) and your **Review by deck** breakdown.
-2. **Start reviewing**: Click **Start review** (or review a single deck with **Review N** / **Learn N new**). Newly AI-generated cards wait in your inbox until you click **Add to review**, so bulk generation never floods your queue unexpectedly.
-3. **Flip, rate, zoom images, and rescue missed cards**:
-   - Reveal the answer and rate honestly: **Again**, **Hard**, **Good**, or **Easy** (hit **Undo rating** if you tapped the wrong button). Press **`?`** anytime during review (or click **Shortcuts**) to open the **Keyboard shortcuts** sheet for flipping, rating, undoing, replaying audio, editing, skipping, and burying cards.
-   - Reviewing diagrams or dense textbook crops? Click any card image to open a crisp **200-DPI image zoom lightbox** without accidentally flipping the card.
-   - Stuck on a card? Click **View source** to jump back to the exact PDF page, note, or lecture timestamp it came from, or click **Ask AI about this card** for a fresh explanation and memory hook.
-   - **Session-end forgotten-card rescue**: Whenever a review round finishes with cards rated **Again**, the summary card lets you immediately drill them while fresh (**Review missed cards (N)** — retry again cards) or click **Ask AI about missed cards** (ask AI to review hard cards, highlight common traps, and generate quick check questions).
+1. Open your source in Chat. Ask *“Create six short cards from the section on marginal cost. Give each one a question, an answer and a source.”*
+2. The chat preview shows the first four cards in a list. Click a card to flip it in place. Choose **Show 2 more** for the remaining two in this example. Check the answers and correct any errors.
+3. Check the save status. If the batch is unsaved, choose **More card actions → Add to card library** and verify the destination in **Flashcards → Library**. **Review now** saves the cards if needed and starts a batch. To schedule saved cards for regular review, choose **Add to review**.
 
-**What you get**: An adaptive review plan tuned to when you actually remember or forget each concept.
+**v0.20.27 development preview.** An explicit card count takes priority over the automatic estimate, subject to the generation limit. If you see **Saved · Preview outdated**, open the library to verify the saved changes before trying again. If a card is saved but its queue status is unknown, check the existing card and retry adding it to review. Creating another copy can lead to duplicates.
+
+### Review today's cards
+
+1. Open **Flashcards → Today** and check **Due**, **New** and **Learning**. Select the card count when it is a link to open the library, or use the **Library** tab. **Review by deck** lets you focus on a single deck.
+2. Select **Start review**. Answer before choosing **Show answer**. Use **Again** if you missed it, **Hard** if it took effort, **Good** for normal recall and **Easy** for quick recall. Use **Undo rating** to correct a mistake.
+3. Select an image to zoom, **View source** when a source was saved, or **Ask AI about this card** for an explanation. Press `?` to see keyboard shortcuts. On Android, available voices for reading cards aloud depend on your device’s text-to-speech settings.
+4. After a round, choose **Review missed cards** to practice your misses or **Ask AI about missed cards** to compare them. In the **v0.20.27 development preview**, use **Review next batch** if more cards are due.
 
 ### Local-Midnight & Daylight-Saving-Safe Scheduling
 
 - **Dedicated Scheduler Settings tab**: Switch to **Flashcards → Settings** (the fourth top tab alongside **Today**, **Library**, and **Statistics**) to configure daily new/review limits, target retention, learning/relearning steps, and **Next day starts at (hour)** (default `4` — 4:00 AM) so studying at 1:30 AM still counts cleanly toward today's streak and daily limits.
-- **No DST drift**: Daily due boundaries and streaks use local civil-calendar dates, so springing forward or falling back for Daylight Saving Time (or traveling across time zones) never shifts cards by a stray hour or breaks your streak.
+- **Day boundaries.** The scheduler uses local calendar dates. Check the rollover hour if you study after midnight or change time zones.
 - **Optional on-device personalization**: After a few hundred reviews, open **Personalized Memory Pacing (FSRS Optimizer)** in **Flashcards → Settings** and click **Optimize from my reviews** to tune scheduling to your own forgetting curve — completely offline on your device (click **Restore defaults** anytime).
 
 ---
 
 ## 2. Exam Sprint: Unified Countdown Review
 
-**What you want to do**: Pull flashcards, past mistakes, and weak Mind Map topics into one realistic daily study session leading up to an exam date.
+Start with a few scheduled cards or questions. The exam controls may be hidden when there is no active material.
 
-1. **Set your exam target**: In **Flashcards** → **Today** (or inside a Study Space's **Goals & FSRS** tab), click **Set exam date**, pick your **Target exam date**, and choose a **Daily sprint budget** (for example, `20m` or `30m`).
-2. **Launch the sprint**: Click **Start Daily Sprint**. The **Unified Daily Sprint** player mixes your highest-priority items across four formats:
+1. **Set your exam target.** In **Flashcards → Today**, select **Set exam date**, choose a **Target exam date** and set a **Daily sprint budget** such as `20m` or `30m`. In a Study Space, you can also edit the date and budget in **Goals & FSRS**.
+2. **Launch the sprint.** Click **Start Daily Sprint**. The queue depends on what is due, your time budget and the available material. You may see the following items.
    - **Flashcard** (due FSRS cards)
    - **Mistake** (questions you previously missed)
    - **AI Variant** (**AI Variant · Transfer Check** — fresh twists on your past mistakes so you don't just memorize wording)
    - **MindMap Cloze** (hidden branches from your study mind maps)
 3. **Check sources on the fly**: Use the optional **Scratchpad** to work out derivations before checking, and click **Reveal in Source** whenever you need the original textbook or note beside the question.
 
-**What you get**: A live countdown badge (`D-7`) and **Readiness** forecast that adapts daily. In the final 3 days before exam day, DeepStudent automatically turns on **Pre-exam buffer · new intake paused** so your limited time goes strictly toward high-yield review instead of learning brand-new material.
+Check the countdown badge and **Readiness** forecast each day. During the last three days before the exam, **Pre-exam buffer · new intake paused** prioritizes due items. If they all fit and time remains, the sprint may include up to three high-priority new cards.
 
 ---
 
 ## 3. Large Libraries (5,000+ Cards) & `⌘/Ctrl+K` Deep Jump
 
-**What you want to do**: Manage thousands of flashcards across semesters without constantly losing your filter or scroll position — and jump to any specific card or note in two seconds.
+Use deck filters to narrow a large collection, or use the keyboard to jump to a particular card.
 
 ### Session Memory & Manual Card Creation in the Card Library
 
-1. Open **Flashcards** → **Library** and narrow down cards with **Search front / back / tags…**, status filters (**All**, **Due**, **New**, **Learning**, **Review**, **Suspended**, **Not enqueued**), or deck selection.
-2. Click **New card** to create cards manually in either **Basic (Q&A)** or **Cloze deletion** (**Cloze**, highlighting key terms and clicking **Insert cloze** to wrap `{{c1::...}}` blanks) — saved cards join your review queue right away.
-3. Expand card details, adjust your page size, or scroll deep into a 5,000-card library.
-4. Switch away to **Today**, **Chat**, or **Notes**, then come back to **Library**.
-
-**What you get**: DeepStudent remembers your active filters, search query, page size, expanded rows, and exact scroll position for the entire session — no starting over from page 1 every time you switch tabs. You can also click **Review this page** to drill just your filtered slice.
+1. Open **Flashcards → Library**. Search the front, back or tags. Use the deck filter to expand a parent deck and choose a subdeck. Selecting the parent includes its children.
+2. Choose **New card** for **Basic** or **Cloze**. For a cloze card, select the term to hide and choose **Insert cloze**. Check the preview and save.
+3. Check the card’s review status. You can also use **Review this page** to practice the current results. When you switch tabs and return, the library remembers your filter, page and scroll position for this session.
 
 ### Deep Content Jump with `⌘/Ctrl+K`
 
-1. Press **`⌘/Ctrl+K`** from anywhere in DeepStudent to open the Command Palette.
-2. Use the **scope filter chips** (**`All`** / **`Commands`** / **`Files`** / **`Cards`** [Flashcards]) — or type quick prefixes (`>` commands, `@` files, `#` cards) — and enter a keyword from a card, note, or past conversation (at least 2 characters for files, flashcards, and session history).
-3. Browse live matching snippets with **match highlighting** under **Files**, **Flashcards**, and **Sessions**, then press `Enter`.
-
-**What you get**: Instant deep jump straight to the exact matching item — picking a flashcard opens **Library** and focuses directly on that card so you can inspect, edit, or review it immediately.
+Press `⌘/Ctrl+K`. On Study Desktop this opens **All Apps**. Enter a term from a card, note or conversation, then select a result. Choosing a card opens its entry in **Library**. In the classic layout, use the Command Palette prefixes `>` for commands, `@` for files and `#` for cards.
 
 ---
 
 ## 4. Anki `.apkg` Compatibility & AnkiConnect v6
 
-**What you want to do**: Move decks smoothly between DeepStudent and Anki — with every diagram, audio clip, and math equation displaying properly on both Desktop and WebUI.
+![Card templates and preview in the Anki workspace](../images/en/anki-desktop-light.webp)
 
-![Card templates, preview, and Anki export workspace](../images/en/anki-desktop-light.webp)
+### Import and export decks
 
-### Import & Export `.apkg` (Full WebUI Media Parity)
-
-1. In **Flashcards** → **Library**, click **Import .apkg** to import an existing `.apkg` deck (supporting both classic `.apkg` and modern compressed Anki `.apkg` decks with streaming import, media deduplication, and full FSRS scheduling/progress fidelity), or select cards and click **Export .apkg** (or **Export .csv** for spreadsheets).
-2. Right after an `.apkg` import completes, a **post-import quick-study banner** (**Deck imported**) summarizes imported cards, media, and preserved Anki review history with one-click **Start Studying Now** and **Filter Deck in Library** actions.
-3. Card templates (editable in the streamlined 5-tab template editor with live split preview), styling, bundled math fonts (KaTeX), and embedded images or audio travel inside the `.apkg` archive.
-4. Review imported `.apkg` cards anywhere — embedded images and audio render with full parity across both the **Desktop App** and **self-hosted WebUI**.
+1. In **Flashcards → Library**, choose **Import .apkg** and select your Anki deck. The package limits are 256 MiB compressed, 512 MiB unpacked and 250,000 cards. Keep the original deck. Review the import summary for duplicates, media conflicts and missing files, then check a few cards and their review dates. The importer may estimate missing FSRS parameters.
+2. To open a copy in Anki, export an `.apkg` deck. Choose CSV for a spreadsheet. Check the export scope before confirming. When importing CSV or TSV, a nonempty `deck` value on a row takes priority. The selected destination deck fills in missing values.
+3. In the **v0.20.27 development preview**, **Export selected .apkg** exports checked cards. With nothing selected, **Export all .apkg** covers the entire library. If the report mentions missing media or skipped cards, check the affected entries before sharing the file. When you import a deck back into DeepStudent, previously suspended new cards stay out of the active review queue.
 
 ### Push Directly to Desktop Anki via AnkiConnect v6
 
-1. Make sure desktop Anki is open with the **AnkiConnect** add-on (v6) installed and check that **AnkiConnect Status** shows **Connected**.
+1. Open Anki on your computer with the AnkiConnect add-on installed. In the **DeepStudent desktop app**, open **Settings → App experience → General → AnkiConnect**, enable it and test the connection. Check for **Connected**. The native mobile app and WebUI omit this setting. On those platforms, export `.apkg` and import it manually in Anki.
 2. Choose how card media (images and audio) should transfer:
    - **Upload media to Anki** *(default)* — uploads media files to Anki's media folder automatically (deduplicated so shared images only upload once, up to 32 MiB per file).
    - **Embed inline** — embeds lightweight images directly into card HTML when needed.
@@ -91,26 +84,26 @@
 
 ---
 
-## 5. Question Sets (Exam Sets) & Draft-First AI Authoring
+## 5. Question Sets and AI-generated questions
 
-**What you want to do**: Build structured practice sets from past exams or AI-authored questions, practice in realistic test modes, and make sure AI never dumps unverified questions into your permanent bank.
+Before generating questions, decide whether you want a preview or a saved set. To inspect questions before adding them, ask for a preview only. In Chat, a request to create or add questions can save them directly once validation succeeds.
 
 ![Question Set workspace with mastery stats and mistake tracking](../images/en/question-bank-desktop-light.webp)
 
 1. **Create or import a Question Set**:
-   - Open **Files** → **New Question Set** (or **Question Set Workbench**) and upload an exam PDF/image set, import JSON/CSV, or ask AI in Chat to draft practice questions from your notes.
+   - Open **Library → New Question Set** or use the Question Set workspace. Upload a paper as a PDF or images, import JSON or CSV, or ask AI to create questions. Provide a topic, a concept or reference material. To generate variations, select existing questions.
    - Supports **13 question types** (single/multiple choice, fill-in-the-blank, short answer, matching, proof, and more) and **Shared Material** passages so a reading comprehension text or common physics scenario is stored once and shown automatically alongside every child question.
-2. **Review and confirm every AI draft first**:
-   - Whether you upload a multi-page exam or ask AI to author questions in Chat, DeepStudent saves a **pending draft** first — never silent writes into your permanent bank.
-   - Inspect shared passages, question selection, and any missing answers (DeepStudent keeps missing answers visibly blank instead of guessing), then explicitly **confirm the import** to commit formal questions.
-   - Use **Groups and Materials** to reorganize shared-material question groups, **Import History and Reparse Review** to audit saved drafts, and **Original Source** to jump back to the exact exam page.
-3. **Practice in 9 modes & track mistakes automatically**:
-   - Switch between **Review First** (mistakes first), **Wrong Answers Only**, **Mock Exam** (custom duration, question count, type/difficulty mix), timed drills, or read-only answer review.
-   - Every missed question automatically enters your cross-set mistake log and feeds into **Unified Daily Sprint** and your Long-Term Memory **Active Weak Points**.
+2. **Check what was saved.**
+   - Open the linked question set and check the number of questions added. If they are already in the bank, review them there. Avoid generating a second copy.
+   - Previews, incomplete imports and questions flagged for review can remain in a **pending draft**. Check the shared passages and any missing answers. Select the questions you want and confirm the import.
+   - Use **Groups & materials** to reorganize questions linked to a shared passage. Choose **Original Source** when available to check the paper.
+3. **Practice and review your mistakes.**
+   - Choose a mode such as **Review First**, **Wrong Answers Only**, **Mock Exam** or timed practice. In a batch session, press `Enter` on the last question to go to an unanswered question or open the submission confirmation if all questions have answers. Check the counts and confirm to submit. Use **View answer** in the question list for read-only review.
+   - Check the mistake log after grading. A missed question may appear in a future sprint when due and when time allows. The **Weak Areas** panel in [AI Memory](./02-chat-and-memory-v2.md#4-choose-what-the-assistant-remembers) looks for patterns across several attempts at a concept. One wrong answer alone does not establish a weak area.
 
-**What you get**: Trustworthy, cleanly structured exam banks where shared passages never detach from their sub-questions and AI drafts always wait for your approval.
+After confirming a draft, open a question that uses a shared passage to check the grouping and answer key.
 
-> Need full details on 20+ page exam splitting, shared-material version checks, or lossless Question Set ZIP/JSON export? Read the dedicated reference: [Question Import and Shared Materials](../question-authoring-v2-en.md).
+> For multi-page papers, shared materials, version checks and ZIP or JSON export, see [Question Import and Shared Materials](../question-authoring-v2-en.md).
 
 ---
 
@@ -118,5 +111,3 @@
 
 - Add custom exam grading rubrics, study workflows, or AI-built study widgets → [05 · Plugins, Study Packs & Safe Mode Rescue](./05-plugins-v2-and-safe-mode.md)
 - Keep your flashcard streak synced across laptop, phone, and WebUI → [06 · Backups, Cloud Sync, Mobile & WebUI / PWA](./06-sync-backup-mobile-webui.md)
-
-<!-- Baseline: DeepStudent v0.20.23 (2026-12-07) -->

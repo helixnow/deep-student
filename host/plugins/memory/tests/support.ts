@@ -614,7 +614,7 @@ export interface IndexDouble extends VfsIndexService {
   readonly deleted: string[];
 }
 
-export function createIndexDouble(): IndexDouble {
+export function createIndexDouble(db?: SqlExecutor): IndexDouble {
   const indexed: string[] = [];
   const deleted: string[] = [];
   return {
@@ -627,7 +627,14 @@ export function createIndexDouble(): IndexDouble {
     search: {} as never,
     multimodal: {} as never,
     indexing: {
-      indexResource: async (resourceId: string) => { indexed.push(resourceId); return [0, 0] as [number, number]; },
+      indexResource: async (resourceId: string) => {
+        indexed.push(resourceId);
+        // The index owner publishes the actual content generation. A caller
+        // overwriting it with a timestamp must fail the post-write contract.
+        db?.run(`UPDATE resources SET index_state = 'indexed', index_hash = hash, index_error = NULL,
+          indexed_at = ?1 WHERE id = ?2 AND index_state != 'disabled'`, [Date.now(), resourceId]);
+        return [0, 0] as [number, number];
+      },
       deleteResourceIndex: async (resourceId: string) => { deleted.push(resourceId); },
     } as never,
   };
@@ -695,7 +702,7 @@ export async function setupMemoryHost(options: {
   const notes = createNotesDouble(db);
   const repos = createReposDouble();
   const retrieval = createRetrievalDouble(db);
-  const index = createIndexDouble();
+  const index = createIndexDouble(db);
   const warnings: string[] = [];
   const infos: string[] = [];
   const memoryDecision = options.memoryDecision === undefined

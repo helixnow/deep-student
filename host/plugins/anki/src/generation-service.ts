@@ -60,6 +60,7 @@ import {
 } from './streaming-anki.ts';
 import { extractOcclusionDraftFields, OCCLUSION_FIELD } from './image-occlusion.ts';
 import { DocumentProcessingService } from './document-processing.ts';
+import { listCardsForTask } from '../repository/anki-cards.ts';
 import type { AnkiEventWindow } from './enhanced-service.ts';
 import { cleanAnkiJsonResponse, parseAnkiCardsWithFallback } from './generation-cards-json.ts';
 import {
@@ -380,7 +381,18 @@ export class AnkiGenerationService {
     const [resolvedProtocol] = resolveOutputProtocol(structuredOptions.output_protocol, capability);
     let protocol: OutputProtocol = resolvedProtocol;
 
-    if ((options.max_cards_total ?? 0) > 0 && options.max_cards_per_mistake <= 0) {
+    // 重试 / 继续沿用原任务，已存有效卡也占分段配额。统计事件仍只报告本轮新增。
+    const segmentLimit = options.max_cards_per_mistake;
+    if (segmentLimit > 0) {
+      try {
+        const saved = listCardsForTask(this.db, taskId).filter(card => !card.is_error_card).length;
+        options.max_cards_per_mistake = Math.max(0, segmentLimit - saved);
+      } catch (error) {
+        await this.handleTaskError(processor, taskId, error, window, task.segment_index, task.document_id);
+        return;
+      }
+    }
+    if ((segmentLimit > 0 || (options.max_cards_total ?? 0) > 0) && options.max_cards_per_mistake <= 0) {
       updateTaskStatus(this.logger, 
         processor,
         taskId,
@@ -442,6 +454,7 @@ export class AnkiGenerationService {
 
       if (
         result.error !== null
+        && !signal.aborted
         && isStructuredProtocol(protocol)
         && !errorIsCancellation(result.error)
         && isStructuredRejection(result.error)
@@ -473,17 +486,19 @@ export class AnkiGenerationService {
         }
       }
     } finally {
-      await this.stream.clearCancelSender(taskId);
+      await this.stream.clearCancelSender(taskId, signal);
     }
 
+    if (signal.aborted) return;
     if (result.error === null) {
       emitGenerationStats(this.logger, taskId, task.document_id, stats, window);
       await runGenerationCritic(this, task, stats, window);
+      if (signal.aborted) return;
       completeTaskSuccessfully(this.logger, processor, taskId, stats, task.document_id, window);
       return;
     }
 
-    if (errorIsCancellation(result.error) || signal.aborted) {
+    if (errorIsCancellation(result.error)) {
       // 暂停/取消由调度层写 Paused，不要在生成层再写失败终态。
       this.logger.info(`${LOG_PREFIX} 🛑 任务被用户取消，保持暂停态由调度层处理: ${taskId}`);
       return;
@@ -528,6 +543,7 @@ export class AnkiGenerationService {
     } catch (error) {
       return { error };
     }
+    if (input.signal.aborted) return { error: new Error(CANCELLED_BY_USER_MSG) };
     const label = `Anki 流式制卡(${input.apiConfig.model})`;
     const queue = new DeltaQueue();
     const buffer = { text: '' };
@@ -543,6 +559,7 @@ export class AnkiGenerationService {
         if (isStructuredProtocol(input.protocol)) stripWrapperPrefix(buffer);
 
         for (;;) {
+          if (input.signal.aborted) return;
           if (limit > 0 && input.stats.card_count >= limit) {
             reachedCardLimit = true;
             return;
@@ -651,7 +668,9 @@ export class AnkiGenerationService {
         input.options,
         input.qaPassEnabled,
         pendingOcclusionFields,
+        input.signal,
       );
+      if (input.signal.aborted) return false;
       if (card === null) {
         input.stats.duplicate_cards += 1;
         this.logger.debug(`${LOG_PREFIX} 卡片被跳过（重复或不需要保存）`);
@@ -668,6 +687,7 @@ export class AnkiGenerationService {
       emitNewCard(this.logger, card, input.task.document_id, input.window);
       return true;
     } catch (error) {
+      if (input.signal.aborted) return false;
       const message = generationErrorMessage(error);
       if (message.includes(UNREADABLE_FRAGMENT_MSG)) {
         input.stats.dropped_fragments += 1;
@@ -721,6 +741,8 @@ export class AnkiGenerationService {
 
     const payloads = this.stream.expandWrapperPayloads(residual);
     for (const payload of payloads) {
+      if (input.signal.aborted) return;
+      if (input.options.max_cards_per_mistake > 0 && input.stats.card_count >= input.options.max_cards_per_mistake) break;
       if (payload.truncated) {
         input.stats.failed_cards += 1;
         this.logger.warn(
@@ -739,11 +761,9 @@ export class AnkiGenerationService {
         continue;
       }
 
-      const withinLimit = input.options.max_cards_per_mistake <= 0
-        || input.stats.card_count < input.options.max_cards_per_mistake;
       const looksLikeCard = payload.json.includes('{');
       let handled = false;
-      if (withinLimit && looksLikeCard) {
+      if (looksLikeCard) {
         const before = input.stats.failed_cards + input.stats.duplicate_cards
           + input.stats.dropped_fragments + input.stats.card_count;
         handled = await this.parseAndSave(
@@ -756,6 +776,7 @@ export class AnkiGenerationService {
           pendingOcclusionFields,
           'residual',
         );
+        if (input.signal.aborted) return;
         const saved = input.stats.failed_cards + input.stats.duplicate_cards
           + input.stats.dropped_fragments + input.stats.card_count;
         handled = handled && saved !== before;

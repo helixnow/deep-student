@@ -2,6 +2,9 @@ import React, { useCallback, useContext, useEffect, useId, useLayoutEffect, useM
 import { createPortal } from 'react-dom';
 import { Z_INDEX } from '@/config/zIndex';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { registerBackHandler } from '@/platform/navigation/backHandlers';
+import { isBackTargetActive, isMouseBack } from '@/platform/navigation/backTarget';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { useOverlayCoordinator } from '../../shared/OverlayCoordinator';
 import './Tooltip.css';
@@ -205,7 +208,8 @@ export const TooltipTrigger: React.FC<TooltipTriggerProps>
       lastPointerTypeRef.current = event.pointerType;
       lastPointerDownAtRef.current = Date.now();
       // 触屏点击纯提示元素时不立即关闭（交由 click 切换显示）
-      if (!(event.pointerType === 'touch' && !childHasOwnClick)) {
+      // 后退侧键稍后在 mousedown 统一分发，不能在 pointerdown 提前移除提示。
+      if (!isMouseBack(event.nativeEvent) && !(event.pointerType === 'touch' && !childHasOwnClick)) {
         activate();
       }
       (onPointerDown ?? childOwnProps?.onPointerDown)?.(event);
@@ -397,6 +401,18 @@ export const TooltipContent: React.FC<TooltipContentProps>
       context?.setOpen(false);
     }, [context]);
 
+    // DsDialog 会让行给打开的提示。系统返回也要在此结束，不能继续退出背景页面。
+    const dismiss = context?.dismiss;
+    const trigger = context?.triggerElRef;
+    useEffect(() => {
+      if (!context?.open || !dismiss || !trigger) return;
+      return registerBackHandler(() => {
+        if (!isBackTargetActive(trigger.current) || !isBackTargetActive(contentRef.current)) return false;
+        dismiss();
+        return true;
+      });
+    }, [context?.open, dismiss, trigger]);
+
     useEventRegistry(
       context?.open
         ? [
@@ -408,12 +424,17 @@ export const TooltipContent: React.FC<TooltipContentProps>
               listener: (closeOnScroll ? closeTooltip : updatePosition) as EventListener,
               options: { capture: true, passive: true },
             },
-            // 键盘可达性：Esc 收起当前提示。
+            // 抽屉在 document 捕获 Escape。可见提示先接手，避免一次关闭两层。
             {
               target: 'window',
               type: 'keydown',
+              options: { capture: true },
               listener: ((event: KeyboardEvent) => {
-                if (event.key === 'Escape') closeTooltip();
+                if (event.key !== 'Escape' || event.defaultPrevented || isComposingKeyEvent(event)) return;
+                if (!isBackTargetActive(trigger?.current ?? null) || !isBackTargetActive(contentRef.current)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                closeTooltip();
               }) as EventListener,
             },
             // 触屏：点按触发器以外的任意位置关闭（tooltip 自身 pointer-events: none）
@@ -421,6 +442,7 @@ export const TooltipContent: React.FC<TooltipContentProps>
               target: 'window',
               type: 'pointerdown',
               listener: ((event: PointerEvent) => {
+                if (isMouseBack(event)) return;
                 const target = event.target as Node | null;
                 if (target && context?.triggerElRef.current?.contains(target)) return;
                 closeTooltip();
@@ -428,7 +450,7 @@ export const TooltipContent: React.FC<TooltipContentProps>
             },
           ]
         : [],
-      [closeOnScroll, closeTooltip, context?.open, updatePosition],
+      [closeOnScroll, closeTooltip, context?.open, trigger, updatePosition],
     );
 
     if (!context || !presence.mounted || !lastRectRef.current) return null;

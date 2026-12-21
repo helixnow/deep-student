@@ -186,3 +186,11 @@ it('profile_circuit_breaker_opens_cools_down_and_allows_one_probe', () => {
   expect(breaker.decision(204).kind).toBe('allow');
   expect(breaker.rejectionReason(204)).toBeNull();
 });
+
+it('keeps sibling editions available for fusion even when only one result is requested', () => {
+  const plan = (k: number, q: string) => planRetrieval(snapshot(1), 'text', profiles(), k, q);
+  const narrow = plan(1, '期末归档不是2025年而是2026年十二月的最终版');
+  expect(narrow.topK).toBe(1);
+  expect(narrow.routes).toEqual(plan(10, '期末归档').routes);
+  expect(plan(1, '期末归档').routes.map(r => r.fetchLimit)).toEqual([3, 3]);
+});

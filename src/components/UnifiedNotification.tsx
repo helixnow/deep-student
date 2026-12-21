@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback, type CSSProperties } from 'react';
+import React, { useId, useLayoutEffect, useRef, useState, useCallback, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, CheckCircle, Copy, Info, Warning, WarningCircle, X } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
@@ -55,40 +55,53 @@ const shouldShowIcon = (
 
 const shouldShowProgress = (progress: GlobalNotificationProgressMode | undefined): boolean => progress === true;
 
-export const UnifiedNotification: React.FC<NotificationProps> = ({ notification, onClose }) => {
+export const UnifiedNotification: React.FC<NotificationProps> = (props) =>
+  props.notification.visible ? <NotificationCard {...props} /> : null;
+
+const NotificationCard: React.FC<NotificationProps> = ({ notification, onClose }) => {
   const { t } = useTranslation('common');
-  const baseDuration = Math.min(6000 + (notification.message?.length ?? 0) * 20, 15000);
-  const passive = notification.type === 'success' && !notification.action && !notification.progress && !notification.title;
-  const DURATION = notification.action ? Math.max(12000, baseDuration)
-    : passive ? Math.min(3000 + notification.message.length * 35, baseDuration) : baseDuration;
+  const { action, message, title, type, count, updatedAt } = notification;
+  const textLength = (message?.length ?? 0) + (title?.length ?? 0);
+  const baseDuration = Math.min(6000 + textLength * 20, 15000);
+  const passive = type === 'success' && !action && !notification.progress && !title;
+  const duration = action ? Math.max(12000, baseDuration)
+    : passive ? Math.min(3000 + textLength * 35, baseDuration) : baseDuration;
   const [isClosing, setIsClosing] = useState(false);
   const [isActionPending, setIsActionPending] = useState(false);
-  const [isHoverExpanded, setIsHoverExpanded] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(false);
   const [isTimerPaused, setIsTimerPaused] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  const textRef = useRef<HTMLDivElement>(null);
+  const textId = useId();
+  const focusOriginRef = useRef<HTMLElement | null>(null);
+  const touchingRef = useRef(false);
+  const [copyState, setCopyState] = useState<'copied' | 'failed' | null>(null);
+  const copyAttempt = useRef<symbol | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startRef = useRef(0);
-  const remainingRef = useRef(DURATION);
+  const remainingRef = useRef(duration);
   const isClosingRef = useRef(false);
-  const actionPendingRef = useRef(false);
-  const isMountedRef = useRef(true);
+  const pendingRef = useRef<{ refreshed: boolean } | null>(null);
   const hoverRef = useRef(false);
   const focusRef = useRef(false);
   const onCloseRef = useRef(onClose);
   const expandRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const collapseRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
+  useLayoutEffect(() => { onCloseRef.current = onClose; }, [onClose]);
 
+  // The countdown and the exit transition never run together. Both belong to this delivery.
   const clear = useCallback(() => {
-    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = null;
   }, []);
 
   const pauseTimer = useCallback(() => {
-    setIsTimerPaused(true);
-    if (!timerRef.current) return;
+    if (isClosingRef.current || timerRef.current === null) return;
     clear();
-    remainingRef.current = Math.max(remainingRef.current - (Date.now() - startRef.current), 1000);
+    setIsTimerPaused(true);
+    remainingRef.current = Math.max(remainingRef.current - (Date.now() - startRef.current), 0);
   }, [clear]);
 
   const handleClose = useCallback(() => {
@@ -96,164 +109,182 @@ export const UnifiedNotification: React.FC<NotificationProps> = ({ notification,
     isClosingRef.current = true;
     setIsClosing(true);
     clear();
-    const noMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    const delay = noMotion ? 0 : 180;
-    if (delay === 0) { onCloseRef.current(); return; }
-    setTimeout(() => onCloseRef.current(), delay);
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      onCloseRef.current();
+    } else {
+      timerRef.current = setTimeout(() => onCloseRef.current(), 180);
+    }
   }, [clear]);
 
-  const handleCopy = useCallback((e: React.MouseEvent) => {
-    e.stopPropagation();
-    const text = [notification.title, notification.message]
-      .filter((p) => typeof p === 'string' && p.trim())
-      .join(': ');
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }).catch(() => {});
-  }, [notification.title, notification.message]);
-
-  const startTimer = useCallback((time: number) => {
-    startRef.current = Date.now();
-    clear();
-    setIsTimerPaused(false);
-    timerRef.current = setTimeout(handleClose, time);
-  }, [clear, handleClose]);
-
   const maybeResume = useCallback(() => {
-    if (isClosingRef.current || hoverRef.current || focusRef.current || actionPendingRef.current) return;
-    startTimer(remainingRef.current);
-  }, [startTimer]);
+    if (isClosingRef.current || timerRef.current !== null) return;
+    const paused = hoverRef.current || focusRef.current || touchingRef.current || !!pendingRef.current;
+    setIsTimerPaused(paused);
+    if (paused) return;
+    startRef.current = Date.now();
+    timerRef.current = setTimeout(handleClose, remainingRef.current);
+  }, [handleClose]);
 
-  const handleActionClick = useCallback((e: React.MouseEvent) => {
+  useLayoutEffect(() => {
+    setCopyState(null);
+    return () => {
+      copyAttempt.current = null;
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, [title, message, type]);
+
+  const handleCopy = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (actionPendingRef.current || isClosingRef.current) return;
-    const actionFn = notification.action?.onClick;
-    if (!actionFn) {
-      handleClose();
-      return;
+    if (isClosingRef.current) return;
+    const attempt = Symbol();
+    copyAttempt.current = attempt;
+    const text = [title, message].filter(p => p?.trim()).join(': ');
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      // The Clipboard API is unavailable on some WebViews and insecure origins.
     }
+    if (copyAttempt.current !== attempt || isClosingRef.current) return;
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    setCopyState(copied ? 'copied' : 'failed');
+    copyTimerRef.current = setTimeout(() => setCopyState(null), 1500);
+  };
 
-    actionPendingRef.current = true;
+  const handleActionClick = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!action || pendingRef.current || isClosingRef.current) return;
+    const attempt = { refreshed: false };
+    pendingRef.current = attempt;
     pauseTimer();
 
-    let result: unknown;
+    let asyncAction = false;
     try {
-      result = actionFn();
+      const result = action.onClick();
+      if (typeof (result as PromiseLike<unknown> | null)?.then === 'function') {
+        asyncAction = true;
+        if (pendingRef.current === attempt) setIsActionPending(true);
+        await result;
+      }
     } catch (error) {
-      actionPendingRef.current = false;
-      console.error('[UnifiedNotification] Action handler threw:', error);
-      handleClose();
-      return;
+      console.error(asyncAction
+        ? '[UnifiedNotification] Async action handler failed:'
+        : '[UnifiedNotification] Action handler threw:', error);
+      if (pendingRef.current === attempt && !attempt.refreshed && !isClosingRef.current) {
+        showGlobalNotification('error', t('vfsErrors.operationFailed'), action.label);
+      }
+    } finally {
+      if (pendingRef.current === attempt) {
+        pendingRef.current = null;
+        setIsActionPending(false);
+        if (attempt.refreshed) maybeResume();
+        else handleClose();
+      }
     }
+  };
 
-    if (
-      result != null
-      && (typeof result === 'object' || typeof result === 'function')
-      && typeof (result as PromiseLike<unknown>).then === 'function'
-    ) {
-      setIsActionPending(true);
-      void Promise.resolve(result)
-        .catch((error) => {
-          console.error('[UnifiedNotification] Async action handler failed:', error);
-        })
-        .finally(() => {
-          actionPendingRef.current = false;
-          if (isMountedRef.current) {
-            setIsActionPending(false);
-            handleClose();
-          }
-        });
-      return;
-    }
-
-    actionPendingRef.current = false;
-    handleClose();
-  }, [handleClose, notification.action, pauseTimer]);
-
-  // Auto-dismiss timer
-  useEffect(() => {
-    if (notification.visible) {
-      setIsClosing(false);
-      isClosingRef.current = false;
-      remainingRef.current = DURATION;
-      startTimer(DURATION);
-    } else {
-      setIsClosing(false);
-      isClosingRef.current = false;
-      setIsTimerPaused(false);
-      clear();
-    }
-    return clear;
-  }, [notification.visible, notification.updatedAt, startTimer, clear, DURATION]);
-
-  // Reset on content change
-  useEffect(() => {
-    setIsHoverExpanded(false);
-    actionPendingRef.current = false;
+  useLayoutEffect(() => {
     setIsActionPending(false);
-    if (expandRef.current) { clearTimeout(expandRef.current); expandRef.current = null; }
-    if (collapseRef.current) { clearTimeout(collapseRef.current); collapseRef.current = null; }
-  }, [notification.message, notification.title, notification.type, notification.updatedAt]);
+    return () => { pendingRef.current = null; };
+  }, [action?.onClick]);
 
-  // Cleanup on unmount
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      if (expandRef.current) clearTimeout(expandRef.current);
-      if (collapseRef.current) clearTimeout(collapseRef.current);
-    };
+  useLayoutEffect(() => {
+    // Identical failures may be emitted again by the retry itself, even within one millisecond.
+    // Keep that same callback locked until it settles, then leave the new retry available.
+    if (pendingRef.current) pendingRef.current.refreshed = true;
+    setIsClosing(false);
+    isClosingRef.current = false;
+    remainingRef.current = duration;
+    maybeResume();
+    return clear;
+  }, [count, updatedAt, type, title, message, action?.label, action?.onClick, duration, maybeResume, clear]);
+
+  useLayoutEffect(() => () => {
+    if (expandRef.current) clearTimeout(expandRef.current);
+    if (collapseRef.current) clearTimeout(collapseRef.current);
   }, []);
 
-  const handleMouseEnter = () => {
-    // Taps also synthesize mouseenter, often without a matching mouseleave.
-    if (window.matchMedia?.('(hover: none)').matches) return;
+  useLayoutEffect(() => {
+    const text = textRef.current;
+    if (!text) return;
+    // A short mobile success remains tap-through. Clamped text needs a way to read and scroll it.
+    const measure = () => {
+      if (!isExpanded && !focusRef.current) setClipped(text.scrollHeight > text.clientHeight + 1);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [message, title, isExpanded]);
+
+  const handleMouseEnter = (e: React.MouseEvent) => {
+    // Hybrid devices can synthesize mouseenter from a tap even when a mouse is attached.
+    const nativeEvent = e.nativeEvent as MouseEvent & { sourceCapabilities?: { firesTouchEvents: boolean } };
+    if (window.matchMedia?.('(hover: none)').matches || nativeEvent.sourceCapabilities?.firesTouchEvents) return;
     hoverRef.current = true;
     pauseTimer();
     if (collapseRef.current) { clearTimeout(collapseRef.current); collapseRef.current = null; }
-    expandRef.current = setTimeout(() => setIsHoverExpanded(true), 200);
+  };
+
+  // Keep the pressed button in place even when the press outlasts the hover delay.
+  const scheduleExpansion = () => {
+    if (!hoverRef.current || expandRef.current !== null) return;
+    expandRef.current = setTimeout(() => {
+      expandRef.current = null;
+      setIsExpanded(true);
+    }, 200);
+  };
+
+  const cancelExpansion = () => {
+    if (expandRef.current !== null) clearTimeout(expandRef.current);
+    expandRef.current = null;
   };
 
   const handleMouseLeave = () => {
+    if (!hoverRef.current) return;
     hoverRef.current = false;
     maybeResume();
-    if (expandRef.current) { clearTimeout(expandRef.current); expandRef.current = null; }
-    collapseRef.current = setTimeout(() => setIsHoverExpanded(false), 300);
+    cancelExpansion();
+    collapseRef.current = setTimeout(() => setIsExpanded(false), 300);
   };
 
-  // ★ 2026-07（移动端审计 L-6）：触屏横滑关闭。只在 touchend 判定
-  // （横向位移 >56px 且明显大于纵向），不做拖拽跟随，避免与
-  // .unified-notification 自身的 transform 过渡打架。
-  const swipeRef = useRef<{ x: number; y: number } | null>(null);
+  const swipeRef = useRef<{ x: number; y: number; id: number } | null>(null);
   const handleTouchStart = (e: React.TouchEvent) => {
-    const t = e.touches[0];
-    swipeRef.current = t ? { x: t.clientX, y: t.clientY } : null;
+    touchingRef.current = true;
+    pauseTimer();
+    const touch = e.touches.length === 1 ? e.touches[0] : null;
+    swipeRef.current = touch ? { x: touch.clientX, y: touch.clientY, id: touch.identifier } : null;
   };
   const handleTouchEnd = (e: React.TouchEvent) => {
     const start = swipeRef.current;
     swipeRef.current = null;
-    if (!start) return;
-    const t = e.changedTouches[0];
-    if (!t) return;
-    const dx = t.clientX - start.x;
-    const dy = t.clientY - start.y;
-    if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-      handleClose();
+    touchingRef.current = e.touches.length > 0;
+    const touch = e.changedTouches[0];
+    if (e.type === 'touchend' && start && touch && touch.identifier === start.id) {
+      const dx = Math.abs(touch.clientX - start.x);
+      const dy = Math.abs(touch.clientY - start.y);
+      if (dx > 56 && dx > dy * 1.5) handleClose();
+    }
+    maybeResume();
+  };
+
+  const handleTapToggleExpand = (e: React.MouseEvent) => {
+    if (!clipped || (e.target as HTMLElement).closest('button')) return;
+    if (!window.matchMedia?.('(pointer: coarse)').matches && (e.nativeEvent as PointerEvent).pointerType !== 'touch') return;
+    if (isExpanded) textRef.current?.blur();
+    else textRef.current?.focus({ preventScroll: true });
+    setIsExpanded(!isExpanded);
+  };
+
+  const dismiss = () => {
+    handleClose();
+    const origin = focusOriginRef.current;
+    if (focusRef.current && origin?.isConnected && !origin.closest('[inert], [aria-hidden="true"]')) {
+      origin.focus({ preventScroll: true });
     }
   };
-
-  // ★ 2026-07-08（移动端审计 D-8）：展开长文本原来只有 hover 一条路，
-  // 触屏设备点按切换展开/收起；桌面（细指针）不改变行为。
-  const handleTapToggleExpand = (e: React.MouseEvent) => {
-    if (typeof window === 'undefined' || !window.matchMedia?.('(pointer: coarse)').matches) return;
-    if ((e.target as HTMLElement | null)?.closest('button')) return;
-    if (expandRef.current) { clearTimeout(expandRef.current); expandRef.current = null; }
-    if (collapseRef.current) { clearTimeout(collapseRef.current); collapseRef.current = null; }
-    setIsHoverExpanded((prev) => !prev);
-  };
-
-  if (!notification.visible) return null;
 
   const isAssertive = notification.type === 'error' || notification.type === 'warning';
   const typeClass = {
@@ -262,7 +293,6 @@ export const UnifiedNotification: React.FC<NotificationProps> = ({ notification,
     info: 'unified-notification-neutral',
     warning: 'unified-notification-warning',
   }[notification.type];
-  const borderClass = '';
   const displayText = [notification.title, notification.message]
     .filter((p) => typeof p === 'string' && p.trim())
     .join(' ');
@@ -276,73 +306,116 @@ export const UnifiedNotification: React.FC<NotificationProps> = ({ notification,
   const showProgress = shouldShowProgress(notification.progress);
   const progressKey = `${notification.updatedAt ?? ''}-${notification.count ?? 1}-${displayText}`;
   const progressStyle = {
-    '--notif-progress-duration': `${DURATION}ms`,
+    '--notif-progress-duration': `${duration}ms`,
     '--notif-progress-play-state': isTimerPaused ? 'paused' : 'running',
   } as CSSProperties;
 
   return (
     <div
-      className={`unified-notification ${typeClass} ${borderClass} ${isClosing ? 'hide' : 'show'} ${isHoverExpanded ? 'expanded' : ''}`}
+      className={`unified-notification ${typeClass} ${isClosing ? 'hide' : 'show'} ${isExpanded ? 'expanded' : ''}`}
       style={progressStyle}
-      data-passive={passive || undefined}
+      data-passive={(passive && !clipped) || undefined}
       onClick={handleTapToggleExpand}
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
+      onTouchCancel={handleTouchEnd}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      onFocusCapture={() => { focusRef.current = true; pauseTimer(); }}
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape' || e.nativeEvent.isComposing) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dismiss();
+      }}
+      onFocusCapture={(e) => {
+        if (!focusRef.current) {
+          focusOriginRef.current = e.relatedTarget instanceof HTMLElement ? e.relatedTarget : null;
+        }
+        focusRef.current = true;
+        pauseTimer();
+      }}
       onBlurCapture={(e) => {
-        if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return;
+        if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
         focusRef.current = false;
+        if (!hoverRef.current) setIsExpanded(false);
         maybeResume();
       }}
       role={isAssertive ? 'alert' : 'status'}
-      aria-live={isAssertive ? 'assertive' : 'polite'}
       aria-atomic="true"
     >
       <div className="unified-notification-content">
-        {showIcon && (
-          <span className={`unified-notification-icon unified-notification-icon-${notification.type}`} aria-hidden="true">
-            <Icon className="unified-notification-status-icon" weight="regular" />
-          </span>
-        )}
-        <div className={`unified-notification-text${isHoverExpanded ? ' expanded' : ''}`}>
-          {displayText}
+        <div
+          className="unified-notification-body"
+          onMouseEnter={scheduleExpansion}
+          onMouseLeave={cancelExpansion}
+        >
+          {showIcon && (
+            <span className={`unified-notification-icon unified-notification-icon-${type}`} aria-hidden="true">
+              <Icon className="unified-notification-status-icon" weight="regular" />
+            </span>
+          )}
+          <div
+            ref={textRef}
+            id={textId}
+            tabIndex={clipped ? 0 : undefined}
+            className={`unified-notification-text${isExpanded ? ' expanded' : ''}`}
+          >
+            {displayText}
+          </div>
+          {(count ?? 1) > 1 && (
+            <span className="unified-notification-count" role="img" aria-label={t('notifications.repeated', { count })}>
+              x{count}
+            </span>
+          )}
         </div>
-        {(notification.count ?? 1) > 1 && (
-          <span className="unified-notification-count" aria-label={t('notifications.repeated', { count: notification.count })}>
-            x{notification.count}
-          </span>
-        )}
-        {notification.action && (
+        <div className="unified-notification-controls">
+          {notification.action && (
+            <DsButton
+              variant="ghost"
+              size="sm"
+              disabled={isActionPending || isClosing}
+              aria-busy={isActionPending || undefined}
+              aria-describedby={textId}
+              className="unified-notification-action"
+              onClick={handleActionClick}
+            >
+              {notification.action.label}
+            </DsButton>
+          )}
+          {notification.type === 'error' && (
+            <DsButton
+              variant="ghost"
+              size="icon"
+              className="unified-notification-copy"
+              aria-label={t('notifications.copy_error')}
+              aria-describedby={textId}
+              disabled={isClosing}
+              onClick={handleCopy}
+              type="button"
+            >
+              <IconSwap
+                active={copyState === 'copied'}
+                a={<Copy aria-hidden="true" className="unified-notification-copy-icon" weight="regular" />}
+                b={<Check aria-hidden="true" className="unified-notification-copy-icon" weight="regular" />}
+              />
+            </DsButton>
+          )}
           <DsButton
             variant="ghost"
-            size="sm"
-            disabled={isActionPending || isClosing}
-            aria-busy={isActionPending || undefined}
-            className="unified-notification-action [@media(pointer:coarse)]:!min-h-11"
-            onClick={handleActionClick}
+            size="icon"
+            className="unified-notification-close"
+            aria-label={t('close_notification')}
+            disabled={isClosing}
+            onClick={dismiss}
           >
-            {notification.action.label}
+            <X className="unified-notification-close-icon" weight="regular" aria-hidden="true" />
           </DsButton>
+        </div>
+        {copyState && (
+          <span className={copyState === 'copied' ? 'sr-only' : 'unified-notification-copy-failed'}>
+            {t(copyState === 'copied' ? 'copied' : 'copy_failed')}
+          </span>
         )}
-        {notification.type === 'error' && (
-          <button
-            className="unified-notification-copy"
-            aria-label={t('notifications.copy_error')}
-            onClick={handleCopy}
-            type="button"
-          >
-            <IconSwap
-              active={copied}
-              a={<Copy className="unified-notification-copy-icon" weight="regular" />}
-              b={<Check className="unified-notification-copy-icon" weight="regular" />}
-            />
-          </button>
-        )}
-        <DsButton variant="ghost" size="icon" iconOnly className="unified-notification-close" aria-label={t('close_notification')} onClick={handleClose}>
-          <X className="unified-notification-close-icon" weight="regular" aria-hidden="true" />
-        </DsButton>
       </div>
       {showProgress && (
         <span key={progressKey} className="unified-notification-progress" aria-hidden="true" />

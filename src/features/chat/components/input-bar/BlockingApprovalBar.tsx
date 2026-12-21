@@ -6,13 +6,17 @@
  */
 
 import { useApprovalCountdown } from '../useApprovalCountdown';
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useApprovalInput } from '@/hooks/useApprovalInput';
+import { approvalViewKey, useApprovalSubmission } from '@/hooks/useApprovalSubmission';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { ShieldCheck, ShieldWarning, Clock, CaretDown, CaretUp, ChatCircleText, Check, X, Warning } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { ApprovalArguments } from '../ApprovalArguments';
+import { ApprovalArguments, ApprovalCommandTargets } from '../ApprovalArguments';
+import './BlockingApprovalBar.css';
 import { Badge } from '@/components/ui/shad/Badge';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { cn } from '@/lib/utils';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -89,6 +93,7 @@ interface BlockingApprovalBarProps {
 // ============================================================================
 
 const HASH_PREVIEW_LENGTH = 8;
+const decisionButton = '!h-auto min-h-8 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !px-2 py-1 leading-tight [overflow-wrap:anywhere] [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]';
 
 const SENSITIVITY_COLORS: Record<string, string> = {
   low: 'bg-success/10 text-success',
@@ -100,14 +105,21 @@ const SENSITIVITY_COLORS: Record<string, string> = {
 // 组件实现
 // ============================================================================
 
-export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.memo(({
+export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.memo(props => {
+  const { toolCallId, toolName, arguments: args, runtimeScope, expiresAt } = props.interaction;
+  const key = approvalViewKey(props.sessionId, toolCallId, toolName, expiresAt, args, runtimeScope);
+  return <ToolApproval key={key} {...props} />;
+});
+
+function ToolApproval({
   interaction,
   sessionId,
-}) => {
+}: BlockingApprovalBarProps) {
   const { t } = useTranslation(['chatV2', 'common']);
   const remainingSeconds = useApprovalCountdown(interaction.toolCallId, interaction.timeoutSeconds, interaction.expiresAt);
-  const [isResponding, setIsResponding] = useState(false);
-  const [hasResponded, setHasResponded] = useState(false);
+  const { phase, submission } = useApprovalSubmission(interaction, sessionId);
+  const isResponding = phase === 'sending';
+  const hasResponded = phase === 'sent';
   const destructiveLabel = destructiveApprovalLabel(interaction.toolName);
   const focusReject = interaction.sensitivity === 'high' || Boolean(destructiveLabel);
   const [isReasonOpen, setIsReasonOpen] = useState(false);
@@ -116,14 +128,13 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
   // （沙箱状态 + rootId + cwd + 命令 + 风险 flags）+「详情」展开审计信息。
   const [isScopeExpanded, setIsScopeExpanded] = useState(false);
   const [liveMessage, setLiveMessage] = useState('');
-  // 同步互斥锁：state 更新是异步的，快速双击会让两次点击都读到 isResponding=false，
-  // 用 ref 在同一事件循环内立即拦截第二次提交（从遗留 ToolApprovalCard 收敛而来）
-  const respondingRef = useRef(false);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const initialButtonRef = useRef<HTMLButtonElement>(null);
   const isResolved = Boolean(interaction.resolvedStatus);
   // 倒计时归零 = 后端权威超时已经（或即将）触发。前端不代发拒绝（否则超时会被
   // 误报为「用户拒绝」），只进入禁用等待态，由 tool_approval_request 的
   // onEnd/onError（reason=timeout / approval_timeout）解析出已决态并出队。
-  const isTimedOutLocally = !isResolved && interaction.timeoutSeconds > 0 && remainingSeconds <= 0;
+  const isTimedOutLocally = !isResolved && !hasResponded && interaction.timeoutSeconds > 0 && remainingSeconds <= 0;
   const shellScope = interaction.runtimeScope?.kind === 'shell' ? interaction.runtimeScope : null;
   const normalizedToolShort = interaction.toolName.replace(/^builtin[-:]/, '');
   const desktopAction = normalizedToolShort === 'desktop_act';
@@ -194,12 +205,14 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
     || isSkillTrustRequest
     || interaction.permissionPreset !== 'relaxed'
     || interaction.sensitivity !== 'medium';
-  // 工具显示名称
+  // Runtime scopes keep the provider namespace even when the payload is redacted.
+  const source = interaction.runtimeScope?.toolSource;
   const displayToolName = useMemo(
     () => getReadableToolName(interaction.toolName, t, {
-      providerName: getExternalToolProviderName(interaction.arguments),
+      providerName: source?.startsWith('mcp:') ? source.slice(4) : getExternalToolProviderName(interaction.arguments),
+      source: source?.startsWith('mcp:') || source === 'mcp' ? 'external' : 'auto',
     }),
-    [interaction.toolName, interaction.arguments, t]
+    [interaction.toolName, interaction.arguments, source, t]
   );
   const localizedDescription = useMemo(
     () => getLocalizedApprovalDescription(
@@ -235,22 +248,17 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
   const shellFlags = useMemo(() => {
     if (!shellScope) return [];
     return [
-      shellScope.networkAllowed ? 'net' : null,
-      shellScope.hasShellOperators ? 'ops' : null,
-      shellScope.usesScriptRunner ? 'runner' : null,
+      shellScope.networkAllowed ? t('approval.shellFlagNet', { defaultValue: 'net' }) : null,
+      shellScope.hasShellOperators ? t('approval.shellFlagOps', { defaultValue: 'ops' }) : null,
+      shellScope.usesScriptRunner ? t('approval.shellFlagRunner', { defaultValue: 'runner' }) : null,
     ].filter((value): value is string => Boolean(value));
-  }, [shellScope]);
+  }, [shellScope, t]);
   const rootBindingLabel = shellScope?.rootBinding
     ? `bind:${shellScope.rootBinding.slice(0, HASH_PREVIEW_LENGTH)}`
     : null;
   const isExternalMcpExecution = shellScope?.executionLocation?.startsWith('external') ?? false;
   // RUST-FIX(RF-W09-external-mcp-approval-warning-localized): Rust 把外部 MCP 执行的风险徽标写死为英文，中文界面看不懂这条警示
   const externalMcpWarning = t('approval.scope.externalMcpUnenforced', 'external MCP / local sandbox not enforced');
-  // 📱 coarse 折叠态只保留一行核心摘要（rootId + 命令 + 风险 flags），
-  // 其余 scope 徽章由「详情」按钮展开；fine 指针（桌面）恒为 true，布局零影响
-  // 技术细节（执行位置/root 路径/env 清单/绑定指纹/编码等审计信息）统一默认
-  // 折叠——桌面端此前恒展开导致审批卡被一长串用户读不懂的 chip 淹没。
-  // 默认视图只保留决策所需：命令、风险标记、沙箱是否强制。
   const showScopeDetails = isScopeExpanded;
 
   // 发送审批响应
@@ -261,10 +269,13 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
       decision: 'approve' | 'allow_session' | 'reject',
       customReason?: string
     ) => {
-      if (respondingRef.current || hasResponded || isResponding || isResolved) return;
+      // Re-check the absolute deadline when returning from a throttled tab.
+      if (isResolved || isTimedOutLocally || (interaction.expiresAt !== undefined && Date.now() >= interaction.expiresAt)) return;
+      const playground = 'respond' in interaction && typeof interaction.respond === 'function';
+      const current = playground ? undefined : sessionManager.get(sessionId)?.getState().pendingBlockingInteraction;
+      if (current !== undefined && current !== interaction) return;
+      if (!submission.start()) return;
 
-      respondingRef.current = true;
-      setIsResponding(true);
       try {
         const approved = decision === 'approve' || decision === 'allow_session';
         // 本次允许：remember=false；本会话允许：rememberSession=true（无 always/global）
@@ -292,15 +303,18 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
             arguments: interaction.arguments,
           });
         }
-        setHasResponded(true);
+        submission.finish(true);
         setIsReasonOpen(false);
       } catch (error: unknown) {
-        // 发送失败允许用户重试
-        respondingRef.current = false;
+        submission.finish(false);
+        // A later stream can reuse both IDs. Only settle the exact request
+        // that the store still owns, even if the old view has been closed.
+        const state = playground ? undefined : sessionManager.get(sessionId)?.getState();
+        if (state?.pendingBlockingInteraction !== undefined && state.pendingBlockingInteraction !== interaction) return;
         const errorMessage = getErrorMessage(error);
         console.error('[BlockingApprovalBar] Failed to send response:', errorMessage);
         if (errorMessage.toLowerCase().includes('approval_expired')) {
-          showGlobalNotification(
+          if (submission.isVisible()) showGlobalNotification(
             'warning',
             t('approval.notification.expiredTitle'),
             t('approval.notification.expiredDetail')
@@ -309,22 +323,17 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
           // 审批终止事件是无 messageId 的虚拟块事件，流结束后会被事件桥
           // 静默丢弃——不能只等事件投递，这里直接本地收摊（resolve 为
           // expired 并推进队列），否则审批栏永久占位、每点一次弹一次通知。
-          const storeApi = sessionManager.get(sessionId);
-          if (storeApi) {
-            resolveApprovalLocally(storeApi.getState(), interaction.toolCallId, 'expired');
-          }
-        } else {
+          if (state) resolveApprovalLocally(state, interaction.toolCallId, 'expired');
+        } else if (submission.isVisible()) {
           showGlobalNotification(
             'error',
             t('approval.notification.responseFailedTitle'),
             t('approval.notification.responseFailedDetail')
           );
         }
-      } finally {
-        setIsResponding(false);
       }
     },
-    [sessionId, interaction.toolCallId, interaction.toolName, interaction.arguments, hasResponded, isResponding, isResolved, t]
+    [sessionId, interaction, submission, isResolved, isTimedOutLocally, t]
   );
 
   // 带理由拒绝（Enter/「发送」按钮）
@@ -336,15 +345,45 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
   const handleRejectImmediately = useCallback(() => {
     handleResponse('reject');
   }, [handleResponse]);
+  const inputHandlers = useApprovalInput(handleRejectImmediately, handleRejectWithReason);
+  const { onCompositionEnd } = inputHandlers;
+
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    const panel = card?.closest('[data-composer-panel-anchor]');
+    const editor = panel?.querySelector<HTMLTextAreaElement>('[data-slot="composer-text-viewport"] textarea');
+    const draft = editor?.value;
+    const active = document.activeElement;
+    // A CLI prompt can already own focus inside this same composer.
+    if (active && active !== document.body && active !== editor) return;
+    const owner = editor && sessionManager.get(sessionId);
+    // Moving focus can commit an in-progress draft before its Enter arrives.
+    const dispose = editor && registerEventEntries([
+      { target: editor, type: 'compositionend', listener: onCompositionEnd, options: { once: true } },
+    ]);
+    initialButtonRef.current?.focus({ preventScroll: true });
+    return () => {
+      dispose?.();
+      // InputBarUI keeps the same native editor (and selection) behind the prompt.
+      // Do not steal focus from another window, an edited draft or the next prompt.
+      if (!editor || (document.activeElement !== document.body && !card?.contains(document.activeElement))) return;
+      queueMicrotask(() => {
+        if (owner?.getState().pendingBlockingInteraction
+          || !editor.isConnected || editor.value !== draft || document.activeElement !== document.body
+          || panel?.querySelector('[data-slot="blocking-interaction"]')) return;
+        editor.focus({ preventScroll: true });
+      });
+    };
+  }, [sessionId, onCompositionEnd]);
 
   // a11y 播报：审批请求出现时
   useEffect(() => {
-    setLiveMessage(
-      t('approval.aria.requested', {
+    setLiveMessage(interaction.timeoutSeconds > 0
+      ? t('approval.aria.requested', {
         tool: displayToolName,
         seconds: remainingSeconds,
       })
-    );
+      : t('approval.awaitingApproval') + ' · ' + displayToolName);
     // 仅在新审批请求到达时播报一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [interaction.toolCallId]);
@@ -393,19 +432,12 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
     return reason;
   }, [interaction.resolvedStatus, interaction.resolvedReason]);
 
-  return (
-    <div
-      className="flex min-w-0 flex-col gap-2 px-3 py-2"
-    >
-      {/* a11y：sr-only 状态播报区（出现 / 剩余 10 秒 / 已到期） */}
-      <span className="sr-only" role="status" aria-live="polite">
-        {liveMessage}
-      </span>
-
+  const details = (
+    <>
       {/* Row 1: 工具名 + 敏感度 + 倒计时 */}
       <div className="flex flex-wrap items-center gap-2">
-        <ShieldCheck size={16} className="shrink-0 text-warning" />
-        <span className="text-sm font-medium truncate">{displayToolName}</span>
+        <ShieldCheck size={16} className="shrink-0 text-warning" aria-hidden="true" />
+        <span className="min-w-0 text-sm font-medium">{displayToolName}</span>
         <Badge className={cn('text-2xs px-1.5 py-0', SENSITIVITY_COLORS[interaction.sensitivity])}>
           {t(`approval.sensitivity.${interaction.sensitivity}`, interaction.sensitivity)}
         </Badge>
@@ -419,7 +451,7 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
             <Clock size={14} aria-hidden="true" />
             <span>{t('approval.timedOutWaiting')}</span>
           </div>
-        ) : (
+        ) : !hasResponded && interaction.timeoutSeconds > 0 && (
           <div className="ml-auto flex items-center gap-1.5 shrink-0">
             <div
               role="timer"
@@ -438,10 +470,10 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
         )}
       </div>
 
-      <p className={cn('min-w-0 text-ui leading-relaxed text-foreground whitespace-pre-wrap [overflow-wrap:anywhere]',
-        desktopAction && 'max-h-36 overflow-auto')}>
+      <p className="min-w-0 text-ui leading-relaxed text-foreground whitespace-pre-wrap">
         {localizedDescription}
       </p>
+      <ApprovalCommandTargets args={interaction.arguments} description={localizedDescription} />
 
       {/* SEC-03：高密出站警示（本轮或本会话已读取本地私密资料） */}
       {confidentialityTaint && (
@@ -479,7 +511,7 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
       {/* Row 2: Runtime scope——默认只显示决策信息（沙箱状态+命令+风险标记），
           路径/env/绑定等审计细节收进「详情」折叠 */}
       {shellScope && (
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground [@media(pointer:coarse)]:text-caption [&>span]:max-w-full [&>span]:whitespace-pre-wrap">
           {isExternalMcpExecution ? (
             <span className="rounded bg-destructive/10 px-1.5 py-0.5 font-mono text-destructive">
               {externalMcpWarning}
@@ -522,7 +554,7 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
               </span>
               {showScopeDetails && shellScope.rootPath && (
                 <span
-                  className="max-w-[18rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono"
+                  className="rounded bg-muted px-1.5 py-0.5 font-mono"
                   title={shellScope.rootPath}
                 >
                   {shellScope.rootPath}
@@ -545,9 +577,15 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
               )}
             </>
           )}
-          <span className="max-w-[14rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono" title={shellScope.commandPrefix}>
+          <span className="rounded bg-muted px-1.5 py-0.5 font-mono" title={shellScope.commandPrefix}>
             {shellCommandLabel}
           </span>
+          {showScopeDetails && shellScope.toolSource && (
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono">{shellScope.toolSource}</span>
+          )}
+          {showScopeDetails && isExternalMcpExecution && (
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono">{shellScope.executionLocation}</span>
+          )}
           {shellFlags.map((flag) => (
             <span key={flag} className="rounded bg-warning/10 px-1.5 py-0.5 text-warning">
               {flag}
@@ -580,7 +618,7 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
           )}
           {showScopeDetails && !isExternalMcpExecution && shellScope.inheritedEnvKeys && (
             <span
-              className="max-w-[18rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono"
+              className="rounded bg-muted px-1.5 py-0.5 font-mono"
               title={shellScope.inheritedEnvKeys.join(', ') || 'none'}
             >
               inherited:{shellScope.inheritedEnvKeys.length}
@@ -589,7 +627,7 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
           )}
           {showScopeDetails && !isExternalMcpExecution && shellScope.explicitEnvKeys && (
             <span
-              className="max-w-[18rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono"
+              className="rounded bg-muted px-1.5 py-0.5 font-mono"
               title={shellScope.explicitEnvKeys.join(', ') || 'none'}
             >
               explicit-env:{shellScope.explicitEnvKeys.length}
@@ -604,7 +642,7 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
           {showScopeDetails && !isExternalMcpExecution && shellScope.readableRoots?.map((path) => (
             <span
               key={path}
-              className="max-w-[18rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono"
+              className="rounded bg-muted px-1.5 py-0.5 font-mono"
               title={path}
             >
               read:{path}
@@ -615,7 +653,7 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
             size="sm"
             onClick={() => setIsScopeExpanded((prev) => !prev)}
             aria-expanded={isScopeExpanded}
-            className="ml-auto flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+            className="ml-auto flex max-w-full items-center gap-0.5 !whitespace-normal text-xs text-muted-foreground hover:text-foreground [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
           >
             {isScopeExpanded ? (
               <>
@@ -633,9 +671,9 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
       )}
 
       {skillApprovalScope && (
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground [@media(pointer:coarse)]:text-caption [&>span]:max-w-full">
           {skillApprovalScope.sourceSummary && (
-            <span className="max-w-[16rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono" title={skillApprovalScope.sourceSummary}>
+            <span className="whitespace-pre-wrap rounded bg-muted px-1.5 py-0.5 font-mono" title={skillApprovalScope.sourceSummary}>
               {skillApprovalScope.sourceSummary}
             </span>
           )}
@@ -671,30 +709,59 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
       {/* P2 人机双写：anki 库卡更新的字段级 diff 预览（非 anki 工具时组件返回 null） */}
       <AnkiCardUpdateDiff toolName={interaction.toolName} arguments={interaction.arguments} />
 
-      <ApprovalArguments key={interaction.toolCallId} args={interaction.arguments}>
-        {/* Row 3: 操作按钮 / 已决态反馈 */}
-        {resolution ? (
-          resolvedUserReason && (
-            <p className="truncate text-xs text-muted-foreground" title={resolvedUserReason}>
-              {t('approval.userReasonLabel')}: {resolvedUserReason}
-            </p>
-          )
-        ) : hasResponded ? (
+      <ApprovalArguments args={interaction.arguments} inline />
+      {resolvedUserReason && (
+        <p className="whitespace-pre-wrap text-xs text-muted-foreground">
+          {t('approval.userReasonLabel')}: {resolvedUserReason}
+        </p>
+      )}
+    </>
+  );
+
+  return (
+    <div
+      ref={cardRef}
+      {...inputHandlers}
+      role="region"
+      aria-label={t('approval.title') + ' · ' + displayToolName}
+      aria-busy={isResponding || undefined}
+      data-slot="tool-approval"
+      className="flex min-h-0 min-w-0 max-h-[min(32rem,70dvh)] flex-col gap-2 px-1 py-2 [@media(max-height:300px)]:max-h-none"
+    >
+      {/* a11y：sr-only 状态播报区（出现 / 剩余 10 秒 / 已到期） */}
+      <span className="sr-only" role="status" aria-live="polite">
+        {resolution?.label ?? (hasResponded ? t('approval.resolution.pending') : liveMessage)}
+      </span>
+
+      <div
+        data-slot="tool-approval-details"
+        className="min-h-0 min-w-0 space-y-2 overflow-y-auto overscroll-contain px-1 [overflow-wrap:anywhere]"
+        role="group"
+        aria-label={t('approval.description')}
+        tabIndex={0}
+      >
+        {details}
+      </div>
+
+      {/* Actions stay outside the scrolling details, even in short split panes. */}
+      {!resolution && (
+        hasResponded ? (
           <div className="flex items-center gap-1.5 text-xs text-muted-foreground" role="status">
             <Clock size={13} aria-hidden="true" />
             <span>{t('approval.resolution.pending')}</span>
           </div>
         ) : (
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <div className="flex min-w-0 shrink-0 items-stretch justify-end gap-1">
             {/* 拒绝：首次点击展开理由输入行，不立即发送 */}
             <DsButton
               variant="outline"
               size="sm"
-              autoFocus={focusReject}
+              ref={focusReject ? initialButtonRef : undefined}
+              aria-expanded={isReasonOpen}
               onClick={() => setIsReasonOpen((prev) => !prev)}
               disabled={disabled}
               data-testid={isSkillTrustRequest ? 'skill-trust-reject-btn' : undefined}
-              className="[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+              className={decisionButton}
             >
               {isSkillTrustRequest ? t('approval.skillTrustReject') : t('approval.reject')}
             </DsButton>
@@ -706,7 +773,7 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
                 size="sm"
                 onClick={() => handleResponse('allow_session')}
                 disabled={disabled}
-                className="text-success hover:text-success/80 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+                className={cn(decisionButton, 'text-success hover:text-success/80')}
               >
                 {shellScope
                   ? t('approval.allowScope')
@@ -720,70 +787,65 @@ export const BlockingApprovalBar: React.FC<BlockingApprovalBarProps> = React.mem
               onClick={() => handleResponse('approve')}
               disabled={disabled}
               variant={destructiveLabel ? 'danger' : 'default'}
-              autoFocus={!focusReject}
+              ref={!focusReject ? initialButtonRef : undefined}
               data-testid={isSkillTrustRequest ? 'skill-trust-approve-btn' : undefined}
               className={cn(
                 !destructiveLabel && 'bg-success text-success-foreground',
-                '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
+                decisionButton,
               )}
             >
               {isSkillTrustRequest ? t('approval.skillTrustApprove') : t(destructiveLabel ?? 'approval.approve')}
             </DsButton>
           </div>
-        )}
-      </ApprovalArguments>
+        )
+      )}
 
       {/* Row 4: 拒绝理由输入（内联展开，非模态） */}
-      {isReasonOpen && !disabled && (
-        // 📱 flex-wrap + 输入框 coarse 最小宽度：360px 窄屏下两个按钮下沉第二行，
-        // 不再挤压输入框；桌面 fine 指针 min-w-0 可收缩，保持单行不变
-        <div className="flex flex-wrap items-center gap-1.5">
-          <ChatCircleText size={14} className="shrink-0 text-muted-foreground" />
-          <input
-            type="text"
-            value={rejectReason}
-            onChange={(e) => setRejectReason(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                handleRejectWithReason();
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                handleRejectImmediately();
-              }
-            }}
-            placeholder={t('approval.rejectReasonPlaceholder')}
-            autoFocus
-            className={cn(
-              'flex-1 min-w-0 px-2 py-1 text-xs rounded-md border border-border/50',
-              'bg-background placeholder:text-muted-foreground/50',
-              'focus:outline-none focus:ring-1 focus:ring-[color:var(--input-shell-focus)]',
-              // 📱 16px 防 iOS 聚焦放大；最小宽度保证窄屏下按钮换行而非挤压输入框
-              '[@media(pointer:coarse)]:text-[16px] [@media(pointer:coarse)]:min-w-[12rem]'
-            )}
-          />
-          <DsButton
-            variant="ghost"
-            size="sm"
-            onClick={handleRejectImmediately}
-            disabled={disabled}
-            className="shrink-0 text-xs text-muted-foreground hover:text-destructive [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
-          >
-            {t('approval.rejectDirectly')}
-          </DsButton>
-          <DsButton
-            variant="outline"
-            size="sm"
-            onClick={handleRejectWithReason}
-            disabled={disabled}
-            className="shrink-0 text-xs text-destructive hover:text-destructive/80 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
-          >
-            {t('approval.rejectSend')}
-          </DsButton>
+      {isReasonOpen && !hasResponded && !isResolved && !isTimedOutLocally && (
+        <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-1.5 [@media(max-height:300px)]:flex-nowrap">
+          <div className="flex min-w-0 flex-[1_1_12rem] items-center gap-1.5">
+            <ChatCircleText size={14} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+            <input
+              type="text"
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              readOnly={isResponding}
+              aria-label={t('approval.rejectReasonPlaceholder')}
+              placeholder={t('approval.rejectReasonPlaceholder')}
+              autoFocus
+              className={cn(
+                'flex-1 min-w-0 px-2 py-1 text-xs rounded-md border border-border/50',
+                'bg-background placeholder:text-muted-foreground/50',
+                'focus:outline-none focus:ring-1 focus:ring-[color:var(--input-shell-focus)]',
+                // 📱 触屏输入字号和高度跟随系统令牌，避免聚焦时页面放大
+                '[@media(pointer:coarse)]:text-lg [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]'
+              )}
+            />
+          </div>
+          <div className="flex min-w-0 items-stretch gap-1">
+            <DsButton
+              variant="ghost"
+              size="sm"
+              onClick={handleRejectImmediately}
+              disabled={disabled}
+              className={cn(decisionButton, 'text-xs text-muted-foreground hover:text-destructive')}
+            >
+              {t('approval.rejectDirectly')}
+            </DsButton>
+            <DsButton
+              variant="outline"
+              size="sm"
+              onClick={handleRejectWithReason}
+              disabled={disabled}
+              className={cn(decisionButton, 'text-xs text-destructive hover:text-destructive/80')}
+            >
+              {t('approval.rejectSend')}
+            </DsButton>
+          </div>
         </div>
       )}
     </div>
   );
-});
+}
 
 BlockingApprovalBar.displayName = 'BlockingApprovalBar';

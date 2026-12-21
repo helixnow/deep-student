@@ -150,7 +150,14 @@ export interface FusedRetrievalHit {
   provenance: RetrievalHitProvenance[];
 }
 export interface FusedRetrievalResult { hits: FusedRetrievalHit[]; failures: RetrievalRouteFailure[] }
+export { resolveRetrievalMountScope } from './repository/retrieval.ts';
+/** Host-only candidate scope. An absent key is denied, null keeps the existing source. */
+export type SearchVisibility = (resourceIds: readonly string[]) =>
+  ReadonlyMap<string, Pick<RetrievalHit, 'sourceId' | 'title' | 'folderId'> | null>;
 export interface UnifiedRetrievalRequest {
+  visibility?: SearchVisibility;
+  /** Personal facts use their own scope, revision and temporal policy. */
+  skipEditionRanking?: boolean;
   queryText: string | null; queryImageBase64: string | null; queryImageMediaType: string | null;
   queryModality: QueryModality; topK: number; folderIds: string[] | null;
   resourceIds: string[] | null; resourceTypes: string[] | null;
@@ -280,7 +287,7 @@ export interface VfsFullSearchApi {
   searchWithEmbedding(query: string, queryEmbedding: readonly number[],
     params: VfsSearchParams, enableReranking: boolean): Promise<VfsSearchResult[]>;
   searchWithResourceInfo(query: string, params: VfsSearchParams,
-    enableReranking: boolean): Promise<VfsSearchResult[]>;
+    enableReranking: boolean, visibility?: SearchVisibility): Promise<VfsSearchResult[]>;
   crossDimensionSearch(query: string, params: VfsSearchParams): Promise<VfsSearchResult[]>;
   searchCrossDimension(query: string, params: VfsSearchParams,
     rerank: boolean, enableReranking: boolean): Promise<VfsSearchResult[]>;
@@ -445,6 +452,8 @@ export interface RetrievalService {
  * (each bounded by its route timeout) and record their circuit outcome.
  */
 export interface CancellableRetrievalService {
+  /** Fresh cancellation scope for the searches inside one tool call. */
+  createQuerySignal?(parent: AbortSignal | null): AbortSignal;
   search(request: UnifiedRetrievalRequest, signal: AbortSignal | null): Promise<UnifiedRetrievalResponse>;
   searchMultimodal(request: UnifiedRetrievalRequest, signal: AbortSignal | null): Promise<UnifiedRetrievalResponse>;
 }
@@ -466,6 +475,8 @@ export {
   defaultChunkingConfig, defaultIndexingConfig, defaultSearchConfig, chunkText, chunkTextWithPages,
   isTextQualityAcceptable, extractIndexableContent, extractIndexablePages, extractMindmapText,
 } from './src/indexing.ts';
+export { normalizeCalendarDates, requestedCalendarDay } from './src/temporal-ranking.ts';
+export { bm25QueryTerms, extractLexicalTerms } from './src/unified-retriever.ts';
 export {
   MAX_SCORED_DOC_CHARS, defaultBm25Options, isCjkChar, tokenize,
   bm25Idf, bm25Idf as idf, bm25Scores, type Bm25Options,
@@ -473,7 +484,7 @@ export {
 export {
   availableCapability, unavailableCapability, runtimeAvailable, embeddingAvailable, capabilityAvailable,
   planGeneration, planRetrieval, planDerivedTextRoutes, normalizeRouteFamilyWeights,
-  fuseRouteResults, fuseRouteResultsPooled, applyMaxPerResource, applyMmrDiversity,
+  fuseRouteResults, fuseRouteResultsPooled, rankScoredEditions, applyMaxPerResource, applyMmrDiversity,
 } from './src/retrieval-planner.ts';
 declare module '@deepseek-ai/cordis' {
   interface Context {

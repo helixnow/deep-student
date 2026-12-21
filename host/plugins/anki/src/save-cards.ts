@@ -8,6 +8,7 @@ import type {
   SaveAnkiCardsResponse,
 } from '../../../../contracts/ipc/generated/L16-anki.ts';
 import type { AnkiCard, DocumentTask } from '../../../../contracts/ipc/generated/_shared.ts';
+import { focusClozeForIndex as focusClozeTextForOrdinal, inspectCloze } from '../../../../contracts/anki-cloze.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import * as repo from '../repository/anki-cards.ts';
@@ -34,35 +35,10 @@ function nonEmpty(value: string | null | undefined): value is string {
   return value !== null && value !== undefined && value.trim() !== '';
 }
 
-const CLOZE_SYNTAX_RE = /\{\{c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/gi;
+export { focusClozeTextForOrdinal };
 
-/**
- * Extracts sorted distinct positive Cloze ordinals (`c1`, `c2`, ...) from raw text.
- */
-export function extractClozeOrdinals(raw: string): number[] {
-  if (!raw || !raw.includes('{{')) return [];
-  const ordinals = new Set<number>();
-  CLOZE_SYNTAX_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = CLOZE_SYNTAX_RE.exec(raw)) !== null) {
-    const idx = Number.parseInt(match[1] ?? '', 10);
-    if (Number.isInteger(idx) && idx > 0) ordinals.add(idx);
-  }
-  return Array.from(ordinals).sort((a, b) => a - b);
-}
-
-/**
- * Produces an ordinal-focused Cloze string where only `{{c<activeOrdinal>::...}}`
- * stays wrapped as a cloze token and all other ordinals unwrap to their plain answer text.
- * This keeps sibling rows distinct for content deduplication while `extra_fields.Text`
- * retains the full multi-cloze note text.
- */
-export function focusClozeTextForOrdinal(raw: string, activeOrdinal: number): string {
-  if (!raw || !raw.includes('{{')) return raw;
-  return raw.replace(CLOZE_SYNTAX_RE, (full, idxStr: string, answer: string) => {
-    const idx = Number.parseInt(idxStr, 10);
-    return idx === activeOrdinal ? full : answer;
-  });
+export function extractClozeOrdinals(text: string): number[] {
+  return inspectCloze(text).storageIndices;
 }
 
 function parseNonNegativeInt(raw: string | undefined): number | null {
@@ -76,12 +52,12 @@ function parseNonNegativeInt(raw: string | undefined): number | null {
 function isClozeSavePayload(
   request: SaveAnkiCardsRequest,
   fields: Record<string, string>,
-  candidateText: string,
+  ordinals: readonly number[],
 ): boolean {
   if (Object.hasOwn(fields, '_occlusion')) return false;
   if ((request.options?.note_type ?? '').trim().toLowerCase() === 'cloze') return true;
   if (Object.hasOwn(fields, 'Text') && !Object.hasOwn(fields, 'Front')) return true;
-  return extractClozeOrdinals(candidateText).length > 0;
+  return ordinals.length > 0;
 }
 
 export const DEFAULT_CHAT_CARDS_DOCUMENT_NAME = 'Default';
@@ -241,10 +217,15 @@ export function saveAnkiCardsInDatabase(
   const cards: AnkiCard[] = [];
   const cardInputMeta: { inputIndex: number; inputId: string | null }[] = [];
   const firstInputByCardId = new Map<string, number>();
+  const splitNotes = new Map<string, AnkiCard[]>();
   for (const [index, payload] of request.cards.entries()) {
     const fields = { ...(payload.fields ?? {}) };
     if (isUnattributedManualSave && !Object.hasOwn(fields, '_source_origin')) {
       fields._source_origin = 'manual';
+    }
+    // A CSV batch carries its deck on the task. Keep it on each card for later moves and exports.
+    if (fields._source_origin === 'csv_import' && !nonEmpty(fields._deck) && nonEmpty(request.options?.deck_name)) {
+      fields._deck = request.options.deck_name.trim();
     }
     const inputId = payload.id ?? null;
     const cardId = durableAnkiCardId(inputId);
@@ -258,19 +239,24 @@ export function saveAnkiCardsInDatabase(
     firstInputByCardId.set(cardId, index);
 
     const candidateClozeText = fields.Text ?? payload.text ?? payload.front ?? fields.Front ?? '';
-    const isCloze = isClozeSavePayload(request, fields, candidateClozeText);
+    const { storageIndices: ordinals, empty } = inspectCloze(candidateClozeText);
+    const isCloze = isClozeSavePayload(request, fields, ordinals);
+    if (empty && !ordinals.length && !Object.hasOwn(fields, '_occlusion')
+      && (isCloze || !nonEmpty(payload.back ?? fields.Back))) {
+      throw new SaveCardsError('Validation', '填空卡正面必须包含有效的挖空标记');
+    }
 
     if (isCloze) {
       const rawClozeText = fields.Text ?? payload.text ?? payload.front ?? fields.Front ?? `Chat card ${index + 1}`;
       const clozeBack = payload.back ?? fields.Extra ?? fields.Back ?? '';
-      const ordinals = extractClozeOrdinals(rawClozeText);
       const explicitOrd = parseNonNegativeInt(fields.AnkiCardOrd);
       const templateId = payload.template_id ?? request.template_id ?? null;
 
-      if (explicitOrd === null && ordinals.length >= 2) {
+      if (fields.AnkiCardScope !== 'note' && explicitOrd === null && ordinals.length >= 2) {
         const noteKey = nonEmpty(fields._note_key)
           ? fields._note_key.trim()
-          : `cloze_${globalThis.crypto.randomUUID()}`;
+          : `cloze_${cardId}`;
+        const start = cards.length;
         for (const [siblingIdx, ordinal] of ordinals.entries()) {
           const siblingId = siblingIdx === 0 ? cardId : globalThis.crypto.randomUUID();
           const siblingFields: Record<string, string> = {
@@ -300,6 +286,9 @@ export function saveAnkiCardsInDatabase(
           });
           cardInputMeta.push({ inputIndex: index, inputId: siblingIdx === 0 ? inputId : null });
         }
+        if (!nonEmpty(fields._note_key) && inputId && !isTemporaryAnkiCardId(inputId)) {
+          splitNotes.set(cardId, cards.slice(start));
+        }
         continue;
       }
 
@@ -310,7 +299,7 @@ export function saveAnkiCardsInDatabase(
       if (!Object.hasOwn(clozeFields, 'Extra') && clozeBack.trim() !== '') {
         clozeFields.Extra = clozeBack;
       }
-      const focused = explicitOrd !== null && ordinals.length >= 2
+      const focused = fields.AnkiCardScope !== 'note' && explicitOrd !== null && ordinals.length >= 2
         ? focusClozeTextForOrdinal(rawClozeText, explicitOrd + 1)
         : rawClozeText;
       cards.push({
@@ -358,68 +347,57 @@ export function saveAnkiCardsInDatabase(
     cardInputMeta.push({ inputIndex: index, inputId });
   }
 
-  let savedIds: string[] = [];
-  const duplicatedIds: string[] = [];
-  const skippedIds: string[] = [];
-  const failed: SaveAnkiCardFailure[] = [];
-  const persistedIds: (string | null)[] = cards.map(() => null);
-
   try {
-    savedIds = repo.saveDocumentTaskWithCardsAtomic(db, task, cards);
-    const inserted = new Set(savedIds);
-    for (const [index, card] of cards.entries()) {
-      if (inserted.has(card.id)) {
-        persistedIds[index] = card.id;
-        continue;
+    return db.transaction((tx) => {
+      const duplicatedIds: string[] = [];
+      const skippedIds: string[] = [];
+      const failed: SaveAnkiCardFailure[] = [];
+      const persistedIds: (string | null)[] = cards.map(() => null);
+      for (const { id, noteKey } of repo.storedClozeNoteKeys(tx, documentId, [...splitNotes.keys()])) {
+        if (typeof noteKey !== 'string' || !noteKey.trim()) continue;
+        for (const sibling of splitNotes.get(id) ?? []) sibling.extra_fields._note_key = noteKey;
       }
-      applyCardUpdateFallback(db, documentId, card, index, persistedIds, duplicatedIds, skippedIds, failed);
-    }
-  } catch (error) {
-    const text = errorText(error);
-    if (!text.includes('no_cards_saved_in_atomic_insert')) {
-      throw new SaveCardsError('Database', `保存卡片事务失败: ${text}`);
-    }
-    for (const [index, card] of cards.entries()) {
-      applyCardUpdateFallback(db, documentId, card, index, persistedIds, duplicatedIds, skippedIds, failed);
-    }
-  }
+      let savedIds: string[];
+      try {
+        savedIds = repo.saveDocumentTaskWithCardsAtomic(tx, task, cards);
+      } catch (error) {
+        if (!errorText(error).startsWith('no_cards_saved_in_atomic_insert:')) throw error;
+        savedIds = [];
+      }
+      const inserted = new Set(savedIds);
+      for (const [index, card] of cards.entries()) {
+        if (inserted.has(card.id)) persistedIds[index] = card.id;
+        else applyCardUpdateFallback(tx, documentId, card, index, persistedIds, duplicatedIds, skippedIds, failed);
+      }
 
-  const cardIdMappings = persistedIds
-    .map((persistedId, cardIdx) => {
-      if (persistedId === null) return null;
-      const meta = cardInputMeta[cardIdx];
-      return {
-        inputIndex: meta?.inputIndex ?? cardIdx,
-        inputId: meta?.inputId ?? null,
-        persistedId,
+      const cardIdMappings = persistedIds.flatMap((persistedId, cardIdx) => {
+        if (persistedId === null) return [];
+        const { inputIndex, inputId } = cardInputMeta[cardIdx]!;
+        return [{ inputIndex, inputId, persistedId }];
+      });
+      const firstMapped = cardIdMappings[0]?.persistedId;
+      const existing = !savedIds.length && firstMapped ? repo.getCardsByIds(tx, [firstMapped])[0] : undefined;
+      const response: SaveAnkiCardsResponse = {
+        savedIds, taskId: existing?.task_id ?? taskId, cardIdMappings, skippedIds, duplicatedIds, failed,
       };
-    })
-    .filter((mapping): mapping is NonNullable<typeof mapping> => mapping !== null);
-
-  const response: SaveAnkiCardsResponse = {
-    savedIds,
-    taskId,
-    cardIdMappings,
-    skippedIds,
-    duplicatedIds,
-    failed,
-  };
-
-  if (!saveAnkiCardsOutcomeIsAcceptable(response)) {
-    if (failed.length > 0) {
-      const detail = failed.map((failure) => `${failure.id}: ${failure.error}`).join('; ');
-      throw new SaveCardsError('Validation', `未能保存任何卡片：${detail}`);
-    }
-    throw new SaveCardsError('Validation', '未能保存任何卡片，请检查输入数据');
+      if (!saveAnkiCardsOutcomeIsAcceptable(response)) {
+        if (failed.length > 0) {
+          const detail = failed.map((failure) => `${failure.id}: ${failure.error}`).join('; ');
+          throw new SaveCardsError('Validation', `未能保存任何卡片：${detail}`);
+        }
+        throw new SaveCardsError('Validation', '未能保存任何卡片，请检查输入数据');
+      }
+      if (firstMapped && nonEmpty(request.business_session_id)) {
+        try {
+          repo.setDocumentSessionSource(tx, documentId, request.business_session_id);
+        } catch (error) {
+          throw new SaveCardsError('Database', `保存文档来源会话失败: ${errorText(error)}`);
+        }
+      }
+      return response;
+    }, { behavior: 'immediate' });
+  } catch (error) {
+    if (error instanceof SaveCardsError) throw error;
+    throw new SaveCardsError('Database', `保存卡片事务失败: ${errorText(error)}`);
   }
-
-  if (nonEmpty(request.business_session_id)) {
-    try {
-      repo.setDocumentSessionSource(db, documentId, request.business_session_id);
-    } catch (error) {
-      throw new SaveCardsError('Database', `保存文档来源会话失败: ${errorText(error)}`);
-    }
-  }
-
-  return response;
 }

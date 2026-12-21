@@ -238,6 +238,12 @@ const StyleSettingsPanelBody: React.FC<{
     () => (primaryEntry ? resolveDefaultFontSize(primaryEntry.depth, activeTheme) : 14),
     [primaryEntry, activeTheme],
   );
+  const currentFontSize = primaryNode?.style?.fontSize ?? defaultFontSize;
+  const [fontSizeDraft, setFontSizeDraft] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFontSizeDraft(null);
+  }, [targetIds, currentFontSize]);
 
   const [hrefDraft, setHrefDraft] = useState('');
   const [hrefInvalid, setHrefInvalid] = useState(false);
@@ -416,7 +422,7 @@ const StyleSettingsPanelBody: React.FC<{
             )}
           </div>
 
-          {/* 字号：无自定义值时按当前节点真实层级显示（Root 18 / L1 15 / L2+ 14） */}
+          {/* 输入过程中保留空值和首位数字，确认后才限制范围并写入一次历史。 */}
           <div className="mm-font-size-control">
             <TextT className="w-4 h-4 text-muted-foreground ml-1" />
             <input
@@ -427,11 +433,23 @@ const StyleSettingsPanelBody: React.FC<{
               inputMode="numeric"
               className="mm-font-size-input"
               aria-label={t('style.fontSize', { defaultValue: '字号' })}
-              value={primaryNode.style?.fontSize ?? defaultFontSize}
-              onChange={(e) => {
+              value={fontSizeDraft ?? currentFontSize}
+              onChange={(e) => setFontSizeDraft(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.blur();
+              }}
+              onBlur={(e) => {
+                if (fontSizeDraft === null) return;
                 const value = e.currentTarget.valueAsNumber;
+                setFontSizeDraft(null);
                 if (!Number.isFinite(value)) return;
-                handleNodeStyleUpdate({ fontSize: Math.min(72, Math.max(8, value)) });
+                const fontSize = Math.min(72, Math.max(8, value));
+                if (fontSize !== currentFontSize || targetIds.length > 1) {
+                  handleNodeStyleUpdate({ fontSize });
+                }
               }}
             />
           </div>

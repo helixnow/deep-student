@@ -8,14 +8,21 @@
 import React, { useMemo, useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
+import { resolveSourceWindowId } from '@/utils/sourceWindowId';
 import { blockRegistry, type BlockComponentProps } from '../../registry';
 import { StreamingBlockRenderer } from '../../components/renderers';
 import { citationEvents } from '../../utils/citationEvents';
 import { CitationSourceContext } from '../../utils/citationSourceContext';
 import type { RetrievalSource, RetrievalSourceType } from './components/types';
-import { useMessage, useMessageBlocks } from '../../hooks/useChatStore';
-import { extractSourcesFromMessageBlocks, resolveCitationSource as resolveSourceByCitation } from '../../components/panels/sourceAdapter';
+import { useBlocksByIds, useMessage } from '../../hooks/useChatStore';
+import {
+  buildCitationLookup,
+  extractSourcesFromMessageBlocks,
+  extractSourcesFromSharedContext,
+} from '../../components/panels/sourceAdapter';
+import { citationSourceForItem, extractCitationLocator } from './components/citationLocator';
 import { useStableSourceBlocks } from '../../components/panels/useStableSourceBlocks';
+import { privateSourceBlocks } from '../../core/store/sharedContext';
 import type { UnifiedSourceBundle, UnifiedSourceItem } from '../../components/panels/sourceTypes';
 import type { CitationImageInfo } from '../../components/renderers/MarkdownRenderer';
 import { sanitizeDanglingMarkdown } from '../../components/renderers/sanitizeDanglingMarkdown';
@@ -133,14 +140,20 @@ const ContentBlockBase: React.FC<ContentBlockBaseProps> = ({
   // MarkdownRenderer 检测到 onCitationClick/resolveCitationImage 后会自动注册
   // 同一插件，双份注册只会白跑一次 AST 遍历。
 
-  // 🆕 引用点击处理：发射事件到来源面板（带 messageId，面板侧按消息过滤）
+  // 同一条消息可能同时显示多个回答和共享检索面板，按实际预览的来源及窗口定向。
+  const contentRef = React.useRef<HTMLDivElement>(null);
+  const resolveSource = React.useContext(CitationSourceContext);
   const handleCitationClick = useCallback((type: string, index: number) => {
+    const source = resolveSource?.(type as RetrievalSourceType, index);
+    if (resolveSource && !source) return;
     citationEvents.emit({
       type: type as RetrievalSourceType,
       index,
       messageId: block.messageId,
+      itemId: source?.id,
+      sourceWindowId: resolveSourceWindowId(contentRef.current),
     });
-  }, [block.messageId]);
+  }, [block.messageId, resolveSource]);
 
   // 无内容时显示占位符
   if (!content && !isStreaming) {
@@ -148,7 +161,7 @@ const ContentBlockBase: React.FC<ContentBlockBaseProps> = ({
   }
 
   return (
-    <div className="chat-message-body chat-message-body--markdown min-w-0 max-w-full">
+    <div ref={contentRef} className="chat-message-body chat-message-body--markdown min-w-0 max-w-full">
       <StreamingBlockRenderer
         content={displayContent}
         isStreaming={isStreaming ?? false}
@@ -208,8 +221,17 @@ function isPdfOrImageCitationResource(item: UnifiedSourceItem): boolean {
 }
 
 const ContentBlockWithStore: React.FC<BlockComponentProps> = ({ block, isStreaming, store }) => {
-  const messageBlocks = useMessageBlocks(store!, block.messageId);
   const message = useMessage(store!, block.messageId);
+  // 并排回答各自拥有检索编号，不能统一取当前激活回答。变体块也不在 message.blockIds 中。
+  const sourceIds = useMemo(() => {
+    if (!message?.variants?.length) return message?.blockIds ?? [];
+    const [owner, ...others] = message.variants.filter(variant => variant.blockIds.includes(block.id));
+    if (!owner || !others.length) return owner?.blockIds ?? [];
+    // A shared historical paragraph has no unique owner. Never borrow a
+    // private numbered citation from whichever answer happened to come first.
+    return owner.blockIds.filter(id => others.every(variant => variant.blockIds.includes(id)));
+  }, [block.id, message?.variants, message?.blockIds]);
+  const messageBlocks = useBlocksByIds(store!, sourceIds);
   const content = block.content || '';
 
   // 🔐 用户消息展示级脱敏（assistant 消息不处理）：
@@ -241,39 +263,31 @@ const ContentBlockWithStore: React.FC<BlockComponentProps> = ({ block, isStreami
   // MemoizedBlock 的已完成块缓存
   const sourceBlocks = useStableSourceBlocks(messageBlocks);
   const inheritedSourceBundle = message?._meta?.inheritedSourceBundle as UnifiedSourceBundle | undefined;
-  const sourceBundle = useMemo(() => {
-    const extracted = extractSourcesFromMessageBlocks(sourceBlocks);
-    if (extracted && extracted.total > 0) {
-      return extracted;
-    }
-    if (inheritedSourceBundle && inheritedSourceBundle.total > 0) {
-      return inheritedSourceBundle;
-    }
-    return extracted;
-  }, [sourceBlocks, inheritedSourceBundle]);
+  const citationLookup = useMemo(() => {
+    const extracted = extractSourcesFromMessageBlocks(privateSourceBlocks(sourceBlocks, message?.sharedContext));
+    const shared = extractSourcesFromSharedContext(message?.sharedContext);
+    if (extracted?.total) return buildCitationLookup(extracted, shared);
+    return buildCitationLookup(shared ?? inheritedSourceBundle);
+  }, [sourceBlocks, inheritedSourceBundle, message?.sharedContext]);
 
-  // 按"类型内 1-based 序号"（[类型-N] 的 N，契约不可变）查找来源项。
-  // 使用 adapter 的 resolveCitationSource（基于 typeIndex，按全局出现顺序计数），
-  // 与来源面板卡片编号完全对齐；多 provider 结果交错时不会与扁平下标错位。
-  const findSourceItem = useCallback((type: RetrievalSourceType, index: number): UnifiedSourceItem | null => {
-    return resolveSourceByCitation(sourceBundle, type, index);
-  }, [sourceBundle]);
+  const findSourceItem = useCallback((type: RetrievalSourceType, index: number) => {
+    return citationLookup.get(`${type}:${index}`);
+  }, [citationLookup]);
 
   const resolveCitationImage = useCallback((type: RetrievalSourceType, index: number) => {
     const item = findSourceItem(type, index);
     if (!item) return null;
 
     // 优先使用后端返回的明确图片字段；item.link 对网页/非图片资源不是图片，仅多模态或显式图片 URL 才用
-    const url = item.imageUrl || item.multimodal?.thumbnailBase64;
+    const thumbnail = item.multimodal?.thumbnailBase64;
+    const url = item.imageUrl || (thumbnail ? `data:image/jpeg;base64,${thumbnail}` : undefined);
 
     // 仅 PDF/图片类文档允许走 getPdfPageImage 异步拉取页面图；
     // 导图（mindmap/mindmaps）、笔记（note/notes）等严禁调用 PDF 页面接口。
     const canLoadPdfPage = Boolean(
       item.resourceId
-      && item.pageIndex !== undefined
-      && item.pageIndex !== null
-      && item.pageIndex >= 0
       && isPdfOrImageCitationResource(item)
+      && extractCitationLocator(citationSourceForItem(item)).kind === 'page'
     );
 
     if (!url && !canLoadPdfPage) return null;
@@ -283,7 +297,7 @@ const ContentBlockWithStore: React.FC<BlockComponentProps> = ({ block, isStreami
       title: item.title,
       // PDF 页面图片异步加载所需字段
       resourceId: canLoadPdfPage ? item.resourceId : undefined,
-      pageIndex: canLoadPdfPage ? item.pageIndex : undefined,
+      pageIndex: canLoadPdfPage ? item.pageIndex ?? item.multimodal?.pageIndex : undefined,
       resourceType: item.resourceType,
     };
   }, [findSourceItem]);
@@ -292,45 +306,7 @@ const ContentBlockWithStore: React.FC<BlockComponentProps> = ({ block, isStreami
   // 经 CitationSourceContext 跨过中间渲染层直达 CitationBadgeWithPopover
   const resolveCitationSource = useCallback((type: RetrievalSourceType, index: number): RetrievalSource | null => {
     const item = findSourceItem(type, index);
-    if (!item) return null;
-    const pageIndex = item.pageIndex ?? item.multimodal?.pageIndex;
-    const sourceId = item.sourceId || item.raw?.source_id || item.multimodal?.sourceId;
-    const metadata: Record<string, unknown> = {};
-    if (typeof pageIndex === 'number' && Number.isFinite(pageIndex) && pageIndex >= 0) {
-      metadata.pageIndex = pageIndex;
-    }
-    if (
-      item.timeRange &&
-      typeof item.timeRange.startMs === 'number' &&
-      Number.isFinite(item.timeRange.startMs) &&
-      item.timeRange.startMs >= 0
-    ) {
-      metadata.timeRange = item.timeRange;
-    }
-    if (item.mediaCitation) {
-      metadata.mediaCitation = item.mediaCitation;
-    }
-    if (sourceId) {
-      metadata.sourceId = sourceId;
-    }
-    if (item.resourceType) {
-      metadata.resourceType = item.resourceType;
-    }
-    if (item.resourceId) {
-      metadata.resourceId = item.resourceId;
-    }
-    if (item.path) {
-      metadata.path = item.path;
-    }
-    return {
-      id: item.id,
-      type,
-      title: item.title,
-      snippet: item.snippet || item.raw?.chunk_text || '',
-      url: item.link || item.raw?.url,
-      score: item.score,
-      ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
-    };
+    return item ? citationSourceForItem(item) : null;
   }, [findSourceItem]);
 
   return (

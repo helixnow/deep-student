@@ -2,7 +2,7 @@
  * 触屏选中节点时的画布底部内联工具条。
  *
  * 替代触屏路径上依赖 CanvasContextMenu Portal 的节点操作：
- * - 主行：加同级 / 加子节点 / 编辑 / 样式 / 删除 / 更多（按钮 ≥44px）
+ * - 主行：加同级 / 加子节点 / 编辑 / 样式 / 多选 / 更多（按钮 ≥44px）
  * - 「样式」「更多」在条上方展开内联面板（非 Portal，非模态）
  * - 注册 Android 返回键：先收起面板，再取消选中关闭工具条
  *
@@ -17,6 +17,7 @@ import {
   Pencil,
   Palette,
   Trash,
+  ListChecks,
   DotsThree,
   Note,
   Link,
@@ -238,12 +239,18 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
   useEffect(() => {
     setConfirmingDelete(false);
     clearConfirmTimer();
-  }, [nodeId, clearConfirmTimer]);
+  }, [nodeId, panel, clearConfirmTimer]);
 
   useEffect(() => () => clearConfirmTimer(), [clearConfirmTimer]);
 
+  // 切换到其他操作即放弃上次删除意图，避免回来后一次点击误删整棵子树。
+  const togglePanel = (next: 'style' | 'more') => {
+    clearConfirmTimer();
+    setConfirmingDelete(false);
+    onPanelChange(panel === next ? null : next);
+  };
+
   const handleDelete = useCallback(() => {
-    onPanelChange(null);
     if (hasChildren && !confirmingDelete) {
       setConfirmingDelete(true);
       clearConfirmTimer();
@@ -255,6 +262,7 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
     }
     clearConfirmTimer();
     setConfirmingDelete(false);
+    onPanelChange(null);
     deleteNode(nodeId);
   }, [deleteNode, nodeId, onPanelChange, hasChildren, confirmingDelete, clearConfirmTimer]);
 
@@ -288,23 +296,6 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
             onClick={closePanelThen(() => setEditingNoteNodeId(nodeId))}
           />
           <PanelRow
-            icon={<Link size={18} />}
-            label={t('contextMenu.linkResource')}
-            onClick={closePanelThen(() => onOpenResourcePicker?.(nodeId))}
-          />
-          <PanelRow
-            icon={<LineSegment size={18} />}
-            label={t('association.add', { defaultValue: '添加关联线' })}
-            onClick={closePanelThen(() => onStartAssociation?.(nodeId))}
-          />
-          {!isRoot && (
-            <PanelRow
-              icon={<MagnifyingGlassPlus size={18} />}
-              label={t('outline.enterFocusMode')}
-              onClick={closePanelThen(() => onFocusBranch?.(nodeId))}
-            />
-          )}
-          <PanelRow
             icon={node.style?.icon
               ? <span className="text-sm leading-none">{node.style.icon}</span>
               : <Smiley size={18} />}
@@ -326,6 +317,32 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
             active={node.completed}
             onClick={closePanelThen(() => updateNode(nodeId, { completed: !node.completed }))}
           />
+          <div role="separator" />
+          {!isRoot && (
+            <PanelRow
+              icon={<MagnifyingGlassPlus size={18} />}
+              label={t('outline.enterFocusMode')}
+              onClick={closePanelThen(() => onFocusBranch?.(nodeId))}
+            />
+          )}
+          {hasChildren && (
+            <PanelRow
+              icon={isCollapsed ? <CaretRight size={18} /> : <CaretDown size={18} />}
+              label={isCollapsed ? t('actions.expand') : t('actions.collapse')}
+              onClick={closePanelThen(() => toggleCollapse(nodeId))}
+            />
+          )}
+          <PanelRow
+            icon={<Link size={18} />}
+            label={t('contextMenu.linkResource')}
+            onClick={closePanelThen(() => onOpenResourcePicker?.(nodeId))}
+          />
+          <PanelRow
+            icon={<LineSegment size={18} />}
+            label={t('association.add', { defaultValue: '添加关联线' })}
+            onClick={closePanelThen(() => onStartAssociation?.(nodeId))}
+          />
+          <div role="separator" />
           {!reciteMode && (
             <PanelRow
               icon={<Cards size={18} />}
@@ -349,13 +366,7 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
             disabled={!mindmapId || exportingHandout}
             onClick={closePanelThen(handleExportHandout)}
           />
-          {hasChildren && (
-            <PanelRow
-              icon={isCollapsed ? <CaretRight size={18} /> : <CaretDown size={18} />}
-              label={isCollapsed ? t('actions.expand') : t('actions.collapse')}
-              onClick={closePanelThen(() => toggleCollapse(nodeId))}
-            />
-          )}
+          <div role="separator" />
           <PanelRow
             icon={<Copy size={18} />}
             label={t('contextMenu.copy')}
@@ -374,6 +385,16 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
               void pasteNodesWithSystemClipboard(storeApi, nodeId, t);
             })}
           />
+          {!isRoot && (
+            <PanelRow
+              destructive
+              icon={<Trash size={18} weight={confirmingDelete ? 'fill' : 'regular'} />}
+              label={confirmingDelete
+                ? t('canvasV2.tapAgainToDelete', { defaultValue: '再点确认' })
+                : t('actions.delete')}
+              onClick={handleDelete}
+            />
+          )}
         </CustomScrollArea>
       )}
 
@@ -481,7 +502,7 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
         <DsButton
           variant="ghost"
           className={cn('mm-mobile-toolbar-btn', panel === 'style' && 'is-active')}
-          onClick={() => onPanelChange(panel === 'style' ? null : 'style')}
+          onClick={() => togglePanel('style')}
           aria-expanded={panel === 'style'}
         >
           <Palette size={18} />
@@ -489,25 +510,18 @@ export const MobileNodeToolbar: React.FC<MobileNodeToolbarProps> = ({
         </DsButton>
         <DsButton
           variant="ghost"
-          className={cn(
-            'mm-mobile-toolbar-btn destructive',
-            confirmingDelete && 'is-confirming',
-          )}
-          disabled={isRoot}
-          onClick={handleDelete}
-          aria-live="polite"
+          className="mm-mobile-toolbar-btn"
+          data-testid="mm-mobile-selection-enter"
+          aria-label={t('outline.selectMultiple')}
+          onClick={() => storeApi.getState().setTouchMultiSelectMode(true)}
         >
-          <Trash size={18} weight={confirmingDelete ? 'fill' : 'regular'} />
-          <span>
-            {confirmingDelete
-              ? t('canvasV2.tapAgainToDelete', { defaultValue: '再点确认' })
-              : t('actions.delete')}
-          </span>
+          <ListChecks size={18} />
+          <span>{t('touchEdit.select')}</span>
         </DsButton>
         <DsButton
           variant="ghost"
           className={cn('mm-mobile-toolbar-btn', panel === 'more' && 'is-active')}
-          onClick={() => onPanelChange(panel === 'more' ? null : 'more')}
+          onClick={() => togglePanel('more')}
           aria-label={t('node.moreActions')}
           aria-expanded={panel === 'more'}
         >

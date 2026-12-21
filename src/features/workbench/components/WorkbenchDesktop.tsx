@@ -108,6 +108,7 @@ import { resetPersistedWorkbenchSnapshots, resetUiLayoutCache } from '@/utils/ui
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { useSetMobileHeaderActiveView } from '@/components/layout/MobileHeaderContext';
 import { asResourceType } from '@/shared/resource-types/lookup';
+import { VfsErrorCode } from '@/shared/result';
 
 const WORKBENCH_MOBILE_HEADER_VIEW_BY_TYPE_ID: Readonly<Record<string, string>> = {
   chat: 'chat-v2',
@@ -257,7 +258,8 @@ async function pruneSnapshotWindows(windows: WorkbenchWindow[]): Promise<Workben
       try {
         const { dstu } = await import('@/dstu');
         const result = await dstu.get(`/${win.instanceKey}`);
-        if (result.ok) return win;
+        // dstu.get 也将超时、断网等失败包装为 Result，不能将这些窗口从下一次快照抹掉。
+        if (result.ok || result.error.code !== VfsErrorCode.NOT_FOUND) return win;
         console.info(
           '[workbench] snapshot window dropped (resource missing):',
           win.typeId,
@@ -577,7 +579,11 @@ export const WorkbenchDesktop: React.FC = () => {
     registerDockPinnedProvider(getDockPinned);
     const unsubscribePinned = subscribeDockPinned(() => { if (bootReady) saveSnapshot(); });
     const unsubscribeStore = useWindowStore.subscribe((state, prev) => {
-      if (bootReady && (state.windows !== prev.windows || state.tilingRatios !== prev.tilingRatios)) {
+      if (!bootReady) return;
+      // 退场时先登记待保存，确保动画尚未结束就退出也会触发 quit flush。
+      const exiting = state.transientPhases !== prev.transientPhases &&
+        Object.values(state.transientPhases ?? {}).some((phase) => phase === 'closing' || phase === 'minimizing');
+      if (state.windows !== prev.windows || state.tilingRatios !== prev.tilingRatios || exiting) {
         saveSnapshot();
       }
     });
@@ -711,6 +717,7 @@ export const WorkbenchDesktop: React.FC = () => {
       const prunedWindows = await pruneSnapshotWindows(snapshot.windows);
       if (!rootRef.current || generation !== getSpaceSwitchGeneration()) return;
       const windows = sanitizeHydratedWindowsForReload(prunedWindows);
+      setPendingRestoreDesktopSize(snapshot.desktopSize ?? null);
       useWindowStore.getState().hydrate(windows, snapshot.tilingRatios, {
         preserveExisting: true,
       });
@@ -846,6 +853,7 @@ export const WorkbenchDesktop: React.FC = () => {
         }}
         tabIndex={0}
         aria-label={t('a11y.desktop')}
+        {...gestures.desktopPress}
         onContextMenu={gestures.onDesktopContextMenu}
         onKeyDown={gestures.onDesktopKeyDown}
         onDoubleClick={gestures.onDesktopDoubleClick}

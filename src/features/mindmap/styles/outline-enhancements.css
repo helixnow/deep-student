@@ -149,22 +149,26 @@ button.collapse-toggle:focus-visible {
   color: var(--mm-text-muted);
   font-size: 13px;
   cursor: text;
-  opacity: 0.45;
-  transition:
-    opacity var(--mm-hover-transition, 120ms ease),
-    background-color var(--mm-hover-transition, 120ms ease);
+  transition: background-color var(--mm-hover-transition, 120ms ease);
 }
 
-/* 批量操作栏浮在列表底部时预留底部可滚入空间（靠双类特异性覆盖基础 padding，零 !important） */
+/* 让键盘导航和 scrollIntoView 也避开悬浮批量栏。 */
 .mindmap-container .outline-has-multiselect {
-  padding-bottom: calc(
-    88px + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px))
-  );
+  --outline-batch-space: 88px;
+
+  padding-bottom: calc(var(--outline-batch-space) + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
+  scroll-padding-bottom: calc(var(--outline-batch-space) + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
+}
+
+@container mm-root (width < 600px) {
+  .mindmap-container .outline-has-multiselect {
+    --outline-batch-space: 128px;
+  }
 }
 
 .outline-ghost-row:hover,
 .outline-ghost-row:focus-visible {
-  opacity: 1;
+  color: var(--mm-text);
   background: var(--mm-bg-hover);
 }
 
@@ -193,101 +197,117 @@ button.collapse-toggle:focus-visible {
   -webkit-line-clamp: 1;
 }
 
-@media (pointer: coarse) {
-  .outline-node-row {
-    min-height: 44px;
-  }
+.mm-outline-touch .outline-node-row {
+  min-height: 44px;
+}
 
-  .outline-node-row.focused .node-actions,
-  .outline-node-row.selected .node-actions {
-    opacity: 1;
-    pointer-events: auto;
-  }
+.mm-outline-touch .outline-cv > .outline-node-row {
+  contain-intrinsic-height: auto 44px;
+}
 
-  .outline-node-row .action-btn {
-    width: 28px;
-    height: 28px;
-    position: relative;
-  }
+/* Match the mobile textarea so entering edit mode keeps the same line breaks. */
+.outline-touch-row .node-input {
+  font-size: 16px;
+}
 
-  /* Keep a single, stable menu slot beside the title, including while it wraps or edits. */
-  .outline-node-row.outline-touch-row .node-actions {
-    position: static;
-    flex: 0 0 var(--touch-target-size, 44px);
-    padding: 0;
-    background: transparent;
-  }
+/* Chromium may snap taps near the text span's edge to a neighbouring row.
+   Let the title's existing click handler own the hit area. */
+.outline-touch-row [data-outline-flyweight] > .outline-text-highlight {
+  pointer-events: none;
+}
 
-  .outline-touch-row .node-actions .action-btn {
-    width: var(--touch-target-size, 44px);
-    height: var(--touch-target-size, 44px);
-  }
+:where(.mm-outline-touch) .outline-node-row .action-btn {
+  width: 28px;
+  height: 28px;
+  position: relative;
+}
 
-  .outline-touch-row .node-actions .action-btn::after {
-    content: none;
-  }
+/* Keep a single, stable menu slot beside the title, including while it wraps or edits. */
+.outline-touch-row .node-actions,
+.outline-touch-row .outline-select-toggle {
+  flex: 0 0 var(--touch-target-size, 44px);
+  opacity: 1;
+  pointer-events: auto;
+}
 
-  .outline-touch-row > .flex-1 {
-    min-height: var(--touch-target-size, 44px);
-  }
+.outline-touch-row .outline-select-toggle {
+  display: grid;
+  place-items: center;
+  height: var(--touch-target-size, 44px);
+  color: var(--mm-text-muted);
+}
 
-  /* 触屏行以折叠箭头或叶节点圆点兼作拖动入口，避免扩展热区互相遮挡。 */
-  .outline-touch-row .node-left-controls {
-    padding-top: 0;
-  }
+.outline-touch-row .outline-select-toggle[aria-checked='true'] {
+  color: var(--mm-primary);
+}
 
-  .outline-touch-row .outline-fold-slot,
-  .outline-touch-row .node-bullet-container {
-    margin-left: 0;
-    width: var(--touch-target-size, 44px);
-    height: var(--touch-target-size, 44px);
-  }
+.outline-touch-row .node-actions .action-btn {
+  width: var(--touch-target-size, 44px);
+  height: var(--touch-target-size, 44px);
+}
 
-  .outline-touch-row .collapse-toggle {
-    width: 100%;
-    height: 100%;
-    gap: 2px;
-    opacity: 0.85;
-    background: transparent;
-  }
+.outline-touch-row .node-actions .action-btn::after {
+  content: none;
+}
 
-  .outline-touch-row .collapse-toggle svg {
-    width: 16px;
-    height: 16px;
-    flex-shrink: 0;
-  }
+.outline-touch-row > .flex-1 {
+  min-height: var(--touch-target-size, 44px);
+}
 
-  .outline-touch-row .node-bullet-container::after,
-  .outline-touch-row .collapse-toggle::after {
-    content: none;
-  }
+/* 触屏行以折叠箭头或叶节点圆点兼作拖动入口，避免扩展热区互相遮挡。 */
+.outline-touch-row .node-left-controls {
+  padding-top: 0;
+}
 
-  .outline-node-row .action-btn::after {
-    content: '';
-    position: absolute;
-    inset: -8px;
-  }
+.outline-touch-row .outline-fold-slot,
+.outline-touch-row .node-bullet-container {
+  margin-left: 0;
+  width: var(--touch-target-size, 44px);
+  height: var(--touch-target-size, 44px);
+}
 
+.outline-touch-row .collapse-toggle {
+  width: 100%;
+  height: 100%;
+  gap: 2px;
+  opacity: 0.85;
+  background: transparent;
+}
 
-  .outline-task-checkbox {
-    position: relative;
-    z-index: 1;
-  }
+.outline-touch-row .collapse-toggle svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
 
-  .outline-task-checkbox::before {
-    content: '';
-    position: absolute;
-    width: 44px;
-    height: 44px;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-  }
+.outline-touch-row .node-bullet-container::after,
+.outline-touch-row .collapse-toggle::after {
+  content: none;
+}
 
-  .outline-ghost-row {
-    min-height: 44px;
-    opacity: 0.7;
-  }
+:where(.mm-outline-touch) .outline-node-row .action-btn::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+
+:where(.mm-outline-touch) .outline-task-checkbox {
+  position: relative;
+  z-index: 1;
+}
+
+:where(.mm-outline-touch) .outline-task-checkbox::before {
+  content: '';
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+
+:where(.mm-outline-touch) .outline-ghost-row {
+  min-height: 44px;
 }
 
 @media (prefers-reduced-motion: reduce) {

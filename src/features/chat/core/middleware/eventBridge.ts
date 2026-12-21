@@ -39,6 +39,8 @@ export type EventPhase = 'start' | 'chunk' | 'end' | 'error';
 export interface BackendEvent {
   /** 会话 ID */
   sessionId?: string;
+  streamGeneration?: number;
+  streamRequestId?: string;
   /** 事件类型（如 'thinking', 'content', 'web_search', 'variant_start', 'variant_end' 等） */
   type: string;
 
@@ -88,6 +90,24 @@ export interface BackendEvent {
 
   /** Token 使用统计（variant_end 时使用） */
   usage?: TokenUsage;
+}
+
+// A single-stream continuation only appends new blocks. A replayed start
+// for an old failed block would otherwise reset it before the store can check
+// ownership. Reject it before it consumes the new stream's sequence number.
+function conflictsWithContinuation(store: ChatStore, event: BackendEvent): boolean {
+  const attempt = store.continuation;
+  if (!attempt) return false;
+  if (attempt.phase === 'requested' || attempt.phase === 'preparing') return true;
+  if ((event.sessionId && event.sessionId !== store.sessionId)
+    || (event.messageId && event.messageId !== attempt.messageId)
+    || (event.variantId && event.variantId !== attempt.variantId)
+    || event.type === 'variant_start' || event.type === 'variant_end') return true;
+  const message = store.messageMap.get(attempt.messageId);
+  if (!message || (attempt.variantId && !message.variants?.some(v => v.id === attempt.variantId))) return true;
+  if (!event.blockId) return false;
+  const existing = store.blocks.get(event.blockId);
+  return attempt.original.blockIds.has(event.blockId) || (!!existing && existing.messageId !== attempt.messageId);
 }
 
 function mergeEndResultWithMeta(event: BackendEvent): unknown {
@@ -272,7 +292,7 @@ function getOrCreateContext(sessionId: string, messageId: string): EventContext 
   return context;
 }
 
-function isEventProcessed(sessionId: string, sequenceId: number): boolean {
+export function isEventProcessed(sessionId: string, sequenceId: number): boolean {
   const tracker = processedEventIds.get(sessionId);
   if (!tracker) return false;
   return sequenceId <= tracker.floor || tracker.ids.has(sequenceId);
@@ -547,6 +567,7 @@ export function handleBackendEventWithSequence(
   store: ChatStore,
   event: BackendEvent
 ): void {
+  if (conflictsWithContinuation(store, event)) return;
   const { sequenceId, type, variantId, phase } = event;
 
   // 🚀 性能：本事件的调试日志采样决策（content/thinking chunk 按 1/10 采样）
@@ -1461,6 +1482,7 @@ function dispatchBlockEvent(store: ChatStore, event: BackendEvent): void {
  * @param event 后端事件
  */
 export function handleBackendEvent(store: ChatStore, event: BackendEvent): void {
+  if (conflictsWithContinuation(store, event)) return;
   dispatchBlockEvent(store, event);
 }
 

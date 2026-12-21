@@ -6,7 +6,7 @@ import { LATEX_OUTPUT_BRIEF, type LlmAdapterService, type LlmCodexAuthService } 
 import type { ApiConfig, LLMManager, LlmUnifiedModel2, Model2HistoryMessage, StandardModel2Output } from '../api.ts';
 import { requestAdapterForConfig } from './adapters/registry.ts';
 import { applyReasoningConfig } from './question_authoring.ts';
-import { toolMessageContent } from './model2_messages.ts';
+import { toolMessageContent, userMessageContent } from './model2_messages.ts';
 import { applyGenerationParams } from './generation.ts';
 import { resolveQuirks } from './provider_quirks.ts';
 import { ensureOfficialDeepseekV4ReasoningPassback } from './passback.ts';
@@ -14,7 +14,6 @@ import {
   chatMessagesRequireMultimodal, checkRequestInputBudget, effectiveRequestInputLimit, ensureModelAcceptsMessageModalities,
 } from './input_guard.ts';
 import { mergeConsecutiveUserMessagesRespectingTransients, transientUserContentsForMerge } from './injection.ts';
-import { detectImageFormatFromBase64 } from './image_format.ts';
 import { prepareProviderRequest, type PreparedProviderRequest } from './prepared_request.ts';
 import { normalizeNonstreamResponseToOpenaiForConfig } from './mod_compat.ts';
 import { runWithFailover, tagEstablishFailure } from './routing.ts';
@@ -55,18 +54,7 @@ export function unifiedModel2SystemContent(context: Record<string, JsonValue>, t
 }
 
 function historyMessage(config: ApiConfig, message: Model2HistoryMessage): JsonObject {
-  if (message.role === 'user') {
-    if (config.isMultimodal && message.multimodal_content?.length) {
-      return { role: 'user', content: message.multimodal_content.map((part): JsonValue => part.type === 'text'
-        ? { type: 'text', text: part.text }
-        : { type: 'image_url', image_url: { url: `data:${part.mediaType};base64,${part.base64}` } }) };
-    }
-    if (config.isMultimodal && message.image_base64?.length) {
-      return { role: 'user', content: [{ type: 'text', text: message.content }, ...message.image_base64.map((image): JsonValue =>
-        ({ type: 'image_url', image_url: { url: `data:image/${detectImageFormatFromBase64(image)};base64,${image}` } }))] };
-    }
-    return { role: 'user', content: message.content };
-  }
+  if (message.role === 'user') return { role: 'user', content: userMessageContent(config, message) };
   if (message.role === 'assistant') {
     const call = message.tool_call;
     if (call == null) return { role: 'assistant', content: message.content };

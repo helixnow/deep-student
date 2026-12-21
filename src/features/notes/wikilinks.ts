@@ -9,20 +9,18 @@
  * ID so every caller gets the same graph.
  */
 
-export interface WikiLink {
-  /** The complete source text, including the surrounding brackets. */
-  raw: string;
-  /** The trimmed note ID or note title used as the link target. */
-  target: string;
-  /** Optional in-note heading from a `Note#Heading` destination. */
-  heading?: string;
-  /** The optional, trimmed display label after the first `|`. */
-  label: string | undefined;
-  /** Zero-based, inclusive character offset in the source markdown. */
-  start: number;
-  /** Zero-based, exclusive character offset in the source markdown. */
-  end: number;
-}
+import type { StoredOutgoingLink } from '@/shared/notes/wikilinkLocations';
+import { parseNoteLinks, type WikiLink } from '@/shared/notes/wikilinkParser';
+import { createWikiPathResolver, isAutocompleteNoteId, stripMarkdownExt } from '@/shared/notes/wikilinkPaths';
+
+export {
+  markdownCodeRanges,
+  parseNoteLinks,
+  parseNoteMentions,
+  parseWikiLinks,
+  type MarkdownTextRange,
+  type WikiLink,
+} from '@/shared/notes/wikilinkParser';
 
 export interface WikiLinkNoteReference {
   id: string;
@@ -82,289 +80,15 @@ export interface WikiLinkIndex {
   resolve(target: string): WikiLinkTargetResolution;
 }
 
-export interface MarkdownTextRange {
-  start: number;
-  end: number;
-}
-
-type TextRange = MarkdownTextRange;
-
-interface OpenFence {
-  marker: '`' | '~';
-  length: number;
-  start: number;
-}
-
-const WIKI_LINK_PATTERN = /\[\[([^[\]\r\n]+?)\]\]/g;
-/**
- * `[label](note://id?query#heading)`：id 不吃 `?` / `#`，heading 捕获进第 3 组，
- * 供 `WikiLink.heading` 使用（B10：此前 hash 被并入 id，导致解析失败且丢失 heading）。
- */
-const NOTE_MENTION_PATTERN = /\[([^\]\r\n]+)\]\(note:\/\/([^\s)?#]+)(?:\?[^\s)#]*)?(?:#([^\s)]*))?\)/g;
-
 const compareIds = (left: string, right: string): number => {
   if (left < right) return -1;
   if (left > right) return 1;
   return 0;
 };
 
-function openingFence(line: string): Pick<OpenFence, 'marker' | 'length'> | null {
-  const match = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-  if (!match) return null;
-  return {
-    marker: match[1][0] as '`' | '~',
-    length: match[1].length,
-  };
-}
-
-function closesFence(line: string, fence: OpenFence): boolean {
-  const markerPattern = fence.marker === '`' ? '`+' : '~+';
-  const match = new RegExp(`^ {0,3}(${markerPattern})[ \\t]*$`).exec(line);
-  return Boolean(match && match[1].length >= fence.length);
-}
-
-function fencedCodeRanges(markdown: string): TextRange[] {
-  const ranges: TextRange[] = [];
-  let openFence: OpenFence | null = null;
-  let offset = 0;
-
-  while (offset < markdown.length) {
-    const newline = markdown.indexOf('\n', offset);
-    const lineEnd = newline === -1 ? markdown.length : newline;
-    const nextOffset = newline === -1 ? markdown.length : newline + 1;
-    const line = markdown.slice(offset, lineEnd).replace(/\r$/, '');
-
-    if (openFence) {
-      if (closesFence(line, openFence)) {
-        ranges.push({ start: openFence.start, end: nextOffset });
-        openFence = null;
-      }
-    } else {
-      const opener = openingFence(line);
-      if (opener) {
-        openFence = { ...opener, start: offset };
-      }
-    }
-
-    offset = nextOffset;
-  }
-
-  if (openFence) {
-    ranges.push({ start: openFence.start, end: markdown.length });
-  }
-
-  return ranges;
-}
-
-function isEscaped(markdown: string, start: number): boolean {
-  let slashCount = 0;
-  for (let cursor = start - 1; cursor >= 0 && markdown[cursor] === '\\'; cursor -= 1) {
-    slashCount += 1;
-  }
-  return slashCount % 2 === 1;
-}
-
-/**
- * Inline code spans (`` `...` ``) that appear outside fenced code blocks.
- * Follows the CommonMark pairing rule: a run of N backticks opens a span and
- * the next run of exactly N backticks closes it; unmatched runs stay literal.
- */
-function inlineCodeRanges(markdown: string, fencedRanges: TextRange[]): TextRange[] {
-  const ranges: TextRange[] = [];
-  let fenceIndex = 0;
-  let cursor = 0;
-
-  while (cursor < markdown.length) {
-    while (fenceIndex < fencedRanges.length && fencedRanges[fenceIndex].end <= cursor) {
-      fenceIndex += 1;
-    }
-    if (
-      fenceIndex < fencedRanges.length
-      && cursor >= fencedRanges[fenceIndex].start
-      && cursor < fencedRanges[fenceIndex].end
-    ) {
-      cursor = fencedRanges[fenceIndex].end;
-      continue;
-    }
-
-    if (markdown[cursor] !== '`' || isEscaped(markdown, cursor)) {
-      cursor += 1;
-      continue;
-    }
-
-    let openerEnd = cursor;
-    while (openerEnd < markdown.length && markdown[openerEnd] === '`') openerEnd += 1;
-    const runLength = openerEnd - cursor;
-
-    // A code span never crosses into a fenced block or across a blank line
-    // (CommonMark)；避免游离反引号把后续大段文本误判为 code。
-    const fenceLimit = fenceIndex < fencedRanges.length
-      ? fencedRanges[fenceIndex].start
-      : markdown.length;
-    const blankOffset = markdown.slice(openerEnd, fenceLimit).search(/\n[ \t]*\r?\n/);
-    const searchLimit = blankOffset >= 0 ? openerEnd + blankOffset : fenceLimit;
-    let probe = openerEnd;
-    let closerEnd = -1;
-    while (probe < searchLimit) {
-      if (markdown[probe] !== '`') {
-        probe += 1;
-        continue;
-      }
-      let runEnd = probe;
-      while (runEnd < searchLimit && markdown[runEnd] === '`') runEnd += 1;
-      if (runEnd - probe === runLength) {
-        closerEnd = runEnd;
-        break;
-      }
-      probe = runEnd;
-    }
-
-    if (closerEnd >= 0) {
-      ranges.push({ start: cursor, end: closerEnd });
-      cursor = closerEnd;
-    } else {
-      cursor = openerEnd;
-    }
-  }
-
-  return ranges;
-}
-
-/** Fenced blocks plus inline code spans, sorted; links inside never parse. */
-export function markdownCodeRanges(markdown: string): MarkdownTextRange[] {
-  const fencedRanges = fencedCodeRanges(markdown);
-  return [...fencedRanges, ...inlineCodeRanges(markdown, fencedRanges)]
-    .sort((left, right) => left.start - right.start);
-}
-
-const codeRanges = markdownCodeRanges;
-
-/**
- * Parses inline wiki links while leaving Markdown code alone: both fenced
- * blocks and inline code spans are skipped, matching the editor's remark
- * layer (which only visits plain text nodes) and behaviour.
- */
-export function parseWikiLinks(markdown: string): WikiLink[] {
-  const links: WikiLink[] = [];
-  const skippedRanges = codeRanges(markdown);
-  let rangeIndex = 0;
-
-  WIKI_LINK_PATTERN.lastIndex = 0;
-  for (let match = WIKI_LINK_PATTERN.exec(markdown); match; match = WIKI_LINK_PATTERN.exec(markdown)) {
-    const start = match.index;
-    while (rangeIndex < skippedRanges.length && skippedRanges[rangeIndex].end <= start) {
-      rangeIndex += 1;
-    }
-    if (
-      isEscaped(markdown, start)
-      || (rangeIndex < skippedRanges.length
-        && start >= skippedRanges[rangeIndex].start
-        && start < skippedRanges[rangeIndex].end)
-    ) {
-      continue;
-    }
-
-    const source = match[1];
-    const separator = source.indexOf('|');
-    const destination = (separator === -1 ? source : source.slice(0, separator)).trim();
-    const headingSeparator = destination.indexOf('#');
-    const target = (headingSeparator < 0 ? destination : destination.slice(0, headingSeparator)).trim();
-    const heading = headingSeparator < 0 ? '' : destination.slice(headingSeparator + 1).trim();
-    if (!target) continue;
-
-    links.push({
-      raw: match[0],
-      target,
-      ...(heading ? { heading } : {}),
-      label: separator === -1 ? undefined : source.slice(separator + 1).trim(),
-      start,
-      end: start + match[0].length,
-    });
-  }
-
-  return links;
-}
-
-/**
- * Parse the Markdown representation produced by the `@` note mention menu.
- * Returning the same shape as wiki links keeps backlinks and snippets on one
- * product-level link index even though the editor uses a regular link mark.
- */
-export function parseNoteMentions(markdown: string): WikiLink[] {
-  const links: WikiLink[] = [];
-  const skippedRanges = codeRanges(markdown);
-  let rangeIndex = 0;
-
-  NOTE_MENTION_PATTERN.lastIndex = 0;
-  for (let match = NOTE_MENTION_PATTERN.exec(markdown); match; match = NOTE_MENTION_PATTERN.exec(markdown)) {
-    const start = match.index;
-    while (rangeIndex < skippedRanges.length && skippedRanges[rangeIndex].end <= start) rangeIndex += 1;
-    if (
-      isEscaped(markdown, start)
-      || (rangeIndex < skippedRanges.length
-        && start >= skippedRanges[rangeIndex].start
-        && start < skippedRanges[rangeIndex].end)
-    ) continue;
-
-    const target = match[2]?.trim();
-    if (!target) continue;
-    const heading = decodeMentionHeading(match[3]);
-    links.push({
-      raw: match[0],
-      target,
-      ...(heading ? { heading } : {}),
-      label: match[1]?.trim() || undefined,
-      start,
-      end: start + match[0].length,
-    });
-  }
-  return links;
-}
-
-/** URL fragments may arrive percent-encoded; fall back to the raw text. */
-function decodeMentionHeading(fragment: string | undefined): string {
-  const trimmed = fragment?.trim() ?? '';
-  if (!trimmed) return '';
-  try {
-    return decodeURIComponent(trimmed).trim();
-  } catch {
-    return trimmed;
-  }
-}
-
-/** All first-class note references, ordered by their source position. */
-export function parseNoteLinks(markdown: string): WikiLink[] {
-  return [...parseWikiLinks(markdown), ...parseNoteMentions(markdown)]
-    .sort((left, right) => left.start - right.start);
-}
-
 /** Shared title normalization: trim + case fold, aligned with autocomplete. */
 export function normalizeWikiLinkTitle(title: string): string {
   return title.trim().toLocaleLowerCase();
-}
-
-function stripMarkdownExt(value: string): string {
-  return value.replace(/\.(?:md|markdown)$/i, '').trim();
-}
-
-function normalizeSlashes(value: string): string {
-  return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
-}
-
-function resolveEntryFolder(note: WikiLinkNoteReference): string {
-  if (!note.path) return '';
-  const normalized = normalizeSlashes(note.path);
-  if (!normalized) return '';
-  const slashIdx = normalized.lastIndexOf('/');
-  const lastSeg = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
-  const isFileSeg =
-    lastSeg === note.id ||
-    /\.(?:md|markdown)$/i.test(lastSeg) ||
-    normalizeWikiLinkTitle(stripMarkdownExt(lastSeg)) === normalizeWikiLinkTitle(note.title);
-  if (isFileSeg) {
-    return slashIdx > 0 ? normalized.slice(0, slashIdx) : '';
-  }
-  return normalized;
 }
 
 /**
@@ -418,8 +142,48 @@ export function extractNoteAliases(note: Partial<WikiLinkNoteReference> | null |
   }
   const metadata = note.metadata;
   if (!metadata || typeof metadata !== 'object') return [];
-  const props = metadata.props as Record<string, unknown> | undefined;
-  return parseNoteAliases(props?.aliases ?? metadata.aliases);
+  const props = metadata.props;
+  if (!props || typeof props !== 'object') return parseNoteAliases(metadata.aliases ?? metadata.alias);
+  const aliases = Object.entries(props)
+    .filter(([key]) => /^alias(es)?$/i.test(key))
+    .flatMap(([, value]) => parseNoteAliases(value));
+  return parseNoteAliases(aliases);
+}
+
+export function buildBacklinkCandidateQueries(note: WikiLinkNoteReference): string[] {
+  const targets = new Set([note.id, note.title.trim()].filter(Boolean));
+  const queries = new Set<string>();
+  for (const target of targets) {
+    // `parseWikiLinks` trims the target, so candidate discovery must include
+    // the equivalent common space-padded forms. Keep these literals narrow:
+    // a broad `[[${target}` prefix would also pull `[[Chapter 10]]` while
+    // looking for `[[Chapter 1]]` and could exhaust the bounded candidate set.
+    queries.add(`[[${target}]]`);
+    queries.add(`[[${target}|`);
+    queries.add(`[[${target}#`);
+    queries.add(`[[${target} `);
+    queries.add(`[[ ${target}]]`);
+    queries.add(`[[ ${target}|`);
+    queries.add(`[[ ${target}#`);
+    queries.add(`[[ ${target} `);
+    queries.add(`【【${target}`);
+  }
+  // A path-qualified link has no "[[Title" substring. Validate each
+  // candidate against the full index before treating it as a backlink.
+  const title = note.title.trim();
+  if (title) {
+    queries.add('/' + title);
+    queries.add('\\' + title);
+    queries.add('[[' + title + '.');
+  }
+  for (const alias of extractNoteAliases(note)) {
+    queries.add('[[' + alias);
+    queries.add('【【' + alias);
+  }
+  // `@` mentions serialize to `[Title](note://id)`, so ID search is exact and
+  // avoids the title-collision ambiguity of wiki-link candidate discovery.
+  queries.add(`note://${note.id}`);
+  return [...queries];
 }
 
 interface PrecomputedNoteSearchMeta {
@@ -434,8 +198,7 @@ const noteTitleCountsCache = new WeakMap<readonly object[], ReadonlyMap<string, 
 
 function rawAliasToken(note: Partial<WikiLinkNoteReference>): unknown {
   if (note.aliases !== undefined) return note.aliases;
-  const props = note.metadata?.props as Record<string, unknown> | undefined;
-  return props?.aliases ?? note.metadata?.aliases;
+  return note.metadata?.props ?? note.metadata?.aliases ?? note.metadata?.alias;
 }
 
 export function primeNoteSearchMeta(note: Partial<WikiLinkNoteReference> & { title: string }): PrecomputedNoteSearchMeta {
@@ -532,7 +295,7 @@ export function wikiLinkHeadingsEqual(left: string, right: string): boolean {
 
 /**
  * Builds a reusable resolver with strict priority:
- * `id` > exact `title` > `path`-qualified title (`[[Folder/Title]]`) > `alias`.
+ * `id` > qualified path (`[[Folder/Title]]`) > title > alias, matching the saved graph.
  */
 export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): WikiLinkIndex {
   const notesById = new Map<string, WikiLinkNoteReference>();
@@ -544,8 +307,7 @@ export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): Wik
   const sortedIds = Array.from(notesById.keys()).sort(compareIds);
   const titleToIds = new Map<string, string[]>();
   const aliasToIds = new Map<string, string[]>();
-  const exactPathToIds = new Map<string, string[]>();
-  const leafToPathEntries = new Map<string, Array<{ id: string; folderLower: string }>>();
+  const resolvePathQualified = createWikiPathResolver(sortedIds.map((id) => notesById.get(id)!));
 
   const pushUnique = (map: Map<string, string[]>, key: string, id: string) => {
     if (!key) return;
@@ -559,18 +321,6 @@ export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): Wik
     }
   };
 
-  const pushLeafEntry = (leafKey: string, entry: { id: string; folderLower: string }) => {
-    if (!leafKey) return;
-    const list = leafToPathEntries.get(leafKey);
-    if (!list) {
-      leafToPathEntries.set(leafKey, [entry]);
-      return;
-    }
-    if (!list.some((item) => item.id === entry.id)) {
-      list.push(entry);
-    }
-  };
-
   for (const id of sortedIds) {
     const note = notesById.get(id)!;
     const meta = primeNoteSearchMeta(note);
@@ -580,53 +330,12 @@ export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): Wik
     for (const lowerAlias of meta.lowerAliases) {
       pushUnique(aliasToIds, lowerAlias, id);
     }
-    if (note.path) {
-      const normPath = normalizeSlashes(note.path).toLocaleLowerCase();
-      if (normPath) {
-        pushUnique(exactPathToIds, normPath, id);
-      }
-    }
-    const folderLower = resolveEntryFolder(note).toLocaleLowerCase();
-    const entry = { id, folderLower };
-    pushLeafEntry(meta.lowerTitle, entry);
-    const strippedTitleLower = normalizeWikiLinkTitle(stripMarkdownExt(note.title));
-    if (strippedTitleLower && strippedTitleLower !== meta.lowerTitle) {
-      pushLeafEntry(strippedTitleLower, entry);
-    }
-    pushLeafEntry(id.toLocaleLowerCase(), entry);
   }
-
-  const resolvePathQualified = (rawTarget: string): string[] => {
-    if (!rawTarget.includes('/') && !rawTarget.includes('\\')) return [];
-    const strippedTarget = stripMarkdownExt(rawTarget);
-    const cleanPath = normalizeSlashes(strippedTarget || rawTarget);
-    if (!cleanPath) return [];
-    const exactMatches = exactPathToIds.get(cleanPath.toLocaleLowerCase());
-    if (exactMatches && exactMatches.length > 0) {
-      return exactMatches;
-    }
-    const slashIdx = cleanPath.lastIndexOf('/');
-    const targetFolder = slashIdx > 0 ? cleanPath.slice(0, slashIdx).toLocaleLowerCase() : '';
-    const leaf = (slashIdx >= 0 ? cleanPath.slice(slashIdx + 1) : cleanPath).trim();
-    if (!leaf) return [];
-    const requireRoot = slashIdx < 0 && /^[\\/]/.test(rawTarget);
-    const candidates = leafToPathEntries.get(normalizeWikiLinkTitle(leaf)) ?? [];
-    const matchedIds: string[] = [];
-    for (const item of candidates) {
-      const folderOk = requireRoot
-        ? item.folderLower === ''
-        : !targetFolder || item.folderLower === targetFolder || item.folderLower.endsWith(`/${targetFolder}`);
-      if (folderOk) {
-        matchedIds.push(item.id);
-      }
-    }
-    return matchedIds;
-  };
 
   return {
     resolve(target: string): WikiLinkTargetResolution {
       const normalizedTarget = target.trim();
-      if (!normalizedTarget) {
+      if (!normalizedTarget || (isAutocompleteNoteId(normalizedTarget) && !notesById.has(normalizedTarget))) {
         return {
           target: normalizedTarget,
           noteId: null,
@@ -646,18 +355,6 @@ export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): Wik
         };
       }
 
-      const targetKey = normalizeWikiLinkTitle(normalizedTarget);
-      const titleCandidates = titleToIds.get(targetKey);
-      if (titleCandidates && titleCandidates.length > 0) {
-        return {
-          target: normalizedTarget,
-          noteId: titleCandidates[0]!,
-          matchedBy: 'title',
-          ambiguous: titleCandidates.length > 1,
-          candidateIds: titleCandidates.slice(),
-        };
-      }
-
       const pathCandidates = resolvePathQualified(normalizedTarget);
       if (pathCandidates.length > 0) {
         return {
@@ -666,6 +363,18 @@ export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): Wik
           matchedBy: 'path',
           ambiguous: pathCandidates.length > 1,
           candidateIds: pathCandidates.slice(),
+        };
+      }
+
+      const targetKey = normalizeWikiLinkTitle(normalizedTarget);
+      const titleCandidates = titleToIds.get(targetKey) ?? titleToIds.get(stripMarkdownExt(targetKey));
+      if (titleCandidates && titleCandidates.length > 0) {
+        return {
+          target: normalizedTarget,
+          noteId: titleCandidates[0]!,
+          matchedBy: 'title',
+          ambiguous: titleCandidates.length > 1,
+          candidateIds: titleCandidates.slice(),
         };
       }
 
@@ -691,6 +400,31 @@ export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): Wik
   };
 }
 
+/** Explicit URI destinations must never fall back to a matching title. */
+export function isNoteReference(link: WikiLink): boolean {
+  return link.target.startsWith('note://') || (link.raw.startsWith('[') && !link.raw.startsWith('[['));
+}
+
+export function resolveNoteLink(
+  index: WikiLinkIndex,
+  link: WikiLink,
+  stored?: StoredOutgoingLink,
+): WikiLinkTargetResolution {
+  const explicit = isNoteReference(link);
+  const target = link.target.replace(/^note:\/\//, '');
+  const local = index.resolve(target);
+  if (stored && (stored.linkType === 'noteref') === explicit
+    && (stored.alias ?? '') === (link.label ?? '') && (stored.heading ?? '') === (link.heading ?? '')
+    && (!(explicit || isAutocompleteNoteId(target)) || (stored.targetId ?? stored.targetTitle) === target)) {
+    const noteId = stored.resolved ? stored.targetId : null;
+    return { target, noteId, matchedBy: noteId ? 'id' : null, ambiguous: false, candidateIds: noteId ? [noteId] : [] };
+  }
+  if (explicit && local.matchedBy !== 'id') {
+    return { target, noteId: null, matchedBy: null, ambiguous: false, candidateIds: [] };
+  }
+  return local;
+}
+
 /** Resolves every parseable wiki link in a Markdown document. */
 export function resolveWikiLinks(
   markdown: string,
@@ -699,7 +433,7 @@ export function resolveWikiLinks(
   const index = createWikiLinkIndex(notes);
   return parseNoteLinks(markdown).map((link) => ({
     ...link,
-    resolution: index.resolve(link.target),
+    resolution: resolveNoteLink(index, link),
   }));
 }
 
@@ -747,7 +481,7 @@ export function getWikiLinkRelationships(noteContents: WikiLinkNoteContentMap): 
 
   for (const note of notes) {
     for (const link of parseNoteLinks(note.content)) {
-      const resolution = index.resolve(link.target);
+      const resolution = resolveNoteLink(index, link);
       if (!resolution.noteId) {
         unresolved.push({ sourceId: note.id, link, resolution });
         continue;

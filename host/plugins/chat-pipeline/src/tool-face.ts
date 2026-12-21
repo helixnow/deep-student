@@ -62,20 +62,6 @@ export function freezeToolSchemaOrderForPromptCache(tools: unknown[], frozenName
 export function mergeFrozenToolSchemaOrderBaseline(entry: string[], baseline: readonly string[]): void {
   for (const name of baseline) if (!entry.includes(name)) entry.push(name);
 }
-function deepEqual(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (typeof a !== typeof b) return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    return a.every((item, index) => deepEqual(item, b[index]));
-  }
-  const objectA = asSchema(a);
-  const objectB = asSchema(b);
-  if (objectA === null || objectB === null) return false;
-  const keysA = Object.keys(objectA);
-  const keysB = Object.keys(objectB);
-  return keysA.length === keysB.length && keysA.every(key => Object.hasOwn(objectB, key) && deepEqual(objectA[key], objectB[key]));
-}
 /** Window-level byte freeze: every seen tool is rewritten from frozen bytes, regardless of equality. */
 export function freezeToolSchemasForPromptCache(tools: unknown[], frozenNames: string[],
   frozenSchemas: Map<string, unknown>): void {

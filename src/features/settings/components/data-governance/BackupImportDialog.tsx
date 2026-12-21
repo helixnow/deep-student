@@ -45,6 +45,12 @@ export type BackupImportErrorCategory =
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
 
+export function backupStorageError(message: string, t: Translate): string | undefined {
+  if (/\b(?:ENOSPC|EDQUOT|SQLITE_FULL|QuotaExceededError)\b|no space left on device|database or disk is full|磁盘空间不足|存储空间不足/i.test(message)) {
+    return t('common:vfsErrors.storageInsufficient', { details: '' });
+  }
+}
+
 const PATH_TRAVERSAL_RE =
   /ZIP\s*包含越界或空路径|密封载荷包含越界或空路径|ZIP\s*包含不安全路径|目录遍历|路径越界|路径中不允许包含\s*['"]?\.\.['"]?|路径中不允许包含\s*null\s*字节|不允许包含符号链接|不允许符号链接|ZIP\s*路径包含换行符|密封载荷路径包含换行符|未加密\s*ZIP\s*禁止包含密钥或本地审计材料|发现越权条目|path[\s_-]*traversal|directory[\s_-]*traversal|zip[\s_-]*slip|unsafe\s+(?:archive\s+)?path|symbolic\s+link|symlink|\.\.[/\\]/i;
 
@@ -109,6 +115,8 @@ export function formatBackupImportError(
 ): { category: BackupImportErrorCategory; message: string } {
   const trimmed = rawError?.trim() ?? '';
   const english = isEnglishUiLanguage(language);
+  const storageError = backupStorageError(trimmed, t);
+  if (storageError) return { category: 'generic', message: storageError };
   const category = classifyBackupImportError(trimmed);
 
   switch (category) {
@@ -229,9 +237,19 @@ export function formatBackupImportError(
 export type BackupVerificationStatus = 'verified' | 'unverified' | 'failed' | 'verifying';
 
 export function isRestorableBackup(backup: BackupInfoResponse, verification?: BackupVerificationStatus): boolean {
-  return backup.anki_media_missing !== true && backup.recovery_kind !== 'partial_archive' && backup.recovery_kind !== 'damaged'
-    && backup.backup_type !== 'incremental' && verification !== 'failed' && verification !== 'verifying'
-    && (backup.restorable ?? backup.backup_type === 'full');
+  // Both hosts require a full snapshot. Older full entries can lack the
+  // classification, but a positive flag cannot promote an overlay or legacy ZIP.
+  return backup.backup_type === 'full' && backup.anki_media_missing !== true
+    && (backup.recovery_kind == null || backup.recovery_kind === 'disaster_recovery')
+    && (backup.restorable == null || backup.restorable === true)
+    && verification !== 'failed' && verification !== 'verifying';
+}
+
+export function sameBackup(target: BackupInfoResponse, current?: BackupInfoResponse): boolean {
+  return current != null && current.path === target.path && current.created_at === target.created_at
+    && current.size === target.size && current.backup_type === target.backup_type
+    && current.databases.length === target.databases.length
+    && current.databases.every((database, index) => database === target.databases[index]);
 }
 
 export function isPreRestoreSafetySnapshot(
@@ -280,6 +298,7 @@ export function buildSnapshotAriaLabelMap(
 interface BackupImportDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  progressPanel?: React.ReactNode;
   resumeImportJobId?: string | null;
   onImportZip: (
     password?: string,
@@ -294,6 +313,7 @@ interface BackupImportDialogProps {
 export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
   open,
   onOpenChange,
+  progressPanel,
   resumeImportJobId = null,
   onImportZip,
   onResumeJob,
@@ -308,9 +328,22 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
     useState<BackupImportErrorCategory | null>(null);
   const [isImportingSubmitting, setIsImportingSubmitting] = useState(false);
   const [isStagingImportFile, setIsStagingImportFile] = useState(false);
+  const staging = React.useRef<AbortController | null>(null);
+  const passwordRef = React.useRef<HTMLInputElement>(null);
+  const passwordInvalid = importErrorCategory === 'password_required' || importErrorCategory === 'password_not_needed'
+    || importErrorCategory === 'decrypt_failed';
+  const titleId = React.useId();
+  const errorId = React.useId();
   const webUiMode = isWebUiShell();
 
+  React.useEffect(() => () => staging.current?.abort(), []);
+  React.useEffect(() => {
+    if (passwordInvalid && !isImportingSubmitting) passwordRef.current?.focus();
+  }, [passwordInvalid, isImportingSubmitting]);
+
   const resetImportDialogState = () => {
+    staging.current?.abort();
+    staging.current = null;
     setImportPassword('');
     setImportFilePath('');
     setImportFileName('');
@@ -326,7 +359,13 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
   ) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!file || isImportingSubmitting || staging.current) return;
+    // Invalidate the previous source before awaiting the replacement. A failed
+    // upload must never fall through to the last successfully staged ZIP.
+    const controller = new AbortController();
+    staging.current = controller;
+    setImportFilePath('');
+    setImportFileName('');
     setImportFileError(null);
     setImportPasswordError(null);
     setImportErrorCategory(null);
@@ -341,37 +380,43 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
             'X-File-Name': encodeURIComponent(file.name),
           },
           body: file,
+          signal: controller.signal,
           credentials: 'same-origin',
         }
       );
       if (!response.ok) {
         const text = await response.text().catch(() => '');
-        throw new Error(text || `HTTP ${response.status}`);
+        throw new Error(backupStorageError(text, t) ?? (text || `HTTP ${response.status}`));
       }
       const data = (await response.json()) as {
         path?: string;
         name?: string;
         size?: number;
       };
-      if (!data.path) {
-        throw new Error('Missing staged file path');
+      if (controller.signal.aborted) return;
+      if (typeof data.path !== 'string' || !data.path.trim() || (data.size != null && data.size !== file.size)) {
+        throw new Error(t('data:backup_import.error_import_failed'));
       }
       setImportFilePath(data.path);
       setImportFileName(data.name || file.name);
       setImportFileError(null);
     } catch (error) {
+      if (controller.signal.aborted) return;
       setImportFileError(
         t('data:governance.import_file_upload_failed', {
           error: error instanceof Error ? error.message : String(error),
         })
       );
     } finally {
-      setIsStagingImportFile(false);
+      if (!controller.signal.aborted) {
+        staging.current = null;
+        setIsStagingImportFile(false);
+      }
     }
   };
 
   const handleImportConfirm = async () => {
-    if (isImportingSubmitting) return;
+    if (isImportingSubmitting || isStagingImportFile || staging.current) return;
     if (resumeImportJobId && importPassword === '') {
       const requiredMsg = t('data:governance.import_sealed_password_required');
       setImportPasswordError(requiredMsg);
@@ -380,7 +425,7 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
       return;
     }
     if (!resumeImportJobId && webUiMode && !importFilePath.trim()) {
-      setImportFileError(t('data:governance.import_file_required'));
+      setImportFileError(previous => previous || t('data:governance.import_file_required'));
       return;
     }
     const pwd = importPassword || undefined;
@@ -434,42 +479,45 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
       open={open}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) {
-          if (isImportingSubmitting || isStagingImportFile) return;
+          if (isImportingSubmitting) return;
           resetImportDialogState();
           onOpenChange(false);
         }
       }}
-      showClose={!isImportingSubmitting && !isStagingImportFile}
-      closeOnOverlay={!isImportingSubmitting && !isStagingImportFile}
+      aria-labelledby={titleId}
+      showClose={!isImportingSubmitting}
+      closeOnOverlay={!isImportingSubmitting}
       maxWidth="max-w-md"
     >
       <DsDialogHeader>
-        <DsDialogTitle className="flex items-center gap-2">
-          <Upload className="h-5 w-5 text-primary" />
+        <DsDialogTitle id={titleId} className="flex items-center gap-2">
+          <Upload className="h-5 w-5 shrink-0 text-primary" />
           {t(
             resumeImportJobId
               ? 'data:governance.resume_import_password_title'
               : 'data:governance.import_password_title'
           )}
         </DsDialogTitle>
-        <DsDialogDescription>
-          {t(
-            resumeImportJobId
-              ? 'data:governance.resume_import_password_desc'
-              : 'data:governance.import_password_desc'
-          )}
-        </DsDialogDescription>
       </DsDialogHeader>
       <DsDialogBody
         onKeyDown={(e) => {
-          if (e.key === 'Enter') {
+          if (e.key === 'Enter' && e.target instanceof HTMLInputElement && e.target.type !== 'file') {
             if (isImeComposing(e)) return;
             e.preventDefault();
             void handleImportConfirm();
           }
         }}
       >
-        <div className="space-y-3">
+        <div className="min-w-0 space-y-3 pb-1 [overflow-wrap:anywhere]">
+          {isImportingSubmitting ? progressPanel || (
+            <p role="status" className="text-sm">{t('data:governance.import_in_progress')}</p>
+          ) : (
+            <DsDialogDescription>
+              {t(resumeImportJobId
+                ? 'data:governance.resume_import_password_desc'
+                : 'data:governance.import_password_desc')}
+            </DsDialogDescription>
+          )}
           {webUiMode && !resumeImportJobId && (
             <div className="space-y-1.5">
               <Label htmlFor="webui-import-file" className="text-sm">
@@ -479,17 +527,24 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
                 id="webui-import-file"
                 type="file"
                 accept=".zip,.dsbk"
-                disabled={isStagingImportFile}
+                disabled={isStagingImportFile || isImportingSubmitting}
+                aria-invalid={Boolean(importFileError)}
+                aria-describedby={importFileError ? errorId : undefined}
                 onChange={(e) => void handleStageWebImportFile(e)}
-                className="block w-full text-xs text-muted-foreground file:mr-3 file:rounded-lg file:border file:border-border/70 file:bg-muted file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-foreground hover:file:bg-muted/80"
+                className="block w-full text-xs text-muted-foreground file:mr-3 file:rounded-lg file:border file:border-border/70 file:bg-muted file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-foreground hover:file:bg-muted/80 [@media(pointer:coarse)]:file:min-h-[var(--touch-target-size)]"
               />
               <Input
                 id="webui-import-file-path"
                 type="text"
-                className="h-8 text-sm font-mono"
+                className="h-8 text-sm font-mono [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+                disabled={isStagingImportFile || isImportingSubmitting}
+                aria-label={t('data:governance.import_file_path_placeholder')}
+                aria-invalid={Boolean(importFileError)}
+                aria-describedby={importFileError ? errorId : undefined}
                 value={importFilePath}
                 placeholder={t('data:governance.import_file_path_placeholder')}
                 onChange={(e) => {
+                  setImportFileName('');
                   setImportFilePath(e.target.value);
                   if (importFileError) setImportFileError(null);
                   if (importPasswordError) {
@@ -499,19 +554,19 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
                 }}
               />
               {isStagingImportFile && (
-                <p className="text-xs text-muted-foreground">
+                <p role="status" className="text-xs text-muted-foreground">
                   {t('data:governance.import_file_uploading')}
                 </p>
               )}
               {importFileName && !importFileError && !isStagingImportFile && (
-                <p className="text-xs text-success">
+                <p role="status" className="text-xs text-foreground">
                   {t('data:governance.import_file_selected', {
                     name: importFileName,
                   })}
                 </p>
               )}
               {importFileError && (
-                <p role="alert" className="text-xs text-destructive">
+                <p id={errorId} role="alert" className="text-xs text-destructive">
                   {importFileError}
                 </p>
               )}
@@ -523,9 +578,12 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
             </Label>
             <Input
               id="e2ee-import-password"
+              ref={passwordRef}
               type="password"
               autoComplete="current-password"
-              className="h-8 text-sm"
+              className="h-8 text-sm [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+              aria-invalid={passwordInvalid}
+              aria-describedby={passwordInvalid ? `${errorId}-password` : undefined}
               value={importPassword}
               placeholder={t('data:governance.import_password_placeholder')}
               required={resumeImportJobId !== null}
@@ -541,6 +599,7 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
             {importPasswordError && (
               <p
                 role="alert"
+                id={`${errorId}-password`}
                 data-error-category={importErrorCategory ?? undefined}
                 className="text-xs text-destructive"
               >
@@ -550,13 +609,13 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
           </div>
         </div>
       </DsDialogBody>
-      <DsDialogFooter>
+      {!(isImportingSubmitting && progressPanel) && <DsDialogFooter className="flex-wrap">
         <DsButton
           variant="ghost"
           size="sm"
-          disabled={isImportingSubmitting || isStagingImportFile}
+          disabled={isImportingSubmitting}
           onClick={() => {
-            if (isImportingSubmitting || isStagingImportFile) return;
+            if (isImportingSubmitting) return;
             resetImportDialogState();
             onOpenChange(false);
           }}
@@ -580,7 +639,7 @@ export const BackupImportDialog: React.FC<BackupImportDialogProps> = ({
               : 'data:governance.import_button'
           )}
         </DsButton>
-      </DsDialogFooter>
+      </DsDialogFooter>}
     </DsDialog>
   );
 };

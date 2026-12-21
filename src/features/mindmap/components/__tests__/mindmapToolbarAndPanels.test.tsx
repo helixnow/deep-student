@@ -413,7 +413,7 @@ describe('MindMap Toolbar & Panels Workbench Interaction & IO Convergence', () =
       expect(store.getState().document.root.children[0].collapsed).toBe(true);
     });
 
-    it('toggles spotlightMode from MindMapToolbar and wires Mermaid / FreeMind / Pure Vector SVG export items', () => {
+    it('toggles spotlightMode from MindMapToolbar and wires Mermaid / FreeMind / Pure Vector SVG export items', async () => {
       const store = createMindMapStore();
       store.getState().setDocument(createHierarchyDoc());
       const onExport = vi.fn();
@@ -449,19 +449,39 @@ describe('MindMap Toolbar & Panels Workbench Interaction & IO Convergence', () =
       // Open Import/Export submenu in More menu and trigger all 3 SOTA export actions
       fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-io'));
 
-      fireEvent.click(screen.getByTestId('mm-export-mermaid'));
+      fireEvent.click(await screen.findByTestId('mm-export-mermaid'));
       fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-io'));
-      fireEvent.click(screen.getByTestId('mm-export-freemind'));
+      fireEvent.click(await screen.findByTestId('mm-export-freemind'));
       fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-io'));
-      fireEvent.click(screen.getByTestId('mm-export-pure-svg'));
+      fireEvent.click(await screen.findByTestId('mm-export-pure-svg'));
+      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-io'));
+      fireEvent.click(await screen.findByTestId('mm-export-png-options'));
 
       expect(onExport).toHaveBeenCalledWith('mermaid');
       expect(onExport).toHaveBeenCalledWith('freemind');
       expect(onExport).toHaveBeenCalledWith('pure-svg');
+      expect(onExport).toHaveBeenCalledWith('png-options');
     });
   });
 
   describe('3. Fishbone category & custom geometric SVG icons in StructureSelector', () => {
+    it('distinguishes the timeline from right-facing diagrams and labels both directions', () => {
+      const store = createMindMapStore();
+      store.getState().setDocument(createHierarchyDoc());
+      renderWithMindMapProviders(<StructureSelector placement="inline" />, store);
+
+      const right = screen.getByLabelText('思维导图(向右)');
+      const left = screen.getByLabelText('思维导图(向左)');
+      const timeline = screen.getByLabelText('时间轴(向右)');
+      expect(right.textContent).toBe('向右');
+      expect(left.textContent).toBe('向左');
+      expect(timeline.textContent).toBe('时间轴');
+      expect(timeline.querySelector('svg.mm-structure-thumbnail')).toBeTruthy();
+      fireEvent.click(timeline);
+      expect(store.getState().layoutId).toBe('timeline');
+      expect(timeline.getAttribute('aria-pressed')).toBe('true');
+    });
+
     it('renders dedicated fishbone section with right/left custom SVG icons and applies fishbone presets', () => {
       const store = createMindMapStore();
       store.getState().setDocument(createHierarchyDoc());

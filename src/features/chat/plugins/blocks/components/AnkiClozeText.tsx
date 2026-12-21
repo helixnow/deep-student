@@ -12,13 +12,11 @@
 import React, { useMemo } from 'react';
 import { renderCardFaceLatexHtml } from '@/components/anki/utils/cardFaceLatex';
 import { cn } from '@/utils/cn';
+import { clozeSpans } from '../../../../../../contracts/anki-cloze';
 import './chat-anki-cards.css';
 
-const CLOZE_DETECT = /\{\{c\d+::/;
-const CLOZE_PATTERN = /\{\{c(\d+)::([\s\S]*?)(?:::([\s\S]*?))?\}\}/g;
-
 export function hasClozeMarkers(text: string | null | undefined): boolean {
-  return typeof text === 'string' && CLOZE_DETECT.test(text);
+  return typeof text === 'string' && clozeSpans(text).length > 0;
 }
 
 export type ClozeSegment =
@@ -28,21 +26,13 @@ export type ClozeSegment =
 export function parseClozeSegments(text: string): ClozeSegment[] {
   const segments: ClozeSegment[] = [];
   let lastIndex = 0;
-  CLOZE_PATTERN.lastIndex = 0;
-  let match = CLOZE_PATTERN.exec(text);
-  while (match) {
-    if (match.index > lastIndex) {
-      segments.push({ kind: 'text', value: text.slice(lastIndex, match.index) });
+  for (const { start, end, index, answer, hint } of clozeSpans(text)) {
+    if (start < lastIndex) continue; // Nested answers are already part of the outer segment.
+    if (start > lastIndex) {
+      segments.push({ kind: 'text', value: text.slice(lastIndex, start) });
     }
-    const ordinal = Number.parseInt(match[1], 10);
-    segments.push({
-      kind: 'cloze',
-      ordinal: Number.isFinite(ordinal) ? ordinal : 1,
-      answer: match[2] ?? '',
-      hint: match[3]?.trim() ? match[3].trim() : undefined,
-    });
-    lastIndex = match.index + match[0].length;
-    match = CLOZE_PATTERN.exec(text);
+    segments.push({ kind: 'cloze', ordinal: index, answer, hint: hint?.trim() || undefined });
+    lastIndex = end;
   }
   if (lastIndex < text.length) {
     segments.push({ kind: 'text', value: text.slice(lastIndex) });
@@ -68,7 +58,10 @@ export const ClozeText: React.FC<{
   className?: string;
 }> = ({ text, revealed = true, className }) => {
   const segments = useMemo(
-    () => (hasClozeMarkers(text) ? parseClozeSegments(text) : null),
+    () => {
+      const parsed = parseClozeSegments(text);
+      return parsed.some(segment => segment.kind === 'cloze') ? parsed : null;
+    },
     [text],
   );
 

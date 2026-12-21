@@ -1,5 +1,6 @@
 import React from 'react';
 import type { ReactNode } from 'react';
+import { maskMarkdownCode } from './markdownCodeRanges';
 
 const CHROME_SELECTOR = [
   '.code-block-sticky-header',
@@ -307,7 +308,13 @@ export function serializeSelectionFragmentToMarkdown(
     if (!codeEl) continue;
     const rawCode = (codeEl.textContent ?? '').replace(/\n$/, '');
     const lang = wrapperLanguages.get(wrapper) ?? '';
-    const fence = lang ? `\`\`\`${lang}\n${rawCode}\n\`\`\`` : `\`\`\`\n${rawCode}\n\`\`\``;
+    // A Markdown example may itself contain closing fences. Use a longer outer delimiter.
+    let width = 3;
+    for (const match of rawCode.matchAll(/^[ \t]*(`{3,})[ \t]*$/gm)) {
+      width = Math.max(width, match[1].length + 1);
+    }
+    const delimiter = '`'.repeat(width);
+    const fence = `${delimiter}${lang}\n${rawCode}\n${delimiter}`;
     const marker = ownerDoc.createElement('div');
     marker.setAttribute('data-copy-markdown-block', 'true');
     marker.textContent = fence;
@@ -329,13 +336,15 @@ export function serializeSelectionFragmentToMarkdown(
     .map(serializeNodeToMarkdownText)
     .join('');
 
-  const plainText = rawText
+  // Normalize the whitespace inserted by layout wrappers only outside literal code.
+  const code = maskMarkdownCode(rawText);
+  const normalized = code.text
     .replace(/\r\n/g, '\n')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .replace(/^\n+|\n+$/g, '');
 
-  return { plainText, html };
+  return { plainText: code.restore(normalized), html };
 }
 
 /**

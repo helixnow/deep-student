@@ -29,13 +29,46 @@ function exists(conn: SqlExecutor, table: string): boolean {
   catch (error) { logWarn('[VFS::QuestionRepo] Table lookup failed:', error); return false; }
 }
 const notFound = (id: string) => new VfsRepositoryError('VFS_NOT_FOUND', `question not found: ${id}`, { resourceType: 'question', id });
+const examNotFound = (id: string) => new VfsRepositoryError('VFS_NOT_FOUND', `ExamSheet not found: ${id}`, { resourceType: 'ExamSheet', id });
+
+// Sync may apply a parent tombstone while keeping a local question edit pending.
+// Hide only explicit tombstones, without assigning the child a deletion batch or
+// dropping legacy standalone rows. A bound exam ID needs just one lookup per query.
+const examVisible = (examIdSql: string) =>
+  `NOT EXISTS (SELECT 1 FROM exam_sheets WHERE id=${examIdSql} AND deleted_at IS NOT NULL)`;
+const liveQuestion = `deleted_at IS NULL AND ${examVisible('questions.exam_id')}`;
+const liveInExam = `exam_id=?1 AND deleted_at IS NULL AND ${examVisible('?1')}`;
+
+// A single deleted question keeps its audit trail in a live exam.
+const historyVisible = (questionIdSql: string) => `NOT EXISTS (
+  SELECT 1 FROM questions q JOIN exam_sheets e ON e.id=q.exam_id
+  WHERE q.id=${questionIdSql} AND e.deleted_at IS NOT NULL)`;
+const questionSubmissions = `question_id=?1 AND deleted_at IS NULL AND ${historyVisible('?1')}`;
+
+// Counts, pages and ID chunks must see the same parent state if sync commits
+// a deletion or restore on another connection between two SELECTs.
+function readSnapshot<T>(conn: SqlExecutor, read: () => T): T {
+  return databaseResult(() => {
+    if (conn.inTransaction) return read();
+    try { conn.exec('SAVEPOINT qbank_read'); }
+    catch (error) {
+      // The host blocks exec while an async writer owns the slot, but permits
+      // synchronous WAL reads of the last committed state.
+      if (error instanceof StorageError && error.code === 'BUSY') return read();
+      throw error;
+    }
+    try { return read(); }
+    finally { conn.exec('RELEASE SAVEPOINT qbank_read'); }
+  });
+}
+
 function atomic<T>(conn: SqlExecutor, run: () => T): T {
   conn.exec('BEGIN IMMEDIATE');
-  let result: T;
-  try { result = run(); }
-  catch (error) { rollbackIgnoringFailure(conn); throw error; }
-  conn.exec('COMMIT');
-  return result;
+  try {
+    const result = run();
+    conn.exec('COMMIT');
+    return result;
+  } catch (error) { rollbackIgnoringFailure(conn); throw error; }
 }
 function addFilters(conditions: string[], params: SqlParam[], filters: QuestionFilters, prefix = '', flags = true): void {
   for (const key of ['status', 'difficulty', 'question_type'] as const) {
@@ -60,7 +93,7 @@ function likeCondition(param: number, prefix = ''): string {
   return `(${['content', 'answer', 'explanation', 'tags'].map(key => `${prefix}${key} LIKE ?${param} ESCAPE '\\'`).join(' OR ')})`;
 }
 function randomFilter(examId: string, filters: QuestionFilters, exclude: readonly string[], before: string | null): { conditions: string[]; params: SqlParam[] } {
-  const conditions = ['exam_id=?1', 'deleted_at IS NULL'];
+  const conditions = [liveInExam];
   const params: SqlParam[] = [examId];
   addFilters(conditions, params, filters);
   if (exclude.length) {
@@ -107,7 +140,7 @@ function computeQuestionContentHash(question: SyncQuestion): string {
 function loadSyncQuestion(conn: SqlExecutor, questionId: string): SyncQuestion {
   const row = databaseResult(() => {
     try {
-      return conn.get(`SELECT ${syncQuestionColumns.join(',')} FROM questions WHERE id = ?1 AND deleted_at IS NULL`, [questionId]);
+      return conn.get(`SELECT ${syncQuestionColumns.join(',')} FROM questions WHERE id = ?1 AND ${liveQuestion}`, [questionId]);
     } catch (error) {
       if (error instanceof StorageError && error.phase !== 'prepare') throw notFound(questionId);
       throw error;
@@ -127,14 +160,14 @@ function questionTotals(conn: SqlExecutor, examId: string): Omit<QuestionBankSta
     COALESCE(SUM(CASE WHEN status='mastered' THEN 1 ELSE 0 END),0) AS mastered_count,
     COALESCE(SUM(CASE WHEN status='review' THEN 1 ELSE 0 END),0) AS review_count,
     COALESCE(SUM(attempt_count),0) AS total_attempts,COALESCE(SUM(correct_count),0) AS total_correct
-    FROM questions WHERE exam_id=?1 AND deleted_at IS NULL`, [examId]);
+    FROM questions WHERE ${liveInExam}`, [examId]);
   return { exam_id: examId, ...row, correct_rate: row.total_attempts > 0 ? row.total_correct / row.total_attempts : 0 };
 }
 
 export class QuestionRepo implements QuestionRepository {
   getQuestion(conn: SqlExecutor, id: string): Question | null {
     return databaseResult(() => {
-      const row = conn.get(`SELECT ${selectQuestionColumns()} FROM questions WHERE id=?1 AND deleted_at IS NULL`, [id]);
+      const row = conn.get(`SELECT ${selectQuestionColumns()} FROM questions WHERE id=?1 AND ${liveQuestion}`, [id]);
       if (!row) return null;
       const question = rowToQuestion(row);
       this.hydrateQuestionContext(conn, [question]);
@@ -143,7 +176,7 @@ export class QuestionRepo implements QuestionRepository {
   }
   getQuestionByCardId(conn: SqlExecutor, examId: string, cardId: string): Question | null {
     return databaseResult(() => {
-      const row = conn.get(`SELECT ${selectQuestionColumns()} FROM questions WHERE exam_id=?1 AND (card_id=?2 OR id=?2) AND deleted_at IS NULL`, [examId, cardId]);
+      const row = conn.get(`SELECT ${selectQuestionColumns()} FROM questions WHERE ${liveInExam} AND (card_id=?2 OR id=?2)`, [examId, cardId]);
       if (!row) return null;
       const question = rowToQuestion(row);
       this.hydrateQuestionContext(conn, [question]);
@@ -151,11 +184,11 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   getQuestionsByIds(conn: SqlExecutor, ids: readonly string[]): Question[] {
-    return databaseResult(() => {
+    return readSnapshot(conn, () => {
       const questions: Question[] = [];
       for (let i = 0; i < ids.length; i += 500) {
         const chunk = ids.slice(i, i + 500);
-        questions.push(...mapSkippingErrors(conn.all(`SELECT ${selectQuestionColumns()} FROM questions WHERE id IN (${chunk.map(() => '?').join(',')}) AND deleted_at IS NULL`, chunk), rowToQuestion));
+        questions.push(...mapSkippingErrors(conn.all(`SELECT ${selectQuestionColumns()} FROM questions WHERE id IN (${chunk.map(() => '?').join(',')}) AND ${liveQuestion}`, chunk), rowToQuestion));
       }
       this.hydrateQuestionContext(conn, questions);
       return questions;
@@ -203,10 +236,10 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   listQuestions(conn: SqlExecutor, examId: string, filters: QuestionFilters, page: number, pageSize: number): QuestionListResult {
-    return databaseResult(() => {
+    return readSnapshot(conn, () => {
       page = Math.max(page, 1); pageSize = Math.min(100, Math.max(1, pageSize));
       const offset = (page - 1) * pageSize;
-      const conditions = ['exam_id=?1', 'deleted_at IS NULL']; const params: SqlParam[] = [examId];
+      const conditions = [liveInExam]; const params: SqlParam[] = [examId];
       addFilters(conditions, params, filters, '', false);
       if (filters.search != null && rustTrim(filters.search) !== '') {
         if (exists(conn, 'questions_fts')) {
@@ -224,7 +257,7 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   listMistakes(conn: SqlExecutor, filters: MistakeListFilters, page: number, pageSize: number): MistakeListResult {
-    return databaseResult(() => {
+    return readSnapshot(conn, () => {
       page = Math.max(1, page); pageSize = Math.min(200, Math.max(1, pageSize));
       const offset = (page - 1) * pageSize;
       const base = "FROM questions q INNER JOIN exam_sheets e ON e.id=q.exam_id AND e.deleted_at IS NULL WHERE q.deleted_at IS NULL AND q.status='review'";
@@ -244,7 +277,7 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   searchQuestions(conn: SqlExecutor, keyword: string, examId: string | null, filters: QuestionSearchFilters, page: number, pageSize: number): QuestionSearchListResult {
-    return databaseResult(() => {
+    return readSnapshot(conn, () => {
       const start = performance.now(); const sanitized = sanitizeSearchKeyword(keyword);
       if (sanitized === null) return { results: [], total: 0, page, page_size: pageSize, has_more: false, search_time_ms: 0 };
       const fts = exists(conn, 'questions_fts');
@@ -254,7 +287,12 @@ export class QuestionRepo implements QuestionRepository {
       const prefix = fts ? 'q.' : '';
       const conditions = [`${prefix}deleted_at IS NULL`]; const params: SqlParam[] = [];
       if (!fts) { params.push(like(sanitized)); conditions.push(likeCondition(1)); }
-      if (examId !== null) { params.push(examId); conditions.push(`${prefix}exam_id=?${params.length}`); }
+      if (examId !== null) {
+        params.push(examId);
+        conditions.push(`${prefix}exam_id=?${params.length}`, examVisible(`?${params.length}`));
+      } else {
+        conditions.push(examVisible(fts ? 'q.exam_id' : 'questions.exam_id'));
+      }
       addFilters(conditions, params, filters, prefix);
       const base = fts ? 'FROM questions_fts fts JOIN questions q ON fts.rowid=q.rowid' : 'FROM questions';
       if (fts) { params.push(escapeFts5Query(sanitized)); conditions.unshift(`fts.questions_fts MATCH ?${params.length}`); }
@@ -272,33 +310,39 @@ export class QuestionRepo implements QuestionRepository {
   }
   rebuildFtsIndex(conn: SqlExecutor): number {
     return databaseResult(() => {
+      const outermost = conn.inTransaction === false;
       conn.exec('SAVEPOINT qbank_rebuild_fts');
       let count: number;
       try {
-        conn.run('DELETE FROM questions_fts');
+        // An external-content DELETE would also try to remove unindexed, trashed rows.
+        conn.run("INSERT INTO questions_fts(questions_fts) VALUES('delete-all')");
+        // Match the FTS triggers. Restoring the parent alone won't re-index an untouched child.
         count = conn.run(`INSERT INTO questions_fts(rowid,content,answer,explanation,tags)
           SELECT rowid,content,COALESCE(answer,''),COALESCE(explanation,''),COALESCE(tags,'[]') FROM questions WHERE deleted_at IS NULL`).changes;
         conn.run("INSERT INTO questions_fts(questions_fts) VALUES('optimize')");
+        conn.exec('RELEASE SAVEPOINT qbank_rebuild_fts');
       } catch (error) {
-        logWarn('[VFS::QuestionRepo] FTS5 rebuild failed, rolled back:', error);
-        try { conn.exec('ROLLBACK TO SAVEPOINT qbank_rebuild_fts; RELEASE SAVEPOINT qbank_rebuild_fts;'); }
+        logWarn('[VFS::QuestionRepo] FTS5 rebuild failed:', error);
+        // Retrying an outermost RELEASE would try the same failed commit again.
+        try { conn.exec(outermost ? 'ROLLBACK' : 'ROLLBACK TO SAVEPOINT qbank_rebuild_fts; RELEASE SAVEPOINT qbank_rebuild_fts;'); }
         catch (rollbackError) { logWarn('[VFS::QuestionRepo] FTS rollback failed:', rollbackError); }
         throw error;
       }
-      conn.exec('RELEASE SAVEPOINT qbank_rebuild_fts');
       return count;
     });
   }
   canonicalQuestions(conn: SqlExecutor, examId: string): Question[] {
-    const all: Question[] = [];
-    let page = 1;
-    for (;;) {
-      const result = this.listQuestions(conn, examId, {}, page, 100);
-      all.push(...result.questions);
-      if (!result.has_more || result.questions.length === 0) return all;
-      page++;
-      if (page > 10000) throw new VfsRepositoryError('VFS_INVALID_ARGUMENT', "Invalid argument 'exam_id': 题目集分页超出安全上限", { param: 'exam_id' });
-    }
+    return readSnapshot(conn, () => {
+      const all: Question[] = [];
+      let page = 1;
+      for (;;) {
+        const result = this.listQuestions(conn, examId, {}, page, 100);
+        all.push(...result.questions);
+        if (!result.has_more || result.questions.length === 0) return all;
+        page++;
+        if (page > 10000) throw new VfsRepositoryError('VFS_INVALID_ARGUMENT', "Invalid argument 'exam_id': 题目集分页超出安全上限", { param: 'exam_id' });
+      }
+    });
   }
   canonicalText(conn: SqlExecutor, examId: string): string {
     let out = ''; let lastGroup: string | null = null; const emitted = new Set<string>();
@@ -322,7 +366,7 @@ export class QuestionRepo implements QuestionRepository {
   invalidateExamContentIndex(conn: SqlExecutor, examId: string): void {
     databaseResult(() => {
       if (!exists(conn, 'resources') || !exists(conn, 'exam_sheets')) return;
-      const id = conn.pluck<string | null>('SELECT resource_id FROM exam_sheets WHERE id=?1', [examId]);
+      const id = conn.pluck<string | null>('SELECT resource_id FROM exam_sheets WHERE id=?1 AND deleted_at IS NULL', [examId]);
       if (id == null || rustTrim(id) === '') return;
       runWithoutChangeLogEcho(conn, 'resources', () => {
         conn.run("UPDATE resources SET index_state='pending',indexed_at=NULL WHERE id=?1 AND index_state NOT IN ('pending','disabled')", [id]);
@@ -330,17 +374,18 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   examIdForQuestion(conn: SqlExecutor, id: string): string | null {
-    return databaseResult(() => conn.pluck<string>('SELECT exam_id FROM questions WHERE id=?1', [id]) ?? null);
+    return databaseResult(() => conn.pluck<string>(`SELECT exam_id FROM questions WHERE id=?1 AND ${liveQuestion}`, [id]) ?? null);
   }
   createQuestion(conn: SqlExecutor, params: CreateQuestionParams): Question {
     return databaseResult(() => {
       const id = `q_${nanoid(10)}`; const time = utcNow();
-      conn.run(`INSERT INTO questions(id,exam_id,card_id,question_label,content,options_json,answer,explanation,question_type,difficulty,tags,status,source_type,source_ref,images_json,parent_id,created_at,updated_at,structured_data)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)`,
+      const inserted = conn.run(`INSERT INTO questions(id,exam_id,card_id,question_label,content,options_json,answer,explanation,question_type,difficulty,tags,status,source_type,source_ref,images_json,parent_id,created_at,updated_at,structured_data)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19 WHERE ${examVisible('?2')}`,
       [id, params.exam_id, params.card_id ?? null, params.question_label ?? null, params.content, params.options == null ? null : JSON.stringify(params.options),
         params.answer ?? null, params.explanation ?? null, params.question_type ?? 'other', params.difficulty ?? null, JSON.stringify(params.tags ?? []),
         'new', params.source_type ?? 'ocr', params.source_ref ?? null, JSON.stringify(params.images ?? []), params.parent_id ?? null, time, time,
-        params.structured_data == null ? null : JSON.stringify(params.structured_data)]);
+        params.structured_data == null ? null : JSON.stringify(params.structured_data)]).changes;
+      if (!inserted) throw examNotFound(params.exam_id);
       this.invalidateExamContentIndex(conn, params.exam_id);
       const q = this.getQuestion(conn, id);
       if (!q) throw notFound(id);
@@ -406,7 +451,7 @@ export class QuestionRepo implements QuestionRepository {
       }
 
       const affected = conn.run(
-        `UPDATE questions SET ${sets.join(', ')} WHERE id = ?${questionIdParam} AND deleted_at IS NULL${occ}`,
+        `UPDATE questions SET ${sets.join(', ')} WHERE id = ?${questionIdParam} AND ${liveQuestion}${occ}`,
         values,
       ).changes;
       if (affected === 0) {
@@ -430,7 +475,7 @@ export class QuestionRepo implements QuestionRepository {
   }
   fillExplanationIfEmpty(conn: SqlExecutor, id: string, explanation: string): number {
     return conn.run(`UPDATE questions SET explanation = ?1
-      WHERE id = ?2 AND deleted_at IS NULL
+      WHERE id = ?2 AND ${liveQuestion}
         AND (explanation IS NULL
              OR TRIM(explanation, ' ' || char(9) || char(10) || char(13)) = '')`,
     [explanation, id]).changes;
@@ -454,7 +499,7 @@ export class QuestionRepo implements QuestionRepository {
       if (params.parent_id !== undefined) add('parent_id', params.parent_id);
       if (sets.length > 0) {
         values.push(id);
-        const changed = conn.run(`UPDATE questions SET ${sets.join(',')} WHERE id=?${values.length} AND deleted_at IS NULL`, values).changes;
+        const changed = conn.run(`UPDATE questions SET ${sets.join(',')} WHERE id=?${values.length} AND ${liveQuestion}`, values).changes;
         if (changed === 0) {
           const current = this.getQuestion(conn, id);
           if (current === null) throw notFound(id);
@@ -467,11 +512,11 @@ export class QuestionRepo implements QuestionRepository {
   }
   bindQuestionCard(conn: SqlExecutor, examId: string, cardId: string, questionId: string, now: string): number {
     return databaseResult(() => conn.run(`UPDATE questions SET card_id=?1,updated_at=?2
-      WHERE id=?3 AND exam_id=?4 AND deleted_at IS NULL`, [cardId, now, questionId, examId]).changes);
+      WHERE id=?3 AND exam_id=?4 AND ${liveQuestion}`, [cardId, now, questionId, examId]).changes);
   }
   mergeQuestionProvenance(conn: SqlExecutor, questionId: string, patch: JsonValue): number {
     return databaseResult(() => conn.run(`UPDATE questions
-      SET provenance_json=json_patch(COALESCE(provenance_json,'{}'),json(?1)) WHERE id=?2`,
+      SET provenance_json=json_patch(COALESCE(provenance_json,'{}'),json(?1)) WHERE id=?2 AND ${liveQuestion}`,
     [JSON.stringify(patch), questionId]).changes);
   }
   replaceQuestionForReparse(conn: SqlExecutor, examId: string, questionId: string,
@@ -481,7 +526,7 @@ export class QuestionRepo implements QuestionRepository {
         images_json=COALESCE(?9,images_json),updated_at=?10,
         sync_status=CASE WHEN sync_status='synced' THEN 'modified' ELSE sync_status END,
         provenance_json=json_patch(COALESCE(provenance_json,'{}'),json(?11))
-      WHERE id=?12 AND exam_id=?13 AND deleted_at IS NULL AND updated_at=?14`,
+      WHERE id=?12 AND exam_id=?13 AND ${liveQuestion} AND updated_at=?14`,
     [params.content, params.options === null ? null : JSON.stringify(params.options), params.answer,
       params.explanation, params.question_type, params.difficulty, JSON.stringify(params.tags),
       params.structured_data === null || params.structured_data === undefined ? null : JSON.stringify(params.structured_data),
@@ -492,7 +537,7 @@ export class QuestionRepo implements QuestionRepository {
     patch: QuestionGroupMembershipPatch): number {
     return databaseResult(() => {
       const values: SqlParam[] = [patch.group_id, patch.group_position, questionId];
-      const conditions = ['id=?3', 'deleted_at IS NULL'];
+      const conditions = ['id=?3', liveQuestion];
       if (patch.exam_id !== undefined && patch.exam_id !== null) {
         values.push(patch.exam_id);
         conditions.push(`exam_id=?${values.length}`);
@@ -510,7 +555,7 @@ export class QuestionRepo implements QuestionRepository {
   }
   softDeleteQuestionInGroup(conn: SqlExecutor, questionId: string, examId: string, now: string): number {
     return databaseResult(() => conn.run(`UPDATE questions SET deleted_at=?1,updated_at=?1,group_id=NULL,group_position=NULL
-      WHERE id=?2 AND exam_id=?3 AND deleted_at IS NULL`, [now, questionId, examId]).changes);
+      WHERE id=?2 AND exam_id=?3 AND ${liveQuestion}`, [now, questionId, examId]).changes);
   }
   submitAnswer(conn: SqlExecutor, questionId: string, userAnswer: string, isCorrect: boolean | null,
     needsManualGrading: boolean): Question {
@@ -529,7 +574,7 @@ export class QuestionRepo implements QuestionRepository {
           ELSE 'in_progress'
         END,
         updated_at = ?6
-        WHERE id = ?7 AND deleted_at IS NULL`,
+        WHERE id = ?7 AND ${liveQuestion}`,
       [userAnswer, isCorrect === null ? null : isCorrect ? 1 : 0, isCorrect === true ? 1 : 0,
         now, needsManualGrading ? 1 : 0, now, questionId]).changes;
       if (affected === 0) throw notFound(questionId);
@@ -556,7 +601,8 @@ export class QuestionRepo implements QuestionRepository {
         : (current.is_correct === null || current.is_correct === false) && isCorrect ? 1 : 0;
       const submissionUpdated = conn.run(`UPDATE answer_submissions SET is_correct=?1,grading_method=?2,
           updated_at=?3,local_version=COALESCE(local_version,0)+1
-        WHERE id=?4 AND question_id=?5 AND deleted_at IS NULL`,
+        WHERE id=?4 AND question_id=?5 AND deleted_at IS NULL
+          AND EXISTS (SELECT 1 FROM questions WHERE id=?5 AND ${liveQuestion})`,
       [isCorrect, gradingMethod, now, submissionId, questionId]).changes;
       if (submissionUpdated === 0) {
         throw new VfsRepositoryError('VFS_NOT_FOUND', `作答记录不存在或不属于该题目: ${submissionId}`);
@@ -574,7 +620,7 @@ export class QuestionRepo implements QuestionRepository {
             WHEN MAX(0,correct_count+?4)>=2 THEN 'mastered'
             ELSE 'in_progress' END,
           updated_at=?2
-        WHERE id=?3 AND deleted_at IS NULL`,
+        WHERE id=?3 AND ${liveQuestion}`,
       [isCorrect, now, questionId, correctDelta, submissionId]);
       this.finishEdit(conn, questionId);
       const updated = this.getQuestion(conn, questionId);
@@ -588,8 +634,8 @@ export class QuestionRepo implements QuestionRepository {
       conn.run(`UPDATE questions SET status='new',user_answer=NULL,is_correct=NULL,
           attempt_count=0,correct_count=0,last_attempt_at=NULL,ai_feedback=NULL,
           ai_score=NULL,ai_graded_at=NULL,updated_at=?1
-        WHERE exam_id=?2 AND deleted_at IS NULL`, [now, examId]);
-      const ids = conn.all<{ id: string }>('SELECT id FROM questions WHERE exam_id=?1 AND deleted_at IS NULL', [examId])
+        WHERE exam_id=?2 AND deleted_at IS NULL AND ${examVisible('?2')}`, [now, examId]);
+      const ids = conn.all<{ id: string }>(`SELECT id FROM questions WHERE ${liveInExam}`, [examId])
         .map(row => row.id);
       for (const id of ids) {
         this.finishEdit(conn, id);
@@ -597,19 +643,19 @@ export class QuestionRepo implements QuestionRepository {
       // Reset the same questions whose counters changed above. A question
       // already removed from this exam still owns its attempts.
       conn.run(`DELETE FROM answer_submissions WHERE question_id IN (
-        SELECT id FROM questions WHERE exam_id=?1 AND deleted_at IS NULL
+        SELECT id FROM questions WHERE ${liveInExam}
       )`, [examId]);
       return this.refreshStats(conn, examId);
     });
   }
   resetQuestionProgress(conn: SqlExecutor, questionId: string, now: string): string {
     return databaseResult(() => {
-      const examId = conn.pluck<string>('SELECT exam_id FROM questions WHERE id=?1 AND deleted_at IS NULL', [questionId]);
-      if (examId === undefined) throw new VfsRepositoryError('VFS_NOT_FOUND', `${questionId}: not found`);
+      const examId = this.examIdForQuestion(conn, questionId);
+      if (examId === null) throw new VfsRepositoryError('VFS_NOT_FOUND', `${questionId}: not found`);
       const affected = conn.run(`UPDATE questions SET status='new',user_answer=NULL,is_correct=NULL,
           attempt_count=0,correct_count=0,last_attempt_at=NULL,ai_feedback=NULL,
           ai_score=NULL,ai_graded_at=NULL,updated_at=?1
-        WHERE id=?2 AND deleted_at IS NULL`, [now, questionId]).changes;
+        WHERE id=?2 AND ${liveQuestion}`, [now, questionId]).changes;
       if (affected === 0) throw new VfsRepositoryError('VFS_NOT_FOUND', `${questionId}: not found`);
       this.finishEdit(conn, questionId);
       this.deleteSubmissionsByQuestion(conn, questionId);
@@ -622,43 +668,44 @@ export class QuestionRepo implements QuestionRepository {
     const hash = computeQuestionContentHash(loadSyncQuestion(conn, questionId));
     conn.run(`UPDATE questions SET content_hash=?1,updated_at=?2,
         sync_status=CASE WHEN sync_status='synced' THEN 'modified' ELSE sync_status END
-      WHERE id=?3 AND deleted_at IS NULL`, [hash, utcNow(), questionId]);
+      WHERE id=?3 AND ${liveQuestion}`, [hash, utcNow(), questionId]);
   }
   /** `QuestionSyncService::mark_as_modified_with_conn` (question_sync_service.rs:1518-1531)。 */
   markAsModified(conn: SqlExecutor, questionId: string): void {
     databaseResult(() => {
       conn.run(`UPDATE questions SET
         sync_status = CASE WHEN sync_status = 'synced' THEN 'modified' ELSE sync_status END
-        WHERE id = ?1 AND deleted_at IS NULL`, [questionId]);
+        WHERE id = ?1 AND ${liveQuestion}`, [questionId]);
     });
   }
   /** `QuestionSyncService::update_content_hash_with_conn` (question_sync_service.rs:1540-1556)。 */
   updateContentHash(conn: SqlExecutor, questionId: string): string {
     const question = loadSyncQuestion(conn, questionId);
     const hash = computeQuestionContentHash(question);
-    databaseResult(() => conn.run('UPDATE questions SET content_hash = ?1 WHERE id = ?2', [hash, questionId]));
+    const changed = databaseResult(() => conn.run(`UPDATE questions SET content_hash = ?1 WHERE id = ?2 AND ${liveQuestion}`, [hash, questionId]).changes);
+    if (!changed) throw notFound(questionId);
     return hash;
   }
   /** `pipeline.rs:596-601` Grade 分支：原始 SQLite 错误不包装，调用方补 `保存 AI 反馈失败: …`。 */
   updateAiFeedback(conn: SqlExecutor, questionId: string, feedback: string, score: number | null, now: string): number {
     return conn.run(`UPDATE questions SET ai_feedback = ?1, ai_score = ?2, ai_graded_at = ?3, updated_at = ?3
-      WHERE id = ?4 AND deleted_at IS NULL`, [feedback, score, now, questionId]).changes;
+      WHERE id = ?4 AND ${liveQuestion}`, [feedback, score, now, questionId]).changes;
   }
   /** `pipeline.rs:602-607` Analyze 分支：不写 ai_score；错误同上不包装。 */
   updateAiAnalysis(conn: SqlExecutor, questionId: string, feedback: string, now: string): number {
     return conn.run(`UPDATE questions SET ai_feedback = ?1, ai_graded_at = ?2, updated_at = ?2
-      WHERE id = ?3 AND deleted_at IS NULL`, [feedback, now, questionId]).changes;
+      WHERE id = ?3 AND ${liveQuestion}`, [feedback, now, questionId]).changes;
   }
   deleteQuestion(conn: SqlExecutor, id: string): void {
     databaseResult(() => {
       const examId = this.examIdForQuestion(conn, id);
-      if (conn.run('UPDATE questions SET deleted_at=?1,updated_at=?1 WHERE id=?2 AND deleted_at IS NULL', [utcNow(), id]).changes === 0) throw notFound(id);
+      if (conn.run(`UPDATE questions SET deleted_at=?1,updated_at=?1 WHERE id=?2 AND ${liveQuestion}`, [utcNow(), id]).changes === 0) throw notFound(id);
       if (examId !== null) this.invalidateExamContentIndex(conn, examId);
     });
   }
   deleteQuestionIfVersion(conn: SqlExecutor, id: string, expected: string): void {
     databaseResult(() => {
-      if (conn.run('UPDATE questions SET deleted_at=?1,updated_at=?1 WHERE id=?2 AND deleted_at IS NULL AND updated_at=?3', [utcNow(), id, expected]).changes !== 0) return;
+      if (conn.run(`UPDATE questions SET deleted_at=?1,updated_at=?1 WHERE id=?2 AND ${liveQuestion} AND updated_at=?3`, [utcNow(), id, expected]).changes !== 0) return;
       const current = this.getQuestion(conn, id);
       if (current) {
         logWarn(`[VFS::QuestionRepo] Optimistic lock conflict for question ${id}: expected updated_at='${expected}', actual='${current.updated_at}'`);
@@ -675,7 +722,7 @@ export class QuestionRepo implements QuestionRepository {
           for (const id of ids) {
             const examId = this.examIdForQuestion(conn, id);
             if (examId !== null) examIds.add(examId);
-            deleted += conn.run('UPDATE questions SET deleted_at=?1,updated_at=?1 WHERE id=?2 AND deleted_at IS NULL', [time, id]).changes;
+            deleted += conn.run(`UPDATE questions SET deleted_at=?1,updated_at=?1 WHERE id=?2 AND ${liveQuestion}`, [time, id]).changes;
           }
           for (const examId of examIds) this.invalidateExamContentIndex(conn, examId);
           return deleted;
@@ -687,10 +734,10 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   countQuestions(conn: SqlExecutor, examId: string): number {
-    return databaseResult(() => conn.one<{ n: number }>('SELECT COUNT(*) AS n FROM questions WHERE exam_id=?1 AND deleted_at IS NULL', [examId]).n);
+    return databaseResult(() => conn.one<{ n: number }>(`SELECT COUNT(*) AS n FROM questions WHERE ${liveInExam}`, [examId]).n);
   }
   countByType(conn: SqlExecutor, examId: string): Record<string, number> {
-    return databaseResult(() => Object.fromEntries(conn.all<{ question_type: string; n: number }>('SELECT question_type,COUNT(*) AS n FROM questions WHERE exam_id=?1 AND deleted_at IS NULL GROUP BY question_type', [examId]).map(r => [r.question_type, Math.max(0, r.n) >>> 0])));
+    return databaseResult(() => Object.fromEntries(conn.all<{ question_type: string; n: number }>(`SELECT question_type,COUNT(*) AS n FROM questions WHERE ${liveInExam} GROUP BY question_type`, [examId]).map(r => [r.question_type, Math.max(0, r.n) >>> 0])));
   }
   randomQuestionIds(conn: SqlExecutor, examId: string, filters: QuestionFilters, exclude: readonly string[], before: string | null, limit: number): string[] {
     return databaseResult(() => {
@@ -709,16 +756,20 @@ export class QuestionRepo implements QuestionRepository {
   recordHistory(conn: SqlExecutor, questionId: string, field: string, oldValue: string | null, newValue: string | null, operator: string, reason: string | null): QuestionHistory {
     return databaseResult(() => {
       const result = { id: `qh_${nanoid(10)}`, question_id: questionId, field_name: field, old_value: oldValue, new_value: newValue, operator, reason, created_at: utcNow() };
-      conn.run('INSERT INTO question_history(id,question_id,field_name,old_value,new_value,operator,reason,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)', Object.values(result));
+      const inserted = conn.run(`INSERT INTO question_history(id,question_id,field_name,old_value,new_value,operator,reason,created_at)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE ${historyVisible('?2')}`, Object.values(result)).changes;
+      if (!inserted) throw notFound(questionId);
       return result;
     });
   }
   getHistory(conn: SqlExecutor, questionId: string, limit: number | null = null): QuestionHistory[] {
-    return databaseResult(() => conn.all<QuestionHistory>('SELECT id,question_id,field_name,old_value,new_value,operator,reason,created_at FROM question_history WHERE question_id=?1 ORDER BY created_at DESC,id ASC LIMIT ?2', [questionId, limit ?? 100]));
+    return databaseResult(() => conn.all<QuestionHistory>(`SELECT id,question_id,field_name,old_value,new_value,operator,reason,created_at
+      FROM question_history WHERE question_id=?1 AND ${historyVisible('?1')} ORDER BY created_at DESC,id ASC LIMIT ?2`, [questionId, limit ?? 100]));
   }
   getStats(conn: SqlExecutor, examId: string): QuestionBankStats | null {
-    return databaseResult(() => {
-      const saved = conn.get<QuestionBankStats>('SELECT exam_id,total_count,new_count,in_progress_count,mastered_count,review_count,total_attempts,total_correct,correct_rate,updated_at FROM question_bank_stats WHERE exam_id=?1', [examId]);
+    return readSnapshot(conn, () => {
+      const saved = conn.get<QuestionBankStats>(`SELECT exam_id,total_count,new_count,in_progress_count,mastered_count,review_count,total_attempts,total_correct,correct_rate,updated_at
+        FROM question_bank_stats WHERE exam_id=?1 AND ${examVisible('?1')}`, [examId]);
       const totals = questionTotals(conn, examId);
       if (!saved && totals.total_count === 0) return null;
       if (saved && (Object.keys(totals) as (keyof typeof totals)[]).every(key => totals[key] === saved[key])) return saved;
@@ -729,7 +780,10 @@ export class QuestionRepo implements QuestionRepository {
     return databaseResult(() => {
       const result: QuestionBankStats = { ...questionTotals(conn, examId), updated_at: utcNow() };
       const keys = Object.keys(result);
-      conn.run(`INSERT INTO question_bank_stats(${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')}) ON CONFLICT(exam_id) DO UPDATE SET ${keys.slice(1).map(k => `${k}=excluded.${k}`).join(',')}`, Object.values(result));
+      const changed = conn.run(`INSERT INTO question_bank_stats(${keys.join(',')})
+        SELECT ${keys.map((_, i) => `?${i + 1}`).join(',')} WHERE ${examVisible('?1')}
+        ON CONFLICT(exam_id) DO UPDATE SET ${keys.slice(1).map(k => `${k}=excluded.${k}`).join(',')}`, Object.values(result)).changes;
+      if (!changed) throw examNotFound(examId);
       return result;
     });
   }
@@ -743,17 +797,21 @@ export class QuestionRepo implements QuestionRepository {
         // (question_id, client_request_id) slot. Release just that retired
         // attempt inside the normal submission transaction, as reset does.
         conn.run(`DELETE FROM answer_submissions WHERE question_id=?1
-          AND client_request_id=?2 AND deleted_at IS NOT NULL`, [questionId, normalized]);
+          AND client_request_id=?2 AND deleted_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM questions WHERE id=?1 AND ${liveQuestion})`, [questionId, normalized]);
       }
       if (questionSnapshot === null && materialSnapshot === null) [questionSnapshot, materialSnapshot] = this.buildSubmissionSnapshots(conn, questionId);
       const id = `as_${nanoid(10)}`;
-      conn.run(`INSERT INTO answer_submissions(id,question_id,user_answer,is_correct,grading_method,submitted_at,client_request_id,question_snapshot_json,material_snapshot_json)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)`, [id, questionId, userAnswer, isCorrect, gradingMethod, utcNow(), normalized, questionSnapshot, materialSnapshot]);
+      const inserted = conn.run(`INSERT INTO answer_submissions(id,question_id,user_answer,is_correct,grading_method,submitted_at,client_request_id,question_snapshot_json,material_snapshot_json)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 FROM questions WHERE id=?2 AND ${liveQuestion}`,
+      [id, questionId, userAnswer, isCorrect, gradingMethod, utcNow(), normalized, questionSnapshot, materialSnapshot]).changes;
+      if (!inserted) throw notFound(questionId);
       return id;
     });
   }
   getSubmissionSnapshot(conn: SqlExecutor, id: string): SubmissionSnapshot | null {
-    return databaseResult(() => conn.get<SubmissionSnapshot>('SELECT id AS submission_id,question_snapshot_json,material_snapshot_json FROM answer_submissions WHERE id=?1', [id]) ?? null);
+    return databaseResult(() => conn.get<SubmissionSnapshot>(`SELECT id AS submission_id,question_snapshot_json,material_snapshot_json
+      FROM answer_submissions WHERE id=?1 AND ${historyVisible('answer_submissions.question_id')}`, [id]) ?? null);
   }
   buildSubmissionSnapshots(conn: SqlExecutor, id: string): [string | null, string | null] {
     const q = this.getQuestion(conn, id);
@@ -764,20 +822,24 @@ export class QuestionRepo implements QuestionRepository {
       answer_origin: q.answer_origin, question_updated_at: q.updated_at }), JSON.stringify({ materials: q.materials })];
   }
   getSubmissions(conn: SqlExecutor, id: string, limit: number): AnswerSubmission[] {
-    return databaseResult(() => mapSkippingErrors(conn.all(`SELECT ${submissionColumns} FROM answer_submissions WHERE question_id=?1 AND deleted_at IS NULL ORDER BY submitted_at DESC LIMIT ?2`, [id, limit]), submission));
+    // Same-second legacy attempts must agree with applySubmissionVerdict's latest-row guard.
+    return databaseResult(() => mapSkippingErrors(conn.all(`SELECT ${submissionColumns} FROM answer_submissions
+      WHERE ${questionSubmissions} ORDER BY submitted_at DESC, rowid DESC LIMIT ?2`, [id, limit]), submission));
   }
   getSubmissionsWithSnapshots(conn: SqlExecutor, id: string, limit: number): [AnswerSubmission, SubmissionSnapshot][] {
-    return databaseResult(() => mapSkippingErrors(conn.all(`SELECT ${submissionColumns},question_snapshot_json,material_snapshot_json FROM answer_submissions WHERE question_id=?1 AND deleted_at IS NULL ORDER BY submitted_at DESC LIMIT ?2`, [id, limit]), row => [submission(row), { submission_id: row.id as string, question_snapshot_json: row.question_snapshot_json as string | null, material_snapshot_json: row.material_snapshot_json as string | null }]));
+    return databaseResult(() => mapSkippingErrors(conn.all(`SELECT ${submissionColumns},question_snapshot_json,material_snapshot_json
+      FROM answer_submissions WHERE ${questionSubmissions} ORDER BY submitted_at DESC, rowid DESC LIMIT ?2`, [id, limit]), row => [submission(row), { submission_id: row.id as string, question_snapshot_json: row.question_snapshot_json as string | null, material_snapshot_json: row.material_snapshot_json as string | null }]));
   }
   getSubmissionByClientRequest(conn: SqlExecutor, id: string, requestId: string): AnswerSubmission | null {
     return databaseResult(() => {
-      const row = conn.get(`SELECT ${submissionColumns} FROM answer_submissions WHERE question_id=?1 AND client_request_id=?2 AND deleted_at IS NULL ORDER BY submitted_at DESC LIMIT 1`, [id, requestId]);
+      const row = conn.get(`SELECT ${submissionColumns} FROM answer_submissions WHERE ${questionSubmissions} AND client_request_id=?2 ORDER BY submitted_at DESC LIMIT 1`, [id, requestId]);
       return row ? submission(row) : null;
     });
   }
   getSubmissionById(conn: SqlExecutor, submissionId: string): AnswerSubmission | null {
     return databaseResult(() => {
-      const row = conn.get(`SELECT ${submissionColumns} FROM answer_submissions WHERE id=?1 AND deleted_at IS NULL`, [submissionId]);
+      const row = conn.get(`SELECT ${submissionColumns} FROM answer_submissions WHERE id=?1 AND deleted_at IS NULL
+        AND ${historyVisible('answer_submissions.question_id')}`, [submissionId]);
       return row ? submission(row) : null;
     });
   }
@@ -788,11 +850,11 @@ export class QuestionRepo implements QuestionRepository {
           SELECT s.question_id AS question_id,CASE WHEN s.is_correct=1 THEN 1 ELSE 0 END AS correct
           FROM answer_submissions s
           INNER JOIN questions q ON q.id=s.question_id
-          WHERE q.exam_id=?1 AND q.deleted_at IS NULL AND s.deleted_at IS NULL AND DATE(s.submitted_at,'localtime')=?2
+          WHERE q.exam_id=?1 AND q.deleted_at IS NULL AND ${examVisible('?1')} AND s.deleted_at IS NULL AND DATE(s.submitted_at,'localtime')=?2
           UNION ALL
           SELECT q.id AS question_id,CASE WHEN q.is_correct=1 THEN 1 ELSE 0 END AS correct
           FROM questions q
-          WHERE q.exam_id=?1 AND q.deleted_at IS NULL AND q.last_attempt_at IS NOT NULL
+          WHERE q.exam_id=?1 AND q.deleted_at IS NULL AND ${examVisible('?1')} AND q.last_attempt_at IS NOT NULL
             AND DATE(q.last_attempt_at,'localtime')=?2
             AND NOT EXISTS (SELECT 1 FROM answer_submissions s2 WHERE s2.question_id=q.id AND s2.deleted_at IS NULL)
         ) GROUP BY question_id`, [examId, date]);
@@ -800,12 +862,14 @@ export class QuestionRepo implements QuestionRepository {
     });
   }
   updateSubmissionCorrect(conn: SqlExecutor, id: string, correct: boolean, method: string): void {
-    databaseResult(() => conn.run('UPDATE answer_submissions SET is_correct=?1,grading_method=?2 WHERE id=?3 AND deleted_at IS NULL', [correct, method, id]));
+    databaseResult(() => conn.run(`UPDATE answer_submissions SET is_correct=?1,grading_method=?2 WHERE id=?3 AND deleted_at IS NULL
+      AND ${historyVisible('answer_submissions.question_id')}`, [correct, method, id]));
   }
   deleteSubmissionsByQuestion(conn: SqlExecutor, id: string): number {
-    return databaseResult(() => conn.run('DELETE FROM answer_submissions WHERE question_id=?1', [id]).changes);
+    return databaseResult(() => conn.run(`DELETE FROM answer_submissions WHERE question_id=?1 AND ${historyVisible('?1')}`, [id]).changes);
   }
   deleteSubmissionsByExam(conn: SqlExecutor, id: string): number {
-    return databaseResult(() => conn.run('DELETE FROM answer_submissions WHERE question_id IN (SELECT id FROM questions WHERE exam_id=?1)', [id]).changes);
+    return databaseResult(() => conn.run(`DELETE FROM answer_submissions WHERE ${examVisible('?1')}
+      AND question_id IN (SELECT id FROM questions WHERE exam_id=?1)`, [id]).changes);
   }
 }

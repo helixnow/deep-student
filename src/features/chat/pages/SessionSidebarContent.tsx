@@ -53,6 +53,8 @@ import {
 } from '@/components/layout/mobileDrawerStyles';
 import { openArchivedSessionsSettings } from '@/utils/pendingSettingsTab';
 import { ChatErrorBoundary } from '../components/ChatErrorBoundary';
+import { SessionListLoadError } from '@/components/sidebar/SessionListLoadError';
+import { selectSessionListFailure, useSessionListStore } from '../stores/sessionListStore';
 import { SidebarFilterMenu } from '../components/SidebarFilterMenu';
 import { compareSessionsForSidebar, isSessionPinned, isSuperAgentSession } from '../utils/sessionPin';
 import { useSuperSessionEntry } from '../superSession/useSuperSessionEntry';
@@ -193,8 +195,12 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   const prefersReducedMotion = useReducedMotion();
   const isTouchPrimary = useMediaQuery('(pointer: coarse)') || isMobilePlatform();
 
+  const listFailure = useSessionListStore(selectSessionListFailure);
+  const refresh = useSessionListStore(state => state.refresh);
   const normalizedSearchQuery = searchQuery.trim().toLowerCase();
   const isSearching = normalizedSearchQuery.length > 0;
+  const searchInput = React.useRef<HTMLInputElement>(null);
+  const [searchCollapsed, setSearchCollapsed] = React.useState<Set<string>>(new Set());
 
   const [pendingArchiveGroupId, setPendingArchiveGroupId] = React.useState<string | null>(null);
   const archiveConfirmTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -247,6 +253,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   const handleSearchChange = React.useCallback((value: string) => {
     resetDeleteConfirmation();
     clearArchiveConfirm();
+    setSearchCollapsed((current) => current.size ? new Set() : current);
     setSearchQuery(value);
   }, [clearArchiveConfirm, resetDeleteConfirmation, setSearchQuery]);
 
@@ -402,28 +409,15 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     }
   }, [expandedGroupIds]);
 
+  const selectedFolder = currentSession ? currentSession.groupId || 'ungrouped' : undefined;
+  const firstFolder = !currentSession && !isSearching ? visibleGroups[0]?.id : undefined;
   React.useEffect(() => {
     setExpandedGroupIds((current) => {
-      const next = new Set(current);
-      let changed = false;
-      const currentGroupId = currentSession?.groupId;
-
-      if (currentGroupId && !next.has(currentGroupId)) {
-        next.add(currentGroupId);
-        changed = true;
-      } else if (!currentGroupId && currentSession) {
-        if (!next.has('ungrouped')) {
-          next.add('ungrouped');
-          changed = true;
-        }
-      } else if (!currentGroupId && next.size === 0 && visibleGroups[0]) {
-        next.add(visibleGroups[0].id);
-        changed = true;
-      }
-
-      return changed ? next : current;
+      const id = selectedFolder ?? (current.size === 0 ? firstFolder : undefined);
+      if (!id || current.has(id)) return current;
+      return new Set(current).add(id);
     });
-  }, [currentSession, visibleGroups]);
+  }, [currentSessionId, selectedFolder, firstFolder]);
 
   const handleCreateSession = React.useCallback(() => {
     setViewMode('sidebar');
@@ -455,7 +449,8 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   }, [createScopedSession, setActiveSpace, setSessionSheetOpen, setViewMode]);
 
   const toggleGroup = React.useCallback((groupId: string) => {
-    setExpandedGroupIds((current) => {
+    const update = isSearching ? setSearchCollapsed : setExpandedGroupIds;
+    update((current) => {
       const next = new Set(current);
       if (next.has(groupId)) {
         next.delete(groupId);
@@ -464,7 +459,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
       }
       return next;
     });
-  }, []);
+  }, [isSearching]);
 
   const handleFolderHeaderClick = React.useCallback((folderId: string, group?: SessionGroup) => {
     if (folderId === 'ungrouped') {
@@ -530,7 +525,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     group?: SessionGroup,
   ) => {
     const isInboxRow = id === 'ungrouped';
-    const isExpanded = isSearching || expandedGroupIds.has(id);
+    const isExpanded = isSearching ? !searchCollapsed.has(id) : expandedGroupIds.has(id);
     const nonPinnedSessions = sessionsForFolder.filter((session) => !isSessionPinned(session) && isListedAsRegularSession(session));
     const folderSessionCount = isInboxRow
       ? ungroupedTotalCount
@@ -766,6 +761,8 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
         )}
 
         <div
+          aria-hidden={!isExpanded}
+          {...(!isExpanded ? { inert: '' } : {})}
           className={cn(
             'grid transition-[grid-template-rows,opacity] duration-200 ease-[var(--panel-ease)]',
             isExpanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
@@ -805,7 +802,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
 
   const renderStudySidebarContent = (unified = false) => {
     if (isInitialLoading) {
-      return null;
+      return <div role="status" className="px-3 py-4 text-sm text-muted-foreground">{t('page.loading')}</div>;
     }
 
     const ungroupedNonPinned = ungroupedSessions.filter((session) => !isSessionPinned(session) && isListedAsRegularSession(session));
@@ -821,11 +818,11 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
     const hasAnySearchResult = Boolean(visibleSuperSession)
       || pinnedSessions.length > 0
       || filteredVisibleGroups.length > 0
-      || ungroupedNonPinned.length > 0;
+      || (shouldShowInboxRow && (ungroupedNonPinned.length > 0 || hasMoreSessions));
 
     if (isSearching && !hasAnySearchResult) {
       return (
-        <div className="px-3 py-6 text-center text-ui text-muted-foreground">
+        <div role="status" className="px-3 py-6 text-center text-ui text-muted-foreground">
           {t('browser.noResults')}
         </div>
       );
@@ -848,7 +845,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
         ? fallbackUngrouped
         : 'Inbox');
 
-    const ungroupedFolder = shouldShowInboxRow && (ungroupedNonPinned.length > 0 || !isSearching) ? (
+    const ungroupedFolder = shouldShowInboxRow && (ungroupedNonPinned.length > 0 || hasMoreSessions || !isSearching) ? (
       <div
         data-testid="sidebar-inbox-pinned"
         className={unified ? 'pb-0.5' : 'border-b border-border/35 pb-1.5'}
@@ -868,7 +865,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
               className="w-full justify-start gap-2 rounded-2xl px-3 text-ui font-normal text-[color:var(--sidebar-muted)] hover:text-[color:var(--sidebar-foreground)]"
             >
               {isLoadingMore && <CircleNotch size={14} className="animate-spin" aria-hidden="true" />}
-              <span>{t('page.loadMore')}</span>
+              <span>{isLoadingMore ? t('page.loading') : t('page.loadMore')}</span>
             </DsButton>
           ) : undefined,
         )}
@@ -978,11 +975,14 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
           aria-hidden="true"
         />
         <Input
+          ref={searchInput}
           type="search"
           value={searchQuery}
           onChange={(event) => handleSearchChange(event.target.value)}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === 'Escape' && searchQuery) {
+              event.preventDefault();
               event.stopPropagation();
               handleSearchChange('');
             }
@@ -993,7 +993,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
             unified
               ? 'h-11 min-h-0 w-full rounded-xl border border-[color:var(--shell-navigation-border)] bg-[color:var(--interactive-hover)] pl-10 pr-9 text-base shadow-none'
               : 'h-9 [@media(pointer:coarse)]:h-11 min-h-0 w-full rounded-xl border border-border/80 bg-muted/50 pl-9 pr-9 text-sm [@media(pointer:coarse)]:text-base shadow-none',
-            'text-[color:var(--sidebar-foreground)] placeholder:text-[color:var(--sidebar-muted)]',
+            'text-[color:var(--sidebar-foreground)] placeholder:text-[color:var(--sidebar-muted)] [&::-webkit-search-cancel-button]:appearance-none [@media(pointer:coarse)]:pr-11',
             'transition-colors duration-150 focus:border-primary/40 focus:bg-background'
           )}
         />
@@ -1002,9 +1002,12 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
             variant="ghost"
             size="icon"
             iconOnly
-            className="absolute right-1.5 top-1/2 h-7 w-7 -translate-y-1/2"
+            className="absolute right-1.5 top-1/2 h-7 w-7 -translate-y-1/2 [@media(pointer:coarse)]:right-0 [@media(pointer:coarse)]:!size-11"
             aria-label={t('page.clearSearch')}
-            onClick={() => handleSearchChange('')}
+            onClick={() => {
+              handleSearchChange('');
+              searchInput.current?.focus();
+            }}
           >
             <X size={14} />
           </DsButton>
@@ -1045,7 +1048,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
   ), [handleOpenBrowser, t]);
 
   const buildSessionSidebarBody = (unified: boolean, includeUnifiedHeader = true) => {
-    const shouldShowSearch = !unified || sessions.length >= 6 || searchQuery.length > 0;
+    const shouldShowSearch = !unified || sessions.length >= 6 || hasMoreSessions || searchQuery.length > 0;
     const shouldRenderUnifiedHeader = unified && includeUnifiedHeader;
     const body = (
       <div className={cn('space-y-2.5 pb-1', unified ? (shouldRenderUnifiedHeader ? 'pt-1.5' : 'pt-1') : 'pt-1')}>
@@ -1057,6 +1060,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
           </nav>
         ) : null}
         {!isInitialLoading && shouldShowSearch && renderSearchInput(unified)}
+        {!isInitialLoading && <SessionListLoadError failure={listFailure} onRetry={refresh} />}
         {renderStudySidebarContent(unified)}
       </div>
     );
@@ -1076,7 +1080,7 @@ export function useSessionSidebarContent(deps: UseSessionSidebarContentDeps) {
             dropAnimation={{ duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
           >
             {activeDragSession ? (
-              <div className="pointer-events-none">
+              <div className="pointer-events-none" aria-hidden="true" {...{ inert: '' }}>
                 {renderSessionItem(activeDragSession)}
               </div>
             ) : null}

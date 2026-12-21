@@ -16,12 +16,15 @@ import { Slot } from '@radix-ui/react-slot';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { cn } from '../../../lib/utils';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { Check as PhosphorCheck, CaretRight, MagnifyingGlass } from '@phosphor-icons/react';
 import { CustomScrollArea } from '../../custom-scroll-area';
 import { useOverlayCoordinator } from '../../shared/OverlayCoordinator';
 import { useNestedOverlayZ } from '../../shared/OverlayLayer';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
-import { menuBounds, subscribeMenuBounds } from '../menuBounds';
+import { registerBackHandler, BACK_PRIORITY } from '@/platform/navigation/backHandlers';
+import { isBackTargetActive, isMouseBack } from '@/platform/navigation/backTarget';
+import { subscribeMenuBounds } from '../menuBounds';
+import { aboveMenuOwner, fitMenuWidth, menuPortal, menuSpace, trackMenuAnchor } from './menuPlacement';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { addVisualViewportChangeListener, getVisualViewportSize } from '../visualViewport';
 import { registerOverlayDismiss } from '../overlayDismiss';
@@ -45,8 +48,9 @@ interface AppMenuContextValue {
   mode: 'dropdown' | 'context';
   position: { x: number; y: number };
   setPosition: (pos: { x: number; y: number }) => void;
-  /** Keyboard open focuses the first item; pointer open keeps focus on the menu shell. */
-  openIntentRef: React.MutableRefObject<'keyboard' | 'pointer'>;
+  /** ArrowUp enters at the end. Pointer open keeps focus on the menu shell. */
+  openIntentRef: React.MutableRefObject<'keyboard' | 'last' | 'pointer'>;
+  openerRef: React.RefObject<HTMLElement>;
   /** 浮层归属 ownerId：非 null 时菜单打开会向 OverlayCoordinator 登记归属。 */
   overlayOwnerId: string | null;
 }
@@ -81,6 +85,95 @@ function isCheckedMenuItem(item: HTMLElement): boolean {
     item.getAttribute('aria-checked') === 'true' ||
     item.classList.contains('app-menu-item-checked')
   );
+}
+
+const menuItemSelector = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], .app-menu-item button';
+const unavailableSelector = '[disabled], [aria-disabled="true"], [inert], [hidden], [aria-hidden="true"]';
+
+function enabledMenuItems(menu: HTMLElement | null) {
+  if (!menu) return [];
+  return Array.from(menu.querySelectorAll<HTMLElement>(menuItemSelector)).filter(
+    item => !item.closest(unavailableSelector) && item.closest('[role="menu"]') === menu
+      && item.checkVisibility?.({ visibilityProperty: true }) !== false,
+  );
+}
+
+/** Child components can replace their own rows without rerendering the shell.
+ * Keep the next key in this level, without activating a neighbour by accident. */
+function useMenuFocusRecovery(ref: React.RefObject<HTMLElement> | undefined, open: boolean) {
+  React.useLayoutEffect(() => {
+    const menu = ref?.current;
+    if (!open || !menu || typeof MutationObserver === 'undefined') return;
+    let focused = menu.contains(document.activeElement) ? document.activeElement : null;
+    const disconnect = registerEventEntries([
+      { target: menu, type: 'focusin', listener: () => { focused = document.activeElement; } },
+      { target: menu, type: 'focusout', listener: event => {
+        if ((event as FocusEvent).relatedTarget) focused = null;
+      } },
+    ]);
+    const observer = new MutationObserver(() => {
+      if (!focused || focused === menu || !menu.isConnected) return;
+      if (document.activeElement !== focused && document.activeElement !== document.body) return;
+      if (menu.contains(focused) && !focused.closest(unavailableSelector)) return;
+      menu.focus({ preventScroll: true });
+    });
+    observer.observe(menu, {
+      subtree: true, childList: true, attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'aria-hidden', 'inert'],
+    });
+    return () => {
+      disconnect();
+      observer.disconnect();
+    };
+  }, [open, ref]);
+}
+
+function revealMenuItem(item: HTMLElement) {
+  item.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+}
+
+// 右键和长按菜单的触发器可能是整行，本身不可聚焦。优先还给实际发起操作的控件。
+function restoreMenuFocus(container: HTMLElement | null, opener: HTMLElement | null) {
+  if (!container) return;
+  const target = opener && container.contains(opener) && !opener.matches(':disabled')
+    ? opener
+    : container.querySelector<HTMLElement>(
+      'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex]:not([tabindex="-1"]), [contenteditable="true"]',
+    );
+  target?.focus({ preventScroll: true });
+}
+
+function useRevealOnResize(
+  ref: React.RefObject<HTMLElement> | undefined,
+  size: { availableHeight: number; availableWidth: number } | null,
+) {
+  React.useLayoutEffect(() => {
+    const active = document.activeElement;
+    const menu = ref?.current;
+    if (active instanceof HTMLElement && menu && active !== menu && menu.contains(active)) revealMenuItem(active);
+  }, [ref, size?.availableHeight, size?.availableWidth]);
+}
+
+function focusMenuItem(item: HTMLElement) {
+  item.focus({ preventScroll: true });
+  revealMenuItem(item);
+}
+
+/** Portal siblings have independent roving focus, including secondary buttons in a row. */
+function navigateMenu(event: React.KeyboardEvent<HTMLDivElement>) {
+  const key = event.key;
+  if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') return;
+  // A loading or empty submenu must not move focus in the parent portal.
+  event.stopPropagation();
+  const items = enabledMenuItems(event.currentTarget);
+  if (!items.length) return;
+  const active = document.activeElement?.closest<HTMLElement>(menuItemSelector);
+  const current = active ? items.indexOf(active) : -1;
+  const checked = current < 0 ? items.findIndex(isCheckedMenuItem) : -1;
+  const next = key === 'Home' ? 0 : key === 'End' ? items.length - 1
+    : current >= 0 ? current + (key === 'ArrowDown' ? 1 : -1)
+    : checked >= 0 ? checked : key === 'ArrowDown' ? 0 : items.length - 1;
+  event.preventDefault();
+  focusMenuItem(items[(next + items.length) % items.length]);
 }
 
 /** 识别直接或间接会渲染 <button> 的 React 节点，防止 <button> 嵌套 <button>（validateDOMNesting）。 */
@@ -157,18 +250,34 @@ export function AppMenu({ open, onOpenChange, mode = 'dropdown', overlayOwnerId,
     [dismissTooltips, isControlled, onOpenChange]
   );
 
+  const containerRef = React.useRef<HTMLDivElement | null>(null);
   const handleKeyDown = React.useCallback(
     (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented && !isComposingKeyEvent(event)) {
+        if (!isBackTargetActive(containerRef.current)) return;
+        event.preventDefault();
         setOpen(false);
       }
     },
     [setOpen]
   );
 
-  const containerRef = React.useRef<HTMLDivElement | null>(null);
   const contentRef = React.useRef<HTMLDivElement | null>(null);
-  const openIntentRef = React.useRef<'keyboard' | 'pointer'>('pointer');
+  const openIntentRef = React.useRef<'keyboard' | 'last' | 'pointer'>('pointer');
+  const openerRef = React.useRef<HTMLElement | null>(null);
+  React.useLayoutEffect(() => {
+    const active = document.activeElement;
+    if (actualOpen) {
+      openerRef.current = active instanceof HTMLElement && containerRef.current?.contains(active) ? active : null;
+      return;
+    }
+    // A selection may hand focus to a dialog or editor. Only reclaim focus
+    // still inside this menu (including a portal submenu) during its exit.
+    if (contentRef.current && active?.closest(`[data-app-menu-id="${menuId}"]`) && isBackTargetActive(containerRef.current)) {
+      restoreMenuFocus(containerRef.current, openerRef.current);
+    }
+    openerRef.current = null;
+  }, [actualOpen, menuId]);
 
   React.useEffect(() => {
     if (!actualOpen) return;
@@ -177,7 +286,9 @@ export function AppMenu({ open, onOpenChange, mode = 'dropdown', overlayOwnerId,
 
   // 📱 Android 返回键：AppMenu 是自绘浮层（非 Radix），协调器的 Escape 兜底
   // 探测不到它；在根组件统一注册 overlay 级 handler，菜单打开时返回键先关菜单。
-  // 桌面端注册无副作用（handleAndroidBack 仅由 Android native 桥调用）。
+  // 父组件重渲染更换 onOpenChange 时保留打开顺序，不能越过后开的子菜单、确认框。
+  const setOpenRef = React.useRef(setOpen);
+  React.useLayoutEffect(() => { setOpenRef.current = setOpen; }, [setOpen]);
   React.useEffect(() => {
     if (!actualOpen) return;
     return registerBackHandler(() => {
@@ -186,14 +297,17 @@ export function AppMenu({ open, onOpenChange, mode = 'dropdown', overlayOwnerId,
       // 内容层 portal 到 body / overlay 容器，反映不了宿主视图的隐藏态。
       const el = containerRef.current;
       if (!el || el.closest('[inert]') || el.offsetParent === null) return false;
-      setOpen(false);
+      if (!isBackTargetActive(el)) return false;
+      setOpenRef.current(false);
+      restoreMenuFocus(el, openerRef.current);
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [actualOpen, setOpen]);
+  }, [actualOpen]);
 
   React.useEffect(() => {
     if (!actualOpen) return;
     const handlePress = (event: Event) => {
+      if (isMouseBack(event)) return;
       const target = event.target as Node;
       const targetElement = target instanceof Element ? target : null;
       if (targetElement?.closest(`[data-app-menu-id="${menuId}"]`)) return;
@@ -220,7 +334,7 @@ export function AppMenu({ open, onOpenChange, mode = 'dropdown', overlayOwnerId,
   }, [actualOpen, mode, setOpen]);
 
   return (
-    <AppMenuContext.Provider value={{ open: actualOpen, setOpen, triggerRef: containerRef, contentRef, menuId, mode, position, setPosition, openIntentRef, overlayOwnerId: resolvedOverlayOwnerId }}>
+    <AppMenuContext.Provider value={{ open: actualOpen, setOpen, triggerRef: containerRef, contentRef, menuId, mode, position, setPosition, openIntentRef, openerRef, overlayOwnerId: resolvedOverlayOwnerId }}>
       <div ref={containerRef} className={cn('app-menu-root relative inline-flex', className)}>
         {children}
       </div>
@@ -294,10 +408,19 @@ export const AppMenuTrigger = React.forwardRef<HTMLElement, AppMenuTriggerProps>
 
   const handleTriggerKeyDown = (e: React.KeyboardEvent) => {
     onKeyDown?.(e as React.KeyboardEvent<HTMLElement>);
-    if (e.defaultPrevented) return;
+    if (e.defaultPrevented || isComposingKeyEvent(e)) return;
+    // 进场两帧内焦点仍在入口，不能让外层 Popover 先收到这次 Escape。
+    if (ctx.open && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      ctx.setOpen(false);
+      return;
+    }
     const keyboardContext = e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10');
     if (ctx.mode === 'context' && keyboardContext) {
+      if (touchMenu && isMenuControl(e)) return;
       e.preventDefault();
+      e.stopPropagation();
       const rect = e.currentTarget.getBoundingClientRect();
       ctx.setPosition({
         x: rect.left + Math.min(16, rect.width / 2),
@@ -309,10 +432,10 @@ export const AppMenuTrigger = React.forwardRef<HTMLElement, AppMenuTriggerProps>
     }
     if (
       ctx.mode === 'dropdown' &&
-      (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ')
+      (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ')
     ) {
       e.preventDefault();
-      ctx.openIntentRef.current = 'keyboard';
+      ctx.openIntentRef.current = e.key === 'ArrowUp' ? 'last' : 'keyboard';
       ctx.setOpen(true);
     }
   };
@@ -385,18 +508,24 @@ export function AppMenuContent({
     top: number;
     left: number;
     origin: 'top' | 'bottom';
+    originX: number;
+    availableWidth: number;
+    inlineLimit?: number;
     availableHeight: number;
+    ownerZ?: number;
     /** 下拉菜单上下都放不下时被限高（内部滚动） */
     constrained?: boolean;
-  }>({ top: 0, left: 0, origin: 'top', availableHeight: 0 });
+  }>({ top: 0, left: 0, origin: 'top', originX: 0, availableWidth: 0, availableHeight: 0 });
   const [internalSearchValue, setInternalSearchValue] = React.useState('');
   const menuViewport = React.useRef<HTMLDivElement>(null);
   const fallbackContentRef = React.useRef<HTMLDivElement | null>(null);
   const contentRef = ctx?.contentRef ?? fallbackContentRef;
-  const portalContainerRef = React.useRef<HTMLElement | null>(null);
+  const portalContainerRef = React.useRef<Element | null>(null);
   const searchInputRef = React.useRef<HTMLInputElement>(null);
   const isOpen = !!ctx?.open;
   const menuMode = ctx?.mode;
+  const changeOpen = React.useRef(ctx?.setOpen);
+  React.useLayoutEffect(() => { changeOpen.current = ctx?.setOpen; }, [ctx?.setOpen]);
   const triggerRef = ctx?.triggerRef;
   const contextPositionX = ctx?.position.x ?? 0;
   const contextPositionY = ctx?.position.y ?? 0;
@@ -406,6 +535,12 @@ export function AppMenuContent({
   });
   const shouldRender = presence.mounted;
   const isClosing = presence.exiting;
+  // Retain the same portal during exit even when the owner has just unmounted.
+  const portalTarget = shouldRender && typeof document !== 'undefined'
+    ? menuPortal(triggerRef?.current) ?? portalContainerRef.current ?? document.body
+    : null;
+  useRevealOnResize(contentRef, position);
+  useMenuFocusRecovery(contentRef, isOpen && shouldRender);
   const resolvedSearchPlaceholder = searchPlaceholder || t('app_menu.search.placeholder');
 
   const actualSearchValue = searchValue !== undefined ? searchValue : internalSearchValue;
@@ -421,7 +556,7 @@ export function AppMenuContent({
   // effect 挂在 shouldRender 上而非 isOpen：portal 内容在 shouldRender 置 true
   // 的那次 commit 才挂载，effect 于 commit 后执行，此时 contentRef.current 必已
   // 就绪（挂在 isOpen/根组件上首开时 ref 还是 null，会被登记表判为无效登记）。
-  // 附带 selector 兜底：子菜单 SubContent 各自 portal 到 body、不在 contentRef
+  // 附带 selector 兜底：子菜单 SubContent 各自 portal 到同层容器、不在 contentRef
   // 之内，但同样带 data-app-menu-id，selector 让点在飞出层里也判为归属内。
   // 无 Provider 时 registerOwnedOverlay 为 noop，cleanup 幂等。
   const overlayOwnerId = ctx?.overlayOwnerId ?? null;
@@ -435,18 +570,16 @@ export function AppMenuContent({
       element,
       selector: `[data-app-menu-id="${menuId}"]`,
     });
-  }, [contentRef, menuId, overlayOwnerId, registerOwnedOverlay, shouldRender]);
-
+  }, [contentRef, menuId, overlayOwnerId, portalTarget, registerOwnedOverlay, shouldRender]);
 
   React.useLayoutEffect(() => {
     if (typeof document === 'undefined') return;
-    const triggerEl = triggerRef?.current;
-    portalContainerRef.current = triggerEl?.closest('[data-overlay-container="true"]') as HTMLElement | null;
-    if (!shouldRender) return;
-    
+    portalContainerRef.current = portalTarget;
+    if (!isOpen || !shouldRender) return;
+
     const updatePosition = () => {
       const contentEl = contentRef.current;
-      if (!contentEl) return;
+      if (!contentEl || contentEl.dataset.wbGestureFollow === 'drag') return;
 
       // Keep collision placement independent from ui-zoom-fade-in transforms.
       const contentRect = {
@@ -457,7 +590,12 @@ export function AppMenuContent({
       // 只有 visualViewport.height 缩小），桌面端两者相等、行为不变。
       const viewport = getVisualViewportSize();
       const pad = Math.max(0, collisionPadding);
-      const bounds = menuBounds(viewport.height, pad);
+      const bounds = menuSpace(contentEl, viewport, pad);
+      const availableWidth = bounds.width;
+      const inlineLimit = contentRect.width >= availableWidth ? availableWidth : undefined;
+      const ownerZ = aboveMenuOwner(triggerRef?.current);
+      contentRect.width = Math.min(contentRect.width, availableWidth);
+      let anchorX: number;
       const gap = 6;
       let top: number;
       let left: number;
@@ -467,15 +605,20 @@ export function AppMenuContent({
       if (menuMode === 'context') {
         // 默认以点击点为左上角向下展开；下方空间不足时，改用同一点击点
         // 作为左下角向上展开。最后仍走统一边界钳位，处理菜单高于视口等极端情况。
-        const fitsBelow = contextPositionY + contentRect.height <= bounds.bottom;
-        top = fitsBelow ? contextPositionY : contextPositionY - contentRect.height;
-        left = contextPositionX;
+        const pointY = bounds.y(contextPositionY);
+        const fitsBelow = pointY + contentRect.height <= bounds.bottom;
+        top = fitsBelow ? pointY : pointY - contentRect.height;
+        left = anchorX = bounds.x(contextPositionX);
         if (!fitsBelow) origin = 'bottom';
+        // Keep the scroll container after its first constrained measurement.
+        if (Math.max(contentRect.height, contentEl.scrollHeight) > bounds.bottom - bounds.top) {
+          constrainedHeight = Math.max(0, Math.floor(bounds.bottom - bounds.top));
+        }
       } else {
         // 下拉菜单模式：使用触发器位置
         const triggerEl = triggerRef?.current;
         if (!triggerEl) return;
-        const triggerRect = triggerEl.getBoundingClientRect();
+        const triggerRect = bounds.rect(triggerEl);
 
         // 下方放得下就向下；否则上方放得下就向上；两边都放不下时选空间大的一侧，
         // 并把菜单高度限制在该侧（内部滚动）。之前两边都放不下时整体贴到视口底部，
@@ -503,19 +646,15 @@ export function AppMenuContent({
         }
         if (constrainedHeight !== null) contentRect.height = constrainedHeight;
 
-        if (align === 'start') {
-          left = triggerRect.left;
-        } else if (align === 'center') {
-          left = triggerRect.left + triggerRect.width / 2 - contentRect.width / 2;
-        } else {
-          left = triggerRect.right - contentRect.width;
-        }
+        const fraction = align === 'start' ? 0 : align === 'center' ? 0.5 : 1;
+        anchorX = triggerRect.left + triggerRect.width * fraction;
+        left = anchorX - contentRect.width * fraction;
       }
 
       // 边界检测
-      const maxLeft = viewport.width - contentRect.width - pad;
-      left = Math.min(Math.max(pad, left), maxLeft < pad ? pad : maxLeft);
-      
+      left = Math.max(bounds.left, Math.min(left, bounds.right - contentRect.width));
+      const originX = Math.min(contentRect.width, Math.max(0, anchorX - left));
+
       const maxTop = bounds.bottom - contentRect.height;
       top = Math.max(bounds.top, Math.min(top, maxTop));
       const remainingToBottom = Math.max(0, Math.floor(bounds.bottom - top));
@@ -528,10 +667,14 @@ export function AppMenuContent({
         prev.top === top
         && prev.left === left
         && prev.origin === origin
+        && prev.originX === originX
+        && prev.availableWidth === availableWidth
+        && prev.inlineLimit === inlineLimit
+        && prev.ownerZ === ownerZ
         && prev.availableHeight === availableHeight
         && prev.constrained === constrained
           ? prev
-          : { top, left, origin, availableHeight, constrained }
+          : { top, left, origin, originX, availableWidth, inlineLimit, availableHeight, constrained, ownerZ }
       ));
     };
 
@@ -572,18 +715,19 @@ export function AppMenuContent({
       clearGestureFollow(true);
     };
 
-    const resizeObserver = typeof ResizeObserver === 'undefined'
-      ? null
-      : new ResizeObserver(() => updatePosition());
-    const observeContent = () => {
-      const el = contentRef.current;
-      if (el) resizeObserver?.observe(el);
+    let stopTracking: (() => void) | undefined;
+    const observe = () => {
+      const anchor = triggerRef?.current;
+      const content = contentRef.current;
+      if (anchor && content) {
+        stopTracking = trackMenuAnchor(anchor, content, updatePosition, () => changeOpen.current?.(false));
+      }
     };
-    updatePosition();
-    observeContent();
+    observe();
     const rafId = requestAnimationFrame(() => {
-      updatePosition();
-      observeContent();
+      // An initially-open controlled menu mounts before its parent's ref.
+      if (!stopTracking) observe();
+      else updatePosition();
     });
     window.addEventListener('resize', updatePosition, { passive: true });
     window.addEventListener('scroll', updatePosition, { capture: true, passive: true });
@@ -596,27 +740,12 @@ export function AppMenuContent({
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
-      resizeObserver?.disconnect();
+      stopTracking?.();
       removeVisualViewportListener();
       removeBoundsListener();
       unsubscribeGestureFrames();
     };
-  }, [align, collisionPadding, contentRef, contextPositionX, contextPositionY, maxHeight, menuMode, shouldRender, triggerRef]);
-
-  const getEnabledItems = React.useCallback((): HTMLElement[] => {
-    const root = contentRef.current;
-    if (!root) return [];
-    return Array.from(
-      root.querySelectorAll<HTMLElement>(
-        '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
-      ),
-    ).filter(
-      (item) =>
-        !item.hasAttribute('disabled') &&
-        item.getAttribute('aria-disabled') !== 'true' &&
-        !item.closest('[data-app-menu-sub-content]'),
-    );
-  }, [contentRef]);
+  }, [align, collisionPadding, contentRef, contextPositionX, contextPositionY, isOpen, maxHeight, menuMode, portalTarget, shouldRender, triggerRef]);
 
   // 打开后建立键盘入口；timer 必须随 close/reopen 清理，避免旧会话抢焦点。
   // 指针打开：焦点落在菜单容器（tabIndex=-1），避免第一项出现"假悬浮"高亮。
@@ -624,7 +753,8 @@ export function AppMenuContent({
   React.useEffect(() => {
     if (!isOpen || !shouldRender || !presence.shown) return undefined;
     const timer = window.setTimeout(() => {
-      if (!isOpen) return;
+      // 进场期间可能已切换工作台窗口，portal 本身仍然可见。
+      if (!isOpen || !isBackTargetActive(triggerRef?.current ?? null)) return;
       // RUST-FIX(RF-W18-app-menu-open-focus-race): presence.shown 要等进入过渡的两帧；原版这之前焦点已进入本菜单（如键盘展开的子菜单项）也会被抢回容器
       const active = document.activeElement;
       if (menuId && active && active !== contentRef.current && active.closest(`[data-app-menu-id="${menuId}"]`)) return;
@@ -632,79 +762,61 @@ export function AppMenuContent({
         searchInputRef.current.focus({ preventScroll: true });
         return;
       }
-      if (ctx?.openIntentRef.current === 'keyboard') {
-        const items = getEnabledItems();
-        const target = items.find(isCheckedMenuItem) ?? items[0] ?? contentRef.current;
-        target?.focus({ preventScroll: true });
-        return;
+      const items = enabledMenuItems(contentRef.current);
+      const checked = items.find(isCheckedMenuItem);
+      const intent = ctx?.openIntentRef.current;
+      const target = checked ?? items[intent === 'last' ? items.length - 1 : 0];
+      if (intent !== 'pointer' && target) {
+        focusMenuItem(target);
+      } else {
+        contentRef.current?.focus({ preventScroll: true });
+        if (checked) revealMenuItem(checked);
       }
-      contentRef.current?.focus({ preventScroll: true });
     }, showSearch ? 50 : 0);
     return () => window.clearTimeout(timer);
-  }, [contentRef, ctx?.openIntentRef, getEnabledItems, isOpen, menuId, presence.shown, shouldRender, showSearch]);
+  }, [contentRef, ctx?.openIntentRef, isOpen, menuId, presence.shown, shouldRender, showSearch, triggerRef]);
 
   const handleContentKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     onKeyDown?.(event);
-    if (event.defaultPrevented || !ctx) return;
-    const items = getEnabledItems();
-    const active = document.activeElement instanceof HTMLElement
-      ? document.activeElement.closest<HTMLElement>(
-          '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
-        )
-      : null;
-    const index = active ? items.indexOf(active) : -1;
-    // 尚无聚焦项时（菜单刚打开，焦点在容器上），键盘导航从当前选中项开始
-    const checkedIndex = index < 0 ? items.findIndex(isCheckedMenuItem) : -1;
-    const focusAt = (next: number) => {
-      if (items.length === 0) return;
-      const item = items[((next % items.length) + items.length) % items.length];
-      item.focus({ preventScroll: true });
-      item.scrollIntoView({ block: 'nearest' });
-    };
+    if (!ctx || isComposingKeyEvent(event)) return;
+    if (event.defaultPrevented) {
+      // A dialog's native focus trap may already have handled Tab before
+      // React sees it. Keep the trap's destination and dismiss the old menu.
+      if (event.key === 'Tab' && !document.activeElement?.closest(`[data-app-menu-id="${ctx.menuId}"]`)) {
+        ctx.setOpen(false);
+      }
+      return;
+    }
+    const editing = event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]');
+    if (editing && (event.key === 'Home' || event.key === 'End')) {
+      // At an already reached boundary Chromium can scroll the whole menu
+      // instead of moving the search caret. Keep normal editing and selection.
+      const input = searchInputRef.current;
+      if (input && editing === input && input.selectionStart === input.selectionEnd &&
+        input.selectionStart === (event.key === 'Home' ? 0 : input.value.length)) {
+        event.preventDefault();
+      }
+      return;
+    }
+    if (editing && editing !== searchInputRef.current && event.key.startsWith('Arrow')) return;
     switch (event.key) {
-      case 'ArrowDown':
-        event.preventDefault();
-        event.stopPropagation();
-        focusAt(index < 0 ? (checkedIndex >= 0 ? checkedIndex : 0) : index + 1);
-        break;
-      case 'ArrowUp':
-        event.preventDefault();
-        event.stopPropagation();
-        focusAt(index < 0 ? (checkedIndex >= 0 ? checkedIndex : items.length - 1) : index - 1);
-        break;
-      case 'Home':
-        if (event.target === searchInputRef.current) return;
-        event.preventDefault();
-        event.stopPropagation();
-        focusAt(0);
-        break;
-      case 'End':
-        if (event.target === searchInputRef.current) return;
-        event.preventDefault();
-        event.stopPropagation();
-        focusAt(items.length - 1);
-        break;
-      case 'Escape': {
-        event.preventDefault();
+      case 'Escape':
+      case 'Tab': {
+        // Resume native Tab traversal at the trigger, not at the body portal.
+        if (event.key === 'Escape') event.preventDefault();
         event.stopPropagation();
         ctx.setOpen(false);
-        const trigger = ctx.triggerRef.current?.querySelector<HTMLElement>(
-          'button:not([disabled]), [tabindex]:not([tabindex="-1"]), input:not([disabled])',
-        );
-        trigger?.focus({ preventScroll: true });
+        restoreMenuFocus(ctx.triggerRef.current, ctx.openerRef.current);
         break;
       }
-      case 'Tab':
-        event.stopPropagation();
-        ctx.setOpen(false);
-        break;
       default:
-        break;
+        navigateMenu(event);
     }
   };
 
-  if (!ctx || !shouldRender) return null;
-  if (typeof document === 'undefined') return null;
+  if (!ctx || !portalTarget) return null;
+  const triggerId = triggerRef?.current?.querySelector('.app-menu-trigger')?.id;
+  const zIndex = position.ownerZ ? Math.max(position.ownerZ, nestedZ ?? 0) : nestedZ;
 
   return createPortal(
     <div
@@ -716,11 +828,11 @@ export function AppMenuContent({
       aria-hidden={isClosing || !isOpen ? true : undefined}
       // P3-9 可访问名兜底：调用方未给 aria-label/labelledby 时，下拉菜单
       // 用触发器（按钮文本或其 aria-label）作为菜单名；context 模式触发器
-      // 是大面积内容区，不做兜底以免名字冗长。
-      aria-label={ariaLabel}
+      // 是大面积内容区，使用简短的通用名称。
+      aria-label={ariaLabel ?? (!ariaLabelledBy && ctx.mode === 'context' ? t('common:actions.actions') : undefined)}
       aria-labelledby={
         ariaLabelledBy ??
-        (ariaLabel || ctx.mode !== 'dropdown' ? undefined : `${ctx.menuId}-trigger`)
+        (ariaLabel || ctx.mode !== 'dropdown' ? undefined : triggerId || `${ctx.menuId}-trigger`)
       }
       className={cn(
         'app-menu-content',
@@ -735,13 +847,15 @@ export function AppMenuContent({
         position: 'fixed',
         top: position.top,
         left: position.left,
-        width: width,
-        // 嵌套层级感知：仅当外层包裹了 <OverlayLayerProvider> 时才覆盖 z-index；
-        // 否则保持 CSS（.app-menu-content 默认 110）行为不变，避免污染既有调用点。
+        width: typeof width === 'number' && position.availableWidth ? Math.min(width, position.availableWidth) : width,
+        // 保持在所属弹层之上，无 owner 时沿用 CSS 的默认层级。
         // 调用方传入的 style.zIndex 优先级最高（兼容显式覆盖）。
-        ...(nestedZ !== null ? { zIndex: nestedZ } : {}),
+        ...(zIndex !== null ? { zIndex } : {}),
+        // Use the actual anchor only after layout, including menus clamped to a screen edge.
+        transformOrigin: position.availableWidth ? `${position.originX}px ${position.origin}` : undefined,
+        '--app-menu-available-width': position.availableWidth ? `${position.availableWidth}px` : undefined,
         ...(maxHeight ? {
-          maxHeight: position.constrained
+          maxHeight: position.availableHeight
             ? `min(${typeof maxHeight === 'number' ? `${maxHeight}px` : maxHeight}, ${position.availableHeight}px)`
             : maxHeight,
           display: 'flex',
@@ -755,27 +869,29 @@ export function AppMenuContent({
           ? `${position.availableHeight}px`
           : undefined,
         ...style,
+        ...fitMenuWidth(style, position.inlineLimit),
       } as React.CSSProperties}
       onKeyDown={handleContentKeyDown}
       {...rest}
     >
       {showSearch && (
-        <div className="app-menu-search" style={{ flexShrink: 0 }}>
-          <MagnifyingGlass className="app-menu-search-icon" />
+        <label className="app-menu-search" style={{ flexShrink: 0 }}>
+          <MagnifyingGlass className="app-menu-search-icon" aria-hidden />
           <input
             ref={searchInputRef}
             type="search"
             className="app-menu-search-input ds-search-input"
+            aria-label={resolvedSearchPlaceholder}
             placeholder={resolvedSearchPlaceholder}
             value={actualSearchValue}
             onChange={(e) => handleSearchChange(e.target.value)}
             onClick={(e) => e.stopPropagation()}
-/>
-        </div>
+          />
+        </label>
       )}
-      <AppMenuSubLevelProvider>
+      <AppMenuSubLevelProvider hoverDelay={220}>
         {maxHeight ? (
-          <CustomScrollArea viewportRef={menuViewport} style={{ flex: 1, minHeight: 0 }}>
+          <CustomScrollArea viewportRef={menuViewport} viewportClassName="overscroll-contain" style={{ flex: 1, minHeight: 0 }}>
             {children}
           </CustomScrollArea>
         ) : (
@@ -783,7 +899,7 @@ export function AppMenuContent({
         )}
       </AppMenuSubLevelProvider>
     </div>,
-    portalContainerRef.current ?? document.body
+    portalTarget
   );
 }
 
@@ -796,7 +912,7 @@ export interface AppMenuGroupProps extends React.HTMLAttributes<HTMLDivElement> 
 
 export function AppMenuGroup({ label, className, children, ...rest }: AppMenuGroupProps) {
   return (
-    <div className={cn('app-menu-group', className)} role="group" {...rest}>
+    <div className={cn('app-menu-group', className)} role="group" aria-label={label} {...rest}>
       {label && <div className="app-menu-group-label">{label}</div>}
       {children}
     </div>
@@ -821,7 +937,7 @@ export interface AppMenuItemProps extends React.ButtonHTMLAttributes<HTMLButtonE
 }
 
 export const AppMenuItem = React.forwardRef<HTMLButtonElement, AppMenuItemProps>(
-  ({ className, icon, children, shortcut, destructive, disabled, checked, suffix, onClick, onKeyDown, type = 'button', tabIndex = -1, ...rest }, ref) => {
+  ({ className, icon, children, shortcut, destructive, disabled, checked, suffix, onClick, onKeyDown, onMouseEnter, type = 'button', tabIndex = -1, ...rest }, ref) => {
     const ctx = React.useContext(AppMenuContext);
     const hasNestedButton = containsButtonLikeElement(children) || containsButtonLikeElement(suffix);
     const itemClassName = cn(
@@ -831,13 +947,23 @@ export const AppMenuItem = React.forwardRef<HTMLButtonElement, AppMenuItemProps>
       checked && 'app-menu-item-checked',
       className
     );
+    const handleMouseEnter = (event: React.MouseEvent<HTMLElement>) => {
+      onMouseEnter?.(event as React.MouseEvent<HTMLButtonElement>);
+      if (typeof children !== 'string' || rest.title) return;
+      const label = event.currentTarget.querySelector<HTMLElement>(':scope > .app-menu-item-content');
+      if (label) label.title = label.scrollWidth > label.clientWidth || label.scrollHeight > label.clientHeight ? children : '';
+    };
     const inner = (
       <>
         {icon && <span className="app-menu-item-icon">{icon}</span>}
         <span className="app-menu-item-content">{children}</span>
         {checked !== undefined && (
           <span className="app-menu-item-check">
-            {checked && <PhosphorCheck size={16} weight="bold" />}
+            {checked && (
+              <Slot aria-hidden>
+                <PhosphorCheck size={16} weight="bold" />
+              </Slot>
+            )}
           </span>
         )}
         {suffix && <span className="app-menu-item-suffix">{suffix}</span>}
@@ -851,15 +977,18 @@ export const AppMenuItem = React.forwardRef<HTMLButtonElement, AppMenuItemProps>
           ref={ref as unknown as React.Ref<HTMLDivElement>}
           role="menuitem"
           aria-disabled={disabled || undefined}
+          aria-current={checked && !rest.role ? true : undefined}
           tabIndex={tabIndex}
           className={itemClassName}
+          onMouseEnter={handleMouseEnter}
           onClick={(event) => {
-            if (disabled) return;
+            if (disabled || isMenuControl(event)) return;
             onClick?.(event as unknown as React.MouseEvent<HTMLButtonElement>);
             if (event.defaultPrevented) return;
             ctx?.setOpen(false);
           }}
           onKeyDown={(event) => {
+            if (event.target !== event.currentTarget || isComposingKeyEvent(event)) return;
             onKeyDown?.(event as unknown as React.KeyboardEvent<HTMLButtonElement>);
             if (event.defaultPrevented || disabled) return;
             if (event.key === 'Enter' || event.key === ' ') {
@@ -880,8 +1009,10 @@ export const AppMenuItem = React.forwardRef<HTMLButtonElement, AppMenuItemProps>
         type={type}
         role="menuitem"
         disabled={disabled}
+        aria-current={checked && !rest.role ? true : undefined}
         tabIndex={tabIndex}
         className={itemClassName}
+        onMouseEnter={handleMouseEnter}
         onClick={(event) => {
           if (disabled) return;
           onClick?.(event);
@@ -939,12 +1070,11 @@ interface AppMenuSubContextValue {
   triggerRef: React.RefObject<HTMLDivElement>;
   contentRef: React.RefObject<HTMLDivElement>;
   openOnClick: boolean;
-  keyboardFocusRequest: number;
+  focusRequest: { intent: 'keyboard' | 'pointer' } | null;
   openSub: () => void;
   hoverSub: () => void;
-  openSubWithKeyboard: () => void;
+  openWithFocus: (intent: 'keyboard' | 'pointer') => void;
   closeSub: () => void;
-  toggleSub: () => void;
   scheduleClose: () => void;
 }
 
@@ -954,7 +1084,7 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
   const isCoarsePointer = useMediaQuery('(pointer: coarse)');
   const shouldOpenOnClick = openOnClick || isCoarsePointer;
   const [open, setOpen] = React.useState(false);
-  const [keyboardFocusRequest, setKeyboardFocusRequest] = React.useState(0);
+  const [focusRequest, setFocusRequest] = React.useState<AppMenuSubContextValue['focusRequest']>(null);
   const triggerRef = React.useRef<HTMLDivElement>(null);
   const contentRef = React.useRef<HTMLDivElement>(null);
   const hoverTimerRef = React.useRef<number | null>(null);
@@ -1014,12 +1144,10 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
     setOpen(true);
   }, [claimActive, clearHoverTimer]);
 
-  const openSubWithKeyboard = React.useCallback(() => {
-    clearHoverTimer();
-    claimActive();
-    setOpen(true);
-    setKeyboardFocusRequest((request) => request + 1);
-  }, [claimActive, clearHoverTimer]);
+  const openWithFocus = (intent: 'keyboard' | 'pointer') => {
+    openSub();
+    setFocusRequest({ intent });
+  };
 
   const closeSub = React.useCallback(() => {
     clearHoverTimer();
@@ -1027,16 +1155,21 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
     setOpen(false);
   }, [clearHoverTimer, releaseActive]);
 
-  const toggleSub = React.useCallback(() => {
-    clearHoverTimer();
-    const next = !open;
-    if (next) {
-      claimActive();
-    } else {
-      releaseActive();
-    }
-    setOpen(next);
-  }, [claimActive, clearHoverTimer, open, releaseActive]);
+  // 系统返回与子菜单内的 ArrowLeft / Escape 一样，只收起本级并归焦父项。
+  // 父菜单退场动画仍保留子树，故同时检查根的打开状态及触发器所属视图。
+  const root = React.useContext(AppMenuContext);
+  const rootTrigger = root?.triggerRef;
+  const closeSubRef = React.useRef(closeSub);
+  React.useLayoutEffect(() => { closeSubRef.current = closeSub; }, [closeSub]);
+  React.useEffect(() => {
+    if (!open || !root?.open) return;
+    return registerBackHandler(() => {
+      if (!isBackTargetActive(rootTrigger?.current ?? null)) return false;
+      closeSubRef.current();
+      triggerRef.current?.focus({ preventScroll: true });
+      return true;
+    }, BACK_PRIORITY.overlay);
+  }, [open, root?.open, rootTrigger]);
 
   const scheduleHover = React.useCallback((action: () => void, delay: number) => {
     clearHoverTimer();
@@ -1059,6 +1192,21 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
     scheduleHover(closeSub, hoverDelay ? 360 : 120);
   };
 
+  // The parent's exit transition retains this React subtree. Its portal must
+  // stop accepting input immediately and stay collapsed on a quick reopen.
+  const parentSub = React.useContext(AppMenuSubContext);
+  const parentOpen = (root?.open ?? true) && (parentSub?.open ?? true);
+  React.useLayoutEffect(() => {
+    if (!parentOpen) closeSub();
+    if (!open) {
+      setFocusRequest(null);
+      // The owner may be disabled, scrolled away, or replaced by a sibling.
+      if (parentOpen && contentRef.current?.contains(document.activeElement)) {
+        triggerRef.current?.closest<HTMLElement>('[role="menu"]')?.focus({ preventScroll: true });
+      }
+    }
+  }, [closeSub, open, parentOpen]);
+
   // 同级互斥：另一个同级子菜单成为激活项时，本子菜单立即收合
   const levelActiveSubId = levelCtx?.activeSubId;
   React.useEffect(() => {
@@ -1077,17 +1225,16 @@ export function AppMenuSub({ children, openOnClick = false }: AppMenuSubProps) {
   
   return (
     <AppMenuSubContext.Provider value={{
-      open,
+      open: open && parentOpen,
       setOpen,
       triggerRef,
       contentRef,
       openOnClick: shouldOpenOnClick,
-      keyboardFocusRequest,
+      focusRequest,
       openSub,
       hoverSub,
-      openSubWithKeyboard,
+      openWithFocus,
       closeSub,
-      toggleSub,
       scheduleClose,
     }}>
       <div 
@@ -1113,10 +1260,17 @@ export interface AppMenuSubTriggerProps extends React.HTMLAttributes<HTMLDivElem
 
 export function AppMenuSubTrigger({ icon, children, disabled, className, onClick, onKeyDown, onMouseEnter, ...rest }: AppMenuSubTriggerProps) {
   const subCtx = React.useContext(AppMenuSubContext);
-  
+  const triggerId = React.useId();
+  const closeSub = subCtx?.closeSub;
+  React.useLayoutEffect(() => {
+    // Cancel pending hover as well as any already open choices.
+    if (disabled) closeSub?.();
+  }, [closeSub, disabled]);
+
   return (
     <div
       ref={subCtx?.triggerRef}
+      id={triggerId}
       role="menuitem"
       aria-haspopup="menu"
       aria-expanded={subCtx?.open}
@@ -1136,18 +1290,20 @@ export function AppMenuSubTrigger({ icon, children, disabled, className, onClick
         }
       }}
       onClick={(event) => {
+        if (disabled) return;
         onClick?.(event);
-        if (event.defaultPrevented || disabled || !subCtx) return;
-        if (subCtx.openOnClick) subCtx.toggleSub();
-        else subCtx.openSub();
+        if (event.defaultPrevented || !subCtx) return;
+        if (subCtx.openOnClick && subCtx.open) subCtx.closeSub();
+        else subCtx.openWithFocus('pointer');
       }}
       onKeyDown={(event) => {
+        if (disabled || isComposingKeyEvent(event)) return;
         onKeyDown?.(event);
-        if (event.defaultPrevented || disabled || !subCtx) return;
+        if (event.defaultPrevented || !subCtx) return;
         if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowRight') {
           event.preventDefault();
           event.stopPropagation();
-          subCtx.openSubWithKeyboard();
+          subCtx.openWithFocus('keyboard');
         }
         if (subCtx.open && (event.key === 'Escape' || event.key === 'ArrowLeft')) {
           event.preventDefault();
@@ -1160,7 +1316,7 @@ export function AppMenuSubTrigger({ icon, children, disabled, className, onClick
     >
       {icon && <span className="app-menu-item-icon">{icon}</span>}
       <span className="app-menu-item-content">{children}</span>
-      <CaretRight className="app-menu-sub-arrow" />
+      <CaretRight className="app-menu-sub-arrow" aria-hidden />
     </div>
   );
 }
@@ -1182,10 +1338,15 @@ export function AppMenuSubContent({
 }: AppMenuSubContentProps) {
   const subCtx = React.useContext(AppMenuSubContext);
   const rootMenuCtx = React.useContext(AppMenuContext);
+  const rootTrigger = rootMenuCtx?.triggerRef;
+  const { t } = useTranslation('common');
   const [position, setPosition] = React.useState<{
     left: number;
     top: number;
     availableHeight: number;
+    availableWidth: number;
+    inlineLimit?: number;
+    ownerZ?: number;
     overlapsTrigger: boolean;
   } | null>(null);
   const presence = useMotionPresence(!!subCtx?.open, {
@@ -1193,35 +1354,29 @@ export function AppMenuSubContent({
     enter: 'animation',
   });
 
-  const getEnabledItems = React.useCallback((): HTMLElement[] => {
-    const root = subCtx?.contentRef.current;
-    if (!root) return [];
-    return Array.from(
-      root.querySelectorAll<HTMLElement>(
-        '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
-      ),
-    ).filter(
-      (item) =>
-        !item.hasAttribute('disabled') &&
-        item.getAttribute('aria-disabled') !== 'true',
-    );
-  }, [subCtx?.contentRef]);
-
+  useRevealOnResize(subCtx?.contentRef, position);
+  useMenuFocusRecovery(subCtx?.contentRef, !!subCtx?.open && presence.mounted);
   React.useEffect(() => {
-    if (!subCtx?.open || !presence.mounted || subCtx.keyboardFocusRequest === 0) return undefined;
+    if (!subCtx?.open || !presence.mounted || !subCtx.focusRequest) return undefined;
     const timer = window.setTimeout(() => {
-      if (!subCtx.open) return;
-      // 键盘展开子菜单时优先聚焦选中项，其次第一项
-      const items = getEnabledItems();
-      const target = items.find(isCheckedMenuItem) ?? items[0] ?? subCtx.contentRef.current;
-      target?.focus({ preventScroll: true });
+      if (!subCtx.open || (rootTrigger && !isBackTargetActive(rootTrigger.current))) return;
+      const menu = subCtx.contentRef.current;
+      if (!menu || (subCtx.focusRequest?.intent === 'pointer' && menu.contains(document.activeElement))) return;
+      const items = enabledMenuItems(menu);
+      const checked = items.find(isCheckedMenuItem);
+      const target = checked ?? items.find(item => !item.classList.contains('app-menu-sub-back'));
+      if (subCtx.focusRequest?.intent === 'keyboard' && target) focusMenuItem(target);
+      else {
+        menu.focus({ preventScroll: true });
+        if (checked) revealMenuItem(checked);
+      }
     }, 0);
     return () => window.clearTimeout(timer);
   }, [
-    getEnabledItems,
     presence.mounted,
+    rootTrigger,
     subCtx?.contentRef,
-    subCtx?.keyboardFocusRequest,
+    subCtx?.focusRequest,
     subCtx?.open,
   ]);
 
@@ -1233,7 +1388,6 @@ export function AppMenuSubContent({
       const contentEl = subCtx.contentRef.current;
       if (!triggerEl || !contentEl) return;
 
-      const triggerRect = triggerEl.getBoundingClientRect();
       // The submenu has the same animated entry class as its parent menu.
       const contentRect = {
         width: contentEl.offsetWidth,
@@ -1244,15 +1398,20 @@ export function AppMenuSubContent({
       const viewportPadding = 8;
       const gap = 6;
 
-      const fitsRight = triggerRect.right + gap + contentRect.width <= viewport.width - viewportPadding;
-      const preferredLeft = fitsRight
+      const bounds = menuSpace(contentEl, viewport, viewportPadding);
+      const triggerRect = bounds.rect(triggerEl);
+      const ownerZ = aboveMenuOwner(triggerEl);
+      const availableWidth = bounds.width;
+      const inlineLimit = contentRect.width >= availableWidth ? availableWidth : undefined;
+      contentRect.width = Math.min(contentRect.width, availableWidth);
+      const rightRoom = bounds.right - triggerRect.right - gap;
+      const leftRoom = triggerRect.left - gap - bounds.left;
+      const preferredLeft = rightRoom >= contentRect.width || rightRoom >= leftRoom
         ? triggerRect.right + gap
         : triggerRect.left - gap - contentRect.width;
-      const maxLeft = Math.max(viewportPadding, viewport.width - contentRect.width - viewportPadding);
-      const left = Math.min(Math.max(viewportPadding, preferredLeft), maxLeft);
+      const left = Math.max(bounds.left, Math.min(preferredLeft, bounds.right - contentRect.width));
 
       const preferredTop = triggerRect.top - 4;
-      const bounds = menuBounds(viewport.height, viewportPadding);
       const fitsBelow = preferredTop + contentRect.height <= bounds.bottom;
       const flippedUpTop = triggerRect.bottom + 4 - contentRect.height;
       const targetTop = fitsBelow
@@ -1268,31 +1427,23 @@ export function AppMenuSubContent({
         && prev.top === top
         && prev.availableHeight === availableHeight
         && prev.overlapsTrigger === overlapsTrigger
+        && prev.availableWidth === availableWidth
+        && prev.inlineLimit === inlineLimit
+        && prev.ownerZ === ownerZ
           ? prev
-          : { left, top, availableHeight, overlapsTrigger }
+          : { left, top, availableHeight, availableWidth, inlineLimit, overlapsTrigger, ownerZ }
       ));
     };
 
-    updatePosition();
+    const anchor = subCtx.triggerRef.current;
+    const content = subCtx.contentRef.current;
+    if (!anchor || !content) return;
+    const stopTracking = trackMenuAnchor(anchor, content, updatePosition, subCtx.closeSub);
     const frame = window.requestAnimationFrame(updatePosition);
     window.addEventListener('resize', updatePosition, { passive: true });
     window.addEventListener('scroll', updatePosition, { capture: true, passive: true });
     const removeVisualViewportListener = addVisualViewportChangeListener(updatePosition);
     const removeBoundsListener = subscribeMenuBounds(updatePosition);
-
-    // 异步子面板（如「+ -> 技能」面板）内容撑高后重新计算定位并自动向上翻转，防止底部裁切
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver === 'function') {
-      resizeObserver = new ResizeObserver(() => {
-        updatePosition();
-      });
-      if (subCtx.contentRef.current) {
-        resizeObserver.observe(subCtx.contentRef.current);
-      }
-      if (subCtx.triggerRef.current) {
-        resizeObserver.observe(subCtx.triggerRef.current);
-      }
-    }
 
     return () => {
       window.cancelAnimationFrame(frame);
@@ -1300,7 +1451,7 @@ export function AppMenuSubContent({
       window.removeEventListener('scroll', updatePosition, true);
       removeVisualViewportListener();
       removeBoundsListener();
-      resizeObserver?.disconnect();
+      stopTracking();
     };
   }, [presence.mounted, subCtx]);
 
@@ -1310,46 +1461,11 @@ export function AppMenuSubContent({
     onKeyDown?.(event);
     if (event.defaultPrevented) return;
     if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]')
-      && (event.nativeEvent.isComposing || event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End')) {
+      && (isComposingKeyEvent(event) || event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End')) {
       event.stopPropagation();
       return;
     }
-    const items = getEnabledItems();
-    const active = document.activeElement instanceof HTMLElement
-      ? document.activeElement.closest<HTMLElement>(
-          '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
-        )
-      : null;
-    const index = active ? items.indexOf(active) : -1;
-    const checkedIndex = index < 0 ? items.findIndex(isCheckedMenuItem) : -1;
-    const focusAt = (next: number) => {
-      if (items.length === 0) return;
-      const item = items[((next % items.length) + items.length) % items.length];
-      item.focus({ preventScroll: true });
-      item.scrollIntoView({ block: 'nearest' });
-    };
-
     switch (event.key) {
-      case 'ArrowDown':
-        event.preventDefault();
-        event.stopPropagation();
-        focusAt(index < 0 ? (checkedIndex >= 0 ? checkedIndex : 0) : index + 1);
-        break;
-      case 'ArrowUp':
-        event.preventDefault();
-        event.stopPropagation();
-        focusAt(index < 0 ? (checkedIndex >= 0 ? checkedIndex : items.length - 1) : index - 1);
-        break;
-      case 'Home':
-        event.preventDefault();
-        event.stopPropagation();
-        focusAt(0);
-        break;
-      case 'End':
-        event.preventDefault();
-        event.stopPropagation();
-        focusAt(items.length - 1);
-        break;
       case 'ArrowLeft':
       case 'Escape':
         event.preventDefault();
@@ -1358,14 +1474,15 @@ export function AppMenuSubContent({
         subCtx.triggerRef.current?.focus({ preventScroll: true });
         break;
       default:
-        break;
+        navigateMenu(event);
     }
   };
-  
+
   return createPortal(
     <div
       ref={subCtx.contentRef}
       role="menu"
+      aria-labelledby={rest['aria-label'] ? undefined : subCtx.triggerRef.current?.id}
       tabIndex={-1}
       data-app-menu-id={rootMenuCtx?.menuId}
       data-app-menu-sub-content=""
@@ -1385,19 +1502,22 @@ export function AppMenuSubContent({
         left: position?.left ?? 8,
         top: position?.top ?? 8,
         visibility: position ? 'visible' : 'hidden',
+        zIndex: position?.ownerZ,
         ...style,
-        pointerEvents: presence.exiting || !subCtx.open ? 'none' : undefined,
+        ...fitMenuWidth(style, position?.inlineLimit),
+        pointerEvents: presence.exiting || !subCtx.open ? 'none' : 'auto',
+        '--app-menu-available-width': position?.availableWidth ? `${position.availableWidth}px` : undefined,
         '--app-menu-available-height': position?.availableHeight
           ? `${position.availableHeight}px`
           : undefined,
       } as React.CSSProperties}
       {...rest}
     >
-      <AppMenuSubLevelProvider>
-        {backLabel && position?.overlapsTrigger && (
+      <AppMenuSubLevelProvider hoverDelay={220}>
+        {position?.overlapsTrigger && (
           <AppMenuItem
             className="app-menu-sub-back"
-            icon={<CaretRight className="rotate-180" />}
+            icon={<CaretRight className="rotate-180" aria-hidden />}
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
@@ -1405,13 +1525,14 @@ export function AppMenuSubContent({
               subCtx.triggerRef.current?.focus({ preventScroll: true });
             }}
           >
-            {backLabel}
+            {backLabel ?? t('back')}
           </AppMenuItem>
         )}
         {children}
       </AppMenuSubLevelProvider>
     </div>,
-    document.body
+    subCtx.triggerRef.current?.closest('.app-menu-content, .app-menu-sub-content')?.parentElement
+      ?? menuPortal(subCtx.triggerRef.current) ?? document.body
   );
 }
 
@@ -1466,6 +1587,7 @@ export function AppMenuSwitchItem({
   onCheckedChange,
   disabled,
   className,
+  onClick,
   onKeyDown,
   ...rest
 }: AppMenuSwitchItemProps) {
@@ -1482,13 +1604,14 @@ export function AppMenuSwitchItem({
       )}
       onClick={(e) => {
         e.stopPropagation();
-        if (!disabled) {
-          onCheckedChange?.(!checked);
-        }
+        if (disabled) return;
+        onClick?.(e);
+        if (!e.defaultPrevented) onCheckedChange?.(!checked);
       }}
       onKeyDown={(e) => {
+        if (disabled || isComposingKeyEvent(e)) return;
         onKeyDown?.(e);
-        if (e.defaultPrevented || disabled) return;
+        if (e.defaultPrevented) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onCheckedChange?.(!checked);
@@ -1498,25 +1621,12 @@ export function AppMenuSwitchItem({
     >
       {icon && <span className="app-menu-item-icon">{icon}</span>}
       <span className="app-menu-item-content">{children}</span>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        disabled={disabled}
-        tabIndex={-1}
-        className={cn(
-          'app-menu-switch',
-          checked && 'app-menu-switch-checked'
-        )}
-        onClick={(e) => {
-          e.stopPropagation();
-          if (!disabled) {
-            onCheckedChange?.(!checked);
-          }
-        }}
+      <span
+        aria-hidden="true"
+        className={cn('app-menu-switch', checked && 'app-menu-switch-checked')}
       >
         <span className="app-menu-switch-thumb" />
-      </button>
+      </span>
     </div>
   );
 }
@@ -1538,6 +1648,7 @@ export function AppMenuCheckboxItem({
   onCheckedChange,
   disabled,
   className,
+  onClick,
   onKeyDown,
   ...rest
 }: AppMenuCheckboxItemProps) {
@@ -1555,13 +1666,14 @@ export function AppMenuCheckboxItem({
       )}
       onClick={(e) => {
         e.stopPropagation();
-        if (!disabled) {
-          onCheckedChange?.(!checked);
-        }
+        if (disabled) return;
+        onClick?.(e);
+        if (!e.defaultPrevented) onCheckedChange?.(!checked);
       }}
       onKeyDown={(e) => {
+        if (disabled || isComposingKeyEvent(e)) return;
         onKeyDown?.(e);
-        if (e.defaultPrevented || disabled) return;
+        if (e.defaultPrevented) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onCheckedChange?.(!checked);
@@ -1569,7 +1681,7 @@ export function AppMenuCheckboxItem({
       }}
       {...rest}
     >
-      <span className={cn(
+      <span aria-hidden="true" className={cn(
         'w-4 h-4 mr-2 flex items-center justify-center rounded',
         'border border-muted-foreground/40 transition-colors',
         checked && 'bg-primary border-primary',

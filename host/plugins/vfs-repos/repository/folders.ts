@@ -27,9 +27,12 @@ const MAX_FOLDER_DEPTH = 10;
 const MAX_FOLDERS_COUNT = 500;
 const MAX_BATCH_SIZE = 100;
 
+const FOLDER_UPDATED_AT = `CASE typeof(updated_at) WHEN 'text'
+  THEN CAST(strftime('%s', updated_at) AS INTEGER) * 1000 + CAST(substr(strftime('%f', updated_at), 4, 3) AS INTEGER)
+  ELSE updated_at END`;
 const FOLDER_COLUMNS = `id, parent_id, title, icon, color, is_expanded, is_favorite, sort_order,
   CASE typeof(created_at) WHEN 'text' THEN CAST(strftime('%s', created_at) AS INTEGER) * 1000 ELSE created_at END AS created_at,
-  CASE typeof(updated_at) WHEN 'text' THEN CAST(strftime('%s', updated_at) AS INTEGER) * 1000 ELSE updated_at END AS updated_at`;
+  ${FOLDER_UPDATED_AT} AS updated_at`;
 const FOLDER_ITEM_COLUMNS = 'id, folder_id, item_type, item_id, sort_order, created_at, cached_path';
 
 const SUPPORTED_CASCADE_TYPES = new Set(['note', 'file', 'image', 'exam', 'translation', 'essay', 'essay_session', 'mindmap']);
@@ -393,45 +396,41 @@ export class FolderRepo implements FolderRepository {
   }
 
   moveItemByItemId(conn: SqlExecutor, itemType: string, itemId: string, newFolderId: string | null): void {
-    databaseResult(() => {
-      if (newFolderId !== null && !this.folderExists(conn, newFolderId)) {
-        throw folderNotFound(newFolderId);
-      }
-      const affected = conn.run(`UPDATE folder_items SET folder_id = ?1, cached_path = NULL
-        WHERE item_id = ?2 AND item_type = ?3 AND deleted_at IS NULL`,
-      [newFolderId, itemId, canonicalType(itemType)]).changes;
-      if (affected === 0) throw itemNotFound(itemType, itemId);
-      this.markItemIndexesPending(conn, itemId);
-    });
+    const affected = this.moveItemsBatch(conn, [[itemType, itemId]], newFolderId);
+    if (affected === 0) throw itemNotFound(itemType, itemId);
   }
 
   moveItemsBatch(conn: SqlExecutor, items: readonly (readonly [string, string])[], newFolderId: string | null): number {
-    return databaseResult(() => {
-      if (items.length === 0) return 0;
+    if (items.length === 0) return 0;
+    return databaseResult(() => withSavepoint(conn, 'vfs_move_items_tx', () => {
       if (newFolderId !== null && !this.folderExists(conn, newFolderId)) {
         throw folderNotFound(newFolderId);
       }
-      const byType = new Map<string, string[]>();
+      const byType = new Map<string, Set<string>>();
       for (const [itemType, itemId] of items) {
-        const bucket = byType.get(itemType);
-        if (bucket === undefined) byType.set(itemType, [itemId]);
-        else bucket.push(itemId);
+        const canonical = canonicalType(itemType);
+        const bucket = byType.get(canonical) ?? new Set<string>();
+        bucket.add(itemId);
+        byType.set(canonical, bucket);
       }
       let totalAffected = 0;
-      for (const [itemType, itemIds] of byType) {
+      for (const [itemType, ids] of byType) {
+        const itemIds = [...ids];
         for (let start = 0; start < itemIds.length; start += MAX_BATCH_SIZE) {
           const chunk = itemIds.slice(start, start + MAX_BATCH_SIZE);
-          const sql = `UPDATE folder_items SET folder_id = ?1, cached_path = NULL
-            WHERE item_type = ?2 AND item_id IN (${placeholders(chunk.length, 2)})`;
-          const affected = conn.run(sql, [newFolderId, itemType, ...chunk]).changes;
-          totalAffected += affected;
-          if (affected > 0) {
-            for (const itemId of chunk) this.markItemIndexesPending(conn, itemId);
+          const moved = conn.all<{ item_id: string }>(`UPDATE folder_items
+            SET folder_id = ?1, cached_path = NULL, updated_at = ?3
+            WHERE item_type = ?2 AND deleted_at IS NULL AND item_id IN (${placeholders(chunk.length, 3)})
+            RETURNING item_id`, [newFolderId, itemType, Date.now(), ...chunk]);
+          totalAffected += moved.length;
+          for (const { item_id } of moved) {
+            this.pathCache.invalidate(conn, itemType, item_id);
+            this.markItemIndexesPending(conn, item_id);
           }
         }
       }
       return totalAffected;
-    });
+    }));
   }
 
   updateFolder(conn: SqlExecutor, folder: VfsFolder): void {
@@ -455,10 +454,10 @@ export class FolderRepo implements FolderRepository {
   }
 
   renameFolderIfVersion(conn: SqlExecutor, folderId: string, title: string, expectedUpdatedAt: number): void {
-    databaseResult(() => {
+    databaseResult(() => withSavepoint(conn, 'vfs_folder_rename_tx', () => {
       const now = Math.max(Date.now(), expectedUpdatedAt + 1);
       const affected = conn.run(`UPDATE folders SET title = ?1, updated_at = ?2
-        WHERE id = ?3 AND deleted_at IS NULL AND updated_at = ?4`,
+        WHERE id = ?3 AND deleted_at IS NULL AND ${FOLDER_UPDATED_AT} = ?4`,
       [title, now, folderId, expectedUpdatedAt]).changes;
       if (affected === 0) {
         const exists = Number(conn.pluck<number>(
@@ -473,7 +472,7 @@ export class FolderRepo implements FolderRepository {
         try { this.pathCache.invalidateByFoldersBatch(conn, folderIds); }
         catch (error) { logWarn(`[VFS::FolderRepo] Failed to invalidate path_cache after rename for ${folderIds.length} folders:`, error); }
       }
-    });
+    }));
   }
 
   deleteFolder(conn: SqlExecutor, folderId: string): void {
@@ -560,10 +559,12 @@ export class FolderRepo implements FolderRepository {
           UNION ALL
           SELECT f.id FROM folders f INNER JOIN all_folders af ON f.parent_id = af.id
           WHERE f.deleted_at IS NULL
-        ) UPDATE folder_items SET deleted_at = NULL, updated_at = ?2
+        ) UPDATE folder_items SET deleted_at = NULL, updated_at = ?2, cached_path = NULL
         WHERE folder_id IN (SELECT id FROM all_folders) AND deleted_at = ?3
         RETURNING item_type, item_id`, [folderId, nowTs, deletedAt]);
       this.cascadeRestoreFolderResources(conn, restored);
+      // The restored root may have been renamed or reparented to avoid a collision.
+      this.pathCache.invalidateByFoldersBatch(conn, this.getFolderIdsRecursive(conn, folderId));
     }));
   }
 
@@ -759,15 +760,23 @@ export class FolderRepo implements FolderRepository {
   }
 
   moveFolder(conn: SqlExecutor, folderId: string, newParentId: string | null): void {
-    databaseResult(() => {
-      const folder = this.getFolder(conn, folderId);
-      if (folder === null) throw folderNotFound(folderId);
+    databaseResult(() => withSavepoint(conn, 'vfs_folder_move_tx', () => {
+      if (!this.folderExists(conn, folderId)) throw folderNotFound(folderId);
       if (newParentId !== null) {
         if (!this.folderExists(conn, newParentId)) {
           throw invalidParent(newParentId, 'Target parent folder does not exist');
         }
-        const descendantIds = this.getFolderIdsRecursive(conn, folderId);
-        if (descendantIds.includes(newParentId)) {
+        // A mounted folder is a navigation edge too. UNION stops on legacy cycles.
+        const mounted = conn.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vfs_space_mounts'");
+        const cycle = conn.get(`WITH RECURSIVE links(parent_id, id) AS (
+            SELECT parent_id, id FROM folders WHERE deleted_at IS NULL
+            ${mounted ? `UNION SELECT target_folder_id, item_id FROM vfs_space_mounts
+              WHERE item_type = 'folder' AND deleted_at IS NULL` : ''}
+          ), descendants(id) AS (
+            SELECT ?1
+            UNION SELECT l.id FROM links l JOIN descendants d ON l.parent_id = d.id
+          ) SELECT 1 FROM descendants WHERE id = ?2`, [folderId, newParentId]);
+        if (cycle) {
           throw invalidParent(newParentId, 'Cannot move folder to its own descendant');
         }
         const parentDepth = this.getFolderDepth(conn, newParentId);
@@ -776,7 +785,7 @@ export class FolderRepo implements FolderRepository {
           throw depthExceeded(folderId, parentDepth + subtreeDepth, MAX_FOLDER_DEPTH);
         }
       }
-      conn.run('UPDATE folders SET parent_id = ?1, updated_at = ?2 WHERE id = ?3',
+      conn.run('UPDATE folders SET parent_id = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL',
         [newParentId, Date.now(), folderId]);
       const folderIds = this.getFolderIdsRecursive(conn, folderId);
       if (folderIds.length > 0) {
@@ -785,7 +794,7 @@ export class FolderRepo implements FolderRepository {
         try { this.pathCache.invalidateByFoldersBatch(conn, folderIds); }
         catch (error) { logWarn(`[VFS::FolderRepo] Failed to invalidate path_cache for ${folderIds.length} folders:`, error); }
       }
-    });
+    }));
   }
 
   private getSubtreeDepth(conn: SqlExecutor, folderId: string): number {

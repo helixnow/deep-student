@@ -411,8 +411,18 @@ async function enforceCategoryQuota(host: EvolutionCycleHost): Promise<number> {
     if (active.length <= host.tuning.category_quota) continue;
     const excess = active.length - host.tuning.category_quota;
 
+    // The category budget cannot override the active-use windows. An import
+    // may legitimately contain more than a category's quota of current facts.
+    const now = host.nowMs();
     const candidates = active
-      .filter(item => !item.isImportant && item.memoryType === 'fact')
+      .filter(item => {
+        if (item.isImportant || item.memoryType !== 'fact'
+          || updatedAtAgeDays(now, item.updatedAt) <= host.tuning.stale_hit_days) return false;
+        const tags = readTags(host.db, item.id);
+        return tags !== null
+          && !signalWithinDays(now, extractLastHitMs(tags), host.tuning.stale_hit_days)
+          && !signalWithinDays(now, extractLastInjectedMs(tags), host.tuning.stale_injected_days);
+      })
       .sort((a, b) => a.hits - b.hits || a.updatedAt.localeCompare(b.updatedAt));
 
     let folderArchived = 0;

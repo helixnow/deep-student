@@ -174,6 +174,24 @@ describe('flashcards library store', () => {
     expect(mocks.listCards).toHaveBeenLastCalledWith(expect.objectContaining({ deck: undefined }));
   });
 
+  it('saves empty siblings for editing while enqueuing only answerable ordinals from that CSV', async () => {
+    const front = '{{c1::}}在{{c2::江苏}}';
+    const rawText = [
+      'Front,Back,Deck,AnkiCardOrd,AnkiCardScope,AnkiNoteGroup',
+      front + ',省份,地理,0,card,5',
+      front + ',省份,地理,1,card,5',
+      '{{c2::答}}{{c3::}},,地理,,,',
+    ].join('\n');
+    mocks.saveAnkiCards.mockResolvedValue({ savedIds: ['a', 'b', 'c', 'd'] });
+    mocks.invoke.mockResolvedValue({ states: [{ id: 'b' }, { id: 'c' }] });
+    const outcome = await useFlashcardsLibraryStore.getState().importCsv({ rawText });
+    expect(outcome).toEqual({ status: 'imported', importedCards: 4, reviewEnqueued: 2, skippedRows: 0 });
+    const [first, second] = mocks.saveAnkiCards.mock.calls[0][0].cards;
+    expect(first.extra_fields).toMatchObject({ Text: front, AnkiCardOrd: '0', _note_key: expect.any(String) });
+    expect(second.extra_fields).toMatchObject({ Text: front, AnkiCardOrd: '1', _note_key: first.extra_fields._note_key });
+    expect(mocks.invoke).toHaveBeenCalledWith('fsrs_enqueue_cards', { ankiCardIds: ['b', 'c'] });
+  });
+
   it('imports CSV/TSV cards grouped by deck/type, enqueues FSRS states, and refreshes due queue', async () => {
     mocks.pickSingleFile.mockResolvedValue('/tmp/cards.csv');
     mocks.readTextFile.mockResolvedValue([

@@ -29,6 +29,7 @@ import {
   subscribeTodoAgenda,
 } from '../apps/system/todoAgendaSource';
 import { useAppsPanelOpen } from './appsPanelStore';
+import { AgendaLoadFeedback } from './AgendaLoadFeedback';
 import { formatLocalDateKey } from './DesktopAgendaWidget';
 
 /** 与学习中心 flyout 同步：wb-kf-window-close(90ms) 播完再卸载 + 小余量 */
@@ -82,19 +83,13 @@ function useMinuteClock(): Date {
     };
   }, []);
 
-  const visibilityEvents = useMemo(
-    () => [
-      {
-        target: 'document' as const,
-        type: 'visibilitychange',
-        listener: () => {
-          if (document.visibilityState === 'visible') setNow(new Date());
-        },
-      },
-    ],
-    [],
-  );
-  useEventRegistry(visibilityEvents, [visibilityEvents]);
+  const syncClock = useCallback(() => {
+    if (!document.hidden) setNow(new Date());
+  }, []);
+  useEventRegistry([
+    { target: 'window', type: 'focus', listener: syncClock },
+    { target: 'document', type: 'visibilitychange', listener: syncClock },
+  ], [syncClock]);
 
   return now;
 }
@@ -136,16 +131,14 @@ const ClockAgendaList: React.FC<{ onNavigate: () => void }> = ({ onNavigate }) =
     openTodoToday();
   };
 
-  if (snapshot.isLoading && snapshot.updatedAt === 0) {
-    return <div className="wb-menubar-agenda-empty">{t('agenda.loading')}</div>;
-  }
-
   return (
-    <div className="wb-menubar-agenda" data-testid="wb-menubar-agenda">
-      {shown.length === 0 ? (
+    <div className="wb-menubar-agenda" data-testid="wb-menubar-agenda" aria-live="polite" aria-busy={snapshot.isLoading}>
+      <AgendaLoadFeedback snapshot={snapshot} className="wb-menubar-agenda-empty wb-menubar-agenda-empty-action" />
+      {shown.length === 0 ? snapshot.updatedAt > 0 && snapshot.error === null && (
         <button
           type="button"
           className="wb-menubar-agenda-empty wb-menubar-agenda-empty-action"
+          data-agenda-entry
           data-testid="wb-menubar-agenda-empty"
           onClick={handleOpen}
         >
@@ -160,6 +153,7 @@ const ClockAgendaList: React.FC<{ onNavigate: () => void }> = ({ onNavigate }) =
               key={item.id}
               type="button"
               className="wb-menubar-agenda-item"
+              data-agenda-entry
               data-testid={`wb-menubar-agenda-item-${item.id}`}
               data-overdue={isOverdue || undefined}
               title={item.title}
@@ -170,7 +164,7 @@ const ClockAgendaList: React.FC<{ onNavigate: () => void }> = ({ onNavigate }) =
                 {isOverdue ? (
                   <>
                     <WarningCircle size={12} weight="fill" aria-hidden />
-                    {item.dueDate}
+                    {[item.dueDate, item.dueTime].filter(Boolean).join(' ')}
                   </>
                 ) : (
                   item.dueTime || t('agenda.allDay')
@@ -287,11 +281,11 @@ export const StatusBarClock: React.FC<StatusBarClockProps> = ({
     const active = document.activeElement as HTMLElement | null;
     const idx = active ? items.indexOf(active) : -1;
     if (e.key === 'Home') {
-      items[0]?.focus({ preventScroll: true });
+      items[0]?.focus();
       return;
     }
     if (e.key === 'End') {
-      items[items.length - 1]?.focus({ preventScroll: true });
+      items[items.length - 1]?.focus();
       return;
     }
     const nextIdx =
@@ -300,7 +294,7 @@ export const StatusBarClock: React.FC<StatusBarClockProps> = ({
         : idx <= 0
           ? items.length - 1
           : idx - 1;
-    items[nextIdx]?.focus({ preventScroll: true });
+    items[nextIdx]?.focus();
   }, []);
 
   useEffect(() => {
@@ -362,11 +356,11 @@ export const StatusBarClock: React.FC<StatusBarClockProps> = ({
           if (e.shiftKey) {
             if (!inside || active === first) {
               e.preventDefault();
-              last.focus({ preventScroll: true });
+              last.focus();
             }
           } else if (!inside || active === last) {
             e.preventDefault();
-            first.focus({ preventScroll: true });
+            first.focus();
           }
         },
       },

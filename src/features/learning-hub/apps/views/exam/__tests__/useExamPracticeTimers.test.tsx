@@ -250,3 +250,84 @@ describe('useExamPracticeTimers', () => {
     expect(result.current.isTimerRunning).toBe(false);
   });
 });
+
+describe('practice timer ownership', () => {
+  it('does not count a hidden page or undo an explicit drill pause when it returns', () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    const base = makeBaseOptions();
+    const { result } = renderHook(() => useExamPracticeTimers(base));
+    const changeVisibility = (state: DocumentVisibilityState) => act(() => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(3000);
+    });
+    try {
+      changeVisibility('visible');
+      expect(result.current.elapsedTime).toBe(3);
+      changeVisibility('hidden');
+      expect(result.current.elapsedTime).toBe(3);
+      act(() => result.current.toggleTimer());
+      changeVisibility('visible');
+      expect(result.current.elapsedTime).toBe(3);
+      expect(result.current.isTimerRunning).toBe(false);
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it('starts a new bank independently of a paused drill without carrying over a partial tick', () => {
+    const initialProps = makeBaseOptions();
+    const { result, rerender } = renderHook(useExamPracticeTimers, { initialProps });
+    act(() => vi.advanceTimersByTime(2500));
+    act(() => result.current.toggleTimer());
+    rerender(makeBaseOptions({ sessionId: 'exam-2', sessionScope: { sessionId: 'exam-2' } }));
+    expect(result.current.elapsedTime).toBe(0);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(result.current.elapsedTime).toBe(1);
+    act(() => vi.advanceTimersByTime(800));
+    rerender(makeBaseOptions({ sessionId: 'exam-3', sessionScope: { sessionId: 'exam-3' } }));
+    act(() => vi.advanceTimersByTime(250));
+    expect(result.current.elapsedTime).toBe(0);
+  });
+
+  it('checks the wall clock immediately after suspension including timed pause compensation', () => {
+    const base = makeBaseOptions({
+      practiceMode: 'timed', activeTimedSession: createTimedSession({ paused_seconds: 20 }),
+    });
+    const { result } = renderHook(() => useExamPracticeTimers(base));
+    act(() => {
+      vi.setSystemTime(new Date('2026-01-01T00:01:18Z'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(result.current.advancedTimerRemaining).toBe(2);
+    expect(base.setTimedSession).not.toHaveBeenCalled();
+    act(() => {
+      vi.setSystemTime(new Date('2026-01-01T00:02:00Z'));
+      window.dispatchEvent(new Event('pageshow'));
+    });
+    expect(base.setTimedSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not redirect another practice when a previous auto-submit resolves in the same bank', async () => {
+    const mockExam = createMockExamSession();
+    useQuestionBankStore.setState({ mockExamSession: mockExam });
+    const scoreCard = { total_questions: 1, correct_count: 1 } as never;
+    let resolve!: () => void;
+    const pending = new Promise<void>(done => { resolve = done; });
+    const base = makeBaseOptions({
+      practiceMode: 'mock_exam', activeMockExamSession: mockExam,
+      submitMockExam: vi.fn(async () => {
+        await pending;
+        useQuestionBankStore.setState({ mockExamScoreCard: scoreCard });
+        return scoreCard;
+      }),
+    });
+    const { rerender } = renderHook(useExamPracticeTimers, { initialProps: base });
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(base.submitMockExam).toHaveBeenCalledTimes(1);
+    rerender({ ...base, practiceMode: 'sequential', gradingMode: 'on_submit' });
+    await act(async () => resolve());
+    expect(base.switchViewMode).not.toHaveBeenCalled();
+    expect(notifyMock).not.toHaveBeenCalled();
+  });
+});

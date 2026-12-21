@@ -689,6 +689,57 @@ describe('subtree size cache', () => {
 // ---------------------------------------------------------------------------
 
 describe('Layout perf & caching regressions', () => {
+  it('reserves each visible title control and invalidates cached widths when controls change', () => {
+    const node = n('研究目标与方法');
+    const config = freshConfig();
+    const plain = calculateNodeWidth(node, config);
+    const plainRoot = calculateNodeWidth(node, config, true);
+    node.style = { icon: '🧭' };
+    expect(calculateNodeWidth(node, config)).toBe(plain + 24);
+    expect(calculateNodeWidth(node, config, true)).toBe(plainRoot + 24);
+    node.completed = false;
+    expect(calculateNodeWidth(node, config)).toBe(plain + 48);
+    expect(calculateNodeWidth(node, config, true)).toBe(plainRoot + 24);
+    node.style = { showCheckbox: false };
+    expect(calculateNodeWidth(node, config)).toBe(plain);
+    node.style = { showCheckbox: true };
+    node.progress = 0;
+    node.priority = 1;
+    node.href = 'https://example.org/';
+    expect(calculateNodeWidth(node, config)).toBe(plain + 24 + 18 + 19 + 24);
+  });
+
+  it('accounts for controls at the width cap without subtracting them from the separate note row', () => {
+    const config = freshConfig({ nodeMaxWidth: 160 });
+    const node = n('提交社区调研报告');
+    const plainHeight = calculateNodeHeight(node, false, config);
+    node.completed = false;
+    expect(calculateNodeWidth(node, config)).toBe(160);
+    const wrappedHeight = calculateNodeHeight(node, false, config);
+    expect(wrappedHeight).toBeGreaterThan(plainHeight);
+    node.note = '附上访谈记录和照片。';
+    const oneLine = calculateNodeHeight(node, false, config);
+    expect(oneLine - wrappedHeight).toBe(19);
+    node.note = '附上访谈记录和现场照片。';
+    expect(calculateNodeHeight(node, false, config)).toBeGreaterThan(oneLine);
+  });
+
+  it('keeps title controls in node bounds across all layout engines', () => {
+    for (const engine of allEngines) {
+      const config = freshConfig();
+      const plain = n('观察表与现场记录');
+      const icon = n(plain.text, [], { style: { icon: '📷' } });
+      const task = n('提交社区调研报告', [], { completed: false, note: '附上访谈记录和现场照片。' });
+      const root = n('城市更新与社区调研', [plain, icon, task]);
+      const { nodes } = engine.calculate(root, config, engine.defaultDirection);
+      const titleWidth = byId(nodes, plain.id).width!;
+      expect(byId(nodes, icon.id).width, engine.id).toBe(titleWidth + 24);
+      expect(byId(nodes, task.id).width, engine.id).toBe(titleWidth + 24);
+      expect(byId(nodes, icon.id).height, engine.id).toBe(byId(nodes, plain.id).height);
+      assertNoOverlaps(nodes);
+    }
+  });
+
   it('estimates CJK, full-width punctuation, Kana/Hangul, and surrogate-pair emoji widths without regex', () => {
     const size = 20;
     expect(estimateTextWidth('', size)).toBe(0);

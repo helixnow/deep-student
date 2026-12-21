@@ -13,6 +13,7 @@ import { useKatexSandboxCss } from './anki/utils/katexSandboxCss';
 import { buildCardFaceCss, useCardFaceSurfaceColor, useDocumentDarkMode } from './anki/utils/cardFaceStyles';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import './Card3DPreview.css';
 
 /** 默认展示前 4 张卡，超过时折叠其余卡片，保持聊天流清晰易扫读 */
@@ -95,9 +96,31 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
   onCardClick,
 }) => {
   const { t } = useTranslation('common');
-  const [flippedCards, setFlippedCards] = useState<Set<number>>(new Set());
+  const [flippedCards, setFlippedCards] = useState<Set<string>>(() => new Set());
   const [showAllCards, setShowAllCards] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  // Streaming can reorder or replace cards in place. Anonymous cards have no
+  // persistent identity, and two siblings can share both a note and its Text.
+  const cardKeys = React.useMemo(() => {
+    const occurrences = new Map<string, number>();
+    return cards.map((card) => {
+      const identity = JSON.stringify([
+        debugContext?.blockId, debugContext?.documentId, card.template_id,
+        card.id?.trim() || [card.front, card.text, card.back, card.fields, card.extra_fields],
+        card.extra_fields?.AnkiCardOrd ?? card.fields?.AnkiCardOrd,
+      ]);
+      const occurrence = occurrences.get(identity) ?? 0;
+      occurrences.set(identity, occurrence + 1);
+      return `${identity}:${occurrence}`;
+    });
+  }, [cards, debugContext?.blockId, debugContext?.documentId]);
+  useEffect(() => {
+    setFlippedCards((prev) => {
+      if (!prev.size) return prev;
+      const remaining = new Set(cardKeys.filter((key) => prev.has(key)));
+      return remaining.size === prev.size ? prev : remaining;
+    });
+  }, [cardKeys]);
 
   // 卡面 CSS 走 buildCardFaceCss：辅助样式 + overflow 归一化 + 暗色兜底
   const darkMode = useDocumentDarkMode();
@@ -263,18 +286,19 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
       resizeObserver?.disconnect();
       root.removeEventListener('shadowContentLoaded', handleShadowLoaded as EventListener);
     };
-  }, [visibleCards.length, flippedCards, syncAllScrollCues]);
+  }, [visibleCards.length, cardKeys, flippedCards, syncAllScrollCues]);
 
   /**
    * 根据卡片的 template_id 解析出对应的模板对象
    * 优先级：templateMap[card.template_id] → template（单模板 fallback）
    */
   const resolveTemplate = (card: AnkiCard): CustomAnkiTemplate | AnkiCardTemplate | undefined => {
-    if (templateMap && card.template_id) {
-      const resolved = templateMap.get(card.template_id);
-      if (resolved) return resolved;
+    if (card.template_id) {
+      // The stack's default may belong to a different, already loaded card.
+      return templateMap?.get(card.template_id)
+        ?? (template?.id === card.template_id ? template : undefined);
     }
-    if (templateMap && templateMap.size > 1 && !card.template_id) {
+    if (templateMap && templateMap.size > 1) {
       // 多模板场景下，缺少 template_id 的卡片不做模糊回退，避免“预览模板串台”。
       return undefined;
     }
@@ -327,12 +351,9 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
       if (!cardTemplate) {
         return renderFallbackFace(card, 'back');
       }
-      const rendered = renderTemplateCard(card, cardTemplate);
-      let back = rendered.back.html;
-      if (back.includes('{{FrontSide}}')) {
-        back = back.replace('{{FrontSide}}', `${rendered.front.html}<hr id="answer">`);
-      }
-      return back;
+      // The template service has already expanded FrontSide. Any remaining
+      // placeholders are literal field content.
+      return renderTemplateCard(card, cardTemplate).back.html;
     } catch (error: unknown) {
       debugLog.error('Card3DPreview renderCardBack error', { error, cardId: card.id });
       return `<div class="render-error">${t('card3DPreview.errorRenderingCard')}</div>`;
@@ -364,7 +385,8 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
       <div className="card-3d-flat-list">
         {visibleCards.map((card, index) => {
           const cardTemplate = resolveTemplate(card);
-          const flipped = flippedCards.has(index);
+          const key = cardKeys[index];
+          const flipped = !onCardClick && flippedCards.has(key);
           const toggleFlatCard = () => {
             if (onCardClick) {
               onCardClick(card, index);
@@ -374,13 +396,14 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
               `.card-3d-flat-item[data-flat-index="${index}"]`,
             );
             if (itemEl) {
+              if (itemEl.contains(document.activeElement)) itemEl.focus({ preventScroll: true });
               itemEl.scrollTop = 0;
               updateScrollBottomCue(itemEl);
             }
             setFlippedCards((prev) => {
               const next = new Set(prev);
-              if (next.has(index)) next.delete(index);
-              else next.add(index);
+              if (next.has(key)) next.delete(key);
+              else next.add(key);
               return next;
             });
           };
@@ -414,7 +437,7 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
 
           return (
             <div
-              key={card.id ?? `flat-${index}`}
+              key={key}
               className="card-3d-flat-shell"
               data-scroll-bottom="false"
             >
@@ -423,15 +446,18 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
                 className={`card-3d-flat-item${flipped ? ' card-3d-flat-flipped' : ''}`}
                 role="button"
                 tabIndex={0}
-                title={t('card3DPreview.flipCard')}
-                aria-label={t('card3DPreview.flipCardAria', { index: index + 1 })}
+                title={onCardClick ? undefined : t('card3DPreview.flipCard')}
+                aria-label={t(onCardClick ? 'card3DPreview.goToCard' : 'card3DPreview.flipCardAria', { index: index + 1 })}
+                aria-pressed={onCardClick ? undefined : flipped}
                 onClick={toggleFlatCard}
                 onWheel={handleFlatItemWheel}
                 onScroll={(e) => updateScrollBottomCue(e.currentTarget)}
                 onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget || e.defaultPrevented || isComposingKeyEvent(e)
+                    || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
                   if (e.key !== 'Enter' && e.key !== ' ') return;
                   e.preventDefault();
-                  toggleFlatCard();
+                  if (!e.repeat) toggleFlatCard();
                 }}
               >
                 <ShadowDomPreview
@@ -456,6 +482,7 @@ export const Card3DPreview: React.FC<Card3DPreviewProps> = ({
             type="button"
             variant="ghost"
             size="sm"
+            aria-expanded={showAllCards}
             onClick={() => setShowAllCards((prev) => !prev)}
             className="text-xs text-muted-foreground"
           >

@@ -1,5 +1,5 @@
 import { acceptBrowserDrop } from '@/shared/browserFileDrop';
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useLayoutEffect, useCallback, useRef } from 'react';
 import { addTypedEventListener } from '@/events';
 import { guardedListen } from '../utils/guardedListen';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
@@ -10,6 +10,9 @@ import {
   getAttachmentSizeLimitForFile,
 } from '@/features/chat/core/constants';
 import i18n from '@/i18n';
+import { getErrorMessage } from '@/utils/errorUtils';
+import { isWebUiShell } from '@/utils/platform';
+import { STUDY_SPACE_CHANGED_EVENT } from '@/shared/study-space/types';
 
 const EXTENSION_TO_MIME: Record<string, string> = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
@@ -96,11 +99,21 @@ function isSupportedLibraryMediaFile(fileName: string, mimeType?: string): boole
   return normalized.startsWith('audio/') || normalized.startsWith('video/');
 }
 
-let _globalDragHandlersInstalled = false;
+let globalDragUsers = 0;
+let removeGlobalHandlers: (() => void) | undefined;
+
 export function ensureGlobalDragHandlers() {
-  if (_globalDragHandlersInstalled) return;
-  _globalDragHandlersInstalled = true;
-  addTypedEventListener(
+  if (++globalDragUsers === 1) removeGlobalHandlers = installGlobalDragHandlers();
+  return () => {
+    if (--globalDragUsers === 0) {
+      removeGlobalHandlers?.();
+      removeGlobalHandlers = undefined;
+    }
+  };
+}
+
+function installGlobalDragHandlers() {
+  const removeOver = addTypedEventListener(
     'dragover',
     (_, rawEvent) => {
       const e = rawEvent as unknown as DragEvent;
@@ -112,7 +125,7 @@ export function ensureGlobalDragHandlers() {
     undefined,
     'document',
   );
-  addTypedEventListener(
+  const removeDrop = addTypedEventListener(
     'drop',
     (_, rawEvent) => {
       const e = rawEvent as unknown as DragEvent;
@@ -123,21 +136,243 @@ export function ensureGlobalDragHandlers() {
     undefined,
     'document',
   );
+  return () => { removeOver(); removeDrop(); };
 }
 
-let _lastNativeDropTs = 0;
-let _lastWebDropTs = 0;
-export function markNativeDrop() {
-  _lastNativeDropTs = Date.now();
+type NativeDropPayload = {
+  type: 'enter' | 'over' | 'drop' | 'leave' | 'cancel';
+  paths?: string[];
+  entries?: DroppedNativeEntry[];
+  position?: { x: number; y: number };
+};
+
+interface NativeDropOptions {
+  zoneId: string;
+  enabled: boolean;
+  element: React.RefObject<HTMLElement | null>;
+  visible: () => boolean;
+  feedbackOnly?: boolean;
+  sessionId?: string;
+  targetKey?: unknown;
+  busy?: () => boolean;
+  onHover: (hover: boolean, payload: NativeDropPayload) => void;
+  onDrop: (paths: string[], entries?: DroppedNativeEntry[]) => void;
 }
-export function isNativeDropRecent() {
-  return Date.now() - _lastNativeDropTs < 500;
+
+// Old file-drop events have no coordinates. Never broadcast one drop to
+// multiple windows or to a hidden target under another window.
+const receivers = new Set<() => HTMLElement | null>();
+
+function ownsPosition(element: HTMLElement, position: NativeDropPayload['position']): boolean {
+  if (!position) {
+    const visible = [...receivers].map(get => get()).filter(Boolean);
+    return visible.length === 1 && visible[0] === element;
+  }
+  const ratio = window.devicePixelRatio || 1;
+  const x = position.x / ratio;
+  const y = position.y / ratio;
+  const hit = element.ownerDocument.elementFromPoint?.(x, y);
+  if (hit) {
+    // A nested drop zone wins over its parent.
+    if (!element.contains(hit)) return false;
+    for (const get of receivers) {
+      const child = get();
+      if (child && child !== element && element.contains(child) && child.contains(hit)) return false;
+    }
+    return true;
+  }
+  const rect = element.getBoundingClientRect();
+  return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
 }
-function markWebDrop() {
-  _lastWebDropTs = Date.now();
+
+type Unlisten = () => void | Promise<void>;
+
+type DropSource = 'dom' | 'drag-drop' | 'file-drop';
+type DropReceipt = { items: string[]; loose: string[] };
+
+function matchesHostDrop(host: DropReceipt, dom: string[]) {
+  // FileList can omit directory placeholders. Older desktop shells may also
+  // expose the full file path, which distinguishes same-name siblings.
+  const paths = dom.length === host.items.length ? host.items : host.loose;
+  return dom.length > 0 && paths.length === dom.length && dom.every((file, i) =>
+    file === paths[i] || file === paths[i].split(/[/\\]/).pop());
 }
-function isWebDropRecent() {
-  return Date.now() - _lastWebDropTs < 500;
+
+function disposeListener(fn: Unlisten) {
+  try {
+    void Promise.resolve(fn()).catch(() => {});
+  } catch {
+    // One failed unlisten must not prevent the rest of the cleanup.
+  }
+}
+
+/** One subscription per mounted receiver. Hover, validation and async work
+ * never replace bridge listener IDs while Web is staging a drop. */
+export function useNativeDropEvents(options: NativeDropOptions) {
+  const { enabled, zoneId, sessionId, targetKey } = options;
+  const current = useRef(options);
+  const pendingEcho = useRef<(DropReceipt & { sources: Set<DropSource> }) | null>(null);
+  const hoverHit = useRef<boolean | null>(null);
+  const target = useRef<() => boolean>(() => false);
+  useLayoutEffect(() => { current.current = options; });
+
+  // Web bootstrap captures this exact function before staging, including for
+  // retries. Do not allow another folder/session to acknowledge those paths.
+  useLayoutEffect(() => {
+    if (!enabled) return;
+    const renew = () => {
+      pendingEcho.current = null;
+      hoverHit.current = null;
+      current.current.onHover(false, { type: 'leave' });
+      target.current = () => !current.current.feedbackOnly && current.current.visible();
+    };
+    renew();
+    const off = sessionId ? addTypedEventListener(STUDY_SPACE_CHANGED_EVENT, renew) : undefined;
+    const removeCollector = addTypedEventListener<Set<() => boolean>>('ds:web-drop-targets', targets => {
+      // Web stages files before sending paths. A different visible receiver
+      // can move to the old coordinates in the meantime.
+      if (hoverHit.current !== false && target.current()) targets.add(target.current);
+      hoverHit.current = null;
+    });
+    return () => { off?.(); removeCollector(); };
+  }, [enabled, zoneId, sessionId, targetKey]);
+
+  const duplicate = useCallback((source: DropSource, items: string[]) => {
+    // WebUI routes each gesture exclusively to DOM or to staged paths. An
+    // asynchronous staging receipt can arrive between unrelated DOM drops.
+    if (isWebUiShell()) return false;
+    const last = pendingEcho.current;
+    const loose = source === 'dom' ? items : items.filter(path => lookupDroppedPathKind(path) !== 'directory');
+    const next = { items, loose };
+    // A legacy host may publish both event names. Pair each channel once,
+    // keeping the full paths when the DOM receipt arrived first.
+    if (last && !last.sources.has(source) && (source === 'dom'
+      ? matchesHostDrop(last, items) : matchesHostDrop(next, last.items))) {
+      last.sources.add(source);
+      if (source !== 'dom') pendingEcho.current = { ...next, sources: last.sources };
+      return true;
+    }
+    pendingEcho.current = { ...next, sources: new Set([source]) };
+    return false;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!enabled) return;
+    let disposed = false;
+    // A host can report both channels for one gesture. A new drag or a
+    // cancellation closes that pair regardless of how much time has passed.
+    const reset = () => { pendingEcho.current = null; };
+    const end = () => {
+      reset();
+      hoverHit.current = null;
+      current.current.onHover(false, { type: 'leave' });
+    };
+    const unlisten: Unlisten[] = [
+      ensureGlobalDragHandlers(),
+      addTypedEventListener('dragenter', reset, true),
+      addTypedEventListener('dragover', reset, true),
+      addTypedEventListener('dragleave', (_, event) => {
+        if (!(event as unknown as DragEvent).relatedTarget) end();
+      }, true),
+      addTypedEventListener('dragend', end, true),
+      addTypedEventListener('blur', end),
+      addTypedEventListener('pagehide', end),
+    ];
+    const register = (fn: Unlisten) => {
+      if (disposed) disposeListener(fn);
+      else unlisten.push(fn);
+    };
+    const surface = () => {
+      const el = current.current.element.current;
+      // A chat accepts files over its messages as well as over the composer.
+      return sessionId ? el?.closest<HTMLElement>('.chat-v2') ?? el : el;
+    };
+    const receiver = () => target.current() ? surface() : null;
+    receivers.add(receiver);
+    const handle = (payload: NativeDropPayload, source: DropSource = 'drag-drop') => {
+      if (disposed) return;
+      if (payload.type !== 'drop') reset();
+      const { visible, onHover, feedbackOnly, busy, onDrop } = current.current;
+      if (payload.entries) recordDroppedEntryKinds(payload.entries);
+      const hover = payload.type === 'enter' || payload.type === 'over';
+      const area = surface();
+      // launchQueue has no pointer, and uses (0, 0) for a file association.
+      const launch = sessionId && payload.position?.x === 0 && payload.position.y === 0;
+      const hit = !!area && !area.closest('[inert]') && visible()
+        && ((feedbackOnly && !payload.position) || ownsPosition(area, launch ? undefined : payload.position));
+      hoverHit.current = hover && payload.position ? hit : null;
+      onHover(hover && hit && !busy?.(), payload);
+      if (!hit || feedbackOnly || payload.type !== 'drop' || !payload.paths?.length) return;
+      if (busy?.()) {
+        showGlobalNotification('info', i18n.t('drag_drop:messages.processing'));
+        return;
+      }
+      if (!acceptBrowserDrop(target.current)) return;
+      if (!duplicate(source, payload.paths)) onDrop(payload.paths, payload.entries);
+    };
+
+    const setup = async () => {
+      const events = [
+        ['drag-enter', 'enter'], ['drag-over', 'over'], ['drag-drop', 'drop'], ['drag-leave', 'leave'],
+      ] as const;
+      let registered = 0;
+      let helperFailed = false;
+      try {
+        const view = getCurrentWebview();
+        if (typeof view.listen === 'function') {
+          // Read paths and entry kinds in one dispatch. onDragDropEvent
+          // strips entries and can run before a separate metadata listener.
+          for (const [name, type] of events) {
+            if (disposed) return;
+            register(await view.listen<Omit<NativeDropPayload, 'type'> | null>(`tauri://${name}`, event => {
+              handle({ ...event.payload, type });
+            }));
+            registered++;
+          }
+          return;
+        }
+        // Compatibility bridges exposing only the drag helper need the
+        // optional entry metadata from the global event API.
+        for (const name of ['tauri://drag-drop', 'tauri://drag-enter']) {
+          void guardedListen<{ entries?: DroppedNativeEntry[] }>(name, event => {
+            if (!disposed) recordDroppedEntryKinds(event.payload?.entries);
+          }).then(register, () => { /* Optional metadata. */ });
+        }
+        register(await view.onDragDropEvent(event => {
+          if (!helperFailed) handle(event.payload);
+        }));
+      } catch {
+        // Keep any individual subscriptions (and their original IDs). A
+        // failed helper, however, can leave callbacks without a disposer.
+        helperFailed = true;
+        const legacy = [
+          ...events.slice(registered),
+          ['file-drop-hover', 'enter'], ['file-drop-cancelled', 'cancel'], ['file-drop', 'drop'],
+        ] as const;
+        for (const [name, type] of legacy) {
+          if (disposed) return;
+          try {
+            register(await guardedListen<string[] | NativeDropPayload | null>(`tauri://${name}`, event => {
+              const data = Array.isArray(event.payload) ? { paths: event.payload } : event.payload;
+              handle({ ...data, type }, name === 'file-drop' ? name : 'drag-drop');
+            }));
+          } catch (error) {
+            emitDebugEvent(zoneId, 'callback_error', 'error', String(error), { name });
+          }
+        }
+      }
+    };
+    void setup();
+    return () => {
+      disposed = true;
+      reset();
+      receivers.delete(receiver);
+      for (const fn of unlisten) disposeListener(fn);
+    };
+  }, [enabled, zoneId, sessionId, duplicate]);
+
+  return (files: File[]) => duplicate('dom', files.map(file =>
+    'path' in file && typeof file.path === 'string' && file.path ? file.path : file.name));
 }
 
 function hasFileDragPayload(dataTransfer?: Pick<DataTransfer, 'types' | 'files'> | null): boolean {
@@ -146,57 +381,89 @@ function hasFileDragPayload(dataTransfer?: Pick<DataTransfer, 'types' | 'files'>
   return Array.from(dataTransfer.files ?? []).length > 0;
 }
 
-interface WebkitFileSystemEntryLike {
-  readonly isFile: boolean;
-  readonly isDirectory: boolean;
-  readonly name: string;
+type WebDirectory = Extract<DroppedLibraryImportItem, { source: 'web-directory' }>;
+
+function notifyRejectedDrops(rejected: string[]) {
+  if (!rejected.length) return;
+  const title = i18n.t('drag_drop:errors.some_files_rejected', { count: rejected.length });
+  const message = [title, ...rejected.slice(0, 3), ...(rejected.length > 3 ? ['…'] : [])].join('\n');
+  showGlobalNotification('warning', message);
 }
 
-interface WebkitFileEntryLike extends WebkitFileSystemEntryLike {
-  readonly isFile: true;
-  file(success: (file: File) => void, error?: (err: unknown) => void): void;
+/** Capture each entry once while the drag data store is still readable. */
+function snapshotBrowserDrop(data: DataTransfer) {
+  const files = Array.from(data.files ?? []);
+  const items = Array.from(data.items ?? []).filter(item => item.kind !== 'string');
+  const roots = items.map(item => {
+    let entry: FileSystemEntry | null = null;
+    try { entry = item.webkitGetAsEntry?.() ?? null; } catch { /* use File fallback */ }
+    return entry;
+  });
+  const folders = roots.filter(entry => entry?.isDirectory).length;
+  if (!folders && files.length) return { files: [...new Set(files)], entries: [] };
+
+  // Direct DOM drops can arrive while the bridge is subscribing. FileList
+  // may include a placeholder for every folder, or only the loose files.
+  const looseOnly = files.length === items.length - folders;
+  let nextFile = 0;
+  const entries = items.map((item, index) => {
+    const entry = roots[index];
+    if (entry?.isDirectory) return { entry, file: undefined };
+    let file = files[looseOnly ? nextFile++ : index];
+    try { file = item.getAsFile?.() ?? file; } catch { /* keep the FileList fallback */ }
+    return { entry, file };
+  });
+  const loose = entries.flatMap(({ file }) => file ? [file] : []);
+  return { files: [...new Set(loose)], entries };
 }
 
-interface WebkitDirectoryReaderLike {
-  readEntries(success: (entries: WebkitFileSystemEntryLike[]) => void, error?: (err: unknown) => void): void;
-}
+export async function readBrowserDrop(data: DataTransfer, isActive: () => boolean) {
+  const { files, entries } = snapshotBrowserDrop(data);
+  const directories: WebDirectory[] = [];
+  const rejected: string[] = [];
+  if (!entries.length) return { files, directories, rejected };
 
-interface WebkitDirectoryEntryLike extends WebkitFileSystemEntryLike {
-  readonly isDirectory: true;
-  createReader(): WebkitDirectoryReaderLike;
-}
+  const readFile = (entry: FileSystemEntry) =>
+    new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject));
+  const collect = async (entry: FileSystemEntry, directory: WebDirectory, prefix = '') => {
+    const reader = (entry as FileSystemDirectoryEntry).createReader();
+    while (isActive()) {
+      const page = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
+      if (!page.length) return;
+      for (const child of page) {
+        if (!isActive()) return;
+        const relativePath = prefix + child.name;
+        try {
+          if (child.isDirectory) await collect(child, directory, relativePath + '/');
+          else if (child.isFile) directory.files.push({ file: await readFile(child), relativePath });
+        } catch (error) {
+          rejected.push(`${directory.dirName}/${relativePath}: ${getErrorMessage(error)}`);
+        }
+      }
+    }
+  };
 
-async function readAllDirectoryEntries(reader: WebkitDirectoryReaderLike): Promise<WebkitFileSystemEntryLike[]> {
-  const all: WebkitFileSystemEntryLike[] = [];
-  for (;;) {
-    const batch = await new Promise<WebkitFileSystemEntryLike[]>((resolve, reject) => {
-      reader.readEntries(resolve, reject);
-    });
-    if (!batch || batch.length === 0) break;
-    all.push(...batch);
-  }
-  return all;
-}
-
-async function collectWebkitDirectoryFiles(
-  dirEntry: WebkitDirectoryEntryLike,
-  relativePrefix = '',
-): Promise<Array<{ file: File; relativePath: string }>> {
-  const collected: Array<{ file: File; relativePath: string }> = [];
-  const children = await readAllDirectoryEntries(dirEntry.createReader());
-  for (const child of children) {
-    const relPath = relativePrefix ? `${relativePrefix}/${child.name}` : child.name;
-    if (child.isDirectory) {
-      const nested = await collectWebkitDirectoryFiles(child as WebkitDirectoryEntryLike, relPath);
-      collected.push(...nested);
-    } else if (child.isFile) {
-      const file = await new Promise<File>((resolve, reject) => {
-        (child as WebkitFileEntryLike).file(resolve, reject);
-      });
-      collected.push({ file, relativePath: relPath });
+  const loose: File[] = [];
+  for (const { entry, file } of entries) {
+    if (!isActive()) break;
+    if (entry?.isDirectory) {
+      const folder: WebDirectory = { source: 'web-directory', dirName: entry.name, files: [] };
+      const errors = rejected.length;
+      try {
+        await collect(entry, folder);
+      } catch (error) {
+        rejected.push(`${entry.name}: ${getErrorMessage(error)}`);
+      }
+      if (folder.files.length) directories.push(folder);
+      else if (errors === rejected.length) rejected.push(`${entry.name}: ${i18n.t('drag_drop:errors.no_valid_files')}`);
+    } else if (file) {
+      loose.push(file);
+    } else if (entry?.isFile) {
+      try { loose.push(await readFile(entry)); }
+      catch (error) { rejected.push(`${entry.name}: ${getErrorMessage(error)}`); }
     }
   }
-  return collected;
+  return { files: [...new Set(loose)], directories, rejected };
 }
 
 const emitDebugEvent = (
@@ -290,18 +557,52 @@ export const useTauriDragAndDrop = ({
   const onDropLibraryImportsRef = useRef(onDropLibraryImports);
   const zoneId = debugZoneId || 'chat-input-legacy';
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onDropFilesRef.current = onDropFiles;
-  }, [onDropFiles]);
-  useEffect(() => {
     canReuseDroppedPathRef.current = canReuseDroppedPath;
-  }, [canReuseDroppedPath]);
-  useEffect(() => {
     onDropPathsRef.current = onDropPaths;
-  }, [onDropPaths]);
-  useEffect(() => {
     onDropLibraryImportsRef.current = onDropLibraryImports;
-  }, [onDropLibraryImports]);
+  }, [onDropFiles, canReuseDroppedPath, onDropPaths, onDropLibraryImports]);
+
+  // A session change keeps an already accepted read with the old callback.
+  // Disabling or unmounting the receiver permanently invalidates that read.
+  const readScope = useRef<AbortSignal | null>(null);
+  const spaceVersion = useRef(0);
+  useLayoutEffect(() => {
+    if (!isEnabled) {
+      setIsDragging(false);
+      return;
+    }
+    const controller = new AbortController();
+    readScope.current = controller.signal;
+    const off = addTypedEventListener(STUDY_SPACE_CHANGED_EVENT, () => { spaceVersion.current++; });
+    return () => {
+      controller.abort();
+      off();
+    };
+  }, [isEnabled, zoneId]);
+
+  const importLibrary = useCallback(async (
+    handler: NonNullable<UseTauriDragAndDropProps['onDropLibraryImports']>,
+    items: DroppedLibraryImportItem[],
+    version: number,
+    signal: AbortSignal,
+  ) => {
+    if (signal.aborted) return;
+    // The composer resolves an ungrouped session's folder from the active
+    // space when called. Never pass it the previous space's pending reads.
+    if (spaceVersion.current !== version) {
+      showGlobalNotification('warning', i18n.t('drag_drop:errors.zone_not_visible'));
+      return;
+    }
+    try {
+      await handler(items);
+    } catch (error) {
+      if (!signal.aborted) showGlobalNotification('error', i18n.t('drag_drop:errors.processing_failed', {
+        error: getErrorMessage(error),
+      }));
+    }
+  }, []);
 
   const isDropZoneVisible = useCallback(() => {
     if (!dropZoneRef.current) return false;
@@ -327,6 +628,14 @@ export const useTauriDragAndDrop = ({
 
   const processFilePaths = useCallback(
     async (paths: string[], explicitEntries?: readonly DroppedNativeEntry[]) => {
+      // Keep the callbacks that accepted this drop across asynchronous reads.
+      const dropFiles = onDropFilesRef.current;
+      const dropPaths = onDropPathsRef.current;
+      const canReusePath = canReuseDroppedPathRef.current;
+      const dropLibraryItems = onDropLibraryImportsRef.current;
+      const signal = readScope.current;
+      if (!signal || signal.aborted) return;
+      const version = spaceVersion.current;
       const startTime = performance.now();
 
       try {
@@ -337,22 +646,23 @@ export const useTauriDragAndDrop = ({
           maxFileSize: maxFileSize ? `${(maxFileSize / (1024 * 1024)).toFixed(1)}MB` : '无限制',
         });
 
+        // Snapshot the raw event before another path's size check can outlive
+        // the metadata cache or a subsequent drop can change its entries.
+        const directories = new Set(paths.filter(path => lookupDroppedPathKind(path) === 'directory'));
         const { invoke } = await import('@tauri-apps/api/core');
+        if (signal.aborted) return;
         const precheckedSizes = new Map<string, number>();
-        let directAttachmentPaths = paths;
+        // Only the same path is a duplicate. Files from different folders can
+        // have the same name, length and MIME type but different contents.
+        let directAttachmentPaths = [...new Set(paths)];
 
-        if (onDropLibraryImportsRef.current) {
-          const explicitKindMap = new Map<string, 'file' | 'directory'>();
-          explicitEntries?.forEach((entry) => {
-            if (entry?.path) explicitKindMap.set(entry.path, entry.kind);
-          });
-
+        if (dropLibraryItems) {
           const libraryImports: DroppedLibraryImportItem[] = [];
           const remaining: string[] = [];
 
-          for (const itemPath of paths) {
-            const knownKind = explicitKindMap.get(itemPath) ?? lookupDroppedPathKind(itemPath);
-            if (knownKind === 'directory') {
+          for (const itemPath of directAttachmentPaths) {
+            if (signal.aborted) return;
+            if (directories.has(itemPath)) {
               const dirName = itemPath.split(/[/\\]/).filter(Boolean).pop() || 'Folder';
               libraryImports.push({
                 source: 'native-directory',
@@ -392,7 +702,7 @@ export const useTauriDragAndDrop = ({
             emitDebugEvent(zoneId, 'callback_invoked', 'info', `路由 ${libraryImports.length} 项到资料库流式导入`, {
               count: libraryImports.length,
             });
-            void onDropLibraryImportsRef.current(libraryImports);
+            void importLibrary(dropLibraryItems, libraryImports, version, signal);
           }
 
           directAttachmentPaths = remaining;
@@ -436,6 +746,7 @@ export const useTauriDragAndDrop = ({
         const allowedRegex = new RegExp(`\\.(${ATTACHMENT_ALLOWED_EXTENSIONS.join('|')})$`, 'i');
 
         for (const path of pathsToProcess) {
+          if (signal.aborted) return;
           const fileName = path.split(/[/\\]/).pop() || 'file';
           const isImage = imageRegex.test(path);
           const isAllowed = allowedRegex.test(path);
@@ -459,7 +770,7 @@ export const useTauriDragAndDrop = ({
             }
 
             let fileSize = precheckedSizes.get(path);
-            if (fileSize === undefined && (maxFileSize || onDropPathsRef.current)) {
+            if (fileSize === undefined && (maxFileSize || dropPaths)) {
               fileSize = await invoke<number>('get_file_size', { path });
             }
             if (maxFileSize && fileSize !== undefined) {
@@ -477,14 +788,14 @@ export const useTauriDragAndDrop = ({
               }
             }
 
-            if (onDropPathsRef.current && fileSize !== undefined) {
+            if (dropPaths && fileSize !== undefined) {
               const candidate: DroppedPathFile = {
                 path,
                 name: finalFileName,
                 mimeType,
                 size: fileSize,
               };
-              if (!canReuseDroppedPathRef.current || canReuseDroppedPathRef.current(candidate)) {
+              if (!canReusePath || canReusePath(candidate)) {
                 acceptedPaths.push(candidate);
                 emitDebugEvent(zoneId, 'file_converted', 'debug', `复用暂存路径: ${finalFileName}`, {
                   fileName: finalFileName,
@@ -495,6 +806,7 @@ export const useTauriDragAndDrop = ({
               }
             }
 
+            if (signal.aborted) return;
             const rawBytes = await invoke<ArrayBuffer>('read_file_bytes', { path });
             const bytes = new Uint8Array(rawBytes);
 
@@ -519,59 +831,35 @@ export const useTauriDragAndDrop = ({
           }
         }
 
+        if (signal.aborted) return;
         if (rejectedFiles.length > 0) {
+          if (acceptedFiles.length || acceptedPaths.length) notifyRejectedDrops(rejectedFiles);
           emitDebugEvent(zoneId, 'validation_failed', 'warning', `${rejectedFiles.length} 个文件被拒绝`, {
             rejectedCount: rejectedFiles.length,
             rejectedFiles: rejectedFiles.slice(0, 5),
           });
         }
 
-        let uniquePaths: DroppedPathFile[] = [];
-        if (acceptedPaths.length > 0 && onDropPathsRef.current) {
-          const uniqPathMap = new Map<string, DroppedPathFile>();
-          for (const p of acceptedPaths) {
-            const k = `${p.name}_${p.size}_${p.mimeType}`;
-            if (!uniqPathMap.has(k)) uniqPathMap.set(k, p);
-          }
-          uniquePaths = Array.from(uniqPathMap.values());
-          onDropPathsRef.current(uniquePaths);
-        }
+        if (acceptedPaths.length > 0) await dropPaths?.(acceptedPaths);
+        if (signal.aborted) return;
 
         if (acceptedFiles.length > 0) {
-          const keyOf = (f: File) => `${f.name}_${f.size}_${f.type}`;
-          const uniqMap = new Map<string, File>();
-          for (const f of acceptedFiles) {
-            const k = keyOf(f);
-            if (!uniqMap.has(k)) uniqMap.set(k, f);
-          }
-
-          const uniqueFiles = Array.from(uniqMap.values());
-          const duplicateCount = acceptedFiles.length - uniqueFiles.length;
-
-          if (duplicateCount > 0) {
-            emitDebugEvent(zoneId, 'validation_start', 'debug', `去重：移除 ${duplicateCount} 个重复文件`, {
-              totalFiles: acceptedFiles.length,
-              uniqueFiles: uniqueFiles.length,
-              duplicateCount,
-            });
-          }
-
-          emitDebugEvent(zoneId, 'callback_invoked', 'debug', `调用 onDropFiles (${uniqueFiles.length} 个文件)`, {
-            fileNames: uniqueFiles.map((f) => f.name),
+          emitDebugEvent(zoneId, 'callback_invoked', 'debug', `调用 onDropFiles (${acceptedFiles.length} 个文件)`, {
+            fileNames: acceptedFiles.map((f) => f.name),
           });
 
-          onDropFilesRef.current(uniqueFiles);
+          await dropFiles(acceptedFiles);
 
-          emitDebugEvent(zoneId, 'complete', 'info', `文件处理完成: ${uniqueFiles.length + uniquePaths.length} 个成功, ${rejectedFiles.length} 个失败`, {
-            successCount: uniqueFiles.length + uniquePaths.length,
+          emitDebugEvent(zoneId, 'complete', 'info', `文件处理完成: ${acceptedFiles.length + acceptedPaths.length} 个成功, ${rejectedFiles.length} 个失败`, {
+            successCount: acceptedFiles.length + acceptedPaths.length,
             rejectedCount: rejectedFiles.length,
             oversizeCount,
             overLimitCount,
             processingTime: `${(performance.now() - startTime).toFixed(2)}ms`,
           });
-        } else if (uniquePaths.length > 0) {
-          emitDebugEvent(zoneId, 'complete', 'info', `文件处理完成: ${uniquePaths.length} 个成功, ${rejectedFiles.length} 个失败`, {
-            successCount: uniquePaths.length,
+        } else if (acceptedPaths.length > 0) {
+          emitDebugEvent(zoneId, 'complete', 'info', `文件处理完成: ${acceptedPaths.length} 个成功, ${rejectedFiles.length} 个失败`, {
+            successCount: acceptedPaths.length,
             rejectedCount: rejectedFiles.length,
             oversizeCount,
             overLimitCount,
@@ -594,6 +882,7 @@ export const useTauriDragAndDrop = ({
           });
         }
       } catch (fatalError: unknown) {
+        if (signal.aborted) return;
         console.error('[useTauriDragAndDrop] processFilePaths fatal error:', fatalError);
         showGlobalNotification(
           'error',
@@ -607,227 +896,32 @@ export const useTauriDragAndDrop = ({
         });
       }
     },
-    [zoneId, maxFiles, maxFileSize],
+    [zoneId, maxFiles, maxFileSize, importLibrary],
   );
 
-  useEffect(() => {
-    if (!isEnabled) {
-      return;
-    }
-
-    ensureGlobalDragHandlers();
-
-    let unlisten: (() => void) | undefined;
-    let unlisteners: Array<() => void> = [];
-    let disposed = false;
-    const registerUnlisten = (fn: () => void) => {
-      if (disposed) {
-        fn();
-        return;
-      }
-      unlisteners.push(fn);
-    };
-    const target = () => !disposed && !feedbackOnly && isDropZoneVisible();
-    registerUnlisten(addTypedEventListener<Set<typeof target>>('ds:web-drop-targets', (targets) => {
-      if (target()) targets.add(target);
-    }));
-
-    const setupPassiveMetadataListeners = async () => {
-      try {
-        registerUnlisten(
-          await guardedListen<{ entries?: DroppedNativeEntry[] }>('tauri://drag-enter', (event) => {
-            recordDroppedEntryKinds(event.payload?.entries);
-          }),
-        );
-        registerUnlisten(
-          await guardedListen<{ entries?: DroppedNativeEntry[] }>('tauri://drag-drop', (event) => {
-            recordDroppedEntryKinds(event.payload?.entries);
-          }),
-        );
-      } catch {
-        // Optional metadata listeners; webview.onDragDropEvent remains authoritative.
-      }
-    };
-
-    const setupListeners = async () => {
-      void setupPassiveMetadataListeners();
-      try {
-        const webview = getCurrentWebview();
-        const nextUnlisten = await webview.onDragDropEvent((event) => {
-          const payloadWithEntries = event.payload as typeof event.payload & {
-            entries?: DroppedNativeEntry[];
-          };
-          if (payloadWithEntries.entries) {
-            recordDroppedEntryKinds(payloadWithEntries.entries);
-          }
-          if (!isEnabled || !isDropZoneVisible()) return;
-
-          const paths = 'paths' in event.payload ? event.payload.paths : undefined;
-
-          switch (event.payload.type) {
-            case 'enter':
-              if (!paths?.length) {
-                return;
-              }
-              if (feedbackExtensions && !matchesFeedbackExtensions(paths, payloadWithEntries.entries)) {
-                return;
-              }
-              setIsDragging(true);
-              emitDebugEvent(zoneId, 'drag_enter', 'debug', '拖拽进入区域', {
-                enabled: isEnabled,
-              });
-              break;
-            case 'leave':
-              setIsDragging(false);
-              emitDebugEvent(zoneId, 'drag_leave', 'debug', '拖拽离开区域', {
-                enabled: isEnabled,
-              });
-              break;
-            case 'drop':
-              setIsDragging(false);
-              markNativeDrop();
-              if (isWebDropRecent()) {
-                return;
-              }
-              if (feedbackOnly) {
-                emitDebugEvent(zoneId, 'drop_received', 'debug', 'feedbackOnly 模式，跳过文件处理', {});
-                return;
-              }
-              if (paths?.length && acceptBrowserDrop(target)) {
-                void processFilePaths(paths, payloadWithEntries.entries);
-              }
-              break;
-          }
-        });
-        if (disposed) {
-          nextUnlisten();
-          return;
-        }
-        unlisten = nextUnlisten;
-        emitDebugEvent(zoneId, 'drag_enter', 'debug', '已注册 Tauri v2 拖拽监听器', {
-          api: 'getCurrentWebview().onDragDropEvent',
-        });
-      } catch (e: unknown) {
-        emitDebugEvent(zoneId, 'drag_enter', 'debug', 'Tauri v2 API 不可用，使用兼容模式', {
-          error: String(e),
-        });
-        try {
-          registerUnlisten(
-            await guardedListen('tauri://drag-enter', () => {
-              if (!isEnabled || !isDropZoneVisible()) return;
-              setIsDragging(true);
-              emitDebugEvent(zoneId, 'drag_enter', 'debug', '拖拽进入区域 (兼容模式)', {
-                enabled: isEnabled,
-              });
-            }),
-          );
-          registerUnlisten(
-            await guardedListen('tauri://drag-leave', () => {
-              if (!isEnabled || !isDropZoneVisible()) return;
-              setIsDragging(false);
-              emitDebugEvent(zoneId, 'drag_leave', 'debug', '拖拽离开区域 (兼容模式)', {
-                enabled: isEnabled,
-              });
-            }),
-          );
-          registerUnlisten(
-            await guardedListen<{ paths?: string[]; entries?: DroppedNativeEntry[] }>('tauri://drag-drop', (event) => {
-              if (!isEnabled || !isDropZoneVisible()) return;
-              const paths = event.payload?.paths;
-              setIsDragging(false);
-              markNativeDrop();
-              if (isWebDropRecent() || feedbackOnly) return;
-              if (paths?.length && acceptBrowserDrop(target)) void processFilePaths(paths, event.payload?.entries);
-            }),
-          );
-          registerUnlisten(
-            await guardedListen('tauri://file-drop-hover', () => {
-              if (!isEnabled || !isDropZoneVisible()) return;
-              setIsDragging(true);
-              emitDebugEvent(zoneId, 'drag_enter', 'debug', '拖拽进入区域 (file-drop-hover)', {
-                enabled: isEnabled,
-              });
-            }),
-          );
-          registerUnlisten(
-            await guardedListen('tauri://file-drop-cancelled', () => {
-              if (!isEnabled || !isDropZoneVisible()) return;
-              setIsDragging(false);
-              emitDebugEvent(zoneId, 'drag_leave', 'debug', '拖拽离开区域 (file-drop-cancelled)', {
-                enabled: isEnabled,
-              });
-            }),
-          );
-          registerUnlisten(
-            await guardedListen<string[] | { paths?: string[] }>('tauri://file-drop', (event) => {
-              if (!isEnabled || !isDropZoneVisible()) return;
-              const paths = Array.isArray(event?.payload) ? event.payload : event?.payload?.paths;
-              setIsDragging(false);
-              markNativeDrop();
-              if (isWebDropRecent() || feedbackOnly) return;
-              if (paths?.length) {
-                void processFilePaths(paths);
-              }
-            }),
-          );
-          emitDebugEvent(zoneId, 'drag_enter', 'debug', '已注册兼容模式拖拽监听器', {
-            api: 'tauri://drag-* + tauri://file-drop*',
-          });
-        } catch (error: unknown) {
-          emitDebugEvent(zoneId, 'callback_error', 'error', 'Tauri 拖拽监听器注册失败', {
-            error: String(error),
-          });
-        }
-      }
-    };
-
-    void setupListeners();
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-      unlisteners.forEach((fn) => fn());
-      unlisteners = [];
-    };
-  }, [isEnabled, processFilePaths, isDropZoneVisible, zoneId, sessionId, feedbackOnly, feedbackExtensions, matchesFeedbackExtensions]);
+  const duplicateWebDrop = useNativeDropEvents({
+    zoneId, enabled: isEnabled, element: dropZoneRef, sessionId, feedbackOnly,
+    visible: isDropZoneVisible,
+    onHover: (hover, payload) => {
+      if (hover && (!payload.paths?.length || !matchesFeedbackExtensions(payload.paths, payload.entries))) return;
+      setIsDragging(hover);
+    },
+    onDrop: processFilePaths,
+  });
 
   const handleWebDrop = useCallback(
     async (dataTransfer: DataTransfer) => {
       const libraryHandler = onDropLibraryImportsRef.current;
-      const libraryImports: DroppedLibraryImportItem[] = [];
-      let candidateFiles: File[] = [];
-
-      const rawItems = Array.from(dataTransfer.items ?? []);
-      const webkitEntries = libraryHandler
-        ? rawItems
-            .map((item) => {
-              const withWebkit = item as unknown as {
-                webkitGetAsEntry?: () => WebkitFileSystemEntryLike | null;
-              };
-              return typeof withWebkit.webkitGetAsEntry === 'function' ? withWebkit.webkitGetAsEntry() : null;
-            })
-            .filter((entry): entry is WebkitFileSystemEntryLike => entry !== null)
-        : [];
-
-      if (libraryHandler && webkitEntries.some((entry) => entry.isDirectory)) {
-        for (const entry of webkitEntries) {
-          if (entry.isDirectory) {
-            const nestedFiles = await collectWebkitDirectoryFiles(entry as WebkitDirectoryEntryLike);
-            libraryImports.push({
-              source: 'web-directory',
-              dirName: entry.name || 'Imported Folder',
-              files: nestedFiles,
-            });
-          } else if (entry.isFile) {
-            const file = await new Promise<File>((resolve, reject) => {
-              (entry as WebkitFileEntryLike).file(resolve, reject);
-            });
-            candidateFiles.push(file);
-          }
-        }
-      } else {
-        candidateFiles = Array.from(dataTransfer.files);
-      }
+      const dropFiles = onDropFilesRef.current;
+      const signal = readScope.current;
+      if (!signal || signal.aborted) return;
+      const version = spaceVersion.current;
+      const { files: incoming, directories, rejected } = libraryHandler
+        ? await readBrowserDrop(dataTransfer, () => !signal.aborted)
+        : { files: snapshotBrowserDrop(dataTransfer).files, directories: [], rejected: [] as string[] };
+      if (signal.aborted) return;
+      const libraryImports: DroppedLibraryImportItem[] = [...directories];
+      let candidateFiles = incoming;
 
       if (libraryHandler && maxFileSize) {
         const directFiles: File[] = [];
@@ -853,9 +947,10 @@ export const useTauriDragAndDrop = ({
       }
 
       if (libraryImports.length > 0 && libraryHandler) {
-        void libraryHandler(libraryImports);
+        void importLibrary(libraryHandler, libraryImports, version, signal);
       }
 
+      notifyRejectedDrops(rejected);
       if (candidateFiles.length === 0) {
         return;
       }
@@ -883,7 +978,7 @@ export const useTauriDragAndDrop = ({
         emitDebugEvent(zoneId, 'callback_invoked', 'debug', `调用 onDropFiles (${files.length} 个文件, Web fallback)`, {
           fileNames: files.map((f) => f.name),
         });
-        onDropFilesRef.current(files);
+        await dropFiles(files);
         emitDebugEvent(zoneId, 'complete', 'info', `文件处理完成 (Web fallback): ${files.length} 个`, {
           successCount: files.length,
         });
@@ -891,7 +986,7 @@ export const useTauriDragAndDrop = ({
         showGlobalNotification('warning', i18n.t('drag_drop:errors.unsupported_type'));
       }
     },
-    [zoneId, maxFileSize],
+    [zoneId, maxFileSize, importLibrary],
   );
 
   const dropZoneProps = {
@@ -927,13 +1022,18 @@ export const useTauriDragAndDrop = ({
       e.preventDefault();
       e.stopPropagation();
       setIsDragging(false);
-      if (isNativeDropRecent()) {
+      if (duplicateWebDrop(Array.from(e.dataTransfer.files))) {
         emitDebugEvent(zoneId, 'drop_received', 'debug', '原生 drop 已处理，跳过 Web 后备', {});
         return;
       }
       if (isEnabled && !feedbackOnly) {
-        markWebDrop();
-        void handleWebDrop(e.dataTransfer);
+        const signal = readScope.current;
+        if (!signal || signal.aborted) return;
+        void handleWebDrop(e.dataTransfer).catch(error => {
+          if (!signal.aborted) showGlobalNotification('error', i18n.t('drag_drop:errors.processing_failed', {
+            error: getErrorMessage(error),
+          }));
+        });
       }
     },
   };

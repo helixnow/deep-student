@@ -77,6 +77,8 @@ const OCR_MAX_FILES = 5;
 interface EssayDraftPayload {
   inputText: string;
   topicText: string;
+  /** 修订稿所依据的批改轮次。旧版草稿缺失时沿用最近一次可读结果。 */
+  baseRoundId?: string;
   appliedSuggestionKeys?: string[];
 }
 
@@ -480,11 +482,22 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     });
   }, []);
 
-  // 历史状态已移除 - 由 Learning Hub 管理
-
-  const gradingResult = gradingStream.gradingResult ?? '';
   const isGrading = gradingStream.isGrading ?? false;
   const isPartialResult = gradingStream.isPartialResult ?? false;
+  // 当前轮次
+  const currentRound = rounds[currentRoundIndex];
+  // 流式结果（包括停止后保留的片段）属于实际提交的版本，不能套用回退后的历史正文。
+  const [submission, setSubmission] = useState<{ text: string; number: number; baseRoundId?: string } | null>(null);
+  const streamingSource = isGrading || isPartialResult || !currentRound ? submission : null;
+  const currentRoundNumber = streamingSource?.number ?? currentRound?.round_number ?? (rounds.length + 1);
+  const originalText = streamingSource?.text ?? currentRound?.input_text ?? inputText;
+  const partialResult = isGrading || isPartialResult;
+  const totalRounds = rounds.length;
+
+  // 首字前停止时没有可保留的片段。恢复上一轮评语，同时保留编辑区的修订稿。
+  const gradingResult = gradingStream.gradingResult || (
+    submission && !isGrading && !gradingStream.error ? currentRound?.grading_result ?? '' : ''
+  );
 
   // ★ 当前批改配置上下文的实时镜像（每次渲染同步），供异步回调同步读取，
   // 避免恢复/轮次加载/批改收尾直接依赖大量状态导致回调不稳定
@@ -517,11 +530,6 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   gradingResultRef.current = gradingResult;
   const isGradingRef = useRef(isGrading);
   isGradingRef.current = isGrading;
-
-  // 当前轮次
-  const currentRound = rounds[currentRoundIndex];
-  const currentRoundNumber = currentRound?.round_number ?? (rounds.length + 1);
-  const totalRounds = rounds.length;
 
   // 加载模型列表（并恢复持久化的模型选择；已被删除的模型回落到默认模型）
   const loadModels = useCallback(async () => {
@@ -717,8 +725,24 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     flushPendingEssayDraft(pending);
   }, []);
 
+  // 自动保存、即时关闭和显式保存共用一份快照。提交中暂时没有 currentRound，
+  // 仍保留发起本次修订时的轮次，避免中断后把草稿配给另一轮。
+  const draftBaseRoundId = currentRound?.id ?? gradingStream.currentRoundId
+    ?? submission?.baseRoundId ?? restoredDraftRef.current?.baseRoundId;
+  const getDraftPayload = useCallback((): EssayDraftPayload => {
+    const draftInputText = inputText === lastGradedInputRef.current ? '' : inputText;
+    return {
+      inputText: draftInputText,
+      topicText,
+      baseRoundId: draftInputText ? draftBaseRoundId : undefined,
+      appliedSuggestionKeys: draftInputText && appliedSuggestionKeys.size > 0
+        ? Array.from(appliedSuggestionKeys)
+        : undefined,
+    };
+  }, [inputText, topicText, appliedSuggestionKeys, draftBaseRoundId]);
+
   // ★ S-012: debounce 保存草稿到 localStorage + SQLite settings（1s）
-  // 草稿为 JSON 结构 {inputText, topicText, appliedSuggestionKeys}（图片 base64 体积过大，不进草稿）
+  // 图片 base64 体积过大，不进草稿。
   // 恢复完成前不定时写入/删除，避免挂载初期把待恢复的 SQLite 草稿冲掉。
   // 若此时已开始编辑，也要为卸载/pagehide 保留一份可立即写出的快照。
   // ★ 回看轮次时正文等于已批改轮次文本，不属于未保存编辑：不把旧轮次正文写进
@@ -728,15 +752,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       pendingDraftRef.current = null;
       return;
     }
-    const draftInputText = inputText === lastGradedInputRef.current ? '' : inputText;
-    const appliedKeys = draftInputText && appliedSuggestionKeys.size > 0
-      ? Array.from(appliedSuggestionKeys)
-      : undefined;
-    const payload: EssayDraftPayload = {
-      inputText: draftInputText,
-      topicText,
-      ...(appliedKeys ? { appliedSuggestionKeys: appliedKeys } : {}),
-    };
+    const payload = getDraftPayload();
     const pending = { draftKey, settingKey: draftSettingKey, payload };
     pendingDraftRef.current = pending;
     if (!draftHydrationDone) return;
@@ -746,7 +762,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       if (pendingDraftRef.current !== pending) return;
       pendingDraftRef.current = null;
       try {
-        if (!draftInputText && !topicText) {
+        if (!payload.inputText && !payload.topicText) {
           // 无未保存内容（用户主动清空 / 正文与轮次一致）时移除草稿，
           // 防止下次进入被"恢复"回已删除或已批改的内容
           void clearEssayDraft(draftKey, draftSettingKey);
@@ -760,7 +776,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     // 这里只清定时器：卸载 / draftKey 切换的"立即落盘"由下方仅依赖 draftKey 的
     // effect 负责（它的 cleanup 只在卸载或切换会话时执行，不会退化成每次击键都写盘）
     return () => clearTimeout(timer);
-  }, [inputText, topicText, appliedSuggestionKeys, currentRound, draftKey, draftSettingKey, draftHydrationDone]);
+  }, [getDraftPayload, currentRound, draftKey, draftSettingKey, draftHydrationDone]);
 
   // ★ S-012: 卸载 / draftKey 变化（切换会话）时立即 flush 待写入草稿。
   // cleanup 只在 key 变化或卸载时执行；debounce 已落盘时 pendingDraftRef 为 null，不会重复写。
@@ -795,6 +811,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       let draftText = raw;
       let draftTopic = '';
       let draftAppliedKeys: string[] = [];
+      let baseRoundId: string | undefined;
       try {
         const parsed: unknown = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
@@ -802,9 +819,11 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
             inputText?: unknown;
             topicText?: unknown;
             appliedSuggestionKeys?: unknown;
+            baseRoundId?: unknown;
           };
           draftText = typeof record.inputText === 'string' ? record.inputText : '';
           draftTopic = typeof record.topicText === 'string' ? record.topicText : '';
+          if (typeof record.baseRoundId === 'string') baseRoundId = record.baseRoundId;
           if (Array.isArray(record.appliedSuggestionKeys)) {
             draftAppliedKeys = record.appliedSuggestionKeys.filter(
               (item): item is string => typeof item === 'string' && item.length > 0
@@ -837,6 +856,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
         restoredDraftRef.current = {
           inputText: applyText ? draftText : '',
           topicText: draftTopic,
+          baseRoundId: applyText ? baseRoundId : undefined,
           ...(applyText && draftAppliedKeys.length > 0 ? { appliedSuggestionKeys: draftAppliedKeys } : {}),
         };
       }
@@ -946,20 +966,13 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     // 与 S-012 debounce 写入同一格式/同一键；回看已批改轮次的正文不算未保存编辑。
     // localStorage 写入失败（配额等）向上抛出：保存失败不放行关闭。
     // 等待 SQLite 镜像落盘完成后再返回，确保「保存并关闭」后立即 F5 刷新也能可靠恢复修订正文。
-    const draftInputText = inputText === lastGradedInputRef.current ? '' : inputText;
-    const appliedKeys = draftInputText && appliedSuggestionKeys.size > 0
-      ? Array.from(appliedSuggestionKeys)
-      : undefined;
+    const payload = getDraftPayload();
     pendingDraftRef.current = null;
-    if (!draftInputText && !topicText) {
+    if (!payload.inputText && !payload.topicText) {
       // localStorage 删除后，下次打开会直接读取 SQLite。确认旧副本已删除再关闭。
       await clearEssayDraft(draftKey, draftSettingKey, true);
     } else {
-      await writeEssayDraft(draftKey, draftSettingKey, {
-        inputText: draftInputText,
-        topicText,
-        ...(appliedKeys ? { appliedSuggestionKeys: appliedKeys } : {}),
-      });
+      await writeEssayDraft(draftKey, draftSettingKey, payload);
     }
     ensureUnchanged();
   };
@@ -1014,6 +1027,25 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     }
   }, [setGradingResult, markInputAsGraded]);
 
+  // SQLite 草稿与历史轮次可能以任意顺序到达。只恢复关联结果和脏检查基准，
+  // 不重放切换动作，否则会把草稿和已采纳建议替换成旧正文。
+  useEffect(() => {
+    const baseRoundId = restoredDraftRef.current?.baseRoundId;
+    if (!draftHydrationDone || !baseRoundId || !rounds.length || gradingInFlightRef.current) return;
+    const index = rounds.findIndex(round => round.id === baseRoundId);
+    if (index < 0) {
+      // 原轮次已不存在，采纳标记不能沿用到其他轮次。
+      setAppliedSuggestionKeys(new Set());
+      return;
+    }
+    const base = rounds[index];
+    setCurrentRoundIndex(index);
+    setGradingResult(base.grading_result);
+    patchPersistedBaseline({ inputText: base.input_text });
+    lastGradedInputRef.current = base.input_text;
+    lastGradedSnapshotRef.current = essayGradedSnapshot(persistedBaselineRef.current, gradingContextRef.current);
+  }, [draftHydrationDone, rounds, setGradingResult, patchPersistedBaseline]);
+
   // ★ 待确认的轮次切换目标（null = 无待确认）：脏正文时经对话框确认后再切换
   const [pendingRoundIndex, setPendingRoundIndex] = useState<number | null>(null);
 
@@ -1021,6 +1053,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   const applyRoundSelection = useCallback((index: number) => {
     historyGenerationRef.current++;
     restoredDraftRef.current = null;
+    setSubmission(null);
     setCurrentRoundIndex(index);
     const round = rounds[index];
     setInputText(round.input_text);
@@ -1541,6 +1574,8 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
 
   // 开始批改（bypassUnchangedCheck 允许评分缺失时直接重批）
   const executeGrading = useCallback(async (options?: { bypassUnchangedCheck?: boolean }) => {
+    // 轮次切换尚未确认，快捷键和命令面板都不能在对话框后提交。
+    if (pendingRoundIndex !== null) return;
     // ★ M-052: 离线时阻止批改并提示用户
     if (!navigator.onLine) {
       showGlobalNotification('warning', t('essay_grading:errors.offline'));
@@ -1662,8 +1697,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
         initialSession?.rounds.reduce((max, r) => Math.max(max, r.round_number), 0) ?? 0,
       ) + 1;
 
-      // ★ 修复：立即更新 currentRoundIndex 指向新轮次，
-      // 使流式期间 UI 显示正确的轮次号（rounds[rounds.length] 越界 → undefined → fallback 到 rounds.length + 1）
+      setSubmission({ text: safeInputText, number: nextRoundNumber, baseRoundId: currentRound?.id });
       setCurrentRoundIndex(rounds.length);
 
       // ★ 收集图片 base64 列表
@@ -1740,7 +1774,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     } finally {
       gradingInFlightRef.current = false;
     }
-  }, [inputText, modeId, modelId, models.length, essayType, gradeLevel, customPrompt, currentSession, initialSession?.id, initialSession?.rounds, rounds, currentRound, currentRoundIndex, gradingResult, gradingStream.error, isGrading, t, i18n, startGrading, finalizeCompletedGrading, uploadedImages, topicImages, topicText]);
+  }, [pendingRoundIndex, inputText, modeId, modelId, models.length, essayType, gradeLevel, customPrompt, currentSession, initialSession?.id, initialSession?.rounds, rounds, currentRound, currentRoundIndex, gradingResult, gradingStream.error, isGrading, t, i18n, startGrading, finalizeCompletedGrading, uploadedImages, topicImages, topicText]);
 
   const handleOpenModelSettings = useCallback(() => {
     setPendingSettingsRoute({ tab: 'models' });
@@ -1756,9 +1790,8 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   // 错误后允许继续改稿、换模型。重试和重批都从当前编辑区重新构建请求，
   // 共享校验、轮次编号与落盘流程，避免旧请求成功后清掉用户的新草稿。
   const handleForceRegrade = useCallback(() => {
-    if (pendingRoundIndex !== null) return;
     void executeGrading({ bypassUnchangedCheck: true });
-  }, [executeGrading, pendingRoundIndex]);
+  }, [executeGrading]);
 
   // ★ handleGrade 的同步镜像：全局事件监听器经由 ref 调用最新实现，
   // 监听器自身保持稳定引用，不随 inputText 等依赖每次击键重挂
@@ -1865,19 +1898,34 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   // 复制结果
   const handleCopyResult = useCallback(async (): Promise<boolean> => {
     try {
-      await copyTextToClipboard(gradingResult);
+      const { formatGradingResultAsPlainText } = await import('../essay-grading/exportFormatter');
+      const feedback = formatGradingResultAsPlainText(gradingResult, originalText);
+      const prefix = partialResult ? t('essay_grading:partial_result.hint') + '\n\n' : '';
+      await copyTextToClipboard(prefix + feedback);
       showGlobalNotification('success', t('essay_grading:result_section.copied'));
       return true;
     } catch (error: unknown) {
       showGlobalNotification('error', getErrorMessage(error));
       return false;
     }
-  }, [gradingResult, t]);
+  }, [gradingResult, originalText, partialResult, t]);
+
+  // 批注和分数仅针对提交时的正文。采纳建议或继续编辑后，另列修订稿，避免把它当成评分依据。
+  const buildReport = useCallback(async () => {
+    const { formatGradingResultForExport } = await import('../essay-grading/exportFormatter');
+    const sections = [
+      `## ${t('essay_grading:input_section.title')}\n\n${originalText}`,
+    ];
+    if (inputText.trim() && inputText !== originalText) {
+      sections.push(`## ${t('essay_grading:input_section.revised')}\n\n${inputText}`);
+    }
+    const warning = partialResult ? `> ${t('essay_grading:partial_result.hint')}\n\n` : '';
+    sections.push(`## ${t('essay_grading:result_section.title')}\n\n${warning}${formatGradingResultForExport(gradingResult, originalText)}`);
+    return sections.join('\n\n');
+  }, [gradingResult, originalText, inputText, partialResult, t]);
 
   // 导出结果
   const handleExportResult = useCallback(async () => {
-    const safeInput = inputText ?? '';
-    const safeResult = gradingResult ?? '';
     const now = new Date();
     const dateStr = now.toLocaleString();
     const pad = (n: number) => String(n).padStart(2, '0');
@@ -1885,15 +1933,9 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     let content = `# ${t('essay_grading:page_title')}\n\n`;
     content += `> ${t('essay_grading:round.label', { number: currentRoundNumber })} | ${dateStr}\n\n`;
     
-    // 动态导入 exportFormatter 以减小初始包体积
     try {
-      const { formatGradingResultForExport } = await import('../essay-grading/exportFormatter');
-      
-      // 格式化原始内容
-      content += `## ${t('essay_grading:input_section.title')}\n\n${safeInput}\n\n`;
-      content += `## ${t('essay_grading:result_section.title')}\n\n`;
-      content += formatGradingResultForExport(safeResult, safeInput);
-      
+      content += await buildReport();
+
       const defaultName = `essay_grading_${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}.md`;
       
       const result = await fileManager.saveTextFile({
@@ -1909,7 +1951,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       console.error('[EssayGradingWorkbench] Export failed:', e);
       showGlobalNotification('error', t('essay_grading:errors.export_failed'));
     }
-  }, [inputText, gradingResult, currentRoundNumber, t]);
+  }, [buildReport, currentRoundNumber, t]);
 
   // 清空输入与结果
   // ★ 语义为"直接执行清空"：两步确认（点击后变红色"确认清空？"态、3 秒自动还原）由 InputPanel 内联实现
@@ -1937,6 +1979,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     setUploadedImages([]);
     setTopicText('');
     setTopicImages([]);
+    setSubmission(null);
     resetGradingState();
     // 清空后草稿一并移除，避免下次进入被"恢复"回来
     restoredDraftRef.current = null;
@@ -2008,12 +2051,9 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     const safeResult = gradingResult ?? '';
     if (!safeResult) return;
     try {
-      // 动态导入：导出格式化器不在批改主路径上
-      const { formatGradingResultForExport } = await import('../essay-grading/exportFormatter');
-      const safeInput = inputText ?? '';
       const baseTitle =
         currentSession?.title?.trim() ||
-        safeInput.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 20) ||
+        originalText.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 20) ||
         t('essay_grading:page_title');
       const title = t('essay_grading:notes.note_title', {
         title: baseTitle,
@@ -2023,16 +2063,14 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       if (topicText.trim()) {
         content += `## ${t('essay_grading:topic.toggle_label')}\n\n${topicText.trim()}\n\n`;
       }
-      content += `## ${t('essay_grading:input_section.title')}\n\n${safeInput}\n\n`;
-      content += `## ${t('essay_grading:result_section.title')}\n\n`;
-      content += formatGradingResultForExport(safeResult, safeInput);
+      content += await buildReport();
       // 打开目录选择器；确认后由共享流程写入并弹出结果 toast
       startSaveAsNote({ content, title });
     } catch (error: unknown) {
       console.error('[EssayGrading] Save as note failed:', error);
       showGlobalNotification('error', t('essay_grading:errors.save_note_failed'));
     }
-  }, [gradingResult, inputText, topicText, currentSession?.title, currentRoundNumber, startSaveAsNote, t]);
+  }, [gradingResult, originalText, buildReport, topicText, currentSession?.title, currentRoundNumber, startSaveAsNote, t]);
 
   // ★ 生成卡片：把「原文 + 批改结果」交给既有制卡链路（CardForge 批次任务）
   const [isGeneratingCards, setIsGeneratingCards] = useState(false);
@@ -2042,7 +2080,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     try {
       const { generateCardsFromText } = await import('@/features/anki/generateCardsFromText');
       const sections = [
-        `## ${t('essay_grading:input_section.title')}\n${inputText ?? ''}`.trim(),
+        `## ${t('essay_grading:input_section.title')}\n${originalText}`.trim(),
         `## ${t('essay_grading:result_section.title')}\n${gradingResult}`.trim(),
       ];
       await generateCardsFromText({
@@ -2059,7 +2097,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     } finally {
       setIsGeneratingCards(false);
     }
-  }, [isGrading, gradingResult, isGeneratingCards, inputText, t]);
+  }, [isGrading, gradingResult, isGeneratingCards, originalText, t]);
 
   // ★ 错误点入错题本：改写 / 错误标记 → 「作文错题」题目集（可练习、进复习、计入掌握度）
   const [isSavingMistakes, setIsSavingMistakes] = useState(false);
@@ -2082,7 +2120,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
         gradingResult,
         {
           includeSuggestions: options?.includeSuggestions ?? false,
-          originalText: currentRound?.input_text ?? (lastGradedInputRef.current || inputText),
+          originalText,
         },
       );
       if (!examId) {
@@ -2117,7 +2155,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       savingMistakesRef.current = false;
       setIsSavingMistakes(false);
     }
-  }, [isGrading, gradingResult, isSavingMistakes, t, currentRound, inputText]);
+  }, [isGrading, gradingResult, isSavingMistakes, t, originalText]);
 
   // 字符统计（统一使用 Unicode 字符口径，避免 UTF-16 length 偏差）
   // ★ 性能：统计基于 deferred 值计算——超长文本快速键入时统计滞后渲染，不阻塞输入本身
@@ -2169,7 +2207,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
           canRetry={gradingStream.canRetry}
           onRetry={handleForceRegrade}
           onRegrade={handleForceRegrade}
-          originalText={currentRound ? currentRound.input_text : (lastGradedInputRef.current || inputText)}
+          originalText={originalText}
           isPartialResult={isPartialResult}
           currentRound={currentRoundNumber}
           hasGradedRound={Boolean(currentRound)}

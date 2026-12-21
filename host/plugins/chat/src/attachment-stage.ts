@@ -16,8 +16,8 @@ import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
 import { decodeBase64Standard } from '../../../platform/util/portable.ts';
 import { ioMessage } from '../../../platform/paths/io-error.ts';
-import { isTextAttachmentMime, type AttachmentRepository, type VfsAttachmentContentSource } from '../../vfs-repos/api.ts';
-import { normalizeRuntimeRelativePath } from '../../agent-workspace/portable.ts';
+import { isTextAttachmentMime, type AttachmentRepository, type ResourceLiveReader, type VfsAttachment, type VfsAttachmentContentSource } from '../../vfs-repos/api.ts';
+import { normalizeRuntimeRelativePath, sameFileBinding } from '../../agent-workspace/portable.ts';
 import {
   TaskObjectHandleBuilder, buildCorpusManifest, corpusManifestModelNotice, derivedEdge,
   hashTransformParams, managedLocator, withParamsHash,
@@ -29,6 +29,8 @@ import { chatWorkspaceRuntime } from './runtime-roots.ts';
 import type {
   AutoStageContextAttachmentFailure, AutoStageContextAttachmentInput, AutoStageContextAttachmentsResult,
 } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
+import { decodeVfsContextRefData } from './context-restore.ts';
+import { fileSource, liveAttachment, matchesAttachmentRef } from './live-attachment.ts';
 import { errorText } from './logger.ts';
 import { createHasherSync } from '../../../platform/crypto/sync.ts';
 import {
@@ -64,6 +66,10 @@ const READ_ONLY_MATERIALIZABLE: ObjectCapabilities = {
   readable: true, materializable: true, writable: false, shareable: false, sendable: false, deletable: false,
 };
 
+/** Only errors constructed from input validation are safe to show verbatim.
+ * Filesystem and repository exceptions can contain local absolute paths. */
+class StageInputError extends Error {}
+
 export interface StagedFile { relativePath: string; sizeBytes: number; sha256: string; reused: boolean }
 export type AttachmentPayload = { kind: 'disk'; path: string } | { kind: 'bytes'; data: Uint8Array };
 export interface ResolvedAttachment { name: string; mimeType: string | null; payload: AttachmentPayload }
@@ -72,6 +78,7 @@ export interface ResolvedAttachment { name: string; mimeType: string | null; pay
 export type StageAttachmentRepository = Pick<AttachmentRepository, 'getById' | 'getContentSource' | 'getInlineDataWithConn'>;
 export interface StageVfsDatabase { getConnSafe(): DatabaseHandle; blobsDir(): string }
 export interface StageContextDeps {
+  resources?: ResourceLiveReader;
   dataDir: string;
   vfsDatabase(): StageVfsDatabase;
   attachments(): StageAttachmentRepository;
@@ -108,7 +115,7 @@ function validateArchiveSignature(file: string, format: string): void {
       ? startsWithBytes(header, [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00])
         || startsWithBytes(header, [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00])
       : format === '7z' ? startsWithBytes(header, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) : false;
-  if (!valid) throw new Error(`Archive signature does not match declared ${format} format`);
+  if (!valid) throw new StageInputError(`Archive signature does not match declared ${format} format`);
 }
 
 export function scanZipArchive(file: string): Record<string, unknown> {
@@ -125,7 +132,7 @@ function inspectZipArchive(file: string) {
   try { archive = openZip(bytes); } catch (error) { throw new Error(`Invalid ZIP archive: ${errorText(error)}`); }
   const count = archive.entryCount;
   if (count > MAX_ARCHIVE_ENTRIES) {
-    throw new Error(`Archive contains too many entries: ${count} exceeds ${MAX_ARCHIVE_ENTRIES}`);
+    throw new StageInputError(`Archive contains too many entries: ${count} exceeds ${MAX_ARCHIVE_ENTRIES}`);
   }
   let totalUncompressed = 0;
   let maxEntryUncompressed = 0;
@@ -135,23 +142,23 @@ function inspectZipArchive(file: string) {
     try { entry = archive.inspectByIndex(index); }
     catch (error) { throw new Error(`Failed to inspect ZIP entry ${index}: ${errorText(error)}`); }
     const name = entry.name;
-    if (entry.enclosedName === null) throw new Error(`Archive entry has unsafe path: ${name}`);
+    if (entry.enclosedName === null) throw new StageInputError(`Archive entry has unsafe path: ${name}`);
     if (entry.unixMode !== null && (entry.unixMode & 0o170000) === 0o120000) {
-      throw new Error(`Archive entry is a symbolic link: ${name}`);
+      throw new StageInputError(`Archive entry is a symbolic link: ${name}`);
     }
     const uncompressed = entry.size;
     const compressed = entry.compressedSize;
     if (uncompressed > MAX_ARCHIVE_ENTRY_UNCOMPRESSED_BYTES) {
-      throw new Error(`Archive entry is too large after extraction: ${name}`);
+      throw new StageInputError(`Archive entry is too large after extraction: ${name}`);
     }
     if (uncompressed > 0
       && (compressed === 0 || Math.floor(uncompressed / Math.max(compressed, 1)) > MAX_ARCHIVE_COMPRESSION_RATIO)) {
-      throw new Error(`Archive entry exceeds compression ratio limit: ${name}`);
+      throw new StageInputError(`Archive entry exceeds compression ratio limit: ${name}`);
     }
     totalUncompressed += uncompressed;
-    if (!Number.isSafeInteger(totalUncompressed)) throw new Error('Archive expanded size overflow');
+    if (!Number.isSafeInteger(totalUncompressed)) throw new StageInputError('Archive expanded size overflow');
     if (totalUncompressed > MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES) {
-      throw new Error('Archive total expanded size exceeds limit');
+      throw new StageInputError('Archive total expanded size exceeds limit');
     }
     maxEntryUncompressed = Math.max(maxEntryUncompressed, uncompressed);
     if (entries.length < MAX_ARCHIVE_MANIFEST_ENTRIES) {
@@ -235,7 +242,7 @@ export function sanitizeFileName(raw: string): string {
 
 export function checkStageSize(len: number | bigint): void {
   if (BigInt(len) > BigInt(MAX_STAGE_BYTES)) {
-    throw new Error(`Attachment too large to stage: ${len} bytes exceeds the ${MAX_STAGE_BYTES / (1024 * 1024)} MB limit`);
+    throw new StageInputError(`Attachment too large to stage: ${len} bytes exceeds the ${MAX_STAGE_BYTES / (1024 * 1024)} MB limit`);
   }
 }
 
@@ -624,7 +631,7 @@ export function decodeBase64Payload(input: string, maxBytes = MAX_STAGE_BYTES): 
   let payload = input;
   if (input.startsWith('data:')) {
     const comma = input.indexOf(',');
-    if (comma < 0) throw new Error('Invalid data URL format');
+    if (comma < 0) throw new StageInputError('Invalid data URL format');
     payload = input.slice(comma + 1);
   }
   payload = rustTrim(payload);
@@ -633,14 +640,14 @@ export function decodeBase64Payload(input: string, maxBytes = MAX_STAGE_BYTES): 
   let padding = 0;
   for (let i = payload.length - 1; i >= 0 && padding < 2 && payload[i] === '='; i -= 1) padding += 1;
   const decodedUpperBound = groups * 3 - padding;
-  if (decodedUpperBound < 0) throw new Error('Base64 decoded length overflow');
+  if (decodedUpperBound < 0) throw new StageInputError('Base64 decoded length overflow');
   if (decodedUpperBound > maxBytes) {
-    throw new Error(`Attachment too large to stage: decoded base64 may exceed ${maxBytes} bytes`);
+    throw new StageInputError(`Attachment too large to stage: decoded base64 may exceed ${maxBytes} bytes`);
   }
   const decoded = decodeBase64Standard(payload);
-  if (decoded.error !== undefined) throw new Error(`Failed to decode base64 content: ${decoded.error}`);
+  if (decoded.error !== undefined) throw new StageInputError(`Failed to decode base64 content: ${decoded.error}`);
   if (decoded.bytes.length > maxBytes) {
-    throw new Error(`Attachment too large to stage: ${decoded.bytes.length} decoded bytes exceeds ${maxBytes} bytes`);
+    throw new StageInputError(`Attachment too large to stage: ${decoded.bytes.length} decoded bytes exceeds ${maxBytes} bytes`);
   }
   return decoded.bytes;
 }
@@ -648,12 +655,15 @@ export function decodeBase64Payload(input: string, maxBytes = MAX_STAGE_BYTES): 
 // ---------------------------------------------------------------- VFS resolve (:1305-1384)
 export function resolveVfsAttachment(deps: Pick<StageContextDeps, 'vfsDatabase' | 'attachments'>,
   fileId: string): ResolvedAttachment | null {
-  let conn: DatabaseHandle;
-  try { conn = deps.vfsDatabase().getConnSafe(); } catch (error) { throw new Error(errorText(error)); }
+  const conn = deps.vfsDatabase().getConnSafe();
+  const current = liveAttachment(conn, deps.attachments(), undefined, fileId);
+  if (!current) return null;
+  return attachmentPayload(deps, conn, current.file, fileId);
+}
+
+function attachmentPayload(deps: Pick<StageContextDeps, 'vfsDatabase' | 'attachments'>,
+  conn: DatabaseHandle, record: VfsAttachment, fileId: string): ResolvedAttachment {
   const repo = deps.attachments();
-  let record;
-  try { record = repo.getById(conn, fileId, { resolveAlias: true }); } catch (error) { throw new Error(errorText(error)); }
-  if (record === null || record.deletedAt != null) return null;
   const contentId = record.id ?? fileId;
   const name = rustTrim(record.name) === '' ? fileId : record.name;
   const mimeType = rustTrim(record.mimeType) === '' ? null : record.mimeType;
@@ -682,7 +692,7 @@ export function resolveVfsAttachment(deps: Pick<StageContextDeps, 'vfsDatabase' 
       return { name, mimeType, payload: { kind: 'bytes', data } };
     }
   }
-  throw new Error(`Attachment ${fileId} has no raw content available in VFS`);
+  throw new StageInputError(`Attachment ${fileId} has no raw content available in VFS`);
 }
 
 // ---------------------------------------------------------------- per-item stage (:1386-1456)
@@ -691,10 +701,27 @@ export interface AutoStagedContextAttachmentValue {
   sha256: string; reused: boolean; mediaType?: string; objectHandle: TaskObjectHandle;
 }
 
+/** A send reference can be a wrapper around one or more files. The wrapper
+ * and its selected source must both still identify the requested attachment. */
+function stageSource(deps: StageContextDeps, conn: DatabaseHandle, input: AutoStageContextAttachmentInput) {
+  const current = liveAttachment(conn, deps.attachments(), deps.resources, input.sourceId);
+  if (!current) return null;
+  const { file, binding } = current;
+  if (!deps.resources?.getLiveResource || input.resourceId === file.resourceId) return { file, binding };
+  const container = deps.resources.getLiveResource(conn, input.resourceId);
+  if (!container) return null;
+  const data = container.data && decodeVfsContextRefData(container.data);
+  if (!data || !data.refs.some(ref => (ref.sourceId === input.sourceId || ref.sourceId === file.id)
+    && fileSource(ref) && matchesAttachmentRef(ref, current))) return null;
+  return { file, binding, containerHash: container.hash };
+}
+
 async function stageContextAttachment(deps: StageContextDeps, sessionId: string,
-  input: AutoStageContextAttachmentInput): Promise<AutoStagedContextAttachmentValue> {
-  const resolved = resolveVfsAttachment(deps, input.sourceId);
-  if (resolved === null) throw new Error(`Attachment source not found in VFS: ${input.sourceId}`);
+  input: AutoStageContextAttachmentInput) {
+  const conn = deps.vfsDatabase().getConnSafe();
+  const source = stageSource(deps, conn, input);
+  if (!source) throw new StageInputError(`Attachment source not found in VFS: ${input.sourceId}`);
+  const resolved = attachmentPayload(deps, conn, source.file, input.sourceId);
   const requestedName = rustTrim(input.displayName) === '' ? resolved.name : rustTrim(input.displayName);
   const temp = chatWorkspaceRuntime().sessionRoot(deps.dataDir, sessionId, 'temp', true);
   const { staged } = await stageAndInspectAttachment(temp.path, requestedName, resolved);
@@ -715,11 +742,22 @@ async function stageContextAttachment(deps: StageContextDeps, sessionId: string,
     .locator(locator)
     .capabilities({ ...READ_ONLY_MATERIALIZABLE })
     .build();
-  return {
+  const attachment: AutoStagedContextAttachmentValue = {
     resourceId: input.resourceId, sourceId: input.sourceId, rootId: temp.id,
     relativePath: staged.relativePath, sizeBytes: staged.sizeBytes, sha256: staged.sha256,
     reused: staged.reused, ...(resolved.mimeType === null ? {} : { mediaType: resolved.mimeType }), objectHandle,
   };
+  // Copies and duplicate edits may have a suffixed database id in sha256.
+  // Only a complete digest represents the original bytes.
+  const { binding, containerHash } = source;
+  const contentHash = source.file.contentHash;
+  return { attachment, current() {
+    if (binding.sha256 && /^[0-9a-f]{64}$/i.test(binding.sha256)
+      && staged.sha256 !== binding.sha256.toLowerCase()) return false;
+    const now = stageSource(deps, deps.vfsDatabase().getConnSafe(), input);
+    return !!now && sameFileBinding(binding, now.binding)
+      && containerHash === now.containerHash && contentHash === now.file.contentHash;
+  } };
 }
 
 // ---------------------------------------------------------------- Rust-order serde (manifest bytes/sha)
@@ -770,8 +808,7 @@ function manifestJson(manifest: CorpusManifest): Record<string, unknown> {
 export interface CorpusManifestPayloadValue { manifest: CorpusManifest; objectHandle: TaskObjectHandle; modelNotice: string }
 
 async function materializeCorpusManifest(deps: StageContextDeps, sessionId: string, handles: TaskObjectHandle[],
-  pageSize: number, carriedCount: number): Promise<CorpusManifestPayloadValue> {
-  const manifestId = `corpus_${globalThis.crypto.randomUUID()}`;
+  pageSize: number, carriedCount: number, manifestId: string): Promise<CorpusManifestPayloadValue> {
   const manifest = buildCorpusManifest(manifestId, sessionId, handles, pageSize);
   const manifestText = JSON.stringify(manifestJson(manifest), null, 2);
   const artifacts = chatWorkspaceRuntime().sessionRoot(deps.dataDir, sessionId, 'artifact', true);
@@ -779,12 +816,12 @@ async function materializeCorpusManifest(deps: StageContextDeps, sessionId: stri
   const rootCanon = canonical(artifacts.path, 'artifacts root');
   const target = path.join(rootCanon, locator.relativePath);
   const parent = path.dirname(target);
-  try { chatLocalFs().mkdirp(parent); }
-  catch (error) { throw new Error(`Failed to create corpus manifest dir: ${ioMessage(error)}`); }
+  chatLocalFs().mkdirp(parent);
   const parentCanon = canonical(parent, 'corpus manifest dir');
   if (!within(parentCanon, rootCanon)) throw new Error('Corpus manifest target escapes the artifacts root');
-  try { await chatLocalFs().writeText(target, manifestText); }
-  catch (error) { throw new Error(`Failed to write corpus manifest: ${ioMessage(error)}`); }
+  const existing = lstat(target);
+  if (existing && existing.kind !== 'file') throw new Error('Invalid corpus manifest target');
+  await chatLocalFs().writeText(target, manifestText);
 
   const pageParamsHash = hashTransformParams({ manifest_id: manifestId, page_size: pageSize });
   const edges = manifest.pages.flatMap(page => page.objectHandles)
@@ -802,6 +839,33 @@ async function materializeCorpusManifest(deps: StageContextDeps, sessionId: stri
   return { manifest, objectHandle, modelNotice: corpusManifestModelNotice(manifest, carriedCount, locator) };
 }
 
+function stageError(error: unknown): string {
+  if (error instanceof FileError && error.kind === 'StorageFull') {
+    return JSON.stringify({ code: 'CAPACITY_EXCEEDED', message: 'Not enough storage to stage this attachment.' });
+  }
+  return error instanceof StageInputError ? error.message : 'Could not prepare the attachment. Please retry.';
+}
+
+type StageAttempt = Awaited<ReturnType<typeof stageContextAttachment>> | AutoStageContextAttachmentFailure;
+
+/** Invalidations are final for this request. Keep the original positions so
+ * the first error displayed by the composer follows the selection order. */
+function currentAttachments(attempts: StageAttempt[]) {
+  const staged: AutoStagedContextAttachmentValue[] = [];
+  for (const [i, attempt] of attempts.entries()) {
+    if ('error' in attempt) continue;
+    let current: boolean;
+    try { current = attempt.current(); }
+    catch { current = false; }
+    if (current) staged.push(attempt.attachment);
+    else {
+      const { resourceId, sourceId } = attempt.attachment;
+      attempts[i] = { resourceId, sourceId, error: `Attachment source not found in VFS: ${sourceId}` };
+    }
+  }
+  return staged;
+}
+
 // ---------------------------------------------------------------- command (:1849-1922)
 export async function stageContextAttachments(deps: StageContextDeps, sessionId: string,
   items: AutoStageContextAttachmentInput[]): Promise<AutoStageContextAttachmentsResult> {
@@ -814,23 +878,37 @@ export async function stageContextAttachments(deps: StageContextDeps, sessionId:
   const paginated = expectedItems > MAX_AUTO_STAGE_ITEMS;
   // Wait before resolving old VFS blobs or looking up names in a restored stage index.
   const files = chatLocalFs();
-  if (items.length && files.readyForAttachments) await files.readyForAttachments();
-  const stagedAll: AutoStagedContextAttachmentValue[] = [];
-  const failures: AutoStageContextAttachmentFailure[] = [];
+  if (items.length && files.readyForAttachments) {
+    try { await files.readyForAttachments(); }
+    catch (error) { throw new Error(stageError(error)); }
+  }
+  const attempts: StageAttempt[] = [];
   for (const input of items) {
-    try { stagedAll.push(await stageContextAttachment(deps, sessionId, input)); }
+    try { attempts.push(await stageContextAttachment(deps, sessionId, input)); }
     catch (error) {
-      const detail = error instanceof FileError && error.kind === 'StorageFull'
-        ? JSON.stringify({ code: 'CAPACITY_EXCEEDED', message: error.message })
-        : errorText(error);
-      failures.push({ resourceId: input.resourceId, sourceId: input.sourceId, error: detail });
+      attempts.push({ resourceId: input.resourceId, sourceId: input.sourceId, error: stageError(error) });
     }
   }
+
+  let stagedAll = currentAttachments(attempts);
+  let corpusManifest: CorpusManifestPayloadValue | null = null;
+  if (paginated) {
+    // Writing the manifest can itself yield to a withdrawal. Rebuild the same
+    // artifact once with surviving members. Repeated changes require a retry.
+    const manifestId = `corpus_${globalThis.crypto.randomUUID()}`;
+    for (let pass = 0; pass < 2; pass++) {
+      try {
+        corpusManifest = await materializeCorpusManifest(deps, sessionId, stagedAll.map(item => item.objectHandle),
+          MAX_AUTO_STAGE_ITEMS, Math.min(stagedAll.length, MAX_AUTO_STAGE_ITEMS), manifestId);
+      } catch (error) { throw new Error(stageError(error)); }
+      const current = currentAttachments(attempts);
+      if (current.length === stagedAll.length) break;
+      if (pass) throw new Error('The attachments changed during preparation. Please retry.');
+      stagedAll = current;
+    }
+  }
+  const failures = attempts.filter((attempt): attempt is AutoStageContextAttachmentFailure => 'error' in attempt);
   const observedItems = stagedAll.length + failures.length;
-  const carriedCount = Math.min(stagedAll.length, MAX_AUTO_STAGE_ITEMS);
-  const corpusManifest = paginated
-    ? await materializeCorpusManifest(deps, sessionId, stagedAll.map(staged => staged.objectHandle), MAX_AUTO_STAGE_ITEMS, carriedCount)
-    : null;
   if (paginated) stagedAll.length = Math.min(stagedAll.length, MAX_AUTO_STAGE_ITEMS);
   return {
     expectedItems, observedItems, coverageComplete: observedItems === expectedItems, truncated: paginated,

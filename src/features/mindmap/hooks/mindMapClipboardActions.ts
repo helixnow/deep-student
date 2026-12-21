@@ -40,19 +40,27 @@ export async function pasteNodesWithSystemClipboard(
   t: TFunction<'mindmap'>,
   options: { forceText?: boolean; inlineSingleLineTarget?: HTMLTextAreaElement } = {},
 ): Promise<boolean> {
-  const { clipboard, mindmapId } = store.getState();
+  const { clipboard, mindmapId, document: original } = store.getState();
+  const target = options.inlineSingleLineTarget;
+  const value = target?.value;
+  const start = target?.selectionStart;
+  const end = target?.selectionEnd;
   const written = clipboard && await writes.get(clipboard);
   const read = await readMindMapClipboard();
   const state = store.getState();
-  if (state.mindmapId !== mindmapId || !getCachedNodeIndex(state.document.root).nodeById.has(targetId)) return false;
+  // 权限对话框可能延迟返回。整图导入会复用节点 ID，后一次剪切也不能被旧回执覆盖。
+  if (state.mindmapId !== mindmapId || state.document.meta !== original.meta || state.clipboard !== clipboard ||
+      !getCachedNodeIndex(state.document.root).nodeById.has(targetId)) return false;
+  if (target && (document.activeElement !== target || target.value !== value ||
+      target.selectionStart !== start || target.selectionEnd !== end)) return false;
 
-  const internal = clipboard && clipboard === state.clipboard && written && (
+  const internal = clipboard && written && (
     read.kind === 'structured'
       ? read.payload.copiedAt === written.copiedAt && read.payload.fingerprint === written.fingerprint
       : read.text !== null && fingerprintText(read.text) === written.fingerprint
   );
   if (read.kind === 'empty' || (!options.forceText && internal)) {
-    if (clipboard && clipboard === state.clipboard) {
+    if (clipboard) {
       state.pasteNodes(targetId);
       return store.getState().document !== state.document;
     }
@@ -86,17 +94,13 @@ export async function pasteNodesWithSystemClipboard(
 
   const lines = read.kind === 'lines' ? read.lines : text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   if (!lines.length) return false;
-  const target = options.inlineSingleLineTarget;
   if (lines.length === 1 && target) {
-    if (document.activeElement !== target) return false;
-    const start = target.selectionStart;
-    const end = target.selectionEnd;
     try {
       if (document.execCommand('insertText', false, lines[0])) return true;
     } catch {
       // 部分 WebView 未实现 execCommand。保持行内插入，避免意外创建子节点。
     }
-    target.setRangeText(lines[0], start, end, 'end');
+    target.setRangeText(lines[0], target.selectionStart, target.selectionEnd, 'end');
     target.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
   }

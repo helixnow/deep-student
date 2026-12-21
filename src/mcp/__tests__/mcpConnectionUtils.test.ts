@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import i18next from 'i18next';
-import { createPerRequestAbortFetch, formatMcpConnectionError } from '../mcpConnectionUtils';
+import { createMcpHttpFetch, createPerRequestAbortFetch, formatMcpConnectionError } from '../mcpConnectionUtils';
 
 describe('formatMcpConnectionError', () => {
   it('replaces live ZodError instances with a clean localized protocol error', () => {
@@ -129,5 +129,35 @@ describe('createPerRequestAbortFetch', () => {
 
     sharedController.abort();
     expect(requestSignal?.aborted).toBe(false);
+  });
+});
+
+describe('MCP HTTP transport', () => {
+  it('passes loopback handling to the shell for both local and remote requests', async () => {
+    const native = vi.fn(async () => new Response('ok'));
+    const send = createMcpHttpFetch(native);
+    for (const endpoint of ['http://127.0.0.1/mcp', 'https://mcp.invalid/']) {
+      await send(endpoint, { method: 'GET' });
+      expect(native).toHaveBeenLastCalledWith(endpoint, { method: 'GET', proxy: { bypassLoopback: true } });
+    }
+  });
+
+  it('does not resend an operation outside the proxy when the native request fails', async () => {
+    const error = new TypeError('fetch failed: connect EACCES 10.8.0.1');
+    const browser = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected browser request'));
+    try {
+      const send = createMcpHttpFetch(vi.fn().mockRejectedValue(error));
+      await expect(send('https://mcp.invalid/', { method: 'POST', body: 'action' })).rejects.toBe(error);
+      expect(browser).not.toHaveBeenCalled();
+    } finally { browser.mockRestore(); }
+  });
+
+  it('keeps the legacy stream channel compatibility path', async () => {
+    const browser = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    try {
+      const send = createMcpHttpFetch(vi.fn().mockRejectedValue(new Error('fetch_read_body missing streamChannel')));
+      expect(await (await send('https://mcp.invalid/')).text()).toBe('ok');
+      expect(browser).toHaveBeenCalledTimes(1);
+    } finally { browser.mockRestore(); }
   });
 });

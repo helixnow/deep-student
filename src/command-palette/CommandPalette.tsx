@@ -6,6 +6,7 @@
 import React, {
   useState,
   useEffect,
+  useLayoutEffect,
   useId,
   useRef,
   useCallback,
@@ -35,6 +36,8 @@ import type { Icon } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { useFocusTrap } from '@/hooks/useFocusTrap';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { renderHighlightedText } from '@/shared/renderHighlightedText';
 export { renderHighlightedText } from '@/shared/renderHighlightedText';
@@ -42,6 +45,7 @@ import { useCommandPalette } from './CommandPaletteProvider';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import type { Command, CommandCategory, CommandView, DependencyResolver } from './registry/types';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
+import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
 import { useImeSafeControlledValue } from '@/components/ui/shad/useImeSafeControlledValue';
 
 // 扩展分类类型，包含特殊分组
@@ -68,21 +72,6 @@ import './styles/command-palette.css';
 
 /** 资源命令 id 前缀（不进入命令注册表，仅在面板内即时构造） */
 const RESOURCE_COMMAND_PREFIX = '__resource.';
-
-/**
- * 面板内可聚焦控件选择器。
- *
- * 面板是 aria-modal 对话框：焦点不能逃到背景页，
- * 但必须能在搜索框 / 模式按钮 / 收藏按钮 / 关闭按钮之间流转。
- */
-const PALETTE_FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
 
 /** DSTU 资源类型 → 图标 */
 const RESOURCE_TYPE_ICONS: Partial<Record<DstuNodeType, Icon>> = {
@@ -238,11 +227,13 @@ export function CommandPalette() {
   const { t } = useTranslation(['command_palette', 'common']);
   // 移动端没有物理键盘：快捷键徽章与键盘操作提示只在桌面显示
   const { isSmallScreen } = useBreakpoint();
+  const forcedColors = useMediaQuery('(forced-colors: active)');
   const {
     isOpen,
     close,
     searchCommands,
     executeCommand,
+    indexVersion,
     deps,
     currentView,
     sessionSearchOnly,
@@ -258,10 +249,17 @@ export function CommandPalette() {
   const [selectedScope, setSelectedScope] = useState<PaletteScope>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('search');
-  const [favoritesVersion, setFavoritesVersion] = useState(0);
+  const [savedVersion, setSavedVersion] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const lastFocused = useRef<HTMLElement | null>(null);
+  const composingRef = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const presence = useMotionPresence(isOpen, {
+    exitMs: readCssDurationMs('--dropdown-close-dur', 150),
+    enter: 'animation',
+  });
+  const active = isOpen && presence.mounted;
+  const containerRef = useFocusTrap(active, { initialFocus: false });
   // 标记是否为键盘导航（区分鼠标悬停），只有键盘导航才触发滚动
   const isKeyboardNavRef = useRef(false);
 
@@ -270,16 +268,19 @@ export function CommandPalette() {
     [query, selectedScope, sessionSearchOnly],
   );
   
-  // 订阅收藏变化
+  // 异步命令完成时面板可能已被重新打开。
   useEffect(() => {
-    return commandFavorites.subscribe(() => {
-      setFavoritesVersion((v) => v + 1);
-    });
+    const update = () => setSavedVersion((v) => v + 1);
+    const stopFavorites = commandFavorites.subscribe(update);
+    const stopHistory = commandHistory.subscribe(update);
+    return () => { stopFavorites(); stopHistory(); };
   }, []);
   
   // 获取最近使用的命令
   const recentCommands = useMemo(() => {
     void isOpen;
+    void indexVersion;
+    void savedVersion;
     const recentIds = commandHistory.getRecentCommandIds(10);
     const commands: Command[] = [];
     for (const id of recentIds) {
@@ -289,11 +290,12 @@ export function CommandPalette() {
       }
     }
     return commands;
-  }, [currentView, deps, isOpen]); // isOpen 变化时刷新
+  }, [currentView, deps, isOpen, indexVersion, savedVersion]);
   
   // 获取收藏的命令
   const favoriteCommands = useMemo(() => {
-    void favoritesVersion;
+    void indexVersion;
+    void savedVersion;
     const favoriteIds = commandFavorites.getAll();
     const commands: Command[] = [];
     for (const id of favoriteIds) {
@@ -303,7 +305,7 @@ export function CommandPalette() {
       }
     }
     return commands;
-  }, [favoritesVersion, currentView, deps]);
+  }, [indexVersion, savedVersion, currentView, deps]);
   
   // 搜索结果（@ / # 范围仅检索资源，不混入通用命令）
   const filteredCommands = useMemo(() => {
@@ -352,7 +354,7 @@ export function CommandPalette() {
           description,
           category: 'learning' as const,
           icon: RESOURCE_TYPE_ICONS[node.type] ?? FileIcon,
-          execute: (d: DependencyResolver) => { void openFileFromPalette(d, node); },
+          execute: (d: DependencyResolver) => openFileFromPalette(d, node),
         },
         score: scorePaletteTextMatch(node.name, description, searchTerm),
         index,
@@ -375,7 +377,7 @@ export function CommandPalette() {
           description,
           category: 'anki' as const,
           icon: Stack,
-          execute: (d: DependencyResolver) => { void openFlashcardFromPalette(d, item, searchTerm); },
+          execute: (d: DependencyResolver) => openFlashcardFromPalette(d, item, searchTerm),
         },
         score: scorePaletteTextMatch(item.front, description, searchTerm),
         index,
@@ -519,35 +521,32 @@ export function CommandPalette() {
   }, [groupedCommands]);
 
   // 分组可按命中分重新排序，显式选中后跟随命令 ID。
-  const selectedIndex = Math.max(0, flatCommands.findIndex((item) => item.id === selectedId));
+  // 显式选中的结果消失时不把 Enter 转交给无关的首项。
+  const selectedIndex = selectedId === null ? 0 : flatCommands.findIndex((item) => item.id === selectedId);
 
   // 打开时聚焦输入框并重置状态
   useEffect(() => {
     if (!isOpen) return;
+    composingRef.current = false;
+    isKeyboardNavRef.current = false;
     setQuery('');
     setSelectedScope('all');
     setSelectedId(null);
     setViewMode('search');
-    // 延迟聚焦，等待动画完成；清理时取消——否则打开后一帧内按 Esc，
-    // 过期 rAF 会把焦点抢回正在退场/已卸载的输入框，焦点最终掉回 body
-    // （读屏丢失上下文，commandPaletteA11yContract 的 Esc 用例捕获）
-    const raf = requestAnimationFrame(() => {
-      inputRef.current?.focus();
-    });
-    return () => cancelAnimationFrame(raf);
   }, [isOpen, sessionSearchOnly]);
 
-  // 关闭后把焦点还给打开面板的那个元素，避免焦点掉回 body（读屏丢失上下文）
+  // 挂载后立即聚焦。延迟到下一帧会把焦点从刚打开的上层对话框抢回来。
   useEffect(() => {
-    if (!isOpen) return;
-    const previouslyFocused = document.activeElement;
-    const restoreTarget = previouslyFocused instanceof HTMLElement ? previouslyFocused : null;
-    return () => {
-      if (restoreTarget && document.contains(restoreTarget)) {
-        restoreTarget.focus();
-      }
-    };
-  }, [isOpen]);
+    if (active) inputRef.current?.focus({ preventScroll: true });
+  }, [active, sessionSearchOnly]);
+
+  // 命令卸载或系统换用原生滚动条时，原先聚焦的按钮可能已不在 DOM 中。
+  useLayoutEffect(() => {
+    if (!active) lastFocused.current = null;
+    else if (lastFocused.current?.isConnected === false && document.activeElement === document.body) {
+      inputRef.current?.focus({ preventScroll: true });
+    }
+  }, [active, flatCommands, forcedColors]);
 
   // Android 系统返回键 = 关闭面板（自绘 dialog 无 data-state，协调器 Radix 兜底覆盖不到）
   const closeRef = useRef(close);
@@ -571,16 +570,16 @@ export function CommandPalette() {
     };
   }, [isOpen]);
 
-  // 移动端全屏内联形态：软键盘弹出时结果区随 visualViewport 收缩，避免底部结果被键盘裁切。
-  // 通过 CSS 变量 --cp-viewport-height 驱动容器高度（见 command-palette.css 移动断点）。
-  useEffect(() => {
-    if (!isOpen || !isSmallScreen) return;
+  // 横屏手机也可能走桌面断点。面板顶部和结果区共用软键盘上方的可见高度。
+  useLayoutEffect(() => {
+    if (!active) return;
     const vv = window.visualViewport;
-    const el = containerRef.current;
+    const el = containerRef.current?.parentElement;
     if (!vv || !el) return;
 
     const sync = () => {
       el.style.setProperty('--cp-viewport-height', `${Math.round(vv.height)}px`);
+      el.style.setProperty('--cp-viewport-top', `${Math.round(vv.offsetTop)}px`);
     };
     sync();
     vv.addEventListener('resize', sync);
@@ -589,26 +588,61 @@ export function CommandPalette() {
       vv.removeEventListener('resize', sync);
       vv.removeEventListener('scroll', sync);
       el.style.removeProperty('--cp-viewport-height');
+      el.style.removeProperty('--cp-viewport-top');
     };
-  }, [isOpen, isSmallScreen]);
+  }, [active, containerRef]);
   
-  // 执行命令并记录历史
-  // 资源直达命令（files/sessions）不在注册表中：直接调用其 execute 并关闭面板
-  const handleExecuteCommand = useCallback((command: Command) => {
+  // 检索或重新打开时，旧请求不能收起新面板。导航命令自身切页仍需完成关闭。
+  const pending = useRef<{ command: Command } | null>(null);
+  const openingResource = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    return () => { pending.current = null; };
+  }, [isOpen, query, selectedScope, viewMode, sessionSearchOnly]);
+
+  // 资源交接在关闭面板后继续。即使用户在两次处理器检查之间离开又返回，
+  // 新的学习中心也不能收到上一次交接。
+  useLayoutEffect(() => {
+    if (isOpen) openingResource.current?.abort();
+  }, [isOpen]);
+  useLayoutEffect(() => {
+    if (currentView !== 'learning-hub') openingResource.current?.abort();
+  }, [currentView]);
+  useLayoutEffect(() => () => openingResource.current?.abort(), []);
+
+  const handleExecuteCommand = useCallback(async (command: Command) => {
+    const running = pending.current?.command;
+    if (!isOpen || composingRef.current || (running && commandRegistry.getById(running.id) === running)) return;
     if (command.id.startsWith(RESOURCE_COMMAND_PREFIX)) {
+      openingResource.current?.abort();
+      const controller = new AbortController();
+      openingResource.current = controller;
       close();
-      void command.execute(deps);
+      try {
+        await command.execute({ ...deps, signal: controller.signal });
+      } catch {
+        if (!controller.signal.aborted) deps.showNotification('error', deps.t('command_palette:error.open_resource_failed'));
+      } finally {
+        if (openingResource.current === controller) openingResource.current = null;
+      }
       return;
     }
-    commandHistory.record(command.id);
-    executeCommand(command.id);
-  }, [executeCommand, close, deps]);
+    if (commandRegistry.getById(command.id) !== command) return;
+    const request = { command };
+    pending.current = request;
+    const success = await executeCommand(command.id);
+    const committed = success && commandRegistry.getById(command.id) === command;
+    if (committed) commandHistory.record(command.id);
+    if (pending.current !== request) return;
+    pending.current = null;
+    if (committed) close();
+  }, [isOpen, executeCommand, close, deps]);
   
   // 切换收藏状态
   const handleToggleFavorite = useCallback((commandId: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (viewMode === 'favorites') inputRef.current?.focus({ preventScroll: true });
     commandFavorites.toggle(commandId);
-  }, []);
+  }, [viewMode]);
 
   // 清空搜索词并将焦点归还搜索框（无结果恢复动作）
   const handleClearSearch = useCallback(() => {
@@ -629,14 +663,14 @@ export function CommandPalette() {
 
   // 直达 AI 对话提问（无结果恢复动作）
   const handleAskAi = useCallback(() => {
-    if (commandRegistry.getById('nav.goto.chat-v2')) {
-      commandHistory.record('nav.goto.chat-v2');
-      void executeCommand('nav.goto.chat-v2');
+    const command = commandRegistry.getById('nav.goto.chat-v2');
+    if (command) {
+      handleExecuteCommand(command);
       return;
     }
     close();
     deps.navigate('chat-v2');
-  }, [executeCommand, close, deps]);
+  }, [handleExecuteCommand, close, deps]);
 
   // 从最近/收藏空态切回全部命令视图
   const handleBrowseAll = useCallback(() => {
@@ -646,78 +680,36 @@ export function CommandPalette() {
   }, []);
   
   // 选中项变化时即时滚动到可见（仅键盘导航时触发，不设 smooth 避免长按 ↑↓ 橡皮筋滞后）
-  useEffect(() => {
-    if (!listRef.current || !isKeyboardNavRef.current) return;
-    
-    const selectedElement = listRef.current.querySelector(
-      `[data-index="${selectedIndex}"]`
-    ) as HTMLElement;
-    
-    if (selectedElement) {
-      selectedElement.scrollIntoView({
-        block: 'nearest',
-      });
-    }
-  }, [selectedIndex, selectedId]);
+  const revealKeyboardSelection = useCallback(() => {
+    if (!isKeyboardNavRef.current || document.activeElement !== inputRef.current) return;
+    listRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, []);
+  useEffect(revealKeyboardSelection, [revealKeyboardSelection, selectedIndex, selectedId, forcedColors]);
+
+  // 键盘、横屏与系统强制色切换可能只改变列表尺寸，选中 ID 不变。
+  useLayoutEffect(() => {
+    if (!active || !listRef.current || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(revealKeyboardSelection);
+    observer.observe(listRef.current);
+    return () => observer.disconnect();
+  }, [active, revealKeyboardSelection]);
 
   // 搜索词、范围或视图模式切换时复位列表滚动位置
   useEffect(() => {
     if (listRef.current) {
       listRef.current.scrollTop = 0;
     }
-  }, [query, viewMode, selectedScope]);
+  }, [isOpen, query, viewMode, selectedScope]);
   
-  /**
-   * Tab：只把焦点圈在面板内，不再一刀切吞掉。
-   *
-   * 旧实现对 Tab 无条件 preventDefault，面板内的收藏 / 模式切换 / 关闭按钮
-   * 对键盘和读屏用户完全不可达。现在只在到达焦点环两端时接管并回绕，
-   * 中间的 Tab 交给浏览器默认行为，正常走到下一个控件。
-   */
-  const handleTabKey = useCallback((e: React.KeyboardEvent) => {
-    const container = containerRef.current;
-    if (!container) return;
-
-    const focusables = Array.from(
-      container.querySelectorAll<HTMLElement>(PALETTE_FOCUSABLE_SELECTOR),
-    ).filter((el) => el.getAttribute('aria-hidden') !== 'true');
-
-    if (focusables.length === 0) {
-      e.preventDefault();
-      return;
-    }
-
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active = document.activeElement;
-    const isInside = active instanceof HTMLElement && container.contains(active);
-
-    if (e.shiftKey) {
-      if (!isInside || active === first) {
-        e.preventDefault();
-        last.focus();
-      }
-      return;
-    }
-
-    if (!isInside || active === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  }, []);
-
   // 键盘事件处理
   const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    // 搜索框 IME 组字中的 Enter/方向键/Esc 属于输入法，不执行命令
-    if (isComposingKeyEvent(e)) return;
-    // Escape / Tab 与焦点所在控件无关，始终由面板处理
+    if (!isOpen) return;
+    // Tab 由 useFocusTrap 处理；组字与面板按键均不能穿透到背景编辑器。
+    e.stopPropagation();
+    if (e.defaultPrevented || composingRef.current || isComposingKeyEvent(e)) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       close();
-      return;
-    }
-    if (e.key === 'Tab') {
-      handleTabKey(e);
       return;
     }
 
@@ -731,6 +723,7 @@ export function CommandPalette() {
       case 'ArrowDown':
         e.preventDefault();
         if (flatCommands.length === 0) break;
+        inputRef.current?.focus({ preventScroll: true });
         isKeyboardNavRef.current = true;
         setSelectedId(flatCommands[(selectedIndex + 1 + flatCommands.length) % flatCommands.length].id);
         break;
@@ -738,13 +731,14 @@ export function CommandPalette() {
       case 'ArrowUp':
         e.preventDefault();
         if (flatCommands.length === 0) break;
+        inputRef.current?.focus({ preventScroll: true });
         isKeyboardNavRef.current = true;
-        setSelectedId(flatCommands[(selectedIndex - 1 + flatCommands.length) % flatCommands.length].id);
+        setSelectedId(flatCommands[(Math.max(selectedIndex, 0) - 1 + flatCommands.length) % flatCommands.length].id);
         break;
         
       case 'Enter':
         e.preventDefault();
-        if (flatCommands[selectedIndex]) {
+        if (!e.repeat && flatCommands[selectedIndex]) {
           const command = flatCommands[selectedIndex];
           const isEnabled = !command.isEnabled || command.isEnabled(deps);
           if (isEnabled) {
@@ -758,7 +752,7 @@ export function CommandPalette() {
         }
         break;
     }
-  }, [flatCommands, selectedIndex, handleExecuteCommand, close, deps, t, handleTabKey]);
+  }, [isOpen, flatCommands, selectedIndex, handleExecuteCommand, close, deps, t]);
   
   // 点击遮罩关闭
   const handleBackdropClick = useCallback((e: React.MouseEvent) => {
@@ -775,7 +769,11 @@ export function CommandPalette() {
   // 搜索框受控值走 IME 组字保护：组字中不派发、不回写 DOM（#455）
   const queryInputProps = useImeSafeControlledValue<HTMLInputElement>({
     value: query,
+    onCompositionStart: () => { composingRef.current = true; },
+    onCompositionEnd: () => { composingRef.current = false; },
+    onBlur: () => { composingRef.current = false; },
     onChange: (e) => {
+      composingRef.current = false;
       setQuery(e.target.value);
       setSelectedId(null);
       if (e.target.value) {
@@ -784,17 +782,19 @@ export function CommandPalette() {
     },
   });
 
-  const presence = useMotionPresence(isOpen, {
-    exitMs: readCssDurationMs('--dropdown-close-dur', 150),
-    enter: 'animation',
-  });
-
   if (!presence.mounted) return null;
   
   // 计算当前命令在扁平列表中的索引
   let currentFlatIndex = 0;
 
-  const hasResults = flatCommands.length > 0;
+  // 组字中的草稿尚未发起搜索，不能展示或点击上一轮结果。
+  const drafting = queryInputProps.value !== query;
+  const hasResults = !drafting && flatCommands.length > 0;
+  // Loading and search failures already have their own live status. A failed
+  // lookup cannot establish that there are zero matches.
+  const needsMoreInput = (effectiveScope === 'files' || effectiveScope === 'flashcards') && searchTerm.length < 2;
+  const showResultCount = !drafting && viewMode === 'search' && query.trim().length > 0 && !isResourceSearching
+    && (hasResults || (!failures.length && !shortQuery && !needsMoreInput));
   const activeOptionId = hasResults && flatCommands[selectedIndex]
     ? optionId(selectedIndex)
     : undefined;
@@ -804,9 +804,12 @@ export function CommandPalette() {
       className="command-palette-backdrop"
       data-command-palette
       onClick={handleBackdropClick}
+      onClickCapture={(event) => { if (!isOpen) event.stopPropagation(); }}
+      {...(!isOpen ? ({ inert: '' } as React.HTMLAttributes<HTMLDivElement>) : {})}
+      aria-hidden={!isOpen || undefined}
       role="dialog"
       aria-modal="true"
-      aria-label={t('command_palette:title')}
+      aria-label={t(sessionSearchOnly ? 'command_palette:resource_sessions' : 'command_palette:title')}
     >
       <div 
         ref={containerRef}
@@ -815,6 +818,13 @@ export function CommandPalette() {
           isSmallScreen && 'command-palette-container-mobile',
         )}
         data-state={presence.exiting ? 'closed' : 'open'}
+        onFocusCapture={(event) => { lastFocused.current = event.target; }}
+        onMouseDown={(event) => {
+          // 点击分组标题或列表留白时保持焦点，避免下一次 Esc / Tab 落到背景。
+          if (event.button === 0 && !(event.target as Element).closest('button, input, .os-scrollbar')) {
+            event.preventDefault();
+          }
+        }}
         onKeyDown={handleKeyDown}
       >
         {/* 搜索栏（移动端 = 全屏页顶栏：返回 + 搜索输入） */}
@@ -834,10 +844,8 @@ export function CommandPalette() {
             <input
               ref={inputRef}
               type="search"
-              className={cn(
-                'command-palette-input motion-reduce:transition-none [&::-webkit-search-cancel-button]:hidden',
-                query.length > 0 && 'pr-8',
-              )}
+              className="command-palette-input motion-reduce:transition-none [&::-webkit-search-cancel-button]:hidden"
+              data-has-query={query.length > 0 || undefined}
               placeholder={sessionSearchOnly
                 ? t('command_palette:session_search_placeholder', 'Search sessions...')
                 : t('command_palette:search_placeholder')}
@@ -951,21 +959,25 @@ export function CommandPalette() {
           </div>
         )}
         
-        <SearchFeedback
+        {!drafting && <SearchFeedback
           shortQuery={shortQuery}
           failures={failures}
           loading={isResourceSearching}
           onRetry={() => { inputRef.current?.focus(); retry(); }}
-        />
+        />}
         {/* 命令列表 */}
         <CustomScrollArea
           className="command-palette-scroll-area"
+          nativeScrollbars={forcedColors || undefined}
           viewportRef={listRef}
           viewportClassName="command-palette-list"
           viewportProps={{
             role: 'listbox',
             id: listboxId,
-            'aria-label': t('command_palette:results_label', 'Command results'),
+            'aria-label': sessionSearchOnly
+              ? t('command_palette:resource_sessions')
+              : t('command_palette:results_label', 'Command results'),
+            'aria-busy': isResourceSearching,
           } as React.HTMLAttributes<HTMLDivElement>}
           hideTrackWhenIdle={true}
           trackOffsetTop={4}
@@ -973,7 +985,7 @@ export function CommandPalette() {
           trackOffsetRight={4}
           fullHeight={false}
         >
-          {flatCommands.length === 0 ? (
+          {drafting ? null : flatCommands.length === 0 ? (
             isResourceSearching ? (
               <div
                 className="command-palette-empty"
@@ -1017,13 +1029,15 @@ export function CommandPalette() {
                     ? t('command_palette:no_recent')
                     : viewMode === 'favorites'
                       ? t('command_palette:no_favorites')
-                      : t('command_palette:no_results')}
+                      : t(sessionSearchOnly ? 'command_palette:no_results_simple' : 'command_palette:no_results')}
                 </div>
                 {viewMode === 'search' && (searchTerm.length > 0 || effectiveScope !== 'all') ? (
                   <>
-                    <p className="text-xs text-muted-foreground">
-                      {t('command_palette:no_results_hint')}
-                    </p>
+                    {!sessionSearchOnly && (
+                      <p className="text-xs text-muted-foreground">
+                        {t('command_palette:no_results_hint')}
+                      </p>
+                    )}
                     <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
                       <DsButton
                         type="button"
@@ -1113,6 +1127,7 @@ export function CommandPalette() {
                             : t(`command_palette:descriptions.${command.id}`, command.description))
                         : '';
                       const highlightNeedle = viewMode === 'search' ? searchTerm : '';
+                      const filename = category === 'files' && splitFilenameForMiddleEllipsis(displayName);
 
                       return (
                         <div
@@ -1131,14 +1146,26 @@ export function CommandPalette() {
                             if (!isSelected) setSelectedId(command.id);
                           }}
                           role="option"
+                          aria-label={category === 'sessions' || category === 'files'
+                            ? [displayName, displayDescription].filter(Boolean).join(' — ')
+                            : undefined}
                           aria-selected={isSelected}
                           aria-disabled={!isEnabled}
                         >
                           <div className="command-palette-item-left">
                             {Icon && <Icon className="command-palette-item-icon" size={16} />}
-                            <div className="command-palette-item-text">
-                              <span className="command-palette-item-name">
-                                {highlightNeedle ? renderHighlightedText(displayName, highlightNeedle) : displayName}
+                            <div
+                              className="command-palette-item-text"
+                              data-chat-result={category === 'sessions' || undefined}
+                              data-file-result={category === 'files' || undefined}
+                            >
+                              <span className="command-palette-item-name" title={filename ? displayName : undefined}>
+                                {filename ? (
+                                  <>
+                                    <span className="min-w-0 truncate">{renderHighlightedText(filename.head, highlightNeedle)}</span>
+                                    <span data-file-tail className="shrink-0 whitespace-pre">{renderHighlightedText(filename.tail, highlightNeedle)}</span>
+                                  </>
+                                ) : renderHighlightedText(displayName, highlightNeedle)}
                               </span>
                               {displayDescription && (
                                 <span className="command-palette-item-description" data-chat-snippet={category === 'sessions' || undefined}>
@@ -1165,7 +1192,7 @@ export function CommandPalette() {
                               // 图标按钮：读屏可访问名 = 收藏/取消收藏 + 命令名
                               aria-label={`${commandFavorites.isFavorite(command.id)
                                 ? t('command_palette:unfavorite')
-                                : t('command_palette:favorite')} — ${command.name}`}
+                                : t('command_palette:favorite')} — ${displayName}`}
                               aria-pressed={commandFavorites.isFavorite(command.id)}
                             >
                               {commandFavorites.isFavorite(command.id) ? (
@@ -1203,7 +1230,7 @@ export function CommandPalette() {
           )}
         </CustomScrollArea>
 
-        {query.trim().length > 0 && (
+        {showResultCount && (
           <div
             className="sr-only"
             role="status"
@@ -1211,9 +1238,7 @@ export function CommandPalette() {
             aria-atomic="true"
             data-testid="command-palette-result-status"
           >
-            {isResourceSearching
-              ? t('command_palette:resource_searching')
-              : t('command_palette:result_count', { count: flatCommands.length })}
+            {t('command_palette:result_count', { count: flatCommands.length })}
           </div>
         )}
         
@@ -1238,7 +1263,7 @@ export function CommandPalette() {
             <span className="command-palette-hint-key">Esc</span>
             <span>{t('command_palette:hint_close')}</span>
           </div>
-          {query.trim().length > 0 && !isResourceSearching && (
+          {showResultCount && (
             <span
               data-testid="command-palette-footer-count"
               className="ml-auto font-mono tabular-nums text-xs text-muted-foreground"

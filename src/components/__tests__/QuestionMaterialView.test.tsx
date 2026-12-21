@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const { invokeMock, loadQuestionImageUrlsMock } = vi.hoisted(() => ({
@@ -144,6 +144,148 @@ describe('QuestionMaterialView', () => {
     );
 
     expect(screen.getByLabelText('编辑共享材料')).toHaveValue('其他设备的新内容');
+  });
+
+  it('pins both versions to the draft and reloads the actual passage only on request', async () => {
+    const question: Question = { id: 'q1', updatedAt: 'v1', content: 'question', questionType: 'other', questionLabel: '1' };
+    const onUpdated = vi.fn();
+    const props = { question, mode: 'edit' as const, onUpdated };
+    const { rerender } = render(<QuestionMaterialView {...props} materials={[material]} />);
+    fireEvent.click(screen.getByRole('button', { name: '编辑材料' }));
+    const input = screen.getByLabelText('编辑共享材料');
+    fireEvent.change(input, { target: { value: 'local' } });
+    const external = { ...material, content: 'new passage', version: 4 };
+    rerender(<QuestionMaterialView {...props} materials={[external]} question={{ ...question, updatedAt: 'v2' }} />);
+    invokeMock.mockRejectedValueOnce({ message: 'CONFLICT: changed' });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/重新载入/);
+    expect(invokeMock).toHaveBeenCalledWith('qbank_update_question', { request: {
+      question_id: 'q1', params: { expected_updated_at: 'v1' },
+      material_edit: { id: material.id, expected_version: 3, content: 'local' },
+    } });
+    expect(input).toHaveValue('local');
+    expect(onUpdated).not.toHaveBeenCalled();
+    invokeMock.mockRejectedValueOnce(new Error('offline'));
+    fireEvent.click(screen.getByRole('button', { name: '重新载入' }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('qbank_get_question', { questionId: 'q1' }));
+    expect(input).toHaveValue('local');
+    const latest = { ...external, content: 'actual latest', version: 5 };
+    invokeMock.mockResolvedValueOnce({ id: 'q1', updated_at: 'v2', materials: [latest] });
+    fireEvent.click(screen.getByRole('button', { name: '重新载入' }));
+    await waitFor(() => expect(input).toHaveValue('actual latest'));
+    expect(input).toHaveFocus();
+    expect(onUpdated).not.toHaveBeenCalled();
+  });
+
+  it('opens a collapsed material for editing, preserves its draft on collapse, and restores focus', () => {
+    render(<QuestionMaterialView materials={[material]} mode="edit" />);
+    const toggle = screen.getByRole('button', { name: '共享材料' });
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole('button', { name: '编辑材料' }));
+    const input = screen.getByLabelText('编辑共享材料');
+    expect(input).toHaveFocus();
+    fireEvent.change(input, { target: { value: 'still here' } });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(screen.getByLabelText('编辑共享材料')).toHaveValue('still here');
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(screen.getByRole('button', { name: '编辑材料' })).toHaveFocus();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the standalone edit version while dirty and ignores late responses and stale refreshes', async () => {
+    let resolve!: (value: QuestionMaterial) => void;
+    invokeMock.mockReturnValueOnce(new Promise<QuestionMaterial>(done => { resolve = done; }));
+    const onUpdated = vi.fn();
+    const props = { mode: 'edit' as const, onUpdated };
+    const { rerender } = render(<QuestionMaterialView {...props} materials={[material]} />);
+    fireEvent.click(screen.getByRole('button', { name: '编辑材料' }));
+    const input = screen.getByLabelText('编辑共享材料');
+    fireEvent.change(input, { target: { value: 'local' } });
+    const save = screen.getByRole('button', { name: '保存' });
+    fireEvent.click(save);
+    fireEvent.click(save);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(input).toHaveAttribute('readonly');
+    rerender(<QuestionMaterialView {...props} materials={[{ ...material, content: 'latest', version: 5 }]} />);
+    await act(async () => resolve({ ...material, content: 'local', version: 4 }));
+    expect(screen.getByText('latest')).toBeInTheDocument();
+    rerender(<QuestionMaterialView {...props} materials={[{ ...material }]} />);
+    expect(screen.getByText('latest')).toBeInTheDocument();
+  });
+
+  it('rejects a receipt for a different material instead of replacing this editor or calling onUpdated', async () => {
+    const onUpdated = vi.fn();
+    invokeMock.mockResolvedValueOnce({ ...material, id: 'another', version: 4, content: 'local' });
+    render(<QuestionMaterialView materials={[material]} mode="edit" onUpdated={onUpdated} />);
+    fireEvent.click(screen.getByRole('button', { name: '编辑材料' }));
+    const input = screen.getByLabelText('编辑共享材料');
+    fireEvent.change(input, { target: { value: 'local' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(input).toHaveValue('local');
+    expect(onUpdated).not.toHaveBeenCalled();
+  });
+
+  it('separates successful persistence from a failed parent refresh and retries just the refresh', async () => {
+    const onUpdated = vi.fn().mockRejectedValueOnce(new Error('internal failure')).mockResolvedValueOnce(undefined);
+    invokeMock.mockResolvedValueOnce({ ...material, content: 'saved passage', version: 4 });
+    render(<QuestionMaterialView materials={[material]} mode="edit" onUpdated={onUpdated} />);
+    fireEvent.click(screen.getByRole('button', { name: '编辑材料' }));
+    fireEvent.change(screen.getByLabelText('编辑共享材料'), { target: { value: 'saved passage' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByRole('alert')).not.toHaveTextContent('internal failure');
+    expect(screen.getByText('saved passage')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /重试/ }));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(onUpdated).toHaveBeenCalledTimes(2);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders the selected historical snapshot even when the previous one had a higher version', () => {
+    const { rerender } = render(<QuestionMaterialView materials={[{ ...material, version: 9, content: 'newer' }]} />);
+    rerender(<QuestionMaterialView materials={[material]} />);
+    expect(screen.getByText(/共享文章：数据并行训练/)).toBeInTheDocument();
+    expect(screen.queryByText('newer')).toBeNull();
+  });
+
+  it('retains another dirty material when one of several editors is cancelled', () => {
+    const onDirtyChange = vi.fn();
+    render(<QuestionMaterialView materials={[material, { ...material, id: 'second' }]} mode="edit" onDirtyChange={onDirtyChange} />);
+    for (const button of screen.getAllByRole('button', { name: '编辑材料' })) fireEvent.click(button);
+    for (const input of screen.getAllByRole('textbox')) fireEvent.change(input, { target: { value: 'draft' } });
+    fireEvent.click(screen.getAllByRole('button', { name: '取消' })[0]);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('confirms a lost response by reading the same question and the exact next revision', async () => {
+    const question: Question = { id: 'q1', updatedAt: 'rev', content: 'question', questionType: 'other', questionLabel: '1' };
+    const next = { ...material, version: 4, content: 'saved' };
+    invokeMock.mockRejectedValueOnce(new Error('disconnected'))
+      .mockResolvedValueOnce({ id: 'q1', updated_at: 'rev', materials: [next] });
+    const onUpdated = vi.fn();
+    render(<QuestionMaterialView materials={[material]} question={question} mode="edit" onUpdated={onUpdated} />);
+    fireEvent.click(screen.getByRole('button', { name: '编辑材料' }));
+    fireEvent.change(screen.getByLabelText('编辑共享材料'), { target: { value: 'saved' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onUpdated).toHaveBeenCalledWith(next));
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual(['qbank_update_question', 'qbank_get_question']);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not move focus away from the question when a material reply arrives late', async () => {
+    let accept!: (value: QuestionMaterial) => void;
+    invokeMock.mockReturnValueOnce(new Promise(done => { accept = done; }));
+    render(<><QuestionMaterialView materials={[material]} mode="edit" /><input aria-label="Question" /></>);
+    fireEvent.click(screen.getByRole('button', { name: '编辑材料' }));
+    fireEvent.change(screen.getByLabelText('编辑共享材料'), { target: { value: 'saved' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    const questionInput = screen.getByLabelText('Question');
+    questionInput.focus();
+    await act(async () => accept({ ...material, content: 'saved', version: 4 }));
+    expect(questionInput).toHaveFocus();
   });
 
   it('hides answer/source material images before reveal and displays answer images when canRevealAnswer=true (case-insensitive)', async () => {

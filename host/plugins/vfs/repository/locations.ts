@@ -1,7 +1,7 @@
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { VfsError } from '../src/error.ts';
 import { canonicalFolderItemType } from '../src/folder-types.ts';
-import { buildFolderPathWithConn, generateFolderItemId } from './folders.ts';
+import { buildFolderPathWithConn } from './folders.ts';
 
 function database<T>(operation: () => T): T {
   try {
@@ -30,64 +30,6 @@ export function getActiveFolderItemLocationWithConn(
      FROM folder_items WHERE item_type = ?1 AND item_id = ?2 AND deleted_at IS NULL`,
     [itemType, itemId],
   ));
-}
-
-export function getActiveFolderItemIdWithConn(
-  conn: SqlExecutor,
-  itemType: string,
-  itemId: string,
-): string | undefined {
-  return database(() => conn.pluck<string>(
-    'SELECT id FROM folder_items WHERE item_type = ?1 AND item_id = ?2 AND deleted_at IS NULL',
-    [itemType, itemId],
-  ));
-}
-
-/** `dstu_move_to_folder` UPDATE branch (handlers.rs:6203-6211) omits item_type. */
-export function moveFolderItemByIdWithConn(
-  conn: SqlExecutor,
-  itemId: string,
-  folderId: string | null,
-  cachedPath: string,
-  updatedAt: number,
-): number {
-  return database(() => conn.run(
-    'UPDATE folder_items SET folder_id = ?1, cached_path = ?2, updated_at = ?3 WHERE item_id = ?4 AND deleted_at IS NULL',
-    [folderId, cachedPath, updatedAt, itemId],
-  ).changes);
-}
-
-/** `move_single_item` UPDATE branch (handlers.rs:6464-6473) keeps item_type. */
-export function moveSingleFolderItemWithConn(
-  conn: SqlExecutor,
-  itemType: string,
-  itemId: string,
-  folderId: string | null,
-  cachedPath: string,
-  updatedAt: number,
-): number {
-  return database(() => conn.run(
-    `UPDATE folder_items SET folder_id = ?1, cached_path = ?2, updated_at = ?3
-     WHERE item_type = ?4 AND item_id = ?5 AND deleted_at IS NULL`,
-    [folderId, cachedPath, updatedAt, itemType, itemId],
-  ).changes);
-}
-
-export function insertFolderItemLocationWithConn(
-  conn: SqlExecutor,
-  itemType: string,
-  itemId: string,
-  folderId: string | null,
-  cachedPath: string,
-  nowMs: number,
-): string {
-  const itemRowId = generateFolderItemId();
-  database(() => conn.run(
-    `INSERT INTO folder_items (id, folder_id, item_type, item_id, sort_order, cached_path, created_at, updated_at)
-     VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)`,
-    [itemRowId, folderId, itemType, itemId, cachedPath, nowMs, nowMs],
-  ));
-  return itemRowId;
 }
 
 export function listFolderItemsForRefreshWithConn(

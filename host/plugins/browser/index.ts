@@ -1024,7 +1024,7 @@ export default definePlugin({
         const customLookup = ctx.get('networkProbeLookup' as never) as
           | ((hostname: string) => Promise<ReadonlyArray<{ readonly address: string } | string>>)
           | undefined;
-        return networkProbe(url, method, timeoutMs, undefined, {
+        return networkProbe(url, method, timeoutMs, httpFetch, {
           isSafeUrl: targetUrl => isSafeRemoteUrl(targetUrl, {
             allowLoopback: false,
             ...(customLookup !== undefined ? { lookup: customLookup } : {}),

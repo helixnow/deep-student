@@ -6,12 +6,15 @@ import React from 'react';
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const { launch, activate } = vi.hoisted(() => ({ launch: vi.fn(), activate: vi.fn(async () => true) }));
+const { launch, activate } = vi.hoisted(() => ({ launch: vi.fn(() => 'win_reader'), activate: vi.fn(async () => true) }));
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
-vi.mock('../../core/workbenchBus', () => ({ workbenchBus: { launch, activate } }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => ({ status: 'active' })) }));
+vi.mock('../../core/workbenchBus', () => ({ workbenchBus: { launch, activate, isEnabled: () => true } }));
 vi.mock('../../core/windowStore', () => ({
-  useWindowStore: { getState: () => ({ windows: {}, focusStack: [], focusWindow: vi.fn() }) },
+  useWindowStore: { getState: () => ({
+    windows: { win_chat: { typeId: 'chat' }, win_reader: { typeId: 'file-preview' } },
+    focusStack: ['win_chat'], focusWindow: vi.fn(),
+  }) },
 }));
 vi.mock('../../apps/notes/workspaceRegistry', () => ({ requestWorkspaceResource: vi.fn(async () => 'w') }));
 vi.mock('../../apps/content/typeMap', () => ({
@@ -20,7 +23,7 @@ vi.mock('../../apps/content/typeMap', () => ({
 }));
 vi.mock('../../apps/chat/newSession', () => ({ launchNewChatSession: vi.fn() }));
 vi.mock('../../apps/chat/register', () => ({ CHAT_APP_TYPE_ID: 'chat' }));
-vi.mock('@/features/chat/core/session/sessionManager', () => ({ sessionManager: { getCurrentSessionId: () => null } }));
+vi.mock('@/features/chat/core/session/sessionManager', () => ({ sessionManager: { subscribe: () => () => {}, getCurrentSessionId: () => null } }));
 vi.mock('../../hooks/useWorkbenchA11y', () => ({ announceWorkbench: vi.fn() }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
 
@@ -50,11 +53,11 @@ describe('WorkbenchEventBridge opens cited resources beside their source window'
     }
   });
 
-  it('still asks for beside placement (anchor = focused window) when the dispatcher knows no window', () => {
+  it('still asks for beside placement (anchor = focused window) when the dispatcher knows no window', async () => {
     vi.useFakeTimers();
     try {
       render(<WorkbenchEventBridge />);
-      act(() => {
+      await act(async () => {
         document.dispatchEvent(new CustomEvent('pdf-ref:open', { detail: { sourceId: 'tb_1', pageNumber: 5 } }));
       });
       act(() => { vi.advanceTimersByTime(0); });
@@ -66,11 +69,11 @@ describe('WorkbenchEventBridge opens cited resources beside their source window'
     }
   });
 
-  it('passes the citing window for media-ref:open too', () => {
+  it('passes the citing window for media-ref:open too', async () => {
     vi.useFakeTimers();
     try {
       render(<WorkbenchEventBridge />);
-      act(() => {
+      await act(async () => {
         document.dispatchEvent(new CustomEvent('media-ref:open', {
           detail: { resourceId: 'file_talk', seconds: 30, sourceWindowId: 'win_chat' },
         }));

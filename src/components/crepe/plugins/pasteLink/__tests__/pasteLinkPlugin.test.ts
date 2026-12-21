@@ -174,6 +174,22 @@ describe('shouldSkipPasteLinkContext', () => {
     expect(shouldSkipPasteLinkContext(state)).toBe(true);
   });
 
+  it('keeps the selected words inside one cell when adding a URL', () => {
+    const doc = schema.node('doc', null, [
+      schema.node('table', null, [
+        schema.node('table_row', null, [
+          schema.node('table_cell', null, [schema.text('坐标系')]),
+        ]),
+      ]),
+    ]);
+    const state = stateWithSelection(doc, 3, 5);
+    expect(shouldSkipPasteLinkContext(state)).toBe(false);
+    const tr = applyPasteUrlLink(state, 'https://example.org/');
+    expect(tr?.doc.textContent).toBe('坐标系');
+    expect(tr?.doc.nodeAt(3)?.text).toBe('坐标');
+    expect(tr?.doc.nodeAt(5)?.marks).toHaveLength(0);
+  });
+
   it('does not skip in normal paragraph', () => {
     const state = stateWithSelection(paraDoc('hi'), 1, 1);
     expect(shouldSkipPasteLinkContext(state)).toBe(false);

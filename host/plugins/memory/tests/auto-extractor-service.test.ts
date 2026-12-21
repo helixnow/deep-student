@@ -14,14 +14,14 @@ describe('memory auto extraction', () => {
   it('extract_memory_candidates_uses_profile_and_parses_full_object', async () => {
     current = await setupMemoryHost({
       memoryDecision: () => JSON.stringify({
-        facts: [{ title: '偏好', content: '偏好先看结论', folder: '偏好' }],
-        activities: ['复习了二次函数'],
+        facts: [{ title: '偏好', content: '偏好先看结论', folder: '偏好', decision:'retain', evidence:['我想先看结论'] }],
+        activities: [{content:'复习了二次函数', decision:'retain',evidence:['复习了二次函数']}],
       }),
     });
     const service = serviceOf(current);
 
     const result = await service.extractMemoryCandidates(
-      '我想先看结论再看推导', '好的，这是结论', '已有画像：喜欢图解');
+      '我想先看结论再看推导。复习了二次函数。', '好的，这是结论', '已有画像：喜欢图解');
 
     expect(result.candidates).toEqual([{ title: '偏好', content: '偏好先看结论', folder: '偏好' }]);
     expect(result.activities).toEqual(['复习了二次函数']);
@@ -30,6 +30,21 @@ describe('memory auto extraction', () => {
     expect(prompt).toContain('已有画像：喜欢图解');
     expect(prompt).toContain('用户: 我想先看结论再看推导');
     expect(prompt).toContain('助手: 好的，这是结论');
+  });
+
+  it('keeps answers from a document out of ordinary and compacted auto-extraction', async () => {
+    current = await setupMemoryHost({ memoryDecision: () => '{"facts":[],"activities":[]}' });
+    const service = serviceOf(current);
+    const question = '请阅读课程终稿，作业的截止时间和收件地点是什么？';
+    const answer = '周五上午十点送到紫藤楼，附橙色封面。';
+    await service.extractAndStoreMemory(question, answer, null, { sessionId: 's', messageId: 'm' });
+    await service.extractCompactionSegment('[#1 USER]\n' + question + '\n\n[#2 ASSISTANT]\n' + answer);
+    const prompts = current.memoryDecision!.calls.map(call => call.prompt);
+    expect(prompts).toHaveLength(2);
+    for (const prompt of prompts) {
+      expect(prompt).toContain(question);
+      expect(prompt).not.toContain(answer);
+    }
   });
 
   it('both sides under four chars skip the LLM call', async () => {
@@ -46,15 +61,15 @@ describe('memory auto extraction', () => {
     current = await setupMemoryHost({
       memoryDecision: () => JSON.stringify({
         facts: [
-          { title: '偏好', content: '偏好先看结论', folder: '偏好' },
-          { title: '偏好', content: '偏好先看结论', folder: '偏好' },
+          { title: '偏好', content: '偏好先看结论', folder: '偏好', decision:'retain', evidence:['我想先看结论'] },
+          { title: '偏好', content: '偏好先看结论', folder: '偏好', decision:'retain', evidence:['我想先看结论'] },
         ],
-        activities: ['复习了二次函数'],
+        activities: [{content:'复习了二次函数', decision:'retain',evidence:['复习了二次函数']}],
       }),
     });
     const service = serviceOf(current);
 
-    const stored = await service.extractAndStoreMemory('继续复习二次函数', '好的，先看结论');
+    const stored = await service.extractAndStoreMemory('我想先看结论。复习了二次函数。', '好的，先看结论');
 
     expect(stored).toBe(1);
     expect(current.db.pluck<number>(
@@ -75,11 +90,11 @@ describe('memory auto extraction', () => {
   // `candidates.is_empty()` early return, which skips the extract audit row and stats.
   it('extract_and_store_memory returns before audit when only activities are extracted', async () => {
     current = await setupMemoryHost({
-      memoryDecision: () => JSON.stringify({ facts: [], activities: ['做了 5 道二次函数题'] }),
+      memoryDecision: () => JSON.stringify({ facts: [], activities: [{content:'做了 5 道二次函数题', decision:'retain',evidence:['今天做了五道二次函数题']}] }),
     });
     const service = serviceOf(current);
 
-    const stored = await service.extractAndStoreMemory('今天做了五道题', '好的，记下来了');
+    const stored = await service.extractAndStoreMemory('今天做了五道二次函数题', '好的，记下来了');
 
     expect(stored).toBe(0);
     const log = current.db.pluck<string>(

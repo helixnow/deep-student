@@ -371,7 +371,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
             className: 'items-center gap-2 border-destructive/30 bg-destructive/5',
           })}
           role="alertdialog"
-          aria-label={deleteConfirmLabel}
+          aria-label={isSuper ? deleteConfirmLabel : `${deleteConfirmLabel} ${sessionTitle}`}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === 'Escape') {
@@ -410,6 +410,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
               iconOnly
               className="!h-9 !w-9 lg:!h-7 lg:!w-7 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
               aria-label={t('page.cancelEdit')}
+              autoFocus
               onClick={(e) => {
                 e.stopPropagation();
                 resetDeleteConfirmation();
@@ -441,25 +442,32 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
               <Input
                 type="text"
                 value={editingTitle}
+                aria-label={t('page.sessionNamePlaceholder')}
+                aria-invalid={!!renameError}
+                enterKeyHint="done"
                 onChange={(e) => setEditingTitle(e.target.value)}
                 onClick={(e) => e.stopPropagation()}
                 onFocus={(e) => e.currentTarget.select()}
                 onKeyDown={(e) => {
                   // IME 安全：中文输入法组合期间的 Enter/Escape 只作用于候选词
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === 'Enter' && renamingSessionId !== session.id) {
+                  if (e.key === 'Enter' || e.key === 'Escape') {
                     e.preventDefault();
+                    e.stopPropagation();
+                  }
+                  if (e.repeat || renamingSessionId === session.id) return;
+                  if (e.key === 'Enter') {
                     saveSessionTitle(session.id);
                   } else if (e.key === 'Escape') {
                     cancelEditSession();
                   }
                 }}
                 autoFocus
-                disabled={renamingSessionId === session.id}
-                className="w-full bg-transparent text-sm px-2 py-1.5 rounded-md border border-primary/60 bg-card/60 shadow-sm ring-1 ring-primary/10 focus:outline-none focus:ring-2 focus:ring-primary/30 placeholder:text-muted-foreground disabled:opacity-60"
+                readOnly={renamingSessionId === session.id}
+                className="w-full bg-transparent text-sm px-2 py-1.5 rounded-md border border-primary/60 bg-card/60 shadow-sm ring-1 ring-primary/10 focus:outline-none focus:ring-2 focus:ring-primary/30 placeholder:text-muted-foreground [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:text-base"
                 placeholder={t('page.sessionNamePlaceholder')}
               />
-              <div className="flex items-center justify-end gap-1.5">
+              <div className="flex flex-wrap items-center justify-end gap-1.5" aria-busy={renamingSessionId === session.id}>
                 <DsButton
                   variant="ghost"
                   size="sm"
@@ -503,7 +511,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
                   {t('page.renameShortcutHint')}
                 </span>
                 {renameError && (
-                  <span className="text-destructive">
+                  <span className="text-destructive" role="alert">
                     {renameError}
                   </span>
                 )}
@@ -536,6 +544,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
               {...dragListeners}
               role="button"
               tabIndex={0}
+              aria-current={currentSessionId === session.id ? 'page' : undefined}
               ref={drag?.setNodeRef}
               style={drag?.style}
               data-session-variant={options?.variant}
@@ -740,7 +749,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
         settings: { title: newTitle },
       });
       setSessions((prev) =>
-        prev.map((s) => (s.id === sessionId ? { ...s, title: newTitle } : s))
+        prev.map((s) => (s.id === sessionId ? { ...s, title: newTitle, titleLocked: true } : s))
       );
       window.dispatchEvent(new CustomEvent('chat-v2:sessions-updated'));
       return true;

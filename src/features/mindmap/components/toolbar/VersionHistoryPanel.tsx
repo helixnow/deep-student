@@ -8,7 +8,7 @@
  *   再调 vfs_restore_mindmap_version，最后 loadMindMap 刷新编辑器
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -176,6 +176,14 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
   /** 待确认恢复的版本（内联确认条） */
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+  const restoreRequest = useRef(0);
+
+  useEffect(() => {
+    setConfirmingId(null);
+    setRestoringId(null);
+    setPreviews({});
+    return () => { restoreRequest.current += 1; };
+  }, [mindmapId, storeApi]);
 
   useEffect(() => {
     let cancelled = false;
@@ -234,32 +242,48 @@ export const VersionHistoryPanel: React.FC<VersionHistoryPanelProps> = ({
 
   const handleConfirmRestore = useCallback(
     async (versionId: string) => {
+      const state = storeApi.getState();
+      if (state.mindmapId !== mindmapId) return;
+      const request = ++restoreRequest.current;
+      const isCurrent = () => restoreRequest.current === request && storeApi.getState().mindmapId === mindmapId;
+      const hasLocalChanges = () => {
+        const current = storeApi.getState();
+        return current.isDirty || current.isSaving || current.editingNodeId || current.editingNoteNodeId;
+      };
       setRestoringId(versionId);
       try {
-        const state = storeApi.getState();
         // 恢复会覆盖当前文档：先把未保存修改推到服务端（也会产生一个可回退的版本）
-        if (state.isDirty) {
-          let saved = false;
-          try {
-            saved = await state.save();
-          } catch {
-            saved = false;
-          }
-          if (!saved) {
-            // 保存失败（冲突/网络）由 store 层提示；不继续恢复，避免覆盖未保存内容
-            setRestoringId(null);
-            return;
-          }
+        if (state.isDirty && !(await state.save())) return;
+        if (!isCurrent()) return;
+        const beforeRestore = storeApi.getState();
+        // save 成功仅代表提交时的版本。等待过程中用户可能继续编辑、撤销或换页。
+        if (beforeRestore._loadSeq !== state._loadSeq ||
+            beforeRestore._documentVersion !== state._documentVersion || hasLocalChanges()) {
+          showGlobalNotification('warning', t('mindmap:versions.restoreFailed'));
+          return;
         }
         await restoreMindMapVersion(versionId);
-        await storeApi.getState().loadMindMap(mindmapId);
+        const current = storeApi.getState();
+        if (current.mindmapId !== mindmapId || current._loadSeq !== state._loadSeq) return;
+        // 后端已完成恢复时，面板可能已关闭。仍刷新原实例，但不丢掉恢复期间的新输入。
+        await current.loadMindMap(mindmapId, { preserveLocalChanges: true });
+        if (!isCurrent()) return;
+        const after = storeApi.getState();
+        if (hasLocalChanges()) {
+          after.saveDraftSync();
+          showGlobalNotification('warning', t('mindmap:store.externalUpdatedDirty'));
+          return;
+        }
+        if (after._loadSeq !== state._loadSeq + 1 || after.document === beforeRestore.document) return;
         showGlobalNotification('success', t('mindmap:versions.restored'));
         setConfirmingId(null);
         onClose();
       } catch (err: unknown) {
+        if (!isCurrent()) return;
         console.error('[VersionHistoryPanel] Restore failed:', err);
         showGlobalNotification('error', t('mindmap:versions.restoreFailed'));
-        setRestoringId(null);
+      } finally {
+        if (isCurrent()) setRestoringId(null);
       }
     },
     [storeApi, mindmapId, onClose, t],

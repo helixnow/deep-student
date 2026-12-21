@@ -75,6 +75,7 @@ import { exportMindMapSelectionToHandoutNote } from '../../interop/handoutExport
 import { serializeNodesToOutlineText } from '../../utils/node/outlineText';
 import {
   getOutlineShortcutLabels,
+  OutlineRowEnvContext,
   useOutlineStoreActions,
   useSharedOutlineCoarsePointer,
 } from './outlineShared';
@@ -128,13 +129,13 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
 
   const {
     updateNode,
-    addNode,
+    addNode: insertNode,
     deleteNode,
     toggleCollapse,
-    setFocusedNodeId,
     toggleNodeFlashcard,
     blankBranchNodes,
   } = useOutlineStoreActions();
+  const addNode = React.useContext(OutlineRowEnvContext)?.addNode ?? insertNode;
   const mindmapId = useMindMapStore((state) => state.mindmapId);
   const mapTitle = useMindMapStore((state) => state.metadata?.title);
   const rootTitle = useMindMapStore((state) => state.document.root.text);
@@ -290,9 +291,9 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
         <AppMenuItem
           icon={<Plus className="w-4 h-4" />}
           shortcut={shortcuts.addChild}
-          onClick={() => {
-            const newId = addNode(node.id, 0);
-            if (newId) setTimeout(() => setFocusedNodeId(newId), 0);
+          onClick={(event) => {
+            event.stopPropagation();
+            addNode(node.id, 0);
           }}
         >
           {t('actions.addChild')}
@@ -301,9 +302,9 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
           <AppMenuItem
             icon={<Plus className="w-4 h-4" />}
             shortcut={shortcuts.addSibling}
-            onClick={() => {
-              const newId = addNode(parentId, indexInParent + 1);
-              if (newId) setTimeout(() => setFocusedNodeId(newId), 0);
+            onClick={(event) => {
+              event.stopPropagation();
+              addNode(parentId, indexInParent + 1);
             }}
           >
             {t('contextMenu.addSibling')}
@@ -372,7 +373,11 @@ const OutlineNodeMenuPanel: React.FC<OutlineNodeMenuPanelProps> = ({
           {!isRoot && isCoarsePointer && canEnterSelectMode && (
             <AppMenuItem
               icon={<ListChecks size={16} />}
-              onClick={triggerSelectMode}
+              onClick={(event) => {
+                // 菜单通过 Portal 渲染，冒泡到大纲背景会立即清空刚建立的选区。
+                event.stopPropagation();
+                triggerSelectMode();
+              }}
             >
               {t('outline.selectMultiple')}
             </AppMenuItem>

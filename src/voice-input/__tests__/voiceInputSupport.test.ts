@@ -1,8 +1,22 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
-import { detectVoiceRecordingSupport } from '../support';
+import { detectVoiceRecordingSupport, requestVoiceRecordingPermission } from '../support';
 
 describe('voice input recording support detection', () => {
+  it('requests access from the gesture without waiting for a stale Permissions query', async () => {
+    const stop = vi.fn();
+    const getUserMedia = vi.fn(async () => ({
+      getTracks: () => [{ stop }],
+    } as unknown as MediaStream));
+    const requesting = requestVoiceRecordingPermission({
+      mediaDevices: { getUserMedia }, mediaRecorder: {},
+      permissions: { query: async () => ({ state: 'prompt' }) },
+    });
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect((await requesting).permissionState).toBe('granted');
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
   it('prefers MediaRecorder when getUserMedia and MediaRecorder are available', async () => {
     const support = await detectVoiceRecordingSupport({
       isSecureContext: true,

@@ -93,6 +93,73 @@ describe('src/cmd/anki_connect.rs::save_anki_cards_semantics_tests', () => {
     )).toBe(0);
   });
 
+  it('retains nested formula groups and removes the other hints on each saved sibling', async () => {
+    const text = String.raw`甲 {{C02::\(\sqrt{\frac{1}{2}}\)::根式}} / {{c7::x^{2}::平方}}`;
+    const { savedIds } = await save(saveRequest('doc-math-cloze', [
+      cardPayload('sibling-math', text, '公式'),
+    ]));
+    expect(savedIds).toHaveLength(2);
+    expect(db.pluck('SELECT front FROM anki_cards WHERE id = ?1', [savedIds[1]!]))
+      .toBe(String.raw`甲 \(\sqrt{\frac{1}{2}}\) / {{c7::x^{2}::平方}}`);
+  });
+
+  it('distinguishes a note-level APKG import from its numbered sibling cards', async () => {
+    const text = '根 {{c1::甲 {{c2::乙::内}}}} / {{c3::丙}}';
+    const ordinary = await save(saveRequest('doc-nested', [cardPayload('sibling-nested', text, '知识点')]));
+    expect(ordinary.savedIds).toHaveLength(3);
+    expect(db.pluck('SELECT front FROM anki_cards WHERE id = ?1', [ordinary.savedIds[1]!]))
+      .toBe('根 甲 {{c2::乙::内}} / 丙');
+    const imported = await save(saveRequest('doc-whole-note', [{
+      ...cardPayload('note-nested', text, '原笔记'),
+      fields: { Text: text, AnkiCardScope: 'note', AnkiCardOrd: '0' },
+    }]));
+    expect(imported.savedIds).toHaveLength(1);
+    expect(db.pluck('SELECT front FROM anki_cards WHERE id = ?1', [imported.savedIds[0]!])).toBe(text);
+  });
+
+  it('returns the actual task and keeps sibling note identity on a repeated multi-cloze save', async () => {
+    const input = saveRequest('doc-repeat-cloze', [
+      cardPayload('primary-cloze', '{{c1::东}} 和 {{c2::西}}', '方向'),
+    ]);
+    const saved = await save(input);
+    const retry = await save(input);
+    expect(retry.taskId).toBe(saved.taskId);
+    expect(retry.cardIdMappings.map(m => m.persistedId)).toEqual(saved.savedIds);
+    expect(db.pluck("SELECT COUNT(DISTINCT json_extract(extra_fields_json, '$._note_key')) FROM anki_cards")).toBe(1);
+    expect(db.pluck('SELECT COUNT(*) FROM document_tasks')).toBe(1);
+  });
+
+  it('keeps the stored note identity when retrying a multi-cloze saved before stable note keys', async () => {
+    const input = saveRequest('older-cloze', [
+      cardPayload('primary-older', '{{c1::红}} 与 {{c2::蓝}}', '色彩'),
+    ]);
+    const first = await save(input);
+    db.exec("UPDATE anki_cards SET extra_fields_json = json_set(extra_fields_json, '$._note_key', 'cloze_historical')");
+    const retry = await save(input);
+    expect(retry.cardIdMappings.map(m => m.persistedId)).toEqual(first.savedIds);
+    expect(db.pluck("SELECT COUNT(*) FROM anki_cards WHERE json_extract(extra_fields_json, '$._note_key') = 'cloze_historical'")).toBe(2);
+  });
+
+  it('rolls back new rows and updates if session attribution fails after a mixed batch', async () => {
+    await save(saveRequest('doc-session', [cardPayload('existing', 'question', 'old answer')]));
+    const request = saveRequest('doc-session', [
+      cardPayload('existing', 'question', 'edited answer'),
+      cardPayload('new', 'additional question', 'answer'),
+    ]);
+    request.business_session_id = 'session';
+    db.exec(`CREATE TRIGGER block_source BEFORE UPDATE OF source_session_id ON document_tasks
+       BEGIN SELECT RAISE(ABORT, 'write failure'); END`);
+    try {
+      await expect(save(request)).rejects.toMatchObject({ error_type: 'Database' });
+      expect(db.pluck('SELECT COUNT(*) FROM anki_cards')).toBe(1);
+      expect(db.pluck('SELECT COUNT(*) FROM document_tasks')).toBe(1);
+      expect(db.pluck("SELECT back FROM anki_cards WHERE id = 'existing'")).toBe('old answer');
+    } finally {
+      db.exec('DROP TRIGGER block_source');
+    }
+    expect(await save(request)).toMatchObject({ savedIds: ['new'], duplicatedIds: ['existing'], failed: [] });
+  });
+
   it('existing_real_id_updates_idempotently_and_maps_to_itself', async () => {
     await save(saveRequest('doc-real-update', [cardPayload('real-update-id', 'question', 'old')]));
     const response = await save(saveRequest('doc-real-update', [cardPayload('real-update-id', 'question', 'new')]));
@@ -292,6 +359,22 @@ describe('src/cmd/anki_connect.rs::save_anki_cards_semantics_tests', () => {
       duplicatedIds: [],
       failed: [{ id: 'failed-1', error: 'boom' }],
     })).toBeNull();
+  });
+
+  it('retains the CSV task deck on split siblings for later standalone exports', async () => {
+    const Text = '{{c1::}}在{{c2::江苏}}';
+    const request = saveRequest('doc-csv-deck', [{
+      ...cardPayload(null, Text, '省份'), fields: { Text, _source_origin: 'csv_import' },
+    }]);
+    request.options = {
+      deck_name: ' 地理 ', note_type: 'Cloze', enable_images: false, max_cards_per_mistake: 2,
+    };
+    const { savedIds } = await save(request);
+    expect(savedIds).toHaveLength(2);
+    for (const id of savedIds) {
+      const fields = db.pluck<string>('SELECT extra_fields_json FROM anki_cards WHERE id = ?1', [id]);
+      expect(JSON.parse(fields!)).toMatchObject({ Text, _deck: '地理' });
+    }
   });
 
   it('G16/G19 regression: uses locale-clean Default or resolved deck name instead of hardcoded Chinese Chat Cards 未分类', async () => {

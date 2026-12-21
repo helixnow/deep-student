@@ -30,10 +30,13 @@ interface DeepStudentNativePlugin {
   openExternal(options: { id: string; mode: string }): Promise<{ action: string }>;
   decodeHeic(options: { data: string }): Promise<{ data: string }>;
   createDocument(options: { fileName: string; mimeType: string }): Promise<ChosenDocument>;
+  beginImageExport(): Promise<{ id: string }>;
+  publishImageExport(options: { id: string; targetId: string; size: number }): Promise<void>;
+  abortImageExport(options: { id: string }): Promise<void>;
   openDocument(): Promise<ChosenDocument>;
   writeDocumentChunk(options: { id: string; data: string }): Promise<void>;
   readDocumentChunk(options: { id: string }): Promise<DocumentChunk>;
-  closeDocument(options: { id: string }): Promise<void>;
+  closeDocument(options: { id: string; discard?: boolean }): Promise<void>;
   ttsCheckAvailable(): Promise<{ available: boolean }>;
   ttsSpeak(options: { text: string; lang?: string; rate?: number; volume?: number }): Promise<void>;
   ttsStop(): Promise<void>;
@@ -182,6 +185,80 @@ async function saveStagedSubtitle(name: string, fileName: string, mimeType: stri
   } finally {
     await exports.removeEntry(name).catch((error: unknown) => console.warn('[mobile] unable to clean up staged subtitle:', error));
   }
+}
+
+// 旧 WebView 用 FileReader 异步转换，避免展开 256 KiB 的数字数组阻塞触摸事件。
+async function encodeImageChunk(bytes: Uint8Array): Promise<string> {
+  const typed = bytes as Uint8Array & { toBase64?: () => string };
+  if (typed.toBase64) return typed.toBase64();
+  if (typeof FileReader === 'undefined') return encodeBase64(bytes);
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result);
+      resolve(url.slice(url.indexOf(',') + 1));
+    };
+    reader.onerror = () => reject(reader.error);
+    const part = bytes.buffer instanceof ArrayBuffer
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8Array(bytes);
+    reader.readAsDataURL(new Blob([part]));
+  });
+}
+
+/** 在插件私有缓存中逐段生成。只有编码全部成功后才让系统创建目标文档。 */
+export async function openAndroidImageWriter(
+  fileName: string, mimeType: 'image/png' | 'application/zip', isCancelled?: () => boolean,
+) {
+  if (!fileName.trim() || /[/\\\x00]/.test(fileName) || !['image/png', 'application/zip'].includes(mimeType)) {
+    throw new Error('Invalid image export');
+  }
+  const { id } = await native.beginImageExport();
+  let size = 0;
+  let closing = false;
+  let finished = false;
+  const check = () => {
+    if (finished || isCancelled?.()) throw new DOMException('Export cancelled', 'AbortError');
+  };
+  const abort = async () => {
+    if (finished) return;
+    finished = true;
+    await native.abortImageExport({ id });
+  };
+  return {
+    async write(bytes: Uint8Array) {
+      check();
+      if (closing) throw new DOMException('Export closed', 'AbortError');
+      for (let offset = 0; offset < bytes.length; offset += CHUNK_SIZE) {
+        const chunk = bytes.subarray(offset, offset + CHUNK_SIZE);
+        const data = await encodeImageChunk(chunk);
+        check();
+        await native.writeDocumentChunk({ id, data });
+        size += chunk.byteLength;
+        check();
+      }
+    },
+    async close() {
+      check();
+      if (closing || !size) throw new Error('Invalid image export state');
+      closing = true;
+      const target = await native.createDocument({ fileName, mimeType });
+      if ('cancelled' in target) {
+        await abort();
+        return { saved: false };
+      }
+      if (finished || isCancelled?.()) {
+        await native.closeDocument({ id: target.id, discard: true });
+        await abort();
+        return { saved: false };
+      }
+      // 发布交给原生插件，避免把完整的临时文件再传回 WebView。
+      await native.publishImageExport({ id, targetId: target.id, size });
+      finished = true;
+      return { saved: true };
+    },
+    abort,
+  };
 }
 
 export async function saveAndroidDocument(file: Blob, fileName: string, mimeType: string): Promise<{ method: string; path?: string } | null> {

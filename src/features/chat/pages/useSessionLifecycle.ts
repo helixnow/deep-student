@@ -1,10 +1,22 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { open as dialogOpen } from '@tauri-apps/plugin-dialog';
-import { createSessionWithDefaults } from '../core/session/createSessionWithDefaults';
+import { buildFileAccept } from '@/utils/fileAccept';
+import { pickWebViewFiles } from '@/utils/pickWebViewFiles';
+import { queueChatInputFiles } from '../context/chatInputInbox';
+import {
+  ATTACHMENT_IMAGE_EXTENSIONS,
+  ATTACHMENT_IMAGE_MAX_SIZE,
+  ATTACHMENT_IMAGE_TYPES,
+  ATTACHMENT_MAX_COUNT,
+  formatFileSize,
+  isAttachmentImageName,
+} from '../core/constants';
 import { sessionManager } from '../core/session/sessionManager';
+import { restoreDraftSession } from '../adapters/restoreDraftSession';
+import { getAdapterErrorFlag } from '../adapters/errors/adapterErrorChannel';
+import { globalSessionDraftLru } from '../components/input-bar/composerDraftAndPaste';
+import { readComposerDraft, readPastedContents, writeComposerDraft } from '@/shared/chat/composerDraftStorage';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { TauriAPI } from '@/utils/tauriApi';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import type { ChatSession } from '../types/session';
 import { retainSessionListStore, useSessionListStore } from '../stores/sessionListStore';
@@ -20,28 +32,27 @@ import {
   getStoredDraftSessionId,
   isHiddenDraftSessionId,
   isHiddenDraftSessionMetadata,
-  persistHiddenDraftSessionId,
   clearHiddenDraftSessionId,
   clearHiddenDraftSessionMetadata,
-  trackHiddenDraftSessionId,
+  isLocalDraftPlaceholder,
 } from './draftSession';
+import { getOrCreateHiddenDraftSession } from './ensureActiveChatSession';
+import { replaceRemovedSession } from './replaceRemovedSession';
+import { commitSessionRemoval } from '../utils/sessionRemoval';
 import {
   clearLastActiveSessionId,
   clearLastActiveSessionIdIfMatches,
-  persistLastActiveSessionId,
-  isResumableSession,
   readLastActiveSessionId,
-  resolveStartupResumableSessionId,
+} from '@/shared/chat/sessionStorage';
+import {
+  persistLastActiveSessionId,
+  pickFallbackResumableSessionId,
+  isResumableSession,
 } from './lastActiveSession';
-import { peekPendingChatNavigation } from '../navigation/pendingChatNavigation';
+import { awaitChatPrefillRender, peekPendingChatNavigation, type NewSessionPrefill } from '../navigation/pendingChatNavigation';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 const STARTUP_DRAFT_FALLBACK_TIMEOUT_MS = 4_000;
-
-function pickFallbackResumableSessionId(sessions: readonly ChatSession[]): string | null {
-  const resumable = sessions.find((session) => isResumableSession(session));
-  return resumable?.id ?? sessions[0]?.id ?? null;
-}
 
 async function awaitWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -109,7 +120,17 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
   const fallbackEarlyNewSessionIntentRef = useRef(false);
   const earlyNewSessionIntentRef = deps.earlyNewSessionIntentRef ?? fallbackEarlyNewSessionIntentRef;
 
-  useEffect(() => retainSessionListStore(), []);
+  const deleting = useRef(new Set<string>());
+  useEffect(() => {
+    const release = retainSessionListStore();
+    const pending = deleting.current;
+    const epoch = selectionEpochRef;
+    return () => {
+      epoch.current++;
+      pending.clear();
+      release();
+    };
+  }, [selectionEpochRef]);
 
   const loadUngroupedCount = useCallback(async () => {
     try {
@@ -123,239 +144,211 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     }
   }, [setUngroupedSessionCount]);
 
-  const createHiddenDraftSession = useCallback(async (groupId?: string | null): Promise<ChatSession> => {
-    const scope = getDraftSessionScope('chat', groupId ?? null);
-    const session = await createSessionWithDefaults({
-      mode: 'chat',
-      title: null,
-      metadata: buildHiddenDraftSessionMetadata(null, scope),
-      groupId,
-    });
-    persistHiddenDraftSessionId(scope, session.id);
-    return session;
-  }, []);
-
-  // 同一 scope 的并发获取共享同一个 Promise，避免快速连点/启动竞态创建出
-  // 多个隐藏 draft（后创建的覆盖 localStorage，先创建的成为孤儿空会话泄漏在库里）
-  const draftSessionPromisesRef = useRef(new Map<string, Promise<ChatSession>>());
-
-  const getOrCreateHiddenDraftSession = useCallback(async (groupId?: string | null): Promise<ChatSession> => {
-    const scope = getDraftSessionScope('chat', groupId ?? null);
-
-    const inFlight = draftSessionPromisesRef.current.get(scope);
-    if (inFlight) {
-      return inFlight;
-    }
-
-    const promise = (async () => {
-      const storedDraftId = getStoredDraftSessionId(scope);
-
-      if (storedDraftId) {
-        try {
-          const storedDraft = await invoke<ChatSession | null>('chat_v2_get_session', {
-            sessionId: storedDraftId,
-          });
-          if (storedDraft && getHiddenDraftSessionScope(storedDraft.metadata) === scope) {
-            trackHiddenDraftSessionId(storedDraft.id);
-            return storedDraft;
-          }
-        } catch (error) {
-          console.warn('[ChatV2Page] Failed to reuse hidden draft session:', getErrorMessage(error));
-        }
-        clearHiddenDraftSessionId(scope);
-      }
-
-      return createHiddenDraftSession(groupId);
-    })().finally(() => {
-      draftSessionPromisesRef.current.delete(scope);
-    });
-
-    draftSessionPromisesRef.current.set(scope, promise);
-    return promise;
-  }, [createHiddenDraftSession]);
-
-  const promotingDraftIdsRef = useRef<Set<string>>(new Set());
+  const promotions = useRef(new Map<string, Promise<boolean>>());
   const promoteHiddenDraftSession = useCallback(async (
     sessionId: string,
     metadata: Record<string, unknown> | null | undefined,
     keepActive = true,
   ) => {
     const draftScope = getHiddenDraftSessionScope(metadata);
-    if (!draftScope || promotingDraftIdsRef.current.has(sessionId)) {
-      return false;
-    }
+    if (!draftScope) return false;
+    const existing = promotions.current.get(sessionId);
+    if (existing) return existing;
 
-    promotingDraftIdsRef.current.add(sessionId);
-    try {
-      const nextMetadata = clearHiddenDraftSessionMetadata(metadata);
-      const promotedSession = await invoke<ChatSession>('chat_v2_update_session_settings', {
-        sessionId,
-        settings: { metadata: nextMetadata ?? null },
-      });
-
-      sessionManager.get(sessionId)?.setState({
-        sessionMetadata: nextMetadata,
-      });
-      clearHiddenDraftSessionId(draftScope, sessionId);
-      if (keepActive && currentSessionIdRef.current === sessionId) {
-        persistLastActiveSessionId(sessionId, LAST_SESSION_KEY, {
-          mode: promotedSession.mode,
-          metadata: promotedSession.metadata,
+    const promotion = (async () => {
+      try {
+        const nextMetadata = clearHiddenDraftSessionMetadata(metadata);
+        const promotedSession = await invoke<ChatSession>('chat_v2_update_session_settings', {
+          sessionId,
+          settings: { metadata: nextMetadata ?? null },
         });
+
+        sessionManager.get(sessionId)?.setState({
+          sessionMetadata: nextMetadata,
+        });
+        clearHiddenDraftSessionId(draftScope, sessionId);
+        if (keepActive && currentSessionIdRef.current === sessionId) {
+          persistLastActiveSessionId(sessionId, LAST_SESSION_KEY, {
+            mode: promotedSession.mode,
+            metadata: promotedSession.metadata,
+          });
+        }
+        setSessions((prev) => [promotedSession, ...prev.filter((session) => session.id !== sessionId)]);
+        setTotalSessionCount((prev) => (prev !== null ? prev + 1 : null));
+        if (!promotedSession.groupId) {
+          void loadUngroupedCount();
+        }
+        emitSessionListUpdated();
+        return true;
+      } catch (error) {
+        console.warn('[ChatV2Page] Failed to promote hidden draft session:', getErrorMessage(error));
+        return false;
       }
-      setSessions((prev) => [promotedSession, ...prev.filter((session) => session.id !== sessionId)]);
-      setTotalSessionCount((prev) => (prev !== null ? prev + 1 : null));
-      if (!promotedSession.groupId) {
-        void loadUngroupedCount();
-      }
-      emitSessionListUpdated();
-      return true;
-    } catch (error) {
-      console.warn('[ChatV2Page] Failed to promote hidden draft session:', getErrorMessage(error));
-      return false;
-    } finally {
-      promotingDraftIdsRef.current.delete(sessionId);
-    }
+    })().finally(() => promotions.current.delete(sessionId));
+    promotions.current.set(sessionId, promotion);
+    return promotion;
   }, [LAST_SESSION_KEY, currentSessionIdRef, loadUngroupedCount, setSessions, setTotalSessionCount]);
 
   // 创建新会话（使用全局科目）- 提前定义用于 useMobileHeader
-  const createSession = useCallback(async (groupId?: string) => {
+  const createSession = useCallback(async (
+    groupId?: string,
+    prefill?: NewSessionPrefill & { files?: File[] },
+  ) => {
     // 显式「新会话」意图：递增选择纪元以阻止尚未完成的 loadSessions 覆盖本次操作，
     // 同时清理 lastActiveSessionId，确保刷新时不会违背用户意愿强行跳回旧会话。
     const epoch = ++selectionEpochRef.current;
     clearLastActiveSessionId(LAST_SESSION_KEY);
 
-    const targetGroupId = groupId ?? useStudySpaceStore.getState().activeSpaceId ?? undefined;
+    const initialSpace = useStudySpaceStore.getState().activeSpaceId;
+    const targetGroupId = groupId ?? initialSpace ?? undefined;
     const targetScope = getDraftSessionScope('chat', targetGroupId ?? null);
     const activeId = currentSessionIdRef.current;
     const active = activeId ? sessionManager.peek(activeId)?.getState() : undefined;
-    const sameDraft = getHiddenDraftSessionScope(active?.sessionMetadata) === targetScope;
+    const localPlaceholder = isLocalDraftPlaceholder(activeId);
+    const sameDraft = !localPlaceholder && getHiddenDraftSessionScope(active?.sessionMetadata) === targetScope;
     const draftId = sameDraft ? activeId : getStoredDraftSessionId(targetScope);
-    const draft = draftId ? sessionManager.peek(draftId)?.getState() : undefined;
-    const hasDraft = draft && (draft.inputValue.trim() || draft.attachments.length || draft.unsentDrafts?.length
-      || draft.pendingContextRefs.some((ref) => !ref.isSticky && !ref.autoLoaded));
-    if (sameDraft && !hasDraft) {
-      return;
-    }
-
-    setIsLoading(true);
+    let delivered = false;
+    let loading = false;
+    const stale = () => epoch !== selectionEpochRef.current || prefill?.signal?.aborted
+      || useStudySpaceStore.getState().activeSpaceId !== initialSpace;
+    const occupied = (id: string) => {
+      const state = sessionManager.peek(id)?.getState();
+      const local = prefill && globalSessionDraftLru.getDraft(id);
+      return Boolean(state?.inputValue || state?.attachments.length || state?.unsentDrafts?.length
+        || state?.pendingContextRefs.some((ref) => !ref.isSticky && !ref.autoLoaded)
+        || (prefill && (local?.text || local?.attachments.length || local?.pastedPills.length
+          || readComposerDraft(id) || readPastedContents(id).length)));
+    };
+    const canFill = (id: string) => {
+      const state = sessionManager.getOrCreate(id).getState();
+      return !prefill?.signal?.aborted && !occupied(id) && !state.messageOrder.length
+        && state.sessionStatus === 'idle' && !state.activeBlockIds.size
+        && getAdapterErrorFlag(id)?.code !== 'session_load_failed';
+    };
+    const fill = (id: string) => {
+      if (!prefill || !canFill(id)) return;
+      const store = sessionManager.getOrCreate(id);
+      awaitChatPrefillRender(id, prefill, () => {
+        // 输入框未确认前取消，只撤回这次写进空草稿的原文。用户的编辑和发送优先。
+        const state = store.getState();
+        if (sessionManager.peek(id) !== store || state.inputValue !== prefill.content
+          || state.sessionStatus !== 'idle' || state.messageOrder.length || state.attachments.length
+          || state.unsentDrafts?.length || state.pendingContextRefs.some((ref) => !ref.isSticky && !ref.autoLoaded)) return;
+        const local = globalSessionDraftLru.getDraft(id);
+        if (local?.text === prefill.content && !local.pastedPills.length && !local.attachments.length) {
+          globalSessionDraftLru.deleteDraft(id);
+        }
+        if (readComposerDraft(id) === prefill.content) writeComposerDraft(id, '');
+        state.setInputValue('');
+      });
+      if (prefill.content) store.getState().setInputValue(prefill.content);
+      if (prefill.files?.length) queueChatInputFiles(id, prefill.files);
+      delivered = true;
+    };
     try {
-      // Explicit new-chat intent must never inherit the previous draft. Keep the old one
-      // reachable from the session list, and keep it open if saving/promoting fails.
+      if (stale()) return;
+      // 恢复结束后再次核对草稿归属，避免覆盖已变更的会话。
+      if (prefill && draftId) {
+        if (isLocalDraftPlaceholder(draftId)) return;
+        const store = sessionManager.getOrCreate(draftId);
+        if (!store.getState().isDataLoaded) {
+          await restoreDraftSession(store, prefill.signal);
+        }
+        if (stale() || sessionManager.peek(draftId) !== store || !store.getState().isDataLoaded
+          || getAdapterErrorFlag(draftId)?.code === 'session_load_failed'
+          || getHiddenDraftSessionScope(store.getState().sessionMetadata) !== targetScope) return;
+      }
+      const draft = draftId ? sessionManager.peek(draftId)?.getState() : undefined;
+      const hasDraft = draftId && occupied(draftId);
+      if (sameDraft && !hasDraft && activeId) {
+        fill(activeId);
+        return;
+      }
+
+      loading = true;
+      setIsLoading(true);
       if (draftId && draft && hasDraft && getHiddenDraftSessionScope(draft.sessionMetadata) === targetScope) {
-        await draft.saveSession();
-        if (epoch !== selectionEpochRef.current) return;
-        if (!await promoteHiddenDraftSession(draftId, draft.sessionMetadata, false)) {
-          showGlobalNotification('error', t('page.createSessionFailed'));
+        const existing = promotions.current.get(draftId);
+        if (!existing) await draft.saveSession();
+        if (stale()) return;
+        const promoted = await (existing ?? promoteHiddenDraftSession(draftId, draft.sessionMetadata, false));
+        if (stale()) return;
+        if (!promoted) {
+          if (!prefill?.files) showGlobalNotification('error', t('page.createSessionFailed'));
           return;
         }
       }
-      if (epoch !== selectionEpochRef.current) return;
-      const session = await getOrCreateHiddenDraftSession(targetGroupId);
-      if (epoch !== selectionEpochRef.current) return;
+      const request = getOrCreateHiddenDraftSession(targetGroupId);
+      const session = localPlaceholder
+        ? await awaitWithTimeout(request, STARTUP_DRAFT_FALLBACK_TIMEOUT_MS)
+        : await request;
+      if (stale()) return;
+      // 查询期间用户可能添加了附件、引用或输入。拒绝时保持当前选择。
+      if (prefill && !canFill(session.id)) return;
       setCurrentSessionId(session.id);
+      if (currentSessionIdRef.current === session.id) fill(session.id);
       requestChatInputFocus(session.id);
     } catch (error) {
       console.error('[ChatV2Page] Failed to create session:', getErrorMessage(error));
-      showGlobalNotification('error', t('page.createSessionFailed'));
+      if (!prefill?.files) showGlobalNotification('error', t('page.createSessionFailed'));
     } finally {
-      setIsLoading(false);
+      if (!delivered && prefill?.files && !stale()) {
+        showGlobalNotification('error', t('page.createAnalysisSessionFailed'));
+      }
+      if (loading) setIsLoading(false);
+      if (!delivered) prefill?.onPrefillResult?.(false);
     }
   }, [
     LAST_SESSION_KEY,
     currentSessionIdRef,
     promoteHiddenDraftSession,
-    getOrCreateHiddenDraftSession,
     selectionEpochRef,
     setCurrentSessionId,
     setIsLoading,
     t,
   ]);
 
-  // P1-06: 创建分析模式会话
-  // 打开文件对话框让用户选择图片，然后创建 analysis 模式会话
+  // 分析插件已退役。把原图交给指定会话的输入框，沿用附件上传、重试和草稿恢复。
+  const analysisPicker = useRef<AbortController | null>(null);
+  useEffect(() => () => analysisPicker.current?.abort(), []);
   const createAnalysisSession = useCallback(async () => {
+    if (analysisPicker.current) return;
+    const controller = new AbortController();
+    analysisPicker.current = controller;
+    const epoch = selectionEpochRef.current;
+    const sourceId = currentSessionIdRef.current;
+    const space = useStudySpaceStore.getState().activeSpaceId;
     try {
-      // 打开文件对话框选择图片
-      const selected = await dialogOpen({
-        multiple: true,
-        directory: false,
-        filters: [
-          {
-            name: 'Images',
-            extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'],
-          },
-        ],
-      });
-
-      // 用户取消选择
-      if (!selected || (Array.isArray(selected) && selected.length === 0)) {
-        console.log('[ChatV2Page] No images selected for analysis session');
+      const files = await pickWebViewFiles(
+        true,
+        buildFileAccept(ATTACHMENT_IMAGE_TYPES, ATTACHMENT_IMAGE_EXTENSIONS),
+        { signal: controller.signal },
+      );
+      if (!files.length || controller.signal.aborted || epoch !== selectionEpochRef.current
+        || sourceId !== currentSessionIdRef.current || space !== useStudySpaceStore.getState().activeSpaceId) return;
+      if (files.length > ATTACHMENT_MAX_COUNT || files.some((file) =>
+        !file.size || file.size > ATTACHMENT_IMAGE_MAX_SIZE
+        || !(ATTACHMENT_IMAGE_TYPES.includes(file.type)
+          || ((!file.type || file.type === 'application/octet-stream') && isAttachmentImageName(file.name))))) {
+        showGlobalNotification('warning', t('page.analysisImagesInvalid', {
+          count: ATTACHMENT_MAX_COUNT,
+          size: formatFileSize(ATTACHMENT_IMAGE_MAX_SIZE),
+        }));
         return;
       }
 
-      // 确保 selected 是数组
-      const imagePaths = Array.isArray(selected) ? selected : [selected];
-
-      setIsLoading(true);
-
-      // 读取图片并转换为 base64
-      const images: string[] = [];
-      for (const path of imagePaths) {
-        try {
-          const bytes = await TauriAPI.readFileAsBytes(path);
-          // 🔒 审计修复: 分块编码 base64，避免 String.fromCharCode(...bytes) 对大文件栈溢出
-          // 原代码对 >1MB 文件触发 RangeError: Maximum call stack size exceeded
-          const CHUNK_SIZE = 0x8000; // 32KB chunks
-          let binary = '';
-          for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-            const chunk = bytes.subarray(i, i + CHUNK_SIZE);
-            binary += String.fromCharCode.apply(null, Array.from(chunk));
-          }
-          const base64 = btoa(binary);
-          // 根据文件扩展名确定 MIME 类型
-          const ext = path.split('.').pop()?.toLowerCase() || 'png';
-          const mimeType = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : `image/${ext}`;
-          images.push(`data:${mimeType};base64,${base64}`);
-        } catch (error) {
-          console.error('[ChatV2Page] Failed to read image:', path, error);
-        }
-      }
-
-      if (images.length === 0) {
-        console.error('[ChatV2Page] Failed to read any images');
-        setIsLoading(false);
-        return;
-      }
-
-      // 创建 analysis 模式会话，并传递图片作为初始化配置
-      const session = await createSessionWithDefaults({
-        mode: 'analysis',
-        title: t('page.analysis_session_title'),
-        metadata: {
-          initConfig: {
-            images,
-          },
-        },
-        initConfig: {
-          images,
-        },
+      await createSession(space ?? undefined, {
+        content: t('page.analysisPrompt'),
+        files,
+        signal: controller.signal,
       });
-
-      setSessions((prev) => [session, ...prev]);
-      emitSessionListUpdated();
-      setTotalSessionCount((prev) => (prev !== null ? prev + 1 : null));
-      void loadUngroupedCount();
-      setCurrentSessionId(session.id);
-
-      console.log('[ChatV2Page] Created analysis session:', session.id, 'with', images.length, 'images');
     } catch (error) {
-      console.error('[ChatV2Page] Failed to create analysis session:', getErrorMessage(error));
-      showGlobalNotification('error', t('page.createAnalysisSessionFailed'));
+      console.error('[ChatV2Page] Failed to select images:', getErrorMessage(error));
+      if (!controller.signal.aborted) showGlobalNotification('error', t('page.createAnalysisSessionFailed'));
     } finally {
-      setIsLoading(false);
+      analysisPicker.current = null;
     }
-  }, [loadUngroupedCount, setCurrentSessionId, setIsLoading, setSessions, setTotalSessionCount, t]);
+  }, [createSession, currentSessionIdRef, selectionEpochRef, t]);
 
   // ========== 移动端状态 ==========
   // 🚀 性能优化：使用 useDeferredValue 实现乐观更新
@@ -370,13 +363,12 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       || earlyNewSessionIntentRef.current
       || pendingNavAtStart !== null;
 
-    const initialActiveSpaceId = useStudySpaceStore.getState().activeSpaceId;
-    const initialDraftGroupId = initialActiveSpaceId !== INBOX_SPACE_ID ? initialActiveSpaceId : null;
+    const initialDraftGroupId = useStudySpaceStore.getState().activeSpaceId;
 
     // ★ 性能（首屏瀑布消除）：无待恢复历史会话（或已有显式新会话/导航意图）时，
     // 启动 draft 获取与列表加载并行发起；有待恢复会话时延迟到确实回退时再创建，
     // 避免每次刷新恢复历史会话都多发一次后端 draft IPC。
-    let draftSessionPromise: Promise<ChatSession> | null = shouldEagerlyPrepareDraft
+    const draftSessionPromise: Promise<ChatSession> | null = shouldEagerlyPrepareDraft
       ? getOrCreateHiddenDraftSession(initialDraftGroupId)
       : null;
     // 列表加载失败走 catch 分支时，这里的错误由下方 await 统一处理；
@@ -386,6 +378,58 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     const hasActiveUserChoice = () =>
       selectionEpochRef.current !== startSelectionEpoch
       || currentSessionIdRef.current !== null;
+
+    // 会话列表失败和正常启动共用一次草稿请求。选择空间不会改变会话选择纪元，
+    // 因此每次跨过 IPC 都要重新确认归属，旧空间返回的草稿只留在它自己的缓存里。
+    const openStartupDraft = async (preferRecent: boolean, explicitNew: boolean) => {
+      while (!hasActiveUserChoice()) {
+        const groupId = useStudySpaceStore.getState().activeSpaceId;
+        if (preferRecent && !explicitNew) {
+          const fallback = pickFallbackResumableSessionId(useSessionListStore.getState().sessions, groupId);
+          if (fallback) {
+            setCurrentSessionId(fallback);
+            return;
+          }
+        }
+        const request = draftSessionPromise && groupId === initialDraftGroupId
+          ? draftSessionPromise
+          : getOrCreateHiddenDraftSession(groupId);
+        let draft: ChatSession | undefined;
+        try {
+          draft = await awaitWithTimeout(request, STARTUP_DRAFT_FALLBACK_TIMEOUT_MS);
+        } catch (error) {
+          console.warn('[ChatV2Page] Failed to create startup draft session:', getErrorMessage(error));
+        }
+        if (hasActiveUserChoice()) return;
+        if (useStudySpaceStore.getState().activeSpaceId !== groupId) {
+          preferRecent = true;
+          continue;
+        }
+        const target = draft?.id ?? pickFallbackResumableSessionId(useSessionListStore.getState().sessions, groupId);
+        if (target) {
+          setCurrentSessionId(target);
+          return;
+        }
+
+        const placeholderId = `draft_local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const placeholder = sessionManager.getOrCreate(placeholderId, { mode: 'chat' });
+        placeholder.setState({
+          groupId,
+          sessionMetadata: buildHiddenDraftSessionMetadata(null, getDraftSessionScope('chat', groupId)),
+        });
+        setCurrentSessionId(placeholderId);
+        // 超时请求晚到时，只可替换原空间里尚未被编辑的占位会话。
+        request.then((resolved) => {
+          const state = placeholder.getState();
+          if (currentSessionIdRef.current === placeholderId && useStudySpaceStore.getState().activeSpaceId === groupId
+            && !state.messageOrder.length && !state.inputValue && !state.attachments.length
+            && !state.pendingContextRefs.length && !state.unsentDrafts?.length) {
+            setCurrentSessionId(resolved.id);
+          }
+        }).catch(() => {});
+        return;
+      }
+    };
 
     try {
       // Sidebar and page join one cached/in-flight list request. Counts are
@@ -444,127 +488,44 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
       // 若当前处于特定学习空间且 lastActiveSessionId 属于其它空间，优先恢复当前空间内的会话，
       // 避免冷启动把对话拉回旧空间。
       if (!sessionToSelect && !hasExplicitNewSessionIntent && !hasPendingSessionNav) {
-        const activeSpaceId = useStudySpaceStore.getState().activeSpaceId;
-        const findResumableInActiveSpace = (): string | null => {
-          if (activeSpaceId === INBOX_SPACE_ID) return null;
-          const match = allSessions.find(
-            (session) => session.groupId === activeSpaceId && isResumableSession(session),
-          );
-          return match?.id ?? null;
-        };
-
         const storedId = readLastActiveSessionId(LAST_SESSION_KEY);
-        if (storedId) {
-          const inList = allSessions.find((session) => session.id === storedId);
-          if (inList) {
-            const resolved = resolveStartupResumableSessionId(allSessions, LAST_SESSION_KEY);
-            if (
-              resolved &&
-              activeSpaceId !== INBOX_SPACE_ID &&
-              (inList.groupId ?? null) !== activeSpaceId
-            ) {
-              sessionToSelect = findResumableInActiveSpace();
-            } else {
-              sessionToSelect = resolved;
-            }
-          } else {
-            const fetched = await invoke<ChatSession | null>('chat_v2_get_session', {
-              sessionId: storedId,
-            }).catch(() => null);
-            if (hasActiveUserChoice()) {
-              return;
-            }
-            if (fetched && isResumableSession(fetched)) {
+        let stored = allSessions.find((session) => session.id === storedId);
+        if (storedId && !stored) {
+          try {
+            const fetched = await invoke<ChatSession | null>('chat_v2_get_session', { sessionId: storedId });
+            if (hasActiveUserChoice()) return;
+            if (fetched?.id === storedId && isResumableSession(fetched)) {
+              stored = fetched;
               setSessions((prev) => (prev.some((item) => item.id === fetched.id) ? prev : [fetched, ...prev]));
-              if (
-                activeSpaceId !== INBOX_SPACE_ID &&
-                (fetched.groupId ?? null) !== activeSpaceId
-              ) {
-                sessionToSelect = findResumableInActiveSpace();
-              } else {
-                sessionToSelect = fetched.id;
-              }
             } else {
-              sessionToSelect =
-                findResumableInActiveSpace() ??
-                resolveStartupResumableSessionId(allSessions, LAST_SESSION_KEY);
+              clearLastActiveSessionIdIfMatches(storedId, LAST_SESSION_KEY);
             }
+          } catch (error) {
+            // 暂时读不到历史记录不能证明它已删除，保留下次启动的恢复机会。
+            console.warn('[ChatV2Page] Failed to verify last session:', getErrorMessage(error));
+            if (hasActiveUserChoice()) return;
           }
-        } else if (activeSpaceId !== INBOX_SPACE_ID) {
-          sessionToSelect = findResumableInActiveSpace();
+        } else if (stored && !isResumableSession(stored)) {
+          clearLastActiveSessionIdIfMatches(storedId, LAST_SESSION_KEY);
+          stored = undefined;
         }
-      }
-
-      // 3. 回退行为：进入隐藏 draft（首次启动、显式新建，或上次会话已删除/归档）。它不进入左侧列表，只有首条消息后才转正。
-      if (!sessionToSelect) {
         const activeSpaceId = useStudySpaceStore.getState().activeSpaceId;
-        const draftGroupId = activeSpaceId !== INBOX_SPACE_ID ? activeSpaceId : null;
-        try {
-          if (!draftSessionPromise || draftGroupId !== initialDraftGroupId) {
-            draftSessionPromise = getOrCreateHiddenDraftSession(draftGroupId);
-          }
-          const draftSession = await awaitWithTimeout(draftSessionPromise, STARTUP_DRAFT_FALLBACK_TIMEOUT_MS);
-          sessionToSelect = draftSession.id;
-        } catch (e) {
-          console.warn('[ChatV2Page] Failed to create startup draft session:', e);
-          sessionToSelect = pickFallbackResumableSessionId(allSessions);
-          if (!sessionToSelect) {
-            const scope = getDraftSessionScope('chat', null);
-            const placeholderId = `draft_local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-            const placeholderStore = sessionManager.getOrCreate(placeholderId, { mode: 'chat' });
-            placeholderStore.setState({
-              sessionMetadata: buildHiddenDraftSessionMetadata(null, scope),
-            });
-            trackHiddenDraftSessionId(placeholderId);
-            sessionToSelect = placeholderId;
-            // If the timed-out draft IPC eventually resolves while the placeholder is still
-            // active and untouched, seamlessly upgrade to the persisted hidden draft session.
-            draftSessionPromise?.then((resolvedDraft) => {
-              const state = placeholderStore.getState();
-              const isUntouched = currentSessionIdRef.current === placeholderId
-                && state.messageOrder.length === 0
-                && state.inputValue.trim().length === 0
-                && state.attachments.length === 0
-                && state.pendingContextRefs.length === 0;
-              if (isUntouched) {
-                setCurrentSessionId(resolvedDraft.id);
-              }
-            }).catch(() => {});
-          }
+        if (stored && (activeSpaceId === INBOX_SPACE_ID || stored.groupId === activeSpaceId)) {
+          sessionToSelect = stored.id;
+        } else if (activeSpaceId !== INBOX_SPACE_ID) {
+          sessionToSelect = pickFallbackResumableSessionId(allSessions, activeSpaceId);
         }
       }
 
-      // 二次竞态保护：await draft 期间用户可能已主动切换或点击新建
-      if (hasActiveUserChoice()) {
-        return;
+      if (sessionToSelect) {
+        setCurrentSessionId(sessionToSelect);
+      } else {
+        await openStartupDraft(false, hasExplicitNewSessionIntent || hasPendingSessionNav);
       }
-
-      setCurrentSessionId(sessionToSelect);
     } catch (error) {
       console.error('[ChatV2Page] Failed to load sessions:', getErrorMessage(error));
       showGlobalNotification('error', t('page.loadSessionsFailed'));
-      // 列表查询失败时绝不把用户留在空白暗色画布：优先复用已缓存会话或已就绪的隐藏 draft
-      if (!hasActiveUserChoice()) {
-        const cachedSessions = useSessionListStore.getState().sessions;
-        const fallbackId = !earlyNewSessionIntentRef.current
-          ? pickFallbackResumableSessionId(cachedSessions)
-          : null;
-        if (fallbackId) {
-          setCurrentSessionId(fallbackId);
-        } else {
-          try {
-            const draft = await awaitWithTimeout(
-              draftSessionPromise ?? getOrCreateHiddenDraftSession(),
-              STARTUP_DRAFT_FALLBACK_TIMEOUT_MS,
-            );
-            if (!hasActiveUserChoice()) {
-              setCurrentSessionId(draft.id);
-            }
-          } catch (draftError) {
-            console.warn('[ChatV2Page] Fallback draft creation after list failure also failed:', draftError);
-          }
-        }
-      }
+      await openStartupDraft(true, earlyNewSessionIntentRef.current || peekPendingChatNavigation() !== null);
     } finally {
       setIsInitialLoading(false);
     }
@@ -572,7 +533,6 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     LAST_SESSION_KEY,
     currentSessionIdRef,
     earlyNewSessionIntentRef,
-    getOrCreateHiddenDraftSession,
     selectionEpochRef,
     setCurrentSessionId,
     setIsInitialLoading,
@@ -590,65 +550,61 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     }
   }, [t]);
 
-  // ========== 🔧 P1修复：基于消息数量判断是否为空对话 ==========
-  // 问题：原逻辑基于标题判断，但标题是后端异步生成的，导致有消息也不能新建
-  // 修复：监听当前会话 store 的消息数量，有消息则可新建对话
-  // 删除会话：Codex-style active/archive/permanent-delete 模型中，删除即永久删除
-  // 🔧 P1-005 修复：使用 ref 获取最新状态，避免闭包竞态条件
+  const beginSessionReplacement = useCallback(() => {
+    const removed = currentSessionIdRef.current;
+    setCurrentSessionId(null);
+    const epoch = selectionEpochRef.current;
+    // With a standalone React state setter the render can still be pending.
+    return () => selectionEpochRef.current === epoch &&
+      (currentSessionIdRef.current === null || currentSessionIdRef.current === removed);
+  }, [currentSessionIdRef, selectionEpochRef, setCurrentSessionId]);
+
   const deleteSession = useCallback(
     async (sessionId: string) => {
+      if (deleting.current.has(sessionId)) return;
+      deleting.current.add(sessionId);
       const isDeletingSuperSession = sessionId === getSuperAgentSessionId();
+      const epoch = selectionEpochRef.current;
+      const canReplace = () => deleting.current.has(sessionId)
+        && currentSessionIdRef.current === sessionId && selectionEpochRef.current === epoch;
       try {
         await invoke('chat_v2_delete_session', { sessionId });
-        setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+        // A second deletion can resolve before React commits the first list update.
+        sessionsRef.current = sessionsRef.current.filter(item => item.id !== sessionId);
+        commitSessionRemoval(sessionId, 'delete', setSessions, LAST_SESSION_KEY);
         emitSessionListUpdated();
-        setTotalSessionCount((prev) => (prev !== null ? prev - 1 : null));
+        setTotalSessionCount(prev => prev === null ? null : Math.max(0, prev - 1));
         void loadUngroupedCount();
 
-        // 🔧 P1-28: 如果删除的是 localStorage 中保存的会话，清理它
-        clearLastActiveSessionIdIfMatches(sessionId, LAST_SESSION_KEY);
-
-        // 删除 Super-agent 会话：后端已停止其后台任务并新建空的 Super-agent 会话
-        // （经 super_session_changed 广播新 id）；拉取最新状态，正停在旧会话时切到新会话。
-        if (isDeletingSuperSession) {
-          const replacementId = (await useSuperAgentEnabledStore.getState().refresh())?.sessionId ?? null;
-          if (replacementId && replacementId !== sessionId) {
-            setCurrentSessionId((prevId) => (prevId === sessionId ? replacementId : prevId));
-            return;
-          }
+        const stillSelected = isDeletingSuperSession && canReplace() ? beginSessionReplacement() : canReplace;
+        const selectReplacement = (id: string | null) =>
+          setCurrentSessionId(previous => previous === sessionId || previous === null ? id : previous);
+        const replacementId = isDeletingSuperSession
+          ? (await useSuperAgentEnabledStore.getState().refresh())?.sessionId
+          : null;
+        if (!stillSelected()) return;
+        if (replacementId && replacementId !== sessionId) {
+          selectReplacement(replacementId);
+          return;
         }
-
-        // 如果删除的是当前会话，切换到下一个
-        // 使用 sessionsRef.current 获取最新状态，避免闭包中使用过时的 sessions
-        const remaining = sessionsRef.current.filter((s) => s.id !== sessionId);
-        if (remaining.length === 0) {
-          try {
-            const draftSession = await getOrCreateHiddenDraftSession();
-            setSessions([]);
-            setTotalSessionCount(0);
-            setUngroupedSessionCount(0);
-            setCurrentSessionId(draftSession.id);
-          } catch (e) {
-            console.warn('[ChatV2Page] Failed to create replacement draft session:', e);
-            setCurrentSessionId(null);
-          }
-        } else {
-          setCurrentSessionId((prevId) => {
-            if (prevId === sessionId) {
-              return remaining[0].id;
-            }
-            return prevId;
-          });
-        }
+        await replaceRemovedSession({
+          isCurrent: stillSelected,
+          beginWaiting: isDeletingSuperSession ? undefined : beginSessionReplacement,
+          sessions: () => sessionsRef.current,
+          pendingRemoval: deleting.current,
+          getDraft: getOrCreateHiddenDraftSession,
+          select: selectReplacement,
+        });
       } catch (error) {
         console.error('[ChatV2Page] Failed to delete session:', getErrorMessage(error));
         showGlobalNotification('error', t('page.deleteSessionFailed'));
+      } finally {
+        deleting.current.delete(sessionId);
       }
     },
-    // 不再依赖 currentSessionId 和 sessions，使用 ref 和函数式更新
     [
-      getOrCreateHiddenDraftSession, loadUngroupedCount, LAST_SESSION_KEY, sessionsRef,
-      setCurrentSessionId, setSessions, setTotalSessionCount, setUngroupedSessionCount, t,
+      loadUngroupedCount, LAST_SESSION_KEY, sessionsRef, currentSessionIdRef, selectionEpochRef, beginSessionReplacement,
+      setCurrentSessionId, setSessions, setTotalSessionCount, t,
     ]
   );
 
@@ -665,6 +621,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     loadSessions,
     loadMoreSessions,
     deleteSession,
+    beginSessionReplacement,
     getOrCreateHiddenDraftSession,
     promoteHiddenDraftSession,
     handleViewAgentSession,

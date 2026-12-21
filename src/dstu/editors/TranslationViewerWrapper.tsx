@@ -29,6 +29,7 @@ import {
 import type { EditorProps, CreateEditorProps } from '../editorTypes';
 import { dstu } from '../api';
 import {
+  mergeTranslationContentIntoNode,
   parseTranslationContent,
   type TranslationContentMeta,
 } from '../adapters/translationDstuAdapter';
@@ -37,6 +38,8 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { IconSwap } from '@/components/ui/IconSwap';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { alignTexts } from '@/translation/segmentation';
 
@@ -83,6 +86,7 @@ const CopyIconButton: React.FC<{ text: string; label: string; copiedLabel: strin
   label,
   copiedLabel,
 }) => {
+  const { t } = useTranslation(['translation']);
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -97,9 +101,10 @@ const CopyIconButton: React.FC<{ text: string; label: string; copiedLabel: strin
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(() => setCopied(false), 2000);
     } catch (error: unknown) {
-      console.error('[TranslationViewer] Copy failed:', error);
+      setCopied(false);
+      showGlobalNotification('error', t('translation:errors.copy_failed', { error: getErrorMessage(error) }));
     }
-  }, [text]);
+  }, [text, t]);
 
   return (
     <DsButton
@@ -187,7 +192,9 @@ export const TranslationViewerWrapper: React.FC<EditorProps | CreateEditorProps>
     }
 
     const parsed = parseTranslationContent(contentResult.value);
-    const nodeMeta = nodeResult.ok ? (nodeResult.value.metadata ?? {}) : {};
+    const node = nodeResult.ok ? nodeResult.value : null;
+    // 使用工作台相同的 v2 清空语义；v1 才从节点补回缺省设置。
+    const nodeMeta = node ? mergeTranslationContentIntoNode(node, parsed).metadata ?? {} : {};
 
     // 正文 meta 优先，节点 metadata 兜底
     const glossary = parsed.meta?.glossary
@@ -196,7 +203,7 @@ export const TranslationViewerWrapper: React.FC<EditorProps | CreateEditorProps>
     setState({
       status: 'ready',
       data: {
-        title: nodeResult.ok ? nodeResult.value.name : null,
+        title: node?.name ?? null,
         source: parsed.source,
         translated: parsed.translated,
         srcLang: normalizeLang(parsed.meta?.srcLang ?? (nodeMeta.srcLang as string | undefined)),

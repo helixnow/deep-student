@@ -91,7 +91,12 @@ export function recomputeStateWithConn(
       relapse_count = excluded.relapse_count`,
     [conceptKey, state.score, state.streak, state.total, state.wrongCount, state.lastSignalAt,
       subject, errorTag, status, masteredAt, relapseCount]);
-  } catch {
+  } catch (error) {
+    // The short upsert is only for schemas predating the lifecycle columns.
+    // Retrying a failed write on a migrated database can commit half a verdict.
+    if (db.all<{ name: string }>('PRAGMA table_info(mastery_states)').some(row => row.name === 'subject')) {
+      throw appError('Database', `upsert mastery_states: ${errorText(error)}`);
+    }
     try {
       db.run(`INSERT INTO mastery_states (concept_key, score, streak, total, wrong_count, last_signal_at)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(concept_key) DO UPDATE SET
@@ -234,7 +239,7 @@ export function overview(db: SqlExecutor): { conceptCount: number; weakCount: nu
 }
 export function recentWrongSummary(db: SqlExecutor, concept: string, limit: number): string {
   const rows = db.all<{ item_id: string; created_at: string }>(`SELECT item_id, created_at FROM mastery_events
-    WHERE concept_key = ?1 AND outcome = 'wrong' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT ?2`, [concept, limit]);
+    WHERE concept_key = ?1 AND outcome = 'wrong' AND deleted_at IS NULL ORDER BY created_at DESC, id DESC LIMIT ?2`, [concept, limit]);
   return `concept=${concept}; recent wrongs: ${rows.length ? rows.map(r => `${r.item_id}@${r.created_at}`).join(', ') : '(none)'}`;
 }
 export function listEvents(db: SqlExecutor, concept: string, limit: number): MasteryEvent[] {

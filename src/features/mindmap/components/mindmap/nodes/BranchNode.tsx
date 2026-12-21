@@ -2,15 +2,17 @@ import React, { useCallback, useContext, useRef, useState, useSyncExternalStore 
 import { Handle, Position, NodeProps, Node } from '@xyflow/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
-import { Minus, Plus, TreeStructure } from '@phosphor-icons/react';
+import { ColumnsPlusRight, Minus, Plus, RowsPlusBottom, TreeStructure } from '@phosphor-icons/react';
 import { NodeContent } from './NodeContent';
 import { useNodeHeightObserver } from './useNodeHeightObserver';
 import { pickDefined } from './styleUtils';
 import {
+  useMindMapStore,
   useMindMapStoreApi,
   type MindMapStoreApi,
   type MindMapStoreState,
 } from '../../../store';
+import { getCachedNodeIndex } from '../../../store/mindmapStoreHelpers';
 import {
   MindMapThemeContext,
   useMindMapDarkMode,
@@ -22,6 +24,7 @@ import { getBranchColor } from '../../../constants/colors';
 import { getSearchResultIdSet } from '../../../utils/searchFilter';
 import {
   parseNodeDecorations,
+  resolveNodeShowCheckbox,
   type NodeDecorations,
 } from '../../../utils/nodeDecorations';
 import {
@@ -171,14 +174,6 @@ function resolveNodeDecorations(node: MindMapNode): NodeDecorations | null {
         ...(node.href != null ? { href: node.href } : {}),
       });
   return parseNodeDecorations(key);
-}
-
-function resolveNodeShowCheckbox(node: MindMapNode): boolean {
-  const topLevelFlag = (node as MindMapNode & { showCheckbox?: unknown }).showCheckbox === true;
-  const styleFlag = node.style?.showCheckbox;
-  return styleFlag === false
-    ? false
-    : Boolean(styleFlag) || topLevelFlag || typeof node.completed === 'boolean';
 }
 
 function resolveUnifiedMetaForNode(
@@ -486,6 +481,43 @@ const STRUCTURE_CLASS_I18N_KEY: Record<SubtreeStructureClass, string> = {
   fishbone: 'layouts.fishbone',
 };
 
+// 仅已选分支需要订阅焦点。放在节点主订阅里会在 React Flow 同步选中态前额外渲染新旧节点。
+function AddSiblingButton({ nodeId, horizontal }: {
+  nodeId: string;
+  horizontal: boolean;
+}) {
+  const t = useMindMapTranslate();
+  const storeApi = useMindMapStoreApi();
+  const visible = useMindMapStore(state =>
+    state.focusedNodeId === nodeId && state.selection.length <= 1 &&
+    state.viewRootId !== nodeId && state.document.root.id !== nodeId
+  );
+  if (!visible) return null;
+  const handleAddSibling = (event: React.MouseEvent) => {
+    event.stopPropagation();
+    const state = storeApi.getState();
+    const tree = getCachedNodeIndex(state.document.root);
+    const parent = tree.parentById.get(nodeId);
+    const index = tree.indexById.get(nodeId);
+    if (!parent || index === undefined || state.viewRootId === nodeId) return;
+    const newId = state.addNode(parent.id, index + 1);
+    if (newId) state.setEditingNodeId(newId);
+  };
+  return (
+    <DsButton
+      variant="ghost"
+      size="icon"
+      iconOnly
+      onClick={handleAddSibling}
+      className="mm-action-btn mm-action-btn--sibling !w-[22px] !h-[22px] !min-w-0 !min-h-0 !p-0"
+      aria-label={t('contextMenu.addSibling')}
+      title={t('node.addSiblingShortcut')}
+    >
+      {horizontal ? <ColumnsPlusRight size={16} weight="bold" /> : <RowsPlusBottom size={16} weight="bold" />}
+    </DsButton>
+  );
+}
+
 const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
   data,
   selected,
@@ -627,16 +659,28 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
       e.stopPropagation();
       const state = storeApi.getState();
       const newId = state.addNode(nodeId);
-      if (newId) {
-        state.setFocusedNodeId(newId);
-        state.setEditingNodeId(newId);
-      }
+      if (newId) state.setEditingNodeId(newId);
     },
     [nodeId, storeApi],
   );
 
+  // Chromium 会把靠近按钮的触摸吸附到按钮，合成 click 时甚至已改写坐标。
+  // 只在按下按钮时核对一次原始落点，节点正文的点击继续冒泡给画布。
+  const touchedBody = useRef(false);
+  const handleCollapsePointerDown = useCallback((e: React.PointerEvent<HTMLButtonElement>) => {
+    const button = e.currentTarget;
+    const hit = e.pointerType === 'touch'
+      ? button.ownerDocument.elementFromPoint(e.clientX, e.clientY)
+      : null;
+    touchedBody.current = Boolean(hit && !button.contains(hit) && nodeRef.current?.contains(hit));
+  }, []);
+
   const handleToggleCollapse = useCallback(
     (e: React.MouseEvent) => {
+      if (touchedBody.current && e.detail !== 0) {
+        touchedBody.current = false;
+        return;
+      }
       e.stopPropagation();
       storeApi.getState().toggleCollapse(nodeId);
     },
@@ -801,6 +845,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
         dimmedBySpotlight && 'mm-spotlight-dimmed',
       )}
       data-node-chrome={isUnderlineNode ? 'underline' : 'box'}
+      data-deep-branch={data.level > 2 || undefined}
       data-has-bg={hasCustomBg ? 'true' : undefined}
       data-node-editing={isEditing ? 'true' : undefined}
       data-mastery-status={activeMasteryStatus}
@@ -835,9 +880,11 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
             !selected && !isCollapsed ? 'invisible group-hover:visible' : 'visible',
           )}
           style={COLLAPSE_BTN_STYLE_BY_POS[sourcePos] ?? COLLAPSE_BTN_STYLE_BY_POS.right}
+          data-side={sourcePos}
         >
           <button
             type="button"
+            onPointerDown={handleCollapsePointerDown}
             onClick={handleToggleCollapse}
             disabled={isEmbed}
             aria-label={
@@ -846,7 +893,7 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
                 : t('actions.collapse')
             }
             className={cn(
-              'mm-collapse-btn border',
+              'mm-collapse-btn nodrag border',
               isCollapsed
                 ? 'is-collapsed min-w-5 h-5 px-1 rounded-full border-[var(--mm-border)] bg-[var(--mm-bg-elevated)] hover:bg-[var(--mm-bg-hover)]'
                 : 'w-5 h-5 bg-transparent hover:bg-[var(--mm-bg-hover)] border-transparent hover:border-[var(--mm-border)]',
@@ -913,7 +960,8 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
           <div
             className={cn(
               "mm-node-actions nodrag nopan",
-              isEditing
+              (sourcePos === 'left' || sourcePos === 'right') && 'flex-col',
+              isEditing || isEditingNote
                 ? 'invisible pointer-events-none'
                 : selected
                   ? 'visible pointer-events-auto'
@@ -933,6 +981,12 @@ const BranchNodeComponent: React.FC<NodeProps<Node<BranchNodeData>>> = ({
             >
               <Plus className="w-3.5 h-3.5" />
             </DsButton>
+            {selected && !isEditing && !isEditingNote && (
+              <AddSiblingButton
+                nodeId={nodeId}
+                horizontal={sourcePos === 'top' || sourcePos === 'bottom'}
+              />
+            )}
           </div>
         )}
 

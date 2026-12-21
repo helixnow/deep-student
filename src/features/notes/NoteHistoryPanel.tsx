@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { GearSix, LinkSimple } from '@phosphor-icons/react';
 import { DsDialog } from '@/components/ui/DsDialog';
@@ -43,9 +43,10 @@ function message(error: unknown): string {
 
 /** Independent modal: timeline -> immutable preview & diff -> restore as copy or overwrite. */
 export function NoteHistoryPanel({ noteId, open, onOpenChange, ...host }: NoteHistoryPanelProps) {
+  const { t } = useTranslation('notes');
   // Keyed content cancels stale note/open-session results, including close/reopen.
   return (
-    <DsDialog open={open} onOpenChange={onOpenChange} maxWidth="max-w-5xl" className="h-[min(86vh,780px)]">
+    <DsDialog open={open} onOpenChange={onOpenChange} aria-label={t('history.title')} maxWidth="max-w-5xl" className="h-[min(86dvh,780px)]">
       {open && <HistoryContent key={noteId} noteId={noteId} {...host} />}
     </DsDialog>
   );
@@ -61,7 +62,8 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
   const [selected, setSelected] = useState<NoteHistoryRevision | null>(null);
   const [loading, setLoading] = useState(true);
   const [reading, setReading] = useState(false);
-  const [restoring, setRestoring] = useState(false);
+  const [restoreTarget, setRestoreTarget] = useState<'copy' | 'current' | null>(null);
+  const restoring = restoreTarget !== null;
   const [savingRetention, setSavingRetention] = useState(false);
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [confirmRelease, setConfirmRelease] = useState(false);
@@ -81,6 +83,14 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
   const request = useRef(0);
   const mutationLock = useRef(false);
   const listEpoch = useRef(0);
+  const [listAttempt, setListAttempt] = useState(0);
+  const overwriteTrigger = useRef<HTMLButtonElement>(null);
+  const releaseTrigger = useRef<HTMLButtonElement>(null);
+  const cancelAction = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (confirmOverwrite || confirmRelease) cancelAction.current?.focus();
+  }, [confirmOverwrite, confirmRelease]);
 
   useEffect(() => {
     active.current = true;
@@ -88,6 +98,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
     let cancelled = false;
     setLoading(true); setItems([]); setCursor(null); setSelected(null);
     setReading(false); setError(null); setConfirmRelease(false); setRetentionNotice(null);
+    setRestoredCurrent(false); setCreated(null);
     setConfirmOverwrite(false); setCurrent(null); setShowDiff(false); setSelection(undefined);
     NotesAPI.historyList(noteId, null, 30, pinnedOnly).then(page => {
       if (cancelled) return;
@@ -95,7 +106,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
     }).catch(e => { if (!cancelled) setError(message(e)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; active.current = false; request.current++; };
-  }, [noteId, pinnedOnly]);
+  }, [noteId, pinnedOnly, listAttempt]);
 
   async function loadMore() {
     if (loading || cursor === null || mutationLock.current) return;
@@ -148,7 +159,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
 
   async function restoreCopy() {
     if (!selected || mutationLock.current) return;
-    mutationLock.current = true; setRestoring(true); setError(null); setRetentionNotice(null);
+    mutationLock.current = true; setRestoreTarget('copy'); setError(null); setRetentionNotice(null);
     try {
       const node = await NotesAPI.historyRestoreCopy(noteId, selected.version_id, selection);
       if (!active.current) return;
@@ -160,12 +171,25 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
         if (active.current) { setItems(page.items); setCursor(page.next_cursor); }
       } catch { if (active.current) setError(t('history.refresh_failed')); }
     } catch (e) { if (active.current) setError(message(e)); }
-    finally { mutationLock.current = false; if (active.current) setRestoring(false); }
+    finally { mutationLock.current = false; if (active.current) setRestoreTarget(null); }
   }
 
-  const selectedText = selected ? (selection
-    ? selected.content_md.split('\n').slice(selection.start_line - 1, selection.end_line).join('\n')
-    : selected.content_md) : '';
+  const selectionSource = selection ? selected?.content_md : undefined;
+  const selectedLines = useMemo(() => selectionSource?.split('\n'), [selectionSource]);
+  const selectedText = useMemo(() => {
+    if (!selection || !selectedLines) return selected?.content_md ?? '';
+    const text = selectedLines.slice(selection.start_line - 1, selection.end_line).join('\n');
+    return selection.end_line < selectedLines.length ? text.replace(/\r$/, '') : text;
+  }, [selection, selectedLines, selected]);
+  const differences = useMemo(() => {
+    if (!showDiff || !current) return [];
+    // Entirely different imports can take quadratic time to compare. Fall
+    // back to showing both complete bodies when a line diff is too costly.
+    return diffLines(current.content_md, selectedText, { timeout: 100 }) ?? [
+      { value: current.content_md, removed: true, added: false },
+      { value: selectedText, removed: false, added: true },
+    ];
+  }, [showDiff, current, selectedText]);
   const supported = selected?.format_version === 1 && (
     (selected.content_format === 'markdown-legacy' && ['markdown-v1', 'markdown-v1+ds-columns-v1'].includes(selected.serializer_version)) ||
     (selected.content_format === 'markdown-blocks' && ['blocks-v1', 'blocks-v1+ds-columns-v1'].includes(selected.serializer_version)));
@@ -186,21 +210,24 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
 
   async function overwriteCurrent() {
     if (!selected || !current || !beforeOverwrite || !supported || mutationLock.current) return;
-    mutationLock.current = true; setRestoring(true); setError(null);
+    mutationLock.current = true; setRestoreTarget('current'); setError(null); setRetentionNotice(null);
     try {
       const overwrite = async () => {
         if (!await beforeOverwrite() || !active.current) return;
         const node = await NotesAPI.historyRestoreCurrent(noteId, selected.version_id, current.updated_at, selection, noteHostCoordinator.getLeaseAuth(noteId));
+        if (active.current) {
+          setConfirmOverwrite(false); setRestoredCurrent(true); setCurrent(null); setShowDiff(false);
+          setSelected(previous => previous ? { ...previous, pinned: true } : null);
+        }
         await onRestoredCurrent?.(node);
         if (!active.current) return;
-        setConfirmOverwrite(false); setRestoredCurrent(true); setCurrent(null); setShowDiff(false);
         const page = await NotesAPI.historyList(noteId, null, 30, pinnedOnly);
         if (active.current) { setItems(page.items); setCursor(page.next_cursor); }
       };
       if (withOverwrite) await withOverwrite(overwrite);
       else await overwrite();
     } catch (e) { if (active.current) { setError(message(e)); setConfirmOverwrite(false); setCurrent(null); } }
-    finally { mutationLock.current = false; if (active.current) setRestoring(false); }
+    finally { mutationLock.current = false; if (active.current) setRestoreTarget(null); }
   }
 
   async function retentionPolicy(save: boolean) {
@@ -214,9 +241,9 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
   }
 
   return (
-    <section className="flex h-full max-h-[86vh] min-h-0 flex-col" aria-label={t('history.title')}>
+    <section className="flex h-full min-h-0 min-w-0 flex-col overflow-y-auto overscroll-contain [overflow-wrap:anywhere] [&_button:not([role=checkbox])]:max-w-full [&_button]:whitespace-normal [&_button:not([role=checkbox])]:!h-auto [&_button:not([role=checkbox])]:min-h-8" aria-label={t('history.title')}>
       {/* 紧凑单行顶栏：标题 + 只看已保留筛选 + 保留策略齿轮 Popover */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 px-5 py-3 pr-12">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border/60 px-5 py-3 pr-14">
         <div className="min-w-0">
           <h2 className="text-base font-semibold leading-tight text-foreground">{t('history.title')}</h2>
           <p className="mt-0.5 truncate text-xs text-muted-foreground">
@@ -224,8 +251,8 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <label htmlFor={retainedOnlyId} className="inline-flex cursor-pointer items-center gap-2 select-none text-foreground/85">
+        <div className="flex min-w-0 flex-wrap items-center gap-3 text-xs">
+          <label htmlFor={retainedOnlyId} className="inline-flex min-w-0 cursor-pointer items-center gap-2 select-none text-foreground/85">
             <Checkbox
               id={retainedOnlyId}
               checked={pinnedOnly}
@@ -258,7 +285,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                 <span>{t('history.configure_retention', '配置历史保留')}</span>
               </DsButton>
             </PopoverTrigger>
-            <PopoverContent align="end" sideOffset={6} className="w-80 space-y-3 p-3.5 text-xs">
+            <PopoverContent align="end" sideOffset={6} className="max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-2rem)] space-y-3 overflow-y-auto p-3.5 text-xs">
               <div className="space-y-1">
                 <p className="font-medium text-foreground">{t('history.retention_rules')}</p>
                 <p className="leading-relaxed text-muted-foreground">{t('history.retention_help')}</p>
@@ -322,10 +349,15 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
         </div>
       )}
 
-      <div className="grid min-h-0 flex-1 overflow-hidden sm:grid-cols-[232px_minmax(0,1fr)]">
+      <div className="grid min-h-64 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)_minmax(0,2fr)] overflow-hidden sm:min-h-48 sm:grid-cols-[232px_minmax(0,1fr)] sm:grid-rows-[minmax(0,1fr)]">
         {/* 左侧紧凑时间轴（去字节数噪音） */}
         <nav aria-label={t('history.timeline')} className="min-h-0 overflow-y-auto border-b border-border/50 p-2.5 sm:border-r sm:border-b-0">
-          {!loading && items.length === 0 && (
+          {!loading && error && items.length === 0 && (
+            <DsButton size="sm" variant="outline" onClick={() => setListAttempt(value => value + 1)}>
+              {t('common:actions.retry', '重试')}
+            </DsButton>
+          )}
+          {!loading && !error && items.length === 0 && (
             <p className="p-2 text-xs text-muted-foreground">
               {t(pinnedOnly ? (cursor === null ? 'history.no_retained' : 'history.more_retained') : 'history.empty')}
             </p>
@@ -376,7 +408,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
             <>
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-2.5">
                 <div className="min-w-0">
-                  <h3 className="truncate text-base font-semibold text-foreground">{selected.title}</h3>
+                  <h3 className="text-base font-semibold text-foreground">{selected.title}</h3>
                   {(() => {
                     const visibleTags = selected.tags.filter((tag) => !isInternalSystemNoteTag(tag));
                     return visibleTags.length > 0 ? (
@@ -387,8 +419,8 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                   })()}
                 </div>
 
-                <div className="flex items-center gap-1.5">
-                  <div className="inline-flex items-center rounded-md border border-border/60 bg-muted/30 p-0.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <div className="inline-flex min-w-0 flex-wrap items-center rounded-md border border-border/60 bg-muted/30 p-0.5">
                     <DsButton
                       variant="ghost"
                       size="sm"
@@ -466,7 +498,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                   aria-label={t('history.diff_preview', '恢复差异预览')}
                   className="whitespace-pre-wrap break-words rounded-lg border border-[var(--notes-hairline,hsl(var(--border)))] bg-card p-3 font-mono text-xs leading-5"
                 >
-                  {diffLines(current.content_md, selectedText).map((part, index) => (
+                  {differences.map((part, index) => (
                     <span
                       key={index}
                       className={cn(
@@ -535,13 +567,13 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
                             aria-label={t('history.end_line', '结束行')}
                             type="number"
                             min={selection.start_line}
-                            max={selected.content_md.split('\n').length}
+                            max={selectedLines?.length}
                             value={selection.end_line}
                             disabled={busy}
                             onChange={e => {
                               setSelection({
                                 ...selection,
-                                end_line: Math.max(selection.start_line, Math.min(selected.content_md.split('\n').length, Math.trunc(Number(e.target.value)))),
+                                end_line: Math.max(selection.start_line, Math.min(selectedLines!.length, Math.trunc(Number(e.target.value)))),
                               });
                               setConfirmOverwrite(false);
                               setCreated(null);
@@ -571,14 +603,15 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
 
       {confirmOverwrite && current && (
         <div role="group" aria-label={t('history.overwrite_title', '确认覆盖当前笔记')} className="space-y-2 border-t border-border/60 bg-muted/25 px-5 py-3 text-xs">
+          <p className="font-medium"><bdi>{current.title}</bdi> → <bdi>{selected?.title}</bdi></p>
           <p className="text-foreground/90">
             {t('history.overwrite_warning', '将用上方预览内容覆盖整篇当前笔记（选段模式也替换整篇）。确认后先处理编辑草稿，并保留覆盖前的完整版本；当前内容若已变化则停止恢复。')}
           </p>
-          <div className="flex justify-end gap-2">
-            <DsButton variant="ghost" size="sm" disabled={busy} onClick={() => setConfirmOverwrite(false)}>
+          <div className="flex flex-wrap justify-end gap-2">
+            <DsButton ref={cancelAction} variant="ghost" size="sm" disabled={busy} onClick={() => { setConfirmOverwrite(false); overwriteTrigger.current?.focus(); }}>
               {t('history.cancel_overwrite', '取消覆盖')}
             </DsButton>
-            <DsButton size="sm" disabled={busy || !supported} onClick={() => void overwriteCurrent()}>
+            <DsButton size="sm" disabled={busy || !supported} aria-busy={restoreTarget === 'current'} onClick={() => void overwriteCurrent()}>
               {t('history.confirm_overwrite', '保留当前版本并覆盖')}
             </DsButton>
           </div>
@@ -588,8 +621,8 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
       {confirmRelease && selected && (
         <div role="group" aria-label={t('history.release_title')} className="space-y-2 border-t border-border/60 bg-muted/25 px-5 py-3 text-xs">
           <p className="text-foreground/90">{t('history.release_warning', { title: selected.title })}</p>
-          <div className="flex justify-end gap-2">
-            <DsButton variant="ghost" size="sm" disabled={savingRetention} onClick={() => setConfirmRelease(false)}>
+          <div className="flex flex-wrap justify-end gap-2">
+            <DsButton ref={cancelAction} variant="ghost" size="sm" disabled={savingRetention} onClick={() => { setConfirmRelease(false); releaseTrigger.current?.focus(); }}>
               {t('history.cancel_release')}
             </DsButton>
             <DsButton size="sm" disabled={savingRetention} onClick={() => void setRetention(false)}>
@@ -599,16 +632,18 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
         </div>
       )}
 
-      <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-border/60 px-5 py-3">
+      <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border/60 px-5 py-3">
         <DsButton
+          ref={releaseTrigger}
           variant="ghost"
           size="sm"
-          disabled={!selected || loading || reading || restoring || savingRetention || confirmRelease}
+          disabled={!selected || busy || confirmOverwrite}
           onClick={() => selected?.pinned ? setConfirmRelease(true) : void setRetention(true)}
         >
           {savingRetention ? t('history.saving_retention') : t(selected?.pinned ? 'history.release_retention' : 'history.keep_version')}
         </DsButton>
         <DsButton
+          ref={overwriteTrigger}
           variant="ghost"
           size="sm"
           disabled={!selected || !supported || busy || confirmRelease || !beforeOverwrite || !onRestoredCurrent}
@@ -619,10 +654,10 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
         </DsButton>
         <DsButton
           size="sm"
-          disabled={!selected || !supported || busy || confirmRelease || !!created}
+          disabled={!selected || !supported || busy || confirmRelease || confirmOverwrite || !!created}
           onClick={() => void restoreCopy()}
         >
-          {restoring ? t('history.restoring') : t('history.restore_copy')}
+          {restoreTarget === 'copy' ? t('history.restoring') : t('history.restore_copy')}
         </DsButton>
       </footer>
     </section>

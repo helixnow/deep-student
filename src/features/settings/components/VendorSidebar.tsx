@@ -28,6 +28,7 @@ import { useTouchFriendlyDndSensors, SHELL_SAFE_AUTO_SCROLL } from '@/hooks/useT
 import { CaretRight, DotsSixVertical, Plus } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { cn } from '@/lib/utils';
 import { ProviderIcon, getProviderBadgeChromeStyle } from '@/components/ui/ProviderIcon';
 import {
@@ -117,12 +118,15 @@ const SortableVendorRow: React.FC<SortableVendorRowProps> = ({
     disabled: isSmallScreen,
   });
 
-  // P2-9 键盘激活：桌面端 Space/方向键被 dnd 拖拽占用（先转发给 dnd 监听器），仅补 Enter；
-  // 移动端拖拽关闭（无 attributes/listeners，需补 role/tabIndex），Enter/Space 都可激活
+  // dnd-kit also treats Enter as a drag activator. Reserve Enter for
+  // selecting a row, and leave Space/arrows/drop to the keyboard sensor.
   const onRowKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' || (isSmallScreen && e.key === ' ')) {
+    if (e.defaultPrevented || isComposingKeyEvent(e)) return;
+    if (!isDragging && (e.key === 'Enter' || (isSmallScreen && e.key === ' '))) {
       e.preventDefault();
       onSelect();
+    } else if (!isSmallScreen) {
+      listeners?.onKeyDown?.(e);
     }
   };
 
@@ -130,16 +134,9 @@ const SortableVendorRow: React.FC<SortableVendorRowProps> = ({
     <div
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      {...(isSmallScreen
-        ? { role: 'button' as const, tabIndex: 0, onKeyDown: onRowKeyDown }
-        : {
-            ...attributes,
-            ...listeners,
-            onKeyDown: (e: React.KeyboardEvent) => {
-              (listeners?.onKeyDown as ((ev: React.KeyboardEvent) => void) | undefined)?.(e);
-              onRowKeyDown(e);
-            },
-          })}
+      {...(isSmallScreen ? { role: 'button', tabIndex: 0 } : { ...attributes, ...listeners })}
+      aria-current={isActive ? 'true' : undefined}
+      onKeyDown={onRowKeyDown}
       onClick={onSelect}
       className={cn(
         'px-3 py-2 text-left w-full flex items-center gap-2 group',
@@ -173,7 +170,7 @@ const SortableVendorRow: React.FC<SortableVendorRowProps> = ({
       <div className="flex-1 min-w-0 text-left">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <span className="truncate">{vendorDisplayName}</span>
+            <span className="min-w-0 [overflow-wrap:anywhere]">{vendorDisplayName}</span>
           </div>
           <div className="flex items-center gap-1.5">
             {modelCount > 0 && (

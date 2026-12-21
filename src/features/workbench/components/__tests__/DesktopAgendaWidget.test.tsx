@@ -1,6 +1,6 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { TodoAgendaSnapshot } from '../../apps/system/todoAgendaSource';
 
 const mocks = vi.hoisted(() => ({
@@ -11,12 +11,23 @@ const mocks = vi.hoisted(() => ({
     error: null,
     updatedAt: Date.now(),
   } as TodoAgendaSnapshot,
+  navigation: {
+    workspaceView: 'todos',
+    activeListId: 'list-a',
+    selectedItemId: null as string | null,
+    filter: { view: 'all', search: '' },
+  },
   activateDetailed: vi.fn(async () => ({ delivered: true, result: { handled: true } })),
   activate: vi.fn(async () => true),
   complete: vi.fn(async () => undefined),
 }));
 
-vi.mock('../../apps/system/todoAgendaSource', () => ({
+vi.mock('@/features/todo/stores/useTodoStore', () => ({
+  useTodoStore: { getState: () => mocks.navigation },
+}));
+
+vi.mock('../../apps/system/todoAgendaSource', async original => ({
+  ...await original<typeof import('../../apps/system/todoAgendaSource')>(),
   getTodoAgendaSnapshot: () => mocks.snapshot,
   subscribeTodoAgenda: () => () => undefined,
   completeTodoAgendaItem: mocks.complete,
@@ -36,6 +47,10 @@ describe('DesktopAgendaWidget', () => {
     mocks.activate.mockClear();
     mocks.activateDetailed.mockClear();
     mocks.complete.mockClear();
+    mocks.navigation = {
+      workspaceView: 'todos', activeListId: 'list-a', selectedItemId: null,
+      filter: { view: 'all', search: '' },
+    };
     const today = formatLocalDateKey(new Date());
     mocks.snapshot = {
       lists: [{
@@ -78,6 +93,69 @@ describe('DesktopAgendaWidget', () => {
       action: 'focusItem',
       payload: { itemId: 'item-a' },
     }));
+  });
+
+  it('同日连续打开两项，首项迟到的清单回执不会抢走新详情', async () => {
+    const other = { ...mocks.snapshot.items[0], id: 'item-b', title: '复习英语', dueTime: '21:00' };
+    mocks.snapshot = { ...mocks.snapshot, items: [...mocks.snapshot.items, other] };
+    let finish!: () => void;
+    mocks.activateDetailed.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ delivered: true, result: { handled: true } });
+    }));
+    render(<DesktopAgendaWidget />);
+    fireEvent.click(screen.getByText('复习线性代数'));
+    await act(async () => { fireEvent.click(screen.getByText('复习英语')); });
+    await act(async () => finish());
+    expect(mocks.activate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      action: 'focusItem', payload: { itemId: 'item-b' },
+    }));
+  });
+
+  it.each(['删除', '快加', '退出'])('等清单时重复点击后%s，不再打开旧事项', async action => {
+    let finish!: () => void;
+    const loading = new Promise<{ delivered: boolean; result: { handled: boolean } }>(resolve => {
+      finish = () => resolve({ delivered: true, result: { handled: true } });
+    });
+    mocks.activateDetailed.mockImplementation(async () => loading);
+    try {
+      const { unmount } = render(<DesktopAgendaWidget />);
+      const item = screen.getByText('复习线性代数');
+      fireEvent.click(item);
+      fireEvent.click(item);
+      if (action === '删除') mocks.snapshot = { ...mocks.snapshot, items: [] };
+      if (action === '快加') fireEvent.click(screen.getByRole('button', { name: '添加日程' }));
+      if (action === '退出') unmount();
+      await act(async () => finish());
+      expect(mocks.activate).not.toHaveBeenCalled();
+      expect(mocks.activateDetailed).toHaveBeenCalledTimes(action === '快加' ? 2 : 1);
+    } finally {
+      mocks.activateDetailed.mockResolvedValue({ delivered: true, result: { handled: true } });
+    }
+  });
+
+  it('清单未送达时不把聚焦命令交给其它窗口，仍可重试', async () => {
+    mocks.activateDetailed.mockResolvedValueOnce({ delivered: false, result: { handled: false } });
+    render(<DesktopAgendaWidget />);
+    const item = screen.getByText('复习线性代数');
+    await act(async () => { fireEvent.click(item); });
+    expect(mocks.activate).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(item); });
+    expect(mocks.activate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['选择另一项', '换清单', '切视图', '搜索'])('清单加载时待办窗口%s，不再抢回焦点', async action => {
+    let finish!: () => void;
+    mocks.activateDetailed.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ delivered: true, result: { handled: true } });
+    }));
+    render(<DesktopAgendaWidget />);
+    fireEvent.click(screen.getByText('复习线性代数'));
+    if (action === '选择另一项') mocks.navigation.selectedItemId = 'item-b';
+    if (action === '换清单') mocks.navigation.activeListId = 'list-b';
+    if (action === '切视图') mocks.navigation.filter.view = 'today';
+    if (action === '搜索') mocks.navigation.filter.search = '英语';
+    await act(async () => finish());
+    expect(mocks.activate).not.toHaveBeenCalled();
   });
 
   it('支持直接完成和按选中日期快速添加', async () => {

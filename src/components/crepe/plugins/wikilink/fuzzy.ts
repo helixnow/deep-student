@@ -49,7 +49,15 @@ export function fuzzyMatchNotes(
   query: string,
   maxResults: number,
 ): WikilinkNoteCandidate[] {
-  const normalizedQuery = normalizeWikiLinkTitle(query);
+  return fuzzyMatchNormalizedNotes(notes, normalizeWikiLinkTitle(query), maxResults);
+}
+
+/** 补全与精确标题判重共用同一个标准化查询。 */
+export function fuzzyMatchNormalizedNotes(
+  notes: readonly WikilinkNoteCandidate[],
+  normalizedQuery: string,
+  maxResults: number,
+): WikilinkNoteCandidate[] {
   const tokens = normalizedQuery ? normalizedQuery.split(/\s+/).filter(Boolean) : [];
   const ranked: Array<{ note: WikilinkNoteCandidate; rank: number }> = [];
   const seen = new Set<string>();

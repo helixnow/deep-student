@@ -26,9 +26,9 @@ export function compactionStorePort(chatSession: ChatSessionService) {
         FROM chat_v2_sessions s JOIN chat_v2_compactions c ON c.id = s.last_compaction_id WHERE s.id = ?`, [sessionId]) ?? null;
     },
     markAvailableSkillsSnapshotStaleWithConn: () => null,
-    // Full block rows (tool payloads included), as repo.rs get_message_blocks_with_conn returns them.
-    getMessageBlocksWithConn: (_conn: SqlExecutor, messageId: string) =>
-      chatSession.getMessageBlocks(messageId).map((block, blockIndex) => ({ ...block, blockIndex })),
+    // Keep the real batch reader: the minimal persistence fixture omits tool
+    // inputs/outputs, which would change the summary budget and prompt.
+    getHistoryBlocksWithReplayWithConn: chatSession.getHistoryBlocksWithReplayWithConn.bind(chatSession),
   };
 }
 

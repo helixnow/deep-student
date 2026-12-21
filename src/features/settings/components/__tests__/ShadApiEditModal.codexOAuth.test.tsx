@@ -70,9 +70,7 @@ describe('ShadApiEditModal Codex OAuth connection test', () => {
   it('opens the protocol menu above the editor surface', async () => {
     renderEditor('api_key');
 
-    // AppSelect 触发器的 aria-label 是 t('app_menu.select_app')；
-    // zh-CN common bundle 未收录该 key，可访问名回退为 key 本身。
-    fireEvent.click(screen.getByRole('button', { name: 'app_menu.select_app' }));
+    fireEvent.click(screen.getByRole('button', { name: 'API 协议' }));
 
     await waitFor(() => {
       const menu = screen.getByRole('menu');

@@ -464,6 +464,20 @@
   color: hsl(var(--destructive));
 }
 
+/* A failed index request leaves the local rows in place, even on a short screen. */
+.notes-search-overlay-results-scroll + .notes-search-overlay-message {
+  min-height: 0;
+  max-height: 84px;
+  padding: 6px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  text-align: start;
+  font-size: var(--font-size-xs);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
 .notes-search-overlay-open-error {
   flex: 0 0 auto;
   max-height: 96px;
@@ -529,6 +543,13 @@
 .notes-search-overlay-load-more:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+.notes-search-overlay-count {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
 }
 
 .notes-search-overlay-footer {

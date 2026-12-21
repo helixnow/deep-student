@@ -978,6 +978,8 @@ export interface Commands {
     args: {
       sessionId: string;
       messageId: string;
+      streamRequestId?: string;
+      streamGeneration?: number;
     };
     result: null;
     error: string;
@@ -1020,6 +1022,7 @@ export interface Commands {
       messageId: string;
       variantId?: string | null;
       options?: Shared.SendOptions | null;
+      streamRequestId?: string;
     };
     result: string;
     error: string;
@@ -1277,8 +1280,13 @@ export interface Commands {
   chat_v2_has_active_stream: {
     args: {
       sessionId: string;
+      includeDetails?: boolean;
     };
-    result: boolean;
+    result: boolean | {
+      streamGeneration: number;
+      messageId?: string;
+      variantId?: string;
+    };
     error: never;
   };
   /** crates/dstu-agent/src/chat_v2/handlers/snapshot_handlers.rs:189 `chat_v2_import_session` */

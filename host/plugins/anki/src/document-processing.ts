@@ -150,16 +150,17 @@ export class DocumentProcessingService {
         anki_generation_options_json: ankiOptionsJson,
       };
 
-      // 保存到数据库
-      try {
-        insertDocumentTask(this.db, task);
-      } catch (error) {
-        throw AppError.database(`保存文档任务失败: ${errorText(error)}`);
-      }
-
       tasks.push(task);
     }
 
+    // 只有全部分段落库后才会启动调度，不能留下没有消费者的半份队列。
+    try {
+      this.db.transaction(tx => {
+        for (const task of tasks) insertDocumentTask(tx, task);
+      });
+    } catch (error) {
+      throw AppError.database(`保存文档任务失败: ${errorText(error)}`);
+    }
     return [documentId, tasks];
   }
 

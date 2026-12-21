@@ -1,12 +1,12 @@
 /** Rust `src/cmd/ocr.rs:566-789` test_ocr_engine. The LLM branch is L02 `testOcrWithEngine`. */
 import { join } from '../../../platform/util/path.ts';
-import { AppError } from '../../../platform/errors/api.ts';
+import { AppError, isAppErrorValue } from '../../../platform/errors/api.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type {
   OcrTestRequest, OcrTestResponse, OcrTestRegion,
 } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
 import { Base64DecodeError, decodeBase64Standard } from './base64.ts';
-import { engineInfoList, parseEngineType, systemOcrPlatformSupported } from './ocr-settings.ts';
+import { engineInfoList, isOcrEngineEnabled, parseEngineType, systemOcrPlatformSupported } from './ocr-settings.ts';
 import type { LlmOcrPages } from '../../llm/api.ts';
 
 export interface OcrEngineTestDeps {
@@ -69,6 +69,9 @@ export async function testOcrEngine(deps: OcrEngineTestDeps, request: OcrTestReq
   if (request.imageBase64.length > 30 * 1024 * 1024) {
     throw new CommandError(AppError.validation('OCR 测试图片过大'));
   }
+  if (request.expected && (!configId || !isOcrEngineEnabled(deps.settings, configId))) {
+    throw new CommandError(AppError.conflict('所选 OCR 引擎已停用或移除，请重新选择'));
+  }
   let imageBytes: Uint8Array;
   try { imageBytes = parseBase64Image(request.imageBase64); }
   catch (error) { throw new CommandError(AppError.validation(`图片解析失败: ${(error as Error).message}`)); }
@@ -91,7 +94,9 @@ export async function testOcrEngine(deps: OcrEngineTestDeps, request: OcrTestReq
     } else {
       if (pages === undefined) throw new CommandError(AppError.configuration('OCR 页面服务不可用'));
       await deps.writeTemp(tempPath, imageBytes);
-      const result = await pages.testOcrWithEngine(tempPath, engineType, configId);
+      const result = request.expected
+        ? await pages.testOcrWithEngine(tempPath, engineType, configId, request.expected)
+        : await pages.testOcrWithEngine(tempPath, engineType, configId);
       outcome = {
         ok: true,
         text: result.text,
@@ -102,6 +107,7 @@ export async function testOcrEngine(deps: OcrEngineTestDeps, request: OcrTestReq
       };
     }
   } catch (error) {
+    if (isAppErrorValue(error) && error.error_type === 'Conflict') throw new CommandError(error);
     outcome = { ok: false, error: String((error as { message?: unknown } | null)?.message ?? error) };
   } finally {
     // M10 TempFileGuard

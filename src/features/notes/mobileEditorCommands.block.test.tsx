@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { EditorState, TextSelection, type Transaction } from '@milkdown/prose/state';
+import { Schema } from '@milkdown/prose/model';
+import { tableNodes } from '@milkdown/prose/tables';
 import { EditorView } from '@milkdown/prose/view';
 import { history, undo, undoDepth } from '@milkdown/prose/history';
 import type { CrepeEditorApi } from '@/components/crepe';
 import { doc, p, textPos, wrap } from '@/components/crepe/__tests__/blockCommandFixtures';
 import { buildMobileEditorCommands, openSlashMenu } from './mobileEditorCommands';
 import { MobileEditorToolbar } from './components/MobileEditorToolbar';
+import { BACK_PRIORITY, handleAndroidBack, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 
 vi.mock('@/components/crepe/features/imageUpload', () => ({
   createImageUploader: vi.fn(), validateImageFile: vi.fn(), pickImageWithTauriDialog: vi.fn(),
@@ -174,6 +177,52 @@ describe('mobile block menu with the real pinned SlashProvider', () => {
     expect(undoDepth(view.state)).toBe(0);
   });
 
+  it.each(['slash', 'blockActions'])('Android back unwinds %s one level at a time before the right panel', async (action) => {
+    const { api, view, dispatch } = editorFixture();
+    const selection = view.state.selection;
+    const rightPanel = vi.fn(() => true);
+    const unregister = registerBackHandler(rightPanel, BACK_PRIORITY.overlay);
+    try {
+      render(<MobileEditorToolbar commands={buildMobileEditorCommands(api)} visible />);
+      const toolbar = document.querySelector<HTMLElement>('.mobile-editor-toolbar')!;
+      toolbar.getClientRects = () => [toolbar.getBoundingClientRect()] as unknown as DOMRectList;
+      fireEvent.click(toolbar.querySelector(action === 'slash' ? '[data-action="insert-toggle"]' : '.mobile-editor-toolbar__expand')!);
+      const menu = await showMenu(() => fireEvent.click(toolbar.querySelector('[data-action="' + action + '"]')!));
+      const group = menu.querySelector<HTMLButtonElement>('[data-group="turn-into"]')!;
+      fireEvent.click(group);
+      expect(menu.querySelector('[data-back]')).not.toBeNull();
+      act(() => { expect(handleAndroidBack()).toBe(true); });
+      expect(group).toHaveAttribute('aria-expanded', 'false');
+      expect(menu.contains(group)).toBe(true);
+      act(() => { expect(handleAndroidBack()).toBe(true); });
+      expect(menu.isConnected).toBe(false);
+      if (action === 'blockActions') {
+        expect(toolbar).toHaveAttribute('data-expanded', 'true');
+        act(() => { expect(handleAndroidBack()).toBe(true); });
+      }
+      expect(toolbar).not.toHaveAttribute('data-expanded');
+      expect(rightPanel).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(view.state.selection).toBe(selection);
+      expect(undoDepth(view.state)).toBe(0);
+      expect(handleAndroidBack()).toBe(true);
+      expect(rightPanel).toHaveBeenCalledOnce();
+    } finally {
+      unregister();
+    }
+  });
+
+  it('disposes a replaced menu and an off-screen editor without swallowing the next back', async () => {
+    const { api, element } = editorFixture();
+    const first = await showMenu(() => openSlashMenu(api));
+    const second = await showMenu(() => buildMobileEditorCommands(api).openBlockActions!());
+    expect(first.isConnected).toBe(false);
+    element.setAttribute('inert', '');
+    await act(async () => { await Promise.resolve(); });
+    expect(second.isConnected).toBe(false);
+    expect(handleAndroidBack()).toBe(false);
+  });
+
   it('disconnecting the editor disposes the open menu', async () => {
     const { api, view, element } = editorFixture();
     await showMenu(() => openSlashMenu(api));
@@ -181,5 +230,98 @@ describe('mobile block menu with the real pinned SlashProvider', () => {
     element.remove();
     await act(async () => { await Promise.resolve(); });
     expect(document.querySelector('.crepe-block-menu')).toBeNull();
+    expect(handleAndroidBack()).toBe(false);
+  });
+});
+
+describe('mobile table undo with ProseMirror history', () => {
+  it.each(['deleteTableRow', 'deleteTableColumn'] as const)('isolates %s and never reverts later typing', command => {
+    const schema = new Schema({ nodes: {
+      doc: { content: 'block+' },
+      paragraph: { group: 'block', content: 'text*', toDOM: () => ['p', 0] },
+      text: {},
+      ...tableNodes({ tableGroup: 'block', cellContent: 'block+', cellAttributes: {} }),
+    } });
+    const makeRow = (a: string, b: string) => schema.node('table_row', null, [a, b].map(value =>
+      schema.node('table_cell', null, schema.node('paragraph', null, schema.text(value)))));
+    // GFM protects the header. Exercise deletion and undo on the first body row.
+    const header = schema.node('table_row', null, [0, 1].map(() =>
+      schema.node('table_header', null, schema.node('paragraph'))));
+    const original = schema.node('doc', null, schema.node('table', null, [header, makeRow('A', 'B'), makeRow('C', 'D')]));
+    const { view, api } = editorFixture();
+    view.updateState(EditorState.create({
+      doc: original,
+      selection: TextSelection.create(original, textPos(original, 'A')),
+      plugins: [history()],
+    }));
+    view.dispatch(view.state.tr.insertText('first'));
+    const before = view.state.doc;
+    const commands = buildMobileEditorCommands(api);
+    const removed = commands[command]!();
+    if (!removed) throw new Error('Missing undo');
+    expect(view.state.doc.textContent).toBe(command === 'deleteTableRow' ? 'CD' : 'BD');
+    expect(undoDepth(view.state)).toBe(2);
+    expect(removed.isCurrent()).toBe(true);
+    removed.undo();
+    expect(view.state.doc.eq(before)).toBe(true);
+    expect(undoDepth(view.state)).toBe(1);
+    const stale = commands[command]!();
+    if (!stale) throw new Error('Missing undo');
+    view.dispatch(view.state.tr.insertText('later'));
+    const edited = view.state.doc;
+    expect(stale.isCurrent()).toBe(false);
+    stale.undo();
+    expect(view.state.doc).toBe(edited);
+    expect(undoDepth(view.state)).toBe(3);
+  });
+});
+
+describe('touch sibling selection', () => {
+  it('extends and reverses without leaving a nested container', () => {
+    const { api, view, original } = editorFixture();
+    const mobile = buildMobileEditorCommands(api);
+    const caret = view.state.selection.head;
+    expect(mobile.canExecute!('select-blocks')).toBe(true);
+    mobile.selectBlocks!('start');
+    expect(mobile.blockSelection!()).toMatchObject({ count: 1, next: false, previous: true });
+    mobile.selectBlocks!('previous');
+    expect(mobile.blockSelection!()).toMatchObject({ count: 2, previous: false, down: false });
+    mobile.selectBlocks!('previous');
+    mobile.selectBlocks!('down');
+    expect(view.state.doc.eq(original)).toBe(true);
+    mobile.selectBlocks!('next');
+    expect(mobile.blockSelection!()?.count).toBe(1);
+    mobile.selectBlocks!('finish');
+    expect(view.state.selection.head).toBe(caret);
+    expect(undoDepth(view.state)).toBe(0);
+  });
+
+  it('preserves the selection and moves the original caret to the new block position', () => {
+    const { api, view, original } = editorFixture();
+    const mobile = buildMobileEditorCommands(api);
+    mobile.selectBlocks!('start');
+    mobile.selectBlocks!('up');
+    expect(mobile.blockSelection!()).toMatchObject({ count: 1, up: false, down: true });
+    expect(view.state.doc.firstChild?.firstChild?.textContent).toBe('target');
+    mobile.selectBlocks!('finish');
+    expect(view.state.selection.head).toBe(textPos(view.state.doc, 'target') + 2);
+    expect(undo(view.state, view.dispatch)).toBe(true);
+    expect(view.state.doc.eq(original)).toBe(true);
+  });
+
+  it('keeps native text and composing selections out of block mode', () => {
+    const { api, view, original } = editorFixture();
+    const mobile = buildMobileEditorCommands(api);
+    const start = textPos(original, 'target');
+    const sel = TextSelection.create(original, start, start + 2);
+    view.dispatch(view.state.tr.setSelection(sel));
+    expect(mobile.blockSelection!()).toBeNull();
+    mobile.selectBlocks!('start');
+    expect(view.state.selection.eq(sel)).toBe(true);
+    view.dispatch(view.state.tr.setSelection(TextSelection.create(original, start)));
+    vi.spyOn(view, 'composing', 'get').mockReturnValue(true);
+    mobile.selectBlocks!('start');
+    expect(mobile.blockSelection!()).toBeNull();
+    expect(view.state.selection.empty).toBe(true);
   });
 });

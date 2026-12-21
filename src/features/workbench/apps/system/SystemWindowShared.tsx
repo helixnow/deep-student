@@ -16,6 +16,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { SidebarSimple, X } from '@phosphor-icons/react';
+import { dispatchBackEscape, hasOpenRadixOverlayBesides, registerBackHandler } from '@/platform/navigation/backHandlers';
+import { isBackTargetActive } from '@/platform/navigation/backTarget';
 import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -241,12 +243,37 @@ export const WorkbenchSidebarLayout: React.FC<WorkbenchSidebarLayoutProps> = ({
     return undefined;
   }, [compact, drawerOpen]);
 
+  // 抽屉常驻挂载，只在实际打开时入栈。受控回调更新不能把它移到后开的确认框上方。
+  const setDrawerOpenRef = useRef(setDrawerOpen);
+  useLayoutEffect(() => { setDrawerOpenRef.current = setDrawerOpen; }, [setDrawerOpen]);
+  useEffect(() => {
+    if (!compact || !drawerOpen) return;
+    return registerBackHandler(() => {
+      const drawer = drawerRef.current;
+      if (!isBackTargetActive(drawer) || hasOpenRadixOverlayBesides(null)) return false;
+      const focus = document.activeElement;
+      if (focus && drawer.contains(focus) && focus.closest('[data-wb-drawer-escape]')) {
+        dispatchBackEscape(focus);
+      } else {
+        setDrawerOpenRef.current(false);
+      }
+      return true;
+    });
+  }, [compact, drawerOpen]);
+
   const handleEscape = useCallback((event: Event) => {
     const e = event as KeyboardEvent;
     // 已在处理中的 Escape（内层菜单/弹层已消费）不再关抽屉；IME 取消也不关。
     if (compact && drawerOpen && e.key === 'Escape' && !e.defaultPrevented && !isComposingKeyEvent(e)) {
-      // 捕获阶段比行内编辑器和 portal 菜单的 keydown 先执行，先把 Esc 交给焦点所在层。
-      if (e.target instanceof Element && e.target.closest('[data-app-menu-id], [data-wb-drawer-escape]')) return;
+      // 多窗均在 document 捕获，后台窗口和被 Select 遮住的抽屉必须让行。
+      const drawer = drawerRef.current;
+      if (!isBackTargetActive(drawer) || hasOpenRadixOverlayBesides(null)) return;
+      if (e.target instanceof Element) {
+        // 菜单进场时焦点可能还在触发器，等内层处理本次 Escape。
+        if (e.target.closest('[data-app-menu-id], .app-menu-trigger[aria-expanded="true"], [data-wb-drawer-escape]')) return;
+        const dialog = e.target.closest('[role="dialog"], [role="alertdialog"]');
+        if (dialog && dialog !== drawer) return;
+      }
       e.preventDefault();
       e.stopPropagation();
       setDrawerOpen(false);

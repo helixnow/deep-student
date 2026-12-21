@@ -5,6 +5,7 @@
  */
 
 import DOMPurify from 'dompurify';
+import { replaceClozeDeletions } from '../../../../contracts/anki-cloze';
 
 /**
  * 格式化日期显示
@@ -39,12 +40,8 @@ export function renderClozeText(text: string): string {
 
   // Replace cloze syntax with HTML spans
   // We need to escape the content but keep the span tags
-  const processedText = text.replace(
-    /\{\{c(\d+)::([\s\S]*?)\}\}/g,
-    (_match, _clozeNum, body: string) => {
-      // 剥离 ::hint 提示部分（Anki 语法 {{cN::answer::hint}}），只高亮答案本身
-      const hintIndex = body.lastIndexOf("::");
-      const content = hintIndex === -1 ? body : body.slice(0, hintIndex);
+  const processedText = replaceClozeDeletions(text, null,
+    ({ answer: content }) => {
       // Escape only the content inside cloze markers
       const escapedContent = content
         .replace(/&/g, "&amp;")

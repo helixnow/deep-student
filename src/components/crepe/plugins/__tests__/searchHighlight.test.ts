@@ -336,6 +336,10 @@ describe('P0-7 wikilink / mention atom projection and debounced docChanged updat
         { from: 5, to: 6, captures: ['Alpha'] },
         { from: 11, to: 12, captures: ['微积分笔记'] },
       ]);
+      // Labels can be found independently. Replacement must never consume
+      // surrounding prose along with only part of the linked object.
+      expect(collectSearchMatches(doc, 'See Alp')).toEqual([]);
+      expect(await collectSearchMatchesAsync(doc, 'pha and', { useRegex: true })).toEqual([]);
       // Image remains an explicit \uFFFC barrier so matches never jump across it
       expect(collectSearchMatches(doc, '微积分笔记张三')).toEqual([]);
 

@@ -2,7 +2,7 @@
  * StatusBar / StatusBarItems（SB1 壳 + SB2 信号项 + SB3 今日节律）
  * ---------------------------------------------------------------------------
  * 32px 三栏对称玻璃顶条：左栏菜单、居中阶段切换器、右栏单色状态与时钟。
- * 粗指针下通过 ::after 扩展 44×44px 热区，不撑破 32px 物理栏高。
+ * 粗指针下通过 ::after 扩展 44px 纵向热区，不撑破 32px 物理栏高。
  */
 
 .wb-menubar {
@@ -13,7 +13,7 @@
   height: var(--wb-menubar-height, 32px);
   z-index: var(--wb-z-menubar, 9050);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(var(--wb-menubar-trailing-min, 0), 1fr);
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
   gap: 8px;
   padding: 0 12px;
@@ -54,13 +54,7 @@
 }
 
 .wb-menubar[data-chrome-inset='windows'] {
-  /* Keep the stage centered until the clock and native buttons need more than half. */
-  --wb-menubar-trailing-min: max-content;
   padding-right: 6px;
-}
-
-.wb-menubar[data-chrome-inset='windows'] .wb-menubar-leading {
-  max-width: 100%;
 }
 
 .wb-menubar[data-chrome-inset='windows'] .wb-menubar-trailing {
@@ -68,11 +62,7 @@
 }
 
 .wb-menubar[data-chrome-inset='windows'] .wb-menubar-status-slot {
-  /* Only the variable-length status list may scroll. Keep menus and window actions reachable. */
   max-width: max(20vw, 100vw - 560px);
-  overflow-x: auto;
-  scroll-padding-inline: 12px;
-  scrollbar-width: none;
 }
 
 .wb-menubar[data-chrome-inset='windows'] .wb-menubar-drag-region {
@@ -106,6 +96,7 @@
 }
 
 .wb-menubar-leading {
+  max-width: 100%;
   min-width: 0;
   justify-self: start;
 }
@@ -117,10 +108,19 @@
 }
 
 .wb-menubar-status-slot {
+  /* Only the variable-length status list may scroll. Reserve both menu triggers and the clock. */
+  max-width: max(20vw, 100vw - 500px);
+  overflow-x: auto;
+  scroll-padding-inline: 12px;
+  scrollbar-width: none;
   display: inline-flex;
   align-items: center;
   gap: 2px;
   pointer-events: none;
+}
+
+.wb-menubar-status-slot > button {
+  flex-shrink: 0;
 }
 
 .wb-menubar-item {
@@ -332,6 +332,13 @@
   display: flex;
   flex-direction: column;
   gap: 0;
+  max-height: calc(100dvh - var(--wb-menubar-height, 32px) - 76px - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.wb-menubar-agenda > * {
+  flex-shrink: 0;
 }
 
 .wb-menubar-agenda-item {
@@ -517,8 +524,11 @@
     var(--wb-ease-overshoot, cubic-bezier(0.34, 1.28, 0.64, 1)) both;
 }
 
-.wb-menubar-cc-flyout {
+.wb-menubar-flyout.wb-glass.wb-menubar-cc-flyout {
   width: min(316px, calc(100vw - 24px));
+  max-height: calc(100dvh - var(--wb-menubar-height, 32px) - 16px - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 /* 顶部 2×2 快捷磁贴：轻透单层表面，撤除多层描边与内高光 */
@@ -895,13 +905,21 @@
     display: none;
   }
 
+  .wb-menubar-status-slot {
+    max-width: max(44px, 100vw - 202px);
+    scroll-padding-inline: 2px;
+  }
+
+  .wb-menubar[data-macos-chrome='integrated'] .wb-menubar-status-slot {
+    max-width: max(44px, 100vw - 270px);
+  }
+
   .wb-menubar[data-chrome-inset='windows'] .wb-menubar-status-slot {
-    /* Without search or the clock, reserve just the compact menu and window actions. */
-    max-width: max(40px, 100vw - 280px);
+    max-width: max(44px, 100vw - 280px);
   }
 }
 
-/* ==== 触屏命中区（pointer: coarse）：保持 32px 栏高，伪元素扩 44×44px ==== */
+/* ==== 触屏命中区（pointer: coarse）：保持 32px 栏高，纵向扩至 44px，横向不抢相邻按钮 ==== */
 
 @media (pointer: coarse) {
   .wb-menubar-item {
@@ -913,7 +931,7 @@
     position: absolute;
     top: 50%;
     left: 50%;
-    width: max(100%, 44px);
+    width: 100%;
     height: 44px;
     transform: translate(-50%, -50%);
   }
@@ -925,7 +943,7 @@
   .wb-menubar-window-controls [data-shell-window-button]::after {
     content: '';
     position: absolute;
-    inset: -9px -6px;
+    inset: -9px 0;
   }
 
   .wb-menubar-agenda-item,

@@ -9,6 +9,8 @@ import { deleteUnusedMaterials } from '../repository/management.ts';
 // boundary-allow cross-plugin-impl: L11 真实题目仓储，验证 history 写入
 import { QuestionRepo } from '../../vfs-repos/repository/questions.ts';
 import { vfsTestPorts, vfsTestServices } from './support/vfs-ports.ts';
+// boundary-allow cross-plugin-impl: exercise material index invalidation with the real L11 index-state owner
+import { bindRealOwner } from '../../vfs-index/tests/support/real-owner.ts';
 import { fakeMasteryService } from './support/mastery.ts';
 import type {
   CreateQuestionParams, Question, QuestionBankStructure, GroupDeleteResult, QuestionMaterial,
@@ -20,6 +22,7 @@ const questionRepo = new QuestionRepo();
 async function fixture() {
   const { storage, base } = await createMigratedStorage('qbank-management-');
   const db = storage.database('vfs');
+  bindRealOwner(db);
   const host = await createTestHost({
     plugins: [qbank],
     provide: {
@@ -71,6 +74,118 @@ function previewCardCount(db: import('../../../platform/storage/api.ts').Databas
 }
 
 describe('qbank_management/tests.rs', () => {
+  it('guards both questions against an independently edited shared passage, including history', async () => {
+    const f = await fixture();
+    try {
+      const read = (questionId: string) => f.host.invoke('qbank_get_question', { questionId }) as Promise<Question>;
+      const edit = (question: Question, answer: string) => f.host.invoke('qbank_update_question', {
+        request: { question_id: question.id, record_history: true, params: {
+          answer, expected_updated_at: question.updated_at,
+          expected_materials: question.materials.map(({ id, version }) => ({ id, version })),
+        } },
+      });
+      const first = await read(f.q1.id);
+      const second = await read(f.q2.id);
+      const passage = await f.host.invoke('qbank_update_material', {
+        materialId: 'mat_1', content: 'Now the answer is blue', expectedVersion: 1,
+      }) as QuestionMaterial;
+      expect(passage).toMatchObject({ content: 'Now the answer is blue', version: 2 });
+      for (const before of [first, second]) {
+        const current = await read(before.id);
+        expect(current).toEqual({ ...before, materials: [passage] });
+        await expect(edit(before, 'red')).rejects.toMatchObject({ message: expect.stringContaining('QBANK_CONFLICT') });
+        expect(await read(before.id)).toEqual(current);
+        expect(questionRepo.getHistory(f.db, before.id, 20)).toEqual([]);
+        await expect(edit(current, 'blue')).resolves.toMatchObject({ answer: 'blue', materials: [passage] });
+        expect(questionRepo.getHistory(f.db, before.id, 20)).toHaveLength(1);
+      }
+      await expect(f.host.invoke('qbank_update_material', {
+        materialId: 'mat_1', content: 'Old draft', expectedVersion: 1,
+      })).rejects.toMatchObject({ message: expect.stringContaining('CONFLICT') });
+      expect((await read(first.id)).materials).toEqual([passage]);
+    } finally { await f.dispose(); }
+  });
+
+  it.each(['edited', 'detached'] as const)('rejects a material edit opened from a subsequently %s question', async change => {
+    const f = await fixture();
+    try {
+      const read = (questionId: string) => f.host.invoke('qbank_get_question', { questionId }) as Promise<Question>;
+      const first = await read(f.q1.id);
+      if (change === 'edited') {
+        await f.host.invoke('qbank_update_question', { request: {
+          question_id: first.id, params: { content: 'Replacement question', expected_updated_at: first.updated_at },
+        } });
+      } else {
+        await f.host.invoke('qbank_update_group', {
+          groupId: 'grp_1', label: 'No longer reading', questionIds: [first.id],
+          materialIds: [], expectedVersion: 1,
+        });
+        expect((await read(first.id)).materials).toEqual([]);
+      }
+      const second = await read(f.q2.id);
+      expect(second.materials).toEqual(first.materials);
+      const edit = (question: Question) => f.host.invoke('qbank_update_question', { request: {
+        question_id: question.id, params: { expected_updated_at: question.updated_at },
+        material_edit: { id: 'mat_1', content: 'Draft from old question', expected_version: 1 },
+      } });
+      await expect(edit(change === 'edited' ? first : await read(first.id)))
+        .rejects.toMatchObject({ message: expect.stringContaining('CONFLICT') });
+      expect(await read(second.id)).toEqual(second);
+      const saved = await edit(second) as Question;
+      expect(saved).toEqual({ ...second, materials: [{ ...second.materials[0], content: 'Draft from old question', version: 2 }] });
+      expect(await read(second.id)).toEqual(saved);
+      await expect(edit(second)).rejects.toMatchObject({ message: expect.stringContaining('CONFLICT') });
+    } finally { await f.dispose(); }
+  });
+
+  it('checks material identity, legacy text and images without requiring history or a version in the snapshot', async () => {
+    const f = await fixture();
+    try {
+      const read = () => f.host.invoke('qbank_get_question', { questionId: f.q1.id }) as Promise<Question>;
+      const original = await read();
+      const material = original.materials[0]!;
+      const legacy = { id: material.id, content: material.content, images: material.images };
+      const edit = (expected: unknown) => f.host.invoke('qbank_update_question', { request: {
+        question_id: original.id, params: {
+          expected_updated_at: original.updated_at, expected_materials: expected, content: 'edited',
+        },
+      } });
+      for (const invalid of [[], [{ id: 'another', version: 1 }], [{ ...legacy, content: 'old' }],
+        [{ ...legacy, images: [{ id: 'stale' }] }], [legacy, legacy], [null]]) {
+        await expect(edit(invalid)).rejects.toMatchObject({ message: expect.stringContaining('QBANK_CONFLICT') });
+        expect(await read()).toEqual(original);
+      }
+      await expect(edit([legacy])).resolves.toMatchObject({ content: 'edited', materials: [material] });
+    } finally { await f.dispose(); }
+  });
+
+  it('rolls a failed material index write back for both editors and allows retry at the same version', async () => {
+    const f = await fixture();
+    try {
+      const read = () => f.host.invoke('qbank_get_question', { questionId: f.q1.id }) as Promise<Question>;
+      const original = await read();
+      const linked = () => f.host.invoke('qbank_update_question', { request: {
+        question_id: original.id, params: { expected_updated_at: original.updated_at },
+        material_edit: { id: 'mat_1', content: 'safe retry', expected_version: 1 },
+      } });
+      const standalone = () => f.host.invoke('qbank_update_material', {
+        materialId: 'mat_1', content: 'standalone', expectedVersion: 1,
+      });
+      f.db.run("UPDATE resources SET index_state = 'indexed' WHERE id = 'res_1'");
+      f.db.run(`CREATE TEMP TRIGGER fail_material_index BEFORE UPDATE OF index_state ON resources
+        WHEN NEW.id = 'res_1' AND OLD.index_state = 'indexed'
+        BEGIN SELECT RAISE(ABORT, 'index write failed'); END`);
+      for (const edit of [standalone, linked]) {
+        await expect(edit()).rejects.toMatchObject({ error_type: 'Database', message: expect.stringContaining('index write failed') });
+        expect(await read()).toEqual(original);
+      }
+      f.db.run("DROP TRIGGER fail_material_index");
+      await expect(linked()).resolves.toMatchObject({ materials: [{ version: 2, content: 'safe retry' }] });
+      expect((await read()).updated_at).toBe(original.updated_at);
+      expect(f.db.pluck("SELECT index_state FROM resources WHERE id = 'res_1'")).toBe('pending');
+    } finally { await f.dispose(); }
+  });
+
   it('list_structure_exposes_versions_and_canonical_member_order', async () => {
     const f = await fixture();
     try {

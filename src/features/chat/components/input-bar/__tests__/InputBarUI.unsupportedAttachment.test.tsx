@@ -10,6 +10,8 @@ import {
   isUnsupportedFileTypeError,
 } from '../attachmentUploadValidation';
 import { createDefaultPanelStates, type AttachmentMeta } from '../../../core/types/common';
+import { ATTACHMENT_MAX_COUNT } from '../../../core/constants';
+import { INPUT_BAR_CONFIG } from '../inputBarConfig';
 
 const {
   showGlobalNotificationMock,
@@ -147,6 +149,31 @@ describe('InputBarUI unsupported chat attachment handling (SOTA06)', () => {
     consoleWarnSpy.mockRestore();
     URL.createObjectURL = originalCreateObjectURL;
     URL.revokeObjectURL = originalRevokeObjectURL;
+  });
+
+  it.each([
+    [360, 740, 'zh-CN'], [430, 900, 'en-US'], [844, 390, 'zh-CN'], [610, 850, 'en-US'],
+  ] as const)('allows native long text paste when files fill all slots (%i × %i, %s)', (width, height, locale) => {
+    vi.stubGlobal('innerWidth', width);
+    vi.stubGlobal('innerHeight', height);
+    localeState.current = locale;
+    try {
+      const { container, onAddAttachment } = renderComposer({
+        attachments: Array.from({ length: ATTACHMENT_MAX_COUNT }, (_, index) => ({
+          id: String(index), name: '课堂阅读材料-final-report-v' + index + '.txt', mimeType: 'text/plain',
+          size: 12, type: 'document', status: 'ready',
+        })),
+      });
+      const text = 'x'.repeat(INPUT_BAR_CONFIG.paste.longTextAutoAttachChars + 1);
+      const accepted = fireEvent.paste(container.querySelector('textarea')!, {
+        clipboardData: { files: [new File(['a'], 'a.txt', { type: 'text/plain' })], getData: () => text },
+      });
+      expect(accepted).toBe(true);
+      expect(onAddAttachment).not.toHaveBeenCalled();
+      expect(showGlobalNotificationMock).toHaveBeenCalledExactlyOnceWith('warning', expect.any(String));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('rejects .apkg in en-US with 0 console.error, clean English Flashcards guidance (0 CJK), and no Failed chip', () => {

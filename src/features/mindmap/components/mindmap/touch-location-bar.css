@@ -1,0 +1,88 @@
+.mm-touch-location {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 44px;
+  padding-inline: 12px;
+  color: var(--mm-text-muted);
+  background: var(--mm-bg-elevated);
+  box-shadow: inset 0 -1px var(--mm-border);
+}
+
+.mm-touch-location > svg {
+  flex-shrink: 0;
+}
+
+.mm-touch-location > [data-mm-location-id] {
+  flex: 0 1 auto;
+  gap: 0;
+  min-width: 44px;
+  min-height: 44px;
+  max-width: 240px;
+  padding-inline: 6px;
+  color: var(--mm-text);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.mm-touch-location > [aria-current] {
+  color: var(--mm-primary);
+  font-weight: 600;
+}
+
+.mm-touch-location > button > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mm-touch-location > button > span + span {
+  flex-shrink: 0;
+  max-width: 55%;
+  white-space: pre;
+}
+
+.mm-touch-location + .mm-canvas-edit-host {
+  height: calc(100% - 44px);
+}
+
+.mm-content-stage:has(.mm-touch-location) > .mm-format-dock {
+  top: 54px;
+}
+
+.mm-content-stage:has(.mm-search-popover) .mm-touch-location {
+  visibility: hidden;
+}
+
+/* 手机横屏保留主题组所需的画布高度，沿短边放置三级路径。 */
+@media (orientation: landscape) and (height <= 500px) and (width >= 610px) {
+  .mm-touch-location {
+    position: absolute;
+    flex-direction: column;
+    justify-content: center;
+    width: 116px;
+    height: 100%;
+    padding-inline: 4px;
+    box-shadow: inset -1px 0 var(--mm-border);
+  }
+
+  .mm-touch-location > svg:not(:first-child) {
+    transform: rotate(90deg);
+  }
+
+  .mm-touch-location > [data-mm-location-id] {
+    width: 100%;
+  }
+
+  .mm-touch-location + .mm-canvas-edit-host {
+    width: calc(100% - 116px);
+    height: 100%;
+    margin-inline-start: 116px;
+  }
+
+  .mm-content-stage:has(.mm-touch-location) > .mm-format-dock {
+    top: 10px;
+    left: calc(50% + 58px);
+    max-width: calc(100% - 132px);
+  }
+}

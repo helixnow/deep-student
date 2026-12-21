@@ -1,16 +1,23 @@
 import i18n from 'i18next';
-import type { Variant, VariantStatus } from '../types/message';
-import type { ChatStore } from '../types';
+import type { Draft } from 'immer';
+import type { Message, Variant, VariantStatus } from '../types/message';
+import type { BackendBlockForRestore, BackendMessageForRestore } from '../types/store';
 import type { ChatStoreState, SetState, GetState } from './types';
 import {
   type BackendVariantEvent,
   canSwitchToVariant,
   cleanupVariantTerminalBlocks,
   determineActiveVariantId,
+  isUnfinishedVariant,
+  resolveDisplayVariant,
   debouncedSwitchVariantBackend,
 } from './variantActions';
-import type { Block } from '../types/block';
-import { getErrorMessage } from '@/utils/errorUtils';
+import { sharedBlockIds } from './sharedContext';
+import { restoreArchivedReply } from './restoreActions';
+import { chunkBuffer } from '../middleware/chunkBuffer';
+import { EVENT_BRIDGE_GAP_TIMEOUT_MS } from '../constants';
+import { registerTransientRuntime } from './transientRuntimeRegistry';
+import { getErrorDetails, getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { logMultiVariant } from '@/shared/debug/channels/multiVariant';
 import { modeRegistry } from '../../registry';
@@ -18,451 +25,529 @@ import {
   updateSingleMessage,
   batchUpdate,
   addToSet,
-  removeFromSet,
-  addMultipleToSet,
-  removeMultipleFromSet,
 } from './immerHelpers';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { showOperationLockNotification } from './createChatStore';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 
+/** The main list may contain every answer. Keep sibling and shared retrieval references. */
+function releaseVariantBlocks(draft: Draft<ChatStoreState>, message: Draft<Message>, ids: string[]) {
+  const removed = new Set(ids);
+  for (const id of sharedBlockIds(message.sharedContext)) removed.delete(id);
+  for (const sibling of message.variants ?? []) {
+    for (const id of sibling.blockIds) removed.delete(id);
+  }
+  for (const id of removed) {
+    if (draft.blocks.get(id)?.messageId !== message.id) continue;
+    draft.blocks.delete(id);
+    draft.activeBlockIds.delete(id);
+  }
+  message.blockIds = message.blockIds.filter(id => !removed.has(id));
+}
+
+function beginVariant(draft: Draft<ChatStoreState>, message: Draft<Message>, variant: Draft<Variant>, incomingId?: string) {
+  // The host only resets the previous reply after validation and asynchronous preparation.
+  // A block may reach the bridge before variant_start. Reset once, at the first evidence of admission.
+  if (variant.status === 'pending') {
+    const oldIds = variant.blockIds.filter(id => id !== incomingId);
+    variant.blockIds = [];
+    delete variant.error;
+    delete variant.usage;
+    releaseVariantBlocks(draft, message, oldIds);
+  }
+  variant.status = 'streaming';
+  draft.streamingVariantIds.add(variant.id);
+}
+
+function selectVariant(message: Draft<Message>, id: string | undefined) {
+  message.activeVariantId = id;
+  const modelId = message.variants?.find(v => v.id === id)?.modelId;
+  if (modelId) {
+    message._meta ??= {};
+    message._meta.modelId = modelId;
+  }
+}
+
 export function createVariantStoreActions(
   set: SetState,
   getState: GetState,
 ) {
+  // Per-store, per-message. A selection made during generation must survive the host's
+  // final write, which otherwise chooses the first success (or the last successful retry).
+  const selections = new Map<string, { savedId?: string; targetId: string; saving?: string }>();
+
+  function syncSelection(messageId: string, flush = false) {
+    const selection = selections.get(messageId);
+    if (!selection || selection.saving) return;
+    const state = getState();
+    const { sessionId, _switchVariantCallback: sync, messageOperationLock: lock, messageMap } = state;
+    const message = messageMap.get(messageId);
+    if (lock?.messageId === messageId && (lock.operation === 'retry' || lock.operation === 'delete')) return;
+    if (!sync || !message || message.activeVariantId !== selection.targetId) {
+      selections.delete(messageId);
+      return;
+    }
+    // Only a local parallel run will deliver variant_end. A downloaded
+    // reservation and a single-model version won't wake this selection up.
+    if (state.currentStreamingMessageId === messageId && state.continuation?.messageId !== messageId
+      && message.variants?.some(v => state.streamingVariantIds.has(v.id) && isUnfinishedVariant(v))
+      && !message.variants.every(v => v.meta?.versioned)) return;
+    const { targetId } = selection;
+    const persist = async () => {
+      const current = getState();
+      if (selection.saving || selections.get(messageId) !== selection || selection.targetId !== targetId) return;
+      const operation = current.messageOperationLock;
+      if (operation?.messageId === messageId && (operation.operation === 'retry' || operation.operation === 'delete')) return;
+      if (current.sessionId !== sessionId || current._switchVariantCallback !== sync
+        || current.messageMap.get(messageId)?.activeVariantId !== targetId) {
+        selections.delete(messageId);
+        return;
+      }
+      selection.saving = targetId;
+      try {
+        await sync(messageId, targetId);
+        selection.savedId = targetId;
+      } catch (error) {
+        if (selections.get(messageId) === selection && selection.targetId === targetId
+          && getState().messageMap.get(messageId)?.activeVariantId === targetId) {
+          set(updateSingleMessage(messageId, msg => {
+            selectVariant(msg, resolveDisplayVariant(msg.variants ?? [], selection.savedId)?.id);
+          }));
+          showGlobalNotification('error', i18n.t('chatV2:variant.switchFailed'), getErrorMessage(error));
+        }
+      } finally {
+        selection.saving = undefined;
+        if (selections.get(messageId) === selection) {
+          if (selection.targetId === targetId) selections.delete(messageId);
+          else syncSelection(messageId);
+        }
+      }
+    };
+    if (flush) return persist();
+    debouncedSwitchVariantBackend(sessionId, messageId, targetId, persist);
+  }
+
+  function flushPendingVariantSelections() {
+    const writes = Array.from(selections, ([id, choice]) => {
+      // The old acknowledgement cannot schedule a newer queued choice after
+      // teardown. Dispatch only that unsent choice before dropping the owner.
+      if (choice.saving && choice.saving !== choice.targetId) {
+        selections.set(id, { savedId: choice.savedId, targetId: choice.targetId });
+      }
+      return syncSelection(id, true);
+    });
+    if (writes.some(Boolean)) return Promise.all(writes).then(() => {});
+  }
+
+  // The broadcast can arrive before the IPC reply, or be the only confirmation
+  // in another window. Apply both through the same atomic store transition.
+  function applyDeletion(messageId: string, variantId: string, newActiveId?: string, original?: Message) {
+    set(batchUpdate(draft => {
+      const msg = draft.messageMap.get(messageId);
+      if (msg?.role !== 'assistant' || !msg.variants) return;
+      const target = msg.variants.find(v => v.id === variantId) ?? original?.variants?.find(v => v.id === variantId);
+      if (!target) return;
+      msg.variants = msg.variants.filter(v => v.id !== variantId);
+      releaseVariantBlocks(draft, msg, target.blockIds);
+      const pendingLimit = draft.pendingBlockingInteraction;
+      if (pendingLimit?.kind === 'tool_limit' && target.blockIds.includes(pendingLimit.blockId)
+        && !draft.blocks.has(pendingLimit.blockId)) draft.pendingBlockingInteraction = null;
+      draft.streamingVariantIds.delete(variantId);
+
+      // null means the host retained its active answer. Preserve a later local
+      // choice and remember the committed replacement for switch failure.
+      const pending = selections.get(messageId);
+      const changedWhileDeleting = original && original.activeVariantId !== msg.activeVariantId;
+      if (pending && msg.variants.some(v => v.id === pending.targetId)) {
+        pending.savedId = newActiveId ?? pending.savedId;
+        selectVariant(msg, pending.targetId);
+      } else if ((!changedWhileDeleting && newActiveId) || !msg.variants.some(v => v.id === msg.activeVariantId)) {
+        selectVariant(msg, resolveDisplayVariant(msg.variants, newActiveId ?? pending?.savedId)?.id);
+      }
+      if (msg.variants.length === 1 && msg._meta) {
+        const retained = msg.variants[0];
+        msg._meta.usage = retained.usage;
+        if (retained.status === 'success') {
+          delete msg._meta.stoppedByUser;
+          delete msg._meta.terminalError;
+        }
+      }
+    }));
+  }
+
+  function busy(state: ChatStoreState) {
+    if (!state.messageOperationLock && state.sessionStatus === 'idle' && !state.streamingVariantIds.size) return false;
+    showOperationLockNotification(state.sessionId);
+    return true;
+  }
+
+  interface VariantRetry {
+    messageId: string;
+    originals: Map<string, Variant>;
+    stopped: Set<string>;
+    settled: boolean;
+    result?: BackendMessageForRestore;
+    writeError?: string;
+    missingEndTimer?: ReturnType<typeof setTimeout>;
+  }
+
+  let currentRetry: VariantRetry | undefined;
+
+  function recoverSelection(state: Draft<ChatStoreState>, msg: Draft<Message>) {
+    const variants = msg.variants ?? [];
+    const active = variants.find(v => v.id === msg.activeVariantId);
+    // A scoped retry changes the persisted selection only on success. A failed
+    // retry can itself be the previously selected reply (including partial text).
+    if (currentRetry?.messageId === msg.id && active) {
+      const choice = selections.get(msg.id);
+      if (active.status === 'error' && choice?.targetId === active.id) {
+        selections.delete(msg.id);
+        selectVariant(msg, resolveDisplayVariant(variants, choice.savedId)?.id);
+      }
+      return;
+    }
+    if (!active || active.status === 'error') {
+      selectVariant(msg, determineActiveVariantId(variants));
+    } else if (active.status === 'cancelled' && !selections.has(msg.id)
+      && !variants.some(isUnfinishedVariant) && state.messageOperationLock?.operation !== 'retry') {
+      const success = variants.find(v => v.status === 'success');
+      if (success) selectVariant(msg, success.id);
+    }
+  }
+
+  function applySavedSelection(msg: Draft<Message>, selectedId: string, succeeded: boolean) {
+    const choice = selections.get(msg.id);
+    if (choice) choice.savedId = selectedId;
+    else selectVariant(msg, selectedId);
+    if (succeeded && msg._meta) {
+      delete msg._meta.terminalError;
+      delete msg._meta.stoppedByUser;
+    }
+  }
+
+  function handleVariantRetryResult(
+    saved: BackendMessageForRestore,
+    blocks: BackendBlockForRestore[],
+    peerSnapshot?: Message,
+  ) {
+    const state = getState();
+    const message = state.messageMap.get(saved.id);
+    const attempt = peerSnapshot ? undefined : currentRetry;
+    if (saved.sessionId !== state.sessionId || saved.role !== 'assistant' || message?.role !== 'assistant'
+      || !message.variants || !saved.variants?.length
+      || (saved.timestamp != null && saved.timestamp !== message.timestamp)) return;
+    if (peerSnapshot) {
+      // A choice can change while reading. A new restore or retry replaces the variants.
+      if (state.currentStreamingMessageId || state.messageOperationLock || message.variants !== peerSnapshot.variants) return;
+    } else if (attempt?.messageId !== saved.id || state.currentStreamingMessageId !== saved.id) return;
+
+    const rows = new Map(saved.variants.map(v => [v.id, v]));
+    const targets = message.variants.filter(v => !attempt || attempt.originals.has(v.id));
+    for (const v of targets) {
+      const row = rows.get(v.id);
+      if (!row || isUnfinishedVariant(row) || (row.createdAt != null && row.createdAt !== v.createdAt)) return;
+    }
+    if (attempt) attempt.result = saved;
+    // A status-only receipt can correct a failed save, but cannot replace text.
+    if (!Array.isArray(blocks) || !Array.isArray(saved.blockIds)) return;
+    // A listener can miss a whole answer or just its end. A rejected write
+    // has no archived text, so let the event channel deliver it.
+    const missing = targets.filter(v => {
+      const row = rows.get(v.id)!;
+      if (isUnfinishedVariant(v)) return true;
+      if (!row.blockIds.length) return !!peerSnapshot && (row.status !== v.status || row.error !== v.error);
+      return row.status !== v.status || row.modelId !== v.modelId || row.blockIds.length !== v.blockIds.length
+        || row.blockIds.some((id, i) => id !== v.blockIds[i]);
+    });
+    if (!missing.length && !peerSnapshot) return;
+    const archived = restoreArchivedReply(saved, blocks);
+    for (const v of missing) {
+      for (const id of v.blockIds) chunkBuffer.flushBlock(state.sessionId, id);
+    }
+    set(batchUpdate(draft => {
+      const msg = draft.messageMap.get(saved.id);
+      if (!msg?.variants) return;
+      for (const v of missing) {
+        const row = rows.get(v.id)!;
+        const index = msg.variants.findIndex(item => item.id === v.id);
+        if (index < 0 || (!row.blockIds.length && !peerSnapshot) || row.blockIds.some(id => !archived.blocks.has(id)
+          || (draft.blocks.has(id) && draft.blocks.get(id)?.messageId !== saved.id))) continue;
+        msg.variants[index] = row;
+        releaseVariantBlocks(draft, msg, v.blockIds);
+        for (const id of row.blockIds) {
+          draft.blocks.set(id, archived.blocks.get(id)!);
+          draft.activeBlockIds.delete(id);
+        }
+        draft.streamingVariantIds.delete(v.id);
+      }
+      if (peerSnapshot && peerSnapshot.activeVariantId === msg.activeVariantId && saved.activeVariantId) {
+        const selected = msg.variants.find(v => v.id === saved.activeVariantId);
+        if (selected) applySavedSelection(msg, selected.id, selected.status === 'success');
+      }
+    }));
+  }
+
+  // Ordinary parallel sends finish on stream_complete/error/cancelled. Scoped retries
+  // have no session terminal. Wait for both their IPC persistence and variant_end events.
+  function finishRetry(messageId: string) {
+    const state = getState();
+    if (!currentRetry?.settled || currentRetry.messageId !== messageId || state.currentStreamingMessageId !== messageId) return;
+    const { originals, stopped, result, writeError } = currentRetry;
+    // During preparation the host omits stopped batch members entirely. They
+    // have no variant_start/end and their previous status and text stay intact.
+    if (stopped.size) {
+      set(batchUpdate(draft => {
+        for (const v of draft.messageMap.get(messageId)?.variants ?? []) {
+          const original = originals.get(v.id);
+          if (!original || v.status !== 'pending' || !stopped.has(v.id)) continue;
+          v.status = original.status;
+          draft.streamingVariantIds.delete(v.id);
+          originals.delete(v.id);
+        }
+      }));
+      stopped.clear();
+    }
+    const targets = state.getVariants(messageId).filter(v => originals.has(v.id));
+    if (targets.some(isUnfinishedVariant)) return;
+    // A database rejection can overtake the block channel. Only now do we
+    // know which streamed answers were successful but could not be saved.
+    if (writeError) {
+      set(batchUpdate(draft => {
+        const msg = draft.messageMap.get(messageId);
+        if (!msg) return;
+        for (const v of msg.variants ?? []) {
+          if (originals.has(v.id) && v.status === 'success'
+            && result?.variants?.find(row => row.id === v.id)?.status === 'error') {
+            v.status = 'error';
+            v.error = i18n.t('chatV2:error.saveFailed');
+          }
+        }
+        recoverSelection(draft, msg);
+      }));
+    }
+    if (currentRetry.missingEndTimer) clearTimeout(currentRetry.missingEndTimer);
+    currentRetry = undefined;
+    const variants = state.getVariants(messageId);
+    const succeeded = variants.filter(v => originals.has(v.id) && v.status === 'success');
+    // Without a readback, follow the host's usual commit order. A peer
+    // selection observed in the committed row supersedes that default.
+    const selected = variants.find(v => v.id === result?.activeVariantId) ?? succeeded.at(-1);
+    if (selected) {
+      set(updateSingleMessage(messageId, msg => applySavedSelection(msg, selected.id, succeeded.includes(selected))));
+    }
+    state.completeStream(writeError ? 'error' : succeeded.length ? 'success'
+      : targets.some(v => v.status === 'error') ? 'error' : 'cancelled', writeError);
+  }
+
+  async function retry(messageId: string, targets: Variant[], send: () => Promise<void>) {
+    const state = getState();
+    if (!targets.length || busy(state) || state.messageMap.get(messageId)?.variants?.some(isUnfinishedVariant)) return;
+    const modePlugin = modeRegistry.getResolved(state.mode);
+    if (modePlugin?.onSendMessage) {
+      const index = state.messageOrder.indexOf(messageId);
+      const prev = index > 0 ? state.messageMap.get(state.messageOrder[index - 1]) : null;
+      const userContent = prev?.role === 'user'
+        ? state.blocks.get(prev.blockIds.find(id => state.blocks.get(id)?.type === 'content') || '')?.content || ''
+        : '';
+      modePlugin.onSendMessage(state, userContent);
+    }
+    const lock = { messageId, operation: 'retry' as const };
+    const originals = new Map(targets.map(v => [v.id, v]));
+    const attempt: VariantRetry = { messageId, originals, stopped: new Set(), settled: false };
+    currentRetry = attempt;
+    set(batchUpdate(draft => {
+      draft.messageOperationLock = lock;
+      draft.sessionStatus = 'streaming';
+      draft.currentStreamingMessageId = messageId;
+      for (const variant of draft.messageMap.get(messageId)?.variants ?? []) {
+        if (!originals.has(variant.id)) continue;
+        variant.status = 'pending';
+        draft.streamingVariantIds.add(variant.id);
+      }
+    }));
+
+    try {
+      await send();
+      if (getState().messageOperationLock !== lock) return;
+      attempt.settled = getState().currentStreamingMessageId === messageId;
+    } catch (error) {
+      const cancelled = getErrorDetails(error).code === 'CANCELLED';
+      if (getState().messageOperationLock === lock) {
+        const detail = getErrorMessage(error);
+        if (attempt.result && getState().currentStreamingMessageId === messageId) {
+          attempt.settled = true;
+          attempt.writeError = detail;
+          throw error;
+        }
+        const outcome = cancelled ? 'cancelled' : 'error';
+        set(batchUpdate(draft => {
+          const msg = draft.messageMap.get(messageId);
+          let admitted = false;
+          for (const v of msg?.variants ?? []) {
+            const original = originals.get(v.id);
+            if (!original) continue;
+            // Rejected before start: nothing has been replaced. Keep the old status and reply.
+            // Later failures must not invalidate already settled siblings or discard partial text.
+            if (v.status === 'pending') v.status = original.status;
+            else admitted = true;
+            if (v.status === 'streaming') {
+              v.status = outcome;
+              if (!cancelled) v.error = detail;
+              cleanupVariantTerminalBlocks(draft.blocks, draft.activeBlockIds, v.blockIds, outcome, detail);
+            }
+            draft.streamingVariantIds.delete(v.id);
+          }
+          draft.messageOperationLock = null;
+          // No stream started. Do not mark the previous answer stopped or
+          // reorder its blocks by running a new stream's terminal cleanup.
+          if (!admitted && draft.currentStreamingMessageId === messageId) {
+            draft.sessionStatus = 'idle';
+            draft.currentStreamingMessageId = null;
+            draft.lastStreamOutcome = outcome;
+          }
+        }));
+        if (getState().currentStreamingMessageId === messageId) getState().completeStream(outcome, detail);
+        syncSelection(messageId);
+      }
+      if (cancelled) return;
+      throw error;
+    } finally {
+      if (currentRetry === attempt && !attempt.settled) currentRetry = undefined;
+      if (getState().messageOperationLock === lock) {
+        set({ messageOperationLock: null });
+        finishRetry(messageId);
+        syncSelection(messageId);
+        // A failed write may still have local text in flight. Give the event
+        // bridge its usual gap window, then use the confirmed empty terminal.
+        if (currentRetry === attempt && attempt.result) {
+          attempt.missingEndTimer = setTimeout(() => {
+            if (currentRetry !== attempt || getState().currentStreamingMessageId !== messageId) return;
+            for (const row of attempt.result?.variants ?? []) {
+              if (!originals.has(row.id) || row.blockIds.length) continue;
+              getState().handleVariantEnd({ type: 'variant_end', messageId, variantId: row.id,
+                status: row.status, error: row.error ?? attempt.writeError });
+            }
+          }, EVENT_BRIDGE_GAP_TIMEOUT_MS);
+        }
+      }
+    }
+  }
+
   return {
         switchVariant: async (messageId: string, variantId: string): Promise<void> => {
           const state = getState();
           const message = state.messageMap.get(messageId);
-
-          if (!message) {
-            console.warn('[ChatStore] switchVariant: Message not found:', messageId);
-            return;
-          }
-
-          const variant = message.variants?.find((v) => v.id === variantId);
-          if (!variant) {
-            console.warn('[ChatStore] switchVariant: Variant not found:', variantId);
-            return;
-          }
-
-          // 验证变体状态可切换（error 状态不可切换）
+          const variant = message?.variants?.find(v => v.id === variantId);
+          if (!message || !variant || message.activeVariantId === variantId) return;
           if (!canSwitchToVariant(variant)) {
-            const errorMsg = i18n.t('chatV2:variant.cannotActivateFailed');
-            showGlobalNotification('warning', errorMsg);
-            console.warn('[ChatStore] switchVariant: Cannot switch to error variant:', variantId);
+            showGlobalNotification('warning', i18n.t('chatV2:variant.cannotActivateFailed'));
             return;
           }
-
-          // ✅ P0-006: 使用 immer 优化乐观更新
-          set(updateSingleMessage(messageId, (draft) => {
-            draft.activeVariantId = variantId;
-          }));
-
-          console.log('[ChatStore] switchVariant (optimistic):', messageId, '->', variantId);
-
-          // 防抖同步到后端（若该消息正在发起重新生成或切往本地乐观占位变体，等 retryCallback 返回真实 variantId 后再同步，避免先于后端事务提交触发 Variant not found）
-          const latestState = getState();
-          const isRetryInFlightForMessage =
-            latestState.messageOperationLock?.messageId === messageId
-            && latestState.messageOperationLock?.operation === 'retry';
-          if (variantId.startsWith('var_pending_') || isRetryInFlightForMessage) {
-            return;
+          set(updateSingleMessage(messageId, msg => selectVariant(msg, variantId)));
+          // Whole-message regeneration owns its optimistic id swap and deferred selection.
+          const lock = state.messageOperationLock;
+          if (!state._switchVariantCallback || variantId.startsWith('var_pending_')
+            || (lock?.messageId === messageId && lock.operation === 'retry' && lock.expectedFollowingIds)) return;
+          const pending = selections.get(messageId);
+          if (pending) pending.targetId = variantId;
+          else {
+            // Full restores can reuse both ids and the adapter. A history prepend,
+            // unlike a restore, keeps the current optimistic selection alive.
+            registerTransientRuntime(state.setPendingApproval, 'variant-selections', () => selections.clear());
+            selections.set(messageId, { savedId: message.activeVariantId, targetId: variantId });
           }
-
-          const switchCallback = (latestState as ChatStoreState & ChatStore & {
-            _switchVariantCallback?: ((messageId: string, variantId: string) => Promise<void>) | null
-          })._switchVariantCallback;
-
-          if (switchCallback) {
-            const { sessionId } = latestState;
-            debouncedSwitchVariantBackend(sessionId, messageId, variantId, async () => {
-              await switchCallback(messageId, variantId);
-              console.log('[ChatStore] switchVariant (backend synced):', messageId, '->', variantId);
-            });
-          }
+          syncSelection(messageId);
         },
 
         deleteVariant: async (messageId: string, variantId: string): Promise<void> => {
           const state = getState();
           const message = state.messageMap.get(messageId);
-
-          if (!message) {
-            console.warn('[ChatStore] deleteVariant: Message not found:', messageId);
-            return;
-          }
-
-          const variants = message.variants ?? [];
-          const variantIndex = variants.findIndex((v) => v.id === variantId);
-
-          if (variantIndex === -1) {
-            console.warn('[ChatStore] deleteVariant: Variant not found:', variantId);
-            return;
-          }
-
-          // 检查是否是最后一个变体
+          const variants = message?.variants;
+          const target = variants?.find(v => v.id === variantId);
+          if (!variants || !target || busy(state) || variants.some(isUnfinishedVariant)) return;
           if (variants.length <= 1) {
-            const errorMsg = i18n.t('chatV2:variant.cannotDeleteLast');
-            showGlobalNotification('warning', errorMsg);
-            console.warn('[ChatStore] deleteVariant: Cannot delete last variant');
+            showGlobalNotification('warning', i18n.t('chatV2:variant.cannotDeleteLast'));
             return;
           }
-
-          const variantToDelete = variants[variantIndex];
-          const blockIdsToDelete = variantToDelete.blockIds;
-
-          const deleteCallback = (getState() as ChatStoreState & ChatStore & {
-            _deleteVariantCallback?: ((
-              messageId: string,
-              variantId: string
-            ) => Promise<{ variantDeleted?: boolean; messageDeleted?: boolean; newActiveId?: string }>) | null
-          })._deleteVariantCallback;
-
-          if (deleteCallback) {
-            try {
-              const result = await deleteCallback(messageId, variantId);
-
-              if (result.messageDeleted) {
-                console.warn('[ChatStore] deleteVariant: Message was deleted');
-                return;
-              }
-
-              // ✅ P0-006: 使用 immer 优化批量删除操作
-              set(batchUpdate((draft) => {
-                const msg = draft.messageMap.get(messageId);
-                if (msg) {
-                  msg.variants = (msg.variants ?? []).filter((v) => v.id !== variantId);
-                  msg.activeVariantId = result.newActiveId ?? determineActiveVariantId(msg.variants);
-
-                  // 🔧 P2修复：从 msg.blockIds 中移除已删除的块 ID
-                  msg.blockIds = (msg.blockIds ?? []).filter(
-                    (id) => !blockIdsToDelete.includes(id)
-                  );
-
-                  // 🆕 轻微修复：同步更新 _meta.modelId（避免删除变体后模型头像滞留）
-                  const activeVariant = msg.variants?.find((v) => v.id === msg.activeVariantId);
-                  if (activeVariant) {
-                    if (!msg._meta) {
-                      msg._meta = {};
-                    }
-                    msg._meta.modelId = activeVariant.modelId;
-                  }
-                }
-
-                // 清理 blocks
-                for (const blockId of blockIdsToDelete) {
-                  draft.blocks.delete(blockId);
-                }
-              }));
-
-              console.log('[ChatStore] deleteVariant completed:', variantId);
-            } catch (error) {
-              const errorMsg = getErrorMessage(error);
-              console.error('[ChatStore] deleteVariant failed:', errorMsg);
-              showGlobalNotification('error', i18n.t('chatV2:variant.deleteFailedWithDetail', {
-                error: errorMsg,
-              }));
-              throw error;
+          if (!state._deleteVariantCallback) throw new Error(i18n.t('chatV2:variant.deleteFailed'));
+          const lock = { messageId, operation: 'delete' as const };
+          set({ messageOperationLock: lock });
+          try {
+            const result = await state._deleteVariantCallback(messageId, variantId);
+            if (getState().messageOperationLock !== lock || result.messageDeleted) return;
+            if (result.variantDeleted === false) throw new Error(i18n.t('chatV2:variant.deleteFailed'));
+            applyDeletion(messageId, variantId, result.newActiveId, message);
+          } finally {
+            if (getState().messageOperationLock === lock) {
+              set({ messageOperationLock: null });
+              syncSelection(messageId);
             }
           }
         },
 
-        retryVariant: async (
-          messageId: string,
-          variantId: string,
-          modelOverride?: string
-        ): Promise<void> => {
+        retryVariant: async (messageId: string, variantId: string, modelOverride?: string): Promise<void> => {
           const state = getState();
-          const message = state.messageMap.get(messageId);
-
-          if (!message) {
-            console.warn('[ChatStore] retryVariant: Message not found:', messageId);
-            return;
-          }
-
-          const variant = message.variants?.find((v) => v.id === variantId);
-          if (!variant) {
-            console.warn('[ChatStore] retryVariant: Variant not found:', variantId);
-            return;
-          }
-
-          // 只能重试 error 或 cancelled 状态的变体
-          if (variant.status !== 'error' && variant.status !== 'cancelled') {
-            console.warn('[ChatStore] retryVariant: Can only retry error/cancelled variants');
-            return;
-          }
-
-          // 🆕 P1修复：检查操作锁（与 retryMessage 保持一致）
-          if (state.messageOperationLock) {
-            console.warn('[ChatStore] retryVariant: Operation in progress, ignoring:', state.messageOperationLock);
-            showOperationLockNotification(state.sessionId);
-            return;
-          }
-
-          // 🆕 P1修复：调用模式插件的 onSendMessage 钩子
-          // 重试变体时也需要检查模式约束（如 OCR 进行中时阻止重试）
-          // 使用 getResolved 确保继承链上的 onSendMessage 不被遗漏
-          const modePlugin = modeRegistry.getResolved(state.mode);
-          if (modePlugin?.onSendMessage) {
-            // 获取前一条用户消息的内容
-            const msgIndex = state.messageOrder.indexOf(messageId);
-            const prevUserMsgId = msgIndex > 0 ? state.messageOrder[msgIndex - 1] : null;
-            const prevUserMsg = prevUserMsgId ? state.messageMap.get(prevUserMsgId) : null;
-            const userContent = prevUserMsg?.role === 'user'
-              ? state.blocks.get(prevUserMsg.blockIds.find(id => state.blocks.get(id)?.type === 'content') || '')?.content || ''
-              : '';
-            // 让错误向上传播，阻止重试
-            modePlugin.onSendMessage(state, userContent);
-          }
-
-          // 🆕 P1修复补充：设置操作锁（防止重试期间删除消息等操作）
-          // 使用 'retry' 类型，与 retryMessage 保持一致
-          set({ messageOperationLock: { messageId, operation: 'retry' } });
-
-          // 🔧 补充：变体重试期间进入 streaming，避免并发发送
-          set({ sessionStatus: 'streaming', currentStreamingMessageId: messageId });
-
-          const retryCallback = (getState() as ChatStoreState & ChatStore & {
-            _retryVariantCallback?: ((
-              messageId: string,
-              variantId: string,
-              modelOverride?: string
-            ) => Promise<void>) | null
-          })._retryVariantCallback;
-
-          if (retryCallback) {
-            try {
-              // ✅ CRITICAL-002 修复: 在 batchUpdate 内部完成所有更新
-              const oldBlockIds = variant.blockIds;
-              set(batchUpdate((draft) => {
-                const msg = draft.messageMap.get(messageId);
-                if (msg) {
-                  const variantIndex = msg.variants?.findIndex((v) => v.id === variantId) ?? -1;
-                  if (variantIndex !== -1 && msg.variants) {
-                    msg.variants[variantIndex].status = 'pending';
-                    msg.variants[variantIndex].error = undefined;
-                    msg.variants[variantIndex].blockIds = [];
-                  }
-
-                  // 清理旧的 blocks
-                  for (const blockId of oldBlockIds) {
-                    draft.blocks.delete(blockId);
-                  }
-                }
-
-                // 在 draft 内部更新 streamingVariantIds
-                draft.streamingVariantIds = addToSet(draft.streamingVariantIds, variantId);
-              }));
-
-              await retryCallback(messageId, variantId, modelOverride);
-              console.log('[ChatStore] retryVariant started:', variantId);
-            } catch (error) {
-              const errorMsg = getErrorMessage(error);
-              console.error('[ChatStore] retryVariant failed:', errorMsg);
-
-              // ✅ CRITICAL-002 修复: 在 batchUpdate 内部完成所有更新
-              set(batchUpdate((draft) => {
-                const msg = draft.messageMap.get(messageId);
-                if (msg) {
-                  const variantIndex = msg.variants?.findIndex((v) => v.id === variantId) ?? -1;
-                  if (variantIndex !== -1 && msg.variants) {
-                    msg.variants[variantIndex].status = 'error';
-                    msg.variants[variantIndex].error = errorMsg;
-                  }
-                }
-
-                // 在 draft 内部更新 streamingVariantIds
-                draft.streamingVariantIds = removeFromSet(draft.streamingVariantIds, variantId);
-              }));
-
-              // 后端调用失败时，恢复到 idle
-              set({ sessionStatus: 'idle', currentStreamingMessageId: null, activeBlockIds: new Set() });
-              showGlobalNotification('error', i18n.t('chatV2:variant.retryFailedWithDetail', {
-                error: errorMsg,
-              }));
-              throw error;
-            } finally {
-              // 🔧 P1修复：统一使用 finally 释放操作锁，确保任何情况下都能正确释放
-              set({ messageOperationLock: null });
-            }
-          } else {
-            console.warn('[ChatStore] retryVariant: No retryVariant callback set. Use setRetryVariantCallback() to inject backend logic.');
-            // 释放锁并恢复状态，避免永久阻塞
-            set({ messageOperationLock: null, sessionStatus: 'idle', currentStreamingMessageId: null });
-          }
+          const target = state.messageMap.get(messageId)?.variants?.find(v => v.id === variantId);
+          if (!target || (target.status !== 'error' && target.status !== 'cancelled')) return;
+          const send = state._retryVariantCallback;
+          if (!send) throw new Error(i18n.t('chatV2:variant.retryFailed'));
+          await retry(messageId, [target], () => send(messageId, variantId, modelOverride));
         },
 
         cancelVariant: async (variantId: string): Promise<void> => {
-          // 🔧 P0 修复：乐观更新——立即将 variant 标记为 cancelled 并从 streamingVariantIds 移除
-          // 解决后端找不到活跃流时静默返回 Ok 导致前端状态永久卡在 streaming 的问题
-          // 与后续 variant_end 事件兼容（handleVariantEnd 是幂等的）
-          set((s) => {
-            return batchUpdate((draft) => {
-              // 找到包含此变体的消息
-              for (const [, message] of draft.messageMap.entries()) {
-                const variant = message.variants?.find((v) => v.id === variantId);
-                if (variant && (variant.status === 'streaming' || variant.status === 'pending')) {
-                  variant.status = 'cancelled' as VariantStatus;
-                  // 清理该变体内 running / isPreparing 块，并从 activeBlockIds 移除
-                  cleanupVariantTerminalBlocks(
-                    draft.blocks as Map<string, Block>,
-                    draft.activeBlockIds,
-                    variant.blockIds,
-                    'cancelled',
-                    'cancelled',
-                  );
-                  // 从 streamingVariantIds 移除
-                  draft.streamingVariantIds = removeFromSet(draft.streamingVariantIds, variantId);
-                  // 如果所有变体都结束了，恢复 sessionStatus 到 idle
-                  if (draft.streamingVariantIds.size === 0 && draft.sessionStatus === 'streaming') {
-                    draft.sessionStatus = 'idle';
-                    draft.currentStreamingMessageId = null;
-                    draft.activeBlockIds = new Set();
-                  }
-                  break;
-                }
-              }
-            })(s);
-          });
-
-          const cancelCallback = (getState() as ChatStoreState & ChatStore & {
-            _cancelVariantCallback?: ((variantId: string) => Promise<void>) | null
-          })._cancelVariantCallback;
-
-          if (cancelCallback) {
-            try {
-              await cancelCallback(variantId);
-              console.log('[ChatStore] cancelVariant:', variantId);
-            } catch (error) {
-              // 后端调用失败不回滚：变体可能已自然结束，乐观更新状态仍然正确
-              console.error('[ChatStore] cancelVariant backend call failed (non-fatal):', getErrorMessage(error));
-            }
+          const state = getState();
+          const messageId = state.currentStreamingMessageId;
+          if (!messageId) return;
+          const target = state.messageMap.get(messageId)?.variants?.find(v => v.id === variantId);
+          if (!target || !isUnfinishedVariant(target)) return;
+          // A continuation has one session stream, not a parallel variant token.
+          if (state.continuation?.variantId === variantId) return state.abortStream();
+          const attempt = currentRetry;
+          // A rejected IPC must leave the stream stoppable. A natural end while awaiting it wins.
+          if (state._cancelVariantCallback) await state._cancelVariantCallback(variantId);
+          if (attempt && attempt === currentRetry && attempt.messageId === messageId
+            && getState().getVariants(messageId).some(v => v.id === variantId && v.status === 'pending')) {
+            attempt.stopped.add(variantId);
+            finishRetry(messageId);
+            return;
           }
+          if (getState().messageOperationLock !== state.messageOperationLock) return;
+          set(batchUpdate(draft => {
+            if (draft.currentStreamingMessageId !== messageId) return;
+            const msg = draft.messageMap.get(messageId);
+            const variant = msg?.variants?.find(v => v.id === variantId);
+            if (!msg || !variant || !isUnfinishedVariant(variant)) return;
+            variant.status = 'cancelled';
+            recoverSelection(draft, msg);
+            cleanupVariantTerminalBlocks(draft.blocks, draft.activeBlockIds, variant.blockIds, 'cancelled', 'cancelled');
+            draft.streamingVariantIds.delete(variantId);
+          }));
+          finishRetry(messageId);
+          syncSelection(messageId);
         },
 
         retryAllVariants: async (messageId: string): Promise<void> => {
           const state = getState();
-
-          // 🆕 P1修复：检查操作锁（避免并发操作）
-          if (state.messageOperationLock) {
-            console.warn('[ChatStore] retryAllVariants: Operation in progress, ignoring:', state.messageOperationLock);
-            showOperationLockNotification(state.sessionId);
-            return;
-          }
-
-          const message = state.messageMap.get(messageId);
-
-          if (!message) {
-            console.warn('[ChatStore] retryAllVariants: Message not found:', messageId);
-            return;
-          }
-
-          const variants = message.variants ?? [];
-          if (variants.length === 0) {
-            console.warn('[ChatStore] retryAllVariants: No variants found');
-            return;
-          }
-
-          // 筛选可重试的变体（优先 error/cancelled，否则 success）
-          const retryableVariants = variants.filter(
-            (v) => v.status === 'error' || v.status === 'cancelled'
-          );
-          const fallbackVariants = retryableVariants.length === 0
-            ? variants.filter((v) => v.status === 'success')
-            : [];
-          const targetVariants = retryableVariants.length > 0 ? retryableVariants : fallbackVariants;
-
-          if (targetVariants.length === 0) {
-            console.warn('[ChatStore] retryAllVariants: No retryable variants');
-            return;
-          }
-
-          // 🆕 P1修复：调用模式插件的 onSendMessage 钩子（与 retryVariant 保持一致）
-          // 使用 getResolved 确保继承链上的 onSendMessage 不被遗漏
-          const modePlugin = modeRegistry.getResolved(state.mode);
-          if (modePlugin?.onSendMessage) {
-            const msgIndex = state.messageOrder.indexOf(messageId);
-            const prevUserMsgId = msgIndex > 0 ? state.messageOrder[msgIndex - 1] : null;
-            const prevUserMsg = prevUserMsgId ? state.messageMap.get(prevUserMsgId) : null;
-            const userContent = prevUserMsg?.role === 'user'
-              ? state.blocks.get(prevUserMsg.blockIds.find(id => state.blocks.get(id)?.type === 'content') || '')?.content || ''
-              : '';
-            modePlugin.onSendMessage(state, userContent);
-          }
-
-          const retryAllCallback = (getState() as ChatStoreState & ChatStore & {
-            _retryAllVariantsCallback?: ((messageId: string, variantIds: string[]) => Promise<void>) | null
-          })._retryAllVariantsCallback;
-
-          if (!retryAllCallback) {
-            console.warn(
-              '[ChatStore] retryAllVariants: No retryAllVariants callback set. Use setRetryAllVariantsCallback() to inject backend logic.'
-            );
-            return;
-          }
-
-          const variantIds = targetVariants.map((variant) => variant.id);
-
-          console.log('[ChatStore] retryAllVariants: Retrying', variantIds.length, 'variants');
-
-          // 使用单一锁，避免批量重试被阻塞
-          set({ messageOperationLock: { messageId, operation: 'retry' } });
-          // 🔧 补充：批量重试期间进入 streaming，避免并发发送
-          set({ sessionStatus: 'streaming', currentStreamingMessageId: messageId });
-
+          const variants = state.messageMap.get(messageId)?.variants ?? [];
+          const failed = variants.filter(v => v.status === 'error' || v.status === 'cancelled');
+          const targets = failed.length ? failed : variants.filter(v => v.status === 'success');
+          const send = state._retryAllVariantsCallback;
+          if (!send) throw new Error(i18n.t('chatV2:variant.retryFailed'));
           try {
-            // 重置目标变体状态并清理旧块
-            set(batchUpdate((draft) => {
-              const msg = draft.messageMap.get(messageId);
-              if (!msg || !msg.variants) return;
-
-              const targetSet = new Set(variantIds);
-              for (const variant of msg.variants) {
-                if (!targetSet.has(variant.id)) continue;
-
-                const oldBlockIds = variant.blockIds;
-                variant.status = 'pending';
-                variant.error = undefined;
-                variant.blockIds = [];
-
-                for (const blockId of oldBlockIds) {
-                  draft.blocks.delete(blockId);
-                }
-              }
-
-              draft.streamingVariantIds = addMultipleToSet(draft.streamingVariantIds, variantIds);
-            }));
-
-            await retryAllCallback(messageId, variantIds);
-            console.log('[ChatStore] retryAllVariants completed');
+            await retry(messageId, targets, () => send(messageId, targets.map(v => v.id)));
           } catch (error) {
-            const errorMsg = getErrorMessage(error);
-            console.error('[ChatStore] retryAllVariants failed:', errorMsg);
-
-            set(batchUpdate((draft) => {
-              const msg = draft.messageMap.get(messageId);
-              if (!msg || !msg.variants) return;
-
-              const targetSet = new Set(variantIds);
-              for (const variant of msg.variants) {
-                if (!targetSet.has(variant.id)) continue;
-                variant.status = 'error';
-                variant.error = errorMsg;
-              }
-
-              draft.streamingVariantIds = removeMultipleFromSet(draft.streamingVariantIds, variantIds);
-            }));
-
-            set({ sessionStatus: 'idle', currentStreamingMessageId: null, activeBlockIds: new Set() });
+            // The desktop footer also calls this action directly.
             showGlobalNotification('error', i18n.t('chatV2:variant.retryFailedWithDetail', {
-              error: errorMsg,
+              error: getErrorMessage(error),
             }));
             throw error;
-          } finally {
-            set({ messageOperationLock: null });
           }
         },
+
+        handleVariantDeleted: applyDeletion,
+        handleVariantRetryResult,
+        flushPendingVariantSelections,
 
         handleVariantStart: (event: BackendVariantEvent): void => {
           const { messageId, variantId, modelId } = event;
@@ -484,7 +569,9 @@ export function createVariantStoreActions(
 
           // ✅ CRITICAL-002 修复: 在 batchUpdate 内部完成所有更新
           set((s) => {
+            if (s.currentStreamingMessageId && s.currentStreamingMessageId !== messageId) return s;
             const message = s.messageMap.get(messageId);
+            if (message && message.role !== 'assistant') return s;
 
             logMultiVariant('store', 'handleVariantStart_message_lookup', {
               messageId,
@@ -529,6 +616,7 @@ export function createVariantStoreActions(
 
             const existingVariants = message.variants ?? [];
             const existingVariant = existingVariants.find((v) => v.id === variantId);
+            if (existingVariant && !isUnfinishedVariant(existingVariant)) return s;
 
             return batchUpdate((draft) => {
               const msg = draft.messageMap.get(messageId);
@@ -538,7 +626,7 @@ export function createVariantStoreActions(
                 // 更新现有变体状态
                 const variantIndex = msg.variants!.findIndex((v) => v.id === variantId);
                 if (variantIndex !== -1) {
-                  msg.variants![variantIndex].status = 'streaming';
+                  beginVariant(draft, msg, msg.variants![variantIndex]);
                   // 🔧 修复：更新变体的 modelId（重试时可能使用不同模型）
                   msg.variants![variantIndex].modelId = modelId;
                 }
@@ -596,7 +684,11 @@ export function createVariantStoreActions(
               }
 
               // 在 draft 内部更新 streamingVariantIds
-              draft.streamingVariantIds = addToSet(draft.streamingVariantIds, variantId);
+              draft.streamingVariantIds.add(variantId);
+              if (!draft.currentStreamingMessageId) {
+                draft.currentStreamingMessageId = messageId;
+                draft.sessionStatus = 'streaming';
+              }
             })(s);
           });
         },
@@ -620,116 +712,37 @@ export function createVariantStoreActions(
             return;
           }
 
-          // ✅ CRITICAL-002 修复: 在 batchUpdate 内部完成所有更新
-          set((s) => {
-            // 找到包含此变体的消息
-            let foundMessageId: string | null = null;
-            let variantBlockIds: string[] = [];
+          const state = getState();
+          const messageId = event.messageId ?? state.currentStreamingMessageId;
+          // A late/unknown end must never clear an unrelated (possibly single-model) stream.
+          if (!messageId || messageId !== state.currentStreamingMessageId) return;
+          const target = state.messageMap.get(messageId)?.variants?.find(v => v.id === variantId);
+          if (!target || !isUnfinishedVariant(target)) return;
 
-            for (const [msgId, message] of s.messageMap.entries()) {
-              const variant = message.variants?.find((v) => v.id === variantId);
-              if (variant) {
-                foundMessageId = msgId;
-                variantBlockIds = variant.blockIds;
-                break;
-              }
+          set(batchUpdate(draft => {
+            const msg = draft.messageMap.get(messageId);
+            const variant = msg?.variants?.find(v => v.id === variantId);
+            if (!msg || !variant) return;
+            // A cancelled reservation may emit only variant_end, without start.
+            if (variant.status === 'pending' && currentRetry?.messageId === messageId) {
+              beginVariant(draft, msg, variant);
             }
-
-            if (!foundMessageId) {
-              logMultiVariant('store', 'handleVariantEnd_complete', {
-                variantId,
-                status,
-                foundMessageId: null,
-                variantBlockIds: [],
-                remainingStreamingVariants: s.streamingVariantIds.size - 1,
-              }, 'warning');
-              const newStreamingVariantIds = removeFromSet(s.streamingVariantIds, variantId);
-              return {
-                streamingVariantIds: newStreamingVariantIds,
-                ...(newStreamingVariantIds.size === 0 && s.sessionStatus === 'streaming'
-                  ? { sessionStatus: 'idle', currentStreamingMessageId: null, activeBlockIds: new Set() }
-                  : {}),
-              };
+            variant.status = status;
+            variant.error = error ?? undefined;
+            if (usage) variant.usage = usage;
+            const { removedPreparingIds } = cleanupVariantTerminalBlocks(
+              draft.blocks, draft.activeBlockIds, variant.blockIds, status, error,
+            );
+            if (removedPreparingIds.length) {
+              const removed = new Set(removedPreparingIds);
+              variant.blockIds = variant.blockIds.filter(id => !removed.has(id));
+              msg.blockIds = msg.blockIds.filter(id => !removed.has(id));
             }
-
-            return batchUpdate((draft) => {
-              const msg = draft.messageMap.get(foundMessageId);
-              if (!msg) return;
-
-              const variantIndex = msg.variants!.findIndex((v) => v.id === variantId);
-              if (variantIndex !== -1) {
-                msg.variants![variantIndex].status = status as VariantStatus;
-                msg.variants![variantIndex].error = error ?? undefined;
-                // 🆕 P0修复：存储变体级别的 Token 统计
-                if (usage) {
-                  msg.variants![variantIndex].usage = usage;
-                }
-              }
-
-              // 🔧 P0修复：更新变体内部所有块的状态（含 running 与 isPreparing）
-              // 当变体结束时（success / error / cancelled / interrupted），清理残留运行中或正在准备的块
-              const { updatedCount: updatedBlockCount, removedPreparingIds } =
-                cleanupVariantTerminalBlocks(
-                  draft.blocks as Map<string, Block>,
-                  draft.activeBlockIds,
-                  variantBlockIds,
-                  status as VariantStatus,
-                  error,
-                );
-              if (removedPreparingIds.length > 0) {
-                const removedSet = new Set(removedPreparingIds);
-                if (variantIndex !== -1) {
-                  msg.variants![variantIndex].blockIds = msg.variants![variantIndex].blockIds.filter(
-                    (id) => !removedSet.has(id),
-                  );
-                }
-                msg.blockIds = msg.blockIds.filter((id) => !removedSet.has(id));
-              }
-
-              if (updatedBlockCount > 0) {
-                logMultiVariant('store', 'handleVariantEnd_blocks_updated', {
-                  variantId,
-                  updatedBlockCount,
-                  variantBlockIds,
-                  status,
-                }, 'info');
-              }
-
-              // 如果当前激活的是此变体且变成了 error，需要切换到其他可用变体
-              if (msg.activeVariantId === variantId && status === 'error') {
-                msg.activeVariantId = determineActiveVariantId(msg.variants ?? []);
-                // 🔧 P1-3 修复：切换活跃变体时同步更新 _meta.modelId
-                // 与 handleVariantStart / deleteVariant 保持一致
-                const newActiveVariant = msg.variants?.find(v => v.id === msg.activeVariantId);
-                if (newActiveVariant?.modelId) {
-                  if (!msg._meta) {
-                    msg._meta = {};
-                  }
-                  msg._meta.modelId = newActiveVariant.modelId;
-                }
-              }
-
-              // 在 draft 内部更新 streamingVariantIds
-              draft.streamingVariantIds = removeFromSet(draft.streamingVariantIds, variantId);
-
-              // 🔧 补充：所有变体结束后，恢复 sessionStatus
-              if (draft.streamingVariantIds.size === 0 && draft.sessionStatus === 'streaming') {
-                draft.sessionStatus = 'idle';
-                draft.currentStreamingMessageId = null;
-                draft.activeBlockIds = new Set();
-              }
-
-              logMultiVariant('store', 'handleVariantEnd_complete', {
-                variantId,
-                status,
-                foundMessageId,
-                variantBlockIds,
-                remainingStreamingVariants: draft.streamingVariantIds.size,
-                // 🆕 P0修复：日志中包含 usage 信息
-                usage: usage ? { total: usage.totalTokens, source: usage.source } : undefined,
-              }, status === 'success' ? 'success' : 'warning');
-            })(s);
-          });
+            recoverSelection(draft, msg);
+            draft.streamingVariantIds.delete(variantId);
+          }));
+          finishRetry(messageId);
+          syncSelection(messageId);
         },
 
         addBlockToVariant: (
@@ -766,37 +779,41 @@ export function createVariantStoreActions(
               messageBlockIdsBefore: message.blockIds,
             }, variant ? 'info' : 'warning');
 
-            return updateSingleMessage(messageId, (draft) => {
-              // 🔧 将 block 添加到 variant.blockIds
-              if (!draft.variants) {
-                draft.variants = [];
-              }
-
-              let variantIndex = draft.variants.findIndex(v => v.id === variantId);
-              if (variantIndex === -1) {
-                // 🆕 防御性补齐：变体不存在时创建占位变体，避免 block 丢失
-                draft.variants.push({
+            if (s.currentStreamingMessageId && s.currentStreamingMessageId !== messageId) return s;
+            if (message.role !== 'assistant' || s.blocks.get(blockId)?.messageId !== messageId) return s;
+            if (sharedBlockIds(message.sharedContext).includes(blockId)) return s;
+            if (variant && !isUnfinishedVariant(variant)) return s;
+            return batchUpdate((state) => {
+              const draft = state.messageMap.get(messageId)!;
+              draft.variants ??= [];
+              let targetVariant = draft.variants.find(v => v.id === variantId);
+              if (!targetVariant) {
+                // A block can arrive before variant_start.
+                targetVariant = {
                   id: variantId,
                   modelId: draft._meta?.modelId ?? '',
                   blockIds: [],
                   status: 'streaming',
                   createdAt: Date.now(),
-                });
-                variantIndex = draft.variants.length - 1;
-                if (!draft.activeVariantId) {
-                  draft.activeVariantId = variantId;
-                }
+                };
+                draft.variants.push(targetVariant);
+                draft.activeVariantId ??= variantId;
               }
-
-              const targetVariant = draft.variants[variantIndex];
-              // 避免重复添加
-              if (targetVariant.blockIds.includes(blockId)) {
-                logMultiVariant('store', 'addBlockToVariant_already_exists', {
-                  variantId,
-                  blockId,
-                }, 'warning');
-                return;
+              // createBlockInternal may have provisionally routed this block to a
+              // live single-model version. An explicit variantId takes precedence.
+              for (const sibling of draft.variants) {
+                if (sibling.id === variantId || !sibling.meta?.versioned || !isUnfinishedVariant(sibling)) continue;
+                const position = sibling.blockIds.indexOf(blockId);
+                if (position >= 0) sibling.blockIds.splice(position, 1);
               }
+              beginVariant(state, draft, targetVariant, blockId);
+              if (!state.currentStreamingMessageId) {
+                state.currentStreamingMessageId = messageId;
+                state.sessionStatus = 'streaming';
+              }
+              const blockIndex = draft.blockIds.indexOf(blockId);
+              if (blockIndex !== -1) draft.blockIds.splice(blockIndex, 1);
+              if (targetVariant.blockIds.includes(blockId)) return;
 
               // 🔧 按 startedAt 有序插入（与 createBlockInternal 同策略）：
               // 晚到/重放块插入正确位置，避免残留在 variant.blockIds 末尾
@@ -823,14 +840,6 @@ export function createVariantStoreActions(
                   }
                 }
                 targetVariant.blockIds.splice(variantInsertAt, 0, blockId);
-              }
-
-              // 🔧 从 message.blockIds 移除该 block（避免重复）
-              // handler.onStart 会将 block 添加到 message.blockIds
-              // 多变体模式下，block 应该只存在于 variant.blockIds
-              const blockIndex = draft.blockIds.indexOf(blockId);
-              if (blockIndex !== -1) {
-                draft.blockIds.splice(blockIndex, 1);
               }
 
               const updatedVariant = draft.variants?.find(v => v.id === variantId);
@@ -875,7 +884,7 @@ export function createVariantStoreActions(
             return undefined;
           }
 
-          return message.variants.find((v) => v.id === message.activeVariantId);
+          return resolveDisplayVariant(message.variants, message.activeVariantId);
         },
 
         getVariants: (messageId: string): Variant[] => {
@@ -901,47 +910,11 @@ export function createVariantStoreActions(
           return (message?.variants?.length ?? 0) > 1;
         },
 
-        // ================================================================
-        // 【权威实现】displayBlockIds 计算逻辑
-        // ================================================================
-        // 
-        // 此函数是前端计算 displayBlockIds 的权威实现。
-        // 
-        // 【统一逻辑】（需与后端 types.rs::get_active_block_ids 保持一致）：
-        //   1. 无变体时：返回 message.blockIds
-        //   2. 有变体时：返回 activeVariant.blockIds
-        //   3. 找不到激活变体时：回退到 message.blockIds
-        // 
-        // 【其他位置的调用方】应该使用此方法，不要重复实现：
-        //   - useVariantUI.ts 已改为调用此方法
-        //   - variantActions.ts 中的实现是独立模块的备用实现
-        // ================================================================
+        // Preserve stored block order and avoid displaying every answer together on legacy records.
         getDisplayBlockIds: (messageId: string): string[] => {
-          const state = getState();
-          const message = state.messageMap.get(messageId);
-
-          if (!message) {
-            return [];
-          }
-
-          // Step 1: 获取 blockIds
-          let blockIds: string[];
-          
-          // 无变体时：返回 message.blockIds
-          if (!message.variants || message.variants.length === 0) {
-            blockIds = message.blockIds;
-          } else {
-            // 有变体时：返回 activeVariant.blockIds，找不到时回退到 message.blockIds
-            const activeVariant = message.variants.find(
-              (v) => v.id === message.activeVariantId
-            );
-            blockIds = activeVariant?.blockIds ?? message.blockIds;
-          }
-
-          // Step 2: 直接返回原始顺序，不再排序
-          // 后端已经保证了正确的交替顺序（thinking → tool → thinking → tool）
-          // 前端排序会破坏这个顺序（因为多个 thinking 块的 firstChunkAt 相同）
-          return blockIds;
+          const message = getState().messageMap.get(messageId);
+          if (!message) return [];
+          return resolveDisplayVariant(message.variants ?? [], message.activeVariantId)?.blockIds ?? message.blockIds;
         },
 
         // ========== 变体回调设置 ==========
@@ -949,6 +922,9 @@ export function createVariantStoreActions(
         setSwitchVariantCallback: (
           callback: ((messageId: string, variantId: string) => Promise<void>) | null
         ): void => {
+          // Closing a tab can cancel the debounce timer before the first write.
+          if (!callback) void flushPendingVariantSelections();
+          if (callback !== getState()._switchVariantCallback) selections.clear();
           set({ _switchVariantCallback: callback } as Partial<ChatStoreState>);
           console.log('[ChatStore] SwitchVariant callback', callback ? 'set' : 'cleared');
         },

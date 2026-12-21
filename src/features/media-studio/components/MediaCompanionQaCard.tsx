@@ -17,6 +17,7 @@ import { coarseHitClassFor24, coarseHitClassFor28 } from '@/components/ui/coarse
 import { cn } from '@/utils/cn';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import {
+  MAX_HISTORY_TURNS,
   type CompanionQaCitation,
   type CompanionQaResult,
   type CompanionQaTurn,
@@ -52,6 +53,7 @@ export interface MediaCompanionQaMessage {
   retryPayload?: {
     text: string;
     presetId?: string;
+    history: CompanionQaTurn[];
   };
 }
 
@@ -75,6 +77,8 @@ export const MEDIA_QA_DEFAULT_PRESETS: MediaCompanionQaPreset[] = [
 
 export interface MediaCompanionQaCardProps {
   anchor: MediaCompanionAnchor | null;
+  /** Read the actual playhead between the once-per-second label updates. */
+  getCurrentAnchor?: () => MediaCompanionAnchor;
   defaultMinimized?: boolean;
   expandSignal?: string | number | boolean;
   presets?: MediaCompanionQaPreset[];
@@ -88,6 +92,7 @@ export interface MediaCompanionQaCardProps {
   onCancelRequest?: (requestId: string) => void;
   onSeekTimestamp: (seconds: number) => void;
   onOpenSettings: () => void;
+  promoting?: boolean;
   onPromoteToMainChat?: (payload: {
     messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; anchor?: MediaCompanionAnchor | null }>;
     anchor: MediaCompanionAnchor | null;
@@ -106,6 +111,7 @@ const LinkedAnswerBody: React.FC<{
 
 export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
   anchor,
+  getCurrentAnchor,
   defaultMinimized = false,
   expandSignal,
   presets = MEDIA_QA_DEFAULT_PRESETS,
@@ -113,6 +119,7 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
   onCancelRequest,
   onSeekTimestamp,
   onOpenSettings,
+  promoting = false,
   onPromoteToMainChat,
   onClearAnchor,
   className,
@@ -208,6 +215,7 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
   const handleClearBoundAnchor = useCallback(() => {
     setBoundAnchor(null);
     onClearAnchor?.();
+    inputRef.current?.focus();
   }, [onClearAnchor]);
 
   const jumpTitle = useCallback(
@@ -220,16 +228,20 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
   );
 
   const runQuestion = useCallback(
-    async (text: string, options?: { presetId?: string; appendUserBubble?: boolean }) => {
-      const trimmed = text.trim();
-      if (!trimmed || isSending) return;
-
-      const currentAnchor = boundAnchor;
-      const history: CompanionQaTurn[] = messagesRef.current
+    async (text: string, options?: { presetId?: string; retry?: MediaCompanionQaMessage }) => {
+      if (!text.trim() || activeRequestIdRef.current) return;
+      const retry = options?.retry;
+      const currentAnchor = retry ? retry.anchor ?? null : boundAnchor && (getCurrentAnchor?.() ?? boundAnchor);
+      const prefix = !retry && options?.presetId && currentAnchor
+        ? t('chatV2:miniChat.anchorPrefix', { label: currentAnchor.label, defaultValue: '【{{label}}】' })
+        : '';
+      const trimmed = (prefix + text).trim();
+      const history: CompanionQaTurn[] = retry?.retryPayload?.history ?? messagesRef.current
         .filter((m) => m.kind === 'user' || m.kind === 'answer')
+        .slice(-MAX_HISTORY_TURNS)
         .map((m) => ({ role: m.role, content: m.content }));
 
-      if (options?.appendUserBubble !== false) {
+      if (!retry) {
         const userMsg: MediaCompanionQaMessage = {
           id: `mini-msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           role: 'user',
@@ -243,6 +255,13 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
       const requestId = `media-qa-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       activeRequestIdRef.current = requestId;
       setIsSending(true);
+      const retryPayload = { text: trimmed, presetId: options?.presetId, history };
+      const publish = (reply: Omit<MediaCompanionQaMessage, 'id' | 'role' | 'anchor'>) => {
+        const message: MediaCompanionQaMessage = { id: requestId, role: 'assistant', anchor: currentAnchor, ...reply };
+        setMessages(prev => retry
+          ? prev.map(item => item.id === retry.id ? message : item)
+          : [...prev, message]);
+      };
 
       try {
         const result = await onAskQuestion({
@@ -256,46 +275,26 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
         if (result.kind === 'cancelled') return;
 
         if (result.kind === 'answer') {
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `mini-msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              role: 'assistant',
-              kind: 'answer',
-              content: result.content,
-              anchor: currentAnchor,
-              citations: result.citations,
-              hasInlineCitations: result.hasInlineCitations,
-            },
-          ]);
+          publish({
+            kind: 'answer',
+            content: result.content,
+            citations: result.citations,
+            hasInlineCitations: result.hasInlineCitations,
+          });
         } else if (result.kind === 'unconfigured') {
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `mini-msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              role: 'assistant',
-              kind: 'unconfigured',
-              content: result.notice,
-              anchor: currentAnchor,
-              citations: result.citations,
-              suggestSettings: true,
-            },
-          ]);
+          publish({
+            kind: 'unconfigured',
+            content: result.notice,
+            citations: result.citations,
+            suggestSettings: true,
+          });
         } else {
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `mini-msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              role: 'assistant',
-              kind: 'error',
-              content: result.message,
-              anchor: currentAnchor,
-              suggestSettings: result.suggestSettings,
-              retryPayload: result.retryable
-                ? { text: trimmed, presetId: options?.presetId }
-                : undefined,
-            },
-          ]);
+          publish({
+            kind: 'error',
+            content: result.message,
+            suggestSettings: result.suggestSettings,
+            retryPayload: result.retryable ? retryPayload : undefined,
+          });
         }
       } catch (err: unknown) {
         if (!mountedRef.current || activeRequestIdRef.current !== requestId) return;
@@ -305,27 +304,19 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
             : t('mediaStudio:miniChat.requestFailed', {
                 defaultValue: 'AI 伴读请求失败，请重试。',
               });
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `mini-msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            role: 'assistant',
-            kind: 'error',
-            content: message,
-            anchor: currentAnchor,
-            retryPayload: { text: trimmed, presetId: options?.presetId },
-          },
-        ]);
+        publish({
+          kind: 'error',
+          content: message,
+          retryPayload,
+        });
       } finally {
         if (activeRequestIdRef.current === requestId) {
           activeRequestIdRef.current = null;
-        }
-        if (mountedRef.current) {
-          setIsSending(false);
+          if (mountedRef.current) setIsSending(false);
         }
       }
     },
-    [boundAnchor, isSending, onAskQuestion, t],
+    [boundAnchor, getCurrentAnchor, onAskQuestion, t],
   );
 
   const handleCancelActive = useCallback(() => {
@@ -342,15 +333,9 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
       const localizedPrompt = t(`mediaStudio:miniChat.presets.${preset.id}.prompt`, {
         defaultValue: preset.promptTemplate,
       });
-      const contextualPrefix = boundAnchor
-        ? t('chatV2:miniChat.anchorPrefix', {
-            label: boundAnchor.label,
-            defaultValue: '【{{label}}】',
-          })
-        : '';
-      void runQuestion(`${contextualPrefix}${localizedPrompt}`, { presetId: preset.id });
+      void runQuestion(localizedPrompt, { presetId: preset.id });
     },
-    [boundAnchor, isSending, runQuestion, t],
+    [isSending, runQuestion, t],
   );
 
   const handleSubmitForm = useCallback(
@@ -435,7 +420,7 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
       data-testid="contextual-mini-chat"
       onKeyDown={handlePanelKeyDown}
       className={cn(
-        'w-full max-w-none min-h-0 flex-1 rounded-xl border border-border/30 bg-background/60 text-card-foreground shadow-none flex flex-col overflow-hidden motion-safe:animate-chat-rise-in motion-reduce:animate-none',
+        'w-full max-w-none min-h-0 flex-1 rounded-xl border border-border/30 bg-background/60 text-card-foreground shadow-none flex flex-col overflow-x-hidden overflow-y-auto scroll-py-2 motion-safe:animate-chat-rise-in motion-reduce:animate-none',
         className,
       )}
     >
@@ -456,6 +441,8 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
             variant="ghost"
             size="sm"
             onClick={handlePromote}
+            disabled={promoting}
+            aria-busy={promoting}
             data-testid="promote-to-main-chat-btn"
             className={cn(
               coarseHitClassFor28,
@@ -463,7 +450,9 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
             )}
           >
             <span>{t('chatV2:miniChat.promoteButton', { defaultValue: '迁入主会话' })}</span>
-            <ArrowUpRight className="w-3 h-3" />
+            {promoting
+              ? <CircleNotch className="w-3 h-3 motion-safe:animate-spin" aria-hidden="true" />
+              : <ArrowUpRight className="w-3 h-3" aria-hidden="true" />}
           </DsButton>
           <DsButton
             type="button"
@@ -598,7 +587,7 @@ export const MediaCompanionQaCard: React.FC<MediaCompanionQaCardProps> = ({
                           onClick={() =>
                             void runQuestion(msg.retryPayload!.text, {
                               presetId: msg.retryPayload!.presetId,
-                              appendUserBubble: false,
+                              retry: msg,
                             })
                           }
                           data-testid="media-qa-retry-btn"

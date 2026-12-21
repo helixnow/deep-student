@@ -4,24 +4,42 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { isContentDirty, saveContentNow } from '@/features/workbench/apps/content/contentDirtyRegistry';
 import { EssayGradingAPI } from '@/essay-grading/essayGradingApi';
 import { TauriAPI } from '@/utils/tauriApi';
+import type { GradingRequest } from '@/essay-grading/useEssayGradingStream';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 
 const mocks = vi.hoisted(() => ({
   stream: {
-    startGrading: vi.fn(async () => 'cancelled'),
-    cancelGrading: vi.fn(), retryGrading: vi.fn(), resetState: vi.fn(), setGradingResult: vi.fn(),
+    startGrading: vi.fn(async (_request: GradingRequest) => 'cancelled'),
+    listeners: new Map<string, (event: { payload: Record<string, unknown> }) => void>(),
   },
   settingsStore: new Map<string, string>(),
+  saveTextFile: vi.fn(async (_params: { content: string }) => ({ canceled: false })),
+  saveNote: vi.fn(),
+  clipboard: vi.fn(),
   roundInputText: 'Nowadays many students spends too much time on phones.',
   roundGradingResult:
     'Nowadays many students <replace old="spends" new="spend" reason="主谓一致"/> too much time on phones.',
 }));
 
-vi.mock('@/essay-grading/useEssayGradingStream', () => ({
-  useEssayGradingStream: () => mocks.stream,
+// Keep the real stream hook, including its cancellation and command-response fallback.
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, handler: (event: { payload: Record<string, unknown> }) => void) => {
+    mocks.stream.listeners.set(name, handler);
+    return () => { mocks.stream.listeners.delete(name); };
+  },
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn(async () => null),
+  invoke: vi.fn(async (name: string, args: { request: GradingRequest }) => {
+    if (name !== 'essay_grading_stream') return null;
+    const { request } = args;
+    if (await mocks.stream.startGrading(request) !== 'completed') return null;
+    return {
+      round_id: 'round-2', session_id: request.session_id, round_number: request.round_number,
+      grading_result: 'New feedback', overall_score: 85, dimension_scores_json: null,
+      created_at: '2026-11-30T00:00:00Z',
+    };
+  }),
 }));
 
 vi.mock('@/utils/tauriApi', () => ({
@@ -83,36 +101,35 @@ vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: vi.fn(),
 }));
 
+vi.mock('@/utils/fileManager', () => ({ fileManager: { saveTextFile: mocks.saveTextFile } }));
+vi.mock('@/utils/clipboardUtils', () => ({ copyTextToClipboard: mocks.clipboard }));
 vi.mock('@/shared/notes', () => ({
-  useSaveAsNoteFlow: () => ({ start: vi.fn(), pickerProps: { open: false, onOpenChange: vi.fn() } }),
+  useSaveAsNoteFlow: () => ({ start: mocks.saveNote, pickerProps: { open: false, onOpenChange: vi.fn() } }),
   SaveAsNoteFolderPicker: () => null,
 }));
 
 vi.mock('@/components/essay-grading/GradingMain', () => ({
-  GradingMain: (props: {
-    inputText: string;
-    setInputText: (text: string) => void;
-    topicText: string;
-    setTopicText: (text: string) => void;
-    onGrade: () => void;
-    onRetry: () => void;
-    onApplySuggestion: (change: { key?: string; original?: string; replacement?: string }) => void;
-    appliedSuggestionKeys: ReadonlySet<string>;
-    roundNavigation?: { onPrev: () => void };
-  }) => (
+  GradingMain: (props: React.ComponentProps<typeof import('@/components/essay-grading/GradingMain').GradingMain>) => (
     <div>
-      {props.roundNavigation && <button onClick={props.roundNavigation.onPrev}>Previous round</button>}
-      <div data-testid="essay-input-text">{props.inputText}</div>
-      <textarea aria-label="Body" value={props.inputText} onChange={e => props.setInputText(e.target.value)} />
-      <textarea aria-label="Topic" value={props.topicText} onChange={e => props.setTopicText(e.target.value)} />
+      <textarea aria-label="Body" value={props.inputText} onChange={event => props.setInputText(event.target.value)} />
+      <textarea aria-label="Topic" value={props.topicText} onChange={event => props.setTopicText(event.target.value)} />
+      <div data-testid="result">{props.gradingResult}</div>
+      <div data-testid="original">{props.originalText}</div>
+      <div data-testid="round">{props.currentRound}</div>
       <button onClick={props.onGrade}>Grade</button>
-      <button onClick={props.onRetry}>Retry</button>
-      <div data-testid="essay-applied-count">{props.appliedSuggestionKeys.size}</div>
+      {props.isGrading && <button onClick={props.onCancelGrading}>Stop</button>}
+      {props.canRetry && <button onClick={props.onRetry}>Retry</button>}
+      {props.roundNavigation && <button onClick={props.roundNavigation.onPrev}>Previous round</button>}
+      <button onClick={props.onExportResult}>Export</button>
+      <button onClick={props.onSaveAsNote}>Note</button>
+      <button onClick={props.onCopyResult}>Copy</button>
+      <div data-testid="essay-input-text">{props.inputText}</div>
+      <div data-testid="essay-applied-count">{props.appliedSuggestionKeys?.size}</div>
       <button
         type="button"
         data-testid="apply-spend-btn"
         onClick={() =>
-          props.onApplySuggestion({
+          props.onApplySuggestion?.({
             key: 'sug-spends-spend',
             original: 'spends',
             replacement: 'spend',
@@ -127,7 +144,7 @@ vi.mock('@/components/essay-grading/GradingMain', () => ({
 
 import { EssayGradingWorkbench } from '@/components/EssayGradingWorkbench';
 
-describe('EssayGradingWorkbench apply suggestion -> save & close -> F5 persistence', () => {
+describe('EssayGradingWorkbench draft and round persistence', () => {
   const sessionId = 'essay-persist-f5';
 
   const makeDstuMode = () => ({
@@ -295,6 +312,9 @@ describe('EssayGradingWorkbench apply suggestion -> save & close -> F5 persisten
     expect(mocks.stream.startGrading).toHaveBeenLastCalledWith(expect.objectContaining({
       round_number: 3, previous_input: 'Earlier essay', previous_result: 'Earlier feedback',
     }));
+    expect(screen.getByTestId('round')).toHaveTextContent('1');
+    expect(screen.getByTestId('result')).toHaveTextContent('Earlier feedback');
+    expect(screen.getByLabelText('Body')).toHaveValue('Revising round one');
   });
 
   it('does not reuse a completed round number after a refresh failure or erase another draft', async () => {
@@ -368,5 +388,156 @@ describe('EssayGradingWorkbench apply suggestion -> save & close -> F5 persisten
       );
       expect(screen.getByTestId('essay-applied-count')).toHaveTextContent('1');
     });
+  });
+
+  it.each(['local', 'sqlite'])('reopens a revision with its source feedback via %s', async store => {
+    const view = render(<EssayGradingWorkbench dstuMode={makeDstuMode()} />);
+    fireEvent.click(await screen.findByText('Previous round'));
+    fireEvent.change(screen.getByLabelText('Body'), { target: { value: 'Revision of round one' } });
+    if (store === 'local') {
+      view.unmount(); // Flush the debounced draft immediately.
+    } else {
+      expect(await saveContentNow('essay', sessionId)).toBe(true);
+      view.unmount();
+      localStorage.clear();
+    }
+
+    const getSetting = vi.mocked(TauriAPI.getSetting);
+    const read = getSetting.getMockImplementation()!;
+    let finish!: () => void;
+    if (store === 'sqlite') {
+      getSetting.mockImplementation(key => key === `essay.draft.${sessionId}`
+        ? new Promise(resolve => { finish = () => resolve(read(key)); })
+        : read(key));
+    }
+    try {
+      render(<EssayGradingWorkbench dstuMode={makeDstuMode()} />);
+      await screen.findByText('Previous round');
+      if (store === 'sqlite') await act(async () => { finish(); });
+      expect(screen.getByLabelText('Body')).toHaveValue('Revision of round one');
+      expect(screen.getByTestId('original')).toHaveTextContent('Earlier essay');
+      expect(screen.getByTestId('result')).toHaveTextContent('Earlier feedback');
+      expect(screen.getByTestId('round')).toHaveTextContent('1');
+      expect(isContentDirty('essay', sessionId)).toBe(true);
+      await act(async () => { fireEvent.click(screen.getByText('Grade')); });
+      expect(mocks.stream.startGrading).toHaveBeenCalledWith(expect.objectContaining({
+        input_text: 'Revision of round one', previous_input: 'Earlier essay',
+        previous_result: 'Earlier feedback', round_number: 3,
+      }));
+    } finally {
+      getSetting.mockImplementation(read);
+    }
+  });
+
+  it('submits only the active draft and flushes each resource under its own key', async () => {
+    const first = makeDstuMode();
+    const second = makeDstuMode();
+    second.session.id = second.resourceId = 'essay-second';
+    const tabs = (active: number) => (
+      <>
+        <EssayGradingWorkbench dstuMode={first} isActive={active === 1} />
+        <EssayGradingWorkbench dstuMode={second} isActive={active === 2} />
+      </>
+    );
+    const view = render(tabs(1));
+    await screen.findAllByText('Previous round');
+    const [a, b] = screen.getAllByLabelText('Body');
+    fireEvent.change(a, { target: { value: '第一篇草稿' } });
+    fireEvent.change(b, { target: { value: 'Second draft' } });
+    fireEvent.keyDown(a, { key: 'Enter', ctrlKey: true, isComposing: true });
+    expect(mocks.stream.startGrading).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.keyDown(a, { key: 'Enter', ctrlKey: true }); });
+    view.rerender(tabs(2));
+    await act(async () => { fireEvent.keyDown(b, { key: 'Enter', metaKey: true }); });
+    expect(mocks.stream.startGrading).toHaveBeenCalledTimes(2);
+    expect(mocks.stream.startGrading).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      session_id: sessionId, input_text: '第一篇草稿',
+    }));
+    expect(mocks.stream.startGrading).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      session_id: second.session.id, input_text: 'Second draft',
+    }));
+    fireEvent(window, new Event('pagehide'));
+    expect(JSON.parse(localStorage.getItem(`essay_draft_${sessionId}`)!)).toMatchObject({ inputText: '第一篇草稿' });
+    expect(JSON.parse(localStorage.getItem('essay_draft_essay-second')!)).toMatchObject({ inputText: 'Second draft' });
+  });
+
+  it('does not start grading behind the unsaved round switch confirmation', async () => {
+    render(<EssayGradingWorkbench dstuMode={makeDstuMode()} />);
+    const previous = await screen.findByText('Previous round');
+    fireEvent.change(screen.getByLabelText('Body'), { target: { value: 'Unsaved' } });
+    fireEvent.click(previous);
+    const dialog = await screen.findByRole('alertdialog');
+    await act(async () => { fireEvent.keyDown(dialog, { key: 'Enter', ctrlKey: true }); });
+    expect(mocks.stream.startGrading).not.toHaveBeenCalled();
+  });
+
+  it('keeps legacy text drafts intact offline and never reports a cancelled export as saved', async () => {
+    localStorage.setItem(`essay_draft_${sessionId}`, 'Legacy draft');
+    mocks.saveTextFile.mockResolvedValueOnce({ canceled: true });
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    try {
+      const view = render(<EssayGradingWorkbench dstuMode={makeDstuMode()} />);
+      await screen.findByText('Previous round');
+      expect(screen.getByLabelText('Body')).toHaveValue('Legacy draft');
+      fireEvent.click(screen.getByText('Grade'));
+      expect(mocks.stream.startGrading).not.toHaveBeenCalled();
+      expect(showGlobalNotification).toHaveBeenCalledWith('warning', 'essay_grading:errors.offline');
+      fireEvent.click(screen.getByText('Export'));
+      await waitFor(() => expect(mocks.saveTextFile).toHaveBeenCalledOnce());
+      expect(showGlobalNotification).not.toHaveBeenCalledWith('success', 'essay_grading:result_section.exported');
+      view.unmount();
+      expect(JSON.parse(localStorage.getItem(`essay_draft_${sessionId}`)!)).toMatchObject({ inputText: 'Legacy draft' });
+    } finally {
+      online.mockRestore();
+    }
+  });
+
+  it('associates interrupted feedback with the submitted revision, even after further edits', async () => {
+    mocks.stream.startGrading.mockImplementationOnce(() => new Promise(() => {}));
+    render(<EssayGradingWorkbench dstuMode={makeDstuMode()} />);
+    await screen.findByText('Previous round');
+    fireEvent.change(screen.getByLabelText('Body'), { target: { value: 'The submitted version' } });
+    await act(async () => { fireEvent.click(screen.getByText('Grade')); });
+    const [{ stream_session_id }] = mocks.stream.startGrading.mock.calls[0];
+    const emit = mocks.stream.listeners.get(`essay_grading_stream_${stream_session_id}`)!;
+    act(() => emit({ payload: { type: 'data', chunk: 'Partial feedback' } }));
+    expect(screen.getByTestId('original')).toHaveTextContent('The submitted version');
+    await act(async () => { fireEvent.click(screen.getByText('Stop')); });
+    fireEvent.change(screen.getByLabelText('Body'), { target: { value: 'Next edit' } });
+    expect(screen.getByTestId('original')).toHaveTextContent('The submitted version');
+    expect(screen.getByTestId('round')).toHaveTextContent('3');
+    fireEvent.click(screen.getByText('Export'));
+    await waitFor(() => expect(mocks.saveTextFile).toHaveBeenCalledOnce());
+    const [{ content }] = mocks.saveTextFile.mock.calls[0];
+    expect(content).toContain('The submitted version');
+    expect(content).toContain('Next edit');
+    expect(content).toContain('essay_grading:partial_result.hint');
+    expect(content).toContain('Partial feedback');
+    expect(content).not.toContain(mocks.roundInputText);
+  });
+
+  it('keeps graded and revised versions distinct in the exported report and note', async () => {
+    render(<EssayGradingWorkbench dstuMode={makeDstuMode()} />);
+    await screen.findByText('Previous round');
+    fireEvent.click(screen.getByTestId('apply-spend-btn'));
+    fireEvent.click(screen.getByText('Export'));
+    fireEvent.click(screen.getByText('Note'));
+    await waitFor(() => expect(mocks.saveTextFile).toHaveBeenCalledOnce());
+    await waitFor(() => expect(mocks.saveNote).toHaveBeenCalledOnce());
+    for (const { content } of [mocks.saveTextFile.mock.calls[0][0], mocks.saveNote.mock.calls[0][0]]) {
+      expect(content).toContain(mocks.roundInputText);
+      expect(content).toContain(mocks.roundInputText.replace('spends', 'spend'));
+      expect(content).toContain('~~spends~~ → **spend**');
+    }
+  });
+
+  it('copies readable feedback instead of exposing the grading protocol', async () => {
+    render(<EssayGradingWorkbench dstuMode={makeDstuMode()} />);
+    await screen.findByText('Previous round');
+    fireEvent.click(screen.getByText('Copy'));
+    await waitFor(() => expect(mocks.clipboard).toHaveBeenCalledOnce());
+    const [text] = mocks.clipboard.mock.calls[0];
+    expect(text).toContain('spends → spend');
+    expect(text).not.toContain('<replace');
   });
 });

@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { invokeMock, dispatchMock, openTarget, notify } = vi.hoisted(() => ({
@@ -106,6 +106,38 @@ describe('ReviewSessionScreen — back to the source while reviewing', () => {
     ));
     expect(invokeMock).toHaveBeenCalledWith('get_anki_library_card_content', { cardId: 'anki_1' });
     expect(invokeMock).not.toHaveBeenCalledWith('list_anki_library_cards', expect.anything());
+  });
+
+  it('discards a delayed source lookup after skipping to another question', async () => {
+    let resolveSource!: (value: unknown) => void;
+    const lookup = new Promise(resolve => { resolveSource = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'get_anki_library_card_content' ? lookup : null);
+    seedCard({ id: 'one', ankiCardId: 'anki_1', front: 'Q', back: 'A', sourcePage: 17 });
+    useFsrsReviewStore.getState().appendToQueue([{ id: 'two', ankiCardId: 'anki_2', front: 'Q2', back: 'A2' }]);
+    useFsrsReviewStore.setState({ flipped: true });
+    render(<ReviewSessionScreen />);
+    fireEvent.click(screen.getByRole('button', { name: '查看出处 p.17' }));
+    expect(invokeMock).toHaveBeenCalledWith('get_anki_library_card_content', { cardId: 'anki_1' });
+    fireEvent.keyDown(window, { key: 's' });
+    await act(async () => { resolveSource({ id: 'anki_1', sourceRef: { kind: 'note', id: 'note_1' } }); });
+    expect(useFsrsReviewStore.getState().queue[0].id).toBe('two');
+    expect(openTarget).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('reports an unavailable PDF anchor and allows retry without changing the revealed card', async () => {
+    const anchorUri = 'ds-anchor://v1/pdf/file_bio?page=17';
+    seedCard({ id: 'one', ankiCardId: 'anki_1', front: 'Q', back: 'A',
+      extraFields: { _origin_kind: 'pdf-quick-local', _source_anchor: anchorUri } });
+    useFsrsReviewStore.setState({ flipped: true });
+    openTarget.mockImplementationOnce(() => { throw new Error('viewer unavailable'); });
+    render(<ReviewSessionScreen />);
+    const source = screen.getByRole('button', { name: '查看出处 p.17' });
+    fireEvent.click(source);
+    await waitFor(() => expect(notify).toHaveBeenCalledWith('warning', '暂时无法打开出处，请重试。'));
+    fireEvent.click(source);
+    expect(openTarget).toHaveBeenLastCalledWith({ kind: 'anchor', anchorUri, locatorLabel: 'p.17' }, 'flashcards-review');
+    expect(useFsrsReviewStore.getState()).toMatchObject({ flipped: true, sessionRatedCount: 0 });
   });
 
   it('keeps the same revealed card and supports retry after failing to read the library', async () => {

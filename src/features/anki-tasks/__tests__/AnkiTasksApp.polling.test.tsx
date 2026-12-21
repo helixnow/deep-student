@@ -228,6 +228,24 @@ describe('AnkiTasksApp visibility, polling, and request ordering', () => {
     expect(screen.queryByText('old preview')).toBeNull();
   });
 
+  it('reloads edited cards on document visibility return without requiring a task timestamp change', async () => {
+    const doc = { ...makeSession('visible preview'), totalCards: 1 };
+    sessionResponses.push(Promise.resolve([doc]), Promise.resolve([doc]));
+    statsResponses.push(Promise.resolve(emptyStats), Promise.resolve(emptyStats));
+    cards = [{ id: 'card', front: 'before hiding' }];
+    const view = render(<AnkiTasksApp isVisible />);
+    await screen.findAllByText('visible preview');
+    fireEvent.click(view.container.querySelector('.wb-at-row-main')!);
+    await screen.findByText('before hiding');
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    fireEvent(document, new Event('visibilitychange'));
+    cards = [{ id: 'card', front: 'after return' }];
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+    fireEvent(document, new Event('visibilitychange'));
+    expect(await screen.findByText('after return')).toBeInTheDocument();
+    expect(screen.queryByText('before hiding')).toBeNull();
+  });
+
   it('invalidates the outstanding list read on document hide and reloads on return', async () => {
     const slow = deferred<TestSession[]>();
     sessionResponses.push(slow.promise, Promise.resolve([makeSession('back')]));

@@ -85,6 +85,29 @@ describe('RF-W04-rag-search-rerank-flag', { timeout: 120_000 }, () => {
   const rag = (enableReranking: boolean) => vfs.host.invoke('vfs_rag_search',
     { input: { query, topK: 5, enableReranking } }) as Promise<{ results: Array<{ resourceId: string; score: number }> }>;
 
+  it('isolates memory before fusion and reranking, rebinding a shared note to its visible source', async () => {
+    await rerankHost();
+    const db = vfs.storage.database('vfs');
+    db.run("INSERT INTO folders (id,title,created_at,updated_at) VALUES ('mem','Memory',1,1)");
+    db.run("INSERT INTO folders (id,parent_id,title,created_at,updated_at) VALUES ('child','mem','Facts',1,1)");
+    db.run("INSERT OR REPLACE INTO memory_config (key,value) VALUES ('memory_root_folder_id','mem')");
+    db.run("UPDATE resources SET source_id='private' WHERE id='res_rr_a'");
+    db.run("INSERT INTO notes (id,resource_id,title,created_at,updated_at) VALUES ('private','res_rr_a','Fact',1,1)");
+    db.run("INSERT INTO folder_items (id,folder_id,item_type,item_id,created_at) VALUES ('fi1','child','note','private',1)");
+    const lookup = (folderIds: string[] | null) => invoke<{ results: { resourceId: string }[] }>(
+      'vfs_rag_search', { input: { query, folderIds, topK: 1, enableReranking: true } });
+    expect((await lookup(null)).results.map(r => r.resourceId)).toEqual(['res_rr_b']);
+    expect((await lookup([])).results).toEqual([]);
+    expect((await lookup(['mem'])).results).toEqual([]);
+    expect(reranks.flatMap(r => r.ids)).toEqual(['unit:unit_res_rr_b']);
+    db.run("INSERT INTO notes (id,resource_id,title,created_at,updated_at) VALUES ('sys','res_rr_a','__user_profile__',1,1)");
+    expect((await rag(false)).results.map(r => r.resourceId)).toEqual(['res_rr_b']);
+    db.run("INSERT INTO notes (id,resource_id,title,created_at,updated_at) VALUES ('public','res_rr_a','Lecture',1,1)");
+    expect((await lookup(null)).results[0]).toMatchObject({
+      resourceId: 'res_rr_a', resourceTitle: 'Lecture', sourceId: 'public',
+    });
+  });
+
   it('RF-W04-rag-search-rerank-flag: enableReranking reranks without the stored search.enable_reranking switch', async () => {
     await rerankHost();
     const unranked = (await rag(false)).results;

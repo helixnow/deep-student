@@ -224,17 +224,18 @@ export async function requestVoiceRecordingPermission(
     ...getDefaultEnvironment(),
     ...overrides,
   };
-  const initialSupport = await detectVoiceRecordingSupport(overrides);
-
   if (!environment.mediaDevices?.getUserMedia) {
-    throw new Error(initialSupport.reasonCode ?? 'missing-get-user-media');
+    throw new Error(environment.isSecureContext ? 'missing-get-user-media' : 'insecure-context');
   }
 
   try {
+    // Keep the explicit request in the user gesture. Permissions.query can
+    // hang or keep reporting "prompt" even after a one-time grant.
     const stream = await environment.mediaDevices.getUserMedia({ audio: true });
     stopMediaStream(stream);
-    return detectVoiceRecordingSupport(overrides);
   } catch (error) {
     throw new Error(mapGetUserMediaErrorCode(error));
   }
+  const support = await detectVoiceRecordingSupport({ ...environment, permissions: null });
+  return { ...support, permissionState: 'granted' };
 }

@@ -73,6 +73,7 @@ import {
   inferLegacyRootFolderId,
   type StudySpaceMemoryScope,
   type StudySpaceMount,
+  type UpsertStudySpaceProfileInput,
   type WorkbenchLayoutPreset,
 } from '@/shared/study-space/types';
 import {
@@ -124,6 +125,7 @@ interface RuntimeRootEntry {
 }
 
 type EditorTabId = 'general' | 'goals' | 'workspace';
+type PlanTarget = Pick<UpsertStudySpaceProfileInput, 'spaceId' | 'rootFolderId'>;
 
 const DAILY_BUDGET_PRESETS = [25, 45, 90, 120] as const;
 const RETENTION_PRESETS = ['0.85', '0.90', '0.93', '0.95'] as const;
@@ -250,9 +252,15 @@ function getLocalizedResourceTypeLabel(
   return t(labelKey, { defaultValue: 'Document' });
 }
 
-export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
+// A form owns its submitted group ID and draft for one editing session only.
+// Replacing a group object during a background refresh must not reset the form.
+export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = (props) => (
+  <GroupEditorForm key={props.mode === 'edit' ? `edit:${props.initial?.id}` : 'create'} {...props} />
+);
+
+const GroupEditorForm: React.FC<GroupEditorPanelProps> = ({
   mode,
-  initial,
+  initial: initialGroup,
   autoFocusField = null,
   onSubmit,
   onClose,
@@ -261,29 +269,35 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   onMobileBrowse,
   embeddedInDialog = false,
 }) => {
+  const [initial] = useState(() => mode === 'edit' ? initialGroup : null);
   const { t } = useTranslation(['chatV2', 'common', 'skills', 'learningHub']);
   const tRef = useRef(t);
   tRef.current = t;
   const [activeTab, setActiveTab] = useState<EditorTabId>('general');
 
-  const [name, setName] = useState('');
+  const [name, setName] = useState(() => initial ? stripEmojiText(initial.name) || initial.name : '');
   const [nameTouched, setNameTouched] = useState(false);
   const nameInteractedRef = useRef(false);
   const [appearancePopoverOpen, setAppearancePopoverOpen] = useState(false);
   const [advancedSkillsExpanded, setAdvancedSkillsExpanded] = useState(false);
-  const [description, setDescription] = useState('');
-  const [icon, setIcon] = useState('');
-  const [color, setColor] = useState('');
-  const [systemPrompt, setSystemPrompt] = useState('');
-  const [defaultSkillIds, setDefaultSkillIds] = useState<string[]>([]);
-  const [pinnedResourceIds, setPinnedResourceIds] = useState<string[]>([]);
+  const [description, setDescription] = useState(initial?.description ?? '');
+  const [icon, setIcon] = useState(sanitizeIconToken(initial?.icon));
+  const [color, setColor] = useState(initial?.color ?? '');
+  const [systemPrompt, setSystemPrompt] = useState(initial?.systemPrompt ?? '');
+  const [defaultSkillIds, setDefaultSkillIds] = useState<string[]>(initial?.defaultSkillIds ?? []);
+  const [pinnedResourceIds, setPinnedResourceIds] = useState<string[]>(initial?.pinnedResourceIds ?? []);
   const [resolvedPinnedRefs, setResolvedPinnedRefs] = useState<VfsResourceRef[]>([]);
   const [pinnedLoading, setPinnedLoading] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [pendingPlan, setPendingPlan] = useState<PlanTarget | null>(null);
+  React.useLayoutEffect(() => () => {
+    savingRef.current = false;
+  }, []);
   const [registryVersion, setRegistryVersion] = useState(0);
-  const [defaultRuntimeRootId, setDefaultRuntimeRootId] = useState('');
-  const [preferredProjectRootPath, setPreferredProjectRootPath] = useState('');
+  const [defaultRuntimeRootId, setDefaultRuntimeRootId] = useState(initial?.defaultRuntimeRootId ?? '');
+  const [preferredProjectRootPath, setPreferredProjectRootPath] = useState(initial?.preferredProjectRootPath ?? '');
   const [runtimeRoots, setRuntimeRoots] = useState<RuntimeRootEntry[]>([]);
   const [rootsLoading, setRootsLoading] = useState(false);
   const [isAuthorizingRoot, setIsAuthorizingRoot] = useState(false);
@@ -407,114 +421,27 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   }, [autoFocusField, initial?.id, mode]);
 
   useEffect(() => {
-    touchedProfileFieldsRef.current.clear();
-    setActiveTab('general');
-    setNameTouched(false);
-    nameInteractedRef.current = false;
-    setAppearancePopoverOpen(false);
-    setAdvancedSkillsExpanded(false);
-    if (mode === 'edit' && initial) {
-      setName(stripEmojiText(initial.name) || initial.name);
-      setDescription(initial.description ?? '');
-      setIcon(sanitizeIconToken(initial.icon));
-      setColor(initial.color ?? '');
-      setSystemPrompt(initial.systemPrompt ?? '');
-      setDefaultSkillIds(initial.defaultSkillIds ?? []);
-      setPinnedResourceIds(initial.pinnedResourceIds ?? []);
-      setDefaultRuntimeRootId(initial.defaultRuntimeRootId ?? '');
-      setPreferredProjectRootPath(initial.preferredProjectRootPath ?? '');
-
-      const cachedProfile = useStudySpaceStore.getState().profilesBySpaceId[initial.id];
-      const nextBaseline = {
-        examDate: cachedProfile?.examDate ?? null,
-        dailyBudgetMinutes:
-          cachedProfile?.dailyBudgetMinutes ?? STUDY_SPACE_DEFAULTS.dailyBudgetMinutes,
-        targetRetention:
-          cachedProfile?.targetRetention ?? STUDY_SPACE_DEFAULTS.targetRetention,
-        defaultDeckId: cachedProfile?.defaultDeckId ?? null,
-        memoryScope: cachedProfile?.memoryScope ?? STUDY_SPACE_DEFAULTS.memoryScope,
-        workbenchLayoutPreset:
-          cachedProfile?.workbenchLayoutPreset ??
-          STUDY_SPACE_DEFAULTS.workbenchLayoutPreset,
-      };
-      setExamDate(nextBaseline.examDate);
-      setDailyBudgetMinutes(nextBaseline.dailyBudgetMinutes);
-      setDailyBudgetDraft(String(nextBaseline.dailyBudgetMinutes));
-      setTargetRetention(nextBaseline.targetRetention);
-      setDefaultDeckId(nextBaseline.defaultDeckId);
-      setMemoryScope(nextBaseline.memoryScope);
-      setWorkbenchLayoutPreset(nextBaseline.workbenchLayoutPreset);
-      setLoadedProfileBaseline(nextBaseline);
-
-      let cancelled = false;
-      useStudySpaceStore.getState().refreshStudySpace(initial.id, initial)
-        .then((freshProfile) => {
-          if (cancelled) return;
-          if (freshProfile) {
-            const synced = {
-              examDate: freshProfile.examDate,
-              dailyBudgetMinutes: freshProfile.dailyBudgetMinutes,
-              targetRetention: freshProfile.targetRetention,
-              defaultDeckId: freshProfile.defaultDeckId,
-              memoryScope: freshProfile.memoryScope,
-              workbenchLayoutPreset: freshProfile.workbenchLayoutPreset,
-            };
-            const touched = touchedProfileFieldsRef.current;
-            if (!touched.has('examDate')) setExamDate(synced.examDate);
-            if (!touched.has('dailyBudgetMinutes')) {
-              setDailyBudgetMinutes(synced.dailyBudgetMinutes);
-              setDailyBudgetDraft(String(synced.dailyBudgetMinutes));
-            }
-            if (!touched.has('targetRetention')) {
-              setTargetRetention(synced.targetRetention);
-            }
-            if (!touched.has('defaultDeckId')) setDefaultDeckId(synced.defaultDeckId);
-            if (!touched.has('memoryScope')) setMemoryScope(synced.memoryScope);
-            if (!touched.has('workbenchLayoutPreset')) {
-              setWorkbenchLayoutPreset(synced.workbenchLayoutPreset);
-            }
-            setLoadedProfileBaseline(synced);
-          }
-        })
-        .catch(() => undefined);
-
-      return () => {
-        cancelled = true;
-      };
+    if (initial) {
+      void useStudySpaceStore.getState().refreshStudySpace(initial.id, initial).catch(() => undefined);
     }
+  }, [initial]);
 
-    setName('');
-    setNameTouched(false);
-    nameInteractedRef.current = false;
-    setAppearancePopoverOpen(false);
-    setAdvancedSkillsExpanded(false);
-    setDescription('');
-    setIcon('');
-    setColor('');
-    setSystemPrompt('');
-    setDefaultSkillIds([]);
-    setPinnedResourceIds([]);
-    setResolvedPinnedRefs([]);
-    setDefaultRuntimeRootId('');
-    setPreferredProjectRootPath('');
-    const defaultBaseline = {
-      examDate: null,
-      dailyBudgetMinutes: STUDY_SPACE_DEFAULTS.dailyBudgetMinutes,
-      targetRetention: STUDY_SPACE_DEFAULTS.targetRetention,
-      defaultDeckId: null,
-      memoryScope: STUDY_SPACE_DEFAULTS.memoryScope,
-      workbenchLayoutPreset: STUDY_SPACE_DEFAULTS.workbenchLayoutPreset,
-    };
-    setExamDate(defaultBaseline.examDate);
-    setDailyBudgetMinutes(defaultBaseline.dailyBudgetMinutes);
-    setDailyBudgetDraft(String(defaultBaseline.dailyBudgetMinutes));
-    setTargetRetention(defaultBaseline.targetRetention);
-    setDefaultDeckId(defaultBaseline.defaultDeckId);
-    setMemoryScope(defaultBaseline.memoryScope);
-    setWorkbenchLayoutPreset(defaultBaseline.workbenchLayoutPreset);
-    setLoadedProfileBaseline(defaultBaseline);
-    return undefined;
-  }, [initial, mode]);
+  // The store arbitrates concurrent list and single-space reads. Follow the
+  // winning snapshot without clobbering fields edited while it was in flight.
+  useEffect(() => {
+    if (!storeProfile) return;
+    const touched = touchedProfileFieldsRef.current;
+    if (!touched.has('examDate')) setExamDate(storeProfile.examDate);
+    if (!touched.has('dailyBudgetMinutes')) {
+      setDailyBudgetMinutes(storeProfile.dailyBudgetMinutes);
+      setDailyBudgetDraft(String(storeProfile.dailyBudgetMinutes));
+    }
+    if (!touched.has('targetRetention')) setTargetRetention(storeProfile.targetRetention);
+    if (!touched.has('defaultDeckId')) setDefaultDeckId(storeProfile.defaultDeckId);
+    if (!touched.has('memoryScope')) setMemoryScope(storeProfile.memoryScope);
+    if (!touched.has('workbenchLayoutPreset')) setWorkbenchLayoutPreset(storeProfile.workbenchLayoutPreset);
+    setLoadedProfileBaseline(storeProfile);
+  }, [storeProfile]);
 
   useEffect(() => {
     if (!resolvedRootFolderId) {
@@ -829,7 +756,8 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
 
   const handleSubmit = useCallback(async () => {
     const cleanName = stripEmojiText(name) || name.trim();
-    if (!cleanName) return;
+    if (!cleanName || savingRef.current) return;
+    savingRef.current = true;
     setIsSaving(true);
     const resolvedDailyBudgetMinutes = parseDailyBudgetMinutes(
       dailyBudgetDraft,
@@ -846,72 +774,61 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
       memoryScope,
     };
 
+    // A failed or unfinished read can yield a synthetic default profile.
+    // The host merges omitted fields and treats an explicit null as a clear.
+    const plan = mode === 'create' ? spaceDraft : Object.fromEntries(
+      Object.entries(spaceDraft).filter(([key]) => touchedProfileFieldsRef.current.has(key)),
+    );
+    let target = pendingPlan;
     try {
-      if (mode === 'create') {
-        useStudySpaceStore.getState().stageCreateProfileDraft(spaceDraft);
+      if (!target) {
+        const optional = (value: string) => value.trim() || (mode === 'edit' ? '' : undefined);
         const payload: CreateGroupRequest = {
           name: cleanName,
-          description: description.trim() || undefined,
-          icon: sanitizeIconToken(icon) || undefined,
-          color: color.trim() || undefined,
-          systemPrompt: systemPrompt.trim() || undefined,
+          description: optional(description),
+          icon: optional(sanitizeIconToken(icon)),
+          color: optional(color),
+          systemPrompt: optional(systemPrompt),
           defaultSkillIds,
           pinnedResourceIds,
-          defaultRuntimeRootId: defaultRuntimeRootId.trim() || undefined,
-          preferredProjectRootPath: preferredProjectRootPath.trim() || undefined,
+          defaultRuntimeRootId: optional(defaultRuntimeRootId),
+          preferredProjectRootPath: optional(preferredProjectRootPath),
         };
-        const created = await onSubmit(payload);
-        const remainingDraft = useStudySpaceStore.getState().consumeStagedCreateProfileDraft();
-        if (
-          remainingDraft &&
-          created &&
-          typeof created === 'object' &&
-          'id' in created &&
-          typeof created.id === 'string'
-        ) {
-          const rootFolderId = inferLegacyRootFolderId(created) ?? '';
-          await useStudySpaceStore.getState().saveSpaceProfile({
-            spaceId: created.id,
-            rootFolderId,
-            ...remainingDraft,
-          });
+        const group = (await onSubmit(payload)) || initial;
+        if (!group?.id || (initial && group.id !== initial.id)) {
+          throw new Error('Group save did not return the expected group');
         }
-      } else {
-        const payload: UpdateGroupRequest = {
-          name: cleanName,
-          description: description.trim(),
-          icon: sanitizeIconToken(icon),
-          color: color.trim(),
-          systemPrompt: systemPrompt.trim(),
-          defaultSkillIds,
-          pinnedResourceIds,
-          defaultRuntimeRootId: defaultRuntimeRootId.trim(),
-          preferredProjectRootPath: preferredProjectRootPath.trim(),
+        target = {
+          spaceId: group.id,
+          rootFolderId: inferLegacyRootFolderId(group) || resolvedRootFolderId,
         };
-        const updated = await onSubmit(payload);
-        if (initial?.id) {
-          const effectiveRoot =
-            (updated && typeof updated === 'object' && 'id' in updated
-              ? inferLegacyRootFolderId(updated)
-              : null) ||
-            resolvedRootFolderId ||
-            inferLegacyRootFolderId(initial) ||
-            '';
-          await useStudySpaceStore.getState().saveSpaceProfile({
-            spaceId: initial.id,
-            rootFolderId: effectiveRoot,
-            ...spaceDraft,
-          });
-        }
       }
+      if (Object.keys(plan).length > 0) {
+        const store = useStudySpaceStore.getState();
+        // The group can have moved between the original save and this retry.
+        const currentRoot = pendingPlan && store.getStudySpace(target.spaceId)?.rootFolderId;
+        await store.saveSpaceProfile({
+          ...plan,
+          spaceId: target.spaceId,
+          rootFolderId: currentRoot || target.rootFolderId,
+        });
+      }
+      if (!savingRef.current) return;
       onDirtyChange?.(false);
       onClose({ force: true });
     } catch (error: unknown) {
-      useStudySpaceStore.getState().stageCreateProfileDraft(null);
+      if (!savingRef.current) return;
       console.error('[GroupEditorPanel] Failed to save group:', getErrorMessage(error));
-      showGlobalNotification('error', t('page.groupSaveFailed'));
+      if (target) {
+        setPendingPlan(target);
+      } else {
+        showGlobalNotification('error', t('page.groupSaveFailed'));
+      }
     } finally {
-      setIsSaving(false);
+      if (savingRef.current) {
+        savingRef.current = false;
+        setIsSaving(false);
+      }
     }
   }, [
     color,
@@ -931,6 +848,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     onDirtyChange,
     onSubmit,
     parseDailyBudgetMinutes,
+    pendingPlan,
     pinnedResourceIds,
     preferredProjectRootPath,
     resolvedRootFolderId,
@@ -990,12 +908,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
     [t],
   );
 
-  const retentionSegmentValue = useMemo(() => {
-    const formatted = targetRetention.toFixed(2);
-    return RETENTION_PRESETS.includes(formatted as (typeof RETENTION_PRESETS)[number])
-      ? (formatted as (typeof RETENTION_PRESETS)[number])
-      : '0.90';
-  }, [targetRetention]);
+  const retentionSegmentValue = targetRetention.toFixed(2);
 
   const retentionOptions = useMemo(
     () =>
@@ -1042,7 +955,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
   return (
     <div
       className={cn(
-        'relative flex flex-col bg-background',
+        'relative flex min-h-0 min-w-0 flex-col bg-background',
         embeddedInDialog ? 'max-h-[82vh]' : 'h-full',
       )}
     >
@@ -1075,16 +988,33 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
         </div>
       </div>
 
+      {pendingPlan && (
+        <div role="alert" className="flex shrink-0 items-center gap-2 border-b border-border/35 px-5 py-2 text-xs text-warning">
+          <span className="min-w-0 flex-1">{t('studySpace.planSaveFailed')}</span>
+          {!embeddedInDialog && (
+            <DsButton
+              size="sm"
+              className="md:hidden"
+              onClick={() => void handleSubmit()}
+              disabled={isSaving}
+              aria-busy={isSaving}
+            >
+              {t('common:retry')}
+            </DsButton>
+          )}
+        </div>
+      )}
       <CustomScrollArea className="min-h-0 flex-1">
-        <div
+        <fieldset
+          disabled={isSaving}
           className={cn(
-            'mx-auto w-full space-y-5 px-5 py-5 md:px-6',
+            'mx-auto min-w-0 w-full space-y-5 px-5 py-5 md:px-6',
             embeddedInDialog ? 'max-w-[560px]' : 'max-w-2xl',
           )}
         >
           {/* ================= TAB 1: GENERAL & PROMPT ================= */}
           {activeTab === 'general' ? (
-            <div className="space-y-4">
+            <fieldset disabled={Boolean(pendingPlan)} className="min-w-0 space-y-4">
               {/* Compact 40x40 Icon/Color Popover Trigger + Name Input Row */}
               <div className="space-y-1">
                 <div className="flex items-center gap-3">
@@ -1213,11 +1143,12 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                         setNameTouched(true);
                       }
                     }}
+                    aria-label={t('page.groupName')}
                     placeholder={t('page.groupNamePlaceholder')}
                     aria-invalid={nameTouched && name.trim() === ''}
                     aria-required
                     autoFocus={autoFocusField === 'name'}
-                    className="h-10 flex-1 rounded-lg border-border/50 bg-background px-3 text-base font-medium placeholder:text-muted-foreground/45"
+                    className="h-10 min-w-0 flex-1 rounded-lg border-border/50 bg-background px-3 text-base font-medium placeholder:text-muted-foreground/45"
                   />
                 </div>
                 {nameTouched && name.trim() === '' ? (
@@ -1274,6 +1205,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                   <Input
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
+                    aria-label={t('page.groupDescription')}
                     placeholder={t('page.groupDescriptionPlaceholder')}
                     className="h-9"
                   />
@@ -1286,6 +1218,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                     onChange={(e) => setSystemPrompt(e.target.value)}
                     rows={4}
                     className="min-h-[96px] resize-none overflow-hidden"
+                    aria-label={t('page.groupSystemPrompt')}
                     placeholder={t('page.groupSystemPromptPlaceholder')}
                   />
                 </FormFieldSection>
@@ -1571,7 +1504,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                   </DsButton>
                 </div>
               ) : null}
-            </div>
+            </fieldset>
           ) : null}
 
           {/* ================= TAB 2: GOALS & FSRS ================= */}
@@ -1664,7 +1597,8 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
                         dailyBudgetDraft,
                         dailyBudgetMinutes,
                       );
-                      updateDailyBudgetMinutes(clamped);
+                      if (clamped !== dailyBudgetMinutes) updateDailyBudgetMinutes(clamped);
+                      else setDailyBudgetDraft(String(clamped));
                     }}
                     className="h-8 w-24 font-mono text-xs tabular-nums"
                   />
@@ -1870,13 +1804,13 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
               </div>
             </div>
           ) : null}
-        </div>
+        </fieldset>
       </CustomScrollArea>
 
       {/* Unified Footer Primary / Secondary CTAs */}
       <div
         className={cn(
-          'flex shrink-0 items-center justify-between gap-3 border-t border-border/35 bg-background px-5 py-3 md:px-6',
+          'flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/35 bg-background px-4 py-3 md:px-6',
           !embeddedInDialog && 'max-md:hidden',
         )}
       >
@@ -1887,6 +1821,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
               size="sm"
               type="button"
               onClick={onArchive}
+              disabled={isSaving || Boolean(pendingPlan)}
               className="h-8 px-3"
             >
               <Archive size={14} className="mr-1.5" />
@@ -1894,7 +1829,7 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
             </DsButton>
           ) : null}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="ml-auto flex items-center gap-2">
           <DsButton
             variant="ghost"
             size="sm"
@@ -1911,10 +1846,11 @@ export const GroupEditorPanel: React.FC<GroupEditorPanelProps> = ({
             type="button"
             onClick={() => void handleSubmit()}
             disabled={isSaving || !name.trim()}
+            aria-busy={isSaving}
             className="h-8 gap-1.5 px-3.5"
           >
             {isSaving ? <CircleNotch size={13} className="animate-spin" /> : null}
-            <span>{mode === 'create' ? t('common:create') : t('common:save')}</span>
+            <span>{pendingPlan ? t('common:retry') : mode === 'create' ? t('common:create') : t('common:save')}</span>
           </DsButton>
         </div>
       </div>
@@ -1943,6 +1879,12 @@ export const GroupEditorDialog: React.FC<GroupEditorDialogProps> = ({
   ...panelProps
 }) => {
   const { t } = useTranslation('chatV2');
+  // DsDialog keeps its children alive during the exit transition. Even a
+  // reopen before that animation ends must get a fresh draft and retry ID.
+  const [session, setSession] = useState(0);
+  useEffect(() => {
+    if (!open) setSession((previous) => previous + 1);
+  }, [open]);
   const handleClose = useCallback((options?: { force?: boolean }) => {
     onClose?.(options);
     onOpenChange(false);
@@ -1967,6 +1909,7 @@ export const GroupEditorDialog: React.FC<GroupEditorDialogProps> = ({
       className="overflow-hidden rounded-[var(--radius-card)] p-0"
     >
       <GroupEditorPanel
+        key={session}
         {...panelProps}
         onClose={handleClose}
         embeddedInDialog

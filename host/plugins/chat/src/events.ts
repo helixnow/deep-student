@@ -66,6 +66,8 @@ export const SESSION_EVENT_TYPE = {
 export interface BackendEvent {
   sequenceId: number;
   sessionId?: string;
+  streamGeneration?: number;
+  streamRequestId?: string;
   type: string;
   phase: string;
   messageId?: string;
@@ -271,10 +273,12 @@ export const BackendEvent = {
 /** Session-level event payload (`events.rs::SessionEvent`). */
 export interface SessionEvent {
   sequenceId?: number;
+  lastBlockSequenceId?: number;
   sessionId: string;
   eventType: string;
   messageId?: string;
   streamGeneration?: number;
+  streamRequestId?: string;
   skillStateVersion?: number;
   replayMode?: string;
   modelId?: string;
@@ -647,6 +651,8 @@ export class ChatV2EventEmitter {
   private readonly sink: ExecutionEventSink;
   private readonly sessionIdValue: string;
   private streamGenerationValue: number | undefined;
+  private streamRequestId?: string;
+  private lastBlockSequenceId?: number;
   private readonly sequenceCounter: Counter;
   private readonly sessionEventSequenceCounter: Counter;
   private readonly blockEventMeta = new Map<string, BlockEventMeta>();
@@ -675,8 +681,9 @@ export class ChatV2EventEmitter {
     return new ChatV2EventEmitter(new NoopEventSink(), sessionId);
   }
 
-  withStreamGeneration(streamGeneration: number | null | undefined): this {
+  withStreamGeneration(streamGeneration: number | null | undefined, streamRequestId?: string): this {
     this.streamGenerationValue = streamGeneration ?? undefined;
+    this.streamRequestId = streamRequestId;
     return this;
   }
 
@@ -740,12 +747,17 @@ export class ChatV2EventEmitter {
   }
 
   private emitNow(event: BackendEvent): void {
+    if (this.streamGenerationValue !== undefined) event.streamGeneration = this.streamGenerationValue;
+    if (this.streamRequestId !== undefined) event.streamRequestId = this.streamRequestId;
     dispatchBlockEvent(this.sink, this.blockEventChannel(), this.sessionIdValue, this.sequenceCounter, event);
+    this.lastBlockSequenceId = event.sequenceId;
   }
 
   private emitSession(event: SessionEvent): void {
     if (this.chunkBatcher) this.flushPendingChunksLocked(this.chunkBatcher.state);
     if (event.streamGeneration === undefined) event.streamGeneration = this.streamGenerationValue;
+    if (this.streamRequestId !== undefined) event.streamRequestId = this.streamRequestId;
+    if (this.lastBlockSequenceId !== undefined) event.lastBlockSequenceId = this.lastBlockSequenceId;
     if (event.sequenceId === undefined) event.sequenceId = this.sessionEventSequenceCounter.value++;
     this.sink.emitSessionEvent(this.sessionEventChannel(), event);
   }
@@ -769,9 +781,7 @@ export class ChatV2EventEmitter {
     this.chunkFlushTimer = setTimeout(() => {
       this.chunkFlushTimer = null;
       liveBatchedEmitters.delete(this);
-      batcher.finishWindow(event => {
-        dispatchBlockEvent(this.sink, this.blockEventChannel(), this.sessionIdValue, this.sequenceCounter, event);
-      });
+      batcher.finishWindow(event => this.emitNow(event));
     }, CHUNK_BATCH_WINDOW_MS);
   }
 
@@ -1174,9 +1184,7 @@ export class ChatV2EventEmitter {
   /** @internal Test control: simulate the window timer expiring. */
   finishChunkWindow(): void {
     if (!this.chunkBatcher) return;
-    this.chunkBatcher.finishWindow(event => {
-      dispatchBlockEvent(this.sink, this.blockEventChannel(), this.sessionIdValue, this.sequenceCounter, event);
-    });
+    this.chunkBatcher.finishWindow(event => this.emitNow(event));
   }
 
   /** @internal Test/diagnostic observation. */

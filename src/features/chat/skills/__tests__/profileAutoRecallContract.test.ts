@@ -5,26 +5,30 @@ import { describe, expect, it } from 'vitest';
 import { deepScholarSkill } from '../builtin/dstu-memory-orchestrator';
 import { vfsMemorySkill } from '../builtin-tools/vfs-memory';
 
-// Issue #90：普通知识问答（如"线性回归是什么？"）也必须按用户画像深度作答，
-// 而不是只有用户写"根据我当前阶段"才检索记忆。
-describe('profile auto-recall contract (issue #90)', () => {
+// Preserve depth calibration without forcing a profile search on unrelated tasks.
+describe('profile recall contract (issue #90)', () => {
   describe('deep-student skill prompt', () => {
-    it('mandates recall for plain knowledge questions, not only personal ones', () => {
+    it('keeps calibration available for ordinary questions without a mandatory query', () => {
       expect(deepScholarSkill.content).toContain('普通知识/概念问答');
       expect(deepScholarSkill.content).toContain('线性回归是什么');
-      expect(deepScholarSkill.content).toContain('即使用户**没有**提到"我的阶段/我的水平"');
+      expect(deepScholarSkill.content).toContain('信息充分时可以直接回答');
+      expect(deepScholarSkill.content).not.toContain('唯一例外是纯寒暄');
+      expect(deepScholarSkill.content).not.toContain('个人背景 学习阶段');
     });
 
-    it('narrows the skip-recall exception to pure greetings only', () => {
-      expect(deepScholarSkill.content).toContain('唯一例外是纯寒暄');
-      expect(deepScholarSkill.content).toContain('知识/概念提问**永远不算**简单问题');
-      // 旧措辞允许模型把知识问答归为"极其简单"而跳过检索
-      expect(deepScholarSkill.content).not.toContain('除非问题极其简单');
+    it('preserves simultaneous goals, scoped decisions and revision checks', () => {
+      expect(deepScholarSkill.content).toContain('不要假定各科水平相同');
+      expect(deepScholarSkill.content).toContain('本轮实际使用的全部来源句柄');
+      expect(deepScholarSkill.content).toContain('review_required');
+      expect(deepScholarSkill.content).toContain('关闭记忆或拒存');
     });
 
-    it('tells the model to include learner stage keywords in retrieval', () => {
-      expect(deepScholarSkill.content).toContain('个人背景 学习阶段');
-      expect(deepScholarSkill.content).toContain('学习阶段/水平/基础');
+    it('provides a direct path even if indexing is incomplete', () => {
+      for (const name of ['builtin-study_evidence','builtin-study_publish']) {
+        expect(deepScholarSkill.allowedTools).toContain(name);
+        expect(deepScholarSkill.content).toContain(name);
+      }
+      expect(deepScholarSkill.content).toContain('索引未覆盖时仍可读');
     });
 
     it('separates earlier records, current claims and recipient-specific permission to disclose', () => {
@@ -39,7 +43,7 @@ describe('profile auto-recall contract (issue #90)', () => {
     it('documents depth calibration against the injected learner profile', () => {
       expect(deepScholarSkill.content).toContain('画像深度校准');
       expect(deepScholarSkill.content).toContain('<learner_profile>');
-      // 画像不含阶段身份事实 → 必须检索"偏好/个人背景"的 fact 记忆
+      // 画像不含阶段身份事实 → 可以检索"偏好/个人背景"的 fact 记忆
       expect(deepScholarSkill.content).toContain('偏好/个人背景');
       expect(deepScholarSkill.content).toContain('不超纲');
       // 画像可能为空（新用户/记忆关闭/隐私模式）时的兜底
@@ -60,7 +64,7 @@ describe('profile auto-recall contract (issue #90)', () => {
       );
       expect(vfsMemorySkill.content).toContain('偏好/个人背景');
       expect(vfsMemorySkill.content).toContain(
-        '不要因为"画像已注入"就跳过检索',
+        '当前上下文充分时可以直接作答',
       );
     });
 
@@ -68,12 +72,12 @@ describe('profile auto-recall contract (issue #90)', () => {
       const tool = vfsMemorySkill.embeddedTools?.find(
         (candidate) => candidate.name === 'builtin-learner_profile_get',
       );
-      expect(tool?.description).toContain('画像已随会话自动注入 system prompt');
+      expect(tool?.description).toContain('系统只提供部分画像，薄弱知识点按需读取');
     });
   });
 
   describe('backend injection source contract', () => {
-    // vfs-memory 声称"画像已随会话自动注入 system prompt"——用源码契约钉住该事实，
+    // vfs-memory 声称"系统只提供部分画像，薄弱知识点按需读取"——用源码契约钉住该事实，
     // 后端注入路径变化时此测试会失败，提醒同步更新技能提示词。
     const read = (file: string) => readFileSync(resolve(process.cwd(), file), 'utf-8');
     const promptBuilderSource = read('host/plugins/chat-pipeline/src/prompt-builder.ts');

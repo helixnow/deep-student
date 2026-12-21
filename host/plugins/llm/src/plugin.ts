@@ -4,15 +4,14 @@ import type { HostPlugin, PluginPlatform } from '../../../kernel/core.ts';
 import type {} from '../../../platform/settings/api.ts';
 import type {} from '../../../platform/secrets/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
-import type {
-  ApiConfig__De, VendorConfig__De,
-} from '../api.ts';
+import type { ApiConfig__De } from '../api.ts';
 import type { EstimateTokensRequest } from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
 import { LlmControl } from './control.ts';
 import { decodeFailoverPolicy } from './policy.ts';
 import {
-  ConfigError, LlmConfigStore, modelAssignmentsFromDe, modelProfileFromDe, vendorConfigFromDe,
+  ConfigError, LlmConfigStore, isSensitiveVendorHeader, modelProfileFromDe, vendorConfigFromDe,
 } from './config_store.ts';
+import { CatalogEditConflict } from './config_edits.ts';
 import { requestAdapterIdForConfig, effectiveApiProtocolForConfig } from './protocol.ts';
 import { createBudgetCommands } from './budget_commands.ts';
 import {
@@ -76,7 +75,7 @@ import type {
   ImportExternalLlmConfigsCommandArgs,
   ProbeExternalLlmCandidateModelsCommandArgs,
   ProbeGatewayProtocolsCommandArgs,
-  ByokResumeVendor,
+  SaveVendorConfigsCommandArgs,
   SaveModelAssignmentsCommandArgs,
   SaveModelProfilesCommandArgs,
   ScanExternalLlmConfigsCommandArgs,
@@ -116,9 +115,15 @@ function createMobileHttpClient(http: HttpService): LlmHttpClient {
   };
 }
 
-function throwAppError(error: unknown): never {
+function throwAppError(error: unknown, duringSetup = false): never {
+  // A registry/assignment conflict can be retried with the same account.
+  // Keep the original credential conflict distinct for existing clients.
+  if (duringSetup && error instanceof CatalogEditConflict) {
+    throw new CommandError(AppError.with_details('Conflict', error.message, { code: 'byok_catalog_changed' }));
+  }
   if (error instanceof CommandError) throw error;
   if (error instanceof ConfigError) {
+    if (error.kind === 'conflict') throw new CommandError(AppError.conflict(error.message));
     const factory =
       error.kind === 'database' ? AppError.database
         : error.kind === 'configuration' ? AppError.configuration
@@ -167,12 +172,18 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
       const replay = () => ctx.reflect.get('llmReplay', false) as LlmReplayService | undefined;
       const client = options.createHttpClient?.() ?? (mobile ? createMobileHttpClient(ctx.http) : createDirectHttpClient());
       ctx.effect(() => () => client.close());
+      // Model discovery and connection tests must use the same proxy and bypass rules as chat.
       const http = { fetch: withLlmReplay(client.fetch, replay) };
-      const directFetch = mobile ? http.fetch : withLlmReplay((url, init) => fetch(url, init), replay);
       ctx.provide('llmHttp', { fetch: http.fetch });
       const control = new LlmControl(ctx.settings);
+      const storage = ctx.reflect.get('storage', false) as import('../../../platform/storage/api.ts').StorageService | undefined;
       const store = new LlmConfigStore({
         settings: ctx.settings,
+        saveTogether: storage && typeof ctx.settings.saveWithConn === 'function'
+          ? rows => storage.database('mistakes').transaction(tx => {
+              for (const [key, value] of rows) ctx.settings.saveWithConn(tx, key, value);
+            }, { behavior: 'immediate' })
+          : undefined,
         isEncryptedFormat: (value) => ctx.secrets.isEncryptedFormat(value),
         openCrypto: () => ctx.secrets.openCrypto(ctx.app.dataDir),
         hasUsableCodexSession: async () => (await ctx.llmCodexAuth.status()).hasUsableSession,
@@ -341,7 +352,14 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         try {
           const configs = await store.getApiConfigs();
           for (const config of configs) {
-            if (config.isBuiltin) config.apiKey = '***';
+            // Only the host runtime needs decrypted credentials. Match the
+            // vendor editor's placeholders on this renderer-facing list.
+            if (config.isBuiltin || config.apiKey) config.apiKey = '***';
+            if (config.headers) {
+              for (const [name, value] of Object.entries(config.headers)) {
+                if (isSensitiveVendorHeader(name) && value.trim()) config.headers[name] = '***';
+              }
+            }
             config.resolvedAdapterId = requestAdapterIdForConfig(config);
           }
           return configs;
@@ -375,9 +393,9 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         }
       });
 
-      ctx.commands.register<{ configs: VendorConfig__De[] }, void>('save_vendor_configs', async ({ configs }) => {
+      ctx.commands.register<SaveVendorConfigsCommandArgs, void>('save_vendor_configs', async ({ configs, base }) => {
         try {
-          await store.saveVendorConfigs(configs.map(vendorConfigFromDe));
+          await store.saveVendorConfigs(configs.map(vendorConfigFromDe), base?.map(vendorConfigFromDe));
         } catch (error) {
           throwAppError(error);
         }
@@ -391,24 +409,11 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         }
       });
 
-      const saveForCurrentVendor = (expected: ByokResumeVendor | undefined, save: () => Promise<void>) => {
-        if (!expected) return save();
-        return store.withVendorWrite(async () => {
-          // Public reads mask every configured key. Only compare it in the host.
-          const current = (await store.vendorConfigsForRuntime()).find(v => v.id === expected.id);
-          if (!current?.apiKey || current.apiKey !== expected.apiKey ||
-              current.baseUrl !== expected.baseUrl || current.authMode === 'openai_codex_oauth') {
-            throw new CommandError(AppError.conflict('Provider changed during setup'));
-          }
-          await save();
-        });
-      };
-
-      ctx.commands.register<SaveModelProfilesCommandArgs, void>('save_model_profiles', async ({ profiles, resumeVendor }) => {
+      ctx.commands.register<SaveModelProfilesCommandArgs, void>('save_model_profiles', async ({ profiles, base, resumeVendor }) => {
         try {
-          await saveForCurrentVendor(resumeVendor, () => store.saveModelProfiles(profiles.map(modelProfileFromDe)));
+          await store.saveModelProfiles(profiles.map(modelProfileFromDe), base?.map(modelProfileFromDe), resumeVendor);
         } catch (error) {
-          throwAppError(error);
+          throwAppError(error, Boolean(resumeVendor));
         }
       });
 
@@ -420,11 +425,11 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         }
       });
 
-      ctx.commands.register<SaveModelAssignmentsCommandArgs, void>('save_model_assignments', async ({ assignments, resumeVendor }) => {
+      ctx.commands.register<SaveModelAssignmentsCommandArgs, void>('save_model_assignments', async ({ assignments, base, resumeVendor }) => {
         try {
-          await saveForCurrentVendor(resumeVendor, () => store.saveModelAssignments(modelAssignmentsFromDe(assignments)));
+          await store.saveModelAssignments(assignments, base, resumeVendor);
         } catch (error) {
-          throwAppError(error);
+          throwAppError(error, Boolean(resumeVendor));
         }
       });
 
@@ -512,9 +517,7 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
       ctx.commands.register<{ vendorId: string }>('fetch_vendor_models', async ({ vendorId }) => {
         try {
           const vendor = await store.vendorConfigForRuntime(vendorId.trim());
-          return await fetchVendorModels(vendor, {
-            fetch: directFetch,
-          });
+          return await fetchVendorModels(vendor, http);
         } catch (error) {
           if (error instanceof CommandError) throw error;
           if (
@@ -552,7 +555,7 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
           try {
             return await testApiConnection(args, {
               store,
-              fetch: directFetch,
+              fetch: http.fetch,
               now: () => Date.now(),
               getSecret: (key) => ctx.settings.getSecret(key),
               codex: ctx.llmCodexAuth,
@@ -574,7 +577,7 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
           asCommandError(() =>
             probeGatewayProtocolsHost(args, {
               store,
-              fetch: directFetch,
+              fetch: http.fetch,
               getSecret: (key) => ctx.settings.getSecret(key),
             })),
       );
@@ -602,7 +605,7 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         store,
         settings: ctx.settings,
         externalConfigs: () => ctx.reflect.get('externalLlmConfigs', false) as ExternalLlmConfigsService | undefined,
-        fetch: directFetch,
+        fetch: http.fetch,
         emit: (event, payload) => ctx.backendEvents.emit(event, payload),
       });
 
@@ -635,7 +638,7 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
           },
           probe: {
             fetchVendorModels: async vendor => {
-              const models = await fetchVendorModels(vendor, { fetch: directFetch });
+              const models = await fetchVendorModels(vendor, http);
               return models.map(model => ({
                 id: model.id,
                 label: model.label,
@@ -656,7 +659,7 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
                 vendorId: persisted ? vendor.id : null,
               }, {
                 store,
-                fetch: directFetch,
+                fetch: http.fetch,
                 now: () => Date.now(),
                 getSecret: key => ctx.settings.getSecret(key),
                 codex: ctx.llmCodexAuth,

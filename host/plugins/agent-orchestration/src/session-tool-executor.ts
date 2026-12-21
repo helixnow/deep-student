@@ -14,7 +14,7 @@ import {
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { chronoRfc3339 } from '../../../platform/time/index.ts';
 import {
-  addSpaceMountCommand, createdEvent, deleteStudySpaceProfileCommand, getStudySpaceProfileCommand,
+  addSpaceMountCommand, createdEvent, getStudySpaceProfileCommand,
   isValidStudyCalendarDate, listSpaceMountsCommand, noteToDstuNode, removeSpaceMountCommand,
   upsertStudySpaceProfileCommand, vfsRepositories,
   type SpaceMountItemType, type StudySpaceMemoryScope, type StudySpaceMount, type StudySpaceProfile,
@@ -578,23 +578,34 @@ function groupUpdate(db: SqlExecutor, args: Args, ctx: ChatExecutionContext): Re
   return { success: true, groupId, message: `已更新分组「${updated.name}」` };
 }
 
+function changeGroupStatus(
+  db: DatabaseHandle, ctx: ChatExecutionContext, group: SessionGroup,
+  status: 'archived' | 'active' | 'deleted',
+): void {
+  // Repeating a request also repairs a VFS commit that failed after the chat
+  // transaction. Archiving must keep mounts, only deletion removes them.
+  const chat = tryChatSession(ctx);
+  if (chat?.setStudySpaceGroupStatus) return chat.setStudySpaceGroupStatus(group.id, status);
+  if (tryVfsDatabase(ctx)) throw new Error('学习空间服务尚未就绪，无法同步分组状态');
+  // Database-only hosts do not have a Study Space profile.
+  if (group.persistStatus === status) return;
+  if (status === 'archived') archiveGroupWithConn(db, group.id);
+  else if (status === 'active') restoreGroupWithConn(db, group.id);
+  else softDeleteGroupWithConn(db, group.id);
+}
+
 /** BG-4 `group_archive`: archives the group and its active sessions together. */
 function groupArchive(
-  db: DatabaseHandle, args: Args, ctx: ChatExecutionContext, warn?: (message: string) => void,
+  db: DatabaseHandle, args: Args, ctx: ChatExecutionContext,
 ): Record<string, unknown> {
   const groupId = required(args, 'group_id');
   const existing = getGroupWithConn(db, groupId);
   if (existing === null) throw new Error(`分组不存在: ${groupId}`);
   if (existing.persistStatus === 'deleted') throw new Error(`分组已删除: ${groupId}`);
+  changeGroupStatus(db, ctx, existing, 'archived');
   if (existing.persistStatus === 'archived') return {
     success: true, groupId, status: 'archived', message: `分组「${existing.name}」已是归档状态`,
   };
-  archiveGroupWithConn(db, groupId);
-  const vfsDb = tryVfsDatabase(ctx);
-  if (vfsDb !== null) {
-    try { deleteStudySpaceProfileCommand({ database: vfsDb }, groupId); }
-    catch (error) { warn?.(`${LOG_PREFIX} Failed to archive Study Space profile for ${groupId}: ${errorText(error)}`); }
-  }
   return {
     success: true, groupId, name: existing.name, status: 'archived',
     message: `已归档分组「${existing.name}」及其活跃会话`,
@@ -603,24 +614,16 @@ function groupArchive(
 
 /** BG-4 `group_restore`: restores an archived group and the sessions it archived. */
 function groupRestore(
-  db: DatabaseHandle, args: Args, ctx: ChatExecutionContext, warn?: (message: string) => void,
+  db: DatabaseHandle, args: Args, ctx: ChatExecutionContext,
 ): Record<string, unknown> {
   const groupId = required(args, 'group_id');
   const existing = getGroupWithConn(db, groupId);
   if (existing === null) throw new Error(`分组不存在: ${groupId}`);
   if (existing.persistStatus === 'deleted') throw new Error(`分组已删除，无法恢复: ${groupId}`);
+  changeGroupStatus(db, ctx, existing, 'active');
   if (existing.persistStatus === 'active') return {
     success: true, groupId, status: 'active', message: `分组「${existing.name}」已是活跃状态`,
   };
-  restoreGroupWithConn(db, groupId);
-  const vfsDb = tryVfsDatabase(ctx);
-  if (vfsDb !== null && existing.rootFolderId) {
-    try {
-      upsertStudySpaceProfileCommand({ database: vfsDb }, { spaceId: groupId, rootFolderId: existing.rootFolderId });
-    } catch (error) {
-      warn?.(`${LOG_PREFIX} Failed to restore Study Space profile for ${groupId}: ${errorText(error)}`);
-    }
-  }
   return {
     success: true, groupId, name: existing.name, status: 'active',
     message: `已恢复分组「${existing.name}」及其归档会话`,
@@ -629,7 +632,7 @@ function groupRestore(
 
 /** BG-4 `group_delete`: soft-deletes an archived group and ungroups its sessions. */
 function groupDelete(
-  db: DatabaseHandle, args: Args, ctx: ChatExecutionContext, warn?: (message: string) => void,
+  db: DatabaseHandle, args: Args, ctx: ChatExecutionContext,
 ): Record<string, unknown> {
   const groupId = required(args, 'group_id');
   const existing = getGroupWithConn(db, groupId);
@@ -637,15 +640,10 @@ function groupDelete(
   if (existing.persistStatus === 'active') {
     throw new Error('只能删除已归档的分组，请先调用 group_archive 归档');
   }
+  changeGroupStatus(db, ctx, existing, 'deleted');
   if (existing.persistStatus === 'deleted') return {
     success: true, groupId, status: 'deleted', message: `分组「${existing.name}」已是删除状态`,
   };
-  softDeleteGroupWithConn(db, groupId);
-  const vfsDb = tryVfsDatabase(ctx);
-  if (vfsDb !== null) {
-    try { deleteStudySpaceProfileCommand({ database: vfsDb }, groupId); }
-    catch (error) { warn?.(`${LOG_PREFIX} Failed to delete Study Space profile for ${groupId}: ${errorText(error)}`); }
-  }
   return {
     success: true, groupId, name: existing.name, status: 'deleted',
     message: `已删除分组「${existing.name}」；组内会话保留但不再归属该分组`,

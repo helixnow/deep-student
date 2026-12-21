@@ -95,7 +95,7 @@ export interface StoreCallbacks {
   _loadEarlierMessagesCallback?: (() => Promise<void>) | null;
 
   /** 中断流式回调 */
-  _abortCallback?: (() => Promise<void>) | null;
+  _abortCallback?: (() => Promise<void | false>) | null;
 
   /** 更新块内容回调 */
   _updateBlockContentCallback?: ((blockId: string, content: string) => Promise<void>) | null;
@@ -213,6 +213,7 @@ export interface ChatStoreState extends StoreCallbacks {
 
   /** 当前流式消息 ID */
   currentStreamingMessageId: string | null;
+  continuation?: import('./continuation').Continuation;
 
   /** 活跃块 ID 集合 */
   activeBlockIds: Set<string>;

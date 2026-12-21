@@ -9,6 +9,7 @@
  * configuration (`llmEmbeddingModels`) and the embedding transport
  * (`embedding@1`); both are resolved per call by the runtime adapter.
  */
+import { checkedEmbeddingBatch } from './vector-validation.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { fromBase64, toBase64 } from '../../../platform/crypto/encoding.ts';
 import { JsonSyntaxError } from '../../../platform/util/portable.ts';
@@ -501,7 +502,7 @@ export class VfsMultimodalService {
         }
         relay(start, inputs.length, `多模态嵌入进度: ${inputs.length}/${inputs.length}`);
         relay(start, inputs.length, `多模态嵌入完成: ${inputs.length}/${inputs.length}`);
-        embeddings.push(...chunkEmbeddings);
+        embeddings.push(...checkedEmbeddingBatch(chunkEmbeddings, inputs.length, embeddings[0]?.length));
       }
     } catch (error) {
       const message = messageOf(error);

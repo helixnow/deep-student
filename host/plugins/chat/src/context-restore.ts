@@ -5,14 +5,15 @@
  * (`agentVfsResolver`); this module only orchestrates them.
  */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import type { ResourceRepository } from '../../vfs-repos/api.ts';
-import type { VfsContextRefData, VfsResourceRef } from '../../agent-workspace/api.ts';
+import type { AttachmentRepository, ResourceLiveReader, ResourceRepository } from '../../vfs-repos/api.ts';
+import type { ContentBlock, VfsContextRefData, VfsResourceRef } from '../../agent-workspace/api.ts';
 import type { SendContextRef, SendOptions } from '../../../../contracts/ipc/generated/_shared.ts';
 import type { BackendSendOptions } from '../../chat-pipeline/api.ts';
-import type { ChatMessage, ContextSnapshot, MessageMeta } from '../api.ts';
+import type { ChatMessage, ContextRef, ContextSnapshot, MessageMeta } from '../api.ts';
 import { getMessageBlocks } from '../repository/blocks.ts';
 import { getSessionMessages } from '../repository/messages.ts';
 import { ChatV2Error } from './error.ts';
+import { fileSource, liveAttachment, matchesAttachmentRef } from './live-attachment.ts';
 import { errorText, type ChatLogger } from './logger.ts';
 import { compareUtf8, utf8ByteLength } from '../../../platform/util/portable.ts';
 
@@ -22,7 +23,9 @@ type FormattedBlock = SendContextRef['formattedBlocks'][number];
 export interface ContextRefRestoreDeps {
   /** `vfs_db.get_conn_safe()`. */
   getConnection(): SqlExecutor;
-  resources: Pick<ResourceRepository, 'getByHash' | 'getResource'>;
+  resources: Pick<ResourceRepository, 'getByHash' | 'getResource'> & Partial<ResourceLiveReader>;
+  attachments?: Pick<AttachmentRepository, 'getById'>;
+  resolveContextRefDataToMembers?(data: VfsContextRefData, isMultimodal: boolean): Promise<ContentBlock[][]>;
   /** L05 `resolve_context_ref_data_to_blocks` bound to vfs.db and its blobs dir. */
   resolveContextRefDataToBlocks(data: VfsContextRefData, isMultimodal: boolean): Promise<FormattedBlock[]>;
 }
@@ -192,47 +195,146 @@ function debugOption(value: unknown): string {
   return value == null ? 'None' : `Some(${JSON.stringify(value)})`;
 }
 
+/** The resource row is a container, not the file it names. Validate individual
+ * file versions without losing a sibling in the same folder. */
+export function snapshotEntries(deps: ContextRefRestoreDeps, conn: SqlExecutor, refs: ContextRef[], log: ChatLogger) {
+  const { resources, attachments } = deps;
+  return refs.flatMap(ref => {
+    const read = () => {
+      if (resources.getLiveResource) {
+        const row = resources.getLiveResource(conn, ref.resourceId);
+        return row && (!ref.hash || row.hash === ref.hash) ? row : null;
+      }
+      // Older providers lack a live reader and used a hash-first lookup.
+      try {
+        const row = resources.getByHash(conn, ref.hash);
+        if (row) return row;
+      } catch { return resources.getResource(conn, ref.resourceId); }
+      return resources.getResource(conn, ref.resourceId);
+    };
+    let resource;
+    try { resource = read(); } catch { resource = null; }
+    if (!resource) {
+      log.warn(`[ChatV2::handlers] Failed to restore context ref (resource not found): resource_id=${ref.resourceId}`);
+      return [];
+    }
+    const data = decodeVfsContextRefData(resource.data ?? '');
+    if (data) {
+      if (attachments && resources.getLiveResource) {
+        data.refs = data.refs.filter(source => {
+          if (!fileSource(source)) return true;
+          try {
+            const item = liveAttachment(conn, attachments, resources, source.sourceId);
+            return !!item && matchesAttachmentRef(source, item);
+          } catch { return false; }
+        });
+        if (!data.refs.length) return [];
+      }
+      if (ref.injectModes) for (const source of data.refs) source.injectModes = structuredClone(ref.injectModes);
+    }
+    const current = () => {
+      if (!resources.getLiveResource) return true;
+      try {
+        const row = read();
+        return !!row && row.data === resource.data && row.hash === resource.hash;
+      } catch { return false; }
+    };
+    return [{ ref, resource, data, current }];
+  });
+}
+
+/** The parser may yield while reading a later container. Resolve the complete
+ * question in one pass, splitting by input positions (including missing
+ * members) so an image or path cannot move to the next reference. */
+export async function resolveSnapshotGroups<T>(deps: ContextRefRestoreDeps, groups: VfsContextRefData[],
+  multimodal: boolean, resolveOne: (data: VfsContextRefData) => Promise<T>,
+  combine: (members: ContentBlock[][], data: VfsContextRefData) => T) {
+  const result = new Map<VfsContextRefData, T>();
+  if (groups.length > 1 && deps.resolveContextRefDataToMembers) {
+    const members = await deps.resolveContextRefDataToMembers({ refs: groups.flatMap(data => data.refs) }, multimodal);
+    let start = 0;
+    for (const group of groups) {
+      const end = start + group.refs.length;
+      result.set(group, combine(members.slice(start, end), group));
+      start = end;
+    }
+  } else {
+    for (const group of groups) result.set(group, await resolveOne(group));
+  }
+  return result;
+}
+
+/** Saved stage metadata includes two locators. Neither may redirect to a
+ * different object, or outside the session's attachments directory. */
+function stagedPath(value: unknown, id: string, digest?: string | null): string | null {
+  if (!record(value) || value.sourceId !== id || value.rootId !== 'temp'
+    || typeof value.relativePath !== 'string' || !/^attachments\/[^./\\:][^/\\:]*$/.test(value.relativePath)) return null;
+  if (digest && /^[0-9a-f]{64}$/i.test(digest) && digest.toLowerCase() !== value.sha256) return null;
+  const handle = value.objectHandle;
+  if (handle != null && (!record(handle) || !record(handle.locator)
+    || handle.locator.rootId !== value.rootId || handle.locator.relativePath !== value.relativePath
+    || (handle.sha256 != null && handle.sha256 !== value.sha256))) return null;
+  return `temp:${value.relativePath}`;
+}
+
+/** Validate the staged source again after parsing. Keep the attachment block
+ * and the path map used by the pipeline / saved edit in sync. */
+export function restoreStagedPaths(deps: ContextRefRestoreDeps, conn: SqlExecutor, resourceId: string,
+  data: VfsContextRefData | null, paths: Record<string, string>) {
+  const prefix = `${STAGED_PREFIX}${resourceId}:`;
+  const metadata: unknown[] = [];
+  const retained: string[] = [];
+  const staged = Object.entries(paths).filter(([key]) => key.startsWith(prefix));
+  for (const [key, value] of staged) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (deps.attachments && deps.resources.getLiveResource) {
+        const id = key.slice(prefix.length);
+        const source = data?.refs.find(ref => fileSource(ref) && ref.sourceId === id);
+        const item = source && liveAttachment(conn, deps.attachments, deps.resources, id);
+        const path = source && item && matchesAttachmentRef(source, item) && stagedPath(parsed, id, item.binding.sha256);
+        if (!path) { delete paths[key]; continue; }
+        retained.push(path);
+      }
+      metadata.push(parsed);
+    } catch {
+      // Malformed JSON and unavailable sources invalidate only this member.
+      delete paths[key];
+    }
+  }
+  if (staged.length && deps.attachments && deps.resources.getLiveResource && !retained.includes(paths[resourceId] ?? '')) {
+    if (retained.length) paths[resourceId] = retained[0]!;
+    else delete paths[resourceId];
+  }
+  return metadata;
+}
+
 /** `restore_context_refs_from_snapshot` (send_message.rs:1849-1997). */
 export async function restoreContextRefsFromSnapshot(deps: ContextRefRestoreDeps, snapshot: ContextSnapshot,
-  isMultimodal: boolean, log: ChatLogger): Promise<SendContextRef[]> {
+  isMultimodal: boolean, log: ChatLogger) {
   const result: SendContextRef[] = [];
   let conn: SqlExecutor;
   try { conn = deps.getConnection(); }
   catch (error) {
     log.warn(`[ChatV2::handlers] Failed to get vfs.db connection for restore: ${errorText(error)}`);
-    return result;
+    return { refs: result, pathMap: null };
   }
   const userRefs = snapshot.userRefs ?? [];
-  for (const contextRef of userRefs) {
-    let resource = null;
-    try { resource = deps.resources.getByHash(conn, contextRef.hash); } catch { resource = null; }
-    if (resource === null) {
-      try { resource = deps.resources.getResource(conn, contextRef.resourceId); } catch { resource = null; }
-    }
-    if (resource === null) {
-      log.warn(`[ChatV2::handlers] Failed to restore context ref (resource not found): resource_id=${contextRef.resourceId}`);
-      continue;
-    }
-    const dataStr = resource.data ?? '';
-    const refData = decodeVfsContextRefData(dataStr);
+  const entries = snapshotEntries(deps, conn, userRefs, log);
+  const paths = { ...snapshot.pathMap };
+  const resolved = await resolveSnapshotGroups(deps, entries.flatMap(entry => entry.data ?? []), isMultimodal,
+    data => deps.resolveContextRefDataToBlocks(data, isMultimodal), members => members.flat());
+  for (const { ref: contextRef, resource, data, current } of entries) {
+    if (!current()) continue;
     let formattedBlocks: FormattedBlock[];
-    if (refData !== null) {
-      if (contextRef.injectModes != null) {
-        log.info(`[ChatV2::handlers] Restoring inject_modes from snapshot: ${JSON.stringify(contextRef.injectModes)}`);
-        for (const ref of refData.refs) ref.injectModes = structuredClone(contextRef.injectModes) as VfsResourceRef['injectModes'];
-      }
-      const blocks = await deps.resolveContextRefDataToBlocks(refData, isMultimodal);
+    if (data !== null) {
+      const blocks = resolved.get(data)!;
       formattedBlocks = blocks.length === 0 ? [{ type: 'text', text: `[资源已删除: ${contextRef.resourceId}]` }] : blocks;
     } else {
-      log.warn(`[ChatV2::handlers] Context snapshot data is not VfsContextRefData, ignored: resource_id=${contextRef.resourceId}, data_len=${utf8ByteLength(dataStr)}`);
+      log.warn(`[ChatV2::handlers] Context snapshot data is not VfsContextRefData, ignored: resource_id=${contextRef.resourceId}, data_len=${utf8ByteLength(resource.data ?? '')}`);
       formattedBlocks = [{ type: 'text', text: `[旧版上下文引用已忽略: ${contextRef.displayName ?? contextRef.resourceId}]` }];
     }
-    const stagedPrefix = `${STAGED_PREFIX}${contextRef.resourceId}:`;
-    const stagedMetadata: unknown[] = [];
-    for (const [key, value] of Object.entries(snapshot.pathMap ?? {})) {
-      if (!key.startsWith(stagedPrefix)) continue;
-      try { stagedMetadata.push(JSON.parse(value)); } catch { continue; }
-    }
+    const stagedMetadata = restoreStagedPaths(deps, conn, contextRef.resourceId, data, paths);
     if (stagedMetadata.length > 0) {
       formattedBlocks.push({ type: 'text', text: `<attachment_metadata>${JSON.stringify(stagedMetadata)}</attachment_metadata>` });
     }
@@ -242,5 +344,5 @@ export async function restoreContextRefsFromSnapshot(deps: ContextRefRestoreDeps
     log.debug(`[ChatV2::handlers] Restored context ref: resource_id=${contextRef.resourceId}, type_id=${contextRef.typeId}, inject_modes=${debugOption(contextRef.injectModes)}`);
   }
   log.info(`[ChatV2::handlers] Restored ${result.length} context refs from snapshot (user_refs=${userRefs.length})`);
-  return result;
+  return { refs: result, pathMap: filterPathMapForSendRefs(paths, result) };
 }

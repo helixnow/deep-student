@@ -76,9 +76,12 @@ function createStore(sessionId: string) {
     sessionId,
     sessionStatus: 'idle',
     attachments: [] as AttachmentMeta[],
+    queuedMessages: [],
+    unsentDrafts: [],
     pendingBlockingInteraction: null,
     activeBlockIds: new Set<string>(),
     blocks: new Map(),
+    setSessionClosing: vi.fn(),
     abortStream: vi.fn().mockResolvedValue(undefined),
     saveSession: vi.fn().mockResolvedValue(undefined),
     loadSession: vi.fn().mockResolvedValue(undefined),
@@ -138,6 +141,31 @@ describe('SessionManager lifecycle races', () => {
     manager.setMaxSessions(1);
     await vi.waitFor(() => expect(manager.has('idle')).toBe(false));
     expect(manager.peek('uploading')).toBe(uploading);
+  });
+
+  it.each(['preparing', 'steering', 'unsaved'])('keeps a %s turn in memory while evicting an idle session', async phase => {
+    const manager = new SessionManagerImpl();
+    const active = manager.getOrCreate('active');
+    const state = active.getState();
+    const draft = {
+      id: 'q', status: 'pending' as const, content: 'only copy', createdAt: 1,
+      attachments: [], contextRefs: [],
+    };
+    if (phase === 'preparing') state.preparingQueuedMessage = draft;
+    if (phase === 'steering') state.queuedMessages = [{ ...draft, status: 'steering' }];
+    if (phase === 'unsaved') {
+      state.unsentDrafts = [{ ...draft, status: 'draft' }];
+      state.queueDraftSaveFailed = true;
+    }
+    manager.getOrCreate('idle');
+    manager.setMaxSessions(1);
+    await vi.waitFor(() => expect(manager.has('idle')).toBe(false));
+    expect(manager.peek('active')).toBe(active);
+    state.preparingQueuedMessage = null;
+    state.queuedMessages = [];
+    state.queueDraftSaveFailed = false;
+    manager.setMaxSessions(0);
+    await vi.waitFor(() => expect(manager.has('active')).toBe(false));
   });
 
   it('soft-exceeds capacity while newly rendered stores have no adapter entry yet', async () => {
@@ -257,6 +285,29 @@ describe('SessionManager lifecycle races', () => {
     await vi.waitFor(() => expect(manager.has('same')).toBe(false));
     expect(events).toContain('session-evicted:same');
     expect(mocks.adapterDestroy).toHaveBeenCalledWith('same', 1);
+  });
+
+  it('parks the queue before abort can return to idle, even when a reopen cancels destruction', async () => {
+    const manager = new SessionManagerImpl();
+    const store = manager.getOrCreate('closing');
+    const abort = deferred();
+    const state = store.getState();
+    state.sessionStatus = 'streaming';
+    vi.mocked(state.abortStream).mockImplementation(async () => {
+      expect(state.setSessionClosing).toHaveBeenCalledExactlyOnceWith(true);
+      state.sessionStatus = 'idle';
+      await abort.promise;
+    });
+
+    const closing = manager.destroy('closing');
+    expect(manager.destroy('closing')).toBe(closing);
+    expect(manager.getOrCreate('closing')).toBe(store);
+    abort.resolve();
+    await closing;
+    expect(state.abortStream).toHaveBeenCalledOnce();
+    expect(state.setSessionClosing).toHaveBeenLastCalledWith(false);
+    expect(mocks.adapterDestroy).not.toHaveBeenCalled();
+    expect(manager.peek('closing')).toBe(store);
   });
 
   it('cancels destroy during its save phase when the same session is reopened', async () => {

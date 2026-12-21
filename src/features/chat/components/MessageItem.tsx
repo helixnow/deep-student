@@ -4,13 +4,14 @@
  * 职责：订阅单条消息，渲染块列表
  */
 
-import React, { useMemo, useCallback, useState, useRef, useEffect } from 'react';
-import { Copy, Check, ArrowCounterClockwise, Trash, GitBranch, ArrowBendDownRight, CaretLeft, CaretRight, CircleNotch } from '@phosphor-icons/react';
+import React, { useMemo, useCallback, useState, useRef, useEffect, useLayoutEffect } from 'react';
+import { ArrowCounterClockwise, GitBranch, ArrowBendDownRight, CaretLeft, CaretRight } from '@phosphor-icons/react';
 import { useStore } from 'zustand';
+import { useShallow } from 'zustand/react/shallow';
 import { useTranslation } from 'react-i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { speak, stop } from '@/utils/tts';
+import { useMessageReading } from './message/useMessageReading';
 import type { StoreApi } from 'zustand';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
@@ -23,15 +24,18 @@ import { useBlocksSegmentMeta, type BlockSegmentMeta } from '../hooks/useChatSto
 import { useImagePreviewsFromRefs } from '../hooks/useImagePreviewsFromRefs';
 import { useFilePreviewsFromRefs } from '../hooks/useFilePreviewsFromRefs';
 import { ParallelVariantView } from './Variant';
+import { ParallelMessageDeleteButton } from './Variant/ParallelVariantView';
 import { MemoryKernelAttributionPill, MessageActions, MessageInlineEdit, MessageTouchActionBar, UserMessageBubble } from './message';
+import { MessageCopyButton } from './message/MessageCopyButton';
 import { resolveSingleVariantDisplayMeta } from './message/variantMetaResolver';
 import { TokenUsageDisplay } from './TokenUsageDisplay';
 // 🔧 移除 ModelRetryDialog，改用底部面板模型选择重试
 import { SourcePanelV2, hasSourcesInBlocks } from './panels';
-import { aggregateVariantUsage, sameMessageIds, extractNoteTitle as extractNoteTitleFromContent, isStandaloneToolBlock } from './message/messageItemUtils';
+import { aggregateVariantUsage, sameMessageIds, extractMessageContentFromBlocks, extractNoteTitle as extractNoteTitleFromContent, suggestChatNoteTitle, isStandaloneToolBlock } from './message/messageItemUtils';
 import { ActivityTimelineWithStore, isTimelineBlockType } from './ActivityTimeline';
 
 import type { ChatStore, Block } from '../core/types';
+import { sharedBlockIds } from '../core/store/sharedContext';
 import { sessionSwitchPerf } from '../debug/sessionSwitchPerf';
 import { isStoreSubagentSession } from '../core/subagentSession';
 import { getModelDisplayName, formatMessageTime } from '@/utils/formatUtils';
@@ -54,8 +58,10 @@ import { branchSessionFromMessage } from './message/branchFromMessage';
 import { useSessionBranchTargets } from '../core/session/sessionBranchIndex';
 import { requestChatSessionNavigation } from '../navigation/pendingChatNavigation';
 import { setPendingBranchContinuation } from '../navigation/pendingBranchContinuation';
-import { useSaveAsNoteFlow, SaveAsNoteFolderPicker } from '@/shared/notes';
+import { deriveNoteTitle, useSaveAsNoteFlow, SaveAsNoteFolderPicker } from '@/shared/notes';
 import { fileManager } from '@/utils/fileManager';
+import { isWebUiShell } from '@/utils/platform';
+import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { useTextSelection } from '../hooks/useTextSelection';
 import { SelectionToolbar } from './SelectionToolbar';
@@ -63,6 +69,7 @@ import { TranslationPopover } from './TranslationPopover';
 import { ExplainPopover } from './ExplainPopover';
 import { generateCardsFromSelection } from '../services/selectionCardGeneration';
 import { selectionToChat } from '../context/selectionRef';
+import { appendToChatDraft } from '../utils/appendToChatDraft';
 import { getMessageSelections } from '../context/messageSelections';
 import { MessageSearchProvider } from './messageSearchContext';
 import { useMessageSearchVisibility } from '../hooks/useMessageSearchVisibility';
@@ -73,7 +80,24 @@ import { isInboundUserMessage } from '../superSession/inboundOrigin';
 // 辅助函数
 // ============================================================================
 
-const EMPTY_ACTIVE_SKILL_IDS: string[] = [];
+const EMPTY_IDS: string[] = [];
+
+/** Preserve the original Markdown, but do not use paths, control codes or device names as its file name. */
+function markdownFileName(title: string): string {
+  const clean = title.replace(/[<>:"/\\|?*\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/gu, '_')
+    .trim().replace(/^[. ]+/, '');
+  const encoder = new TextEncoder();
+  let base = '';
+  let bytes = 0;
+  for (const char of Array.from(clean).slice(0, 80)) {
+    bytes += encoder.encode(char).length;
+    if (bytes > 250) break;
+    base += char;
+  }
+  base = base.replace(/[. ]+$/, '') || 'message';
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(base)) base = '_' + base;
+  return `${base}.md`;
+}
 
 const isMessageControl = (target: EventTarget) => target instanceof Element &&
   target.closest('button, a, input, textarea, select, summary, [role="button"], [role="menuitem"], [contenteditable="true"]');
@@ -109,6 +133,12 @@ function hasSharedContextSources(message: { sharedContext?: {
 // ============================================================================
 // Props 定义
 // ============================================================================
+
+interface QuestionEdit {
+  original: string;
+  value: string;
+  confirmed: string[] | null;
+}
 
 export interface MessageItemProps {
   /** 消息 ID */
@@ -165,9 +195,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   // 注意：useVariantUI 内部已订阅 message，无需额外调用 useMessage
   const {
     message,
-    variants,
+    variants: messageVariants,
     activeVariant,
     isMultiVariant,
+    hasUnfinishedVariant,
     isVersioned,
     versionCount,
     activeVersionIndex,
@@ -175,13 +206,34 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     canNextVersion,
     switchToPrevVersion,
     switchToNextVersion,
-    displayBlockIds,
+    displayBlockIds: selectedIds,
     switchVariant,
     cancelVariant,
     retryVariant,
     deleteVariant,
     retryAllVariants,
   } = useVariantUI({ store, messageId });
+
+  // Legacy histories can reference another message's block. Exclude it from the
+  // bubble, parallel cards and actions without subscribing to streamed text.
+  const referencedIds = useMemo(() => isMultiVariant
+    ? messageVariants.flatMap(variant => variant.blockIds)
+    : selectedIds, [isMultiVariant, messageVariants, selectedIds]);
+  const foreignIds = useStore(store, useShallow((state: ChatStore) => {
+    const isForeign = (id: string) => {
+      const block = state.blocks.get(id);
+      return block !== undefined && block.messageId !== messageId;
+    };
+    return referencedIds.some(isForeign) ? referencedIds.filter(isForeign) : EMPTY_IDS;
+  }));
+  const displayBlockIds = useMemo(() => foreignIds.length
+    ? selectedIds.filter(id => !foreignIds.includes(id))
+    : selectedIds, [selectedIds, foreignIds]);
+  const variants = useMemo(() => isMultiVariant && foreignIds.length
+    ? messageVariants.map(variant => ({
+        ...variant, blockIds: variant.blockIds.filter(id => !foreignIds.includes(id)),
+      }))
+    : messageVariants, [messageVariants, foreignIds, isMultiVariant]);
 
   // 🚀 流式性能（2026-09-24）：订阅「分段结构指纹」而非块对象身份。
   // 流式块每 flush 换对象身份（content 增长），按身份订阅会让整条
@@ -196,10 +248,12 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   // 推迟到回调执行——对这些回调而言结果相同。
   const getDisplayBlocks = useCallback((): Block[] => {
     const state = store.getState();
-    return displayBlockIds
+    // A parallel selection or its persistence rollback can precede React's next commit.
+    const ids = isMultiVariant ? state.getDisplayBlockIds(messageId) : displayBlockIds;
+    return ids
       .map((id) => state.blocks.get(id))
-      .filter((block): block is Block => block !== undefined);
-  }, [store, displayBlockIds]);
+      .filter((block): block is Block => block?.messageId === messageId);
+  }, [store, messageId, displayBlockIds, isMultiVariant]);
 
   // hasSources 复用原 hasSourcesInBlocks 判定（防规则漂移），但用
   // 指纹元信息组装最小 Block 适配——其判定只读 type/status/citations/
@@ -236,7 +290,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   
   // 派生状态：消息是否锁定
   // 🔧 P1修复：同时检查 sending/streaming/aborting 状态，与 Store 守卫保持一致
-  const isLocked = sessionStatus === 'sending' || sessionStatus === 'streaming' || sessionStatus === 'aborting' || hasActiveBlock;
+  // Deleting one card takes the session's operation lock without starting a stream.
+  const parallelOperationPending = useStore(store, s => isMultiVariant && !!s.messageOperationLock);
+  const isLocked = sessionStatus === 'sending' || sessionStatus === 'streaming' || sessionStatus === 'aborting'
+    || hasActiveBlock || parallelOperationPending;
 
   // 子代理会话只读：触发指令等消息可看不可改（编辑/重发会绕过 workspace 运行时）
   const storeSessionId = useStore(store, (s) => s.sessionId);
@@ -244,7 +301,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const branchTargets = useSessionBranchTargets(storeSessionId, messageId);
   const storeMode = useStore(store, (s) => s.mode);
   const storeSessionMetadata = useStore(store, (s) => s.sessionMetadata);
-  const storeActiveSkillIds = useStore(store, (s) => s.activeSkillIds ?? EMPTY_ACTIVE_SKILL_IDS);
+  const storeActiveSkillIds = useStore(store, (s) => s.activeSkillIds ?? EMPTY_IDS);
   const storeSkillStateJson = useStore(store, (s) => s.skillStateJson ?? null);
   const isReadOnlySession = isStoreSubagentSession({
     sessionId: storeSessionId,
@@ -255,17 +312,16 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   // 派生状态：是否可以编辑/删除
   // 注意：这里使用本地派生状态而非调用 store.canEdit/canDelete
   // 因为需要额外检查 message.role === 'user'，且 Hook 规则不允许条件调用
-  const canEdit = useMemo(() => {
-    if (!message) return false;
-    if (isLocked || isReadOnlySession) return false;
-    return message.role === 'user'; // 只有用户消息可编辑
-  }, [message, isLocked, isReadOnlySession]);
+  const hasEditableText = message?.role === 'user' && !isReadOnlySession &&
+    segmentMetas.some(block => block.type === 'content');
+  const editLocked = useStore(store, state => hasEditableText && !!state.messageOperationLock);
+  const canEdit = hasEditableText && !isLocked && !editLocked;
 
   const canDelete = useMemo(() => {
     if (!message) return false;
-    if (isLocked || isReadOnlySession) return false;
+    if (isLocked || isReadOnlySession || (isMultiVariant && hasUnfinishedVariant)) return false;
     return true; // 非锁定状态下可删除
-  }, [message, isLocked, isReadOnlySession]);
+  }, [message, isLocked, isReadOnlySession, isMultiVariant, hasUnfinishedVariant]);
 
   // 判断是否是用户消息
   const isUser = message?.role === 'user';
@@ -284,10 +340,12 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     [isUser, messageId],
   );
   const isFirstAssistantTurn = useStore(store, isFirstAssistantTurnSelector);
-  const streamReconnectState =
-    isUser || sessionStatus !== 'streaming'
-      ? undefined
-      : message?._meta?.streamReconnect;
+  const isStreamTarget = useStore(store, (s) => s.currentStreamingMessageId
+    ? s.currentStreamingMessageId === messageId
+    : isLatest);
+  const isStreamingThisMessage = !isUser && isStreamTarget
+    && (sessionStatus === 'streaming' || sessionStatus === 'aborting');
+  const streamReconnectState = isStreamingThisMessage ? message?._meta?.streamReconnect : undefined;
   const reconnectInlineText = streamReconnectState
     ? t('messageItem.reconnect.inline', {
         attempt: streamReconnectState.retryAttempt,
@@ -296,7 +354,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     : '';
 
   // 🆕 判断是否正在等待首次响应（助手消息 + 流式中 + 无内容块）
-  const isWaitingForContent = !isUser && sessionStatus === 'streaming' && displayBlockIds.length === 0;
+  const isWaitingForContent = isStreamingThisMessage && displayBlockIds.length === 0;
   const shouldShowReconnectInline = !isUser && Boolean(streamReconnectState);
 
   // 📱 移动端适配：检测是否为小屏幕
@@ -317,7 +375,28 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
 
   // 长按仅作用于可操作的单条消息。多变体有独立的卡片工具栏。
   const [touchBarOpen, setTouchBarOpen] = useState(false);
-  const [isInlineEditing, setIsInlineEditing] = useState(false);
+  const [edit, setEdit] = useState<QuestionEdit | null>(null);
+  const pendingEdit = useRef<QuestionEdit | null>(null);
+  const focusAfterCancel = useRef(false);
+  const isInlineEditing = edit !== null;
+  // The virtual list may reuse an item for a different store or message.
+  useLayoutEffect(() => {
+    setEdit(null);
+    return () => {
+      pendingEdit.current = null;
+      focusAfterCancel.current = false;
+    };
+  }, [store, storeSessionId, messageId, isUser]);
+
+  useLayoutEffect(() => {
+    if (edit || !focusAfterCancel.current) return;
+    focusAfterCancel.current = false;
+    const root = messageRootRef.current;
+    if (!root) return;
+    const trigger = Array.from(root.querySelectorAll('button')).find(button =>
+      button.getAttribute('aria-label') === t('messageItem.actions.edit'));
+    (trigger ?? root.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]'))?.focus();
+  }, [edit, t]);
   const longPressEnabled = isSmallScreen && showActions && !isMultiVariant && !isInlineEditing;
   const handleMessageLongPress = useCallback(() => {
     // ★ P0 修复：长按已经拉起文字选区时让位系统选择（否则 SelectionToolbar
@@ -409,14 +488,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     setTranslationPopoverState({ isVisible: false, sourceText: '', contextBefore: '', contextAfter: '' });
   }, []);
 
-  // 选中文本后的操作回调：引用到聊天（P0 选区即上下文——结构化 contextRef，
-  // 选区快照 + 消息来源定位注入 pendingContextRefs，替代旧的纯文本预填）
-  // 选中文本后的操作回调：添加到聊天输入框（翻译/解释 Popover 的 onAddToInput 仍走预填）
+  // An independent chat window can be showing a different session from the main page.
   const handleSelectionAddToChat = useCallback((text: string) => {
-    window.dispatchEvent(new CustomEvent('CHAT_V2_SET_INPUT', {
-      detail: { content: text, autoSend: false },
-    }));
-  }, []);
+    appendToChatDraft(store.getState(), text);
+  }, [store]);
 
   // P0 选区即上下文：划选消息文本 → 结构化 contextRef（替换 SelectionToolbar 的旧预填入口）
   const handleSelectionAddAsContext = useCallback((text: string) => {
@@ -424,6 +499,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     const state = store.getState();
     void selectionToChat({
       text,
+      targetSessionId: state.sessionId,
       source: {
         kind: 'message',
         messageId: message.id,
@@ -460,38 +536,19 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const singleVariantUsage = singleVariantDisplay.resolvedUsage;
   const singleVariantModelId = singleVariantDisplay.resolvedModelId;
 
-  // 🆕 提取消息内容文本（content 块优先；为空时回退 thinking + mcp_tool）
-  const extractMessageContent = useCallback((): string => {
-    const blocks = getDisplayBlocks();
-    const contentBlocks = blocks.filter(b => b.type === 'content');
-    let text = contentBlocks.map(b => b.content || '').join('\n').trim();
-    if (!text) {
-      const parts: string[] = [];
-      for (const b of blocks) {
-        if (b.type === 'thinking' && b.content) {
-          parts.push(`<thinking>\n${b.content}\n</thinking>`);
-        } else if (b.type === 'mcp_tool' && b.content) {
-          parts.push(b.content);
-        }
-      }
-      text = parts.join('\n\n').trim();
-    }
-    return text;
-  }, [getDisplayBlocks]);
+  // Keep Markdown whitespace and never substitute reasoning or raw tool data.
+  const extractMessageContent = useCallback(
+    () => extractMessageContentFromBlocks(getDisplayBlocks()),
+    [getDisplayBlocks],
+  );
 
   const assistantBlocks = useMemo(() => {
     if (isUser) return [] as BlockSegmentMeta[];
     return segmentMetas;
   }, [segmentMetas, isUser]);
 
-  const hasConsumableAssistantContent = useMemo(() => {
-    if (isUser) return false;
-    // 与复制内容的正文/思考/工具回退类型一致，直接消费已订阅的空值状态。
-    // getState 回调引用稳定，不能用它作为正文从空变为非空的依赖。
-    return assistantBlocks.some((block) =>
-      !block.isEmpty && (block.type === 'content' || block.type === 'thinking' || block.type === 'mcp_tool')
-    );
-  }, [assistantBlocks, isUser]);
+  const hasBody = segmentMetas.some(block => block.type === 'content' && !block.isEmpty);
+  const hasConsumableAssistantContent = !isUser && hasBody;
 
   const assistantFailureDetails = useMemo(() => {
     if (isUser) return null;
@@ -515,7 +572,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const hasAbortedBlock = useStore(store, hasAbortedBlockSelector);
 
   const isManuallyStoppedTurn = useMemo(() => {
-    if (isUser || sessionStatus === 'streaming' || hasActiveBlock) return false;
+    if (isUser || isStreamingThisMessage || hasActiveBlock) return false;
     if (isVersioned && activeVariant) {
       if (activeVariant.status === 'cancelled') return true;
       if (hasAbortedBlock) return true;
@@ -543,7 +600,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     isUser,
     isVersioned,
     message?._meta?.stoppedByUser,
-    sessionStatus,
+    isStreamingThisMessage,
   ]);
 
   const hasAssistantFailure = useMemo(() => {
@@ -561,7 +618,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const isFailedOrEmptyAssistantTurn = useMemo(() => {
     if (isUser || isMultiVariant) return false;
     if (hasZeroOutputFailure || hasAssistantFailure) return true;
-    const isSettled = sessionStatus !== 'streaming' && !hasActiveBlock;
+    const isSettled = !isStreamingThisMessage && !hasActiveBlock;
     return isSettled && !isManuallyStoppedTurn && !hasConsumableAssistantContent;
   }, [
     hasAssistantFailure,
@@ -571,13 +628,12 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     isManuallyStoppedTurn,
     isMultiVariant,
     isUser,
-    sessionStatus,
+    isStreamingThisMessage,
   ]);
 
-  const shouldHideLatestAssistantFooter =
-    !isUser &&
-    isLatest &&
-    (sessionStatus === 'streaming' || hasActiveBlock || activeVariant?.status === 'streaming');
+  const shouldHideLatestAssistantFooter = !isUser && (
+    isStreamingThisMessage || hasActiveBlock || (!isMultiVariant && activeVariant?.status === 'streaming')
+  );
   const showAssistantFooterAlways = !isUser && isLatest && !shouldHideLatestAssistantFooter;
   const isTruncatedResponse = useMemo(() => {
     if (isUser || isMultiVariant || isReadOnlySession || isLocked || isWaitingForContent || hasZeroOutputFailure || !hasConsumableAssistantContent) {
@@ -675,62 +731,25 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     [locale],
   );
 
-  // 复制消息内容
-  // 默认只复制 content 块（向后兼容）；当 content 为空时，回退包含 thinking / tool 结果
-  // 🔧 重构：复用 extractMessageContent 避免逻辑重复
+  const canUseBody = showActions && hasBody && !shouldHideLatestAssistantFooter;
+  const canUseAnswer = !isUser && canUseBody;
   const handleCopy = useCallback(async () => {
-    if (!message) return;
     const text = extractMessageContent();
-    if (!text) return; // 仍为空则不做任何操作
+    if (!text) throw new Error(t('messageItem.actions.emptyContent'));
+    await copyTextToClipboard(text);
+  }, [extractMessageContent, t]);
 
-    try {
-      await copyTextToClipboard(text);
-      showGlobalNotification('success', t('messageItem.actions.copySuccess'));
-    } catch (error: unknown) {
-      console.error('[MessageItem] Copy failed:', error);
-      showGlobalNotification('error', t('common:copy_failed'), t('messageItem.actions.copyFailed'));
-      // 🔧 修复：向上抛出，让调用方（MessageActions 等）不要展示"已复制"的成功对勾
-      throw error;
-    }
-  }, [message, extractMessageContent, t]);
+  const { reading, toggleReading } = useMessageReading(
+    canUseAnswer && !isMultiVariant ? extractMessageContent : undefined,
+    activeVariant?.id,
+  );
 
-  const [reading, setReading] = useState(false);
-  const hasReadableContent = assistantBlocks.some(block => block.type === 'content' && !block.isEmpty);
-  const toggleReading = useCallback(async () => {
-    if (reading) { await stop(); return; }
-    const text = getDisplayBlocks().filter(block => block.type === 'content').map(block => block.content || '').join('\n').trim();
-    if (!text) return;
-    setReading(true);
-    try { await speak(text); }
-    catch (error) { showGlobalNotification('error', t('messageItem.actions.readAloud'), getErrorMessage(error)); }
-    finally { setReading(false); }
-  }, [reading, getDisplayBlocks, t]);
-
-  const [multiCopied, setMultiCopied] = useState(false);
   const [isRetryingAllVariants, setIsRetryingAllVariants] = useState(false);
   const [isDeletingMultiMessage, setIsDeletingMultiMessage] = useState(false);
   const [isRetryingFailure, setIsRetryingFailure] = useState(false);
 
-  // 🔧 修复：复制反馈定时器需要在卸载时清理，避免卸载后 setState
-  const multiCopiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (multiCopiedTimerRef.current) clearTimeout(multiCopiedTimerRef.current);
-  }, []);
-
-  const handleMultiVariantCopy = useCallback(async () => {
-    if (multiCopied) return;
-    try {
-      await handleCopy();
-    } catch {
-      // 复制失败：错误提示由 handleCopy 内部展示，不显示成功态对勾
-      return;
-    }
-    setMultiCopied(true);
-    multiCopiedTimerRef.current = setTimeout(() => setMultiCopied(false), 2000);
-  }, [multiCopied, handleCopy]);
-
   const handleRetryAllVariantsInline = useCallback(async () => {
-    if (!retryAllVariants || isReadOnlySession || isLocked || isRetryingAllVariants) return;
+    if (!retryAllVariants || isReadOnlySession || isLocked || hasUnfinishedVariant || isRetryingAllVariants) return;
     setIsRetryingAllVariants(true);
     try {
       await retryAllVariants();
@@ -739,17 +758,19 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     } finally {
       setIsRetryingAllVariants(false);
     }
-  }, [retryAllVariants, isReadOnlySession, isLocked, isRetryingAllVariants]);
+  }, [retryAllVariants, isReadOnlySession, isLocked, hasUnfinishedVariant, isRetryingAllVariants]);
 
-  const handleDeleteMultiMessageInline = useCallback(async () => {
-    if (!canDelete || isDeletingMultiMessage) return;
+  const handleDeleteMultiMessage = useCallback(async () => {
+    if (!canDelete || isDeletingMultiMessage || store.getState().messageOperationLock) return;
     setIsDeletingMultiMessage(true);
     try {
       await store.getState().deleteMessage(messageId);
-      showGlobalNotification('success', t('messageItem.actions.deleteSuccess'));
+      if (!store.getState().messageMap.has(messageId)) {
+        showGlobalNotification('success', t('messageItem.actions.deleteSuccess'));
+      }
     } catch (error: unknown) {
+      // The store already reports the failed backend write.
       console.error('[MessageItem] Delete multi-variant message failed:', error);
-      showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.deleteFailed'));
     } finally {
       setIsDeletingMultiMessage(false);
     }
@@ -758,9 +779,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   // 🔧 P1-4: 重试破坏性确认改为内联确认条（替代 window.confirm，禁模态）
   // 确认的是这组消息本身。同样的条数不代表影响范围未变。
   const [retryConfirmIds, setRetryConfirmIds] = useState<string[] | null>(null);
-  const [editConfirmIds, setEditConfirmIds] = useState<string[] | null>(null);
   const retryConfirmCount = retryConfirmIds?.length ?? null;
-  const editConfirmCount = editConfirmIds?.length ?? null;
 
   const [retryWithModel, setRetryWithModel] = useState(false);
   const openRetryPicker = useCallback((confirmed = false) => {
@@ -853,10 +872,6 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     }
   }, [handleRetry, isReadOnlySession, isLocked, isRetryingFailure]);
 
-  // 编辑状态
-  const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
-  const [editText, setEditText] = useState('');
-
   useEffect(() => {
     if (!longPressEnabled) {
       cancelLongPress();
@@ -889,150 +904,84 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   // ★ 统一使用 VFS 引用模式（直接使用完整的 ImagePreview 对象）
   // 不再需要映射，因为 ContextRefsDisplay 现在接收完整的 ImagePreview 类型
 
-  // 开始内联编辑
+  // Legacy content blocks are consecutive pieces of the same question. Keep
+  // their exact whitespace and order without including tools or reasoning.
+  const readQuestion = useCallback(() => store.getState().getMessageBlocks(messageId)
+    .filter(block => block.type === 'content' && block.messageId === messageId)
+    .map(block => block.content ?? '').join(''), [store, messageId]);
+
   const handleEdit = useCallback(() => {
-    // 🔧 调试日志：记录 handleEdit 调用
-    logChatV2('message', 'ui', 'handleEdit_called', {
-      messageId,
-      canEdit,
-      isSubmittingEdit,
-      hasMessage: !!message,
-    }, 'info', { messageId });
-
-    if (!canEdit || !message || isSubmittingEdit) {
-      // 🔧 调试日志：记录 handleEdit 被阻止
-      logChatV2('message', 'ui', 'handleEdit_blocked', {
-        messageId,
-        reason: !canEdit ? 'canEdit=false' : !message ? 'message=null' : 'isSubmittingEdit=true',
-        canEdit,
-        isSubmittingEdit,
-      }, 'warning', { messageId });
-      return;
-    }
-
-    const blocks = getDisplayBlocks();
-    const contentBlock = blocks.find((b) => b.type === 'content');
-    const originalText = contentBlock?.content || '';
-    setEditText(originalText);
-    setEditConfirmIds(null);
-    setIsInlineEditing(true);
-
-    // 🔧 调试日志：记录编辑模式开启
+    if (!canEdit || pendingEdit.current) return;
+    const original = readQuestion();
+    setEdit({ original, value: original, confirmed: null });
     logChatV2('message', 'ui', 'handleEdit_started', {
-      messageId,
-      originalTextLength: originalText.length,
+      messageId, originalTextLength: original.length,
     }, 'success', { messageId });
-  }, [canEdit, message, isSubmittingEdit, getDisplayBlocks, messageId]);
+  }, [canEdit, messageId, readQuestion]);
 
-  const handleEditTextChange = useCallback((nextText: string) => {
-    setEditText(nextText);
-    setEditConfirmIds((prev) => (prev !== null ? null : prev));
-  }, []);
-
-  const performConfirmEdit = useCallback(async () => {
-    const { messageOrder } = store.getState();
-    const index = messageOrder.indexOf(messageId);
-    if (index < 0 || isLocked || isReadOnlySession) return;
-    const followingIds = messageOrder.slice(index + 1);
-    if (followingIds.length && !sameMessageIds(followingIds, editConfirmIds)) {
-      setEditConfirmIds(followingIds);
+  const submitEdit = useCallback(async (draft: QuestionEdit, action: 'edit' | 'resend' | 'branch') => {
+    const state = store.getState();
+    const index = state.messageOrder.indexOf(messageId);
+    if (!canEdit || pendingEdit.current || index < 0 || state.messageOperationLock ||
+        state.sessionId !== storeSessionId || state.sessionStatus !== 'idle' ||
+        state.getSendSignal?.().aborted || !state.canEdit(messageId)) return;
+    if (!draft.value.trim()) {
+      showGlobalNotification('error', t('messageItem.actions.emptyContent'));
       return;
     }
-    const blocks = getDisplayBlocks();
-    const contentBlock = blocks.find((b) => b.type === 'content');
-    const originalText = contentBlock?.content || '';
+    if (readQuestion() !== draft.original) {
+      showGlobalNotification('error', t('compaction.reason.staleLineage'));
+      return;
+    }
 
-    setEditConfirmIds(null);
-    setIsInlineEditing(false);
-    setIsSubmittingEdit(true);
+    // Only the exact ordered suffix shown in the prompt has been confirmed.
+    const following = state.messageOrder.slice(index + 1);
+    if (action !== 'branch' && (following.length || draft.confirmed) &&
+        !sameMessageIds(following, draft.confirmed)) {
+      setEdit({ ...draft, confirmed: following.length ? following : null });
+      return;
+    }
 
-    // 🔧 调试日志：开始提交编辑
-    logChatV2('message', 'ui', 'handleConfirmEdit_submitted', {
-      messageId,
-      newContentLength: editText.length,
-      originalContentLength: originalText.length,
-    }, 'info', { messageId });
-
+    pendingEdit.current = draft;
+    setEdit(null);
+    const restoreDraft = () => {
+      if (pendingEdit.current === draft && store.getState().messageMap.get(messageId) === message) {
+        setEdit({ ...draft, confirmed: null });
+      }
+    };
     try {
-      await store.getState().editAndResend(messageId, editText);
-      // 🔧 调试日志：editAndResend 调用返回（无异常）
-      logChatV2('message', 'ui', 'handleConfirmEdit_completed', {
-        messageId,
-      }, 'success', { messageId });
-    } catch (error: unknown) {
-      // 🔧 调试日志：editAndResend 抛出异常
-      logChatV2('message', 'ui', 'handleConfirmEdit_error', {
-        messageId,
-        error: getErrorMessage(error),
-      }, 'error', { messageId });
-      console.error('[MessageItem] Edit failed:', error);
-      showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.editFailed'));
-      // 🔧 修复：提交失败时恢复编辑态，避免用户已修改的内容丢失（editText 仍保留在 state 中）
-      setIsInlineEditing(true);
-    } finally {
-      setIsSubmittingEdit(false);
-    }
-  }, [getDisplayBlocks, editText, messageId, store, t, editConfirmIds, isLocked, isReadOnlySession]);
-
-  // 确认编辑并重发
-  const handleConfirmEdit = useCallback(async () => {
-    // 🔧 调试日志：记录 handleConfirmEdit 调用
-    logChatV2('message', 'ui', 'handleConfirmEdit_called', {
-      messageId,
-      editTextLength: editText.length,
-    }, 'info', { messageId });
-
-    if (!editText.trim()) {
-      // 🔧 调试日志：内容为空
-      logChatV2('message', 'ui', 'handleConfirmEdit_empty_content', {
-        messageId,
-      }, 'error', { messageId });
-      showGlobalNotification('error', t('messageItem.actions.emptyContent'), t('messageItem.actions.editFailed'));
-      return;
-    }
-
-    const currentOrder = store.getState().messageOrder;
-    const msgIndex = currentOrder.indexOf(messageId);
-    const subsequentCount = msgIndex >= 0 ? currentOrder.length - msgIndex - 1 : 0;
-    if (subsequentCount > 0) {
-      setEditConfirmIds(currentOrder.slice(msgIndex + 1));
-      return;
-    }
-
-    await performConfirmEdit();
-  }, [editText, messageId, performConfirmEdit, store, t]);
-
-  // Resending can remove an entire conversation suffix. Put the original
-  // question through the same inline confirmation and branch path as an edit.
-  const handleResend = useCallback(async () => {
-    if (!message || isLocked || isReadOnlySession) return;
-    const content = getDisplayBlocks().find((block) => block.type === 'content')?.content ?? '';
-    if (!content.trim()) {
-      showGlobalNotification('error', t('messageItem.actions.emptyContent'), t('messageItem.actions.resendFailed'));
-      return;
-    }
-    const { messageOrder, editAndResend } = store.getState();
-    const index = messageOrder.indexOf(messageId);
-    if (index < 0) return;
-    if (index < messageOrder.length - 1) {
-      setEditText(content);
-      setIsInlineEditing(true);
-      setEditConfirmIds(messageOrder.slice(index + 1));
-      return;
-    }
-    try {
-      await editAndResend(messageId, content);
+      if (action === 'branch') {
+        const branch = await branchSessionFromMessage(store, messageId);
+        setPendingBranchContinuation(branch.id, { type: 'resend_last_edited', content: draft.value });
+        showGlobalNotification('success', t('messageItem.actions.branchSuccess'));
+      } else {
+        const original = state.getMessageBlocks(messageId).find(block => block.type === 'content');
+        logChatV2('message', 'ui', 'handleConfirmEdit_submitted', {
+          messageId, newContentLength: draft.value.length, originalContentLength: draft.original.length,
+        }, 'info', { messageId });
+        await state.editAndResend(messageId, draft.value);
+        // Stop before admission restores the original block. A successful
+        // resend replaces it even if the submitted text is identical.
+        if (action === 'edit' && original && store.getState().blocks.get(original.id) === original) {
+          restoreDraft();
+        }
+      }
     } catch (error) {
-      showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.resendFailed'));
+      if (pendingEdit.current !== draft) return;
+      // The edit adapter reports admission failures, including automatic branch replays.
+      if (action === 'branch') {
+        showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.branchFailed'));
+      }
+      if (action !== 'resend') restoreDraft();
+    } finally {
+      if (pendingEdit.current === draft) pendingEdit.current = null;
     }
-  }, [message, messageId, isLocked, isReadOnlySession, getDisplayBlocks, store, t]);
+  }, [canEdit, message, messageId, readQuestion, store, storeSessionId, t]);
 
-  // 取消内联编辑
-  const handleCancelEdit = useCallback(() => {
-    setIsInlineEditing(false);
-    setEditConfirmIds(null);
-    setEditText('');
-  }, []);
+  const handleResend = useCallback(async () => {
+    const original = readQuestion();
+    await submitEdit({ original, value: original, confirmed: null }, 'resend');
+  }, [readQuestion, submitEdit]);
 
   // 删除消息
   const handleDelete = useCallback(async () => {
@@ -1047,7 +996,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   }, [canDelete, messageId, store, t]);
 
   // 🔧 P0 修复：继续执行——优先调用后端 continue_message（同消息内继续），失败时 fallback 到 sendMessage
-  const handleContinue = useCallback(async () => {
+  const handleContinue = useCallback(async (variantId?: string) => {
     if (isReadOnlySession || isLocked) {
       // 使用 getState() 获取实时状态用于日志，避免将 sessionStatus/hasActiveBlock 加入依赖数组
       const s = store.getState();
@@ -1059,10 +1008,12 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       return;
     }
     try {
-      await store.getState().continueMessage(messageId, activeVariant?.id);
+      await store.getState().continueMessage(messageId, variantId ?? activeVariant?.id);
     } catch (error: unknown) {
       console.error('[MessageItem] Continue failed:', error);
       showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.continueFailed'));
+      // A card's tool-limit button retires only after a successful continuation.
+      if (variantId) throw error;
     }
   }, [isReadOnlySession, isLocked, store, messageId, activeVariant?.id, t]);
 
@@ -1082,13 +1033,11 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       { buildPdfRefHref },
       { createCitationPattern, resolveCitationTypeAlias },
       { extractSourcesFromMessageBlocks, resolveCitationSource },
-      { stripLeadingDuplicateTitle },
     ] = await Promise.all([
       import('@/features/notes/noteOrigin'),
       import('@/components/crepe/plugins/pdfRef/protocol'),
       import('../utils/citationParser'),
       import('./panels/sourceAdapter'),
-      import('@/shared/notes/saveTextAsNote'),
     ]);
     const displayBlocks = getDisplayBlocks();
     const extractedBundle = extractSourcesFromMessageBlocks(displayBlocks);
@@ -1115,9 +1064,9 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       };
     };
     const title = extractNoteTitle(text);
-    const bodyWithoutDupHeading = stripLeadingDuplicateTitle(text, title);
+    // 保留原始小标题，确认新笔记标题后才能判断正文首行是否重复。
     const content = chatCitationsToNoteMarkdown(
-      bodyWithoutDupHeading,
+      text,
       (page) => t('messageItem.actions.notePageRef', { defaultValue: '第 {{page}} 页', page }),
       {
         buildPdfRefHref,
@@ -1140,6 +1089,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     startSaveAsNote({
       content: noteContent,
       title,
+      suggestedTitle: suggestChatNoteTitle(title, state.title),
       origin: { kind: 'chat', sessionId: state.sessionId, messageId, title: state.title || undefined },
     });
   }, [message, extractMessageContent, extractNoteTitle, getDisplayBlocks, inheritedSourceBundle, startSaveAsNote, t, store, messageId]);
@@ -1147,7 +1097,11 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   // 划词「保存为笔记」：走同一套目录选择 + 打开笔记
   const handleSelectionSaveAsNote = useCallback((text: string) => {
     const state = store.getState();
-    startSaveAsNote({ content: text, origin: { kind: 'chat', sessionId: state.sessionId, messageId, title: state.title || undefined } });
+    startSaveAsNote({
+      content: text,
+      suggestedTitle: suggestChatNoteTitle(deriveNoteTitle(text), state.title),
+      origin: { kind: 'chat', sessionId: state.sessionId, messageId, title: state.title || undefined },
+    });
   }, [startSaveAsNote, store, messageId]);
 
   // 🆕 整条 AI 回复快捷沉淀：存为闪卡（复用 selectionCardGeneration / CardForge 管线）
@@ -1239,16 +1193,21 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       showGlobalNotification('error', t('messageItem.actions.noContentToExport'));
       return;
     }
-    const title = extractNoteTitle(text);
-    const safeFileName = title.replace(/[<>:"/\\|?*]/g, '_').slice(0, 80);
+    const defaultFileName = markdownFileName(extractNoteTitle(text));
     try {
       const result = await fileManager.saveTextFile({
         content: text,
         title: t('messageItem.actions.exportMarkdown'),
-        defaultFileName: `${safeFileName}.md`,
+        defaultFileName,
         filters: [{ name: 'Markdown', extensions: ['md'] }],
       });
       if (result.canceled) return;
+      if (!result.path?.trim()) throw new Error(t('browser.exportNoPath'));
+      const shell = readShellPlatform();
+      if (isWebUiShell() || (shell?.kind === 'mobile' && shell.os !== 'android')) {
+        showGlobalNotification('info', t('browser.exportDownload', { path: result.path }));
+        return;
+      }
       showGlobalNotification('success', t('messageItem.actions.exportMarkdownSuccess'));
     } catch (error: unknown) {
       console.error('[MessageItem] Export markdown failed:', error);
@@ -1280,30 +1239,6 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     }
   }, [isReadOnlySession, isLocked, message, store, messageId, t]);
 
-  const performBranchEdit = useCallback(async () => {
-    if (isReadOnlySession || isLocked || !message || isBranchingRef.current) return;
-    const nextContent = editText;
-    isBranchingRef.current = true;
-    setEditConfirmIds(null);
-    setIsInlineEditing(false);
-    setIsSubmittingEdit(true);
-    try {
-      const branchedSession = await branchSessionFromMessage(store, messageId);
-      setPendingBranchContinuation(branchedSession.id, {
-        type: 'resend_last_edited',
-        content: nextContent,
-      });
-      showGlobalNotification('success', t('messageItem.actions.branchSuccess'));
-    } catch (error: unknown) {
-      console.error('[MessageItem] Branch edit failed:', error);
-      setIsInlineEditing(true);
-      showGlobalNotification('error', getErrorMessage(error), t('messageItem.actions.branchFailed'));
-    } finally {
-      isBranchingRef.current = false;
-      setIsSubmittingEdit(false);
-    }
-  }, [isReadOnlySession, isLocked, message, editText, store, messageId, t]);
-
   // 消息不存在
   if (!message) {
     return null;
@@ -1320,6 +1255,16 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       </div>
     );
   }
+
+  // 共享检索属于整条回答。移动端走独立布局，删至一版后仍需保留来源入口。
+  const sharedSources = !isUser && (hasSharedContextSources(message) || sharedBlockIds(message.sharedContext).length > 0) && (
+    <SourcePanelV2
+      store={store}
+      messageId={messageId}
+      sharedContext={message.sharedContext}
+      className="mt-3 text-left"
+    />
+  );
 
   return (
     <MessageSearchProvider query={searchHighlightVisible || isActiveSearchMatch ? searchQuery : ''}>
@@ -1361,16 +1306,18 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
             onRetryVariant={isReadOnlySession ? undefined : retryVariant}
             onDeleteVariant={isReadOnlySession ? undefined : deleteVariant}
             onRetryAllVariants={isReadOnlySession ? undefined : retryAllVariants}
-            onDeleteMessage={isReadOnlySession ? undefined : handleDelete}
-            onCopy={handleCopy}
+            onDeleteMessage={isReadOnlySession ? undefined : handleDeleteMultiMessage}
+            onCopy={canUseBody ? handleCopy : undefined}
             isLocked={isLocked}
+            onContinue={isReadOnlySession ? undefined : handleContinue}
             onBranchSession={isReadOnlySession ? undefined : handleBranch}
-            onSaveAsNote={handleSaveAsNote}
-            onExportMarkdown={handleExportMarkdown}
+            onSaveAsNote={canUseAnswer ? handleSaveAsNote : undefined}
+            onExportMarkdown={canUseAnswer ? handleExportMarkdown : undefined}
             messageTimestamp={message?.timestamp}
             aggregatedUsage={aggregatedUsage}
-            hideMessageLevelActions={!isSmallScreen}
+            hideMessageLevelActions={!showActions || !isSmallScreen}
           />
+          {sharedSources}
           </div>
         </ThreadContentShell>
       ) : (
@@ -1382,29 +1329,23 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
           {/* 消息内容（message-content: 接通 assistant 阅读排版选择器） */}
           <div className="min-w-0 message-content message-selectable-area" ref={messageContentRef}>
             {/* 内联编辑模式 */}
-            {isUser && isInlineEditing ? (
+            {isUser && edit ? (
               <MessageInlineEdit
-                value={editText}
-                onChange={handleEditTextChange}
-                onConfirm={handleConfirmEdit}
-                onCancel={handleCancelEdit}
-                isSubmitting={isSubmittingEdit}
-                confirmPrompt={
-                  editConfirmCount !== null
-                    ? {
-                        count: editConfirmCount,
-                        onConfirm: () => {
-                          void performConfirmEdit();
-                        },
-                        onBranchAndConfirm: store.getState().branchSession
-                          ? () => {
-                              void performBranchEdit();
-                            }
-                          : undefined,
-                        onCancel: () => setEditConfirmIds(null),
-                      }
-                    : null
-                }
+                value={edit.value}
+                onChange={value => setEdit({ ...edit, value, confirmed: null })}
+                onConfirm={() => void submitEdit(edit, 'edit')}
+                onCancel={() => {
+                  focusAfterCancel.current = true;
+                  setEdit(null);
+                }}
+                canSubmit={canEdit}
+                confirmPrompt={edit.confirmed ? {
+                  count: edit.confirmed.length,
+                  onConfirm: () => void submitEdit(edit, 'edit'),
+                  onBranchAndConfirm: store.getState().branchSession
+                    ? () => void submitEdit(edit, 'branch') : undefined,
+                  onCancel: () => setEdit({ ...edit, confirmed: null }),
+                } : null}
               />
             ) : (
               <>
@@ -1420,16 +1361,16 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                     onRetryVariant={isReadOnlySession ? undefined : retryVariant}
                     onDeleteVariant={isReadOnlySession ? undefined : deleteVariant}
                     onRetryAllVariants={isReadOnlySession ? undefined : retryAllVariants}
-                    onDeleteMessage={isReadOnlySession ? undefined : handleDelete}
-                    onCopy={handleCopy}
+                    onDeleteMessage={isReadOnlySession ? undefined : handleDeleteMultiMessage}
+                    onCopy={canUseBody ? handleCopy : undefined}
                     isLocked={isLocked}
                     onContinue={isReadOnlySession ? undefined : handleContinue}
                     onBranchSession={isReadOnlySession ? undefined : handleBranch}
-                    onSaveAsNote={handleSaveAsNote}
-                    onExportMarkdown={handleExportMarkdown}
+                    onSaveAsNote={canUseAnswer ? handleSaveAsNote : undefined}
+                    onExportMarkdown={canUseAnswer ? handleExportMarkdown : undefined}
                     messageTimestamp={message?.timestamp}
                     aggregatedUsage={aggregatedUsage}
-                    hideMessageLevelActions={!isSmallScreen}
+                    hideMessageLevelActions={!showActions || !isSmallScreen}
                   />
                 ) : (
                 /* 单变体：正常块列表渲染 */
@@ -1472,7 +1413,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                     const blocks = segmentMetas;
 
                     // 🆕 等待首次响应：displayBlockIds 为空且正在流式生成
-                    if (blocks.length === 0 && sessionStatus === 'streaming') {
+                    if (blocks.length === 0 && isStreamingThisMessage) {
                       // 🔧 重连中：显示重连文本（正文样式），而非"正在思考"
                       if (shouldShowReconnectInline && streamReconnectState) {
                         return (
@@ -1496,7 +1437,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                     // 中途停止生成且尚无内容块时，显示明确「已手动停止」提示，避免只剩空壳气泡
                     if (
                       blocks.length === 0 &&
-                      sessionStatus !== 'streaming' &&
+                      !isStreamingThisMessage &&
                       !hasActiveBlock &&
                       !hasZeroOutputFailure &&
                       isManuallyStoppedTurn
@@ -1653,17 +1594,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
               />
             </div>
           )}
-          {/* 多变体：使用 sharedContext 作为 sources（在卡片外部显示汇总） */}
-          {!isUser && isMultiVariant && hasSharedContextSources(message) && (
-            <div className="mt-3">
-              <SourcePanelV2
-                store={store}
-                messageId={messageId}
-                sharedContext={message.sharedContext}
-                className="text-left"
-              />
-            </div>
-          )}
+          {sharedSources}
 
           {/* ★ 统一上下文引用和附件显示（用户消息）
               原 ContextRefsDisplay + MessageAttachments 合并为一个组件
@@ -1819,7 +1750,8 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
 
           {/* Token 统计 + 操作按钮（等待状态时隐藏） */}
           {/* 🔧 统一：多变体也在底部显示汇总 Token 统计 */}
-          {showActions && !isInlineEditing && !isWaitingForContent && !hasZeroOutputFailure && !shouldHideLatestAssistantFooter && (
+          {/* Keep the version selector reachable even when the selected retry produced no text. */}
+          {showActions && !isInlineEditing && !isWaitingForContent && (!hasZeroOutputFailure || isVersioned) && !shouldHideLatestAssistantFooter && (
             <div className={cn(
               isUser ? 'mt-3' : assistantFooterClassName,
               isMultiVariant && 'max-w-thread mx-auto',
@@ -1864,7 +1796,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                 {/* 💻 桌面端左侧：首操作按钮 -ml-1.5 对齐正文左轴 + 模型名 + 合并归因胶囊 + 版本切换 + 时间（统一 28px 高与 >=12px 字号） */}
                 {!isSmallScreen && (
                   <div className="flex min-h-7 flex-wrap items-center gap-x-1 gap-y-1 min-w-0">
-                    {!isMultiVariant && (
+                    {!isMultiVariant && !hasZeroOutputFailure && (
                       <MessageActions
                         className={!isUser ? '-ml-1.5' : undefined}
                         messageId={messageId}
@@ -1876,33 +1808,27 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                         canDelete={canDelete}
                         alwaysExpanded={showAssistantFooterAlways}
                         anchorCopyToEnd={isUser}
-                        onCopy={handleCopy}
+                        onCopy={canUseBody ? handleCopy : undefined}
                         onRetry={!isUser && !isMultiVariant && !isReadOnlySession ? handleRetry : undefined}
-                        onResend={isUser && !isReadOnlySession ? handleResend : undefined}
-                        onEdit={isUser && !isReadOnlySession ? handleEdit : undefined}
+                        onResend={hasEditableText && hasBody && !editLocked ? handleResend : undefined}
+                        onEdit={hasEditableText ? handleEdit : undefined}
                         onDelete={handleDelete}
-                        onSaveAsNote={!isUser ? handleSaveAsNote : undefined}
-                        onMakeCards={!isUser ? handleMakeCards : undefined}
-                        onCreateTodo={!isUser ? handleCreateTodo : undefined}
-                        onExportMarkdown={!isUser ? handleExportMarkdown : undefined}
-                        onToggleReading={hasReadableContent ? toggleReading : undefined}
+                        onSaveAsNote={canUseAnswer ? handleSaveAsNote : undefined}
+                        onMakeCards={canUseAnswer ? handleMakeCards : undefined}
+                        onCreateTodo={canUseAnswer ? handleCreateTodo : undefined}
+                        onExportMarkdown={canUseAnswer ? handleExportMarkdown : undefined}
+                        onToggleReading={canUseAnswer ? toggleReading : undefined}
                         reading={reading}
                         onBranchSession={isReadOnlySession ? undefined : handleBranch}
                       />
                     )}
                     {!isUser && isMultiVariant && (
                       <div className="-ml-1.5 flex h-7 items-center gap-0.5">
-                        <DsButton
-                          variant="ghost"
-                          size="icon"
-                          iconOnly
+                        <MessageCopyButton
                           className="h-7 w-7"
-                          onClick={handleMultiVariantCopy}
-                          aria-label={t('messageItem.actions.copy')}
-                          title={t('messageItem.actions.copy')}
-                        >
-                          {multiCopied ? <Check className="w-4 h-4 text-success" /> : <Copy className="w-4 h-4" />}
-                        </DsButton>
+                          onCopy={canUseBody ? handleCopy : undefined}
+                          source={activeVariant && { store, variant: activeVariant }}
+                        />
                         <DsButton
                           variant="ghost"
                           size="icon"
@@ -1921,29 +1847,21 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                           iconOnly
                           className="h-7 w-7"
                           onClick={handleRetryAllVariantsInline}
-                          disabled={isReadOnlySession || isLocked || isRetryingAllVariants}
+                          disabled={isReadOnlySession || isLocked || hasUnfinishedVariant || isRetryingAllVariants}
                           aria-label={t('variant.retryAll')}
                           title={t('variant.retryAll')}
                         >
                           <ArrowCounterClockwise className={cn('w-4 h-4', isRetryingAllVariants && 'animate-spin motion-reduce:animate-none')} />
                         </DsButton>
-                        <DsButton
-                          variant="ghost"
-                          size="icon"
-                          iconOnly
-                          onClick={handleDeleteMultiMessageInline}
-                          disabled={!canDelete || isDeletingMultiMessage}
-                          className={cn('h-7 w-7', !canDelete || isDeletingMultiMessage ? undefined : 'hover:text-destructive')}
-                          aria-label={t('messageItem.actions.delete')}
-                          title={t('messageItem.actions.delete')}
-                        >
-                          {isDeletingMultiMessage
-                            ? <CircleNotch className="w-4 h-4 animate-spin motion-reduce:animate-none" />
-                            : <Trash className="w-4 h-4" />}
-                        </DsButton>
+                        <ParallelMessageDeleteButton
+                          className="h-7 w-7"
+                          onDelete={handleDeleteMultiMessage}
+                          disabled={!canDelete}
+                          pending={isDeletingMultiMessage}
+                        />
                       </div>
                     )}
-                    {!isUser && !isMultiVariant && singleVariantModelId && (() => {
+                    {!isUser && !isMultiVariant && !hasZeroOutputFailure && singleVariantModelId && (() => {
                       const cachedModels = getCachedModels();
                       const execConfigId = (activeVariant?.meta?.executionSnapshot as { configId?: string } | undefined)?.configId;
                       const matchedModel =
@@ -2082,7 +2000,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                         </DsButton>
                       </div>
                     )}
-                    {!isMultiVariant && (
+                    {!isMultiVariant && !hasZeroOutputFailure && (
                       <MessageActions
                         messageId={messageId}
                         sessionId={storeSessionId}
@@ -2092,16 +2010,16 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
                         canEdit={canEdit}
                         canDelete={canDelete}
                         alwaysExpanded={showAssistantFooterAlways}
-                        onCopy={handleCopy}
+                        onCopy={canUseBody ? handleCopy : undefined}
                         onRetry={!isUser && !isMultiVariant && !isReadOnlySession ? handleRetry : undefined}
-                        onResend={isUser && !isReadOnlySession ? handleResend : undefined}
-                        onEdit={isUser && !isReadOnlySession ? handleEdit : undefined}
+                        onResend={hasEditableText && hasBody && !editLocked ? handleResend : undefined}
+                        onEdit={hasEditableText ? handleEdit : undefined}
                         onDelete={handleDelete}
-                        onSaveAsNote={!isUser ? handleSaveAsNote : undefined}
-                        onMakeCards={!isUser ? handleMakeCards : undefined}
-                        onCreateTodo={!isUser ? handleCreateTodo : undefined}
-                        onExportMarkdown={!isUser ? handleExportMarkdown : undefined}
-                        onToggleReading={hasReadableContent ? toggleReading : undefined}
+                        onSaveAsNote={canUseAnswer ? handleSaveAsNote : undefined}
+                        onMakeCards={canUseAnswer ? handleMakeCards : undefined}
+                        onCreateTodo={canUseAnswer ? handleCreateTodo : undefined}
+                        onExportMarkdown={canUseAnswer ? handleExportMarkdown : undefined}
+                        onToggleReading={canUseAnswer ? toggleReading : undefined}
                         reading={reading}
                         onBranchSession={isReadOnlySession ? undefined : handleBranch}
                         compactMobile
@@ -2189,10 +2107,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
               isLocked={isLocked}
               canEdit={canEdit}
               canDelete={canDelete}
-              onCopy={handleCopy}
-              onEdit={isUser && !isReadOnlySession ? handleEdit : undefined}
+              onCopy={canUseBody ? handleCopy : undefined}
+              onEdit={hasEditableText ? handleEdit : undefined}
               onRetry={!isUser && !isReadOnlySession ? handleRetry : undefined}
-              onSaveAsNote={!isUser ? handleSaveAsNote : undefined}
+              onSaveAsNote={canUseAnswer ? handleSaveAsNote : undefined}
               onDelete={handleDelete}
               onClose={closeTouchBar}
             />
@@ -2235,13 +2153,13 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
             contextBefore={translationPopoverState.contextBefore}
             contextAfter={translationPopoverState.contextAfter}
             onClose={handleTranslationPopoverClose}
-            onAddToInput={handleSelectionAddToChat}
+            onAddToInput={isReadOnlySession ? undefined : handleSelectionAddToChat}
           />
           <ExplainPopover
             sourceText={explainPopoverState.sourceText}
             isVisible={explainPopoverState.isVisible}
             onClose={handleExplainPopoverClose}
-            onAddToInput={handleSelectionAddToChat}
+            onAddToInput={isReadOnlySession ? undefined : handleSelectionAddToChat}
           />
         </ThreadContentShell>
       )}

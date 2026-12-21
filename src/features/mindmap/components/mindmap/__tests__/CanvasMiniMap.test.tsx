@@ -1,7 +1,7 @@
 import React, { useSyncExternalStore } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Node, ReactFlowState } from '@xyflow/react';
+import type { Node, ViewportStore } from '@xyflow/react';
 
 // Ensure JSDOM preserves clientX/clientY/pointerId on PointerEvent dispatches
 if (typeof window !== 'undefined' && typeof window.PointerEvent === 'undefined') {
@@ -60,34 +60,15 @@ const rfMockController = vi.hoisted(() => {
   };
 });
 
-vi.mock('@xyflow/react', () => ({
+vi.mock('@xyflow/react', async (importActual) => ({
+  ...await importActual<typeof import('@xyflow/react')>(),
   useReactFlow: () => ({
     setCenter: rfMockController.setCenterMock,
     getZoom: rfMockController.getZoomMock,
   }),
-  useStore: <Slice,>(
-    selector: (s: ReactFlowState) => Slice,
-    equalityFn?: (a: Slice, b: Slice) => boolean,
-  ): Slice => {
-    const lastSliceRef = React.useRef<{ hasValue: boolean; value: Slice }>({
-      hasValue: false,
-      value: undefined as unknown as Slice,
-    });
-
-    const getSnapshot = () => {
-      const next = selector(rfMockController.getState() as unknown as ReactFlowState);
-      if (
-        lastSliceRef.current.hasValue &&
-        equalityFn &&
-        equalityFn(lastSliceRef.current.value, next)
-      ) {
-        return lastSliceRef.current.value;
-      }
-      lastSliceRef.current = { hasValue: true, value: next };
-      return next;
-    };
-
-    return useSyncExternalStore(rfMockController.subscribe, getSnapshot, getSnapshot);
+  useViewportStore: <Slice,>(selector: (s: ViewportStore) => Slice) => {
+    const snapshot = () => selector({ ...rfMockController.getState(), paneDragging: false });
+    return useSyncExternalStore(rfMockController.subscribe, snapshot, snapshot);
   },
 }));
 

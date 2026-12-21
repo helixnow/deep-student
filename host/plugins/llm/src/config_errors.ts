@@ -1,6 +1,6 @@
 export class ConfigError extends Error {
-  readonly kind: 'database' | 'configuration' | 'validation';
-  constructor(kind: 'database' | 'configuration' | 'validation', message: string) {
+  readonly kind: 'database' | 'configuration' | 'validation' | 'conflict';
+  constructor(kind: 'database' | 'configuration' | 'validation' | 'conflict', message: string) {
     super(message); this.name = 'ConfigError'; this.kind = kind;
   }
 }

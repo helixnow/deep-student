@@ -42,7 +42,8 @@ export interface VariantExecution {
   startStreaming(): void; complete(): void; fail(error: string): void; cancel(): void; toVariant(): Variant;
 }
 export interface VariantExecutionManager {
-  createVariant(id: string, model: string, message: string, shared: SharedContext, emitter: ChatV2Emitter): VariantExecution;
+  createVariant(id: string, model: string, message: string, shared: SharedContext, emitter: ChatV2Emitter,
+    recordEnd?: ChatV2Emitter['emitVariantEnd']): VariantExecution;
   getFirstSuccess(): string | null; successCount(): number; errorCount(): number;
 }
 export const VARIANT_OWNER_METHODS = ['createParallelExecutionManager'] as const;

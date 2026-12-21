@@ -169,11 +169,13 @@ function ensureStyles(): void {
       border-radius: 14px;
       padding: 12px;
     }
-    .ds-webui-transfer ul { margin: 0; padding: 0; max-height: 33dvh; overflow-y: auto; }
+    .ds-webui-transfer ul { margin: 0; padding: 0; max-height: 33dvh; overflow-y: auto; overscroll-behavior: contain; }
+    .ds-webui-transfer strong { overflow-wrap: anywhere; }
+    .ds-webui-transfer ul:focus-visible { outline: 2px solid hsl(var(--ring, 214 62% 50%)); }
     .ds-webui-transfer li, .ds-webui-transfer footer {
       display: flex; gap: 8px; justify-content: space-between; padding-block: 3px;
     }
-    .ds-webui-transfer footer { justify-content: flex-end; }
+    .ds-webui-transfer footer { justify-content: flex-end; flex-wrap: wrap; }
     .ds-webui-transfer footer[hidden] { display: none; }
     .ds-webui-transfer li span:first-child { overflow-wrap: anywhere; min-width: 0; }
     .ds-webui-transfer li span:last-child { flex-shrink: 0; }
@@ -609,20 +611,29 @@ function dropPill(pill: HTMLElement | null): void {
   }
 }
 
-export type TransferState = 'pending' | 'ready' | 'failed' | 'sent' | 'expired';
+export type TransferState = 'queued' | 'pending' | 'ready' | 'failed' | 'sent' | 'expired' | 'cancelled' | 'tooLarge' | 'folder';
 
 /** Keep actionable failures on screen. Acknowledgement is limited to handoff, not downstream import. */
-export function showFileTransfer(names: string[], retry: () => void) {
+export function showFileTransfer(names: string[], retry: () => void, cancel: () => void) {
   ensureStyles();
   const en = english();
   const labels = en
-    ? { pending: 'Uploading', ready: 'Waiting', failed: 'Failed', sent: 'Sent', expired: 'Not sent' }
-    : { pending: '正在上传', ready: '等待交接', failed: '上传失败', sent: '已交接', expired: '未交接' };
+    ? {
+        queued: 'Queued', pending: 'Uploading', ready: 'Waiting', failed: 'Failed', sent: 'Sent',
+        expired: 'Not sent', cancelled: 'Cancelled', tooLarge: 'Too large', folder: 'Folder skipped',
+      }
+    : {
+        queued: '排队中', pending: '正在上传', ready: '等待交接', failed: '上传失败', sent: '已交接',
+        expired: '未交接', cancelled: '已取消', tooLarge: '文件过大', folder: '已跳过目录',
+      };
   const card = document.createElement('section');
   card.className = 'ds-webui-pill ds-webui-transfer';
   const status = document.createElement('strong');
   status.setAttribute('role', 'status');
+  status.setAttribute('aria-atomic', 'true');
   const list = document.createElement('ul');
+  list.tabIndex = 0;
+  list.setAttribute('aria-label', en ? 'File transfers' : '文件传输');
   const rows = names.map((name, index) => {
     const item = document.createElement('li');
     const file = document.createElement('span');
@@ -633,7 +644,14 @@ export function showFileTransfer(names: string[], retry: () => void) {
     return state;
   });
   const actions = document.createElement('footer');
-  const close = createAction(en ? 'Dismiss' : '关闭', () => dropPill(card));
+  const returnFocus = document.activeElement;
+  function dismiss() {
+    const restore = card.contains(document.activeElement);
+    dropPill(card);
+    if (restore && returnFocus instanceof HTMLElement && returnFocus.isConnected) returnFocus.focus({ preventScroll: true });
+  }
+  let busy = false;
+  const close = createAction('', () => busy ? cancel() : dismiss());
   const retryButton = createAction(en ? 'Retry failed' : '重试失败项', retry);
   actions.append(close, retryButton);
   card.append(status, list, actions);
@@ -641,26 +659,61 @@ export function showFileTransfer(names: string[], retry: () => void) {
   function updateRow(index: number, state: TransferState): void {
     const row = rows[index]!;
     if (row.textContent !== labels[state]) row.textContent = labels[state];
-    row.toggleAttribute('data-failed', state === 'failed');
+    row.toggleAttribute('data-failed', state === 'failed' || state === 'tooLarge');
+  }
+
+  function updateProgress(done: number, count: number) {
+    status.textContent = en ? `Preparing files · ${done} of ${count}` : `正在准备文件 · ${done} / ${count}`;
   }
 
   function updateBatch(states: TransferState[]): void {
     states.forEach((state, index) => updateRow(index, state));
     const sent = states.filter((state) => state === 'sent').length;
-    const busy = states.includes('pending') || states.includes('ready');
+    const count = states.filter(state => state !== 'folder').length;
+    const pending = states.filter(state => state === 'queued' || state === 'pending' || state === 'ready').length;
+    busy = pending > 0;
+    list.setAttribute('aria-busy', String(busy));
     const expired = states.includes('expired');
-    const failed = states.includes('failed');
-    const title = expired
-      ? (en ? 'Destination unavailable. Drop unsent files again.' : '原接收位置已不可用，请重新拖入未交接的文件')
-      : (en ? `Sent ${sent} of ${states.length}` : `已交接 ${sent} / ${states.length} 份文件`);
-    if (status.textContent !== title) status.textContent = title;
-    close.hidden = busy || sent === states.length;
+    const failed = states.filter(state => state === 'failed').length;
+    if (busy) {
+      updateProgress(0, pending);
+    } else if (expired) {
+      status.textContent = en ? 'Destination unavailable. Drop unsent files again.' : '原接收位置已不可用，请重新拖入未交接的文件';
+    } else {
+      const summary = en ? `Sent ${sent} of ${count}` : `已交接 ${sent} / ${count} 份文件`;
+      const title = count ? [summary] : [];
+      if (states.includes('cancelled')) title.push(en ? 'Transfer cancelled' : '传输已取消');
+      if (failed) title.push(en ? `${failed} failed` : `${failed} 份上传失败`);
+      if (states.includes('tooLarge')) title.push(en ? 'Choose a smaller file.' : '请选择更小的文件');
+      if (states.includes('folder')) title.push(en ? 'Drop folders in the library or a chat.' : '请将目录拖入资料库或对话');
+      status.textContent = title.join(' · ');
+    }
+    const focused = document.activeElement;
+    close.textContent = busy ? (en ? 'Cancel' : '取消') : (en ? 'Dismiss' : '关闭');
+    close.hidden = sent === states.length;
     retryButton.hidden = !failed || expired;
     retryButton.disabled = busy;
     actions.hidden = close.hidden && retryButton.hidden;
-    if (sent === states.length) window.setTimeout(() => dropPill(card), 3000);
+    if (focused === retryButton && retryButton.hidden && !close.hidden) close.focus({ preventScroll: true });
+    if (sent === states.length) {
+      if (focused === close || focused === retryButton) list.focus({ preventScroll: true });
+      window.setTimeout(dismiss, 3000);
+    }
   }
-  return { updateRow, updateBatch };
+
+  // A panel shown after the drop can cover the original elementFromPoint.
+  // Exclude our own notices only for the synchronous destination check.
+  function withoutOverlay<T>(fn: () => T): T {
+    const stack = pillStack;
+    if (!stack || stack.hidden) return fn();
+    stack.hidden = true;
+    try { return fn(); } finally { stack.hidden = false; }
+  }
+  function waitForImport() {
+    status.textContent = en ? 'An import is running. Retry when it finishes.' : '正在导入文件，请在导入完成后重试';
+  }
+
+  return { updateRow, updateBatch, updateProgress, withoutOverlay, waitForImport };
 }
 
 function isSwUpdateDismissed(): boolean {

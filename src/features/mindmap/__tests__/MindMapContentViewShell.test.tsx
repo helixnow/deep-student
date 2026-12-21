@@ -246,7 +246,9 @@ import {
   requestFlashcardsDueRefresh,
 } from '@/events/flashcards';
 import { DS_MINDMAP_FLASHCARD_PROJECTED_EVENT } from '../interop/mindmapCardProjection';
+import { getMindMapContent } from '../api/mindmapApi';
 import { createMindMapStore, getMindMapStoreForResource, MindMapStoreContext } from '../store';
+import { publishMindmapNodeTarget } from '../nodeTargetBridge';
 import { MindMapContentView, type MindMapContentViewHandle } from '../MindMapContentView';
 import { MindMapToolbar } from '../components/shell/MindMapToolbar';
 import {
@@ -312,6 +314,13 @@ const mockT = ((key: string, opts?: Record<string, unknown>) => {
   }
   return text;
 }) as unknown as TFunction;
+
+async function hoverMoreSubmenu(name: 'display' | 'prefs' | 'io') {
+  const trigger = screen.getByTestId('mm-more-sub-' + name);
+  fireEvent.mouseEnter(trigger);
+  // AppMenu waits for a deliberate hover before switching sibling panels.
+  await waitFor(() => expect(trigger).toHaveAttribute('aria-expanded', 'true'));
+}
 
 describe('MindMapContentView shell modules', () => {
   beforeEach(() => {
@@ -467,7 +476,7 @@ describe('MindMapContentView shell modules', () => {
   });
 
   describe('MindMapToolbar', () => {
-    it('keeps low-frequency switches in the 2-level More menu while exposing high-frequency toolbar controls', () => {
+    it('keeps low-frequency switches in the 2-level More menu while exposing high-frequency toolbar controls', async () => {
       const store = createMindMapStore();
       store.setState({ document: createSampleDocument() });
 
@@ -524,7 +533,7 @@ describe('MindMapContentView shell modules', () => {
       expect(screen.getByTestId('mm-more-sub-io')).toBeInTheDocument();
       expect(screen.getByTestId('mm-more-sub-prefs')).toBeInTheDocument();
 
-      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-display'));
+      await hoverMoreSubmenu('display');
       const masteryItem = screen.getByTestId('mm-mastery-toggle');
       expect(masteryItem).toHaveAttribute('aria-checked', 'false');
       fireEvent.click(masteryItem);
@@ -539,11 +548,11 @@ describe('MindMapContentView shell modules', () => {
           <MindMapToolbar {...baseProps} activePanel="more" showMasteryOverlay />
         </MindMapStoreContext.Provider>,
       );
-      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-display'));
+      await hoverMoreSubmenu('display');
       expect(screen.getByTestId('mm-mastery-toggle')).toHaveAttribute('aria-checked', 'true');
     });
 
-    it('invokes onImport from the Import & export submenu when open', () => {
+    it('invokes onImport from the Import & export submenu when open', async () => {
       const store = createMindMapStore();
       store.setState({ document: createSampleDocument() });
       const onImport = vi.fn();
@@ -570,12 +579,12 @@ describe('MindMapContentView shell modules', () => {
         </MindMapStoreContext.Provider>,
       );
 
-      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-io'));
+      await hoverMoreSubmenu('io');
       fireEvent.click(screen.getByTestId('mm-import-toggle'));
       expect(onImport).toHaveBeenCalledTimes(1);
     });
 
-    it('hides canvas-only controls in outline mode and scopes view-specific preferences', () => {
+    it('hides canvas-only controls in outline mode and scopes view-specific preferences', async () => {
       const store = createMindMapStore();
       store.setState({ document: createSampleDocument() });
 
@@ -612,12 +621,12 @@ describe('MindMapContentView shell modules', () => {
       expect(screen.getByTestId('mm-staging-tray-toggle')).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'mindmap:toolbar.search' })).toBeInTheDocument();
 
-      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-display'));
+      await hoverMoreSubmenu('display');
       expect(screen.queryByTestId('mm-mastery-toggle')).toBeNull();
       expect(screen.getByTestId('mm-auto-excerpt-toggle')).toBeInTheDocument();
       expect(screen.getByTestId('mm-hide-completed-toggle')).toBeInTheDocument();
 
-      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-prefs'));
+      await hoverMoreSubmenu('prefs');
       expect(screen.queryByText('mindmap:preferences.spatialNavigation')).toBeNull();
       expect(screen.getByText('mindmap:preferences.descriptionFirstLine')).toBeInTheDocument();
 
@@ -633,10 +642,10 @@ describe('MindMapContentView shell modules', () => {
       expect(screen.getByTestId('mm-presentation-toggle')).toBeInTheDocument();
       expect(screen.getByText('mindmap:association.add')).toBeInTheDocument();
 
-      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-display'));
+      await hoverMoreSubmenu('display');
       expect(screen.getByTestId('mm-mastery-toggle')).toBeInTheDocument();
 
-      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-prefs'));
+      await hoverMoreSubmenu('prefs');
       expect(screen.getByText('mindmap:preferences.spatialNavigation')).toBeInTheDocument();
       expect(screen.queryByText('mindmap:preferences.descriptionFirstLine')).toBeNull();
 
@@ -833,14 +842,43 @@ describe('MindMapContentView shell modules', () => {
   });
 
   describe('MindMapContentView shell integration', () => {
+    it('waits for the actual resource before the first canvas render, including StrictMode', async () => {
+      const onReady = vi.fn();
+      render(
+        <React.StrictMode>
+          <MindMapContentView resourceId="mm-initial" isActive onReady={onReady} />
+        </React.StrictMode>,
+      );
+      // 查渲染记录而非当前 DOM，捕获首帧挂载后又被加载占位替换的情况。
+      expect(lastMindMapViewProps.current).toBeNull();
+      expect(screen.getByText('mindmap:loading')).toBeInTheDocument();
+      await screen.findByTestId('mock-mindmap-view');
+      expect(onReady).toHaveBeenCalledTimes(1);
+      expect(getMindMapStoreForResource('mm-initial')?.getState().document.root.text).toBe('数据结构总览');
+    });
+
+    it('keeps the canvas unmounted on a load error and opens it after retry', async () => {
+      vi.mocked(getMindMapContent).mockRejectedValueOnce(new Error('读取失败'));
+      const onLoadError = vi.fn();
+      const onReady = vi.fn();
+      render(<MindMapContentView resourceId="mm-retry" isActive onLoadError={onLoadError} onReady={onReady} />);
+      expect(await screen.findByRole('alert')).toHaveTextContent('读取失败');
+      expect(onLoadError).toHaveBeenCalledWith('读取失败');
+      expect(onReady).not.toHaveBeenCalled();
+      expect(lastMindMapViewProps.current).toBeNull();
+      fireEvent.click(screen.getByText('mindmap:retryLoad'));
+      await screen.findByTestId('mock-mindmap-view');
+      expect(onReady).toHaveBeenCalledTimes(1);
+    });
+
     const enterPresentationViaMoreMenu = () => {
       fireEvent.click(screen.getByTestId('mm-more-menu-trigger'));
       fireEvent.click(screen.getByTestId('mm-presentation-toggle'));
     };
 
-    const toggleMasteryViaMoreMenu = () => {
+    const toggleMasteryViaMoreMenu = async () => {
       fireEvent.click(screen.getByTestId('mm-more-menu-trigger'));
-      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-display'));
+      await hoverMoreSubmenu('display');
       fireEvent.click(screen.getByTestId('mm-mastery-toggle'));
     };
 
@@ -1000,7 +1038,7 @@ describe('MindMapContentView shell modules', () => {
       });
       expect(loadMasteryMock).not.toHaveBeenCalled();
 
-      toggleMasteryViaMoreMenu();
+      await toggleMasteryViaMoreMenu();
       await waitFor(() => {
         expect(loadMasteryMock).toHaveBeenCalledWith('mm-mastery-1');
         expect(lastMindMapViewProps.current?.showMasteryOverlay).toBe(true);
@@ -1118,7 +1156,7 @@ describe('MindMapContentView shell modules', () => {
         expect(onReady).toHaveBeenCalledTimes(1);
       });
 
-      toggleMasteryViaMoreMenu();
+      await toggleMasteryViaMoreMenu();
       await waitFor(() => {
         expect(loadMasteryMock).toHaveBeenCalledTimes(1);
       });
@@ -1172,7 +1210,7 @@ describe('MindMapContentView shell modules', () => {
       render(<MindMapContentView resourceId="mm-target" isActive onReady={onReady} />);
       await waitFor(() => expect(onReady).toHaveBeenCalled());
       fireEvent.click(screen.getByTestId('mm-more-menu-trigger'));
-      fireEvent.mouseEnter(screen.getByTestId('mm-more-sub-io'));
+      await hoverMoreSubmenu('io');
       fireEvent.click(screen.getByTestId('mm-import-toggle'));
       const input = screen.getByTestId('mm-webui-import-input') as HTMLInputElement;
       const pick = vi.spyOn(input, 'click');
@@ -1261,6 +1299,22 @@ describe('MindMapContentView shell modules', () => {
       expect(screen.getByTestId('mock-mindmap-view')).toBeInTheDocument();
       expect(screen.getByTestId('mock-format-bar')).toBeInTheDocument();
       expect(screen.getByTestId('mock-style-settings')).toHaveAttribute('data-open', 'false');
+    });
+
+    it('keeps a citation target after the outline resume frame even when no expansion was needed', async () => {
+      const id = 'mm_citation';
+      const storeInstanceId = `chat-mindmap:${id}`;
+      render(<MindMapContentView resourceId={id} storeInstanceId={storeInstanceId} isActive />);
+      await screen.findByTestId('mock-mindmap-view');
+      const store = getMindMapStoreForResource(id)!;
+      act(() => { store.getState().setFocusedNodeId('b1'); });
+      await act(async () => {
+        publishMindmapNodeTarget({ mindmapId: id, storeInstanceId, view: 'outline', nodeId: 'b2' });
+        await vi.dynamicImportSettled();
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      });
+      expect(screen.getByTestId('mock-outline-view')).toBeInTheDocument();
+      expect(store.getState().focusedNodeId).toBe('b2');
     });
 
     it.each([true, false])('preserves the camera on plain switches and refits edited touch outlines (touch %s)', async (touch) => {

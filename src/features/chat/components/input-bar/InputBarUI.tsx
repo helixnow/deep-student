@@ -18,6 +18,8 @@ import { DsButton } from '@/components/ui/DsButton';
 import { supportsDesktopControl } from '@/utils/platform';
 import { DesktopPanel } from './DesktopPanel';
 import type { InputBarUIProps } from './types';
+import { buildAnswerFirstQuizDraft } from '../../commands/slashCommandProtocol';
+import { confirmChatPrefillRender, isAwaitingChatPrefill } from '../../navigation/pendingChatNavigation';
 import { useChatInputInbox } from '../../context/chatInputInbox';
 import { sessionManager } from '../../core/session/sessionManager';
 import { COMPOSER_PANEL_KEYS, type PanelStates } from '../../core/types/common';
@@ -314,6 +316,23 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   const { processFilesToAttachments } = attPipeline;
   useChatInputInbox(sessionId, isReady, processFilesToAttachments);
 
+  useEffect(() => {
+    if (!sessionId || !isAwaitingChatPrefill(sessionId, inputValue)) return;
+    const field = textareaRef.current;
+    if (!field) return;
+    const confirm = () => {
+      if (!field.isConnected || field.value !== inputValue
+        || sessionManager.getCurrentSessionId() !== sessionId
+        || field.checkVisibility?.({ visibilityProperty: true }) === false) return;
+      confirmChatPrefillRender(sessionId, inputValue);
+    };
+    confirm();
+    if (!isAwaitingChatPrefill(sessionId, inputValue) || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(confirm);
+    observer.observe(field);
+    return () => observer.disconnect();
+  }, [sessionId, inputValue]);
+
   const canCapturePhoto = useMemo(() => detectCanCapturePhoto(), []);
   const handleCameraClick = useCallback(() => {
     if (cameraInputRef.current) {
@@ -459,6 +478,15 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     setIsAttachmentMenuOpen(false);
     handleCameraClick();
   }, [handleCameraClick]);
+
+  const handleDraftAnswerFirstQuiz = useCallback(() => {
+    setIsAttachmentMenuOpen(false);
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    const draft = buildAnswerFirstQuizDraft(textarea.value);
+    onInputChange(draft);
+    setComposerCaretPos(draft.length);
+  }, [onInputChange]);
 
   const handleOpenSkillPanelAction = useCallback(() => {
     togglePanel('skill');
@@ -850,7 +878,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
     : isMobile
       ? `calc(max(${safeAreaExpr}, 8px) + ${effectiveBottomGapPx}px + ${mobileDockClearanceExpr})`
       : `calc(${safeAreaExpr} + ${effectiveBottomGapPx}px)`;
-  const measuredInputHeight = inputContainerHeight || 96;
+  const measuredInputHeight = inputContainerHeight || INITIAL_PLACEHOLDER_HEIGHT;
   const dockedHeightWithGap = Math.max(
     0,
     Math.round(measuredInputHeight + effectiveBottomGapPx + keyboardInsetPx + effectiveMobileDockClearancePx),
@@ -1382,6 +1410,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           </div>
 
           <ComposerTextarea
+            sessionId={sessionId}
             textareaRef={textareaRef}
             ghostRef={ghostRef}
             viewportRef={textareaScrollViewportRef}
@@ -1430,6 +1459,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
           onAddAttachment={handleAddAttachmentAction}
           onOpenResourceLibrary={handleOpenResourceLibrary}
           onOpenCamera={handleOpenCameraAction}
+          onDraftAnswerFirstQuiz={onExecuteBuiltinSlashCommand ? handleDraftAnswerFirstQuiz : undefined}
           onOpenSkillPanel={renderSkillPanel ? handleOpenSkillPanelAction : undefined}
           onCompactContext={onCompactContext}
           isCompactingContext={isCompactingContext}

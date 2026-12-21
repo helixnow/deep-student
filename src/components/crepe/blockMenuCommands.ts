@@ -1,6 +1,7 @@
 import type { EditorView } from '@milkdown/prose/view';
 import { Fragment, Slice, type Node as ProseNode, type Schema } from '@milkdown/prose/model';
 import { Selection, TextSelection, type Transaction } from '@milkdown/prose/state';
+import { CREPE_BLOCK_GESTURE } from './plugins/blockSelection/events';
 import { closeHistory } from '@milkdown/prose/history';
 import { copyBlockWithFreshIdentity } from './plugins/blockIdentity';
 import { createToggleNode, unwrapToggle } from './plugins/toggle';
@@ -265,22 +266,24 @@ export function prepareCrepeBlockMove(view: EditorView, target: BlockTarget, ins
       if (!validContainers(tr.doc)) return null;
       return tr.setSelection(Selection.near(tr.doc.resolve(destination + 1)));
     }
-    const parent = $from.parent;
-    const siblings = Array.from({ length: parent.childCount }, (_, i) => parent.child(i));
-    siblings.splice(target.fromIndex, target.nodes.length);
-    const index = $insert.index() - (insertPos > target.to ? target.nodes.length : 0);
-    siblings.splice(index, 0, ...target.nodes);
-    const content = Fragment.fromArray(siblings);
-    if (!parent.type.validContent(content)) return null;
-    return replace(view, $from.start(), $from.end(), content,
-      insertPos > target.to ? insertPos - (target.to - target.pos) + 1 : insertPos + 1);
+    // Move only the requested slice. Leave both the rest of the parent and
+    // the crossed siblings intact so bookmarks/agent marks map through it.
+    const slice = new Slice(Fragment.fromArray([...target.nodes]), 0, 0);
+    const tr = view.state.tr.delete(target.pos, target.to);
+    const destination = tr.mapping.map(insertPos);
+    tr.replace(destination, destination, slice);
+    const parent = tr.doc.resolve(destination).parent;
+    if (!parent.type.validContent(parent.content)) return null;
+    return tr.setSelection(Selection.near(tr.doc.resolve(destination + 1)));
   } catch { return null; }
 }
 
 /** Exact sibling/cross-container move. Destination is never widened to the root. */
 export function moveCrepeBlocks(view: EditorView, target: BlockTarget, insertPos: number): boolean {
   const before = view.state.doc;
-  return atomicChange(view, () => prepareCrepeBlockMove(view, target, insertPos) || false) && view.state.doc !== before;
+  return atomicChange(view, () =>
+    prepareCrepeBlockMove(view, target, insertPos)?.setMeta(CREPE_BLOCK_GESTURE, true) || false)
+    && view.state.doc !== before;
 }
 
 /** Shared by the block entry points and the mobile menu/format controls. */

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import i18n from '@/i18n';
-import { formatDstuSearchSubtitle } from '@/dstu/searchSubtitle';
+import { formatDstuSearchSubtitle, stripSnippetMarkers } from '@/dstu/searchSubtitle';
 import { dstu } from '@/dstu/api';
 import { ensureInbox, createTodoItem, getActiveTodoSummary } from '@/features/todo/api';
 import { ankiApiAdapter } from '@/services/ankiApiAdapter';
@@ -327,7 +327,7 @@ export async function searchLearningHistory(
   reportFailure?: ReportSearchFailure,
 ): Promise<QuickSearchResult[]> {
   const value = query.trim();
-  if (value.length < 2) return [];
+  if (signal?.aborted || value.length < 2) return [];
   const [resourceResponse, conversationResponse] = await Promise.allSettled([
     dstu.search(value, { recursive: true, limit: 12 }),
     invoke<ContentSearchResult[]>('chat_v2_search_content', {
@@ -355,7 +355,7 @@ export async function searchLearningHistory(
     target: { messageId: item.messageId, query: value },
     kind: 'conversation' as const,
     title: item.sessionTitle || tt('search.conversation_fallback'),
-    snippet: item.snippet,
+    snippet: stripSnippetMarkers(item.snippet),
   }));
   return [...resourceResults, ...conversationResults].slice(0, 16);
 }

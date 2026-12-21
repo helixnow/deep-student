@@ -1,4 +1,5 @@
 import { CommandError, definePlugin } from '../../kernel/api.ts';
+import { createHostFetch } from '../../platform/http/api.ts';
 import { AppError } from '../../platform/errors/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '../../platform/settings/api.ts';
@@ -110,6 +111,8 @@ export default definePlugin({
     const probeLog = (level: 'warn' | 'error', message: string): void => {
       ctx.log.logger('dstu_mcp::mcp::test_helpers')[level](message);
     };
+    const mcpFetch = createHostFetch(() => ctx.get('http'), { bypassLoopback: true });
+    const network = { fetch: mcpFetch };
     const mcpService = new HostMcpService({
       log: mcpLog,
       webSearch: ctx.webSearch,
@@ -126,7 +129,7 @@ export default definePlugin({
         mcpLog('info', '🔧 [MCP] tools/list_changed received → clearing LLMManager MCP tool cache');
         ctx.backendEvents.emit('mcp_tools_changed', { ts: toRfc3339() });
       },
-    });
+    }, network);
     ctx.provide('mcp', mcpService);
     ctx.effect(() => () => mcpService.dispose());
     startBackendMcp(ctx, mcpService, mcpLog);
@@ -201,15 +204,15 @@ export default definePlugin({
     ctx.commands.register<{ endpoint: string; apiKey: string; env?: Record<string, string> | null }>(
       'test_mcp_sse', async ({ endpoint, apiKey, env }) => {
         const trimmed = rustTrim(apiKey);
-        return testSse(endpoint, trimmed === '' ? null : trimmed, env ?? null, probeLog);
+        return testSse(endpoint, trimmed === '' ? null : trimmed, env ?? null, probeLog, network);
       });
     ctx.commands.register<{ endpoint: string; apiKey: string; env?: Record<string, string> | null }>(
       'test_mcp_http', async ({ endpoint, apiKey, env }) => {
         const trimmed = rustTrim(apiKey);
-        return testHttp(endpoint, trimmed === '' ? null : trimmed, env ?? null, probeLog);
+        return testHttp(endpoint, trimmed === '' ? null : trimmed, env ?? null, probeLog, network);
       });
     ctx.commands.register<{ url: string; apiKey?: string | null }>(
-      'test_rmcp_streamable_http', async ({ url, apiKey }) => testStreamableHttpRmcp(url, apiKey ?? null));
+      'test_rmcp_streamable_http', async ({ url, apiKey }) => testStreamableHttpRmcp(url, apiKey ?? null, network));
     ctx.commands.register('reload_mcp_client', async () => {
       try { llmMcpTools(ctx).clear(); }
       catch (e) {
@@ -231,7 +234,7 @@ export default definePlugin({
     const oauthManager = (): McpOAuthManager => {
       const store = ctx.secrets.openStore(ctx.app.dataDir);
       return new McpOAuthManager({
-        fetch: (input, init) => fetch(input, init),
+        fetch: mcpFetch,
         openUrl: async url => { await ctx.shell.request('plugin:opener|open_url', { url }); },
         secureStore: store,
         now: () => new Date(),

@@ -21,10 +21,12 @@ export const QueueErrorBar: React.FC<Props> = React.memo(({
 }) => {
   const { t } = useTranslation('chatV2');
   const alertRef = React.useRef<HTMLDivElement>(null);
+  const targetId = React.useId();
+  const target = failedItem.content || failedItem.attachments[0]?.name || failedItem.contextRefs[0]?.displayName;
   React.useLayoutEffect(() => {
     // A failure can arrive while the reader is inspecting the queue tail.
     const slot = alertRef.current?.closest('.chat-queue-slot');
-    if (slot) slot.scrollTop = 0;
+    if (slot && !slot.contains(slot.ownerDocument.activeElement)) slot.scrollTop = 0;
   }, [failedItem.id]);
   return (
     <div
@@ -34,17 +36,19 @@ export const QueueErrorBar: React.FC<Props> = React.memo(({
     >
       <Warning size={14} weight="fill" className="text-danger shrink-0" aria-hidden="true" />
       <span className="min-w-0 flex-1 basis-40 [overflow-wrap:anywhere] text-danger/90">
-        {t('chatV2:queue.error.tooltipPrefix')}{failedItem.error ?? t('chatV2:queue.error.unknown')}
+        {target && <span id={targetId} className="line-clamp-2 font-medium">{target}</span>}
+        {t('chatV2:queue.error.tooltipPrefix')}{failedItem.error || t('chatV2:queue.error.unknown')}
       </span>
       {onRetrySteer && (
-        <DsButton variant="ghost" size="sm" onClick={onRetrySteer}>
+        <DsButton variant="ghost" size="sm" aria-describedby={target ? targetId : undefined} onClick={onRetrySteer}>
           {t('chatV2:queue.error.retryGuidance')}
         </DsButton>
       )}
-      <DsButton variant="ghost" size="sm" onClick={onRetry}>
+      <DsButton variant="ghost" size="sm" aria-describedby={target ? targetId : undefined} onClick={onRetry}
+        className="h-auto min-h-[var(--touch-target-size)] max-w-full whitespace-normal py-1 leading-normal lg:h-auto lg:min-h-[var(--button-height-sm)]">
         {failedItem.failedSteerThreadId ? t('chatV2:queue.error.queueNormally') : t('chatV2:queue.error.retry')}
       </DsButton>
-      <DsButton variant="ghost" size="sm" onClick={onSkip}>
+      <DsButton variant="ghost" size="sm" aria-describedby={target ? targetId : undefined} onClick={onSkip}>
         {t('chatV2:queue.error.skip')}
       </DsButton>
       <DsButton variant="ghost" size="sm" onClick={onClearAll}>

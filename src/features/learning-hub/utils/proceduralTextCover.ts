@@ -8,6 +8,9 @@
  * 4. Canvas / SVG 双后端输出：无 DOM Canvas 时可直出等价 480×270 16:9 SVG Data URL，100% 离线零失败。
  */
 
+import { fnv1aHash32 } from '@/shared/utils/fnv1a';
+export { fnv1aHash32 };
+
 export const COVER_WIDTH = 480;
 export const COVER_HEIGHT = 270;
 export const COVER_PADDING = 26;
@@ -95,16 +98,6 @@ export function tokenizeCjkAndLatin(text: string): string[] {
   }
   if (word) out.push(word);
   return out;
-}
-
-/** FNV-1a 32 位哈希：同一标题永远对应同一哈希值 */
-export function fnv1aHash32(text: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return h >>> 0;
 }
 
 /**

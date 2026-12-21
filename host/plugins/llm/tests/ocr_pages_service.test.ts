@@ -122,6 +122,26 @@ describe('llmOcrPages.callOcrPageWithFallback (call_ocr_page_with_fallback)', ()
 });
 
 describe('llmOcrPages.testOcrWithEngine (mod.rs:7394)', () => {
+  it.each(['disabled', 'removed', 'model', 'vendor', 'kind', 'profile', 'last-profile'])(
+    'does not send the test image to a stale OCR target (%s)', async change => {
+      const config = vision('target', {
+        baseUrl: 'http://127.0.0.1:9/v1', vendorId: change === 'vendor' ? 'another' : 'local',
+        enabled: change !== 'profile' && change !== 'last-profile', model: change === 'model' ? 'replacement' : 'target',
+        isEmbedding: change === 'kind',
+      });
+      const models = change === 'removed' ? [] : [
+        { ...engineModel('target', 'generic_vlm', 0), enabled: change !== 'disabled' },
+      ];
+      if (change !== 'last-profile') models.push({ ...engineModel('other', 'generic_vlm', 1), enabled: true });
+      const { host } = await ocrHost([config, vision('other', { baseUrl: 'http://127.0.0.1:9/v1' })], models);
+      const seen = captureFetch(() => new Response('unexpected dispatch', { status: 400 }));
+      await expect(host.ctx.llmOcrPages.testOcrWithEngine(pageImage(), 'generic_vlm', 'target', {
+        model: 'target', vendorId: 'local',
+      })).rejects.toMatchObject({ error_type: 'Conflict' });
+      expect(seen).toHaveLength(0);
+    },
+  );
+
   it('uses the exact config id and returns joined region text', async () => {
     const { host } = await ocrHost([vision('vlm-a')], []);
     const seen = captureFetch(() => new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: TEXT } }] }),

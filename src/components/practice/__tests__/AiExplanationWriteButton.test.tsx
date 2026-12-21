@@ -47,6 +47,37 @@ describe('AiExplanationWriteButton', () => {
     }));
   });
 
+  it('rejects an intervening replacement and reloads before asking again', async () => {
+    const onWritten = vi.fn();
+    const onConflict = vi.fn();
+    const props = { questionId: 'q1', explanation: 'original', aiText: 'AI', onWritten, onConflict, updatedAt: 'v1' };
+    mocks.invoke.mockImplementation(async (_command, { request }) => {
+      if (request.params.expected_updated_at === 'v1') throw { message: 'QBANK_CONFLICT: private-version' };
+      return {};
+    });
+    const view = render(<AiExplanationWriteButton {...props} />);
+    fireEvent.click(screen.getByRole('button', { name: /写入解析/ }));
+    fireEvent.click(screen.getByRole('button', { name: /替换现有解析/ }));
+    await waitFor(() => expect(onConflict).toHaveBeenCalledOnce());
+    expect(onWritten).not.toHaveBeenCalled();
+    expect(mocks.notify).toHaveBeenCalledWith('error', expect.not.stringContaining('private-version'));
+    fireEvent.click(screen.getByRole('button', { name: /写入解析/ }));
+    view.rerender(<AiExplanationWriteButton {...props} explanation="changed" updatedAt="v2" />);
+    expect(screen.queryByRole('button', { name: /替换现有解析/ })).toBeNull();
+    expect(mocks.invoke).toHaveBeenCalledOnce();
+  });
+
+  it('does not report a committed edit as a failed write when the refresh fails', async () => {
+    mocks.invoke.mockResolvedValue({ updated_at: 'v2' });
+    const onWritten = vi.fn().mockRejectedValue(new Error('refresh failed'));
+    render(<AiExplanationWriteButton questionId="q1" explanation="" aiText="AI" onWritten={onWritten} />);
+    fireEvent.click(screen.getByRole('button', { name: /写入解析/ }));
+    await waitFor(() => expect(onWritten).toHaveBeenCalledOnce());
+    expect(mocks.notify).not.toHaveBeenCalledWith('error', expect.any(String));
+    expect(mocks.notify).toHaveBeenCalledWith('warning', expect.any(String));
+    expect(mocks.invoke).toHaveBeenCalledOnce();
+  });
+
   it('disarms the replace confirmation after a pause', () => {
     vi.useFakeTimers();
     render(<AiExplanationWriteButton questionId="q1" explanation="老师写的" aiText="AI 解析" />);

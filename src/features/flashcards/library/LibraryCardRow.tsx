@@ -26,6 +26,8 @@ import { AnkiCardPreviewPanel } from '@/components/anki/AnkiCardPreviewPanel';
 import { AnkiTemplateCardFace } from '@/components/anki/AnkiTemplateCardFace';
 import { useAnkiTemplateLoader } from '@/hooks/useAnkiTemplateLoader';
 import type { AnkiLibraryCard, AnkiLibraryCardPatch } from '@/types';
+import { useFlashcardsLibraryStore } from '../store/libraryStore';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { cardDisplayHeading, getVisibleCardTags } from '../cardDisplay';
 import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
 import { CardMathText, summarizeCardMedia } from '../cardMathPreview';
@@ -115,8 +117,8 @@ export interface LibraryCardRowProps {
   onEnqueue: (cardId: string) => void;
   onToggleSuspended: (card: AnkiLibraryCard) => void;
   onRequestDelete: (cardId: string) => void;
-  onCancelDelete: () => void;
-  onConfirmDelete: () => void;
+  onCancelDelete: (cardId: string) => void;
+  onConfirmDelete: (cardId: string) => void;
   onSaveEdit: (
     cardId: string,
     patch: AnkiLibraryCardPatch,
@@ -159,13 +161,15 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   const { t, i18n } = useTranslation('flashcards');
   const translate = t as Translate;
   const locale = i18n?.language || 'en';
+  const frontId = React.useId();
 
-  const [editing, setEditing] = useState(false);
-  const [draftFront, setDraftFront] = useState('');
-  const [draftBack, setDraftBack] = useState('');
-  const [draftTags, setDraftTags] = useState('');
+  // The row may unmount on a page change, a queue change, or a failed refresh.
+  // Keep its draft in memory until the user cancels or the write succeeds.
+  const draft = useFlashcardsLibraryStore((state) => state.editDrafts.get(card.id));
+  const setEditDraft = useFlashcardsLibraryStore((state) => state.setEditDraft);
   const [editError, setEditError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const saving = submitting || deleting;
   const editFrontRef = useRef<HTMLTextAreaElement | null>(null);
   // 重置进度的行内二次确认（超时自动解除武装）
   const [resetArmed, setResetArmed] = useState(false);
@@ -185,10 +189,8 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
     return () => window.clearTimeout(timer);
   }, [expanded]);
 
-  // 收起行时同步退出编辑，避免残留脏草稿。
   useEffect(() => {
     if (!expanded) {
-      setEditing(false);
       setEditError(null);
       setResetArmed(false);
     }
@@ -222,12 +224,20 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   }), [card]);
   const previewCard = useMemo(() => restoreLibraryTemplateFields(card, template), [card, template]);
   const isCloze = isClozeReviewCard(editable, previewCard.template_id ? template : null);
-  const [draftClozeMode, setDraftClozeMode] = useState(false);
+  const draftClozeMode = draft?.clozeMode ?? false;
   const effectiveIsCloze = isCloze || draftClozeMode;
   const editValues = useMemo(
     () => getReviewCardEditValues(editable, template),
     [editable, template],
   );
+
+  const draftFront = draft?.front?.value ?? editValues.front;
+  const draftBack = draft?.back?.value ?? editValues.back;
+  const draftTags = draft?.tags?.value ?? card.tags.join(', ');
+  const frontConflict = draft?.front && draft.front.original !== editValues.front && draftFront !== editValues.front;
+  const backConflict = draft?.back && draft.back.original !== editValues.back && draftBack !== editValues.back;
+  const tagsConflict = draft?.tags && !tagsEqual(draft.tags.original, card.tags) && draftTags !== card.tags.join(', ');
+  const conflict = frontConflict || backConflict || tagsConflict;
 
   // 来源优先级：语义锚点 / 带时间戳音视频出处 > 制卡来源笔记 / 资料页 > 生成它的聊天会话 > 旧版 chat_session 来源。
   // 统一走 resolveCardSource / resolveCardMediaSource，确保「查看出处」与「▶ mm:ss」都不丢失时间戳。
@@ -267,26 +277,27 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
       textarea?.selectionEnd,
       translate('library.create.clozePlaceholder', { defaultValue: 'Cloze text' }),
     );
-    setDraftFront(nextValue);
-    setDraftClozeMode(true);
+    setEditDraft(card.id, {
+      ...draft,
+      front: { original: draft?.front?.original ?? editValues.front, value: nextValue },
+      clozeMode: true,
+    });
     requestAnimationFrame(() => {
       const el = editFrontRef.current;
       if (!el) return;
       el.focus();
       el.setSelectionRange(nextSelectionStart, nextSelectionEnd);
     });
-  }, [draftFront, translate]);
+  }, [card.id, draft, draftFront, editValues.front, setEditDraft, translate]);
 
   const beginEdit = useCallback(() => {
-    setDraftFront(editValues.front);
-    setDraftBack(editValues.back);
-    setDraftTags(card.tags.join(', '));
-    setDraftClozeMode(false);
+    setEditDraft(card.id, {});
     setEditError(null);
-    setEditing(true);
-  }, [editValues, card.tags]);
+    requestAnimationFrame(() => editFrontRef.current?.focus());
+  }, [card.id, setEditDraft]);
 
-  const handleSave = useCallback(async () => {
+  const handleSave = async () => {
+    if (!draft || conflict || saving || busy) return;
     const nextFront = draftFront.trim();
     const nextBack = draftBack.trim();
     // Cloze 卡：back（Extra）允许为空，但正面必须含有效挖空标记
@@ -298,16 +309,15 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
       setEditError(translate('session.invalidClozeEdit'));
       return;
     }
-    const nextTags = parseTagsInput(draftTags);
     const patch: AnkiLibraryCardPatch = {};
-    if (nextFront !== editValues.front) patch.front = nextFront;
-    if (nextBack !== editValues.back) patch.back = nextBack;
-    if (!tagsEqual(nextTags, card.tags)) patch.tags = nextTags;
+    if (draftFront !== editValues.front) patch.front = nextFront;
+    if (draftBack !== editValues.back) patch.back = nextBack;
+    if (draft.tags && draftTags !== card.tags.join(', ')) patch.tags = parseTagsInput(draftTags);
     if (Object.keys(patch).length === 0) {
-      setEditing(false);
+      setEditDraft(card.id, null);
       return;
     }
-    setSaving(true);
+    setSubmitting(true);
     setEditError(null);
     try {
       const effectiveTemplate: ReviewEditTemplate | null | undefined =
@@ -315,24 +325,13 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
           ? { fields: template?.fields ?? [], note_type: 'Cloze' }
           : template;
       const ok = await onSaveEdit(card.id, patch, effectiveTemplate);
-      if (ok) setEditing(false);
+      if (ok && useFlashcardsLibraryStore.getState().editDrafts.get(card.id) === draft) {
+        setEditDraft(card.id, null);
+      }
     } finally {
-      setSaving(false);
+      setSubmitting(false);
     }
-  }, [
-    draftFront,
-    draftBack,
-    draftTags,
-    draftClozeMode,
-    effectiveIsCloze,
-    editValues,
-    isCloze,
-    card.id,
-    card.tags,
-    onSaveEdit,
-    template,
-    translate,
-  ]);
+  };
 
   const handleMainClick = (event: React.MouseEvent) => {
     if (isInteractiveTarget(event.target)) return;
@@ -361,13 +360,14 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
           <Checkbox
             checked={selected}
             aria-label={translate('library.selectCard')}
+            aria-describedby={frontId}
             disabled={busy}
             onClick={(event) => onToggleSelect(card.id, event.shiftKey)}
           />
         </div>
 
         <div className="min-w-0 flex-1">
-          <div className="wb-fc-row-front">
+          <div className="wb-fc-row-front" id={frontId}>
             {heading && (
               <>
                 <strong className="fc-lib-row-heading"><CardMathText text={heading} inline allowBasicHtml /></strong>
@@ -499,6 +499,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
             onClick={() => onRequestDelete(card.id)}
             className="fc-lib-secondary-action"
             aria-label={t('library.delete')}
+            aria-describedby={frontId}
             title={t('library.delete')}
           >
             <Trash size={14} />
@@ -529,16 +530,25 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
         <div
           role="alertdialog"
           aria-label={t('library.delete')}
+          aria-describedby={`${frontId} ${frontId}-confirm`}
           className="fc-lib-confirm"
           onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && !isComposingKeyEvent(event)) {
+              event.preventDefault();
+              event.stopPropagation();
+              onCancelDelete(card.id);
+            }
+          }}
         >
-          <span className="fc-lib-confirm-text">{t('library.confirmDelete')}</span>
+          <span id={`${frontId}-confirm`} className="fc-lib-confirm-text">{t('library.confirmDelete')}</span>
           <DsButton
+            autoFocus
             type="button"
             variant="ghost"
             size="sm"
-            disabled={deleting}
-            onClick={onCancelDelete}
+            disabled={busy || deleting}
+            onClick={() => onCancelDelete(card.id)}
             className="text-xs"
           >
             {t('common:cancel')}
@@ -547,8 +557,8 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
             type="button"
             variant="danger"
             size="sm"
-            disabled={deleting}
-            onClick={onConfirmDelete}
+            disabled={busy || deleting}
+            onClick={() => onConfirmDelete(card.id)}
             className="text-xs"
           >
             <Trash size={13} />
@@ -561,7 +571,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
         <div className="fc-lib-expand-inner" aria-hidden={!expanded}>
           {renderBody ? (
           <div className="fc-lib-expand-body" onClick={(event) => event.stopPropagation()}>
-            {editing ? (
+            {draft ? (
               <div className="fc-lib-edit">
                 <div>
                   <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
@@ -590,7 +600,10 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     value={draftFront}
                     rows={3}
                     disabled={saving}
-                    onChange={(event) => setDraftFront(event.target.value)}
+                    onChange={(event) => setEditDraft(card.id, {
+                      ...draft,
+                      front: { original: draft.front?.original ?? editValues.front, value: event.target.value },
+                    })}
                     className="min-h-[56px] text-base sm:text-sm"
                   />
                 </div>
@@ -603,7 +616,10 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     value={draftBack}
                     rows={3}
                     disabled={saving}
-                    onChange={(event) => setDraftBack(event.target.value)}
+                    onChange={(event) => setEditDraft(card.id, {
+                      ...draft,
+                      back: { original: draft.back?.original ?? editValues.back, value: event.target.value },
+                    })}
                     className="min-h-[56px] text-base sm:text-sm"
                   />
                 </div>
@@ -615,10 +631,35 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     id={`fc-lib-tags-${card.id}`}
                     value={draftTags}
                     disabled={saving}
-                    onChange={(event) => setDraftTags(event.target.value)}
+                    onChange={(event) => setEditDraft(card.id, {
+                      ...draft,
+                      tags: { original: draft.tags?.original ?? card.tags, value: event.target.value },
+                    })}
                     className="h-9 text-base sm:h-8 sm:text-sm"
                   />
                 </div>
+                {conflict && !saving ? (
+                  <div role="alert" className="fc-lib-edit-error">
+                    <p>{t('common:vfsErrors.versionConflict')}</p>
+                    {frontConflict && <p>{t('library.editFront')} · {editValues.front}</p>}
+                    {backConflict && <p>{t('library.editBack')} · {editValues.back}</p>}
+                    {tagsConflict && <p>{t('library.meta.tags')} · {card.tags.join(', ')}</p>}
+                    <DsButton
+                      type="button"
+                      variant="default"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => setEditDraft(card.id, {
+                        ...draft,
+                        front: draft.front && { original: editValues.front, value: draftFront },
+                        back: draft.back && { original: editValues.back, value: draftBack },
+                        tags: draft.tags && { original: card.tags, value: draftTags },
+                      })}
+                    >
+                      {t('common:confirm')}
+                    </DsButton>
+                  </div>
+                ) : null}
                 {editError ? (
                   <p role="alert" className="fc-lib-edit-error">{editError}</p>
                 ) : null}
@@ -627,7 +668,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     type="button"
                     variant="primary"
                     size="sm"
-                    disabled={saving || busy}
+                    disabled={saving || busy || conflict}
                     onClick={() => void handleSave()}
                     className="wb-fcx-cta-primary text-xs"
                   >
@@ -639,7 +680,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     size="sm"
                     disabled={saving}
                     onClick={() => {
-                      setEditing(false);
+                      setEditDraft(card.id, null);
                       setEditError(null);
                     }}
                     className="text-xs"

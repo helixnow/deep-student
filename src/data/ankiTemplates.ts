@@ -88,7 +88,11 @@ export class TemplateManager {
   private customTemplates: CustomAnkiTemplate[] = [];
   private listeners: Array<(templates: CustomAnkiTemplate[]) => void> = [];
   private userDefaultTemplateId: string | null = null;
-  private loadStarted = false;
+  private initialLoad: 'idle' | 'pending' | 'ready' = 'idle';
+
+  get isInitialLoadPending(): boolean {
+    return this.initialLoad === 'pending';
+  }
 
   constructor() {
     // 延迟到首次访问或正常业务挂载后再加载，避免启动进入恢复/维护模式时在模块求值期误发模板 IPC
@@ -100,10 +104,9 @@ export class TemplateManager {
   }
 
   private ensureLoaded(): void {
-    if (this.loadStarted || this.isRecoveryShellActive()) {
+    if (this.initialLoad !== 'idle' || this.isRecoveryShellActive()) {
       return;
     }
-    this.loadStarted = true;
     void this.loadTemplates().catch((error) => {
       console.error('Lazy loadTemplates failed:', formatTemplateError(error));
     });
@@ -114,7 +117,7 @@ export class TemplateManager {
     if (this.isRecoveryShellActive()) {
       return;
     }
-    this.loadStarted = true;
+    if (this.initialLoad === 'idle') this.initialLoad = 'pending';
     try {
       const { invoke } = await import('@tauri-apps/api/core');
 
@@ -149,12 +152,14 @@ export class TemplateManager {
       // 更新内存中的模板
       this.customTemplates = allTemplates;
       this.userDefaultTemplateId = defaultTemplateId;
+      this.initialLoad = 'ready';
       this.notifyListeners();
     } catch (error) {
       console.error('Failed to load templates from database:', formatTemplateError(error));
 
       // 如果加载失败，使用最小的后备模板
       this.customTemplates = [this.createEmptyTemplate()];
+      this.initialLoad = 'ready';
       this.notifyListeners();
     }
   }

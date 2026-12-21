@@ -14,6 +14,298 @@
   container-name: mm-shell;
 }
 
+/* 大图导出使用全局对话框，位于画布主题容器外。 */
+.mm-png-options {
+  padding-block: 14px 10px;
+}
+
+.mm-png-options .mm-png-choice {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  width: 100%;
+  height: auto;
+  margin-bottom: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--dialog-shell-border);
+  border-radius: 12px;
+  color: hsl(var(--foreground));
+  text-align: start;
+  white-space: normal;
+  line-height: 1.45;
+}
+
+.mm-png-options .mm-png-choice:first-child,
+.mm-png-options .mm-png-choice:hover {
+  border-color: hsl(var(--primary) / 36%);
+  background: hsl(var(--primary) / 6%);
+}
+
+.mm-png-options .mm-png-choice > svg {
+  flex-shrink: 0;
+  color: hsl(var(--primary));
+}
+
+.mm-png-options .mm-png-choice small {
+  display: block;
+  margin-top: 3px;
+  color: hsl(var(--muted-foreground));
+  font-weight: 400;
+  font-size: 0.8125rem;
+}
+
+.mm-png-options > button:last-child {
+  width: 100%;
+}
+
+/* 进度不参与布局。挤压画布会触发 React Flow 自动重新适配，长图会突然缩成鸟瞰。 */
+.mm-export-progress {
+  position: absolute;
+  z-index: 29;
+  bottom: calc(14px + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
+  left: 14px;
+  display: flex;
+  overflow: hidden;
+  gap: 12px;
+  align-items: center;
+  max-width: calc(100% - 28px);
+  padding-inline: 14px 4px;
+  border: 1px solid var(--mm-border);
+  border-radius: 10px;
+  background: var(--mm-bg-elevated);
+  box-shadow: 0 3px 14px hsl(var(--shadow-base) / 10%);
+  color: var(--mm-text);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.mm-export-progress > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mm-export-progress > button {
+  flex: none;
+  min-height: 36px;
+  color: var(--mm-primary);
+  pointer-events: auto;
+}
+
+.mm-export-progress progress {
+  position: absolute;
+  inset: auto 0 0;
+  width: 100%;
+  height: 3px;
+  border: none;
+  background: var(--mm-border);
+  color: var(--mm-primary);
+  appearance: none;
+}
+
+.mm-export-progress progress::-webkit-progress-bar {
+  background: var(--mm-border);
+}
+
+.mm-export-progress progress::-webkit-progress-value {
+  background: var(--mm-primary);
+}
+
+.mm-export-progress .mm-export-compact {
+  display: none;
+}
+
+/* Android 外接鼠标时主指针可能是 fine，与画布共用触控模式，避开底部选择工具条。 */
+[data-mm-touch] .mm-export-progress {
+  right: 12px;
+  bottom: calc(76px + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
+  left: auto;
+
+  /* 编辑时进度从底部移到顶部，避免与键盘上方的工具条共用重绘区域。 */
+  will-change: transform;
+}
+
+[data-mm-touch] .mm-export-progress > button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+@container mm-root (min-width: 601px) {
+  [data-mm-touch] .mm-export-progress {
+    right: 50%;
+    transform: translateX(50%);
+  }
+}
+
+/* 编辑栏随软键盘移动。进度从上方定位，避免盖住同级、子级和完成键。 */
+[data-mm-touch] .mm-document-column:has(.mm-touch-editing) > .mm-export-progress {
+  top: 94px;
+  right: 12px;
+  bottom: auto;
+  transform: none;
+}
+
+@container mm-root (max-width: 600px) {
+  .mm-export-progress {
+    gap: 6px;
+    padding-inline: 10px 2px;
+  }
+
+  .mm-export-progress .mm-export-detail {
+    display: none;
+  }
+
+  .mm-export-progress .mm-export-compact {
+    display: block;
+  }
+}
+
+.mm-png-options progress {
+  accent-color: hsl(var(--primary));
+}
+
+.mm-png-settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 24px;
+  margin-block: 6px 12px;
+}
+
+.mm-png-preview {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--dialog-shell-border);
+  border-radius: 12px;
+}
+
+.mm-png-stage {
+  position: relative;
+  flex: 1;
+  min-height: 154px;
+  background: hsl(var(--muted));
+}
+
+.mm-png-figure {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.mm-png-loading {
+  display: grid;
+  place-content: center;
+  gap: 8px;
+  height: 100%;
+  color: hsl(var(--muted-foreground));
+  font-size: 13px;
+}
+
+.mm-png-figure > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  object-fit: contain;
+}
+
+.mm-png-figure[data-crop='tall'] > img {
+  height: auto;
+}
+
+.mm-png-figure[data-crop='wide'] > img {
+  width: auto;
+}
+
+.mm-png-jumps {
+  display: flex;
+  align-items: center;
+  border-inline-start: 1px solid var(--dialog-shell-border);
+}
+
+.mm-png-pager .mm-png-fit,
+.mm-png-jumps button {
+  min-height: 40px;
+  min-width: 44px;
+  padding-inline: 8px;
+  color: hsl(var(--primary));
+  font-size: 12px;
+}
+
+.mm-png-pager {
+  display: flex;
+  align-items: center;
+  min-height: 46px;
+  padding-inline: 6px;
+  border-top: 1px solid var(--dialog-shell-border);
+  text-align: center;
+  font-size: 13px;
+}
+
+.mm-png-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.mm-png-fields > strong:not(:first-child) {
+  margin-top: 6px;
+}
+
+.mm-png-fields [role='radio'] {
+  flex: 1 1 0;
+}
+
+.mm-png-hint {
+  min-height: 42px;
+  color: hsl(var(--muted-foreground));
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.mm-png-fields .mm-png-confirm {
+  border-color: hsl(var(--primary) / 25%);
+  background: hsl(var(--primary) / 9%);
+  color: hsl(var(--primary));
+  font-weight: 600;
+}
+
+.mm-png-fields .mm-png-confirm:hover {
+  background: hsl(var(--primary) / 15%);
+}
+
+@media (width >= 681px) and (height <= 500px) {
+  .mm-png-settings {
+    gap: 14px;
+    margin-block: 0;
+  }
+
+  .mm-png-fields {
+    gap: 4px;
+  }
+
+  .mm-png-fields > strong:not(:first-child) {
+    margin-top: 0;
+  }
+}
+
+@media (width <= 680px) {
+  .mm-png-settings {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    margin-block: 0 6px;
+  }
+
+  .mm-png-stage {
+    min-height: clamp(88px, 19dvh, 160px);
+  }
+}
+
 /* 容器宽度 <= 760px 时，将 MindMapStagingTray 收拢为右侧按需呼出覆盖抽屉，不挤占画布 */
 @container mm-shell (max-width: 760px) {
   [data-testid='mm-staging-tray'] {
@@ -238,20 +530,49 @@
 
 .mm-structure-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 2px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
 }
 
-.mm-structure-preset {
+.mm-structure-grid:has(> :nth-child(4)) {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.mm-structure-grid .mm-structure-preset {
   position: relative;
+  min-width: 0;
   width: 100%;
-  height: 38px;
-  border: 1px solid transparent;
-  border-radius: var(--mm-radius-control, 5px);
-  color: var(--mm-text-muted);
+  height: auto;
+  min-height: 60px;
+  flex-direction: column;
+  padding: 5px 2px;
+  gap: 3px;
+  font-size: var(--font-size-sm, 12px);
+  line-height: 1.2;
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-row, 6px);
+  color: var(--mm-text-secondary);
   transition:
     background-color var(--mm-hover-transition, 120ms ease),
     color var(--mm-hover-transition, 120ms ease);
+}
+
+/* 预览图使用 40×28 的绘图区，不能随普通按钮图标压成 18×18。 */
+.mm-structure-preset > svg.mm-structure-thumbnail {
+  width: min(100%, 40px);
+  height: 28px;
+}
+
+.mm-structure-section .mm-panel-section-label {
+  padding: 0;
+  height: 28px;
+  font-size: var(--font-size-ui, 13px);
+}
+
+.mm-structure-section h4 {
+  margin: 0;
+  font: inherit;
+  font-weight: 600;
 }
 
 .mm-structure-preset:hover {
@@ -260,6 +581,7 @@
 }
 
 .mm-structure-preset.is-active {
+  border-color: var(--mm-primary);
   color: var(--mm-primary);
   background: var(--mm-primary-soft);
 }
@@ -270,6 +592,11 @@
   right: 3px;
   display: flex;
   color: var(--mm-primary);
+}
+
+.mm-structure-preset .mm-structure-check > svg {
+  width: 12px;
+  height: 12px;
 }
 
 .mm-panel-hint {
@@ -522,8 +849,11 @@
 
 @media (width <= 767px), (pointer: coarse) {
   .mm-search-close { order: 1; }
-  .mm-search-options { order: 2; }
 
+  .mm-search-options,
+  .mm-search-mode { order: 2; }
+
+  .mm-search-empty,
   .mm-search-results {
     order: 3;
     margin-inline-start: auto;

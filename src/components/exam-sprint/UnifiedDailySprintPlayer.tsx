@@ -302,11 +302,34 @@ interface QueueEntry {
 
 type PlayerPhase =
   | { kind: 'loading' }
-  | { kind: 'error'; message: string; settlementRetry?: { plan: SprintCompoundPlan; records: SprintCompletedItemRecord[] } }
+  | { kind: 'error'; message: string; settlementRetry?: { plan: SprintCompoundPlan; records: SprintCompletedItemRecord[]; elapsed: number } }
   | { kind: 'empty'; plan: SprintCompoundPlan }
   | { kind: 'active'; plan: SprintCompoundPlan }
   | { kind: 'settling'; plan: SprintCompoundPlan }
   | { kind: 'settled'; plan: SprintCompoundPlan; settlement: SprintSessionSettlement };
+
+// When replacing an interrupted plan, the new launcher's deck and date belong
+// to the next sprint. Keep both the first request and its retry on the old scope.
+function settlePlan(
+  plan: SprintCompoundPlan,
+  completedItems: SprintCompletedItemRecord[],
+  totalElapsedSeconds: number,
+  aiHelpItemIds?: string[],
+) {
+  const { config, planSessionId, readinessBefore } = plan;
+  return settleDailySprint({
+    planSessionId,
+    spaceId: config.spaceId,
+    rootFolderId: config.rootFolderId,
+    examDateOverride: config.examDate,
+    sprintBudgetMinutesOverride: config.sprintBudgetMinutes,
+    defaultDeckIdOverride: config.defaultDeckId,
+    readinessBefore,
+    totalElapsedSeconds: Math.max(1, totalElapsedSeconds),
+    completedItems,
+    aiHelpItemIds,
+  });
+}
 
 function formatCountdownBadge(
   daysUntilExam: number | null,
@@ -416,12 +439,14 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   const [scratchpadText, setScratchpadText] = useState('');
   const [submittingRating, setSubmittingRating] = useState(false);
   const [splitDocked, setSplitDocked] = useState(false);
-  const [dockReason, setDockReason] = useState<'source' | 'ai'>('source');
+  const [dockReason, setDockReason] = useState<'source' | 'ai-pending' | 'ai-failed' | 'ai'>('source');
+  const pendingAiRef = useRef<AbortController | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [budgetOverrideState, setBudgetOverrideState] = useState<number | null>(
     sprintBudgetMinutesOverride,
   );
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [pressedRating, setPressedRating] = useState<SprintRating | null>(null);
   const [undoStack, setUndoStack] = useState<SprintUndoSnapshot[]>([]);
   const [isSpeakingTts, setIsSpeakingTts] = useState(false);
@@ -453,12 +478,15 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   const sessionStartedAtRef = useRef<number>(Date.now());
   const itemStartedAtRef = useRef<number>(Date.now());
   const completedRecordsRef = useRef<SprintCompletedItemRecord[]>([]);
+  // Missing in pre-upgrade checkpoints. Unknown help usage must not imply independent recall.
+  const aiHelpItemIdsRef = useRef<string[] | undefined>([]);
   const sessionSeqRef = useRef(0);
   const ratedEntryRef = useRef<string | null>(null);
   const settlingRef = useRef(false);
 
   const initializePlanSession = useCallback((plan: SprintCompoundPlan) => {
     completedRecordsRef.current = [];
+    aiHelpItemIdsRef.current = [];
     ratedEntryRef.current = null;
     settlingRef.current = false;
     revealedAtRef.current = 0;
@@ -487,6 +515,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 
   const restoreCheckpointSession = useCallback((checkpoint: PersistedSprintCheckpoint) => {
     completedRecordsRef.current = [...checkpoint.completedRecords];
+    aiHelpItemIdsRef.current = checkpoint.aiHelpItemIds;
     ratedEntryRef.current = null;
     settlingRef.current = false;
     revealedAtRef.current = 0;
@@ -509,28 +538,15 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   }, [stopReadingAloud]);
 
   const runSettlement = useCallback(
-    async (plan: SprintCompoundPlan, records: SprintCompletedItemRecord[]) => {
+    async (plan: SprintCompoundPlan, records: SprintCompletedItemRecord[], elapsed?: number) => {
       if (settlingRef.current) return;
       settlingRef.current = true;
       stopReadingAloud();
       const sessionSeq = sessionSeqRef.current;
       setPhase({ kind: 'settling', plan });
-      const totalElapsed = Math.max(
-        1,
-        Math.round((Date.now() - sessionStartedAtRef.current) / 1000),
-      );
+      const totalElapsed = Math.max(1, elapsed ?? Math.round((Date.now() - sessionStartedAtRef.current) / 1000));
       try {
-        const settled = await settleDailySprint({
-          planSessionId: plan.planSessionId,
-          spaceId: plan.config.spaceId ?? effectiveSpaceId,
-          rootFolderId: plan.config.rootFolderId ?? effectiveRootFolderId,
-          examDateOverride,
-          sprintBudgetMinutesOverride: budgetOverrideState,
-          defaultDeckIdOverride: effectiveDefaultDeckId,
-          readinessBefore: plan.readinessBefore,
-          totalElapsedSeconds: totalElapsed,
-          completedItems: records,
-        });
+        const settled = await settlePlan(plan, records, totalElapsed, aiHelpItemIdsRef.current);
         if (sessionSeq !== sessionSeqRef.current) return;
         clearSprintCheckpoint(checkpointScopeKey, plan.planSessionId);
         setSplitDocked(false);
@@ -538,22 +554,13 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         onSettled?.(settled);
       } catch (error) {
         if (sessionSeq === sessionSeqRef.current) {
-          setPhase({ kind: 'error', message: getErrorMessage(error), settlementRetry: { plan, records } });
+          setPhase({ kind: 'error', message: getErrorMessage(error), settlementRetry: { plan, records, elapsed: totalElapsed } });
         }
       } finally {
         if (sessionSeq === sessionSeqRef.current) settlingRef.current = false;
       }
     },
-    [
-      budgetOverrideState,
-      checkpointScopeKey,
-      effectiveDefaultDeckId,
-      effectiveRootFolderId,
-      effectiveSpaceId,
-      examDateOverride,
-      onSettled,
-      stopReadingAloud,
-    ],
+    [checkpointScopeKey, onSettled, stopReadingAloud],
   );
 
   const runSettlementRef = useRef(runSettlement);
@@ -562,68 +569,46 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   useEffect(() => {
     const sessionSeq = ++sessionSeqRef.current;
     settlingRef.current = false;
-    const savedCheckpoint = reloadNonce === 0 ? loadSprintCheckpoint(checkpointScopeKey) : null;
+    const savedCheckpoint = loadSprintCheckpoint(checkpointScopeKey);
 
-    if (initialPlan && reloadNonce === 0) {
-      if (savedCheckpoint && savedCheckpoint.planSessionId === initialPlan.planSessionId) {
-        if (savedCheckpoint.cursor >= savedCheckpoint.queue.length) {
-          completedRecordsRef.current = [...savedCheckpoint.completedRecords];
-          sessionStartedAtRef.current = Date.now() - Math.max(0, savedCheckpoint.elapsedSeconds) * 1000;
-          setQueue(savedCheckpoint.queue);
-          setCursor(savedCheckpoint.cursor);
-          void runSettlementRef.current(savedCheckpoint.plan, savedCheckpoint.completedRecords);
-        } else {
-          restoreCheckpointSession(savedCheckpoint);
-        }
+    const todayKey = getLocalSprintDateKey();
+    if (savedCheckpoint && (initialPlan && reloadNonce === 0
+      ? savedCheckpoint.planSessionId === initialPlan.planSessionId
+      : savedCheckpoint.dateKey === todayKey)) {
+      // Early settlement has the same idempotent receipt as reaching the last card.
+      // Never append answers to an ID that the host may already have settled.
+      if (savedCheckpoint.settlementPending || savedCheckpoint.cursor >= savedCheckpoint.queue.length) {
+        aiHelpItemIdsRef.current = savedCheckpoint.aiHelpItemIds;
+        void runSettlementRef.current(savedCheckpoint.plan, savedCheckpoint.completedRecords, savedCheckpoint.elapsedSeconds);
       } else {
-        initializePlanSession(initialPlan);
+        restoreCheckpointSession(savedCheckpoint);
       }
       return () => { sessionSeqRef.current += 1; };
     }
 
     let cancelled = false;
-    const todayKey = getLocalSprintDateKey();
-
-    if (savedCheckpoint && savedCheckpoint.dateKey === todayKey) {
-      if (savedCheckpoint.cursor < savedCheckpoint.queue.length) {
-        restoreCheckpointSession(savedCheckpoint);
-        return () => {
-          cancelled = true;
-          sessionSeqRef.current += 1;
-        };
-      }
-      // All items were completed before the process was killed; settle immediately.
-      completedRecordsRef.current = [...savedCheckpoint.completedRecords];
-      sessionStartedAtRef.current = Date.now() - Math.max(0, savedCheckpoint.elapsedSeconds) * 1000;
-      setQueue(savedCheckpoint.queue);
-      setCursor(savedCheckpoint.cursor);
-      void runSettlementRef.current(savedCheckpoint.plan, savedCheckpoint.completedRecords);
-      return () => {
-        cancelled = true;
-        sessionSeqRef.current += 1;
-      };
+    if (initialPlan && reloadNonce === 0 && !savedCheckpoint) {
+      initializePlanSession(initialPlan);
+      return () => { sessionSeqRef.current += 1; };
     }
 
     setPhase({ kind: 'loading' });
     const settleStaleThenFetch = async (): Promise<DailySprintPlan> => {
-      if (savedCheckpoint && savedCheckpoint.dateKey !== todayKey) {
-        try {
-          await settleDailySprint({
-            planSessionId: savedCheckpoint.plan.planSessionId,
-            spaceId: savedCheckpoint.plan.config.spaceId ?? effectiveSpaceId,
-            rootFolderId: savedCheckpoint.plan.config.rootFolderId ?? effectiveRootFolderId,
-            examDateOverride,
-            sprintBudgetMinutesOverride: budgetOverrideState,
-            defaultDeckIdOverride: effectiveDefaultDeckId,
-            readinessBefore: savedCheckpoint.plan.readinessBefore,
-            totalElapsedSeconds: Math.max(1, savedCheckpoint.elapsedSeconds),
-            completedItems: savedCheckpoint.completedRecords,
-          });
-          clearSprintCheckpoint(checkpointScopeKey, savedCheckpoint.planSessionId);
-        } catch {
-          // Keep stale checkpoint untouched if offline; proceed to fetch today's plan.
+      if (savedCheckpoint) {
+        if (savedCheckpoint.completedRecords.length > 0) {
+          if (!savedCheckpoint.settlementPending) {
+            saveSprintCheckpoint(checkpointScopeKey, { ...savedCheckpoint, settlementPending: true });
+          }
+          await settlePlan(
+            savedCheckpoint.plan,
+            savedCheckpoint.completedRecords,
+            savedCheckpoint.elapsedSeconds,
+            savedCheckpoint.aiHelpItemIds,
+          );
         }
+        clearSprintCheckpoint(checkpointScopeKey, savedCheckpoint.planSessionId);
       }
+      if (initialPlan && reloadNonce === 0) return initialPlan;
       return fetchDailySprintPlan({
         spaceId: effectiveSpaceId,
         rootFolderId: effectiveRootFolderId,
@@ -660,6 +645,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
     initializePlanSession,
     reloadNonce,
     restoreCheckpointSession,
+    retryNonce,
   ]);
 
   const isScopedEmpty =
@@ -719,6 +705,17 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 
   const currentEntry = phase.kind === 'active' ? (queue[cursor] ?? null) : null;
   const currentItem = currentEntry?.item ?? null;
+  const cancelPendingAi = useCallback(() => {
+    pendingAiRef.current?.abort();
+    pendingAiRef.current = null;
+  }, []);
+  useEffect(() => cancelPendingAi, [cancelPendingAi, currentEntry]);
+
+  const returnToSprint = useCallback(() => {
+    cancelPendingAi();
+    setSplitDocked(false);
+    setDockReason('source');
+  }, [cancelPendingAi]);
 
   const resolvedAnchors = useMemo<ResolvedSprintSourceAnchor[]>(
     () => (currentItem ? resolvePlayerItemAnchors(currentItem) : []),
@@ -742,20 +739,25 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
     return 3;
   }, [currentItem, selectedOptionKeys]);
 
-  const flushActiveCheckpoint = useCallback(() => {
-    if (phase.kind !== 'active' || completedRecordsRef.current.length === 0) return;
-    const currentElapsed = Math.max(
-      0,
-      Math.floor((Date.now() - sessionStartedAtRef.current) / 1000),
-    );
+  const saveProgress = useCallback((entries: QueueEntry[], position: number, settlementPending = false) => {
+    if (phase.kind !== 'active') return;
+    const elapsed = Math.max(0, Math.floor((Date.now() - sessionStartedAtRef.current) / 1000));
     saveSprintCheckpoint(checkpointScopeKey, {
       plan: phase.plan,
-      queue,
-      cursor,
+      queue: entries,
+      cursor: position,
       completedRecords: [...completedRecordsRef.current],
-      elapsedSeconds: currentElapsed,
+      aiHelpItemIds: aiHelpItemIdsRef.current,
+      settlementPending,
+      elapsedSeconds: elapsed,
     });
-  }, [checkpointScopeKey, cursor, phase, queue]);
+    return elapsed;
+  }, [checkpointScopeKey, phase]);
+
+  const flushActiveCheckpoint = useCallback(() => {
+    if (settlingRef.current || (!completedRecordsRef.current.length && !aiHelpItemIdsRef.current?.length)) return;
+    saveProgress(queue, cursor);
+  }, [cursor, queue, saveProgress]);
 
   useEventRegistry(
     phase.kind === 'active'
@@ -777,12 +779,14 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 
   const handleExitRequest = useCallback(() => {
     if (settlingRef.current) return;
+    cancelPendingAi();
     stopReadingAloud();
     if (phase.kind === 'active') {
       const completed = completedRecordsRef.current;
       const remainingCount = queue.length - cursor;
       if (completed.length > 0 && remainingCount > 0) {
-        void runSettlement(phase.plan, [...completed]);
+        const elapsed = saveProgress(queue, cursor, true);
+        void runSettlement(phase.plan, [...completed], elapsed);
         return;
       }
       if (completed.length === 0) {
@@ -790,13 +794,13 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       }
     }
     onClose();
-  }, [checkpointScopeKey, cursor, onClose, phase, queue.length, runSettlement, stopReadingAloud]);
+  }, [cancelPendingAi, checkpointScopeKey, cursor, onClose, phase, queue, runSettlement, saveProgress, stopReadingAloud]);
 
   // 接管 Android 物理返回键与浏览器后退：手机查看来源时先回到冲刺，否则走安全结算/退出
   const backActionRef = useRef<() => void>(() => {});
   backActionRef.current = () => {
     if (splitDocked && isMobileViewport && phase.kind === 'active') {
-      setSplitDocked(false);
+      returnToSprint();
       return;
     }
     if (phase.kind === 'settled') {
@@ -845,23 +849,38 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         showGlobalNotification('warning', t('examSprint.player.sourceUnavailable'));
         return;
       }
+      cancelPendingAi();
       setDockReason('source');
       setSplitDocked(true);
     },
-    [anchorRevealer, primarySourceAnchor, t],
+    [anchorRevealer, cancelPendingAi, primarySourceAnchor, t],
   );
 
   const handleAskAi = useCallback(() => {
-    if (!currentItem) return;
+    if (!currentItem || pendingAiRef.current) return;
     stopReadingAloud();
+    const controller = new AbortController();
+    pendingAiRef.current = controller;
+    setDockReason('ai-pending');
+    setSplitDocked(true);
     dispatchAppEvent(APP_EVENTS.PREFILL_CHAT_INPUT, {
       content: buildAskAiPrompt(currentItem, t),
       autoSend: false,
       newSession: true,
+      signal: controller.signal,
+      onPrefillResult: (ok) => {
+        if (controller.signal.aborted || pendingAiRef.current !== controller) return;
+        pendingAiRef.current = null;
+        setDockReason(ok ? 'ai' : 'ai-failed');
+        // Displaying the prompt can expose the answer, even before a message is sent.
+        const ids = aiHelpItemIdsRef.current;
+        if (ok && ids && !ids.includes(currentItem.sprintItemId)) {
+          aiHelpItemIdsRef.current = [...ids, currentItem.sprintItemId];
+          flushActiveCheckpoint();
+        }
+      },
     });
-    setDockReason('ai');
-    setSplitDocked(true);
-  }, [currentItem, stopReadingAloud, t]);
+  }, [currentItem, flushActiveCheckpoint, stopReadingAloud, t]);
 
   const handleToggleTts = useCallback(() => {
     if (!currentItem) return;
@@ -890,6 +909,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 
   const handleUndo = useCallback(() => {
     if (phase.kind !== 'active' || submittingRating || undoStack.length === 0) return;
+    if (pendingAiRef.current || dockReason === 'ai-failed') returnToSprint();
     stopReadingAloud();
     const prev = undoStack[undoStack.length - 1]!;
     setUndoStack((stack) => stack.slice(0, -1));
@@ -913,24 +933,15 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
     setSelectedOptionKeys(prev.selectedOptionKeys);
     setScratchpadText(prev.scratchpadText);
     setRevealed(true);
-    const currentElapsed = Math.max(
-      0,
-      Math.floor((Date.now() - sessionStartedAtRef.current) / 1000),
-    );
-    saveSprintCheckpoint(checkpointScopeKey, {
-      plan: phase.plan,
-      queue: prev.queue,
-      cursor: prev.cursor,
-      completedRecords: [...prev.completedRecords],
-      elapsedSeconds: currentElapsed,
-    });
-  }, [checkpointScopeKey, phase, stopReadingAloud, submittingRating, undoStack]);
+    saveProgress(prev.queue, prev.cursor);
+  }, [dockReason, phase, returnToSprint, saveProgress, stopReadingAloud, submittingRating, undoStack]);
 
   const handleRate = useCallback(
     async (rating: SprintRating) => {
       if (phase.kind !== 'active' || !currentEntry || !currentItem || !revealed
         || submittingRating || ratedEntryRef.current === currentEntry.entryKey) return;
       ratedEntryRef.current = currentEntry.entryKey;
+      if (pendingAiRef.current || dockReason === 'ai-failed') returnToSprint();
       stopReadingAloud();
       flashRating(rating);
       setSubmittingRating(true);
@@ -1014,23 +1025,13 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       }
 
       const nextCursor = cursor + 1;
-      const currentElapsed = Math.max(
-        0,
-        Math.floor((Date.now() - sessionStartedAtRef.current) / 1000),
-      );
-      saveSprintCheckpoint(checkpointScopeKey, {
-        plan: phase.plan,
-        queue: nextQueue,
-        cursor: nextCursor,
-        completedRecords: nextRecords,
-        elapsedSeconds: currentElapsed,
-      });
+      const elapsed = saveProgress(nextQueue, nextCursor);
 
       setUndoStack((prev) => [...prev.slice(-19), undoEntry]);
       setSubmittingRating(false);
 
       if (nextCursor >= nextQueue.length) {
-        await runSettlement(phase.plan, nextRecords);
+        await runSettlement(phase.plan, nextRecords, elapsed);
         return;
       }
 
@@ -1041,15 +1042,17 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       setScratchpadText('');
     },
     [
-      checkpointScopeKey,
       currentEntry,
       currentItem,
       cursor,
+      dockReason,
       flashRating,
       phase,
       queue,
       revealed,
+      returnToSprint,
       runSettlement,
+      saveProgress,
       scratchpadText,
       selectedOptionKeys,
       stopReadingAloud,
@@ -1077,7 +1080,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       if (event.key === 'Escape') {
         event.preventDefault();
         if (splitDocked && isMobileViewport && phase.kind === 'active') {
-          setSplitDocked(false);
+          returnToSprint();
         } else {
           handleExitRequest();
         }
@@ -1160,6 +1163,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       phase.kind,
       primarySourceAnchor,
       revealed,
+      returnToSprint,
       splitDocked,
       submittingRating,
       suggestedRating,
@@ -1221,9 +1225,23 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 
   const progressPct =
     queue.length > 0 ? Math.min(100, Math.round((cursor / queue.length) * 100)) : 0;
+  const resumedBadge = resumedFromCheckpoint && (
+    <span
+      data-testid="sprint-resumed-badge"
+      className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary"
+    >
+      {t('examSprint.player.resumedBadge')}
+    </span>
+  );
 
   // In the mobile shell the return bar takes a row below the source view.
   const mobileDocked = splitDocked && isMobileViewport && phase.kind === 'active' && !!currentItem;
+  const dockLabel = {
+    source: t('examSprint.player.viewingSourceReturn'),
+    'ai-pending': t('examSprint.player.prefillPending', { index: cursor + 1 }),
+    'ai-failed': t('examSprint.player.prefillFailed'),
+    ai: t('examSprint.player.viewingAiReturn'),
+  }[dockReason];
   const content = mobileDocked ? (
     <div
       role="region"
@@ -1238,19 +1256,28 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         type="button"
         variant="ghost"
         data-testid="sprint-return-from-source"
-        onClick={() => setSplitDocked(false)}
+        onClick={returnToSprint}
         className="!h-auto flex min-h-[44px] min-w-0 flex-1 items-center justify-start gap-2 rounded-xl px-1.5 text-left text-xs font-medium text-foreground transition-colors active:opacity-80"
       >
         <ArrowUUpLeft size={15} weight="bold" className="shrink-0 text-primary" aria-hidden="true" />
-        <span className="truncate">
-          {dockReason === 'ai'
-            ? t('examSprint.player.viewingAiReturn', { defaultValue: '正在向 AI 提问 · 回到冲刺' })
-            : t('examSprint.player.viewingSourceReturn', { defaultValue: '正在查看来源 · 回到冲刺' })}
+        <span className="min-w-0 whitespace-normal" aria-live="polite">
+          {dockLabel}
         </span>
         <span className="ml-auto shrink-0 font-mono text-2xs tabular-nums text-muted-foreground">
           {cursor + 1} / {queue.length}
         </span>
       </DsButton>
+      {dockReason === 'ai-failed' && (
+        <DsButton
+          type="button"
+          variant="ghost"
+          data-testid="sprint-retry-ai"
+          onClick={handleAskAi}
+          className="min-h-[44px] shrink-0 text-xs text-primary"
+        >
+          {t('examSprint.player.retry')}
+        </DsButton>
+      )}
       <DsButton
         type="button"
         variant="ghost"
@@ -1299,6 +1326,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                     >
                       {modalityBadgeLabel}
                     </span>
+                    {resumedBadge}
                     <span
                       data-testid="sprint-progress-ordinal"
                       className="shrink-0 font-mono tabular-nums text-muted-foreground"
@@ -1359,7 +1387,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                   variant="ghost"
                   size="sm"
                   data-testid="sprint-restore-fullscreen"
-                  onClick={() => setSplitDocked(false)}
+                  onClick={returnToSprint}
                   className="min-h-[36px] shrink-0 gap-1.5 rounded-lg border border-border/35 bg-card/80 px-2.5 text-xs font-medium text-foreground hover:bg-muted/60"
                 >
                   <ArrowsOutSimple size={14} aria-hidden="true" />
@@ -1388,14 +1416,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                     </span>
                   ) : null}
 
-                  {resumedFromCheckpoint ? (
-                    <span
-                      data-testid="sprint-resumed-badge"
-                      className="rounded bg-primary/10 px-1.5 py-0.5 text-2xs font-medium text-primary"
-                    >
-                      {t('examSprint.player.resumedBadge', { defaultValue: '已续接进度' })}
-                    </span>
-                  ) : null}
+                  {resumedBadge}
 
                   {countdownBadge ? (
                     <span className="inline-flex items-center gap-1 text-muted-foreground">
@@ -1478,9 +1499,11 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                 variant="ghost"
                 onClick={() => {
                   if (phase.settlementRetry) {
-                    void runSettlement(phase.settlementRetry.plan, phase.settlementRetry.records);
+                    const { plan, records, elapsed } = phase.settlementRetry;
+                    void runSettlement(plan, records, elapsed);
                   } else {
-                    setReloadNonce((n) => n + 1);
+                    // Retrying the same launch must keep its preloaded plan.
+                    setRetryNonce((n) => n + 1);
                   }
                 }}
                 className="!h-auto min-h-[44px] gap-1.5 rounded-lg !border-transparent !bg-primary px-4 py-2 text-xs font-medium !text-primary-foreground hover:!bg-primary/90 active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
@@ -1647,10 +1670,17 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                   size="sm"
                   data-testid="sprint-ask-ai"
                   onClick={handleAskAi}
+                  aria-busy={dockReason === 'ai-pending'}
                   className="lg:h-9 gap-1.5 rounded-lg border border-primary/30 bg-primary/[0.06] px-2.5 text-xs font-medium text-primary hover:bg-primary/[0.12]"
                 >
                   <ChatCircleText size={13} weight="bold" aria-hidden="true" />
-                  <span>{t('examSprint.player.askAiExplain', { defaultValue: '问 AI 讲透' })}</span>
+                  <span aria-live="polite">
+                    {dockReason === 'ai-failed'
+                      ? t('examSprint.player.prefillRetry')
+                      : dockReason === 'ai-pending'
+                        ? t('examSprint.player.prefillLoading')
+                        : t('examSprint.player.askAiExplain')}
+                  </span>
                 </DsButton>
               </div>
             </div>

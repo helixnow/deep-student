@@ -604,6 +604,13 @@
   color: hsl(var(--foreground));
 }
 
+.ds-pdf__scanned-banner.ds-pdf__annotation-error {
+  height: auto;
+  flex-shrink: 0;
+  padding-block: 4px;
+  overflow-wrap: anywhere;
+}
+
 .ds-pdf__scanned-banner-text {
   flex: 1;
   min-width: 0;
@@ -617,6 +624,30 @@
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.ds-pdf__scanned-banner.ds-pdf__ocr-banner {
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  height: auto;
+  padding-block: 4px;
+}
+
+.ds-pdf__ocr-banner .ds-pdf__scanned-banner-text {
+  flex-basis: 12em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ds-pdf__ocr-banner .ds-pdf__scanned-banner-actions {
+  margin-inline-start: auto;
+}
+
+@media (pointer: coarse) {
+  .ds-pdf__ocr-banner .ds-pdf__scanned-banner-actions button {
+    min-width: var(--touch-target-size);
+    min-height: var(--touch-target-size);
+  }
 }
 
 .ds-pdf__highlight-mode-bar {
@@ -1009,11 +1040,15 @@
 }
 
 .ds-highlight-menu--action {
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   max-width: min(320px, calc(100vw - 24px));
 }
 
 .ds-highlight-menu__row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -1029,7 +1064,7 @@
   gap: 6px;
   padding-top: 6px;
   border-top: 1px solid hsl(var(--border) / 0.35);
-  min-width: 220px;
+  min-width: min(220px, 100%);
 }
 
 .ds-highlight-popover-comment {
@@ -1310,6 +1345,8 @@
   transition: opacity .15s ease, background .15s ease;
 }
 
+.ds-highlight-item:focus-within .ds-highlight-edit,
+.ds-highlight-item:focus-within .ds-highlight-delete,
 .ds-highlight-item:hover .ds-highlight-edit,
 .ds-highlight-item:hover .ds-highlight-delete {
   opacity: 1;
@@ -2402,8 +2439,7 @@
 
 @media (pointer: coarse) and (max-width: 479.98px) {
   .ds-pdf__toolbar {
-    overflow-x: auto;
-    overflow-y: hidden;
+    overflow: auto hidden;
   }
 
   .ds-pdf__toolbar > :first-child {
@@ -2609,14 +2645,15 @@
   z-index: 140;
   box-sizing: border-box;
   max-width: calc(100% - 24px);
+  max-height: calc(100% - var(--ds-pdf-toolbar-h) - var(--ds-pdf-progress-h) - var(--ds-pdf-safe-bottom) - 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 6px 10px;
   padding: 8px 12px;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
   border-radius: 12px;
   background: hsl(var(--popover));
   border: 1px solid hsl(var(--border));
@@ -2648,6 +2685,7 @@
 
 .ds-pdf__highlight-bar--column {
   flex-direction: column;
+  justify-content: flex-start;
   flex-wrap: nowrap;
   align-items: stretch;
 }

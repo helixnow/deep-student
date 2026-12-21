@@ -1,5 +1,5 @@
 // RUST-FIX(RF-W35-config-schema-form): Rust 版插件配置是写死的 iLink 字段，不能按可序列化 Schemastery schema 生成表单。
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { DsButton } from '@/components/ui/DsButton';
@@ -25,6 +25,8 @@ export interface ConfigFormProps {
   /** 读取时的修订号；保存原样带回，Host 用它做并发检查。 */
   revision: PluginConfigRevision;
   saving?: boolean;
+  reloading?: boolean;
+  reloadError?: string;
   /** 修订号冲突：保留草稿，提示重新读取。 */
   conflict?: boolean;
   /** 保存失败或冲突的说明（来自 Host）。 */
@@ -68,6 +70,8 @@ export function ConfigForm({
   values,
   revision,
   saving = false,
+  reloading = false,
+  reloadError,
   conflict = false,
   message,
   issues: hostIssues,
@@ -83,9 +87,27 @@ export function ConfigForm({
     numberTexts(form.fields, pluginConfigValues(form, values)),
   );
   const [localIssues, setLocalIssues] = useState<readonly PluginConfigIssue[]>([]);
+  const edits = useRef(new Map<string, { kind: PluginConfigField['kind']; value: unknown }>());
+  const busy = saving || reloading;
+  const canSave = !busy && !(conflict && onReload);
 
-  useEffect(() => {
+  const reload = () => {
+    // Only reapply explicit edits. Other fields (including unsupported ones) come from the latest read.
+    const original = pluginConfigValues(form, values);
+    edits.current.clear();
+    for (const { key, kind } of form.fields) {
+      if (!Object.is(draft[key], original[key])) edits.current.set(key, { kind, value: draft[key] });
+    }
+    onReload?.();
+  };
+
+  useLayoutEffect(() => {
     const next = pluginConfigValues(form, values);
+    for (const { key, kind } of form.fields) {
+      const edit = edits.current.get(key);
+      if (edit?.kind === kind) next[key] = edit.value;
+    }
+    edits.current.clear();
     setDraft(next);
     setNumberDraft(numberTexts(form.fields, next));
     setLocalIssues([]);
@@ -105,7 +127,7 @@ export function ConfigForm({
   };
 
   const submit = () => {
-    if (saving) return;
+    if (!canSave) return;
     const issues = validatePluginConfig(form, draft);
     setLocalIssues(issues);
     if (issues.length) return;
@@ -117,16 +139,16 @@ export function ConfigForm({
     const descriptionId = `${inputId}-description`;
     const error = fieldErrors.get(field.key);
     const errorId = error ? `${inputId}-error` : undefined;
-    const describedBy = [descriptionId, errorId].filter(Boolean).join(' ') || undefined;
     const value = draft[field.key];
     const defaultHint = field.defaultValue !== undefined
       ? t('config.default', { value: String(field.defaultValue) })
       : undefined;
     const title = field.description || field.key;
     const description = [field.description ? field.key : undefined, defaultHint].filter(Boolean).join(' · ');
+    const describedBy = [description && descriptionId, errorId].filter(Boolean).join(' ') || undefined;
 
     return (
-      <div key={field.key} data-config-field={field.key} data-kind={field.kind}>
+      <div key={field.key} data-config-field={field.key} data-kind={field.kind} className="[&_p]:!line-clamp-none">
         {field.kind === 'boolean' ? (
           <SettingRow title={title} description={description}>
             <Checkbox
@@ -134,12 +156,12 @@ export function ConfigForm({
               aria-invalid={error ? true : undefined}
               aria-describedby={errorId}
               checked={value === true}
-              disabled={saving}
+              disabled={busy}
               onCheckedChange={(checked) => update(field.key, checked === true)}
             />
           </SettingRow>
         ) : (
-        <SettingRow title={`${title}${field.required ? ' *' : ''}`} description={description} controlClassName="md:max-w-[50%]">
+        <SettingRow title={`${title}${field.required ? ' *' : ''}`} description={description} controlClassName="[@container_(min-width:600px)]:!max-w-[50%]">
           <label htmlFor={inputId} className="sr-only">{title}{field.required ? ' *' : ''}</label>
 
         {field.kind === 'enum' ? (
@@ -147,18 +169,18 @@ export function ConfigForm({
             ariaLabel={title}
             value={encodeOption((value ?? field.defaultValue) as string | number | boolean)}
             onValueChange={(next) => update(field.key, decodeOption(next))}
-            options={field.options.map((option) => ({ value: encodeOption(option.value), label: option.label, disabled: saving }))}
+            options={field.options.map((option) => ({ value: encodeOption(option.value), label: option.label, disabled: busy }))}
             size="compact"
             stretch
             className="w-full max-w-full flex-wrap"
-            itemClassName={`!h-auto min-h-7 min-w-0 max-w-full flex-auto whitespace-normal break-words py-1.5 [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] ${error ? 'ring-1 ring-destructive' : ''}`}
+            itemClassName={`!h-auto min-h-7 min-w-0 max-w-full flex-auto py-1.5 [&_.study-shell-segmented-label]:!whitespace-normal [@media(pointer:coarse)]:!min-h-[var(--touch-target-size)] ${error ? 'ring-1 ring-destructive' : ''}`}
           />
         ) : null}
 
         {field.kind === 'string' ? (
           <Input
             id={inputId}
-            disabled={saving}
+            disabled={busy}
             data-config-input={field.key}
             value={typeof value === 'string' ? value : ''}
             onChange={(event) => update(field.key, event.target.value)}
@@ -170,13 +192,13 @@ export function ConfigForm({
         {field.kind === 'number' ? (
           <Input
             id={inputId}
-            disabled={saving}
+            disabled={busy}
             data-config-input={field.key}
             type="number"
             inputMode="decimal"
             min={field.min}
             max={field.max}
-            step={field.step}
+            step={field.step ?? 'any'}
             value={numberDraft[field.key] ?? ''}
             onChange={(event) => {
               const text = event.target.value;
@@ -205,12 +227,13 @@ export function ConfigForm({
   return (
     <form
       aria-label={t('config.title', { id: pluginId })}
+      aria-busy={busy}
       data-testid="plugin-config-form"
       onSubmit={(event) => {
         event.preventDefault();
         submit();
       }}
-      className="space-y-6"
+      className="min-w-0 space-y-6 [overflow-wrap:anywhere]"
     >
       {form.fields.length ? null : <p className="text-sm text-muted-foreground">{t('config.empty')}</p>}
 
@@ -225,9 +248,10 @@ export function ConfigForm({
       {conflict ? (
         <div role="alert" data-testid="plugin-config-conflict" className="space-y-2 rounded-md border border-warning/30 bg-warning/10 p-3 text-sm text-warning">
           <p>{t('config.conflict')}</p>
+          {reloadError && <p className="text-destructive [overflow-wrap:anywhere]">{reloadError}</p>}
           {onReload ? (
-            <DsButton type="button" variant="outline" size="sm" className="[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]" onClick={onReload} disabled={saving}>
-              {t('config.retry')}
+            <DsButton type="button" variant="outline" size="sm" className="[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]" onClick={reload} disabled={busy}>
+              {t(reloading ? 'config.loading' : 'config.retry')}
             </DsButton>
           ) : null}
         </div>
@@ -249,7 +273,7 @@ export function ConfigForm({
               {t('config.cancel')}
             </DsButton>
           ) : null}
-          <DsButton type="submit" size="sm" className="[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]" disabled={saving}>
+          <DsButton type="submit" size="sm" className="[@media(pointer:coarse)]:!min-h-[var(--touch-target-size)]" disabled={!canSave}>
             {saving ? t('config.saving') : t('config.save')}
           </DsButton>
         </div>

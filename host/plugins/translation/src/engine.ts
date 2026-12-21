@@ -32,15 +32,29 @@ function isFailure(error: unknown): error is StreamFailure {
 }
 
 async function runInner(request: TranslationRequest, host: TranslationHost): Promise<TranslationResponse | null> {
-  if (!trim(request.text)) throw new TranslationFailure('翻译文本不能为空', 'empty_text', false);
+  const body = trim(request.text);
+  if (!body) throw new TranslationFailure('翻译文本不能为空', 'empty_text', false);
   const chars = charLength(request.text);
   if (chars > 100_000) throw new TranslationFailure(`翻译文本过长（当前 ${chars} 字符，最大 100000 字符）`, 'text_too_long', false);
   const detected = request.src_lang === 'auto' ? detectSourceLang(request.text) : undefined;
   const system = buildSystemPrompt(request);
   await host.open();
-  const segments = chars >= 4000 ? buildSegments(request.text, 2000) : [{ content: request.text, separator: '' }];
+  // A leading CR in a blank CRLF paragraph would otherwise become a request of its own.
+  const longDocument = chars >= 4000;
+  const segments = longDocument ? buildSegments(body, 2000) : [{ content: request.text, separator: '' }];
   const total = segments.length;
   const segmented = total > 1;
+  const start = longDocument ? request.text.indexOf(body) : 0;
+  const prefix = request.text.slice(0, start);
+  const suffix = longDocument ? request.text.slice(start + body.length) : '';
+  for (let i = 1; i < total; i++) {
+    const current = segments[i]!;
+    const indentation = current.content.match(/^\p{White_Space}+/u)?.[0];
+    if (indentation) {
+      segments[i - 1]!.separator += indentation;
+      current.content = current.content.slice(indentation.length);
+    }
+  }
   const parts: Array<{ text: string; separator: string }> = [];
   let charCount = 0, wordCount = 0, lastNonwhite = false, first = true;
   const deadline = host.nowMs() + 600_000;
@@ -59,8 +73,12 @@ async function runInner(request: TranslationRequest, host: TranslationHost): Pro
   for (let index = 0; index < total; index++) {
     if (await host.pendingCancel()) { host.emit({ type: 'cancelled' }); return null; }
     const segment = segments[index]!;
+    // A hard split may leave a space, a line break or the CR of a CRLF in the prompt.
+    // Carry that boundary outside the provider so trimming each translation cannot join words.
+    const content = index + 1 < total ? trimEnd(segment.content) : segment.content;
+    const separator = segment.content.slice(content.length) + segment.separator;
     const previous = parts.length ? tailChars(trimEnd(parts[parts.length - 1]!.text), 240) : undefined;
-    const user = segmented ? buildSegmentPrompt(request, segment.content, index + 1, total, previous || undefined) : buildUserPrompt(request, request.text);
+    const user = segmented ? buildSegmentPrompt(request, content, index + 1, total, previous || undefined) : buildUserPrompt(request, content);
     let attempt = 0;
     let translated = '';
     for (;;) {
@@ -70,9 +88,9 @@ async function runInner(request: TranslationRequest, host: TranslationHost): Pro
       let accumulated = '';
       let failure: StreamFailure;
       try {
-        const status = await host.stream({ system_prompt: system, user_prompt: user, timeout_ms: remaining }, chunk => {
+        const status = await host.stream({ system_prompt: system, user_prompt: user, timeout_ms: remaining, segmented }, chunk => {
           accumulated += chunk;
-          emitChunk(chunk, index, first ? detected : undefined);
+          emitChunk(first ? prefix + chunk : chunk, index, first ? detected : undefined);
           first = false;
         });
         if (status === 'cancelled') { host.emit({ type: 'cancelled' }); return null; }
@@ -84,13 +102,17 @@ async function runInner(request: TranslationRequest, host: TranslationHost): Pro
         if (!isFailure(error)) throw error;
         failure = error;
       }
-      if (!failure.retriable || accumulated !== '' || attempt >= 2 || host.nowMs() >= deadline) throw failure;
+      if (!failure.retriable || failure.attemptsExhausted || accumulated !== '' || attempt >= 2 || host.nowMs() >= deadline) throw failure;
       await host.sleep(800);
     }
-    parts.push({ text: translated, separator: segment.separator });
-    if (segmented && index + 1 < total && segment.separator) emitChunk(segment.separator, index);
+    parts.push({ text: translated, separator });
+    if (index + 1 < total && separator) emitChunk(separator, index);
   }
-  const text = segmented ? parts.map((part, i) => trimEnd(part.text) + (i + 1 < total ? part.separator : '')).join('') : parts[0]?.text ?? '';
+  if (suffix) emitChunk(suffix, total - 1);
+  const translatedBody = segmented
+    ? parts.map((part, i) => trimEnd(part.text) + (i + 1 < total ? part.separator : '')).join('')
+    : parts[0]?.text ?? '';
+  const text = prefix + translatedBody + suffix;
   const createdAt = host.timestamp();
   const complete: TranslationEvent = { type: 'complete', id: request.session_id, translated_text: text, created_at: createdAt };
   if (detected !== undefined) complete.detected_lang = detected;

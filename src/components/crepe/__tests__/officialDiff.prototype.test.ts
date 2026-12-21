@@ -1,5 +1,5 @@
 /**
- * TASK009: executable, test-only Milkdown 7.22.1 integration prototype.
+ * TASK009: executable, test-only Milkdown 7.26.1 integration prototype.
  * No mock editor/schema/diff: commands, decorations and uploads run in Crepe.
  * Tests labelled LIMITATION reproduce missing support, not acceptance criteria.
  */
@@ -379,7 +379,7 @@ describe('TASK009 official diff + production Upload pending lifecycle', () => {
     expectDocument(f, candidate);
   });
 
-  it('LIMITATION: uploaded image Markdown reparses with invalid null caption in the official schema', async () => {
+  it('preserves a valid empty caption after upload, parse and review acceptance', async () => {
     const f = await setup(original);
     f.uploads.start([{ name: 'done.png', read: async () => new File(['image'], 'done.png', { type: 'image/png' }) }], { pos: 0 });
     await vi.waitFor(() => expect(imageSources(f.view.state.doc)).toEqual(['notes_assets/done.png']));
@@ -387,12 +387,12 @@ describe('TASK009 official diff + production Upload pending lifecycle', () => {
     const completedBaseline = f.crepe.getMarkdown();
     expect(() => f.view.state.doc.check()).not.toThrow();
     const parsed = f.parse(completedBaseline)!;
-    expect(parsed.firstChild?.attrs.caption).toBeNull();
-    expect(() => parsed.check()).toThrow('Expected value of type string for attribute caption');
+    expect(parsed.firstChild?.attrs.caption).toBe('');
+    expect(() => parsed.check()).not.toThrow();
     const withImage = completedBaseline.replace('Alpha old.', 'Alpha fresh.');
     f.start(withImage);
     f.commands.call(acceptAllDiffsCmd.key);
-    expect(() => f.view.state.doc.check()).toThrow('Expected value of type string for attribute caption');
+    expect(() => f.view.state.doc.check()).not.toThrow();
     expect(imageSources(f.view.state.doc)).toEqual(['notes_assets/done.png']);
   });
 

@@ -287,10 +287,11 @@ export function normalizeNavigationInput(
   if (looksLikeLocalAddress(trimmed)) {
     return `http://${trimmed}`;
   }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+  // A dotted hostname with a numeric port also matches the scheme grammar.
   if (looksLikeHostOrIp(trimmed)) {
     return `https://${trimmed}`;
   }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
   const encoded = encodeURIComponent(trimmed);
   return searchEngineTemplate.includes('{{query}}')
     ? searchEngineTemplate.replace('{{query}}', encoded)
@@ -641,7 +642,11 @@ export async function listTabs(sessionId: string): Promise<BrowserTabInfo[]> {
     .filter((tab): tab is BrowserTabInfo => tab !== null);
 }
 
-export async function newTab(sessionId: string, url: string): Promise<BrowserTabInfo> {
+export async function newTab(
+  sessionId: string,
+  url: string,
+  opts?: { fromAgent?: boolean },
+): Promise<BrowserTabInfo> {
   const trimmed = url.trim();
   const normalized = trimmed === '' || trimmed === 'about:blank'
     ? 'about:blank'
@@ -649,27 +654,20 @@ export async function newTab(sessionId: string, url: string): Promise<BrowserTab
   const raw = await invokeBrowser<unknown>('browser_new_tab', {
     sessionId,
     url: normalized,
+    ...(opts?.fromAgent != null ? { fromAgent: opts.fromAgent } : {}),
   });
-  return (
-    parseBrowserTabInfo(raw) ?? {
-      tabId: 'default',
-      url: normalized,
-      title: '',
-      active: true,
-    }
-  );
+  const tab = parseBrowserTabInfo(raw);
+  if (!tab) throw new BrowserApiError('browser_new_tab', browserMessages.commandFailed('browser_new_tab'));
+  return tab;
 }
 
 export async function switchTab(sessionId: string, tabId: string): Promise<BrowserTabInfo> {
   const raw = await invokeBrowser<unknown>('browser_switch_tab', { sessionId, tabId });
-  return (
-    parseBrowserTabInfo(raw) ?? {
-      tabId,
-      url: '',
-      title: '',
-      active: true,
-    }
-  );
+  const tab = parseBrowserTabInfo(raw);
+  if (tab?.tabId !== tabId) {
+    throw new BrowserApiError('browser_switch_tab', browserMessages.commandFailed('browser_switch_tab'));
+  }
+  return tab;
 }
 
 export async function closeTab(sessionId: string, tabId: string): Promise<unknown> {
@@ -719,8 +717,13 @@ export async function extractContent(
 export async function savePageToVfs(
   sessionId: string,
   folderId?: string | null,
+  isCurrentPage?: () => boolean,
 ): Promise<BrowserSavePageResult> {
   await ensureGatesOpen('browser_save_page_to_vfs');
+  // The host takes the *active* page of this session when invoked.
+  if (isCurrentPage && !isCurrentPage()) {
+    throw new BrowserApiError('browser_save_page_to_vfs', browserMessages.operationFailed(), 'BROWSER_PAGE_CHANGED');
+  }
   const raw = await invokeBrowser<unknown>('browser_save_page_to_vfs', {
     sessionId,
     ...(folderId != null ? { folderId } : {}),

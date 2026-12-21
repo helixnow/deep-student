@@ -78,6 +78,7 @@ export interface TranslationVersionEntry {
   domain: string;
   glossary?: Array<[string, string]>;
   customPrompt?: string;
+  manuallyEdited?: boolean;
   savedAt: number;
 }
 
@@ -153,6 +154,7 @@ function sanitizeVersionHistory(value: unknown): TranslationVersionEntry[] {
       domain: typeof rec.domain === 'string' && rec.domain ? rec.domain : 'general',
       ...(glossary ? { glossary } : {}),
       ...(customPrompt ? { customPrompt } : {}),
+      ...(rec.manuallyEdited === true ? { manuallyEdited: true } : {}),
       savedAt: typeof rec.savedAt === 'number' && Number.isFinite(rec.savedAt) ? rec.savedAt : 0,
     });
     if (entries.length >= MAX_TRANSLATION_VERSION_HISTORY) break;
@@ -183,6 +185,7 @@ export function pushTranslationVersion(
     top.domain === entry.domain &&
     JSON.stringify(top.glossary) === JSON.stringify(entry.glossary) &&
     top.customPrompt === entry.customPrompt &&
+    top.manuallyEdited === entry.manuallyEdited &&
     top.sourceHash === entry.sourceHash
   ) {
     return [{ ...top, savedAt: entry.savedAt }, ...history.slice(1)].slice(
@@ -568,6 +571,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 
   // 左栏状态（session 优先，其次本地恢复快照/持久化偏好）
   const [sourceText, setSourceText] = useState(initialSession?.sourceText || '');
+  const [isComposingSource, setIsComposingSource] = useState(false);
   const [srcLang, setSrcLang] = useState(initialEffectiveSrcLang);
   const [tgtLang, setTgtLang] = useState(initialEffectiveTgtLang);
   const [customPrompt, setCustomPrompt] = useState('');
@@ -598,7 +602,19 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   const isPromptCustomized = isPromptCustomizedBy(customPrompt, knownDefaultPrompts);
 
   const persistTimerRef = useRef<number | null>(null);
+  // 异步拖入只对尚未被手动编辑、清空或替换的原文有效。
+  const fileReadSeqRef = useRef(0);
+  // A new file supersedes even a settled result whose await continuation has not run yet.
+  // Normal typing during translation still preserves the result and its original provenance.
+  const documentRevisionRef = useRef(0);
+  const [isImporting, setIsImporting] = useState(false);
+  const invalidateFileRead = useCallback(() => {
+    fileReadSeqRef.current++;
+    setIsImporting(false);
+  }, []);
   useEffect(() => () => {
+    fileReadSeqRef.current++;
+    documentRevisionRef.current++;
     if (persistTimerRef.current !== null) {
       window.clearTimeout(persistTimerRef.current);
       persistTimerRef.current = null;
@@ -622,7 +638,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   // 右栏状态
   const [isEditingTranslation, setIsEditingTranslation] = useState(false);
   const [editedTranslation, setEditedTranslation] = useState('');
-  const [hasManualEdits, setHasManualEdits] = useState(false);
   const [pendingOverwriteConfirm, setPendingOverwriteConfirm] = useState(false);
   const [versionHistory, setVersionHistory] = useState<TranslationVersionEntry[]>(
     () => initialPersistedState?.versionHistory ?? [],
@@ -655,7 +670,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 
   // 错误状态管理
   const [translationError, setTranslationError] = useState<string | null>(null);
-  const [isRetrying, setIsRetrying] = useState(false);
   const [verbatimOutputWarning, setVerbatimOutputWarning] = useState(false);
   const [mismatchBannerDismissed, setMismatchBannerDismissed] = useState(false);
 
@@ -671,7 +685,8 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   };
   const latestStateForPersistRef = useRef(currentSessionValues);
   latestStateForPersistRef.current = currentSessionValues;
-  const latestTranslatedForPersistRef = useRef<string | undefined>(undefined);
+  // 只有重开、完整终态、主动编辑或回滚才更新已确认正文。流式预览不能进入自动保存。
+  const confirmedTranslatedRef = useRef(initialSession?.translatedText || '');
 
   // 跟踪用户在本会话中显式点选或回滚的正式度，防止异步 VFS 刷新/自动重命名把 'formal' 回滚回 'auto'
   const localFormalityOverrideRef = useRef<{
@@ -774,7 +789,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         domain: patch?.domain ?? domainRef.current,
         glossary: patch?.glossary ?? latestStateForPersistRef.current.glossary,
         sourceText: patch?.sourceText ?? latestStateForPersistRef.current.sourceText,
-        translatedText: patch?.translatedText ?? latestTranslatedForPersistRef.current ?? '',
+        translatedText: patch?.translatedText ?? confirmedTranslatedRef.current,
         ...(resolvedMeta ? { lastTranslatedMeta: resolvedMeta } : {}),
         updatedAt: Date.now(),
       });
@@ -888,7 +903,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     updateWorkbenchPrefs({ formality: value });
     currentDirtySnapshotRef.current = translationDirtySnapshot({
       sourceText: latestStateForPersistRef.current.sourceText,
-      translatedText: latestTranslatedForPersistRef.current ?? '',
+      translatedText: confirmedTranslatedRef.current,
       srcLang: latestStateForPersistRef.current.srcLang,
       tgtLang: latestStateForPersistRef.current.tgtLang,
       formality: value,
@@ -994,11 +1009,18 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   }, [showPromptEditor, dstuMode.resourceId]);
 
   // 使用流式状态
-  const translatedText = translationStream.translatedText;
-  const isTranslating = translationStream.isTranslating;
-  const setTranslatedText = translationStream.setTranslatedText;
-  const streamError = translationStream.error;
-  const isPartialResult = translationStream.isPartialResult;
+  const {
+    isTranslating,
+    isPartialResult,
+    setTranslatedText,
+    startTranslation,
+    cancelTranslation,
+    resetState: resetTranslation,
+    error: streamError,
+  } = translationStream;
+  const translatedText = isTranslating || isPartialResult
+    ? translationStream.translatedText
+    : translationStream.translatedText || confirmedTranslatedRef.current;
 
   // 检测语言回显：优先后端事件（协议扩展点），否则前端启发式。
   // 原文清空后一律视为「未检测」，避免残留上一轮流式检测结果误导交换语向
@@ -1006,9 +1028,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     () => (srcLang === 'auto' ? detectLanguageHeuristic(sourceText) : null),
     [srcLang, sourceText]
   );
-  const detectedLang = sourceText.trim()
-    ? (translationStream.detectedLang ?? heuristicDetectedLang)
-    : null;
+  const detectedLang = translationStream.detectedSource === sourceText && srcLang === 'auto'
+    ? translationStream.detectedLang ?? heuristicDetectedLang
+    : heuristicDetectedLang;
 
   // 持久化侧快照同样走 resolveSessionPrefs：新建空翻译按偏好回填语向后，
   // 状态与持久化快照仍一致，不会一打开就误报 dirty
@@ -1029,10 +1051,8 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       domain: initialEffectiveDomain,
     }),
   );
-  const syncedInitialTranslatedRef = useRef(initialSession?.translatedText || '');
   const currentDirtySnapshotRef = useRef(persistedDirtySnapshotRef.current);
-  const confirmedTranslation = translatedText || syncedInitialTranslatedRef.current;
-  const translatedTextForDirty = isEditingTranslation ? editedTranslation : confirmedTranslation;
+  const translatedTextForDirty = isEditingTranslation ? editedTranslation : confirmedTranslatedRef.current;
   currentDirtySnapshotRef.current = translationDirtySnapshot({
     sourceText,
     translatedText: translatedTextForDirty,
@@ -1055,8 +1075,17 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     persistedDirtySnapshotRef.current = translationDirtySnapshot(session);
   }, []);
 
-  // 原文/设置的自动保存只带上已确认的译文，未提交的精修稿仍可按 Esc 取消。
-  latestTranslatedForPersistRef.current = confirmedTranslation;
+  const buildEditedMeta = useCallback((text: string, now: number): TranslationSyncedMeta | undefined => {
+    if (!text.trim()) return undefined;
+    const latest = latestStateForPersistRef.current;
+    return {
+      ...latest,
+      sourceHash: computeTranslationSourceHash(latest.sourceText),
+      domain: domainRef.current,
+      manuallyEdited: true,
+      translatedAt: now,
+    };
+  }, []);
 
   // 「保存并关闭」：把当前工作台状态整体落盘（与 dirty 快照同源，
   // 保存成功后 dirty 消除、关窗放行）。闭包经 ref 每帧更新，注册保持稳定。
@@ -1071,9 +1100,12 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       formality: latestFormality,
       glossary: latestGlossary,
     } = latestStateForPersistRef.current;
-    const latestTranslatedText = includeEdits && isEditingTranslation
-      ? editedTranslation
-      : latestTranslatedForPersistRef.current ?? confirmedTranslation;
+    if (includeEdits && persistTimerRef.current !== null) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
+    }
+    const saveEdits = includeEdits && isEditingTranslation;
+    const latestTranslatedText = saveEdits ? editedTranslation : confirmedTranslatedRef.current;
     const sessionToSave: TranslationSession = {
       id: currentSessionIdRef.current || generateTranslationId(),
       sourceText: latestSourceText,
@@ -1085,7 +1117,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       domain: domainRef.current,
       glossary: latestGlossary,
       quality: latestSourceText || latestTranslatedText ? (translationQuality ?? undefined) : undefined,
-      lastTranslatedMeta: lastTranslatedMetaRef.current ?? undefined,
+      lastTranslatedMeta: saveEdits ? buildEditedMeta(editedTranslation, now) : lastTranslatedMetaRef.current ?? undefined,
       createdAt: initialSession?.createdAt || now,
       updatedAt: now,
     };
@@ -1134,7 +1166,8 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     const hasUnsavedEdits =
       isSameSession && currentDirtySnapshotRef.current !== prevPersisted;
     persistedDirtySnapshotRef.current = persistedSnapshotOf(initialSession);
-    if (hasUnsavedEdits) {
+    // 流中保存原文/设置的回执不能覆盖增量缓冲区，也不能把中断预览改成已完成。
+    if (hasUnsavedEdits || (isSameSession && (isTranslating || isPartialResult))) {
       return;
     }
     // 语向/正式度统一解析链：会话缺失的字段（新建空翻译 / 旧版无 meta 文档）
@@ -1266,9 +1299,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     const nextSource = initialSession.sourceText ?? '';
     const nextTranslated = initialSession.translatedText ?? '';
     const nextGlossary = initialSession.glossary || [];
-    syncedInitialTranslatedRef.current = nextTranslated;
+    if (!isSameSession || latestStateForPersistRef.current.sourceText !== nextSource) invalidateFileRead();
+    confirmedTranslatedRef.current = nextTranslated;
     latestStateForPersistRef.current.sourceText = nextSource;
-    latestTranslatedForPersistRef.current = nextTranslated;
     setSourceText(nextSource);
     setTranslatedText(nextTranslated);
     setDomain(nextDomain);
@@ -1304,6 +1337,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     initialSession?.lastTranslatedMeta?.sourceHash,
     initialSession?.lastTranslatedMeta?.tgtLang,
     initialSession?.lastTranslatedMeta?.formality,
+    initialSession?.lastTranslatedMeta?.manuallyEdited,
   ]);
 
   const syncRestoredSigWithPrompt = useCallback(
@@ -1365,35 +1399,55 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     knownDefaultPrompts,
   ]);
 
-  // 字符统计
-  const sourceCharCount = sourceText.length;
+  // 宿主按 Unicode 码点计数。旧资料或双栏交换可能带来超长原文，缩短它时不能删除未编辑的尾段。
+  const sourceCharCount = useMemo(() => Array.from(sourceText).length, [sourceText]);
   const isSourceOverLimit = sourceCharCount > TRANSLATION_MAX_CHARS;
 
-  // Guarded setter: warn & truncate when source text exceeds limit
-  // 编辑原文同时清除旧错误（恢复自动翻译）
-  const handleSetSourceText = useCallback((text: string) => {
+  const handleSetSourceText = useCallback((text: string, fromFile = false) => {
+    if (fromFile && !text.trim()) {
+      showGlobalNotification('warning', t('translation:errors.no_text_in_file'));
+      return false;
+    }
+    const previous = latestStateForPersistRef.current.sourceText;
+    if (text.length > TRANSLATION_MAX_CHARS) {
+      // 大文件只扫描到上限；不要在代理对之间截断或挤掉已有文字。
+      const limit = !fromFile && previous.length > TRANSLATION_MAX_CHARS
+        ? Math.max(TRANSLATION_MAX_CHARS, Array.from(previous).length)
+        : TRANSLATION_MAX_CHARS;
+      let end = 0;
+      let count = 0;
+      for (const char of text) {
+        if (count++ === limit) break;
+        end += char.length;
+      }
+      if (end < text.length) {
+        const max = TRANSLATION_MAX_CHARS.toLocaleString();
+        if (previous || fromFile) {
+          showGlobalNotification('warning', t('translation:errors.edit_too_long', { max }));
+          return false;
+        }
+        showGlobalNotification('warning', t('translation:errors.text_too_long', { max }));
+        text = text.slice(0, end);
+      }
+    }
     setTranslationError(null);
     setVerbatimOutputWarning(false);
     setMismatchBannerDismissed(false);
-    if (text.length > TRANSLATION_MAX_CHARS) {
-      showGlobalNotification('warning', t('translation:errors.text_too_long', {
-        max: TRANSLATION_MAX_CHARS.toLocaleString(),
-      }));
-      const sliced = text.slice(0, TRANSLATION_MAX_CHARS);
-      latestStateForPersistRef.current.sourceText = sliced;
-      setSourceText(sliced);
-      persistLocalDraft({ sourceText: sliced });
-      scheduleSessionPersist();
-      return;
+    invalidateFileRead();
+    if (fromFile && text !== previous) {
+      // A replacement document ends the old request. Keep the last confirmed draft recoverable.
+      documentRevisionRef.current++;
+      resetTranslation();
+      setTranslatedText(confirmedTranslatedRef.current);
+      setPendingOverwriteConfirm(false);
+      setDismissedOutdatedSig(null);
     }
     latestStateForPersistRef.current.sourceText = text;
     setSourceText(text);
     persistLocalDraft({ sourceText: text });
     scheduleSessionPersist();
-  }, [t, scheduleSessionPersist, persistLocalDraft]);
-
-  // 拖拽文件读取的序号守卫：快速连续拖入多个文件时只保留最后一次结果
-  const fileReadSeqRef = useRef(0);
+    return true;
+  }, [t, scheduleSessionPersist, persistLocalDraft, invalidateFileRead, resetTranslation, setTranslatedText]);
 
   // 拖拽文件处理
   const handleFilesDropped = useCallback(async (files: File[]) => {
@@ -1401,7 +1455,8 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 
     const file = files[0]; // 只处理第一个文件
     const fileName = file.name.toLowerCase();
-    const seq = ++fileReadSeqRef.current;
+    invalidateFileRead();
+    const seq = fileReadSeqRef.current;
 
     // ★ 大小校验兜底：浏览器拖拽/点击选择路径不经过原生路径校验，
     // 避免超大文件被 FileReader 整体读入内存
@@ -1413,68 +1468,56 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       return;
     }
 
+    const image = /\.(png|jpg|jpeg|webp)$/.test(fileName);
+    if (!image && !/\.(pdf|docx|txt|md)$/.test(fileName)) {
+      showGlobalNotification('error', t('translation:errors.unsupported_format'));
+      return;
+    }
+    const finish = () => {
+      if (seq === fileReadSeqRef.current) setIsImporting(false);
+    };
+    setIsImporting(true);
+    showGlobalNotification('info', t(image ? 'translation:toast.ocr_processing' : 'translation:toast.parse_processing'));
     try {
-      if (fileName.match(/\.(png|jpg|jpeg|webp)$/)) {
-        // 图片：OCR识别
-        showGlobalNotification('info', t('translation:toast.ocr_processing'));
-        const reader = new FileReader();
-        reader.onload = async (e) => {
-          if (seq !== fileReadSeqRef.current) return; // 已被更新的拖拽覆盖
-          try {
-            const dataUrl = e.target?.result as string;
-            const extracted = await ocrExtractText({ imageBase64: dataUrl });
-            if (seq !== fileReadSeqRef.current) return;
-            handleSetSourceText(cleanOcrText(extracted));
-            showGlobalNotification('success', t('translation:toast.ocr_success'));
-          } catch (error: unknown) {
-            if (seq !== fileReadSeqRef.current) return;
-            const msg = getErrorMessage(error);
-            if (msg === 'OCR_TIMEOUT') {
-              showGlobalNotification('warning', t('translation:toast.ocr_failed', { error: t('translation:errors.ocr_timeout_retry') }));
-            } else {
-              showGlobalNotification('error', t('translation:toast.ocr_failed', { error: msg }));
-            }
+      const reader = new FileReader();
+      reader.onload = async (e) => {
+        if (seq !== fileReadSeqRef.current) return;
+        try {
+          const dataUrl = e.target?.result as string;
+          const extracted = image
+            ? cleanOcrText(await ocrExtractText({ imageBase64: dataUrl }))
+            : await invoke<string>('parse_document_from_base64', {
+                fileName: file.name,
+                base64Content: dataUrl.split(',')[1],
+              });
+          if (seq !== fileReadSeqRef.current) return;
+          if (handleSetSourceText(extracted, true)) {
+            showGlobalNotification('success', t(image ? 'translation:toast.ocr_success' : 'translation:toast.parse_success'));
           }
-        };
-        reader.onerror = () => {
+        } catch (error: unknown) {
           if (seq !== fileReadSeqRef.current) return;
-          showGlobalNotification('error', t('translation:errors.ocr_failed'));
-        };
-        reader.readAsDataURL(file);
-      } else if (fileName.match(/\.(pdf|docx|txt|md)$/)) {
-        // 文档：解析文本
-        showGlobalNotification('info', t('translation:toast.parse_processing'));
-        const reader = new FileReader();
-        reader.onload = async (e) => {
-          if (seq !== fileReadSeqRef.current) return;
-          try {
-            const dataUrl = e.target?.result as string;
-            const base64Content = dataUrl.split(',')[1];
-            // Tauri v2 默认要求 JS 侧以 camelCase 传参（后端未声明 rename_all = "snake_case"）
-            const extracted = await invoke<string>('parse_document_from_base64', {
-              fileName: file.name,
-              base64Content,
-            });
-            if (seq !== fileReadSeqRef.current) return;
-            handleSetSourceText(extracted);
-            showGlobalNotification('success', t('translation:toast.parse_success'));
-          } catch (error: unknown) {
-            if (seq !== fileReadSeqRef.current) return;
-            showGlobalNotification('error', t('translation:toast.parse_failed', { error: getErrorMessage(error) }));
+          const msg = getErrorMessage(error);
+          if (image && msg === 'OCR_TIMEOUT') {
+            showGlobalNotification('warning', t('translation:toast.ocr_failed', { error: t('translation:errors.ocr_timeout_retry') }));
+          } else {
+            showGlobalNotification('error', t(image ? 'translation:toast.ocr_failed' : 'translation:toast.parse_failed', { error: msg }));
           }
-        };
-        reader.onerror = () => {
-          if (seq !== fileReadSeqRef.current) return;
-          showGlobalNotification('error', t('translation:errors.parse_failed'));
-        };
-        reader.readAsDataURL(file);
-      } else {
-        showGlobalNotification('error', t('translation:errors.unsupported_format'));
-      }
+        } finally {
+          finish();
+        }
+      };
+      reader.onerror = () => {
+        if (seq !== fileReadSeqRef.current) return;
+        finish();
+        showGlobalNotification('error', t(image ? 'translation:errors.ocr_failed' : 'translation:errors.parse_failed'));
+      };
+      reader.onabort = finish;
+      reader.readAsDataURL(file);
     } catch (error: unknown) {
+      finish();
       showGlobalNotification('error', getErrorMessage(error));
     }
-  }, [t, handleSetSourceText]);
+  }, [t, handleSetSourceText, invalidateFileRead]);
 
   // ★ A6-06：当前翻译参数的签名（原文哈希+语向+风格参数），用于自动翻译去重与精准过期检测
   const buildTranslationSig = useCallback(
@@ -1500,7 +1543,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     forceOverwriteTranslateRef.current = false;
     saveAsNewVersionIntentRef.current = false;
 
-    if (isEditingTranslation) return;
+    if (isEditingTranslation || isImporting) return;
     // 防止重复调用
     if (isTranslating) {
       console.warn('[Translation] Translation in progress, ignoring duplicate call');
@@ -1520,11 +1563,11 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     }
 
     const activeFormality = latestStateForPersistRef.current.formality;
-    const currentEffectiveTranslation = translatedText || syncedInitialTranslatedRef.current;
+    const currentEffectiveTranslation = confirmedTranslatedRef.current;
 
     // 手工精修保护：已手动编辑过译文时，直接覆盖重译前先请求确认；
     // 「另存新版本」显式归档当前手工稿至版本历史，无需阻塞。
-    if (!forceOverwrite && !isSaveAsNewVersion && hasManualEdits && currentEffectiveTranslation.trim()) {
+    if (!forceOverwrite && !isSaveAsNewVersion && lastTranslatedMetaRef.current?.manuallyEdited && currentEffectiveTranslation.trim()) {
       setPendingOverwriteConfirm(true);
       return;
     }
@@ -1535,7 +1578,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     const snapshotBeforeRetranslate = currentEffectiveTranslation.trim()
       ? currentEffectiveTranslation
       : null;
-    if (snapshotBeforeRetranslate) {
+    // 普通重译成功后才压入历史。显式「另存新版本」则先保存，即使请求中断也保留。
+    const archivePreviousVersion = () => {
+      if (!snapshotBeforeRetranslate) return;
       const prevMeta = lastTranslatedMetaRef.current;
       const snapshotSourceText = prevMeta?.sourceText ?? sourceText;
       const snapshotSourceHash =
@@ -1555,6 +1600,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         domain: prevMeta?.domain ?? domain,
         ...(snapshotGlossary ? { glossary: snapshotGlossary } : {}),
         ...(snapshotCustomPrompt ? { customPrompt: snapshotCustomPrompt } : {}),
+        ...(prevMeta?.manuallyEdited ? { manuallyEdited: true } : {}),
         savedAt: nowSnap,
       };
       const nextHistory = pushTranslationVersion(versionHistoryRef.current, versionEntry);
@@ -1562,6 +1608,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       undoBannerDismissedRef.current = false;
       setVersionHistory(nextHistory);
       setUndoBannerDismissed(false);
+      if (!isSaveAsNewVersion) return; // 完成路径会连同新译文元数据一起持久化
       writePersistedWorkbenchState(getVersionStorageKeys(undefined, sourceText), {
         versionHistory: nextHistory,
         undoBannerDismissed: false,
@@ -1574,21 +1621,18 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         activeMeta: prevMeta ?? undefined,
         updatedAt: nowSnap,
       });
-      if (isSaveAsNewVersion) {
-        showGlobalNotification(
-          'info',
-          t('translation:workbench_ui.saved_as_new_version_translating', {
-            defaultValue: '已将当前译文存为历史版本，正在生成新版本',
-          }),
-        );
-      }
-    }
+      showGlobalNotification(
+        'info',
+        t('translation:workbench_ui.saved_as_new_version_translating', {
+          defaultValue: '已将当前译文存为历史版本，正在生成新版本',
+        }),
+      );
+    };
+    if (isSaveAsNewVersion) archivePreviousVersion();
 
     // 清除之前的错误状态
     setTranslationError(null);
-    setTranslationQuality(null);
     setVerbatimOutputWarning(false);
-    syncedInitialTranslatedRef.current = '';
 
     const preMismatch = detectClearSourceLanguageMismatch(sourceText, srcLang);
     if (preMismatch.mismatch) {
@@ -1613,11 +1657,11 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       customPrompt: isPromptCustomized ? customPrompt : '',
     });
     lastTranslatedSigRef.current = activeSig;
-    setLastTranslatedSig(activeSig);
     restoredSigPendingPromptRef.current = false;
+    const documentRevision = documentRevisionRef.current;
 
     try {
-      const result = await translationStream.startTranslation({
+      const result = await startTranslation({
         text: sourceText,
         src_lang: srcLang,
         tgt_lang: tgtLang,
@@ -1628,14 +1672,15 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         domain: domain !== 'general' ? domain : undefined,
       });
 
+      if (documentRevision !== documentRevisionRef.current) return;
       if (result.outcome === 'completed') {
+        if (!isSaveAsNewVersion) archivePreviousVersion();
         const completedAt = Date.now();
         // 翻译成功，清除错误状态
         setTranslationError(null);
-        setHasManualEdits(false);
+        setTranslationQuality(null);
         setDismissedOutdatedSig(null);
-        syncedInitialTranslatedRef.current = result.translatedText;
-        latestTranslatedForPersistRef.current = result.translatedText;
+        confirmedTranslatedRef.current = result.translatedText;
         setTranslatedText(result.translatedText);
 
         const completedMeta: TranslationSyncedMeta = {
@@ -1717,6 +1762,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         showGlobalNotification('info', t('translation:toast.translate_cancelled'));
       }
     } catch (error: unknown) {
+      if (documentRevision !== documentRevisionRef.current) return;
       const errorMsg = getErrorMessage(error);
       // 组件卸载导致的终止：静默忽略
       if (errorMsg.includes(TRANSLATION_STREAM_UNMOUNTED_ERROR)) {
@@ -1729,8 +1775,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       if (!errorMsg.includes(t('translation:toast.translating_already'))) {
         showGlobalNotification('error', t('translation:toast.translate_failed', { error: errorMsg }));
       }
-    } finally {
-      setIsRetrying(false);
     }
   }, [
     sourceText,
@@ -1741,7 +1785,8 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     domain,
     glossary,
     t,
-    translationStream.startTranslation,
+    startTranslation,
+    isImporting,
     isEditingTranslation,
     setTranslatedText,
     isTranslating,
@@ -1749,8 +1794,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     initialSession,
     isOnline,
     markTranslationPersisted,
-    hasManualEdits,
-    translatedText,
     persistLocalDraft,
     getVersionStorageKeys,
   ]);
@@ -1806,6 +1849,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       domain: restoredDomain,
       ...(targetVersion.glossary !== undefined ? { glossary: restoredGlossary } : {}),
       ...(restoredCustomPromptOverride ? { customPrompt: restoredCustomPromptOverride } : {}),
+      ...(targetVersion.manuallyEdited ? { manuallyEdited: true } : {}),
       translatedAt: targetVersion.savedAt || now,
     };
     const restoredSig = signatureFromSyncedMeta(restoredMeta);
@@ -1813,8 +1857,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     // 原子更新所有同步 ref，确保后续保存、重渲染与后台水合均见到完整回滚态
     versionHistoryRef.current = remaining;
     undoBannerDismissedRef.current = false;
-    syncedInitialTranslatedRef.current = restoredText;
-    latestTranslatedForPersistRef.current = restoredText;
+    confirmedTranslatedRef.current = restoredText;
     latestStateForPersistRef.current = {
       srcLang: restoredSrcLang,
       tgtLang: restoredTgtLang,
@@ -1855,12 +1898,12 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     setDomain(restoredDomain);
     setGlossary(restoredGlossary);
     setCustomPrompt(restoredCustomPromptUi);
+    setTranslationError(null);
     setTranslatedText(restoredText);
     setLastTranslatedSig(restoredSig);
     setVersionHistory(remaining);
     setUndoBannerDismissed(false);
     setPendingOverwriteConfirm(false);
-    setHasManualEdits(false);
     setDismissedOutdatedSig(null);
     setVerbatimOutputWarning(false);
     setMismatchBannerDismissed(false);
@@ -1949,12 +1992,11 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 
   // 取消流式翻译（按钮 / Esc 快捷键共用；hook 内先本地 settle，反馈即时）
   const handleCancelTranslation = useCallback(() => {
-    void translationStream.cancelTranslation();
-  }, [translationStream.cancelTranslation]);
+    void cancelTranslation();
+  }, [cancelTranslation]);
 
   // 重试翻译
   const handleRetryTranslation = useCallback(() => {
-    setIsRetrying(true);
     setTranslationError(null);
     handleTranslate();
   }, [handleTranslate]);
@@ -2050,10 +2092,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   }, [translatedText, t]);
 
   // 交换源语言和目标语言（auto 模式下若已有检测结果，用检测语言交换 —— 对齐 DeepL）
-  // 流式进行中 / 编辑译文时禁止交换：交换会改写 translatedText，
-  // 与流式累计缓冲或未保存的编辑内容互相踩踏
+  // 交换会改写并保存两栏，禁止把未确认的部分译文写成新原文。
   const handleSwapLanguages = useCallback(() => {
-    if (isTranslating || isEditingTranslation) return;
+    if (isTranslating || isEditingTranslation || isPartialResult) return;
     const effectiveSrcLang = srcLang === 'auto' ? detectedLang : srcLang;
     if (!effectiveSrcLang) {
       showGlobalNotification('warning', t('translation:errors.cannot_swap_auto'));
@@ -2085,9 +2126,20 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 
     // 仅当有译文（或双方都为空）时才对调文本；原文非空而译文为空时只交换语向，不清空原文
     if (!langOnly) {
+      invalidateFileRead();
       latestStateForPersistRef.current.sourceText = translatedText;
-      latestTranslatedForPersistRef.current = sourceText;
-      syncedInitialTranslatedRef.current = sourceText;
+      confirmedTranslatedRef.current = sourceText;
+      // The former source is now the target. Its previous provenance belongs to the undo snapshot.
+      const swappedMeta = sourceText.trim() ? {
+        ...latestStateForPersistRef.current,
+        sourceHash: computeTranslationSourceHash(translatedText),
+        domain: domainRef.current,
+        translatedAt: now,
+        manuallyEdited: lastTranslatedMetaRef.current?.manuallyEdited,
+      } : null;
+      lastTranslatedMetaRef.current = swappedMeta;
+      lastTranslatedSigRef.current = signatureFromSyncedMeta(swappedMeta);
+      setLastTranslatedSig(lastTranslatedSigRef.current);
       setSourceText(translatedText);
       setTranslatedText(sourceText);
     }
@@ -2113,10 +2165,10 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       updatedAt: now,
     });
     flushSessionPersist();
-  }, [srcLang, tgtLang, sourceText, translatedText, detectedLang, t, setTranslatedText, isTranslating, isEditingTranslation, flushSessionPersist, persistLocalDraft, updateWorkbenchPrefs, dstuMode.resourceId, initialSession?.id, getVersionStorageKeys]);
+  }, [srcLang, tgtLang, sourceText, translatedText, detectedLang, t, setTranslatedText, isTranslating, isEditingTranslation, isPartialResult, flushSessionPersist, persistLocalDraft, updateWorkbenchPrefs, dstuMode.resourceId, initialSession?.id, getVersionStorageKeys, invalidateFileRead]);
 
   // 双栏交换只允许撤销原样的交换结果。仅换语向时，保留交换后的所有文本编辑。
-  const canUndoSwap = preSwapSnapshot && !isTranslating && !isEditingTranslation && (
+  const canUndoSwap = preSwapSnapshot && !isTranslating && !isEditingTranslation && !isPartialResult && (
     preSwapSnapshot.langOnly ||
     (sourceText === preSwapSnapshot.translatedText && translatedTextForDirty === preSwapSnapshot.sourceText)
   );
@@ -2132,9 +2184,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       updatedAt: now,
     };
     if (!preSwapSnapshot.langOnly) {
+      invalidateFileRead();
       latestStateForPersistRef.current.sourceText = preSwapSnapshot.sourceText;
-      latestTranslatedForPersistRef.current = preSwapSnapshot.translatedText;
-      syncedInitialTranslatedRef.current = preSwapSnapshot.translatedText;
+      confirmedTranslatedRef.current = preSwapSnapshot.translatedText;
       lastTranslatedMetaRef.current = preSwapSnapshot.lastTranslatedMeta;
       lastTranslatedSigRef.current = preSwapSnapshot.lastTranslatedSig;
       setSourceText(preSwapSnapshot.sourceText);
@@ -2162,7 +2214,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       updatedAt: now,
     });
     flushSessionPersist();
-  }, [preSwapSnapshot, canUndoSwap, setTranslatedText, flushSessionPersist, persistLocalDraft, updateWorkbenchPrefs, dstuMode.resourceId, initialSession?.id, getVersionStorageKeys]);
+  }, [preSwapSnapshot, canUndoSwap, setTranslatedText, flushSessionPersist, persistLocalDraft, updateWorkbenchPrefs, dstuMode.resourceId, initialSession?.id, getVersionStorageKeys, invalidateFileRead]);
 
   // 自动翻译逻辑（智能 debounce：短文本快速触发，长文本延迟触发）
   // deps 包含所有影响翻译结果的参数，修改设置时也会重新触发
@@ -2173,7 +2225,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     // 守卫必须显式（对齐下方快捷键 effect 的 isActive 守卫），重新激活后
     // effect 因 isActive 变化重跑，签名失配的待译内容照常触发。
     if (isActive === false) return;
-    if (!isEditingTranslation && isAutoTranslate && sourceText.trim() && !isTranslating && !translationError) {
+    if (!isImporting && !isComposingSource && !isEditingTranslation && isAutoTranslate && sourceText.trim() && !isTranslating && !translationError) {
       // ★ A6-06：内容与参数均未变化时不再触发——否则翻译完成 → isTranslating 翻转 →
       // effect 重跑 → 同一文本被无限次重译（持续消耗 API 配额）
       if (buildTranslationSig() === lastTranslatedSigRef.current) {
@@ -2186,12 +2238,12 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       }, delay);
       return () => clearTimeout(timer);
     }
-  }, [sourceText, srcLang, tgtLang, formality, domain, glossary, isEditingTranslation, isAutoTranslate, isTranslating, translationError, handleTranslate, buildTranslationSig, isActive]);
+  }, [sourceText, srcLang, tgtLang, formality, domain, glossary, isImporting, isComposingSource, isEditingTranslation, isAutoTranslate, isTranslating, translationError, handleTranslate, buildTranslationSig, isActive]);
 
   // 编辑译文
   const handleEditTranslation = useCallback(() => {
     setIsEditingTranslation(true);
-    setEditedTranslation(translatedText || syncedInitialTranslatedRef.current);
+    setEditedTranslation(translatedText);
   }, [translatedText]);
 
   // 保存编辑后的译文：本地 DSTU 写入不依赖网络，不做 navigator.onLine 拦截
@@ -2199,31 +2251,18 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     try {
       const now = Date.now();
       const activeFormality = latestStateForPersistRef.current.formality;
-      const editedMeta: TranslationSyncedMeta | null = editedTranslation.trim()
-        ? {
-            sourceText,
-            sourceHash: computeTranslationSourceHash(sourceText),
-            srcLang,
-            tgtLang,
-            formality: activeFormality,
-            domain,
-            glossary: glossary.map(([s, tItem]) => [s, tItem]),
-            ...(isPromptCustomized ? { customPrompt } : {}),
-            translatedAt: now,
-          }
-        : null;
+      const editedMeta = buildEditedMeta(editedTranslation, now) ?? null;
       const editedSig = signatureFromSyncedMeta(editedMeta);
 
       // 更新前端状态
-      syncedInitialTranslatedRef.current = editedTranslation;
-      latestTranslatedForPersistRef.current = editedTranslation;
+      confirmedTranslatedRef.current = editedTranslation;
       lastTranslatedMetaRef.current = editedMeta;
       lastTranslatedSigRef.current = editedSig;
+      setTranslationError(null);
       setTranslatedText(editedTranslation);
       setLastTranslatedSig(editedSig);
       setDismissedOutdatedSig(null);
       setIsEditingTranslation(false);
-      setHasManualEdits(true);
       setPendingOverwriteConfirm(false);
       persistLocalDraft({
         srcLang,
@@ -2271,7 +2310,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     } catch (error: unknown) {
       showGlobalNotification('error', t('translation:toast.update_failed', { error: getErrorMessage(error) }));
     }
-  }, [editedTranslation, t, setTranslatedText, dstuMode, sourceText, srcLang, tgtLang, domain, glossary, customPrompt, isPromptCustomized, translationQuality, initialSession, markTranslationPersisted, persistLocalDraft, getVersionStorageKeys]);
+  }, [editedTranslation, buildEditedMeta, t, setTranslatedText, dstuMode, sourceText, srcLang, tgtLang, domain, glossary, customPrompt, isPromptCustomized, translationQuality, initialSession, markTranslationPersisted, persistLocalDraft, getVersionStorageKeys]);
 
   const handleCancelEdit = useCallback(() => {
     setIsEditingTranslation(false);
@@ -2279,11 +2318,16 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   }, []);
 
   const handleExportTranslation = useCallback(async () => {
+    if (isTranslating || isPartialResult) return;
     try {
+      // A failed retranslation can leave a new source beside the previous confirmed result.
+      // Export the matching original and settings recorded for that result.
+      const version = lastTranslatedMetaRef.current ?? { sourceText, srcLang, tgtLang, domain, glossary };
+      const terms = version.glossary ?? [];
       const date = new Date().toLocaleString();
-      const srcName = t(`translation:languages.${srcLang}`, { defaultValue: srcLang });
-      const tgtName = t(`translation:languages.${tgtLang}`, { defaultValue: tgtLang });
-      const domainName = domain !== 'general' ? t(`translation:prompt_editor.domain_${domain}`, { defaultValue: domain }) : '';
+      const srcName = t(`translation:languages.${version.srcLang}`, { defaultValue: version.srcLang });
+      const tgtName = t(`translation:languages.${version.tgtLang}`, { defaultValue: version.tgtLang });
+      const domainName = version.domain !== 'general' ? t(`translation:prompt_editor.domain_${version.domain}`, { defaultValue: version.domain }) : '';
 
       // Markdown bilingual format
       const lines: string[] = [
@@ -2297,11 +2341,11 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       if (domainName) lines.push(`| **${t('translation:prompt_editor.domain')}** | ${domainName} |`);
       lines.push(`| **${t('translation:export.date_label')}** | ${date} |`, ``);
 
-      if (glossary.length > 0) {
+      if (terms.length > 0) {
         lines.push(`## ${t('translation:prompt_editor.glossary_title')}`, ``);
         lines.push(`| ${t('translation:prompt_editor.glossary_source')} | ${t('translation:prompt_editor.glossary_target')} |`);
         lines.push(`|---|---|`);
-        for (const [src, tgt] of glossary) {
+        for (const [src, tgt] of terms) {
           lines.push(`| ${src.replace(/\|/g, '\\|')} | ${tgt.replace(/\|/g, '\\|')} |`);
         }
         lines.push(``);
@@ -2309,9 +2353,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
 
       lines.push(
         `## ${srcName}`, ``,
-        sourceText, ``,
+        version.sourceText, ``,
         `## ${tgtName}`, ``,
-        translatedTextForDirty, ``,
+        translatedText, ``,
       );
 
       const content = lines.join('\n');
@@ -2351,7 +2395,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       console.error('[Translation] Failed to export:', error);
       showGlobalNotification('error', t('translation:errors.export_failed', { error: getErrorMessage(error) }));
     }
-  }, [sourceText, translatedTextForDirty, srcLang, tgtLang, domain, glossary, t]);
+  }, [sourceText, translatedText, srcLang, tgtLang, domain, glossary, isTranslating, isPartialResult, t]);
 
   // 朗读译文
   const handleSpeak = useCallback(async () => {
@@ -2413,7 +2457,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         const sessionToSave: TranslationSession = {
           id: currentSessionIdRef.current,
           sourceText,
-          translatedText: translatedText || syncedInitialTranslatedRef.current,
+          translatedText: confirmedTranslatedRef.current,
           srcLang,
           tgtLang,
           formality: latestStateForPersistRef.current.formality,
@@ -2432,7 +2476,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         showGlobalNotification('error', getErrorMessage(error));
       }
     }
-  }, [t, dstuMode, sourceText, translatedText, srcLang, tgtLang, domain, glossary, customPrompt, isPromptCustomized, initialSession, markTranslationPersisted]);
+  }, [t, dstuMode, sourceText, srcLang, tgtLang, domain, glossary, customPrompt, isPromptCustomized, initialSession, markTranslationPersisted]);
 
   // 快捷键支持（注册在 document 上，处理后 stopPropagation 阻止冒泡到命令系统）
   // ★ A6-28 标签页保活：非活跃实例不注册，防止多个翻译标签页同时响应同一按键
@@ -2490,14 +2534,14 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   // 清空逻辑：内联确认由 SourcePanel 承载（单次确认），此处执行真正的清空
   // 清空同时重置错误/编辑/评分/自动翻译签名，避免「清空后粘贴相同文本不再自动翻译」
   const doClear = useCallback(() => {
+    invalidateFileRead();
     if (persistTimerRef.current !== null) {
       window.clearTimeout(persistTimerRef.current);
       persistTimerRef.current = null;
     }
     const keysToClear = getVersionStorageKeys();
     latestStateForPersistRef.current.sourceText = '';
-    latestTranslatedForPersistRef.current = '';
-    syncedInitialTranslatedRef.current = '';
+    confirmedTranslatedRef.current = '';
     versionHistoryRef.current = [];
     undoBannerDismissedRef.current = false;
     lastTranslatedMetaRef.current = null;
@@ -2519,7 +2563,6 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     setMismatchBannerDismissed(false);
     setIsEditingTranslation(false);
     setEditedTranslation('');
-    setHasManualEdits(false);
     setPendingOverwriteConfirm(false);
     setPreSwapSnapshot(null);
     setVersionHistory([]);
@@ -2537,13 +2580,12 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     } else {
       persistedDirtySnapshotRef.current = currentDirtySnapshotRef.current;
     }
-  }, [setTranslatedText, draftResourceKey, getVersionStorageKeys, glossary, dstuMode.onSessionSave]);
+  }, [setTranslatedText, draftResourceKey, getVersionStorageKeys, glossary, dstuMode.onSessionSave, invalidateFileRead]);
 
-  // 取消残留的部分译文：清除文本（保留原文），或仅关闭提示
+  // 丢弃中断预览，恢复上一份已确认的译文。
   const handleDiscardPartial = useCallback(() => {
-    syncedInitialTranslatedRef.current = '';
-    latestTranslatedForPersistRef.current = '';
-    setTranslatedText('');
+    setTranslatedText(confirmedTranslatedRef.current);
+    setTranslationError(null);
   }, [setTranslatedText]);
 
   const sourceLanguageMismatch = useMemo(
@@ -2557,11 +2599,12 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
     : null;
   const selectedSrcLangName = t(`translation:languages.${srcLang}`, { defaultValue: srcLang });
 
-  const effectiveTranslatedText = confirmedTranslation;
+  const effectiveTranslatedText = confirmedTranslatedRef.current;
   const currentTranslationSig = buildTranslationSig();
   const isOutdated = Boolean(
     effectiveTranslatedText.trim() &&
     !isTranslating &&
+    !isPartialResult &&
     !translationError &&
     lastTranslatedSig &&
     currentTranslationSig !== lastTranslatedSig &&
@@ -2606,9 +2649,17 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         >
           <div className="flex items-center gap-2 text-destructive min-w-0">
             <WarningCircle size={16} className="shrink-0" aria-hidden="true" />
-            <span className="text-sm truncate">{translationError}</span>
+            <span className="max-h-20 overflow-y-auto text-sm [overflow-wrap:anywhere]">
+              {translationError}
+              {isPartialResult && <span className="block">{t('translation:workbench_ui.partial_preview')}</span>}
+            </span>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            {isPartialResult && !isEditingTranslation && (
+              <DsButton variant="ghost" size="sm" onClick={handleDiscardPartial}>
+                {t('translation:workbench_ui.discard_partial')}
+              </DsButton>
+            )}
             {needsModelSettings && (
               <DsButton
                 variant="default"
@@ -2625,10 +2676,10 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
               variant="ghost"
               size="sm"
               onClick={handleRetryTranslation}
-              disabled={isRetrying || !isOnline}
+              disabled={isEditingTranslation || !isOnline}
               className="shrink-0 text-destructive hover:bg-destructive/10"
             >
-              <ArrowClockwise className={`h-3.5 w-3.5 mr-1.5 ${isRetrying ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+              <ArrowClockwise className="h-3.5 w-3.5 mr-1.5" />
               {t('common:retry')}
             </DsButton>
           </div>
@@ -2640,13 +2691,13 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       return (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 px-4 py-2 bg-warning/10 border-b border-warning/25 ui-drop-in"
+          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-warning/10 border-b border-warning/25 ui-drop-in"
         >
           <div className="flex items-center gap-2 text-warning min-w-0">
             <WarningCircle size={16} className="shrink-0" />
-            <span className="text-sm truncate">{t('translation:workbench_ui.overwrite_manual_confirm')}</span>
+            <span className="text-sm">{t('translation:workbench_ui.overwrite_manual_confirm')}</span>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <DsButton
               variant="ghost"
               size="sm"
@@ -2711,7 +2762,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
         <div
           data-testid="translation-swap-undo-banner"
           role="status"
-          className="flex items-center justify-between gap-2 px-4 py-2 bg-info/10 border-b border-info/20 ui-drop-in"
+          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-info/10 border-b border-info/20 ui-drop-in"
         >
           <div className="flex items-center gap-2 text-info min-w-0">
             <Info size={16} className="shrink-0" />
@@ -2731,7 +2782,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
               {t('translation:workbench_ui.undo_swap')}
             </DsButton>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <DsButton
               variant="ghost"
               size="sm"
@@ -2745,7 +2796,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       );
     }
 
-    if (previousTranslation !== null && !undoBannerDismissed && !isTranslating) {
+    if (previousTranslation !== null && !undoBannerDismissed && !isTranslating && !isEditingTranslation && !isPartialResult) {
       return (
         <div
           data-testid="translation-previous-version-banner"
@@ -2775,7 +2826,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <DsButton
               variant="ghost"
               size="sm"
@@ -2798,14 +2849,14 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       );
     }
 
-    if (isPartialResult && !isTranslating) {
+    if (isPartialResult && !isTranslating && !isEditingTranslation) {
       return (
-        <div className="flex items-center justify-between gap-2 px-4 py-2 bg-info/10 border-b border-info/20 ui-drop-in">
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-info/10 border-b border-info/20 ui-drop-in">
           <div className="flex items-center gap-2 text-info min-w-0">
             <Info size={16} className="shrink-0" />
-            <span className="text-sm truncate">{t('translation:workbench_ui.cancelled_partial')}</span>
+            <span className="text-sm">{t('translation:workbench_ui.cancelled_partial')}</span>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <DsButton
               variant="ghost"
               size="sm"
@@ -2817,10 +2868,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
             <DsButton
               variant="ghost"
               size="sm"
-              onClick={translationStream.acknowledgePartialResult}
-              className="text-muted-foreground"
+              onClick={handleEditTranslation}
             >
-              {t('translation:workbench_ui.dismiss')}
+              {t('translation:workbench_ui.edit_partial')}
             </DsButton>
           </div>
         </div>
@@ -2888,7 +2938,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       <div className="w-full h-full flex-1 min-h-0 bg-background flex flex-col overflow-hidden">
         <MacTopSafeDragZone className="translate-top-safe-drag-zone" />
 
-        {activeTopNotice}
+        {activeTopNotice && (
+          <div className="max-h-[40%] shrink-0 overflow-y-auto">{activeTopNotice}</div>
+        )}
 
         {/* Main Content */}
         <div className="flex-1 min-h-0 flex flex-col relative">
@@ -2900,10 +2952,14 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
               setTgtLang={handleSetTgtLang}
               sourceText={sourceText}
               setSourceText={handleSetSourceText}
+              onSourceCompositionChange={setIsComposingSource}
+              sourceCharCount={sourceCharCount}
               sourceMaxChars={TRANSLATION_MAX_CHARS}
               isSourceOverLimit={isSourceOverLimit}
-              translatedText={translatedText || syncedInitialTranslatedRef.current}
+              translatedText={translatedText}
               isTranslating={isTranslating}
+              isPartialResult={isPartialResult}
+              confirmedSource={lastTranslatedMetaRef.current}
               customPrompt={customPrompt}
               setCustomPrompt={handleSetCustomPrompt}
               showPromptEditor={showPromptEditor}
@@ -2928,6 +2984,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
               settingsAsPage={externalSettingsNavigation}
               isActive={isActive}
               onSwapLanguages={handleSwapLanguages}
+              isImporting={isImporting}
               onFilesDropped={handleFilesDropped}
               onSavePrompt={handleSavePrompt}
               onRestoreDefaultPrompt={handleRestoreDefaultPrompt}

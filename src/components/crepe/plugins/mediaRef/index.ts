@@ -117,7 +117,7 @@ export function mediaRefPlugin() {
         state: {
           init: (_config, state) => buildMediaRefDecorations(state.doc, state.selection),
           apply: (tr, old, _oldState, newState) =>
-            tr.docChanged || tr.selectionSet
+            tr.docChanged || (tr.selectionSet && old !== DecorationSet.empty)
               ? buildMediaRefDecorations(newState.doc, newState.selection)
               : old,
         },

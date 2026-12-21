@@ -35,22 +35,25 @@ export function SettingsCategoryHeader({
     setScrollHints((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
   }, []);
 
-  useEffect(() => {
+  const revealActiveTab = useCallback(() => {
     // Deep links and search can change the active section without clicking a tab.
     tabListRef.current
       ?.querySelector<HTMLButtonElement>('[aria-selected="true"]')
       ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     updateScrollHints();
-  }, [activeTab, category.value, updateScrollHints]);
+  }, [updateScrollHints]);
+
+  useEffect(revealActiveTab, [activeTab, category.value, revealActiveTab]);
 
   useEffect(() => {
     const el = tabListRef.current;
     if (!el) return undefined;
-    updateScrollHints();
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollHints) : null;
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(revealActiveTab) : null;
     ro?.observe(el);
+    // 分栏收窄、切换语言和字号变化都可能让同一个活动标签滑出可见区域。
+    el.querySelectorAll('[role="tab"]').forEach((tab) => ro?.observe(tab));
     return () => ro?.disconnect();
-  }, [category.items.length, updateScrollHints]);
+  }, [category.items, revealActiveTab]);
 
   const maskImage = scrollHints.left && scrollHints.right
     ? 'linear-gradient(to right, transparent, black 16px, black calc(100% - 40px), transparent calc(100% - 16px))'
@@ -71,7 +74,8 @@ export function SettingsCategoryHeader({
         aria-label={category.label}
         aria-orientation="horizontal"
         onScroll={updateScrollHints}
-        style={maskImage ? { maskImage, WebkitMaskImage: maskImage } : undefined}
+        // 给左右渐隐与箭头留出可视空间，聚焦末项时文字不滑到遮罩下面。
+        style={{ maskImage, WebkitMaskImage: maskImage, scrollPaddingInline: '1rem 2.5rem' }}
         className="!flex flex h-auto min-h-10 w-full min-w-0 max-w-full flex-nowrap overflow-x-auto overflow-y-hidden overscroll-x-contain pb-2 pr-8 scrollbar-none"
       >
         {category.items.map((item) => (

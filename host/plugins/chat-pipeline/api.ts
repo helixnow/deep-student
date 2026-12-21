@@ -242,7 +242,10 @@ export type {
 } from './src/preprocess.ts';
 export type { LlmStreamWaitOutcome, StreamIdleTracker } from './src/stream-watchdog.ts';
 /** Internal request extends the decoded wire request with Rust serde(skip) options. */
-export type PipelineSendRequest = Omit<SendMessageRequest, 'options'> & { options?: BackendSendOptions | null };
+export type PipelineSendRequest = Omit<SendMessageRequest, 'options'> & {
+  options?: BackendSendOptions | null;
+  retrySourceUserId?: string;
+};
 
 /** P1 command-layer contract, published before runtime composition.
  * Rust pipeline.rs:599/705, pipeline/multi_variant.rs:86/3053, compaction.rs:431.
@@ -270,10 +273,10 @@ export interface ChatPipelineExecution {
   executeVariantsRetryBatch(window: WindowRef, sessionId: string, messageId: string, variants: VariantRetrySpec[],
     userContent: string, userAttachments: import('./src/pipeline-context.ts').AttachmentInput[],
     sharedContext: SharedContext, options: BackendSendOptions, cancellation: AbortSignal,
-    state: ChatV2State | null): Promise<void>;
+    state: ChatV2State | null, retryRefs?: SendContextRef[]): Promise<void>;
   executeVariantRetry(window: WindowRef, sessionId: string, messageId: string, variantId: string,
     modelId: string, userContent: string, userAttachments: import('./src/pipeline-context.ts').AttachmentInput[],
-    sharedContext: SharedContext, options: BackendSendOptions, cancellation: AbortSignal): Promise<void>;
+    sharedContext: SharedContext, options: BackendSendOptions, cancellation: AbortSignal, retryRefs?: SendContextRef[]): Promise<void>;
   /** compaction.rs:431. Hard DB/transaction errors reject; soft skip/failure is an outcome.
    * null model has no Model2 fallback. null memoryEnabled is manual/global policy, not false.
    * The signal is optional in Rust; null preserves callers without a cancellation token.

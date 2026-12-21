@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { requestChatSessionNavigation as requestFromShell } from '@/shared/pendingChatNavigation';
 import {
+  awaitChatPrefillRender,
+  confirmChatPrefillRender,
+  takeNewSessionPrefill,
   invalidatePendingChatNavigation,
   isChatPageReady,
   markChatPageReady,
   peekPendingChatNavigation,
+  peekPendingChatPrefill,
+  requestChatPrefill,
   requestChatNewSession,
   requestChatSessionNavigation,
   resetChatNavigationHandshakeForTest,
@@ -17,6 +22,64 @@ describe('pendingChatNavigation', () => {
 
   afterEach(() => {
     resetChatNavigationHandshakeForTest();
+  });
+
+  it('withdraws a cold request and never replays or confirms it after abort', () => {
+    const controller = new AbortController();
+    const result = vi.fn();
+    requestChatNewSession({ content: 'A', signal: controller.signal, onPrefillResult: result });
+    controller.abort();
+    expect(peekPendingChatNavigation()).toBeNull();
+    markChatPageReady();
+    expect(takeNewSessionPrefill()).toBeNull();
+    expect(result.mock.calls).toEqual([[false]]);
+  });
+
+  it('cancels claimed requests and acknowledges only the latest matching render once', () => {
+    const result = vi.fn();
+    requestChatNewSession({ content: 'A', onPrefillResult: result });
+    const old = takeNewSessionPrefill()!;
+    requestChatNewSession({ content: 'B', onPrefillResult: result });
+    expect(old.signal?.aborted).toBe(true);
+    const latest = takeNewSessionPrefill()!;
+    awaitChatPrefillRender('new', latest);
+    awaitChatPrefillRender('old', old);
+    old.onPrefillResult?.(false);
+    confirmChatPrefillRender('old', 'B');
+    confirmChatPrefillRender('new', 'A');
+    expect(result.mock.calls).toEqual([[false]]);
+    confirmChatPrefillRender('new', 'B');
+    confirmChatPrefillRender('new', 'B');
+    invalidatePendingChatNavigation();
+    expect(result.mock.calls).toEqual([[false], [true, 'new']]);
+  });
+
+  it('requires an explicit attachment intent and identifies its target even for an unchanged empty input', () => {
+    const result = vi.fn();
+    requestChatNewSession({ content: '', onPrefillResult: result });
+    expect(takeNewSessionPrefill()).toBeNull();
+    expect(result.mock.calls).toEqual([[false]]);
+    requestChatNewSession({ content: '', attachmentOnly: true, onPrefillResult: result });
+    const request = takeNewSessionPrefill()!;
+    awaitChatPrefillRender('selected', request);
+    expect(result.mock.calls).toEqual([[false], [true, 'selected']]);
+    confirmChatPrefillRender('selected', '');
+    awaitChatPrefillRender('other', request);
+    expect(result).toHaveBeenCalledTimes(2);
+  });
+
+  it('fails a missing composer once and ignores a late render', () => {
+    vi.useFakeTimers();
+    try {
+      const result = vi.fn();
+      requestChatNewSession({ content: 'A', onPrefillResult: result });
+      awaitChatPrefillRender('D', takeNewSessionPrefill()!);
+      vi.advanceTimersByTime(30_000);
+      confirmChatPrefillRender('D', 'A');
+      expect(result.mock.calls).toEqual([[false]]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('notifies the shell immediately and replays a cold session navigation at ready', () => {
@@ -45,6 +108,17 @@ describe('pendingChatNavigation', () => {
     } finally {
       window.removeEventListener('navigate-to-session', received);
     }
+  });
+
+  it('keeps a pending draft for the same target only, including a second search in that chat', () => {
+    requestChatSessionNavigation('physics');
+    requestChatPrefill('力学材料', false, { appendToDraft: true });
+    requestChatSessionNavigation('physics', { query: '速度', messageId: 'm_a' });
+    expect(peekPendingChatPrefill()?.content).toBe('力学材料');
+    requestChatSessionNavigation('chemistry');
+    expect(peekPendingChatPrefill()).toBeNull();
+    requestChatPrefill('化学材料', false, { appendToDraft: true });
+    expect(peekPendingChatPrefill()?.content).toBe('化学材料');
   });
 
   it('keeps only the latest cold navigation intent', () => {

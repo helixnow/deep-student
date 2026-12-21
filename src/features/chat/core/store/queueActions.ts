@@ -7,10 +7,10 @@
 
 import type { GetState, SetState, ChatStoreState } from './types';
 import type { QueuedMessage } from '../types/queue';
-import { QUEUE_HARD_CAP, QUEUE_DEQUEUE_BREATHER_MS, readBlockingInteraction } from '../types/queue';
+import { QUEUE_HARD_CAP, QUEUE_DEQUEUE_BREATHER_MS, readBlockingInteraction, RetiredDraftError } from '../types/queue';
 import type { AttachmentMeta } from '../types/common';
 import type { ContextRef } from '../../context/types';
-import { revokeAttachmentBlobUrls } from './attachmentBlobUtils';
+import { revokeAttachmentBlobUrls, submittedRefs } from './attachmentBlobUtils';
 
 // ============================================================================
 // 类型定义
@@ -29,7 +29,7 @@ export interface QueueActions {
   /** 按 id 移除队列项；找不到则 no-op */
   removeQueued: (id: string) => void;
 
-  /** 清空整个队列（包括 failed 项） */
+  /** 清空待发与失败项。已交给外部线程的引导须等回执。 */
   clearQueue: () => void;
 
   /** 将匹配项移动到队首；已是队首或不存在则 no-op */
@@ -63,6 +63,9 @@ export interface QueueActions {
    */
   maybeDequeue: () => Promise<void>;
 
+  setSessionClosing: (closing: boolean) => void;
+  getSendSignal: () => AbortSignal;
+
   /**
    * 🔧 P0 定时器竞态修复（内部清理接口）：
    * 取消 maybeDequeue 出队后的 300ms breather setTimeout。
@@ -88,6 +91,20 @@ function genQueuedId(): string {
   return `q_${Date.now().toString(36)}_${_counter.toString(36)}`;
 }
 
+function recalledDraft(item: QueuedMessage, refs: ContextRef[]) {
+  const sticky = refs.filter(ref => ref.isSticky);
+  return {
+    inputValue: item.content,
+    inputValueDirty: true,
+    attachments: item.attachments,
+    pendingContextRefs: [
+      ...sticky,
+      ...item.contextRefs.filter(ref => !sticky.some(current => current.resourceId === ref.resourceId)),
+    ],
+    pendingContextRefsDirty: true,
+  };
+}
+
 // ============================================================================
 // 工厂函数
 // ============================================================================
@@ -98,11 +115,42 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
   // 摘除后仍写状态或触发新一轮出队。
   let dequeueBreatherTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
+  let sends = new AbortController();
+  let pausedAfterError: string | undefined;
+
+  // A committed turn is retried from history. Preserve the dependent messages
+  // for explicit recall, without interrupting a separate external correction.
+  const keepForRecall = (reason: 'error' | 'closing' | 'disposed' = 'error') => {
+    const { queuedMessages, unsentDrafts, preparingQueuedMessage } = getState();
+    const held = queuedMessages.filter(item => reason === 'disposed' || item.status === 'pending');
+    const preparing = reason !== 'error' && preparingQueuedMessage;
+    if (preparing) held.unshift(preparing);
+    if (!held.length) return;
+    set({
+      ...(preparing && { preparingQueuedMessage: null, dequeuing: false }),
+      queuedMessages: queuedMessages.filter(item => !held.includes(item)),
+      unsentDrafts: [...unsentDrafts, ...held.map(item => ({ ...item, status: 'draft' as const }))],
+    });
+  };
 
   return {
-    enqueueMessage: (content, attachments, contextRefs) => {
+    getSendSignal: () => sends.signal,
+    setSessionClosing: closing => {
+      if (closing) {
+        sends.abort();
+        keepForRecall('closing');
+      } else if (!disposed && sends.signal.aborted) {
+        sends = new AbortController();
+      }
+    },
+
+    enqueueMessage: (content, attachments, refs) => {
+      if (disposed) return;
       const state = getState() as ChatStoreState;
       if (state.queuedMessages.length >= QUEUE_HARD_CAP) return;
+      // A retry can reuse the same assistant message ID.
+      if (state.sessionStatus === 'streaming') pausedAfterError = undefined;
+      const contextRefs = submittedRefs(state.attachments, attachments, refs);
       const item: QueuedMessage = {
         id: genQueuedId(),
         content,
@@ -121,7 +169,9 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       }));
     },
 
-    retainUnsentDraft: (content, attachments, contextRefs) => {
+    retainUnsentDraft: (content, attachments, refs) => {
+      if (disposed) return;
+      const contextRefs = submittedRefs(getState().attachments, attachments, refs);
       const draft: QueuedMessage = {
         id: genQueuedId(), content, attachments, contextRefs, createdAt: Date.now(), status: 'draft',
       };
@@ -144,8 +194,12 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
     },
 
     clearQueue: () => {
-      getState().queuedMessages.forEach(item => revokeAttachmentBlobUrls(item.attachments));
-      set({ queuedMessages: [] });
+      const queuedMessages = getState().queuedMessages.filter(item => {
+        if (item.status === 'steering') return true;
+        revokeAttachmentBlobUrls(item.attachments);
+        return false;
+      });
+      set({ queuedMessages });
     },
 
     promoteQueued: (id) => {
@@ -163,7 +217,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
     retryFailed: (id) => {
       set((s) => ({
         queuedMessages: (s as ChatStoreState).queuedMessages.map((q) => {
-          if (q.id !== id) return q;
+          if (q.id !== id || q.status !== 'failed') return q;
           // Only explicit ordinary retries re-enter automatic delivery.
           const { error: _err, failedSteerThreadId: _thread, ...rest } = q;
           return { ...rest, status: 'pending' as const };
@@ -175,19 +229,11 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       set((s) => {
         const state = s as ChatStoreState;
         const item = state.queuedMessages.find((q) => q.id === id) ?? state.unsentDrafts?.find(q => q.id === id);
-        if (!item) return {};
-        const sticky = state.pendingContextRefs.filter(ref => ref.isSticky);
+        if (!item || item.status === 'steering') return {};
         return {
           queuedMessages: state.queuedMessages.filter((q) => q.id !== id),
           unsentDrafts: state.unsentDrafts?.filter(q => q.id !== id) ?? [],
-          inputValue: item.content,
-          inputValueDirty: true,
-          attachments: item.attachments,
-          pendingContextRefs: [
-            ...sticky,
-            ...item.contextRefs.filter(ref => !sticky.some(current => current.resourceId === ref.resourceId)),
-          ],
-          pendingContextRefsDirty: true,
+          ...recalledDraft(item, state.pendingContextRefs),
         };
       });
     },
@@ -196,8 +242,9 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       set((s) => {
         const state = s as ChatStoreState;
         const item = state.queuedMessages.find((q) => q.id === id);
-        if (!item) return {};
-        const draftEmpty = !state.inputValue.trim() && !state.attachments.length && !state.pendingContextRefs.length;
+        if (!item || item.status === 'steering') return {};
+        const draftRefs = state.pendingContextRefs.filter(ref => !ref.isSticky);
+        const draftEmpty = !state.inputValue.trim() && !state.attachments.length && !draftRefs.length;
         const without = state.queuedMessages.filter((q) => q.id !== id);
         const nextQueue: QueuedMessage[] = draftEmpty
           ? without
@@ -207,16 +254,14 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
                 id: genQueuedId(),
                 content: state.inputValue,
                 attachments: state.attachments,
-                contextRefs: state.pendingContextRefs,
+                contextRefs: draftRefs,
                 createdAt: Date.now(),
                 status: 'pending',
               },
             ];
         return {
           queuedMessages: nextQueue,
-          inputValue: item.content,
-          attachments: item.attachments,
-          pendingContextRefs: item.contextRefs,
+          ...recalledDraft(item, state.pendingContextRefs),
         };
       });
     },
@@ -231,72 +276,83 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
 
     maybeDequeue: async () => {
       // Read state at entry; sendMessage is wired onto the store by createChatStore.
-      const s0 = getState() as ChatStoreState & {
-        sendMessage?: (content: string, attachments: AttachmentMeta[], queuedRefs: ContextRef[]) => Promise<void>;
-        updateMessageMeta?: (messageId: string, meta: { steered?: boolean }) => void;
-      };
+      const s0 = getState();
 
       // 🔧 P0：store 已进入销毁清理阶段时不再出队（防止销毁窗口内丢消息）
-      if (disposed) return;
+      if (sends.signal.aborted) return;
       if (s0.sessionStatus !== 'idle') return;
+      // The IPC can succeed before the stream fails. The idle subscription
+      // observes that failure even if the delivery timer has not expired yet.
+      // Handle it once so a later explicit submission isn't paused as well.
+      const failedTurn = s0.lastStreamOutcome === 'error' ? s0.messageOrder.at(-1) : undefined;
+      if (failedTurn && failedTurn !== pausedAfterError) {
+        pausedAfterError = failedTurn;
+        keepForRecall();
+        return;
+      }
       if (s0.queuedMessages.length === 0) return;
       if (s0.dequeuing || s0.preparingQueuedMessage) return;
       if (readBlockingInteraction(s0) !== null) return;
-      if (s0.queuedMessages.some((q) => q.status === 'failed')) return;
+      if (s0.queuedMessages.some((q) => q.status === 'failed' || q.status === 'steering')) return;
       if (s0.queuedMessages[0].status !== 'pending') return;
 
-      // Defensive: if sendMessage is not wired yet (mid-init / teardown), bail
-      // BEFORE removing the head item — otherwise we'd silently drop messages.
-      if (typeof s0.sendMessage !== 'function') return;
+      // A read-only store silently ignores sendMessage. A loaded session whose
+      // adapter has detached would commit a local-only turn and lose its draft.
+      if (typeof s0.sendMessage !== 'function' || s0.canSend?.() === false) return;
+      if (s0.isDataLoaded && !s0._sendCallback) return;
 
       const [head, ...rest] = s0.queuedMessages;
       set({ queuedMessages: rest, preparingQueuedMessage: head, dequeuing: true });
+      // A store subscriber may synchronously close the session.
+      if (getState().preparingQueuedMessage !== head) return;
 
       // 队列提交只读取本轮快照和会话固定引用，异步准备期间也不占用输入框。
       const queuedRefs = head.contextRefs.filter((ref) => !ref.isSticky);
       const stickyRefs = s0.pendingContextRefs.filter(ref =>
         ref.isSticky && !queuedRefs.some(queued => queued.resourceId === ref.resourceId));
+      // Another submission can commit before this delivery's receipt arrives.
+      const submittedUserId = (after: ChatStoreState) => after.messageOrder.find(id => {
+        if (s0.messageMap.has(id)) return false;
+        const message = after.messageMap.get(id);
+        return message?.role === 'user' && (message.attachments === head.attachments ||
+          message.blockIds.some(blockId => after.blocks.get(blockId)?.content === head.content));
+      });
+      let failedBeforeCommit = false;
       try {
         await s0.sendMessage(head.content, head.attachments, [...stickyRefs, ...queuedRefs]);
         revokeAttachmentBlobUrls(head.attachments);
         if (disposed) return;
         // An alternate send callback may not use sendMessageWithIds.
         if (getState().preparingQueuedMessage === head) set({ preparingQueuedMessage: null });
-        // Propagate the steered flag to the freshly-created user message so the
-        // chat UI can render the「已引导对话」badge above it.
-        // We locate the user message by scanning the message order tail —
-        // sendMessage just appended it, and `dequeuing=true` blocks further
-        // enqueue/dequeue, so the latest user message is unambiguous.
         if (head.steered && typeof s0.updateMessageMeta === 'function') {
-          const after = getState() as ChatStoreState;
-          for (let i = after.messageOrder.length - 1; i >= 0; i -= 1) {
-            const msg = after.messageMap.get(after.messageOrder[i]);
-            if (msg?.role === 'user') {
-              s0.updateMessageMeta(msg.id, { steered: true });
-              break;
-            }
-          }
+          const id = submittedUserId(getState());
+          if (id) s0.updateMessageMeta(id, { steered: true });
         }
       } catch (err) {
+        if (err instanceof RetiredDraftError) {
+          // Close transferred this item to the draft list, including its preview.
+          failedBeforeCommit = true;
+          return;
+        }
         if (disposed) {
           revokeAttachmentBlobUrls(head.attachments);
           return;
         }
-        if (!getState().preparingQueuedMessage) {
-          // The local turn already exists. Retrying belongs to that message;
-          // keep later items manual instead of sending through the failure.
+        const current = getState();
+        if (current.preparingQueuedMessage !== head) {
+          // The local turn committed. Its idle transition handles terminal
+          // errors. A late failure must not roll back a newer preparation.
           revokeAttachmentBlobUrls(head.attachments);
-          set(cur => ({
-            unsentDrafts: [
-              ...cur.unsentDrafts,
-              ...cur.queuedMessages.map(item => ({ ...item, status: 'draft' as const })),
-            ],
-            queuedMessages: [],
-          }));
+          const id = current.sessionStatus !== 'idle' && submittedUserId(current);
+          if (id && current.messageOrder.at(-2) === id) keepForRecall();
           return;
         }
         const errorMsg = err instanceof Error ? err.message : String(err);
+        // Only a retry, skip or new submission should resume a failed queue.
+        // A timer here could send the next item while the user edits this one.
+        failedBeforeCommit = true;
         set((cur) => ({
+          dequeuing: false,
           preparingQueuedMessage: null,
           queuedMessages: [
             { ...head, status: 'failed' as const, error: errorMsg },
@@ -306,7 +362,7 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
       } finally {
         // The visual gap starts only after preparation settles. An earlier idle
         // transition may have been ignored while this item owned the queue.
-        if (!disposed) {
+        if (!disposed && !failedBeforeCommit) {
           dequeueBreatherTimer = setTimeout(() => {
             dequeueBreatherTimer = null;
             if (disposed) return;
@@ -320,8 +376,15 @@ export function createQueueActions(set: SetState, getState: GetState): QueueActi
     cancelDequeueBreather: () => {
       if (disposed) return;
       disposed = true;
-      getState().queuedMessages.forEach(item => revokeAttachmentBlobUrls(item.attachments));
-      getState().unsentDrafts?.forEach(item => revokeAttachmentBlobUrls(item.attachments));
+      sends.abort();
+      const { queuedMessages, unsentDrafts, preparingQueuedMessage } = getState();
+      queuedMessages.forEach(item => revokeAttachmentBlobUrls(item.attachments));
+      unsentDrafts?.forEach(item => revokeAttachmentBlobUrls(item.attachments));
+      // Retire live reservations before another store can own this session's
+      // draft key. A late bridge receipt must not rewrite the new store's data.
+      if (preparingQueuedMessage || queuedMessages.some(item => item.status === 'steering')) {
+        keepForRecall('disposed');
+      }
       if (dequeueBreatherTimer !== null) {
         clearTimeout(dequeueBreatherTimer);
         dequeueBreatherTimer = null;

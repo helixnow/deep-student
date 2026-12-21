@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TestHost } from '../../../kernel/testing.ts';
@@ -7,6 +8,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { Connection } from '../../../platform/storage/connection.ts';
 import { PROFILES } from '../../../platform/storage/profiles.ts';
 import { DataSpaceManager } from '../../../platform/storage/data-space.ts';
+import * as backupCommon from '../../../platform/storage/backup-common.ts';
 import { createStorageService, type StorageServiceImpl } from '../../../platform/storage/service.ts';
 import type { CryptoPublication, CryptoPublicationJournal } from '../../../platform/secrets/api.ts';
 import {
@@ -154,6 +156,103 @@ async function createRestoreHost({ legacyAuditScope = false } = {}) {
 }
 
 describe('S5-15 pre-restore safety snapshot creation, visibility, and rollback', () => {
+  it.for(['missing', 'empty', 'low-space'] as const)('keeps both slots intact when preflight detects %s', async (reason, { signal }) => {
+    const { host, dataSpace } = await createRestoreHost({ legacyAuditScope: true });
+    seedCoreDbsInSlot(dataSpace.activeDir(), 'CURRENT');
+    const previous = join(dataSpace.inactiveDir(), 'previous.txt');
+    writeFileSync(previous, 'survivor');
+    const root = hostBackupRoot(host);
+    const manifest = findBackup(root, 'target-snapshot');
+    const args = { backupId: manifest.backup_id };
+    const dir = join(root, args.backupId);
+    const path = join(dir, 'chat_v2.db');
+    const freeSpace = reason === 'low-space' ? vi.spyOn(backupCommon, 'getAvailableDiskSpace').mockReturnValue(1) : null;
+    try {
+      if (reason === 'missing') {
+        renameSync(path, join(dir, 'unavailable.db'));
+      } else if (reason === 'empty') {
+        // SQLite integrity_check reports "ok" for a zero-byte file, even without a header.
+        writeFileSync(path, '');
+        const chat = manifest.files.find(file => file.database_id === 'chat_v2')!;
+        chat.size = 0;
+        chat.sha256 = sha256File(path, 0);
+        updateCoverage(manifest, 'database:chat_v2', 'complete', [chat.path]);
+        saveManifest(join(dir, 'manifest.json'), manifest);
+      } else {
+        expect(await host.invoke('data_governance_check_disk_space_for_restore', args))
+          .toMatchObject({ has_enough_space: false, available_bytes: 1 });
+      }
+      const backups = await host.invoke<Array<{ path: string; restorable: boolean }>>('data_governance_get_backup_list');
+      const verification = await host.invoke('data_governance_verify_backup', args);
+      const { job_id } = await host.invoke<{ job_id: string }>('data_governance_restore_backup', args);
+      const job = await waitForJob(host, job_id, signal);
+      expect(job.status, String(job.message)).toBe('failed');
+      expect(job.message).toContain(reason === 'low-space' ? '磁盘空间不足' : 'chat_v2');
+      expect(backups.find(item => item.path === args.backupId)?.restorable).toBe(reason === 'low-space');
+      expect(verification).toMatchObject({ is_valid: reason === 'low-space' });
+      expect(readSentinelMarker(join(dataSpace.activeDir(), 'chat_v2.db'))).toBe('chat_v2:CURRENT');
+      expect(readFileSync(previous, 'utf8')).toBe('survivor');
+      expect(dataSpace.restoreCutoverPending()).toBeNull();
+    } finally {
+      freeSpace?.mockRestore();
+    }
+  });
+
+  it('does not publish a full backup when a core database was truncated to zero bytes', async ({ signal }) => {
+    const { host, dataSpace } = await createRestoreHost();
+    seedCoreDbsInSlot(dataSpace.activeDir(), 'CURRENT');
+    writeFileSync(join(dataSpace.activeDir(), 'chat_v2.db'), '');
+    const { job_id } = await host.invoke<{ job_id: string }>('data_governance_run_backup', { includeAssets: true });
+    const job = await waitForJob(host, job_id, signal);
+    expect(job.status, String(job.message)).toBe('failed');
+    expect(job.message).toContain('chat_v2');
+    expect(await host.invoke('data_governance_get_backup_list')).toEqual([expect.objectContaining({ path: 'target-snapshot' })]);
+  });
+
+  it('keeps a committed restore locked and restartable if staging cleanup fails', async ({ signal }) => {
+    const { host, dataSpace, publication } = await createRestoreHost();
+    seedCoreDbsInSlot(dataSpace.activeDir(), 'CURRENT');
+    const root = hostBackupRoot(host);
+    const manifest = findBackup(root, 'target-snapshot');
+    const dir = join(root, manifest.backup_id);
+    const key = 'crypto/.master_key';
+    mkdirSync(join(dir, 'crypto'));
+    writeFileSync(join(dir, key), Buffer.alloc(32, 1).toString('base64'));
+    const size = readFileSync(join(dir, key)).length;
+    manifest.files.push({ path: key, size, sha256: sha256File(join(dir, key), size) });
+    manifest.key_policy = 'included_local';
+    updateCoverage(manifest, 'crypto', 'complete', [key]);
+    markFull(manifest);
+    saveManifest(join(dir, 'manifest.json'), manifest);
+
+    const remove = fs.rmSync;
+    let interrupted = false;
+    const cleanup = vi.spyOn(fs, 'rmSync').mockImplementation((path, options) => {
+      if (String(path).startsWith(join(host.app.dataDir, 'crypto-restore-staging-')) && dataSpace.restoreCutoverPending()) {
+        interrupted = true;
+        throw Object.assign(new Error('staging busy'), { code: 'EBUSY' });
+      }
+      remove(path, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      const { job_id } = await host.invoke<{ job_id: string }>('data_governance_restore_backup', { backupId: manifest.backup_id });
+      const job = await waitForJob(host, job_id, signal);
+      expect(interrupted, String(job.message)).toBe(true);
+      expect(dataSpace.restoreCutoverPending()).toMatchObject({ backup_id: manifest.backup_id, target_slot: 'slotB' });
+      expect(job.status, String(job.message)).toBe('completed');
+      expect(job.result).toMatchObject({ requires_restart: true });
+      expect(await host.invoke('data_governance_get_maintenance_status')).toMatchObject({ is_in_maintenance_mode: true });
+      const restarted = new DataSpaceManager(host.app.dataDir, publication);
+      await restarted.initializeOnStart();
+      expect(readSentinelMarker(join(restarted.activeDir(), 'chat_v2.db'))).toBe('chat_v2:RESTORED_TARGET');
+      expect(existsSync(join(restarted.activeDir(), '.restore_activation_pending.json'))).toBe(true);
+    } finally {
+      cleanup.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
   it('rejects a future schema hidden by old metadata before clearing any candidate files', async ({ signal }) => {
     const { host, dataSpace } = await createRestoreHost();
     const root = hostBackupRoot(host);

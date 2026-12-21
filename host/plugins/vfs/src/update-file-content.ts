@@ -14,6 +14,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { VfsFile, VfsReposService } from '../../vfs-repos/api.ts';
 import type { UnitBuilderService } from '../../vfs-index/api.ts';
+import { sharedUpdateFingerprint } from '../repository/file-sharing.ts';
 import { updatedEvent } from './dstu-types.ts';
 import { VfsError } from './error.ts';
 import { fs, LocalRuntimeUnavailableError } from './local-runtime.ts';
@@ -33,6 +34,8 @@ export interface VfsUpdateFileContentParams {
   fileId: string;
   base64Content: string;
   syncOriginalPath?: boolean | null;
+  /** Returned in VFS_SHARED_UPDATE_REQUIRED for this precise update. */
+  sharedUpdateConfirmation?: string;
 }
 
 export interface VfsUpdateFileContentResult {
@@ -189,6 +192,15 @@ async function updateFileContent(
   }
 
   const sha256 = toHex(await createWebCrypto().digest('SHA-256', content));
+  const assertSharedUpdate = (file: VfsFile) => {
+    const token = sharedUpdateFingerprint(conn, file, sha256, params.syncOriginalPath !== false);
+    if (token === null && params.sharedUpdateConfirmation === undefined) return;
+    if (token === null || params.sharedUpdateConfirmation !== undefined && params.sharedUpdateConfirmation !== token) {
+      throw new Error('CONFLICT(vfs.file.shared_update_changed)');
+    }
+    if (params.sharedUpdateConfirmation !== token) throw new Error(`VFS_SHARED_UPDATE_REQUIRED:${token}`);
+  };
+  assertSharedUpdate(current);
   const blobsDir = deps.blobsDir();
   const blobExtension = extensionForMime(current.fileName, mimeType);
 
@@ -239,6 +251,15 @@ async function updateFileContent(
     const persistedPath = await repos.blobs.persistBlob(conn, blobsDir, content, blobExtension);
     const outcome = deps.withSavepoint(conn, 'vfs_update_file_content_saga', () => {
       const storedBlob = repos.blobs.storeBlob(conn, blobsDir, content, mimeType, blobExtension, persistedPath);
+      // After the first write acquires the DB lock, re-check both the source
+      // version and ALL visibility routes before publishing the replacement.
+      const latest = repos.files.getFile(conn, fileId);
+      if (!latest || latest.status !== 'active' || latest.deletedAt || latest.updatedAt !== current.updatedAt
+        || latest.blobHash !== current.blobHash || latest.sha256 !== current.sha256
+        || latest.resourceId !== current.resourceId || latest.originalPath !== current.originalPath) {
+        throw new Error('CONFLICT(vfs.file.version)');
+      }
+      assertSharedUpdate(latest);
       const replaced = repos.files.replaceFileContentWithConn(conn, fileId, {
         sha256,
         size: content.length,

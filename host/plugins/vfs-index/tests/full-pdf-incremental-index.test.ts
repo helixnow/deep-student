@@ -97,6 +97,54 @@ function createFakeLanceStore(db: DatabaseHandle) {
 }
 
 describe('Issue #629: full PDF preview expansion, textbook unit sync, incremental OCR, and index consistency', () => {
+  it('respects current PDF OCR settings on later indexing passes and reuses completed pages', async () => {
+    const { db, storage } = freshDb();
+    const owner = bindRealOwner(db);
+    const blobsDir = path.join(storage.locations.activeDir, 'vfs_blobs');
+    const bytes = new Uint8Array([1, 2, 3]);
+    const persisted = await owner.blobs.persistBlob(db, blobsDir, bytes, 'jpg');
+    const blobHash = owner.blobs.storeBlob(db, blobsDir, bytes, 'image/jpeg', 'jpg', persisted).hash;
+    const preview = JSON.stringify({
+      pages: [{ pageIndex: 0, blobHash, width: 12, height: 12, mimeType: 'image/jpeg' }],
+      totalPages: 1, renderedAt: 'now', renderDpi: 150,
+    });
+    const file = owner.files.createFileWithDocDataInFolder(
+      db, 'scan-test', 'scan.pdf', 128, 'file', 'application/pdf', null, null, null, preview, null, 1,
+    );
+    const unitIndex = new VfsUnitIndexService({ database: db, repositories: () => owner });
+    const { runtime } = createEmbeddingTracker();
+    const { store } = createFakeLanceStore(db);
+    const config = { enabled: false, ocrScannedPdf: true, ocrImages: false, pdfTextThreshold: 100 };
+    let calls = 0;
+    const recovery = new VfsOcrRecovery({
+      db, blobsDir, readBytes: async () => bytes, repositories: () => owner, pdfOcrConfig: () => config,
+      provider: { available: async () => true, recognize: async () => { calls++; return '识别文本'; } },
+    });
+    const indexing = new VfsFullIndexingService({
+      db, pipeline: new VfsEmbeddingPipeline(runtime, store), lanceStore: store, vectorIndexAvailable: () => false,
+      ocrRecovery: recovery, unitSync: { syncResourceUnits: id => unitIndex.syncResourceUnitsForResource(id).length },
+    });
+    const run = () => indexing.indexResource(file.resourceId!);
+    await run();
+    config.enabled = true;
+    config.ocrScannedPdf = false;
+    await run();
+    config.ocrScannedPdf = true;
+    config.pdfTextThreshold = 0;
+    await run();
+    expect(calls).toBe(0);
+    owner.files.updatePdfExtractedText(db, file.id, '扫描'.repeat(25), 1);
+    config.pdfTextThreshold = 50;
+    await run();
+    expect(calls).toBe(0);
+    owner.files.updatePdfExtractedText(db, file.id, '汉字Ab'.repeat(30), 1);
+    config.pdfTextThreshold = 150;
+    await run();
+    expect(calls).toBe(1);
+    await run();
+    expect(calls).toBe(1);
+  });
+
   it('preserves textbook text segments on preview expansion (32 -> 58 pages), marks pending, and incrementally OCRs & indexes ONLY new pages', async () => {
     const { db, storage } = freshDb();
     const owner = bindRealOwner(db);

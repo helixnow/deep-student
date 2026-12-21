@@ -350,4 +350,62 @@ describe('chat_v2 session export', () => {
     await expect(host.invoke('chat_v2_export_session', { sessionId: '   ' }))
       .rejects.toContain('Invalid session ID: empty or whitespace-only');
   });
+
+  it('exports names for attachments and user-selected references without debug errors or hidden variants', async () => {
+    seedRichSession();
+    createMessage(f.db, {
+      id: 'msg_ref', sessionId: SESSION_ID, role: 'user', timestamp: 3_000, blockIds: [],
+      _meta: { contextSnapshot: {
+        userRefs: [{ resourceId: 'res_file', hash: 'h', typeId: 'file', displayName: '作业 [1].pdf' }],
+        retrievalRefs: [{ resourceId: 'res_auto', hash: 'h', typeId: 'note', displayName: 'private search hit' }],
+        pathMap: { res_file: '/internal/local/notes.pdf' },
+      } },
+    });
+    f.db.run('UPDATE chat_v2_blocks SET error = ?1 WHERE id = ?2', ['raw debug error', 'blk_active_tool']);
+    const { content, messageCount } = await host.invoke<{ content: string; messageCount: number }>(
+      'chat_v2_export_session', { sessionId: SESSION_ID });
+    expect(messageCount).toBe(3);
+    expect(content).toContain('notes.png');
+    expect(content).toContain('作业 [1].pdf');
+    for (const hidden of ['raw debug error', 'private search hit', '/internal/local', PREVIEW_BASE64,
+      'private reasoning', 'alternative answer', SECRET_API_KEY]) expect(content).not.toContain(hidden);
+  });
+
+  it('redacts private metadata and tool credentials from ordinary JSON while keeping both variants and attachment references', async () => {
+    seedRichSession();
+    f.db.run('UPDATE chat_v2_sessions SET metadata_json = ?1 WHERE id = ?2',
+      [JSON.stringify({ groupSystemPromptSnapshot: 'private instructions', origin: 'test' }), SESSION_ID]);
+    const { content } = await host.invoke<{ content: string }>(
+      'chat_v2_export_session', { sessionId: SESSION_ID, format: 'json' });
+    for (const hidden of [SECRET_API_KEY, 'hunter2', 'token=leaked', 'private instructions', PREVIEW_BASE64]) {
+      expect(content.includes(hidden)).toBe(false);
+    }
+    const data = JSON.parse(content);
+    expect(data.session.metadata.origin).toBe('test');
+    expect(data.messages[0].attachments[0].name).toBe('notes.png');
+    expect(data.messages[1].variants).toHaveLength(2);
+    expect(data.blocks.map((block: { content: string }) => block.content)).toEqual(
+      expect.arrayContaining(['final answer', 'alternative answer']));
+    expect(loadSessionFull(f.db, SESSION_ID).messages[0]!.attachments![0]!.previewUrl).toBe(PREVIEW_BASE64);
+  });
+
+  it('never renders another turn’s content through a stale block ID', async () => {
+    seedRichSession();
+    createMessage(f.db, {
+      id: 'msg_stale', sessionId: SESSION_ID, role: 'user', timestamp: 3_000,
+      blockIds: ['blk_inactive_answer'],
+    });
+    await expect(host.invoke('chat_v2_export_session', { sessionId: SESSION_ID })).rejects.toContain('block');
+  });
+
+  it('keeps the selected variant and the entire Markdown body including indented code, math and whitespace', async () => {
+    const body = '    const x = 1;\n\n$$\\frac{a}{b}$$\n\n```ts\n  let y = 2;\n```\n' + '题🙂'.repeat(40_000) + '  ';
+    seedRichSession();
+    f.db.run('UPDATE chat_v2_messages SET active_variant_id = ?1 WHERE id = ?2', [INACTIVE_VARIANT_ID, ASSISTANT_MSG_ID]);
+    f.db.run('UPDATE chat_v2_blocks SET content = ?1 WHERE id = ?2', [body, 'blk_inactive_answer']);
+    const { content } = await host.invoke<{ content: string }>('chat_v2_export_session', { sessionId: SESSION_ID });
+    expect(content.includes(body)).toBe(true);
+    expect(content).not.toContain('final answer');
+    expect(content).not.toContain('web_search');
+  });
 });

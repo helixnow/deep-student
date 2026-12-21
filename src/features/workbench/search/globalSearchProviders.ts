@@ -197,6 +197,27 @@ interface ListedChatSessionRow {
   description?: string | null;
   mode?: string | null;
   updatedAt?: string | null;
+  persistStatus?: string;
+  metadata?: {
+    chatV2Draft?: { hidden?: boolean };
+    superagent?: unknown;
+    super_agent?: { hidden?: boolean };
+  };
+}
+
+// Match the global history scope. Visible Super and read-only subagent
+// sessions are distinct from the internal router/worker and hidden drafts.
+function isSearchableSession(row: ListedChatSessionRow): boolean {
+  return Boolean(row.id) && row.mode !== 'agent'
+    && row.persistStatus !== 'archived' && row.persistStatus !== 'deleted'
+    && !row.metadata?.chatV2Draft?.hidden && row.metadata?.superagent == null
+    && !row.metadata?.super_agent?.hidden;
+}
+
+/** A desktop result ID may outlive its query by an arbitrary amount of time. */
+export async function isChatSearchResultAvailable(sessionId: string): Promise<boolean> {
+  const session = await invoke<ListedChatSessionRow | null>('chat_v2_get_session', { sessionId });
+  return session?.id === sessionId && isSearchableSession(session);
 }
 
 const UNTITLED_SESSION_ALIASES = [
@@ -239,13 +260,14 @@ export async function fetchChatSearchResults(
 ): Promise<SessionSearchItem[]> {
   if (signal.aborted) return [];
   const trimmedQuery = query.trim();
+  if (!trimmedQuery || limit <= 0) return [];
   const queryLower = trimmedQuery.toLowerCase();
   const [contentResult, sessionResult] = await Promise.allSettled([
     invoke<ContentSearchHit[]>('chat_v2_search_content', {
       query: trimmedQuery,
       limit: 30,
     }),
-    invoke<Array<{ id: string; title?: string | null; description?: string | null }>>('chat_v2_search_sessions', {
+    invoke<ListedChatSessionRow[]>('chat_v2_search_sessions', {
       query: trimmedQuery,
       limit,
       includeArchived: false,
@@ -285,7 +307,7 @@ export async function fetchChatSearchResults(
   }
   for (const session of titleSessions) {
     if (sessionResults.length >= limit) break;
-    if (!session?.id || seen.has(session.id)) continue;
+    if (!session || !isSearchableSession(session) || seen.has(session.id)) continue;
     seen.add(session.id);
     sessionResults.push({
       sessionId: session.id,
@@ -324,7 +346,7 @@ export async function fetchChatSearchResults(
       for (const row of rows) {
         if (!row || typeof row !== 'object') continue;
         const candidate = row as ListedChatSessionRow;
-        if (!candidate.id || candidate.mode === 'agent' || seenListed.has(candidate.id)) continue;
+        if (!isSearchableSession(candidate) || seenListed.has(candidate.id)) continue;
         seenListed.add(candidate.id);
         listedRows.push(candidate);
       }
@@ -335,21 +357,8 @@ export async function fetchChatSearchResults(
     const matchesUntitled = matchesAliasList(queryLower, UNTITLED_SESSION_ALIASES);
     const matchesGeneric = matchesAliasList(queryLower, GENERIC_CHAT_SESSION_ALIASES);
 
-    // 内存态兜底：仅当列表查询为空且查询命中未命名/通用会话别名时，按需读取 sessionManager 活动会话（不进入首屏静态闭包）
-    if (listedRows.length === 0 && (matchesUntitled || matchesGeneric)) {
-      try {
-        const { sessionManager } = await import('@/features/chat/core/session');
-        if (signal.aborted) return [];
-        const currentId = sessionManager?.getCurrentSessionId?.();
-        if (currentId && !seenListed.has(currentId)) {
-          seenListed.add(currentId);
-          listedRows.push({ id: currentId, title: null, description: null });
-        }
-      } catch {
-        // ignore sessionManager read errors in isolated environments
-      }
-    }
-
+    // Only the visible SQL lists can supply untitled sessions. The current
+    // in-memory ID may point to a hidden draft or an already archived session.
     listedRows.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
 
     const matchedCandidates: Array<{ rank: number; item: SessionSearchItem }> = [];

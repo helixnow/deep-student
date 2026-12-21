@@ -45,6 +45,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.util.Locale;
 import java.util.Map;
@@ -66,6 +67,7 @@ public class DeepStudentNativePlugin extends Plugin {
     private static final String NOTIFICATION_TARGET = "target";
     private static final AtomicInteger NEXT_NOTIFICATION = new AtomicInteger((int) (System.currentTimeMillis() & 0x3fffffff));
     private final Map<String, Closeable> documents = new ConcurrentHashMap<>();
+    private volatile boolean documentsDestroyed;
     private final Map<String, Uri> pickedOutputs = new ConcurrentHashMap<>();
     private final Map<String, File> sharedOutputs = new ConcurrentHashMap<>();
     private android.content.SharedPreferences pendingShares() {
@@ -475,7 +477,7 @@ public class DeepStudentNativePlugin extends Plugin {
         try {
             File local = incomingFile(call.getString("id", ""));
             String handle = UUID.randomUUID().toString();
-            documents.put(handle, new java.io.FileInputStream(local));
+            registerDocument(handle, new java.io.FileInputStream(local));
             call.resolve(new JSObject().put("id", handle).put("size", local.length()));
         } catch (IOException | RuntimeException e) { call.reject("Unreadable shared file", e); }
     }
@@ -517,7 +519,7 @@ public class DeepStudentNativePlugin extends Plugin {
         if (!folder.mkdirs()) { call.reject("无法准备分享文件"); return; }
         File file = new File(folder, name);
         try {
-            documents.put(id, new FileOutputStream(file));
+            registerDocument(id, new FileOutputStream(file));
             sharedOutputs.put(id, file);
             call.resolve(new JSObject().put("id", id));
         } catch (IOException e) { call.reject("无法准备分享文件", e); }
@@ -615,7 +617,7 @@ public class DeepStudentNativePlugin extends Plugin {
                     : getContext().getContentResolver().openInputStream(uri);
                 if (stream == null) throw new IOException("Missing document stream");
                 String id = UUID.randomUUID().toString();
-                documents.put(id, stream);
+                registerDocument(id, stream);
                 JSObject selected = new JSObject().put("id", id).put("name", name);
                 if (writing) {
                     pickedOutputs.put(id, uri);
@@ -635,6 +637,107 @@ public class DeepStudentNativePlugin extends Plugin {
             // The display name is optional; the document stream may still be readable.
         }
         return "deep-student-backup.zip";
+    }
+
+    private void registerDocument(String id, Closeable stream) throws IOException {
+        documents.put(id, stream);
+        // The picker callback can still be queued on Capacitor's plugin thread during teardown.
+        if (documentsDestroyed) {
+            if (documents.remove(id, stream)) stream.close();
+            throw new IOException("Document session closed");
+        }
+    }
+
+    /** An opaque, single-use cache handle. The renderer never supplies or receives a path. */
+    static final class ImageExport extends OutputStream {
+        private final RandomAccessFile file;
+
+        ImageExport(File cache) throws IOException {
+            if (cache == null) throw new IOException("Missing application cache");
+            file = new RandomAccessFile(File.createTempFile("image-export-", ".part", cache), "rw");
+        }
+
+        @Override public void write(int value) throws IOException {
+            file.write(value);
+        }
+
+        @Override public void write(byte[] bytes, int offset, int length) throws IOException {
+            file.write(bytes, offset, length);
+        }
+
+        @Override public void close() throws IOException {
+            // Reclaim the cache space on publication, cancellation, errors and activity teardown.
+            try (RandomAccessFile owned = file) {
+                owned.setLength(0);
+            }
+        }
+
+        static void abort(Map<String, Closeable> documents, String id) throws IOException {
+            Closeable stream = documents.get(id);
+            if (stream instanceof ImageExport && documents.remove(id, stream)) stream.close();
+        }
+
+        static void publish(Map<String, Closeable> documents, Map<String, ?> pickedOutputs,
+                            String id, String targetId, Object expectedSize) throws IOException {
+            Closeable source = documents.get(id);
+            Closeable target = documents.get(targetId);
+            // Claim both handles before copying. closeDocument/teardown can no longer close them mid-copy.
+            try (ImageExport staged = source instanceof ImageExport && documents.remove(id, source)
+                        ? (ImageExport) source : null;
+                 OutputStream out = target instanceof OutputStream && pickedOutputs.remove(targetId) != null
+                        && documents.remove(targetId, target) ? (OutputStream) target : null) {
+                if (staged == null || out == null) throw new IOException("Invalid export handles");
+                long remaining = staged.file.length();
+                // Capacitor may decode a JS integer as Integer, Long or Double.
+                if (remaining <= 0 || !(expectedSize instanceof Number)
+                        || ((Number) expectedSize).doubleValue() != remaining) {
+                    throw new IOException("Incomplete image export");
+                }
+                staged.file.seek(0);
+                byte[] buffer = new byte[CHUNK_SIZE];
+                while (remaining > 0) {
+                    int count = (int) Math.min(remaining, buffer.length);
+                    staged.file.readFully(buffer, 0, count);
+                    out.write(buffer, 0, count);
+                    remaining -= count;
+                }
+                out.flush();
+            }
+        }
+    }
+
+    @PluginMethod
+    public void beginImageExport(PluginCall call) {
+        if (call.getData().length() != 0) { call.reject("Unexpected image export arguments"); return; }
+        try {
+            String id = UUID.randomUUID().toString();
+            registerDocument(id, new ImageExport(getContext().getCacheDir()));
+            call.resolve(new JSObject().put("id", id));
+        } catch (IOException | RuntimeException error) {
+            call.reject("Unable to prepare the image export", error);
+        }
+    }
+
+    @PluginMethod
+    public void publishImageExport(PluginCall call) {
+        // Capacitor invokes PluginMethods on its plugin thread, including slow SAF providers.
+        try {
+            ImageExport.publish(documents, pickedOutputs, call.getString("id", ""),
+                call.getString("targetId", ""), call.getData().opt("size"));
+            call.resolve();
+        } catch (IOException | RuntimeException error) {
+            call.reject("Unable to publish the image export", error);
+        }
+    }
+
+    @PluginMethod
+    public void abortImageExport(PluginCall call) {
+        try {
+            ImageExport.abort(documents, call.getString("id", ""));
+            call.resolve();
+        } catch (IOException | RuntimeException error) {
+            call.reject("Unable to close the image export", error);
+        }
     }
 
     @PluginMethod
@@ -675,7 +778,10 @@ public class DeepStudentNativePlugin extends Plugin {
 
     @PluginMethod
     public void closeDocument(PluginCall call) {
-        Closeable stream = documents.remove(call.getString("id", ""));
+        String id = call.getString("id", "");
+        Closeable stream = documents.remove(id);
+        // Ordinary saves keep their android-saf: link for openExternal. Cancelled exports return no link.
+        if (Boolean.TRUE.equals(call.getBoolean("discard"))) pickedOutputs.remove(id);
         try {
             if (stream != null) stream.close();
             call.resolve();
@@ -986,6 +1092,7 @@ public class DeepStudentNativePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        documentsDestroyed = true;
         synchronized (ttsLock) {
             ttsInitGeneration++;
             ttsInitializing = false;
@@ -1000,9 +1107,9 @@ public class DeepStudentNativePlugin extends Plugin {
                 ttsEngine = null;
             }
         }
-        for (Closeable stream : documents.values()) {
-            try { stream.close(); } catch (IOException ignored) { }
+        for (Map.Entry<String, Closeable> entry : documents.entrySet()) {
+            if (!documents.remove(entry.getKey(), entry.getValue())) continue;
+            try { entry.getValue().close(); } catch (IOException ignored) { }
         }
-        documents.clear();
     }
 }

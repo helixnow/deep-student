@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import pluginHost from '../plugins.ts';
 import { PluginManager, asAppError } from '../plugin-manager.ts';
 import { PluginState, canTransitionTo, emptyStatusSnapshot, type ChannelPlugin, type PluginInfo, type PluginRuntimeContext, type PluginSettings, type PluginStatusSnapshot } from '../plugin-types.ts';
@@ -502,6 +502,25 @@ describe('ilink plugin config and status', () => {
 });
 
 describe('plugin command surface', () => {
+  it('loads the iLink login QR code through Host HTTP without falling back on network errors', async () => {
+    const direct = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected direct connection'));
+    const request = vi.fn().mockRejectedValue(new Error('proxy unavailable'));
+    const host = await createTestHost({
+      provide: { settings: new MemorySettings(), http: { fetch: request } },
+      plugins: [[pluginHost, { bootstrap: false }]],
+    });
+    try {
+      await host.invoke('plugin_begin_login', { id: 'ilinkbot' });
+      await until(() => request.mock.calls.length > 0 || direct.mock.calls.length > 0);
+      expect(request).toHaveBeenCalledWith(expect.stringContaining('/ilink/bot/get_bot_qrcode?'),
+        expect.objectContaining({ signal: expect.any(AbortSignal) }));
+      expect(direct).not.toHaveBeenCalled();
+    } finally {
+      direct.mockRestore();
+      await host.dispose();
+    }
+  });
+
   it('registers all 11 plugin commands and reports the built-in bot', async () => {
     const settings = new MemorySettings();
     const host = await createTestHost({ provide: { settings }, plugins: [[pluginHost, { bootstrap: false }]] });

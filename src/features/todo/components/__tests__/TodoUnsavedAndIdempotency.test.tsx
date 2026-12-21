@@ -147,6 +147,7 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
       selectedItemId: null,
       quickAddPreset: null,
       inputDrafts: {},
+      failedTextEdits: {},
       isLoadingItems: false,
       isLoadingLists: false,
       itemsRequestVersion: 0,
@@ -167,6 +168,123 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
   });
 
   describe('TodoItemDetail unsaved changes guard', () => {
+    function ConnectedDetail({ id }: { id: string }) {
+      const item = useTodoStore((state) => state.items.find((row) => row.id === id));
+      return item ? <TodoItemDetail key={id} item={item} onClose={vi.fn()} /> : null;
+    }
+
+    it('keeps a failed edit visible after blur and retries the same text without a false Saved indicator', async () => {
+      const item = makeItem({ id: 'edit-offline' });
+      const draft = '函数连续的证明 · proof of continuity';
+      const write = deferred<TodoItem>();
+      useTodoStore.setState({ items: [item] });
+      updateTodoItemApiMock.mockReturnValueOnce(write.promise);
+      render(<ConnectedDetail id={item.id} />);
+      const input = screen.getByTestId('todo-detail-description');
+      fireEvent.change(input, { target: { value: draft } });
+      fireEvent.blur(input);
+      await act(async () => { write.reject(new Error('offline')); });
+      expect(screen.queryByLabelText('todo:detail.saved')).toBeNull();
+      expect(input).toHaveValue(draft);
+      expect(useTodoStore.getState().items[0].description).toBe(item.description);
+      const saved = { ...item, description: draft };
+      updateTodoItemApiMock.mockResolvedValueOnce(saved);
+      listTodoItemsApiMock.mockResolvedValue([saved]);
+      const retry = screen.getByRole('button', { name: 'common:retry' });
+      retry.focus();
+      await act(async () => { fireEvent.click(retry); });
+      expect(input).toHaveFocus();
+      expect(updateTodoItemApiMock).toHaveBeenCalledTimes(2);
+      expect(updateTodoItemApiMock).toHaveBeenLastCalledWith({ id: item.id, description: draft });
+      expect(screen.getByLabelText('todo:detail.saved')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'common:retry' })).toBeNull();
+      expect(useTodoStore.getState().items[0].description).toBe(draft);
+    });
+
+    it('forgets failed text when the user restores the original without another write', async () => {
+      const item = makeItem({ id: 'edit-revert' });
+      useTodoStore.setState({ items: [item] });
+      updateTodoItemApiMock.mockRejectedValueOnce(new Error('offline'));
+      const { rerender } = render(<ConnectedDetail id={item.id} />);
+      const input = screen.getByTestId('todo-detail-description');
+      fireEvent.change(input, { target: { value: 'Discard this text' } });
+      await act(async () => { fireEvent.blur(input); });
+      expect(screen.getByText('todo:detail.textSaveFailed')).toBeInTheDocument();
+      fireEvent.change(input, { target: { value: item.description } });
+      await act(async () => { fireEvent.blur(input); });
+      expect(screen.queryByText('todo:detail.textSaveFailed')).toBeNull();
+      rerender(<ConnectedDetail id="other" />);
+      rerender(<ConnectedDetail id={item.id} />);
+      expect(screen.getByTestId('todo-detail-description')).toHaveValue(item.description);
+      expect(updateTodoItemApiMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('retries both fields after two overlapping writes fail, even if the second snapshot contained the optimistic title', async () => {
+      const item = makeItem({ id: 'overlapping-offline' });
+      const saved = { ...item, title: 'Revised title', description: '新的证明' };
+      const titleWrite = deferred<TodoItem>();
+      const bothWrite = deferred<TodoItem>();
+      useTodoStore.setState({ items: [item] });
+      updateTodoItemApiMock.mockReturnValueOnce(titleWrite.promise).mockReturnValueOnce(bothWrite.promise)
+        .mockResolvedValueOnce(saved);
+      listTodoItemsApiMock.mockResolvedValue([saved]);
+      render(<ConnectedDetail id={item.id} />);
+      const title = screen.getByLabelText('todo:placeholders.title');
+      const description = screen.getByTestId('todo-detail-description');
+      fireEvent.change(title, { target: { value: saved.title } });
+      fireEvent.blur(title);
+      fireEvent.change(description, { target: { value: saved.description } });
+      fireEvent.blur(description);
+      await act(async () => {
+        titleWrite.reject(new Error('offline'));
+        bothWrite.reject(new Error('offline'));
+      });
+      expect(title).toHaveValue(saved.title);
+      expect(description).toHaveValue(saved.description);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'common:retry' })); });
+      expect(updateTodoItemApiMock).toHaveBeenCalledTimes(3);
+      expect(updateTodoItemApiMock).toHaveBeenLastCalledWith({ id: item.id, title: saved.title, description: saved.description });
+      expect(screen.queryByText('todo:detail.textSaveFailed')).toBeNull();
+    });
+
+    it('restores an unmounted failed title only for its own task and honors discard', async () => {
+      const a = makeItem({ id: 'offline-a' });
+      const b = makeItem({ id: 'offline-b', title: 'Another list' });
+      const write = deferred<TodoItem>();
+      useTodoStore.setState({ items: [a, b] });
+      updateTodoItemApiMock.mockReturnValueOnce(write.promise);
+      const { rerender } = render(<ConnectedDetail id={a.id} />);
+      const title = () => screen.getByPlaceholderText('todo:placeholders.title');
+      fireEvent.change(title(), { target: { value: '未保存的标题' } });
+      rerender(<ConnectedDetail id={b.id} />);
+      await act(async () => { write.reject(new Error('offline')); });
+      expect(title()).toHaveValue(b.title);
+      rerender(<ConnectedDetail id={a.id} />);
+      expect(title()).toHaveValue('未保存的标题');
+      fireEvent.keyDown(title(), { key: 'Escape' });
+      fireEvent.click(screen.getByTestId('unsaved-changes-discard'));
+      rerender(<ConnectedDetail id={b.id} />);
+      rerender(<ConnectedDetail id={a.id} />);
+      expect(title()).toHaveValue(a.title);
+      expect(updateTodoItemApiMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('retains an intentionally cleared description if the list changes before unmount flush', async () => {
+      const item = makeItem({ id: 'clear-before-switch' });
+      useTodoStore.setState({ items: [item] });
+      updateTodoItemApiMock.mockRejectedValueOnce(new Error('offline'));
+      render(<ConnectedDetail id={item.id} />);
+      fireEvent.change(screen.getByLabelText('todo:fields.description'), { target: { value: '' } });
+      await act(async () => { useTodoStore.setState({ activeListId: 'another-list', items: [] }); });
+      expect(updateTodoItemApiMock).toHaveBeenCalledWith({ id: item.id, description: '' });
+      act(() => { useTodoStore.setState({ activeListId: item.todoListId, items: [item] }); });
+      expect(screen.getByLabelText('todo:fields.description')).toHaveValue('');
+      expect(screen.getByText('todo:detail.textSaveFailed')).toBeInTheDocument();
+      fireEvent.keyDown(screen.getByLabelText('todo:fields.description'), { key: 'Escape' });
+      fireEvent.click(screen.getByTestId('unsaved-changes-discard'));
+      expect(screen.getByLabelText('todo:fields.description')).toHaveValue(item.description);
+    });
+
     it('closes immediately on Escape or close button when form is clean', () => {
       const onClose = vi.fn();
       const { container } = render(<TodoItemDetail item={makeItem()} onClose={onClose} />);

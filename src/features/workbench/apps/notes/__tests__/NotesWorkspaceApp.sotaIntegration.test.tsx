@@ -5,7 +5,7 @@ import type { AppWindowProps } from '../../../core/types';
 import type { DstuNode } from '@/dstu/types';
 
 interface MutableStore {
-  nodes: DstuNode[];
+  nodes: Array<DstuNode & { tags?: string[] }>;
   contents: Record<string, string>;
 }
 
@@ -53,8 +53,8 @@ const {
     truncated: false,
     scanFailed: false,
   })),
-  fetchBacklinksFromBackend: vi.fn(async () => null),
-  fetchOutgoingLinksFromBackend: vi.fn(async () => null),
+  fetchBacklinksFromBackend: vi.fn(async () => []),
+  fetchOutgoingLinksFromBackend: vi.fn(async () => []),
 }));
 
 vi.mock('../wikilinkRenameSync', () => ({ syncWikiLinksAfterNoteRename }));
@@ -62,8 +62,8 @@ vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification }));
 vi.mock('@/utils/notesApi', () => ({
   NotesAPI: { listTags },
 }));
-vi.mock('@/features/notes/backlinksService', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/features/notes/backlinksService')>();
+vi.mock('../backlinksBackend', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../backlinksBackend')>();
   return {
     ...actual,
     fetchBacklinksFromBackend,
@@ -279,7 +279,7 @@ import { NotesWorkspaceApp } from '../NotesWorkspaceApp';
 import { clearPendingNotesFindQueriesForTests } from '@/events/notesFindQuery';
 import { clearAmbientRelatedCache } from '@/shared/notes/ambientRelatedService';
 import { notesCommands } from '@/command-palette/modules/notes.commands';
-import type { DependencyResolver } from '@/command-palette/types';
+import type { DependencyResolver } from '@/command-palette/registry/types';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 
 function makeWindowProps(overrides: Partial<AppWindowProps> = {}): AppWindowProps {
@@ -744,8 +744,8 @@ describe('NotesWorkspaceApp Wave-2 SOTA Integration', () => {
     try {
       runPaletteCommand('notes.toggle-active-recall');
       runPaletteCommand('notes.open-inline-copilot');
-      expect(recallDetails).toEqual([{ noteId: 'created_4', paneId: 'main' }]);
-      expect(copilotDetails).toEqual([{ noteId: 'created_4', paneId: 'main' }]);
+      expect(recallDetails).toEqual([{ noteId: 'created_4', paneId: 'main', windowId: 'notes-sota-window' }]);
+      expect(copilotDetails).toEqual([{ noteId: 'created_4', paneId: 'main', windowId: 'notes-sota-window' }]);
     } finally {
       unlistenCommands();
     }
@@ -767,8 +767,8 @@ describe('NotesWorkspaceApp Wave-2 SOTA Integration', () => {
         target: 'window',
         type: 'notes:insert-wikilink',
         listener: (e: Event) => {
-          const detail = (e as CustomEvent<{ noteId?: string; paneId?: string }>).detail;
-          if (detail?.noteId === 'note_1' && detail?.paneId === 'main') {
+          const detail = (e as CustomEvent<{ noteId?: string; paneId?: string; windowId?: string }>).detail;
+          if (detail?.noteId === 'note_1' && detail?.paneId === 'main' && detail.windowId === 'notes-sota-window') {
             e.preventDefault();
           }
         },

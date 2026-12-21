@@ -1,6 +1,7 @@
 /** Single prepared text turn: pipeline.rs success/cancel/error lifetime + no-tool stream round.
  * This is an explicit internal stage, not a substitute for execute's model/context/tool planning.
  */
+import { projectToolDelivery } from './tool-evidence.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { ChatV2Error, type ChatV2Emitter, type TokenUsage, type MessageSources } from '../../chat/api.ts';
 import type { ApiConfig, LLMManager, LlmStreamEvents, LlmStreamHooks } from '../../llm/api.ts';
@@ -23,7 +24,7 @@ import { loadStreamIdleConfig, needsExtendedFirstTokenWindow, runStreamWithWatch
 /** L02 unified stream adapter port. Production binding uses llmModel2Streaming, never singleShot. */
 export interface UnifiedTextStream {
   call(request: { config: ApiConfig; messages: readonly LegacyChatMessage[]; systemPrompt: string;
-    streamEvent: string; messageId: string; options: PipelineContext['options']; signal: AbortSignal;
+    isDeliveryCurrent?: () => boolean; streamEvent: string; messageId: string; options: PipelineContext['options']; signal: AbortSignal;
     hooks: LlmStreamHooks; disableTools: true; sources?: MessageSources; compactionChecked?: boolean }): Promise<{ cancelled: boolean; assistantMessage: string }>;
 }
 export interface TextExecutionEffects {
@@ -69,13 +70,16 @@ export class TextTurnExecution {
     const assistantId = ctx.assistantMessageId;
     emitter.emitStreamStart(assistantId, ctx.modelDisplayName);
     this.log.info(`[ChatV2::pipeline] Starting pipeline for session=${ctx.sessionId}, assistant_msg=${assistantId}`);
-    if (!(ctx.options.skipUserMessageSave ?? false)) {
-      try {
-        await this.deps.persistence.saveUserMessageImmediately(ctx);
-        this.log.info(`[ChatV2::pipeline] User message saved immediately: id=${ctx.userMessageId}`);
-      } catch (error) { this.log.error(`[ChatV2::pipeline] Failed to save user message immediately (will rely on save_results as fallback): ${message(error)}`); }
-    }
     try {
+      if (!ctx.options.skipUserMessageSave) {
+        try {
+          await this.deps.persistence.saveUserMessageImmediately(ctx);
+          this.log.info(`[ChatV2::pipeline] User message saved immediately: id=${ctx.userMessageId}`);
+        } catch (error) {
+          if (ctx.options.streamGeneration != null) throw error;
+          this.log.error(`[ChatV2::pipeline] Failed to save user message immediately (will rely on save_results as fallback): ${message(error)}`);
+        }
+      }
       if (signal.aborted) throw new ChatV2Error('Cancelled');
       await this.deps.history.loadChatHistory(ctx);
       if (signal.aborted) throw new ChatV2Error('Cancelled');
@@ -172,10 +176,16 @@ export class TextTurnExecution {
     try {
       let result: { cancelled: boolean; assistantMessage: string } | undefined;
       for (let retry = 0; ; retry++) {
+        if (signal.aborted) throw new ChatV2Error('Cancelled');
+        ctx.checkHistory?.();
+        this.deps.persistence.checkRequestTarget(ctx);
         try {
           // The stream port turns the abandoned signal into requestCancelStream; hooks are revoked here first.
+          const delivery = projectToolDelivery(messages, { sessionId: ctx.sessionId, authority: this.deps.history.evidence,
+            initial: ctx.studyContextResolution, memoryEnabled: ctx.options.memoryEnabled });
           const outcome = await runStreamWithWatchdog({ cancellation: signal,
-            start: abandoned => this.deps.stream.call({ config: turn.config, messages,
+            start: abandoned => this.deps.stream.call({ config: turn.config, messages: delivery.messages,
+              ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}),
               systemPrompt: turn.systemPrompt, streamEvent, messageId: ctx.assistantMessageId, options: ctx.options,
               signal: abandoned, hooks, disableTools: true, sources: ctx.retrievedSources }),
             cancelUpstream: () => { this.events.unregisterStreamHooksIfOwner(streamEvent, hooks); },

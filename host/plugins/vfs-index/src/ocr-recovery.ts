@@ -19,16 +19,16 @@ import {
 } from '../repository/index-content.ts';
 import {
   fileExistsRow, getFileBlobHashRow, getFileIdByResourceRow, getFileOcrSourceRow,
-  getProcessingProgressJson, setProcessingProgressJson, updateOcrPagesJsonRow,
+  getProcessingProgressJson, getProcessingRow, RESTART_RECOVERY_REASON, setProcessingProgressJson, updateOcrPagesJsonRow,
 } from '../repository/pdf.ts';
-import { joinOcrPagesText, parseOcrPagesJson } from './indexing-content.ts';
+import { joinOcrPagesText, OCR_FAILED_MARKER, parseOcrPagesJson } from './indexing-content.ts';
 import {
-  findMissingOcrPages, ocrPageKey, ocrPageText,
-  parseStoredOcrState, sortStoredOcrPages, type StoredOcrPage,
+  coveredOcrPages, findMissingOcrPages, ocrPageKey, ocrPageText,
+  parseStoredOcrPagesMap, sortStoredOcrPages, type StoredOcrPage,
 } from './pdf-ocr-merge.ts';
 import { processingProgressSnapshot, serializeProcessingProgress, tryParseProcessingProgress } from './pdf-processing.ts';
 import { decodePreviewJson, type PreviewJson } from './pdf-preview.ts';
-import type { PdfOcrProvider } from './pdf-runtime.ts';
+import type { PdfOcrConfig, PdfOcrProvider } from './pdf-runtime.ts';
 import type { LaneLogger } from './logger.ts';
 import { JsonSyntaxError, rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
 
@@ -38,6 +38,8 @@ export interface OcrRecoveryDeps {
   readonly db: SqlExecutor;
   readonly blobsDir: string;
   readonly provider: PdfOcrProvider;
+  readonly pdfOcrConfig?: () => PdfOcrConfig;
+  readonly isPdfRunning?: (fileId: string) => boolean;
   /** L11 owner repositories; lazily resolved so plugin load order is irrelevant. */
   readonly repositories: () => VfsReposService | undefined;
   /** `ctx.files.readBytes`：OCR 页图片字节（移动端同一套异步接口）。 */
@@ -72,6 +74,8 @@ function text(value: unknown): string | null {
 }
 
 export class VfsOcrRecovery implements OcrRecovery {
+  readonly pdfOcrConfig?: () => PdfOcrConfig;
+  private readonly isPdfRunning: OcrRecoveryDeps['isPdfRunning'];
   private readonly db: SqlExecutor;
   private readonly blobsDir: string;
   private readonly provider: PdfOcrProvider;
@@ -84,6 +88,8 @@ export class VfsOcrRecovery implements OcrRecovery {
     this.db = deps.db;
     this.blobsDir = deps.blobsDir;
     this.provider = deps.provider;
+    this.pdfOcrConfig = deps.pdfOcrConfig;
+    this.isPdfRunning = deps.isPdfRunning;
     this.repositories = deps.repositories;
     this.readBytes = deps.readBytes;
     this.logger = deps.logger;
@@ -156,10 +162,7 @@ export class VfsOcrRecovery implements OcrRecovery {
     // truncated preview may have OCR'd only a subset of the now-expanded pages.
     const existing = file.ocrPagesJson ?? getFileOcrPagesById(this.db, file.id);
     const existingPages = existing !== null ? parseOcrPagesJson(existing) : [];
-    const existingHasValidText = existing !== null && hasValidOcrPages(existingPages);
-    const existingJoined = existingHasValidText ? joinOcrPagesText(existingPages, '第', '页') : null;
-    const existingOcrState = parseStoredOcrState(existing);
-    const existingOcrMap = existingOcrState.pages;
+    const existingJoined = joinOcrPagesText(existingPages, '第', '页');
 
     if (file.mimeType !== null && file.mimeType.startsWith('image/')) {
       if (existingJoined !== null && existingJoined !== '') {
@@ -209,14 +212,28 @@ export class VfsOcrRecovery implements OcrRecovery {
       return null;
     }
 
-    const missingPages = findMissingOcrPages(preview.pages, existingOcrMap, existingOcrState.coveredPages);
-    if (existingHasValidText && missingPages.length === 0) {
+    const existingOcrMap = parseStoredOcrPagesMap(existing, preview.pages);
+    const pagesToOcr = findMissingOcrPages(preview.pages, existingOcrMap);
+    // The independent index worker may reuse cached text, but must not restart
+    // a cancelled job or compete with the foreground pipeline or its recovery.
+    const initial = getProcessingRow(this.db, file.id);
+    if (initial === null || initial.status === 'cancelled' || this.isPdfRunning?.(file.id)
+      || (initial.status === 'pending' && initial.error === RESTART_RECOVERY_REASON)) return existingJoined;
+    const superseded = (): boolean => {
+      if (this.isPdfRunning?.(file.id)) return true;
+      const current = getProcessingRow(this.db, file.id);
+      return current === null || current.status !== initial.status || current.completedAt !== initial.completedAt;
+    };
+    // A later indexing pass must not bypass upload preferences. An empty
+    // index still permits reuse of cached OCR, even with recognition disabled.
+    const config = this.pdfOcrConfig?.();
+    if (pagesToOcr.length === 0 || (config && (!config.enabled || !config.ocrScannedPdf || config.pdfTextThreshold < 1))) {
       if (existingJoined !== null && existingJoined !== '') {
         this.cacheResourceOcrText(resource.id, existingJoined, 'ifEmpty');
-        return existingJoined;
       }
+      return existingJoined;
     }
-    if (existing !== null && !existingHasValidText && existingOcrMap.size === 0) {
+    if (existing !== null && existingJoined === null && existingOcrMap.size === 0) {
       this.logger?.info(
         `[try_auto_ocr_pdf_pages] Existing ocr_pages_json for file ${file.id} could not be parsed into text, will re-OCR`,
       );
@@ -233,11 +250,8 @@ export class VfsOcrRecovery implements OcrRecovery {
       return null;
     }
 
+    if (superseded()) return existingJoined;
     const totalPages = preview.pages.length;
-    const pagesToOcr = existingOcrMap.size > 0 ? missingPages : preview.pages;
-    if (pagesToOcr.length === 0) {
-      return existingJoined;
-    }
     this.logger?.info(
       existingOcrMap.size > 0
         ? `[try_auto_ocr_pdf_pages] Starting incremental auto-OCR for resource ${resource.id} (file=${file.id}, ${pagesToOcr.length} new pages out of ${totalPages})`
@@ -273,7 +287,9 @@ export class VfsOcrRecovery implements OcrRecovery {
             throw new Error(`Blob not found: ${current.blobHash}`);
           }
           const bytes = await this.readBytes(blobPath);
+          if (superseded()) return;
           const pageText = rustTrim(await this.recognize(current.mimeType, bytes));
+          if (pageText === OCR_FAILED_MARKER) throw new Error('Page OCR failed');
           mergedMap.set(ocrPageKey(current.pageIndex), {
             pageIndex: current.pageIndex,
             blocks: pageText === ''
@@ -290,6 +306,7 @@ export class VfsOcrRecovery implements OcrRecovery {
             `[try_auto_ocr_pdf_pages] OCR failed for page ${current.pageIndex} of resource ${resource.id}: ${messageOf(error)}`,
           );
         }
+        if (superseded()) return;
         completed += 1;
         emit({
           type: 'auto_ocr_page',
@@ -307,6 +324,12 @@ export class VfsOcrRecovery implements OcrRecovery {
       { length: Math.min(AUTO_OCR_CONCURRENCY, pageInputs.length) }, () => worker(),
     ));
 
+    // An explicit retry can finish in the time it takes a provider to reply.
+    // Never publish an older result over the newer page cache or its progress.
+    const latest = getFileOcrPagesById(this.db, file.id);
+    if (superseded() || latest !== existing) {
+      return latest === null ? null : joinOcrPagesText(parseOcrPagesJson(latest), '第', '页');
+    }
     const mergedPages = sortStoredOcrPages(mergedMap.values());
     const results: OcrPageResult[] = mergedPages.map((page) => ({
       page_index: page.pageIndex,
@@ -336,7 +359,7 @@ export class VfsOcrRecovery implements OcrRecovery {
     const json = JSON as typeof JSON & { rawJSON(value: string): unknown };
     const ocrJson = JSON.stringify({
       total_pages: totalPagesStored,
-      covered_pages: totalPages,
+      covered_pages: coveredOcrPages(mergedPages),
       pages: results,
       completed_at: new Date().toISOString(),
     }, (_key, value: unknown) => typeof value === 'bigint' ? json.rawJSON(value.toString()) : value);
@@ -351,8 +374,8 @@ export class VfsOcrRecovery implements OcrRecovery {
     if (combinedText !== '') {
       // `indexing.rs:3778`: combined PDF-page OCR updates `updated_at`.
       this.cacheResourceOcrText(resource.id, combinedText, 'withTimestamp');
+      this.markOcrReady(file.id);
     }
-    this.markOcrReady(file.id);
 
     this.logger?.info(
       `[try_auto_ocr_pdf_pages] OCR completed for resource ${resource.id}: ${successCount} success, ${failedCount} failed out of ${pageInputs.length} pages (total cached=${mergedPages.length}/${totalPages})`,
@@ -361,12 +384,12 @@ export class VfsOcrRecovery implements OcrRecovery {
       type: 'auto_ocr_completed',
       resourceId: resource.id,
       fileId: file.id,
-      success: true,
+      success: combinedText !== '',
       successCount,
       failCount: failedCount,
       totalPages: pageInputs.length,
       textLength: utf8ByteLength(combinedText),
-      message: `自动 OCR 完成: ${successCount}/${pageInputs.length} 页成功`,
+      message: combinedText === '' ? '自动 OCR 未识别到文本' : `自动 OCR 完成: ${successCount}/${pageInputs.length} 页成功`,
     });
     return combinedText === '' ? null : combinedText;
   }
@@ -441,8 +464,4 @@ export class VfsOcrRecovery implements OcrRecovery {
     this.logger?.info(`[try_auto_ocr_pdf_pages] Emitted media-processing-progress after auto-OCR: file=${fileId}, ready_modes=[${
       progress.readyModes.map((mode) => JSON.stringify(mode)).join(', ')}]`);
   }
-}
-
-function hasValidOcrPages(pages: readonly (string | null)[]): boolean {
-  return pages.some((page) => page !== null && Array.from(rustTrim(page)).length >= 1);
 }

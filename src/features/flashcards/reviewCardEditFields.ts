@@ -1,5 +1,5 @@
 import type { AnkiCard, CustomAnkiTemplate } from '@/types';
-import { extractClozeIndices, focusClozeForIndex, hasValidCloze } from './cloze';
+import { focusClozeForIndex, hasValidCloze } from './cloze';
 
 export type ReviewEditTemplate = Pick<CustomAnkiTemplate, 'fields' | 'note_type'>
   & Partial<Pick<CustomAnkiTemplate, 'front_template' | 'back_template'>>;
@@ -215,6 +215,7 @@ export function getReviewCardEditValues(
 }
 
 function parseClozeCardOrd(extraFields: Record<string, string>): number | null {
+  if (definedExtraFieldValue(extraFields, 'AnkiCardScope') === 'note') return null;
   const raw = definedExtraFieldValue(extraFields, 'AnkiCardOrd');
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -252,11 +253,7 @@ export function applyReviewCardEdit(
     // 确保各兄弟卡在内容去重唯一索引上保持互异，同时 `extraFields.Text` 保留完整多空原文。
     const ord = parseClozeCardOrd(extraFields);
     if (ord !== null) {
-      const activeIndex = ord + 1;
-      const indices = extractClozeIndices(values.front);
-      if (indices.includes(activeIndex)) {
-        resolvedFront = focusClozeForIndex(values.front, activeIndex);
-      }
+      resolvedFront = focusClozeForIndex(values.front, ord + 1);
     }
   }
 

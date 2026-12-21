@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPipelineHost } from './chat-host.ts';
+import { historyStorePort } from './history-store-port.ts';
+import { persistenceStorePort } from './persistence-store-port.ts';
 import type { ChatMessage, ContextRef } from '../../chat/api.ts';
 import type { VfsContextRefData } from '../../agent-workspace/api.ts';
 
@@ -47,6 +49,111 @@ describe('history.rs:578–712 injected L05 VFS resolver', () => {
     } finally { spy.mockRestore(); }
   });
 
+  it.each(['note', 'translation', 'essay', 'container'])('skips deleted and replaced %s references without dropping other material', async kind => {
+    const db = host.ctx.vfs.database.getConnSafe();
+    const marker = `Reference body ${kind}`;
+    const ref = kind === 'container'
+      ? resource(JSON.stringify({ refs: [{ type: 'retrieval', sourceId: 'frozen', resourceHash: 'original',
+          name: 'Reference', snippet: marker }] }))
+      : resource(marker, kind);
+    const other = resource('Other material', 'note');
+    const msg = message([ref, other]);
+    const [visible] = await resolve('question', msg);
+    expect(visible).toContain(marker);
+    expect(visible).toContain('Other material');
+    db.run('UPDATE resources SET deleted_at = ? WHERE id = ?', ['2026-08-12T14:35:00Z', ref.resourceId]);
+    const [hidden] = await resolve('question', msg);
+    expect(hidden).not.toContain(marker);
+    expect(hidden).toContain('Other material');
+    expect(hidden).toMatch(/question$/);
+    db.run('UPDATE resources SET deleted_at = NULL WHERE id = ?', [ref.resourceId]);
+    expect((await resolve('question', msg))[0]).toBe(visible);
+    const changed = message([{ ...ref, hash: 'different-version' }, other]);
+    expect((await resolve('question', changed))[0]).toBe(hidden);
+    const legacy = message([{ ...ref, hash: '' }, other]);
+    expect((await resolve('question', legacy))[0]).toBe(visible);
+  });
+
+  it('keeps live members in place when a later document read invalidates other containers and sources', async () => {
+    const { vfs, vfsRepo, docs } = host.ctx;
+    const db = vfs.database.getConnSafe();
+    const file = (name: string, text: string) => {
+      const bytes = Buffer.from(text);
+      const blob = vfsRepo.blobs.storeBlob(db, vfs.database.blobsDir(), bytes, 'text/plain', 'txt');
+      const row = vfsRepo.files.createFile(db, blob.hash, name, bytes.length, 'document', 'text/plain', blob.hash);
+      return { type: 'file', name, sourceId: row.id, resourceHash: blob.hash };
+    };
+    const earlier = file('earlier.txt', 'earlier source');
+    const group = (...refs: unknown[]) => resource(JSON.stringify({ refs }));
+    const inline = resource('earlier inline', 'note');
+    const removed = group(file('removed.txt', 'removed container'));
+    const other = group(file('other.txt', 'visible document'));
+    const snippet = group({ type: 'retrieval', name: 'selected', resourceHash: 'old',
+      sourceId: 'frozen', snippet: 'selected passage' });
+    const parse = docs.extractTextFromBase64.bind(docs);
+    const extract = vi.spyOn(docs, 'extractTextFromBase64').mockImplementation(async (...args) => {
+      const text = await parse(...args);
+      if (args[0] === 'other.txt') {
+        db.run('UPDATE files SET deleted_at = ? WHERE id = ?', ['2026-08-12T14:35:00Z', earlier.sourceId]);
+        db.run('UPDATE resources SET deleted_at = ? WHERE id = ?', ['2026-08-12T14:35:00Z', removed.resourceId]);
+        db.run('UPDATE resources SET data = ? WHERE id = ?', ['replacement inline', inline.resourceId]);
+      }
+      return text;
+    });
+    try {
+      const [text] = await resolve('question', message([inline, group(earlier), removed, other, snippet]));
+      expect(extract).toHaveBeenCalledTimes(3);
+      expect(text).not.toContain('earlier source');
+      expect(text).not.toContain('removed container');
+      expect(text).not.toContain('inline');
+      expect(text).toMatch(/visible document[\s\S]+selected passage[\s\S]+question$/);
+    } finally { extract.mockRestore(); }
+  });
+
+  it.each(['inline', 'vfs'])('rechecks the first question after parsing a later %s upload', async kind => {
+    const { vfs, vfsRepo, docs, chatSession: owner, chatPipeline } = host.ctx;
+    const sessionId = `history_later_${kind}`;
+    const db = vfs.database.getConnSafe();
+    const now = '2026-08-12T14:35:00Z';
+    owner.createSession({ id: sessionId, mode: 'chat', titleLocked: false, persistStatus: 'active',
+      createdAt: now, updatedAt: now });
+    const add = (time: number, refs: ContextRef[], attachments: ChatMessage['attachments'] = []) => {
+      const id = `${sessionId}_question_${time}`;
+      const block = `content_${id}`;
+      owner.createMessage({ ...message(refs), id, sessionId, timestamp: time, attachments, blockIds: [block] });
+      owner.createBlockWithConn(owner.database.getConnSafe(), {
+        id: block, messageId: id, type: 'content', blockIndex: 0, status: 'success', content: `question ${time}`,
+      });
+    };
+    const first = resource(`no longer visible ${kind}`, 'note');
+    add(1, [first, resource('still visible', 'note')]);
+    const bytes = Buffer.from(`second document ${kind}`);
+    if (kind === 'vfs') {
+      const blob = vfsRepo.blobs.storeBlob(db, vfs.database.blobsDir(), bytes, 'text/plain', 'txt');
+      const file = vfsRepo.files.createFile(db, blob.hash, 'later.txt', bytes.length, 'document', 'text/plain', blob.hash);
+      add(2, [resource(JSON.stringify({ refs: [
+        { type: 'file', name: 'later.txt', sourceId: file.id, resourceHash: blob.hash },
+      ] }))]);
+    } else {
+      add(2, [], [{ id: 'legacy', type: 'document', name: 'later.pdf', mimeType: 'application/pdf',
+        status: 'ready', size: bytes.length, previewUrl: `data:application/pdf;base64,${bytes.toString('base64')}` }]);
+    }
+    const extract = vi.spyOn(docs, 'extractTextFromBase64').mockImplementation(async () => {
+      db.run('UPDATE resources SET deleted_at = ? WHERE id = ?', [now, first.resourceId]);
+      return bytes.toString();
+    });
+    try {
+      const loader = chatPipeline.createHistoryLoader(historyStorePort(owner, persistenceStorePort()));
+      const ctx = chatPipeline.createPipelineContext({ sessionId, content: 'next' });
+      await loader.loadChatHistory(ctx);
+      expect(extract).toHaveBeenCalledOnce();
+      expect(ctx.chatHistory[0]!.content).toContain('still visible');
+      expect(ctx.chatHistory[0]!.content).not.toContain('no longer visible');
+      expect(ctx.chatHistory[1]!.content).toContain('question 2');
+      expect(JSON.stringify(ctx.chatHistory[1])).toContain(bytes.toString());
+    } finally { extract.mockRestore(); }
+  });
+
   it('test_escape_xml_attr: file/textbook modes are reset and XML escaping stays in L05', async () => {
     const { vfs, vfsRepo } = host.ctx;
     const db = vfs.database.getConnSafe();
@@ -79,8 +186,8 @@ describe('history.rs:578–712 injected L05 VFS resolver', () => {
     const failing: ContextRef = { resourceId: 'read-error', hash: '', typeId: 'file' };
     const missing: ContextRef = { resourceId: 'absent', hash: '', typeId: 'file' };
     const repo = host.ctx.vfsRepo.resources;
-    const get = repo.getResource.bind(repo);
-    const lookup = vi.spyOn(repo, 'getResource').mockImplementation((conn, id) => {
+    const get = repo.getLiveResource.bind(repo);
+    const lookup = vi.spyOn(repo, 'getLiveResource').mockImplementation((conn, id) => {
       if (id === failing.resourceId) throw new Error('read failed');
       return get(conn, id);
     });

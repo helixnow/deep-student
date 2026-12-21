@@ -104,6 +104,7 @@
     "intro": "A handout turns the transcript into a sectioned note with key frames, and each section links back to its moment in the video.",
     "listTitle": "Handouts for this lecture",
     "empty": "No handouts yet",
+    "listFailed": "Couldn’t load handouts for this lecture.",
     "untitled": "Untitled handout",
     "wordHint": "You can export a note to Word from the note editor.",
     "inlineReaderOpen": "Inline Handout Reader",

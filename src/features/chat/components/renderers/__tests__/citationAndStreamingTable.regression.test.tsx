@@ -4,7 +4,7 @@ import { render, waitFor } from '@testing-library/react';
 import { buildAnkiGenerationOptions } from '../../../plugins/blocks/components/ankiCardsBlockFields';
 import { canLoadCitationPdfPage, MarkdownRenderer } from '../MarkdownRenderer';
 import { stabilizeStreamingMarkdownTables } from '../StreamingMarkdownRenderer';
-import { extractNoteTitle } from '../../message/messageItemUtils';
+import { extractNoteTitle, suggestChatNoteTitle } from '../../message/messageItemUtils';
 import { stripLeadingDuplicateTitle } from '@/shared/notes/saveTextAsNote';
 import { chatCitationsToNoteMarkdown } from '@/features/notes/noteOrigin';
 import { createCitationPattern } from '../../../utils/citationParser';
@@ -105,6 +105,20 @@ describe('Chat regressions: Anki options, mindmap citations, save-as-note, and s
 
     // Non-heading plain first line must stay untouched
     expect(stripLeadingDuplicateTitle('相对论要点\n第二行', '相对论要点')).toBe('相对论要点\n第二行');
+  });
+
+  it('qualifies only generic note headings with a meaningful chat topic', () => {
+    expect(extractNoteTitle('## ' + '长'.repeat(99) + '🚀标题')).toBe('长'.repeat(99) + '🚀');
+    expect(extractNoteTitle('长'.repeat(59) + '🚀正文')).toBe('长'.repeat(59) + '🚀...');
+    const heading = extractNoteTitle('## **核心纠正**\n\n圆轨道速度与半径有关');
+    expect(suggestChatNoteTitle(heading, ' 卫星为何不掉落 ')).toBe('卫星为何不掉落 · 核心纠正');
+    expect(suggestChatNoteTitle('1. Key Takeaways:', 'Orbital\nvelocity')).toBe('Orbital velocity · Key Takeaways');
+    expect(suggestChatNoteTitle('总结', '轨道速度总结')).toBe('轨道速度总结');
+    expect(suggestChatNoteTitle('贝叶斯定理总结', '概率论')).toBe('贝叶斯定理总结');
+    expect(suggestChatNoteTitle('Summary of orbits', 'Physics')).toBe('Summary of orbits');
+    for (const topic of [undefined, null, '  ', '新对话', 'New Chat', 'Untitled']) {
+      expect(suggestChatNoteTitle(heading, topic)).toBe(heading);
+    }
   });
 
   it('preserves [1] citations and appends a bottom sources list when saving chat answer as note', () => {

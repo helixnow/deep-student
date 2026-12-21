@@ -4,6 +4,7 @@
  * userAgent / navigator.platform 只允许在这里和 src/platform/ 读取（ui-boundaries 门禁的 ua-sniffing 棘轮）。
  */
 import { readShellPlatform } from '../ui-kernel/services/shell-platform';
+import { addTypedEventListener } from '../events/registry';
 
 const navigatorText = (): [ua: string, pf: string] | undefined =>
   typeof navigator === 'undefined'
@@ -154,7 +155,7 @@ export interface AndroidSafeAreaInsets {
   bottom: number;
   left: number;
   right: number;
-  /** true = MainActivity 注入的真实 WindowInsets；false = 原生值到达前的固定猜测 */
+  /** true = MainActivity 注入的 WindowInsets；false = 原生值到达前的 CSS 值或固定兜底 */
   native: boolean;
 }
 
@@ -169,8 +170,8 @@ export interface EnvironmentSafeAreaInsets {
 /**
  * 读取当前页面环境里的安全区：
  * 1. 优先用 `env(safe-area-inset-*)`（`viewport-fit=cover` 时 Android 15/16 edge-to-edge 有值；iOS 一直有）；
- * 2. 其次读 `:root` 上原生/壳写入的 `--safe-area-inset-*`；
- * 3. 顶栏兜底用 `visualViewport.offsetTop`（浏览器 UI 占位时）。
+ * 2. 其次读 `:root` 上原生/壳写入的 `--safe-area-inset-*`。
+ * visualViewport.offsetTop 随键盘平移和捏合缩放变化，不能缓存成状态栏高度。
  * 四项全为 0 时返回 `null`：说明环境没有提供信息，保留调用方的固定 fallback。
  */
 export const readEnvironmentSafeAreaInsets = (): EnvironmentSafeAreaInsets | null => {
@@ -204,14 +205,14 @@ export const readEnvironmentSafeAreaInsets = (): EnvironmentSafeAreaInsets | nul
     env.left = parse(style.paddingLeft);
     env.right = parse(style.paddingRight);
   } catch {
-    // 取证失败时退回下面的 CSS 变量 / visualViewport。
+    // 取证失败时退回下面的 CSS 变量。
   } finally {
     probe.remove();
   }
 
   const rootStyle = window.getComputedStyle(host);
   const cssVar = (name: string): number => parse(rootStyle.getPropertyValue(name));
-  const top = Math.max(env.top, cssVar('--safe-area-inset-top'), cssVar('--safe-area-inset-block-start'), window.visualViewport?.offsetTop ?? 0);
+  const top = Math.max(env.top, cssVar('--safe-area-inset-top'), cssVar('--safe-area-inset-block-start'));
   const bottom = Math.max(env.bottom, cssVar('--safe-area-inset-bottom'), cssVar('--safe-area-inset-block-end'));
   const left = Math.max(env.left, cssVar('--safe-area-inset-left'));
   const right = Math.max(env.right, cssVar('--safe-area-inset-right'));
@@ -238,37 +239,16 @@ export const subscribeAndroidSafeArea = (listener: () => void): (() => void) => 
 
 export const initAndroidSafeArea = (): void => {
   if (typeof document === 'undefined' || isWebUiShell()) return;
+  if (androidSafeAreaInsets && window.__DEEP_STUDENT_SET_SAFE_AREA__) return;
 
   const root = document.documentElement;
-
-  const publish = (next: AndroidSafeAreaInsets): void => {
-    const prev = androidSafeAreaInsets;
-    if (
-      prev &&
-      prev.top === next.top &&
-      prev.bottom === next.bottom &&
-      prev.left === next.left &&
-      prev.right === next.right &&
-      prev.native === next.native
-    ) {
-      return;
-    }
-    androidSafeAreaInsets = next;
-    androidSafeAreaListeners.forEach((listener) => {
-      try {
-        listener();
-      } catch (error: unknown) {
-        console.error('[Platform] safe area listener failed:', error);
-      }
-    });
-  };
 
   const applySafeArea = (
     top: number,
     bottom: number,
     left: number,
     right: number,
-    native = true,
+    native: boolean,
   ): void => {
     // 防御异常注入值：限制在 [0, 200] CSS px
     const clamp = (v: number): number =>
@@ -277,6 +257,10 @@ export const initAndroidSafeArea = (): void => {
     const b = clamp(bottom);
     const l = clamp(left);
     const r = clamp(right);
+    const prev = androidSafeAreaInsets;
+    if (prev && prev.top === t && prev.bottom === b && prev.left === l && prev.right === r && prev.native === native) {
+      return;
+    }
 
     root.style.setProperty('--android-safe-area-top', `${t}px`);
     root.style.setProperty('--android-safe-area-bottom', `${b}px`);
@@ -288,19 +272,49 @@ export const initAndroidSafeArea = (): void => {
     root.style.setProperty('--safe-area-inset-top-fallback', `${t}px`);
     root.style.setProperty('--safe-area-inset-bottom-fallback', `${b}px`);
 
-    console.log('[Platform] Android safe area applied:', { top: t, bottom: b, left: l, right: r, native });
-    publish({ top: t, bottom: b, left: l, right: r, native });
+    androidSafeAreaInsets = { top: t, bottom: b, left: l, right: r, native };
+    androidSafeAreaListeners.forEach((listener) => {
+      try {
+        listener();
+      } catch (error: unknown) {
+        console.error('[Platform] safe area listener failed:', error);
+      }
+    });
   };
 
-  // 安装原生注入入口（后续 inset 变化由 MainActivity 持续调用）
-  // 原生入口只收 4 个参数，native 恒为 true
-  window.__DEEP_STUDENT_SET_SAFE_AREA__ = (top, bottom, left, right) =>
+  // 原生值包括沉浸式的全零。收到后停止 CSS 探测，避免迟到的帧覆盖宿主值。
+  let frame: number | undefined;
+  let measured = false;
+  let removeEnvironmentListeners: (() => void) | undefined;
+  const readEnvironment = () => {
+    frame = undefined;
+    if (androidSafeAreaInsets?.native) return;
+    const env = readEnvironmentSafeAreaInsets();
+    if (env) {
+      measured = true;
+      applySafeArea(env.top, env.bottom, env.left, env.right, false);
+    } else if (measured) {
+      // 已有过有效读数，旋转或隐藏系统栏后各边都可能归零。
+      applySafeArea(0, 0, 0, 0, false);
+    }
+  };
+  const scheduleRead = () => {
+    if (frame !== undefined) return;
+    if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(readEnvironment);
+    else readEnvironment();
+  };
+  window.__DEEP_STUDENT_SET_SAFE_AREA__ = (top, bottom, left, right) => {
+    if (frame !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+    frame = undefined;
+    removeEnvironmentListeners?.();
+    removeEnvironmentListeners = undefined;
     applySafeArea(top, bottom, left, right, true);
+  };
 
   const pending = window.__DEEP_STUDENT_PENDING_SAFE_AREA__;
   if (Array.isArray(pending) && pending.length === 4) {
     delete window.__DEEP_STUDENT_PENDING_SAFE_AREA__;
-    applySafeArea(pending[0], pending[1], pending[2], pending[3]);
+    window.__DEEP_STUDENT_SET_SAFE_AREA__(pending[0], pending[1], pending[2], pending[3]);
     return;
   }
 
@@ -309,26 +323,15 @@ export const initAndroidSafeArea = (): void => {
   // 使用 15px 作为安全值，平衡视觉效果和系统栏遮挡;状态栏取 24px
   applySafeArea(24, 15, 0, 0, false);
 
-  // Android 15/16 的 edge-to-edge 屏幕由 WebView 的 env(safe-area-inset-*) 给出真实值；没有原生
-  // MainActivity 注入时（Capacitor 外壳）用它覆盖固定 fallback。四项全 0 说明环境还没准备好，
-  // 保留 fallback，并在下一帧再试一次（样式表/视口可能晚于脚本）。
-  const applyEnvironment = (env: EnvironmentSafeAreaInsets | null): void => {
-    if (env === null) return;
-    window.__DEEP_STUDENT_SET_SAFE_AREA__?.(
-      env.top > 0 ? env.top : 24,
-      env.bottom > 0 ? env.bottom : 15,
-      env.left,
-      env.right,
-    );
+  // 仅靠 WebView 的 env() 时，横屏刘海可能只有一个非零侧边，其他边不再叠加猜测值。
+  const removeResize = addTypedEventListener('resize', scheduleRead);
+  const removeOrientation = addTypedEventListener('orientationchange', scheduleRead);
+  removeEnvironmentListeners = () => {
+    removeResize();
+    removeOrientation();
   };
-  const environment = readEnvironmentSafeAreaInsets();
-  if (environment !== null) {
-    applyEnvironment(environment);
-    return;
-  }
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => applyEnvironment(readEnvironmentSafeAreaInsets()));
-  }
+  readEnvironment();
+  if (!measured) scheduleRead();
 };
 
 // 统一的移动端检测（供前端功能降级使用）：移动端外壳、Android 或 iOS / iPadOS（含伪装成 MacIntel 的 iPadOS 桌面站点模式）。

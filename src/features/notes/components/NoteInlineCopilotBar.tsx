@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CircleNotch, MagicWand, PaperPlaneRight, X } from '@phosphor-icons/react';
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
@@ -89,6 +89,7 @@ export const NOTE_COPILOT_PRESETS: readonly NoteCopilotPresetSpec[] = [
 ] as const;
 
 export interface NoteInlineCopilotIntentPayload {
+  signal?: AbortSignal;
   noteId?: string;
   noteTitle?: string;
   actionType: NoteCopilotActionType;
@@ -251,34 +252,55 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
   const [submittingAction, setSubmittingAction] = useState<NoteCopilotActionType | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const submittingRef = useRef(false);
+  const pendingRef = useRef<AbortController | null>(null);
   const lastCompositionEndAtRef = useRef(0);
   const errorId = useId();
+  const contextId = useId();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setInstruction('');
-    setSubmitError(null);
+    lastCompositionEndAtRef.current = 0;
   }, [noteId]);
 
+  useLayoutEffect(() => {
+    setSubmittingAction(null);
+    setSubmitError(null);
+    return () => {
+      pendingRef.current?.abort();
+      pendingRef.current = null;
+    };
+  }, [open, noteId, focusSignal, selectedText, activeHeading, surroundingExcerpt]);
+
   useEffect(() => {
-    if (!open) {
-      setSubmitError(null);
-      return undefined;
-    }
+    if (!open) return undefined;
+    const previous = document.activeElement;
     const focusTimer = window.requestAnimationFrame(() => {
-      inputRef.current?.focus();
+      if (document.activeElement !== previous && document.activeElement !== document.body) return;
+      inputRef.current?.focus({ preventScroll: true });
     });
     return () => window.cancelAnimationFrame(focusTimer);
-  }, [open, focusSignal]);
+  }, [open, focusSignal, noteId]);
+
+  const cancelOrClose = useCallback(() => {
+    const pending = pendingRef.current;
+    if (!pending) {
+      onClose();
+      return;
+    }
+    pendingRef.current = null;
+    pending.abort();
+    setSubmittingAction(null);
+    inputRef.current?.focus({ preventScroll: true });
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) return undefined;
     return registerBackHandler(() => {
-      if (submittingRef.current) return true;
-      onClose();
+      if (inputRef.current?.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+      cancelOrClose();
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [onClose, open]);
+  }, [cancelOrClose, open]);
 
   const trimmedSelection = selectedText.trim();
   const contextBadgeText = useMemo(() => {
@@ -304,25 +326,26 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
       presetLabel?: string,
     ) => {
       const cleanInstruction = rawInstruction.trim();
-      if (!cleanInstruction || disabled || submittingRef.current) return;
+      if (!cleanInstruction || disabled || pendingRef.current) return;
 
-      submittingRef.current = true;
+      const request = new AbortController();
+      pendingRef.current = request;
       setSubmittingAction(actionType);
       setSubmitError(null);
 
-      const payload = buildInlineCopilotPayload({
-        noteId,
-        noteTitle,
-        actionType,
-        instruction: cleanInstruction,
-        presetLabel,
-        selectedText,
-        activeHeading,
-        surroundingExcerpt,
-      });
-
       try {
-        const outcome = await Promise.resolve(onSubmitIntent(payload));
+        const payload = buildInlineCopilotPayload({
+          noteId,
+          noteTitle,
+          actionType,
+          instruction: cleanInstruction,
+          presetLabel,
+          selectedText,
+          activeHeading,
+          surroundingExcerpt,
+        });
+        const outcome = await onSubmitIntent({ ...payload, signal: request.signal });
+        if (pendingRef.current !== request) return;
         if (outcome === false) {
           setSubmitError(
             t('inlineCopilot.submitRejected', {
@@ -332,9 +355,10 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
           return;
         }
         if (actionType === 'custom') {
-          setInstruction('');
+          setInstruction(current => current === instruction ? '' : current);
         }
       } catch (error) {
+        if (pendingRef.current !== request) return;
         const extracted = getErrorMessage(error).trim();
         setSubmitError(
           extracted ||
@@ -343,13 +367,16 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
             }),
         );
       } finally {
-        submittingRef.current = false;
-        setSubmittingAction(null);
+        if (pendingRef.current === request) {
+          pendingRef.current = null;
+          setSubmittingAction(null);
+        }
       }
     },
     [
       activeHeading,
       disabled,
+      instruction,
       noteId,
       noteTitle,
       onSubmitIntent,
@@ -392,12 +419,10 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        if (!submittingRef.current) {
-          onClose();
-        }
+        cancelOrClose();
       }
     },
-    [onClose],
+    [cancelOrClose],
   );
 
   const handleInputKeyDown = useCallback(
@@ -408,7 +433,7 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
         event.stopPropagation();
-        handleCustomSubmit();
+        if (!event.repeat) handleCustomSubmit();
       }
     },
     [handleCustomSubmit],
@@ -418,6 +443,9 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
 
   const isBusy = submittingAction !== null;
   const canSendCustom = !disabled && !isBusy && instruction.trim().length > 0;
+  const closeLabel = isBusy
+    ? t('common:cancel', { defaultValue: '取消' })
+    : t('inlineCopilot.closeAction', { defaultValue: '关闭指令栏' });
 
   return (
     <div
@@ -441,6 +469,7 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
           </span>
 
           <span
+            id={contextId}
             className="note-inline-copilot-context"
             title={trimmedSelection || activeHeading || undefined}
             data-testid="note-inline-copilot-context"
@@ -450,16 +479,17 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
 
           <div className="note-inline-copilot-input-wrap">
             <Input
+              key={noteId}
               ref={inputRef}
               type="text"
               className="note-inline-copilot-input"
               value={instruction}
-              disabled={disabled || isBusy}
+              disabled={disabled}
               aria-label={t('inlineCopilot.inputAriaLabel', {
                 defaultValue: '输入针对当前内容的修改或提问指令',
               })}
               aria-invalid={Boolean(submitError)}
-              aria-describedby={submitError ? errorId : undefined}
+              aria-describedby={submitError ? `${contextId} ${errorId}` : contextId}
               placeholder={t('inlineCopilot.placeholder', {
                 defaultValue: '输入修改指令，或点选下方学术动作…',
               })}
@@ -485,14 +515,13 @@ export const NoteInlineCopilotBar: React.FC<NoteInlineCopilotBarProps> = ({
             >
               <PaperPlaneRight size={15} />
             </DsButton>
-            {!hideCloseButton && (
+            {(!hideCloseButton || isBusy) && (
               <DsButton
                 variant="ghost"
                 size="icon"
-                disabled={isBusy}
-                aria-label={t('inlineCopilot.closeAction', { defaultValue: '关闭指令栏' })}
-                title={t('inlineCopilot.closeAction', { defaultValue: '关闭指令栏' })}
-                onClick={() => onClose()}
+                aria-label={closeLabel}
+                title={closeLabel}
+                onClick={cancelOrClose}
               >
                 <X size={15} />
               </DsButton>

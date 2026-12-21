@@ -401,15 +401,31 @@ function findClozeSpansInProjection(projection: TextblockProjection): DelimitedS
   return spans;
 }
 
+// ProseMirror shares unchanged textblocks across transactions. Cache offsets
+// relative to each immutable node, including negative results. A block may be
+// moved, duplicated or nested, so never retain absolute document positions.
+const localHighlights = new WeakMap<ProseNode, readonly HighlightMatch[]>();
+
 /** Collects all `==...==` highlight matches in a ProseMirror document. */
 export function findHighlightMatches(doc: ProseNode): HighlightMatch[] {
   const matches: HighlightMatch[] = [];
   doc.descendants((node, pos) => {
     if (isSkippedBlockNode(node)) return false;
     if (!node.isTextblock) return true;
-    const projection = projectTextblock(node, pos);
-    for (const match of findHighlightMatchesInProjection(projection)) {
-      matches.push(match);
+    let local = localHighlights.get(node);
+    if (!local) {
+      local = node.textContent.includes('==')
+        ? findHighlightMatchesInProjection(projectTextblock(node, 0))
+        : [];
+      localHighlights.set(node, local);
+    }
+    for (const match of local) {
+      matches.push({
+        matchStart: pos + match.matchStart,
+        innerStart: pos + match.innerStart,
+        innerEnd: pos + match.innerEnd,
+        matchEnd: pos + match.matchEnd,
+      });
     }
     return false;
   });

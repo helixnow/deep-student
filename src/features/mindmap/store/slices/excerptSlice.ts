@@ -5,7 +5,7 @@
  * 1. 待整理池（Staging Tray）：暂存、归入选中节点、拖拽上树、移除与清空（全单步 Cmd+Z）；
  * 2. 复合摘录卡片（Compound Excerpt Card）：多源摘录槽（excerpts[]）、个人批注（cardNote）、展开态；
  * 3. 双热区原子入图（Merge vs Child）：每次入图只走一次 applyMutation；
- * 4. 归纳总结大括号 `}`（Summary Braces）：同父兄弟区间创建、改名与删除；
+ * 4. 归纳总结大括号 `}`（Summary Braces）：同父兄弟区间创建、改名、调整范围与删除；
  * 5. 节点一键闪卡投影（isFlashcard）与分支矿物语义色反向广播。
  */
 
@@ -76,6 +76,7 @@ export const createExcerptSlice: MindMapSliceCreator<
   | 'toggleNodeFlashcard'
   | 'addSummaryBrace'
   | 'updateSummaryBrace'
+  | 'setSummaryBraceRange'
   | 'removeSummaryBrace'
 > = (_set, get, rt) => {
   const { applyMutation } = rt;
@@ -631,6 +632,27 @@ export const createExcerptSlice: MindMapSliceCreator<
         },
         { coalesceKey: `summary:${id}` },
       );
+    },
+
+    setSummaryBraceRange: (id, startChildId, endChildId) => {
+      const { document, reciteMode, isExporting } = get();
+      const current = document.summaries?.find((item) => item.id === id);
+      if (!current || reciteMode || isExporting) return false;
+      // 确认时重新按当前树校验，避免打开选择器后端点已被移动或删除。
+      const range = resolveSiblingRangeForSummary(document.root, [startChildId, endChildId]);
+      if (!range || range.parentId !== current.parentId || range.startChildId !== startChildId) return false;
+      if (document.summaries?.some((item) =>
+        item.parentId === current.parentId && item.startChildId === startChildId && item.endChildId === endChildId
+      )) return false;
+
+      applyMutation((draft) => {
+        const live = draft.document.summaries?.find((item) => item.id === id);
+        if (live) {
+          live.startChildId = startChildId;
+          live.endChildId = endChildId;
+        }
+      });
+      return true;
     },
 
     removeSummaryBrace: (id: string) => {

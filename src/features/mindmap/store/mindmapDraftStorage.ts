@@ -16,6 +16,10 @@ const memoryConflictByMap = new Map<string, MindMapPersistedConflictPayload>();
 
 export interface MindMapDraftPayload {
   mindmapId: string;
+  /** 标识单次写入，允许多窗口在同一毫秒写同一张图，旧草稿无此字段。 */
+  draftId?: string;
+  /** 配额不足时移除了部分内联图片，只能供用户手动恢复。 */
+  compact?: boolean;
   document: MindMapDocument;
   currentView: MindMapViewType;
   focusedNodeId: string | null;
@@ -180,6 +184,7 @@ function buildCompactDraftPayload(payload: MindMapDraftPayload): MindMapDraftPay
   if (!rootRes.stripped && !stagingStripped) return null;
   return {
     ...payload,
+    compact: true,
     document: {
       ...payload.document,
       root: rootRes.node,
@@ -205,7 +210,7 @@ const readDraftFromStorage = (
     const raw = storage.getItem(getDraftKey(mindmapId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as MindMapDraftPayload;
-    if (!parsed?.document?.root?.id || !Array.isArray(parsed.document.root.children)) {
+    if (parsed?.mindmapId !== mindmapId || !parsed.document?.root?.id || !Array.isArray(parsed.document.root.children)) {
       return null;
     }
     return parsed;
@@ -227,7 +232,8 @@ export const readDraft = (mindmapId: string): MindMapDraftPayload | null => {
   const sessionAt = Date.parse(session.savedAt || '');
   if (Number.isNaN(sessionAt)) return local;
   if (Number.isNaN(localAt)) return session;
-  return sessionAt > localAt ? session : local;
+  // 同一毫秒连续写入时，主通道成功会清掉 session，仍存在的降级副本是后一次写入。
+  return sessionAt >= localAt ? session : local;
 };
 
 /** 仅完整落盘时返回 true。精简副本可供救急，仍需在下次同步时重试原图。 */
@@ -354,7 +360,7 @@ function readConflictFromWebStorage(
     const raw = storage.getItem(getConflictKey(mindmapId));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as MindMapPersistedConflictPayload;
-    if (!parsed?.document?.root?.id || !Array.isArray(parsed.document.root.children)) {
+    if (parsed?.mindmapId !== mindmapId || !parsed.document?.root?.id || !Array.isArray(parsed.document.root.children)) {
       return null;
     }
     return parsed;

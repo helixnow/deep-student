@@ -45,7 +45,7 @@ describe('MemoryToolExecutor', () => {
   it('claims only the executable memory tools, which are a subset of the frontend tool set', async () => {
     const skill = readFileSync('src/features/chat/skills/builtin-tools/vfs-memory.ts', 'utf8');
     const schemas = [...skill.slice(skill.indexOf('embeddedTools')).matchAll(/name: 'builtin-([a-z_]+)'/g)].map(m => m[1]);
-    expect(schemas.sort()).toEqual([...MEMORY_TOOL_NAMES].sort());
+    expect(schemas.sort()).toEqual([...MEMORY_TOOL_NAMES, 'study_evidence', 'study_publish'].sort());
     const { executor } = await setup();
     for (const name of MEMORY_TOOL_NAMES) {
       expect([name, executor.canHandle(`builtin-${name}`)])

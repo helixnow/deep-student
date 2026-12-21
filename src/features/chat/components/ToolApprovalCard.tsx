@@ -13,12 +13,15 @@
  * 设计文档：src/features/chat/docs/29-ChatV2-Agent能力增强改造方案.md 第 4.6 节
  */
 
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { Check, X, Clock, Warning } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { ApprovalArguments } from './ApprovalArguments';
+import { ApprovalArguments, ApprovalCommandTargets } from './ApprovalArguments';
+import { useApprovalCountdown } from './useApprovalCountdown';
+import { useApprovalInput } from '@/hooks/useApprovalInput';
+import { approvalViewKey, useApprovalSubmission } from '@/hooks/useApprovalSubmission';
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/shad/Card';
 import { Badge } from '@/components/ui/shad/Badge';
 import { cn } from '@/lib/utils';
@@ -30,7 +33,6 @@ import {
 } from '@/features/chat/utils/toolDisplayName';
 import { destructiveApprovalLabel, getLocalizedApprovalDescription } from '@/features/chat/utils/approvalDescription';
 import type { PermissionPreset, ShellRuntimeApprovalScope } from '@/features/chat/core/types/store';
-import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 
 // ============================================================================
 // 类型定义
@@ -44,6 +46,7 @@ export interface ApprovalRequestData {
   permissionPreset?: PermissionPreset;
   description: string;
   timeoutSeconds: number;
+  expiresAt?: number;
   resolvedStatus?: 'approved' | 'rejected' | 'timeout' | 'expired' | 'error';
   resolvedReason?: string;
   runtimeScope?: ShellRuntimeApprovalScope;
@@ -59,33 +62,45 @@ export interface ToolApprovalCardProps {
 // 组件实现
 // ============================================================================
 
-export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
+const decisionButton = '!h-auto min-h-8 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !gap-1 !px-1.5 py-1 leading-tight [overflow-wrap:anywhere] [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]';
+
+export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = props => {
+  const { toolCallId, toolName, arguments: args, runtimeScope, expiresAt } = props.request;
+  const key = approvalViewKey(props.sessionId, toolCallId, toolName, expiresAt, args, runtimeScope);
+  return <ApprovalCardBody key={key} {...props} />;
+};
+
+function ApprovalCardBody({
   request,
   sessionId,
   className,
-}) => {
+}: ToolApprovalCardProps) {
   const { t } = useTranslation(['chatV2', 'common']);
-  const [remainingSeconds, setRemainingSeconds] = useState(request.timeoutSeconds);
-  const [isResponding, setIsResponding] = useState(false);
-  const [hasResponded, setHasResponded] = useState(false);
+  const { phase, submission } = useApprovalSubmission(request, sessionId);
+  const isResponding = phase === 'sending';
+  const hasResponded = phase === 'sent';
+  const remainingSeconds = useApprovalCountdown(
+    request.toolCallId,
+    request.resolvedStatus || hasResponded ? 0 : request.timeoutSeconds,
+    request.expiresAt,
+  );
   const destructiveLabel = destructiveApprovalLabel(request.toolName);
   const focusReject = request.sensitivity === 'high' || Boolean(destructiveLabel);
   const [isReasonOpen, setIsReasonOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
-  // 同步互斥锁：state 更新是异步的，快速双击会让两次点击都读到 isResponding=false，
-  // 用 ref 在同一事件循环内立即拦截第二次提交
-  const respondingRef = useRef(false);
   const resolvedStatus = request.resolvedStatus;
   const isResolved = Boolean(resolvedStatus);
   // 倒计时归零：后端权威超时已（或即将）触发，前端只展示等待态
-  const isTimedOutLocally = !isResolved && request.timeoutSeconds > 0 && remainingSeconds <= 0;
+  const isTimedOutLocally = !isResolved && !hasResponded && request.timeoutSeconds > 0 && remainingSeconds <= 0;
 
   // 获取工具的国际化显示名称
+  const source = request.runtimeScope?.toolSource;
   const displayToolName = useMemo(
     () => getReadableToolName(request.toolName, t, {
-      providerName: getExternalToolProviderName(request.arguments),
+      providerName: source?.startsWith('mcp:') ? source.slice(4) : getExternalToolProviderName(request.arguments),
+      source: source?.startsWith('mcp:') || source === 'mcp' ? 'external' : 'auto',
     }),
-    [request.toolName, request.arguments, t]
+    [request.toolName, request.arguments, source, t]
   );
   const localizedDescription = useMemo(
     () => getLocalizedApprovalDescription(
@@ -126,28 +141,16 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
     return flags;
   }, [shellScope, t]);
 
-  // 发送响应到后端（必须在 useEffect 之前定义）
-
-  // 新的审批请求到达时重置本地状态，避免上一条请求残留导致卡片不显示
-  useEffect(() => {
-    setRemainingSeconds(request.timeoutSeconds);
-    setHasResponded(false);
-    setIsResponding(false);
-    setIsReasonOpen(false);
-    setRejectReason('');
-    respondingRef.current = false;
-  }, [request.toolCallId, request.timeoutSeconds]);
-
   const rememberDisabled = Boolean(request.runtimeScope?.rememberDisabled)
     || request.permissionPreset !== 'relaxed'
     || request.sensitivity !== 'medium';
 
   const handleResponse = useCallback(
     async (approved: boolean, reason?: string, rememberSession = false) => {
-      if (respondingRef.current || hasResponded || isResponding || isResolved || isTimedOutLocally) return;
+      if (isResolved || isTimedOutLocally) return;
+      if (request.expiresAt !== undefined && Date.now() >= request.expiresAt) return;
 
-      respondingRef.current = true;
-      setIsResponding(true);
+      if (!submission.start()) return;
       try {
         await invoke('chat_v2_tool_approval_respond', {
           sessionId,
@@ -159,11 +162,11 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
           rememberSession,
           arguments: request.arguments,
         });
-        setHasResponded(true);
+        submission.finish(true);
         setIsReasonOpen(false);
       } catch (error: unknown) {
-        // 发送失败允许用户重试
-        respondingRef.current = false;
+        submission.finish(false);
+        if (!submission.isVisible()) return;
         const errorMessage = getErrorMessage(error);
         console.error('[ToolApprovalCard] Failed to send response:', errorMessage);
         if (errorMessage.toLowerCase().includes('approval_expired')) {
@@ -179,11 +182,9 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
             t('approval.notification.responseFailedDetail')
           );
         }
-      } finally {
-        setIsResponding(false);
       }
     },
-    [sessionId, request.toolCallId, request.toolName, request.arguments, hasResponded, isResponding, isResolved, isTimedOutLocally, t]
+    [sessionId, request, submission, isResolved, isTimedOutLocally, t]
   );
 
   // 带理由拒绝（Enter/「发送」按钮）；'user_rejected' 为无理由哨兵值
@@ -196,6 +197,7 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
   const handleRejectImmediately = useCallback(() => {
     handleResponse(false, 'user_rejected');
   }, [handleResponse]);
+  const inputHandlers = useApprovalInput(handleRejectImmediately, handleRejectWithReason);
 
   // 已决态展示用户填写的拒绝理由（过滤哨兵值）
   const resolvedUserReason = useMemo(() => {
@@ -204,18 +206,6 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
     if (!reason || reason === 'user_rejected' || reason === 'timeout') return null;
     return reason;
   }, [resolvedStatus, request.resolvedReason]);
-
-  // 倒计时逻辑（每秒递减；归零后不代发 reject——后端超时权威会 emit approval_timeout，
-  // 由事件处理器解析成 resolvedStatus='timeout'，与 BlockingApprovalBar 语义一致）
-  useEffect(() => {
-    if (hasResponded || isResolved || request.timeoutSeconds <= 0 || remainingSeconds <= 0) return;
-
-    const timer = setTimeout(() => {
-      setRemainingSeconds((prev) => Math.max(0, prev - 1));
-    }, 1000);
-
-    return () => clearTimeout(timer);
-  }, [remainingSeconds, hasResponded, isResolved, request.timeoutSeconds]);
 
   const resolution = useMemo(() => {
     if (!resolvedStatus) return null;
@@ -264,20 +254,10 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
   // 卡片仍处于等待用户操作的状态（已决/已发送后不再显示倒计时）
   const isAwaitingDecision = !isResolved && !hasResponded;
 
-  return (
-    <Card
-      data-wb-blur-surface
-      className={cn(
-        'border-2 backdrop-blur-md supports-[backdrop-filter]:backdrop-blur-md',
-        // 高风险操作用醒目的红色边框区分（低/中风险保持黄色警示）
-        request.sensitivity === 'high'
-          ? 'border-danger/50 bg-warning/10'
-          : 'border-warning/50 bg-warning/10',
-        className
-      )}
-    >
+  const details = (
+    <>
       <CardHeader className="pb-2">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-1">
           <CardTitle className="flex items-center gap-2 text-base">
             {t('approval.title')}
           </CardTitle>
@@ -323,20 +303,28 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
             {t('approval.description')}:
           </span>
           <p className="mt-1 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{localizedDescription}</p>
+          <ApprovalCommandTargets args={request.arguments} description={localizedDescription} />
         </div>
 
         {shellScope && (
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-            <span className="rounded bg-muted px-1.5 py-0.5" title={t('approval.runtimeRoot')}>
-              {shellRootLabel}
-            </span>
-            {shellScope.cwd && shellScope.cwd !== '.' && (
-              <span className="rounded bg-muted px-1.5 py-0.5 font-mono" title={t('approval.runtimeCwd')}>
-                {shellScope.cwd}
-              </span>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground [&>span]:max-w-full [&>span]:whitespace-pre-wrap">
+            {shellScope.executionLocation?.startsWith('external') ? (
+              <span className="text-destructive">{t('approval.scope.externalMcpUnenforced')}</span>
+            ) : (
+              <>
+                <span className="rounded bg-muted px-1.5 py-0.5" title={t('approval.runtimeRoot')}>
+                  {shellRootLabel}
+                </span>
+                {shellScope.rootPath && <span className="font-mono">{shellScope.rootPath}</span>}
+                {shellScope.cwd && shellScope.cwd !== '.' && (
+                  <span className="rounded bg-muted px-1.5 py-0.5 font-mono" title={t('approval.runtimeCwd')}>
+                    {shellScope.cwd}
+                  </span>
+                )}
+              </>
             )}
             <span
-              className="max-w-[14rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono"
+              className="rounded bg-muted px-1.5 py-0.5 font-mono"
               title={shellScope.commandPrefix}
             >
               {shellCommandLabel}
@@ -352,10 +340,33 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
           </div>
         )}
 
-        <ApprovalArguments key={request.toolCallId} args={request.arguments} />
+        <ApprovalArguments args={request.arguments} inline />
       </CardContent>
+    </>
+  );
 
-      <CardFooter className="flex flex-wrap justify-end gap-2 pt-2">
+  return (
+    <Card
+      {...(isAwaitingDecision ? inputHandlers : {})}
+      role="region"
+      aria-label={t('approval.title') + ' · ' + displayToolName}
+      aria-busy={isResponding || undefined}
+      data-slot="tool-approval"
+      data-wb-blur-surface
+      className={cn(
+        'flex min-h-0 max-h-[85dvh] flex-col border-2 backdrop-blur-md supports-[backdrop-filter]:backdrop-blur-md [overflow-wrap:anywhere]',
+        // 高风险操作用醒目的红色边框区分（低/中风险保持黄色警示）
+        request.sensitivity === 'high'
+          ? 'border-danger/50 bg-warning/10'
+          : 'border-warning/50 bg-warning/10',
+        className
+      )}
+    >
+      <div className="min-h-0 overflow-y-auto overscroll-contain" tabIndex={0} role="group" aria-label={t('approval.description')}>
+        {details}
+      </div>
+
+      <CardFooter className="flex shrink-0 flex-wrap justify-end gap-2 px-2 py-2">
         {resolution ? (
           <div className="flex w-full flex-col items-end gap-1">
             <div className={cn('flex items-center gap-2 text-sm font-medium', resolution.className)}>
@@ -363,7 +374,7 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
               <span>{resolution.label}</span>
             </div>
             {resolvedUserReason && (
-              <p className="max-w-full truncate text-xs text-muted-foreground" title={resolvedUserReason}>
+              <p className="max-h-16 max-w-full overflow-y-auto whitespace-pre-wrap text-xs text-muted-foreground" tabIndex={0}>
                 {t('approval.userReasonLabel')}: {resolvedUserReason}
               </p>
             )}
@@ -375,70 +386,65 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
           </div>
         ) : (
           <>
-            <div className="flex-1" />
+            <div className="flex w-full min-w-0 items-stretch justify-end gap-1">
 
-            {/* 拒绝按钮：首次点击展开理由输入行，不立即发送 */}
-            <DsButton
-              variant="outline"
-              size="sm"
-              autoFocus={focusReject}
-              onClick={() => setIsReasonOpen((prev) => !prev)}
-              disabled={isResponding || isTimedOutLocally}
-              className="[@media(pointer:coarse)]:!min-h-11"
-            >
-              <X size={16} className="mr-1" />
-              {t('approval.reject')}
-            </DsButton>
-
-            {!rememberDisabled && (
+              {/* 拒绝按钮：首次点击展开理由输入行，不立即发送 */}
               <DsButton
                 variant="outline"
                 size="sm"
-                onClick={() => handleResponse(true, undefined, true)}
+                autoFocus={focusReject}
+                aria-expanded={isReasonOpen}
+                onClick={() => setIsReasonOpen((prev) => !prev)}
                 disabled={isResponding || isTimedOutLocally}
-                className="text-success hover:text-success/80 [@media(pointer:coarse)]:!min-h-11"
+                className={decisionButton}
               >
-                {shellScope
-                  ? t('approval.allowScope')
-                  : t('approval.allowSession')}
+                <X size={16} aria-hidden="true" />
+                {t('approval.reject')}
               </DsButton>
-            )}
 
-            {/* 批准按钮（仅此次） */}
-            <DsButton
-              size="sm"
-              onClick={() => handleResponse(true)}
-              disabled={isResponding || isTimedOutLocally}
-              autoFocus={!focusReject}
-              variant={destructiveLabel ? 'danger' : 'default'}
-              className={cn(!destructiveLabel && 'bg-success text-success-foreground', '[@media(pointer:coarse)]:!min-h-11')}
-            >
-              <Check size={16} className="mr-1" />
-              {t(destructiveLabel ?? 'approval.approve')}
-            </DsButton>
+              {!rememberDisabled && (
+                <DsButton
+                  variant="outline"
+                  size="sm"
+                  onClick={() => handleResponse(true, undefined, true)}
+                  disabled={isResponding || isTimedOutLocally}
+                  className={cn(decisionButton, 'text-success hover:text-success/80')}
+                >
+                  {shellScope
+                    ? t('approval.allowScope')
+                    : t('approval.allowSession')}
+                </DsButton>
+              )}
+
+              {/* 批准按钮（仅此次） */}
+              <DsButton
+                size="sm"
+                onClick={() => handleResponse(true)}
+                disabled={isResponding || isTimedOutLocally}
+                autoFocus={!focusReject}
+                variant={destructiveLabel ? 'danger' : 'default'}
+                className={cn(!destructiveLabel && 'bg-success text-success-foreground', decisionButton)}
+              >
+                <Check size={16} aria-hidden="true" />
+                {t(destructiveLabel ?? 'approval.approve')}
+              </DsButton>
+
+            </div>
 
             {/* 拒绝理由输入（内联展开，非模态） */}
             {isReasonOpen && (
-              <div className="flex w-full items-center gap-1.5">
+              <div className="flex w-full min-w-0 flex-wrap items-center justify-end gap-1.5 [@media(max-height:300px)]:flex-nowrap">
                 <input
                   type="text"
                   value={rejectReason}
                   onChange={(e) => setRejectReason(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (isComposingKeyEvent(e)) return;
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleRejectWithReason();
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      handleRejectImmediately();
-                    }
-                  }}
+                  aria-label={t('approval.rejectReasonPlaceholder')}
                   placeholder={t('approval.rejectReasonPlaceholder')}
                   autoFocus
-                  disabled={isResponding || isTimedOutLocally}
+                  readOnly={isResponding}
+                  disabled={isTimedOutLocally}
                   className={cn(
-                    'flex-1 min-w-0 px-2 py-1 text-xs rounded-md border border-border/50',
+                    'flex-[1_1_12rem] min-w-0 px-2 py-1 text-xs rounded-md border border-border/50 [@media(pointer:coarse)]:text-lg [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
                     'bg-background placeholder:text-muted-foreground/50',
                     'focus:outline-none focus:ring-1 focus:ring-[color:var(--input-shell-focus)]',
                     isResponding && 'opacity-50 cursor-not-allowed'
@@ -449,7 +455,7 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
                   size="sm"
                   onClick={handleRejectImmediately}
                   disabled={isResponding || isTimedOutLocally}
-                  className="shrink-0 text-xs text-muted-foreground hover:text-danger [@media(pointer:coarse)]:!min-h-11"
+                  className={cn(decisionButton, 'text-xs text-muted-foreground hover:text-danger')}
                 >
                   {t('approval.rejectDirectly')}
                 </DsButton>
@@ -458,7 +464,7 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
                   size="sm"
                   onClick={handleRejectWithReason}
                   disabled={isResponding || isTimedOutLocally}
-                  className="shrink-0 text-xs text-danger hover:text-danger [@media(pointer:coarse)]:!min-h-11"
+                  className={cn(decisionButton, 'text-xs text-danger hover:text-danger')}
                 >
                   {t('approval.rejectSend')}
                 </DsButton>
@@ -469,6 +475,6 @@ export const ToolApprovalCard: React.FC<ToolApprovalCardProps> = ({
       </CardFooter>
     </Card>
   );
-};
+}
 
 export default ToolApprovalCard;

@@ -106,3 +106,50 @@ describe('settings shell route compatibility', () => {
     expect(useSettingsShellStore.getState().dataGovernanceTabTarget).toBeNull();
   });
 });
+
+describe('settings routes while editing', () => {
+  beforeEach(() => useSettingsShellStore.setState(initialState, true));
+  afterEach(() => useSettingsShellStore.setState(initialState, true));
+
+  it('keeps the draft and the full deep link separate until confirmed, and discards a cancelled request', () => {
+    const store = useSettingsShellStore.getState();
+    store.setActiveTab('workbench');
+    const unregister = store.registerDirtyChecker('workbench-browser-cdp-url', () => true);
+    try {
+      applyRoute('data', 'sync');
+      expect(useSettingsShellStore.getState()).toMatchObject({
+        activeTab: 'workbench', pendingTabChange: 'data-governance', dataGovernanceTabTarget: null,
+      });
+      store.cancelPendingTabChange();
+      expect(store.confirmPendingTabChange()).toBeNull();
+      expect(useSettingsShellStore.getState().activeTab).toBe('workbench');
+      applyRoute('data', 'backup');
+      expect(store.confirmPendingTabChange()).toBe('data-governance');
+      expect(useSettingsShellStore.getState()).toMatchObject({
+        activeTab: 'data-governance', pendingTabChange: null,
+        dataGovernanceTabTarget: { tab: 'backup', requestId: 1 },
+      });
+    } finally {
+      unregister();
+    }
+  });
+
+  it('ignores a blank route and inherited object names as sub-tabs', () => {
+    applyRoute('models');
+    applyRoute('  ');
+    expect(useSettingsShellStore.getState().activeTab).toBe('models');
+    applyRoute('data', 'toString');
+    expect(useSettingsShellStore.getState().dataGovernanceTabTarget).toBeNull();
+  });
+
+  it('does not reopen an old explicit destination after leaving and returning by category', () => {
+    const store = useSettingsShellStore.getState();
+    applyRoute('data', 'archive');
+    store.setActiveTab('models');
+    store.requestTabChange('data-governance');
+    expect(useSettingsShellStore.getState().dataGovernanceTabTarget).toBeNull();
+    store.applySettingsRoute({ tab: 'mcp', section: 'tool-permissions' });
+    store.requestTabChange('general');
+    expect(useSettingsShellStore.getState().pendingSectionTarget).toBeNull();
+  });
+});

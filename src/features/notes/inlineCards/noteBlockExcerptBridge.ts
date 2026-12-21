@@ -220,15 +220,18 @@ export function createNoteAnchorRevealHandler(
       if (!matchesPrimary && !matchesAlias) return false;
       return host.isFocused?.() ? 'exact-focused' : 'exact-mounted';
     },
-    reveal: async (anchor, { pulse }) => {
+    reveal: async (anchor, { pulse, signal }) => {
+      if (signal?.aborted) return false;
       try {
         await host.materializeFullDocument?.();
       } catch {
         // Proceed with best-effort reveal on currently loaded slice.
       }
 
+      if (signal?.aborted) return false;
       if (anchor.blockId && host.focusBlock) {
         const focused = await host.focusBlock(anchor.blockId);
+        if (signal?.aborted) return false;
         if (focused) {
           if (pulse) {
             host.pulseBlock?.(anchor.blockId);
@@ -240,11 +243,11 @@ export function createNoteAnchorRevealHandler(
       if (anchor.heading && host.scrollToHeading) {
         const { leafHeading } = normalizeNoteHeadingPath(anchor.heading);
         const headingTarget = leafHeading || anchor.heading;
-        host.scrollToHeading(headingTarget);
-        return true;
+        return host.scrollToHeading(headingTarget) !== false;
       }
 
-      host.scrollToTop?.();
+      if (anchor.blockId || anchor.heading || !host.scrollToTop) return false;
+      host.scrollToTop();
       return true;
     },
   };

@@ -3,6 +3,7 @@ import type { Message, VariantStatus } from '../../types/message';
 import type { Block } from '../../types/block';
 import type { ChatStore } from '../../types';
 import type { ChatStoreState, GetState, SetState } from '../types';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { logChatV2 } from '../../../debug/chatV2Logger';
 import { blockRegistry, modeRegistry } from '../../../registry';
@@ -75,115 +76,106 @@ export function createMessageRegenerateSlice(
         activeBlockIds: Array.from(state.activeBlockIds),
       }, canEditResult ? 'info' : 'warning', { messageId });
 
-      if (!canEditResult) {
+      if (state.getSendSignal?.().aborted || !canEditResult || state.sessionStatus !== 'idle' || state.messageOperationLock) {
+        logChatV2('message', 'store', 'editAndResend_operation_locked', {
+          messageId, existingLock: state.messageOperationLock,
+        }, 'warning', { messageId });
         throw new Error(i18n.t('chatV2:store.cannotEditLocked'));
       }
-
-      if (state.messageOperationLock) {
-        logChatV2('message', 'store', 'editAndResend_operation_locked', {
-          messageId,
-          existingLock: state.messageOperationLock,
-        }, 'warning', { messageId });
-        console.warn('[ChatStore] editAndResend: Operation in progress, ignoring:', state.messageOperationLock);
-        showOperationLockNotification(state.sessionId);
-        return;
-      }
+      if (!newContent.trim()) throw new Error(i18n.t('chatV2:messageItem.actions.emptyContent'));
 
       const message = state.messageMap.get(messageId);
-      if (!message) {
+      const index = state.messageOrder.indexOf(messageId);
+      if (!message || index < 0) throw new Error(i18n.t('chatV2:store.messageNotFound'));
+      if (message.role !== 'user') throw new Error(i18n.t('chatV2:store.canOnlyEditUser'));
+
+      const original = state.getMessageBlocks(messageId);
+      const content = original.filter(block => block.type === 'content');
+      if (!content.length || original.length !== message.blockIds.length ||
+          new Set(message.blockIds).size !== original.length ||
+          original.some(block => block.messageId !== messageId)) {
         throw new Error(i18n.t('chatV2:store.messageNotFound'));
       }
-      if (message.role !== 'user') {
-        throw new Error(i18n.t('chatV2:store.canOnlyEditUser'));
-      }
-
-      const modePlugin = modeRegistry.getResolved(state.mode);
-      if (modePlugin?.onSendMessage) {
-        modePlugin.onSendMessage(state, newContent);
-      }
-
-      const index = state.messageOrder.indexOf(messageId);
-      const messagesToDelete = index < 0 ? [] : state.messageOrder.slice(index + 1);
-      set({ messageOperationLock: { messageId, operation: 'edit', expectedFollowingIds: messagesToDelete } });
-
-      const editAndResendCallback = getState()._editAndResendCallback;
-
+      const editAndResendCallback = state._editAndResendCallback;
       if (!editAndResendCallback) {
-        logChatV2('message', 'store', 'editAndResend_callback_missing', {
-          messageId,
-        }, 'error', { messageId });
-        console.warn(
-          '[ChatStore] editAndResend: No callback set. Use setEditAndResendCallback() to inject logic.',
-        );
-        set({ messageOperationLock: null });
-        return;
+        logChatV2('message', 'store', 'editAndResend_callback_missing', { messageId }, 'error', { messageId });
+        const detail = i18n.t('chatV2:inputBar.sendGuard.notReady');
+        showGlobalNotification('error', detail);
+        throw new Error(detail);
       }
 
-      const currentState = getState();
-      const snapshotMessageMap = new Map(currentState.messageMap);
-      const snapshotMessageOrder = [...currentState.messageOrder];
-      const snapshotBlocks = new Map(currentState.blocks);
+      modeRegistry.getResolved(state.mode)?.onSendMessage?.(state, newContent);
 
-      snapshotMessageMap.set(messageId, deepCloneForSnapshot(message));
-
-      const contentBlockId = message.blockIds.find((id) => {
-        const block = currentState.blocks.get(id);
-        return block?.type === 'content';
+      const following = state.messageOrder.slice(index + 1);
+      const lock = { messageId, operation: 'edit' as const, expectedFollowingIds: following };
+      const removed = new Set(following);
+      const messageMap = new Map(state.messageMap);
+      following.forEach(id => messageMap.delete(id));
+      const blocks = new Map(state.blocks);
+      for (const [id, block] of blocks) {
+        if (removed.has(block.messageId)) blocks.delete(id);
+      }
+      // The host keeps the ordered block IDs, replacing the first text segment
+      // with the complete question and clearing the rest. Preserve tool blocks.
+      const edited = content.map((block, i) => ({ ...block, content: i === 0 ? newContent : '' }));
+      edited.forEach(block => blocks.set(block.id, block));
+      set({
+        messageOperationLock: lock,
+        sessionStatus: 'streaming',
+        messageMap,
+        messageOrder: state.messageOrder.slice(0, index + 1),
+        blocks,
       });
-      const originalContentBlock = contentBlockId
-        ? deepCloneForSnapshot(currentState.blocks.get(contentBlockId) ?? null)
-        : null;
-      if (contentBlockId && originalContentBlock) {
-        snapshotBlocks.set(contentBlockId, originalContentBlock);
-      }
-
-      if (contentBlockId) {
-        set((s) => {
-          const block = s.blocks.get(contentBlockId);
-          if (block) {
-            const newBlocks = new Map(s.blocks);
-            newBlocks.set(contentBlockId, { ...block, content: newContent });
-            return { blocks: newBlocks };
-          }
-          return {};
-        });
-      }
-
-      if (messagesToDelete.length > 0) {
-        logChatV2('message', 'store', 'editAndResend_deleting_messages', {
-          messageId,
-          messagesToDelete,
-          count: messagesToDelete.length,
-        }, 'info', { messageId });
-        removeDeletedMessages(messagesToDelete);
-      }
-
-      set({ sessionStatus: 'streaming' });
 
       logChatV2('message', 'store', 'editAndResend_streaming_started', {
-        messageId,
-        newContentLength: newContent.length,
+        messageId, newContentLength: newContent.length, count: following.length,
       }, 'info', { messageId });
 
-      console.log('[ChatStore] editAndResend:', messageId, 'new content length:', newContent.length);
-
-      try {
-        // 内联编辑器只编辑正文。undefined 让宿主复用原消息的引用快照。
-        const result = await editAndResendCallback(messageId, newContent, undefined);
-        const newMessageId = result.newMessageId;
-
-        if (result.deletedMessageIds && result.deletedMessageIds.length > 0) {
-          const deletedIds = result.deletedMessageIds;
-          logChatV2('message', 'store', 'editAndResend_sync_deleted_messages', {
-            messageId,
-            deletedIds,
-            count: deletedIds.length,
-          }, 'info', { messageId });
-
-          removeDeletedMessages(deletedIds);
-
-          console.log('[ChatStore] editAndResend: Synced deleted messages from backend:', deletedIds);
+      // A restore can replace a question under the same ID without changing
+      // the operation lock. Never replay our snapshot over the loaded history.
+      const ownsEdit = () => {
+        const live = getState();
+        return live.messageOperationLock === lock && live.sessionId === state.sessionId &&
+          live.messageMap.get(messageId) === message && live.messageOrder.includes(messageId);
+      };
+      const rollback = (lastStreamOutcome: 'error' | 'cancelled') => {
+        const live = getState();
+        const restoredMessages = new Map(live.messageMap);
+        const restoredBlocks = new Map(live.blocks);
+        // Another window can start a stream or load earlier pages while our
+        // request is awaiting admission. Only put back what this edit removed.
+        const missing = following.filter(id => !live.messageMap.has(id));
+        for (const id of missing) {
+          const saved = state.messageMap.get(id);
+          if (saved) restoredMessages.set(id, saved);
         }
+        for (const [id, block] of state.blocks) {
+          if (removed.has(block.messageId) && !live.messageMap.has(block.messageId) && !restoredBlocks.has(id)) {
+            restoredBlocks.set(id, block);
+          }
+        }
+        content.forEach((block, i) => {
+          if (live.blocks.get(block.id) === edited[i]) restoredBlocks.set(block.id, block);
+        });
+        const at = live.messageOrder.indexOf(messageId) + 1;
+        set({
+          messageOrder: [...live.messageOrder.slice(0, at), ...missing, ...live.messageOrder.slice(at)],
+          messageMap: restoredMessages,
+          blocks: restoredBlocks,
+          ...(!live.currentStreamingMessageId && live.sessionStatus !== 'idle'
+            ? { sessionStatus: 'idle' as const, lastStreamOutcome }
+            : {}),
+        });
+      };
+      try {
+        // The inline editor changes text only. Reuse this question's saved references.
+        const result = await editAndResendCallback(messageId, newContent, undefined);
+        if (!ownsEdit()) return;
+        if (result.cancelled) return rollback('cancelled');
+        if (result.success === false) {
+          throw new Error(result.error || i18n.t('chatV2:messageItem.actions.editFailed'));
+        }
+        const newMessageId = result.newMessageId;
 
         // The host starts the pipeline before replying to the edit IPC. A
         // stream event can already have created or completed this answer.
@@ -226,26 +218,18 @@ export function createMessageRegenerateSlice(
           messageId,
           error: errorMsg,
         }, 'error', { messageId });
-        console.error('[ChatStore] editAndResend failed, rolling back state:', errorMsg);
-
-        const blocksToRestore = (contentBlockId && originalContentBlock)
-          ? new Map(snapshotBlocks).set(contentBlockId, originalContentBlock)
-          : snapshotBlocks;
-
-        set({
-          sessionStatus: 'idle',
-          lastStreamOutcome: 'error',
-          currentStreamingMessageId: null,
-          messageMap: snapshotMessageMap,
-          messageOrder: snapshotMessageOrder,
-          blocks: blocksToRestore,
-          activeBlockIds: new Set(),
-        });
-
-        console.log('[ChatStore] editAndResend: State rolled back to snapshot');
+        if (!ownsEdit()) return;
+        rollback('error');
         throw error;
       } finally {
-        set({ messageOperationLock: null });
+        const live = getState();
+        if (live.messageOperationLock === lock) {
+          // A removed question no longer owns a snapshot to restore, but the
+          // local wait must still end unless a stream has actually started.
+          const abandoned = live.sessionId === state.sessionId && !ownsEdit() &&
+            live.sessionStatus === 'streaming' && !live.currentStreamingMessageId;
+          set({ messageOperationLock: null, ...(abandoned ? { sessionStatus: 'idle' as const } : {}) });
+        }
       }
     },
 
@@ -319,7 +303,8 @@ export function createMessageRegenerateSlice(
 
       const index = state.messageOrder.indexOf(messageId);
       const expectedFollowingIds = index < 0 ? [] : state.messageOrder.slice(index + 1);
-      set({ messageOperationLock: { messageId, operation: 'retry', expectedFollowingIds } });
+      const lock = { messageId, operation: 'retry' as const, expectedFollowingIds };
+      set({ messageOperationLock: lock });
 
       const preRetrySessionStatus = state.sessionStatus;
       const preRetryCurrentStreamingMessageId = state.currentStreamingMessageId;
@@ -441,6 +426,11 @@ export function createMessageRegenerateSlice(
         console.log('[ChatStore] retryMessage: Prepared message for regeneration:', messageId);
 
         const result = await retryCallback(messageId, modelOverride);
+        if (getState().messageOperationLock !== lock) return;
+        if (result.cancelled) {
+          set({ ...snapshot, lastStreamOutcome: 'cancelled' });
+          return;
+        }
         const returnedMessageId = result.messageId;
 
         {
@@ -597,21 +587,10 @@ export function createMessageRegenerateSlice(
         }, 'error', { messageId });
         console.error('[ChatStore] retryMessage failed:', errorMsg);
 
-        if (snapshot) {
-          set({
-            sessionStatus: snapshot.sessionStatus,
-            lastStreamOutcome: 'error',
-            currentStreamingMessageId: snapshot.currentStreamingMessageId,
-            messageMap: snapshot.messageMap,
-            messageOrder: snapshot.messageOrder,
-            blocks: snapshot.blocks,
-            activeBlockIds: snapshot.activeBlockIds,
-            streamingVariantIds: snapshot.streamingVariantIds,
-          });
-        }
+        if (snapshot && getState().messageOperationLock === lock) set({ ...snapshot, lastStreamOutcome: 'error' });
         throw error;
       } finally {
-        set({ messageOperationLock: null });
+        if (getState().messageOperationLock === lock) set({ messageOperationLock: null });
       }
     },
 
@@ -619,25 +598,50 @@ export function createMessageRegenerateSlice(
       const state = getState();
       if (!state.canAbort()) return;
 
-      const abortCallback = (getState() as ChatStoreState & ChatStore & {
-        _abortCallback?: (() => Promise<void>) | null;
-      })._abortCallback;
+      const abortCallback = state._abortCallback;
 
       const activeBlockIds = Array.from(state.activeBlockIds);
 
-      set({
-        sessionStatus: 'aborting',
-        activeBlockIds: new Set(),
-      });
+      set({ sessionStatus: 'aborting', activeBlockIds: new Set() });
 
+      const continuation = state.continuation;
+      const stillAborting = () => {
+        const latest = getState();
+        return latest.sessionStatus === 'aborting'
+          && latest.currentStreamingMessageId === state.currentStreamingMessageId
+          && latest.continuation?.original === continuation?.original;
+      };
+      const resumeAfterRefusal = () => {
+        if (!stillAborting()) return;
+        const latest = getState();
+        const active = new Set(latest.activeBlockIds);
+        // A first block can arrive after Stop, while the IPC is outstanding.
+        const reply = latest.currentStreamingMessageId && latest.messageMap.get(latest.currentStreamingMessageId);
+        const candidates = new Set(activeBlockIds);
+        if (reply) {
+          for (const id of reply.blockIds) {
+            if (state.blocks.get(id) !== latest.blocks.get(id)) candidates.add(id);
+          }
+        }
+        for (const id of candidates) {
+          const block = latest.blocks.get(id);
+          if (block && block.status !== 'success' && block.status !== 'error') active.add(id);
+        }
+        set({ sessionStatus: 'streaming', activeBlockIds: active });
+      };
+      if (continuation?.phase === 'requested' || continuation?.phase === 'preparing') {
+        state.completeStream('cancelled');
+        return;
+      }
       if (abortCallback) {
         try {
-          await abortCallback();
+          if (await abortCallback() === false) {
+            resumeAfterRefusal();
+            return;
+          }
         } catch (error) {
           console.error('[ChatStore] Abort callback failed:', error);
-          if (getState().sessionStatus === 'aborting') {
-            set({ sessionStatus: 'streaming', activeBlockIds: new Set(activeBlockIds) });
-          }
+          resumeAfterRefusal();
           return;
         }
       } else if (!IS_VITEST) {
@@ -647,6 +651,12 @@ export function createMessageRegenerateSlice(
         );
       }
 
+      // A terminal broadcast can finish this turn and dequeue another before the IPC returns.
+      if (!stillAborting()) return;
+      if (continuation) {
+        state.completeStream('cancelled');
+        return;
+      }
       const hasPendingToolApproval = getState().pendingBlockingInteraction?.kind === 'tool_approval';
       if (hasPendingToolApproval) {
         resetTransientRuntimes(getState().setPendingApproval);
@@ -760,6 +770,7 @@ export function createMessageRegenerateSlice(
           blocks: newBlocks,
           streamingVariantIds: new Set(),
           messageOperationLock: null,
+          continuation: undefined,
           pendingBlockingInteraction: null,
           pendingApprovalRequest: null,
           pendingParallelModelIds: null,

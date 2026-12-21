@@ -124,6 +124,19 @@ export class NoteOwnerWritesRepo implements NoteOwnerWrites {
     );
   }
 
+  isNoteLinkIdentityRepairDoneWithConn(conn: SqlExecutor): boolean {
+    return databaseResult(() => conn.get<{ value: string }>(
+      "SELECT value FROM vfs_indexing_config WHERE key = 'maintenance.note_link_identity_repair_done'",
+    )?.value === 'true');
+  }
+
+  markNoteLinkIdentityRepairDoneWithConn(conn: SqlExecutor, updatedAtMs: number): void {
+    databaseResult(() => {
+      conn.run(`INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at)
+        VALUES ('maintenance.note_link_identity_repair_done', 'true', ?1)`, [updatedAtMs]);
+    });
+  }
+
   isNoteLinksBackfillDoneWithConn(conn: SqlExecutor): boolean {
     return databaseResult(() => {
       const row = conn.get<{ value: string }>(

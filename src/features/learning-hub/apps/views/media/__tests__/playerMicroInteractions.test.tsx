@@ -329,6 +329,8 @@ describe('playerMicroInteractions controllers & component integration', () => {
       });
 
       const previewVideo = screen.getByTestId('scrubber-preview-video') as HTMLVideoElement;
+      expect(previewVideo).toHaveAttribute('data-media-preview', 'true');
+      expect(previewVideo).toHaveAttribute('aria-hidden', 'true');
       const previewBox = screen.getByTestId('scrubber-preview-box');
       expect(previewVideo.dataset.ready).toBe('false');
       expect(previewVideo.className).toContain('opacity-0');
@@ -449,5 +451,86 @@ describe('playerMicroInteractions controllers & component integration', () => {
       expect(screen.queryByTestId('speed-boost-indicator')).toBeNull();
       expect(video.playbackRate).toBe(1.0);
     });
+  });
+});
+
+describe('keyboard and pointer playback controls', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined);
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('keeps the control bar visible with keyboard focus and describes a long position as a clock', () => {
+    const { container } = render(<VideoPlayer src="blob:lesson" fileName="lesson.mp4" onError={vi.fn()} />);
+    const video = container.querySelector('video')!;
+    Object.defineProperty(video, 'duration', { configurable: true, value: 7200 });
+    fireEvent.loadedMetadata(video);
+    video.currentTime = 5405;
+    fireEvent.timeUpdate(video);
+    fireEvent.play(video);
+    const slider = screen.getByRole('slider', { name: '播放进度' });
+    act(() => slider.focus());
+    fireEvent.keyDown(slider, { key: 'ArrowLeft' });
+    act(() => vi.advanceTimersByTime(3000));
+    expect(slider).toHaveFocus();
+    expect.soft(slider.parentElement).not.toHaveClass('opacity-0');
+    expect(slider).toHaveAttribute('aria-valuetext', '1:30:00 / 2:00:00');
+    act(() => slider.blur());
+    act(() => vi.advanceTimersByTime(3000));
+    expect(slider.parentElement).toHaveClass('opacity-0');
+  });
+
+  it('ignores secondary clicks, a second finger and motion after losing capture', () => {
+    const onSeek = vi.fn();
+    render(<MediaScrubber ariaLabel="Seek" currentTime={0} duration={100} onSeek={onSeek} />);
+    const slider = screen.getByRole('slider', { name: 'Seek' });
+    vi.spyOn(slider, 'getBoundingClientRect').mockReturnValue({ left: 0, width: 100 } as DOMRect);
+    const pointer = (type: string, pointerId: number, clientX: number, button = 0) => {
+      const e = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, button });
+      Object.defineProperties(e, { pointerId: { value: pointerId }, pointerType: { value: button ? 'mouse' : 'touch' } });
+      fireEvent(slider, e);
+    };
+    pointer('pointerdown', 5, 10, 2);
+    pointer('pointerdown', 1, 20);
+    pointer('pointerdown', 2, 90);
+    pointer('pointermove', 2, 95);
+    pointer('pointerup', 2, 95);
+    pointer('pointermove', 1, 55);
+    pointer('lostpointercapture', 1, 55);
+    pointer('pointermove', 1, 80);
+    expect(onSeek.mock.calls).toEqual([[20], [expect.closeTo(55, 9)]]);
+    expect(slider).toHaveFocus();
+  });
+
+  it('uses the selected speed as the media element reload default, leaving temporary holds transient', () => {
+    const { container } = render(<VideoPlayer src="blob:lesson" fileName="lesson.mp4" onError={vi.fn()} />);
+    const video = container.querySelector('video')!;
+    const trigger = screen.getByRole('button', { name: '播放速度' });
+    const old = localStorage.getItem('dstu-media-player-rate');
+    try {
+      fireEvent.click(trigger);
+      const choices = screen.getAllByRole('menuitemradio');
+      fireEvent.keyDown(document.activeElement!, { key: 'End' });
+      expect.soft(choices[choices.length - 1]).toHaveFocus();
+      fireEvent.keyDown(document.activeElement!, { key: 'Home' });
+      expect.soft(choices[0]).toHaveFocus();
+      fireEvent.click(screen.getByRole('menuitemradio', { name: '1.75×' }));
+      expect(trigger).toHaveFocus();
+      expect(video.playbackRate).toBe(1.75);
+      expect(video.defaultPlaybackRate).toBe(1.75);
+      fireEvent.keyDown(screen.getByRole('group'), { key: 'ArrowRight' });
+      act(() => vi.advanceTimersByTime(500));
+      expect(video.playbackRate).toBe(3);
+      expect(video.defaultPlaybackRate).toBe(1.75);
+    } finally {
+      if (old == null) localStorage.removeItem('dstu-media-player-rate');
+      else localStorage.setItem('dstu-media-player-rate', old);
+    }
   });
 });

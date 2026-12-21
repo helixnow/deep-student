@@ -296,6 +296,16 @@ export const GradingMain: React.FC<GradingMainProps> = ({
   const modelName = (models.find((model) => model.id === modelId) ?? models.find((model) => model.is_default))?.name;
   const inputRef = React.useRef<HTMLTextAreaElement>(null);
   const resultRef = React.useRef<HTMLDivElement>(null);
+  const expandButtonRef = React.useRef<HTMLButtonElement>(null);
+  const previousExpandedRef = React.useRef(inputExpanded);
+  // 展开和收起会卸载触发按钮；只在用户切换时把焦点交给新视图，避免历史加载时抢焦点。
+  React.useLayoutEffect(() => {
+    if (previousExpandedRef.current === inputExpanded) return;
+    previousExpandedRef.current = inputExpanded;
+    if (isActive === false || showPromptEditor || (!inputExpanded && isGrading)) return;
+    const target = inputExpanded ? inputRef.current : expandButtonRef.current;
+    target?.focus({ preventScroll: true });
+  }, [inputExpanded, isActive, showPromptEditor, isGrading]);
 
   // S3-02: 追踪产生当前展示批改结果的评分标准，切换标准后立即提示结果过期并提供一键重批
   const selectedRubric = React.useMemo(
@@ -573,6 +583,7 @@ export const GradingMain: React.FC<GradingMainProps> = ({
                   <AppMenuItem
                     key={idx}
                     checked={idx === roundNavigation.currentIndex}
+                    disabled={isGrading}
                     onClick={() => {
                       if (roundNavigation.onSelect) {
                         roundNavigation.onSelect(idx);
@@ -736,6 +747,7 @@ export const GradingMain: React.FC<GradingMainProps> = ({
       textStats={inputTextStats}
       isGrading={isGrading}
       canGrade={canGrade}
+      expandButtonRef={expandButtonRef}
       onExpand={expandInput}
       onGrade={onGrade}
       onCancelGrading={onCancelGrading}

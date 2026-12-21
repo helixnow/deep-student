@@ -1312,6 +1312,60 @@ describe('DataGovernanceDashboard sync progress survives remount (#447)', () => 
     useSystemStatusStore.getState().exitMaintenanceMode();
   });
 
+  it.each(['upload', 'download'] as const)('retries only the original %s direction after closing settings', async direction => {
+    mockLoadStoredCloudStorageConfigSafe.mockReturnValue(sampleCloudConfig);
+    mockDataGovernanceApi.runSyncWithProgress
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ success: true });
+    const first = render(<DataGovernanceDashboard embedded />);
+    await navigateToSyncTab();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'data:governance.sync_' + direction }));
+    });
+    expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledOnce();
+    first.unmount();
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToSyncTab();
+    await act(async () => { fireEvent.click(screen.getByTestId('sync-terminal-retry-btn')); });
+    expect(mockDataGovernanceApi.runSyncWithProgress.mock.calls.map(([mode]) => mode)).toEqual([direction, direction]);
+    expect(useGlobalSyncStore.getState().progress).toBeNull();
+  });
+
+  it('rejects a retry after an account switch under the same root', async () => {
+    mockLoadStoredCloudStorageConfigSafe.mockReturnValue(sampleCloudConfig);
+    mockDataGovernanceApi.runSyncWithProgress.mockRejectedValueOnce(new Error('offline'));
+    render(<DataGovernanceDashboard embedded />);
+    await navigateToSyncTab();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'data:governance.sync_download' })); });
+    const replacement = { ...sampleCloudConfig, webdav: { ...sampleCloudConfig.webdav, username: 'other' } };
+    mockLoadStoredCloudStorageConfigSafe.mockReturnValue(replacement);
+    mockLoadStoredCloudStorageConfigWithCredentials.mockResolvedValue(replacement);
+    await act(async () => { fireEvent.click(screen.getByTestId('sync-terminal-retry-btn')); });
+    expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledOnce();
+    expect(mockDataGovernanceApi.detectPruneGap).toHaveBeenCalledOnce();
+    expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
+  });
+
+  it('guards the failed sync retry and header sync against a collapsed unsaved cloud draft', async () => {
+    mockLoadStoredCloudStorageConfigSafe.mockReturnValue(sampleCloudConfig);
+    mockDataGovernanceApi.runSyncWithProgress.mockRejectedValueOnce(new Error('offline'));
+    const trigger = vi.fn();
+    render(<><DataGovernanceDashboard embedded /><QuickSyncNowButton cloudConfiguredOverride onSyncTrigger={trigger} /></>);
+    await navigateToSyncTab();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'data:governance.sync_upload' })); });
+    try {
+      act(() => useGlobalSyncStore.getState().setHasUnsavedCloudDraft(true));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('settings-quick-sync-now-btn'));
+        fireEvent.click(screen.getByTestId('sync-terminal-retry-btn'));
+      });
+      expect(trigger).not.toHaveBeenCalled();
+      expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledOnce();
+    } finally {
+      act(() => useGlobalSyncStore.getState().setHasUnsavedCloudDraft(false));
+    }
+  });
+
   it('shows in-progress state, latest progress and cancel after unmount + remount', async () => {
     let resolveSyncFn: ((value: unknown) => void) | undefined;
     mockDataGovernanceApi.runSyncWithProgress.mockImplementation(

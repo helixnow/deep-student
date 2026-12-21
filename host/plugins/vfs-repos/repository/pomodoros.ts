@@ -167,6 +167,10 @@ function mapRecords(rows: readonly Row[]): PomodoroRecord[] {
 }
 
 function validateRecordParams(params: CreatePomodoroRecordParams): void {
+  if (params.requestId !== undefined &&
+      (typeof params.requestId !== 'string' || !/^[a-zA-Z0-9_-]{21}$/.test(params.requestId))) {
+    throw invalidArgument('requestId', 'Expected a timer phase Nano ID');
+  }
   if (!(VALID_POMODORO_TYPES as readonly string[]).includes(params.type)) {
     throw invalidArgument('type',
       `Unsupported pomodoro type '${params.type}'; expected one of ["work", "short_break", "long_break"]`);
@@ -297,17 +301,30 @@ export class PomodoroRepo implements PomodoroRepository {
   createRecord(conn: SqlExecutor, params: CreatePomodoroRecordParams): PomodoroRecord {
     return databaseResult(() => {
       validateRecordParams(params);
-      const recordId = `pd_${nanoid(10)}`;
+      // 只有计时器携带稳定的阶段 ID。兼容旧调用方，同一时间可以有两条独立记录。
+      const recordId = `pd_${params.requestId ?? nanoid(10)}`;
       const now = utcTimestamp();
       const todoItemId = params.todoItemId ?? null;
       const endTime = params.endTime ?? null;
       conn.exec('SAVEPOINT pomodoro_create');
       try {
-        conn.run(`INSERT INTO pomodoro_records
+        const inserted = conn.run(`INSERT INTO pomodoro_records
             (id, todo_item_id, start_time, end_time, duration, actual_duration, type, status, created_at, updated_at)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`,
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9) ON CONFLICT(id) DO NOTHING`,
         [recordId, todoItemId, params.startTime, endTime, params.duration,
           params.actualDuration, params.type, params.status, now]);
+        if (inserted.changes === 0) {
+          // 重试可能晚于删除。返回原回执，绝不复活记录或改写派生计数。
+          const row = conn.get<Row>(`SELECT ${RECORD_COLUMNS} FROM pomodoro_records WHERE id = ?1`, [recordId]);
+          if (!params.requestId || !row || row.start_time !== params.startTime || row.type !== params.type ||
+              row.todo_item_id !== todoItemId || row.end_time !== endTime || row.status !== params.status ||
+              row.duration !== params.duration || row.actual_duration !== params.actualDuration) {
+            throw invalidArgument('requestId', 'Timer phase already recorded with different data');
+          }
+          const record = rowToRecord(row);
+          conn.exec('RELEASE SAVEPOINT pomodoro_create');
+          return record;
+        }
         if (todoItemId !== null && params.status === 'completed' && params.type === 'work') {
           recountCompletedPomodorosCache(conn, todoItemId, now);
         }
@@ -439,23 +456,24 @@ export class PomodoroRepo implements PomodoroRepository {
 
   getTodayStats(conn: SqlExecutor): PomodoroTodayStats {
     return databaseResult(() => {
-      const todayStart = localDateStartUtc(localToday());
+      const today = localToday();
+      const bounds = [localDateStartUtc(today), localDateStartUtc(addDays(today, 1))];
       const completedCount = statOrWarn('today_completed_count', 0, () => Number(conn.pluck<number>(
         `SELECT COUNT(*) FROM pomodoro_records
-         WHERE type = 'work' AND status = 'completed' AND created_at >= ?1
-           AND deleted_at IS NULL`, [todayStart]) ?? 0));
+         WHERE type = 'work' AND status = 'completed' AND created_at >= ?1 AND created_at < ?2
+           AND deleted_at IS NULL`, bounds) ?? 0));
       const totalFocusSeconds = statOrWarn('today_total_focus_seconds', 0, () => Number(conn.pluck<number>(
         `SELECT COALESCE(SUM(MAX(actual_duration, 0)), 0) FROM pomodoro_records
          WHERE type = 'work' AND status IN ('completed', 'interrupted')
-           AND created_at >= ?1 AND deleted_at IS NULL`, [todayStart]) ?? 0));
+           AND created_at >= ?1 AND created_at < ?2 AND deleted_at IS NULL`, bounds) ?? 0));
       const completedFocusSeconds = statOrWarn('today_completed_focus_seconds', 0, () => Number(conn.pluck<number>(
         `SELECT COALESCE(SUM(MAX(actual_duration, 0)), 0) FROM pomodoro_records
-         WHERE type = 'work' AND status = 'completed' AND created_at >= ?1
-           AND deleted_at IS NULL`, [todayStart]) ?? 0));
+         WHERE type = 'work' AND status = 'completed' AND created_at >= ?1 AND created_at < ?2
+           AND deleted_at IS NULL`, bounds) ?? 0));
       const interruptedCount = statOrWarn('today_interrupted_count', 0, () => Number(conn.pluck<number>(
         `SELECT COUNT(*) FROM pomodoro_records
-         WHERE type = 'work' AND status = 'interrupted' AND created_at >= ?1
-           AND deleted_at IS NULL`, [todayStart]) ?? 0));
+         WHERE type = 'work' AND status = 'interrupted' AND created_at >= ?1 AND created_at < ?2
+           AND deleted_at IS NULL`, bounds) ?? 0));
       return { completedCount, totalFocusSeconds, interruptedCount, completedFocusSeconds };
     });
   }
@@ -507,7 +525,8 @@ export class PomodoroRepo implements PomodoroRepository {
       const rangeStartUtc = localDateStartUtc(rangeStartLocal);
       const rows = conn.all<Row>(
         `SELECT created_at, status, actual_duration FROM pomodoro_records
-         WHERE type = 'work' AND created_at >= ?1 AND deleted_at IS NULL`, [rangeStartUtc]);
+         WHERE type = 'work' AND created_at >= ?1 AND created_at < ?2 AND deleted_at IS NULL`,
+        [rangeStartUtc, localDateStartUtc(addDays(today, 1))]);
       const buckets: PomodoroDailyStat[] = [];
       for (let i = 0; i < clamped; i += 1) {
         buckets.push({
@@ -549,10 +568,10 @@ export class PomodoroRepo implements PomodoroRepository {
 
   listTodayRecords(conn: SqlExecutor): PomodoroRecord[] {
     return databaseResult(() => {
-      const todayStart = localDateStartUtc(localToday());
+      const today = localToday();
       return mapRecords(conn.all<Row>(`SELECT ${RECORD_COLUMNS} FROM pomodoro_records
-        WHERE created_at >= ?1 AND deleted_at IS NULL
-        ORDER BY created_at DESC`, [todayStart]));
+        WHERE created_at >= ?1 AND created_at < ?2 AND deleted_at IS NULL
+        ORDER BY created_at DESC`, [localDateStartUtc(today), localDateStartUtc(addDays(today, 1))]));
     });
   }
 
@@ -615,10 +634,12 @@ export class PomodoroRepo implements PomodoroRepository {
   getHourlyStats(conn: SqlExecutor, days: number): PomodoroHourlyStat[] {
     return databaseResult(() => {
       const clamped = Math.min(366, Math.max(1, Math.trunc(days)));
-      const rangeStartUtc = localDateStartUtc(addDays(localToday(), -(clamped - 1)));
+      const today = localToday();
+      const rangeStartUtc = localDateStartUtc(addDays(today, -(clamped - 1)));
       const rows = conn.all<Row>(
         `SELECT start_time, status, actual_duration FROM pomodoro_records
-         WHERE type = 'work' AND created_at >= ?1 AND deleted_at IS NULL`, [rangeStartUtc]);
+         WHERE type = 'work' AND created_at >= ?1 AND created_at < ?2 AND deleted_at IS NULL`,
+        [rangeStartUtc, localDateStartUtc(addDays(today, 1))]);
       const buckets: PomodoroHourlyStat[] = Array.from({ length: 24 }, (_, hour) => ({
         hour, completedCount: 0, focusSeconds: 0,
       }));

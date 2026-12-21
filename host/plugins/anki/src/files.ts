@@ -41,6 +41,17 @@ export function buildSafeOutputPath(outputDir: string, suggestedName: string, fa
   return path.join(outputDir, sanitizeFilenameWithExtension(suggestedName, fallbackName, extension));
 }
 
+/** A generated download name carries no user intent to replace a prior backup. */
+export function defaultApkgPath(dir: string, deckName: string): string {
+  const name = sanitizeFilenameWithExtension(deckName, 'anki_cards', 'apkg');
+  let output = path.join(dir, name);
+  const stem = name.slice(0, -'.apkg'.length);
+  for (let n = 1; ankiLocalRuntime().exists(output); n += 1) {
+    output = path.join(dir, `${stem} (${n}).apkg`);
+  }
+  return output;
+}
+
 /** `src/cmd/apkg_import.rs:248-268`。 */
 export function ankiMediaMime(filePath: string): string | null {
   const extension = path.extname(filePath).replace(/^\./, '').toLowerCase();
@@ -117,13 +128,12 @@ export function resolveSyncedAnkiMedia(mediaRoot: string, reference: string): st
   const media = syncedAnkiMediaReference(reference);
   if (!media) return reference.trim();
   const target = path.join(mediaRoot, media.name);
-  if (!media.fromSlot) return target;
   const root = canonicalize(mediaRoot);
   const local = canonicalize(target);
   if (!root || !local || !isInsideRoot(root, local)) {
     throw commandError('Validation', '只能读取已导入的卡片媒体', APKG_ERROR_INVALID_INPUT);
   }
-  return local;
+  return media.fromSlot ? local : target;
 }
 
 /** `src/cmd/apkg_import.rs:270-301` 的同步实现（`read_anki_media_in`）。 */

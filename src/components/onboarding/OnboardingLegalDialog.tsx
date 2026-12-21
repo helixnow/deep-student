@@ -4,7 +4,7 @@
  * 使用标签页（《用户协议》《隐私政策》《内容使用规范》）在固定可滚动视图中直接渲染完整正文，
  * 避免折叠区块在点击标题时收起正文导致空白。
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -41,6 +41,12 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
   const [activeTab, setActiveTab] = useState<OnboardingLegalTab>(initialTab);
   const [consentChecked, setConsentChecked] = useState<boolean>(() => readLegalConsentRecord() !== null);
   const panelRef = useFocusTrap<HTMLDivElement>(open);
+  const readerRef = useRef<HTMLDivElement>(null);
+  const tabRefs = useRef<Partial<Record<OnboardingLegalTab, HTMLButtonElement | null>>>({});
+
+  useEffect(() => {
+    if (readerRef.current) readerRef.current.scrollTop = 0;
+  }, [activeTab]);
 
   useEffect(() => {
     if (open) {
@@ -66,7 +72,7 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
             options: true,
             listener: (rawEvent) => {
               const event = rawEvent as KeyboardEvent;
-              if (event.key === 'Escape') {
+              if (event.key === 'Escape' && !event.isComposing) {
                 event.preventDefault();
                 event.stopPropagation();
                 onClose();
@@ -80,11 +86,11 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
 
   if (!open || typeof document === 'undefined') return null;
 
-  const isPrivacyInitial = initialTab === 'privacy';
-  const headingText = isPrivacyInitial
+  const isPrivacy = activeTab === 'privacy';
+  const headingText = isPrivacy
     ? t('legal.privacyPolicy.title')
-    : t('legal.userAgreement.welcomeTitle');
-  const closeLabel = isPrivacyInitial ? t('actions.close') : t('close');
+    : activeTab === 'safety' ? t('legal.userAgreement.contentSafetyTitle') : t('legal.userAgreement.welcomeTitle');
+  const closeLabel = isPrivacy ? t('actions.close') : t('close');
 
   const tabs: Array<{ id: OnboardingLegalTab; label: string }> = [
     { id: 'terms', label: t('legal.userAgreement.agreementTitle') },
@@ -92,14 +98,29 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
     { id: 'safety', label: t('legal.userAgreement.contentSafetyTitle') },
   ];
 
+  const handleTabKey = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let next: number;
+    switch (event.key) {
+      case 'ArrowLeft': next = (index + tabs.length - 1) % tabs.length; break;
+      case 'ArrowRight': next = (index + 1) % tabs.length; break;
+      case 'Home': next = 0; break;
+      case 'End': next = tabs.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    const id = tabs[next].id;
+    setActiveTab(id);
+    tabRefs.current[id]?.focus();
+  };
+
   const dialog = (
     <div
       data-testid="onboarding-legal-dialog"
-      className="fixed inset-0 flex items-center justify-center p-3 sm:p-4"
+      className="onboarding-legal-layer fixed inset-0 flex items-center justify-center p-3 sm:p-4"
       style={{
         zIndex: Z_INDEX.modal + 10,
         paddingTop: 'calc(0.75rem + var(--mobile-safe-area-top, 0px))',
-        paddingBottom: 'calc(0.75rem + var(--mobile-safe-area-bottom, 0px))',
+        paddingBottom: 'calc(0.75rem + max(var(--mobile-safe-area-bottom, 0px), var(--keyboard-inset, 0px)))',
         paddingLeft: 'calc(0.75rem + var(--mobile-safe-area-left, 0px))',
         paddingRight: 'calc(0.75rem + var(--mobile-safe-area-right, 0px))',
       }}
@@ -114,25 +135,25 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-labelledby={isPrivacyInitial ? 'privacy-policy-title' : 'user-agreement-title'}
+        aria-labelledby={isPrivacy ? 'privacy-policy-title' : 'user-agreement-title'}
         tabIndex={-1}
         className={cn(
-          'relative flex w-full max-w-[560px] flex-col overflow-hidden rounded-dialog border border-[color:var(--dialog-shell-border)] bg-[color:var(--dialog-shell-surface)] shadow-floating outline-none',
+          'onboarding-legal-sheet relative flex w-full max-w-[560px] min-w-0 flex-col overflow-y-auto overscroll-contain [overflow-wrap:anywhere] rounded-dialog border border-[color:var(--dialog-shell-border)] bg-[color:var(--dialog-shell-surface)] shadow-floating outline-none',
         )}
         style={{
-          maxHeight: 'min(82dvh, calc(100dvh - 1.5rem - var(--mobile-safe-area-top, 0px) - var(--mobile-safe-area-bottom, 0px)))',
+          maxHeight: 'min(82dvh, 100%)',
         }}
       >
         {/* 标题区 */}
         <div className="flex-shrink-0 border-b border-border/40 px-4 pb-3 pt-5 sm:px-6 sm:pt-6">
           <h1
-            id={isPrivacyInitial ? 'privacy-policy-title' : 'user-agreement-title'}
+            id={isPrivacy ? 'privacy-policy-title' : 'user-agreement-title'}
             className="text-xl font-semibold leading-tight text-foreground"
           >
             {headingText}
           </h1>
           <p className="mt-1 text-sm leading-relaxed text-foreground/60">
-            {isPrivacyInitial
+            {isPrivacy
               ? t('legal.privacyPolicy.subtitle')
               : t('legal.userAgreement.welcomeDesc')}
           </p>
@@ -143,7 +164,7 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
             aria-label={t('legal.userAgreement.agreementTitle')}
             className="mt-3 flex flex-wrap gap-1.5"
           >
-            {tabs.map((tab) => {
+            {tabs.map((tab, index) => {
               const selected = activeTab === tab.id;
               return (
                 <DsButton
@@ -151,12 +172,17 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
                   type="button"
                   variant="ghost"
                   size="sm"
+                  ref={(node) => { tabRefs.current[tab.id] = node; }}
                   role="tab"
+                  id={`onboarding-tab-${tab.id}`}
+                  tabIndex={selected ? 0 : -1}
                   aria-selected={selected}
+                  aria-controls="onboarding-document"
+                  onKeyDown={(event) => handleTabKey(event, index)}
                   data-testid={`onboarding-legal-tab-${tab.id}`}
                   onClick={() => setActiveTab(tab.id)}
                   className={cn(
-                    '!h-auto rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors',
+                    '!h-auto max-w-full !whitespace-normal rounded-md border px-2.5 py-1.5 text-xs font-medium !leading-snug transition-colors',
                     selected
                       ? 'border-primary/40 bg-primary/10 text-primary'
                       : 'border-border/50 bg-transparent text-foreground/70 hover:bg-muted/60 hover:text-foreground',
@@ -171,9 +197,13 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
 
         {/* 可滚动正文区：始终非空展示 */}
         <div
+          ref={readerRef}
           role="tabpanel"
+          tabIndex={0}
+          id="onboarding-document"
+          aria-labelledby={`onboarding-tab-${activeTab}`}
           data-testid="onboarding-legal-body"
-          className="min-h-[220px] flex-1 overflow-y-auto overscroll-contain px-4 py-4 text-ui leading-relaxed text-foreground/80 scroll-area--native sm:px-6"
+          className="min-h-0 flex-auto overflow-y-auto focus-visible:outline-offset-[-2px] px-4 py-4 text-ui leading-relaxed text-foreground/80 scroll-area--native sm:px-6"
           onWheel={(e) => e.stopPropagation()}
         >
           {activeTab === 'terms' && (
@@ -298,7 +328,7 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
               variant="ghost"
               size="lg"
               data-testid="onboarding-legal-close"
-              className="flex-1 justify-center text-ui font-medium"
+              className="min-w-0 !h-auto !whitespace-normal !px-2 py-2 !leading-snug flex-1 justify-center text-ui font-medium"
               onClick={onClose}
             >
               {closeLabel}
@@ -308,7 +338,7 @@ export const OnboardingLegalDialog: React.FC<OnboardingLegalDialogProps> = ({
               size="lg"
               data-testid="onboarding-legal-agree-continue"
               disabled={!consentChecked}
-              className="flex-1 justify-center !border-primary !bg-primary !text-primary-foreground hover:!bg-primary/90 hover:!text-primary-foreground disabled:!opacity-50 text-ui font-medium"
+              className="min-w-0 !h-auto !whitespace-normal !px-2 py-2 !leading-snug flex-1 justify-center !border-primary !bg-primary !text-primary-foreground hover:!bg-primary/90 hover:!text-primary-foreground disabled:!opacity-50 text-ui font-medium"
               onClick={() => {
                 if (!consentChecked) return;
                 const record = persistLegalConsentRecord();

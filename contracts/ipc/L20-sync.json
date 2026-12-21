@@ -307,8 +307,7 @@
           "key": "quarantineId",
           "rustName": "quarantine_id",
           "schema": {
-            "type": "integer",
-            "x-int": "i64"
+            "$ref": "#/$defs/QuarantineRowId"
           },
           "optional": false
         }
@@ -1358,8 +1357,7 @@
           "key": "quarantineId",
           "rustName": "quarantine_id",
           "schema": {
-            "type": "integer",
-            "x-int": "i64"
+            "$ref": "#/$defs/QuarantineRowId"
           },
           "optional": false
         }
@@ -2560,12 +2558,25 @@
       "additionalProperties": false,
       "x-rust": "dstu_sync::data_governance::sync::progress::SyncProgress"
     },
+    "QuarantineRowId": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991,
+          "x-int": "i64"
+        },
+        {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]{0,18})$"
+        }
+      ]
+    },
     "SyncQuarantineRow": {
       "type": "object",
       "properties": {
         "id": {
-          "type": "integer",
-          "x-int": "i64"
+          "$ref": "#/$defs/QuarantineRowId"
         },
         "database_name": {
           "type": "string"

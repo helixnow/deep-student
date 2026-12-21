@@ -62,11 +62,15 @@ interface SettingsShellState {
   statsRange: StatsRange;
   statsTrendRange: StatsRange;
   pendingTabChange: string | null;
+  pendingRoute: PendingSettingsRoute | null;
+  /** 独立设置的桌面侧栏由应用壳渲染，退出前交给当前设置页检查草稿并保存。 */
+  beforeStandaloneExit: ((leave: () => void) => void) | null;
+  dataGovernanceRequestId: number;
   dataGovernanceTabTarget: DataGovernanceTabTarget | null;
   pendingSectionTarget: SettingsSectionTarget | null;
   setActiveTab: (tab: string) => void;
   /** 带未保存脏态检查的 Tab 切换：干净时立即切换并返回 true；存在未保存更改时挂起确认并返回 false。 */
-  requestTabChange: (tab: string) => boolean;
+  requestTabChange: (tab: string, route?: PendingSettingsRoute) => boolean;
   confirmPendingTabChange: () => string | null;
   cancelPendingTabChange: () => void;
   registerDirtyChecker: (id: string, checker: SettingsDirtyChecker) => () => void;
@@ -125,7 +129,7 @@ const SETTINGS_TAB_MAPPING: Record<string, string> = {
 function normalizeDataGovernanceTab(value: unknown): DashboardTab | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
-  if (trimmed in DATA_GOVERNANCE_TAB_ALIASES) {
+  if (Object.prototype.hasOwnProperty.call(DATA_GOVERNANCE_TAB_ALIASES, trimmed)) {
     return DATA_GOVERNANCE_TAB_ALIASES[trimmed];
   }
   return DATA_GOVERNANCE_TABS.has(trimmed) ? (trimmed as DashboardTab) : null;
@@ -133,7 +137,13 @@ function normalizeDataGovernanceTab(value: unknown): DashboardTab | null {
 
 function normalizeSettingsTab(value: string): string {
   const trimmed = value.trim();
-  return SETTINGS_TAB_MAPPING[trimmed] ?? trimmed;
+  return Object.prototype.hasOwnProperty.call(SETTINGS_TAB_MAPPING, trimmed)
+    ? SETTINGS_TAB_MAPPING[trimmed] : trimmed;
+}
+
+function applyNestedRoute(state: SettingsShellState, route: PendingSettingsRoute) {
+  if (state.activeTab === 'data-governance') state.requestDataGovernanceTab(route.dataGovernanceTab);
+  if (state.activeTab === 'mcp') state.requestSettingsSection(route.section);
 }
 
 export const useSettingsShellStore = create<SettingsShellState>()((set, get) => ({
@@ -141,25 +151,35 @@ export const useSettingsShellStore = create<SettingsShellState>()((set, get) => 
   statsRange: '30',
   statsTrendRange: '30',
   pendingTabChange: null,
+  pendingRoute: null,
+  beforeStandaloneExit: null,
+  dataGovernanceRequestId: 0,
   dataGovernanceTabTarget: null,
   pendingSectionTarget: null,
-  setActiveTab: (tab) => set({ activeTab: tab, pendingTabChange: null }),
-  requestTabChange: (tab) => {
-    if (tab === get().activeTab) return true;
-    if (hasDirtySettings()) {
-      set({ pendingTabChange: tab });
+  setActiveTab: (tab) => set((state) => ({
+    activeTab: tab,
+    pendingTabChange: null,
+    pendingRoute: null,
+    // 不让前一次深链在离开后再次覆盖用户从目录打开的默认页。
+    dataGovernanceTabTarget: tab === 'data-governance' ? state.dataGovernanceTabTarget : null,
+    pendingSectionTarget: tab === 'mcp' ? state.pendingSectionTarget : null,
+  })),
+  requestTabChange: (tab, route) => {
+    if (tab !== get().activeTab && hasDirtySettings()) {
+      set({ pendingTabChange: tab, pendingRoute: route ?? null });
       return false;
     }
-    set({ activeTab: tab, pendingTabChange: null });
+    get().setActiveTab(tab);
     return true;
   },
   confirmPendingTabChange: () => {
-    const target = get().pendingTabChange;
+    const { pendingTabChange: target, pendingRoute } = get();
     if (!target) return null;
-    set({ activeTab: target, pendingTabChange: null });
+    get().setActiveTab(target);
+    if (pendingRoute) applyNestedRoute(get(), pendingRoute);
     return target;
   },
-  cancelPendingTabChange: () => set({ pendingTabChange: null }),
+  cancelPendingTabChange: () => set({ pendingTabChange: null, pendingRoute: null }),
   registerDirtyChecker: registerSettingsDirtyChecker,
   hasDirtySettings,
   requestDataGovernanceTab: (tab) => {
@@ -167,9 +187,10 @@ export const useSettingsShellStore = create<SettingsShellState>()((set, get) => 
     if (!normalized) return;
 
     set((state) => ({
+      dataGovernanceRequestId: state.dataGovernanceRequestId + 1,
       dataGovernanceTabTarget: {
         tab: normalized,
-        requestId: (state.dataGovernanceTabTarget?.requestId ?? 0) + 1,
+        requestId: state.dataGovernanceRequestId + 1,
       },
     }));
   },
@@ -193,14 +214,9 @@ export const useSettingsShellStore = create<SettingsShellState>()((set, get) => 
     });
   },
   applySettingsRoute: (route) => {
+    if (typeof route?.tab !== 'string') return;
     const mappedTab = normalizeSettingsTab(route.tab);
-    set({ activeTab: mappedTab });
-
-    if (mappedTab === 'data-governance') {
-      get().requestDataGovernanceTab(route.dataGovernanceTab);
-    }
-    if (mappedTab === 'mcp' && route.section === 'tool-permissions') {
-      get().requestSettingsSection(route.section);
-    }
+    if (!mappedTab || !get().requestTabChange(mappedTab, route)) return;
+    applyNestedRoute(get(), route);
   },
 }));

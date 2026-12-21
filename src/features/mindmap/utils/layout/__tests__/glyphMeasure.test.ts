@@ -162,6 +162,21 @@ describe('glyphMeasure engine', () => {
     expect(formulaWrap.lines).toBe(1);
   });
 
+  it('measures an uncached long paragraph once and reuses its repeated CJK glyphs when wrapping', () => {
+    const measureText = vi.fn((text: string) => ({ width: text.length * 10 }));
+    vi.stubGlobal('OffscreenCanvas', class {
+      getContext() {
+        return { font: '', measureText };
+      }
+    });
+
+    // 超过整段缓存上限，避免重复测量被标题缓存掩盖。
+    const text = '研读'.repeat(300);
+    expect(measureMindMapWrappedLines(text, 100, 15)).toEqual({ lines: 60, maxLineWidth: 100 });
+    expect(measureText.mock.calls.map(([value]) => value)).toEqual(['M', text, '研', '读']);
+    expect(measureMindMapWrappedLines('研读\n研读', 10, 15).lines).toBe(4);
+  });
+
   it('completes 5,000 warm-cache node width queries well under budget with zero DOM reflow', () => {
     const labels: string[] = [];
     for (let i = 0; i < 2500; i++) {

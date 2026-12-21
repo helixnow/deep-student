@@ -21,6 +21,8 @@ import { fetchContextImages, fetchImageAnswerContents, guessImageMime } from './
 import { buildPrompts, parseVerdictAndScore } from './grading-prompts.ts';
 import { GradingStreamState, type GradingStreamConfig } from './grading-stream.ts';
 import { parseImageAnswerEnvelope } from './image-answer.ts';
+import { practiceSource } from './question-source.ts';
+import { questionTypeFrom } from './question-enums.ts';
 import { runSingleShotGrading } from './llm-completion.ts';
 import type { ReviewPlanPort } from './practice-grading-queue.ts';
 import type { QbankLogger } from './ports.ts';
@@ -338,6 +340,19 @@ async function loadGradingInputs(host: GradingHost, request: QbankGradingRequest
   const context = GradingContext.fromQuestion(question);
   context.materials = question.materials ?? [];
   context.applySnapshots(questionSnapshot, materialSnapshot);
+  if (currentSubmission !== null) {
+    // Both grade and analyze can use a submission snapshot and write feedback
+    // to the live question. Standalone analysis has no submission to check.
+    const structured = ['matching', 'ordering', 'numeric', 'fill_blank', 'true_false'].includes(question.question_type);
+    const original: Question = {
+      ...question, content: context.content, question_type: questionTypeFrom(context.question_type),
+      answer: context.answer, options: context.options, images: context.question_images, materials: context.materials,
+      structured_data: structured ? context.structured_data as Question['structured_data'] : question.structured_data,
+    };
+    if (!practiceSource(question, original)) {
+      throw new AppErrorThrow(AppError.validation('原题已更改，无法继续批改或分析这次作答。请刷新后重新作答。'));
+    }
+  }
   if (imageAnswer || context.question_images.length || context.materials.some(material => material.images.length)) {
     const ready = host.images.attachments.readyForRead?.();
     if (ready) await ready;
@@ -461,10 +476,25 @@ export async function runQbankGrading(
   const fillEmptyExplanation = loaded.currentSubmission === null;
   let persisted: { outcome: VerdictOutcome | null; explanationWritten: boolean };
   try {
-    persisted = host.db.transaction(tx => persistGradingResult(
-      tx, host, loaded.question, loaded.mode,
-      loaded.currentSubmission?.id ?? null, accumulated, parsed.verdict, parsed.score,
-      fillEmptyExplanation));
+    persisted = host.db.transaction(tx => {
+      // A stream may outlive the question or a manual correction. Check inside
+      // the write transaction, before publishing either feedback or a verdict.
+      const live = host.questions.getQuestion(tx, loaded.question.id);
+      if (!live) throw new AppErrorThrow(AppError.not_found(`题目不存在或已删除: ${loaded.question.id}`));
+      if (!practiceSource(live, loaded.question)) {
+        throw new AppErrorThrow(AppError.validation('原题已更改，未写入旧题的批改结果。请刷新后重试。'));
+      }
+      const original = loaded.currentSubmission;
+      if (original) {
+        const current = host.questions.getSubmissionById(tx, original.id);
+        if (!current || current.is_correct !== original.is_correct || current.grading_method !== original.grading_method ||
+            live.last_attempt_at !== loaded.question.last_attempt_at) {
+          throw new AppErrorThrow(AppError.validation('作答或判定已更改，未覆盖最新结果。请刷新后重试。'));
+        }
+      }
+      return persistGradingResult(tx, host, loaded.question, loaded.mode,
+        original?.id ?? null, accumulated, parsed.verdict, parsed.score, fillEmptyExplanation);
+    });
   } catch (error) {
     const appError = asAppError(error);
     throw new AppErrorThrow(reportFailedGrading(host, emitter, request, loaded.question,

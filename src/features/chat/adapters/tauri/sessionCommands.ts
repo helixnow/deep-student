@@ -26,6 +26,9 @@ export async function saveSession(host: TauriAdapterHost): Promise<void> {
   try {
     // 从 store 构建 session_state（使用 getCurrentState 获取最新状态）
     const state = host.getCurrentState();
+    // Cleanup and autosave can both run while the initial read is pending or
+    // after it failed. The empty store must never replace the persisted draft.
+    if (!state.isDataLoaded) return;
     
     // 🔧 笔记引用持久化
     const modeStateWithCanvas = state.modeState;

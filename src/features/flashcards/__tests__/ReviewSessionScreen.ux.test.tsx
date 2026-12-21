@@ -316,6 +316,43 @@ describe('ReviewSessionScreen TTS, audio replay, rescue flows, and mobile editin
     }
   });
 
+  it('keeps the previous card draft separate if a peer rates it while editing', async () => {
+    seedSession([
+      { id: 'missed', ankiCardId: 'anki-missed', front: '难卡正面', back: '难卡背面' },
+      { id: 'next', ankiCardId: 'anki-next', front: '下一张', back: '下一张背面' },
+    ], { sessionMode: 'batch', flipped: true });
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'fsrs_rate' ? {
+      logId: 'again', dueMs: Date.now() + 60_000, scheduledDays: 0,
+      cardState: { id: 'missed', state: 1, lastReviewMs: Date.now() },
+    } : null);
+    render(<ReviewSessionScreen />);
+    fireEvent.click(screen.getByRole('button', { name: '重来' }));
+    fireEvent.click(await screen.findByTestId('fc-nudge-edit-card'));
+    fireEvent.change(screen.getByLabelText('正面'), { target: { value: '难卡草稿' } });
+
+    act(() => useFsrsReviewStore.getState().reconcileExternalRate(['missed'], { logIds: ['peer'] }));
+    expect(screen.getByLabelText('正面')).toHaveValue('难卡草稿');
+    const save = screen.getByRole('button', { name: '保存' });
+    await act(async () => { fireEvent.click(save); });
+    expect(invokeMock).not.toHaveBeenCalledWith('update_anki_card', expect.anything());
+    expect(save).toBeDisabled();
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    expect(useFsrsReviewStore.getState().queue[0].front).toBe('下一张');
+  });
+
+  it('keeps a draft available to copy when the last question leaves the queue', () => {
+    seedSession([{ id: 'last', ankiCardId: 'anki-last', front: '最后一张', back: '答案' }]);
+    render(<ReviewSessionScreen />);
+    fireEvent.keyDown(window, { key: 'e' });
+    fireEvent.change(screen.getByLabelText('正面'), { target: { value: '未保存的内容' } });
+    act(() => useFsrsReviewStore.getState().reconcileExternalRate(['last'], { logIds: ['peer'] }));
+    expect(screen.getByLabelText('正面')).toHaveValue('未保存的内容');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.keyDown(screen.getByLabelText('正面'), { key: 'Escape' });
+    expect(screen.getByText('session.emptyQueue')).toBeVisible();
+  });
+
   it('exposes Ask AI and Edit shortcuts in the leech auto-suspend banner', () => {
     seedSession(
       [

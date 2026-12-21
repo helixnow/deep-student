@@ -159,3 +159,27 @@ describe('SettingsCategoryHeader', () => {
     expect(document.activeElement).toBe(originalFocus);
   });
 });
+
+it('reveals the selected tab again after its pane narrows without focusing or activating another tab', () => {
+  let triggerResize = () => {};
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { triggerResize = callback; }
+    observe() {}
+    disconnect() {}
+  });
+  const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
+  try {
+    const onTabChange = vi.fn();
+    render(<Harness initialTab="params" onTabChange={onTabChange} />);
+    const active = screen.getByRole('tab', { selected: true });
+    const originalFocus = document.activeElement;
+    scroll.mockClear();
+    triggerResize();
+    expect(scroll.mock.instances).toContain(active);
+    expect(document.activeElement).toBe(originalFocus);
+    expect(onTabChange).not.toHaveBeenCalled();
+  } finally {
+    scroll.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});

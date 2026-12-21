@@ -10,6 +10,10 @@ import type { LaneLogger } from '../src/logger.ts';
 import { vfsTableOwners } from './owners.ts';
 
 const MAX_FTS_SCAN = 1000;
+// A content update can precede Unit sync. markIndexing temporarily clears
+// index_hash, so a known vector projection is also withheld in that window.
+const CURRENT_TEXT_INDEX_SQL = `COALESCE(r.index_state, 'pending') NOT IN ('indexing', 'disabled')
+  AND (r.index_hash IS NULL OR r.index_hash = r.hash)`;
 const NOTE_NOT_SOFT_DELETED_SQL = `NOT EXISTS (SELECT 1 FROM notes n WHERE (n.id = r.source_id OR n.resource_id = r.id) AND n.deleted_at IS NOT NULL)`;
 
 export type SqlValue = string | number | bigint | null | Uint8Array;
@@ -172,49 +176,70 @@ export function pageTextForUnit(
   }
 }
 
-/**
- * `active_segment_row_ids`: validate Lance candidates against the committed
- * SQLite ledger in bounded batches (400 ids leaves room under SQLite's limit).
- */
-export function activeSegmentRowIds(
+export interface ActiveSegmentBinding {
+  readonly resourceId: string;
+  readonly unitId: string;
+  readonly generation: string;
+  readonly chunkIndex: number;
+  readonly unitIndex: number;
+  readonly contentText: string;
+  readonly metadataJson: string | null;
+  readonly imageBlobHash: string | null;
+}
+
+/** A Lance id is a pointer, not proof of the row's payload or ownership.
+ * Read the complete SQLite binding in bounded requests. CAST keeps i64 precise
+ * on JS drivers that use number by default. Ambiguous ids fail closed. */
+export function activeSegmentBindings(
   db: SqlExecutor,
   embeddingIds: readonly string[],
   profileId: string,
   dimension: number,
-): Set<string> {
+): Map<string, ActiveSegmentBinding | null> {
   const unique = [...new Set(embeddingIds)];
-  const active = new Set<string>();
+  const active = new Map<string, ActiveSegmentBinding | null>();
   for (let offset = 0; offset < unique.length; offset += 400) {
     const chunk = unique.slice(offset, offset + 400);
     const placeholders = chunk.map((_, index) => `?${index + 1}`).join(',');
-    const sql = `SELECT s.lance_row_id
+    const sql = `SELECT s.lance_row_id, s.unit_id, u.resource_id, u.unit_index,
+               CASE WHEN s.modality = 'text' THEN s.segment_index ELSE u.unit_index END AS chunk_index,
+               CAST(s.generation AS TEXT) AS generation, s.content_text, s.metadata_json, u.image_blob_hash
        FROM vfs_index_segments s
        JOIN vfs_index_units u ON u.id = s.unit_id
        JOIN vfs_index_profiles p ON p.id = s.index_profile_id
-       LEFT JOIN resources r ON r.id = u.resource_id
+       JOIN resources r ON r.id = u.resource_id
        WHERE s.lance_row_id IN (${placeholders})
          AND s.index_profile_id = ?${chunk.length + 1}
          AND s.embedding_dim = ?${chunk.length + 2}
          AND p.state IN ('active', 'building', 'queryable')
+         AND r.deleted_at IS NULL AND ${NOTE_NOT_SOFT_DELETED_SQL}
          AND (
               (s.modality = 'text'
                AND u.text_profile_id = s.index_profile_id
                AND u.text_generation = s.generation
-               AND COALESCE(u.text_state, 'pending') <> 'disabled'
-               AND (r.id IS NULL OR (r.deleted_at IS NULL
-                    AND COALESCE(r.index_state, 'pending') <> 'disabled'
-                    AND ${NOTE_NOT_SOFT_DELETED_SQL})))
+               AND u.text_state = 'indexed'
+               AND ${CURRENT_TEXT_INDEX_SQL})
               OR
               (s.modality IN ('image', 'multimodal')
                AND u.mm_profile_id = s.index_profile_id
                AND u.mm_generation = s.generation
-               AND COALESCE(u.mm_state, 'pending') <> 'disabled'
-               AND (r.id IS NULL OR (r.deleted_at IS NULL
-                    AND COALESCE(r.mm_index_state, 'pending') <> 'disabled'
-                    AND ${NOTE_NOT_SOFT_DELETED_SQL})))
+               AND u.mm_state = 'indexed'
+               AND COALESCE(r.mm_index_state, 'pending') <> 'disabled')
          )`;
     const values: SqlValue[] = [...chunk, profileId, dimension];
-    for (const row of db.all<Row>(sql, values)) active.add(text(row['lance_row_id']));
+    for (const row of db.all<Row>(sql, values)) {
+      const id = text(row['lance_row_id']);
+      active.set(id, active.has(id) ? null : {
+        resourceId: text(row['resource_id']),
+        unitId: text(row['unit_id']),
+        generation: text(row['generation']),
+        chunkIndex: integer(row['chunk_index']),
+        unitIndex: integer(row['unit_index']),
+        contentText: text(row['content_text']),
+        metadataJson: nullableText(row['metadata_json']),
+        imageBlobHash: nullableText(row['image_blob_hash']),
+      });
+    }
   }
   return active;
 }
@@ -505,12 +530,15 @@ export function lexicalCandidateRows(
                      AND (${segmentMatchAny})
                      AND r.deleted_at IS NULL
                      AND COALESCE(r.index_state, 'pending') <> 'disabled'
+                     AND (r.index_hash IS NULL OR r.index_hash NOT GLOB 'mem_handler_*')
+                     AND (u.text_profile_id IS NULL OR (${CURRENT_TEXT_INDEX_SQL}))
                      AND COALESCE(u.text_state, 'pending') <> 'disabled'
                      AND ${NOTE_NOT_SOFT_DELETED_SQL}
                      ${scopeSql}
                      AND (
                           s.index_profile_id IS NULL OR (
-                              u.text_profile_id = s.index_profile_id
+                              u.text_state = 'indexed'
+                              AND u.text_profile_id = s.index_profile_id
                               AND u.text_generation = s.generation
                               AND EXISTS (
                                   SELECT 1 FROM vfs_index_profiles p
@@ -532,6 +560,8 @@ export function lexicalCandidateRows(
                    WHERE (${unitMatchAny})
                      AND r.deleted_at IS NULL
                      AND COALESCE(r.index_state, 'pending') <> 'disabled'
+                     AND (r.index_hash IS NULL OR r.index_hash NOT GLOB 'mem_handler_*')
+                     AND (u.text_profile_id IS NULL OR (${CURRENT_TEXT_INDEX_SQL}))
                      AND COALESCE(u.text_state, 'pending') <> 'disabled'
                      AND ${NOTE_NOT_SOFT_DELETED_SQL}
                      ${scopeSql}

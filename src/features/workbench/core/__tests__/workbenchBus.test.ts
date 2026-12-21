@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { appRegistry } from '../appRegistry';
 import {
+  clearWindowActivation,
   markWindowActivationPending,
   markWindowActivationReady,
   workbenchBus,
@@ -154,6 +155,66 @@ describe('workbenchBus async activation', () => {
     markWindowActivationReady(id);
     await expect(pending).resolves.toMatchObject({ delivered: true, result: { handled: true } });
     expect(onActivation).toHaveBeenCalledTimes(1);
+  });
+
+  it('多实例不指定 key 时，指令携带实际选中的实例，不能向处理器发送空 key', async () => {
+    openTarget();
+    const id = useWindowStore.getState().openWindow({ typeId: TYPE_ID, instanceKey: 'active' });
+    const receive = vi.fn();
+    handler = receive;
+    await workbenchBus.activateDetailed({ typeId: TYPE_ID, instanceKey: '', action: 'focus-item' });
+    expect(receive).toHaveBeenCalledWith(expect.objectContaining({ windowId: id, instanceKey: 'active' }));
+  });
+
+  it('冷启动的兜底 launch 继承多实例目标，重复激活只打开一次', async () => {
+    const req = {
+      typeId: TYPE_ID, instanceKey: 'target', action: 'focus-item',
+      fallbackLaunch: { typeId: TYPE_ID, reason: 'api' as const },
+    };
+    await workbenchBus.activateDetailed(req);
+    await workbenchBus.activateDetailed(req);
+    const windows = Object.values(useWindowStore.getState().windows);
+    expect(windows.map((win) => win.instanceKey)).toEqual(['target']);
+  });
+
+  it('显式指定的兜底实例与激活目标冲突时不打开、不投递', async () => {
+    const receive = vi.fn();
+    handler = receive;
+    const result = await workbenchBus.activateDetailed({
+      typeId: TYPE_ID, instanceKey: 'target', action: 'write',
+      fallbackLaunch: { typeId: TYPE_ID, instanceKey: 'other', reason: 'api' },
+    });
+    expect(result).toMatchObject({ delivered: false, result: { handled: false, code: 'INVALID_ARGS' } });
+    expect(useWindowStore.getState().windows).toEqual({});
+    expect(receive).not.toHaveBeenCalled();
+  });
+
+  it('窗口仍在但宿主无法挂载时，区分未就绪和已关窗', async () => {
+    const id = openTarget();
+    markWindowActivationPending(id);
+    const pending = workbenchBus.activateDetailed({ typeId: TYPE_ID, instanceKey: 'target', action: 'resume' });
+    clearWindowActivation(id);
+    await expect(pending).resolves.toMatchObject({
+      delivered: false, result: { handled: false, code: 'ACTIVATION_NOT_READY' },
+    });
+  });
+
+  it('等待挂载后同轮关闭再打开，不向旧处理器投递，重试能送达新实例', async () => {
+    const id = openTarget();
+    const receive = vi.fn();
+    handler = receive;
+    const req = { typeId: TYPE_ID, instanceKey: 'target', action: 'focus-item' };
+    markWindowActivationPending(id);
+    const pending = workbenchBus.activateDetailed(req);
+    markWindowActivationReady(id);
+    useWindowStore.getState().closeWindow(id);
+    const replacement = openTarget();
+    await expect(pending).resolves.toMatchObject({
+      delivered: false, result: { handled: false, code: 'WINDOW_NOT_FOUND' },
+    });
+    expect(receive).not.toHaveBeenCalled();
+    await workbenchBus.activateDetailed(req);
+    expect(receive).toHaveBeenCalledWith(expect.objectContaining({ windowId: replacement }));
   });
 
   it('fire-and-forget activate 捕获 handler rejection，避免 unhandled rejection', async () => {

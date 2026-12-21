@@ -122,6 +122,71 @@ const preview = JSON.stringify({
 });
 
 describe('Rust indexing.rs try_auto_ocr recovery', () => {
+  it.each([
+    { coveredPages: 2, totalPages: 2, pages: [{ pageIndex: 0, text: '已有第一页' }] },
+    { covered_pages: 2, total_pages: 2, pages: [{ page_index: 0, text: '已有第一页' }] },
+    { total_pages: 2, pages: [{ page_index: 0, text: '已有第一页' }, { page_index: 1, text: '__OCR_FAILED__' }] },
+  ])('retries a missing or explicitly failed page behind older coverage metadata (%#)', async cache => {
+    const { db } = freshDb();
+    insertFile(db, preview, JSON.stringify(cache));
+    blob('page_2', 'second page');
+    const recognize = vi.fn(async () => '第二页');
+    const recovery = new VfsOcrRecovery({
+      readBytes, db, blobsDir: '/unused', repositories: () => repositories(db),
+      provider: { available: async () => true, recognize },
+    });
+    const text = await recovery.recover(resource(), () => undefined);
+    expect(recognize).toHaveBeenCalledOnce();
+    expect(text).toBe('已有第一页\n\n第二页');
+    await recovery.recover(resource(), () => undefined);
+    expect(recognize).toHaveBeenCalledOnce();
+  });
+
+  it('retries only failed pages after recovery, even when another page succeeded', async () => {
+    const { db } = freshDb();
+    insertFile(db, preview);
+    blob('page_1', 'A');
+    blob('page_2', 'B');
+    const calls: string[] = [];
+    const events: Array<Record<string, unknown>> = [];
+    const recovery = new VfsOcrRecovery({
+      readBytes, db, blobsDir: '/unused', repositories: () => repositories(db),
+      provider: { available: async () => true, recognize: async (_url, bytes) => {
+        const label = Buffer.from(bytes).toString();
+        calls.push(label);
+        if (label === 'A' && calls.filter(item => item === 'A').length === 1) throw new Error('offline');
+        return label;
+      } },
+    });
+    const run = () => recovery.recover(resource(), event => events.push(event));
+    expect(await run()).toBe('B');
+    expect(events.at(-1)).toMatchObject({ successCount: 1, failCount: 1 });
+    expect(await run()).toBe('A\n\nB');
+    expect(events.at(-1)).toMatchObject({ successCount: 1, failCount: 0, totalPages: 1 });
+    await run();
+    expect(calls.sort()).toEqual(['A', 'A', 'B']);
+  });
+
+  it('caches successful blank pages without reporting OCR text ready or probing the engine again', async () => {
+    const { db } = freshDb();
+    insertFile(db, preview);
+    blob('page_1', 'A');
+    blob('page_2', 'B');
+    const available = vi.fn(async () => true);
+    const recognize = vi.fn(async () => ' \n');
+    const events: Array<Record<string, unknown>> = [];
+    const recovery = new VfsOcrRecovery({
+      readBytes, db, blobsDir: '/unused', repositories: () => repositories(db), provider: { available, recognize },
+    });
+    expect(await recovery.recover(resource(), event => events.push(event))).toBeNull();
+    expect(JSON.parse(String(db.pluck("SELECT processing_progress FROM files WHERE id = 'file_ocr'"))).readyModes)
+      .toEqual(['text']);
+    expect(events.at(-1)).toMatchObject({ type: 'auto_ocr_completed', success: false, textLength: 0 });
+    expect(await recovery.recover(resource(), () => undefined)).toBeNull();
+    expect(available).toHaveBeenCalledOnce();
+    expect(recognize).toHaveBeenCalledTimes(2);
+  });
+
   it('R12-08 try_auto_ocr_pdf_pages preserves and orders exact preview indices in persisted OCR', async () => {
     const { db } = freshDb();
     blob('page_1', 'first page');

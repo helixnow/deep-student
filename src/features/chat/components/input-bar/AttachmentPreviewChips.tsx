@@ -1,4 +1,5 @@
 import { ComposerResourceName } from './ComposerResourceName';
+import { getAttachmentDisplayNames, getAttachmentProgress, getDirectoryStage } from './attachmentModeHelpers';
 import React, { memo, useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -7,6 +8,7 @@ import {
   File,
   FileCode,
   FileText,
+  Folder,
   Image as ImageIcon,
   X,
 } from '@phosphor-icons/react';
@@ -18,6 +20,7 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { InlineImageViewer } from '../InlineImageViewer';
 import { AttachmentInjectModeSelector } from './AttachmentInjectModeSelector';
 import { usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
+import { pdfProcessingIssueHint } from '@/utils/pdfProcessingIssue';
 import type { AttachmentInjectModes, AttachmentMeta, PdfProcessingStatus } from '../../core/types/common';
 import {
   TEXT_FILE_MAX_LENGTH,
@@ -53,35 +56,13 @@ interface ChipStatusInfo {
   totalPages?: number;
 }
 
-const INTERNAL_ATTACHMENT_ID_RE =
-  /^(?:note|file|tb|textbook|exam|essay|trans|translation|mm|mindmap|att|res|doc|folder|card|vfs)[_-][a-zA-Z0-9_-]{4,}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function getReadableAttachmentName(
-  attachment: AttachmentMeta,
-  t: (key: string, options?: Record<string, unknown>) => string,
-): string {
-  const rawName = (attachment.name || '').trim();
-  if (rawName && !INTERNAL_ATTACHMENT_ID_RE.test(rawName)) {
-    return rawName;
-  }
-  if (isImageAttachment(attachment)) {
-    return t('chatV2:contextRef.type.image', { defaultValue: '图片' });
-  }
-  if (rawName.startsWith('note_')) {
-    return t('chatV2:contextRef.type.note', { defaultValue: '笔记' });
-  }
-  if (attachment.mimeType === 'application/pdf') {
-    return t('chatV2:contextRef.type.textbook', { defaultValue: 'PDF' });
-  }
-  return t('chatV2:contextRef.type.file', { defaultValue: '文件' });
-}
-
 function getFileExtension(fileName: string): string {
   const extension = fileName.split('.').pop()?.trim().toLowerCase();
   return extension && extension !== fileName.toLowerCase() ? extension : '';
 }
 
 function getAttachmentIcon(attachment: AttachmentMeta): React.ElementType {
+  if (attachment.mimeType === 'inode/directory') return Folder;
   const extension = getFileExtension(attachment.name);
   if (isImageAttachment(attachment)) {
     return ImageIcon;
@@ -126,21 +107,10 @@ function computeChipStatus(
     return { lifecycle: 'error', unifiedPercent: null, mediaType, selectedModes, readyModes: readyList, missingModes, totalPages };
   }
 
-  if (attachment.status === 'uploading' || attachment.status === 'pending') {
-    const percent = attachment.uploadProgress != null
-      ? Math.min(50, Math.max(0, Math.round(attachment.uploadProgress)))
-      : null;
-    return { lifecycle: 'uploading', unifiedPercent: percent, mediaType, selectedModes, readyModes: readyList, missingModes, totalPages };
-  }
-
-  if (attachment.status === 'processing') {
-    const rawPercent = status?.percent ?? 0;
-    // References in the library have no local upload phase.
-    const bounded = Math.min(100, Math.max(0, rawPercent));
-    const percent = attachment.id.startsWith('vfs-')
-      ? (bounded > 0 ? Math.round(bounded) : null)
-      : 50 + Math.round(bounded * 0.5);
-    return { lifecycle: 'processing', unifiedPercent: percent, mediaType, selectedModes, readyModes: readyList, missingModes, totalPages };
+  if (attachment.status === 'uploading' || attachment.status === 'pending' || attachment.status === 'processing') {
+    const lifecycle = attachment.status === 'processing' ? 'processing' : 'uploading';
+    const unifiedPercent = getAttachmentProgress(attachment, status, mediaType === 'pdf');
+    return { lifecycle, unifiedPercent, mediaType, selectedModes, readyModes: readyList, missingModes, totalPages };
   }
 
   if (!mediaType) {
@@ -148,7 +118,8 @@ function computeChipStatus(
   }
 
   return {
-    lifecycle: missingModes.length > 0 ? 'partial' : 'ready',
+    lifecycle: missingModes.length > 0 || (mediaType === 'pdf'
+      && (status?.stage === 'completed_with_issues' || status?.stage === 'error' || status?.stage === 'cancelled')) ? 'partial' : 'ready',
     unifiedPercent: null,
     mediaType,
     selectedModes,
@@ -200,7 +171,9 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
   disabled = false,
   className,
 }) => {
-  const { t } = useTranslation(['analysis', 'chatV2', 'common']);
+  const { t } = useTranslation(['analysis', 'chatV2', 'common', 'pdf', 'drag_drop']);
+  const statusPrefix = React.useId();
+  const displayNames = useMemo(() => getAttachmentDisplayNames(attachments, t), [attachments, t]);
   const [imageViewerOpen, setImageViewerOpen] = useState(false);
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
 
@@ -284,7 +257,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
           'flex max-h-[72px] max-sm:max-h-[52px] flex-nowrap items-center gap-1.5 pr-1 md:flex-wrap md:content-start'
         )}
       >
-        {attachments.map((attachment) => {
+        {attachments.map((attachment, index) => {
           const Icon = getAttachmentIcon(attachment);
           const showImagePreview = Boolean(
             attachment.previewUrl
@@ -307,25 +280,34 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
             ? formatModeSummary(chipStatus.selectedModes)
             : '';
 
-          const filename = getReadableAttachmentName(attachment, t);
-          const displayName = attachment.fileCue ? `${attachment.fileCue} · ${filename}` : filename;
-          const statusTitle = isError
+          const displayName = displayNames[index];
+          const progressStatus = normalizedStoreStatus ?? attachment.processingStatus;
+          const cancelled = chipStatus.mediaType === 'pdf' && progressStatus?.stage === 'cancelled';
+          const issue = chipStatus.mediaType === 'pdf' && !isBusy
+            ? pdfProcessingIssueHint(t, progressStatus)
+            : undefined;
+          const isDirectory = attachment.mimeType === 'inode/directory';
+          const statusId = isDirectory ? `${statusPrefix}-folder-${index}` : undefined;
+          const directoryStage = isBusy ? getDirectoryStage(t, attachment) : '';
+          const progress = chipStatus.unifiedPercent == null ? '' : ` ${chipStatus.unifiedPercent}%`;
+          const statusTitle = issue ?? (isError
             ? (attachment.error || t('chatV2:inputBar.chip.error'))
             : chipStatus.lifecycle === 'uploading'
-              ? t('chatV2:inputBar.attachmentsUploading')
+              ? directoryStage ? directoryStage + progress : t('chatV2:inputBar.attachmentsUploading')
               : chipStatus.lifecycle === 'processing'
                 ? t('chatV2:inputBar.processingIndicator')
                 : chipStatus.lifecycle === 'partial'
                   ? t('chatV2:inputBar.modesNotReady', { modes: formatModeSummary(chipStatus.missingModes) })
                   : chipStatus.lifecycle === 'ready'
                     ? t('chatV2:inputBar.chip.ready')
-                    : displayName;
+                    : displayName);
 
           return (
             <div
               key={attachment.id}
               role="listitem"
               aria-label={displayName}
+              aria-describedby={statusId}
               className="group/attachment-chip ui-rise-in relative inline-flex min-w-0 shrink-0 items-center"
             >
               <div
@@ -401,6 +383,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                 <button
                   type="button"
                   disabled={disabled}
+                  aria-describedby={statusId}
                   onClick={(event) => {
                     event.stopPropagation();
                     handleChipClick(attachment);
@@ -408,6 +391,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                   className="inline-flex h-full min-w-0 items-center gap-1.5 rounded-lg bg-transparent p-0 text-left text-inherit outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer disabled:cursor-default"
                 >
                   <ComposerResourceName name={displayName} className="min-w-0 max-w-[10rem] [@container_(max-width:380px)]:max-w-[6.5rem]" />
+                  {issue && <span className="sr-only">{issue}</span>}
                   {typeof chipStatus.totalPages === 'number' && chipStatus.totalPages > 0 && (
                     <span className="rounded border border-[color:var(--input-shell-border)] bg-[color:var(--surface-panel-muted)] px-1.5 py-px text-2xs font-medium leading-none tabular-nums text-muted-foreground">
                       {t('chatV2:inputBar.chip.pages', { count: chipStatus.totalPages })}
@@ -434,7 +418,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                   )}
                   {isError && (
                     <span className="whitespace-nowrap text-2xs font-medium leading-none text-destructive">
-                      {t('chatV2:inputBar.chip.error')}
+                      {cancelled ? t('common:cancelled') : t('chatV2:inputBar.chip.error')}
                     </span>
                   )}
                   {!isError && chipStatus.selectedModes.length > 0 && (
@@ -449,6 +433,15 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                     />
                   )}
                 </button>
+                {isDirectory && (
+                  <span
+                    id={statusId}
+                    role="status"
+                    className={isError ? 'sr-only' : 'shrink-0 whitespace-nowrap text-2xs tabular-nums text-muted-foreground'}
+                  >
+                    {statusTitle}
+                  </span>
+                )}
               </div>
               {modeSummary && !isError && onInjectModesChange && !disabled && (
                 <Popover>
@@ -498,7 +491,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                           >
                             {statusTitle}
                           </p>
-                          {isPartial && chipStatus.mediaType && chipStatus.readyModes.length > 0 && (
+                          {isPartial && chipStatus.missingModes.length > 0 && chipStatus.mediaType && chipStatus.readyModes.length > 0 && (
                             <DsButton
                               type="button"
                               variant="ghost"
@@ -525,7 +518,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                   </PopoverContent>
                 </Popover>
               )}
-              {(isError || isPartial) && onRetry && attachment.sourceId && !disabled && (
+              {(isError || (isPartial && (chipStatus.mediaType !== 'pdf' || issue))) && onRetry && attachment.sourceId && !disabled && (
                 <DsButton
                   variant="ghost"
                   size="icon"
@@ -535,8 +528,10 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                     event.stopPropagation();
                     onRetry(attachment);
                   }}
-                  aria-label={t('chatV2:common.retryNamed', { name: displayName })}
-                  title={t('common:retry')}
+                  aria-label={cancelled
+                    ? `${t('pdf:toolbar.resume_processing')} · ${displayName}`
+                    : t('chatV2:common.retryNamed', { name: displayName })}
+                  title={cancelled ? t('pdf:toolbar.resume_processing') : t('common:retry')}
                   className={cn(
                     'ml-1 h-6 w-6 shrink-0 rounded-lg border p-0 motion-reduce:transition-none',
                     coarseHitClassFor24,

@@ -8,7 +8,7 @@ import { folderApi } from '@/dstu';
 import type { FolderTreeNode } from '@/dstu/types/folder';
 import { isErr } from '@/shared/result';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { BACK_PRIORITY, hasOpenRadixOverlayBesides, registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
 import { useMobileSubviewChrome } from '@/components/layout';
 import { TouchTarget } from '@/components/ui/TouchTarget';
@@ -27,6 +27,8 @@ interface FolderPickerDialogProps {
    * （absolute inset-0 + 顶栏返回 + 底部确认条），需挂在 relative 容器内。
    */
   inline?: boolean;
+  /** 标题和目录树之间的可选内容，切换目录时保持挂载。 */
+  beforeTree?: React.ReactNode;
   /**
    * 底部操作条左侧的附加入口（可选）。例如「保存为笔记」流程在这里放
    * 「追加到已有笔记」切换入口；缺省时底部条布局与改造前一致。
@@ -187,6 +189,7 @@ export function FolderPickerDialog({
   onConfirm,
   title,
   inline = false,
+  beforeTree,
   footerStart,
   confirmLabel,
 }: FolderPickerDialogProps) {
@@ -226,14 +229,19 @@ export function FolderPickerDialog({
     }
   }, [open, loadFolderTree]);
 
-  // 📱 内联子屏形态：Android 返回键 = 关闭子屏（契约第 4 条）
+  // 回调随宿主重渲染而变时保留原来的栈位置，避免越过后来打开的菜单。
+  const inlineRoot = useRef<HTMLDivElement>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  React.useLayoutEffect(() => { onOpenChangeRef.current = onOpenChange; }, [onOpenChange]);
   useEffect(() => {
     if (!open || !inline) return;
-    return registerBackHandler(() => {
-      onOpenChange(false);
+    return registerVisibilityGuardedBackHandler(inlineRoot, () => {
+      if (inlineRoot.current?.closest('[inert], [aria-hidden="true"]')) return false;
+      if (hasOpenRadixOverlayBesides(inlineRoot.current)) return false;
+      onOpenChangeRef.current(false);
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [open, inline, onOpenChange]);
+  }, [open, inline]);
 
   const handleToggleExpand = useCallback((id: string) => {
     setExpandedIds((prev) => {
@@ -258,7 +266,7 @@ export function FolderPickerDialog({
   // 📱 小屏 learning-hub 承载（中屏子屏）：标题/返回上移 App 级统一顶栏，
   // 页内不再自绘返回行；返回箭头与上方系统返回键同语义（关闭子屏）。
   // 无宿主（桌面分栏 / 「保存为笔记」的独立 fixed 承载等）返回 false，保持自绘返回行。
-  // 注意：通道只接管顶栏，不注册返回键——上面的 registerBackHandler 必须保留。
+  // 通道只接管顶栏，系统返回由上面的独立处理器负责。
   const subviewChromeHosted = useMobileSubviewChrome(
     {
       title: resolvedTitle,
@@ -339,8 +347,10 @@ export function FolderPickerDialog({
     if (!inlinePresence.mounted) return null;
     return (
       <div
+        ref={inlineRoot}
         className="absolute inset-0 z-40 flex min-h-0 flex-col overflow-hidden bg-background finder-fade-in"
-        data-state={inlinePresence.exiting ? 'closed' : 'open'}
+        // 自绘子屏只需退出动画标记，避免保活隐藏时命中 Radix 的 open 探测。
+        data-state={inlinePresence.exiting ? 'closed' : undefined}
         role="dialog"
         aria-label={resolvedTitle}
         aria-hidden={inlinePresence.exiting || undefined}
@@ -363,6 +373,7 @@ export function FolderPickerDialog({
           </div>
         )}
 
+        {beforeTree}
         {/* 文件夹树列表 */}
         <CustomScrollArea className="flex-1 min-h-0" fullHeight>
           {treeBody}
@@ -402,6 +413,7 @@ export function FolderPickerDialog({
           </DsDialogTitle>
         </DsDialogHeader>
 
+        {beforeTree}
         {/* 内容区 */}
         <div className="h-[320px] overflow-hidden mb-3">
           <CustomScrollArea className="h-full" fullHeight>

@@ -66,17 +66,20 @@ import { CommonTooltip } from '@/components/shared/CommonTooltip';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import type { ChatSession } from '@/features/chat/types/session';
 import type { SessionGroup } from '@/features/chat/types/group';
-import { buildPinnedSessionMetadata, isSessionPinned, isSuperAgentSession } from '@/features/chat/utils/sessionPin';
+import { buildPinnedSessionMetadata, isSessionPinned } from '@/features/chat/utils/sessionPin';
 import { getSessionTitleText } from '@/features/chat/utils/sessionTitle';
 import { useSidebarSessionData } from '@/features/chat/hooks/useSessionManagement';
 import {
-  filterSidebarSessions,
+  isVisibleHistorySession,
   useSidebarFilterPrefs,
 } from '@/features/chat/hooks/useSidebarFilterPrefs';
 import { SidebarFilterMenu } from '@/features/chat/components/SidebarFilterMenu';
 import { SessionGroupActions } from '@/features/chat/pages/SessionGroupActions';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
-import { addTypedEventListener } from '@/events';
+import { readLastActiveSessionId } from '@/shared/chat/sessionStorage';
+import { requestChatSessionNavigation } from '@/shared/pendingChatNavigation';
+import { hasPendingSidebarMove, moveSidebarSession } from '@/api/moveSidebarSession';
+import { SessionListLoadError, SessionPageError } from './sidebar/SessionListLoadError';
 import type { AppUpdaterController } from '@/hooks/useAppUpdater';
 import type { CurrentView } from '@/types/navigation';
 import { useCommandPalette } from '@/command-palette/CommandPaletteProvider';
@@ -240,12 +243,6 @@ function getNextUnpinnedGroupSortOrder(groups: SessionGroup[], groupId: string):
   return Math.max(0, ...unpinnedSortOrders) + 1;
 }
 
-function isChatSession(value: unknown): value is ChatSession {
-  if (!value || typeof value !== 'object') return false;
-  const candidate = value as Partial<ChatSession>;
-  return typeof candidate.id === 'string' && typeof candidate.mode === 'string';
-}
-
 function NewSessionShortcutHint({ shortcut }: { shortcut: string }) {
   return (
     <kbd
@@ -321,6 +318,10 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
     isLoadingMore: isLoadingMoreSessions,
     loadMoreUngrouped: loadMoreUngroupedSessions,
     refresh: refreshSidebarData,
+    listFailure,
+    pageFailed,
+    commitRemoval,
+    findReplacement,
     setSessions: setRecentSessions,
     setGroups: setRecentGroups,
   } = useSidebarSessionData();
@@ -336,8 +337,9 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   const refreshSuperSessionEntry = superSessionEntry.refresh;
   const recentSessions = useMemo(
     () => sortSessionsByUpdatedAt(
-      filterSidebarSessions(rawRecentSessions, { showSubagentSessions })
-        .filter((session) => session.id !== superSessionId && !isSuperAgentSession(session))
+      rawRecentSessions.filter(session =>
+        session.id !== superSessionId && isVisibleHistorySession(session, showSubagentSessions)
+      )
     ),
     [rawRecentSessions, showSubagentSessions, superSessionId]
   );
@@ -356,27 +358,29 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   const [openRecentSessionMenuId, setOpenRecentSessionMenuId] = useState<string | null>(null);
   const [confirmingArchiveSessionId, setConfirmingArchiveSessionId] = useState<string | null>(null);
   const [confirmingDeleteSessionId, setConfirmingDeleteSessionId] = useState<string | null>(null);
+  const renameRevision = useRef(0);
+  const removingSessions = useRef(new Set<string>());
   const [editingRecentSessionId, setEditingRecentSessionId] = useState<string | null>(null);
   const [editingRecentSessionTitle, setEditingRecentSessionTitle] = useState('');
   const [renamingRecentSessionId, setRenamingRecentSessionId] = useState<string | null>(null);
   const [recentRenameError, setRecentRenameError] = useState<string | null>(null);
-  const [sessionListLoadError, setSessionListLoadError] = useState<string | null>(null);
-  const [isRetryingSessionList, setIsRetryingSessionList] = useState(false);
   const [workbenchModeEnabled, setWorkbenchModeEnabled] = useState(true);
   const [isTogglingWorkbenchMode, setIsTogglingWorkbenchMode] = useState(false);
   const workbenchModePendingRef = useRef(false);
   const draggedRecentGroupIdRef = useRef<string | null>(null);
   const draggedSessionIdRef = useRef<string | null>(null);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
-    try {
-      return sessionManager.getCurrentSessionId() || localStorage.getItem('chat-v2-last-session-id');
-    } catch {
-      return sessionManager.getCurrentSessionId();
-    }
-  });
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(
+    () => sessionManager.getCurrentSessionId() || readLastActiveSessionId()
+  );
+  const selection = useRef({ activeSessionId, recentSessions, recentGroups });
+  React.useLayoutEffect(() => {
+    selection.current = { activeSessionId, recentSessions, recentGroups };
+    return () => { selection.current.activeSessionId = null; };
+  }, [activeSessionId, recentSessions, recentGroups]);
   const streamingSessionIds = useSessionSidebarIndicators((state) => state.streamingSessionIds);
   const blockingSessionIds = useSessionSidebarIndicators((state) => state.blockingSessionIds);
   const unreadSessionIds = useSessionSidebarIndicators((state) => state.unreadSessionIds);
+  const viewedSessionId = useSessionSidebarIndicators((state) => state.viewContext.activeSessionId);
   const streamingSessionIdSet = useMemo(() => new Set(streamingSessionIds), [streamingSessionIds]);
   const blockingSessionIdSet = useMemo(() => new Set(blockingSessionIds), [blockingSessionIds]);
   const unreadSessionIdSet = useMemo(() => new Set(unreadSessionIds), [unreadSessionIds]);
@@ -474,33 +478,12 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   }, [workbenchModeEnabled]);
 
   useEffect(() => {
-    return addTypedEventListener<{ loadError?: string | null }>(
-      'chat-v2:session-list-load-state',
-      (detail) => {
-        setSessionListLoadError(typeof detail?.loadError === 'string' && detail.loadError ? detail.loadError : null);
-        setIsRetryingSessionList(false);
-      },
-    );
-  }, []);
-
-  useEffect(() => {
-    if (rawRecentSessions.length > 0 && sessionListLoadError !== null) {
-      setSessionListLoadError(null);
-    }
-  }, [rawRecentSessions.length, sessionListLoadError]);
-
-  const handleRetrySessionList = useCallback(() => {
-    setIsRetryingSessionList(true);
-    void refreshSidebarData().finally(() => {
-      setIsRetryingSessionList(false);
-    });
-  }, [refreshSidebarData]);
-
-  useEffect(() => {
     if (currentView === 'chat-v2') {
-      setActiveSessionId(sessionManager.getCurrentSessionId());
+      // Startup restore and draft creation can finish after the sidebar mounts,
+      // without dispatching a navigation event.
+      setActiveSessionId(viewedSessionId ?? sessionManager.getCurrentSessionId());
     }
-  }, [currentView]);
+  }, [currentView, viewedSessionId]);
 
   const syncActiveSession = useCallback((event?: Event) => {
     const detail = (event as CustomEvent<{ sessionId?: string }> | undefined)?.detail;
@@ -510,10 +493,11 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   // 数据刷新由 useSidebarSessionData 内部订阅 sessions/groups 更新事件完成，
   // 这里只需要同步高亮的当前会话。
   // 会话列表变化（重命名、删除重建、开关）时同步刷新按 id 拉取的 Super-agent 会话摘要
-  const handleSessionsUpdated = useCallback((event?: Event) => {
-    syncActiveSession(event);
+  const handleSessionsUpdated = useCallback(() => {
+    // A list invalidation is not a navigation. The manager can still point
+    // to the previous session while the page verifies the latest click.
     refreshSuperSessionEntry?.();
-  }, [refreshSuperSessionEntry, syncActiveSession]);
+  }, [refreshSuperSessionEntry]);
 
   useEventRegistry([
     {
@@ -548,9 +532,9 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
     setConfirmingDeleteSessionId(null);
     markSessionSidebarIndicatorSeen(sessionId);
     setActiveSessionId(sessionId);
-    const targetSession = recentSessions.find((item) => item.id === sessionId);
+    const targetSession = selection.current.recentSessions.find((item) => item.id === sessionId);
     if (targetSession) {
-      const nextSpaceId = targetSession.groupId && recentGroups.some((group) => group.id === targetSession.groupId)
+      const nextSpaceId = targetSession.groupId && selection.current.recentGroups.some((group) => group.id === targetSession.groupId)
         ? targetSession.groupId
         : INBOX_SPACE_ID;
       if (useStudySpaceStore.getState().activeSpaceId !== nextSpaceId) {
@@ -560,8 +544,8 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
     if (currentView !== 'chat-v2') {
       handleViewChange('chat-v2');
     }
-    window.dispatchEvent(new CustomEvent('navigate-to-session', { detail: { sessionId } }));
-  }, [currentView, handleViewChange, recentGroups, recentSessions]);
+    requestChatSessionNavigation(sessionId);
+  }, [currentView, handleViewChange]);
 
   const handleRecentSessionPinToggle = useCallback(async (session: ChatSession) => {
     const nextMetadata = buildPinnedSessionMetadata(session.metadata, !isSessionPinned(session));
@@ -627,6 +611,8 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   );
 
   const startRecentSessionRename = useCallback((session: ChatSession) => {
+    renameRevision.current += 1;
+    setRenamingRecentSessionId(null);
     setOpenRecentSessionMenuId(null);
     setConfirmingArchiveSessionId(null);
     resetDeleteConfirmation();
@@ -636,6 +622,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   }, [resetDeleteConfirmation]);
 
   const cancelRecentSessionRename = useCallback(() => {
+    renameRevision.current += 1;
     setRenamingRecentSessionId(null);
     setRecentRenameError(null);
     setEditingRecentSessionId(null);
@@ -656,10 +643,11 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
       return;
     }
 
+    const revision = ++renameRevision.current;
     try {
       setRecentRenameError(null);
       setRenamingRecentSessionId(sessionId);
-      const updatedSession = await invoke<ChatSession | null>('chat_v2_update_session_settings', {
+      await invoke('chat_v2_update_session_settings', {
         sessionId,
         settings: { title: trimmedTitle },
       });
@@ -668,60 +656,83 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
         sortSessionsByUpdatedAt(
           previous.map((item) => {
             if (item.id !== sessionId) return item;
-            return isChatSession(updatedSession)
-              ? { ...item, ...updatedSession, title: trimmedTitle }
-              : { ...item, title: trimmedTitle };
+            // The reply can predate a move or pin on this row.
+            return { ...item, title: trimmedTitle, titleLocked: true };
           })
         )
       );
 
       sessionManager.get(sessionId)?.setState({ title: trimmedTitle });
-      cancelRecentSessionRename();
+      if (revision === renameRevision.current) cancelRecentSessionRename();
       window.dispatchEvent(new CustomEvent('chat-v2:sessions-updated'));
     } catch (error) {
       console.warn('[ModernSidebar] Failed to rename recent session:', error);
-      setRecentRenameError(t('chatV2:page.renameFailed'));
+      if (revision === renameRevision.current) setRecentRenameError(t('chatV2:page.renameFailed'));
     } finally {
-      setRenamingRecentSessionId(null);
+      if (revision === renameRevision.current) setRenamingRecentSessionId(null);
     }
-  }, [cancelRecentSessionRename, editingRecentSessionTitle, recentSessions, t]);
+  }, [cancelRecentSessionRename, editingRecentSessionTitle, recentSessions, setRecentSessions, t]);
+
+  const replaceRemovedSelection = useCallback((sessionId: string, replacementId?: string | null) => {
+    if (selection.current.activeSessionId !== sessionId) return;
+    const groupId = useStudySpaceStore.getState().activeSpaceId;
+    const target = replacementId && replacementId !== sessionId
+      ? replacementId
+      : findReplacement(groupId, removingSessions.current, superSessionId);
+    if (target) {
+      handleRecentSessionOpen(target);
+    } else {
+      setActiveSessionId(null);
+      const otherRemovals = [...removingSessions.current].filter(id => id !== sessionId);
+      requestChatGroupAction({
+        action: 'create-session', groupId, replacingSessionId: sessionId,
+        ...(otherRemovals.length && { pendingRemovalIds: otherRemovals }),
+      });
+    }
+
+    // Focus follows the selection only if the departing thread still owns it.
+    const focused = document.activeElement?.closest<HTMLElement>('[data-sidebar-session-id]');
+    if (focused?.dataset.sidebarSessionId === sessionId) {
+      const sidebar = focused.closest('[data-workbench-sidebar]');
+      const next = Array.from(sidebar?.querySelectorAll<HTMLElement>('[data-sidebar-session-id]') ?? [])
+        .find(row => row.dataset.sidebarSessionId === target)
+        ?.querySelector<HTMLElement>('[data-workbench-sidebar-row="thread"]');
+      (next ?? sidebar?.querySelector<HTMLElement>('[data-sidebar-new-session]'))?.focus();
+    }
+  }, [findReplacement, handleRecentSessionOpen, superSessionId]);
 
   const handleRecentSessionArchive = useCallback(async (sessionId: string) => {
+    if (removingSessions.current.has(sessionId)) return;
+    removingSessions.current.add(sessionId);
     try {
       await invoke('chat_v2_archive_session', { sessionId });
-      const remainingSessions = recentSessions.filter((item) => item.id !== sessionId);
-      setRecentSessions((previous) => previous.filter((item) => item.id !== sessionId));
-
-      if (activeSessionId === sessionId) {
-        const nextSession = remainingSessions[0] ?? null;
-        if (nextSession) {
-          handleRecentSessionOpen(nextSession.id);
-        } else {
-          setActiveSessionId(null);
-          window.dispatchEvent(new CustomEvent('modern-sidebar:group-action', {
-            detail: { action: 'create-session', groupId: null },
-          }));
-        }
-      }
-
-      setConfirmingArchiveSessionId((current) => (current === sessionId ? null : current));
+      // Move focus in the same turn as list removal, even without exit animations.
+      commitRemoval(sessionId, 'archive');
+      replaceRemovedSelection(sessionId);
+      window.dispatchEvent(new CustomEvent('modern-sidebar:session-action', {
+        detail: { action: 'session-archived', sessionId },
+      }));
       window.dispatchEvent(new CustomEvent('chat-v2:sessions-updated'));
       showArchiveSessionToast(t, 'chatV2');
     } catch (error) {
       console.warn('[ModernSidebar] Failed to archive recent session:', error);
       showGlobalNotification('error', getErrorMessage(error));
       void refreshSidebarData();
+    } finally {
+      setConfirmingArchiveSessionId((current) => (current === sessionId ? null : current));
+      removingSessions.current.delete(sessionId);
     }
-  }, [activeSessionId, handleRecentSessionOpen, refreshSidebarData, recentSessions, t]);
+  }, [commitRemoval, refreshSidebarData, replaceRemovedSelection, t]);
 
   // 永久删除（区别于归档；行内二次确认后才会走到这里）
   const handleRecentSessionDelete = useCallback(async (sessionId: string) => {
     resetDeleteConfirmation();
+    if (removingSessions.current.has(sessionId)) return;
+    removingSessions.current.add(sessionId);
     const isDeletingSuperSession = sessionId === superSessionId;
     try {
       await invoke('chat_v2_delete_session', { sessionId });
-      const remainingSessions = recentSessions.filter((item) => item.id !== sessionId);
-      setRecentSessions((previous) => previous.filter((item) => item.id !== sessionId));
+      commitRemoval(sessionId, 'delete');
 
       // 删除 Super-agent 会话：后端已停止其后台任务并新建空的 Super-agent 会话
       // （super_session_changed 广播新 id）；这里主动拉一次状态，正停在旧会话时切到新会话。
@@ -729,19 +740,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
         ? (await useSuperAgentEnabledStore.getState().refresh())?.sessionId ?? null
         : null;
 
-      if (activeSessionId === sessionId) {
-        const nextSession = remainingSessions[0] ?? null;
-        if (replacementSuperSessionId && replacementSuperSessionId !== sessionId) {
-          handleRecentSessionOpen(replacementSuperSessionId);
-        } else if (nextSession) {
-          handleRecentSessionOpen(nextSession.id);
-        } else {
-          setActiveSessionId(null);
-          window.dispatchEvent(new CustomEvent('modern-sidebar:group-action', {
-            detail: { action: 'create-session', groupId: null },
-          }));
-        }
-      }
+      replaceRemovedSelection(sessionId, replacementSuperSessionId);
 
       // 通知 ChatV2Page 同步其本地 sessions 状态（Browser/移动列表即时移除）
       window.dispatchEvent(new CustomEvent('modern-sidebar:session-action', {
@@ -752,22 +751,23 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
       console.warn('[ModernSidebar] Failed to delete recent session:', error);
       showGlobalNotification('error', getErrorMessage(error));
       void refreshSidebarData();
+    } finally {
+      removingSessions.current.delete(sessionId);
     }
-  }, [activeSessionId, handleRecentSessionOpen, recentSessions, refreshSidebarData, resetDeleteConfirmation, setRecentSessions, superSessionId]);
+  }, [commitRemoval, refreshSidebarData, replaceRemovedSelection, resetDeleteConfirmation, superSessionId]);
 
   // 拖拽会话到分组行 / 「对话」区（未分组）
   const moveRecentSessionToGroup = useCallback(async (sessionId: string, groupId: string | null) => {
     const session = recentSessions.find((item) => item.id === sessionId);
-    if (!session || (session.groupId ?? null) === groupId) return;
-
-    setRecentSessions((previous) =>
-      previous.map((item) =>
-        item.id === sessionId ? { ...item, groupId: groupId ?? undefined } : item
-      )
-    );
+    if (!session || ((session.groupId ?? null) === groupId && !hasPendingSidebarMove(sessionId))) return;
 
     try {
-      await invoke('chat_v2_move_session_to_group', { sessionId, groupId });
+      await moveSidebarSession(sessionId, groupId);
+      setRecentSessions((previous) =>
+        previous.map((item) =>
+          item.id === sessionId ? { ...item, groupId: groupId ?? undefined } : item
+        )
+      );
       sessionManager.get(sessionId)?.setState({ groupId });
       // 通知 ChatV2Page 走 applySessionGroupUpdate（含分组 snapshot 元数据同步）
       window.dispatchEvent(new CustomEvent('modern-sidebar:session-action', {
@@ -1048,6 +1048,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
         isActive={isActive}
         className={isNewSessionAction ? 'group/new-session-action' : undefined}
         data-tour-id={`nav-${view}`}
+        data-sidebar-new-session={isNewSessionAction || undefined}
         leftSlot={renderNavigationIcon(item.origin, item.owner, item.id, Icon, { className: 'size-[18px]', strokeWidth: 2 })}
         rightSlot={isNewSessionAction && shouldShowMacDesktopNewSessionShortcut ? (
           <NewSessionShortcutHint shortcut={newSessionShortcutLabel} />
@@ -1496,6 +1497,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
             className="flex flex-col gap-3 px-2 pb-6 pt-5"
             data-no-drag
           >
+            {!sidebarCollapsed && <SessionListLoadError failure={listFailure} onRetry={refreshSidebarData} />}
             {hasPinnedContent ? (
               <section className="space-y-0.5 pt-1">
                 {renderSidebarSectionHeader({ id: 'pinned', label: pinnedSectionLabel })}
@@ -1583,30 +1585,6 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
             {!isConversationsSectionCollapsed ? (
               <nav aria-label={t('sidebar:aria.conversation_sessions')}>
                 <div className="space-y-0.5" role="list">
-                  {sessionListLoadError && visibleConversationSessions.length === 0 && !sidebarCollapsed ? (
-                    <div
-                      role="alert"
-                      data-testid="sidebar-sessions-load-error"
-                      className="mx-1 my-1 rounded-lg border border-destructive/25 bg-destructive/5 px-2.5 py-2 text-xs text-muted-foreground"
-                    >
-                      <p className="leading-snug text-foreground/85">
-                        {t('chatV2:page.loadSessionsFailed', { defaultValue: 'Failed to load sessions. Refresh and try again.' })}
-                      </p>
-                      <DsButton
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={isRetryingSessionList}
-                        data-testid="sidebar-sessions-retry"
-                        onClick={handleRetrySessionList}
-                        className="mt-1.5 !h-7 px-2 text-xs font-medium text-primary hover:bg-primary/10"
-                      >
-                        {isRetryingSessionList
-                          ? t('chatV2:page.loading', { defaultValue: 'Loading...' })
-                          : t('common:retry', { defaultValue: 'Retry' })}
-                      </DsButton>
-                    </div>
-                  ) : null}
                   <AnimatePresence initial={false}>
                     {visibleConversationSessions.map((session) => renderRecentSessionRow(session))}
                   </AnimatePresence>
@@ -1622,14 +1600,17 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
                   ) : null}
                   {/* 展开后（或当前页可见会话不足预览上限时）如未分组会话仍有分页余量，可继续加载 */}
                   {(conversationSessionsExpanded || !hasConversationSessionOverflow) && hasMoreUngroupedSessions ? (
-                    <SidebarSessionOverflowToggle
-                      label={isLoadingMoreSessions ? t('chatV2:page.loading') : t('chatV2:page.loadMore')}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        void loadMoreUngroupedSessions();
-                      }}
-                    />
+                    <>
+                      {pageFailed && <SessionPageError />}
+                      <SidebarSessionOverflowToggle
+                        label={isLoadingMoreSessions ? t('chatV2:page.loading') : t('chatV2:page.loadMore')}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          void loadMoreUngroupedSessions();
+                        }}
+                      />
+                    </>
                   ) : null}
                   {!sidebarCollapsed ? (
                     <DsButton

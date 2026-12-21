@@ -56,6 +56,9 @@ export interface MediaStudyPageProps {
   onTitleChange?: (title: string | null) => void;
 }
 
+// 进度条悬停时会短暂挂载独立的静音视频。它的解码和就绪事件都不代表主播放器。
+const STUDY_MEDIA_SELECTOR = 'video:not([data-media-preview]), audio:not([data-media-preview])';
+
 function nodeMimeType(node: DstuNode): string | undefined {
   const meta = node.metadata as { mimeType?: unknown; mime_type?: unknown } | undefined;
   const value = meta?.mimeType ?? meta?.mime_type;
@@ -75,7 +78,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
 }) => {
   const { t } = useTranslation(['mediaStudio', 'common']);
   const [node, setNode] = useState<DstuNode | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ missing?: boolean; message?: string } | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [activeTab, setActiveTab] = useState<string>(MEDIA_STUDY_TRANSCRIPT_TAB);
   const [mutedAutoplayNotice, setMutedAutoplayNotice] = useState(false);
@@ -112,12 +115,12 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
     void dstu.get(`/${resourceId}`).then((result) => {
       if (cancelled) return;
       if (result.ok && result.value) setNode(result.value);
-      else setError(result.ok ? t('mediaStudio:study.notFound') : result.error.toUserMessage());
+      else setError(result.ok ? { missing: true } : { message: result.error.toUserMessage() });
     }).catch((err: unknown) => {
-      if (!cancelled) setError(getErrorMessage(err) || t('mediaStudio:study.loadFailed'));
+      if (!cancelled) setError({ message: getErrorMessage(err) });
     });
     return () => { cancelled = true; };
-  }, [resourceId, loadAttempt, t]);
+  }, [resourceId, loadAttempt]);
 
   useEffect(() => {
     const container = studyContainerRef.current;
@@ -172,13 +175,15 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
       }
       const originalPlay = el.play;
       const rawPlay = originalPlay.bind(el);
-      el.play = () => {
+      let playAttempt = 0;
+      el.play = async () => {
+        const attempt = ++playAttempt;
         clearPlaybackError();
         normalizeElementSource(el);
         if (!hasMediaElementSource(el)) {
           const msg = describeMediaPlaybackError({ hasSrc: false }, t);
           reportPlaybackError(msg);
-          return Promise.reject(new Error(msg));
+          throw new Error(msg);
         }
         if (el.error && typeof el.load === 'function') {
           try {
@@ -187,64 +192,36 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
             // Fall through to rawPlay so error reporting still runs.
           }
         }
-        const reportPlayRejection = (err: unknown) => {
-          const errName = (err as DOMException | null)?.name;
-          if (errName === 'AbortError' || !el.isConnected) return;
-          if (isStreamFallbackPending(el)) return;
-          reportPlaybackError(
-            describeMediaPlaybackError(
-              { mediaError: el.error, error: err, networkState: el.networkState },
-              t,
-            ),
-          );
-        };
-        let playPromise: Promise<void>;
+        // A stream fallback or second play may reuse the same connected element.
+        const source = el.getAttribute('src');
+        const isCurrent = () => attempt === playAttempt && el.isConnected &&
+          container.contains(el) && el.getAttribute('src') === source;
         try {
-          playPromise = rawPlay();
+          await rawPlay();
         } catch (err) {
-          const errName = (err as DOMException | null)?.name;
-          if (errName === 'NotAllowedError' && !el.muted && container.contains(el) && el.isConnected) {
+          if (!isCurrent()) throw err;
+          let rejection = err;
+          if ((err as DOMException | null)?.name === 'NotAllowedError' && !el.muted) {
             el.muted = true;
-            setMutedAutoplayNotice(true);
             try {
-              const mutedResult = rawPlay();
-              if (mutedResult && typeof mutedResult.then === 'function') {
-                return mutedResult.catch((mutedErr: unknown) => {
-                  reportPlayRejection(mutedErr);
-                  throw mutedErr;
-                });
-              }
-              return mutedResult;
+              await rawPlay();
+              if (isCurrent() && el.muted) setMutedAutoplayNotice(true);
+              return;
             } catch (mutedErr) {
-              reportPlayRejection(mutedErr);
-              return Promise.reject(mutedErr);
+              if (!isCurrent()) throw mutedErr;
+              el.muted = false;
+              rejection = mutedErr;
             }
           }
-          reportPlayRejection(err);
-          return Promise.reject(err);
+          if ((rejection as DOMException | null)?.name !== 'AbortError' && !isStreamFallbackPending(el)) {
+            reportPlaybackError(describeMediaPlaybackError(
+              { mediaError: el.error, error: rejection, networkState: el.networkState },
+              t,
+            ));
+          }
+          throw rejection;
         }
-        if (!playPromise || typeof playPromise.then !== 'function') {
-          if (el.error) inspectMediaElementError(el);
-          return playPromise;
-        }
-        return playPromise
-          .then((value) => {
-            if (el.isConnected && el.error) inspectMediaElementError(el);
-            return value;
-          })
-          .catch((err: unknown) => {
-            const errName = (err as DOMException | null)?.name;
-            if (errName === 'NotAllowedError' && !el.muted && container.contains(el) && el.isConnected) {
-              el.muted = true;
-              setMutedAutoplayNotice(true);
-              return rawPlay().catch((mutedErr: unknown) => {
-                reportPlayRejection(mutedErr);
-                throw mutedErr;
-              });
-            }
-            reportPlayRejection(err);
-            throw err;
-          });
+        if (isCurrent() && el.error) inspectMediaElementError(el);
       };
 
       const onMediaReady = () => {
@@ -262,6 +239,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
       el.addEventListener('playing', onPlaying);
       el.addEventListener('volumechange', onVolumeChange);
       cleanups.push(() => {
+        playAttempt++;
         el.play = originalPlay;
         el.removeEventListener('loadedmetadata', onMediaReady);
         el.removeEventListener('loadeddata', onMediaReady);
@@ -272,7 +250,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
     };
 
     const scan = () => {
-      container.querySelectorAll('video, audio').forEach((media) => {
+      container.querySelectorAll(STUDY_MEDIA_SELECTOR).forEach((media) => {
         if (media instanceof HTMLMediaElement) attachGuard(media);
       });
     };
@@ -283,6 +261,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
     // empty-src, stale-src, aborted, and stream-fallback-pending errors.
     const onCapturedMediaError = (event: Event) => {
       const target = event.target;
+      if (target instanceof Element && target.closest('[data-media-preview]')) return;
       if (target instanceof HTMLMediaElement) {
         attachGuard(target);
         if (normalizeElementSource(target)) return;
@@ -326,7 +305,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
     const handlePreMetadataPlayClick = (event: MouseEvent) => {
       const hitBtn = findHitDisabledPlayButton(container, event);
       if (!hitBtn) return;
-      const media = container.querySelector('video, audio');
+      const media = container.querySelector(STUDY_MEDIA_SELECTOR);
       event.stopPropagation();
       if (!(media instanceof HTMLMediaElement)) {
         reportPlaybackError(
@@ -365,10 +344,10 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
       container.removeEventListener('click', handlePreMetadataPlayClick, true);
       for (const cleanup of cleanups) cleanup();
     };
-  }, [node, reportPlaybackError, resourceId, t]);
+  }, [node, reportPlaybackError, resourceId, t, isActive]);
 
   const handleUnmute = useCallback(() => {
-    const media = studyContainerRef.current?.querySelector('video, audio');
+    const media = studyContainerRef.current?.querySelector(STUDY_MEDIA_SELECTOR);
     if (media instanceof HTMLMediaElement) {
       media.muted = false;
     }
@@ -379,7 +358,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
     setPlaybackError(null);
     lastToastedErrorRef.current = null;
     const container = studyContainerRef.current;
-    const media = container?.querySelector('video, audio');
+    const media = container?.querySelector(STUDY_MEDIA_SELECTOR);
     if (media instanceof HTMLMediaElement) {
       if ((media.error || media.networkState === 3 || media.readyState === 0) && typeof media.load === 'function') {
         try {
@@ -415,7 +394,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
       {
         id: 'handout',
         label: t('mediaStudio:study.tab.handout'),
-        render: (ctx) => <MediaHandoutTab ctx={ctx} visible={activeTab === 'handout'} />,
+        render: (ctx) => <MediaHandoutTab ctx={ctx} aliasId={node?.resourceId} visible={activeTab === 'handout'} />,
       },
       {
         id: 'ask',
@@ -428,7 +407,7 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
         render: (ctx) => <MediaPracticeTab ctx={ctx} meta={meta} visible={activeTab === 'practice'} />,
       },
     ],
-  }), [activeTab, meta, t, onProgressSettled]);
+  }), [activeTab, meta, node?.resourceId, t, onProgressSettled]);
 
   const headerRow = (inTitlebar: boolean) => {
     const showTitle = inTitlebar || !hideInternalTitle;
@@ -560,7 +539,9 @@ export const MediaStudyPage: React.FC<MediaStudyPageProps> = ({
         {error ? (
           <div className="study-shell-empty-state m-6" role="alert">
             <p className="study-shell-empty-state__title">{t('mediaStudio:study.loadFailed')}</p>
-            <p className="study-shell-empty-state__description break-words">{error}</p>
+            <p className="study-shell-empty-state__description break-words">
+              {error.missing ? t('mediaStudio:study.notFound') : error.message || t('mediaStudio:study.loadFailed')}
+            </p>
             <div className="mt-3 flex flex-wrap justify-center gap-2">
               <DsButton variant="ghost" size="sm" onClick={onBack}>
                 {t('mediaStudio:study.back')}

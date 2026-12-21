@@ -36,6 +36,8 @@ export function useSettingsMobileHeaderContent({
   modelEditor,
   editingVendor,
   selectedVendor,
+  mobileFormRef,
+  modelSaveDisabled,
   vendorConfigModalRef,
   mcpToolSubmitRef,
   mcpPolicySaveRef,
@@ -57,10 +59,12 @@ export function useSettingsMobileHeaderContent({
   modelEditor: ModelEditorTarget | null;
   editingVendor: VendorConfig | null;
   selectedVendor: VendorConfig | null;
+  mobileFormRef: RefObject<HTMLFormElement>;
+  modelSaveDisabled: boolean;
   vendorConfigModalRef: RefObject<VendorConfigModalRef>;
   mcpToolSubmitRef: MutableRefObject<(() => Promise<void>) | null>;
   mcpPolicySaveRef: MutableRefObject<(() => Promise<void>) | null>;
-  handleOpenVendorModal: (vendor?: VendorConfig | null) => void;
+  handleOpenVendorModal?: (vendor?: VendorConfig | null) => void;
   handleCreateMcpTool: () => void;
   onMenuClick: () => void;
 }) {
@@ -155,6 +159,7 @@ export function useSettingsMobileHeaderContent({
       && mobileNavView === 'content'
       && activeTab === 'apis'
       && !mobileVendorDetailOpen
+      && handleOpenVendorModal
     ) {
       return (
         <DsButton variant="ghost" size="icon" iconOnly onClick={() => handleOpenVendorModal(null)} title={t('settings:vendor_panel.add_vendor_button')} aria-label={t('settings:vendor_panel.add_vendor_button')} className="!h-11 !w-11 text-primary">
@@ -189,10 +194,8 @@ export function useSettingsMobileHeaderContent({
           variant="ghost"
           size="icon"
           iconOnly
-          onClick={() => {
-            const form = document.getElementById('settings-model-editor-form');
-            if (form instanceof HTMLFormElement) form.requestSubmit();
-          }}
+          disabled={modelSaveDisabled}
+          onClick={() => mobileFormRef.current?.requestSubmit()}
           title={t('common:actions.save')}
           aria-label={t('settings:a11y.save')}
           className="text-primary"
@@ -220,7 +223,7 @@ export function useSettingsMobileHeaderContent({
       );
     }
     return undefined;
-  }, [screenPosition, rightPanelType, t, isSmallScreen, mobileNavView, activeTab, mobileVendorDetailOpen, handleOpenVendorModal, selectedVendor, mcpToolSubmitRef, mcpPolicySaveRef, handleCreateMcpTool]);
+  }, [screenPosition, rightPanelType, t, isSmallScreen, mobileNavView, activeTab, mobileVendorDetailOpen, handleOpenVendorModal, selectedVendor, mobileFormRef, modelSaveDisabled, vendorConfigModalRef, mcpToolSubmitRef, mcpPolicySaveRef, handleCreateMcpTool]);
 
   return {
     titleText: settingsBreadcrumbText,

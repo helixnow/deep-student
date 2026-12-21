@@ -73,6 +73,20 @@ function findPreparingBlockIds(
   toolCallId: string
 ): string[] {
   if (!store.blocks) return [];
+  const attempt = store.continuation;
+  if (attempt) {
+    // A new round can reuse a toolCallId. Only promote placeholders created
+    // by this continuation, never one from an earlier answer or another row.
+    if (messageId !== attempt.messageId) return [];
+    const message = store.messageMap.get(messageId);
+    const ids = attempt.variantId
+      ? message?.variants?.find(v => v.id === attempt.variantId)?.blockIds : message?.blockIds;
+    return (ids ?? []).filter(id => {
+      const block = store.blocks.get(id);
+      return !attempt.original.blockIds.has(id) && block?.messageId === messageId
+        && block.toolCallId === toolCallId && block.isPreparing;
+    });
+  }
   const sameMessage: string[] = [];
   const otherMessages: string[] = [];
   const message = store.messageMap?.get(messageId);

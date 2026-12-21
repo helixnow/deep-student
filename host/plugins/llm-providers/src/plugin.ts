@@ -1,6 +1,7 @@
 import { CommandError, definePlugin } from '../../../kernel/api.ts';
 import type { HostPlugin, PluginPlatform } from '../../../kernel/core.ts';
 import type {} from '../../../platform/settings/api.ts';
+import { createHostFetch } from '../../../platform/http/api.ts';
 import type { Commands } from '../../../../contracts/ipc/generated/L01-llm-providers.ts';
 import { CodexAuthError } from './openai-codex/error.ts';
 import { CodexAuthManager, type CodexAuthCapabilities } from './openai-codex/manager.ts';
@@ -38,7 +39,7 @@ export interface LlmProvidersPluginConfig {
 export interface LlmProvidersPluginOptions extends LlmProvidersPluginConfig {
   platforms?: readonly PluginPlatform[];
   capabilities?: CodexAuthCapabilities;
-  remoteImageDownloader?: RemoteImageDownloader | null;
+  remoteImageDownloader?: ((url: string, fetcher: typeof fetch) => ReturnType<RemoteImageDownloader>) | null;
 }
 
 /**
@@ -70,7 +71,10 @@ export function createLlmProvidersPlugin(options: LlmProvidersPluginOptions = {}
     // providers/mod.rs:3509: production registration for the synchronous
     // buildRequest reader. `prepareRemoteImages` fills the same cache.
     setRemoteImageFetcher({ fetchImage: cachedRemoteImage });
-    setRemoteImageDownloader(options.remoteImageDownloader ?? null);
+    const httpFetch = createHostFetch(() => ctx.get('http'));
+    const download = options.remoteImageDownloader;
+    const imageFetch = createHostFetch(() => ctx.get('http'), { destination: 'public', bypassLoopback: true });
+    setRemoteImageDownloader(download ? url => download(url, imageFetch) : null);
     ctx.effect(() => () => { setRemoteImageFetcher(null); setRemoteImageDownloader(null); });
     ctx.provide('llmAdapters', adapterService);
     // OCR adapter construction and multimodal indexing helpers are consumed by
@@ -83,7 +87,7 @@ export function createLlmProvidersPlugin(options: LlmProvidersPluginOptions = {}
       new DatabaseCodexCredentialStore(ctx.settings),
       ctx.app.version,
       config?.codexEndpoints ?? new CodexEndpointConfig(),
-      options.capabilities,
+      { fetch: httpFetch, ...options.capabilities },
     );
     ctx.effect(() => () => { void manager.then((value) => value.dispose()); });
 

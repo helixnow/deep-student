@@ -18,14 +18,14 @@ import type { LaneLogger } from './logger.ts';
 import { isInvalidState, other } from './lance-types.ts';
 import { isModelFingerprintMismatchError } from './lance-store.ts';
 import {
-  INDEX_STATE_INDEXED, claimPendingResources, getPendingResources,
+  INDEX_STATE_INDEXED, INDEX_STATE_INDEXING, claimPendingResources, getIndexState, getPendingResources,
   markFailed, markIndexed, markIndexing, markPending, markDisabledWithReason,
   refreshCountsFromSegments, setIndexState,
 } from '../repository/index-state.ts';
 import {
   clearTextIndexRowsForResource, contentHashChanged, getFileExtractedTextForRecovery,
   hasLegacyUnpagedPdf, hasMediaTranscript, listOrphanQueueEntries,
-  listPrepareCandidateStamps, recoverStuckIndexingRows, updateOrphanRetry,
+  legacyMemoryIndexIds, listPrepareCandidateStamps, recoverStuckIndexingRows, updateOrphanRetry,
 } from '../repository/index-content.ts';
 import { getFileIdByResourceRow } from '../repository/pdf.ts';
 import {
@@ -36,6 +36,7 @@ import {
   replaceSegmentsByUnitAndModality, setUnitIndexProfile, setUnitTextState,
   type CreateSegmentInput,
 } from '../repository/index-units.ts';
+import { freezeTextResource, freezeTextPublication, SupersededTextIndex, type TextPublicationCheck } from '../repository/text-publication.ts';
 import { deleteLanceOrphan } from '../repository/index-segment.ts';
 import { vfsTableOwners } from '../repository/owners.ts';
 import { chunksToLanceRows, type VfsEmbeddingPipeline } from './embedding.ts';
@@ -82,6 +83,21 @@ export class UnsupportedIndexResourceTypeError extends Error {
   }
 }
 
+// Do not simply replace the timestamp with today's hash. Remove the old
+// projections and queue their Lance IDs in the same transaction as the retry.
+// Until then retrieval rejects the sentinel. Repeated startup is idempotent.
+function recoverLegacyMemoryIndexes(db: SqlExecutor): number {
+  if (legacyMemoryIndexIds(db, 1).length === 0) return 0;
+  return inTransaction(db, tx => {
+    const ids = legacyMemoryIndexIds(tx, 64);
+    for (const id of ids) {
+      purgeIndexArtifactsByResource(tx, id);
+      markPending(tx, id);
+    }
+    return ids.length;
+  });
+}
+
 export class VfsFullIndexingService {
   private readonly db: SqlExecutor;
   private readonly pipeline: VfsEmbeddingPipeline;
@@ -95,6 +111,7 @@ export class VfsFullIndexingService {
   private readonly questionRepo: QuestionRepository | undefined;
   private readonly mediaIndex: VfsFullIndexingDeps['mediaIndex'];
   private readonly logger: LaneLogger | undefined;
+  private readonly shutdown = new AbortController();
   private readonly attemptedWithoutEmbedding = new Map<string, string>();
 
   constructor(deps: VfsFullIndexingDeps) {
@@ -114,7 +131,7 @@ export class VfsFullIndexingService {
 
   /** Recover `indexing` rows left behind by a crash. */
   static recoverStuckIndexing(db: SqlExecutor): number {
-    return recoverStuckIndexingRows(db, Date.now());
+    return recoverStuckIndexingRows(db, Date.now()) + recoverLegacyMemoryIndexes(db);
   }
 
   syncResourceToUnits(resourceId: string): void {
@@ -263,7 +280,8 @@ export class VfsFullIndexingService {
           const fileText = getFileExtractedTextForRecovery(
             db, resource.sourceId ?? resource.id,
           );
-          return !hasValidText(fileText, PDF_TEXT_THRESHOLD) || !hasValidText(content, 1);
+          const threshold = this.ocrRecovery?.pdfOcrConfig?.().pdfTextThreshold ?? PDF_TEXT_THRESHOLD;
+          return !hasValidText(fileText, threshold) || !hasValidText(content, 1);
         })()
         : !hasValidText(content, 1);
 
@@ -316,6 +334,7 @@ export class VfsFullIndexingService {
       }
     }
 
+    const checkResource = freezeTextResource(db, resourceId, resource.hash);
     const unitsAfterSync = getUnitsByResource(db, resourceId);
     const otherUnitsRequireText = unitsAfterSync.some((unit) => unit.unitIndex > 0 && unit.textRequired);
 
@@ -323,17 +342,19 @@ export class VfsFullIndexingService {
       if (!otherUnitsRequireText) {
         await this.clearEmptyTextIndex(resourceId);
       }
+      checkResource(db);
       const reason = emptyContentReason(resource.resourceType);
       setIndexState(db, resourceId, INDEX_STATE_INDEXED, resource.hash, reason);
       // RUST-FIX(RF-W04-empty-text-additional-units-folder): indexing.rs:2535 passes `None` here (its
       // other two call sites pass resolved_folder_id), so these Lance rows miss `folder_id IN (...)` filters.
+      const checkEmptyResource = freezeTextResource(db, resourceId, resource.hash);
       const additionalIndexed = await this.indexAdditionalPendingTextUnits(
         resourceId, resource.resourceType, resolvedFolderId,
       );
       const hasAnyTextSegments = additionalIndexed > 0
         || (vfsTableOwners(db) !== undefined && this.activeTextSegmentRowIds(resourceId).length > 0);
       if (hasAnyTextSegments) {
-        markIndexed(db, resourceId, resource.hash);
+        this.finishTextPublication(resourceId, resource.hash, checkEmptyResource);
         if (refreshCounts) {
           try { refreshCountsFromSegments(db); }
           catch (error) {
@@ -364,7 +385,7 @@ export class VfsFullIndexingService {
           const additionalIndexed = await this.indexAdditionalPendingTextUnits(
             resourceId, resource.resourceType, resolvedFolderId,
           );
-          markIndexed(db, resourceId, resource.hash);
+          this.finishTextPublication(resourceId, resource.hash, checkResource);
           if (refreshCounts && additionalIndexed > 0) {
             try { refreshCountsFromSegments(db); }
             catch (error) {
@@ -376,6 +397,7 @@ export class VfsFullIndexingService {
             unitZero.textEmbeddingDim ?? 0,
           ];
         } catch (error) {
+          if (error instanceof SupersededTextIndex) throw error;
           if (isRetryableIndexingInvalidState(error)) markPending(db, resourceId);
           else markFailed(db, resourceId, messageOf(error));
           throw error;
@@ -411,17 +433,19 @@ export class VfsFullIndexingService {
       } else {
         await this.clearEmptyTextIndex(resourceId);
       }
+      checkResource(db);
       setIndexState(
         db, resourceId, INDEX_STATE_INDEXED, resource.hash,
         '文本内容过短，无法生成有效的索引块',
       );
+      const checkEmptyResource = freezeTextResource(db, resourceId, resource.hash);
       const additionalIndexed = await this.indexAdditionalPendingTextUnits(
         resourceId, resource.resourceType, resolvedFolderId,
       );
       const hasAnyTextSegments = additionalIndexed > 0
         || (vfsTableOwners(db) !== undefined && this.activeTextSegmentRowIds(resourceId).length > 0);
       if (hasAnyTextSegments) {
-        markIndexed(db, resourceId, resource.hash);
+        this.finishTextPublication(resourceId, resource.hash, checkEmptyResource);
         if (refreshCounts) {
           try { refreshCountsFromSegments(db); }
           catch (error) {
@@ -433,17 +457,20 @@ export class VfsFullIndexingService {
     }
 
     const primaryUnitId = ensurePrimaryUnit(db, resourceId);
+    const checkPrimary = freezeTextPublication(db, resourceId, primaryUnitId, resource.hash);
     let result;
     try {
       result = await this.pipeline.indexChunks(
         resourceId, primaryUnitId, resource.resourceType, resolvedFolderId,
-        chunks, MODALITY_TEXT, progress,
+        chunks, MODALITY_TEXT, progress, this.shutdown.signal,
       );
     } catch (error) {
+      // A failed older request must not overwrite a newer job's state.
+      checkPrimary(db);
       // Rust's Err arm belongs only to index_chunks, not to the later Ok arm
       // (including additional units whose errors have their own recovery).
-      this.logger?.error(`[VfsFullIndexingService] Failed to index resource ${resourceId}: ${messageOf(error)}`);
-      const retryable = isRetryableIndexingInvalidState(error);
+      if (!this.shutdown.signal.aborted) this.logger?.error(`[VfsFullIndexingService] Failed to index resource ${resourceId}: ${messageOf(error)}`);
+      const retryable = this.shutdown.signal.aborted || isRetryableIndexingInvalidState(error);
       try {
         if (retryable) markTextUnitsState(db, resourceId, 'pending', null, { requiredOnly: true });
         else markTextUnitsFailedWithoutDim(db, resourceId, messageOf(error), true);
@@ -469,9 +496,13 @@ export class VfsFullIndexingService {
         this.syncSegmentMetadata(
           resourceId, primaryUnitId, chunksForDb, embeddingIds, dim,
           result.index_profile_id, result.generation,
-          transcriptMetadata, 'primary',
+          transcriptMetadata, 'primary', checkPrimary,
         );
       } catch (error) {
+        if (error instanceof SupersededTextIndex) {
+          await this.discardSuperseded(resourceId, embeddingIds);
+          throw error;
+        }
         const syncError = messageOf(error);
         const retryable = isRetryableIndexingInvalidState(error);
         try {
@@ -519,8 +550,10 @@ export class VfsFullIndexingService {
       }
 
       try {
+        checkResource(db);
         await this.indexAdditionalPendingTextUnits(resourceId, resource.resourceType, resolvedFolderId);
       } catch (error) {
+        if (error instanceof SupersededTextIndex) throw error;
         if (isRetryableIndexingInvalidState(error)) {
           markPending(db, resourceId);
         } else {
@@ -528,7 +561,7 @@ export class VfsFullIndexingService {
         }
         throw error;
       }
-      markIndexed(db, resourceId, resource.hash);
+      this.finishTextPublication(resourceId, resource.hash, checkResource);
       this.logger?.info(`[VfsFullIndexingService] Successfully indexed resource ${resourceId} (${count} chunks, dim=${dim})`);
       if (refreshCounts) {
         try { refreshCountsFromSegments(db); }
@@ -572,6 +605,22 @@ export class VfsFullIndexingService {
     return this.indexResource(resourceId, folderId, progress);
   }
 
+  private finishTextPublication(resourceId: string, hash: string, checkResource: TextPublicationCheck): void {
+    inTransaction(this.db, tx => {
+      checkResource(tx);
+      markIndexed(tx, resourceId, hash);
+    });
+  }
+
+  private async discardSuperseded(resourceId: string, ids: readonly string[]): Promise<void> {
+    try {
+      await this.lanceStore.discardUncommittedRows?.(MODALITY_TEXT, resourceId, ids);
+    } catch (error) {
+      // Never mark the new revision failed or delete another job's rows.
+      this.logger?.warn(`[VfsFullIndexingService] Deferred superseded row cleanup: ${messageOf(error)}`);
+    }
+  }
+
   private syncSegmentMetadata(
     resourceId: string,
     unitId: string,
@@ -582,6 +631,7 @@ export class VfsFullIndexingService {
     generation: number | bigint,
     metadataJson: string | null,
     role: 'primary' | 'additional',
+    checkPublication: TextPublicationCheck,
   ): void {
     if (role === 'primary' && dimension > 0 && (dimension < 64 || dimension > 8192)) {
       this.logger?.warn(`[VfsFullIndexingService] Embedding dimension ${dimension} is outside valid range [64, 8192] for resource ${resourceId}`);
@@ -592,6 +642,9 @@ export class VfsFullIndexingService {
       );
     }
     inTransaction(this.db, (tx) => {
+      // The staged Lance rows only become visible when this immediate
+      // transaction switches the SQLite generation and segment bindings.
+      checkPublication(tx);
       setUnitIndexProfile(tx, unitId, MODALITY_TEXT, profileId, generation);
       try {
         setUnitTextState(tx, unitId, 'indexing', null, dimension);
@@ -614,7 +667,7 @@ export class VfsFullIndexingService {
           contentText: chunk.text,
           startPos: chunk.start_pos,
           endPos: chunk.end_pos,
-          metadataJson,
+          metadataJson: metadataJson ?? (chunk.page_index === null ? null : JSON.stringify({ page_index: chunk.page_index })),
         };
       });
       replaceSegmentsByUnitAndModality(tx, resourceId, unitId, MODALITY_TEXT, inputs);
@@ -686,6 +739,7 @@ export class VfsFullIndexingService {
       readonly chunks: TextChunk[];
       readonly transcriptMetadata: string | null;
       readonly staleRowIds: string[];
+      readonly checkPublication: TextPublicationCheck;
     }
 
     const prepared: PreparedAdditionalUnit[] = [];
@@ -711,6 +765,7 @@ export class VfsFullIndexingService {
         chunks,
         transcriptMetadata,
         staleRowIds: this.unitTextSegmentRowIds(unit.id),
+        checkPublication: freezeTextPublication(this.db, resourceId, unit.id),
       });
     }
 
@@ -856,7 +911,7 @@ export class VfsFullIndexingService {
 
     const commitUnitsMetadata = async (unitsToCommit: readonly BuiltUnitBatch[]): Promise<BuiltUnitBatch[]> => {
       const committed: BuiltUnitBatch[] = [];
-      for (const built of unitsToCommit) {
+      for (const [index, built] of unitsToCommit.entries()) {
         try {
           this.syncSegmentMetadata(
             resourceId,
@@ -867,13 +922,17 @@ export class VfsFullIndexingService {
             profile.id,
             built.generation,
             built.prepared.transcriptMetadata,
-            'additional',
+            'additional', built.prepared.checkPublication,
           );
           committed.push(built);
           this.logger?.info(
             `[VfsFullIndexingService] Additional unit ${built.prepared.unit.id} indexed: ${built.rows.length} chunks, dim=${embeddingResult.embedding_dim}`,
           );
         } catch (error) {
+          if (error instanceof SupersededTextIndex) {
+            await this.discardSuperseded(resourceId, unitsToCommit.slice(index).flatMap(item => item.embeddingIds));
+            throw error;
+          }
           try {
             await this.lanceStore.discardUncommittedRows?.(
               MODALITY_TEXT, resourceId, built.embeddingIds,
@@ -984,7 +1043,15 @@ export class VfsFullIndexingService {
       throw new Error(`Failed to delete multimodal vectors for ${resourceId}: ${messageOf(error)}`);
     }
     await this.pipeline.deleteResourceIndex(resourceId);
-    purgeIndexArtifactsByResource(this.db, resourceId);
+    // A search issued after rebuild start can still read the old SQL segments
+    // while the vector store is busy. Notify again at the actual removal.
+    if (purgeIndexArtifactsByResource(this.db, resourceId) > 0) {
+      try {
+        this.events?.emit('vfs-index-progress', { type: 'index_cleared', resourceId });
+      } catch (error) {
+        this.logger?.warn(`[VfsFullIndexingService] Failed to notify index removal: ${messageOf(error)}`);
+      }
+    }
     try {
       refreshCountsFromSegments(this.db);
     } catch (refreshError) {
@@ -996,6 +1063,7 @@ export class VfsFullIndexingService {
 
   prepareUnitsWithoutEmbedding(limit: number): number {
     if (limit <= 0) return 0;
+    this.recoverLegacyBatch();
     const candidates = listPrepareCandidateStamps(this.db, limit);
     const pending: Array<{ id: string; stamp: string }> = [];
     for (const candidate of candidates) {
@@ -1026,7 +1094,18 @@ export class VfsFullIndexingService {
     return prepared;
   }
 
+  private legacyScanComplete = false;
+  private recoverLegacyBatch(): void {
+    // Hosts without a startup finalizer also recover; a large library drains
+    // incrementally. Stop scanning after the last page instead of polling forever.
+    if (!this.legacyScanComplete) this.legacyScanComplete = recoverLegacyMemoryIndexes(this.db) < 64;
+  }
+
+  /** The host is releasing the embedding and VFS providers. */
+  markExiting(): void { this.shutdown.abort(); }
+
   async processPendingBatch(batchSize: number): Promise<[number, number]> {
+    this.recoverLegacyBatch();
     if (!this.vectorIndexAvailable()) return [0, 0];
     try {
       await this.drainLanceOrphanQueue(200);
@@ -1034,6 +1113,7 @@ export class VfsFullIndexingService {
       this.logger?.warn(`[VfsFullIndexingService] drain_lance_orphan_queue failed: ${messageOf(drainError)}`);
     }
     const config = getIndexingConfig(this.db);
+    if (this.shutdown.signal.aborted) return [0, 0];
     const pending = claimPendingResources(this.db, batchSize, config.maxRetries);
     if (pending.length === 0) return [0, 0];
     const concurrency = Math.max(1, config.maxConcurrent);
@@ -1046,11 +1126,17 @@ export class VfsFullIndexingService {
         const current = pending[index];
         index += 1;
         if (current === undefined) break;
+        if (this.shutdown.signal.aborted) {
+          // Only release unstarted claims. A newer edit may have disabled the resource.
+          if (getIndexState(this.db, current)?.state === INDEX_STATE_INDEXING) markPending(this.db, current);
+          continue;
+        }
         try {
           const [count] = await this.indexResourceWithOptions(current, null, null, false, true);
           success += 1;
           this.logger?.info(`[VfsFullIndexingService] Indexed ${current} (${count} chunks)`);
         } catch (indexError) {
+          if (this.shutdown.signal.aborted) continue;
           this.logger?.warn(`[VfsFullIndexingService] Failed to index ${current}: ${messageOf(indexError)}`);
           failed += 1;
         }

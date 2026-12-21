@@ -2,10 +2,12 @@ import React from 'react';
 import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const sourceWindows = vi.hoisted(() => ({} as Record<string, { typeId: string }>));
+
 const { invokeMock, showGlobalNotificationMock, launch, activate, isEnabled, getApp, getCurrentSessionId, openChatSessionMock, launchNewChatSessionMock, resourceTypeToAppTypeIdMock } = vi.hoisted(() => ({
-  invokeMock: vi.fn(),
+  invokeMock: vi.fn().mockResolvedValue({ status: 'active' }),
   showGlobalNotificationMock: vi.fn(),
-  launch: vi.fn(),
+  launch: vi.fn(() => 'win_reader'),
   activate: vi.fn(async () => true),
   isEnabled: vi.fn(() => true),
   getApp: vi.fn((typeId: string) =>
@@ -21,7 +23,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 vi.mock('../../core/workbenchBus', () => ({ workbenchBus: { launch, activate, isEnabled } }));
 vi.mock('../../core/appRegistry', () => ({ appRegistry: { get: getApp } }));
 vi.mock('../../core/windowStore', () => ({
-  useWindowStore: { getState: () => ({ windows: {}, focusStack: [], focusWindow: vi.fn() }) },
+  useWindowStore: { getState: () => ({
+    windows: { ...sourceWindows, win_reader: { typeId: 'file-preview' } },
+    focusStack: ['win_reader'], focusWindow: vi.fn(),
+  }) },
 }));
 vi.mock('../../apps/notes/workspaceRegistry', () => ({ requestWorkspaceResource: vi.fn(async () => 'w') }));
 vi.mock('../../apps/content/typeMap', () => ({
@@ -32,9 +37,9 @@ vi.mock('../../apps/chat/newSession', () => ({
   launchNewChatSession: launchNewChatSessionMock,
   openChatSession: openChatSessionMock,
 }));
-vi.mock('../../apps/chat/register', () => ({ CHAT_APP_TYPE_ID: 'chat' }));
+vi.mock('../../apps/chat/register', () => ({ CHAT_APP_TYPE_ID: 'chat', CHAT_SESSION_APP_TYPE_ID: 'chat-session' }));
 vi.mock('@/features/chat/core/session/sessionManager', () => ({
-  sessionManager: { getCurrentSessionId },
+  sessionManager: { subscribe: () => () => {}, getCurrentSessionId },
 }));
 vi.mock('../../hooks/useWorkbenchA11y', () => ({ announceWorkbench: vi.fn() }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: showGlobalNotificationMock }));
@@ -45,7 +50,7 @@ import WorkbenchEventBridge from '../WorkbenchEventBridge';
 
 afterEach(() => {
   cleanup();
-  invokeMock.mockReset();
+  invokeMock.mockReset().mockResolvedValue({ status: 'active' });
   showGlobalNotificationMock.mockReset();
   launch.mockReset();
   activate.mockClear();
@@ -78,11 +83,11 @@ describe('WorkbenchEventBridge classic navigation events (previously dead in wor
     expect(launch).toHaveBeenCalledWith(expect.objectContaining({ typeId: 'settings' }));
   });
 
-  it('opens the resource window for NAVIGATE_TO_VIEW{openResource} and ignores plain view switches', () => {
+  it('opens the resource window for NAVIGATE_TO_VIEW{openResource} and ignores plain view switches', async () => {
     render(<WorkbenchEventBridge />);
     fire('NAVIGATE_TO_VIEW', { view: 'learning-hub' });
     expect(launch).not.toHaveBeenCalled();
-    fire('NAVIGATE_TO_VIEW', { view: 'learning-hub', openResource: '/tb_42' });
+    await act(async () => { fire('NAVIGATE_TO_VIEW', { view: 'learning-hub', openResource: '/tb_42' }); });
     expect(launch).toHaveBeenCalledWith(expect.objectContaining({ instanceKey: 'tb_42' }));
   });
 
@@ -132,6 +137,15 @@ describe('WorkbenchEventBridge classic navigation events (previously dead in wor
     expect(launch).not.toHaveBeenCalled();
   });
 
+  it.each([null, 'sess_existing'])('leaves append-to-draft delivery to the chat page (current %s)', (sessionId) => {
+    getCurrentSessionId.mockReturnValue(sessionId);
+    render(<WorkbenchEventBridge />);
+    fire('CHAT_V2_SET_INPUT', { content: '教材原文', appendToDraft: true });
+    expect(activate).not.toHaveBeenCalled();
+    expect(openChatSessionMock).not.toHaveBeenCalled();
+    expect(launchNewChatSessionMock).not.toHaveBeenCalled();
+  });
+
   it('opens the chat window with fallbackLaunch when CHAT_V2_SET_INPUT arrives with a closed chat window', () => {
     getCurrentSessionId.mockReturnValue('sess_existing');
     render(<WorkbenchEventBridge />);
@@ -168,7 +182,7 @@ describe('WorkbenchEventBridge pdf-ref:open (sole handler for known resource ids
     }
   });
 
-  it('opens one reader window and re-sends the page jump until the reader acknowledges it', () => {
+  it('opens one reader window and re-sends the page jump until the reader acknowledges it', async () => {
     vi.useFakeTimers();
     try {
       const focuses: Array<{ sourceId?: string; pageNumber?: number; quote?: string; acknowledge?: (ok: boolean) => void }> = [];
@@ -179,7 +193,7 @@ describe('WorkbenchEventBridge pdf-ref:open (sole handler for known resource ids
       });
       render(<WorkbenchEventBridge />);
 
-      act(() => {
+      await act(async () => {
         document.dispatchEvent(new CustomEvent('pdf-ref:open', { detail: { sourceId: 'tb_42', pageNumber: 12, quote: '特征值' } }));
       });
       act(() => { vi.advanceTimersByTime(0); });
@@ -233,6 +247,7 @@ describe('WorkbenchEventBridge pdf-ref:open (sole handler for known resource ids
 
   it('launches file-preview (not legacy file) with beside placement for att_* PDF citations', () => {
     vi.useFakeTimers();
+    sourceWindows.win_chat = { typeId: 'chat' };
     try {
       resourceTypeToAppTypeIdMock.mockImplementation((type: string) =>
         type === 'file' || type === 'textbook' || type === 'image' ? 'file-preview' : null,
@@ -254,6 +269,7 @@ describe('WorkbenchEventBridge pdf-ref:open (sole handler for known resource ids
         placement: { mode: 'beside', anchorWindowId: 'win_chat' },
       }));
     } finally {
+      delete sourceWindows.win_chat;
       vi.useRealTimers();
     }
   });

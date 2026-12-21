@@ -393,7 +393,7 @@ export function useCanvasCameraRequests(params: {
   hasFitViewRef: React.MutableRefObject<boolean>;
   prevFocusedNodeIdRef: React.MutableRefObject<string | null>;
   reactFlowInstance: ReactFlowInstance;
-  fitVisibleNodes: (duration: number, padding?: number) => boolean;
+  fitVisibleNodes: (duration: number) => boolean;
 }) {
   const {
     nodesRef,

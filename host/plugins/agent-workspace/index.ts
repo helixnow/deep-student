@@ -87,6 +87,7 @@ export default definePlugin({
     ctx.provide('agentVfsResolver', {
       resolveVfsRefToBlocks: async (ref, multimodal) => vfsResolver().resolveVfsRefToBlocks(ref, multimodal),
       resolveVfsRefToContent: async (ref, multimodal) => vfsResolver().resolveVfsRefToContent(ref, multimodal),
+      resolveContextRefDataToMembers: async (data, multimodal) => vfsResolver().resolveContextRefDataToMembers(data, multimodal),
       resolveContextRefDataToBlocks: async (data, multimodal) => vfsResolver().resolveContextRefDataToBlocks(data, multimodal),
       resolveContextRefDataToContent: async (data, multimodal) => vfsResolver().resolveContextRefDataToContent(data, multimodal),
     } satisfies AgentVfsResolver);

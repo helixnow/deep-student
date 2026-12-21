@@ -3,8 +3,7 @@
  * (`media_library_list`) and notes generated from one media resource
  * (`media_related_notes`).
  *
- * Transcript running state comes from the (unmigrated) media task registry, so
- * callers pass `isRunning`; the command uses `false` until that service exists.
+ * Transcript running state comes from the same scheduler as media_transcript_get.
  */
 import type { VfsDatabase } from '../../vfs/api.ts';
 import {

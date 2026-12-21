@@ -6,6 +6,7 @@
   },
   "input_section": {
     "title": "Student Essay",
+    "revised": "Revised draft (ungraded)",
     "placeholder": "Enter or paste the essay to be graded...",
     "drag_hint": "Drag and drop images for OCR recognition"
   },

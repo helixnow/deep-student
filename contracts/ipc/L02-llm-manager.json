@@ -555,6 +555,11 @@
           "key": "resumeVendor",
           "optional": true,
           "schema": { "$ref": "#/$defs/ByokResumeVendor" }
+        },
+        {
+          "key": "base",
+          "optional": true,
+          "schema": { "$ref": "#/$defs/ModelAssignments__De" }
         }
       ],
       "injected": [
@@ -596,6 +601,11 @@
           "key": "resumeVendor",
           "optional": true,
           "schema": { "$ref": "#/$defs/ByokResumeVendor" }
+        },
+        {
+          "key": "base",
+          "optional": true,
+          "schema": { "type": "array", "items": { "$ref": "#/$defs/ModelProfile__De" } }
         }
       ],
       "injected": [
@@ -632,6 +642,11 @@
             }
           },
           "optional": false
+        },
+        {
+          "key": "base",
+          "optional": true,
+          "schema": { "type": "array", "items": { "$ref": "#/$defs/VendorConfig__De" } }
         }
       ],
       "injected": [

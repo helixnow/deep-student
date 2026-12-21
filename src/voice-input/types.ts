@@ -44,12 +44,16 @@ export interface VoiceInputHistoryEntry {
 
 export interface VoiceInputTarget {
   id: string;
+  isAvailable?: () => boolean;
+  /** Capture the draft before requesting microphone access. Moving the caret is allowed. */
+  captureDraftGuard?: () => () => boolean;
   insertTranscript: (text: string, mode: VoiceInputInsertMode) => Promise<boolean> | boolean;
   ownsNode?: (node: Node | null) => boolean;
 }
 
 export interface VoiceInputTranscriptRequest {
   blob: Blob;
+  signal?: AbortSignal;
   mimeType: string;
   providerId: string;
   model: string;

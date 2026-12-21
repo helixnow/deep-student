@@ -17,6 +17,8 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
+import { useApprovalInput } from '@/hooks/useApprovalInput';
+import { approvalViewKey, useApprovalSubmission } from '@/hooks/useApprovalSubmission';
 import { ApprovalTargetDetails } from './ApprovalTargetDetails';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
@@ -35,6 +37,7 @@ import {
   formatCompactWorkspacePath,
   resolveAgentDisplayName,
   type MeshApprovalDecision,
+  type MeshPendingApproval,
   type MeshThreadState,
 } from '../types';
 import {
@@ -46,6 +49,7 @@ import {
 
 export interface InlineExternalTurnCardProps {
   thread: MeshThreadState;
+  onAddToInput?: (prompt: string) => void;
   className?: string;
 }
 
@@ -82,8 +86,80 @@ function splitStreamSegments(raw: string): TextSegment[] {
   return segments;
 }
 
+function InlineApproval({ threadId, approval }: { threadId: string; approval: MeshPendingApproval }) {
+  const { t } = useTranslation(['agentMesh']);
+  const { phase, submission } = useApprovalSubmission(approval, threadId);
+  const handleApprovalDecision = async (decision: MeshApprovalDecision) => {
+    if (!submission.start()) return;
+    const delivered = await respondApproval({ threadId, requestId: approval.requestId, decision }).catch(() => false);
+    submission.finish(delivered);
+    if (!delivered && submission.isVisible()) {
+      showGlobalNotification('error', t('agentMesh:approvalBar.notDelivered'));
+    }
+  };
+  const inputHandlers = useApprovalInput(() => void handleApprovalDecision('deny'));
+  if (phase === 'sent') return null;
+  const approvalSubmitting = phase === 'sending';
+  return (
+    <div
+      {...inputHandlers}
+      role="group"
+      aria-busy={approvalSubmitting || undefined}
+      data-testid="external-turn-approval-bar"
+      className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/35 bg-warning/10 px-3 py-2"
+    >
+      <div className="min-w-0 flex-[1_1_12rem] space-y-0.5">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+          <ShieldWarning size={14} className="shrink-0 text-warning" weight="duotone" />
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            {t('agentMesh:inlineCard.approvalTitle', {
+              tool: approval.toolName,
+              defaultValue: '请求执行 {{tool}}',
+            })}
+          </span>
+        </div>
+        <ApprovalTargetDetails approval={approval} />
+      </div>
+
+      <div className="flex min-w-0 max-w-full items-stretch gap-1">
+        <DsButton
+          variant="primary"
+          size="sm"
+          disabled={approvalSubmitting}
+          data-testid="external-approval-allow-once"
+          onClick={() => void handleApprovalDecision('allow_once')}
+          className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !px-1.5 py-1 !text-xs leading-tight [overflow-wrap:anywhere]"
+        >
+          {t('agentMesh:inlineCard.allowOnce', { defaultValue: '允许一次' })}
+        </DsButton>
+        <DsButton
+          variant="outline"
+          size="sm"
+          disabled={approvalSubmitting}
+          data-testid="external-approval-allow-session"
+          onClick={() => void handleApprovalDecision('allow_session')}
+          className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !px-1.5 py-1 !text-xs leading-tight [overflow-wrap:anywhere]"
+        >
+          {t('agentMesh:inlineCard.allowSession', { defaultValue: '本会话允许' })}
+        </DsButton>
+        <DsButton
+          variant="ghost"
+          size="sm"
+          disabled={approvalSubmitting}
+          data-testid="external-approval-deny"
+          onClick={() => void handleApprovalDecision('deny')}
+          className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !px-1 py-1 !text-xs leading-tight text-destructive hover:bg-destructive/10"
+        >
+          {t('agentMesh:inlineCard.deny', { defaultValue: '拒绝' })}
+        </DsButton>
+      </div>
+    </div>
+  );
+}
+
 export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
   thread,
+  onAddToInput,
   className,
 }) => {
   const { t } = useTranslation(['agentMesh']);
@@ -91,7 +167,7 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
   const [subagentsExpanded, setSubagentsExpanded] = useState(false);
   const [diffFilesExpanded, setDiffFilesExpanded] = useState(false);
   const [reverting, setReverting] = useState(false);
-  const [approvalSubmitting, setApprovalSubmitting] = useState(false);
+  const [failedStop, setFailedStop] = useState<MeshThreadState | null>(null);
   const [controlSubmitting, setControlSubmitting] = useState(false);
 
   const agentLabel = useMemo(
@@ -119,23 +195,6 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
   const checkpointId = thread.lastCheckpointId ?? thread.diffSummary?.checkpointId;
   const isReverted = Boolean(thread.revertedAt);
 
-  const handleApprovalDecision = async (decision: MeshApprovalDecision) => {
-    if (!thread.pendingApproval || approvalSubmitting) return;
-    setApprovalSubmitting(true);
-    try {
-      const delivered = await respondApproval({
-        threadId: thread.threadId,
-        requestId: thread.pendingApproval.requestId,
-        decision,
-      });
-      if (!delivered) showGlobalNotification('error', t('agentMesh:approvalBar.notDelivered'));
-    } catch (err) {
-      showGlobalNotification('error', await resolveErrorMessage(err));
-    } finally {
-      setApprovalSubmitting(false);
-    }
-  };
-
   const handleRevert = async () => {
     if (!checkpointId || reverting || isReverted) return;
     setReverting(true);
@@ -157,11 +216,14 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
     if (controlSubmitting) return;
     setControlSubmitting(true);
     try {
-      await setHumanControlled({
+      const accepted = await setHumanControlled({
         threadId: thread.threadId,
         chatSessionId: thread.chatSessionId,
         humanControlled: !thread.humanControlled,
       });
+      if (!accepted) {
+        showGlobalNotification('error', t('agentMesh:capsule.controlFailed', { defaultValue: '未能更改任务状态。请检查当前任务后重试。' }));
+      }
     } catch (err) {
       showGlobalNotification('error', await resolveErrorMessage(err));
     } finally {
@@ -172,13 +234,15 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
   const handleInterrupt = async () => {
     if (controlSubmitting) return;
     setControlSubmitting(true);
+    setFailedStop(null);
     try {
-      await interruptTurn({
+      const stopped = await interruptTurn({
         threadId: thread.threadId,
         chatSessionId: thread.chatSessionId,
       });
-    } catch (err) {
-      showGlobalNotification('error', await resolveErrorMessage(err));
+      if (!stopped) setFailedStop(thread);
+    } catch {
+      setFailedStop(thread);
     } finally {
       setControlSubmitting(false);
     }
@@ -195,8 +259,10 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
       files: fileList,
       defaultValue: `请结合刚才 ${agentLabel} 的代码改动（${fileList}），帮我总结核心实现原理，并指出值得记入笔记或制成闪卡的要点。`,
     });
+    if (onAddToInput) return onAddToInput(prompt);
     dispatchAppEvent(APP_EVENTS.CHAT_V2_SET_INPUT, {
       content: prompt,
+      appendToDraft: true,
     });
   };
 
@@ -373,67 +439,22 @@ export const InlineExternalTurnCard: React.FC<InlineExternalTurnCardProps> = ({
       )}
 
       {/* Error feedback */}
-      {thread.errorMessage && (
+      {(thread.errorMessage || failedStop === thread) && (
         <div
           role="alert"
           className="mt-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
         >
-          {thread.errorMessage}
+          {thread.errorMessage || t('agentMesh:inlineCard.stopFailed', { defaultValue: '未能停止当前任务。请检查任务状态后重试。' })}
         </div>
       )}
 
       {/* Inline Approval Prompt when status === 'waiting_approval' */}
       {thread.status === 'waiting_approval' && thread.pendingApproval && (
-        <div
-          data-testid="external-turn-approval-bar"
-          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/35 bg-warning/10 px-3 py-2"
-        >
-          <div className="min-w-0 flex-[1_1_12rem] space-y-0.5">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-              <ShieldWarning size={14} className="shrink-0 text-warning" weight="duotone" />
-              <span className="min-w-0 [overflow-wrap:anywhere]">
-                {t('agentMesh:inlineCard.approvalTitle', {
-                  tool: thread.pendingApproval.toolName,
-                  defaultValue: '请求执行 {{tool}}',
-                })}
-              </span>
-            </div>
-            <ApprovalTargetDetails approval={thread.pendingApproval} />
-          </div>
-
-          <div className="flex min-w-0 max-w-full items-stretch gap-1">
-            <DsButton
-              variant="primary"
-              size="sm"
-              disabled={approvalSubmitting}
-              data-testid="external-approval-allow-once"
-              onClick={() => void handleApprovalDecision('allow_once')}
-              className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !px-1.5 py-1 !text-xs leading-tight [overflow-wrap:anywhere]"
-            >
-              {t('agentMesh:inlineCard.allowOnce', { defaultValue: '允许一次' })}
-            </DsButton>
-            <DsButton
-              variant="outline"
-              size="sm"
-              disabled={approvalSubmitting}
-              data-testid="external-approval-allow-session"
-              onClick={() => void handleApprovalDecision('allow_session')}
-              className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !shrink !whitespace-normal !px-1.5 py-1 !text-xs leading-tight [overflow-wrap:anywhere]"
-            >
-              {t('agentMesh:inlineCard.allowSession', { defaultValue: '本会话允许' })}
-            </DsButton>
-            <DsButton
-              variant="ghost"
-              size="sm"
-              disabled={approvalSubmitting}
-              data-testid="external-approval-deny"
-              onClick={() => void handleApprovalDecision('deny')}
-              className="!h-auto min-h-7 min-w-[var(--touch-target-size)] !px-1 py-1 !text-xs leading-tight text-destructive hover:bg-destructive/10"
-            >
-              {t('agentMesh:inlineCard.deny', { defaultValue: '拒绝' })}
-            </DsButton>
-          </div>
-        </div>
+        <InlineApproval
+          key={approvalViewKey(thread.chatSessionId, thread.threadId, thread.pendingApproval)}
+          threadId={thread.threadId}
+          approval={thread.pendingApproval}
+        />
       )}
 
       {/* Expandable file diff summary list */}

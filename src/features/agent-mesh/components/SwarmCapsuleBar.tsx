@@ -10,6 +10,7 @@ import {
   WarningCircle,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { cn } from '@/lib/utils';
 import { useAgentMeshWorkbenchStore } from '../workbenchBridge';
 import type {
@@ -102,6 +103,7 @@ export const SwarmCapsuleBar: React.FC<SwarmCapsuleBarProps> = ({ sessionId, cla
   );
 
   const sid = sessionId ?? '';
+  const pausePending = useAgentMeshWorkbenchStore((s) => s.pausePendingBySession[sid]);
   const swarm = useAgentMeshWorkbenchStore((s) => (sid ? s.swarmBySession[sid] : undefined));
   const members = useAgentMeshWorkbenchStore((s) => (sid ? s.membersBySession[sid] ?? EMPTY_MEMBERS : EMPTY_MEMBERS));
   const board = useAgentMeshWorkbenchStore((s) => (sid ? s.boardBySession[sid] ?? EMPTY_BOARD : EMPTY_BOARD));
@@ -166,6 +168,11 @@ export const SwarmCapsuleBar: React.FC<SwarmCapsuleBarProps> = ({ sessionId, cla
 
   if (!isActive || !sid) return null;
 
+  const reportFailure = () => {
+    if (useAgentMeshWorkbenchStore.getState().swarmBySession[sid] === swarm) {
+      showGlobalNotification('error', tr('capsule.controlFailed', '未能更改任务状态。请检查当前任务后重试。'));
+    }
+  };
   const isPaused = swarm?.status === 'paused';
   const isTripped = Boolean(swarm?.circuitBreakerTripped);
   const boardCount = Math.max(board.length, swarm?.headSeq ?? 0);
@@ -266,7 +273,9 @@ export const SwarmCapsuleBar: React.FC<SwarmCapsuleBarProps> = ({ sessionId, cla
               variant="ghost"
               size="sm"
               data-testid="swarm-capsule-reset-breaker"
-              onClick={() => void resumeCircuitBreaker(sid)}
+              disabled={pausePending}
+              aria-busy={pausePending || undefined}
+              onClick={() => void resumeCircuitBreaker(sid).catch(reportFailure)}
               className="h-6 px-2 text-2xs font-medium text-warning hover:text-foreground"
             >
               {tr('capsule.continueHops', '继续推进')}
@@ -278,7 +287,9 @@ export const SwarmCapsuleBar: React.FC<SwarmCapsuleBarProps> = ({ sessionId, cla
               variant="ghost"
               size="sm"
               data-testid="swarm-capsule-toggle-pause"
-              onClick={() => void toggleSwarmPause(sid)}
+              disabled={pausePending}
+              aria-busy={pausePending || undefined}
+              onClick={() => void toggleSwarmPause(sid).catch(reportFailure)}
               className="h-6 px-2 text-2xs"
             >
               {isPaused ? (
@@ -348,7 +359,7 @@ export const SwarmCapsuleBar: React.FC<SwarmCapsuleBarProps> = ({ sessionId, cla
                             chatSessionId: sid,
                             rosterName: member.rosterName,
                             threadId: member.threadId ?? undefined,
-                          })
+                          }).catch(reportFailure)
                         }
                         className="!h-5 !px-1.5 text-2xs text-muted-foreground hover:text-destructive"
                       >
@@ -365,7 +376,7 @@ export const SwarmCapsuleBar: React.FC<SwarmCapsuleBarProps> = ({ sessionId, cla
                           rosterName: member.rosterName,
                           threadId: member.threadId ?? undefined,
                           humanControlled: !member.humanControlled,
-                        })
+                        }).catch(reportFailure)
                       }
                       className={cn(
                         '!h-5 !px-1.5 text-2xs text-muted-foreground hover:text-foreground',

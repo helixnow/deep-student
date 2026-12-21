@@ -53,7 +53,7 @@ vi.mock('@/utils/systemNotification', () => ({ sendSystemNotification: vi.fn() }
 
 import { GlobalPomodoroWidget } from '../GlobalPomodoroWidget';
 import { PomodoroMiniWindow } from '../PomodoroMiniWindow';
-import { EVT_MINI_COMMAND, EVT_MINI_READY } from '../../miniWindow';
+import { EVT_MINI_COMMAND, EVT_MINI_READY, EVT_MINI_STATE, type PomodoroMiniState } from '../../miniWindow';
 import {
   POMODORO_SETTINGS_KEY,
   syncPomodoroSettingsFromBackend,
@@ -109,6 +109,24 @@ describe('GlobalPomodoroWidget & Pomodoro settings backend sync', () => {
     mocks.isWebUiShell.mockReturnValue(false);
     rerender(<GlobalPomodoroWidget />);
     expect(container.querySelector('[aria-label="pomodoro.controls.popOut"]')).not.toBeNull();
+  });
+
+  it('ignores delayed mini window commands for the previous task and only finishes a live stopwatch', async () => {
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    usePomodoroStore.getState().stop(false);
+    usePomodoroStore.getState().start('new', 'Next task');
+    render(<GlobalPomodoroWidget workbenchActive />);
+    await waitFor(() => expect(mocks.listeners.has(EVT_MINI_COMMAND)).toBe(true));
+    await act(async () => { await mocks.emit(EVT_MINI_READY, {}); });
+    const phase = mocks.emit.mock.calls.slice().reverse().find(([name]) => name === EVT_MINI_STATE)?.[1] as PomodoroMiniState;
+    expect(phase.phaseKey).toBeTruthy();
+    await act(async () => { await mocks.emit(EVT_MINI_COMMAND, { action: 'stop', phaseKey: 'old' }); });
+    expect(usePomodoroStore.getState().currentTaskId).toBe('new');
+    await act(async () => { await mocks.emit(EVT_MINI_COMMAND, { action: 'finish' }); });
+    expect(usePomodoroStore.getState().mode).toBe('work');
+    await act(async () => { await mocks.emit(EVT_MINI_COMMAND, { action: 'pause', phaseKey: phase.phaseKey }); });
+    expect(usePomodoroStore.getState().status).toBe('paused');
+    act(() => usePomodoroStore.getState().stop(false));
   });
 
   it('mirrors updateSettings to backend pomodoro.settings and hydrates remote settings', async () => {
@@ -167,6 +185,39 @@ describe('GlobalPomodoroWidget & Pomodoro settings backend sync', () => {
     });
     await act(async () => { await mocks.emit(EVT_MINI_COMMAND, oldCommand); });
     expect(usePomodoroStore.getState()).toMatchObject({ currentTaskId: 'task-2', status: 'paused' });
+  });
+
+  it('ignores a delayed resume from an earlier pause in the same work session', async () => {
+    await openMini();
+    fireEvent.click(screen.getByLabelText('pomodoro.controls.resume'));
+    const resume = mocks.emit.mock.calls.find(([name]) => name === EVT_MINI_COMMAND)?.[1];
+    expect(resume).toBeDefined();
+    act(() => {
+      const timer = usePomodoroStore.getState;
+      usePomodoroStore.setState({ phaseEndsAt: timer().phaseEndsAt! - 5000 });
+      timer().pause();
+    });
+    await act(async () => { await mocks.emit(EVT_MINI_COMMAND, resume); });
+    expect(usePomodoroStore.getState()).toMatchObject({ status: 'paused', timeLeft: 1195 });
+  });
+
+  it('updates the mini window on another window’s storage change and ignores older event payloads', async () => {
+    await openMini();
+    const key = 'pomodoro-storage';
+    const oldValue = localStorage.getItem(key)!;
+    const persisted = JSON.parse(oldValue);
+    persisted.state.timeLeft = 765;
+    persisted.state.currentTaskTitle = 'Geometry';
+    localStorage.setItem(key, JSON.stringify(persisted));
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: 'irrelevant' }));
+    });
+    expect(usePomodoroStore.getState().timeLeft).toBe(1200);
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue: oldValue }));
+    });
+    expect(usePomodoroStore.getState().timeLeft).toBe(765);
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '49');
   });
 
   it('accepts one stopwatch finish and ignores repeated finish commands during the break', async () => {

@@ -107,20 +107,36 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
   const [dropTarget, setDropTarget] = useState<{ key: string; position: TabDropPosition } | null>(null);
   const [overflowOpen, setOverflowOpen] = useState(false);
 
-  useEffect(() => {
-    const active = stripRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
-    active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  useLayoutEffect(() => {
+    const strip = stripRef.current;
+    const active = strip?.querySelector<HTMLElement>('.notes-tab[data-active="true"]');
+    if (!strip || !active) return;
+
+    // Keep the close button in view too. Scrolling just the strip leaves split panes in place.
+    const reveal = () => {
+      if (!strip.clientWidth || strip.scrollWidth <= strip.clientWidth) return;
+      const bounds = strip.getBoundingClientRect();
+      const tab = active.getBoundingClientRect();
+      if (tab.left < bounds.left) strip.scrollLeft += tab.left - bounds.left;
+      else if (tab.right > bounds.right) strip.scrollLeft += tab.right - bounds.right;
+    };
+    reveal();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    return () => observer.disconnect();
   }, [activeKey, tabs.length]);
 
   useEffect(() => {
     const strip = stripRef.current;
     if (!strip) return;
     const onWheel = (event: WheelEvent) => {
-      if (strip.scrollWidth <= strip.clientWidth) return;
+      if (event.ctrlKey || event.metaKey || strip.scrollWidth <= strip.clientWidth) return;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? strip.clientWidth : 1;
       const delta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
       if (delta === 0) return;
       event.preventDefault();
-      strip.scrollLeft += delta;
+      strip.scrollLeft += delta * unit;
     };
     strip.addEventListener('wheel', onWheel, { passive: false });
     return () => strip.removeEventListener('wheel', onWheel);
@@ -132,7 +148,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({
       ?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
     if (!buttons?.length) return;
     const button = buttons.item((index + buttons.length) % buttons.length);
-    button?.focus();
+    button?.focus({ preventScroll: true });
     button?.click();
   };
 

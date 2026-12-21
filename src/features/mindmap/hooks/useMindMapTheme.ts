@@ -8,7 +8,7 @@
  */
 
 import { createContext, useCallback, useContext, useMemo, useRef, useSyncExternalStore } from 'react';
-import * as XyFlowNamespace from '@xyflow/react';
+import { useViewportStore } from '@xyflow/react';
 import i18next, { type TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { StyleRegistry } from '../registry/StyleRegistry';
@@ -38,39 +38,6 @@ const subscribe = (listener: () => void) => StyleRegistry.subscribe(listener);
 
 // SSR / 测试环境下 document 不可用时的保守快照
 const getServerDarkSnapshot = () => false;
-
-type RfZoomState = { transform?: [number, number, number] };
-type RfUseStoreFn = (selector: (s: RfZoomState) => boolean) => unknown;
-
-const selectIsFarZoom = (s: RfZoomState): boolean =>
-  typeof s?.transform?.[2] === 'number' ? s.transform[2] < FAR_ZOOM_THRESHOLD : false;
-
-function getOptionalRfUseStore(): RfUseStoreFn | null {
-  try {
-    const candidate = (XyFlowNamespace as Record<string, unknown>)['useStore'];
-    return typeof candidate === 'function' ? (candidate as RfUseStoreFn) : null;
-  } catch {
-    return null;
-  }
-}
-
-function useRfCanvasFarZoom(override?: boolean): boolean {
-  const rfUseStore = getOptionalRfUseStore();
-  let storeValue: unknown = false;
-  if (rfUseStore) {
-    try {
-      storeValue = rfUseStore(selectIsFarZoom);
-    } catch {
-      storeValue = false;
-    }
-  }
-  if (typeof override === 'boolean') return override;
-  if (typeof storeValue === 'boolean') return storeValue;
-  if (Array.isArray(storeValue) && typeof storeValue[2] === 'number') {
-    return storeValue[2] < FAR_ZOOM_THRESHOLD;
-  }
-  return false;
-}
 
 /** 读取当前画布是否处于远景鸟瞰缩放（zoom < 0.45），零节点级 Store 订阅 */
 export function useMindMapFarZoom(override?: boolean): boolean {
@@ -287,7 +254,7 @@ export function useStableCanvasThemeContext(
 ): MindMapThemeContextValue {
   const { t } = useTranslation('mindmap');
   const translate = t as unknown as MindMapTranslateFn;
-  const isFarZoom = useRfCanvasFarZoom(isFarZoomOverride);
+  const isFarZoom = useViewportStore(s => isFarZoomOverride ?? (s.transform[2] < FAR_ZOOM_THRESHOLD));
   const usesCanvasCssVars = Boolean(theme && !theme.useBranchPalette);
   const stableRef = useRef<MindMapThemeContextValue | null>(null);
   return useMemo<MindMapThemeContextValue>(() => {

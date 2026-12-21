@@ -174,7 +174,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
       if (!canvas || !id || state.editingNodeId || state.editingNoteNodeId || state.mindmapId !== prev.mindmapId) return;
       const restoreFocus = () => {
         const active = document.activeElement as HTMLElement | null;
-        if (active && active !== document.body && active !== canvas &&
+        if (active && active !== document.body && active !== canvas && active !== canvas.closest('.mindmap-container') &&
             !(canvas.contains(active) && active.matches('.react-flow__node, [role="treeitem"]'))) return true;
         if (isBlockedByGlobalOverlay(active)) return true;
         const escaped = globalThis.CSS?.escape?.(id) ?? id.replace(/["\\]/g, '\\$&');
@@ -201,12 +201,22 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
       // A selected node survives a tab switch. It must not take keystrokes
       // from the workspace tab strip, another editor or another canvas.
       const canvas = containerRefRef.current?.current;
-      if (canvas && target instanceof Element && target !== canvas.ownerDocument.body && !canvas.contains(target)) {
-        return;
-      }
-      const tagName = target?.tagName ?? '';
       const isMod = e.metaKey || e.ctrlKey;
       const lowerKey = e.key.toLowerCase();
+      if (canvas && target instanceof Element && target !== canvas.ownerDocument.body && !canvas.contains(target)) {
+        // 空白点击或平移后焦点在文档外壳。Esc 关闭结构菜单后焦点回到工具栏按钮，
+        // 此时只允许本实例的保存快捷键，避免删除、输入等操作影响仍选中的节点。
+        const shell = canvas.closest('.mindmap-container');
+        const toolbarSave = isMod && lowerKey === 's' && !e.shiftKey && !e.altKey &&
+          shell && target.matches('.mm-toolbar button') && !target.isContentEditable &&
+          target.closest('.mindmap-container') === shell;
+        if (target !== shell && !toolbarSave) return;
+      }
+      const tagName = target?.tagName ?? '';
+      // 捕获阶段让原生按钮自行处理激活和焦点移动，避免 Enter、Tab 误建节点。
+      if (tagName === 'BUTTON' && !isMod && !e.altKey &&
+          (e.key === 'Enter' || e.key === ' ' || e.key === 'Tab') &&
+          target?.closest('.mm-canvas-touch-actions, .mm-canvas-breadcrumb, .mm-touch-location')) return;
       // Cmd/Ctrl+K 始终留给全局命令面板/应用搜索，导图画布绝不消费或产生副作用
       if (isMod && !e.altKey && !e.shiftKey && (lowerKey === 'k' || e.code === 'KeyK')) {
         return;
@@ -220,7 +230,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
 
       const storeState = storeApi.getState();
       const {
-        focusedNodeId,
+        focusedNodeId: activeNodeId,
         editingNodeId,
         editingNoteNodeId,
         selection,
@@ -229,6 +239,8 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
         revealedBlanks,
         viewRootId,
       } = storeState;
+      // 从空白处全选后无单节点焦点，以选区首项作为快捷键目标。
+      const focusedNodeId = activeNodeId ?? selection[0] ?? null;
 
       // 中文等 IME 组字键：在「选中节点 + 非编辑态 + 非输入控件 + 非背诵」时放行进入编辑，
       // 让 NodeContent 的 textarea 立即挂载聚焦承接后续组字；其它场景严格忽略，避免误触发快捷键。
@@ -298,12 +310,16 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
       if (e.key === 'Escape') {
         if (isTextInputContext || editingNodeId || editingNoteNodeId) return;
         if (isEscapeBlockedByOverlay(target)) return;
-        const hasEscapeTarget = reciteMode || !!focusedNodeId || selection.length > 0;
+        const hasEscapeTarget = reciteMode || storeState.touchMultiSelectMode || !!focusedNodeId || selection.length > 0;
         if (!hasEscapeTarget) return;
         e.preventDefault();
         handled();
         if (reciteMode) {
           storeState.setReciteMode(false);
+        } else if (storeState.touchMoveTargetPending) {
+          storeState.setTouchMoveTargetPending(false);
+        } else if (storeState.touchMultiSelectMode) {
+          storeState.setTouchMultiSelectMode(false);
         } else {
           storeState.setFocusedNodeId(null);
           storeState.setSelection([]);
@@ -725,10 +741,11 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
             e.preventDefault();
             handled();
             if (preferences.keymap === 'classic') {
-              const parent = viewRootId
-                ? (getCachedNodeIndex(root).parentById.get(viewRootId) ?? null)
-                : null;
-              storeState.setViewRootId(parent && parent.id !== root.id ? parent.id : null);
+              // 当前分支的父节点只在完整文档的索引中。
+              if (viewRootId) {
+                const parent = getCachedNodeIndex(document.root).parentById.get(viewRootId);
+                storeState.setViewRootId(parent?.id ?? null);
+              }
               return;
             }
             if (e.shiftKey) {
@@ -745,7 +762,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
             e.preventDefault();
             handled();
             if (preferences.keymap === 'classic') {
-              storeState.setViewRootId(focusedNodeId === root.id ? null : focusedNodeId);
+              if (focusedNodeId !== root.id) storeState.setViewRootId(focusedNodeId);
               return;
             }
             if (e.shiftKey) {

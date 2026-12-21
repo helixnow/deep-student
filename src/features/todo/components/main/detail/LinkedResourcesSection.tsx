@@ -82,7 +82,9 @@ export const LinkedResourcesSection: React.FC<{ item: TodoItem; onSaved: () => v
   }, [pickerOpen, query]);
 
   const save = useCallback((next: string[]) => {
-    void updateItem({ id: item.id, attachments: next }).then(onSaved);
+    void updateItem({ id: item.id, attachments: next }).then((saved) => {
+      if (saved !== false) onSaved();
+    });
   }, [item.id, onSaved, updateItem]);
 
   const add = useCallback((node: Pick<DstuNode, 'id' | 'name' | 'type'>) => {

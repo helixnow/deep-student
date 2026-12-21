@@ -13,6 +13,7 @@ export interface Reservation { key: string; ownerToken: string }
 const deleteExpiredQuery = defineQuery<[number, string]>(
   `DELETE FROM memory_write_idempotency
    WHERE created_at < ?1 AND event != ?2
+     AND substr(idempotency_key, 1, length('auto_extract_v2:')) != 'auto_extract_v2:'
      AND substr(idempotency_key, 1, length('compaction_flush:')) != 'compaction_flush:'`,
   { name: 'memory.idempotency.expire' });
 const getCachedQuery = defineQuery<[string, string], {

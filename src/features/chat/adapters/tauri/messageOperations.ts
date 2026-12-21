@@ -8,9 +8,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import i18n from 'i18next';
 import { addTypedEventListener } from '@/events';
-import { formatUserFacingErrorWithThinkingBudgetHint, getErrorMessage } from '@/utils/errorUtils';
+import { formatUserFacingErrorWithThinkingBudgetHint, getErrorDetails, getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { reportAdapterError } from '../errors/adapterErrorChannel';
+import { beginContinuation, rejectContinuation } from '../../core/store/continuation';
 import { resetBridgeState } from '../../core/middleware/eventBridge';
 // 🔧 优化：sessionManager 仅用于获取元数据，不再用于获取 Store 状态
 // 构造函数现在接收 storeApi 参数，消除了循环依赖的核心问题
@@ -30,6 +31,7 @@ import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import { normalizeStreamTerminalError } from './errors';
 import { ABORT_TIMEOUT_MS } from './streamLifecycle';
 import type { TauriAdapterHost } from './adapterHost';
+import { recoverDetachedStream } from './cancelAlignment';
 
 export const BROWSER_HANDBACK_RESUME_CHAT_EVENT = 'browser:handback-resume-chat';
 
@@ -186,22 +188,90 @@ export async function abortStream(host: TauriAdapterHost): Promise<void> {
   }
 }
 
-/** Stop the session even when a reload left the local message ID unknown. */
-export async function executeAbort(host: TauriAdapterHost): Promise<void> {
-  const messageId = host.getCurrentState().currentStreamingMessageId ?? '';
+// Retry and edit share the same cancellable wait. Before dispatch there is
+// no host stream to stop, and the store still owns its rollback snapshot.
+function prepareReplay(host: TauriAdapterHost) {
+  const generation = host.setupGeneration;
+  const lock = host.getCurrentState().messageOperationLock;
+  const cancelled = new Error('Replay preparation cancelled');
+  let cancel!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    cancel = () => {
+      release();
+      reject(cancelled);
+    };
+  });
+  host.cancelReplayPreparation = cancel;
+  const release = () => {
+    if (host.cancelReplayPreparation === cancel) host.cancelReplayPreparation = undefined;
+  };
+  return {
+    cancelled, release, lock,
+    wait: <T>(work: Promise<T>) => Promise.race([work, stopped]),
+    dispatch() {
+      if (host.setupGeneration !== generation || host.getCurrentState().messageOperationLock !== lock
+        || host.cancelReplayPreparation !== cancel) throw cancelled;
+      release();
+    },
+  };
+}
+
+/** False leaves the outcome to a pending terminal or local rollback. */
+export async function executeAbort(host: TauriAdapterHost): Promise<void | false> {
+  if (host.cancelReplayPreparation) {
+    host.cancelReplayPreparation();
+    return false;
+  }
+  // A completion on the session channel still needs the block channel's tail.
+  if (host.pendingStreamCompletion) return false;
+  const generation = host.setupGeneration;
+  const { currentStreamingMessageId, continuation } = host.getCurrentState();
+  const detached = typeof host.awaitingDetachedTerminal === 'object' ? host.awaitingDetachedTerminal : undefined;
+  const messageId = currentStreamingMessageId ?? detached?.messageId ?? '';
+  const expectation = host.streamExpectation;
+  const streamGeneration = expectation?.streamGeneration ?? continuation?.streamGeneration ?? detached?.streamGeneration;
+  const stillCurrent = () => {
+    const state = host.getCurrentState();
+    return generation === host.setupGeneration && host.isSessionRuntimeOwner()
+      && state.sessionStatus === 'aborting' && state.currentStreamingMessageId === currentStreamingMessageId
+      && state.continuation?.original === continuation?.original && !host.pendingStreamCompletion;
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
-      invoke('chat_v2_cancel_stream', { sessionId: host.sessionId, messageId }).catch(async (error: unknown) => {
-        // Completion can win the race with Stop.
+    return await Promise.race([
+      invoke<void>('chat_v2_cancel_stream', {
+        sessionId: host.sessionId, messageId,
+        ...(streamGeneration !== undefined ? { streamGeneration } : {}),
+        ...(continuation?.streamRequestId ? { streamRequestId: continuation.streamRequestId } : {}),
+      }).catch(async (error: unknown) => {
+        if (!stillCurrent()) return false as const;
         if (await invoke<boolean>('chat_v2_has_active_stream', { sessionId: host.sessionId }) !== false) throw error;
+        // Stop may reach the host before the continue command itself. The
+        // receipt will retry Stop with the same request id, never by session.
+        if (stillCurrent() && expectation?.unconfirmedEvents && expectation === host.streamExpectation) {
+          expectation.cancelAfterAck = true;
+          host.clearStreamExpectation(messageId);
+          return;
+        }
+        // Otherwise the host has finished. Its saved result is authoritative
+        // even if the terminal broadcast did not reach this listener.
+        if (stillCurrent() && messageId) await recoverDetachedStream(host, messageId);
+        else if (stillCurrent() && host.awaitingDetachedTerminal) {
+          // Older hosts can only tell us the session is now idle.
+          host.awaitingDetachedTerminal = false;
+          host.storeApi?.setState({ sessionStatus: 'idle' });
+        }
+        return false as const;
       }),
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => reject(new Error('Stream cancellation timed out')), ABORT_TIMEOUT_MS);
       }),
     ]);
   } catch (error) {
-    showGlobalNotification('error', i18n.t('chatV2:error.abortFailed'));
+    const current = sessionManager.getCurrentSessionId?.();
+    if (stillCurrent() && (!current || current === host.sessionId)) {
+      showGlobalNotification('error', i18n.t('chatV2:error.abortFailed'));
+    }
     throw error;
   } finally {
     clearTimeout(timer);
@@ -220,28 +290,25 @@ export async function executeRetry(
 ): Promise<RetryMessageResult> {
   console.log(LOG_PREFIX, 'Executing retry for message:', messageId, 'model override:', modelOverride);
 
-  const expectedFollowingIds = host.getCurrentState().messageOperationLock?.expectedFollowingIds;
+  const preparation = prepareReplay(host);
+  const expectedFollowingIds = preparation.lock?.expectedFollowingIds;
   try {
-    host.beginStreamExpectation(messageId);
-    // 🔧 修复：重置事件桥接状态（确保序列号从 0 开始，与 executeSendMessage 保持一致）
-    resetBridgeState(host.sessionId);
-
     const currentParams = host.getCurrentState().chatParams;
     const activeModelId = currentParams.model2OverrideId || currentParams.modelId;
-    await host.ensureModelMetadataReady(activeModelId);
+    await preparation.wait(host.ensureModelMetadataReady(activeModelId));
     const options = host.applyOriginalReplaySkillState(
       messageId,
-      await host.buildSendOptions(),
+      await preparation.wait(host.buildSendOptions()),
       host.getCurrentState().chatParams.selectedMcpServers,
     );
-    const validIds = await host.getValidChatModelIdSet();
-    await host.applyRuntimeModelSelection(options);
+    const validIds = await preparation.wait(host.getValidChatModelIdSet());
+    await preparation.wait(host.applyRuntimeModelSelection(options));
     if (modelOverride) {
       const trimmedOverride = modelOverride.trim();
       if (trimmedOverride && (validIds.size === 0 || validIds.has(trimmedOverride))) {
         options.modelId = trimmedOverride;
         options.model2OverrideId = trimmedOverride;
-        await host.ensureModelMetadataReady(trimmedOverride);
+        await preparation.wait(host.ensureModelMetadataReady(trimmedOverride));
         host.applyRuntimeThinkingCapability(options);
         host.applyRuntimeContextBudget(options);
       }
@@ -253,6 +320,9 @@ export async function executeRetry(
       preserveVariant: true,
     };
 
+    preparation.dispatch();
+    host.beginStreamExpectation(messageId);
+    resetBridgeState(host.sessionId);
     // 🆕 P1 状态同步修复: 后端返回增强的结果，包含状态变更信息
     const result = await invoke<{
       message_id?: string;
@@ -288,6 +358,7 @@ export async function executeRetry(
       deletedVariantIds: deletedVariantIds.length > 0 ? deletedVariantIds : undefined,
     };
   } catch (error) {
+    if (error === preparation.cancelled) return { success: false, cancelled: true };
     host.clearStreamExpectation(messageId);
     const errorMsg = getErrorMessage(error);
     console.error(LOG_PREFIX, 'Retry failed:', errorMsg);
@@ -299,8 +370,9 @@ export async function executeRetry(
     ));
     throw error;
   } finally {
+    preparation.release();
     // 无论成功/失败都清理重试阶段暂存的并行模型，避免污染下一次普通发送
-    host.store.setPendingParallelModelIds(null);
+    if (host.getCurrentState().messageOperationLock === preparation.lock) host.store.setPendingParallelModelIds(null);
   }
 }
 
@@ -397,17 +469,41 @@ export async function executeEditAndResend(
 ): Promise<EditMessageResult> {
   console.log(LOG_PREFIX, 'Executing editAndResend for message:', messageId, 'newContextRefs:', newContextRefs?.length ?? 0);
 
-  const expectedFollowingIds = host.getCurrentState().messageOperationLock?.expectedFollowingIds;
+  const initial = host.getCurrentState();
+  const generation = host.setupGeneration;
+  const signal = initial.getSendSignal?.();
+  const question = initial.messageMap?.get(messageId);
+  const sourceBlocks = question?.blockIds.map(id => initial.blocks.get(id));
+  const preparation = prepareReplay(host);
+  const cancel = host.cancelReplayPreparation!;
+  const expectedFollowingIds = preparation.lock?.expectedFollowingIds;
+  const stillCurrent = () => {
+    const live = host.getCurrentState();
+    const lock = live.messageOperationLock;
+    // Snapshot-only adapters may return a fresh projection on each read.
+    // A live store must still own this exact operation, even after a reload.
+    const ownsLock = lock === preparation.lock || (!host.storeApi && lock?.operation === 'edit' &&
+      lock.messageId === messageId && !!expectedFollowingIds &&
+      lock.expectedFollowingIds?.length === expectedFollowingIds.length &&
+      lock.expectedFollowingIds.every((id, index) => id === expectedFollowingIds[index]));
+    return ownsLock && generation === host.setupGeneration &&
+      (!host.isSessionRuntimeOwner || host.isSessionRuntimeOwner()) &&
+      (!live.sessionId || live.sessionId === host.sessionId) &&
+      (!question || (live.messageMap.get(messageId) === question && live.messageOrder.includes(messageId) &&
+        question.blockIds.every((id, index) => live.blocks.get(id) === sourceBlocks?.[index])));
+  };
   try {
-    const currentParams = host.getCurrentState().chatParams;
+    if (signal?.aborted || !stillCurrent()) throw preparation.cancelled;
+    signal?.addEventListener('abort', cancel, { once: true });
+    const currentParams = initial.chatParams;
     const activeModelId = currentParams.model2OverrideId || currentParams.modelId;
-    await host.ensureModelMetadataReady(activeModelId);
+    await preparation.wait(host.ensureModelMetadataReady(activeModelId));
     const options = host.applyOriginalReplaySkillState(
       messageId,
-      await host.buildSendOptions(),
+      await preparation.wait(host.buildSendOptions()),
       host.getCurrentState().chatParams.selectedMcpServers,
     );
-    await host.applyRuntimeModelSelection(options);
+    await preparation.wait(host.applyRuntimeModelSelection(options));
 
     // 🔧 2026-01-15: 超时机制已移除
 
@@ -422,11 +518,11 @@ export async function executeEditAndResend(
         newContextRefsForBackend = [];
       } else {
         // 🆕 P1 修复：验证并清理已删除的资源引用
-        const validContextRefs = await validateAndCleanupContextRefs(
+        const validContextRefs = await preparation.wait(validateAndCleanupContextRefs(
           host.storeApi ?? host.store,
           newContextRefs,
           { notifyUser: true, logDetails: true }
-        );
+        ));
         console.log(LOG_PREFIX, 'Building SendContextRefs for editAndResend:', validContextRefs.length, '(validated from', newContextRefs.length, ')');
         // All resources may have been removed. Keep the replacement explicit:
         // undefined asks the backend to restore the original snapshot instead.
@@ -434,8 +530,8 @@ export async function executeEditAndResend(
         
         if (validContextRefs.length > 0) {
           const currentModelId = options.modelId;
-          const isMultimodal = await host.shouldResolveContextAsMultimodal(options);
-          const { sendRefs, pathMap, binaryStageCandidates } = await buildSendContextRefsWithPaths(validContextRefs, { isMultimodal });
+          const isMultimodal = await preparation.wait(host.shouldResolveContextAsMultimodal(options));
+          const { sendRefs, pathMap, binaryStageCandidates } = await preparation.wait(buildSendContextRefsWithPaths(validContextRefs, { isMultimodal }));
 
           // Token 预估和截断（基于模型预算，防止上下文过长）
           const contextTokenLimit = host.getContextTruncateLimit(options.contextLimit);
@@ -453,12 +549,12 @@ export async function executeEditAndResend(
           }
 
           newContextRefsForBackend = truncateResult.truncatedRefs;
-          const stagedPathMap = await materializeRetainedBinaryContextRefs(
+          const stagedPathMap = await preparation.wait(materializeRetainedBinaryContextRefs(
             host.sessionId,
             truncateResult.truncatedRefs,
             binaryStageCandidates,
             pathMap,
-          );
+          ));
           const keptIds = new Set(truncateResult.truncatedRefs.map((ref) => ref.resourceId));
           const filteredPathMap = filterStagedPathMap(stagedPathMap, keptIds);
           newPathMap = Object.keys(filteredPathMap).length > 0 ? filteredPathMap : undefined;
@@ -470,6 +566,14 @@ export async function executeEditAndResend(
     }
 
     // Leave the current event bridge intact when preparing an edited attachment fails.
+    const ready = host.getCurrentState();
+    if (!stillCurrent() || signal?.aborted || host.cancelReplayPreparation !== cancel ||
+        (question && preparation.lock && (ready.sessionStatus !== 'streaming' ||
+          ready.currentStreamingMessageId || ready.messageOrder.at(-1) !== messageId))) {
+      throw preparation.cancelled;
+    }
+    signal?.removeEventListener('abort', cancel);
+    preparation.release();
     resetBridgeState(host.sessionId);
     const result = await invoke<{
       new_message_id?: string;
@@ -486,10 +590,13 @@ export async function executeEditAndResend(
       options,
     });
 
-    // 发送成功后清空多变体 ID
-    host.store.setPendingParallelModelIds(null);
+    if (!stillCurrent()) return { success: false, cancelled: true };
+    if (!result?.new_message_id) throw new Error(i18n.t('chatV2:messageItem.actions.editFailed'));
+    if (host.getCurrentState().pendingParallelModelIds === initial.pendingParallelModelIds) {
+      host.store.setPendingParallelModelIds(null);
+    }
 
-    const newMessageId = result.new_message_id ?? null;
+    const newMessageId = result.new_message_id;
     const deletedMessageIds = result.deleted_message_ids ?? [];
     const newVariantId = result.new_variant_id;
     // Starting a fresh expectation cancels any pending stream completion.
@@ -514,17 +621,23 @@ export async function executeEditAndResend(
       newVariantId,
     };
   } catch (error) {
+    if (error === preparation.cancelled || !stillCurrent() || getErrorDetails(error).code === 'CANCELLED') {
+      return { success: false, cancelled: true };
+    }
     const errorMsg = getErrorMessage(error);
     console.error(LOG_PREFIX, 'Edit and resend failed:', errorMsg);
-    // 显示错误提示（使用 i18n）
-    showGlobalNotification('error', formatUserFacingErrorWithThinkingBudgetHint(
-      error,
-      'chatV2:messageItem.actions.editFailed',
-      'Edit and resend failed',
-    ));
-    // 🆕 P1 状态同步修复: 返回失败结果而不是抛出异常
-    // 让 Store 有机会处理失败情况
+    const activeSession = sessionManager.getCurrentSessionId?.();
+    if (!activeSession || activeSession === host.sessionId) {
+      showGlobalNotification('error', formatUserFacingErrorWithThinkingBudgetHint(
+        error,
+        'chatV2:messageItem.actions.editFailed',
+        'Edit and resend failed',
+      ));
+    }
     throw error;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    preparation.release();
   }
 }
 
@@ -541,309 +654,106 @@ export async function continueMessage(
     stagedHandbackByMessage.delete(stageKey);
   }
   const browserHandback = extraOptions?.browserHandback ?? stagedHandback;
-  let clearedStoppedRollback: {
-    hadStoppedByUser: boolean;
-    previousStoppedByUser: boolean | undefined;
-    hadTerminalError: boolean;
-    previousTerminalError: string | undefined;
-    variantSnapshots: Map<
-      string,
-      {
-        status: 'cancelled' | 'interrupted' | 'error';
-        hadError: boolean;
-        error: string | undefined;
-      }
-    >;
-    abortedBlockIds: string[];
-    erroredBlocks: Map<string, { hadError: boolean; error: string | undefined }>;
-  } | null = null;
+  const storeApi = host.storeApi ?? sessionManager.get(host.sessionId);
+  const initial = storeApi?.getState();
+  const generation = host.setupGeneration;
+  const ownsSession = () => generation === host.setupGeneration
+    && (!host.isSessionRuntimeOwner || host.isSessionRuntimeOwner())
+    && (!storeApi?.getState().sessionId || storeApi.getState().sessionId === host.sessionId);
+  if (!ownsSession()) throw new Error(i18n.t('chatV2:messageItem.actions.continueFailed'));
+
+  // The store action already reserved this turn. Browser handback and direct
+  // adapter calls take the same path without clearing a second set of markers.
+  const requested = initial?.continuation;
+  const pending = requested?.phase === 'requested' && requested.messageId === messageId
+    && requested.variantId === variantId && !browserHandback ? requested : undefined;
+  const patch = initial && !pending ? beginContinuation(initial, messageId, variantId, browserHandback) : undefined;
+  const attempt = pending ?? patch?.continuation;
+  const targetId = attempt?.variantId ?? variantId;
+  if (attempt) storeApi?.setState({ ...patch, continuation: { ...attempt, phase: 'preparing' } });
+  const ownsAttempt = () => {
+    const latest = storeApi?.getState();
+    return !latest?.sessionId || (latest.sessionId === host.sessionId
+      && latest.continuation?.original === attempt?.original && latest.currentStreamingMessageId === messageId);
+  };
+  const canPrepare = () => {
+    if (!ownsAttempt()) return false;
+    if (ownsSession()) return true;
+    // This adapter was detached before dispatch. Release only its own
+    // reservation, even when a new adapter now owns the same store.
+    if (attempt && storeApi) storeApi.setState(rejectContinuation(storeApi.getState(), attempt, 'cancelled'));
+    return false;
+  };
 
   try {
-    host.beginStreamExpectation(messageId);
-    // 重置事件桥接状态
-    resetBridgeState(host.sessionId);
-
     const currentParams = host.getCurrentState().chatParams;
     const activeModelId = currentParams.model2OverrideId || currentParams.modelId;
     await host.ensureModelMetadataReady(activeModelId);
+    if (!canPrepare()) return;
+    const sendOptions = await host.buildSendOptions();
+    if (!canPrepare()) return;
     const options = host.applyOriginalReplaySkillState(
       messageId,
-      await host.buildSendOptions(),
+      sendOptions,
       host.getCurrentState().chatParams.selectedMcpServers,
+      targetId,
     );
     await host.applyRuntimeModelSelection(options);
 
-    // 🔧 竞态修复：invoke 前立即设置 streaming 状态，防止窗口期内重复点击，
-    // 同时清除原停止消息的 stoppedByUser / block.aborted 标记（异步 import 后重读最新状态，失败时回滚）
-    host.store.setCurrentStreamingMessage(messageId);
-    const storeApi = host.storeApi ?? sessionManager.get(host.sessionId);
-    let inheritedSourceBundle: unknown = null;
-    if (storeApi) {
-      const preImportMsg = storeApi.getState().messageMap.get(messageId);
-      if (preImportMsg) {
-        try {
-          const { extractSourcesFromMessageBlocks, extractSourcesFromSharedContext } = await import(
-            '../../components/panels/sourceAdapter'
-          );
-          const afterImportState = storeApi.getState();
-          const afterImportMsg = afterImportState.messageMap.get(messageId) ?? preImportMsg;
-          const origBlocks = afterImportMsg.blockIds
-            .map((id) => afterImportState.blocks.get(id))
-            .filter((block): block is NonNullable<typeof block> => Boolean(block));
-          const fromBlocks = extractSourcesFromMessageBlocks(origBlocks);
-          if (fromBlocks && fromBlocks.total > 0) {
-            inheritedSourceBundle = fromBlocks;
-          } else if (afterImportMsg.sharedContext) {
-            const fromShared = extractSourcesFromSharedContext(afterImportMsg.sharedContext);
-            if (fromShared && fromShared.total > 0) {
-              inheritedSourceBundle = fromShared;
-            }
-          }
-        } catch {
-          // ignore
-        }
-
-        // 重新读取 await import 之后的最新 store 状态，消除陈旧快照覆写竞态
-        const latestState = storeApi.getState();
-        const latestMsg = latestState.messageMap.get(messageId);
-        if (latestMsg) {
-          if (!inheritedSourceBundle && latestMsg._meta?.inheritedSourceBundle) {
-            inheritedSourceBundle = latestMsg._meta.inheritedSourceBundle;
-          }
-
-          const hadStoppedByUser = Boolean(latestMsg._meta && 'stoppedByUser' in latestMsg._meta);
-          const previousStoppedByUser = latestMsg._meta?.stoppedByUser;
-          const hadTerminalError = Boolean(latestMsg._meta && 'terminalError' in latestMsg._meta);
-          const previousTerminalError = latestMsg._meta?.terminalError;
-          const variantSnapshots = new Map<
-            string,
-            {
-              status: 'cancelled' | 'interrupted' | 'error';
-              hadError: boolean;
-              error: string | undefined;
-            }
-          >();
-          const abortedBlockIds: string[] = [];
-          const erroredBlocks = new Map<string, { hadError: boolean; error: string | undefined }>();
-
-          const nextMessages = new Map(latestState.messageMap);
-          const nextMeta = latestMsg._meta ? { ...latestMsg._meta } : undefined;
-          if (nextMeta) {
-            delete nextMeta.stoppedByUser;
-            delete nextMeta.terminalError;
-          }
-          const nextVariants = latestMsg.variants?.map((variant) => {
-            const matchesTarget =
-              !variantId || variant.id === variantId || variant.id === latestMsg.activeVariantId;
-            if (
-              matchesTarget &&
-              (variant.status === 'cancelled' || variant.status === 'interrupted' || variant.status === 'error')
-            ) {
-              variantSnapshots.set(variant.id, {
-                status: variant.status,
-                hadError: 'error' in variant,
-                error: variant.error,
-              });
-              const { error: _variantError, ...restVariant } = variant;
-              void _variantError;
-              return { ...restVariant, status: 'success' as const };
-            }
-            return variant;
-          });
-          nextMessages.set(messageId, {
-            ...latestMsg,
-            _meta: nextMeta,
-            ...(nextVariants ? { variants: nextVariants } : {}),
-          });
-          const nextBlocks = new Map(latestState.blocks);
-          for (const blockId of latestMsg.blockIds) {
-            const block = nextBlocks.get(blockId);
-            if (!block) continue;
-            let updatedBlock = block;
-            let blockChanged = false;
-            if (updatedBlock.aborted) {
-              abortedBlockIds.push(blockId);
-              updatedBlock = { ...updatedBlock, aborted: false };
-              blockChanged = true;
-            }
-            if (
-              (updatedBlock.type === 'content' ||
-                updatedBlock.type === 'thinking' ||
-                (browserHandback &&
-                  (!browserHandback.blockId || blockId === browserHandback.blockId))) &&
-              updatedBlock.status === 'error'
-            ) {
-              erroredBlocks.set(blockId, {
-                hadError: 'error' in updatedBlock,
-                error: updatedBlock.error,
-              });
-              const { error: _blockError, ...restBlock } = updatedBlock;
-              void _blockError;
-              updatedBlock = {
-                ...restBlock,
-                status: 'success',
-                ...(browserHandback &&
-                (!browserHandback.blockId || blockId === browserHandback.blockId) &&
-                updatedBlock.toolOutput &&
-                typeof updatedBlock.toolOutput === 'object' &&
-                !Array.isArray(updatedBlock.toolOutput)
-                  ? {
-                      toolOutput: {
-                        ...(updatedBlock.toolOutput as Record<string, unknown>),
-                        waiting_user: false,
-                        handback_resumed: true,
-                      },
-                    }
-                  : {}),
-              };
-              blockChanged = true;
-            }
-            if (blockChanged) {
-              nextBlocks.set(blockId, updatedBlock);
-            }
-          }
-          if (
-            hadStoppedByUser ||
-            hadTerminalError ||
-            variantSnapshots.size > 0 ||
-            abortedBlockIds.length > 0 ||
-            erroredBlocks.size > 0
-          ) {
-            clearedStoppedRollback = {
-              hadStoppedByUser,
-              previousStoppedByUser,
-              hadTerminalError,
-              previousTerminalError,
-              variantSnapshots,
-              abortedBlockIds,
-              erroredBlocks,
-            };
-          }
-          storeApi.setState({
-            sessionStatus: 'streaming' as const,
-            messageMap: nextMessages,
-            blocks: nextBlocks,
-          });
-        } else {
-          storeApi.setState({ sessionStatus: 'streaming' as const });
-        }
-      } else {
-        storeApi.setState({ sessionStatus: 'streaming' as const });
-      }
+    if (!canPrepare()) return;
+    const latest = storeApi?.getState().messageMap.get(messageId);
+    if (attempt?.original.message && (!latest || (targetId && !latest.variants?.some(v => v.id === targetId)))) {
+      throw new Error(i18n.t('chatV2:store.messageNotFound'));
     }
-
-    const invokeOptions = browserHandback
-      ? { ...(options as Record<string, unknown>), browserHandback }
-      : options;
-
+    host.beginStreamExpectation(messageId);
+    resetBridgeState(host.sessionId);
+    const streamRequestId = crypto.randomUUID();
+    const early: Array<() => void> = [];
+    const expectation = host.streamExpectation;
+    if (expectation && attempt) expectation.unconfirmedEvents = early;
+    if (attempt) storeApi?.setState({ continuation: { ...attempt, streamRequestId, phase: 'sent' } });
+    else host.store.setCurrentStreamingMessage(messageId);
     const resultMessageId = await invoke<string>('chat_v2_continue_message', {
       sessionId: host.sessionId,
       messageId,
-      variantId,
-      options: invokeOptions,
+      streamRequestId,
+      variantId: targetId,
+      options: browserHandback ? { ...options, browserHandback } : options,
     });
 
-    console.log(LOG_PREFIX, 'Continue message initiated:', resultMessageId);
-
-    // 更新流式消息 ID，并在后端新建续写消息时继承原消息来源束
+    // The in-place command only returns the original assistant id. An unrelated
+    // reply must never rebind a stream or copy source metadata to another row.
     if (resultMessageId && resultMessageId !== messageId) {
-      host.setStreamExpectationMessageId(resultMessageId);
-      host.store.setCurrentStreamingMessage(resultMessageId);
-      if (storeApi && inheritedSourceBundle) {
-        const latest = storeApi.getState();
-        const target = latest.messageMap.get(resultMessageId);
-        if (target) {
-          const nextMessages = new Map(latest.messageMap);
-          nextMessages.set(resultMessageId, {
-            ...target,
-            _meta: { ...target._meta, inheritedSourceBundle },
-          });
-          storeApi.setState({ messageMap: nextMessages });
-        }
-      }
+      throw new Error(i18n.t('chatV2:messageItem.actions.continueFailed'));
+    }
+    if (expectation?.cancelAfterAck) {
+      await invoke('chat_v2_cancel_stream', { sessionId: host.sessionId, messageId, streamRequestId });
+      return;
+    }
+    if (host.streamExpectation?.unconfirmedEvents === early) {
+      delete host.streamExpectation.unconfirmedEvents;
+      if (ownsSession() && ownsAttempt()) for (const replay of early) replay();
+    }
+    // The IPC receipt can be the only evidence of admission if the listener
+    // is detached before stream_start. Do not settle a still-pending dispatch.
+    const sent = storeApi?.getState().continuation;
+    if (sent?.phase === 'sent' && sent.streamRequestId === streamRequestId) {
+      storeApi?.setState({ continuation: { ...sent, acknowledged: true } });
     }
   } catch (error) {
-    host.clearStreamExpectation(messageId);
-    const errorMsg = getErrorMessage(error);
-    const storeApiForRollback = host.storeApi ?? sessionManager.get(host.sessionId);
-    if (storeApiForRollback && clearedStoppedRollback) {
-      const latestState = storeApiForRollback.getState();
-      const latestMsg = latestState.messageMap.get(messageId);
-      let messagesChanged = false;
-      let blocksChanged = false;
-      const nextMessages = new Map(latestState.messageMap);
-      if (latestMsg) {
-        const metaChanged = clearedStoppedRollback.hadStoppedByUser || clearedStoppedRollback.hadTerminalError;
-        const nextMeta = metaChanged
-          ? {
-              ...(latestMsg._meta ?? {}),
-              ...(clearedStoppedRollback.hadStoppedByUser
-                ? { stoppedByUser: clearedStoppedRollback.previousStoppedByUser }
-                : {}),
-              ...(clearedStoppedRollback.hadTerminalError
-                ? { terminalError: clearedStoppedRollback.previousTerminalError }
-                : {}),
-            }
-          : latestMsg._meta;
-        let variantsChanged = false;
-        const nextVariants = latestMsg.variants?.map((variant) => {
-          const prev = clearedStoppedRollback!.variantSnapshots.get(variant.id);
-          if (prev && variant.status === 'success') {
-            variantsChanged = true;
-            return {
-              ...variant,
-              status: prev.status,
-              ...(prev.hadError ? { error: prev.error } : {}),
-            };
-          }
-          return variant;
-        });
-        if (metaChanged || variantsChanged) {
-          nextMessages.set(messageId, {
-            ...latestMsg,
-            _meta: nextMeta,
-            ...(nextVariants ? { variants: nextVariants } : {}),
-          });
-          messagesChanged = true;
-        }
-      }
-      const nextBlocks = new Map(latestState.blocks);
-      const affectedBlockIds = new Set([
-        ...clearedStoppedRollback.abortedBlockIds,
-        ...clearedStoppedRollback.erroredBlocks.keys(),
-      ]);
-      for (const blockId of affectedBlockIds) {
-        const block = nextBlocks.get(blockId);
-        if (!block) continue;
-        let updatedBlock = block;
-        let blockChanged = false;
-        if (clearedStoppedRollback.abortedBlockIds.includes(blockId) && !updatedBlock.aborted) {
-          updatedBlock = { ...updatedBlock, aborted: true };
-          blockChanged = true;
-        }
-        const prevError = clearedStoppedRollback.erroredBlocks.get(blockId);
-        if (prevError && updatedBlock.status === 'success') {
-          updatedBlock = {
-            ...updatedBlock,
-            status: 'error',
-            ...(prevError.hadError ? { error: prevError.error } : {}),
-          };
-          blockChanged = true;
-        }
-        if (blockChanged) {
-          nextBlocks.set(blockId, updatedBlock);
-          blocksChanged = true;
-        }
-      }
-      if (messagesChanged || blocksChanged) {
-        storeApiForRollback.setState({
-          ...(messagesChanged ? { messageMap: nextMessages } : {}),
-          ...(blocksChanged ? { blocks: nextBlocks } : {}),
-        });
-      }
+    const latest = storeApi?.getState();
+    if (!ownsAttempt() || latest?.continuation?.phase === 'started') throw error;
+    if (!ownsSession()) {
+      if (attempt && latest) storeApi?.setState(rejectContinuation(latest, attempt, 'error'));
+      throw error;
     }
-    console.error(LOG_PREFIX, 'Continue message failed:', errorMsg);
-    host.store.completeStream('error', normalizeStreamTerminalError(error));
+    host.clearStreamExpectation(messageId);
+    if (latest && attempt) storeApi?.setState(rejectContinuation(latest, attempt, 'error'));
+    if (!latest?.sessionId) {
+      host.store.completeStream('error', normalizeStreamTerminalError(error));
+      host.store.setCurrentStreamingMessage(null);
+    }
+    console.error(LOG_PREFIX, 'Continue message failed:', getErrorMessage(error));
     reportAdapterError({
       code: 'stream_error',
       level: 'user',
@@ -859,7 +769,6 @@ export async function continueMessage(
       notify: false,
       storeApi: host.getErrorStoreApi?.(),
     });
-    host.store.setCurrentStreamingMessage(null);
     throw error;
   }
 }

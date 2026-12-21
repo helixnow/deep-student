@@ -45,6 +45,21 @@ describe('loadTodayTodoCount', () => {
     expect(result.current).toBe(0);
   });
 
+  it('refreshes a mounted hint when the local date changes without an edit or focus event', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 59));
+    invoke.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'tomorrow' }]);
+    const view = renderHook(() => useTodayTodoCount());
+    try {
+      await act(async () => vi.advanceTimersByTimeAsync(1001));
+      expect(view.result.current).toBe(1);
+      expect(invoke).toHaveBeenCalledTimes(2);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
   it('refreshes live when TODO_CHANGED_EVENT fires after mutating todo commands (BUG-18)', async () => {
     let todayItems = [{ id: 't1' }, { id: 't2' }];
     invoke.mockImplementation(async (cmd: string) => {

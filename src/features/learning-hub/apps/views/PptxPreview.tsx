@@ -16,8 +16,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { init as initPptxPreview } from 'pptx-preview';
+import type JSZip from 'jszip';
+import { preferredScrollBehavior } from '@/styles/motion-springs';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
+import { DsButton } from '@/components/ui/DsButton';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import {
   normalizeBase64,
@@ -31,6 +34,27 @@ import type { SlideNavInfo } from './UnifiedPreviewToolbar';
 // PPTX 幻灯片选择器（pptx-preview 库生成的结构）
 const PPTX_SLIDE_SELECTOR = '.pptx-preview-slide-wrapper';
 
+// pptx-preview 的 preview() 和 destroy() 都会广播全局 destroy，清空其他实例
+// 尚未消毒成静态 DOM 的图表。只保护图表初始化到 SVG 快照这一帧，不串行解包或 XML 回退。
+const chartPaints = new Set<Promise<void>>();
+
+async function waitForChartSnapshots(): Promise<void> {
+  while (chartPaints.size) await Promise.allSettled(chartPaints);
+}
+
+function prepareStaticCharts(previewer: ReturnType<typeof initPptxPreview>): Promise<void> {
+  // 库在 setTimeout(0) 中把节点的 options 交给 ECharts。静态快照必须直接绘制
+  // 最终值，否则会把入场动画中高度仍接近 0 的柱状图永久保留下来。
+  const source = previewer.pptx;
+  const layers = [...(source?.slides ?? []), ...(source?.slideLayouts ?? []), ...(source?.slideMaster ?? [])];
+  for (const layer of layers) {
+    for (const node of layer.nodes ?? []) {
+      if (node.options?.series) node.options.animation = false;
+    }
+  }
+  return new Promise<void>((resolve) => window.setTimeout(resolve, 0)).then(waitForNextFrame);
+}
+
 /** 缩略图画布固定宽度（px），克隆节点按此宽度等比缩放 */
 const THUMB_WIDTH = 104;
 
@@ -39,11 +63,6 @@ const PAGE_BADGE_LINGER_MS = 1400;
 
 /** 程序化平滑滚动的静止判定窗口（ms）：超过该时长无滚动事件即视为到位 */
 const PROGRAMMATIC_SCROLL_SETTLE_MS = 160;
-
-/** 用户偏好减少动画时退化为瞬时跳转 */
-const prefersReducedMotion = (): boolean =>
-  typeof window !== 'undefined' &&
-  !!window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
 
 const CORRUPT_ARCHIVE_ERROR_RE =
   /end of central directory|corrupted zip|invalid zip|unexpected end|bad archive|invalid signature|not a valid|malformed|truncated|xml|invalid (?:block|stored|distance|code|bit|literal)|incorrect (?:header|data) check|unknown compression|uncompressed data size mismatch|data size mismatch|crc|deflate|inflate/i;
@@ -68,8 +87,15 @@ function resolveSlideXmlPaths(
   presentationXml: string | null,
   relsXml: string | null,
 ): string[] {
-  if (presentationXml && relsXml && typeof DOMParser !== 'undefined') {
+  if (presentationXml && typeof DOMParser !== 'undefined') {
     const parser = new DOMParser();
+    const presDoc = parser.parseFromString(presentationXml, 'application/xml');
+    const root = presDoc.documentElement;
+    if (root.localName !== 'presentation') throw new Error('Invalid presentation XML');
+    // 仅主列表定义页序。PowerPoint 的分节扩展中另有一份不带 r:id 的 p14:sldIdLst。
+    const slideList = Array.from(root.children).find((el) => el.localName === 'sldIdLst');
+    if (!slideList) return [];
+    if (!relsXml) throw new Error('Missing slide relationships XML');
     const relDoc = parser.parseFromString(relsXml, 'application/xml');
     const relMap = new Map<string, string>();
     const relNodes = relDoc.getElementsByTagName('*');
@@ -79,28 +105,25 @@ function resolveSlideXmlPaths(
       const id = node.getAttribute('Id');
       const target = node.getAttribute('Target');
       if (id && target) {
-        const normalized = target.replace(/^\/+/, '');
+        const normalized = target.replace(/^(?:\.\/|\/)+/, '');
         relMap.set(id, normalized.startsWith('ppt/') ? normalized : `ppt/${normalized}`);
       }
     }
 
-    const presDoc = parser.parseFromString(presentationXml, 'application/xml');
     const ordered: string[] = [];
     const seen = new Set<string>();
-    const presNodes = presDoc.getElementsByTagName('*');
-    for (let i = 0; i < presNodes.length; i += 1) {
-      const node = presNodes[i];
+    for (const node of Array.from(slideList.children)) {
       if (node.localName !== 'sldId') continue;
       const rId =
         node.getAttribute('r:id') ??
         node.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
       const resolved = rId ? relMap.get(rId) : undefined;
-      if (resolved && !seen.has(resolved)) {
-        seen.add(resolved);
-        ordered.push(resolved);
-      }
+      // 缺失页面不能直接跳过，否则之后所有引用和页码都会指错。
+      if (!resolved || seen.has(resolved)) throw new Error('Invalid slide relationship XML');
+      seen.add(resolved);
+      ordered.push(resolved);
     }
-    if (ordered.length > 0) return ordered;
+    return ordered;
   }
 
   return zipEntries
@@ -112,6 +135,32 @@ function resolveSlideXmlPaths(
     });
 }
 
+async function readSlidePaths(zip: JSZip): Promise<string[]> {
+  const [presentation, rels] = await Promise.all([
+    zip.file('ppt/presentation.xml')?.async('string'),
+    zip.file('ppt/_rels/presentation.xml.rels')?.async('string'),
+  ]);
+  return resolveSlideXmlPaths(Object.keys(zip.files), presentation ?? null, rels ?? null);
+}
+
+// pptx-preview 按文件编号排序，且部分解析失败时仍可能成功返回前几张。
+// 复用已解包的目录按文稿顺序排列。缺页时交给完整的 XML 回退路径处理。
+async function orderRenderedSlides(
+  previewer: ReturnType<typeof initPptxPreview>,
+  slides: NodeListOf<Element>,
+): Promise<boolean> {
+  const source = previewer.pptx;
+  if (!source?._zipContents) return true;
+  const paths = await readSlidePaths(source._zipContents);
+  if (paths.length !== slides.length) return false;
+  if (paths.every((path, i) => source.slides[i]?.name === path)) return true;
+  const byPath = new Map(source.slides.map((slide, i) => [slide.name, slides[i]]));
+  const ordered = paths.map((path) => byPath.get(path));
+  if (!ordered.every((slide): slide is Element => !!slide)) return false;
+  slides[0].parentElement?.replaceChildren(...ordered);
+  return true;
+}
+
 /**
  * 极简/非标准 PPTX 回退渲染器：
  * 部分无母版/无坐标框（<a:xfrm>）的合法 OOXML 演示文稿会被 pptx-preview 渲染成空画布。
@@ -121,22 +170,23 @@ async function renderMinimalPptxFallback(
   container: HTMLElement,
   buffer: ArrayBuffer,
   renderWidth: number,
+  isCurrent: () => boolean,
 ): Promise<number> {
   if (typeof DOMParser === 'undefined') return 0;
   const { default: JSZip } = await import('jszip');
   const zip = await JSZip.loadAsync(buffer);
-  const entryNames = Object.keys(zip.files);
-  const presXml = await zip.file('ppt/presentation.xml')?.async('string') ?? null;
-  const relsXml = await zip.file('ppt/_rels/presentation.xml.rels')?.async('string') ?? null;
-  const slidePaths = resolveSlideXmlPaths(entryNames, presXml, relsXml);
+  const slidePaths = await readSlidePaths(zip);
   if (slidePaths.length === 0) return 0;
 
   const parser = new DOMParser();
   const slides: FallbackPptxSlide[] = [];
   for (let i = 0; i < slidePaths.length; i += 1) {
+    if (!isCurrent()) return 0;
     const xml = await zip.file(slidePaths[i])?.async('string');
-    if (!xml) continue;
+    if (!isCurrent()) return 0;
+    if (!xml) throw new Error('Missing slide XML');
     const doc = parser.parseFromString(xml, 'application/xml');
+    if (doc.documentElement.localName !== 'sld') throw new Error('Invalid slide XML');
     const paragraphs: string[] = [];
     const allNodes = doc.getElementsByTagName('*');
     for (let j = 0; j < allNodes.length; j += 1) {
@@ -296,21 +346,21 @@ const SlideThumbnail: React.FC<{
     if (!isActive) return;
     buttonRef.current?.scrollIntoView({
       block: 'nearest',
-      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      behavior: preferredScrollBehavior(),
     });
   }, [isActive]);
 
   return (
-    <button
+    <DsButton
       ref={buttonRef}
+      variant="ghost"
+      size="sm"
       type="button"
       onClick={() => onSelect(index)}
       aria-label={label}
       aria-current={isActive ? 'true' : undefined}
-      // 触屏：缩略图高度随幻灯片宽高比缩放（THUMB_WIDTH 定宽），超宽幻灯片
-      // （>2.36:1）会跌破 44px 触控目标 —— coarse 下 min-h-11 兜底并把画布
-      // 垂直居中（信箱式留白）；常规 16:9/4:3 已 ≥44px，视觉零变化
-      className={`group relative shrink-0 self-center overflow-hidden rounded-md border transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background [@media(pointer:coarse)]:inline-flex [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:items-center [@media(pointer:coarse)]:justify-center ${
+      tabIndex={isActive ? 0 : -1}
+      className={`relative !h-auto self-center overflow-hidden rounded-md border !p-0 focus-visible:ring-offset-1 focus-visible:ring-offset-background ${
         isActive
           ? 'border-primary shadow-sm ring-1 ring-primary'
           : 'border-border/60 hover:border-border hover:shadow-sm'
@@ -332,7 +382,7 @@ const SlideThumbnail: React.FC<{
       >
         {index + 1}
       </span>
-    </button>
+    </DsButton>
   );
 };
 
@@ -351,12 +401,13 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const renderTokenRef = useRef(0);
-  const previewerRef = useRef<ReturnType<typeof initPptxPreview> | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const thumbMetasRef = useRef<SlideThumbMeta[]>([]);
   const [thumbsVersion, setThumbsVersion] = useState(0);
   const [thumbnailsOpen, setThumbnailsOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [errorKey, setErrorKey] = useState<string | null>(null);
+  const error = errorKey ? t(errorKey) : null;
   const [currentSlide, setCurrentSlide] = useState(0);
   const [totalSlides, setTotalSlides] = useState(0);
   const [autoScale, setAutoScale] = useState(1);
@@ -396,15 +447,6 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
   }, []);
 
   useEffect(() => {
-    return () => {
-      if (badgeTimerRef.current) window.clearTimeout(badgeTimerRef.current);
-      if (programmaticSettleTimerRef.current) {
-        window.clearTimeout(programmaticSettleTimerRef.current);
-      }
-    };
-  }, []);
-
-  useEffect(() => {
     if (!containerRef.current) return;
 
     let isMounted = true;
@@ -413,11 +455,13 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
 
     const renderPptx = async () => {
       setIsLoading(true);
-      setError(null);
+      setErrorKey(null);
       setAutoScale(1);
       // 切换文件时立即清除旧的幻灯片导航信息，避免工具栏显示过期页码
       setTotalSlides(0);
       setCurrentSlide(0);
+      setThumbnailsOpen(false);
+      setBadgeVisible(false);
       thumbMetasRef.current = [];
       setThumbsVersion((v) => v + 1);
 
@@ -425,7 +469,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
         const normalizedBase64 = normalizeBase64(base64Content);
         if (!normalizedBase64) {
           if (isMounted && renderToken === renderTokenRef.current) {
-            setError(t('learningHub:docPreview.emptyContent'));
+            setErrorKey('learningHub:docPreview.emptyContent');
             setIsLoading(false);
           }
           return;
@@ -442,69 +486,76 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
         const { issue: containerIssue, normalizedBuffer } = inspectOfficeZipContainer(arrayBuffer);
         if (containerIssue) {
           if (isMounted && renderToken === renderTokenRef.current) {
-            setError(t(
+            setErrorKey(
               containerIssue === 'encrypted-or-legacy'
                 ? 'learningHub:officePreview.encryptedOrLegacy'
                 : containerIssue === 'truncated'
                   ? 'learningHub:officePreview.corruptedOrTruncated'
                   : 'learningHub:officePreview.invalidFormat'
-            ));
+            );
             setIsLoading(false);
           }
           return;
         }
 
+        await waitForChartSnapshots();
         if (!isMounted || renderToken !== renderTokenRef.current) return;
 
-        // 清空容器
-        if (container) {
-          container.innerHTML = '';
-        }
-
         // 渲染宽度跟容器走：移动端/窄侧栏不再先按固定 960px 溢出（后续
-        // autoScale 只负责进一步缩小，不能修复初始渲染宽度超出容器的抖动）
+        // autoScale 负责容器尺寸变化，无须旋转屏幕时重新解析文件）
         const containerWidth = viewportRef.current?.clientWidth || container.clientWidth;
         const renderWidth = Math.max(320, Math.min(960, Math.round(containerWidth || 960)));
-        const previewer = initPptxPreview(container, {
-          width: renderWidth,
-        });
-        // ★ 持有实例引用：cleanup 时必须调用 destroy() 释放库内部
-        //   注册的图表（echarts）实例，否则跨挂载周期泄漏
-        previewerRef.current = previewer;
+        // 主库和 XML 回退都只写入本次渲染的离屏节点。消毒、页序校正和
+        // 异步读取全部完成后再提交，旧文稿的迟到结果不能触及新文稿。
+        const detached = document.createElement('div');
+        const previewer = initPptxPreview(detached, { width: renderWidth });
         let primaryFailedError: unknown = null;
         try {
-          await previewer.preview(normalizedBuffer);
-        } catch (previewErr: unknown) {
-          primaryFailedError = previewErr;
-        }
-
-        // ★ pptx-preview 用 setTimeout(0) 延迟初始化幻灯片内的图表
-        //   （echarts SVG 渲染）。消毒会重写 innerHTML 替换全部节点，
-        //   若在图表挂载前执行，图表会渲染进已分离的旧节点而永远不可见。
-        //   先等一个宏任务（排在库的图表初始化之后）+ 一帧（zrender 绘制），
-        //   让图表 SVG 落入 DOM 后再统一消毒
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-        await waitForNextFrame();
-
-        if (isMounted && renderToken === renderTokenRef.current) {
-          if (!primaryFailedError) {
-            // ★ 渲染后使用 DOMPurify 进行完整安全消毒（移除危险标签+属性+协议）
-            sanitizeRenderedDom(container);
+          try {
+            await previewer.preview(normalizedBuffer);
+          } catch (previewErr: unknown) {
+            primaryFailedError = previewErr;
           }
-          let slides = container.querySelectorAll(PPTX_SLIDE_SELECTOR);
 
-          // 若 pptx-preview 抛出非损坏异常或渲染出空白画布（如缺少母版/xfrm 的极简 PPTX），
-          // 回退到 OOXML slide XML 文本卡片渲染，避免呈现无提示的黑屏。
-          if (primaryFailedError || slides.length === 0 || !hasVisiblePptxContent(slides)) {
-            const fallbackCount = await renderMinimalPptxFallback(container, normalizedBuffer, renderWidth)
-              .catch(() => 0);
-            if (!isMounted || renderToken !== renderTokenRef.current) return;
-            if (fallbackCount > 0) {
-              slides = container.querySelectorAll(PPTX_SLIDE_SELECTOR);
-            } else if (primaryFailedError) {
-              throw primaryFailedError;
+          // 图表由库的 setTimeout(0) + zrender 下一帧生成。消毒重建节点前
+          // 保留 SVG 快照，即使期间卸载也须等实例完成初始化后再销毁。
+          if (detached.querySelector('.chart-node')) {
+            const paint = prepareStaticCharts(previewer);
+            chartPaints.add(paint);
+            try {
+              await paint;
+            } finally {
+              chartPaints.delete(paint);
             }
           }
+          if (!isMounted || renderToken !== renderTokenRef.current) return;
+          if (!primaryFailedError) sanitizeRenderedDom(detached);
+          const primarySlides = detached.querySelectorAll(PPTX_SLIDE_SELECTOR);
+          const complete = !primaryFailedError && primarySlides.length > 0 &&
+            await orderRenderedSlides(previewer, primarySlides);
+          if (!isMounted || renderToken !== renderTokenRef.current) return;
+          if (!complete || !hasVisiblePptxContent(primarySlides)) {
+            const fallbackCount = await renderMinimalPptxFallback(
+              detached, normalizedBuffer, renderWidth, () => isMounted,
+            );
+            if (!isMounted) return;
+            if (!complete && !fallbackCount) {
+              throw primaryFailedError ?? new Error('No previewable slides');
+            }
+          }
+        } finally {
+          // 消毒后展示的是静态 DOM，原图表不再参与交互或布局。
+          try {
+            await waitForChartSnapshots();
+            previewer.destroy();
+          } catch {
+            // 清理失败不能阻止展示已生成的内容。
+          }
+        }
+
+        if (isMounted && renderToken === renderTokenRef.current) {
+          container.replaceChildren(...Array.from(detached.childNodes));
+          const slides = container.querySelectorAll(PPTX_SLIDE_SELECTOR);
 
           // 记录缩略图元数据（仅尺寸数字，克隆惰性进行——见 SlideThumbnail）。
           // 高度用 rect 宽高比换算，与祖先 zoom 缩放无关（比例不变量）
@@ -521,7 +572,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
           thumbMetasRef.current = metas;
           setThumbsVersion((v) => v + 1);
 
-          setTotalSlides(slides?.length || 0);
+          setTotalSlides(slides.length);
           setCurrentSlide(0);
           setIsLoading(false);
         }
@@ -531,10 +582,10 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
           // 清除可能残留的部分渲染内容
           container.innerHTML = '';
           const rawMessage = err instanceof Error ? err.message : '';
-          setError(
+          setErrorKey(
             CORRUPT_ARCHIVE_ERROR_RE.test(rawMessage)
-              ? t('learningHub:officePreview.corruptedOrTruncated')
-              : t('learningHub:docPreview.renderPptxFailed'),
+              ? 'learningHub:officePreview.corruptedOrTruncated'
+              : 'learningHub:docPreview.renderPptxFailed',
           );
           setIsLoading(false);
         }
@@ -546,19 +597,13 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
     return () => {
       isMounted = false;
       renderTokenRef.current += 1;
-      // ★ 内存泄漏修复：销毁 previewer 实例（释放库内部注册的
-      //   echarts 等图表实例），再清空容器 DOM
-      try {
-        previewerRef.current?.destroy();
-      } catch {
-        // destroy 失败不应阻断卸载流程
-      }
-      previewerRef.current = null;
+      if (badgeTimerRef.current) window.clearTimeout(badgeTimerRef.current);
+      if (programmaticSettleTimerRef.current) window.clearTimeout(programmaticSettleTimerRef.current);
+      programmaticScrollRef.current = false;
       thumbMetasRef.current = [];
       // 清空容器内容（使用 effect 内捕获的引用，避免 cleanup 时 ref 已变化）
       container.innerHTML = '';
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- t 不加入依赖：语言切换不应重新渲染文档
   }, [base64Content]);
 
   // 自适应宽度计算
@@ -581,7 +626,8 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
       const availableWidth = viewport.clientWidth;
       const targetWidth = target.scrollWidth || target.clientWidth;
       if (!availableWidth || !targetWidth) return;
-      const nextAutoScale = Math.min(1, availableWidth / targetWidth);
+      // 首次按窄屏渲染后，横屏或拉宽分栏也应能恢复到新的适配宽度。
+      const nextAutoScale = Math.min(960, availableWidth) / targetWidth;
       setAutoScale((prev) => {
         if (Math.abs(prev - nextAutoScale) < 0.01) return prev;
         return Number(nextAutoScale.toFixed(3));
@@ -631,9 +677,11 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
     if (!slides.length) return;
 
     const ratios = new Map<Element, number>();
-
+    const renderToken = renderTokenRef.current;
     const observer = new IntersectionObserver(
       (entries) => {
+        // disconnect 后，上一份文档已排队的可见性回调仍可能送达。
+        if (renderToken !== renderTokenRef.current) return;
         for (const entry of entries) {
           ratios.set(entry.target, entry.isIntersecting ? entry.intersectionRatio : 0);
         }
@@ -680,7 +728,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
       // 目标已在可视位置时不会产生滚动事件，兜底计时器保证标志位释放
       armProgrammaticSettleTimer();
       slides[index].scrollIntoView({
-        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+        behavior: preferredScrollBehavior(),
         block: 'start',
       });
       setCurrentSlide(index);
@@ -697,6 +745,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
     const slide = container.querySelectorAll(PPTX_SLIDE_SELECTOR)[index];
     if (!slide) return null;
     const clone = slide.cloneNode(true) as HTMLElement;
+    clone.inert = true;
     clone.classList.remove('pptx-preview-slide-wrapper');
     clone.classList.add('pptx-thumb-slide');
     return clone;
@@ -705,15 +754,19 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
   // 向父组件报告幻灯片导航信息（用于底部工具栏页码控制与缩略图抽屉开关）
   const onSlideInfoChangeRef = useRef(onSlideInfoChange);
   onSlideInfoChangeRef.current = onSlideInfoChange;
-  const toggleThumbnails = useCallback(() => {
-    setThumbnailsOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        window.getSelection()?.removeAllRanges();
-      }
-      return next;
-    });
-  }, []);
+  const toggleThumbnails = useCallback(() => setThumbnailsOpen((prev) => !prev), []);
+
+  useEffect(() => {
+    if (!thumbnailsOpen) return;
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed) {
+      // 另一分屏的选区不属于本预览，连程序化聚焦也可能使它折叠。
+      if (!containerRef.current?.contains(selection.anchorNode)) return;
+      selection.removeAllRanges();
+    }
+    rootRef.current?.querySelector<HTMLButtonElement>('.pptx-thumb-rail [aria-current="true"]')
+      ?.focus({ preventScroll: true });
+  }, [thumbnailsOpen]);
 
   useEffect(() => {
     if (!onSlideInfoChange) return;
@@ -740,6 +793,13 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
   // 键盘导航：PageUp/PageDown/方向左右 = 上/下一张；Home/End = 首/末张
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (totalSlides === 0 || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Escape' && thumbnailsOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      setThumbnailsOpen(false);
+      rootRef.current?.focus({ preventScroll: true });
+      return;
+    }
     // 防御：不吞可编辑目标内的按键（方向键/Home/End 在输入框内是光标移动）
     const target = e.target as HTMLElement | null;
     if (
@@ -748,25 +808,32 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
     ) {
       return;
     }
+    const rail = target?.closest('.pptx-thumb-rail');
+    if (!rail && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) return;
+    let index: number;
     switch (e.key) {
       case 'PageDown':
+      case 'ArrowDown':
       case 'ArrowRight':
-        navigateToSlide(Math.min(totalSlides - 1, currentSlide + 1));
+        index = Math.min(totalSlides - 1, currentSlide + 1);
         break;
       case 'PageUp':
+      case 'ArrowUp':
       case 'ArrowLeft':
-        navigateToSlide(Math.max(0, currentSlide - 1));
+        index = Math.max(0, currentSlide - 1);
         break;
       case 'Home':
-        navigateToSlide(0);
+        index = 0;
         break;
       case 'End':
-        navigateToSlide(totalSlides - 1);
+        index = totalSlides - 1;
         break;
       default:
         return;
     }
     e.preventDefault();
+    navigateToSlide(index);
+    rail?.querySelectorAll('button')[index]?.focus({ preventScroll: true });
   };
 
   const showThumbRail = !error && totalSlides > 0;
@@ -777,6 +844,9 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
     <div
       className={`relative flex h-full min-h-0 flex-col overflow-hidden bg-muted/30 ${className}`}
       aria-busy={isLoading && !error}
+      ref={rootRef}
+      role="region"
+      aria-label={fileName ? t('learningHub:docPreview.pptxPreviewLabel', { name: fileName }) : t('learningHub:docPreview.pptxPreviewDefault')}
       tabIndex={0}
       onKeyDown={handleKeyDown}
     >
@@ -796,7 +866,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
         </div>
       )}
       {error && (
-        <div className="absolute inset-0 flex items-center justify-center p-8 text-destructive bg-background z-10" role="alert">
+        <div className="absolute inset-0 flex items-center justify-center overflow-auto p-4 text-destructive bg-background z-10" role="alert">
           <p>{t('learningHub:docPreview.cannotPreviewSlides')}: {error}</p>
         </div>
       )}
@@ -828,6 +898,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
                         navigateToSlide(idx);
                         if ((viewportRef.current?.clientWidth ?? 0) < 840) {
                           setThumbnailsOpen(false);
+                          rootRef.current?.focus({ preventScroll: true });
                         }
                       }}
                       label={t('learningHub:docPreview.pptxThumbnailItem', { index: index + 1 })}
@@ -850,7 +921,6 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
               style={{
                 ['--pptx-scale' as string]: effectiveScale,
               }}
-              aria-label={fileName ? t('learningHub:docPreview.pptxPreviewLabel', { name: fileName }) : t('learningHub:docPreview.pptxPreviewDefault')}
             />
           </CustomScrollArea>
 

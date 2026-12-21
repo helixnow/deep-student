@@ -26,6 +26,7 @@ import {
 import type { AttachmentMeta, PdfProcessingStatus } from '../../core/types/common';
 import {
   getMediaTypeForAttachment,
+  isCompletedProcessingStage,
   type AttachmentMediaType,
   type MediaInjectMode,
 } from './injectModeUtils';
@@ -45,10 +46,6 @@ export function getLivePdfProcessingStatus(sourceId: string): StorePdfProcessing
 /** sourceId 是否能在后端处理状态表里查到（其余 ID 前缀后端会直接跳过） */
 export function isProcessingTrackedSourceId(sourceId: string | undefined | null): sourceId is string {
   return !!sourceId && PROCESSING_TRACKED_PREFIXES.some((prefix) => sourceId.startsWith(prefix));
-}
-
-function isCompletedStage(stage: string | undefined): boolean {
-  return stage === 'completed' || stage === 'completed_with_issues';
 }
 
 /**
@@ -85,7 +82,7 @@ export function resolveLibraryAttachmentProcessing(
 
   const processingStatus: PdfProcessingStatus = {
     stage: status.stage,
-    percent: isCompletedStage(status.stage) ? 100 : (status.percent ?? 0),
+    percent: isCompletedProcessingStage(status.stage) ? 100 : (status.percent ?? 0),
     readyModes,
     mediaType,
     ...(status.currentPage != null ? { currentPage: status.currentPage } : {}),
@@ -93,19 +90,22 @@ export function resolveLibraryAttachmentProcessing(
     ...(status.error ? { error: status.error } : {}),
   };
 
-  if (isCompletedStage(status.stage)) {
+  if (isCompletedProcessingStage(status.stage)) {
+    if (status.stage === 'completed_with_issues' && !readyModes.length) {
+      return { status: 'error', processingStatus, error: status.error };
+    }
     return {
       status: readyModes.length > 0 ? 'ready' : 'processing',
       processingStatus,
     };
   }
 
-  if (mediaType === 'image' && (status.stage === 'error' || status.stage === 'pending')) {
+  if (mediaType === 'image' && status.stage === 'pending') {
     // 图片原图恒可用：出错 / 从未启动处理都不应把图片拦下或送进会超时转 error 的轮询
     return { status: 'ready', processingStatus };
   }
 
-  if (status.stage === 'error') {
+  if (status.stage === 'error' || status.stage === 'cancelled') {
     if (readyModes.length > 0) {
       // 部分模式已就绪：仍可用，未就绪的模式由附件行提示
       return { status: 'ready', processingStatus };
@@ -115,7 +115,9 @@ export function resolveLibraryAttachmentProcessing(
     );
     return {
       status: 'error',
-      error: status.error || i18n.t('chatV2:inputBar.mediaProcessingFailed', { type: mediaLabel }),
+      error: status.stage === 'cancelled'
+        ? i18n.t('pdf:toolbar.processing_cancelled')
+        : status.error || i18n.t('chatV2:inputBar.mediaProcessingFailed', { type: mediaLabel }),
       processingStatus,
     };
   }
@@ -155,6 +157,7 @@ export async function fetchLibraryAttachmentProcessing(
     return null;
   }
   const sourceId = attachment.sourceId;
+  const previous = getLivePdfProcessingStatus(sourceId);
 
   let status: PdfProcessingStatusResponse | undefined;
   try {
@@ -164,6 +167,11 @@ export async function fetchLibraryAttachmentProcessing(
     status = undefined;
   }
 
+  const current = getLivePdfProcessingStatus(sourceId);
+  if (current !== previous) {
+    // A retry or completion arrived while the library snapshot was in flight.
+    return resolveLibraryAttachmentProcessing(mediaType, current ?? status);
+  }
   const patch = resolveLibraryAttachmentProcessing(mediaType, status);
   if (status && patch.processingStatus) {
     usePdfProcessingStore.getState().setFullStatus(

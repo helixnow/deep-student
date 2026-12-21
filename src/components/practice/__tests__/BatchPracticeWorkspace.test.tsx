@@ -29,6 +29,7 @@ vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: moc
 import BatchPracticeWorkspace from '../BatchPracticeWorkspace';
 import PracticeRecords from '../PracticeRecords';
 import { readUngradedDraft } from '../ungradedDraft';
+import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
 import i18n from '@/i18n';
 
 function draft(): PracticeDraft {
@@ -492,6 +493,256 @@ it('shows the committed score and protects a late local answer without retrying 
   expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === 'qbank_submit_practice')).toBe(false);
 });
 
+describe('deadline and draft ownership', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-28T09:00:00Z'));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function setup(mode = 'mock_exam') {
+    const timed = mode !== 'sequential';
+    let saved: PracticeDraft = {
+      ...draft(),
+      mode,
+      duration_seconds: timed ? 10 : null,
+      deadline: timed ? new Date(Date.now() + 10_000).toISOString() : null,
+    };
+    let result: PracticeAttempt | null = null;
+    const submit = vi.fn(async () => {
+      result = submittedAttempt('correct', { answers: saved.answers, elapsed_seconds: 10 });
+      return result;
+    });
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === 'qbank_get_practice') {
+        if (!args.submitted) return saved;
+        if (!result) throw new Error('not submitted');
+        return result;
+      }
+      if (command === 'qbank_save_practice') {
+        saved = { ...saved, ...args.request, revision: saved.revision + 1 };
+        return saved;
+      }
+      if (command === 'qbank_submit_practice') return submit();
+    });
+    return {
+      submit,
+      getSaved: () => saved,
+      complete: (attempt: PracticeAttempt) => { result = attempt; },
+    };
+  }
+
+  it('flushes on deactivation and never charges hidden time to the untimed paper', async () => {
+    const { getSaved } = setup('sequential');
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const workspace = (active: boolean) => <BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} isActive={active} />;
+    const view = render(workspace(true));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    fireEvent.click(screen.getByRole('radio', { name: 'Option beta' }));
+    await act(async () => { view.rerender(workspace(false)); });
+    expect(getSaved()).toMatchObject({ answers: { q1: 'B' }, elapsed_seconds: 2 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    view.rerender(workspace(true));
+    visibility.mockReturnValue('hidden');
+    fireEvent(document, new Event('visibilitychange'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    visibility.mockReturnValue('visible');
+    fireEvent(document, new Event('visibilitychange'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '下一题' })); });
+    expect(getSaved()).toMatchObject({ answers: { q1: 'B' }, current_index: 1, elapsed_seconds: 3 });
+  });
+
+  it.each(['visibilitychange', 'pageshow'])('submits the latest answer on %s without waiting for a throttled interval', async event => {
+    const { submit, getSaved } = setup();
+    render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByRole('radio', { name: 'Option beta' }));
+    vi.setSystemTime(Date.now() + 11_000);
+    await act(async () => {
+      fireEvent(event === 'pageshow' ? window : document, new Event(event));
+      fireEvent.click(screen.getByRole('radio', { name: 'Option alpha' }));
+    });
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(getSaved().answers).toEqual({ q1: 'B' });
+    expect(screen.getByText('正确 1 题')).toBeInTheDocument();
+    expect(screen.getByText('00:10')).toBeInTheDocument();
+  });
+
+  it.each(['notification', 'resume'])('recovers a failed submission from the official result on %s', async source => {
+    const { submit, complete, getSaved } = setup('timed');
+    submit.mockRejectedValueOnce(new Error('interrupted'));
+    render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByRole('radio', { name: 'Option beta' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(screen.getByRole('alert')).toHaveTextContent('interrupted');
+    expect(getSaved().answers).toEqual({ q1: 'B' });
+    const result = submittedAttempt('correct', { answers: getSaved().answers, elapsed_seconds: 10 });
+    complete(result);
+    const notify = (id: string) => mocks.listeners.get('qbank-practice-updated')?.({ payload: id });
+    await act(async () => { await notify('other-draft'); });
+    expect(screen.getByRole('alert')).toHaveTextContent('interrupted');
+    await act(async () => {
+      if (source === 'notification') await notify('draft1');
+      else fireEvent(window, new Event('pageshow'));
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('正确 1 题')).toBeInTheDocument();
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['pageshow', 'visibilitychange', 'focus', 'tab'])('recovers another window’s early submission on %s', async signal => {
+    const { submit, complete } = setup('timed');
+    const onDirtyChange = vi.fn();
+    const workspace = (active: boolean) => (
+      <BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} onDirtyChange={onDirtyChange} isActive={active} />
+    );
+    const view = render(workspace(true));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    if (signal === 'tab') view.rerender(workspace(false));
+    complete(submittedAttempt('correct', { answers: { q1: 'B' } }));
+    await act(async () => {
+      if (signal === 'tab') view.rerender(workspace(true));
+      else fireEvent(signal === 'visibilitychange' ? document : window, new Event(signal));
+    });
+    expect(screen.getByText('正确 1 题')).toBeInTheDocument();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('ignores a failed navigation write once the deadline result has replaced the draft', async () => {
+    const { complete, submit } = setup();
+    const onDirtyChange = vi.fn();
+    render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} onDirtyChange={onDirtyChange} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    let rejectSave!: (error: Error) => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise((_, reject) => { rejectSave = reject; }));
+    fireEvent.click(screen.getByRole('button', { name: '下一题' }));
+    expect(mocks.invoke).toHaveBeenLastCalledWith('qbank_save_practice', expect.anything());
+    await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
+    complete(submittedAttempt('unanswered'));
+    await act(async () => { await mocks.listeners.get('qbank-practice-updated')?.({ payload: 'draft1' }); });
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.getByRole('button', { name: '返回' })).toBeEnabled();
+    await act(async () => { rejectSave(new Error('draft removed')); });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('recovers a running timed paper when the initial create reply is lost', async () => {
+    const { getSaved } = setup('timed');
+    const { id, scope_id, title, mode } = getSaved();
+    mocks.invoke.mockRejectedValueOnce(new Error('lost create reply'));
+    render(<BatchPracticeWorkspace
+      request={{ id, scope_id, title, mode, duration_seconds: 10, question_ids: ['q1', 'q2'] }}
+      onBack={vi.fn()}
+    />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(mocks.invoke).toHaveBeenCalledWith('qbank_get_practice', { id, submitted: false });
+    expect(screen.getByRole('radio', { name: 'Option beta' })).toBeEnabled();
+    expect(screen.getByText('00:10')).toBeInTheDocument();
+  });
+
+  it('keeps an unsaved choice when the parent recreates the same timed request', async () => {
+    const { getSaved } = setup('timed');
+    const { id, scope_id, title, mode } = getSaved();
+    const workspace = () => <BatchPracticeWorkspace
+      request={{ id, scope_id, title, mode, duration_seconds: 10, question_ids: ['q1', 'q2'] }}
+      onBack={vi.fn()}
+    />;
+    mocks.invoke.mockResolvedValueOnce(getSaved());
+    const view = render(workspace());
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    fireEvent.click(screen.getByRole('radio', { name: 'Option beta' }));
+    await act(async () => { view.rerender(workspace()); });
+    expect(screen.getByRole('radio', { name: 'Option beta' })).toBeChecked();
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === 'qbank_create_practice')).toHaveLength(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    expect(getSaved().answers).toEqual({ q1: 'B' });
+  });
+
+  it('allows leaving a confirmed result while the original submit reply is still pending', async () => {
+    const { submit, complete } = setup();
+    let release!: (result: PracticeAttempt) => void;
+    submit.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const back = vi.fn();
+    render(<BatchPracticeWorkspace practiceId="draft1" onBack={back} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(submit).toHaveBeenCalledTimes(1);
+    const result = submittedAttempt('unanswered');
+    complete(result);
+    await act(async () => { fireEvent(window, new Event('focus')); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '返回' })); });
+    expect(back).toHaveBeenCalledTimes(1);
+    await act(async () => { release(result); });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['draft', 'submitted'])('keeps the restart ID after a lost reply and failed read (%s)', async phase => {
+    const original = submittedAttempt('correct', { mode: 'timed', duration_seconds: 600 });
+    let created: PracticeDraft | undefined;
+    let offline = true;
+    const ids: string[] = [];
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === 'qbank_create_practice') {
+        ids.push(args.request.id);
+        created ??= { ...draft(), id: args.request.id, mode: 'timed', duration_seconds: 600,
+          deadline: new Date(Date.now() + 600_000).toISOString() };
+        if (offline) throw new Error('restart reply lost');
+        if (phase === 'submitted') throw new Error('already submitted');
+        return created;
+      }
+      if (command !== 'qbank_get_practice') return;
+      if (args.id === original.id) return original;
+      if (offline || !args.submitted) throw new Error('draft unavailable');
+      return submittedAttempt('unanswered', { id: args.id, mode: 'timed', duration_seconds: 600 });
+    });
+    render(<BatchPracticeWorkspace practiceId={original.id} submitted onBack={vi.fn()} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const restart = () => fireEvent.click(screen.getByRole('button', { name: '重新练习' }));
+    await act(async () => { restart(); });
+    expect(screen.getByRole('alert')).toHaveTextContent('restart reply lost');
+    offline = false;
+    await act(async () => { restart(); });
+    expect(ids).toEqual([created!.id, created!.id]);
+    expect(screen.queryByRole('alert')).toBeNull();
+    if (phase === 'draft') expect(screen.getByRole('radio', { name: 'Option beta' })).toBeEnabled();
+    else {
+      expect(screen.queryByRole('radio')).toBeNull();
+      expect(screen.queryByText('正确 1 题')).toBeNull();
+    }
+  });
+
+  it.each([true, false])('creates just one timed draft on repeated restart (lost reply: %s)', async lost => {
+    const attempt = submittedAttempt('correct', { mode: 'timed', duration_seconds: 600 });
+    let created: PracticeDraft | undefined;
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === 'qbank_get_practice') return args.submitted ? attempt : created;
+      if (command === 'qbank_create_practice') {
+        created = { ...draft(), id: args.request.id, mode: 'timed', duration_seconds: 600,
+          deadline: new Date(Date.now() + 600_000).toISOString() };
+        if (lost) throw new Error('reply lost');
+        return created;
+      }
+    });
+    render(<BatchPracticeWorkspace practiceId="draft1" submitted onBack={vi.fn()} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const restart = screen.getByRole('button', { name: '重新练习' });
+    await act(async () => { fireEvent.click(restart); fireEvent.click(restart); });
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === 'qbank_create_practice')).toHaveLength(1);
+    if (lost) expect(mocks.invoke).toHaveBeenCalledWith('qbank_get_practice', { id: created?.id, submitted: false });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('radio', { name: 'Option beta' })).not.toBeChecked();
+  });
+});
+
 it('moves on after a 1.3s save despite a stopwatch tick', async () => {
   const saves: PracticeDraft[] = [];
   mocks.invoke.mockImplementation(async (command, args) => {
@@ -515,7 +766,7 @@ it('traps narrow answer sheet focus and restores it on close or navigation', asy
     if (command === 'qbank_get_practice') return draft();
     if (command === 'qbank_save_practice') return { ...draft(), ...args.request, revision: 2 };
   });
-  render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+  render(<ContainerSizeProvider width={820}><BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} /></ContainerSizeProvider>);
   await screen.findByText('First question');
   const trigger = screen.getByRole('button', { name: '答题卡' });
   fireEvent.click(trigger);
@@ -536,12 +787,44 @@ it('traps narrow answer sheet focus and restores it on close or navigation', asy
   expect(document.activeElement).toHaveTextContent('Second question');
 });
 
+it('keeps answer and navigation shortcuts available with a side-by-side answer sheet', async () => {
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return draft();
+    if (command === 'qbank_save_practice') return { ...draft(), ...args.request, revision: 2 };
+  });
+  render(<ContainerSizeProvider width={900}><BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} /></ContainerSizeProvider>);
+  await screen.findByText('First question');
+  const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(900);
+  try {
+    fireEvent.click(screen.getByRole('button', { name: '答题卡' }));
+    expect(screen.getByRole('complementary', { name: '答题卡' })).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement!, { key: 'b' });
+    expect(screen.getByRole('radio', { name: 'Option beta' })).toBeChecked();
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
+    await screen.findByText('Second question');
+    const jump = () => screen.getByRole('button', { name: i18n.t('practice:answerSheet.jumpTo', { index: 1 }) });
+    jump().focus();
+    fireEvent.keyDown(jump(), { key: 'Escape' });
+    const opener = screen.getByRole('button', { name: '答题卡' });
+    expect(opener).toHaveFocus();
+    fireEvent.click(opener);
+    jump().focus();
+    fireEvent.click(jump());
+    await screen.findByText('First question');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toHaveTextContent('First question');
+  } finally {
+    width.mockRestore();
+  }
+});
+
 it('keeps favorites independent from this round marks and answer drafts', async () => {
   let saved = draft();
+  const source = { ...saved.questions[0]!, updated_at: 'v1' };
   mocks.invoke.mockImplementation(async (command, args) => {
     if (command === 'qbank_get_practice') return saved;
-    if (command === 'qbank_get_question') return { is_favorite: false };
-    if (command === 'qbank_toggle_favorite') return { is_favorite: true };
+    if (command === 'qbank_get_question') return source;
+    if (command === 'qbank_update_question') return { ...source, is_favorite: true, updated_at: 'v2' };
     if (command === 'qbank_save_practice') {
       saved = { ...saved, ...args.request, revision: saved.revision + 1 };
       return saved;
@@ -549,10 +832,62 @@ it('keeps favorites independent from this round marks and answer drafts', async 
   });
   render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
   await screen.findByText('First question');
-  fireEvent.click(screen.getByRole('button', { name: '收藏' }));
+  fireEvent.click(await screen.findByRole('button', { name: '收藏' }));
   await waitFor(() => expect(screen.getByRole('button', { name: '收藏' })).toHaveAttribute('aria-pressed', 'true'));
+  expect(mocks.invoke).toHaveBeenCalledWith('qbank_update_question', { request: {
+    question_id: 'q1', params: { is_favorite: true, expected_updated_at: 'v1' }, record_history: false,
+  } });
   expect(saved.marked_ids).toEqual([]);
   expect(saved.answers).toEqual({});
+});
+
+it.each(['already starred', 'lost receipt', 'replaced'] as const)('preserves the favorite intent when the source is %s', async scenario => {
+  const saved = draft();
+  let live = { ...saved.questions[0]!, updated_at: 'v1' };
+  let writes = 0;
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return saved;
+    if (command === 'qbank_get_question') return live;
+    if (command === 'qbank_toggle_favorite' || command === 'qbank_update_question') {
+      writes++;
+      if (scenario === 'replaced') live = { ...live, content: 'Replacement question', updated_at: 'v2' };
+      if (command === 'qbank_update_question' && args.request.params.expected_updated_at !== live.updated_at) {
+        throw new Error('QBANK_CONFLICT');
+      }
+      live = { ...live, is_favorite: !live.is_favorite, updated_at: 'v3' };
+      if (scenario === 'lost receipt') throw new Error('private transport details');
+      return live;
+    }
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+  const star = await screen.findByRole('button', { name: '收藏', pressed: false });
+  if (scenario === 'already starred') live = { ...live, updated_at: 'v2', is_favorite: true };
+  fireEvent.click(star);
+  if (scenario === 'replaced') {
+    await waitFor(() => expect(star).not.toBeInTheDocument());
+    expect(live.is_favorite).toBe(false);
+    expect(screen.getByText('First question')).toBeInTheDocument();
+  } else {
+    await waitFor(() => expect(star).toHaveAttribute('aria-pressed', 'true'));
+    expect(live.is_favorite).toBe(true);
+    expect(screen.queryByText('private transport details')).toBeNull();
+  }
+  expect(writes).toBe(scenario === 'already starred' ? 0 : 1);
+});
+
+it('keeps a resumed draft usable without favoriting a different version of the question', async () => {
+  const saved = draft();
+  mocks.invoke.mockImplementation(async command => {
+    if (command === 'qbank_get_practice') return saved;
+    if (command === 'qbank_get_question') return { ...saved.questions[0], content: 'Replacement question' };
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  fireEvent.click(screen.getByRole('radio', { name: /Option beta/ }));
+  expect(screen.getByRole('radio', { name: /Option beta/ })).toBeChecked();
+  fireEvent.keyDown(document.body, { key: 'F' });
+  expect(mocks.invoke.mock.calls.some(([command]) => command === 'qbank_toggle_favorite')).toBe(false);
+  expect(screen.queryByRole('button', { name: '收藏' })).toBeNull();
 });
 
 it('shows saved failed drafts and diagnostics while keeping the result awaiting grading', async () => {
@@ -903,6 +1238,70 @@ it.each([
   },
 );
 
+it('uses the current error tag and preserves later bank tags when updating an older attempt', async () => {
+  const attempt = submittedAttempt('incorrect');
+  attempt.questions[0]!.tags = ['old', '错因:概念不清'];
+  let live = { ...attempt.questions[0]!, updated_at: 'v1', tags: ['current', '错因:审题遗漏'] };
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return attempt;
+    if (command === 'qbank_get_question') return live;
+    if (command === 'qbank_get_history') return [];
+    if (command === 'qbank_update_question') {
+      live = { ...live, ...args.request.params };
+      return live;
+    }
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" submitted onBack={vi.fn()} />);
+  await screen.findByRole('button', { name: '审题遗漏', pressed: true });
+  live = { ...live, tags: [...live.tags, 'another edit'] };
+  fireEvent.click(screen.getByRole('button', { name: '公式记错' }));
+  await waitFor(() => expect(live.tags).toEqual(['current', 'another edit', '错因:公式记错']));
+  expect(attempt.questions[0]!.tags).toEqual(['old', '错因:概念不清']);
+});
+
+it('keeps the frozen result but hides unrelated feedback and bank writes after a source edit', async () => {
+  const attempt = submittedAttempt('incorrect');
+  const live = { ...attempt.questions[0]!, answer: 'A', ai_feedback: 'Feedback about a different answer' };
+  mocks.invoke.mockImplementation(async command => {
+    if (command === 'qbank_get_practice') return attempt;
+    if (command === 'qbank_get_question') return live;
+    if (command === 'qbank_get_history') return [];
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" submitted onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  expect(screen.queryByText(live.ai_feedback)).toBeNull();
+  expect(screen.queryByRole('button', { name: /AI 解析/ })).toBeNull();
+  expect(screen.queryByRole('group', { name: '错因归因' })).toBeNull();
+  expect(screen.queryByRole('button', { name: i18n.t('practice:editor.favorite') })).toBeNull();
+  expect(screen.getByText('SECRET EXPLANATION')).toBeInTheDocument();
+  expect(screen.getByTestId('practice-manual-override-toggle')).toBeEnabled();
+});
+
+it('distinguishes a failed source lookup from a deleted question and retries without reloading on grade updates', async () => {
+  const attempt = submittedAttempt('incorrect');
+  let reads = 0;
+  mocks.invoke.mockImplementation(async command => {
+    if (command === 'qbank_get_practice') return structuredClone(attempt);
+    if (command === 'qbank_get_question') {
+      if (++reads === 1) throw new Error('unavailable');
+      return attempt.questions[0];
+    }
+    if (command === 'qbank_get_history') return [];
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" submitted onBack={vi.fn()} />);
+  const warning = await screen.findByText(i18n.t('exam_sheet:practiceSourceReadFailed'));
+  expect(screen.queryByText(i18n.t('practice:batch.sourceUnavailable'))).toBeNull();
+  expect(screen.getByText('SECRET EXPLANATION')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: /AI 解析/ })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: i18n.t('common:retry') }));
+  await screen.findByRole('button', { name: /AI 解析/ });
+  expect(warning).not.toBeInTheDocument();
+  await act(async () => {
+    await mocks.listeners.get('qbank-practice-updated')!({ payload: attempt.id });
+  });
+  expect(reads).toBe(2);
+});
+
 it('hides AI analysis when the source was deleted after submission despite the saved availability flag', async () => {
   const attempt = submittedAttempt('correct');
   mocks.invoke.mockImplementation(async (command) => {
@@ -1002,6 +1401,37 @@ it('treats whitespace-only answers as unanswered, clears them before submit, and
   } finally {
     window.removeEventListener('learning-today:refresh', onRefresh);
   }
+});
+
+it('keeps invalid manual scores out of the grade history and clears a failed write on retry', async () => {
+  const attempt = submittedAttempt('correct');
+  let attempts = 0;
+  mocks.invoke.mockImplementation(async command => {
+    if (command === 'qbank_get_practice') return attempt;
+    if (command === 'qbank_grade_practice_manually') {
+      if (++attempts === 1) throw new Error('Write interrupted');
+      return attempt;
+    }
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" submitted onBack={vi.fn()} />);
+  fireEvent.click(await screen.findByTestId('practice-manual-override-toggle'));
+  const input = screen.getByTestId('practice-manual-override-score-input');
+  const save = screen.getByTestId('practice-manual-override-save');
+  for (const value of ['', '-1', '101', '45.5']) {
+    fireEvent.change(input, { target: { value } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(save).toBeDisabled();
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(attempts).toBe(0);
+  }
+  fireEvent.change(input, { target: { value: '100' } });
+  fireEvent.click(save);
+  await screen.findByText('Write interrupted');
+  expect(input).toHaveValue(100);
+  fireEvent.click(save);
+  await screen.findByTestId('practice-manual-override-toggle');
+  expect(attempts).toBe(2);
+  expect(screen.queryByText('Write interrupted')).toBeNull();
 });
 
 it('shows expanded AI subjective grading rationale, reconciles partial-credit metrics, and saves inline manual score override (S2-05)', async () => {
@@ -1269,7 +1699,7 @@ it('shows AI grading status banner during pending_count > 0, announces the final
 it('normalizes mixed-case image roles and gates shared material answer images until attempt submission', async () => {
   const requestedIds: string[] = [];
   const base = draft();
-  const questionWithImages = {
+  const questionWithImages: PracticeDraft['questions'][number] = {
     ...base.questions[0]!,
     images: [
       { id: 'img-q', name: 'stem.png', mime: 'image/png', hash: 'hash-stem', role: 'Question' as never },
@@ -1279,6 +1709,7 @@ it('normalizes mixed-case image roles and gates shared material answer images un
     materials: [
       {
         id: 'mat-1',
+        version: 1,
         content: '共享背景材料',
         images: [
           { id: 'm-img-q', name: 'mat-stem.png', mime: 'image/png', hash: 'hash-mat-q', role: 'question' },

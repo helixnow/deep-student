@@ -138,6 +138,16 @@ describe('context.rs::turn_volatile_tests', () => {
     expect(round2).not.toContain('第一轮命中');
   });
 
+  it('anchors local weeks even when the next occurrence crosses New Year', () => {
+    const now = new Date(2026, 11, 27, 23, 59);
+    const facts = buildRuntimeFactsBlock('下周五我在哪里上课？', { now });
+    expect(facts).toContain('本周 周一=2026-12-21');
+    expect(facts).toContain('下周 周一=2026-12-28');
+    expect(facts).toContain('周五=2027-01-01 周六=2027-01-02 周日=2027-01-03');
+    expect(buildRuntimeFactsBlock('我的安排', { now: new Date(2026, 11, 28) }))
+      .toContain('本周 周一=2026-12-28');
+  });
+
   it('runtime_facts_with_date_live_inside_injected_context', () => {
     const facts = buildRuntimeFactsBlock('讲讲牛顿第二定律');
     expect(facts.startsWith('<runtime_facts>')).toBe(true);

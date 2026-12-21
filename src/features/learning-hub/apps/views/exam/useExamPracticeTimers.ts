@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { useQuestionBankStore } from '@/stores/questionBankStore';
 import type { PracticeMode } from '@/api/questionBankApi';
@@ -50,7 +51,6 @@ export function useExamPracticeTimers({
 
   const [elapsedTime, setElapsedTime] = useState(0);
   const [isTimerRunning, setIsTimerRunning] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mockExamTimeoutHandledRef = useRef<string | null>(null);
   const timedTimeoutHandledRef = useRef<string | null>(null);
 
@@ -58,19 +58,6 @@ export function useExamPracticeTimers({
   useEffect(() => {
     setElapsedTime(0);
   }, [sessionId]);
-
-  // 进入做题模式时自动开始计时
-  useEffect(() => {
-    if (viewMode === 'practice') {
-      setIsTimerRunning(true);
-    } else {
-      setIsTimerRunning(false);
-    }
-  }, [viewMode]);
-
-  const toggleTimer = useCallback(() => {
-    setIsTimerRunning(prev => !prev);
-  }, []);
 
   const activeAdvancedTimerDuration = useMemo(() => {
     if (gradingMode === 'on_submit') return null;
@@ -97,6 +84,17 @@ export function useExamPracticeTimers({
     if (practiceMode === 'mock_exam') return activeMockExamSession?.started_at || null;
     return null;
   }, [practiceMode, activeTimedSession, activeMockExamSession]);
+
+  // 同一组件可切换题库。后台保活和切题不重置手动暂停，新的会话独立启动。
+  useEffect(() => {
+    setIsTimerRunning(viewMode === 'practice' && gradingMode === 'immediate');
+  }, [sessionId, viewMode, gradingMode, activeAdvancedStartedAt]);
+
+  const toggleTimer = useCallback(() => {
+    if (activeAdvancedTimerDuration == null && gradingMode === 'immediate') {
+      setIsTimerRunning(prev => !prev);
+    }
+  }, [activeAdvancedTimerDuration, gradingMode]);
 
   // 限时练习的暂停补偿：TimedPracticeMode 恢复会话按 started_at + duration
   // + paused_seconds 计算倒计时终点，这里的 elapsed 必须同口径扣除
@@ -128,65 +126,47 @@ export function useExamPracticeTimers({
       setIsTimerRunning(false);
     }
   }, [
+    sessionId,
     viewMode,
+    gradingMode,
     practiceMode,
     activeTimedSession,
     activeMockExamSession,
     activeDailyPractice,
   ]);
 
-  // 计时器逻辑
-  // 标签页：普通练习的秒表在 isActive === false 时暂停，避免后台计时不精确；
-  //   限时/模拟考（advanced runtime）必须按墙钟走：后台切换、休眠恢复都不能"暂停"考试，
-  //   否则与后端 time_spent（ended_at - started_at）和启动页的绝对时间倒计时不一致。
   useEffect(() => {
-    if (gradingMode === 'on_submit') return;
-    const advancedRuntime = activeAdvancedTimerDuration != null;
-    if (viewMode === 'practice' && isTimerRunning && (isActive !== false || advancedRuntime)) {
-      timerRef.current = setInterval(() => {
-        if (advancedRuntime && activeAdvancedStartedAt) {
-          const startedMs = Date.parse(activeAdvancedStartedAt);
-          if (Number.isFinite(startedMs)) {
-            // 墙钟推算，免疫 setInterval 漂移与系统休眠；扣除累计暂停时长，
-            // 与 TimedPracticeMode 的倒计时终点口径一致
-            setElapsedTime(Math.max(
-              0,
-              Math.floor((Date.now() - startedMs) / 1000) - activeAdvancedPausedSeconds,
-            ));
-            return;
-          }
-        }
-        setElapsedTime(prev => prev + 1);
-      }, 1000);
+    if (gradingMode === 'on_submit' || viewMode !== 'practice' || !isTimerRunning) return;
+    const startedMs = activeAdvancedStartedAt ? Date.parse(activeAdvancedStartedAt) : NaN;
+    const duration = activeAdvancedTimerDuration;
+    if (duration != null && Number.isFinite(startedMs)) {
+      // 考试按绝对截止时间走，恢复页面时立即校准，不等待后台节流的下一次 tick。
+      const sync = () => setElapsedTime(Math.min(duration, Math.max(
+        0, Math.floor((Date.now() - startedMs) / 1000) - activeAdvancedPausedSeconds,
+      )));
+      sync();
+      const timer = setInterval(sync, 1000);
+      const unsubscribe = registerEventEntries([
+        { target: 'document', type: 'visibilitychange', listener: sync },
+        { target: 'window', type: 'pageshow', listener: sync },
+      ]);
+      return () => {
+        clearInterval(timer);
+        unsubscribe();
+      };
     }
-    return () => {
-      if (timerRef.current) {
-        clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, [viewMode, isTimerRunning, isActive, activeAdvancedTimerDuration, activeAdvancedStartedAt, activeAdvancedPausedSeconds, gradingMode]);
+    if (isActive === false) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') setElapsedTime(prev => prev + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [sessionId, viewMode, isTimerRunning, isActive, activeAdvancedTimerDuration, activeAdvancedStartedAt, activeAdvancedPausedSeconds, gradingMode]);
 
   const isAdvancedRuntimeTimer = activeAdvancedTimerDuration != null;
   const advancedTimerRemaining = useMemo(() => {
     if (activeAdvancedTimerDuration == null) return null;
     return Math.max(activeAdvancedTimerDuration - elapsedTime, 0);
   }, [activeAdvancedTimerDuration, elapsedTime]);
-
-  useEffect(() => {
-    if (viewMode !== 'practice' || !activeAdvancedStartedAt || activeAdvancedTimerDuration == null) {
-      return;
-    }
-    const startedMs = Date.parse(activeAdvancedStartedAt);
-    if (!Number.isFinite(startedMs)) return;
-    // 恢复时同样扣除累计暂停时长，保持与 tick 推算、启动页倒计时同口径
-    const restoredElapsed = Math.min(
-      activeAdvancedTimerDuration,
-      Math.max(0, Math.floor((Date.now() - startedMs) / 1000) - activeAdvancedPausedSeconds),
-    );
-    setElapsedTime(restoredElapsed);
-    setIsTimerRunning(true);
-  }, [viewMode, activeAdvancedStartedAt, activeAdvancedTimerDuration, activeAdvancedPausedSeconds]);
 
   // 限时练习到期强制结束
   useEffect(() => {
@@ -235,6 +215,11 @@ export function useExamPracticeTimers({
     viewMode,
   ]);
 
+  // 同一题库切到别的练习时，旧模拟考仍可能留在 store 中等待回执。
+  const mockViewId = useRef<string | undefined>();
+  mockViewId.current = viewMode === 'practice' && gradingMode === 'immediate' && practiceMode === 'mock_exam'
+    ? activeMockExamSession?.id : undefined;
+
   // 模拟考到期自动交卷
   useEffect(() => {
     if (!activeMockExamSession || activeMockExamSession.is_submitted) {
@@ -257,6 +242,7 @@ export function useExamPracticeTimers({
     setIsTimerRunning(false);
     const isCurrentSubmission = () => (
       latestSessionScopeRef.current === sessionScope
+      && mockViewId.current === activeMockExamSession.id
       && useQuestionBankStore.getState().mockExamSession?.id === activeMockExamSession.id
       && useQuestionBankStore.getState().mockExamSession?.exam_id === activeMockExamSession.exam_id
     );

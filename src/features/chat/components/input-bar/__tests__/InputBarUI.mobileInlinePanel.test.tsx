@@ -1,6 +1,10 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
+import { sessionManager } from '../../../core/session/sessionManager';
+import {
+  awaitChatPrefillRender, requestChatNewSession, takeNewSessionPrefill, resetChatNavigationHandshakeForTest,
+} from '../../../navigation/pendingChatNavigation';
 import { InputBarUI } from '../InputBarUI';
 import { createDefaultPanelStates } from '../../../core/types/common';
 import type { AttachmentMeta, PanelStates } from '../../../core/types/common';
@@ -52,6 +56,52 @@ function panelStatesWith(open: Partial<PanelStates>): PanelStates {
 }
 
 describe('InputBarUI mobile inline composer panels (P0-1)', () => {
+  it('acknowledges the mounted target textarea once without sending', () => {
+    const current = vi.spyOn(sessionManager, 'getCurrentSessionId').mockReturnValue('sess_target');
+    const result = vi.fn();
+    const onSend = vi.fn();
+    try {
+      requestChatNewSession({ content: 'A', onPrefillResult: result });
+      awaitChatPrefillRender('sess_target', takeNewSessionPrefill()!);
+      expect(result).not.toHaveBeenCalled();
+      const view = renderInputBar({ inputValue: 'A', sessionId: 'sess_target', onSend });
+      expect(view.container.querySelector('textarea')?.value).toBe('A');
+      expect(result.mock.calls).toEqual([[true, 'sess_target']]);
+      expect(onSend).not.toHaveBeenCalled();
+    } finally {
+      current.mockRestore();
+      resetChatNavigationHandshakeForTest();
+    }
+  });
+
+  it('drafts a one-question quiz from the mobile menu without sending or clearing attachments', async () => {
+    const onInputChange = vi.fn();
+    const onSend = vi.fn();
+    const onExecuteBuiltinSlashCommand = vi.fn();
+    const onClearAttachments = vi.fn();
+    const onRemoveAttachment = vi.fn();
+    const draft = '卫星升轨\n比较两个圆轨道的速度';
+    renderInputBar({
+      inputValue: draft,
+      canSend: true,
+      attachments: [{
+        id: 'a1', name: 'orbit.pdf', type: 'document', mimeType: 'application/pdf',
+        size: 2048, status: 'ready', sourceId: 'orbit',
+      }],
+      onInputChange, onSend, onExecuteBuiltinSlashCommand, onClearAttachments, onRemoveAttachment,
+    });
+
+    fireEvent.click(screen.getByTestId('btn-toggle-attachments'));
+    expect(onInputChange).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByText('自测 · 先让我答'));
+    expect(onInputChange).toHaveBeenCalledWith(`/quiz --wait ${draft}`);
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onExecuteBuiltinSlashCommand).not.toHaveBeenCalled();
+    expect(onClearAttachments).not.toHaveBeenCalled();
+    expect(onRemoveAttachment).not.toHaveBeenCalled();
+    expect(screen.getByRole('listitem', { name: 'orbit.pdf' })).toBeInTheDocument();
+  });
+
   it('renders the attachment panel inline inside the composer shell instead of a portal overlay', () => {
     renderInputBar({ panelStates: panelStatesWith({ attachment: true }) });
 

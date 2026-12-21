@@ -160,10 +160,16 @@ export interface PrefillChatInputDetail {
   autoSend?: boolean;
   /** 先新建会话再填入（周报复盘等独立话题，不混进当前对话） */
   newSession?: boolean;
+  /** 返回或切卡时撤回尚未完成的新会话预填。 */
+  signal?: AbortSignal;
+  /** 本地新会话输入框显示预填后回传目标 ID。不会传入 IPC 或持久化。 */
+  onPrefillResult?: (ok: boolean, sessionId?: string) => void;
 }
 
 export interface ChatV2SetInputDetail {
   content: string;
+  /** Add study material to an editable draft without replacing the learner's text. */
+  appendToDraft?: boolean;
   /** For a specific composer only. Generic prefill listeners must not redirect this draft. */
   handoff?: { sessionId: string; messageId: string; agentHandle: string };
   autoSend?: boolean;

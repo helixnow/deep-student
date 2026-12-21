@@ -238,6 +238,14 @@ export const SessionRow = React.memo(function SessionRow({
   nowMinute, actions, variant,
 }: SessionRowProps) {
   const { t } = useTranslation(['sidebar', 'common', 'chatV2', 'superAgent']);
+  const rowRef = useRef<HTMLDivElement>(null);
+  const focusThread = () => {
+    rowRef.current?.querySelector<HTMLButtonElement>('[data-workbench-sidebar-row="thread"]')?.focus();
+  };
+  const cancelDelete = () => {
+    actions.resetDeleteConfirmation();
+    focusThread();
+  };
   const isSuper = variant === 'super';
   const prefersReducedMotion = useReducedMotion();
   const sessionTitle = title || t('chatV2:page.untitled');
@@ -311,7 +319,9 @@ export const SessionRow = React.memo(function SessionRow({
         '@container/session-row group/thread-row relative',
         isDragged && 'opacity-55'
       )}
+      ref={rowRef}
       data-session-variant={variant}
+      data-sidebar-session-id={sessionId}
       onMouseEnter={() => {
         beginSessionHoverPrefetch(sessionId);
       }}
@@ -440,28 +450,29 @@ export const SessionRow = React.memo(function SessionRow({
         <div
           data-session-delete-confirm=""
           role="alertdialog"
-          aria-label={isSuper ? t('superAgent:sidebar.deleteConfirm') : t('sidebar:delete.confirm_hint')}
+          aria-label={`${sessionTitle} · ${isSuper ? t('superAgent:sidebar.deleteConfirm') : t('sidebar:delete.confirm_hint')}`}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === 'Escape') {
               event.preventDefault();
               event.stopPropagation();
-              actions.resetDeleteConfirmation();
+              cancelDelete();
             }
           }}
-          className="mt-0.5 flex items-center justify-between gap-2 rounded-[10px] border border-destructive/25 bg-destructive/10 py-1.5 pl-2 pr-1"
+          className="mt-0.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-[10px] border border-destructive/25 bg-destructive/10 py-1.5 pl-2 pr-1"
         >
-          <span className="min-w-0 truncate text-2xs leading-none text-destructive">
+          <span className="min-w-0 flex-1 basis-28 text-2xs leading-snug text-destructive [overflow-wrap:anywhere]">
             {isSuper
               ? <span className="block whitespace-normal leading-snug">{t('superAgent:sidebar.deleteConfirm')}</span>
               : t('sidebar:delete.confirm_hint')}
           </span>
-          <span className="flex shrink-0 items-center gap-0.5">
+          <span className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-0.5">
             <DsButton
               variant="ghost"
               size="sm"
               className="h-6 px-2 text-2xs"
-              onClick={actions.resetDeleteConfirmation}
+              autoFocus
+              onClick={cancelDelete}
             >
               {t('common:cancel')}
             </DsButton>
@@ -469,7 +480,10 @@ export const SessionRow = React.memo(function SessionRow({
               variant="ghost"
               size="sm"
               className="h-6 px-2 text-2xs text-destructive hover:bg-destructive/15 hover:text-destructive"
-              onClick={() => void actions.delete(sessionId)}
+              onClick={() => {
+                focusThread();
+                void actions.delete(sessionId);
+              }}
             >
               {t('common:delete')}
             </DsButton>
@@ -478,7 +492,7 @@ export const SessionRow = React.memo(function SessionRow({
       )}
 
       {/* 右侧渐变遮罩悬浮操作簇：细指针 hover/focus 时平滑浮现；粗指针在宽抽屉（>=240px）常显双钮，窄平板侧栏收口为单一更多菜单避免挤没标题 */}
-      {!collapsed && !isSuper && (
+      {!collapsed && !isSuper && !isConfirmingDelete && (
         <>
           <div
             className={cn(

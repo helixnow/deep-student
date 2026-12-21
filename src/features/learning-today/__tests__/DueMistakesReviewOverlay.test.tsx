@@ -23,6 +23,7 @@ vi.mock('@/components/ReviewSession', () => ({
 import { DueMistakesReviewOverlay } from '../DueMistakesReviewOverlay';
 import { DUE_MISTAKES_SESSION_KEY, isDueMistakesReviewOpen, openDueMistakesReview } from '../dueMistakesReview';
 import { useReviewPlanStore } from '@/stores/reviewPlanStore';
+import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
 
 const item = (id: string, examId: string) => ({
   plan: { id, question_id: `q-${id}`, exam_id: examId } as never,
@@ -69,6 +70,46 @@ describe('DueMistakesReviewOverlay', () => {
     render(<DueMistakesReviewOverlay />);
     await waitFor(() => expect(screen.getByText('db locked')).toBeInTheDocument());
     expect(screen.getByText('加载到期错题失败')).toBeInTheDocument();
+  });
+
+  it('retries a failed load in place and confirms Escape on a desktop review', async () => {
+    loadDueMistakeItems.mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ items: [item('a', 'exam-1')], missing: 1, failed: 1 });
+    render(<ContainerSizeProvider width={960}><DueMistakesReviewOverlay /></ContainerSizeProvider>);
+    expect(await screen.findByRole('alert')).toHaveTextContent('加载到期错题失败');
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    await screen.findByTestId('review-session');
+    expect(screen.getByText(/暂时无法读取/)).toBeInTheDocument();
+    expect(loadDueMistakeItems).toHaveBeenCalledTimes(2);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByTestId('due-mistakes-exit-confirm')).toBeInTheDocument();
+    expect(isDueMistakesReviewOpen()).toBe(true);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(isDueMistakesReviewOpen()).toBe(false);
+    expect(refreshTodayLearning).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not replace another set’s active review when due items arrive', async () => {
+    loadDueMistakeItems.mockResolvedValueOnce({ items: [item('a', 'exam-1')], missing: 0 });
+    useReviewPlanStore.getState().startSession([item('b', 'exam-2')], 'exam-2');
+    const original = useReviewPlanStore.getState().session;
+    render(<DueMistakesReviewOverlay />);
+    await screen.findByText(/另一个题目集/);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(useReviewPlanStore.getState().session).toBe(original);
+    expect(refreshTodayLearning).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not start a stale queue after closing mid-load', async () => {
+    let finish!: (value: unknown) => void;
+    loadDueMistakeItems.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const view = render(<DueMistakesReviewOverlay />);
+    expect(screen.getByRole('status')).toHaveTextContent('正在准备');
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+    view.unmount();
+    expect(loadDueMistakeItems.mock.calls[0][0].aborted).toBe(true);
+    await act(async () => finish({ items: [item('a', 'exam-1')], missing: 0 }));
+    expect(useReviewPlanStore.getState().session.isActive).toBe(false);
   });
 
   it('requires confirmation before exiting via mobile header back button during an active review session', async () => {

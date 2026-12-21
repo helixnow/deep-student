@@ -1,10 +1,18 @@
-import { isIP } from 'node:net';
 import { Agent, ProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import { CookieJar } from 'tough-cookie';
+import { bypassEnvironmentProxy, bypassProxy, createAutomaticProxyResolver, environmentDefinesProxy, proxyUrlFor } from '../../host/platform/http/proxy.ts';
+import { isLoopbackHost } from '../../host/platform/net-policy/index.ts';
+export { bypassProxy };
 
 export interface ProxyConfig { url: string; basicAuth?: { username: string; password: string }; noProxy?: string }
 export interface HttpClientOptions {
-  proxy?: { all?: string | ProxyConfig; http?: string | ProxyConfig; https?: string | ProxyConfig } | null;
+  proxy?: {
+    all?: string | ProxyConfig;
+    http?: string | ProxyConfig;
+    https?: string | ProxyConfig;
+    /** MCP bridges keep loopback local on every hop, including redirects from remote endpoints. */
+    bypassLoopback?: boolean;
+  } | null;
   maxRedirections?: number | null;
   connectTimeout?: number | null;
 }
@@ -28,71 +36,11 @@ function refererFor(next: URL, previous: URL): string | null {
   return referer.href;
 }
 
-interface IpAddress { family: 4 | 6; value: bigint }
-interface IpRule extends IpAddress { prefix: number }
-
-/** `IpNet::from_str` / `IpAddr::from_str`：IPv4、IPv6、IPv4 内嵌 IPv6 与 CIDR。 */
-function parseIpAddress(input: string): IpAddress | null {
-  const family = isIP(input);
-  if (family === 4) {
-    return { family: 4, value: input.split('.').reduce((value, part) => (value << 8n) | BigInt(Number(part)), 0n) };
-  }
-  if (family !== 6) return null;
-  let text = input.toLowerCase();
-  const lastColon = text.lastIndexOf(':');
-  const tail = text.slice(lastColon + 1);
-  if (tail.includes('.')) {
-    const [a, b, c, d] = tail.split('.').map(Number);
-    text = `${text.slice(0, lastColon + 1)}${((a! << 8) | b!).toString(16)}:${((c! << 8) | d!).toString(16)}`;
-  }
-  const [head = '', rest] = text.split('::');
-  const left = head === '' ? [] : head.split(':');
-  const right = rest === undefined || rest === '' ? [] : rest.split(':');
-  const groups = [...left, ...Array<string>(8 - left.length - right.length).fill('0'), ...right];
-  return { family: 6, value: groups.reduce((value, group) => (value << 16n) | BigInt(`0x${group || '0'}`), 0n) };
-}
-
-function parseIpRule(entry: string): IpRule | null {
-  const slash = entry.indexOf('/');
-  const address = parseIpAddress(slash === -1 ? entry : entry.slice(0, slash));
-  if (!address) return null;
-  const bits = address.family === 4 ? 32 : 128;
-  if (slash === -1) return { ...address, prefix: bits };
-  const prefix = Number(entry.slice(slash + 1));
-  if (!Number.isInteger(prefix) || prefix < 0 || prefix > bits) return null;
-  return { ...address, prefix };
-}
-
-/** `DomainMatcher::contains`：忽略大小写，前导点可选，`*` 匹配全部。 */
-function domainMatches(domain: string, rule: string): boolean {
-  if (rule === '*') return true;
-  const name = domain.toLowerCase();
-  const pattern = rule.toLowerCase();
-  if (pattern === name || (pattern.startsWith('.') && pattern.slice(1) === name)) return true;
-  if (!name.endsWith(pattern)) return false;
-  return pattern.startsWith('.') || name[name.length - pattern.length - 1] === '.';
-}
-
-/** reqwest `NoProxy::contains` (hyper-util matcher): IP/CIDR or domain suffix, not URL patterns. */
-export function bypassProxy(host: string, rules: string | undefined): boolean {
-  const bare = host.startsWith('[') ? host.replace(/^\[|\]$/g, '') : host;
-  const address = parseIpAddress(bare);
-  const entries = (rules ?? '').split(',').map((entry) => entry.trim()).filter((entry) => entry !== '');
-  if (address) {
-    return entries.some((entry) => {
-      const rule = parseIpRule(entry);
-      if (!rule || rule.family !== address.family) return false;
-      const shift = BigInt((rule.family === 4 ? 32 : 128) - rule.prefix);
-      return (address.value >> shift) === (rule.value >> shift);
-    });
-  }
-  return entries.some((entry) => parseIpRule(entry) === null && domainMatches(bare, entry));
-}
-
 /** One jar per plugin instance, shared across webviews, as Http.cookies_jar in Rust. */
 export class HttpClient {
   readonly jar = new CookieJar();
   readonly systemProxy: SystemProxy | undefined;
+  private readonly resolveAutomatic = createAutomaticProxyResolver(process.env);
   constructor(systemProxy?: SystemProxy) { this.systemProxy = systemProxy; }
 
   private async dispatcher(url: URL, options: HttpClientOptions): Promise<Dispatcher> {
@@ -100,12 +48,15 @@ export class HttpClient {
     // Explicit reqwest proxies disable automatic proxy detection. Ordering is all -> http -> https.
     const selected = config?.all ?? (url.protocol === 'http:' ? config?.http : config?.https);
     let proxy: ProxyConfig | undefined = typeof selected === 'string' ? { url: selected } : selected;
-    if (!config || !Object.values(config).some((value) => value != null)) {
+    let forwardHttp = false;
+    const explicit = config?.all ?? config?.http ?? config?.https;
+    if (explicit == null && !(config?.bypassLoopback === true && isLoopbackHost(url.hostname))) {
       const env = process.env;
-      const envUrl = url.protocol === 'https:' ? (env.https_proxy ?? env.HTTPS_PROXY) : (env.http_proxy ?? env.HTTP_PROXY);
-      const automatic = envUrl ?? env.all_proxy ?? env.ALL_PROXY;
-      if (automatic) proxy = { url: automatic, noProxy: env.no_proxy ?? env.NO_PROXY };
-      else if (this.systemProxy) {
+      const automatic = this.systemProxy ? proxyUrlFor(url.href, env) : await this.resolveAutomatic(url.href);
+      if (automatic) {
+        proxy = { url: automatic };
+        forwardHttp = true;
+      } else if (this.systemProxy && !environmentDefinesProxy(env) && !bypassEnvironmentProxy(url, env)) {
         const resolved = await this.systemProxy(url.href);
         // Chromium PAC returns an ordered list; DIRECT is authoritative when first.
         const first = resolved.split(';')[0]?.trim() ?? 'DIRECT';
@@ -115,11 +66,11 @@ export class HttpClient {
       }
     }
     const connect = options.connectTimeout == null ? undefined : { timeout: options.connectTimeout };
-    if (!proxy || bypassProxy(url.hostname, proxy.noProxy)) return new Agent({ connect });
+    if (!proxy || bypassProxy(url.hostname, proxy.noProxy, String(knownPort(url)))) return new Agent({ connect });
     const parsed = new URL(proxy.url.includes('://') ? proxy.url : `http://${proxy.url}`);
     const auth = proxy.basicAuth ?? (parsed.username ? { username: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password) } : undefined);
     parsed.username = ''; parsed.password = '';
-    return new ProxyAgent({ uri: parsed.href, connect, ...(auth ? { token: `Basic ${Buffer.from(`${auth.username}:${auth.password}`).toString('base64')}` } : {}) });
+    return new ProxyAgent({ uri: parsed.href, connect, proxyTunnel: !forwardHttp, ...(auth ? { token: `Basic ${Buffer.from(`${auth.username}:${auth.password}`).toString('base64')}` } : {}) });
   }
 
   async send(url: URL, init: { method: string; headers: Headers; body?: Uint8Array; signal: AbortSignal }, options: HttpClientOptions): Promise<Response> {

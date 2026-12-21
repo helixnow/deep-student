@@ -210,19 +210,19 @@ export function setPendingRestoreDesktopSize(size: Size | null): void {
  */
 function adaptFrameToDesktop(
   frame: Frame,
-  savedDesktop: Size | null,
+  previousDesktop: Size | null,
   desktop: Size,
   minSize: Size,
+  source: 'restore' | 'resize' = 'restore',
 ): Frame {
   let { x, y, w, h } = frame;
   if (
-    savedDesktop &&
-    savedDesktop.w > 0 &&
-    savedDesktop.h > 0 &&
-    (savedDesktop.w !== desktop.w || savedDesktop.h !== desktop.h)
+    source === 'restore' && previousDesktop &&
+    previousDesktop.w > 0 && previousDesktop.h > 0 &&
+    (previousDesktop.w !== desktop.w || previousDesktop.h !== desktop.h)
   ) {
-    x = (x / savedDesktop.w) * desktop.w;
-    y = (y / savedDesktop.h) * desktop.h;
+    x = (x / previousDesktop.w) * desktop.w;
+    y = (y / previousDesktop.h) * desktop.h;
   }
   if (w > desktop.w || h > desktop.h) {
     const fit = Math.min(desktop.w / w, desktop.h / h);
@@ -233,6 +233,17 @@ function adaptFrameToDesktop(
   const minX = Math.min(0, MIN_VISIBLE_EDGE - w);
   x = clampNumber(x, minX, maxX);
   y = clampNumber(y, 0, Math.max(0, desktop.h - TITLEBAR_HEIGHT));
+  // 原本可见的边不能因桌面缩小而消失。按轴判断，保留用户主动停放在屏外的位置。
+  // 实时 resize 中被迫缩小的窗口仍完整收回，避免内容截断。
+  const resized = source === 'resize' && (w !== frame.w || h !== frame.h);
+  const wasInsideX = previousDesktop && frame.x >= 0 && frame.x + frame.w <= previousDesktop.w;
+  const wasInsideY = previousDesktop && frame.y >= 0 && frame.y + frame.h <= previousDesktop.h;
+  if (w <= desktop.w && (resized || wasInsideX)) {
+    x = clampNumber(x, 0, desktop.w - w);
+  }
+  if (h <= desktop.h && (resized || wasInsideY)) {
+    y = clampNumber(y, 0, desktop.h - h);
+  }
   return { x, y, w, h };
 }
 
@@ -531,18 +542,7 @@ export const useWindowStore = create<WorkbenchStoreState>((set, get) => ({
         const f = win[frameKey];
         if (!f) continue;
         const minSize = appRegistry.get(win.typeId)?.minSize ?? ADAPT_FALLBACK_MIN_SIZE;
-        const adapted = adaptFrameToDesktop(f, null, size, minSize);
-        const wasShrunk = adapted.w !== f.w || adapted.h !== f.h;
-        const right = f.x + f.w;
-        // 因超出桌面被收缩的窗口：进一步完全钳入桌面（不只做边缘可见性钳制），
-        // 否则底/右缘仍留在屏外，窗口内容照样被截断。
-        if (wasShrunk && adapted.w <= size.w && adapted.h <= size.h) {
-          adapted.x = clampNumber(adapted.x, 0, size.w - adapted.w);
-          adapted.y = clampNumber(adapted.y, 0, size.h - adapted.h);
-        } else if (!wasShrunk && f.x >= 0 && right <= s.desktopSize.w && right > size.w && f.w <= size.w) {
-          // 桌面缩窄才越界的窗口只左移必要距离，原来横向半停放的窗口保留边缘钳制。
-          adapted.x = size.w - f.w;
-        }
+        const adapted = adaptFrameToDesktop(f, s.desktopSize, size, minSize, 'resize');
         if (adapted.x !== f.x || adapted.y !== f.y || adapted.w !== f.w || adapted.h !== f.h) {
           windows[win.id] = { ...win, [frameKey]: adapted };
           changed = true;
@@ -570,6 +570,11 @@ export const useWindowStore = create<WorkbenchStoreState>((set, get) => ({
     );
     const map: Record<string, WorkbenchWindow> = {};
     sorted.forEach((win, index) => {
+      // 启动期间创建的窗口已在当前桌面落位，不能再套用旧快照的缩放比例。
+      if (preserveExisting && beforeHydrate.windows[win.id]) {
+        map[win.id] = { ...win, zIndex: Z_BASE + index };
+        return;
+      }
       const minSize = appRegistry.get(win.typeId)?.minSize ?? ADAPT_FALLBACK_MIN_SIZE;
       map[win.id] = {
         ...win,

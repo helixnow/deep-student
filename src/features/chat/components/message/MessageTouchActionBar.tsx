@@ -8,11 +8,11 @@
  * 删除确认 3.5s 未二次点击自动复原；点击操作条外任意位置或 Escape 关闭。
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CopySimple, Check, ArrowCounterClockwise, BookmarkSimple, PencilSimple, Trash, X } from '@phosphor-icons/react';
+import { ArrowCounterClockwise, BookmarkSimple, PencilSimple, Trash, X } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
-import { IconSwap } from '@/components/ui/IconSwap';
+import { MessageCopyButton } from './MessageCopyButton';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 
@@ -25,7 +25,7 @@ export interface MessageTouchActionBarProps {
   isLocked: boolean;
   canEdit: boolean;
   canDelete: boolean;
-  onCopy: () => Promise<void>;
+  onCopy?: () => Promise<void>;
   onEdit?: () => void;
   onRetry?: () => Promise<void>;
   /** 保存为 VFS 笔记（助手消息长按操作条直出） */
@@ -53,7 +53,6 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
   const { t } = useTranslation('chatV2');
   const rootRef = useRef<HTMLDivElement>(null);
 
-  const [copied, setCopied] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
   const [isSavingNote, setIsSavingNote] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -81,19 +80,6 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
   // 穿透直接切走聊天视图；模式与 InputBarUI 组合面板 / DsDialog 的注册一致
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  // 复制反馈的延时关闭只属于当前这一次展开，不能关掉紧接着重新长按的操作条。
-  useEffect(() => {
-    if (!copied) return;
-    if (!open) {
-      setCopied(false);
-      return;
-    }
-    const timer = setTimeout(() => {
-      setCopied(false);
-      onCloseRef.current();
-    }, 900);
-    return () => clearTimeout(timer);
-  }, [copied, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -142,16 +128,6 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
       : [],
     [open, handleDocumentPointerDown, handleDocumentKeyDown],
   );
-
-  const handleCopy = useCallback(async () => {
-    if (copied) return;
-    try {
-      await onCopy();
-    } catch {
-      return; // 失败提示由 onCopy 内部展示，不显示成功对勾
-    }
-    setCopied(true);
-  }, [copied, onCopy]);
 
   const handleEdit = useCallback(() => {
     if (!onEdit || !canEdit) return;
@@ -228,22 +204,11 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
         >
           {!deleteArmed && (
             <>
-              <DsButton
-                variant="ghost"
-                size="sm"
+              <MessageCopyButton
                 className={barButtonClassName}
-                onClick={handleCopy}
-                tabIndex={open ? 0 : -1}
-                aria-label={t('messageItem.actions.copy')}
-                title={t('messageItem.actions.copy')}
-              >
-                <IconSwap
-                  active={copied}
-                  a={<CopySimple className="h-4 w-4" />}
-                  b={<Check className="h-4 w-4 text-success" />}
-                />
-                <span className="[@container(max-width:16rem)]:hidden">{t('messageItem.actions.copy')}</span>
-              </DsButton>
+                onCopy={onCopy}
+                touchBar={{ open, onClose }}
+              />
 
               {isUser && onEdit && (
                 <DsButton

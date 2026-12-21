@@ -41,11 +41,15 @@ export type BlockMenuState = {
   noteId: string | undefined;
   x: number;
   y: number;
+  /** Screen coordinates when opened using the gutter. Keyboard and pointer
+   * share geometry but only a pointer-opened root suppresses the focus ring. */
+  grip?: { left: number; pointer: boolean };
   /** Merged official/community rows of this open; the target is fixed while the menu stays open. */
   rows?: readonly BlockMenuContributionRow[];
 } | null;
 
 export type BlockMenuHighlight = {
+  alreadySelected?: boolean;
   pos: number;
   left: number;
   top: number;
@@ -254,6 +258,7 @@ export const CrepeBlockMenu: React.FC<CrepeBlockMenuProps> = ({
       {createPortal(
         <div
           ref={blockMenuElRef}
+          data-pointer-opened={blockMenu.grip?.pointer || undefined}
           className="crepe-block-menu"
           role="menu"
           tabIndex={-1}
@@ -320,8 +325,7 @@ export const CrepeBlockMenu: React.FC<CrepeBlockMenuProps> = ({
                 top: rect.top,
                 width: rect.width,
                 height: rect.height,
-                // Notion：被操作的块只铺一层浅蓝底，不描边
-                background: 'hsl(var(--primary) / 0.12)',
+                background: rect.alreadySelected ? 'transparent' : 'var(--ds-selection-wash, hsl(var(--primary) / 10%))',
                 borderRadius: 4,
               }}
             />

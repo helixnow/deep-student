@@ -1,22 +1,29 @@
 import { expect, it, vi } from 'vitest';
+import { fuseRouteResults } from '../../vfs-index/api.ts';
 import type { BackendEvent } from '../../chat/api.ts';
 import { retrievalHost, response, hit } from './retrieval-host.ts';
 import { vlRerankSources, type RetrievalRerankerPort } from '../src/tools/retrieval-rerank.ts';
 
 const call = (name: string, args: unknown = {}) => ({ id: 'call_retrieval', name, arguments: args });
 it('expands session scope and excludes memory resources even when the memory route is disabled', async () => {
-  let memoryRoot: string | null = null, memoryResource = '';
-  const h = await retrievalHost({ search: async () => response([hit(memoryResource, .99), hit('res_doc', .9)]),
+  let memoryRoot: string | null = null, memoryResource = '', visibleResource = '';
+  const h = await retrievalHost({ search: async () => response([hit(memoryResource, .99), hit('res_doc', .9), hit(visibleResource, .85)]),
     memory: { getRootFolderId: () => memoryRoot, async compress() { throw new Error('Memory route must be disabled'); } } });
   try {
     const folder = await h.host.invoke('dstu_folder_create', { title: 'Course' }) as { id: string };
     const child = await h.host.invoke('dstu_folder_create', { title: 'Chapter', parentId: folder.id }) as { id: string };
+    const visible = await h.host.invoke('dstu_folder_create', { title: 'Public notes' }) as { id: string };
     // Session scope is read through the chat owner's real chatRetrievalScope port (session_scope.rs).
     h.host.ctx.chatSession.createSession({ id: 'sess_retrieval', mode: 'chat', titleLocked: false, persistStatus: 'active',
       createdAt: '2026-10-11T00:00:00Z', updatedAt: '2026-10-11T00:00:00Z' });
-    await h.host.invoke('chat_v2_set_rag_scope', { sessionId: 'sess_retrieval', folderIds: [folder.id] });
+    await h.host.invoke('chat_v2_set_rag_scope', { sessionId: 'sess_retrieval', folderIds: [folder.id, visible.id] });
     memoryRoot = folder.id;
     const db = h.host.ctx.vfsDatabase.getConnSafe();
+    // Keep the old dangling res_doc as a negative control. A scoped positive
+    // must have an actual live non-memory placement after reranking.
+    const doc = h.host.ctx.notes.repository.createNote({ title: 'Real KB', content: 'Topic text', tags: [] }, db);
+    visibleResource = doc.resourceId;
+    await h.host.invoke('dstu_folder_add_item', { folderId: visible.id, itemType: 'note', itemId: doc.id });
     const note = h.host.ctx.notes.repository.createNote({ title: 'Memory', content: 'remember', tags: [] }, db);
     memoryResource = note.resourceId;
     await h.host.invoke('dstu_folder_add_item', { folderId: child.id, itemType: 'note', itemId: note.id });
@@ -30,9 +37,9 @@ it('expands session scope and excludes memory resources even when the memory rou
     // Valid session scope searches authorized descendants and still excludes memory notes even with memory_enabled=false.
     const result = await h.executor.execute(call('builtin-rag_search', { query: '  topic  ', enable_reranking: false }), ctx);
     expect(result.success).toBe(true);
-    expect(h.search).toHaveBeenCalledWith(expect.objectContaining({ queryText: 'topic', folderIds: [folder.id, child.id].sort() }), null);
+    expect(h.search).toHaveBeenCalledWith(expect.objectContaining({ queryText: 'topic', folderIds: [folder.id, child.id, visible.id].sort() }), null);
     const output = result.output as { sources: Array<{ resourceId: string }> };
-    expect(output.sources.map(source => source.resourceId)).toEqual(['res_doc']);
+    expect(output.sources.map(source => source.resourceId)).toEqual([visibleResource]);
     expect(h.memorySearch).not.toHaveBeenCalled();
     const events = h.host.eventsNamed('chat_v2_event_sess_retrieval') as BackendEvent[];
     expect(events.map(event => [event.type, event.phase])).toEqual([
@@ -54,6 +61,51 @@ it('routes multimodal_search only to multimodal retrieval and preserves page-ima
       citationTag: '[图片-1]', imageCitation: '![Page 3](asset://page)' })], rerank: { requested: true, applied: false } });
   } finally { await h.dispose(); }
 });
+it('keeps a selected single-route edition when the obsolete edition matched two routes', async () => {
+  const query = '物理2026年';
+  const old = { ...hit('res_old').hit, title: '物理2025旧版' };
+  const current = { ...hit('res_new').hit, title: '物理2026定稿' };
+  const other = { ...hit('res_other').hit, title: '光学2026' };
+  const route = { profileId: null, modelConfigId: null, dimension: null, modality: 'text', weight: 1, fetchLimit: 10 };
+  const { hits } = fuseRouteResults([
+    { route: { ...route, routeId: 'fts', kind: 'full_text' }, hits: [old, other, current], elapsedMs: 1 },
+    { route: { ...route, routeId: 'vec', kind: 'text_embedding' }, hits: [old, other], elapsedMs: 1 },
+  ], 3, query);
+  expect(hits[0]!.normalizedScore).toBeLessThan(.5);
+  expect(hits[0]!.rerankScore).toBe(1);
+  const h = await retrievalHost({ search: async () => response(hits) });
+  try {
+    const result = await h.executor.execute(call('rag_search', { query, top_k: 3, enable_reranking: false }), h.context());
+    const rows = (result.output as { sources: Array<{ resourceId: string; score: number }> }).sources;
+    expect(rows.map(row => row.resourceId)).toEqual(['res_new', 'res_other']);
+    expect(rows[0]!.score).toBe(1);
+  } finally { await h.dispose(); }
+});
+
+it('respects accepted text reranker results when ordering editions', async () => {
+  const old = hit('res_old');
+  const current = hit('res_new');
+  old.hit.title = '实验课 2025年旧版';
+  current.hit.title = '实验课 2026年定稿';
+  let relevance = .8;
+  const reranker: RetrievalRerankerPort = {
+    async getRerankerModelConfig() { return { id: 'text', enabled: true, isReranker: true, isMultimodal: false }; },
+    async getVlRerankerModelConfig() { throw new Error('unexpected VL'); },
+    async callRerankerApi(_, rows) { return rows.map((row, i) => ({ ...row, score: i ? relevance : .9 })); },
+    async callMultimodalRerankerApi() { throw new Error('unexpected VL'); },
+  };
+  const h = await retrievalHost({ reranker, search: async () => response([old, current]) });
+  try {
+    const search = async () => {
+      const result = await h.executor.execute(call('rag_search', { query: '2026年实验课', top_k: 2 }), h.context());
+      return (result.output as { sources: Array<{ resourceId: string }> }).sources.map(row => row.resourceId);
+    };
+    expect(await search()).toEqual(['res_new', 'res_old']);
+    relevance = .01;
+    expect(await search()).toEqual(['res_old']);
+  } finally { await h.dispose(); }
+});
+
 it('applies take(top_k) before reranker index filtering and reports unusable results instead of changing ordering', async () => {
   const rerank = vi.fn(async () => [{ chunk: { id: 'invalid', document_id: '', chunk_index: 0, text: '', metadata: {} }, score: .9 },
     { chunk: { id: 'rerank-source-1', document_id: '', chunk_index: 1, text: '', metadata: {} }, score: .8 }]);
@@ -73,6 +125,20 @@ it('applies take(top_k) before reranker index filtering and reports unusable res
       sources: [expect.objectContaining({ resourceId: 'res_first' })] });
   } finally { await h.dispose(); }
 });
+it('allows knowledge-only retrieval and preserves the best KB result in a small combined window', async () => {
+  const h = await retrievalHost({ search: async () => response([hit('res_one')]),
+    memorySearch: async () => [{ noteId: 'note_a', noteTitle: '习惯', folderPath: '偏好', chunkText: '习惯', score: .9 }] });
+  try {
+    const args = { query: '课程通知', top_k: 1, enable_reranking: false };
+    const only = await h.executor.execute(call('unified_search', { ...args, include_memory: false }), h.context());
+    expect(h.memorySearch).not.toHaveBeenCalled();
+    expect(only.output).toMatchObject({ sources: [{ resourceId: 'res_one' }] });
+    const combined = await h.executor.execute(call('unified_search', args), h.context());
+    expect(h.memorySearch).toHaveBeenCalled();
+    expect(combined.output).toMatchObject({ sources: [{ resourceId: 'res_one' }] });
+  } finally { await h.dispose(); }
+});
+
 it('merges compressed memories into reserved slots without suppressing constituent KB notes and preserves stable reply-local citation identities', async () => {
   const memories = Array.from({ length: 4 }, (_, i) => ({ noteId: `note_mem_${i}`, noteTitle: `Memory ${i}`, folderPath: 'memory', chunkText: `Memory text ${i}`, score: .9 }));
   const h = await retrievalHost({ search: async () => response([hit('res_one'), hit('res_two'), hit('res_three')]), memorySearch: async () => memories,
@@ -85,6 +151,11 @@ it('merges compressed memories into reserved slots without suppressing constitue
     expect(output.count).toBe(4);
     expect(output.sources[0]).toMatchObject({ resourceId: 'res_one', citationTag: '[知识库-1]' });
     expect(output.sources[1]).toMatchObject({ noteId: null, sourceNoteIds: ['note_res_one'], citationTag: '[记忆-1]' });
+    expect(output.sources[0]).not.toHaveProperty('readTool');
+    expect(output.sources[1]).not.toHaveProperty('readTool');
+    expect(output.sources[2]).toMatchObject({
+      noteId: 'note_mem_1', readTool: { tool: 'builtin-memory_read', args: { note_id: 'note_mem_1' } },
+    });
     const second = await h.executor.execute(call('unified_search', { query: 'topic', top_k: 4, enable_reranking: false }), h.context());
     expect((second.output as typeof output).sources.map(s => s.citationTag)).toEqual(output.sources.map(s => s.citationTag));
   } finally { await h.dispose(); }

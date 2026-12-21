@@ -74,8 +74,10 @@ export enum VfsErrorCode {
   PERMISSION = 'PERMISSION',
   /** 验证错误（参数无效等） */
   VALIDATION = 'VALIDATION',
-  /** 名称冲突（资源已存在） */
+  /** 名称或版本冲突 */
   CONFLICT = 'CONFLICT',
+  /** 临时写入锁，保留本地草稿等待重试 */
+  RESOURCE_BUSY = 'RESOURCE_BUSY',
   /** 超时错误 */
   TIMEOUT = 'TIMEOUT',
   /** 容量超限（存储空间不足） */
@@ -162,10 +164,20 @@ export class VfsError extends Error {
       case VfsErrorCode.VALIDATION:
         return i18next.t('common:vfsErrors.invalidInput', { message: this.message });
       case VfsErrorCode.CONFLICT:
+        if (
+          this.message.startsWith('CONFLICT(notes.conflict):') ||
+          this.message.startsWith('CONFLICT(textbooks.annotations_conflict):') ||
+          this.message.startsWith('MINDMAP_UPDATE_CONFLICT:')
+        ) {
+          return i18next.t('common:vfsErrors.versionConflict');
+        }
         return i18next.t('common:vfsErrors.nameConflict', { details });
+      case VfsErrorCode.RESOURCE_BUSY:
+        return i18next.t('common:vfsErrors.resourceBusy');
       case VfsErrorCode.TIMEOUT:
         return i18next.t('common:vfsErrors.operationTimeout', { details });
       case VfsErrorCode.CAPACITY_EXCEEDED:
+        if (typeof this.context?.maxCount === 'number') return this.message;
         return i18next.t('common:vfsErrors.storageInsufficient', { details });
       case VfsErrorCode.INVALID_STATE:
         return i18next.t('common:vfsErrors.invalidState', { message: this.message });
@@ -308,6 +320,15 @@ export function isErr<T, E>(result: Result<T, E>): result is Err<E> {
  * 避免 Tauri invoke 返回的纯字符串错误丢失分类。
  */
 function classifyErrorMessage(rawMessage: string): { code: VfsErrorCode; recoverable: boolean } {
+  // The legacy DSTU write command serializes the lease key in its error
+  // prefix. A pending operation does not imply any change to the saved text.
+  if (rawMessage.startsWith('CONFLICT(notes.lease_conflict):')) {
+    return { code: VfsErrorCode.RESOURCE_BUSY, recoverable: true };
+  }
+  // The batch limit is a validation error, independent of free disk space.
+  if (rawMessage.startsWith('批量操作数量超出限制：')) {
+    return { code: VfsErrorCode.VALIDATION, recoverable: false };
+  }
   const message = rawMessage.toLowerCase();
 
   // 注意：'invalid state' 必须在 'invalid' 之前匹配，否则会被 VALIDATION 吞掉

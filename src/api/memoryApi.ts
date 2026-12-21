@@ -458,6 +458,7 @@ export type MemoryKernelMutation =
   | { kind: 'remove_rule'; idOrInstruction: string }
   | {
     kind: 'update_profile';
+    expectedRetirement?: { profileVersion: number; lastSeen: string };
     update: {
       weak_points_add: LearnerWeakPoint[];
       weak_points_remove: Array<{ subject: string; knowledge_point: string }>;
@@ -597,4 +598,25 @@ export function invalidateMemoryKernelAttributionCache(next?: MemoryInspectionVi
     attributionCachedAt = 0;
   }
   notifyAttributionListeners();
+}
+
+export type StudyRecord = {
+  id: string;
+  kind: 'plan' | 'goal' | 'observation' | 'method';
+  revision: number;
+  expiresAt: number | null;
+  content: string | null;
+  sources: Array<{ id: string; kind: 'vfs' | 'event' | 'memory' | 'claim'; page: number | null; offset: number | null }>;
+};
+export type StudyPage = { items: StudyRecord[]; more: boolean; scope: string | null };
+export type StudyChange =
+  | { action: 'list' }
+  | { action: 'edit'; id: string; revision: number; content: string }
+  | { action: 'withdraw'; id: string; revision: number };
+
+export function manageStudyRecords(sessionId: string, offset: number, change: StudyChange) {
+  return invoke<StudyPage>('plugin:host|call', {
+    caller: 'dstu.memory', service: 'memoryProvider', method: 'manageStudy',
+    args: [sessionId, { ...change, offset }],
+  });
 }

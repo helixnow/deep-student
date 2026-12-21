@@ -3916,6 +3916,8 @@
     "permissionDenied": "Insufficient permissions{{details}}",
     "invalidInput": "Invalid input parameters: {{message}}",
     "nameConflict": "Name conflict, resource already exists{{details}}",
+    "versionConflict": "This content was changed elsewhere. Review the latest version before saving.",
+    "resourceBusy": "Another operation is using this content. Try again shortly.",
     "operationTimeout": "Operation timed out, please try again later{{details}}",
     "storageInsufficient": "Insufficient storage space, please free up disk space{{details}}",
     "invalidState": "Current state does not allow this operation: {{message}}",

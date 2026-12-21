@@ -19,6 +19,7 @@ import {
   getNoteLowerTitle,
   getPrecomputedTitleCounts,
   normalizeWikiLinkHeading,
+  normalizeWikiLinkTitle,
 } from '@/features/notes/wikilinks';
 
 import {
@@ -27,7 +28,7 @@ import {
   createSuggestOverlay,
 } from '../shared/suggestOverlay';
 import { shouldSkipWikilinkContext } from './codeContext';
-import { fuzzyMatchNotes } from './fuzzy';
+import { fuzzyMatchNormalizedNotes } from './fuzzy';
 import { retainWikilinkPreviewHost } from './hoverPreview';
 import { loadNoteHeadings } from './noteContent';
 import { WIKILINK_NODE_NAME } from './schema';
@@ -55,7 +56,8 @@ export type WikilinkMenuItem =
     query?: string;
   }
   | { kind: 'heading'; heading: string; insert: WikilinkInsertSpec; meta?: string; query?: string }
-  | { kind: 'create'; title: string; insert: WikilinkInsertSpec };
+  | { kind: 'create'; title: string; insert: WikilinkInsertSpec }
+  | { kind: 'pending'; title: string; insert: WikilinkInsertSpec };
 
 interface ActiveTrigger {
   from: number;
@@ -134,13 +136,14 @@ function createOverlay() {
   return createSuggestOverlay<WikilinkMenuItem>({
     className: CLASS,
     decorateItem(row, item) {
-      if (item.kind === 'create') {
-        row.classList.add(`${CLASS}__item--create`);
-        row.textContent = i18next.t('notes:wikilink.create', {
-          defaultValue: '创建 "{{title}}"',
+      if (item.kind === 'create' || item.kind === 'pending') {
+        row.dataset.kind = item.kind;
+        const create = item.kind === 'create';
+        if (create) row.classList.add(`${CLASS}__item--create`);
+        row.textContent = i18next.t(create ? 'notes:wikilink.createNow' : 'notes:wikilink.insertPending', {
+          defaultValue: create ? '立即创建并链接「{{title}}」' : '只插入待建链接「{{title}}」',
           title: item.title,
         });
-        row.dataset.kind = 'create';
         return;
       }
 
@@ -193,7 +196,8 @@ export function buildAutocompleteItems(
   if (parts.heading !== null) return [];
 
   const label = (parts.label ?? '').trim();
-  const matched = fuzzyMatchNotes(notes, parts.target, maxSuggestions);
+  const normalizedTarget = normalizeWikiLinkTitle(parts.target);
+  const matched = fuzzyMatchNormalizedNotes(notes, normalizedTarget, maxSuggestions);
 
   // 同名判定复用缓存预计算的 titleCounts（O(1)），避免每次敲键再次 O(N) 遍历全库
   const titleCounts = getPrecomputedTitleCounts(notes);
@@ -216,9 +220,10 @@ export function buildAutocompleteItems(
 
   const q = parts.target.trim();
   if (q) {
-    const exact = matched.some((n) => n.title.trim() === q);
+    const exact = titleCounts.has(normalizedTarget);
     if (!exact) {
       items.push({ kind: 'create', title: q, insert: { target: q, label } });
+      items.push({ kind: 'pending', title: q, insert: { target: q, label } });
     }
   }
   return items;
@@ -306,13 +311,23 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
       return buildHeadingAutocompleteItems(headings, parts, maxSuggestions);
     }
     const notes = await loadNotes(config.getNotes);
-    return buildAutocompleteItems(notes, query, maxSuggestions);
+    const items = buildAutocompleteItems(notes, query, maxSuggestions);
+    // Standalone editors may have no creation backend. A resolved alias or
+    // identifier must not create a second note with that alias as its title.
+    const target = parts.target.trim();
+    const resolved = target && config.resolve && normalizeResolve(config.resolve, target).resolved;
+    return items.filter(item => {
+      if (item.kind === 'create') return !!config.createNote && !resolved;
+      if (item.kind === 'pending') return !resolved;
+      return true;
+    });
   };
 
   return $prose(() => {
     const overlay = createOverlay();
     let active: ActiveTrigger | null = null;
     let requestId = 0;
+    let pendingCreate: number | undefined;
     let lastSignature = '';
     let unregisterBackHandler: (() => void) | null = null;
 
@@ -334,6 +349,7 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
 
     const closeAll = () => {
       requestId += 1;
+      pendingCreate = undefined;
       releaseBackHandler();
       overlay.close();
       active = null;
@@ -343,9 +359,37 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
     const applyPick = (view: EditorView, item: WikilinkMenuItem) => {
       if (!active) return;
       const from = active.from;
-      const to = view.state.selection.from;
-      insertWikilink(view, from, to, item.insert.target, item.insert.label);
+      const { doc, selection } = view.state;
+      const suffix = selection.$from.nodeAfter?.text?.slice(0, 2);
+      const to = selection.from + (suffix === ']]' || suffix === '】】' ? 2 : 0);
       closeAll();
+      if (item.kind !== 'create') {
+        insertWikilink(view, from, to, item.insert.target, item.insert.label);
+        return;
+      }
+      if (!config.createNote) return;
+      // Only commit a single ProseMirror transaction after persistence succeeds.
+      // Moving the cursor, editing or closing the editor invalidates this range.
+      const token = ++requestId;
+      pendingCreate = token;
+      const existing = config.resolve && normalizeResolve(config.resolve, item.title);
+      const creation = existing?.resolved ? Promise.resolve(existing.noteId)
+        : config.createNote(item.title, { open: false });
+      void creation.then((id) => {
+        if (!id) return;
+        if (pendingCreate !== token || view.isDestroyed || !view.dom.isConnected
+          || view.dom.closest('[inert], [aria-hidden="true"]') || !view.editable || view.composing
+          || view.state.doc !== doc || !view.state.selection.eq(selection)) {
+          config.onCreateDetached?.(item.title);
+          return;
+        }
+        pendingCreate = undefined;
+        insertWikilink(view, from, to, id, item.insert.label || item.title);
+      }).catch((error: unknown) => {
+        console.error('[wikilink] create failed:', error);
+      }).finally(() => {
+        if (pendingCreate === token) pendingCreate = undefined;
+      });
     };
 
     return new Plugin({
@@ -353,22 +397,23 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
       view(editorView) {
         const releasePreviewHost = retainWikilinkPreviewHost();
         const refresh = () => {
+          pendingCreate = undefined;
           const editable = editorView.editable;
           if (!editable) {
-            if (overlay.isOpen()) closeAll();
+            if (active) closeAll();
             return;
           }
 
           const { state } = editorView;
           const { selection } = state;
           if (!(selection instanceof TextSelection) || !selection.empty) {
-            if (overlay.isOpen()) closeAll();
+            if (active) closeAll();
             return;
           }
 
           // 代码块 / 行内 code 中不补全（与解析层跳过一致）
           if (shouldSkipWikilinkContext(state)) {
-            if (overlay.isOpen()) closeAll();
+            if (active) closeAll();
             return;
           }
 
@@ -376,7 +421,7 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
           const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, '\uFFFC');
           const detected = detectWikilinkTrigger(textBefore);
           if (!detected) {
-            if (overlay.isOpen()) closeAll();
+            if (active) closeAll();
             return;
           }
 
@@ -390,6 +435,8 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
             return;
           }
           lastSignature = signature;
+          // Drop the old candidates while a different trigger is loading.
+          if (overlay.isOpen()) overlay.update([]);
 
           const myRequest = ++requestId;
           void loadItems(query).then((items) => {
@@ -421,6 +468,7 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
           },
           destroy() {
             closeAll();
+            overlay.destroy();
             releasePreviewHost();
           },
         };
@@ -428,13 +476,16 @@ export function createWikilinkAutocompletePlugin(config: WikilinkPluginConfig = 
       props: {
         handleKeyDown(view, event) {
           if (view.composing || isComposingKeyEvent(event)) return false;
-          if (!overlay.isOpen() || !active) return false;
-
-          if (event.key === 'Escape') {
+          if (event.key === 'Escape' && (active || pendingCreate !== undefined)) {
             event.preventDefault();
             closeAll();
             return true;
           }
+          if (pendingCreate !== undefined && event.key === 'Enter') {
+            event.preventDefault();
+            return true;
+          }
+          if (!overlay.isOpen() || !active) return false;
           if (event.key === 'ArrowDown') {
             if (overlay.getItems().length === 0) return false;
             event.preventDefault();

@@ -4,6 +4,7 @@ import {
   FileText,
   GitBranch,
   TreeStructure,
+  CornersOut,
   Palette,
   Stack,
   Upload,
@@ -36,7 +37,6 @@ import {
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
-import { coarseHitClassFor28, coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { TextSwap } from '@/components/ui/TextSwap';
@@ -53,6 +53,7 @@ import {
 } from '@/components/ui/app-menu/AppMenu';
 import { useShallow } from 'zustand/react/shallow';
 import { useMindMapStore } from '../../store';
+import { useCoarsePointer } from '../../hooks/useCoarsePointer';
 import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
 import { StructureSelector } from '../mindmap/StructureSelector';
 import { StyleSettings } from '../toolbar/StylePanel';
@@ -79,6 +80,7 @@ export interface MindMapToolbarProps {
   onExport: (format: string) => void;
   isExporting?: boolean;
   onOpenShortcutHelp: () => void;
+  onFitView?: () => void;
   onOpenMobileMore: () => void;
   hideMobileMore?: boolean;
   mobileFormatOpen?: boolean;
@@ -163,7 +165,7 @@ const ToolbarSheetSwitcherInner: React.FC<{
           <AppMenuTrigger asChild>
             <DsButton
               variant="ghost"
-              className="ds-btn shrink-0 max-w-[200px]"
+              className="ds-btn mm-sheet-switcher shrink-0 max-w-[200px]"
               aria-label={t('mindmap:sheets.switcherLabel')}
               data-testid="mm-sheet-switcher"
             >
@@ -221,6 +223,7 @@ ToolbarSheetSwitcher.displayName = 'ToolbarSheetSwitcher';
 /** 隔离高频 history / isDirty / isSaving 订阅，不牵连壳层根组件重渲染 */
 const ToolbarHistoryAndSave: React.FC = React.memo(() => {
   const { t } = useTranslation(['mindmap']);
+  const isCoarsePointer = useCoarsePointer();
   const hasUndo = useMindMapStore((state) => state.history.past.length > 0);
   const hasRedo = useMindMapStore((state) => state.history.future.length > 0);
   const undo = useMindMapStore((state) => state.undo);
@@ -236,8 +239,8 @@ const ToolbarHistoryAndSave: React.FC = React.memo(() => {
   return (
     <>
       <div className="flex items-center gap-0.5 shrink-0">
-        {/* disabled 按钮不冒泡鼠标事件，tooltip 挂在外层 span 上保证禁用态也有提示 */}
-        <Tooltip>
+        {/* 鼠标悬停可解释禁用态。触屏点击后悬停会滞留，把撤销成功误报成“没有可撤销的操作”。 */}
+        <Tooltip disabled={isCoarsePointer}>
           <TooltipTrigger asChild>
             <span className="inline-flex shrink-0">
               <DsButton
@@ -256,7 +259,7 @@ const ToolbarHistoryAndSave: React.FC = React.memo(() => {
             {hasUndo ? t('mindmap:toolbar.undo') : t('mindmap:toolbar.undoDisabled')}
           </TooltipContent>
         </Tooltip>
-        <Tooltip>
+        <Tooltip disabled={isCoarsePointer}>
           <TooltipTrigger asChild>
             <span className="inline-flex shrink-0">
               <DsButton
@@ -511,15 +514,14 @@ const ToolbarMobileQuickActions: React.FC<{
   const reciteMode = useMindMapStore((state) => state.reciteMode);
 
   return (
-    <div className="flex items-center gap-1 shrink-0 md:hidden">
+    <div className="mm-mobile-quick-actions flex items-center gap-1 shrink-0 md:hidden">
       {isMindMapView && onToggleMobileFormat ? (
         <Tooltip>
           <TooltipTrigger asChild>
             <DsButton
               variant="ghost"
               className={cn(
-                'ds-btn shrink-0 !w-8 !h-8 !min-w-0 !min-h-0 justify-center !px-0 motion-reduce:transition-none',
-                coarseHitClassFor32,
+                'ds-btn shrink-0 !w-8 !h-8 justify-center !px-0 motion-reduce:transition-none',
                 mobileFormatOpen && 'bg-[var(--mm-primary-soft)] text-[var(--mm-primary)]',
               )}
               disabled={reciteMode}
@@ -543,8 +545,7 @@ const ToolbarMobileQuickActions: React.FC<{
           <DsButton
             variant="ghost"
             className={cn(
-              'ds-btn shrink-0 relative !w-8 !h-8 !min-w-0 !min-h-0 justify-center !px-0 motion-reduce:transition-none',
-              coarseHitClassFor32,
+              'ds-btn shrink-0 relative !w-8 !h-8 justify-center !px-0 motion-reduce:transition-none',
               stagingTrayOpen && 'bg-[var(--mm-primary-soft)] text-[var(--mm-primary)]',
             )}
             disabled={reciteMode}
@@ -572,10 +573,7 @@ const ToolbarMobileQuickActions: React.FC<{
           <TooltipTrigger asChild>
             <DsButton
               variant="ghost"
-              className={cn(
-                'ds-btn shrink-0 mm-mobile-more !w-8 !h-8 !min-w-0 !min-h-0 justify-center !px-0 motion-reduce:transition-none',
-                coarseHitClassFor32,
-              )}
+              className="ds-btn shrink-0 mm-mobile-more !w-8 !h-8 justify-center !px-0 motion-reduce:transition-none"
               aria-label={t('mindmap:toolbar.moreActions')}
               onClick={onOpenMobileMore}
             >
@@ -613,6 +611,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
     onExport,
     isExporting = false,
     onOpenShortcutHelp,
+    onFitView,
     onOpenMobileMore,
     hideMobileMore = false,
     mobileFormatOpen = false,
@@ -620,6 +619,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
   }) => {
     const { t } = useTranslation(['mindmap']);
     const mindMapPreferences = useMindMapPreferences();
+    const isCoarsePointer = useCoarsePointer();
     const isMindMapView = currentView !== 'outline';
     const collapseAll = useMindMapStore((state) => state.collapseAll);
     const expandAll = useMindMapStore((state) => state.expandAll);
@@ -655,8 +655,9 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
         <div className="mm-toolbar-history flex items-center gap-3">
           <SegmentedControl<'outline' | 'mindmap'>
             ariaLabel={t('mindmap:toolbar.view')}
+            className="mm-view-switcher"
             size="compact"
-            itemClassName={cn('!h-7 !min-h-0 !py-0', coarseHitClassFor28)}
+            itemClassName="!h-7 !py-0"
             value={currentView}
             onValueChange={onSwitchView}
             options={[
@@ -706,7 +707,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                 open={activePanel === 'structure'}
                 onOpenChange={(open) => onActivePanelChange(open ? 'structure' : null)}
                 trigger={
-                  <Tooltip>
+                  <Tooltip disabled={isCoarsePointer}>
                     <TooltipTrigger asChild>
                       <DsButton
                         variant="ghost"
@@ -728,7 +729,7 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                 open={activePanel === 'style'}
                 onOpenChange={(open) => onActivePanelChange(open ? 'style' : null)}
                 trigger={
-                  <Tooltip>
+                  <Tooltip disabled={isCoarsePointer}>
                     <TooltipTrigger asChild>
                       <DsButton
                         variant="ghost"
@@ -797,6 +798,11 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
               <TooltipContent side="bottom">{t('mindmap:toolbar.moreActions')}</TooltipContent>
             </Tooltip>
             <AppMenuContent align="end" width={208}>
+              {isMindMapView && onFitView && (
+                <AppMenuItem icon={<CornersOut size={16} />} onClick={onFitView}>
+                  {t('mindmap:contextMenu.fitView')}
+                </AppMenuItem>
+              )}
               {isCompactToolbar && (
                 <>
                   <AppMenuItem
@@ -962,6 +968,14 @@ export const MindMapToolbar: React.FC<MindMapToolbarProps> = React.memo(
                     onClick={() => onExport('png')}
                   >
                     {t('mindmap:export.exportPng')}
+                  </AppMenuItem>
+                  <AppMenuItem
+                    icon={<SlidersHorizontal size={16} />}
+                    disabled={exportBusy}
+                    onClick={() => onExport('png-options')}
+                    data-testid="mm-export-png-options"
+                  >
+                    {t('mindmap:export.pngOptions')}
                   </AppMenuItem>
                   <AppMenuItem
                     icon={<FileSvg size={16} />}

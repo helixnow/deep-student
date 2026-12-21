@@ -76,7 +76,15 @@ import { LanceOptimizationPanel } from './IndexMaintenanceSection';
 import { GroupTitle } from './settingsTabPrimitives';
 import { useShallow } from 'zustand/react/shallow';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
-import { createFailedSyncProgress, pauseAutoSyncAfterRestore, useGlobalSyncStore } from '@/stores/syncStatusStore';
+import { readQuarantineCount } from './cloud-sync/syncOutcome';
+import { getFailedSyncRequest, readSyncDestination } from './cloud-sync/syncRetry';
+import {
+  beginSyncPreflight,
+  createFailedSyncProgress,
+  pauseAutoSyncAfterRestore,
+  refreshSyncConflictCount,
+  useGlobalSyncStore,
+} from '@/stores/syncStatusStore';
 import { useBackupJobListener } from '@/hooks/useBackupJobListener';
 import type {
   DashboardTab,
@@ -100,23 +108,26 @@ import {
   formatBytes,
   formatTimestamp,
   getDatabaseDisplayName,
+  hasCompleteSyncStatus,
 } from '@/types/dataGovernance';
 import { APP_EVENTS, useAppEvent } from '@/events';
 import { QuickSyncNowButton, probeStoredCloudConfigured } from './QuickSyncNowButton';
 import {
   BackupImportDialog,
+  backupStorageError,
   buildSnapshotAriaLabelMap,
   classifyBackupImportError,
   formatBackupImportError,
   isPreRestoreSafetySnapshot,
   isRestorableBackup,
+  sameBackup,
 } from './data-governance/BackupImportDialog';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { TauriAPI } from '@/utils/tauriApi';
 
 // 拆分后的子组件
 import { OverviewTab } from './data-governance/OverviewTab';
-import { BackupTab, type BackupJobOperation, type BackupVerificationStatus } from './data-governance/BackupTab';
+import { BackupProgressPanel, BackupTab, type BackupTabProps, type BackupJobOperation, type BackupVerificationStatus } from './data-governance/BackupTab';
 import { SyncTab } from './data-governance/SyncTab';
 import { AuditTab } from './data-governance/AuditTab';
 import { ChatSessionArchiveTab } from './data-governance/ChatSessionArchiveTab';
@@ -690,6 +701,12 @@ function localizeBackupJobError(
 
 // ==================== 主 Dashboard 组件 ====================
 
+// The entry-point retry cache is filled after onRunSync resolves. Publish
+// the same public request with the error for the synchronous store render.
+type DashboardSyncProgress = SyncProgress & {
+  dashboardRequest?: ReturnType<typeof getFailedSyncRequest>;
+};
+
 export interface DataGovernanceTabTarget {
   tab: DashboardTab;
   requestId: number;
@@ -822,9 +839,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const backupListGeneration = useRef(0);
   const resumableListGeneration = useRef(0);
   const [hasLoadedBackups, setHasLoadedBackups] = useState(false);
-  const hasLoadedBackupsRef = useRef(false);
+  const latestBackups = useRef<BackupInfoResponse[] | null>(null);
+  const [backupListError, setBackupListError] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null);
   const syncStatusGeneration = useRef(0);
+  const [verificationIssue, setVerificationIssue] = useState<'quarantine' | 'status' | null>(null);
   const [conflicts, setConflicts] = useState<ConflictDetectionResponse | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogResponse[]>([]);
   const [auditTotal, setAuditTotal] = useState<number>(0);
@@ -838,24 +857,26 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   // 云端同步状态：进度与「正在同步」都在全局 store（#447）——本面板是 lazy
   // 渲染的设置栏目，切栏目会被卸载；进度由应用级事件监听写入，重挂载后
   // 立即恢复显示。其他入口（设置页同步区块、自动同步）同步时本面板同样可见。
-  const syncProgress = useGlobalSyncStore((s) => s.progress);
+  const syncProgress: DashboardSyncProgress | null = useGlobalSyncStore((s) => s.progress);
   const [isSyncRunning, setIsSyncRunning] = useState(false);
   const globalSyncing = useGlobalSyncStore((s) => s.isSyncing);
   const syncCancelRequested = useGlobalSyncStore((s) => s.cancelRequested);
+  const canCancelSync = useGlobalSyncStore((s) => s.cancelTarget !== null);
   const unresolvedConflictCount = useGlobalSyncStore((s) => s.unresolvedConflictCount ?? 0);
-  const handleCancelSync = useCallback(() => {
-    void useGlobalSyncStore.getState().requestCancel();
-  }, []);
+  const handleCancelSync = useCallback(async () => {
+    const { cancelTarget, cancelRequested, requestCancel } = useGlobalSyncStore.getState();
+    if (!cancelTarget || cancelRequested) return;
+    await requestCancel();
+    const current = useGlobalSyncStore.getState();
+    if (current.cancelTarget === cancelTarget && !current.cancelRequested) {
+      showGlobalNotification('warning', t('data:governance.backup_cancel_failed'));
+    }
+  }, [t]);
   const syncStrategy = useGlobalSyncStore((s) => s.syncStrategy ?? 'keep_latest');
   const setSyncStrategy = useGlobalSyncStore((s) => s.setSyncStrategy);
   useEffect(() => {
     void useGlobalSyncStore?.getState?.()?.hydrateSyncStrategy?.();
   }, []);
-  // 记录最近一次同步请求快照（用于重试）
-  const lastSyncRequestRef = useRef<{
-    direction: SyncProgressDirection;
-    strategy: MergeStrategy;
-  }>({ direction: 'bidirectional', strategy: syncStrategy });
   const syncInFlightRef = useRef(false);
   const detectInFlightRef = useRef(false);
 
@@ -865,10 +886,17 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const [isBackupRunning, setIsBackupRunning] = useState(false);
   const currentJobOperationRef = useRef<BackupJobOperation | null>(null);
   const [currentJobOperation, setCurrentJobOperation] = useState<BackupJobOperation | null>(null);
-  const pendingPreflight = useRef<symbol | null>(null);
+  const pendingPreflight = useRef<AbortController | null>(null);
+  const cancellingJob = useRef<string | null>(null);
+  const [cancelState, setCancelState] = useState<BackupTabProps['cancelState']>(null);
 
   const setJobOperation = useCallback((op: BackupJobOperation | null) => {
-    if (op) pendingPreflight.current = null;
+    if (op) {
+      pendingPreflight.current?.abort();
+      pendingPreflight.current = null;
+    }
+    cancellingJob.current = null;
+    setCancelState(null);
     currentJobOperationRef.current = op;
     setCurrentJobOperation(op);
   }, []);
@@ -877,15 +905,20 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   // now, but never start a job from an obsolete picker or a closed dashboard.
   const runBackupPreflight = useCallback(async <T,>(prepare: () => Promise<T>) => {
     if (pendingPreflight.current || currentJobOperationRef.current) return null;
-    const token = Symbol();
+    const token = new AbortController();
     pendingPreflight.current = token;
     setBackupProgress(null);
     setIsBackupRunning(true);
     try {
-      const result = await prepare();
-      return pendingPreflight.current === token ? result : null;
+      // The disk probe itself cannot be interrupted over IPC. Release the UI
+      // on dismissal and discard its eventual reply before any write starts.
+      const cancelled = new Promise<null>(resolve => {
+        token.signal.addEventListener('abort', () => resolve(null), { once: true });
+      });
+      const result = await Promise.race([prepare(), cancelled]);
+      return token.signal.aborted ? null : result;
     } catch (error) {
-      if (pendingPreflight.current !== token) return null;
+      if (token.signal.aborted) return null;
       throw error;
     } finally {
       if (pendingPreflight.current === token) {
@@ -896,7 +929,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   }, []);
 
   useEffect(() => () => {
+    pendingPreflight.current?.abort();
     pendingPreflight.current = null;
+    cancellingJob.current = null;
     backupListGeneration.current++;
     resumableListGeneration.current++;
   }, []);
@@ -912,14 +947,15 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   // 导入完成后提示恢复对话框状态
   const [restorePrompt, setRestorePrompt] = useState<{ id: string; legacyPartialEncryption: boolean } | null>(null);
   const [showRecoveryImportDialog, setShowRecoveryImportDialog] = useState(false);
-  const [pendingRecoveryRestoreId, setPendingRecoveryRestoreId] = useState<string | null>(null);
+  const [pendingRecoveryRestore, setPendingRecoveryRestore] = useState<BackupInfoResponse | null>(null);
+  const pendingRecoveryRestoreId = pendingRecoveryRestore?.path;
   const recoverySnapshotAriaLabels = React.useMemo(
     () => buildSnapshotAriaLabelMap(backups, t('data:governance.imported_copy')),
     [backups, t]
   );
 
   // 备份验证结果详细信息
-  const [verifyResult, setVerifyResult] = useState<BackupVerifyResponse | null>(null);
+  const [verifyResult, setVerifyResult] = useState<(BackupVerifyResponse & { snapshotId: string }) | null>(null);
   // 备份列表「验证状态」列：此前 BackupTab 的 verificationStatusMap 无人传入，验证通过后仍显示「未验证」。
   // 备份内容不可变，验证结论按备份 ID 记在本机（localStorage），重开页面仍可见。
   const [verificationStatusMap, setVerificationStatusMap] = useState<Record<string, BackupVerificationStatus>>(
@@ -928,7 +964,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const setBackupVerification = useCallback((backupId: string, status: BackupVerificationStatus) => {
     setVerificationStatusMap((prev) => {
       const next = { ...prev, [backupId]: status };
-      writeBackupVerificationStatuses(next);
+      // A transport failure or closing mid-check must not erase a previous failure.
+      if (status !== 'verifying') writeBackupVerificationStatuses(next);
       return next;
     });
   }, []);
@@ -939,16 +976,20 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const [isAutoVerifying, setIsAutoVerifying] = useState(false);
 
   // 云存储配置（由 CloudStorageSection 维护：localStorage + 安全存储）
-  // 从 localStorage 同步读取当前配置摘要
   const readCloudSyncSummary = useCallback(() => {
-    const safe = cloudApi.loadStoredCloudStorageConfigSafe();
-    if (!safe) return null;
-    const root = typeof safe.root === 'string' && safe.root.trim().length > 0 ? safe.root : undefined;
-    return { provider: safe.provider, root };
+    const destination = readSyncDestination();
+    if (!destination) return null;
+    return { provider: destination.provider, root: destination.root, destination };
   }, []);
 
   const [cloudSyncSummary, setCloudSyncSummary] = useState(readCloudSyncSummary);
-  const [cloudSyncConfigured, setCloudSyncConfigured] = useState<boolean>(() => Boolean(readCloudSyncSummary()));
+  const [cloudSyncConfigured, setCloudSyncConfigured] = useState(Boolean(cloudSyncSummary));
+  const cloudConfigRequest = useRef(0);
+  // The only safe retry is the request attached to this exact failed progress
+  // object. A newly mounted dashboard has no direction of its own to replay.
+  const failedRequest = syncProgress?.dashboardRequest ?? getFailedSyncRequest(syncProgress);
+  const otherDestination = failedRequest?.target && cloudSyncSummary?.destination &&
+    JSON.stringify(failedRequest.target) !== JSON.stringify(cloudSyncSummary.destination);
   const [showCloudSettingsEditor, setShowCloudSettingsEditor] = useState(false);
 
   const toggleCloudStorageSettingsEditor = useCallback(() => {
@@ -960,18 +1001,19 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   }, []);
 
   const refreshCloudSyncConfigured = useCallback(async () => {
+    const request = ++cloudConfigRequest.current;
     try {
       const resolved = await cloudApi.resolveCloudStorageConfig().catch(() => undefined);
       const config = resolved !== undefined ? resolved : (await loadCloudSyncConfig().catch(() => null));
+      if (request !== cloudConfigRequest.current) return;
       if (config) {
+        const destination = cloudApi.toSafeCloudStorageConfig(config);
         setCloudSyncConfigured(true);
-        const root =
-          typeof config.root === 'string' && config.root.trim().length > 0
-            ? config.root
-            : undefined;
-        setCloudSyncSummary({ provider: config.provider, root });
+        setCloudSyncSummary({ provider: config.provider, root: destination.root, destination });
+        return destination;
       } else if (resolved === null) {
         const fallbackConfigured = await probeStoredCloudConfigured();
+        if (request !== cloudConfigRequest.current) return;
         if (fallbackConfigured) {
           setCloudSyncConfigured(true);
           const cached = readCloudSyncSummary();
@@ -980,12 +1022,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           setCloudSyncConfigured(false);
           setCloudSyncSummary(null);
         }
+        return null;
       } else {
         const cached = readCloudSyncSummary();
         setCloudSyncConfigured(Boolean(cached));
         setCloudSyncSummary(cached);
       }
     } catch (error: unknown) {
+      if (request !== cloudConfigRequest.current) return;
       console.error('读取云存储配置失败:', error);
       const cached = readCloudSyncSummary();
       setCloudSyncConfigured(Boolean(cached));
@@ -993,6 +1037,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   }, [loadCloudSyncConfig, readCloudSyncSummary]);
 
   const handleCloudConfigChanged = useCallback(() => {
+    setVerificationIssue(null);
     setCloudSyncSummary(readCloudSyncSummary());
     void refreshCloudSyncConfigured();
   }, [readCloudSyncSummary, refreshCloudSyncConfigured]);
@@ -1036,11 +1081,16 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     try {
       const list = await DataGovernanceApi.getBackupList();
       if (request !== backupListGeneration.current) return;
+      latestBackups.current = list;
       setBackups(list);
-      hasLoadedBackupsRef.current = true;
+      setBackupListError(false);
       setHasLoadedBackups(true);
+      return list;
     } catch (error: unknown) {
       if (request !== backupListGeneration.current) return;
+      latestBackups.current = null;
+      setBackupListError(true);
+      setHasLoadedBackups(false);
       console.error('加载备份列表失败:', error);
       showGlobalNotification('error', getErrorMessage(error));
     } finally {
@@ -1129,6 +1179,17 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     }
   }, [enterMaintenanceMode, exitMaintenanceMode, requireMaintenanceRestart, t]);
 
+  // Starting a job can fail before there is a progress event. Apply the same
+  // storage, archive and restore diagnostics on both sides of that boundary.
+  const describeBackupError = useCallback((error: unknown, importing = false) => {
+    const raw = getErrorMessage(error);
+    return backupStorageError(raw, t) ?? (
+      importing && classifyBackupImportError(raw) !== 'generic'
+        ? formatBackupImportError(raw, t, i18n?.language).message
+        : localizeBackupJobError(localizeCloudStorageError(error, t, i18n?.language), t)
+    );
+  }, [t, i18n?.language]);
+
   // 使用统一的备份任务监听 Hook
   const { startListening, stopListening } = useBackupJobListener({
     onProgress: (event) => {
@@ -1151,7 +1212,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         ? (autoVerify as Record<string, unknown>).is_valid
         : undefined;
       const autoVerifyFailed = autoVerifyValid === false;
-      const resultSuccess = event.result?.success === true;
+      const resultSuccess = event.result?.success === true && !autoVerifyFailed;
 
       const checkedBackupId = stats?.backup_id ?? event.result?.output_path;
       if (typeof autoVerifyValid === 'boolean' && typeof checkedBackupId === 'string' && checkedBackupId) {
@@ -1189,9 +1250,13 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         if (combinedExport) void loadBackups();
       } else if (op === 'zip_import') {
         const legacyPartialEncryption = resultSuccess && stats?.legacy_partial_encryption === true;
+        const backupId = typeof stats?.backup_id === 'string' ? stats.backup_id.trim() : '';
         const missingMedia = stats?.legacy_anki_media_missing === true;
+        const partial = !cloudApi.isImportedArchiveSlotRestorable(stats);
         const caveats = [
+          !backupId && t('data:backup_import.error_get_backup_info'),
           missingMedia && t('data:governance.anki_media_missing'),
+          partial && !missingMedia && t('data:governance.partial_archive_not_restorable'),
           legacyPartialEncryption && t('data:governance.legacy_zip_partial_encryption'),
         ].filter(Boolean);
         showGlobalNotification(
@@ -1202,19 +1267,16 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           { replaceKey: BACKUP_JOB_NOTIFICATION_KEY },
         );
         void loadBackups();
-        // 导入完成后提示用户是否立即恢复
-        const backupId = stats && typeof stats === 'object'
-          ? (stats as Record<string, unknown>).backup_id as string | undefined
-          : undefined;
-        const importedArchiveIsRestorable = cloudApi.isImportedArchiveSlotRestorable(stats);
-        if (backupId && resultSuccess && importedArchiveIsRestorable) {
-          // Only the window that requested a local import may offer immediate
-          // restore. Reattached windows and cloud "Import only" are observers.
-          setRestorePrompt(jobOutcomeWaitersRef.current.has(event.job_id)
-            ? { id: backupId, legacyPartialEncryption }
-            : null);
-        } else {
-          setRestorePrompt(null);
+        // A legacy receipt without a scope may still be inspected in the list.
+        // Only the window submitting a confirmed full import can offer restore.
+        const importedArchiveIsRestorable = !partial &&
+          (stats?.restorable === true || stats?.recovery_kind === 'disaster_recovery');
+        if (jobOutcomeWaitersRef.current.has(event.job_id)) {
+          if (backupId && resultSuccess && importedArchiveIsRestorable) {
+            setRestorePrompt({ id: backupId, legacyPartialEncryption });
+          } else {
+            setRestorePrompt(null);
+          }
         }
       } else if (op === 'restore') {
         if (resultSuccess) pauseAutoSyncAfterRestore();
@@ -1224,7 +1286,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           resultSuccess && !incompleteSafetyCopy ? 'success' : 'warning',
           incompleteSafetyCopy
             ? t('data:governance.pre_restore_incomplete')
-            : resultSuccess ? t('data:governance.restore_success_simple') : t('data:governance.backup_completed_with_issues'),
+            : !resultSuccess ? t('data:governance.backup_completed_with_issues')
+            : event.result?.requires_restart ? t('data:governance.restore_success_restart')
+            : t('data:governance.restore_success_simple'),
           undefined,
           { replaceKey: BACKUP_JOB_NOTIFICATION_KEY },
         );
@@ -1279,15 +1343,20 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       const rawErr = event.result?.error || event.message;
       const isImportOp = op === 'zip_import' || (!op && event.kind === 'import');
       const savedLocal = event.result?.stats?.add_to_backup_list === true;
-      if (savedLocal || isImportOp || rawErr === 'E_BACKUP_JOB_UNAVAILABLE') void loadBackups();
+      // completed + success=false is delivered here by useBackupJobListener.
+      // The snapshot still exists and must not be offered for restoration.
+      const autoCheck = event.result?.stats?.auto_verify as { is_valid?: boolean } | undefined;
+      const failedId = event.result?.stats?.backup_id ?? event.result?.output_path;
+      if (autoCheck?.is_valid === false && typeof failedId === 'string' && failedId) {
+        setBackupVerification(failedId, 'failed');
+      }
+      // Desktop can publish an intermediate or safety snapshot before ZIP
+      // delivery or restore fails, even without add_to_backup_list in stats.
+      void loadBackups();
       void loadResumableJobs();
-      const localizedError =
-        isImportOp && classifyBackupImportError(rawErr) !== 'generic'
-          ? formatBackupImportError(rawErr, t, i18n?.language).message
-          : localizeBackupJobError(
-              localizeCloudStorageError(rawErr, t, i18n?.language),
-              t,
-            );
+      const localizedError = autoCheck?.is_valid === false
+        ? t('data:governance.auto_verify_failed_action')
+        : describeBackupError(rawErr, isImportOp);
       notifyBackupJobError(savedLocal
         ? t('data:governance.backup_saved_export_failed', { error: localizedError })
         : localizedError);
@@ -1303,7 +1372,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setJobOperation(null);
       void reconcileMaintenanceMode();
       const savedLocal = event?.result?.stats?.add_to_backup_list === true;
-      if (savedLocal) void loadBackups();
+      void loadBackups();
       const message = savedLocal ? 'data:governance.backup_saved_export_cancelled' : 'data:governance.backup_cancelled';
       showGlobalNotification('info', t(message), undefined, {
         replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
@@ -1355,21 +1424,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       await startListening(response.job_id);
       return await outcomePromise;
     } catch (error: unknown) {
-      const rawErr = getErrorMessage(error);
-      const msg =
-        classifyBackupImportError(rawErr) !== 'generic'
-          ? formatBackupImportError(rawErr, t, i18n?.language).message
-          : localizeBackupJobError(
-              localizeCloudStorageError(error, t, i18n?.language),
-              t,
-            );
+      const msg = describeBackupError(error, resumable?.kind === 'import');
       notifyBackupJobError(msg);
       setIsBackupRunning(false);
       void reconcileMaintenanceMode();
       setJobOperation(null);
       return { success: false, error: msg };
     }
-  }, [isBackupRunning, resumableJobs, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, waitForBackupJobOutcome, t, i18n?.language]);
+  }, [isBackupRunning, resumableJobs, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, waitForBackupJobOutcome, t, describeBackupError]);
 
   // 加载同步状态（silent=true 用于后台轮询和本地变更事件刷新，避免闪烁 loading 或重复报错）
   const loadSyncStatus = useCallback(async (options?: { silent?: boolean }) => {
@@ -1383,10 +1445,12 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     if (cachedSummary) {
       setCloudSyncSummary(cachedSummary);
     }
-    void refreshCloudSyncConfigured();
+    const destination = refreshCloudSyncConfigured();
     try {
       const status = await DataGovernanceApi.getSyncStatus();
-      if (generation === syncStatusGeneration.current) setSyncStatus(status);
+      if (generation !== syncStatusGeneration.current) return;
+      setSyncStatus(status);
+      return { status, destination };
     } catch (error: unknown) {
       if (generation !== syncStatusGeneration.current) return;
       setSyncStatus(null);
@@ -1400,6 +1464,12 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       }
     }
   }, [startTabLoading, stopTabLoading, readCloudSyncSummary, refreshCloudSyncConfigured, i18n?.language]);
+
+  // A manual sync performs its own final status read. Its local-change
+  // event still refreshes other mounted panels, including a reopened dashboard.
+  const refreshSyncTab = useCallback(() => {
+    if (!syncInFlightRef.current) void loadSyncStatus();
+  }, [loadSyncStatus]);
 
   // 加载审计日志
   const loadAuditLogs = useCallback(async (
@@ -1479,26 +1549,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
   // 验证最新备份（调用后端 data_governance_auto_verify_latest_backup）
   const verifyLatestBackup = useCallback(async () => {
-    if (isAutoVerifying) return;
-    let currentBackups = backups;
-    if (!hasLoadedBackupsRef.current) {
-      try {
-        currentBackups = await DataGovernanceApi.getBackupList();
-        if (Array.isArray(currentBackups)) {
-          setBackups(currentBackups);
-          hasLoadedBackupsRef.current = true;
-          setHasLoadedBackups(true);
-        }
-      } catch {
-        // 若读取列表失败，继续交给后端 autoVerifyLatestBackup 兜底报错
-      }
-    }
-    if (Array.isArray(currentBackups) && currentBackups.length === 0) {
-      showGlobalNotification('info', t('data:governance.auto_verify_no_backups'));
-      return;
-    }
+    if (isAutoVerifying || isBackupRunning || backupLoading) return;
     setIsAutoVerifying(true);
     try {
+      const currentBackups = latestBackups.current ?? await loadBackups();
+      if (currentBackups?.length === 0) {
+        showGlobalNotification('info', t('data:governance.auto_verify_no_backups'));
+        return;
+      }
       const result = await DataGovernanceApi.autoVerifyLatestBackup();
       setLastAutoVerifyResult(result);
       if (result.backup_id) setBackupVerification(result.backup_id, result.is_valid ? 'verified' : 'failed');
@@ -1514,7 +1572,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     } finally {
       setIsAutoVerifying(false);
     }
-  }, [backups, isAutoVerifying, setBackupVerification, t]);
+  }, [backupLoading, isAutoVerifying, isBackupRunning, loadBackups, setBackupVerification, t]);
 
   // 立即创建完整本地恢复点（直接写入备份列表，支持整槽恢复）
   const createLocalBackup = useCallback(async () => {
@@ -1538,13 +1596,13 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       await startListening(response.job_id);
     } catch (error: unknown) {
       console.error('创建本地恢复点失败:', error);
-      notifyBackupJobError(localizeCloudStorageError(error, t));
+      notifyBackupJobError(describeBackupError(error));
       setIsBackupRunning(false);
       void reconcileMaintenanceMode();
       setJobOperation(null);
       stopTabLoading('backup');
     }
-  }, [isBackupRunning, startTabLoading, setJobOperation, enterMaintenanceMode, t, startListening, i18n?.language, reconcileMaintenanceMode, stopTabLoading]);
+  }, [isBackupRunning, startTabLoading, setJobOperation, enterMaintenanceMode, t, startListening, describeBackupError, reconcileMaintenanceMode, stopTabLoading]);
 
   // 一步导出备份（备份 + ZIP）
   const backupAndExportZip = useCallback(async (options: {
@@ -1616,32 +1674,39 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       await startListening(response.job_id);
     } catch (error: unknown) {
       console.error('备份并导出 ZIP 失败:', error);
-      notifyBackupJobError(localizeCloudStorageError(error, t));
+      notifyBackupJobError(describeBackupError(error));
       setIsBackupRunning(false);
       void reconcileMaintenanceMode();
       setJobOperation(null);
       stopTabLoading('backup');
     }
-  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, t, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
+  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, describeBackupError, t, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
 
   // 取消备份
   const cancelBackup = useCallback(async () => {
-    if (!backupJobId) {
-      return;
-    }
-
+    if (!backupJobId || cancellingJob.current || !currentJobOperationRef.current) return;
+    cancellingJob.current = backupJobId;
+    setCancelState('requesting');
     try {
       const cancelled = await DataGovernanceApi.cancelBackup(backupJobId);
+      // The terminal event can arrive before the command reply.
+      if (cancellingJob.current !== backupJobId) return;
       if (cancelled) {
+        setCancelState('requested');
         showGlobalNotification('info', t('data:governance.backup_cancel_requested'), undefined, {
           replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
         });
       } else {
+        cancellingJob.current = null;
+        setCancelState('failed');
         showGlobalNotification('warning', t('data:governance.backup_cancel_failed'), undefined, {
           replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
         });
       }
     } catch (error: unknown) {
+      if (cancellingJob.current !== backupJobId) return;
+      cancellingJob.current = null;
+      setCancelState('failed');
       console.error('取消备份失败:', error);
       showGlobalNotification('error', getErrorMessage(error), undefined, {
         replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
@@ -1708,13 +1773,13 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       await startListening(response.job_id);
     } catch (error: unknown) {
       console.error('ZIP 导出失败:', error);
-      notifyBackupJobError(localizeCloudStorageError(error, t));
+      notifyBackupJobError(describeBackupError(error));
       setIsBackupRunning(false);
       void reconcileMaintenanceMode();
       setJobOperation(null);
       stopTabLoading('backup');
     }
-  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, t, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
+  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, describeBackupError, t, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
 
   // 从 ZIP 导入（异步）；WebUI/显式路径优先直接提交，否则走系统文件选择器；password 为加密备份密码
   const importZip = useCallback(async (password?: string, explicitPath?: string): Promise<BackupJobOutcome> => {
@@ -1778,14 +1843,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       return await outcomePromise;
     } catch (error: unknown) {
       console.error('ZIP 导入失败:', error);
-      const rawErr = getErrorMessage(error);
-      const msg =
-        classifyBackupImportError(rawErr) !== 'generic'
-          ? formatBackupImportError(rawErr, t, i18n?.language).message
-          : localizeBackupJobError(
-              localizeCloudStorageError(error, t, i18n?.language),
-              t,
-            );
+      const msg = describeBackupError(error, true);
       notifyBackupJobError(msg);
       setIsBackupRunning(false);
       void reconcileMaintenanceMode();
@@ -1793,14 +1851,19 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       stopTabLoading('backup');
       return { success: false, error: msg };
     }
-  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, waitForBackupJobOutcome, t, i18n?.language, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
+  }, [runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, waitForBackupJobOutcome, t, describeBackupError, isBackupRunning, startTabLoading, stopTabLoading, isNativeMobile]);
 
   // 删除备份
   const deleteBackup = useCallback(async (backupId: string) => {
     startTabLoading('backup');
     try {
-      await DataGovernanceApi.deleteBackup(backupId);
-      showGlobalNotification('success', t('data:governance.backup_deleted'));
+      const deleted = await DataGovernanceApi.deleteBackup(backupId);
+      if (deleted === true) {
+        setBackupVerification(backupId, 'unverified');
+        showGlobalNotification('success', t('data:governance.backup_deleted'));
+      } else {
+        showGlobalNotification('warning', t('data:backup_import.error_file_not_found'));
+      }
       await loadBackups();
     } catch (error: unknown) {
       console.error('删除备份失败:', error);
@@ -1808,26 +1871,28 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     } finally {
       stopTabLoading('backup');
     }
-  }, [loadBackups, t, startTabLoading, stopTabLoading]);
+  }, [loadBackups, setBackupVerification, t, startTabLoading, stopTabLoading]);
 
   // 验证备份（展示详细结果）
   const verifyBackup = useCallback(async (backupId: string) => {
+    if (backupLoading || isBackupRunning || isAutoVerifying) return;
+    const previous = verificationStatusMap[backupId] ?? 'unverified';
     startTabLoading('backup');
     setBackupVerification(backupId, 'verifying');
     try {
       const result = await DataGovernanceApi.verifyBackup(backupId);
       setBackupVerification(backupId, result.is_valid ? 'verified' : 'failed');
-      setVerifyResult(result);
+      setVerifyResult({ ...result, snapshotId: backupId });
       void loadBackups();
       setShowVerifyDialog(true);
     } catch (error: unknown) {
       console.error('验证备份失败:', error);
-      setBackupVerification(backupId, 'failed');
+      setBackupVerification(backupId, previous);
       showGlobalNotification('error', getErrorMessage(error));
     } finally {
       stopTabLoading('backup');
     }
-  }, [startTabLoading, stopTabLoading, setBackupVerification, loadBackups]);
+  }, [backupLoading, isBackupRunning, isAutoVerifying, verificationStatusMap, startTabLoading, stopTabLoading, setBackupVerification, loadBackups]);
 
   // 恢复备份（异步，含磁盘空间预检查）
   const restoreBackup = useCallback(async (backupId: string) => {
@@ -1838,7 +1903,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     }
     const selectedBackup = backups.find((backup) => backup.path === backupId);
     const verification = verificationStatusMap[backupId];
-    if (selectedBackup && !isRestorableBackup(selectedBackup, verification)) {
+    if (!selectedBackup || backupListError) {
+      showGlobalNotification('warning', t('data:backup_import.error_get_backup_info'));
+      return;
+    }
+    if (!isRestorableBackup(selectedBackup, verification)) {
       const reason = selectedBackup.anki_media_missing ? 'data:governance.anki_media_missing'
         : selectedBackup.recovery_kind === 'damaged' ? 'data:governance.damaged_backup_notice'
         : verification === 'failed' ? 'data:governance.failed_backup_notice'
@@ -1856,13 +1925,19 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         stopTabLoading('backup');
         return;
       }
-      if (!spaceCheck.has_enough_space) {
-        const availableGB = (spaceCheck.available_bytes / 1024 / 1024 / 1024).toFixed(2);
-        const requiredGB = (spaceCheck.required_bytes / 1024 / 1024 / 1024).toFixed(2);
-        showGlobalNotification(
-          'error',
-          t('data:governance.restore_insufficient_space', { required: requiredGB, available: availableGB })
-        );
+      const current = latestBackups.current?.find(item => item.path === backupId);
+      if (!current || !sameBackup(selectedBackup, current) || !isRestorableBackup(current)) {
+        showGlobalNotification('warning', t('data:backup_import.error_get_backup_info'));
+        stopTabLoading('backup');
+        return;
+      }
+      if (spaceCheck.has_enough_space !== true) {
+        const { available_bytes: available, required_bytes: required } = spaceCheck;
+        const exact = formatBytes(available) === formatBytes(required);
+        showGlobalNotification('error', t('data:governance.restore_insufficient_space_units', {
+          required: exact ? String(required) + ' B' : formatBytes(required),
+          available: exact ? String(available) + ' B' : formatBytes(available),
+        }));
         stopTabLoading('backup');
         return;
       }
@@ -1870,9 +1945,13 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       // 只有 API 层确认是旧后端 CommandNotFound 时才会返回兼容结果。
       // 权限、I/O、清单损坏、目标卷不明等错误必须 fail-close。
       console.error('磁盘空间检查失败，已阻止恢复:', error);
-      showGlobalNotification('error', getErrorMessage(error));
+      showGlobalNotification('error', describeBackupError(error));
       stopTabLoading('backup');
       return;
+    } finally {
+      // Keep both shortcuts cancellable until the read-only preflight ends.
+      setPendingRecoveryRestore(null);
+      setRestorePrompt(null);
     }
 
     setIsBackupRunning(true);
@@ -1893,7 +1972,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       await startListening(response.job_id);
     } catch (error: unknown) {
       console.error('恢复备份失败:', error);
-      showGlobalNotification('error', getErrorMessage(error), undefined, {
+      showGlobalNotification('error', describeBackupError(error), undefined, {
         replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
       });
       setIsBackupRunning(false);
@@ -1901,7 +1980,40 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setJobOperation(null);
       stopTabLoading('backup');
     }
-  }, [backups, verificationStatusMap, runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, t, isBackupRunning, startTabLoading, stopTabLoading]);
+  }, [backups, backupListError, verificationStatusMap, runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, describeBackupError, t, isBackupRunning, startTabLoading, stopTabLoading]);
+
+  const verifySyncCompletion = useCallback(async (detected = 0) => {
+    const quarantine = await readQuarantineCount();
+    const conflicts = await refreshSyncConflictCount(detected);
+    const snapshot = await loadSyncStatus({ silent: true });
+    // The local counters often finish before the host configuration read.
+    // Wait for both before accepting a pairing or reporting full completion.
+    const destination = await snapshot?.destination;
+    const issue = quarantine === null ? 'quarantine'
+      : conflicts === null || !snapshot?.status || !hasCompleteSyncStatus(snapshot.status) || destination === undefined
+        ? 'status' : null;
+    setVerificationIssue(issue);
+    return { quarantine, conflicts, issue, destination };
+  }, [loadSyncStatus]);
+
+  const retryVerification = useCallback(async (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (syncLoading || useGlobalSyncStore.getState().isSyncing) return;
+    const trigger = event.currentTarget;
+    // Keep the panel reference: a successful check unmounts its button.
+    const panel = trigger.closest<HTMLElement>('[role="tabpanel"]');
+    const wasFocused = document.activeElement === trigger;
+    startTabLoading('sync');
+    try {
+      // A committed transfer must never be replayed just to refresh its checks.
+      const { quarantine, issue } = await verifySyncCompletion();
+      if (quarantine) window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+      if (!issue && wasFocused && (document.activeElement === trigger || document.activeElement === document.body)) {
+        panel?.focus({ preventScroll: true });
+      }
+    } finally {
+      stopTabLoading('sync');
+    }
+  }, [syncLoading, startTabLoading, stopTabLoading, verifySyncCompletion]);
 
   // 执行云端同步（带进度事件）
   const runCloudSync = useCallback(async (
@@ -1918,7 +2030,12 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       return false;
     }
     // 全局占用：拦截来自其他入口（如设置页同步区块）的并发触发
-    if (!useGlobalSyncStore.getState().beginSync('data-governance')) {
+    if (useSystemStatusStore.getState().maintenanceMode) {
+      showGlobalNotification('warning', t('common:maintenance.banner_description'));
+      return false;
+    }
+    const preflight = beginSyncPreflight('data-governance');
+    if (!preflight) {
       showGlobalNotification(
         'warning',
         t('data:governance.sync_already_running')
@@ -1927,22 +2044,22 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     }
     syncInFlightRef.current = true;
 
-    lastSyncRequestRef.current = { direction, strategy };
     startTabLoading('sync');
     setIsSyncRunning(true);
     // 结束时保留展示的进度：失败时带 error，供面板继续显示错误结论
-    let finalProgress: SyncProgress | null = null;
+    const target = confirmedTarget ?? readSyncDestination();
+    let finalProgress: DashboardSyncProgress | null = null;
     const failWith = (errorMessage: string) => {
-      finalProgress = createFailedSyncProgress(
-        useGlobalSyncStore.getState().progress,
-        errorMessage,
-      );
+      finalProgress = {
+        ...createFailedSyncProgress(useGlobalSyncStore.getState().progress, errorMessage),
+        dashboardRequest: { direction, target },
+      };
     };
     let succeeded = false;
     let syncMaintenanceGeneration: number | null = null;
 
     try {
-      const cloudConfig = await loadCloudSyncConfig();
+      const cloudConfig = await preflight.wait(loadCloudSyncConfig());
       if (!cloudConfig) {
         setCloudSyncConfigured(false);
         showGlobalNotification(
@@ -1955,10 +2072,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setCloudSyncConfigured(true);
 
       // The account or root may have changed in another window since confirmation.
-      if ((direction === 'initialize_empty' || direction === 'upload_missing' || confirmedTarget) && (
-        !confirmedTarget || useGlobalSyncStore.getState().hasUnsavedCloudDraft ||
-        !cloudApi.matchesCloudDestination(cloudConfig, confirmedTarget)
-      )) {
+      if (((direction === 'initialize_empty' || direction === 'upload_missing') && !confirmedTarget)
+        || useGlobalSyncStore.getState().hasUnsavedCloudDraft
+        || (target && !cloudApi.matchesCloudDestination(cloudConfig, target))) {
         throw new Error(t('data:governance.initialize_target_changed'));
       }
       if (direction === 'upload_missing' && !previewId) {
@@ -1968,7 +2084,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       // 同步断层预检必须 fail-close。检测本身失败也不能继续，因为此时无法
       // 证明本地游标仍被云端历史覆盖。
       if (direction === 'download' || direction === 'bidirectional') {
-        const gap = await DataGovernanceApi.detectPruneGap(cloudConfig);
+        const gap = await preflight.wait(DataGovernanceApi.detectPruneGap(cloudConfig));
+        if (typeof gap?.has_gap !== 'boolean') throw new Error(t('data:governance.sync_failed'));
         if (gap.has_gap) {
           const since = gap.since_version;
           const minAvail = gap.min_available_version ?? 0;
@@ -1976,6 +2093,13 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
             since,
             minAvail,
           }));
+        }
+        // History describes only the original account. A save in another
+        // window or an unsaved draft can invalidate it while the query runs.
+        const current = await preflight.wait(loadCloudSyncConfig());
+        if (useGlobalSyncStore.getState().hasUnsavedCloudDraft ||
+          !cloudApi.matchesCloudDestination(current, cloudApi.toSafeCloudStorageConfig(cloudConfig))) {
+          throw new Error(t('data:governance.initialize_target_changed'));
         }
       }
 
@@ -1988,53 +2112,39 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
       // 进度由应用级监听写入全局 store（不绑定本组件实例）；成功与否以命令
       // 返回结果为准
-      const result = direction === 'upload_missing'
-        ? await DataGovernanceApi.runSyncWithProgress(direction, cloudConfig, strategy, previewId)
-        : await DataGovernanceApi.runSyncWithProgress(direction, cloudConfig, strategy);
+      const result = await preflight.submit(() => direction === 'upload_missing'
+        ? DataGovernanceApi.runSyncWithProgress(direction, cloudConfig, strategy, previewId)
+        : DataGovernanceApi.runSyncWithProgress(direction, cloudConfig, strategy));
 
-      if (result.success) {
-        let unresolvedQuarantine = 0;
-        try {
-          const items = await DataGovernanceApi.listQuarantine(500, 0);
-          unresolvedQuarantine = Array.isArray(items) ? items.length : 0;
-        } catch {
-          // ignore quarantine count check failure
-        }
-        let liveConflictCount = 0;
-        try {
-          liveConflictCount = await useGlobalSyncStore.getState().refreshUnresolvedConflictCount();
-        } catch {
-          // ignore optional conflict count failure
-        }
-        const effectiveConflictCount = Math.max(liveConflictCount, result.conflicts_detected ?? 0);
-        succeeded = !result.error_message && (result.skipped_changes ?? 0) === 0 &&
-          unresolvedQuarantine === 0 && effectiveConflictCount === 0;
-        if (effectiveConflictCount > liveConflictCount) {
-          useGlobalSyncStore.getState().setUnresolvedConflictCount(effectiveConflictCount);
-        }
+      if (result.success === true) {
+        const { quarantine: unresolvedQuarantine, conflicts: effectiveConflictCount, issue, destination } =
+          await verifySyncCompletion(result.conflicts_detected);
         window.dispatchEvent(new CustomEvent('data-governance:local-change'));
-        if (result.error_message || (result.skipped_changes ?? 0) > 0 || unresolvedQuarantine > 0) {
-          const skipped = result.skipped_changes ?? 0;
-          const rawMsg = result.error_message;
-          const msg = rawMsg
-            ? sanitizeAclErrorMessage(rawMsg, t, i18n?.language)
-            : unresolvedQuarantine > 0
-              ? t('data:governance.sync_partial_with_quarantine', {
-                  count: unresolvedQuarantine,
-                  defaultValue: `同步部分完成：${unresolvedQuarantine} 条变更应用失败（详见隔离区）`,
-                })
-              : t('data:governance.sync_partial_with_skipped', {
-                  skipped,
-                });
-          showGlobalNotification('warning', msg);
-        } else if (effectiveConflictCount > 0) {
+        if (destination === null || (destination && !cloudApi.matchesCloudDestination(cloudConfig, destination))) {
+          showGlobalNotification('warning', t('data:governance.initialize_target_changed'));
+        } else if (result.error_message) {
+          showGlobalNotification('warning', sanitizeAclErrorMessage(result.error_message, t, i18n?.language));
+        } else if (unresolvedQuarantine === null) {
+          showGlobalNotification('warning', t('data:governance.quarantine_read_error'));
+        } else if (unresolvedQuarantine > 0) {
+          showGlobalNotification('warning', t('data:governance.sync_partial_with_quarantine', {
+            count: unresolvedQuarantine,
+          }));
+        } else if (result.skipped_changes) {
+          showGlobalNotification('warning', t('data:governance.sync_partial_with_skipped', {
+            skipped: result.skipped_changes,
+          }));
+        } else if (effectiveConflictCount !== null && effectiveConflictCount > 0) {
           showGlobalNotification(
             'warning',
             t('data:governance.sync_completed_with_conflicts', {
               count: effectiveConflictCount,
             }),
           );
+        } else if (issue) {
+          showGlobalNotification('warning', t('data:governance.presync_partial'));
         } else {
+          succeeded = true;
           showGlobalNotification('success', direction === 'upload_missing'
             ? t('data:governance.missing_upload_complete', { count: result.changes_uploaded })
             : t('data:governance.sync_success'));
@@ -2050,12 +2160,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           failWith(sanitized);
           notifyErrorDeduped('error', sanitized);
         }
+        await loadSyncStatus();
       }
-
-      await loadSyncStatus();
       return succeeded;
     } catch (error: unknown) {
-      console.error('云端同步失败:', error);
+      if (preflight.signal.aborted) {
+        showGlobalNotification('info', t('data:governance.sync_cancelled'));
+        return false;
+      }
       const rawMessage = getErrorMessage(error);
       if (isSyncCancelledMessage(rawMessage)) {
         finalProgress = null;
@@ -2081,6 +2193,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     isSyncRunning,
     loadCloudSyncConfig,
     loadSyncStatus,
+    verifySyncCompletion,
     enterMaintenanceMode,
     exitMaintenanceMode,
     startTabLoading,
@@ -2120,24 +2233,20 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         return;
       }
 
-      const [result, recordCounts] = await Promise.all([
+      const [result, recordGroups] = await Promise.all([
         DataGovernanceApi.detectConflicts(undefined, cloudConfig),
-        typeof DataGovernanceApi.countRecordConflicts === 'function'
-          ? DataGovernanceApi.countRecordConflicts().catch(() => null)
-          : Promise.resolve(null),
+        refreshSyncConflictCount(),
       ]);
-      const unresolvedRecordGroups = recordCounts?.total_groups ?? 0;
-      if (recordCounts) {
-        useGlobalSyncStore.getState().setUnresolvedConflictCount(
-          unresolvedRecordGroups,
-          recordCounts.per_database,
-        );
-      }
+      const unresolved = Math.max(result.record_conflict_count ?? 0, recordGroups ?? 0);
       const mergedResult: ConflictDetectionResponse = {
         ...result,
-        record_conflict_count: Math.max(result.record_conflict_count ?? 0, unresolvedRecordGroups),
-        has_conflicts: Boolean(result.has_conflicts || unresolvedRecordGroups > 0),
+        record_conflict_count: unresolved,
+        has_conflicts: Boolean(result.has_conflicts || unresolved > 0 || result.needs_migration),
       };
+      if (recordGroups === null && !mergedResult.has_conflicts) {
+        showGlobalNotification('warning', t('data:governance.presync_partial'));
+        return;
+      }
       setConflicts(mergedResult);
 
       showGlobalNotification(
@@ -2356,7 +2465,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
               setShowRestartDialog(true);
             }
           }
-        } else {
+        } else if (!useGlobalSyncStore.getState().isSyncing) {
+          // No backup job does not mean a still-running sync has released its barrier.
           exitMaintenanceMode();
         }
       } catch (error: unknown) {
@@ -2501,6 +2611,27 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       : tabsScrollHints.left
         ? 'linear-gradient(to right, transparent, black 16px)'
         : undefined;
+
+  const importedSnapshot = restorePrompt && backups.find(item => item.path === restorePrompt.id);
+  const checkingRestore = isBackupRunning && !currentJobOperation;
+  const importReady = importedSnapshot && !backupListError
+    && isRestorableBackup(importedSnapshot, verificationStatusMap[importedSnapshot.path]);
+  const listError = backupListError ? (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-foreground">
+      <span>{t('data:load_backup_list_failed')}</span>
+      <DsButton variant="outline" size="sm" disabled={backupLoading} onClick={() => void loadBackups()}>
+        {t('common:actions.retry')}
+      </DsButton>
+    </div>
+  ) : null;
+  const recoveryProgress = activeTab === 'recovery' && isBackupRunning && currentJobOperation ? (
+    <BackupProgressPanel
+      backupProgress={backupProgress}
+      currentJobOperation={currentJobOperation}
+      onCancelBackup={cancelBackup}
+      cancelState={cancelState}
+    />
+  ) : null;
 
   const content = (
     <Tabs value={activeTab} onValueChange={(v) => handleSelectTab(v as DashboardTab)} className="w-full min-w-0 max-w-full">
@@ -2666,6 +2797,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
       <TabsContent value="recovery">
         <div className="space-y-6">
+          {!showRecoveryImportDialog && recoveryProgress}
           <section data-testid="recovery-quick-actions" className="min-w-0">
             <GroupTitle
               title={t('data:governance.recovery_quick_title', {
@@ -2681,7 +2813,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                   variant="primary"
                   size="sm"
                   onClick={() => setShowRecoveryImportDialog(true)}
-                  disabled={backupLoading || isBackupRunning}
+                  disabled={backupLoading || isBackupRunning || isAutoVerifying}
                   className="rounded-xl border-primary/40 bg-primary/15 px-4 font-medium text-primary hover:bg-primary/25"
                 >
                   <Upload className="h-4 w-4 mr-1.5" />
@@ -2708,7 +2840,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                     defaultValue: '从本地快照恢复',
                   })}
                 </div>
-                {backupLoading && backups.length === 0 ? (
+                {listError}
+                {backupListError && backups.length === 0 ? null : backupLoading && backups.length === 0 ? (
                   <div className="flex items-center gap-2 text-xs text-muted-foreground py-2">
                     <CircleNotch size={14} className="animate-spin" />
                     {t('common:status.loading')}
@@ -2778,8 +2911,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                           <DsButton
                             variant="outline"
                             size="sm"
-                            disabled={isBackupRunning || !restorable}
-                            onClick={() => setPendingRecoveryRestoreId(backup.path)}
+                            disabled={backupLoading || backupListError || isAutoVerifying || isBackupRunning || !restorable}
+                            onClick={() => setPendingRecoveryRestore(backup)}
                             aria-label={t('data:governance.restore_snapshot_aria', {
                               time: ariaTime,
                               defaultValue: '恢复 {{time}} 快照',
@@ -2803,12 +2936,13 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         <BackupImportDialog
           open={showRecoveryImportDialog}
           onOpenChange={setShowRecoveryImportDialog}
+          progressPanel={recoveryProgress}
           onImportZip={importZip}
         />
         {(() => {
-          const pendingBackup = pendingRecoveryRestoreId
-            ? backups.find((b) => b.path === pendingRecoveryRestoreId) ?? null
-            : null;
+          const pendingBackup = pendingRecoveryRestore;
+          const current = pendingBackup && backups.find(item => sameBackup(pendingBackup, item));
+          const unavailable = backupListError || !current || !isRestorableBackup(current, verificationStatusMap[current.path]);
           const snapshotName = pendingRecoveryRestoreId
             ? pendingRecoveryRestoreId.split(/[/\\]/).filter(Boolean).pop() ||
               pendingRecoveryRestoreId
@@ -2822,12 +2956,15 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
               ? pendingBackup.databases
                   .map((dbId) => getDatabaseDisplayName(dbId, t))
                   .join(listSep)
-              : t('data:governance.full');
+              : t('data:governance.legacy_unknown');
           return (
             <DsAlertDialog
-              open={pendingRecoveryRestoreId !== null}
+              open={Boolean(pendingBackup)}
+              disabled={backupLoading || isBackupRunning || isAutoVerifying || unavailable}
               onOpenChange={(open) => {
-                if (!open) setPendingRecoveryRestoreId(null);
+                if (open) return;
+                if (checkingRestore) pendingPreflight.current?.abort();
+                setPendingRecoveryRestore(null);
               }}
               title={t('data:governance.confirm_restore_title')}
               description={t('data:governance.restore_warning')}
@@ -2836,8 +2973,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
               confirmVariant="warning"
               onConfirm={() => {
                 const targetId = pendingRecoveryRestoreId;
-                setPendingRecoveryRestoreId(null);
-                if (targetId) void restoreBackup(targetId);
+                if (targetId && !unavailable) void restoreBackup(targetId);
               }}
             >
               <div
@@ -2855,6 +2991,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                     databases: coveredDbsText,
                   })}
                 </p>
+                {unavailable && <p role="alert" className="text-destructive">{t('data:backup_import.error_get_backup_info')}</p>}
+                {checkingRestore && <p role="status">{t('data:governance.backup_stage_prepare')}</p>}
                 <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
                 <p>{t('data:governance.restore_dialog_reload_notice')}</p>
                 <p className="text-warning font-medium">
@@ -2873,7 +3011,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       <TabsContent value="backup">
         <BackupTab
           backups={backups}
-          loading={backupLoading}
+          loading={backupLoading || isAutoVerifying}
+          listError={listError}
           onCreateLocalBackup={createLocalBackup}
           onAutomaticSnapshot={loadBackups}
           onBackupAndExportZip={backupAndExportZip}
@@ -2886,6 +3025,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           backupProgress={backupProgress}
           isBackupRunning={isBackupRunning}
           onCancelBackup={cancelBackup}
+          onCancelRestorePreflight={() => pendingPreflight.current?.abort()}
+          cancelState={cancelState}
           currentJobOperation={currentJobOperation}
           resumableJobs={resumableJobs}
           onResumeJob={resumeJob}
@@ -2903,13 +3044,28 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         />
       </TabsContent>
 
-      <TabsContent value="sync" forceMount className="min-w-0">
+      <TabsContent value="sync" forceMount tabIndex={-1} className="min-w-0">
+        {verificationIssue && (
+          <div
+            role="alert"
+            data-testid="sync-verification-warning"
+            className="mb-3 flex min-w-0 flex-wrap items-center gap-2 rounded-xl bg-warning/10 p-3 text-sm text-foreground"
+          >
+            <Warning size={16} className="shrink-0 text-warning" aria-hidden="true" />
+            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+              {t(verificationIssue === 'quarantine' ? 'data:governance.quarantine_read_error' : 'data:governance.presync_partial')}
+            </span>
+            <DsButton variant="outline" size="sm" disabled={syncLoading || globalSyncing} onClick={retryVerification}>
+              {t(verificationIssue === 'quarantine' ? 'data:governance.quarantine_reload' : 'common:actions.refresh')}
+            </DsButton>
+          </div>
+        )}
         {syncTabVisited ? (
           <SyncTab
             syncStatus={syncStatus}
             conflicts={conflicts}
             loading={syncLoading}
-            onRefresh={loadSyncStatus}
+            onRefresh={refreshSyncTab}
             onDetectConflicts={detectConflicts}
             unresolvedConflictCount={unresolvedConflictCount}
             hideConflictBanner
@@ -2917,9 +3073,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
             cloudSyncConfigured={cloudSyncConfigured}
             cloudSyncSummary={cloudSyncSummary}
             syncRunning={isSyncRunning || globalSyncing}
-            syncProgress={syncProgress}
+            syncProgress={otherDestination ? null : syncProgress}
             syncCancelRequested={syncCancelRequested}
-            onCancelSync={handleCancelSync}
+            onCancelSync={canCancelSync ? handleCancelSync : undefined}
             syncStrategy={syncStrategy}
             onSyncStrategyChange={setSyncStrategy}
             showCloudSettingsEditor={showCloudSettingsEditor}
@@ -2927,12 +3083,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
             onSetCloudSettingsEditorOpen={setShowCloudSettingsEditor}
             onCloudConfigChanged={handleCloudConfigChanged}
             onRunSync={runCloudSync}
-            onRetrySync={['initialize_empty', 'upload_missing'].includes(lastSyncRequestRef.current.direction) ? undefined : () =>
-              runCloudSync(
-                lastSyncRequestRef.current.direction,
-                lastSyncRequestRef.current.strategy
-              )
-            }
+            onRetrySync={failedRequest?.target && !otherDestination &&
+              failedRequest.direction !== 'initialize_empty' && failedRequest.direction !== 'upload_missing'
+              ? () => runCloudSync(failedRequest.direction, syncStrategy, failedRequest.target) : undefined}
             onViewAuditLog={() => setActiveTab('audit')}
           />
         ) : null}
@@ -2968,45 +3121,59 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       <DsAlertDialog
         open={restorePrompt !== null}
         onOpenChange={(open) => {
-          if (!open) setRestorePrompt(null);
+          if (open) return;
+          if (checkingRestore) pendingPreflight.current?.abort();
+          setRestorePrompt(null);
         }}
         title={t('data:governance.import_complete_title')}
-        description={
-          <div className="space-y-2">
-            <p>{t('data:governance.import_complete_desc')}</p>
-            {restorePrompt?.legacyPartialEncryption && (
-              <p className="text-warning font-medium">{t('data:governance.legacy_zip_partial_encryption')}</p>
-            )}
-            <p className="text-warning font-medium">
-              {t('data:governance.restore_save_work_warning')}
-            </p>
-          </div>
-        }
+        description={t('data:governance.import_complete_desc')}
         confirmText={t('data:governance.restore_now')}
         cancelText={t('data:governance.restore_later')}
         confirmVariant="warning"
+        disabled={backupLoading || isBackupRunning || isAutoVerifying || !importReady}
         onConfirm={() => {
-          const targetId = restorePrompt?.id;
-          setRestorePrompt(null);
-          if (targetId) void restoreBackup(targetId);
+          if (!importReady || !restorePrompt) return;
+          void restoreBackup(restorePrompt.id);
         }}
-      />
+      >
+        <div className="space-y-2 text-sm text-foreground">
+          {checkingRestore && <p role="status">{t('data:governance.backup_stage_prepare')}</p>}
+          {backupLoading && !checkingRestore ? <p role="status">{t('data:loading_backups')}</p>
+            : !importReady || !importedSnapshot ? (
+              <p role="alert">{t(importedSnapshot && !isRestorableBackup(importedSnapshot)
+                ? 'data:governance.partial_archive_not_restorable'
+                : 'data:backup_import.error_get_backup_info')}</p>
+            ) : (
+              <>
+                <p className="font-medium">{t('data:governance.restore_dialog_snapshot_info', {
+                  name: importedSnapshot.path,
+                  time: recoverySnapshotAriaLabels.get(importedSnapshot.path),
+                })}</p>
+                <p>{t('data:governance.restore_dialog_covered_dbs', {
+                  databases: importedSnapshot.databases.map(db => getDatabaseDisplayName(db, t))
+                    .join(i18n?.language?.startsWith('zh') ? '、' : ', ') || t('data:governance.legacy_unknown'),
+                })}</p>
+                <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
+                <p>{t('data:governance.restore_dialog_reload_notice')}</p>
+              </>
+            )}
+          {restorePrompt?.legacyPartialEncryption && (
+            <p className="font-medium">{t('data:governance.legacy_zip_partial_encryption')}</p>
+          )}
+          <p className="font-medium">{t('data:governance.restore_save_work_warning')}</p>
+        </div>
+      </DsAlertDialog>
       <DsDialog
         open={showRestartDialog}
+        aria-label={t('data:governance.restore_complete_title')}
         onOpenChange={() => undefined}
         showClose={false}
         closeOnOverlay={false}
       >
         <DsDialogHeader>
           <DsDialogTitle>{t('data:governance.restore_complete_title')}</DsDialogTitle>
-          <DsDialogDescription>
-            <div className="space-y-2">
-              <p>{t('data:governance.restore_complete_desc')}</p>
-              <p className="text-warning font-medium">
-                {t('data:governance.restore_save_work_warning')}
-              </p>
-            </div>
-          </DsDialogDescription>
+          <DsDialogDescription>{t('data:governance.restore_complete_desc')}</DsDialogDescription>
+          <p className="text-sm font-medium text-warning">{t('data:governance.restore_save_work_warning')}</p>
         </DsDialogHeader>
         <DsDialogFooter>
           <DsButton

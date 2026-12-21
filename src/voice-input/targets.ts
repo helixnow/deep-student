@@ -96,6 +96,24 @@ const TEXT_INPUT_TYPES = new Set(['', 'text', 'search', 'url', 'tel', 'email']);
 const savedRanges = new WeakMap<HTMLElement, Range>();
 const composingEditableHosts = new WeakSet<HTMLElement>();
 
+function captureDomDraftGuard(element: HTMLElement | null, view?: ProseMirrorViewLike | null) {
+  if (!element) return () => false;
+  const noteId = element.closest('[data-note-id]')?.getAttribute('data-note-id');
+  const isNative = element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement;
+  // Prefer the immutable document when the editor exposes its view. Otherwise
+  // compare the DOM, including markup, so replacing an image also counts as an edit.
+  const readDraft = () => isNative ? element.value : view?.state.doc ?? element.innerHTML;
+  const draft = readDraft();
+  return () => (
+    element.isConnected &&
+    !element.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [aria-readonly="true"]') &&
+    !composingEditableHosts.has(element) &&
+    (isNative ? isEditableTextControl(element) : isEditableHostElement(element)) &&
+    element.closest('[data-note-id]')?.getAttribute('data-note-id') === noteId &&
+    !view?.isDestroyed && readDraft() === draft
+  );
+}
+
 function focusElement(element: HTMLElement): void {
   try {
     element.focus({ preventScroll: true });
@@ -562,6 +580,7 @@ class VoiceInputTargetRegistry {
   // 同一编辑器在录音前后须返回同一目标，不同编辑器可能共享通用 id。
   private readonly domTargets = new WeakMap<HTMLElement, VoiceInputTarget>();
   private activeTargetId: string | null = null;
+  private focusAtActivation: Element | null = null;
   private lastFocusedDomTarget: HTMLElement | null = null;
   private lastFocusKind: 'registered' | 'dom' = 'registered';
   private domTrackingInstalled = false;
@@ -579,18 +598,21 @@ class VoiceInputTargetRegistry {
       if (!node) return;
       const registeredOwner = this.findRegisteredOwner(node);
       if (registeredOwner) {
+        this.focusAtActivation = null;
         this.activeTargetId = registeredOwner.id;
         this.lastFocusKind = 'registered';
         return;
       }
       const editableHost = findEditableHost(node);
       if (editableHost) {
+        this.focusAtActivation = null;
         this.lastFocusedDomTarget = editableHost;
         this.lastFocusKind = 'dom';
         captureSelectionRangeWithin(editableHost);
         return;
       }
       if (isEditableTextControl(node)) {
+        this.focusAtActivation = null;
         this.lastFocusedDomTarget = node;
         this.lastFocusKind = 'dom';
       }
@@ -609,7 +631,7 @@ class VoiceInputTargetRegistry {
 
     const handleCompositionStart = (event: Event) => {
       const node = event.target instanceof Node ? event.target : null;
-      const editableHost = findEditableHost(node);
+      const editableHost = isEditableTextControl(node) ? node : findEditableHost(node);
       if (editableHost) {
         composingEditableHosts.add(editableHost);
       }
@@ -617,7 +639,8 @@ class VoiceInputTargetRegistry {
 
     const handleCompositionEnd = (event: Event) => {
       const node = event.target instanceof Node ? event.target : null;
-      const editableHost = findEditableHost(node);
+      const editableHost = node instanceof HTMLElement && composingEditableHosts.has(node)
+        ? node : findEditableHost(node);
       if (editableHost) {
         composingEditableHosts.delete(editableHost);
       }
@@ -655,6 +678,11 @@ class VoiceInputTargetRegistry {
         ? 'prosemirror-active-editor'
         : 'dom-active-editable',
       ownsNode: (node) => Boolean(node && (node === element || element.contains(node))),
+      captureDraftGuard: () => {
+        const view = resolveProseMirrorView(element);
+        const unchanged = captureDomDraftGuard(element, view);
+        return () => resolveProseMirrorView(element) === view && unchanged();
+      },
       insertTranscript: (text, mode) => {
         if (isEditableTextControl(element)) {
           return insertIntoNativeTextControl(element, text, mode);
@@ -685,13 +713,17 @@ class VoiceInputTargetRegistry {
     if (this.targets.has(targetId)) {
       this.activeTargetId = targetId;
       this.lastFocusKind = 'registered';
+      // Tapping a microphone in another pane may leave the old editor focused
+      // on WebKit. The explicit control owns this press until focus changes.
+      this.focusAtActivation = typeof document !== 'undefined' ? document.activeElement : null;
     }
   }
 
   getActiveTarget(): VoiceInputTarget | null {
     this.ensureDomTracking();
 
-    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement &&
+      document.activeElement !== this.focusAtActivation) {
       const activeEl = document.activeElement;
       const registeredOwner = this.findRegisteredOwner(activeEl);
       if (registeredOwner) {
@@ -733,11 +765,23 @@ export function createTextareaVoiceInputTarget(options: {
   id: string;
   getTextarea: () => HTMLTextAreaElement | null;
   getValue: () => string;
+  isDisabled?: () => boolean;
   setValue: (value: string) => void;
   afterInsert?: () => void;
 }): VoiceInputTarget {
   return {
     id: options.id,
+    isAvailable: () => {
+      const textarea = options.getTextarea();
+      return Boolean(textarea?.isConnected && isEditableTextControl(textarea) && !options.isDisabled?.() &&
+        !textarea.closest('[hidden], [inert], [aria-hidden="true"]'));
+    },
+    captureDraftGuard: () => {
+      const textarea = options.getTextarea();
+      const value = options.getValue();
+      const unchanged = captureDomDraftGuard(textarea);
+      return () => options.getTextarea() === textarea && options.getValue() === value && unchanged();
+    },
     ownsNode: (node) => {
       const textarea = options.getTextarea();
       if (!textarea || !node || typeof Node === 'undefined') {
@@ -767,7 +811,7 @@ export function createTextareaVoiceInputTarget(options: {
 
       requestAnimationFrame(() => {
         const liveTextarea = options.getTextarea();
-        if (!liveTextarea) {
+        if (!liveTextarea?.isConnected || liveTextarea !== textarea || liveTextarea.value !== result.nextValue) {
           return;
         }
         focusElement(liveTextarea);
@@ -795,6 +839,13 @@ export function createProseMirrorVoiceInputTarget(options: {
 
   return {
     id: options.id,
+    captureDraftGuard: () => {
+      const dom = resolveDom();
+      const view = options.getView?.() ?? resolveProseMirrorView(dom);
+      const unchanged = captureDomDraftGuard(dom, view);
+      return () => resolveDom() === dom &&
+        (options.getView?.() ?? resolveProseMirrorView(dom)) === view && unchanged();
+    },
     ownsNode: (node) => {
       const dom = resolveDom();
       if (!dom || !node || typeof Node === 'undefined') {

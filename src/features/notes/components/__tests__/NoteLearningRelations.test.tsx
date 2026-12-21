@@ -58,3 +58,49 @@ describe('independent relations UI', () => {
     await waitFor(() => expect(service.put).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'mistake', resource_id: 'res_exam', locator: { type: 'question', value: 'q_a' } })));
   });
 });
+
+describe('learning link reload and stale actions', () => {
+  it('shows a retry instead of a false empty list if the first read fails', async () => {
+    const service = serviceFor([relation]);
+    vi.mocked(service.list).mockRejectedValueOnce(new Error('offline'));
+    render(<NoteLearningRelations noteId="note_a" service={service} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('offline');
+    expect(screen.queryByText('尚未关联学习资源')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    await screen.findByText(/第 5 页/);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not open a still-valid PDF when its relation was removed while checking the locator', async () => {
+    const service = serviceFor([relation]);
+    let finish!: () => void;
+    vi.mocked(service.referenceStatus).mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve(relation.reference);
+    }));
+    render(<NoteLearningRelations noteId="note_a" service={service} />);
+    fireEvent.click(await screen.findByRole('button', { name: '打开关联资源' }));
+    vi.mocked(service.list).mockResolvedValue([]);
+    await act(async () => finish());
+    await screen.findByText('尚未关联学习资源');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+  });
+
+  it('retains the failed draft and prevents stale resubmission until the current row is selected', async () => {
+    const service = serviceFor([relation]);
+    render(<NoteLearningRelations noteId="note_a" service={service} />);
+    fireEvent.click(await screen.findByRole('button', { name: '编辑关系' }));
+    fireEvent.change(screen.getByLabelText('PDF 页码'), { target: { value: '13' } });
+    vi.mocked(service.list).mockResolvedValue([{ ...relation, revision: 8, locator: { type: 'page', value: 6 } }]);
+    vi.mocked(service.put).mockRejectedValueOnce(new Error('notes.relation_conflict'));
+    fireEvent.click(screen.getByRole('button', { name: '保存关系' }));
+    await screen.findByText(/第 6 页/);
+    expect(screen.getByLabelText('PDF 页码')).toHaveValue(13);
+    expect(screen.getByRole('button', { name: '保存关系' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '取消编辑关系' }));
+    fireEvent.click(screen.getByRole('button', { name: '编辑关系' }));
+    expect(screen.getByLabelText('PDF 页码')).toHaveValue(6);
+    fireEvent.click(screen.getByRole('button', { name: '保存关系' }));
+    await waitFor(() => expect(service.put).toHaveBeenLastCalledWith(expect.objectContaining({ expected_revision: 8 })));
+  });
+});

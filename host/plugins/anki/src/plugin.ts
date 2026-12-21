@@ -21,12 +21,12 @@ import type { CustomAnkiTemplate } from '../../../../contracts/ipc/generated/L16
 import { AnkiHostService } from './service.ts';
 import { requireFsrsTransactionOwner } from './fsrs-owner.ts';
 import { decodeTemplateRow, type TemplateRow } from './templates.ts';
-import { sanitizeFilenameWithExtension } from './files.ts';
+import { defaultApkgPath } from './files.ts';
 import { configureCriticLogger } from './anki-critic.ts';
 import { configureDocumentProcessingLogger } from './document-processing.ts';
 import { configureFsrsFeedbackLogger } from './anki-fsrs-feedback.ts';
 import { nowRfc3339 } from './time.ts';
-import { ankiMediaDirectory, messages, validationFailure, type AnkiPluginRuntime } from './plugin-runtime.ts';
+import { ankiExportImageResolver, ankiMediaDirectory, messages, validationFailure, type AnkiPluginRuntime } from './plugin-runtime.ts';
 import { ankiLocalRuntime, setAnkiLocalRuntime, type AnkiLocalRuntime } from './local-runtime.ts';
 import { registerAnkiStartupRecovery } from './startup-recovery.ts';
 import { createMediaHandlers } from './plugin-handlers-media.ts';
@@ -179,6 +179,7 @@ export function applyAnkiPlugin(ctx: Context): void {
 
     const exportRuntime = (): ApkgExportRuntime => ({
       mediaRoot: ankiMediaDirectory(ctx),
+      resolveVfsImage: ankiExportImageResolver(ctx),
       logger: ctx.logger,
       openDatabase: (filePath) => ctx.storage.openFile(filePath),
       closeDatabase: (handle) => ctx.storage.close(handle),
@@ -343,8 +344,7 @@ export function applyAnkiPlugin(ctx: Context): void {
       const clozeCount = cards.filter((card) => cardHasClozeMarkup(card)).length;
       if (clozeCount === cards.length && noteType !== 'Cloze') noteType = 'Cloze';
 
-      const filename = sanitizeFilenameWithExtension(deckName, 'anki_cards', 'apkg');
-      const outputPath = path.join(downloadsDir(), filename);
+      const outputPath = defaultApkgPath(downloadsDir(), deckName);
       try {
         exportCardsToApkgWithFullTemplate(
           exportRuntime(),

@@ -1,14 +1,25 @@
+import { examEvidence } from '../repository/exam-evidence.ts';
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { nanoid } from 'nanoid';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
-import type { MasteryService, MasterySource, MasteryOutcome, MasteryState, MasteryEvent, MasteryOverviewSummary, MasteryPriorityReviewItem } from '../api.ts';
+import type { ExamEvidence, MasteryService, MasterySource, MasteryOutcome, MasteryState, MasteryEvent, MasteryOverviewSummary, MasteryPriorityReviewItem } from '../api.ts';
 import * as repo from '../repository/mastery.ts';
 import { appError, errorText } from './errors.ts';
 import { rfcNanosAfter, utcNow } from './clock.ts';
 
 const ANTI_FARM_WINDOW_NANOS = 60_000_000_000n;
+
+// A legacy submission can move concepts when corrected. Carry both keys to
+// the caller's post-commit hook without writing learner notes in its transaction.
+type MasteryChange = MasteryState & { previousConcepts?: string[] };
+
+function affectedConcepts(state: MasteryState, chain: repo.ChainEvent[]): MasteryChange {
+  const previous = new Set(chain.map(event => event.concept_key));
+  previous.delete(state.conceptKey);
+  return previous.size ? { ...state, previousConcepts: [...previous] } : state;
+}
 
 export { WEAK_SCORE_THRESHOLD, MIN_TOTAL_FOR_WEAK, RECOVER_SCORE_THRESHOLD } from '../repository/mastery.ts';
 export function conceptKeyFromTags(tags: string[], fallback: string): string | null {
@@ -81,6 +92,18 @@ export class Mastery extends Service implements MasteryService {
     if (concept === null) throw appError('Validation', 'mastery concept_key unavailable for question');
     return this._record(conn, `me_qbank_${rustTrim(submissionId)}`, 'qbank', concept, questionId, correct ? 'correct' : 'wrong', { subject: subjectFromTags(tags) });
   }
+  /** A retry may follow a committed verdict whose profile write failed. Never
+   * synthesize an event or use the question's current tags on this path. */
+  getQbankSubmissionStateWithConn(conn: SqlExecutor, submissionId: string): MasteryChange | null {
+    const base = `me_qbank_${rustTrim(submissionId)}`;
+    // Uncorrected answers (including paper retries) need just the original row.
+    const original = repo.activeEventConcept(conn, base);
+    if (original !== null) return repo.getState(conn, original);
+    const chain = repo.correctionChain(conn, base);
+    const latest = chain.filter(e => e.deleted_at === null).sort((a, b) => b.revision - a.revision)[0];
+    const state = latest && repo.getState(conn, latest.concept_key);
+    return state ? affectedConcepts(state, chain) : null;
+  }
   recordFsrsRating(cardId: string, tags: string[], rating: number): MasteryState | null {
     const concept = conceptKeyFromTags(tags, '');
     if (concept === null) {
@@ -120,7 +143,7 @@ export class Mastery extends Service implements MasteryService {
       const meta = { subject: subjectFromTags(tags) };
       if (!chain.length) return this._record(conn, base, 'qbank', concept, questionId, outcome, meta);
       const latest = chain.filter(e => e.deleted_at === null).sort((a, b) => b.revision - a.revision)[0];
-      if (latest?.outcome === outcome) return repo.recomputeStateWithConn(conn, concept, meta);
+      if (latest?.outcome === outcome) return affectedConcepts(repo.recomputeStateWithConn(conn, latest.concept_key), chain);
       const stale = new Set<string>(), now = utcNow().rfc;
       for (const e of chain.filter(e => e.deleted_at === null)) {
         repo.tombstone(conn, e.id, now); if (e.concept_key !== concept) stale.add(e.concept_key);
@@ -134,7 +157,7 @@ export class Mastery extends Service implements MasteryService {
         '[Mastery] qbank verdict corrected submission=%s -> %s (%s) concept=%s score=%s total=%d',
         submissionId, outcome, correctionId, concept, state.score.toFixed(3), state.total,
       );
-      return state;
+      return affectedConcepts(state, chain);
     });
   }
   recordQbankVerdictCorrection(submissionId: string, questionId: string, tags: string[], correct: boolean): MasteryState {
@@ -163,7 +186,7 @@ export class Mastery extends Service implements MasteryService {
       repo.restoreMissingSubjects(db, () => this.ctx.storage.database('mistakes'), subjectFromTags, false);
       return repo.allStates(db);
     });
-    for (const state of states) this.syncLearnerProfile(state); return states.length;
+    for (const state of states) this.syncCommittedState(state); return states.length;
   }
   refreshMissingSubjects(): number {
     const db = this._db();
@@ -184,9 +207,17 @@ export class Mastery extends Service implements MasteryService {
     return this.weakConcepts(limit).map((s, i) => ({ conceptKey: s.conceptKey, score: s.score, total: s.total, wrongCount: s.wrongCount,
       priority: i + 1, reason: `掌握度 ${roundedScore(s.score)}%（样本 ${s.total}，错 ${s.wrongCount}）— 建议优先复习同概念闪卡` }));
   }
-  syncLearnerProfile(state: MasteryState): void {
+  syncLearnerProfile(change: MasteryChange): void {
+    // Multiple questions in a single paper may update the same concept. The
+    // counts must come from the same committed ledger as the recent wrongs.
+    for (const concept of [...(change.previousConcepts ?? []), change.conceptKey]) {
+      const state = this.getState(concept);
+      if (state) this.syncCommittedState(state);
+    }
+  }
+  private syncCommittedState(state: MasteryState): void {
     const sink = this.ctx.get('masteryProfileSink');
-    if (state.score < repo.WEAK_SCORE_THRESHOLD && state.total >= repo.MIN_TOTAL_FOR_WEAK) {
+    if (state.score <= repo.RECOVER_SCORE_THRESHOLD && state.total >= repo.MIN_TOTAL_FOR_WEAK) {
       // Source computes the evidence even when no profile extension is registered.
       const summary = database(() => repo.recentWrongSummary(this._db(), state.conceptKey, 3));
       const meta = database(() => repo.getMasteryMeta(this._db(), state.conceptKey));
@@ -194,6 +225,7 @@ export class Mastery extends Service implements MasteryService {
         database(() => sink.upsertWeakPointFromMastery(this._db(), state.conceptKey, {
           score: state.score, total: state.total, wrongCount: state.wrongCount, recentWrongSummary: summary,
           lastSignalAt: state.lastSignalAt,
+          ...(state.score >= repo.WEAK_SCORE_THRESHOLD ? { existingOnly: true } : {}),
           ...(meta?.subject ? { subject: meta.subject } : {}),
           ...(meta && meta.relapseCount > 0 ? { relapseCount: meta.relapseCount } : {}),
         }));
@@ -212,6 +244,12 @@ export class Mastery extends Service implements MasteryService {
         );
       }
     }
+  }
+  listExamEvidence(examId: string, limit: number, offset: number): ExamEvidence[] {
+    return database(() => examEvidence(this._db(), examId, limit, offset));
+  }
+  getExamEvidence(examId: string, eventId: string): ExamEvidence | null {
+    return database(() => examEvidence(this._db(), examId, 1, 0, eventId)[0] ?? null);
   }
   listEvents(concept: string, limit: number): MasteryEvent[] { return database(() => repo.listEvents(this._db(), concept, limit)); }
 }

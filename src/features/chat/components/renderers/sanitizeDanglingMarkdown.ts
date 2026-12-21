@@ -14,6 +14,7 @@
  * - 半截引用标记（[知识库-… / [PDF@… 等）保留原文不截断（P0-1 防闪烁）
  */
 
+import { findMarkdownCodeRanges } from './markdownCodeRanges';
 import { isDanglingCitationStart } from '../../utils/citationRemarkPlugin';
 
 export type Range = { start: number; end: number };
@@ -33,19 +34,7 @@ export const mergeRanges = (ranges: Range[]): Range[] => {
   return merged;
 };
 
-export const computeExcludedRanges = (content: string): Range[] => {
-  const ranges: Range[] = [];
-  const fenceRegex = /```[\s\S]*?```/g;
-  let match: RegExpExecArray | null;
-  while ((match = fenceRegex.exec(content)) !== null) {
-    ranges.push({ start: match.index, end: match.index + match[0].length });
-  }
-  const inlineRegex = /`[^`]*`/g;
-  while ((match = inlineRegex.exec(content)) !== null) {
-    ranges.push({ start: match.index, end: match.index + match[0].length });
-  }
-  return mergeRanges(ranges);
-};
+export const computeExcludedRanges = findMarkdownCodeRanges;
 
 export const isIndexExcluded = (index: number, ranges: Range[]) => {
   for (const range of ranges) {
@@ -76,6 +65,35 @@ const computeStructuralExcludedRanges = (content: string): Range[] => {
   return ranges;
 };
 
+// LaTeX 下标、乘号和方括号不属于 Markdown 强调或链接。按定界符单次前进，
+// 避免反复搜索不存在的闭合符。孤立的货币符号不应遮挡后面的正文。
+function mathRanges(text: string, code: Range[]): Range[] {
+  if (!text.includes('$') && !text.includes('\\')) return [];
+  const ranges: Range[] = [];
+  let open: { start: number; endToken: string } | undefined;
+  let codeIndex = 0;
+  for (const match of text.matchAll(/\\.|\$\$?|\n/g)) {
+    const start = match.index;
+    const token = match[0];
+    while (codeIndex < code.length && code[codeIndex].end <= start) codeIndex++;
+    if (codeIndex < code.length && code[codeIndex].start <= start) continue;
+    if (open) {
+      if (token === open.endToken) {
+        ranges.push({ start: open.start, end: start + token.length });
+        open = undefined;
+      } else if (token === '\n' && open.endToken === '$') {
+        open = undefined;
+      }
+    } else if (token === '$' || token === '$$') {
+      open = { start, endToken: token };
+    } else if (token === '\\(' || token === '\\[') {
+      open = { start, endToken: token === '\\(' ? '\\)' : '\\]' };
+    }
+  }
+  if (open && open.endToken !== '$') ranges.push({ start: open.start, end: text.length });
+  return ranges;
+}
+
 /**
  * 对未闭合的 markdown 标记进行自动闭合。
  * 仅在流式期间调用（静态已完成消息通常标记已配对，但本函数是幂等的）。
@@ -87,40 +105,40 @@ export const sanitizeDanglingMarkdown = (
   let text = content;
   let touched = false;
 
-  // 1. 未闭合的 fenced code block
-  const fenceCount = (text.match(/```/g) || []).length;
-  if (fenceCount % 2 === 1) {
-    text += '\n```';
+  // 先补行内代码或同种、同长的闭栏，不能把代码里的下标、星号、方括号当成正文。
+  const code = findMarkdownCodeRanges(text, true);
+  const closing = code[code.length - 1]?.closeWith;
+  if (closing) {
+    text += closing;
+    code[code.length - 1].end = text.length;
     touched = true;
   }
+  // 围栏结束后不能把前面段落的孤立星号追加到闭栏上。
+  if (code.length && code[code.length - 1].end === text.length &&
+      text.indexOf('\n', code[code.length - 1].start) !== -1) {
+    return { text, touched };
+  }
 
-  // 2. 半截 link [text](url  → 截断到 [ 之前（等闭合后完整渲染）
-  // 仅当悬垂 `[` 位于最后一行且不在代码区内时才截断：
-  // - 旧实现 `[^\]]*` 可跨行匹配，几行之前的普通 `[`（如 arr[i）会把
-  //   后续所有正文连同刚补上的 ``` 闭栏一起吞掉
-  // - 代码内的 `[`（行内代码/围栏）不是链接起始，不应触发截断
-  // - P0-1：半截引用标记（[知识库-… / [PDF@… / [思维导图:… 等）不是链接。
-  //   截掉会让引用前的文本随 token 反复缩短/回涨（徽章闪烁根因），
-  //   保留原文，闭合 `]` 到达后由 citation remark 插件正常接管渲染。
-  const preExcluded = computeExcludedRanges(text);
-  const linkMatch = text.match(/!?\[[^\]\n]*$/);
+  // 仅处理最后一行、最后一个 ] 之后的未闭合链接。公式、代码和半截引用保留。
+  const preExcluded = mergeRanges([...code, ...mathRanges(text, code)]);
+  const bracket = text.indexOf('[', Math.max(text.lastIndexOf('\n'), text.lastIndexOf(']')) + 1);
   if (
-    !preservePartialLinks && linkMatch &&
-    linkMatch.index !== undefined &&
-    !isIndexExcluded(linkMatch.index, preExcluded)
+    !preservePartialLinks && bracket >= 0 && text[bracket - 1] !== '\\' &&
+    !isIndexExcluded(bracket, preExcluded)
   ) {
-    const matched = linkMatch[0];
+    const start = text[bracket - 1] === '!' ? bracket - 1 : bracket;
+    const matched = text.slice(start);
     const isCitationLike =
       matched.startsWith('[') && isDanglingCitationStart(matched.slice(1));
     if (!isCitationLike) {
-      text = text.slice(0, linkMatch.index);
+      text = text.slice(0, start);
       touched = true;
     }
   }
 
   // 3. 配对标记计数（排除代码块/行内代码/列表标记/hr 行内的标记）
   const excluded = mergeRanges([
-    ...computeExcludedRanges(text),
+    ...preExcluded,
     ...computeStructuralExcludedRanges(text),
   ]);
   const counts: Record<string, number> = Object.create(null);
@@ -136,8 +154,13 @@ export const sanitizeDanglingMarkdown = (
   // 词内字符判断：CommonMark 规则下 `_` 两侧都是字母数字时不构成强调边界
   const isWordChar = (c: string | undefined): boolean => !!c && /[A-Za-z0-9]/.test(c);
 
+  let rangeIndex = 0;
   for (let i = 0; i < text.length; i++) {
-    if (isIndexExcluded(i, excluded)) continue;
+    while (rangeIndex < excluded.length && excluded[rangeIndex].end <= i) rangeIndex++;
+    if (rangeIndex < excluded.length && excluded[rangeIndex].start <= i) {
+      i = excluded[rangeIndex].end - 1;
+      continue;
+    }
 
     const ch = text[i];
     // 反斜杠转义的标记（\* \_ \` 等）不参与配对计数
@@ -163,6 +186,8 @@ export const sanitizeDanglingMarkdown = (
     if (matched) continue;
 
     if (singleTokens.includes(ch)) {
+      // 空格之间的乘号等不能开始或结束强调。
+      if (ch !== '`' && /\s/.test(text[i - 1] ?? ' ') && /\s/.test(text[i + 1] ?? ' ')) continue;
       if (ch === '`' && text.startsWith('```', i)) {
         i += 2;
         continue;

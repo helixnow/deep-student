@@ -16,6 +16,8 @@ import { resolve } from 'node:path';
 
 import zhCN from '@/locales/zh-CN/chat_host.json';
 import enUS from '@/locales/en-US/chat_host.json';
+import i18next from 'i18next';
+import { toVfsError, VfsErrorCode } from '@/shared/result';
 
 vi.mock('@/i18n', () => ({
   default: { t: (key: string) => key },
@@ -158,6 +160,23 @@ describe('dstu/api.ts 错误文案 i18n（chat_host:vfs_api）', () => {
       vi.clearAllMocks();
     });
 
+    it('returns committed mutations without a reference hash and still reports host errors', async () => {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const { invalidateResourceCache } = await import('@/features/chat/context/vfsRefApiEnhancements');
+      const { copy, rename } = await import('../api');
+      const renamed = { id: 'note_a', name: 'Renamed', type: 'note' };
+      const copied = { ...renamed, id: 'note_b' };
+      vi.mocked(invoke).mockResolvedValueOnce(renamed).mockResolvedValueOnce(copied)
+        .mockRejectedValueOnce(42).mockRejectedValueOnce(42);
+      expect(await rename('/note_a', renamed.name)).toMatchObject({ ok: true, value: renamed });
+      expect(await copy('/note_a', '/')).toMatchObject({ ok: true, value: copied });
+      expect(invalidateResourceCache).toHaveBeenCalledWith('note_a');
+      expect(invalidateResourceCache).toHaveBeenCalledWith('note_b');
+      expect(await rename('/note_a', 'Stale')).toMatchObject({ ok: false, error: { message: 'chat_host:vfs_api.rename_failed' } });
+      expect(await copy('/note_a', '/missing')).toMatchObject({ ok: false, error: { message: 'chat_host:vfs_api.copy_failed' } });
+      expect(invalidateResourceCache).toHaveBeenCalledTimes(2);
+    });
+
     it('list() 失败时 VfsError.message 来自 i18n.t', async () => {
       const { invoke } = await import('@tauri-apps/api/core');
       // 非 Error/string/object 的拒绝值会走 toVfsError 的 defaultMessage 分支
@@ -182,6 +201,23 @@ describe('dstu/api.ts 错误文案 i18n（chat_host:vfs_api）', () => {
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.error.message).toBe('chat_host:vfs_api.resource_not_found');
+      }
+    });
+
+    it.each([
+      ['CONFLICT(notes.conflict): concurrent update', 'versionConflict'],
+      ['CONFLICT(textbooks.annotations_conflict): stale version', 'versionConflict'],
+      ['MINDMAP_UPDATE_CONFLICT: stale version', 'versionConflict'],
+      ['Name conflict', 'nameConflict'],
+    ])('shows the correct conflict reason for %s', (message, translationKey) => {
+      const t = vi.spyOn(i18next, 't');
+      try {
+        const error = toVfsError(message);
+        expect(error.code).toBe(VfsErrorCode.CONFLICT);
+        error.toUserMessage();
+        expect(t.mock.calls.at(-1)?.[0]).toBe(`common:vfsErrors.${translationKey}`);
+      } finally {
+        t.mockRestore();
       }
     });
   });

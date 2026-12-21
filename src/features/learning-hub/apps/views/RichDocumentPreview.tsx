@@ -1,7 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { cn } from '@/utils/cn';
-import { useIsMobile } from '@/hooks/useBreakpoint';
+import { useBreakpoint } from '@/hooks/useBreakpoint';
 
 import { UnifiedPreviewToolbar, type ToolbarPreviewType, type SlideNavInfo } from './UnifiedPreviewToolbar';
 import { ZOOM_MIN, ZOOM_MAX, stepZoom, clampNumber } from './previewUtils';
@@ -82,7 +83,7 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
   isDownloading = false,
 }) => {
   const [slideNav, setSlideNav] = useState<SlideNavState>(null);
-  const isNarrow = useIsMobile();
+  const { isMobile: isNarrow } = useBreakpoint();
   const selectionEnabled = Boolean(resourceId) && (kind === 'docx' || kind === 'pptx');
   const handleSlideInfoChange = useCallback((info: SlideNavState) => {
     setSlideNav(info);
@@ -94,6 +95,13 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const zoomRef = useRef({ zoomScale, onZoomChange, onZoomReset });
   zoomRef.current = { zoomScale, onZoomChange, onZoomReset };
+  const cancelGestureRef = useRef<() => void>();
+  // 快捷键和工具栏选择的档位优先，不能被同帧尚未执行的滚轮缩放覆盖。
+  const selectZoom = useCallback((scale?: number) => {
+    cancelGestureRef.current?.();
+    if (scale === undefined) zoomRef.current.onZoomReset();
+    else zoomRef.current.onZoomChange(scale);
+  }, []);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -167,22 +175,26 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
       }
     };
 
-    root.addEventListener('wheel', handleWheel, { passive: false });
-    root.addEventListener('touchstart', handleTouchStart, { passive: true });
-    root.addEventListener('touchmove', handleTouchMove, { passive: false });
-    root.addEventListener('touchend', handleTouchEnd, { passive: true });
-    root.addEventListener('touchcancel', handleTouchEnd, { passive: true });
-    return () => {
-      root.removeEventListener('wheel', handleWheel);
-      root.removeEventListener('touchstart', handleTouchStart);
-      root.removeEventListener('touchmove', handleTouchMove);
-      root.removeEventListener('touchend', handleTouchEnd);
-      root.removeEventListener('touchcancel', handleTouchEnd);
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-      }
+    cancelGestureRef.current = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = null;
+      pendingDelta = 0;
+      pinchDist = 0;
     };
-  }, []);
+    const unregister = registerEventEntries([
+      { target: root, type: 'wheel', listener: handleWheel as EventListener, options: { passive: false } },
+      { target: root, type: 'touchstart', listener: handleTouchStart as EventListener, options: { passive: true } },
+      { target: root, type: 'touchmove', listener: handleTouchMove as EventListener, options: { passive: false } },
+      { target: root, type: 'touchend', listener: handleTouchEnd as EventListener, options: { passive: true } },
+      { target: root, type: 'touchcancel', listener: handleTouchEnd as EventListener, options: { passive: true } },
+    ]);
+    return () => {
+      unregister();
+      cancelGestureRef.current?.();
+      cancelGestureRef.current = undefined;
+    };
+  // 更换资源或重新读取后，上一份内容的滚轮帧和双指手势均作废。
+  }, [kind, resourceId, base64Content]);
 
   // 键盘快捷键：Ctrl/⌘ + = / − 沿档位缩放，Ctrl/⌘ + 0 重置。
   // 监听 document 而非依赖容器焦点（预览区通常不含可聚焦元素），
@@ -190,13 +202,13 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // 不排除 shift：US 键盘上 Ctrl + "+" 实际是 Ctrl+Shift+=（key 为 "+"）
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey) return;
 
       const root = rootRef.current;
       if (!root) return;
-      const isHovered = root.matches(':hover');
-      const containsFocus = root.contains(document.activeElement);
-      if (!isHovered && !containsFocus) return;
+      // 分屏时指针可能停在另一份文档上，键盘焦点优先。
+      const focusedPreview = document.activeElement?.closest('[data-rich-document-preview]');
+      if (focusedPreview ? focusedPreview !== root : !root.matches(':hover')) return;
 
       // 不劫持输入框中的快捷键
       const target = e.target as HTMLElement | null;
@@ -204,39 +216,39 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
         return;
       }
 
-      const { zoomScale: current, onZoomChange: change, onZoomReset: reset } = zoomRef.current;
+      const { zoomScale: current } = zoomRef.current;
       switch (e.key) {
         case '=':
         case '+':
           e.preventDefault();
-          change(stepZoom(current, 1));
+          selectZoom(stepZoom(current, 1));
           break;
         case '-':
         case '_':
           e.preventDefault();
-          change(stepZoom(current, -1));
+          selectZoom(stepZoom(current, -1));
           break;
         case '0':
           e.preventDefault();
-          reset();
+          selectZoom();
           break;
         default:
           break;
       }
     };
 
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, []);
+    return registerEventEntries([
+      { target: 'document', type: 'keydown', listener: handleKeyDown as EventListener },
+    ]);
+  }, [selectZoom]);
 
   return (
-    <div ref={rootRef} className={cn('relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden', rootClassName)}>
+    <div ref={rootRef} data-rich-document-preview={kind} className={cn('relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden', rootClassName)}>
       <div className={cn('min-h-0 min-w-0 flex-1 overflow-hidden', bodyClassName)}>
         <Suspense fallback={fallback}>
           {kind === 'docx' && (
             <DocxPreview
+              narrowPane={isNarrow}
               base64Content={base64Content}
               fileName={fileName}
               className="h-full"
@@ -271,9 +283,9 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
           previewType={previewType}
           zoomScale={zoomScale}
           fontScale={fontScale}
-          onZoomChange={onZoomChange}
+          onZoomChange={selectZoom}
           onFontChange={onFontChange}
-          onZoomReset={onZoomReset}
+          onZoomReset={() => selectZoom()}
           onFontReset={onFontReset}
           slideNav={slideNav}
           onDownload={onDownload}

@@ -13,12 +13,14 @@ import { preferredScrollBehavior } from '@/styles/motion-springs';
  * - Excel 式单元格点击/拖选高亮 + 行列头联动 + 键盘方向键移动选区
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { useTranslation } from 'react-i18next';
 import ExcelJS from 'exceljs';
 import DOMPurify from 'dompurify';
 import { CaretLeft, CaretRight, DownloadSimple, Warning, Table as TableIcon } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import {
@@ -521,9 +523,7 @@ function worksheetToHtml(worksheet: ExcelJS.Worksheet, sheetName: string): Sheet
   const { masters, covered } = buildMergeMaps(worksheet, renderRows, renderCols);
 
   const rows: string[] = [];
-  // id 仅允许安全字符，避免工作表名中的空格/引号产生非法 HTML id
-  const safeSheetId = sheetName.replace(/[^\w-]/g, '_');
-  rows.push(`<table id="xlsx-sheet-${safeSheetId}" data-xlsx-sheet="${escapeHtml(sheetName)}">`);
+  rows.push(`<table data-xlsx-sheet="${escapeHtml(sheetName)}">`);
 
   // 列宽保真：colgroup（第一列为行号列）
   rows.push('<colgroup><col>');
@@ -637,7 +637,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
   onDownload,
   isDownloading = false,
 }) => {
-  const { t } = useTranslation(['learningHub']);
+  const { t } = useTranslation(['learningHub', 'common']);
   const [localDownloading, setLocalDownloading] = useState(false);
 
   const handleDownloadWorkbook = async () => {
@@ -654,15 +654,20 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
       const blob = new Blob([bytes], {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       });
-      const objectUrl = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = fileName || 'spreadsheet.xlsx';
-      anchor.style.display = 'none';
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        anchor.href = objectUrl;
+        anchor.download = fileName || 'spreadsheet.xlsx';
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+      } finally {
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      }
+    } catch {
+      showGlobalNotification('error', t('common:downloadFailed'));
     } finally {
       setLocalDownloading(false);
     }
@@ -671,10 +676,12 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
   const [cachedEntry, setCachedEntry] = useState<CachedWorkbook | null>(null);
   const [currentSheetIndex, setCurrentSheetIndex] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [errorKey, setErrorKey] = useState<string | null>(null);
+  const error = errorKey ? t(errorKey) : null;
   const [selection, setSelection] = useState<CellSelection | null>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const activeTabRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
   const contentRef = useRef<HTMLDivElement>(null);
   const decoratedRef = useRef<Element[]>([]);
   const draggingRef = useRef(false);
@@ -688,28 +695,29 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
   useEffect(() => {
     let isMounted = true;
 
+    // 换文档时先释放旧表及其操作入口，加载或解析失败期间不能继续操作旧数据。
+    draggingRef.current = false;
+    setSelection(null);
+    setCurrentSheetIndex(0);
+    setErrorKey(null);
     // 模块级缓存命中：同一文件在会话内被重新挂载（切走再切回）时跳过解析
     const cacheKey = workbookCacheKey(base64Content);
     const cacheHit = getCachedWorkbook(cacheKey);
     if (cacheHit) {
       setCachedEntry(cacheHit);
-      setCurrentSheetIndex(0);
-      setError(null);
       setIsLoading(false);
-      return () => {
-        isMounted = false;
-      };
+      return;
     }
 
     const parseXlsx = async () => {
       setIsLoading(true);
-      setError(null);
+      setCachedEntry(null);
 
       try {
         const normalizedBase64 = normalizeBase64(base64Content);
         if (!normalizedBase64) {
           if (isMounted) {
-            setError(t('learningHub:docPreview.emptyContent'));
+            setErrorKey('learningHub:docPreview.emptyContent');
             setIsLoading(false);
           }
           return;
@@ -726,13 +734,13 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
         const { issue: containerIssue, normalizedBuffer } = inspectOfficeZipContainer(arrayBuffer);
         if (containerIssue) {
           if (isMounted) {
-            setError(t(
+            setErrorKey(
               containerIssue === 'encrypted-or-legacy'
                 ? 'learningHub:officePreview.encryptedOrLegacy'
                 : containerIssue === 'truncated'
                   ? 'learningHub:officePreview.corruptedOrTruncated'
                   : 'learningHub:officePreview.invalidFormat'
-            ));
+            );
             setIsLoading(false);
           }
           return;
@@ -742,22 +750,19 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
         const wb = new ExcelJS.Workbook();
         await wb.xlsx.load(normalizedBuffer);
 
+        if (!isMounted) return;
         const entry: CachedWorkbook = { workbook: wb, sheets: new Map() };
         setCachedWorkbook(cacheKey, entry);
-
-        if (isMounted) {
-          setCachedEntry(entry);
-          setCurrentSheetIndex(0);
-          setIsLoading(false);
-        }
+        setCachedEntry(entry);
+        setIsLoading(false);
       } catch (err: unknown) {
         debugLog.warn('[XlsxPreview] Failed to parse XLSX:', err);
         if (isMounted) {
           const rawMessage = err instanceof Error ? err.message : '';
-          setError(
+          setErrorKey(
             CORRUPT_XLSX_ERROR_RE.test(rawMessage)
-              ? t('learningHub:officePreview.corruptedOrTruncated')
-              : t('learningHub:docPreview.parseXlsxFailed'),
+              ? 'learningHub:officePreview.corruptedOrTruncated'
+              : 'learningHub:docPreview.parseXlsxFailed',
           );
           setIsLoading(false);
         }
@@ -769,7 +774,6 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
     return () => {
       isMounted = false;
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- t 不加入依赖：语言切换不应重新解析文件
   }, [base64Content]);
 
   const worksheets = cachedEntry?.workbook.worksheets ?? [];
@@ -818,13 +822,14 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
 
   // 活动 Sheet 标签滚入可见区域（多 Sheet 溢出时）
   useEffect(() => {
-    activeTabRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [currentSheetIndex]);
+    activeTabRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  }, [currentSheetIndex, cachedEntry]);
 
   // 切换 Sheet / 更换文件时：清空选区、滚动回左上角
   useEffect(() => {
+    draggingRef.current = false;
     setSelection(null);
-    viewportRef.current?.scrollTo({ top: 0, left: 0 });
+    viewportRef.current?.scrollTo({ top: 0, left: 0, behavior: 'instant' });
   }, [currentSheetIndex, cachedEntry]);
 
   // ==========================================================================
@@ -835,8 +840,10 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
     const endDrag = () => {
       draggingRef.current = false;
     };
-    window.addEventListener('mouseup', endDrag);
-    return () => window.removeEventListener('mouseup', endDrag);
+    return registerEventEntries([
+      { target: 'window', type: 'mouseup', listener: endDrag },
+      { target: 'window', type: 'blur', listener: endDrag },
+    ]);
   }, []);
 
   const posFromEventTarget = (target: EventTarget | null): CellPos | null => {
@@ -959,28 +966,37 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
     return cleanup;
   }, [selection, selectionInfo, currentSheet]);
 
-  const scrollCellIntoView = (pos: CellPos) => {
-    const td = contentRef.current?.querySelector(
+  const cellElement = (pos: CellPos) =>
+    contentRef.current?.querySelector<HTMLTableCellElement>(
       `td[data-xlsx-cell="${columnLabel(pos.col)}${pos.row}"]`
     );
-    td?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+
+  const scrollCellIntoView = (pos: CellPos) => {
+    cellElement(pos)?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
   };
 
-  // 键盘支持：Ctrl+PageUp/PageDown 切换工作表（Excel 惯例）；
-  // 方向键移动选区（Shift 扩展范围）、Escape 清除选区；
-  // PageUp/PageDown/Home/End 滚动表格（OverlayScrollbars 视口不在焦点链上，需手动路由）
+  // 页签焦点优先于表格选区。Ctrl+PageUp/PageDown 在两处都切换工作表。
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.metaKey || e.altKey) return;
-    if (e.ctrlKey) {
-      if (e.key === 'PageDown') {
-        handleNextSheet();
-        e.preventDefault();
-      } else if (e.key === 'PageUp') {
-        handlePrevSheet();
-        e.preventDefault();
-      }
+    if (e.metaKey || e.altKey || isLoading || error || !sheetCount) return;
+    const target = e.target as HTMLElement;
+    const tablist = target.closest('[role="tablist"]');
+    if (tablist || e.ctrlKey) {
+      let index = currentSheetIndex;
+      if (e.ctrlKey) {
+        if (e.key === 'PageDown') index = Math.min(sheetCount - 1, index + 1);
+        else if (e.key === 'PageUp') index = Math.max(0, index - 1);
+        else return;
+      } else if (e.key === 'ArrowRight') index = (index + 1) % sheetCount;
+      else if (e.key === 'ArrowLeft') index = (index - 1 + sheetCount) % sheetCount;
+      else if (e.key === 'Home') index = 0;
+      else if (e.key === 'End') index = sheetCount - 1;
+      else return;
+      e.preventDefault();
+      setCurrentSheetIndex(index);
+      tablist?.querySelectorAll<HTMLElement>('[role="tab"]')[index]?.focus({ preventScroll: true });
       return;
     }
+    if (target.closest('button')) return;
     if (e.key === 'Escape') {
       if (selection) {
         setSelection(null);
@@ -999,10 +1015,11 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
         return;
       }
       const base = e.shiftKey ? selection.focus : selection.anchor;
-      const next: CellPos = {
-        row: clampNumber(base.row + delta[0], 1, currentSheet.renderedRows),
-        col: clampNumber(base.col + delta[1], 1, currentSheet.renderedCols),
-      };
+      // 合并区域只渲染左上角。向右/下跳过整个跨度，从任一方向进入时定位到实际可见的主单元格。
+      const cell = cellElement(base);
+      const row = clampNumber(base.row + (delta[0] > 0 ? cell?.rowSpan ?? 1 : delta[0]), 1, currentSheet.renderedRows);
+      const col = clampNumber(base.col + (delta[1] > 0 ? cell?.colSpan ?? 1 : delta[1]), 1, currentSheet.renderedCols);
+      const next = parseCellAddress(worksheets[currentSheetIndex].getCell(row, col).master.address) ?? { row, col };
       setSelection(e.shiftKey ? { anchor: selection.anchor, focus: next } : { anchor: next, focus: next });
       scrollCellIntoView(next);
       e.preventDefault();
@@ -1049,13 +1066,15 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
   return (
     <div
       className={`relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden ${className}`}
+      role="region"
+      aria-label={fileName ? t('learningHub:docPreview.xlsxPreviewLabel', { name: fileName }) : t('learningHub:docPreview.xlsxPreviewDefault')}
       tabIndex={0}
       onKeyDown={handleKeyDown}
       aria-busy={isLoading && !error}
     >
       {error && (
         <div
-          className="absolute inset-0 z-20 flex items-center justify-center p-8 text-destructive bg-background"
+          className="absolute inset-0 z-20 flex items-center justify-center overflow-auto p-4 text-destructive bg-background"
           role="alert"
         >
           <p>{t('learningHub:docPreview.cannotPreviewDoc')}: {error}</p>
@@ -1065,10 +1084,11 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
       {isLoading && !error && (
         <div
           className="absolute inset-0 z-10 overflow-hidden bg-background p-4"
+          role="status"
           aria-label={t('learningHub:officePreview.loadingWorkbook')}
         >
           {/* 表格形加载骨架 */}
-          <div className="animate-pulse">
+          <div className="animate-pulse motion-reduce:animate-none">
             <div className="mb-1 flex gap-1">
               <div className="h-7 w-10 flex-shrink-0 rounded-sm bg-muted" />
               {Array.from({ length: 7 }).map((_, i) => (
@@ -1108,7 +1128,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
                 total: currentSheet.totalCols,
               })}
           </span>
-          <span className="min-w-0 flex-1 text-warning/80">
+          <span className="min-w-[10rem] flex-1 text-warning/80">
             {t('learningHub:officePreview.truncatedNotice')}
           </span>
           <DsButton
@@ -1118,7 +1138,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
             data-testid="xlsx-truncated-download-btn"
             disabled={downloadBusy}
             onClick={() => { void handleDownloadWorkbook(); }}
-            className="ml-auto !h-6 !min-h-0 shrink-0 gap-1 rounded border border-warning/35 bg-background/80 !px-2 text-xs font-medium text-foreground hover:bg-background"
+            className="ml-auto shrink-0 gap-1 rounded border border-warning/35 bg-background/80 !px-2 text-xs font-medium text-foreground hover:bg-background"
           >
             <DownloadSimple size={13} aria-hidden="true" />
             <span>{t('learningHub:file.saveToDevice')}</span>
@@ -1127,7 +1147,14 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
       )}
 
       {/* 表格内容 */}
-      <CustomScrollArea className="xlsx-scroll-area min-h-0 min-w-0 w-full flex-1" orientation="both" viewportRef={viewportRef}>
+      <CustomScrollArea
+        className="xlsx-scroll-area min-h-0 min-w-0 w-full flex-1"
+        orientation="both"
+        viewportRef={viewportRef}
+        id={panelId}
+        role={sheetCount > 1 ? 'tabpanel' : undefined}
+        aria-labelledby={sheetCount > 1 ? `${panelId}-tab-${currentSheetIndex}` : undefined}
+      >
         {!isLoading && !error && sheetCount === 0 && (
           <div className="flex flex-col items-center justify-center gap-2 p-12 text-muted-foreground">
             <TableIcon size={24} aria-hidden="true" />
@@ -1146,7 +1173,6 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
             ref={contentRef}
             className="xlsx-container xlsx-fade-in p-4"
             style={scaledContainerStyle}
-            aria-label={fileName ? t('learningHub:docPreview.xlsxPreviewLabel', { name: fileName }) : t('learningHub:docPreview.xlsxPreviewDefault')}
             onMouseDown={handleCellMouseDown}
             onMouseOver={handleCellMouseOver}
             onPointerDown={handleCellPointerDown}
@@ -1163,7 +1189,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
               <DsButton
                 variant="ghost"
                 size="sm"
-                className="h-6 w-6 flex-shrink-0 p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+                iconOnly
                 onClick={handlePrevSheet}
                 disabled={currentSheetIndex === 0}
                 title={t('learningHub:officePreview.prevSheet')}
@@ -1184,7 +1210,10 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
                       ref={isActive ? activeTabRef : undefined}
                       variant="ghost"
                       size="sm"
+                      id={`${panelId}-tab-${index}`}
                       role="tab"
+                      tabIndex={isActive ? 0 : -1}
+                      aria-controls={panelId}
                       aria-selected={isActive}
                       title={
                         tab.isBig
@@ -1192,7 +1221,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
                           : tab.name
                       }
                       onClick={() => setCurrentSheetIndex(index)}
-                      className={`h-6 [@media(pointer:coarse)]:!h-11 flex-shrink-0 rounded-sm border py-0 text-xs transition-colors duration-150 ${
+                      className={`flex-shrink-0 rounded-sm border py-0 text-xs transition-colors duration-150 ${
                         compactTabs ? 'max-w-[6rem] px-1.5' : 'max-w-[10rem] px-2'
                       } ${
                         isActive
@@ -1214,7 +1243,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
               <DsButton
                 variant="ghost"
                 size="sm"
-                className="h-6 w-6 flex-shrink-0 p-0 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!w-11"
+                iconOnly
                 onClick={handleNextSheet}
                 disabled={currentSheetIndex === sheetCount - 1}
                 title={t('learningHub:officePreview.nextSheet')}
@@ -1230,27 +1259,20 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
               </span>
             </>
           ) : (
-            <div
-              role="tablist"
-              aria-label={t('learningHub:officePreview.sheetTabs')}
-              className="flex min-w-0 flex-1 items-center gap-1 px-1"
-            >
-              {sheetTabs[0]?.name ? (
-                <span
-                  role="tab"
-                  aria-selected={true}
-                  className="inline-flex h-6 items-center rounded-sm border border-border/60 bg-background px-2 text-xs font-medium text-foreground"
-                  title={sheetTabs[0].name}
-                >
-                  <span className="truncate">{sheetTabs[0].name}</span>
-                </span>
-              ) : null}
+            <div className="min-w-0 flex-1 px-1">
+              <span
+                className="inline-block max-w-full truncate rounded-sm border border-border/60 bg-background px-2 py-1 align-middle text-xs font-medium text-foreground"
+                title={sheetTabs[0]?.name}
+              >
+                {sheetTabs[0]?.name}
+              </span>
             </div>
           )}
           <div className="flex flex-shrink-0 items-center gap-3 pl-2 text-xs text-muted-foreground">
             {selectionInfo && (
               <span
                 className="font-medium tabular-nums text-primary"
+                role="status"
                 title={selectionTitle}
                 aria-label={selectionTitle}
               >
@@ -1282,8 +1304,10 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
           from { opacity: 0; }
           to { opacity: 1; }
         }
-        .xlsx-fade-in {
-          animation: xlsx-fade-in 150ms ease-out;
+        @media (prefers-reduced-motion: no-preference) {
+          .xlsx-fade-in {
+            animation: xlsx-fade-in 150ms ease-out;
+          }
         }
         .xlsx-container table {
           border-collapse: collapse;

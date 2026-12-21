@@ -56,7 +56,7 @@ function buildCurrentUserMessage(ctx: PipelineContext, log: Log): LegacyChatMess
 
 async function compileTextImages(ctx: PipelineContext, messages: LegacyChatMessage[], currentIndex: number, images: RuntimeImage[],
   selected: ReadonlySet<string>, reused: ReusedArtifactCoverage, ports: ContextCompilationPorts,
-  log: Log): Promise<GenerationRoute> {
+  log: Log, checkTarget?: () => void): Promise<GenerationRoute> {
   const snapshot = structuredClone(ctx.executionSnapshot!);
   const auxiliaryId = snapshot.generationPlan.auxiliaryMultimodalConfigId;
   const ocrAvailable = runtimeAvailable(snapshot.capabilitySnapshot.ocr);
@@ -72,9 +72,16 @@ async function compileTextImages(ctx: PipelineContext, messages: LegacyChatMessa
   }
   for (const index of [...byMessage.keys()].sort((a, b) => b - a)) {
     const selectedImages = byMessage.get(index)!;
+    // An edit's inline uploads come from history. Visual preprocessing
+    // sends them before the main stream checks the conversation and reply.
+    const checkInput = () => {
+      if (index !== currentIndex) ctx.checkHistory?.();
+      checkTarget?.();
+    };
     let observation: string | null = null, producerId: string | null = null;
     let artifactType = 'visual_observation';
     if (auxiliaryId != null) {
+      checkInput();
       const result = await runPreprocessStage(signal, turnDeadline, AUXILIARY_MM_STAGE_TIMEOUT_MS,
         stage => ports.observeImages(auxiliaryId,
           '请直接观察图片并给出忠实、紧凑的视觉描述，包含与对话相关的文字、结构、对象和关系。不要臆测。',
@@ -90,6 +97,7 @@ async function compileTextImages(ctx: PipelineContext, messages: LegacyChatMessa
     if (observation === null && ocrAvailable) {
       const texts: string[] = [];
       for (const image of selectedImages) {
+        checkInput();
         let pending: Promise<string> | undefined;
         const result = await runPreprocessStage(signal, turnDeadline, OCR_STAGE_TIMEOUT_MS,
           stage => (pending = ports.ocrImage(image, stage)));
@@ -120,7 +128,8 @@ async function compileTextImages(ctx: PipelineContext, messages: LegacyChatMessa
     : usedAuxiliary ? 'multimodal_observation_then_text_model' : 'text_model_direct';
 }
 
-export async function compileFrozenContext(ctx: PipelineContext, ports: ContextCompilationPorts, log: Log): Promise<void> {
+export async function compileFrozenContext(ctx: PipelineContext, ports: ContextCompilationPorts, log: Log,
+  checkTarget?: () => void): Promise<void> {
   const snapshot = structuredClone(ctx.executionSnapshot);
   if (snapshot === null) throw new ChatV2Error('Other', 'model execution snapshot was not frozen');
   await ports.prepareDeepseekDocuments?.(ctx);
@@ -173,7 +182,7 @@ export async function compileFrozenContext(ctx: PipelineContext, ports: ContextC
     case 'multimodalDirect':
       retainSelectedImagesForMultimodal(messages, selected); route = 'multimodal_model_direct'; break;
     case 'textModelPreprocess':
-      route = await compileTextImages(ctx, messages, currentIndex, images, selected, reused, ports, log); break;
+      route = await compileTextImages(ctx, messages, currentIndex, images, selected, reused, ports, log, checkTarget); break;
   }
   ctx.compiledCurrentUserMessage = continuing ? null : messages.pop()!;
   ctx.chatHistory = messages;

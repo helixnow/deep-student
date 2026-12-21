@@ -63,6 +63,7 @@ import {
   createChatProvider,
   createCommandsProvider,
   createDstuProviderWithNodeCapture,
+  isChatSearchResultAvailable,
   openChatInWorkbenchForAgent,
   openDstuInWorkbench,
   type GlobalSearchItem,
@@ -837,7 +838,7 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 
 interface AgentSearchKindOutcome {
   kind: GlobalSearchKind;
-  status: 'ok' | 'skipped' | 'timeout' | 'error';
+  status: 'ok' | 'partial' | 'skipped' | 'timeout' | 'error';
   items: GlobalSearchItem[];
   hint?: string;
 }
@@ -857,7 +858,16 @@ async function runAgentSearchProvider(
     };
   }
   try {
-    const items = await raceAbort(provider.search(query, signal), signal);
+    const failures = new Set<string>();
+    const items = await raceAbort(provider.search(query, signal, source => failures.add(source)), signal);
+    if (failures.size) {
+      return {
+        kind: provider.kind,
+        status: items.length ? 'partial' : 'error',
+        items: items.slice(0, limit),
+        hint: `未能检索：${[...failures].join('、')}`,
+      };
+    }
     return { kind: provider.kind, status: 'ok', items: items.slice(0, limit) };
   } catch (error) {
     if (signal.aborted) {
@@ -915,6 +925,8 @@ async function executeGlobalSearch(
     };
   }
 
+  const cancelled = { handled: false, changed: false, code: 'ABORTED', hint: '已取消检索' };
+  if (outerSignal?.aborted) return cancelled;
   const host = buildAgentSearchHost();
   const providers = buildAgentSearchProviders(host)
     .filter((provider) => kinds.includes(provider.kind));
@@ -933,10 +945,11 @@ async function executeGlobalSearch(
     outerSignal?.removeEventListener('abort', onOuterAbort);
   }
 
+  if (outerSignal?.aborted) return cancelled;
   const failed = outcomes.filter(
     (outcome) => outcome.status === 'timeout' || outcome.status === 'error',
   );
-  const usable = outcomes.filter((outcome) => outcome.status === 'ok');
+  const usable = outcomes.filter((outcome) => outcome.status === 'ok' || outcome.status === 'partial');
   if (usable.length === 0 && failed.length > 0) {
     return {
       handled: false,
@@ -987,7 +1000,7 @@ async function executeGlobalSearch(
     },
     ...(degraded.length
       ? {
-          message: `部分 provider 未返回结果：${degraded
+          message: `部分检索未完成：${degraded
             .map((entry) => `${entry.kind}(${entry.status})`)
             .join('、')}；其余结果可用`,
         }
@@ -998,6 +1011,7 @@ async function executeGlobalSearch(
 async function executeOpenSearchResult(
   kind: GlobalSearchKind,
   id: string,
+  signal?: AbortSignal,
 ): Promise<AgentActionResult> {
   switch (kind) {
     // app：走 launchApp 同一条诚实路径（资源型应用缺 resourceId 会结构化失败）
@@ -1037,6 +1051,31 @@ async function executeOpenSearchResult(
       };
     }
     case 'chat': {
+      // Search is read-only and may have run in a previous turn. Verify the
+      // persisted session before dispatching navigation, including on retries.
+      const cancelled = { handled: false, changed: false, code: 'ABORTED', hint: '已取消打开会话' };
+      if (signal?.aborted) return cancelled;
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      const timer = setTimeout(abort, GLOBAL_SEARCH_TIMEOUT_MS);
+      try {
+        const visible = await raceAbort(isChatSearchResultAvailable(id), controller.signal);
+        if (signal?.aborted) return cancelled;
+        if (!visible) return {
+          handled: false, changed: false, code: 'RESULT_EXPIRED',
+          hint: '该会话已不在搜索范围内，请重新搜索',
+        };
+      } catch {
+        if (signal?.aborted) return cancelled;
+        return {
+          handled: false, changed: false, code: controller.signal.aborted ? 'SEARCH_TIMEOUT' : 'SEARCH_FAILED',
+          hint: '暂时无法确认会话状态，请重试',
+        };
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      }
       const windowId = openChatInWorkbenchForAgent(id);
       if (!windowId) {
         return {
@@ -1693,7 +1732,7 @@ export const desktopAgentManifest: AppAgentManifest = {
           desktopSearchResultRef(args.kind, id),
         );
         if (mismatch) return mismatch;
-        return executeOpenSearchResult(args.kind, id);
+        return executeOpenSearchResult(args.kind, id, ctx.signal);
       }
       // ── A45-4：Dock 固定区编排能力段 ──
       case 'pinApp':

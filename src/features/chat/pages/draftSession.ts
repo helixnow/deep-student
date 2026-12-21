@@ -84,9 +84,14 @@ export function untrackHiddenDraftSessionId(sessionId: string | null | undefined
   }
 }
 
+/** A local placeholder has no corresponding host row or adapter. */
+export function isLocalDraftPlaceholder(sessionId: string | null | undefined): boolean {
+  return sessionId?.startsWith('draft_local_') === true;
+}
+
 export function isHiddenDraftSessionId(sessionId: string | null | undefined): boolean {
   if (!sessionId) return false;
-  if (knownHiddenDraftIds.has(sessionId)) return true;
+  if (isLocalDraftPlaceholder(sessionId) || knownHiddenDraftIds.has(sessionId)) return true;
 
   const storage = getStorage();
   if (!storage) return false;
@@ -118,12 +123,9 @@ export function clearHiddenDraftSessionId(scope: string, sessionId?: string | nu
   const storage = getStorage();
   const storageKey = getDraftSessionStorageKey(scope);
   const storedId = storage?.getItem(storageKey) ?? null;
-  if (storedId) {
-    knownHiddenDraftIds.delete(storedId);
-  }
-  if (sessionId) {
-    knownHiddenDraftIds.delete(sessionId);
-  }
+  if (sessionId) knownHiddenDraftIds.delete(sessionId);
+  if (sessionId && storedId !== sessionId) return;
+  if (storedId) knownHiddenDraftIds.delete(storedId);
   storage?.removeItem(storageKey);
 }
 

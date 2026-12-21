@@ -10,7 +10,7 @@
  * - CHAT_V2_SET_INPUT        → activate 最近聚焦 chat 窗 setInput（无窗则先建会话）
  * - CHAT_NEW_SESSION         → launchNewChatSession（标题栏新建按钮 / 命令面板）
  * - CHAT_OPEN_ATTACHMENT_PREVIEW → launch 对应资源窗
- * - context-ref:preview      → vfs 解析 sourceId 后走 CHAT_OPEN_ATTACHMENT_PREVIEW
+ * - context-ref:preview      → 解析引用，在来源会话定位消息或打开对应应用
  * - pdf-ref:open             → launch textbook/file 窗 + 延迟派发 pdf-ref:focus
  * - media-ref:open           → launch file 窗 + media-ref:focus 带回执重发（seek + 播放）
  * - navigateToNote / navigateToTranslation / navigateToEssay → launch 内容窗
@@ -24,14 +24,19 @@
  * 注：旧版 Anki 面板事件桥接已拆除。
  */
 import React, { Suspense, useEffect, useRef, useState } from 'react';
-import type { SelectionRefData } from '@/features/chat/context/selectionRef';
-import { invoke } from '@tauri-apps/api/core';
+import { getChatMessageListScrollHandle } from '@/features/chat/components/messageListScrollRegistry';
+import { resolveContextRefPreview, type ContextRefPreviewDetail } from '@/dstu/contextRefPreview';
+import { checkPreviewSource } from '@/dstu/previewFile';
+import { requestPdfFocusUntilHandled, type PdfRefOpenEvent } from '@/events/pdfFocus';
+import { createPreviewController, watchPreviewFinderNavigation } from '@/events/previewLifetime';
 import i18n from 'i18next';
-import { APP_EVENTS, addAppEventListener, type SettingsNavigateTabDetail } from '@/events/app';
+import { addTypedEventListener } from '@/events';
+import { APP_EVENTS, addAppEventListener, type ChatV2SetInputDetail, type SettingsNavigateTabDetail } from '@/events/app';
 import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
 import { subscribeWorkbenchHost } from '@/shared/workbenchHost';
 import { appRegistry } from '../core/appRegistry';
+import { hubListen } from '../core/eventHub';
 import { workbenchBus } from '../core/workbenchBus';
 import type { LaunchPlacement } from '../core/types';
 import { useWindowStore } from '../core/windowStore';
@@ -39,22 +44,31 @@ import {
   isNotesWorkspaceResourceType,
   resourceTypeToAppTypeId,
 } from '../apps/content/typeMap';
-import { requestWorkspaceResource } from '../apps/notes/workspaceRegistry';
+import {
+  getNotesWorkspaceState,
+  requestWorkspaceResource,
+  subscribeWorkspaceState,
+  type NotesWorkspaceState,
+} from '../apps/notes/workspaceRegistry';
 import { launchNewChatSession, openChatSession } from '../apps/chat/newSession';
-import { CHAT_APP_TYPE_ID } from '../apps/chat/register';
+import { CHAT_APP_TYPE_ID, CHAT_SESSION_APP_TYPE_ID } from '../apps/chat/register';
 import { resolvePluginViewAppTypeId } from '../apps/plugin-views/register';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { KB_SCOPE_PICKER_EVENT } from '@/components/study-space/kbScope';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import { announceWorkbench } from '../hooks/useWorkbenchA11y';
 import { RESOURCE_ID_PREFIX_MAP } from '@/dstu/types/path';
+import { normalizeResourceInstanceKey } from '@/shared/content/resourceIdentity';
 import { publishNotesHeadingTarget } from '@/features/notes/headingTargetBridge';
 import {
   shouldWorkbenchHandleOpenNote,
   type DstuOpenNoteDetail,
 } from '@/features/notes/openNoteEvent';
 import {
+  clearPendingMediaFocus,
   MEDIA_REF_OPEN_EVENT,
+  PENDING_MEDIA_FOCUS_TTL_MS,
+  rememberPendingMediaFocus,
   requestMediaFocusUntilHandled,
   type MediaRefOpenDetail,
 } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
@@ -125,42 +139,6 @@ function isKnownResourceId(id: string): boolean {
   return Object.keys(RESOURCE_ID_PREFIX_MAP).some((prefix) => id.startsWith(prefix));
 }
 
-function isVfsFileBackedId(id: string): boolean {
-  return id.startsWith('file_') || id.startsWith('tb_');
-}
-
-type VfsFileStatusSnapshot = {
-  status?: string | null;
-  deleted_at?: string | null;
-  deletedAt?: string | null;
-} | null | undefined;
-
-function isFileSnapshotDeleted(file: VfsFileStatusSnapshot): boolean {
-  if (file === undefined) return false;
-  if (file === null) return true;
-  return file.status === 'deleted' || Boolean(file.deleted_at || file.deletedAt);
-}
-
-/** 检查 VFS 文件/教材是否已被删除或不存在；同步无返回值的测试桩同步放行，异步 IPC 等待校验。 */
-function checkVfsFileDeletedOrMissing(id: string): boolean | Promise<boolean> {
-  if (!isVfsFileBackedId(id)) return false;
-  try {
-    const res = invoke<VfsFileStatusSnapshot>('vfs_get_file', { fileId: id }) as
-      | VfsFileStatusSnapshot
-      | Promise<VfsFileStatusSnapshot>;
-    if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
-      return (res as Promise<VfsFileStatusSnapshot>).then(isFileSnapshotDeleted, (err) => {
-        console.warn('[workbench] vfs_get_file check skipped:', err);
-        return false;
-      });
-    }
-    return isFileSnapshotDeleted(res as VfsFileStatusSnapshot);
-  } catch (err) {
-    console.warn('[workbench] vfs_get_file check skipped:', err);
-    return false;
-  }
-}
-
 function warnDeletedFileInWorkbench(): void {
   announceBridgeFailure(
     i18n.t('workbench:bridge.fileDeletedOrMissing', {
@@ -174,7 +152,7 @@ function launchResourceWindow(
   preferredType?: string,
   title?: string,
   placement?: LaunchPlacement,
-): void {
+): string | null {
   const rawResourceType = preferredType || resourceIdToResourceType(resourceId);
   const resourceType = rawResourceType === 'attachment' ? 'file' : rawResourceType;
   const typeId = resourceTypeToAppTypeId(resourceType) ?? FILE_PREVIEW_APP_TYPE_ID;
@@ -182,7 +160,7 @@ function launchResourceWindow(
   if (opensInWorkspace) {
     void requestWorkspaceResource({ type: resourceType, id: resourceId });
   }
-  workbenchBus.launch({
+  return workbenchBus.launch({
     typeId,
     instanceKey: opensInWorkspace ? undefined : resourceId,
     payload: opensInWorkspace
@@ -203,34 +181,24 @@ function besidePlacement(sourceWindowId: unknown): LaunchPlacement {
   };
 }
 
-/** 与对话页右侧面板同一套重发节奏（features/chat/pages/chatPdfFocus.ts） */
-const PDF_FOCUS_RETRY_DELAYS_MS = [0, 250, 800, 1600, 3000, 5000];
-
-/**
- * 带回执重发 pdf-ref:focus，直到有阅读器确认已跳页。
- * 资源窗冷开时监听还没挂上，固定三连发（dispatchPdfFocus）会全部落空、停在第 1 页。
- */
-function dispatchPdfFocusUntilHandled(sourceId: string, pageNumber: number, quote?: string): void {
-  const path = sourceId.startsWith('/') ? sourceId : `/${sourceId}`;
-  let handled = false;
-  for (const delay of PDF_FOCUS_RETRY_DELAYS_MS) {
-    window.setTimeout(() => {
-      if (handled) return;
-      document.dispatchEvent(
-        new CustomEvent('pdf-ref:focus', {
-          detail: {
-            sourceId,
-            pageNumber,
-            quote,
-            path,
-            acknowledge: (ok: boolean) => {
-              if (ok) handled = true;
-            },
-          },
-        }),
-      );
-    }, delay);
-  }
+/** 等待文件检查时跟随来源，开窗后改为跟随阅读器。切走再切回也不能续用旧跳转。 */
+function previewOwnerChanged(windowId?: string | null): () => boolean {
+  const initial = useWindowStore.getState();
+  const focusedId = initial.focusStack.at(-1);
+  const ownerId = windowId || focusedId;
+  const owner = ownerId ? initial.windows[ownerId] : undefined;
+  const isChat = owner?.typeId === CHAT_APP_TYPE_ID;
+  const sessionId = isChat ? sessionManager.getCurrentSessionId() : null;
+  return () => {
+    const state = useWindowStore.getState();
+    if (state.focusStack.at(-1) !== focusedId) return true;
+    if (!ownerId) return false;
+    const current = state.windows[ownerId];
+    const phase = state.transientPhases?.[ownerId];
+    return !current || current.minimized || phase === 'closing' || phase === 'minimizing'
+      || current.zIndex !== owner?.zIndex || current.instanceKey !== owner?.instanceKey
+      || (isChat && sessionManager.getCurrentSessionId() !== sessionId);
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -263,8 +231,10 @@ export const WorkbenchEventBridge: React.FC = () => {
     };
 
     const onSetInput = (e: Event) => {
-      const { content, handoff } = (e as CustomEvent<{ content?: string; handoff?: unknown }>).detail ?? {};
-      if (!content || handoff) return;
+      const { content, handoff, appendToDraft } = (e as CustomEvent<ChatV2SetInputDetail>).detail ?? {};
+      // The cross-feature launcher has already opened Chat. Its ChatV2Page
+      // restores the draft and appends once. A second setInput would replace it.
+      if (!content || handoff || appendToDraft) return;
       const sessionId = findRecentChatSessionId();
       if (sessionId) {
         const hasChatWindow = Object.values(useWindowStore.getState().windows)
@@ -304,143 +274,222 @@ export const WorkbenchEventBridge: React.FC = () => {
       void launchNewChatSession({ reason: 'command' });
     };
 
-    let previewGuardSeq = 0;
-    const launchCheckedResource = (
-      id: string,
-      preferredType?: string,
-      title?: string,
-      placement?: LaunchPlacement,
-      afterLaunch?: () => void,
-    ) => {
-      const check = checkVfsFileDeletedOrMissing(id);
-      if (typeof check === 'boolean') {
-        if (check) {
-          warnDeletedFileInWorkbench();
+    // 直开、时间戳和历史选区共用同一次预览。离开再返回也不能恢复旧请求。
+    let currentPreview: AbortController | undefined;
+    const beginPreview = (sourceWindowId?: string | null) => {
+      currentPreview?.abort();
+      const state = useWindowStore.getState();
+      const source = sourceWindowId || state.focusStack.at(-1);
+      const mainChat = source && state.windows[source]?.typeId === CHAT_APP_TYPE_ID;
+      const { controller, watchSource } = createPreviewController(
+        workbenchBus, mainChat ? sessionManager : undefined, hubListen,
+      );
+      currentPreview = controller;
+      controller.signal.addEventListener('abort', () => {
+        if (currentPreview === controller) currentPreview = undefined;
+      }, { once: true });
+      const startedAt = Date.now();
+      let ownerChanged = previewOwnerChanged(source);
+      return {
+        controller,
+        watchSource,
+        isStale: () => controller.signal.aborted || !workbenchBus.isEnabled() || ownerChanged()
+          || Date.now() - startedAt > PENDING_MEDIA_FOCUS_TTL_MS,
+        bindReader: (windowId: string) => { ownerChanged = previewOwnerChanged(windowId); },
+      };
+    };
+
+    const launchCheckedResource = async (rawId: string, {
+      type, title, placement, pageNumber, quote, seconds,
+    }: {
+      type?: string;
+      title?: string;
+      placement?: LaunchPlacement;
+      pageNumber?: number;
+      quote?: string;
+      seconds?: number;
+    } = {}) => {
+      const id = normalizeResourceInstanceKey(rawId);
+      if (!id) return;
+      const preview = beginPreview(placement?.anchorWindowId);
+      const { controller, isStale, watchSource } = preview;
+      if (isStale()) return controller.abort();
+      // 附件首次打开由阅读器读取。已缓存的窗口不会重读元数据，复用前需核对回收站状态。
+      const cachedAttachment = id.startsWith('att_') && Object.values(useWindowStore.getState().windows)
+        .some(win => win.typeId === FILE_PREVIEW_APP_TYPE_ID && win.instanceKey === id);
+      watchSource(id);
+      const check = checkPreviewSource(id, { includeAttachments: cachedAttachment });
+      if (check) {
+        const status = await check;
+        if (isStale()) return controller.abort();
+        if (status !== 'available') {
+          controller.abort();
+          if (status === 'missing') warnDeletedFileInWorkbench();
+          else announceBridgeFailure(i18n.t('workbench:a11y.previewFailed'));
           return;
         }
-        launchResourceWindow(id, preferredType, title, placement);
-        afterLaunch?.();
-        return;
       }
-      const seq = ++previewGuardSeq;
-      void check.then((missing) => {
-        if (seq !== previewGuardSeq) return;
-        if (missing) {
-          warnDeletedFileInWorkbench();
+
+      const launch = () => {
+        if (isStale()) return controller.abort();
+        const targetScopeId = launchResourceWindow(id, type, title, placement);
+        if (!targetScopeId) {
+          controller.abort();
+          announceBridgeFailure(i18n.t('workbench:a11y.previewFailed'));
           return;
         }
-        launchResourceWindow(id, preferredType, title, placement);
-        afterLaunch?.();
-      });
+        if (seconds === undefined && !pageNumber) return controller.abort();
+        preview.bindReader(targetScopeId);
+        const focus = { targetScopeId, isStale };
+        if (seconds !== undefined) {
+          rememberPendingMediaFocus(id, seconds, focus);
+          requestMediaFocusUntilHandled({ resourceId: id, seconds, ...focus });
+        } else if (pageNumber) {
+          requestPdfFocusUntilHandled({ sourceId: id, pageNumber, quote, ...focus });
+        }
+      };
+      // 页码点击沿用推迟一轮开窗的策略，执行时需再次验证来源。
+      if (pageNumber && placement) window.setTimeout(launch, 0);
+      else launch();
     };
 
     const onAttachmentPreview = (e: Event) => {
       const { id, type, title } = (e as CustomEvent<{ id?: string; type?: string; title?: string }>)
         .detail ?? {};
       if (!id) return;
-      launchCheckedResource(id, type, title);
+      void launchCheckedResource(id, { type, title });
     };
 
-    const onContextRefPreview = (e: Event) => {
-      const { resourceId, typeId } = (e as CustomEvent<{ resourceId?: string; typeId?: string }>)
-        .detail ?? {};
-      if (!resourceId) return;
-      void (async () => {
-        try {
-          const resource = await invoke<{
-            sourceId?: string;
-            metadata?: { title?: string; name?: string };
-            data?: unknown;
-          } | null>('vfs_get_resource', { resourceId });
-
-          if (typeId === 'selection') {
-            let parsed: SelectionRefData | null = null;
-            try {
-              const raw = resource?.data;
-              parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as SelectionRefData | null;
-            } catch {
-              parsed = null;
-            }
-            const source = parsed?.source;
-            if (!source?.kind || source.kind === 'message') return;
-            if (!source.sourceId) return;
-            if (source.kind === 'pdf') {
-              const targetId = source.sourceId;
-              const pageMatch = /^page:(\d+)$/.exec(source.locator ?? '');
-              const quote = typeof parsed?.text === 'string' && parsed.text.trim() ? parsed.text : undefined;
-              launchCheckedResource(targetId, undefined, source.title, undefined, () => {
-                if (pageMatch) dispatchPdfFocusUntilHandled(targetId, Number(pageMatch[1]), quote);
-              });
-              return;
-            }
-            if (source.kind === 'mindmap' || source.kind === 'note') {
-              launchResourceWindow(source.sourceId, undefined, source.title);
-            }
-            return;
-          }
-
-          const sourceId = resource?.sourceId;
-          if (!sourceId) {
-            console.warn('[workbench] context-ref:preview resource has no sourceId:', resourceId);
-            announceBridgeFailure(
-              i18n.t('workbench:a11y.previewFailed'),
-            );
-            return;
-          }
-          const title = resource?.metadata?.title || resource?.metadata?.name || sourceId;
-          launchCheckedResource(sourceId, typeId, title);
-        } catch (error) {
-          console.warn('[workbench] context-ref:preview failed:', error);
-          announceBridgeFailure(
-            i18n.t('workbench:a11y.previewFailed'),
-          );
+    const onContextRefPreview = async (detail: ContextRefPreviewDetail, event: CustomEvent<ContextRefPreviewDetail>) => {
+      if (!detail?.resourceId || !workbenchBus.isEnabled()) return;
+      // 在 document 的捕获阶段接管，避免主聊天页也查询同一引用、打开第二份预览。
+      event.stopPropagation();
+      const state = useWindowStore.getState();
+      const windowId = state.focusStack.at(-1);
+      const owner = windowId ? state.windows[windowId] : undefined;
+      const mainChat = owner?.typeId === CHAT_APP_TYPE_ID;
+      const sessionId = mainChat ? sessionManager.getCurrentSessionId() : owner?.instanceKey;
+      const preview = beginPreview(windowId);
+      const { controller, isStale } = preview;
+      const failed = () => announceBridgeFailure(i18n.t('workbench:a11y.previewFailed'));
+      // 消息补页和导图定位会在各自的异步回调内提交，需要在失焦时主动中止。
+      const cancelOnWindowChange = () => {
+        const off = useWindowStore.subscribe(() => {
+          if (isStale()) controller.abort();
+        });
+        controller.signal.addEventListener('abort', off, { once: true });
+      };
+      let pendingFocus = false;
+      try {
+        const target = await resolveContextRefPreview(detail, isStale, preview.watchSource);
+        if (!target || isStale()) return;
+        if (target.kind === 'error') {
+          if (target.reason === 'missing') warnDeletedFileInWorkbench();
+          else failed();
+          return;
         }
-      })();
+
+        if (target.kind === 'folder') {
+          const { getFinderStore, FINDER_HOST_IDS } = await import('@/features/learning-hub/stores/finderStore');
+          if (isStale()) return;
+          // activate 先聚焦，Files 挂载后才从同一个 payload 读取目录。用户在等待期间
+          // 导航时撤回目标，让 openFolder 的空目标保护生效，避免覆盖新目录。
+          const payload: { folderId?: string } = { folderId: target.id };
+          const withdraw = () => { payload.folderId = undefined; };
+          controller.signal.addEventListener('abort', withdraw, { once: true });
+          const offFinder = watchPreviewFinderNavigation(
+            getFinderStore(FINDER_HOST_IDS.files), () => controller.abort(), target.id,
+          );
+          controller.signal.addEventListener('abort', offFinder, { once: true });
+          const opening = workbenchBus.activate({
+            typeId: 'files', instanceKey: '', action: 'openFolder', payload,
+            fallbackLaunch: { typeId: 'files', reason: 'api' },
+          });
+          const focused = useWindowStore.getState();
+          const filesId = focused.focusStack.at(-1);
+          if (filesId && focused.windows[filesId]?.typeId === 'files') preview.bindReader(filesId);
+          cancelOnWindowChange();
+          const opened = await opening;
+          controller.signal.removeEventListener('abort', withdraw);
+          if (!opened && !isStale()) failed();
+          return;
+        }
+
+        if (target.kind === 'message') {
+          // 同一会话可以同时出现在主窗和独立窗，不能回退到另一个列表。
+          if (!windowId || !sessionId || (!mainChat && owner?.typeId !== CHAT_SESSION_APP_TYPE_ID)) return failed();
+          const handle = getChatMessageListScrollHandle(sessionId, windowId);
+          if (!handle) return failed();
+          cancelOnWindowChange();
+          const result = await handle.scrollToMessage(target.messageId, controller.signal);
+          if (!isStale() && result.status !== 'scrolled') {
+            announceBridgeFailure(i18n.t(result.status === 'message_not_found'
+              ? 'chatV2:store.messageNotFound' : 'workbench:a11y.previewFailed'));
+          }
+          return;
+        }
+
+        const { id, type, title, pageNumber, quote, heading, nodeId } = target;
+        const targetScopeId = launchResourceWindow(id, type, title);
+        if (!targetScopeId) return failed();
+        preview.bindReader(targetScopeId);
+        if (pageNumber) {
+          requestPdfFocusUntilHandled({ sourceId: id, pageNumber, quote, targetScopeId, isStale });
+          pendingFocus = true;
+        } else if (heading) {
+          publishNotesHeadingTarget({ noteId: id, heading });
+        } else if (type === 'mindmap' && (nodeId || quote)) {
+          // Notes 切换内部标签不会改变窗口焦点。先等本次目标激活，再监听用户离开。
+          let selected = false;
+          const followTab = ({ activeByWindow }: NotesWorkspaceState) => {
+            const tab = activeByWindow.get(targetScopeId);
+            if (tab?.type === 'mindmap' && tab.id === id) selected = true;
+            else if (selected) controller.abort();
+          };
+          followTab(getNotesWorkspaceState());
+          controller.signal.addEventListener('abort', subscribeWorkspaceState(followTab), { once: true });
+          const { publishMindmapNodeTarget } = await import('@/features/mindmap');
+          if (isStale()) return;
+          cancelOnWindowChange();
+          const cancel = publishMindmapNodeTarget({
+            mindmapId: id, nodeId, text: quote, storeInstanceId: `${targetScopeId}:mindmap:${id}`,
+          });
+          controller.signal.addEventListener('abort', cancel, { once: true });
+          pendingFocus = true;
+        }
+      } catch (error) {
+        if (isStale()) return;
+        console.warn('[workbench] context-ref:preview failed:', error);
+        failed();
+      } finally {
+        if (!pendingFocus) controller.abort();
+      }
     };
 
     const onPdfRefOpen = (e: Event) => {
-      const { sourceId, pageNumber, quote, sourceWindowId } = (e as CustomEvent<{
-        sourceId?: string;
-        pageNumber?: number;
-        quote?: string;
-        sourceWindowId?: string;
-      }>).detail ?? {};
-      if (!Number.isFinite(pageNumber) || (pageNumber as number) <= 0) return;
-      if (!sourceId || !isKnownResourceId(sourceId)) return;
-      const placement = besidePlacement(sourceWindowId);
-      const openPdf = () => {
-        setTimeout(() => {
-          launchResourceWindow(sourceId, undefined, undefined, placement);
-          dispatchPdfFocusUntilHandled(sourceId, pageNumber as number, quote);
-        }, 0);
-      };
-      const check = checkVfsFileDeletedOrMissing(sourceId);
-      if (typeof check === 'boolean') {
-        if (check) {
-          warnDeletedFileInWorkbench();
-          return;
-        }
-        openPdf();
+      const event = e as PdfRefOpenEvent;
+      const { sourceId, pageNumber, quote, sourceWindowId } = event.detail ?? {};
+      if (!Number.isFinite(pageNumber) || pageNumber <= 0) return;
+      if (!sourceId || !isKnownResourceId(sourceId)) {
+        if (!workbenchBus.isEnabled()) return;
+        // 仍由聊天页查附件/索引。查询期间用户可能已经切窗或点了另一种引用。
+        const state = useWindowStore.getState();
+        const windowId = sourceWindowId || state.focusStack.at(-1);
+        const owner = windowId ? state.windows[windowId] : undefined;
+        const sessionId = owner?.typeId === CHAT_SESSION_APP_TYPE_ID
+          ? owner.instanceKey : sessionManager.getCurrentSessionId();
+        event.sourceLookup = { ...beginPreview(windowId), sessionId };
         return;
       }
-      const seq = ++previewGuardSeq;
-      void check.then((missing) => {
-        if (seq !== previewGuardSeq) return;
-        if (missing) {
-          warnDeletedFileInWorkbench();
-          return;
-        }
-        openPdf();
-      });
+      void launchCheckedResource(sourceId, { pageNumber, quote, placement: besidePlacement(sourceWindowId) });
     };
 
     const onMediaRefOpen = (e: Event) => {
       const { resourceId, seconds, sourceWindowId } = (e as CustomEvent<MediaRefOpenDetail>).detail ?? {};
-      if (!resourceId || typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
-        return;
-      }
-      launchResourceWindow(resourceId, 'file', undefined, besidePlacement(sourceWindowId));
-      requestMediaFocusUntilHandled({ resourceId, seconds });
+      if (typeof resourceId !== 'string' || !resourceId || !Number.isFinite(seconds) || seconds < 0) return;
+      // 未完成校验或开窗前，任何保活播放器都不能领取这一笔。
+      clearPendingMediaFocus(resourceId);
+      void launchCheckedResource(resourceId, { type: 'file', seconds, placement: besidePlacement(sourceWindowId) });
     };
 
     const onNavigateToNote = (e: Event) => {
@@ -485,7 +534,7 @@ export const WorkbenchEventBridge: React.FC = () => {
         return;
       }
       const resourceId = openResource.trim().replace(/^\/+/, '');
-      if (resourceId) launchCheckedResource(resourceId);
+      if (resourceId) void launchCheckedResource(resourceId);
     };
 
     // 设置直达事件（欢迎引导、维护模式横幅、模型就绪提示、快捷键 ⌘, 等）：
@@ -570,7 +619,7 @@ export const WorkbenchEventBridge: React.FC = () => {
       }
       const id = detail.locator?.sourceId || detail.locator?.resourceId;
       if (id) {
-        launchCheckedResource(id, detail.locator?.resourceType, detail.locator?.title);
+        void launchCheckedResource(id, { type: detail.locator?.resourceType, title: detail.locator?.title });
         return;
       }
       announceBridgeFailure(i18n.t('workbench:bridge.knowledgeLocateFailed', { defaultValue: '无法定位该知识来源' }));
@@ -580,8 +629,8 @@ export const WorkbenchEventBridge: React.FC = () => {
     window.addEventListener('CHAT_V2_SET_INPUT', onSetInput);
     window.addEventListener('CHAT_NEW_SESSION', onNewSession);
     window.addEventListener('CHAT_OPEN_ATTACHMENT_PREVIEW', onAttachmentPreview);
-    document.addEventListener('context-ref:preview', onContextRefPreview);
-    document.addEventListener('pdf-ref:open', onPdfRefOpen);
+    const disposeContextPreview = addTypedEventListener('context-ref:preview', onContextRefPreview, true, 'document');
+    const disposePdfRef = addTypedEventListener('pdf-ref:open', (_, event) => onPdfRefOpen(event), true, 'document');
     document.addEventListener(MEDIA_REF_OPEN_EVENT, onMediaRefOpen);
     window.addEventListener('navigateToNote', onNavigateToNote);
     window.addEventListener('DSTU_OPEN_NOTE', onDstuOpenNote);
@@ -594,12 +643,13 @@ export const WorkbenchEventBridge: React.FC = () => {
     const disposeOpenNotes = addAppEventListener(APP_EVENTS.OPEN_NOTES, onOpenNotes);
     window.addEventListener('DSTU_NAVIGATE_TO_KNOWLEDGE_BASE', onNavigateToKnowledgeBase);
     return () => {
+      currentPreview?.abort();
       window.removeEventListener('navigate-to-session', onNavigateToSession);
       window.removeEventListener('CHAT_V2_SET_INPUT', onSetInput);
       window.removeEventListener('CHAT_NEW_SESSION', onNewSession);
       window.removeEventListener('CHAT_OPEN_ATTACHMENT_PREVIEW', onAttachmentPreview);
-      document.removeEventListener('context-ref:preview', onContextRefPreview);
-      document.removeEventListener('pdf-ref:open', onPdfRefOpen);
+      disposeContextPreview();
+      disposePdfRef();
       document.removeEventListener(MEDIA_REF_OPEN_EVENT, onMediaRefOpen);
       window.removeEventListener('navigateToNote', onNavigateToNote);
       window.removeEventListener('DSTU_OPEN_NOTE', onDstuOpenNote);

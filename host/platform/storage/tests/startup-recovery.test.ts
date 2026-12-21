@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { prepareStartupRecovery, StartupRecoveryState, incidentDir } from '../startup-recovery.ts';
 let base: string;
 beforeEach(() => { base = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-recover-')); });
-afterEach(() => { fs.rmSync(base, { recursive: true, force: true }); });
+afterEach(() => { vi.restoreAllMocks(); fs.rmSync(base, { recursive: true, force: true }); });
 function db(file: string, marker: string) {
   fs.mkdirSync(path.dirname(file), { recursive: true }); const connection = new Database(file);
   try { connection.exec('CREATE TABLE recovery_marker (value TEXT NOT NULL)'); connection.prepare('INSERT INTO recovery_marker VALUES (?)').run(marker); } finally { connection.close(); }
@@ -64,4 +64,94 @@ it('startup_recovery_can_expose_an_ephemeral_preflight_failure', () => {
   const state = StartupRecoveryState.failed(base, 'startup_preflight', 'synthetic failure');
   expect(state.status().recovery_required).toBe(true); expect(state.status().incident?.failed_operation).toBe('startup_preflight');
   expect(state.status().incident?.recovery_error).toBe('synthetic failure');
+});
+
+it.each(['mistakes.db', 'chat_v2.db', 'databases/vfs.db', 'llm_usage.db'])(
+  'does not recommend or activate an empty %s even if the slot contains attachments',
+  name => {
+    db(path.join(base, 'mistakes.db'), 'legacy');
+    const root = path.join(base, 'slots/slotB');
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), '');
+    fs.writeFileSync(path.join(root, '附件.png'), 'media');
+    fs.writeFileSync(path.join(base, 'slots/state.json'), JSON.stringify({ active: 'slotB', pending: null }));
+    const incident = prepareStartupRecovery(base)!;
+    const current = incident.candidates.find(c => c.id === 'slotB')!;
+    expect(current).toMatchObject({
+      has_database: true, size_bytes: 5, valid_core_database_filenames: [], recommended: false, selectable: false,
+    });
+    expect(incident.candidates.find(c => c.id === 'legacy')).toMatchObject({ selectable: true, recommended: true });
+    const recovery = new StartupRecoveryState(base, incident);
+    expect(() => recovery.resolve('slotB')).toThrow('核心数据库');
+    expect(recovery.status().incident?.selected_candidate).toBeUndefined();
+    recovery.resolve('legacy');
+    expect(marker(path.join(base, 'slots/slotA/mistakes.db'))).toBe('legacy');
+    expect(fs.statSync(path.join(root, name)).size).toBe(0);
+    expect(fs.readFileSync(path.join(root, '附件.png'), 'utf8')).toBe('media');
+  },
+);
+
+it('rechecks every present core database on confirmation, while supporting older single-database layouts', () => {
+  conflict();
+  const recovery = new StartupRecoveryState(base, prepareStartupRecovery(base));
+  const target = path.join(base, 'slots/slotB/mistakes.db');
+  fs.writeFileSync(target, '');
+  expect(() => recovery.resolve('slotB')).toThrow('核心数据库');
+  expect(recovery.status().incident?.candidates.find(c => c.id === 'slotB')).toMatchObject({
+    selectable: false, valid_core_database_filenames: ['chat_v2.db'],
+  });
+  expect(marker(path.join(base, 'slots/slotB/chat_v2.db'))).toBe('slot-b');
+  db(target, 'restored');
+  expect(recovery.resolve('slotB').resolved).toBe(true);
+});
+
+it('rechecks a journaled selection on restart and lets preflight resume after a repair', () => {
+  conflict();
+  const incident = prepareStartupRecovery(base)!;
+  const directory = incidentDir(base, incident.incident_id);
+  const target = path.join(base, 'slots/slotB/chat_v2.db');
+  fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify({ ...incident, selected_candidate: 'slotB' }));
+  fs.writeFileSync(target, '');
+  const recovery = new StartupRecoveryState(base, prepareStartupRecovery(base));
+  expect(recovery.status()).toMatchObject({
+    recovery_required: true, incident: { failed_operation: 'resume_selection', selected_candidate: 'slotB' },
+  });
+  expect(fs.existsSync(path.join(base, 'slots/state.json'))).toBe(false);
+  expect(() => recovery.resolve('legacy')).toThrow('不能改选');
+  db(target, 'repaired');
+  expect(recovery.retryPreflight().recovery_required).toBe(false);
+  expect(marker(target)).toBe('repaired');
+  expect(marker(path.join(directory, 'legacy-root/mistakes.db'))).toBe('legacy');
+});
+
+it('an old recovery instance cannot replace a completed choice or its history', () => {
+  conflict();
+  const first = new StartupRecoveryState(base, prepareStartupRecovery(base));
+  const stale = new StartupRecoveryState(base, prepareStartupRecovery(base));
+  first.resolve('slotB');
+  expect(() => stale.resolve('legacy')).toThrow();
+  expect(first.incidents()[0]).toMatchObject({ resolved: true, selected_candidate: 'slotB' });
+  expect(JSON.parse(fs.readFileSync(path.join(base, 'slots/state.json'), 'utf8')).active).toBe('slotB');
+});
+
+it('a failed quarantine blocks selection until retry has preserved every entry', () => {
+  conflict();
+  fs.writeFileSync(path.join(base, 'notes.txt'), 'also keep');
+  const rename = fs.renameSync;
+  const busy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+    if (String(to).endsWith(path.join('legacy-root', 'notes.txt'))) throw new Error('injected busy');
+    rename(from, to);
+  });
+  const incident = prepareStartupRecovery(base)!;
+  const recovery = new StartupRecoveryState(base, incident);
+  expect(incident.failed_operation).toBe('quarantine_legacy');
+  expect(incident.candidates).toEqual([]);
+  expect(() => recovery.resolve('slotB')).toThrow();
+  expect(fs.readFileSync(path.join(base, 'notes.txt'), 'utf8')).toBe('also keep');
+  busy.mockRestore();
+  const next = recovery.retryPreflight().incident!;
+  expect(next.recovery_error).toBeUndefined();
+  expect(next.candidates.find(c => c.id === 'legacy')!.selectable).toBe(true);
+  recovery.resolve('slotB');
+  expect(fs.readFileSync(path.join(incidentDir(base, incident.incident_id), 'legacy-root/notes.txt'), 'utf8')).toBe('also keep');
 });

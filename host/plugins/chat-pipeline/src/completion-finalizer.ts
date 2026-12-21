@@ -1,4 +1,5 @@
-import type { ChatSessionService } from '../../chat/api.ts';
+import { streamingRetry, type ChatSessionService } from '../../chat/api.ts';
+import { checkRetryToolTarget } from './incremental-persistence.ts';
 import { sessionSideEffectSummary } from '../../agent-skills/portable.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import {
@@ -49,7 +50,10 @@ export function tryFinalizeTaskCompletion(ctx: PipelineContext, sessions: ChatSe
   if (block !== null) {
     ctx.dirtyInterleavedBlockIds.add(block.id);
     try {
-      sessions.updateBlock(block);
+      sessions.database.getConnSafe().transaction(tx => {
+        const checkpoint = checkRetryToolTarget(tx, ctx, sessions);
+        streamingRetry.saveToolReport(tx, ctx.sessionId, ctx.assistantMessageId, block, checkpoint);
+      }, { behavior: 'immediate' });
     } catch (error) {
       log.warn(`[Finalizer] failed to persist finalization to block ${block.id} `
         + `(save_results will retry): ${errorText(error)}`);

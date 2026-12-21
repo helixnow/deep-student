@@ -7,7 +7,7 @@ import { posix } from '../../../platform/util/path.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { VfsIndexService } from '../../vfs-index/api.ts';
 import type { PortableMediaDeps } from './register-media-portable.ts';
-import { buildTranscriptView, exportTranscript, importSubtitle, loadMediaFile } from './media-commands.ts';
+import { buildTranscriptView, exportTranscript, loadMediaFile, replaceSubtitle } from './media-commands.ts';
 import { MAX_SUBTITLE_BYTES } from './subtitle.ts';
 import { MediaError } from './errors.ts';
 
@@ -53,7 +53,7 @@ export function registerMobileTranscript(ctx: Context, deps: Pick<PortableMediaD
         const info = loadMediaFile(conn, resourceId);
         const index = ctx.get('vfsIndex') as VfsIndexService | undefined;
         if (index?.pdf.isRunning(info.fileId)) throw new MediaError('InvalidInput', '请先停止当前转写任务再导入字幕');
-        importSubtitle(conn, repo.mediaTranscripts, repo.files, info, name, bytes);
+        replaceSubtitle(conn, repo, info, name, bytes);
         if (info.resourceId !== null && index) void index.indexing.indexResource(info.resourceId).catch(error =>
           log.warn('字幕已导入，但索引更新失败: %s', String(error)));
         return buildTranscriptView(conn, repo.mediaTranscripts, info, false, true);

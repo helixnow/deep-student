@@ -382,6 +382,122 @@ describe('note_repo', () => {
     });
   });
 
+  it('recovers case-sensitive autocomplete IDs from legacy title pointers, including trashed sources', async () => {
+    const conn = db(storage);
+    const lower = 'note_case123456';
+    const upper = 'note_CaSe123456';
+    const existing = noteRepository.createNoteWithConn(conn, { title: 'Chapter', content: '正文' }, lower);
+    const body = `🧩 [[${upper}#Scope|Chapter]] [[${lower}]] [[Chapter]] [原文](note://${lower}#Intro)`;
+    const sources = [createSimple(storage, 'source', body), createSimple(storage, 'trashed', body)];
+    noteRepository.deleteNote(sources[1]!.id, conn);
+    // Old clients persisted only the resolved title and ID in the link graph.
+    host.ctx.vfsRepo.noteOwnerWrites!.markNoteLinksBackfillDoneWithConn(conn, Date.now());
+    conn.run(`UPDATE note_links SET target_title='Chapter', target_title_norm='chapter',
+      target_id=?1, heading=NULL, alias=NULL`, [lower]);
+    noteRepository.updateNote(existing.id, { title: 'Renamed' }, conn);
+    const namesake = createSimple(storage, 'Chapter', 'other');
+    const pending = () => conn.pluck('SELECT count(*) FROM __change_log WHERE sync_version=0');
+    const before = pending();
+    expect(backfillNoteLinksAtStartup()).toBe(false);
+    expect(pending()).toEqual(before);
+    noteRepository.restoreNote(sources[1]!.id, conn);
+    for (const source of sources) {
+      await expect(host.invoke('notes_get_outgoing_links', { noteId: source.id })).resolves.toMatchObject([
+        { targetId: null, targetTitle: upper, heading: 'Scope', alias: 'Chapter', resolved: false },
+        { targetId: lower, resolved: true },
+        { targetId: lower, resolved: true },
+        { targetId: lower, alias: '原文', heading: 'Intro', resolved: true },
+      ]);
+      expect(noteRepository.getNoteContent(source.id, conn)).toBe(body);
+    }
+    expect(noteRepository.backlinksFor(namesake.id, conn)).toHaveLength(0);
+    noteRepository.createNoteWithConn(conn, { title: 'Other', content: '迟到' }, upper);
+    expect(noteRepository.backlinksFor(upper, conn)).toHaveLength(2);
+    expect(noteRepository.backlinksFor(lower, conn)).toHaveLength(6);
+    expect(backfillNoteLinksAtStartup()).toBe(false);
+    await host.invoke('notes_rebuild_links', { batchSize: 1 });
+    for (const source of sources) {
+      expect(noteRepository.outgoingLinksFor(source.id, conn).map((row) => row.targetId))
+        .toEqual([upper, lower, namesake.id, lower]);
+    }
+  });
+
+  it('uses the same owner for late aliases in outgoing, reverse and unresolved results before rebuilding', async () => {
+    const conn = db(storage);
+    const source = createSimple(storage, 'source', '[[LA#Introduction]] [[线代]]');
+    const later = noteRepository.createNoteWithConn(conn, {
+      title: 'Linear Algebra', content: '英语', props: { aliases: 'LA, 线代' },
+    }, 'note_z');
+    const first = noteRepository.createNoteWithConn(conn, {
+      title: '线性代数', content: '中文', props: { aliases: '线代' },
+    }, 'note_a');
+    for (const rebuild of [false, true]) {
+      if (rebuild) await host.invoke('notes_rebuild_links', { batchSize: 1 });
+      await expect(host.invoke('notes_get_outgoing_links', { noteId: source.id })).resolves.toMatchObject([
+        { targetId: later.id, resolved: true, heading: 'Introduction' },
+        { targetId: first.id, resolved: true },
+      ]);
+      expect(noteRepository.backlinksFor(first.id, conn)).toHaveLength(1);
+      expect(noteRepository.backlinksFor(later.id, conn)).toHaveLength(1);
+      expect(noteRepository.unresolvedLinks(10, conn)).toEqual([]);
+    }
+  });
+
+  it('re-evaluates aliases after editing properties, removing them and undoing removal without touching the source', async () => {
+    const conn = db(storage);
+    const target = noteRepository.createNoteWithConn(conn, {
+      title: '线性代数', content: 'x', props: { alias: 'LA；线代' },
+    }, 'note_b');
+    const source = createSimple(storage, 'source', '[[la#Intro|课程]] [[线代]] [[zzz]]');
+    const check = async (id: string | null) => {
+      await expect(host.invoke('notes_get_outgoing_links', { noteId: source.id })).resolves.toMatchObject([
+        { targetId: id, heading: 'Intro', alias: '课程' }, { targetId: id }, { targetId: null },
+      ]);
+      await expect(host.invoke('notes_get_backlinks', { noteId: target.id })).resolves.toHaveLength(id ? 2 : 0);
+      expect(noteRepository.unresolvedLinks(1, conn).map((row) => row.targetTitle)).toEqual([id ? 'zzz' : 'la']);
+    };
+    await check(target.id);
+    noteRepository.setNoteProps(target.id, {}, conn);
+    await check(null);
+    noteRepository.setNoteProps(target.id, { aliases: '["LA","线代"]' }, conn);
+    await check(target.id);
+    const exact = createSimple(storage, 'LA', '优先精确标题');
+    await expect(host.invoke('notes_get_outgoing_links', { noteId: source.id })).resolves.toMatchObject([
+      { targetId: exact.id }, { targetId: target.id }, { targetId: null },
+    ]);
+    await expect(host.invoke('notes_get_backlinks', { noteId: exact.id })).resolves.toHaveLength(1);
+    expect(noteRepository.getNoteContent(source.id, conn)).toBe('[[la#Intro|课程]] [[线代]] [[zzz]]');
+  });
+
+  it('tracks late and moved qualified links with stable ID and title links across rebuilds', async () => {
+    const conn = db(storage);
+    const folders = host.ctx.vfsRepo.folders;
+    for (const title of ['A', 'B']) {
+      folders.createFolder(conn, {
+        id: 'fld_' + title, title, sortOrder: 0, isExpanded: true, isFavorite: false, createdAt: 1, updatedAt: 1,
+      });
+    }
+    const target = noteRepository.createNoteInFolder({ title: '讲义', content: 'x' }, 'fld_A', conn, 'note_CaSe123456');
+    const source = createSimple(storage, 'source', '[[/A/讲义.md#段落]] [[B/讲义]] [[讲义]] [[note_CaSe123456|讲义]]');
+    const check = async (inA: boolean) => {
+      const active = { targetId: target.id, resolved: true };
+      const missing = { targetId: null, resolved: false };
+      await expect(host.invoke('notes_get_outgoing_links', { noteId: source.id })).resolves.toMatchObject([
+        inA ? active : missing, inA ? missing : active, active, active,
+      ]);
+      await expect(host.invoke('notes_get_backlinks', { noteId: target.id })).resolves.toHaveLength(3);
+      expect(noteRepository.unresolvedLinks(10, conn).map((row) => row.targetTitle))
+        .toEqual([inA ? 'B/讲义' : '/A/讲义.md']);
+    };
+    await check(true);
+    folders.moveItemByItemId(conn, 'note', target.id, 'fld_B');
+    await check(false);
+    await host.invoke('notes_rebuild_links', { batchSize: 1 });
+    await check(false);
+    folders.moveItemByItemId(conn, 'note', target.id, 'fld_A');
+    await check(true);
+  });
+
   it('test_rebuild_note_links_and_unlinked_mentions', async () => {
     await withNotes((_host, storage) => {
       const hub = createSimple(storage, '知识中枢', 'hub body');

@@ -1,17 +1,25 @@
 import React, { useEffect, useRef, useState, useCallback, startTransition } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getErrorMessage } from '@/utils/errorUtils';
+import { appendToChatDraft } from '../utils/appendToChatDraft';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
+import { openArchivedSessionsSettings } from '@/utils/pendingSettingsTab';
 import { extractMessageContentFromBlocks } from '../components/message/messageItemUtils';
 import { pageLifecycleTracker } from '@/debug-panel/hooks/usePageLifecycle';
 import { sessionManager } from '../core/session/sessionManager';
 import { getChatMessageListScrollHandle, whenChatMessageListReady } from '../components/messageListScrollRegistry';
-import type { SelectionRefData } from '../context/selectionRef';
+import { checkPreviewSource } from '@/dstu/previewFile';
+import { normalizeResourceInstanceKey } from '@/shared/content/resourceIdentity';
 import { registerOpenResourceHandler } from '@/dstu/openResource';
+import { resolveContextRefPreview, type ContextRefPreviewDetail } from '@/dstu/contextRefPreview';
+import { createPreviewController, watchPreviewFinderNavigation } from '@/events/previewLifetime';
+import { requestPdfFocusUntilHandled, type PdfRefOpenEvent } from '@/events/pdfFocus';
+import { FINDER_HOST_IDS, getFinderStore } from '@/features/learning-hub/stores/finderStore';
 import type { DstuNode } from '@/dstu/types';
 import { mapDstuNodeToLearningHubItem } from './openResourceMapping';
 import { RESOURCE_ID_PREFIX_MAP } from '@/dstu/types/path';
+import { dispatchOpenPdfRef } from '@/components/crepe/plugins/pdfRef/types';
 import type { ResourceListItem, ResourceType } from '@/features/learning-hub/types';
 import { useCommandEvents, COMMAND_EVENTS } from '@/command-palette/hooks/useCommandEvents';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -19,8 +27,13 @@ import { addTypedEventListener } from '@/events';
 import type { ChatSession } from '../types/session';
 import { useViewStore } from '@/stores/viewStore';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
-import { APP_EVENTS } from '@/events/app';
-import { CHAT_PANEL_PDF_FOCUS_SCOPE, requestPdfFocusUntilHandled } from './chatPdfFocus';
+import { publishNotesHeadingTarget } from '@/features/notes/headingTargetBridge';
+import { publishMindmapNodeTarget } from '@/features/mindmap/nodeTargetBridge';
+import { MOBILE_MINDMAP_HOST_ID } from '../components/mobileMindmapHost';
+import { APP_EVENTS, type ChatV2SetInputDetail } from '@/events/app';
+import { isTauriRuntimeAvailable } from '../adapters/tauri/runtime';
+import { getAdapterErrorFlag } from '../adapters/errors/adapterErrorChannel';
+import { CHAT_PANEL_PDF_FOCUS_SCOPE } from './chatPdfFocus';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import type { TFunction } from 'i18next';
 import {
@@ -35,10 +48,19 @@ import {
   invalidatePendingChatNavigation,
   invalidatePendingChatPrefill,
   markChatPageReady,
+  takeNewSessionPrefill,
+  type NewSessionPrefill,
 } from '../navigation/pendingChatNavigation';
-import { isHiddenDraftSession } from './draftSession';
+import {
+  getHiddenDraftSessionScope,
+  getStoredDraftSessionId,
+  isHiddenDraftSession,
+  isLocalDraftPlaceholder,
+} from './draftSession';
 import {
   MEDIA_REF_OPEN_EVENT,
+  clearPendingMediaFocus,
+  rememberPendingMediaFocus,
   requestMediaFocusUntilHandled,
   type MediaRefOpenDetail,
 } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
@@ -47,30 +69,14 @@ import { resolveMediaResourceName } from '../components/MediaCitationBadge';
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 const WORKBENCH_HANDLED_ATTACHMENT_TYPES = new Set(['note', 'file', 'textbook', 'mindmap']);
 
-async function checkChatVfsFileDeletedOrMissing(id: string): Promise<boolean> {
-  if (!id.startsWith('file_') && !id.startsWith('tb_')) return false;
-  try {
-    const fileRecord = await invoke<{
-      status?: string | null;
-      deleted_at?: string | null;
-      deletedAt?: string | null;
-    } | null | undefined>('vfs_get_file', { fileId: id });
-    if (fileRecord === undefined) return false;
-    if (fileRecord === null) return true;
-    return fileRecord.status === 'deleted' || Boolean(fileRecord.deleted_at || fileRecord.deletedAt);
-  } catch (err) {
-    console.debug('[ChatV2Page] vfs_get_file check skipped:', err);
-    return false;
-  }
-}
-
 export interface UseChatPageEventsDeps {
   notesContext: { openCanvasWithNote?: (noteId: string) => void } | null;
   t: TFunction<any, any>;
   loadSessions: () => Promise<void>;
   isInitialLoading: boolean;
   currentSessionId: string | null;
-  createSession: (groupId?: string) => Promise<void>;
+  selectionEpochRef?: React.RefObject<number>;
+  createSession: (groupId?: string, prefill?: NewSessionPrefill) => Promise<void>;
   createAnalysisSession: () => Promise<void>;
   setSessions: React.Dispatch<React.SetStateAction<ChatSession[]>>;
   setCurrentSessionId: (id: string | null | ((prev: string | null) => string | null), target?: ChatSearchTarget) => void;
@@ -99,7 +105,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     setOpenApp, isSmallScreen, setMobileResourcePanelOpen,
     toggleRightPanel, showAttachment,
     sidebarCollapsed, handleSidebarCollapsedChange,
-    onEarlyNewSessionIntent, onBeforeSessionReveal,
+    onEarlyNewSessionIntent, onBeforeSessionReveal, selectionEpochRef,
   } = deps;
   // 导航事件监听器保持稳定，ready effect 重放事件时读取本次 render 的加载态。
   // 若把 isInitialLoading 放进监听器依赖，React 会先移除旧监听器，再由前面的
@@ -109,7 +115,13 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   // navigate-to-session 存在性校验是异步的：只让最新一次请求生效
   const currentSessionIdRef = useRef(currentSessionId);
   currentSessionIdRef.current = currentSessionId;
-  const navigateRequestSeqRef = useRef(0);
+  const contextPreview = useRef<AbortController | null>(null);
+  const pendingNavigation = useRef<{
+    sessionId: string;
+    epoch: number | undefined;
+    input?: ChatV2SetInputDetail;
+  } | null>(null);
+  useEffect(() => () => { pendingNavigation.current = null; }, []);
   const [messageTarget, setMessageTarget] = useState<(ChatSearchTarget & { sessionId: string }) | null>(null);
 
   useEffect(() => {
@@ -177,14 +189,6 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     });
   }, [notesContext, t]);
 
-  // 导航握手：初始加载完成（loadSessions 已选定启动会话，不会再覆盖导航）后
-  // 进入就绪态并消费挂起的 navigate-to-session / CHAT_NEW_SESSION 意图。
-  // 卸载或重新进入加载态时解除就绪。
-  useEffect(() => {
-    if (isInitialLoading) return;
-    return markChatPageReady();
-  }, [isInitialLoading]);
-
   // 只在挂载时加载一次：loadSessions 的身份会随语言切换（t）变化，
   // 若直接依赖会导致切换语言时重新加载并把当前会话重置回启动 draft
   const hasLoadedSessionsRef = useRef(false);
@@ -198,16 +202,6 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     });
   }, [loadSessions]);
 
-  // 🔧 保底：初始加载完成后如果仍然没有会话（如 loadSessions 中自动创建失败），再次尝试创建
-  const hasTriedAutoCreate = useRef(false);
-  useEffect(() => {
-    if (!isInitialLoading && !currentSessionId && !hasTriedAutoCreate.current) {
-      hasTriedAutoCreate.current = true;
-      console.log('[ChatV2Page] No session after initial load, auto-creating...');
-      createSession();
-    }
-  }, [isInitialLoading, currentSessionId, createSession]);
-
   // ★ 调试插件：允许程序化切换会话（附件流水线测试插件使用）
   useEffect(() => {
     return addTypedEventListener<{ sessionId?: string }>('PIPELINE_TEST_SWITCH_SESSION', (detail) => {
@@ -219,16 +213,109 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     });
   }, [setCurrentSessionId]);
 
+  // 获取当前会话 store 的辅助函数
+  const getCurrentStore = useCallback(() => {
+    const sessionId = currentSessionIdRef.current;
+    if (!sessionId) return null;
+    return sessionManager.get(sessionId);
+  }, []);
+
+  // 会话管理器先于 React 切换。等待恢复的资料只跟随其目标会话。
+  const waitingForDraft = useRef<{
+    sessionId: string;
+    content: string;
+    placeholderScope?: string | null;
+    unsubscribe?: () => void;
+  } | null>(null);
+  const stopWaiting = useCallback(() => {
+    waitingForDraft.current?.unsubscribe?.();
+    waitingForDraft.current = null;
+  }, []);
+  const deliverInput = useCallback((detail: ChatV2SetInputDetail, verified?: ChatSession) => {
+    const { content, handoff, appendToDraft } = detail ?? {};
+    if (!content || handoff || isInitialLoadingRef.current) return;
+
+    const selectedId = appendToDraft ? sessionManager.getCurrentSessionId() : null;
+    const store = verified
+      ? sessionManager.getOrCreate(verified.id, { mode: verified.mode })
+      : selectedId ? sessionManager.get(selectedId) : getCurrentStore();
+    if (!store) return;
+    invalidatePendingChatPrefill();
+    const pending = waitingForDraft.current;
+    const { sessionId, sessionMetadata } = store.getState();
+    const next = appendToDraft && pending && pending.sessionId === sessionId
+      ? `${pending.content}\n\n${content}`
+      : content;
+    stopWaiting();
+    if (appendToDraft && isLocalDraftPlaceholder(sessionId)) {
+      // A failed startup has no adapter. Only the real draft in the same
+      // space can take over this request after retry or a late create.
+      waitingForDraft.current = {
+        sessionId, content: next, placeholderScope: getHiddenDraftSessionScope(sessionMetadata),
+      };
+      return;
+    }
+    const apply = () => {
+      const state = store.getState();
+      if (appendToDraft) appendToChatDraft(state, next);
+      else state.setInputValue(content);
+    };
+    // On retry the store publishes the restored data just before it clears
+    // the load error. Keep the request until both updates have arrived.
+    const ready = () => store.getState().isDataLoaded && getAdapterErrorFlag(sessionId)?.code !== 'session_load_failed';
+    if ((appendToDraft || verified) && isTauriRuntimeAvailable() && !ready()) {
+      waitingForDraft.current = {
+        sessionId,
+        content: next,
+        unsubscribe: store.subscribe(() => {
+          if (!ready()) return;
+          stopWaiting();
+          if (sessionManager.getCurrentSessionId() === sessionId && sessionManager.peek(sessionId) === store) apply();
+        }),
+      };
+    } else {
+      apply();
+    }
+  }, [getCurrentStore, stopWaiting]);
+
+  const handleSetInput = useCallback((detail: ChatV2SetInputDetail) => {
+    if (!detail?.content || detail.handoff || isInitialLoadingRef.current) return;
+    // 验证期间 React 和 sessionManager 仍指向旧会话。仅在同一次导航通过后交付选文。
+    const pending = pendingNavigation.current;
+    if (pending && pending.epoch === selectionEpochRef?.current) {
+      const previous = pending.input;
+      pending.input = detail.appendToDraft && previous
+        ? { ...previous, content: `${previous.content}\n\n${detail.content}` }
+        : detail;
+      invalidatePendingChatPrefill();
+      return;
+    }
+    deliverInput(detail);
+  }, [deliverInput, selectionEpochRef]);
+
   const handleNavigateToSession = useCallback(async (e: Event) => {
-    const { sessionId: sid, target } = (e as CustomEvent<{ sessionId?: string; target?: ChatSearchTarget }>).detail ?? {};
+    const { sessionId: sid, target, syncOnly } = (e as CustomEvent<{
+      sessionId?: string;
+      target?: ChatSearchTarget;
+      syncOnly?: boolean;
+    }>).detail ?? {};
     // 未就绪时，标准事件只供 WorkbenchEventBridge 开窗；导航意图仍保留在
     // pendingChatNavigation，待 loadSessions 完成后重放，避免被启动 draft 覆盖。
     if (!sid || isInitialLoadingRef.current) return;
+    // 用户已经要求切换，验证期间仍会显示原会话，旧引用不能在此时打开侧栏。
+    if (!syncOnly) contextPreview.current?.abort();
 
     // 本次事件已被直接消费：作废更早挂起的导航意图（最新意图生效）
     invalidatePendingChatNavigation();
     setMessageTarget(null);
-    const requestSeq = ++navigateRequestSeqRef.current;
+    const previous = pendingNavigation.current;
+    const epoch = selectionEpochRef?.current;
+    const request = {
+      sessionId: sid,
+      epoch,
+      input: previous?.sessionId === sid && previous.epoch === epoch ? previous.input : undefined,
+    };
+    pendingNavigation.current = request;
     const reveal = () => {
       onBeforeSessionReveal?.();
       // 切换会话时把目标与新视图一起提交。原地定位则等待当前列表就绪，
@@ -240,44 +327,45 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         if (target?.messageId) setMessageTarget({ ...target, sessionId: sid });
       }
     };
-    const isLatest = () => requestSeq === navigateRequestSeqRef.current;
-
-    // 内存里已有 store 的会话（已打开过 / 刚建的 draft）必然存在：立即切换，保持同步语义
-    const knownInMemory = sessionManager.has(sid);
-    if (knownInMemory) {
+    // ensureActiveChatSession 已完成读取与选中，这个事件只同步现有视图。
+    if (syncOnly && sessionManager.getCurrentSessionId() === sid && sessionManager.has(sid)) {
+      pendingNavigation.current = null;
       reveal();
+      if (request.input) deliverInput(request.input);
+      return;
     }
 
+    // 缓存中的会话也可能已在另一个窗口归档，或经同步删除。
     let session: ChatSession | null;
     try {
       session = await invoke<ChatSession | null>('chat_v2_get_session', { sessionId: sid });
     } catch (error) {
-      // 查询失败（IPC 异常 / 非标准 id）不代表会话不存在：保持旧行为照常切换
+      if (pendingNavigation.current !== request) return;
+      pendingNavigation.current = null;
+      if (request.epoch !== selectionEpochRef?.current) return;
       console.warn('[ChatV2Page] Failed to verify navigation target session:', getErrorMessage(error));
-      if (!knownInMemory && isLatest()) {
-        reveal();
-      }
+      showGlobalNotification('error', t('page.openSessionFailed'));
       return;
     }
-
-    if (!knownInMemory) {
-      // 等待期间又来了更新的导航请求：本次作废，最新意图生效
-      if (!isLatest()) return;
-      // 先确认会话存在再切换：此前先切换再查库，目标会话已被删除/不存在时不回退——
-      // 停在空会话上，且 ChatV2Page 会把失效的 sess_* 写进 LAST_SESSION_KEY，下次启动继续落空
-      if (!session) {
-        console.warn('[ChatV2Page] navigate-to-session target does not exist:', sid);
-        showGlobalNotification('warning', t('notes:reference.session_not_found', { defaultValue: 'Session not found' }));
-        return;
-      }
-      reveal();
+    if (pendingNavigation.current !== request) return;
+    pendingNavigation.current = null;
+    if (request.epoch !== selectionEpochRef?.current) return;
+    if (!session || session.id !== sid || session.persistStatus === 'deleted') {
+      showGlobalNotification('warning', t('notes:reference.session_not_found', { defaultValue: 'Session not found' }));
+      return;
     }
-
-    // 隐藏 draft 会话不进入左侧列表（外部 ensureActiveChatSession 激活 draft 时也会派发本事件）
-    if (!session || isHiddenDraftSession(session)) return;
+    if (session.persistStatus === 'archived') {
+      showGlobalNotification('info', t('page.sessionAlreadyArchived'), undefined, {
+        action: { label: t('data:governance.archive_title'), onClick: openArchivedSessionsSettings },
+      });
+      return;
+    }
+    reveal();
+    if (request.input) deliverInput(request.input, session);
+    if (isHiddenDraftSession(session)) return;
     const found = session;
     setSessions((prev) => (prev.some((item) => item.id === found.id) ? prev : [found, ...prev]));
-  }, [onBeforeSessionReveal, setCurrentSessionId, setSessions, t]);
+  }, [deliverInput, onBeforeSessionReveal, selectionEpochRef, setCurrentSessionId, setSessions, t]);
 
   useEventRegistry([
     {
@@ -285,7 +373,24 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       type: 'navigate-to-session',
       listener: handleNavigateToSession as EventListener,
     },
-  ], [handleNavigateToSession]);
+    {
+      target: 'window',
+      type: 'modern-sidebar:session-action',
+      listener: (event: Event) => {
+        const { action, sessionId } = (event as CustomEvent).detail ?? {};
+        if (!sessionId || (action !== 'session-deleted' && action !== 'session-archived')) return;
+        if (pendingNavigation.current?.sessionId === sessionId) pendingNavigation.current = null;
+        if (sessionManager.getCurrentSessionId() !== sessionId) return;
+
+        // The sidebar may already be verifying the next conversation. Close
+        // the removed editor now, without invalidating that specific request.
+        const pending = pendingNavigation.current;
+        const epoch = selectionEpochRef?.current;
+        setCurrentSessionId(null);
+        if (pending && pending.epoch === epoch) pending.epoch = selectionEpochRef?.current;
+      },
+    },
+  ], [handleNavigateToSession, selectionEpochRef, setCurrentSessionId]);
 
   // ★ 注册 OpenResourceHandler，让 openResource() 可以在 Chat V2 中工作
   useEffect(() => {
@@ -298,6 +403,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
           showGlobalNotification('warning', t('page.resourceUnsupported'));
           return;
         }
+        contextPreview.current?.abort();
         // 打开 Learning Hub 侧边栏（如果还没打开）
         if (isSmallScreen) {
           setMobileResourcePanelOpen(true);
@@ -326,6 +432,34 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   // ★ 当 Learning Hub 侧边栏打开后，处理待打开的资源
   // 直接设置 openApp 状态，复用 UnifiedAppPanel 显示资源
 
+  // All citations use one panel. A later preview, a new conversation or
+  // leaving the view invalidates both the lookup and any delayed seek.
+  const beginPreview = useCallback((sourceId?: string) => {
+    contextPreview.current?.abort();
+    const preview = createPreviewController(workbenchBus, sessionManager);
+    contextPreview.current = preview.controller;
+    if (sourceId) preview.watchSource(sourceId);
+    return preview;
+  }, []);
+  const canOpenFile = useCallback(async (id: string, controller: AbortController) => {
+    const status = await checkPreviewSource(id, { includeAttachments: true });
+    if (controller.signal.aborted) return false;
+    if (status === null || status === 'available') return true;
+    controller.abort();
+    if (status === 'missing') showGlobalNotification('warning', t('pdfRef.fileDeletedOrMissing'));
+    else showGlobalNotification('error', t('filePreview.loadFailed'));
+    return false;
+  }, [t]);
+  useEffect(() => {
+    const off = useViewStore.subscribe((view, previous) => {
+      if (view.currentView !== previous.currentView) contextPreview.current?.abort();
+    });
+    return () => {
+      off();
+      contextPreview.current?.abort();
+    };
+  }, [currentSessionId]);
+
   const handleAttachmentPreview = useCallback((event: Event) => {
     const customEvent = event as CustomEvent<{
       id: string;
@@ -340,6 +474,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     if (workbenchBus.isEnabled() && WORKBENCH_HANDLED_ATTACHMENT_TYPES.has(type)) {
       return;
     }
+    contextPreview.current?.abort();
     console.log('[ChatV2Page] CHAT_OPEN_ATTACHMENT_PREVIEW received:', customEvent.detail);
 
     // 同一份资料再次打开（如点正文里的「第4页」徽章）时调用方只给通用标题「PDF」，
@@ -366,192 +501,95 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     },
   ], [handleAttachmentPreview]);
 
-  // 🆕 监听上下文引用预览事件，处理跳转到 Learning Hub
-  // ★ 2026-02-09 修复：使用各资源类型的专用导航事件，避免 openResource 处理器竞态
+  // 文件校验期间可能旋转屏幕或手动打开资料栏，提交时使用最新布局。
+  const contextPanel = useRef({ isSmallScreen, canvasSidebarOpen });
+  contextPanel.current = { isSmallScreen, canvasSidebarOpen };
+  // 横竖屏切换后，只跟随新布局正在显示的资料栏。隐藏栏的变化不撤销引用。
+  useEffect(() => {
+    const finder = getFinderStore(isSmallScreen ? FINDER_HOST_IDS.canvasMobile : FINDER_HOST_IDS.canvas);
+    return watchPreviewFinderNavigation(finder, () => contextPreview.current?.abort());
+  }, [isSmallScreen]);
 
-  /**
-   * P0 选区即上下文：selection 引用的回链跳转。
-   * retrieval 快照资源的 data 是 serializeSelectionRefData 产出的 JSON 字符串，
-   * 解析出 source（kind/sourceId/locator/title）后按来源类型路由：
-   * - pdf：打开对应面板/资源窗 + pdf-ref:focus 三连发跳页（复用 pdf-ref:open 链路）
-   * - mindmap / note：右侧附件面板打开；导图 locator `node:<id>` 经 nodeTargetBridge
-   *   定位到节点（展开祖先/居中/高亮），节点已删除时退化为按选区原文匹配
-   * - message：当前会话内 scrollToMessage 定位
-   */
-  const handleSelectionRefPreview = useCallback(async (rawData: unknown) => {
-    let parsed: SelectionRefData | null = null;
+  const handleContextRefPreview = useCallback(async (event: Event) => {
+    const detail = (event as CustomEvent<ContextRefPreviewDetail>).detail;
+    if (!detail?.resourceId) return;
+    const { typeId } = detail;
+    if (typeId === 'folder' && workbenchBus.isEnabled()) return;
+    const { controller, watchSource } = beginPreview();
+    const isStale = () => controller.signal.aborted || workbenchBus.isEnabled();
+
     try {
-      parsed = (typeof rawData === 'string' ? JSON.parse(rawData) : rawData) as SelectionRefData;
-    } catch {
-      parsed = null;
-    }
-    const source = parsed?.source;
-    if (!source?.kind) {
-      console.warn('[ChatV2Page] selection ref: missing source in snapshot data');
-      showGlobalNotification('warning', t('contextRef.previewFailedDesc'), t('contextRef.previewFailedTitle'));
-      return;
-    }
-
-    if (source.kind === 'message') {
-      const messageId = source.messageId || source.sourceId;
-      const sessionId = sessionManager.getCurrentSessionId();
-      const handle = sessionId ? getChatMessageListScrollHandle(sessionId) : null;
-      if (!messageId || !handle) {
-        console.warn('[ChatV2Page] selection ref: no messageId or scroll handle', { messageId, sessionId });
+      const target = await resolveContextRefPreview(detail, isStale, watchSource);
+      if (!target || isStale()) return;
+      if (target.kind === 'error') {
+        if (target.reason === 'missing') showGlobalNotification('warning', t('pdfRef.fileDeletedOrMissing'));
+        else if (target.reason === 'failed') showGlobalNotification('error', t('filePreview.loadFailed'), t('contextRef.previewFailedTitle'));
+        else showGlobalNotification('warning', t('contextRef.previewFailedDesc'), t('contextRef.previewFailedTitle'));
         return;
       }
-      const result = await handle.scrollToMessage(messageId);
-      if (result.status !== 'scrolled') {
-        console.warn('[ChatV2Page] selection ref: message scroll failed', result.status);
-      }
-      return;
-    }
 
-    if (!source.sourceId) {
-      console.warn('[ChatV2Page] selection ref: missing sourceId', source.kind);
-      showGlobalNotification('warning', t('contextRef.previewFailedDesc'), t('contextRef.previewFailedTitle'));
-      return;
-    }
-
-    if (source.kind === 'pdf') {
-      // 桌面工作台由 WorkbenchEventBridge 给前台阅读器传递页码和原句。
-      // 此处再派发会创建第二个预览，并把高亮请求发往隐藏的聊天侧栏。
-      if (workbenchBus.isEnabled()) return;
-      const pageMatch = /^page:(\d+)$/.exec(source.locator ?? '');
-      const pageNumber = pageMatch ? Number(pageMatch[1]) : undefined;
-      const sourceId = source.sourceId;
-      if (await checkChatVfsFileDeletedOrMissing(sourceId)) {
-        showGlobalNotification(
-          'warning',
-          t('pdfRef.fileDeletedOrMissing', {
-            defaultValue: '原文件已删除或移入回收站，无法打开',
-          }),
-        );
+      if (target.kind === 'folder') {
+        const panel = contextPanel.current;
+        const host = panel.isSmallScreen ? FINDER_HOST_IDS.canvasMobile : FINDER_HOST_IDS.canvas;
+        void getFinderStore(host).getState().enterFolder(target.id, target.title);
+        setOpenApp(null);
+        if (panel.isSmallScreen) setMobileResourcePanelOpen(true);
+        else if (!panel.canvasSidebarOpen) toggleCanvasSidebar();
         return;
       }
-      const dstuPath = sourceId.startsWith('/') ? sourceId : `/${sourceId}`;
-      const isAttachmentLike = sourceId.startsWith('att_') || sourceId.startsWith('file_');
-      const isTextbook = sourceId.startsWith('tb_') || sourceId.startsWith('file_');
-      // 回链高亮选区原文本身（不只是跳到那一页）
-      const quote = typeof parsed?.text === 'string' && parsed.text.trim() ? parsed.text : undefined;
-      const inChatPanel = isAttachmentLike || isTextbook;
-      if (isAttachmentLike || isTextbook) {
-        // 教材同样留在聊天右侧面板（旧实现跳去学习中心）
+
+      if (target.kind === 'message') {
+        const sessionId = sessionManager.getCurrentSessionId();
+        const handle = sessionId ? getChatMessageListScrollHandle(sessionId) : null;
+        if (!handle) {
+          showGlobalNotification('warning', t('contextRef.previewFailedTitle'));
+          return;
+        }
+        const result = await handle.scrollToMessage(target.messageId, controller.signal);
+        if (!isStale() && result.status !== 'scrolled') {
+          showGlobalNotification('warning', t(result.status === 'message_not_found'
+            ? 'store.messageNotFound' : 'contextRef.previewFailedTitle'));
+        }
+        return;
+      }
+
+      const { id, type, title, pdf, pageNumber, quote, heading, nodeId } = target;
+      const inChatPanel = !pdf || id.startsWith('tb_') || id.startsWith('file_') || id.startsWith('att_');
+      if (inChatPanel) {
         window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-          detail: { id: sourceId, type: isTextbook ? 'textbook' : 'file', title: source.title || 'PDF' },
+          detail: { id, type, title: title || (pdf ? 'PDF' : id) },
         }));
       } else {
         window.dispatchEvent(new CustomEvent('NAVIGATE_TO_VIEW', {
-          detail: { view: 'learning-hub', openResource: dstuPath },
+          detail: { view: 'learning-hub', openResource: `/${id}` },
         }));
       }
+      // 面板的打开事件会结束原查询。翻页与节点定位从此绑定新面板。
       if (pageNumber) {
         requestPdfFocusUntilHandled({
-          sourceId,
-          pageNumber,
-          quote,
+          sourceId: id, pageNumber, quote,
           targetScopeId: inChatPanel ? CHAT_PANEL_PDF_FOCUS_SCOPE : undefined,
+          isStale: inChatPanel ? beginPreview(id).isStale : undefined,
         });
+      } else if (heading) {
+        publishNotesHeadingTarget({ noteId: id, heading });
+      } else if (type === 'mindmap' && (nodeId || quote)) {
+        const host = contextPanel.current.isSmallScreen ? MOBILE_MINDMAP_HOST_ID : 'learning-hub';
+        const cancel = publishMindmapNodeTarget({
+          mindmapId: id, storeInstanceId: `${host}:${id}`, nodeId, text: quote,
+        });
+        beginPreview(id).controller.signal.addEventListener('abort', cancel, { once: true });
       }
-      return;
-    }
-
-    // mindmap / note：右侧附件面板打开
-    if (source.kind === 'mindmap') {
-      const nodeMatch = /^node:(.+)$/s.exec(source.locator ?? '');
-      const quote = typeof parsed?.text === 'string' ? parsed.text : undefined;
-      if (nodeMatch || quote?.trim()) {
-        const mindmapId = source.sourceId;
-        void import('@/features/mindmap/nodeTargetBridge').then(({ publishMindmapNodeTarget }) =>
-          publishMindmapNodeTarget({ mindmapId, nodeId: nodeMatch?.[1], text: quote }));
-      }
-    }
-    window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-      detail: {
-        id: source.sourceId,
-        // EPUB 是文件资源（file_），面板按文件类型打开
-        type: source.kind === 'epub' || source.kind === 'document' ? 'file' : source.kind,
-        title: source.title || source.sourceId,
-      },
-    }));
-    // 笔记选区带「所在小节」：打开后滚到该标题（编辑器挂载时消费挂起请求）
-    const headingMatch = source.kind === 'note' ? /^heading:(.+)$/s.exec(source.locator ?? '') : null;
-    if (headingMatch && source.sourceId) {
-      const noteId = source.sourceId;
-      const heading = headingMatch[1];
-      void import('@/features/notes/headingTargetBridge').then(({ publishNotesHeadingTarget }) =>
-        publishNotesHeadingTarget({ noteId, heading }));
-    }
-  }, [t]);
-
-  const handleContextRefPreview = useCallback(async (event: Event) => {
-    const customEvent = event as CustomEvent<{
-      resourceId: string;
-      hash: string;
-      typeId: string;
-      path?: string;
-    }>;
-
-    const { resourceId, typeId } = customEvent.detail;
-    console.log('[ChatV2Page] context-ref:preview event received:', customEvent.detail);
-
-    try {
-      // 1. 获取资源的真实 sourceId（resourceId 是 chat_v2 的 res_xxx，不是 VFS sourceId）
-      const resource = await invoke<{
-        id: string;
-        sourceId?: string;
-        sourceTable?: string;
-        resourceType: string;
-        metadata?: { title?: string; name?: string };
-        data?: unknown;
-      } | null>('vfs_get_resource', { resourceId });
-
-      if (!resource) {
-        console.warn('[ChatV2Page] Resource not found:', resourceId);
-        showGlobalNotification('warning', t('contextRef.previewFailedDesc'), t('contextRef.previewFailedTitle'));
-        return;
-      }
-
-      // P0 选区即上下文：selection 引用的 resourceId 指向 retrieval 快照资源，
-      // 真实回链目标在 data.source（kind/sourceId/locator）里，按来源类型路由。
-      if (typeId === 'selection') {
-        await handleSelectionRefPreview(resource.data);
-        return;
-      }
-
-      const sourceId = resource.sourceId;
-      if (!sourceId) {
-        console.warn('[ChatV2Page] Resource has no sourceId:', resourceId);
-        showGlobalNotification('warning', t('contextRef.previewFailedDesc'), t('contextRef.previewFailedTitle'));
-        return;
-      }
-      if (await checkChatVfsFileDeletedOrMissing(sourceId)) {
-        showGlobalNotification(
-          'warning',
-          t('pdfRef.fileDeletedOrMissing', {
-            defaultValue: '原文件已删除或移入回收站，无法打开',
-          }),
-        );
-        return;
-      }
-
-      const displayName = resource.metadata?.title || resource.metadata?.name || '';
-      console.log('[ChatV2Page] Navigating to resource:', { typeId, sourceId, displayName });
-
-      // 2. 统一在右侧面板打开预览（不再跳转离开聊天页面）
-      window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-        detail: {
-          id: sourceId,
-          type: typeId,
-          title: displayName || sourceId,
-        },
-      }));
-      console.log('[ChatV2Page] context-ref:preview -> opened in right panel:', { typeId, sourceId });
     } catch (error) {
+      if (isStale()) return;
       console.error('[ChatV2Page] Failed to handle context-ref:preview:', getErrorMessage(error));
-      showGlobalNotification('error', getErrorMessage(error), t('contextRef.previewFailedTitle'));
+      const message = typeId === 'folder' ? t('dstu:api.folder.getFailed') : t('vfsRef.getRefsFailed');
+      showGlobalNotification('error', message, t('contextRef.previewFailedTitle'));
+    } finally {
+      controller.abort();
+      if (contextPreview.current === controller) contextPreview.current = null;
     }
-  }, [t, handleSelectionRefPreview]);
+  }, [t, beginPreview, setOpenApp, setMobileResourcePanelOpen, toggleCanvasSidebar]);
 
   useEventRegistry([
     {
@@ -589,152 +627,77 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       ? addTypedEventListener('click', (_detail, event) => debugClick(event as unknown as MouseEvent), true, 'document')
       : null;
     const handlePdfRefOpen = async (event: Event) => {
-      const customEvent = event as CustomEvent<{
-        sourceId?: string;
-        pageNumber: number;
-        /** 被引用的原文片段：跳页后在文本层高亮 */
-        quote?: string;
-      }>;
-
+      const customEvent = event as PdfRefOpenEvent;
       const { sourceId: rawSourceId, pageNumber, quote } = customEvent.detail || {};
       console.log('[ChatV2Page] pdf-ref:open received:', customEvent.detail);
       if (!Number.isFinite(pageNumber) || pageNumber <= 0) return;
-
       // 工作台模式下带已知资源 ID 前缀的 PDF 引用由 WorkbenchEventBridge 独占打开
       // （在来源窗旁打开一扇 FilePreviewAppWindow 并带回执跳页），避免再派发
       // CHAT_OPEN_ATTACHMENT_PREVIEW 重复弹出第二扇浮动预览窗。
       if (workbenchBus.isEnabled() && rawSourceId && isKnownResourceId(rawSourceId)) {
+        contextPreview.current?.abort();
         return;
       }
+      const { controller, isStale, watchSource } = customEvent.sourceLookup ?? beginPreview();
 
-      // 用户在学习资源页（笔记来源行「摘自《…》第 N 页」等）：聊天页此时保活隐藏，
-      // 开进聊天右侧面板等于没反应——先校验文件未删除，再就地以标签打开资料并跳页
-      if (
-        rawSourceId &&
-        isKnownResourceId(rawSourceId) &&
-        useViewStore.getState().currentView === 'learning-hub'
-      ) {
-        if (await checkChatVfsFileDeletedOrMissing(rawSourceId)) {
-          showGlobalNotification(
-            'warning',
-            t('pdfRef.fileDeletedOrMissing', {
-              defaultValue: '原文件已删除或移入回收站，无法打开',
-            }),
-          );
-          return;
-        }
-        requestLearningHubIntent(APP_EVENTS.LEARNING_HUB_OPEN_RESOURCE, { dstuPath: `/${rawSourceId}` });
-        requestPdfFocusUntilHandled({ sourceId: rawSourceId, pageNumber, quote });
-        return;
-      }
+      const resolvePdfSourceId = async (requested?: string): Promise<string | null> => {
+        if (requested && isKnownResourceId(requested)) return requested;
 
-      const resolvePdfSourceId = async (requestedSourceId?: string): Promise<string | null> => {
-        // 若已是可识别的资源 ID，直接使用（无需额外解析）
-        if (requestedSourceId && isKnownResourceId(requestedSourceId)) {
-          return requestedSourceId;
-        }
-
-        const sessionId = sessionManager.getCurrentSessionId();
-        if (!sessionId) {
-          console.log('[ChatV2Page] resolvePdfSourceId: no sessionId');
-          return null;
-        }
-        const store = sessionManager.get(sessionId);
-        if (!store) {
-          console.log('[ChatV2Page] resolvePdfSourceId: no store');
-          return null;
-        }
-        const state = store.getState();
-
-        const candidates: Array<{ sourceId: string; score: number; origin: string }> = [];
-        const pushCandidate = (sourceId?: string, score = 0, origin = '') => {
-          if (!sourceId) return;
-          candidates.push({ sourceId, score, origin });
-        };
-
-        // 遍历所有消息，查找 PDF 附件
-        for (const messageId of state.messageOrder) {
-          const message = state.messageMap.get(messageId);
+        // An indexed citation can point to a VFS resource that was never
+        // attached to a message. Never substitute a different PDF for its ID.
+        const sessionId = customEvent.sourceLookup
+          ? customEvent.sourceLookup.sessionId : sessionManager.getCurrentSessionId();
+        const state = sessionId ? sessionManager.peek(sessionId)?.getState() : undefined;
+        const sources = new Set<string>();
+        const resourceIds = new Set<string>();
+        if (requested) resourceIds.add(requested);
+        for (const messageId of state?.messageOrder ?? []) {
+          const message = state?.messageMap.get(messageId);
           if (!message) continue;
-
-          // 1. 先检查 message.attachments（用户上传的附件）
-          const attachments = message.attachments || [];
-          for (const att of attachments) {
-            const name = att.name || '';
-            const mimeType = att.mimeType || '';
-            const isPdf = isPdfByMeta(name, mimeType);
-            if (!isPdf) continue;
-
-            if (requestedSourceId && att.sourceId === requestedSourceId) {
-              console.log('[ChatV2Page] resolvePdfSourceId: matched attachment sourceId', att.sourceId);
-              return att.sourceId;
-            }
-            pushCandidate(att.sourceId, 20, 'attachments');
+          for (const file of message.attachments ?? []) {
+            if (!isPdfByMeta(file.name, file.mimeType)) continue;
+            if (requested && (file.sourceId === requested || file.resourceId === requested || file.id === requested)
+              && file.sourceId) return file.sourceId;
+            if (!requested && file.sourceId) sources.add(file.sourceId);
           }
-
-          // 2. 检查 contextSnapshot.userRefs
-          const contextSnapshot = message._meta?.contextSnapshot;
-          const userRefs = contextSnapshot?.userRefs || [];
-          const fileRefs = userRefs.filter((r: any) => r.typeId === 'file');
-
-          for (const ref of fileRefs) {
-            // 若引用 id 与请求 id 一致（例如 [PDF@res_xxx]），优先解析
-            if (requestedSourceId && ref.resourceId === requestedSourceId) {
-              try {
-                const resource = await invoke<{
-                  id: string;
-                  sourceId?: string;
-                  resourceType: string;
-                  metadata?: { mimeType?: string; name?: string };
-                } | null>('vfs_get_resource', { resourceId: ref.resourceId });
-                if (resource && isPdfByMeta(resource.metadata?.name, resource.metadata?.mimeType)) {
-                  console.log('[ChatV2Page] resolvePdfSourceId: matched userRef resourceId -> sourceId', resource.sourceId);
-                  pushCandidate(resource.sourceId, 90, 'userRefs:resourceId');
-                }
-              } catch {
-                // ignore
-              }
-            }
-
-            try {
-              const resource = await invoke<{
-                id: string;
-                sourceId?: string;
-                resourceType: string;
-                metadata?: { mimeType?: string; name?: string };
-              } | null>('vfs_get_resource', { resourceId: ref.resourceId });
-              if (!resource) continue;
-
-              const isPdf = isPdfByMeta(resource.metadata?.name, resource.metadata?.mimeType);
-              if (!isPdf) continue;
-
-              if (requestedSourceId && resource.sourceId === requestedSourceId) {
-                console.log('[ChatV2Page] resolvePdfSourceId: matched userRef sourceId', resource.sourceId);
-                pushCandidate(resource.sourceId, 95, 'userRefs:sourceId');
-                continue;
-              }
-
-              pushCandidate(resource.sourceId, 10, 'userRefs');
-            } catch {
-              // ignore
-            }
+          if (requested) continue;
+          for (const ref of message._meta?.contextSnapshot?.userRefs ?? []) {
+            if (ref.typeId === 'file' || ref.typeId === 'textbook') resourceIds.add(ref.resourceId);
           }
         }
 
-        const sorted = candidates.sort((a, b) => b.score - a.score);
-        if (sorted.length > 0) {
-          console.log('[ChatV2Page] resolvePdfSourceId: picked candidate', sorted[0]);
-          return sorted[0].sourceId;
+        // Older [PDF:N] links omit the source. Only a unique document can
+        // identify the page, even if it appears in several messages.
+        if (sources.size > 1) return null;
+        for (const resourceId of resourceIds) {
+          if (isStale()) return null;
+          try {
+            const resource = await invoke<{
+              sourceId?: string;
+              type?: string;
+              metadata?: { mimeType?: string; name?: string };
+            } | null>('vfs_get_resource', { resourceId });
+            if (resource?.sourceId && (resource.type === 'textbook' || resource.type === 'pdf'
+              || isPdfByMeta(resource.metadata?.name, resource.metadata?.mimeType)
+              || (requested && resource.type === 'file' && !resource.metadata?.mimeType))) {
+              sources.add(resource.sourceId);
+            }
+          } catch (error) {
+            console.warn('[ChatV2Page] Failed to resolve PDF:', getErrorMessage(error));
+            return null;
+          }
+          if (sources.size > 1) return null;
         }
-
-        console.log('[ChatV2Page] resolvePdfSourceId: no PDF found');
-        return null;
+        return sources.values().next().value ?? null;
       };
 
       // Defer preview state changes until after the citation click handler releases the main thread.
       await new Promise<void>(resolve => setTimeout(resolve, 0));
+      if (isStale()) return controller.abort();
       const sourceId = (await resolvePdfSourceId(rawSourceId)) || undefined;
+      if (isStale()) return controller.abort();
       if (!sourceId) {
+        controller.abort();
         showGlobalNotification(
           'warning',
           t('pdfRef.openFailedTitle'),
@@ -743,14 +706,20 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         return;
       }
 
+      if (workbenchBus.isEnabled() && isKnownResourceId(sourceId)) {
+        // Give the workbench its normal file-opening event with the resolved
+        // source, preserving the originating window and text highlight.
+        controller.abort();
+        dispatchOpenPdfRef(sourceId, pageNumber, quote, customEvent.detail.sourceWindowId);
+        return;
+      }
+
       try {
-        if (await checkChatVfsFileDeletedOrMissing(sourceId)) {
-          showGlobalNotification(
-            'warning',
-            t('pdfRef.fileDeletedOrMissing', {
-              defaultValue: '原文件已删除或移入回收站，无法打开',
-            }),
-          );
+        watchSource(sourceId);
+        if (!await canOpenFile(sourceId, controller) || isStale()) return;
+        if (useViewStore.getState().currentView === 'learning-hub') {
+          requestLearningHubIntent(APP_EVENTS.LEARNING_HUB_OPEN_RESOURCE, { dstuPath: `/${sourceId}` });
+          requestPdfFocusUntilHandled({ sourceId, pageNumber, quote, isStale });
           return;
         }
         const dstuPath = sourceId.startsWith('/') ? sourceId : `/${sourceId}`;
@@ -776,6 +745,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
             pageNumber,
             quote,
             targetScopeId: CHAT_PANEL_PDF_FOCUS_SCOPE,
+            isStale: beginPreview(sourceId).isStale,
           });
           return;
         }
@@ -802,7 +772,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       offDebugClick?.();
       offPdfRefOpen();
     };
-  }, [t]);
+  }, [t, beginPreview, canOpenFile]);
 
   // 🆕 媒体时间戳引用 [媒体@id:mm:ss]（聊天徽章 / 笔记锚点）→ 打开音视频并跳到该时间
   // 工作台壳由 WorkbenchEventBridge 独占处理（开 file 资源窗）：两边都处理会让
@@ -810,8 +780,9 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   useEffect(() => {
     const handleMediaRefOpen = async (detail: MediaRefOpenDetail | undefined) => {
       if (workbenchBus.isEnabled()) return;
-      const { resourceId, seconds } = detail ?? {};
-      if (!resourceId || typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
+      const { resourceId: rawId, seconds } = detail ?? {};
+      const resourceId = normalizeResourceInstanceKey(rawId);
+      if (!rawId || !resourceId || typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
         return;
       }
       // 仅在聊天页时由这里处理；其它视图（学习资源页、闪卡、笔记等）由 App 统一在
@@ -819,15 +790,19 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       if (useViewStore.getState().currentView !== 'chat-v2') return;
       // 聊天页：右侧附件面板打开（与 PDF 引用同一通道），面板实例带专属 focusScopeId。
       // 文件名通常已被徽章解析并缓存，这里取到即用于面板标题。
+      const { controller, isStale } = beginPreview(resourceId);
+      // The generic cold-start request must not be claimed by another player
+      // while we resolve the title. Rebind it to the chat panel once opened.
+      clearPendingMediaFocus(rawId);
       const title = (await resolveMediaResourceName(resourceId)) || t('learningHub:mediaRef.unknownMedia');
+      if (isStale()) return;
+      if (!await canOpenFile(resourceId, controller) || isStale()) return;
       window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
         detail: { id: resourceId, type: 'file', title },
       }));
-      requestMediaFocusUntilHandled({
-        resourceId,
-        seconds,
-        targetScopeId: CHAT_PANEL_PDF_FOCUS_SCOPE,
-      });
+      const focus = { targetScopeId: CHAT_PANEL_PDF_FOCUS_SCOPE, isStale: beginPreview(resourceId).isStale };
+      rememberPendingMediaFocus(resourceId, seconds, focus);
+      requestMediaFocusUntilHandled({ resourceId, seconds, ...focus });
     };
     return addTypedEventListener<MediaRefOpenDetail>(
       MEDIA_REF_OPEN_EVENT,
@@ -835,15 +810,10 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       undefined,
       'document',
     );
-  }, [t]);
+  }, [t, beginPreview, canOpenFile]);
 
   // ========== P1-07: 命令面板 CHAT_* 事件监听 ==========
-  // 获取当前会话 store 的辅助函数
-  const getCurrentStore = useCallback(() => {
-    const sessionId = currentSessionIdRef.current;
-    if (!sessionId) return null;
-    return sessionManager.get(sessionId);
-  }, []);
+  const hasTriedAutoCreate = useRef(false);
 
   // 注册命令面板事件监听
   useCommandEvents(
@@ -857,10 +827,13 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
           onEarlyNewSessionIntent?.();
           return;
         }
-        // 事件已被直接消费：清掉握手挂起意图，避免就绪后重复创建
-        invalidatePendingChatNavigation();
+        const prefill = takeNewSessionPrefill();
+        if (!prefill) invalidatePendingChatNavigation();
+        pendingNavigation.current = null;
+        hasTriedAutoCreate.current = true;
         onBeforeSessionReveal?.();
-        createSession(useStudySpaceStore.getState().activeSpaceId ?? undefined);
+        if (prefill) return createSession(useStudySpaceStore.getState().activeSpaceId ?? undefined, prefill);
+        return createSession(useStudySpaceStore.getState().activeSpaceId ?? undefined);
       },
       // P1-06: 新建分析会话
       [COMMAND_EVENTS.CHAT_NEW_ANALYSIS_SESSION]: () => {
@@ -969,11 +942,11 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
           showGlobalNotification('info', t('commands.copyLastEmpty'));
           return;
         }
-        // 与消息级复制一致：取显示中的变体块，content 优先、thinking/mcp_tool 兜底
+        // 只复制当前显示变体的正文，思考和工具调用不作为回复内容。
         const blocks = state
           .getDisplayBlockIds(lastAssistantId)
           .map((blockId) => state.blocks.get(blockId))
-          .filter((block): block is NonNullable<typeof block> => Boolean(block));
+          .filter((block): block is NonNullable<typeof block> => block?.messageId === lastAssistantId);
         const text = extractMessageContentFromBlocks(blocks);
         if (!text) {
           showGlobalNotification('info', t('commands.copyLastEmpty'));
@@ -1020,18 +993,40 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     true // 始终启用监听
   );
 
-  // 监听外部预填充输入框事件
   useEffect(() => {
-    return addTypedEventListener<{ content: string; autoSend?: boolean; handoff?: unknown }>('CHAT_V2_SET_INPUT', (detail) => {
-      const { content, handoff } = detail ?? {};
-      if (!content || handoff) return;
+    const pending = waitingForDraft.current;
+    if (!pending || pending.sessionId === currentSessionId) return;
+    stopWaiting();
+    if (pending.placeholderScope && currentSessionId
+      && sessionManager.getCurrentSessionId() === currentSessionId
+      && getStoredDraftSessionId(pending.placeholderScope) === currentSessionId) {
+      handleSetInput({ content: pending.content, appendToDraft: true });
+    }
+  }, [currentSessionId, handleSetInput, stopWaiting]);
 
-      const store = getCurrentStore();
-      if (store) {
-        invalidatePendingChatPrefill();
-        store.getState().setInputValue(content);
-        console.log('[ChatV2Page] Input bar content pre-filled');
-      }
-    });
-  }, [getCurrentStore]);
+  useEffect(() => {
+    const unsubscribe = addTypedEventListener<ChatV2SetInputDetail>('CHAT_V2_SET_INPUT', handleSetInput);
+    return () => {
+      stopWaiting();
+      unsubscribe();
+    };
+  }, [handleSetInput, stopWaiting]);
+
+  // 首次挂载即就绪时也要先注册所有监听，再重放导航，最后才尝试自动新建。
+  useEffect(() => {
+    if (isInitialLoading) return;
+    return markChatPageReady();
+  }, [isInitialLoading]);
+
+  // 🔧 保底：初始加载完成后如果仍然没有会话（如 loadSessions 中自动创建失败），再次尝试创建
+  useEffect(() => {
+    if (isInitialLoading || hasTriedAutoCreate.current) return;
+    // Only the first settled startup state needs this fallback. Clearing a
+    // removed conversation later already has a replacement request in flight.
+    hasTriedAutoCreate.current = true;
+    if (!currentSessionId) {
+      console.log('[ChatV2Page] No session after initial load, auto-creating...');
+      createSession();
+    }
+  }, [isInitialLoading, currentSessionId, createSession]);
 }

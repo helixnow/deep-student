@@ -10,6 +10,7 @@
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { DESKTOP_NAME_MAX_LENGTH } from '../core/persistedSettings';
 import { StatusBarMenu } from './StatusBarMenu';
 import { persistDesktopName, useDesktopName } from './desktopNameStore';
@@ -83,8 +84,11 @@ export const StatusBarBrandMenu: React.FC<StatusBarBrandMenuProps> = ({
             onKeyDown={(e) => {
               // 输入框内按键（含 ↑↓/Home/End/Esc）不进菜单漫游焦点与关闭链
               e.stopPropagation();
+              if (isComposingKeyEvent(e.nativeEvent)) return;
               if (e.key === 'Escape') {
                 e.preventDefault();
+                e.currentTarget.closest('[role="menu"]')
+                  ?.querySelector<HTMLElement>('[data-testid="wb-menubar-brand-rename"]')?.focus();
                 setRenaming(false);
               }
             }}

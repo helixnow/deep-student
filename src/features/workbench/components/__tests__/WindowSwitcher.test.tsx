@@ -11,9 +11,15 @@ import type { AppDefinition, AppWindowProps } from '../../core/types';
 import { appRegistry } from '../../core/appRegistry';
 import { useWindowStore } from '../../core/windowStore';
 import { useWorkbenchOverlay } from '../../core/shortcuts';
+import { useWorkbenchShortcuts } from '../../hooks/useWorkbenchShortcuts';
 import { WindowSwitcher } from '../WindowSwitcher';
 
 const NullApp: React.FC<AppWindowProps> = () => null;
+
+function KeyboardSwitcher() {
+  useWorkbenchShortcuts();
+  return <WindowSwitcher />;
+}
 
 function makeApp(typeId: string, over?: Partial<AppDefinition>): AppDefinition {
   return {
@@ -75,6 +81,37 @@ afterEach(() => {
 });
 
 describe('会话渲染', () => {
+  it('同一毫秒打开多窗或刚最小化前窗，Ctrl+Tab 都能从当前焦点切到相邻实例', () => {
+    vi.useFakeTimers();
+    const a = openWin('chat', 'a', 'A');
+    const b = openWin('chat', 'b', 'B');
+    render(<KeyboardSwitcher />);
+    fireEvent.keyDown(window, { key: 'Tab', ctrlKey: true });
+    fireEvent.keyUp(window, { key: 'Control' });
+    expect(useWindowStore.getState().focusStack.at(-1)).toBe(a);
+    act(() => { useWindowStore.getState().minimizeWindow(a); });
+    expect(useWindowStore.getState().focusStack.at(-1)).toBe(b);
+    fireEvent.keyDown(window, { key: 'Tab', ctrlKey: true });
+    fireEvent.keyUp(window, { key: 'Control' });
+    expect(useWindowStore.getState().focusStack.at(-1)).toBe(a);
+  });
+
+  it('切换器打开后模态框接管按键，H 和松开 Ctrl 不操作后台窗口', () => {
+    const a = openWin('chat', 'a', 'A');
+    const b = openWin('chat', 'b', 'B');
+    render(<KeyboardSwitcher />);
+    openSession([b, a], 1);
+    render(<div role="dialog" aria-modal="true"><button>Cancel</button></div>);
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    cancel.focus();
+    fireEvent.keyDown(cancel, { key: 'h', code: 'KeyH', ctrlKey: true });
+    fireEvent.keyUp(cancel, { key: 'Control' });
+    expect(useWindowStore.getState().transientPhases?.[a]).not.toBe('minimizing');
+    expect(useWindowStore.getState().focusStack.at(-1)).toBe(b);
+    expect(useWorkbenchOverlay.getState().switcherOpen).toBe(false);
+    expect(cancel).toHaveFocus();
+  });
+
   it('会话未开启时不渲染', () => {
     render(<WindowSwitcher />);
     expect(rootEl()).toBeNull();
@@ -91,6 +128,7 @@ describe('会话渲染', () => {
     expect(options[0].id).toBe(`wb-switcher-item-${b}`);
     expect(options[1].id).toBe(`wb-switcher-item-${a}`);
     expect(options[1]).toHaveAttribute('aria-selected', 'true');
+    expect(options[1]).toHaveAccessibleName('会话 A');
     expect(options[0]).toHaveAttribute('aria-selected', 'false');
     expect(screen.getByRole('listbox')).toHaveAttribute(
       'aria-activedescendant',
@@ -325,6 +363,43 @@ describe('可选窗口内容缩略', () => {
 });
 
 describe('进阶肌肉记忆快捷键（Q / H / ↓）与底部微提示', () => {
+  it('Q 等待关闭确认时继续切换，确认完成后保留最新高亮的实例', async () => {
+    let confirm!: (ok: boolean) => void;
+    appRegistry.register(makeApp('delayed-close', {
+      canClose: () => new Promise<boolean>((resolve) => { confirm = resolve; }),
+    }));
+    const a = openWin('delayed-close', 'a');
+    const b = openWin('files', 'b');
+    const c = openWin('files', 'c');
+    render(<KeyboardSwitcher />);
+    openSession([a, b, c], 0);
+    await act(async () => { fireEvent.keyDown(window, { key: 'q', ctrlKey: true }); });
+    fireEvent.keyDown(window, { key: 'Tab', ctrlKey: true });
+    await act(async () => { confirm(true); });
+    expect(screen.getByRole('listbox')).toHaveAttribute('aria-activedescendant', `wb-switcher-item-${b}`);
+    fireEvent.keyUp(window, { key: 'Control' });
+    expect(useWindowStore.getState().focusStack.at(-1)).toBe(b);
+  });
+
+  it('关闭全部逐窗询问，取消的一窗保留，其余继续处理', async () => {
+    let confirm!: (ok: boolean) => void;
+    const canClose = vi.fn((key: string | null) => key === 'first'
+      ? new Promise<boolean>((resolve) => { confirm = resolve; })
+      : true);
+    appRegistry.register(makeApp('bulk-close', { canClose }));
+    const a = openWin('bulk-close', 'first');
+    const b = openWin('bulk-close', 'second');
+    render(<KeyboardSwitcher />);
+    await act(async () => {
+      fireEvent.keyDown(window, { key: 'w', code: 'KeyW', ctrlKey: true, altKey: true, shiftKey: true });
+    });
+    expect(canClose).toHaveBeenCalledTimes(1);
+    await act(async () => { confirm(false); });
+    expect(canClose).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(useWindowStore.getState().windows[b]).toBeUndefined());
+    expect(useWindowStore.getState().focusStack).toEqual([a]);
+  });
+
   it('底部渲染 Q / H / ↓ 轻量快捷键微提示', () => {
     const a = openWin('chat', 'a', '会话 A');
     render(<WindowSwitcher />);

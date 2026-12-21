@@ -142,8 +142,10 @@ async function mountHost() {
     const operation = handle.children[1];
     if (keyboard) fireEvent.keyDown(operation, { key: 'Enter' });
     else {
-      fireEvent.pointerDown(operation, { clientX: 10, clientY: 75, button: 0 });
-      fireEvent.pointerUp(operation, { clientX: 10, clientY: 75, button: 0 });
+      const { left, top, width, height } = operation.getBoundingClientRect();
+      const point = { clientX: left + width / 2, clientY: top + height / 2, button: 0 };
+      fireEvent.pointerDown(operation, point);
+      fireEvent.pointerUp(operation, point);
     }
   };
   return { ref, view, open };
@@ -213,10 +215,25 @@ function expectKeyboardNavigation(menu: HTMLElement, view: ProseView, desktop: b
 }
 
 async function desktopTarget(at: string) {
+  // Desktop golden covers the side gutter. Give the two 26px controls their
+  // own bounds in a right-hand editor pane, not the entire paragraph's rect.
+  // CrepeEditor.blockMenu.host.test.tsx covers the narrow-gutter fallback.
+  const grip = 644;
+  vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+    const base = rect(TOPS[this.textContent ?? ''] ?? 200);
+    const bounds = (left: number, width: number) => ({ ...rect(TOPS[handleAt]), x: left, left, right: left + width, width });
+    if (this.classList.contains('milkdown-block-handle')) return bounds(grip - 26, 52);
+    if (this.classList.contains('operation-item')) return bounds(this.previousElementSibling ? grip : grip - 26, 26);
+    if (this.closest('.ProseMirror')) return { ...base, left: grip + 32, x: grip + 32, right: grip + 32 + base.width };
+    return base;
+  });
   handleAt = at;
   const host = await mountHost();
   host.open();
   const dom = desktopDom()!;
+  const menu = desktopMenu()!;
+  expect(parseFloat(menu.style.left) + menu.getBoundingClientRect().width + 8).toBe(grip);
+  expect(parseFloat(menu.style.top)).toBe(TOPS[at]);
   cleanup();
   handleAt = at;
   const keyed = await mountHost();

@@ -70,19 +70,19 @@ export const InlineProgress: React.FC<{
   const pctFail = (failed / total) * 100;
 
   return (
-    <div className="flex items-center gap-2.5">
-      <div className={`wb-at-progress-track w-[80px] h-1.5 bg-muted/30 rounded-full overflow-hidden flex flex-shrink-0${active ? ' wb-at-progress-active' : ''}`}>
-        <div
+    <span className="flex min-w-0 items-center gap-2.5">
+      <span className={`wb-at-progress-track w-[80px] h-1.5 bg-muted/30 rounded-full overflow-hidden flex min-w-0${active ? ' wb-at-progress-active' : ''}`}>
+        <span
           className={`h-full ${active ? 'bg-info/75' : 'bg-success/60'} wb-at-progress-fill`}
           style={{ width: `${pctDone}%` }}
         />
         {pctFail > 0 && (
-          <div className="h-full bg-warning/60 wb-at-progress-fill" style={{ width: `${pctFail}%` }} />
+          <span className="h-full bg-warning/60 wb-at-progress-fill" style={{ width: `${pctFail}%` }} />
         )}
-      </div>
+      </span>
       <span className="font-mono text-xs text-muted-foreground tabular-nums flex-shrink-0">
         {completed}/{total}
       </span>
-    </div>
+    </span>
   );
 };

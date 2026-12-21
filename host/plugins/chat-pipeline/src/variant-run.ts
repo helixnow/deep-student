@@ -7,6 +7,7 @@ import {
   ChatV2Error, StreamGuard, type ChatMessage, type ChatV2State, type SharedContext, type Variant, type ContextSnapshot,
 } from '../../chat/api.ts';
 import type { ApiConfig } from '../../llm/api.ts';
+import type { SendContextRef } from '../../../../contracts/ipc/generated/_shared.ts';
 import { CommandError, type WindowRef } from '../../../kernel/api.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { PipelineSendRequest, VariantRetrySpec } from '../api.ts';
@@ -19,7 +20,10 @@ import type { ToolFacePrefixSnapshot } from './tool-face.ts';
 import { buildReplaySkillPayloadSnapshot } from './persistence.ts';
 import { accumulate, hasTokens, toWireTokenUsage, zero } from './token-usage.ts';
 import type { VariantDependencies, VariantExecution } from './variant-run-ports.ts';
-import { saveMultiVariantResults, updateVariantAfterRetry } from './variant-run-persist.ts';
+import {
+  captureRetry, reserveParallel, saveMultiVariantResults, updateVariantAfterRetry, variantEndQueue,
+  type VariantReservation,
+} from './variant-run-persist.ts';
 import { runVariant } from './variant-run-single.ts';
 
 export {
@@ -30,6 +34,13 @@ export {
 const optionString = (value: string | null | undefined) => value == null ? 'None' : `Some(${JSON.stringify(value)})`;
 const DEFAULT_MAX_VARIANTS = 10;
 
+/** Compilation and tool dispatch can reject outside the stream adapter's error path. */
+function finishRejectedVariant(ctx: VariantExecution, error: unknown): void {
+  if (ctx.status() !== 'pending' && ctx.status() !== 'streaming') return;
+  if (ctx.isCancelled() || (error instanceof ChatV2Error && error.kind === 'Cancelled')) ctx.cancel();
+  else ctx.fail(errorMessage(error));
+}
+
 export class VariantPipeline {
   private readonly deps: VariantDependencies;
   constructor(deps: VariantDependencies) { this.deps = deps; }
@@ -39,13 +50,19 @@ export class VariantPipeline {
     state: ChatV2State | null, label: string, untracked: string): Promise<void> {
     const { log } = this.deps;
     const settled = await Promise.allSettled(contexts.map(ctx => {
-      const task = run(ctx).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
+      const task = run(ctx).then(() => ({ ok: true as const }), (error: unknown) => {
+        finishRejectedVariant(ctx, error);
+        return { ok: false as const, error };
+      });
       if (state !== null) return state.spawnTracked(task);
       log.warn(untracked);
       return task;
     }));
     settled.forEach((outcome, index) => {
       const ctx = contexts[index]!;
+      // Stop may have arrived after this stream's last chunk, while we were
+      // still waiting for another model. Resolve it before selecting a result.
+      if (ctx.isCancelled() && ctx.status() !== 'cancelled') ctx.cancel();
       if (outcome.status === 'rejected') {
         log.error(`[ChatV2::pipeline] ${label} ${ctx.variantId()} task panicked: ${errorMessage(outcome.reason)}`);
         ctx.fail(`Task panicked: ${errorMessage(outcome.reason)}`);
@@ -62,17 +79,35 @@ export class VariantPipeline {
     if (prefixes.length > 0) this.deps.toolFace.converge(sessionId, prefixes);
   }
 
-  /** multi_variant.rs:337 register_existing_token(`${session}:${variant}`, ctx.cancel_token()). */
-  private registerVariantCancel(state: ChatV2State | null, key: string, ctx: VariantExecution): void {
-    if (state === null) return;
-    state.registerExistingToken(key, ctx.cancelController());
-    this.deps.log.debug(`[ChatV2::pipeline] Registered cancel token for variant: ${key}`);
+  private async resolveModels(modelIds: string[], maxVariants: number): Promise<[string, string][]> {
+    const { log } = this.deps;
+    if (modelIds.length > maxVariants) {
+      throw new ChatV2Error('LimitExceeded', `Variant count ${modelIds.length} exceeds maximum allowed ${maxVariants}`);
+    }
+    if (modelIds.length === 0) throw new ChatV2Error('Other', 'No model IDs provided');
+    let configs: ApiConfig[];
+    try { configs = await this.deps.llm.getApiConfigs(); }
+    // AppError Display is its message (models.rs:1038); CommandError.message is the JSON-encoded value.
+    catch (error) {
+      throw new ChatV2Error('Other', `Failed to get API configs: ${errorMessage(error instanceof CommandError ? error.value : error)}`);
+    }
+    const byId = new Map(configs.map(config => [config.id, config]));
+    return modelIds.map(id => {
+      const config = byId.get(id);
+      if (config !== undefined) return [config.model, config.id];
+      if (isConfigIdFormat(id)) {
+        log.warn(`[ChatV2::pipeline] Config not found for id and id is a config format, using empty display name: ${id}`);
+        return ['', id];
+      }
+      log.warn(`[ChatV2::pipeline] Config not found for id: ${id}, using as model name`);
+      return [id, id];
+    });
   }
 
   /** multi_variant.rs:86 execute_multi_variant */
   async executeMultiVariant(window: WindowRef, request: PipelineSendRequest, modelIds: string[], cancellation: AbortSignal,
     state: ChatV2State | null): Promise<string> {
-    const { log, owner } = this.deps;
+    const { log } = this.deps;
     const started = performance.now();
     const sessionId = request.sessionId;
     const userContent = request.content;
@@ -90,36 +125,29 @@ export class VariantPipeline {
       options.visionQuality = auto;
     }
     const maxVariants = options.maxVariantsPerMessage ?? DEFAULT_MAX_VARIANTS;
-    if (modelIds.length > maxVariants) {
-      throw new ChatV2Error('LimitExceeded', `Variant count ${modelIds.length} exceeds maximum allowed ${maxVariants}`);
-    }
-    if (modelIds.length === 0) throw new ChatV2Error('Other', 'No model IDs provided');
-    let configs: ApiConfig[];
-    try { configs = await this.deps.llm.getApiConfigs(); }
-    // AppError Display is its message (models.rs:1038); CommandError.message is the JSON-encoded value.
-    catch (error) {
-      throw new ChatV2Error('Other', `Failed to get API configs: ${errorMessage(error instanceof CommandError ? error.value : error)}`);
-    }
-    const byId = new Map(configs.map(config => [config.id, config]));
-    const resolved: [string, string][] = modelIds.map(id => {
-      const config = byId.get(id);
-      if (config !== undefined) return [config.model, config.id];
-      if (isConfigIdFormat(id)) {
-        log.warn(`[ChatV2::pipeline] Config not found for id and id is a config format, using empty display name: ${id}`);
-        return ['', id];
-      }
-      log.warn(`[ChatV2::pipeline] Config not found for id: ${id}, using as model name`);
-      return [id, id];
-    });
-    log.info(`[ChatV2::pipeline] execute_multi_variant: session=${sessionId}, models=${JSON.stringify(resolved.map(([model]) => model))}, content_len=${utf8ByteLength(userContent)}`);
     const userMessageId = request.userMessageId ?? `msg_${globalThis.crypto.randomUUID()}`;
     const assistantMessageId = request.assistantMessageId ?? `msg_${globalThis.crypto.randomUUID()}`;
     const emitter = this.deps.windowEmitter(window, sessionId, options.streamGeneration == null ? null : Number(options.streamGeneration));
+    const ends = variantEndQueue(this.deps, emitter);
+    const controller = new AbortController();
+    const forward = () => controller.abort();
+    if (cancellation.aborted) forward(); else cancellation.addEventListener('abort', forward, { once: true });
+    const guards: StreamGuard[] = [];
+    let reserved: VariantReservation | null = null;
+    let completed = false;
     try {
+      const checkEdit = options.skipUserMessageSave && options.streamGeneration != null
+        && !options.targetVariantId && !request.retrySourceUserId && request.userMessageId
+        ? this.deps.history.captureEditSource(sessionId, request.userMessageId) : undefined;
+      emitter.emitStreamStart(assistantMessageId, null);
+      if (options.targetVariantId) {
+        reserved = captureRetry(this.deps, sessionId, assistantMessageId, [options.targetVariantId]);
+      }
+      const resolved = await this.resolveModels(modelIds, maxVariants);
+      log.info(`[ChatV2::pipeline] execute_multi_variant: session=${sessionId}, models=${JSON.stringify(resolved.map(([model]) => model))}, content_len=${utf8ByteLength(userContent)}`);
       log.info(`[ChatV2::pipeline] Tool-based retrieval mode (multi-variant): skipping shared pre-call retrievals for session=${sessionId}`);
       const shared: SharedContext = {};
       log.debug('[ChatV2::pipeline] Shared retrievals completed: has_sources=false');
-      emitter.emitStreamStart(assistantMessageId, null);
       const baseOptions = structuredClone(options);
       if (resolved[0] !== undefined) { baseOptions.modelId = resolved[0][1]; baseOptions.model2OverrideId = resolved[0][1]; }
       const temp = new PipelineContext({ ...request, userMessageId, assistantMessageId, options: baseOptions });
@@ -127,21 +155,6 @@ export class VariantPipeline {
       await freezeExecutionContext(temp, this.deps.llm, this.deps.ocr, () => buildCanonicalCurrentContent(temp, null), log);
       const canonical = structuredClone(temp.canonicalContent);
       temp.executionSnapshot = null;
-      if (!(options.skipUserMessageSave ?? false)) {
-        try {
-          const conn = this.deps.connection();
-          const user = owner.buildUserMessage({ id: userMessageId, sessionId, content: userContent,
-            attachments: [], contextSnapshot: structuredClone(temp.contextSnapshot), canonicalContent: canonical,
-            executionSnapshot: null, timestamp: Date.now() });
-          if (options.userMessageOrigin != null) { user.message._meta ??= {}; user.message._meta.inboundOrigin = structuredClone(options.userMessageOrigin); }
-          owner.createMessageWithConn(conn, user.message);
-          owner.createBlockWithConn(conn, user.block);
-          log.info(`[ChatV2::pipeline] Multi-variant: User message saved immediately: id=${userMessageId}`);
-        } catch (error) { log.warn(`[ChatV2::pipeline] Multi-variant: Failed to save user message immediately: ${errorMessage(error)}`); }
-      }
-      const controller = new AbortController();
-      const forward = () => controller.abort();
-      if (cancellation.aborted) forward(); else cancellation.addEventListener('abort', forward, { once: true });
       const manager = this.deps.createManager(controller);
       const contexts: [VariantExecution, string][] = [];
       for (const [model, configId] of resolved) {
@@ -149,7 +162,7 @@ export class VariantPipeline {
         // on the first stream so client and persisted variants stay aligned.
         const variantId = (contexts.length === 0 ? options.targetVariantId : null)
           ?? `var_${globalThis.crypto.randomUUID()}`;
-        const ctx = manager.createVariant(variantId, model, assistantMessageId, shared, emitter);
+        const ctx = manager.createVariant(variantId, model, assistantMessageId, shared, emitter, ends.record);
         ctx.setConfigId(configId);
         const variantOptions = structuredClone(options);
         variantOptions.modelId = configId; variantOptions.model2OverrideId = configId;
@@ -157,7 +170,10 @@ export class VariantPipeline {
         freeze.initContextSnapshot(log);
         await freezeExecutionContext(freeze, this.deps.llm, this.deps.ocr, () => buildCanonicalCurrentContent(freeze, null), log);
         ctx.setMeta({ executionSnapshot: freeze.executionSnapshot });
-        this.registerVariantCancel(state, `${sessionId}:${variantId}`, ctx);
+        if (state !== null) {
+          const key = `${sessionId}:${variantId}`;
+          guards.push(new StreamGuard(state, key, state.registerExistingTokenOwned(key, ctx.cancelController())));
+        }
         contexts.push([ctx, configId]);
       }
       const skeletonVariants = contexts.map(([ctx]) => {
@@ -169,21 +185,26 @@ export class VariantPipeline {
       });
       const runtime = buildReplaySkillPayloadSnapshot(options);
       const skeleton: ChatMessage = { id: assistantMessageId, sessionId, role: 'assistant', blockIds: [], timestamp: Date.now(),
+        ...(request.retrySourceUserId ? { parentId: request.retrySourceUserId } : {}),
         _meta: { chatParams: { reasoningEffort: options.reasoningEffort ?? null, thinkingBudget: options.thinkingBudget ?? null,
           multiVariantMode: true }, ...(runtime === null ? {} : { skillRuntimeBefore: runtime, skillRuntimeAfter: runtime }) },
         activeVariantId: skeletonVariants[0]?.id ?? null, variants: skeletonVariants, sharedContext: structuredClone(shared) };
-      try {
-        if (!options.targetVariantId) {
-          owner.createMessageWithConn(this.deps.connection(), skeleton);
-          log.info(`[ChatV2::pipeline] Persisted skeleton assistant message: id=${assistantMessageId}, variants=${contexts.length}`);
-        }
-      } catch (error) { log.warn(`[ChatV2::pipeline] Failed to persist skeleton assistant message (non-fatal): ${errorMessage(error)}`); }
+      // Scoped stop must see every reservation before variant_start. A rejected
+      // reservation cannot safely be recreated once the streams have completed.
+      reserved = reserveParallel(this.deps, skeleton, reserved, userMessageId, userContent, options, temp.contextSnapshot, canonical, checkEdit);
       const contextRefs = structuredClone(request.userContextRefs ?? []);
       const baseline = this.deps.toolFace.load(sessionId);
       const metas = new Map(contexts.map(([ctx]) => [ctx.variantId(), ctx.getMeta()]));
       const configIds = new Map(contexts.map(([ctx, configId]) => [ctx.variantId(), configId]));
+      // Wake/goal steering only saves an assistant skeleton. Its generated
+      // placeholder ID must not claim the previous turn's user as its own.
+      const hasSourceUser = !options.skipUserMessageSave
+        || Boolean(request.userMessageId || request.retrySourceUserId || options.targetVariantId);
+      const reservation = reserved;
+      const historyBatch = {};
       await this.joinVariants(contexts.map(([ctx]) => ctx), ctx => runVariant(this.deps, ctx, configIds.get(ctx.variantId())!,
-        metas.get(ctx.variantId()) ?? null, options, userContent, sessionId, shared, structuredClone(contextRefs), baseline, window),
+        metas.get(ctx.variantId()) ?? null, options, userContent, sessionId, shared, structuredClone(contextRefs), baseline, window,
+        hasSourceUser, reservation, historyBatch),
       state, 'Variant', '[ChatV2::pipeline] spawn_tracked unavailable, using untracked tokio::spawn for variant task');
       this.converge(sessionId, contexts.map(([ctx]) => ctx));
       const active = manager.getFirstSuccess();
@@ -193,24 +214,23 @@ export class VariantPipeline {
         snapshot = { userRefs: temp.contextSnapshot.userRefs, retrievalRefs: [] };
         log.debug(`[ChatV2::pipeline] Multi-variant context snapshot: user_refs=${snapshot.userRefs!.length}, retrieval_refs=0`);
       }
-      let saveError: unknown = null;
-      try {
-        saveMultiVariantResults(this.deps, sessionId, userMessageId, assistantMessageId, userContent, options, shared,
-          contexts.map(([ctx]) => ctx), active, snapshot, canonical);
-      } catch (error) { saveError = error; }
-      if (state !== null) {
-        for (const [ctx] of contexts) state.removeStream(`${sessionId}:${ctx.variantId()}`);
-        log.debug(`[ChatV2::pipeline] Cleaned up ${contexts.length} variant cancel tokens`);
+      saveMultiVariantResults(this.deps, reserved, options, shared, contexts.map(([ctx]) => ctx), active, snapshot);
+      reserved = null;
+      ends.publish();
+      // A scoped stop does not cancel a successful sibling. getFirstSuccess()
+      // can also return a fallback for display when no variant succeeded.
+      if (cancellation.aborted || contexts.every(([ctx]) => ctx.status() === 'cancelled')) {
+        throw new ChatV2Error('Cancelled');
       }
-      cancellation.removeEventListener('abort', forward);
-      if (saveError !== null) {
-        emitter.emitStreamError(assistantMessageId, errorMessage(saveError));
-        throw saveError;
+      if (manager.successCount() === 0) {
+        const failure = contexts.find(([ctx]) => ctx.status() === 'error')?.[0].error();
+        throw new ChatV2Error('Llm', failure ?? 'No model returned a successful reply. Please try again.');
       }
       const duration = Math.floor(performance.now() - started);
       const total = zero();
       for (const [ctx] of contexts) { const usage = ctx.getUsage(); if (hasTokens(usage)) accumulate(total, usage); }
       emitter.emitStreamCompleteWithUsage(assistantMessageId, duration, hasTokens(total) ? toWireTokenUsage(total) : null);
+      completed = true;
       log.info(`[ChatV2::pipeline] Multi-variant pipeline completed in ${duration}ms`);
       const activeCtx = active === null ? undefined : contexts.find(([ctx]) => ctx.variantId() === active)?.[0];
       if (activeCtx !== undefined) {
@@ -224,26 +244,45 @@ export class VariantPipeline {
         this.deps.missing('llm.callAgentChatTitleRawPrompt + chatSession session-metadata writer', 'session title/tags are not generated');
       }
       return assistantMessageId;
-    } finally { emitter.dispose(); }
+    } catch (error) {
+      if (completed) {
+        log.warn(`[ChatV2::pipeline] Post-completion variant effect failed: ${errorMessage(error)}`);
+        return assistantMessageId;
+      }
+      const cancelled = cancellation.aborted || (error instanceof ChatV2Error && error.kind === 'Cancelled');
+      ends.settle(reserved, error, cancelled);
+      ends.publish();
+      if (cancelled) emitter.emitStreamCancelled(assistantMessageId);
+      else emitter.emitStreamError(assistantMessageId, errorMessage(error));
+      throw error;
+    } finally {
+      for (const guard of guards) guard.dispose();
+      cancellation.removeEventListener('abort', forward);
+      emitter.dispose();
+    }
   }
 
   /** multi_variant.rs:2831 execute_variants_retry_batch */
   async executeVariantsRetryBatch(window: WindowRef, sessionId: string, messageId: string, variants: VariantRetrySpec[],
     userContent: string, _attachments: AttachmentInput[], shared: SharedContext, options: PipelineContext['options'],
-    cancellation: AbortSignal, state: ChatV2State | null): Promise<void> {
+    cancellation: AbortSignal, state: ChatV2State | null, retryRefs: SendContextRef[] = []): Promise<void> {
     const { log } = this.deps;
     log.info(`[ChatV2::pipeline] execute_variants_retry_batch: session=${sessionId}, message=${messageId}, variants=${variants.length}`);
     if (variants.length === 0) throw new ChatV2Error('Validation', 'No variant IDs provided for batch retry');
     const emitter = this.deps.windowEmitter(window, sessionId, options.streamGeneration == null ? null : Number(options.streamGeneration));
+    const ends = variantEndQueue(this.deps, emitter);
     const controller = new AbortController();
     const forward = () => controller.abort();
     if (cancellation.aborted) forward(); else cancellation.addEventListener('abort', forward, { once: true });
+    const guards: StreamGuard[] = [];
+    let reserved: VariantReservation | null = null;
+    const writeErrors = new Map<string, unknown>();
     try {
+      reserved = captureRetry(this.deps, sessionId, messageId, variants.map(v => v.variantId), options.streamGeneration == null);
       const manager = this.deps.createManager(controller);
       const contexts: [VariantExecution, VariantRetrySpec][] = [];
-      const guards: StreamGuard[] = [];
       for (const spec of variants) {
-        const ctx = manager.createVariant(spec.variantId, spec.modelId, messageId, shared, emitter);
+        const ctx = manager.createVariant(spec.variantId, spec.modelId, messageId, shared, emitter, ends.record);
         ctx.setConfigId(spec.configId);
         if (state !== null) {
           // multi_variant.rs:2889 register_existing_token_owned + generation-owned StreamGuard.
@@ -254,23 +293,28 @@ export class VariantPipeline {
         contexts.push([ctx, spec]);
       }
       const baseline = this.deps.toolFace.load(sessionId);
+      const reservation = reserved;
+      const historyBatch = {};
       await this.joinVariants(contexts.map(([ctx]) => ctx), ctx => {
         const spec = contexts.find(([candidate]) => candidate === ctx)![1];
-        return runVariant(this.deps, ctx, spec.configId, spec.meta, options, userContent, sessionId, shared, [], baseline, window);
+        return runVariant(this.deps, ctx, spec.configId, spec.meta, options, userContent, sessionId, shared, retryRefs, baseline, window,
+          true, reservation, historyBatch);
       }, state, 'Retry variant', '[ChatV2::pipeline] spawn_tracked unavailable, using untracked tokio::spawn for retry variant task');
       this.converge(sessionId, contexts.map(([ctx]) => ctx));
-      let updateError: unknown = null;
       for (const [ctx] of contexts) {
-        try { updateVariantAfterRetry(this.deps, messageId, ctx); }
+        try { updateVariantAfterRetry(this.deps, messageId, ctx, reserved); }
         catch (error) {
           log.error(`[ChatV2::pipeline] Failed to update retry variant ${ctx.variantId()}: ${errorMessage(error)}`);
-          updateError ??= error;
+          writeErrors.set(ctx.variantId(), error);
         }
       }
-      // Generation-owned guards clean up retry child keys without deleting a newer retry.
-      for (const guard of guards) guard.dispose();
-      if (updateError !== null) throw updateError;
+      if (writeErrors.size) throw writeErrors.values().next().value;
+    } catch (error) {
+      ends.settle(reserved, error, cancellation.aborted, writeErrors);
+      throw error;
     } finally {
+      ends.publish();
+      for (const guard of guards) guard.dispose();
       cancellation.removeEventListener('abort', forward);
       emitter.dispose();
     }
@@ -279,14 +323,17 @@ export class VariantPipeline {
   /** multi_variant.rs:3053 execute_variant_retry */
   async executeVariantRetry(window: WindowRef, sessionId: string, messageId: string, variantId: string, modelId: string,
     userContent: string, _attachments: AttachmentInput[], shared: SharedContext, options: PipelineContext['options'],
-    cancellation: AbortSignal): Promise<void> {
+    cancellation: AbortSignal, retryRefs: SendContextRef[] = []): Promise<void> {
     const { log } = this.deps;
     log.info(`[ChatV2::pipeline] execute_variant_retry: session=${sessionId}, message=${messageId}, variant=${variantId}, model=${modelId}`);
     const emitter = this.deps.windowEmitter(window, sessionId, options.streamGeneration == null ? null : Number(options.streamGeneration));
+    const ends = variantEndQueue(this.deps, emitter);
     const controller = new AbortController();
     const forward = () => controller.abort();
     if (cancellation.aborted) forward(); else cancellation.addEventListener('abort', forward, { once: true });
+    let reserved: VariantReservation | null = null;
     try {
+      reserved = captureRetry(this.deps, sessionId, messageId, [variantId], options.streamGeneration == null);
       let display: string;
       try {
         const configs = await this.deps.llm.getApiConfigs();
@@ -298,23 +345,29 @@ export class VariantPipeline {
         } else display = modelId;
       } catch { display = modelId; }
       const manager = this.deps.createManager(controller);
-      const ctx = manager.createVariant(variantId, display, messageId, shared, emitter);
+      const ctx = manager.createVariant(variantId, display, messageId, shared, emitter, ends.record);
       const baseline = this.deps.toolFace.load(sessionId);
       let failure: unknown = null;
-      try { await runVariant(this.deps, ctx, modelId, null, options, userContent, sessionId, shared, [], baseline, window); }
-      catch (error) { failure = error; }
+      try { await runVariant(this.deps, ctx, modelId, null, options, userContent, sessionId, shared, retryRefs, baseline, window,
+        true, reserved); }
+      catch (error) { finishRejectedVariant(ctx, error); failure = error; }
+      if (ctx.isCancelled() && ctx.status() === 'success') ctx.cancel();
       const prefix = ctx.getMeta()?.toolFacePrefix;
       if (prefix != null) this.deps.toolFace.converge(sessionId, [[0, prefix as ToolFacePrefixSnapshot]]);
       if (failure === null) {
-        updateVariantAfterRetry(this.deps, messageId, ctx);
+        updateVariantAfterRetry(this.deps, messageId, ctx, reserved);
         log.info(`[ChatV2::pipeline] Variant retry completed: variant=${variantId}, status=${ctx.status()}`);
         return;
       }
       log.error(`[ChatV2::pipeline] Variant retry failed: variant=${variantId}, error=${errorMessage(failure)}`);
-      try { updateVariantAfterRetry(this.deps, messageId, ctx); }
+      try { updateVariantAfterRetry(this.deps, messageId, ctx, reserved); }
       catch (error) { log.error(`[ChatV2::pipeline] Failed to update variant status after error: ${errorMessage(error)}`); }
       throw failure;
+    } catch (error) {
+      ends.settle(reserved, error, cancellation.aborted);
+      throw error;
     } finally {
+      ends.publish();
       cancellation.removeEventListener('abort', forward);
       emitter.dispose();
     }

@@ -48,3 +48,25 @@ export function isPlayerInputEvent(event: KeyboardEvent<HTMLElement>): boolean {
     || Boolean(target.closest('input, textarea, select, [role="textbox"], [role="menu"]'))
   );
 }
+
+/** 倍速可能按三列排列，清晰度始终为单列。只在菜单内移动焦点，不触发播放器快进。 */
+export function handlePlaybackMenuKeyDown(event: KeyboardEvent<HTMLElement>): void {
+  if (hasShortcutModifier(event) || isComposingKeyEvent(event)) return;
+  const menu = event.currentTarget;
+  const items = Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitemradio"]'));
+  const index = items.indexOf(document.activeElement as HTMLElement);
+  if (index < 0) return;
+  const columns = getComputedStyle(menu).gridTemplateColumns.split(' ').length;
+  const next = {
+    ArrowLeft: index - 1,
+    ArrowRight: index + 1,
+    ArrowUp: index - columns,
+    ArrowDown: index + columns,
+    Home: 0,
+    End: items.length - 1,
+  }[event.key];
+  if (next == null) return;
+  event.preventDefault();
+  event.stopPropagation();
+  items[(next + items.length) % items.length]?.focus();
+}

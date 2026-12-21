@@ -4,7 +4,8 @@ export { PomodoroPanel, PomodoroSettingsContent } from './components/PomodoroPan
 export { PomodoroStatsContent } from './components/PomodoroStatsPopover';
 export { RollingTime } from './components/RollingTime';
 export { ImmersiveFocusMode } from './components/ImmersiveFocusMode';
-export { usePomodoroStore } from './stores/usePomodoroStore';
+export { usePomodoroTodayStats } from './components/usePomodoroStats';
+export { POMODORO_RECORD_SAVED_EVENT, usePomodoroStore } from './stores/usePomodoroStore';
 export { usePomodoroTaskSwitch } from './components/usePomodoroTaskSwitch';
 export { getPomodoroTodayStats, listPomodorosByTodo, type PomodoroRecord, type PomodoroTodayStats } from './api';
 export { setAndroidBackgroundCompletion } from './androidBackgroundAlarm';

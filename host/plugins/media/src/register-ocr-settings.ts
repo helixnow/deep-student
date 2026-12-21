@@ -13,7 +13,7 @@ import type { LLMManager } from '../../llm/api.ts';
 import {
   addOcrEngine, getAvailableOcrModels, getOcrEngines, getOcrPromptTemplate, getOcrThinkingEnabled,
   inferOcrEngineFromModel, removeOcrEngine, setOcrEngineType, updateOcrEnginePriority, validateOcrModel,
-  OcrSettingsError,
+  OcrSettingsError, SYSTEM_OCR_CONFIG_ID,
 } from './ocr-settings.ts';
 
 export interface OcrSettingsDeps {
@@ -23,6 +23,7 @@ export interface OcrSettingsDeps {
 
 export function ocrFailure(error: unknown): never {
   if (error instanceof OcrSettingsError) {
+    if (error.kind === 'conflict') throw new CommandError(AppError.conflict(error.message));
     throw new CommandError(error.kind === 'validation'
       ? AppError.validation(error.message)
       : AppError.database(error.message));
@@ -62,14 +63,24 @@ export function registerOcrSettingsCommands(ctx: Context, { llm }: OcrSettingsDe
     try { setOcrEngineType(ctx.settings, engineType); return true; }
     catch (error) { return ocrFailure(error); }
   });
-  ctx.commands.register<Commands['remove_ocr_engine']['args'], boolean>('remove_ocr_engine', ({ configId }) => {
-    try { removeOcrEngine(ctx.settings, configId); return true; }
-    catch (error) { return ocrFailure(error); }
-  });
+  ctx.commands.register<Commands['remove_ocr_engine']['args'], boolean>('remove_ocr_engine',
+    async ({ configId, base }) => {
+      try {
+        const profiles = base ? await llm()?.getApiConfigs() : undefined;
+        removeOcrEngine(ctx.settings, configId, base, profiles);
+        return true;
+      } catch (error) { return ocrFailure(error); }
+    });
   ctx.commands.register<Commands['update_ocr_engine_priority']['args'], boolean>('update_ocr_engine_priority',
-    ({ engineList }) => {
-      try { updateOcrEnginePriority(ctx.settings, engineList); return true; }
-      catch (error) { return ocrFailure(error); }
+    async ({ engineList, base }) => {
+      try {
+        // A local OCR switch must also work when the model catalogue is offline.
+        const editsRemote = base && engineList.some((row, index) => row.configId !== SYSTEM_OCR_CONFIG_ID
+          && (row.configId !== base[index]?.configId || row.enabled !== base[index]?.enabled));
+        const profiles = editsRemote ? await llm()?.getApiConfigs() : undefined;
+        updateOcrEnginePriority(ctx.settings, engineList, base, profiles);
+        return true;
+      } catch (error) { return ocrFailure(error); }
     });
   ctx.commands.register<Commands['add_ocr_engine']['args'], boolean>('add_ocr_engine',
     async ({ configId, model, name, engineType }) => {

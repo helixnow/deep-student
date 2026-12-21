@@ -3,10 +3,10 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 describe('hidden draft session lifecycle contract', () => {
-  const lifecycleSource = readFileSync(
-    resolve(process.cwd(), 'src/features/chat/pages/useSessionLifecycle.ts'),
-    'utf-8'
-  );
+  // The page and external entry points now share hidden draft persistence.
+  const lifecycleSource = ['useSessionLifecycle.ts', 'ensureActiveChatSession.ts']
+    .map(file => readFileSync(resolve(process.cwd(), 'src/features/chat/pages', file), 'utf-8'))
+    .join('\n');
   const chatPageSource = readFileSync(
     resolve(process.cwd(), 'src/features/chat/pages/ChatV2Page.tsx'),
     'utf-8'

@@ -13,7 +13,7 @@ import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { QuestionImagesSection } from './QuestionImages';
 import { QuestionMaterialView } from '@/components/QuestionMaterialView';
-import type { Question, SubmitResult } from '@/api/questionBankApi';
+import type { Question, QuestionMaterial, SubmitResult } from '@/api/questionBankApi';
 import type { ExtendedQuestionType } from '@/components/question-types';
 import {
   DIFFICULTY_I18N_KEY,
@@ -54,7 +54,8 @@ export interface QuestionEditorStageProps {
   onToggleFavorite: () => void;
   onOpenCropDialog: () => void;
   onToggleSettingsPanel: () => void;
-  onRefreshQuestion?: (questionId: string) => Promise<void>;
+  onMaterialUpdated?: (material: QuestionMaterial) => Promise<void>;
+  onMaterialDirtyChange: (dirty: boolean) => void;
   onRevealAnswer: () => void;
   onSubmit: () => void;
 }
@@ -94,7 +95,8 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
   onToggleFavorite,
   onOpenCropDialog,
   onToggleSettingsPanel,
-  onRefreshQuestion,
+  onMaterialUpdated,
+  onMaterialDirtyChange,
   onRevealAnswer,
   onSubmit,
 }) => {
@@ -189,10 +191,10 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
         <QuestionMaterialView
           materials={currentQuestion.materials ?? []}
           canRevealAnswer={canRevealAnswerImages}
-          mode={browseMode ? 'view' : 'edit'}
-          onUpdated={async () => {
-            if (onRefreshQuestion) await onRefreshQuestion(currentQuestion.id);
-          }}
+          question={currentQuestion}
+          mode={browseMode || !onMaterialUpdated ? 'view' : 'edit'}
+          onDirtyChange={onMaterialDirtyChange}
+          onUpdated={onMaterialUpdated}
         />
         <div className="prose prose-sm dark:prose-invert max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
           <QuestionContentBlock

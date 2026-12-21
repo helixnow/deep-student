@@ -54,6 +54,68 @@ describe('chat_v2 session and block commands', () => {
     createSession(f.db, session);
   }
 
+  it('keeps the longest in-flight prefix and never reassigns it to another turn', async () => {
+    seedSession();
+    seedSession('sess_elsewhere');
+    const request = { messageId: 'msg_partial', sessionId: 'sess_cmd', blockId: 'blk_partial',
+      blockType: 'content', content: 'partial answer' };
+    const upsert = (overrides: Partial<typeof request>) =>
+      host.invoke('chat_v2_upsert_streaming_block', { ...request, ...overrides });
+    await upsert({});
+    await upsert({ content: 'partial' });
+    await expect(upsert({ sessionId: 'sess_elsewhere', messageId: 'msg_other' })).rejects.toBeDefined();
+    await expect(upsert({ blockType: 'thinking' })).rejects.toBeDefined();
+    expect(getBlock(f.db, request.blockId)).toMatchObject({ messageId: request.messageId, content: request.content });
+    expect(getMessage(f.db, 'msg_other')).toBeNull();
+    await upsert({ content: 'partial answer continued' });
+    expect(getBlock(f.db, request.blockId)?.content).toBe('partial answer continued');
+  });
+
+  it('keeps a completed workspace notice when a different completion arrives late', async () => {
+    seedSession();
+    const notice = { messageId: 'msg_notices', sessionId: 'sess_cmd', blockId: 'blk_notice',
+      blockType: 'subagent_retry', toolName: 'subagent_retry', content: 'Retrying', toolInputJson: '{"agentSessionId":"worker"}' };
+    await host.invoke('chat_v2_upsert_streaming_block', notice);
+    await host.invoke('chat_v2_upsert_streaming_block', { ...notice, status: 'success', toolOutputJson: '{"resolved":true}' });
+    await host.invoke('chat_v2_upsert_streaming_block', { ...notice, status: 'error', toolOutputJson: '{"final_status":"failed"}' });
+    expect(getBlock(f.db, notice.blockId)).toMatchObject({ status: 'success', toolOutput: { resolved: true } });
+  });
+
+  it.each(['session', 'message', 'block'])('honors a synced %s deletion on every open block action', async kind => {
+    seedSession();
+    const blockId = 'blk_review', messageId = 'msg_review', sessionId = 'sess_cmd';
+    const request = { messageId, sessionId, blockId, blockType: 'anki_cards', content: 'old',
+      toolOutputJson: '{"documentId":"doc_A","cards":[{"front":"Q","back":"A"}]}' };
+    await host.invoke('chat_v2_upsert_streaming_block', request);
+    const readCards = () => host.invoke('chat_v2_get_anki_cards_from_block_by_document_id', { documentId: 'doc_A' });
+    expect(await readCards()).toHaveLength(1);
+    const id = kind === 'session' ? sessionId : kind === 'message' ? messageId : blockId;
+    f.db.run(`UPDATE chat_v2_${kind}s SET deleted_at = ? WHERE id = ?`, ['2026-10-01T00:00:00Z', id]);
+    await expect(host.invoke('chat_v2_copy_block_content', { blockId })).rejects.toBeDefined();
+    await expect(host.invoke('chat_v2_update_block_content', { blockId, content: 'changed' })).rejects.toBeDefined();
+    await expect(host.invoke('chat_v2_update_block_tool_output', { blockId, toolOutputJson: '{}' })).rejects.toBeDefined();
+    await expect(host.invoke('chat_v2_upsert_streaming_block', { ...request, content: 'late' })).rejects.toBeDefined();
+    expect(await readCards()).toEqual([]);
+    expect(getBlock(f.db, blockId)?.content).toBe('old');
+  });
+
+  it('edits only the requested field and invalidates the old replay without rounding extension data', async () => {
+    seedSession();
+    const blockId = 'blk_edit';
+    const input = '{"foreign":123456789012345678901}';
+    const output = '{"value":987654321098765432101}';
+    const stamp = '2026-10-01T00:00:00Z';
+    await host.invoke('chat_v2_upsert_streaming_block', { sessionId: 'sess_cmd', messageId: 'msg_edit',
+      blockId, blockType: 'mcp_tool', content: 'old' });
+    f.db.run("UPDATE chat_v2_blocks SET updated_at=?, tool_input_json=?, llm_content='stale' WHERE id=?", [stamp, input, blockId]);
+    await host.invoke('chat_v2_update_block_tool_output', { blockId, toolOutputJson: output });
+    expect(f.db.pluck('SELECT llm_content FROM chat_v2_blocks WHERE id=?', [blockId])).toBeNull();
+    await host.invoke('chat_v2_update_block_content', { blockId, content: 'changed' });
+    expect(f.db.get('SELECT content, tool_input_json, tool_output_json FROM chat_v2_blocks WHERE id=?', [blockId]))
+      .toEqual({ content: 'changed', tool_input_json: input, tool_output_json: output });
+    expect(f.db.pluck('SELECT updated_at FROM chat_v2_blocks WHERE id=?', [blockId])).not.toBe(stamp);
+  });
+
   it('streaming upsert warns and succeeds after append_block_id_to_message fails', async () => {
     seedSession();
     createMessage(f.db, { id: 'msg_append', sessionId: 'sess_cmd', role: 'assistant', blockIds: [], timestamp: 1 });

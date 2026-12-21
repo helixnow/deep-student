@@ -26,6 +26,7 @@ import {
   restoreMindmapWithConn,
 } from '../repository/resources.ts';
 import { deleteMindmapWithConn } from '../repository/delete.ts';
+import { restoreItemLocationWithConn } from '../repository/folders.ts';
 import {
   collectDeletedNoteIdsWithConn,
   collectDeleteManyResourceIdsWithConn,
@@ -154,11 +155,11 @@ export function deleteResourceByTypeWithConn(
     switch (resourceType) {
       case 'notes':
       case 'note':
-        notesRepository().deleteNote(id, conn);
+        notesRepository().deleteNoteWithFolderItem(id, conn);
         return;
       case 'textbooks':
       case 'textbook':
-        vfsRepositories().textbooks.deleteTextbook(conn, id);
+        vfsRepositories().textbooks.deleteTextbookWithFolderItem(conn, id);
         return;
       case 'translations':
       case 'translation':
@@ -166,14 +167,14 @@ export function deleteResourceByTypeWithConn(
         return;
       case 'exams':
       case 'exam':
-        vfsRepositories().exams.deleteExamSheet(conn, id);
+        vfsRepositories().exams.deleteExamSheetWithFolderItem(conn, id);
         return;
       case 'essays':
       case 'essay':
         if (id.startsWith('essay_session_')) {
           vfsRepositories().essays.deleteSessionWithFolderItem(conn, id);
         } else {
-          vfsRepositories().essays.deleteEssay(conn, id);
+          vfsRepositories().essays.deleteEssayWithFolderItem(conn, id);
         }
         return;
       case 'folders':
@@ -216,7 +217,7 @@ export function restoreResourceByTypeWithConn(
       case 'notes':
       case 'note':
         notesRepository().restoreNote(id, conn);
-        return;
+        break;
       case 'textbooks':
       case 'textbook':
         try {
@@ -229,15 +230,15 @@ export function restoreResourceByTypeWithConn(
             throw tbError;
           }
         }
-        return;
+        break;
       case 'translations':
       case 'translation':
         vfsRepositories().translations.restoreTranslation(conn, id);
-        return;
+        break;
       case 'exams':
       case 'exam':
         vfsRepositories().exams.restoreExam(conn, id);
-        return;
+        break;
       case 'essays':
       case 'essay':
         if (id.startsWith('essay_session_')) {
@@ -245,7 +246,7 @@ export function restoreResourceByTypeWithConn(
         } else {
           vfsRepositories().essays.restoreEssay(conn, id);
         }
-        return;
+        break;
       case 'folders':
       case 'folder':
         vfsRepositories().folders.restoreFolder(conn, id);
@@ -257,14 +258,16 @@ export function restoreResourceByTypeWithConn(
       case 'attachments':
       case 'attachment':
         vfsRepositories().files.restoreFile(conn, id);
-        return;
+        break;
       case 'mindmaps':
       case 'mindmap':
         restoreMindmapWithConn(conn, id);
-        return;
+        break;
       default:
         throw invalidType(resourceType, id);
     }
+    const itemType = resourceType.replace(/s$/, '');
+    restoreItemLocationWithConn(conn, itemType === 'image' || itemType === 'attachment' ? 'file' : itemType, id);
   } catch (error) {
     if (error instanceof DstuFailure) throw error;
     if (['note', 'notes', 'textbook', 'textbooks'].includes(resourceType)) {
@@ -272,11 +275,6 @@ export function restoreResourceByTypeWithConn(
     }
     throw error;
   }
-}
-
-/** `restore_resource_by_type` (delete_helpers.rs:355-402). */
-function restoreResourceByType(deps: DstuTrashDeps, resourceType: string, id: string): void {
-  restoreResourceByTypeWithConn(deps, deps.database.getConnSafe(), resourceType, id, 'restore');
 }
 
 /** `purge_resource_by_type_if_trashed` (delete_helpers.rs:239-352). */
@@ -617,24 +615,14 @@ export function listTrashCommand(
   });
 }
 
+const TRASH_ITEM_TYPES = new Set(['folder', 'note', 'textbook', 'exam', 'translation', 'essay', 'image', 'file', 'mindmap']);
+
 /** `dstu_soft_delete` (trash_handlers.rs:114-177). */
 export function softDeleteCommand(deps: DstuTrashDeps, id: string, itemType: string): null {
   return commandDstu(() => {
     try {
-      switch (itemType) {
-        case 'folder': vfsRepositories().folders.deleteFolder(deps.database.getConnSafe(), id); break;
-        case 'note': notesRepository().deleteNote(id, deps.database.getConnSafe()); break;
-        case 'textbook': vfsRepositories().textbooks.deleteTextbook(deps.database.getConnSafe(), id); break;
-        case 'exam': vfsRepositories().exams.deleteExamSheet(deps.database.getConnSafe(), id); break;
-        case 'translation': vfsRepositories().translations.deleteTranslation(deps.database.getConnSafe(), id); break;
-        case 'essay': vfsRepositories().essays.deleteSession(deps.database.getConnSafe(), id); break;
-        case 'image':
-        case 'file': vfsRepositories().files.deleteFile(deps.database.getConnSafe(), id); break;
-        case 'mindmap': deleteMindmapWithConn(deps.database.getConnSafe(), id); break;
-        default:
-          deps.log.warn('[DSTU::trash] Unknown item type for soft delete: %s', itemType);
-          throw unknownItemType(itemType);
-      }
+      if (!TRASH_ITEM_TYPES.has(itemType)) throw unknownItemType(itemType);
+      beginImmediate(deps, conn => deleteResourceByTypeWithConn(deps, conn, itemType, id));
     } catch (error) {
       if (error instanceof DstuFailure) throw error;
       throw new DstuFailure('VfsError', failureMessage(error));
@@ -651,40 +639,8 @@ export function softDeleteCommand(deps: DstuTrashDeps, id: string, itemType: str
 export function trashRestoreCommand(deps: DstuTrashDeps, id: string, itemType: string): null {
   return commandDstu(() => {
     try {
-      switch (itemType) {
-        case 'folder': vfsRepositories().folders.restoreFolder(deps.database.getConnSafe(), id); break;
-        case 'note': notesRepository().restoreNote(id, deps.database.getConnSafe()); break;
-        case 'textbook':
-          try {
-            vfsRepositories().textbooks.restoreTextbook(deps.database.getConnSafe(), id);
-          } catch (tbError) {
-            try {
-              vfsRepositories().files.restoreFile(deps.database.getConnSafe(), id);
-            } catch {
-              throw tbError;
-            }
-          }
-          break;
-        case 'exam': vfsRepositories().exams.restoreExam(deps.database.getConnSafe(), id); break;
-        case 'translation': vfsRepositories().translations.restoreTranslation(deps.database.getConnSafe(), id); break;
-        case 'essay': vfsRepositories().essays.restoreSession(deps.database.getConnSafe(), id); break;
-        case 'image':
-        case 'file':
-          try {
-            vfsRepositories().files.restoreFile(deps.database.getConnSafe(), id);
-          } catch (fileError) {
-            try {
-              vfsRepositories().textbooks.restoreTextbook(deps.database.getConnSafe(), id);
-            } catch {
-              throw fileError;
-            }
-          }
-          break;
-        case 'mindmap': restoreMindmapWithConn(deps.database.getConnSafe(), id); break;
-        default:
-          deps.log.warn('[DSTU::trash] Unknown item type for restore: %s', itemType);
-          throw unknownItemType(itemType);
-      }
+      if (!TRASH_ITEM_TYPES.has(itemType)) throw unknownItemType(itemType);
+      beginImmediate(deps, conn => restoreResourceByTypeWithConn(deps, conn, itemType, id, 'restore'));
     } catch (error) {
       if (error instanceof DstuFailure) throw error;
       throw new DstuFailure('VfsError', failureMessage(error));
@@ -950,17 +906,13 @@ export function purgeAllCommand(deps: DstuTrashDeps, resourceType: string): numb
 export function restoreCommand(deps: DstuTrashDeps, path: string): DstuNode {
   return command(() => {
     const { resourceType, id } = extractResourceInfo(path);
-    try {
-      restoreResourceByType(deps, resourceType, id);
-    } catch (error) {
-      if (error instanceof DstuFailure) throw error;
-      throw new Error(failureMessage(error));
-    }
-    const node = fetchRestoredNode(deps, resourceType, id, path);
-    emitDstuWatchEvent(deps, { type: 'restored', path, ...(node === undefined ? {} : { node }) });
-    if (node === undefined) {
-      throw new Error(`Resource restored but failed to retrieve node info: ${path}`);
-    }
+    const node = beginImmediate(deps, conn => {
+      restoreResourceByTypeWithConn(deps, conn, resourceType, id, 'restore');
+      const restored = fetchRestoredNode(deps, resourceType, id, path);
+      if (restored === undefined) throw new Error(`Failed to retrieve restored node: ${path}`);
+      return restored;
+    });
+    emitDstuWatchEvent(deps, { type: 'restored', path, node });
     return node;
   });
 }
@@ -1006,7 +958,7 @@ function fetchRestoredNode(
       case 'folders':
       case 'folder': {
         const folder = vfsRepositories().folders.getFolder(conn, id);
-        return folder === null ? undefined : createFolderNode(folder.id, path, folder.title);
+        return folder === null ? undefined : createFolderNode(folder.id, `/${folder.id}`, folder.title);
       }
       case 'images':
       case 'image':
@@ -1040,24 +992,31 @@ export function restoreManyCommand(deps: DstuTrashDeps, paths: readonly string[]
     }
     if (paths.length === 0) return 0;
     const restored = beginImmediate(deps, (conn) => {
-      const done: string[] = [];
-      for (const path of paths) {
-        let parsed: { resourceType: string; id: string };
+      // Resolve the original tree before restoring anything. Restoring a child first
+      // would move it to the root, while restoring its parent may restore both.
+      const targets = paths.map(path => {
+        let parsed: ReturnType<typeof extractResourceInfo>;
         try {
           parsed = extractResourceInfo(path);
         } catch (error) {
           throw new Error(`路径解析失败 (${path}): ${failureMessage(error)}`);
         }
+        const { resourceType, id } = parsed;
+        const depth = resourceType === 'folders' ? vfsRepositories().folders.getFolderDepth(conn, id) : Infinity;
+        return { path, resourceType, id, depth, trashed: isTrashedWithConn(conn, resourceType, id) };
+      });
+      for (const target of [...targets].sort((a, b) => a.depth - b.depth)) {
+        const { resourceType, id } = target;
+        // Only skip a target restored by this transaction. A stale or missing
+        // selection at entry must still fail and roll back the whole request.
+        if (target.trashed && !isTrashedWithConn(conn, resourceType, id)) continue;
         try {
-          restoreResourceByTypeWithConn(deps, conn, parsed.resourceType, parsed.id);
+          restoreResourceByTypeWithConn(deps, conn, resourceType, id);
         } catch (error) {
-          throw new Error(
-            `恢复失败 (type=${parsed.resourceType}, id=${parsed.id}): ${failureMessage(error)}`,
-          );
+          throw new Error(`恢复失败 (type=${resourceType}, id=${id}): ${failureMessage(error)}`);
         }
-        done.push(path);
       }
-      return done;
+      return targets.map(target => target.path);
     });
     for (const path of restored) emitDstuWatchEvent(deps, { type: 'restored', path });
     return restored.length;

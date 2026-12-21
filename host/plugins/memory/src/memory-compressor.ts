@@ -32,7 +32,8 @@ export function buildMemoryCompressionPrompt(query: string,
   results: readonly MemorySearchResult[]): string {
   let memoryLines = '';
   for (const [index, result] of results.entries()) {
-    memoryLines += `${index + 1}. [${result.folderPath}] ${result.noteTitle}: ${result.chunkText}\n`;
+    const source = result.updatedAt ? `（来源 ${result.noteId}，笔记修订 ${result.updatedAt}）` : '';
+    memoryLines += `${index + 1}. [${result.folderPath}] ${result.noteTitle}: ${source}${result.chunkText}\n`;
   }
   return `你是一个记忆压缩助手。将以下用户记忆检索结果压缩为一段紧凑摘要，保留与当前查询最相关的信息。
 
@@ -44,7 +45,7 @@ ${memoryLines}
 
 ## 压缩规则
 1. 保留与查询直接相关的事实，删除不相关的
-2. 合并重复/近似内容
+2. 合并重复内容，保留原文中的说话人、例外、否定和适用时段。修订时间不能当作事件日期，不同来源冲突时明确标出
 3. 使用简短陈述句，用分号分隔
 4. 保留 LaTeX 公式原样（如有）
 5. 输出不超过 200 字

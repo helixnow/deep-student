@@ -1,34 +1,12 @@
-/**
- * ParallelVariantView 变体视图组件样式
- * 使用 !important 确保 Android WebView 正确渲染
- */
-
-/* 变体指示器圆点 - 非激活状态 10px */
-.variant-indicator-dot {
-  width: 10px !important;
-  min-width: 10px !important;
-  max-width: 10px !important;
-  height: 10px !important;
-  min-height: 10px !important;
-  max-height: 10px !important;
-  padding: 0 !important;
-  border: none !important;
-  flex-shrink: 0 !important;
-  flex-grow: 0 !important;
-  box-sizing: border-box !important;
+/* Keep the dot small inside a real, non-overlapping button. */
+.variant-navigation button {
+  flex-shrink: 0;
 }
 
-/* 变体指示器圆点 - 激活状态 24x10px */
-.variant-indicator-dot-active {
-  width: 24px !important;
-  min-width: 24px !important;
-  max-width: 24px !important;
-  height: 10px !important;
-  min-height: 10px !important;
-  max-height: 10px !important;
-  padding: 0 !important;
-  border: none !important;
-  flex-shrink: 0 !important;
-  flex-grow: 0 !important;
-  box-sizing: border-box !important;
+@media (pointer: coarse) {
+  .variant-navigation button,
+  .variant-card-actions > button {
+    min-width: var(--touch-target-size, 44px);
+    min-height: var(--touch-target-size, 44px);
+  }
 }

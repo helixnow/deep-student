@@ -43,6 +43,82 @@ export type PendingChatNavigation =
 export interface PendingChatPrefill {
   content: string;
   autoSend?: boolean;
+  appendToDraft?: boolean;
+}
+
+export interface NewSessionPrefill {
+  signal?: AbortSignal;
+  content: string;
+  /** 仅附资料时复用空草稿，不需要靠改变输入框的文字来触发确认。 */
+  attachmentOnly?: boolean;
+  onPrefillResult?: (ok: boolean, sessionId?: string) => void;
+}
+
+// 题目和回调只在本地握手中传递，不广播给 CHAT_NEW_SESSION 的其他监听方。
+// 取走请求后仍保留所有权，直到输入框确认、导航取消或超时。
+let activePrefill: NewSessionPrefill | null = null;
+let claimed = false;
+let confirmingSessionId: string | null = null;
+
+function cancelNewSessionPrefill(): void {
+  activePrefill?.onPrefillResult?.(false);
+}
+
+function beginNewSessionPrefill(prefill: NewSessionPrefill): void {
+  const controller = new AbortController();
+  const cancel = () => finish(false);
+  // 壳层开窗失败或输入框始终未挂载时只报告失败，绝不改投当前会话。
+  const timeout = setTimeout(cancel, 30_000);
+  const finish = (ok: boolean) => {
+    if (activePrefill !== request) return;
+    clearTimeout(timeout);
+    prefill.signal?.removeEventListener('abort', cancel);
+    if (!claimed && pending?.kind === 'new-session') pending = null;
+    const target = confirmingSessionId;
+    activePrefill = null;
+    confirmingSessionId = null;
+    if (ok && target) {
+      prefill.onPrefillResult?.(true, target);
+    } else {
+      controller.abort();
+      prefill.onPrefillResult?.(false);
+    }
+  };
+  const request = {
+    content: prefill.content,
+    attachmentOnly: prefill.attachmentOnly,
+    signal: controller.signal,
+    onPrefillResult: finish,
+  };
+  claimed = false;
+  activePrefill = request;
+  prefill.signal?.addEventListener('abort', cancel, { once: true });
+}
+
+export function takeNewSessionPrefill(): NewSessionPrefill | null {
+  if (!activePrefill || claimed) return null;
+  claimed = true;
+  pending = null;
+  return activePrefill;
+}
+
+export function awaitChatPrefillRender(sessionId: string, request: NewSessionPrefill, onCancel?: () => void): void {
+  if (request !== activePrefill) return;
+  confirmingSessionId = sessionId;
+  if (request.attachmentOnly && !request.content) {
+    request.onPrefillResult?.(true);
+  } else if (onCancel) {
+    request.signal?.addEventListener('abort', onCancel, { once: true });
+  }
+}
+
+export function isAwaitingChatPrefill(sessionId: string | undefined, value: string): boolean {
+  return confirmingSessionId === sessionId && activePrefill?.content === value;
+}
+
+export function confirmChatPrefillRender(sessionId: string | undefined, value: string): void {
+  if (!activePrefill || !isAwaitingChatPrefill(sessionId, value)) return;
+  activePrefill.onPrefillResult?.(true);
 }
 
 let pending: PendingChatNavigation | null = null;
@@ -52,7 +128,7 @@ let readyCount = 0;
 function dispatchPrefill(prefill: PendingChatPrefill): void {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(new CustomEvent('CHAT_V2_SET_INPUT', {
-    detail: { content: prefill.content, autoSend: prefill.autoSend },
+    detail: { ...prefill },
   }));
 }
 
@@ -78,8 +154,14 @@ export function isChatPageReady(): boolean {
  * 打开/聚焦 Chat。加载中的 ChatV2Page 会忽略这次早到事件，待 ready 后重放。
  */
 export function requestChatSessionNavigation(sessionId: string, target?: ChatSearchTarget): void {
+  cancelNewSessionPrefill();
   const nav: PendingChatNavigation = { kind: 'session', sessionId, ...(target && { target }) };
-  if (!isChatPageReady()) pending = nav;
+  if (!isChatPageReady()) {
+    // A later search in the same chat can keep its material. A different chat
+    // must not inherit an earlier, still unclaimed draft.
+    if (pending?.kind !== 'session' || pending.sessionId !== sessionId) pendingPrefill = null;
+    pending = nav;
+  }
   dispatchNavigation(nav);
 }
 
@@ -89,7 +171,14 @@ export function requestChatSessionNavigation(sessionId: string, target?: ChatSea
  * 开窗）依赖它打开聊天页面；加载中的 ChatV2Page 忽略早到事件，ready 后再消费
  * 挂起意图，避免会话创建被初始 loadSessions 覆盖。
  */
-export function requestChatNewSession(): void {
+export function requestChatNewSession(prefill?: NewSessionPrefill): void {
+  if (prefill && ((!prefill.content && !prefill.attachmentOnly) || prefill.signal?.aborted)) {
+    prefill.onPrefillResult?.(false);
+    return;
+  }
+  cancelNewSessionPrefill();
+  if (prefill) beginNewSessionPrefill(prefill);
+  pendingPrefill = null;
   if (!isChatPageReady()) {
     pending = { kind: 'new-session' };
   }
@@ -101,12 +190,24 @@ export function requestChatNewSession(): void {
  * 未就绪时挂起待 markChatPageReady() 消费，同时仍派发标准事件供壳层/已挂载页响应；
  * 若已挂载页直接消费，会调用 invalidatePendingChatPrefill() 避免重复填充。
  */
-export function requestChatPrefill(content: string, autoSend?: boolean): void {
+export function requestChatPrefill(
+  content: string,
+  autoSend?: boolean,
+  options?: { appendToDraft: boolean },
+): void {
   if (!content) return;
+  cancelNewSessionPrefill();
+  const prefill = {
+    content: options?.appendToDraft && pendingPrefill?.appendToDraft
+      ? `${pendingPrefill.content}\n\n${content}`
+      : content,
+    autoSend,
+    ...options,
+  };
   if (!isChatPageReady()) {
-    pendingPrefill = { content, autoSend };
+    pendingPrefill = prefill;
   }
-  dispatchPrefill({ content, autoSend });
+  dispatchPrefill(prefill);
 }
 
 /** 页面已直接消费预填事件或主动取消：作废挂起的预填意图。 */
@@ -117,6 +218,8 @@ export function invalidatePendingChatPrefill(): void {
 /** 用户手动切会话 / 页面已直接消费导航事件：作废挂起的导航意图。 */
 export function invalidatePendingChatNavigation(): void {
   pending = null;
+  pendingPrefill = null;
+  cancelNewSessionPrefill();
 }
 
 /**
@@ -138,6 +241,7 @@ export function markChatPageReady(): () => void {
     if (released) return;
     released = true;
     readyCount = Math.max(0, readyCount - 1);
+    if (!readyCount && claimed) cancelNewSessionPrefill();
     releaseGroupAction();
   };
 }
@@ -154,6 +258,8 @@ export function peekPendingChatPrefill(): PendingChatPrefill | null {
 
 /** 测试辅助：重置模块状态。 */
 export function resetChatNavigationHandshakeForTest(): void {
+  cancelNewSessionPrefill();
+  claimed = false;
   pending = null;
   pendingPrefill = null;
   resetPendingChatGroupActionForTest();

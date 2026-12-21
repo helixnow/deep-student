@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createStore, useStore, type StoreApi } from 'zustand';
 import { Info, ShieldChevron, Sparkle } from '@phosphor-icons/react';
@@ -49,7 +49,7 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
 
   const hasSubmit = Boolean(workshop?.onSubmit);
   const canSubmit = !disabled && hasSubmit;
-  const inputDisabled = sending || !canSubmit;
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const statusKind: 'safe-mode' | 'disabled' | 'unavailable' | 'submit-unavailable' | null = disabled
     ? (safeMode ? 'safe-mode' : 'disabled')
@@ -72,15 +72,20 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
             : t('workshop.composer.submitUnavailable');
 
   const submit = async () => {
-    const text = prompt.trim();
-    if (!text || !workshop?.onSubmit || draft.getState().sending || disabled) return;
+    const current = draft.getState();
+    const text = current.prompt.trim();
+    if (!text || !workshop?.onSubmit || current.sending || disabled) return;
+    const input = inputRef.current;
+    const wasFocused = input?.form?.contains(document.activeElement);
     draft.setState({ sending: true, error: undefined });
     try {
       await workshop.onSubmit(text);
       if (draft.getState().prompt.trim() === text) draft.setState({ prompt: '' });
     } catch (cause) {
-      const raw = getErrorMessage(cause);
-      draft.setState({ error: workshop.describeError?.(raw) ?? raw });
+      draft.setState({ error: getErrorMessage(cause) });
+      // A disabled submit button loses focus in Chromium. Leave any newer selection alone.
+      if (wasFocused && input?.isConnected && document.activeElement === document.body
+        && !input.closest('[inert], [data-wb-window-id][data-focused="false"]')) input.focus();
     } finally { draft.setState({ sending: false }); }
   };
 
@@ -94,6 +99,7 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
         expanded ? 'space-y-2.5 p-3' : 'p-2',
       )}
       data-testid="workshop-composer"
+      aria-busy={sending}
       onSubmit={event => { event.preventDefault(); void submit(); }}
     >
       <label htmlFor={id} className="sr-only">{t('workshop.composer.title')}</label>
@@ -120,6 +126,7 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
       ) : null}
       <div className={cn('flex gap-2', expanded ? 'flex-col' : 'items-center')}>
         <Textarea
+          ref={inputRef}
           id={id}
           data-testid="workshop-request"
           value={prompt}
@@ -128,13 +135,21 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
           onChange={event => draft.setState({ prompt: event.target.value })}
           placeholder={t('workshop.composer.placeholder')}
           rows={expanded ? 3 : 1}
-          disabled={inputDisabled}
+          disabled={!canSubmit}
+          readOnly={sending}
+          aria-keyshortcuts="Control+Enter Meta+Enter"
           aria-describedby={statusMessage ? statusId : undefined}
           className={cn(
             'min-w-0 flex-1 resize-none border-transparent bg-muted/35 text-sm focus-visible:border-border focus-visible:bg-background',
             !expanded && 'min-h-8 py-1.5',
           )}
-          onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); void submit(); } }}
+          onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+              event.preventDefault();
+              if (!event.repeat) void submit();
+            }
+          }}
         />
         <div className={cn('flex items-center gap-3', expanded ? 'flex-wrap justify-between' : 'shrink-0')}>
           {expanded && (
@@ -153,7 +168,9 @@ export function WorkshopComposer({ workshop, disabled = false, safeMode = false,
           </DsButton>
         </div>
       </div>
-      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+      {error && <p role="alert" className="text-xs text-destructive [overflow-wrap:anywhere]">
+        {workshop?.describeError?.(error) ?? error}
+      </p>}
     </form>
   );
 }

@@ -5,7 +5,7 @@ import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { WorkshopCreations } from './WorkshopCreations';
 import { WorkshopProposalCard } from './components/WorkshopProposalCard';
-import { WorkshopErrorNotice, workshopErrorText, workshopPhaseKey, workshopProgressText } from './WorkshopConfirmationCard';
+import { namedActionClass, WorkshopErrorNotice, workshopErrorText, workshopPhaseKey, workshopProgressText } from './WorkshopConfirmationCard';
 import { DsButton } from '@/components/ui/DsButton';
 import { workshopCardView } from './host-adapter';
 import { useWorkshop } from './useWorkshop';
@@ -40,7 +40,12 @@ const proposalRevisionOf = (output: unknown): number | undefined => {
 };
 /** The work belongs to another conversation: the card offers 「在这个对话里修改『X』」 (F19). */
 const bindRequiredOf = (output: unknown): boolean => Boolean(workshopRecord(output)?.bindRequired);
-const stageKey = (id: string, revision: number | undefined) => `${id}@${revision ?? ''}`;
+function cardIdentity(props: ChatToolResultProps) {
+  const id = proposalId(props.toolOutput);
+  const revision = proposalRevisionOf(props.toolOutput);
+  const sessionId = props.store?.getState().sessionId;
+  return { id, revision, sessionId, key: JSON.stringify([sessionId, props.block?.id, id, revision]) };
+}
 /** Failed works untouched for this long collapse into one line in 「工坊创作记录」. */
 const OLD_FAILURE_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -69,6 +74,7 @@ function Creations({ adapter, modify, onReveal, includeInstalled = false }: {
 }) {
   const { t } = useTranslation('plugin_manager');
   const state = useWorkshop(adapter);
+  useRefreshOnReturn(state.refresh, !state.loading);
   const [showOld, setShowOld] = useState(false);
   const now = Date.now();
   // A failure nobody touched for a week is history: one line (and a way to clear it), not a full card each.
@@ -117,6 +123,7 @@ function Creations({ adapter, modify, onReveal, includeInstalled = false }: {
 
 interface ProposalProps {
   adapter: WorkshopAdapter;
+  stageKey: string;
   id: string;
   /** The record revision of the proposal this card shows (from its tool output). */
   viewRevision?: number;
@@ -134,37 +141,47 @@ interface ProposalProps {
 function BindHere({ item, sessionId, busy, onBind }: { item: WorkshopItem; sessionId: string; busy?: boolean; onBind: () => void }) {
   const { t } = useTranslation('plugin_manager');
   const bound = item.sessionId === sessionId || (item.boundSessions ?? []).includes(sessionId);
-  if (bound) return <p role="status" data-testid="workshop-bound-here" className="text-sm text-muted-foreground">{t('workshop.boundHere', { name: item.name })}</p>;
+  if (bound) return <p role="status" data-testid="workshop-bound-here" className="text-sm text-muted-foreground [overflow-wrap:anywhere]">{t('workshop.boundHere', { name: item.name })}</p>;
   return (
-    <div className="space-y-1.5" data-testid="workshop-bind">
+    <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]" data-testid="workshop-bind">
       <p className="text-sm text-muted-foreground">{t('workshop.bindExplain', { name: item.name })}</p>
-      <DsButton size="sm" variant="outline" disabled={busy} data-testid="workshop-bind-here" onClick={onBind}>{t('workshop.actions.bindHere', { name: item.name })}</DsButton>
+      <DsButton size="sm" variant="outline" className={namedActionClass} disabled={busy} data-testid="workshop-bind-here" onClick={onBind}>{t('workshop.actions.bindHere', { name: item.name })}</DsButton>
     </div>
   );
 }
 
-function Proposal({ adapter, id, viewRevision, sessionId, sessions, modify, bindRequired, onReveal, reportError }: ProposalProps) {
+function Proposal({ adapter, id, stageKey, viewRevision, sessionId, sessions, modify, bindRequired, onReveal, reportError }: ProposalProps) {
   const { t } = useTranslation('plugin_manager');
   const state = useWorkshop(adapter);
   useRefreshOnReturn(state.refresh, !state.loading);
-  // 「按新版重做」 pressed on this card: it follows the new proposal it started.
-  const [followLatest, setFollowLatest] = useState(false);
+  // A remake follows only the proposal this card started, never a subsequent edit in another chat.
+  const [revision, setRevision] = useState(viewRevision);
   const found = state.items.find(entry => entry.proposalId === id);
-  const item = found ? workshopCardView(found, followLatest ? undefined : viewRevision) : undefined;
-  // Keyed by card (record + its proposal revision): two cards of one work can show different steps.
+  const item = found ? workshopCardView(found, revision) : undefined;
   // Use layout effect so sibling ToolStatus in the chat header updates in the same commit without a stale-frame flash.
-  useLayoutEffect(() => { if (item) publishWorkshopStage(stageKey(id, viewRevision), { phase: item.phase, progress: item.progress, labelKey: workshopPhaseKey(item) }); }, [id, viewRevision, item]);
+  useLayoutEffect(() => {
+    publishWorkshopStage(stageKey, item ? { phase: item.phase, progress: item.progress, labelKey: workshopPhaseKey(item) } : null);
+  }, [stageKey, item]);
+  const activeCard = React.useRef(false);
+  useLayoutEffect(() => {
+    activeCard.current = true;
+    return () => {
+      activeCard.current = false;
+      publishWorkshopStage(stageKey, undefined);
+    };
+  }, [stageKey]);
   // Never trust toolOutput as current authority after reopening a conversation.
   if (!item && state.error) return <WorkshopRefreshNotice raw={state.error} onRefresh={state.retry} />;
   if (!item) return <div role="status" className="space-y-2 text-sm text-muted-foreground">
     <p>{state.loading ? t('workshop.loading') : t('workshop.notFound')}</p>
   </div>;
-  const prefillHere = async (target: string, text: string) => {
+  const prefillHere = async (target: string, text: string, origin = document.activeElement) => {
     if (!sessions.prefill) return;
     try {
       await sessions.prefill(target, text);
-      sessions.focus?.(target);
-    } catch (cause) { reportError(getErrorMessage(cause)); }
+      const active = document.activeElement;
+      if (activeCard.current && (active === origin || active === document.body)) sessions.focus?.(target);
+    } catch (cause) { if (activeCard.current) reportError(getErrorMessage(cause)); }
   };
   const repairHere = () => {
     // Same conversation: focus its composer with the sentence ready to finish. Without a known session, fall back
@@ -175,7 +192,8 @@ function Proposal({ adapter, id, viewRevision, sessionId, sessions, modify, bind
   };
   if (bindRequired && sessionId) {
     const bind = async () => {
-      if (await state.act('bind', item, { sessionId })) await prefillHere(sessionId, workshopEditPrompt(t, item));
+      const origin = document.activeElement;
+      if (await state.act('bind', item, { sessionId })) await prefillHere(sessionId, workshopEditPrompt(t, item), origin);
     };
     return <div className="space-y-2.5">
       <BindHere item={item} sessionId={sessionId} busy={state.busyId === item.id} onBind={bind} />
@@ -185,15 +203,20 @@ function Proposal({ adapter, id, viewRevision, sessionId, sessions, modify, bind
   return <WorkshopProposalCard embedded item={item} busy={state.busyId === item.id} error={state.error} exportPath={state.exportPath}
     onReveal={onReveal}
     onAction={(action, input) => {
-      void state.act(action, item, input).then(ok => { if (ok && action === 'redo') setFollowLatest(true); });
+      void state.act(action, item, input).then(result => {
+        if (result && result.item && (action === 'redo' || action === 'reduce')) {
+          setRevision(result.item.proposal?.revision ?? result.item.revision);
+        }
+      });
     }} onRepair={repairHere} onRefresh={state.retry} />;
 }
 
 /** The chat tool header's stage: 「等你确认」/「正在做」/「已安装」 instead of "执行完成 700ms". */
-function ToolStatus({ toolOutput }: ChatToolResultProps) {
+function ToolStatus(props: ChatToolResultProps) {
   const { t } = useTranslation('plugin_manager');
-  const record = workshopRecord(toolOutput);
-  const stage = useWorkshopStage(typeof record?.id === 'string' ? stageKey(record.id, proposalRevisionOf(toolOutput)) : undefined);
+  const record = workshopRecord(props.toolOutput);
+  const stage = useWorkshopStage(cardIdentity(props).key);
+  if (stage === null) return null;
   const phase = stage?.phase ?? phaseOfWireState(record?.state);
   if (!phase) return null;
   const text = stage?.progress ? workshopProgressText(t, stage.progress) : t(stage?.labelKey ?? `workshop.phase.${phase}`);
@@ -240,11 +263,7 @@ export function createWorkshopIntegration({
     entering = true;
     try {
       if (!pluginId) {
-        const id = await openWorkshopSession(sessions, undefined, prompt);
-        if (submit && prompt?.trim()) {
-          if (!sessions.submit) throw new Error('WORKSHOP_UNAVAILABLE: direct submission is unavailable');
-          await sessions.submit(id, prompt.trim());
-        }
+        await openWorkshopSession(sessions, undefined, prompt, submit ? 'submit' : 'prefill');
         return;
       }
       const item = await managed(pluginId);
@@ -254,8 +273,8 @@ export function createWorkshopIntegration({
       // Prefer the conversation that already owns this work; it remembers how the work was made.
       const owner = item.sessionId && sessions.exists ? (await sessions.exists(item.sessionId) ? item.sessionId : undefined) : undefined;
       if (owner) {
-        sessions.setEditing?.(owner, editing);
         await sessions.prefill?.(owner, text);
+        sessions.setEditing?.(owner, editing);
         sessions.navigate(owner);
         sessions.focus?.(owner);
         return;
@@ -310,9 +329,8 @@ export function createWorkshopIntegration({
   /** Host workshop errors in the user's words, for the manager (which never shows raw WORKSHOP_* text). */
   const describeError = (raw: string) => workshopErrorText(translate, raw);
   const ToolResult = (props: ChatToolResultProps) => {
-    const id = proposalId(props.toolOutput);
-    const sessionId = (props.store?.getState() as { sessionId?: string } | undefined)?.sessionId;
-    return id ? <Proposal key={id} adapter={adapter} id={id} viewRevision={proposalRevisionOf(props.toolOutput)} sessionId={sessionId} sessions={sessions} modify={onModify}
+    const { id, revision, sessionId, key } = cardIdentity(props);
+    return id ? <Proposal key={key} stageKey={key} adapter={adapter} id={id} viewRevision={revision} sessionId={sessionId} sessions={sessions} modify={onModify}
       bindRequired={bindRequiredOf(props.toolOutput)} onReveal={onReveal} reportError={reportError} /> : null;
   };
   const toolResult: ChatToolResultContribution = {

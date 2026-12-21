@@ -12,9 +12,9 @@ import React, {
   useCallback,
   useMemo,
   useEffect,
-  useRef,
   type ReactNode,
 } from 'react';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 
 import {
   ZOOM_MIN,
@@ -76,6 +76,12 @@ export interface PreviewProviderProps {
 const DEFAULT_ZOOM_SCALE = 1;
 /** 默认字号比例 */
 const DEFAULT_FONT_SCALE = 1;
+
+function readPrefs(type: PreviewType) {
+  if (type === 'docx' || type === 'xlsx') return loadPreviewPrefs(type);
+  if (type === 'pptx') return { zoomScale: loadPreviewPrefs(type)?.zoomScale, fontScale: undefined };
+  return null;
+}
 
 /** Context 默认值 */
 const defaultContextValue: PreviewContextValue = {
@@ -148,112 +154,55 @@ export const PreviewProvider: React.FC<PreviewProviderProps> = ({
   // 预览类型状态
   const [previewType, setPreviewTypeState] = useState<PreviewType>(initialPreviewType);
 
-  // 缩放比例状态（尝试从 localStorage 恢复）
-  const [zoomScale, setZoomScaleState] = useState<number>(() => {
-    // 优先使用传入的初始值
-    if (initialZoomScale !== undefined) {
-      return clampNumber(initialZoomScale, ZOOM_MIN, ZOOM_MAX);
-    }
-    // 尝试从 localStorage 恢复
-    if (initialPreviewType && ['docx', 'xlsx', 'pptx'].includes(initialPreviewType)) {
-      const prefs = loadPreviewPrefs(initialPreviewType as 'docx' | 'xlsx' | 'pptx');
-      if (prefs?.zoomScale) {
-        return prefs.zoomScale;
-      }
-    }
-    return DEFAULT_ZOOM_SCALE;
-  });
+  const [zoomScale, setZoomScaleState] = useState(() =>
+    clampNumber(initialZoomScale ?? readPrefs(initialPreviewType)?.zoomScale ?? DEFAULT_ZOOM_SCALE, ZOOM_MIN, ZOOM_MAX)
+  );
+  const [fontScale, setFontScaleState] = useState(() =>
+    clampNumber(initialFontScale ?? readPrefs(initialPreviewType)?.fontScale ?? DEFAULT_FONT_SCALE, FONT_MIN, FONT_MAX)
+  );
 
-  // 字号比例状态（尝试从 localStorage 恢复，仅 docx/xlsx 使用）
-  const [fontScale, setFontScaleState] = useState<number>(() => {
-    // 优先使用传入的初始值
-    if (initialFontScale !== undefined) {
-      return clampNumber(initialFontScale, FONT_MIN, FONT_MAX);
-    }
-    // 尝试从 localStorage 恢复
-    if (initialPreviewType && ['docx', 'xlsx'].includes(initialPreviewType)) {
-      const prefs = loadPreviewPrefs(initialPreviewType as 'docx' | 'xlsx');
-      if (prefs?.fontScale) {
-        // 🔒 审计修复: 从 localStorage 恢复时也需 clamp（loadPreviewPrefs 现已验证，此处做防御性 clamp）
-        return clampNumber(prefs.fontScale, FONT_MIN, FONT_MAX);
-      }
-    }
-    return DEFAULT_FONT_SCALE;
-  });
-
-  // 设置缩放比例（仅更新状态，持久化由 useEffect 处理）
+  // 只持久化主动调整的字段。切换类型、重新打开预览和分屏中的旧快照都不能覆盖另一个窗口的调整。
   const setZoomScale = useCallback((scale: number) => {
-    const clampedScale = clampNumber(scale, ZOOM_MIN, ZOOM_MAX);
-    setZoomScaleState(clampedScale);
-  }, []);
-
-  // 设置字号比例（仅更新状态，持久化由 useEffect 处理）
-  const setFontScale = useCallback((scale: number) => {
-    const clampedScale = clampNumber(scale, FONT_MIN, FONT_MAX);
-    setFontScaleState(clampedScale);
-  }, []);
-
-  // 重置缩放为默认值
-  const resetZoom = useCallback(() => {
-    setZoomScaleState(DEFAULT_ZOOM_SCALE);
-  }, []);
-
-  // 重置字号为默认值
-  const resetFont = useCallback(() => {
-    setFontScaleState(DEFAULT_FONT_SCALE);
-  }, []);
-
-  // 使用 ref 跟踪是否为首次渲染（避免初始化时触发持久化）
-  const isInitialMount = useRef(true);
-
-  // 统一处理偏好持久化（避免闭包问题）
-  // 防抖写入：滚轮/快捷键连续缩放期间合并为一次 localStorage 写操作
-  useEffect(() => {
-    // 跳过首次渲染
-    if (isInitialMount.current) {
-      isInitialMount.current = false;
-      return;
-    }
-
-    // 持久化到 localStorage（防抖）
-    if (previewType && ['docx', 'xlsx', 'pptx'].includes(previewType)) {
-      schedulePreviewPrefsSave(previewType as 'docx' | 'xlsx' | 'pptx', {
-        zoomScale,
-        fontScale: ['docx', 'xlsx'].includes(previewType) ? fontScale : undefined,
+    const next = clampNumber(scale, ZOOM_MIN, ZOOM_MAX);
+    setZoomScaleState(next);
+    if (previewType === 'docx' || previewType === 'xlsx' || previewType === 'pptx') {
+      schedulePreviewPrefsSave(previewType, {
+        zoomScale: next,
+        fontScale: previewType === 'pptx' ? undefined : loadPreviewPrefs(previewType)?.fontScale,
       });
     }
-  }, [previewType, zoomScale, fontScale]);
+  }, [previewType]);
 
-  // Provider 卸载时立即写出待持久化的偏好，避免关闭预览丢失最后一次调整
+  const setFontScale = useCallback((scale: number) => {
+    const next = clampNumber(scale, FONT_MIN, FONT_MAX);
+    setFontScaleState(next);
+    if (previewType === 'docx' || previewType === 'xlsx') {
+      schedulePreviewPrefsSave(previewType, {
+        zoomScale: loadPreviewPrefs(previewType)?.zoomScale ?? DEFAULT_ZOOM_SCALE,
+        fontScale: next,
+      });
+    }
+  }, [previewType]);
+
+  const resetZoom = useCallback(() => setZoomScale(DEFAULT_ZOOM_SCALE), [setZoomScale]);
+  const resetFont = useCallback(() => setFontScale(DEFAULT_FONT_SCALE), [setFontScale]);
+
+  // 关闭预览或 WebView 时写出最后一次调整。分屏各自持有监听，关闭一侧不影响另一侧。
   useEffect(() => {
+    const unregister = registerEventEntries([
+      { target: 'window', type: 'beforeunload', listener: () => flushPreviewPrefsSaves() },
+    ]);
     return () => {
+      unregister();
       flushPreviewPrefsSaves();
     };
   }, []);
 
-  // 设置预览类型（切换时从 localStorage 恢复对应偏好）
   const setPreviewType = useCallback((type: PreviewType) => {
+    const prefs = readPrefs(type);
     setPreviewTypeState(type);
-
-    // 切换预览类型时，尝试恢复该类型的偏好设置
-    if (type && ['docx', 'xlsx', 'pptx'].includes(type)) {
-      const prefs = loadPreviewPrefs(type as 'docx' | 'xlsx' | 'pptx');
-      if (prefs) {
-        setZoomScaleState(prefs.zoomScale);
-        if (prefs.fontScale && ['docx', 'xlsx'].includes(type)) {
-          // 🔒 审计修复: 切换预览类型时也 clamp fontScale
-          setFontScaleState(clampNumber(prefs.fontScale, FONT_MIN, FONT_MAX));
-        }
-      } else {
-        // 无偏好时重置为默认值
-        setZoomScaleState(DEFAULT_ZOOM_SCALE);
-        setFontScaleState(DEFAULT_FONT_SCALE);
-      }
-    } else {
-      // 非文档类型时重置为默认值
-      setZoomScaleState(DEFAULT_ZOOM_SCALE);
-      setFontScaleState(DEFAULT_FONT_SCALE);
-    }
+    setZoomScaleState(prefs?.zoomScale ?? DEFAULT_ZOOM_SCALE);
+    setFontScaleState(prefs?.fontScale ?? DEFAULT_FONT_SCALE);
   }, []);
 
   // 使用 useMemo 缓存 Context 值，避免不必要的重渲染

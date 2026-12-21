@@ -2,6 +2,7 @@
  * `get_enhanced_statistics` 学习统计 SQL 查询（仓库层）。
  */
 import type { DatabaseHandle, Row, SqlParams } from '../../../platform/storage/api.ts';
+import { questionTagRowsSql } from './statistics.ts';
 
 export interface BasicLearningStatistics {
   total_mistakes: number;
@@ -82,13 +83,10 @@ export function queryLearningStatistics(
   const cardsTotal = safeCount(main, 'SELECT COUNT(*) FROM anki_cards WHERE deleted_at IS NULL');
   const totalRecords = questionsTotal + notesTotal + cardsTotal;
 
-  const tagStats: Record<string, number> = {};
+  const tagStats: Record<string, number> = Object.create(null);
   for (const row of safeAll(
     vfs,
-    `SELECT json_each.value AS tag, COUNT(*) AS total
-     FROM questions, json_each(questions.tags)
-     WHERE questions.deleted_at IS NULL AND TRIM(CAST(json_each.value AS TEXT)) <> ''
-     GROUP BY json_each.value`,
+    `SELECT tag, COUNT(*) AS total FROM (${questionTagRowsSql(false)}) WHERE tag <> '' GROUP BY tag`,
   )) {
     if (typeof row.tag === 'string' && typeof row.total === 'number' && row.total > 0) {
       tagStats[row.tag] = (tagStats[row.tag] ?? 0) + row.total;

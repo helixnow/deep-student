@@ -1,20 +1,39 @@
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { parseFlexibleTimestamp, toRfc3339Opts } from '../../../platform/time/index.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import type { ChatSession, ContentSearchResult } from '../api.ts';
 import { databaseOperation } from './errors.ts';
 import type { ChatLogger } from '../src/logger.ts';
-import { SESSION_COLUMNS, VISIBLE_SESSION_FILTER, sessionRows, type SessionRow } from './sessions.ts';
+import { ACTIVE_PERSIST_STATUS_SQL, SESSION_COLUMNS, VISIBLE_SESSION_FILTER, sessionRows, type SessionRow } from './sessions.ts';
+
+// Global discovery follows the history list. An explicitly addressed session
+// may be an internal worker, but still respects archive and deletion state.
+function searchScope(includeArchived: boolean, explicitSession = false): string {
+  const status = includeArchived ? "COALESCE(persist_status, 'active') != 'deleted'" : ACTIVE_PERSIST_STATUS_SQL;
+  const visibility = explicitSession ? '' : ` AND COALESCE(mode, 'chat') != 'agent' ${VISIBLE_SESSION_FILTER}`;
+  return `s.deleted_at IS NULL AND ${status}${visibility}`;
+}
+
+// Older imports store updated_at as Unix seconds or milliseconds. Match
+// parseFlexibleTimestamp's units for the SQL range test, before LIMIT.
+const UPDATED_DAY = `COALESCE(julianday(s.updated_at), julianday(CASE
+  WHEN CAST(s.updated_at AS INTEGER) >= 100000000000 THEN s.updated_at / 1000.0
+  WHEN CAST(s.updated_at AS INTEGER) >= 1000000000 THEN s.updated_at END, 'unixepoch'))`;
+
+function searchTimestamp(value: string): string {
+  const date = parseFlexibleTimestamp(value.trim());
+  return date ? toRfc3339Opts(date.epochNanos, 'AutoSi', true) : value;
+}
 
 export function searchSessions(db: SqlExecutor, query: string, limit: number, includeArchived: boolean, log?: ChatLogger): ChatSession[] {
   const trimmed = rustTrim(query);
-  if (!trimmed) return [];
+  if (!trimmed || !Number.isSafeInteger(limit) || limit <= 0) return [];
   const pattern = `%${trimmed.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}%`;
-  const status = includeArchived ? "persist_status IN ('active', 'archived')" : "persist_status = 'active'";
-  return databaseOperation(() => sessionRows(db.all<SessionRow>(`SELECT ${SESSION_COLUMNS} FROM chat_v2_sessions
-    WHERE mode != 'agent' AND ${status} AND (
+  return databaseOperation(() => sessionRows(db.all<SessionRow>(`SELECT ${SESSION_COLUMNS} FROM chat_v2_sessions s
+    WHERE ${searchScope(includeArchived)} AND (
       title LIKE ?1 ESCAPE '\\' OR description LIKE ?1 ESCAPE '\\' OR EXISTS (
-        SELECT 1 FROM chat_v2_session_tags t WHERE t.session_id = chat_v2_sessions.id AND t.tag LIKE ?1 ESCAPE '\\'
-      )) ${VISIBLE_SESSION_FILTER} ORDER BY updated_at DESC LIMIT ?2`, [pattern, limit]), log));
+        SELECT 1 FROM chat_v2_session_tags t WHERE t.session_id = s.id AND t.tag LIKE ?1 ESCAPE '\\'
+      )) ORDER BY updated_at DESC LIMIT ?2`, [pattern, limit]), log));
 }
 
 function escapeHtmlForSnippet(text: string): string {
@@ -25,46 +44,61 @@ function escapeHtmlForSnippet(text: string): string {
     .replaceAll('"', '&quot;');
 }
 
+// History and palette previews are clamped to two lines. Keep the first
+// highlight in view even when unicode61 counts a whole paragraph as one token.
+function clipSnippetPrefix(text: string, matchIdx: number): string {
+  if (matchIdx <= 16) return text;
+  let start = matchIdx - 16;
+  if (/[\uDC00-\uDFFF]/.test(text[start]!)) start--;
+  return '...' + text.slice(start);
+}
+
 function buildLikeSnippet(content: string, query: string, radius = 48): string {
-  const lowerContent = content.toLowerCase();
-  const lowerQuery = query.toLowerCase();
-  const matchIdx = lowerContent.indexOf(lowerQuery);
+  // SQLite LIKE folds ASCII only. Unicode lowercasing can expand a character
+  // (e.g. İ) and make an index point past the actual match.
+  const fold = (text: string) => text.replace(/[A-Z]+/g, letters => letters.toLowerCase());
+  const matchIdx = fold(content).indexOf(fold(query));
   if (matchIdx < 0) {
     const head = content.slice(0, radius * 2);
     return escapeHtmlForSnippet(head) + (content.length > head.length ? '...' : '');
   }
-  const start = Math.max(0, matchIdx - radius);
-  const end = Math.min(content.length, matchIdx + query.length + radius);
-  const prefix = start > 0 ? '...' : '';
+  let end = Math.min(content.length, matchIdx + query.length + radius);
+  if (/[\uD800-\uDBFF]/.test(content[end - 1]!)) end--;
   const suffix = end < content.length ? '...' : '';
-  const before = escapeHtmlForSnippet(content.slice(start, matchIdx));
+  const before = escapeHtmlForSnippet(clipSnippetPrefix(content.slice(0, matchIdx), matchIdx));
   const hit = escapeHtmlForSnippet(content.slice(matchIdx, matchIdx + query.length));
   const after = escapeHtmlForSnippet(content.slice(matchIdx + query.length, end));
-  return `${prefix}${before}<mark>${hit}</mark>${after}${suffix}`;
+  return `${before}<mark>${hit}</mark>${after}${suffix}`;
 }
 
 export function searchContent(db: SqlExecutor, query: string, limit: number, dateFrom: string | null = null,
   dateTo: string | null = null, sessionId: string | null = null, includeArchived = false, log?: ChatLogger): ContentSearchResult[] {
   const trimmed = rustTrim(query);
-  if (!trimmed) return [];
+  if (!trimmed || !Number.isSafeInteger(limit) || limit <= 0) return [];
   const fts = trimmed.split(/\p{White_Space}+/u).map(token => `"${token.replaceAll('"', '""')}"`).join(' ');
-  const status = includeArchived ? "s.persist_status IN ('active', 'archived')" : "s.persist_status = 'active'";
+  const scope = `${searchScope(includeArchived, sessionId !== null)}
+    AND m.deleted_at IS NULL AND b.deleted_at IS NULL AND b.block_type IN ('content', 'thinking')
+    AND (?2 IS NULL OR ${UPDATED_DAY} >= julianday(?2))
+    AND (?3 IS NULL OR ${UPDATED_DAY} <= julianday(?3))
+    AND (?4 IS NULL OR s.id = ?4)`;
   return databaseOperation(() => {
+    // The standalone FTS index is linked by rowid. Never preview stale text
+    // belonging to a different version of the block (or a recycled rowid).
     const ftsHits = db.all<ContentSearchResult>(`SELECT s.id AS sessionId, s.title AS sessionTitle,
       m.id AS messageId, b.id AS blockId, m.role AS role,
       snippet(chat_v2_content_fts, 0, X'02', X'03', '...', 40) AS snippet, s.updated_at AS updatedAt
       FROM chat_v2_content_fts fts JOIN chat_v2_blocks b ON fts.rowid = b.rowid
       JOIN chat_v2_messages m ON b.message_id = m.id JOIN chat_v2_sessions s ON m.session_id = s.id
-      WHERE chat_v2_content_fts MATCH ?1 AND ${status}
-        AND (?2 IS NULL OR julianday(s.updated_at) >= julianday(?2))
-        AND (?3 IS NULL OR julianday(s.updated_at) <= julianday(?3))
-        AND (?4 IS NULL OR s.id = ?4) ORDER BY bm25(chat_v2_content_fts) LIMIT ?5`,
+      WHERE chat_v2_content_fts MATCH ?1 AND fts.content = b.content AND ${scope}
+      ORDER BY bm25(chat_v2_content_fts), b.rowid LIMIT ?5`,
     [fts, dateFrom, dateTo, sessionId, limit]).flatMap(row => {
       if (typeof row.snippet !== 'string' || typeof row.role !== 'string' || typeof row.updatedAt !== 'string') {
         log?.warn('[ChatV2Repo] Search row error: ' + String(row.blockId));
         return [];
       }
-      return [{ ...row, snippet: escapeHtmlForSnippet(row.snippet).replaceAll('\x02', '<mark>').replaceAll('\x03', '</mark>') }];
+      const clipped = clipSnippetPrefix(row.snippet, row.snippet.indexOf('\x02'));
+      return [{ ...row, updatedAt: searchTimestamp(row.updatedAt),
+        snippet: escapeHtmlForSnippet(clipped).replaceAll('\x02', '<mark>').replaceAll('\x03', '</mark>') }];
     });
 
     if (ftsHits.length >= limit) return ftsHits;
@@ -78,10 +112,8 @@ export function searchContent(db: SqlExecutor, query: string, limit: number, dat
       b.content AS content, s.updated_at AS updatedAt
       FROM chat_v2_blocks b
       JOIN chat_v2_messages m ON b.message_id = m.id JOIN chat_v2_sessions s ON m.session_id = s.id
-      WHERE b.block_type IN ('content', 'thinking') AND b.content LIKE ?1 ESCAPE '\\' AND ${status}
-        AND (?2 IS NULL OR julianday(s.updated_at) >= julianday(?2))
-        AND (?3 IS NULL OR julianday(s.updated_at) <= julianday(?3))
-        AND (?4 IS NULL OR s.id = ?4) ORDER BY s.updated_at DESC LIMIT ?5`,
+      WHERE b.content LIKE ?1 ESCAPE '\\' AND ${scope}
+      ORDER BY s.updated_at DESC, b.rowid LIMIT ?5`,
     [likePattern, dateFrom, dateTo, sessionId, remaining + seenBlocks.size]);
 
     const merged = [...ftsHits];
@@ -97,7 +129,7 @@ export function searchContent(db: SqlExecutor, query: string, limit: number, dat
         blockId: row.blockId,
         role: row.role,
         snippet: buildLikeSnippet(row.content, trimmed),
-        updatedAt: row.updatedAt,
+        updatedAt: searchTimestamp(row.updatedAt),
       });
     }
     return merged;
@@ -147,6 +179,6 @@ export function getTagsForSessions(db: SqlExecutor, ids: string[]): Record<strin
 export function listAllTags(db: SqlExecutor): [string, number][] {
   return databaseOperation(() => db.all<{ tag: string; cnt: number }>(`SELECT t.tag, COUNT(*) AS cnt
     FROM chat_v2_session_tags t JOIN chat_v2_sessions s ON t.session_id = s.id
-    WHERE s.persist_status = 'active' GROUP BY t.tag ORDER BY cnt DESC, t.tag ASC`)
+    WHERE ${searchScope(false)} GROUP BY t.tag ORDER BY cnt DESC, t.tag ASC`)
     .flatMap(row => typeof row.tag === 'string' && typeof row.cnt === 'number' ? [[row.tag, row.cnt] as [string, number]] : []));
 }

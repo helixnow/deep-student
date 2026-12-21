@@ -60,10 +60,10 @@ import { buildFileAccept, MARKDOWN_FILE_ACCEPT_MIME } from '@/utils/fileAccept';
 // Skills 模块
 import {
   skillRegistry,
+  getBuiltinSkills,
   subscribeToSkillRegistry,
   reloadSkills,
   createSkill,
-  readSkillFile,
   updateSkill,
   deleteSkill,
   serializeSkillToMarkdown,
@@ -100,6 +100,7 @@ import {
 import { SkillsList } from './SkillsList';
 import { SkillDetailPreview } from './SkillDetailPreview';
 import { useSkillEditorSaveState, type SkillEditorPosition } from './skillEditorDraft';
+import { persistSkill, readCurrentSkill, skillWritesInProgress, type PendingSkillWrite } from './skillEditorPersistence';
 import { SkillEditorModal, type SkillFormData } from './SkillEditorModal';
 import { SkillFullscreenEditor } from './SkillFullscreenEditor';
 import { SkillTapBrowser } from './SkillTapBrowser';
@@ -132,11 +133,6 @@ const GLOBAL_SKILLS_PATH = '~/.deep-student/skills';
 /** 声明式插件（.dspack）提供的技能仅可只读查看，不可本地编辑或删除 */
 function isPluginProvidedSkill(skill: SkillDefinition | null | undefined): boolean {
   return Boolean(skill?.sourcePath?.startsWith('plugin://'));
-}
-
-// Windows 的目录枚举结果可能与加载器拼接的 "/SKILL.md" 混用分隔符。
-function sameSkillFile(a: string, b: string): boolean {
-  return a.replaceAll('\\', '/') === b.replaceAll('\\', '/');
 }
 
 // 纯 ".md" 会让 wry Android 选择器在不认识 md 的系统上崩溃（validTypes 为空）；
@@ -238,7 +234,14 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
   const { t } = useTranslation(['skills', 'common', 'sidebar']);
 
   // ========== 响应式布局 ==========
-  const { isSmallScreen } = useBreakpoint();
+  const { isSmallScreen: compact } = useBreakpoint();
+  const [composing, setComposing] = useState(false);
+  const [isSmallScreen, setSmallScreen] = useState(compact);
+  // Input holds the provisional text locally. Wait for compositionend/blur
+  // and the draft layout effect before replacing its DOM at a breakpoint.
+  useLayoutEffect(() => {
+    if (!composing) setSmallScreen(compact);
+  }, [compact, composing]);
   // workbench 窗口标题栏 app 槽位查找（与 ChatAppWindow 同款：壳内查询 + 观察兜底）
   const [windowTitlebarSlot, setWindowTitlebarSlot] = useState<HTMLElement | null>(null);
   useLayoutEffect(() => {
@@ -295,20 +298,22 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
   // 编辑器状态
   const [editorOpen, setEditorOpen] = useState(false);
   const saveState = useSkillEditorSaveState();
-  const { savingRef } = saveState;
-  const pendingCreation = useRef<{ id: string; path: string; content: string } | null>(null);
+  const { savingRef, setConfirmDiscard } = saveState;
+  const pendingWrite = useRef<PendingSkillWrite | null>(null);
   const draftRef = useRef<SkillFormData | null>(null);
   const positionRef = useRef<SkillEditorPosition | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   // A window resize changes the presentation, never the current editing session.
   const screenPosition = editorOpen ? 'right' : listPosition;
   const closeEditor = useCallback(() => {
-    pendingCreation.current = null;
+    pendingWrite.current = null;
     draftRef.current = null;
     positionRef.current = null;
+    setComposing(false);
+    setConfirmDiscard(false);
     setEditorOpen(false);
     setScreenPosition('center');
-  }, []);
+  }, [setConfirmDiscard]);
   const [editingSkill, setEditingSkill] = useState<SkillDefinition | null>(null);
   const [editorLocation, setEditorLocation] = useState<SkillLocation>('global');
 
@@ -523,8 +528,9 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
 
   // 打开创建编辑器
   const handleCreate = useCallback(() => {
-    if (draftRef.current || savingRef.current || inlineDeleting) return;
-    pendingCreation.current = null;
+    if (draftRef.current || savingRef.current || composing || inlineDeleting) return;
+    pendingWrite.current = null;
+    positionRef.current = null;
     setSkillToDelete(null);
     opener.current = document.activeElement as HTMLElement | null;
     setPreviewSkillId(null);
@@ -533,19 +539,26 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
     setSelectedSkillId(null);
     setEditOriginRect(null); // 创建时没有原始位置
     setEditorOpen(true);
-  }, [inlineDeleting, savingRef]);
+  }, [inlineDeleting, savingRef, composing]);
 
   // 打开编辑器
   const handleEdit = useCallback((skill: SkillDefinition, cardRect?: DOMRect) => {
     // A workbench command can target another skill while the editor is open.
     // Keep the draft bound to its original skill until it is saved or discarded.
     if (inlineDeleting || (editorOpen && skillToDelete)) return false;
-    if (draftRef.current || savingRef.current) return editingSkill?.id === skill.id;
+    if (draftRef.current || savingRef.current || composing) return editingSkill?.id === skill.id;
     if (isPluginProvidedSkill(skill)) {
       showGlobalNotification('info', t('skills:management.plugin_readonly'));
       return false;
     }
-    pendingCreation.current = null;
+    // The loader only applies saved customizations to the editable built-in
+    // catalog. Tool groups and host resources reload from their own sources.
+    if (skill.isBuiltin && !getBuiltinSkills().some((item) => item.id === skill.id)) {
+      showGlobalNotification('info', t('skills:management.builtin_readonly'));
+      return false;
+    }
+    pendingWrite.current = null;
+    positionRef.current = null;
     setSkillToDelete(null);
     opener.current = document.activeElement as HTMLElement | null;
     setPreviewSkillId(null);
@@ -567,7 +580,7 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
     
     setEditorOpen(true);
     return true;
-  }, [editorOpen, editingSkill, inlineDeleting, skillToDelete, savingRef, isSmallScreen, t]);
+  }, [editorOpen, editingSkill, inlineDeleting, skillToDelete, savingRef, isSmallScreen, composing, t]);
 
   // 打开删除确认
   const handleDelete = useCallback((skill: SkillDefinition) => {
@@ -587,143 +600,40 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
 
   // 保存技能
   const handleSave = useCallback(async (data: SkillFormData) => {
-    const isEdit = Boolean(editingSkill);
-    const isBuiltinSkill = editingSkill?.isBuiltin === true;
-
-    if (isEdit && editingSkill && isPluginProvidedSkill(editingSkill)) {
+    const { id } = data;
+    if (isPluginProvidedSkill(editingSkill)) {
       throw new Error(t('skills:management.plugin_readonly'));
     }
-
-    const registered = skillRegistry.get(data.id);
-    const pending = pendingCreation.current;
-    if (!editingSkill && registered && pending?.id !== data.id) {
-      throw new Error(t('skills:management.save_id_taken', { id: data.id }));
+    if (!editingSkill && skillRegistry.get(id) && pendingWrite.current?.id !== id) {
+      throw new Error(t('skills:management.save_id_taken', { id }));
     }
-    const originalPath = editingSkill?.sourcePath ?? pending?.path;
-    if (registered && originalPath && !sameSkillFile(registered.sourcePath, originalPath)) {
-      throw new Error(t('skills:management.save_verify_conflict', { id: data.id }));
-    }
-
-    if (isEdit && editingSkill && isBuiltinSkill) {
-      // 内置技能：保存自定义到数据库
-      const customization = {
-        name: data.name,
-        description: data.description,
-        version: data.version || undefined,
-        author: data.author || undefined,
-        priority: data.priority,
-        disableAutoInvoke: data.disableAutoInvoke,
-        allowedTools: data.allowedTools,
-        skillType: data.skillType,
-        relatedSkills: data.relatedSkills,
-        dependencies: data.dependencies,
-        content: data.content,
-        embeddedTools: data.embeddedTools,
-      };
-      await saveBuiltinSkillCustomization(editingSkill.id, customization);
-      await reloadSkills();
-      setRegistryVersion((v) => v + 1);
-      showGlobalNotification(
-        'success',
-        t('skills:management.builtin_save_success')
-      );
-      return;
-    }
-
-    let savedSkillId: string;
-    let savedPath: string;
-    if (isEdit && editingSkill) {
-      // 用户技能：更新文件系统
-      const content = serializeSkillToMarkdown(
-        {
-          name: data.name,
-          description: data.description,
-          version: data.version || undefined,
-          author: data.author || undefined,
-          priority: data.priority,
-          disableAutoInvoke: data.disableAutoInvoke,
-          allowedTools: data.allowedTools,
-          skillType: data.skillType,
-          relatedSkills: data.relatedSkills,
-          dependencies: data.dependencies,
-          embeddedTools: data.embeddedTools,
-          // 表单无 artifact 编辑器——保留解析出的原值，避免保存后静默丢失
-          artifact: editingSkill.artifact,
-          preservedFrontmatter: editingSkill.preservedFrontmatter,
-        },
-        data.content
-      );
-      const skillFilePath = editingSkill.sourcePath;
-      await updateSkill({ path: skillFilePath, content });
-      savedSkillId = editingSkill.id;
-      savedPath = skillFilePath;
-    } else {
-      // 创建新技能（只能创建用户技能）
-      const content = serializeSkillToMarkdown(
-        {
-          name: data.name,
-          description: data.description,
-          version: data.version || undefined,
-          author: data.author || undefined,
-          priority: data.priority,
-          disableAutoInvoke: data.disableAutoInvoke,
-          allowedTools: data.allowedTools,
-          skillType: data.skillType,
-          relatedSkills: data.relatedSkills,
-          dependencies: data.dependencies,
-          embeddedTools: data.embeddedTools,
-        },
-        data.content
-      );
-      // 文件可能已经创建，只有后面的重载/验证失败。重试时不要再次创建目录，
-      // 也不能把其他来源的同名技能或外部已改写的文件当作当前草稿覆盖。
-      if (pending?.id === data.id) {
-        const existing = await readSkillFile(pending.path);
-        if (!sameSkillFile(existing.path, pending.path) || existing.content !== pending.content) {
-          throw new Error(t('skills:management.save_verify_conflict', { id: data.id }));
-        }
-        savedPath = pending.path;
-        if (content !== pending.content) {
-          await updateSkill({ path: savedPath, content });
-          pendingCreation.current = { ...pending, content };
-        }
-      } else {
-        const created = await createSkill({
-          basePath: GLOBAL_SKILLS_PATH,
-          skillId: data.id,
-          content,
-        });
-        savedPath = created.path;
-        pendingCreation.current = { id: data.id, path: savedPath, content };
-      }
-      savedSkillId = data.id;
-    }
-
-    // 刷新列表并校验技能确实已持久化且可被重新加载，避免写出损坏/空技能仍弹出假成功提示
-    await reloadSkills();
-    setRegistryVersion((v) => v + 1);
-    const loadedSkill = skillRegistry.get(savedSkillId);
-    if (!loadedSkill) {
-      throw new Error(t('skills:management.save_verify_missing', { id: savedSkillId }));
-    }
-    if (!sameSkillFile(loadedSkill.sourcePath, savedPath)) {
-      throw new Error(t('skills:management.save_verify_conflict', { id: savedSkillId }));
-    }
-
-    // 使本地用户自建/保存的自定义技能「保存即生效」（同时处于启用 + 已信任状态）
-    setSkillDisabled(savedSkillId, false);
+    const conflict = new Error(t('skills:management.save_verify_conflict', { id }));
+    if (skillWritesInProgress.has(id)) throw conflict;
+    skillWritesInProgress.add(id);
     try {
-      await setSkillTrustOverride(savedSkillId, 'trusted', loadedSkill);
-    } catch (trustError) {
-      console.warn('[SkillsManagement] Auto-trust after local save failed:', trustError);
-      showGlobalNotification('warning', t('skills:management.saved_trust_failed'));
-      return;
-    }
+      const saved = await persistSkill({
+        skill: editingSkill, data, pending: pendingWrite, basePath: GLOBAL_SKILLS_PATH, conflict,
+        missing: new Error(t('skills:management.save_verify_missing', { id })),
+      });
+      setRegistryVersion((v) => v + 1);
+      if (saved.isBuiltin) {
+        showGlobalNotification('success', t('skills:management.builtin_save_success'));
+        return;
+      }
 
-    showGlobalNotification(
-      'success',
-      t(isEdit ? 'skills:management.save_success' : 'skills:management.create_success')
-    );
+      // 只有重载结果与提交内容一致时，才启用并信任本次保存的包。
+      setSkillDisabled(id, false);
+      try {
+        await setSkillTrustOverride(id, 'trusted', saved);
+      } catch (trustError) {
+        console.warn('[SkillsManagement] Auto-trust after local save failed:', trustError);
+        showGlobalNotification('warning', t('skills:management.saved_trust_failed'));
+        return;
+      }
+      showGlobalNotification('success', t(editingSkill ? 'skills:management.save_success' : 'skills:management.create_success'));
+    } finally {
+      skillWritesInProgress.delete(id);
+    }
   }, [editingSkill, t]);
 
   // 请求恢复内置技能默认值（风险操作：先经列表顶部行内确认横幅，再真正执行）
@@ -790,14 +700,24 @@ export const SkillsManagementPage: React.FC<SkillsManagementPageProps> = ({
       skillToDelete.packageRoot && !skillToDelete.packageRoot.startsWith('builtin://')
         ? skillToDelete.packageRoot
         : skillToDelete.sourcePath.replace(/[\\/]SKILL\.md$/i, '');
+    const { id } = skillToDelete;
+    if (skillWritesInProgress.has(id)) {
+      showGlobalNotification('error', t('skills:management.delete_failed'), t('skills:management.save_verify_conflict', { id }));
+      return;
+    }
+    skillWritesInProgress.add(id);
     setInlineDeleting(true);
     try {
+      if (editorOpen) {
+        await readCurrentSkill(skillToDelete, pendingWrite.current, new Error(t('skills:management.save_verify_conflict', { id })));
+      }
       await deleteSkill(dirPath);
     } catch (error) {
       console.error('[SkillsManagement] 删除失败:', error);
       showGlobalNotification('error', t('skills:management.delete_failed'), String(error));
       return;
     } finally {
+      skillWritesInProgress.delete(id);
       setInlineDeleting(false);
     }
 
@@ -1919,12 +1839,14 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
       {/* 面板内容 - 编辑器（嵌入模式，头部由统一顶栏管理） */}
       {editorOpen && (
         <SkillEditorModal
+          key={editingSkill ? `edit-${editingSkill.id}` : 'create'}
           open={true}
           onOpenChange={(next) => { if (!next) closeEditor(); }}
           draftRef={draftRef}
           positionRef={positionRef}
           onDirtyChange={onDirtyChange}
           saveState={saveState}
+          onComposingChange={setComposing}
           deleteConfirmation={editorDeleteConfirmation}
           skill={editingSkill ?? undefined}
           location={editorLocation}
@@ -2444,6 +2366,7 @@ const handleImportFile = useCallback(async (e: React.ChangeEvent<HTMLInputElemen
           positionRef={positionRef}
           onDirtyChange={onDirtyChange}
           saveState={saveState}
+          onComposingChange={setComposing}
           deleteConfirmation={editorDeleteConfirmation}
           requestCloseRef={editorRequestCloseRef}
           skill={editingSkill ?? undefined}

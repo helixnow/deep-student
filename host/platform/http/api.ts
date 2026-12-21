@@ -51,6 +51,8 @@ export interface HttpRequestInit {
    * `public-pinned` + `follow` 每一跳都重新解析、校验并钉住；`manual` 时由调用方逐跳再发请求。
    */
   readonly destination?: HttpDestination;
+  /** Keep local bridges on-device even when Node has an implicit environment proxy. */
+  readonly bypassLoopback?: boolean;
   /**
    * 是否允许回环地址（私网、链路本地等始终拒绝）。`any` 下不起作用。
    * - `public-pinned`：默认 false。只应在用户已批准访问本机、且请求 URL 本身指向本机（回环字面量或 `localhost`）时打开。
@@ -143,6 +145,28 @@ export interface HttpService {
 // 必须引入 Context 才能合并到 cordis 重导出的 Context（而不是新建同名接口）。
 import type { Context } from '@deepseek-ai/cordis';
 export type { Context };
+
+/** Bridge fetch-based clients to the current Host service. Keep their own deadlines (including open SSE streams).
+ * A minimal host may lack the service. Never retry a failed service request via global fetch. */
+export function createHostFetch(
+  lookup: () => HttpService | undefined,
+  policy: Pick<HttpRequestInit, 'destination' | 'allowLoopback' | 'bypassLoopback'> = {},
+): typeof fetch {
+  return (input, init) => {
+    const http = lookup();
+    if (!http) return globalThis.fetch(input, init);
+    const request = input instanceof Request ? new Request(input, init) : undefined;
+    return http.fetch(request?.url ?? input as string | URL, {
+      ...policy,
+      method: request?.method ?? init?.method,
+      headers: request?.headers ?? init?.headers,
+      body: (request ? request.body : init?.body) as HttpRequestInit['body'],
+      redirect: request?.redirect ?? init?.redirect,
+      signal: request?.signal ?? init?.signal ?? undefined,
+      timeoutMs: null,
+    });
+  };
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {

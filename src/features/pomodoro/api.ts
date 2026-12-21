@@ -21,6 +21,8 @@ export interface PomodoroRecord {
 }
 
 export interface CreatePomodoroInput {
+  /** 一轮计时共用同一个请求标识，丢失回执后可安全重放。 */
+  requestId?: string;
   todoItemId?: string;
   startTime: string;
   endTime?: string;

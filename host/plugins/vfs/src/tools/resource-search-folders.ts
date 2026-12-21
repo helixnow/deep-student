@@ -1,4 +1,5 @@
 /** builtin_resource_executor.rs:1677-2041. */
+import { bindPayload } from './resource-payload.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { rustTrim } from '../../../../platform/util/portable.ts';
 import { DstuListOptions } from '../dstu-types.ts';
@@ -8,7 +9,7 @@ import { inferTypeFromId } from './resource-read-helpers.ts';
 import { resolveReadTarget } from './resource-read.ts';
 import { parseResourceType } from './resource-list.ts';
 import {
-  scopedKeywordResults,
+  catalogEvidence, scopedKeywordResults,
   isHiddenResourceTitle,
   resourceReadScope,
   unassignedResourceHint,
@@ -130,6 +131,7 @@ export function executeResourceSearch(
   const nodes = scopedKeywordResults(toolVfsDatabase(ctx).getConnSafe(), rawNodes, effectiveScope, folder, filter, topK);
   const unassignedHint = scoped && args.include_unassigned !== true && query.trim() !== ''
     ? unassignedResourceHint(ctx, effectiveScope, folder, () => folderAllowed ? rawNodes : fetchNodes(), filter) : undefined;
+  const evidence = catalogEvidence(toolVfsDatabase(ctx).getConnSafe(), nodes);
   const snippetCache = new Map<string, string | null>();
   const items = nodes.map(node => {
     const compatible = ['file', 'image', 'textbook'].includes(node.type);
@@ -139,11 +141,12 @@ export function executeResourceSearch(
       snippetCache.set(node.id, snippet);
     }
     return {
-      id: node.id, name: node.name, type: node.type, path: node.path, updatedAt: node.updatedAt, snippet: snippet ?? null,
+      id: node.id, evidence: evidence(node), name: node.name, type: node.type, path: node.path, updatedAt: node.updatedAt, snippet: snippet ?? null,
       chatankiCompatible: compatible, chatankiTargetId: compatible ? node.id : null,
     };
   });
   const durationMs = Math.floor(performance.now() - start);
+  items.forEach(bindPayload);
   ctx.logger.debug('[BuiltinResourceExecutor] resource_search completed: %d results in %dms', items.length, durationMs);
   return { success: true, query, items, count: items.length, durationMs, ...(unassignedHint ? { unassignedHint } : {}) };
 }

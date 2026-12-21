@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { usePomodoroStore } from '../stores/usePomodoroStore';
+import type { PomodoroState } from '../types';
 import { formatClock } from '../utils/focusDuration';
 
 interface SwitchRequest {
@@ -9,14 +10,27 @@ interface SwitchRequest {
   taskTitle: string | null;
   previousId: string | null;
   session: string | null;
+  phaseId?: string | null;
+}
+
+type TaskTarget = { id: string; title: string } | null;
+
+function matchesSession(state: PomodoroState, request: SwitchRequest) {
+  return state.mode === 'work' && state.currentTaskId === request.previousId &&
+    state.sessionStartTime === request.session && state.phaseId === request.phaseId;
 }
 
 /** Only the open dialog follows the timer. A list of idle task rows needs no tick subscription. */
-function TaskSwitchDialog({ request, close }: { request: SwitchRequest; close: () => void }) {
+function TaskSwitchDialog({ request, targetTask, close }: {
+  request: SwitchRequest;
+  targetTask?: TaskTarget;
+  close: () => void;
+}) {
   const { t } = useTranslation('todo');
   const state = usePomodoroStore();
-  const { taskId, taskTitle, previousId, session } = request;
-  const isCurrent = state.mode === 'work' && state.sessionStartTime === session && state.currentTaskId === previousId;
+  const { taskId, taskTitle } = request;
+  const isCurrent = matchesSession(state, request) && (targetTask === undefined ||
+    (targetTask?.id === taskId && targetTask.title === taskTitle));
   useEffect(() => {
     if (!isCurrent) close();
   }, [close, isCurrent]);
@@ -33,7 +47,7 @@ function TaskSwitchDialog({ request, close }: { request: SwitchRequest; close: (
   const choose = (restart: boolean) => {
     close();
     const timer = usePomodoroStore.getState();
-    if (timer.sessionStartTime !== session || timer.currentTaskId !== previousId || timer.mode !== 'work') return;
+    if (!matchesSession(timer, request)) return;
     if (timer.phaseEndsAt != null && timer.phaseEndsAt <= Date.now()) {
       timer.syncWallClock();
       return;
@@ -70,7 +84,8 @@ function TaskSwitchDialog({ request, close }: { request: SwitchRequest; close: (
   );
 }
 
-export function usePomodoroTaskSwitch() {
+/** Todo rows and details supply their live target, or null when it can no longer be started. */
+export function usePomodoroTaskSwitch(targetTask?: TaskTarget) {
   const { t } = useTranslation('todo');
   const nextFocusDuration = usePomodoroStore((s) =>
     s.mode === 'work' ? null : s.settings.countUp ? t('pomodoro.countUpLabel') : formatClock(s.settings.workDuration),
@@ -79,13 +94,18 @@ export function usePomodoroTaskSwitch() {
   const chooseTask = (taskId: string | null, taskTitle: string | null, action: 'bind' | 'start') => {
     const timer = usePomodoroStore.getState();
     if (timer.mode === 'work' && taskId !== timer.currentTaskId) {
-      setRequest({ taskId, taskTitle, previousId: timer.currentTaskId, session: timer.sessionStartTime });
+      setRequest({
+        taskId, taskTitle, previousId: timer.currentTaskId,
+        session: timer.sessionStartTime, phaseId: timer.phaseId,
+      });
     } else if (action === 'bind') {
       timer.bindTask(taskId, taskTitle);
     } else {
       timer.start(taskId ?? undefined, taskTitle ?? undefined);
     }
   };
-  const taskDialog = request && <TaskSwitchDialog request={request} close={() => setRequest(null)} />;
+  const taskDialog = request && (
+    <TaskSwitchDialog request={request} targetTask={targetTask} close={() => setRequest(null)} />
+  );
   return { chooseTask, taskDialog, nextFocusDuration };
 }

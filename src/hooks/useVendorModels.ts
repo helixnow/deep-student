@@ -129,16 +129,14 @@ export const buildResolvedConfigs = (
     .filter((cfg): cfg is ApiConfig => Boolean(cfg));
 };
 
-const dispatchVendorModelChange = (vendors: VendorConfig[], profiles: ModelProfile[]) => {
+// A successful edit may have merged with another window. The existing change
+// listener reloads the committed, masked catalog. Never publish a stale draft.
+const dispatchVendorModelChange = () => {
   if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') {
     return;
   }
   try {
-    window.dispatchEvent(
-      new CustomEvent('api_configurations_changed', {
-        detail: { vendors, modelProfiles: profiles },
-      })
-    );
+    window.dispatchEvent(new CustomEvent('api_configurations_changed'));
   } catch (error: unknown) {
     console.warn('broadcast vendor/model change failed:', error);
   }
@@ -153,9 +151,13 @@ export const useVendorModels = () => {
   const [error, setError] = useState<string | null>(null);
   const [openAICodexAuthenticated, setOpenAICodexAuthenticated] = useState(false);
   const loadSequenceRef = useRef(0);
+  // A slot-only refresh can finish while a catalog read is waiting for
+  // providers. Both paths publish assignments to the same state.
+  const assignmentSequenceRef = useRef(0);
 
   const loadAll = useCallback(async () => {
     const sequence = ++loadSequenceRef.current;
+    const assignmentSequence = ++assignmentSequenceRef.current;
     setLoading(true);
     try {
       const [vendorData, profileData, assignmentData, codexStatus] = await Promise.all([
@@ -169,7 +171,9 @@ export const useVendorModels = () => {
       if (sequence !== loadSequenceRef.current) return;
       setVendors(vendorData ?? []);
       setModelProfiles(profileData ?? []);
-      setModelAssignments(normalizeAssignments(assignmentData ?? undefined));
+      if (assignmentSequence === assignmentSequenceRef.current) {
+        setModelAssignments(normalizeAssignments(assignmentData ?? undefined));
+      }
       setOpenAICodexAuthenticated(codexStatusHasUsableSession(codexStatus));
       setError(null);
     } catch (err: unknown) {
@@ -205,8 +209,10 @@ export const useVendorModels = () => {
 
   // 监听外部模型分配变更（Chat V2 修改默认模型后广播），仅刷新 assignments 避免过时状态
   const reloadAssignments = useCallback(async () => {
+    const sequence = ++assignmentSequenceRef.current;
     try {
       const fresh = await TauriAPI.getModelAssignments();
+      if (sequence !== assignmentSequenceRef.current) return;
       setModelAssignments(normalizeAssignments(fresh ?? undefined));
     } catch {}
   }, []);
@@ -215,37 +221,12 @@ export const useVendorModels = () => {
     [reloadAssignments],
   );
 
-  const clearAssignmentsForProfiles = useCallback(
-    async (profileIds: string[]) => {
-      if (!profileIds.length) {
-        return;
-      }
-      const next = { ...modelAssignments };
-      let changed = false;
-      (Object.keys(next) as Array<keyof ModelAssignments>).forEach(key => {
-        const current = next[key];
-        if (current && profileIds.includes(current)) {
-          next[key] = null;
-          changed = true;
-        }
-      });
-      if (changed) {
-        await TauriAPI.saveModelAssignments(next);
-        setModelAssignments(next);
-        broadcastModelAssignmentsChange();
-      }
-    },
-    [modelAssignments]
-  );
-
   const persistVendors = useCallback(
-    async (next: VendorConfig[]) => {
+    async (next: VendorConfig[], base = vendors) => {
       setSaving(true);
       try {
-        await TauriAPI.saveVendorConfigs(next);
-        const masked = await TauriAPI.getVendorConfigs();
-        setVendors(masked);
-        dispatchVendorModelChange(masked, modelProfiles);
+        await TauriAPI.saveVendorConfigs(next, base);
+        dispatchVendorModelChange();
         setError(null);
       } catch (err: unknown) {
         console.error('[useVendorModels] Failed to save vendor configs:', err);
@@ -255,16 +236,15 @@ export const useVendorModels = () => {
         setSaving(false);
       }
     },
-    [modelProfiles]
+    [vendors]
   );
 
   const persistModelProfiles = useCallback(
-    async (next: ModelProfile[]) => {
+    async (next: ModelProfile[], base = modelProfiles) => {
       setSaving(true);
       try {
-        await TauriAPI.saveModelProfiles(next);
-        setModelProfiles(next);
-        dispatchVendorModelChange(vendors, next);
+        await TauriAPI.saveModelProfiles(next, base);
+        dispatchVendorModelChange();
         setError(null);
       } catch (err: unknown) {
         console.error('[useVendorModels] Failed to save model profiles:', err);
@@ -274,7 +254,7 @@ export const useVendorModels = () => {
         setSaving(false);
       }
     },
-    [vendors]
+    [modelProfiles]
   );
 
   const upsertVendor = useCallback(
@@ -289,17 +269,14 @@ export const useVendorModels = () => {
   );
 
   const deleteVendor = useCallback(
-    async (vendorId: string) => {
-      const nextVendors = vendors.filter(v => v.id !== vendorId);
-      const removedProfileIds = modelProfiles
-        .filter(mp => mp.vendorId === vendorId)
-        .map(mp => mp.id);
-      const nextProfiles = modelProfiles.filter(mp => mp.vendorId !== vendorId);
-      await persistVendors(nextVendors);
-      await persistModelProfiles(nextProfiles);
-      await clearAssignmentsForProfiles(removedProfileIds);
+    async (vendorId: string, confirmed?: VendorConfig) => {
+      // The host removes this account's current profiles and assignments in
+      // the same transaction, including models added since this window opened.
+      const base = confirmed ? vendors.map(v => v.id === vendorId ? confirmed : v) : vendors;
+      await persistVendors(vendors.filter(v => v.id !== vendorId), base);
+      broadcastModelAssignmentsChange();
     },
-    [vendors, modelProfiles, persistVendors, persistModelProfiles, clearAssignmentsForProfiles]
+    [vendors, persistVendors]
   );
 
   const upsertModelProfile = useCallback(
@@ -319,21 +296,23 @@ export const useVendorModels = () => {
   );
 
   const deleteModelProfile = useCallback(
-    async (profileId: string) => {
+    async (profileId: string, confirmed?: ModelProfile) => {
       const next = modelProfiles.filter(mp => mp.id !== profileId);
-      await persistModelProfiles(next);
-      await clearAssignmentsForProfiles([profileId]);
+      // A directory refresh while the confirmation is open must not change
+      // which version of this row the user agreed to remove.
+      const base = confirmed ? modelProfiles.map(p => p.id === profileId ? confirmed : p) : modelProfiles;
+      await persistModelProfiles(next, base);
+      broadcastModelAssignmentsChange();
     },
-    [modelProfiles, persistModelProfiles, clearAssignmentsForProfiles]
+    [modelProfiles, persistModelProfiles]
   );
 
   const saveModelAssignments = useCallback(
-    async (assignments: ModelAssignments) => {
-      await TauriAPI.saveModelAssignments(assignments);
-      setModelAssignments(assignments);
+    async (assignments: ModelAssignments, base = modelAssignments) => {
+      await TauriAPI.saveModelAssignments(assignments, base);
       broadcastModelAssignmentsChange();
     },
-    []
+    [modelAssignments]
   );
 
   const resolvedApiConfigs = useMemo(

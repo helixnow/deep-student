@@ -55,6 +55,11 @@ function normalizeStartupRecoveryIncident(
     : [];
   const resolved = Boolean(rawIncident.resolved);
   const mobileRestore = rawIncident.failed_operation === 'mobile_pending_restore';
+  // SQLite quick_check accepts a zero-byte file as a new empty database.
+  // Older hosts may omit the size, and mobile candidates represent ZIP files.
+  const selectable = (candidate: Record<string, unknown>) =>
+    (mobileRestore || candidate.size_bytes !== 0)
+    && Boolean(candidate.selectable === undefined ? candidate.has_database : candidate.selectable);
 
   return {
     id: String(rawIncident.id ?? rawIncident.incident_id ?? ''),
@@ -93,14 +98,12 @@ function normalizeStartupRecoveryIncident(
       )
         ? (candidate.valid_core_database_files ?? candidate.valid_core_database_filenames) as string[]
         : [],
-      selectable: candidate.selectable === undefined
-        ? Boolean(candidate.has_database)
-        : Boolean(candidate.selectable),
+      selectable: selectable(candidate),
       selection_block_reason:
         typeof candidate.selection_block_reason === 'string'
           ? candidate.selection_block_reason
           : null,
-      recommended: Boolean(candidate.recommended),
+      recommended: Boolean(candidate.recommended) && selectable(candidate),
       recommendation_reason:
         typeof candidate.recommendation_reason === 'string' && candidate.recommendation_reason
           ? candidate.recommendation_reason

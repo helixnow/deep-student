@@ -32,6 +32,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSessionActions } from '../sessionActions';
+import { usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
 import type { AttachmentMeta, ChatStoreState } from '../types';
 import { createInitialState } from '../types';
 
@@ -41,11 +42,13 @@ import { createInitialState } from '../types';
 
 /** 后端取消处理任务（卡 1 后由 store 唯一持有调用点） */
 const cancelPdfProcessingMock = vi.fn();
+const readPdfStatus = vi.fn();
 
 vi.mock('@/api/vfsPdfProcessingApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/vfsPdfProcessingApi')>();
   return {
     ...actual,
+    getPdfProcessingStatus: (...args: unknown[]) => readPdfStatus(...args),
     cancelPdfProcessing: (...args: unknown[]) => cancelPdfProcessingMock(...args),
   };
 });
@@ -59,7 +62,11 @@ vi.mock('@/features/pdf/stores/pdfProcessingStore', async (importOriginal) => {
     ...actual,
     usePdfProcessingStore: {
       getState: () => ({
-        remove: (...args: unknown[]) => pdfStoreRemoveMock(...args),
+        ...actual.usePdfProcessingStore.getState(),
+        remove: (sourceId: string) => {
+          pdfStoreRemoveMock(sourceId);
+          actual.usePdfProcessingStore.getState().remove(sourceId);
+        },
       }),
     },
   };
@@ -189,6 +196,8 @@ async function flushAsync(): Promise<void> {
 }
 
 beforeEach(() => {
+  usePdfProcessingStore.getState().clear();
+  readPdfStatus.mockReset();
   cancelPdfProcessingMock.mockReset();
   cancelPdfProcessingMock.mockResolvedValue(true);
   pdfStoreRemoveMock.mockReset();
@@ -200,6 +209,46 @@ beforeEach(() => {
 // ============================================================================
 
 describe('sessionActions.removeAttachment 单附件删除语义（卡 1 修复前红/修复后绿）', () => {
+  it.each(['remove', 'clear'])('keeps the reader resumable after %s, even when the status read fails', async action => {
+    const store = usePdfProcessingStore.getState();
+    store.setFullStatus('file_pdf_1', {
+      stage: 'ocr_processing', percent: 30, readyModes: ['image'], mediaType: 'pdf', currentPage: 1, totalPages: 3,
+    });
+    readPdfStatus.mockRejectedValueOnce(new Error('offline'));
+    const { actions } = createHarness([processingPdf()]);
+    if (action === 'remove') actions.removeAttachment('att_pdf');
+    else actions.clearAttachments();
+    await flushAsync();
+    expect(readPdfStatus).toHaveBeenCalledExactlyOnceWith('file_pdf_1');
+    expect(store.get('file_pdf_1')).toMatchObject({
+      stage: 'cancelled', readyModes: ['image'], totalPages: 3, currentPage: 1,
+    });
+  });
+
+  it('does not replace a newer reader retry with a late cancellation', async () => {
+    const store = usePdfProcessingStore.getState();
+    const cancelled = Promise.withResolvers<boolean>();
+    cancelPdfProcessingMock.mockReturnValueOnce(cancelled.promise);
+    store.setFullStatus('file_pdf_1', { stage: 'ocr_processing', percent: 20, readyModes: ['image'] });
+    createHarness([processingPdf()]).actions.removeAttachment('att_pdf');
+    const retry = { stage: 'pending' as const, percent: 0, readyModes: [] };
+    store.setFullStatus('file_pdf_1', retry);
+    cancelled.resolve(true);
+    await flushAsync();
+    expect(store.get('file_pdf_1')).toBe(retry);
+    expect(readPdfStatus).not.toHaveBeenCalled();
+  });
+
+  it('keeps a completed result when processing finished before cancellation', async () => {
+    const store = usePdfProcessingStore.getState();
+    store.setFullStatus('file_pdf_1', { stage: 'ocr_processing', percent: 90, readyModes: ['image'] });
+    cancelPdfProcessingMock.mockResolvedValueOnce(false);
+    readPdfStatus.mockResolvedValueOnce({ stage: 'completed', percent: 100, readyModes: ['image', 'ocr'] });
+    createHarness([processingPdf()]).actions.removeAttachment('att_pdf');
+    await flushAsync();
+    expect(store.get('file_pdf_1')).toMatchObject({ stage: 'completed', readyModes: ['image', 'ocr'] });
+  });
+
   it('【修复前红】按 sourceId 取消后端处理任务，且恰好一次', async () => {
     const { actions } = createHarness([processingPdf()]);
 

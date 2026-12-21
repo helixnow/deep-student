@@ -4,7 +4,7 @@
  * 有可见窗 → 按 zIndex 暂存后全部最小化；再触发 → 只恢复暂存且仍最小化的窗口，
  * 并聚焦原栈顶。stash 仅会话内有效，不进快照/store。
  *
- * 再「显示桌面」且 stash 非空时：合并当前可见窗到既有 stash（追加未收录的 id，
+ * 再「显示桌面」且 stash 非空时：合并当前可见窗到既有 stash（按最新 z 序追加，
  * 并剔除已关窗），避免整表覆盖导致先前仍最小化的窗永远回不来。
  */
 import i18n from 'i18next';
@@ -26,16 +26,13 @@ export function getShowDesktopStashForTests(): readonly string[] {
 }
 
 /**
- * 把当前可见窗并入 stash：保留仍存在于 store 的旧项，再按 z 序追加尚未收录的可见 id。
+ * 手动恢复的窗口按最新 z 序重新入栈，避免再次还原时旧栈顶抢走焦点。
  */
 function mergeVisibleIntoStash(visibleIds: string[]): void {
   const windows = useWindowStore.getState().windows;
-  const kept = showDesktopStash.filter((id) => Boolean(windows[id]));
-  const merged = [...kept];
-  for (const id of visibleIds) {
-    if (!merged.includes(id)) merged.push(id);
-  }
-  showDesktopStash = merged;
+  const visible = new Set(visibleIds);
+  const kept = showDesktopStash.filter((id) => windows[id] && !visible.has(id));
+  showDesktopStash = [...kept, ...visibleIds];
 }
 
 /**
@@ -47,7 +44,7 @@ export function toggleShowDesktop(): void {
   const store = useWindowStore.getState();
   const phases = store.transientPhases ?? {};
   const visible = Object.values(store.windows).filter(
-    (w) => !w.minimized && phases[w.id] !== 'minimizing',
+    (w) => !w.minimized && phases[w.id] !== 'minimizing' && phases[w.id] !== 'closing',
   );
   if (visible.length > 0) {
     const visibleIds = visible
@@ -69,7 +66,7 @@ export function toggleShowDesktop(): void {
     const win = useWindowStore.getState().windows[id];
     if (!win) return false;
     const phase = useWindowStore.getState().transientPhases?.[id];
-    return Boolean(win.minimized || phase === 'minimizing');
+    return phase !== 'closing' && (win.minimized || phase === 'minimizing');
   });
   showDesktopStash = [];
   for (const id of restorable) {

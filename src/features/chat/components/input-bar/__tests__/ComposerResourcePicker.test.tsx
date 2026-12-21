@@ -1,5 +1,8 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { pathApi } from '@/dstu';
+import * as processing from '../libraryAttachmentProcessing';
 import {
   COMPOSER_PICKER_FOLDER_LIMIT,
   ComposerResourcePicker,
@@ -7,11 +10,12 @@ import {
 import { createChatStore } from '../../../core/store/createChatStore';
 import { sessionManager } from '../../../core/session/sessionManager';
 
-const { list, search, getRefs, createResource, isMultimodal } = vi.hoisted(() => ({
+const { list, search, getRefs, createResource, getResource, isMultimodal } = vi.hoisted(() => ({
   list: vi.fn(),
   search: vi.fn(),
   getRefs: vi.fn(),
   createResource: vi.fn(),
+  getResource: vi.fn(),
   isMultimodal: vi.fn(async () => false),
 }));
 
@@ -25,12 +29,18 @@ vi.mock('../../../context/vfsRefApi', async (importOriginal) => {
 });
 vi.mock('../../../resources', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../resources')>();
-  return { ...actual, resourceStoreApi: { ...actual.resourceStoreApi, createOrReuse: createResource } };
+  return { ...actual, resourceStoreApi: { ...actual.resourceStoreApi, createOrReuse: createResource, get: getResource } };
 });
 vi.mock('../../../hooks/useAvailableModels', () => ({ isCurrentChatModelMultimodal: isMultimodal }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
 
+beforeEach(() => {
+  // A short search page also checks the following window for visible results.
+  search.mockResolvedValue({ ok: true, value: [] });
+});
+
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.clearAllMocks();
 });
 
@@ -248,5 +258,226 @@ describe('composer resource picker', () => {
     fireEvent.click(clearBtn);
     expect((searchInput as HTMLInputElement).value).toBe('');
     expect(await screen.findByRole('button', { name: note.name })).toBeInTheDocument();
+  });
+});
+
+describe('composer resource picker navigation and references', () => {
+  const folder = { id: 'fld_course', type: 'folder', name: 'Course' };
+  const file = { id: 'file_one', type: 'file', name: 'Course.txt', size: 10, path: '/file_one' };
+  const page = Array.from({ length: COMPOSER_PICKER_FOLDER_LIMIT }, (_, i) => ({
+    id: `note_${i}`, type: 'note', name: `Lesson ${i}`,
+  }));
+  const success = (value: unknown) => ({ ok: true, value });
+  const reference = (sourceId: string, name: string) => success({ refs: [{ sourceId, name, resourceHash: 'same' }] });
+  const loadMore = /加载更多|Load more/i;
+  const click = async (name: string | RegExp) => fireEvent.click(await screen.findByRole('button', { name }));
+
+  it('invalidates a late folder page before the debounce elapses and restores focus on clear', async () => {
+    let finish!: (value: unknown) => void;
+    list.mockResolvedValueOnce(success([folder])).mockResolvedValueOnce(success(page))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(success(page));
+    render(<ComposerResourcePicker store={createChatStore('debounce')} onClose={vi.fn()} />);
+    await click(folder.name);
+    await click(loadMore);
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: 'old' } });
+    await act(async () => finish(success([file])));
+    expect(screen.queryByText(file.name)).toBeNull();
+    await click(/清除搜索|Clear search/i);
+    expect(input).toHaveFocus();
+    expect(await screen.findByRole('button', { name: loadMore })).toBeEnabled();
+  });
+
+  it('keeps the first search page on failure and retries the same per-type offset', async () => {
+    list.mockResolvedValueOnce(success([]));
+    search.mockResolvedValueOnce(success([...page, file]))
+      .mockResolvedValueOnce({ ok: false, error: { toUserMessage: () => 'Page unavailable' } })
+      .mockResolvedValueOnce(success([file, { ...file, id: 'file_two', name: 'Lesson 201' }]));
+    render(<ComposerResourcePicker store={createChatStore('retry-page')} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Lesson' } });
+    await click(loadMore);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Page unavailable');
+    expect(screen.getByText('Lesson 1')).toBeInTheDocument();
+    await click(/重试|Retry/i);
+    expect(await screen.findByText('Lesson 201')).toBeInTheDocument();
+    expect(screen.getAllByText(file.name)).toHaveLength(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+    for (const n of [2, 3]) expect(search).toHaveBeenNthCalledWith(n, 'Lesson', {
+      limit: COMPOSER_PICKER_FOLDER_LIMIT, offset: COMPOSER_PICKER_FOLDER_LIMIT,
+    });
+  });
+
+  it('labels equal names and sizes by current folder, preserves chosen order and skips the same source', async () => {
+    const store = createChatStore('duplicate-names');
+    const twin = { ...file, id: 'file_two', path: '/file_two' };
+    list.mockResolvedValue(success([file, twin]));
+    vi.spyOn(pathApi, 'getResourceLocation').mockImplementation(async id => ({
+      id, resourceType: 'file', folderId: 'fld_' + id,
+      folderPath: id === file.id ? 'Semester/North/Final' : 'Semester/South/Final',
+      fullPath: 'Old/' + id,
+    }));
+    getRefs.mockImplementation(async ([id]) => reference(id, file.name));
+    createResource.mockImplementation(async ({ sourceId }) => ({ resourceId: 'ref-' + sourceId, hash: 'same' }));
+    const close = vi.fn();
+    const { unmount } = render(<ComposerResourcePicker store={store} onClose={close} />);
+    const south = await screen.findByRole('button', { name: /Course\.txt.*South/ });
+    expect(south).toHaveTextContent('South');
+    expect(south).toHaveTextContent('Semester/South/Final');
+    expect(south.title).toBe(south.getAttribute('aria-label'));
+    expect(south.title).not.toContain('Old');
+    fireEvent.click(south);
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
+    unmount();
+    render(<ComposerResourcePicker store={store} onClose={close} />);
+    expect(await screen.findByRole('button', { name: /Course\.txt.*South/ })).toBeDisabled();
+    await click(/Course\.txt.*North/);
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(2));
+    expect(store.getState().attachments).toMatchObject([
+      { sourceId: twin.id, fileCue: expect.stringContaining('South') },
+      { sourceId: file.id, fileCue: expect.stringContaining('North') },
+    ]);
+    expect(store.getState().attachments.map(item => item.fileCue)).toEqual(['South', 'North']);
+    expect(store.getState().pendingContextRefs.map(ref => ref.resourceId)).toEqual(['ref-file_two', 'ref-file_one']);
+    expect(isMultimodal).not.toHaveBeenCalled();
+  });
+
+  it('rejects a source recycled during creation and retries with its new title once', async () => {
+    const store = createChatStore('late-trash');
+    const close = vi.fn();
+    list.mockResolvedValue(success([file]));
+    getRefs.mockResolvedValueOnce(reference(file.id, file.name)).mockResolvedValueOnce(success({ refs: [] }))
+      .mockResolvedValue(reference(file.id, 'Restored.txt'));
+    createResource.mockResolvedValue({ resourceId: 'reference', hash: 'hash' });
+    render(<ComposerResourcePicker store={store} onClose={close} />);
+    await click(file.name);
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledWith('warning', expect.any(String)));
+    expect(store.getState().attachments).toHaveLength(0);
+    expect(store.getState().pendingContextRefs).toHaveLength(0);
+    expect(close).not.toHaveBeenCalled();
+    const row = screen.getByRole('button', { name: file.name });
+    fireEvent.click(row);
+    fireEvent.click(row);
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(store.getState().attachments).toMatchObject([{ name: 'Restored.txt', sourceId: file.id }]);
+    expect(store.getState().pendingContextRefs).toMatchObject([{ displayName: 'Restored.txt' }]);
+    expect(createResource).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses only the available PDF mode in both the visible attachment and its reference', async () => {
+    const store = createChatStore('text-only-pdf');
+    const pdf = { ...file, name: 'Course.pdf', type: 'textbook' };
+    list.mockResolvedValue(success([pdf]));
+    getRefs.mockResolvedValue(reference(pdf.id, pdf.name));
+    createResource.mockResolvedValue({ resourceId: 'text-pdf', hash: 'hash' });
+    vi.spyOn(processing, 'fetchLibraryAttachmentProcessing').mockResolvedValue({
+      status: 'ready', processingStatus: { stage: 'completed', readyModes: ['text'] },
+    });
+    const close = vi.fn();
+    render(<ComposerResourcePicker store={store} onClose={close} />);
+    await click(pdf.name);
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(store.getState().attachments[0].injectModes).toEqual({ pdf: ['text'] });
+    expect(store.getState().pendingContextRefs[0].injectModes).toEqual({ pdf: ['text'] });
+  });
+
+  it('finds a tail after the host has filtered a reserved name from a full search window', async () => {
+    list.mockResolvedValueOnce(success([]));
+    const tail = { id: 'note_last', type: 'note', name: 'Last lesson' };
+    search.mockImplementation(async (_keyword, { offset, limit }) => success(
+      offset === undefined ? page.slice(1) : offset === page.length && limit > 1 ? [tail] : [],
+    ));
+    render(<ComposerResourcePicker store={createChatStore('hidden-page')} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Lesson' } });
+    await click(loadMore);
+    expect(await screen.findByRole('button', { name: tail.name })).toHaveFocus();
+    expect(screen.getAllByText(tail.name)).toHaveLength(1);
+  });
+
+  it('retains a short search page while retrying a failed check for later results', async () => {
+    list.mockResolvedValueOnce(success([]));
+    search.mockResolvedValueOnce(success([page[0]]))
+      .mockResolvedValueOnce({ ok: false, error: { toUserMessage: () => 'Try again' } })
+      .mockResolvedValueOnce(success([page[1]]))
+      .mockResolvedValueOnce(success([]));
+    render(<ComposerResourcePicker store={createChatStore('retry-tail')} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Lesson' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Try again');
+    expect(screen.getByText('Lesson 0')).toBeInTheDocument();
+    await click(/重试|Retry/i);
+    expect(await screen.findByText('Lesson 1')).toBeInTheDocument();
+    expect(screen.getByText('Lesson 0')).toBeInTheDocument();
+    expect(search).toHaveBeenNthCalledWith(3, 'Lesson', {
+      limit: COMPOSER_PICKER_FOLDER_LIMIT, offset: COMPOSER_PICKER_FOLDER_LIMIT,
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('rejects an incorrect source and leaves the row ready for retry', async () => {
+    const store = createChatStore('mismatched-id');
+    const onClose = vi.fn();
+    list.mockResolvedValue(success([file]));
+    getRefs.mockResolvedValueOnce(reference('file_unrelated', file.name))
+      .mockResolvedValue(reference(file.id, file.name));
+    createResource.mockResolvedValue({ resourceId: 'ref-correct', hash: 'same' });
+    render(<ComposerResourcePicker store={store} onClose={onClose} />);
+    await click(file.name);
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledWith('warning', expect.any(String)));
+    expect(createResource).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    await click(file.name);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(store.getState().attachments).toMatchObject([{ sourceId: file.id }]);
+  });
+
+  it('matches a restored note by source across revisions and keeps unrelated namesakes available', async () => {
+    const store = createChatStore('restored-source');
+    const onClose = vi.fn();
+    const saved = { resourceId: 'res_saved', hash: 'old', typeId: 'note', displayName: 'Report' };
+    store.getState().addContextRef(saved);
+    const notes = ['note_1', 'note_2'].map(id => ({ id, type: 'note', name: 'Report', path: '/' + id }));
+    list.mockResolvedValue(success(notes));
+    getResource.mockResolvedValue({
+      id: saved.resourceId, hash: saved.hash, type: 'note', data: '', sourceId: 'note_1', createdAt: 0, refCount: 1,
+    });
+    getRefs.mockImplementation(async ([id]) => reference(id, 'Report'));
+    createResource.mockResolvedValue({ resourceId: 'res_other', hash: 'new' });
+    render(<ComposerResourcePicker store={store} onClose={onClose} />);
+    await click(/Report.*note_1/);
+    await waitFor(() => expect(showGlobalNotification).toHaveBeenCalledWith('warning', expect.any(String)));
+    expect(createResource).not.toHaveBeenCalled();
+    await click(/Report.*note_2/);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(store.getState().pendingContextRefs.map(ref => ref.resourceId)).toEqual(['res_saved', 'res_other']);
+    expect(store.getState().attachments).toMatchObject([{ sourceId: 'note_2' }]);
+  });
+
+  it('retires an in-flight selection across A → B → A without releasing a newer selection', async () => {
+    const a = createChatStore('picker-a');
+    const b = createChatStore('picker-b');
+    const close = vi.fn();
+    let first!: (result: unknown) => void;
+    let second!: (result: unknown) => void;
+    list.mockResolvedValue(success([file]));
+    getRefs.mockResolvedValue(reference(file.id, file.name));
+    createResource.mockImplementationOnce(() => new Promise(resolve => { first = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { second = resolve; }));
+    const picker = (store: typeof a) => <ComposerResourcePicker store={store} onClose={close} />;
+    const view = render(picker(a));
+    await click(file.name);
+    await waitFor(() => expect(createResource).toHaveBeenCalledOnce());
+    view.rerender(picker(b));
+    view.rerender(picker(a));
+    await click(file.name);
+    await waitFor(() => expect(createResource).toHaveBeenCalledTimes(2));
+    await act(async () => first({ resourceId: 'res_stale', hash: 'same' }));
+    expect(screen.getByRole('button', { name: file.name })).toBeDisabled();
+    expect(close).not.toHaveBeenCalled();
+    await act(async () => second({ resourceId: 'res_latest', hash: 'same' }));
+    expect(close).toHaveBeenCalledOnce();
+    expect(a.getState().attachments).toMatchObject([{ resourceId: 'res_latest' }]);
+    expect(a.getState().pendingContextRefs).toMatchObject([{ resourceId: 'res_latest' }]);
+    expect(b.getState().attachments).toHaveLength(0);
+    expect(b.getState().pendingContextRefs).toHaveLength(0);
   });
 });

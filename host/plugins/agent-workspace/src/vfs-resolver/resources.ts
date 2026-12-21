@@ -75,6 +75,8 @@ export function resolveEssaySession(
     logger.warn(`[VfsResolver] Failed to query essay rounds for ${vfsRef.sourceId}: ${rounds.message}`);
     return [];
   }
+  // A session header by itself is not usable input for an attachment-only retry.
+  if (!rounds.rows.some(round => round.data !== null && rustTrim(round.data) !== '')) return [];
 
   const displayTitle = session.info.title === '' ? vfsRef.name : session.info.title;
   const parts: string[] = [];

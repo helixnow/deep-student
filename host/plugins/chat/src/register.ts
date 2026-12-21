@@ -31,7 +31,7 @@ import {
 } from './kill-switch.ts';
 import {
   archiveGroupAction, createGroupAction, deleteGroupAction, getGroupAction, listGroupsAction,
-  restoreGroupAction, updateGroupAction, type RuntimeRootLookupGetter, type VfsFolderServiceLike,
+  restoreGroupAction, softDeleteGroupAction, updateGroupAction, type RuntimeRootLookupGetter, type VfsFolderServiceLike,
 } from './group-actions.ts';
 import { cancelApproval, clearApprovalHistory, respondToApproval } from './approval.ts';
 import { respondToAskUser } from './ask-user.ts';
@@ -64,7 +64,7 @@ import { addManualTag, getSessionTags, getTagsForSessions, listAllTags, rebuildC
   removeTag, searchContent, searchSessions } from '../repository/search.ts';
 import { countSessionMessages, loadSessionMessagesWindow, messageSummary } from '../repository/messages.ts';
 import { loadRagScope, saveRagScope } from '../repository/session-state.ts';
-import { loadSessionFull, loadSessionTail, projectImagePreviews } from '../repository/load-session.ts';
+import { loadSessionFull, loadSessionTail, projectHistoryForIpc, withHistorySnapshot } from '../repository/load-session.ts';
 import { toWireBlock } from '../repository/blocks.ts';
 import { errorText, type ChatLogger } from './logger.ts';
 import { chatLocalFs } from './local-fs.ts';
@@ -100,7 +100,8 @@ export function registerChatSendCommands(ctx: Context, sender: MessageSender): v
 /** send_message.rs:2010-2237: registered with retry/edit (same L03 execute + VFS restore owners). */
 export function registerChatContinueCommand(ctx: Context, deps: ContinueCommandDeps): void {
   ctx.commands.register<Args<'chat_v2_continue_message'>>('chat_v2_continue_message', (a, call) => asyncCommandResult(() =>
-    continueMessageAction(deps, a.sessionId, a.messageId, a.variantId ?? null, a.options ?? null, call.source)));
+    continueMessageAction(deps, a.sessionId, a.messageId, a.variantId ?? null, a.options ?? null, call.source,
+      a.streamRequestId ?? undefined)));
 }
 
 /** variant_handlers.rs:154-188: registered only when L03 publishes `executeVariantRetry`. */
@@ -127,6 +128,7 @@ const DEFAULT_PAGE_LIMIT = 100;
 const MAX_PAGE_LIMIT = 500;
 
 export interface ChatCommandDeps {
+  deviceId?: string;
   ctx: Context;
   state: ChatV2State;
   log: ChatLogger;
@@ -208,6 +210,12 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
         const group = updateGroupAction(db(), vfs(), targetGroupId, request, runtimeRoots);
         ctx.backendEvents.emit('chat-v2:groups-updated', group.id);
         return group;
+      };
+      linked.chatSession.setStudySpaceGroupStatus = (groupId, status) => {
+        if (status === 'archived') archiveGroupAction(db(), groupId, vfs());
+        else if (status === 'active') restoreGroupAction(db(), vfs(), groupId);
+        else softDeleteGroupAction(db(), groupId, vfs());
+        ctx.backendEvents.emit('chat-v2:groups-updated', groupId);
       };
     });
 
@@ -336,7 +344,8 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       log.info('[ChatV2::kill_switch] resume_automations');
       return status;
     });
-    ctx.commands.register<Args<'chat_v2_has_active_stream'>>('chat_v2_has_active_stream', a => state.hasActiveStream(a.sessionId));
+    ctx.commands.register<Args<'chat_v2_has_active_stream'>>('chat_v2_has_active_stream', a =>
+      a.includeDetails ? state.activeStreamDetails(a.sessionId) : state.hasActiveStream(a.sessionId));
     ctx.commands.register<Args<'chat_v2_export_session_meta'>>('chat_v2_export_session_meta', a => snapshotCommandResult(() =>
       exportSessionMeta(db(), a.sessionId, deps.appVersion, log)));
     ctx.commands.register<Args<'chat_v2_export_session_messages'>>('chat_v2_export_session_messages', a => snapshotCommandResult(() =>
@@ -389,7 +398,10 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
     }));
     ctx.commands.register<Args<'chat_v2_cancel_stream'>>('chat_v2_cancel_stream', a => commandResult(() => {
       log.info(`[ChatV2::handlers] chat_v2_cancel_stream: session_id=${a.sessionId}, message_id=${a.messageId}`);
-      if (!state.cancelStream(a.sessionId)) {
+      if (!state.cancelStream(a.sessionId, {
+        streamRequestId: a.streamRequestId ?? undefined,
+        streamGeneration: a.streamGeneration ?? undefined,
+      })) {
         // The pipeline's Cancelled branch owns the stream_cancelled event; no
         // duplicate event is emitted here.
         throw new ChatV2Error('Other', 'No active stream to cancel');
@@ -416,7 +428,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       emitKillSwitchChanged((event, payload) => ctx.backendEvents.emit(event, payload), status, log);
     ctx.commands.register<Args<'chat_v2_get_session'>>('chat_v2_get_session', ({ sessionId }) => commandResult(() => {
       validateSessionId(sessionId, 'session_id');
-      return getSession(db(), sessionId);
+      return getSession(db(), sessionId, 'history');
     }));
     ctx.commands.register<Args<'chat_v2_list_sessions'>>('chat_v2_list_sessions', a => commandResult(() =>
       listSessions(db(), a.status ?? null, a.groupId ?? null, a.limit ?? 50, a.offset ?? 0, log)));
@@ -561,7 +573,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
         blockType: a.blockType, content: a.content, status: a.status ?? null,
         toolName: a.toolName ?? null, toolInputJson: a.toolInputJson ?? null,
         toolOutputJson: a.toolOutputJson ?? null,
-      }, log);
+      }, log, deps.deviceId);
       return null;
     }));
 
@@ -574,10 +586,10 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
         throw new ChatV2Error('Validation', 'Invalid session ID: empty or whitespace-only');
       }
       const tailLimit = a.tailLimit ?? null;
-      const response = tailLimit !== null && tailLimit > 0
-        ? loadSessionTail(db(), a.sessionId, tailLimit, log)
-        : loadSessionFull(db(), a.sessionId, log);
-      projectImagePreviews(response.messages);
+      const response = withHistorySnapshot(db(), conn => tailLimit !== null && tailLimit > 0
+        ? loadSessionTail(conn, a.sessionId, tailLimit, log)
+        : loadSessionFull(conn, a.sessionId, log));
+      projectHistoryForIpc(response.messages, response.blocks);
       if (authorityModeFromMetadata(response.session.metadata) !== 'craft') {
         response.session = setAuthorityModeAction(db(), a.sessionId, 'craft');
       }
@@ -673,8 +685,9 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
       }
       const offset = a.offset ?? 0;
       const limit = Math.min(Math.max(a.limit ?? DEFAULT_PAGE_LIMIT, 1), MAX_PAGE_LIMIT);
-      const window = loadSessionMessagesWindow(db(), a.sessionId, offset, limit, null, log);
-      projectImagePreviews(window.messages);
+      const window = withHistorySnapshot(db(), conn =>
+        loadSessionMessagesWindow(conn, a.sessionId, offset, limit, null, log));
+      projectHistoryForIpc(window.messages, window.blocks);
       const consumed = Math.min(offset + window.messages.length, 0xffff_ffff);
       const nextOffset = window.messages.length > 0 && consumed < window.total ? consumed : null;
       return {

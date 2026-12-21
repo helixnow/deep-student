@@ -19,6 +19,13 @@ import {
   Play,
 } from '@phosphor-icons/react';
 import type { UnifiedSourceBundle, UnifiedSourceGroup, UnifiedSourceItem } from './sourceTypes';
+import { buildCitationLookup } from './sourceAdapter';
+import {
+  citationSourceForItem,
+  extractCitationLocator,
+  isPrecisionTarget,
+} from '../../plugins/blocks/components/citationLocator';
+import { formatMediaRefTimestamp } from '@/features/learning-hub/apps/views/media/mediaRefTime';
 import { cn } from '@/utils/cn';
 import { openUrl } from '@/utils/urlOpener';
 import { resolveSourceWindowId } from '@/utils/sourceWindowId';
@@ -30,9 +37,8 @@ import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { TextShimmer } from '../ui/TextShimmer';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { setPendingMemoryLocate } from '@/utils/pendingMemoryLocate';
-import { publishMindmapNodeTarget } from '@/features/mindmap/nodeTargetBridge';
-import { publishNotesQuoteTarget } from '@/features/notes/quoteTarget';
-import { dispatchOpenMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
+import { MindmapEmbedHostContext } from '@/shared/mindmap/embedHost';
+import { precisionCitationAction } from '../../plugins/blocks/components/openCitationSource';
 import { getReadableToolName } from '../../utils/toolDisplayName';
 import { MultimodalSourceCard, resolveMultimodalImageSrc } from './MultimodalSourceCard';
 import './UnifiedSourcePanel.css';
@@ -46,7 +52,7 @@ export interface ResourceLocator {
 }
 
 function normalizeLocatorField(value?: string): string | undefined {
-  const trimmed = value?.trim();
+  const trimmed = typeof value === 'string' ? value.trim() : '';
   return trimmed ? trimmed : undefined;
 }
 
@@ -62,48 +68,6 @@ function buildResourceLocator(input: ResourceLocator): ResourceLocator {
 
 function canLocateResource(locator: ResourceLocator): boolean {
   return Boolean(locator.sourceId || locator.resourceId || locator.path);
-}
-
-const MEDIA_REF_CITATION_REGEX = /\[媒体\s*@\s*([^\s:\]]+):(\d{1,3}(?::\d{1,3}){1,2})\]/g;
-
-function parseMediaRefTimestamp(raw: string): number | null {
-  const parts = raw.trim().split(':');
-  if (parts.length !== 2 && parts.length !== 3) return null;
-  const nums = parts.map((part) => (/^\d+$/.test(part) ? Number(part) : Number.NaN));
-  if (nums.some((n) => !Number.isFinite(n))) return null;
-  if (parts.length === 2) {
-    const [minutes, seconds] = nums;
-    if (seconds >= 60) return null;
-    return minutes * 60 + seconds;
-  }
-  const [hours, minutes, seconds] = nums;
-  if (minutes >= 60 || seconds >= 60) return null;
-  return hours * 3600 + minutes * 60 + seconds;
-}
-
-function formatMediaRefTimestamp(seconds: number): string {
-  const safe = Number.isFinite(seconds) && seconds >= 0 ? Math.floor(seconds) : 0;
-  const hours = Math.floor(safe / 3600);
-  const minutes = Math.floor((safe % 3600) / 60);
-  const secs = safe % 60;
-  const pad2 = (n: number) => String(n).padStart(2, '0');
-  return hours > 0 ? `${pad2(hours)}:${pad2(minutes)}:${pad2(secs)}` : `${pad2(minutes)}:${pad2(secs)}`;
-}
-
-function findFirstMediaRef(texts: readonly (string | undefined | null)[]): MediaJumpTarget | null {
-  for (const text of texts) {
-    if (!text) continue;
-    MEDIA_REF_CITATION_REGEX.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = MEDIA_REF_CITATION_REGEX.exec(text)) !== null) {
-      const resourceId = match[1]?.trim();
-      const seconds = parseMediaRefTimestamp(match[2] ?? '');
-      if (resourceId && seconds !== null) {
-        return { resourceId, seconds };
-      }
-    }
-  }
-  return null;
 }
 
 interface UnifiedSourcePanelProps {
@@ -123,6 +87,7 @@ type FlatEntry =
 
 const URL_REGEX = /(https?:\/\/[^\s]+)/gi;
 const SNIPPET_MAX_LENGTH = 220;
+const EMPTY_GROUPS: UnifiedSourceGroup[] = [];
 /** 展开网格：每页懒挂载的卡片数 */
 const EXPANDED_PAGE_SIZE = 24;
 /** 水平轮播：最多直接挂载的卡片数（超出显示"查看全部"卡） */
@@ -189,127 +154,23 @@ export interface MediaJumpTarget {
  * 纯函数，供点击 `[N]` 徽章、来源卡按钮与单测共用。
  */
 export function resolveMediaJumpTarget(item: UnifiedSourceItem): MediaJumpTarget | null {
-  const parsedCitation = item.mediaCitation ? findFirstMediaRef([item.mediaCitation]) : null;
-  if (
-    item.timeRange &&
-    typeof item.timeRange.startMs === 'number' &&
-    Number.isFinite(item.timeRange.startMs) &&
-    item.timeRange.startMs >= 0
-  ) {
-    const resourceId =
-      item.sourceId ||
-      item.raw?.source_id ||
-      parsedCitation?.resourceId ||
-      item.resourceId;
-    if (resourceId) {
-      return {
-        resourceId,
-        seconds: Math.max(0, Math.floor(item.timeRange.startMs / 1000)),
-      };
-    }
-  }
-  if (parsedCitation) {
-    return {
-      resourceId: parsedCitation.resourceId,
-      seconds: parsedCitation.seconds,
-    };
-  }
-  return null;
+  const { kind, sourceId, mediaSeconds } = extractCitationLocator(citationSourceForItem(item));
+  return kind === 'media' && sourceId && mediaSeconds !== null
+    ? { resourceId: sourceId, seconds: mediaSeconds }
+    : null;
 }
 
-/**
- * 判断来源是否为非 `note_` 前缀的本地 Markdown 文档（如导入的 `file_xxx` / `tb_xxx` `.md` 文件），
- * 支持留在聊天页直接打开右侧预览而不跳离对话。
- */
-export function isLocalMarkdownSource(
-  item: UnifiedSourceItem,
-  locator?: ResourceLocator,
-): boolean {
-  const id = locator?.sourceId || item.sourceId || item.raw?.source_id || locator?.resourceId || item.resourceId;
-  if (!id || id.startsWith('note_') || id.startsWith('mm_') || isHttpUrl(id)) {
-    return false;
-  }
-  const resType = (locator?.resourceType || item.resourceType || item.raw?.source_type || '').toLowerCase();
-  if (resType === 'markdown' || resType === 'md') {
-    return true;
-  }
-  const title = locator?.title || item.raw?.file_name || item.title || '';
-  const path = locator?.path || item.path || '';
-  return /\.(md|markdown)$/i.test(title) || /\.(md|markdown)$/i.test(path);
+export function isLocalMarkdownSource(item: UnifiedSourceItem, locator?: ResourceLocator): boolean {
+  return extractCitationLocator(citationSourceForItem(item, locator)).kind === 'markdown';
 }
 
-const UUID_RESOURCE_ID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/**
- * 解析带 0-based `pageIndex` 的 PDF / 教材文档引用目标 ID。
- * 兼容 `tb_|file_|att_|res_|doc_` 前缀、UUID 资源 ID、`resourceType: 'pdf'` 以及 `.pdf` 文件名/路径，
- * 以便统一派发 `1-based`（`pageIndex + 1`）的 `pdf-ref:open` 原位跳页事件。
- */
-export function resolvePdfJumpSourceId(
-  item: UnifiedSourceItem,
-  locator?: ResourceLocator,
-): string | null {
-  if (typeof item.pageIndex !== 'number' || !Number.isFinite(item.pageIndex) || item.pageIndex < 0) {
-    return null;
-  }
-  const candidateId = (
-    locator?.sourceId ||
-    item.sourceId ||
-    item.raw?.source_id ||
-    locator?.resourceId ||
-    item.resourceId ||
-    ''
-  ).trim();
-  if (!candidateId || isHttpUrl(candidateId) || /^(note_|mm_)/.test(candidateId)) {
-    return null;
-  }
-  if (isLocalMarkdownSource(item, locator)) {
-    return null;
-  }
-  const resType = (
-    locator?.resourceType ||
-    item.resourceType ||
-    item.raw?.source_type ||
-    ''
-  )
-    .trim()
-    .toLowerCase();
-  if (
-    resType === 'note' ||
-    resType === 'mindmap' ||
-    resType === 'media' ||
-    resType === 'audio' ||
-    resType === 'video' ||
-    resType === 'epub'
-  ) {
-    return null;
-  }
-  const title = locator?.title || item.raw?.file_name || item.title || '';
-  const path = locator?.path || item.path || '';
-  if (
-    /^(tb_|file_|att_|res_|doc_)/.test(candidateId) ||
-    resType === 'pdf' ||
-    resType === 'textbook' ||
-    /\.pdf$/i.test(title) ||
-    /\.pdf$/i.test(path) ||
-    UUID_RESOURCE_ID_RE.test(candidateId)
-  ) {
-    return candidateId;
-  }
-  return null;
+export function resolvePdfJumpSourceId(item: UnifiedSourceItem, locator?: ResourceLocator): string | null {
+  const target = extractCitationLocator(citationSourceForItem(item, locator));
+  return target.kind === 'page' ? target.sourceId : null;
 }
 
-/** 点击正文 `[N]` 引用徽章时，是否自动一步到位打开右侧原文/媒体/导图/笔记/本地 MD */
-export function canAutoJumpCitationItem(
-  item: UnifiedSourceItem,
-  locator: ResourceLocator,
-): boolean {
-  if (resolveMediaJumpTarget(item)) return true;
-  if (resolvePdfJumpSourceId(item, locator)) return true;
-  const sourceId = locator.sourceId ?? item.sourceId ?? item.raw?.source_id ?? '';
-  if (/^(mm_|note_)/.test(sourceId) || locator.resourceType === 'note') return true;
-  return isLocalMarkdownSource(item, locator);
+export function canAutoJumpCitationItem(item: UnifiedSourceItem, locator?: ResourceLocator): boolean {
+  return isPrecisionTarget(extractCitationLocator(citationSourceForItem(item, locator)).kind);
 }
 
 /** 入场 stagger 延迟档位（超过后统一用最大延迟，避免长列表尾部等太久） */
@@ -374,7 +235,7 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
   isRetrieving = false,
 }) => {
   const { t } = useTranslation(['common', 'chatV2']);
-  const groups = data?.groups || [];
+  const groups = data?.groups ?? EMPTY_GROUPS;
   const errors = data?.errors || [];
   const [open, setOpen] = useState(false);
   const isMobile = useIsMobile();
@@ -382,13 +243,13 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
   const panelRef = useRef<HTMLDivElement>(null);
   /** 折叠区包装元素（用于等待 grid-rows 展开过渡结束后再滚动） */
   const collapseWrapperRef = useRef<HTMLDivElement>(null);
-  /** open 的最新值（citation 事件处理器中读取，不进入订阅 effect 依赖） */
-  const openRef = useRef(open);
-  // 引用徽章点击时直接打开本地原文（handleLocateResource 声明在后，经 ref 转接）
-  const locateResourceRef = useRef<((item: UnifiedSourceItem) => void) | null>(null);
-  useEffect(() => {
-    openRef.current = open;
-  }, [open]);
+  const mobileHost = React.useContext(MindmapEmbedHostContext)?.id ?? null;
+  const openCitation = useCallback((item: UnifiedSourceItem) => {
+    const action = precisionCitationAction(citationSourceForItem(item), mobileHost);
+    if (!action || !panelRef.current) return false;
+    action.open(panelRef.current);
+    return true;
+  }, [mobileHost]);
 
   const categories = useMemo(() => {
     const map = new Map<CategoryKey, { group: CategoryKey; providers: UnifiedSourceGroup[]; count: number }>();
@@ -415,7 +276,8 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
   }, [groups]);
 
   const [activeCategory, setActiveCategory] = useState<CategoryKey>(() => categories[0]?.group ?? '');
-  const [localHighlightId, setLocalHighlightId] = useState<string | null>(null);
+  const [highlight, setHighlight] = useState<{ id: string; waitForExpansion: boolean } | null>(null);
+  const localHighlightId = highlight?.id;
   const cardRefs = useRef<Map<string, HTMLElement>>(new Map());
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
@@ -455,21 +317,15 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
 
   // ========== 状态健壮性 ==========
   // data 变化（流式追加来源等）只重置瞬时态，不打断用户的展开浏览。
-  // 以内容签名（total + 各 item id 序列）为依赖而非对象身份：
-  // 流式 flush 期间上游可能换 bundle 引用但来源集合未变，
-  // 按身份重置会不断清掉用户点开的内联详情卡
-  const dataSignature = useMemo(() => {
-    let sig = `${data?.total ?? 0}`;
-    for (const group of data?.groups || []) {
-      for (const item of group.items || []) {
-        sig += `|${item.id}`;
-      }
-    }
-    return sig;
-  }, [data]);
+  // item.id 只是块内位置。重试和历史切换可在原位置换成另一文档，补全同一命中的摘要则应保留详情。
+  const dataSignature = useMemo(() => JSON.stringify(groups.map(group => group.items.map(item => [
+    item.id, item.citationType, item.typeIndex, item.sourceId ?? item.raw?.source_id ?? item.multimodal?.sourceId,
+    item.resourceId, item.resourceType, item.pageIndex ?? item.multimodal?.pageIndex, item.chunkIndex,
+    item.timeRange?.startMs, item.mediaCitation, item.link, item.path,
+  ]))), [groups]);
   useEffect(() => {
     setDetailItemId(null);
-    setLocalHighlightId(null);
+    setHighlight(null);
   }, [dataSignature]);
 
   // 展开态按 messageId 维度管理：组件被复用渲染另一条消息时，
@@ -479,11 +335,15 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
     setIsExpanded(false);
     setVisibleCount(EXPANDED_PAGE_SIZE);
     setDetailItemId(null);
-    setLocalHighlightId(null);
+    setHighlight(null);
   }, [messageId]);
 
-  useEffect(() => {
+  // 只有手动切换才回到第一页，引用定位会直接设置覆盖目标的分页范围。
+  const selectCategory = useCallback((category: CategoryKey) => {
+    if (category === activeCategory) return;
+    setHighlight(null);
     setVisibleCount(EXPANDED_PAGE_SIZE);
+    setActiveCategory(category);
   }, [activeCategory]);
 
   // 检查滚动状态
@@ -516,9 +376,9 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
     }
     if (!categories.some(c => c.group === activeCategory)) {
       const next = categories[0];
-      setActiveCategory(next.group);
+      selectCategory(next.group);
     }
-  }, [categories, activeCategory]);
+  }, [categories, activeCategory, selectCategory]);
 
   // 所有来源的扁平列表（按分类优先级顺序）
   const allSources = useMemo(() => {
@@ -539,44 +399,11 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
     return allSources.find(item => item.id === detailItemId) ?? null;
   }, [detailItemId, allSources]);
 
-  // 引用契约查找表：`${citationType}:${typeIndex}` → item
-  // typeIndex 由 sourceAdapter 按跨块全局顺序分配，与 `[类型-N]` 契约一致
-  const citationLookup = useMemo(() => {
-    const map = new Map<string, UnifiedSourceItem>();
-    // 同一页的文本命中与页图命中可能共用一个编号（如两条都是 [图片-4]）：
-    // 优先保留能打开原文的那条（有 file_/tb_/att_/mm_/note_ 源 ID、媒体时间窗或本地 MD），否则先到先得
-    const openable = (item: UnifiedSourceItem) =>
-      /^(tb_|file_|att_|mm_|note_)/.test(item.sourceId ?? '') ||
-      Boolean(resolveMediaJumpTarget(item)) ||
-      isLocalMarkdownSource(item);
-    for (const item of allSources) {
-      if (item.citationType && item.typeIndex != null) {
-        const key = `${item.citationType}:${item.typeIndex}`;
-        const existing = map.get(key);
-        if (!existing || (!openable(existing) && openable(item))) {
-          map.set(key, item);
-        }
-      }
-    }
-    return map;
-  }, [allSources]);
+  // 正文预览、页图和点击定位使用同一份选择规则，分类排序不能改变命中。
+  const citationLookup = useMemo(() => buildCitationLookup(data), [data]);
 
   // 监听引用点击事件（按 messageId 过滤，多消息面板互不干扰）
   useEffect(() => {
-    const timers: { scroll?: ReturnType<typeof setTimeout>; clear?: ReturnType<typeof setTimeout> } = {};
-    let removeTransitionListener: (() => void) | null = null;
-
-    const cleanupScrollWait = () => {
-      if (timers.scroll) {
-        clearTimeout(timers.scroll);
-        timers.scroll = undefined;
-      }
-      if (removeTransitionListener) {
-        removeTransitionListener();
-        removeTransitionListener = null;
-      }
-    };
-
     /** 目标 item 在其分类内的顺位（用于判断轮播截断/分页是否覆盖到它） */
     const findCategoryItemIndex = (target: UnifiedSourceItem): number => {
       const category = categories.find(c => c.group === target.origin);
@@ -592,32 +419,18 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
     };
 
     const handleCitationEvent = (event: CitationHighlightEvent) => {
-      if (event.messageId && messageId && event.messageId !== messageId) {
-        return;
-      }
+      if (event.messageId !== messageId) return;
       const target = citationLookup.get(`${event.type}:${event.index}`);
-      if (!target) return;
+      if (!target || (event.itemId && event.itemId !== target.id)) return;
+      if (event.itemId && event.sourceWindowId !== resolveSourceWindowId(panelRef.current)) return;
 
-      // 清理之前的滚动等待/定时器（防止快速点击时堆积）
-      cleanupScrollWait();
-      if (timers.clear) clearTimeout(timers.clear);
-
-      const wasOpen = openRef.current;
       setOpen(true);
-      setLocalHighlightId(target.id);
+      setDetailItemId(null);
+      setHighlight({ id: target.id, waitForExpansion: !open });
 
       // 从回答回到原文一步到位：带页码的 PDF / 教材、音视频时间戳、导图、笔记及本地 Markdown 来源
       // 直接在右侧打开并定位（网页等外部来源不自动打开）。
-      const targetLocator = buildResourceLocator({
-        sourceId: target.sourceId || target.raw?.source_id || undefined,
-        resourceId: target.resourceId,
-        resourceType: target.resourceType,
-        title: target.raw?.file_name || target.title,
-        path: target.path,
-      });
-      if (canAutoJumpCitationItem(target, targetLocator)) {
-        locateResourceRef.current?.(target);
-      }
+      openCitation(target);
 
       if (categories.some(c => c.group === target.origin)) {
         setActiveCategory(target.origin);
@@ -634,60 +447,39 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
           itemIdx >= c ? Math.ceil((itemIdx + 1) / EXPANDED_PAGE_SIZE) * EXPANDED_PAGE_SIZE : c
         );
       }
-
-      const scrollToCard = () => {
-        const card = cardRefs.current.get(target.id);
-        if (card) {
-          card.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
-          return;
-        }
-        // 兜底：目标仍不在 DOM（如轮播截断且分类切换后 DOM 尚未提交），
-        // 强制展开网格后重试一次
-        setIsExpanded(true);
-        timers.scroll = setTimeout(() => {
-          cardRefs.current.get(target.id)?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
-        }, 100);
-      };
-
-      if (wasOpen) {
-        // 面板已展开：等一小拍让分类/分页切换后的 DOM 生效即可滚动
-        timers.scroll = setTimeout(scrollToCard, 50);
-      } else {
-        // 折叠 → 展开：等 grid-rows 展开过渡真正结束（transitionend）再滚动，
-        // 否则 300ms 折叠动画未完成时 scrollIntoView 会打空
-        let fired = false;
-        const fire = () => {
-          if (fired) return;
-          fired = true;
-          cleanupScrollWait();
-          scrollToCard();
-        };
-        const wrapper = collapseWrapperRef.current;
-        if (wrapper) {
-          const onTransitionEnd = (e: TransitionEvent) => {
-            if (e.target !== wrapper || e.propertyName !== 'grid-template-rows') return;
-            fire();
-          };
-          wrapper.addEventListener('transitionend', onTransitionEnd);
-          removeTransitionListener = () => wrapper.removeEventListener('transitionend', onTransitionEnd);
-        }
-        // 安全余量兜底：motion-reduce 无过渡 / transitionend 丢失时也能滚到位
-        timers.scroll = setTimeout(fire, COLLAPSE_ANIMATION_MS + SCROLL_FALLBACK_MARGIN_MS);
-      }
-
-      // 与 usp-citation-pulse 动画同步：2 秒后清除高亮
-      timers.clear = setTimeout(() => {
-        setLocalHighlightId(null);
-      }, CITATION_HIGHLIGHT_MS);
     };
 
-    const unsubscribe = citationEvents.subscribe(handleCitationEvent);
+    return citationEvents.subscribe(handleCitationEvent);
+  }, [citationLookup, categories, messageId, open, openCitation]);
+
+  // 计时器跟随本次点击，而非 bundle 对象。补全摘要不打断滚动，收起、换目标或卸载立即取消。
+  useEffect(() => {
+    if (!highlight) return;
+    if (!open) {
+      setHighlight(null);
+      return;
+    }
+    const wrapper = collapseWrapperRef.current;
+    const scrollToCard = () => {
+      clearTimeout(scrollTimer);
+      wrapper?.removeEventListener('transitionend', onTransitionEnd);
+      cardRefs.current.get(highlight.id)?.scrollIntoView({
+        behavior: 'smooth', block: 'nearest', inline: 'center',
+      });
+    };
+    const onTransitionEnd = (event: TransitionEvent) => {
+      if (event.target === wrapper && event.propertyName === 'grid-template-rows') scrollToCard();
+    };
+    if (highlight.waitForExpansion) wrapper?.addEventListener('transitionend', onTransitionEnd);
+    const scrollTimer = setTimeout(scrollToCard, highlight.waitForExpansion
+      ? COLLAPSE_ANIMATION_MS + SCROLL_FALLBACK_MARGIN_MS : 50);
+    const clearTimer = setTimeout(() => setHighlight(null), CITATION_HIGHLIGHT_MS);
     return () => {
-      unsubscribe();
-      cleanupScrollWait();
-      if (timers.clear) clearTimeout(timers.clear);
+      clearTimeout(scrollTimer);
+      clearTimeout(clearTimer);
+      wrapper?.removeEventListener('transitionend', onTransitionEnd);
     };
-  }, [citationLookup, categories, messageId]);
+  }, [highlight, open]);
 
   const activeCategoryProviders = useMemo(() => {
     return categories.find(c => c.group === activeCategory)?.providers ?? [];
@@ -822,10 +614,10 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
   }, []);
 
   const getItemResourceLocator = useCallback((item: UnifiedSourceItem): ResourceLocator => buildResourceLocator({
-    sourceId: item.sourceId || item.raw?.source_id || undefined,
+    sourceId: item.sourceId || item.raw?.source_id || item.multimodal?.sourceId,
     resourceId: item.resourceId,
     resourceType: item.resourceType,
-    title: item.raw.file_name || item.title,
+    title: item.title || item.raw?.file_name,
     path: item.path,
   }), []);
 
@@ -848,74 +640,15 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
 
   // 跳转到知识库文档并高亮（rag / multimodal / media 共用）
   const handleLocateResource = useCallback((item: UnifiedSourceItem) => {
-    const sourceWindowId = resolveSourceWindowId(panelRef.current);
-    // 音视频转写命中：优先派发 media-ref:open 精准 seek 到对应时间戳
-    const mediaTarget = resolveMediaJumpTarget(item);
-    if (mediaTarget) {
-      dispatchOpenMediaRef(mediaTarget.resourceId, mediaTarget.seconds, sourceWindowId);
-      return;
-    }
+    if (openCitation(item)) return;
     const locator = getItemResourceLocator(item);
     if (!canLocateResource(locator)) return;
-    // 有页码的 PDF / 教材来源：留在聊天页，右侧面板打开原文跳到 1-based 页码并高亮命中片段
-    const pdfLikeId = resolvePdfJumpSourceId(item, locator);
-    if (pdfLikeId && typeof item.pageIndex === 'number' && item.pageIndex >= 0) {
-      document.dispatchEvent(new CustomEvent('pdf-ref:open', {
-        detail: {
-          sourceId: pdfLikeId,
-          pageNumber: item.pageIndex + 1,
-          quote: item.raw?.chunk_text || item.snippet || undefined,
-          ...(sourceWindowId ? { sourceWindowId } : {}),
-        },
-      }));
-      return;
-    }
-    // 导图来源：留在聊天页，右侧打开导图，并按命中片段（缩进大纲）定位到对应节点
-    const mindmapId = locator.sourceId?.startsWith('mm_') ? locator.sourceId : null;
-    if (mindmapId) {
-      const chunkText = item.raw?.chunk_text || item.snippet || '';
-      if (chunkText) publishMindmapNodeTarget({ mindmapId, chunkText });
-      window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-        detail: { id: mindmapId, type: 'mindmap', title: locator.title || item.title || mindmapId },
-      }));
-      return;
-    }
-    // 笔记来源：同样留在聊天页右侧打开，并按命中片段滚到所在的块（旧行为是跳去学习中心、停在笔记开头）
-    const noteId =
-      locator.sourceId?.startsWith('note_')
-        ? locator.sourceId
-        : locator.resourceType === 'note'
-          ? (locator.sourceId || locator.resourceId || null)
-          : null;
-    if (noteId) {
-      const chunkText = item.raw?.chunk_text || item.snippet || '';
-      if (chunkText) publishNotesQuoteTarget({ noteId, quote: chunkText });
-      window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-        detail: { id: noteId, type: 'note', title: locator.title || item.title || noteId },
-      }));
-      return;
-    }
-    // 非 note_ 前缀的本地 Markdown 文档（如导入的 file_xxx.md / tb_xxx.md）：留在聊天页右侧直接预览
-    const markdownId = locator.sourceId || locator.resourceId || null;
-    if (markdownId && isLocalMarkdownSource(item, locator)) {
-      const chunkText = item.raw?.chunk_text || item.snippet || '';
-      if (chunkText) publishNotesQuoteTarget({ noteId: markdownId, quote: chunkText });
-      window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-        detail: {
-          id: markdownId,
-          type: markdownId.startsWith('tb_') ? 'textbook' : 'file',
-          title: locator.title || item.title || markdownId,
-        },
-      }));
-      return;
-    }
     try {
       dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_KNOWLEDGE_BASE, { locator, preferTab: 'manage' });
     } catch (error: unknown) {
       console.error('[UnifiedSourcePanel] Failed to dispatch knowledge base locate event:', error);
     }
-  }, [getItemResourceLocator]);
-  locateResourceRef.current = handleLocateResource;
+  }, [getItemResourceLocator, openCitation]);
 
   /**
    * 来源项操作按钮（卡片底部 / 移动端列表 / 内联详情共用）
@@ -1283,7 +1016,7 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
           fullHeight={false}
           hideTrackWhenIdle={false}
         >
-          <div className="text-muted-foreground text-xs leading-relaxed whitespace-pre-wrap">
+          <div className="text-muted-foreground text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
             {detailItem.snippet || t('common:chat.sources.multimodal.noSnippet')}
           </div>
         </CustomScrollArea>
@@ -1362,6 +1095,7 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
             className="usp-header-left"
             onClick={() => setOpen(prev => !prev)}
             aria-expanded={open}
+            aria-controls={bodyId}
           >
             <MagnifyingGlass size={16} className="panel-header-icon" />
             {renderHeaderTitle()}
@@ -1378,9 +1112,10 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
             open ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'
           )}
           aria-hidden={!open}
+          {...(!open ? { inert: '' } : {})}
         >
           <div className="min-h-0 overflow-hidden">
-            <div className="usp-container">
+            <div className="usp-container" id={bodyId} role="region" aria-label={totalLabel}>
               <div className="usp-body relative">
                 {renderErrorBar()}
 
@@ -1396,7 +1131,7 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
                           variant="ghost"
                           size="sm"
                           className={cn('usp-category-pill', isActive && 'active')}
-                          onClick={() => setActiveCategory(category.group)}
+                          onClick={() => selectCategory(category.group)}
                           aria-pressed={isActive}
                         >
                           <span className="usp-pill-icon">{groupIcon(category.group)}</span>
@@ -1615,6 +1350,7 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
           open ? 'grid-rows-[1fr] opacity-100 translate-y-0' : 'grid-rows-[0fr] opacity-0 -translate-y-1 pointer-events-none'
         )}
         aria-hidden={!open}
+        {...(!open ? { inert: '' } : {})}
       >
         <div className="min-h-0 overflow-hidden">
           <div
@@ -1639,7 +1375,7 @@ const UnifiedSourcePanel: React.FC<UnifiedSourcePanelProps> = ({
                         variant="ghost"
                         size="sm"
                         className={cn('usp-category-pill', isActive && 'active')}
-                        onClick={() => setActiveCategory(category.group)}
+                        onClick={() => selectCategory(category.group)}
                         aria-pressed={isActive}
                       >
                         <span className="usp-pill-icon">{groupIcon(category.group)}</span>

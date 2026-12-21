@@ -31,6 +31,7 @@ afterEach(() => {
   cleanup();
   mocks.invoke.mockReset();
   mocks.listeners.clear();
+  vi.restoreAllMocks();
 });
 
 const owner = { examId: 'exam_1', viewInstanceId: 'browse-test' };
@@ -71,6 +72,56 @@ function renderBrowse(questions: Question[], extra: Partial<React.ComponentProps
 }
 
 describe('QuestionBankEditor 浏览模式（#466 / #467）', () => {
+  it('honors read-only practice hosts for shared material as well as the question', () => {
+    const materials = [{ id: 'm', content: 'passage', version: 1, images: [] }];
+    renderBrowse([{ ...choice, materials }], { browseMode: false });
+    expect(screen.getByText('passage')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '编辑材料' })).toBeNull();
+  });
+
+  it('includes shared edits in draft navigation and refreshes the other linked questions', async () => {
+    const material = { id: 'm', content: 'passage', version: 1, images: [] };
+    const first = { ...choice, updatedAt: 'rev1', materials: [material] };
+    const second = { ...unanswered, materials: [material] };
+    const onDraftNavigationRequested = vi.fn();
+    const onRefreshQuestion = vi.fn().mockResolvedValue(undefined);
+    const onNavigate = vi.fn();
+    const dispatch = vi.spyOn(window, 'dispatchEvent');
+    renderBrowse([first, second, { ...choice, id: 'unrelated' }], {
+      browseMode: false, onDraftNavigationRequested, onRefreshQuestion, onNavigate,
+    });
+    fireEvent.click(screen.getByRole('button', { name: '编辑材料' }));
+    fireEvent.change(screen.getByLabelText('编辑共享材料'), { target: { value: 'new passage' } });
+    fireEvent.click(screen.getByRole('button', { name: /下一题/ }));
+    expect(onDraftNavigationRequested).toHaveBeenCalledWith(1);
+    expect(onNavigate).not.toHaveBeenCalled();
+    mocks.invoke.mockResolvedValue({ id: first.id, updated_at: 'rev1', materials: [{ ...material, content: 'new passage', version: 2 }] });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onRefreshQuestion).toHaveBeenCalledWith(first.id));
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'qbank:refresh',
+      detail: expect.objectContaining({ examId: 'exam_1', action: 'update_material', entityIds: [first.id, second.id] }),
+    }));
+    expect(onRefreshQuestion).not.toHaveBeenCalledWith('unrelated');
+  });
+
+  it('shows the saved passage on a sibling before a slow bank refresh without refreshing stats per row', async () => {
+    const material = { id: 'm', content: 'old passage', version: 1, images: [] };
+    const questions = Array.from({ length: 60 }, (_, index) =>
+      ({ ...choice, id: 'q' + index, updatedAt: 'rev', materials: [material] }));
+    const onRefreshQuestion = vi.fn().mockReturnValue(new Promise(() => {}));
+    const { rerender } = renderBrowse(questions, { browseMode: false, onRefreshQuestion });
+    fireEvent.click(screen.getByRole('button', { name: '编辑材料' }));
+    fireEvent.change(screen.getByLabelText('编辑共享材料'), { target: { value: 'new passage' } });
+    mocks.invoke.mockResolvedValue({ id: 'q0', updated_at: 'rev', materials: [{ ...material, content: 'new passage', version: 2 }] });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('new passage');
+    rerender(<QuestionBankEditor sessionId="exam_1" practiceSessionOwner={owner} questions={questions}
+      currentIndex={1} showTimer={false} onRefreshQuestion={onRefreshQuestion} />);
+    expect(screen.getByText('new passage')).toBeInTheDocument();
+    expect(onRefreshQuestion).toHaveBeenCalledTimes(1);
+  });
+
   it('shows answer and explanation read-only, without answering controls', () => {
     const onPracticeQuestion = vi.fn();
     renderBrowse([choice], { onPracticeQuestion });

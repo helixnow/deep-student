@@ -5,6 +5,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { MediaStudyCompanionRenderContext } from '@/features/learning-hub/apps/views/media/mediaStudyCompanion';
 import type { TranscriptSegment } from '@/features/learning-hub/apps/views/media/mediaTranscriptApi';
+import { handoutToMarkdown } from '@/features/media-handout/markdown';
 
 const {
   invokeMock,
@@ -165,6 +166,46 @@ describe('MediaStudyTabs — HandoutReaderView & ContextualMiniChat integration'
     expect(doc.sections[1].heading).toBe('实对称矩阵的正交对角化');
     expect(doc.sections[0].blocks.some((b) => b.type === 'callout')).toBe(true);
     expect(doc.sections[0].blocks.some((b) => b.type === 'checkpoint')).toBe(true);
+  });
+
+  it('reopens a long lecture with its generated table and ignores unrelated or invalid anchors', () => {
+    const markdown = handoutToMarkdown({
+      resourceId: 'file_current', lang: 'en', title: 'Long lecture', summary: 'Review',
+      sections: [{
+        heading: 'Examples', startSec: 5405,
+        blocks: [{ type: 'table', header: ['A', 'B'], rows: [['甲 | 乙', '3']] }],
+      }],
+    });
+    const parsed = parseHandoutMarkdownToDocument([
+      markdown,
+      '## Other course', '[媒体@file_other:01:00]',
+      '## Invalid', '[媒体@file_current:01:99]',
+      '## Review [媒体 @res_current:1:31:30]',
+    ].join('\n'), 'Lecture', ['file_current', 'res_current']);
+    expect(parsed?.sections.map(section => section.anchorSeconds)).toEqual([5405, undefined, undefined, 5490]);
+    expect(parsed?.sections[3].heading).toBe('Review');
+    expect(parsed?.sections[0].blocks).toContainEqual({
+      type: 'table', header: ['A', 'B'], rows: [['甲 | 乙', '3']],
+    });
+  });
+
+  it('ignores a stale related-notes response when the tab reopens and allows retry after failure', async () => {
+    let finish!: (notes: unknown[]) => void;
+    relatedNotesMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([{ id: 'current', title: 'Current handout', updatedAt: 1 }]);
+    const ctx = createMockContext();
+    const view = render(<MediaHandoutTab ctx={ctx} visible />);
+    view.rerender(<MediaHandoutTab ctx={ctx} visible={false} />);
+    view.rerender(<MediaHandoutTab ctx={ctx} visible />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('mediaStudio:handout.listFailed');
+    expect(screen.queryByText('mediaStudio:handout.empty')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'common:retry' }));
+    await screen.findByText('Current handout');
+    await act(async () => finish([{ id: 'stale', title: 'Stale handout', updatedAt: 1 }]));
+    expect(screen.queryByText('Stale handout')).toBeNull();
+    fireEvent.click(screen.getByText('Current handout'));
+    expect(openHandoutNoteMock).toHaveBeenCalledWith('current');
   });
 
   it('2. toggles inline HandoutReaderView in MediaHandoutTab and renders chapters & interactive checkpoints', async () => {

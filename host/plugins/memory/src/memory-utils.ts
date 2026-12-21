@@ -14,6 +14,7 @@ export const TAG_ARCHIVED = '_archived';
 export const TAG_STALE = '_stale';
 export const TAG_NEEDS_DEDUP_REVIEW = '_needs_dedup_review';
 export const TAG_IMPORTANT = '_important';
+export const TAG_AUTO_IMPORTANT = '_auto_important';
 export const TAG_DAILY_LOG = 'daily_log';
 export const TAG_DAILY_LOG_DATE_PREFIX = '_daily_log_date:';
 export const SYSTEM_FOLDER_TITLE = '__system__';
@@ -185,11 +186,12 @@ export function purposeSearchWeight(purpose: MemoryPurpose): number {
   }
 }
 
-/** Rust `MemoryService::compute_tag_weight`. */
+/** A search hit can trigger automatic promotion. Feeding that promotion back
+ * into retrieval would make frequently exposed distractors outrank a match. */
 export function computeTagWeight(tags: readonly string[]): number {
   let weight = 1;
   for (const tag of tags) {
-    if (tag === TAG_IMPORTANT) weight *= 1.25;
+    if (tag === TAG_IMPORTANT && !tags.includes(TAG_AUTO_IMPORTANT)) weight *= 1.25;
     else if (tag === TAG_STALE) weight *= 0.6;
   }
   return weight * purposeSearchWeight(memoryPurposeFromTags(tags));

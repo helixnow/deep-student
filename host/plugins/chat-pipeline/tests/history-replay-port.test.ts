@@ -366,7 +366,7 @@ describe('history.rs replay_consistency_tests through L03 production loader (ext
       new PipelineHistoryLoader(sqliteBackedStore, {
         getConnection: () => host.ctx.chatSession.database.getConnSafe(),
         getVfsConnection: () => null,
-        resolveSnapshot: async original => [original, []],
+        resolveSnapshots: async () => new Map(),
         extractDocument: async () => '',
         logger: host.ctx.logger,
         microcompactAnchors: anchors,
@@ -487,7 +487,7 @@ describe('history.rs replay_consistency_tests through L03 production loader (ext
     const loader = new PipelineHistoryLoader(asyncStore, {
       getConnection: () => host.ctx.chatSession.database.getConnSafe(),
       getVfsConnection: () => null,
-      resolveSnapshot: async original => [original, []],
+      resolveSnapshots: async () => new Map(),
       extractDocument: async () => '',
       logger: host.ctx.logger,
       microcompactAnchors: sharedAnchors,
@@ -520,4 +520,42 @@ describe('history.rs replay_consistency_tests through L03 production loader (ext
     await loader.loadChatHistory(ctxA2);
     expect(persistACalls).toBe(2);
   });
+});
+
+it('removes stale queries and publication bodies in both loaders while preserving pairing and stored blocks', async () => {
+  const { session, ctx, loader } = turn();
+  const id = session + '_private';
+  const values = ['builtin-resource_read', 'builtin-unified_search', 'builtin-study_evidence', 'builtin-study_publish']
+    .map((toolName, i) => ({ ...content(id, '', i), type: 'mcp_tool', toolName,
+      toolInput: { query: 'retired-query', content: 'retired-proposal' }, toolOutput: { preview: 'retired-text' } }));
+  put(session, id, 'assistant', values);
+  await loader.loadChatHistory(ctx);
+  for (const messages of [ctx.chatHistory, await loader.loadVariantChatHistory(session, null)]) {
+    expect(messages.filter(message => message.tool_result)).toHaveLength(values.length);
+    expect(JSON.stringify(messages)).not.toContain('retired-');
+    for (const message of messages) if (message.tool_call) expect(message.tool_call.args_json).toEqual({});
+  }
+  expect(JSON.stringify(blocks.get(id))).toContain('retired-proposal');
+});
+
+it('hides pre-upgrade summaries of protected tools but keeps the unsummarized tail', async () => {
+  const { session, ctx, loader } = turn();
+  const head = session + '_head', tail = session + '_tail', summary = session + '_summary';
+  put(session, head, 'assistant', [{ ...content(head, ''), type: 'rag', toolName: 'rag_search' }]);
+  put(session, tail, 'user', [content(tail, 'follow-up question')]);
+  put(session, summary, 'assistant', [{ ...content(summary, 'retired result'), type: 'compaction_summary' }]);
+  vi.mocked(owner.getCompactionSummaryMessageIdsWithConn).mockReturnValue([summary]);
+  vi.mocked(owner.getActiveCompactionWithConn).mockReturnValue({
+    id: 'old', summaryMessageId: summary, tailStartMessageId: tail, rangeEndMessageId: tail,
+  });
+  try {
+    await loader.loadChatHistory(ctx);
+    for (const messages of [ctx.chatHistory, await loader.loadVariantChatHistory(session, null)]) {
+      expect(JSON.stringify(messages)).not.toContain('retired result');
+      expect(messages.at(-1)?.content).toBe('follow-up question');
+    }
+  } finally {
+    vi.mocked(owner.getCompactionSummaryMessageIdsWithConn).mockReturnValue([]);
+    vi.mocked(owner.getActiveCompactionWithConn).mockReturnValue(null);
+  }
 });

@@ -5,6 +5,16 @@ it('classifies_short_text_as_scanned', () => {
   expect(classifyPdfContent('short', 100)).toBe('scanned');
   expect(classifyPdfContent('x'.repeat(100), 100)).toBe('text');
 });
+it('compares trimmed Unicode code points and treats an absent text layer as zero characters', () => {
+  const short = '文A𠮷'.repeat(33);
+  expect(classifyPdfContent('　' + short + '\f\n', 100)).toBe('scanned');
+  expect(classifyPdfContent(short + 'Z', 100)).toBe('text');
+  expect(classifyPdfContent('A'.repeat(49) + '\f\f' + '汉'.repeat(49), 100)).toBe('scanned');
+  expect(classifyPdfContent(null, 0)).toBe('text');
+  expect(classifyPdfContent(undefined, 0)).toBe('text');
+  expect(classifyPdfContent(null, 1)).toBe('scanned');
+  expect(hasValidOcrPages([null], 0)).toBe(false);
+});
 it('rejects_failed_or_empty_ocr', () => {
   expect(hasValidOcrPages(parseOcrPages('["__OCR_FAILED__", "  "]'), 1)).toBe(false);
 });

@@ -1,189 +1,349 @@
-/**
- * Notion 式块选择（顶层块粒度）
- *
- * - Esc：选中光标所在的顶层块（再按 Esc 取消）
- * - ↑ / ↓：移动到上一 / 下一块；Shift + ↑ / ↓：扩选
- * - Backspace / Delete：删除选中块；Mod-D：在其后复制一份
- * - Enter：回到最后一块末尾继续编辑
- * - 其余按键：退出块选择，交给编辑器（底层文本选区已覆盖这些块，⌘C/⌘X/输入替换走原生路径）
- *
- * 状态只记录顶层子节点下标；任何不带本插件 meta 的选区/文档变化都会清空，
- * 所以点击、输入、撤销等外部操作天然退出块选择。
- */
-
-import { Fragment } from '@milkdown/prose/model';
-import type { Node as ProseNode } from '@milkdown/prose/model';
-import { Plugin, PluginKey, Selection, TextSelection, type EditorState } from '@milkdown/prose/state';
+import { blockInputPlugin } from './input';
+import { locatePlugin } from './locate';
+import { installGutterSelection } from './gutter';
+/** Keyboard block selection uses the same sibling targets as the handle menu. */
+import { SchemaReady, inputRulesCtx, schemaCtx, prosePluginsCtx } from '@milkdown/kit/core';
+import type { MilkdownPlugin } from '@milkdown/kit/ctx';
+import { closeHistory } from '@milkdown/prose/history';
+import { Fragment, type Node as ProseNode } from '@milkdown/prose/model';
+import { NodeSelection, Plugin, PluginKey, Selection, TextSelection, type Transaction } from '@milkdown/prose/state';
 import { Decoration, DecorationSet, type EditorView } from '@milkdown/prose/view';
-import { $prose } from '@milkdown/kit/utils';
+import { deleteCrepeBlock } from '../../blockMenuCommands';
+import { resolveBlockSelection } from '../../blockTarget';
+import { isNotionEditing } from '../../editingProfile';
+import { copyBlockWithFreshIdentity } from '../blockIdentity';
+import { handleNotionKeyDown, installNotionRules } from '../notionEditing';
+import { CREPE_BLOCK_GESTURE, CREPE_OPEN_BLOCK_MENU_EVENT } from './events';
+import { BlockRangeSelection } from './range';
+import { dragSourcePlugin } from './dragSource';
 
 export type BlockSelectionState = { anchor: number; head: number } | null;
-
 export const blockSelectionKey = new PluginKey<BlockSelectionState>('ds-block-selection');
 
-const SELECTED_CLASS = 'ds-block-selected';
-const ACTIVE_CLASS = 'ds-block-selecting';
+function enter(view: EditorView): BlockRangeSelection | null {
+  const { selection, doc } = view.state;
+  // Let table cell selections, gap cursors and other specialised surfaces
+  // retain their own keys. Never widen a cross-container text selection.
+  if (!(selection instanceof TextSelection || selection instanceof NodeSelection)) return null;
+  const target = resolveBlockSelection(view);
+  if (!target) return null;
+  const caret = selection instanceof NodeSelection ? selection.from : selection.head;
+  return BlockRangeSelection.create(doc, target.pos, target.to, caret, selection.anchor > selection.head);
+}
 
-const span = (sel: NonNullable<BlockSelectionState>) => ({
-  first: Math.min(sel.anchor, sel.head),
-  last: Math.max(sel.anchor, sel.head),
-});
+function dispatchSelection(view: EditorView, selection: Selection, tr: Transaction = view.state.tr) {
+  view.dispatch(tr.setSelection(selection).scrollIntoView());
+}
 
-/** 第 index 个顶层子节点的起始位置 */
-export const topChildPos = (doc: ProseNode, index: number): number => {
-  let pos = 0;
-  for (let i = 0; i < index && i < doc.childCount; i++) pos += doc.child(i).nodeSize;
-  return pos;
-};
+function expand(view: EditorView, sel: BlockRangeSelection) {
+  const { doc } = view.state;
+  const { $from } = sel;
+  // First expand to the siblings in this list/column, then the entire document.
+  // Never select structural wrappers such as one column or a toggle body.
+  const allSiblings = sel.from === $from.start() && sel.to === $from.end();
+  const from = allSiblings ? 0 : $from.start();
+  const to = allSiblings ? doc.content.size : $from.end();
+  if (from !== sel.from || to !== sel.to) {
+    dispatchSelection(view, BlockRangeSelection.create(doc, from, to, sel.caret));
+  }
+}
 
-const topIndexAt = (doc: ProseNode, pos: number): number =>
-  Math.min(doc.childCount - 1, Math.max(0, doc.resolve(Math.min(pos, doc.content.size)).index(0)));
+function step(view: EditorView, sel: BlockRangeSelection, dir: -1 | 1, extend: boolean) {
+  const { doc } = view.state;
+  const { $head, $anchor } = sel;
+  const { head, anchor } = sel.indices;
+  const next = head + dir;
+  if (next < 0 || next >= $head.parent.childCount) return;
+  const current = $head.parent.child(head);
+  const currentStart = sel.backward ? sel.head : sel.head - current.nodeSize;
+  const nextSize = $head.parent.child(next).nodeSize;
+  const start = dir < 0 ? currentStart - nextSize : currentStart + current.nodeSize;
+  const end = start + nextSize;
+  if (!extend || next === anchor) {
+    // Shift+arrows retain the entry caret. A plain arrow transfers it to
+    // the new block so Esc, duplicate and move cannot resume in its neighbour.
+    let caret = sel.caret;
+    if (!extend) {
+      const first = Selection.findFrom(doc.resolve(start), 1, true);
+      caret = start;
+      if (first && first.from < end) {
+        const previous = doc.resolve(sel.caret);
+        const offset = previous.parent.inlineContent && previous.parentOffset === previous.parent.content.size
+          ? first.$from.parent.content.size : previous.parentOffset;
+        caret = Math.min(first.from + offset, first.$from.end());
+      }
+    }
+    dispatchSelection(view, BlockRangeSelection.create(doc, start, end, caret));
+    return;
+  }
+  // $anchor is on the far side when reversing direction from a single block.
+  const anchorStart = sel.backward ? sel.anchor - $anchor.parent.child(anchor).nodeSize : sel.anchor;
+  const anchorEnd = anchorStart + $anchor.parent.child(anchor).nodeSize;
+  dispatchSelection(view, BlockRangeSelection.create(doc, Math.min(start, anchorStart),
+    Math.max(end, anchorEnd), sel.caret, next < anchor));
+}
 
-const rangeOf = (doc: ProseNode, sel: NonNullable<BlockSelectionState>) => {
-  const { first, last } = span(sel);
-  return { from: topChildPos(doc, first), to: topChildPos(doc, last + 1) };
-};
+/** Only replace the selected siblings and the one neighbour being crossed.
+ * Replacing the whole parent would invalidate unrelated position bookmarks. */
+function move(view: EditorView, sel: BlockRangeSelection, dir: -1 | 1) {
+  const { doc } = view.state;
+  const next = dir < 0 ? sel.$from.nodeBefore : sel.$to.nodeAfter;
+  if (!next) return;
+  const from = dir < 0 ? sel.from - next.nodeSize : sel.from;
+  const to = dir < 0 ? sel.to : sel.to + next.nodeSize;
+  const picked = doc.slice(sel.from, sel.to).content;
+  const other = Fragment.from(next);
+  const replacement = dir < 0 ? picked.append(other) : other.append(picked);
+  if (!sel.$from.parent.canReplace(doc.resolve(from).index(), doc.resolve(to).index(), replacement)) return;
+  const tr = closeHistory(view.state.tr).replaceWith(from, to, replacement);
+  const offset = dir * next.nodeSize;
+  const caret = sel.caret >= sel.from && sel.caret <= sel.to
+    ? sel.caret + offset : tr.mapping.map(sel.caret);
+  dispatchSelection(view, BlockRangeSelection.create(tr.doc, sel.from + offset, sel.to + offset,
+    caret, sel.backward), tr.setMeta(CREPE_BLOCK_GESTURE, true));
+}
 
-/** 让底层文本选区覆盖选中块：原生复制/剪切/输入替换都作用在整块上 */
-const coveringSelection = (state: EditorState, sel: NonNullable<BlockSelectionState>) => {
-  const { from, to } = rangeOf(state.doc, sel);
-  const start = Selection.findFrom(state.doc.resolve(from), 1, true) ?? Selection.atStart(state.doc);
-  const end = Selection.findFrom(state.doc.resolve(to), -1, true) ?? Selection.atEnd(state.doc);
-  return TextSelection.between(start.$from, end.$to);
-};
+/** The touch rail shares the same directed selection and local history
+ * boundaries as Escape / Shift+Arrow / Mod+Shift+Arrow on desktop. */
+export type TouchBlockAction = 'start' | 'previous' | 'next' | 'up' | 'down' | 'finish';
 
-const setBlockSelection = (view: EditorView, sel: BlockSelectionState) => {
-  const tr = view.state.tr.setMeta(blockSelectionKey, sel);
-  if (sel) tr.setSelection(coveringSelection(view.state, sel));
-  view.dispatch(tr.scrollIntoView());
-};
+export function touchBlockState(view: EditorView) {
+  if (view.isDestroyed || !view.editable || view.composing) return null;
+  const sel = view.state.selection;
+  if (!(sel instanceof BlockRangeSelection)) {
+    if (!sel.empty && !(sel instanceof NodeSelection)) return null;
+    return enter(view) ? { count: 0 } : null;
+  }
+  const { anchor, head } = sel.indices;
+  return {
+    count: Math.abs(head - anchor) + 1,
+    previous: head > 0,
+    next: head < sel.$head.parent.childCount - 1,
+    up: Boolean(sel.$from.nodeBefore),
+    down: Boolean(sel.$to.nodeAfter),
+  };
+}
 
-/** 有别的浮层 / 模式拥有 Esc 时让路（专注模式、AI 审阅、斜杠菜单、链接编辑、块菜单、对话框） */
-const escapeOwnedElsewhere = (view: EditorView): boolean => {
-  if (!view.editable) return true;
-  const shell = view.dom.closest('.notes-crepe-shell');
-  if (shell?.getAttribute('data-focus-mode') === 'true') return true;
-  if (shell?.querySelector('.notes-ai-diff-inline')) return true;
-  const root = view.dom.closest('.milkdown') ?? document;
+export function touchBlockAction(view: EditorView, action: TouchBlockAction) {
+  const state = touchBlockState(view);
+  if (!state) return;
+  const sel = view.state.selection;
+  if (action === 'start') {
+    if (sel instanceof BlockRangeSelection) return;
+    const range = enter(view);
+    if (!range) return;
+    dispatchSelection(view, range);
+  } else if (sel instanceof BlockRangeSelection) {
+    if (action === 'finish') dispatchSelection(view, sel.restore());
+    else if (action === 'previous' || action === 'next') step(view, sel, action === 'previous' ? -1 : 1, true);
+    else move(view, sel, action === 'up' ? -1 : 1);
+  }
+  if (!view.isDestroyed && !view.hasFocus()) view.focus();
+}
+
+function duplicate(view: EditorView, sel: BlockRangeSelection) {
+  const { doc } = view.state;
+  const copies: ProseNode[] = [];
+  const { parent, depth } = sel.$from;
+  for (let i = sel.$from.index(); i < sel.$to.index(); i++) {
+    copies.push(copyBlockWithFreshIdentity(parent.child(i), depth === 0));
+  }
+  const content = Fragment.fromArray(copies);
+  const index = sel.$to.index();
+  if (!parent.canReplace(index, index, content)) return;
+  const tr = closeHistory(view.state.tr).insert(sel.to, content);
+  const caret = sel.caret >= sel.from && sel.caret < sel.to ? sel.caret + content.size : sel.to + 1;
+  dispatchSelection(view, BlockRangeSelection.create(tr.doc, sel.to, sel.to + content.size,
+    caret, sel.backward), tr.setMeta(CREPE_BLOCK_GESTURE, true));
+}
+
+function menuOwnsKeys(view: EditorView): boolean {
+  const root = view.dom.closest('.milkdown') ?? view.dom.ownerDocument;
   if (root.querySelector('.milkdown-slash-menu[data-show="true"], .milkdown-link-edit[data-show="true"]')) return true;
-  return !!document.querySelector('.crepe-block-menu, [role="dialog"][data-state="open"]');
-};
+  const overlays = view.dom.ownerDocument.querySelectorAll<HTMLElement>(
+    '.crepe-block-menu, [role="dialog"][data-state="open"], .crepe-wikilink-suggest, .crepe-mention-suggest, .crepe-wikilink-candidates, .crepe-wikilink-create-confirm',
+  );
+  return Array.from(overlays).some(node => !node.hidden && node.style.display !== 'none');
+}
+
+/**
+ * A click or End can move the browser caret before selectionchange reaches
+ * ProseMirror. If Enter/Esc arrives in that frame, it must target the text the
+ * user sees. Only read a real, collapsed text caret in this editable root.
+ * Never reinterpret block ranges, user text selections, or embedded editors.
+ */
+export function reconcileTextCaret(view: EditorView) {
+  const { selection, doc } = view.state;
+  if (!selection.empty || !(selection instanceof TextSelection) || !view.hasFocus()) return;
+  const dom = view.dom.ownerDocument.getSelection();
+  const node = dom?.focusNode;
+  if (!dom?.isCollapsed || !node || node.nodeType !== Node.TEXT_NODE ||
+      node.parentElement?.closest('[contenteditable]') !== view.dom) return;
+  const pos = view.posAtDOM(node, dom.focusOffset, 1);
+  if (pos < 1 || pos === selection.head || pos >= doc.content.size) return;
+  const target = doc.resolve(pos);
+  if (!target.parent.inlineContent || target.parent.type.spec.code) return;
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(doc, pos)).setMeta('addToHistory', false));
+}
+
+function keyDown(view: EditorView, event: KeyboardEvent) {
+  if (!view.editable || view.dom.inert || view.composing || event.isComposing || event.keyCode === 229
+    || event.defaultPrevented || event.altKey) return false;
+  const mod = event.metaKey || event.ctrlKey;
+  const key = event.key.toLowerCase();
+  if (event.isTrusted && (key === 'enter' || key === 'escape' || key === 'tab' ||
+      (mod && (key === 'a' || key === '/')))) reconcileTextCaret(view);
+  const { selection } = view.state;
+  const sel = selection instanceof BlockRangeSelection ? selection : null;
+  if (mod && !event.shiftKey && (key === '/' || event.code === 'Slash')) {
+    // A host which does not expose a block menu leaves the shortcut untouched.
+    return !view.dom.dispatchEvent(new CustomEvent(CREPE_OPEN_BLOCK_MENU_EVENT, { bubbles: true, cancelable: true }));
+  }
+  if (!mod && !event.shiftKey && key === 'escape') {
+    const shell = view.dom.closest('.notes-crepe-shell');
+    if (shell?.getAttribute('data-focus-mode') === 'true' || shell?.querySelector('.notes-ai-diff-inline') || menuOwnsKeys(view)) return false;
+    const next = sel ? sel.restore() : enter(view);
+    if (!next) return false;
+    dispatchSelection(view, next);
+    return true;
+  }
+  if (mod && !event.shiftKey && key === 'a' && isNotionEditing()) {
+    if (sel) expand(view, sel);
+    else {
+      if (selection instanceof TextSelection && selection.$from.sameParent(selection.$to)) {
+        const { $from, from, to } = selection;
+        const structural = resolveBlockSelection(view);
+        // A parent item or a toggle title may have invisible descendants.
+        // First Mod-A is confined to the editable line, even when it is empty.
+        if (structural &&
+          !structural.nodes[0].isTextblock &&
+          (structural.nodes[0].childCount > 1 || structural.type === 'toggle')) {
+          if (!$from.parent.content.size) return true;
+          if (from !== $from.start() || to !== $from.end()) {
+            dispatchSelection(view, TextSelection.create(view.state.doc, $from.start(), $from.end()));
+            return true;
+          }
+        }
+      }
+      const next = enter(view);
+      if (!next) return false;
+      dispatchSelection(view, next);
+    }
+    return true;
+  }
+  if (!sel) {
+    if (event.key !== 'Tab' && !(mod && event.key === 'Enter')) return false;
+    return !menuOwnsKeys(view) && handleNotionKeyDown(view, event);
+  }
+  if (mod && !event.shiftKey && key === 'd') {
+    duplicate(view, sel);
+    return true;
+  }
+  if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+    const dir = event.key === 'ArrowUp' ? -1 : 1;
+    if (mod && event.shiftKey) move(view, sel, dir);
+    else if (!mod) step(view, sel, dir, event.shiftKey);
+    else return false;
+    return true;
+  }
+  if (!mod && event.key.length === 1) {
+    const text = sel.asTextSelection();
+    if (text) dispatchSelection(view, text);
+    return false;
+  }
+  if (mod || event.shiftKey) return false;
+  if (key === 'enter' || key === 'arrowright') {
+    const last = sel.$to.nodeBefore;
+    if (last?.type.name === 'toggle' && last.firstChild?.type.name === 'toggleTitle') {
+      const end = sel.to - last.nodeSize + last.firstChild.nodeSize;
+      dispatchSelection(view, TextSelection.create(view.state.doc, end));
+      return true;
+    }
+  }
+  if (key === 'arrowleft' || key === 'arrowright') {
+    const left = key === 'arrowleft';
+    dispatchSelection(view, Selection.near(left ? sel.$from : sel.$to, left ? 1 : -1));
+    return true;
+  }
+  if (key === 'enter') {
+    const caret = Selection.findFrom(sel.$to, -1, true);
+    dispatchSelection(view, caret && caret.from > sel.from ? caret : Selection.near(sel.$to));
+    return true;
+  }
+  if (key === 'backspace' || key === 'delete') {
+    const target = resolveBlockSelection(view);
+    if (target && target.pos === sel.from && target.to === sel.to) deleteCrepeBlock(view, target);
+    // Even an invalid target must never fall through to a wider native deletion.
+    return true;
+  }
+  return false;
+}
 
 export const blockSelectionProsePlugin = () => new Plugin<BlockSelectionState>({
   key: blockSelectionKey,
+  view: installGutterSelection,
   state: {
     init: () => null,
     apply(tr, value) {
-      const meta = tr.getMeta(blockSelectionKey) as BlockSelectionState | undefined;
-      if (meta !== undefined) return meta;
-      if (value && (tr.docChanged || tr.selectionSet)) return null;
-      return value;
+      if (!tr.docChanged && !tr.selectionSet) return value;
+      return tr.selection instanceof BlockRangeSelection ? tr.selection.indices : null;
     },
   },
+  // Mark an undo boundary after a successful gesture, inside the same
+  // dispatch. Rejected writes never generate a follow-up transaction.
+  appendTransaction(transactions, _previous, state) {
+    return transactions.some(tr => tr.docChanged && tr.getMeta(CREPE_BLOCK_GESTURE))
+      ? closeHistory(state.tr) : null;
+  },
+  filterTransaction(tr, state) {
+    // Milkdown's list NodeView schedules a selection-only RAF on mount. It
+    // projects the block boundaries back into TextSelection.between, stealing
+    // the next repeat key. Reject only that exact echo, never edits, scrolling
+    // keyboard commands, pointer selection, IME or history transactions.
+    const sel = state.selection;
+    if (!(sel instanceof BlockRangeSelection) || tr.docChanged || !tr.selectionSet || tr.scrolledIntoView
+      || !tr.isGeneric || !(tr.selection instanceof TextSelection)) return true;
+    return !tr.selection.eq(TextSelection.between(sel.$anchor, sel.$head));
+  },
   props: {
-    // 整块选中时挂标记：块选择内部借用覆盖整块的 TextSelection（复制/删除直接可用），
-    // 但文字格式浮条不应因此弹出（Notion 块选中时同样不显示格式条），由 CSS 据此隐藏
     attributes(state): Record<string, string> {
-      return blockSelectionKey.getState(state) ? { 'data-block-selected': 'true' } : {};
+      return blockSelectionKey.getState(state)
+        ? { 'data-block-selected': 'true', class: 'ds-block-selecting' } : {};
     },
     decorations(state) {
-      const sel = blockSelectionKey.getState(state);
-      if (!sel) return null;
-      const { first, last } = span(sel);
+      const sel = state.selection;
+      if (!(sel instanceof BlockRangeSelection)) return null;
       const decorations: Decoration[] = [];
-      let pos = topChildPos(state.doc, first);
-      for (let i = first; i <= last && i < state.doc.childCount; i++) {
-        const node = state.doc.child(i);
-        decorations.push(Decoration.node(pos, pos + node.nodeSize, { class: SELECTED_CLASS }));
-        pos += node.nodeSize;
+      let pos = sel.from;
+      for (let i = sel.$from.index(); i < sel.$to.index(); i++) {
+        const end = pos + sel.$from.parent.child(i).nodeSize;
+        decorations.push(Decoration.node(pos, end, { class: 'ds-block-selected' }));
+        pos = end;
       }
       return DecorationSet.create(state.doc, decorations);
     },
-    handleKeyDown(view, event) {
-      if (event.isComposing || event.keyCode === 229) return false;
-      const sel = blockSelectionKey.getState(view.state);
-      const { doc } = view.state;
-
-      if (!sel) {
-        if (event.key !== 'Escape' || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
-        if (doc.childCount === 0 || escapeOwnedElsewhere(view)) return false;
-        const index = topIndexAt(doc, view.state.selection.from);
-        setBlockSelection(view, { anchor: index, head: index });
-        return true;
-      }
-
-      const mod = event.metaKey || event.ctrlKey;
-      const lastIndex = doc.childCount - 1;
-      switch (event.key) {
-        case 'Escape':
-          setBlockSelection(view, null);
-          return true;
-        case 'ArrowUp':
-        case 'ArrowDown': {
-          if (mod || event.altKey) return false;
-          const delta = event.key === 'ArrowUp' ? -1 : 1;
-          const head = Math.min(lastIndex, Math.max(0, sel.head + delta));
-          setBlockSelection(view, event.shiftKey ? { anchor: sel.anchor, head } : { anchor: head, head });
-          return true;
-        }
-        case 'Enter': {
-          if (mod || event.shiftKey) return false;
-          const { last } = span(sel);
-          const end = topChildPos(doc, last + 1);
-          const caret = Selection.findFrom(doc.resolve(end), -1, true) ?? Selection.atEnd(doc);
-          view.dispatch(view.state.tr.setMeta(blockSelectionKey, null).setSelection(caret).scrollIntoView());
-          return true;
-        }
-        case 'Backspace':
-        case 'Delete': {
-          const { from, to } = rangeOf(doc, sel);
-          const tr = view.state.tr.setMeta(blockSelectionKey, null).delete(from, to);
-          if (tr.doc.childCount === 0) {
-            const paragraph = view.state.schema.nodes.paragraph?.createAndFill();
-            if (paragraph) tr.insert(0, paragraph);
-          }
-          const near = Math.min(from, tr.doc.content.size);
-          tr.setSelection(Selection.near(tr.doc.resolve(near), near > 0 ? -1 : 1));
-          view.dispatch(tr.scrollIntoView());
-          return true;
-        }
-        default:
-          break;
-      }
-
-      if (mod && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'd') {
-        const { first, last } = span(sel);
-        const { from, to } = rangeOf(doc, sel);
-        const copies: ProseNode[] = [];
-        doc.slice(from, to).content.forEach((node) => copies.push(node));
-        const tr = view.state.tr.insert(to, Fragment.from(copies));
-        const count = last - first + 1;
-        const next = { anchor: last + 1, head: last + count };
-        tr.setMeta(blockSelectionKey, next);
-        view.dispatch(tr);
-        setBlockSelection(view, next);
-        return true;
-      }
-
-      // 修饰键本身不退出；其他按键退出块选择，按键照常交给编辑器（选区已覆盖整块）
-      if (['Shift', 'Meta', 'Control', 'Alt'].includes(event.key)) return false;
-      if (!(mod && ['c', 'x', 'a'].includes(event.key.toLowerCase()))) {
-        view.dispatch(view.state.tr.setMeta(blockSelectionKey, null));
-      }
-      return false;
-    },
+    handleKeyDown: keyDown,
     handleDOMEvents: {
       mousedown(view) {
-        if (blockSelectionKey.getState(view.state)) view.dispatch(view.state.tr.setMeta(blockSelectionKey, null));
+        const sel = view.state.selection;
+        if (sel instanceof BlockRangeSelection) {
+          view.dispatch(view.state.tr.setSelection(sel.restore()).setMeta('pointer', true));
+        }
         return false;
       },
     },
   },
-  view(view) {
-    const sync = () => view.dom.classList.toggle(ACTIVE_CLASS, !!blockSelectionKey.getState(view.state));
-    sync();
-    return { update: sync, destroy: () => view.dom.classList.remove(ACTIVE_CLASS) };
-  },
 });
 
-export const blockSelectionPlugin = () => $prose(() => blockSelectionProsePlugin());
+// Milkdown's default Mod-A and Backspace/Delete keymaps would otherwise run
+// before the block shortcuts. Pass unrelated keys through without dispatch.
+export const blockSelectionPlugin = (): MilkdownPlugin => ctx => async () => {
+  await ctx.wait(SchemaReady);
+  installNotionRules(ctx.get(inputRulesCtx), ctx.get(schemaCtx));
+  const plugin = blockSelectionProsePlugin();
+  const input = blockInputPlugin();
+  const drag = dragSourcePlugin();
+  const locate = locatePlugin();
+  ctx.update(prosePluginsCtx, plugins => [plugin, input, drag, locate, ...plugins]);
+  return () => { ctx.update(prosePluginsCtx, plugins => plugins.filter(entry => entry !== plugin && entry !== input && entry !== drag && entry !== locate)); };
+};

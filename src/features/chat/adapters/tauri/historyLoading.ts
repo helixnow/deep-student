@@ -10,6 +10,7 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { clearAdapterErrorFlag } from '../errors/adapterErrorChannel';
 import type { LoadSessionResponseType } from '../../core/types';
 import type { SessionRestoreBaseline } from '../../core/store/restoreActions';
+import { isUnfinishedVariant } from '../../core/store/variantActions';
 import { sessionSwitchPerf } from '../../debug/sessionSwitchPerf';
 import {
   AVAILABLE_SKILLS_SNAPSHOT_METADATA_KEY,
@@ -32,6 +33,23 @@ import {
 } from './availableSkillsSnapshot';
 
 const sessionLoadTokens = new WeakMap<TauriAdapterHost, symbol>();
+
+// A peer can commit a retry between the SQLite read and delivery of the page.
+// Its terminal cannot update a row outside the loaded window. Re-read that
+// same window once if the returned snapshot still contains a reservation.
+async function readHistory<T extends LoadSessionResponseType | LoadMessagesPageResponseType>(
+  host: TauriAdapterHost,
+  read: () => Promise<T>,
+): Promise<T> {
+  const { setupGeneration, streamTerminalRevision } = host;
+  const page = await read();
+  if (streamTerminalRevision !== host.streamTerminalRevision && setupGeneration === host.setupGeneration
+    && host.isSessionRuntimeOwner() && !host.getCurrentState().currentStreamingMessageId
+    && page.messages.some(m => m.variants?.some(isUnfinishedVariant))) {
+    return read();
+  }
+  return page;
+}
 
 export function captureRestoreBaseline(host: TauriAdapterHost): SessionRestoreBaseline {
   const state = host.getCurrentState();
@@ -68,13 +86,19 @@ export async function loadSession(host: TauriAdapterHost): Promise<void> {
   const restoreBaseline = host.captureRestoreBaseline();
 
   try {
+    // Read the new snapshot after any choice still inside its debounce window.
+    const writes = host.store.flushPendingVariantSelections?.();
+    if (writes) {
+      await writes;
+      if (sessionLoadTokens.get(host) !== loadToken || !host.isSessionRuntimeOwner()) return;
+    }
     // 📊 细粒度打点：invoke 开始
     sessionSwitchPerf.mark('load_invoke_start');
     
-    const response = await invoke<LoadSessionResponseType>('chat_v2_load_session', {
+    const response = await readHistory(host, () => invoke<LoadSessionResponseType>('chat_v2_load_session', {
       sessionId: host.sessionId,
       tailLimit: LOAD_SESSION_TAIL_LIMIT,
-    });
+    }));
     if (sessionLoadTokens.get(host) !== loadToken || !host.isSessionRuntimeOwner()) return;
     const invokeMs = performance.now() - t0;
 
@@ -225,11 +249,11 @@ export async function loadEarlierMessages(host: TauriAdapterHost): Promise<void>
     const offset = Math.max(0, requestWindowStart - HISTORY_BACKFILL_PAGE_SIZE);
     const expectedCount = requestWindowStart - offset;
     const baseline = host.captureRestoreBaseline();
-    const page = await invoke<LoadMessagesPageResponseType>('chat_v2_load_messages_page', {
+    const page = await readHistory(host, () => invoke<LoadMessagesPageResponseType>('chat_v2_load_messages_page', {
       sessionId: host.sessionId,
       offset,
-      limit: HISTORY_BACKFILL_PAGE_SIZE,
-    });
+      limit: expectedCount,
+    }));
     if (generation !== host.setupGeneration || !host.isSessionRuntimeOwner()) return;
     // 请求期间窗口已被其他路径推进时，响应已经过期，不能按共享当前值盲减。
     if (host.historyWindowStartOffset !== requestWindowStart) return;
@@ -281,9 +305,9 @@ export async function loadEarlierMessages(host: TauriAdapterHost): Promise<void>
 export async function loadFullHistoryFallback(host: TauriAdapterHost, generation: number): Promise<boolean> {
   const t0 = performance.now();
   const restoreBaseline = host.captureRestoreBaseline();
-  const fullResponse = await invoke<LoadSessionResponseType>('chat_v2_load_session', {
+  const fullResponse = await readHistory(host, () => invoke<LoadSessionResponseType>('chat_v2_load_session', {
     sessionId: host.sessionId,
-  });
+  }));
   if (generation !== host.setupGeneration || !host.isSessionRuntimeOwner()) return false;
   host.store.prependHistoryFromBackend(fullResponse, restoreBaseline);
   host.historyWindowStartOffset = 0;
@@ -447,11 +471,11 @@ export async function backfillHistoryByPages(
     const expectedCount = requestWindowStart - offset;
     let page: LoadMessagesPageResponseType;
     try {
-      page = await invoke<LoadMessagesPageResponseType>('chat_v2_load_messages_page', {
+      page = await readHistory(host, () => invoke<LoadMessagesPageResponseType>('chat_v2_load_messages_page', {
         sessionId: host.sessionId,
         offset,
-        limit: HISTORY_BACKFILL_PAGE_SIZE,
-      });
+        limit: expectedCount,
+      }));
     } catch (error) {
       console.warn(
         LOG_PREFIX,

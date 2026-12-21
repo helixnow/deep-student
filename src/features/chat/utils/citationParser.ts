@@ -151,12 +151,13 @@ export function parseCitations(text: string): ParsedCitation[] {
     const type = resolveCitationTypeAlias(typeText);
     const imageSuffix = match[3]; // 可选的 :图片 或 :image 后缀
 
-    if (type) {
+    const index = Number(match[2]);
+    if (type && Number.isSafeInteger(index) && index > 0) {
       citations.push({
         fullMatch: match[0],
         typeText,
         type,
-        index: parseInt(match[2], 10),
+        index,
         start: match.index,
         end: match.index + match[0].length,
         showImage: !!imageSuffix, // 有 :图片/:image 后缀时为 true
@@ -178,7 +179,11 @@ export function hasCitations(text: string): boolean {
   if (!text || typeof text !== 'string') {
     return false;
   }
-  return createCitationPattern().test(text);
+  for (const match of text.matchAll(createCitationPattern())) {
+    const index = Number(match[2]);
+    if (Number.isSafeInteger(index) && index > 0) return true;
+  }
+  return false;
 }
 
 /**
@@ -322,8 +327,8 @@ export function parseCitationId(citationId: string): { type: RetrievalSourceType
 
   // 验证类型是否有效
   // ★ 2026-01 清理：移除 graph 类型（错题系统废弃）
-  const validTypes: RetrievalSourceType[] = ['rag', 'memory', 'web_search', 'multimodal'];
-  if (!validTypes.includes(type)) return null;
+  const validTypes: RetrievalSourceType[] = ['rag', 'memory', 'web_search', 'multimodal', 'insight'];
+  if (!validTypes.includes(type) || !Number.isSafeInteger(index) || index < 1) return null;
 
   return { type, index };
 }

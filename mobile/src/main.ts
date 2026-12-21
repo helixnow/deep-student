@@ -26,7 +26,7 @@ import {
 import { installPagePlatform, mobileBridgeInit } from './shell/platform.ts';
 import { shouldMountApp } from './shell/page-mode.ts';
 import { pickBackupFile } from './shell/backup-picker.ts';
-import { createAndroidInvokeHandler, isNativeAndroid, pickAndroidBackup, postAndroidNotification, saveAndroidDocument } from './shell/android-native.ts';
+import { createAndroidInvokeHandler, isNativeAndroid, openAndroidImageWriter, pickAndroidBackup, postAndroidNotification, saveAndroidDocument } from './shell/android-native.ts';
 import { closeLegacyData, readLegacyData, readLegacyFileChunk } from './shell/legacy-data.ts';
 import { decodeMobileAudio } from './shell/media-audio.ts';
 import { fetchWithTimeout } from './shell/http-fetch.ts';
@@ -293,6 +293,7 @@ async function sweepResidualStartupTempDirs(): Promise<void> {
 async function bootMobileShell(): Promise<MobileApp> {
   void sweepResidualStartupTempDirs();
   if (isNativeAndroid()) {
+    Object.defineProperty(globalThis, '__DS_ANDROID_IMAGE_WRITER__', { value: openAndroidImageWriter });
     const nativeHttp = createMobileHttp({
       shell: { request: async <R>(op: string, args?: unknown) => androidHttpRequest({ kind: 'shell-request', id: '', op, args }) as Promise<R> },
     });

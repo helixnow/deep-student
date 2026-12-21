@@ -79,7 +79,7 @@ export const COMPANION_QA_PLAYHEAD_LOOKAHEAD_SECONDS = 45;
 const FULL_TRANSCRIPT_CHAR_BUDGET = 8_000;
 /** 长课组合上下文字符上限（远低于 handout_llm_complete 的 120,000 上限） */
 const MAX_GROUNDED_TRANSCRIPT_CHARS = 10_000;
-const MAX_HISTORY_TURNS = 6;
+export const MAX_HISTORY_TURNS = 6;
 const MAX_HISTORY_TURN_CHARS = 500;
 
 const CJK_STOP_WORDS = new Set([

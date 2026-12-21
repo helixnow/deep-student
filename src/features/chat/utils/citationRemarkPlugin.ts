@@ -6,6 +6,7 @@
  */
 
 import i18n from 'i18next';
+import { MINDMAP_CITATION_PATTERN, isValidMindmapId } from './mindmapCitationParser';
 import {
   CITATION_TYPE_ALIASES,
   createCitationPattern,
@@ -46,22 +47,12 @@ const MEDIA_REF_PATTERN = /\[(?:媒体|media)@([a-zA-Z0-9_-]+):\s*(\d{1,3}(?::\d
 const PDF_SHORT_REF_PATTERN = /\[(pdf)\s*第(\d+)页\]/gi;
 
 /**
- * 思维导图引用正则表达式（全局匹配）
- * 匹配格式：
- * - [思维导图:mm_xxx] 当前导图
- * - [思维导图:mv_xxx] 历史版本
- * - [思维导图:mm_xxx:标题] / [思维导图:mv_xxx:标题]
- * - [思维导图:mm_xxx#节点文字:标题]（节点定位提示，`#` 紧贴 ID；与 mindmapCitationParser 同步）
- */
-const MINDMAP_CITATION_PATTERN = /\[(思维导图|导图|脑图|MindMap|mindmap):((?:mm_|mv_)[a-zA-Z0-9_-]+)(?:#([^:\]\n]+))?(?::([^\]]+))?\]/gi;
-
-/**
  * 题目集引用正则表达式（全局匹配）
  * 匹配格式：[题目集:session_id] / [题目集:session_id:名称]
  * 向后兼容扩展：[题目集:session_id#question_or_group_id:名称]
  * 支持 UUID 和 exam_ 前缀的 ID 格式；`#` 定位后缀用于稳定跳转到单题/题组。
  */
-const QBANK_CITATION_PATTERN = /\[(题目集|题库|练习册|QuestionBank|question[_ ]?bank|qbank):([\w-]+)(?:#([\w-]+))?(?::([^\]]+))?\]/gi;
+const QBANK_CITATION_PATTERN = /\[(题目集|题库|练习册|QuestionBank|question[_ ]?bank|qbank):([\w-]+)(?:#([\w-]+))?(?::([^[\]\r\n]+))?\]/gi;
 
 // ============================================================================
 // PDF 页码显示辅助函数
@@ -90,7 +81,12 @@ export function formatPdfPageLabel(pageStr: string): string {
  * 渲染侧会结合 CitationSourceContext 校验：仅当当前消息确实存在对应编号的 RAG 来源时渲染为可点击徽章，
  * 否则无损回退为原文 `[1]`，不产生误伤。
  */
-const BARE_NUMERIC_CITATION_PATTERN = /(?<![A-Za-z0-9_\\])\[(\d{1,2})\](?![([:\]])/g;
+const BARE_NUMERIC_CITATION_PATTERN = /(?<![A-Za-z0-9_\\])\[([1-9]\d?)\](?![(:\]]|\[(?![1-9]\d?\]))/g;
+
+// u 模式下只替换未配对的代理码元，避免历史坏数据触发 URIError 而中止整段渲染。
+function encodeCitationAttribute(value: string): string {
+  return encodeURIComponent(value.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'));
+}
 
 /**
  * 创建引用标记处理 Remark 插件
@@ -101,8 +97,8 @@ const BARE_NUMERIC_CITATION_PATTERN = /(?<![A-Za-z0-9_\\])\[(\d{1,2})\](?![([:\]
 export function makeCitationRemarkPlugin() {
   return function attacher() {
     return function transformer(tree: any) {
-      // 跳过的节点类型（不处理代码块和数学公式中的内容）
-      const SKIP_TYPES = new Set(['code', 'inlineCode', 'math', 'inlineMath']);
+      // 链接文本属于原链接，不能插入第二个可交互控件。
+      const SKIP_TYPES = new Set(['code', 'inlineCode', 'math', 'inlineMath', 'link', 'linkReference']);
 
       /**
        * 遍历并处理节点
@@ -151,7 +147,7 @@ export function makeCitationRemarkPlugin() {
             const indexNum = parseInt(match[2], 10);
             const imageSuffix = match[3];
             const sourceType = resolveCitationTypeAlias(typeText);
-            if (sourceType) {
+            if (sourceType && Number.isSafeInteger(indexNum) && indexNum > 0) {
               matches.push({
                 type: 'citation',
                 index: match.index,
@@ -165,6 +161,7 @@ export function makeCitationRemarkPlugin() {
           MINDMAP_CITATION_PATTERN.lastIndex = 0;
           while ((match = MINDMAP_CITATION_PATTERN.exec(value)) !== null) {
             const mindmapId = match[2];
+            if (!isValidMindmapId(mindmapId)) continue;
             const nodeHint = match[3]?.trim() || undefined;
             const title = match[4]?.trim();
             matches.push({
@@ -195,7 +192,7 @@ export function makeCitationRemarkPlugin() {
             const sourceId = match[1];
             const pageStr = match[2]; // 可能是 "2"、"2-3"、"1,3,5"
             const firstPage = parseInt(pageStr, 10); // 取第一个页码用于点击跳转
-            if (sourceId && Number.isFinite(firstPage) && firstPage > 0) {
+            if (sourceId && pageStr.split(/[-,]/).every(part => Number.isSafeInteger(Number(part)) && Number(part) > 0)) {
               matches.push({
                 type: 'pdf_ref',
                 index: match.index,
@@ -208,7 +205,7 @@ export function makeCitationRemarkPlugin() {
           PDF_SHORT_REF_PATTERN.lastIndex = 0;
           while ((match = PDF_SHORT_REF_PATTERN.exec(value)) !== null) {
             const pageNumber = parseInt(match[2], 10);
-            if (Number.isFinite(pageNumber) && pageNumber > 0) {
+            if (Number.isSafeInteger(pageNumber) && pageNumber > 0) {
               matches.push({
                 type: 'pdf_ref',
                 index: match.index,
@@ -290,9 +287,9 @@ export function makeCitationRemarkPlugin() {
             } else if (m.type === 'mindmap') {
               // 思维导图引用节点
               const { mindmapId, title, nodeHint, isVersion } = m.data;
-              const titleAttr = title ? ` data-mindmap-title="${encodeURIComponent(title)}"` : '';
+              const titleAttr = title ? ` data-mindmap-title="${encodeCitationAttribute(title)}"` : '';
               // 无提示时不输出该属性：旧引用的 HTML 与之前逐字节一致
-              const nodeAttr = nodeHint ? ` data-mindmap-node="${encodeURIComponent(nodeHint)}"` : '';
+              const nodeAttr = nodeHint ? ` data-mindmap-node="${encodeCitationAttribute(nodeHint)}"` : '';
               const idAttrName = isVersion ? 'data-mindmap-version-id' : 'data-mindmap-id';
               parts.push({
                 type: 'html',
@@ -301,7 +298,7 @@ export function makeCitationRemarkPlugin() {
             } else if (m.type === 'qbank') {
               // 题目集引用节点
               const { sessionId, title, targetId } = m.data;
-              const titleAttr = title ? ` data-qbank-title="${encodeURIComponent(title)}"` : '';
+              const titleAttr = title ? ` data-qbank-title="${encodeCitationAttribute(title)}"` : '';
               const targetAttr = targetId ? ` data-qbank-target-id="${targetId}"` : '';
               parts.push({
                 type: 'html',

@@ -15,13 +15,14 @@ export const CREATE_FROM_WIKILINK_EVENT = 'notes:create-from-wikilink';
 type CreateFromWikilinkDetail = { title: string };
 
 /**
- * B1：按 trimmed title 建 in-flight 表。此前是单槽 `inflight` / `inflightTitle`，
+ * 按文件夹和 trimmed title 建 in-flight 表。此前是单槽 `inflight` / `inflightTitle`，
  * 标题 A 创建中再创建 B 会互相覆盖 / 在 finally 里误清对方，导致重复 create。
  */
-const inflightByTitle = new Map<string, Promise<string | null>>();
+const inflightByTitle = new Map<string, { result: Promise<string | null>; open: boolean }>();
 
 interface WikilinkCreateContext {
   folderId: string | null;
+  onLinked?: () => void | Promise<void>;
   onCreated?: (noteId: string, title: string) => void | Promise<void>;
 }
 
@@ -39,16 +40,23 @@ export function setWikilinkCreateContext(context: WikilinkCreateContext | null):
  * 按标题创建空笔记；同 title 并发请求合并为一次 create。
  * @returns 新笔记 id；失败返回 null
  */
-export async function createNoteFromWikilinkTitle(title: string): Promise<string | null> {
+export async function createNoteFromWikilinkTitle(
+  title: string,
+  { open = true }: { open?: boolean } = {},
+): Promise<string | null> {
   const trimmed = title.trim();
   if (!trimmed) return null;
 
-  const existing = inflightByTitle.get(trimmed);
-  if (existing) return existing;
+  const context = activeCreateContext;
+  const key = JSON.stringify([context?.folderId ?? null, trimmed]);
+  const existing = inflightByTitle.get(key);
+  if (existing) {
+    existing.open ||= open;
+    return existing.result;
+  }
 
-  const inflight: Promise<string | null> = (async () => {
+  const create = async (): Promise<string | null> => {
     try {
-      const context = activeCreateContext;
       const result = context?.folderId
         ? await createEmpty({ type: 'note', name: trimmed, folderId: context.folderId })
         : await notesDstuAdapter.createNote(trimmed, '');
@@ -65,6 +73,15 @@ export async function createNoteFromWikilinkTitle(title: string): Promise<string
           detail: { noteId, title: trimmed, source: 'wikilink' },
         }),
       );
+
+      if (!inflightByTitle.get(key)?.open) {
+        // Autocomplete inserts into the current editor. Never navigate away
+        // while it is waiting for the id, even if the tree refresh fails.
+        void Promise.resolve().then(() => context?.onLinked?.()).catch((error: unknown) => {
+          console.warn('[createNoteFromWikilinkTitle] tree refresh failed:', error);
+        });
+        return noteId;
+      }
 
       // B2：宿主 onCreated（NotesWorkspaceApp.openResource）成功打开后不再派发
       // DSTU_OPEN_NOTE，否则 WorkbenchEventBridge 会对同一笔记二次导航（双开）。
@@ -95,16 +112,16 @@ export async function createNoteFromWikilinkTitle(title: string): Promise<string
         }),
       );
       return null;
-    } finally {
-      // 只清理自己这个槽位，不影响其它标题的 in-flight 创建
-      if (inflightByTitle.get(trimmed) === inflight) {
-        inflightByTitle.delete(trimmed);
-      }
     }
-  })();
+  };
 
-  inflightByTitle.set(trimmed, inflight);
-  return inflight;
+  const result = create();
+  inflightByTitle.set(key, { result, open });
+  try {
+    return await result;
+  } finally {
+    inflightByTitle.delete(key);
+  }
 }
 
 /**

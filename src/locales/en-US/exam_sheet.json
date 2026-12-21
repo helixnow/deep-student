@@ -791,6 +791,9 @@
     "nav_aborted": "Qbank navigation aborted",
     "run_not_found": "run {{runId}} aborted"
   },
+  "manualScoreInvalid": "Enter a whole number from 0 to 100.",
+  "removeQuestionTag": "Remove tag “{{tag}}”",
+  "practiceSourceReadFailed": "Could not load the original question. You can still review your submitted paper.",
   "followUp": {
     "stem": "Question: ",
     "options": "Options:",
@@ -811,9 +814,11 @@
     "citation": "Question citation: ",
     "noAnswerFallback": "See original explanation for details",
     "flashcardCreated": "Added question to flashcard review queue",
+    "flashcardImageFailed": "Could not load or save an image. Check the original and try again. No flashcard was created.",
     "flashcardFailed": "Could not convert to flashcard. Please try again.",
     "errorTagSaved": "Tagged error cause: {{reason}}",
     "errorTagCleared": "Cleared error cause tag",
+    "errorTagChanged": "The question or error cause changed. Review it before trying again.",
     "errorTagFailed": "Couldn’t save tag. Selection restored.",
     "toFlashcardAction": "To flashcard",
     "errorTagGroup": "Error cause",

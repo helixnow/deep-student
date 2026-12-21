@@ -10,6 +10,8 @@
 
 /* stylelint-disable-next-line selector-class-pattern */
 .react-flow__edge-path.mm-tree-edge {
+  /* 树边只作展示。命中 RF 的 nopan 分组会吞掉落在线上的第二根手指。 */
+  pointer-events: none;
   animation: mm-edge-enter var(--notes-popup-enter-duration, 200ms) ease both;
 }
 

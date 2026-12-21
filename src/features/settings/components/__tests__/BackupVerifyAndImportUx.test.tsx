@@ -1,6 +1,6 @@
 import React from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import zhData from '@/locales/zh-CN/data.json';
 import enData from '@/locales/en-US/data.json';
 import type { BackupInfoResponse } from '@/types/dataGovernance';
@@ -466,5 +466,92 @@ describe('BUG-10: BackupTab & BackupImportDialog UX regressions', () => {
 
       unmount();
     }
+  });
+});
+
+describe('Web backup staging', () => {
+  const upload = vi.fn();
+  beforeEach(() => {
+    mockLanguage.current = 'en-US';
+    vi.stubGlobal('__DS_WEBUI__', true);
+    vi.stubGlobal('fetch', upload.mockReset());
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const staged = (name: string) => ({
+    ok: true, json: async () => ({ path: '/stage/' + name, name, size: 1 }),
+  });
+
+  function setup() {
+    const onImportZip = vi.fn(() => new Promise<void>(() => {}));
+    const onOpenChange = vi.fn();
+    const view = render(<BackupImportDialog open onImportZip={onImportZip} onOpenChange={onOpenChange} />);
+    const file = screen.getByLabelText(enData.governance.import_file_label);
+    const path = screen.getByPlaceholderText(enData.governance.import_file_path_placeholder);
+    const password = screen.getByLabelText(enData.governance.import_password_label);
+    const choose = (name: string) => fireEvent.change(file, { target: { files: [new File(['a'], name)] } });
+    return { ...view, onImportZip, onOpenChange, file, choose, path, password };
+  }
+
+  it('does not submit the previous ZIP via Enter while its replacement uploads or after it fails', async () => {
+    let fail!: (error: Error) => void;
+    upload.mockResolvedValueOnce(staged('first.zip'))
+      .mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    const { choose, password, onImportZip, path } = setup();
+    choose('first.zip');
+    await screen.findByText(/first\.zip/);
+    choose('second.zip');
+    fireEvent.keyDown(password, { key: 'Enter' });
+    expect(onImportZip).not.toHaveBeenCalled();
+    expect(path).toHaveValue('');
+    await act(async () => fail(new Error('offline')));
+    expect(screen.getByRole('alert')).toHaveTextContent(/offline/);
+    fireEvent.click(screen.getByRole('button', { name: enData.governance.import_button }));
+    expect(onImportZip).not.toHaveBeenCalled();
+  });
+
+  it('leaves Enter to the file chooser, clears stale names on edits and freezes the submitted source', async () => {
+    upload.mockResolvedValueOnce(staged('first.zip'));
+    const { choose, file, password, path, onImportZip } = setup();
+    choose('first.zip');
+    await screen.findByText(/first\.zip/);
+    expect(fireEvent.keyDown(file, { key: 'Enter' })).toBe(true);
+    expect(onImportZip).not.toHaveBeenCalled();
+    fireEvent.change(path, { target: { value: '/stage/correct.zip' } });
+    expect(screen.queryByText(/first\.zip/)).not.toBeInTheDocument();
+    fireEvent.keyDown(password, { key: 'Enter' });
+    expect(onImportZip).toHaveBeenCalledWith(undefined, '/stage/correct.zip');
+    expect(file).toBeDisabled();
+    expect(path).toBeDisabled();
+  });
+
+  it('rejects a truncated staging receipt and allows the same file to be selected again', async () => {
+    upload.mockResolvedValueOnce({ ok: true, json: async () => ({ path: '/stage/truncated.zip', size: 0 }) })
+      .mockResolvedValueOnce(staged('retry.zip'));
+    const { choose, path, password, onImportZip } = setup();
+    choose('retry.zip');
+    await screen.findByRole('alert');
+    expect(path).toHaveValue('');
+    fireEvent.keyDown(password, { key: 'Enter' });
+    expect(onImportZip).not.toHaveBeenCalled();
+    choose('retry.zip');
+    await screen.findByText(/retry\.zip/);
+    fireEvent.keyDown(password, { key: 'Enter' });
+    expect(onImportZip).toHaveBeenCalledWith(undefined, '/stage/retry.zip');
+  });
+
+  it('aborts staging on cancel and ignores its late reply after reopening', async () => {
+    let finish!: (response: ReturnType<typeof staged>) => void;
+    upload.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const { choose, onImportZip, onOpenChange, rerender } = setup();
+    choose('obsolete.zip');
+    fireEvent.click(screen.getByRole('button', { name: 'common:actions.cancel' }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(upload.mock.calls[0][1].signal.aborted).toBe(true);
+    rerender(<BackupImportDialog open={false} onImportZip={onImportZip} onOpenChange={onOpenChange} />);
+    rerender(<BackupImportDialog open onImportZip={onImportZip} onOpenChange={onOpenChange} />);
+    await act(async () => finish(staged('obsolete.zip')));
+    expect(screen.queryByText(/obsolete\.zip/)).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText(enData.governance.import_file_path_placeholder)).toHaveValue('');
   });
 });

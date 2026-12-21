@@ -24,6 +24,8 @@
 import { mimeTypeFromFileName } from '@/hooks/useTauriDragAndDrop';
 import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useBreakpoint } from '@/hooks/useBreakpoint';
+import { commitChatReference, prepareMobileNoteReference } from './hooks/useVfsContextInject';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import { ensureActiveChatSession } from '@/features/chat/pages/ensureActiveChatSession';
@@ -78,6 +80,9 @@ export interface ReferenceToChatParams {
 
   /** 原始数据 ID */
   sourceId: string;
+
+  /** 已由新会话握手确认的草稿。异步解析期间失去归属时交给调用方提示。 */
+  target?: { sessionId: string; canAttach: () => boolean };
 
   /** 资源内容（引用模式下不再使用，保留向后兼容） */
   content?: string;
@@ -171,6 +176,7 @@ export function getTypeId(sourceType: SourceType): string {
  * 提供将学习资源引用到对话的能力，集成同步服务。
  */
 export function useReferenceToChat(): UseReferenceToChatReturn {
+  const { isSmallScreen } = useBreakpoint();
   const { t } = useTranslation(['notes', 'learningHub', 'chat_module']);
 
   /**
@@ -192,33 +198,31 @@ export function useReferenceToChat(): UseReferenceToChatReturn {
    */
   const referenceToChat = useCallback(
     async (params: ReferenceToChatParams): Promise<ReferenceToChatResult> => {
-      const { sourceType, sourceId, metadata } = params;
-
-      console.log(LOG_PREFIX, 'referenceToChat (ref mode):', { sourceType, sourceId });
+      const { sourceType, sourceId, metadata, target } = params;
 
       // 1. 无活动会话时先经 chat 域闭环入口建立/复用隐藏 draft 会话
       //    （2026-07-20 移动端审计闭环：此前直接 toast 丢弃动作）
-      const activeSessionId = await ensureActiveChatSession();
-      if (!activeSessionId || !sessionManager.has(activeSessionId)) {
+      const mobileNote = isSmallScreen && sourceType === 'note';
+      const activeSessionId = target
+        ? target.sessionId
+        : await ensureActiveChatSession(mobileNote ? { deferActivation: true } : undefined);
+      if (target && !target.canAttach()) return { success: false };
+      const store = activeSessionId ? sessionManager.get(activeSessionId) : undefined;
+      if (!activeSessionId || !store) {
         const errorMsg = t('notes:reference.no_active_session');
         showGlobalNotification('warning', errorMsg);
         return { success: false, error: errorMsg };
       }
 
-      const store = sessionManager.get(activeSessionId);
-      if (!store) {
-        const errorMsg = t('notes:reference.session_not_found');
-        showGlobalNotification('error', errorMsg);
-        return { success: false, error: errorMsg };
-      }
-
       try {
+        if (mobileNote) await prepareMobileNoteReference(activeSessionId, sourceId, t);
         // 2. ★ 调用后端获取引用（只有 sourceId + resourceHash）
         const result = await vfsRefApi.getResourceRefsV2(
           [sourceId],
           false, // includeFolderContents
           1      // maxItems
         );
+        if (target && !target.canAttach()) return { success: false };
 
         if (!result.ok) {
           let errorMsg: string;
@@ -245,8 +249,6 @@ export function useReferenceToChat(): UseReferenceToChatReturn {
           return { success: false, error: errorMsg };
         }
 
-        console.log(LOG_PREFIX, 'Got resource refs:', refData);
-
         // 3. ★ 只存储引用，不存储 content
         const vfsRefDataForStorage: VfsContextRefData = {
           refs: refData.refs,
@@ -266,8 +268,6 @@ export function useReferenceToChat(): UseReferenceToChatReturn {
             ...metadata,
           },
         });
-
-        console.log(LOG_PREFIX, 'Resource created/reused (ref mode):', createResult);
 
         // 4. 构建 ContextRef 并添加到 chatStore（对齐 useVfsContextInject：displayName + attachment + 开面板）
         // ★ P1 物质化补全：真实 mime/type、sourceId、显式 injectModes、可用的预览 URL
@@ -298,7 +298,8 @@ export function useReferenceToChat(): UseReferenceToChatReturn {
         // ★ #449：引用路径（vfs_create_or_reuse）不带处理状态，按 VFS 文件 ID 补查真实
         // processingStatus/readyModes；否则已处理完的 PDF 以空 readyModes 入列被拦发送
         const [isMultimodal, processingPatch] = await Promise.all([
-          isCurrentChatModelMultimodal(),
+          // 只有 PDF 的默认注入模式取决于多模态能力。音视频无需等待模型配置加载。
+          mediaType === 'pdf' ? isCurrentChatModelMultimodal() : false,
           fetchLibraryAttachmentProcessing({ mimeType: realMimeType, name: displayName, sourceId }),
         ]);
         const injectModes = buildDefaultInjectModes(mediaType, {
@@ -313,8 +314,6 @@ export function useReferenceToChat(): UseReferenceToChatReturn {
           displayName,
           ...(injectModes ? { injectModes } : {}),
         };
-
-        store.getState().addContextRef(contextRef);
 
         const attachmentMeta: AttachmentMeta = {
           id: `vfs-${sourceId}-${Date.now()}`,
@@ -331,14 +330,15 @@ export function useReferenceToChat(): UseReferenceToChatReturn {
           ...(mediaType === 'pdf' && processingPatch?.status === 'processing'
             ? { autoSelectPdfMode: true } : {}),
         };
-        store.getState().addAttachment(attachmentMeta);
-        window.dispatchEvent(new CustomEvent('CHAT_V2_OPEN_ATTACHMENT_PANEL'));
-
-        // 5. 通知用户
-        // 新建/复用上下文引用是内部细节，对学习者只说结果
-        showGlobalNotification('success', t('notes:reference.to_chat_success'));
-
-        console.log(LOG_PREFIX, 'Reference added to chat:', contextRef);
+        if (target && !target.canAttach()) return { success: false };
+        if (sessionManager.peek(activeSessionId) !== store) {
+          const errorMsg = t('notes:reference.session_not_found');
+          showGlobalNotification('error', errorMsg);
+          return { success: false, error: errorMsg };
+        }
+        await commitChatReference({
+          state: store.getState(), contextRef, attachment: attachmentMeta, isSmallScreen, t,
+        });
 
         return {
           success: true,
@@ -346,13 +346,14 @@ export function useReferenceToChat(): UseReferenceToChatReturn {
           refData,
         };
       } catch (error) {
+        if (target && !target.canAttach()) return { success: false };
         const errorMsg = getErrorMessage(error);
         console.error(LOG_PREFIX, 'referenceToChat failed:', errorMsg);
         showGlobalNotification('error', t('notes:reference.to_chat_failed'), errorMsg);
         return { success: false, error: errorMsg };
       }
     },
-    [t]
+    [isSmallScreen, t]
   );
 
   return {

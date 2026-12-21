@@ -32,7 +32,9 @@ export interface VfsFile {
 export interface UploadFileParams {
   name: string;
   mimeType: string;
-  base64Content: string;
+  base64Content?: string;
+  stagedUploadId?: string;
+  duplicateMode?: 'shared' | 'independent';
   fileType?: FileType;
   folderId?: string;
 }
@@ -91,6 +93,7 @@ export interface UpdateFileContentParams {
   fileId: string;
   base64Content: string;
   syncOriginalPath?: boolean | null;
+  sharedUpdateConfirmation?: string;
 }
 
 export interface UpdateFileContentResult {
@@ -106,7 +109,21 @@ export const vfsFileApi = {
   },
 
   async updateContent(params: UpdateFileContentParams): Promise<UpdateFileContentResult> {
-    return invoke('vfs_update_file_content', { params });
+    const request = { ...params };
+    try {
+      return await invoke<UpdateFileContentResult>('vfs_update_file_content', { params: request });
+    } catch (error) {
+      const match = /VFS_SHARED_UPDATE_REQUIRED:([a-f0-9]{64})$/.exec(String(error));
+      if (!match || request.sharedUpdateConfirmation !== undefined) throw error;
+      const [{ confirm }, { default: i18n }] = await Promise.all([
+        import('@tauri-apps/plugin-dialog'), import('@/i18n'),
+      ]);
+      const accepted = await confirm(i18n.t('learningHub:finder.dragDrop.sharedUpdate'), {
+        title: i18n.t('learningHub:finder.dragDrop.sharedUpdateTitle'), kind: 'warning',
+      });
+      if (!accepted) throw new DOMException(i18n.t('learningHub:finder.dragDrop.cancelledUpdate'), 'AbortError');
+      return invoke('vfs_update_file_content', { params: { ...request, sharedUpdateConfirmation: match[1] } });
+    }
   },
 
   async get(fileId: string): Promise<VfsFile | null> {

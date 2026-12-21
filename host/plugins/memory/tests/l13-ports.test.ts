@@ -72,6 +72,42 @@ describe('L13 memoryRetrieval port', () => {
     expect(current.retrieval.requests.at(-1)!.topK).toBe(12);
   });
 
+  it('does not amplify prior search hits but respects deliberate importance', async () => {
+    current = await setupMemoryHost();
+    const write = (title: string) => current!.host.invoke('memory_write', {
+      title, content: title,
+    }) as Promise<MemoryWriteOutput>;
+    const focus = await write('口译辅导');
+    const common = await write('口译测验');
+    current.retrieval.responder = request => retrievalResponse([
+      fused(focus.resourceId, '口译辅导', 1), fused(common.resourceId, '口译测验', 0.9),
+    ], request.topK);
+    for (const [tags, first] of [
+      [['_important', '_auto_important'], focus.noteId],
+      [['_important'], common.noteId],
+    ] as const) {
+      current.db.run('UPDATE notes SET tags=?1 WHERE id=?2', [JSON.stringify(tags), common.noteId]);
+      const rows = await memoryRetrieval(current).search('口译辅导', 2, null);
+      expect(rows[0]?.noteId).toBe(first);
+    }
+  });
+
+  it('uses the requested day rather than the latest edit to break tied historical scores', async () => {
+    current = await setupMemoryHost();
+    const revisions = ['2026-10-28', '2026-10-14'];
+    const hits: FusedRetrievalHit[] = [];
+    for (const d of revisions) {
+      const content = d + ' 测绘实习复盘';
+      const note = await current.host.invoke('memory_write', { title: content, content }) as MemoryWriteOutput;
+      current.db.run('UPDATE notes SET updated_at=?1 WHERE id=?2', [d + 'T09:00:00Z', note.noteId]);
+      hits.push(fused(note.resourceId, content, 1));
+    }
+    current.retrieval.responder = request => retrievalResponse(hits, request.topK);
+    const service = memoryRetrieval(current);
+    expect((await service.search('十月十四号的测绘实习复盘', 2, null))[0]?.chunkText).toContain('10-14');
+    expect((await service.search('最近的测绘实习复盘', 2, null))[0]?.chunkText).toContain('10-28');
+  });
+
   it('search rejects before calling retrieval when the signal is already aborted', async () => {
     current = await setupMemoryHost();
     const controller = new AbortController();

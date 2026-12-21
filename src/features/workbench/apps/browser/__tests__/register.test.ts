@@ -22,6 +22,8 @@ const mockState = vi.hoisted(() => ({
   ],
   activeTabId: 't1' as string | null,
   navigate: vi.fn(async () => undefined),
+  back: vi.fn(async () => undefined),
+  forward: vi.fn(async () => undefined),
   takeOver: vi.fn(async () => undefined),
   showContent: vi.fn(async () => true),
   closeSession: vi.fn(async () => undefined),
@@ -139,7 +141,7 @@ describe('registerBrowserApp', () => {
         payload: { url: 'https://example.org' },
       }),
     ).resolves.toMatchObject({ handled: true, acknowledged: true });
-    expect(mockState.createTab).toHaveBeenCalledWith('https://example.org');
+    expect(mockState.createTab).toHaveBeenCalledWith('https://example.org', { fromAgent: true });
 
     await expect(
       handleBrowserActivation({
@@ -183,6 +185,11 @@ describe('registerBrowserApp', () => {
       message: '# Example\n\nContent',
     });
     expect(mockState.extractCurrentPage).toHaveBeenCalledWith({ maxChars: 2000 });
+  });
+
+  it.each(['goBack', 'goForward'])('does not acknowledge an unavailable %s', async (action) => {
+    await expect(handleBrowserActivation({ windowId: 'w1', instanceKey: null, action }))
+      .resolves.toMatchObject({ handled: false, code: 'ACTION_UNAVAILABLE' });
   });
 
   it('agentManifest 暴露多标签与正文提取能力及观测状态', async () => {

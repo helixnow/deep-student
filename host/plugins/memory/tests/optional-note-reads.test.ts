@@ -30,7 +30,7 @@ function seedSystemNotes(service: MemoryServiceImpl): void {
 }
 
 describe('L17-V2-09 optional memory queries versus strict system snapshots', () => {
-  it('memory_search treats a resource-to-note query error as no note, like Rust .ok()', async () => {
+  it('preserves optional tool retrieval but reports an unavailable note table to the management UI', async () => {
     const service = await setup();
     const note: MemoryWriteOutput = service.write(null, '偏好', '我偏好图解', 'create');
     current!.retrieval.responder = request => ({
@@ -46,9 +46,14 @@ describe('L17-V2-09 optional memory queries versus strict system snapshots', () 
     const result = await current!.host.invoke('memory_search', { query: '图解' }) as MemorySearchResult[];
     expect(result[0]!.noteId).toBe(note.noteId);
     await withUnavailableNotes(async () => {
-      // service.rs:3251-3274 discards only this query/row error; retrieval remains successful.
-      expect(await current!.host.invoke('memory_search', { query: '图解' })).toEqual([]);
+      // The Rust-compatible service treats the lookup as optional. The UI
+      // needs a retryable failure when even its eligible note set cannot load.
+      expect(await service.searchWithRerank('图解', 5, false)).toEqual([]);
+      await expect(current!.host.invoke('memory_search', { query: '图解' })).rejects.toThrow(/no such table.*notes/u);
+      await expect(current!.host.invoke('memory_list', {})).rejects.toThrow(/no such table.*notes/u);
     });
+    expect(await current!.host.invoke('memory_search', { query: '图解' }))
+      .toMatchObject([{ noteId: note.noteId }]);
   });
 
   it('legacy profile-summary title lookup silently returns no note on SQL error', async () => {

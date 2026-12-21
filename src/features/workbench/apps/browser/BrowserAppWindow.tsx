@@ -523,6 +523,11 @@ const TabStrip: React.FC<{
   onNewTab,
 }) => {
   const { t } = useTranslation('workbench');
+  const listRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.parentElement
+      ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [activeTabId, tabs.length]);
   if (tabs.length === 0) return null;
 
   return (
@@ -532,11 +537,14 @@ const TabStrip: React.FC<{
       aria-label={t('browser.tabs.list')}
       data-wb-browser-tab-strip
     >
-      <div className="wb-browser-tab-list">
-        {tabs.map((tab) => {
+      <div className="wb-browser-tab-list" ref={listRef}>
+        {tabs.map((tab, index) => {
           const isActiveTab = activeTabId ? tab.tabId === activeTabId : tab.active;
           const isSharedTab = Boolean(sharedTabId && tab.tabId === sharedTabId);
-          const label = tab.title.trim() || tab.url.trim() || t('browser.tabs.untitled');
+          const label = tab.url === 'about:blank'
+            ? t('browser.tabs.untitled')
+            : tab.title.trim() || tab.url.trim() || t('browser.tabs.untitled');
+          const closeLabel = `${t('browser.closeTab')} · ${label}`;
           return (
             <div
               key={tab.tabId}
@@ -552,6 +560,25 @@ const TabStrip: React.FC<{
                 role="tab"
                 aria-selected={isActiveTab}
                 title={label}
+                tabIndex={isActiveTab ? 0 : -1}
+                onKeyDown={(event) => {
+                  if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
+                  const next = {
+                    ArrowLeft: (index + tabs.length - 1) % tabs.length,
+                    ArrowRight: (index + 1) % tabs.length,
+                    Home: 0,
+                    End: tabs.length - 1,
+                  }[event.key];
+                  if (next == null && event.key !== 'Delete') return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (next == null) {
+                    onCloseTab(tab.tabId);
+                    return;
+                  }
+                  listRef.current?.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus();
+                  if (next !== index) onSelectTab(tabs[next]!.tabId);
+                }}
                 className="wb-browser-tab-trigger"
                 onClick={() => onSelectTab(tab.tabId)}
               >
@@ -571,8 +598,9 @@ const TabStrip: React.FC<{
                 variant="ghost"
                 size="sm"
                 iconOnly
-                aria-label={t('browser.closeTab')}
-                title={t('browser.closeTab')}
+                aria-label={closeLabel}
+                title={closeLabel}
+                tabIndex={isActiveTab ? 0 : -1}
                 className="wb-browser-tab-close"
                 onClick={() => onCloseTab(tab.tabId)}
               >
@@ -1820,6 +1848,8 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     [refreshLaunchability],
   );
   const addressRef = useRef<HTMLInputElement | null>(null);
+  const activeWindowRef = useRef(isActive && isVisible);
+  activeWindowRef.current = isActive && isVisible;
   const pageSlotRef = useRef<HTMLDivElement | null>(null);
   const [titlebarTarget, setTitlebarTarget] = useState<HTMLElement | null>(null);
 
@@ -1910,7 +1940,8 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   useEffect(() => {
     return () => {
       queueMicrotask(() => {
-        if (useWindowStore.getState().windows[windowId]) return;
+        const windows = useWindowStore.getState().windows;
+        if (windows[windowId] || Object.values(windows).some((entry) => entry.typeId === 'browser')) return;
         void closeSession().catch((error) => {
           console.warn('[BrowserSurface] close cleanup failed:', error);
         });
@@ -1927,18 +1958,23 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     const onFocusAddress = (event: Event) => {
       const detail = (event as CustomEvent<BrowserFocusAddressEventDetail>).detail;
       if (!detail || detail.windowId !== windowId) return;
+      if (!isActive || !isVisible) {
+        detail.acknowledge(false);
+        return;
+      }
       addressRef.current?.focus();
       addressRef.current?.select();
       detail.acknowledge(document.activeElement === addressRef.current);
     };
     window.addEventListener(BROWSER_FOCUS_ADDRESS_EVENT, onFocusAddress);
     return () => window.removeEventListener(BROWSER_FOCUS_ADDRESS_EVENT, onFocusAddress);
-  }, [windowId]);
+  }, [isActive, isVisible, windowId]);
 
   useEffect(() => {
     if (!launchPayload || typeof launchPayload !== 'object') return undefined;
     if ((launchPayload as { focusAddress?: unknown }).focusAddress !== true) return undefined;
     const emit = () => {
+      if (!activeWindowRef.current) return;
       addressRef.current?.focus();
       addressRef.current?.select();
     };
@@ -2100,11 +2136,14 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   }, [gatesDisabled, session, t]);
 
   const handleExtractContent = useCallback(() => {
-    if (gatesDisabled || !session.sessionId || extracting) return;
+    if (gatesDisabled || session.loading || !session.sessionId || extracting) return;
+    const page = pageGeneration.current;
     setExtracting(true);
     void browserApi
       .extractContent(session.sessionId)
       .then(async (result) => {
+        if (page !== pageGeneration.current) return;
+        if (!result.markdown.trim()) throw new Error(t('common:empty'));
         const copied = await copyTextToClipboard(result.markdown);
         if (!copied) {
           throw new Error('Clipboard copy failed');
@@ -2127,7 +2166,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       .finally(() => {
         setExtracting(false);
       });
-  }, [extracting, gatesDisabled, session.sessionId, t]);
+  }, [extracting, gatesDisabled, session.loading, session.sessionId, t]);
 
   const [importingDownload, setImportingDownload] = useState(false);
   const [grantingLocalAccess, setGrantingLocalAccess] = useState(false);
@@ -2136,13 +2175,20 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   const [capturingVideoMoment, setCapturingVideoMoment] = useState(false);
   const capturingVideoLockRef = useRef(false);
   const courseNoteByLessonRef = useRef<Map<string, string>>(new Map());
-  const autoImportPdfPendingRef = useRef(false);
+  const autoImportPdfPendingRef = useRef<{
+    sessionId: string;
+    tabId: string | null;
+    url: string;
+    previousId?: string;
+  } | null>(null);
 
   const handleSavePage = useCallback(() => {
-    if (gatesDisabled || !session.sessionId || savingPage) return;
+    if (gatesDisabled || session.loading || !session.sessionId || savingPage) return;
+    const sessionId = session.sessionId;
+    const page = pageGeneration.current;
     setSavingPage(true);
     void browserApi
-      .savePageToVfs(session.sessionId)
+      .savePageToVfs(sessionId, undefined, () => page === pageGeneration.current)
       .then((result) => {
         if (!result.ok) {
           throw new Error(
@@ -2166,13 +2212,23 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             action: {
               label: t('browser.fetchPaperPdf', { defaultValue: '拉取论文 PDF' }),
               onClick: () => {
-                autoImportPdfPendingRef.current = true;
+                if (page !== pageGeneration.current) {
+                  showGlobalNotification('warning', t('common:cancelled'));
+                  return;
+                }
+                const request = {
+                  sessionId,
+                  tabId: session.activeTabId,
+                  url: pdfUrl.split('#')[0]!,
+                  previousId: useBrowserSessionStore.getState().pendingDownloadNotice?.downloadId,
+                };
+                autoImportPdfPendingRef.current = request;
                 showGlobalNotification(
                   'info',
                   t('browser.fetchingPaperPdf', { defaultValue: '正在拉取论文 PDF…' }),
                 );
                 void session.navigate(downloadTriggerUrl, { forceUserControl: true }).catch((err: unknown) => {
-                  autoImportPdfPendingRef.current = false;
+                  if (autoImportPdfPendingRef.current === request) autoImportPdfPendingRef.current = null;
                   showGlobalNotification('error', getErrorMessage(err));
                 });
               },
@@ -2247,7 +2303,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
               t('browser.importDownloadFailedGeneric', { defaultValue: '未能导入已下载文档' }),
           );
         }
-        dismissDownloadNotice();
+        if (useBrowserSessionStore.getState().pendingDownloadNotice === notice) dismissDownloadNotice();
         showGlobalNotification(
           'success',
           result.path
@@ -2290,6 +2346,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
                 t('browser.localAccess.grantFailedGeneric', { defaultValue: '本地访问授权失败' }),
             );
           }
+          if (useBrowserSessionStore.getState().pendingLocalOriginPrompt !== prompt) return;
           dismissLocalOriginPrompt();
           session.clearError();
           showGlobalNotification(
@@ -2596,12 +2653,18 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
 
   // 当「拉取论文 PDF」触发 PDF 下载完成时，自动导入学习空间
   useEffect(() => {
-    if (!autoImportPdfPendingRef.current || !pendingDownloadNotice || importingDownload) return;
-    if (pendingDownloadNotice.extension === '.pdf') {
-      autoImportPdfPendingRef.current = false;
+    const request = autoImportPdfPendingRef.current;
+    if (!request) return;
+    if (session.sessionId !== request.sessionId || session.activeTabId !== request.tabId) {
+      autoImportPdfPendingRef.current = null;
+      return;
+    }
+    if (importingDownload || !pendingDownloadNotice || pendingDownloadNotice.downloadId === request.previousId) return;
+    if (pendingDownloadNotice.extension === '.pdf' && pendingDownloadNotice.url?.split('#')[0] === request.url) {
+      autoImportPdfPendingRef.current = null;
       handleImportDownload();
     }
-  }, [handleImportDownload, importingDownload, pendingDownloadNotice]);
+  }, [handleImportDownload, importingDownload, pendingDownloadNotice, session.activeTabId, session.sessionId]);
 
   // 页面稳定后在浏览器空闲期缓存视口静帧，供模态框/浮层遮挡时零闪烁替身显示
   useEffect(() => {
@@ -2723,10 +2786,11 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   const handleSetVideoPlaybackRate = useCallback(
     (rate: number) => {
       if (!session.sessionId || typeof browserApi.videoControl !== 'function') return;
+      const page = pageGeneration.current;
       void browserApi
         .videoControl(session.sessionId, { action: 'set_rate', playbackRate: rate })
         .then((nextState) => {
-          if (nextState.hasVideo) setActiveVideo(nextState);
+          if (page === pageGeneration.current && nextState.hasVideo) setActiveVideo(nextState);
         })
         .catch((err: unknown) => {
           showGlobalNotification('error', getErrorMessage(err));
@@ -2736,6 +2800,8 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   );
 
   // 注册 `'browser'` 语义锚点处理器，实现笔记 / FSRS 闪卡双向秒级回跳
+  // The kernel aborts in-flight reveals when a handler is unregistered.
+  // Keep it mounted across URL, tab and focus updates caused by the reveal.
   useEffect(() => {
     try {
       const kernel = getAppKernel();
@@ -2743,30 +2809,14 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       return kernel.anchors.registerAnchorRevealHandler('custom', {
         canHandle: (anchor) => {
           if (anchor.namespace !== BROWSER_ANCHOR_NAMESPACE) return false;
-          return isActive ? 'exact-focused' : 'exact-mounted';
+          return activeWindowRef.current ? 'exact-focused' : 'exact-mounted';
         },
-        reveal: (anchor) =>
-          executeBrowserAnchorReveal(anchor, {
-            sessionId: session.sessionId,
-            currentUrl: session.currentUrl,
-            tabs: session.tabs,
-            activeTabId: session.activeTabId,
-            switchTab: session.switchTab,
-            navigate: session.navigate,
-          }),
+        reveal: (anchor, { signal }) => executeBrowserAnchorReveal(anchor, { signal }),
       });
     } catch {
       return undefined;
     }
-  }, [
-    isActive,
-    session.activeTabId,
-    session.currentUrl,
-    session.navigate,
-    session.sessionId,
-    session.switchTab,
-    session.tabs,
-  ]);
+  }, []);
 
   const tRef = useRef(t);
   tRef.current = t;
@@ -2871,6 +2921,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     };
   }, [
     pendingAnchorReveal,
+    session.activeTabId,
     session.currentUrl,
     session.loading,
     session.sessionId,
@@ -2974,18 +3025,43 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     [session],
   );
 
+  const pendingTabFocus = useRef<{
+    closing?: string;
+    previousTabId: string | null;
+    trigger: Element | null;
+  } | null>(null);
+  useLayoutEffect(() => {
+    const request = pendingTabFocus.current;
+    if (!request) return;
+    if (request.closing ? session.tabs.some((tab) => tab.tabId === request.closing)
+      : session.activeTabId === request.previousTabId && session.sessionId) return;
+    pendingTabFocus.current = null;
+    if (!isActive || !isVisible ||
+        (document.activeElement !== document.body && document.activeElement !== request.trigger)) return;
+    if (request.closing && session.tabs.length) {
+      (titlebarTarget ?? rootEl)?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+    } else if (!session.sessionId || session.currentUrl === 'about:blank') {
+      addressRef.current?.focus();
+    }
+  }, [isActive, isVisible, rootEl, session.activeTabId, session.currentUrl, session.sessionId, session.tabs, titlebarTarget]);
+
   const handleCloseTab = useCallback(
     (tabId: string) => {
+      const request = { closing: tabId, previousTabId: session.activeTabId, trigger: document.activeElement };
+      pendingTabFocus.current = request;
       void session.closeTab(tabId).catch(() => {
-        // Store records lastError.
+        if (pendingTabFocus.current === request) pendingTabFocus.current = null;
       });
     },
     [session],
   );
 
   const handleNewTab = useCallback(() => {
+    const request = { previousTabId: session.activeTabId, trigger: document.activeElement };
+    pendingTabFocus.current = request;
+    if (!session.sessionId) addressRef.current?.focus();
     void session.createTab().catch(() => {
-      // Store records lastError.
+      if (pendingTabFocus.current === request) pendingTabFocus.current = null;
     });
   }, [session]);
 
@@ -3155,7 +3231,8 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
                 variant="ghost"
                 size="sm"
                 iconOnly
-                disabled={!session.sessionId || savingPage}
+                disabled={!session.sessionId || session.loading || savingPage}
+                aria-busy={savingPage || undefined}
                 onClick={handleSavePage}
                 aria-label={t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
                 title={t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
@@ -3193,6 +3270,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
                     <>
                       <AppMenuItem
                         icon={<ArrowClockwise size={14} />}
+                        disabled={session.loading}
                         onClick={() => {
                           setMoreMenuOpen(false);
                           handleReload();
@@ -3215,7 +3293,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
                   {session.sessionId ? (
                     <AppMenuItem
                       icon={<FileText size={14} />}
-                      disabled={extracting}
+                      disabled={extracting || session.loading}
                       onClick={() => {
                         setMoreMenuOpen(false);
                         handleExtractContent();

@@ -4,6 +4,7 @@ import type { ChunkingConfig, VfsLanceRow } from '../api.ts';
 import type { LaneLogger } from './logger.ts';
 import type { VfsResourceRecord } from '../repository/index-units.ts';
 import type { VfsEmbeddingPipeline } from './embedding.ts';
+import type { PdfOcrConfig } from './pdf-runtime-deps.ts';
 import type { QuestionRepository } from '../../vfs-repos/api.ts';
 import type { VfsService } from '../../vfs/api.ts';
 
@@ -32,6 +33,7 @@ export interface IndexingLanceStore {
 }
 
 export interface OcrRecovery {
+  readonly pdfOcrConfig?: () => PdfOcrConfig;
   recover(
     resource: VfsResourceRecord,
     emit: (event: Record<string, unknown>) => void,

@@ -4,6 +4,7 @@ import type { Message } from '../types/message';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { blockRegistry } from '../../registry';
 import { chunkBuffer } from '../middleware/chunkBuffer';
+import { displaysContinuation, continuationBlockIds, rejectContinuation, restorePrefix } from './continuation';
 import { resetTransientRuntimes } from './transientRuntimeRegistry';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
@@ -87,7 +88,17 @@ export function createStreamActions(
             state.currentStreamingMessageId ??
             (state.sessionStatus === 'idle' ? findLatestAssistantMessageId(state) : null);
           const targetMessage = targetMessageId ? state.messageMap.get(targetMessageId) : null;
-          const allMessageBlockIds = collectMessageAndVariantBlockIds(targetMessage);
+          const attempt = state.continuation?.messageId === targetMessageId ? state.continuation : undefined;
+          if (attempt && attempt.phase !== 'started' && reason !== 'success') {
+            set(rejectContinuation(getState(), attempt, reason));
+            return;
+          }
+          const scope = attempt && targetMessage
+            ? continuationBlockIds(targetMessage, targetMessage.variants?.find(v => v.id === attempt.variantId))
+            : undefined;
+          const allMessageBlockIds = scope
+            ? [...scope].filter(id => state.blocks.get(id)?.messageId === targetMessageId)
+            : collectMessageAndVariantBlockIds(targetMessage);
 
           // 🔧 P0修复：支持 streaming 和 aborting 状态
           // aborting 状态时，后端可能仍然发送 stream_complete/stream_error
@@ -130,19 +141,25 @@ export function createStreamActions(
           // 发出 stream_complete，pending 审批与流终止并存即意味着审批已随流死亡；
           // 其终止事件（无 messageId 的虚拟块）在流结束后会被事件桥静默丢弃，
           // 本地直接清理，避免审批栏永久占位。审批队列运行时一并重置。
-          const hasPendingToolApproval = state.pendingBlockingInteraction?.kind === 'tool_approval';
+          const hasPendingToolApproval = state.pendingBlockingInteraction?.kind === 'tool_approval'
+            && state.pendingBlockingInteraction !== attempt?.original.approval;
           if (hasPendingToolApproval) {
             resetTransientRuntimes(state.setPendingApproval);
           }
 
           // 根据 reason 将所有活跃块标记为对应状态
           set((s) => {
-            const newBlocks = new Map(s.blocks);
+            // A failed or stopped continuation keeps its interrupted prefix. The
+            // host normalizes old content/thinking errors only on final success.
+            const prefix = attempt && reason !== 'success' ? restorePrefix(s, attempt, false) : undefined;
+            const newBlocks = new Map(prefix?.blocks ?? s.blocks);
+            const inScope = (id: string) => !scope || (scope.has(id) && newBlocks.get(id)?.messageId === currentMessageId);
             const now = Date.now();
             let updatedCount = 0;
 
             // 1. 更新 activeBlockIds 中的块
             s.activeBlockIds.forEach((blockId) => {
+              if (!inScope(blockId)) return;
               const block = newBlocks.get(blockId);
               // preparing 占位块也在 activeBlockIds 里（status=pending），交给下面第 3 步按
               // 「未执行」语义处理；在这里标 success 会留下 success+isPreparing 的矛盾块，
@@ -178,11 +195,11 @@ export function createStreamActions(
 
             // 2. 🔧 额外安全措施：遍历当前流式消息的所有块（含 variants 分支），以及剩余残留的 running 块
             const settledIds = new Set<string>(messageBlockIds);
-            newBlocks.forEach((b, id) => {
-              if (!b.isPreparing && b.status === 'running') {
-                settledIds.add(id);
-              }
-            });
+            if (!scope) {
+              newBlocks.forEach((b, id) => {
+                if (!b.isPreparing && b.status === 'running') settledIds.add(id);
+              });
+            }
             for (const blockId of settledIds) {
               const block = newBlocks.get(blockId);
               if (block && !block.isPreparing && block.status === 'running') {
@@ -232,6 +249,7 @@ export function createStreamActions(
             // message.blockIds，例如后端换了 block_id），避免漏网的 preparing 块残留。
             const preparingCandidates = new Set<string>(messageBlockIds);
             s.activeBlockIds.forEach((blockId) => {
+              if (!inScope(blockId)) return;
               const block = newBlocks.get(blockId);
               if (block?.isPreparing && (!currentMessageId || block.messageId === currentMessageId || s.activeBlockIds.has(blockId))) {
                 preparingCandidates.add(blockId);
@@ -274,7 +292,8 @@ export function createStreamActions(
               if (msg) {
                 const removedSet = removedPreparingIds.length > 0 ? new Set(removedPreparingIds) : null;
                 const dropPreparingMeta = Boolean(msg._meta?.preparingToolCall);
-                const markStoppedByUser = reason === 'cancelled' && !msg._meta?.stoppedByUser;
+                const selected = !attempt || displaysContinuation(msg, attempt.variantId);
+                const markStoppedByUser = selected && reason === 'cancelled' && !msg._meta?.stoppedByUser;
                 const hasLiveVariants = Boolean(
                   msg.variants?.some((v) => v.status === 'streaming' || v.status === 'pending')
                 );
@@ -292,9 +311,10 @@ export function createStreamActions(
                     : null;
                 const settledVariants = hasLiveVariants
                   ? (dropVariantBlockIds ?? msg.variants)?.map((v) =>
-                      v.status === 'streaming' || v.status === 'pending'
+                      (!attempt || v.id === attempt.variantId) && (v.status === 'streaming' || v.status === 'pending')
                         ? {
                             ...v,
+                            ...(attempt && reason === 'error' ? { error: normalizedTerminalError } : {}),
                             status:
                               reason === 'cancelled'
                                 ? ('cancelled' as const)
@@ -309,7 +329,7 @@ export function createStreamActions(
                   newMessageMap = new Map(s.messageMap);
                   const newMeta = { ...msg._meta };
                   delete newMeta.preparingToolCall;
-                  if (reason === 'cancelled') {
+                  if (markStoppedByUser) {
                     newMeta.stoppedByUser = true;
                   }
                   newMessageMap.set(currentMessageId, {
@@ -347,8 +367,8 @@ export function createStreamActions(
                     ? [...ids].sort((aId, bId) => keyOf(aId) - keyOf(bId))
                     : null;
                 };
-                const sortedMain = normalize(msg.blockIds);
-                const sortedVariants = msg.variants?.map((v) => normalize(v.blockIds)) ?? [];
+                const sortedMain = attempt ? null : normalize(msg.blockIds);
+                const sortedVariants = msg.variants?.map((v) => !attempt || v.id === attempt.variantId ? normalize(v.blockIds) : null) ?? [];
                 if (sortedMain || sortedVariants.some((x) => x !== null)) {
                   newMessageMap = new Map(newMessageMap);
                   newMessageMap.set(currentMessageId, {
@@ -370,6 +390,7 @@ export function createStreamActions(
               sessionStatus: 'idle',
               lastStreamOutcome: reason,
               currentStreamingMessageId: null,
+              continuation: undefined,
               activeBlockIds: new Set(),
               streamingVariantIds: new Set(),
               blocks: newBlocks,

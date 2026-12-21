@@ -1216,6 +1216,38 @@
       "path": "vfs/V20261202__study_space_memory_folder.sql",
       "sha256": "2ddc9c177b45952ab17b1a2be9b5bebf440289eb0509e4e4898fc0e2fc046f36",
       "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261221,
+      "name": "memory_write_guards",
+      "path": "vfs/V20261221__memory_write_guards.sql",
+      "sha256": "9068c81cef96f68eab5c6a32f4a327bf0c3065d01770fa67219b7010cd12e405",
+      "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261222,
+      "name": "memory_flush_revocation",
+      "path": "vfs/V20261222__memory_flush_revocation.sql",
+      "sha256": "5ea22324fd910f6a6ad75dba5b312420d84ac6d04184272b9b9b1927ae478da3",
+      "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261223,
+      "name": "study_claims",
+      "path": "vfs/V20261223__study_claims.sql",
+      "sha256": "80308f26b467fa7ac22deff2d577bfa442dafd75bb840877b8a747c5ea1f70dc",
+      "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261224,
+      "name": "memory_guard_upserts",
+      "path": "vfs/V20261224__memory_guard_upserts.sql",
+      "sha256": "f2d8ac3604f18a46b06b60329fca48c63a75f27798cc0fed3656d9d036fe71be",
+      "dangers": []
     }
   ]
 }

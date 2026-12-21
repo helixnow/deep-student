@@ -31,7 +31,8 @@ vi.mock('../api', () => ({
 }));
 vi.mock('../openTodoItem', () => ({ openTodoItem: mocks.openTodoItem }));
 
-import { initReminderScheduler, stopReminderScheduler } from '../reminderScheduler';
+import { initReminderScheduler, notifyReminderDataChanged, stopReminderScheduler } from '../reminderScheduler';
+import { parseQuickAddInput } from '../quickAddParser';
 
 /** 本地时间 YYYY-MM-DDTHH:MM，与后端 reminder 字段同格式 */
 function reminderAgo(ms: number): string {
@@ -56,6 +57,35 @@ describe('todo reminder notifications', () => {
     mocks.send.mockResolvedValue(true);
   });
 
+  it('subtracts the requested minutes from the deadline even when local time skips an hour', () => {
+    const parsed = parseQuickAddInput('明天03:10提交论文，提前15分钟提醒我', new Date(2026, 2, 7, 12));
+    const due = new Date(2026, 2, 8, 3, 10);
+    expect(parsed.dueDate).toBe('2026-03-08');
+    expect(parsed.dueTime).toBe('03:10');
+    expect(new Date(parsed.reminder!).getTime()).toBe(due.getTime() - 15 * 60_000);
+  });
+
+  it.each([
+    ['2026-03-08', '03:10', '02:55'],
+    ['2026-11-01', '02:10', '01:55'],
+  ])('sends a rescheduled 15-minute shortcut exactly once across the clock change on %s', async (date, time, reminder) => {
+    vi.useFakeTimers();
+    const deadline = new Date(date + 'T' + time).getTime();
+    vi.setSystemTime(deadline - 16 * 60_000);
+    const item = { id: 'dst-' + date, title: '提交论文', dueDate: date, dueTime: time,
+      reminder: date + 'T' + reminder, status: 'pending' };
+    mocks.listReminderItems.mockResolvedValue([item]);
+    initReminderScheduler();
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(mocks.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(mocks.send).toHaveBeenCalledExactlyOnceWith(
+      'todo:reminder.notificationTitle:提交论文',
+      'todo:reminder.notificationBodyWithDue',
+      { force: true, target: 'todo:' + item.id },
+    );
+  });
+
   it('does not mark denied attempts as sent, even after 100 seconds', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 11, 20, 12, 0));
@@ -70,6 +100,71 @@ describe('todo reminder notifications', () => {
     await vi.advanceTimersByTimeAsync(65_000);
     expect(mocks.send).toHaveBeenCalledTimes(1);
     expect(localStorage.getItem('todo-reminders-fired-v1')).toContain(item.id);
+  });
+
+  it('drops a delayed reminder list as soon as an item is changed, even inside the debounce window', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 10, 1, 5, 30));
+    const row = { id: 'moved', title: '改期', status: 'pending', reminder: reminderAgo(0) };
+    let release!: (items: typeof row[]) => void;
+    mocks.listReminderItems.mockReturnValueOnce(new Promise(resolve => { release = resolve; }))
+      .mockResolvedValue([{ ...row, reminder: reminderAgo(-60_000) }]);
+    initReminderScheduler();
+    await vi.advanceTimersByTimeAsync(0);
+    notifyReminderDataChanged();
+    release([row]);
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(mocks.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('todo-reminders-fired-v1')).not.toContain(row.reminder);
+  });
+
+  it('delivers a recurring local time in a spring gap without accepting an invalid calendar date', async () => {
+    vi.useFakeTimers();
+    const reminder = new Date(2026, 2, 8, 2, 30);
+    vi.setSystemTime(reminder.getTime() - 1000);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mocks.listReminderItems.mockResolvedValue([
+      { id: 'clock', title: '听力', reminder: '2026-03-08T02:30', status: 'pending' },
+      { id: 'invalid', title: '不存在的日期', reminder: '2026-02-29T02:30', status: 'pending' },
+    ]);
+    initReminderScheduler();
+    await vi.advanceTimersByTimeAsync(900);
+    expect(mocks.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mocks.send).toHaveBeenCalledExactlyOnceWith(
+      'todo:reminder.notificationTitle:听力', 'todo:reminder.notificationBody', { force: true, target: 'todo:clock' },
+    );
+    expect(localStorage.getItem('todo-reminders-fired-v1')).not.toContain('invalid');
+  });
+
+  it('ignores a late reminder list from the stopped window and checks the new window on focus', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 20, 6, 0));
+    const oldItem = { id: 'old', title: '旧窗口', reminder: reminderAgo(0), status: 'pending' };
+    let resolveOld!: (items: typeof oldItem[]) => void;
+    mocks.listReminderItems.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }))
+      .mockResolvedValue([]);
+    const stop = initReminderScheduler();
+    await vi.advanceTimersByTimeAsync(0);
+    stop();
+    initReminderScheduler();
+    resolveOld([oldItem]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.send).not.toHaveBeenCalled();
+    mocks.listReminderItems.mockResolvedValue([{ ...oldItem, id: 'active', title: '当前窗口' }]);
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.send).toHaveBeenCalledExactlyOnceWith(
+      'todo:reminder.notificationTitle:当前窗口', 'todo:reminder.notificationBody',
+      { force: true, target: 'todo:active' },
+    );
+    stopReminderScheduler();
+    const count = mocks.listReminderItems.mock.calls.length;
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.listReminderItems).toHaveBeenCalledTimes(count);
   });
 
   it('retains confirmed delivery in memory when storage is full', async () => {

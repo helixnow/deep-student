@@ -50,6 +50,10 @@ export interface WikilinkPluginConfig {
   getNotes?: () =>
     | readonly WikilinkNoteCandidate[]
     | Promise<readonly WikilinkNoteCandidate[]>;
+  /** 创建成功后返回笔记 ID。open=false 时保留当前编辑器供补全回填。 */
+  createNote?: (title: string, options: { open: boolean }) => Promise<string | null>;
+  /** 创建已成功，但原始插入位置已失效。 */
+  onCreateDetached?: (title: string) => void;
   /** 补全最多展示条数（不含「创建」项），默认 8 */
   maxSuggestions?: number;
 }

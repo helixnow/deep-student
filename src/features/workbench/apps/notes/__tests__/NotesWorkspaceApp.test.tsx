@@ -983,6 +983,24 @@ describe('NotesWorkspaceApp', () => {
     });
   });
 
+  it('opens a quick-search body hit in the background and locates it only on activation', async () => {
+    mockLibraryWithThreeNotes();
+    search.mockResolvedValue({ ok: true, value: [nodes[0], extraNotes[0]] });
+    render(<NotesWorkspaceApp {...props({ launchPayload: { resourceType: 'note', resourceId: 'note_1' } })} />);
+    await screen.findByTestId('note-editor-note_1');
+    dispatchWorkspaceCommand('quick-switch');
+    const dialog = await screen.findByRole('region', { name: /Search notes|搜索笔记/ });
+    fireEvent.change(within(dialog).getByRole('combobox'), { target: { value: '课堂' } });
+    fireEvent.click(await within(dialog).findByRole('option', { name: /第二笔记/ }), { ctrlKey: true });
+    const background = await screen.findByRole('tab', { name: '第二笔记' });
+    expect(background).toHaveAttribute('aria-selected', 'false');
+    expect(screen.getByRole('tab', { name: '课堂笔记' })).toHaveAttribute('aria-selected', 'true');
+    expect(consumeNotesFindRequest('note_2')).toBeNull();
+    fireEvent.click(background);
+    await screen.findByTestId('note-editor-note_2');
+    await waitFor(() => expect(consumeNotesFindRequest('note_2')).toEqual({ noteId: 'note_2', query: '课堂' }));
+  });
+
   it('opens quick switch from Cmd+P while the workspace is active', async () => {
     render(<NotesWorkspaceApp {...props()} />);
     await screen.findByText('课堂笔记');
@@ -1063,6 +1081,32 @@ describe('NotesWorkspaceApp', () => {
 
     dispatchWorkspaceCommand('toggle-backlinks');
     expect(screen.queryByRole('complementary', { name: /Note info panel|笔记信息面板|Linked notes|关联笔记/ })).toBeNull();
+  });
+
+  it.each([360, 430, 720, 1180])('opens a linked note and removes only the overlay at %i px', async (width) => {
+    mockLibraryWithThreeNotes();
+    getContent.mockResolvedValue({ ok: true, value: '[[第二笔记#导论]]' });
+    const resizes: Array<() => void> = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private receive: ResizeObserverCallback) {}
+      observe(target: Element) {
+        if (target.hasAttribute('data-wb-notes-workspace')) {
+          resizes.push(() => this.receive([{ target, contentRect: { width } } as ResizeObserverEntry], this));
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    render(<NotesWorkspaceApp {...props({ launchPayload: { resourceType: 'note', resourceId: 'note_1' } })} />);
+    await screen.findByTestId('note-editor-note_1');
+    act(() => resizes.forEach((resize) => resize()));
+    dispatchWorkspaceCommand('toggle-backlinks');
+    const out = await screen.findByRole('region', { name: /出链|Outgoing/ });
+    const overlay = document.querySelector('.notes-main-content')?.getAttribute('data-backlinks-overlay');
+    expect(overlay).toBe(width === 1180 ? 'false' : 'true');
+    fireEvent.click(within(out).getByRole('button', { name: /第二笔记/ }));
+    await screen.findByTestId('note-editor-note_2');
+    await waitFor(() => expect(Boolean(document.querySelector('[data-notes-backlinks-panel]'))).toBe(width === 1180));
   });
 
   it('auto-collapses the open Note info panel when resized from wide (>560px) to narrow split-screen (<=560px) without overriding manual narrow open', async () => {
@@ -1450,7 +1494,7 @@ describe('NotesWorkspaceApp', () => {
       noteId: 'note_1',
       oldTitle: '课堂笔记',
       newTitle: '新课堂笔记',
-      knownNotes: [{ id: 'note_1', title: '课堂笔记' }],
+      knownNotes: [{ id: 'note_1', title: '课堂笔记', path: '/course/note_1' }],
     });
     await waitFor(() => {
       expect(showGlobalNotification).toHaveBeenCalledWith('success', expect.stringContaining('已同步更新 2 篇'));

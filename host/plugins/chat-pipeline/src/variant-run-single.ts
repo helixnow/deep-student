@@ -1,8 +1,9 @@
 /** multi_variant.rs:1067 execute_single_variant_with_config — one variant's stream and tool loop over the
  * L04 VariantExecutionContext, with its system prompt (:2061), config lookup and compaction excludes (:2270).
  */
+import type { VariantHistoryBatch } from './history-loader.ts';
 import {
-  ChatV2Error, type CanonicalContentPart, type SharedContext, type TokenUsage, type VariantMeta,
+  ChatV2Error, variantRetryResult, type CanonicalContentPart, type SharedContext, type TokenUsage, type ToolResultInfo, type VariantMeta,
 } from '../../chat/api.ts';
 import {
   LLM_ERROR_CODE_COMPACTION_REQUIRED, type ApiConfig, type LlmStreamHooks, type StandardModel2Output,
@@ -28,6 +29,7 @@ import type { StreamEventMeta, StreamingToolCall } from './llm-adapter.ts';
 import { buildRunScopedStreamEvent } from './parallel-exec.ts';
 import { effectiveMaxToolRounds, LLM_STREAM_MAX_TOTAL_SECS } from './constants.ts';
 import { errorMessage, loadMcpToolPolicy } from './tool-loop.ts';
+import { budgetEvidenceRows, projectToolDelivery, needsToolEvidence } from './tool-evidence.ts';
 import { modelToolOutput } from './history-replay.ts';
 import { messageForModel2 } from './unified-text-stream.ts';
 import { loadStreamIdleConfig, needsExtendedFirstTokenWindow, runStreamWithWatchdog, sinkUntilAbandoned,
@@ -46,7 +48,7 @@ import {
 } from './retrieval-images.ts';
 import { toWireTokenUsage } from './token-usage.ts';
 import { foldHistoricalBrowserSnapshots } from './browser-snapshot-folding.ts';
-import { sourceUserCanonicalBeforeAssistant } from './multi-variant.ts';
+import { sourceUserBeforeAssistant, sourceUserCanonicalBeforeAssistant } from './multi-variant.ts';
 import type { VariantDependencies, VariantExecution } from './variant-run-ports.ts';
 
 /** multi_variant.rs:4 session_skill_state_from_snapshot (legacy_migrated=false is not modelled in the L03 view). */
@@ -163,30 +165,27 @@ async function buildPrompt(
 function compactionExcludeIds(deps: VariantDependencies, sessionId: string, assistantId: string): string[] {
   const conn = deps.connection();
   const messages = deps.owner.getMessagesByIdsWithConn(conn, sessionId, deps.owner.getSessionMessageIdsWithConn(conn, sessionId));
-  const ids = [assistantId];
-  const index = messages.findIndex(message => message.id === assistantId);
-  if (index >= 0) {
-    const user = messages.slice(0, index).reverse().find(message => message.role === 'user');
-    if (user !== undefined) ids.push(user.id);
-  }
-  return ids;
+  const user = sourceUserBeforeAssistant(messages, assistantId);
+  return user ? [assistantId, user.id] : [assistantId];
 }
 
 /** multi_variant.rs:1067 execute_single_variant_with_config */
 export async function runVariant(deps: VariantDependencies, ctx: VariantExecution, configId: string, variantMeta: VariantMeta | null,
   inputOptions: PipelineContext['options'], userContent: string, sessionId: string, shared: SharedContext,
-  contextRefs: SendContextRef[], baseline: ToolFacePrefixSnapshot, window: WindowRef | null): Promise<void> {
+  contextRefs: SendContextRef[], baseline: ToolFacePrefixSnapshot, window: WindowRef | null, hasSourceUser = true,
+  reservation?: variantRetryResult.Reservation, historyBatch?: VariantHistoryBatch): Promise<void> {
   const { log, owner } = deps;
   const maxToolRounds = effectiveMaxToolRounds(inputOptions.maxToolRecursion);
   let options = structuredClone(inputOptions);
   normalizeSendCompanionOptions(options);
   options.modelId = configId; options.model2OverrideId = configId;
   if (ctx.isCancelled()) { ctx.cancel(); return; }
+  ctx.startStreaming();
   const compile = new PipelineContext({ sessionId, content: userContent, options, assistantMessageId: ctx.messageId(),
     userContextRefs: contextRefs } as PipelineSendRequest);
   compile.initContextSnapshot(log);
   compile.setCancellationToken(ctx.cancelToken());
-  if (contextRefs.length === 0) {
+  if (hasSourceUser && contextRefs.length === 0) {
     const conn = deps.connection();
     const messages = owner.getMessagesByIdsWithConn(conn, sessionId, owner.getSessionMessageIdsWithConn(conn, sessionId));
     const canonical = sourceUserCanonicalBeforeAssistant(messages, ctx.messageId());
@@ -200,14 +199,17 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
   options = structuredClone(compile.options);
   const parts = await buildPrompt(deps, compile, options, shared);
   compile.turnVolatileContext = parts.turnVolatile;
-  compile.chatHistory = await deps.history.loadVariantChatHistory(sessionId, ctx.messageId());
-  await compileFrozenContext(compile, deps.compilePorts, log);
+  const checkTarget = () => {
+    if (reservation) variantRetryResult.checkRound(deps.connection(), reservation, ctx.variantId());
+  };
+  compile.chatHistory = await deps.history.loadVariantChatHistory(sessionId, ctx.messageId(), hasSourceUser, compile, historyBatch);
+  await compileFrozenContext(compile, deps.compilePorts, log, checkTarget);
   const meta: VariantMeta = structuredClone(variantMeta ?? {});
   meta.executionSnapshot = compile.executionSnapshot;
   const artifacts = compile.canonicalContent.filter(part => part.type === 'derived_artifact_ref');
   if (artifacts.length > 0) meta.canonicalArtifacts = artifacts; else delete meta.canonicalArtifacts;
   ctx.setMeta(meta);
-  ctx.startStreaming();
+  if (ctx.isCancelled()) { ctx.cancel(); return; }
   const snapshot = compile.executionSnapshot;
   const seed = snapshot !== null && snapshot.resolvedModelIsMultimodal
     ? [snapshot.generationPlan.imageBudget, compile.attachedCanonicalBlobHashes] as const : null;
@@ -334,12 +336,17 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
       context.chat_v2_compaction_checked = compactionCheckedRound === toolRound;
       const outlet = deps.streamSinkFor(ctx.emitter());
       const foldedMessages = foldHistoricalBrowserSnapshots(messages);
-      const history = foldedMessages.map(messageForModel2);
+      const delivery = projectToolDelivery(foldedMessages, { sessionId, authority: deps.history.evidence,
+        initial: compile.studyContextResolution, memoryEnabled: options.memoryEnabled });
+      const history = delivery.messages.map(messageForModel2);
       const idle = loadStreamIdleConfig(deps.readSetting, needsExtendedFirstTokenWindow(enableThinking, foldedMessages, wrapConfig));
       const roundStarted = performance.now();
+      compile.checkHistory?.();
+      checkTarget();
       const raced = await runStreamWithWatchdog({
         cancellation: ctx.cancelToken(),
         start: abandoned => deps.model2.callUnifiedModel2Stream({ context: { ...context },
+          ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}),
           chatHistory: history, subject: '', enableChainOfThought: true, enableThinking,
           taskContext: 'chat_v2_variant', sink: sinkUntilAbandoned(outlet, abandoned), streamEvent,
           messageId: ctx.messageId(), traceId: null, window, disableTools, maxInputTokensOverride: maxInput,
@@ -372,19 +379,22 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         ctx.fail(error.message);
         throw error;
       } else result = raced.outcome.ok ? { ok: true, value: raced.outcome.value } : { ok: false, error: raced.outcome.error };
-      if (result === null) { ctx.cancel(); break; }
-      if (result.ok) {
-        if (result.value.cancelled) { ctx.cancel(); break; }
-      } else {
+      if (result === null || (result.ok && result.value.cancelled)) {
+        adapter.discardPreparingBlocks();
+        adapter.finalizeAll();
+        ctx.cancel();
+        break;
+      }
+      if (!result.ok) {
         const details = result.error !== null && typeof result.error === 'object' && 'details' in result.error
           ? (result.error as { details: unknown }).details : null;
         const code = details !== null && typeof details === 'object' ? (details as Record<string, unknown>).llm_error_code : undefined;
         if (code === LLM_ERROR_CODE_COMPACTION_REQUIRED) {
           compactionCheckedRound = toolRound;
-          const excludes = compactionExcludeIds(deps, sessionId, ctx.messageId());
+          const excludes = hasSourceUser ? compactionExcludeIds(deps, sessionId, ctx.messageId()) : [ctx.messageId()];
           if (await deps.compactForRequest(sessionId, options, excludes, ctx.emitter(), ctx.cancelToken(), result.error)) {
-            compile.chatHistory = await deps.history.loadVariantChatHistory(sessionId, ctx.messageId());
-            await compileFrozenContext(compile, deps.compilePorts, log);
+            compile.chatHistory = await deps.history.loadVariantChatHistory(sessionId, ctx.messageId(), hasSourceUser, compile);
+            await compileFrozenContext(compile, deps.compilePorts, log, checkTarget);
             const reloaded = compile.chatHistory;
             compile.chatHistory = [];
             messages.splice(0, historyPrefixLen, ...reloaded);
@@ -395,11 +405,15 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         }
         await guard.cleanup();
         const message = errorMessage(result.error);
+        adapter.finalizeAll();
         adapter.failPreparingBlocks(message);
         ctx.fail(message);
         throw new ChatV2Error('Llm', message);
       }
       const toolCalls = adapter.takeToolCalls();
+      if (reservation && (toolCalls.length || reservation.tools.has(ctx.variantId()))) {
+        variantRetryResult.checkRound(deps.connection(), reservation, ctx.variantId());
+      }
       if (toolCalls.length === 0) { adapter.finalizeAll(); ctx.complete(); break; }
       if (userDisabledTools) {
         log.warn(`[ChatV2::VariantPipeline] variant=${ctx.variantId()} round=${toolRound} ignoring ${toolCalls.length} model-emitted tool call(s) because disableTools=true (names=${JSON.stringify(toolCalls.map(call => call.name))})`);
@@ -419,16 +433,30 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         ctx.fail(message);
         throw new ChatV2Error('Tool', message);
       }
-      adapter.markPreparingPromoted();
       const roundId = `variant-tool-round-${toolRound}`;
       const authoringBase = await resolveApiConfigById(deps, options.model2OverrideId ?? options.modelId);
+      if (ctx.isCancelled()) { adapter.discardPreparingBlocks(); ctx.cancel(); break; }
+      adapter.markPreparingPromoted();
       const authoring = authoringBase === null ? null : structuredClone(authoringBase);
       if (authoring !== null && options.maxTokens != null) authoring.maxOutputTokens = options.maxTokens;
       const calls = toolCalls.map(call => ({ id: call.id, name: call.name, arguments: call.arguments as JsonValue }));
-      const executed = await deps.toolRounds.executeToolCalls(calls, ctx.emitter(), { sessionId,
-        messageId: ctx.messageId(), variantId: ctx.variantId(), options, cancellation: ctx.cancelToken() },
-      roundId, authoring, mapping);
-      const results = mergeRoundResultsInCallOrder(calls, executed, []);
+      const receipts = reservation && variantRetryResult.toolRound(reservation, ctx.variantId(), ctx.blockIds().length);
+      let results: ToolResultInfo[] = [];
+      try {
+        const executed = await deps.toolRounds.executeToolCalls(calls, ctx.emitter(), { sessionId,
+          messageId: ctx.messageId(), variantId: ctx.variantId(), options, cancellation: ctx.cancelToken(),
+          checkToolBlock: receipts?.check }, roundId, authoring, mapping);
+        if (ctx.isCancelled()) { ctx.cancel(); break; }
+        results = mergeRoundResultsInCallOrder(calls, executed, []);
+        // Admission failures and some executors only return a result. Preserve
+        // the actual executor receipt whenever it already checkpointed one.
+        if (receipts) for (const result of results) {
+          if (result.blockId == null || receipts.saved(result.blockId, result.success, preBudgetOutput(result), result.error)) continue;
+          compile.addToolBlock(result, ctx.messageId());
+          receipts.save(deps.connection(), compile.interleavedBlocks.at(-1)!);
+        }
+        receipts?.verify();
+      } finally { receipts?.close(results); }
       log.info(`[ChatV2::VariantPipeline] variant=${ctx.variantId()} tool execution: ${results.filter(r => r.success).length}/${results.length} succeeded`);
       const pendingBatches: [string, string | null, LegacyChatMessage[]][] = [];
       for (const result of results) {
@@ -480,9 +508,10 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
         messages.push(message);
       });
       for (const result of results) {
-        const projected = modelToolOutput(result.toolName, result.output);
+        const projected = modelToolOutput(result.toolName, budgetEvidenceRows(result).output);
         const content = result.success ? JSON.stringify(projected) ?? '{}' : `Error: ${result.error ?? 'Unknown error'}`;
-        messages.push({ ...messageForTemplate('tool', content), tool_result: { call_id: result.toolCallId ?? '',
+        messages.push({ ...messageForTemplate('tool', content),
+          ...(needsToolEvidence(result.toolName) ? { evidenceTool: result.toolName } : {}), tool_result: { call_id: result.toolCallId ?? '',
           ok: result.success, error: result.error ?? null, error_details: null, data_json: projected,
           usage: null, citations: null } });
         ctx.addToolResult(result);
@@ -535,6 +564,7 @@ export async function runVariant(deps: VariantDependencies, ctx: VariantExecutio
           }
         }
       }
+      if (ctx.isCancelled()) { ctx.cancel(); break; }
       if (results.some(r => (r.output as { task_completed?: unknown } | null)?.task_completed === true)) {
         log.info(`[ChatV2::VariantPipeline] variant=${ctx.variantId()} task_completed detected, stopping`);
         ctx.complete();

@@ -146,6 +146,8 @@ export interface MemoryKernelFrozenRecord {
   includedWeakPointKeys: string[];
   includedPreferences?: MemoryKernelFrozenPreferences;
   includedLegacyNoteIds: string[];
+  sourceFingerprint?: string;
+  profileSourceHashes?: string[];
   binding?: MemoryKernelFrozenBinding;
   charCount: number;
   maxChars: number;
@@ -258,6 +260,9 @@ function parseMemoryKernelSnapshot(raw: unknown): MemoryKernelFrozenRecord | nul
     ...(includedPreferences !== undefined ? { includedPreferences } : {}),
     includedLegacyNoteIds: Array.isArray(obj.includedLegacyNoteIds)
       ? obj.includedLegacyNoteIds.filter((x): x is string => typeof x === 'string') : [],
+    ...(typeof obj.sourceFingerprint === 'string' ? { sourceFingerprint: obj.sourceFingerprint } : {}),
+    ...(Array.isArray(obj.profileSourceHashes)
+      ? { profileSourceHashes: obj.profileSourceHashes.filter((x): x is string => typeof x === 'string') } : {}),
     ...(binding !== undefined ? { binding } : {}),
     charCount: asU64(obj.charCount) ?? 0,
     maxChars: asU64(obj.maxChars) ?? 0,

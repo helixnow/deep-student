@@ -20,6 +20,7 @@ import {
   type NodeTypes,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
+import { isAutocompleteNoteId } from '@/shared/notes/wikilinkPaths';
 import { createNoteFromWikilinkTitle } from '@/features/notes/createFromWikilink';
 import {
   detectDirectedCycles,
@@ -35,6 +36,7 @@ interface GraphNodeData extends Record<string, unknown> {
   title: string;
   degree: 0 | 1 | 2;
   exists: boolean;
+  missingReference: boolean;
   currentBadge: string;
   degreeLabel?: string;
   inCycle?: boolean;
@@ -84,6 +86,7 @@ const GraphNodeViewComponent: React.FC<NodeProps<GraphFlowNode>> = ({ data }) =>
       className="notes-graph-node"
       data-degree={data.degree}
       data-active={isActive ? 'true' : undefined}
+      disabled={data.missingReference}
       data-ghost={data.exists ? undefined : 'true'}
       data-cycle={data.inCycle ? 'true' : undefined}
       aria-current={isActive ? 'page' : undefined}
@@ -119,6 +122,7 @@ const GraphNodeView = React.memo(GraphNodeViewComponent, (prev, next) => (
   prev.data.title === next.data.title
   && prev.data.degree === next.data.degree
   && prev.data.exists === next.data.exists
+  && prev.data.missingReference === next.data.missingReference
   && prev.data.currentBadge === next.data.currentBadge
   && prev.data.degreeLabel === next.data.degreeLabel
   && prev.data.inCycle === next.data.inCycle
@@ -130,7 +134,7 @@ const nodeTypes: NodeTypes = { localGraphNode: GraphNodeView };
 
 export interface NotesLocalGraphViewProps {
   data: LocalGraphData;
-  /** 点击可打开的真实笔记节点（幽灵节点点击自动创建并打开笔记） */
+  /** 点击打开真实笔记；仅未解析的标题可以创建。 */
   onOpenNode: (node: LocalGraphNodeDatum) => void;
   ariaLabel: string;
   /** 可选强制布局模式；缺省根据画布容器宽高自适应 */
@@ -186,6 +190,9 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         : detectDirectedCycles(data.edges);
     const cycleNodeSet = new Set(cycles.cycleNodeIds);
     const cycleEdgeSet = new Set(cycles.cycleEdgeIds);
+    // A deleted note ID and a note:// URI describe existing identities.
+    // Creating a note named after either one can never repair that link.
+    const referenceTargets = new Set(data.edges.filter((edge) => edge.kind === 'noteref').map((edge) => edge.target));
     const titleById = new Map(data.nodes.map((node) => [node.id, node.title]));
     const positioned = layoutLocalGraph(data, { mode: layoutMode });
     const positionById = new Map(positioned.map((node) => [node.id, { x: node.x, y: node.y }]));
@@ -257,6 +264,7 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         title: node.title,
         degree: node.degree,
         exists: node.exists,
+        missingReference: !node.exists && (isAutocompleteNoteId(node.title) || referenceTargets.has(node.id)),
         currentBadge,
         degreeLabel: node.degree === 1 ? degree1Label : node.degree === 2 ? degree2Label : undefined,
         inCycle: cycleNodeSet.has(node.id),
@@ -273,6 +281,7 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
   }, [currentBadge, cycleLabel, data, degree1Label, degree2Label, layoutMode, noterefLabel, wikilinkLabel]);
 
   const onNodeClick: NodeMouseHandler<GraphFlowNode> = (_event, node) => {
+    if (node.data.missingReference) return;
     if (!node.data.exists) {
       void createNoteFromWikilinkTitle(node.data.title);
       return;
@@ -302,7 +311,8 @@ export const NotesLocalGraphView: React.FC<NotesLocalGraphViewProps> = ({
         onlyRenderVisibleElements
         fitView
         fitViewOptions={{
-          padding: layoutMode === 'compact' ? 0.12 : 0.18,
+          // v13 的数字单位是 px。按 v12 的单侧留白 50p/(1+p)% 换算原比例 0.12 和 0.18。
+          padding: layoutMode === 'compact' ? '5.35715%' : '7.62712%',
           minZoom: 0.6,
           maxZoom: 1,
         }}

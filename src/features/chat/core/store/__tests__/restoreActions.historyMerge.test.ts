@@ -233,6 +233,34 @@ describe('mergeHistoryMessageOrder', () => {
     expect(state.messageMap.get('m1')?.variants?.[0]?.status).toBe('streaming');
   });
 
+  it('keeps blocks on their owning message when a history page overlaps a live answer', () => {
+    let state = {
+      sessionId: 'sess_test',
+      isDataLoaded: true,
+      messageMap: new Map([['answer', message('answer', 200)]]),
+      messageOrder: ['answer'],
+      blocks: new Map(),
+    } as unknown as ChatStoreState;
+    const set: SetState = (partial) => {
+      state = { ...state, ...(typeof partial === 'function' ? partial(state) : partial) } as ChatStoreState;
+    };
+    const actions = createRestoreActions(set, () => state as ReturnType<GetState>);
+    const answer = backendMessage('answer', 200, ['question_text', 'answer_text']);
+    answer.variants = [{
+      id: 'version', modelId: 'model', blockIds: ['answer_text', 'question_text'], status: 'success', createdAt: 200,
+    }];
+    actions.prependHistoryFromBackend(response(
+      [{ ...backendMessage('question', 100, ['question_text']), role: 'user' }, answer],
+      [
+        { id: 'question_text', messageId: 'question', type: 'content', status: 'success' },
+        { id: 'answer_text', messageId: 'answer', type: 'content', status: 'success' },
+      ],
+    ));
+    expect(state.messageMap.get('question')?.blockIds).toEqual(['question_text']);
+    expect(state.messageMap.get('answer')?.blockIds).toEqual(['answer_text']);
+    expect(state.messageMap.get('answer')?.variants?.[0].blockIds).toEqual(['answer_text']);
+  });
+
   it('repairs an ID missing only from messageOrder', () => {
     let state = {
       sessionId: 'sess_test',
@@ -256,6 +284,45 @@ describe('mergeHistoryMessageOrder', () => {
     ]));
 
     expect(state.messageOrder).toEqual(['m1', 'm2']);
+  });
+
+  it.each(['page', 'fallback'])('keeps equal-time rows in host order without reviving a deleted row during %s', (mode) => {
+    let state = {
+      sessionId: 'sess_test',
+      isDataLoaded: true,
+      messageMap: new Map([['m10', message('m10', 300)], ['m11', message('m11', 300)]]),
+      messageOrder: ['m10', 'm11'],
+      blocks: new Map(),
+    } as unknown as ChatStoreState;
+    const set: SetState = (partial) => {
+      const patch = typeof partial === 'function' ? partial(state) : partial;
+      state = { ...state, ...patch } as ChatStoreState;
+    };
+    const actions = createRestoreActions(set, () => state as ReturnType<GetState>);
+    const rows = [
+      backendMessage('m8', 300, ['b8']),
+      backendMessage('m9', 300, ['b9']),
+    ];
+    if (mode === 'fallback') {
+      rows.push(backendMessage('gone', 300, ['removed']), backendMessage('m10', 300), backendMessage('m11', 300),
+        backendMessage('staleAfterTail', 300));
+    }
+    const history = response(rows, [
+      { id: 'b8', messageId: 'm8', type: 'content', status: 'success' },
+      { id: 'b9', messageId: 'm9', type: 'content', status: 'success' },
+      { id: 'removed', messageId: 'gone', type: 'content', status: 'success' },
+    ]);
+    if (mode === 'page') history.totalMessageCount = 4;
+    actions.prependHistoryFromBackend(history, {
+      messageIds: new Set(['gone', 'm10', 'm11']),
+      blockIds: new Set(['removed']),
+      oldestMessageTimestamp: 300,
+      sessionStatus: 'idle',
+      currentStreamingMessageId: null,
+    });
+    expect(state.messageOrder).toEqual(['m8', 'm9', 'm10', 'm11']);
+    expect([...state.blocks.keys()]).toEqual(['b8', 'b9']);
+    expect(state.hasMoreHistory).toBe(false);
   });
 
   it('does not resurrect messages or blocks deleted while full history is loading', () => {

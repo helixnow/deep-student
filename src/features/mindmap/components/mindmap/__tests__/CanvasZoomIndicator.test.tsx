@@ -9,7 +9,7 @@ const { zoomToMock, isMacOSMock } = vi.hoisted(() => ({
 
 vi.mock('@xyflow/react', () => ({
   useReactFlow: () => ({ zoomTo: zoomToMock }),
-  useStore: (selector: (s: { transform: [number, number, number] }) => unknown) =>
+  useViewportStore: (selector: (s: { transform: [number, number, number] }) => unknown) =>
     selector({ transform: [0, 0, 1.25] }),
 }));
 

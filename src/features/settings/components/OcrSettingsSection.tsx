@@ -3,16 +3,15 @@
  * 简洁风格：简洁、无边框、hover 效果
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowCounterClockwise, CircleNotch } from '@phosphor-icons/react';
+import { ArrowCounterClockwise } from '@phosphor-icons/react';
 import { SettingRow, SwitchRow, SettingsSlider, GroupTitle } from './settingsTabPrimitives';
 import { AppSelect } from '@/components/ui/app-menu';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { saveSetting } from '@/utils/settingsApi';
+import { ModelSettingsLoadState } from './ModelSettingsLoadState';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { invoke } from '@tauri-apps/api/core';
 
 // 分组标题
@@ -62,104 +61,118 @@ function parsePdfPreviewMaxPages(raw: string | null): number {
   if (raw === null) return DEFAULT_CONFIG.pdfPreviewMaxPages;
   const trimmed = raw.trim().toLowerCase();
   if (trimmed === '' || trimmed === 'all' || trimmed === '0') return 0;
-  const parsed = Number.parseInt(trimmed, 10);
-  if (Number.isFinite(parsed) && parsed > 0) return Math.min(parsed, 65535);
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (Number.isSafeInteger(parsed) && parsed > 0) return Math.min(parsed, 65535);
   return DEFAULT_CONFIG.pdfPreviewMaxPages;
+}
+
+// 读取和保存都走导入服务使用的设置库，避免只写入浏览器本地缓存。
+async function saveOcrSetting(key: string, value: string) {
+  if (await invoke<boolean>('save_setting', { key, value }) === false) {
+    throw new Error('OCR setting rejected');
+  }
 }
 
 export const OcrSettingsSection: React.FC = () => {
   const { t } = useTranslation(['settings', 'common']);
   const [config, setConfig] = useState<OcrStrategyConfig>(DEFAULT_CONFIG);
-  const [loading, setLoading] = useState(true);
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [saving, setSaving] = useState(false);
+  const [savingThreshold, setSavingThreshold] = useState(false);
+  const busy = saving || savingThreshold;
+  const pendingThreshold = useRef<number | null>(null);
+  const lifecycle = useRef({ generation: 0 });
 
-  // 加载配置（并行读取所有 key）
   const loadConfig = useCallback(async () => {
+    const request = ++lifecycle.current.generation;
+    setLoadState('loading');
     try {
-      setLoading(true);
-      const getSetting = (key: string) => invoke<string | null>('get_setting', { key }).catch(() => null);
-      const getIndexingConfig = (key: string) =>
-        invoke<string | null>('vfs_get_indexing_config', { key }).catch(() => null);
-
+      const getSetting = (key: string) => invoke<string | null>('get_setting', { key });
       const [enabled, threshold, ocrImages, ocrScannedPdf, previewMaxPages] = await Promise.all([
         getSetting('ocr.enabled'),
         getSetting('ocr.pdf_text_threshold'),
         getSetting('ocr.images'),
         getSetting('ocr.scanned_pdf'),
-        getIndexingConfig('indexing.pdf_preview_max_pages'),
+        invoke<string | null>('vfs_get_indexing_config', { key: 'indexing.pdf_preview_max_pages' }),
       ]);
+      if (request !== lifecycle.current.generation) return;
 
       const parseBool = (v: string | null, fallback: boolean) =>
         v !== null ? v.toLowerCase() === 'true' : fallback;
-
-      const parsedThreshold = threshold !== null ? parseInt(threshold, 10) : NaN;
-
+      // 与上传侧的无符号整数解析一致，0 是有效阈值。
+      const parsedThreshold = threshold && /^\+?\d+$/.test(threshold) ? Number(threshold) : NaN;
       setConfig({
         enabled: parseBool(enabled, DEFAULT_CONFIG.enabled),
-        pdfTextThreshold: !isNaN(parsedThreshold) && parsedThreshold > 0 ? parsedThreshold : DEFAULT_CONFIG.pdfTextThreshold,
+        pdfTextThreshold: Number.isSafeInteger(parsedThreshold) ? parsedThreshold : DEFAULT_CONFIG.pdfTextThreshold,
         pdfPreviewMaxPages: parsePdfPreviewMaxPages(previewMaxPages),
         ocrImages: parseBool(ocrImages, DEFAULT_CONFIG.ocrImages),
         ocrScannedPdf: parseBool(ocrScannedPdf, DEFAULT_CONFIG.ocrScannedPdf),
       });
-    } catch (error: unknown) {
-      console.error('加载 OCR 配置失败:', error);
-    } finally {
-      setLoading(false);
+      setLoadState('ready');
+    } catch {
+      if (request === lifecycle.current.generation) setLoadState('failed');
     }
   }, []);
 
   useEffect(() => {
-    loadConfig();
+    const current = lifecycle.current;
+    void loadConfig();
+    return () => { current.generation++; };
   }, [loadConfig]);
 
-  // 保存单个设置并提示结果（抛出异常以便调用方回滚）。
-  // 注意：必须与模块级导入的 saveSetting(@/utils/settingsApi) 区分命名，
-  // 否则同名局部函数会遮蔽导入，内部调用自己形成死递归，写入永不落库。
-  const persistSetting = useCallback(async (key: string, value: string) => {
+  const handleToggle = async (key: 'enabled' | 'ocrImages' | 'ocrScannedPdf', settingKey: string, value: boolean) => {
+    if (busy || (key !== 'enabled' && !config.enabled)) return;
+    const previous = config[key];
+    const request = lifecycle.current.generation;
+    setSaving(true);
+    setConfig(prev => ({ ...prev, [key]: value }));
     try {
-      setSaving(true);
-      await saveSetting(key, value);
-      showGlobalNotification('success', t('common:config_saved'));
+      await saveOcrSetting(settingKey, String(value));
+      if (request === lifecycle.current.generation) showGlobalNotification('success', t('common:config_saved'));
+    } catch {
+      if (request !== lifecycle.current.generation) return;
+      setConfig(prev => ({ ...prev, [key]: previous }));
+      showGlobalNotification('error', t('settings:ocr.saveFailed'));
     } finally {
       setSaving(false);
     }
-  }, [t]);
+  };
 
-  // 处理开关变更（乐观更新 + 失败回滚）
-  const handleToggle = useCallback(async (key: keyof OcrStrategyConfig, settingKey: string, value: boolean) => {
-    // 🔧 R2-8: 主开关关闭时不允许修改子开关
-    if (key !== 'enabled' && !config.enabled) return;
-    const oldValue = config[key];
-    setConfig(prev => ({ ...prev, [key]: value }));
+  // 拖动或连续按方向键时保留焦点。写入期间只排队最后一次输入，失败回到最后已保存值。
+  const handleThresholdChange = async (value: number) => {
+    if (saving || !config.enabled || !config.ocrScannedPdf || !Number.isFinite(value)) return;
+    const next = Math.max(0, Math.min(5000, Math.floor(value)));
+    setConfig(prev => ({ ...prev, pdfTextThreshold: next }));
+    pendingThreshold.current = next;
+    if (savingThreshold) return;
+    setSavingThreshold(true);
+    const request = lifecycle.current.generation;
+    let saved = config.pdfTextThreshold;
     try {
-      await persistSetting(settingKey, String(value));
-    } catch (err: unknown) {
-      // Rollback on failure
-      setConfig(prev => ({ ...prev, [key]: oldValue }));
-      debugLog.error('[OcrSettings] Failed to save setting:', err);
-      showGlobalNotification('error', t('settings:ocr.saveFailed', 'Failed to save setting'));
+      while (pendingThreshold.current !== null) {
+        const current = pendingThreshold.current;
+        pendingThreshold.current = null;
+        try {
+          await saveOcrSetting('ocr.pdf_text_threshold', String(current));
+          saved = current;
+        } catch {
+          if (pendingThreshold.current !== null) continue;
+          if (request !== lifecycle.current.generation) return;
+          setConfig(prev => ({ ...prev, pdfTextThreshold: saved }));
+          showGlobalNotification('error', t('settings:ocr.saveFailed'));
+          return;
+        }
+      }
+      if (request === lifecycle.current.generation) showGlobalNotification('success', t('common:config_saved'));
+    } finally {
+      setSavingThreshold(false);
     }
-  }, [persistSetting, config, t]);
-
-  // 处理阈值变更（乐观更新 + 失败回滚）
-  const handleThresholdChange = useCallback(async (value: number) => {
-    if (!config.enabled) return;
-    // 🔧 R1-9: clamp 上限与滑块 max(5000) 保持一致
-    const clamped = Math.max(0, Math.min(5000, Math.floor(value)));
-    const oldValue = config.pdfTextThreshold;
-    setConfig(prev => ({ ...prev, pdfTextThreshold: clamped }));
-    try {
-      await persistSetting('ocr.pdf_text_threshold', String(clamped));
-    } catch (err: unknown) {
-      // Rollback on failure
-      setConfig(prev => ({ ...prev, pdfTextThreshold: oldValue }));
-      debugLog.error('[OcrSettings] Failed to save threshold:', err);
-      showGlobalNotification('error', t('settings:ocr.saveFailed', 'Failed to save setting'));
-    }
-  }, [persistSetting, config.enabled, config.pdfTextThreshold, t]);
+  };
 
   // 处理 PDF 预览与索引页数上限变更（乐观更新 + 失败回滚）
-  const handlePreviewMaxPagesChange = useCallback(async (rawValue: string) => {
+  const handlePreviewMaxPagesChange = async (rawValue: string) => {
+    if (busy) return;
+    const request = lifecycle.current.generation;
     const nextValue = parsePdfPreviewMaxPages(rawValue);
     const oldValue = config.pdfPreviewMaxPages;
     if (nextValue === oldValue) return;
@@ -170,48 +183,50 @@ export const OcrSettingsSection: React.FC = () => {
         key: 'indexing.pdf_preview_max_pages',
         value: String(nextValue),
       });
-      showGlobalNotification('success', t('common:config_saved'));
+      if (request === lifecycle.current.generation) showGlobalNotification('success', t('common:config_saved'));
     } catch (err: unknown) {
+      if (request !== lifecycle.current.generation) return;
       setConfig(prev => ({ ...prev, pdfPreviewMaxPages: oldValue }));
-      debugLog.error('[OcrSettings] Failed to save PDF preview max pages:', err);
       showGlobalNotification('error', getErrorMessage(err));
     } finally {
       setSaving(false);
     }
-  }, [config.pdfPreviewMaxPages, t]);
+  };
 
-  // 重置为默认值（并行写入所有 key）
-  const handleReset = useCallback(async () => {
+  const handleReset = async () => {
+    if (busy) return;
+    const request = lifecycle.current.generation;
+    setSaving(true);
     try {
-      setSaving(true);
-      const save = (key: string, value: string) => saveSetting(key, value);
-      await Promise.all([
-        save('ocr.enabled', 'true'),
-        save('ocr.pdf_text_threshold', '100'),
-        save('ocr.images', 'true'),
-        save('ocr.scanned_pdf', 'true'),
+      const results = await Promise.allSettled([
+        saveOcrSetting('ocr.enabled', String(DEFAULT_CONFIG.enabled)),
+        saveOcrSetting('ocr.pdf_text_threshold', String(DEFAULT_CONFIG.pdfTextThreshold)),
+        saveOcrSetting('ocr.images', String(DEFAULT_CONFIG.ocrImages)),
+        saveOcrSetting('ocr.scanned_pdf', String(DEFAULT_CONFIG.ocrScannedPdf)),
         invoke('vfs_set_indexing_config', {
           key: 'indexing.pdf_preview_max_pages',
           value: String(DEFAULT_CONFIG.pdfPreviewMaxPages),
         }),
       ]);
+      if (request !== lifecycle.current.generation) return;
+      // 两个存储没有跨库事务。等慢写入结束再回读，避免显示已经失效的整组旧值。
+      if (results.some(result => result.status === 'rejected')) {
+        showGlobalNotification('error', t('settings:ocr.saveFailed'));
+        await loadConfig();
+        return;
+      }
       setConfig(DEFAULT_CONFIG);
       showGlobalNotification('success', t('settings:ocr.reset_success'));
-    } catch (error: unknown) {
-      console.error('重置设置失败:', error);
-      showGlobalNotification('error', t('common:messages.error.update_failed', { error: getErrorMessage(error) }));
     } finally {
       setSaving(false);
     }
-  }, [t]);
+  };
 
-  if (loading) {
+  if (loadState !== 'ready') {
     return (
       <div>
         <GroupTitle title={t('settings:ocr.title')} />
-        <div className="flex items-center justify-center py-6">
-          <CircleNotch size={20} className="animate-spin text-muted-foreground" />
-        </div>
+        <ModelSettingsLoadState state={loadState} retry={loadConfig} />
       </div>
     );
   }
@@ -225,7 +240,7 @@ export const OcrSettingsSection: React.FC = () => {
             variant="outline"
             size="sm"
             onClick={handleReset}
-            disabled={saving}
+            disabled={busy}
             className="gap-1 [@media(pointer:coarse)]:!min-h-11"
           >
             <ArrowCounterClockwise size={12} />
@@ -242,7 +257,7 @@ export const OcrSettingsSection: React.FC = () => {
           description={t('settings:ocr.general.enabled_desc')}
           checked={config.enabled}
           onCheckedChange={(v) => handleToggle('enabled', 'ocr.enabled', v)}
-          disabled={saving}
+          disabled={busy}
         />
 
         {/* ★ 2026-09-07 P3：移除「多模态模型跳过 OCR」开关。
@@ -258,7 +273,7 @@ export const OcrSettingsSection: React.FC = () => {
           description={t('settings:ocr.images.enabled_desc')}
           checked={config.ocrImages}
           onCheckedChange={(v) => handleToggle('ocrImages', 'ocr.images', v)}
-          disabled={saving || !config.enabled}
+          disabled={busy || !config.enabled}
         />
       </GroupCard>
 
@@ -270,7 +285,7 @@ export const OcrSettingsSection: React.FC = () => {
           description={t('settings:ocr.pdf.enabled_desc')}
           checked={config.ocrScannedPdf}
           onCheckedChange={(v) => handleToggle('ocrScannedPdf', 'ocr.scanned_pdf', v)}
-          disabled={saving || !config.enabled}
+          disabled={busy || !config.enabled}
         />
 
         <SettingRow controlClassName="md:w-[200px]"
@@ -278,6 +293,7 @@ export const OcrSettingsSection: React.FC = () => {
           description={t('settings:ocr.pdf.threshold_desc')}
         >
           <SettingsSlider
+            ariaLabel={t('settings:ocr.pdf.threshold')}
             value={config.pdfTextThreshold}
             min={0}
             max={5000}
@@ -293,9 +309,10 @@ export const OcrSettingsSection: React.FC = () => {
           description={t('settings:ocr.pdf.preview_max_pages_desc')}
         >
           <AppSelect
+            ariaLabel={t('settings:ocr.pdf.preview_max_pages')}
             value={String(config.pdfPreviewMaxPages)}
             onValueChange={handlePreviewMaxPagesChange}
-            disabled={saving}
+            disabled={busy}
             variant="outline"
             width={160}
             options={[

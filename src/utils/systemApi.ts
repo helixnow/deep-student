@@ -184,37 +184,11 @@ export async function optimizeLanceDatabase(parallelism?: number, force = true):
 
 // Data Space (A/B slots)
 export async function getDataSpaceInfo(): Promise<{ active_slot: string; inactive_slot: string; pending_slot?: string; active_dir: string; inactive_dir: string; }> {
-  if (!isTauriRuntime) {
-    return {
-      active_slot: 'A',
-      inactive_slot: 'B',
-      active_dir: '',
-      inactive_dir: '',
-    };
-  }
-  try {
-    return await invoke('get_data_space_info');
-  } catch (error) {
-    console.warn('[tauriApi] getDataSpaceInfo call failed, returning default placeholder data.', error);
-    return {
-      active_slot: 'A',
-      inactive_slot: 'B',
-      active_dir: '',
-      inactive_dir: '',
-    };
-  }
+  return invoke('get_data_space_info');
 }
 
 export async function markDataSpacePendingSwitchToInactive(): Promise<string> {
-  if (!isTauriRuntime) {
-    return 'noop';
-  }
-  try {
-    return await invoke('mark_data_space_pending_switch_to_inactive');
-  } catch (error) {
-    console.warn('[tauriApi] markDataSpacePendingSwitchToInactive call failed, returning noop.', error);
-    return 'noop';
-  }
+  return invoke('mark_data_space_pending_switch_to_inactive');
 }
 
 // ===== 测试插槽 C/D API（前端全自动备份测试专用）=====

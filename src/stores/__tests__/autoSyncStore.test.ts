@@ -13,7 +13,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
-vi.mock('@/utils/cloudStorageApi', () => ({
+vi.mock('@/utils/cloudStorageApi', async original => ({
+  ...await original<typeof import('@/utils/cloudStorageApi')>(),
   getDeviceId: vi.fn(async () => 'current-device'),
   loadStoredCloudStorageConfigWithCredentials: vi.fn(),
   getCredentialStatus: vi.fn(),
@@ -22,12 +23,17 @@ vi.mock('@/utils/cloudStorageApi', () => ({
 vi.mock('@/api/dataGovernance', () => ({
   DataGovernanceApi: {
     detectPruneGap: vi.fn(),
+    countRecordConflicts: vi.fn(async () => ({ total_groups: 0, per_database: {} })),
+    listQuarantine: vi.fn(async () => []),
   },
   runSyncWithProgress: vi.fn(),
 }));
 
 import {
   __resetSyncStrategyHydrationForTests,
+  AUTO_SYNC_STARTUP_DELAY_MS,
+  AUTO_SYNC_INTERVAL_MS,
+  pauseAutoSyncAfterRestore,
   classifyAutoSyncSkip,
   createAutoSyncScheduler,
   performAutoSyncOnce,
@@ -38,9 +44,11 @@ import {
 import {
   loadStoredCloudStorageConfigWithCredentials,
   getCredentialStatus,
+  getDeviceId,
   type CloudStorageConfig,
 } from '@/utils/cloudStorageApi';
 import { DataGovernanceApi, runSyncWithProgress } from '@/api/dataGovernance';
+import { useSystemStatusStore } from '../systemStatusStore';
 
 const mockLoadConfig = vi.mocked(loadStoredCloudStorageConfigWithCredentials);
 const mockCredentialStatus = vi.mocked(getCredentialStatus);
@@ -448,6 +456,103 @@ describe('performAutoSyncOnce', () => {
 
     await expect(performAutoSyncOnce()).resolves.toBe('skipped_busy');
     expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
+  });
+});
+
+describe('automatic sync session boundaries', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    useGlobalSyncStore.setState(useGlobalSyncStore.getInitialState());
+    useAutoSyncStore.setState(useAutoSyncStore.getInitialState());
+    useSystemStatusStore.setState(useSystemStatusStore.getInitialState());
+    mockCredentialStatus.mockResolvedValue(allCredentialsConfigured);
+    mockLoadConfig.mockResolvedValue(webdavConfig);
+    mockDetectPruneGap.mockResolvedValue({ has_gap: false } as never);
+    mockRunSync.mockResolvedValue({ success: true } as never);
+  });
+
+  afterEach(() => {
+    pauseAutoSyncAfterRestore();
+    vi.useRealTimers();
+  });
+
+  it('preserves the session result and backoff for an incomplete transfer until a verified success', async () => {
+    mockRunSync.mockResolvedValueOnce({ success: true, skipped_changes: 1 } as never);
+    useAutoSyncStore.getState().setEnabled(true);
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    expect(useAutoSyncStore.getState()).toMatchObject({ lastOutcome: 'failure', consecutiveFailures: 1 });
+    await useAutoSyncStore.persist.rehydrate();
+    expect(useAutoSyncStore.getState().lastOutcome).toBe('failure');
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_INTERVAL_MS);
+    expect(mockRunSync).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_INTERVAL_MS);
+    expect(useAutoSyncStore.getState()).toMatchObject({ lastOutcome: 'success', consecutiveFailures: 0 });
+  });
+
+  it('does not authorize a pending write by switching automatic sync off and back on', async () => {
+    mockDetectPruneGap.mockImplementationOnce(async () => {
+      useAutoSyncStore.getState().setEnabled(false);
+      useAutoSyncStore.getState().setEnabled(true);
+      return { has_gap: false } as never;
+    });
+    useAutoSyncStore.getState().setEnabled(true);
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    expect(mockRunSync).not.toHaveBeenCalled();
+    expect(useAutoSyncStore.getState().lastOutcome).toBeNull();
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    expect(mockRunSync).toHaveBeenCalledOnce();
+    expect(useAutoSyncStore.getState().lastOutcome).toBe('success');
+  });
+
+  it('never attributes a late transfer failure to the restored session', async () => {
+    let reject!: (error: Error) => void;
+    mockRunSync.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    useAutoSyncStore.getState().setEnabled(true);
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    expect(mockRunSync).toHaveBeenCalledOnce();
+    pauseAutoSyncAfterRestore();
+    useAutoSyncStore.getState().setEnabled(true);
+    reject(new Error('interrupted'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(useAutoSyncStore.getState()).toMatchObject({ lastOutcome: null, consecutiveFailures: 0 });
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    expect(mockRunSync).toHaveBeenCalledTimes(2);
+    expect(useAutoSyncStore.getState().lastOutcome).toBe('success');
+  });
+
+  it('resets scheduler backoff on restore as well as clearing its persisted status', async () => {
+    mockRunSync.mockRejectedValue(new Error('offline'));
+    useAutoSyncStore.getState().setEnabled(true);
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    pauseAutoSyncAfterRestore();
+    useAutoSyncStore.getState().setEnabled(true);
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    expect(useAutoSyncStore.getState().consecutiveFailures).toBe(1);
+  });
+
+  it('stops a pending write if a remote restore changed the device during preflight', async () => {
+    vi.mocked(getDeviceId).mockResolvedValueOnce('before').mockResolvedValueOnce('after');
+    useAutoSyncStore.getState().setEnabled(true);
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    expect(mockRunSync).not.toHaveBeenCalled();
+    expect(useAutoSyncStore.getState()).toMatchObject({ enabled: false, lastOutcome: null });
+  });
+
+  it.each(['before', 'during'])('leaves local backup maintenance intact when it starts %s preflight', async when => {
+    const enter = () => useSystemStatusStore.getState().enterMaintenanceMode('local backup');
+    if (when === 'before') enter();
+    else mockDetectPruneGap.mockImplementationOnce(async () => { enter(); return { has_gap: false } as never; });
+    await expect(performAutoSyncOnce()).resolves.toBe('skipped_busy');
+    if (when === 'before') expect(mockLoadConfig).not.toHaveBeenCalled();
+    expect(mockRunSync).not.toHaveBeenCalled();
+    expect(useSystemStatusStore.getState()).toMatchObject({ maintenanceMode: true, maintenanceReason: 'local backup' });
+    expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
+  });
+
+  it('recognizes a structured host lease refusal before applying network backoff', async () => {
+    mockRunSync.mockRejectedValueOnce({ code: 'E_SYNC_LEASE_HELD', message: 'lease held' });
+    await expect(performAutoSyncOnce()).resolves.toBe('skipped_lease_held');
   });
 });
 

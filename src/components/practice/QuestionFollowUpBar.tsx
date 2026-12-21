@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import React, { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Cards, ChatCircleText, CopySimple, FileText, Play, Tag } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import type { Question } from '@/api/questionBankApi';
+import type { Question as StoredQuestion } from '@/stores/questionBankStore';
+import { ERROR_ATTRIBUTION_REASONS, errorReason, saveQuestionMetadata, type ErrorReason } from '@/services/practice/questionMetadata';
+import { questionFlashcard } from './questionFlashcard';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
@@ -13,9 +15,6 @@ import { dispatchOpenMediaRef } from '@/features/learning-hub/apps/views/media/m
 import { findFirstMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefTime';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 
-// These values are also stored in older questions, both with and without the 错因: prefix.
-const ERROR_ATTRIBUTION_REASONS = ['概念不清', '计算失误', '审题遗漏', '公式记错'] as const;
-type ErrorReason = (typeof ERROR_ATTRIBUTION_REASONS)[number];
 const actionClass = '!h-7 !px-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-foreground/[0.04]';
 
 /** 每道题的追问都是独立话题：新开对话再填入，不混进正在聊的别的会话 */
@@ -95,14 +94,21 @@ function questionBlock(
  * 做题结果后的追问栏：错题 → 在对话里讲解 / 生成同类题 / 回到出处。
  * 讲解与同类题都是新开对话填入输入框（不自动发送），学习者可补充后再发。
  */
-export const QuestionFollowUpBar: React.FC<{
+interface FollowUpProps {
   question: Question;
   examId: string;
   userAnswer?: string;
   isCorrect?: boolean | null;
   readOnly?: boolean;
   sourceAvailable?: boolean;
-}> = ({ question, examId, userAnswer, isCorrect, readOnly = false, sourceAvailable = true }) => {
+  onSourceChange?: (source: StoredQuestion | null) => void;
+}
+
+export const QuestionFollowUpBar = (props: FollowUpProps) => (
+  <FollowUpActions key={props.question.id} {...props} />
+);
+
+function FollowUpActions({ question, examId, userAnswer, isCorrect, readOnly = false, sourceAvailable = true, onSourceChange }: FollowUpProps) {
   const { t } = useTranslation('exam_sheet');
   const errorLabels: Record<ErrorReason, string> = {
     概念不清: t('followUp.errorReasons.concept', { defaultValue: '概念不清' }),
@@ -145,13 +151,8 @@ export const QuestionFollowUpBar: React.FC<{
 
   const [creatingCard, setCreatingCard] = useState(false);
   const [savingErrorReason, setSavingErrorReason] = useState(false);
-  const derivedErrorReason = useMemo(() => {
-    const found = (question.tags ?? []).find((tag) =>
-      tag.startsWith('错因:') || (ERROR_ATTRIBUTION_REASONS as readonly string[]).includes(tag),
-    );
-    return found ? found.replace(/^错因:/, '') : null;
-  }, [question.tags]);
-  const [selectedErrorReason, setSelectedErrorReason] = useState<string | null>(derivedErrorReason);
+  const derivedErrorReason = errorReason(question.tags);
+  const [selectedErrorReason, setSelectedErrorReason] = useState<ErrorReason | null>(derivedErrorReason);
   useEffect(() => {
     setSelectedErrorReason(derivedErrorReason);
   }, [question.id, derivedErrorReason]);
@@ -166,29 +167,12 @@ export const QuestionFollowUpBar: React.FC<{
     if (creatingCard) return;
     setCreatingCard(true);
     try {
-      const optionLines =
-        question.options && question.options.length > 0 &&
-        (question.questionType === 'single_choice' ||
-          question.questionType === 'multiple_choice' ||
-          question.questionType === 'indefinite_choice')
-          ? `\n\n${question.options.map((opt) => `${opt.key}. ${opt.content}`).join('\n')}`
-          : '';
-      const front = `${question.content.trim()}${optionLines}`;
-      const backParts = [
-        question.answer?.trim() ? `${labels.answer}${question.answer.trim()}` : '',
-        question.explanation?.trim() ? `${labels.explanation}${question.explanation.trim()}` : '',
-      ].filter(Boolean);
-      const back = backParts.join('\n\n') || t('followUp.noAnswerFallback', { defaultValue: '详见原题解析' });
-      const response = await ankiApiAdapter.saveAnkiCards({
-        cards: [
-          {
-            front: front.trim(),
-            back: back.trim(),
-            tags: [...(question.tags ?? [])],
-            images: [],
-          },
-        ],
+      const card = await questionFlashcard(question, {
+        ...labels,
+        noAnswer: t('followUp.noAnswerFallback'),
+        missingImage: t('followUp.flashcardImageFailed'),
       });
+      const response = await ankiApiAdapter.saveAnkiCards({ cards: [card] });
       const savedId =
         response.savedIds?.[0] ?? response.cardIdMappings?.[0]?.persistedId ?? null;
       if (!savedId) {
@@ -212,19 +196,18 @@ export const QuestionFollowUpBar: React.FC<{
     setSelectedErrorReason(nextReason);
     setSavingErrorReason(true);
     try {
-      const baseTags = (question.tags ?? []).filter(
-        (tag) => !tag.startsWith('错因:') && !(ERROR_ATTRIBUTION_REASONS as readonly string[]).includes(tag),
-      );
-      const nextTags = nextReason ? [...baseTags, `错因:${nextReason}`] : baseTags;
-      await invoke('qbank_update_question', {
-        request: {
-          question_id: question.id,
-          params: { tags: nextTags },
-          record_history: false,
-        },
+      const { source, saved } = await saveQuestionMetadata(question, examId, {
+        previous: prevReason, reason: nextReason,
       });
-      if (typeof window !== 'undefined') {
+      setSelectedErrorReason(source ? errorReason(source.tags) : prevReason);
+      onSourceChange?.(source);
+      if (typeof window !== 'undefined' && (saved || !source || errorReason(source.tags) !== prevReason)) {
         window.dispatchEvent(new CustomEvent('qbank:refresh', { detail: { examId } }));
+      }
+      if (!saved) {
+        showGlobalNotification('error', source && errorReason(source.tags) === prevReason
+          ? t('followUp.errorTagFailed') : t('followUp.errorTagChanged'));
+        return;
       }
       showGlobalNotification(
         'success',
@@ -279,7 +262,7 @@ export const QuestionFollowUpBar: React.FC<{
         ) : null}
       </div>
       {isCorrect === false && !readOnly && sourceAvailable && (
-        <div className="flex flex-wrap items-center gap-1.5 text-xs" role="group" aria-label={t('followUp.errorTagGroup', { defaultValue: '错因归因' })}>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs" role="group" aria-busy={savingErrorReason} aria-label={t('followUp.errorTagGroup', { defaultValue: '错因归因' })}>
           <span className="inline-flex items-center gap-1 text-muted-foreground">
             <Tag size={12} aria-hidden="true" />
             {t('followUp.errorTagLabel', { defaultValue: '错因归因：' })}
@@ -291,10 +274,10 @@ export const QuestionFollowUpBar: React.FC<{
                 key={reason}
                 variant="ghost"
                 size="sm"
-                disabled={savingErrorReason}
+                aria-disabled={savingErrorReason}
                 aria-pressed={active}
                 onClick={() => void handleToggleErrorReason(reason)}
-                className={`!h-auto max-w-full whitespace-normal rounded-full border px-2.5 py-0.5 text-xs transition-colors ${
+                className={`!h-auto min-h-6 max-w-full whitespace-normal rounded-full border px-2.5 py-0.5 text-xs transition-colors aria-disabled:opacity-60 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] ${
                   active
                     ? 'border-primary/60 bg-primary/10 font-medium text-primary'
                     : 'border-border/50 bg-muted/20 text-muted-foreground hover:border-border hover:text-foreground'
@@ -308,4 +291,4 @@ export const QuestionFollowUpBar: React.FC<{
       )}
     </div>
   );
-};
+}

@@ -43,6 +43,23 @@ it('parses_bilibili_bcc_json', () => {
   expect(cues[1]![0].start_ms).toBe(2500);
 });
 
+it('preserves mathematical inequalities, sets and code inside timed lecture captions', () => {
+  const srt = '1\n01:30:00,000 --> 01:30:02,000\n{\\an8}<i>0 < x < 2</i>, f(x) = {x}\n';
+  expect(parseSubtitle('math.srt', Buffer.from(srt))).toEqual([
+    [{ start_ms: 5400000, end_ms: 5402000 }, '0 < x < 2, f(x) = {x}'],
+  ]);
+});
+
+it('rejects malformed cues before replacing the active transcription', () => {
+  for (const [name, content] of [
+    ['bad.srt', '1\n-1 --> 10\ninvalid'],
+    ['bad.json', '{"body":[null]}'],
+    ['overflow.json', '{"body":[{"from":1,"to":1e300,"content":"overflow"}]}'],
+  ] as const) {
+    expect(() => parseSubtitle(name, Buffer.from(content))).toThrow(expect.objectContaining({ code: 'invalid-input' }));
+  }
+});
+
 it('decodes_gbk_and_rejects_garbage', () => {
   const head = Buffer.from('1\n00:00:01,000 --> 00:00:02,000\n', 'ascii');
   const gbk = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0xd7, 0xd6, 0xc4, 0xbb, 0x0a]);
@@ -72,4 +89,11 @@ it('export_roundtrips_through_parsers', () => {
   expect(exportSegments(segs, 'txt')).toBe('[00:01] 第一句\n[00:03] 跨 --> 小时\n');
   expect(parseExportFormat('WebVTT')).toBe('vtt');
   expect(() => parseExportFormat('docx')).toThrow();
+});
+
+it('exports valid literal WebVTT text and decodes entities exactly once on reimport', () => {
+  const lesson = '0 < x < 2, f(x) = {x} & y > z, <b> &lt;';
+  const vtt = exportSegments([seg(0, 5_400_000, 5_402_000, lesson)], 'vtt');
+  expect.soft(vtt).toContain('0 &lt; x &lt; 2, f(x) = {x} &amp; y &gt; z, &lt;b&gt; &amp;lt;');
+  expect(parseSubtitle('lecture.vtt', Buffer.from(vtt))[0]?.[1]).toBe(lesson);
 });

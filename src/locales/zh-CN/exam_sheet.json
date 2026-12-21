@@ -791,6 +791,9 @@
     "nav_aborted": "qbank 导航已中止",
     "run_not_found": "run {{runId}} aborted"
   },
+  "manualScoreInvalid": "请输入 0 到 100 之间的整数。",
+  "removeQuestionTag": "移除标签「{{tag}}」",
+  "practiceSourceReadFailed": "原题读取失败，仍可查看交卷时的试题和作答。",
   "followUp": {
     "stem": "题目：",
     "options": "选项：",
@@ -811,9 +814,11 @@
     "citation": "题目引用：",
     "noAnswerFallback": "详见原题解析",
     "flashcardCreated": "已将该题加入闪卡复习队列",
+    "flashcardImageFailed": "图片读取或保存失败，未创建闪卡。请检查原图后重试。",
     "flashcardFailed": "转闪卡失败，请稍后重试",
     "errorTagSaved": "已标记错因：{{reason}}",
     "errorTagCleared": "已清除错因标记",
+    "errorTagChanged": "原题或错因已更改，未覆盖其他修改。请核对后重试。",
     "errorTagFailed": "错因保存失败，已恢复原选择。",
     "toFlashcardAction": "转闪卡",
     "errorTagGroup": "错因归因",

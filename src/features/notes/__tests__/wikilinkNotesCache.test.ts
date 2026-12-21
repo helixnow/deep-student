@@ -20,6 +20,8 @@ vi.mock('@/dstu', () => ({
 
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import { dstu } from '@/dstu';
+import { emitDstuFolderChange } from '@/dstu/folderEvents';
+import { addTypedEventListener } from '@/events/registry';
 import type { DstuWatchEvent } from '@/dstu/types';
 import {
   buildWikilinkPluginHostConfig,
@@ -244,5 +246,143 @@ describe('TTL guard, alias resolution, and precomputed autocomplete keys', () =>
     } finally {
       lowerSpy.mockRestore();
     }
+  });
+});
+
+describe('wikilink refresh races', () => {
+  const old = {
+    id: 'note_a', name: '代数', path: '/课程/note_a', type: 'note', updatedAt: 10,
+    metadata: { props: { aliases: 'LA' } },
+  } as const;
+  const second = { ...old, id: 'note_b', name: '平面', path: '/课程/note_b', metadata: { props: {} } };
+  const list = vi.mocked(notesDstuAdapter.listNotes);
+  const watch = () => vi.mocked(dstu.watch).mock.calls[0]![1] as (event: DstuWatchEvent) => void;
+
+  it('removes withdrawn aliases immediately and notifies mounted links while preserving sparse updates', async () => {
+    list.mockResolvedValue({ ok: true, value: [old] } as never);
+    await refreshWikilinkNotesCache({ force: true });
+    await vi.waitFor(() => expect(dstu.watch).toHaveBeenCalled());
+    const notify = vi.fn();
+    const dispose = addTypedEventListener('notes:wikilink-index-updated', notify);
+    try {
+      const changed = { ...old, metadata: { props: {} }, updatedAt: 11 };
+      watch()({ type: 'updated', path: old.path, node: changed as never });
+      expect(resolveWikilinkTarget('LA').noteId).toBeNull();
+      await flushMicrotasks();
+      expect(notify).toHaveBeenCalled();
+      watch()({ type: 'updated', path: old.path, node: {
+        ...old, updatedAt: 12, metadata: { props: { Alias: '线代', aliases: 'Algebra' } },
+      } as never });
+      watch()({ type: 'updated', path: old.path, node: { ...old, updatedAt: 13, metadata: undefined } as never });
+      expect(resolveWikilinkTarget('线代').noteId).toBe(old.id);
+      expect(resolveWikilinkTarget('Algebra').noteId).toBe(old.id);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('keeps moves, deletions and creations received while an old list response is in flight', async () => {
+    list.mockResolvedValue({ ok: true, value: [old, second] } as never);
+    await refreshWikilinkNotesCache({ force: true });
+    await vi.waitFor(() => expect(dstu.watch).toHaveBeenCalled());
+    let finish!: () => void;
+    list.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ok: true, value: [old, second] } as never);
+    }));
+    const pending = refreshWikilinkNotesCache({ force: true });
+    const moved = { ...old, path: '/新/note_a', updatedAt: 11, name: 'New name' };
+    watch()({ type: 'moved', path: moved.path, oldPath: old.path, node: moved as never });
+    watch()({ type: 'deleted', path: second.path });
+    watch()({ type: 'created', path: '/note_c', node: {
+      ...second, path: '/note_c', id: 'note_c', name: '新建',
+    } as never });
+    finish();
+    await pending;
+    expect(resolveWikilinkTarget('新/New name').noteId).toBe(old.id);
+    expect(resolveWikilinkTarget('平面').noteId).toBeNull();
+    expect(resolveWikilinkTarget('新建').noteId).toBe('note_c');
+    expect(resolveWikilinkTarget('/New name').noteId).toBeNull();
+  });
+
+  it.each([false, true])('merges a bare-ID metadata save with a folder listing (explicit move: %s)', async (explicitMove) => {
+    list.mockResolvedValue({ ok: true, value: [old] } as never);
+    await refreshWikilinkNotesCache({ force: true });
+    await vi.waitFor(() => expect(dstu.watch).toHaveBeenCalled());
+    const moved = { ...old, path: '/新/note_a' };
+    // A folder-only move is visible in the listing. An explicit move event
+    // can arrive after the listing was taken, so that listing is stale.
+    list.mockResolvedValueOnce({ ok: true, value: [explicitMove ? old : moved] } as never);
+    const pending = refreshWikilinkNotesCache({ force: true });
+    if (explicitMove) {
+      watch()({ type: 'moved', path: moved.path, oldPath: old.path, node: moved as never });
+    }
+    watch()({ type: 'updated', path: '/note_a', node: {
+      ...old, path: '/note_a', metadata: { props: { alias: '新别名' } }, updatedAt: 12,
+    } as never });
+    expect(resolveWikilinkTarget(explicitMove ? '新/代数' : '课程/代数').noteId).toBe(old.id);
+    expect(resolveWikilinkTarget('新别名').noteId).toBe(old.id);
+    await pending;
+    expect(resolveWikilinkTarget('课程/代数').noteId).toBeNull();
+    expect(resolveWikilinkTarget('新/代数').noteId).toBe(old.id);
+    expect(resolveWikilinkTarget('LA').noteId).toBeNull();
+    expect(resolveWikilinkTarget('新别名').noteId).toBe(old.id);
+  });
+
+  it('keeps the real folder on bare-ID saves and the title on sparse move events', async () => {
+    list.mockResolvedValue({ ok: true, value: [old] } as never);
+    await refreshWikilinkNotesCache({ force: true });
+    await vi.waitFor(() => expect(dstu.watch).toHaveBeenCalled());
+    const notify = vi.fn();
+    const dispose = addTypedEventListener('notes:wikilink-index-updated', notify);
+    try {
+      watch()({ type: 'updated', path: '/note_a', node: { ...old, path: '/note_a', updatedAt: 11 } as never });
+      expect(resolveWikilinkTarget('课程/代数').noteId).toBe(old.id);
+      expect(notify).not.toHaveBeenCalled();
+      watch()({ type: 'moved', path: '/新/note_a', node: {
+        ...old, name: old.id, path: '/新/note_a', metadata: undefined,
+      } as never });
+      expect(resolveWikilinkTarget('新/代数').noteId).toBe(old.id);
+      expect(resolveWikilinkTarget('课程/代数').noteId).toBeNull();
+      expect(resolveWikilinkTarget('LA').noteId).toBe(old.id);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('coalesces folder table notifications and re-reads descendants after a stale listing', async () => {
+    vi.useFakeTimers();
+    try {
+      list.mockResolvedValue({ ok: true, value: [old] } as never);
+      await refreshWikilinkNotesCache({ force: true });
+      let finish!: () => void;
+      list.mockClear().mockImplementationOnce(() => new Promise((resolve) => {
+        finish = () => resolve({ ok: true, value: [old] } as never);
+      })).mockResolvedValue({ ok: true, value: [{ ...old, path: '新/note_a' }] } as never);
+      const pending = refreshWikilinkNotesCache({ force: true });
+      emitDstuFolderChange({ kind: 'item-moved', itemType: 'note', itemId: old.id });
+      emitDstuFolderChange({ kind: 'folder-renamed' });
+      await vi.advanceTimersByTimeAsync(3100);
+      finish();
+      await pending;
+      await flushMicrotasks();
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(resolveWikilinkTarget('新/代数').noteId).toBe(old.id);
+      emitDstuFolderChange({ kind: 'items-reordered' });
+      emitDstuFolderChange({ kind: 'item-moved', itemType: 'file', itemId: 'file_one' });
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(list).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not commit a partial library when the next page fails', async () => {
+    list.mockResolvedValueOnce({ ok: true, value: [second] } as never);
+    await refreshWikilinkNotesCache({ force: true });
+    list.mockResolvedValueOnce({ ok: true, value: makePage(0, PAGE_SIZE) } as never)
+      .mockResolvedValueOnce({ ok: false, error: new Error('offline') } as never);
+    await refreshWikilinkNotesCache({ force: true });
+    expect(resolveWikilinkTarget('平面').noteId).toBe(second.id);
+    expect(resolveWikilinkTarget('Note 1').resolved).toBe(false);
   });
 });

@@ -3,6 +3,9 @@ import type { ContextRef } from '../../context/types';
 
 export type QueuedMessageStatus = 'pending' | 'steering' | 'failed' | 'draft';
 
+/** The session closed before local commit. The draft already owns the files and text. */
+export class RetiredDraftError extends Error {}
+
 export interface QueuedMessage {
   id: string;
   content: string;

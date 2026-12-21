@@ -365,7 +365,7 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
   it('keeps deadlines and ordinary study materials out of fresh kernels even without L1/L2', async () => {
     const event = { folder: '经历/时间节点', title: 'Quiz 截止日期', content: '我的 Quiz 截止周五中午 12:00' };
     current = await setupMemoryHost({
-      memoryDecision: () => JSON.stringify({ facts: [event], activities: [] }),
+      memoryDecision: () => JSON.stringify({ facts: [{...event, decision:'retain', evidence:[event.content]}], activities: [] }),
     });
     const { host } = current;
     const service = serviceOf(host);
@@ -526,17 +526,17 @@ describe('RFC-001 M1: MemoryProvider, HardRules, Frozen <memory_kernel>, and His
     expect(delta).toContain('【已作废/撤回，立即停止执行】');
     expect(delta).toContain('【Day1口头禅：稳扎稳打】');
 
-    // Transient one-off filter check
-    const { filterTransientCandidates } = await import('../src/auto-extractor.ts');
-    const kept = filterTransientCandidates(
-      [
-        { title: '幽默风格偏好', content: '用户喜欢用打油诗改写数学概念', folder: '偏好' },
-        { title: '英文缩写偏好', content: '用户偏好中文括注英文缩写', folder: '偏好' },
-        { title: '临时自习安排', content: '今天临时改去图书馆', folder: '日程' },
-        { title: 'One-off schedule', content: 'temporary schedule override tonight', folder: 'Schedule' },
-      ],
-      '以后英文缩写都要括注中文。对了，帮我把贝叶斯定理改写成打油诗，就这一次搞笑一下。',
-    );
+    // One-off intent is now an explicit model decision.
+    const { groundedResponse } = await import('../src/extraction-evidence.ts');
+    const { parseExtractionResponseFull } = await import('../src/auto-extractor.ts');
+    const user = '以后英文缩写都要括注中文。对了，帮我把贝叶斯定理改写成打油诗，就这一次搞笑一下。';
+    const raw = JSON.stringify({facts:[
+      { title:'幽默风格偏好', content:'用户喜欢用打油诗改写数学概念', decision:'skip' },
+      { title:'英文缩写偏好', content:'用户偏好中文括注英文缩写', decision:'retain',evidence:['以后英文缩写都要括注中文'] },
+      { title:'临时自习安排', content:'今天临时改去图书馆', decision:'skip' },
+      { title:'One-off schedule', content:'temporary schedule override tonight', decision:'skip' },
+    ]});
+    const kept = parseExtractionResponseFull(groundedResponse(raw,[user],user,'extraction')).candidates;
     expect(kept.map(c => c.title)).toEqual(['英文缩写偏好']);
   });
 

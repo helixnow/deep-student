@@ -496,21 +496,21 @@ export function insertReviewLog(
 export type ExistingLogLookup =
   | { kind: 'missing' }
   | { kind: 'soft_deleted' }
-  | { kind: 'replay'; logId: string; scheduledDays: number; dueMs: number };
+  | { kind: 'replay'; logId: string; scheduledDays: number; dueMs: number; createdAt: string | null };
 
 export function loadExistingLog(db: SqlExecutor, logId: string, stateId: string, rating: number, trialV7 = false): ExistingLogLookup {
   try {
     const deleted = db.get('SELECT 1 AS present FROM fsrs_review_logs WHERE id = ?1 AND deleted_at IS NOT NULL LIMIT 1', [logId]);
     if (deleted) return { kind: 'soft_deleted' };
-    const row = db.get<{ id: string; cardStateId: string; rating: number; scheduledDays: number; dueMs: number }>(
-      `SELECT id, card_state_id AS cardStateId, rating, scheduled_days AS scheduledDays, due_after_ms AS dueMs
+    const row = db.get<{ id: string; cardStateId: string; rating: number; scheduledDays: number; dueMs: number; createdAt: string | null }>(
+      `SELECT id, card_state_id AS cardStateId, rating, scheduled_days AS scheduledDays, due_after_ms AS dueMs, created_at AS createdAt
        FROM fsrs_review_logs WHERE id = ?1 AND deleted_at IS NULL`, [logId]);
     if (!row) return { kind: 'missing' };
     if (String(row.cardStateId) !== stateId) throw appError('Conflict', 'client op id belongs to a different card state');
     if (Number(row.rating) !== rating) throw appError('Conflict', 'client op id was committed with a different rating');
     const latest = latestActiveLogId(db, stateId, trialV7);
     if (latest !== logId) throw appError('Conflict', 'client op id is stale and is no longer the latest rating');
-    return { kind: 'replay', logId, scheduledDays: Number(row.scheduledDays), dueMs: Number(row.dueMs) };
+    return { kind: 'replay', logId, scheduledDays: Number(row.scheduledDays), dueMs: Number(row.dueMs), createdAt: row.createdAt };
   } catch (e) {
     if (e instanceof Error && 'value' in e) throw e;
     throw appError('Database', `查询 fsrs_review_logs 失败: ${errorText(e)}`);
@@ -579,10 +579,12 @@ export function softDeleteLog(db: SqlExecutor, logId: string, stateId: string, n
   } catch (e) { throw appError('Database', `软删除已撤销复习日志失败: ${errorText(e)}`); }
 }
 
-function loadSiblingNoteIdentity(
+type SiblingNote = { taskId: string; noteKey: string } | null;
+
+export function loadSiblingNoteIdentity(
   db: SqlExecutor,
   ankiCardId: string,
-): { taskId: string; noteKey: string } | null {
+): SiblingNote {
   let note: { taskId: string; noteKey: string | null } | undefined;
   try {
     note = db.get<{ taskId: string; noteKey: string | null }>(`SELECT task_id AS taskId,
@@ -596,11 +598,10 @@ function loadSiblingNoteIdentity(
 }
 
 export function burySiblings(
-  db: SqlExecutor, state: FsrsCardState, buryNew: boolean, buryReview: boolean,
-  nowMs: number, nextDayStart: number, nowRfc: string,
+  db: SqlExecutor, note: SiblingNote, stateId: string, buryNew: boolean, buryReview: boolean,
+  nextDayStart: number, nowRfc: string,
 ): string[] {
   if (!buryNew && !buryReview) return [];
-  const note = loadSiblingNoteIdentity(db, state.ankiCardId);
   if (note === null) return [];
   let siblings: { id: string }[];
   try {
@@ -612,7 +613,7 @@ export function burySiblings(
         AND json_valid(a.extra_fields_json)
         AND COALESCE(CAST(json_extract(a.extra_fields_json, '$.AnkiNoteId') AS TEXT),
                      json_extract(a.extra_fields_json, '$._note_key')) = ?6`,
-    [note.taskId, state.id, nextDayStart, buryNew ? 1 : 0, buryReview ? 1 : 0, note.noteKey]);
+    [note.taskId, stateId, nextDayStart, buryNew ? 1 : 0, buryReview ? 1 : 0, note.noteKey]);
   } catch (e) { throw appError('Database', `查询兄弟卡失败: ${errorText(e)}`); }
   const ids = siblings.map(row => String(row.id));
   for (const id of ids) {
@@ -622,6 +623,31 @@ export function burySiblings(
     } catch (e) { throw appError('Database', `埋藏兄弟卡失败: ${errorText(e)}`); }
   }
   return ids;
+}
+
+// Undo and idempotent replay both identify this rating's siblings by the
+// original log timestamp. A later manual bury has a different updated_at.
+const REVIEW_BURIED_SIBLINGS = `
+  SELECT s.id FROM fsrs_card_states s
+  INNER JOIN anki_cards a ON a.id = s.anki_card_id
+  WHERE a.task_id = ?2
+    AND s.id != ?3
+    AND s.deleted_at IS NULL
+    AND a.deleted_at IS NULL
+    AND s.buried_until_ms IS NOT NULL
+    AND s.updated_at = ?4
+    AND json_valid(a.extra_fields_json)
+    AND COALESCE(CAST(json_extract(a.extra_fields_json, '$.AnkiNoteId') AS TEXT),
+                 json_extract(a.extra_fields_json, '$._note_key')) = ?5`;
+
+export function buriedSiblingsAtStamp(
+  db: SqlExecutor, note: SiblingNote, stateId: string, createdAt: string | null, nowMs: number,
+): string[] {
+  if (note === null || createdAt === null) return [];
+  try {
+    return db.all<{ id: string }>(`${REVIEW_BURIED_SIBLINGS} AND s.buried_until_ms > ?1`,
+      [nowMs, note.taskId, stateId, createdAt, note.noteKey]).map(row => String(row.id));
+  } catch (e) { throw appError('Database', `查询兄弟卡失败: ${errorText(e)}`); }
 }
 
 /** 撤销最近一次评分时，仅解埋由该次评分同一时间戳埋藏的同笔记兄弟卡。 */
@@ -641,17 +667,7 @@ export function unburySiblingsForUndo(
           updated_at = ?1,
           local_version = COALESCE(local_version, 0) + 1
       WHERE id IN (
-        SELECT s.id FROM fsrs_card_states s
-        INNER JOIN anki_cards a ON a.id = s.anki_card_id
-        WHERE a.task_id = ?2
-          AND s.id != ?3
-          AND s.deleted_at IS NULL
-          AND a.deleted_at IS NULL
-          AND s.buried_until_ms IS NOT NULL
-          AND s.updated_at = ?4
-          AND json_valid(a.extra_fields_json)
-          AND COALESCE(CAST(json_extract(a.extra_fields_json, '$.AnkiNoteId') AS TEXT),
-                       json_extract(a.extra_fields_json, '$._note_key')) = ?5
+        ${REVIEW_BURIED_SIBLINGS}
       )`,
     [nowRfc, note.taskId, stateId, logCreatedAt, note.noteKey]).changes;
   } catch (e) { throw appError('Database', `撤销解埋兄弟卡失败: ${errorText(e)}`); }

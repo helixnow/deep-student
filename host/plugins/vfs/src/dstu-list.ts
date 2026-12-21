@@ -1,4 +1,6 @@
 /** dstu/handlers.rs `dstu_list`, `dstu_list_deleted` and handler_utils/list_helpers.rs. */
+import { isInternalMemoryVfsName } from '../../../../contracts/memory-vfs.ts';
+import { listKeysWithConn, type ListKey } from '../repository/dstu-list.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import { rustTrim, utf8ByteLength, compareUtf8 } from '../../../platform/util/portable.ts';
 import { parseRfc3339 } from '../../../platform/time/index.ts';
@@ -24,8 +26,9 @@ import {
 import { buildSimpleResourcePath } from './paths.ts';
 import type { VfsFolderItem } from './folder-types.ts';
 import {
+  buildFolderPathWithConn,
   folderExistsWithConn,
-  listAllAssignedItemIdsWithConn,
+  listAllFoldersWithConn,
   listFoldersByParentWithConn,
   listItemsByFolderWithConn,
 } from '../repository/folders.ts';
@@ -36,31 +39,17 @@ import {
 import type { StudySpaceMount } from '../../vfs-repos/api.ts';
 import { getResourcePathWithConn } from '../repository/locations.ts';
 import {
-  getEssaySessionWithConn,
-  getEssayWithConn,
-  getExamWithConn,
-  getFileWithConn,
   getFolderWithConn,
-  getMindmapWithConn,
-  getNoteWithConn,
-  getTextbookWithConn,
-  getTranslationWithConn,
+  getListedResourcesWithConn,
   listDeletedEssaySessionsWithConn,
   listDeletedExamsWithConn,
   listDeletedNotesWithConn,
   listDeletedTextbooksWithConn,
   listDeletedTranslationsWithConn,
-  listEssaySessionsWithConn,
-  listExamsWithConn,
   listFavoriteItemsWithConn,
-  listFilesByTypeWithConn,
-  listMindmapsWithConn,
-  listNotesWithConn,
-  listTextbooksWithConn,
-  listTranslationsWithConn,
+  parseStringArray,
   type NoteListLog,
 } from '../repository/resources.ts';
-import { buildFolderPathWithConn } from '../repository/folders.ts';
 
 export interface DstuListDeps {
   readonly database: VfsDatabase;
@@ -102,7 +91,7 @@ function sortNodes(results: DstuNode[], sortBy: string | undefined, sortOrder: s
       : field === 'createdAt'
         ? left.createdAt - right.createdAt
         : left.updatedAt - right.updatedAt;
-    return ascending ? cmp : -cmp;
+    return (ascending ? cmp : -cmp) || compareRustStrings(left.id, right.id);
   });
 }
 
@@ -122,170 +111,155 @@ function nodeTypeOfFilter(value: DstuNodeType | null | undefined): DstuNodeType 
   return typeof value === 'string' ? dstuNodeTypeFromString(value) : undefined;
 }
 
-function itemTypeToNodeType(itemType: string): DstuNodeType | undefined {
-  return itemTypeToDstuNodeType(itemType);
+type ListConnection = ReturnType<VfsDatabase['getConnSafe']>;
+
+// Preserve the Rust whitespace/byte rule as well as the Markdown variants
+// recognized by Finder. Ordinary notes under a user memory root remain visible.
+function hiddenName(name: string): boolean {
+  return name.includes('__') && (isMemorySystemHiddenName(name) || isInternalMemoryVfsName(name));
 }
 
-function fetchResourceAsDstuNode(
-  deps: DstuListDeps,
-  conn: ReturnType<VfsDatabase['getConnSafe']>,
-  item: Pick<VfsFolderItem, 'itemId' | 'itemType'>,
-): DstuNode | undefined {
-  switch (item.itemType) {
-    case 'note': {
-      const note = getNoteWithConn(conn, item.itemId);
-      return note === undefined ? undefined : noteToDstuNode(note);
+function hiddenFolderIds(conn: ListConnection): Set<string> {
+  const folders = listAllFoldersWithConn(conn);
+  const children = new Map<string, string[]>();
+  const hidden = new Set<string>();
+  for (const folder of folders) {
+    if (hiddenName(folder.title)) hidden.add(folder.id);
+    if (folder.parentId) {
+      const ids = children.get(folder.parentId) ?? [];
+      ids.push(folder.id);
+      children.set(folder.parentId, ids);
     }
-    case 'textbook': {
-      const textbook = getTextbookWithConn(conn, item.itemId);
-      return textbook === undefined ? undefined : textbookToDstuNode(textbook);
-    }
-    case 'exam': {
-      const exam = getExamWithConn(conn, item.itemId);
-      return exam === undefined ? undefined : examToDstuNode(exam);
-    }
-    case 'translation': {
-      const translation = getTranslationWithConn(conn, item.itemId);
-      return translation === undefined ? undefined : translationToDstuNode(translation);
-    }
-    case 'essay': {
-      const essay = getEssayWithConn(conn, item.itemId);
-      if (essay !== undefined) return essayToDstuNode(essay);
-      const session = getEssaySessionWithConn(conn, item.itemId);
-      return session === undefined ? undefined : sessionToDstuNode(session);
-    }
-    case 'image':
-    case 'file': {
-      const file = getFileWithConn(conn, item.itemId);
-      return file === undefined ? undefined : fileToDstuNode(file);
-    }
-    case 'mindmap': {
-      const mindmap = getMindmapWithConn(conn, item.itemId);
-      return mindmap === undefined ? undefined : mindmapToDstuNode(mindmap);
-    }
-    default:
-      return undefined;
   }
+  // Set iteration includes newly added descendants and terminates on cycles.
+  for (const id of hidden) {
+    for (const child of children.get(id) ?? []) hidden.add(child);
+  }
+  return hidden;
 }
 
-/** `list_resources_by_type_with_folder_path` (list_helpers.rs:21-251). */
+function requiredNoteTags(options: DstuListOptions): string[] {
+  return (options.tags ?? []).map(tag => rustTrim(tag).toLowerCase()).filter(Boolean);
+}
+
+function matchesTags(tags: string[], required: string[]): boolean {
+  const normalized = new Set(tags.map(tag => rustTrim(tag).toLowerCase()));
+  return required.every(tag => normalized.has(tag));
+}
+
+type ListItem = Pick<VfsFolderItem, 'itemId' | 'itemType'>;
+
+// A legacy image mount and a file membership can refer to the same files row.
+function membershipKey(item: ListItem): string {
+  const type = item.itemType === 'image' || item.itemType === 'textbook' ? 'file' : item.itemType;
+  return `${type}:${item.itemId}`;
+}
+
+function listedNodes(conn: ListConnection, items: readonly ListItem[]) {
+  const rows = getListedResourcesWithConn(conn, items);
+  return ({ itemId, itemType }: ListItem): DstuNode | undefined => {
+    switch (itemType) {
+      case 'note': {
+        const note = rows.notes.get(itemId);
+        return note && noteToDstuNode(note);
+      }
+      case 'textbook': {
+        const book = rows.textbooks.get(itemId);
+        return book && textbookToDstuNode(book);
+      }
+      case 'exam': {
+        const exam = rows.exams.get(itemId);
+        return exam && examToDstuNode(exam);
+      }
+      case 'translation': {
+        const translation = rows.translations.get(itemId);
+        return translation && translationToDstuNode(translation);
+      }
+      case 'essay': {
+        const essay = rows.essays.get(itemId);
+        if (essay) return essayToDstuNode(essay);
+        const session = rows.sessions.get(itemId);
+        return session && sessionToDstuNode(session);
+      }
+      case 'image':
+      case 'file': {
+        const file = rows.files.get(itemId);
+        return file && fileToDstuNode(file);
+      }
+      case 'mindmap': {
+        const mindmap = rows.mindmaps.get(itemId);
+        return mindmap && mindmapToDstuNode(mindmap);
+      }
+      default:
+        return undefined;
+    }
+  };
+}
+
+function listPaths(conn: ListConnection) {
+  const paths = new Map<string, string>();
+  return (item: ListItem & { folderId: string | null }): string => {
+    if (!item.folderId) return item.itemId;
+    // The location API has special rules for legacy prefixes and file aliases.
+    if (item.itemType !== 'note' || !item.itemId.startsWith('note_')) {
+      return getResourcePathWithConn(conn, item.itemId);
+    }
+    const path = paths.get(item.folderId) ?? buildFolderPathWithConn(conn, item.folderId);
+    paths.set(item.folderId, path);
+    return `${path}/${item.itemId}`;
+  };
+}
+
+function listByType(
+  deps: DstuListDeps,
+  type: DstuNodeType,
+  options: DstuListOptions,
+  unassigned: boolean,
+): DstuNode[] {
+  const conn = deps.database.getConnSafe();
+  const limit = options.limit ?? (unassigned || type === 'mindmap' ? Infinity : options.getLimit());
+  if (limit === 0) return [];
+  const hidden = unassigned ? new Set<string>() : hiddenFolderIds(conn);
+  const required = requiredNoteTags(options);
+  const page: ListKey[] = [];
+  let skip = options.getOffset();
+  for (const key of listKeysWithConn(conn, type, options, unassigned, deps.log)) {
+    if (hiddenName(key.name) || (key.folderId && hidden.has(key.folderId))) continue;
+    if (required.length && !matchesTags(parseStringArray(key.tags), required)) continue;
+    if (skip > 0) {
+      skip--;
+      continue;
+    }
+    page.push(key);
+    if (page.length >= limit) break;
+  }
+
+  const items = page.map(key => ({ itemType: type, itemId: key.id, folderId: key.folderId }));
+  const nodeFor = listedNodes(conn, items);
+  const results: DstuNode[] = [];
+  const pathFor = listPaths(conn);
+  for (const item of items) {
+    const node = nodeFor(item);
+    if (!node) continue;
+    if (!unassigned) node.path = pathFor(item);
+    results.push(node);
+  }
+  return results;
+}
+
 export function listResourcesByTypeWithFolderPath(
   deps: DstuListDeps,
   typeFilter: DstuNodeType,
   options: DstuListOptions,
 ): DstuNode[] {
-  const limit = options.getLimit();
-  const offset = options.getOffset();
-  const conn = deps.database.getConnSafe();
-  const results: DstuNode[] = [];
-  const withPath = (node: DstuNode, id: string): void => {
-    node.path = getResourcePathWithConn(conn, id);
-    results.push(node);
-  };
-
-  switch (typeFilter) {
-    case 'note': {
-      const requiredTags = (options.tags ?? [])
-        .map(tag => rustTrim(tag).toLowerCase())
-        .filter(tag => tag !== '');
-      if (requiredTags.length === 0) {
-        for (const note of listNotesWithConn(conn, options.search, limit, offset, deps.log)) {
-          withPath(noteToDstuNode(note), note.id);
-        }
-        return results;
-      }
-
-      const pageSize = Math.min(Math.max(limit, 50), 200);
-      let skipped = 0;
-      let pageOffset = 0;
-      let rounds = 0;
-      for (;;) {
-        const notes = listNotesWithConn(conn, options.search, pageSize, pageOffset, deps.log);
-        if (notes.length === 0) break;
-        for (const note of notes) {
-          const noteTags = new Set(note.tags.map(tag => rustTrim(tag).toLowerCase()));
-          if (!requiredTags.every(tag => noteTags.has(tag))) continue;
-          if (skipped < offset) {
-            skipped += 1;
-            continue;
-          }
-          withPath(noteToDstuNode(note), note.id);
-          if (results.length >= limit) break;
-        }
-        if (results.length >= limit) break;
-        pageOffset += pageSize;
-        rounds += 1;
-        if (rounds > 10_000) break;
-      }
-      return results;
-    }
-    case 'textbook': {
-      for (const textbook of listTextbooksWithConn(conn, limit, offset)) {
-        withPath(textbookToDstuNode(textbook), textbook.id);
-      }
-      return results;
-    }
-    case 'exam': {
-      for (const exam of listExamsWithConn(conn, options.search, limit, offset)) {
-        withPath(examToDstuNode(exam), exam.id);
-      }
-      return results;
-    }
-    case 'translation': {
-      for (const translation of listTranslationsWithConn(conn, options.search, limit, offset)) {
-        withPath(translationToDstuNode(translation), translation.id);
-      }
-      return results;
-    }
-    case 'essay': {
-      for (const session of listEssaySessionsWithConn(conn, limit, offset)) {
-        withPath(sessionToDstuNode(session), session.id);
-      }
-      return results;
-    }
-    case 'image': {
-      for (const file of listFilesByTypeWithConn(conn, 'image', limit, offset)) {
-        withPath(fileToDstuNode(file), file.id);
-      }
-      return results;
-    }
-    case 'file': {
-      // Include both 'document' (vfs_upload_file) and 'file' (dstu_create) rows so
-      // Office/document imports created via either path are consistently listed.
-      const seen = new Set<string>();
-      const windowSize = limit + offset;
-      const merged = [
-        ...listFilesByTypeWithConn(conn, 'document', windowSize, 0),
-        ...listFilesByTypeWithConn(conn, 'file', windowSize, 0),
-      ]
-        .filter(file => {
-          if (seen.has(file.id)) return false;
-          seen.add(file.id);
-          return true;
-        })
-        .sort((left, right) => compareRustStrings(right.updatedAt, left.updatedAt));
-      const page = offset > 0 ? merged.slice(offset, offset + limit) : merged.slice(0, limit);
-      for (const file of page) {
-        withPath(fileToDstuNode(file), file.id);
-      }
-      return results;
-    }
-    case 'mindmap': {
-      for (const mindmap of listMindmapsWithConn(conn)) {
-        withPath(mindmapToDstuNode(mindmap), mindmap.id);
-      }
-      return results;
-    }
-    default:
-      return results;
-  }
+  return listByType(deps, typeFilter, options, false);
 }
 
 function listRoot(deps: DstuListDeps, options: DstuListOptions): DstuNode[] {
   const conn = deps.database.getConnSafe();
   const results: DstuNode[] = [];
-
   for (const folder of listFoldersByParentWithConn(conn, null)) {
+    if (hiddenName(folder.title)) continue;
     results.push(withNodeTimestamps(
       createFolderNode(folder.id, folder.title, folder.title),
       folder.createdAt,
@@ -293,54 +267,22 @@ function listRoot(deps: DstuListDeps, options: DstuListOptions): DstuNode[] {
     ));
   }
 
-  for (const item of listItemsByFolderWithConn(conn, null)) {
-    const node = fetchResourceAsDstuNode(deps, conn, item);
-    if (node !== undefined) results.push(node);
+  const items = listItemsByFolderWithConn(conn, null);
+  const nodeFor = listedNodes(conn, items);
+  for (const item of items) {
+    const node = nodeFor(item);
+    if (node && !hiddenName(node.name)) results.push(node);
   }
 
-  const assigned = listAllAssignedItemIdsWithConn(conn);
-  for (const note of listNotesWithConn(conn, null, 1000, 0, deps.log)) {
-    if (!assigned.has(note.id)) results.push(noteToDstuNode(note));
+  // Keep the historical root order (folders, explicit members, then unassigned
+  // resources by kind). Files are already covered by the textbook query.
+  const end = options.limit == null ? Infinity : options.getOffset() + options.limit;
+  for (const type of ['note', 'textbook', 'exam', 'translation', 'essay', 'mindmap'] as const) {
+    if (results.length >= end) break;
+    const section = listByType(deps, type, DstuListOptions.from({ limit: end - results.length }), true);
+    for (const node of section) results.push(node);
   }
-  for (const textbook of listTextbooksWithConn(conn, 1000, 0)) {
-    if (!assigned.has(textbook.id)) results.push(textbookToDstuNode(textbook));
-  }
-  for (const exam of listExamsWithConn(conn, null, 1000, 0)) {
-    if (!assigned.has(exam.id)) results.push(examToDstuNode(exam));
-  }
-  for (const translation of listTranslationsWithConn(conn, null, 1000, 0)) {
-    if (!assigned.has(translation.id)) results.push(translationToDstuNode(translation));
-  }
-  for (const session of listEssaySessionsWithConn(conn, 1000, 0)) {
-    if (!assigned.has(session.id)) results.push(sessionToDstuNode(session));
-  }
-  return results;
-}
-
-function fetchMountedResourceAsDstuNode(
-  deps: DstuListDeps,
-  conn: ReturnType<VfsDatabase['getConnSafe']>,
-  mount: StudySpaceMount,
-): DstuNode | undefined {
-  switch (mount.itemType) {
-    case 'image':
-    case 'file': {
-      const file = getFileWithConn(conn, mount.itemId);
-      if (file === undefined || (file.deletedAt !== undefined && file.deletedAt !== null)) {
-        return undefined;
-      }
-      return fileToDstuNode(file);
-    }
-    case 'textbook': {
-      const textbook = getTextbookWithConn(conn, mount.itemId);
-      if (textbook === undefined) return undefined;
-      const deletedAt = (textbook as { deletedAt?: string | null }).deletedAt;
-      if (deletedAt !== undefined && deletedAt !== null) return undefined;
-      return textbookToDstuNode(textbook);
-    }
-    default:
-      return fetchResourceAsDstuNode(deps, conn, mount);
-  }
+  return paginate(results, options.limit ?? results.length, options.getOffset());
 }
 
 function attachMountMetadata(
@@ -373,7 +315,7 @@ function listFolder(deps: DstuListDeps, folderId: string, options: DstuListOptio
 
   for (const subFolder of listFoldersByParentWithConn(conn, folderId)) {
     seen.add(`folder:${subFolder.id}`);
-    if (isMemorySystemHiddenName(subFolder.title)) continue;
+    if (hiddenName(subFolder.title)) continue;
     results.push(withNodeTimestamps(
       createFolderNode(subFolder.id, `${folderPath}/${subFolder.title}`, subFolder.title),
       subFolder.createdAt,
@@ -381,30 +323,30 @@ function listFolder(deps: DstuListDeps, folderId: string, options: DstuListOptio
     ));
   }
 
-  for (const item of listItemsByFolderWithConn(conn, folderId)) {
-    seen.add(`${item.itemType}:${item.itemId}`);
-    if (item.itemType === 'textbook') seen.add(`file:${item.itemId}`);
-    if (item.itemType === 'file') seen.add(`textbook:${item.itemId}`);
-    if (typeFilter !== undefined) {
-      const nodeType = itemTypeToNodeType(item.itemType);
-      if (nodeType !== undefined && nodeType !== typeFilter) continue;
-    }
-    const node = fetchResourceAsDstuNode(deps, conn, item);
+  const items = listItemsByFolderWithConn(conn, folderId);
+  const mounts = safeListFolderMountsWithConn(conn, folderId);
+  const matchesType = (item: ListItem) =>
+    typeFilter === undefined || itemTypeToDstuNodeType(item.itemType) === typeFilter;
+  const nodeFor = listedNodes(conn, [...items, ...mounts].filter(matchesType));
+  for (const item of items) {
+    if (!matchesType(item)) continue;
+    seen.add(membershipKey(item));
+    const node = nodeFor(item);
     if (node === undefined) continue;
-    if (isMemorySystemHiddenName(node.name)) continue;
+    if (hiddenName(node.name)) continue;
     results.push(node);
   }
 
-  for (const mount of safeListFolderMountsWithConn(conn, folderId)) {
-    const key = `${mount.itemType}:${mount.itemId}`;
+  for (const mount of mounts) {
+    if (!matchesType(mount)) continue;
+    const key = membershipKey(mount);
     if (seen.has(key)) continue;
     seen.add(key);
 
     if (mount.itemType === 'folder') {
-      if (typeFilter !== undefined && typeFilter !== 'folder') continue;
       if (!folderExistsWithConn(conn, mount.itemId)) continue;
       const mountedFolder = getFolderWithConn(conn, mount.itemId);
-      if (mountedFolder === undefined || isMemorySystemHiddenName(mountedFolder.title)) continue;
+      if (mountedFolder === undefined || hiddenName(mountedFolder.title)) continue;
       const folderNode = withNodeTimestamps(
         createFolderNode(mountedFolder.id, `${folderPath}/${mountedFolder.title}`, mountedFolder.title),
         mountedFolder.createdAt,
@@ -418,12 +360,8 @@ function listFolder(deps: DstuListDeps, folderId: string, options: DstuListOptio
       continue;
     }
 
-    if (typeFilter !== undefined) {
-      const nodeType = itemTypeToNodeType(mount.itemType);
-      if (nodeType !== undefined && nodeType !== typeFilter) continue;
-    }
-    const node = fetchMountedResourceAsDstuNode(deps, conn, mount);
-    if (node === undefined || isMemorySystemHiddenName(node.name)) continue;
+    const node = nodeFor(mount);
+    if (node === undefined || hiddenName(node.name)) continue;
     const canonicalFolderId = getCanonicalFolderIdForItemWithConn(conn, mount.itemType, mount.itemId);
     results.push(
       attachMountMetadata(node, mount, {
@@ -452,34 +390,31 @@ export function listCommand(
     if (opts.isFavorite === true) {
       const conn = deps.database.getConnSafe();
       const results: DstuNode[] = [];
-      for (const item of listFavoriteItemsWithConn(conn)) {
-        const node = fetchResourceAsDstuNode(deps, conn, item);
-        if (!node || isMemorySystemHiddenName(node.name) || !isFavoriteMetadata(node)) continue;
+      const items = listFavoriteItemsWithConn(conn);
+      const nodeFor = listedNodes(conn, items);
+      const hidden = hiddenFolderIds(conn);
+      const pathFor = listPaths(conn);
+      const required = requiredNoteTags(opts);
+      for (const item of items) {
+        if (item.folderId && hidden.has(item.folderId)) continue;
+        const node = nodeFor(item);
+        if (!node || hiddenName(node.name) || !isFavoriteMetadata(node)) continue;
         if (typeFilter && node.type !== typeFilter) continue;
-        node.path = getResourcePathWithConn(conn, item.itemId);
+        if (required.length && !matchesTags((node.metadata as { tags?: string[] }).tags ?? [], required)) continue;
+        node.path = pathFor(item);
         results.push(node);
       }
       sortNodes(results, opts.sortBy ?? undefined, opts.sortOrder ?? undefined);
       return paginate(results, opts.limit ?? results.length, opts.getOffset());
     }
 
-    if (typeFilter !== undefined && (isRoot || opts.folderId === undefined)) {
-      return listResourcesByTypeWithFolderPath(deps, typeFilter, opts)
-        .filter(node => !isMemorySystemHiddenName(node.name));
-    }
-
-    let results: DstuNode[];
     if (isRoot) {
-      return listRoot(deps, opts);
-    } else if (folderId !== undefined) {
-      results = listFolder(deps, folderId, opts);
-    } else if (typeFilter !== undefined) {
-      results = listResourcesByTypeWithFolderPath(deps, typeFilter, opts);
-    } else {
-      results = [];
+      return typeFilter === undefined
+        ? listRoot(deps, opts)
+        : listResourcesByTypeWithFolderPath(deps, typeFilter, opts);
     }
 
-    results = results.filter(node => !isMemorySystemHiddenName(node.name));
+    const results = listFolder(deps, folderId, opts);
     sortNodes(results, opts.sortBy ?? undefined, opts.sortOrder ?? undefined);
     return paginate(results, opts.getLimit(), opts.getOffset());
   });

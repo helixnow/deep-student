@@ -37,7 +37,7 @@ import {
 } from '../../core/liquidGlassAppearanceStore';
 
 const { invokeMock, startDraggingMock, toggleMaximizeMock } = vi.hoisted(() => ({
-  invokeMock: vi.fn(async () => [] as unknown),
+  invokeMock: vi.fn<(cmd: string, args?: unknown) => Promise<unknown>>(async () => []),
   startDraggingMock: vi.fn(async () => undefined),
   toggleMaximizeMock: vi.fn(async () => undefined),
 }));
@@ -580,6 +580,9 @@ describe('formatMenuBarClock', () => {
 
 describe('StatusBar 时钟与今日日程', () => {
   it('时钟显示当前日期时间，点击开合日程 flyout', async () => {
+    // The agenda commands return arrays. The flashcard fixture { due: 0 } is a read error here.
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'todo_list_lists' || cmd === 'todo_list_all_pending' ? [] : { due: 0 });
     render(<StatusBar />);
     const clock = screen.getByTestId('wb-menubar-clock');
     // 与 formatMenuBarClock 同源（避免跨分钟边界的偶发不一致，只断言时间样式）

@@ -53,8 +53,11 @@ const toolLimitEventHandler: EventHandler = {
       blockId,
       content: '', // Will be updated in onEnd when content arrives
       onContinue: async () => {
-        store.clearBlockingInteraction();
-        await store.continueMessage(messageId);
+        // The bridge attaches the block to its variant after onStart returns.
+        const message = store.getMessage(messageId);
+        const owner = message?.variants?.find(v => v.blockIds.includes(blockId));
+        if (!message || (!owner && (message.variants?.length || !message.blockIds.includes(blockId)))) return;
+        await store.continueMessage(messageId, owner?.id);
       },
     });
 

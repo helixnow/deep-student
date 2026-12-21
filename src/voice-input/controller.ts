@@ -21,6 +21,7 @@ export interface VoiceInputControllerDeps {
   getProvider?: (providerId: string) => VoiceInputProvider | null;
   createRecorderSession?: (options: {
     onLevel: (level: number) => void;
+    onError: () => void;
     pcmWav?: boolean;
     signal?: AbortSignal;
   }) => Promise<VoiceRecorderSession>;
@@ -98,6 +99,7 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
   let recording: {
     session: VoiceRecorderSession;
     target: VoiceInputTarget | null;
+    draftUnchanged?: () => boolean;
     config: VoiceInputRuntimeConfig;
     provider: VoiceInputProvider;
   } | null = null;
@@ -105,8 +107,8 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
   let timeoutId: number | null = null;
   let recordingStartedAt = 0;
   let heldKeys: Set<string> | null = null;
-  // 请求权限时尚未录音。保留本次请求，避免重入并让取消传递到采集层。
-  let pendingStart: AbortController | null = null;
+  // One lifetime covers permission, capture, recorder finalization and transcription.
+  let activeRequest: AbortController | null = null;
   const listeners = new Set<() => void>();
 
   const emit = () => {
@@ -131,6 +133,7 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
 
   const resetToIdle = (errorCode: string | null = state.errorCode) => {
     clearTimers();
+    activeRequest = null;
     heldKeys = null;
     setState({
       phase: 'idle',
@@ -175,6 +178,8 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
   const applyTranscript = async (
     payload: RecordedAudioPayload,
     target: VoiceInputTarget | null,
+    signal: AbortSignal,
+    draftUnchanged?: () => boolean,
     settings = config,
     provider = getProvider(settings)
   ) => {
@@ -201,6 +206,7 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
 
     try {
       const result = await provider.transcribeOnce({
+        signal,
         blob: payload.blob,
         mimeType: payload.mimeType,
         providerId: settings.assignedModel.providerId!,
@@ -210,6 +216,7 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
         prompt: buildVoiceInputPrompt(settings),
         durationMs: payload.durationMs,
       });
+      if (signal.aborted) return;
       const transcript = result.text?.trim() ?? '';
       if (!transcript) {
         deps.notifications?.show('warning', 'empty-transcript');
@@ -227,22 +234,31 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
         // 历史保存失败时仍可插入或手动复制本次转写。
       });
 
-      if (getTarget() !== target) {
-        deps.notifications?.show('info', 'target-changed', { transcript });
-        resetToIdle('target-changed');
-        return;
+      let inserted = false;
+      try {
+        if (getTarget() === target && target.isAvailable?.() !== false && (!draftUnchanged || draftUnchanged())) {
+          inserted = await target.insertTranscript(transcript, settings.insertMode);
+        }
+      } catch {
+        // A closing editor can reject the write after recognition has succeeded.
       }
-      await target.insertTranscript(transcript, settings.insertMode);
-      resetToIdle(null);
+      if (signal.aborted) return;
+      if (!inserted) {
+        deps.notifications?.show('info', 'target-changed', { transcript });
+      }
+      resetToIdle(inserted ? null : 'target-changed');
     } catch (error) {
-      const code = getErrorCode(error);
+      if (signal.aborted) return;
+      const failure = getErrorCode(error);
+      // "timeout" in the UI announces that capture stopped and transcription began.
+      const code = failure === 'timeout' ? 'network-failed' : failure;
       notify(code);
       resetToIdle(code);
     }
   };
 
   const startRecording = async () => {
-    if (state.phase !== 'idle' || pendingStart) {
+    if (state.phase !== 'idle' || activeRequest) {
       return;
     }
 
@@ -262,10 +278,16 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
       return;
     }
 
-    const request = new AbortController();
-    pendingStart = request;
     // 在权限请求前确定输入目标和转写服务。配置变更只作用于下一次录音。
     const target = getTarget();
+    if (target?.isAvailable?.() === false) {
+      notify('no-active-target');
+      resetToIdle('no-active-target');
+      return;
+    }
+    const draftUnchanged = target?.captureDraftGuard?.();
+    const request = new AbortController();
+    activeRequest = request;
     const settings = config;
     const assignment = settings.assignedModel;
     const deepseekAsr = assignment.status === 'ready' && assignment.providerId === 'deepseek'
@@ -275,7 +297,14 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
       const session = await (deps.createRecorderSession ?? startBrowserVoiceRecording)({
         signal: request.signal,
         onLevel: (level) => {
-          if (!request.signal.aborted) setState({ level });
+          if (request === activeRequest && recording) setState({ level });
+        },
+        onError: () => {
+          if (request !== activeRequest) return;
+          request.abort();
+          recording = null;
+          resetToIdle('recording-unavailable');
+          notify('recording-unavailable');
         },
         ...(deepseekAsr ? { pcmWav: true } : {}),
       });
@@ -283,8 +312,7 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
         await session.cancel();
         return;
       }
-      pendingStart = null;
-      recording = { session, target, config: settings, provider };
+      recording = { session, target, draftUnchanged, config: settings, provider };
       recordingStartedAt = Date.now();
       setState({ phase: 'recording', awaitingMicrophone: false, elapsedMs: 0, level: 0, errorCode: null });
 
@@ -299,7 +327,6 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
     } catch (error) {
       // 取消后迟到的拒绝也不能覆盖用户已经发起的下一次录音。
       if (request.signal.aborted) return;
-      pendingStart = null;
       const code = getErrorCode(error);
       notify(code);
       resetToIdle(code);
@@ -307,24 +334,27 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
   };
 
   const stopRecording = async () => {
-    if (!recording) {
+    if (!recording || !activeRequest) {
       return;
     }
 
-    const { session, target, config: settings, provider } = recording;
+    const { signal } = activeRequest;
+    const { session, target, draftUnchanged, config: settings, provider } = recording;
     recording = null;
     clearTimers();
     setState({ phase: 'transcribing', level: 0, errorCode: null });
 
     try {
       const payload = await session.stop();
+      if (signal.aborted) return;
       if (!payload) {
         deps.notifications?.show('warning', 'empty-transcript');
         resetToIdle('empty-transcript');
         return;
       }
-      await applyTranscript(payload, target, settings, provider);
+      await applyTranscript(payload, target, signal, draftUnchanged, settings, provider);
     } catch (error) {
+      if (signal.aborted) return;
       const code = getErrorCode(error);
       notify(code);
       resetToIdle(code);
@@ -347,9 +377,16 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
       setState({ hotkey: config.hotkey });
     },
     async applyTranscript(payload: RecordedAudioPayload) {
-      await applyTranscript(payload, getTarget());
+      if (activeRequest) return;
+      const target = getTarget();
+      activeRequest = new AbortController();
+      await applyTranscript(payload, target, activeRequest.signal, target?.captureDraftGuard?.());
     },
     async toggleRecording() {
+      if (state.awaitingMicrophone) {
+        await this.cancelRecording();
+        return;
+      }
       if (state.phase === 'recording') {
         await stopRecording();
         return;
@@ -366,39 +403,30 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
     async stopHoldRecording() {
       if (state.phase === 'recording') {
         await stopRecording();
-      } else if (pendingStart) {
+      } else if (state.awaitingMicrophone) {
         await this.cancelRecording();
       }
     },
     async cancelRecording() {
-      heldKeys = null;
-      if (pendingStart) {
-        pendingStart.abort();
-        pendingStart = null;
-        resetToIdle(null);
-        return;
-      }
-      if (!recording) {
-        return;
-      }
-
-      const { session } = recording;
+      if (!activeRequest) return;
+      const session = recording?.session;
       recording = null;
-      clearTimers();
+      activeRequest.abort();
+      resetToIdle(null);
       try {
-        await session.cancel();
-      } finally {
-        resetToIdle(null);
+        await session?.cancel();
+      } catch {
+        // No late error from a discarded recording should reset the next one.
       }
     },
     handleHotkeyKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && (pendingStart || recording)) {
+      if (event.key === 'Escape' && activeRequest) {
         event.preventDefault();
         event.stopPropagation();
         void this.cancelRecording();
         return;
       }
-      if (eventTargetsUnrelatedEditable(event)) {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || eventTargetsUnrelatedEditable(event)) {
         return;
       }
 
@@ -427,7 +455,7 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
         event.preventDefault();
         return;
       }
-      if (state.phase !== 'idle' || pendingStart) {
+      if (state.phase !== 'idle' || activeRequest) {
         event.preventDefault();
         event.stopPropagation();
         return;
@@ -462,7 +490,7 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps = {}) 
     },
     handleWindowBlur() {
       heldKeys = null;
-      if (recording || pendingStart) {
+      if (recording || state.awaitingMicrophone) {
         void this.cancelRecording();
       }
     },

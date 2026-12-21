@@ -17,6 +17,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import type { TranslateTextStreamCommandResult } from '../../contracts/ipc/generated/L02-llm-manager';
 import { getErrorMessage } from '../utils/errorUtils';
 import { useTranslationStreamBridge, type TranslationStreamPhase } from './translationStreamBridge';
 
@@ -85,6 +86,8 @@ export interface TranslationStreamState {
   currentTranslationId: string | null; // 当前翻译记录的ID
   /** 后端回报的检测语言（协议扩展点，后端未实现时恒为 null） */
   detectedLang: string | null;
+  /** 只在原文仍与请求一致时使用检测结果 */
+  detectedSource: string | null;
   /** 译文是否为取消/出错后残留的部分结果 */
   isPartialResult: boolean;
 }
@@ -115,6 +118,13 @@ let translationSessionCounter = 0;
 // 同 key 双实例（分屏同一资源）时先卸载的一方不清掉后发布者的快照
 let streamBridgeOwnerCounter = 0;
 
+function countTranslationText(text: string) {
+  return {
+    charCount: Array.from(text).length,
+    wordCount: text.match(/[^\p{White_Space}]+/gu)?.length ?? 0,
+  };
+}
+
 function createTranslationSessionId(): string {
   translationSessionCounter += 1;
   const rand =
@@ -133,6 +143,7 @@ const INITIAL_STATE: TranslationStreamState = {
   wordCount: 0,
   currentTranslationId: null,
   detectedLang: null,
+  detectedSource: null,
   isPartialResult: false,
 };
 
@@ -219,6 +230,23 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
     settleRef.current = null;
   }, [teardownTransport]);
 
+  // 终态可能先于首帧到达，也可能补回丢失的分段。按最终正文计算与宿主一致的码点数和词数。
+  const finishWithText = useCallback((text: string, completed: boolean, error: string | null = null, id: string | null = null) => {
+    const detectedLang = detectedLangRef.current;
+    accumulatedTextRef.current = text;
+    finishSession();
+    safeSetState((prev) => ({
+      ...INITIAL_STATE,
+      detectedSource: prev.detectedSource,
+      translatedText: text,
+      ...countTranslationText(text),
+      detectedLang,
+      isPartialResult: !completed && text.length > 0,
+      currentTranslationId: id,
+      error,
+    }));
+  }, [finishSession, safeSetState]);
+
   /**
    * 将累计译文批量写入 state（每帧最多一次）
    */
@@ -293,8 +321,25 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
           safeSetState(() => ({
             ...INITIAL_STATE,
             isTranslating: true,
+            detectedSource: request.text,
             sessionId,
           }));
+
+          const complete = (text: string, translationId: string | null) => {
+            if (!/[^\p{White_Space}]/u.test(text)) {
+              const message = t('translation:errors.translate_failed');
+              finishWithText(accumulatedTextRef.current, false, message);
+              fail(new Error(message));
+              return;
+            }
+            finishWithText(text, true, null, translationId);
+            settle({ outcome: 'completed', translatedText: text, translationId });
+          };
+          const cancelled = () => {
+            const partialText = accumulatedTextRef.current;
+            finishWithText(partialText, false);
+            settle({ outcome: 'cancelled', translatedText: partialText });
+          };
 
           // 滑动超时：单一定时器，到点检查最后活动时间
           const armIdleTimeout = (delay: number) => {
@@ -308,20 +353,20 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
               }
               console.error('[TranslationStream] Translation timed out');
               const message = t('translation:errors.timeout');
-              finishSession();
-              safeSetState((prev) => ({
-                ...prev,
-                isTranslating: false,
-                translatedText: accumulatedTextRef.current,
-                error: message,
-                sessionId: null,
-                isPartialResult: accumulatedTextRef.current.length > 0,
-              }));
+              const sentToHost = !isStartingRef.current;
+              finishWithText(accumulatedTextRef.current, false, message);
+              if (sentToHost) {
+                void invoke('cancel_stream', { streamEventName: `translation_stream_${sessionId}` }).catch((error) => {
+                  console.warn('[TranslationStream] Failed to cancel timed out stream:', error);
+                });
+              }
               fail(new Error(message));
             }, delay);
           };
 
           try {
+            // An interrupted event bridge may never acknowledge the subscription.
+            armIdleTimeout(TRANSLATION_TIMEOUT_MS);
             const unlisten = await listen<TranslationStreamEvent>(
               `translation_stream_${sessionId}`,
               (event) => {
@@ -356,21 +401,7 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
                 }
 
                 if (payload.type === 'complete') {
-                  // complete 事件携带的全量文本为权威结果
-                  const finalText = payload.translated_text ?? accumulatedTextRef.current;
-                  accumulatedTextRef.current = finalText;
-                  const translationId = payload.id ?? null;
-                  finishSession();
-                  safeSetState((prev) => ({
-                    ...prev,
-                    isTranslating: false,
-                    translatedText: finalText,
-                    sessionId: null,
-                    currentTranslationId: translationId,
-                    detectedLang: detected ?? detectedLangRef.current ?? prev.detectedLang,
-                    isPartialResult: false,
-                  }));
-                  settle({ outcome: 'completed', translatedText: finalText, translationId });
+                  complete(payload.translated_text ?? accumulatedTextRef.current, payload.id ?? null);
                   return;
                 }
 
@@ -380,31 +411,12 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
                     t('translation:errors.model_not_configured'),
                     t('translation:errors.translate_failed'),
                   );
-                  finishSession();
-                  safeSetState((prev) => ({
-                    ...prev,
-                    isTranslating: false,
-                    translatedText: accumulatedTextRef.current,
-                    error: message,
-                    sessionId: null,
-                    isPartialResult: accumulatedTextRef.current.length > 0,
-                  }));
+                  finishWithText(accumulatedTextRef.current, false, message);
                   fail(new Error(message));
                   return;
                 }
 
-                if (payload.type === 'cancelled') {
-                  const partialText = accumulatedTextRef.current;
-                  finishSession();
-                  safeSetState((prev) => ({
-                    ...prev,
-                    isTranslating: false,
-                    translatedText: partialText,
-                    sessionId: null,
-                    isPartialResult: partialText.length > 0,
-                  }));
-                  settle({ outcome: 'cancelled', translatedText: partialText });
-                }
+                if (payload.type === 'cancelled') cancelled();
               }
             );
 
@@ -421,9 +433,9 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
 
             unlistenRef.current = unlisten;
             isStartingRef.current = false;
-            armIdleTimeout(TRANSLATION_TIMEOUT_MS);
+            lastActivityAtRef.current = Date.now();
 
-            await invoke('translate_text_stream', {
+            const response = await invoke<TranslateTextStreamCommandResult>('translate_text_stream', {
               request: {
                 text: request.text,
                 src_lang: request.src_lang,
@@ -436,10 +448,17 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
               },
             });
 
-            // invoke 正常返回但终态事件尚未到达（事件投递与 invoke 返回可能乱序）：
-            // 宽限期后以累计文本作为完成结果兜底，保证 Promise 必定 settle。
-            // 宽限期内仍有 chunk 到达说明流尚未排空，顺延而非中途误判完成
+            // 正文事件可能投递失败。命令回执本身也携带终态，null 表示取消。
             if (!settled && isActiveRef.current && currentSessionIdRef.current === sessionId) {
+              if (response === null) {
+                cancelled();
+                return;
+              }
+              if (response?.session_id === sessionId && typeof response.translated_text === 'string') {
+                complete(response.translated_text, response.id);
+                return;
+              }
+              // 兼容仅发送事件的旧宿主。等候乱序终态，缺少确认时不能把增量当完整译文。
               const armGraceTimer = (delay: number) => {
                 graceTimerRef.current = setTimeout(() => {
                   graceTimerRef.current = null;
@@ -449,17 +468,9 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
                     armGraceTimer(POST_INVOKE_GRACE_MS - sinceLastEvent);
                     return;
                   }
-                  console.warn('[TranslationStream] invoke resolved without terminal event, settling with accumulated text');
-                  const finalText = accumulatedTextRef.current;
-                  finishSession();
-                  safeSetState((prev) => ({
-                    ...prev,
-                    isTranslating: false,
-                    translatedText: finalText,
-                    sessionId: null,
-                    isPartialResult: false,
-                  }));
-                  settle({ outcome: 'completed', translatedText: finalText, translationId: null });
+                  const message = t('translation:errors.stream_incomplete');
+                  finishWithText(accumulatedTextRef.current, false, message);
+                  fail(new Error(message));
                 }, delay);
               };
               armGraceTimer(POST_INVOKE_GRACE_MS);
@@ -473,22 +484,14 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
                 t('translation:errors.model_not_configured'),
                 t('translation:errors.translate_failed'),
               );
-              finishSession();
-              safeSetState((prev) => ({
-                ...prev,
-                isTranslating: false,
-                translatedText: accumulatedTextRef.current,
-                error: friendlyMessage,
-                sessionId: null,
-                isPartialResult: accumulatedTextRef.current.length > 0,
-              }));
+              finishWithText(accumulatedTextRef.current, false, friendlyMessage);
               fail(friendlyMessage === rawMessage ? error : new Error(friendlyMessage));
             }
           }
         })().catch(reject);
       });
     },
-    [finishSession, safeSetState, scheduleFlush, t]
+    [finishSession, finishWithText, safeSetState, scheduleFlush, t]
   );
 
   /**
@@ -505,23 +508,19 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
 
     const partialText = accumulatedTextRef.current;
     const settleFn = settleRef.current?.settle;
-    finishSession();
-    safeSetState((prev) => ({
-      ...prev,
-      isTranslating: false,
-      translatedText: partialText,
-      sessionId: null,
-      isPartialResult: partialText.length > 0,
-    }));
+    const sentToHost = !isStartingRef.current;
+    finishWithText(partialText, false);
     settleFn?.({ outcome: 'cancelled', translatedText: partialText });
 
+    // While listen() is pending there is no host request to consume a cancel marker.
+    if (!sentToHost) return;
     const streamEventName = `translation_stream_${currentSessionId}`;
     try {
       await invoke('cancel_stream', { streamEventName });
     } catch (error: unknown) {
       console.warn('[TranslationStream] Failed to cancel stream:', error);
     }
-  }, [finishSession, safeSetState]);
+  }, [finishWithText]);
 
   /**
    * 手动设置翻译文本（用于编辑后的保存 / 交换语言 / 清空）
@@ -529,11 +528,17 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
    */
   const setTranslatedText = useCallback((text: string) => {
     accumulatedTextRef.current = text;
-    safeSetState((prev) => ({
-      ...prev,
-      translatedText: text,
-      isPartialResult: false,
-    }));
+    safeSetState((prev) => {
+      if (prev.translatedText === text && !prev.error && !prev.isPartialResult) return prev;
+      return {
+        ...prev,
+        translatedText: text,
+        ...countTranslationText(text),
+        currentTranslationId: null,
+        error: null,
+        isPartialResult: false,
+      };
+    });
   }, [safeSetState]);
 
   /**
@@ -551,7 +556,7 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
    */
   const resetState = useCallback(() => {
     const sessionId = currentSessionIdRef.current;
-    const wasActive = isActiveRef.current;
+    const wasActive = isActiveRef.current && !isStartingRef.current;
     const settleFn = settleRef.current?.settle;
     finishSession();
     settleFn?.({ outcome: 'cancelled', translatedText: accumulatedTextRef.current });
@@ -573,7 +578,7 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
     return () => {
       isMountedRef.current = false;
       const sessionId = currentSessionIdRef.current;
-      if (sessionId && isActiveRef.current) {
+      if (sessionId && isActiveRef.current && !isStartingRef.current) {
         const streamEventName = `translation_stream_${sessionId}`;
         invoke('cancel_stream', { streamEventName }).catch((err) => {
           console.warn('[TranslationStream] 组件卸载时取消流失败:', err);
@@ -595,14 +600,16 @@ export function useTranslationStream(options?: UseTranslationStreamOptions) {
 
   useEffect(() => {
     if (!publishKey) return;
-    // 阶段语义：error 终态 > 流式中 > 有结果的终态 > 初始空闲
+    // 取消后仍可显示预览，只有已确认正文才算完成。
     const phase: TranslationStreamPhase = state.error
       ? 'error'
       : state.isTranslating
         ? 'streaming'
-        : state.translatedText || state.currentTranslationId
-          ? 'done'
-          : 'idle';
+        : state.isPartialResult
+          ? 'partial'
+          : state.translatedText || state.currentTranslationId
+            ? 'done'
+            : 'idle';
     useTranslationStreamBridge.getState().actions.publish(
       publishKey,
       {

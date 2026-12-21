@@ -60,7 +60,7 @@ export interface UseSettingsConfigDeps {
   refreshVendors: (() => Promise<void>) | undefined;
   refreshProfiles: (() => Promise<void>) | undefined;
   refreshApiConfigsFromBackend: () => Promise<void>;
-  persistAssignments: (a: ModelAssignments) => Promise<void>;
+  persistAssignments: (a: ModelAssignments, base?: ModelAssignments) => Promise<void>;
   saving: boolean;
   setSaving: (v: boolean) => void;
   t: TFunction;
@@ -98,9 +98,9 @@ export interface UseSettingsVendorStateDeps {
   loading: boolean;
   upsertVendor: (v: VendorConfig) => Promise<VendorConfig>;
   upsertModelProfile: (p: ModelProfile) => Promise<ModelProfile>;
-  deleteModelProfile: (id: string) => Promise<void>;
-  persistAssignments: (a: ModelAssignments) => Promise<void>;
-  persistModelProfiles: (profiles: ModelProfile[]) => Promise<void>;
+  deleteModelProfile: (id: string, confirmed?: ModelProfile) => Promise<void>;
+  persistAssignments: (a: ModelAssignments, base?: ModelAssignments) => Promise<void>;
+  persistModelProfiles: (profiles: ModelProfile[], base?: ModelProfile[]) => Promise<void>;
   persistVendors?: (vendors: VendorConfig[]) => Promise<void>;
   closeRightPanel: () => void;
   refreshVendors: (() => Promise<void>) | undefined;
@@ -110,7 +110,7 @@ export interface UseSettingsVendorStateDeps {
   setScreenPosition: (v: ScreenPosition) => void;
   setRightPanelType: (v: SettingsRightPanelType) => void;
   activeTab: string;
-  deleteVendorById: (id: string) => Promise<void>;
+  deleteVendorById: (id: string, confirmed?: VendorConfig) => Promise<void>;
 }
 
 export interface UseMcpEditorSectionDeps {

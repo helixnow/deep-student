@@ -41,6 +41,9 @@ export interface DockContextMenuProps {
 
 export function DockContextMenu({ typeId, children }: DockContextMenuProps) {
   const { t } = useTranslation();
+  // The Dock has one entry per registered app. Preserve its accessible
+  // label across remounts and keep it distinct from the trigger ID.
+  const labelId = `wb-dock-label-${encodeURIComponent(typeId)}`;
   const pinned = useDockPinned();
   const isPinned = pinned.includes(typeId);
 
@@ -79,9 +82,11 @@ export function DockContextMenu({ typeId, children }: DockContextMenuProps) {
       <AppMenuTrigger asChild>{children}</AppMenuTrigger>
       <AppMenuContent
         width={224}
+        aria-labelledby={labelId}
         className="wb-dockmenu"
         data-testid="wb-dock-context-menu"
       >
+        <span hidden id={labelId}>{appLabel}</span>
         <DockMenuRows dock={dock} />
       </AppMenuContent>
     </AppMenu>

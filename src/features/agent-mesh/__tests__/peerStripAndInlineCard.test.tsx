@@ -417,6 +417,13 @@ describe('InlineExternalTurnCard, PeerExchangeStrip & SessionMeshStreamSection',
       expect(dispatched).toHaveLength(1);
       expect(dispatched[0]?.content).toContain('Codex CLI');
       expect(dispatched[0]?.content).toContain('src/raft/log.ts');
+      expect(dispatched[0]?.appendToDraft).toBe(true);
+
+      const addToOwnDraft = vi.fn();
+      rerender(<SessionMeshStreamSection sessionId="sess-native" onAddToInput={addToOwnDraft} />);
+      fireEvent.click(screen.getByTestId('mesh-turn-diff-explain-btn'));
+      expect(addToOwnDraft).toHaveBeenCalledWith(dispatched[0].content);
+      expect(dispatched).toHaveLength(1);
     } finally {
       off();
     }

@@ -13,7 +13,7 @@ const {
   getActiveTodoSummaryApiMock,
 } = vi.hoisted(() => ({
   updateTodoItemApiMock: vi.fn(),
-  listTodoItemsApiMock: vi.fn(async () => []),
+  listTodoItemsApiMock: vi.fn(async (): Promise<TodoItem[]> => []),
   listTodayItemsApiMock: vi.fn(async () => []),
   listOverdueItemsApiMock: vi.fn(async () => []),
   getTodoCountsSnapshotApiMock: vi.fn(async () => null),
@@ -110,6 +110,7 @@ const INBOX: TodoList = {
 describe('Todo due-date atomic save & reminder input (G12)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    updateTodoItemApiMock.mockReset();
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
       value: vi.fn().mockImplementation(() => ({
@@ -146,6 +147,31 @@ describe('Todo due-date atomic save & reminder input (G12)', () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it('keeps the same lead time moving a shortcut into and out of a skipped hour without moving custom reminders', async () => {
+    const initial = makeItem({ dueDate: '2026-03-07', dueTime: '03:10', reminder: '2026-03-07T02:55' });
+    let persisted = initial;
+    useTodoStore.setState({ items: [initial] });
+    listTodoItemsApiMock.mockImplementation(async () => [persisted]);
+    updateTodoItemApiMock.mockImplementation(async ({ dueDate, reminder }) => {
+      // The host recognizes the 15-minute wall-clock preset and otherwise preserves the previous reminder.
+      const fallback = persisted.reminder === persisted.dueDate + 'T02:55' ? dueDate + 'T02:55' : persisted.reminder;
+      persisted = { ...persisted, dueDate, reminder: reminder ?? fallback };
+      return persisted;
+    });
+    for (const dueDate of ['2026-03-08', '2026-03-09']) {
+      const deadline = new Date(dueDate + 'T03:10').getTime();
+      const writing = useTodoStore.getState().updateItem({ id: initial.id, dueDate });
+      expect(new Date(useTodoStore.getState().items[0].reminder!).getTime()).toBe(deadline - 900_000);
+      await writing;
+      expect(new Date(persisted.reminder!).getTime()).toBe(deadline - 900_000);
+    }
+    persisted = { ...persisted, reminder: '2026-03-07T18:30' };
+    useTodoStore.setState({ items: [persisted] });
+    await useTodoStore.getState().updateItem({ id: initial.id, dueDate: '2026-03-08' });
+    expect(updateTodoItemApiMock).toHaveBeenLastCalledWith({ id: initial.id, dueDate: '2026-03-08' });
+    expect(persisted.reminder).toBe('2026-03-07T18:30');
   });
 
   it('merges concurrent in-flight dueDate and dueTime updates so dueDate never reverts to 11/26', async () => {

@@ -7,6 +7,7 @@ import { createPaths } from '../../../platform/paths/index.ts';
 import qbank from '../index.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
 import { fakeMasteryService } from './support/mastery.ts';
+import { computeLearningStatistics } from '../src/enhanced-statistics.ts';
 import type {
   ActivityHeatmapPoint, CheckInCalendar, CreateQuestionParams, DailyPracticeResult, KnowledgePoint,
   KnowledgeStatsComparison, LearningTrendPoint, MockExamScoreCard, MockExamSession, Question,
@@ -264,6 +265,26 @@ describe('question_bank_service.rs statistics', () => {
       }) as KnowledgeStatsComparison;
       expect(comparison.current).toEqual(stats);
       expect(comparison.previous).toEqual([]);
+    } finally { await f.dispose(); }
+  });
+
+  it('counts a normalized tag once per live question and skips malformed legacy tag arrays', async () => {
+    const f = await fixture();
+    try {
+      const [one] = await createQuestions(f, 1, {
+        tags: ['', '\t', '　', '力', '力', ' 力　', '错因:计算失误', 'constructor'],
+      });
+      const [two, old] = await createQuestions(f, 2, { tags: ['力'] });
+      await submit(f, one!.id, 'B', false, 'wrong');
+      await submit(f, two!.id, 'A', true, 'right');
+      f.db.run("UPDATE questions SET tags='{old' WHERE id=?1", [old!.id]);
+      for (const exam_id of ['exam_1', null]) {
+        const rows = await f.host.invoke<KnowledgePoint[]>('qbank_get_knowledge_stats', { request: { exam_id } });
+        expect(rows.map(row => row.tag)).toEqual(['力', 'constructor']);
+        expect(rows[0]).toMatchObject({ total: 2, review: 1, in_progress: 1, correct_rate: 50 });
+      }
+      const summary = computeLearningStatistics({ vfs: f.db });
+      expect(summary.basic_stats?.tag_stats).toEqual({ 力: 2, '错因:计算失误': 1, constructor: 1 });
     } finally { await f.dispose(); }
   });
 

@@ -75,8 +75,14 @@ describe('MessageItem mobile actions source', () => {
     }));
     const more = screen.getByRole('button', { name: 'common:more' });
     if (compactMobile) {
-      expect(more).toHaveClass('!h-9', '!w-9', 'after:-inset-1');
       expect(screen.getAllByRole('button')).toHaveLength(3);
+      // The physical coarse-pointer target must fit without overlapping a neighbour.
+      for (const button of screen.getAllByRole('button')) {
+        expect(button).toHaveClass('!h-9', '!w-9',
+          '[@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
+          '[@media(pointer:coarse)]:min-w-[var(--touch-target-size)]');
+        expect(button).not.toHaveClass('after:-inset-1');
+      }
       expect(screen.queryByText('messageItem.actions.saveAsNote')).toBeNull();
       expect(screen.queryByLabelText('tokenUsage.title')).toBeNull();
     }

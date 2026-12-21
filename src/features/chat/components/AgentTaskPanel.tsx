@@ -98,6 +98,7 @@ import {
   type ArtifactKind,
 } from '../core/store/artifactRegistry';
 import { useArtifactRegistrySync } from './artifacts/useArtifactRegistrySync';
+import { useStreamPreferences } from './renderers/StreamPreferencesContext';
 import { extractGenerativeUIIntent } from '@/features/generative-ui/bridge/chatBlockBridge';
 import { GenerativeUIPanel } from '@/features/generative-ui/components/GenerativeUIPanel';
 import { resolveGenerativeUIChatActionHandlers } from '@/features/generative-ui/bridge/resolveGenerativeUIChatActionHandlers';
@@ -105,6 +106,8 @@ import { AnkiCardsBlock } from '../plugins/blocks/ankiCardsBlock';
 import {
   getSessionSnapshot,
   LazySwarmCapsuleBar,
+  observeMeshSession,
+  selectActiveExternalThreadForSession,
   useAgentMeshStore,
   useAgentMeshWorkbenchStore,
 } from '@/features/agent-mesh';
@@ -236,14 +239,24 @@ export const AgentTaskPanel: React.FC<Props> = ({
         s.swarmBySession[sessionId].status !== 'completed',
     ),
   );
-  const meshHostConnected = useAgentMeshStore((s) => s.hostBridgeConnected);
+  const { suspended = false } = useStreamPreferences();
+  const meshHostVersion = useAgentMeshStore((s) => s.hostBridgeConnected ? s.hostBridgeVersion : null);
+  const snapshotIssue = useAgentMeshStore((s) => {
+    if (!sessionId || !s.snapshotIssues[sessionId]) return undefined;
+    // Mesh is optional. A failed background read must not create a panel in an ordinary chat.
+    return hasActiveMeshOrSwarm || s.selectedCliBySession[sessionId] ||
+      selectActiveExternalThreadForSession(s, sessionId) ? s.snapshotIssues[sessionId] : undefined;
+  });
+  const meshRetrying = snapshotIssue === 'retrying' && meshHostVersion !== null;
+  const refreshMesh = useCallback(() => {
+    if (!sessionId || suspended || meshHostVersion === null) return;
+    void getSessionSnapshot(sessionId);
+    void useAgentMeshWorkbenchStore.getState().refreshSessionSnapshot(sessionId);
+  }, [sessionId, suspended, meshHostVersion]);
   useEffect(() => {
-    useAgentMeshWorkbenchStore.getState().setActiveSessionId(sessionId ?? null);
-    if (sessionId && meshHostConnected) {
-      void getSessionSnapshot(sessionId);
-      void useAgentMeshWorkbenchStore.getState().refreshSessionSnapshot(sessionId);
-    }
-  }, [meshHostConnected, sessionId]);
+    if (sessionId) return observeMeshSession(sessionId, suspended);
+  }, [sessionId, suspended]);
+  useEffect(refreshMesh, [refreshMesh]);
   const streaming = useStore(store, (s) => (s.activeBlockIds?.size ?? 0) > 0);
   const hasRuntimeActivity = useStore(store, (s) => getBlocksDigest(s.blocks).runtimeActivity);
   const todoBlocks = useStore(store, (s) => getBlocksDigest(s.blocks).todoBlocks);
@@ -556,7 +569,7 @@ export const AgentTaskPanel: React.FC<Props> = ({
   }, [has, streaming, steps, isSmallScreen]);
 
   const hasBuiltinPanelContent = has || hasRuntimeActivity || artifacts.length > 0;
-  if (!hasBuiltinPanelContent && !hasActiveMeshOrSwarm) return null;
+  if (!hasBuiltinPanelContent && !hasActiveMeshOrSwarm && !snapshotIssue) return null;
 
   const showSources = sources.length > 0;
   const showArtifacts = artifacts.length > 0;
@@ -580,10 +593,29 @@ export const AgentTaskPanel: React.FC<Props> = ({
       : t('agentPanel.environment'));
   // 折叠态正在执行时显示当前步骤；展开头部保持标题（测试锁定旧语义）
   const pillLabel = running ? running.description : baseLabel;
+  const meshLabel = snapshotIssue ? tr('agentMesh:mention.agentsSection', '编程与协同代理') : '';
 
   return (
     <div ref={ref} className={cn('w-full px-4 md:px-8 flex-shrink-0 pb-0', className)}>
       <div className="mx-auto max-w-[var(--chat-thread-max-w)]">
+        {snapshotIssue && (
+          <div className="flex min-w-0 items-center gap-2 text-caption text-muted-foreground">
+            <span role="status" className="min-w-0 [overflow-wrap:anywhere]">
+              {meshLabel} · {meshRetrying ? t('common:refreshing') : t('error.loadFailed')}
+            </span>
+            <DsButton
+              variant="ghost"
+              size="sm"
+              className="min-h-11 min-w-11 shrink-0"
+              aria-label={t('common.retryNamed', { name: meshLabel })}
+              aria-disabled={meshRetrying || undefined}
+              disabled={meshHostVersion === null}
+              onClick={meshRetrying ? undefined : refreshMesh}
+            >
+              {t('error.retry')}
+            </DsButton>
+          </div>
+        )}
         {hasActiveMeshOrSwarm && (
           <React.Suspense fallback={null}>
             <LazySwarmCapsuleBar sessionId={sessionId} />

@@ -170,7 +170,7 @@ describe('androidBackCoordinator · 产品注册点 source 契约', () => {
 
   it('AppMenu 打开时以 overlay 档注册返回键 handler', () => {
     expect(appMenuSource).toContain(
-      "import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';"
+      "import { registerBackHandler, BACK_PRIORITY } from '@/platform/navigation/backHandlers';"
     );
     // 打开时注册 + effect cleanup 注销（return registerBackHandler(...)）
     expect(appMenuSource).toMatch(

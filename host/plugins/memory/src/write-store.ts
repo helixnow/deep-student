@@ -6,6 +6,7 @@
  *
  * The facade remains on `MemoryServiceImpl`; this store owns the write logic.
  */
+import { reviseFactLines } from './fact-revision.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type {
   BatchOperationResult, MemoryPurpose, MemoryReadOutput, MemoryType, MemoryWriteOutput,
@@ -21,6 +22,8 @@ import {
   cacheResult, clearReservation, finalizeResult, getCachedResult, renewReservation, tryReserve, type Reservation,
 } from '../repository/idempotency.ts';
 import { markPending, markDisabled } from '../repository/vfs.ts';
+import { bindRequest, digestFields, titleMatches } from '../repository/write-guards.ts';
+import { authority, snapshotFact, verifyFact, verifyCandidate, type FactFence } from './fact-fence.ts';
 import { planFactWrite, type FactDecisionHost, type SmartWriteSource } from './fact-decision.ts';
 import type { MemoryDecisionResponse } from './llm-decision.ts';
 import type { VfsIndexService } from '../../vfs-index/api.ts';
@@ -59,7 +62,7 @@ function isPersonalLearnerFact(title: string, content: string): boolean {
   return PERSONAL_LEARNER_FACT_RE.test(`${title}\n${content}`);
 }
 
-function resolveFactHardRejectReason(title: string, content: string): string | null {
+export function resolveFactHardRejectReason(title: string, content: string): string | null {
   if (isTransientScheduleText(title, content)) {
     return '检测到仅限当天的临时日程安排，不写入长期核心记忆。';
   }
@@ -75,6 +78,8 @@ export interface WriteStoreHost {
   readonly vfsDatabase: DatabaseHandle;
   rootId(): string;
   activeWriteRootId(): string | null;
+  captureAuthority?(): string;
+  isNoteWritableInActiveScope?(noteId: string): boolean;
   inOuterTransaction(): boolean;
   provenanceTags(): string[];
   resolveReadNamespace(): ResolvedMemoryNamespace;
@@ -91,10 +96,12 @@ export interface WriteStoreHost {
   ensureNoteReadable(noteId: string): VfsNote;
   ensureNoteWritable(noteId: string): VfsNote;
   noteRelativeFolderPath(noteId: string, ownerRootId?: string | null): string;
+  inspectWriteFolder?(path: string | null | undefined): { id: string | null; pathKey: string };
   resolveWriteTargetFolderId(folderPath: string | null | undefined, strictMissing: boolean): string;
   validateFolderPath(path: string | null | undefined): void;
   isNoteInMemoryRoot(noteId: string, rootId: string): boolean;
   ensureFolder(rootId: string, path: string): string;
+  assertWriteFolder?(rootId: string, folderId: string): void;
   withDbOverride<T>(db: DatabaseHandle, fn: () => T): T;
 }
 
@@ -335,6 +342,7 @@ export class MemoryWriteStore {
     const targetId = targetFolderPath === '' ? ownerRootId : this.host.ensureFolder(ownerRootId, targetFolderPath);
     const updated = this.host.vfsDatabase.transaction(scope => (
       this.host.withDbOverride(scope as unknown as DatabaseHandle, () => {
+        this.host.assertWriteFolder?.(ownerRootId, targetId);
         this.host.ensureNoteWritable(noteId);
         const current = getNote(this.host.deps, scope, noteId);
         if (current === undefined) throw new Error(`MemoryNote not found: ${noteId}`);
@@ -380,7 +388,7 @@ export class MemoryWriteStore {
   async writeSmart(folderPath: string | null | undefined, title: string, content: string,
     memoryType: MemoryType, purpose: MemoryPurpose | null, idempotencyKey: string | null | undefined,
     source: 'handler' | 'tool_call' | 'auto_extract' = 'handler',
-    sessionId: string | null = null): Promise<SmartWriteOutput> {
+    sessionId: string | null = null, correctionContext?: string): Promise<SmartWriteOutput> {
     // Rust OpTimer starts before ensure_root_folder_id (service.rs:1750).
     const startedAt = performance.now();
     this.host.rootId();
@@ -393,11 +401,25 @@ export class MemoryWriteStore {
         reason: '内容为空，跳过写入', resourceId: null, downgraded: false };
     }
     const key = idempotencyKey?.trim();
+    const internal = key?.startsWith('auto_extract_v2:') || key?.startsWith('compaction_flush:')
+      || key?.startsWith('auto_extract_turn:');
+    if (internal && source !== 'auto_extract') {
+      throw new Error('Invalid argument: reserved memory receipt namespace');
+    }
+    if (source === 'auto_extract' && (this.host.config.isPrivacyMode()
+      || this.host.config.getAutoExtractFrequency?.() === 'off')) {
+      return { noteId: '', event: 'SKIPPED', isNew: false, confidence: 1, reason: '自动记忆已关闭',
+        resourceId: null, downgraded: false };
+    }
+    const auth = authority(this.host);
+    const guardedKey = !!key && !internal && this.host.captureAuthority !== undefined;
+    const fingerprint = digestFields([auth, source, sessionId, folderPath, title, content, memoryType, purpose]);
     let reservation: Reservation | undefined;
     if (key !== undefined && key !== '') {
       // Rust service.rs:1784-1795: allow the in-flight writer to finish, without holding a tx.
       for (let attempt = 0; attempt <= 20; attempt += 1) {
         const cached = getCachedResult(this.host.db, key);
+        if (guardedKey) bindRequest(this.host.db, 'request', key, fingerprint, cached !== undefined);
         if (cached !== undefined) return cached;
         reservation = tryReserve(this.host.db, key);
         if (reservation !== undefined) break;
@@ -408,14 +430,15 @@ export class MemoryWriteStore {
       }
     }
     try {
+      if (auth !== authority(this.host)) throw new Error('CONFLICT(memory.fact.authorization): 写入授权已变更');
       // The fact path must await retrieval/decision before opening the SQLite transaction.
       // Earlier filtering/explicit/privacy branches retain their Rust order and do no search.
       if (memoryType === 'fact' && content.trim().length > 0
         && !containsSensitivePattern(content) && !containsSensitivePattern(title)
         && codepointLength(content) <= CONTENT_LIMITS.fact
-        && resolveFactHardRejectReason(title, content) === null && !this.host.config.isPrivacyMode()) {
+        && (source !== 'handler' || resolveFactHardRejectReason(title, content) === null) && !this.host.config.isPrivacyMode()) {
         return await this.writeFactSmart(folderPath, title, content, purpose, source, sessionId,
-          startedAt, reservation);
+          startedAt, reservation, correctionContext);
       }
       if (reservation === undefined) {
         return this.writeSmartInner(folderPath, title, content, memoryType, purpose, source, sessionId,
@@ -474,7 +497,7 @@ export class MemoryWriteStore {
       this.host.auditWriteSmart(source, title, content, folderPath, output, sessionId, elapsedMs(startedAt));
       return output;
     }
-    if (memoryType === 'fact') {
+    if (memoryType === 'fact' && source === 'handler') {
       const reject = resolveFactHardRejectReason(title, content);
       if (reject !== null) {
         this.host.audit({ source, operation: 'write_smart', success: false, title, contentPreview: content,
@@ -502,14 +525,29 @@ export class MemoryWriteStore {
   /** Rust service.rs:1968-2429. Search/LLM outside the note+receipt transaction. */
   private async writeFactSmart(folderPath: string | null | undefined, title: string, content: string,
     purpose: MemoryPurpose | null, source: SmartWriteSource, sessionId: string | null,
-    startedAt: number, reservation: Reservation | undefined): Promise<SmartWriteOutput> {
-    const plan = await planFactWrite(this.host, title, content, folderPath, source, sessionId);
+    startedAt: number, reservation: Reservation | undefined, correctionContext?: string): Promise<SmartWriteOutput> {
+    const before = snapshotFact(this.host, folderPath, title);
+    if (reservation && this.host.captureAuthority && !reservation.key.startsWith('auto_extract_v2:')) {
+      bindRequest(this.host.db, 'before', reservation.key, before.stamp);
+    }
+    const plan = await planFactWrite(this.host, title, content, folderPath, source, sessionId, before, correctionContext);
     if (plan.kind === 'skip') {
-      finalizeResult(this.host.db, reservation, plan.output);
+      // A temporary outage is never a durable success or a permanent skip.
+      if (reservation) clearReservation(this.host.db, reservation);
       this.host.auditWriteSmart(source, title, content, folderPath, plan.output, sessionId, elapsedMs(startedAt));
       return plan.output;
     }
-    const { decision, similar } = plan;
+    verifyFact(this.host, before, title);
+    const { similar } = plan;
+    const decision = plan.decision;
+    if (reservation && this.host.captureAuthority && !reservation.key.startsWith('auto_extract_v2:')
+      && decision.event !== 'NONE') {
+      const target = decision.target_note_id;
+      bindRequest(this.host.db, 'candidate', reservation.key,
+        digestFields([decision.event, target, target ? plan.versions.get(target) : null, decision.replace_line, ...(decision.merged_line ? [decision.merged_line] : []),
+          ...(decision.updated_title ? [decision.updated_title] : []),
+          ...(decision.append_lines ? [null, ...decision.append_lines] : [])]));
+    }
     if (shouldDowngradeSmartMutation(decision.event, decision.confidence)) {
       const output: SmartWriteOutput = { noteId: similar[0]?.noteId ?? '', event: 'NONE',
         isNew: false, confidence: decision.confidence, resourceId: null, downgraded: true,
@@ -522,7 +560,7 @@ export class MemoryWriteStore {
     let output: SmartWriteOutput;
     try {
       output = await this.applyFactDecision(folderPath, title, content, purpose, source,
-        sessionId, decision, new Set(similar.map(hit => hit.noteId)), similar[0]?.noteId ?? '', reservation);
+        sessionId, decision, plan.versions, similar[0]?.noteId ?? '', reservation, before);
     } catch (error) {
       this.host.audit({ source, operation: 'write_smart', success: false, title, contentPreview: content,
         folder: folderPath ?? null, reason: errorText(error), sessionId, durationMs: elapsedMs(startedAt) });
@@ -550,12 +588,12 @@ export class MemoryWriteStore {
 
   /** Rust commit_idempotent_smart_mutation (1140-1181): sync mutation and receipt, one conn. */
   private commitFact(reservation: Reservation | undefined, mutation: () => SmartWriteOutput): SmartWriteOutput {
-    if (reservation === undefined) return mutation();
+    if (this.host.inOuterTransaction() && !reservation) return mutation();
     return this.host.vfsDatabase.transaction(tx => {
-      renewReservation(tx, reservation);
+      if (reservation) renewReservation(tx, reservation);
       return this.host.withDbOverride(tx as unknown as DatabaseHandle, () => {
         const output = mutation();
-        cacheResult(tx, reservation, output);
+        if (reservation) cacheResult(tx, reservation, output);
         return output;
       });
     }, { behavior: 'immediate' });
@@ -563,107 +601,87 @@ export class MemoryWriteStore {
 
   private async applyFactDecision(folderPath: string | null | undefined, title: string, content: string,
     purpose: MemoryPurpose | null, source: SmartWriteSource, sessionId: string | null,
-    decision: MemoryDecisionResponse, candidates: ReadonlySet<string>, firstNoteId: string,
-    reservation: Reservation | undefined): Promise<SmartWriteOutput> {
+    decision: MemoryDecisionResponse, candidates: ReadonlyMap<string, string>, firstNoteId: string,
+    reservation: Reservation | undefined, before: FactFence): Promise<SmartWriteOutput> {
     const provTags = this.host.provenanceTags();
-    const create = (event: string, reason: string): SmartWriteOutput => {
-      // Rust resolves folders before the idempotent mutation transaction (service.rs:1224).
-      const folderId = this.host.resolveWriteTargetFolderId(folderPath, true);
-      return this.commitFact(reservation, () => {
-        const note = createNote(this.host.deps, this.host.db,
-          { title, content, tags: [...new Set([...memoryTags('fact', purpose), ...provTags])] }, folderId);
-        if (reservation !== undefined) markPending(this.host.deps, this.host.db, note.resourceId);
-        else this.host.markPendingBestEffort(note.resourceId);
-        return { noteId: note.id, resourceId: note.resourceId, isNew: true, event,
-          confidence: decision.confidence, reason, downgraded: false };
-      });
-    };
-    if (decision.event === 'ADD') return create('ADD', decision.reason);
+    const decline = (reason: string): SmartWriteOutput => ({
+      noteId: '', event: 'NONE', isNew: false, confidence: decision.confidence,
+      reason, resourceId: null, downgraded: true,
+    });
     if (decision.event === 'NONE') {
       return { noteId: firstNoteId, event: 'NONE', isNew: false, confidence: decision.confidence,
         reason: decision.reason, resourceId: null, downgraded: false };
     }
+    if (before.matches.length > 1) return decline('目标不唯一，已暂缓写入');
     const target = decision.target_note_id;
-    if (target === null) return create('ADD', `${decision.event} 决策但无目标 ID，降级为 ADD`);
-    if (!candidates.has(target)) return create('ADD', `${decision.reason}（target_note_id 不在候选集中，降级为 ADD）`);
-    if (decision.event === 'DELETE') {
-      if (reservation === undefined) {
-        await this.delete(target, source, sessionId);
-        return create('DELETE', `${decision.reason}（已删除矛盾记忆 ${target}）`);
+    const add = decision.event === 'ADD';
+    const version = target === null ? undefined : candidates.get(target);
+    if (add && before.matches.length && (source === 'auto_extract'
+      || sameText(getNoteContent(this.host.deps, this.host.db, before.matches[0]!), content))) {
+      return decline('已有同名记忆，不自动新增第二条');
+    }
+    if (!add && (!target || !version || (before.matches.length && before.matches[0] !== target))) {
+      return decline('变更目标缺失或与已核验的候选不符');
+    }
+    // A ranked neighbor is not an authorization to edit another subject's memory.
+    if (!add && source === 'auto_extract' && (target !== before.matches[0] || decision.event === 'DELETE')) {
+      return decline('自动修改需要唯一同目录同名目标，删除替换需用户确认');
+    }
+    let removed: string | undefined;
+    const output = this.commitFact(reservation, () => {
+      verifyFact(this.host, before, title);
+      const folderId = this.host.resolveWriteTargetFolderId(folderPath, true);
+      if (before.folderId !== null && folderId !== before.folderId) {
+        throw new Error('CONFLICT(memory.fact.folder): 写入目录已变更');
       }
-      let deletedResourceId = '';
-      // Rust resolves the destination before the idempotent transaction.
-      this.host.ensureNoteWritable(target);
-      const replacementFolderId = this.host.resolveWriteTargetFolderId(folderPath, true);
-      const output = this.commitFact(reservation, () => {
-        const note = this.host.ensureNoteWritable(target);
-        deletedResourceId = note.resourceId;
-        deleteNoteWithFolderItem(this.host.deps, this.host.db, target);
+      const create = (reason: string): SmartWriteOutput => {
+        const note = createNote(this.host.deps, this.host.db,
+          { title, content, tags: [...new Set([...memoryTags('fact', purpose), ...provTags])] }, folderId);
+        markPending(this.host.deps, this.host.db, note.resourceId);
+        return { noteId: note.id, resourceId: note.resourceId, isNew: true, event: decision.event,
+          confidence: decision.confidence, reason, downgraded: false };
+      };
+      if (add) return create(decision.reason);
+      const note = verifyCandidate(this.host, target!, version!);
+      if (decision.event === 'DELETE') {
+        removed = note.resourceId;
+        deleteNoteWithFolderItem(this.host.deps, this.host.db, note.id);
         this.host.deps.repos.embeddingUnits.purgeIndexArtifactsByResource(this.host.db, note.resourceId);
         markDisabled(this.host.deps, this.host.db, note.resourceId, 'note deleted');
-        const replacement = createNote(this.host.deps, this.host.db,
-          { title, content, tags: [...new Set([...memoryTags('fact', purpose), ...provTags])] }, replacementFolderId);
-        markPending(this.host.deps, this.host.db, replacement.resourceId);
-        return { noteId: replacement.id, resourceId: replacement.resourceId, event: 'DELETE',
-          isNew: true, confidence: decision.confidence,
-          reason: `${decision.reason}（已删除矛盾记忆 ${target}）`, downgraded: false };
+        return create(decision.reason);
+      }
+      const prior = getNoteContent(this.host.deps, this.host.db, note.id);
+      // Only the legacy verbatim replace_line protocol supplies its replacement via the candidate.
+      const replacement = decision.replace_line_number == null ? content : decision.merged_line;
+      const finalContent = decision.event === 'APPEND' ? `${prior}\n\n${content}`
+        : source === 'auto_extract' ? reviseFactLines(prior, replacement, decision.replace_line, decision.append_lines) : content;
+      if (finalContent === null) return decline('无法唯一定位需要更新的条目，请确认');
+      if (containsSensitivePattern(finalContent)) return decline('合并内容包含敏感信息');
+      if (codepointLength(finalContent) > CONTENT_LIMITS.fact) return decline('追加超过记忆长度限制');
+      // Authorize by the old key. Rename in the same transaction only if the new key is free.
+      const renamed = source === 'auto_extract' ? decision.updated_title : undefined;
+      const finalTitle = renamed && !isReservedSystemName(renamed) && !containsSensitivePattern(renamed)
+        && !titleMatches(this.host.db, folderId, renamed).length ? renamed : title;
+      const updated = updateNote(this.host.deps, this.host.db, note.id, {
+        ...(decision.event === 'UPDATE' ? { title: finalTitle } : {}), content: finalContent,
+        tags: [...new Set([...note.tags.filter(tag => !tag.startsWith(TAG_TYPE_PREFIX)
+          && !tag.startsWith(TAG_PURPOSE_PREFIX)), ...memoryTags('fact', purpose), ...provTags])],
+        expectedUpdatedAt: note.updatedAt,
       });
-      const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
-      if (index === undefined) throw new Error('vfsIndex is not available for atomic replacement cleanup');
-      try { await index.indexing.deleteResourceIndex(deletedResourceId); }
-      catch (error) {
-        this.host.warn(`[Memory] Failed to delete Lance rows for ${deletedResourceId} after atomic replacement: ${errorText(error)}`);
+      markPending(this.host.deps, this.host.db, updated.resourceId);
+      return { noteId: updated.id, resourceId: updated.resourceId, isNew: false, event: decision.event,
+        confidence: decision.confidence, reason: decision.reason, downgraded: false };
+    });
+    if (removed !== undefined) {
+      try {
+        const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
+        if (!index) throw new Error('vfsIndex is not available');
+        await index.indexing.deleteResourceIndex(removed);
+      } catch (error) {
+        this.host.warn(`[Memory] Failed to delete Lance rows for ${removed} after atomic replacement: ${errorText(error)}`);
       }
-      return output;
     }
-    try {
-      return this.commitFact(reservation, () => {
-        const note = this.host.ensureNoteWritable(target);
-        const existingType = memoryTypeFromTags(note.tags);
-        const maxChars = CONTENT_LIMITS[existingType];
-        const finalContent = decision.event === 'APPEND'
-          ? `${getNoteContent(this.host.deps, this.host.db, target)}\n\n${content}` : content;
-        if (decision.event === 'APPEND' && codepointLength(finalContent) > maxChars
-          && codepointLength(content) <= CONTENT_LIMITS.fact) {
-          throw new Error('__APPEND_OVERFLOW__');
-        }
-        let result: MemoryWriteOutput;
-        if (reservation === undefined) {
-          result = this.updateById(target, decision.event === 'UPDATE' ? title : null,
-            finalContent, source, sessionId);
-          try { this.syncNoteSystemTags(target, 'fact', purpose); }
-          catch (error) {
-            this.host.warn(`[Memory] Failed to sync system tags after ${decision.event} ${target}: ${errorText(error)}`);
-          }
-        } else {
-          if (containsSensitivePattern(finalContent)) {
-            throw new Error("Invalid argument 'content': 内容包含敏感信息（手机号/身份证/银行卡/邮箱/密码）");
-          }
-          if (codepointLength(finalContent) > maxChars) {
-            throw new Error(`Invalid argument 'content': 内容超过 ${maxChars} 字限制（类型: ${existingType}）`);
-          }
-          const updated = updateNote(this.host.deps, this.host.db, target, {
-            ...(decision.event === 'UPDATE' ? { title } : {}), content: finalContent,
-            tags: [...new Set([...note.tags.filter(tag => !tag.startsWith(TAG_TYPE_PREFIX)
-              && !tag.startsWith(TAG_PURPOSE_PREFIX)), ...memoryTags('fact', purpose), ...provTags])],
-            expectedUpdatedAt: note.updatedAt,
-          });
-          markPending(this.host.deps, this.host.db, updated.resourceId);
-          result = { noteId: updated.id, resourceId: updated.resourceId, isNew: false };
-        }
-        return { ...result, event: decision.event, confidence: decision.confidence,
-          reason: decision.reason, downgraded: false };
-      });
-    } catch (error) {
-      if (error instanceof Error && error.message === '__APPEND_OVERFLOW__') {
-        return create('ADD', `${decision.reason}（追加后超出字数限制，降级为 ADD）`);
-      }
-      // Rust degrades only VfsError::NotFound, not a CAS/SQL/content-validation error.
-      if (error instanceof Error && /^(Note|MemoryNote) not found: /u.test(error.message)) {
-        return create('ADD', `${decision.reason}（target_note_id 无效，降级为 ADD）`);
-      }
-      throw error;
-    }
+    return output;
   }
 
   writeExplicit(folderPath: string | null | undefined, title: string, content: string,

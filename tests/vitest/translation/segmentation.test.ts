@@ -79,3 +79,12 @@ describe('分段规则统一（源码契约）', () => {
     expect(viewer).not.toMatch(/function splitParagraphs/);
   });
 });
+
+it('keeps punctuation, decimals and URLs intact when aligning unequal paragraph counts', () => {
+  const source = '...Version 3.14.\n\nSee https://a.b/c.';
+  expect(alignTexts(source, '一个段落。').pairs).toEqual([{ src: source, tgt: '一个段落。' }]);
+  expect(alignTexts('价格 3.14 元。\n\n下一行。', 'Costs 3.14. Next.').pairs).toEqual([
+    { src: '价格 3.14 元。', tgt: 'Costs 3.14.' },
+    { src: '下一行。', tgt: 'Next.' },
+  ]);
+});

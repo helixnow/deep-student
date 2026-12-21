@@ -48,6 +48,24 @@ afterEach(() => {
 });
 
 describe('chat_v2/events.rs', () => {
+  it('keeps the stream owner on immediate and batched blocks, including the terminal event', () => {
+    const sink = new RecordingSink();
+    const emitter = ChatV2EventEmitter.withSinkAndBatching(sink, 'continued', true).withStreamGeneration(12, 'owner');
+    emitter.emitStreamStart('reply', null);
+    emitter.emitStart(EVENT_TYPE.CONTENT, 'reply', 'b', null, null);
+    emitter.emitContentChunk('b', 'one', null);
+    emitter.emitContentChunk('b', 'two', null);
+    emitter.finishChunkWindow();
+    emitter.emitEnd(EVENT_TYPE.CONTENT, 'b', null, null);
+    emitter.emitStreamComplete('reply', 10);
+    emitter.dispose();
+    expect(sink.blockEvents.map(([, e]) => e.chunk).join('')).toBe('onetwo');
+    expect(sink.sessionEvents.at(-1)![1].lastBlockSequenceId).toBe(sink.blockEvents.at(-1)![1].sequenceId);
+    for (const [, event] of [...sink.blockEvents, ...sink.sessionEvents]) {
+      expect(event).toMatchObject({ streamGeneration: 12, streamRequestId: 'owner' });
+    }
+  });
+
   it('test_backend_event_serialization', () => {
     const event = BackendEvent.chunk(42, 'content', 'blk_123', 'Hello', null);
 
@@ -684,7 +702,6 @@ describe('chat_v2/events.rs', () => {
   it('chunk_batching_flush_holds_ordering_lock_through_delivery', () => {
     const delivered: Array<[string, number]> = [];
     let pendingDuringChunk = -1;
-    let emitter!: ChatV2EventEmitter;
     const sink: ExecutionEventSink = {
       emitBlockEvent(_channel, event) {
         if (event.phase === EVENT_PHASE.CHUNK) pendingDuringChunk = emitter.pendingChunkCount();
@@ -697,7 +714,7 @@ describe('chat_v2/events.rs', () => {
         return null;
       },
     };
-    emitter = ChatV2EventEmitter.withSinkAndBatching(sink, 'test_batch_delivery_lock', true);
+    const emitter = ChatV2EventEmitter.withSinkAndBatching(sink, 'test_batch_delivery_lock', true);
     emitter.setChunkWindowOpen(true);
     emitter.emitContentChunk('blk_a', 'tail', null);
     emitter.emitEnd(EVENT_TYPE.CONTENT, 'blk_a', null, null);

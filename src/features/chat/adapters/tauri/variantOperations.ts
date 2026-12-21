@@ -6,10 +6,11 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
-import { getErrorMessage } from '@/utils/errorUtils';
-import { resetBridgeState } from '../../core/middleware/eventBridge';
+import { getErrorDetails, getErrorMessage } from '@/utils/errorUtils';
+import { type BackendEvent, clearBridgeState, clearEventContext } from '../../core/middleware/eventBridge';
 import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
-import type { TauriAdapterHost } from './adapterHost';
+import type { LoadMessagesPageResponseType, TauriAdapterHost } from './adapterHost';
+import { STREAM_COMPLETE_SETTLE_DELAY_MS } from './streamLifecycle';
 
 /**
  * 执行切换变体操作（内部方法，供 callback 使用）
@@ -21,6 +22,8 @@ export async function executeSwitchVariant(
 ): Promise<void> {
   console.log(LOG_PREFIX, 'Executing switch variant:', messageId, '->', variantId);
 
+  const { setupGeneration } = host;
+  const before = host.getCurrentState();
   try {
     await invoke('chat_v2_switch_variant', {
       sessionId: host.sessionId,
@@ -28,7 +31,10 @@ export async function executeSwitchVariant(
       variantId,
     });
 
-    host.store.setSkillStateJson(null);
+    const current = host.getCurrentState();
+    if (setupGeneration === host.setupGeneration && host.isSessionRuntimeOwner()
+      && current.messageMap.get(messageId) === before.messageMap.get(messageId)
+      && current.skillStateJson === before.skillStateJson) host.store.setSkillStateJson(null);
 
     console.log(LOG_PREFIX, 'Variant switched successfully:', variantId);
   } catch (error) {
@@ -76,6 +82,126 @@ export async function executeDeleteVariant(
   }
 }
 
+async function readVariantPage(host: TauriAdapterHost, messageId: string) {
+  const index = host.getCurrentState().messageOrder.indexOf(messageId);
+  if (index < 0) return;
+  const page = await invoke<LoadMessagesPageResponseType>('chat_v2_load_messages_page', {
+    sessionId: host.sessionId, offset: (host.historyWindowStartOffset ?? 0) + index, limit: 1,
+  });
+  const saved = page?.messages?.find(m => m.id === messageId && m.sessionId === host.sessionId);
+  if (saved) return { saved, blocks: page.blocks };
+}
+
+/** Scoped retries have no session terminal. Another window can already be
+ * showing this reply, or still be paging towards it when the retry finishes. */
+export function handleVariantRetryEvent(host: TauriAdapterHost, event: BackendEvent): boolean {
+  const { variantId, streamGeneration } = event;
+  if (!variantId || host.streamExpectation) return false;
+  const state = host.getCurrentState();
+  const lock = state.messageOperationLock;
+  if (event.sessionId && event.sessionId !== host.sessionId) return true;
+  if (lock?.operation === 'retry' && !lock.expectedFollowingIds && lock.messageId === state.currentStreamingMessageId) {
+    if (event.messageId && event.messageId !== lock.messageId) return true;
+    if (streamGeneration !== undefined) {
+      const previous = host.lastStreamGenerationByMessageId.get(lock.messageId);
+      if (previous !== undefined && streamGeneration < previous) return true;
+      if (event.type === 'variant_start') host.lastStreamGenerationByMessageId.set(lock.messageId, streamGeneration);
+    }
+    return false;
+  }
+  if (lock || state.currentStreamingMessageId || state.continuation) return false;
+  const { awaitingDetachedTerminal, setupGeneration } = host;
+  if (!awaitingDetachedTerminal && state.sessionStatus !== 'idle') return false;
+  if (typeof awaitingDetachedTerminal === 'object' && streamGeneration !== undefined
+    && streamGeneration < awaitingDetachedTerminal.streamGeneration) return true;
+  if (event.type !== 'variant_end') return !!awaitingDetachedTerminal || !!state.hasMoreHistory || !state.isDataLoaded;
+
+  const message = Array.from(state.messageMap.values()).find(m => m.variants?.some(v => v.id === variantId));
+  if (message && streamGeneration !== undefined) {
+    const previous = host.lastStreamGenerationByMessageId.get(message.id);
+    if (previous !== undefined && streamGeneration <= previous) return true;
+    host.lastStreamGenerationByMessageId.set(message.id, streamGeneration);
+  }
+  // Invalidate a concurrent initial activity probe or a history page that
+  // already read the pending reservation before this terminal arrived.
+  const streamTerminalRevision = ++host.streamTerminalRevision;
+  if (!message && !awaitingDetachedTerminal) return true;
+  const current = () => host.setupGeneration === setupGeneration && host.isSessionRuntimeOwner()
+    && host.streamTerminalRevision === streamTerminalRevision && !host.streamExpectation
+    && host.awaitingDetachedTerminal === awaitingDetachedTerminal
+    && host.getCurrentState().sessionStatus === state.sessionStatus
+    && !host.getCurrentState().currentStreamingMessageId && !host.getCurrentState().messageOperationLock;
+  // Let the host release the session reservation and let ordinary parallel
+  // sends deliver their own stream_complete before checking the detached turn.
+  setTimeout(async () => {
+    if (!current()) return;
+    let inactive = false;
+    try {
+      if (awaitingDetachedTerminal) {
+        inactive = await invoke('chat_v2_has_active_stream', { sessionId: host.sessionId }) === false;
+        if (!inactive) return;
+      }
+      if (!current()) return;
+      const reply = message && await readVariantPage(host, message.id);
+      if (reply && current()) state.handleVariantRetryResult(reply.saved, reply.blocks, message);
+    } catch (error) {
+      console.warn(LOG_PREFIX, 'Cannot verify peer retry:', getErrorMessage(error));
+    } finally {
+      if (inactive && current()) {
+        host.awaitingDetachedTerminal = false;
+        state.completeStream(event.status === 'error' || event.status === 'cancelled' ? event.status : 'success');
+      }
+    }
+  }, STREAM_COMPLETE_SETTLE_DELAY_MS);
+  return true;
+}
+
+function variantRetryRequest(host: TauriAdapterHost, messageId: string, ids: string[]) {
+  const { sessionId, setupGeneration } = host;
+  const lock = host.getCurrentState().messageOperationLock;
+  const current = () => host.sessionId === sessionId && host.setupGeneration === setupGeneration
+    && host.isSessionRuntimeOwner() && host.getCurrentState().messageOperationLock === lock;
+
+  function begin() {
+    const state = host.getCurrentState();
+    if (!current() || (lock && (state.currentStreamingMessageId !== messageId
+      || !ids.every(id => state.streamingVariantIds.has(id))))) {
+      throw { code: 'CANCELLED' };
+    }
+    // The host's sequence counter is session-wide. Discard the old queues,
+    // but keep processed ids so a late replay cannot replace a retried answer.
+    clearBridgeState(sessionId);
+    clearEventContext(sessionId);
+  }
+
+  // The retry IPC returns no selected id. The transaction preserves a peer's
+  // newer selection and a rejected batch can still contain committed siblings.
+  async function readResult(error?: unknown) {
+    if (lock?.operation !== 'retry' || lock.messageId !== messageId || !current()
+      || (error !== undefined && getErrorDetails(error).code !== 'DATABASE_ERROR')) return;
+    try {
+      const state = host.getCurrentState();
+      if (state.sessionId !== sessionId || state.currentStreamingMessageId !== messageId) return;
+      if (error === undefined && state.getVariants(messageId).length < 2 && !state.streamingVariantIds.size) return;
+      const reply = await readVariantPage(host, messageId);
+      if (!reply || !current()) return;
+      if (error !== undefined && !state.getVariants(messageId).some(v => {
+        if (!ids.includes(v.id)) return false;
+        if (v.status !== 'pending') return true;
+        // A database error can also reject preparation. Only the replacement
+        // of a previous answer proves admission if no start was delivered.
+        const row = reply.saved.variants?.find(item => item.id === v.id);
+        return row && (row.blockIds.length !== v.blockIds.length || row.blockIds.some((id, i) => id !== v.blockIds[i]));
+      })) return;
+      state.handleVariantRetryResult(reply.saved, reply.blocks);
+    } catch (readError) {
+      // A failed read must not replace the original database error or erase local text.
+      console.warn(LOG_PREFIX, 'Cannot verify saved variants:', getErrorMessage(readError));
+    }
+  }
+  return { begin, current, readResult };
+}
+
 /**
  * 执行重试变体操作（内部方法，供 callback 使用）
  */
@@ -86,11 +212,9 @@ export async function executeRetryVariant(
   modelOverride?: string
 ): Promise<void> {
   console.log(LOG_PREFIX, 'Executing retry variant:', messageId, '->', variantId, 'model:', modelOverride);
+  const retry = variantRetryRequest(host, messageId, [variantId]);
 
   try {
-    // 🔧 修复：重置事件桥接状态（确保序列号从 0 开始，与 executeSendMessage 保持一致）
-    resetBridgeState(host.sessionId);
-
     const currentParams = host.getCurrentState().chatParams;
     const activeModelId = currentParams.model2OverrideId || currentParams.modelId;
     await host.ensureModelMetadataReady(activeModelId);
@@ -113,8 +237,7 @@ export async function executeRetryVariant(
       }
     }
 
-    // 🔧 2026-01-15: 超时机制已移除
-
+    retry.begin();
     await invoke('chat_v2_retry_variant', {
       sessionId: host.sessionId,
       messageId,
@@ -123,11 +246,12 @@ export async function executeRetryVariant(
       options,
     });
 
-    // 发送成功后清空多变体 ID
-    host.store.setPendingParallelModelIds(null);
+    await retry.readResult();
+    if (retry.current()) host.store.setPendingParallelModelIds(null);
 
     console.log(LOG_PREFIX, 'Variant retry initiated:', variantId);
   } catch (error) {
+    await retry.readResult(error);
     const errorMsg = getErrorMessage(error);
     console.error(LOG_PREFIX, 'Retry variant failed:', errorMsg);
     throw error;
@@ -149,11 +273,9 @@ export async function executeRetryAllVariants(
     'variants:',
     variantIds.length
   );
+  const retry = variantRetryRequest(host, messageId, variantIds);
 
   try {
-    // 🔧 批量重试仅需重置一次事件桥接状态
-    resetBridgeState(host.sessionId);
-
     const currentParams = host.getCurrentState().chatParams;
     const activeModelId = currentParams.model2OverrideId || currentParams.modelId;
     await host.ensureModelMetadataReady(activeModelId);
@@ -164,6 +286,7 @@ export async function executeRetryAllVariants(
     );
     await host.applyRuntimeModelSelection(options);
 
+    retry.begin();
     await invoke('chat_v2_retry_variants', {
       sessionId: host.sessionId,
       messageId,
@@ -171,11 +294,12 @@ export async function executeRetryAllVariants(
       options,
     });
 
-    // 发送成功后清空多变体 ID
-    host.store.setPendingParallelModelIds(null);
+    await retry.readResult();
+    if (retry.current()) host.store.setPendingParallelModelIds(null);
 
     console.log(LOG_PREFIX, 'Retry all variants initiated:', variantIds.length);
   } catch (error) {
+    await retry.readResult(error);
     const errorMsg = getErrorMessage(error);
     console.error(LOG_PREFIX, 'Retry all variants failed:', errorMsg);
     throw error;

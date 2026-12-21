@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ExamSheetSessionDetail } from '@/utils/tauriApi';
 import i18n from '@/i18n';
+import { getErrorMessage } from '@/utils/errorUtils';
 
 export type QuestionStatus = 'new' | 'in_progress' | 'mastered' | 'review';
 export type Difficulty = 'easy' | 'medium' | 'hard' | 'very_hard';
@@ -252,22 +253,65 @@ export function getQuestionMaterials(question: Pick<Question, 'materials'> | nul
 /** 后端 qbank_update_material 的返回体（与 QuestionMaterial 同形） */
 export type UpdatedQuestionMaterial = QuestionMaterial;
 
-/**
- * 更新共享材料正文（乐观并发控制）。
- *
- * 成功返回更新后的材料（version 已递增）；`expectedVersion` 与库中不一致时
- * 后端返回版本冲突错误，调用方必须提示用户重新加载而不是覆盖。
- */
+export type MaterialEditQuestion = Pick<Question, 'id' | 'updatedAt'>;
+
+export function expectedQuestionMaterials(materials: QuestionMaterial[] = []) {
+  return materials.map(({ id, version, content, images }) => Number.isSafeInteger(version)
+    ? { id, version }
+    : { id, content, images: images ?? [] });
+}
+
+type MaterialQuestionRow = { id: string; updated_at?: string; materials?: QuestionMaterial[] };
+
+function linkedMaterial(row: MaterialQuestionRow | null, question: MaterialEditQuestion, materialId: string) {
+  const current = row?.materials?.find(item => item.id === materialId);
+  if (!row || row.id !== question.id || (question.updatedAt && row.updated_at !== question.updatedAt)
+      || !current || !Number.isSafeInteger(current.version)) {
+    throw new Error('QBANK_CONFLICT');
+  }
+  return current;
+}
+
+export async function reloadQuestionMaterial(question: MaterialEditQuestion, materialId: string) {
+  const row = await invoke<MaterialQuestionRow | null>('qbank_get_question', { questionId: question.id });
+  return linkedMaterial(row, question, materialId);
+}
+
+/** A scoped edit must still belong to the displayed question. Standalone
+ * material editors retain the original version-only command. */
 export async function updateQuestionMaterial(
   materialId: string,
   content: string,
-  expectedVersion: number
+  expectedVersion: number,
+  question?: MaterialEditQuestion,
 ): Promise<UpdatedQuestionMaterial> {
-  return invoke<UpdatedQuestionMaterial>('qbank_update_material', {
-    materialId,
-    content,
-    expectedVersion,
-  });
+  if (!Number.isSafeInteger(expectedVersion)) throw new Error('QBANK_CONFLICT');
+  let updated: QuestionMaterial;
+  if (question) {
+    if (!question.updatedAt) throw new Error('QBANK_CONFLICT');
+    try {
+      const row = await invoke<MaterialQuestionRow>('qbank_update_question', {
+        request: {
+          question_id: question.id,
+          params: { expected_updated_at: question.updatedAt },
+          material_edit: { id: materialId, content, expected_version: expectedVersion },
+        },
+      });
+      updated = linkedMaterial(row, question, materialId);
+    } catch (error) {
+      if (/conflict/i.test(getErrorMessage(error))) throw error;
+      // A dropped reply may follow a commit. Never replay the write.
+      const confirmed = await reloadQuestionMaterial(question, materialId).catch(() => null);
+      if (confirmed?.version !== expectedVersion + 1 || confirmed.content !== content) throw error;
+      updated = confirmed;
+    }
+  } else {
+    updated = await invoke<UpdatedQuestionMaterial>('qbank_update_material', { materialId, content, expectedVersion });
+  }
+  if (updated?.id !== materialId || updated.version !== expectedVersion + 1 || updated.content !== content) {
+    throw new Error('QBANK_CONFLICT');
+  }
+  return updated;
 }
 
 // ---------------------------------------------------------------------------
@@ -441,6 +485,8 @@ export async function exportPortableQuestionBank(examId: string): Promise<Portab
 
 export interface Question {
   id: string;
+  /** Exact bank revision for conditional edits. Historical/imported rows can lack it. */
+  updatedAt?: string;
   cardId?: string;
   questionLabel: string;
   content: string;

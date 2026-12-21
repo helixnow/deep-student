@@ -35,6 +35,8 @@ vi.mock('@xyflow/react', () => ({
     setCenter: vi.fn(),
     getZoom: () => 1,
   }),
+  useViewportStore: (selector: (s: { transform: [number, number, number] }) => unknown) =>
+    selector({ transform: [0, 0, 1] }),
   useNodesInitialized: () => true,
 }));
 

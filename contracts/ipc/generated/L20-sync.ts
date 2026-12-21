@@ -179,9 +179,11 @@ export type SyncProgress = {
   eta_seconds: number | null;
   error: string | null;
 };
+/** QuarantineRowId */
+export type QuarantineRowId = number | string;
 /** deep_student_lib::data_governance::commands_sync::SyncQuarantineRow */
 export type SyncQuarantineRow = {
-  id: number;
+  id: QuarantineRowId;
   database_name: string;
   source_device_id: string;
   source_seq: number;
@@ -349,7 +351,7 @@ export interface Commands {
   data_governance_discard_quarantine: {
     args: {
       databaseName: string;
-      quarantineId: number;
+      quarantineId: QuarantineRowId;
     };
     result: boolean;
     error: string;
@@ -543,7 +545,7 @@ export interface Commands {
   data_governance_retry_quarantine: {
     args: {
       databaseName: string;
-      quarantineId: number;
+      quarantineId: QuarantineRowId;
     };
     result: boolean;
     error: string;

@@ -78,6 +78,16 @@ describe('resource tool contract consistency', () => {
     expect(getDerivedTool('unified_search')).toBeDefined();
   });
 
+  it('exposes an optional small-folder request without model-controlled budget fields', () => {
+    const schema = getDerivedTool('unified_search')?.inputSchema as {
+      required?: string[];
+      properties?: Record<string, { type: string }>;
+    };
+    expect(schema.properties?.read_all_notes?.type).toBe('boolean');
+    expect(schema.required ?? []).not.toContain('read_all_notes');
+    expect(schema.properties?.small_folder_policy).toBeUndefined();
+  });
+
   it('unified_search schema top_k stays aligned with the documented cap of 30', () => {
     const topK = (getDerivedTool('unified_search')?.inputSchema as any)?.properties?.top_k;
     expect(topK?.maximum).toBe(30);

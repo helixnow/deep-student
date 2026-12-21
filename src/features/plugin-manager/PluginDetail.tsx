@@ -106,7 +106,7 @@ export function PluginDetail({
   return (
     <div data-testid="plugin-detail" data-plugin-id={plugin.id} data-origin={plugin.origin}
       data-enabled={plugin.enabled ? 'true' : 'false'} data-runtime={plugin.runtime}
-      data-auto-uninstalled={autoUninstalled ? 'true' : undefined} className="min-w-0 space-y-6">
+      data-auto-uninstalled={autoUninstalled ? 'true' : undefined} className="min-w-0 space-y-6 [overflow-wrap:anywhere]">
       <header className="min-w-0 space-y-3">
         <div className="flex min-w-0 items-start gap-3">
           <PluginTile plugin={plugin} name={name} size="lg" />

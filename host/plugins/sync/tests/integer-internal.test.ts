@@ -76,6 +76,30 @@ it('R4-SYNC-02: quarantine and conflict pagination compare IDs before IPC number
   const conflicts = await host.invoke<Array<{ record_id: string }>>('data_governance_list_record_conflicts', { limit: 1 });
   expect(conflicts.map(row => row.record_id)).toEqual(['higher']);
 });
+it('round-trips both adjacent quarantine IDs through list, retry and discard', async () => {
+  const { db, host } = await fixture();
+  ensureQuarantineTable(db);
+  for (const [id, key] of [[1n, 'ordinary'], [9007199254740992n, 'lower'], [9007199254740993n, 'higher']] as const) {
+    db.run(`INSERT INTO __sync_quarantine(id,source_device_id,source_seq,table_name,record_id,operation,payload_json,payload_hash,error)
+      VALUES(?1,'peer',?1,'notes',?2,'UPDATE','{}','bad-hash','bad')`, [id, key]);
+  }
+  const rows = await host.invoke<Array<{ id: number | string; record_id: string }>>('data_governance_list_quarantine');
+  expect(rows.find(row => row.record_id === 'ordinary')?.id).toBe(1);
+  const selected = { databaseName: 'vfs', quarantineId: rows.find(row => row.record_id === 'higher')!.id };
+  expect(selected.quarantineId).toBe('9007199254740993');
+  for (const command of ['data_governance_retry_quarantine', 'data_governance_discard_quarantine']) {
+    await expect(host.invoke(command, { ...selected, quarantineId: Number(selected.quarantineId) })).rejects.toBeDefined();
+  }
+  await expect(host.invoke('data_governance_retry_quarantine', selected)).resolves.toBe(false);
+  expect(db.all('SELECT record_id, attempts FROM __sync_quarantine ORDER BY id')).toEqual([
+    { record_id: 'ordinary', attempts: 1 }, { record_id: 'lower', attempts: 1 }, { record_id: 'higher', attempts: 2 },
+  ]);
+  await expect(host.invoke('data_governance_discard_quarantine', selected)).resolves.toBe(true);
+  expect(db.all('SELECT record_id FROM __sync_quarantine ORDER BY id')).toEqual([
+    { record_id: 'ordinary' }, { record_id: 'lower' },
+  ]);
+});
+
 it('R4-SYNC-02: retry-all updates each exact quarantine ID instead of the rounded neighbor', async () => {
   const { host, db } = await fixture(); ensureQuarantineTable(db);
   for (const id of [9007199254740992n, 9007199254740993n]) {

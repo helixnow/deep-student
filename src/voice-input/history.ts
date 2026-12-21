@@ -1,5 +1,6 @@
-import { deleteSetting, getSetting, saveSetting } from '@/utils/settingsApi';
+import { deleteSetting, saveSetting } from '@/utils/settingsApi';
 
+import { readVoiceSetting } from './settings';
 import type { VoiceInputHistoryEntry } from './types';
 
 export const VOICE_INPUT_HISTORY_SETTING_KEY = 'voice_input.history';
@@ -58,19 +59,32 @@ export function normalizeVoiceInputHistory(
     .slice(0, MAX_VOICE_INPUT_HISTORY_ITEMS);
 }
 
-export async function loadVoiceInputHistory(): Promise<VoiceInputHistoryEntry[]> {
-  try {
-    const raw = await getSetting(VOICE_INPUT_HISTORY_SETTING_KEY);
-    if (!raw) {
-      return [];
-    }
-    return normalizeVoiceInputHistory(JSON.parse(raw));
-  } catch {
-    return [];
-  }
+let pendingHistoryWrite = Promise.resolve();
+
+function queueHistoryWrite(write: () => Promise<void>): Promise<void> {
+  const result = pendingHistoryWrite.then(write);
+  pendingHistoryWrite = result.catch(() => undefined);
+  return result;
 }
 
-export async function saveVoiceInputHistory(entries: VoiceInputHistoryEntry[]): Promise<void> {
+async function readHistory(): Promise<VoiceInputHistoryEntry[]> {
+  const raw = await readVoiceSetting(VOICE_INPUT_HISTORY_SETTING_KEY);
+  if (!raw) return [];
+  const entries: unknown = JSON.parse(raw);
+  if (!Array.isArray(entries)) throw new Error('Invalid dictation history');
+  return normalizeVoiceInputHistory(entries);
+}
+
+export async function loadVoiceInputHistory(): Promise<VoiceInputHistoryEntry[]> {
+  await pendingHistoryWrite;
+  return readHistory();
+}
+
+export function saveVoiceInputHistory(entries: VoiceInputHistoryEntry[]): Promise<void> {
+  return queueHistoryWrite(() => writeHistory(entries));
+}
+
+async function writeHistory(entries: VoiceInputHistoryEntry[]): Promise<void> {
   const normalized = normalizeVoiceInputHistory(entries);
   if (normalized.length === 0) {
     await deleteSetting(VOICE_INPUT_HISTORY_SETTING_KEY);
@@ -90,7 +104,6 @@ export async function appendVoiceInputHistoryEntry(
     return;
   }
 
-  const existing = await loadVoiceInputHistory();
   const createdAt = entry.createdAt ?? new Date().toISOString();
   const nextEntry: VoiceInputHistoryEntry = {
     id: entry.id ?? `voice-history-${createdAt}-${Math.random().toString(36).slice(2, 8)}`,
@@ -102,10 +115,13 @@ export async function appendVoiceInputHistoryEntry(
     durationMs: entry.durationMs,
   };
 
-  const deduped = existing.filter(
-    (item) => !(item.text === nextEntry.text && item.createdAt === nextEntry.createdAt)
-  );
-  await saveVoiceInputHistory([nextEntry, ...deduped].slice(0, MAX_VOICE_INPUT_HISTORY_ITEMS));
+  await queueHistoryWrite(async () => {
+    const existing = await readHistory();
+    const deduped = existing.filter(
+      (item) => !(item.text === nextEntry.text && item.createdAt === nextEntry.createdAt)
+    );
+    await writeHistory([nextEntry, ...deduped]);
+  });
 }
 
 export async function clearVoiceInputHistory(): Promise<void> {

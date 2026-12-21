@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useLayoutEffect, useCallback } from 'react';
 import type {
   GlobalNotificationAction,
   GlobalNotificationBorderTone,
@@ -69,63 +69,28 @@ export const useUnifiedNotification = () => {
     const normalizedReplaceKey = replaceKey?.trim() || undefined;
     const id = `un-${Date.now()}-${Math.random().toString(36).substr(2, 8)}`;
     setNotifications(prev => {
-      if (normalizedReplaceKey) {
-        const existingByKey = prev.find(n => n.replaceKey === normalizedReplaceKey);
-        if (existingByKey && existingByKey.dedupeKey === dedupeKey) {
-          return prev.map(n => n.id === existingByKey.id
-            ? {
-                ...n,
-                action,
-                borderTone,
-                icon,
-                progress,
-                count: n.count + 1,
-                updatedAt,
-              }
-            : n);
-        }
-
-        const remaining = prev.filter(
-          n => n.replaceKey !== normalizedReplaceKey && n.dedupeKey !== dedupeKey
-        );
-        const next: UnifiedNotificationItem[] = [
-          {
-            id,
-            type,
-            message,
-            title,
-            action,
-            borderTone,
-            icon,
-            progress,
-            count: 1,
-            updatedAt,
-            dedupeKey,
-            replaceKey: normalizedReplaceKey,
-          },
-          ...remaining,
-        ];
-        return next.length > MAX_STACKED_NOTIFICATIONS
-          ? next.slice(0, MAX_STACKED_NOTIFICATIONS)
-          : next;
-      }
-
-      const existing = prev.find(n => n.dedupeKey === dedupeKey);
+      // 同文案的撤销/重试可能属于不同资源。仅同一替换范围和同一操作才能合并。
+      const existing = prev.find(n =>
+        n.replaceKey === normalizedReplaceKey &&
+        n.dedupeKey === dedupeKey &&
+        n.action?.onClick === action?.onClick
+      );
       if (existing) {
-        return prev.map(n => n.dedupeKey === dedupeKey
-          ? {
-              ...n,
-              action,
-              borderTone,
-              icon,
-              progress,
-              count: n.count + 1,
-              updatedAt,
-            }
+        return prev.map(n => n === existing
+          ? { ...n, action, borderTone, icon, progress, count: n.count + 1, updatedAt }
           : n);
       }
 
-      const next = [{ id, type, message, title, action, borderTone, icon, progress, count: 1, updatedAt, dedupeKey }, ...prev];
+      const remaining = normalizedReplaceKey
+        ? prev.filter(n => n.replaceKey !== normalizedReplaceKey)
+        : prev;
+      const next = [
+        {
+          id, type, message, title, action, borderTone, icon, progress, count: 1, updatedAt,
+          dedupeKey, replaceKey: normalizedReplaceKey,
+        },
+        ...remaining,
+      ];
       // 超出堆叠上限时淘汰最旧的通知（数组尾部）
       return next.length > MAX_STACKED_NOTIFICATIONS
         ? next.slice(0, MAX_STACKED_NOTIFICATIONS)
@@ -134,9 +99,9 @@ export const useUnifiedNotification = () => {
     return id;
   }, []);
 
-  // 由子组件回调删除
-  const removeNotification = useCallback((id: string) => {
-    setNotifications(prev => prev.filter(n => n.id !== id));
+  // 旧动作可在同一次 React 批处理中重发通知并结束。只移除触发关闭的那一版。
+  const removeNotification = useCallback((id: string, count?: number) => {
+    setNotifications(prev => prev.filter(n => n.id !== id || (count != null && n.count !== count)));
   }, []);
 
   // 便捷方法
@@ -156,8 +121,8 @@ export const useUnifiedNotification = () => {
     showNotification('warning', message, title);
   }, [showNotification]);
 
-  // 监听全局通知事件
-  useEffect(() => {
+  // 容器挂在视图之后，需在视图的首轮 useEffect 发布通知之前就绪。
+  useLayoutEffect(() => {
     const handleGlobalNotification = (event: CustomEvent<GlobalNotificationPayload>) => {
       if (!event.detail) return;
       const { type, message, title, action, borderTone, icon, progress, replaceKey } = event.detail;

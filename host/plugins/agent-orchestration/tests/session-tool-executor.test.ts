@@ -330,6 +330,29 @@ describe('session_executor.rs SessionToolExecutor', () => {
       rootFolderId: createOut.rootFolderId,
     });
 
+    // A tool archive must use the same reversible VFS transition as the UI.
+    const groupArgs = { group_id: createOut.groupId };
+    const profile = () => host.invoke('vfs_study_space_get_profile', { spaceId: createOut.spaceId });
+    const mounts = () => host.invoke('vfs_space_mount_list', { spaceId: createOut.spaceId });
+    const status = () => chatDb.pluck('SELECT persist_status FROM chat_v2_session_groups WHERE id = ?1',
+      [createOut.groupId]);
+    const vfs = storage.database('vfs');
+    vfs.exec(`CREATE TEMP TRIGGER fail_archive BEFORE UPDATE OF deleted_at ON vfs_study_space_profiles
+      WHEN NEW.deleted_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'archive test error'); END`);
+    expect((await run(hostCtx, 'builtin-group_archive', groupArgs)).success).toBe(false);
+    expect(status()).toBe('active');
+    expect(await mounts()).toHaveLength(1);
+    vfs.exec('DROP TRIGGER fail_archive');
+    expect((await run(hostCtx, 'builtin-group_archive', groupArgs)).success).toBe(true);
+    expect(status()).toBe('archived');
+    expect(await profile()).toBeNull();
+    expect(await mounts()).toHaveLength(1);
+    expect((await run(hostCtx, 'builtin-group_restore', groupArgs)).success).toBe(true);
+    expect(await profile()).toMatchObject({
+      dailyBudgetMinutes: 35, memoryScope: 'space_isolated', targetRetention: 0.92,
+    });
+    expect(await mounts()).toMatchObject([{ itemId: sharedFolder.id }]);
+
     const mountRemove = await run(hostCtx, 'builtin-study_space_mount', {
       action: 'remove',
       space_id: createOut.spaceId,
@@ -338,6 +361,26 @@ describe('session_executor.rs SessionToolExecutor', () => {
     });
     expect(mountRemove.success).toBe(true);
     expect((mountRemove.output as { mountCount: number }).mountCount).toBe(0);
+
+    // Unlike a permanent UI delete, the group tool retains the sessions.
+    seed(chatDb, 'sess_retained', 'Keep the discussion');
+    await run(hostCtx, 'session_move', { ...groupArgs, session_id: 'sess_retained' });
+    await run(hostCtx, 'builtin-study_space_mount', {
+      action: 'add', space_id: createOut.spaceId, item_type: 'folder', item_id: sharedFolder.id,
+    });
+    expect((await run(hostCtx, 'builtin-group_archive', groupArgs)).success).toBe(true);
+    expect(await mounts()).toHaveLength(1);
+    vfs.exec(`CREATE TEMP TRIGGER fail_unmount BEFORE UPDATE OF deleted_at ON vfs_space_mounts
+      WHEN NEW.deleted_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'unmount test error'); END`);
+    expect((await run(hostCtx, 'builtin-group_delete', groupArgs)).success).toBe(false);
+    expect(status()).toBe('archived');
+    expect(getSessionWithConn(chatDb, 'sess_retained')?.groupId).toBe(createOut.groupId);
+    vfs.exec('DROP TRIGGER fail_unmount');
+    expect((await run(hostCtx, 'builtin-group_delete', groupArgs)).success).toBe(true);
+    expect(status()).toBe('deleted');
+    expect(await mounts()).toEqual([]);
+    expect(getSessionWithConn(chatDb, 'sess_retained')?.title).toBe('Keep the discussion');
+    expect(getSessionWithConn(chatDb, 'sess_retained')?.groupId ?? null).toBeNull();
 
     // 4. Cross-DB partial failure returns created groupId so caller can retry configuration in place
     const originalCreate = host.ctx.chatSession.createStudySpaceGroup!;

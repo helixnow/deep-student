@@ -57,7 +57,9 @@ vi.mock('@/features/learning-hub/textbookFileImport', () => ({
   withStagedTextbookFile: async (file: File, run: (source: string) => Promise<unknown>) => run(`dstu-staged:${file.name}`),
 }));
 
-import { importPathsIntoLibrary, importDroppedFiles, resolveUploadMimeType } from '../importActions';
+vi.mock('@/api/vfsFileApi', () => ({ vfsFileApi: { upload: vi.fn() } }));
+import { vfsFileApi } from '@/api/vfsFileApi';
+import { importIndependentFiles, importPathsIntoLibrary, importDroppedFiles, resolveUploadMimeType } from '../importActions';
 
 function makeFileNode(id: string, name: string): DstuNode {
   return {
@@ -82,6 +84,35 @@ describe('S1-01(a) docx / xlsx import fallback & visible notifications', () => {
     stagePathUploadMock.mockReset();
     abortStagedUploadMock.mockReset();
     notifyMock.mockReset();
+  });
+
+  it('routes independent copies to the selected folder without invoking legacy deduplication', async () => {
+    const refresh = vi.fn(async () => {});
+    await importIndependentFiles([new File(['body'], 'draft.txt', { type: 'text/plain' })],
+      'fld_1', t, { current: true }, refresh);
+    expect(vfsFileApi.upload).toHaveBeenCalledWith({
+      name: 'draft.txt', mimeType: 'text/plain', folderId: 'fld_1',
+      stagedUploadId: 'staged_blob_1', duplicateMode: 'independent',
+    });
+    expect(addTextbooksMock).not.toHaveBeenCalled();
+    expect(createMock).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(notifyMock).toHaveBeenCalledWith('success', 'finder.dragDrop.independentImport:1');
+  });
+
+  it('warns when a normal file import follows updates in another location', async () => {
+    stagePathUploadMock.mockResolvedValueOnce({ uploadId: 'u_xlsx', size: 1200 });
+    createFromStagedUploadMock.mockResolvedValueOnce({
+      ok: true, value: { ...makeFileNode('file_xlsx', 'scores.xlsx'), metadata: { sharedImport: true } },
+    });
+    await importPathsIntoLibrary({
+      importProgress: { isImporting: false },
+      currentPath: { viewKind: 'folder', folderId: 'fld_1', breadcrumbs: [], typeFilter: null } as never,
+      t, currentCreatableFolderId: 'fld_1', importMarkdownPathNotes: vi.fn(), isMountedRef: { current: true },
+      setImportProgress: vi.fn(), setAttachImportProgress: vi.fn(), handleRefresh: vi.fn(async () => {}),
+      openImportedMarkdownNote: vi.fn(), onOpenApp: vi.fn(),
+    }, ['/tmp/scores.xlsx']);
+    expect(notifyMock).toHaveBeenCalledWith('info', 'finder.dragDrop.sharedImport:1');
   });
 
   it('routes .xlsx directly to VFS files and falls back skipped .docx from textbooks_add in importPathsIntoLibrary', async () => {

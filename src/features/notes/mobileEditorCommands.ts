@@ -4,22 +4,25 @@
  */
 
 import i18next from 'i18next';
+import { touchBlockAction, touchBlockState } from '@/components/crepe/plugins/blockSelection';
+import { BlockRangeSelection } from '@/components/crepe/plugins/blockSelection/range';
+import { CREPE_BLOCK_GESTURE } from '@/components/crepe/plugins/blockSelection/events';
 import { editorViewCtx } from '@milkdown/kit/core';
+import { closeHistory, undo } from '@milkdown/prose/history';
 import { Fragment } from '@milkdown/prose/model';
 import { NodeSelection, TextSelection } from '@milkdown/prose/state';
 import {
   addColumnAfter,
   addRowAfter,
-  deleteColumn,
-  deleteRow,
   isInTable,
 } from '@milkdown/prose/tables';
+import { deleteGfmColumns, deleteGfmRows } from '@/components/crepe/plugins/tableEnhancements/commands';
 import type { EditorView } from '@milkdown/prose/view';
 
 import type { CrepeEditorApi } from '@/components/crepe';
 import { openCrepeBlockCommandMenu } from '@/components/crepe/blockCommandMenu';
 import type { CrepeBlockTurnInto } from '@/components/crepe/blockMenuCommands';
-import { resolveBlockSelection } from '@/components/crepe/blockTarget';
+import { resolveMenuBlockSelection } from '@/components/crepe/blockTarget';
 import {
   executeCrepeCommand,
   canExecuteCrepeCommand,
@@ -44,6 +47,7 @@ import { generateCardsFromNote } from './generateCardsFromNote';
 import type {
   MobileEditorToolbarCommands,
   MobileEditorToolbarSelectionActions,
+  TableUndo,
 } from './components/MobileEditorToolbar';
 
 type ViewAction = (view: EditorView) => void;
@@ -160,7 +164,7 @@ export function dismissEditorKeyboard(editor: CrepeEditorApi | null | undefined)
 
 function resolveBlockMove(view: EditorView, direction: -1 | 1) {
   if (!canEditCrepeView(view) || view.composing) return null;
-  const target = resolveBlockSelection(view);
+  const target = resolveMenuBlockSelection(view);
   if (!target) return null;
   const { doc } = view.state;
   const parent = target.parentPos < 0 ? doc : doc.nodeAt(target.parentPos);
@@ -199,9 +203,13 @@ function prepareMoveBlockTransaction(view: EditorView, direction: -1 | 1) {
   const { target, replaceFrom, replaceTo, replacement, newBlockStart } = move;
   const { selection } = view.state;
   try {
-    const tr = view.state.tr.replaceWith(replaceFrom, replaceTo, replacement);
+    const tr = closeHistory(view.state.tr).replaceWith(replaceFrom, replaceTo, replacement)
+      .setMeta(CREPE_BLOCK_GESTURE, true);
     const blockSpan = Math.max(1, target.to - target.pos);
-    if (selection instanceof NodeSelection) {
+    if (selection instanceof BlockRangeSelection) {
+      tr.setSelection(BlockRangeSelection.create(tr.doc, newBlockStart, newBlockStart + blockSpan,
+        newBlockStart + selection.caret - target.pos, selection.backward));
+    } else if (selection instanceof NodeSelection) {
       tr.setSelection(NodeSelection.create(tr.doc, newBlockStart));
     } else {
       const relAnchor = Math.max(1, Math.min(blockSpan - 1, selection.anchor - target.pos));
@@ -400,17 +408,51 @@ export interface MobileEditorCommandExtras {
   selectionActions?: MobileEditorToolbarSelectionActions;
 }
 
+/** Isolate deletion from nearby typing. An old notice must never undo a newer edit. */
+function deleteTablePart(
+  editor: CrepeEditorApi | null | undefined,
+  command: typeof deleteGfmRows | typeof deleteGfmColumns,
+): TableUndo | undefined {
+  let action: TableUndo | undefined;
+  withEditorView(editor, (view) => {
+    if (!canEditCrepeView(view) || view.composing || !isInTable(view.state)) return;
+    const before = view.state.doc;
+    command(view.state, tr => view.dispatch(closeHistory(tr)));
+    const after = view.state.doc;
+    if (after === before) return;
+    view.dispatch(closeHistory(view.state.tr));
+    view.focus();
+    const isCurrent = () => !view.isDestroyed && !view.composing && canEditCrepeView(view) &&
+      view.state.doc === after && undo(view.state);
+    action = {
+      isCurrent,
+      undo: () => {
+        if (isCurrent() && undo(view.state, view.dispatch)) view.focus();
+      },
+    };
+  });
+  return action;
+}
+
 export function buildMobileEditorCommands(
   editor: CrepeEditorApi | null | undefined,
   extras?: MobileEditorCommandExtras,
 ): MobileEditorToolbarCommands {
   return {
     subscribeState: editor?.subscribeCommandState,
+    blockSelection: () => {
+      let result: ReturnType<typeof touchBlockState> = null;
+      withEditorView(editor, view => { if (canEditCrepeView(view) && !isInTable(view.state)) result = touchBlockState(view); });
+      return result;
+    },
+    selectBlocks: action => withEditorView(editor, view => {
+      if (canEditCrepeView(view) && !isInTable(view.state)) touchBlockAction(view, action);
+    }),
     hasSelection: () => {
       let nonEmpty = false;
       withEditorView(editor, (view) => {
         const { selection, doc } = view.state;
-        if (selection.empty || selection instanceof NodeSelection) return;
+        if (selection.empty || selection instanceof NodeSelection || selection instanceof BlockRangeSelection) return;
         nonEmpty = doc.textBetween(selection.from, selection.to, ' ', '').trim().length > 0;
       });
       return nonEmpty;
@@ -431,6 +473,13 @@ export function buildMobileEditorCommands(
       return active;
     },
     canExecute: (action) => {
+      if (action === 'select-blocks') {
+        let available = false;
+        withEditorView(editor, view => {
+          available = canEditCrepeView(view) && !isInTable(view.state) && touchBlockState(view)?.count === 0;
+        });
+        return available;
+      }
       const ids: Record<string, CrepeCommandId> = {
         bold: 'bold',
         italic: 'italic',
@@ -491,11 +540,11 @@ export function buildMobileEditorCommands(
       ) {
         let enabled = false;
         withEditorView(editor, (view) => {
-          if (!canEditCrepeView(view) || !isInTable(view.state)) return;
+          if (!canEditCrepeView(view) || view.composing || !isInTable(view.state)) return;
           if (action === 'table-add-row') enabled = addRowAfter(view.state);
           else if (action === 'table-add-col') enabled = addColumnAfter(view.state);
-          else if (action === 'table-del-row') enabled = deleteRow(view.state);
-          else if (action === 'table-del-col') enabled = deleteColumn(view.state);
+          else if (action === 'table-del-row') enabled = deleteGfmRows(view.state);
+          else if (action === 'table-del-col') enabled = deleteGfmColumns(view.state);
         });
         return enabled;
       }
@@ -568,18 +617,8 @@ export function buildMobileEditorCommands(
         if (addColumnAfter(view.state, view.dispatch)) view.focus();
       });
     },
-    deleteTableRow: () => {
-      withEditorView(editor, (view) => {
-        if (!canEditCrepeView(view)) return;
-        if (deleteRow(view.state, view.dispatch)) view.focus();
-      });
-    },
-    deleteTableColumn: () => {
-      withEditorView(editor, (view) => {
-        if (!canEditCrepeView(view)) return;
-        if (deleteColumn(view.state, view.dispatch)) view.focus();
-      });
-    },
+    deleteTableRow: () => deleteTablePart(editor, deleteGfmRows),
+    deleteTableColumn: () => deleteTablePart(editor, deleteGfmColumns),
     // 触屏无 hover 块句柄：当前块操作菜单入口（Turn into / 复制 / 删除等）
     openBlockActions: () => {
       if (editor?.executeCommand && editor.openBlockMenuAtSelection) editor.openBlockMenuAtSelection();

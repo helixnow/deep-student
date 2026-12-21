@@ -69,6 +69,7 @@ vi.mock('@/features/flashcards/events', () => ({
 }));
 
 import { useFsrsReviewStore } from '@/features/flashcards/store/fsrsReviewStore';
+import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
 import { getFsrsStats } from '@/utils/chatApi';
 import { TodayScreen } from '@/features/flashcards/screens/TodayScreen';
 
@@ -98,7 +99,7 @@ describe('TodayScreen empty card library', () => {
   });
 
   it('shows onboarding instead of a false 100% completion state', async () => {
-    render(<TodayScreen />);
+    render(<ContainerSizeProvider width={1024}><TodayScreen /></ContainerSizeProvider>);
 
     expect(await screen.findByText('Your card library is empty')).toBeInTheDocument();
     expect(screen.queryByText('today.allDone')).not.toBeInTheDocument();

@@ -12,6 +12,7 @@ import { databaseNow } from '../src/types.ts';
 import { databaseOperation } from './errors.ts';
 import { rs, toRustJson } from '../../../platform/serde-compat/index.ts';
 import { rowToBlock, type BlockRow, type StoredBlock, BLOCK_COLUMNS_QUALIFIED } from './blocks.ts';
+import { liveRowSql, readableSessionSql } from './sessions.ts';
 
 /**
  * `util.isDeepStrictEqual` for JSON-like data (primitives by `Object.is`, arrays, and objects with the same
@@ -305,7 +306,7 @@ export function rowToMessage(row: MessageRow, log?: ChatLogger): ChatMessage {
   return message;
 }
 
-export function createMessage(db: SqlExecutor, message: ChatMessage, log?: ChatLogger): void {
+export function createMessage(db: SqlExecutor, message: ChatMessage, log?: ChatLogger, deviceId?: string): void {
   databaseOperation(() => {
     // Guarantee any hidden cold-start draft parent session is promoted to a visible synced session
     // before or alongside its first persisted message, even if frontend promotion IPC was skipped.
@@ -322,8 +323,12 @@ export function createMessage(db: SqlExecutor, message: ChatMessage, log?: ChatL
          AND COALESCE(json_extract(metadata_json, '$.chatV2Draft.hidden'), 0) = 1`,
       [message.sessionId, databaseNow()],
     );
-    db.run(`INSERT INTO chat_v2_messages (id, session_id, role, block_ids_json, timestamp, persistent_stable_id, parent_id, supersedes, meta_json, attachments_json, active_variant_id, variants_json, shared_context_json)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+    // A fresh parallel skeleton reserves the reply. Re-saving an existing
+    // message must not transfer a different device's running reservation.
+    const reservation = deviceId && message.role === 'assistant' && message.variants?.some(v => v.status === 'pending' || v.status === 'streaming')
+      && db.pluck("SELECT 1 FROM pragma_table_info('chat_v2_messages') WHERE name = 'device_id'");
+    db.run(`INSERT INTO chat_v2_messages (id, session_id, role, block_ids_json, timestamp, persistent_stable_id, parent_id, supersedes, meta_json, attachments_json, active_variant_id, variants_json, shared_context_json${reservation ? ', device_id' : ''})
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13${reservation ? ', ?14' : ''})
       ON CONFLICT(id) DO UPDATE SET
         session_id = excluded.session_id, role = excluded.role, block_ids_json = excluded.block_ids_json,
         timestamp = excluded.timestamp, persistent_stable_id = excluded.persistent_stable_id,
@@ -338,6 +343,7 @@ export function createMessage(db: SqlExecutor, message: ChatMessage, log?: ChatL
       message.activeVariantId ?? null,
       message.variants === undefined || message.variants === null ? null : serializeVariants(message.variants, message.id, log),
       message.sharedContext === undefined || message.sharedContext === null ? null : JSON.stringify(message.sharedContext),
+      ...(reservation ? [deviceId] : []),
     ]);
   });
 }
@@ -362,24 +368,48 @@ export function getSessionMessages(db: SqlExecutor, sessionId: string, log?: Cha
   });
 }
 
-export function getSessionMessageIds(db: SqlExecutor, sessionId: string): string[] {
+export function getSessionMessageIds(db: SqlExecutor, sessionId: string, scope: 'stored' | 'history' = 'stored'): string[] {
   return databaseOperation(() => db.all<{ id: string }>(
-    'SELECT id FROM chat_v2_messages WHERE session_id = ?1 ORDER BY timestamp ASC, rowid ASC',
+    `SELECT id FROM chat_v2_messages m WHERE ${scope === 'history' ? historyMessageSql(db) : 'm.session_id = ?1'}
+      ORDER BY m.timestamp ASC, m.rowid ASC`,
     [sessionId]).map(row => row.id));
 }
 
 /** Hydrate messages in the caller's order, bounded to 400 ids per query. */
-export function getMessagesByIds(db: SqlExecutor, sessionId: string, messageIds: string[], log?: ChatLogger): ChatMessage[] {
+export function getMessagesByIds(db: SqlExecutor, sessionId: string, messageIds: string[], log?: ChatLogger,
+  scope: 'stored' | 'history' = 'stored'): ChatMessage[] {
   return databaseOperation(() => {
     const found = new Map<string, ChatMessage>();
+    const where = scope === 'history' ? historyMessageSql(db) : 'm.session_id = ?1';
+    const projection = scope === 'history' ? `, ${historyContentGapSql(db)} AS missing_content,
+      ${historyThinkingGapSql(db)} AS missing_thinking` : '';
     for (let offset = 0; offset < messageIds.length; offset += 400) {
       const chunk = messageIds.slice(offset, offset + 400);
       if (chunk.length === 0) continue;
       const placeholders = chunk.map((_, index) => `?${index + 2}`).join(',');
-      const rows = db.all<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM chat_v2_messages
-        WHERE session_id = ?1 AND id IN (${placeholders})`, [sessionId, ...chunk]);
+      const rows = db.all<MessageRow & { missing_content?: number; missing_thinking?: number }>(
+        `SELECT ${MESSAGE_COLUMNS}${projection} FROM chat_v2_messages m
+          WHERE ${where} AND m.id IN (${placeholders})`, [sessionId, ...chunk]);
       for (const row of rows) {
-        try { found.set(row.id, rowToMessage(row, log)); } catch (error) {
+        try {
+          const message = rowToMessage(row, log);
+          const meta = message._meta;
+          if (row.missing_content && meta) {
+            if (Array.isArray(meta.canonicalContent)) {
+              meta.canonicalContent = meta.canonicalContent.filter(part => typeof part?.type === 'string' && part.type !== 'text');
+            } else delete meta.canonicalContent;
+          }
+          if (row.missing_thinking && meta) {
+            // These copies are keyed by tool call, not by thinking block. Replay
+            // only the surviving thinking blocks and preserve the tool receipts.
+            delete meta.responseReasoningItems;
+            if (Array.isArray(meta.toolResults)) for (const result of meta.toolResults) {
+              delete result.reasoningContent;
+              delete result.thoughtSignature;
+            }
+          }
+          found.set(row.id, message);
+        } catch (error) {
           log?.warn('[ChatV2Repo] Skipping malformed history message: ' + errorText(error));
         }
       }
@@ -439,27 +469,66 @@ export function loadSessionMessagesWindow(
   roleFilter: string | null,
   log?: ChatLogger,
 ): MessageWindow {
+  return readHistoryWindow(db, sessionId, { kind: 'page', offset, limit, roleFilter }, log);
+}
+
+type HistoryRange =
+  | { kind: 'full' }
+  | { kind: 'tail'; limit: number }
+  | { kind: 'page'; offset: number | bigint; limit: number; roleFilter: string | null };
+
+function historyMessageSql(db: SqlExecutor): string {
+  return `m.session_id = ?1 AND ${liveRowSql(db, 'm')}
+    AND EXISTS (SELECT 1 FROM chat_v2_sessions s WHERE s.id = ?1 AND ${readableSessionSql(db)})`;
+}
+
+/** A replay wrapper can contain every text block of the turn. Sync may have
+ * already removed the deleted id from block_ids_json, or purged a referenced row. */
+export function historyContentGapSql(db: SqlExecutor, scope: 'content' | 'all' = 'content'): string {
+  return `(EXISTS (SELECT 1 FROM chat_v2_blocks b WHERE b.message_id = m.id
+      ${scope === 'content' ? "AND b.block_type = 'content'" : ''} AND NOT (${liveRowSql(db, 'b')}))
+    OR (m.role = 'user' AND EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(m.block_ids_json) THEN m.block_ids_json ELSE '[]' END) ref
+      WHERE NOT EXISTS (SELECT 1 FROM chat_v2_blocks listed WHERE listed.id = ref.value AND listed.message_id = m.id))))`;
+}
+
+/** A reasoning receipt may contain an entire earlier thinking block. */
+export function historyThinkingGapSql(db: SqlExecutor): string {
+  return `(m.role = 'assistant' AND m.meta_json IS NOT NULL AND EXISTS (
+    SELECT 1 FROM chat_v2_blocks b WHERE b.message_id = m.id
+      AND b.block_type = 'thinking' AND NOT (${liveRowSql(db, 'b')})))`;
+}
+
+/** Match the message, block and count queries before applying offsets. Raw
+ * getSessionMessages is also used for maintenance (including trash cleanup). */
+export function readHistoryWindow(
+  db: SqlExecutor, sessionId: string, range: HistoryRange, log?: ChatLogger,
+): MessageWindow {
   return databaseOperation(() => {
-    const total = db.pluck<number>(`SELECT COUNT(*) FROM chat_v2_messages
-      WHERE session_id = ?1 AND (?2 IS NULL OR role = ?2)`, [sessionId, roleFilter])!;
-    const messageRows = db.all<MessageRow>(`SELECT ${MESSAGE_COLUMNS} FROM chat_v2_messages
-      WHERE session_id = ?1 AND (?2 IS NULL OR role = ?2)
-      ORDER BY timestamp ASC, rowid ASC LIMIT ?3 OFFSET ?4`,
-    [sessionId, roleFilter, limit, offset]);
+    const role = range.kind === 'page' ? range.roleFilter : null;
+    const source = `FROM chat_v2_messages m WHERE ${historyMessageSql(db)} AND (?2 IS NULL OR role = ?2)`;
+    const direction = range.kind === 'tail' ? 'DESC' : 'ASC';
+    const selection = `${source} ORDER BY m.timestamp ${direction}, m.rowid ${direction}`
+      + (range.kind === 'full' ? '' : ' LIMIT ?3 OFFSET ?4');
+    const params = range.kind === 'full' ? [sessionId, role]
+      : [sessionId, role, range.limit, range.kind === 'tail' ? 0 : range.offset];
+    const messageRows = db.all<MessageRow>(`SELECT ${MESSAGE_COLUMNS} ${selection}`, params);
+    const total = range.kind === 'full' ? messageRows.length
+      : db.pluck<number>(`SELECT COUNT(*) ${source}`, [sessionId, role])!;
+    if (range.kind === 'tail') messageRows.reverse();
     const messages = messageRows.flatMap(row => {
       try { return [rowToMessage(row, log)]; } catch (error) {
         log?.warn('[ChatV2Repo] Skipping malformed paged message row: ' + errorText(error));
         return [];
       }
     });
+    const chunkOrder = range.kind === 'page' ? '' : 'COALESCE(b.first_chunk_at, b.started_at) ASC,';
     const blockRows = db.all<BlockRow>(`SELECT ${BLOCK_COLUMNS_QUALIFIED} FROM chat_v2_blocks b
-      INNER JOIN (
-        SELECT id, timestamp, rowid AS message_rowid FROM chat_v2_messages
-        WHERE session_id = ?1 AND (?2 IS NULL OR role = ?2)
-        ORDER BY timestamp ASC, rowid ASC LIMIT ?3 OFFSET ?4
-      ) page_messages ON b.message_id = page_messages.id
-      ORDER BY page_messages.timestamp ASC, page_messages.message_rowid ASC, b.block_index ASC`,
-    [sessionId, roleFilter, limit, offset]);
+      INNER JOIN (SELECT id, timestamp, m.rowid AS message_rowid ${selection}) page_messages
+        ON b.message_id = page_messages.id
+      WHERE ${liveRowSql(db, 'b')}
+      ORDER BY page_messages.timestamp ASC, page_messages.message_rowid ASC, ${chunkOrder} b.block_index ASC`,
+    params);
     const blocks = blockRows.flatMap(row => {
       try { return [rowToBlock(row)]; } catch (error) {
         log?.warn('[ChatV2Repo] Skipping malformed paged block row: ' + errorText(error));
@@ -473,7 +542,7 @@ export function loadSessionMessagesWindow(
 /** `chat_v2_session_message_count` (manage_session.rs:1080-1105) with its exact error text. */
 export function countSessionMessages(db: SqlExecutor, sessionId: string): number {
   try {
-    return db.pluck<number>('SELECT COUNT(*) FROM chat_v2_messages WHERE session_id = ?1', [sessionId]) ?? 0;
+    return db.pluck<number>(`SELECT COUNT(*) FROM chat_v2_messages m WHERE ${historyMessageSql(db)}`, [sessionId]) ?? 0;
   } catch (error) {
     if (error instanceof StorageError) {
       throw new ChatV2Error('Database', `Failed to count messages for session ${sessionId}: ${error.message}`);
@@ -491,7 +560,8 @@ export function messageSummary(db: SqlExecutor): {
     counts = db.get<{ total: number; user: number; assistant: number }>(`SELECT COUNT(*) AS total,
       COALESCE(SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END), 0) AS user,
       COALESCE(SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END), 0) AS assistant
-    FROM chat_v2_messages`)!;
+    FROM chat_v2_messages m JOIN chat_v2_sessions s ON s.id = m.session_id
+    WHERE ${readableSessionSql(db)} AND ${liveRowSql(db, 'm')}`)!;
   } catch (error) {
     if (error instanceof StorageError) {
       throw new ChatV2Error('Database', `Failed to summarize messages: ${error.message}`);

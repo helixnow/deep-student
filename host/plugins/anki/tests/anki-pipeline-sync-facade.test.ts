@@ -208,6 +208,37 @@ describe('anki.pipeline (chatanki_control owner seam)', () => {
     expect(anki.pipeline.buildRetryTaskForDocument('doc-missing')).toBeNull();
   });
 
+  it('keeps repair segments attached to the original chat session', () => {
+    insertTask(db, 'source-task', 'doc-source', 0, 'Completed');
+    insertCard(db, 'source-error', 'source-task', { content: 'truncated {"front":"cell cycle' });
+    const source = 'session-course';
+    db.run('UPDATE document_tasks SET source_session_id = ?1 WHERE id = ?2', [source, 'source-task']);
+    const repair = anki.pipeline.buildRetryTaskForDocument('doc-source');
+    expect(repair).not.toBeNull();
+    expect(db.pluck('SELECT source_session_id FROM document_tasks WHERE id = ?1', [repair!.id])).toBe(source);
+  });
+
+  it('does not report error fragments as generated cards in the dashboard', async () => {
+    insertTask(db, 'error-task', 'doc-errors', 0, 'Completed');
+    insertCard(db, 'bad', 'error-task', { content: 'fragment' });
+    const sessions = await env.host.invoke('list_document_sessions', {});
+    expect(sessions).toEqual([expect.objectContaining({ documentId: 'doc-errors', totalCards: 0 })]);
+  });
+
+  it('counts only live generated cards across partial and removed segments', async () => {
+    insertTask(db, 'mixed', 'doc-partial', 0, 'Completed');
+    insertTask(db, 'removed', 'doc-partial', 1, 'Completed');
+    insertCard(db, 'ready', 'mixed');
+    insertCard(db, 'failed', 'mixed', { content: 'fragment' });
+    insertCard(db, 'discarded', 'mixed');
+    insertCard(db, 'other', 'removed');
+    db.run("UPDATE anki_cards SET deleted_at = ? WHERE id = 'discarded'", [NOW]);
+    db.run("UPDATE document_tasks SET deleted_at = ? WHERE id = 'removed'", [NOW]);
+    expect(await env.host.invoke('list_document_sessions', { limit: 1 })).toEqual([
+      expect.objectContaining({ documentId: 'doc-partial', totalTasks: 1, totalCards: 1 }),
+    ]);
+  });
+
   it('startDocumentProcessingWithId rejects before writing a task when L02 generation is unavailable', async () => {
     await expect(anki.pipeline.startDocumentProcessingWithId({ document_content: '光合作用' }, 'doc-none'))
       .rejects.toEqual({ error_type: 'Configuration', message: 'Anki 生成服务不可用：L02 未提供 llm / llmStreaming 服务', details: null });

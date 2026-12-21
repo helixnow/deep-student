@@ -72,6 +72,7 @@ describe('DockContextMenu', () => {
     setDockPinned(['chat']);
     render(<Dock />);
     fireEvent.contextMenu(dockButton('chat'));
+    expect(screen.getByTestId('wb-dock-context-menu')).toHaveAccessibleName('chat');
     fireEvent.click(screen.getByText('打开'));
     expect(windowsOf('chat')).toHaveLength(1);
   });

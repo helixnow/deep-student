@@ -18,6 +18,13 @@ export interface BackendSourceInfo {
   snippet?: string;
   score?: number;
   metadata?: Record<string, unknown>;
+  /** 历史检索块可能直接携带目标，字段格式与 sourceAdapter 一致。 */
+  sourceId?: string;
+  source_id?: string;
+  resourceId?: string;
+  resourceType?: string;
+  pageIndex?: number;
+  page_index?: number;
   /** 音视频转写命中的时间窗（毫秒，媒体学习 §1.4） */
   timeRange?: MediaTimeRange;
   /** 可直接引用的时间点标记，如 `[媒体@file_x:01:30]` */
@@ -80,6 +87,8 @@ export function convertBackendSource(
   blockId: string,
   index: number
 ): RetrievalSource {
+  const sourceId = source.source_id || source.sourceId;
+  const pageIndex = source.pageIndex ?? source.page_index;
   return {
     id: `${blockId}-source-${index}`,
     type,
@@ -91,6 +100,10 @@ export function convertBackendSource(
     score: source.score,
     metadata: {
       ...source.metadata,
+      ...(sourceId ? { sourceId } : {}),
+      ...(source.resourceId ? { resourceId: source.resourceId } : {}),
+      ...(source.resourceType ? { resourceType: source.resourceType } : {}),
+      ...(pageIndex != null ? { pageIndex } : {}),
       ...(source.timeRange ? { timeRange: source.timeRange } : {}),
       ...(source.mediaCitation ? { mediaCitation: source.mediaCitation } : {}),
       _fallbackIndex: index + 1, // 用于在 UI 层显示默认标题

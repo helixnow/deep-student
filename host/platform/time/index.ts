@@ -160,6 +160,19 @@ export function ymd(t: CivilTime): string {
   return `${yearText(t.year)}-${pad(t.month, 2)}-${pad(t.day, 2)}`;
 }
 
+/** Calendar arithmetic on the local day captured for the original turn.
+ * Interpreting the date-only value in UTC avoids DST and host-zone shifts. */
+export function localWeekCalendar(isoDay: string): string {
+  const day = new Date(isoDay + 'T00:00:00Z');
+  const monday = day.getUTCDate() - (day.getUTCDay() + 6) % 7;
+  const week = (offset: number) => Array.from('一二三四五六日', (label, index) => {
+    const date = new Date(day);
+    date.setUTCDate(monday + offset + index);
+    return '周' + label + '=' + date.toISOString().slice(0, 10);
+  }).join(' ');
+  return `本周 ${week(0)}\n下周 ${week(7)}`;
+}
+
 /** chrono `DateTime::to_rfc3339_opts`。 */
 export function toRfc3339Opts(
   epochNanos: bigint,

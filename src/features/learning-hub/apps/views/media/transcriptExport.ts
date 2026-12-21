@@ -1,6 +1,6 @@
 import type { TranscriptExportFormat, TranscriptSegment } from './mediaTranscriptApi';
 import { formatSrtTime } from './subtitleUploadParser';
-import { formatVttTimestamp } from './transcriptVtt';
+import { formatVttTimestamp, sanitizeCueText } from './transcriptVtt';
 
 export function formatTranscriptForWebExport(
   segments: readonly TranscriptSegment[],
@@ -12,7 +12,7 @@ export function formatTranscriptForWebExport(
   }
   if (format === 'vtt') {
     const body = done
-      .map((seg) => `${formatVttTimestamp(seg.startMs)} --> ${formatVttTimestamp(Math.max(seg.endMs, seg.startMs + 1))}\n${seg.text.trim()}`)
+      .map((seg) => `${formatVttTimestamp(seg.startMs)} --> ${formatVttTimestamp(Math.max(seg.endMs, seg.startMs + 1))}\n${sanitizeCueText(seg.text)}`)
       .join('\n\n');
     return `WEBVTT\n\n${body}\n`;
   }

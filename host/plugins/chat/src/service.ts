@@ -13,7 +13,7 @@ import { getSession, createSession, updateSession, deleteSessionHard } from '../
 import { getSessionAuthorityState, setSessionPlanState, consumeSessionPlanBinding } from '../repository/session-authority.ts';
 import { getMessage, getSessionMessages, createMessage, updateMessage,
   getSessionMessageIds, getMessagesByIds, hasReplayMetadata } from '../repository/messages.ts';
-import { getHistoryBlocksWithReplay } from '../repository/history-replay.ts';
+import { getActiveHistoryCompaction, getHistoryBlocksWithReplay } from '../repository/history-replay.ts';
 import {
   getBlock, getMessageBlocks, createBlock, updateBlock, toWireBlock, copyBlockReplay, appendBlockIdAtomically, listBlockPositions,
   getCompactionSummaryMessageIds, appendWorkspaceInjectionBlockId,
@@ -46,12 +46,12 @@ import { getFrozenToolSchemaOrder, mergeFrozenToolSchemaOrder, getAvailableSkill
   getMicrocompactAnchor, setMicrocompactAnchor, markAvailableSkillsSnapshotStale } from './session-metadata.ts';
 import { databaseOperation } from '../repository/errors.ts';
 import { updateBlockReplay, getBlockReplayMap, clearBlockLlmContent } from '../repository/block-replay.ts';
-import { createCompaction, getActiveCompaction, getCompactionById, listCompactions,
+import { createCompaction, getCompactionById, listCompactions,
   setSessionLastCompaction, clearSessionLastCompaction, invalidateCompactionForMessage } from '../repository/compactions.ts';
 
 export function createChatSessionService(storage: StorageService, log: ChatLogger, hooks: EmergencyCancelHooks,
   contributions: () => readonly AgentToolExecutor[], staleAnkiReaper: StaleAnkiBlockReaperSlot,
-  activeGoalRuntime: () => GoalRuntime | undefined): ChatSessionService {
+  activeGoalRuntime: () => GoalRuntime | undefined, deviceId?: string): ChatSessionService {
   const db = () => chatDatabase(storage);
   const database: ChatV2Database = {
     getConn: db,
@@ -113,11 +113,11 @@ export function createChatSessionService(storage: StorageService, log: ChatLogge
     deleteSessionV2: sessionId => databaseOperation(() => db().transaction(tx => deleteSessionHard(tx, sessionId, log), { behavior: 'immediate' })),
     getMessage: (messageId: string): ChatMessage | null => getMessage(db(), messageId),
     getSessionMessages: (sessionId: string): ChatMessage[] => getSessionMessages(db(), sessionId, log),
-    getSessionMessageIdsWithConn: getSessionMessageIds,
-    getMessagesByIdsWithConn: (conn, sessionId, ids) => getMessagesByIds(conn, sessionId, ids, log),
+    getSessionMessageIdsWithConn: (conn, sessionId) => getSessionMessageIds(conn, sessionId, 'history'),
+    getMessagesByIdsWithConn: (conn, sessionId, ids) => getMessagesByIds(conn, sessionId, ids, log, 'history'),
     getHistoryBlocksWithReplayWithConn: (conn, ids) => getHistoryBlocksWithReplay(conn, ids, log),
-    createMessage: (message: ChatMessage): void => createMessage(db(), message, log),
-    createMessageWithConn: (conn, message) => createMessage(conn, message, log),
+    createMessage: (message: ChatMessage): void => createMessage(db(), message, log, deviceId),
+    createMessageWithConn: (conn, message) => createMessage(conn, message, log, deviceId),
     getMessageWithConn: getMessage,
     updateMessageWithConn: (conn, message) => updateMessage(conn, message, log),
     getCompactionSummaryMessageIdsWithConn: getCompactionSummaryMessageIds,
@@ -141,7 +141,7 @@ export function createChatSessionService(storage: StorageService, log: ChatLogge
     copyBlockReplayWithConn: copyBlockReplay,
     clearBlockLlmContentWithConn: clearBlockLlmContent,
     createCompactionWithConn: createCompaction,
-    getActiveCompactionWithConn: (conn, sessionId) => getActiveCompaction(conn, sessionId, log),
+    getActiveCompactionWithConn: (conn, sessionId) => getActiveHistoryCompaction(conn, sessionId, log),
     getCompactionByIdWithConn: getCompactionById,
     listCompactionsWithConn: listCompactions,
     setSessionLastCompactionWithConn: (conn, sessionId, compactionId) => setSessionLastCompaction(conn, sessionId, compactionId, log),

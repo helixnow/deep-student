@@ -252,3 +252,83 @@ describe('AnkiTemplateCardFace', () => {
     expect(onFlip).not.toHaveBeenCalled();
   });
 });
+
+describe('Anki card question and answer separation', () => {
+  it('does not announce a collapsed hint, including bare text nodes in nested details', () => {
+    const view = render(
+      <AnkiTemplateCardFace
+        card={{ ...card, front: 'Question', back: 'Secret answer' }}
+        template={{
+          ...template, note_type: 'Basic', fields: ['Front', 'Back'],
+          front_template: '{{Front}} {{hint:Back}} <details><summary>More</summary>Hidden clue</details>'
+            + '<details open><summary>Context</summary>Visible clue<details>Nested secret</details></details>',
+        }}
+        side="front"
+        interactiveFrame
+      />,
+    );
+    const narration = view.getByTestId('anki-card-face-front-text');
+    expect(narration).toHaveTextContent('Question Back More Context Visible clue');
+    expect(narration).not.toHaveTextContent(/Secret answer|Hidden clue|Nested secret/);
+    expect(view.container.querySelector('iframe')!.srcdoc).toContain('Secret answer');
+  });
+
+  it.each([true, false])('accepts historical positive C01 markers and masks repeated references (template %s)', (loaded) => {
+    const Text = '{{C01::Tokyo::city}} / {{c3::日本}} / {{c01::東京::都市}}';
+    const historical = { ...card, text: Text, front: Text, extra_fields: { Text, AnkiCardOrd: '0' } };
+    const view = render(<AnkiTemplateCardFace card={historical} template={loaded ? template : null} side="front" />);
+    const narration = view.getByTestId('anki-card-face-front-text');
+    expect(narration).toHaveTextContent('[...]city / 日本 / [...]都市');
+    expect(narration).not.toHaveTextContent(/Tokyo|東京/);
+    view.rerender(<AnkiTemplateCardFace card={historical} template={loaded ? template : null} side="back" />);
+    expect(view.getByTestId('anki-card-face-back-text')).toHaveTextContent('Tokyo / 日本 / 東京');
+  });
+
+  it('never falls back to an unmasked raw field when an old cloze template renders an empty front', () => {
+    const view = render(
+      <AnkiTemplateCardFace
+        card={card}
+        template={{ ...template, front_template: '{{#Removed}}{{cloze:Removed}}{{/Removed}}' }}
+        side="front"
+      />,
+    );
+    expect(view.container).not.toHaveTextContent('Paris');
+    expect(view.container).toHaveTextContent('city');
+  });
+
+  it('keeps the answer and its extra explanation together when the original template is missing', () => {
+    const view = render(<AnkiTemplateCardFace card={{ ...card, back: 'Extra info' }} side="back" />);
+    expect(view.container).toHaveTextContent('Paris');
+    expect(view.container).toHaveTextContent('Extra info');
+    expect(view.container).not.toHaveTextContent('city');
+  });
+});
+
+describe('sparse imported clozes', () => {
+  const Text = '甲 {{c2::东}}，乙 {{c7::西}}。';
+  it.each([true, false])('keeps a collapsed APKG note intact and masks invalidated ordinals (template %s)', (loaded) => {
+    for (const metadata of [{ AnkiCardScope: 'note', AnkiCardOrd: '1' }, { AnkiCardOrd: '0' }]) {
+      const view = render(<AnkiTemplateCardFace
+        card={{ ...card, front: Text, text: Text, extra_fields: { Text, ...metadata } }}
+        template={loaded ? template : null}
+        side="front"
+      />);
+      expect(view.container).toHaveTextContent('甲 [...]，乙 [...]。');
+      view.unmount();
+    }
+  });
+
+  it('preserves HTML, a nested formula and an extra explanation without a template', () => {
+    const question = String.raw`<b>甲</b> {{c7::\(\sqrt{\frac{1}{2}}\)::根式}}`;
+    const oldCard = { ...card, front: question, text: question, extra_fields: { Extra: '小于 &lt; 1' } };
+    const view = render(<AnkiTemplateCardFace card={oldCard} side="front" />);
+    expect(view.container).toHaveTextContent('甲 [...]根式');
+    expect(view.container).not.toHaveTextContent(/frac|小于/);
+    view.rerender(<AnkiTemplateCardFace card={oldCard} side="back" />);
+    const html = view.container.querySelector('iframe')!.srcdoc;
+    const face = new DOMParser().parseFromString(html, 'text/html');
+    expect(face.querySelector('b')?.textContent).toBe('甲');
+    expect(face.querySelector('.cloze-revealed math msqrt mfrac')).not.toBeNull();
+    expect(view.container).toHaveTextContent('小于 < 1');
+  });
+});

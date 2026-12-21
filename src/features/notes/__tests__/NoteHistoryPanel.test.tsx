@@ -29,6 +29,54 @@ function deferred<T>() {
 beforeEach(() => vi.resetAllMocks());
 
 describe('note history API and independent panel', () => {
+  it('distinguishes a load failure from empty history and retries in place', async () => {
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('history offline'))
+      .mockResolvedValueOnce({ items: [summary('recovered')], next_cursor: null });
+    render(<NoteHistoryPanel noteId="n1" open onOpenChange={vi.fn()} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('history offline');
+    expect(screen.queryByText(/暂无历史/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByRole('button', { name: /recovered/ })).toBeEnabled();
+  });
+
+  it('shows the actual current title, focuses cancel and reports only the active restore', async () => {
+    const commit = deferred<{ id: string; name: string; path: string }>();
+    const title = '同名课件'.repeat(30) + ' Current title';
+    vi.mocked(invoke).mockImplementation(async command => {
+      if (command === 'notes_history_list') return { items: [summary('v1')], next_cursor: null };
+      if (command === 'notes_history_get') return revision('v1');
+      if (command === 'notes_history_current') return { title, content_md: 'current', updated_at: 'original' };
+      if (command === 'notes_history_restore_current') return commit.promise;
+      throw new Error(String(command));
+    });
+    render(<NoteHistoryPanel noteId="n1" open onOpenChange={vi.fn()} beforeOverwrite={async () => true} onRestoredCurrent={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: /v1/ }));
+    const open = await screen.findByRole('button', { name: '覆盖当前笔记…' });
+    fireEvent.click(open);
+    expect(await screen.findByRole('group', { name: '确认覆盖当前笔记' })).toHaveTextContent(title);
+    const cancel = screen.getByRole('button', { name: '取消覆盖' });
+    expect(cancel).toHaveFocus();
+    expect(screen.getByRole('button', { name: '恢复为新副本' })).toBeDisabled();
+    fireEvent.click(cancel);
+    expect(open).toHaveFocus();
+    fireEvent.click(open);
+    fireEvent.click(await screen.findByRole('button', { name: '保留当前版本并覆盖' }));
+    expect(screen.queryByText('正在创建副本…')).toBeNull();
+    await act(async () => { commit.resolve({ id: 'n1', name: 'v1', path: '/n1' }); });
+    expect(await screen.findByRole('button', { name: '解除长期保留' })).toBeEnabled();
+    expect(screen.getByRole('status')).toHaveTextContent('已恢复当前笔记');
+  });
+
+  it('previews selected CRLF lines with exactly the text the host restores', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ items: [summary('v1')], next_cursor: null })
+      .mockResolvedValueOnce({ ...revision('v1'), content_md: 'first\r\nline two\r\n\r\nlast' });
+    render(<NoteHistoryPanel noteId="n1" open onOpenChange={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: /v1/ }));
+    fireEvent.click(await screen.findByRole('checkbox', { name: '只恢复选定行' }));
+    fireEvent.change(screen.getByRole('spinbutton', { name: '结束行' }), { target: { value: '2' } });
+    expect(screen.getByLabelText('选段恢复预览').textContent).toBe('first\r\nline two');
+  });
+
   it('restores a supported columns envelope whole and blocks future capabilities', async () => {
     let serializer = 'markdown-v1+ds-columns-v1';
     vi.mocked(invoke).mockImplementation(async command => {

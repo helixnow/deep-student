@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { DataSpaceManager } from '../../../platform/storage/data-space.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
 
 const dirs: string[] = [];
 function tempDir(): string {
@@ -12,7 +13,12 @@ function tempDir(): string {
 }
 function seedSlot(dir: string, payload: string): void {
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'mistakes.db'), payload);
+  const storage = createStorageService({ baseDir: dir, dataLocalDir: dir });
+  try {
+    const db = storage.openFile(path.join(dir, 'mistakes.db'));
+    db.run('CREATE TABLE slot_data (payload TEXT NOT NULL)');
+    db.run('INSERT INTO slot_data VALUES (?)', [payload]);
+  } finally { storage.dispose(); }
 }
 function manager(base: string): DataSpaceManager {
   return new DataSpaceManager(base, { recover: async () => 'Clean' });
@@ -142,7 +148,9 @@ it('rollback_trash_of_old_slot_survives_cutover_restart', async () => {
   const slotsDir = path.dirname(slotBTrash!);
 
   const slotATrash = path.join(slotsDir, 'slotA.trash-20260824000000-manual');
-  seedSlot(slotATrash, 'previous-rollback');
+  // A previous rollback is opaque. Restart must preserve even a non-SQLite file byte for byte.
+  fs.mkdirSync(slotATrash);
+  fs.writeFileSync(path.join(slotATrash, 'mistakes.db'), 'previous-rollback');
 
   seedSlot(first.slotDir('slotB'), 'restored-backup');
   first.markRestoreCutoverPending('slotB', 'backup-r10-trash');
@@ -151,6 +159,16 @@ it('rollback_trash_of_old_slot_survives_cutover_restart', async () => {
   const restarted = manager(base);
   await restarted.initializeOnStart();
   expect(restarted.activeSlot()).toBe('slotB');
+  // Boot selects B before migrations and activation can finish. Neither rollback
+  // may be discarded while the restore lease is still outstanding.
+  expect(restarted.restoreCutoverPending()?.activation_committed).toBe(false);
+  expect(fs.existsSync(slotBTrash!)).toBe(true);
+  expect(fs.statSync(slotATrash).isDirectory()).toBe(true);
+  restarted.markRestoreActivationCommitted(restarted.activeDir(), 'backup-r10-trash');
+  expect(restarted.completeRestoreCutover(restarted.activeDir())).toBe(true);
+  const activated = manager(base);
+  await activated.initializeOnStart();
+  expect(activated.activeSlot()).toBe('slotB');
   expect(fs.existsSync(slotBTrash!)).toBe(false);
   expect(fs.statSync(slotATrash).isDirectory()).toBe(true);
   expect(fs.readFileSync(path.join(slotATrash, 'mistakes.db'), 'utf8')).toBe('previous-rollback');

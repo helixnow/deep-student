@@ -4,6 +4,7 @@
  * `src/memory-flush.ts`.
  */
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
+import { isAllowedFlushSource } from '../../memory/api.ts';
 
 export const MEMORY_FLUSH_LEDGER_TABLE = 'chat_v2_compaction_memory_flushes';
 export const MEMORY_FLUSH_SEGMENT_MAX_CHARS = 12_000;
@@ -99,6 +100,9 @@ export function ensureMemoryFlushLedgerWithConn(db: SqlExecutor): void {
 export function enqueueMemoryFlushWithConn(db: SqlExecutor, pending: PendingMemoryFlush,
   nowMs: number): boolean {
   ensureMemoryFlushLedgerWithConn(db);
+  // Even direct or legacy enqueue callers cannot leave a prohibited turn
+  // (or an assistant echo embedded in its cached plan) in the memory queue.
+  const allowed = isAllowedFlushSource(pending.segmentText);
   const result = db.run(`
     INSERT OR IGNORE INTO ${MEMORY_FLUSH_LEDGER_TABLE} (
         segment_id, compaction_id, session_id, segment_ordinal, segment_text,
@@ -111,14 +115,14 @@ export function enqueueMemoryFlushWithConn(db: SqlExecutor, pending: PendingMemo
     pending.compactionId,
     pending.sessionId,
     pending.segmentOrdinal,
-    pending.segmentText,
-    pending.extractionJson ?? null,
+    allowed ? pending.segmentText : '',
+    allowed ? pending.extractionJson ?? null : null,
     pending.factsCompleted ?? 0,
     pending.activitiesCompleted ?? 0,
     pending.spaceId ?? null,
     pending.namespaceFolderId ?? null,
     pending.memoryScope ?? null,
-    pending.scopeStatus ?? null,
+    allowed ? pending.scopeStatus ?? null : 'unavailable:excluded_source',
     nowMs,
   ]);
   return result.changes === 1;
@@ -166,10 +170,8 @@ interface LedgerRow {
 }
 
 function toPending(row: LedgerRow): PendingMemoryFlush {
-  const scopeStatus: MemoryFlushScopeStatus | null =
-    row.scope_status === 'resolved' || row.scope_status === 'unavailable'
-      ? row.scope_status
-      : null;
+  // Unknown or rejected statuses must never fall back to pre-upgrade scope resolution.
+  const scopeStatus = row.scope_status ?? null;
   return {
     segmentId: row.segment_id,
     compactionId: row.compaction_id,

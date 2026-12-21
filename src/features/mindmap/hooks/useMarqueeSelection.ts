@@ -16,6 +16,7 @@ import {
   type OnSelectionChangeParams,
 } from '@xyflow/react';
 import type { MindMapStoreApi } from '../store';
+import { selectionIdsEqual } from '../store/mindmapStoreHelpers';
 import type { MindMapNode } from '../types';
 import {
   buildSubtreeSpatialIndex,
@@ -141,14 +142,6 @@ export function screenMarqueeToWorldAABB(
     maxX: (hiScreenX - vx) / safeZoom,
     maxY: (hiScreenY - vy) / safeZoom,
   };
-}
-
-function selectionIdsEqual(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false;
-  if (a.length === 0) return true;
-  if (a.length === 1) return a[0] === b[0];
-  const setB = new Set(b);
-  return a.every((id) => setB.has(id));
 }
 
 interface MarqueePointerSession {
@@ -279,6 +272,8 @@ export function useMarqueeSelection(
 
   const onPanePointerDownCapture = useCallback<React.PointerEventHandler<HTMLDivElement>>(
     (event) => {
+      // 下一次独立点击不应被上次框选后的 click 抑制吞掉。
+      suppressClickUntilRef.current = 0;
       const {
         bvhPointerEnabled: enabled,
         disabled: isDisabled,
@@ -297,8 +292,10 @@ export function useMarqueeSelection(
 
       if (curVariant === 'conservative') {
         if (!event.shiftKey) return;
-        // 保守模式下按住 Shift 在空白区拖拽即框选，阻止事件下传触发 RF 默认左键平移
+        // RF 的平移监听 mousedown。仅停止 pointerdown 冒泡仍会产生兼容鼠标事件。
+        event.preventDefault();
         event.stopPropagation();
+        target.closest<HTMLElement>('.mindmap-container')?.focus({ preventScroll: true });
       } else {
         // 激进模式下若按住 Space 临时平移，RF 会给 pane 注入 draggable 类，此时让位给平移
         if (target.classList.contains('draggable')) return;
@@ -405,10 +402,15 @@ export function useMarqueeSelection(
       event.stopPropagation();
       if (!cancelled) {
         suppressClickUntilRef.current = Date.now() + POST_MARQUEE_CLICK_SUPPRESS_MS;
+        const { focusedNodeId, selection } = storeApi.getState();
+        if (!focusedNodeId || !selection.includes(focusedNodeId)) {
+          const first = selection[0] ?? null;
+          storeApi.setState({ focusedNodeId: first, selectionAnchorId: first });
+        }
       }
       liveRef.current.onMarqueeEnd?.();
     },
-    [hideSelectionBox],
+    [hideSelectionBox, storeApi],
   );
 
   const onPanePointerUpCapture = useCallback<React.PointerEventHandler<HTMLDivElement>>(

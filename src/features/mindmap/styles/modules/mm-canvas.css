@@ -13,16 +13,22 @@
   animation: content-fade-in var(--mm-dur-enter, 150ms) var(--mm-ease-enter, ease-out) both;
 }
 
-/* --- 导出模式 (.mm-exporting) --- */
+/* React Flow 节点内联 pointer-events: all。按住画布时让第二指留给缩放，
+   导出时避免鼠标悬停路径混入图片。 */
+:where(.mm-touch-canvas)[data-mm-pane-touch] .react-flow__node.selected.draggable,
 .mm-exporting * {
   /* stylelint-disable-next-line declaration-no-important */
-  transition: none !important;
+  pointer-events: none !important;
+}
+
+/* 导出和大图共用的过渡抑制见 node-edge-enhancements.css。 */
+.mm-exporting * {
   /* stylelint-disable-next-line declaration-no-important */
   animation: none !important;
 }
 
-.mindmap-container.mm-exporting .mm-node-actions,
-.mindmap-container.mm-exporting .mm-collapse-btn:not(.is-collapsed) {
+.mm-exporting .mm-node-actions,
+.mm-exporting .mm-collapse-btn:not(.is-collapsed) {
   display: none;
   opacity: 0;
   pointer-events: none;
@@ -112,15 +118,16 @@
   font-weight: 600;
 }
 
-.mm-canvas-mode-select .react-flow__pane {
+.mm-canvas-mode-select .react-flow__pane::before,
+.mm-canvas-mode-select .react-flow__pane.selection {
   cursor: crosshair;
 }
 
-.mm-canvas-mode-pan .react-flow__pane {
+.mm-canvas-mode-pan .react-flow__pane::before {
   cursor: grab;
 }
 
-.mm-canvas-mode-pan .react-flow__pane.dragging {
+.mm-canvas-mode-pan .react-flow__pane.dragging::before {
   cursor: grabbing;
 }
 

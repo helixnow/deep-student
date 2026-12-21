@@ -32,6 +32,7 @@ import {
 } from '@phosphor-icons/react';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { useViewVisibility } from '@/hooks/useViewVisibility';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { registerTaskDashboardAgentSurface } from '@/features/workbench/apps/system/agentSurfaceRegistry';
 // A45-2：Agent 表面扩展（状态令牌 + 焦点会话失败分段），见 docs/dev/acr/ACR-4.5.md
 import { listFailedDocumentTasks } from '@/features/anki/taskControl';
@@ -202,6 +203,8 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
   // Hook 必须始终调用；Workbench 窗口通过 isVisible 覆盖 legacy currentView。
   const { isActive: isLegacyViewActive } = useViewVisibility('task-dashboard');
   const isViewActive = isVisible ?? isLegacyViewActive;
+  const [documentVisible, setDocumentVisible] = useState(() => typeof document === 'undefined' || !document.hidden);
+  const detailsVisible = isViewActive && documentVisible;
 
   // 防休眠开关（长任务时阻止系统休眠）
   const [preventSleep, setPreventSleep] = useState(false);
@@ -278,6 +281,7 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
       return;
     }
 
+    setDocumentVisible(!document.hidden);
     let effectActive = true;
     let timerId: ReturnType<typeof setTimeout> | null = null;
 
@@ -303,6 +307,7 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
 
     const handleVisibility = () => {
       if (!effectActive) return;
+      setDocumentVisible(!document.hidden);
       if (timerId) clearTimeout(timerId);
       timerId = null;
       if (document.hidden) {
@@ -311,7 +316,9 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
       }
       void load();
     };
-    document.addEventListener('visibilitychange', handleVisibility);
+    const removeVisibilityListener = registerEventEntries([
+      { target: 'document', type: 'visibilitychange', listener: handleVisibility },
+    ]);
 
     return () => {
       effectActive = false;
@@ -320,7 +327,7 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
       }
       loadGenerationRef.current += 1;
       if (timerId) clearTimeout(timerId);
-      document.removeEventListener('visibilitychange', handleVisibility);
+      removeVisibilityListener();
     };
   }, [load, isViewActive]);
 
@@ -368,7 +375,8 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
 
   // 聚合指标
   const metrics = useMemo(() => {
-    const totalCards = stats?.totalCards ?? 0;
+    // get_anki_stats 含错误碎片，任务卡片数与实际可用卡片保持一致。
+    const totalCards = Math.max(0, (stats?.totalCards ?? 0) - (stats?.errorCards ?? 0));
     const totalDocs = stats?.totalDocuments ?? 0;
     const totalTasks = sessions.reduce((s, d) => s + d.totalTasks, 0);
     const failedTasks = sessions.reduce((s, d) => s + d.failedTasks, 0);
@@ -884,6 +892,7 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
                   type="search"
                   value={search}
                   onChange={e => setSearch(e.target.value)}
+                  aria-label={t('taskDashboard.searchPlaceholder')}
                   placeholder={t('taskDashboard.searchPlaceholder')}
                   className={`h-7 pl-7 pr-7 text-sm [@media(pointer:coarse)]:h-[var(--touch-target-size)] ${
                     isSmallScreen
@@ -995,26 +1004,26 @@ export const AnkiTasksApp: React.FC<AnkiTasksAppProps> = ({
                 <span className="hidden w-[15px] flex-shrink-0 sm:block" />
                 <span className="flex-1 min-w-0">{t('taskDashboard.colName')}</span>
                 <span className="w-[60px] sm:w-[72px] flex-shrink-0">{t('taskDashboard.colStatus')}</span>
-                <span className="w-[40px] sm:w-[48px] flex-shrink-0 text-right">{t('taskDashboard.chartCards')}</span>
+                <span className="wb-at-col-cards flex-shrink-0 text-right">{t('taskDashboard.chartCards')}</span>
                 <span className="w-[140px] flex-shrink-0 wb-at-col-progress">{t('taskDashboard.progressLabel')}</span>
                 <span className="w-[80px] flex-shrink-0 text-right hidden sm:block">{t('taskDashboard.colTime')}</span>
                 {/* 操作列占位：移动端行内操作簇已隐藏（操作收入展开区），无需占位 */}
-                {!isSmallScreen && <span className="w-[120px] flex-shrink-0" />}
+                {!isSmallScreen && <span className="wb-at-actions-placeholder w-[120px] flex-shrink-0" />}
               </div>
 
               {/* 行：超过阈值走窗口虚拟化（复用外层滚动视口，动态量高兼容展开区） */}
               <SettingsVirtualList
                 items={sortedAndFiltered.map((s): SettingsVirtualItem => ({
                   key: s.documentId,
-                  estimateSize: isViewActive && expandedId === s.documentId ? 320 : 48,
+                  estimateSize: detailsVisible && expandedId === s.documentId ? 320 : 48,
                   render: () => (
                     <SessionRow
                       key={s.documentId}
                       session={s}
                       isSmallScreen={isSmallScreen}
-                      expanded={isViewActive && expandedId === s.documentId}
+                      expanded={detailsVisible && expandedId === s.documentId}
                       onToggle={() => setExpandedId(p => (p === s.documentId ? null : s.documentId))}
-                      onJump={() => s.sourceSessionId && onNavigateToChat?.(s.sourceSessionId)}
+                      onJump={onNavigateToChat ? () => s.sourceSessionId && onNavigateToChat(s.sourceSessionId) : undefined}
                       onRefresh={load}
                     />
                   ),

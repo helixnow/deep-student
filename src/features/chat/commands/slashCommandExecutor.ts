@@ -27,6 +27,7 @@ import type { PanelStates } from '../core/types/common';
 import { requestKbScopePicker } from '../kbScope/kbScope';
 import { requestChatNewSession } from '../navigation/pendingChatNavigation';
 import {
+  ANSWER_FIRST_QUIZ_FLAG,
   buildStudyWorkflowPrompt,
   parseGoalCommandArgs,
   parseRememberRuleArgs,
@@ -728,6 +729,12 @@ export async function executeBuiltinSlashCommand(
     case 'quiz': {
       if (isStreaming) {
         showGlobalNotification('info', t('chatV2:slashCommands.common.busyStreaming'));
+        return;
+      }
+      if (firstToken === ANSWER_FIRST_QUIZ_FLAG) {
+        // This one-off quiz must not pin qbank-tools to later turns.
+        const prompt = t('chatV2:slashCommands.quiz.answerFirstPrompt');
+        await deps.sendRawPrompt(trailingAfterSub ? `${trailingAfterSub}\n\n${prompt}` : prompt);
         return;
       }
       await activateAndSendWorkflow('quiz', rawArgs);

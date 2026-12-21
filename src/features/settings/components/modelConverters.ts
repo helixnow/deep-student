@@ -279,6 +279,10 @@ const normalizeDeepSeekModelAdapter = (
   return adapter ?? 'openai';
 };
 
+// 旧档案可只含 status，宿主反序列化时会把缺省的 enabled 补为 true。
+export const isModelProfileEnabled = (profile: ModelProfile) =>
+  profile.enabled !== false && profile.status?.toLowerCase() !== 'disabled';
+
 export const convertProfileToApiConfig = (profile: ModelProfile, vendor: VendorConfig): ApiConfig => {
   const providerScope = profile.providerScope ?? vendor.providerType;
   const maxTokensLimit =
@@ -315,7 +319,7 @@ export const convertProfileToApiConfig = (profile: ModelProfile, vendor: VendorC
     isEmbedding: profile.isEmbedding,
     isReranker: profile.isReranker,
     isImageGeneration: profile.isImageGeneration,
-    enabled: profile.enabled !== false && profile.status !== 'disabled',
+    enabled: isModelProfileEnabled(profile),
     modelAdapter,
     maxOutputTokens: profile.maxOutputTokens ?? 0,
     temperature: profile.temperature ?? 0.7,

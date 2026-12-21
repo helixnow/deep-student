@@ -15,6 +15,7 @@ import {
   type VfsFolderItem,
 } from '../src/folder-types.ts';
 import { callNoteRepository, vfsRepositories } from './services.ts';
+import { isTrashedWithConn } from './trash.ts';
 import { runWithoutChangeLogEcho } from '../../vfs-repos/api.ts';
 
 /** Logging surface needed when an auxiliary cache invalidation fails. */
@@ -47,7 +48,9 @@ interface FolderItemRow {
 
 const FOLDER_COLUMNS = `id, parent_id, title, icon, color, is_expanded, is_favorite, sort_order,
   CASE typeof(created_at) WHEN 'text' THEN CAST(strftime('%s', created_at) AS INTEGER) * 1000 ELSE created_at END AS created_at,
-  CASE typeof(updated_at) WHEN 'text' THEN CAST(strftime('%s', updated_at) AS INTEGER) * 1000 ELSE updated_at END AS updated_at`;
+  CASE typeof(updated_at) WHEN 'text'
+    THEN CAST(strftime('%s', updated_at) AS INTEGER) * 1000 + CAST(substr(strftime('%f', updated_at), 4, 3) AS INTEGER)
+    ELSE updated_at END AS updated_at`;
 
 const FOLDER_ITEM_COLUMNS = 'id, folder_id, item_type, item_id, sort_order, created_at, cached_path';
 
@@ -208,25 +211,6 @@ export function getFolderDepthWithConn(conn: SqlExecutor, folderId: string): num
   }
 }
 
-function getSubtreeDepthWithConn(conn: SqlExecutor, folderId: string): number {
-  try {
-    const depth = conn.pluck<number>(
-      `WITH RECURSIVE folder_tree AS (
-         SELECT id, parent_id, 1 AS depth FROM folders WHERE id = ?1
-         UNION ALL
-         SELECT f.id, f.parent_id, ft.depth + 1
-         FROM folders f JOIN folder_tree ft ON f.parent_id = ft.id
-         WHERE ft.depth < ?2
-       )
-       SELECT COALESCE(MAX(depth), 1) FROM folder_tree`,
-      [folderId, MAX_FOLDER_DEPTH + 1],
-    );
-    return Number(depth ?? 1);
-  } catch {
-    return 1;
-  }
-}
-
 export function countAllFoldersWithConn(conn: SqlExecutor): number {
   return database(() => Number(conn.pluck<number>('SELECT COUNT(*) FROM folders WHERE deleted_at IS NULL') ?? 0));
 }
@@ -261,28 +245,9 @@ export function renameFolderIfVersionWithConn(
   folderId: string,
   title: string,
   expectedUpdatedAt: number,
-  log?: FolderLog,
+  _log?: FolderLog,
 ): void {
-  database(() => {
-    const now = Math.max(Date.now(), expectedUpdatedAt + 1);
-    const affected = conn.run(
-      `UPDATE folders SET title = ?1, updated_at = ?2
-       WHERE id = ?3 AND deleted_at IS NULL AND updated_at = ?4`,
-      [title, now, folderId, expectedUpdatedAt],
-    ).changes;
-    if (affected === 0) {
-      const exists = conn.pluck<number>(
-        'SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND deleted_at IS NULL)',
-        [folderId],
-      ) ?? 0;
-      if (exists === 0) throw new VfsError('FolderNotFound', { folder_id: folderId });
-      throw new VfsError('Conflict', {
-        key: 'folders.conflict',
-        message: `Folder ${folderId} changed before the rename could be applied`,
-      });
-    }
-    invalidateFolderSubtree(conn, folderId, log);
-  });
+  vfsRepositories().folders.renameFolderIfVersion(conn, folderId, title, expectedUpdatedAt);
 }
 
 /** `VfsFolderRepo::update_folder_with_conn` (folder_repo.rs:1069-1135). */
@@ -335,43 +300,9 @@ export function moveFolderWithConn(
   conn: SqlExecutor,
   folderId: string,
   newParentId: string | undefined,
-  log?: FolderLog,
+  _log?: FolderLog,
 ): void {
-  database(() => {
-    if (getFolderWithConn(conn, folderId) === undefined) {
-      throw new VfsError('FolderNotFound', { folder_id: folderId });
-    }
-
-    if (newParentId !== undefined) {
-      if (!folderExistsWithConn(conn, newParentId)) {
-        throw new VfsError('InvalidParent', {
-          folder_id: newParentId,
-          reason: 'Target parent folder does not exist',
-        });
-      }
-      if (getFolderIdsRecursiveWithConn(conn, folderId).includes(newParentId)) {
-        throw new VfsError('InvalidParent', {
-          folder_id: newParentId,
-          reason: 'Cannot move folder to its own descendant',
-        });
-      }
-      const parentDepth = getFolderDepthWithConn(conn, newParentId);
-      const subtreeDepth = getSubtreeDepthWithConn(conn, folderId);
-      if (parentDepth + subtreeDepth >= MAX_FOLDER_DEPTH) {
-        throw new VfsError('FolderDepthExceeded', {
-          folder_id: folderId,
-          current_depth: parentDepth + subtreeDepth,
-          max_depth: MAX_FOLDER_DEPTH,
-        });
-      }
-    }
-
-    conn.run(
-      'UPDATE folders SET parent_id = ?1, updated_at = ?2 WHERE id = ?3',
-      [newParentId ?? null, Date.now(), folderId],
-    );
-    invalidateFolderSubtree(conn, folderId, log);
-  });
+  vfsRepositories().folders.moveFolder(conn, folderId, newParentId ?? null);
 }
 
 // -------------------------------------------------------------------------- recursive queries
@@ -695,29 +626,44 @@ export function isItemInFolderWithConn(
   )));
 }
 
+/** An individually restored item must be reachable even if its former parent is still in Trash. */
+export function restoreItemLocationWithConn(conn: SqlExecutor, itemType: string, itemId: string): void {
+  const canonical = canonicalFolderItemType(itemType);
+  conn.run(`UPDATE folder_items SET folder_id = NULL, cached_path = NULL, updated_at = ?3
+    WHERE item_type = ?1 AND item_id = ?2 AND deleted_at IS NULL AND folder_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM folders WHERE id = folder_items.folder_id AND deleted_at IS NULL)`,
+  [canonical, itemId, Date.now()]);
+  vfsRepositories().pathCache.invalidate(conn, canonical, itemId);
+}
+
 export function moveItemToFolderWithConn(
   conn: SqlExecutor,
   itemType: string,
   itemId: string,
   newFolderId: string | undefined,
+  cachedPath: string | null = null,
 ): void {
   database(() => {
     const canonical = canonicalFolderItemType(itemType);
+    if (isTrashedWithConn(conn, canonical, itemId)) {
+      throw new VfsError('NotFound', { resource_type: 'Resource', id: itemId });
+    }
     if (newFolderId !== undefined && !folderExistsWithConn(conn, newFolderId)) {
       throw new VfsError('FolderNotFound', { folder_id: newFolderId });
     }
     const affected = conn.run(
-      `UPDATE folder_items SET folder_id = ?1, cached_path = NULL
+      `UPDATE folder_items SET folder_id = ?1, cached_path = ?5, updated_at = ?4
        WHERE item_id = ?2 AND item_type = ?3 AND deleted_at IS NULL`,
-      [newFolderId ?? null, itemId, canonical],
+      [newFolderId ?? null, itemId, canonical, Date.now(), cachedPath],
     ).changes;
     if (affected === 0) {
       conn.run(
-        `INSERT INTO folder_items (id, item_type, item_id, folder_id, sort_order, cached_path, created_at)
-         VALUES (?1, ?2, ?3, ?4, 0, NULL, ?5)`,
-        [generateFolderItemId(), canonical, itemId, newFolderId ?? null, Date.now()],
+        `INSERT INTO folder_items (id, item_type, item_id, folder_id, sort_order, cached_path, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 0, ?6, ?5, ?5)`,
+        [generateFolderItemId(), canonical, itemId, newFolderId ?? null, Date.now(), cachedPath],
       );
     }
+    vfsRepositories().pathCache.invalidate(conn, canonical, itemId);
     markItemIndexesPendingWithConn(conn, itemId);
   });
 }

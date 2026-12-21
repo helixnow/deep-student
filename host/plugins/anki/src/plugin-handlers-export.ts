@@ -8,6 +8,7 @@ import { isVirtualUri } from '../../../platform/storage/file-names.ts';
 import type { CustomAnkiTemplate } from '../../../../contracts/ipc/generated/L16-anki.ts';
 import { decodeTemplateRow, type TemplateRow } from './templates.ts';
 import {
+  defaultApkgPath,
   ioErrorText,
   sanitizeFilenameComponent,
   sanitizeFilenameWithExtension,
@@ -32,7 +33,7 @@ import { getTemplateById } from '../repository/templates.ts';
 import { listCardsForDocument, listCardsForTask, getCardsByIds } from '../repository/anki-cards.ts';
 
 import { readAnkiConnectSyncOptions, requireSettingsOwner } from './settings-owner.ts';
-import { ankiMediaDirectory, type AnkiPluginRuntime } from './plugin-runtime.ts';
+import { ankiExportImageResolver, ankiMediaDirectory, type AnkiPluginRuntime } from './plugin-runtime.ts';
 import {
   dbFailure,
   messages,
@@ -95,11 +96,16 @@ export function createExportHandlers(rt: AnkiPluginRuntime): Record<string, Comm
     decodeExportCards,
   } = rt;
   const persistedPath = async (path: string) => {
-    await ankiLocalRuntime().persistFile?.(path);
-    return path;
+    try {
+      await ankiLocalRuntime().persistFile?.(path);
+      return path;
+    } catch (error) {
+      throwApp('FileSystem', `保存 APKG 文件失败: ${messages(error)}`);
+    }
   };
   const exportRuntime = (): ApkgExportRuntime => ({
     mediaRoot: ankiMediaDirectory(ctx),
+    resolveVfsImage: ankiExportImageResolver(ctx),
     logger: ctx.logger,
     openDatabase: (filePath) => ctx.storage.openFile(filePath),
     closeDatabase: (handle) => ctx.storage.close(handle),
@@ -221,10 +227,7 @@ export function createExportHandlers(rt: AnkiPluginRuntime): Record<string, Comm
             );
           }
         } else {
-          stagedOutputPath = path.join(
-            downloadsDir(),
-            sanitizeFilenameWithExtension(deckName, 'anki_cards', 'apkg'),
-          );
+          stagedOutputPath = defaultApkgPath(downloadsDir(), deckName);
         }
         if (path.extname(stagedOutputPath) === '') stagedOutputPath += '.apkg';
 
@@ -248,28 +251,24 @@ export function createExportHandlers(rt: AnkiPluginRuntime): Record<string, Comm
           validationFailure(messages(error));
         }
 
-        await persistedPath(stagedOutputPath);
-        let resolvedPath = stagedOutputPath;
-        if (targetUri !== null) {
+        if (targetUri === null) {
+          await persistedPath(stagedOutputPath);
+        } else {
           try {
+            await ankiLocalRuntime().persistFile?.(stagedOutputPath);
             await ankiLocalRuntime().copyFileVerified(stagedOutputPath, targetUri);
           } catch (error) {
+            throwApp('FileSystem', `写入目标 URI 失败: ${messages(error)}`);
+          } finally {
             try {
               ankiLocalRuntime().remove(stagedOutputPath);
             } catch (cleanupError) {
-              ctx.logger.warn(`[anki_export] 写入目标 URI 失败后清理临时 APKG 文件失败 (${stagedOutputPath}): ${messages(cleanupError)}`);
+              ctx.logger.warn(`[anki_export] 清理临时 APKG 文件失败 (${stagedOutputPath}): ${messages(cleanupError)}`);
             }
-            throwApp('FileSystem', `写入目标 URI 失败: ${messages(error)}`);
           }
-          try {
-            ankiLocalRuntime().remove(stagedOutputPath);
-          } catch (error) {
-            ctx.logger.warn(`[anki_export] 清理临时 APKG 文件失败 (${stagedOutputPath}): ${messages(error)}`);
-          }
-          resolvedPath = targetUri;
         }
 
-        return { path: resolvedPath, report: apkgExportReportJson(report) };
+        return { path: targetUri ?? stagedOutputPath, report: apkgExportReportJson(report) };
       },
 
       export_anki_cards: async (args) => {
@@ -290,12 +289,15 @@ export function createExportHandlers(rt: AnkiPluginRuntime): Record<string, Comm
         } catch (error) {
           dbFailure('加载卡片失败', error);
         }
+        if (rows.length === 0) throwApp('NotFound', '未找到卡片');
+        if (rows.length !== new Set(request.ids).size || rows.some(row => row.is_error_card)) {
+          validationFailure('部分选中的卡片已不存在或不可导出，请刷新后重新选择');
+        }
         const cards = rows.map(decodeAnkiCardRow);
-        if (cards.length === 0) throwApp('NotFound', '未找到卡片');
 
         const format = request.format.trim().toLowerCase();
         if (format === 'json') {
-          const filename = `anki_cards_${utcStamp()}.json`;
+          const filename = `anki_cards_${utcStamp()}_${globalThis.crypto.randomUUID()}.json`;
           const outputPath = path.join(ctx.paths.os.temp, filename);
           let payload: string;
           try {
@@ -339,7 +341,7 @@ export function createExportHandlers(rt: AnkiPluginRuntime): Record<string, Comm
             if (cardIds !== undefined && cardIds !== null) return getCardsByIds(db(), cardIds);
             if (taskIds !== undefined && taskIds !== null) {
               const rows: AnkiCardRow[] = [];
-              for (const taskId of taskIds) rows.push(...listCardsForTask(db(), taskId));
+              for (const taskId of new Set(taskIds)) rows.push(...listCardsForTask(db(), taskId));
               return rows;
             }
             if (documentId !== undefined && documentId !== null) {
@@ -356,9 +358,14 @@ export function createExportHandlers(rt: AnkiPluginRuntime): Record<string, Comm
           validationFailure('必须指定要导出的内容');
         };
 
-        const cards = loadSelectedRows()
-          .map(decodeAnkiCardRow)
-          .filter((card) => !card.is_error_card);
+        const rows = loadSelectedRows();
+        if (cardIds && (rows.length !== new Set(cardIds).size || rows.some(row => row.is_error_card))) {
+          validationFailure('部分选中的卡片已不存在或不可导出，请刷新后重新选择');
+        }
+        if (!cardIds && taskIds && new Set(rows.map(row => row.task_id)).size !== new Set(taskIds).size) {
+          validationFailure('部分选中的任务已不存在或没有卡片，请刷新后重新选择');
+        }
+        const cards = rows.map(decodeAnkiCardRow).filter((card) => !card.is_error_card);
         if (cards.length === 0) validationFailure('没有有效的卡片可以导出');
         attachFsrsProgress(cards);
         attachCardDeckNames(cards);
@@ -415,7 +422,7 @@ export function createExportHandlers(rt: AnkiPluginRuntime): Record<string, Comm
             } catch (error) {
               validationFailure(`JSON 序列化失败: ${messages(error)}`);
             }
-            const filename = `anki_cards_${Math.floor(Date.now() / 1000)}.json`;
+            const filename = `anki_cards_${utcStamp()}_${globalThis.crypto.randomUUID()}.json`;
             try {
               return await writeJsonToTemp(ctx.paths.os.temp, jsonContent, filename);
             } catch (error) {

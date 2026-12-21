@@ -96,10 +96,13 @@ export class DataSpaceStartup implements DataSpaceService {
   start(): Promise<void> { return this.startPromise ??= this.initialize(); }
   private async initialize(): Promise<void> {
     if (this.status().recovery_required) return;
-    try { await this.manager.initializeOnStart(); this.initialized = true; }
+    try { await this.manager.initializeOnStart(); }
     catch (error) { this.recovery.setFailure('data_space_init', error); return; }
-    const active = this.manager.activeDir();
-    try { fs.mkdirSync(active, { recursive: true }); } catch (error) { this.recovery.setFailure('active_data_directory', error); return; }
+    let active: string;
+    try {
+      active = this.manager.activeDir();
+      fs.mkdirSync(active, { recursive: true });
+    } catch (error) { this.recovery.setFailure('active_data_directory', error); return; }
     const stale = path.join(active, 'temp_zip_export');
     if (fs.existsSync(stale)) {
       try { fs.rmSync(stale, { recursive: true }); }
@@ -113,6 +116,7 @@ export class DataSpaceStartup implements DataSpaceService {
       try { clearPurgeMarker(this.baseDir); } catch (error) { this.recovery.setFailure('startup_cleanup_marker', error); return; }
     }
     await adoptActiveSlotMasterKey(this.baseDir, active, this.masterKeyAdoption);
+    this.initialized = true;
   }
   assertReady(): void {
     if (!this.initialized || this.status().recovery_required) throw new Error('启动恢复尚未完成，业务数据库保持关闭');

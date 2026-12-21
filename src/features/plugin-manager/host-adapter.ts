@@ -89,6 +89,7 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
   private revision: string | null = null;
   private revisionEpoch = 0;
   private appliedRevisionEpoch = 0;
+  private inventoryEpoch = 0;
   private inventory: PluginManagerInventory | undefined;
   private consented: string | undefined;
 
@@ -97,9 +98,14 @@ export class HostPluginManagerAdapter implements PluginManagerAdapter {
   async list() {
     const epoch = ++this.revisionEpoch;
     const inventory = await this.transport.invoke<RawPluginManagerInventory>(MANAGER_COMMANDS.list, {});
+    // A faster config read can advance the revision clock without supplying any inventory.
+    // Accept the list for that same profile, but never replace a more recent list.
+    if (epoch > this.inventoryEpoch && (epoch > this.appliedRevisionEpoch || inventory.revision === this.revision)) {
+      this.inventoryEpoch = epoch;
+      this.inventory = inventory;
+    }
     if (epoch > this.appliedRevisionEpoch) {
       this.appliedRevisionEpoch = epoch;
-      this.inventory = inventory;
       this.revision = inventory.revision;
     }
     const activeInventory: RawPluginManagerInventory =

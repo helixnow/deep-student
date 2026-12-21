@@ -9,6 +9,7 @@ import { KbMutationLock } from '../src/kb-mutation-lock.ts';
 import { VfsEmbeddingPipeline } from '../src/embedding.ts';
 import { VfsFullIndexingService } from '../src/full-indexing.ts';
 import { runStartupLanceMaintenance } from '../src/startup-maintenance.ts';
+import { VfsLanceStore } from '../src/lance-store.ts';
 import { bindRealOwner } from './support/real-owner.ts';
 
 interface Harness {
@@ -261,7 +262,7 @@ describe('PR-19-1: Single-batch Lance commits for multi-unit resources and exams
 
 describe('PR-19-1: startup-maintenance compacts active vfs_emb_* tables', () => {
   it('calls vfsLanceStore.optimizeAll for text and multimodal modalities during startup maintenance', async () => {
-    const { mistakesDb } = freshDb();
+    const { db, base, mistakesDb } = freshDb();
     const optimizedModalities: string[] = [];
     const engine = {
       connect: async () => ({
@@ -290,5 +291,15 @@ describe('PR-19-1: startup-maintenance compacts active vfs_emb_* tables', () => 
     });
 
     expect(optimizedModalities).toEqual(['text', 'multimodal']);
+
+    // A worker and the startup timer see the same live store. Neither
+    // modality should be compacted twice in the same maintenance window.
+    const store = new VfsLanceStore(db, { basePath: path.join(base, 'lance'), adapter: engine });
+    const optimize = vi.spyOn(store, 'optimizeAll').mockResolvedValue(1);
+    await Promise.all([
+      store.maybeOptimizeAll(),
+      runStartupLanceMaintenance({ db: mistakesDb, engine, files, lanceEnabled: () => true, vfsLanceStore: store }),
+    ]);
+    expect(optimize.mock.calls).toEqual([['text'], ['multimodal']]);
   });
 });

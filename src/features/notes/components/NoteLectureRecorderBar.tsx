@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowCounterClockwise,
@@ -12,7 +12,7 @@ import {
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
-import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
+import { BACK_PRIORITY, registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -63,7 +63,14 @@ export interface LectureFinishPersistenceReceipt {
   persisted?: boolean;
   assetUrl?: string;
   error?: string;
+  markerError?: boolean;
+  /** Reuse the archived asset and original prompt. Never send the Blob through storage twice. */
+  retryHandoff?: (signal: AbortSignal) => Promise<boolean>;
 }
+
+type LectureDelivery =
+  | { kind: 'saved'; retry?: LectureFinishPersistenceReceipt['retryHandoff'] }
+  | { kind: 'delivered' };
 
 export interface PendingLectureAudioSnapshot {
   sessionId: string;
@@ -94,7 +101,7 @@ export interface NoteLectureRecorderBarProps {
   compact?: boolean;
   /** Hide redundant close X button when an outer top-bar toggle is already visible */
   hideCloseButton?: boolean;
-  /** Notifies host whether an active recording or unsaved audio backup is held in memory */
+  /** Keep the bar available while recording, saving or recovering a failed operation. */
   onSessionActiveChange?: (active: boolean) => void;
   className?: string;
 }
@@ -119,10 +126,19 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
   const [status, setStatus] = useState<LectureTimelineStatus>('idle');
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [confusedCount, setConfusedCount] = useState(0);
+  const [starting, setStarting] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [hasPendingBackup, setHasPendingBackup] = useState(false);
+  const [delivery, setDelivery] = useState<LectureDelivery | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const barRef = useRef<HTMLDivElement>(null);
+  const discardRef = useRef<HTMLButtonElement>(null);
+  const keepRef = useRef<HTMLButtonElement>(null);
+  const restoreActionFocusRef = useRef(false);
+  const startingRef = useRef(false);
+  const handoffRef = useRef<AbortController | null>(null);
   const trackerRef = useRef<LectureTimelineTracker | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -157,6 +173,10 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
 
   const abortRecordingSession = useCallback(() => {
     sessionEpochRef.current += 1;
+    handoffRef.current?.abort();
+    handoffRef.current = null;
+    startingRef.current = false;
+    restoreActionFocusRef.current = false;
     const recorder = mediaRecorderRef.current;
     mediaRecorderRef.current = null;
     if (recorder) {
@@ -176,8 +196,11 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
     trackerRef.current = null;
     finishingRef.current = false;
     if (mountedRef.current) {
+      setStarting(false);
       setFinishing(false);
       setHasPendingBackup(false);
+      setDelivery(null);
+      setConfirmDiscard(false);
       setErrorMessage(null);
       setStatus('idle');
       setElapsedSeconds(0);
@@ -185,11 +208,11 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
     }
   }, [stopTracks]);
 
-  const isSessionProtected =
-    status === 'recording' || status === 'paused' || hasPendingBackup || finishing;
+  const isActiveSession = status === 'recording' || status === 'paused';
+  const isSessionProtected = isActiveSession || hasPendingBackup || finishing || delivery?.kind === 'saved';
   const onSessionActiveChangeRef = useRef(onSessionActiveChange);
   onSessionActiveChangeRef.current = onSessionActiveChange;
-  useEffect(() => {
+  useLayoutEffect(() => {
     onSessionActiveChangeRef.current?.(open && isSessionProtected);
   }, [isSessionProtected, open]);
 
@@ -221,27 +244,14 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
   }, [open]);
 
   // Immediately release microphone & discard chunks if bar closes or noteId switches
-  useEffect(() => {
+  useLayoutEffect(() => {
     const noteSwitched = activeSessionNoteIdRef.current !== noteId;
     activeSessionNoteIdRef.current = noteId;
-    if (!open || noteSwitched) {
-      if (
-        !finishingRef.current &&
-        (streamRef.current !== null ||
-          mediaRecorderRef.current !== null ||
-          chunksRef.current.length > 0 ||
-          pendingBlobRef.current !== null ||
-          trackerRef.current !== null)
-      ) {
-        abortRecordingSession();
-      } else if (!open || noteSwitched) {
-        sessionEpochRef.current += 1;
-      }
-    }
+    if (!open || noteSwitched) abortRecordingSession();
   }, [abortRecordingSession, noteId, open]);
 
   // Clean up active stream, recorder, and temporary object URLs on unmount
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -269,16 +279,6 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
     if (nextMd === prevMd) return;
     trackerRef.current?.trackMarkdownDiff(prevMd, nextMd);
   }, [liveMarkdown, open, status]);
-
-  // Allow Escape / Android back only when not actively recording and not holding unsaved audio
-  useEffect(() => {
-    if (!open || status === 'recording' || status === 'paused' || hasPendingBackup) return undefined;
-    return registerBackHandler(() => {
-      if (finishingRef.current) return true;
-      onClose();
-      return true;
-    }, BACK_PRIORITY.overlay);
-  }, [hasPendingBackup, onClose, open, status]);
 
   const resolveSupportReasonText = useCallback(
     (code: string | null): string => {
@@ -308,9 +308,35 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
     [t],
   );
 
+  const collectAudio = useCallback((recorder: MediaRecorder, tracker: LectureTimelineTracker) => {
+    stopTracks();
+    recorder.ondataavailable = null;
+    recorder.onstop = null;
+    mediaRecorderRef.current = null;
+    trackerRef.current = null;
+    const durationMs = tracker.stop();
+    setElapsedSeconds(Math.floor(durationMs / 1000));
+    const mimeType = recorder.mimeType || chunksRef.current[0]?.type || 'audio/webm';
+    const blob = new Blob(chunksRef.current, { type: mimeType });
+    chunksRef.current = [];
+    if (!blob.size) {
+      setStatus('idle');
+      setErrorMessage(t('lectureRecorder.errors.emptyAudio'));
+      return;
+    }
+    pendingBlobRef.current = {
+      sessionId: tracker.sessionId, blob, mimeType, durationMs,
+      markers: {
+        paragraphAnchors: tracker.getParagraphAnchors(),
+        confusedSpots: tracker.getConfusedSpots(),
+      },
+    };
+  }, [stopTracks, t]);
+
   const handleStartRecording = useCallback(async () => {
-    if (finishingRef.current || status === 'recording') return;
+    if (startingRef.current || finishingRef.current || isActiveSession || pendingBlobRef.current) return;
     setErrorMessage(null);
+    setDelivery(null);
 
     if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       setErrorMessage(resolveSupportReasonText(support?.reasonCode ?? 'missing-recorder-backend'));
@@ -319,6 +345,9 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
 
     const requestEpoch = ++sessionEpochRef.current;
     const requestedNoteId = noteId;
+    restoreActionFocusRef.current = !!barRef.current?.contains(document.activeElement);
+    startingRef.current = true;
+    setStarting(true);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (
@@ -330,6 +359,7 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
+      streamRef.current = stream;
       const mimeType = pickSupportedAudioMimeType();
       const recorder = mimeType
         ? new MediaRecorder(stream, { mimeType })
@@ -350,44 +380,58 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
       trackerRef.current = tracker;
       prevMarkdownRef.current = liveMarkdown ?? '';
 
-      streamRef.current = stream;
       mediaRecorderRef.current = recorder;
+      // A device can disappear before Finish is clicked. Retain whatever was
+      // captured, without automatically requesting a chat or discarding it.
+      recorder.onstop = () => {
+        if (sessionEpochRef.current !== requestEpoch || mediaRecorderRef.current !== recorder) return;
+        collectAudio(recorder, tracker);
+        setConfirmDiscard(false);
+        if (pendingBlobRef.current) {
+          setHasPendingBackup(true);
+          setStatus('stopped');
+          setErrorMessage(t('lectureRecorder.errors.interrupted'));
+        }
+      };
       recorder.start(1000);
 
       setElapsedSeconds(0);
       setConfusedCount(0);
       setStatus('recording');
     } catch (error) {
-      stopTracks();
-      if (!mountedRef.current || !openRef.current) return;
+      if (sessionEpochRef.current !== requestEpoch || !mountedRef.current || !openRef.current) return;
+      abortRecordingSession();
       const mappedCode = mapGetUserMediaErrorCode(error);
       setErrorMessage(resolveSupportReasonText(mappedCode));
+    } finally {
+      if (sessionEpochRef.current === requestEpoch) {
+        startingRef.current = false;
+        setStarting(false);
+      }
     }
-  }, [liveMarkdown, noteId, preRollMs, resolveSupportReasonText, status, stopTracks, support?.reasonCode]);
+  }, [abortRecordingSession, collectAudio, isActiveSession, liveMarkdown, noteId, preRollMs, resolveSupportReasonText, support?.reasonCode, t]);
 
   const handleTogglePause = useCallback(() => {
     const recorder = mediaRecorderRef.current;
     const tracker = trackerRef.current;
     if (!recorder || !tracker) return;
 
-    if (status === 'recording') {
-      if (recorder.state === 'recording' && typeof recorder.pause === 'function') {
+    try {
+      if (status === 'recording' && recorder.state === 'recording') {
         recorder.pause();
-      }
-      tracker.pause();
-      setElapsedSeconds(Math.floor(tracker.getElapsedMs() / 1000));
-      setStatus('paused');
-      return;
-    }
-
-    if (status === 'paused') {
-      if (recorder.state === 'paused' && typeof recorder.resume === 'function') {
+        tracker.pause();
+        setElapsedSeconds(Math.floor(tracker.getElapsedMs() / 1000));
+        setStatus('paused');
+      } else if (status === 'paused' && recorder.state === 'paused') {
         recorder.resume();
+        tracker.resume();
+        setStatus('recording');
       }
-      tracker.resume();
-      setStatus('recording');
+      setErrorMessage(null);
+    } catch {
+      setErrorMessage(t(status === 'recording' ? 'lectureRecorder.errors.pause' : 'lectureRecorder.errors.resume'));
     }
-  }, [status]);
+  }, [status, t]);
 
   const handleMarkConfusedSpot = useCallback(() => {
     const tracker = trackerRef.current;
@@ -411,206 +455,202 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
     onInsertConfusedSpot?.({ spot, markdownLink });
   }, [activeContextSnippet, audioAssetIdHint, onInsertConfusedSpot, status, t]);
 
-  const submitEncapsulatedRecording = useCallback(
-    async (payload: LectureRecordingResult) => {
-      const hasAudio = Boolean(payload.audioBlob && payload.audioBlob.size > 0);
-      const receipt = await Promise.resolve(onFinishRecording(payload));
-      const confirmedSaved = hasAudio
-        ? Boolean(receipt && typeof receipt === 'object' && receipt.savedAsset === true)
-        : !receipt || typeof receipt !== 'object' || receipt.ok !== false;
-
-      if (!confirmedSaved) {
-        const reason =
-          (receipt && typeof receipt === 'object' && typeof receipt.error === 'string'
-            ? receipt.error.trim()
-            : '') ||
-          t('lectureRecorder.errors.finishFailed', {
-            defaultValue: '保存并整理课堂录音失败，请重试。',
-          });
-        throw new Error(reason);
-      }
-
-      chunksRef.current = [];
-      pendingBlobRef.current = null;
-      trackerRef.current = null;
-      if (mountedRef.current) {
-        setHasPendingBackup(false);
-        setErrorMessage(null);
-        setStatus('idle');
-        setElapsedSeconds(0);
-        setConfusedCount(0);
-      }
-    },
-    [onFinishRecording, t],
-  );
-
+  // Initial save and disk retries share one snapshot. A saved-only result drops the
+  // binary but retains the host's handoff callback, even if chat was cancelled.
   const handleFinishRecording = useCallback(async () => {
-    const recorder = mediaRecorderRef.current;
     const tracker = trackerRef.current;
-    if (!tracker || finishingRef.current) return;
-
+    const recorder = mediaRecorderRef.current;
+    if ((!tracker && !pendingBlobRef.current) || finishingRef.current) return;
+    const epoch = sessionEpochRef.current;
+    restoreActionFocusRef.current = !!barRef.current?.contains(document.activeElement);
     finishingRef.current = true;
     setFinishing(true);
     setErrorMessage(null);
 
     try {
-      const durationMs = tracker.stop();
-      let resolvedMimeType = recorder?.mimeType || 'audio/webm';
-
-      if (recorder && recorder.state !== 'inactive') {
+      if (!pendingBlobRef.current && tracker && recorder) {
         await new Promise<void>((resolve) => {
-          const prevOnStop = recorder.onstop;
-          recorder.onstop = (ev) => {
-            if (typeof prevOnStop === 'function') prevOnStop.call(recorder, ev);
-            resolve();
-          };
-          recorder.stop();
+          // Inactive can mean the final dataavailable and stop events are still queued.
+          recorder.onstop = () => resolve();
+          if (recorder.state !== 'inactive') recorder.stop();
         });
-        if (recorder.mimeType) resolvedMimeType = recorder.mimeType;
+        if (sessionEpochRef.current !== epoch) return;
+        collectAudio(recorder, tracker);
       }
 
-      stopTracks();
-      mediaRecorderRef.current = null;
-
-      const audioBlob =
-        chunksRef.current.length > 0
-          ? new Blob(chunksRef.current, { type: resolvedMimeType })
-          : null;
-      const paragraphAnchors = tracker.getParagraphAnchors();
-      const confusedSpots = tracker.getConfusedSpots();
-
-      if (audioBlob && audioBlob.size > 0) {
-        pendingBlobRef.current = {
-          sessionId: tracker.sessionId,
-          blob: audioBlob,
-          mimeType: resolvedMimeType,
-          durationMs,
-          markers: {
-            paragraphAnchors,
-            confusedSpots,
-          },
-        };
-      }
-
-      await submitEncapsulatedRecording({
-        sessionId: tracker.sessionId,
-        audioBlob,
-        mimeType: resolvedMimeType,
-        durationMs,
-        paragraphAnchors,
-        confusedSpots,
-      });
-    } catch (error) {
-      if (mountedRef.current) {
-        setHasPendingBackup(Boolean(pendingBlobRef.current));
-        setStatus('stopped');
-        setErrorMessage(
-          getErrorMessage(error).trim() ||
-            t('lectureRecorder.errors.finishFailed', {
-              defaultValue: '保存并整理课堂录音失败，请重试。',
-            }),
-        );
-      }
-    } finally {
-      finishingRef.current = false;
-      if (mountedRef.current) {
-        setFinishing(false);
-      }
-    }
-  }, [stopTracks, submitEncapsulatedRecording, t]);
-
-  const handleRetrySaveAndSynthesize = useCallback(async () => {
-    const pending = pendingBlobRef.current;
-    if (!pending || finishingRef.current) return;
-
-    finishingRef.current = true;
-    setFinishing(true);
-    setErrorMessage(null);
-
-    try {
-      await submitEncapsulatedRecording({
+      const pending = pendingBlobRef.current;
+      if (!pending) return;
+      const receipt = await onFinishRecording({
         sessionId: pending.sessionId,
         audioBlob: pending.blob,
         mimeType: pending.mimeType,
         durationMs: pending.durationMs,
-        paragraphAnchors: pending.markers.paragraphAnchors,
-        confusedSpots: pending.markers.confusedSpots,
+        ...pending.markers,
       });
-    } catch (error) {
-      if (mountedRef.current) {
-        setHasPendingBackup(Boolean(pendingBlobRef.current));
-        setStatus('stopped');
-        setErrorMessage(
-          getErrorMessage(error).trim() ||
-            t('lectureRecorder.errors.finishFailed', {
-              defaultValue: '保存并整理课堂录音失败，请重试。',
-            }),
-        );
+      if (sessionEpochRef.current !== epoch) return;
+      if (!receipt || receipt.savedAsset !== true) {
+        throw new Error((receipt && receipt.error?.trim()) || t('lectureRecorder.errors.finishFailed'));
       }
+
+      pendingBlobRef.current = null;
+      setHasPendingBackup(false);
+      setStatus('idle');
+      setConfusedCount(0);
+      if (receipt.markerError) setErrorMessage(t('lectureRecorder.errors.markers'));
+      setDelivery(receipt.ok === true
+        ? { kind: 'delivered' }
+        : { kind: 'saved', retry: receipt.retryHandoff });
+    } catch (error) {
+      if (sessionEpochRef.current !== epoch) return;
+      if (tracker && recorder && mediaRecorderRef.current === recorder) collectAudio(recorder, tracker);
+      if (pendingBlobRef.current) {
+        setHasPendingBackup(true);
+        setStatus('stopped');
+      }
+      setErrorMessage(getErrorMessage(error).trim() || t('lectureRecorder.errors.finishFailed'));
     } finally {
-      finishingRef.current = false;
-      if (mountedRef.current) {
+      if (sessionEpochRef.current === epoch) {
+        finishingRef.current = false;
         setFinishing(false);
       }
     }
-  }, [submitEncapsulatedRecording, t]);
+  }, [collectAudio, onFinishRecording, t]);
+
+  const retryHandoff = useCallback(async () => {
+    if (delivery?.kind !== 'saved' || !delivery.retry || handoffRef.current) return;
+    const controller = new AbortController();
+    restoreActionFocusRef.current = !!barRef.current?.contains(document.activeElement);
+    handoffRef.current = controller;
+    setFinishing(true);
+    try {
+      const ok = await delivery.retry(controller.signal);
+      if (!controller.signal.aborted && ok) setDelivery({ kind: 'delivered' });
+    } catch {
+      // The saved-only feedback and original retry remain available.
+    } finally {
+      if (handoffRef.current === controller) {
+        handoffRef.current = null;
+        setFinishing(false);
+      }
+    }
+  }, [delivery]);
+
+  const wasConfirmingRef = useRef(false);
+  useLayoutEffect(() => {
+    if (confirmDiscard) keepRef.current?.focus();
+    else if (wasConfirmingRef.current) discardRef.current?.focus();
+    else if (!starting && !finishing && restoreActionFocusRef.current) {
+      // Replaced buttons lose focus. Never take it back from the editor or a chat draft.
+      restoreActionFocusRef.current = false;
+      const bar = barRef.current;
+      if (bar && document.activeElement === document.body && !bar.closest('[hidden], [inert], [aria-hidden="true"]')) {
+        bar.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+      }
+    }
+    wasConfirmingRef.current = confirmDiscard;
+  }, [confirmDiscard, finishing, starting, status, delivery]);
+
+  const handleBack = useCallback(() => {
+    if (handoffRef.current) {
+      handoffRef.current.abort();
+      handoffRef.current = null;
+      setFinishing(false);
+    } else if (confirmDiscard) {
+      setConfirmDiscard(false);
+    } else if (finishingRef.current) {
+      // The initial save has already started and cannot be cancelled safely.
+      return;
+    } else if (isActiveSession || pendingBlobRef.current) {
+      setConfirmDiscard(true);
+    } else {
+      abortRecordingSession();
+      onClose();
+    }
+  }, [abortRecordingSession, confirmDiscard, isActiveSession, onClose]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    return registerVisibilityGuardedBackHandler(barRef, () => {
+      const bar = barRef.current;
+      if (!bar || bar.closest('[hidden], [inert], [aria-hidden="true"], [data-minimized="true"]')) return false;
+      const shell = bar.closest<HTMLElement>('.notes-crepe-shell');
+      const focusedShell = document.activeElement?.closest('.notes-crepe-shell');
+      if (shell && (shell.dataset.noteCommandHost !== 'active' || (focusedShell && shell !== focusedShell))) return false;
+      if (compact && !bar.contains(document.activeElement)) return false;
+      handleBack();
+      return true;
+    }, BACK_PRIORITY.overlay);
+  }, [compact, handleBack, open]);
 
   const handleExportAudioBackup = useCallback(() => {
     const pending = pendingBlobRef.current;
-    if (!pending || typeof document === 'undefined' || typeof URL.createObjectURL !== 'function') {
-      return;
-    }
-    const ext = inferLectureAudioExt(pending.mimeType);
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const url = URL.createObjectURL(pending.blob);
-    backupDownloadUrlsRef.current.add(url);
-
+    if (!pending) return;
     const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `lecture-audio-${pending.sessionId}-${stamp}.${ext}`;
-    anchor.style.display = 'none';
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-
-    window.setTimeout(() => {
-      if (backupDownloadUrlsRef.current.has(url)) {
-        backupDownloadUrlsRef.current.delete(url);
-        try {
-          URL.revokeObjectURL(url);
-        } catch {
-          // Ignore revoke errors
+    try {
+      const ext = inferLectureAudioExt(pending.mimeType);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const url = URL.createObjectURL(pending.blob);
+      backupDownloadUrlsRef.current.add(url);
+      anchor.href = url;
+      anchor.download = `lecture-audio-${pending.sessionId}-${stamp}.${ext}`;
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      window.setTimeout(() => {
+        if (backupDownloadUrlsRef.current.delete(url)) {
+          try { URL.revokeObjectURL(url); } catch { /* Already revoked. */ }
         }
-      }
-    }, 1000);
-  }, []);
+      }, 1000);
+      anchor.click();
+    } catch {
+      setErrorMessage(t('lectureRecorder.errors.exportFailed'));
+    } finally {
+      anchor.remove();
+    }
+  }, [t]);
 
   if (!open) return null;
 
-  const isSupported = support === null ? true : support.canRecord && support.hasMediaRecorder;
-  const isActiveSession = status === 'recording' || status === 'paused';
-  const showFailedRecovery = status === 'stopped' && hasPendingBackup && pendingBlobRef.current !== null;
+  const isSupported = support === null || (support.canRecord && support.hasMediaRecorder);
+  const savedOnly = delivery?.kind === 'saved';
+  const busy = starting || finishing;
+  const statusText = () => {
+    if (confirmDiscard) return t(isActiveSession && status === 'recording'
+      ? 'lectureRecorder.discardWhileRecording' : 'lectureRecorder.discardWarning');
+    if (starting) return t('lectureRecorder.statusStarting');
+    if (finishing) return t(savedOnly ? 'lectureRecorder.statusRetrying' : 'lectureRecorder.statusFinishing');
+    if (delivery?.kind === 'delivered') return t('lectureRecorder.statusDelivered');
+    if (savedOnly) return null;
+    if (hasPendingBackup) return t('lectureRecorder.statusSaveFailed');
+    if (status === 'paused') return t('lectureRecorder.statusPaused');
+    if (status === 'recording') return t('lectureRecorder.statusRecording', { count: confusedCount });
+    if (!isSupported) return resolveSupportReasonText(support?.reasonCode ?? 'missing-recorder-backend');
+    return errorMessage ? null : t('lectureRecorder.statusReady');
+  };
+  const alert = [
+    savedOnly && !finishing && t('lectureRecorder.statusSavedOnly'),
+    errorMessage,
+  ].filter(Boolean).join(' ');
 
   return (
     <div
+      ref={barRef}
       role="region"
-      aria-label={t('lectureRecorder.regionLabel', { defaultValue: '课堂伴随录音栏' })}
+      aria-label={t('lectureRecorder.regionLabel')}
+      aria-busy={busy}
       data-testid="note-lecture-recorder-bar"
       data-recording-status={status}
       data-compact={compact ? 'true' : undefined}
       className={cn('note-lecture-recorder', className)}
       onKeyDown={(event) => {
-        if (event.defaultPrevented || isComposingKeyEvent(event)) return;
-        if (event.key === 'Escape' && !isActiveSession && !showFailedRecovery && !finishing) {
-          event.preventDefault();
-          event.stopPropagation();
-          onClose();
-        }
+        if (event.key !== 'Escape' || event.defaultPrevented || isComposingKeyEvent(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) handleBack();
       }}
     >
       <div className="note-lecture-recorder-row">
-        <div className="note-lecture-recorder-status" aria-live="polite">
-          {finishing ? (
+        <div className="note-lecture-recorder-status">
+          {busy ? (
             <CircleNotch
               size={15}
               className="note-lecture-recorder-mic animate-spin motion-reduce:animate-none"
@@ -624,151 +664,103 @@ export const NoteLectureRecorderBar: React.FC<NoteLectureRecorderBarProps> = ({
               aria-hidden="true"
             />
           )}
-
-          <span className="note-lecture-recorder-timer" data-testid="note-lecture-recorder-timer">
+          <span className="note-lecture-recorder-timer" role="timer" data-testid="note-lecture-recorder-timer">
             {formatLectureTimestamp(elapsedSeconds)}
           </span>
-
-          {!compact && (
-            <span className="note-lecture-recorder-meta">
-              {!isSupported
-                ? resolveSupportReasonText(support?.reasonCode ?? 'missing-recorder-backend')
-                : showFailedRecovery
-                  ? t('lectureRecorder.statusSaveFailed', {
-                      defaultValue: '录音尚未保存，可重试整理或先导出本地音频备份',
-                    })
-                  : status === 'recording'
-                    ? t('lectureRecorder.statusRecording', {
-                        count: confusedCount,
-                        defaultValue:
-                          confusedCount > 0
-                            ? '正在同步记录敲字时间轴 · 已标 {{count}} 处困惑点'
-                            : '正在同步记录敲字时间轴（回跳自动前移 4 秒）',
-                      })
-                    : status === 'paused'
-                      ? t('lectureRecorder.statusPaused', { defaultValue: '录音已暂停' })
-                      : t('lectureRecorder.statusReady', {
-                          defaultValue: '边听课边敲提纲，课后可回听原话并补全推导',
-                        })}
-            </span>
-          )}
+          <span role="status" className={cn('note-lecture-recorder-meta',
+            compact && status === 'recording' && !confirmDiscard && !busy && 'sr-only')}>
+            {statusText()}
+          </span>
         </div>
-
         <div className="note-lecture-recorder-actions">
-          {showFailedRecovery ? (
+          {confirmDiscard ? (
+            <>
+              <DsButton ref={keepRef} variant="ghost" size="sm" onClick={() => setConfirmDiscard(false)}>
+                {t('lectureRecorder.keepAction')}
+              </DsButton>
+              <DsButton variant="danger" size="sm" onClick={() => {
+                abortRecordingSession();
+                onClose();
+              }}>
+                {t('lectureRecorder.confirmDiscardAction')}
+              </DsButton>
+            </>
+          ) : savedOnly ? (
+            <>
+              {delivery.retry && (
+                <DsButton variant="ghost" size="sm" onClick={finishing ? handleBack : () => void retryHandoff()}>
+                  {finishing ? <X size={14} aria-hidden="true" /> : <ArrowCounterClockwise size={14} aria-hidden="true" />}
+                  {t(finishing ? 'lectureRecorder.cancelRetryAction' : 'lectureRecorder.retryHandoffAction')}
+                </DsButton>
+              )}
+            </>
+          ) : hasPendingBackup ? (
             <>
               <DsButton
                 variant="ghost"
                 size="sm"
                 data-testid="lecture-recorder-retry-btn"
                 disabled={finishing}
-                onClick={() => void handleRetrySaveAndSynthesize()}
+                onClick={() => void handleFinishRecording()}
               >
                 <ArrowCounterClockwise size={14} aria-hidden="true" />
-                {t('lectureRecorder.retryFinishAction', { defaultValue: '重试保存并整理' })}
+                {t('lectureRecorder.retryFinishAction')}
               </DsButton>
               <DsButton
                 variant="ghost"
                 size="sm"
                 data-testid="lecture-recorder-export-backup-btn"
                 disabled={finishing}
-                onClick={() => handleExportAudioBackup()}
+                onClick={handleExportAudioBackup}
               >
                 <DownloadSimple size={14} aria-hidden="true" />
-                {t('lectureRecorder.exportBackupAction', { defaultValue: '导出本地音频备份' })}
+                {t('lectureRecorder.exportBackupAction')}
               </DsButton>
-              {!hideCloseButton && (
-                <DsButton
-                  variant="ghost"
-                  size="icon"
-                  disabled={finishing}
-                  aria-label={t('lectureRecorder.closeAction', { defaultValue: '关闭录音栏' })}
-                  title={t('lectureRecorder.closeAction', { defaultValue: '关闭录音栏' })}
-                  onClick={() => {
-                    abortRecordingSession();
-                    onClose();
-                  }}
-                >
-                  <X size={15} />
-                </DsButton>
-              )}
             </>
           ) : !isActiveSession ? (
-            <>
-              <DsButton
-                variant="ghost"
-                size="sm"
-                disabled={!isSupported || finishing}
-                onClick={() => void handleStartRecording()}
-              >
-                <Microphone size={14} aria-hidden="true" />
-                {t('lectureRecorder.startAction', { defaultValue: '开始课堂录音' })}
-              </DsButton>
-              {!hideCloseButton && (
-                <DsButton
-                  variant="ghost"
-                  size="icon"
-                  disabled={finishing}
-                  aria-label={t('lectureRecorder.closeAction', { defaultValue: '关闭录音栏' })}
-                  title={t('lectureRecorder.closeAction', { defaultValue: '关闭录音栏' })}
-                  onClick={() => {
-                    abortRecordingSession();
-                    onClose();
-                  }}
-                >
-                  <X size={15} />
-                </DsButton>
-              )}
-            </>
+            <DsButton variant="ghost" size="sm" disabled={!isSupported || busy} onClick={() => void handleStartRecording()}>
+              <Microphone size={14} aria-hidden="true" />
+              {t('lectureRecorder.startAction')}
+            </DsButton>
           ) : (
             <>
-              <DsButton
-                variant="ghost"
-                size="sm"
-                disabled={finishing}
-                onClick={() => handleMarkConfusedSpot()}
-              >
+              <DsButton variant="ghost" size="sm" disabled={finishing} onClick={handleMarkConfusedSpot}>
                 <BookmarkSimple size={14} aria-hidden="true" />
-                {t('lectureRecorder.markConfusedAction', { defaultValue: '标记困惑点' })}
+                {t('lectureRecorder.markConfusedAction')}
               </DsButton>
-
-              <DsButton
-                variant="ghost"
-                size="sm"
-                disabled={finishing}
-                onClick={() => handleTogglePause()}
-              >
-                {status === 'paused' ? (
-                  <>
-                    <Play size={14} aria-hidden="true" />
-                    {t('lectureRecorder.resumeAction', { defaultValue: '继续' })}
-                  </>
-                ) : (
-                  <>
-                    <Pause size={14} aria-hidden="true" />
-                    {t('lectureRecorder.pauseAction', { defaultValue: '暂停' })}
-                  </>
-                )}
+              <DsButton variant="ghost" size="sm" disabled={finishing} onClick={handleTogglePause}>
+                {status === 'paused' ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}
+                {t(status === 'paused' ? 'lectureRecorder.resumeAction' : 'lectureRecorder.pauseAction')}
               </DsButton>
-
-              <DsButton
-                variant="danger"
-                size="sm"
-                disabled={finishing}
-                onClick={() => void handleFinishRecording()}
-              >
+              <DsButton variant="ghost" size="sm" disabled={finishing} onClick={() => void handleFinishRecording()}>
                 <Stop size={14} aria-hidden="true" />
-                {t('lectureRecorder.finishAction', { defaultValue: '结束并整理' })}
+                {t('lectureRecorder.finishAction')}
               </DsButton>
             </>
           )}
+          {!confirmDiscard && (hasPendingBackup || isActiveSession) && (
+            <DsButton ref={discardRef} variant="ghost" size="sm" disabled={finishing}
+              onClick={() => setConfirmDiscard(true)}>
+              {t('lectureRecorder.discardAction')}
+            </DsButton>
+          )}
+          {!isActiveSession && !hasPendingBackup && (!hideCloseButton || starting || savedOnly) && !finishing && (
+            <DsButton
+              variant="ghost"
+              size="icon"
+              aria-label={t('lectureRecorder.closeAction')}
+              title={t('lectureRecorder.closeAction')}
+              onClick={handleBack}
+            >
+              <X size={15} aria-hidden="true" />
+            </DsButton>
+          )}
         </div>
       </div>
-
-      {errorMessage && (
+      {alert && !confirmDiscard && (
         <p role="alert" className="note-lecture-recorder-error">
           <WarningCircle size={14} aria-hidden="true" />
-          <span>{errorMessage}</span>
+          <span>{alert}</span>
         </p>
       )}
     </div>

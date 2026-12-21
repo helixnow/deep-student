@@ -45,6 +45,7 @@ const markdownSanitizeSchema = {
       'dataMindmapNode',
       'dataQbankCitation',
       'dataQbankSessionId',
+      ['dataQbankTargetId', /^[\w-]+$/],
       'dataQbankTitle',
       'dataPdfRef',
       'dataPdfSource',

@@ -43,6 +43,7 @@ import {
   type GlobalSearchKind,
   type WorkbenchSearchHost,
 } from '../search/globalSearchProviders';
+import { useSearchInvalidation } from '../search/useSearchInvalidation';
 import { closeAppsPanel, useAppsPanelOpen } from './appsPanelStore';
 import { useLiquidGlassLens, WallpaperReplica } from '../core/liquidGlassLens';
 import { hasWorkbenchAppIcon, WorkbenchAppIcon } from './WorkbenchAppIcon';
@@ -182,6 +183,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
+  const composingRef = useRef(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -290,9 +292,10 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   const dstuProvider = useMemo(() => createDstuProvider(host), [host]);
   const chatProvider = useMemo(() => createChatProvider(host, 'messages'), [host]);
 
+  const invalidated = useSearchInvalidation(open && searching);
   const dstuState = useAbortableDebouncedQuery(
     query,
-    open && searching,
+    open && searching && invalidated !== 'all',
     dstuProvider.search,
     {
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
@@ -303,7 +306,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
 
   const chatState = useAbortableDebouncedQuery(
     query,
-    open && searching,
+    open && searching && !invalidated,
     chatProvider.search,
     {
       debounceMs: GLOBAL_SEARCH_DEBOUNCE_MS,
@@ -378,8 +381,9 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   }, [appItems, itemsByKind, searching]);
 
   // 分组异步到达时，选择跟随条目，避免同一索引变成另一条命令。
-  const activeIndex = Math.max(0, items.findIndex((item) => item.id === selectedId));
-  const loading = dstuState.loading || chatState.loading;
+  // A vanished selection must not make Enter launch an unrelated app or file.
+  const activeIndex = selectedId === null ? 0 : items.findIndex((item) => item.id === selectedId);
+  const loading = dstuState.loading || chatState.loading || Boolean(invalidated);
   // 开合：退场动画 + 重置搜索
   useEffect(() => {
     if (open) {
@@ -387,6 +391,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
         clearTimeout(exitTimerRef.current);
         exitTimerRef.current = null;
       }
+      composingRef.current = false;
       setRendered(true);
       setQuery('');
       setSelectedId(null);
@@ -454,7 +459,8 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
     if (!open) return undefined;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isComposingKeyEvent(e)) {
+      if (composingRef.current || isComposingKeyEvent(e)) return;
+      if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         closeAppsPanel();
@@ -516,7 +522,11 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   }, [open]);
 
   useEffect(() => {
-    if (!open || !rendered || !isKeyboardNavRef.current) return;
+    if (!open || !rendered) return;
+    if (activeIndex < 0 && document.activeElement === document.body) {
+      searchRef.current?.focus({ preventScroll: true });
+    }
+    if (!isKeyboardNavRef.current) return;
     const el = listRef.current?.querySelector<HTMLElement>(
       `[data-wb-apps-index="${activeIndex}"]`,
     );
@@ -546,7 +556,11 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
 
   const searchInputProps = useImeSafeControlledValue<HTMLInputElement>({
     value: query,
+    onCompositionStart: () => { composingRef.current = true; },
+    onCompositionEnd: () => { composingRef.current = false; },
+    onBlur: () => { composingRef.current = false; },
     onChange: (e) => {
+      composingRef.current = false;
       setQuery(e.target.value);
       setSelectedId(null);
     },
@@ -574,7 +588,11 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
 
   const onRootKeyDown = (e: React.KeyboardEvent) => {
     // 搜索框 IME 组字中的 Enter/方向键/Esc 属于输入法
-    if (isComposingKeyEvent(e)) return;
+    if (!open || composingRef.current || isComposingKeyEvent(e)) return;
+    if (e.key === 'Enter' && e.repeat) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -601,7 +619,8 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
 
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const step = gridNav ? getGridColumnCount(listRef.current?.querySelector('.wb-apps-grid') ?? null) : 1;
-      moveTo(activeIndex + (e.key === 'ArrowDown' ? step : -step));
+      if (activeIndex < 0) moveTo(e.key === 'ArrowDown' ? 0 : items.length - 1);
+      else moveTo(activeIndex + (e.key === 'ArrowDown' ? step : -step));
       return;
     }
     if (!targetIsSearch) {
@@ -667,6 +686,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
           data-wb-apps-active={active || undefined}
           data-wb-apps-kind={item.kind}
           aria-selected={active}
+          aria-label={item.kind === 'chat' ? [item.title, item.subtitle].filter(Boolean).join(' ') : undefined}
           onClick={() => activateItem(item)}
           onFocus={() => setSelectedId(item.id)}
           onMouseMove={() => {
@@ -717,6 +737,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
   const shortQuery = searching && query.trim().length < CONTENT_SEARCH_MIN_CHARS;
   const showEmpty = searching && items.length === 0 && !loading && !failures.length && !shortQuery;
   const showContentLoading = searching && contentSearchReady && loading && items.length === 0;
+  const showCount = searching && (items.length > 0 || showEmpty);
 
   return (
     <div
@@ -753,7 +774,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
             {...searchInputProps}
             placeholder={t('workbench:appsPanel.searchPlaceholder')}
             aria-label={t('workbench:appsPanel.searchPlaceholder')}
-            aria-controls="wb-apps-listbox"
+            aria-controls={showContentLoading || showEmpty ? undefined : 'wb-apps-listbox'}
             aria-activedescendant={activeOptionId}
             autoComplete="off"
             spellCheck={false}
@@ -869,6 +890,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
               id="wb-apps-listbox"
               className="wb-apps-results"
               role="listbox"
+              aria-busy={loading}
               aria-label={t('workbench:appsPanel.title')}
             >
               {sectionBlocks.map(({ kind, sectionItems, start }) => {
@@ -897,7 +919,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
           )}
         </CustomScrollArea>
 
-        {searching ? (
+        {searching && (loading || showCount) ? (
           <div
             className="sr-only"
             role="status"
@@ -926,7 +948,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
             <kbd>Esc</kbd>
             {t('workbench:appsPanel.hintClose')}
           </span>
-          {searching && !loading ? (
+          {showCount && !loading ? (
             <span
               data-testid="wb-apps-footer-count"
               className="ml-auto font-mono tabular-nums text-2xs"

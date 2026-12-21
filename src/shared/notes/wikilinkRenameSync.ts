@@ -7,6 +7,8 @@
  */
 
 import { dstu, type DstuNode } from '@/dstu';
+import { createWikiPathResolver, isAutocompleteNoteId, stripMarkdownExt } from './wikilinkPaths';
+import { parseWikiLinks } from './wikilinkParser';
 import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
 
 export const RENAME_SYNC_SOURCE_LIMIT = 256;
@@ -46,328 +48,35 @@ export interface RewriteWikiLinkTargetsResult {
   rewritten: number;
 }
 
-interface ParsedWikiLink {
-  raw: string;
-  target: string;
-  heading?: string;
-  label: string | undefined;
-  start: number;
-  end: number;
-}
-
-interface TextRange {
-  start: number;
-  end: number;
-}
-
-interface OpenFence {
-  marker: '`' | '~';
-  length: number;
-  start: number;
-}
-
-type MatchKind = 'id' | 'title' | 'path' | 'alias' | null;
-
-const WIKI_LINK_PATTERN = /\[\[([^[\]\r\n]+?)\]\]/g;
-
 function normalizeTitle(title: string): string {
   return title.trim().toLocaleLowerCase();
 }
 
-function stripMarkdownExt(value: string): string {
-  return value.replace(/\.(?:md|markdown)$/i, '').trim();
-}
-
-function normalizeSlashes(value: string): string {
-  return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
-}
-
-function compareIds(left: string, right: string): number {
-  if (left < right) return -1;
-  if (left > right) return 1;
-  return 0;
-}
-
-function openingFence(line: string): Pick<OpenFence, 'marker' | 'length'> | null {
-  const match = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-  if (!match) return null;
-  return {
-    marker: match[1]![0] as '`' | '~',
-    length: match[1]!.length,
-  };
-}
-
-function closesFence(line: string, fence: OpenFence): boolean {
-  const markerPattern = fence.marker === '`' ? '`+' : '~+';
-  const match = new RegExp(`^ {0,3}(${markerPattern})[ \\t]*$`).exec(line);
-  return Boolean(match && match[1]!.length >= fence.length);
-}
-
-function fencedCodeRanges(markdown: string): TextRange[] {
-  const ranges: TextRange[] = [];
-  let openFence: OpenFence | null = null;
-  let offset = 0;
-
-  while (offset < markdown.length) {
-    const newline = markdown.indexOf('\n', offset);
-    const lineEnd = newline === -1 ? markdown.length : newline;
-    const nextOffset = newline === -1 ? markdown.length : newline + 1;
-    const line = markdown.slice(offset, lineEnd).replace(/\r$/, '');
-
-    if (openFence) {
-      if (closesFence(line, openFence)) {
-        ranges.push({ start: openFence.start, end: nextOffset });
-        openFence = null;
-      }
-    } else {
-      const opener = openingFence(line);
-      if (opener) {
-        openFence = { ...opener, start: offset };
-      }
-    }
-    offset = nextOffset;
+// Use the same folder precedence as the editor. Never substitute a leaf
+// title when the path explicitly identifies a different note.
+function createRenameResolver(notes: readonly WikiLinkNoteReference[]) {
+  const sorted = [...notes].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const byId = new Set(sorted.map((note) => note.id));
+  const byTitle = new Map<string, string[]>();
+  for (const note of sorted) {
+    const key = normalizeTitle(note.title);
+    const ids = byTitle.get(key);
+    if (ids) ids.push(note.id);
+    else byTitle.set(key, [note.id]);
   }
-
-  if (openFence) {
-    ranges.push({ start: openFence.start, end: markdown.length });
-  }
-  return ranges;
-}
-
-function isEscaped(markdown: string, start: number): boolean {
-  let slashCount = 0;
-  for (let cursor = start - 1; cursor >= 0 && markdown[cursor] === '\\'; cursor -= 1) {
-    slashCount += 1;
-  }
-  return slashCount % 2 === 1;
-}
-
-function inlineCodeRanges(markdown: string, fencedRanges: TextRange[]): TextRange[] {
-  const ranges: TextRange[] = [];
-  let fenceIndex = 0;
-  let cursor = 0;
-
-  while (cursor < markdown.length) {
-    while (fenceIndex < fencedRanges.length && fencedRanges[fenceIndex]!.end <= cursor) {
-      fenceIndex += 1;
-    }
-    if (
-      fenceIndex < fencedRanges.length
-      && cursor >= fencedRanges[fenceIndex]!.start
-      && cursor < fencedRanges[fenceIndex]!.end
-    ) {
-      cursor = fencedRanges[fenceIndex]!.end;
-      continue;
-    }
-    if (markdown[cursor] !== '`' || isEscaped(markdown, cursor)) {
-      cursor += 1;
-      continue;
-    }
-    let openerEnd = cursor;
-    while (openerEnd < markdown.length && markdown[openerEnd] === '`') openerEnd += 1;
-    const runLength = openerEnd - cursor;
-
-    const fenceLimit = fenceIndex < fencedRanges.length
-      ? fencedRanges[fenceIndex]!.start
-      : markdown.length;
-    const blankOffset = markdown.slice(openerEnd, fenceLimit).search(/\n[ \t]*\r?\n/);
-    const searchLimit = blankOffset >= 0 ? openerEnd + blankOffset : fenceLimit;
-    let probe = openerEnd;
-    let closerEnd = -1;
-    while (probe < searchLimit) {
-      if (markdown[probe] !== '`') {
-        probe += 1;
-        continue;
-      }
-      let runEnd = probe;
-      while (runEnd < searchLimit && markdown[runEnd] === '`') runEnd += 1;
-      if (runEnd - probe === runLength) {
-        closerEnd = runEnd;
-        break;
-      }
-      probe = runEnd;
-    }
-    if (closerEnd >= 0) {
-      ranges.push({ start: cursor, end: closerEnd });
-      cursor = closerEnd;
-    } else {
-      cursor = openerEnd;
-    }
-  }
-  return ranges;
-}
-
-function parseWikiLinksLocal(markdown: string): ParsedWikiLink[] {
-  const links: ParsedWikiLink[] = [];
-  const fenced = fencedCodeRanges(markdown);
-  const skippedRanges = [...fenced, ...inlineCodeRanges(markdown, fenced)]
-    .sort((left, right) => left.start - right.start);
-  let rangeIndex = 0;
-
-  WIKI_LINK_PATTERN.lastIndex = 0;
-  for (let match = WIKI_LINK_PATTERN.exec(markdown); match; match = WIKI_LINK_PATTERN.exec(markdown)) {
-    const start = match.index;
-    while (rangeIndex < skippedRanges.length && skippedRanges[rangeIndex]!.end <= start) {
-      rangeIndex += 1;
-    }
-    if (
-      isEscaped(markdown, start)
-      || (rangeIndex < skippedRanges.length
-        && start >= skippedRanges[rangeIndex]!.start
-        && start < skippedRanges[rangeIndex]!.end)
-    ) {
-      continue;
-    }
-    const source = match[1]!;
-    const separator = source.indexOf('|');
-    const destination = (separator === -1 ? source : source.slice(0, separator)).trim();
-    const headingSeparator = destination.indexOf('#');
-    const target = (headingSeparator < 0 ? destination : destination.slice(0, headingSeparator)).trim();
-    const heading = headingSeparator < 0 ? '' : destination.slice(headingSeparator + 1).trim();
-    if (!target) continue;
-    links.push({
-      raw: match[0],
-      target,
-      ...(heading ? { heading } : {}),
-      label: separator === -1 ? undefined : source.slice(separator + 1).trim(),
-      start,
-      end: start + match[0].length,
-    });
-  }
-  return links;
-}
-
-function parseAliases(raw: unknown): string[] {
-  let items: unknown[] = [];
-  if (Array.isArray(raw)) {
-    items = raw;
-  } else if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!trimmed) return [];
-    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        items = Array.isArray(parsed) ? parsed : trimmed.split(/[,;，；\r\n]+/);
-      } catch {
-        items = trimmed.split(/[,;，；\r\n]+/);
-      }
-    } else {
-      items = trimmed.split(/[,;，；\r\n]+/);
-    }
-  }
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const item of items) {
-    if (typeof item !== 'string' && typeof item !== 'number') continue;
-    const value = String(item).trim();
-    if (!value) continue;
-    const key = normalizeTitle(value);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    result.push(key);
-  }
-  return result;
-}
-
-function resolveEntryFolder(note: WikiLinkNoteReference): string {
-  if (!note.path) return '';
-  const normalized = normalizeSlashes(note.path);
-  if (!normalized) return '';
-  const slashIdx = normalized.lastIndexOf('/');
-  const lastSeg = slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
-  const isFileSeg =
-    lastSeg === note.id ||
-    /\.(?:md|markdown)$/i.test(lastSeg) ||
-    normalizeTitle(stripMarkdownExt(lastSeg)) === normalizeTitle(note.title);
-  if (isFileSeg) {
-    return slashIdx > 0 ? normalized.slice(0, slashIdx) : '';
-  }
-  return normalized;
-}
-
-function createLocalResolver(notes: readonly WikiLinkNoteReference[]) {
-  const notesById = new Map<string, WikiLinkNoteReference>();
-  for (const note of notes) {
-    if (!note || typeof note.id !== 'string' || typeof note.title !== 'string' || !note.id) continue;
-    notesById.set(note.id, note);
-  }
-  const sortedIds = Array.from(notesById.keys()).sort(compareIds);
-  const titleToIds = new Map<string, string[]>();
-  const aliasToIds = new Map<string, string[]>();
-  const exactPathToIds = new Map<string, string[]>();
-  const leafToPathEntries = new Map<string, Array<{ id: string; folderLower: string }>>();
-
-  const pushUnique = (map: Map<string, string[]>, key: string, id: string) => {
-    if (!key) return;
-    const list = map.get(key);
-    if (!list) map.set(key, [id]);
-    else if (!list.includes(id)) list.push(id);
-  };
-  const pushLeaf = (leafKey: string, entry: { id: string; folderLower: string }) => {
-    if (!leafKey) return;
-    const list = leafToPathEntries.get(leafKey);
-    if (!list) leafToPathEntries.set(leafKey, [entry]);
-    else if (!list.some((item) => item.id === entry.id)) list.push(entry);
-  };
-
-  for (const id of sortedIds) {
-    const note = notesById.get(id)!;
-    const lowerTitle = normalizeTitle(note.title);
-    if (lowerTitle) pushUnique(titleToIds, lowerTitle, id);
-    const props = note.metadata?.props as Record<string, unknown> | undefined;
-    const lowerAliases = parseAliases(note.aliases !== undefined ? note.aliases : (props?.aliases ?? note.metadata?.aliases));
-    for (const alias of lowerAliases) pushUnique(aliasToIds, alias, id);
-    if (note.path) {
-      const normPath = normalizeSlashes(note.path).toLocaleLowerCase();
-      if (normPath) pushUnique(exactPathToIds, normPath, id);
-    }
-    const entry = { id, folderLower: resolveEntryFolder(note).toLocaleLowerCase() };
-    pushLeaf(lowerTitle, entry);
-    const strippedLower = normalizeTitle(stripMarkdownExt(note.title));
-    if (strippedLower && strippedLower !== lowerTitle) pushLeaf(strippedLower, entry);
-    pushLeaf(id.toLocaleLowerCase(), entry);
-  }
-
-  const resolvePathQualified = (rawTarget: string): string[] => {
-    if (!rawTarget.includes('/') && !rawTarget.includes('\\')) return [];
-    const strippedTarget = stripMarkdownExt(rawTarget);
-    const cleanPath = normalizeSlashes(strippedTarget || rawTarget);
-    if (!cleanPath) return [];
-    const exactMatches = exactPathToIds.get(cleanPath.toLocaleLowerCase());
-    if (exactMatches && exactMatches.length > 0) return exactMatches;
-    const slashIdx = cleanPath.lastIndexOf('/');
-    const targetFolder = slashIdx > 0 ? cleanPath.slice(0, slashIdx).toLocaleLowerCase() : '';
-    const leaf = (slashIdx >= 0 ? cleanPath.slice(slashIdx + 1) : cleanPath).trim();
-    if (!leaf) return [];
-    const requireRoot = slashIdx < 0 && /^[\\/]/.test(rawTarget);
-    const candidates = leafToPathEntries.get(normalizeTitle(leaf)) ?? [];
-    return candidates
-      .filter((item) => (
-        requireRoot
-          ? item.folderLower === ''
-          : !targetFolder || item.folderLower === targetFolder || item.folderLower.endsWith(`/${targetFolder}`)
-      ))
-      .map((item) => item.id);
-  };
-
-  return (target: string): { noteId: string | null; matchedBy: MatchKind } => {
-    const normalizedTarget = target.trim();
-    if (!normalizedTarget) return { noteId: null, matchedBy: null };
-    if (notesById.has(normalizedTarget)) return { noteId: normalizedTarget, matchedBy: 'id' };
-    const targetKey = normalizeTitle(normalizedTarget);
-    const titleCandidates = titleToIds.get(targetKey);
-    if (titleCandidates && titleCandidates.length > 0) {
-      return { noteId: titleCandidates[0]!, matchedBy: 'title' };
-    }
-    const pathCandidates = resolvePathQualified(normalizedTarget);
-    if (pathCandidates.length > 0) {
-      return { noteId: pathCandidates[0]!, matchedBy: 'path' };
-    }
-    const aliasCandidates = aliasToIds.get(targetKey);
-    if (aliasCandidates && aliasCandidates.length > 0) {
-      return { noteId: aliasCandidates[0]!, matchedBy: 'alias' };
-    }
-    return { noteId: null, matchedBy: null };
+  const resolvePath = createWikiPathResolver(sorted);
+  const pathless = !sorted.some((note) => note.path);
+  return (target: string, baseTitle: string): string[] => {
+    if (byId.has(target) || isAutocompleteNoteId(target)) return [];
+    const pathIds = resolvePath(target);
+    if (pathIds.length) return pathIds;
+    const key = normalizeTitle(target);
+    const titles = byTitle.get(key) ?? byTitle.get(stripMarkdownExt(key));
+    if (titles) return titles;
+    // Older hosts supplied no paths. Only infer a folder owner if there
+    // is exactly one possible title, never for homonyms.
+    const leaf = byTitle.get(normalizeTitle(baseTitle));
+    return pathless && leaf?.length === 1 ? leaf : [];
   };
 }
 
@@ -391,51 +100,61 @@ function decomposeRenamedTarget(
   return null;
 }
 
-export function rewriteWikiLinkTargets(
-  content: string,
-  request: Pick<WikilinkRenameSyncRequest, 'noteId' | 'oldTitle' | 'newTitle' | 'knownNotes'>,
-): RewriteWikiLinkTargetsResult {
-  const { noteId, oldTitle, newTitle, knownNotes } = request;
+type RenameTarget = Pick<WikilinkRenameSyncRequest, 'noteId' | 'oldTitle' | 'newTitle' | 'knownNotes'>;
+
+export function rewriteWikiLinkTargets(content: string, request: RenameTarget): RewriteWikiLinkTargetsResult {
+  return createTargetRewriter(request)(content);
+}
+
+// Build the two ownership snapshots once for all referencing documents.
+function createTargetRewriter({ noteId, oldTitle, newTitle, knownNotes }: RenameTarget) {
   const oldTitleKey = normalizeTitle(oldTitle);
   if (!oldTitleKey || oldTitleKey === normalizeTitle(newTitle)) {
-    return { content, rewritten: 0 };
+    return (content: string) => ({ content, rewritten: 0 });
   }
-  const resolveTarget = createLocalResolver(knownNotes);
-  const links = parseWikiLinksLocal(content);
-  let result = content;
-  let rewritten = 0;
-  for (let cursor = links.length - 1; cursor >= 0; cursor -= 1) {
-    const link = links[cursor]!;
-    if (resolveTarget(link.target).matchedBy === 'id') continue;
-    const decomposed = decomposeRenamedTarget(link.target, oldTitleKey);
-    if (!decomposed) continue;
-    const resolution = resolveTarget(decomposed.baseTitle);
-    if (resolution.matchedBy !== 'title' || resolution.noteId !== noteId) continue;
-    const heading = link.heading ? `#${link.heading}` : '';
-    const alias = link.label !== undefined ? `|${link.label}` : '';
-    result = `${result.slice(0, link.start)}[[${decomposed.pathPrefix}${newTitle}${decomposed.extension}${heading}${alias}]]${result.slice(link.end)}`;
-    rewritten += 1;
-  }
-  return { content: result, rewritten };
+  const resolveBefore = createRenameResolver(knownNotes);
+  const resolveAfter = createRenameResolver(knownNotes.map((note) => (
+    note.id === noteId ? { ...note, title: newTitle } : note
+  )));
+  return (content: string): RewriteWikiLinkTargetsResult => {
+    const links = parseWikiLinks(content);
+    let result = content;
+    let rewritten = 0;
+    for (let cursor = links.length - 1; cursor >= 0; cursor -= 1) {
+      const link = links[cursor]!;
+      const decomposed = decomposeRenamedTarget(link.target, oldTitleKey);
+      if (!decomposed || resolveBefore(link.target, decomposed.baseTitle)[0] !== noteId) continue;
+      const nextTarget = `${decomposed.pathPrefix}${newTitle}${decomposed.extension}`;
+      const owners = resolveAfter(nextTarget, newTitle);
+      const unsafeLabel = /[[\]【】\r\n]/.test(newTitle);
+      const bindId = owners.length !== 1 || owners[0] !== noteId || unsafeLabel || /[#|＃｜]/.test(newTitle);
+      // Replace only the destination. Preserve spaces, full-width delimiters,
+      // headings and explicit labels exactly as they appeared in the source.
+      const start = link.start + link.raw.indexOf(link.target, 2);
+      const end = start + link.target.length;
+      const suffix = result.slice(end, link.end - 2);
+      const alias = bindId && link.label === undefined ? '|' + (unsafeLabel ? link.target : newTitle) : '';
+      result = result.slice(0, start) + (bindId ? noteId : nextTarget) + suffix + alias + result.slice(link.end - 2);
+      rewritten += 1;
+    }
+    return { content: result, rewritten };
+  };
 }
 
 function renameSearchQueries(oldTitle: string): string[] {
   const target = oldTitle.trim();
   if (!target) return [];
+  // Path rows are dynamically resolved, so the old backlink set can
+  // already be empty after the title changes. Search both path separators.
   return [
     `[[${target}]]`,
-    `[[${target}|`,
     `[[${target}#`,
-    `[[${target} `,
-    `[[ ${target}]]`,
-    `[[ ${target}|`,
-    `[[ ${target}#`,
-    `[[ ${target} `,
-    `[[${target}.md`,
-    `/${target}]]`,
-    `/${target}|`,
-    `/${target}#`,
-    `/${target}.md`,
+    `[[${target}`,
+    `[[ ${target}`,
+    `【【${target}`,
+    `【【 ${target}`,
+    `/${target}`,
+    `\\${target}`,
   ];
 }
 
@@ -456,6 +175,7 @@ async function findRenameSources(
   const sourcesById = new Map<string, RenameSourceRef>();
   let backendOk = false;
   let clientOk = false;
+  let searchAtLimit = false;
   const fetchBacklinks = request.fetchBacklinks ?? defaultFetchBacklinks;
 
   try {
@@ -482,6 +202,7 @@ async function findRenameSources(
     }));
     clientOk = true;
     for (const nodes of results) {
+      if (nodes.length >= RENAME_SYNC_SOURCE_LIMIT) searchAtLimit = true;
       for (const node of nodes) {
         if (node.type !== 'note' || node.id === request.noteId) continue;
         if (!sourcesById.has(node.id)) {
@@ -498,7 +219,7 @@ async function findRenameSources(
     .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
   return {
     refs: sorted.slice(0, RENAME_SYNC_SOURCE_LIMIT),
-    truncated: sorted.length > RENAME_SYNC_SOURCE_LIMIT,
+    truncated: searchAtLimit || sorted.length > RENAME_SYNC_SOURCE_LIMIT,
   };
 }
 
@@ -527,6 +248,8 @@ export async function syncWikiLinksAfterNoteRename(
   const { refs: sources, truncated } = found;
   summary.truncated = truncated;
 
+  if (!sources.length) return summary;
+  const rewrite = createTargetRewriter({ ...request, oldTitle, newTitle });
   for (const source of sources) {
     if (isContentDirty('note', source.id)) {
       summary.skippedDirtySources += 1;
@@ -535,7 +258,8 @@ export async function syncWikiLinksAfterNoteRename(
     try {
       const nodeResult = await dstu.get(source.path);
       const node: DstuNode | null = nodeResult.ok ? nodeResult.value : null;
-      if (!node || node.path.startsWith('/_trash')) {
+      if (!node || node.id !== source.id || node.type !== 'note' || node.path.startsWith('/_trash')) {
+        if (!nodeResult.ok) summary.failedSources += 1;
         continue;
       }
       const contentResult = await dstu.getContent(node.path);
@@ -543,13 +267,12 @@ export async function syncWikiLinksAfterNoteRename(
         summary.failedSources += 1;
         continue;
       }
-      const { content, rewritten } = rewriteWikiLinkTargets(contentResult.value, {
-        noteId: request.noteId,
-        oldTitle,
-        newTitle,
-        knownNotes: request.knownNotes,
-      });
+      const { content, rewritten } = rewrite(contentResult.value);
       if (rewritten === 0) continue;
+      if (isContentDirty('note', source.id)) {
+        summary.skippedDirtySources += 1;
+        continue;
+      }
       const updateResult = await dstu.update(node.path, content, 'note', {
         expectedUpdatedAtMs: node.updatedAt,
       });

@@ -13,7 +13,8 @@ import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { TreeStructure } from '@phosphor-icons/react';
 import { MindMapEmbed } from '@/features/mindmap/components/mindmap/MindMapEmbed';
-import { publishMindmapNodeTarget } from '@/features/mindmap/nodeTargetBridge';
+import { MindmapEmbedHostContext } from '@/shared/mindmap/embedHost';
+import { openChatMindmap } from './mobileMindmapHost';
 
 // ============================================================================
 // 类型定义
@@ -55,16 +56,19 @@ export const MindmapCitationCard: React.FC<MindmapCitationCardProps> = ({
   nodeHint,
 }) => {
   const { t } = useTranslation('common');
+  const mobileHost = React.useContext(MindmapEmbedHostContext)?.id ?? null;
   const handleOpen = useCallback((id: string) => {
-    // 先登记节点定位（导图实例加载完成后展开祖先/居中/高亮），再打开导图
-    if (nodeHint) publishMindmapNodeTarget({ mindmapId: id, text: nodeHint });
-    window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-      detail: { id, type: 'mindmap', title: displayTitle },
-    }));
+    openChatMindmap(id, displayTitle, nodeHint);
   }, [displayTitle, nodeHint]);
 
   return (
-    <div className={cn('my-3 w-full', className)}>
+    <div
+      role="group"
+      aria-label={t('chatV2:mindmapCitation.mindmapTitle', {
+        title: [displayTitle || versionId || mindmapId, nodeHint].filter(Boolean).join(' · '),
+      })}
+      className={cn('my-3 w-full min-w-0 max-w-full', className)}
+    >
       <MindMapEmbed
         mindmapId={mindmapId}
         versionId={versionId}
@@ -72,7 +76,7 @@ export const MindmapCitationCard: React.FC<MindmapCitationCardProps> = ({
         // ★ 2026-02-13 修复：版本引用也显示打开按钮
         // MindMapEmbed 内部会自动从版本元数据获取父导图 ID 进行导航
         showOpenButton
-        onOpen={handleOpen}
+        onOpen={mobileHost ? undefined : handleOpen}
         openLabel={t('actions.open')}
         displayTitle={displayTitle}
         focusNodeHint={nodeHint}
@@ -111,27 +115,22 @@ export const MindmapCitationBadge: React.FC<MindmapCitationBadgeProps> = ({
   className,
 }) => {
   const { t } = useTranslation('chatV2');
-  const handleClick = useCallback(async (e: React.MouseEvent) => {
+  const mobileHost = React.useContext(MindmapEmbedHostContext)?.id ?? null;
+  const label = t('mindmapCitation.mindmapTitle', {
+    title: [title || mindmapId, nodeHint].filter(Boolean).join(' · '),
+  });
+  const handleClick = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    
+
     if (onClick) {
       onClick();
       return;
     }
 
-    // 在右侧面板打开预览（带节点提示时登记定位；版本 ID 无法直接打开实例，不定位）
-    if (nodeHint && mindmapId.startsWith('mm_')) {
-      publishMindmapNodeTarget({ mindmapId, text: nodeHint });
-    }
-    window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-      detail: {
-        id: mindmapId,
-        type: 'mindmap',
-        title: title || t('mindmapCitation.mindmap'),
-      },
-    }));
-  }, [mindmapId, title, nodeHint, onClick, t]);
+    openChatMindmap(mindmapId, title || t('mindmapCitation.mindmap'),
+      mindmapId.startsWith('mm_') ? nodeHint : undefined, mobileHost);
+  }, [mindmapId, title, nodeHint, mobileHost, onClick, t]);
 
   return (
     <DsButton
@@ -139,17 +138,18 @@ export const MindmapCitationBadge: React.FC<MindmapCitationBadgeProps> = ({
       size="sm"
       onClick={handleClick}
       className={cn(
-        '!inline-flex !h-auto !px-1.5 !py-0.5 mx-0.5',
+        '!inline-flex !h-auto max-w-[calc(100%-0.25rem)] !px-1.5 !py-0.5 mx-0.5',
         'bg-primary/10 hover:bg-primary/20',
         'text-primary',
         'text-sm font-medium',
         'border border-primary/20 hover:border-primary/40',
         className
       )}
-      title={t('mindmapCitation.mindmapTitle', { title: title || mindmapId })}
+      title={label}
+      aria-label={label}
     >
-      <TreeStructure size={12} />
-      <span className="truncate max-w-[120px]">{title || t('mindmapCitation.mindmap')}</span>
+      <TreeStructure size={12} aria-hidden />
+      <span className="min-w-0 max-w-[120px] whitespace-normal [overflow-wrap:anywhere]">{title || t('mindmapCitation.mindmap')}</span>
     </DsButton>
   );
 };

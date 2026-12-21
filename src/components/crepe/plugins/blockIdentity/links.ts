@@ -1,5 +1,5 @@
 import type { EditorView } from '@milkdown/prose/view';
-import { Selection } from '@milkdown/prose/state';
+import { NodeSelection, Selection } from '@milkdown/prose/state';
 import { BLOCK_ID_ATTR, BLOCK_ID_PATTERN, readBlockMarker } from './markdown';
 
 export interface BlockLinkTarget { noteId: string; blockId: string }
@@ -27,7 +27,12 @@ export function focusBlockId(view: EditorView, id: string): boolean {
   let found: number | null = null;
   view.state.doc.forEach((node, pos) => { if (node.attrs[BLOCK_ID_ATTR] === id) found = pos; });
   if (found === null) return false;
-  view.dispatch(view.state.tr.setSelection(Selection.near(view.state.doc.resolve(found + 1))).scrollIntoView());
+  const node = view.state.doc.nodeAt(found);
+  if (!node) return false;
+  const selection = node.isLeaf && NodeSelection.isSelectable(node)
+    ? NodeSelection.create(view.state.doc, found)
+    : Selection.near(view.state.doc.resolve(found + 1));
+  view.dispatch(view.state.tr.setSelection(selection).scrollIntoView());
   const dom = view.nodeDOM(found);
   if (dom instanceof HTMLElement) dom.scrollIntoView?.({ block: 'center' });
   view.focus();
@@ -52,8 +57,9 @@ export function installBlockLinkBridge(host: {
       if (!resolved) { host.onMissing(target); return; }
       const api = await host.openNote(resolved.noteId);
       if (current !== ticket) return;
-      if (!await api.focusBlock(resolved.blockId)) host.onMissing(target);
-    }).catch(host.onError);
+      const focused = await api.focusBlock(resolved.blockId);
+      if (current === ticket && !focused) host.onMissing(target);
+    }).catch(error => { if (current === ticket) host.onError(error); });
   };
   window.addEventListener(BLOCK_LINK_OPEN_EVENT, listener);
   return () => { ticket++; window.removeEventListener(BLOCK_LINK_OPEN_EVENT, listener); };

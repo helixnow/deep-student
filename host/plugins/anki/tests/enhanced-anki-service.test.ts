@@ -133,7 +133,7 @@ describe('crates/dstu-anki/src/enhanced_anki_service.rs::tests', () => {
   }
 
   function depsFor(
-    db: Parameters<typeof saveDocumentTaskWithCardsAtomic>[0],
+    db: EnhancedServiceDeps['db'],
     registry: DocumentRunRegistry,
     fsrsOwner: EnhancedServiceDeps['fsrsOwner'],
   ): EnhancedServiceDeps {

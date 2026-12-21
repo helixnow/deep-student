@@ -154,6 +154,25 @@ describe('V04-03/04 vfs-index startup recovery (lib.rs:3606-3644)', () => {
     await vi.waitFor(() => { expect(start).toHaveBeenCalledWith('file_ocr', null); });
   }, 60_000);
 
+  it('honours cancellation while waiting and requeues only PDFs interrupted during a previous recovery', async () => {
+    let open!: (ready: boolean) => void;
+    const gate = new Promise<boolean>(resolve => { open = resolve; });
+    const { pdf, vfs, instance } = await host({ startupGate: { waitStartupReady: () => gate } });
+    seedFile(vfs, 'file_waiting', 'application/pdf', 'waiting.pdf', 'ocr_processing');
+    seedFile(vfs, 'file_reopen', 'application/pdf', 'reopen.pdf', 'pending');
+    seedFile(vfs, 'file_idle', 'application/pdf', 'idle.pdf', 'pending');
+    vfs.run("UPDATE files SET processing_error = 'recovered: interrupted by app restart' WHERE id = 'file_reopen'");
+    const start = vi.spyOn(pdf, 'startPipeline').mockResolvedValue(undefined);
+    await instance.ctx.storage.runStartupFinalizers();
+    expect(pdf.cancel('file_waiting')).toBe(true);
+    expect(pdf.cancel('file_idle')).toBe(false);
+    open(true);
+    await vi.waitFor(() => expect(start).toHaveBeenCalledWith('file_reopen', null));
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(pdf.getStatus('file_waiting')).toMatchObject({ stage: 'cancelled', progress: { stage: 'cancelled' } });
+    expect(pdf.getStatus('file_idle')?.stage).toBe('pending');
+  }, 60_000);
+
   it.each([
     ['times out', async () => false,
       '[AppSetup] startup gate was not marked ready within 120 s; resuming recovered media tasks anyway'],
@@ -355,6 +374,9 @@ describe('V04-03/04 vfs-index startup recovery (lib.rs:3606-3644)', () => {
     const pdf = {
       runningCount: () => busy,
       isRunning: (id: string) => id === 'b',
+      getStatus: (fileId: string) => ({
+        fileId, stage: 'pending', progress: { stage: 'pending', percent: 0, readyModes: [] },
+      }),
       startPipeline: async (id: string, stage?: unknown) => {
         expect(stage).toBeNull();
         started.push(id);

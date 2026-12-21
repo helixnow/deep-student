@@ -1,5 +1,5 @@
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -17,9 +17,25 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { GroupTitle } from '../settingsTabPrimitives';
 import type { ChatSession } from '@/features/chat/types/session';
+import { forgetDeletedSession, hasLocalSessionData } from '@/shared/chat/sessionStorage';
 import type { SessionGroup } from '@/features/chat/types/group';
 
 const ARCHIVED_SESSIONS_PAGE_SIZE = 200;
+
+// The group command returns no deleted IDs. A row in this snapshot may
+// already belong to a different topic in another window.
+async function releaseDeletedGroupSessions(groupId: string, sessions: ChatSession[]) {
+  const candidates = sessions.filter(session => {
+    const marker = session.metadata?.groupArchivedBy;
+    const owned = session.groupId === groupId
+      || (marker && typeof marker === 'object' && 'groupId' in marker && marker.groupId === groupId);
+    return owned && hasLocalSessionData(session.id);
+  });
+  await Promise.allSettled(candidates.map(async ({ id }) => {
+    const remaining = await invoke<ChatSession | null>('chat_v2_get_session', { sessionId: id });
+    if (remaining === null) forgetDeletedSession(id);
+  }));
+}
 
 function formatSessionTime(value: string | undefined) {
   if (!value) return '-';
@@ -32,11 +48,12 @@ export const ChatSessionArchiveTab: React.FC = () => {
   const { t } = useTranslation(['data', 'common']);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [groups, setGroups] = useState<SessionGroup[]>([]);
-  const [knownGroups, setKnownGroups] = useState<SessionGroup[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [actionSessionId, setActionSessionId] = useState<string | null>(null);
+  const [activeGroups, setActiveGroups] = useState<SessionGroup[]>([]);
+  const [loading, setLoading] = useState(true);
+  const loadRevision = useRef(0);
+  const [busySessions, setBusySessions] = useState<ReadonlySet<string>>(() => new Set());
   const [actionGroupId, setActionGroupId] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState(false);
   const [confirmingPermanentDeleteId, setConfirmingPermanentDeleteId] = useState<string | null>(null);
   const [confirmingPermanentDeleteGroupId, setConfirmingPermanentDeleteGroupId] = useState<string | null>(null);
 
@@ -44,73 +61,54 @@ export const ChatSessionArchiveTab: React.FC = () => {
   const hasArchivedItems = archivedCount > 0 || groups.length > 0;
 
   const loadArchivedSessions = useCallback(async () => {
+    const revision = ++loadRevision.current;
     setLoading(true);
-    setLoadError(null);
-    try {
-      const loadAllArchivedSessions = async (): Promise<ChatSession[]> => {
-        const allSessions: ChatSession[] = [];
-        let offset = 0;
-        while (true) {
-          const page = await invoke<ChatSession[]>('chat_v2_list_sessions', {
-            status: 'archived',
-            limit: ARCHIVED_SESSIONS_PAGE_SIZE,
-            offset,
-          });
-          if (!Array.isArray(page) || page.length === 0) break;
-          allSessions.push(...page);
-          if (page.length < ARCHIVED_SESSIONS_PAGE_SIZE) break;
-          offset += page.length;
-        }
-        return allSessions;
-      };
-
-      const [sessionsResult, groupsResult, allGroupsResult] = await Promise.allSettled([
-        loadAllArchivedSessions(),
-        invoke<SessionGroup[]>('chat_v2_list_groups', {
+    const loadAllArchivedSessions = async (): Promise<ChatSession[]> => {
+      const allSessions: ChatSession[] = [];
+      let offset = 0;
+      while (true) {
+        const page = await invoke<ChatSession[]>('chat_v2_list_sessions', {
           status: 'archived',
-        }),
-        Promise.all([
-          invoke<SessionGroup[]>('chat_v2_list_groups', { status: 'active' }),
-          invoke<SessionGroup[]>('chat_v2_list_groups', { status: 'archived' }),
-        ]),
-      ]);
-
-      if (sessionsResult.status === 'fulfilled') {
-        setSessions(Array.isArray(sessionsResult.value) ? sessionsResult.value : []);
-      } else {
-        throw sessionsResult.reason;
+          limit: ARCHIVED_SESSIONS_PAGE_SIZE,
+          offset,
+        });
+        if (revision !== loadRevision.current) return [];
+        if (!Array.isArray(page)) throw new Error('Invalid session list');
+        allSessions.push(...page);
+        if (page.length < ARCHIVED_SESSIONS_PAGE_SIZE) break;
+        offset += page.length;
       }
+      return allSessions;
+    };
 
-      if (groupsResult.status === 'fulfilled') {
-        setGroups(Array.isArray(groupsResult.value) ? groupsResult.value : []);
-      } else {
-        console.warn('[ChatSessionArchiveTab] Failed to load archived groups:', groupsResult.reason);
-        setGroups([]);
-      }
+    const [sessionsResult, archivedResult, activeResult] = await Promise.allSettled([
+      loadAllArchivedSessions(),
+      invoke<SessionGroup[]>('chat_v2_list_groups', { status: 'archived' }),
+      invoke<SessionGroup[]>('chat_v2_list_groups', { status: 'active' }),
+    ]);
+    if (revision !== loadRevision.current) return;
 
-      if (allGroupsResult.status === 'fulfilled') {
-        const [activeGroups, archivedGroups] = allGroupsResult.value;
-        const mergedGroups = new Map<string, SessionGroup>();
-        [...activeGroups, ...archivedGroups].forEach((group) => mergedGroups.set(group.id, group));
-        setKnownGroups(Array.from(mergedGroups.values()));
-      } else {
-        console.warn('[ChatSessionArchiveTab] Failed to load full group index:', allGroupsResult.reason);
-        setKnownGroups(groupsResult.status === 'fulfilled' && Array.isArray(groupsResult.value) ? groupsResult.value : []);
-      }
-    } catch (error: unknown) {
-      const message = getErrorMessage(error);
-      setLoadError(message);
-      showGlobalNotification('error', t('data:governance.archive_load_failed'), message);
-    } finally {
-      setLoading(false);
+    // A failed lookup must neither empty a good snapshot nor mask the other lists.
+    if (sessionsResult.status === 'fulfilled') setSessions(sessionsResult.value);
+    if (archivedResult.status === 'fulfilled' && Array.isArray(archivedResult.value)) {
+      setGroups(archivedResult.value);
     }
-  }, [t]);
+    if (activeResult.status === 'fulfilled' && Array.isArray(activeResult.value)) {
+      setActiveGroups(activeResult.value);
+    }
+    setLoadError([sessionsResult, archivedResult, activeResult].some(result =>
+      result.status === 'rejected' || !Array.isArray(result.value)
+    ));
+    setLoading(false);
+  }, []);
 
+  const invalidateLoad = useCallback(() => { loadRevision.current++; }, []);
   useRefreshOnReturn(loadArchivedSessions);
 
   useEffect(() => {
     void loadArchivedSessions();
-  }, [loadArchivedSessions]);
+    return invalidateLoad;
+  }, [invalidateLoad, loadArchivedSessions]);
 
   const sessionCountLabel = useMemo(() => {
     return t('data:governance.archive_session_count', { count: archivedCount });
@@ -122,7 +120,7 @@ export const ChatSessionArchiveTab: React.FC = () => {
     groups.forEach((group) => visibleGroups.set(group.id, group));
     sessions.forEach((session) => {
       if (!session.groupId || visibleGroups.has(session.groupId)) return;
-      const knownGroup = knownGroups.find((group) => group.id === session.groupId);
+      const knownGroup = activeGroups.find((group) => group.id === session.groupId);
       if (knownGroup) {
         visibleGroups.set(knownGroup.id, knownGroup);
       }
@@ -152,23 +150,44 @@ export const ChatSessionArchiveTab: React.FC = () => {
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
     return { grouped, ungrouped };
-  }, [groups, knownGroups, sessions]);
+  }, [groups, activeGroups, sessions]);
 
-  const restoreSession = useCallback(async (sessionId: string) => {
-    setActionSessionId(sessionId);
+  const runSessionAction = useCallback(async (sessionId: string, operation: 'restore' | 'delete') => {
+    if (busySessions.has(sessionId) || actionGroupId !== null) return;
+    setConfirmingPermanentDeleteId(null);
+    setConfirmingPermanentDeleteGroupId(null);
+    setBusySessions(current => new Set(current).add(sessionId));
     try {
-      await invoke('chat_v2_restore_session', { sessionId });
-      setSessions((current) => current.filter((session) => session.id !== sessionId));
+      if (operation === 'delete') {
+        await invoke('chat_v2_delete_session', { sessionId });
+        forgetDeletedSession(sessionId);
+      } else {
+        await invoke('chat_v2_restore_session', { sessionId });
+      }
+      // A refresh started in another window focus cycle may still contain this row.
+      invalidateLoad();
+      setLoading(false);
+      setSessions(current => current.filter(session => session.id !== sessionId));
       window.dispatchEvent(new CustomEvent('chat-v2:sessions-updated'));
-      showGlobalNotification('success', t('data:governance.archive_restore_success'));
+      showGlobalNotification('success', operation === 'delete'
+        ? t('data:governance.archive_delete_success')
+        : t('data:governance.archive_restore_success'));
     } catch (error: unknown) {
-      showGlobalNotification('error', t('data:governance.archive_restore_failed'), getErrorMessage(error));
+      showGlobalNotification('error', operation === 'delete'
+        ? t('data:governance.archive_delete_failed')
+        : t('data:governance.archive_restore_failed'), getErrorMessage(error));
     } finally {
-      setActionSessionId(null);
+      setBusySessions(current => {
+        const next = new Set(current);
+        next.delete(sessionId);
+        return next;
+      });
     }
-  }, [t]);
+  }, [actionGroupId, busySessions, invalidateLoad, t]);
 
   const restoreGroup = useCallback(async (groupId: string) => {
+    setConfirmingPermanentDeleteId(null);
+    setConfirmingPermanentDeleteGroupId(null);
     setActionGroupId(groupId);
     try {
       await invoke('chat_v2_restore_group', { groupId });
@@ -183,48 +202,31 @@ export const ChatSessionArchiveTab: React.FC = () => {
     }
   }, [loadArchivedSessions, t]);
 
-  const permanentlyDeleteSession = useCallback(async (sessionId: string) => {
-    if (confirmingPermanentDeleteId !== sessionId) {
-      setConfirmingPermanentDeleteId(sessionId);
-      return;
-    }
-
-    setActionSessionId(sessionId);
-    try {
-      await invoke('chat_v2_delete_session', { sessionId });
-      setSessions((current) => current.filter((session) => session.id !== sessionId));
-      setConfirmingPermanentDeleteId(null);
-      showGlobalNotification('success', t('data:governance.archive_delete_success'));
-    } catch (error: unknown) {
-      showGlobalNotification('error', t('data:governance.archive_delete_failed'), getErrorMessage(error));
-    } finally {
-      setActionSessionId(null);
-    }
-  }, [confirmingPermanentDeleteId, t]);
-
   const permanentlyDeleteGroup = useCallback(async (groupId: string) => {
     if (confirmingPermanentDeleteGroupId !== groupId) {
+      setConfirmingPermanentDeleteId(null);
       setConfirmingPermanentDeleteGroupId(groupId);
       return;
     }
 
+    setConfirmingPermanentDeleteId(null);
+    setConfirmingPermanentDeleteGroupId(null);
     setActionGroupId(groupId);
     try {
       await invoke('chat_v2_delete_group', { groupId });
-      setConfirmingPermanentDeleteGroupId(null);
       window.dispatchEvent(new CustomEvent('chat-v2:groups-updated'));
       window.dispatchEvent(new CustomEvent('chat-v2:sessions-updated'));
-      await loadArchivedSessions();
+      await Promise.all([loadArchivedSessions(), releaseDeletedGroupSessions(groupId, sessions)]);
       showGlobalNotification('success', t('data:governance.archive_delete_group_success'));
     } catch (error: unknown) {
       showGlobalNotification('error', t('data:governance.archive_delete_group_failed'), getErrorMessage(error));
     } finally {
       setActionGroupId(null);
     }
-  }, [confirmingPermanentDeleteGroupId, loadArchivedSessions, t]);
+  }, [confirmingPermanentDeleteGroupId, loadArchivedSessions, sessions, t]);
 
   const renderSessionRow = useCallback((session: ChatSession, ownerGroup?: SessionGroup) => {
-    const busy = actionSessionId === session.id;
+    const busy = busySessions.has(session.id);
     const groupBusy = Boolean(ownerGroup && actionGroupId === ownerGroup.id);
     const confirmingDelete = confirmingPermanentDeleteId === session.id;
     const restoreArchivedGroup = ownerGroup?.persistStatus === 'archived';
@@ -233,11 +235,16 @@ export const ChatSessionArchiveTab: React.FC = () => {
       : t('data:governance.archive_restore');
 
     return (
-      <div key={session.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0 space-y-1">
+      <div
+        key={session.id}
+        role="group"
+        aria-label={session.title || t('data:governance.archive_untitled')}
+        className="flex flex-wrap items-center justify-between gap-3 p-4"
+      >
+        <div className="min-w-0 flex-1 basis-48 space-y-1 [overflow-wrap:anywhere]">
           <div className="flex min-w-0 items-center gap-2">
             <Chat size={16} className="shrink-0 text-muted-foreground" />
-            <p className="truncate text-sm font-medium text-foreground">
+            <p className="min-w-0 text-sm font-medium text-foreground" title={session.title}>
               {session.title || t('data:governance.archive_untitled')}
             </p>
           </div>
@@ -255,19 +262,18 @@ export const ChatSessionArchiveTab: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2 sm:justify-end">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 sm:justify-end">
           <DsButton
             variant="outline"
             size="sm"
-            className="[@media(pointer:coarse)]:!min-h-11"
             onClick={() => {
               if (restoreArchivedGroup && ownerGroup) {
                 void restoreGroup(ownerGroup.id);
                 return;
               }
-              void restoreSession(session.id);
+              void runSessionAction(session.id, 'restore');
             }}
-            disabled={busy || groupBusy}
+            disabled={busy || actionGroupId !== null || (restoreArchivedGroup && busySessions.size > 0)}
             aria-label={restoreLabel}
           >
             {busy || groupBusy ? (
@@ -280,9 +286,16 @@ export const ChatSessionArchiveTab: React.FC = () => {
           <DsButton
             variant={confirmingDelete ? 'danger' : 'outline'}
             size="sm"
-            className={confirmingDelete ? '[@media(pointer:coarse)]:!min-h-11' : '!text-destructive [@media(pointer:coarse)]:!min-h-11'}
-            onClick={() => permanentlyDeleteSession(session.id)}
-            disabled={busy}
+            className={confirmingDelete ? undefined : '!text-destructive'}
+            onClick={() => {
+              if (confirmingDelete) {
+                void runSessionAction(session.id, 'delete');
+              } else {
+                setConfirmingPermanentDeleteGroupId(null);
+                setConfirmingPermanentDeleteId(session.id);
+              }
+            }}
+            disabled={busy || actionGroupId !== null}
             aria-label={confirmingDelete
               ? t('data:governance.archive_delete_confirm')
               : t('data:governance.archive_delete')}
@@ -301,10 +314,22 @@ export const ChatSessionArchiveTab: React.FC = () => {
         </div>
       </div>
     );
-  }, [actionGroupId, actionSessionId, confirmingPermanentDeleteId, permanentlyDeleteSession, restoreGroup, restoreSession, t]);
+  }, [actionGroupId, busySessions, confirmingPermanentDeleteId, restoreGroup, runSessionAction, t]);
 
   return (
-    <section className="min-w-0 space-y-6">
+    <section
+      className="min-w-0 space-y-6"
+      aria-busy={loading}
+      onKeyDown={event => {
+        if (event.key === 'Escape' && !event.nativeEvent.isComposing
+          && (confirmingPermanentDeleteId || confirmingPermanentDeleteGroupId)) {
+          event.preventDefault();
+          event.stopPropagation();
+          setConfirmingPermanentDeleteId(null);
+          setConfirmingPermanentDeleteGroupId(null);
+        }
+      }}
+    >
       <GroupTitle
         title={t('data:governance.archive_title')}
         description={
@@ -316,24 +341,30 @@ export const ChatSessionArchiveTab: React.FC = () => {
       />
 
       {loadError ? (
-        <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4">
+        <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 p-4">
           <div className="flex items-start gap-2 text-sm text-destructive">
             <Warning className="mt-0.5 h-4 w-4 shrink-0" />
-            <div className="space-y-1">
-              <p className="font-medium">{t('data:governance.archive_load_failed')}</p>
-              <p className="text-destructive/80">{loadError}</p>
-            </div>
+            <p className="font-medium">{t('data:governance.archive_load_failed')}</p>
           </div>
+          <DsButton
+            variant="outline"
+            size="sm"
+            className="mt-2"
+            disabled={loading}
+            onClick={() => void loadArchivedSessions()}
+          >
+            {t('common:retry')}
+          </DsButton>
         </div>
       ) : null}
 
-      {loading && !hasArchivedItems ? (
-        <div className="flex min-h-40 items-center justify-center rounded-2xl bg-muted text-sm text-muted-foreground">
+      {!hasArchivedItems && loadError ? null : loading && !hasArchivedItems ? (
+        <div role="status" className="flex min-h-40 items-center justify-center rounded-2xl bg-muted text-sm text-muted-foreground">
           <CircleNotch size={16} className="mr-2 animate-spin" />
           {t('data:governance.archive_loading')}
         </div>
       ) : !hasArchivedItems ? (
-        <div className="flex min-h-40 flex-col items-start justify-center rounded-2xl bg-muted px-4 py-6">
+        <div role="status" className="flex min-h-40 flex-col items-start justify-center rounded-2xl bg-muted px-4 py-6">
           <Archive size={32} className="mb-3 text-muted-foreground/60" />
           <p className="text-sm font-medium text-foreground">{t('data:governance.archive_empty_state')}</p>
           <p className="mt-1 max-w-md text-sm text-muted-foreground">
@@ -347,19 +378,18 @@ export const ChatSessionArchiveTab: React.FC = () => {
             const confirmingDeleteGroup = confirmingPermanentDeleteGroupId === group.id;
             return (
             <section key={group.id} className="overflow-hidden rounded-2xl bg-muted">
-              <div className="flex items-center justify-between gap-3 border-b border-border/40 bg-background/70 px-4 py-3">
-                <div>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/40 bg-background/70 px-4 py-3">
+                <div className="min-w-0 flex-1 basis-40 [overflow-wrap:anywhere]">
                   <p className="text-sm font-medium text-foreground">{group.name}</p>
                   <p className="text-xs text-muted-foreground">{groupSessions.length} / {archivedCount}</p>
                 </div>
                 {isArchivedGroup ? (
-                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+                  <div role="group" aria-label={group.name} className="flex min-w-0 max-w-full flex-wrap items-center gap-2 sm:justify-end">
                     <DsButton
                       variant="outline"
                       size="sm"
-                      className="[@media(pointer:coarse)]:!min-h-11"
                       onClick={() => restoreGroup(group.id)}
-                      disabled={actionGroupId === group.id || actionSessionId !== null}
+                      disabled={actionGroupId !== null || busySessions.size > 0}
                       aria-label={t('data:governance.archive_restore_group')}
                     >
                       {actionGroupId === group.id ? (
@@ -372,9 +402,9 @@ export const ChatSessionArchiveTab: React.FC = () => {
                     <DsButton
                       variant={confirmingDeleteGroup ? 'danger' : 'outline'}
                       size="sm"
-                      className={confirmingDeleteGroup ? '[@media(pointer:coarse)]:!min-h-11' : '!text-destructive [@media(pointer:coarse)]:!min-h-11'}
+                      className={confirmingDeleteGroup ? undefined : '!text-destructive'}
                       onClick={() => permanentlyDeleteGroup(group.id)}
-                      disabled={actionGroupId === group.id || actionSessionId !== null}
+                      disabled={actionGroupId !== null || busySessions.size > 0}
                       aria-label={confirmingDeleteGroup
                         ? t('data:governance.archive_delete_group_confirm')
                         : t('data:governance.archive_delete_group')}

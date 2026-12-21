@@ -1,23 +1,12 @@
-/**
- * 「就这门课提问 / 制卡 / 出题」：新开对话，附上本音视频引用并启用课程学习技能。
- *
- * 全部复用既有链路，不新增协议：
- * - 新会话 + 预填：APP_EVENTS.PREFILL_CHAT_INPUT（newSession，autoSend=false，用户把关后发送，
- *   同 PDF 划词出题）；无预填时 APP_EVENTS.CHAT_NEW_SESSION（聊天页就绪握手缓冲）。
- * - 附件：资源库「引用到聊天」同一个 referenceToChat（调用方经 useReferenceToChat 取得）。
- * - 技能：会话 store 的 activateSkill('course-study')（与输入框技能选择器同一入口）。
- */
-import { APP_EVENTS, dispatchAppEvent } from '@/events';
-import { COURSE_STUDY_SKILL_ID } from '@/features/chat/skills/builtin/course-study';
+/** 在用户确认发送前，将课程和问题交给同一个新对话。 */
+import i18n from 'i18next';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import type { ReferenceToChatParams, ReferenceToChatResult } from '@/features/learning-hub/useReferenceToChat';
-
-/**
- * 等待新会话成为当前会话的上限；超时按当前会话处理（如复用了空草稿会话，不会有切换事件）。
- * 比 App 预填兜底（3s）更宽：冷启动（聊天页尚未挂载 / 手机 LRU 淘汰后重建）时不把引用挂到旧会话。
- */
-export const NEW_SESSION_WAIT_MS = 6000;
-/** 当前已是空白新对话（隐藏草稿）时聊天页不会切换会话，只等视图切过去 */
-export const DRAFT_SESSION_WAIT_MS = 400;
+import { isChatPageReady, requestChatNewSession } from '@/shared/pendingChatNavigation';
+import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
+import { useViewStore } from '@/stores/viewStore';
+import { setChatHandoffReturnView } from '@/utils/chatHandoffReturn';
 
 export interface StartMediaChatOptions {
   resourceId: string;
@@ -29,88 +18,115 @@ export interface StartMediaChatOptions {
   referenceToChat: (params: ReferenceToChatParams) => Promise<ReferenceToChatResult>;
 }
 
-interface SessionManagerLike {
-  getCurrentSessionId(): string | null;
-  subscribe(listener: (event: { type: string; sessionId?: string | null }) => void): () => void;
-  get(sessionId: string): {
-    getState(): { activateSkill?: (skillId: string) => Promise<boolean>; sessionMetadata?: unknown };
-  } | undefined;
-}
+let pending: {
+  resourceId: string;
+  content: string;
+  controller: AbortController;
+  result: Promise<boolean>;
+} | undefined;
 
-/**
- * 当前会话是否为未分组的隐藏草稿（空白新对话）：此时「新建对话」直接复用它，
- * 不会有 current-session-changed（见 useSessionLifecycle.createSession）。
- */
-export function isCurrentUngroupedDraft(
-  manager: SessionManagerLike,
-  draftScopeOf: (metadata: unknown) => string | null,
-  ungroupedScope: string,
-): boolean {
-  const id = manager.getCurrentSessionId();
-  const metadata = id ? manager.get(id)?.getState().sessionMetadata : undefined;
-  return draftScopeOf(metadata ?? null) === ungroupedScope;
-}
-
-/** 派发新会话请求并等待切换完成（或超时），返回最终的当前会话 id */
-export function requestNewChatSession(
-  sessionManager: SessionManagerLike,
-  prompt: string | undefined,
-  timeoutMs = NEW_SESSION_WAIT_MS,
-): Promise<string | null> {
-  const previous = sessionManager.getCurrentSessionId();
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      unsubscribe();
-      window.clearTimeout(timer);
-      resolve(sessionManager.getCurrentSessionId());
-    };
-    const unsubscribe = sessionManager.subscribe((event) => {
-      if (event.type === 'current-session-changed' && event.sessionId && event.sessionId !== previous) finish();
-    });
-    const timer = window.setTimeout(finish, timeoutMs);
-    if (prompt && prompt.trim()) {
-      dispatchAppEvent(APP_EVENTS.PREFILL_CHAT_INPUT, { content: prompt, autoSend: false, newSession: true });
-    } else {
-      dispatchAppEvent(APP_EVENTS.CHAT_NEW_SESSION);
-    }
+export function startMediaChat(options: StartMediaChatOptions): Promise<boolean> {
+  // textarea.value 会把多行字幕的 CRLF/CR 统一成 LF，预填确认与草稿比较也用同一格式。
+  const content = options.prompt?.trim() ? options.prompt.replace(/\r\n?/g, '\n') : '';
+  // 练习、问答和字幕选段可从不同组件进入。同一操作只投递一次，新的操作取代旧的。
+  if (pending?.resourceId === options.resourceId && pending.content === content) return pending.result;
+  pending?.controller.abort();
+  const controller = new AbortController();
+  const result = deliverMediaChat(options, content, controller.signal).finally(() => {
+    if (pending?.controller === controller) pending = undefined;
   });
+  pending = { resourceId: options.resourceId, content, controller, result };
+  return result;
 }
 
-export async function startMediaChat(options: StartMediaChatOptions): Promise<boolean> {
-  const [{ sessionManager }, { getDraftSessionScope, getHiddenDraftSessionScope }] = await Promise.all([
-    import('@/features/chat/core/session/sessionManager'),
-    import('@/features/chat/pages/draftSession'),
-  ]);
-  const manager = sessionManager as unknown as SessionManagerLike;
-  const reusesDraft = isCurrentUngroupedDraft(
-    manager,
-    (metadata) => getHiddenDraftSessionScope(metadata as Parameters<typeof getHiddenDraftSessionScope>[0]),
-    getDraftSessionScope('chat', null),
-  );
-  const sessionId = await requestNewChatSession(
-    manager,
-    options.prompt,
-    reusesDraft ? DRAFT_SESSION_WAIT_MS : NEW_SESSION_WAIT_MS,
-  );
+async function deliverMediaChat(
+  options: StartMediaChatOptions,
+  content: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const origin = useViewStore.getState().currentView;
+  if (origin !== 'chat-v2') setChatHandoffReturnView(origin);
+  // 同 useCrossFeatureHandoffs 先打开单例壳。否则无窗口时工作台会另建会话并覆盖预填。
+  const workbench = isWorkbenchHostEnabled();
+  if (workbench) launchWorkbenchApp({ typeId: 'chat', reason: 'api' });
 
-  if (sessionId) {
+  const interrupted = () => {
+    if (!signal.aborted) showGlobalNotification('warning', i18n.t('notes:reference.to_chat_failed'), options.name);
+    return false;
+  };
+
+  // 同步绑定确认时的会话，异步加载聊天能力前就开始观察切换。
+  async function attachToDraft(sessionId: string): Promise<boolean> {
+    const store = sessionManager.peek(sessionId);
+    if (!store) return interrupted();
+
+    let left = false;
+    const unsubscribe = sessionManager.subscribe((event) => {
+      // 重开聊天页可能选中同一个缓存草稿，初始化期间的选择不属于之前的投递。
+      if (event.type === 'current-session-changed' && (event.sessionId !== sessionId || !isChatPageReady())) {
+        left = true;
+      }
+    });
+    // 经典壳离开聊天后会保活同一个页面和会话，不能只检查 store 是否还存在。
+    const unsubscribeView = useViewStore.subscribe((next, previous) => {
+      if (!workbench && previous.currentView === 'chat-v2' && next.currentView !== 'chat-v2') left = true;
+    });
+    const ownsSession = () => !signal.aborted && !left && isChatPageReady()
+      && workbench === isWorkbenchHostEnabled()
+      && sessionManager.getCurrentSessionId() === sessionId && sessionManager.peek(sessionId) === store;
     try {
-      await manager.get(sessionId)?.getState().activateSkill?.(COURSE_STUDY_SKILL_ID);
-    } catch (error: unknown) {
-      console.warn('[media-studio] activate course-study skill failed:', error);
+      if (!ownsSession()) return interrupted();
+      const { restoreDraftSession, isChatDraftReady, skillRegistry, COURSE_STUDY_SKILL_ID } =
+        await import('@/features/chat');
+      if (!ownsSession()) return interrupted();
+      const canAttach = () => {
+        const state = store.getState();
+        return ownsSession() && isChatDraftReady(store)
+          && state.sessionStatus === 'idle' && !state.activeBlockIds.size && !state.messageOrder.length
+          && state.inputValue === content
+          && !state.attachments.length && !state.unsentDrafts?.length
+          && !state.pendingContextRefs.some(ref => !ref.isSticky && !ref.autoLoaded);
+      };
+
+      // 仅附课程时可能在聊天组件挂载之前确认，必须先恢复指定草稿，不能另建或改投。
+      if (!store.getState().isDataLoaded) await restoreDraftSession(store, signal);
+      if (!canAttach()) return interrupted();
+
+      if (!skillRegistry.isSkillsLoaded()) {
+        await skillRegistry.waitForSkillsLoaded();
+        if (!canAttach()) return interrupted();
+      }
+      try {
+        await store.getState().activateSkill(COURSE_STUDY_SKILL_ID);
+      } catch (error: unknown) {
+        console.warn('[media-studio] activate course-study skill failed:', error);
+      }
+      if (!canAttach()) return interrupted();
+      const result = await options.referenceToChat({
+        sourceType: 'file',
+        sourceId: options.resourceId,
+        target: { sessionId, canAttach },
+        metadata: {
+          title: options.name,
+          ...(options.mimeType ? { mimeType: options.mimeType } : {}),
+          ...(typeof options.size === 'number' ? { size: options.size } : {}),
+        },
+      });
+      // VFS 错误由引用入口报告。只有目标失效时由这里提示，避免重复通知。
+      if (!result.success && !result.error) return interrupted();
+      return result.success;
+    } finally {
+      unsubscribe();
+      unsubscribeView();
     }
   }
-  const result = await options.referenceToChat({
-    sourceType: 'file',
-    sourceId: options.resourceId,
-    metadata: {
-      title: options.name,
-      ...(options.mimeType ? { mimeType: options.mimeType } : {}),
-      ...(typeof options.size === 'number' ? { size: options.size } : {}),
-    },
+
+  return new Promise<boolean>((resolve) => {
+    requestChatNewSession({
+      content,
+      attachmentOnly: !content,
+      signal,
+      onPrefillResult: (ok, id) => resolve(ok && id ? attachToDraft(id) : interrupted()),
+    });
   });
-  return result.success;
 }

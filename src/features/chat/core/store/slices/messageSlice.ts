@@ -3,13 +3,14 @@ import i18n from 'i18next';
 import type { AttachmentMeta, MessageMeta } from '../../types/message';
 import type { BlockStatus, BlockType } from '../../types/block';
 import type { ChatStore, DeliverOutcome, DeliverSuperInboxOptions } from '../../types';
+import { RetiredDraftError } from '../../types/queue';
 import type { ChatStoreState, GetState, SetState } from '../types';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { modeRegistry } from '../../../registry';
 import { batchUpdate, updateSingleBlock } from '../immerHelpers';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
-import { consumeSubmittedContext, revokeAttachmentBlobUrls } from '../attachmentBlobUtils';
+import { consumeSubmittedContext, revokeAttachmentBlobUrls, submittedRefs } from '../attachmentBlobUtils';
 import { isStoreSubagentSession } from '../../subagentSession';
 import {
   IS_VITEST,
@@ -44,6 +45,9 @@ export function createMessageSlice(
         return;
       }
       const submitted = getState();
+      if (submitted.getSendSignal?.().aborted) {
+        throw new DOMException(i18n.t('chatV2:inputBar.streamStopped'), 'AbortError');
+      }
       const sendCallback = submitted._sendCallback;
 
       const userMessageId = generateId('msg');
@@ -53,19 +57,22 @@ export function createMessageSlice(
         // An explicit composer submission owns its context as soon as the editor
         // clears. Use the same recovery slot and local commit as a dequeued turn.
         if (submitted.preparingQueuedMessage) throw new Error(i18n.t('chatV2:inputBar.sendGuard.notReady'));
-        const refs = submitted.pendingContextRefs;
+        const refs = submittedRefs(submitted.attachments, attachments, submitted.pendingContextRefs);
         const preparing = {
           id: generateId('q'), content, attachments, createdAt: Date.now(), status: 'draft' as const,
           contextRefs: refs.filter(ref => !ref.isSticky && !ref.autoLoaded),
         };
         const remaining = submitted.attachments.filter(file => !attachments.includes(file));
-        const sticky = refs.filter(ref => ref.isSticky);
+        const remainingRefs = submitted.pendingContextRefs.filter(ref => ref.isSticky || !refs.includes(ref));
         set({
           preparingQueuedMessage: preparing,
           attachments: remaining,
-          pendingContextRefs: sticky,
-          pendingContextRefsDirty: submitted.pendingContextRefsDirty || refs.length !== sticky.length,
+          pendingContextRefs: remainingRefs,
+          pendingContextRefsDirty: submitted.pendingContextRefsDirty || submitted.pendingContextRefs.length !== remainingRefs.length,
         });
+        if (getState().preparingQueuedMessage !== preparing) {
+          throw new RetiredDraftError(i18n.t('chatV2:inputBar.streamStopped'));
+        }
         try {
           await sendCallback(content, attachments, userMessageId, assistantMessageId, refs);
         } catch (error) {
@@ -74,14 +81,14 @@ export function createMessageSlice(
             // The composer restores the original text or keeps a separate manual
             // draft when the user has already started a different message.
             const untouched = current.inputValue === submitted.inputValue &&
-              current.attachments === remaining && current.pendingContextRefs === sticky;
+              current.attachments === remaining && current.pendingContextRefs === remainingRefs;
             set({
               preparingQueuedMessage: null,
               ...(untouched && {
-                attachments: submitted.attachments, pendingContextRefs: refs, pendingContextRefsDirty: true,
+                attachments: submitted.attachments, pendingContextRefs: submitted.pendingContextRefs, pendingContextRefsDirty: true,
               }),
             });
-          } else {
+          } else if (!(error instanceof RetiredDraftError)) {
             revokeAttachmentBlobUrls(attachments);
           }
           throw error;
@@ -300,6 +307,7 @@ export function createMessageSlice(
         throw new Error(i18n.t('chatV2:store.cannotSendWhileStreaming'));
       }
 
+      const sendSignal = state.getSendSignal?.();
       set({ sessionStatus: 'sending' });
 
       try {
@@ -308,6 +316,9 @@ export function createMessageSlice(
         if (modePlugin?.onSendMessage) {
           modePlugin.onSendMessage(state, content);
         }
+        // Publishing 'sending' can synchronously close the session. Never
+        // commit a turn that has just moved back into manual drafts.
+        if (sendSignal?.aborted) throw new DOMException(i18n.t('chatV2:inputBar.streamStopped'), 'AbortError');
       } catch (prepError) {
         set({ sessionStatus: 'idle' });
         throw prepError;

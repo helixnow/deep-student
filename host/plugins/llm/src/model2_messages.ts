@@ -90,10 +90,36 @@ function coalesce(texts: readonly string[]): string | null {
   return result;
 }
 
-export function toolMessageContent(config: ApiConfig, message: Model2HistoryMessage): JsonValue {
-  if (!config.isMultimodal || !message.multimodal_content?.length) return message.content;
-  return message.multimodal_content.map((part): JsonValue => part.type === 'text' ? { type: 'text', text: part.text }
+function multimodalParts(parts: NonNullable<Model2HistoryMessage['multimodal_content']>): JsonValue[] {
+  return parts.map((part): JsonValue => part.type === 'text' ? { type: 'text', text: part.text }
     : { type: 'image_url', image_url: { url: `data:${part.mediaType};base64,${part.base64}` } });
+}
+
+export function toolMessageContent(config: ApiConfig, message: Model2HistoryMessage): JsonValue {
+  return config.isMultimodal && message.multimodal_content?.length
+    ? multimodalParts(message.multimodal_content) : message.content;
+}
+
+/** Ordered replay parts replace the fallback text and images. Legacy documents are stored separately. */
+export function userMessageContent(config: ApiConfig, message: Model2HistoryMessage): JsonValue {
+  let documents = '';
+  if (message.doc_attachments?.length) {
+    documents = '--- 附件内容 ---';
+    for (const doc of message.doc_attachments) {
+      const text = doc.text_content;
+      documents += `\n\n【文档: ${doc.name}】\n${text != null && rustTrim(text) !== '' ? text : '[文档内容不可用]'}`;
+    }
+  }
+  if (config.isMultimodal && message.multimodal_content?.length) {
+    const parts = multimodalParts(message.multimodal_content);
+    if (documents) parts.push({ type: 'text', text: documents });
+    logInfo(`[LLMManager] Using multimodal_content mode with ${parts.length} parts (interleaved text/image)`);
+    return parts;
+  }
+  const content = documents ? `${message.content}\n\n${documents}` : message.content;
+  if (!config.isMultimodal || !message.image_base64?.length) return content;
+  return [{ type: 'text', text: content }, ...message.image_base64.map(image =>
+    ({ type: 'image_url', image_url: { url: `data:image/${imageFormat(image)};base64,${image}` } }))];
 }
 
 export function buildModel2Messages(config: ApiConfig, history: readonly Model2HistoryMessage[],
@@ -165,24 +191,7 @@ export function buildModel2Messages(config: ApiConfig, history: readonly Model2H
     }
     const message = originals.get(merged.message)!;
     if (message.role === 'user') {
-      if (config.isMultimodal && message.multimodal_content?.length) {
-        const content = message.multimodal_content.map((part): JsonValue => part.type === 'text' ? { type: 'text', text: part.text }
-          : { type: 'image_url', image_url: { url: `data:${part.mediaType};base64,${part.base64}` } });
-        logInfo(`[LLMManager] Using multimodal_content mode with ${content.length} parts (interleaved text/image)`);
-        messages.push({ role: 'user', content });
-      } else {
-        let content = message.content;
-        if (message.doc_attachments?.length) {
-          content += '\n\n--- 附件内容 ---';
-          for (const doc of message.doc_attachments) {
-            content += `\n\n【文档: ${doc.name}】`;
-            if (doc.text_content != null) content += `\n${doc.text_content}`;
-          }
-        }
-        messages.push({ role: 'user', content: config.isMultimodal && message.image_base64?.length
-          ? [{ type: 'text', text: content }, ...message.image_base64.map(image => ({ type: 'image_url', image_url: { url: `data:image/${imageFormat(image)};base64,${image}` } }))]
-          : content });
-      }
+      messages.push({ role: 'user', content: userMessageContent(config, message) });
       if (deepseekFiles && Array.isArray(message.metadata?.canonicalContent)) {
         const ids = new Set(message.metadata.canonicalContent.flatMap(part => {
           if (part && typeof part === 'object' && !Array.isArray(part) && part.type === 'file_ref'

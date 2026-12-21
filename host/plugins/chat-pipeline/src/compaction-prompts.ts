@@ -1,3 +1,4 @@
+import { protectedBlock, RECHECK_TOOL } from './tool-evidence.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import { nowEpochNanos, toRfc3339Opts } from '../../../platform/time/index.ts';
 import { rustSplitWhitespace } from './text-compat.ts';
@@ -374,13 +375,19 @@ function attachmentLine(attachment: AttachmentMeta): string {
  */
 export function renderMessagesForPrompt(messages: readonly ChatMessage[],
   blocksByMsg: ReadonlyMap<string, readonly MessageBlock[]>, start: number, end: number,
-  perMsgTokenCap: number, modelId?: string | null): string {
+  perMsgTokenCap: number, modelId?: string | null, allowRawMessage?: (text: string) => boolean): string {
   let out = '';
   for (let index = start; index < Math.min(end, messages.length); index++) {
     const message = messages[index]!;
     const role = message.role === 'user' ? 'USER' : 'ASSISTANT';
     const parts: string[] = [];
     for (const block of blocksByMsg.get(message.id) ?? []) {
+      // Summaries and memory queues outlive both grants and revisions. Do not
+      // promote an old response, write argument or error into unversioned prose.
+      if (protectedBlock(block)) {
+        parts.push(RECHECK_TOOL);
+        continue;
+      }
       if (block.type === 'content' || block.type === 'thinking') {
         if (block.content !== undefined && block.content !== null && rustTrim(block.content) !== '') {
           parts.push(block.content);
@@ -402,6 +409,9 @@ export function renderMessagesForPrompt(messages: readonly ChatMessage[],
     for (const part of message._meta?.canonicalContent ?? []) canonicalPartText(part, parts);
 
     const combined = parts.join('\n\n');
+    // A rejected message excludes this whole turn, including subsequent
+    // assistant echoes. Check before the token cap can remove a refusal.
+    if (allowRawMessage && !allowRawMessage(combined)) return '';
     const tokenEstimate = estimateTokensWithModel(combined, modelId);
     let preview = combined;
     if (tokenEstimate > perMsgTokenCap && combined !== '') {

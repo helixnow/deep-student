@@ -5,6 +5,7 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { useTranslation } from 'react-i18next';
 import { useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 import { PdfSearchResults, type PdfSearchHit } from './PdfSearchResults';
+import { capturePdfHighlightSelection, createPdfHighlights, type PdfHighlightSelection } from '../pdfHighlightSelection';
 import { usePdfSettingsStore, type PdfFitMode } from '../stores/pdfSettingsStore';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import {
@@ -72,8 +73,10 @@ import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { openUrl } from '@/utils/urlOpener';
 import { isMobilePlatform } from '@/utils/platform';
 import { dstu } from '@/dstu';
-import { startPdfProcessing } from '@/api/vfsPdfProcessingApi';
-import { usePdfProcessingStore } from '../stores/pdfProcessingStore';
+import { cancelPdfProcessing, retryPdfProcessing, startPdfProcessing } from '@/api/vfsPdfProcessingApi';
+import { refreshPdfProcessingStatus, usePdfProcessingProgress } from '@/hooks/usePdfProcessingProgress';
+import { pdfProcessingIssueHint } from '@/utils/pdfProcessingIssue';
+import { TERMINAL_STAGES, usePdfProcessingStore, type PdfProcessingStatus } from '../stores/pdfProcessingStore';
 import { readPdfOcrText } from '../pdfOcrText';
 import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 import type { PdfPageRefContent, PdfPageRefTarget, PdfPageRefUpdate } from '@/features/chat';
@@ -146,6 +149,7 @@ import {
 import { usePdfAnchorReveal } from '../interop/usePdfAnchorReveal';
 import { PdfLinkedExcerptTintLayer } from '../interop/PdfLinkedExcerptTintLayer';
 import {
+  mergePdfHighlightChanges,
   resolvePdfAnnotationSaveBaseline,
   subscribePdfAnnotationChanges,
 } from '../pdfAnnotationEvents';
@@ -668,7 +672,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const [currentPage, setCurrentPage] = useState<number>(resolvedInitialPageZeroBased + 1);
   const [isScannedNoTextPdf, setIsScannedNoTextPdf] = useState<boolean>(false);
   const [scannedBannerDismissed, setScannedBannerDismissed] = useState<boolean>(false);
-  const [ocrInlineState, setOcrInlineState] = useState<'idle' | 'running' | 'done' | 'error'>('idle');
+  const [ocrStartFailed, setOcrStartFailed] = useState(false);
   const pdfDocumentOptions = useMemo(() => createPdfDocumentOptions(), []);
 
   // ========== 缩放模式解析 ==========
@@ -770,6 +774,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   // 大纲跳转失败时的轻提示（自动消失，非模态）
   const [outlineTip, setOutlineTip] = useState<string | null>(null);
   const outlineTipTimerRef = useRef<number | null>(null);
+  const outlineRequestRef = useRef(0);
   const [showSearch, setShowSearch] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [searchResults, setSearchResults] = useState<PdfSearchHit[]>([]);
@@ -789,34 +794,11 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   
   const thumbnailsContainerRef = useRef<HTMLDivElement>(null);
   
-  // 批注状态
-  const [highlightState, setHighlightState] = useState<{
-    resourcePath: string | undefined;
-    initialHighlights: Highlight[] | undefined;
-    value: Highlight[];
-  }>({ resourcePath, initialHighlights, value: initialHighlights ?? [] });
-  const highlights = useMemo(() => highlightState.resourcePath === resourcePath &&
-    highlightState.initialHighlights === initialHighlights
-    ? highlightState.value
-    : initialHighlights ?? [], [highlightState, initialHighlights, resourcePath]);
-  const setHighlights = useCallback((update: React.SetStateAction<Highlight[]>) => {
-    setHighlightState(previous => {
-      const current = previous.resourcePath === resourcePath &&
-        previous.initialHighlights === initialHighlights
-        ? previous.value
-        : initialHighlights ?? [];
-      return {
-        resourcePath,
-        initialHighlights,
-        value: typeof update === 'function' ? update(current) : update,
-      };
-    });
-  }, [resourcePath, initialHighlights]);
   const [showHighlightMenu, setShowHighlightMenu] = useState<boolean>(false);
   // 划词菜单锚点（选区 rect 的中点与上下边缘，viewport 坐标）；
   // 实际渲染坐标由 useClampedMenuFrame 钳位到视口内（贴顶时翻转到选区下方）
   const [highlightMenuPos, setHighlightMenuPos] = useState<SelectionMenuAnchor>({ x: 0, top: 0, bottom: 0 });
-  const [pendingHighlight, setPendingHighlight] = useState<{ text: string; pageIndex: number; rects: { x: number; y: number; width: number; height: number }[] } | null>(null);
+  const [pendingHighlight, setPendingHighlight] = useState<PdfHighlightSelection | null>(null);
   const [selectionTranslation, setSelectionTranslation] = useState<{
     text: string;
     contextBefore: string;
@@ -828,7 +810,6 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const [activeHighlightAnchor, setActiveHighlightAnchor] = useState<SelectionMenuAnchor | null>(null);
   // 页面内浮层直接编辑批注笔记（创建「高亮并批注」或点按高亮块点编辑时开启）
   const [editingHighlightNoteId, setEditingHighlightNoteId] = useState<string | null>(null);
-  const [highlightNoteDraft, setHighlightNoteDraft] = useState<string>('');
   // 论文跨页跳转历史栈（目录 / 内部引用 / 搜索跳页后一键返回原处）
   const [jumpHistory, setJumpHistory] = useState<ReadingJumpHistoryState>(EMPTY_JUMP_HISTORY);
   const jumpHistoryRef = useRef<ReadingJumpHistoryState>(EMPTY_JUMP_HISTORY);
@@ -851,11 +832,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     }
   }, []);
   // 记住最近一次划词的坐标快照：支持用户先点「翻译/解释」、再点「存入批注」时原地补建高亮块
-  const lastSelectionSnapshotRef = useRef<{
-    text: string;
-    pageIndex: number;
-    rects: { x: number; y: number; width: number; height: number }[];
-  } | null>(null);
+  const lastSelectionSnapshotRef = useRef<PdfHighlightSelection | null>(null);
   // 当前 PDF 已抽取的页面干净文本缓存（pageNumber -> normalized academic text）
   const pageTextCacheRef = useRef<Map<number, string>>(new Map());
 
@@ -912,6 +889,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     queuedSnapshot: null as { json: string } | null,
     annotationRevisionRef: { current: null as string | null },
     saveQueue: Promise.resolve(),
+    failedSave: null as { json: string; retry: () => void } | null,
+    readFailed: false,
     commentDrafts: new Map<string, string>(),
     pendingComments: new Map<string, string>(),
     failedComments: new Map<string, string>(),
@@ -923,7 +902,39 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     highlightsSaveTimerRef, highlightsLoadedRef, lastSavedHighlightsRef,
     pendingSaveRef, annotationRevisionRef,
   } = annotationSession;
-  annotationSession.currentHighlights = JSON.stringify(highlights);
+  // A → B → A can return before B loads. Only merge local additions from this session.
+  const [highlightState, setHighlightState] = useState<{
+    session: typeof annotationSession;
+    initialHighlights: Highlight[] | undefined;
+    value: Highlight[];
+  }>({ session: annotationSession, initialHighlights, value: initialHighlights ?? [] });
+  const storedHighlights = useMemo(() => highlightState.session === annotationSession &&
+    highlightState.initialHighlights === initialHighlights
+    ? highlightState.value
+    : initialHighlights ?? [], [highlightState, initialHighlights, annotationSession]);
+  const setHighlights = useCallback((update: React.SetStateAction<Highlight[]>) => {
+    setHighlightState(previous => {
+      const current = previous.session === annotationSession &&
+        previous.initialHighlights === initialHighlights
+        ? previous.value
+        : initialHighlights ?? [];
+      return {
+        session: annotationSession,
+        initialHighlights,
+        value: typeof update === 'function' ? update(current) : update,
+      };
+    });
+  }, [annotationSession, initialHighlights]);
+
+  // Only the tool's hl-agent records store zero-based page indexes. Present
+  // one-based pages throughout the reader and keep the raw rows for writes.
+  const highlights = useMemo(() => storedHighlights.map(hl =>
+    hl.id.startsWith('hl-agent-') ? { ...hl, pageIndex: hl.pageIndex + 1 } : hl
+  ), [storedHighlights]);
+  const currentHighlightsJson = useMemo(() => JSON.stringify(storedHighlights), [storedHighlights]);
+  annotationSession.currentHighlights = currentHighlightsJson;
+  const [annotationReadAttempt, retryAnnotationRead] = React.useReducer((n: number) => n + 1, 0);
+  const failedSave = annotationSession.failedSave?.json === currentHighlightsJson ? annotationSession.failedSave : null;
   const [, refreshCommentStatus] = React.useReducer((value: number) => value + 1, 0);
 
   const scheduleIdle = useCallback((cb: () => void) => {
@@ -1032,37 +1043,40 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       return url;
     }
     return null;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- documentRetryKey 触发重新克隆 data
-  }, [data, url, documentRetryKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 每次新资源或重试都需要重新克隆已转交 worker 的 data
+  }, [data, url, resourcePath, documentRetryKey]);
 
   // ★ 2026-07-08（审计 M3）：文档源变化时重置阅读状态，
   // 避免同一挂载实例切换 PDF 后残留旧页码/跳过初始滚动。
   // （initialScrollDoneRef 在此声明，供下方初始滚动 effect 使用）
   const initialScrollDoneRef = useRef(false);
-  const fileSourceKey = file;
+  // The same URL can belong to another resource or a fresh retry. Bind all
+  // PDF.js callbacks (including react-pdf's cached link handler) to one load.
+  const loadKeyRef = useRef(0);
+  const fileSourceKey = useMemo(() => ({
+    file, resourcePath, documentRetryKey, key: loadKeyRef.current + 1, active: true,
+  }), [file, resourcePath, documentRetryKey]);
   const resizeAnchorRef = useRef<{ source: typeof fileSourceKey; index: number; fraction: number } | null>(null);
   const prevFileSourceKeyRef = useRef(fileSourceKey);
-  // 切换文档源或 resourcePath 时立即清理扫描件状态条、搜索任务、高亮模式与跳转锁，
-  // 防止前一篇扫描 PDF 的提示条 / OCR 状态 / 搜索进度泄漏到新文档。
-  // 用 useLayoutEffect 且跳过首次挂载，确保总在子组件 <Document> 的新文档加载 effect 之前执行，
-  // 不会误杀首帧同步完成的 onLoadSuccess 探测。
-  const prevDocResetKeyRef = useRef<{ fileSourceKey: typeof fileSourceKey; resourcePath: string | undefined }>({
-    fileSourceKey,
-    resourcePath,
-  });
+  const switchingDocument = prevFileSourceKeyRef.current !== fileSourceKey;
   useLayoutEffect(() => {
-    const prev = prevDocResetKeyRef.current;
-    if (prev.fileSourceKey === fileSourceKey && prev.resourcePath === resourcePath) {
-      return;
-    }
-    prevDocResetKeyRef.current = { fileSourceKey, resourcePath };
+    loadKeyRef.current = fileSourceKey.key;
+    fileSourceKey.active = true;
+    return () => { fileSourceKey.active = false; };
+  }, [fileSourceKey]);
+
+  // Reset before a cached document can report success from its first effect.
+  useLayoutEffect(() => {
+    if (prevFileSourceKeyRef.current === fileSourceKey) return;
+    prevFileSourceKeyRef.current = fileSourceKey;
+    pdfDocRef.current = null;
     resizeAnchorRef.current = null;
     docLoadSeqRef.current += 1;
     cancelOutlineResolution();
     releaseProgrammaticJumpLock();
     setIsScannedNoTextPdf(false);
     setScannedBannerDismissed(false);
-    setOcrInlineState('idle');
+    setOcrStartFailed(false);
     setHighlightToolActive(false);
     if (searchTaskRef.current) {
       searchTaskRef.current.cancelled = true;
@@ -1079,11 +1093,22 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     setSearchPosition({ index: 0 });
     setIsSearching(false);
     setSearchProgress(null);
-  }, [fileSourceKey, resourcePath, cancelIdle, cancelOutlineResolution, releaseProgrammaticJumpLock]);
-
-  useEffect(() => {
-    if (prevFileSourceKeyRef.current === fileSourceKey) return;
-    prevFileSourceKeyRef.current = fileSourceKey;
+    setSearchQuery('');
+    setShowSearch(false);
+    setPageInputValue(null);
+    setPageJumpError(null);
+    setSelectionTranslation(null);
+    setEditingBookmarkId(null);
+    setBookmarks(externalBookmarks ?? []);
+    setFocusedHighlightId(null);
+    setAgentFocusPage(null);
+    setOcrCommand(null);
+    setOutlineTip(null);
+    setShowMoreMenu(false);
+    setShowZoomMenu(false);
+    if (zoomCommitTimerRef.current !== null) window.clearTimeout(zoomCommitTimerRef.current);
+    pendingScaleRef.current = null;
+    setPendingScale(null);
     initialScrollDoneRef.current = false;
     setNumPages(0);
     setCurrentPage((initialPage ?? 0) + 1);
@@ -1097,7 +1122,6 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     setBasePageSize(null);
     setOutline(null);
     setOutlinePages(new Map());
-    setSearchRangesByPage(new Map());
     setPasswordState('none');
     passwordCallbackRef.current = null;
     setRegionCaptureActive(false);
@@ -1121,8 +1145,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       }
       return [];
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在文档源变化时重置
-  }, [fileSourceKey]);
+  }, [fileSourceKey, initialPage, externalBookmarks, cancelIdle, cancelOutlineResolution, releaseProgrammaticJumpLock]);
 
   // Refs for callbacks
   const numPagesRef = useRef(numPages);
@@ -1205,12 +1228,12 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     }
     // 先清空、下一帧再置位：同页重复跳页也能重新触发 CSS 动画
     setAgentFocusPage(null);
-    requestAnimationFrame(() => setAgentFocusPage(pageNum));
+    requestAnimationFrame(() => { if (fileSourceKey.active) setAgentFocusPage(pageNum); });
     agentFocusTimerRef.current = window.setTimeout(() => {
       setAgentFocusPage(null);
       agentFocusTimerRef.current = null;
     }, 1200);
-  }, []);
+  }, [fileSourceKey]);
   useEffect(() => () => {
     if (agentFocusTimerRef.current !== null) {
       window.clearTimeout(agentFocusTimerRef.current);
@@ -1296,7 +1319,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     cancelOutlineResolution();
     setIsScannedNoTextPdf(false);
     setScannedBannerDismissed(false);
-    setOcrInlineState('idle');
+    setOcrStartFailed(false);
 
     const isStaleDoc = () => pdfDocRef.current !== pdf || docLoadSeqRef.current !== loadSeq;
 
@@ -1386,9 +1409,11 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
                 dest = await pdf.getDestination(dest);
               }
               if (isStaleDoc()) return;
-              if (Array.isArray(dest) && dest[0]) {
-                const pageIndex = await pdf.getPageIndex(dest[0]);
-                pageMap.set(entry.path, pageIndex + 1);
+              if (Array.isArray(dest) && dest[0] != null) {
+                const pageIndex = typeof dest[0] === 'number' ? dest[0] : await pdf.getPageIndex(dest[0]);
+                if (Number.isSafeInteger(pageIndex) && pageIndex >= 0 && pageIndex < pdf.numPages) {
+                  pageMap.set(entry.path, pageIndex + 1);
+                }
               }
             } catch {
               // 单个条目解析失败不影响其余条目
@@ -1488,56 +1513,33 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
   // 目录导航（优先使用预解析的页码，失败时给用户轻提示而非仅 console）
   const handleOutlineClick = useCallback(async (item: OutlineItem, path: string) => {
-    if (!pdfDocRef.current) return;
-
-    const jumpTo = (targetPage: number) => {
-      const fromPage = currentPageRef.current;
-      if (targetPage !== fromPage) {
-        setJumpHistory((prev) =>
-          recordReadingJump(prev, fromPage, targetPage, { force: true, label: item.title }),
-        );
-      }
-      setCurrentPage(targetPage);
-      onPageChange?.(targetPage - 1);
-      scrollToPageRef.current?.(targetPage);
-    };
-
-    const resolved = outlinePages.get(path);
-    if (resolved) {
-      jumpTo(resolved);
-      return;
-    }
-
-    if (!item.dest) {
-      showOutlineTip(t('pdf:toolbar.outline_nav_failed'));
-      return;
-    }
-
+    const pdf = pdfDocRef.current;
+    if (!pdf) return;
+    const request = ++outlineRequestRef.current;
+    const isCurrent = () => fileSourceKey.active && pdfDocRef.current === pdf &&
+      outlineRequestRef.current === request;
     try {
-      let pageIndex: number;
-      if (typeof item.dest === 'string') {
-        const dest = await pdfDocRef.current.getDestination(item.dest);
-        if (dest) {
-          const ref = dest[0];
-          pageIndex = await pdfDocRef.current.getPageIndex(ref);
-        } else {
-          showOutlineTip(t('pdf:toolbar.outline_nav_failed'));
-          return;
+      let page = outlinePages.get(path);
+      if (!page) {
+        const dest = typeof item.dest === 'string' ? await pdf.getDestination(item.dest) : item.dest;
+        if (!isCurrent()) return;
+        if (Array.isArray(dest) && dest[0] != null) {
+          const index = typeof dest[0] === 'number' ? dest[0] : await pdf.getPageIndex(dest[0]);
+          page = index + 1;
         }
-      } else if (Array.isArray(item.dest)) {
-        const ref = item.dest[0];
-        pageIndex = await pdfDocRef.current.getPageIndex(ref);
-      } else {
+      }
+      if (!isCurrent()) return;
+      if (!page || !Number.isSafeInteger(page) || page < 1 || page > pdf.numPages) {
         showOutlineTip(t('pdf:toolbar.outline_nav_failed'));
         return;
       }
-
-      jumpTo(pageIndex + 1);
+      goToPageRef.current(page, { forceJump: true, label: item.title });
     } catch (err) {
+      if (!isCurrent()) return;
       console.warn('Failed to navigate to outline item:', err);
       showOutlineTip(t('pdf:toolbar.outline_nav_failed'));
     }
-  }, [onPageChange, outlinePages, showOutlineTip, t]);
+  }, [fileSourceKey, outlinePages, showOutlineTip, t]);
 
   // 当前章节：所有已解析条目中，目标页 ≤ 当前页的最后一个（文档顺序）
   const activeOutlinePath = useMemo(() => {
@@ -1568,10 +1570,36 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   }, [scrollDprDowngradeEnabled]);
 
   const fileIdForOcr = resourceIdFromDstuPath(resourcePath);
-  const ocrStage = usePdfProcessingStore(state => fileIdForOcr ? state.statusMap.get(fileIdForOcr)?.stage : undefined);
-  const ocrError = usePdfProcessingStore(state => fileIdForOcr ? state.statusMap.get(fileIdForOcr)?.error : undefined);
-  const ocrReady = usePdfProcessingStore(state => fileIdForOcr
-    ? state.statusMap.get(fileIdForOcr)?.readyModes.includes('ocr') : false);
+  usePdfProcessingProgress(Boolean(fileIdForOcr));
+  const ocrStatus = usePdfProcessingStore(state => fileIdForOcr ? state.statusMap.get(fileIdForOcr) : undefined);
+  const ocrStage = ocrStatus?.stage;
+  const ocrReady = ocrStatus?.readyModes.includes('ocr');
+  const ocrIssue = pdfProcessingIssueHint(t, ocrStatus);
+  const [ocrCommand, setOcrCommand] = useState<'start' | 'cancel' | null>(null);
+  const startingOcr = ocrCommand === 'start';
+  const processing = !!ocrStage && ocrStage !== 'pending' && !TERMINAL_STAGES.has(ocrStage);
+  const ocrBusy = startingOcr || processing;
+
+  // A standalone reader can miss all earlier events. Read the persisted status
+  // on open and keep a fallback while a job is active in case events are lost.
+  useEffect(() => {
+    if (fileIdForOcr) void refreshPdfProcessingStatus(fileIdForOcr, () => fileSourceKey.active);
+  }, [fileIdForOcr, fileSourceKey]);
+  useEffect(() => {
+    if (!fileIdForOcr || !processing) return;
+    let disposed = false;
+    let timer: number;
+    const poll = async () => {
+      await refreshPdfProcessingStatus(fileIdForOcr, () => !disposed);
+      if (!disposed) timer = window.setTimeout(poll, 3000);
+    };
+    timer = window.setTimeout(poll, 3000);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [fileIdForOcr, processing]);
+
   const [ocrCache, setOcrCache] = useState<{ path: string; pages: ReadonlyMap<number, string> }>();
   const ocrPages = ocrCache?.path === resourcePath ? ocrCache?.pages : undefined;
   useEffect(() => {
@@ -1585,39 +1613,68 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     return () => { disposed = true; };
   }, [resourcePath, ocrReady, ocrStage]);
 
-  const [startingOcr, setStartingOcr] = useState(false);
-  const runDocumentOcr = useCallback(async () => {
+  const runDocumentOcr = useCallback(async (resume = false) => {
     setShowMoreMenu(false);
     if (!fileIdForOcr) {
-      setOcrInlineState('error');
-      showGlobalNotification('warning', t('pdf:toolbar.ocr_requires_library', { defaultValue: '请先将该 PDF 导入资源库后再执行全文 OCR 识别' }));
+      showGlobalNotification('warning', t('pdf:toolbar.ocr_requires_library'));
       return;
     }
-    setStartingOcr(true);
-    setOcrInlineState('running');
+    if (ocrCommand || (processing && !resume)) return;
+    const store = usePdfProcessingStore.getState();
+    const previous = store.get(fileIdForOcr);
+    const pending: PdfProcessingStatus = {
+      stage: 'pending', percent: 0, mediaType: 'pdf',
+      readyModes: previous?.readyModes ?? [], totalPages: previous?.totalPages,
+    };
+    // Older hosts can leave an active stage behind. An explicit resume from
+    // More can start it again without resetting the progress of a running job.
+    if (!processing) store.setFullStatus(fileIdForOcr, pending);
+    setScannedBannerDismissed(false);
+    setOcrStartFailed(false);
+    setOcrCommand('start');
     try {
-      await startPdfProcessing(fileIdForOcr);
-      showGlobalNotification('info', t('pdf:toolbar.ocr_started'));
-    } catch (error) {
-      console.error('[EnhancedPdfViewer] PDF OCR could not start:', error);
-      setOcrInlineState('error');
-      showGlobalNotification('error', t('pdf:toolbar.ocr_failed'));
+      if (previous?.stage === 'cancelled' || previous?.stage === 'completed_with_issues' || previous?.stage === 'error') {
+        await retryPdfProcessing(fileIdForOcr);
+      } else {
+        await startPdfProcessing(fileIdForOcr);
+      }
+      if (store.get(fileIdForOcr) === pending) {
+        store.update(fileIdForOcr, { stage: 'ocr_processing' });
+      }
+      if (fileSourceKey.active) void refreshPdfProcessingStatus(fileIdForOcr, () => fileSourceKey.active);
+    } catch {
+      if (store.get(fileIdForOcr) === pending) {
+        if (previous) store.setFullStatus(fileIdForOcr, previous);
+        else store.remove(fileIdForOcr);
+        if (fileSourceKey.active) setOcrStartFailed(true);
+      } else if (resume && fileSourceKey.active && store.get(fileIdForOcr) === previous) {
+        setOcrStartFailed(true);
+      }
     } finally {
-      setStartingOcr(false);
+      if (fileSourceKey.active) setOcrCommand(null);
     }
-  }, [fileIdForOcr, t]);
+  }, [fileIdForOcr, fileSourceKey, processing, ocrCommand, t]);
 
-  useEffect(() => {
-    if (ocrPages && ocrPages.size > 0) {
-      setOcrInlineState('done');
-    } else if (ocrError) {
-      setOcrInlineState('error');
-    } else if (ocrStage === 'ocr_processing') {
-      setOcrInlineState('running');
-    } else if (!startingOcr) {
-      setOcrInlineState('idle');
+  const cancelDocumentOcr = useCallback(async () => {
+    if (!fileIdForOcr || !processing || ocrCommand) return;
+    setOcrCommand('cancel');
+    const current = () => fileSourceKey.active;
+    try {
+      const cancelled = await cancelPdfProcessing(fileIdForOcr);
+      // A job can finish before the click reaches the host. Read its actual
+      // result, and only fall back to cancellation when the host confirmed it.
+      await refreshPdfProcessingStatus(fileIdForOcr, current, cancelled ? { stage: 'cancelled' } : undefined);
+      const status = usePdfProcessingStore.getState().get(fileIdForOcr);
+      if (!cancelled && current() && status && !TERMINAL_STAGES.has(status.stage)) {
+        showGlobalNotification('warning', t('pdf:toolbar.cancel_processing_failed'));
+      }
+    } catch {
+      await refreshPdfProcessingStatus(fileIdForOcr, current);
+      if (current()) showGlobalNotification('warning', t('pdf:toolbar.cancel_processing_failed'));
+    } finally {
+      if (current()) setOcrCommand(null);
     }
-  }, [ocrError, ocrPages, ocrStage, startingOcr]);
+  }, [fileIdForOcr, fileSourceKey, processing, ocrCommand, t]);
 
   const abortSearchTask = useCallback(() => {
     if (searchTaskRef.current) {
@@ -1644,6 +1701,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const navigateToSearchResult = useCallback((index: number) => {
     const result = searchResultsRef.current[index];
     if (!result) return;
+    ++outlineRequestRef.current;
     currentSearchIndexRef.current = index;
     setSearchPosition({ index });
     const from = currentPageRef.current;
@@ -2005,53 +2063,21 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     const range = selection.getRangeAt(0);
     const rect = range.getBoundingClientRect();
     
-    // 找到所在页面
-    let pageIndex = currentPage;
-    const pageWrapper = range.startContainer.parentElement?.closest('[data-page-number]');
-    if (pageWrapper) {
-      pageIndex = parseInt(pageWrapper.getAttribute('data-page-number') || '1', 10);
+    const snapshot = capturePdfHighlightSelection(containerEl, range, text, rotation);
+    if (!snapshot) {
+      setShowHighlightMenu(false);
+      setPendingHighlight(null);
+      return;
     }
-    
-    // ★ 2026-07-08（审计 28-P1-2）：按页面实际渲染宽高归一化为 0–1 相对坐标。
-    // 旧做法只除以 scale，实际基准是"捕获瞬间的容器像素宽度"，
-    // 窗口缩放/侧边栏开合/单双页切换后已存高亮全部错位。
-    const rects: { x: number; y: number; width: number; height: number }[] = [];
-    const clientRects = range.getClientRects();
-    // 旋转状态下选区 rect 是旋转后的屏幕坐标，持久化后恢复原始角度会
-    // 双重错位；因此只禁用“创建高亮”，复制仍可使用。
-    if (rotation === 0 && pageWrapper) {
-      const pageRect = pageWrapper.getBoundingClientRect();
-      if (pageRect.width > 0 && pageRect.height > 0) {
-        for (let i = 0; i < clientRects.length; i++) {
-          const r = clientRects[i];
-          rects.push({
-            x: (r.left - pageRect.left) / pageRect.width,
-            y: (r.top - pageRect.top) / pageRect.height,
-            width: r.width / pageRect.width,
-            height: r.height / pageRect.height,
-          });
-        }
-      }
-    }
-    
-    const snapshot = { text, pageIndex, rects };
     lastSelectionSnapshotRef.current = snapshot;
 
     // 处于显式高亮模式（More -> Highlight）时，划选文字立即按当前选中颜色落成高亮
     if (highlightToolActive && canPersistAnnotations) {
       if (rotation !== 0) {
         showGlobalNotification('warning', t('pdf:toolbar.highlight_rotation_disabled'));
-      } else if (rects.length > 0) {
-        const newHighlight: Highlight = {
-          id: `hl-${crypto.randomUUID()}`,
-          pageIndex,
-          text,
-          color: highlightToolColor,
-          rects,
-          createdAt: Date.now(),
-          coordVersion: 2,
-        };
-        setHighlights((prev) => [...prev, newHighlight]);
+      } else if (snapshot.fragments.length > 0) {
+        const created = createPdfHighlights(snapshot, highlightToolColor);
+        setHighlights(prev => [...prev, ...created]);
         setShowHighlightMenu(false);
         setPendingHighlight(null);
         window.getSelection()?.removeAllRanges();
@@ -2062,26 +2088,16 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     setPendingHighlight(snapshot);
     setHighlightMenuPos({ x: rect.left + rect.width / 2, top: rect.top, bottom: rect.bottom });
     setShowHighlightMenu(true);
-  }, [canPersistAnnotations, currentPage, highlightToolActive, highlightToolColor, rotation, setHighlights, t]);
+  }, [canPersistAnnotations, highlightToolActive, highlightToolColor, rotation, setHighlights, t]);
 
   // 翻译/出题/制卡等学习动作不在此处：统一由共享层 SelectionToolbar
   // （PdfSelectionActions）承载，避免与 viewer 内建划词菜单双入口重复。
 
   // 添加高亮
   const addHighlight = useCallback((color: string) => {
-    if (!pendingHighlight || pendingHighlight.rects.length === 0) return;
-    
-    const newHighlight: Highlight = {
-      id: `hl-${crypto.randomUUID()}`,
-      pageIndex: pendingHighlight.pageIndex,
-      text: pendingHighlight.text,
-      color,
-      rects: pendingHighlight.rects,
-      createdAt: Date.now(),
-      coordVersion: 2,
-    };
-    
-    setHighlights(prev => [...prev, newHighlight]);
+    if (!pendingHighlight?.fragments.length) return;
+    const created = createPdfHighlights(pendingHighlight, color);
+    setHighlights(prev => [...prev, ...created]);
     setShowHighlightMenu(false);
     setPendingHighlight(null);
     window.getSelection()?.removeAllRanges();
@@ -2091,26 +2107,17 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const addHighlightWithNote = useCallback(
     (color: string = HIGHLIGHT_COLORS.yellow) => {
       if (!canPersistAnnotations || rotation !== 0) return;
-      if (!pendingHighlight || pendingHighlight.rects.length === 0) return;
-      const id = `hl-${crypto.randomUUID()}`;
-      const newHighlight: Highlight = {
-        id,
-        pageIndex: pendingHighlight.pageIndex,
-        text: pendingHighlight.text,
-        color,
-        rects: pendingHighlight.rects,
-        createdAt: Date.now(),
-        coordVersion: 2,
-      };
+      if (!pendingHighlight?.fragments.length) return;
+      const created = createPdfHighlights(pendingHighlight, color);
+      const id = created[0].id;
       const anchor = highlightMenuPos;
-      setHighlights((prev) => [...prev, newHighlight]);
+      setHighlights(prev => [...prev, ...created]);
       setShowHighlightMenu(false);
       setPendingHighlight(null);
       window.getSelection()?.removeAllRanges();
       setActiveHighlightId(id);
       setActiveHighlightAnchor(isCoarsePointer ? null : anchor);
       setEditingHighlightNoteId(id);
-      setHighlightNoteDraft('');
     },
     [canPersistAnnotations, rotation, pendingHighlight, highlightMenuPos, isCoarsePointer, setHighlights],
   );
@@ -2214,6 +2221,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const updateHighlightComment = useCallback(
     (id: string, comment: string) => {
       const normalized = comment.trim();
+      annotationSession.commentDrafts.delete(id);
       if (resourcePath && !onHighlightsChange) annotationSession.pendingComments.set(id, normalized);
       setHighlights((prev) =>
         prev.map((h) =>
@@ -2235,26 +2243,25 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   // 若该页已有同文高亮则追加/更新其批注；若尚未高亮则利用选区坐标快照自动补建黄色高亮并写入批注。
   const handlePinToAnnotation = useCallback(
     (payload: { sourceText: string; noteText: string; page?: number }): boolean => {
-      if (!canPersistAnnotations) return false;
+      if (!fileSourceKey.active || !canPersistAnnotations) return false;
       const cleanNote = payload.noteText.trim();
       if (!cleanNote) return false;
       const snapshot = lastSelectionSnapshotRef.current;
       const targetPage = payload.page ?? snapshot?.pageIndex ?? currentPageRef.current;
       const cleanSource = normalizePdfAcademicText(payload.sourceText) || payload.sourceText.trim();
 
-      const existingIdx = highlights.findIndex(
+      const existing = highlights.find(
         (h) =>
           h.pageIndex === targetPage &&
           (normalizePdfAcademicText(h.text) === cleanSource || h.text.trim() === cleanSource),
       );
 
-      if (existingIdx >= 0) {
+      if (existing) {
         const now = Date.now();
         setHighlights((prev) =>
-          prev.map((h, idx) => {
-            if (idx !== existingIdx) return h;
-            const mergedComment =
-              h.comment?.trim() && !h.comment.includes(cleanNote)
+          prev.map(h => {
+            if (h.id !== existing.id || h.comment?.includes(cleanNote)) return h;
+            const mergedComment = h.comment?.trim()
                 ? `${h.comment.trim()}\n\n${cleanNote}`
                 : cleanNote;
             return { ...h, comment: mergedComment, updatedAt: now };
@@ -2266,25 +2273,14 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
       const snapshotMatches =
         snapshot !== null &&
-        snapshot.rects.length > 0 &&
+        snapshot.fragments.length > 0 &&
         snapshot.pageIndex === targetPage &&
         (normalizePdfAcademicText(snapshot.text) === cleanSource ||
           snapshot.text.trim() === cleanSource);
 
       if (snapshotMatches && rotation === 0) {
-        const now = Date.now();
-        const created: Highlight = {
-          id: `hl-${crypto.randomUUID()}`,
-          pageIndex: snapshot.pageIndex,
-          text: cleanSource || snapshot.text,
-          color: HIGHLIGHT_COLORS.yellow,
-          rects: snapshot.rects,
-          createdAt: now,
-          updatedAt: now,
-          coordVersion: 2,
-          comment: cleanNote,
-        };
-        setHighlights((prev) => [...prev, created]);
+        const created = createPdfHighlights(snapshot, HIGHLIGHT_COLORS.yellow, cleanNote);
+        setHighlights(prev => [...prev, ...created]);
         showGlobalNotification('success', t('pdf:annotations.pinned_to_annotation'));
         return true;
       }
@@ -2296,7 +2292,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       );
       return false;
     },
-    [canPersistAnnotations, highlights, rotation, setHighlights, t],
+    [fileSourceKey, canPersistAnnotations, highlights, rotation, setHighlights, t],
   );
 
   // 翻页或缩放变化时收起旧选区的高亮浮动菜单与引用预览卡片，避免悬停在过期坐标上
@@ -2442,6 +2438,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       page: number,
       jumpOptions?: { recordJump?: boolean; forceJump?: boolean; label?: string },
     ) => {
+      ++outlineRequestRef.current;
       const totalPages = numPages || numPagesRef.current;
       if (totalPages <= 0) return;
       const targetPage = Math.max(1, Math.min(page, totalPages));
@@ -2508,14 +2505,14 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   // 永远调用首帧传入的 `onItemClick` 闭包（当时 `numPages === 0`）！必须经 `goToPageRef.current` 转发。
   const handlePdfInternalLinkClick = useCallback(
     ({ pageNumber }: { pageNumber: number }) => {
-      if (typeof pageNumber === 'number' && pageNumber >= 1) {
+      if (fileSourceKey.active && typeof pageNumber === 'number' && pageNumber >= 1) {
         goToPageRef.current(pageNumber, { forceJump: true });
         requestAnimationFrame(() => {
-          containerRef.current?.focus({ preventScroll: true });
+          if (fileSourceKey.active) containerRef.current?.focus({ preventScroll: true });
         });
       }
     },
-    [],
+    [fileSourceKey],
   );
 
   // 划选文内引用（如无超链接的 [12] / Fig. 3 / Table 2 / Eq. (4)）一键定位到目标页
@@ -2650,6 +2647,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
   // 画中画钉图对照（Sioyek Portal 风格）
   const handlePinRegion = useCallback((payload: PinRegionPayload) => {
+    if (!fileSourceKey.active) return;
     const container = containerRef.current;
     const defaultX = container ? Math.max(12, container.clientWidth - 264) : 24;
     setPinnedRegions((prev) => {
@@ -2673,7 +2671,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       }
       return [...prev, newEntry];
     });
-  }, []);
+  }, [fileSourceKey]);
 
   const handleUpdatePinnedRegion = useCallback(
     (id: string, patch: Partial<PinnedPdfRegion>) => {
@@ -2820,12 +2818,15 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     };
   }, [selectionTarget, selectionSourceId, resourcePath]);
 
-  const activeSelectionTarget = selectionTarget !== undefined ? selectionTarget : trackedSelectionTarget;
+  const expectedSelectionSource = selectionSourceId ?? resourceIdFromDstuPath(resourcePath);
+  const activeSelectionTarget = selectionTarget !== undefined ? selectionTarget
+    : trackedSelectionTarget?.sourceId === expectedSelectionSource ? trackedSelectionTarget : null;
 
   // 当用户勾选「选择此页」（selectedPages）或扫描页完成逐页 OCR 时，携带当前会话路由广播正文快照，
   // 确保多聊天窗口下模型能直接读到选定会话所勾页面的完整文本（含扫描版 OCR 正文）。
   useEffect(() => {
-    if (!activeSelectionTarget || !selectedPages || selectedPages.size === 0 || numPages <= 0) return;
+    if (switchingDocument || !activeSelectionTarget || !selectedPages?.size || numPages <= 0) return;
+    if (selectionSourceId && activeSelectionTarget.sourceId !== selectionSourceId) return;
     if (!pdfDocRef.current && (!ocrPages || ocrPages.size === 0)) return;
     let cancelled = false;
     const doc = pdfDocRef.current;
@@ -2861,6 +2862,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     };
   }, [
     activeSelectionTarget,
+    switchingDocument,
     selectedPages,
     numPages,
     ocrPages,
@@ -2895,6 +2897,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       }
 
       const { selectionToChat } = await import('@/features/chat/context/selectionRef');
+      if (pdfDocRef.current !== doc) return;
       const snapshot = buildPaperReadingContextSnapshot({
         title: readableTitle, sourceId: effectiveSourceId, numPages, currentPage, mode,
         outlineText: formatPdfOutlineForAgent(outline, outlinePages), pageTexts,
@@ -2908,7 +2911,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         },
         silent: !attachOnly,
       });
-      if (result.success && !attachOnly) {
+      if (result.success && !attachOnly && pdfDocRef.current === doc) {
         sendSelectionToChatInput({ text: prompt, sourceName: fileName || readableTitle, page: currentPage });
       }
     },
@@ -2938,7 +2941,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       highlightFocusFadeTimerRef.current = null;
     }
   }, []);
-  useEffect(() => clearHighlightFocusTimers, [clearHighlightFocusTimers]);
+  useEffect(() => clearHighlightFocusTimers, [clearHighlightFocusTimers, fileSourceKey]);
 
   const focusHighlight = useCallback((hl: Pick<Highlight, 'id' | 'pageIndex'>) => {
     clearHighlightFocusTimers();
@@ -3050,12 +3053,18 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     let isMounted = true;
     const readVersion = ++annotationSession.readVersion;
 
+    const reportReadFailure = (error: unknown) => {
+      if (!isMounted || readVersion !== annotationSession.readVersion) return;
+      console.warn('[EnhancedPdfViewer] 加载高亮批注失败:', error);
+      annotationSession.readFailed = true;
+      refreshCommentStatus();
+    };
     const loadHighlights = async () => {
       try {
         const result = await dstu.get(resourcePath);
         if (!isMounted || readVersion !== annotationSession.readVersion) return;
         if (!result.ok) {
-          console.warn('[EnhancedPdfViewer] 加载高亮批注失败:', result.error);
+          reportReadFailure(result.error);
           return;
         }
         {
@@ -3064,12 +3073,15 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
           annotationRevisionRef.current =
             typeof revision === 'string' && revision.trim() ? revision : null;
           const normalized = Array.isArray(savedHighlights) ? savedHighlights as Highlight[] : [];
-          setHighlights(normalized);
+          // The PDF may already be selectable before its metadata arrives.
+          // No stored rows were visible yet, so all local rows are additions.
+          setHighlights(local => local.length ? [...normalized, ...local] : normalized);
+          annotationSession.readFailed = false;
           lastSavedHighlightsRef.current = JSON.stringify(normalized);
         }
         highlightsLoadedRef.current = true;
       } catch (err) {
-        console.warn('[EnhancedPdfViewer] 加载高亮批注失败:', err);
+        reportReadFailure(err);
       }
     };
     
@@ -3078,7 +3090,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [resourcePath, initialHighlights, annotationSession, setHighlights, highlightsLoadedRef, lastSavedHighlightsRef, annotationRevisionRef]);
+  }, [resourcePath, initialHighlights, annotationSession, annotationReadAttempt, setHighlights, highlightsLoadedRef, lastSavedHighlightsRef, annotationRevisionRef]);
 
   // Agent/DSTU writes emit a real Tauri event. Reload the shared metadata so
   // every already-open reader converges on the committed annotation revision.
@@ -3088,14 +3100,15 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     let unlisten: (() => void) | null = null;
 
     void subscribePdfAnnotationChanges(resourcePath, (payload) => {
-      if (pendingSaveRef.current) return;
+      if (disposed || pendingSaveRef.current || annotationSession.failedSave) return;
       const readVersion = ++annotationSession.readVersion;
       void annotationSession.saveQueue.then(() => dstu.get(resourcePath)).then((result) => {
-        if (disposed || !result.ok || pendingSaveRef.current ||
+        if (disposed || !result.ok || pendingSaveRef.current || annotationSession.failedSave ||
           readVersion !== annotationSession.readVersion) return;
         const next = result.value.metadata?.highlights;
         const revision = result.value.metadata?.annotationRevision;
         const normalized = Array.isArray(next) ? next as Highlight[] : [];
+        annotationSession.readFailed = false;
         setHighlights(normalized);
         lastSavedHighlightsRef.current = JSON.stringify(normalized);
         highlightsLoadedRef.current = true;
@@ -3123,155 +3136,115 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     };
   }, [initialHighlights, resourcePath, annotationSession, setHighlights, pendingSaveRef, highlightsLoadedRef, lastSavedHighlightsRef, annotationRevisionRef]);
   
-  // 防抖保存高亮数据到 DSTU
   useEffect(() => {
-    // 如果使用外部控制模式，调用回调而不是直接保存
-    if (onHighlightsChange) {
-      onHighlightsChange(highlights);
-      return;
-    }
-    
-    // 如果没有 resourcePath 或尚未完成初始加载，跳过保存
-    if (!resourcePath || !highlightsLoadedRef.current) {
-      return;
-    }
-    
-    // 防抖期内改回原值时还要撤销卸载兜底，否则关闭教材会写入中间快照。
-    // 旧修改若已入队，撤销必须排在它后面，不能只和已落盘的快照比较。
-    const currentHighlightsJson = JSON.stringify(highlights);
-    if (currentHighlightsJson === (annotationSession.queuedSnapshot?.json ?? lastSavedHighlightsRef.current)) {
-      pendingSaveRef.current = null;
-      return;
-    }
-    
-    // 清理之前的定时器
-    if (highlightsSaveTimerRef.current) {
-      window.clearTimeout(highlightsSaveTimerRef.current);
-    }
-    
-    // 防抖保存（2秒延迟）
-    ++annotationSession.readVersion;
-    let enqueued = false;
+    onHighlightsChange?.(storedHighlights);
+  }, [onHighlightsChange, storedHighlights]);
+
+  // Only the latest unsent snapshot belongs to the debounce timer. A change
+  // back to the stored value still needs a write if an older save is in flight.
+  useEffect(() => {
+    pendingSaveRef.current = null;
+    if (onHighlightsChange || !resourcePath) return;
+    if (annotationSession.failedSave?.json === currentHighlightsJson) return;
+    annotationSession.failedSave = null;
+    const previous = annotationSession.queuedSnapshot?.json ?? lastSavedHighlightsRef.current;
+    if (currentHighlightsJson === previous) return;
+
+    // A pending initial read can still supply the base for local additions.
+    if (highlightsLoadedRef.current) ++annotationSession.readVersion;
+    const snapshot = { json: currentHighlightsJson };
     const doSave = () => {
-      if (enqueued) return annotationSession.saveQueue;
-      enqueued = true;
-      if (pendingSaveRef.current === doSave) {
-        highlightsSaveTimerRef.current = null;
-        pendingSaveRef.current = null;
-      }
-      const snapshot = { json: currentHighlightsJson };
+      if (pendingSaveRef.current !== doSave) return annotationSession.saveQueue;
+      ++annotationSession.readVersion;
       annotationSession.queuedSnapshot = snapshot;
+      highlightsSaveTimerRef.current = null;
+      pendingSaveRef.current = null;
+      const isLatest = () => !annotationSession.disposed &&
+        annotationSession.currentHighlights === snapshot.json && annotationSession.queuedSnapshot === snapshot;
       const save = annotationSession.saveQueue.then(async () => {
         let committed = false;
+        let conflicts: Set<string> | undefined;
         try {
-          // 先获取当前元数据，保留其他字段
-          const getResult = await dstu.get(resourcePath);
-          if (!getResult.ok) {
-            console.warn('[EnhancedPdfViewer] 获取资源元数据失败，跳过保存高亮:', getResult.error);
-            showGlobalNotification('error', t('pdf:annotations.save_failed'));
-            return;
-          }
-          
-          const existingMetadata = getResult.value.metadata || {};
-          const serverRevision = existingMetadata.annotationRevision;
+          const result = await dstu.get(resourcePath);
+          if (!result.ok) throw result.error;
+          const metadata = result.value.metadata;
+          const revision = metadata?.annotationRevision;
+          const remote = metadata?.highlights;
+          const base = lastSavedHighlightsRef.current;
+          // A quick close can flush an addition before the initial read. Start
+          // from the fresh server list, never overwrite it with the local rows.
           const baseline = resolvePdfAnnotationSaveBaseline<Highlight>(
-            annotationRevisionRef.current,
-            lastSavedHighlightsRef.current,
-            serverRevision,
-            existingMetadata.highlights,
+            annotationRevisionRef.current ?? (typeof revision === 'string' ? revision : null),
+            base, revision, remote,
           );
-          if (baseline.status === 'missing_revision') {
-            console.warn('[EnhancedPdfViewer] 缺少批注版本，重新加载后再保存');
-            showGlobalNotification('error', t('pdf:annotations.save_failed'));
-            return;
-          }
-          if (baseline.status === 'reload') {
-            if (!annotationSession.disposed && annotationSession.currentHighlights === currentHighlightsJson) {
-              setHighlights(baseline.highlights);
-              lastSavedHighlightsRef.current = JSON.stringify(baseline.highlights);
-              annotationRevisionRef.current = baseline.revision;
+          if (baseline.status === 'missing_revision') throw new Error('Missing annotation revision');
+          const expectedRevision = baseline.status === 'save' ? baseline.expectedRevision : baseline.revision;
+          const remoteJson = JSON.stringify(remote);
+          const merged = remoteJson === base ? { highlights: storedHighlights, conflicts: undefined } : mergePdfHighlightChanges(
+            JSON.parse(base) as Highlight[], storedHighlights, remote as Highlight[],
+          );
+          if (!merged) {
+            conflicts = new Set(annotationSession.pendingComments.keys());
+            if (isLatest()) {
+              lastSavedHighlightsRef.current = remoteJson;
+              annotationRevisionRef.current = expectedRevision;
+              setHighlights(remote as Highlight[]);
             }
-            console.warn('[EnhancedPdfViewer] 批注已在其他窗口更新，已加载最新版本');
-            // 本地修改被服务端版本覆盖 —— 必须让用户知道，而不是静默回滚
             showGlobalNotification('warning', t('pdf:annotations.remote_updated'));
             return;
           }
-          const expectedRevision = baseline.expectedRevision;
-          annotationRevisionRef.current = expectedRevision;
-          const newMetadata = {
-            ...existingMetadata,
-            highlights: highlights,
-          };
-
-          const result = await dstu.setMetadata(resourcePath, newMetadata, expectedRevision);
-          if (result.ok) {
-            committed = true;
-            console.log('[EnhancedPdfViewer] 高亮批注已保存:', highlights.length, '条');
-            lastSavedHighlightsRef.current = currentHighlightsJson;
-            const refreshed = await dstu.get(resourcePath);
-            if (refreshed.ok &&
-              JSON.stringify(refreshed.value.metadata?.highlights ?? []) === currentHighlightsJson) {
-              const revision = refreshed.value.metadata?.annotationRevision;
-              annotationRevisionRef.current =
-                typeof revision === 'string' && revision.trim() ? revision : null;
-            }
-          } else {
-            console.warn('[EnhancedPdfViewer] 保存高亮批注失败:', result.error);
-            // OCC conflicts and failed writes must not leave an unsaved local
-            // view masquerading as committed state. Reload the authoritative
-            // annotations and revision so the next user edit has a valid base.
-            // 回滚对用户必须可见：弹错误提示而非静默丢弃本地修改。
-            showGlobalNotification('error', t('pdf:annotations.save_failed'));
-            const current = await dstu.get(resourcePath);
-            if (current.ok && !annotationSession.disposed &&
-              annotationSession.currentHighlights === currentHighlightsJson) {
-              const serverHighlights = current.value.metadata?.highlights;
-              const serverRevision = current.value.metadata?.annotationRevision;
-              if (Array.isArray(serverHighlights)) {
-                const normalized = serverHighlights as Highlight[];
-                if (!annotationSession.disposed) setHighlights(normalized);
-                lastSavedHighlightsRef.current = JSON.stringify(normalized);
-              }
-              annotationRevisionRef.current =
-                typeof serverRevision === 'string' && serverRevision.trim()
-                  ? serverRevision
-                  : null;
-            }
+          const next = merged.highlights;
+          if (JSON.stringify(next) !== remoteJson) {
+            const write = await dstu.setMetadata(resourcePath, { highlights: next }, expectedRevision);
+            if (!write.ok) throw write.error;
           }
-        } catch (err) {
-          console.error('[EnhancedPdfViewer] 保存高亮批注异常:', err);
-          showGlobalNotification('error', t('pdf:annotations.save_failed'));
-          const current = await dstu.get(resourcePath).catch(() => null);
-          if (current?.ok && !annotationSession.disposed &&
-            annotationSession.currentHighlights === currentHighlightsJson) {
-            const serverHighlights = current.value.metadata?.highlights;
-            const serverRevision = current.value.metadata?.annotationRevision;
-            if (Array.isArray(serverHighlights)) {
-              const normalized = serverHighlights as Highlight[];
-              if (!annotationSession.disposed) setHighlights(normalized);
-              lastSavedHighlightsRef.current = JSON.stringify(normalized);
-            }
-            annotationRevisionRef.current =
-              typeof serverRevision === 'string' && serverRevision.trim()
-                ? serverRevision
-                : null;
+          committed = true;
+          conflicts = merged.conflicts;
+          if (conflicts?.size) showGlobalNotification('warning', t('pdf:annotations.remote_updated'));
+          highlightsLoadedRef.current = true;
+          if (annotationSession.readFailed && isLatest()) refreshCommentStatus();
+          annotationSession.readFailed = false;
+          // If another edit is queued, its delta starts at the local snapshot
+          // it was made against. Unseen changes from other readers stay remote.
+          lastSavedHighlightsRef.current = snapshot.json;
+          annotationRevisionRef.current = expectedRevision;
+          if (isLatest() && next !== storedHighlights) {
+            lastSavedHighlightsRef.current = JSON.stringify(next);
+            setHighlights(next);
+          }
+        } catch (error) {
+          console.warn('[EnhancedPdfViewer] 保存高亮批注失败:', error);
+          if (isLatest()) {
+            annotationSession.failedSave = {
+              json: snapshot.json,
+              retry: () => {
+                if (annotationSession.disposed || annotationSession.failedSave?.json !== snapshot.json ||
+                  annotationSession.currentHighlights !== snapshot.json) return;
+                annotationSession.failedSave = null;
+                pendingSaveRef.current = doSave;
+                void doSave();
+                refreshCommentStatus();
+              },
+            };
+            refreshCommentStatus();
+          } else if (annotationSession.disposed) {
+            showGlobalNotification('error', t('pdf:annotations.save_failed'));
           }
         } finally {
-          if (annotationSession.queuedSnapshot === snapshot) annotationSession.queuedSnapshot = null;
-          // Only acknowledge edits present in this write. A later change may
-          // already be queued while the host is responding.
-          if (!annotationSession.disposed && annotationSession.currentHighlights === currentHighlightsJson) {
+          if (isLatest()) {
             let changed = false;
-            for (const highlight of highlights) {
+            for (const highlight of storedHighlights) {
               const text = annotationSession.pendingComments.get(highlight.id);
               if (text === undefined || text !== (highlight.comment ?? '')) continue;
-              annotationSession.pendingComments.delete(highlight.id);
-              if (committed) annotationSession.failedComments.delete(highlight.id);
+              const conflicted = conflicts?.has(highlight.id);
+              if (committed || conflicted) annotationSession.pendingComments.delete(highlight.id);
+              if (committed && !conflicted) annotationSession.failedComments.delete(highlight.id);
               else annotationSession.failedComments.set(highlight.id, text);
               changed = true;
             }
             if (changed) refreshCommentStatus();
           }
+          if (annotationSession.queuedSnapshot === snapshot) annotationSession.queuedSnapshot = null;
         }
       });
       annotationSession.saveQueue = save.catch(error => {
@@ -3280,16 +3253,15 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       return annotationSession.saveQueue;
     };
     pendingSaveRef.current = doSave;
-    highlightsSaveTimerRef.current = window.setTimeout(doSave, 2000); // 2秒防抖
-    
+    highlightsSaveTimerRef.current = window.setTimeout(doSave, 2000);
     return () => {
-      if (highlightsSaveTimerRef.current) {
+      if (highlightsSaveTimerRef.current !== null) {
         window.clearTimeout(highlightsSaveTimerRef.current);
         highlightsSaveTimerRef.current = null;
       }
     };
-  }, [highlights, resourcePath, onHighlightsChange, t, annotationSession, setHighlights, highlightsLoadedRef, lastSavedHighlightsRef, highlightsSaveTimerRef, pendingSaveRef, annotationRevisionRef]);
-  
+  }, [storedHighlights, currentHighlightsJson, resourcePath, onHighlightsChange, t, annotationSession, setHighlights, highlightsLoadedRef, lastSavedHighlightsRef, highlightsSaveTimerRef, pendingSaveRef, annotationRevisionRef]);
+
   // 资源切换或卸载时，将待保存快照留在原资源的队列中。
   useEffect(() => {
     annotationSession.disposed = false;
@@ -3326,13 +3298,15 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
   // 文档加载失败
   const handleDocumentLoadError = useCallback((error: Error) => {
+    if (!fileSourceKey.active) return;
+    pdfDocRef.current = null;
     docLoadSeqRef.current += 1;
     cancelOutlineResolution();
     releaseProgrammaticJumpLock();
     setIsLoading(false);
     setIsScannedNoTextPdf(false);
     setScannedBannerDismissed(false);
-    setOcrInlineState('idle');
+    setOcrStartFailed(false);
     setHighlightToolActive(false);
     const classified = classifyPdfLoadError(error);
     if (classified.kind === 'invalid' || classified.kind === 'password') {
@@ -3368,7 +3342,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         setLoadErrorHint(diagnostic || classified.rawMessage || null);
         break;
     }
-  }, [cancelOutlineResolution, releaseProgrammaticJumpLock, t]);
+  }, [fileSourceKey, cancelOutlineResolution, releaseProgrammaticJumpLock, t]);
 
   const handleRetryLoad = useCallback(() => {
     setLoadError(null);
@@ -4345,6 +4319,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
   // 页面渲染成功时记录真实宽高比（originalWidth/Height 为 scale=1 含页面固有旋转尺寸）与固有旋转角
   const handlePageLoadSuccess = useCallback((page: { pageNumber: number; originalWidth: number; originalHeight: number; rotate?: number }) => {
+    if (!fileSourceKey.active) return;
     if (typeof page.rotate === 'number') {
       pageRotationsRef.current.set(page.pageNumber, ((page.rotate % 360) + 360) % 360);
     }
@@ -4359,7 +4334,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     ) {
       scrollToPageRef.current(activeLock.targetPage);
     }
-  }, []);
+  }, [fileSourceKey]);
 
   // shimmer 占位元素按页缓存：保持元素引用稳定，避免每次渲染新建 JSX
   // 导致 MemoPage 的 props 浅比较永远失败（memo 失效）
@@ -4558,6 +4533,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     if (onRegisterCommands) {
       onRegisterCommands({
         jumpToPage: (pageIndex: number) => {
+          if (!fileSourceKey.active || !numPagesRef.current) return;
+          ++outlineRequestRef.current;
           const targetPage = Math.max(1, Math.min(pageIndex + 1, numPagesRef.current));
           setChromeVisible(true);
           initialScrollDoneRef.current = true;
@@ -4577,7 +4554,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         }
       });
     }
-  }, [onRegisterCommands, flashAgentFocusPage]);
+  }, [fileSourceKey, onRegisterCommands, flashAgentFocusPage]);
 
   // 用户手动滚动/触控立即解除程序化跳页锁，确保绝不与用户抢滚动权
   useEffect(() => {
@@ -4643,7 +4620,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     containerRef,
     viewportRef: pageContainerRef,
     // 源变化的首帧仍可能留着旧 numPages，不能用它裁剪新文档的定位页码。
-    numPages: prevFileSourceKeyRef.current === fileSourceKey ? numPages : 0,
+    numPages: switchingDocument ? 0 : numPages,
     onNavigate: (targetPage) => {
       initialScrollDoneRef.current = true;
       goToPage(targetPage, { forceJump: true });
@@ -4690,7 +4667,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   // 进度即被覆盖为第 1 页。文档首次就绪时一次性跳转（瞬时，非平滑）。
   // （initialScrollDoneRef 声明已上移至文档源重置逻辑处）
   useEffect(() => {
-    if (initialScrollDoneRef.current) return;
+    // The first render of a replacement document still has the old page count.
+    if (switchingDocument || initialScrollDoneRef.current) return;
     if (numPages === 0 || pageRowCount === 0) return;
     initialScrollDoneRef.current = true;
     const effectiveTargetZeroBased = initialPage ?? ((persistedViewStateRef.current?.page ?? 1) - 1);
@@ -4699,13 +4677,13 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       currentPageRef.current = targetPage;
       setCurrentPage(targetPage);
       const raf1 = requestAnimationFrame(() => {
-        scrollToPageRef.current(targetPage);
+        if (fileSourceKey.active && currentPageRef.current === targetPage) scrollToPageRef.current(targetPage);
       });
       return () => {
         cancelAnimationFrame(raf1);
       };
     }
-  }, [numPages, pageRowCount, initialPage]);
+  }, [fileSourceKey, switchingDocument, numPages, pageRowCount, initialPage]);
 
   // 滚动监听：使用虚拟列表数据更新当前页码，避免频繁 DOM 查询。
   // 在 document 上捕获滚动、事件发生时再比对当前页面容器：滚动视口由 CustomScrollArea
@@ -4970,8 +4948,12 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
           return (
             // data-highlight-id：批注列表精确定位（focusHighlight）用它找到高亮块
             <div key={hl.id} className="ds-pdf__highlight-layer" data-highlight-id={hl.id}>
-              {hl.rects.map((rect, idx) => (
-                <div
+              {hl.rects.map((stored, idx) => {
+                const rotated = hl.coordVersion === 2 && rotation !== 0
+                  ? rotateNormalizedRect({ x: stored.x, y: stored.y, w: stored.width, h: stored.height }, rotation)
+                  : undefined;
+                const rect = rotated ? { x: rotated.x, y: rotated.y, width: rotated.w, height: rotated.h } : stored;
+                return <div
                   key={idx}
                   className={`ds-pdf__highlight-rect${hasComment ? ' ds-pdf__highlight-rect--has-comment' : ''}${focusedHighlightId === hl.id ? ' ds-pdf__highlight-rect--focus' : ''}`}
                   style={
@@ -5004,8 +4986,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
                     setEditingHighlightNoteId(null);
                     setActiveHighlightId(prev => (prev === hl.id ? null : hl.id));
                   }}
-                />
-              ))}
+                />;
+              })}
             </div>
           );
         })}
@@ -5293,9 +5275,12 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     const showScannedBanner =
       !loadError &&
       numPages > 0 &&
-      isScannedNoTextPdf &&
-      (!ocrPages || ocrPages.size === 0) &&
-      !scannedBannerDismissed;
+      !scannedBannerDismissed &&
+      (ocrStartFailed || ocrIssue || startingOcr || ocrStage === 'ocr_processing' || ocrStage === 'cancelled'
+        || (isScannedNoTextPdf && !ocrPages?.size));
+    const ocrAction = ocrBusy ? t('pdf:toolbar.processing_busy')
+      : ocrStage === 'cancelled' ? t('pdf:toolbar.resume_processing')
+      : ocrIssue || ocrStartFailed ? t('pdf:toolbar.retry_processing') : t('pdf:toolbar.run_ocr');
 
     const handleToggleHighlightTool = () => {
       const next = !highlightToolActive;
@@ -5310,6 +5295,56 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       }
       setShowMoreMenu(false);
     };
+
+  // Both action surfaces share the sidebar's per-document draft. Closing
+  // the popover is reversible. Only an explicit cancel discards the text.
+  const renderActiveNoteEditor = (highlight: Highlight) => {
+    const { id } = highlight;
+    const draft = annotationSession.commentDrafts.get(id)
+      ?? annotationSession.failedComments.get(id) ?? highlight.comment ?? '';
+    const cancel = () => {
+      annotationSession.commentDrafts.delete(id);
+      annotationSession.failedComments.delete(id);
+      setEditingHighlightNoteId(null);
+    };
+    const save = () => updateHighlightComment(id, draft);
+    return (
+      <div className="ds-highlight-popover-note">
+        <textarea
+          rows={2}
+          value={draft}
+          onChange={(e) => {
+            annotationSession.commentDrafts.set(id, e.target.value);
+            refreshCommentStatus();
+          }}
+          onKeyDown={(e) => {
+            if (isComposingKeyEvent(e)) return;
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+              e.preventDefault();
+              e.stopPropagation();
+              save();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              cancel();
+            }
+          }}
+          aria-label={t('pdf:annotations.edit_note')}
+          placeholder={t('pdf:annotations.note_placeholder')}
+          className="ds-highlight-note-textarea [@media(pointer:coarse)]:!text-base"
+          autoFocus
+        />
+        <div className="ds-highlight-note-actions">
+          <DsButton variant="ghost" size="sm" onClick={cancel}>
+            {t('pdf:annotations.cancel_note')}
+          </DsButton>
+          <DsButton variant="primary" size="sm" onClick={save}>
+            {t('pdf:annotations.save_note')}
+          </DsButton>
+        </div>
+      </div>
+    );
+  };
 
   const renderPageNavigation = (position: 'top' | 'bottom') => {
     const errorId = `${pageErrorId}-${position}`;
@@ -5598,10 +5633,10 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
               <div className="ds-more-dropdown">
                 {fileIdForOcr && (
                   <DsButton variant="ghost" size="sm" className="ds-more-item"
-                    disabled={startingOcr || ocrStage === 'ocr_processing'}
-                    onClick={() => void runDocumentOcr()}>
+                    disabled={ocrCommand !== null}
+                    onClick={() => void runDocumentOcr(processing)}>
                     <MagnifyingGlass size={16} />
-                    <span>{t('pdf:toolbar.run_ocr')}</span>
+                    <span>{processing ? t('pdf:toolbar.resume_processing') : ocrAction}</span>
                   </DsButton>
                 )}
                 <DsButton
@@ -5761,30 +5796,48 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         </div>
       </div>
 
+      {(failedSave || annotationSession.readFailed) && (
+        <div className="ds-pdf__scanned-banner ds-pdf__annotation-error" role="alert">
+          <span className="min-w-0 break-words">
+            {failedSave ? t('pdf:annotations.unsaved') : t('pdf:annotations.load_failed')}
+          </span>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            className="shrink-0"
+            onClick={failedSave ? failedSave.retry : () => {
+              annotationSession.readFailed = false;
+              retryAnnotationRead();
+            }}
+          >
+            {t('common:retry')}
+          </DsButton>
+        </div>
+      )}
+
       {/* 扫描件 / 无原生文字层持久状态条 + 一键 OCR 入口与实时进度反馈 */}
       {showScannedBanner && (
-        <div className="ds-pdf__scanned-banner" role="status" data-testid="pdf-scanned-banner">
+        <div className="ds-pdf__scanned-banner ds-pdf__ocr-banner" role="status" data-testid="pdf-scanned-banner">
           <span className="ds-pdf__scanned-banner-text">
-            {ocrInlineState === 'running' || ocrStage === 'ocr_processing'
-              ? t('pdf:toolbar.ocr_processing_banner')
-              : ocrInlineState === 'error'
-                ? t('pdf:toolbar.ocr_failed_banner')
-                : t('pdf:toolbar.scanned_no_text_banner')}
+            {ocrStartFailed
+              ? t('pdf:toolbar.ocr_failed')
+              : ocrBusy
+                ? ocrStage === 'ocr_processing' || startingOcr
+                  ? t('pdf:toolbar.ocr_processing_banner')
+                  : t('pdf:toolbar.processing_busy')
+                : ocrStage === 'cancelled' ? t('pdf:toolbar.processing_cancelled')
+                : ocrIssue ?? t('pdf:toolbar.scanned_no_text_banner')}
           </span>
           <div className="ds-pdf__scanned-banner-actions">
             <DsButton
-              variant="primary"
+              variant={processing ? 'outline' : 'primary'}
               size="sm"
-              className="!h-6 px-2.5 text-xs"
-              disabled={startingOcr || ocrStage === 'ocr_processing'}
-              onClick={() => void runDocumentOcr()}
+              className="px-2.5 text-xs"
+              disabled={ocrCommand !== null}
+              onClick={() => void (processing ? cancelDocumentOcr() : runDocumentOcr())}
             >
-              <MagnifyingGlass size={13} />
-              <span>
-                {startingOcr || ocrStage === 'ocr_processing'
-                  ? t('pdf:toolbar.ocr_started')
-                  : t('pdf:toolbar.run_ocr')}
-              </span>
+              {!processing && <MagnifyingGlass size={13} aria-hidden="true" />}
+              <span>{processing ? t('pdf:toolbar.cancel_processing') : ocrAction}</span>
             </DsButton>
             <DsButton
               variant="ghost"
@@ -6251,7 +6304,6 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
                     setEditingHighlightNoteId(null);
                   } else {
                     setEditingHighlightNoteId(activeHighlight.id);
-                    setHighlightNoteDraft(activeHighlight.comment ?? '');
                   }
                 }}
                 title={
@@ -6297,53 +6349,13 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
             </DsButton>
           </div>
           {editingHighlightNoteId === activeHighlight.id ? (
-            <div className="ds-highlight-popover-note">
-              <textarea
-                rows={2}
-                value={highlightNoteDraft}
-                onChange={(e) => setHighlightNoteDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (isComposingKeyEvent(e)) return;
-                  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    updateHighlightComment(activeHighlight.id, highlightNoteDraft);
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setEditingHighlightNoteId(null);
-                  }
-                }}
-                placeholder={t('pdf:annotations.note_placeholder')}
-                className="ds-highlight-note-textarea"
-                autoFocus
-              />
-              <div className="ds-highlight-note-actions">
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  className="!h-6 !px-2 text-xs"
-                  onClick={() => setEditingHighlightNoteId(null)}
-                >
-                  {t('pdf:annotations.cancel_note')}
-                </DsButton>
-                <DsButton
-                  variant="primary"
-                  size="sm"
-                  className="!h-6 !px-2.5 text-xs"
-                  onClick={() => updateHighlightComment(activeHighlight.id, highlightNoteDraft)}
-                >
-                  {t('pdf:annotations.save_note')}
-                </DsButton>
-              </div>
-            </div>
+            renderActiveNoteEditor(activeHighlight)
           ) : activeHighlight.comment ? (
             <div
               className="ds-highlight-popover-comment"
               onClick={() => {
                 if (!canPersistAnnotations) return;
                 setEditingHighlightNoteId(activeHighlight.id);
-                setHighlightNoteDraft(activeHighlight.comment ?? '');
               }}
             >
               {activeHighlight.comment}
@@ -6384,7 +6396,6 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
                     setEditingHighlightNoteId(null);
                   } else {
                     setEditingHighlightNoteId(activeHighlight.id);
-                    setHighlightNoteDraft(activeHighlight.comment ?? '');
                   }
                 }}
                 title={t('pdf:annotations.edit_note')}
@@ -6418,34 +6429,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
               <X size={16} />
             </DsButton>
           </div>
-          {editingHighlightNoteId === activeHighlight.id && (
-            <div className="ds-highlight-popover-note w-full">
-              <textarea
-                rows={2}
-                value={highlightNoteDraft}
-                onChange={(e) => setHighlightNoteDraft(e.target.value)}
-                placeholder={t('pdf:annotations.note_placeholder')}
-                className="ds-highlight-note-textarea [@media(pointer:coarse)]:!text-base"
-                autoFocus
-              />
-              <div className="ds-highlight-note-actions">
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setEditingHighlightNoteId(null)}
-                >
-                  {t('pdf:annotations.cancel_note')}
-                </DsButton>
-                <DsButton
-                  variant="primary"
-                  size="sm"
-                  onClick={() => updateHighlightComment(activeHighlight.id, highlightNoteDraft)}
-                >
-                  {t('pdf:annotations.save_note')}
-                </DsButton>
-              </div>
-            </div>
-          )}
+          {editingHighlightNoteId === activeHighlight.id && renderActiveNoteEditor(activeHighlight)}
         </div>
       )}
 
@@ -6691,13 +6675,14 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
             </div>
           ) : (
             <Document
-              key={documentRetryKey}
+              key={fileSourceKey.key}
               file={file}
               options={pdfDocumentOptions}
               onItemClick={handlePdfInternalLinkClick}
               externalLinkTarget="_blank"
               externalLinkRel="noopener noreferrer"
               onLoadSuccess={(doc) => {
+                if (!fileSourceKey.active) return;
                 setPasswordState('none');
                 passwordCallbackRef.current = null;
                 handleDocumentLoadSuccess(doc);
@@ -6706,11 +6691,13 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
               onLoadError={handleDocumentLoadError}
               onSourceError={handleDocumentLoadError}
               onLoadProgress={({ loaded, total }: { loaded: number; total: number }) => {
+                if (!fileSourceKey.active) return;
                 if (total > 0) {
                   setLoadProgress(Math.min(100, Math.round((loaded / total) * 100)));
                 }
               }}
               onPassword={(callback: (password: string | null) => void, reason: number) => {
+                if (!fileSourceKey.active) return;
                 // 密码 PDF：内联表单收集密码（非模态），错误可重试
                 passwordCallbackRef.current = callback;
                 setPasswordState(

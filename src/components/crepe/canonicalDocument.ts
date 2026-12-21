@@ -1,6 +1,7 @@
+import { paragraphSchema } from '@milkdown/kit/preset/commonmark';
 import type { Ctx, MilkdownPlugin } from '@milkdown/kit/ctx';
 import { createTimer } from '@milkdown/kit/ctx';
-import { ParserReady, parserCtx, editorStateTimerCtx, schemaCtx } from '@milkdown/kit/core';
+import { ParserReady, parserCtx, editorStateTimerCtx, editorViewCtx, schemaCtx } from '@milkdown/kit/core';
 import { imageBlockSchema } from '@milkdown/kit/component/image-block';
 import { preprocessMarkdownForCrepe, type CrepeMarkdownPreprocessOptions } from './crepeMarkdownSanitizer';
 import { normalizeOfficialDiffDoc } from './officialDiffAdapter';
@@ -150,6 +151,29 @@ export function patchImageBlockSchemaForLosslessAlt(ctx: Parameters<MilkdownPlug
  * The same helper is used by full-document preflight and the review projection. */
 export const canonicalDocumentPlugin: MilkdownPlugin = ctx => {
   patchImageBlockSchemaForLosslessAlt(ctx);
+  // Crepe 7.26 writes a <br /> for every empty paragraph. The unlabelled
+  // final typing slot belongs to the editor, not to the saved Markdown.
+  // Keep interior blank lines, list items and identified blocks intact.
+  if (ctx.isInjected(paragraphSchema.key)) {
+    ctx.update(paragraphSchema.key, previous => inner => {
+      const base = previous(inner);
+      return {
+        ...base,
+        toMarkdown: {
+          ...base.toMarkdown,
+          runner(state, node) {
+            if (!node.content.size && !node.attrs.dsBlockId && inner.isInjected(editorViewCtx)
+                && inner.get(editorViewCtx)?.state?.doc.lastChild === node) {
+              state.openNode('paragraph');
+              state.closeNode();
+              return;
+            }
+            base.toMarkdown.runner(state, node);
+          },
+        },
+      };
+    });
+  }
   const ready = createTimer('CrepeCanonicalDocument');
   ctx.record(ready).update(editorStateTimerCtx, timers => [...timers, ready]);
   return async () => {

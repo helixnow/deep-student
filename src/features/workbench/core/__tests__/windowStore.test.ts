@@ -568,6 +568,31 @@ describe('windowStore — hydrate 与 desktopSize', () => {
     expect(store().windows[id].frame).toEqual(initialFrame);
   });
 
+  it.each(['floating', 'maximized', 'tiled-right'] as const)('桌面变矮时仍能看到 %s 窗的底部操作区', (mode) => {
+    const id = store().openWindow({
+      typeId: 'test-app',
+      initialFrame: { x: 600, y: 580, w: 400, h: 300 },
+    });
+    store().setDisplayMode(id, mode);
+    store().minimizeWindow(id);
+    store().setDesktopSize({ w: 1280, h: 660 });
+    store().focusWindow(id);
+    store().setDisplayMode(id, 'floating');
+    expect(store().windows[id].frame).toEqual({ x: 600, y: 360, w: 400, h: 300 });
+  });
+
+  it('跨分辨率恢复把原先完整可见的窗口收进新桌面，保留启动期间新开的窗口坐标', () => {
+    const frame = { x: 630, y: 310, w: 400, h: 300 };
+    const live = store().openWindow({ typeId: 'test-app', instanceKey: 'live', initialFrame: frame });
+    setPendingRestoreDesktopSize({ w: 3200, h: 1800 });
+    store().hydrate([
+      makeWin({ id: 'saved', frame: { x: 2800, y: 1500, w: 400, h: 300 } }),
+    ], {}, { preserveExisting: true });
+    expect(store().windows.saved.frame).toEqual({ x: 1200, y: 600, w: 400, h: 300 });
+    expect(store().windows[live].frame).toEqual(frame);
+    expect(store().focusStack.at(-1)).toBe(live);
+  });
+
   it('desktopSize 缩小时比桌面还大的 floating 窗同步收缩适配（内容不再被截断）', () => {
     // 桌面 1600x1200 时摆下的浮窗；原生窗口随后缩到 800x600
     const floatId = store().openWindow({

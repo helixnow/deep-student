@@ -6,6 +6,7 @@ import NoteContentView from '@/features/learning-hub/apps/views/NoteContentView'
 import type { DstuNode } from '@/dstu/types';
 import type { CrepeEditorApi } from '@/components/crepe/types';
 import { createFullDocumentApi } from '@/features/notes/fullDocument';
+import { addTypedEventListener } from '@/events';
 import {
   __resetContentDirtyRegistry,
   registerContentDirtyChecker,
@@ -140,6 +141,23 @@ function deferred<T>() {
     resolve = next;
   });
   return { promise, resolve };
+}
+
+async function openSwitchableNote() {
+  const view = render(<></>);
+  mocks.loadInitialLineWindowSetting.mockResolvedValue(100);
+  mocks.watch.mockReturnValue(vi.fn());
+  mocks.update.mockResolvedValue(ok({ updatedAt: node.updatedAt + 1000 }));
+  const open = async (target: DstuNode, markdown: string) => {
+    mocks.get.mockResolvedValue(ok(target));
+    mocks.getContent.mockResolvedValue(ok(markdown));
+    view.rerender(<NoteContentView node={target} hostWindowId="window-a" isActive />);
+    await waitFor(() => expect(mocks.latestEditorProps?.noteId).toBe(target.id));
+    return mocks.latestEditorProps;
+  };
+  const first = await open(node, makeLines(1000, 'first'));
+  const second = { ...node, id: 'note_2', sourceId: 'note_2', path: '/note_2', updatedAt: node.updatedAt + 2000 };
+  return { first, open, second };
 }
 
 async function renderWindowedNote(markdown = makeLines(1000)) {
@@ -326,6 +344,61 @@ describe('NoteContentView windowing', () => {
     expect(await outcome).toBeInstanceOf(Error);
     expect(mocks.latestEditorProps.initialContent).toBe('second note');
     expect(() => api.getFullDocument()).toThrow();
+  });
+
+  it('uses the original hidden suffix and revision when a queued save starts after a switch', async () => {
+    const { first, open, second } = await openSwitchableNote();
+    await open(second, makeLines(1000, 'second'));
+    await act(async () => first.onSave('edited first'));
+    const [path, text, , options] = mocks.update.mock.calls[0];
+    expect(path).toBe(node.path);
+    expect(text).toBe(['edited first', ...makeLines(1000, 'first').split('\n').slice(100)].join('\n'));
+    expect(options.expectedUpdatedAtMs).toBe(node.updatedAt);
+    expect(mocks.latestEditorProps.initialContent).toBe(makeLines(100, 'second'));
+  });
+
+  it('ignores a previous save receipt when the same note is reopened after a switch', async () => {
+    const { first, open, second } = await openSwitchableNote();
+    const pending = deferred<ReturnType<typeof ok<DstuNode>>>();
+    mocks.update.mockReturnValueOnce(pending.promise);
+    const saving = first.onSave('older draft');
+    await open(second, 'second');
+    const reopened = { ...node, updatedAt: node.updatedAt + 3000 };
+    await open(reopened, 'newer version');
+    await act(async () => {
+      pending.resolve(ok({ ...node, updatedAt: node.updatedAt + 1000 }));
+      await saving;
+    });
+    expect(mocks.latestEditorProps.initialContent).toBe('newer version');
+    await act(async () => mocks.latestEditorProps.onSave('edit newer version'));
+    expect(mocks.update.mock.calls.at(-1)?.[3].expectedUpdatedAtMs).toBe(reopened.updatedAt);
+  });
+
+  it('limits a conflict to its editor window and cannot restore over an unseen later version', async () => {
+    const { first, open, second } = await openSwitchableNote();
+    const conflictAt = node.updatedAt + 1000;
+    mocks.get.mockResolvedValue(ok({ ...node, updatedAt: conflictAt }));
+    mocks.getContent.mockResolvedValue(ok('conflicting version'));
+    const conflict = err({ code: 'CONFLICT', toUserMessage: () => 'Conflict' });
+    mocks.update.mockResolvedValueOnce(conflict);
+    const dispatch = vi.spyOn(window, 'dispatchEvent');
+    try {
+      await expect(first.onSave('my first draft')).rejects.toThrow('Conflict');
+      const event = dispatch.mock.calls.find(([e]) => e.type === 'notes:content-conflict')?.[0] as CustomEvent;
+      const restore = event.detail.restoreMine;
+      await open(second, 'second');
+      const nextVersion = conflictAt + 1000;
+      mocks.get.mockResolvedValue(ok({ ...node, updatedAt: nextVersion }));
+      mocks.update.mockImplementation(async (_path, _content, _type, opts) =>
+        opts.expectedUpdatedAtMs === nextVersion ? ok({ updatedAt: nextVersion + 1 }) : conflict);
+      await act(async () => { await restore(); });
+      expect(mocks.update.mock.calls.at(-1)?.[3].expectedUpdatedAtMs).toBe(conflictAt);
+      expect(event.detail.windowId).toBe('window-a');
+      expect(mocks.latestEditorProps.initialContent).toBe('second');
+      expect(mocks.showGlobalNotification.mock.calls.some(([kind]) => kind === 'success')).toBe(false);
+    } finally {
+      dispatch.mockRestore();
+    }
   });
 
   it('loads more from the original suffix while preserving the edited prefix', async () => {
@@ -547,6 +620,50 @@ describe('NoteContentView windowing', () => {
     expect(mocks.update.mock.calls[1]?.[3]).toMatchObject({
       expectedUpdatedAtMs: metadataUpdatedAt,
     });
+  });
+
+  it('includes edits typed while a conflicting save is pending in the recoverable draft', async () => {
+    const props = await renderWindowedNote();
+    const { setMarkdown } = attachFullDocumentEditor(props, 'initial edit');
+    const pending = deferred<ReturnType<typeof err>>();
+    mocks.update.mockReturnValueOnce(pending.promise);
+    mocks.get.mockResolvedValue(ok({ ...node, updatedAt: node.updatedAt + 3000 }));
+    mocks.getContent.mockResolvedValue(ok('remote content'));
+    const onConflict = vi.fn();
+    const dispose = addTypedEventListener('notes:content-conflict', onConflict);
+    try {
+      const save = props.onSave('initial edit');
+      setMarkdown('new text while saving');
+      await act(async () => {
+        pending.resolve(err({ code: 'CONFLICT', toUserMessage: () => 'Conflict' }));
+        await expect(save).rejects.toThrow('Conflict');
+      });
+      expect(onConflict.mock.calls[0][0].mineContent).toBe(
+        ['new text while saving', ...makeLines(1000).split('\n').slice(100)].join('\n'),
+      );
+    } finally {
+      dispose();
+    }
+  });
+
+  it('preserves new local typing when an older conflict action is used in the same window', async () => {
+    const props = await renderWindowedNote();
+    const { setMarkdown } = attachFullDocumentEditor(props, 'my edit');
+    mocks.update.mockResolvedValueOnce(err({ code: 'CONFLICT', toUserMessage: () => 'Conflict' }));
+    mocks.get.mockResolvedValue(ok({ ...node, updatedAt: node.updatedAt + 3000 }));
+    mocks.getContent.mockResolvedValue(ok('remote content'));
+    await act(async () => { await expect(props.onSave('my edit')).rejects.toThrow('Conflict'); });
+    setMarkdown('newer unsaved edit');
+    const restore = mocks.showGlobalNotification.mock.calls.find((call) => call[3]?.action)?.[3].action.onClick;
+    const requested = vi.fn();
+    const dispose = addTypedEventListener('notes:request-save', requested);
+    try {
+      act(() => { expect(restore()).toBe(false); });
+      expect(requested).not.toHaveBeenCalled();
+      expect(mocks.latestEditorProps.initialContent).toBe('remote content');
+    } finally {
+      dispose();
+    }
   });
 
   it('restores conflict user content through a loaded window and recomposes it on save retry', async () => {

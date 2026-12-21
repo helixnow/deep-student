@@ -47,6 +47,14 @@ const DEFAULT_SORT_DIR: Record<Exclude<LibrarySortKey, 'default'>, LibrarySortDi
   front: 'asc',
 };
 
+/** Only touched fields are drafts. Untouched fields follow the latest library response. */
+interface LibraryEditDraft {
+  front?: { original: string; value: string };
+  back?: { original: string; value: string };
+  tags?: { original: string[]; value: string };
+  clozeMode?: boolean;
+}
+
 interface FlashcardsLibraryState {
   items: AnkiLibraryCard[];
   total: number;
@@ -58,6 +66,8 @@ interface FlashcardsLibraryState {
   loadError: string | null;
   actionError: string | null;
   busyCardId: string | null;
+  editDrafts: ReadonlyMap<string, LibraryEditDraft>;
+  setEditDraft: (cardId: string, draft: LibraryEditDraft | null) => void;
   /** 手动新建 / APKG 导入进行中（工具栏与空态 CTA 共用） */
   creating: boolean;
   importPhase: 'importing' | 'refreshing' | null;
@@ -165,6 +175,11 @@ export type CsvImportOutcome =
   | { status: 'canceled' }
   | { status: 'failed'; error: string; savedCards?: number };
 
+const createNoteKey = () =>
+  typeof globalThis.crypto?.randomUUID === 'function'
+    ? `cloze_${globalThis.crypto.randomUUID()}`
+    : `cloze_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
 const initialState = {
   items: [] as AnkiLibraryCard[],
   total: 0,
@@ -176,6 +191,7 @@ const initialState = {
   loadError: null as string | null,
   actionError: null as string | null,
   busyCardId: null as string | null,
+  editDrafts: new Map<string, LibraryEditDraft>(),
   creating: false,
   importPhase: null,
   bulkBusy: false,
@@ -273,11 +289,28 @@ async function cleanupMobileDialogPick(rawPath: string | null | undefined): Prom
 
 export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, get) => {
   let requestId = 0;
+  // 刷新可以和写入交错，只有 reset 会使整个写入会话失效。
+  let session = 0;
+
+  const cannotMutateRows = () => {
+    const { loading, busyCardId, bulkBusy } = get();
+    return loading || busyCardId !== null || bulkBusy;
+  };
+
+  const deleteCard = async (card: AnkiLibraryCard) => {
+    const currentSession = session;
+    if (!await deleteAnkiCard(card.id)) {
+      throw new Error(i18n.t('flashcards:library.actionFailed'));
+    }
+    if (currentSession === session) get().setEditDraft(card.id, null);
+  };
 
   const runMutation = async (
     cardId: string,
     mutation: (card: AnkiLibraryCard) => Promise<unknown>,
   ): Promise<boolean> => {
+    if (cannotMutateRows()) return false;
+    const currentSession = session;
     const card = get().items.find((item) => item.id === cardId);
     if (!card) {
       set({ actionError: i18n.t('flashcards:library.cardNotFound') });
@@ -286,16 +319,18 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
     set({ busyCardId: cardId, actionError: null });
     try {
       await mutation(card);
+      if (currentSession !== session) return false;
       requestFlashcardsDueRefresh();
       await get().refresh();
-      return true;
+      return currentSession === session;
     } catch (error) {
+      if (currentSession !== session) return false;
       set({
         actionError: getErrorMessage(error) || i18n.t('flashcards:library.actionFailed'),
       });
       return false;
     } finally {
-      if (get().busyCardId === cardId) set({ busyCardId: null });
+      if (currentSession === session) set({ busyCardId: null });
     }
   };
 
@@ -307,8 +342,10 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
     cardIds: string[],
     mutation: (card: AnkiLibraryCard) => Promise<unknown>,
   ): Promise<boolean> => {
+    if (cannotMutateRows()) return false;
+    const currentSession = session;
     const ids = Array.from(new Set(cardIds));
-    if (ids.length === 0) return true;
+    if (ids.length === 0) return false;
     const byId = new Map(get().items.map((item) => [item.id, item]));
     const cards = ids
       .map((id) => byId.get(id))
@@ -322,6 +359,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
     let lastError: string | null = null;
     try {
       for (const card of cards) {
+        if (currentSession !== session) return false;
         try {
           await mutation(card);
         } catch (error) {
@@ -329,8 +367,10 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           lastError = getErrorMessage(error) || null;
         }
       }
+      if (currentSession !== session) return false;
       requestFlashcardsDueRefresh();
       await get().refresh();
+      if (currentSession !== session) return false;
       if (failed > 0) {
         set({
           actionError: i18n.t('flashcards:library.bulkPartialFailure', {
@@ -343,7 +383,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
       }
       return true;
     } finally {
-      set({ bulkBusy: false });
+      if (currentSession === session) set({ bulkBusy: false });
     }
   };
 
@@ -355,6 +395,15 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
 
   return {
     ...initialState,
+
+    setEditDraft: (cardId, draft) => {
+      const current = get().editDrafts;
+      if (!draft && !current.has(cardId)) return;
+      const editDrafts = new Map(current);
+      if (draft) editDrafts.set(cardId, draft);
+      else editDrafts.delete(cardId);
+      set({ editDrafts });
+    },
 
     setSearchInput: (value) => set({ searchInput: value }),
     // 筛选 / 排序在服务端执行：变化后回到第 1 页重新拉取
@@ -517,7 +566,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
       return resetFsrsCardProgress(card.stateId);
     }),
 
-    deleteCard: (cardId) => runMutation(cardId, (card) => deleteAnkiCard(card.id)),
+    deleteCard: (cardId) => runMutation(cardId, deleteCard),
 
     bulkEnqueue: (cardIds) => runBulkMutation(cardIds, async (card) => {
       if (card.enqueued) return;
@@ -531,11 +580,19 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
     }),
 
     bulkMove: (cardIds, deckName) => deckName.trim()
-      ? runBulkMutation(cardIds, (card) => moveAnkiCardToDeck(card, deckName))
+      ? runBulkMutation(cardIds, (card) => {
+        // update_anki_card replaces the whole record. Keep the selected IDs,
+        // but use fresh content if the page changed during the previous write.
+        const latest = get().items.find((item) => item.id === card.id);
+        if (!latest) throw new Error(i18n.t('flashcards:library.cardNotFound'));
+        return moveAnkiCardToDeck(latest, deckName);
+      })
       : Promise.resolve(false),
-    bulkDelete: (cardIds) => runBulkMutation(cardIds, (card) => deleteAnkiCard(card.id)),
+    bulkDelete: (cardIds) => runBulkMutation(cardIds, deleteCard),
 
     createCard: async ({ front, back, tags = [], deckName, noteType, templateId, template, enqueue = true }) => {
+      if (get().creating) return false;
+      const currentSession = session;
       const trimmedFront = front.trim();
       const trimmedBack = back.trim();
       const trimmedDeck = deckName?.trim();
@@ -552,12 +609,8 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
       set({ creating: true, actionError: null });
       try {
         const { ankiApiAdapter } = await import('@/services/ankiApiAdapter');
+        if (currentSession !== session) return false;
         const clozeIndices = isCloze ? extractClozeIndices(trimmedFront) : [];
-        const createNoteKey = () =>
-          typeof globalThis.crypto?.randomUUID === 'function'
-            ? `cloze_${globalThis.crypto.randomUUID()}`
-            : `cloze_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-
         const cardsPayload = isCloze
           ? clozeIndices.length >= 2
             ? (() => {
@@ -622,7 +675,8 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           ...((trimmedDeck || trimmedTemplateId || isCloze)
             ? {
                 options: {
-                  deck_name: trimmedDeck || 'Default',
+                  // Empty is the library's ungrouped deck. "Default" is a named deck.
+                  deck_name: trimmedDeck ?? '',
                   note_type: isCloze ? 'Cloze' : 'Basic',
                   enable_images: false,
                   max_cards_per_source: cardsPayload.length,
@@ -632,40 +686,50 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
               }
             : {}),
         });
-        const savedIds = (
-          response.savedIds?.length
-            ? response.savedIds
-            : response.cardIdMappings?.map((mapping) => mapping.persistedId) ?? []
-        ).filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+        if (currentSession !== session) return false;
+        // Mixed insert/update responses put only newly inserted cards in savedIds.
+        const savedIds = [...new Set([
+          ...(response.savedIds ?? []),
+          ...(response.cardIdMappings ?? []).map((mapping) => mapping.persistedId),
+        ].filter((id) => typeof id === 'string' && id.trim().length > 0))];
         if (savedIds.length === 0) {
           const failure = response.failed?.[0]?.error;
           throw new Error(failure || i18n.t('flashcards:library.create.failed'));
         }
-        let partialEnqueueError: string | null = null;
+        const warnings: string[] = [];
+        const failed = Math.max(response.failed?.length ?? 0, cardsPayload.length - savedIds.length);
+        if (failed > 0) {
+          warnings.push(i18n.t('flashcards:library.bulkPartialFailure', {
+            failed,
+            total: cardsPayload.length,
+            message: response.failed?.[0]?.error || i18n.t('flashcards:library.create.failed'),
+          }));
+        }
         if (enqueue) {
-          // 入队失败不吞：卡已落库，但用户需要知道它还没进复习队列，同时刷新列表并关闭弹窗避免重复提交产生克隆卡
-          try {
-            for (const savedId of savedIds) {
+          // 已落库的卡不能重复创建；即便一张入队失败，也要处理后续兄弟卡。
+          for (const savedId of savedIds) {
+            if (currentSession !== session) return false;
+            try {
               await enqueueAnkiLibraryCard(savedId);
+            } catch (error) {
+              warnings.push(getErrorMessage(error) || i18n.t('flashcards:library.create.queueUnconfirmed'));
             }
-          } catch (enqueueErr) {
-            partialEnqueueError =
-              getErrorMessage(enqueueErr) || i18n.t('flashcards:library.create.failed');
           }
         }
+        if (currentSession !== session) return false;
         requestFlashcardsDueRefresh();
         await get().refresh();
-        if (partialEnqueueError) {
-          set({ actionError: partialEnqueueError });
-        }
+        if (currentSession !== session) return false;
+        if (warnings.length) set({ actionError: [...new Set(warnings)].join(' · ') });
         return true;
       } catch (error) {
+        if (currentSession !== session) return false;
         set({
           actionError: getErrorMessage(error) || i18n.t('flashcards:library.create.failed'),
         });
         return false;
       } finally {
-        set({ creating: false });
+        if (currentSession === session) set({ creating: false });
       }
     },
 
@@ -853,7 +917,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
       const savedIds: string[] = [];
       let refreshedAfterSave = false;
       try {
-        const [{ fileManager }, { invoke }, { ankiApiAdapter }, { parseFlashcardsFromCsv }] =
+        const [{ fileManager }, { invoke }, { ankiApiAdapter }, { parseFlashcardsFromCsv, csvReviewSlots }] =
           await Promise.all([
             import('@/utils/fileManager'),
             import('@tauri-apps/api/core'),
@@ -910,7 +974,13 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           }
         }
 
+        const reviewIds: string[] = [];
         for (const group of groups.values()) {
+          // One new local key per exported sibling group, even when importing the file twice.
+          const noteKeys = new Map<string, string>();
+          for (const { noteGroup } of group.cards) {
+            if (noteGroup && !noteKeys.has(noteGroup)) noteKeys.set(noteGroup, createNoteKey());
+          }
           const cardsPayload = group.cards.map((card) =>
             card.noteType === 'Cloze'
               ? {
@@ -918,6 +988,12 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
                   back: card.back,
                   text: card.front,
                   extra_fields: {
+                    ...(card.noteGroup ? { _note_key: noteKeys.get(card.noteGroup)! } : {}),
+                    ...(card.clozeIndex === 'note'
+                      ? { AnkiCardScope: 'note' }
+                      : card.clozeIndex !== undefined
+                        ? { AnkiCardOrd: String(card.clozeIndex - 1), AnkiCardScope: 'card' }
+                        : {}),
                     Text: card.front,
                     ...(card.back ? { Extra: card.back } : {}),
                     _source_origin: 'csv_import',
@@ -957,6 +1033,8 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
               : response.cardIdMappings?.map((mapping) => mapping.persistedId) ?? []
           ).filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
           savedIds.push(...groupIds);
+          const slots = group.cards.flatMap(csvReviewSlots);
+          reviewIds.push(...groupIds.filter((_, i) => slots[i]));
 
           if (groupIds.length === 0 || response.failed?.length) {
             throw new Error(response.failed?.[0]?.error || i18n.t('flashcards:library.import.csvFailed'));
@@ -969,12 +1047,12 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
           return { status: 'failed' as const, error: message };
         }
 
-        const enqueueResult = await invoke<{ states?: unknown[] } | null>('fsrs_enqueue_cards', {
-          ankiCardIds: savedIds,
-        });
+        const enqueueResult = reviewIds.length
+          ? await invoke<{ states?: unknown[] } | null>('fsrs_enqueue_cards', { ankiCardIds: reviewIds })
+          : null;
         const reviewEnqueued = Array.isArray(enqueueResult?.states)
           ? enqueueResult.states.length
-          : savedIds.length;
+          : reviewIds.length;
 
         requestFlashcardsDueRefresh();
         await get().refresh();
@@ -1005,6 +1083,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
 
     reset: () => {
       requestId += 1;
+      session += 1;
       set({ ...initialState });
     },
   };

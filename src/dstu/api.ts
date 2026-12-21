@@ -397,7 +397,7 @@ export async function create(path: string, options: DstuCreateOptions): Promise<
 
     const isBlobDeduplicatedMedia =
       (options.type === 'image' || options.type === 'file') &&
-      Boolean(result.resourceHash) &&
+      Boolean(result.resourceHash || result.metadata?.contentHash) &&
       !result.name.startsWith('img_') &&
       !result.name.startsWith('file_');
 
@@ -414,17 +414,6 @@ export async function create(path: string, options: DstuCreateOptions): Promise<
         nodeId: result.id,
         isIdAsName,
       });
-    }
-
-    // [FIX-C004] Validate resourceHash presence, log warning but don't block operation
-    // resourceHash is mainly for reference validity check, new resources may not have it
-    if (!result.resourceHash) {
-      console.warn(LOG_PREFIX, 'create() resourceHash 缺失，可能影响引用模式的有效性校验', {
-        nodeId: result.id,
-        name: result.name,
-        type: options.type,
-      });
-      // 不再抛出错误，只记录警告，允许操作继续
     }
 
     logger.success('create', result, Date.now() - startTime);
@@ -568,30 +557,7 @@ export async function rename(path: string, newName: string, expectedName?: strin
       ...(expectedName !== undefined && { expectedName }),
     });
 
-    // [FIX-C004] Validate resourceHash presence, strict check in dev mode
-    if (!result.resourceHash) {
-      console.warn(LOG_PREFIX, 'rename() resourceHash 缺失', {
-        nodeId: result.id,
-        name: result.name,
-        path: result.path,
-      });
-
-      // 开发模式下严格检查，返回错误
-      if (import.meta.env.DEV) {
-        return err(
-          new VfsError(
-            VfsErrorCode.VALIDATION,
-            i18n.t('chat_host:vfs_api.rename_missing_resource_hash', {
-              defaultValue: 'resourceHash 缺失，无法完成资源重命名',
-            }),
-            false,
-            { nodeId: result.id, name: result.name, path: result.path }
-          )
-        );
-      }
-    }
-
-    // [FIX-P1-010] Invalidate cache after rename operation (using unified wrapper)
+    // The rename is committed. The optional reference hash does not indicate success.
     if (result.id) {
       await invalidateCacheWithLogging(result.id, 'rename');
     }
@@ -618,31 +584,7 @@ export async function copy(srcPath: string, dstPath: string): Promise<Result<Dst
       dst: dstPath,
     });
 
-    // [FIX-C004] Validate resourceHash presence, strict check in dev mode
-    if (!result.resourceHash) {
-      console.warn(LOG_PREFIX, 'copy() resourceHash 缺失', {
-        nodeId: result.id,
-        name: result.name,
-        srcPath,
-        dstPath,
-      });
-
-      // 开发模式下严格检查，返回错误
-      if (import.meta.env.DEV) {
-        return err(
-          new VfsError(
-            VfsErrorCode.VALIDATION,
-            i18n.t('chat_host:vfs_api.copy_missing_resource_hash', {
-              defaultValue: 'resourceHash 缺失，无法完成资源复制',
-            }),
-            false,
-            { nodeId: result.id, name: result.name, srcPath, dstPath }
-          )
-        );
-      }
-    }
-
-    // [FIX-CACHE-002] Invalidate cache after successful copy
+    // A copied node may be returned before its optional reference hash exists.
     if (result.id) {
       await invalidateCacheWithLogging(result.id, 'copy');
     }
@@ -917,9 +859,11 @@ export async function restoreMany(paths: string[]): Promise<Result<number>> {
     // 1. 执行批量恢复（先操作后端）
     const result = await invoke<number>('dstu_restore_many', { paths });
 
-    // 2. [FIX-D002] Invalidate cache after operation succeeds
-    // Collect node IDs, use path as fallback if get fails
-    const nodeIds = await collectNodeIdsForInvalidation(paths);
+    // Trash entries already carry their exact source ID. A lookup of each old
+    // trash path after restore is redundant and can no longer find that row.
+    const nodeIds = paths.every(path => /^\/_trash\/[^/]+$/.test(path))
+      ? paths.map(path => path.slice('/_trash/'.length))
+      : await collectNodeIdsForInvalidation(paths);
     if (nodeIds.length > 0) {
       await invalidateMultipleCachesWithLogging(nodeIds, 'restoreMany[post]');
     }

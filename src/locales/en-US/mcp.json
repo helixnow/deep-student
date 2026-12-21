@@ -270,6 +270,8 @@
     "index_status": "Index Status",
     "learner_profile_get": "Get Learner Profile",
     "learner_profile_update": "Update Learner Profile",
+    "study_evidence": "Verify Study Evidence",
+    "study_publish": "Save or Withdraw Study Findings",
     "memory_rule_list": "List Interaction Rules",
     "memory_rule_upsert": "Save Interaction Rule",
     "memory_rule_remove": "Remove Interaction Rule",

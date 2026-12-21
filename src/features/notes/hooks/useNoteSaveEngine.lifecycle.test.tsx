@@ -59,6 +59,117 @@ afterEach(() => {
 });
 
 describe('note save ownership', () => {
+  it('retains the entire note after an explicit conflict restore fails and ignores other windows', async () => {
+    const fail = vi.fn(async (_text: string): Promise<void> => {
+      throw Object.assign(new Error('offline'), { isNonRetryable: true });
+    });
+    const hook = mount(fail, 'main');
+    const other = mount();
+    hook.lifecycleApiRef.current = {
+      getCrepe: () => null, isDocumentWindowed: () => true,
+      getMarkdown: () => 'restored', getFullMarkdown: () => 'restored\n\nhidden tail',
+    } as unknown as CrepeEditorApi;
+    await act(async () => {
+      const detail = { noteId, content: 'restored', force: true, windowId: 'window' };
+      window.dispatchEvent(new CustomEvent('notes:external-updated', { detail }));
+      window.dispatchEvent(new CustomEvent('notes:request-save', { detail }));
+      await hook.result.current.inFlightSaveRef.current?.catch(() => {});
+    });
+    expect(hook.result.current.recoveryDraft?.markdown).toBe('restored\n\nhidden tail');
+    expect(hook.result.current.isCurrentNoteDirty()).toBe(true);
+    expect(other.result.current.contentRef.current).toBe('A');
+    expect(other.onSave).not.toHaveBeenCalled();
+    fail.mockResolvedValue(undefined);
+    await act(async () => { await hook.result.current.handleManualSave(); });
+    expect(fail.mock.calls).toEqual([['restored'], ['restored']]);
+    expect(hook.result.current.isCurrentNoteDirty()).toBe(false);
+  });
+
+  it('keeps a failed restore of an empty version through an external refresh until retry', async () => {
+    const save = vi.fn(async (_text: string) => {}).mockRejectedValueOnce(
+      Object.assign(new Error('offline'), { isNonRetryable: true }),
+    );
+    const hook = mount(save);
+    await act(async () => {
+      const detail = { noteId, content: '', force: true };
+      window.dispatchEvent(new CustomEvent('notes:external-updated', { detail }));
+      window.dispatchEvent(new CustomEvent('notes:request-save', { detail }));
+      await hook.result.current.inFlightSaveRef.current?.catch(() => {});
+    });
+    hook.rerender({ noteId, initialContent: 'late data', onSave: save });
+    expect(hook.result.current.contentRef.current).toBe('');
+    act(() => {
+      window.dispatchEvent(new CustomEvent('notes:external-updated', {
+        detail: { noteId, content: 'external change' },
+      }));
+    });
+    expect(hook.result.current.contentRef.current).toBe('');
+    expect(hook.result.current.saveStatus).toBe('failed');
+    await act(async () => { await hook.result.current.handleManualSave(); });
+    expect(save.mock.calls).toEqual([[''], ['']]);
+    expect(hook.result.current.isCurrentNoteDirty()).toBe(false);
+  });
+
+  it.each(['A', 'A\n'])('drops the superseded debounce and its crash draft after undo to %j', async baseline => {
+    const hook = mount();
+    hook.edit('mistake');
+    await tick(450);
+    hook.edit(baseline);
+    await tick(1600);
+    expect(hook.onSave).not.toHaveBeenCalled();
+    expect(hook.result.current.isCurrentNoteDirty()).toBe(false);
+    expect(invoke).toHaveBeenCalledWith('notes_state_delete', expect.anything());
+  });
+
+  it('commits a normalized undo when the change it undoes is already being written', async () => {
+    let finish!: () => void;
+    const save = vi.fn(async (_text: string) => {}).mockImplementationOnce(() =>
+      new Promise<void>(resolve => { finish = resolve; }));
+    const hook = mount(save);
+    hook.edit('mistake');
+    await tick(1500);
+    hook.edit('A\n');
+    await act(async () => { finish(); await hook.result.current.inFlightSaveRef.current; });
+    await tick(1600);
+    expect(save.mock.calls).toEqual([['mistake'], ['A\n']]);
+    expect(hook.result.current.isCurrentNoteDirty()).toBe(false);
+  });
+
+  it('cleans an earlier checkpoint when a newer manual save wins before the next checkpoint', async () => {
+    const hook = mount();
+    hook.edit('unfinished');
+    await tick(450);
+    hook.edit('complete');
+    await act(async () => { await hook.result.current.handleManualSave(); });
+    expect(hook.onSave.mock.calls).toEqual([['complete']]);
+    expect(invoke).toHaveBeenCalledWith('notes_state_delete', expect.anything());
+  });
+
+  it('does not let delayed first-note callbacks replace another note or cancel its autosave', async () => {
+    const hook = mount();
+    const late = hook.result.current;
+    const second = vi.fn(async (_text: string) => {});
+    hook.switchTo('note_2', second);
+    hook.edit('second edited');
+    act(() => { late.handleDocumentChange(); late.handleChange('first delayed'); });
+    await tick(1600);
+    expect(hook.result.current.contentRef.current).toBe('second edited');
+    expect(second.mock.calls).toEqual([['second edited']]);
+    expect(hook.onSave).not.toHaveBeenCalled();
+  });
+
+  it('keeps one recoverable checkpoint for a failed autosave including its previous text', async () => {
+    const hook = mount(vi.fn(async (_text: string): Promise<void> => {
+      throw Object.assign(new Error('offline'), { isNonRetryable: true });
+    }));
+    hook.edit('recover this');
+    await tick(1600);
+    const keys = vi.mocked(invoke).mock.calls.flatMap(([command, args]) =>
+      command === 'notes_state_put' ? [(args as { request: { key: string } }).request.key] : []);
+    expect(new Set(keys).size).toBe(1);
+    expect(hook.result.current.recoveryDraft?.previousMarkdown).toBe('A');
+  });
+
   it('protects a literal source-mode newline on window close until it has been saved', async () => {
     const hook = mount();
     hook.sourceModeRef.current = true;

@@ -216,6 +216,7 @@ function getCommandMatchScore(command: Command, query: string): number {
 
 class CommandRegistry implements ICommandRegistry {
   private commands: Map<string, Command> = new Map();
+  private running = new Set<Command>();
   private listeners: Set<CommandChangeListener> = new Set();
   private shortcutMap: Map<string, string> = new Map(); // shortcut -> 默认命令 id（最高优先级）
   private shortcutIndex: Map<string, Set<string>> = new Map(); // shortcut -> command ids
@@ -280,8 +281,10 @@ class CommandRegistry implements ICommandRegistry {
 
     this.notifyListeners();
 
-    // 返回注销函数
-    return () => this.unregister(command.id);
+    // 旧注册者可能在同 ID 的新命令挂载之后才卸载。
+    return () => {
+      if (this.commands.get(command.id) === command) this.unregister(command.id);
+    };
   }
 
   /**
@@ -430,17 +433,24 @@ class CommandRegistry implements ICommandRegistry {
    * 执行命令
    */
   async execute(id: string, deps: DependencyResolver): Promise<void> {
+    await this.tryExecute(id, deps);
+  }
+
+  /** 面板只在执行成功后关闭并记录历史。保留 execute 的 Promise<void> 契约。 */
+  async tryExecute(id: string, deps: DependencyResolver): Promise<boolean> {
     const command = this.commands.get(id);
     if (!command) {
       deps.showNotification('error', i18next.t('command_palette:error.command_not_found'));
       throw new Error(`[CommandRegistry] 命令 "${id}" 不存在`);
     }
 
-    // 检查是否启用
-    if (command.isEnabled && !command.isEnabled(deps)) {
+    if (this.running.has(command)) return false;
+    // Global plugin commands also run from menus without an active view.
+    const outsideView = command.visibleInViews?.length && !command.visibleInViews.includes(deps.getCurrentView());
+    if (outsideView || (command.isEnabled && !command.isEnabled(deps))) {
       console.warn(`[CommandRegistry] 命令 "${id}" 当前不可用`);
       deps.showNotification('warning', i18next.t('command_palette:notifications.command_not_available'));
-      return;
+      return false;
     }
 
     // 危险操作确认
@@ -449,18 +459,17 @@ class CommandRegistry implements ICommandRegistry {
       console.warn(`[CommandRegistry] 命令 "${id}" 需要确认`);
     }
 
+    this.running.add(command);
     try {
       const result = await command.execute(deps);
-      console.log(`[CommandRegistry] 执行命令: ${id}`);
-
-      // 处理执行结果
       if (result && typeof result === 'object' && 'success' in result) {
-        if (!result.success && result.message) {
-          deps.showNotification('error', result.message);
-        } else if (result.success && result.message) {
-          deps.showNotification('success', result.message);
+        if (!result.success) {
+          deps.showNotification('error', result.message || i18next.t('command_palette:error.execute_failed'));
+          return false;
         }
+        if (result.message) deps.showNotification('success', result.message);
       }
+      return true;
     } catch (error: unknown) {
       console.error(`[CommandRegistry] 命令 "${id}" 执行失败:`, error);
       const detail = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
@@ -470,6 +479,8 @@ class CommandRegistry implements ICommandRegistry {
         detail ? `${baseMessage}: ${detail}` : baseMessage,
       );
       throw error;
+    } finally {
+      this.running.delete(command);
     }
   }
 

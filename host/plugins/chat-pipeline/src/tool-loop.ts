@@ -1,5 +1,7 @@
 /** tool_loop.rs:468–2510 — execute_with_tools: one frozen request per round, same future for all rounds. */
 import type { WindowRef } from '../../../kernel/api.ts';
+import type { PipelinePersistence } from './incremental-persistence.ts';
+import { projectToolDelivery, type EvidenceAuthority } from './tool-evidence.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { ChatV2Error, type ChatV2Emitter, type TokenUsage, type WaitingUserToolReason } from '../../chat/api.ts';
 import {
@@ -73,6 +75,8 @@ export interface ToolFaceBaselineStore {
 
 /** Owner-provided pieces of one round. Each one is a real owner call; none is replaced by L03 logic. */
 export interface ToolLoopDependencies {
+  persistence?: Pick<PipelinePersistence, 'checkRequestTarget'>;
+  evidence?: EvidenceAuthority;
   llm: LLMManager;
   streamEvents: LlmStreamEvents;
   model2: LlmModel2Streaming;
@@ -564,15 +568,26 @@ export class ToolLoop {
       for (const [key, value] of llmContext) context[key] = value as JsonValue;
       context.deepseek_web_tools_disabled = ctx.options.disableTools ?? false;
       const foldedMessages = foldHistoricalBrowserSnapshots(messages);
-      const history = foldedMessages.map(messageForModel2);
       const idle = loadStreamIdleConfig(this.deps.readSetting, needsExtendedFirstTokenWindow(enableThinking, foldedMessages, wrapConfig));
       const hasPartial = () => adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '';
       const hasOutput = () => hasPartial() || adapter.hasPreparingBlocks() || adapter.hasToolCalls();
-      const call = async (): Promise<StandardModel2Output> => {
+      const checkDispatch = () => {
         ensureActive();
+        // Configuration, tool rounds and reconnect delays can all outlive
+        // the original prompt. A withdrawn request is not an LLM failure.
+        ctx.checkHistory?.();
+        this.deps.persistence?.checkRequestTarget(ctx);
+      };
+      const call = async (): Promise<StandardModel2Output> => {
+        const delivery = projectToolDelivery(foldedMessages, {
+          authority: this.deps.evidence, sessionId: ctx.sessionId, initial: ctx.studyContextResolution,
+          memoryEnabled: ctx.options.memoryEnabled,
+        });
+        const history = delivery.messages.map(messageForModel2);
         const outcome = await runStreamWithWatchdog({
           cancellation: requestSignal,
-          start: abandoned => this.deps.model2.callUnifiedModel2Stream({ context, chatHistory: history, subject: '',
+          start: abandoned => this.deps.model2.callUnifiedModel2Stream({ context, chatHistory: history,
+            ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}), subject: '',
             ...(sharedWith ? { desktopScope: sharedWith.scope } : {}),
             enableChainOfThought: true, enableThinking, taskContext: 'chat_v2', sink: sinkUntilAbandoned(outlet, abandoned),
             streamEvent, messageId: ctx.assistantMessageId, traceId: null, window: this.deps.window, disableTools: true,
@@ -606,6 +621,7 @@ export class ToolLoop {
       const roundStarted = performance.now();
       let result: { ok: true; value: StandardModel2Output } | { ok: false; error: unknown };
       try {
+        checkDispatch();
         try { result = { ok: true, value: await call() }; }
         catch (error) { ensureActive(); result = { ok: false, error }; }
         ensureActive();
@@ -625,6 +641,7 @@ export class ToolLoop {
             this.deps.streamEvents.unregisterStreamHooksIfOwner(streamEvent, hooks);
             adapter.resetStreamState();
             this.deps.streamEvents.registerStreamHooks(streamEvent, hooks);
+            checkDispatch();
             try { result = { ok: true, value: await call() }; }
             catch (error) { ensureActive(); result = { ok: false, error }; }
             ensureActive();

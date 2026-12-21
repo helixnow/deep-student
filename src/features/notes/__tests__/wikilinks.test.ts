@@ -399,3 +399,25 @@ describe('wikilinks', () => {
     }
   });
 });
+
+describe('matching the note link service', () => {
+  it('prefers a direct folder over its suffix, requires absolute paths and resolves title extensions', () => {
+    const index = createWikiLinkIndex([
+      { id: 'note_a', title: '代数', path: '/去年/数学/note_a' },
+      { id: 'note_b', title: '代数', path: '/数学/note_b' },
+      { id: 'note_c', title: '平面', path: '/今年/数学/note_c' },
+    ]);
+    expect(index.resolve('数学/代数.md')).toMatchObject({ noteId: 'note_b', ambiguous: false });
+    expect(index.resolve('/数学/平面').noteId).toBeNull();
+    expect(index.resolve('数学/平面').noteId).toBe('note_c');
+    expect(index.resolve('平面.md').noteId).toBe('note_c');
+  });
+
+  it('does not send a missing explicit ID to a title or alias of the same name', () => {
+    const index = createWikiLinkIndex([
+      { id: 'note_other', title: 'note_CaSe123456', aliases: ['note_case123456'] },
+    ]);
+    expect(index.resolve('note_CaSe123456').noteId).toBeNull();
+    expect(index.resolve('note_case123456').noteId).toBeNull();
+  });
+});

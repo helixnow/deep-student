@@ -16,7 +16,7 @@ import {
   consumePendingTypeToEditChar,
   useMindMapKeyboard,
 } from '../useMindMapKeyboard';
-import { setMindMapPreferences } from '../../utils/mindmapPreferences';
+import { getMindMapPreferences, setMindMapPreferences } from '../../utils/mindmapPreferences';
 import type { MindMapDocument } from '../../types';
 
 function createSampleDoc(): MindMapDocument {
@@ -132,6 +132,95 @@ describe('useMindMapKeyboard flow upgrades', () => {
     pending.forEach((cb) => cb(16));
   }
 
+  it('accepts shortcuts from the focused canvas shell, but ignores its toolbar and other shells', () => {
+    const store = setupStore({ selection: [], focusedNodeId: null });
+    render(
+      <MindMapStoreContext.Provider value={store}>
+        <div className="mindmap-container" data-testid="own-shell" tabIndex={-1}>
+          <button type="button">Toolbar</button>
+          <KeyboardCanvasHarness />
+        </div>
+        <div className="mindmap-container" data-testid="other-shell" tabIndex={-1} />
+      </MindMapStoreContext.Provider>,
+    );
+    const shell = screen.getByTestId('own-shell');
+    shell.focus();
+    fireEvent.keyDown(shell, { key: 'a', ctrlKey: true });
+    expect(store.getState().selection).toContain('n1_1');
+    fireEvent.keyDown(screen.getByRole('button'), { key: 'Delete' });
+    fireEvent.keyDown(screen.getByTestId('other-shell'), { key: 'Delete' });
+    expect(store.getState().document.root.children).toHaveLength(2);
+    fireEvent.keyDown(shell, { key: 'Delete' });
+    expect(store.getState().document.root.children).toHaveLength(0);
+  });
+
+  it('routes only the save shortcut from a toolbar button to its own document', () => {
+    const saveFirst = vi.fn().mockResolvedValue(true);
+    const saveSecond = vi.fn().mockResolvedValue(true);
+    const first = setupStore({ save: saveFirst });
+    const second = setupStore({ save: saveSecond });
+    render(
+      <>
+        <MindMapStoreContext.Provider value={first}>
+          <div className="mindmap-container">
+            <div className="mm-toolbar">
+              <button type="button">Structure</button>
+              <input aria-label="Title" />
+            </div>
+            <KeyboardCanvasHarness />
+          </div>
+        </MindMapStoreContext.Provider>
+        <MindMapStoreContext.Provider value={second}>
+          <div className="mindmap-container">
+            <div className="mm-toolbar"><button type="button">Style</button></div>
+            <KeyboardCanvasHarness />
+          </div>
+        </MindMapStoreContext.Provider>
+      </>,
+    );
+    const structure = screen.getByRole('button', { name: 'Structure' });
+    structure.focus();
+    expect(fireEvent.keyDown(structure, { key: 's', metaKey: true })).toBe(false);
+    expect(saveFirst).toHaveBeenCalledOnce();
+    expect(saveSecond).not.toHaveBeenCalled();
+    fireEvent.keyDown(structure, { key: 'Delete' });
+    expect(first.getState().document.root.children).toHaveLength(2);
+    expect(fireEvent.keyDown(structure, { key: 's', ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(screen.getByRole('textbox'), { key: 's', ctrlKey: true })).toBe(true);
+    const style = screen.getByRole('button', { name: 'Style' });
+    style.focus();
+    expect(fireEvent.keyDown(style, { key: 's', ctrlKey: true })).toBe(false);
+    expect(saveSecond).toHaveBeenCalledOnce();
+    expect(saveFirst).toHaveBeenCalledOnce();
+  });
+
+  it.each(['mm-canvas-touch-actions', 'mm-canvas-breadcrumb', 'mm-touch-location'])(
+    'leaves native button activation and tabbing intact in %s',
+    (className) => {
+      const save = vi.fn().mockResolvedValue(true);
+      const store = setupStore({ save });
+      const { container } = render(
+        <MindMapStoreContext.Provider value={store}>
+          <KeyboardCanvasHarness />
+        </MindMapStoreContext.Provider>,
+      );
+      const controls = document.createElement('div');
+      controls.className = className;
+      const button = document.createElement('button');
+      controls.appendChild(button);
+      container.firstElementChild!.appendChild(controls);
+      button.focus();
+      for (const key of ['Enter', ' ', 'Tab']) {
+        expect(fireEvent.keyDown(button, { key })).toBe(true);
+      }
+      expect(fireEvent.keyDown(button, { key: 'Tab', shiftKey: true })).toBe(true);
+      expect(store.getState().history.past).toHaveLength(0);
+      expect(store.getState().editingNodeId).toBeNull();
+      expect(fireEvent.keyDown(button, { key: 's', metaKey: true })).toBe(false);
+      expect(save).toHaveBeenCalledOnce();
+    },
+  );
+
   it('passes Space through in non-recite mode for canvas pan hand instead of editing', () => {
     const store = setupStore();
     render(
@@ -241,6 +330,33 @@ describe('useMindMapKeyboard flow upgrades', () => {
 
     expect(imeEvent.defaultPrevented).toBe(false);
     expect(store.getState().editingNodeId).toBe('n1');
+  });
+
+  it('keeps classic branch focus on repeated Mod+] and returns one parent per Mod+[', () => {
+    const { keymap } = getMindMapPreferences();
+    setMindMapPreferences({ keymap: 'classic' });
+    try {
+      const store = setupStore();
+      render(
+        <MindMapStoreContext.Provider value={store}>
+          <KeyboardCanvasHarness />
+        </MindMapStoreContext.Provider>,
+      );
+      fireEvent.keyDown(document.body, { key: ']', metaKey: true });
+      expect(store.getState().viewRootId).toBe('n1');
+      act(() => store.setState({ focusedNodeId: 'n1_1', selection: ['n1_1'] }));
+      fireEvent.keyDown(document.body, { key: ']', metaKey: true });
+      expect(store.getState().viewRootId).toBe('n1_1');
+      fireEvent.keyDown(document.body, { key: ']', ctrlKey: true });
+      expect(store.getState().viewRootId).toBe('n1_1');
+      fireEvent.keyDown(document.body, { key: '[', ctrlKey: true });
+      expect(store.getState().viewRootId).toBe('n1');
+      expect(store.getState().selection).toEqual(['n1_1']);
+      fireEvent.keyDown(document.body, { key: '[', metaKey: true });
+      expect(store.getState().viewRootId).toBeNull();
+    } finally {
+      setMindMapPreferences({ keymap });
+    }
   });
 
   it('toggles node collapse/expand with Mod+/', () => {

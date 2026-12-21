@@ -89,8 +89,11 @@ const EXPLANATION_REMARK_PLUGINS = [makeExplanationMediaRefPlugin()];
 
 interface Props {
   questionId: string;
+  updatedAt?: string;
   explanation?: string | null;
   aiFeedback?: string | null;
+  /** A paper can show an older explanation while the write target already has one. */
+  writeTargetExplanation?: string;
   defaultExpanded?: boolean;
   /** Historical practice snapshots must not be replaced by live explanations. */
   allowExplanationWrite?: boolean;
@@ -111,8 +114,10 @@ function escapeBareMathAsterisks(markdown: string): string {
 /** Mount with the question ID as key so a stream can never appear on another question. */
 export function QuestionExplanation({
   questionId,
+  updatedAt,
   explanation,
   aiFeedback,
+  writeTargetExplanation,
   defaultExpanded = false,
   allowExplanationWrite = true,
   onRefreshQuestion,
@@ -239,7 +244,9 @@ export function QuestionExplanation({
                   {allowExplanationWrite && onRefreshQuestion && !ai.state.isGrading && !ai.state.error && !ai.state.cancelled && (
                     <AiExplanationWriteButton
                       questionId={questionId}
-                      explanation={canonical}
+                      updatedAt={updatedAt}
+                      onConflict={() => onRefreshQuestion(questionId)}
+                      explanation={writeTargetExplanation ?? canonical}
                       aiText={feedback}
                       onWritten={async () => {
                         await onRefreshQuestion(questionId);

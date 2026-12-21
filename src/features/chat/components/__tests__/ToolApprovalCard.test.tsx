@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ToolApprovalCard, type ApprovalRequestData } from '../ToolApprovalCard';
 
 vi.mock('@/mcp/builtinMcpServer', () => ({
@@ -26,12 +26,6 @@ const baseRequest: ApprovalRequestData = {
   description: 'test description',
   timeoutSeconds: 60,
   resolvedStatus: 'approved',
-};
-
-const pendingRequest: ApprovalRequestData = {
-  ...baseRequest,
-  toolCallId: 'call-pending',
-  resolvedStatus: undefined,
 };
 
 describe('ToolApprovalCard', () => {
@@ -64,8 +58,46 @@ describe('ToolApprovalCard', () => {
   });
 
   describe('reject reason flow', () => {
+    let pendingRequest: ApprovalRequestData;
+
     beforeEach(() => {
       vi.clearAllMocks();
+      pendingRequest = { ...baseRequest, toolCallId: 'call-pending', resolvedStatus: undefined };
+    });
+
+    it('keeps a pending decision locked across remount and permits retry only after failure', async () => {
+      let fail!: (error: Error) => void;
+      invokeMock.mockImplementationOnce(() => new Promise<never>((_, reject) => { fail = reject; }));
+      const card = <ToolApprovalCard request={pendingRequest} sessionId="return" />;
+      const first = render(card);
+      const approve = () => screen.getByRole('button', { name: '本次允许' });
+      fireEvent.click(approve());
+      first.unmount();
+      render(card);
+      expect(approve()).toBeDisabled();
+      fireEvent.click(approve());
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+      await act(async () => fail(new Error('offline')));
+      expect(approve()).toBeEnabled();
+      await act(async () => { fireEvent.click(approve()); });
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('isolates consecutive sessions with the same call ID even if an older reply succeeds late', async () => {
+      let finish!: () => void;
+      invokeMock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      const { rerender } = render(<ToolApprovalCard request={pendingRequest} sessionId="first" />);
+      const first = screen.getByRole('button', { name: '本次允许' });
+      fireEvent.click(first);
+      const next = { ...pendingRequest, arguments: { foo: 'next' } };
+      rerender(<ToolApprovalCard request={next} sessionId="second" />);
+      await act(async () => finish());
+      expect(screen.getByRole('button', { name: '本次允许' })).toBeEnabled();
+      fireEvent.click(first);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '本次允许' })); });
+      expect(invokeMock).toHaveBeenLastCalledWith('chat_v2_tool_approval_respond',
+        expect.objectContaining({ sessionId: 'second', arguments: next.arguments }));
     });
 
     it('opens inline reason input on reject click without sending', () => {

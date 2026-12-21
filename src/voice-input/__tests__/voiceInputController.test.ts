@@ -45,6 +45,83 @@ function createProvider(result: { text: string }): VoiceInputProvider {
 }
 
 describe('voice input controller', () => {
+  it.each(['stop', 'transcribe', 'reject'])(
+    'discards a cancelled %s result and leaves a new recording alone', async stage => {
+      const target = createTarget();
+      const notifications = { show: vi.fn() };
+      let finish!: () => void;
+      const gate = new Promise<void>(resolve => { finish = resolve; });
+      const transcribeOnce = vi.fn(async () => {
+        await gate;
+        if (stage === 'reject') throw new Error('Network error');
+        return { text: 'cancelled transcript', providerId: 'siliconflow', model: 'asr' };
+      });
+      const controller = createVoiceInputController({
+        config: defaultConfig, notifications, getActiveTarget: () => target,
+        getProvider: () => ({ id: 'siliconflow', transcribeOnce }),
+        createRecorderSession: async () => ({
+          cancel: vi.fn(),
+          stop: async () => {
+            if (stage === 'stop') await gate;
+            return { blob: new Blob(['audio']), mimeType: 'audio/webm', durationMs: 500 };
+          },
+        }),
+      });
+      await controller.startHoldRecording();
+      const stopping = controller.stopHoldRecording();
+      await Promise.resolve();
+      expect(controller.getSnapshot().phase).toBe('transcribing');
+      controller.handleHotkeyKeyDown(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await controller.toggleRecording();
+      finish();
+      await stopping;
+      const phase = controller.getSnapshot().phase;
+      await controller.cancelRecording();
+      expect(transcribeOnce).toHaveBeenCalledTimes(stage === 'stop' ? 0 : 1);
+      expect(phase).toBe('recording');
+      expect(target.insertTranscript).not.toHaveBeenCalled();
+      expect(appendVoiceInputHistoryEntryMock).not.toHaveBeenCalledWith(
+        expect.objectContaining({ text: 'cancelled transcript' })
+      );
+      expect(notifications.show).not.toHaveBeenCalled();
+    }
+  );
+
+  it('lets a second toggle cancel pending microphone access', async () => {
+    let grant!: () => void;
+    const cancel = vi.fn();
+    const controller = createVoiceInputController({
+      config: defaultConfig, getActiveTarget: createTarget,
+      getProvider: () => createProvider({ text: 'late' }),
+      createRecorderSession: () => new Promise(resolve => {
+        grant = () => resolve({ stop: vi.fn(), cancel });
+      }),
+    });
+    const pending = controller.toggleRecording();
+    await controller.toggleRecording();
+    grant();
+    await pending;
+    const phase = controller.getSnapshot().phase;
+    await controller.cancelRecording();
+    expect(phase).toBe('idle');
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes a provider timeout from the capture duration limit', async () => {
+    const target = createTarget();
+    const show = vi.fn();
+    const controller = createVoiceInputController({
+      config: defaultConfig, notifications: { show }, getActiveTarget: () => target,
+      getProvider: () => ({
+        id: 'siliconflow',
+        transcribeOnce: vi.fn().mockRejectedValue({ message: '{"code":"timeout"}' }),
+      }),
+    });
+    await controller.applyTranscript({ blob: new Blob(['a']), mimeType: 'audio/webm', durationMs: 200 });
+    expect(show).toHaveBeenCalledWith('error', 'network-failed');
+    expect(target.insertTranscript).not.toHaveBeenCalled();
+  });
+
   it.each(['permission', 'recording', 'stop'])(
     'keeps the original ASR settings if the assignment changes during %s',
     async phase => {

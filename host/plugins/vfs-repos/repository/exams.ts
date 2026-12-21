@@ -2,8 +2,9 @@
 import { logDebug, logError, logWarn } from './logger.ts';
 import { nanoid } from 'nanoid';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
-import type { QbankExamCascade } from '../../qbank/api.ts';
+import { parseRfc3339 } from '../../../platform/time/index.ts';
 import { jsonNumberToRawJSON, objectLastWins, parseJsonDocument, type JsonNode } from '../../../platform/util/portable.ts';
+import type { QbankExamCascade } from '../../qbank/api.ts';
 import {
   VfsRepositoryError,
   type ExamRepository,
@@ -717,7 +718,6 @@ export class ExamRepo implements ExamRepository {
       const now = utcTimestamp();
       const batch = `exam_delete_${nanoid(16)}`;
       conn.exec('SAVEPOINT qbank_delete_exam');
-      let failure: unknown = null;
       try {
         const updated = conn.run(
           'UPDATE exam_sheets SET deleted_at = ?1, updated_at = ?1, deletion_batch=?3 WHERE id = ?2 AND deleted_at IS NULL',
@@ -737,18 +737,17 @@ export class ExamRepo implements ExamRepository {
           conn.run(`UPDATE questions SET deleted_at=?1,updated_at=?1,deletion_batch=?3
             WHERE exam_id=?2 AND deleted_at IS NULL`, [now, examId, batch]);
           this.qbankCascade().softDeleteForExamWithConn(conn, examId, now, batch);
-          conn.run(`UPDATE folder_items SET deleted_at=?1,updated_at=?1
-            WHERE item_type='exam' AND item_id=?2 AND deleted_at IS NULL`,
-          [Date.now(), examId]);
+          conn.run(`UPDATE folder_items SET deleted_at=?1,updated_at=?2
+            WHERE item_type='exam' AND item_id=?3 AND deleted_at IS NULL`,
+          [now, Date.now(), examId]);
         }
-      } catch (error) { failure = error; }
-
-      if (failure !== null) {
+        // RELEASE is also the commit when this is the outermost savepoint.
+        conn.exec('RELEASE qbank_delete_exam');
+      } catch (failure) {
         try { conn.exec('ROLLBACK TO qbank_delete_exam; RELEASE qbank_delete_exam'); }
         catch (error) { logWarn('[VFS::ExamRepo] delete exam rollback failed:', error); }
         throw failure;
       }
-      conn.exec('RELEASE qbank_delete_exam');
     });
   }
 
@@ -829,36 +828,48 @@ export class ExamRepo implements ExamRepository {
       const now = utcTimestamp();
       const savepoint = `restore_exam_${sanitizeSavepointSuffix(examId)}`;
       conn.exec(`SAVEPOINT ${savepoint}`);
-      let failure: unknown = null;
       try {
         const batchRow = conn.get<Row>(
           'SELECT deletion_batch,deleted_at FROM exam_sheets WHERE id=?1', [examId]);
         if (batchRow === undefined) throw databaseMessage('query returned no rows');
-        const batch = optionalText(batchRow.deletion_batch);
+        const batchId = optionalText(batchRow.deletion_batch);
+        const batch = batchId?.trim() ? batchId : null;
         const deletedAt = optionalText(batchRow.deleted_at);
+        const deletionTime = deletedAt ? parseRfc3339(deletedAt) : null;
+        const stamp = deletionTime ? deletedAt : null;
 
         const updated = conn.run(
           'UPDATE exam_sheets SET deleted_at = NULL, deletion_batch=NULL, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NOT NULL',
           [now, examId]).changes;
         if (updated === 0) throw notFound('ExamSheet', examId);
 
-        conn.run(`UPDATE folder_items SET deleted_at = NULL, updated_at = ?1
-          WHERE item_type = 'exam' AND item_id = ?2 AND deleted_at IS NOT NULL`,
-        [Date.now(), examId]);
+        // Prefer the current mount (including a parent restore), then this deletion's
+        // exact stamp. Older direct deletes wrote epoch milliseconds to both columns,
+        // while a folder cascade stamps its members before deleting the exam.
+        conn.run(`UPDATE folder_items SET deleted_at = NULL, updated_at = ?1, cached_path = NULL
+          WHERE item_type = 'exam' AND item_id = ?2 AND deleted_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM folder_items WHERE item_id = ?2 AND deleted_at IS NULL)
+            AND CASE
+              WHEN EXISTS (SELECT 1 FROM folder_items WHERE item_type = 'exam' AND item_id = ?2 AND deleted_at = ?3)
+                THEN deleted_at = ?3
+              WHEN typeof(updated_at) = 'integer' AND deleted_at = CAST(updated_at AS TEXT)
+                THEN updated_at >= ?4
+              ELSE deleted_at = (SELECT deleted_at FROM folders WHERE id = folder_items.folder_id)
+            END`,
+        [Date.now(), examId, stamp, deletionTime?.millis ?? null]);
 
+        // Only pre-batch rows on both sides can use the exact legacy timestamp.
         conn.run(`UPDATE questions SET deleted_at = NULL, deletion_batch=NULL, updated_at = ?1
           WHERE exam_id = ?2 AND deleted_at IS NOT NULL
-            AND ((?3 IS NOT NULL AND deletion_batch=?3) OR (?3 IS NULL AND deleted_at=?4))`,
-        [now, examId, batch, deletedAt]);
+            AND (deletion_batch=?3 OR (deletion_batch IS NULL AND deleted_at=?4))`,
+        [now, examId, batch, batchRow.deletion_batch === null ? stamp : null]);
         this.qbankCascade().restoreForExamWithConn(conn, examId, now, batch);
-      } catch (error) { failure = error; }
-
-      if (failure !== null) {
+        conn.exec(`RELEASE ${savepoint}`);
+      } catch (failure) {
         try { conn.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`); }
         catch (error) { logWarn('[VFS::ExamRepo] restore exam rollback failed:', error); }
         throw failure;
       }
-      conn.exec(`RELEASE ${savepoint}`);
     });
   }
 
@@ -1015,28 +1026,9 @@ export class ExamRepo implements ExamRepository {
   }
 
   deleteExamSheetWithFolderItem(conn: SqlExecutor, examId: string): void {
-    databaseResult(() => {
-      const nowStr = utcTimestamp();
-      const nowMs = Date.now();
-      const savepoint = `delete_exam_${sanitizeSavepointSuffix(examId)}`;
-      conn.exec(`SAVEPOINT ${savepoint}`);
-      let failure: unknown = null;
-      try {
-        conn.run(`UPDATE questions SET deleted_at = ?1, updated_at = ?1
-          WHERE exam_id = ?2 AND deleted_at IS NULL`, [nowStr, examId]);
-        this.deleteExamSheet(conn, examId);
-        conn.run(`UPDATE folder_items SET deleted_at = ?1, updated_at = ?2
-          WHERE item_type = 'exam' AND item_id = ?3 AND deleted_at IS NULL`,
-        [nowStr, nowMs, examId]);
-      } catch (error) { failure = error; }
-
-      if (failure !== null) {
-        try { conn.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`); }
-        catch (error) { logWarn('[VFS::ExamRepo] delete exam with folder item rollback failed:', error); }
-        throw failure;
-      }
-      conn.exec(`RELEASE ${savepoint}`);
-    });
+    // Only the exam cascade can distinguish live questions from earlier deletions.
+    // It also soft-deletes the folder item in the same savepoint.
+    this.deleteExamSheet(conn, examId);
   }
 
   listExamSheetsByFolder(conn: SqlExecutor, folderId: string | null, limit: number,

@@ -262,15 +262,25 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
         setTopicText('');
       }
     }
-    if (getUnicodeCharCount(newValue) <= ESSAY_MAX_CHARS) {
+    // 旧草稿或采纳修改后本就超长时，允许逐步删减，不能连带删掉更多原文。
+    const previousLimit = safeInputText.length > ESSAY_MAX_CHARS
+      ? Math.max(ESSAY_MAX_CHARS, getUnicodeCharCount(safeInputText))
+      : ESSAY_MAX_CHARS;
+    const overflow = newValue.length > previousLimit ? getUnicodeCharCount(newValue) - previousLimit : 0;
+    if (overflow <= 0) {
       setInputText(newValue);
       return;
     }
-    // 超限：按 Unicode 字符截断到上限，并提示（无论此前是否已满）
-    const truncated = Array.from(newValue).slice(0, ESSAY_MAX_CHARS).join('');
-    setInputText(truncated);
-    notifyCharLimit(truncated !== (inputText ?? ''));
-  }, [setInputText, notifyCharLimit, inputText, setTopicText, t, topicText]);
+    // 中间粘贴或替换选区时，光标后的内容属于原稿。只从本次插入末尾扣除超限的
+    // 码点，保留后文和光标；selectionEnd / setRangeText 使用 UTF-16 下标。
+    const field = e.currentTarget;
+    const caret = field.selectionEnd;
+    const prefix = Array.from(newValue.slice(0, caret));
+    const acceptedEnd = prefix.slice(0, Math.max(0, prefix.length - overflow)).join('').length;
+    field.setRangeText('', acceptedEnd, caret, 'end');
+    setInputText(field.value);
+    notifyCharLimit(field.value !== safeInputText);
+  }, [setInputText, notifyCharLimit, safeInputText, setTopicText, t, topicText]);
 
   // ── UX#5：剪贴板图片粘贴（与拖拽同路径 onFilesDropped） ──
   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -475,7 +485,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
 
           {roundNavigation && roundNavigation.total > 1 && (
             <div className="essay-toolbar-round-dots hidden md:flex items-center gap-1">
-              <DsButton variant="ghost" size="icon" iconOnly onClick={roundNavigation.onPrev} disabled={roundNavigation.currentIndex <= 0} aria-label={t('common:aria.previous_round')} className={cn(COARSE_HIT_SM, "!h-6 !w-6 text-muted-foreground/50 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-30 transition-colors duration-150")}>
+              <DsButton variant="ghost" size="icon" iconOnly onClick={roundNavigation.onPrev} disabled={isGrading || roundNavigation.currentIndex <= 0} aria-label={t('common:aria.previous_round')} className={cn(COARSE_HIT_SM, "!h-6 !w-6 text-muted-foreground/50 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-30 transition-colors duration-150")}>
                 <CaretLeft size={14} />
               </DsButton>
               <div className="flex items-center">
@@ -509,7 +519,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
                   </DsButton>
                 ))}
               </div>
-              <DsButton variant="ghost" size="icon" iconOnly onClick={roundNavigation.onNext} disabled={roundNavigation.currentIndex >= roundNavigation.total - 1} aria-label={t('common:aria.next_round')} className={cn(COARSE_HIT_SM, "!h-6 !w-6 text-muted-foreground/50 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-30 transition-colors duration-150")}>
+              <DsButton variant="ghost" size="icon" iconOnly onClick={roundNavigation.onNext} disabled={isGrading || roundNavigation.currentIndex >= roundNavigation.total - 1} aria-label={t('common:aria.next_round')} className={cn(COARSE_HIT_SM, "!h-6 !w-6 text-muted-foreground/50 hover:text-foreground hover:bg-[var(--interactive-hover)] disabled:opacity-30 transition-colors duration-150")}>
                 <CaretRight size={14} />
               </DsButton>
             </div>
@@ -802,7 +812,7 @@ export const InputPanel = React.forwardRef<HTMLTextAreaElement, InputPanelProps>
             aria-label={t('essay_grading:input_section.title')}
             placeholder={t('essay_grading:input_section.placeholder')}
             className={cn(
-              "flex-1 !min-h-0 w-full !resize-none overflow-y-auto px-[max(1.25rem,calc((100%-52rem)/2))] pt-5 pb-2 text-base sm:text-sm md:text-base leading-[1.8] !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-0 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/15 placeholder:text-muted-foreground/40 [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] transition-opacity duration-200 motion-reduce:transition-none",
+              "flex-1 !min-h-0 w-full !resize-none overflow-y-auto px-[max(1.25rem,calc((100%-52rem)/2))] pt-5 pb-2 text-base sm:text-sm md:text-base leading-[1.8] !border-0 !shadow-none !rounded-none !bg-transparent focus:!ring-0 focus:!ring-offset-0 focus-visible:!ring-1 focus-visible:!ring-inset focus-visible:!ring-primary/50 focus-visible:!ring-offset-0 focus:!outline-none focus-visible:!outline-none selection:bg-primary/15 placeholder:text-muted-foreground/40 [scrollbar-color:var(--scrollbar-thumb)_var(--scrollbar-track)] transition-opacity duration-200 motion-reduce:transition-none",
               isGrading && "opacity-80 cursor-default"
             )}
           />

@@ -12,6 +12,7 @@ import { nanoid } from 'nanoid';
 import i18n from 'i18next';
 import type { Edge, Node } from '@xyflow/react';
 import type {
+  CanvasExportLayout,
   LayoutConfig,
   LayoutDirection,
   MindMapAssociation,
@@ -22,6 +23,7 @@ import type { ILayoutEngine, IStyleTheme } from '../registry/types';
 import { LayoutRegistry } from '../registry/LayoutRegistry';
 import { StyleRegistry } from '../registry/StyleRegistry';
 import { DEFAULT_LAYOUT_CONFIG, getBranchColor } from '../constants';
+import { getQuickTextColors } from '../constants/colors';
 import { NOTE_FONT_SIZE, NOTE_LINE_HEIGHT_RATIO } from '../constants/layout';
 import {
   builtinThemes,
@@ -43,6 +45,9 @@ import {
   type FishboneEdgeData,
 } from '../layouts/fishbone/FishboneLayoutEngine';
 import { estimateTextWidth } from './layout/helpers';
+import { getCachedNodeIndex } from './node/traverse';
+import { isNativeMathNode, type NativeMathNode } from './nativeMathSvg';
+import { resolveNodeShowCheckbox } from './nodeDecorations';
 import {
   computeSummaryBraceGeometry,
   precomputeVisibleSubtreeBounds,
@@ -61,6 +66,8 @@ const SAFE_HEX_OR_RGB_COLOR_RE =
   /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgba?|hsla?)\([\d\s.,%/+-]+\)|[a-z]{3,24})$/i;
 const UNSAFE_CSS_VALUE_RE = /[;<>"'\\]|url\s*\(|expression\s*\(/i;
 const SAFE_SVG_DASHARRAY_RE = /^[\d.\s,%]{1,64}$/;
+// 仅接收本地截图的 PNG 签名和 Base64 字符，禁止外链、SVG 载荷和属性注入。
+const NODE_PNG_DATA_URL_RE = /^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/;
 
 function sanitizeColorAttr(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -1171,6 +1178,18 @@ export function importFromFreemindXml(xml: string): MindMapDocument {
 // ============================================================================
 
 export interface PureVectorSvgExportOptions {
+  /** 已打开的画布可直接复用当前分支、过滤和间距对应的最终布局。 */
+  layout?: CanvasExportLayout;
+  /** 按布局节点 ID 提供局部 PNG 截图，替换该节点框内的全部绘制内容。 */
+  nodeImages?: ReadonlyMap<string, string>;
+  /** 来自离屏真实排版的简单公式和文本引用，共享文档内嵌字体。 */
+  nodeVectors?: ReadonlyMap<string, NativeMathNode>;
+  /** 离屏公式和图片的实际内容高度。未变化时复用已有布局。 */
+  nodeHeights?: Record<string, number>;
+  /** 位图绘制时分组裁剪路径，保留所有曲线，避免对超长路径整体求交。 */
+  forRasterization?: boolean;
+  /** 独立排版一级分支时沿用整图的彩虹色序。 */
+  branchIndexOffset?: number;
   /** 指定布局引擎 ID（缺省读取 doc.meta.renderConfig.layoutId，回退 'balanced'） */
   layoutId?: string;
   /** 指定布局方向（缺省读取 doc.meta.renderConfig.direction，回退引擎默认方向） */
@@ -1312,8 +1331,8 @@ function buildPureEdgeSvgPath(
   const sLevel = typeof sData.level === 'number' ? sData.level : 0;
   const tLevel = typeof tData.level === 'number' ? tData.level : 1;
 
-  const sUnderline = sourceNode.type === 'branchNode' && sLevel >= 2 && !sData.style;
-  const tUnderline = targetNode.type === 'branchNode' && tLevel >= 2 && !tData.style;
+  const sUnderline = sourceNode.type === 'branchNode' && sLevel >= 2 && sData.forceBoxChrome !== true;
+  const tUnderline = targetNode.type === 'branchNode' && tLevel >= 2 && tData.forceBoxChrome !== true;
 
   const goingLeft = targetBox.x + targetBox.width / 2 < sourceBox.x + sourceBox.width / 2;
   const sSourcePos =
@@ -1399,6 +1418,66 @@ function roundCoord(n: number): number {
   return Math.round(n * 10) / 10;
 }
 
+/** 按 NodeContent 的标题行顺序绘制，宽度含 4px 间隙，与 layout/helpers.titleDecorationWidth 一致。 */
+function svgTitleDecorations(
+  node: MindMapNode,
+  isRoot: boolean,
+  left: number,
+  right: number,
+  centerY: number,
+  isDark: boolean,
+  color: string,
+) {
+  const checkbox = isRoot ? node.style?.showCheckbox : resolveNodeShowCheckbox(node);
+  const icon = node.style?.icon;
+  if (!checkbox && !icon && node.priority == null && node.progress == null && !node.href) return;
+
+  const paints = isDark ? STANDALONE_DARK_TOKEN_MAP : STANDALONE_LIGHT_TOKEN_MAP;
+  const [red, amber, , green, blue] = getQuickTextColors(isDark);
+  const muted = paints['var(--mm-text-secondary)'];
+  const border = paints['var(--mm-border)'];
+  const contrast = paints['var(--mm-bg-elevated)'];
+  const primary = isRoot ? color : green;
+  let marks = '';
+  if (checkbox) {
+    const cx = roundCoord(left + 10);
+    marks += `<rect x="${cx - 7}" y="-7" width="14" height="14" rx="4" stroke="${primary}" stroke-width="1.5" fill="${node.completed ? primary : 'none'}"/>`;
+    if (node.completed) {
+      marks += `<path transform="translate(${cx} 0)" d="M-4 0l3 3 5-6" fill="none" stroke="${isRoot ? green : contrast}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`;
+    }
+    left += 24;
+  }
+  if (Number.isFinite(node.priority)) {
+    const level = Math.round(sanitizeFiniteNumber(node.priority, 1, 1, 6));
+    const fill = level === 1 ? red : level === 2 ? amber : level === 3 ? green : muted;
+    const cx = roundCoord(left + 7.5);
+    marks += `<circle cx="${cx}" cy="0" r="7.5" fill="${fill}"/><text x="${cx}" y="3.5" text-anchor="middle" font-size="10" font-weight="600" fill="${contrast}">${level}</text>`;
+    left += 19;
+  }
+  if (Number.isFinite(node.progress)) {
+    const percent = Math.round(sanitizeFiniteNumber(node.progress, 0, 0, 100));
+    const cx = roundCoord(left + 7);
+    const ring = `<circle cx="${cx}" cy="0" r="5" fill="none" stroke-width="2"`;
+    marks += `${ring} stroke="${border}"/>`;
+    if (percent > 0) {
+      const length = 10 * Math.PI;
+      const dash = length * percent / 100;
+      marks += `${ring} stroke="${percent === 100 ? green : (isRoot ? color : blue)}" stroke-linecap="round" stroke-dasharray="${dash} ${length - dash}" transform="rotate(-90 ${cx} 0)"/>`;
+    }
+    left += 18;
+  }
+  if (typeof icon === 'string' && icon) {
+    marks += `<text x="${roundCoord(left + 10)}" y="5" text-anchor="middle" font-size="16" fill="${color}">${escapeXml(icon)}</text>`;
+    left += 24;
+  }
+  // 只标记链接的存在，避免把目标地址带入可分享的 SVG。
+  if (node.href) {
+    marks += `<path transform="translate(${roundCoord(right - 10)} 0) rotate(-45)" d="M-2-3H-5a3 3 0 0 0 0 6h3M2-3h3a3 3 0 0 1 0 6H2M-4 0h8" fill="none" stroke="${color}" stroke-width="1.7" stroke-linecap="round"/>`;
+    right -= 24;
+  }
+  return { left, right, svg: `<g transform="translate(0 ${roundCoord(centerY)})">${marks}</g>` };
+}
+
 /**
  * 纯内存单趟文本断行器（无 Canvas / DOM 依赖，与 helpers.ts 东亚宽字符宽度模型严格对齐）。
  */
@@ -1462,17 +1541,19 @@ function wrapSvgTextLines(text: string, fontSize: number, maxContentWidth: numbe
 
 /**
  * 纯几何合成独立矢量 SVG 字符串。
- * 无需挂载任何 DOM、无需等待 ReactFlow 渲染或调用 snapdom，10,000 节点可在 30ms 内直出。
+ * 无需挂载 DOM、等待 ReactFlow 渲染或调用 snapdom。
  */
 export function exportToPureVectorSvg(
   doc: MindMapDocument,
   options: PureVectorSvgExportOptions = {},
 ): string {
+  const { layout } = options;
+  if (layout && layout.root !== doc.root) doc = { ...doc, root: layout.root };
   const renderCfg = doc.meta?.renderConfig;
   const layoutId = options.layoutId ?? renderCfg?.layoutId ?? 'balanced';
   const engine = resolveVectorLayoutEngine(layoutId);
-  const direction = options.direction ?? renderCfg?.direction ?? engine.defaultDirection;
-  const styleId = options.styleId ?? renderCfg?.styleId ?? doc.meta?.theme ?? 'default';
+  const direction = layout?.direction ?? options.direction ?? renderCfg?.direction ?? engine.defaultDirection;
+  const styleId = layout?.styleId ?? options.styleId ?? renderCfg?.styleId ?? doc.meta?.theme ?? 'default';
   const theme = resolveVectorTheme(styleId);
   const isDark = styleId === 'dark' || styleId.endsWith('-dark');
 
@@ -1480,7 +1561,12 @@ export function exportToPureVectorSvg(
     ? { ...DEFAULT_LAYOUT_CONFIG, ...renderCfg.layoutConfig, direction }
     : { ...DEFAULT_LAYOUT_CONFIG, direction };
 
-  const layoutResult = engine.calculate(doc.root, layoutConfig, direction);
+  const layoutResult = layout?.config && options.nodeHeights
+    ? engine.calculate(doc.root, {
+        ...layout.config,
+        measuredNodeHeights: { ...layout.config.measuredNodeHeights, ...options.nodeHeights },
+      }, direction)
+    : layout ?? engine.calculate(doc.root, layoutConfig, direction);
   const { nodes, edges, bounds } = layoutResult;
 
   const padding =
@@ -1519,7 +1605,7 @@ export function exportToPureVectorSvg(
       const stack: MindMapNode[] = [topBranch];
       while (stack.length > 0) {
         const cur = stack.pop()!;
-        branchIdxById.set(cur.id, b);
+        branchIdxById.set(cur.id, b + (options.branchIndexOffset ?? 0));
         if (!cur.collapsed && Array.isArray(cur.children)) {
           for (let k = 0; k < cur.children.length; k++) {
             stack.push(cur.children[k]);
@@ -1546,7 +1632,7 @@ export function exportToPureVectorSvg(
     isDark ? '#6B9EBD' : '#2A6F5E',
   );
   const defaultEdgeWidth = sanitizeFiniteNumber(theme.edge?.strokeWidth, 1.5, 0.25, 24);
-  const fallbackEdgeType = renderCfg?.edgeType ?? theme.edge?.type ?? 'bezier';
+  const fallbackEdgeType = layout?.edgeType ?? renderCfg?.edgeType ?? theme.edge?.type ?? 'bezier';
   const edgePathsByGroup = new Map<string, { stroke: string; width: number; dParts: string[] }>();
 
   for (let i = 0; i < edges.length; i++) {
@@ -1777,6 +1863,9 @@ export function exportToPureVectorSvg(
   const escapedDefaultEdgeStroke = escapeXmlAttr(defaultEdgeStroke);
   const unnamedFallback = fallbackUnnamedTopic();
 
+  // 布局数据只保留部分字段。用实际导出子树的只读索引查询标题装饰。
+  const sourceNodes = getCachedNodeIndex(doc.root).nodeById;
+  const mathFonts = new Set<string>();
   const nodeFragments: string[] = new Array(nodes.length);
   let nodeFragCount = 0;
 
@@ -1793,11 +1882,26 @@ export function exportToPureVectorSvg(
     const w = roundCoord(sanitizeFiniteNumber(n.width, 120, 1, 10000));
     const h = roundCoord(sanitizeFiniteNumber(n.height, 36, 1, 10000));
 
+    const image = options.nodeImages?.get(n.id);
+    if (typeof image === 'string' && NODE_PNG_DATA_URL_RE.test(image)) {
+      nodeFragments[nodeFragCount++] =
+        `<g data-node-id="${escapeXmlAttr(n.id)}"><image x="${x}" y="${y}" width="${w}" height="${h}" preserveAspectRatio="none" href="${image}"/></g>`;
+      continue;
+    }
+
+    const vector = options.nodeVectors?.get(n.id);
+    if (isNativeMathNode(vector)) {
+      vector.fonts?.forEach(font => mathFonts.add(font));
+      nodeFragments[nodeFragCount++] =
+        `<g data-node-id="${escapeXmlAttr(n.id)}" transform="translate(${x} ${y})">${stripIllegalXml10Chars(vector.markup)}</g>`;
+      continue;
+    }
+
     const levelTheme = isRoot ? rootThemeStyle : level === 1 ? branchThemeStyle : leafThemeStyle;
     const customBg = nodeStyle?.bgColor ? sanitizeColorAttr(nodeStyle.bgColor) : undefined;
     const hasCustomBg = Boolean(customBg && customBg !== 'transparent');
     const isUnderlineNode =
-      !isRoot && level >= 2 && resolvedLeafBg === 'transparent' && !hasCustomBg;
+      !isRoot && level >= 2 && data.forceBoxChrome !== true && !hasCustomBg;
 
     const fill = hasCustomBg
       ? escapeXmlAttr(customBg!)
@@ -1806,9 +1910,10 @@ export function exportToPureVectorSvg(
         : level === 1
           ? resolvedBranchBg
           : resolvedLeafBg;
-    const textColor =
-      (nodeStyle?.textColor ? sanitizeColorAttr(nodeStyle.textColor) : undefined) ??
-      (isRoot ? resolvedRootFg : level === 1 ? resolvedBranchFg : resolvedLeafFg);
+    const textColor = nodeStyle?.textColor && sanitizeColorAttr(nodeStyle.textColor);
+    const textFill = textColor
+      ? escapeXmlAttr(textColor)
+      : isRoot ? resolvedRootFg : level === 1 ? resolvedBranchFg : resolvedLeafFg;
 
     const defaultFontSize = isRoot ? rootMetrics.fontSize : branchMetrics.fontSize;
     const rawFontSize =
@@ -1863,24 +1968,26 @@ export function exportToPureVectorSvg(
       typeof data.note === 'string' && data.note.trim().length > 0 ? data.note.trim() : '';
 
     const padX = isRoot ? rootMetrics.paddingX / 2 : isUnderlineNode ? 6 : branchMetrics.paddingX / 2;
-    const baseHeight = isRoot ? layoutConfig.rootNodeHeight : layoutConfig.nodeHeight;
-    // 单行快路径：无备注、高度未超基础单行高度且无手动换行时，直接省去逐字符断行扫描
-    const lines =
-      !rawNote && h <= baseHeight && rawLabel.indexOf('\n') === -1
-        ? [rawLabel]
-        : wrapSvgTextLines(rawLabel, fontSize, Math.max(fontSize, w - padX * 2));
-    const lineHeight = Math.ceil(fontSize * MM_NODE_LINE_HEIGHT_RATIO);
-
     const noteLines = rawNote
       ? wrapSvgTextLines(rawNote, NOTE_FONT_SIZE, Math.max(NOTE_FONT_SIZE, w - 16))
       : null;
     const noteLineHeight = Math.ceil(NOTE_FONT_SIZE * NOTE_LINE_HEIGHT_RATIO);
     const noteBlockH = noteLines ? noteLines.length * noteLineHeight + 4 : 0;
 
+    const sourceNode = sourceNodes.get(n.id);
+    const decorations = sourceNode && svgTitleDecorations(
+      sourceNode, isRoot, x + padX, x + w - padX, y + (h - noteBlockH) / 2, isDark, textFill,
+    );
+    const titleWidth = decorations ? decorations.right - decorations.left : w - padX * 2;
+    const baseHeight = isRoot ? layoutConfig.rootNodeHeight : layoutConfig.nodeHeight;
+    const lines =
+      !rawNote && h <= baseHeight && rawLabel.indexOf('\n') === -1
+        ? [rawLabel]
+        : wrapSvgTextLines(rawLabel, fontSize, Math.max(fontSize, titleWidth));
+    const lineHeight = Math.ceil(fontSize * MM_NODE_LINE_HEIGHT_RATIO);
     const totalTextH = lines.length * lineHeight + noteBlockH;
     const startBaselineY = roundCoord(y + (h - totalTextH) / 2 + fontSize * 0.84);
-    const textAnchorX = isRoot ? roundCoord(x + w / 2) : roundCoord(x + padX);
-    const anchorAttr = isRoot ? ' text-anchor="middle"' : '';
+    const textAnchorX = roundCoord(decorations ? (decorations.left + decorations.right) / 2 : x + w / 2);
 
     let tspans = '';
     if (lines.length === 1) {
@@ -1905,7 +2012,7 @@ export function exportToPureVectorSvg(
         const dyAttr = nl === 0 ? '' : ` dy="${noteLineHeight}"`;
         noteParts[nl] = `<tspan x="${noteX}"${dyAttr}>${escapeXml(noteLines[nl])}</tspan>`;
       }
-      noteSvg = `<text x="${noteX}" y="${noteStartY}" font-size="${NOTE_FONT_SIZE}" fill="${escapeXmlAttr(textColor)}" fill-opacity="0.68">${noteParts.join('')}</text>`;
+      noteSvg = `<text x="${noteX}" y="${noteStartY}" font-size="${NOTE_FONT_SIZE}" fill="${textFill}" fill-opacity="0.68">${noteParts.join('')}</text>`;
     }
 
     // 折叠数量徽章
@@ -1926,7 +2033,8 @@ export function exportToPureVectorSvg(
     nodeFragments[nodeFragCount++] =
       `<g data-node-id="${escapeXmlAttr(n.id)}">` +
       shapeSvg +
-      `<text x="${textAnchorX}" y="${startBaselineY}"${anchorAttr} font-size="${fontSize}" font-weight="${fontWeight}"${fontStyleAttr}${textDeco} fill="${escapeXmlAttr(textColor)}">${tspans}</text>` +
+      (decorations?.svg ?? '') +
+      `<text x="${textAnchorX}" y="${startBaselineY}" text-anchor="middle" font-size="${fontSize}" font-weight="${fontWeight}"${fontStyleAttr}${textDeco} fill="${textFill}">${tspans}</text>` +
       noteSvg +
       badgeSvg +
       `</g>`;
@@ -1941,6 +2049,7 @@ export function exportToPureVectorSvg(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${vbW}" height="${vbH}" viewBox="${vbX} ${vbY} ${vbW} ${vbH}" style="font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;">`,
   ];
 
+  if (mathFonts.size) out.push(...mathFonts);
   if (associationMarkerDefs.length > 0) {
     out.push(`<defs>${associationMarkerDefs.join('')}</defs>`);
   }
@@ -1954,9 +2063,14 @@ export function exportToPureVectorSvg(
   // 输出同色合并后的树边层
   out.push('<g data-layer="edges" fill="none" stroke-linecap="round" stroke-linejoin="round">');
   for (const [, group] of edgePathsByGroup) {
-    out.push(
-      `<path stroke="${escapeXmlAttr(group.stroke)}" stroke-width="${sanitizeFiniteNumber(group.width, 1.5, 0.25, 24)}" d="${group.dParts.join(' ')}"/>`,
-    );
+    const head = `<path stroke="${escapeXmlAttr(group.stroke)}" stroke-width="${sanitizeFiniteNumber(group.width, 1.5, 0.25, 24)}" d="`;
+    if (options.forRasterization && group.dParts.length > 64) {
+      for (let i = 0; i < group.dParts.length; i += 64) {
+        out.push(head, group.dParts.slice(i, i + 64).join(' '), '"/>');
+      }
+    } else {
+      out.push(head, group.dParts.join(' '), '"/>');
+    }
   }
   out.push('</g>');
 

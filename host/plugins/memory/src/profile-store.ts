@@ -252,10 +252,10 @@ export class MemoryProfileStore {
   }
 
   /** Update the event-derived entry and append history only on an effective change. */
-  private persistMasteryPoint(concept: string, point: WeakPoint | null): void {
+  private persistMasteryPoint(concept: string, point: WeakPoint | null, existingOnly = false): void {
     // Resolve a stale/missing root before the first read and CAS check. Recovery
     // with no matching profile must never create an empty memory hierarchy.
-    if (point) this.host.rootId();
+    if (point && !existingOnly) this.host.rootId();
     for (let attempt = 0; attempt < PROFILE_CAS_MAX_RETRIES; attempt += 1) {
       const snapshot = this.profileNoteSnapshot(LEARNER_PROFILE_NOTE_TITLE);
       const profile = snapshot === null ? emptyProfile() : learnerProfileFromJson(snapshot.content);
@@ -264,7 +264,7 @@ export class MemoryProfileStore {
         return;
       }
       const before = profile.weak_points;
-      if (!projectMasteryPoint(profile, concept, point)) return;
+      if (!projectMasteryPoint(profile, concept, point, existingOnly)) return;
 
       const history = this.profileHistorySnapshot();
       if (hasProfileConflict(this.host.db, snapshot?.noteId, history?.noteId)) return;
@@ -272,9 +272,18 @@ export class MemoryProfileStore {
         // A direct note edit can intentionally change even a global
         // source=mastery entry without creating a learner-profile version.
         // Leave it intact instead of treating the source label as permission.
-        const prior = profileHistoryRows(history.content).findLast(row => row.profile.version === profile.version);
+        const versions = profileHistoryRows(history.content);
+        const prior = versions.findLast(row => row.profile.version === profile.version);
         if (prior && prior.json !== snapshot.content
             && JSON.stringify(before.filter(isMasteryPoint)) !== JSON.stringify(prior.profile.weak_points.filter(isMasteryPoint))) return;
+        // Only compare the evidence immediately preceding removal. Undoing
+        // recovery can legitimately return to an even earlier, weaker score.
+        const matches = (wp: WeakPoint) => isMasteryPoint(wp) && wp.knowledge_point === concept;
+        if (point && !before.some(matches)) {
+          const last = versions.findLast(row => row.profile.weak_points.some(matches))
+            ?.profile.weak_points.find(matches);
+          if (last?.error_pattern === point.error_pattern && last.last_seen === point.last_seen) return;
+        }
       }
       profile.version = Math.min(0xffffffff, profile.version + 1);
       profile.updated_at = chronoRfc3339();
@@ -619,7 +628,7 @@ export class MemoryProfileStore {
       last_seen: new Date(Number.isFinite(signalTime) ? signalTime : Date.now()).toISOString().slice(0, 10),
       source: WEAK_POINT_SOURCE_MASTERY,
     };
-    this.persistMasteryPoint(trimmed, weakPoint);
+    this.persistMasteryPoint(trimmed, weakPoint, evidence.existingOnly);
   }
 
   /** Rust `remove_weak_point_from_mastery`: only `source=mastery` entries match. */

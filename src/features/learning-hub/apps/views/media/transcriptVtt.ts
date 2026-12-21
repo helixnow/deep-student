@@ -37,7 +37,11 @@ export function sanitizeCueText(text: string): string {
     .map((line) => line.trim())
     .filter(Boolean)
     .join('\n')
-    .replace(/-->/g, '→');
+    .replace(/-->/g, '→')
+    // 存储的是纯文本，浏览器解析 blob 和 VTTCue.text 时都会识别标签及实体。
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 export function buildWebVtt(segments: readonly TranscriptSegment[]): string {

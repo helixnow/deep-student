@@ -15,9 +15,14 @@ describe('F1 memory executor metadata', () => {
     const metadata = current.host.ctx.get('memoryToolMetadata') as MemoryToolMetadata;
     const registered = registry.all();
     expect(registered.map(executor => executor.name())).toEqual([
-      'MemoryToolExecutor', 'AcademicSearchExecutor', 'PaperSaveExecutor', 'LearningOverviewExecutor',
+      'MemoryToolExecutor', 'StudyEvidenceExecutor', 'AcademicSearchExecutor', 'PaperSaveExecutor', 'LearningOverviewExecutor',
       'InsightRecallExecutor', 'KnowledgeExecutor',
     ]);
+    const study = registered[1]!;
+    expect(study.canHandle('builtin-study_evidence')).toBe(true);
+    expect(study.concurrencyClass?.('study_evidence')).toBe('read_only');
+    expect(study.concurrencyClass?.('study_publish')).toBe('serial');
+    expect(study.sensitivityLevel?.('study_publish')).toBe('medium');
     const memoryExecutor = registered[0]!;
     expect(typeof memoryExecutor.execute).toBe('function');
     for (const tool of ['memory_search', 'memory_read', 'memory_list']) {
@@ -25,7 +30,7 @@ describe('F1 memory executor metadata', () => {
       expect(memoryExecutor.concurrencyClass?.(tool)).toBe(metadata.memory.concurrencyClass(tool));
     }
     // Learning overview is executable and routes exactly like its published metadata.
-    const learning = registered[3]!;
+    const learning = registered[4]!;
     expect(typeof learning.execute).toBe('function');
     for (const tool of ['learning_overview', 'pomodoro_today_stats', 'pomodoro_daily_stats', 'pomodoro_create']) {
       expect(learning.canHandle(tool)).toBe(metadata.learningOverview.canHandle(tool));
@@ -33,7 +38,7 @@ describe('F1 memory executor metadata', () => {
       expect(learning.concurrencyClass?.(tool)).toBe(metadata.learningOverview.concurrencyClass(tool));
     }
     // Academic search is executable and routes exactly like its published metadata.
-    const academic = registered[1]!;
+    const academic = registered[2]!;
     expect(typeof academic.execute).toBe('function');
     for (const tool of ['arxiv_search', 'scholar_search', 'web_search', 'paper_save']) {
       expect(academic.canHandle(tool)).toBe(metadata.academicSearch.canHandle(tool));

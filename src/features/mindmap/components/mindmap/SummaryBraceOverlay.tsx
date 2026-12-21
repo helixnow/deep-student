@@ -14,7 +14,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next';
 import { X } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { isAndroid } from '@/utils/platform';
+import { DsButton } from '@/components/ui/DsButton';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import type { LayoutDirection, MindMapNode, MindMapSummaryBrace } from '../../types';
+import { useMindMapStoreApi } from '../../store';
 import { getCachedNodeIndex } from '../../store/mindmapStoreHelpers';
 import {
   computeSummaryBraceGeometry,
@@ -217,6 +221,103 @@ function populateVisibleSubtreeBoxes(
   }
 }
 
+interface SummaryRangeControlProps {
+  id: string;
+  siblings: readonly MindMapNode[];
+  startIndex: number;
+  endIndex: number;
+  summaries: readonly MindMapSummaryBrace[];
+}
+
+// 仅打开的归纳才生成同级选项。拖拽刷新大括号几何时，节点树和区间未变则跳过渲染。
+const SummaryRangeControl = React.memo(function SummaryRangeControl({
+  id, siblings, startIndex, endIndex, summaries,
+}: SummaryRangeControlProps) {
+  const { t } = useTranslation('mindmap');
+  const store = useMindMapStoreApi();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [draft, setDraft] = useState<{ start: string; end: string } | null>(null);
+  const from = draft ? siblings.findIndex((node) => node.id === draft.start) : -1;
+  const to = draft ? siblings.findIndex((node) => node.id === draft.end) : -1;
+  const duplicate = draft && summaries.some((item) =>
+    item.id !== id && item.startChildId === draft.start && item.endChildId === draft.end
+  );
+  const close = () => {
+    setDraft(null);
+    trigger.current?.focus({ preventScroll: true });
+  };
+  return (
+    <Popover
+      open={!!draft}
+      onOpenChange={(open) => setDraft(open ? { start: siblings[startIndex].id, end: siblings[endIndex].id } : null)}
+    >
+      <PopoverTrigger asChild>
+        <DsButton
+          ref={trigger}
+          size="sm"
+          className="mm-mn5-summary-range-trigger"
+          data-testid="mm-summary-range-trigger"
+          aria-haspopup="dialog"
+          title={t('mn5.summaryRangeTitle')}
+          onDoubleClick={stopEvent}
+        >
+          {t('mn5.summaryRange')}
+        </DsButton>
+      </PopoverTrigger>
+      {draft && (
+        <PopoverContent
+          className="mindmap-container mm-format-popover mm-mn5-summary-range"
+          aria-label={t('mn5.summaryRangeTitle')}
+          data-testid="mm-summary-range"
+          onDoubleClick={stopEvent}
+        >
+          <strong>{t('mn5.summaryRangeTitle')}</strong>
+          {(['start', 'end'] as const).map((field) => {
+            // 只挂载能维持有效区间的选项，长列表中不铺两份禁用节点。
+            const first = field === 'start' ? 0 : from + 1;
+            const limit = field === 'start' ? to : siblings.length;
+            return (
+              <label key={field}>
+                {field === 'start' ? t('mn5.summaryRangeStart') : t('mn5.summaryRangeEnd')}
+                <select
+                  autoFocus={field === 'start'}
+                  value={draft[field]}
+                  data-testid={`mm-summary-range-${field}`}
+                  onChange={(event) => setDraft({ ...draft, [field]: event.currentTarget.value })}
+                >
+                  {siblings.slice(first, limit).map((node, index) => (
+                    <option key={node.id} value={node.id}>
+                      {`${first + index + 1}. ${node.text.trim() || t('handout.unnamedNode')}`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            );
+          })}
+          <span role="status" className={duplicate ? 'text-destructive' : 'text-[var(--mm-text-secondary)]'}>
+            {duplicate ? t('mn5.summaryRangeDuplicate') : t('mn5.summaryRangeCount', { total: to - from + 1 })}
+          </span>
+          <div className="flex justify-end gap-2">
+            <DsButton size="sm" onClick={close} data-testid="mm-summary-range-cancel">
+              {t('canvasV2.cancel')}
+            </DsButton>
+            <DsButton
+              size="sm"
+              data-testid="mm-summary-range-confirm"
+              disabled={!!duplicate || from < 0 || to <= from || (from === startIndex && to === endIndex)}
+              onClick={() => {
+                if (store.getState().setSummaryBraceRange(id, draft.start, draft.end)) close();
+              }}
+            >
+              {t('touchEdit.done')}
+            </DsButton>
+          </div>
+        </PopoverContent>
+      )}
+    </Popover>
+  );
+});
+
 const SummaryBraceOverlayComponent: React.FC<SummaryBraceOverlayProps> = ({
   summaries,
   root,
@@ -237,7 +338,12 @@ const SummaryBraceOverlayComponent: React.FC<SummaryBraceOverlayProps> = ({
     if (!summaries?.length) return [];
     const indexCache = getCachedNodeIndex(root);
     const scopedBoxMap = new Map<string, NodeBoxGeometry>();
-    const normalizedList: MindMapSummaryBrace[] = [];
+    const normalizedList: Array<{
+      normalized: MindMapSummaryBrace;
+      siblings: readonly MindMapNode[];
+      startIndex: number;
+      endIndex: number;
+    }> = [];
 
     for (let idx = 0; idx < summaries.length; idx += 1) {
       const normalized = normalizeSummaryCandidate(summaries[idx]!, root, idx);
@@ -261,17 +367,21 @@ const SummaryBraceOverlayComponent: React.FC<SummaryBraceOverlayProps> = ({
         const child = parent.children[c];
         if (child) populateVisibleSubtreeBoxes(child, scopedBoxMap, layoutNodeById);
       }
-      normalizedList.push(normalized);
+      normalizedList.push({ normalized, siblings: parent.children, startIndex: startIdx, endIndex: endIdx });
     }
 
     return normalizedList
-      .map((normalized) => computeSummaryBraceGeometry(normalized, root, scopedBoxMap, direction))
+      .map(({ normalized, ...range }) => {
+        const geometry = computeSummaryBraceGeometry(normalized, root, scopedBoxMap, direction);
+        return geometry && { ...geometry, ...range };
+      })
       .filter((item): item is NonNullable<typeof item> => item !== null);
   }, [direction, layoutNodeById, root, summaries]);
 
   useEffect(() => {
     if (editingId && inputRef.current) {
-      inputRef.current.focus();
+      // 由画布平移露出输入框，避免浏览器先滚动 React Flow 容器导致测量偏移。
+      inputRef.current.focus({ preventScroll: true });
       inputRef.current.select();
     }
   }, [editingId]);
@@ -280,14 +390,29 @@ const SummaryBraceOverlayComponent: React.FC<SummaryBraceOverlayProps> = ({
     (id: string) => {
       if (editingRef.current !== id) return;
       editingRef.current = null;
-      const trimmed = draftLabel.trim();
+      // Android 可能不派发 compositionend，不能将组合态带入下一次归纳编辑。
+      if (isAndroid()) onCompositionEnd();
+      const trimmed = inputRef.current?.value.trim();
       if (trimmed) {
         onUpdateLabel?.(id, trimmed);
       }
       setEditingId(null);
     },
-    [draftLabel, onUpdateLabel],
+    [onCompositionEnd, onUpdateLabel],
   );
+
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!editingId || !input || !isAndroid()) return;
+    // Gboard 的“完成”可能先给出组合态 Enter，随后才用非组合态 beforeinput 表达提交。
+    const onReturn = (event: InputEvent) => {
+      if (event.isComposing || (event.inputType !== 'insertLineBreak' && event.inputType !== 'insertParagraph')) return;
+      event.preventDefault();
+      commitEdit(editingId);
+    };
+    input.addEventListener('beforeinput', onReturn);
+    return () => input.removeEventListener('beforeinput', onReturn);
+  }, [editingId, commitEdit]);
 
   const svgBounds = useMemo(() => {
     if (geometries.length === 0) return null;
@@ -358,7 +483,7 @@ const SummaryBraceOverlayComponent: React.FC<SummaryBraceOverlayProps> = ({
             onClick={stopEvent}
             onDoubleClick={(e) => {
               e.stopPropagation();
-              if (readonly || !onUpdateLabel) return;
+              if (readonly || isEditing || !onUpdateLabel) return;
               setDraftLabel(geom.label);
               editingRef.current = geom.id;
               setEditingId(geom.id);
@@ -368,30 +493,47 @@ const SummaryBraceOverlayComponent: React.FC<SummaryBraceOverlayProps> = ({
           >
             <span className="mm-mn5-status-dot" aria-hidden="true" />
             {isEditing ? (
-              <input
-                ref={inputRef}
-                type="text"
-                value={draftLabel}
-                onChange={(e) => setDraftLabel(e.target.value)}
-                onBlur={() => commitEdit(geom.id)}
-                onCompositionStart={onCompositionStart}
-                onCompositionEnd={onCompositionEnd}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (isComposingKeyEvent(e)) return;
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    commitEdit(geom.id);
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    editingRef.current = null;
-                    setEditingId(null);
-                  }
+              <div
+                className="contents"
+                onKeyDown={stopEvent}
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget)) commitEdit(geom.id);
                 }}
-                placeholder={t('mn5.summaryPlaceholder')}
-                className="min-w-[96px] max-w-[180px] bg-transparent text-xs text-[var(--mm-text)] outline-none border-b border-[var(--mm-celadon-accent)]"
-                data-testid="mm-summary-brace-input"
-              />
+              >
+                <input
+                  ref={inputRef}
+                  type="text"
+                  enterKeyHint="done"
+                  value={draftLabel}
+                  onChange={(e) => setDraftLabel(e.target.value)}
+                  onCompositionStart={onCompositionStart}
+                  onCompositionEnd={onCompositionEnd}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (isComposingKeyEvent(e)) return;
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitEdit(geom.id);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      editingRef.current = null;
+                      setEditingId(null);
+                    }
+                  }}
+                  placeholder={t('mn5.summaryPlaceholder')}
+                  className="min-w-[96px] max-w-[180px] bg-transparent text-xs text-[var(--mm-text)] outline-none border-b border-[var(--mm-celadon-accent)]"
+                  data-testid="mm-summary-brace-input"
+                />
+                <DsButton
+                  size="sm"
+                  className="mm-mn5-summary-range-trigger"
+                  data-testid="mm-summary-brace-done"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => commitEdit(geom.id)}
+                >
+                  {t('touchEdit.done')}
+                </DsButton>
+              </div>
             ) : (
               <button
                 type="button"
@@ -407,10 +549,19 @@ const SummaryBraceOverlayComponent: React.FC<SummaryBraceOverlayProps> = ({
                 {geom.label || t('mn5.summaryDefaultLabel')}
               </button>
             )}
-            {!readonly && onRemove && (
+            {!readonly && !isEditing && summaries && geom.siblings.length > 2 && (
+              <SummaryRangeControl
+                id={geom.id}
+                siblings={geom.siblings}
+                startIndex={geom.startIndex}
+                endIndex={geom.endIndex}
+                summaries={summaries}
+              />
+            )}
+            {!readonly && !isEditing && onRemove && (
               <button
                 type="button"
-                className="relative opacity-0 group-hover:opacity-80 hover:!opacity-100 focus:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-80 [@media(pointer:coarse)]:after:content-[''] [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-[14px] inline-flex items-center justify-center w-4 h-4 rounded text-[var(--mm-text-muted)] hover:text-[var(--mm-text)] transition-opacity motion-reduce:transition-none"
+                className="mm-mn5-summary-remove relative opacity-0 group-hover:opacity-80 hover:!opacity-100 focus:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-80 [@media(pointer:coarse)]:after:content-[''] [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-[14px] inline-flex items-center justify-center w-4 h-4 rounded text-[var(--mm-text-muted)] hover:text-[var(--mm-text)] transition-opacity motion-reduce:transition-none"
                 onClick={(e) => {
                   e.stopPropagation();
                   onRemove(geom.id);

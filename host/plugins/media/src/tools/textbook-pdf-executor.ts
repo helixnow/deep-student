@@ -181,7 +181,15 @@ function parseStoredBookmark(value: unknown): Bookmark {
   };
 }
 
-function parseStoredHighlight(value: unknown): Highlight {
+// The reader persists hl-<UUID> with one-based page numbers. The tool API
+// and its existing hl-agent-<nanoid> records use zero-based page indexes.
+interface StoredHighlight extends Highlight {
+  readerPage?: boolean;
+  comment?: string;
+  updatedAt?: number;
+}
+
+function parseStoredHighlight(value: unknown): StoredHighlight {
   const object = readStruct(value, 'Highlight', {
     id: 'string', pageIndex: 'u32', text: 'string', color: 'string', createdAt: 'i64', coordVersion: 'u32',
   }, ['coordVersion']);
@@ -193,10 +201,15 @@ function parseStoredHighlight(value: unknown): Highlight {
     return { x: item.x as number, y: item.y as number, width: item.width as number, height: item.height as number };
   });
   const coordVersion = object.coordVersion;
+  const id = object.id as string;
+  const page = object.pageIndex as number;
+  const readerPage = page > 0 && /^hl-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
   return {
-    id: object.id as string, pageIndex: object.pageIndex as number, text: object.text as string,
+    id, readerPage, pageIndex: readerPage ? page - 1 : page, text: object.text as string,
     color: object.color as string, rects, createdAt: object.createdAt as number,
     coordVersion: typeof coordVersion === 'number' ? coordVersion : null,
+    ...(typeof object.comment === 'string' ? { comment: object.comment } : {}),
+    ...(typeof object.updatedAt === 'number' ? { updatedAt: object.updatedAt } : {}),
   };
 }
 
@@ -216,16 +229,18 @@ function serializeBookmark(bookmark: Bookmark): JsonValue {
 }
 
 /** `coordVersion` is `skip_serializing_if = "Option::is_none"`. */
-function serializeHighlight(highlight: Highlight): JsonValue {
+function serializeHighlight(highlight: StoredHighlight): JsonValue {
   const value: Record<string, JsonValue> = {
     id: highlight.id,
-    pageIndex: highlight.pageIndex,
+    pageIndex: highlight.readerPage ? highlight.pageIndex + 1 : highlight.pageIndex,
     text: highlight.text,
     color: highlight.color,
     rects: highlight.rects.map(rect => ({ x: rect.x, y: rect.y, width: rect.width, height: rect.height })),
     createdAt: highlight.createdAt,
   };
   if (highlight.coordVersion != null) value.coordVersion = highlight.coordVersion;
+  if (highlight.comment !== undefined) value.comment = highlight.comment;
+  if (highlight.updatedAt !== undefined) value.updatedAt = highlight.updatedAt;
   return value;
 }
 
@@ -533,7 +548,7 @@ export class TextbookPdfToolExecutor {
     }
 
     const expected = requiredString(object, 'expected_updated_at', 128);
-    ensureExpectedRevision(textbook.updatedAt, expected, 'highlights', highlights.map(serializeHighlight));
+    ensureExpectedRevision(textbook.updatedAt, expected, 'highlights', highlights.map(highlightOutput));
     let previous: Highlight | null;
     let changed: Highlight;
     if (action === 'add') {
@@ -577,8 +592,15 @@ export class TextbookPdfToolExecutor {
       }
       if (text !== null) current.text = text;
       if (color !== null) current.color = color;
-      if (rects !== null) current.rects = rects;
-      current.coordVersion = 2;
+      if (rects !== null) {
+        current.rects = rects;
+        current.coordVersion = 2;
+      } else if (!current.readerPage && current.coordVersion == null && current.rects.every(
+        r => r.x >= 0 && r.y >= 0 && r.x + r.width <= 1 && r.y + r.height <= 1,
+      )) {
+        // Early tool records stored normalized rectangles without a version.
+        current.coordVersion = 2;
+      }
       changed = { ...current };
     }
 

@@ -335,6 +335,20 @@ describe('MindMap Batch Updates, History & Contracts Suite', () => {
     expect(store.getState().isDirty).toBe(false);
   });
 
+  it('does not announce automatic folding for a large shallow map without foldable branches', async () => {
+    const store = createMindMapStore();
+    const doc = buildDeepTreeDocument(20, 100, 0, 0);
+    getMindMapMock.mockResolvedValueOnce(makeVfsMeta('mm_wide'));
+    getMindMapContentMock.mockResolvedValueOnce(JSON.stringify(doc));
+
+    await store.getState().loadMindMap('mm_wide');
+
+    const state = store.getState();
+    expect(state.autoFoldedInitialCount).toBeNull();
+    expect(state.document.root.children.every((node) => !node.collapsed)).toBe(true);
+    expect(state.isDirty).toBe(false);
+  });
+
   it('auto-folds depth >= 3 branches in memory on >1500-node initial open without dirtying, and skips when manual folds or local drafts exist', async () => {
     vi.useFakeTimers();
     try {

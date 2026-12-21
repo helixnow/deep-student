@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildSegments, detectSourceLang } from '../src/policy.ts';
+import { buildSegments, charLength, detectSourceLang, trim, trimEnd } from '../src/policy.ts';
 
 describe('dstu-tutor/translation/pipeline.rs', () => {
   it('detect_japanese_with_kanji_mix', () => { expect(detectSourceLang('東京の天気はとても良いです')).toBe('ja'); });
@@ -35,5 +35,37 @@ describe('dstu-tutor/translation/pipeline.rs', () => {
     const segments = buildSegments(text, 60);
     expect(segments.length).toBeGreaterThan(1);
     expect(segments.map(s => s.content).join('')).toBe(text);
+  });
+  it('keeps a decimal and a domain name intact near a document boundary', () => {
+    for (const token of ['3.14159', 'example.org']) {
+      const text = 'a'.repeat(1998) + ' ' + token + ' meters. ' + 'z'.repeat(2010);
+      const segments = buildSegments(text, 2000);
+      expect(segments.length).toBeGreaterThan(1);
+      expect(segments.some(segment => segment.content.includes(token))).toBe(true);
+      expect(segments.map(s => s.content + s.separator).join('')).toBe(text);
+    }
+  });
+  it('prefers nearby word breaks and never cuts a grapheme across two prompts', () => {
+    const words = 'portable '.repeat(700).trim();
+    const parts = buildSegments(words, 2000);
+    expect(parts.map(p => p.content + p.separator).join('')).toBe(words);
+    expect(parts.every(p => p.content.trim().startsWith('portable') && p.content.trim().endsWith('portable'))).toBe(true);
+    for (const token of ['👨‍👩‍👦', 'e\u0301']) {
+      const text = 'A'.repeat(1999) + token + 'B'.repeat(2200);
+      const segments = buildSegments(text, 2000);
+      expect(segments.map(s => s.content + s.separator).join('')).toBe(text);
+      expect(segments.some(s => s.content.includes(token))).toBe(true);
+    }
+  });
+  it.each(['👨‍👩‍👦', 'e\u0301'])('keeps the code-point budget for repeated %s graphemes', token => {
+    const text = token.repeat(8000 / charLength(token));
+    const segments = buildSegments(text, 2000);
+    expect(segments.map(s => charLength(s.content))).toEqual([2000, 2000, 2000, 2000]);
+    expect(segments.map(s => s.content).join('')).toBe(text);
+  });
+  it('trims boundary whitespace but preserves BOM and long interior runs', () => {
+    const body = '\ufeffA' + ' '.repeat(32000) + 'B\ufeff';
+    expect(trim('\u0085\r\n' + body + '　\t')).toBe(body);
+    expect(trimEnd('\n' + body + '\u0085')).toBe('\n' + body);
   });
 });

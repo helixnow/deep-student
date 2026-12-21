@@ -6,6 +6,8 @@
  * RRF/rerank post-processing and resource enrichment. Vector routes live in
  * `retrieval-service.ts`.
  */
+import type { SearchVisibility } from '../api.ts';
+import { rankScoredEditions } from './retrieval-planner.ts';
 import { nanoid } from 'nanoid';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
@@ -97,6 +99,7 @@ export { defaultChunkingConfig };
 // ---------------------------------------------------------------- full search
 
 export interface UnifiedSearchBackend {
+  searchTextResults?(request: import('../api.ts').UnifiedRetrievalRequest): Promise<import('../api.ts').FusedRetrievalResult>;
   search(request: import('../api.ts').UnifiedRetrievalRequest): Promise<import('../api.ts').UnifiedRetrievalResponse>;
   searchMultimodal(request: import('../api.ts').UnifiedRetrievalRequest): Promise<import('../api.ts').UnifiedRetrievalResponse>;
 }
@@ -180,8 +183,9 @@ export class VfsFullSearchService {
     query: string,
     params: import('../api.ts').VfsSearchParams,
     enableReranking: boolean,
+    visibility?: SearchVisibility,
   ): Promise<import('../api.ts').VfsSearchResult[]> {
-    const results = await this.searchCrossDimension(query, params, true, enableReranking);
+    const results = await this.searchCrossDimension(query, params, true, enableReranking, visibility);
     return enrichAndFilterResults(this.db, results, this.logger);
   }
 
@@ -198,8 +202,10 @@ export class VfsFullSearchService {
   async crossDimensionSearch(
     query: string,
     params: import('../api.ts').VfsSearchParams,
+    visibility?: SearchVisibility,
   ): Promise<import('../api.ts').VfsSearchResult[]> {
     const request: import('../api.ts').UnifiedRetrievalRequest = {
+      ...(visibility ? { visibility } : {}),
       queryText: query,
       queryImageBase64: null,
       queryImageMediaType: null,
@@ -209,12 +215,14 @@ export class VfsFullSearchService {
       resourceIds: params.resourceIds ?? null,
       resourceTypes: params.resourceTypes ?? null,
     };
-    const response = params.modality === 'image' || params.modality === 'multimodal'
-      ? await this.backend.searchMultimodal(request)
-      : await this.backend.search(request);
-    const best = response.result.hits[0]?.rrfScore ?? 0;
-    const scored = response.result.hits.map((fused, originalIndex) => {
-      let score = normalizeCompatibilityRrfScore(fused.rrfScore, best);
+    const result = params.modality === 'image' || params.modality === 'multimodal'
+      ? (await this.backend.searchMultimodal(request)).result
+      : this.backend.searchTextResults
+        ? await this.backend.searchTextResults(request)
+        : (await this.backend.search(request)).result;
+    const best = result.hits.reduce((max, row) => Math.max(max, row.rrfScore), 0);
+    const scored = result.hits.map((fused, originalIndex) => {
+      let score = fused.rerankScore ?? fused.normalizedScore ?? normalizeCompatibilityRrfScore(fused.rrfScore, best);
       // Calibrate pure-vector weak hits (zero FTS lexical match & moderate/low cosine similarity) so
       // out-of-domain negative queries do not saturate to score 1.0 under relative RRF normalization.
       const hasFts = fused.provenance.some((p) => p.routeId === 'fts' || p.routeKind === 'full_text');
@@ -255,6 +263,7 @@ export class VfsFullSearchService {
     params: import('../api.ts').VfsSearchParams,
     enableCrossDimension: boolean,
     enableReranking: boolean,
+    visibility?: SearchVisibility,
   ): Promise<import('../api.ts').VfsSearchResult[]> {
     // The legacy flag is wire-compatible only: both values select the unified
     // profile planner (Rust `search_execution_backend`).
@@ -262,17 +271,24 @@ export class VfsFullSearchService {
     let results: import('../api.ts').VfsSearchResult[];
     switch (backend) {
       case 'unified_profile_planner':
-        results = await this.crossDimensionSearch(query, params);
+        results = await this.crossDimensionSearch(query, params, visibility);
         break;
       default: {
         const exhaustive: never = backend;
         throw new Error(`Unsupported search execution backend: ${String(exhaustive)}`);
       }
     }
+    if (visibility && enableReranking && this.rerankRuntime && results.length) {
+      const allowed = visibility(results.map(row => row.resourceId));
+      results = results.filter(row => allowed.has(row.resourceId));
+    }
     // RUST-FIX(RF-W04-rag-search-rerank-flag): Rust also gated on the stored `search.enable_reranking` (default false, no UI writes it), so `enableReranking: true` never reranked here.
     if (enableReranking && results.length > 0 && this.rerankRuntime !== undefined) {
       try {
-        results = await this.rerankRuntime.rerank(query, results);
+        const reranked = await this.rerankRuntime.rerank(query, results);
+        results = params.modality === 'text' && reranked.some((row, i) => row !== results[i])
+          ? rankScoredEditions(query, reranked, row => ({ title: row.resourceTitle ?? null, text: row.chunkText, resourceId: row.resourceId }))
+          : reranked;
       } catch (rerankError) {
         this.logger?.warn(`[VfsFullSearchService] Reranker failed, retaining RRF order: ${messageOf(rerankError)}`);
       }

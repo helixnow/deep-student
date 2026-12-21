@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import plugin from '../index.ts';
-import { databaseFixture, vfsStub } from './database-fixture.ts';
+import { databaseFixture } from './database-fixture.ts';
 import { createSession, getSession } from '../repository/sessions.ts';
 import { createMessage } from '../repository/messages.ts';
 import { createBlock, getBlock } from '../repository/blocks.ts';
@@ -15,7 +15,11 @@ describe('stale anki block reaper slot (manage_session.rs:242-314)', () => {
   let logs: string[];
   beforeEach(async () => {
     f = databaseFixture();
-    host = await createTestHost({ plugins: [plugin], provide: { storage: f.storage, vfs: vfsStub,
+    // Deleting a topic now removes its study-space profile in the VFS transaction.
+    const migration = f.coordinator.migrateSingle('vfs');
+    if (!migration.success) throw new Error(JSON.stringify(migration));
+    const vfs = { version: 1 as const, database: { getConnSafe: () => f.storage.database('vfs') } };
+    host = await createTestHost({ plugins: [plugin], provide: { storage: f.storage, vfs,
       agentApproval: { clearSessionRemembered() {} } } });
     logs = [];
     host.ctx.logger.exporter({ levels: { default: 3 }, export(message) {

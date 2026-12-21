@@ -275,6 +275,7 @@ export function useCloudConfigController({
 
   useEffect(() => {
     return () => {
+      formRevisionRef.current += 1;
       useGlobalSyncStore?.getState?.()?.setHasUnsavedCloudDraft?.(false);
     };
   }, []);
@@ -901,11 +902,15 @@ export function useCloudConfigController({
   }, [clearHistory, setOpProgress]);
 
   const clearConfig = useCallback(async () => {
-    if (accessIssue === 'stale') return;
+    if (accessIssue === 'stale' || savingRef.current) return;
+    const revision = formRevisionRef.current;
+    savingRef.current = true;
+    setSaving(true);
     let clearFailed = false;
     try {
       await cloudApi.clearCloudConfigSsot(expected);
     } catch (e: unknown) {
+      if (revision !== formRevisionRef.current) return;
       const code = readCloudStorageErrorCode(e);
       if (code === 'E_CLOUD_CONFIG_TARGET_CHANGED' || code === 'E_CLOUD_CONFIG_PUBLICATION_INCOMPLETE'
         || code === 'E_CLOUD_CONFIG_RESTORE_BUSY' || code === 'E_CLOUD_CONFIG_STORAGE' || code?.startsWith('SECURE_STORE_')) {
@@ -914,6 +919,16 @@ export function useCloudConfigController({
       }
       clearFailed = true;
       console.warn('Failed to clear cloud config backend SSOT:', e);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+    if (revision !== formRevisionRef.current) {
+      // A new pairing or edits made while the dialog was closing own the form.
+      if (userEditedRef.current) handleAccessError({ code: 'E_CLOUD_CONFIG_TARGET_CHANGED' });
+      window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
+      onConfigChanged?.();
+      return;
     }
     localStorage.removeItem(CONFIG_STORAGE_KEY);
     localStorage.removeItem(cloudApi.CLOUD_STORAGE_LEGACY_STORAGE_KEY);
@@ -934,7 +949,7 @@ export function useCloudConfigController({
     );
     window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
     onConfigChanged?.();
-  }, [accessIssue, expected, localizeCloudError, markSecureStoreIssue, resetForm, t, onConfigChanged]);
+  }, [accessIssue, expected, handleAccessError, localizeCloudError, markSecureStoreIssue, resetForm, t, onConfigChanged]);
 
   const disableEncryption = useCallback(async () => {
     if (accessIssue) return;

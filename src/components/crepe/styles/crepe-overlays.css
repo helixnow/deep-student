@@ -95,7 +95,7 @@
 
 /* Outline heading locate flash */
 .crepe-editor-wrapper .crepe-heading-locate-flash {
-  border-radius: 3px;
+  border-radius: 5px;
   animation: crepe-heading-locate-fade 1.2s ease-out both;
 }
 
@@ -275,16 +275,6 @@
     display: none;
   }
 
-  /* Block handle yields full editing width on mobile/touch */
-  .crepe-editor-wrapper .milkdown .milkdown-block-handle {
-    visibility: hidden;
-    pointer-events: none;
-
-    /* Overrides BlockProvider JS inline left positioning on narrow viewports */
-    /* stylelint-disable-next-line declaration-no-important */
-    left: 0 !important;
-  }
-
   /* Slash & block menu items expand to 44px touch targets */
   .crepe-editor-wrapper .milkdown-slash-menu .menu-groups .menu-group li {
     min-height: 44px;
@@ -309,6 +299,16 @@
 }
 
 @media (pointer: coarse) {
+  /* Block handle yields full editing width on mobile/touch */
+  .crepe-editor-wrapper .milkdown .milkdown-block-handle {
+    visibility: hidden;
+    pointer-events: none;
+
+    /* Overrides BlockProvider JS inline left positioning on narrow viewports */
+    /* stylelint-disable-next-line declaration-no-important */
+    left: 0 !important;
+  }
+
   .notes-editor-toolbar button {
     width: 2.75rem;
     height: 2.75rem;
@@ -461,7 +461,7 @@
 
   .crepe-editor-wrapper .crepe-heading-locate-flash {
     animation: none;
-    background-color: transparent;
+    background-color: var(--ds-selection-wash);
   }
 
   .crepe-editor-wrapper .acr-ai-caret__bar {

@@ -2,6 +2,9 @@
  * 悬停行背景、行尾悬停操作、紧凑表单。通用控件见 styles/notes-form-controls.css。 */
 
 .notes-rel {
+  container: note-relations / inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 10px 12px;
   border-top: 1px solid var(--notes-hairline, hsl(var(--border) / 35%));
   font-size: 0.875rem;
@@ -60,6 +63,7 @@
 }
 
 .notes-rel-list {
+  grid-template-columns: minmax(0, 1fr);
   margin: 8px 0 0;
   padding: 0;
   list-style: none;
@@ -147,6 +151,7 @@
 }
 
 .notes-rel-form {
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: 8px;
   min-width: 0;
@@ -169,6 +174,7 @@
 }
 
 .notes-rel-form-actions {
+  flex-wrap: wrap;
   display: flex;
   justify-content: flex-end;
   gap: 6px;
@@ -190,6 +196,7 @@
 }
 
 .notes-rel-picker-panel {
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: 4px;
   min-width: 0;
@@ -261,10 +268,24 @@
   .notes-rel-row-actions { opacity: 1; }
 
   .notes-rel-icon-button {
-    width: 44px;
-    height: 44px;
+    width: var(--touch-target-size);
+    height: var(--touch-target-size);
   }
-  .notes-rel-picker-item { min-height: 44px; }
+
+  .notes-rel-picker-item,
+  .notes-rel-picker-back,
+  .notes-rel .notes-btn {
+    min-height: var(--touch-target-size);
+  }
+
+  @container note-relations (max-width: 280px) {
+    .notes-rel-row { flex-wrap: wrap; }
+
+    .notes-rel-row-actions {
+      flex-basis: 100%;
+      justify-content: flex-end;
+    }
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

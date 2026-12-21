@@ -1,4 +1,6 @@
 import { useCallback, useSyncExternalStore } from 'react';
+import i18n from 'i18next';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { appRegistry } from './appRegistry';
 import { useWindowStore } from './windowStore';
 
@@ -76,9 +78,18 @@ export function confirmWindowClose(windowId: string): Promise<boolean> {
   const canClose = appRegistry.get(win.typeId)?.canClose;
   if (!canClose) return Promise.resolve(true);
 
-  const confirmation = Promise.resolve().then(() => canClose(win.instanceKey)).then(Boolean).finally(() => {
-    if (closeConfirmations.get(windowId) === confirmation) closeConfirmations.delete(windowId);
-  });
+  const confirmation = Promise.resolve()
+    .then(() => canClose(win.instanceKey))
+    .then(Boolean)
+    .catch((error) => {
+      // 标题栏和快捷键不等待 Promise。确认失败时保留草稿，允许下一次操作重新确认。
+      console.warn('[workbench] close confirmation failed:', error);
+      showGlobalNotification('error', i18n.t('common:vfsErrors.operationFailed'), i18n.t('workbench:a11y.close'));
+      return false;
+    })
+    .finally(() => {
+      if (closeConfirmations.get(windowId) === confirmation) closeConfirmations.delete(windowId);
+    });
   closeConfirmations.set(windowId, confirmation);
   return confirmation;
 }

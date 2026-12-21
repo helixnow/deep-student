@@ -15,6 +15,8 @@ import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { Input } from '@/components/ui/shad/Input';
+import { parseLocalDateNoon } from '@/shared/utils/localDate';
+import { useLocalDateKey } from '@/hooks/useLocalDateKey';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { useTodoSubmission } from './useTodoSubmission';
 import { useTodoStore } from '../../stores/useTodoStore';
@@ -219,7 +221,8 @@ export const TodoQuickAdd: React.FC<{
   }, []);
 
   // 自然语言解析（如「明天交作业 !高」），结果以 chip 预览，提交时应用
-  const parsed = useMemo(() => parseQuickAddInput(title), [title]);
+  const today = useLocalDateKey();
+  const parsed = useMemo(() => parseQuickAddInput(title, parseLocalDateNoon(today) ?? new Date()), [title, today]);
   // 输入、表单和提交共用一份结果。手动改期时，随任务生成的提醒也要跟随日期。
   const finalDueDate = dueDate || parsed.dueDate || (suppressDefaultDue ? undefined : defaultDueDate);
   const finalPriority = priority !== 'none' ? priority : (parsed.priority ?? 'none');
@@ -384,6 +387,7 @@ export const TodoQuickAdd: React.FC<{
           }}
           onKeyDown={handleKeyDown}
           onFocus={() => setIsExpanded(true)}
+          aria-label={t('todo:actions.quickAddPlaceholder')}
           placeholder={t('todo:actions.quickAddPlaceholder')}
           data-todo-quick-add
           className="order-2 min-w-0 flex-1 border-0 bg-transparent pr-2 text-base text-ellipsis shadow-none placeholder:text-muted-foreground/50 focus-visible:ring-0 sm:order-none sm:text-sm [@media(pointer:coarse)]:text-base"

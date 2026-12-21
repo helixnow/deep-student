@@ -96,7 +96,36 @@
   }
 }
 
-/* 主行：「+」固定左端 + 中间独立横滚槽 + 右端控制区并排 */
+/* Keep common actions outside the scrolling rail. */
+.mobile-editor-toolbar__pinned {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 4px;
+  padding-inline: 8px 2px;
+  border-inline-start: 1px solid hsl(var(--border) / 60%);
+}
+
+.mobile-editor-toolbar__notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-inline: 16px 8px;
+  border-bottom: 1px solid hsl(var(--border) / 60%);
+  font-size: var(--font-size-ui);
+}
+
+.mobile-editor-toolbar__notice button {
+  min-height: 44px;
+  min-width: 44px;
+  color: hsl(var(--primary));
+}
+
+.mobile-editor-toolbar[data-inserting='true'] .mobile-editor-toolbar__right-controls {
+  margin-inline-start: auto;
+}
+
 .mobile-editor-toolbar__main-row {
   display: flex;
   flex-direction: row;
@@ -133,16 +162,6 @@
     black calc(100% - 14px),
     transparent 100%
   );
-}
-
-.mobile-editor-toolbar__sep {
-  flex: 0 0 auto;
-  width: 1px;
-  height: 20px;
-  margin: 0 3px;
-  align-self: center;
-  background: hsl(var(--border) / 60%);
-  pointer-events: none;
 }
 
 .mobile-editor-toolbar__right-controls {
@@ -186,36 +205,37 @@
   user-select: none;
   transition:
     background-color var(--notes-hover-transition, 120ms ease),
-    color var(--notes-hover-transition, 120ms ease),
-    scale var(--m-press-dur, 120ms) var(--m-press-ease, cubic-bezier(0.22, 1, 0.36, 1));
+    color var(--notes-hover-transition, 120ms ease);
 }
 
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__main-row {
+.mobile-editor-toolbar__btn svg {
+  transition: scale var(--m-press-dur, 120ms) var(--m-press-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.mobile-editor-toolbar[data-panel='format'] .mobile-editor-toolbar__main-row {
   display: grid;
   grid-template-columns: auto 1fr auto;
 }
 
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__right-controls {
+.mobile-editor-toolbar[data-panel='format'] .mobile-editor-toolbar__right-controls {
   grid-column: 3;
-  background: transparent;
-  border-left: none;
 }
 
 /* 面板独占一整行，固定的插入和键盘按钮不再挤占格式网格的宽度。 */
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller {
+.mobile-editor-toolbar[data-panel='format'] .mobile-editor-toolbar__scroller {
   grid-column: 1 / -1;
   grid-row: 1;
   padding: 0 2px 4px;
   border-bottom: 1px solid hsl(var(--border) / 60%);
 }
 
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller,
+.mobile-editor-toolbar[data-panel='format'] .mobile-editor-toolbar__scroller,
 .mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__insert-row {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, max(64px, 4.5rem)), 1fr));
   align-items: stretch;
   gap: 2px;
-  max-height: min(300px, 42dvh, calc((100dvh - var(--mobile-toolbar-keyboard-offset)) * 0.55));
+  max-height: min(var(--notes-panel-room, 300px), 300px, 42dvh, calc((100dvh - var(--mobile-toolbar-keyboard-offset)) * 0.55));
   overscroll-behavior-y: contain;
   overflow: hidden auto;
   /* stylelint-disable-next-line property-no-vendor-prefix */
@@ -223,15 +243,11 @@
   mask-image: none;
 }
 
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__sep {
-  display: none;
-}
-
 .mobile-editor-toolbar[data-inserting='true'] .mobile-editor-toolbar__scroller {
   display: none;
 }
 
-.mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__scroller .mobile-editor-toolbar__btn,
+.mobile-editor-toolbar[data-panel='format'] .mobile-editor-toolbar__scroller .mobile-editor-toolbar__btn,
 .mobile-editor-toolbar[data-expanded='true'] .mobile-editor-toolbar__insert-row .mobile-editor-toolbar__btn {
   width: 100%;
   min-width: 44px;
@@ -267,11 +283,81 @@
   color: hsl(var(--foreground));
 }
 
-.mobile-editor-toolbar:not([data-expanded='true']) .mobile-editor-toolbar__btn[data-destructive='true'] {
+.mobile-editor-toolbar:not([data-panel='format']) .mobile-editor-toolbar__btn[data-action='table-actions'] {
   width: auto;
-  gap: 4px;
-  padding-inline: 9px;
-  font-size: var(--m-text-caption, var(--font-size-sm, 0.75rem));
+  min-width: 44px;
+  padding: 0 2px;
+  font-size: 11px;
+  flex-direction: column;
+  line-height: 1.1;
+  gap: 1px;
+}
+
+/* Preserve one complete contextual target and never shrink a touch target. */
+@media (width <= 420px) {
+  .mobile-editor-toolbar:not([data-expanded='true']) .mobile-editor-toolbar__scroller {
+    gap: 2px;
+  }
+
+  .mobile-editor-toolbar:not([data-expanded='true']) .mobile-editor-toolbar__btn[data-selection-action='true'] span,
+  .mobile-editor-toolbar:not([data-panel='format']) .mobile-editor-toolbar__btn[data-action='table-actions'] span {
+    display: none;
+  }
+}
+
+/* Keep the same pinned positions across prose, list, table and selection.
+   At 360px, six controls leave room for two full 44px contextual actions. */
+@media (width <= 400px) {
+  .mobile-editor-toolbar__main-row,
+  .mobile-editor-toolbar__pinned,
+  .mobile-editor-toolbar__right-controls {
+    gap: 0;
+    padding-inline: 0;
+  }
+
+  .mobile-editor-toolbar:not([data-expanded='true']) .mobile-editor-toolbar__scroller {
+    padding-inline-end: 0;
+    gap: 0;
+    mask-image: none;
+    scroll-snap-type: x proximity;
+    touch-action: pan-x;
+  }
+
+  .mobile-editor-toolbar__scroller .mobile-editor-toolbar__btn {
+    scroll-snap-align: start;
+  }
+}
+
+.mobile-editor-toolbar__blocks {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(44px, 1fr)) minmax(60px, 1.2fr);
+  align-items: stretch;
+  gap: 2px;
+  padding: 4px;
+}
+
+.mobile-editor-toolbar .mobile-editor-toolbar__blocks .mobile-editor-toolbar__btn {
+  width: 100%;
+  height: auto;
+  min-height: 48px;
+  display: flex;
+  flex-direction: column;
+  padding: 3px 0;
+  gap: 3px;
+  font-size: 11px;
+  line-height: 1.12;
+  white-space: normal;
+}
+
+.mobile-editor-toolbar__blocks [data-action='block-finish'] {
+  color: hsl(var(--primary));
+  background: hsl(var(--primary) / 9%);
+}
+
+.mobile-editor-toolbar__blocks [aria-live] {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .mobile-editor-toolbar .mobile-editor-toolbar__btn[data-destructive='true'] {
@@ -291,9 +377,9 @@
 }
 
 .mobile-editor-toolbar .mobile-editor-toolbar__btn[data-active='true']:enabled {
-  background: hsl(var(--primary) / 14%);
-  box-shadow: inset 0 0 0 1px hsl(var(--primary) / 25%);
-  color: hsl(var(--foreground));
+  background: hsl(var(--primary) / 10%);
+  box-shadow: none;
+  color: hsl(var(--primary));
 }
 
 .mobile-editor-toolbar .mobile-editor-toolbar__btn:disabled {
@@ -306,7 +392,7 @@
 }
 
 /* 触屏按压反馈：token 化时长/缓动的轻微缩放 */
-.mobile-editor-toolbar__btn:enabled:active {
+.mobile-editor-toolbar__btn:enabled:active svg {
   scale: var(--m-press-scale, 0.94);
 }
 
@@ -321,11 +407,12 @@
     transition: none;
   }
 
-  .mobile-editor-toolbar__btn {
+  .mobile-editor-toolbar__btn,
+  .mobile-editor-toolbar__btn svg {
     transition: none;
   }
 
-  .mobile-editor-toolbar__btn:enabled:active {
+  .mobile-editor-toolbar__btn:enabled:active svg {
     scale: 1;
   }
 
@@ -369,11 +456,47 @@
   flex-basis: auto;
 }
 
-/* A landscape phone with the IME open can have less than two rows left.
-   Keep the caret visible. The controls return when the keyboard is dismissed. */
-@media (pointer: coarse) and (max-height: 200px) {
-  body:has(.notes-crepe-shell :is(.ProseMirror, .notes-document-title):focus)
-    :is(.mobile-editor-toolbar, [data-mobile-shell='header']) {
+/* On a short editing surface the tray replaces the command row instead
+   of covering the entire note. Keep format close and insert close reachable. */
+.mobile-editor-toolbar[data-short-viewport][data-expanded] {
+  flex-direction: row;
+  align-items: center;
+}
+
+.mobile-editor-toolbar[data-short-viewport][data-expanded] .mobile-editor-toolbar__main-row {
+  display: flex;
+  width: auto;
+}
+
+.mobile-editor-toolbar[data-short-viewport][data-panel='format'] .mobile-editor-toolbar__main-row {
+  width: 100%;
+}
+
+.mobile-editor-toolbar[data-short-viewport][data-expanded] .mobile-editor-toolbar__pinned,
+.mobile-editor-toolbar[data-short-viewport][data-panel='format'] [data-action='insert-toggle'],
+.mobile-editor-toolbar[data-short-viewport]:where(:not([data-panel='format']))[data-expanded] .mobile-editor-toolbar__right-controls,
+.mobile-editor-toolbar[data-short-viewport]:where(:not([data-panel='format']))[data-expanded] .mobile-editor-toolbar__scroller {
+  display: none;
+}
+
+.mobile-editor-toolbar[data-short-viewport][data-expanded] :is(.mobile-editor-toolbar__scroller, .mobile-editor-toolbar__insert-row) {
+  max-height: 54px;
+  padding-block: 0;
+  scroll-snap-type: y proximity;
+}
+
+.mobile-editor-toolbar[data-short-viewport][data-expanded] :where(.mobile-editor-toolbar__scroller, .mobile-editor-toolbar__insert-row) .mobile-editor-toolbar__btn {
+  min-height: 50px;
+  padding-block: 2px;
+  scroll-snap-align: start;
+}
+
+.mobile-editor-toolbar[data-short-viewport][data-slash-open] {
+  display: none;
+}
+
+@media (pointer: coarse) and (height <= 200px) {
+  body:has(.notes-crepe-shell :is(.ProseMirror, .notes-document-title):focus) [data-mobile-shell='header'] {
     display: none;
   }
 }

@@ -75,6 +75,146 @@ afterEach(() => {
 });
 
 describe('mind map conflict recovery', () => {
+  it.each(['load', 'create'])('retains the previous document when %s finishes before the draft timer', async action => {
+    get().updateNode('root', { text: '切换前的最后一行' });
+    const other = { ...metadata(2), id: 'mm_other' };
+    if (action === 'load') {
+      vi.mocked(api.getMindMap).mockResolvedValueOnce(other);
+      await get().loadMindMap(other.id);
+    } else {
+      vi.mocked(api.createMindMap).mockResolvedValueOnce(other);
+      await get().createNewMindMap('New');
+    }
+    expect(get().mindmapId).toBe(other.id);
+    await reopen();
+    expect(get().document.root.text).toBe('切换前的最后一行');
+    expect(get().isDirty).toBe(true);
+    expect(get().canUndo()).toBe(false);
+  });
+
+  it('continues autosaving the current document when switching fails', async () => {
+    get().updateNode('root', { text: '未切走' });
+    vi.mocked(api.getMindMap).mockRejectedValueOnce(new Error('Offline'));
+    vi.mocked(api.updateMindMap).mockResolvedValueOnce(metadata(2));
+    await expect(get().loadMindMap('mm_other')).rejects.toThrow('Offline');
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(api.updateMindMap).toHaveBeenCalledWith(id, expect.objectContaining({
+      content: expect.stringContaining('未切走'), versionSource: 'auto',
+    }));
+    expect(get().isDirty).toBe(false);
+  });
+
+  it('keeps the original editable if neither local storage nor the server can save before a switch', async () => {
+    get().updateNode('root', { text: 'Only in memory' });
+    limitStorage();
+    vi.mocked(api.getMindMap).mockResolvedValueOnce({ ...metadata(2), id: 'mm_other' });
+    vi.mocked(api.updateMindMap).mockRejectedValueOnce(new Error('Offline'));
+    await expect(get().loadMindMap('mm_other')).rejects.toThrow();
+    expect(get().mindmapId).toBe(id);
+    expect(get().document.root.text).toBe('Only in memory');
+    expect(get().isDirty).toBe(true);
+    vi.unstubAllGlobals();
+    get().saveDraftSync();
+    expect(readDraft(id)?.document.root.text).toBe('Only in memory');
+  });
+
+  it('retires a matching draft after conflict reload while keeping the conflict available', async () => {
+    get().updateNode('root', { text: 'Local' });
+    get().saveDraftSync();
+    remote('Remote', 2);
+    vi.mocked(api.updateMindMap).mockRejectedValueOnce(new Error('MINDMAP_UPDATE_CONFLICT'));
+    expect(await get().save()).toBe(false);
+    expect(readConflictSnapshot(id)?.document.root.text).toBe('Local');
+    expect(readDraft(id)).toBeNull();
+  });
+
+  it('keeps the latest draft on an immediate background failure and retries as an autosave', async () => {
+    get().updateNode('root', { text: '后台编辑' });
+    vi.mocked(api.updateMindMap)
+      .mockRejectedValueOnce(new Error('Offline'))
+      .mockResolvedValueOnce(metadata(2));
+    expect(await get().save({ source: 'auto' })).toBe(false);
+    expect(readDraft(id)?.document.root.text).toBe('后台编辑');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(api.updateMindMap).toHaveBeenLastCalledWith(id, expect.objectContaining({ versionSource: 'auto' }));
+    expect(get().isDirty).toBe(false);
+    expect(readDraft(id)).toBeNull();
+  });
+
+  it('does not erase a second pane’s unsaved input when the first pane finishes saving', async () => {
+    const second = createMindMapStore();
+    await second.getState().loadMindMap(id);
+    get().updateNode('root', { text: 'Pane A' });
+    get().saveDraftSync();
+    let finish!: (value: VfsMindMap) => void;
+    vi.mocked(api.updateMindMap).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const saving = get().save();
+    second.getState().updateNode('root', { text: 'Pane B' });
+    second.getState().saveDraftSync();
+    second.getState().destroy();
+    finish(metadata(2));
+    expect(await saving).toBe(true);
+    remote('Pane A', 2);
+    await reopen();
+    expect(get().document.root.text).toBe('Pane A');
+    expect(get().conflictSnapshot?.document.root.text).toBe('Pane B');
+  });
+
+  it('only clears the exact recovered draft if its original pane keeps editing', async () => {
+    get().updateNode('root', { text: 'Shared' });
+    get().saveDraftSync();
+    const recovered = createMindMapStore();
+    await recovered.getState().loadMindMap(id);
+    expect(recovered.getState().document.root.text).toBe('Shared');
+    get().updateNode('root', { text: 'Typed later' });
+    get().saveDraftSync();
+    vi.mocked(api.updateMindMap).mockResolvedValueOnce(metadata(2));
+    await recovered.getState().save();
+    recovered.getState().destroy();
+    expect(readDraft(id)?.document.root.text).toBe('Typed later');
+  });
+
+  it('does not autosave a quota-reduced draft over an original document with images', async () => {
+    const original = doc('Original');
+    original.root.images = [{ id: 'img', src: 'data:image/png;base64,' + 'a'.repeat(9000), width: 100 }];
+    vi.mocked(api.getMindMapContent).mockResolvedValue(JSON.stringify(original));
+    await get().loadMindMap(id);
+    get().updateNode('root', { text: 'Text to recover' });
+    limitStorage(2000);
+    get().saveDraftSync();
+    vi.unstubAllGlobals();
+    await reopen();
+    expect(get().document.root.images).toEqual(original.root.images);
+    expect(get().conflictSnapshot?.document.root.text).toBe('Text to recover');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(api.updateMindMap).not.toHaveBeenCalled();
+  });
+
+  it('reads the latest fallback even when both storage writes landed in the same millisecond', () => {
+    get().updateNode('root', { text: 'First' });
+    get().saveDraftSync();
+    const local = window.localStorage;
+    vi.stubGlobal('localStorage', {
+      getItem: local.getItem.bind(local),
+      setItem: () => { throw new Error('Quota exceeded'); },
+    });
+    get().updateNode('root', { text: 'Second' });
+    get().saveDraftSync();
+    expect(readDraft(id)?.document.root.text).toBe('Second');
+  });
+
+  it('uses draft display settings after undo restored a document with earlier metadata', async () => {
+    get().setSpacingTier('spacious');
+    get().updateNode('root', { text: 'Undo this' });
+    get().setSpacingTier('compact');
+    get().setTaperedEdges(false);
+    get().undo();
+    get().saveDraftSync();
+    await reopen();
+    expect(get().spacingTier).toBe('compact');
+    expect(get().taperedEdges).toBe(false);
+  });
+
   it('retries writing the same draft version after storage becomes available', () => {
     get().updateNode('root', { text: 'Local' });
     limitStorage();

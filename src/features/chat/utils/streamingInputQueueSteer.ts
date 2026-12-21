@@ -88,10 +88,14 @@ export function buildTurnInterruptMetadata(intent: TurnAbortIntent): TurnInterru
  * - Ctrl/Cmd + Enter = 切换为插入（或当前默认模式的反模式）
  */
 export function resolveFollowupKeyMode(
-  event: { key: string; shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean },
+  event: {
+    key: string; shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean;
+    isComposing?: boolean; keyCode?: number; which?: number; repeat?: boolean;
+  },
   defaultSendMode: SendMode = 'queue',
 ): SendMode | null {
-  if (event.isComposing || event.key !== 'Enter' || event.shiftKey) {
+  if (event.isComposing || event.keyCode === 229 || event.which === 229 ||
+      event.repeat || event.key !== 'Enter' || event.shiftKey) {
     return null;
   }
   const hasModifier = Boolean(event.ctrlKey || event.metaKey);
@@ -181,7 +185,9 @@ export class StreamingFollowupController<TAttachment = unknown> {
     this.resolveInflight = null;
     release?.();
 
-    if (!options?.skipDrain) {
+    // The waiting steer resumes in a microtask. Draining synchronously here
+    // would let an ordinary queued item take the turn it just interrupted.
+    if (!options?.skipDrain && !metadata.interrupted) {
       await this.drainQueue();
     }
     return metadata;
@@ -302,16 +308,22 @@ export class StreamingFollowupController<TAttachment = unknown> {
    */
   async promoteQueuedItemToSteer(id: string): Promise<SubmitFollowupResult<TAttachment>> {
     const idx = this.queuedItems.findIndex((item) => item.id === id);
-    if (idx < 0) {
+    // An existing queued item is not an answer to a newly opened question.
+    if (idx < 0 || this.hasPendingAsk) {
       return { routedTo: 'ignored' };
     }
     const [picked] = this.queuedItems.splice(idx, 1);
-    return this.steer({
-      text: picked.text,
-      attachments: picked.attachments,
-      skillIds: picked.skillIds,
-      fromQueueId: picked.id,
-    });
+    try {
+      return await this.steer({
+        text: picked.text,
+        attachments: picked.attachments,
+        skillIds: picked.skillIds,
+        fromQueueId: picked.id,
+      });
+    } catch (error) {
+      this.queuedItems.splice(idx, 0, picked);
+      throw error;
+    }
   }
 
   /**
@@ -338,9 +350,17 @@ export class StreamingFollowupController<TAttachment = unknown> {
     }
 
     if (this.isStreaming) {
-      this.turnIntent = 'steer';
       const inflight = this.inflightPromise;
-      this.options.onAbortCurrentTurn?.('steer');
+      if (this.turnIntent !== 'steer') {
+        const previousIntent = this.turnIntent;
+        this.turnIntent = 'steer';
+        try {
+          this.options.onAbortCurrentTurn?.('steer');
+        } catch (error) {
+          if (this.inflightPromise === inflight) this.turnIntent = previousIntent;
+          throw error;
+        }
+      }
       if (inflight) {
         await inflight;
       }
@@ -398,9 +418,13 @@ export class StreamingFollowupController<TAttachment = unknown> {
     fromQueueId?: string;
   }): Promise<void> {
     this.beginTurn();
+    const turn = this.inflightPromise;
     try {
       await this.options.onSendTurn(payload);
     } catch (error) {
+      // An observed terminal event already settled this delivery. Its late
+      // acknowledgement cannot roll back a newer turn or requeue this one.
+      if (this.inflightPromise !== turn) return;
       await this.onTurnSettled({ skipDrain: true });
       throw error;
     }

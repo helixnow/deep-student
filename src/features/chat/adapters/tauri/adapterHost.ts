@@ -3,6 +3,7 @@
  */
 
 import type { UnlistenFn } from '@tauri-apps/api/event';
+import type { ChatV2HasActiveStreamCommandResult } from '../../../../../contracts/ipc/generated/L04-chat-session';
 import type { AdapterErrorStoreApi } from '../errors/adapterErrorChannel';
 import type { StoreApi } from 'zustand';
 import type {
@@ -75,6 +76,9 @@ export interface TauriAdapterHost {
   streamExpectation: StreamExpectation | null;
   lastStreamGenerationByMessageId: Map<string, number>;
   pendingStreamCompletion: PendingStreamCompletion | null;
+  cancelReplayPreparation?: () => void;
+  awaitingDetachedTerminal?: ChatV2HasActiveStreamCommandResult;
+  terminalDuringSetup?: SessionEventPayload;
   chatAnkiChunkLogCounter: Map<string, number>;
   variantChunkLogCounter: number;
   retryingAnkiDocumentIds: Set<string>;
@@ -160,7 +164,7 @@ export interface TauriAdapterHost {
     assistantMessageId: string,
     queuedRefs?: ContextRef[]
   ): Promise<void>;
-  executeAbort(): Promise<void>;
+  executeAbort(): Promise<void | false>;
   executeRetry(
     messageId: string,
     modelOverride?: string

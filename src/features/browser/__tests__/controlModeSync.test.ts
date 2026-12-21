@@ -7,6 +7,7 @@ const listenMock = vi.hoisted(() =>
   vi.fn(async (_name: string, _listener: (event: { payload: unknown }) => void) => () => {}),
 );
 const getBrowserStateMock = vi.hoisted(() => vi.fn());
+const listDownloadsMock = vi.hoisted(() => vi.fn());
 const navigateMock = vi.hoisted(() => vi.fn());
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -19,6 +20,7 @@ vi.mock('../browserApi', async (importOriginal) => {
     ...actual,
     getState: getBrowserStateMock,
     navigate: navigateMock,
+    listDownloads: listDownloadsMock,
   };
 });
 
@@ -61,6 +63,7 @@ describe('browser controlModeSync R2-10', () => {
     listenMock.mockResolvedValue(() => {});
     getBrowserStateMock.mockReset();
     navigateMock.mockReset();
+    listDownloadsMock.mockReset();
     getBrowserStateMock.mockResolvedValue({
       sessionId: 'sess-br-1',
       currentUrl: 'https://example.com/final',
@@ -166,6 +169,48 @@ describe('browser controlModeSync R2-10', () => {
       filename: 'attention-is-all-you-need.pdf',
       extension: '.pdf',
     });
+  });
+
+  it('resolves the native completion without an ID only after the host finishes processing', async () => {
+    const url = 'https://study.example/doc.pdf';
+    const download = {
+      id: 'bd_1', browserSessionId: 'sess-br-1', url, sizeBytes: 1024, filename: '1234abcd-doc.pdf',
+      finishedAt: new Date().toISOString(), state: 'completed',
+    };
+    listDownloadsMock.mockResolvedValueOnce([{ ...download, state: 'processing' }])
+      .mockResolvedValueOnce([{ ...download, id: 'other', browserSessionId: 'different' }, download]);
+    vi.useFakeTimers();
+    try {
+      __applyDownloadFinishedPayloadForTest({
+        url, filename: 'doc.pdf', success: true, state: 'completed', receivedBytes: 1024,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useBrowserSessionStore.getState().pendingDownloadNotice).toBeNull();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(listDownloadsMock).toHaveBeenCalledWith('sess-br-1');
+      expect(useBrowserSessionStore.getState().pendingDownloadNotice).toMatchObject({
+        downloadId: 'bd_1', filename: 'doc.pdf', extension: '.pdf', url, sizeBytes: 1024,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not let a late native lookup replace a newer completed download', async () => {
+    const url = 'https://study.example/old.pdf';
+    listDownloadsMock.mockResolvedValueOnce([{
+      id: 'old', browserSessionId: 'sess-br-1', url, filename: 'old.pdf', state: 'completed',
+      finishedAt: new Date().toISOString(),
+    }]);
+    __applyDownloadFinishedPayloadForTest({ url, filename: 'old.pdf', success: true, state: 'completed' });
+    __applyDownloadFinishedPayloadForTest({ id: 'new', filename: 'new.pdf', state: 'completed' });
+    await Promise.resolve();
+    expect(useBrowserSessionStore.getState().pendingDownloadNotice?.downloadId).toBe('new');
+  });
+
+  it('ignores a failed download even if the transport supplied a filename and id', () => {
+    __applyDownloadFinishedPayloadForTest({ id: 'failed', filename: 'bad.pdf', success: false });
+    expect(useBrowserSessionStore.getState().pendingDownloadNotice).toBeNull();
   });
 
   it('本地/内网导航被拦截时自动生成精确 origin 按需授权请求', () => {

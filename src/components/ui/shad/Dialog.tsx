@@ -4,8 +4,11 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '../../../lib/utils';
 import { Slot } from '@radix-ui/react-slot';
 import { Z_INDEX } from '@/config/zIndex';
+import { useOverlayCoordinator } from '../../shared/OverlayCoordinator';
 import { useKeyboardHeight, getLayoutViewportObscuredHeight } from '@/hooks/useKeyboardHeight';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { registerBackHandler, BACK_PRIORITY } from '@/platform/navigation/backHandlers';
+import { isBackTargetActive } from '@/platform/navigation/backTarget';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { springSheet } from '@/styles/motion-springs';
 
 /**
@@ -18,29 +21,38 @@ import { springSheet } from '@/styles/motion-springs';
 const escapeStack: symbol[] = [];
 
 function useDismissable(open: boolean, close: () => void) {
+  const { registerEscapeLayer, hasEscapeLayerAbove } = useOverlayCoordinator();
+  const panelRef = React.useRef<HTMLDivElement>(null);
   const closeRef = React.useRef(close);
   closeRef.current = close;
   React.useEffect(() => {
     if (!open) return;
     const token = Symbol('shad-dialog-esc');
     escapeStack.push(token);
+    const releaseLayer = registerEscapeLayer({ id: token, kind: 'dialog' });
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (escapeStack[escapeStack.length - 1] !== token) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || isComposingKeyEvent(e)) return;
+      if (escapeStack[escapeStack.length - 1] !== token || hasEscapeLayerAbove(token)) return;
+      if (!isBackTargetActive(panelRef.current)) return;
+      e.preventDefault();
       closeRef.current();
     };
     document.addEventListener('keydown', onKeyDown);
     const unregisterBack = registerBackHandler(() => {
+      // Radix Select hides the background dialog while its listbox owns Escape.
+      if (!isBackTargetActive(panelRef.current)) return false;
       closeRef.current();
       return true;
     }, BACK_PRIORITY.overlay);
     return () => {
       const index = escapeStack.indexOf(token);
       if (index >= 0) escapeStack.splice(index, 1);
+      releaseLayer();
       document.removeEventListener('keydown', onKeyDown);
       unregisterBack();
     };
-  }, [open]);
+  }, [open, registerEscapeLayer, hasEscapeLayerAbove]);
+  return panelRef;
 }
 
 type DialogContextValue = {
@@ -187,7 +199,7 @@ export function DialogContent({
   const keyboardHeight = useKeyboardHeight();
   const keyboardAvoid = keyboardHeight > 0;
   // ESC / Android 返回键关闭（hook 必须无条件调用，ctx 缺失时 open 恒为 false）
-  useDismissable(ctx?.open ?? false, () => ctx?.setOpen(false));
+  const panelRef = useDismissable(ctx?.open ?? false, () => ctx?.setOpen(false));
   if (!ctx) return null;
 
   // 如果指定了容器，使用 absolute 定位；否则使用 fixed 定位
@@ -237,6 +249,7 @@ export function DialogContent({
       >
         {/* Dialog content - 实际内容框 */}
         <motion.div
+          ref={panelRef}
           role="dialog"
           aria-modal="true"
           variants={contentVariants}

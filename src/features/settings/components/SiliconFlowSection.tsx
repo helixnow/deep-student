@@ -336,6 +336,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
               ];
           await invoke('save_vendor_configs', {
             configs: nextVendors.map(serializeConfigForWire),
+            base: vendorsList.map(serializeConfigForWire),
           });
         }
       } else {
@@ -349,6 +350,7 @@ export const SiliconFlowSection: React.FC<SiliconFlowSectionProps> = ({
           );
           await invoke('save_vendor_configs', {
             configs: nextVendors.map(serializeConfigForWire),
+            base: vendorsList.map(serializeConfigForWire),
           });
         }
         if (typeof window !== 'undefined') {

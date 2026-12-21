@@ -79,6 +79,34 @@ describe('TodoQuickAdd deferred blur collapse (DEFECT-4)', () => {
     }
   });
 
+  it.each(['midnight', 'wake'])('recomputes relative dates and cross-day reminders after %s without retyping', async (event) => {
+    vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 59));
+    const createItem = vi.fn(async () => ({ id: 'saved' }));
+    const original = useTodoStore.getState().createItem;
+    useTodoStore.setState({ createItem: createItem as never, inputDrafts: {} });
+    try {
+      render(<TodoQuickAdd />);
+      const input = screen.getByPlaceholderText('todo:actions.quickAddPlaceholder');
+      act(() => input.focus());
+      fireEvent.change(input, { target: { value: '明天00:10交英语作业，提前15分钟提醒我' } });
+      expect(screen.getByLabelText('todo:fields.dueDate')).toHaveValue('2027-01-01');
+      act(() => {
+        if (event === 'midnight') vi.advanceTimersByTime(2000);
+        else {
+          vi.setSystemTime(new Date(2027, 0, 1, 1));
+          window.dispatchEvent(new Event('focus'));
+        }
+      });
+      expect(screen.getByLabelText('todo:fields.dueDate')).toHaveValue('2027-01-02');
+      await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+      expect(createItem).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        title: '交英语作业', dueDate: '2027-01-02', dueTime: '00:10', reminder: '2027-01-01T23:55',
+      }));
+    } finally {
+      useTodoStore.setState({ createItem: original, inputDrafts: {} });
+    }
+  });
+
   it('keeps parsed fields and manually adjusted reminders consistent through submit', async () => {
     const createItem = vi.fn(async () => ({ id: 'saved' }));
     const original = useTodoStore.getState().createItem;

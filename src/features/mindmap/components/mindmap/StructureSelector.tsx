@@ -12,7 +12,6 @@ import { cn } from '@/utils/cn';
 import { Z_INDEX } from '@/config/zIndex';
 import { useMotionPresence } from '@/hooks/useMotionPresence';
 import { DsButton } from '@/components/ui/DsButton';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import {
   BACK_PRIORITY,
@@ -164,61 +163,61 @@ function isFishbonePreset(preset: IPreset): boolean {
 const PresetItem: React.FC<PresetItemProps> = ({ preset, isActive, onClick }) => {
   const { t } = useTranslation('mindmap');
   const resolvedName = t(preset.name);
-  const iconClassName = cn(
-    'transition-colors motion-reduce:transition-none',
-    isActive ? 'text-primary' : 'text-muted-foreground',
-  );
+  const iconClassName = 'mm-structure-thumbnail transition-colors motion-reduce:transition-none';
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span className="inline-flex w-full">
-          <DsButton variant="ghost"
-            className={cn(
-              'mm-structure-preset',
-              'flex items-center justify-center',
-              isActive
-                ? 'is-active'
-                : '',
-              preset.locked && 'opacity-60 cursor-not-allowed'
-            )}
-            onClick={onClick}
-            disabled={preset.locked}
-            aria-pressed={isActive}
-            aria-label={resolvedName}
-            data-preset-id={preset.id}
-          >
-            {/* 预设图标 */}
-            {isFishbonePreset(preset) ? (
-              <FishbonePresetIcon
-                direction={preset.layoutDirection}
-                className={iconClassName}
-              />
-            ) : (
-              <PresetIcon
-                category={preset.category}
-                direction={preset.layoutDirection}
-                className={iconClassName}
-              />
-            )}
+    <DsButton variant="ghost"
+      className={cn(
+        'mm-structure-preset',
+        'flex items-center justify-center',
+        isActive
+          ? 'is-active'
+          : '',
+        preset.locked && 'opacity-60 cursor-not-allowed'
+      )}
+      onClick={onClick}
+      disabled={preset.locked}
+      aria-pressed={isActive}
+      aria-label={resolvedName}
+      title={resolvedName}
+      data-preset-id={preset.id}
+    >
+      {/* 预设图标 */}
+      {preset.layoutId === 'timeline' ? (
+        <svg className={iconClassName} viewBox="0 0 40 28" fill="currentColor" aria-hidden>
+          <path d="M2 14h36m-30 0V8m12 6v6m12-6V8" stroke="currentColor" strokeWidth="1.5" />
+          <rect x="3" y="4" width="10" height="5" rx="1.5" />
+          <rect x="15" y="19" width="10" height="5" rx="1.5" />
+          <rect x="27" y="4" width="10" height="5" rx="1.5" />
+        </svg>
+      ) : isFishbonePreset(preset) ? (
+        <FishbonePresetIcon
+          direction={preset.layoutDirection}
+          className={iconClassName}
+        />
+      ) : (
+        <PresetIcon
+          category={preset.category}
+          direction={preset.layoutDirection}
+          className={iconClassName}
+        />
+      )}
 
-            {/* 选中标记 */}
-            {isActive && (
-              <div className="mm-structure-check">
-                <Check className="w-3 h-3" strokeWidth={2.5} />
-              </div>
-            )}
+      <span className="mm-structure-direction">
+        {preset.layoutId === 'timeline' ? t('layouts.timeline') : t(`structure.directions.${preset.layoutDirection}`)}
+      </span>
+      {isActive && (
+        <div className="mm-structure-check">
+          <Check className="w-3 h-3" strokeWidth={2.5} />
+        </div>
+      )}
 
-            {/* 锁定标记 */}
-            {preset.locked && (
-              <div className="absolute -top-1 -right-1 w-4 h-4 bg-muted-foreground rounded-full flex items-center justify-center">
-                <Lock className="w-2.5 h-2.5 text-muted" />
-              </div>
-            )}
-          </DsButton>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent side="top">{resolvedName}</TooltipContent>
-    </Tooltip>
+      {/* 锁定标记 */}
+      {preset.locked && (
+        <div className="absolute -top-1 -right-1 w-4 h-4 bg-muted-foreground rounded-full flex items-center justify-center">
+          <Lock className="w-2.5 h-2.5 text-muted" />
+        </div>
+      )}
+    </DsButton>
   );
 };
 
@@ -324,13 +323,6 @@ const StructureSelectorPanelBody: React.FC<{
           {activePreset && (
             <span className="mm-panel-current">{t(activePreset.name)}</span>
           )}
-        </div>
-      )}
-
-      {isInline && activePreset && (
-        <div className="mb-3 text-xs text-[var(--mm-text-secondary)]">
-          {t('structure.current')}{' '}
-          <span className="text-[var(--mm-primary)] font-medium">{t(activePreset.name)}</span>
         </div>
       )}
 
@@ -493,7 +485,7 @@ export const StructureSelector: React.FC<StructureSelectorProps> = ({
   // inline 模式：直接渲染面板内容
   if (isInline) {
     return (
-      <div className={cn('p-2', className)}>
+      <div className={cn('px-2', className)}>
         <StructureSelectorPanelBody isInline onSelectPreset={handleSelectComplete} />
       </div>
     );

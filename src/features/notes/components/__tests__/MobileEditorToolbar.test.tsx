@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { handleAndroidBack, registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { EditorState, TextSelection, type Transaction } from '@milkdown/prose/state';
 import { EditorView } from '@milkdown/prose/view';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -63,6 +64,18 @@ function mockCommands(): MobileEditorToolbarCommands {
 
 function byAction(id: string): HTMLButtonElement {
   return document.querySelector(`[data-action="${id}"]`) as HTMLButtonElement;
+}
+
+function toolbarWithLayout() {
+  const toolbar = screen.getByTestId('mobile-editor-toolbar');
+  // jsdom has no layout, but the back coordinator checks for a visible box.
+  toolbar.getClientRects = () => [toolbar.getBoundingClientRect()] as unknown as DOMRectList;
+  return toolbar;
+}
+
+
+function expandFormat() {
+  fireEvent.click(screen.getByRole('button', { name: '展开全部工具' }));
 }
 
 function actionOrder(): string[] {
@@ -133,9 +146,11 @@ describe('MobileEditorToolbar', () => {
     expect(screen.getByTestId('mobile-editor-toolbar-scroller')).toBeInTheDocument();
   });
 
-  it('最小基础命令集按逻辑分组顺序：插入开关 | 撤销重做 | B/I/S | 标题列表 | 缩进', () => {
+  it('主行保留固定操作和行内格式，完整命令可从格式面板访问', () => {
     const commands = mockCommands();
     render(<MobileEditorToolbar commands={commands} visible />);
+    expect(actionOrder()).toEqual(['insert-toggle', 'undo', 'redo', 'bold', 'italic', 'strikethrough']);
+    expandFormat();
     expect(actionOrder()).toEqual([
       'insert-toggle',
       'undo',
@@ -151,7 +166,7 @@ describe('MobileEditorToolbar', () => {
       'outdent',
       'indent',
     ]);
-    expect(screen.getAllByTestId('mobile-editor-toolbar-sep')).toHaveLength(4);
+    expect(byAction('bold').closest('.mobile-editor-toolbar__pinned')).toBeTruthy();
   });
 
   it('各按钮点击触发对应 commands 回调', () => {
@@ -164,6 +179,7 @@ describe('MobileEditorToolbar', () => {
     fireEvent.click(byAction('redo'));
     expect(commands.redo).toHaveBeenCalledTimes(1);
 
+    expandFormat();
     fireEvent.click(byAction('outdent'));
     expect(commands.outdent).toHaveBeenCalledTimes(1);
 
@@ -195,7 +211,7 @@ describe('MobileEditorToolbar', () => {
     expect(commands.toggleTaskList).toHaveBeenCalledTimes(1);
   });
 
-  it('P0-5：hasSelection=true 时在最前方醒目浮现 5 大选区学习动作并触发对应回调', () => {
+  it('hasSelection=true 时固定操作之后显示选区动作并触发对应回调', () => {
     const selectionActions = {
       onHighlight: vi.fn(),
       onCloze: vi.fn(),
@@ -214,8 +230,8 @@ describe('MobileEditorToolbar', () => {
     );
 
     const order = actionOrder();
-    expect(order.slice(0, 6)).toEqual([
-      'insert-toggle',
+    expect(order.slice(0, 9)).toEqual([
+      'insert-toggle', 'undo', 'redo', 'bold',
       'highlight',
       'cloze',
       'ask-ai',
@@ -315,7 +331,7 @@ describe('MobileEditorToolbar', () => {
     const commands = buildMobileEditorCommands(api);
     const toolbar = <MobileEditorToolbar commands={commands} visible activeStates={{ bullet: true }} />;
     const { rerender } = render(toolbar);
-    const order = ['insert-toggle', 'undo', 'redo', 'outdent', 'indent', 'move-block-up', 'move-block-down'];
+    const order = ['insert-toggle', 'undo', 'redo', 'bold', 'outdent', 'indent', 'move-block-up', 'move-block-down'];
     expect(actionOrder().slice(0, order.length)).toEqual(order);
     expect(byAction('move-block-down')).toBeDisabled();
     const rail = screen.getByTestId('mobile-editor-toolbar-scroller');
@@ -341,6 +357,7 @@ describe('MobileEditorToolbar', () => {
     const commands = buildMobileEditorCommands(api);
     const { rerender } = render(<MobileEditorToolbar commands={commands} visible />);
 
+    expandFormat();
     fireEvent.click(byAction('move-block-up'));
     expect(view.state.doc.child(0).textContent).toBe('Second');
     expect(view.state.doc.child(1).textContent).toBe('First');
@@ -357,7 +374,7 @@ describe('MobileEditorToolbar', () => {
     expect(blurSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('inTable=true 时浮现移动端表格行列增删快捷按钮', () => {
+  it('行列操作须显式打开，所有上下文保留固定操作', () => {
     const commands: MobileEditorToolbarCommands = {
       ...mockCommands(),
       addTableRow: vi.fn(),
@@ -367,25 +384,83 @@ describe('MobileEditorToolbar', () => {
     };
     render(<MobileEditorToolbar commands={commands} visible inTable />);
 
-    expect(actionOrder().slice(0, 5)).toEqual([
-      'insert-toggle',
-      'table-add-row',
-      'table-add-col',
-      'table-del-row',
-      'table-del-col',
-    ]);
-    expect(byAction('table-del-row')).toHaveTextContent('删除行');
-    expect(byAction('table-del-col')).toHaveTextContent('删除列');
-
-    fireEvent.click(byAction('table-add-row'));
-    fireEvent.click(byAction('table-add-col'));
-    fireEvent.click(byAction('table-del-row'));
-    fireEvent.click(byAction('table-del-col'));
+    const stable = ['insert-toggle', 'undo', 'redo', 'bold'];
+    expect(actionOrder()).toEqual([...stable, 'table-actions']);
+    const pinned = stable.map(byAction);
+    expect(byAction('table-del-row')).toBeNull();
+    for (const command of ['table-add-row', 'table-add-col', 'table-del-row', 'table-del-col']) {
+      fireEvent.click(byAction('table-actions'));
+      expect(byAction('table-del-row')).toHaveTextContent('删除行');
+      expect(byAction('table-del-col')).toHaveTextContent('删除列');
+      stable.forEach((id, index) => expect(byAction(id)).toBe(pinned[index]));
+      fireEvent.click(byAction(command));
+      expect(byAction('table-del-row')).toBeNull();
+    }
 
     expect(commands.addTableRow).toHaveBeenCalledTimes(1);
     expect(commands.addTableColumn).toHaveBeenCalledTimes(1);
     expect(commands.deleteTableRow).toHaveBeenCalledTimes(1);
     expect(commands.deleteTableColumn).toHaveBeenCalledTimes(1);
+  });
+
+  it('正文、列表、选区、表格间连续切换时保留同一组固定 DOM 节点', () => {
+    const commands = { ...mockCommands(), toggleHighlight: vi.fn(), deleteTableRow: vi.fn() };
+    const toolbar = <MobileEditorToolbar commands={commands} visible />;
+    const { rerender } = render(toolbar);
+    const stable = ['insert-toggle', 'undo', 'redo', 'bold'];
+    const nodes = stable.map(byAction);
+    for (const props of [{ activeStates: { bullet: true } }, { hasSelection: true }, { inTable: true }, {}]) {
+      rerender(React.cloneElement(toolbar, props));
+      expect(actionOrder().slice(0, 4)).toEqual(stable);
+      stable.forEach((id, index) => expect(byAction(id)).toBe(nodes[index]));
+      fireEvent.click(byAction('bold'));
+    }
+    expect(commands.toggleBold).toHaveBeenCalledTimes(4);
+    expect(commands.deleteTableRow).not.toHaveBeenCalled();
+  });
+
+  it('Android 返回先关闭工具面板，之后才退到底层页面', () => {
+    const commands = { ...mockCommands(), deleteTableRow: vi.fn(), dismissKeyboard: vi.fn() };
+    render(<MobileEditorToolbar commands={commands} visible inTable />);
+    const root = screen.getByTestId('mobile-editor-toolbar');
+    vi.spyOn(root, 'getClientRects').mockReturnValue([new DOMRect(0, 0, 390, 160)] as unknown as DOMRectList);
+    const viewBack = vi.fn(() => true);
+    const dispose = registerBackHandler(viewBack, BACK_PRIORITY.view);
+    try {
+      for (const open of [expandFormat, () => fireEvent.click(byAction('insert-toggle')), () => fireEvent.click(byAction('table-actions'))]) {
+        open();
+        expect(root).toHaveAttribute('data-expanded');
+        act(() => { expect(handleAndroidBack()).toBe(true); });
+        expect(root).not.toHaveAttribute('data-expanded');
+        expect(viewBack).not.toHaveBeenCalled();
+      }
+      expect(handleAndroidBack()).toBe(true);
+      expect(viewBack).toHaveBeenCalledOnce();
+      expandFormat();
+      fireEvent.click(byAction('dismiss-keyboard'));
+      expect(root).not.toHaveAttribute('data-expanded');
+      expect(commands.dismissKeyboard).toHaveBeenCalledOnce();
+    } finally { dispose(); }
+  });
+
+  it('删除后提供即时撤销，后续编辑使该入口失效', () => {
+    const undo = { isCurrent: vi.fn(() => true), undo: vi.fn() };
+    const commands = { ...mockCommands(), deleteTableColumn: () => undo };
+    const toolbar = <MobileEditorToolbar commands={commands} visible inTable />;
+    const { rerender } = render(toolbar);
+    const remove = () => {
+      fireEvent.click(byAction('table-actions'));
+      fireEvent.click(byAction('table-del-col'));
+      expect(screen.getByRole('status')).toHaveTextContent('已删除列');
+    };
+    remove();
+    fireEvent.click(byAction('undo-table-delete'));
+    expect(undo.undo).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('status')).toBeNull();
+    remove();
+    undo.isCurrent.mockReturnValue(false);
+    rerender(React.cloneElement(toolbar));
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
   it('「+」插入菜单将高频动作排在最前，6 项分栏/康奈尔移至队尾且使用互不相同的图标', () => {
@@ -450,7 +525,7 @@ describe('MobileEditorToolbar', () => {
     const originalActions = actionOrder();
     fireEvent.click(screen.getByRole('button', { name: '展开全部工具' }));
     expect(screen.getByTestId('mobile-editor-toolbar')).toHaveAttribute('data-expanded', 'true');
-    expect(actionOrder()).toEqual(originalActions);
+    expect(actionOrder()).toEqual(expect.arrayContaining(originalActions));
     expect(byAction('generateCards')).toHaveTextContent('生成卡片');
     fireEvent.click(byAction('generateCards'));
     expect(commands.generateCards).toHaveBeenCalledOnce();
@@ -471,6 +546,27 @@ describe('MobileEditorToolbar', () => {
     expect(screen.queryByTestId('mobile-editor-toolbar-insert-row')).toBeNull();
   });
 
+  it('Android 返回依次收起分栏与模板、插入面板，不触发命令或收起键盘', () => {
+    keyboardState.shown = true;
+    const commands = { ...mockCommands(), convertCornell: vi.fn(), dismissKeyboard: vi.fn() };
+    render(<MobileEditorToolbar commands={commands} visible />);
+    const toolbar = toolbarWithLayout();
+    fireEvent.click(byAction('insert-toggle'));
+    const summary = screen.getByText('分栏与模板');
+    fireEvent.click(summary);
+    byAction('convertCornell').focus();
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(summary.parentElement).not.toHaveAttribute('open');
+    expect(summary).toHaveFocus();
+    expect(toolbar).toHaveAttribute('data-inserting', 'true');
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(byAction('insert-toggle')).toHaveFocus();
+    expect(toolbar).not.toHaveAttribute('data-expanded');
+    expect(commands.convertCornell).not.toHaveBeenCalled();
+    expect(commands.dismissKeyboard).not.toHaveBeenCalled();
+    expect(handleAndroidBack()).toBe(false);
+  });
+
   it('插入面板有文字标签，收起时一并关闭', () => {
     render(<MobileEditorToolbar commands={mockCommands()} visible />);
     fireEvent.click(byAction('insert-toggle'));
@@ -478,6 +574,94 @@ describe('MobileEditorToolbar', () => {
     expect(screen.getByTestId('mobile-editor-toolbar')).toHaveAttribute('data-inserting', 'true');
     fireEvent.click(screen.getByRole('button', { name: '收起工具栏' }));
     expect(screen.queryByTestId('mobile-editor-toolbar-insert-row')).not.toBeInTheDocument();
+  });
+
+  it.each(['插入', '格式'])('Android 返回先收起%s面板，保留编辑位置，再交给笔记页', (panel) => {
+    const viewBack = vi.fn(() => true);
+    const unregister = registerBackHandler(viewBack, BACK_PRIORITY.view);
+    try {
+      const { view } = createProseEditor();
+      const commands = { ...mockCommands(), dismissKeyboard: vi.fn() };
+      render(<MobileEditorToolbar commands={commands} visible />);
+      const toolbar = toolbarWithLayout();
+      view.focus();
+      const selection = view.state.selection;
+      view.dom.scrollTop = 123;
+      fireEvent.click(panel === '插入' ? byAction('insert-toggle') : screen.getByRole('button', { name: '展开全部工具' }));
+      expect(toolbar).toHaveAttribute('data-expanded', 'true');
+
+      act(() => { expect(handleAndroidBack()).toBe(true); });
+      expect(viewBack).not.toHaveBeenCalled();
+      expect(toolbar).not.toHaveAttribute('data-expanded');
+      expect(screen.queryByTestId('mobile-editor-toolbar-insert-row')).toBeNull();
+      expect(commands.dismissKeyboard).not.toHaveBeenCalled();
+      expect(view.dom).toHaveFocus();
+      expect(view.state.selection.eq(selection)).toBe(true);
+      expect(view.dom.scrollTop).toBe(123);
+
+      act(() => { expect(handleAndroidBack()).toBe(true); });
+      expect(viewBack).toHaveBeenCalledOnce();
+    } finally {
+      unregister();
+    }
+  });
+
+  it('Android 返回先交给上层菜单，插入按钮获得焦点时收起面板恢复到开关', () => {
+    render(<MobileEditorToolbar commands={mockCommands()} visible />);
+    const toolbar = toolbarWithLayout();
+    fireEvent.click(byAction('insert-toggle'));
+    byAction('image').focus();
+    const menuBack = vi.fn(() => true);
+    const unregister = registerBackHandler(menuBack, BACK_PRIORITY.overlay);
+    try {
+      act(() => { expect(handleAndroidBack()).toBe(true); });
+      expect(menuBack).toHaveBeenCalledOnce();
+      expect(toolbar).toHaveAttribute('data-inserting', 'true');
+    } finally {
+      unregister();
+    }
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(byAction('insert-toggle')).toHaveFocus();
+    expect(handleAndroidBack()).toBe(false);
+  });
+
+  it('隐藏、切换或卸载的工具栏不拦截 Android 返回', () => {
+    const commands = mockCommands();
+    const { rerender, unmount } = render(<MobileEditorToolbar commands={commands} visible />);
+    const toolbar = toolbarWithLayout();
+    fireEvent.click(byAction('insert-toggle'));
+    toolbar.style.visibility = 'hidden';
+    act(() => { expect(handleAndroidBack()).toBe(false); });
+    expect(toolbar).toHaveAttribute('data-inserting', 'true');
+    rerender(<MobileEditorToolbar commands={commands} visible={false} />);
+    expect(handleAndroidBack()).toBe(false);
+    rerender(<MobileEditorToolbar commands={commands} visible />);
+    expect(toolbarWithLayout()).not.toHaveAttribute('data-expanded');
+    fireEvent.click(byAction('insert-toggle'));
+    unmount();
+    expect(handleAndroidBack()).toBe(false);
+  });
+
+  it('上层 Radix 通过 Escape 关闭时不连带收起工具栏，输入法合成期间也忽略 Escape', () => {
+    const onEscape = vi.fn();
+    render(<>
+      <MobileEditorToolbar commands={mockCommands()} visible />
+      <div role="dialog" tabIndex={-1} data-state="closed" onKeyDown={onEscape} />
+    </>);
+    const toolbar = toolbarWithLayout();
+    fireEvent.click(byAction('insert-toggle'));
+    const dialog = screen.getByRole('dialog');
+    dialog.dataset.state = 'open';
+    dialog.focus();
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(onEscape).toHaveBeenCalledWith(expect.objectContaining({ key: 'Escape' }));
+    expect(toolbar).toHaveAttribute('data-expanded', 'true');
+    dialog.dataset.state = 'closed';
+    fireEvent.keyDown(document, { key: 'Escape', isComposing: true });
+    expect(toolbar).toHaveAttribute('data-expanded', 'true');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(toolbar).not.toHaveAttribute('data-expanded');
+    expect(handleAndroidBack()).toBe(false);
   });
 
   it('插入条：展开后含 image/slash，点击后触发回调并收起', () => {
@@ -532,6 +716,7 @@ describe('MobileEditorToolbar', () => {
     };
     render(<MobileEditorToolbar commands={commands} visible />);
 
+    expandFormat();
     const find = byAction('find');
     expect(find).toBeTruthy();
     expect(find.getAttribute('aria-label')).toBe('查找');
@@ -546,6 +731,7 @@ describe('MobileEditorToolbar', () => {
     };
     render(<MobileEditorToolbar commands={commands} visible />);
 
+    expandFormat();
     const generate = byAction('generateCards');
     expect(generate).toBeTruthy();
     expect(generate.getAttribute('aria-label')).toBe('生成卡片');
@@ -573,6 +759,7 @@ describe('MobileEditorToolbar', () => {
     expect(byAction('bold').getAttribute('aria-pressed')).toBe('true');
     expect(byAction('italic').getAttribute('data-active')).toBeNull();
     expect(byAction('italic').getAttribute('aria-pressed')).toBe('false');
+    expandFormat();
     expect(byAction('h2').getAttribute('data-active')).toBe('true');
     expect(byAction('undo').getAttribute('aria-pressed')).toBeNull();
   });
@@ -603,6 +790,7 @@ describe('MobileEditorToolbar', () => {
     };
     render(<MobileEditorToolbar commands={commands} visible />);
 
+    expandFormat();
     expect(byAction('generateCards').className).toContain('mobile-editor-toolbar__btn');
 
     const css = readFileSync(

@@ -1,3 +1,4 @@
+import { parseOcclusionSpec } from '../../utils/imageOcclusion';
 import { t } from '@/utils/i18n';
 import type {
   ExportCardValidationIssue,
@@ -38,6 +39,13 @@ export interface ExportableCardLike {
 const hasText = (value: unknown): value is string =>
   typeof value === 'string' && value.trim().length > 0;
 
+// 对齐 APKG 宿主剥离的协议字段。Anki 自定义字段仍可以使用 Anki 前缀。
+const metadataFields = new Set([
+  'ankinoteid', 'ankicardid', 'ankicardord', 'ankicardscope', 'ankideckid',
+  'ankimodelid', 'ankimodelname', 'ankischedtype', 'ankiqueue', 'ankidue',
+  'ankiivl', 'ankifactor', 'ankireps', 'ankilapses', 'ankifsrs',
+]);
+
 const resolveCardFields = (card: ExportableCardLike): Record<string, string> => {
   if (card.fields && Object.keys(card.fields).length > 0) return card.fields;
   if (card.extra_fields && Object.keys(card.extra_fields).length > 0) return card.extra_fields;
@@ -65,7 +73,6 @@ export function validateCardsForExport(
   cards.forEach((card, index) => {
     const cardId = hasText(card.id) ? card.id : undefined;
     const fields = resolveCardFields(card);
-    const fieldValues = Object.values(fields);
     const isErrorCard = card.isErrorCard === true || card.is_error_card === true;
     const front = hasText(card.front) ? card.front : fields.Front;
     const back = hasText(card.back) ? card.back : fields.Back;
@@ -73,7 +80,9 @@ export function validateCardsForExport(
       hasText(front) ||
       hasText(back) ||
       hasText(card.text ?? undefined) ||
-      fieldValues.some(hasText);
+      Object.entries(fields).some(([key, value]) =>
+        !key.startsWith('_') && !metadataFields.has(key.toLowerCase()) && hasText(value)) ||
+      parseOcclusionSpec(fields) !== null;
 
     let blocked = false;
 

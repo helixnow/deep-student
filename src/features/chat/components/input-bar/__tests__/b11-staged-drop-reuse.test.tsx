@@ -216,6 +216,70 @@ describe('B11 WebUI dropped staged path reuse', () => {
     },
   );
 
+  it('keeps a file pasted before idle initialization in its original session', async () => {
+    const first = sessionManager.getOrCreate('paste-before-idle');
+    const second = sessionManager.getOrCreate('paste-other');
+    invokeMock.mockImplementation(async (command: string) =>
+      command === 'vfs_upload_attachment' ? { sourceId: 'file_original', resourceHash: 'hash' } : null);
+    const ui = render(<SessionComposer sessionId="paste-before-idle" />);
+    try {
+      fireEvent.paste(ui.container.querySelector('textarea')!, {
+        clipboardData: { files: [new File(['A'], 'same.txt', { type: 'text/plain' })], getData: () => '' },
+      });
+      ui.rerender(<SessionComposer sessionId="paste-other" />);
+      await waitFor(() => expect(createOrReuseMock).toHaveBeenCalledTimes(1));
+      expect(second.getState().attachments).toEqual([]);
+      expect(second.getState().pendingContextRefs).toEqual([]);
+      expect(first.getState().attachments).toMatchObject([{ name: 'same.txt', status: 'ready' }]);
+      expect(first.getState().pendingContextRefs).toMatchObject([{ resourceId: 'res_1' }]);
+    } finally {
+      ui.unmount();
+      await sessionManager.destroy('paste-before-idle');
+      await sessionManager.destroy('paste-other');
+    }
+  });
+
+  it.each(['switch', 'remove'] as const)('tracks large media while staging across %s', async (action) => {
+    delete (globalThis as { __DS_WEBUI__?: boolean }).__DS_WEBUI__;
+    const sessionId = 'media-' + action;
+    const store = sessionManager.getOrCreate(sessionId);
+    const other = sessionManager.getOrCreate('media-other');
+    const path = '/tmp/isolated-' + action + '.mp4';
+    const staged = Promise.withResolvers<{ uploadId: string; size: number }>();
+    const size = 256 * 1024 * 1024;
+    recordDroppedEntryKinds([{ path, kind: 'file' }]);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'vfs_ensure_inbox_folder') return { id: 'fld_inbox', title: 'Inbox' };
+      if (cmd === 'get_file_size') return size;
+      if (cmd === 'staged_upload_from_path') return staged.promise;
+      if (cmd === 'vfs_upload_file') return { sourceId: 'file_media', resourceHash: 'hash' };
+      return null;
+    });
+    const ui = render(<SessionComposer sessionId={sessionId} />);
+    try {
+      await waitFor(() => expect(nativeDragDropHandler).not.toBeNull());
+      await act(async () => { nativeDragDropHandler?.({ payload: { type: 'drop', paths: [path] } }); });
+      await waitFor(() => expect(store.getState().attachments[0]?.status).toBe('uploading'));
+      if (action === 'switch') ui.rerender(<SessionComposer sessionId="media-other" />);
+      else act(() => store.getState().removeAttachment(store.getState().attachments[0].id));
+      await act(async () => { staged.resolve({ uploadId: 'up_media', size }); });
+      expect(other.getState().attachments).toEqual([]);
+      expect(other.getState().pendingContextRefs).toEqual([]);
+      if (action === 'remove') {
+        expect(invokeMock).toHaveBeenCalledWith('staged_upload_abort', { uploadId: 'up_media' });
+        expect(invokeMock).not.toHaveBeenCalledWith('vfs_upload_file', expect.anything());
+        expect(store.getState().pendingContextRefs).toEqual([]);
+      } else {
+        expect(store.getState().attachments).toMatchObject([{ status: 'ready', sourceId: 'file_media' }]);
+        expect(store.getState().pendingContextRefs).toMatchObject([{ resourceId: 'res_1' }]);
+      }
+    } finally {
+      ui.unmount();
+      await sessionManager.destroy(sessionId);
+      await sessionManager.destroy('media-other');
+    }
+  });
+
   it('reuses staged server paths on WebUI drops without read_file_bytes download or byte re-upload', async () => {
     const stagedPath = '/tmp/opencode/web-staged/slot-1/notes.txt';
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
@@ -399,8 +463,8 @@ describe('B11 WebUI dropped staged path reuse', () => {
     ]);
 
     createOrReuseMock.mockImplementation(async (req: { type?: string; sourceId?: string }) => ({
-      resourceId: req?.type === 'folder' ? 'res_folder_course' : `res_${req?.sourceId ?? 'file'}`,
-      hash: req?.type === 'folder' ? 'hash_folder_course' : 'hash_huge_video',
+      resourceId: req?.sourceId === 'fld_course_pack' ? 'res_folder_course' : `res_${req?.sourceId ?? 'file'}`,
+      hash: req?.sourceId === 'fld_course_pack' ? 'hash_folder_course' : 'hash_huge_video',
       isNew: true,
     }));
 
@@ -420,19 +484,26 @@ describe('B11 WebUI dropped staged path reuse', () => {
           hasMore: false,
           nextOffset: null,
           summary: {
-            totalFiles: 70,
-            totalDirectories: 4,
+            total: 70,
+            fileCount: 70,
+            directoryCount: 0,
             imported: 68,
             reused: 0,
             skipped: 1,
             rejected: 1,
             failed: 0,
           },
-          entries: [],
+          entries: Array.from({ length: 70 }, (_, index) => ({
+            kind: 'file', relativePath: `part-${index}.md`,
+            disposition: index < 68 ? 'imported' : index === 68 ? 'skipped' : 'rejected',
+            entityId: index < 68 ? `note_${index}` : null,
+          })),
         };
       }
       if (cmd === 'vfs_get_resource_refs') {
-        return { refs: [], totalCount: 68, truncated: false };
+        const { sourceIds } = args?.params as { sourceIds: string[] };
+        const refs = sourceIds.map(sourceId => ({ sourceId, resourceHash: 'hash_' + sourceId, type: 'note', name: sourceId }));
+        return { refs, totalCount: refs.length, truncated: false };
       }
       if (cmd === 'staged_upload_from_path') {
         return { uploadId: 'up_huge_video_1', size: 256 * 1024 * 1024 };

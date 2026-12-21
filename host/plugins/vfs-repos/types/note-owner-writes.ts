@@ -34,4 +34,7 @@ export interface NoteOwnerWrites {
   findResourceIdsByDataLikeWithConn(conn: SqlExecutor, likePattern: string): Set<string>;
   listNoteResourceIdsByNoteIdWithConn(conn: SqlExecutor, noteId: string): string[];
   isNoteLinksBackfillDoneWithConn(conn: SqlExecutor): boolean;
+  /** The original backfill stored autocomplete IDs as titles. Upgrade those rows once per database. */
+  isNoteLinkIdentityRepairDoneWithConn(conn: SqlExecutor): boolean;
+  markNoteLinkIdentityRepairDoneWithConn(conn: SqlExecutor, updatedAtMs: number): void;
 }

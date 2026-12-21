@@ -8,7 +8,9 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { applyCrepePlugins } from '../plugins';
 import { normalizeMarkdown } from '../normalizeMarkdown';
 import { canExecuteCrepeCommand, executeCrepeCommand, runCrepeCommand, bindCrepeCommandHost, crepeExecuteCommand } from '../commandRegistry';
-import { resolveBlockTarget, resolveBlockSelection } from '../blockTarget';
+import { resolveBlockTarget, resolveBlockSelection, resolveBlockHandleTarget } from '../blockTarget';
+import { blockServiceInstance } from '@milkdown/kit/plugin/block';
+import { configureCrepeBlockHandle } from '../crepeBlockHandle';
 import { moveCrepeBlocks, prepareCrepeBlockMove } from '../blockMenuCommands';
 import { createBlockTransferCodec, planBlockIdentityUpgrade, planBlockTransfer } from '../blockTransfer/service';
 import { createUploadLifecycle } from '../uploadLifecycle';
@@ -34,6 +36,7 @@ async function mount(markdown: string, initialGrant = false) {
     [CrepeFeature.Toolbar]: { buildToolbar: builder => wireCrepeCommandMenu(builder, 'bubble') },
     [CrepeFeature.BlockEdit]: { buildMenu: builder => wireCrepeCommandMenu(builder, 'slash') },
   } });
+  crepe.editor.config(configureCrepeBlockHandle);
   applyCrepePlugins(crepe, { automd: true, columns: { canWrite: () => granted } });
   await crepe.create();
   const view = crepe.editor.ctx.get(editorViewCtx);
@@ -235,6 +238,62 @@ describe('formal toggle + identity + columns + command registry', () => {
     } finally { await f.destroy(); }
   });
 
+  it('samples the latest pointer once per frame and preserves the right column across the handle gap', async () => {
+    const f = await mount(layout, true);
+    const frame = () => new Promise<void>(done => requestAnimationFrame(() => done()));
+    try {
+      await frame();
+      const handle = f.root.querySelector<HTMLElement>('.milkdown-block-handle')!;
+      const service = f.crepe.editor.ctx.get(blockServiceInstance.key);
+      const point = (clientX: number) => service.mousemoveCallback(f.view, new MouseEvent('pointermove', { clientX, clientY: 60 }));
+      const right = posOf(f, 'Right') - 1;
+      const left = posOf(f, 'Left ') - 1;
+      vi.spyOn(handle, 'getBoundingClientRect').mockReturnValue(new DOMRect(168, 47, 56, 26));
+      vi.spyOn(f.view.nodeDOM(right) as HTMLElement, 'getBoundingClientRect').mockReturnValue(new DOMRect(232, 50, 176, 20));
+      const hit = vi.spyOn(f.view, 'posAtCoords').mockImplementation(({ left: x }) => {
+        const inside = x < 200 ? left : x < 232 ? 0 : right;
+        return { inside, pos: inside + 1 };
+      });
+      // Drive only the service frames explicitly. Floating UI's positioning
+      // promise and jsdom's wall clock must not decide which samples coalesce.
+      const frames = new Map<number, FrameRequestCallback>();
+      let token = 0;
+      const request = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+        frames.set(++token, callback);
+        return token;
+      });
+      const cancel = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { frames.delete(id); });
+      const flush = () => {
+        expect(frames.size).toBe(1);
+        const callback = frames.values().next().value!;
+        frames.clear();
+        callback(0);
+      };
+      try {
+        point(100);
+        point(300);
+        flush();
+        expect(hit).toHaveBeenCalledTimes(1);
+        expect(resolveBlockHandleTarget(f.view, handle)?.pos).toBe(right);
+        handle.dataset.show = 'true';
+        point(228); // the column group is beneath the gap
+        flush();
+        expect(resolveBlockHandleTarget(f.view, handle)?.pos).toBe(right);
+        point(100);
+        flush();
+        expect(resolveBlockHandleTarget(f.view, handle)?.pos).toBe(left);
+        point(300);
+        service.keydownCallback(f.view);
+        expect(frames.size).toBe(0);
+        expect(handle.inert).toBe(true);
+        expect(hit).toHaveBeenCalledTimes(3);
+      } finally {
+        request.mockRestore();
+        cancel.mockRestore();
+      }
+    } finally { await f.destroy(); }
+  });
+
   it('hit-tests both column axes and distinguishes inside, before, after and invalid self drops', async () => {
     const f = await mount('Source\n\n' + layout, true);
     try {
@@ -340,5 +399,77 @@ describe('upload review leases on the same real editor', () => {
       releaseB(); expect(canExecuteCrepeCommand(f.view, 'bold')).toBe(true);
       expect(f.view.dom.inert).toBeFalsy();
     } finally { lifecycle.dispose(); await f.destroy(); }
+  });
+});
+
+describe('clipboard edits in a live Crepe view', () => {
+  const url = 'https://example.com/';
+  it.each([1, 2, 3])('keeps both sides of an ordered Markdown list pasted at position %i', async (pos) => {
+    const f = await mount('前后');
+    const { view } = f;
+    try {
+      view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, pos)));
+      const before = view.state;
+      const event = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', { value: {
+        types: ['text/plain'], files: [],
+        getData: (type: string) => type === 'text/plain' ? '5. 主\n   - 子\n6. 尾' : '',
+      } });
+      view.dom.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      const reopened = f.crepe.editor.ctx.get(parserCtx)(f.crepe.getMarkdown())!;
+      const list = reopened.child(pos === 1 ? 0 : 1);
+      expect(list.type.name).toBe('ordered_list');
+      expect(list.attrs.order).toBe(5);
+      expect(list.firstChild!.lastChild!.type.name).toBe('bullet_list');
+      expect(list.firstChild!.lastChild!.textContent).toBe('子');
+      expect(list.lastChild!.textContent).toBe('尾');
+      expect(reopened.textContent).toBe('前后'.slice(0, pos - 1) + '主子尾' + '前后'.slice(pos - 1));
+      expect(undo(view.state, view.dispatch)).toBe(true);
+      expect(view.state.doc.eq(before.doc)).toBe(true);
+      expect(view.state.selection.eq(before.selection)).toBe(true);
+    } finally { await f.destroy(); }
+  });
+
+  it.each([
+    ['中文', ''],
+    [url, ''],
+    [url, `<strong><a href="${url}">${url}</a></strong>`],
+    ['甲\n乙', '<ul><li>甲<ul><li>乙</li></ul></li></ul>'],
+  ])('preserves formatting and separates typing on both sides of paste %j %j', async (text, html) => {
+    const f = await mount('原文');
+    const { view } = f;
+    try {
+      view.dispatch(view.state.tr.setSelection(TextSelection.atEnd(view.state.doc)));
+      view.dispatch(view.state.tr.insertText('a'));
+      const before = view.state;
+      const event = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'clipboardData', { value: {
+        types: html ? ['text/html', 'text/plain'] : ['text/plain'], files: [],
+        getData: (type: string) => type === 'text/plain' ? text : type === 'text/html' ? html : '',
+      } });
+      view.dom.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+      const pasted = view.state.doc;
+      if (html.startsWith('<strong>')) {
+        expect(pasted.firstChild!.lastChild!.marks.map(mark => mark.type.name)).toContain('strong');
+      }
+      if (html.startsWith('<ul>')) {
+        expect(pasted.child(1).firstChild!.lastChild!.type.name).toBe('bullet_list');
+        expect(pasted.child(1).firstChild!.lastChild!.textContent).toBe('乙');
+      }
+      view.dispatch(view.state.tr.insertText('b'));
+      if (text === url && !html) {
+        expect(view.state.doc.firstChild!.lastChild!.marks.map(mark => mark.type.name)).not.toContain('link');
+      }
+      expect(undoDepth(view.state)).toBe(undoDepth(before) + 2);
+      expect(undo(view.state, view.dispatch)).toBe(true);
+      expect(view.state.doc.eq(pasted)).toBe(true);
+      expect(undo(view.state, view.dispatch)).toBe(true);
+      expect(view.state.doc.eq(before.doc)).toBe(true);
+      expect(view.state.selection.eq(before.selection)).toBe(true);
+      expect(redo(view.state, view.dispatch)).toBe(true);
+      expect(view.state.doc.eq(pasted)).toBe(true);
+    } finally { await f.destroy(); }
   });
 });

@@ -256,6 +256,21 @@
             "type": "string"
           },
           "optional": false
+        },
+        {
+          "key": "streamRequestId",
+          "schema": {
+            "type": "string"
+          },
+          "optional": true
+        },
+        {
+          "key": "streamGeneration",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -501,6 +516,13 @@
               }
             ],
             "x-option": "null"
+          },
+          "optional": true
+        },
+        {
+          "key": "streamRequestId",
+          "schema": {
+            "type": "string"
           },
           "optional": true
         }
@@ -1942,6 +1964,13 @@
             "type": "string"
           },
           "optional": false
+        },
+        {
+          "key": "includeDetails",
+          "schema": {
+            "type": "boolean"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -1951,7 +1980,21 @@
         }
       ],
       "result": {
-        "type": "boolean"
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "streamGeneration": { "type": "integer", "minimum": 1 },
+              "messageId": { "type": "string" },
+              "variantId": { "type": "string" }
+            },
+            "required": ["streamGeneration"],
+            "additionalProperties": false
+          }
+        ]
       },
       "frontend": "app"
     },

@@ -29,7 +29,7 @@ const localized = (key: string, fallback: string): string => {
 };
 const reviewError = (key: string, fallback: string) => localized(`notes:aiReview.errors.${key}`, fallback);
 
-/** Repair the upstream 7.22.1 image parser's null title, recursively, before doc.check. */
+/** Preserve legacy documents that predate Crepe's empty-caption fix. */
 export function normalizeOfficialDiffDoc(node: ProseNode): ProseNode {
   if (node.isText) return node;
   const children: ProseNode[] = [];

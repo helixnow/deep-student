@@ -3,56 +3,11 @@
  * Cloze 占位符识别与卡片更新前校验。
  */
 import type { AnkiCard } from '../../../../contracts/ipc/generated/_shared.ts';
+import { extractClozeIndices } from '../../../../contracts/anki-cloze.ts';
 
-const U64_MAX = 18_446_744_073_709_551_615n;
-
-function parseU64(digits: string): bigint | null {
-  const value = BigInt(digits);
-  return value > U64_MAX ? null : value;
-}
-
-/** `enhanced_anki.rs:16-56`：`{{c<正整数>::<非空答案>}}`（可带 `::提示`）。 */
+/** 与卡面一致，仅有实际答案的挖空允许缺省背面。 */
 export function hasValidClozeMarker(text: string): boolean {
-  let searchFrom = 0;
-  for (;;) {
-    const relativeStart = text.slice(searchFrom).indexOf('{{c');
-    if (relativeStart < 0) return false;
-    const numberStart = searchFrom + relativeStart + 3;
-    let digitCount = 0;
-    while (numberStart + digitCount < text.length) {
-      const code = text.charCodeAt(numberStart + digitCount);
-      if (code < 0x30 || code > 0x39) break;
-      digitCount += 1;
-    }
-    if (digitCount === 0) {
-      searchFrom = numberStart;
-      continue;
-    }
-    const numberEnd = numberStart + digitCount;
-    const number = parseU64(text.slice(numberStart, numberEnd));
-    if (number === null) {
-      searchFrom = numberEnd;
-      continue;
-    }
-    if (number === 0n || !text.startsWith('::', numberEnd)) {
-      searchFrom = numberEnd;
-      continue;
-    }
-    const answerStart = numberEnd + 2;
-    const remainder = text.slice(answerStart);
-    const relativeClose = remainder.indexOf('}}');
-    if (relativeClose < 0) return false;
-    const relativeNested = remainder.indexOf('{{c');
-    if (relativeNested >= 0 && relativeNested < relativeClose) {
-      searchFrom = answerStart + relativeNested;
-      continue;
-    }
-    const body = remainder.slice(0, relativeClose);
-    const separator = body.indexOf('::');
-    const answer = separator < 0 ? body : body.slice(0, separator);
-    if (answer.trim().length > 0) return true;
-    searchFrom = answerStart + relativeClose + 2;
-  }
+  return extractClozeIndices(text).length > 0;
 }
 
 /** 仅折叠 ASCII 大小写（Rust `eq_ignore_ascii_case`）。 */

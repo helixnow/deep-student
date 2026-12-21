@@ -19,7 +19,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import i18next from 'i18next';
 import { createOfficialDiffAdapter } from '../officialDiffAdapter';
 
-const GOLDEN = 'src/components/crepe/__tests__/__golden__/official-diff.json';
+const GOLDEN = 'src/components/crepe/__tests__/__golden__/official-diff-7.26.1.json';
 const capture = process.env.W18_CAPTURE_GOLDEN === '1';
 
 const uses: string[] = [];

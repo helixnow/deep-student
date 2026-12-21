@@ -54,7 +54,7 @@ function compose(overrides: Record<string, unknown> = {}) {
     backendEvents: { emit: vi.fn() }, chatSession } as never;
   const missing = new MissingCapabilityLog(logger);
   const deps = composeExecution({ ctx, owner: {} as never, toolFace: {} as never, missing,
-    resolveCanonicalImages: async () => [], resolveSnapshot: (() => null) as never, compaction: null,
+    resolveCanonicalImages: async () => [], resolveSnapshots: (() => null) as never, compaction: null,
     memoryFlushRecovery: { scheduleRecovery() {} } as never });
   const variants = composeVariants(ctx, {} as never, deps, new SessionToolFaceBaselines(() => ({}) as never, logger),
     missing, (async () => null) as never);
@@ -124,10 +124,11 @@ describe('composeExecution wires the pipeline.rs owner capabilities', () => {
   it('auto memory extraction runs on single- and multi-variant post-commit paths', async () => {
     const { deps, variants, memory } = compose();
     const post = (deps.finalPersistence as unknown as { effects: PipelinePostCommitEffects }).effects;
-    post.triggerAutoMemoryExtraction(execution());
+    post.triggerAutoMemoryExtraction(execution({ assistantMessageId: 'reply-1' }));
     variants.triggerAutoMemoryExtraction(null, '多变体用户输入足够长了', '回答', []);
     await vi.waitFor(() => expect(memory.spawnPostWriteMaintenance).toHaveBeenCalledTimes(2));
-    expect(memory.extractAndStoreMemory).toHaveBeenNthCalledWith(1, '请给我制定一个线性代数复习计划', expect.any(String));
+    expect(memory.extractAndStoreMemory).toHaveBeenNthCalledWith(1, '请给我制定一个线性代数复习计划', expect.any(String), null,
+      { sessionId: 'sess', messageId: 'reply-1', variantId: null, memoryScope: 'global_only' });
     expect(memory.extractAndStoreMemory).toHaveBeenNthCalledWith(2, '多变体用户输入足够长了', '回答');
     post.triggerAutoMemoryExtraction(execution({ options: { autoMemoryExtraction: false } } as never));
     expect(memory.extractAndStoreMemory).toHaveBeenCalledTimes(2);

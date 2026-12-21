@@ -141,11 +141,13 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
           minutes: Math.max(1, Math.round(settlement.totalElapsedSeconds / 60)),
         });
 
-  const firstPassRatio =
+  const hasFirstRatings = settlement.firstRatingPassedCount != null;
+  const passed = settlement.firstRatingPassedCount ?? settlement.passedCount;
+  const passRatio =
     settlement.totalCompleted > 0
-      ? Math.max(0, Math.min(1, settlement.passedCount / settlement.totalCompleted))
+      ? Math.max(0, Math.min(1, passed / settlement.totalCompleted))
       : 0;
-  const firstPassDisplay = `${(firstPassRatio * 100).toFixed(1)}%`;
+  const passDisplay = settlement.totalCompleted ? `${(passRatio * 100).toFixed(1)}%` : '—';
 
   const effectiveDeferredCount = Math.max(
     0,
@@ -155,9 +157,11 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
   const encouragementText =
     settlement.totalCompleted <= 0
       ? null
-      : settlement.readinessAfter.predictedExamRetrievability !== null && afterRatio >= targetRatio
+      : settlement.aiHelpOpenedCount
+        ? t('examSprint.settlement.encouragePractice')
+        : settlement.readinessAfter.predictedExamRetrievability !== null && afterRatio >= targetRatio
         ? t('examSprint.settlement.encourageTargetMet')
-        : firstPassRatio >= 0.8
+        : passRatio >= 0.8
           ? t('examSprint.settlement.encourageStrong')
           : t('examSprint.settlement.encourageSteady');
 
@@ -169,10 +173,14 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
       <div className="space-y-1.5">
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            {t('examSprint.settlement.eyebrow')}
+            {t(settlement.unconfirmedCount ? 'examSprint.settlement.partial' : 'examSprint.settlement.eyebrow')}
           </span>
         </div>
-        {encouragementText ? (
+        {settlement.unconfirmedCount ? (
+          <p role="status" className="text-sm text-warning">
+            {t('examSprint.settlement.unconfirmed', { total: settlement.unconfirmedCount })}
+          </p>
+        ) : encouragementText ? (
           <p
             data-testid="settlement-encouragement"
             className="text-sm leading-relaxed text-foreground/90"
@@ -296,20 +304,30 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
 
           <div className="flex flex-col gap-1 p-4">
             <span className="text-xs text-muted-foreground">
-              {t('examSprint.settlement.metricFirstPass')}
+              {t(hasFirstRatings ? 'examSprint.settlement.metricFirstPass' : 'examSprint.settlement.metricFinalPass')}
             </span>
             <span
               data-testid="settlement-first-pass-rate"
               className="font-mono text-lg font-semibold tabular-nums text-foreground"
             >
-              {firstPassDisplay}
+              {passDisplay}
             </span>
             {settlement.totalCompleted > 0 ? (
               <span className="font-mono text-2xs tabular-nums text-muted-foreground">
-                {t('examSprint.settlement.firstPassDetail', {
-                  passed: settlement.passedCount,
+                {t(hasFirstRatings ? 'examSprint.settlement.firstPassDetail' : 'examSprint.settlement.finalPassDetail', {
+                  passed,
                   total: settlement.totalCompleted,
                 })}
+              </span>
+            ) : null}
+            {settlement.aiHelpOpenedCount != null && settlement.totalCompleted > 0 ? (
+              <span data-testid="settlement-ai-help" className="text-xs tabular-nums text-muted-foreground">
+                {t('examSprint.settlement.aiHelpOpened', { total: settlement.aiHelpOpenedCount })}
+              </span>
+            ) : null}
+            {settlement.firstRatingWithoutAiCount != null && settlement.totalCompleted > 0 ? (
+              <span data-testid="settlement-no-ai-pass" className="text-xs tabular-nums text-muted-foreground">
+                {t('examSprint.settlement.firstWithoutAi', { total: settlement.firstRatingWithoutAiCount })}
               </span>
             ) : null}
           </div>

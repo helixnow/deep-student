@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestHost } from './host.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import type { VendorConfig } from '../api.ts';
@@ -241,9 +243,10 @@ describe('commands.rs::fetch_vendor_models', () => {
     ]);
   });
 
-  it('is registered and returns the builtin catalog through the command boundary', async () => {
+  async function catalogHost(configs: VendorConfig[] = []) {
     const settings: SettingsStore = {
-      get: () => null, save: () => {}, delete: () => false,
+      get: key => key === 'vendor_configs' ? JSON.stringify(configs) : null,
+      save: () => {}, delete: () => false,
       listByPrefix: () => [], deleteByPrefix: () => 0,
       getSecret: async () => null, saveSecret: async () => {}, deleteSecret: async () => false,
     };
@@ -255,6 +258,34 @@ describe('commands.rs::fetch_vendor_models', () => {
       },
     });
     hosts.push(host);
+    return host;
+  }
+
+  it.each(['', '127.0.0.1'])('honors the chat HTTP proxy with NO_PROXY="%s" through IPC', async noProxy => {
+    const seen: string[] = [];
+    // A forward proxy receives an absolute URL, a direct HTTP server receives just the path.
+    const server = createServer((request, response) => {
+      seen.push(`${request.method} ${request.url}`);
+      response.end(JSON.stringify({ data: [{ id: 'local-model' }] }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      vi.stubEnv('HTTP_PROXY', origin);
+      vi.stubEnv('NO_PROXY', noProxy);
+      const config = vendor({ baseUrl: `${origin}/v1`, authMode: 'none', apiKey: '' });
+      const host = await catalogHost([config]);
+      const models = await host.invoke<{ id: string }[]>('fetch_vendor_models', { vendorId: config.id });
+      expect(models.map(model => model.id)).toEqual(['local-model']);
+      expect(seen).toEqual([`GET ${noProxy ? '' : origin}/v1/models`]);
+    } finally {
+      vi.unstubAllEnvs();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('is registered and returns the builtin catalog through the command boundary', async () => {
+    const host = await catalogHost();
     const models = await host.invoke<{ id: string }[]>('fetch_vendor_models', { vendorId: ' builtin-opencode-go ' });
     expect(models.length).toBe(14);
   });

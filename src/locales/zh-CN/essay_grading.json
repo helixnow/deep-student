@@ -6,6 +6,7 @@
   },
   "input_section": {
     "title": "学生作文",
+    "revised": "修订稿（未批改）",
     "placeholder": "请输入或粘贴需要批改的作文...",
     "drag_hint": "支持拖拽图片进行 OCR 识别"
   },

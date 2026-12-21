@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { checkInvoke, rustResult } from './ipcContract';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
@@ -50,6 +51,45 @@ describe('loadDueMistakeItems', () => {
   it('returns an empty queue when nothing is due', async () => {
     invoke.mockResolvedValue({ plans: [] });
     expect(await loadDueMistakeItems()).toEqual({ items: [], missing: 0 });
+  });
+
+  it('continues after the host’s 500-plan page and does not queue a moving boundary twice', async () => {
+    const calls: string[] = [];
+    invoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      calls.push(...checkInvoke(cmd, args));
+      if (cmd === 'review_plan_get_due') return rustResult(cmd, {
+        plans: Array.from({ length: 500 }, (_, i) => plan(i)), total: 502, has_more: true,
+      });
+      if (cmd === 'review_plan_get_due_with_filter') return rustResult(cmd, {
+        plans: [plan(499), plan(500)], total: 502, has_more: false,
+      });
+      return question(String(args.questionId));
+    });
+    const { items, missing } = await loadDueMistakeItems();
+    expect(calls).toEqual([]);
+    expect(items.map(item => item.plan.id)).toEqual(Array.from({ length: 501 }, (_, i) => `p${i}`));
+    expect(missing).toBe(0);
+    expect(invoke).toHaveBeenCalledWith('review_plan_get_due_with_filter', {
+      filter: expect.objectContaining({ limit: 500, offset: 500 }),
+    });
+  });
+
+  it('does not report unavailable questions or a broken plan response as nothing due', async () => {
+    invoke.mockResolvedValueOnce({ plans: [plan(1)] }).mockRejectedValueOnce(new Error('offline'));
+    await expect(loadDueMistakeItems()).rejects.toThrow();
+    invoke.mockResolvedValueOnce({ total: 5 });
+    await expect(loadDueMistakeItems()).rejects.toThrow();
+  });
+
+  it('stops requesting more batches after the overlay has closed', async () => {
+    const controller = new AbortController();
+    invoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === 'review_plan_get_due') return { plans: Array.from({ length: 24 }, (_, i) => plan(i)) };
+      controller.abort();
+      return question(String(args.questionId));
+    });
+    await expect(loadDueMistakeItems(controller.signal)).rejects.toThrow();
+    expect(invoke.mock.calls.length).toBeLessThanOrEqual(9);
   });
 });
 

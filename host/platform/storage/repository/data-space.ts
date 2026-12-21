@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import Database from 'better-sqlite3';
 import { storageLog } from '../logging.ts';
 
@@ -6,7 +7,12 @@ const LOG_TARGET = 'dstu_storage::data_space';
 /** data_space.rs:678 `is_valid_sqlite_database`. */
 export function isValidSqliteDatabase(file: string): boolean {
   let connection: Database.Database;
-  try { connection = new Database(file, { readonly: true, fileMustExist: true }); }
+  try {
+    // SQLite treats a zero-byte file as a new database, even for quick_check.
+    const meta = fs.lstatSync(file);
+    if (!meta.isFile() || meta.size === 0) return false;
+    connection = new Database(file, { readonly: true, fileMustExist: true });
+  }
   catch (error) {
     storageLog(LOG_TARGET, 'warn', `[DataSpace] 核心数据库无法只读打开 ${file}: ${String(error)}`);
     return false;

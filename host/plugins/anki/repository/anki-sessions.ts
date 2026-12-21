@@ -18,7 +18,10 @@ export interface DocumentSessionRow {
   totalCards: number;
 }
 
-export function listDocumentSessions(db: SqlExecutor, limit: number): DocumentSessionRow[] {
+// Storage statistics include live error records. The task dashboard counts
+// only generated cards, but still shows tasks with no usable output.
+export function listDocumentSessions(db: SqlExecutor, limit: number,
+  count: 'all' | 'generated' = 'all'): DocumentSessionRow[] {
   return db.all<DocumentSessionRow>(
     `SELECT
        dt.document_id AS documentId,
@@ -36,11 +39,12 @@ export function listDocumentSessions(db: SqlExecutor, limit: number): DocumentSe
      LEFT JOIN anki_cards ac
        ON ac.task_id = dt.id
       AND ac.deleted_at IS NULL
+      AND (?2 = 'all' OR ac.is_error_card = 0)
      WHERE dt.deleted_at IS NULL
      GROUP BY dt.document_id
      ORDER BY MAX(dt.updated_at) DESC
      LIMIT ?1`,
-    [limit],
+    [limit, count],
   );
 }
 

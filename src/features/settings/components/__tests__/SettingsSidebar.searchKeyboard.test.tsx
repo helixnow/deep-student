@@ -193,3 +193,58 @@ describe('SettingsSidebar 搜索键盘交互与空态', () => {
     expect(setSidebarOpen).toHaveBeenCalledWith(false);
   });
 });
+
+describe('SettingsSidebar 输入与实际选中目标', () => {
+  it('不会把中文输入法的组字、中间态或 WebKit 确认当作选中', () => {
+    const setActiveTab = vi.fn();
+    render(<Harness setActiveTab={setActiveTab} />);
+    const input = getSearchInput();
+    fireEvent.change(input, { target: { value: '主题' } });
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    expect(setActiveTab).not.toHaveBeenCalled();
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: 'yu yan' } });
+    expect(screen.getAllByRole('option')).toHaveLength(2);
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(setActiveTab).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(input, { target: { value: '语言' } });
+    expect(screen.getByRole('option')).toHaveAccessibleName(/界面语言/);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(setActiveTab).toHaveBeenCalledExactlyOnceWith('general');
+  });
+
+  it('保留选区和快捷键，组合框只有输入框进入 Tab 顺序，清空后还焦', () => {
+    const setActiveTab = vi.fn();
+    render(<Harness setActiveTab={setActiveTab} />);
+    const input = getSearchInput();
+    expect(input).not.toHaveAttribute('aria-controls');
+    fireEvent.change(input, { target: { value: '主题' } });
+    expect(screen.getByRole('listbox').id).toBe(input.getAttribute('aria-controls'));
+    for (const option of screen.getAllByRole('option')) {
+      expect(option.querySelector('button')?.tabIndex).toBe(-1);
+    }
+    expect(fireEvent.keyDown(input, { key: 'End', shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true })).toBe(true);
+    expect(setActiveTab).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: 'elsewhere' } });
+    const clear = screen.getByRole('button', { name: '清空搜索' });
+    clear.focus();
+    fireEvent.click(clear);
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue('');
+    expect(input).not.toHaveAttribute('aria-activedescendant');
+  });
+
+  it('快速替换全角和中英文混合词时只提交最后的匹配项', () => {
+    const setActiveTab = vi.fn();
+    render(<Harness setActiveTab={setActiveTab} />);
+    const input = getSearchInput();
+    fireEvent.change(input, { target: { value: '主题' } });
+    fireEvent.keyDown(input, { key: 'End' });
+    fireEvent.change(input, { target: { value: '主题　ＤＡＲＫ' } });
+    expect(screen.getByRole('option')).toHaveAccessibleName('主题 外观');
+    fireEvent.change(input, { target: { value: 'Language语言' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(setActiveTab).toHaveBeenCalledExactlyOnceWith('general');
+  });
+});

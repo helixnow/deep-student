@@ -1,6 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { DSTU_FOLDER_CHANGE_EVENT } from '../dstu/folderEvents';
+import { addTypedEventListener } from '../events/registry';
 import { QUICK_ASSISTANT_SHORTCUT } from './config';
 import { requestChatSessionNavigation, type ChatSearchTarget } from '@/shared/pendingChatNavigation';
 import { isMobilePlatform } from '@/utils/platform';
@@ -58,7 +60,7 @@ export async function openQuickAssistantTarget(target: QuickAssistantOpenTarget)
 
 export async function initializeQuickAssistantMainBridge(): Promise<() => void> {
   if (!isTauri()) return () => {};
-  return listen<QuickAssistantOpenTarget>(QUICK_ASSISTANT_OPEN_TARGET_EVENT, (event) => {
+  const stop = await listen<QuickAssistantOpenTarget>(QUICK_ASSISTANT_OPEN_TARGET_EVENT, (event) => {
     const target = event.payload;
     if (target.kind === 'session' && target.id) {
       window.dispatchEvent(new CustomEvent('NAVIGATE_TO_VIEW', { detail: { view: 'chat-v2' } }));
@@ -75,6 +77,21 @@ export async function initializeQuickAssistantMainBridge(): Promise<() => void> 
       window.dispatchEvent(new CustomEvent('NAVIGATE_TO_VIEW', { detail: { view: target.view } }));
     }
   });
+
+  // DOM events in the main window do not reach a pinned assistant. Forward
+  // only a refresh signal, never the selected session or its contents.
+  const invalidateSearch = (event: string) => {
+    void emitTo(QUICK_ASSISTANT_LABEL, event, null).catch(() => {
+      // The optional assistant window may not exist.
+    });
+  };
+  const changes = ['chat-v2:sessions-updated', 'chat-v2:groups-updated', 'data-governance:local-change'];
+  const stops = changes.map(name => addTypedEventListener(name, () => invalidateSearch('chat-v2:sessions-updated')));
+  stops.push(addTypedEventListener(DSTU_FOLDER_CHANGE_EVENT, () => invalidateSearch(DSTU_FOLDER_CHANGE_EVENT)));
+  return () => {
+    stops.forEach(unsubscribe => unsubscribe());
+    stop();
+  };
 }
 
 export async function initializeQuickAssistantGlobalShortcut(): Promise<() => void> {

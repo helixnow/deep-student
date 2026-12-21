@@ -213,43 +213,31 @@ export function parseOcrPagesJson(jsonText: string): (string | null)[] {
     if (parsed.every(item => item === null || typeof item === 'string')) {
       return parsed.map(item => clean(item as string | null));
     }
-    if (parsed.every(item => typeof item === 'string')) {
-      return parsed.map(item => {
-        const value = item as string;
-        return rustTrim(value) === '' || value === OCR_FAILED_MARKER ? null : value;
-      });
-    }
+    return [];
   }
 
   if (typeof parsed !== 'object' || parsed === null) return [];
   const value = parsed as Record<string, unknown>;
   const pagesValue = value.pages;
   if (!Array.isArray(pagesValue)) return [];
-  const pages = pagesValue as Record<string, unknown>[];
+  // Match the textbook reader's page range. Corrupt counts and sparse
+  // indices from old OCR payloads must not drive unbounded allocations.
+  const maxPages = 100_000;
+  const count = value.total_pages ?? value.totalPages;
+  const total = typeof count === 'number' && Number.isInteger(count) && count >= 0 && count <= maxPages ? count : 0;
+  const result: (string | null)[] = new Array(Math.max(total, pagesValue.length)).fill(null);
 
-  const numeric = (input: unknown): number | null =>
-    typeof input === 'number' && Number.isFinite(input) && input >= 0 ? Math.trunc(input) : null;
-
-  let totalPages = numeric(value.total_pages) ?? numeric(value.totalPages);
-  if (totalPages === null) {
-    let maxIndex: number | null = null;
-    for (const page of pages) {
-      const index = numeric(page.page_index) ?? numeric(page.pageIndex);
-      if (index !== null) maxIndex = maxIndex === null ? index : Math.max(maxIndex, index);
-    }
-    totalPages = maxIndex === null ? pages.length : maxIndex + 1;
-  }
-  const size = Math.max(totalPages, pages.length);
-  const result: (string | null)[] = new Array(size).fill(null);
-
-  pages.forEach((page, index) => {
-    const pageIndex = numeric(page.page_index) ?? numeric(page.pageIndex) ?? index;
+  pagesValue.forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+    const page = entry as Record<string, unknown>;
+    const pageIndex = page.page_index ?? page.pageIndex ?? index;
+    if (typeof pageIndex !== 'number' || !Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= maxPages) return;
     let blockText: string | null = null;
     const rawBlocks = page.blocks;
     if (Array.isArray(rawBlocks)) {
       const parts: string[] = [];
       for (const block of rawBlocks as Record<string, unknown>[]) {
-        if (typeof block.text === 'string') {
+        if (block && typeof block.text === 'string') {
           const text = rustTrim(block.text);
           if (text !== '') parts.push(text);
         }

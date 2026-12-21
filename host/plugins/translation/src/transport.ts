@@ -151,6 +151,7 @@ export function translationPromptCacheKey(input: {
 }
 
 export interface StreamOptions {
+  segmented?: boolean;
   temperature: number;
   maxTokens: number | null;
   idleTimeoutMs: number;
@@ -176,6 +177,7 @@ export function defaultStreamOptions(): StreamOptions {
 export class StreamError extends Error implements StreamFailure {
   readonly code: string;
   readonly retriable: boolean;
+  attemptsExhausted?: boolean;
   constructor(message: string, code: string, retriable: boolean) {
     super(message);
     this.name = 'StreamError';
@@ -345,17 +347,20 @@ function isDoneMarker(block: string): boolean {
   return SseEventBuffer.checkDoneMarker(block);
 }
 
-function blockHasLengthFinishReason(block: string): boolean {
+function interruptedFinishReason(block: string): 'length' | 'content_filter' | undefined {
   const payload = extractStreamDataPayload(block);
-  if (payload === null || payload.trim() === '[DONE]') return false;
+  if (payload === null || payload.trim() === '[DONE]') return;
   let parsed: unknown;
-  try { parsed = JSON.parse(payload); } catch { return false; }
+  try { parsed = JSON.parse(payload); } catch { return; }
   const choices = field(parsed, 'choices');
-  if (!Array.isArray(choices) || choices.length === 0) return false;
-  return choices.some((choice) => field(choice, 'finish_reason') === 'length');
+  if (!Array.isArray(choices)) return;
+  for (const choice of choices) {
+    const reason = field(choice, 'finish_reason');
+    if (reason === 'length' || reason === 'content_filter') return reason;
+  }
 }
 
-interface StreamBudget { idleTimeoutMs: number }
+type StreamBudget = Pick<StreamOptions, 'idleTimeoutMs' | 'segmented'>;
 
 async function readBody(
   response: Response, protocol: string, name: string, runtime: StreamRuntime,
@@ -395,10 +400,15 @@ async function readBody(
   const flush = (block: string): void => {
     if (block.trim() === '') return;
     const doneMarker = isDoneMarker(block);
-    if (!doneMarker && protocol === 'openai_chat_completions' && blockHasLengthFinishReason(block)) {
-      sawTruncatedFinishReason = true;
-    }
+    const interrupted = !doneMarker && protocol === 'openai_chat_completions' ? interruptedFinishReason(block) : undefined;
+    // Keep DeepSeek's legacy single-response [DONE] handling. A truncated document part
+    // must never be used as context for the next request or committed as a complete document.
+    if (interrupted === 'length') sawTruncatedFinishReason = true;
     consumeParsed(parseProtocolBlock(block, protocol, adapter), false);
+    if (interrupted && budget.segmented !== undefined &&
+        (interrupted === 'content_filter' || budget.segmented || config.providerType !== 'deepseek')) {
+      terminal ??= classifyProviderBlock({ reason: interrupted });
+    }
     if (terminal !== null) {
       ended = true;
       throw terminal;
@@ -577,7 +587,11 @@ export async function streamTranslate(request: StreamTranslateRequest): Promise<
     } finally {
       clearTimeout(requestTimer);
     }
-    if (!failure.retriable || attempt >= options.maxRequestAttempts) throw failure;
+    if (!failure.retriable) throw failure;
+    if (attempt >= options.maxRequestAttempts) {
+      failure.attemptsExhausted = true;
+      throw failure;
+    }
     const backoff = RETRY_BACKOFF_BASE_MS * 3 ** (attempt - 1);
     const sleepMs = Math.min(backoff, Math.max(0, deadline - runtime.now()));
     logWarn(`[Translation] 请求失败（${failure.code}），${sleepMs}ms 后重试（第 ${attempt + 1}/${options.maxRequestAttempts} 次尝试）`);
@@ -586,7 +600,7 @@ export async function streamTranslate(request: StreamTranslateRequest): Promise<
     if (await request.control.consumePendingCancel(request.streamEvent)) return 'cancelled';
   }
   return await readBody(response, effectiveApiProtocolForConfig(request.config), request.streamEvent,
-    runtime, controller, { idleTimeoutMs: options.idleTimeoutMs }, deadline, request.onChunk, request.config, adapter);
+    runtime, controller, options, deadline, request.onChunk, request.config, adapter);
   } finally {
     controller.abort();
     cancelSignal.removeEventListener('abort', onCancel);

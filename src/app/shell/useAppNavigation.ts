@@ -19,6 +19,7 @@ import { useViewScrollRestoration } from '@/app/hooks/useViewScrollRestoration';
 import { ensureKeyboardTracking, shouldBlockMobileNavigation } from '@/hooks/useKeyboardHeight';
 import {
   BACK_PRIORITY,
+  handleBackWithinView,
   installAndroidBackBridge,
   installBrowserBackBridge,
   registerBackHandler,
@@ -27,6 +28,13 @@ import {
 } from '@/app/navigation/androidBackCoordinator';
 import { resolveShellView } from '@/ui-plugins/official/shell/navigation';
 import { requestLearningHubIntent } from '@/features/learning-hub/navigation/pendingLearningHubIntent';
+import {
+  clearPendingMediaFocus,
+  PENDING_MEDIA_FOCUS_TTL_MS,
+  rememberPendingMediaFocus,
+  requestMediaFocusUntilHandled,
+  type MediaRefOpenDetail,
+} from '@/features/learning-hub/apps/views/media/mediaRefEvents';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { setPendingSettingsTab } from '@/utils/pendingSettingsTab';
@@ -91,18 +99,50 @@ export function useAppNavigation({
   // 其它页面点击会无响应或在隐藏的聊天面板里出声。跳转只投给子应用学习页的播放器
   // （targetScopeId），资源库保活标签里同一媒体不会抢走 seek；学习页就绪晚于重发窗口时
   // 由媒体视图领取待兑现意图兜底（mediaRefEvents）。
+  const mediaRevision = useRef(0);
+  useEffect(() => () => { mediaRevision.current += 1; }, [workbenchActive]);
+  useAppEvent(APP_EVENTS.VIEW_SWITCHED, ({ to }) => {
+    if (to !== 'media') mediaRevision.current += 1;
+  }, []);
   const handleMediaRefOpen = useCallback((event: Event) => {
     if (workbenchActive || currentViewRef.current === 'chat-v2') return;
-    const { resourceId, seconds } = (event as CustomEvent<{ resourceId?: string; seconds?: number }>).detail ?? {};
-    if (!resourceId || typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return;
-    void Promise.all([
-      import('@/features/media-studio/mediaStudioNavigation'),
-      import('@/features/learning-hub/apps/views/media/mediaRefEvents'),
-    ]).then(([{ openMediaStudio, MEDIA_STUDIO_FOCUS_SCOPE }, { requestMediaFocusUntilHandled }]) => {
+    const { resourceId: rawId, seconds } = (event as CustomEvent<MediaRefOpenDetail>).detail ?? {};
+    if (typeof rawId !== 'string' || !rawId || !Number.isFinite(seconds) || seconds < 0) return;
+    // 笔记会预存未限定实例的意图，闪卡只派发事件。异步加载期间不能让保活页抢走。
+    clearPendingMediaFocus(rawId);
+    const revision = ++mediaRevision.current;
+    const sourceView = currentViewRef.current;
+    const startedAt = Date.now();
+    const superseded = () => revision !== mediaRevision.current || isWorkbenchHostEnabled()
+      || Date.now() - startedAt > PENDING_MEDIA_FOCUS_TTL_MS;
+    void import('@/features/media-studio/mediaStudioNavigation').then(async ({
+      openMediaStudio, normalizeMediaResourceId, checkPreviewFile, MEDIA_STUDIO_FOCUS_SCOPE, useMediaStudioNavStore,
+    }) => {
+      const resourceId = normalizeMediaResourceId(rawId);
+      if (!resourceId || superseded()) return;
+      const before = useMediaStudioNavStore.getState();
+      const status = await checkPreviewFile(resourceId);
+      if (superseded() || currentViewRef.current !== sourceView || before !== useMediaStudioNavStore.getState()) return;
+      if (status === 'missing' || status === 'failed') {
+        showGlobalNotification('warning', status === 'missing'
+          ? t('mediaStudio:study.notFound') : t('mediaStudio:study.loadFailed'));
+        return;
+      }
       openMediaStudio(resourceId);
-      requestMediaFocusUntilHandled({ resourceId, seconds, targetScopeId: MEDIA_STUDIO_FOCUS_SCOPE });
+      const { openSeq } = useMediaStudioNavStore.getState();
+      const isStale = () => {
+        const current = useMediaStudioNavStore.getState();
+        return superseded() || current.openSeq !== openSeq || current.activeResourceId !== resourceId;
+      };
+      const focus = { targetScopeId: MEDIA_STUDIO_FOCUS_SCOPE, isStale };
+      rememberPendingMediaFocus(resourceId, seconds, focus);
+      requestMediaFocusUntilHandled({ resourceId, seconds, ...focus });
+    }).catch((error: unknown) => {
+      if (!superseded()) {
+        showGlobalNotification('error', getErrorMessage(error), t('mediaStudio:study.loadFailed'));
+      }
     });
-  }, [workbenchActive, currentViewRef]);
+  }, [workbenchActive, currentViewRef, t]);
   useEventRegistry([
     { target: 'document', type: 'media-ref:open', listener: handleMediaRefOpen },
   ], [handleMediaRefOpen]);
@@ -168,13 +208,16 @@ export function useAppNavigation({
   // 🤖 Android 系统返回键接管（A-5） + Web/PWA History API popstate 协同：
   // overlay 由协调器内部 handler/Escape 兜底处理；这里注册最低优先级的导航 fallback。
   useEffect(() => {
-    installAndroidBackBridge();
+    const disposeAndroidBack = installAndroidBackBridge();
     const disposeBrowserBack = installBrowserBackBridge();
     // ⌨️ 键盘 inset 追踪全局启动（残留#4）：不依赖首个 hook 订阅者（InputBarUI
     // 在 chat-v2 内，冷启动直达其他视图时可能尚未挂载），在壳层建立视口基线，
     // 保证 --keyboard-inset 在任何视图聚焦输入前就有定义且基线正确。
     ensureKeyboardTracking();
-    return disposeBrowserBack;
+    return () => {
+      disposeBrowserBack();
+      disposeAndroidBack();
+    };
   }, []);
   const unifiedGoBackRef = useRef({
     canGoBack: unifiedCanGoBack,
@@ -214,6 +257,8 @@ export function useAppNavigation({
         unifiedGoBackRef.current.goBack();
         return true;
       }
+      // 工作台有自己的窗口栈，不能在背后切换经典壳页面。
+      if (workbenchActive) return false;
       // F1（移动端审计）：无历史但不在主视图时（如 dashboard / pdf-reader 等
       // 无抽屉入口的页面成为栈底），返回键先回 chat-v2 主视图而非直接退后台，
       // 保证"任何页面进得去就出得来"。
@@ -223,7 +268,7 @@ export function useAppNavigation({
       }
       return false;
     }, BACK_PRIORITY.navigation);
-  }, [currentViewRef, isSmallScreenRef, setCurrentView]);
+  }, [currentViewRef, isSmallScreenRef, setCurrentView, workbenchActive]);
 
   // F1（移动端审计）：移动端统一顶栏的返回兜底。
   // dashboard / data-management / pdf-reader / sandbox-workbench
@@ -263,7 +308,12 @@ export function useAppNavigation({
 
   useCommandEvents(
     {
-      [COMMAND_EVENTS.NAV_BACK]: unifiedGoBack,
+      [COMMAND_EVENTS.NAV_BACK]: () => {
+        // 面板主动执行“后退”时由 CommandPaletteProvider 在命令完成后自行关闭。
+        if (document.activeElement?.closest('[data-command-palette]') || !handleBackWithinView()) {
+          unifiedGoBack();
+        }
+      },
       [COMMAND_EVENTS.NAV_FORWARD]: unifiedGoForward,
       [COMMAND_EVENTS.GLOBAL_SHORTCUT_SETTINGS]: handleShortcutSettings,
     },

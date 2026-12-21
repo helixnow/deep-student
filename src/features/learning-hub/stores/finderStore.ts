@@ -7,7 +7,7 @@ import { dstu } from '@/dstu/api';
 import { searchExcerpt } from '@/shared/notes/searchExcerpt';
 import { folderApi, trashApi } from '@/dstu';
 import type { BreadcrumbItem as BackendBreadcrumbItem } from '@/dstu/api/folderApi';
-import { reportError, type VfsError } from '@/shared/result';
+import { reportError, VfsErrorCode, type VfsError } from '@/shared/result';
 import i18n from '@/i18n';
 import type { FinderViewKind, QuickAccessType } from '../learningHubContracts';
 import { getQuickAccessTarget } from '../learningHubContracts';
@@ -88,6 +88,11 @@ export function sortItems(items: DstuNode[], sortBy: SortBy, sortOrder: SortOrde
   });
 }
 
+function sameTags(left: unknown, right: unknown): boolean {
+  return left === right || (Array.isArray(left) && Array.isArray(right)
+    && left.length === right.length && left.every((tag, index) => tag === right[index]));
+}
+
 /**
  * 比较两次列表结果是否在 UI 上等价。
  * 用于静默刷新：无差异时跳过 `set({ items })`，避免无效重渲染。
@@ -113,6 +118,9 @@ export function areFinderItemsEquivalent(a: DstuNode[], b: DstuNode[]): boolean 
       left.sourceId !== right.sourceId ||
       left.metadata?.snippet !== right.metadata?.snippet ||
       left.metadata?.snippetQuery !== right.metadata?.snippetQuery ||
+      left.metadata?.matchSource !== right.metadata?.matchSource ||
+      left.metadata?.isMemory !== right.metadata?.isMemory ||
+      !sameTags(left.metadata?.tags, right.metadata?.tags) ||
       Boolean(left.metadata?.isFavorite) !== Boolean(right.metadata?.isFavorite)
     ) {
       return false;
@@ -571,7 +579,7 @@ function moveInFinderHistory(state: FinderState, step: -1 | 1): Partial<FinderSt
     searchQuery,
     isSearching: Boolean(searchQuery.trim()),
     searchMeta: null,
-    ...(changed ? { items: [], isLoading: Boolean(searchQuery.trim()) } : {}),
+    ...(changed ? { items: [], isLoading: Boolean(searchQuery.trim()), error: null } : {}),
     _currentRequestId: state._currentRequestId + 1,
   };
 }
@@ -860,31 +868,46 @@ export function createFinderStore(bucketId: string) {
 
       setSelectedIds: (ids: Set<string>) => set({ selectedIds: ids }),
       
-      setSearchQuery: (query: string) => {
-        const { searchQuery, _currentRequestId } = get();
-        if (query === searchQuery) return;
-        // 立即使上一轮结果失效，不能等 300ms 防抖结束后才取消。
-        set({
+      setSearchQuery: (query) => set((state) => {
+        if (query === state.searchQuery) return state;
+        const term = query.trim();
+        if (term === state.searchQuery.trim()) return { searchQuery: query };
+        // Invalidate now. The next request may wait 300 ms or return to the
+        // original term before the debounce fires (A → B → A).
+        return {
           searchQuery: query,
-          isSearching: Boolean(query.trim()),
+          isSearching: Boolean(term),
+          isLoading: true,
+          error: null,
           searchMeta: null,
-          _currentRequestId: _currentRequestId + 1,
-        });
-      },
+          items: [],
+          selectedIds: new Set<string>(),
+          lastSelectedId: null,
+          _currentRequestId: state._currentRequestId + 1,
+        };
+      }),
       
       executeSearch: async (opts) => {
-        const { searchQuery, getDstuListOptions, currentPath, sortBy, sortOrder } = get();
+        const { getDstuListOptions, currentPath, sortBy, sortOrder } = get();
+        const searchQuery = get().searchQuery.trim();
         const options = getDstuListOptions();
         const silent = opts?.silent === true;
 
         // 如果搜索关键词为空，不执行搜索
-        if (!searchQuery.trim()) {
+        if (!searchQuery) {
           set({ isSearching: false, searchMeta: null });
-          return;
+          return get().loadItems(opts);
         }
 
         // ★ 生成新的请求 ID，取消之前的请求
         const requestId = get()._currentRequestId + 1;
+        const isCurrent = () => {
+          const state = get();
+          return state._currentRequestId === requestId && state.searchQuery.trim() === searchQuery
+            && state.currentPath.viewKind === currentPath.viewKind
+            && state.currentPath.folderId === currentPath.folderId
+            && state.currentPath.typeFilter === currentPath.typeFilter;
+        };
         if (silent) {
           set({ isSearching: true, error: null, searchMeta: null, _currentRequestId: requestId });
         } else {
@@ -896,42 +919,16 @@ export function createFinderStore(bucketId: string) {
         let effectiveLimit = options.limit ?? 50;
         if (currentPath.viewKind === 'indexStatus' || currentPath.viewKind === 'memory' || currentPath.viewKind === 'desktop') {
           result = { ok: true as const, value: [] as DstuNode[] };
-        } else if (currentPath.viewKind === 'recent') {
-          // hydrate-then-filter：先 dstu.get 再用活名 filter（避免改名后搜新名漏命中）
-          const { useRecentStore } = await import('@/stores/recentStore');
-          let recentItems = useRecentStore.getState().getRecentItems();
-          if (currentPath.typeFilter) {
-            recentItems = recentItems.filter((item) => item.type === currentPath.typeFilter);
+        } else if (currentPath.viewKind === 'recent' || currentPath.viewKind === 'trash') {
+          // Resolve recent resources before searching, so a rename takes effect immediately.
+          const list = await get().queryItemsForPath(currentPath, isCurrent);
+          result = list.ok
+            ? { ok: true as const, value: list.value.filter(item => matchesLiveName(item, searchQuery)) }
+            : list;
+          if (currentPath.viewKind === 'recent') {
+            const { useRecentStore } = await import('@/stores/recentStore');
+            effectiveLimit = useRecentStore.getState().maxItems;
           }
-
-          const hydrated = await Promise.all(
-            recentItems.map(async (recent) => {
-              let getResult = await dstu.get(recent.path);
-              if (!getResult.ok) {
-                getResult = await dstu.get(`/${recent.id}`);
-              }
-              return { recent, node: getResult.ok ? getResult.value : null };
-            }),
-          );
-
-          const liveNodes: DstuNode[] = [];
-          for (const { recent, node } of hydrated) {
-            if (!node) {
-              useRecentStore.getState().removeRecent(recent.id);
-              continue;
-            }
-            liveNodes.push(node);
-          }
-          result = {
-            ok: true as const,
-            value: liveNodes.filter((node) => matchesLiveName(node, searchQuery)),
-          };
-          effectiveLimit = useRecentStore.getState().maxItems ?? 50;
-        } else if (currentPath.viewKind === 'trash') {
-          const trashResult = await get().queryItemsForPath(currentPath, () => get()._currentRequestId === requestId);
-          result = trashResult.ok
-            ? { ok: true as const, value: trashResult.value.filter(item => matchesLiveName(item, searchQuery)) }
-            : trashResult;
         } else if (currentPath.viewKind === 'favorites') {
           result = await dstu.search(searchQuery, { ...options, isFavorite: true });
         } else if (isRealFolderId(currentPath.folderId)) {
@@ -942,17 +939,15 @@ export function createFinderStore(bucketId: string) {
         }
 
         // ★ 检查请求是否已过期（有更新的请求发起）
-        if (get()._currentRequestId !== requestId) {
-          console.log('[finderStore] executeSearch 请求已过期，丢弃结果', { requestId, current: get()._currentRequestId });
-          return;
-        }
+        if (!isCurrent()) return;
 
         if (result.ok) {
           // 过滤记忆/VFS 内部系统保留文件（如 __memory_hard_rules__ / __learner_profile__ / __system__ / __cat_path:...__）
           // Bind the query to its result, not the live input during debounce.
           const visibleSearchItems = result.value.filter((item) => !isInternalMemoryVfsNode(item))
-            .map((item) => item.type === 'note' && searchExcerpt(item.metadata?.snippet, searchQuery)
-              ? { ...item, metadata: { ...item.metadata, snippetQuery: searchQuery.trim() } }
+            .map((item) => item.type === 'note' && item.metadata?.matchSource !== 'index'
+              && searchExcerpt(item.metadata?.snippet, searchQuery)
+              ? { ...item, metadata: { ...item.metadata, snippetQuery: searchQuery } }
               : item);
           // type / size 会在后端查询参数中降级为 name，且 recent / trash
           // 也不保证返回当前排序；所有搜索结果统一在前端按 Finder 规则重排。
@@ -1031,21 +1026,31 @@ export function createFinderStore(bucketId: string) {
           }
 
           const results = await Promise.all(recentItems.map(async (recent) => {
+            const idPath = `/${recent.id}`;
             let result = await dstu.get(recent.path);
-            if (!result.ok) result = await dstu.get(`/${recent.id}`);
+            if (recent.path !== idPath && (!result.ok || result.value.id !== recent.id)) {
+              result = await dstu.get(idPath);
+            }
             return { recent, result };
           }));
 
+          if (isCurrent && !isCurrent()) return { ok: true, value: [] };
           const items: DstuNode[] = [];
+          let failure: VfsError | undefined;
           for (const { recent, result } of results) {
             if (result.ok) {
-              if (!isInternalMemoryVfsNode(result.value)) {
-                items.push(result.value);
+              if (!isInternalMemoryVfsNode(result.value)) items.push(result.value);
+            } else if (result.error.code === VfsErrorCode.NOT_FOUND) {
+              // The ID is gone. An outage or a visit added during this lookup must
+              // never evict a persisted recent entry.
+              if (useRecentStore.getState().getRecentItems().includes(recent)) {
+                useRecentStore.getState().removeRecent(recent.id);
               }
             } else {
-              useRecentStore.getState().removeRecent(recent.id);
+              failure ??= result.error;
             }
           }
+          if (failure && !items.length) return { ok: false, error: failure };
           return { ok: true, value: items };
         }
 
@@ -1091,6 +1096,8 @@ export function createFinderStore(bucketId: string) {
       },
       
       loadItems: async (opts) => {
+        // A delayed folder open can finish while the user is already searching.
+        if (get().searchQuery.trim()) return get().executeSearch(opts);
         // ★ 2026-06-12（审阅问题 FE-S1）：silent 模式实现 stale-while-revalidate。
         // 文件变更事件触发的后台刷新不再显示 loading 骨架屏，
         // 保留当前列表直至新数据到达后原地替换，避免打断用户浏览。

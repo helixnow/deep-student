@@ -21,6 +21,8 @@ import {
   remapWorkbenchBlockType,
 } from '@/features/chat/utils/workbenchBlockRemap';
 import { revokeAttachmentBlobUrls } from './attachmentBlobUtils';
+import { restoreSharedContext } from './sharedContext';
+import { isUnfinishedVariant } from './variantActions';
 import { resetTransientRuntimes } from './transientRuntimeRegistry';
 import { parsePendingContextRefsJson } from './pendingContextRefsParser';
 import { normalizeRestoredComposerState, resolveDraftFile, restoreDraftFiles } from './composerStateMigration';
@@ -59,7 +61,7 @@ function normalizeStringArray(value: unknown): string[] {
 }
 
 export const CURRENT_BUILTIN_TOOL_NAMES = new Set<string>([
-  'app_diagnostics_query','arxiv_search','ask_user','attachment_extract','attachment_list','attachment_read','attachment_stage','automation_cancel_run','automation_delete','automation_list','automation_propose','automation_retry_run','automation_run_now','automation_runs','automation_set_enabled','automation_update','backup_config_get','backup_config_set','backup_create','backup_job_status','backup_status','browser_back','browser_batch','browser_click','browser_close','browser_downloads','browser_extract_content','browser_file_upload','browser_hover','browser_import_download','browser_navigate','browser_observe','browser_open','browser_press_key','browser_save_page','browser_screenshot','browser_scroll','browser_select_option','browser_snapshot','browser_tabs','browser_type','browser_wait_for','cite_format','connector_operation_commit','connector_operation_confirm','connector_operation_draft','connector_registry','coordinator_sleep','custom_agent_apply','custom_agent_get','custom_agent_list','custom_agent_propose','custom_agent_remove','daily_sprint_build','daily_sprint_get','document_parse','document_parse_status','docx_create','docx_extract_tables','docx_get_metadata','docx_read_structured','docx_replace_text','docx_to_spec','dstu_config_search_get','dstu_config_search_key_set','dstu_config_search_set','dstu_config_search_test','dstu_delete','dstu_folder_create','dstu_folder_rename','dstu_import_directory','dstu_list_trash','dstu_move','dstu_plugin_api_list','dstu_plugin_api_read','dstu_plugin_app_restart','dstu_plugin_config_get','dstu_plugin_configure','dstu_plugin_diagnose','dstu_plugin_export','dstu_plugin_inventory','dstu_plugin_propose_install','dstu_plugin_rollback','dstu_plugin_set_enabled','dstu_plugin_status','dstu_plugin_validate','dstu_plugin_write_source','dstu_purge','dstu_rename','dstu_restore','dstu_set_favorite','dstu_upload_file','essay_create_custom_mode','essay_delete_custom_mode','essay_delete_session','essay_get_result','essay_grade','essay_grade_status','essay_grade_wait','essay_list_modes','essay_list_results','essay_list_sessions','essay_update_custom_mode','file_manager_commit','file_manager_plan','file_manager_restore','folder_list','fsrs_get_scheduler_config','fsrs_update_scheduler_config','git_branch','git_commit','git_diff','git_log','git_status','goal_create','goal_get','goal_update','group_archive','group_create','group_delete','group_list','group_restore','group_update','image_generate','index_rebuild','index_status','insight_recall','learner_profile_get','learner_profile_update','learning_overview','lineage_forget','llm_config_budget_get','llm_config_budget_set','llm_config_failover_get','llm_config_failover_set','llm_config_models_fetch','llm_config_profile_delete','llm_config_profile_upsert','llm_config_profiles_list','llm_config_test','llm_config_vendor_key_set','llm_config_vendor_upsert','llm_config_vendors_list','llm_usage_query','load_skills','local_shell_execute','local_shell_preflight','media_bilibili_add','media_bilibili_probe','media_capabilities','media_transcribe','memory_add_relation','memory_batch_move','memory_delete','memory_export_all','memory_list','memory_log_activity','memory_read','memory_remove_relation','memory_rule_list','memory_rule_remove','memory_rule_upsert','memory_search','memory_update_by_id','memory_update_tags','memory_write','memory_write_batch','memory_write_smart','mindmap_create','mindmap_delete','mindmap_diff_versions','mindmap_edit_nodes','mindmap_import','mindmap_update','mindmap_versions','model_assignments_get','model_assignments_set','model_profile_add','note_append','note_create','note_delete','note_links','note_list','note_read','note_replace','note_review','note_search','note_set','note_set_review_date','note_update_tags','notes_export_recover','notes_import','office_fidelity_inspect','paper_save','pdf_page_image','pomodoro_daily_stats','pomodoro_record_create','pomodoro_record_delete','pomodoro_record_list','pomodoro_today_stats','pptx_create','pptx_extract_tables','pptx_get_metadata','pptx_read_structured','pptx_replace_text','pptx_to_spec','ptc_run','qbank_ai_grade','qbank_batch_import','qbank_batch_update_questions','qbank_commit_authoring_draft','qbank_create_question','qbank_delete_group','qbank_delete_material','qbank_delete_practice','qbank_delete_questions','qbank_export','qbank_generate_mock_exam','qbank_generate_paper','qbank_generate_questions','qbank_generate_variant','qbank_get_activity_heatmap','qbank_get_authoring_draft','qbank_get_check_in_calendar','qbank_get_daily_practice','qbank_get_generation_task','qbank_get_knowledge_stats','qbank_get_learning_trend','qbank_get_next_question','qbank_get_paper','qbank_get_question','qbank_get_question_history','qbank_get_stats','qbank_get_submissions','qbank_import_document','qbank_list','qbank_list_authoring_drafts','qbank_list_mistakes','qbank_list_papers','qbank_list_practices','qbank_list_questions','qbank_list_source_images','qbank_list_structure','qbank_reset_progress','qbank_review_authoring_draft','qbank_search_questions','qbank_start_timed_practice','qbank_submit_answer','qbank_toggle_bookmark','qbank_toggle_favorite','qbank_update_group','qbank_update_material','qbank_update_paper','qbank_update_question','render_generative_ui','resource_list','resource_read','resource_search','review_delete','review_get_due','review_plan_generate','review_resume','review_schedule','review_stats','review_submit','review_suspend','role_pack_get','role_pack_list','role_pack_validate','runtime_root_request','scholar_search','self_inspect','server_propose','server_remove','server_set_enabled','server_update','session_archive','session_batch_move','session_batch_ops','session_batch_tag','session_export','session_get','session_get_messages','session_import','session_list','session_move','session_rename','session_restore','session_search','session_stats','session_tag_add','session_tag_remove','settings_apply','settings_domains_list','settings_get','settings_set','skill_install','skill_remove','skill_scan','skill_set_enabled','skill_trust_request','skill_workshop_apply','skill_workshop_propose','study_space_configure','study_space_get','study_space_mount','subagent_call','sync_run','sync_status','tag_list_all','task_audit_export','template_create','template_delete','template_fork','template_get','template_list','template_preview','template_set_default','template_update','template_validate','textbook_bookmarks','textbook_highlights','textbooks_add','todo_add','todo_get','todo_init','todo_update','tool_pack','translate_text','translation_result_read','translation_save','unified_search','user_todo_complete_item','user_todo_create_item','user_todo_create_list','user_todo_delete_item','user_todo_delete_list','user_todo_get_summary','user_todo_list_items','user_todo_list_lists','user_todo_list_trash','user_todo_reorder','user_todo_restore','user_todo_search','user_todo_update_item','user_todo_update_list','web_fetch','web_search','webpage_save','workbench_act','workbench_act_high','workbench_app_command','workbench_close_window','workbench_get_capabilities','workbench_list_windows','workbench_observe','workbench_open_app','workbench_query_state','workbench_undo','workbench_wait_for','workspace_artifact_write','workspace_change_revert','workspace_file_delete','workspace_file_edit','workspace_file_list','workspace_file_move','workspace_file_read','workspace_file_write','workspace_lsp_definition','workspace_lsp_document_symbols','workspace_lsp_hover','workspace_lsp_references','workspace_symbol_outline','workspace_text_search','xlsx_create','xlsx_edit_cells','xlsx_extract_tables','xlsx_get_metadata','xlsx_read_structured','xlsx_replace_text','xlsx_to_spec',
+  'app_diagnostics_query','arxiv_search','ask_user','attachment_extract','attachment_list','attachment_read','attachment_stage','automation_cancel_run','automation_delete','automation_list','automation_propose','automation_retry_run','automation_run_now','automation_runs','automation_set_enabled','automation_update','backup_config_get','backup_config_set','backup_create','backup_job_status','backup_status','browser_back','browser_batch','browser_click','browser_close','browser_downloads','browser_extract_content','browser_file_upload','browser_hover','browser_import_download','browser_navigate','browser_observe','browser_open','browser_press_key','browser_save_page','browser_screenshot','browser_scroll','browser_select_option','browser_snapshot','browser_tabs','browser_type','browser_wait_for','cite_format','connector_operation_commit','connector_operation_confirm','connector_operation_draft','connector_registry','coordinator_sleep','custom_agent_apply','custom_agent_get','custom_agent_list','custom_agent_propose','custom_agent_remove','daily_sprint_build','daily_sprint_get','document_parse','document_parse_status','docx_create','docx_extract_tables','docx_get_metadata','docx_read_structured','docx_replace_text','docx_to_spec','dstu_config_search_get','dstu_config_search_key_set','dstu_config_search_set','dstu_config_search_test','dstu_delete','dstu_folder_create','dstu_folder_rename','dstu_import_directory','dstu_list_trash','dstu_move','dstu_plugin_api_list','dstu_plugin_api_read','dstu_plugin_app_restart','dstu_plugin_config_get','dstu_plugin_configure','dstu_plugin_diagnose','dstu_plugin_export','dstu_plugin_inventory','dstu_plugin_propose_install','dstu_plugin_rollback','dstu_plugin_set_enabled','dstu_plugin_status','dstu_plugin_validate','dstu_plugin_write_source','dstu_purge','dstu_rename','dstu_restore','dstu_set_favorite','dstu_upload_file','essay_create_custom_mode','essay_delete_custom_mode','essay_delete_session','essay_get_result','essay_grade','essay_grade_status','essay_grade_wait','essay_list_modes','essay_list_results','essay_list_sessions','essay_update_custom_mode','file_manager_commit','file_manager_plan','file_manager_restore','folder_list','fsrs_get_scheduler_config','fsrs_update_scheduler_config','git_branch','git_commit','git_diff','git_log','git_status','goal_create','goal_get','goal_update','group_archive','group_create','group_delete','group_list','group_restore','group_update','image_generate','index_rebuild','index_status','insight_recall','learner_profile_get','learner_profile_update','learning_overview','lineage_forget','llm_config_budget_get','llm_config_budget_set','llm_config_failover_get','llm_config_failover_set','llm_config_models_fetch','llm_config_profile_delete','llm_config_profile_upsert','llm_config_profiles_list','llm_config_test','llm_config_vendor_key_set','llm_config_vendor_upsert','llm_config_vendors_list','llm_usage_query','load_skills','local_shell_execute','local_shell_preflight','media_bilibili_add','media_bilibili_probe','media_capabilities','media_transcribe','memory_add_relation','memory_batch_move','memory_delete','memory_export_all','memory_list','memory_log_activity','memory_read','memory_remove_relation','memory_rule_list','memory_rule_remove','memory_rule_upsert','memory_search','memory_update_by_id','memory_update_tags','memory_write','memory_write_batch','memory_write_smart','mindmap_create','mindmap_delete','mindmap_diff_versions','mindmap_edit_nodes','mindmap_import','mindmap_update','mindmap_versions','model_assignments_get','model_assignments_set','model_profile_add','note_append','note_create','note_delete','note_links','note_list','note_read','note_replace','note_review','note_search','note_set','note_set_review_date','note_update_tags','notes_export_recover','notes_import','office_fidelity_inspect','paper_save','pdf_page_image','pomodoro_daily_stats','pomodoro_record_create','pomodoro_record_delete','pomodoro_record_list','pomodoro_today_stats','pptx_create','pptx_extract_tables','pptx_get_metadata','pptx_read_structured','pptx_replace_text','pptx_to_spec','ptc_run','qbank_ai_grade','qbank_batch_import','qbank_batch_update_questions','qbank_commit_authoring_draft','qbank_create_question','qbank_delete_group','qbank_delete_material','qbank_delete_practice','qbank_delete_questions','qbank_export','qbank_generate_mock_exam','qbank_generate_paper','qbank_generate_questions','qbank_generate_variant','qbank_get_activity_heatmap','qbank_get_authoring_draft','qbank_get_check_in_calendar','qbank_get_daily_practice','qbank_get_generation_task','qbank_get_knowledge_stats','qbank_get_learning_trend','qbank_get_next_question','qbank_get_paper','qbank_get_question','qbank_get_question_history','qbank_get_stats','qbank_get_submissions','qbank_import_document','qbank_list','qbank_list_authoring_drafts','qbank_list_mistakes','qbank_list_papers','qbank_list_practices','qbank_list_questions','qbank_list_source_images','qbank_list_structure','qbank_reset_progress','qbank_review_authoring_draft','qbank_search_questions','qbank_start_timed_practice','qbank_submit_answer','qbank_toggle_bookmark','qbank_toggle_favorite','qbank_update_group','qbank_update_material','qbank_update_paper','qbank_update_question','render_generative_ui','resource_list','resource_read','resource_search','review_delete','review_get_due','review_plan_generate','review_resume','review_schedule','review_stats','review_submit','review_suspend','role_pack_get','role_pack_list','role_pack_validate','runtime_root_request','scholar_search','self_inspect','server_propose','server_remove','server_set_enabled','server_update','session_archive','session_batch_move','session_batch_ops','session_batch_tag','session_export','session_get','session_get_messages','session_import','session_list','session_move','session_rename','session_restore','session_search','session_stats','session_tag_add','session_tag_remove','settings_apply','settings_domains_list','settings_get','settings_set','skill_install','skill_remove','skill_scan','skill_set_enabled','skill_trust_request','skill_workshop_apply','skill_workshop_propose','study_evidence','study_publish','study_space_configure','study_space_get','study_space_mount','subagent_call','sync_run','sync_status','tag_list_all','task_audit_export','template_create','template_delete','template_fork','template_get','template_list','template_preview','template_set_default','template_update','template_validate','textbook_bookmarks','textbook_highlights','textbooks_add','todo_add','todo_get','todo_init','todo_update','tool_pack','translate_text','translation_result_read','translation_save','unified_search','user_todo_complete_item','user_todo_create_item','user_todo_create_list','user_todo_delete_item','user_todo_delete_list','user_todo_get_summary','user_todo_list_items','user_todo_list_lists','user_todo_list_trash','user_todo_reorder','user_todo_restore','user_todo_search','user_todo_update_item','user_todo_update_list','web_fetch','web_search','webpage_save','workbench_act','workbench_act_high','workbench_app_command','workbench_close_window','workbench_get_capabilities','workbench_list_windows','workbench_observe','workbench_open_app','workbench_query_state','workbench_undo','workbench_wait_for','workspace_artifact_write','workspace_change_revert','workspace_file_delete','workspace_file_edit','workspace_file_list','workspace_file_move','workspace_file_read','workspace_file_write','workspace_lsp_definition','workspace_lsp_document_symbols','workspace_lsp_hover','workspace_lsp_references','workspace_symbol_outline','workspace_text_search','xlsx_create','xlsx_edit_cells','xlsx_extract_tables','xlsx_get_metadata','xlsx_read_structured','xlsx_replace_text','xlsx_to_spec',
 ]);
 export const CURRENT_BUILTIN_SKILL_IDS = new Set<string>([
   'academic-search','ask-user','attachment-tools','automation-tools','browser-tools','canvas-note','connector-tools','data-governance-tools','document-processing','docx-tools','dstu-tools','essay-grading','file-manager-tools','fsrs-settings-tools','generative-ui','goal-tools','image-generation','index-webpage-tools','insight-recall','knowledge-retrieval','learning-overview-tools','learning-resource','llm-usage-tools','media-tools','mindmap-tools','office-fidelity-tools','plugin-workshop-tools','pptx-tools','ptc-run','qbank-tools','review-planning','role-packs','root-request-tools','self-config-tools','self-service-tools','session-manager','settings-tools','subagent-worker','task-governance-tools','template-designer','textbook-pdf-tools','todo-tools','tool-pack','translation-tools','user-todo-tools','vfs-memory','web-fetch','workbench-tools','workspace-tools','xlsx-tools',
@@ -236,6 +238,21 @@ function getLatestSentUserMessageText(
   return null;
 }
 
+function isParallelReply(message: Message): boolean {
+  const variants = message.variants;
+  return !!variants && variants.length > 1 && !variants.every(v => v.meta?.versioned);
+}
+
+/** A remote partial block is awaiting a new snapshot. Don't leave it in the
+ * local running set swept up when an unrelated stream finishes. */
+function restoredParallelBlock(block: Block, message?: Message): Block | undefined {
+  if (!message || !isParallelReply(message) || block.error
+    || (block.status !== 'running' && block.status !== 'pending')) return;
+  if (message.variants?.some(v => isUnfinishedVariant(v) && v.blockIds.includes(block.id))) {
+    return block.status === 'running' ? { ...block, status: 'pending' } : block;
+  }
+}
+
 function settleStaleRestoredBlock(
   block: Block,
   now: number,
@@ -245,6 +262,8 @@ function settleStaleRestoredBlock(
   if (!block.isPreparing && block.status !== 'running' && block.status !== 'pending') {
     return block;
   }
+  const unresolved = restoredParallelBlock(block, msg);
+  if (unresolved) return unresolved;
   const settledEndedAt = block.endedAt ?? block.startedAt ?? now;
   if (block.isPreparing) {
     return {
@@ -352,11 +371,12 @@ function applyStoppedBlockFlagsToMaps(
 }
 
 /** 后端消息 → 前端 Message（restoreFromBackend / prependHistoryFromBackend 共用） */
-function convertBackendMessage(msg: LoadSessionResponseType['messages'][number]): Message {
+function convertBackendMessage(msg: LoadSessionResponseType['messages'][number], blocks: ReadonlyMap<string, Block>): Message {
+  const owned = (id: string) => blocks.get(id)?.messageId === msg.id;
   return {
     id: msg.id,
     role: msg.role,
-    blockIds: msg.blockIds, // 直接使用后端返回的 blockIds
+    blockIds: msg.blockIds.filter(owned),
     timestamp: msg.timestamp,
     persistentStableId: msg.persistentStableId,
     // 🔧 P0 分支模型补齐：后端已返回 parentId/supersedes，此前恢复时被丢弃，
@@ -386,9 +406,24 @@ function convertBackendMessage(msg: LoadSessionResponseType['messages'][number])
       : undefined,
     // 🔧 变体字段恢复
     activeVariantId: msg.activeVariantId,
-    variants: msg.variants,
-    sharedContext: msg.sharedContext,
+    variants: msg.variants?.map(variant => ({ ...variant, blockIds: variant.blockIds.filter(owned) })),
+    sharedContext: restoreSharedContext(msg, blocks),
   };
+}
+
+/** Use the same conversion as session restore for a single missed terminal
+ * reply, without restoring the composer, settings, or the rest of history. */
+export function restoreArchivedReply(
+  row: LoadSessionResponseType['messages'][number],
+  rows: LoadSessionResponseType['blocks'],
+) {
+  const blocks = new Map<string, Block>();
+  for (const block of rows) {
+    if (block.messageId === row.id) blocks.set(block.id, convertBackendBlock(block, row));
+  }
+  const message = convertBackendMessage(row, blocks);
+  applyStoppedBlockFlagsToMaps(new Map([[message.id, message]]), blocks);
+  return { message, blocks };
 }
 
 /**
@@ -461,9 +496,10 @@ function hasSameIdOrder(left: readonly string[], right: readonly string[]): bool
 function mergeExistingMessageReferences(
   currentMessage: Message,
   backendMessage: LoadSessionResponseType['messages'][number],
-  availableBlockIds: ReadonlySet<string>,
+  blocks: ReadonlyMap<string, Block>,
 ): Message {
-  const backendBlockIds = backendMessage.blockIds.filter((id) => availableBlockIds.has(id));
+  const owned = (id: string) => blocks.get(id)?.messageId === currentMessage.id;
+  const backendBlockIds = backendMessage.blockIds.filter(owned);
   const blockIds = mergeAnchoredReferenceOrder(currentMessage.blockIds, backendBlockIds);
 
   const currentVariants = currentMessage.variants ?? [];
@@ -478,7 +514,7 @@ function mergeExistingMessageReferences(
   const mergedVariantById = new Map(currentVariantById);
   for (const backendVariant of backendVariants) {
     const currentVariant = currentVariantById.get(backendVariant.id);
-    const filteredBackendBlockIds = backendVariant.blockIds.filter((id) => availableBlockIds.has(id));
+    const filteredBackendBlockIds = backendVariant.blockIds.filter(owned);
     if (currentVariant) {
       mergedVariantById.set(backendVariant.id, {
         ...backendVariant,
@@ -538,19 +574,13 @@ function mergeExistingMessageReferences(
 function shouldRestoreMissingMessage(
   message: LoadSessionResponseType['messages'][number],
   baseline?: SessionRestoreBaseline,
+  beforeLoadedWindow = false,
 ): boolean {
   if (!baseline) return true;
   if (baseline.messageIds.has(message.id)) return false;
-  if (
-    baseline.oldestMessageTimestamp !== undefined
-    && message.timestamp >= baseline.oldestMessageTimestamp
-  ) {
-    // Full-history completion is expected to add messages before the loaded
-    // tail. A same/newer missing row was removed locally or created by a stale
-    // backend snapshot and must not be resurrected.
-    return false;
-  }
-  return true;
+  const oldest = baseline.oldestMessageTimestamp;
+  return oldest === undefined || message.timestamp < oldest
+    || (beforeLoadedWindow && message.timestamp === oldest);
 }
 
 function hasIdentitySetChanged(
@@ -626,6 +656,7 @@ export function mergeHistoryMessageOrder(
   currentOrder: string[],
   currentMessages: ReadonlyMap<string, Message>,
   backendMessages: LoadSessionResponseType['messages'],
+  earlierBoundary?: number,
 ): string[] {
   const messageById = new Map<string, Pick<Message, 'timestamp'>>();
   for (const [id, message] of currentMessages) {
@@ -699,7 +730,9 @@ export function mergeHistoryMessageOrder(
         const middle = Math.floor((low + high) / 2);
         const candidateTimestamp =
           messageById.get(currentOrder[middle])?.timestamp ?? Number.POSITIVE_INFINITY;
-        if (candidateTimestamp <= timestamp) {
+        // A preceding page can end in the same millisecond the current page starts.
+        // Its rows precede the tail even if their IDs would sort after it.
+        if (candidateTimestamp < timestamp || (candidateTimestamp === timestamp && timestamp !== earlierBoundary)) {
           low = middle + 1;
         } else {
           high = middle;
@@ -752,8 +785,16 @@ export function createRestoreActions(
             return;
           }
 
-          const missingMessages = response.messages.filter(
-            (msg) => !current.messageMap.has(msg.id) && shouldRestoreMissingMessage(msg, baseline),
+          // SQLite uses rowid to order equal timestamps. The page request ends
+          // at the window start. A full fallback contains the tail as an anchor.
+          const firstLoaded = baseline
+            ? response.messages.findIndex((msg) => baseline.messageIds.has(msg.id))
+            : -1;
+          const prefixLength = firstLoaded >= 0
+            ? firstLoaded
+            : response.totalMessageCount === undefined ? 0 : response.messages.length;
+          const missingMessages = response.messages.filter((msg, index) =>
+            !current.messageMap.has(msg.id) && shouldRestoreMissingMessage(msg, baseline, index < prefixLength),
           );
           const retainedMessageIds = new Set(current.messageMap.keys());
           for (const message of missingMessages) retainedMessageIds.add(message.id);
@@ -776,21 +817,12 @@ export function createRestoreActions(
             blocksChanged = true;
           }
 
-          const availableBlockIds = new Set(blocksMap.keys());
           let messagesChanged = false;
           for (const msg of response.messages) {
             const currentMessage = messageMap.get(msg.id);
             if (!currentMessage) {
               if (!retainedMessageIds.has(msg.id)) continue;
-              const converted = convertBackendMessage(msg);
-              messageMap.set(msg.id, {
-                ...converted,
-                blockIds: converted.blockIds.filter((id) => availableBlockIds.has(id)),
-                variants: converted.variants?.map((variant) => ({
-                  ...variant,
-                  blockIds: variant.blockIds.filter((id) => availableBlockIds.has(id)),
-                })),
-              });
+              messageMap.set(msg.id, convertBackendMessage(msg, blocksMap));
               messagesChanged = true;
               continue;
             }
@@ -798,7 +830,7 @@ export function createRestoreActions(
             const mergedMessage = mergeExistingMessageReferences(
               currentMessage,
               msg,
-              availableBlockIds,
+              blocksMap,
             );
             if (mergedMessage !== currentMessage) {
               messageMap.set(msg.id, mergedMessage);
@@ -806,11 +838,19 @@ export function createRestoreActions(
             }
           }
 
+          for (const blk of response.blocks) {
+            if (current.blocks.has(blk.id) || blk.messageId === current.currentStreamingMessageId) continue;
+            const block = blocksMap.get(blk.id);
+            if (!block) continue;
+            const unresolved = restoredParallelBlock(block, messageMap.get(blk.messageId));
+            if (unresolved) blocksMap.set(blk.id, unresolved);
+          }
           const retainedBackendMessages = response.messages.filter((msg) => retainedMessageIds.has(msg.id));
           const messageOrder = mergeHistoryMessageOrder(
             current.messageOrder,
             messageMap,
             retainedBackendMessages,
+            baseline?.oldestMessageTimestamp,
           );
           const orderChanged = !hasSameIdOrder(messageOrder, current.messageOrder);
           // 分页状态重算：页响应带回总数时按合并后的已加载数更新；
@@ -907,8 +947,6 @@ export function createRestoreActions(
           });
 
           // 3. 转换消息数据
-          // 注意：所有块（包括检索块、工具调用块等）现在都统一存储在 blocks 表中，
-          // 直接通过 msg.blockIds 引用，无需从 meta 中恢复
           const tMsgMapStart = performance.now();
           const messageMap = new Map<string, Message>();
           const messageOrder: string[] = [];
@@ -920,15 +958,7 @@ export function createRestoreActions(
                 skippedMessageCount++;
                 continue;
               }
-              const converted = convertBackendMessage(msg);
-              // Drop references to blocks that were isolated above. The
-              // message itself remains visible even when one block is corrupt.
-              converted.blockIds = converted.blockIds.filter((id) => blocksMap.has(id));
-              converted.variants = converted.variants?.map((variant) => ({
-                ...variant,
-                blockIds: variant.blockIds.filter((id) => blocksMap.has(id)),
-              }));
-              messageMap.set(msg.id, converted);
+              messageMap.set(msg.id, convertBackendMessage(msg, blocksMap));
               messageOrder.push(msg.id);
             } catch (error) {
               skippedMessageCount++;
@@ -1094,7 +1124,6 @@ export function createRestoreActions(
               );
             }
 
-            const availableBlockIds = new Set(finalBlocksMap.keys());
             finalMessageMap = new Map(liveState.messageMap);
             for (const backendMessage of sortedMessages) {
               const existingMessage = finalMessageMap.get(backendMessage.id);
@@ -1104,19 +1133,11 @@ export function createRestoreActions(
                   mergeExistingMessageReferences(
                     existingMessage,
                     backendMessage,
-                    availableBlockIds,
+                    finalBlocksMap,
                   ),
                 );
               } else if (retainedMessageIds.has(backendMessage.id)) {
-                const converted = convertBackendMessage(backendMessage);
-                finalMessageMap.set(backendMessage.id, {
-                  ...converted,
-                  blockIds: converted.blockIds.filter((id) => availableBlockIds.has(id)),
-                  variants: converted.variants?.map((variant) => ({
-                    ...variant,
-                    blockIds: variant.blockIds.filter((id) => availableBlockIds.has(id)),
-                  })),
-                });
+                finalMessageMap.set(backendMessage.id, convertBackendMessage(backendMessage, finalBlocksMap));
               }
             }
             const retainedBackendMessages = sortedMessages.filter((message) => retainedMessageIds.has(message.id));
@@ -1143,7 +1164,9 @@ export function createRestoreActions(
               }
             }
             for (const [msgId, msg] of finalMessageMap) {
-              if (msg.variants?.some((v) => v.status === 'streaming' || v.status === 'pending')) {
+              // The host reconciles interrupted local reservations on startup.
+              // A parallel reservation still open here has no known outcome.
+              if (!isParallelReply(msg) && msg.variants?.some(isUnfinishedVariant)) {
                 finalMessageMap.set(msgId, {
                   ...msg,
                   variants: msg.variants.map((v) =>

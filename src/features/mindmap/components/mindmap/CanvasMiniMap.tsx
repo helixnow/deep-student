@@ -8,9 +8,10 @@ import React, {
 import { CaretDown, MapTrifold } from '@phosphor-icons/react';
 import {
   useReactFlow,
-  useStore,
+  useEqualSelector,
+  useViewportStore,
   type Node,
-  type ReactFlowState,
+  type ViewportStore,
 } from '@xyflow/react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
@@ -745,7 +746,7 @@ const MiniMapViewportReticle = React.memo(function MiniMapViewportReticle({
   viewportSnapshotRef,
 }: MiniMapViewportReticleProps) {
   const selector = useCallback(
-    (state: ReactFlowState): MiniMapReticleRect => {
+    (state: ViewportStore): MiniMapReticleRect => {
       const rect = computeViewportReticleRect(
         state.transform,
         state.width,
@@ -764,7 +765,7 @@ const MiniMapViewportReticle = React.memo(function MiniMapViewportReticle({
     [projection, width, height, viewportSnapshotRef],
   );
 
-  const reticle = useStore(selector, areReticleRectsEqual);
+  const reticle = useViewportStore(useEqualSelector(selector, areReticleRectsEqual));
 
   return (
     <div

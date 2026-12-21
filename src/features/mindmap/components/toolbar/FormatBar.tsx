@@ -235,9 +235,9 @@ export const MindMapFormatBar: React.FC = () => {
           ? EMPTY_FORMAT_PROJECTION
           : { ...EMPTY_FORMAT_PROJECTION, mindmapId: state.mindmapId };
       }
-      const canAddSummaryBrace =
-        targetIds.length >= 2 &&
-        resolveSiblingRangeForSummary(state.document.root, targetIds) !== null;
+      const range = targetIds.length >= 2 && resolveSiblingRangeForSummary(state.document.root, targetIds);
+      const canAddSummaryBrace = !!range &&
+        (!state.touchMultiSelectMode || range.coveredChildIds.length === targetIds.length);
       const st = primary.style;
       return {
         hasPrimary: true,
@@ -780,7 +780,7 @@ export const MindMapFormatBar: React.FC = () => {
           <TooltipTrigger asChild>
             <DsButton
               variant="ghost"
-              className={formatBtnClass(false)}
+              className={cn(formatBtnClass(false), 'mm-format-summary')}
               onClick={handleAddSummaryBrace}
               aria-label={t('mn5.addSummaryBrace')}
               data-testid="mm-format-add-summary-brace"

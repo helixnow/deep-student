@@ -44,7 +44,9 @@ export function reminderFromDue(
   const [y, m, d] = dueDate.split('-').map(Number);
   const time = dueTime && /^\d{1,2}:\d{2}/.test(dueTime) ? dueTime : REMINDER_DEFAULT_TIME;
   const [hh, mm] = time.split(':').map(Number);
-  const dt = new Date(y, (m ?? 1) - 1, d ?? 1, hh ?? 9, (mm ?? 0) - offsetMinutes);
+  // 先确定截止的真实时刻，再减去提前量。春季跳时日 03:10 的 15 分钟前是 01:55。
+  const due = new Date(y, (m ?? 1) - 1, d ?? 1, hh ?? 9, mm ?? 0);
+  const dt = new Date(due.getTime() - offsetMinutes * 60_000);
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
@@ -65,3 +67,14 @@ export const REMINDER_QUICK_OFFSETS = [
   { key: 'reminderBefore15', minutes: 15 },
   { key: 'reminderBefore60', minutes: 60 },
 ] as const;
+
+/** 宿主改期按本地墙钟字段识别快捷提醒。补 Z 只为比较日历字段，避免本地夏令时隐式校正。 */
+export function wallClockReminderOffset(item: { dueDate?: string; dueTime?: string; reminder?: string }): number | undefined {
+  if (!item.dueDate || !item.reminder) return undefined;
+  const due = Date.parse(item.dueDate + 'T' + (item.dueTime || REMINDER_DEFAULT_TIME) + 'Z');
+  if (!Number.isFinite(due)) return undefined;
+  return REMINDER_QUICK_OFFSETS.find(({ minutes }) => {
+    const expected = new Date(due - minutes * 60_000).toISOString().slice(0, 16);
+    return item.reminder === expected || item.reminder === expected + ':00';
+  })?.minutes;
+}

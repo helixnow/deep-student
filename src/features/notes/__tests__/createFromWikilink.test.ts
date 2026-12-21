@@ -3,6 +3,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { addTypedEventListener } from '@/events/registry';
 
 vi.mock('@/dstu/adapters/notesDstuAdapter', () => ({
   notesDstuAdapter: {
@@ -11,10 +12,13 @@ vi.mock('@/dstu/adapters/notesDstuAdapter', () => ({
   },
 }));
 
+vi.mock('@/dstu', () => ({ createEmpty: vi.fn() }));
+
 vi.mock('@/components/UnifiedNotification', () => ({
   showGlobalNotification: vi.fn(),
 }));
 
+import { createEmpty } from '@/dstu';
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import {
   createNoteFromWikilinkTitle,
@@ -81,6 +85,39 @@ describe('wikilinkNotesCache', () => {
 describe('createNoteFromWikilinkTitle', () => {
   beforeEach(() => {
     vi.mocked(notesDstuAdapter.createNote).mockReset();
+  });
+
+  it('creates once per folder and refreshes without navigating when linking inline', async () => {
+    const onCreated = vi.fn();
+    const onLinked = vi.fn();
+    const onOpen = vi.fn();
+    const indexUpdated = vi.fn();
+    vi.mocked(createEmpty).mockResolvedValueOnce({ ok: true, value: { id: 'note-a' } } as never)
+      .mockResolvedValueOnce({ ok: true, value: { id: 'note-b' } } as never);
+    const stopOpen = addTypedEventListener('DSTU_OPEN_NOTE', onOpen);
+    const stopIndex = addTypedEventListener('notes:wikilink-index-updated', indexUpdated);
+    const restoreA = setWikilinkCreateContext({ folderId: 'folder-a', onCreated, onLinked });
+    try {
+      const a = createNoteFromWikilinkTitle('New note', { open: false });
+      const again = createNoteFromWikilinkTitle(' New note ', { open: false });
+      const restoreB = setWikilinkCreateContext({ folderId: 'folder-b', onCreated, onLinked });
+      try {
+        const b = createNoteFromWikilinkTitle('New note', { open: false });
+        await expect(Promise.all([a, again, b])).resolves.toEqual(['note-a', 'note-a', 'note-b']);
+      } finally { restoreB(); }
+      expect(createEmpty).toHaveBeenCalledTimes(2);
+      expect(createEmpty).toHaveBeenCalledWith({ type: 'note', name: 'New note', folderId: 'folder-a' });
+      expect(createEmpty).toHaveBeenCalledWith({ type: 'note', name: 'New note', folderId: 'folder-b' });
+      expect(onLinked).toHaveBeenCalledTimes(2);
+      expect(indexUpdated).toHaveBeenCalledTimes(2);
+      expect(onCreated).not.toHaveBeenCalled();
+      expect(onOpen).not.toHaveBeenCalled();
+      expect(notesDstuAdapter.createNote).not.toHaveBeenCalled();
+    } finally {
+      restoreA();
+      stopOpen();
+      stopIndex();
+    }
   });
 
   it('creates note, upserts cache, and dispatches DSTU_OPEN_NOTE once for concurrent calls', async () => {

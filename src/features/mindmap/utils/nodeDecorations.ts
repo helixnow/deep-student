@@ -12,6 +12,15 @@
 
 import type { MindMapNode } from '../types';
 
+/** 分支布局与渲染共用，显式隐藏优先于旧数据中的顶层标记和完成态。 */
+export function resolveNodeShowCheckbox(node: MindMapNode): boolean {
+  const topLevelFlag = (node as MindMapNode & { showCheckbox?: unknown }).showCheckbox === true;
+  const styleFlag = node.style?.showCheckbox;
+  return styleFlag === false
+    ? false
+    : Boolean(styleFlag) || topLevelFlag || typeof node.completed === 'boolean';
+}
+
 export interface NodeDecorations {
   priority?: number;
   progress?: number;

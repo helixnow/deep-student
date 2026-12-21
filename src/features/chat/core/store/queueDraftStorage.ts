@@ -1,14 +1,13 @@
+import { queueDraftStorageKey } from '@/shared/chat/composerDraftStorage';
 import type { QueuedMessage } from '../types/queue';
 import { isValidContextRef } from './pendingContextRefsParser';
 
 // Same lifetime as the per-tab composer draft. Never restore delivery state,
 // external steering instructions, transient errors or blob preview URLs.
-const key = (sessionId: string) => 'dstu.chatv2.draft.' + sessionId + '.queue';
-
 export function readUnsentDrafts(sessionId: string): QueuedMessage[] {
   if (!sessionId) return [];
   try {
-    const entries: unknown = JSON.parse(sessionStorage.getItem(key(sessionId)) ?? '[]');
+    const entries: unknown = JSON.parse(sessionStorage.getItem(queueDraftStorageKey(sessionId)) ?? '[]');
     if (!Array.isArray(entries)) return [];
     return entries.flatMap((item): QueuedMessage[] => {
       if (!item || typeof item.id !== 'string' || typeof item.content !== 'string'
@@ -37,7 +36,7 @@ export function saveUnsentDrafts(sessionId: string, drafts: QueuedMessage[], que
     attachments: attachments.map(({ previewUrl: _preview, ...file }) => file),
     contextRefs: contextRefs.filter(ref => !ref.isSticky && !ref.autoLoaded),
   }));
-  const storageKey = key(sessionId);
+  const storageKey = queueDraftStorageKey(sessionId);
   try {
     if (entries.length) sessionStorage.setItem(storageKey, JSON.stringify(entries));
     else sessionStorage.removeItem(storageKey);

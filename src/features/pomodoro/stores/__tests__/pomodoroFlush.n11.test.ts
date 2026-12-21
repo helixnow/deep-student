@@ -71,6 +71,28 @@ describe('pomodoro flush N11 — 失败记录重放', () => {
     expect(createPomodoroRecord).toHaveBeenCalledTimes(3);
   });
 
+  it('后台唤醒重放期间的显式 flush 等待同一笔重放并报告失败', async () => {
+    createPomodoroRecord.mockRejectedValueOnce(new Error('offline'));
+    await triggerOneRecord();
+    let failRetry!: (error: Error) => void;
+    createPomodoroRecord.mockImplementationOnce(() => new Promise((_, reject) => { failRetry = reject; }));
+    usePomodoroStore.getState().syncWallClock();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(createPomodoroRecord).toHaveBeenCalledTimes(2);
+
+    let settled = false;
+    const explicit = usePomodoroStore.getState().flushPendingRecords().finally(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    const early = settled;
+    failRetry(new Error('still offline'));
+    await expect(explicit).rejects.toThrow('still offline');
+    expect(early).toBe(false);
+    expect(createPomodoroRecord).toHaveBeenCalledTimes(2);
+    createPomodoroRecord.mockResolvedValue({ id: 'saved' });
+    await usePomodoroStore.getState().flushPendingRecords();
+    expect(createPomodoroRecord).toHaveBeenCalledTimes(3);
+  });
+
   it('即时 flush 撞上在飞失败：错误仍向调用方暴露', async () => {
     let rejectInflight: (e: Error) => void = () => {};
     createPomodoroRecord.mockImplementationOnce(

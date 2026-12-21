@@ -604,7 +604,10 @@ export function FinderFileList({
     const name = resolveDisplayName?.(item);
     return cue ? `${cue} · ${name ?? item.name}` : name;
   };
-  const listItemHeight = (isTouchPrimary || isSmallScreen) ? LIST_ITEM_HEIGHT_TOUCH : LIST_ITEM_HEIGHT;
+  // Use the existing two-line row for search previews, also in a desktop split.
+  const hasPreviews = useMemo(() => items.some(item =>
+    item.metadata?.snippetQuery || item.metadata?.matchSource === 'index'), [items]);
+  const listItemHeight = (isTouchPrimary || isSmallScreen || hasPreviews) ? LIST_ITEM_HEIGHT_TOUCH : LIST_ITEM_HEIGHT;
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1380,10 +1383,10 @@ export function FinderFileList({
   // Finder-style loading state
   if (isLoading) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center bg-background">
-        <CircleNotch size={24} className="text-muted-foreground animate-spin motion-reduce:animate-none" />
-        <p className="mt-4 text-sm text-muted-foreground/70 finder-fade-in">
-          {t('finder.loading.resources')}
+      <div role="status" aria-busy="true" className="flex-1 flex flex-col items-center justify-center bg-background">
+        <CircleNotch size={24} aria-hidden className="text-muted-foreground animate-spin motion-reduce:animate-none" />
+        <p className="mt-4 text-sm text-muted-foreground finder-fade-in">
+          {t(searchQuery?.trim() ? 'finder.loading.search' : 'finder.loading.resources')}
         </p>
       </div>
     );
@@ -1392,10 +1395,12 @@ export function FinderFileList({
   // Finder-style error state
   if (error) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center bg-background px-4">
+      <div className="min-h-0 flex-1 flex flex-col items-center justify-[safe_center] overflow-y-auto overscroll-contain bg-background p-4 [&>*]:shrink-0">
         <WarningCircle size={30} className="mb-4 text-destructive/80" aria-hidden />
-        <p className="text-sm font-medium text-destructive mb-1">{t('finder.error.title')}</p>
-        <p className="text-xs text-muted-foreground/70 text-center max-w-[280px] mb-4">{error}</p>
+        <p role="alert" className="text-sm font-medium text-destructive mb-1">
+          {t(searchQuery?.trim() ? 'finder.error.search' : 'finder.error.title')}
+        </p>
+        <p className="text-xs text-muted-foreground text-center max-w-[min(100%,280px)] mb-4 [overflow-wrap:anywhere]">{error}</p>
         {(onRetry || onResetToRoot) && (
           <div className="flex flex-wrap items-center justify-center gap-2">
             {onRetry && (
@@ -1431,16 +1436,16 @@ export function FinderFileList({
     if (searchQuery && searchQuery.trim()) {
       return (
         <div
-          className="flex-1 flex flex-col items-center justify-center bg-background select-none px-4"
+          className="min-h-0 flex-1 flex flex-col items-center justify-[safe_center] overflow-y-auto overscroll-contain bg-background select-none p-4 [&>*]:shrink-0"
           data-testid="finder-search-empty"
         >
           <div className="mb-5">
-            <MagnifyingGlass size={40} className="text-muted-foreground/40" strokeWidth={1.2} />
+            <MagnifyingGlass size={40} aria-hidden className="text-muted-foreground/40" strokeWidth={1.2} />
           </div>
-          <p className="max-w-full text-center text-md font-medium text-foreground/80 mb-1 break-words [overflow-wrap:anywhere]">
+          <p role="status" className="max-w-full text-center text-md font-medium text-foreground/80 mb-1 break-words [overflow-wrap:anywhere]">
             {t('finder.empty.searchNoResults', { query: searchQuery.trim() })}
           </p>
-          <p className="text-ui text-muted-foreground/60 text-center max-w-[260px]">
+          <p className="text-ui text-muted-foreground text-center max-w-[260px]">
             {t('finder.empty.searchHint')}
           </p>
           {onClearSearch && (

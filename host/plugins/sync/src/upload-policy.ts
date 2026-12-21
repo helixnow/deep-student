@@ -4,7 +4,7 @@ import type { StorageService } from '../../../platform/storage/api.ts';
 import { inferDatabaseFromTable } from '../repository/apply-databases.ts';
 import { hasPendingCascadeEdit } from '../repository/cascade-guard.ts';
 import { concurrentReviews } from '../repository/review-conflicts.ts';
-import { comparePublishedVersions } from '../repository/apply-record.ts';
+import { latestPublishedVersion } from '../repository/apply-record.ts';
 import { logicalSyncRecordKey, resolveLegacyCompositeUpsertId } from '../repository/sqlite-values.ts';
 import { recordDeletionState, removed, reviewOwner, type EngineChange } from './change-payload.ts';
 
@@ -50,15 +50,18 @@ export function assertNoUploadDeleteConflict(
       else deletingCards.delete(row.record_id);
     }
   }
-  const latest = new Map<string, EngineChange>();
+  const histories = new Map<string, EngineChange[]>();
   for (const row of unseen) {
     const key = identity(row);
     if (!outgoing.has(key) && !(row.table_name === 'anki_cards' && reviewingCards.has(row.record_id))
         && !(deletingCards.size && (row.table_name === 'fsrs_card_states' || row.table_name === 'fsrs_review_logs'))) continue;
-    const previous = latest.get(key);
-    if (!previous || comparePublishedVersions(row, previous) >= 0) latest.set(key, row);
+    const rows = histories.get(key) ?? [];
+    rows.push(row);
+    histories.set(key, rows);
   }
-  for (const [key, row] of latest) {
+  for (const [key, rows] of histories) {
+    const row = latestPublishedVersion(rows);
+    if (!row) continue;
     const owner = reviewOwner(row);
     if ((outgoing.has(key) && outgoing.get(key) !== recordDeletionState(row))
         || (owner && !removed(row) && deletingCards.has(owner))

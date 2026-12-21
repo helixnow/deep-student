@@ -13,6 +13,8 @@
  */
 
 import type { WikiLinkRelationship } from '@/features/notes/wikilinks';
+import { storedNoteLinkRange, type StoredOutgoingLink } from '@/shared/notes/wikilinkLocations';
+export { utf8ByteToCharIndex } from '@/shared/notes/wikilinkLocations';
 
 /** Mirror of Rust `NoteBacklink` (serde camelCase). */
 export interface NoteBacklinkDto {
@@ -26,15 +28,7 @@ export interface NoteBacklinkDto {
 }
 
 /** Mirror of Rust `NoteOutgoingLink` (serde camelCase). */
-export interface NoteOutgoingLinkDto {
-  targetId: string | null;
-  targetTitle: string;
-  heading: string | null;
-  alias: string | null;
-  position: number;
-  linkType: 'wikilink' | 'noteref' | string;
-  resolved: boolean;
-}
+export type NoteOutgoingLinkDto = StoredOutgoingLink;
 
 // The invoke wrapper is imported lazily so this module's pure helpers stay
 // importable in non-Tauri environments (unit tests, storybook-like hosts).
@@ -53,26 +47,6 @@ export async function fetchOutgoingLinksFromBackend(
 ): Promise<NoteOutgoingLinkDto[]> {
   const rows = await invokeBackend<NoteOutgoingLinkDto[]>('notes_get_outgoing_links', { noteId });
   return Array.isArray(rows) ? rows : [];
-}
-
-/**
- * Convert a UTF-8 byte offset (Rust string indexing) into a UTF-16 char
- * offset (JS string indexing). Clamps to the content bounds and tolerates
- * offsets that land inside a multi-byte sequence.
- */
-export function utf8ByteToCharIndex(content: string, byteOffset: number): number {
-  if (byteOffset <= 0) return 0;
-  let bytes = 0;
-  let index = 0;
-  while (index < content.length) {
-    const code = content.codePointAt(index)!;
-    const size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
-    if (bytes + size > byteOffset) return index;
-    bytes += size;
-    index += code > 0xffff ? 2 : 1;
-    if (bytes === byteOffset) return index;
-  }
-  return content.length;
 }
 
 /**
@@ -103,24 +77,19 @@ export function backlinkRowToRelationship(
   activeNoteTitle: string,
   sourceContent: string | undefined,
 ): WikiLinkRelationship {
-  let start = 0;
-  let end = 0;
-  let raw = '';
-  if (sourceContent) {
-    start = utf8ByteToCharIndex(sourceContent, row.position);
-    const looksLikeNoteRef = sourceContent.startsWith('[', start)
-      && !sourceContent.startsWith('[[', start);
-    end = linkEndFromContent(sourceContent, start, looksLikeNoteRef ? 'noteref' : 'wikilink');
-    raw = sourceContent.slice(start, end);
-  }
+  const range = sourceContent && storedNoteLinkRange(sourceContent, row.position);
+  const { start, end } = range || { start: 0, end: 0 };
+  const raw = sourceContent?.slice(start, end) ?? '';
+  const label = row.alias ?? /^\[([^\]\n]+)\]\(note:\/\//.exec(raw)?.[1];
+  const target = /^(?:\[\[|【【)([^|｜\]】]+)/.exec(raw)?.[1]?.trim() || activeNoteTitle;
   return {
     sourceId: row.sourceId,
     targetId: activeNoteId,
     link: {
       raw,
-      target: activeNoteTitle,
+      target,
       heading: row.heading ?? undefined,
-      label: row.alias ?? undefined,
+      label,
       start,
       end,
     },

@@ -79,6 +79,20 @@ describe('llm_manager/mod.rs', () => {
     expect(inspectFreeTextOcrAvailableFromSettings(null, 'generic_vlm', [config], false)).toBe(true);
   });
 
+  it.each(['isEmbedding', 'isReranker', 'isImageGeneration'])(
+    'skips a multimodal profile repurposed for %s in both explicit and legacy OCR settings', capability => {
+      const [model, config] = genericVlm();
+      const changed = { ...config, [capability]: true };
+      expect(inspectFreeTextOcrAvailableFromSettings(null, 'generic_vlm', [changed], false)).toBe(false);
+      expect(inspectFreeTextOcrAvailableFromSettings(encodeOcrModels([model]), null, [changed], false)).toBe(false);
+      const next = { ...config, id: 'next' };
+      const chain = [model, { ...model, config_id: 'next', priority: 2 }];
+      expect(buildOcrRuntimeCandidates(chain, [changed, next], 'FreeText', false)).toEqual([
+        { kind: 'remote', config: next, engineType: 'generic_vlm' },
+      ]);
+    },
+  );
+
   it('invalid model JSON falls back to legacy while a valid empty list remains authoritative', () => {
     expect(inspectFreeTextOcrAvailableFromSettings('{', null, [], true)).toBe(true);
     expect(inspectFreeTextOcrAvailableFromSettings('[{}]', null, [], true)).toBe(true);

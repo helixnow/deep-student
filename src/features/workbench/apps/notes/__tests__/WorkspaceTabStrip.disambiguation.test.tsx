@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { WorkspaceTabs } from '../components/WorkspaceTabStrip';
 import type { WorkspaceTab } from '../workspaceTreeModel';
@@ -71,6 +71,57 @@ describe('WorkspaceTabs multi-tab same-prefix disambiguation (S1-06)', () => {
       const tab = screen.getByRole('tab', { name: fullTitle });
       expect(tab).toHaveAttribute('title', fullTitle);
       expect(tab.querySelector('[data-notes-tab-label]')?.textContent).toContain(suffix);
+    }
+  });
+});
+
+describe('Notes workspace tab overflow', () => {
+  const tabs: WorkspaceTab[] = [
+    { key: 'note:1', type: 'note', id: '1', title: 'Lecture 1' },
+    { key: 'note:2', type: 'note', id: '2', title: 'Lecture 2' },
+  ];
+
+  function overflowingStrip() {
+    const strip = screen.getByRole('tablist');
+    Object.defineProperties(strip, { scrollWidth: { value: 480 }, clientWidth: { value: 160 } });
+    return strip;
+  }
+
+  it('accumulates wheel deltas in pixels and leaves pinch zoom alone', () => {
+    renderTabs(tabs);
+    const strip = overflowingStrip();
+    fireEvent.wheel(strip, { deltaY: 3, deltaMode: 1 });
+    fireEvent.wheel(strip, { deltaX: -8, deltaY: 1 });
+    expect(strip.scrollLeft).toBe(40);
+    fireEvent.wheel(strip, { deltaY: 1, deltaMode: 2 });
+    expect(strip.scrollLeft).toBe(200);
+    expect(fireEvent.wheel(strip, { deltaY: 60, ctrlKey: true })).toBe(true);
+    expect(strip.scrollLeft).toBe(200);
+  });
+
+  it('keeps the entire active tab including its close button visible after narrowing a pane', () => {
+    let resize!: () => void;
+    const disconnect = vi.fn();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { resize = callback; }
+      observe() {}
+      disconnect = disconnect;
+    });
+    try {
+      const { unmount } = renderTabs(tabs);
+      const strip = overflowingStrip();
+      const tab = screen.getByRole('tab', { selected: true }).closest<HTMLElement>('.notes-tab')!;
+      strip.getBoundingClientRect = () => ({ left: 50, right: 210 }) as DOMRect;
+      tab.getBoundingClientRect = () => ({ left: 100, right: 240 }) as DOMRect;
+      resize();
+      expect(strip.scrollLeft).toBe(30);
+      tab.getBoundingClientRect = () => ({ left: 38, right: 178 }) as DOMRect;
+      resize();
+      expect(strip.scrollLeft).toBe(18);
+      unmount();
+      expect(disconnect).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

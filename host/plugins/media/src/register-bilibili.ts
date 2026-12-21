@@ -23,7 +23,7 @@ import { biliStreamUrl, normalizeQn, parseStreamPath, rememberSource, type PlayI
 import { BiliTaskRegistry } from './bilibili-tasks.ts';
 import { BiliTransportState, decodeTransportSettings, transportStatus } from './bilibili-transport.ts';
 import { MediaError } from './errors.ts';
-import { importSubtitle, isLinkItem, loadMediaFile, readLinkDescriptor } from './media-commands.ts';
+import { isLinkItem, loadMediaFile, readLinkDescriptor, replaceSubtitle } from './media-commands.ts';
 import type { MediaPluginDeps } from './plugin-deps.ts';
 import { cancelMedia, mediaFailure } from './plugin-deps.ts';
 import { parseSubtitle } from './subtitle.ts';
@@ -289,9 +289,9 @@ export function registerBilibiliCommands(ctx: Context, deps: MediaPluginDeps): v
         });
         const [, bytes] = await client.subtitleBytes(found.lookup, lan ?? null);
         const pdf = deps.pdfService();
-        if (pdf?.isRunning(info.fileId) === true) cancelMedia(pdf, info.fileId);
-        const count = importSubtitle(database.getConnSafe(), repos.mediaTranscripts,
-          repos.files, info, 'bilibili.json', bytes);
+        const count = replaceSubtitle(database.getConnSafe(), repos, info, 'bilibili.json', bytes, () => {
+          if (pdf?.isRunning(info.fileId)) cancelMedia(pdf, info.fileId);
+        });
         deps.scheduleMediaIndex(deps.vfsIndex(), info);
         importLog.info('[media::commands] imported %d subtitle cues for %s',
           count, info.fileId);

@@ -87,6 +87,7 @@ export const MindMapFormatDock: React.FC<MindMapFormatDockProps> = React.memo(
     return (
       <div
         className="mm-format-dock ui-drop-in"
+        data-mobile-open={mobileFormatOpen}
         data-testid="mm-format-dock"
         data-wb-blur-surface
       >
@@ -588,6 +589,19 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
       });
     }, [flushSearchNow, localQuery, searchCaseSensitive]);
 
+    // 新查询会自动定位首项。按钮和回车都应先提交待执行的搜索，避免跳到旧结果。
+    const navigateSearch = (previous: boolean) => {
+      const pending = pendingSearchRef.current;
+      if (pending) {
+        flushSearchNow(pending.query, pending.caseSensitive, pending.wholeWord);
+      }
+      if (previous) {
+        prevSearchResult();
+      } else if (!pending) {
+        nextSearchResult();
+      }
+    };
+
     if (!showSearch) return null;
 
     return (
@@ -642,19 +656,7 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
                   }
                   if (e.key === 'Enter') {
                     e.preventDefault();
-                    const hadPending = pendingSearchRef.current !== null;
-                    if (hadPending) {
-                      flushSearchNow(localQuery, searchCaseSensitive, searchWholeWord);
-                      if (e.shiftKey) {
-                        prevSearchResult();
-                      }
-                      return;
-                    }
-                    if (e.shiftKey) {
-                      prevSearchResult();
-                    } else {
-                      nextSearchResult();
-                    }
+                    navigateSearch(e.shiftKey);
                   }
                 }}
                 autoFocus
@@ -764,7 +766,7 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
 
               {localQuery.trim() && searchResults.length === 0 && (
                 <span
-                  className="text-xs text-[var(--mm-text-muted)] whitespace-nowrap"
+                  className="mm-search-empty text-xs text-[var(--mm-text-muted)] whitespace-nowrap"
                   aria-live="polite"
                 >
                   {t('mindmap:toolbar.searchNoResults')}
@@ -780,7 +782,7 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
                     <DsButton
                       variant="ghost"
                       className="mm-search-nav-button"
-                      onClick={prevSearchResult}
+                      onClick={() => navigateSearch(true)}
                       aria-label={t('mindmap:toolbar.prevResult')}
                     >
                       <CaretUp size={12} />
@@ -788,7 +790,7 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
                     <DsButton
                       variant="ghost"
                       className="mm-search-nav-button"
-                      onClick={nextSearchResult}
+                      onClick={() => navigateSearch(false)}
                       aria-label={t('mindmap:toolbar.nextResult')}
                     >
                       <CaretDown size={12} />
@@ -945,7 +947,12 @@ export const MindMapStatusBanners: React.FC<MindMapStatusBannersProps> = React.m
         );
       }
       if (isExporting) {
-        return <ExportProgressBanner />;
+        // 进度条浮在画布上方。占用布局高度会在导出结束后把视口下移半个条高。
+        return (
+          <div className="pointer-events-none relative z-30 h-0 shrink-0">
+            <ExportProgressBanner />
+          </div>
+        );
       }
       if (importReport) {
         return (

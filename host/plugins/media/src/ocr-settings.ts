@@ -45,6 +45,7 @@ export interface OcrEngineInfo {
 }
 
 export interface AvailableOcrModel {
+  unavailable?: boolean;
   configId: string;
   model: string;
   engineType: string;
@@ -65,6 +66,13 @@ export interface OcrApiConfig {
   id: string;
   baseUrl: string;
   model: string;
+  name?: string;
+  enabled?: boolean;
+  isMultimodal?: boolean;
+  isEmbedding?: boolean;
+  isReranker?: boolean;
+  isImageGeneration?: boolean;
+  isAudioTranscription?: boolean;
 }
 
 export interface OcrLlmConfigs {
@@ -72,8 +80,8 @@ export interface OcrLlmConfigs {
 }
 
 export class OcrSettingsError extends Error {
-  readonly kind: 'database' | 'validation';
-  constructor(kind: 'database' | 'validation', message: string) {
+  readonly kind: 'database' | 'validation' | 'conflict';
+  constructor(kind: OcrSettingsError['kind'], message: string) {
     super(message);
     this.name = 'OcrSettingsError';
     this.kind = kind;
@@ -208,13 +216,17 @@ function parseModels(json: string): OcrModelConfig[] {
 }
 
 /** `get_setting("ocr.available_models")`；null 表示从未配置过（与空数组不同）。 */
-function readModelsOrNull(settings: OcrSettings): OcrModelConfig[] | null {
+function readModelsOrNull(settings: Pick<OcrSettings, 'get'>): OcrModelConfig[] | null {
   let json: string | null;
   try { json = settings.get('ocr.available_models'); }
   catch (error) { throw databaseError('读取 OCR 模型配置失败', error); }
   if (json === null) return null;
   try { return parseModels(json); }
   catch (error) { throw databaseError('解析 OCR 模型配置失败', error); }
+}
+
+export function isOcrEngineEnabled(settings: Pick<OcrSettings, 'get'>, configId: string): boolean {
+  return readModelsOrNull(settings)?.some(row => row.configId === configId && row.enabled) ?? false;
 }
 
 function saveModels(settings: OcrSettings, models: OcrModelConfig[]): void {
@@ -226,7 +238,16 @@ function saveModels(settings: OcrSettings, models: OcrModelConfig[]): void {
 }
 
 function renumberPriority(models: OcrModelConfig[]): void {
+  models.sort((a, b) => a.priority - b.priority);
   models.forEach((model, index) => { model.priority = index; });
+}
+
+function nextPriority(models: OcrModelConfig[]): number {
+  const max = models.reduce((priority, model) => Math.max(priority, model.priority), 0);
+  if (max < 0xffff_ffff) return max + 1;
+  // A legacy priority may already equal u32::MAX. Appending must leave the list readable.
+  renumberPriority(models);
+  return models.length;
 }
 
 /**
@@ -304,6 +325,21 @@ function systemModelResponse(platform: string): AvailableOcrModel {
   };
 }
 
+function profileUnavailable(profile: OcrApiConfig): boolean {
+  return profile.enabled === false || profile.isMultimodal === false || !profile.model.trim()
+    || !!(profile.isEmbedding || profile.isReranker || profile.isImageGeneration || profile.isAudioTranscription);
+}
+
+// 判断编辑对象和回显共用同一份实时模型信息，不把投影写回用户存储的别名。
+function displayedModel(model: OcrModelConfig, profile?: OcrApiConfig): OcrModelConfig {
+  if (!profile?.enabled || !profile.isMultimodal || profile.model === model.model) return model;
+  return {
+    ...model, model: profile.model, name: profile.name?.trim() || profile.model,
+    engineType: validateModelForEngine(profile.model, parseEngineType(model.engineType))
+      ? model.engineType : inferEngineFromModel(profile.model),
+  };
+}
+
 /**
  * `get_available_ocr_models`：读取/迁移/清理模型列表并合并内置引擎元数据。
  * LLM 配置读取失败时跳过依赖它的清理（与 Rust 的 `if let Ok` 一致）。
@@ -323,23 +359,38 @@ export async function getAvailableOcrModels(
     return [systemModelResponse(platform)];
   }
 
-  let needsSave = migratePaddleOcrModels(models);
-  if (needsSave) info('[OCR] 已自动迁移 PaddleOCR-VL 配置到 1.5 版本');
+  const originalIds = new Set(models.map(model => model.configId));
   let configs: OcrApiConfig[] | null = null;
   if (llm !== null) {
     try { configs = await llm.getApiConfigs(); }
     catch { configs = null; }
+    // 目录读取期间可能已增删、调整顺序或关闭引擎。迁移和回写只基于当前列表。
+    models = readModelsOrNull(settings) ?? [];
   }
+  let needsSave = migratePaddleOcrModels(models);
+  if (needsSave) info('[OCR] 已自动迁移 PaddleOCR-VL 配置到 1.5 版本');
   if (migrateGlmOcrModels(models,
     id => isSiliconflow(configs, id), id => isZhipuOfficial(configs, id))) {
     needsSave = true;
+  }
+
+  // 与 L02 首次选择时的旧版迁移一致。在清理和注入系统引擎改变优先级前处理。
+  if (models.length > 1 && models.every(model => model.priority === 0)) {
+    let legacy: string | null;
+    try { legacy = settings.get('ocr.engine_type'); }
+    catch { legacy = null; }
+    if (legacy !== null) {
+      models.forEach((model, index) => { model.priority = model.engineType === legacy ? 0 : index + 1; });
+      renumberPriority(models);
+      needsSave = true;
+    }
   }
 
   if (configs !== null) {
     const valid = new Set(configs.map(config => config.id));
     const before = models.length;
     models = models.filter(model =>
-      model.configId === SYSTEM_OCR_CONFIG_ID || valid.has(model.configId));
+      model.configId === SYSTEM_OCR_CONFIG_ID || !originalIds.has(model.configId) || valid.has(model.configId));
     if (models.length < before) {
       needsSave = true;
       renumberPriority(models);
@@ -351,7 +402,7 @@ export async function getAvailableOcrModels(
       .map(config => config.id));
     const beforeDiscontinued = models.length;
     models = models.filter(model =>
-      model.configId === SYSTEM_OCR_CONFIG_ID || !discontinued.has(model.configId));
+      model.configId === SYSTEM_OCR_CONFIG_ID || !originalIds.has(model.configId) || !discontinued.has(model.configId));
     if (models.length < beforeDiscontinued) {
       needsSave = true;
       renumberPriority(models);
@@ -360,8 +411,7 @@ export async function getAvailableOcrModels(
   }
 
   if (systemSupported && !models.some(model => model.configId === SYSTEM_OCR_CONFIG_ID)) {
-    const maxPriority = models.reduce((max, model) => Math.max(max, model.priority), 0);
-    models.push(systemModelEntry(maxPriority + 1, platform));
+    models.push(systemModelEntry(nextPriority(models), platform));
     needsSave = true;
     info('[OCR] 已自动注入系统 OCR 引擎');
   }
@@ -372,21 +422,18 @@ export async function getAvailableOcrModels(
 
   const infoByType = new Map<string, OcrEngineInfo>(
     engineInfoList(systemSupported).map(info => [info.engineType, info]));
+  const liveProfiles = new Map(configs?.map(config => [config.id, config]));
   models.sort((a, b) => a.priority - b.priority);
   return models.map(model => {
-    // Rust keys the map by the stored `engine_type` string, so aliases and
-    // unknown values intentionally get no description.
-    const info = infoByType.get(model.engineType);
+    const profile = liveProfiles.get(model.configId);
+    const displayed = displayedModel(model, profile);
+    const info = infoByType.get(displayed.engineType);
     return {
-      configId: model.configId,
-      model: model.model,
-      engineType: model.engineType,
-      name: model.name,
-      isFree: model.isFree,
+      ...displayed,
+      ...(profile && profileUnavailable(profile) && { unavailable: true }),
+      isFree: displayed.engineType !== model.engineType ? info?.isFree ?? false : model.isFree,
       description: info?.description ?? null,
       supportsGrounding: info?.supportsGrounding ?? false,
-      enabled: model.enabled,
-      priority: model.priority,
     };
   });
 }
@@ -401,52 +448,77 @@ export async function addOcrEngine(
   engineType: string | null,
   platform: string,
 ): Promise<void> {
-  const models = readModelsOrNull(settings) ?? [];
+  if (!configId.trim() || !model.trim()) throw validationError('OCR 模型配置不能为空');
   if (configId === SYSTEM_OCR_CONFIG_ID) {
     throw validationError('系统 OCR 引擎由系统自动管理，无需手动添加');
   }
+  let configs: OcrApiConfig[] | null = null;
+  if (llm !== null) {
+    try { configs = await llm.getApiConfigs(); }
+    catch { configs = null; } // 保留离线时可添加的兼容行为。
+  }
+  // 最后一次 await 之后再读取，避免用旧列表复活已删除的引擎或覆盖并发添加。
+  const models = readModelsOrNull(settings) ?? [];
   if (models.some(existing => existing.configId === configId)) {
     throw validationError('该模型已在 OCR 引擎列表中');
   }
-  const effective = engineType ?? inferEngineFromModel(model);
-
-  if (llm !== null) {
-    try {
-      const configs = await llm.getApiConfigs();
-      const config = configs.find(candidate => candidate.id === configId);
-      if (config !== undefined && isDiscontinuedOcrModel(config)) {
-        throw validationError(
-          `模型 ${config.model} 已被服务商停服（硅基流动已下架 zai-org/GLM-4.6V），无法添加为 OCR 引擎`);
-      }
-    } catch (error) {
-      // Validation failures must propagate; transport/config failures are ignored
-      // exactly like the Rust `if let Ok(api_configs)` branch.
-      if (error instanceof OcrSettingsError) throw error;
+  if (configs !== null) {
+    const config = configs.find(candidate => candidate.id === configId);
+    if (!config || config.model !== model || profileUnavailable(config)) {
+      throw validationError('所选 OCR 模型不可用或已更改，请重新选择支持图像输入的模型');
+    }
+    if (isDiscontinuedOcrModel(config)) {
+      throw validationError(
+        `模型 ${config.model} 已被服务商停服（硅基流动已下架 zai-org/GLM-4.6V），无法添加为 OCR 引擎`);
     }
   }
 
-  const maxPriority = models.reduce((max, existing) => Math.max(max, existing.priority), 0);
+  const effective = engineType ?? inferEngineFromModel(model);
   const info = engineInfo(parseEngineType(effective), systemOcrPlatformSupported(platform));
   models.push({
     configId,
     model,
     engineType: effective,
-    name,
+    name: name.trim() || model,
     isFree: info?.isFree ?? false,
     enabled: true,
-    priority: maxPriority + 1,
+    priority: nextPriority(models),
   });
   saveModels(settings, models);
 }
 
-/** `remove_ocr_engine`：删除后按数组顺序重新编号。 */
-export function removeOcrEngine(settings: OcrSettings, configId: string): void {
+function editConflict(): never {
+  throw new OcrSettingsError('conflict', 'OCR 引擎配置已更改，请刷新后重试');
+}
+
+function checkEditTarget(
+  current: OcrModelConfig | undefined, base: OcrModelConfig, profiles?: readonly OcrApiConfig[],
+): OcrApiConfig | undefined {
+  if (!current || current.configId !== base.configId) editConflict();
+  const profile = profiles?.find(row => row.id === current.configId);
+  if (profiles && !profile && current.configId !== SYSTEM_OCR_CONFIG_ID) editConflict();
+  const displayed = displayedModel(current, profile);
+  if (displayed.model !== base.model || displayed.name !== base.name || displayed.engineType !== base.engineType) {
+    editConflict();
+  }
+  return profile;
+}
+
+/** `remove_ocr_engine`：删除后按实际显示的优先级重新编号。 */
+export function removeOcrEngine(
+  settings: OcrSettings, configId: string, base?: OcrModelConfig, profiles?: readonly OcrApiConfig[],
+): void {
   const models = readModelsOrNull(settings) ?? [];
   if (configId === SYSTEM_OCR_CONFIG_ID) {
     throw validationError('系统 OCR 引擎由系统自动管理，无法删除');
   }
   const before = models.length;
   const remaining = models.filter(model => model.configId !== configId);
+  if (base) {
+    const current = models.find(model => model.configId === configId);
+    if (before - remaining.length !== 1 || current?.enabled !== base.enabled) editConflict();
+    checkEditTarget(current, base, profiles);
+  }
   if (remaining.length === before) throw validationError('未找到该 OCR 引擎');
   renumberPriority(remaining);
   saveModels(settings, remaining);
@@ -456,8 +528,38 @@ export function removeOcrEngine(settings: OcrSettings, configId: string): void {
 export function updateOcrEnginePriority(
   settings: OcrSettings,
   engineList: ReadonlyArray<{ configId: string; enabled: boolean }>,
+  base?: readonly OcrModelConfig[],
+  profiles?: readonly OcrApiConfig[],
 ): void {
   const models = readModelsOrNull(settings) ?? [];
+  if (base) {
+    // 排序和启用是独立操作。只提交相对原列表的改动，不能用旧窗口的开关覆盖最新值。
+    const before = new Map(base.map(row => [row.configId, row]));
+    const current = new Map(models.map(row => [row.configId, row]));
+    if (base.length !== engineList.length || before.size !== base.length || current.size !== models.length
+      || new Set(engineList.map(row => row.configId)).size !== engineList.length) editConflict();
+    const reordered = engineList.some((row, index) => row.configId !== base[index]!.configId);
+    if (reordered) {
+      models.sort((a, b) => a.priority - b.priority);
+      if (models.length !== base.length || models.some((row, index) => row.configId !== base[index]!.configId)) {
+        editConflict();
+      }
+    }
+    engineList.forEach((item, index) => {
+      const original = before.get(item.configId);
+      if (!original || typeof item.enabled !== 'boolean') editConflict();
+      if (!reordered && item.enabled === original.enabled) return;
+      const row = current.get(item.configId);
+      if (!row) editConflict();
+      const profile = checkEditTarget(row, original, profiles);
+      if (item.enabled && !original.enabled && profile && profileUnavailable(profile)) editConflict();
+      if (reordered) row.priority = index;
+      if (item.enabled !== original.enabled) row.enabled = item.enabled;
+    });
+    models.sort((a, b) => a.priority - b.priority);
+    saveModels(settings, models);
+    return;
+  }
   engineList.forEach((item, index) => {
     const model = models.find(candidate => candidate.configId === item.configId);
     if (model !== undefined) {

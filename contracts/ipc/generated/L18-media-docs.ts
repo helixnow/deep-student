@@ -5,6 +5,7 @@ import type * as Shared from './_shared.ts';
 
 /** deep_student_lib::cmd::ocr::AvailableOcrModelResponse */
 export type AvailableOcrModelResponse = {
+  unavailable?: boolean;
   configId: string;
   model: string;
   engineType: string;
@@ -272,6 +273,10 @@ export type OcrTestRegion = {
 };
 /** deep_student_lib::cmd::ocr::OcrTestRequest */
 export type OcrTestRequest = {
+  expected?: {
+    model: string;
+    vendorId?: string;
+  };
   imageBase64: string;
   engineType: string;
   configId?: string | null;
@@ -964,6 +969,7 @@ export interface Commands {
   remove_ocr_engine: {
     args: {
       configId: string;
+      base?: AvailableOcrModelResponse;
     };
     result: boolean;
     error: Shared.AppError;
@@ -1113,6 +1119,7 @@ export interface Commands {
   update_ocr_engine_priority: {
     args: {
       engineList: UpdateOcrPriorityItem[];
+      base?: AvailableOcrModelResponse[];
     };
     result: boolean;
     error: Shared.AppError;

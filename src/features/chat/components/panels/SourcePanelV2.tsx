@@ -13,6 +13,7 @@ import { type StoreApi } from 'zustand';
 import type { ChatStore } from '../../core/types/store';
 import type { Block } from '../../core/types/block';
 import type { SharedContext } from '../../core/types/message';
+import { isSharedSourceBlock, privateSourceBlocks, sharedBlockIds } from '../../core/store/sharedContext';
 import type { UnifiedSourceBundle } from './sourceTypes';
 import UnifiedSourcePanel from './UnifiedSourcePanel';
 import {
@@ -22,7 +23,7 @@ import {
   hasActiveRetrievalInBlocks,
   hasSourcesInBlocks,
 } from './sourceAdapter';
-import { useMessage, useMessageBlocks } from '../../hooks/useChatStore';
+import { useBlocksByIds, useMessage, useMessageBlocks } from '../../hooks/useChatStore';
 import { useStableSourceBlocks } from './useStableSourceBlocks';
 
 /** 检索中但尚无来源时使用的空 bundle（保持引用稳定，避免面板重复重置状态） */
@@ -92,28 +93,33 @@ export interface SourcePanelV2Props {
  * - 多变体支持：优先使用 sharedContext（如果提供）
  */
 export const SourcePanelV2: React.FC<SourcePanelV2Props> = ({ store, messageId, blocks: propBlocks, blockIds, sharedContext, className }) => {
-  // ========== 🚀 P2 性能优化：细粒度订阅 ==========
-  // 使用 useMessageBlocks 替代手动订阅整个 blocks Map
-  // 只有当该消息的块内容变化时才触发重渲染
-  
-  // 🚀 细粒度订阅：只订阅该消息相关的块
-  const subscribedBlocks = useMessageBlocks(store, messageId);
   const message = useMessage(store, messageId);
+  // 变体块已从 message.blockIds 移出，先订阅整条消息再过滤会丢掉实际命中。
+  // 并排卡片明确传入自己的块，单列历史版本跟随与正文一致的展示顺序。
+  const displayIds = blockIds ?? (sharedContext
+    ? sharedBlockIds(sharedContext)
+    : message?.variants?.length
+    ? store.getState().getDisplayBlockIds(messageId)
+    : message?.blockIds);
+  const subscribedBlocks = useBlocksByIds(store, displayIds ?? []);
   const inheritedSourceBundle = message?._meta?.inheritedSourceBundle as UnifiedSourceBundle | undefined;
   
   // 优先使用传入的 blocks（避免重复订阅），否则使用订阅的数据
-  const allMessageBlocks = propBlocks ?? subscribedBlocks;
-
-  // P0-3: 提供 blockIds 时只保留对应的块（多变体：限定当前变体的来源）
   const messageBlocks = useMemo(
-    () => (blockIds ? allMessageBlocks.filter((block) => blockIds.includes(block.id)) : allMessageBlocks),
-    [allMessageBlocks, blockIds]
+    () => propBlocks && blockIds ? propBlocks.filter(block => blockIds.includes(block.id)) : propBlocks ?? subscribedBlocks,
+    [propBlocks, subscribedBlocks, blockIds]
   );
 
   // 流式期间 content 块每次 flush 都让 messageBlocks 换新引用；
   // 折叠为"仅来源相关块"的稳定数组，来源未变时 bundle 保持同一引用，
   // 避免每 flush 重算 + 下游面板因 data 身份变化重置用户交互状态
-  const sourceBlocks = useStableSourceBlocks(messageBlocks);
+  const relevant = useStableSourceBlocks(messageBlocks);
+  const sourceBlocks = useMemo(
+    () => sharedContext
+      ? relevant.filter(block => block.messageId === messageId && isSharedSourceBlock(block, sharedContext))
+      : privateSourceBlocks(relevant, message?.sharedContext),
+    [relevant, messageId, sharedContext, message?.sharedContext],
+  );
 
   // 检索进行中（pending/running 的知识检索块）→ 驱动面板"正在检索"内联态
   const isRetrieving = useMemo(() => hasActiveRetrievalInBlocks(sourceBlocks), [sourceBlocks]);

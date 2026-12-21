@@ -23,7 +23,7 @@ import {
 } from '../../llm/api.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
 import type { VfsService } from '../../vfs/api.ts';
-import type { VfsLanceStore } from '../api.ts';
+import type { VfsIndexService, VfsLanceStore } from '../api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { countTextSegmentsForResource } from '../repository/index-content.ts';
 import { getFileIdByResourceRow, getPdfRuntimeFileRow } from '../repository/pdf.ts';
@@ -555,6 +555,8 @@ export function createIndexingServices(
     db,
     blobsDir,
     provider: ocrProvider,
+    pdfOcrConfig: () => pdfOcrConfig(ctx),
+    isPdfRunning: (fileId) => optionalService<VfsIndexService>(ctx, 'vfsIndex')?.pdf.isRunning(fileId) ?? false,
     readBytes,
     repositories: () => optionalService<VfsReposService>(ctx, 'vfsRepo'),
     logger,

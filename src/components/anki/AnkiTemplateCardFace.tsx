@@ -17,11 +17,12 @@ import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { formatAnchorShortLocator, parseSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { buildCardFaceCss, useCardFaceSurfaceColor, useDocumentDarkMode } from './utils/cardFaceStyles';
 import { resolveClozeOrdinal } from './utils/cardHelpers';
+import { extractAccessibleCardText } from './utils/cardAccessibleText';
+export { extractAccessibleCardText } from './utils/cardAccessibleText';
 import { cardHtmlNeedsKatex, renderCardFaceLatexHtml, renderCardInlineHtml, renderCardTemplateMath } from './utils/cardFaceLatex';
 import { useKatexSandboxCss } from './utils/katexSandboxCss';
 import {
   CARD_FACE_HELPER_SCRIPT,
-  clearCardMediaCache,
   extractInlineMediaNames,
   injectCardMedia,
   isAnkiMediaRef,
@@ -475,67 +476,6 @@ function defaultFaceText(card: AnkiCard, side: AnkiCardFace): string {
   return card.front || card.fields?.Front || card.text || '';
 }
 
-const SOUND_MARKER_RE = /\[sound:[^\]]*\]/gi;
-
-export function extractAccessibleCardText(html: string, fallback = ''): string {
-  const cleanText = (input: string): string =>
-    input
-      .replace(SOUND_MARKER_RE, '')
-      .replace(/[ \t\r]+/g, ' ')
-      .replace(/\n[ \t]+/g, '\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
-
-  if (html && typeof DOMParser !== 'undefined') {
-    try {
-      const doc = new DOMParser().parseFromString(html, 'text/html');
-      doc
-        .querySelectorAll(
-          'style, script, noscript, template, audio, video, .anki-sound-player, .anki-sound, .anki-sound-btn, .anki-sound-play, [aria-hidden="true"], [hidden], .sr-only',
-        )
-        .forEach((node) => node.remove());
-      // 玻璃和涂黑模板用隐藏节点保存所有空的答案，不能把原文读给正在答题的人。
-      doc.querySelectorAll<HTMLElement>('[style*="display" i]').forEach((node) => {
-        if (node.style.display === 'none') node.remove();
-      });
-      // DOMParser 不应用模板样式。折叠答案不能由读屏提前报出，KaTeX 的 annotation 是重复的 TeX 源码。
-      doc.querySelectorAll([
-        '.katex annotation',
-        '.fn-toggle:not(:checked) ~ .fn-area .fn-note',
-        '.sem-toggle:not(:checked) ~ .sem-steps',
-        '.mono-toggle:not(:checked) ~ .mono-a',
-        '.mg-toggle:not(:checked) ~ * .mg-def',
-        '.mg-toggle:not(:checked) ~ * .mg-note',
-        '.polar-toggle:not(:checked) ~ .polar-inner .polar-back',
-        '.lex-toggle:not(:checked) ~ .lex-back-content',
-        '.swiss-toggle:not(:checked) ~ .swiss-shell .swiss-back-face',
-        '.arch-toggle:not(:checked) ~ .arch-content',
-        '.nom-toggle:not(:checked) ~ .nom-def',
-      ].join(',')).forEach((node) => node.remove());
-      doc.querySelectorAll('br').forEach((br) => br.replaceWith('\n'));
-      doc.querySelectorAll('p, div, li, tr, h1, h2, h3, h4, h5, h6, hr, blockquote').forEach((block) => {
-        block.append('\n');
-      });
-      // 只有隐藏内容时也不能再从未过滤的 HTML 中回退取值。
-      return cleanText(doc.body?.textContent ?? '');
-    } catch {
-      // fall through to regex fallback
-    }
-  }
-
-  const stripFallback = (input: string): string =>
-    cleanText(
-      input
-        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
-        .replace(/<[^>]+>/g, ' '),
-    );
-
-  return stripFallback(html) || stripFallback(fallback);
-}
-
 /** 卡面图片地址解析：优先用 read_anki_media 解析的 data URL，其次 data:/blob:/http(s)；仅非 anki_media 路径退回 asset protocol。 */
 function resolveCardImageSrc(image: string, media: ReadonlyMap<string, string>): string | null {
   const value = image.trim();
@@ -845,7 +785,7 @@ export const AnkiTemplateCardFace: React.FC<AnkiTemplateCardFaceProps> = ({
   }, []);
 
   const handleRetryMedia = useCallback(() => {
-    clearCardMediaCache();
+    // Failed reads are evicted individually. Keep successfully loaded media on retry.
     setMediaRetryNonce((n) => n + 1);
   }, []);
 
@@ -867,15 +807,28 @@ export const AnkiTemplateCardFace: React.FC<AnkiTemplateCardFaceProps> = ({
   const rawFaceHtml = useMemo(() => {
     if (occlusionSpec) return '';
     if (htmlContent) return htmlContent;
-    if (!template && extractClozeOrdinals(plainText).length > 0) {
-      return applyClozeMarkup(plainText, { side, ordinal: resolveClozeOrdinal(card) });
+    // Historical rows may store only the focused question in front/text
+    // and only the explanation in back. Keep the original note on both faces.
+    const front = defaultFaceText(card, 'front');
+    const clozeCard = !front || extractClozeOrdinals(front).length > 0 ||
+      rawExtraFields?.AnkiCardOrd != null || template?.note_type?.toLowerCase() === 'cloze';
+    const question = clozeCard
+      ? [rawExtraFields?.Text, card.text, front, plainText].find(value => value && extractClozeOrdinals(value).length > 0)
+      : undefined;
+    if (question) {
+      const body = applyClozeMarkup(question, { side, ordinal: resolveClozeOrdinal(card) });
+      const extra = rawExtraFields?.Extra || card.back || card.fields?.Back;
+      if (side === 'back' && extra?.trim() && !extractClozeOrdinals(extra).length) {
+        return `${body}<hr>${extra}`;
+      }
+      return body;
     }
     if (!template && looksLikeHtml(plainText)) {
       // 外部 Anki 牌组的字段是 HTML：按 HTML 渲染，而不是当纯文本转义
       return plainText;
     }
     return '';
-  }, [occlusionSpec, htmlContent, template, plainText, card, side]);
+  }, [occlusionSpec, htmlContent, template, plainText, card, side, rawExtraFields]);
 
   const inlineMediaRefs = useMemo(
     () => (occlusionSpec ? undefined : extractInlineMediaNames(rawFaceHtml)),
@@ -902,10 +855,14 @@ export const AnkiTemplateCardFace: React.FC<AnkiTemplateCardFaceProps> = ({
     if (!rawFaceHtml) return '';
     // 背面不自动重放正面的音频（同 Anki：{{FrontSide}} 里的音频不自动播放）
     const noAutoplay = side === 'back' ? soundNames(frontHtml) : undefined;
-    return injectCardMedia(rawFaceHtml, media, { noAutoplay, mediaLoading });
-  }, [rawFaceHtml, side, frontHtml, media, mediaLoading]);
-  const hasPendingInlineImage =
-    mediaLoading && /<img\b[^>]*data-anki-media-pending="1"/i.test(faceHtml);
+    return injectCardMedia(rawFaceHtml, media, {
+      noAutoplay,
+      mediaLoading,
+      labels: { loading: tCommon('loading'), retry: tCommon('retry'), play: tCommon('card3DPreview.play') },
+    });
+  }, [rawFaceHtml, side, frontHtml, media, mediaLoading, tCommon]);
+  const unresolvedImage = /<img\b[^>]*data-anki-media-pending="1"/i.test(faceHtml);
+  const hasPendingInlineImage = mediaLoading && unresolvedImage;
   // 卡面公式与聊天侧一致由 KaTeX 自带字体排版（htmlAndMathml + iframe 内 data: 字体），
   // 不依赖设备数学字体（#461）。样式首次下载期间先出纯 MathML，就绪后切换。
   const katexCss = useKatexSandboxCss(cardHtmlNeedsKatex(faceHtml));
@@ -1018,9 +975,29 @@ export const AnkiTemplateCardFace: React.FC<AnkiTemplateCardFaceProps> = ({
     >
       {previewHtml ? (
         <>
+          {frameInteractive && unresolvedImage && !!inlineMediaRefs?.length && (!mediaLoading || mediaRetryNonce > 0) ? (
+            <div className="flex w-full flex-wrap items-center justify-center gap-2 text-sm text-muted-foreground">
+              <span role="status">{tCommon(mediaLoading ? 'loading' : 'messages.error.load_failed')}</span>
+              <DsButton
+                variant="outline"
+                aria-disabled={mediaLoading}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+                }}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (!mediaLoading) handleRetryMedia();
+                }}
+              >
+                {tCommon('retry')}
+              </DsButton>
+            </div>
+          ) : null}
           {hasPendingInlineImage ? (
             <div
               data-testid="anki-card-media-loading"
+              role="status"
+              aria-label={tCommon('loading')}
               aria-busy="true"
               className="flex w-full items-center justify-center rounded-lg bg-muted/20 p-4"
               style={{ minHeight: stageMode ? stageHeight : compact ? 140 : 200 }}

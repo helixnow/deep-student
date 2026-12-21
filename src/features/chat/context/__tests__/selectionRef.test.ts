@@ -33,6 +33,7 @@ vi.mock('@/utils/i18n', () => ({
 
 import {
   selectionToChat,
+  notifyAddedToChat,
   buildSelectionDisplayName,
   serializeSelectionRefData,
   MAX_SELECTION_TEXT_CHARS,
@@ -42,11 +43,42 @@ import { selectionDefinition, SELECTION_TYPE_ID } from '../definitions/selection
 import { ensureActiveChatSession } from '@/features/chat/pages/ensureActiveChatSession';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import { resourceStoreApi } from '@/features/chat/resources';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { useViewStore } from '@/stores/viewStore';
+import { addTypedEventListener } from '@/events';
+import { markChatPageReady, requestChatSessionNavigation, resetChatNavigationHandshakeForTest } from '../../navigation/pendingChatNavigation';
 
 const mockEnsure = vi.mocked(ensureActiveChatSession);
 const mockHas = vi.mocked(sessionManager.has);
 const mockGet = vi.mocked(sessionManager.get);
 const mockCreateOrReuse = vi.mocked(resourceStoreApi.createOrReuse);
+
+it('opens a cited selection on readiness without delayed jumps after a manual switch', () => {
+  resetChatNavigationHandshakeForTest();
+  vi.useFakeTimers();
+  const previous = useViewStore.getState().currentView;
+  const navigate = vi.fn();
+  const off = addTypedEventListener('navigate-to-session', navigate);
+  try {
+    useViewStore.getState().setCurrentView('learning-hub');
+    notifyAddedToChat('sess_selection', '第 47 页');
+    const [,,, options] = vi.mocked(showGlobalNotification).mock.calls.at(-1)!;
+    options!.action!.onClick();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    const release = markChatPageReady();
+    expect(navigate).toHaveBeenCalledTimes(2);
+    requestChatSessionNavigation('sess_user_choice');
+    vi.advanceTimersByTime(2000);
+    expect(navigate).toHaveBeenCalledTimes(3);
+    expect(navigate.mock.calls.at(-1)?.[0]).toMatchObject({ sessionId: 'sess_user_choice' });
+    release();
+  } finally {
+    off();
+    useViewStore.getState().setCurrentView(previous);
+    vi.useRealTimers();
+    resetChatNavigationHandshakeForTest();
+  }
+});
 
 describe('buildSelectionDisplayName', () => {
   it('拼接 title 与 locator', () => {
@@ -131,6 +163,33 @@ describe('selectionToChat', () => {
     const result = await selectionToChat({ text: '  ', source: { kind: 'note' } });
     expect(result.success).toBe(false);
     expect(mockCreateOrReuse).not.toHaveBeenCalled();
+  });
+
+  it('keeps a message selection in the session shown by its own window', async () => {
+    const result = await selectionToChat({
+      text: '分屏会话的引用',
+      source: { kind: 'message', messageId: 'msg_2' },
+      targetSessionId: 'sess_secondary',
+    });
+    expect(result.success).toBe(true);
+    expect(mockEnsure).not.toHaveBeenCalled();
+    expect(mockGet).toHaveBeenCalledWith('sess_secondary');
+    expect(addContextRef).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not attach a late reference to a disposed message store or redirect it to another session', async () => {
+    mockCreateOrReuse.mockImplementationOnce(async () => {
+      mockHas.mockReturnValue(false);
+      return { resourceId: 'res_late', hash: 'h1', isNew: true } as never;
+    });
+    const result = await selectionToChat({
+      text: '正在关闭',
+      source: { kind: 'message', messageId: 'msg_2' },
+      targetSessionId: 'sess_secondary',
+    });
+    expect(result.success).toBe(false);
+    expect(addContextRef).not.toHaveBeenCalled();
+    expect(mockEnsure).not.toHaveBeenCalled();
   });
 
   it('无会话时失败且不创建资源', async () => {

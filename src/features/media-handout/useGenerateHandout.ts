@@ -41,8 +41,15 @@ export function useGenerateHandout({ resourceId, kind, src, fileName }: UseGener
 
   // 切资源 / 卸载时中止在途生成
   useEffect(() => {
+    setRunning(false);
+    setProgress(null);
+    setResult(null);
     setError(null);
-    return () => abortRef.current?.abort();
+    return () => {
+      const previous = abortRef.current;
+      abortRef.current = null;
+      previous?.abort();
+    };
   }, [resourceId]);
 
   const cancel = useCallback(() => abortRef.current?.abort(), []);
@@ -64,7 +71,7 @@ export function useGenerateHandout({ resourceId, kind, src, fileName }: UseGener
       lang: resolveHandoutLang(i18n.resolvedLanguage ?? i18n.language),
       signal: controller.signal,
       onProgress: (p) => {
-        if (!controller.signal.aborted) setProgress(p);
+        if (abortRef.current === controller && !controller.signal.aborted) setProgress(p);
       },
       text: {
         titleSuffix: t('learningHub:mediaHandout.titleSuffix'),
@@ -73,6 +80,7 @@ export function useGenerateHandout({ resourceId, kind, src, fileName }: UseGener
       },
     })
       .then((res) => {
+        if (abortRef.current !== controller) return;
         setResult(res);
         showGlobalNotification(
           res.framesDegraded ? 'warning' : 'success',
@@ -90,6 +98,7 @@ export function useGenerateHandout({ resourceId, kind, src, fileName }: UseGener
         );
       })
       .catch((e: unknown) => {
+        if (abortRef.current !== controller) return;
         if (e instanceof HandoutError && e.code === 'cancelled') {
           showGlobalNotification('info', t('learningHub:mediaHandout.cancelled'));
           return;
@@ -104,7 +113,8 @@ export function useGenerateHandout({ resourceId, kind, src, fileName }: UseGener
         showGlobalNotification('error', message, t('learningHub:mediaHandout.failed'));
       })
       .finally(() => {
-        if (abortRef.current === controller) abortRef.current = null;
+        if (abortRef.current !== controller) return;
+        abortRef.current = null;
         setRunning(false);
         setProgress(null);
       });

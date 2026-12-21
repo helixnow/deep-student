@@ -27,7 +27,7 @@ vi.mock('@/features/chat/components/renderers', () => ({
 
 vi.mock('@/features/chat/hooks/useChatStore', () => ({
   useMessage: () => ({ role: mocks.role }),
-  useMessageBlocks: () => [],
+  useBlocksByIds: () => [],
 }));
 
 import { ContentBlock, escapeHtmlTagsInUserMarkdown } from '../content';

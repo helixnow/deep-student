@@ -1,12 +1,12 @@
 import React from 'react';
 import { describe, expect, it } from 'vitest';
-import { fireEvent, render } from '@testing-library/react';
+import { act, fireEvent, render } from '@testing-library/react';
 
 import { createMindMapStore } from '../../../store/mindmapStore';
 import { MindMapStoreContext } from '../../../store';
 import { MindMapActiveContext } from '../../../MindMapActiveContext';
 import type { MindMapDocument } from '../../../types';
-import { OutlineView } from '../../OutlineView';
+import { OutlineView, type OutlineViewHandle } from '../../OutlineView';
 
 function makeLargeDoc(childCount: number): MindMapDocument {
   return {
@@ -28,6 +28,33 @@ function makeLargeDoc(childCount: number): MindMapDocument {
 }
 
 describe('OutlineView virtualization, lazy menu shell & batch collapse', () => {
+  it('keeps the same editor, draft and selection when the virtual range shifts and splits', () => {
+    const store = createMindMapStore();
+    store.setState({ document: makeLargeDoc(250), focusedNodeId: null });
+    const ref = React.createRef<OutlineViewHandle>();
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <OutlineView ref={ref} initialScrollTop={1100} />
+      </MindMapStoreContext.Provider>,
+    );
+
+    const row = () => container.querySelector<HTMLElement>('[data-node-id="n_42"]')!;
+    fireEvent.click(row().querySelector('[data-outline-flyweight]')!);
+    const editor = row().querySelector('textarea')!;
+    fireEvent.change(editor, { target: { value: 'unfinished draft' } });
+    editor.setSelectionRange(3, 8);
+
+    // Keep the row visible, scroll far enough to pin it separately, then bring it back.
+    for (const top of [1200, 4000, 1100]) {
+      act(() => ref.current!.setScrollTop(top));
+      expect(row().querySelector('textarea')).toBe(editor);
+      expect(editor).toHaveFocus();
+      expect(editor.value).toBe('unfinished draft');
+      expect([editor.selectionStart, editor.selectionEnd]).toEqual([3, 8]);
+      expect(store.getState().history.past).toHaveLength(0);
+    }
+  });
+
   it('mounts only windowed rows for 250+ nodes and keeps OutlineNodeMenu lazy until opened', () => {
     const store = createMindMapStore();
     store.setState({

@@ -58,10 +58,10 @@ beforeEach(async () => {
 });
 afterAll(async () => { vi.restoreAllMocks(); await host?.dispose(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
 
-it('publishes embedding@1; preserves headers, exact request, response order (ignores index), f32 and usage', async () => {
+it('publishes embedding@1; preserves headers, exact request, input order by index, f32 and usage', async () => {
   await configure({ baseUrl: `${baseUrl}///`, headers: { 'x-unused': 'not-forwarded' } });
-  reply('{"data":[{"index":1,"embedding":[0.1,-0.2]},{"index":0,"embedding":[3]}],"usage":{"prompt_tokens":7}}');
-  expect(await embedding.callEmbeddingApi(['甲', '乙'], 'text')).toEqual([[0.10000000149011612, -0.20000000298023224], [3]]);
+  reply('{"data":[{"index":1,"embedding":[0.1,-0.2]},{"index":0,"embedding":[3,4]}],"usage":{"prompt_tokens":7}}');
+  expect(await embedding.callEmbeddingApi(['甲', '乙'], 'text')).toEqual([[3, 4], [0.10000000149011612, -0.20000000298023224]]);
   expect(requests).toHaveLength(1);
   expect(requests[0]).toMatchObject({ url: '/v1/embeddings', body: { model: 'text-embedding-3-small', input: ['甲', '乙'], encoding_format: 'float' },
     headers: { authorization: 'Bearer key', 'content-type': 'application/json', accept: 'application/json', 'accept-encoding': 'identity',
@@ -142,7 +142,7 @@ it.each([
   ['{"data":[]}', '嵌入向量数量与输入文本数量不匹配'],
 ] as const)('rejects bad response %s without usage or transport retry tagging', async (body, message) => {
   reply(body);
-  await expect(embedding.callEmbeddingApi(['a'], 'text')).rejects.toEqual({ error_type: 'LLM', message, details: null });
+  await expect(embedding.callEmbeddingApi(['a'], 'text')).rejects.toEqual({ error_type: 'LLM', message, details: { code: 'INVALID_EMBEDDING_RESPONSE' } });
   expect(requests).toHaveLength(1); expect(usage).toHaveLength(0);
 });
 
@@ -151,29 +151,58 @@ it.each([
   ['{"prompt_tokens":null,"total_tokens":9}', 0, 'heuristic'], ['{"prompt_tokens":1.0}', 0, 'heuristic'],
   ['{"prompt_tokens":18446744073709551615}', 4294967295, 'api'], ['{}', 0, 'heuristic'],
 ] as const)('preserves Option/or_else and u64-as-u32 usage for %s', async (tokens, promptTokens, tokenSource) => {
-  reply(`{"data":[{"embedding":[]}],"usage":${tokens}}`);
-  expect(await embedding.callEmbeddingApi(['a'], 'text')).toEqual([[]]);
+  reply(`{"data":[{"embedding":[1]}],"usage":${tokens}}`);
+  expect(await embedding.callEmbeddingApi(['a'], 'text')).toEqual([[1]]);
   expect(usage).toHaveLength(1); expect(usage[0]).toMatchObject({ promptTokens, tokenSource });
 });
 
-it('keeps serde last-wins, f64-to-f32 overflow and signed zero', async () => {
-  reply('{"data":null,"data":[{"embedding":[3.5e38,-0.0,1e-50]}]}');
-  const result = await embedding.callEmbeddingApi(['a'], 'text');
-  expect(result).toEqual([[Infinity, -0, 0]]);
+it('keeps serde last-wins and signed zero for finite f32 embeddings', async () => {
+  reply('{"data":null,"data":[{"embedding":[1,-0.0,1e-50]}]}');
+  expect(await embedding.callEmbeddingApi(['a'], 'text')).toEqual([[1, -0, 0]]);
 });
 
-it('uses shared L01 chunking and mean-pooling, including zero-chunk dimension fallback', async () => {
+it.each([
+  [0, 0], [1, 1], [0, -1], [0, 2], [0, '1'], [0, 0.5], [null, 1], [0, undefined], [undefined, 1],
+])('refuses ambiguous row indices %j and %j', async (left, right) => {
+  reply(JSON.stringify({ data: [{ index: left, embedding: [1] }, { index: right, embedding: [2] }] }));
+  await expect(embedding.callEmbeddingApi(['a', 'b'], 'text')).rejects.toMatchObject({
+    message: '嵌入向量索引缺失、重复或越界', details: { code: 'INVALID_EMBEDDING_RESPONSE' },
+  });
+  expect(usage).toHaveLength(0);
+});
+
+it.each(['[]', '[0]', '[1e-50]', '[3.5e38]', '[1e30]', '[1,2]'])('refuses unusable or inconsistent f32 vector %s', async raw => {
+  reply(`{"data":[{"embedding":[1]},{"embedding":${raw}}]}`);
+  await expect(embedding.callEmbeddingApi(['a', 'b'], 'text')).rejects.toMatchObject({
+    details: { code: 'INVALID_EMBEDDING_RESPONSE' },
+  });
+  expect(usage).toHaveLength(0);
+});
+
+it('accepts an entirely positional batch, without mixing the two conventions', async () => {
+  reply('{"data":[{"embedding":[1]},{"embedding":[2]}]}');
+  expect(await embedding.callEmbeddingApi(['a', 'b'], 'text')).toEqual([[1], [2]]);
+});
+
+it('binds both multimodal rows and long-document chunks before pooling', async () => {
+  await configure({ model: 'embed-local', isMultimodal: true });
+  reply('{"data":[{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}');
+  expect(await embedding.callMultimodalEmbeddingApi([{ text: 'a' }, { text: 'b' }], 'text')).toEqual([[1, 0], [0, 1]]);
   await configure({ model: 'embed-local' });
-  handle = response => response.end(JSON.stringify({ data: [
-    { embedding: [1, 0] }, { embedding: [0, 1] }, { embedding: [3, 4] },
-  ] }));
-  expect(await embedding.callEmbeddingApi(['中'.repeat(400), 'short', ' '.repeat(3000)], 'text'))
-    .toEqual([[0.7071067690849304, 0.7071067690849304], [3, 4], [0, 0]]);
-  expect(requests[0]!.body).toEqual({ model: 'embed-local', input: ['中'.repeat(230), '中'.repeat(34) + ' ' + '中'.repeat(170), 'short'], encoding_format: 'float' });
-  expect(usage).toHaveLength(1);
-  reply('{"data":[]}');
-  expect(await embedding.callEmbeddingApi([' '.repeat(3000)], 'text')).toEqual([Array(1024).fill(0)]);
-  expect(requests[1]!.body).toEqual({ model: 'embed-local', input: [], encoding_format: 'float' });
+  reply('{"data":[{"index":2,"embedding":[3,4]},{"index":1,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}');
+  expect(await embedding.callEmbeddingApi(['中'.repeat(400), 'short'], 'text'))
+    .toEqual([[0.7071067690849304, 0.7071067690849304], [3, 4]]);
+  expect(requests[1]!.body).toEqual({ model: 'embed-local', input: ['中'.repeat(230), '中'.repeat(34) + ' ' + '中'.repeat(170), 'short'], encoding_format: 'float' });
+  reply('{"data":[{"embedding":[1,0]},{"embedding":[-1,0]}]}');
+  await expect(embedding.callEmbeddingApi(['中'.repeat(400)], 'text')).rejects.toMatchObject({ message: '嵌入向量范数无效' });
+});
+
+it('rejects empty chunks locally instead of synthesizing zero vectors', async () => {
+  await configure({ model: 'embed-local' });
+  for (const input of [[' '.repeat(3000)], ['short', ' '.repeat(3000)]]) {
+    await expect(embedding.callEmbeddingApi(input, 'text')).rejects.toMatchObject({ error_type: 'Validation' });
+  }
+  expect(requests).toHaveLength(0);
 });
 
 it('generate_embedding uses the persisted default and the full transport', async () => {

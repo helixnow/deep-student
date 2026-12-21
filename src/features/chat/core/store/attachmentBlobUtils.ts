@@ -9,6 +9,8 @@
  * set({ attachments: [] }) 调用点复用。
  */
 
+import type { ContextRef } from '../../context/types';
+import type { AttachmentMeta } from '../types/common';
 import type { ChatStore } from '../types/store';
 
 interface AttachmentWithPreview {
@@ -25,6 +27,15 @@ export function revokeAttachmentBlobUrls(attachments: readonly AttachmentWithPre
       }
     }
   }
+}
+
+// A processing failure can leave a VFS ref on the composer for retry. It must
+// not travel with a submission that explicitly excluded that file.
+export function submittedRefs(current: AttachmentMeta[], submitted: AttachmentMeta[], refs: ContextRef[]): ContextRef[] {
+  const excluded = new Set(current.filter(file => file.status === 'error').map(file => file.resourceId));
+  if (!excluded.size) return refs;
+  for (const file of submitted) excluded.delete(file.resourceId);
+  return refs.filter(ref => ref.isSticky || !excluded.has(ref.resourceId));
 }
 
 type DraftContext = Pick<ChatStore, 'attachments' | 'pendingContextRefs' | 'pendingContextRefsDirty'>;

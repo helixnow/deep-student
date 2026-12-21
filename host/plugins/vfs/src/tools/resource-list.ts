@@ -1,4 +1,5 @@
 /** builtin_resource_executor.rs:123-135,547-1100. */
+import { bindPayload } from './resource-payload.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { rustTrim } from '../../../../platform/util/portable.ts';
 import { DstuListOptions, type DstuNode, type DstuNodeType } from '../dstu-types.ts';
@@ -6,7 +7,7 @@ import { noteToDstuNode, textbookToDstuNode, examToDstuNode, essayToDstuNode,
   sessionToDstuNode, translationToDstuNode, fileToDstuNode, mindmapToDstuNode } from '../node-converters.ts';
 import { searchAll } from '../dstu-search.ts';
 import {
-  filterDstuNodesForScope,
+  catalogEvidence, filterDstuNodesForScope,
   resourceReadScope,
   scopedKeywordResults,
   unassignedResourceHint,
@@ -135,8 +136,10 @@ export function executeResourceList(
     ? unassignedResourceHint(ctx, effectiveScope, folder, () => folderAllowed ? rawResults : fetchResults()[0], filter) : undefined;
   sanitizeEssayNodesForList(results, ctx.logger);
   const durationMs = Math.floor(performance.now() - start);
-  const items = results.map(node => ({ id: node.id, name: node.name, type: node.type, path: node.path, updatedAt: node.updatedAt, size: node.size ?? null,
+  const evidence = catalogEvidence(conn, results);
+  const items = results.map(node => ({ id: node.id, evidence: evidence(node), name: node.name, type: node.type, path: node.path, updatedAt: node.updatedAt, size: node.size ?? null,
     isFavorite: isFavorite(node) }));
+  items.forEach(bindPayload);
   ctx.logger.debug('[BuiltinResourceExecutor] resource_list completed: %d items, %d partial_errors in %dms', items.length, errors.length, durationMs);
   return { success: true, items, count: items.length, durationMs, ...(unassignedHint ? { unassignedHint } : {}),
     ...(errors.length === 0 ? {} : { partial_errors: errors, partial_success: true }) };

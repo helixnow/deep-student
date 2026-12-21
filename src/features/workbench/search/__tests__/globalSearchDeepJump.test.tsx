@@ -3,19 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import type { DstuNode } from '@/dstu/types';
 import type { DependencyResolver } from '@/command-palette/registry/types';
+import * as chatNavigation from '@/shared/pendingChatNavigation';
 
 const {
   invokeMock,
   dstuSearchMock,
   noteFocusSpy,
   noteEditorReadyCallbacks,
-  requestChatSessionNavSpy,
 } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   dstuSearchMock: vi.fn(),
   noteFocusSpy: vi.fn(),
   noteEditorReadyCallbacks: new Map<string, Array<(api: { focus: () => void }) => void>>(),
-  requestChatSessionNavSpy: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -39,10 +38,6 @@ vi.mock('../../agent/drivers/noteDriver', () => ({
       };
     },
   ),
-}));
-
-vi.mock('@/features/chat/navigation/pendingChatNavigation', () => ({
-  requestChatSessionNavigation: (...args: unknown[]) => requestChatSessionNavSpy(...args),
 }));
 
 vi.mock('../../apps/chat/newSession', () => ({
@@ -178,6 +173,7 @@ describe('U06 Global Search (Cmd+K) deep-content jump precision', () => {
 
   afterEach(() => {
     cleanup();
+    chatNavigation.resetChatNavigationHandshakeForTest();
     vi.useRealTimers();
     vi.restoreAllMocks();
     closeAppsPanel();
@@ -375,10 +371,12 @@ describe('U06 Global Search (Cmd+K) deep-content jump precision', () => {
     });
 
     const classicDeps = makeDeps('chat-v2');
+    const requestChatSessionNavSpy = vi.spyOn(chatNavigation, 'requestChatSessionNavigation');
     openSessionFromPalette(classicDeps, 'sess-crispr-7');
     expect(classicDeps.navigate).toHaveBeenCalledWith('chat-v2');
     await waitFor(() => {
       expect(requestChatSessionNavSpy).toHaveBeenCalledWith('sess-crispr-7');
     });
+    expect(chatNavigation.peekPendingChatNavigation()).toEqual({ kind: 'session', sessionId: 'sess-crispr-7' });
   });
 });

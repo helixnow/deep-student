@@ -43,6 +43,23 @@ describe('cmd/notes.rs::tests', () => {
       expect(splitLeadingHeading(text)).toBeNull();
     }
   });
+  it('keeps title-only validation separate from documents with an oversized first heading', () => {
+    const title = '📖'.repeat(500);
+    expect(splitLeadingHeading(`# ${title}\n\ntext`)).toEqual([title, 'text']);
+    expect(splitLeadingHeading(`# ${title}课\r\n\r\n \t`)?.[0]).toBe(`${title}课`);
+    expect(splitLeadingHeading(`# ${title}课\r\n\r\ntext`)).toBeNull();
+    expect(extractFirstHeading(`# ${title}课\r\n# Next\n`)).toBe('Next');
+  });
+  it('preserves literal trailing hashes and ignores indented code when extracting a title', () => {
+    expect(splitLeadingHeading('# C# ###\r\n\r\nbody')).toEqual(['C#', 'body']);
+    expect(splitLeadingHeading('# C#\n\nbody')).toEqual(['C#', 'body']);
+    expect(splitLeadingHeading('    # comment\n    print(1)')).toBeNull();
+    expect(splitLeadingHeading('\t# code\n')).toBeNull();
+  });
+  it('does not discard a Markdown heading between horizontal rules as comment-only YAML', () => {
+    const source = '---\r\n# 课程介绍\r\n---\r\n第一章';
+    expect(parseMarkdownFrontmatter(source).body).toBe(source);
+  });
   it('extract_first_heading_skips_h2', () => {
     expect(extractFirstHeading('## 二级标题\n\n内容')).toBeNull();
   });
@@ -179,6 +196,13 @@ describe('cmd/notes.rs::tests', () => {
         study_mastery: 92,
       });
       expect(noteRepository.getNoteContent(imported.id, db)).toBe('设 $Ax = \\lambda x$。\n');
+
+      const oversized = '# ' + '课'.repeat(501) + '\r\n\r\n' + 'English 文本\r\n'.repeat(2100) + '末尾\r\n';
+      const longPath = path.join(root, 'long.md');
+      fs.writeFileSync(longPath, oversized, 'utf8');
+      const longNote = importMarkdownNote(db, longPath, 'long.md', null);
+      expect(longNote.name).toBe('long');
+      expect(noteRepository.getNoteContent(longNote.id, db)).toBe(oversized);
     } finally {
       configureNotesRepository(null);
       setNotesLocalRuntime(nodeNotesLocalRuntime);

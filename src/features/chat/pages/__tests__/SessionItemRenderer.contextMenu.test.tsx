@@ -337,6 +337,8 @@ describe('SessionItemRenderer context menu', () => {
     );
 
     const input = screen.getByRole('textbox');
+    expect(input).toHaveAccessibleName('page.sessionNamePlaceholder');
+    expect(input).toHaveFocus();
     expect(input.closest('[role="button"]')).toBeNull();
     const saveButton = screen.getByRole('button', { name: 'page.saveSessionName' });
     const cancelButton = screen.getByRole('button', { name: 'page.cancelEdit' });
@@ -379,6 +381,8 @@ describe('SessionItemRenderer context menu', () => {
       />,
     );
     const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveAccessibleName(/Session 1/);
+    expect(screen.getByRole('button', { name: 'page.cancelEdit' })).toHaveFocus();
     fireEvent.keyDown(dialog, { key: 'Escape' });
     expect(resetOnEscape).toHaveBeenCalled();
   });

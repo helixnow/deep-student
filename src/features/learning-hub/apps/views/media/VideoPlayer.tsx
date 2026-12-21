@@ -70,6 +70,7 @@ export interface VideoPlayerProps {
   handleRef?: React.Ref<MediaPlayerHandle>;
   /** 播放状态变化（~10Hz，用于字幕跟随高亮与断点续播） */
   onStatusChange?: (status: MediaPlayerStatus) => void;
+  onManualSeek?: () => void;
   /** 渲染在 <video> 内的子节点（WebVTT <track>） */
   trackSlot?: React.ReactNode;
   captionsVisible?: boolean;
@@ -101,6 +102,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onError,
   handleRef,
   onStatusChange,
+  onManualSeek,
   trackSlot,
   captionsVisible = false,
   crossOrigin,
@@ -113,6 +115,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const hideTimerRef = useRef<number | null>(null);
   const [showControls, setShowControls] = useState(true);
+  const [controlsFocused, setControlsFocused] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   // 倍速 / 清晰度 / 音量滑块打开期间控制条不自动隐藏（否则菜单或滑块会随控制条一起消失）
   const [rateMenuOpen, setRateMenuOpen] = useState(false);
@@ -122,6 +125,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const volumePointerTypeRef = useRef<string>('mouse');
   const volumePointerDownRef = useRef(false);
   const menuOpen = rateMenuOpen || qualityMenuOpen || volumeOpen;
+
+  const cumulativeSeekRef = useRef<CumulativeSeekController | null>(null);
+  const handleManualSeek = useCallback(() => {
+    cumulativeSeekRef.current?.cancel();
+    onManualSeek?.();
+  }, [onManualSeek]);
 
   const {
     mediaRef,
@@ -139,6 +148,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     play,
     pause,
     seekTo,
+    seekManually,
     setVolume,
     toggleMute,
     setRate,
@@ -148,6 +158,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     isActive,
     allowBackgroundPlayback,
     title: fileName,
+    onManualSeek: handleManualSeek,
     onError,
   });
 
@@ -204,7 +215,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     targetTime: 0,
   });
 
-  const cumulativeSeekRef = useRef<CumulativeSeekController | null>(null);
   if (cumulativeSeekRef.current === null) {
     cumulativeSeekRef.current = new CumulativeSeekController({
       commitSeek: (targetTime) => {
@@ -234,6 +244,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         el && Number.isFinite(el.duration) && el.duration > 0
           ? el.duration
           : duration;
+      onManualSeek?.();
       const snapshot = cumulativeSeekRef.current!.stepSeek(
         deltaSeconds,
         baseTime,
@@ -246,23 +257,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         key: Date.now(),
       });
     },
-    [mediaRef, currentTime, duration],
+    [mediaRef, currentTime, duration, onManualSeek],
   );
 
   useImperativeHandle(
     handleRef,
     () => ({
       getElement: () => mediaRef.current,
-      seekTo,
+      seekTo: (seconds) => {
+        cumulativeSeekRef.current?.cancel();
+        seekTo(seconds);
+      },
       play,
       pause,
     }),
     [mediaRef, seekTo, play, pause],
   );
 
+  const pendingSeek = cumulativeState.isAccumulating ? cumulativeState.targetTime : undefined;
   useEffect(() => {
-    onStatusChange?.({ currentTime, duration, isPlaying, isReady });
-  }, [onStatusChange, currentTime, duration, isPlaying, isReady]);
+    onStatusChange?.({ currentTime, duration, isPlaying, isReady, isBuffering, pendingSeek });
+  }, [onStatusChange, currentTime, duration, isPlaying, isReady, isBuffering, pendingSeek]);
 
   const clearHideTimer = useCallback(() => {
     if (hideTimerRef.current !== null) {
@@ -415,7 +430,28 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }, DOUBLE_TAP_MS);
   }, [runSingleTap, triggerCumulativeSeek]);
 
-  useScreenWakeLock(isPlaying);
+  // 保活页切走时未必收到 pointerup / keyup。撤销延迟单击和临时倍速，保留已显示的快退位置。
+  const stopGestures = useCallback(() => {
+    const tap = tapRef.current;
+    if (tap.timer !== null) window.clearTimeout(tap.timer);
+    tap.timer = null;
+    tap.side = null;
+    arrowRightHeldRef.current = false;
+    setHoldTracking(false);
+    boostControllerRef.current?.cancel();
+    cumulativeSeekRef.current?.flush();
+  }, []);
+  useEffect(() => {
+    if (!isActive) stopGestures();
+  }, [isActive, stopGestures]);
+  useEventRegistry([
+    { target: 'window', type: 'pagehide', listener: stopGestures },
+    { target: 'document', type: 'visibilitychange', listener: () => {
+      if (document.visibilityState === 'hidden') stopGestures();
+    } },
+  ], [stopGestures]);
+
+  useScreenWakeLock(isPlaying && isActive);
 
   const toggleFullscreen = useCallback(async () => {
     const container = containerRef.current;
@@ -539,10 +575,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   );
 
   const VolumeIcon = muted || volume === 0 ? SpeakerX : volume < 0.5 ? SpeakerLow : SpeakerHigh;
-  const controlsVisible = showControls || !isPlaying;
-  const displayedCurrentTime = cumulativeState.isAccumulating
-    ? cumulativeState.targetTime
-    : currentTime;
+  const controlsVisible = showControls || controlsFocused || !isPlaying;
+  const displayedCurrentTime = pendingSeek ?? currentTime;
   const firstFrameVisible = isFirstFrameReady || isReady;
 
   // 分屏自适应：440–520px 紧凑排版保留 ±10s 与静音/音量；仅 < 380px 极窄视口才收起次级按钮
@@ -564,8 +598,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => ro.disconnect();
   }, []);
 
-  const isCompact = containerWidth > 0 && containerWidth < COMPACT_PLAYER_WIDTH;
-  const isUltraNarrow = containerWidth > 0 && containerWidth < ULTRA_NARROW_PLAYER_WIDTH;
+  // 清晰度选项还需一枚带文字的按钮，先给它留位再决定是否收起次级控件。
+  const hasQualityMenu = Boolean(quality?.options.length);
+  const controlsWidth = containerWidth - (hasQualityMenu ? 80 : 0);
+  const isCompact = containerWidth > 0 && controlsWidth < COMPACT_PLAYER_WIDTH;
+  const isUltraNarrow = containerWidth > 0 && controlsWidth < ULTRA_NARROW_PLAYER_WIDTH;
+  const stackTimes = isCompact && (!isUltraNarrow || hasQualityMenu);
 
   // 点击音量组外部时自动收起已展开的音量滑块
   const handleVolumeOutsidePointerDown = useCallback((event: Event) => {
@@ -679,7 +717,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
       className={cn(
-        'group @container relative flex h-full flex-col overflow-hidden bg-black outline-none',
+        'group media-video-player relative flex h-full flex-col overflow-hidden bg-black outline-none',
         'focus-visible:ring-2 focus-visible:ring-ring/40',
         !controlsVisible && 'cursor-none',
       )}
@@ -778,7 +816,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             containerRef.current?.focus({ preventScroll: true });
             togglePlay();
           }}
-          className="absolute inset-0 z-10 flex cursor-pointer items-center justify-center outline-none"
+          className="media-video-center-play absolute inset-0 z-10 flex cursor-pointer items-center justify-center outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
         >
           <span data-wb-blur-surface className="ui-rise-in flex h-16 w-16 items-center justify-center rounded-full bg-white/15 backdrop-blur-sm transition-colors duration-150 hover:bg-white/25 motion-reduce:transition-none">
             <Play size={28} weight="fill" className="ml-1 text-white" aria-hidden="true" />
@@ -789,6 +827,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {/* 底部悬浮控制条（全屏/刘海屏下避让底部手势安全区；390px 窄屏收缩边距与次级按钮防溢出） */}
       <div
         ref={controlsBarRef}
+        onFocus={(event) => setControlsFocused(event.target.matches(':focus-visible'))}
+        onKeyDownCapture={() => setControlsFocused(true)}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setControlsFocused(false);
+        }}
         className={cn(
           'absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/70 via-black/35 to-transparent pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))] pt-10',
           isCompact ? 'px-2' : 'px-4',
@@ -803,7 +846,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           disabled={!isReady}
           appearance="overlay"
           ariaLabel={t('learningHub:mediaPreview.progress')}
-          onSeek={seekTo}
+          onSeek={seekManually}
           markers={scrubberMarkers}
           highlightRanges={scrubberHighlights}
           previewSrc={src}
@@ -868,13 +911,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <span
             className={cn(
               'shrink-0 whitespace-nowrap font-mono tabular-nums text-white/90',
-              isCompact && !isUltraNarrow && 'flex flex-col text-center',
+              stackTimes && 'flex flex-col text-center',
               isCompact ? 'ml-1 text-2xs' : 'ml-1.5 text-xs',
             )}
           >
             {formatMediaTime(displayedCurrentTime)}
             <span className="text-white/70">
-              <span className={isCompact && !isUltraNarrow ? 'sr-only' : undefined}> / </span>
+              <span className={stackTimes ? 'sr-only' : undefined}> / </span>
               {isReady ? formatMediaTime(duration) : '--:--'}
             </span>
           </span>

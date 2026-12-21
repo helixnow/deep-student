@@ -1,12 +1,13 @@
 import i18next from 'i18next';
 import { shift } from '@floating-ui/dom';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { BACK_PRIORITY, hasOpenRadixOverlayBesides, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { SlashProvider } from '@milkdown/kit/plugin/slash';
 import type { EditorView } from '@milkdown/prose/view';
 import type { EditorBlockMenuSurface, EditorBlockMenuRow } from '@/ui-sdk';
 import { crepeBlockCommands } from './blockMenuCommands';
 import { currentCrepeBlockKind, getNextCrepeBlockMenuIndex } from './blockMenuState';
-import { isBlockTargetCurrent, resolveBlockSelection, type BlockTarget } from './blockTarget';
+import { isBlockTargetCurrent, resolveMenuBlockSelection, type BlockTarget } from './blockTarget';
 import { canEditCrepeView, canExecuteCrepeCommand, executeCrepeCommand, LAYOUT_COMMANDS, isLayoutCommand } from './commandRegistry';
 import { layoutCommandLabel } from './commandMenus';
 import { officialBlockMenuEntries, blockMenuContributions, contractBlockMenuTarget } from './blockMenuContributions';
@@ -117,7 +118,7 @@ function blockMenuButtons(
  * document. Crepe's built-in items clearTextInCurrentBlock and are unsafe here. */
 export function openCrepeBlockCommandMenu(view: EditorView, actions = false): boolean {
   if (!canEditCrepeView(view) || view.composing) return false;
-  const target = resolveBlockSelection(view);
+  const target = resolveMenuBlockSelection(view);
   if (!target) return false;
   openMenus.get(view)?.();
   const menu = document.createElement('div');
@@ -143,6 +144,7 @@ export function openCrepeBlockCommandMenu(view: EditorView, actions = false): bo
   const close = (refocus = false) => {
     if (closed) return;
     closed = true;
+    unregisterBack();
     provider.destroy();
     observer.disconnect();
     disposeListeners();
@@ -182,7 +184,8 @@ export function openCrepeBlockCommandMenu(view: EditorView, actions = false): bo
     showLevel(label, [back, ...items], items.find(item => !item.disabled) ?? back);
   };
   const keydown = (event: KeyboardEvent) => {
-    if (isComposingKeyEvent(event)) return;
+    if (event.defaultPrevented || isComposingKeyEvent(event)) return;
+    if (event.key === 'Escape' && hasOpenRadixOverlayBesides(null)) return;
     if (event.key === 'Escape' || event.key === 'Tab') {
       if (event.key === 'Escape') event.preventDefault();
       event.stopPropagation();
@@ -241,11 +244,27 @@ export function openCrepeBlockCommandMenu(view: EditorView, actions = false): bo
   }
   const rootButtons = blockMenuButtons(view, target, openGroup, () => close(), actions ? 'mobile-block' : 'mobile-insert', officialRows);
   menu.append(...rootButtons);
-  // Close on edits, note switches or unmount, including programmatic changes.
+  // The menu lives on body. A kept-alive editor can move off screen without disconnecting.
+  const hostInactive = () => !isBlockTargetCurrent(view, target) || !view.dom.isConnected
+    || !!view.dom.closest('[inert], [hidden], .hidden');
   const observer = new MutationObserver(() => {
-    if (!view.dom.isConnected || !isBlockTargetCurrent(view, target)) close();
+    if (hostInactive()) close();
   });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  for (let host = view.dom.parentElement; host && host !== document.body; host = host.parentElement) {
+    observer.observe(host, { attributeFilter: ['inert', 'hidden', 'class'] });
+  }
+  const unregisterBack = registerBackHandler(() => {
+    if (hostInactive()) {
+      close();
+      return false;
+    }
+    if (hasOpenRadixOverlayBesides(null)) return false;
+    const back = menu.querySelector<HTMLButtonElement>('button[data-back]');
+    if (back) back.click();
+    else close(menu.contains(document.activeElement));
+    return true;
+  }, BACK_PRIORITY.overlay);
   provider.onShow = () => {
     if (!menu.hidden) return; // 软键盘/窗口变化时仅重排，不重置当前焦点。
     menu.hidden = false;

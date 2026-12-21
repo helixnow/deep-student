@@ -52,7 +52,11 @@ export const SettingsShellSidebar: React.FC<SettingsShellSidebarProps> = ({
       activeTab={activeTab}
       setActiveTab={requestTabChange}
       setSidebarOpen={setSidebarOpen ?? setInternalSidebarOpen}
-      onBack={onBack}
+      onBack={onBack && (() => {
+        const { beforeStandaloneExit } = useSettingsShellStore.getState();
+        if (beforeStandaloneExit) beforeStandaloneExit(onBack);
+        else onBack();
+      })}
     />
   );
 };

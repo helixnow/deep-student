@@ -12,7 +12,9 @@ import type { AnkiCard } from '../../../../contracts/ipc/generated/_shared.ts';
 import type { CustomAnkiTemplate } from '../../../../contracts/ipc/generated/L16-anki.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import type { AnkiLogger } from './logger.ts';
-import { ioErrorText, resolveSyncedAnkiMedia } from './files.ts';
+import { ioErrorText } from './files.ts';
+import { prepareExportMedia, type CollectedMedia, type ExportOcclusion, type VfsImageResolver } from './apkg-export-media.ts';
+export { collectMediaEntries, type CollectedMedia } from './apkg-export-media.ts';
 import { ankiLocalRuntime } from './local-runtime.ts';
 import {
   createAnkiSchema,
@@ -35,7 +37,6 @@ import {
   APKG_MODEL_ID_BASE,
   DEEP_STUDENT_COLLAPSE_CLOZE_ORDS_KEY,
   DEEP_STUDENT_TEMPLATE_ID_KEY,
-  MAX_EXPORT_MEDIA_FILE_BYTES,
   RESERVED_IMPORT_METADATA_FIELDS,
   type TemplateConfigTuple,
 } from './apkg-export-constants.ts';
@@ -50,7 +51,6 @@ import {
   createBasicModel,
   createClozeModel,
   createTemplateModel,
-  fileNameOf,
   fieldChecksum,
   formatIoRects,
   fsrsSchedRestore,
@@ -61,7 +61,6 @@ import {
   isReservedImportMetadataField,
   nextApkgCardId,
   nextApkgNoteId,
-  normalizeCardsForExport,
   occlusionMediaFileName,
   resolveCardDeckName,
   resolveCardFieldValue,
@@ -78,6 +77,7 @@ export * from './apkg-export-model.ts';
 export interface ApkgExportRuntime {
   logger: Pick<AnkiLogger, 'warn'>;
   mediaRoot?: string;
+  resolveVfsImage?: VfsImageResolver;
   openDatabase(filePath: string): DatabaseHandle;
   closeDatabase(handle: DatabaseHandle): void;
   /** `std::env::temp_dir()`。 */
@@ -103,6 +103,7 @@ export type AnkiNoteRecord = [
   schedules: Array<CardSchedRestore | null>,
   instance: boolean,
   deckIds?: number[],
+  occlusion?: ExportOcclusion,
 ];
 
 // ============================== 记录转换 ==============================
@@ -140,6 +141,7 @@ export function convertCardsToAnkiRecordsWithFields(
   cardDeckIds?: readonly number[],
   cardNoteKeys?: readonly (string | null)[],
   source?: { guids: ReadonlyMap<AnkiCard, string>; used: Set<string>; reversible?: boolean },
+  occlusions?: ReadonlyMap<AnkiCard, ExportOcclusion>,
 ): AnkiNoteRecord[] {
   const records: AnkiNoteRecord[] = [];
   const isClozeModel = modelName.toLowerCase() === 'cloze';
@@ -157,8 +159,9 @@ export function convertCardsToAnkiRecordsWithFields(
     const rawLocalNoteKey = !instance && isClozeModel
       ? (cardNoteKeys?.[cardIndex]?.trim() || card.extra_fields._note_key?.trim() || null)
       : null;
-    const localOrd = rawLocalNoteKey !== null ? parseNonNegativeOrd(card.extra_fields.AnkiCardOrd) : null;
-    const isLocalClozeSibling = rawLocalNoteKey !== null && localOrd !== null;
+    const localOrd = !instance && isClozeModel && card.extra_fields.AnkiCardScope !== 'note'
+      ? parseNonNegativeOrd(card.extra_fields.AnkiCardOrd) : null;
+    const isLocalClozeSibling = localOrd !== null;
 
     // Edited imported cards, like local split siblings, store the focused
     // ordinal in front/text and retain the full note in extra_fields.Text.
@@ -208,7 +211,10 @@ export function convertCardsToAnkiRecordsWithFields(
     let cardOrds: number[];
     let matchesLocalClozeOrd = false;
     if (isClozeModel) {
-      const allOrds = clozeCardOrds(resolveCardFieldValue(effectiveCard, 'Text', logger));
+      const allOrds = clozeCardOrds(
+        resolveCardFieldValue(effectiveCard, 'Text', logger),
+        instance ? Number(card.extra_fields.AnkiCardOrd) : localOrd,
+      );
       if (instance) {
         const ord = Number(card.extra_fields.AnkiCardOrd);
         if (!Number.isInteger(ord) || !allOrds.includes(ord)) {
@@ -298,32 +304,14 @@ export function convertCardsToAnkiRecordsWithFields(
     }
 
     const recordInstance = instance || matchesLocalClozeOrd;
-    if (cardDeckIds !== undefined && cardDeckId !== undefined) {
-      records.push([
-        String(noteId),
-        guid,
-        fields,
-        sortField,
-        csum,
-        tags,
-        cardOrds,
-        cardOrds.map(() => schedule),
-        recordInstance,
-        cardOrds.map(() => cardDeckId),
-      ]);
-    } else {
-      records.push([
-        String(noteId),
-        guid,
-        fields,
-        sortField,
-        csum,
-        tags,
-        cardOrds,
-        cardOrds.map(() => schedule),
-        recordInstance,
-      ]);
-    }
+    const record: AnkiNoteRecord = [
+      String(noteId), guid, fields, sortField, csum, tags, cardOrds,
+      cardOrds.map(() => schedule), recordInstance,
+    ];
+    if (cardDeckId !== undefined) record[9] = cardOrds.map(() => cardDeckId);
+    const mask = occlusions?.get(card);
+    if (mask) record[10] = mask;
+    records.push(record);
   }
   return records;
 }
@@ -429,7 +417,7 @@ export function insertAnkiNoteRecords(
   nowSeconds: number,
   nextDue: { value: number },
 ): void {
-  for (const [noteId, guid, fields, sortField, csum, tags, ords, schedules, instance, deckIds] of records) {
+  for (const [noteId, guid, fields, sortField, csum, tags, ords, schedules, instance, deckIds, occlusion] of records) {
     const parsedNoteId = Number(noteId);
     if (!Number.isSafeInteger(parsedNoteId)) throw new Error(`invalid note id: ${noteId}`);
     insertNoteRow(db, {
@@ -441,7 +429,7 @@ export function insertAnkiNoteRecords(
       fields,
       sortField: cleanTemplatePlaceholders(sortField),
       csum,
-      data: JSON.stringify({ deepStudentCardScope: instance ? 'card' : 'note' }),
+      data: JSON.stringify({ deepStudentCardScope: instance ? 'card' : 'note', deepStudentOcclusion: occlusion }),
     });
     for (let index = 0; index < ords.length; index += 1) {
       const targetDeckId = deckIds?.[index] ?? deckId;
@@ -451,64 +439,6 @@ export function insertAnkiNoteRecords(
 }
 
 // ============================== 媒体 ==============================
-
-export interface CollectedMedia {
-  entries: Array<{ name: string; data: Uint8Array }>;
-  missing: string[];
-  warnings: string[];
-}
-
-/** `collect_media_entries`（`apkg_exporter_service.rs:1723-1780`）。 */
-export function collectMediaEntries(cards: readonly AnkiCard[], logger?: Pick<AnkiLogger, 'warn'>, mediaRoot?: string): CollectedMedia {
-  const entries: Array<{ name: string; data: Uint8Array }> = [];
-  const missing: string[] = [];
-  const warnings: string[] = [];
-  const seenSources = new Map<string, string>();
-
-  for (const card of cards) {
-    for (const reference of card.images) {
-      let imagePath = reference;
-      try {
-        if (mediaRoot) imagePath = resolveSyncedAnkiMedia(mediaRoot, reference);
-      } catch {
-        logger?.warn(`已导入的媒体不可用: ${reference}`);
-        missing.push(reference);
-        continue;
-      }
-      const fileName = fileNameOf(imagePath);
-      if (fileName === null) {
-        logger?.warn(`媒体路径无有效文件名，跳过: ${imagePath}`);
-        missing.push(imagePath);
-        continue;
-      }
-      const firstSource = seenSources.get(fileName);
-      if (firstSource !== undefined) {
-        if (firstSource !== imagePath) {
-          const message = `媒体同名冲突：${firstSource} 与 ${imagePath} 文件名相同（${fileName}），仅导出首个来源，后者被跳过`;
-          logger?.warn(message);
-          warnings.push(message);
-        }
-        continue;
-      }
-      seenSources.set(fileName, imagePath);
-      try {
-        const stat = ankiLocalRuntime().stat(imagePath);
-        if (stat.size > MAX_EXPORT_MEDIA_FILE_BYTES) {
-          const message = `媒体文件超过 ${MAX_EXPORT_MEDIA_FILE_BYTES} 字节导出上限，已跳过: ${imagePath} (${stat.size} 字节)`;
-          logger?.warn(message);
-          warnings.push(message);
-          missing.push(imagePath);
-          continue;
-        }
-        entries.push({ name: fileName, data: ankiLocalRuntime().readBytes(imagePath) });
-      } catch (error) {
-        logger?.warn(`读取媒体文件失败，跳过并继续导出 ${imagePath}: ${ioErrorText(error)}`);
-        missing.push(imagePath);
-      }
-    }
-  }
-  return { entries, missing, warnings };
-}
 
 function mediaZipEntries(media: CollectedMedia): ZipEntry[] {
   const map: Record<string, string> = {};
@@ -522,13 +452,21 @@ function mediaZipEntries(media: CollectedMedia): ZipEntry[] {
   return entries;
 }
 
-function writeZipFile(outputPath: string, entries: readonly ZipEntry[]): number {
+function writeZipFile(outputPath: string, entries: readonly ZipEntry[], logger: ApkgExportRuntime['logger']): number {
   const parent = path.dirname(outputPath);
   ankiLocalRuntime().mkdirp(parent);
   const tempPath = path.join(parent, `.${path.basename(outputPath)}.${globalThis.crypto.randomUUID()}.tmp`);
   const archive = buildZip(entries);
-  ankiLocalRuntime().writeBytes(tempPath, archive);
-  ankiLocalRuntime().rename(tempPath, outputPath);
+  try {
+    ankiLocalRuntime().writeBytes(tempPath, archive);
+    ankiLocalRuntime().rename(tempPath, outputPath);
+  } catch (error) {
+    try { ankiLocalRuntime().remove(tempPath); }
+    catch (cleanupError) {
+      logger.warn(`警告：清理导出临时文件失败: ${ioErrorText(cleanupError)}`);
+    }
+    throw error;
+  }
   return ankiLocalRuntime().stat(outputPath).size;
 }
 
@@ -598,8 +536,7 @@ function writeExport(
     (resolved) => deckPlan.deckIdByName.get(resolved) ?? deckPlan.primaryDeckId,
   );
   const cardNoteKeys = normalized.map((card) => card.extra_fields._note_key?.trim() || null);
-  normalizeCardsForExport(normalized);
-  const cardsForMedia = cloneCards(normalized);
+  const { media, occlusions } = prepareExportMedia(normalized, runtime);
   const tempDir = createTempDir(runtime);
   const dbPath = path.join(tempDir, 'collection.anki2');
   const nowMs = runtime.now?.() ?? Date.now();
@@ -654,6 +591,8 @@ function writeExport(
         runtime.logger,
         cardDeckIds,
         cardNoteKeys,
+        undefined,
+        occlusions,
       );
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -667,12 +606,11 @@ function writeExport(
       runtime.closeDatabase(db);
     }
 
-    const media = collectMediaEntries(cardsForMedia, runtime.logger, runtime.mediaRoot);
     const entries: ZipEntry[] = [
       { name: 'collection.anki2', data: ankiLocalRuntime().collections?.read(dbPath) ?? ankiLocalRuntime().readBytes(dbPath) },
       ...mediaZipEntries(media),
     ];
-    const size = writeZipFile(outputPath, entries);
+    const size = writeZipFile(outputPath, entries, runtime.logger);
     if (size === 0) throw new Error(`APKG文件为空 (0字节)，路径: ${outputPath}`);
     return { exportedMedia: media.entries.length, missingMedia: media.missing, warnings: media.warnings };
   } finally {
@@ -815,8 +753,7 @@ export function exportMultiTemplateApkgReport(
     imported.set(layout.id, group);
     importedCards.add(card);
   }
-  normalizeCardsForExport(normalized);
-  const cardsForMedia = cloneCards(normalized);
+  const { media, occlusions } = prepareExportMedia(normalized, runtime);
   const tempDir = createTempDir(runtime);
   const dbPath = path.join(tempDir, 'collection.anki2');
   const nowMs = runtime.now?.() ?? Date.now();
@@ -834,11 +771,12 @@ export function exportMultiTemplateApkgReport(
       for (const card of normalized) {
         if (importedCards.has(card)) continue;
         const templateId = card.template_id?.trim();
-        if (templateId !== undefined && templateId !== '') {
+        if (templateId && templateMap.has(templateId)) {
           const group = groups.get(templateId);
           if (group === undefined) groups.set(templateId, [card]);
           else group.push(card);
-        } else if (containsClozeMarker(resolveCardFieldValue(card, 'Text', runtime.logger))) {
+        } else if (containsClozeMarker(resolveCardFieldValue(card, 'Text', runtime.logger))
+          || (card.extra_fields.AnkiCardOrd != null && containsClozeMarker(card.extra_fields.Text ?? ''))) {
           noTemplateClozeCards.push(card);
         } else {
           noTemplateCards.push(card);
@@ -854,35 +792,27 @@ export function exportMultiTemplateApkgReport(
       for (const [templateId, groupCards] of groups) {
         const modelId = stableModelIdForTemplate(templateId);
         modelIds.set(templateId, modelId);
-        const template = templateMap.get(templateId);
-        if (template !== undefined) {
-          const fields = [...template.fields];
-          appendExtraFieldKeys(fields, groupCards);
-          const cloze = isClozeNoteType(template.note_type);
-          ensureMandatoryFields(fields, cloze ? ['Text', 'Extra', 'Front', 'Back'] : ['Front', 'Back']);
-          const model = createTemplateModel(
-            String(modelId),
-            template.name,
-            fields,
-            template.front_template,
-            template.back_template,
-            template.css_style,
-            cloze ? 1 : 0,
-            nowSeconds,
-          );
-          model.did = deckId;
-          modelFields.set(templateId, fields);
-          const modelValue = model as unknown as Record<string, unknown>;
-          modelValue[DEEP_STUDENT_TEMPLATE_ID_KEY] = templateId;
-          modelValue[DEEP_STUDENT_COLLAPSE_CLOZE_ORDS_KEY] = true;
-          models[String(modelId)] = modelValue;
-        } else {
-          modelFields.set(templateId, ['Front', 'Back']);
-          const model = createBasicModel(nowSeconds) as unknown as Record<string, unknown>;
-          model.id = modelId;
-          model.did = deckId;
-          models[String(modelId)] = model;
-        }
+        const template = templateMap.get(templateId)!;
+        const fields = [...template.fields];
+        appendExtraFieldKeys(fields, groupCards);
+        const cloze = isClozeNoteType(template.note_type);
+        ensureMandatoryFields(fields, cloze ? ['Text', 'Extra', 'Front', 'Back'] : ['Front', 'Back']);
+        const model = createTemplateModel(
+          String(modelId),
+          template.name,
+          fields,
+          template.front_template,
+          template.back_template,
+          template.css_style,
+          cloze ? 1 : 0,
+          nowSeconds,
+        );
+        model.did = deckId;
+        modelFields.set(templateId, fields);
+        const modelValue = model as unknown as Record<string, unknown>;
+        modelValue[DEEP_STUDENT_TEMPLATE_ID_KEY] = templateId;
+        modelValue[DEEP_STUDENT_COLLAPSE_CLOZE_ORDS_KEY] = true;
+        models[String(modelId)] = modelValue;
       }
 
       const fallbackModelId = APKG_MODEL_ID_BASE;
@@ -926,7 +856,7 @@ export function exportMultiTemplateApkgReport(
         for (const group of imported.values()) {
           const records = convertCardsToAnkiRecordsWithFields(
             group.cards, group.cloze ? 'Cloze' : 'Basic', group.fields, runtime.logger,
-            deckIdsFor(group.cards), noteKeysFor(group.cards), { guids, used, reversible: group.reversible },
+            deckIdsFor(group.cards), noteKeysFor(group.cards), { guids, used, reversible: group.reversible }, occlusions,
           );
           insertAnkiNoteRecords(db, records, group.id, deckId, nowSeconds, nextDue);
         }
@@ -941,7 +871,7 @@ export function exportMultiTemplateApkgReport(
             fields,
             runtime.logger,
             deckIdsFor(groupCards),
-            noteKeysFor(groupCards), { guids, used },
+            noteKeysFor(groupCards), { guids, used }, occlusions,
           );
           insertAnkiNoteRecords(db, records, modelId, deckId, nowSeconds, nextDue);
         }
@@ -950,7 +880,7 @@ export function exportMultiTemplateApkgReport(
           'Basic',
           fallbackBasicFields,
           runtime.logger,
-          deckIdsFor(noTemplateCards), undefined, { guids, used },
+          deckIdsFor(noTemplateCards), undefined, { guids, used }, occlusions,
         );
         insertAnkiNoteRecords(db, basicRecords, fallbackModelId, deckId, nowSeconds, nextDue);
         const clozeRecords = convertCardsToAnkiRecordsWithFields(
@@ -959,7 +889,7 @@ export function exportMultiTemplateApkgReport(
           fallbackClozeFields,
           runtime.logger,
           deckIdsFor(noTemplateClozeCards),
-          noteKeysFor(noTemplateClozeCards), { guids, used },
+          noteKeysFor(noTemplateClozeCards), { guids, used }, occlusions,
         );
         insertAnkiNoteRecords(db, clozeRecords, fallbackClozeModelId, deckId, nowSeconds, nextDue);
         db.exec('COMMIT');
@@ -971,12 +901,11 @@ export function exportMultiTemplateApkgReport(
       runtime.closeDatabase(db);
     }
 
-    const media = collectMediaEntries(cardsForMedia, runtime.logger, runtime.mediaRoot);
     const entries: ZipEntry[] = [
       { name: 'collection.anki2', data: ankiLocalRuntime().collections?.read(dbPath) ?? ankiLocalRuntime().readBytes(dbPath) },
       ...mediaZipEntries(media),
     ];
-    writeZipFile(outputPath, entries);
+    writeZipFile(outputPath, entries, runtime.logger);
     return { exportedMedia: media.entries.length, missingMedia: media.missing, warnings: media.warnings };
   } finally {
     // Rust multi-report 不记录清理日志，且不得以清理错误替换主结果。

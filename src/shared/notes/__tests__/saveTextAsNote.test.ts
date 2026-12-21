@@ -143,6 +143,10 @@ describe('deriveNoteTitle', () => {
   it('falls back when the content has no usable line', () => {
     expect(deriveNoteTitle('   \n\n', '兜底标题')).toBe('兜底标题');
   });
+
+  it('keeps a complete emoji at the selection title limit', () => {
+    expect(deriveNoteTitle('长'.repeat(49) + '🚀标题')).toBe('长'.repeat(49) + '🚀…');
+  });
 });
 
 describe('saveTextAsNote', () => {
@@ -197,12 +201,20 @@ describe('saveTextAsNote', () => {
     expect(result).toEqual({ ok: true, noteId: 'note-1', title: '正文', landed: 'root' });
   });
 
-  it('reports landed:root when the placement check itself fails (never over-claims the folder)', async () => {
+  it('does not claim a location when the placement check fails', async () => {
     getFolderItems.mockResolvedValue(err('查询失败'));
 
     const result = await saveTextAsNote({ content: '正文', folderId: 'folder-9' });
 
-    expect(result).toEqual({ ok: true, noteId: 'note-1', title: '正文', landed: 'root' });
+    expect(result).toEqual({ ok: true, noteId: 'note-1', title: '正文', landed: 'unknown' });
+  });
+
+  it('keeps the committed note when placement verification throws', async () => {
+    getFolderItems.mockRejectedValueOnce(new Error('查询失败'));
+    const result = await saveTextAsNoteAndNotify({ content: '正文', folderId: 'folder-9' });
+    expect(result).toMatchObject({ ok: true, noteId: 'note-1', landed: 'unknown' });
+    expect(showGlobalNotification.mock.calls[0].slice(0, 2)).toEqual(['success', '保存成功']);
+    expect(createNote).toHaveBeenCalledTimes(1);
   });
 
   it('emits a folder-change event only when the note is confirmed inside the folder', async () => {

@@ -3,6 +3,7 @@
  */
 
 import type { MindMapNode } from '../../types';
+import { getCachedNodeIndex } from '../mindmapStoreHelpers';
 import type { MindMapHistoryEntry } from '../mindmapStoreTypes';
 import type { MindMapSliceCreator } from '../mindmapStoreRuntime';
 import { syncMindMapAnchorEdges } from '../../utils/excerptIngest';
@@ -10,17 +11,16 @@ import { reconcileMindMapProjectedFlashcards } from '../../interop/mindmapCardPr
 
 /** 若目标节点位于已折叠祖先子树内部，返回最外层已折叠祖先 ID（避免 Undo/Redo 后强行展开刚折叠的父节点） */
 function findCollapsedAncestorId(root: MindMapNode, targetId: string): string | null {
-  const walk = (node: MindMapNode, collapsedAncestor: string | null): string | null | undefined => {
-    if (node.id === targetId) return collapsedAncestor;
-    const nextCollapsed = collapsedAncestor ?? (node.collapsed ? node.id : null);
-    for (const child of node.children ?? []) {
-      const found = walk(child, nextCollapsed);
-      if (found !== undefined) return found;
-    }
-    return undefined;
-  };
-  const result = walk(root, null);
-  return result ?? null;
+  const { parentById, depthById } = getCachedNodeIndex(root);
+  let collapsed: string | null = null;
+  let id = targetId;
+  for (let depth = depthById.get(id) ?? 0; depth > 0; depth--) {
+    const parent = parentById.get(id);
+    if (!parent) break;
+    if (parent.collapsed) collapsed = parent.id;
+    id = parent.id;
+  }
+  return collapsed;
 }
 
 export const createHistorySlice: MindMapSliceCreator<
@@ -42,8 +42,11 @@ export const createHistorySlice: MindMapSliceCreator<
   return {
     // Undo（恢复文档 + 条目附带的 UI 快照，并对新树做存在性校验）
     undo: () => {
+      rt.commitInlineEditor(true);
       const current = get();
-      if (current.history.past.length === 0) return;
+      // 从不可变快照读取，避免在 Immer 草稿上构建整树索引，恢复焦点时可直接复用。
+      const entry = current.history.past[current.history.past.length - 1];
+      if (!entry) return;
       // undo 后继续输入应开启新的 undo 步
       rt.lastCoalesce = null;
       // document 为 immer frozen 树，直接存引用（见 pushHistory）
@@ -54,8 +57,7 @@ export const createHistorySlice: MindMapSliceCreator<
 
       let restoredFocusId: string | null = null;
       set((state) => {
-        const entry = state.history.past.pop();
-        if (!entry) return;
+        state.history.past.pop();
         state.history.future.push(currentEntry);
         state.document = entry.document;
         restoreUiSnapshot(state, entry);
@@ -90,8 +92,10 @@ export const createHistorySlice: MindMapSliceCreator<
 
     // Redo（对称恢复 undo 前的文档与 UI 状态）
     redo: () => {
+      rt.commitInlineEditor(true);
       const current = get();
-      if (current.history.future.length === 0) return;
+      const entry = current.history.future[current.history.future.length - 1];
+      if (!entry) return;
       rt.lastCoalesce = null;
       // document 为 immer frozen 树，直接存引用（见 pushHistory）
       const currentEntry: MindMapHistoryEntry = {
@@ -101,8 +105,7 @@ export const createHistorySlice: MindMapSliceCreator<
 
       let restoredFocusId: string | null = null;
       set((state) => {
-        const entry = state.history.future.pop();
-        if (!entry) return;
+        state.history.future.pop();
         state.history.past.push(currentEntry);
         state.document = entry.document;
         restoreUiSnapshot(state, entry);

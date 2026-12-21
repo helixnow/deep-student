@@ -126,7 +126,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DataGovernanceApi } from '@/api/dataGovernance';
 import { TauriAPI } from '@/utils/tauriApi';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
-import { useAutoSyncStore } from '@/stores/syncStatusStore';
+import { useAutoSyncStore, useGlobalSyncStore } from '@/stores/syncStatusStore';
 import * as cloudTypes from '../cloud-sync/types';
 import { useCloudConfigController } from '../cloud-sync/useCloudConfigController';
 import { useCloudBackupRestore } from '../cloud-sync/useCloudBackupRestore';
@@ -364,6 +364,133 @@ describe('CloudStorageSection cloud UI guarantees', () => {
       act(() => useSystemStatusStore.setState(initial));
       act(() => useAutoSyncStore.setState(auto));
     }
+  });
+
+  test('closing settings during an accepted restore keeps polling until the restart barrier is set', async () => {
+    const initial = useSystemStatusStore.getState();
+    const auto = useAutoSyncStore.getState();
+    useAutoSyncStore.setState({ enabled: true });
+    try {
+      vi.mocked(cloudApi.downloadBackup).mockResolvedValueOnce({ localPath: '/stage/current.zip' } as never);
+      vi.mocked(DataGovernanceApi.importZip).mockResolvedValueOnce({ job_id: 'import' } as never);
+      vi.mocked(DataGovernanceApi.checkDiskSpaceForRestore).mockResolvedValueOnce({ has_enough_space: true } as never);
+      vi.mocked(DataGovernanceApi.restoreBackup).mockResolvedValueOnce({ job_id: 'restore' } as never);
+      vi.mocked(DataGovernanceApi.getBackupJob)
+        .mockResolvedValueOnce({ status: 'completed', result: { success: true, stats: { backup_id: 'B' } } } as never)
+        .mockResolvedValueOnce({ status: 'running' } as never)
+        .mockResolvedValueOnce({ status: 'completed', result: { success: true } } as never);
+      vi.mocked(TauriAPI.restartApp).mockRejectedValueOnce(new Error('manual restart'));
+      const { result, unmount } = renderBackup(true);
+      act(() => result.current.openRestoreConfirm('other-device'));
+      let restoring!: Promise<void>;
+      await act(async () => { restoring = result.current.handleRestore(); });
+      expect(DataGovernanceApi.getBackupJob).toHaveBeenLastCalledWith('restore');
+      unmount();
+      await restoring;
+      expect(useSystemStatusStore.getState().maintenanceRequiresRestart).toBe(true);
+      expect(useAutoSyncStore.getState().enabled).toBe(false);
+      expect(TauriAPI.restartApp).toHaveBeenCalledOnce();
+      expect(DataGovernanceApi.restoreBackup).toHaveBeenCalledOnce();
+      expect(DataGovernanceApi.cancelBackup).not.toHaveBeenCalled();
+    } finally {
+      useSystemStatusStore.setState(initial);
+      useAutoSyncStore.setState(auto);
+    }
+  });
+
+  test('a sync started while the restore confirmation is open prevents the download', async () => {
+    const { result } = renderBackup(false);
+    act(() => result.current.openRestoreConfirm('other-device'));
+    useGlobalSyncStore.getState().beginSync('auto-sync');
+    try {
+      await act(async () => result.current.handleRestore());
+      expect(cloudApi.downloadBackup).not.toHaveBeenCalled();
+      expect(useGlobalSyncStore.getState().source).toBe('auto-sync');
+      expect(useSystemStatusStore.getState().maintenanceMode).toBe(false);
+    } finally {
+      useGlobalSyncStore.getState().endSync();
+    }
+  });
+
+  test('a failed upload cannot close a later maintenance session', async () => {
+    const initial = useSystemStatusStore.getState();
+    try {
+      vi.mocked(DataGovernanceApi.backupTiered).mockImplementationOnce(async () => {
+        useSystemStatusStore.getState().enterMaintenanceMode('another operation');
+        throw new Error('offline');
+      });
+      const { result } = renderBackup(false);
+      await act(async () => result.current.handleBackupAndUpload());
+      expect(useSystemStatusStore.getState().maintenanceReason).toBe('another operation');
+      expect(cloudApi.uploadBackup).not.toHaveBeenCalled();
+    } finally {
+      useSystemStatusStore.setState(initial);
+    }
+  });
+
+  test('a new maintenance owner during disk preflight prevents restore cutover', async () => {
+    const initial = useSystemStatusStore.getState();
+    try {
+      vi.mocked(cloudApi.downloadBackup).mockResolvedValueOnce({ localPath: '/stage/current.zip' } as never);
+      vi.mocked(DataGovernanceApi.importZip).mockResolvedValueOnce({ job_id: 'import' } as never);
+      vi.mocked(DataGovernanceApi.getBackupJob).mockResolvedValueOnce({
+        status: 'completed', result: { success: true, stats: { backup_id: 'B' } },
+      } as never);
+      vi.mocked(DataGovernanceApi.checkDiskSpaceForRestore).mockImplementationOnce(async () => {
+        useSystemStatusStore.getState().enterMaintenanceMode('other task');
+        return { has_enough_space: true } as never;
+      });
+      const { result } = renderBackup(false);
+      act(() => result.current.openRestoreConfirm('other-device'));
+      await act(async () => result.current.handleRestore());
+      expect(DataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
+      expect(useSystemStatusStore.getState().maintenanceReason).toBe('other task');
+      expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
+    } finally {
+      useSystemStatusStore.setState(initial);
+    }
+  });
+
+  test.each(['clear', 'download'] as const)('a late %s response for A leaves paired directory B active', async operation => {
+    const config = {
+      provider: 'webdav' as const,
+      webdav: { endpoint: 'https://dav.example.test', username: 'test', password: '' },
+      root: 'A',
+    };
+    vi.mocked(cloudApi.resolveCloudStorageConfig)
+      .mockResolvedValueOnce(config)
+      .mockResolvedValueOnce({ ...config, root: 'B' });
+    vi.mocked(cloudApi.getSyncStatus).mockResolvedValue({ connected: true } as never);
+    vi.mocked(cloudApi.listVersions).mockImplementation(async target => [
+      { id: 'same', note: target.root, size: 123 },
+    ] as never);
+    let release!: () => void;
+    render(<CloudStorageSection isDialog />);
+    await screen.findByText(/same \(123B\)/);
+    if (operation === 'clear') {
+      vi.mocked(cloudApi.clearCloudConfigSsot).mockReturnValueOnce(new Promise(resolve => {
+        release = () => resolve({ configured: false } as never);
+      }));
+      fireEvent.click(screen.getByRole('button', { name: 'cloudStorage:actions.clearConfig' }));
+      fireEvent.click(screen.getByRole('button', { name: 'cloudStorage:clearConfirm.confirm' }));
+      expect(cloudApi.clearCloudConfigSsot).toHaveBeenCalledOnce();
+    } else {
+      vi.mocked(cloudApi.downloadBackup).mockReturnValueOnce(new Promise((_, reject) => {
+        release = () => reject(new Error('[E_CLOUD_CONFIG_TARGET_CHANGED] directory changed'));
+      }));
+      fireEvent.click(screen.getByRole('button', { name: 'cloudStorage:actions.downloadLatest' }));
+      fireEvent.click(screen.getByRole('button', { name: 'cloudStorage:download.confirm' }));
+      await waitFor(() => expect(cloudApi.downloadBackup).toHaveBeenCalledOnce());
+    }
+    localStorage.setItem(cloudTypes.CONFIG_STORAGE_KEY, 'paired-B');
+    await act(async () => { window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed')); });
+    await screen.findByDisplayValue('B');
+    await act(async () => release());
+    expect(localStorage.getItem(cloudTypes.CONFIG_STORAGE_KEY)).toBe('paired-B');
+    expect(screen.queryByTestId('cloud-access-issue')).toBeNull();
+    expect(screen.getByDisplayValue('B')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'cloudStorage:actions.downloadLatest' })).toBeEnabled();
+    expect(DataGovernanceApi.importZip).not.toHaveBeenCalled();
   });
 
   test('shows pending credential status instead of a plaintext warning, and explains contradictory versions', async () => {

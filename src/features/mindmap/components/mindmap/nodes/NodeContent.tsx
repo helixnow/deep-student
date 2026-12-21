@@ -29,7 +29,7 @@ import {
 import type { NodeDecorations } from '../../../utils/nodeDecorations';
 import type { NodeExcerptMeta } from '../../../utils/nodeAnchors';
 import { NodeSourcePills } from '../../shared/NodeSourcePills';
-import { useMindMapStoreApi } from '../../../store';
+import { useMindMapStoreApi, type MindMapStoreApi } from '../../../store';
 import { useMindMapFarZoom, useMindMapTranslate } from '../../../hooks/useMindMapTheme';
 import { findNodeById, findParentNode } from '../../../utils/node/find';
 import { openNodeRef } from '../../../utils/openNodeRef';
@@ -104,6 +104,72 @@ const TITLE_TEXT_STATIC_STYLE: React.CSSProperties = Object.freeze({
   userSelect: 'none',
   WebkitUserSelect: 'none',
 });
+
+// 软键盘改变视口或平移到屏外时，React Flow 会裁剪整个节点，React onBlur 不一定触发。
+// 仅在输入框离屏期间保留当前编辑会话，不让一次视口变化提前提交或中断 Escape 取消。
+type EditorField = 'text' | 'note';
+const offscreenDrafts = new WeakMap<MindMapStoreApi, {
+  nodeId: string;
+  field: EditorField;
+  value: string;
+  start: number;
+  end: number;
+  release: () => boolean;
+}>();
+
+function useCanvasInlineEditor(
+  nodeId: string | undefined,
+  field: EditorField,
+  inputRef: React.RefObject<HTMLTextAreaElement | null>,
+  canceled: React.RefObject<boolean>,
+  commit: () => void,
+  restore: (value: string) => void,
+) {
+  const store = useMindMapStoreApi();
+  const latest = useRef({ commit, restore });
+  latest.current = { commit, restore };
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (!input || !nodeId) return;
+    const editingKey = field === 'text' ? 'editingNodeId' : 'editingNoteNodeId';
+    const isCurrent = () => !canceled.current && store.getState()[editingKey] === nodeId;
+    const draft = offscreenDrafts.get(store);
+    if (draft?.release() && draft.nodeId === nodeId && draft.field === field) {
+      latest.current.restore(draft.value);
+      input.value = draft.value;
+      input.setSelectionRange(draft.start, draft.end);
+    }
+    const unregister = store.getState().registerInlineEditor(() => {
+      if (isCurrent()) latest.current.commit();
+    });
+    return () => {
+      if (!unregister() || !isCurrent()) return;
+      const { value, selectionStart: start, selectionEnd: end } = input;
+      const trimmed = value.trim();
+      const save = () => {
+        const state = store.getState();
+        const node = findNodeById(state.document.root, nodeId);
+        if (!node || (node[field] ?? '') === trimmed) return;
+        if (field === 'note') state.updateNode(nodeId, { note: trimmed || undefined });
+        else if (trimmed) state.updateNode(nodeId, { text: trimmed });
+      };
+      // 保留原有的显式保存和撤销入口。文档被替换或丢弃时，旧注册失效，不能复活。
+      const unregisterDraft = store.getState().registerInlineEditor((finish) => {
+        if (finish) release();
+        save();
+      });
+      const unsubscribe = store.subscribe((state) => {
+        if (state[editingKey] !== nodeId && release()) save();
+      });
+      function release() {
+        offscreenDrafts.delete(store);
+        unsubscribe();
+        return unregisterDraft();
+      }
+      offscreenDrafts.set(store, { nodeId, field, value, start, end, release });
+    };
+  }, [store, nodeId, field, inputRef, canceled]);
+}
 
 interface NodeTitleEditorProps {
   isRoot: boolean;
@@ -203,6 +269,13 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
     }
   }, [text, onTextChange]);
 
+  useCanvasInlineEditor(nodeId, 'text', inputRef, titleCanceledRef,
+    () => { if (inputRef.current?.value !== text) commitText(); },
+    (value) => {
+      editValueRef.current = value;
+      setEditValue(value);
+    });
+
   const handleSave = useCallback(() => {
     if (titleCanceledRef.current) return;
     const live = inputRef.current ? inputRef.current.value : editValueRef.current;
@@ -289,7 +362,7 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
       e.preventDefault();
       e.stopPropagation();
       titleCanceledRef.current = true;
-      if (editValue.trim() === '' && text.trim() === '' && onEmptyCommit) {
+      if (text.trim() === '' && onEmptyCommit) {
         onEmptyCommit();
         requestAnimationFrame(() => { titleCanceledRef.current = false; });
         return;
@@ -298,7 +371,7 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
       onEndEdit?.();
       requestAnimationFrame(() => { titleCanceledRef.current = false; });
     }
-  }, [isComposingKeyEvent, commitText, createNext, editValue, text, onEmptyCommit, onEndEdit, onCommitAndCreateSibling, onCommitAndCreateChild, onCommitAndEditNote, onOutdent]);
+  }, [isComposingKeyEvent, commitText, createNext, text, onEmptyCommit, onEndEdit, onCommitAndCreateSibling, onCommitAndCreateChild, onCommitAndEditNote, onOutdent]);
 
   const mirrorText = editValue
     ? (editValue.endsWith('\n') ? `${editValue}\u200b` : editValue)
@@ -361,13 +434,22 @@ const NodeTitleEditor: React.FC<NodeTitleEditorProps> = ({
 };
 
 interface NodeNoteEditorProps {
+  nodeId?: string;
   note?: string;
   isRoot: boolean;
   onNoteChange?: (note: string | undefined) => void;
   onEndEditNote?: () => void;
 }
 
+// 旧版 WebView 不支持 field-sizing，才需要手动读 scrollHeight 强制布局。
+function resizeNoteFallback(input: HTMLTextAreaElement) {
+  if (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content')) return;
+  input.style.height = 'auto';
+  input.style.height = input.scrollHeight + 'px';
+}
+
 const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
+  nodeId,
   note,
   isRoot,
   onNoteChange,
@@ -384,23 +466,26 @@ const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
     if (noteRef.current) {
       noteCanceledRef.current = false;
       noteRef.current.focus();
-      noteRef.current.style.height = 'auto';
-      noteRef.current.style.height = noteRef.current.scrollHeight + 'px';
+      resizeNoteFallback(noteRef.current);
     }
   }, []);
+
+  const commitNote = useCallback(() => {
+    if (noteCanceledRef.current || !noteRef.current) return;
+    const trimmed = noteRef.current.value.trim();
+    if (trimmed !== (note || '')) onNoteChange?.(trimmed || undefined);
+  }, [note, onNoteChange]);
+
+  useCanvasInlineEditor(nodeId, 'note', noteRef, noteCanceledRef,
+    () => { if (!noteSavingRef.current) commitNote(); }, setEditNoteValue);
 
   const handleNoteSave = useCallback(() => {
     if (noteCanceledRef.current || noteSavingRef.current) return;
     noteSavingRef.current = true;
-    const trimmed = editNoteValue.trim();
-    if (trimmed === '') {
-      onNoteChange?.(undefined);
-    } else if (trimmed !== (note || '')) {
-      onNoteChange?.(trimmed);
-    }
+    commitNote();
     onEndEditNote?.();
     requestAnimationFrame(() => { noteSavingRef.current = false; });
-  }, [editNoteValue, note, onNoteChange, onEndEditNote]);
+  }, [commitNote, onEndEditNote]);
 
   const handleNoteKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (noteIme.isComposingKeyEvent(e)) return;
@@ -432,19 +517,19 @@ const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
     <textarea
       ref={noteRef}
       value={editNoteValue}
+      aria-label={t('contextMenu.addNote')}
+      style={{ fieldSizing: 'content' }}
       onChange={(e) => {
         noteCanceledRef.current = false;
         setEditNoteValue(e.target.value);
-        if (noteRef.current) {
-          noteRef.current.style.height = 'auto';
-          noteRef.current.style.height = noteRef.current.scrollHeight + 'px';
-        }
+        resizeNoteFallback(e.currentTarget);
       }}
       onBlur={handleNoteSave}
       onCompositionStart={noteIme.onCompositionStart}
       onCompositionEnd={noteIme.onCompositionEnd}
       onKeyDown={handleNoteKeyDown}
       onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
       placeholder={t('contextMenu.addNote')}
       className={cn(
         'text-xs px-1 mt-0.5 leading-tight resize-none',
@@ -609,10 +694,7 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
     const state = storeApi.getState();
     if (state.editingNodeId !== nodeId) return;
     state.setEditingNodeId(null);
-    const node = findNodeById(state.document.root, nodeId);
-    if (node && (node.children?.length ?? 0) === 0 && node.text.trim() === '') {
-      state.deleteNode(nodeId);
-    }
+    state.cancelNewNode(nodeId);
   }, [isRoot, nodeId, readonly, storeApi]);
 
   const defaultTextChange = useCallback(
@@ -890,7 +972,7 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
   const noteClassName = !isEditingNote && note
     ? cn(
         'text-xs [color:color-mix(in_srgb,currentColor_68%,transparent)] px-1 mt-0.5 whitespace-pre-wrap leading-tight',
-        getMindMapPreferences().descriptionPreview === 'first-line' && 'mm-note-first-line',
+        getMindMapPreferences().descriptionPreview === 'first-line' ? 'mm-note-first-line' : 'text-balance',
         isRoot ? 'text-center' : 'text-left',
         isCompleted && 'line-through opacity-70',
       )
@@ -1023,6 +1105,7 @@ const NodeContentComponent: React.FC<NodeContentProps> = ({
 
       {isEditingNote ? (
         <NodeNoteEditor
+          nodeId={nodeId}
           note={note}
           isRoot={isRoot}
           onNoteChange={resolvedNoteChange}

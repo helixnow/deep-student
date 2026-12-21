@@ -1,11 +1,10 @@
 /**
  * 题目集解引用：移植 `chat_v2/vfs_resolver.rs` 的 exam 分支。
  */
-import * as fs from 'node:fs';
-import path from 'node:path';
+import { readPageBase64 } from './page-blob.ts';
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
 import {
-  blobRow, examHistoryRows, examManualImageRows, examPreviewJsonRow, examQuestionRows,
+  deletedExamCards, examHistoryRows, examManualImageRows, examPreviewJsonRow, examQuestionRows,
   examQuestionTotal, questionImageBlobHash,
 } from '../../repository/vfs-resolver-repository.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
@@ -148,11 +147,16 @@ export function buildExamQuestionsSsotBlock(db: SqlExecutor, vfsRef: VfsResource
   );
 }
 
+function removedCard(card: Record<string, unknown>, removed: ReadonlySet<string>): boolean {
+  return [card.id, card.card_id, card.cardId].some(id => typeof id === 'string' && removed.has(id));
+}
+
 /** `resolve_exam_text_only_from_preview`：旧卷预览卡片 OCR 回退。 */
 export function resolveExamTextOnlyFromPreview(
   previewJson: string,
   vfsRef: VfsResourceRef,
   logger: VfsResolverLogger = silentVfsResolverLogger,
+  removed: ReadonlySet<string> = new Set(),
 ): ContentBlock[] {
   let preview: unknown;
   try { preview = JSON.parse(previewJson); } catch (error) {
@@ -168,9 +172,10 @@ export function resolveExamTextOnlyFromPreview(
   const pages = (preview as Record<string, unknown>).pages;
   if (Array.isArray(pages)) {
     for (const page of pages as Record<string, unknown>[]) {
-      const cards = page.cards;
+      const cards = page?.cards;
       if (!Array.isArray(cards)) continue;
       for (const card of cards as Record<string, unknown>[]) {
+        if (!card || typeof card !== 'object' || Array.isArray(card) || removedCard(card, removed)) continue;
         stats.total += 1;
         const str = (key: string): string | null =>
           typeof card[key] === 'string' ? card[key] as string : null;
@@ -275,25 +280,6 @@ export function resolveQuestionImageBlob(
   return blobHash === null ? null : [blobHash, mimeType];
 }
 
-function readBlobBytes(
-  db: SqlExecutor,
-  blobsDir: string,
-  hash: string,
-  logger: VfsResolverLogger,
-): Buffer | null {
-  const blob = blobRow(db, hash);
-  if (!blob) {
-    logger.warn(`[VfsResolver] Blob not found for exam page: ${hash}`);
-    return null;
-  }
-  try {
-    return fs.readFileSync(path.join(blobsDir, blob.relativePath));
-  } catch (error) {
-    logger.warn(`[VfsResolver] Failed to read blob file: ${error instanceof Error ? error.message : String(error)}`);
-    return null;
-  }
-}
-
 function appendExamManualImages(
   db: SqlExecutor,
   blobsDir: string,
@@ -321,12 +307,12 @@ function appendExamManualImages(
       const [blobHash, mimeType] = resolved;
       if (seen.has(blobHash)) continue;
       seen.add(blobHash);
-      const content = readBlobBytes(db, blobsDir, blobHash, logger);
+      const content = readPageBase64(db, blobsDir, blobHash, logger);
       if (content === null) continue;
       blocks.push(textBlock(
         `<question_image question="${escapeXmlAttr(row.label)}">手动图片</question_image>`,
       ));
-      blocks.push(imageBlock(mimeType, content.toString('base64')));
+      blocks.push(imageBlock(mimeType, content));
       injected += 1;
     }
   }
@@ -359,21 +345,24 @@ export function resolveExamMultimodal(
   const previewObject = typeof preview === 'object' && preview !== null
     ? preview as Record<string, unknown>
     : {};
-  if (includeImages && Array.isArray(previewObject.pages)) {
+  const removed = deletedExamCards(db, vfsRef.sourceId);
+  if (includeImages && removed !== null && Array.isArray(previewObject.pages)) {
     for (const page of previewObject.pages as Record<string, unknown>[]) {
+      // A whole-page image cannot be redacted at card granularity.
+      if (!page || (Array.isArray(page.cards) && page.cards.some(card => card && removedCard(card, removed)))) continue;
       const blobHash = typeof page.blobHash === 'string' ? page.blobHash : null;
       if (blobHash === null) continue;
-      const content = readBlobBytes(db, blobsDir, blobHash, logger);
+      const content = readPageBase64(db, blobsDir, blobHash, logger);
       if (content === null) continue;
       const mimeType = typeof page.mimeType === 'string' ? page.mimeType : 'image/png';
-      blocks.push(imageBlock(mimeType, content.toString('base64')));
+      blocks.push(imageBlock(mimeType, content));
     }
   }
   if (includeImages) appendExamManualImages(db, blobsDir, vfsRef.sourceId, blocks, logger);
   if (includeOcrText) {
     const ssot = buildExamQuestionsSsotBlock(db, vfsRef);
     if (ssot !== null) blocks.push(ssot);
-    else blocks.push(...resolveExamTextOnlyFromPreview(previewJson, vfsRef, logger));
+    else if (removed !== null) blocks.push(...resolveExamTextOnlyFromPreview(previewJson, vfsRef, logger, removed));
   }
   if (includeOcrText) {
     const history = buildExamHistoryXml(db, vfsRef.sourceId);

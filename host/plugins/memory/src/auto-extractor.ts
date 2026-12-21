@@ -1,4 +1,5 @@
 /** Rust `dstu-memory/src/memory/auto_extractor.rs` pure extraction layer. */
+import { EXTRACTION_SCHEMA } from './extraction-evidence.ts';
 import {
   containsSensitivePattern, enhancedCleanJsonResponse, extractJsonArray, extractJsonObject,
   truncateHeadTailAutoExtractor,
@@ -37,39 +38,6 @@ export function valuesToActivities(items: readonly unknown[]): string[] {
   return result;
 }
 
-/** Phrases signaling strictly one-off / transient turn requests that must not pollute long-term profile/facts. */
-const TRANSIENT_ONLY_MARKER_RE = /(?:就这一次|仅此一次|仅这一次|这次例外|只搞笑这一次|这次不算|暂时只这一次|今天临时|今晚临时|仅限今天|临时安排|temporary\s+schedule|just\s+this\s+once|only\s+this\s+once|ignore\s+this\s+(?:part\s+)?for\s+memory|don'?t\s+remember\s+this)/i;
-
-const FILE_INVENTORY = /^(?:(?:用户|当前|目前|本次|尚有|还有|的|尚|仍|有|\s)*)(?:(?:未入库|待导入|待入库|未导入)(?:的)?(?:文件|资料)|(?:文件|资料)(?:清单|列表)?(?:仍|尚|还)?(?:未入库|待导入|待入库|未导入))|^(?:(?:current )?(?:list|inventory) of )?(?:pending|unimported) files\b|^files (?:awaiting|pending) import/i;
-
-export function isTransientPollutedCandidate(title: string, content: string, userContent?: string): boolean {
-  const combined = `${title}\n${content}`;
-  if (FILE_INVENTORY.test(title.trim()) || FILE_INVENTORY.test(content.trim()) || TRANSIENT_ONLY_MARKER_RE.test(combined)) return true;
-  if (!userContent || !TRANSIENT_ONLY_MARKER_RE.test(userContent)) return false;
-  // Reject extracted facts that mirror transient one-off requests (e.g. "打油诗" / "coffee machine broke")
-  // when the user explicitly marked that turn's stylistic twist or throwaway remark as one-time only.
-  const sentences = userContent.split(/[。！？!?\n]/);
-  for (const s of sentences) {
-    if (!TRANSIENT_ONLY_MARKER_RE.test(s)) continue;
-    const cleaned = s.replace(TRANSIENT_ONLY_MARKER_RE, '').trim();
-    const tokens = cleaned.match(/[\u4e00-\u9fff]{2,6}|[a-zA-Z]{4,}/g) ?? [];
-    for (const tok of tokens) {
-      if (/^(?:帮我|把上面|这次|一下|今天|现在|ignore|memory|please|this|that|only|once)$/i.test(tok)) continue;
-      if (combined.toLowerCase().includes(tok.toLowerCase())) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-export function filterTransientCandidates(
-  candidates: readonly CandidateMemory[],
-  userContent?: string,
-): CandidateMemory[] {
-  return candidates.filter(c => !isTransientPollutedCandidate(c.title, c.content, userContent));
-}
-
 export function valuesToCandidates(items: readonly unknown[]): CandidateMemory[] {
   const result: CandidateMemory[] = [];
   for (const item of items) {
@@ -80,7 +48,6 @@ export function valuesToCandidates(items: readonly unknown[]): CandidateMemory[]
     if (title === null || content === null) continue;
     if (title.length === 0 || content.length === 0 || Array.from(content).length > MAX_FACT_CONTENT_CHARS) continue;
     if (containsSensitivePattern(content) || containsSensitivePattern(title)) continue;
-    if (isTransientPollutedCandidate(title, content)) continue;
     const folderValue = typeof record.folder === 'string' ? record.folder : null;
     result.push({ title, content, folder: folderValue !== null && folderValue.length > 0 ? folderValue : null });
     if (result.length === MAX_FACTS) break;
@@ -103,24 +70,53 @@ function parseJson(text: string): unknown {
 }
 
 /** Rust `parse_extraction_response_full`: full object, then noise-wrapped object, then legacy array. */
-export function parseExtractionResponseFull(response: string): ExtractionResult {
+export function parseExtractionResponseFull(response: string, options?: { strict?: boolean }): ExtractionResult {
+  // Validate shape *before* policy filters. A candidate rejected by the
+  // sensitivity or length policy is legitimate output, not a parser failure.
+  function parsedObject(record: Record<string, unknown>): ExtractionResult {
+    if (!options?.strict) return extractionFromObject(record);
+    if ((!Array.isArray(record.facts) && !Array.isArray(record.activities))
+      || ('facts' in record && !Array.isArray(record.facts))
+      || ('activities' in record && !Array.isArray(record.activities))) {
+      throw new Error('Invalid memory extraction object');
+    }
+    const rawFacts: unknown[] = Array.isArray(record.facts) ? record.facts : [];
+    const rawActivities: unknown[] = Array.isArray(record.activities) ? record.activities : [];
+    const nonblank = (value: unknown) => typeof value === 'string' && value.trim() !== '';
+    const facts = rawFacts.filter(item => {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) return false;
+      const fact = item as Record<string, unknown>;
+      return nonblank(fact.title) && nonblank(fact.content)
+        && (fact.folder == null || typeof fact.folder === 'string');
+    });
+    const activities = rawActivities.filter(nonblank);
+    // Isolate malformed siblings. Only a wholly broken response needs
+    // another extraction; explicit empty lists commit an ordinary no-op.
+    if (rawFacts.length + rawActivities.length && !facts.length && !activities.length) {
+      throw new Error('Invalid memory extraction element');
+    }
+    return extractionFromObject({ facts, activities });
+  }
   const cleaned = enhancedCleanJsonResponse(response);
   const value = parseJson(cleaned);
-  if (Array.isArray(value)) return { candidates: valuesToCandidates(value), activities: [] };
-  if (value !== null && typeof value === 'object') return extractionFromObject(value as Record<string, unknown>);
+  if (Array.isArray(value)) return parsedObject({ facts: value });
+  if (value !== null && typeof value === 'object') return parsedObject(value as Record<string, unknown>);
+  if (options?.strict && cleaned.startsWith('[')) throw new Error('Invalid memory extraction JSON');
   const objectText = extractJsonObject(cleaned) ?? extractJsonObject(response);
   if (objectText !== null) {
     const parsed = parseJson(objectText);
     if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return extractionFromObject(parsed as Record<string, unknown>);
+      return parsedObject(parsed as Record<string, unknown>);
     }
   }
+  if (options?.strict && cleaned.startsWith('{')) throw new Error('Invalid memory extraction JSON');
   for (const source of [cleaned, response]) {
     const arrayText = extractJsonArray(source);
     if (arrayText === null) continue;
     const parsed = parseJson(arrayText);
-    if (Array.isArray(parsed)) return { candidates: valuesToCandidates(parsed), activities: [] };
+    if (Array.isArray(parsed)) return parsedObject({ facts: parsed });
   }
+  if (options?.strict) throw new Error('Invalid memory extraction JSON');
   return { candidates: [], activities: [] };
 }
 
@@ -129,7 +125,6 @@ export function truncateExtractionInput(text: string): string {
   return truncateHeadTailAutoExtractor(text, MAX_USER_CHARS);
 }
 
-/** Rust `build_extraction_prompt` (byte-identical template; only the profile excerpt is substituted). */
 export function buildExtractionPrompt(userContent: string, assistantContent: string, existingProfile: string | null): string {
   const existingSection = existingProfile === null ? '' : `\n## 已有记忆（不要重复提取这些事实）
 ${Array.from(existingProfile).slice(0, 800).join('')}
@@ -138,12 +133,12 @@ ${Array.from(existingProfile).slice(0, 800).join('')}
   return `你是一个用户记忆提取器。从以下对话中提取两类信息：关于**用户本人**的原子事实（facts）与本轮对话中的**活动流水**（activities）。
 
 ## facts 提取规则
-1. 每条记忆是关于用户的一个简短陈述句（≤50字）
+1. 每条记忆是关于用户的一个简短陈述句（≤80字）。更正同一事项只写本轮有依据的变更，保留适用日期、动作和条件。
 2. 只提取关于**用户本人**的事实，不提取通用知识
 3. 提取的类型：身份背景、学习状态、个人偏好、时间约束、目标计划、项目/环境事实、工具与工作习惯
 4. 文件当前是否入库、待导入清单属于临时库存，跳过这些事实。独立的长期学习习惯仍可提取。
    **绝对禁止**提取：学科知识、题目内容、解题过程、文档摘要、通用技术知识（如"Python 支持 f-string"这类与用户无关的事实）
-5. **绝对禁止提取一次性临时要求或牢骚**：凡用户明确标注"就这一次 / 仅这一次 / 这次例外 / just this once / ignore this for memory / today's coffee broke"的当轮风格要求或一次性情绪牢骚，绝不能写成长期事实！
+5. 先尊重用户拒绝记录的要求。一次性回答风格、情绪牢骚不提取。本人确认的限时调班、代办或地点变动属于有期限的个人安排，按下方日程例外规则处理。
 6. 判断标准：这条信息换一个用户还成立吗？如果是，就不要提取
 7. 最多提取 5 条，宁缺毋滥
 8. **跳过已有记忆中已记录的事实**——只提取新增或更新的信息
@@ -173,17 +168,7 @@ ${existingSection}
 - "经历/项目"：项目进展、里程碑、发布记录
 - 如果以上分类不合适，可以使用新的分类路径
 
-## 输出格式（严格 JSON 对象）
-{
-  "facts": [
-    {"title": "关键词概括", "content": "一个简短陈述句", "folder": "分类路径"}
-  ],
-  "activities": [
-    "学习/工作活动概括一句话"
-  ]
-}
-
-没有可提取的内容时对应数组输出 []。请直接输出 JSON，不要添加其他内容。`;
+${EXTRACTION_SCHEMA}`;
 }
 
 /** Rust `extract_candidates_and_activities` short-circuit: both sides under 4 chars. */

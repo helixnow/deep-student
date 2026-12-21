@@ -211,7 +211,7 @@ async function uploadAttachment(deps: UploadAttachmentDeps, params: VfsUploadAtt
     let status = null;
     try { status = deps.pdf.getStatus(result.sourceId); } catch { status = null; }
     if (status !== null) {
-      const stage = status.progress.stage;
+      const stage = status.stage === 'cancelled' ? status.stage : status.progress.stage;
       needsProcessing = stage === 'completed' || stage === 'error'
         ? false
         : stage === 'completed_with_issues' ? hasRetriableFailure(status.progress) : true;
@@ -258,7 +258,8 @@ async function uploadAttachment(deps: UploadAttachmentDeps, params: VfsUploadAtt
     }
   }
 
-  if ((result.isNew || needsProcessing) && (isPdf || isImage)) {
+  // Re-attaching an existing file is not a request to resume cancelled OCR.
+  if ((result.isNew || needsProcessing) && processingStatus !== 'cancelled' && (isPdf || isImage)) {
     const fileId = result.sourceId;
     const startStage: ProcessingStage = isPdf ? 'ocr_processing' : 'image_compression';
     const isNew = result.isNew;

@@ -1,4 +1,5 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
+import { isInternalMemoryVfsName, isInternalMemoryVfsNode } from '../../../../contracts/memory-vfs.ts';
 import type { DatabaseHandle, SqlExecutor, TransactionScope } from '../../../platform/storage/api.ts';
 import type {
   AutoExtractFrequency, BatchOperationResult, FlushApplyOptions, FlushApplyResult,
@@ -12,6 +13,8 @@ import type {
 } from '../api.ts';
 import { chronoRfc3339 } from '../../../platform/time/index.ts';
 import { MemoryConfig, evolutionIntervalMs, shouldRefreshCategories } from './config.ts';
+import { hasFlushRevocation, mutationEpoch, captureTitles, digestFields, readGuard, spaceGuard } from '../repository/write-guards.ts';
+import { snapshotFact } from './fact-fence.ts';
 import { countActiveMemories } from '../repository/dedup-readiness.ts';
 import { PromotionThrottle, runPromotionThrottled, type PromotionPassHost } from './promotion-pass.ts';
 import { SemanticDedupThrottle, createSemanticDedupHost, runSemanticDedupThrottled } from './semantic-dedup.ts';
@@ -26,10 +29,10 @@ import { projectInsightCard, type InsightProjectionCard } from '../repository/in
 import { queryAuditLogs, insertAuditLog, type AuditEntryInput } from '../repository/audit.ts';
 import { completeNewRefreshWithConn, createInsightJobQueue } from '../repository/insight-jobs.ts';
 import {
-  addItemToFolder, buildFolderPath, createFolder, createNote, deleteNoteWithFolderItem,
+  addItemToFolder, buildFolderPath, createFolder, createNote, deleteNoteWithFolderItem, factTexts,
   filterAliveNoteIds, findNoteByTitle, recordInjectionPresenceNotes, recordUsedNotes, folderExists, getFolder, getFolderIdsRecursive,
   getNote, getNoteContent, getNoteLocation, getSpaceExamDate, getSpaceMemoryBinding, listActiveSpaceMemoryBindings, listCategoryNotes,
-  listFoldersByParent, listItemsByFolder, listLiveNotesInFolders, listNoteIdsInFolders, markDisabled, markIndexed,
+  type VfsFolder, listFoldersByParent, listItemsByFolder, listLiveNotesInFolders, listNoteIdsInFolders, markDisabled,
   markPending, nextUpdatedAt, updateNote, vfsDependencies, type MemoryVfsDependencies, type VfsNote,
 } from '../repository/vfs.ts';
 import {
@@ -44,6 +47,7 @@ import {
   decodeCategoryKey, extractMemberIds, refreshAllCategories, type CategoryRefreshHost,
 } from './category-manager.ts';
 import { MemorySearchStore } from './search-store.ts';
+import { currentRecallRows, requiresRecallCheck } from './recall-delivery.ts';
 import { compressMemoryResults } from './memory-compressor.ts';
 import type { LogService } from '../../../platform/log/api.ts';
 import type { NotesService } from '../../notes/api.ts';
@@ -66,6 +70,8 @@ import {
   ensureNoteWritableInNamespace,
   isNoteReadableInNamespace,
   isNoteWritableInNamespace,
+  isVisibleMemoryNote,
+  listVisibleMemoryNotes,
   normalizeScopedRelativeFolderPath,
   owningNamespaceRootForNote,
   provisionWriteNamespaceRoot,
@@ -185,7 +191,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     });
     view.profiles = new MemoryProfileStore(view);
     view.dailyLog = new MemoryDailyLogStore(view);
-    view.extraction = new MemoryExtractionStore(view);
+    view.extraction = new MemoryExtractionStore(view, root.extraction);
     view.searchStore = new MemorySearchStore(view);
     view.writes = new MemoryWriteStore(view);
     return view;
@@ -315,6 +321,52 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     return tags;
   }
 
+  extractionTargets() {
+    const ns = this.resolveReadNamespace();
+    const root = this.activeWriteRootId();
+    if (ns.status !== 'ready' || !root) return [];
+    const folders = root === ns.spaceMemoryFolderId ? ns.spaceSubtreeIds : ns.globalPoolFolderIds;
+    const path = buildFolderPath(this.db, root);
+    const facts = listVisibleMemoryNotes(this.db, [...folders])
+      .filter(({ note }) => memoryTypeFromTags(note.tags) === 'fact'
+        && !note.tags.includes(TAG_ARCHIVED) && !note.tags.includes(TAG_STALE));
+    const text = factTexts(this.db, facts.map(({ note }) => note.id));
+    const sessionId = this.activeScope?.sessionId?.trim();
+    return facts.map(({ note, folderPath }) => ({
+      title: note.title, folder: relativizeFolderPath(folderPath, path) || null,
+      sameSession: !!sessionId && note.tags.includes(`${TAG_SESSION_PREFIX}${sessionId}`),
+      read: () => text.get(note.id) ?? '',
+    }));
+  }
+
+  captureExtractionEpoch(): (folder: string | null, title: string) => boolean {
+    const ns = this.resolveReadNamespace();
+    if (ns.status !== 'ready') return () => false;
+    const folders = this.activeWriteRootId() === ns.spaceMemoryFolderId ? ns.spaceSubtreeIds : ns.globalPoolFolderIds;
+    return captureTitles(this.db, [...folders], path => this.inspectWriteFolder(path).id ?? '');
+  }
+
+  captureFlushPolicy(scope: MemoryOperationScope | null | undefined = this.activeScope): string {
+    if (!this.isPrivacyMode() && this.getAutoExtractFrequency() !== 'off') {
+      const target = this.flushTarget(scope);
+      if (!target.activeWriteRootId()) target.rootId();
+    }
+    const authorization = digestFields([readGuard(this.db, 'authority'), spaceGuard(this.db, scope?.spaceId)]);
+    return authorization + '@' + mutationEpoch(this.db);
+  }
+
+  captureAuthority(): string {
+    const scope = this.activeScope;
+    const root = this.activeWriteRootId();
+    if (root === null) throw new Error('CONFLICT(memory.fact.unavailable): 记忆空间不可用');
+    return digestFields([readGuard(this.db, 'authority'), spaceGuard(this.db, scope?.spaceId), root, scope?.spaceId, scope?.workspaceId,
+      scope?.targetPool, scope?.memoryScope, scope?.namespaceFolderId, this.namespaceKey]);
+  }
+
+  captureFactFence(folder: string | null | undefined, title: string): string {
+    return snapshotFact(this, folder, title).stamp;
+  }
+
   activeWriteRootId(): string | null {
     const ns = this.resolveReadNamespace();
     if (ns.status === 'unavailable') return null;
@@ -348,14 +400,38 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     });
   }
   private rootTitle(rootId: string): string | null { return getFolder(this.db, rootId)?.title ?? null; }
+  /** A path is an untrusted hint. Authorize the actual parent before creating a child. */
+  assertWriteFolder(rootId: string, folderId: string): void {
+    if (!this.activeScope) return; // explicit, unscoped memory manager
+    const ns = this.resolveReadNamespace();
+    const scope = this.activeScope;
+    const global = rootId === ns.globalRootId && ns.mode !== 'space_isolated' && scope.targetPool !== 'space';
+    const space = rootId === ns.spaceMemoryFolderId && ns.mode !== 'global_only' && scope.targetPool !== 'global';
+    if (ns.status !== 'ready' || !((global && ns.globalPoolFolderIds.has(folderId))
+      || (space && ns.spaceSubtreeIds.has(folderId)))) {
+      throw new Error('CONFLICT(memory.fact.folder): 目标目录不在当前可写记忆空间内');
+    }
+  }
   ensureFolder(rootId: string, path: string): string {
+    // A path can fail halfway through (e.g. the VFS depth limit). Do not leave
+    // the intermediate folders behind or cross an authorization change.
+    if (!this.inOuterTransaction() && !this.db.inTransaction) {
+      return this.vfsDatabase.transaction(tx => this.withDbOverride(tx as unknown as DatabaseHandle,
+        () => this.ensureFolder(rootId, path)), { behavior: 'immediate' });
+    }
     const parts = normalizeFolderSegments(path, this.rootTitle(rootId));
     let parentId = rootId;
     for (const part of parts) {
       const existing = listFoldersByParent(this.db, parentId).find(folder => folder.title.trim() === part);
       if (existing !== undefined) { parentId = existing.id; continue; }
+      this.assertWriteFolder(rootId, parentId);
+      if (this.activeScope && parentId === rootId && part === SPACES_CONTAINER_TITLE
+        && rootId === this.resolveReadNamespace().globalRootId) {
+        throw new Error('CONFLICT(memory.fact.folder): 不能在全局记忆中新建空间专用目录');
+      }
       parentId = createFolder(this.deps, this.db, part, parentId).id;
     }
+    this.assertWriteFolder(rootId, parentId);
     return parentId;
   }
   private resolveFolderId(rootId: string, path: string): string | null {
@@ -376,31 +452,38 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       }
     }
   }
+  /** Do not provision model-proposed categories during retrieval or inference.
+   * An empty target is identified by its normalized path until commit. */
+  inspectWriteFolder(folderPath: string | null | undefined): { id: string | null; pathKey: string } {
+    const rootId = this.rootId();
+    const relative = normalizeScopedRelativeFolderPath(folderPath, this.db, rootId, this.activeScope);
+    const path = relative || this._config.getDefaultCategory();
+    const parts = normalizeFolderSegments(path, this.rootTitle(rootId));
+    let id: string | null = rootId;
+    for (const part of parts) {
+      const next: VfsFolder | undefined = listFoldersByParent(this.db, id).find(f => f.title.trim() === part);
+      if (!next) {
+        this.assertWriteFolder(rootId, id);
+        if (this._config.isAutoCreateSubfolders()) id = null;
+        else if (relative) throw new Error('Folder not found: requested memory category');
+        else id = rootId;
+        break;
+      }
+      id = next.id;
+    }
+    if (id !== null) this.assertWriteFolder(rootId, id);
+    return { id, pathKey: digestFields([rootId, id === rootId ? [] : parts]) };
+  }
   resolveWriteTargetFolderId(folderPath: string | null | undefined, strictMissing: boolean): string {
     const rootId = this.rootId();
-    const normalizedPath = normalizeScopedRelativeFolderPath(folderPath, this.db, rootId, this.activeScope);
-    const autoCreate = this._config.isAutoCreateSubfolders();
-    const defaultCategory = this._config.getDefaultCategory();
-    const hasDefault = defaultCategory.trim().length > 0;
-    if (normalizedPath !== null && normalizedPath !== undefined) {
-      if (normalizedPath === '') {
-        if (hasDefault) {
-          if (autoCreate) return this.ensureFolder(rootId, defaultCategory);
-          const existing = this.resolveFolderId(rootId, defaultCategory);
-          if (existing !== null) return existing;
-        }
-        return rootId;
-      }
-      if (autoCreate) return this.ensureFolder(rootId, normalizedPath);
-      const found = this.resolveFolderId(rootId, normalizedPath);
-      if (strictMissing && found === null) throw new Error(`Folder not found: ${folderPath}`);
-      return found ?? rootId;
-    }
-    if (hasDefault) {
-      if (autoCreate) return this.ensureFolder(rootId, defaultCategory);
-      return this.resolveFolderId(rootId, defaultCategory) ?? rootId;
-    }
-    return rootId;
+    const relative = normalizeScopedRelativeFolderPath(folderPath, this.db, rootId, this.activeScope);
+    const explicit = !!relative;
+    const path = relative || this._config.getDefaultCategory();
+    if (path.trim() && this._config.isAutoCreateSubfolders()) return this.ensureFolder(rootId, path);
+    const found = path.trim() ? this.resolveFolderId(rootId, path) : rootId;
+    if (explicit && strictMissing && found === null) throw new Error(`Folder not found: ${folderPath}`);
+    this.assertWriteFolder(rootId, found ?? rootId);
+    return found ?? rootId;
   }
   isNoteInMemoryRoot(noteId: string, rootId: string): boolean {
     const location = getNoteLocation(this.db, noteId);
@@ -546,9 +629,16 @@ export class MemoryServiceImpl extends Service implements MemoryService {
 
   /** `handlers.rs:249 memory_read` returns `get_note_folder_path` (root title included), not the relative path tools use. */
   readWithAbsoluteFolderPath(noteId: string): MemoryReadOutput | null {
-    const note = this.read(noteId);
-    if (note === null) return null;
-    return { ...note, folderPath: getNoteLocation(this.db, noteId)?.folderPath ?? '' };
+    const ns = this.resolveReadNamespace();
+    const note = getNote(this.deps, this.db, noteId);
+    if (note === undefined || !isNoteReadableInNamespace(this.db, note, ns)) return null;
+    if (ns.mode === 'unscoped' && (ns.globalRootId === null || !this.isNoteInMemoryRoot(noteId, ns.globalRootId))) return null;
+    const folderPath = getNoteLocation(this.db, noteId)?.folderPath;
+    if (folderPath === undefined || !isVisibleMemoryNote(note, folderPath)) return null;
+    return {
+      noteId, title: note.title, folderPath, updatedAt: note.updatedAt,
+      content: getNoteContent(this.deps, this.db, noteId),
+    };
   }
 
   write(folderPath: string | null | undefined, title: string, content: string,
@@ -623,6 +713,29 @@ export class MemoryServiceImpl extends Service implements MemoryService {
 
   // ---------------------------------------------------------------- search
 
+  /** Wait for the visible chat writes already underway, never for maintenance or indexing. */
+  pendingRecall(scope: MemoryOperationScope | null | undefined): Promise<boolean> | null {
+    let namespace: ResolvedMemoryNamespace | undefined;
+    const pending = this.extraction.pendingWrites((root, workspace) => {
+      if ((scope?.workspaceId ?? null) !== workspace) return false;
+      namespace ??= this.resolveReadNamespace(scope);
+      if (namespace.status !== 'ready') return false;
+      if (namespace.mode === 'unscoped') return namespace.allMemoryFolderIds.has(root);
+      return (namespace.mode !== 'space_isolated' && namespace.globalPoolFolderIds.has(root))
+        || (namespace.mode !== 'global_only' && namespace.spaceSubtreeIds.has(root));
+    });
+    if (!pending.length) return null;
+    const policy = () => [this._config.getWriteEpoch(), spaceGuard(this.db, scope?.spaceId)];
+    const [epoch, space] = policy();
+    return Promise.all(pending).then(() => {
+      const [nextEpoch, nextSpace] = policy();
+      if (epoch !== nextEpoch || space !== nextSpace || this.isPrivacyMode()) return false;
+      const live = this.resolveReadNamespace(scope);
+      return live.status === 'ready' && live.mode === namespace?.mode && live.spaceId === namespace.spaceId
+        && live.globalRootId === namespace.globalRootId && live.spaceMemoryFolderId === namespace.spaceMemoryFolderId;
+    });
+  }
+
   /** Rust `MemoryService::search` (user retrieval purpose). */
   async search(query: string, topK: number,
     signal: AbortSignal | null = null,
@@ -644,14 +757,19 @@ export class MemoryServiceImpl extends Service implements MemoryService {
   /** Rust `MemoryCompressor::compress`; missing L02 provider degrades to passthrough. */
   async compress(query: string,
     results: MemorySearchResult[]): Promise<CompressedRetrievalMemory[]> {
-    return compressMemoryResults(() => this.memoryDecisionCompletion(), query, results,
+    const guarded = requiresRecallCheck(results);
+    const rows = [...results];
+    if (guarded && !currentRecallRows(rows)) return [];
+    const compressed = await compressMemoryResults(() => this.memoryDecisionCompletion(), query, rows,
       message => this.warn(message));
+    // Summaries cannot be redacted reliably when even one constituent changed.
+    return guarded && !currentRecallRows(rows) ? [] : compressed;
   }
 
   async searchWithRerank(query: string, topK: number,
     useQueryRewrite: boolean,
-    scopeOverride?: MemoryOperationScope | null): Promise<MemorySearchResult[]> {
-    return this.searchStore.searchWithRerank(query, topK, useQueryRewrite, scopeOverride);
+    scopeOverride?: MemoryOperationScope | null, signal: AbortSignal | null = null): Promise<MemorySearchResult[]> {
+    return this.searchStore.searchWithRerank(query, topK, useQueryRewrite, scopeOverride, signal);
   }
 
   async searchWithEmbeddingForPurpose(query: string, _queryEmbedding: readonly number[],
@@ -665,7 +783,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
   }
 
   async searchForPurpose(query: string, topK: number,
-    purpose: 'user_retrieval' | 'internal_dedup',
+    purpose: 'user_retrieval' | 'internal_dedup' | 'management',
     signal: AbortSignal | null = null,
     scopeOverride?: MemoryOperationScope | null): Promise<MemorySearchResult[]> {
     return this.searchStore.searchForPurpose(query, topK, purpose, signal, scopeOverride);
@@ -707,24 +825,9 @@ export class MemoryServiceImpl extends Service implements MemoryService {
 
   // ---------------------------------------------------------------- post-write side effects
 
-  /** Rust handlers' `trigger_immediate_index` (fire-and-forget, failures only warn). */
-  async triggerImmediateIndex(resourceId: string): Promise<void> {
-    const index = this.hostCtx.get('vfsIndex') as VfsIndexService | undefined;
-    if (index === undefined) {
-      this.warn(`[Memory] vfsIndex is not available; immediate index for ${resourceId} skipped`);
-      return;
-    }
-    try {
-      const [chunkCount, dim] = await index.indexing.indexResource(resourceId, null, null);
-      try { markIndexed(this.deps, this.db, resourceId, `mem_handler_${Date.now()}`); }
-      catch (error) {
-        this.warn(`[Memory] Failed to mark indexed after immediate indexing: ${errorText(error)}`);
-      }
-      this.hostCtx.log.logger(LOG_TARGET).info(
-        `[Memory] Immediate index completed for resource ${resourceId} (${chunkCount} chunks, dim=${dim})`);
-    } catch (error) {
-      this.warn(`[Memory] Immediate index failed for resource ${resourceId} (will retry in next batch): ${errorText(error)}`);
-    }
+  /** VFS alone owns the index hash, publication state and retry policy. */
+  triggerImmediateIndex(resourceId: string): Promise<void> {
+    return this.searchStore.triggerImmediateIndex(resourceId);
   }
 
   /** Rust `spawn_post_write_maintenance` (serialized, never blocks the write path). */
@@ -900,13 +1003,11 @@ export class MemoryServiceImpl extends Service implements MemoryService {
 
   // ---------------------------------------------------------------- listing
 
-  private toMemoryListItem(note: VfsNote, ownerRootId: string | null): MemoryListItem {
-    const rootPath = ownerRootId === null ? '' : buildFolderPath(this.db, ownerRootId);
-    const folderPathValue = relativizeFolderPath(getNoteLocation(this.db, note.id)?.folderPath ?? '', rootPath);
+  private toMemoryListItem(note: VfsNote, folderPath: string): MemoryListItem {
     return {
       id: note.id,
       title: note.title,
-      folderPath: folderPathValue,
+      folderPath,
       updatedAt: note.updatedAt,
       hits: extractHits(note.tags),
       isImportant: note.tags.includes(TAG_IMPORTANT),
@@ -932,16 +1033,13 @@ export class MemoryServiceImpl extends Service implements MemoryService {
         targetId = resolved;
       }
       const folderIds = getFolderIdsRecursive(this.db, targetId);
-      const items: MemoryListItem[] = [];
-      for (const noteId of listNoteIdsInFolders(this.db, folderIds, limit, offset)) {
-        const note = getNote(this.deps, this.db, noteId);
-        if (note === undefined) continue;
-        items.push(this.toMemoryListItem(note, rootId));
-      }
-      return items;
+      const rootPath = buildFolderPath(this.db, rootId);
+      return listVisibleMemoryNotes(this.db, folderIds)
+        .slice(offset, offset + limit)
+        .map(({ note, folderPath }) => this.toMemoryListItem(note, relativizeFolderPath(folderPath, rootPath)));
     }
 
-    const candidates = new Map<string, { note: VfsNote; ownerRootId: string }>();
+    const candidates = new Map<string, { note: VfsNote; folderPath: string }>();
     const addSubtreeNotes = (
       rootId: string | null,
       allowedFolders: ReadonlySet<string>,
@@ -956,8 +1054,9 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       }
       const folderIds = getFolderIdsRecursive(this.db, targetId).filter(fid => allowedFolders.has(fid));
       if (folderIds.length === 0) return;
-      for (const { note } of listLiveNotesInFolders(this.db, folderIds, { excludeSystemNotes: true })) {
-        candidates.set(note.id, { note, ownerRootId: rootId });
+      const rootPath = buildFolderPath(this.db, rootId);
+      for (const { note, folderPath } of listVisibleMemoryNotes(this.db, folderIds)) {
+        candidates.set(note.id, { note, folderPath: relativizeFolderPath(folderPath, rootPath) });
       }
     };
 
@@ -981,10 +1080,10 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     );
     return ordered
       .slice(offset, offset + limit)
-      .map(entry => this.toMemoryListItem(entry.note, entry.ownerRootId));
+      .map(entry => this.toMemoryListItem(entry.note, entry.folderPath));
   }
 
-  getTree(): Record<string, unknown> | null {
+  getTree(userView = false): Record<string, unknown> | null {
     const ns = this.resolveReadNamespace();
     if (ns.status === 'unavailable') return null;
 
@@ -1002,8 +1101,18 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     if (rootId === null) return null;
     const rootFolder = getFolder(this.db, rootId);
     if (rootFolder === undefined) return null;
+    // The management tree also contains rows beyond the first list page. Do not
+    // rely on the renderer having fetched their titles to hide system notes.
+    if (userView && isInternalMemoryVfsNode({ path: buildFolderPath(this.db, rootId) })) return null;
+    const visibleNoteIds = userView
+      ? new Set(listVisibleMemoryNotes(this.db, getFolderIdsRecursive(this.db, rootId)).map(({ note }) => note.id))
+      : null;
+    const itemsOf = (id: string) => listItemsByFolder(this.db, id)
+      .filter(item => visibleNoteIds === null || item.itemType !== 'note' || visibleNoteIds.has(item.itemId))
+      .map(itemJson);
     const build = (parentId: string): Record<string, unknown>[] => {
       const children = listFoldersByParent(this.db, parentId).filter(folder => {
+        if (userView && isInternalMemoryVfsName(folder.title)) return false;
         if (allowedFolders !== null && !allowedFolders.has(folder.id)) return false;
         if (ns.mode === 'global_only' && parentId === rootId && folder.title === SPACES_CONTAINER_TITLE) return false;
         return true;
@@ -1011,13 +1120,13 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       const nodes = children.map(folder => ({
         folder: folderJson(folder),
         children: build(folder.id),
-        items: listItemsByFolder(this.db, folder.id).map(itemJson),
+        items: itemsOf(folder.id),
       }));
       return nodes.sort((a, b) =>
         (a.folder as { sortOrder: number }).sortOrder - (b.folder as { sortOrder: number }).sortOrder);
     };
     return { folder: folderJson(rootFolder), children: build(rootId),
-      items: listItemsByFolder(this.db, rootId).map(itemJson) };
+      items: itemsOf(rootId) };
   }
 
   listShallow(folderPath: string | null | undefined, limit: number, offset: number): MemoryListItem[] {
@@ -1034,10 +1143,11 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       ? rootId : this.resolveFolderId(rootId, normalizedPath);
     if (targetId === null) return [];
     if (ns.mode === 'global_only' && !ns.globalPoolFolderIds.has(targetId)) return [];
+    const relativePath = relativizeFolderPath(buildFolderPath(this.db, targetId), buildFolderPath(this.db, rootId));
     return listNoteIdsInFolders(this.db, [targetId], limit, offset).flatMap(noteId => {
       const note = getNote(this.deps, this.db, noteId);
       if (note === undefined) return [];
-      return [this.toMemoryListItem(note, rootId)];
+      return [this.toMemoryListItem(note, relativePath)];
     });
   }
 
@@ -1317,9 +1427,9 @@ export class MemoryServiceImpl extends Service implements MemoryService {
   writeSmart(folderPath: string | null | undefined, title: string, content: string,
     memoryType: MemoryType, purpose: MemoryPurpose | null, idempotencyKey: string | null | undefined,
     source: 'handler' | 'tool_call' | 'auto_extract' = 'handler',
-    sessionId: string | null = null): Promise<SmartWriteOutput> {
+    sessionId: string | null = null, correctionContext?: string): Promise<SmartWriteOutput> {
     return this.writes.writeSmart(folderPath, title, content, memoryType, purpose,
-      idempotencyKey, source, sessionId);
+      idempotencyKey, source, sessionId, correctionContext);
   }
 
   // ------------------------------------------------------- compaction memory flush
@@ -1355,14 +1465,24 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     return this.searchStore.searchForPurpose(content, 15, 'internal_dedup');
   }
 
-  /** Rust `CompactionMemoryFlush::extract` (`compaction_flush.rs:95`). */
-  extractCompactionSegment(segmentText: string, signal?: AbortSignal | null): Promise<FlushExtraction> {
-    return this.extraction.extractCompactionSegment(segmentText, signal);
+  private flushTarget(scope?: MemoryOperationScope | null): MemoryServiceImpl {
+    if (this.activeScope && (scope === undefined || scope === this.activeScope)) return this;
+    // Do not give an automatic operation the unscoped administrator view.
+    return this.scoped(scope ?? { spaceId: null, memoryScope: 'global_only' });
   }
+
+  /** Rust `CompactionMemoryFlush::extract` (`compaction_flush.rs:95`). */
+  extractCompactionSegment(segmentText: string, signal?: AbortSignal | null,
+    scope?: MemoryOperationScope | null, queuedPolicy?: string): Promise<FlushExtraction> {
+    const target = this.flushTarget(scope);
+    return target.extraction.extractCompactionSegment(segmentText, signal, queuedPolicy);
+  }
+
+  hasFlushRevocation(): boolean { return hasFlushRevocation(this.db); }
 
   /** Rust `process_claimed_memory_flush` persistence half (`memory_flush.rs:780-870`). */
   applyFlushExtraction(extraction: FlushExtraction, options: FlushApplyOptions): Promise<FlushApplyResult> {
-    const target = options.scope !== undefined ? this.scoped(options.scope) : this;
+    const target = this.flushTarget(options.scope);
     return target.extraction.applyFlushExtraction(extraction, options);
   }
 
@@ -1371,7 +1491,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     _segmentId: string | null = null,
     signal?: AbortSignal | null,
     scope?: MemoryOperationScope | null): Promise<FlushReport> {
-    const target = scope !== undefined ? this.scoped(scope) : this;
+    const target = this.flushTarget(scope);
     return target.extraction.flushSegment(segmentText, sessionId, signal);
   }
 
@@ -1466,7 +1586,8 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     content: string, folder: string | null | undefined, output: SmartWriteOutput,
     sessionId: string | null, durationMs: number): void {
     insertAuditLog(this.db, {
-      source, operation: 'write_smart', success: true,
+      source, operation: 'write_smart',
+      success: source !== 'auto_extract' || !(output.downgraded || output.event === 'SKIPPED'),
       noteId: output.noteId === '' ? null : output.noteId, title, contentPreview: content,
       folder: folder ?? null, event: output.event, confidence: output.confidence,
       reason: output.reason, sessionId, durationMs,

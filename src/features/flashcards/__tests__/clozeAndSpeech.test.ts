@@ -65,3 +65,28 @@ describe('cardSpeechText helpers', () => {
     expect(getReviewCardSpeechText(card, true)).toBe("don't give up — keep going");
   });
 });
+
+describe('speech for imported and edited questions', () => {
+  const front = '{{C01::氧::气体}} / {{c3::碳::固体}} / {{c01::O::符号}}';
+  it('reads the context of a sparse sibling while masking the active answer on a front-only legacy row', () => {
+    const row = { id: 'legacy', front, back: '元素', extraFields: { AnkiCardOrd: '2' } };
+    expect(getReviewCardSpeechText(row, false)).toBe('氧 / [固体] / O');
+    expect(getReviewCardSpeechText(row, true)).toBe('氧 / 碳 / O。元素');
+  });
+
+  it('keeps note-level deletions masked even when the imported row has the first ordinal', () => {
+    expect(getReviewCardSpeechText({
+      id: 'note', text: front, front, back: '', extraFields: { AnkiCardOrd: '0', AnkiCardScope: 'note' },
+    }, false)).toBe('[气体] / [固体] / [符号]');
+  });
+
+  it('does not speak hidden HTML or discard comparisons in plain text', () => {
+    const card = {
+      id: 'hint',
+      front: '<b>比较</b> <details><summary>提示</summary>隐藏答案</details><span hidden>隐藏内容</span>',
+      back: '取 x < 2 且 y > 0',
+    };
+    expect(getReviewCardSpeechText(card, false)).toBe('比较 提示');
+    expect(getReviewCardSpeechText(card, true)).toBe(card.back);
+  });
+});

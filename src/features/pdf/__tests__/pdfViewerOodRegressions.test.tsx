@@ -12,8 +12,10 @@ import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dstu } from '@/dstu';
+import { cancelPdfProcessing, getPdfProcessingStatus, retryPdfProcessing, startPdfProcessing } from '@/api/vfsPdfProcessingApi';
+import { usePdfProcessingStore } from '../stores/pdfProcessingStore';
 import { pdfViewStateKey, savePdfViewState } from '../pdfViewState';
-import { dispatchTypedEvent } from '@/events';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 import { usePdfPageRefs } from '@/features/chat/components/input-bar/usePdfPageRefs';
 import type { PdfPageRefTarget } from '@/features/chat/components/input-bar/pdfPageRefRouting';
 
@@ -27,6 +29,8 @@ import {
 } from '../pdfSearch';
 
 const mockState = vi.hoisted(() => ({
+  eventHandlers: new Map<string, (event: { payload: unknown }) => void>(),
+  locale: 'en-US',
   registerReveal: vi.fn((_kind: string, _handler: {
     reveal: (anchor: { kind: 'pdf'; resourceId: string; page: number }, ctx: { pulse: boolean }) => Promise<boolean>;
   }) => () => {}),
@@ -46,6 +50,23 @@ const mockState = vi.hoisted(() => ({
     customTextRenderer: unknown;
   }>,
   virtualItemCount: 1,
+  getOutline: vi.fn(async (): Promise<unknown> => null),
+  getDestination: vi.fn(),
+  loads: [] as Array<{ succeed: () => void; fail: () => void }>,
+}));
+
+vi.mock('@/api/vfsPdfProcessingApi', () => ({
+  cancelPdfProcessing: vi.fn(),
+  getPdfProcessingStatus: vi.fn(),
+  retryPdfProcessing: vi.fn(),
+  startPdfProcessing: vi.fn(),
+}));
+vi.mock('@tauri-apps/api/event', async importOriginal => ({
+  ...await importOriginal<typeof import('@tauri-apps/api/event')>(),
+  listen: async (name: string, callback: (event: { payload: unknown }) => void) => {
+    mockState.eventHandlers.set(name, callback);
+    return () => mockState.eventHandlers.delete(name);
+  },
 }));
 
 vi.mock('react-i18next', () => {
@@ -62,7 +83,8 @@ vi.mock('react-i18next', () => {
     useTranslation: () => ({
       t: (key: string, opts?: Record<string, unknown>) => {
         const stripped = key.startsWith('pdf:') ? key.slice(4) : key;
-        let resolved = lookup(enPdfLocale as unknown as Record<string, unknown>, stripped);
+        const locale = mockState.locale === 'zh-CN' ? zhPdfLocale : enPdfLocale;
+        let resolved = lookup(locale as unknown as Record<string, unknown>, stripped);
         if (!resolved && typeof opts?.defaultValue === 'string') {
           resolved = opts.defaultValue;
         }
@@ -177,7 +199,9 @@ vi.mock('react-pdf', () => {
       const fakeDoc = {
         numPages: cfg.numPages,
         destroy: vi.fn(),
-        getOutline: vi.fn(async () => null),
+        getOutline: mockState.getOutline,
+        getDestination: mockState.getDestination,
+        getPageIndex: vi.fn(async (ref: { num: number }) => ref.num - 1),
         getData: vi.fn(async () => new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d])),
         getPage: vi.fn(async (pageNum: number) => ({
           pageNumber: pageNum,
@@ -195,6 +219,12 @@ vi.mock('react-pdf', () => {
           }),
         })),
       };
+      const succeed = onLoadSuccessRef.current;
+      const fail = onLoadErrorRef.current;
+      mockState.loads.push({
+        succeed: () => succeed?.(fakeDoc),
+        fail: () => fail?.(new Error('Invalid PDF structure')),
+      });
       onLoadSuccessRef.current?.(fakeDoc);
     }, [file]);
 
@@ -232,20 +262,52 @@ vi.mock('react-pdf', () => {
 
 import {
   EnhancedPdfViewer,
+  type Highlight,
   createProgrammaticJumpLock,
   getPageSearchTextRenderer,
   shouldSuppressScrollPageSync,
 } from '../components/EnhancedPdfViewer';
 
+function highlightFirstLine(container: HTMLElement) {
+  const page = container.querySelector<HTMLElement>('.ds-pdf__page-wrapper')!;
+  const text = page.querySelector('.react-pdf__Page__textContent')!.firstChild!;
+  page.getBoundingClientRect = () => new DOMRect(0, 0, 600, 800);
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  const mark = new DOMRect(60, 160, 120, 40);
+  range.getBoundingClientRect = () => mark;
+  range.getClientRects = () => [mark] as unknown as DOMRectList;
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  fireEvent.mouseUp(page);
+  fireEvent.keyDown(page, { key: '1' });
+  expect(page.querySelector('.ds-pdf__highlight-rect')).not.toBeNull();
+}
+
+function removeFirstHighlight(container: HTMLElement) {
+  fireEvent.click(container.querySelector('.ds-pdf__highlight-rect')!);
+  fireEvent.click(within(container).getByTitle(enPdfLocale.toolbar.delete_highlight));
+  expect(container.querySelector('.ds-pdf__highlight-rect')).toBeNull();
+}
+
 const CJK_RE = /[\u4E00-\u9FFF]/;
 
 describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
   beforeEach(() => {
+    mockState.locale = 'en-US';
+    usePdfProcessingStore.getState().clear();
+    vi.mocked(getPdfProcessingStatus).mockReset().mockRejectedValue(new Error('status unavailable'));
+    vi.mocked(cancelPdfProcessing).mockReset();
+    vi.mocked(retryPdfProcessing).mockReset();
+    vi.mocked(startPdfProcessing).mockReset();
     mockState.saveBinaryFile.mockClear();
     mockState.showGlobalNotification.mockClear();
     mockState.scrollToIndex.mockClear();
     mockState.measure.mockClear();
     mockState.pageRenderLog.length = 0;
+    mockState.loads.length = 0;
+    mockState.getDestination.mockReset();
     mockState.virtualItemCount = 1;
     mockState.documentBehavior = {
       mode: 'text',
@@ -258,6 +320,7 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   describe('Pure helpers: jump lock, stable search renderer, match stepping, and i18n parity', () => {
@@ -352,7 +415,367 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
     });
   });
 
+  describe('annotation persistence during reading', () => {
+    const path = '/tb_edit';
+    const view = <EnhancedPdfViewer resourcePath={path} url="edit.pdf" enableTextSelection />;
+    let saved: Highlight[];
+    let version: number;
+    const read = (): Awaited<ReturnType<typeof dstu.get>> => ({
+      ok: true,
+      value: {
+        id: 'tb_edit', sourceId: 'tb_edit', path, name: 'edit.pdf', type: 'textbook',
+        createdAt: 1, updatedAt: version, metadata: { highlights: saved, annotationRevision: String(version) },
+      },
+    });
+    const write = async (_path: string, metadata: Record<string, unknown>, revision?: string) => {
+      expect(revision).toBe(String(version));
+      saved = metadata.highlights as Highlight[];
+      version++;
+      return { ok: true, value: undefined } as const;
+    };
+    beforeEach(() => {
+      vi.useFakeTimers();
+      saved = [];
+      version = 1;
+      vi.mocked(dstu.get).mockImplementation(async () => read());
+      vi.mocked(dstu.setMetadata).mockReset().mockImplementation(write);
+    });
+    afterEach(() => {
+      vi.mocked(dstu.get).mockReset().mockResolvedValue({ ok: false } as never);
+    });
+
+    it('does not reinsert A as a new local edit when returning before B loads', async () => {
+      saved = [{ id: 'older', text: 'Once', pageIndex: 1, createdAt: 1, color: '#fef08a',
+        coordVersion: 2, rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.05 }] }];
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      vi.mocked(dstu.get).mockImplementation(async resource => {
+        if (resource === '/tb_later') await pending;
+        return read();
+      });
+      const { container, rerender } = render(view);
+      await act(async () => {});
+      expect(within(container).getAllByTitle('Once')).toHaveLength(1);
+      rerender(<EnhancedPdfViewer resourcePath="/tb_later" url="later.pdf" enableTextSelection />);
+      expect(within(container).queryByTitle('Once')).toBeNull();
+      rerender(view);
+      await act(async () => { finish(); await vi.advanceTimersByTimeAsync(2100); });
+      expect(within(container).getAllByTitle('Once')).toHaveLength(1);
+      expect(dstu.setMetadata).not.toHaveBeenCalled();
+      expect(saved).toHaveLength(1);
+    });
+
+    it('places tool highlights on the correct repeated passage and keeps their raw indexes after editing', async () => {
+      mockState.virtualItemCount = 2;
+      mockState.documentBehavior.pageTexts = new Map([[1, 'Same line'], [2, 'Same line']]);
+      saved = [0, 1].map(pageIndex => ({
+        id: 'hl-agent-' + pageIndex, pageIndex, text: 'Same line', color: '#fef08a', createdAt: 2,
+        coordVersion: 2, rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.05 }],
+      }));
+      const { container, unmount } = render(view);
+      await act(async () => {});
+      const pages = container.querySelectorAll<HTMLElement>('.ds-pdf__page-wrapper');
+      expect(pages[0].querySelector('[data-highlight-id]')).toHaveAttribute('data-highlight-id', 'hl-agent-0');
+      expect(pages[1].querySelector('[data-highlight-id]')).toHaveAttribute('data-highlight-id', 'hl-agent-1');
+      fireEvent.click(within(pages[1]).getByTitle('Same line'));
+      fireEvent.click(within(container).getByLabelText(enPdfLocale.annotations.add_note));
+      const editor = within(container).getByRole('textbox', { name: enPdfLocale.annotations.edit_note });
+      fireEvent.change(editor, { target: { value: '第二页' } });
+      fireEvent.keyDown(editor, { key: 'Enter', metaKey: true });
+      unmount();
+      await act(async () => {});
+      expect(saved.map(h => [h.pageIndex, h.comment])).toEqual([[0, undefined], [1, '第二页']]);
+      const reopened = render(view);
+      await act(async () => {});
+      expect(reopened.container.querySelector('[data-page-number="2"] [data-highlight-id="hl-agent-1"] .ds-pdf__highlight-rect'))
+        .toHaveAttribute('title', 'Same line\n— 第二页');
+    });
+
+    it('does not flush a reverted highlight on close during the debounce', async () => {
+      const { container, unmount } = render(view);
+      await act(async () => {});
+      highlightFirstLine(container);
+      removeFirstHighlight(container);
+      unmount();
+      await act(async () => {});
+      expect(dstu.setMetadata).not.toHaveBeenCalled();
+      expect(saved).toEqual([]);
+    });
+
+    it('writes the deletion after an earlier write finishes, even if the reader already closed', async () => {
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      vi.mocked(dstu.setMetadata).mockImplementationOnce(async (...args) => {
+        await pending;
+        return write(...args);
+      });
+      const { container, unmount } = render(view);
+      await act(async () => {});
+      highlightFirstLine(container);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2001); });
+      expect(dstu.setMetadata).toHaveBeenCalledOnce();
+      removeFirstHighlight(container);
+      unmount();
+      await act(async () => { finish(); });
+      expect(saved).toEqual([]);
+      expect(dstu.setMetadata).toHaveBeenCalledTimes(2);
+    });
+
+    it('merges independent additions from two readers without overwriting either on reopen', async () => {
+      const a = render(view);
+      const b = render(view);
+      await act(async () => {});
+      highlightFirstLine(a.container);
+      highlightFirstLine(b.container);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2001); });
+      expect(saved).toHaveLength(2);
+      expect(new Set(saved.map(h => h.id)).size).toBe(2);
+      expect(dstu.setMetadata).toHaveBeenCalledTimes(2);
+      a.unmount();
+      b.unmount();
+      const reopened = render(view);
+      await act(async () => {});
+      expect(reopened.container.querySelectorAll('.ds-pdf__highlight-rect')).toHaveLength(2);
+    });
+
+    it('keeps a failed write visible and retries the same selection without a duplicate', async () => {
+      vi.mocked(dstu.setMetadata).mockRejectedValueOnce(new Error('offline'));
+      const { container } = render(view);
+      await act(async () => {});
+      highlightFirstLine(container);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2001); });
+      expect(saved).toEqual([]);
+      const notice = within(container).getByRole('alert');
+      expect(notice).toHaveTextContent(enPdfLocale.annotations.unsaved);
+      expect(container.querySelector('.ds-pdf__highlight-rect')).not.toBeNull();
+      await act(async () => { fireEvent.click(within(notice).getByRole('button')); });
+      expect(saved).toHaveLength(1);
+      expect(dstu.setMetadata).toHaveBeenCalledTimes(2);
+      expect(within(container).queryByRole('alert')).toBeNull();
+    });
+
+    it('offers an inline retry when metadata is unavailable and restores existing notes', async () => {
+      vi.mocked(dstu.get).mockResolvedValue({ ok: false } as never);
+      const { container } = render(view);
+      await act(async () => {});
+      const alert = within(container).getByRole('alert');
+      expect(alert).toHaveTextContent(enPdfLocale.annotations.load_failed);
+      saved = [{ id: 'old', pageIndex: 1, text: 'Recovered', color: 'yellow', createdAt: 1,
+        rects: [{ x: 1, y: 1, width: 10, height: 5 }] }];
+      vi.mocked(dstu.get).mockImplementation(async () => read());
+      await act(async () => { fireEvent.click(within(alert).getByRole('button')); });
+      expect(within(container).queryByRole('alert')).toBeNull();
+      expect(within(container).getByTitle('Recovered')).toBeInTheDocument();
+      expect(dstu.setMetadata).not.toHaveBeenCalled();
+    });
+
+    it('keeps the remote note and makes a conflicting local note available for editing', async () => {
+      saved = [{ id: 'same', pageIndex: 1, text: 'Original', color: 'yellow', createdAt: 1,
+        rects: [{ x: 10, y: 10, width: 80, height: 15 }] }];
+      const { container } = render(view);
+      await act(async () => {});
+      fireEvent.click(within(container).getByTitle('Original'));
+      fireEvent.click(within(container).getByLabelText(enPdfLocale.annotations.add_note));
+      const editor = within(container).getByRole('textbox', { name: enPdfLocale.annotations.edit_note });
+      fireEvent.change(editor, { target: { value: 'Local note' } });
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true });
+      saved = [{ ...saved[0], comment: 'Remote note' }];
+      version++;
+      await act(async () => { await vi.advanceTimersByTimeAsync(2001); });
+      expect(dstu.setMetadata).not.toHaveBeenCalled();
+      expect(saved[0].comment).toBe('Remote note');
+      fireEvent.click(within(container).getByText('Remote note'));
+      expect(within(container).getByDisplayValue('Local note')).toBeInTheDocument();
+    });
+
+    it.each([false, true])('keeps unrelated edits when the tool rewrites the same rows (conflict %s)', async conflict => {
+      const rect = { x: 0.1, y: 0.1, width: 0.4, height: 0.02 };
+      const original = { pageIndex: 1, text: 'Selection', rects: [rect], id: 'edit', color: '#fef08a',
+        createdAt: 5, coordVersion: 2, comment: 'Original' };
+      saved = [original];
+      const { container } = render(view);
+      await act(async () => {});
+      fireEvent.click(container.querySelector('[data-highlight-id="edit"] .ds-pdf__highlight-rect')!);
+      fireEvent.click(within(container).getByLabelText(enPdfLocale.annotations.edit_note));
+      const editor = within(container).getByRole('textbox', { name: enPdfLocale.annotations.edit_note });
+      fireEvent.change(editor, { target: { value: 'Local note' } });
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true });
+      highlightFirstLine(container);
+      // The tool serializes id before pageIndex, and a different reader may
+      // also write rectangle fields in a different order.
+      const { id, ...rest } = original;
+      saved = [
+        { id, ...rest, rects: [{ width: 0.4, height: 0.02, x: 0.1, y: 0.1 }],
+          comment: conflict ? 'Other reader' : 'Original' },
+        { ...original, id: 'hl-agent-new', pageIndex: 0, text: 'Tool addition' },
+      ];
+      version++;
+      await act(async () => { await vi.advanceTimersByTimeAsync(2001); });
+      expect(saved.map(h => h.text)).toEqual(['Selection', 'Tool addition', 'Body content on page 1']);
+      expect(saved[0].comment).toBe(conflict ? 'Other reader' : 'Local note');
+      expect(dstu.setMetadata).toHaveBeenCalledOnce();
+      if (conflict) {
+        fireEvent.click(within(container).getByText('Other reader'));
+        expect(within(container).getByDisplayValue('Local note')).toBeInTheDocument();
+      }
+    });
+
+    it('keeps both the stored and the newly selected text when the initial read arrives late', async () => {
+      saved = [{ id: 'existing', pageIndex: 2, text: 'Older note', color: 'yellow', rects: [], createdAt: 1 }];
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      vi.mocked(dstu.get).mockImplementation(async () => { await pending; return read(); });
+      const { container } = render(view);
+      highlightFirstLine(container);
+      await act(async () => { finish(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2001); });
+      expect(saved.map(h => h.text)).toEqual(['Older note', 'Body content on page 1']);
+      expect(dstu.setMetadata).toHaveBeenCalledOnce();
+    });
+  });
+
   describe('EnhancedPdfViewer interactive regressions', () => {
+    it.each([
+      [360, 740, true], [430, 932, true], [844, 390, true], [420, 720, false],
+    ] as const)('preserves a dismissed note and supports keyboard save at %i×%i (touch %s)', async (width, height, touch) => {
+      vi.stubGlobal('innerWidth', touch ? width : 1280);
+      vi.stubGlobal('innerHeight', height);
+      vi.stubGlobal('matchMedia', (media: string) => ({
+        media, matches: media === '(pointer: coarse)' ? touch : media === '(max-width: 767.98px)' && touch && width < 768,
+        addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      }));
+      const original = { id: 'note', pageIndex: 1, text: 'Claim', color: '#fef08a', createdAt: 1,
+        coordVersion: 2, rects: [{ x: 0.1, y: 0.1, width: 0.5, height: 0.1 }] };
+      const change = vi.fn();
+      const { container } = render(<EnhancedPdfViewer url="notes.pdf" style={{ width, height }}
+        initialHighlights={[original]} onHighlightsChange={change} />);
+      await act(async () => {});
+      const mark = container.querySelector('.ds-pdf__highlight-rect')!;
+      const edit = () => {
+        fireEvent.click(mark);
+        const bar = container.querySelector(touch ? '.ds-pdf__highlight-bar--column' : '.ds-highlight-menu--action')!;
+        fireEvent.click(within(bar as HTMLElement).getByRole('button', {
+          name: touch ? enPdfLocale.annotations.edit_note : enPdfLocale.annotations.add_note,
+        }));
+        return within(container).getByRole('textbox', { name: enPdfLocale.annotations.edit_note });
+      };
+      const draft = '跨页批注 ' + 'unbroken'.repeat(50);
+      fireEvent.change(edit(), { target: { value: draft } });
+      fireEvent.click(mark);
+      expect(within(container).queryByDisplayValue(draft)).toBeNull();
+      const editor = edit();
+      expect(editor).toHaveValue(draft);
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true, isComposing: true });
+      expect(editor).toBeInTheDocument();
+      fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true });
+      expect(change).toHaveBeenLastCalledWith([expect.objectContaining({ comment: draft })]);
+    });
+
+    it('splits a cross-page selection into page-relative text and rectangles before saving', async () => {
+      mockState.virtualItemCount = 2;
+      mockState.documentBehavior.pageTexts = new Map([[1, '正文 · 第一页'], [2, 'Second page']]);
+      const onHighlightsChange = vi.fn();
+      const { container } = render(<EnhancedPdfViewer url="spread.pdf" enableTextSelection
+        onHighlightsChange={onHighlightsChange} />);
+      await act(async () => {});
+      const pages = container.querySelectorAll<HTMLElement>('.ds-pdf__page-wrapper');
+      const first = pages[0].querySelector('.react-pdf__Page__textContent')!.firstChild!;
+      const last = pages[1].querySelector('.react-pdf__Page__textContent')!.firstChild!;
+      pages[0].getBoundingClientRect = () => new DOMRect(20, 20, 400, 600);
+      pages[1].getBoundingClientRect = () => new DOMRect(60, 640, 320, 400);
+      const lines = [new DOMRect(60, 560, 80, 30), new DOMRect(140, 680, 80, 20)];
+      const range = document.createRange();
+      range.setStart(first, 5);
+      range.setEnd(last, 6);
+      range.getBoundingClientRect = () => new DOMRect(60, 560, 160, 140);
+      range.getClientRects = () => lines as unknown as DOMRectList;
+      const clone = range.cloneRange.bind(range);
+      range.cloneRange = () => {
+        const part = clone();
+        part.getClientRects = () => [lines[part.intersectsNode(first) ? 0 : 1]] as unknown as DOMRectList;
+        return part;
+      };
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      fireEvent.mouseUp(pages[1]);
+      fireEvent.keyDown(pages[1], { key: '1' });
+      expect(onHighlightsChange).toHaveBeenLastCalledWith([
+        expect.objectContaining({ text: '第一页', pageIndex: 1,
+          rects: [{ x: 0.1, y: 0.9, width: 0.2, height: 0.05 }] }),
+        expect.objectContaining({ text: 'Second', pageIndex: 2,
+          rects: [{ x: 0.25, y: 0.1, width: 0.25, height: 0.05 }] }),
+      ]);
+      expect(pages[1].querySelector('.ds-pdf__highlight-rect')).not.toBeNull();
+    });
+
+    it('rotates saved v2 highlights with the page while preserving their stored coordinates', async () => {
+      const rect = { x: 0.125, y: 0.25, width: 0.25, height: 0.125 };
+      const highlight = { id: 'rotated', pageIndex: 1, text: 'Quarter', color: 'yellow',
+        createdAt: 1, coordVersion: 2, rects: [rect] };
+      const { container } = render(<EnhancedPdfViewer url="rotate.pdf" initialHighlights={[highlight]} />);
+      await act(async () => {});
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+      fireEvent.click(screen.getByText(enPdfLocale.toolbar.rotate_cw));
+      const mark = container.querySelector<HTMLElement>('.ds-pdf__highlight-rect')!;
+      expect([mark.style.left, mark.style.top, mark.style.width, mark.style.height])
+        .toEqual(['62.5%', '12.5%', '12.5%', '25%']);
+      expect(rect).toEqual({ x: 0.125, y: 0.25, width: 0.25, height: 0.125 });
+    });
+
+    it('ignores old PDF load events and commands after switching documents', async () => {
+      const onDocumentLoad = vi.fn();
+      const onPageChange = vi.fn();
+      const register = vi.fn();
+      const open = (id: string) => <EnhancedPdfViewer url={id} resourcePath={'/' + id}
+        onDocumentLoad={onDocumentLoad} onPageChange={onPageChange} onRegisterCommands={register} />;
+      const { container, rerender } = render(open('a'));
+      await act(async () => {});
+      const old = mockState.loads[0];
+      const commands = register.mock.calls.at(-1)![0];
+      mockState.documentBehavior.numPages = 124;
+      rerender(open('b'));
+      await act(async () => {});
+      expect(onDocumentLoad).toHaveBeenLastCalledWith(124);
+      onDocumentLoad.mockClear();
+      onPageChange.mockClear();
+      await act(async () => {
+        old.succeed();
+        old.fail();
+        commands.jumpToPage(6);
+      });
+      expect(onDocumentLoad).not.toHaveBeenCalled();
+      expect(onPageChange).not.toHaveBeenCalled();
+      expect(container.querySelector('.ds-pdf__error')).toBeNull();
+      expect(container.querySelector('input[inputmode="numeric"]')).toHaveValue('1');
+    });
+
+    it('restores a deep page after replacing a short document in the same reader', async () => {
+      const { rerender, container } = render(<EnhancedPdfViewer url="short.pdf" initialPage={1} />);
+      await waitFor(() => expect(mockState.scrollToIndex).toHaveBeenCalledWith(1, { align: 'start' }));
+      mockState.scrollToIndex.mockClear();
+      mockState.documentBehavior.numPages = 180;
+      rerender(<EnhancedPdfViewer url="long.pdf" initialPage={152} />);
+      await waitFor(() => expect(mockState.scrollToIndex).toHaveBeenCalledWith(152, { align: 'start' }));
+      expect(container.querySelector('input[inputmode="numeric"]')).toHaveValue('153');
+    });
+
+    it('never resolves the old outline against the replacement PDF', async () => {
+      vi.useFakeTimers();
+      const onPageChange = vi.fn();
+      let release!: (dest: unknown[]) => void;
+      mockState.getOutline.mockResolvedValueOnce([{ title: 'Late chapter', dest: 'chapter' }]);
+      mockState.getDestination.mockReturnValue(new Promise(resolve => { release = resolve; }));
+      const { rerender } = render(<EnhancedPdfViewer url="one.pdf" onPageChange={onPageChange} />);
+      await act(async () => {});
+      fireEvent.click(screen.getByRole('button', { name: enPdfLocale.toolbar.document_panel }));
+      fireEvent.click(screen.getByText('Late chapter'));
+      expect(mockState.getDestination).toHaveBeenCalledWith('chapter');
+      rerender(<EnhancedPdfViewer url="two.pdf" onPageChange={onPageChange} />);
+      await act(async () => { release([{ num: 7 }]); });
+      expect(onPageChange).not.toHaveBeenCalled();
+    });
+
     it('commits a bookmark rename before a same-turn close can dispose the book', async () => {
       const mark = { id: 'chapter', page: 1, title: 'Chapter 1', createdAt: 1 };
       const onBookmarksChange = vi.fn();
@@ -548,6 +971,172 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
       expect(mockState.scrollToIndex).toHaveBeenCalledWith(89, { align: 'start' });
       expect(onPageChange).toHaveBeenLastCalledWith(89);
       expect(input.value).toBe('90');
+    });
+
+    it.each([
+      [360, 740, 'zh-CN'], [430, 900, 'en-US'], [844, 390, 'zh-CN'], [610, 850, 'en-US'],
+    ] as const)('reopens partial OCR and retries without a composer at %i × %i (%s)', async (width, height, locale) => {
+      mockState.locale = locale;
+      const en = locale === 'en-US';
+      const fileId = 'file_partial';
+      const partial = {
+        stage: 'completed_with_issues' as const, readyModes: ['ocr', 'image'], totalPages: 3, percent: 100,
+        error: 'ocr_processing: 有 1 页 OCR 失败，可重试。已识别的页面会保留',
+      };
+      mockState.documentBehavior.mode = 'scanned';
+      const launch = Promise.withResolvers<void>();
+      vi.mocked(retryPdfProcessing).mockReturnValueOnce(launch.promise);
+      vi.mocked(getPdfProcessingStatus).mockResolvedValue(partial);
+      vi.mocked(dstu.get).mockResolvedValue({
+        ok: true, value: { metadata: { ocrPagesJson: JSON.stringify(['usable first page', null, 'last page']) } },
+      } as never);
+      try {
+        render(<EnhancedPdfViewer url="partial.pdf" resourcePath={'/' + fileId} style={{ width, height }} />);
+        await act(async () => {});
+        expect(getPdfProcessingStatus).toHaveBeenCalledWith(fileId);
+        const banner = screen.getByTestId('pdf-scanned-banner');
+        expect(banner).toHaveTextContent(en ? /1 page/ : /1 页/);
+        expect(banner.textContent).not.toContain('ocr_processing');
+        if (en) expect(banner.textContent).not.toMatch(CJK_RE);
+        const button = within(banner).getByRole('button', { name: en ? /Retry/ : /重试/ });
+        button.focus();
+        expect(button).toHaveFocus();
+        fireEvent.click(button);
+        fireEvent.click(button);
+        expect(retryPdfProcessing).toHaveBeenCalledExactlyOnceWith(fileId);
+        expect(startPdfProcessing).not.toHaveBeenCalled();
+        expect(button).toBeDisabled();
+        vi.mocked(getPdfProcessingStatus).mockResolvedValue({ stage: 'ocr_processing', readyModes: ['image'], percent: 20 });
+        await act(async () => { launch.resolve(); });
+        expect(banner).toHaveTextContent(en ? /Recognizing/ : /正在识别/);
+        expect(usePdfProcessingStore.getState().get(fileId)?.readyModes).toContain('ocr');
+        vi.mocked(getPdfProcessingStatus).mockResolvedValue({ stage: 'completed', readyModes: ['ocr', 'image'], percent: 100 });
+        await act(async () => {
+          mockState.eventHandlers.get('media-processing-completed')!({
+            payload: { fileId, stage: 'completed', readyModes: ['ocr', 'image'], mediaType: 'pdf' },
+          });
+        });
+        expect(screen.queryByTestId('pdf-scanned-banner')).toBeNull();
+        expect(usePdfProcessingStore.getState().get(fileId)?.error).toBeUndefined();
+      } finally {
+        vi.mocked(dstu.get).mockReset().mockResolvedValue({ ok: false } as never);
+      }
+    });
+
+    it('keeps a partial result actionable if retry fails, including PDFs with native text', async () => {
+      vi.mocked(getPdfProcessingStatus).mockResolvedValue({
+        stage: 'completed_with_issues', percent: 100, readyModes: ['text', 'image'],
+        error: 'ocr_processing: OCR 模型未配置或不可用',
+      });
+      vi.mocked(retryPdfProcessing).mockRejectedValue(new Error('offline'));
+      render(<EnhancedPdfViewer resourcePath="/file_native" url="short.pdf" />);
+      await act(async () => {});
+      const banner = screen.getByTestId('pdf-scanned-banner');
+      expect(banner).toHaveTextContent(/OCR engine/);
+      const button = within(banner).getByRole('button', { name: /Retry/ });
+      await act(async () => { fireEvent.click(button); });
+      expect(button).toBeEnabled();
+      expect(usePdfProcessingStore.getState().get('file_native')).toMatchObject({
+        stage: 'completed_with_issues', readyModes: ['text', 'image'],
+      });
+      expect(banner).toHaveTextContent(/Could not/);
+    });
+
+    it.each(['en-US', 'zh-CN'] as const)('cancels once, keeps partial progress and resumes on request in %s', async locale => {
+      mockState.locale = locale;
+      const labels = (locale === 'en-US' ? enPdfLocale : zhPdfLocale).toolbar;
+      const progress = { readyModes: ['image'], percent: 38, currentPage: 1, totalPages: 3 };
+      const stop = Promise.withResolvers<boolean>();
+      vi.mocked(cancelPdfProcessing).mockReturnValueOnce(stop.promise);
+      vi.mocked(getPdfProcessingStatus).mockResolvedValue({ ...progress, stage: 'ocr_processing' });
+      const { unmount } = render(<EnhancedPdfViewer resourcePath="/file_part" url="part.pdf" />);
+      const cancel = await screen.findByRole('button', { name: labels.cancel_processing });
+      fireEvent.click(cancel);
+      fireEvent.click(cancel);
+      expect(cancel).toBeDisabled();
+      expect(cancelPdfProcessing).toHaveBeenCalledExactlyOnceWith('file_part');
+      vi.mocked(getPdfProcessingStatus).mockResolvedValue({ ...progress, stage: 'cancelled' });
+      await act(async () => { stop.resolve(true); });
+      expect(screen.getByTestId('pdf-scanned-banner')).toHaveTextContent(labels.processing_cancelled);
+      expect(usePdfProcessingStore.getState().get('file_part')).toMatchObject({ ...progress, stage: 'cancelled' });
+      unmount();
+      usePdfProcessingStore.getState().clear();
+      render(<EnhancedPdfViewer resourcePath="/file_part" url="part.pdf" />);
+      const resume = await screen.findByRole('button', { name: labels.resume_processing });
+      expect(retryPdfProcessing).not.toHaveBeenCalled();
+      vi.mocked(getPdfProcessingStatus).mockResolvedValue({ stage: 'completed', percent: 100, readyModes: ['image', 'ocr'] });
+      await act(async () => { fireEvent.click(resume); });
+      expect(retryPdfProcessing).toHaveBeenCalledExactlyOnceWith('file_part');
+      expect(startPdfProcessing).not.toHaveBeenCalled();
+      expect(screen.queryByTestId('pdf-scanned-banner')).toBeNull();
+    });
+
+    it('retains a completed result when cancellation arrives after the job finishes', async () => {
+      vi.mocked(getPdfProcessingStatus)
+        .mockResolvedValueOnce({ stage: 'ocr_processing', percent: 98, readyModes: ['image'] })
+        .mockResolvedValue({ stage: 'completed', percent: 100, readyModes: ['image', 'ocr'] });
+      vi.mocked(cancelPdfProcessing).mockResolvedValueOnce(false);
+      render(<EnhancedPdfViewer resourcePath="/file_done" url="done.pdf" />);
+      const cancel = await screen.findByRole('button', { name: enPdfLocale.toolbar.cancel_processing });
+      await act(async () => { fireEvent.click(cancel); });
+      expect(usePdfProcessingStore.getState().get('file_done')?.stage).toBe('completed');
+      expect(screen.queryByTestId('pdf-scanned-banner')).toBeNull();
+      expect(mockState.showGlobalNotification).not.toHaveBeenCalled();
+    });
+
+    it('does not show an old cancellation failure in the next PDF', async () => {
+      const stop = Promise.withResolvers<boolean>();
+      vi.mocked(cancelPdfProcessing).mockReturnValueOnce(stop.promise);
+      vi.mocked(getPdfProcessingStatus).mockImplementation(async fileId => ({
+        stage: fileId === 'file_old' ? 'ocr_processing' : 'completed',
+        percent: fileId === 'file_old' ? 1 : 100, readyModes: ['image'],
+      }));
+      const view = render(<EnhancedPdfViewer resourcePath="/file_old" url="old.pdf" />);
+      fireEvent.click(await screen.findByRole('button', { name: enPdfLocale.toolbar.cancel_processing }));
+      view.rerender(<EnhancedPdfViewer resourcePath="/file_new" url="new.pdf" />);
+      await act(async () => { stop.reject(new Error('offline')); });
+      expect(usePdfProcessingStore.getState().get('file_new')?.stage).toBe('completed');
+      expect(screen.queryByTestId('pdf-scanned-banner')).toBeNull();
+      expect(mockState.showGlobalNotification).not.toHaveBeenCalled();
+    });
+
+    it('allows an explicit resume from More after a cancelled job leaves a stale active row', async () => {
+      vi.mocked(getPdfProcessingStatus).mockResolvedValue({
+        stage: 'ocr_processing', percent: 20, currentPage: 0, totalPages: 1, readyModes: ['image'],
+      });
+      render(<EnhancedPdfViewer resourcePath="/file_cancel" url="cancel.pdf" />);
+      await act(async () => {});
+      expect(startPdfProcessing).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+      const button = screen.getByRole('button', { name: 'Resume PDF processing' });
+      vi.mocked(getPdfProcessingStatus).mockResolvedValue({
+        stage: 'completed', percent: 100, readyModes: ['image', 'ocr'],
+      });
+      await act(async () => { fireEvent.click(button); });
+      expect(startPdfProcessing).toHaveBeenCalledExactlyOnceWith('file_cancel');
+      expect(retryPdfProcessing).not.toHaveBeenCalled();
+      expect(screen.queryByTestId('pdf-scanned-banner')).toBeNull();
+    });
+
+    it('ignores late OCR status and retry failures after switching documents', async () => {
+      const old = Promise.withResolvers<Awaited<ReturnType<typeof getPdfProcessingStatus>>>();
+      vi.mocked(getPdfProcessingStatus).mockReturnValueOnce(old.promise).mockResolvedValueOnce({
+        stage: 'completed_with_issues', percent: 100, readyModes: ['text'], error: 'vector_indexing: offline',
+      }).mockResolvedValue({ stage: 'completed', percent: 100, readyModes: ['text'] });
+      const launch = Promise.withResolvers<void>();
+      vi.mocked(retryPdfProcessing).mockReturnValueOnce(launch.promise);
+      const open = (id: string) => <EnhancedPdfViewer resourcePath={'/file_' + id} url={id + '.pdf'} />;
+      const view = render(open('old'));
+      view.rerender(open('partial'));
+      await act(async () => { old.resolve({ stage: 'error', error: 'old', percent: 0, readyModes: [] }); });
+      expect(screen.getByTestId('pdf-scanned-banner')).toHaveTextContent('Search indexing');
+      fireEvent.click(screen.getByRole('button', { name: 'Retry processing' }));
+      view.rerender(open('current'));
+      await act(async () => { launch.reject(new Error('offline')); });
+      expect(screen.queryByTestId('pdf-scanned-banner')).toBeNull();
+      expect(usePdfProcessingStore.getState().get('file_old')).toBeUndefined();
+      expect(usePdfProcessingStore.getState().get('file_current')?.stage).toBe('completed');
+      expect(usePdfProcessingStore.getState().get('file_partial')?.stage).toBe('completed_with_issues');
     });
 
     it('resets scanned-PDF banner on doc switch and load error, and deduplicates search no-text hint', async () => {
@@ -763,6 +1352,28 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
       );
       expect(css).toContain('@container (max-width: 540px)');
       expect(css).toContain('.ds-pdf__highlight-mode-bar');
+    });
+
+    it('does not send a replacement document to the previous page selection target', async () => {
+      const listener = vi.fn();
+      const unsubscribe = addTypedEventListener('pdf-page-refs:content', listener, undefined, 'document');
+      try {
+        const open = (id: string) => <EnhancedPdfViewer url={id} selectionSourceId={id}
+          selectedPages={new Set([1])} />;
+        const { rerender } = render(open('a'));
+        await act(async () => {
+          dispatchTypedEvent('pdf-page-refs:update', {
+            sourceId: 'a', sourceName: 'A.pdf', targetSessionId: 'session-a', selectionId: '1', pages: [1],
+          }, 'document');
+        });
+        expect(listener).toHaveBeenCalledOnce();
+        listener.mockClear();
+        rerender(open('b'));
+        await act(async () => {});
+        expect(listener).not.toHaveBeenCalled();
+      } finally {
+        unsubscribe();
+      }
     });
 
     it('delivers scanned-page OCR text with targetSessionId and selectionId only to the owning chat session', async () => {

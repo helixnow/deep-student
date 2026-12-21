@@ -206,6 +206,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
   | 'updateNode'
   | 'updateNodesBatch'
   | 'addNode'
+  | 'cancelNewNode'
   | 'duplicateNodes'
   | 'deleteNode'
   | 'deleteNodes'
@@ -224,6 +225,20 @@ export const createNodeEditSlice: MindMapSliceCreator<
   | 'outdentNodes'
 > = (set, get, rt) => {
   const { applyMutation } = rt;
+
+  // 新建到首次提交标题是一个编辑动作。以不可变历史对象为键，不跨撤销、重做或换文档。
+  // 额外检查根引用，避免回滚期间发生的 skipHistory 改动。
+  type History = MindMapStoreState['history'];
+  const additions = new WeakMap<History, {
+    nodeId: string;
+    root: MindMapNode;
+    previous: History;
+    autoFoldedParent?: string;
+  }>();
+  const pendingAddition = (state: MindMapStoreState, nodeId: string) => {
+    const added = additions.get(state.history);
+    return added?.nodeId === nodeId && added.root === state.document.root ? added : null;
+  };
 
   const scheduleDeferredInteropReconcile = (expectedMindmapId: string | null) => {
     if (!expectedMindmapId) return;
@@ -248,6 +263,9 @@ export const createNodeEditSlice: MindMapSliceCreator<
       // U5：文本/备注/样式补丁默认按「节点+字段集」合并 history，
       // 连续打字/连点样式不再逐击键占用 undo 步；结构性字段（collapsed 等）不合并
       const patchKeys = Object.keys(patch).sort();
+      const firstTitle = before.editingNodeId === nodeId && patchKeys.length === 1 &&
+        patchKeys[0] === 'text' && pendingAddition(before, nodeId) !== null;
+      if (firstTitle) additions.delete(before.history);
       const autoCoalescible =
         patchKeys.length > 0 &&
         patchKeys.every(
@@ -265,7 +283,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
         if (node && node.id === nodeId) {
           applyPatchToDraftNode(state, node, patch, patchKeys, options?.preserveBlankedRanges);
         }
-      }, { ...options, coalesceKey });
+      }, { ...options, coalesceKey, skipHistory: firstTitle || options?.skipHistory });
 
       const after = get();
       if (!after.mindmapId) return;
@@ -428,6 +446,7 @@ export const createNodeEditSlice: MindMapSliceCreator<
       if (!parentPath) return '';
 
       const newId = `node_${nanoid(10)}`;
+      const autoFoldedParent = rt.autoFoldedNodeIds.has(parentId) ? parentId : undefined;
       const newNode: MindMapNode = {
         id: newId,
         text: '',
@@ -449,7 +468,26 @@ export const createNodeEditSlice: MindMapSliceCreator<
         }
       });
 
+      const after = get();
+      // 连续建点时只保留当前一步，避免先前的历史对象被串联保留。
+      additions.delete(state.history);
+      additions.set(after.history, { nodeId: newId, root: after.document.root, previous: state.history, autoFoldedParent });
       return newId;
+    },
+
+    cancelNewNode: (nodeId) => {
+      const current = get();
+      const added = pendingAddition(current, nodeId);
+      const entry = current.history.past[current.history.past.length - 1];
+      if (!added || !entry) return;
+      additions.delete(current.history);
+      if (added.autoFoldedParent) rt.autoFoldedNodeIds.add(added.autoFoldedParent);
+      applyMutation((state) => {
+        state.document.root = entry.document.root;
+        state.history = added.previous;
+        delete state.measuredNodeHeights[nodeId];
+        rt.restoreUiSnapshot(state, entry);
+      }, { skipHistory: true });
     },
 
     // 复制节点（在原位置后插入深拷贝；全部重新生成 id；单 history 步）

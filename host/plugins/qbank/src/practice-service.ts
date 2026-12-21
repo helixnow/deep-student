@@ -2,7 +2,7 @@
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { rfc3339FromMillis, rfc3339Now } from '../../../platform/storage/time.ts';
 import { parseRfc3339 } from '../../../platform/time/index.ts';
-import { dbJsonEquals, type DbJson } from '../../../platform/util/lossless-json.ts';
+import { dbJsonEquals } from '../../../platform/util/lossless-json.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type {
   CreatePracticeRequest, GeneratedPaper, PaperConfig, PaperConfig__De, PracticeAttempt, PracticeDraft,
@@ -11,6 +11,7 @@ import type {
 import { AppError } from '../../../platform/errors/api.ts';
 import { checkAnswerCorrectness } from './answer-correctness.ts';
 import { chronoRfc3339Error } from './chrono-rfc3339.ts';
+import { practiceSource } from './question-source.ts';
 import { difficultyFrom } from './question-enums.ts';
 import {
   QbankServiceError, requireMastery, submissionMasteryTags, type MasteryRecorder,
@@ -89,6 +90,7 @@ function practiceQuestionSnapshot(question: Question): string {
     question_label: question.question_label,
     content: question.content,
     question_type: question.question_type,
+    tags: question.tags,
     options: question.options,
     answer: question.answer,
     explanation: question.explanation,
@@ -97,24 +99,6 @@ function practiceQuestionSnapshot(question: Question): string {
     source_ref: question.source_ref,
     updated_at: question.updated_at,
   });
-}
-
-// A saved paper owns its original mark. Only write it to the live bank
-// while it still asks the same question. Metadata and later attempts can
-// change updated_at without changing what the learner actually answered.
-function practiceSource(live: Question | null, original: Question | undefined): Question | null {
-  if (!live || !original || original.id !== live.id || original.exam_id !== live.exam_id ||
-      original.content !== live.content || original.question_type !== live.question_type ||
-      original.answer !== live.answer) return null;
-  const imageRefs = (images: Question['images']) => (images ?? []).map(image =>
-    [image.hash || image.id, image.role ?? null]);
-  const inputs = (q: Question) => [
-    (q.options ?? []).map(option => [option.key, option.content]),
-    (q.structured_data ?? null) as DbJson,
-    imageRefs(q.images),
-    (q.materials ?? []).map(material => [material.content, imageRefs(material.images)]),
-  ];
-  return dbJsonEquals(inputs(live), inputs(original)) ? live : null;
 }
 
 function loadDraftOrThrow(db: SqlExecutor, id: string): PracticeDraft {
@@ -334,7 +318,24 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
         outcome: { wrongQuestions, correctQuestionIds, masteryStates } as PracticeSyncOutcome,
       };
     });
-    if (outcome.outcome !== null) syncAfterSubmit(host, outcome.outcome);
+    if (outcome.outcome !== null) {
+      syncAfterSubmit(host, outcome.outcome);
+    } else {
+      // A completed paper can be retried after the profile write failed.
+      // Replay only committed evidence, never scheduling or grading effects.
+      const mastery = host.mastery();
+      if (mastery?.getQbankSubmissionStateWithConn) {
+        for (const result of outcome.attempt.results) {
+          if (!result.submission_id || result.is_correct === null) continue;
+          try {
+            const state = mastery.getQbankSubmissionStateWithConn(host.db, result.submission_id);
+            if (state) mastery.syncLearnerProfile(state);
+          } catch (error) {
+            host.log?.warn(`[qbank] practice mastery sync failed: ${errorText(error)}`);
+          }
+        }
+      }
+    }
     return outcome;
   });
 }
@@ -548,10 +549,10 @@ export function gradePracticeManually(host: PracticeServiceHost, id: string, que
         const original = attempt.questions.find(item => item.id === questionId);
         const live = practiceSource(host.questions.getQuestion(tx, questionId), original);
         const submission = host.questions.getSubmissionById(tx, target.submission_id);
-        if (live === null || submission === null || submission.question_id !== questionId) {
+        if (!original || live === null || submission === null || submission.question_id !== questionId) {
           target.source_available = false;
         } else {
-          const verdict = applyVerdictForPractice(host, tx, live, submission, resolvedCorrect, 'manual');
+          const verdict = applyVerdictForPractice(host, tx, original, submission, resolvedCorrect, 'manual');
           masteryState = verdict.masteryState;
           if (verdict.needsReviewPlan) wrongExamId = live.exam_id;
           else if (verdict.shouldAdvanceReviewPlan) advanceReviewPlan = true;
@@ -619,7 +620,7 @@ export function applyPracticeVerdict(host: PracticeServiceHost, tx: import('../.
     const submission = host.questions.getSubmissionById(sp, submissionId);
     if (submission === null || submission.question_id !== original.id) return { outcome: null, sourceAvailable: false };
     return {
-      outcome: applyVerdictForPractice(host, sp, live, submission, correct, 'ai'),
+      outcome: applyVerdictForPractice(host, sp, original, submission, correct, 'ai'),
       sourceAvailable: true,
     };
   });
@@ -631,8 +632,12 @@ function applyVerdictForPractice(host: PracticeServiceHost, tx: SqlExecutor, que
   } {
   const outcome = host.questions.applySubmissionVerdict(tx, question.id, submission.id,
     correct, method, now());
-  if (!outcome.changed) return { masteryState: null, needsReviewPlan: false, shouldAdvanceReviewPlan: false };
+  if (!outcome.changed) return {
+    masteryState: host.mastery()?.getQbankSubmissionStateWithConn?.(tx, submission.id) ?? null,
+    needsReviewPlan: false, shouldAdvanceReviewPlan: false,
+  };
   const mastery = requireMastery(host);
+  // Older submission JSON omitted tags. In practice the attempt also owns a frozen question.
   const tags = submissionMasteryTags(host.questions, tx, submission.id, question);
   const masteryState = submission.is_correct === null
     ? mastery.recordQbankAnswerWithConn(tx, submission.id, question.id, tags, correct)

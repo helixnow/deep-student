@@ -63,7 +63,7 @@ export interface NotesSearchOverlayProps {
   /** Called after a result is chosen. Resolve when the resource has been opened. */
   onOpenResource: (
     resource: DstuNode,
-    context: { mode: NotesSearchMode; query: string; match?: NotesFindMatch },
+    context: { mode: NotesSearchMode; query: string; match?: NotesFindMatch; newTab?: boolean },
   ) => void | Promise<void>;
   /** Closes the overlay. */
   onClose: () => void;
@@ -79,7 +79,7 @@ export interface NotesSearchOverlayProps {
   resourceTypes?: readonly DstuNodeType[];
   /** Extra DSTU search constraints, such as a folder filter. Types and limit stay owned here. */
   searchOptions?: Omit<DstuListOptions, 'types' | 'limit'>;
-  /** Maximum number of visible results. */
+  /** Page size for each result group; title matches cannot exhaust the content budget. */
   maxResults?: number;
   /** Full-text request debounce interval. Set to zero for immediate search. */
   searchDebounceMs?: number;
@@ -262,7 +262,7 @@ const NoteMatchPreviews: React.FC<{
   path: string;
   query: string;
   disabled: boolean;
-  onChoose: (match: NotesFindMatch) => void;
+  onChoose: (match: NotesFindMatch, newTab: boolean) => void;
 }> = ({ path, query, disabled, onChoose }) => {
   const { t } = useTranslation('workbench');
   const [content, setContent] = useState<string>();
@@ -318,7 +318,7 @@ const NoteMatchPreviews: React.FC<{
         return (
           <DsButton key={position} variant="ghost" size="sm" disabled={disabled}
             className="notes-search-match-preview"
-            onClick={() => onChoose({ index, before, after })}>
+            onClick={event => onChoose({ index, before, after }, event.ctrlKey || event.metaKey)}>
             <span className="notes-search-match-index">{index + 1}</span>
             <span>{before}<mark className="nso-hl">{text.slice(position, end)}</mark>{after}</span>
           </DsButton>
@@ -360,7 +360,8 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   const [searchError, setSearchError] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const [isOpening, setIsOpening] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [activeKey, setActiveKey] = useState<string>();
+  const [contentScope, setContentScope] = useState<string>();
   const [expandedNote, setExpandedNote] = useState<string>();
   const [searchAttempt, setSearchAttempt] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -443,15 +444,28 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     resources,
     visibleResultLimit,
   ]);
-  // Keep title / path matches synchronous. Only fall back to the index for
-  // a real text query with no local match, never for recents or filters alone.
-  const contentFallback = activeMode === 'quick-open' && !!highlightQuery.trim() && quickOpenResults.length === 0;
-  const searchContent = activeMode === 'full-text' || contentFallback;
-  const displayedResults = searchContent ? fullTextResults : quickOpenResults;
-  const hasMoreResults = searchContent ? fullTextHasMore : quickOpenHasMore;
+  // A real text query always searches the index. Keep title hits synchronous,
+  // and never spend the body-match budget on the same resources twice.
+  const combinedSearch = activeMode === 'quick-open' && !!highlightQuery.trim();
+  const searchContent = activeMode === 'full-text' || combinedSearch;
+  const searchScope = JSON.stringify([activeMode, query, resourceTypes, searchOptions]);
+  const titleCount = activeMode === 'quick-open' ? quickOpenResults.length : 0;
+  const displayedResults = useMemo(() => {
+    const local = activeMode === 'quick-open' ? quickOpenResults : [];
+    if (!searchContent || contentScope !== searchScope) return local;
+    if (!combinedSearch) return fullTextResults;
+    const keys = new Set(local.map(resourceKey));
+    return [...local, ...fullTextResults.filter(item => !keys.has(resourceKey(item)))];
+  }, [activeMode, quickOpenResults, combinedSearch, contentScope, searchScope, fullTextResults, searchContent]);
+  const hasMoreResults = (activeMode === 'quick-open' && quickOpenHasMore)
+    || (searchContent && contentScope === searchScope && fullTextHasMore);
   const showRecentGroups = activeMode === 'quick-open' && recentCount > 0;
-  const hasResultList = displayedResults.length > 0 && !searchError;
+  const hasResultList = displayedResults.length > 0;
   const listId = `${overlayId}-notes-search-results`;
+  // Preserve keyboard selection through pagination and reordering. If that
+  // result disappeared, do not let Enter silently open a different row.
+  const activeIndex = activeKey === undefined ? 0
+    : displayedResults.findIndex(item => resourceKey(item) === activeKey);
   const activeResult = displayedResults[activeIndex] ?? null;
   const activeDescendantId = activeResult
     ? `${overlayId}-notes-search-result-${activeIndex}`
@@ -483,7 +497,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
       setSearchError(null);
       setOpenError(null);
       setIsOpening(false);
-      setActiveIndex(0);
+      setActiveKey(undefined);
     }
     if (!open && wasOpenRef.current) {
       searchSequenceRef.current += 1;
@@ -520,14 +534,16 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
   }, [open]);
 
   useEffect(() => {
-    setActiveIndex(0);
+    setActiveKey(undefined);
     setPageCount(1);
     setExpandedNote(undefined);
   }, [activeMode, query, open]);
 
   useEffect(() => {
-    setActiveIndex((current) => Math.min(current, Math.max(0, displayedResults.length - 1)));
-  }, [displayedResults.length]);
+    // Anchor even the initial highlight to its resource. A late workspace
+    // refresh can insert a higher-ranked title or delete the first result.
+    if (open && activeKey === undefined && activeResult) setActiveKey(resourceKey(activeResult));
+  }, [open, activeKey, activeResult]);
 
   const lastFullTextKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -559,9 +575,10 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     setSearchError(null);
     // Do not leave an old query actionable while the next request is pending.
     // 「加载更多」（仅可见页数变化）保留现有结果，避免列表闪空。
-    const queryKey = query;
+    const queryKey = searchScope;
     if (lastFullTextKeyRef.current !== queryKey) {
       lastFullTextKeyRef.current = queryKey;
+      setContentScope(undefined);
       setFullTextResults([]);
       setFullTextHasMore(false);
     }
@@ -612,13 +629,20 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
           )
             ? Array.from(resourcesByKeyRef.current.values())
             : result.value;
+          const text = normalized(textQuery);
+          const candidates = combinedSearch ? candidateNodes.filter(node => {
+            const local = resourcesByKeyRef.current.get(resourceKey(node));
+            return !local || matchesQuickOpen(local, text) === null
+              || !resourceMatchesOperators(local, { tags: queryTags, paths: queryPaths, props: queryProps });
+          }) : candidateNodes;
           const limited = getAllowedFullTextResults(
-            candidateNodes,
+            candidates,
             allowedTypes,
             visibleResultLimit,
             { tags: filterTags, paths: queryPaths, props: queryProps },
             resourcesByKeyRef.current,
           );
+          setContentScope(queryKey);
           setFullTextResults(limited.results);
           // 后端可能还有未取回的匹配：取满 fetchLimit 也视为「可能有更多」
           setFullTextHasMore(limited.hasMore || result.value.length >= fetchLimit);
@@ -636,8 +660,13 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
       })();
     }, Math.max(0, searchDebounceMs));
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      searchSequenceRef.current += 1;
+    };
   }, [
+    combinedSearch,
+    searchScope,
     searchContent,
     allowedTypes,
     open,
@@ -655,15 +684,16 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     document.getElementById(activeDescendantId ?? '')?.scrollIntoView({ block: 'nearest' });
   }, [activeDescendantId, activeResult, open]);
 
-  const openResult = useCallback(async (resource: DstuNode, match?: NotesFindMatch) => {
+  const openResult = useCallback(async (resource: DstuNode, match?: NotesFindMatch, newTab = false) => {
     if (isOpening) return;
     setIsOpening(true);
     setOpenError(null);
     try {
-      await onOpenResource(resource, { mode: searchContent ? 'full-text' : 'quick-open', query: highlightQuery,
-        ...(match && { match }) });
-      // The destination editor owns focus after a successful open.
-      restoreFocusRef.current = false;
+      const bodyHit = !!match || activeMode === 'full-text' || !quickOpenResults.includes(resource);
+      await onOpenResource(resource, { mode: bodyHit ? 'full-text' : 'quick-open', query: highlightQuery,
+        ...(match && { match }), ...(newTab && { newTab: true }) });
+      // A background tab leaves focus in the original editor.
+      restoreFocusRef.current = newTab;
       // `onClose` normally unmounts the overlay. Clear this first so a host
       // that deliberately keeps it mounted does not leave every result disabled.
       setIsOpening(false);
@@ -675,17 +705,23 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
       ));
       setIsOpening(false);
     }
-  }, [searchContent, highlightQuery, isOpening, onClose, onOpenResource, t]);
+  }, [activeMode, quickOpenResults, highlightQuery, isOpening, onClose, onOpenResource, t]);
 
   const moveActiveResult = useCallback((direction: 1 | -1) => {
     if (displayedResults.length === 0) return;
-    setActiveIndex((current) => (
-      (current + direction + displayedResults.length) % displayedResults.length
-    ));
-  }, [displayedResults.length]);
+    const next = activeIndex < 0 ? (direction === 1 ? 0 : displayedResults.length - 1)
+      : (activeIndex + direction + displayedResults.length) % displayedResults.length;
+    setActiveKey(resourceKey(displayedResults[next]));
+  }, [activeIndex, displayedResults]);
 
   const onInputKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.defaultPrevented || imeGuard.shouldIgnoreKeyEvent(event) || !hasResultList) return;
+    if (event.defaultPrevented || imeGuard.shouldIgnoreKeyEvent(event)) return;
+    if (event.key === 'Enter' && (!activeResult || isOpening || event.repeat || event.currentTarget.value !== query)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (!hasResultList) return;
     if (event.altKey && event.key === 'ArrowDown' && activeResult?.type === 'note' && searchContent && highlightQuery.trim()) {
       event.preventDefault();
       event.stopPropagation();
@@ -708,9 +744,9 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     if (event.key === 'Enter' && activeResult) {
       event.preventDefault();
       event.stopPropagation();
-      void openResult(activeResult);
+      void openResult(activeResult, undefined, event.ctrlKey || event.metaKey);
     }
-  }, [activeResult, activeIndex, hasResultList, imeGuard, moveActiveResult, openResult, searchContent, highlightQuery]);
+  }, [activeResult, activeIndex, hasResultList, isOpening, query, imeGuard, moveActiveResult, openResult, searchContent, highlightQuery]);
 
   // 无遮罩悬浮面板：不做 Tab 焦点陷阱，仅保留 Escape 关闭与 Ctrl+Tab 切模式
   const onPanelKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -948,7 +984,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
               {t('notesWorkspace.searchOverlay.opening', 'Opening resource…')}
             </span>
           )}
-          {isSearching && (
+          {isSearching && !hasResultList && (
             <span>
               <CircleNotch className="notes-search-overlay-spinner" size={14} aria-hidden="true" />
               {t('notesWorkspace.searchOverlay.searching', 'Searching...')}
@@ -960,18 +996,11 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
         </div>
 
         {openError && <div className="notes-search-overlay-open-error" role="alert">{openError}</div>}
-        {searchError ? (
-          <div className="notes-search-overlay-message" role="alert">
-            <span>{searchError}</span>
-            <DsButton variant="outline" size="sm" onClick={() => setSearchAttempt((attempt) => attempt + 1)}>
-              {t('notesWorkspace.searchOverlay.retry', 'Retry')}
-            </DsButton>
-          </div>
-        ) : displayedResults.length > 0 ? (
+        {displayedResults.length > 0 ? (
           <ScrollArea className="notes-search-overlay-results-scroll">
             <ul id={listId} className="notes-search-overlay-results" role="listbox" aria-label={searchTitle}>
               {displayedResults.map((resource, index) => {
-                const snippet = searchContent
+                const snippet = index >= titleCount
                   ? stripNotesSearchSnippet(resource.metadata?.snippet)
                   : null;
                 const excerpt = searchExcerpt(snippet, highlightQuery);
@@ -982,7 +1011,9 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                   : t('notesWorkspace.searchOverlay.expandMatches', 'Show matches in this note');
                 const selected = index === activeIndex;
                 const crumbs = pathSegments(resource);
-                const groupLabel = contentFallback && index === 0
+                const groupLabel = combinedSearch && index === 0 && titleCount > 0
+                  ? t('notesWorkspace.searchOverlay.titleGroup', 'Titles and paths')
+                  : combinedSearch && index === titleCount
                   ? t('notesWorkspace.searchOverlay.bodyGroup', 'Content matches')
                   : showRecentGroups && index === 0
                   ? t('notesWorkspace.searchOverlay.recentGroup', 'Recently opened')
@@ -1011,8 +1042,8 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                         draggable={!isOpening}
                         onDragStart={(event) => onResultDragStart(event, resource)}
                         onDragEnd={onResultDragEnd}
-                        onMouseMove={() => setActiveIndex(index)}
-                        onClick={() => void openResult(resource)}
+                        onMouseMove={() => setActiveKey(resourceKey(resource))}
+                        onClick={event => void openResult(resource, undefined, event.ctrlKey || event.metaKey)}
                       >
                     <span className="notes-search-overlay-result-icon"><ResourceIcon type={resource.type} /></span>
                     <span className="notes-search-overlay-result-main">
@@ -1058,18 +1089,18 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                           aria-expanded={previewOpen}
                           title={previewLabel}
                           onClick={() => {
-                            setActiveIndex(index);
+                            setActiveKey(resourceKey(resource));
                             setExpandedNote(previewOpen ? undefined : resource.id);
                           }}>
                           <CaretRight size={16} aria-hidden="true" />
                         </DsButton>
                       )}
                       {previewOpen && <NoteMatchPreviews
-                        key={resource.path}
+                        key={JSON.stringify([resource.path, searchScope])}
                         path={resource.path}
                         query={highlightQuery}
                         disabled={isOpening}
-                        onChoose={match => void openResult(resource, match)}
+                        onChoose={(match, newTab) => void openResult(resource, match, newTab)}
                       />}
                     </li>
                   </React.Fragment>
@@ -1093,7 +1124,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
               </div>
             )}
           </ScrollArea>
-        ) : isSearching ? (
+        ) : searchError ? null : isSearching ? (
           <div className="notes-search-overlay-skeleton" aria-hidden="true">
             {[0, 1, 2].map((row) => (
               <div key={row} className="notes-search-overlay-skeleton-row">
@@ -1115,14 +1146,23 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
             </span>
           </div>
         ) : null}
+        {searchError && (
+          <div className="notes-search-overlay-message" role="alert">
+            <span>{searchError}</span>
+            <DsButton variant="outline" size="sm" onClick={() => setSearchAttempt((attempt) => attempt + 1)}>
+              {t('notesWorkspace.searchOverlay.retry', 'Retry')}
+            </DsButton>
+          </div>
+        )}
       </div>
 
       <div className="notes-search-overlay-footer">
-        <span>{searchContent && activeResult?.type === 'note' && highlightQuery.trim()
+        <span title={t('notesWorkspace.searchOverlay.backgroundHint', 'Ctrl/⌘ + click to open in a background tab')}>{searchContent && activeResult?.type === 'note' && highlightQuery.trim()
           ? t('notesWorkspace.searchOverlay.previewHint', '↑↓ Select · Alt+↓ Preview · Enter Open · Esc Back')
           : t('notesWorkspace.searchOverlay.keyboardHint', 'Up/Down to select, Enter to open, Esc to close')}</span>
         {hasResultList && (
-          <span>
+          <span className="notes-search-overlay-count" aria-live="polite">
+            {isSearching && <CircleNotch className="notes-search-overlay-spinner" size={14} aria-label={t('notesWorkspace.searchOverlay.searching', 'Searching...')} />}
             {hasMoreResults
               ? t('notesWorkspace.searchOverlay.resultCountMore', {
                 count: displayedResults.length,

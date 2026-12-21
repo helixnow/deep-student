@@ -14,6 +14,7 @@ import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { CaretDown, ClockCounterClockwise, Globe } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import {
   AppMenu,
   AppMenuTrigger,
@@ -184,7 +185,7 @@ export const LanguageSelect: React.FC<LanguageSelectProps> = ({
   // 搜索框内直接回车：等价于点击第一条匹配项（复用 AppMenuItem 的选中+关闭路径）
   const handleContentKeyDown = React.useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
-      if (event.key !== 'Enter') return;
+      if (event.key !== 'Enter' || isComposingKeyEvent(event)) return;
       if (!(event.target instanceof HTMLInputElement)) return;
       event.preventDefault();
       const firstItem = event.currentTarget.querySelector<HTMLElement>(

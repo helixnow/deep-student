@@ -1,9 +1,10 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, opendir, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { mkdir, opendir, readFile, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { getSystemErrorMap } from 'node:util';
 import { CommandError } from '../../../kernel/api.ts';
 import type { PathsService } from '../../../platform/paths/api.ts';
+import { retryRename } from '../../../platform/paths/rename-retry.ts';
 import type { SkillDirectoryEntry, SkillFileContent, SkillPackageFileEntry } from '../api.ts';
 
 export function buildAllowedSkillsBases(home: string | null, data: string | null, appData: string | null, current: string | null, mobile: boolean): string[] {
@@ -56,7 +57,7 @@ function join(base: string, child: string): string {
 
 // Portable envelopes (`errors-core.ts`) are re-exported so existing desktop imports keep working.
 export { debugPath, fail } from './errors-core.ts';
-import { debugPath, fail } from './errors-core.ts';
+import { debugPath, fail, skillFileChanged } from './errors-core.ts';
 
 export function ioMessage(error: unknown): string {
   const value = error as NodeJS.ErrnoException;
@@ -69,7 +70,10 @@ export function ioMessage(error: unknown): string {
 
 async function io<T>(operation: () => Promise<T>, message: string): Promise<T> {
   try { return await operation(); }
-  catch (error) { return fail('IO_ERROR', `${message}: ${ioMessage(error)}`); }
+  catch (error) {
+    if (error instanceof CommandError) throw error;
+    return fail('IO_ERROR', `${message}: ${ioMessage(error)}`);
+  }
 }
 
 function metadata(value: string) {
@@ -148,7 +152,11 @@ export class SkillFiles {
     return existsSync(value);
   }
 
-  validatePath(value: string): void {
+  validatePath(value: string): string {
+    return this.resolveAllowedPath(value).target;
+  }
+
+  private resolveAllowedPath(value: string): { target: string; base: string } {
     const bases = this.getAllowedSkillsBases();
     if (!bases.length) fail('IO_ERROR', 'Cannot determine allowed skills directories');
     let canonical: string;
@@ -169,7 +177,7 @@ export class SkillFiles {
         try { canonicalBase = stripVerbatimPrefix(realpathSync(base)); }
         catch { continue; }
       } else canonicalBase = canonicalizeViaExistingAncestor(base);
-      if (within(canonical, canonicalBase)) return;
+      if (within(canonical, canonicalBase)) return { target: canonical, base: canonicalBase };
     }
     this.warn(`路径遍历检测: ${debugPath(value)} 不在允许的目录范围内`);
     fail('INVALID_INPUT', `Path traversal detected: ${debugPath(value)} is not within allowed skills directories. Allowed bases: [${bases.map(debugPath).join(', ')}]`);
@@ -248,15 +256,48 @@ export class SkillFiles {
     return { content, path: value };
   }
 
-  validateExistingFile(value: string): void {
-    this.validatePath(value);
+  validateExistingFile(value: string) {
+    const resolved = this.resolveAllowedPath(value);
     if (!existsSync(value)) fail('RESOURCE_NOT_FOUND', `File not found: ${debugPath(value)}`);
     if (!metadata(value)?.isFile()) fail('INVALID_INPUT', `Path is not a file: ${debugPath(value)}`);
+    return resolved;
   }
 
   validateFileSize(content: string): void {
     const size = Buffer.byteLength(content);
     if (size > 2 * 1024 * 1024) fail('INVALID_INPUT', `Skill file too large (${size} bytes > ${2 * 1024 * 1024} bytes)`);
+  }
+
+  // Package listings include hidden files (and contribute to the trust fingerprint),
+  // but exclude hidden directories. Keep the unfinished file out of both listings.
+  private async stageFile(
+    parent: string, content: string, options: { newDirectory: string } | { mode: number },
+    publish: (directory: string, file: string) => void,
+  ): Promise<void> {
+    const directory = join(parent, `.skill.staging-${globalThis.crypto.randomUUID()}`);
+    const file = join(directory, 'SKILL.md');
+    if ('newDirectory' in options) {
+      await io(() => mkdir(directory), `Failed to create skill directory ${debugPath(options.newDirectory)}`);
+    } else await mkdir(directory, { mode: 0o700 });
+    let unpublished = false;
+    try {
+      const handle = await fs.promises.open(file, 'wx', 'mode' in options ? 0o600 : 0o666);
+      unpublished = true;
+      try {
+        await handle.writeFile(content);
+        if ('mode' in options && process.platform !== 'win32') await handle.chmod(options.mode);
+        await handle.sync();
+      } finally { await handle.close(); }
+      // Check the destination again on each Windows retry. Don't yield between
+      // that check and rename within a host.
+      await retryRename(process.platform, async () => publish(directory, file));
+      unpublished = false;
+    } finally {
+      try {
+        if (unpublished) await rm(file, { force: true });
+        if (existsSync(directory)) await rmdir(directory);
+      } catch (error) { this.warn(`Could not remove skill staging files: ${ioMessage(error)}`); }
+    }
   }
 
   async create(basePath: string, skillId: string, content: string): Promise<SkillFileContent> {
@@ -269,16 +310,48 @@ export class SkillFiles {
     this.validatePath(file);
     if (existsSync(dir)) fail('INVALID_INPUT', `Skill directory already exists: ${debugPath(dir)}`);
     if (!existsSync(base)) await io(() => mkdir(base, { recursive: true }), `Failed to create base directory ${debugPath(base)}`);
-    await io(() => mkdir(dir), `Failed to create skill directory ${debugPath(dir)}`);
-    await io(() => writeFile(file, content), `Failed to write skill file ${debugPath(file)}`);
+    const parent = this.validatePath(base);
+    const destination = join(parent, skillId);
+    await io(() => this.stageFile(parent, content, { newDirectory: dir }, directory => {
+      if (lstatSync(destination, { throwIfNoEntry: false })) fail('INVALID_INPUT', `Skill directory already exists: ${debugPath(dir)}`);
+      fs.renameSync(directory, destination);
+    }), `Failed to write skill file ${debugPath(file)}`);
     return { content, path: file };
   }
 
-  async update(raw: string, content: string): Promise<SkillFileContent> {
+  async update(raw: string, content: string, expectedContent?: string): Promise<SkillFileContent> {
     this.validateFileSize(content);
     const value = this.expandPath(raw);
-    this.validateExistingFile(value);
-    await io(() => writeFile(value, content), `Failed to write file ${debugPath(value)}`);
+    // Write through a permitted symlink as before, keeping the link itself intact.
+    const { target, base } = this.validateExistingFile(value);
+    await io(async () => {
+      accessSync(target, constants.W_OK);
+      const initial = statSync(target, { bigint: true });
+      // Cover edits between the editor's read and command dispatch. Compare the
+      // complete source, including the BOM, line endings and unparsed frontmatter.
+      if (expectedContent !== undefined) {
+        const expected = Buffer.from(expectedContent);
+        if (initial.size !== BigInt(expected.length) || !(await readFile(target)).equals(expected)) {
+          skillFileChanged();
+        }
+      }
+      // Keep pending drafts outside a package that can itself be renamed.
+      // A mounted or independently writable package needs a local rename.
+      let parent = statSync(base, { bigint: true }).dev === initial.dev ? base : path.dirname(target);
+      try { accessSync(parent, constants.W_OK); }
+      catch { parent = path.dirname(target); }
+      await this.stageFile(parent, content, { mode: Number(initial.mode & 0o777n) }, (_, file) => {
+        // A different host or editor may have moved or updated the file while
+        // we read the original or flushed the replacement.
+        const current = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+        if (!current || current.dev !== initial.dev || current.ino !== initial.ino
+          || current.size !== initial.size || current.mtimeNs !== initial.mtimeNs
+          || current.ctimeNs !== initial.ctimeNs || stripVerbatimPrefix(realpathSync(value)) !== target) {
+          skillFileChanged();
+        }
+        fs.renameSync(file, target);
+      });
+    }, `Failed to write file ${debugPath(value)}`);
     return { content, path: value };
   }
 

@@ -152,7 +152,7 @@ class SkillsService extends Service implements AgentSkillsService {
   listPackageFiles(path: string) { return this._files.listPackageFiles(path); }
   readFile(path: string) { return this._files.readFile(path); }
   create(basePath: string, skillId: string, content: string) { return this._files.create(basePath, skillId, content); }
-  update(path: string, content: string) { return this._files.update(path, content); }
+  update(path: string, content: string, expectedContent?: string) { return this._files.update(path, content, expectedContent); }
   delete(path: string) { return this._files.delete(path); }
   importZip(zipPath: string, basePath: string, overwrite: boolean, dryRun: boolean | null | undefined): Promise<SkillImportZipResult> {
     return this._packages.importZip(zipPath, basePath, overwrite, dryRun);
@@ -341,7 +341,7 @@ export default definePlugin({
     ctx.commands.register<Commands['skill_create']['args'], Commands['skill_create']['result']>(
       'skill_create', ({ basePath, skillId, content }) => skills.create(basePath, skillId, content));
     ctx.commands.register<Commands['skill_update']['args'], Commands['skill_update']['result']>(
-      'skill_update', ({ path, content }) => skills.update(path, content));
+      'skill_update', ({ path, content, expectedContent }) => skills.update(path, content, expectedContent ?? undefined));
     ctx.commands.register<Commands['skill_delete']['args'], Commands['skill_delete']['result']>(
       'skill_delete', ({ path }) => skills.delete(path));
     ctx.commands.register<Commands['skill_import_zip']['args'], Commands['skill_import_zip']['result']>(

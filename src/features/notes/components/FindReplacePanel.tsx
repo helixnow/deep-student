@@ -16,11 +16,13 @@ import type { Node as ProseNode } from '@milkdown/prose/model';
 import type { FullDocumentSearchApi, FullDocumentSnapshot } from '../fullDocument';
 import type { NotesFindMatch } from '@/events/notesFindQuery';
 import { revealToggleAtPosition } from '@/components/crepe/plugins/toggle/view';
+import { revealCalloutsAtPosition } from '@/components/crepe/plugins/callout/view';
 import {
   setSearchHighlight,
   collectSearchMatches,
   collectSearchMatchesAsync,
   replaceAllSearchMatches,
+  isCompleteSearchMatch,
   compileSearchRegex,
   type SearchMatch,
   type SearchOptions,
@@ -93,13 +95,17 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   const [isClosing, setIsClosing] = useState(false);
   const replacedDocRef = useRef<ProseNode | null>(null);
   const [replaceFeedback, setReplaceFeedback] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [replacing, setReplacing] = useState(false);
+  const busy = searching || replacing;
   const [searchError, setSearchError] = useState<string | null>(null);
   const [documentTick, setDocumentTick] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
   const resultsRef = useRef<{ doc: ProseNode; matches: SearchMatch[]; baseline?: FullDocumentSnapshot } | null>(null);
   const restoreFoldsRef = useRef<() => void>(() => {});
-  const replacingRef = useRef(false);
+  const replacingRef = useRef<symbol | null>(null);
+  const composingRef = useRef(false);
+  const afterReplacementRef = useRef<number | null>(null);
 
   const findInputRef = useRef<HTMLInputElement>(null);
   const scopeHintId = useId();
@@ -114,20 +120,36 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   const lastActiveFromRef = useRef<number | null>(null);
   const pendingMatch = useRef(initialMatch);
 
+  /**
+   * C5：本面板是否拥有全局输入所有权。隐藏/保活的标签实例、非活动分屏
+   * 不应消费 F3 / Cmd-Ctrl+F / Android 返回键；仅当前可见且激活的 pane 响应。
+   */
+  const ownsGlobalInput = useCallback((): boolean => {
+    const el = rootRef.current;
+    if (!el?.isConnected) return false;
+    if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    if (window.getComputedStyle(el).visibility === 'hidden') {
+      return false;
+    }
+    const pane = el.closest('[data-notes-pane]');
+    if (pane && pane.getAttribute('data-focused') === 'false') return false;
+    return true;
+  }, []);
+
   // Focus input on mount
   useEffect(() => {
-    if (readFirst) return;
+    if (readFirst || !ownsGlobalInput()) return;
     findInputRef.current?.focus();
     findInputRef.current?.select();
-  }, [readFirst]);
+  }, [readFirst, ownsGlobalInput]);
 
   // 外部触发重新聚焦（面板已开时宿主再次 Cmd/Ctrl+F）
   useEffect(() => {
-    if (focusSignal === undefined) return;
+    if (focusSignal === undefined || !ownsGlobalInput()) return;
     const input = findInputRef.current;
     input?.focus();
     input?.select();
-  }, [focusSignal]);
+  }, [focusSignal, ownsGlobalInput]);
 
   useEffect(() => {
     pendingMatch.current = initialMatch;
@@ -139,27 +161,24 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
     }
   }, [initialQuery, initialMatch]);
 
+  // A pending persistence result belongs to the editor that applied it.
+  useEffect(() => {
+    setReplacing(false);
+    setReplaceFeedback(null);
+    setSearchError(null);
+    lastActiveFromRef.current = null;
+    afterReplacementRef.current = null;
+    return () => {
+      replacingRef.current = null;
+      replacedDocRef.current = null;
+      if (feedbackTimerRef.current !== null) window.clearTimeout(feedbackTimerRef.current);
+    };
+  }, [editorApi]);
+
   // 进入只读时收起替换区
   useEffect(() => {
     if (readOnly) setIsReplaceMode(false);
   }, [readOnly]);
-
-  /**
-   * C5：本面板是否拥有全局输入所有权。隐藏/保活的标签实例、非活动分屏
-   * 不应消费 F3 / Cmd-Ctrl+F / Android 返回键；仅当前可见且激活的 pane 响应。
-   */
-  const ownsGlobalInput = useCallback((): boolean => {
-    const el = rootRef.current;
-    if (!el) return true;
-    if (!el.isConnected) return false;
-    if (el.closest('[hidden]') || el.closest('[aria-hidden="true"]')) return false;
-    if (typeof window !== 'undefined' && window.getComputedStyle(el).visibility === 'hidden') {
-      return false;
-    }
-    const pane = el.closest('[data-notes-pane]');
-    if (pane && pane.getAttribute('data-focused') === 'false') return false;
-    return true;
-  }, []);
 
   const requestClose = useCallback(() => {
     abortRef.current?.abort();
@@ -222,7 +241,8 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
     let view: EditorView | null = null;
     try {
       crepe.editor.action((ctx) => {
-        view = ctx.get(editorViewCtx);
+        const current = ctx.get(editorViewCtx);
+        if (!current.isDestroyed) view = current;
       });
     } catch {
       return null;
@@ -267,30 +287,9 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       const el = domInfo.node instanceof HTMLElement
         ? domInfo.node
         : domInfo.node.parentElement;
-      const restores: Array<() => void> = [revealToggleAtPosition(view, match.from)];
-      let ancestor = el;
-      while (ancestor && ancestor !== view.dom) {
-        if (ancestor.matches('.crepe-callout')) {
-          const fold = ancestor;
-          const attrs = ['data-callout-collapsed'];
-          for (const name of attrs) {
-            const value = fold.getAttribute(name);
-            restores.push(() => value === null ? fold.removeAttribute(name) : fold.setAttribute(name, value));
-          }
-          fold.setAttribute('data-callout-collapsed', 'false');
-          fold.querySelectorAll<HTMLElement>(':scope > .crepe-callout__body, :scope > .crepe-callout__header button[aria-expanded]').forEach((body) => {
-            for (const name of ['inert', 'aria-hidden', 'aria-expanded']) {
-              const value = body.getAttribute(name);
-              restores.push(() => value === null ? body.removeAttribute(name) : body.setAttribute(name, value));
-            }
-            body.removeAttribute('inert');
-            if (body.hasAttribute('aria-hidden')) body.setAttribute('aria-hidden', 'false');
-            if (body.hasAttribute('aria-expanded')) body.setAttribute('aria-expanded', 'true');
-          });
-        }
-        ancestor = ancestor.parentElement;
-      }
-      restoreFoldsRef.current = () => restores.reverse().forEach((restore) => restore());
+      const releaseToggle = revealToggleAtPosition(view, match.from);
+      const releaseCallouts = revealCalloutsAtPosition(view, match.from);
+      restoreFoldsRef.current = () => { releaseCallouts(); releaseToggle(); };
       const target = view.dom?.querySelector<HTMLElement>('.notes-search-match--active') ?? el;
       if (target && onRevealMatch?.(target)) return;
       target?.scrollIntoView({
@@ -315,17 +314,18 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
     resultsRef.current = null;
     setMatchCount(0);
     syncHighlight('', 0);
+    scrollToMatch(undefined);
     const run = async () => {
       const api = editorApi as FullDocumentSearchApi | null;
-      if (!api || !findText || regexInvalid) { setBusy(false); return; }
-      setBusy(true);
+      if (!api || !findText || regexInvalid || isClosing) { setSearching(false); return; }
+      setSearching(true);
       if (api.isDocumentWindowed?.()) {
         if (!api.materializeFullDocument) throw new Error('full_document_unavailable');
         await api.materializeFullDocument(controller.signal);
       }
       if (controller.signal.aborted) return;
       const view = getView();
-      if (!view) { setBusy(false); return; }
+      if (!view) { setSearching(false); return; }
       const doc = view.state.doc;
       const baseline = api.getFullDocument?.();
       const matches = useRegex
@@ -333,25 +333,27 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         : collectSearchMatches(doc, findText, options);
       if (controller.signal.aborted || view.state.doc !== doc) return;
       resultsRef.current = { doc, matches, baseline };
-      const anchor = lastActiveFromRef.current;
+      const afterReplacement = afterReplacementRef.current;
+      afterReplacementRef.current = null;
+      const anchor = afterReplacement ?? lastActiveFromRef.current;
       const nearest = anchor === null ? 0 : matches.findIndex((m) => m.from >= anchor);
       const preview = pendingMatch.current;
       const usePreview = preview && findText === initialQuery && !useRegex && !wholeWord && !caseSensitive;
       const index = usePreview ? resolvePreviewMatch(doc, matches, preview)
-        : nearest < 0 ? Math.max(0, matches.length - 1) : nearest;
+        : nearest >= 0 ? nearest : afterReplacement !== null ? 0 : Math.max(0, matches.length - 1);
       if (usePreview && matches.length > 0) pendingMatch.current = undefined;
       syncHighlight(findText, index, options);
       scrollToMatch(matches[index]);
-      setBusy(false);
+      setSearching(false);
     };
     void run().catch((error) => {
       if (controller.signal.aborted) return;
-      setBusy(false);
+      setSearching(false);
       setSearchError(getErrorMessage(error));
     });
     return () => controller.abort();
   }, [findText, caseSensitive, wholeWord, useRegex, getView, syncHighlight, scrollToMatch,
-    documentTick, editorApi, regexInvalid, initialMatch, initialQuery]);
+    documentTick, editorApi, regexInvalid, initialMatch, initialQuery, isClosing]);
 
   useEffect(() => {
     const view = getView();
@@ -406,6 +408,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
     const result = resultsRef.current;
     const matches = result?.doc === view.state.doc ? result.matches : [];
     if (matches.length === 0) return;
+    setSearchError(error => error === 'partial_inline_match' ? null : error);
     const next = ((currentIndex + direction) % matches.length + matches.length) % matches.length;
     syncHighlight(findText, next, options);
     scrollToMatch(matches[next]);
@@ -415,7 +418,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   // The search and replacement inputs own their native undo history.
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isComposingKeyEvent(e)) return;
+      if (e.defaultPrevented || isClosing || composingRef.current || isComposingKeyEvent(e)) return;
       if (!ownsGlobalInput()) return;
       if (e.key === 'F3') {
         e.preventDefault();
@@ -433,56 +436,69 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
     return registerEventEntries([
       { target: 'document', type: 'keydown', listener: handleGlobalKeyDown as EventListener, options: true },
     ]);
-  }, [navigate, ownsGlobalInput]);
+  }, [navigate, ownsGlobalInput, isClosing]);
 
-  /** 替换当前匹配（正则模式展开 $1..$9 / $& / $$） */
+  const replaceDisabled = readOnly || isClosing || busy || !findText || regexInvalid || matchCount === 0;
+
+  /** Apply only published results. A cancelled worker must never restart on Enter. */
   const replaceMatches = useCallback(async (all: boolean) => {
-    if (readOnly || !findText || busy || replacingRef.current) return;
+    if (replaceDisabled || replacingRef.current || composingRef.current) return;
     const view = getView();
-    if (!view) return;
-    const api = editorApi as FullDocumentSearchApi;
-    if (!api?.applyFullDocumentTransaction) return;
-
-    replacingRef.current = true;
-    setBusy(true);
+    const api = editorApi as FullDocumentSearchApi | null;
+    if (!view || !api?.applyFullDocumentTransaction) return;
+    const operation = Symbol();
+    const search = abortRef.current;
+    replacingRef.current = operation;
+    setReplacing(true);
     setSearchError(null);
     try {
       let result = resultsRef.current;
       if (!result || result.doc !== view.state.doc) {
-        const options: SearchOptions = { caseSensitive, wholeWord, useRegex };
+        // A document Undo may precede the debounced search refresh. Replace All
+        // can safely re-scan the complete draft synchronously for a literal.
+        // A single hit needs a fresh, visible selection before it may be edited.
+        if (!result || !all || useRegex || api.isDocumentWindowed?.() || search?.signal.aborted) {
+          return;
+        }
         const doc = view.state.doc;
-        const baseline = api.getFullDocument?.();
-        const freshMatches = useRegex
-          ? await collectSearchMatchesAsync(doc, findText, options)
-          : collectSearchMatches(doc, findText, options);
-        if (view.state.doc !== doc) return;
-        result = { doc, matches: freshMatches, baseline };
-        resultsRef.current = result;
+        result = { doc, matches: collectSearchMatches(doc, findText, { caseSensitive, wholeWord }), baseline: api.getFullDocument?.() };
       }
-      if (!result.matches.length) return;
-      if (!result.baseline) throw new Error('full_document_unavailable');
-      const matches = all
-        ? result.matches
-        : [result.matches[Math.min(currentIndex, result.matches.length - 1)]];
+      const matches = all ? result.matches : result.matches.slice(currentIndex, currentIndex + 1);
+      if (!matches.length) return;
+      const { doc, baseline } = result;
+      if (!baseline) throw new Error('full_document_unavailable');
+      if (matches.some(match => !isCompleteSearchMatch(doc, match, findText))) {
+        throw new Error('partial_inline_match');
+      }
       const transaction = replaceAllSearchMatches(view.state.tr, matches, replaceText);
-      await api.applyFullDocumentTransaction(transaction, result.baseline);
-      if (view.state.doc === transaction.doc && transaction.docChanged) {
-        replacedDocRef.current = transaction.doc;
+      const pending = api.applyFullDocumentTransaction(transaction, baseline);
+      // Dispatch is synchronous, including appendTransaction (e.g. a trailing paragraph).
+      // Later edits during the save must invalidate this particular Undo action.
+      const applied = view.state.doc;
+      await pending;
+      if (replacingRef.current !== operation || view.isDestroyed) return;
+      if (view.state.doc === applied && applied !== result.doc && transaction.docChanged) {
+        replacedDocRef.current = applied;
+        if (!all && search && !search.signal.aborted) {
+          afterReplacementRef.current = transaction.mapping.map(matches[0].to);
+        }
         showReplaceFeedback(matches.length);
       }
     } catch (error) {
-      setSearchError(getErrorMessage(error));
+      if (replacingRef.current === operation) setSearchError(getErrorMessage(error));
     } finally {
-      replacingRef.current = false;
-      setBusy(false);
-      setDocumentTick((tick) => tick + 1);
+      if (replacingRef.current === operation) {
+        replacingRef.current = null;
+        setReplacing(false);
+        setDocumentTick(tick => tick + 1);
+      }
     }
-  }, [readOnly, findText, busy, getView, editorApi, caseSensitive, wholeWord, useRegex, currentIndex, replaceText, showReplaceFeedback]);
+  }, [replaceDisabled, getView, editorApi, findText, currentIndex, replaceText, showReplaceFeedback, caseSensitive, wholeWord, useRegex]);
   const handleReplaceCurrent = useCallback(() => { void replaceMatches(false); }, [replaceMatches]);
   const handleReplaceAll = useCallback(() => { void replaceMatches(true); }, [replaceMatches]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.defaultPrevented || isComposingKeyEvent(e)) return;
+    if (e.defaultPrevented || composingRef.current || isComposingKeyEvent(e)) return;
     if (e.key === 'Enter') {
       // Enter / Shift+Enter 在匹配间正反向循环
       e.preventDefault();
@@ -492,7 +508,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
 
   /** 替换输入框：Enter 替换当前，Cmd/Ctrl+Enter 全部替换 */
   const handleReplaceKeyDown = (e: React.KeyboardEvent) => {
-    if (e.defaultPrevented || isComposingKeyEvent(e)) return;
+    if (e.defaultPrevented || composingRef.current || isComposingKeyEvent(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       if (e.metaKey || e.ctrlKey) {
@@ -503,7 +519,6 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
     }
   };
 
-  const replaceDisabled = readOnly || busy || !findText || regexInvalid || matchCount === 0;
   // Searches are published only after the complete draft has been materialized.
   const scopeHint = t('notes:findReplace.scopeFullDraft', {
     defaultValue: '范围：当前笔记完整草稿；不跨段落或内嵌对象匹配。',
@@ -522,8 +537,11 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       aria-label={panelLabel}
       aria-busy={busy}
       {...(isClosing ? ({ inert: '' } as unknown as React.HTMLAttributes<HTMLDivElement>) : {})}
+      onCompositionStart={() => { composingRef.current = true; }}
+      onCompositionEnd={() => { composingRef.current = false; }}
+      onBlur={() => { composingRef.current = false; }}
       onKeyDown={(event) => {
-        if (event.defaultPrevented || isComposingKeyEvent(event) || event.key !== 'Escape') return;
+        if (event.defaultPrevented || composingRef.current || isComposingKeyEvent(event) || event.key !== 'Escape') return;
         event.preventDefault();
         event.stopPropagation();
         requestClose();
@@ -588,7 +606,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
             className={cn(
               'h-7 text-xs pl-7 bg-transparent border-none focus-visible:ring-1',
               '[@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:text-base',
-              findText && (matchCount === 0 || regexInvalid) &&
+              !busy && !searchError && findText && (matchCount === 0 || regexInvalid) &&
                 'focus-visible:ring-[hsl(var(--destructive)/0.45)]',
             )}
             placeholder={useRegex
@@ -603,17 +621,19 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           />
         </div>
 
-        {(findText || replaceFeedback) && (
+        {(findText || replaceFeedback) && (!searchError || matchCount > 0) && (
           <span
             className={cn(
               'notes-find-replace__status px-1 text-xs tabular-nums',
-              regexInvalid
-                ? 'text-[hsl(var(--destructive)/0.85)]'
-                : replaceFeedback
-                  ? 'text-[hsl(var(--success))]'
-                  : matchCount > 0
-                    ? 'text-muted-foreground'
-                    : 'text-[hsl(var(--destructive)/0.85)]',
+              busy
+                ? 'text-muted-foreground'
+                : regexInvalid
+                  ? 'text-[hsl(var(--destructive)/0.85)]'
+                  : replaceFeedback
+                    ? 'text-[hsl(var(--success))]'
+                    : matchCount > 0
+                      ? 'text-muted-foreground'
+                      : 'text-[hsl(var(--destructive)/0.85)]',
             )}
             aria-live="polite"
             aria-atomic="true"
@@ -634,6 +654,9 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
           </span>
         )}
 
+        {replaceFeedback && !readOnly && !optionsOpen && (
+          <span role="status" className="notes-find-replace__summary px-2 text-xs text-success">{replaceFeedback}</span>
+        )}
         {replaceFeedback && !readOnly && (
           <DsButton variant="ghost" size="sm" disabled={busy}
             aria-label={t('notes:findReplace.undoReplace')}
@@ -652,9 +675,9 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
         )}
         <div className="notes-find-replace__actions ml-auto flex flex-shrink-0 flex-wrap items-center gap-0.5">
           <div className="notes-find-replace__options flex items-center gap-0.5">
-          {busy && !replacingRef.current && <DsButton variant="ghost" size="sm" onClick={() => {
+          {searching && !replacing && <DsButton variant="ghost" size="sm" onClick={() => {
             abortRef.current?.abort();
-            setBusy(false);
+            setSearching(false);
             setSearchError('search_cancelled');
           }}>{t('common:cancel', { defaultValue: '取消' })}</DsButton>}
           <DsButton
@@ -773,10 +796,11 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       <p id={scopeHintId} className="notes-find-replace__scope px-3 pb-1 text-xs text-muted-foreground" aria-live="polite">
         {replaceFeedback ? <><span className="text-success">{replaceFeedback}</span><span className="sr-only">{scopeHint}</span></> : scopeHint}
       </p>
-      {searchError && <p role="alert" className="px-3 pb-1 text-xs text-destructive">{t(`notes:findReplace.errors.${searchError}`, {
+      {searchError && <p role="alert" className="px-3 pb-1 text-xs text-destructive [overflow-wrap:anywhere]">{t(`notes:findReplace.errors.${searchError}`, {
         defaultValue: searchError === 'search_timeout' ? '正则搜索超时，已终止。请简化表达式。'
           : searchError === 'search_cancelled' ? '已取消搜索。修改查询可重新搜索。'
           : searchError === 'search_worker_failed' ? '无法启动正则搜索，请重试。'
+          : searchError === 'partial_inline_match' ? '匹配只包含链接名称的一部分。请查找完整名称，或逐项替换其他匹配。'
           : searchError === 'full_document_unavailable' ? '全文尚未就绪，请重试。' : searchError,
       })}</p>}
     </div>

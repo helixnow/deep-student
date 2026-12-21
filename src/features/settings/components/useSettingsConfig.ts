@@ -6,11 +6,13 @@ import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { normalizeMcpToolList } from './mcpUtils';
 import { mcpPolicySettings } from './mcp-editor/utils';
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
-import { normalizeConfigFromWire } from '@/utils/configApi';
+import { acceptsAssignedModel, readAssignments, runAssignmentWrite } from './settingsModelAssignments';
 import { getSetting, saveSetting, saveSettings } from '@/utils/settingsApi';
 import type { ThemeMode, ThemePalette } from '@/hooks/useTheme';
 import type { UseSettingsConfigDeps } from './hookDepsTypes';
 import type { SystemConfig } from './types';
+import { preferencesKey, readBrowserPreferences } from './browserPreferences';
+import { preferenceBatch } from './settingsPreferences';
 import { BUILTIN_SERVER_ID } from '@/mcp/builtinMcpServer';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
@@ -22,7 +24,7 @@ const normalizeThemeMode = (value: unknown): ThemeMode => {
   return 'light';
 };
 
-export function useSettingsConfig(deps: UseSettingsConfigDeps) {
+export function useSettingsConfig(deps: UseSettingsConfigDeps, autoSaveGoogleEndpoint = true) {
   const { setLoading, configLoadedRef, setExtra, setActiveTab, activeTab, modelAssignments, vendors, modelProfiles, resolvedApiConfigs, refreshVendors, refreshProfiles, refreshApiConfigsFromBackend, persistAssignments, saving, setSaving, t, config, setConfig, loading, updateIndicatorRaf } = deps;
 
 const normalizeThemePalette = (value: unknown): ThemePalette => {
@@ -38,40 +40,6 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
       if (invoke) {
         // 使用新的专用API配置管理命令
         const results = await Promise.all([
-          invoke('get_api_configurations').catch(() => []) as Promise<ApiConfig[]>,
-          invoke('get_model_assignments').catch(() => ({
-            model2_config_id: null,
-            anki_card_model_config_id: null,
-            qbank_ai_grading_model_config_id: null,
-            qbank_ai_generation_model_config_id: null,
-            reranker_model_config_id: null,
-            exam_sheet_ocr_model_config_id: null,
-            translation_model_config_id: null,
-            chat_title_model_config_id: null,
-            // 多模态知识库模型（嵌入模型通过维度管理设置）
-            vl_reranker_model_config_id: null,
-            memory_decision_model_config_id: null,
-            voice_input_asr_model_config_id: null,
-            image_generation_model_config_id: null,
-            compaction_model_config_id: null,
-            translation_display_mode: null,
-          })) as Promise<{
-            model2_config_id: string | null,
-            anki_card_model_config_id: string | null,
-            qbank_ai_grading_model_config_id: string | null;
-            qbank_ai_generation_model_config_id: string | null;
-            reranker_model_config_id: string | null,
-            exam_sheet_ocr_model_config_id: string | null,
-            translation_model_config_id: string | null,
-            chat_title_model_config_id: string | null,
-            // 多模态知识库模型（嵌入模型通过维度管理设置）
-            vl_reranker_model_config_id: string | null,
-            memory_decision_model_config_id: string | null,
-            voice_input_asr_model_config_id: string | null,
-            image_generation_model_config_id: string | null,
-            compaction_model_config_id: string | null,
-            translation_display_mode: string | null,
-          }>,
           getSetting('auto_save').catch(() => 'true') as Promise<string>,
           getSetting('theme').catch(() => 'light') as Promise<string>,
           getSetting('theme_palette').catch(() => 'default') as Promise<string>,
@@ -123,8 +91,6 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
 
         // 解构赋值
         const [
-          apiConfigs, 
-          modelAssignments, 
           autoSave, 
           theme, 
           themePaletteSetting,
@@ -171,16 +137,6 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
           webInjectSnippet,
           webInjectTotal,
         ] = results;
-
-        // 处理API配置的字段映射（snake_case to camelCase）并规范化 wire 字段
-        const mappedApiConfigs = (apiConfigs || []).map((c: ApiConfig) => {
-          const normalized = normalizeConfigFromWire(c);
-          return {
-            ...normalized,
-            maxOutputTokens: normalized.maxOutputTokens,
-            temperature: normalized.temperature,
-          };
-        });
 
         const parsedMcpTimeout = (() => {
           const parsed = parseInt(mcpTimeoutMs || '15000', 10);
@@ -248,23 +204,6 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
         })();
 
         const newConfig = {
-          apiConfigs: mappedApiConfigs,
-          model2ConfigId: modelAssignments?.model2_config_id || '',
-          ankiCardModelConfigId: modelAssignments?.anki_card_model_config_id || '',
-          qbank_ai_grading_model_config_id: modelAssignments?.qbank_ai_grading_model_config_id || '',
-          qbank_ai_generation_model_config_id:
-            modelAssignments?.qbank_ai_generation_model_config_id || '',
-          rerankerModelConfigId: modelAssignments?.reranker_model_config_id || '',
-          chat_title_model_config_id: modelAssignments?.chat_title_model_config_id || '',
-          exam_sheet_ocr_model_config_id: modelAssignments?.exam_sheet_ocr_model_config_id || '',
-          translation_model_config_id: modelAssignments?.translation_model_config_id || '',
-          // 多模态知识库模型配置（嵌入模型通过维度管理设置）
-          vl_reranker_model_config_id: modelAssignments?.vl_reranker_model_config_id || '',
-          memory_decision_model_config_id: modelAssignments?.memory_decision_model_config_id || '',
-          voice_input_asr_model_config_id: modelAssignments?.voice_input_asr_model_config_id || '',
-          image_generation_model_config_id: modelAssignments?.image_generation_model_config_id || '',
-          compaction_model_config_id: modelAssignments?.compaction_model_config_id || '',
-          translation_display_mode: (modelAssignments?.translation_display_mode === 'streaming' ? 'streaming' : 'aligned') as 'aligned' | 'streaming',
           autoSave: (autoSave || 'true') === 'true',
           theme: normalizeThemeMode(theme),
           themePalette: normalizeThemePalette(themePaletteSetting),
@@ -316,14 +255,9 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
           webSearchInjectTotalMax: parseInt(webInjectTotal || '1900', 10) || 1900,
         };
         
-        console.log('加载的配置:', {
-          apiConfigs: newConfig.apiConfigs.length,
-          model2ConfigId: newConfig.model2ConfigId,
-          modelAssignments
-        });
-        
         lastGoogleEndpointRef.current = newConfig.webSearchGoogleEndpoint;
-        setConfig(newConfig);
+        // 模型目录与分配独立刷新，常规设置晚到时保留已更新的模型。
+        setConfig(prev => ({ ...prev, ...newConfig }));
         // 🔧 标记 config 已成功加载，允许 auto-save
         if (configLoadedRef) configLoadedRef.current = true;
 
@@ -332,38 +266,21 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
         // 后端存储可能是旧值，会导致从暗色模式意外切换回亮色模式
         // 相反，我们应该将前端的主题状态同步到 config 中（已在 useEffect 中处理）
       } else {
-        // 浏览器环境 - 支持从旧键名迁移
-        let savedConfig = localStorage.getItem('deep-student-config');
-        if (!savedConfig) {
-          // 尝试从旧键名迁移
-          const oldConfig = localStorage.getItem('ai-mistake-manager-config');
-          if (oldConfig) {
-            savedConfig = oldConfig;
-            // 保存到新键名
-            localStorage.setItem('deep-student-config', oldConfig);
-            // 删除旧键名
-            localStorage.removeItem('ai-mistake-manager-config');
-            console.log('✅ 已自动迁移配置从旧键名到新键名');
-          }
+        const parsed = readBrowserPreferences(t, true) as Partial<SystemConfig> & { mcpServers?: unknown };
+        if (Object.keys(parsed).length) {
+          const normalized = normalizeMcpToolList(parsed.mcpTools ?? parsed.mcpServers);
+          lastGoogleEndpointRef.current = parsed.webSearchGoogleEndpoint ?? '';
+          setConfig(prev => ({
+            ...prev,
+            ...parsed,
+            webSearchGoogleEndpoint: parsed.webSearchGoogleEndpoint ?? prev.webSearchGoogleEndpoint ?? '',
+            theme: normalizeThemeMode(parsed.theme),
+            themePalette: normalizeThemePalette(parsed.themePalette),
+            mcpTools: normalized,
+          }));
         }
-        if (savedConfig) {
-          try {
-            const parsed = JSON.parse(savedConfig) as Partial<SystemConfig> & { mcpServers?: unknown };
-            const normalized = normalizeMcpToolList(parsed?.mcpTools ?? parsed?.mcpServers);
-            lastGoogleEndpointRef.current = parsed?.webSearchGoogleEndpoint ?? '';
-            setConfig(prev => ({
-              ...prev,
-              ...parsed,
-              webSearchGoogleEndpoint: parsed?.webSearchGoogleEndpoint ?? prev.webSearchGoogleEndpoint ?? '',
-              theme: normalizeThemeMode(parsed?.theme),
-              themePalette: normalizeThemePalette(parsed?.themePalette),
-              mcpTools: normalized,
-            }));
-            if (configLoadedRef) configLoadedRef.current = true;
-          } catch (e) {
-            console.error('Browser config load failed:', e);
-          }
-        }
+        // 新用户尚无存储项，默认配置也可以作为第一次增量保存的基准。
+        if (configLoadedRef) configLoadedRef.current = true;
       }
     } catch (error) {
       const errorMessage = getErrorMessage(error);
@@ -375,15 +292,15 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
   };
   const lastGoogleEndpointRef = useRef<string>(config.webSearchGoogleEndpoint ?? '');
 
-  const handleSave = useCallback(async (silent = false) => {
+  const handleSave = useCallback(async (silent = false, changedKeys?: ReadonlySet<string>) => {
     setSaving(true);
     try {
       lastGoogleEndpointRef.current = config.webSearchGoogleEndpoint ?? '';
       if (invoke) {
-        await saveSettings({
-          'auto_save': String(config.autoSave.toString()),
-          'theme': String(config.theme),
-          'theme_palette': String(config.themePalette ?? 'default'),
+        const preferences = preferenceBatch(config, changedKeys);
+        if (changedKeys) await preferences.save();
+        else await saveSettings({
+          ...preferences.values,
           'rag_enabled': String(config.ragEnabled.toString()),
           'rag_top_k': String(config.ragTopK.toString()),
           'anki_connect_enabled': String(config.ankiConnectEnabled.toString()),
@@ -395,24 +312,6 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
           ...mcpPolicySettings(config).values,
           'mcp.tools.list': String(JSON.stringify((config.mcpTools || []).filter(s => s.id !== BUILTIN_SERVER_ID))),
           'mcp.mode': String('frontend'),
-          'web_search.engine': String(config.webSearchEngine ?? ''),
-          'web_search.timeout_ms': String(String(config.webSearchTimeoutMs ?? 15000)),
-          'web_search.api_key.google_cse': String(config.webSearchGoogleKey ?? ''),
-          'web_search.google_cse.cx': String(config.webSearchGoogleCx ?? ''),
-          'web_search.google_cse.endpoint': String(config.webSearchGoogleEndpoint ?? ''),
-          'web_search.api_key.serpapi': String(config.webSearchSerpApiKey ?? ''),
-          'web_search.api_key.tavily': String(config.webSearchTavilyKey ?? ''),
-          'web_search.api_key.brave': String(config.webSearchBraveKey ?? ''),
-          'web_search.searxng.endpoint': String(config.webSearchSearxngEndpoint ?? ''),
-          'web_search.searxng.api_key': String(config.webSearchSearxngKey ?? ''),
-          'web_search.api_key.zhipu': String(config.webSearchZhipuKey ?? ''),
-          'web_search.api_key.bocha': String(config.webSearchBochaKey ?? ''),
-          'web_search.api_key.deepseek': String(config.webSearchDeepseekKey ?? ''),
-          'web_search.deepseek.need_content': String(Boolean(config.webSearchDeepseekNeedContent)),
-          'web_search.site_whitelist': String(config.webSearchWhitelist ?? ''),
-          'web_search.site_blacklist': String(config.webSearchBlacklist ?? ''),
-          'web_search.inject.snippet_max_chars': String(String(config.webSearchInjectSnippetMax ?? 180)),
-          'web_search.inject.total_max_chars': String(String(config.webSearchInjectTotalMax ?? 1900)),
         });
         if (!silent) {
           showGlobalNotification('success', t('settings:notifications.config_save_success'));
@@ -439,12 +338,21 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
           } 
         }));
       } else {
-        localStorage.setItem('deep-student-config', JSON.stringify(config));
+        const patch = preferenceBatch(config, changedKeys).browserValues;
+        // 与工具编辑器使用相同的锁。等到可以写入时再读取其他窗口的最新配置。
+        const commit = () => {
+          const latest = readBrowserPreferences(t);
+          localStorage.setItem(preferencesKey, JSON.stringify({ ...latest, ...patch }));
+        };
+        if (navigator.locks) await navigator.locks.request(preferencesKey, commit);
+        else commit();
         if (!silent) {
           showGlobalNotification('success', t('settings:notifications.config_save_success_browser'));
         }
       }
     } catch (error) {
+      // 增量提交由外壳保留修改并提供重试，失败不能被当作保存完成。
+      if (changedKeys) throw error;
       const errorMessage = getErrorMessage(error);
       console.error('保存配置失败:', error);
       if (silent) {
@@ -455,7 +363,7 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
     } finally {
       setSaving(false);
     }
-  }, [config, invoke]);
+  }, [config, setSaving, t]);
 
   const handleSaveRef = useRef(handleSave);
   handleSaveRef.current = handleSave;
@@ -467,7 +375,7 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
       lastGoogleEndpointRef.current = currentEndpoint;
       return;
     }
-    if (!config.autoSave || currentEndpoint === lastGoogleEndpointRef.current) {
+    if (!autoSaveGoogleEndpoint || !config.autoSave || currentEndpoint === lastGoogleEndpointRef.current) {
       return;
     }
     const timeoutId = setTimeout(() => {
@@ -477,15 +385,26 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
       }
     }, 1000);
     return () => clearTimeout(timeoutId);
-  }, [config.webSearchGoogleEndpoint, config.autoSave, loading, configLoadedRef]);
+  }, [config.webSearchGoogleEndpoint, config.autoSave, loading, configLoadedRef, autoSaveGoogleEndpoint]);
 
   // 仅更新模型分配的某一个字段：读取后端当前 assignments 合并，再保存，避免空字段覆盖。
   const saveSingleAssignmentField = useCallback(
     async (field: keyof ModelAssignments, value: string | null) => {
-      const merged: ModelAssignments = { ...modelAssignments, [field]: value };
       try {
-        await persistAssignments(merged);
-        return merged;
+        return await runAssignmentWrite(async () => {
+          if (invoke && value && field !== 'translation_display_mode') {
+            const models = await invoke<ApiConfig[]>('get_api_configurations');
+            const model = models.find(api => api.id === value);
+            if (!model || !acceptsAssignedModel(field, model)) {
+              void refreshApiConfigsFromBackend();
+              throw new Error(t('settings:searchEngine.unavailable'));
+            }
+          }
+          const current = await readAssignments(modelAssignments);
+          const merged: ModelAssignments = { ...current, [field]: value };
+          await persistAssignments(merged, current);
+          return merged;
+        });
       } catch (error) {
         const errorMessage = getErrorMessage(error);
         console.error('Save model assignment failed:', error);
@@ -493,7 +412,7 @@ const normalizeThemePalette = (value: unknown): ThemePalette => {
         throw error;
       }
     },
-    [modelAssignments, persistAssignments]
+    [modelAssignments, persistAssignments, refreshApiConfigsFromBackend, t]
   );
 
   // 更新标签页切换处理函数，添加动画效果

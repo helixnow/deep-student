@@ -9,6 +9,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   getChatMessageListScrollHandle,
   registerChatMessageListScrollHandle,
+  whenChatMessageListReady,
   type ChatMessageListScrollHandle,
 } from '../messageListScrollRegistry';
 
@@ -52,5 +53,42 @@ describe('messageListScrollRegistry（A45-5）', () => {
     expect(getChatMessageListScrollHandle('sess_1')).toBeNull();
     expect(getChatMessageListScrollHandle('sess_2')).toBe(b);
     disposeB();
+  });
+
+  it('同窗口短暂重叠的列表优先新挂载实例，切换焦点后再按当前焦点选择', () => {
+    let focus = 'main';
+    const main = { ...makeHandle(), windowId: 'main', isFocused: () => focus === 'main' };
+    const other = { ...makeHandle(), windowId: 'other', isFocused: () => focus === 'other' };
+    const next = { ...makeHandle(), windowId: 'main', isFocused: main.isFocused };
+    const remove = [main, other, next].map(handle => registerChatMessageListScrollHandle('overlap', handle));
+    try {
+      expect(getChatMessageListScrollHandle('overlap', 'main')).toBe(next);
+      expect(getChatMessageListScrollHandle('overlap')).toBe(next);
+      focus = 'other';
+      expect(getChatMessageListScrollHandle('overlap')).toBe(other);
+      expect(getChatMessageListScrollHandle('overlap', 'main')).toBe(next);
+      remove[2]();
+      expect(getChatMessageListScrollHandle('overlap', 'main')).toBe(main);
+      expect(getChatMessageListScrollHandle('overlap', 'pending')).toBeNull();
+    } finally {
+      remove.forEach(dispose => dispose());
+    }
+  });
+
+  it('取消等待和重复注销都不影响下一次挂载', () => {
+    const handle = makeHandle();
+    const cancelled = vi.fn();
+    whenChatMessageListReady('repeat', cancelled)();
+    const ready = vi.fn();
+    whenChatMessageListReady('repeat', ready);
+    const first = registerChatMessageListScrollHandle('repeat', handle);
+    const second = registerChatMessageListScrollHandle('repeat', handle);
+    first();
+    first();
+    expect(cancelled).not.toHaveBeenCalled();
+    expect(ready).toHaveBeenCalledExactlyOnceWith(handle);
+    expect(getChatMessageListScrollHandle('repeat')).toBe(handle);
+    second();
+    expect(getChatMessageListScrollHandle('repeat')).toBeNull();
   });
 });

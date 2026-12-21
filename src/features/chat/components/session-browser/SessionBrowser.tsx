@@ -32,6 +32,9 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import { getSessionTitleText } from '@/features/chat/utils/sessionTitle';
 import { useContentSearch } from '../../hooks/useContentSearch';
+import { useSidebarFilterPrefs, isVisibleHistorySession } from '../../hooks/useSidebarFilterPrefs';
+import { selectSessionListFailure, useSessionListStore } from '../../stores/sessionListStore';
+import { SessionListLoadError, SessionPageError } from '@/components/sidebar/SessionListLoadError';
 import { useSessionTags } from '../../hooks/useSessionTags';
 import { SearchResultList } from './SearchResultList';
 import { TagFilterPanel, SessionTagBadges, AddTagInput } from './TagFilter';
@@ -498,7 +501,13 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
   const query = searchQuery.trim();
   const contentMode = searchMode === 'content';
   const browsing = !contentMode || !query;
-  const contentSearch = useContentSearch(contentMode ? query : '');
+  const showSubagents = useSidebarFilterPrefs((state) => state.showSubagentSessions);
+  const contentSearch = useContentSearch(contentMode ? query : '', 300, sessions, showSubagents);
+  const hasMore = useSessionListStore((state) => state.hasMoreUngrouped);
+  const loadingMore = useSessionListStore((state) => state.isLoadingMore);
+  const listFailure = useSessionListStore(selectSessionListFailure);
+  const refresh = useSessionListStore(state => state.refresh);
+  const pageFailed = useSessionListStore(state => state.loadMoreError !== null);
   const searchInput = useRef<HTMLInputElement>(null);
   const clearSearch = () => {
     setSearchQuery('');
@@ -541,14 +550,18 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
   const [showTagFilter, setShowTagFilter] = useState(false);
 
   // 当 sessions 变化时加载标签
-  const sessionIdsKey = useMemo(() => sessions.map((s) => s.id).join(','), [sessions]);
+  const visibleSessions = useMemo(() => sessions.filter((session) =>
+    isVisibleHistorySession(session, showSubagents)), [sessions, showSubagents]);
+  const visibleHits = useMemo(() => sessionSearch.results.filter((session) =>
+    isVisibleHistorySession(session, showSubagents)), [sessionSearch.results, showSubagents]);
+  const sessionIds = useMemo(
+    () => Array.from(new Set([...visibleSessions, ...visibleHits].map((s) => s.id))),
+    [visibleSessions, visibleHits],
+  );
+  const loadTags = sessionTags.loadTagsForSessions;
   useEffect(() => {
-    const ids = sessions.map((s) => s.id);
-    if (ids.length > 0) {
-      void sessionTags.loadTagsForSessions(ids);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- sessionIdsKey 已稳定追踪 sessions 变化
-  }, [sessionIdsKey]);
+    if (sessionIds.length > 0) void loadTags(sessionIds);
+  }, [sessionIds, loadTags]);
 
   const [edit, setEdit] = useState<SessionEdit>();
   const viewportRef = useInputViewport(embeddedMode && Boolean(edit));
@@ -594,20 +607,20 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
 
   // 搜索过滤 + 标签过滤
   const filteredSessions = useMemo(() => {
-    let filtered = sessions;
+    let filtered = visibleSessions;
 
     // 标题搜索（仅标题模式）：
     // 前端标题子串过滤即时响应，chat_v2_search_sessions 的结果（命中描述/标签）异步补充
     if (searchMode === 'title' && searchQuery.trim()) {
       const term = searchQuery.trim().toLowerCase();
       const titleMatched = filtered.filter((s) =>
-        (s.title || '').toLowerCase().includes(term)
+        getSessionTitleText(s.title, '').toLowerCase().includes(term)
       );
 
       const seenIds = new Set(titleMatched.map((s) => s.id));
-      const sessionById = new Map(sessions.map((s) => [s.id, s]));
+      const sessionById = new Map(visibleSessions.map((s) => [s.id, s]));
       const backendExtra: SessionItem[] = [];
-      for (const hit of sessionSearch.results) {
+      for (const hit of visibleHits) {
         if (seenIds.has(hit.id)) continue;
         seenIds.add(hit.id);
         // 优先复用列表里已有的会话对象（带 groupName 等展示字段），否则从后端结果映射
@@ -637,7 +650,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
     }
 
     return filtered;
-  }, [sessions, searchQuery, searchMode, sessionSearch.results, sessionTags.selectedFilterTags, sessionTags.tagsBySession]);
+  }, [visibleSessions, searchQuery, searchMode, visibleHits, sessionTags.selectedFilterTags, sessionTags.tagsBySession]);
 
   // 按时间分组会话
   const timeGroupedSessions = useMemo(() => {
@@ -898,6 +911,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
 
       {/* 内容区域 */}
       <CustomScrollArea viewportRef={viewportRef} className="min-h-0 flex-1" viewportClassName={cn("p-3 sm:p-6", embeddedMode && "pb-20")}>
+        {browsing && <SessionListLoadError failure={listFailure} onRetry={refresh} />}
         {/* 内容搜索结果 */}
         {sessionSearch.error && (
           <div role="alert" className="flex items-center justify-center gap-2 py-2 text-sm text-muted-foreground">
@@ -920,7 +934,7 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
           />
         ) : isLoading ? (
           // 加载状态骨架屏
-          <div className={sessionGridClass(embeddedMode)}>
+          <div className={sessionGridClass(embeddedMode)} role="status" aria-label={t('page.loading')}>
             {Array.from({ length: 9 }).map((_, i) => (
               <SessionCardSkeleton key={i} />
             ))}
@@ -930,12 +944,12 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
             <CircleNotch size={18} className="animate-spin" />
             {t('search.searching')}
           </div>
-        ) : filteredCount === 0 && sessionSearch.error ? null : filteredCount === 0 ? (
+        ) : filteredCount === 0 && (sessionSearch.error || listFailure || (!query && hasMore)) ? null : filteredCount === 0 ? (
           // 空状态 - 简洁风格简洁设计（搜索或标签过滤导致的空结果不应提示"暂无会话"）
           (() => {
             const hasActiveFilter = Boolean(searchQuery.trim()) || sessionTags.selectedFilterTags.size > 0;
             return (
-              <div className="flex flex-col items-center justify-center py-16 text-muted-foreground">
+              <div className="flex flex-col items-center justify-center py-16 text-muted-foreground" role="status">
                 <Chat size={40} className="mb-3 opacity-40" />
                 <span className="text-sm mb-2">
                   {hasActiveFilter
@@ -1098,6 +1112,20 @@ export const SessionBrowser: React.FC<SessionBrowserProps> = ({
                 </div>
               );
             })()}
+          </div>
+        )}
+        {browsing && !query && !isLoading && hasMore && (
+          <div className="py-3 text-center">
+            {pageFailed && <SessionPageError />}
+            <DsButton
+              variant="ghost"
+              size="sm"
+              disabled={loadingMore}
+              onClick={() => void useSessionListStore.getState().loadMoreUngrouped().catch(() => {})}
+              className="[@media(pointer:coarse)]:min-h-11"
+            >
+              {loadingMore ? t('page.loading') : t('page.loadMore')}
+            </DsButton>
           </div>
         )}
       </CustomScrollArea>

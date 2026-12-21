@@ -120,6 +120,116 @@ beforeEach(() => {
 });
 
 describe('notes host reliability wiring', () => {
+  it('recovers the final local version on reopen after an in-flight save hits a conflict', async () => {
+    const id = 'conflict-reopen';
+    const drafts = new Map<string, unknown>();
+    vi.mocked(invoke).mockImplementation(async (command, args: any) => {
+      if (command === 'notes_get_format') return { note_id: args.noteId, content_format: 'markdown-legacy', format_version: 1, serializer_version: 'markdown-v1', required_capabilities: [] };
+      if (command === 'notes_state_list' && args.request.type === 'draft') return [...drafts.values()];
+      if (command === 'notes_state_put' && args.request.type === 'draft') {
+        const row = { ...args.request, deleted: false, revision: 1 };
+        drafts.set(row.key, row);
+        return row;
+      }
+      return null;
+    });
+    let reject!: (error: Error) => void;
+    const save = vi.fn(() => new Promise<void>((_, fail) => { reject = fail; }));
+    const first = render(<NotesCrepeEditor noteId={id} initialContent="base" onSave={save} />);
+    const editor = await screen.findByRole('textbox', { name: 'test note editor' });
+    fireEvent.change(editor, { target: { value: 'sent earlier' } });
+    let pending!: Promise<void>;
+    act(() => { pending = noteHostCoordinator.get(id)!.api.flushPendingSave!(); });
+    fireEvent.change(editor, { target: { value: 'latest local text' } });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('notes:content-conflict', {
+        detail: { noteId: id, mineContent: 'latest local text', serverContent: 'remote', restoreMine: vi.fn() },
+      }));
+      window.dispatchEvent(new CustomEvent('notes:external-updated', {
+        detail: { noteId: id, force: true, content: 'remote' },
+      }));
+      reject(Object.assign(new Error('conflict'), { isNoteConflict: true }));
+      await expect(pending).rejects.toThrow('conflict');
+    });
+    first.unmount();
+    fullDocumentRecoveryStore().clear();
+    render(<NotesCrepeEditor noteId={id} initialContent="remote" />);
+    fireEvent.click(await screen.findByRole('button', { name: '查看草稿 1' }));
+    expect(screen.getByText('latest local text')).toBeInTheDocument();
+    expect(noteHostCoordinator.get(id)!.api.getFullDocument().markdown).toBe('remote');
+  });
+
+  it('leaves the comparison and recovery choices available when the host rejects a restore', async () => {
+    render(<NotesCrepeEditor noteId="stale" initialContent="remote" />);
+    await screen.findByRole('textbox', { name: 'test note editor' });
+    const restoreMine = vi.fn(() => false);
+    act(() => {
+      window.dispatchEvent(new CustomEvent('notes:content-conflict', {
+        detail: { noteId: 'stale', mineContent: 'mine', serverContent: 'remote', restoreMine },
+      }));
+    });
+    const compare = screen.getByRole('button', { name: /对比|Compare/, expanded: false });
+    fireEvent.click(compare);
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('notes:editor.conflict_restore_mine') }));
+    expect(restoreMine).toHaveBeenCalledOnce();
+    expect(compare).toHaveAttribute('aria-expanded', 'true');
+    expect(compare).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: i18n.t('notes:editorV2.conflict_keep_both') })).toBeEnabled();
+  });
+
+  it('does not overwrite an edit made after the conflict with either stale resolution', async () => {
+    const save = vi.fn(async (_text: string) => {});
+    const restoreMine = vi.fn();
+    const original = 'top\n\nbottom';
+    const remote = 'top\n\nremote';
+    render(<NotesCrepeEditor noteId="edited" initialContent={remote} onSave={save} />);
+    const editor = await screen.findByRole('textbox', { name: 'test note editor' });
+    act(() => {
+      window.dispatchEvent(new CustomEvent('notes:content-conflict', {
+        detail: { noteId: 'edited', mineContent: 'mine\n\nbottom', serverContent: remote, baseContent: original, restoreMine },
+      }));
+    });
+    fireEvent.change(editor, { target: { value: 'new input' } });
+    fireEvent.click(screen.getByTestId('notes-conflict-apply-merged'));
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('notes:editor.conflict_restore_mine') }));
+    expect(restoreMine).not.toHaveBeenCalled();
+    expect(screen.getByTestId('notes-conflict-apply-merged')).toBeEnabled();
+    await act(async () => { await noteHostCoordinator.get('edited')!.api.flushPendingSave!(); });
+    expect(save.mock.calls).toEqual([['new input']]);
+  });
+
+  it('routes a note conflict to its originating window and still accepts legacy broadcasts', async () => {
+    const id = 'multi-window-conflict';
+    const left = render(<NotesCrepeEditor noteId={id} initialContent="base" acrWindowId="left" />);
+    const right = render(<NotesCrepeEditor noteId={id} initialContent="base" acrWindowId="right" />);
+    await waitFor(() => expect(noteHostCoordinator.all([id])).toHaveLength(2));
+    const restoreMine = vi.fn();
+    const conflict = (windowId?: string, noteId = id) => act(() => {
+      window.dispatchEvent(new CustomEvent('notes:content-conflict', {
+        detail: { noteId, windowId, mineContent: 'mine', serverContent: 'remote', restoreMine },
+      }));
+    });
+    const banners = () => [left, right].map(view => Boolean(view.container.querySelector('.notes-conflict-banner')));
+    conflict('right', 'different-note');
+    expect(banners()).toEqual([false, false]);
+    conflict('right');
+    expect(banners()).toEqual([false, true]);
+    // The owner installs the remote snapshot after dispatching the conflict.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('notes:external-updated', {
+        detail: { noteId: id, windowId: 'right', force: true, content: 'remote' },
+      }));
+    });
+    const bodies = noteHostCoordinator.all([id]).map(entry => [entry.windowId, entry.api.getFullDocument().markdown]);
+    expect(Object.fromEntries(bodies)).toEqual({ left: 'base', right: 'remote' });
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('notes:editor.conflict_restore_mine') }));
+    expect(restoreMine).toHaveBeenCalledOnce();
+    expect(banners()).toEqual([false, false]);
+    conflict();
+    expect(banners()).toEqual([true, true]);
+  });
+
   it('consumes a cold library query and publishes full draft statistics and outline content', async () => {
     const tail = '\n\n## Tail heading\nTAIL-QUERY';
     const outline = vi.fn();

@@ -132,7 +132,9 @@ async function dismissOnboarding(page) {
   await page.locator('#user-agreement-title').click({ trial: true, timeout: 25_000 });
   await page.getByTestId('user-agreement-consent-checkbox').check({ timeout: 25_000 });
   await page.getByTestId('user-agreement-agree-continue').click();
-  await page.getByRole('button', { name: /先随便看看|Just look around first/ }).click();
+  // A new installation without a model starts in Library unless Chat is explicitly selected.
+  await page.getByTestId('welcome-feature-card-chat').click();
+  await page.getByRole('button', { name: /^(开始使用|Get started)$/ }).click();
   await page.getByTestId('welcome-onboarding-scroll-body').waitFor({ state: 'hidden' });
   await page.getByTestId('input-bar-v2-textarea').first().waitFor({ state: 'visible' });
 }

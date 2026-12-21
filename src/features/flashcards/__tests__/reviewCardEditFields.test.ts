@@ -342,6 +342,16 @@ describe('review card template-aware editing', () => {
     expect(getReviewCardEditValues(cleared)).toEqual({ front, back: '' });
   });
 
+  it('keeps all deletions on a collapsed APKG note when editing the prompt', () => {
+    const text = '{{C02::甲}} 和 {{c7::乙}}';
+    const front = text.replace('和', '或');
+    const edited = applyReviewCardEdit({
+      front: text, text, back: '', extraFields: { AnkiCardOrd: '1', AnkiCardScope: 'note', Text: text },
+    }, { front, back: '' });
+    expect(edited).toMatchObject({ front, text: front, extraFields: { Text: front } });
+    expect(cardDisplayFront(edited)).toBe('[…] 或 […]');
+  });
+
   it('re-focuses front/text by AnkiCardOrd when editing multi-ordinal Cloze siblings to prevent unique constraint collisions', () => {
     const editedFullNote = '{{c1::Mitochondria}} generates {{c2::ATP}} via oxidative phosphorylation.';
     const sibling0: EditableReviewCard = {

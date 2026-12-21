@@ -13,9 +13,10 @@ import { ChatV2Error } from './error.ts';
 import { generateSessionId } from './types.ts';
 import type { ChatLogger } from './logger.ts';
 import { createSession, getSession } from '../repository/sessions.ts';
-import { createMessage, getSessionMessages } from '../repository/messages.ts';
-import { createBlock, getMessageBlocks, toWireBlock } from '../repository/blocks.ts';
+import { countSessionMessages, createMessage } from '../repository/messages.ts';
+import { createBlock } from '../repository/blocks.ts';
 import { loadSessionState, saveSessionState } from '../repository/session-state.ts';
+import { loadExportPage, redactExportSession, redactSecrets } from './session-export.ts';
 
 export const SNAPSHOT_FORMAT = 'deepstudent-conversation-snapshot';
 export const SNAPSHOT_VERSION = 1;
@@ -43,11 +44,18 @@ export function remapIdsInValue(value: unknown, idMap: Map<string, string>): unk
 }
 
 /** `chat_v2_export_session_meta` (snapshot_handlers.rs:82-114). */
-export function exportSessionMeta(db: DatabaseHandle, sessionId: string, appVersion: string, log?: ChatLogger): ExportSessionMeta {
+export function exportSessionMeta(db: DatabaseHandle, sessionId: string, appVersion: string, _log?: ChatLogger): ExportSessionMeta {
   const session = getSession(db, sessionId);
   if (!session) throw new ChatV2Error('SessionNotFound', sessionId);
   const sessionState = loadSessionState(db, sessionId);
-  const messages = getSessionMessages(db, sessionId, log);
+  redactExportSession(session);
+  if (sessionState) {
+    // The importer already discards these local-only fields. Never write unsent work to disk.
+    delete sessionState.inputValue;
+    delete sessionState.pendingContextRefsJson;
+    delete sessionState.panelStates;
+    redactSecrets(sessionState);
+  }
   return {
     format: SNAPSHOT_FORMAT,
     version: SNAPSHOT_VERSION,
@@ -55,7 +63,7 @@ export function exportSessionMeta(db: DatabaseHandle, sessionId: string, appVers
     appVersion,
     session,
     sessionState,
-    messageCount: messages.length,
+    messageCount: countSessionMessages(db, sessionId),
     pageSize: EXPORT_PAGE_SIZE,
   };
 }
@@ -65,19 +73,13 @@ export function exportSessionMessages(
   db: DatabaseHandle, sessionId: string, offset: number, limit: number | null | undefined,
   log?: ChatLogger,
 ): ExportMessagesChunk {
-  const allMessages = getSessionMessages(db, sessionId, log);
   const pageSize = Math.max(limit ?? EXPORT_PAGE_SIZE, 1);
-  const start = Math.min(offset, allMessages.length);
-  const end = Math.min(start + pageSize, allMessages.length);
-  const messages = allMessages.slice(start, end);
-  const blocks: MessageBlock[] = [];
-  for (const message of messages) {
-    for (const block of getMessageBlocks(db, message.id, log)) blocks.push(toWireBlock(block));
-  }
+  const { messages, blocks, total } = loadExportPage(db, sessionId, offset, pageSize, 'snapshot', log);
+  const end = offset + messages.length;
   return {
     messages,
     blocks,
-    nextOffset: end < allMessages.length ? end : null,
+    nextOffset: end < total ? end : null,
   };
 }
 

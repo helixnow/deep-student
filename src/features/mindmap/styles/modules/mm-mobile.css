@@ -101,9 +101,10 @@
   color: hsl(var(--destructive));
 }
 
-.mm-mobile-toolbar-btn.destructive.is-confirming:not(:disabled) {
-  background: hsl(var(--destructive) / 12%);
-  font-weight: 600;
+.mm-mobile-toolbar-panel [role='separator'] {
+  height: 1px;
+  margin: 4px 10px;
+  background: var(--mm-border);
 }
 
 .mm-mobile-toolbar-panel {
@@ -137,8 +138,8 @@
   overscroll-behavior: contain;
 }
 
-/* 样式面板与工具条共用画布下半区，窄屏保留滚动空间以便预览选中节点。 */
-.mm-mobile-node-toolbar:has(.mm-mobile-format-btn) {
+/* 样式和更多面板均可滚动，保留画布中心以便预览选中节点。 */
+.mm-mobile-node-toolbar:has(.mm-mobile-toolbar-panel) {
   max-height: max(168px, calc(50% - 28px));
 }
 
@@ -166,9 +167,13 @@
 }
 
 /* 色块视觉尺寸小于点按区域，在窄屏仍保留清除按钮。 */
+.mm-mobile-toolbar-panel-viewport .mm-menu-swatches > button {
+  width: 44px;
+  height: 44px;
+}
+
 .mm-mobile-toolbar-panel-viewport [data-mm-menuitem][aria-pressed] {
-  border: 8px solid transparent;
-  border-block-width: 10px;
+  border: 10px solid transparent;
   border-radius: 50%;
   background-clip: padding-box;
 }
@@ -226,8 +231,86 @@
   bottom: calc(64px + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
 }
 
+.mm-touch-editing .mm-canvas-touch-actions,
 .mm-has-mobile-toolbar-panel .react-flow__panel.bottom,
 .mm-has-mobile-toolbar-panel .mm-canvas-touch-actions {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* 嵌在笔记中的预览允许宿主纵向滚动，双指缩放交给导图。 */
+.mm-touch-embed .react-flow__pane {
+  touch-action: pan-y;
+}
+
+/* 手机通过底栏添加子级，避免节点旁的悬停按钮截获手指起滑。 */
+.mm-touch-canvas .mm-node-actions {
+  display: none;
+}
+
+/* 触屏阅读比例通常为 0.85–1。只扩展纵向命中，不改变节点测量、锚点或连线。
+   紧凑布局和深层分支的兄弟间距较小，要给相邻节点之间留出平移通道。 */
+.mm-touch-canvas {
+  --mm-touch-size: 52px;
+  --mm-touch-grow: 18px;
+}
+
+/* 根与折叠按钮在 80% 下仍有 44px。分支正文保留间隙，避免相邻行被吸附为一次双击。 */
+:where(.mm-touch-canvas):not([data-mm-spacing='compact'])
+  :is(.mm-root-node, .mm-branch-node:not([data-deep-branch]) .mm-collapse-btn) {
+  --mm-touch-size: 55px;
+}
+
+.mm-touch-canvas[data-mm-spacing='compact'] {
+  --mm-touch-size: 48px;
+  --mm-touch-grow: 14px;
+  --mm-collapse-reach: 38px;
+}
+
+/* 深层父子间距可缩至 48 / 36px。给浏览器的触摸吸附留白，
+   否则选中的父节点会截获相邻子节点边缘的点击。 */
+.mm-touch-canvas [data-deep-branch] {
+  --mm-touch-size: 44px;
+  --mm-touch-grow: 10px;
+  --mm-collapse-reach: 34px;
+}
+
+.mm-touch-canvas[data-mm-spacing='compact'] [data-deep-branch] {
+  --mm-touch-size: 40px;
+  --mm-touch-grow: 7px;
+  --mm-collapse-reach: 24px;
+}
+
+.mm-touch-canvas:not(.mm-touch-editing, .mm-touch-overview)
+  :is(.mm-root-node, .mm-branch-node, .mm-node--underline)::before {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: min(var(--mm-touch-size), 100% + var(--mm-touch-grow));
+  transform: translateY(-50%);
+  z-index: -1;
+}
+
+/* 不可连接的空心锚点没有触控操作，避免被误认为拖拽柄。 */
+.mm-touch-canvas .react-flow__handle.mm-node-handle:not(.mm-node-handle--connectable) {
+  opacity: 0;
+}
+
+/* 指尖按下立即给出反馈，拖动是否成立仍由画布手势判定。 */
+.mm-touch-canvas .react-flow__node:active :where(.mm-branch-node, .mm-root-node):not(.editing) {
+  outline: 2px solid var(--mm-edge-active);
+  outline-offset: 1px;
+}
+
+.mm-touch-selecting .react-flow__node.selected .mm-branch-node {
+  outline: 2px solid var(--mm-edge-active);
+  outline-offset: 0;
+  border-radius: var(--mm-radius-row, 6px);
+}
+
+/* 折叠按钮容器内联了 display:flex。编辑和鸟瞰时同时隐藏图标和触摸热区。 */
+.mm-touch-canvas:is(.mm-touch-editing, .mm-touch-overview) .mm-collapse-wrap {
   visibility: hidden;
   pointer-events: none;
 }
@@ -235,13 +318,13 @@
 /* --- 触屏空白画布快捷操作 --- */
 .mm-canvas-touch-actions {
   position: absolute;
-  bottom: calc(8px + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
-  left: 62px;
+  bottom: calc(12px + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
+  left: 12px;
   z-index: 20;
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 34px;
+  height: 50px;
   padding: 2px;
   border: 1px solid var(--mm-border);
   border-radius: var(--mm-radius-row, 6px);
@@ -249,30 +332,33 @@
   user-select: none;
 }
 
-.mm-canvas-touch-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: calc(var(--mm-radius-row, 6px) - 2px);
-  background: transparent;
-  color: var(--mm-text-secondary);
-  font-size: 11px;
-  line-height: 1;
+.mm-canvas-touch-actions .mm-canvas-touch-button,
+.mm-canvas-touch-actions .mm-canvas-zoom-indicator {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 7px;
+  font-size: 12px;
+  gap: 4px;
   white-space: nowrap;
-  position: relative;
-  transition:
-    background-color var(--mm-hover-transition, 120ms ease),
-    color var(--mm-hover-transition, 120ms ease);
+  color: var(--mm-text-secondary);
 }
 
-.mm-canvas-touch-button::after {
-  content: '';
-  position: absolute;
-  inset: -8px;
+/* 缩放跨过 100% 时，旁边的新增按钮保持原位。 */
+.mm-canvas-touch-actions .mm-canvas-zoom-indicator {
+  width: 72px;
+  min-width: 72px;
+}
+
+/* 缩放和按压期间保持回根按钮的 44px 命中区不动，保留背景按压反馈。 */
+.mm-canvas-touch-actions .mm-canvas-return-root {
+  touch-action: manipulation;
+  scale: none;
+}
+
+@container mm-root (max-width: 359px) {
+  .mm-canvas-touch-button:not(.mm-canvas-return-root) svg {
+    display: none;
+  }
 }
 
 .mm-canvas-touch-button:active {
@@ -307,6 +393,115 @@
   padding-bottom: calc(
     12px + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px))
   );
+}
+
+/* 平板保留两侧画布，把六个操作放在同一组，避免按钮随横屏宽度分散。 */
+@media (height > 500px) {
+  @container mm-root (width >= 768px) {
+    /* 快捷操作也要避开平板浮动工具条的底部留白。 */
+    .mm-has-mobile-toolbar .mm-canvas-touch-actions {
+      bottom: calc(64px + max(12px, env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
+    }
+
+    .mm-mobile-node-toolbar:not(.mm-title-toolbar) {
+      max-width: 540px;
+      margin-inline: auto;
+      bottom: max(12px, env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px));
+      border: 1px solid var(--mm-border);
+      border-radius: 12px;
+      padding-bottom: 0;
+      box-shadow: var(--mm-shadow-dock);
+      overflow: hidden;
+    }
+  }
+}
+
+/* 手机横屏时让出上下两排节点的位置，格式条沿用手机的 Aa 开关。 */
+@media (width >= 768px) and (height <= 500px) and (pointer: coarse) {
+  .mm-mobile-node-toolbar:not(.mm-mobile-selection-toolbar) .mm-mobile-toolbar-btn {
+    flex-direction: row;
+    min-height: 44px;
+    gap: 6px;
+  }
+
+  .mm-toolbar .mm-mobile-quick-actions:has([data-testid='mm-mobile-format-toggle']) {
+    display: flex;
+  }
+
+  .mm-mobile-quick-actions > button:not([data-testid='mm-mobile-format-toggle']),
+  .mindmap-container .mm-canvas-minimap,
+  .mm-content-stage .mm-format-dock[data-mobile-open='false'] {
+    display: none;
+  }
+}
+
+/* 调整结构、主题时让画布随面板缩小，沿用已有的视口居中和缩放逻辑。 */
+.mm-mobile-preview-panel {
+  flex: 0 0 min(52%, 460px);
+  min-height: 0;
+  border-top: 1px solid var(--mm-border);
+  background: var(--mm-bg-elevated);
+  box-shadow: 0 -3px 12px hsl(var(--shadow-base) / 5%);
+}
+
+.mm-preview-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--mm-border);
+}
+
+.mm-preview-actions button {
+  min-width: 64px;
+  min-height: var(--touch-target-size, 44px);
+  font-size: 14px;
+}
+
+.mm-preview-actions > button {
+  color: var(--mm-primary);
+}
+
+.mm-document-column:has(> .mm-mobile-preview-panel)
+  :is(.mm-format-dock, .mm-canvas-touch-actions, .mm-canvas-minimap, .mm-mobile-node-toolbar:not(.mm-title-toolbar)) {
+  display: none;
+}
+
+.mm-mobile-preview-panel .mm-structure-preset > .mm-structure-thumbnail {
+  width: min(100%, 50px);
+  height: 35px;
+}
+
+@container mm-root (width < 768px) {
+  .mm-mobile-preview-panel .mm-structure-section:not(:last-child) {
+    margin-bottom: 4px;
+  }
+
+  .mm-mobile-preview-panel .mm-panel-section-label {
+    height: 24px;
+  }
+
+  .mm-mobile-preview-panel .mm-structure-preset {
+    padding-block: 4px;
+    gap: 2px;
+  }
+}
+
+@container mm-root (width >= 768px) {
+  .mm-content-stage:has(~ .mm-mobile-preview-panel) {
+    margin-right: min(40%, 360px);
+  }
+
+  .mm-mobile-preview-panel {
+    position: absolute;
+    inset: max(48px, var(--mm-toolbar-height, 36px)) 0 0 auto;
+    width: min(40%, 360px);
+    border: 0;
+    border-left: 1px solid var(--mm-border);
+    box-shadow: none;
+    z-index: 25;
+  }
 }
 
 /* --- 窄屏断点 (< 768px) --- */
@@ -344,10 +539,6 @@
     width: calc(100% - 12px);
   }
 
-  .mm-search-mode {
-    display: none;
-  }
-
   .mindmap-container .react-flow__minimap {
     display: none;
   }
@@ -356,21 +547,13 @@
     max-width: calc(100vw - 52px);
   }
 
-  .outline-multiselect-bar {
-    right: 8px;
-    bottom: calc(8px + max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px)));
-    left: 8px;
-    justify-content: center;
-    transform: none;
+  /* 连续同级多选时，归纳入口应在格式条的初始可见范围内。 */
+  .mm-format-scroller .mm-format-summary {
+    order: -1;
   }
 
-  .mm-mobile-subview .mm-structure-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .mm-mobile-subview .mm-structure-preset {
-    height: 56px;
+  .mm-mn5-summary-pill input {
+    width: 7em;
   }
 
   .mm-mobile-subview .mm-theme-option {
@@ -508,6 +691,41 @@
     inset: -12px;
   }
 
+  /* 按钮与节点相距仅 4px，沿出边方向扩展，避免吃掉正文末尾。 */
+  .mm-touch-canvas .mm-collapse-btn::after {
+    inset: 50% auto auto 50%;
+    width: max(100%, var(--mm-collapse-reach, var(--mm-touch-size)));
+    height: var(--mm-touch-size);
+    transform: translate(-50%, -50%);
+  }
+
+  .mm-touch-canvas .mm-collapse-wrap:is([data-side='top'], [data-side='bottom']) .mm-collapse-btn::after {
+    width: var(--mm-touch-size);
+    height: var(--mm-collapse-reach, var(--mm-touch-size));
+  }
+
+  .mm-touch-canvas .mm-collapse-wrap[data-side='right'] .mm-collapse-btn::after {
+    left: -2px;
+    transform: translateY(-50%);
+  }
+
+  .mm-touch-canvas .mm-collapse-wrap[data-side='left'] .mm-collapse-btn::after {
+    right: -2px;
+    left: auto;
+    transform: translateY(-50%);
+  }
+
+  .mm-touch-canvas .mm-collapse-wrap[data-side='bottom'] .mm-collapse-btn::after {
+    top: -2px;
+    transform: translateX(-50%);
+  }
+
+  .mm-touch-canvas .mm-collapse-wrap[data-side='top'] .mm-collapse-btn::after {
+    bottom: -2px;
+    top: auto;
+    transform: translateX(-50%);
+  }
+
   .collapse-toggle {
     opacity: 0.55;
   }
@@ -530,11 +748,28 @@
     inset: -13px;
   }
 
-  .mm-toolbar .mm-toolbar-button::after,
-  .mm-toolbar .mm-learning-button::after {
-    content: '';
-    position: absolute;
-    inset: -8px;
+  /* 相邻按钮不能用负 inset 扩展热区，否则会劫持邻居的点击。
+     窄屏预留内边距和间隔，其余宽度分给 7 个按钮，多画布时有 8 个。 */
+  .mm-toolbar {
+    --mm-toolbar-button-count: 7;
+
+    min-height: 48px;
+  }
+
+  .mm-toolbar:has(.mm-sheet-switcher) {
+    --mm-toolbar-button-count: 8;
+  }
+
+  .mm-toolbar button {
+    min-height: 44px;
+    min-width: clamp(32px, calc((100cqi - 48px) / var(--mm-toolbar-button-count)), 44px);
+  }
+
+  @container mm-root (max-width: 940px) {
+    .mm-toolbar .mm-sheet-switcher > span,
+    .mm-toolbar .mm-sheet-switcher > svg:last-child {
+      display: none;
+    }
   }
 
   .mm-style-swatch {
@@ -587,21 +822,6 @@
     padding-left: 6px;
   }
 
-  .mm-toolbar > div:first-child .ds-btn::after {
-    content: '';
-    position: absolute;
-    inset: -8px;
-  }
-
-  .mindmap-container .react-flow__controls-button {
-    width: 44px;
-    height: 44px;
-  }
-
-  .mindmap-container .react-flow__controls {
-    margin-bottom: max(env(safe-area-inset-bottom, 0px), var(--mobile-safe-area-bottom, 0px));
-  }
-
   .mm-search-popover .ds-btn,
   .mm-search-popover input {
     min-height: 44px;
@@ -611,6 +831,7 @@
     min-width: 44px;
   }
 
+  .mm-search-mode-button,
   .mm-search-nav-button,
   .mm-search-close,
   .outline-multiselect-btn {

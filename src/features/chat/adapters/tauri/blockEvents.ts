@@ -18,6 +18,8 @@ import { LOG_PREFIX, adapterConsole as console } from './diagnostics';
 import { matchesLlmRequestBodySession } from './sessionEvents';
 import { clearStreamReconnectMetaPatch } from './streamLifecycle';
 import type { TauriAdapterHost, LlmRequestBodyEventPayload } from './adapterHost';
+import { acceptContinuation } from '../../core/store/continuation';
+import { handleVariantRetryEvent } from './variantOperations';
 
 /** rawRequests 中保留完整请求体的最近轮次数（更早轮次 body 置为占位符防止内存无上限增长） */
 const MAX_FULL_RAW_REQUEST_ROUNDS = 10;
@@ -29,6 +31,34 @@ const RAW_REQUEST_BODY_TRUNCATED = '[truncated]';
  */
 export function handleBlockEvent(host: TauriAdapterHost, event: BackendEvent): void {
   if (!host.isSessionRuntimeOwner()) return;
+  const state = host.getCurrentState();
+  if (host.cancelReplayPreparation) return;
+  // A continued answer has no variant tag on the wire. Check its owner
+  // before either sequence bookkeeping or the per-block handlers run.
+  if (event.streamRequestId && event.streamRequestId !== state.continuation?.streamRequestId) return;
+  if (state.continuation && host.streamExpectation?.unconfirmedEvents) {
+    if (!event.streamRequestId) {
+      host.streamExpectation.unconfirmedEvents.push(() => host.handleBlockEvent(event));
+      return;
+    }
+    delete host.streamExpectation.unconfirmedEvents;
+  }
+  const generation = host.streamExpectation?.streamGeneration ?? state.continuation?.streamGeneration;
+  if (!event.variantId && event.streamGeneration !== undefined && generation !== undefined && event.streamGeneration !== generation) return;
+  // Block and session events are delivered independently. A matching
+  // request id proves admission even if stream_start is still queued.
+  if (event.streamRequestId && state.continuation?.phase === 'sent' && event.streamGeneration !== undefined) {
+    host.syncStreamExpectationFromEvent(state.continuation.messageId, undefined, event.streamGeneration);
+    host.storeApi?.setState(acceptContinuation(state, { ...state.continuation, streamGeneration: event.streamGeneration }));
+  }
+  if (event.variantId && handleVariantRetryEvent(host, event)) return;
+  // The session listener rejects unrequested stream_start for historical
+  // replies. Do not attach that window's untagged blocks here either.
+  if (state.sessionStatus === 'idle' && !state.currentStreamingMessageId && !host.streamExpectation) {
+    const id = event.messageId ?? (event.blockId && state.blocks.get(event.blockId)?.messageId);
+    const message = id && state.messageMap.get(id);
+    if (message && (message.blockIds.length || message.variants?.length)) return;
+  }
   try {
     // ChatAnki 工具调用拦截 — 捕获 tool_call 的 start/end/error 供调试面板显示
     {
@@ -174,6 +204,10 @@ export function handleLlmRequestBody(host: TauriAdapterHost, payload: LlmRequest
 
   const state = host.getCurrentState();
   const expectedMessageId = host.streamExpectation?.messageId ?? null;
+  const generation = host.streamExpectation?.streamGeneration ?? state.continuation?.streamGeneration;
+  const generationSuffix = /__stream_generation__(\d+)$/.exec(payload.streamEvent);
+  if (state.sessionStatus === 'idle' || host.cancelReplayPreparation
+    || (generationSuffix && Number(generationSuffix[1]) !== generation)) return;
   const targetMsgId = payload.messageId || state.currentStreamingMessageId || expectedMessageId;
 
   if (!targetMsgId) return;

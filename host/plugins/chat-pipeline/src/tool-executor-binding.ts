@@ -46,6 +46,7 @@ export function bindToolExecutorRegistry(services: Context, registry: ToolExecut
       context.vfs_db = services.get('vfs')?.database ?? null;
       context.llm_manager = services.get('llm') ?? null;
       context.chat_v2_db = services.chatSession.database;
+      context.check_tool_block = init.checkToolBlock;
       context.rag_top_k = init.ragTopK;
       context.rag_enable_reranking = init.ragEnableReranking;
       context.variant_id = init.variantId;

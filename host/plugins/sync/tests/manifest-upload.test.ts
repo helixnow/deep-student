@@ -3,6 +3,7 @@ import { createTestHost } from './host-fixture.ts';
 import plugin from '../index.ts';
 import { createPayloadCodec, type SyncService } from '../api.ts';
 import { createManifest } from '../src/merge.ts';
+import { uploadManifest } from '../src/manifest-upload.ts';
 import { deviceManifestKey, MANIFESTS_PREFIX, parseSyncManifest } from '../src/remote-manifest.ts';
 import type { CloudStorage } from '../../sync-providers/api.ts';
 import { CLOUD_RATE_LIMITED_CODE } from '../../sync-providers/api.ts';
@@ -99,6 +100,28 @@ it('publishes verified bytes with exact state cursors, then removes legacy key',
   expect(storage.files.has(`${MANIFESTS_PREFIX}/current.json`)).toBe(false);
   expect(state.bindInstance).toHaveBeenCalledWith(expect.any(String), 'memory', 'root');
   expect(storage.puts).toEqual(['data_governance/format.json', 'data_governance/instance.json', deviceManifestKey('current')]);
+});
+
+it.each(['publishedMaxSeq', 'cursors'] as const)('keeps the last verified manifest on a %s read failure', async method => {
+  const storage = new Storage();
+  const key = deviceManifestKey('current');
+  await service.uploadManifest(storage.cloud(), manifest('current', 1), options);
+  const before = storage.files.get(key)!.slice();
+  const read = vi.spyOn(state, method).mockImplementationOnce(() => { throw new Error('database busy'); });
+  try {
+    await expect(service.uploadManifest(storage.cloud(), manifest('current', 1, 2), options)).rejects.toThrow('database busy');
+    expect(storage.files.get(key)).toEqual(before);
+    expect(storage.puts.filter(path => path === key)).toHaveLength(1);
+  } finally { read.mockRestore(); }
+});
+
+it('refuses to publish a download acknowledgement into a replaced instance', async () => {
+  const storage = new Storage();
+  storage.seed('data_governance/format.json', { format_version: 4, min_client: 4 });
+  storage.seed('data_governance/instance.json', { instance_id: 'replacement' });
+  await expect(uploadManifest(storage.cloud(), manifest('current', 1), options, () => host.ctx.syncSupport.state, 'original'))
+    .rejects.toThrow('云端实例已更换或丢失');
+  expect(storage.puts).toEqual([]);
 });
 
 it('sync_outer_retry_preserves_rate_limit_without_another_attempt', async () => {

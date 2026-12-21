@@ -1,0 +1,4 @@
+<div .milkdown-slash-menu data-ds-menu="true" data-show="false">
+  <div .ds-slash-scroll-viewport.menu-groups data-ds-scroll-enhanced="true" id="@1" role="listbox" />
+  <div .ds-slash-scroll-track data-enabled="false" data-visible="false">
+    <div .ds-slash-scroll-thumb />

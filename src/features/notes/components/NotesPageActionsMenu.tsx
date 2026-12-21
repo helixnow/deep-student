@@ -7,6 +7,7 @@ import {
   CornersIn,
   CornersOut,
   DownloadSimple,
+  Keyboard,
   MagnifyingGlass,
   NoteBlank,
   Printer,
@@ -14,6 +15,7 @@ import {
   Trash,
   TreeStructure,
 } from '@phosphor-icons/react';
+import { isNotionEditing, setEditingProfile, subscribeEditingProfile } from '@/components/crepe/editingProfile';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { openQuickAssistantWindow } from '@/quick-assistant/window';
@@ -104,6 +106,7 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
   lastSaved,
 }) => {
   const { t, i18n } = useTranslation(['notes']);
+  const notion = React.useSyncExternalStore(subscribeEditingProfile, isNotionEditing, () => false);
   const menuItemRole = hasMobileResourceMenu ? 'menuitem' : undefined;
   const [internalMovingToTrash, setInternalMovingToTrash] = React.useState(false);
   const [internalPrintPreviewOpen, setInternalPrintPreviewOpen] = React.useState(false);
@@ -228,6 +231,22 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
         <kbd>{isMacOS() ? '⌘F' : 'Ctrl+F'}</kbd>
       </DsButton>
       {(isTouchEditingSurface || hasMobileResourceMenu) && readingModeAction}
+      {!readOnly && (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          role={menuItemRole}
+          aria-pressed={notion}
+          title={t('notes:editingProfile.hint')}
+          onClick={() => setEditingProfile(notion ? 'markdown' : 'notion')}
+        >
+          <Keyboard size={16} />
+          <span>{t('notes:editingProfile.label')}</span>
+          <span className="ml-auto text-xs text-muted-foreground">
+            {notion ? 'Notion' : 'Markdown'}
+          </span>
+        </DsButton>
+      )}
       <DsButton
         variant="ghost"
         size="sm"
@@ -241,7 +260,7 @@ export const NotesPageActionsMenu: React.FC<NotesPageActionsMenuProps> = ({
             ? t('notes:toolbar.exit_focus_mode', 'Exit focus mode')
             : t('notes:toolbar.focus_mode', 'Focus mode')}
         </span>
-        <kbd>{isMacOS() ? '⌘⇧U' : 'Ctrl+Shift+U'}</kbd>
+        {!notion && <kbd>{isMacOS() ? '⌘⇧U' : 'Ctrl+Shift+U'}</kbd>}
       </DsButton>
       {extraViewActions}
       {hasMoreWindowedContent && (

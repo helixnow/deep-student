@@ -31,6 +31,9 @@ import {
 
 export function createMediaHandlers(rt: AnkiPluginRuntime): Record<string, CommandHandler> {
   const { ctx, db } = rt;
+  // A second import must not reuse a file until its creator has either
+  // committed the database transaction or rolled the file back.
+  let libraryImport = Promise.resolve();
   return {
       // ---------------------------------------------------------------- 媒体与文件
       read_anki_media: async (args) => {
@@ -51,9 +54,16 @@ export function createMediaHandlers(rt: AnkiPluginRuntime): Record<string, Comma
         const { path: rawPath } = args as { path: string };
         const mediaDir = ankiMediaDirectory(ctx);
         let result: ReturnType<ApkgImporterService['importPath']>;
+        const previous = libraryImport;
+        let release!: () => void;
+        libraryImport = new Promise<void>(resolve => { release = resolve; });
+        await previous;
         try {
           // Rust `apkg_import.rs` 先校验路径，失败仍走命令错误转换；不能把
           // AppError 裸抛到内核（会被当作 handler panic，前端 Promise 不 settle）。
+          if (mediaDir !== ankiMediaDirectory(ctx)) {
+            throw commandError('Validation', '数据目录已经切换，请重新选择导入文件', 'apkg_invalid_input');
+          }
           const readPicked = ankiLocalRuntime().readPickedArchive;
           const service = new ApkgImporterService({
             db: db(),
@@ -61,6 +71,7 @@ export function createMediaHandlers(rt: AnkiPluginRuntime): Record<string, Comma
             closeDatabase: (handle) => ctx.storage.close(handle),
             tempDir: ctx.paths.os.temp,
             mediaDir,
+            renameConflictingMedia: true,
             fsrsOwner: requireFsrsTransactionOwner(ctx),
             compression: (ctx.get('nativeCompression') as NativeCompression | undefined) ?? null,
             logger: ctx.logger,
@@ -91,6 +102,8 @@ export function createMediaHandlers(rt: AnkiPluginRuntime): Record<string, Comma
               'apkg_import_join_failed',
             ),
           );
+        } finally {
+          release();
         }
 
         if (result.importedCards > 0) {

@@ -196,13 +196,16 @@ describe('IncomingShareSheet mobile resilience & error boundary', () => {
         'dstu-incoming-share:share-cancel-orphans',
         JSON.stringify({
           nodes: {
-            'f-1': { id: 'file_orphan_1', name: 'slide1.pdf', type: 'file' },
-            'f-2': { id: 'file_orphan_2', name: 'slide2.pdf', type: 'file' },
-            'f-attached': { id: 'file_consumed', name: 'already.pdf', type: 'file' },
+            'f-1': { id: 'file_orphan_1', name: 'slide1.pdf', type: 'file', createdForShare: true },
+            'f-2': { id: 'file_orphan_2', name: 'slide2.pdf', type: 'file', createdForShare: true },
+            'f-attached': { id: 'file_consumed', name: 'already.pdf', type: 'file', createdForShare: true },
           },
           attached: ['file_consumed'],
         }),
       );
+      dstuGetMock.mockImplementation(async (path: string) => ({
+        ok: true, value: { id: path.slice(1), name: 'slide' + path.slice(-1) + '.pdf', type: 'file' },
+      }));
       dstuDeleteMock
         .mockResolvedValueOnce({ ok: true, value: undefined })
         .mockRejectedValueOnce(new Error('network blip'));

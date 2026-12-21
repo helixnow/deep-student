@@ -17,7 +17,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('@/utils/cloudStorageApi', () => ({
+vi.mock('@/utils/cloudStorageApi', async original => ({
+  ...await original<typeof import('@/utils/cloudStorageApi')>(),
   loadStoredCloudStorageConfigWithCredentials: vi.fn(),
   getCredentialStatus: vi.fn(),
 }));

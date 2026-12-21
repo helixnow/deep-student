@@ -388,6 +388,17 @@ describe('browserApi contracts', () => {
     });
   });
 
+  it('cancels a save if its tab changed during the launchability check', async () => {
+    let isCurrent = true;
+    assertGatesMock.mockImplementationOnce(async () => {
+      isCurrent = false;
+      return { open: true };
+    });
+    await expect(savePageToVfs('bs_1', undefined, () => isCurrent))
+      .rejects.toMatchObject({ code: 'BROWSER_PAGE_CHANGED' });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it('supports savePageToVfs path+bibtex, importDownloadToVfs, grantLocalAccess, and handleDialog', async () => {
     invokeMock
       .mockResolvedValueOnce({

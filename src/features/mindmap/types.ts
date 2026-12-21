@@ -479,6 +479,15 @@ export interface LayoutResult {
   };
 }
 
+/** 导出使用整棵可见树的布局结果，不受当前视口、入场动画和分批挂载影响。 */
+export interface CanvasExportLayout extends LayoutResult {
+  root: MindMapNode;
+  direction: LayoutDirection;
+  styleId: string;
+  edgeType: EdgeType;
+  config?: LayoutConfig;
+}
+
 /** 子树尺寸信息 */
 export interface SubtreeSize {
   width: number;

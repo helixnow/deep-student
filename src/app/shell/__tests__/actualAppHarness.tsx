@@ -73,6 +73,12 @@ export function actualAppHarness(options: { revision?: string; small?: boolean; 
     if (id === 'src/ui-kernel/react') return kernelReact;
     if (id === 'src/ui-kernel/shell-view') return shellView;
     if (id === 'src/events') return events;
+    if (id === 'src/app/navigation/androidBackCoordinator') return {
+      BACK_PRIORITY: { navigation: 0 }, handleBackWithinView: () => false,
+      installAndroidBackBridge: () => noop, installBrowserBackBridge: () => noop,
+      registerBackHandler: () => noop, registerUnifiedBackRunner: () => noop,
+      registerUnifiedForwardRunner: () => noop,
+    };
     if (id === 'src/utils/viewStateManager') return viewState;
     if (id === 'src/app/components/ViewLayerRenderer') return { ViewLayerRenderer };
     if (id === 'react-i18next') return { useTranslation: () => ({ t, i18n }) };

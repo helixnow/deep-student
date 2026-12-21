@@ -215,12 +215,19 @@ describe('QualityMenu', () => {
     const items = screen.getAllByRole('menuitemradio');
     expect(items.map((el) => el.textContent)).toEqual(['1080P', '720P']);
     expect(items[1].getAttribute('aria-checked')).toBe('true');
+    expect.soft(trigger).toHaveAttribute('aria-haspopup', 'menu');
+    expect.soft(items[1]).toHaveFocus();
+    fireEvent.keyDown(items[1], { key: 'ArrowUp' });
+    expect.soft(items[0]).toHaveFocus();
+    fireEvent.keyDown(items[0], { key: 'End' });
+    expect.soft(items[1]).toHaveFocus();
     // 选当前档不触发
     fireEvent.click(items[1]);
     expect(onChange).not.toHaveBeenCalled();
     fireEvent.click(trigger);
     fireEvent.click(screen.getAllByRole('menuitemradio')[0]);
     expect(onChange).toHaveBeenCalledWith(80);
+    expect(trigger).toHaveFocus();
   });
 });
 

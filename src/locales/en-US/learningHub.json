@@ -390,6 +390,8 @@
     "captureTainted": "This video source doesn't allow reading frames",
     "frameTitle": "{{name}} · {{time}}",
     "resumed": "Resumed from {{time}}",
+    "progressReadFailed": "Couldn’t load your last position. You can seek manually in {{name}}.",
+    "progressWriteFailed": "Couldn’t confirm that your position at {{time}} was saved for {{name}}.",
     "selectMode": "Select lines",
     "selectDone": "Done selecting",
     "selectSegment": "Select {{time}}",
@@ -792,6 +794,7 @@
     "childCount_one": "{{count}} item",
     "matchFromIndex": "[Index]",
     "memoryMeta": {
+      "source": "Memory",
       "type": {
         "fact": "Fact",
         "study": "Study",
@@ -812,6 +815,7 @@
       "newNote": "New Note",
       "importMarkdown": "Import Markdown",
       "newExam": "New Question Set",
+      "importIndependent": "Import independent file copies…",
       "newTextbook": "Import files…",
       "newTranslation": "New Translation",
       "newEssay": "New Essay",
@@ -878,6 +882,7 @@
       "noResults": "No matching resources found"
     },
     "loading": {
+      "search": "Searching…",
       "resources": "Loading resources..."
     },
     "empty": {
@@ -927,6 +932,7 @@
       "pdfFirstPage": "Page 1 preview"
     },
     "error": {
+      "search": "Search failed",
       "title": "Failed to load",
       "retry": "Reload",
       "backToHome": "Back to Library Home"
@@ -940,6 +946,11 @@
       "overlayText": "Drop files here to import",
       "overlayTextInFolder": "Drop to import into \"{{folder}}\"",
       "barHint": "Drop to",
+      "sharedImport": "Linked {{count}} matching files, including {{name}}. Changes to the originals will appear here. To edit separately, choose “Import independent file copies”.",
+      "independentImport": "Imported {{count}} independent copies. Editing them will leave the originals unchanged.",
+      "sharedUpdateTitle": "Update the shared file?",
+      "sharedUpdate": "Saving this file updates all linked locations. To edit separately, cancel and choose “Import independent file copies” in the destination folder.",
+      "cancelledUpdate": "Shared file update cancelled",
       "importSuccess": "Imported {{count}} files",
       "importSuccess_one": "Imported {{count}} file",
       "importSuccess_other": "Imported {{count}} files",
@@ -1027,6 +1038,7 @@
       "emptyConfirm": "Are you sure you want to permanently delete all items in the trash? This action cannot be undone.",
       "emptySuccess": "Trash emptied",
       "restoreSuccess": "Restored",
+      "restorePartial": "Restored {{count}} items. Retry the remaining selection.",
       "restoreSuccessWithReindex": "Restored; content search may lag while reindexing",
       "deleteSuccess": "Permanently deleted",
       "confirmPermanentDelete": "Are you sure you want to permanently delete this item? This action cannot be undone.",
@@ -1312,6 +1324,33 @@
     "batch_move_label": "Move selected to group",
     "batch_move_placeholder": "Move to group…",
     "change_root_with_current": "Change root folder (Current: {{folder}})",
+    "study": {
+      "title": "Study records for the current chat space",
+      "scope": "Using current chat permissions",
+      "refresh": "Recheck",
+      "error": "Records or access changed. Recheck to continue.",
+      "busy": "Checking sources…",
+      "empty": "No study records here yet.",
+      "plan": "Plan",
+      "goal": "Goal",
+      "observation": "Observation",
+      "method": "Method",
+      "review": "Pending review or unavailable evidence. Use is paused.",
+      "why": "View sources",
+      "vfs": "Material",
+      "event": "Attempt",
+      "memory": "Memory",
+      "claim": "Prior conclusion",
+      "page": "Page",
+      "byte": "Byte",
+      "edit": "Correct",
+      "confirm": "Dependent plans will pause. Original materials and attempts will remain.",
+      "withdraw": "Withdraw",
+      "save": "Save",
+      "cancel": "Cancel",
+      "prev": "Previous",
+      "next": "Next"
+    },
     "kernelPanel": {
       "title": "Study Preferences & Goals",
       "subtitle": "Applied automatically in new chats and kept steady mid-chat",
@@ -1986,6 +2025,7 @@
     "canonicalOwner": "Home Space",
     "mountSuccess": "Mounted to \"{{name}}\"",
     "unmountSuccess": "Unmounted from Study Space",
+    "chooseAnotherSpace": "That space is no longer available. Choose another space.",
     "loadSpacesFailed": "Could not load Study Spaces",
     "noSpacesAvailable": "No Study Spaces available yet. Create one in the Chat sidebar first.",
     "untitledSpace": "Untitled Study Space",

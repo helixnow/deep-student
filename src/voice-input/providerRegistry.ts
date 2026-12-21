@@ -26,6 +26,9 @@ async function transcribeViaTauri(
   request: VoiceInputTranscriptRequest
 ): Promise<VoiceInputTranscriptionResult> {
   const audioBase64 = await blobToBase64(request.blob);
+  // A cancelled encoding must never reach IPC. A request already sent is
+  // discarded by the controller when the host replies.
+  if (request.signal?.aborted) throw new Error('recording-cancelled');
   return invoke<VoiceInputTranscriptionResult>('voice_input_transcribe', {
     request: {
       audioBase64,

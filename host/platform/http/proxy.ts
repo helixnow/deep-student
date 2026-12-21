@@ -2,13 +2,13 @@
  * 代理环境变量解析与 HTTP 代理请求（llm_manager/mod.rs
  * create_http_client_with_fallback 的代理语义）。
  *
- * Node 的全局 fetch 不读取 `HTTP_PROXY`；需要显式代理时，这里的绝对形式
+ * 不依赖 Node 全局 fetch 是否启用环境代理。需要显式代理时，这里的绝对形式
  * 请求行与 Rust reqwest 的默认行为一致。环境变量全空时按 reqwest 0.11 读取
  * 系统代理（见 system-proxy.ts）。
  *
  * 由 llm 插件下沉至此（W14）：`plugins/llm/src/http_proxy.ts` 保留原名 re-export，并把创建日志接回 llm 日志出口。
  */
-import { isIP } from 'node:net';
+import { isLoopbackHost, parseIp, type IpAddress } from '../net-policy/index.ts';
 import { Agent, Pool, ProxyAgent, type Dispatcher } from 'undici';
 import {
   createPlatformProxyReader, resolveSystemProxy, systemProxyBypassed, type PlatformProxyReader, type SystemProxy,
@@ -22,10 +22,6 @@ export type ProxyEnvironment = Record<string, string | undefined>;
 
 function normalizeHost(host: string): string {
   return host.trim().toLowerCase();
-}
-
-function splitNoProxy(value: string | undefined): string[] {
-  return (value ?? '').split(',').map((entry) => normalizeHost(entry)).filter((entry) => entry !== '');
 }
 
 function targetParts(targetUrl: string): URL {
@@ -42,24 +38,49 @@ function portOf(url: URL): string {
   return url.protocol === 'https:' ? '443' : '80';
 }
 
-function matchesNoProxy(target: URL, entries: string[]): boolean {
-  const host = normalizeHost(target.hostname).replace(/^\[|\]$/g, '');
-  const targetPort = portOf(target);
-  for (const entry of entries) {
-    if (entry === '*') return true;
-    // A bare IPv6 address (including ::1) has no port suffix; bracketed
-    // addresses only have one when the closing bracket is followed by :port.
-    const separator = isIP(entry) === 6 || entry.endsWith(']') ? -1 : entry.lastIndexOf(':');
-    const entryHost = (separator > 0 ? entry.slice(0, separator) : entry).replace(/^\[|\]$/g, '');
-    const entryPort = separator > 0 ? entry.slice(separator + 1) : null;
-    if (entryPort !== null && entryPort !== targetPort) continue;
-    if (entryHost.startsWith('.')) {
-      if (host.endsWith(entryHost)) return true;
+/** Same host, IP subnet and optional port rules for the shell and Host. */
+export function bypassProxy(host: string, rules: string | undefined, port?: string): boolean {
+  if (!rules) return false;
+  const bare = normalizeHost(host).replace(/^\[|\]$/g, '');
+  const address = parseIp(bare);
+  for (const raw of rules.split(',')) {
+    let entry = normalizeHost(raw);
+    if (!entry) continue;
+    // A bare IPv6 address (or IPv6 CIDR) has no port suffix.
+    const withPort = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(entry);
+    if (withPort) {
+      if (withPort[2] !== port) continue;
+      entry = withPort[1]!;
+    }
+    entry = entry.replace(/^\[|\]$/g, '');
+    if (entry === '*' || bare === entry) return true;
+    if (!address) {
+      const suffix = entry.replace(/^\./, '');
+      if (bare === suffix || bare.endsWith(`.${suffix}`)) return true;
       continue;
     }
-    if (host === entryHost || host.endsWith(`.${entryHost}`)) return true;
+    const [network, prefix, extra] = entry.split('/');
+    const rule = parseIp(network!);
+    if (!rule || rule.version !== address.version || extra !== undefined) continue;
+    const bits = address.version === 4 ? 32 : 128;
+    if (prefix !== undefined && !/^\d+$/.test(prefix)) continue;
+    const length = prefix === undefined ? bits : Number(prefix);
+    if (length > bits) continue;
+    const shift = BigInt(bits - length);
+    if ((ipValue(address) >> shift) === (ipValue(rule) >> shift)) return true;
   }
   return false;
+}
+
+function ipValue(ip: IpAddress): bigint {
+  return ip.version === 4
+    ? ip.octets.reduce((n, octet) => (n << 8n) | BigInt(octet), 0n)
+    : ip.segments.reduce((n, part) => (n << 16n) | BigInt(part), 0n);
+}
+
+export function bypassEnvironmentProxy(target: URL, env: ProxyEnvironment): boolean {
+  return bypassProxy(target.hostname, env.NO_PROXY, portOf(target))
+    || bypassProxy(target.hostname, env.no_proxy, portOf(target));
 }
 
 /** reqwest get_sys_proxies: the platform proxy is consulted only when no proxy variable is set at all. */
@@ -70,22 +91,27 @@ export function environmentDefinesProxy(env: ProxyEnvironment): boolean {
 /** 目标 URL 是否应经代理；NO_PROXY 命中时返回 null。环境变量为空时使用系统代理（含系统例外列表）。 */
 export function proxyUrlFor(targetUrl: string, env: ProxyEnvironment, system: SystemProxy | null = null): string | null {
   const target = targetParts(targetUrl);
-  const noProxy = [
-    ...splitNoProxy(env.NO_PROXY),
-    ...splitNoProxy(env.no_proxy),
-  ];
-  if (noProxy.length > 0 && matchesNoProxy(target, noProxy)) return null;
-
+  if (bypassEnvironmentProxy(target, env)) return null;
   const candidates = target.protocol === 'https:'
     ? [env.HTTPS_PROXY, env.https_proxy, env.ALL_PROXY, env.all_proxy]
     : [env.HTTP_PROXY, env.http_proxy, env.ALL_PROXY, env.all_proxy];
   for (const candidate of candidates) {
     const trimmed = (candidate ?? '').trim();
-    if (trimmed !== '') return trimmed;
+    if (trimmed !== '') return trimmed.includes('://') ? trimmed : `http://${trimmed}`;
   }
   if (system === null || environmentDefinesProxy(env)) return null;
   const proxy = target.protocol === 'https:' ? system.https : system.http;
   return proxy === null || systemProxyBypassed(target.hostname, system.bypass) ? null : proxy;
+}
+
+/** Share the Host's lazy platform lookup with shells that have no Chromium PAC resolver. */
+export function createAutomaticProxyResolver(env: ProxyEnvironment, readPlatformProxy = createPlatformProxyReader()) {
+  let systemProxy: Promise<SystemProxy | null> | undefined;
+  return async (url: string): Promise<string | null> => {
+    if (environmentDefinesProxy(env)) return proxyUrlFor(url, env);
+    systemProxy ??= readPlatformProxy().then(settings => settings === null ? null : resolveSystemProxy(settings), () => null);
+    return proxyUrlFor(url, env, await systemProxy);
+  };
 }
 
 /**
@@ -101,7 +127,10 @@ export interface ProxyHttpClient { fetch: typeof fetch; close(): Promise<void> }
  * reqwest RequestBuilder::timeout overrides the manager's default timeout. `null` sends without a total timeout, like a
  * reqwest client built without `.timeout()`; the caller's `signal` (e.g. an idle watchdog) still applies.
  */
-export interface ProxyRequestInit extends RequestInit { requestTimeoutMs?: number | null }
+export interface ProxyRequestInit extends RequestInit {
+  requestTimeoutMs?: number | null;
+  bypassLoopback?: boolean;
+}
 export interface ProxyClientLogger { info(message: string): void; warn(message: string): void }
 export interface ProxyHttpClientOptions {
   /** Platform proxy lookup used when the environment defines no proxy (Windows registry / macOS scutil). */
@@ -120,12 +149,7 @@ export function createProxyHttpClient(environment: ProxyEnvironment = process.en
   clientOptions: ProxyHttpClientOptions = {}): ProxyHttpClient {
   const log = clientOptions.logger ?? STDERR_LOGGER;
   const env = { ...environment };
-  const readPlatformProxy = clientOptions.platformProxy ?? createPlatformProxyReader();
-  // reqwest SYS_PROXIES is a Lazy static: the platform is read once, on first use.
-  let systemProxy: Promise<SystemProxy | null> | undefined;
-  const resolveSystemProxyOnce = (): Promise<SystemProxy | null> => systemProxy ??= environmentDefinesProxy(env)
-    ? Promise.resolve(null)
-    : readPlatformProxy().then(settings => settings === null ? null : resolveSystemProxy(settings), () => null);
+  const resolveProxy = createAutomaticProxyResolver(env, clientOptions.platformProxy);
   let direct: Agent | undefined;
   let timeoutMs: number | undefined;
   let identity = true;
@@ -179,8 +203,9 @@ export function createProxyHttpClient(environment: ProxyEnvironment = process.en
     return false;
   };
   const warnedDeadProxies = new Set<string>();
-  async function resolveDispatcher(url: string): Promise<{ agent: Dispatcher; proxy: string | null }> {
-    const proxy = proxyUrlFor(url, env, await resolveSystemProxyOnce());
+  async function resolveDispatcher(url: string, bypassLoopback?: boolean): Promise<{ agent: Dispatcher; proxy: string | null }> {
+    if (bypassLoopback && isLoopbackHost(new URL(url).hostname)) return { agent: defaultAgent, proxy: null };
+    const proxy = await resolveProxy(url);
     if (proxy === null) return { agent: defaultAgent, proxy: null };
     let agent = proxies.get(proxy);
     if (agent === undefined) {
@@ -209,7 +234,7 @@ export function createProxyHttpClient(environment: ProxyEnvironment = process.en
       let body = init?.body ?? (input instanceof Request ? input.body : undefined);
       const redirect = init?.redirect ?? (input instanceof Request ? input.redirect : 'follow');
       for (let redirects = 0; ; redirects++) {
-        const resolved = await resolveDispatcher(url);
+        const resolved = await resolveDispatcher(url, (init as ProxyRequestInit | undefined)?.bypassLoopback);
         const options: RequestInit & { dispatcher: Dispatcher; duplex?: 'half' } = {
           ...init, method, body, headers, signal, redirect: 'manual', dispatcher: resolved.agent,
           ...(body instanceof ReadableStream ? { duplex: 'half' as const } : {}),
@@ -222,7 +247,7 @@ export function createProxyHttpClient(environment: ProxyEnvironment = process.en
           if (resolved.proxy !== null && isLoopbackProxy(resolved.proxy) && isUnreachableProxyError(error) && canRetryBody) {
             if (!warnedDeadProxies.has(resolved.proxy)) {
               warnedDeadProxies.add(resolved.proxy);
-              log.warn(`本地代理 ${resolved.proxy} 不可达（连接被拒），已自动降级直连`);
+              log.warn(`本地代理 ${new URL(resolved.proxy).origin} 不可达（连接被拒），已自动降级直连`);
             }
             const directOptions: RequestInit & { dispatcher: Dispatcher; duplex?: 'half' } = {
               ...options,

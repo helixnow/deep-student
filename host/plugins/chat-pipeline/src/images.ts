@@ -7,7 +7,8 @@
  * rewrites message payloads for multimodal / text-model request shapes.
  */
 import type { CanonicalContentPart } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
-import { rustTrim } from '../../../platform/util/index.ts';
+import { sniffImageMime } from '../../../platform/native/image/chat-payload.ts';
+import { decodeBase64Standard, rustTrim } from '../../../platform/util/index.ts';
 import {
   imagePart, textPart, type LegacyChatMessage, type MultimodalContentPart,
 } from './microcompact.ts';
@@ -141,7 +142,13 @@ export interface CanonicalVfsImage {
   mimeType: string;
 }
 
-export { sniffImageMime } from '../../../platform/native/image/chat-payload.ts';
+export { sniffImageMime };
+
+/** Legacy image_base64 has no media type. The longest supported signature needs 12 bytes. */
+function legacyImageMime(base64: string): string {
+  const { bytes } = decodeBase64Standard(base64.slice(0, 16));
+  return (bytes && sniffImageMime(bytes)) ?? 'image/jpeg';
+}
 
 export interface ReusedArtifactCoverage {
   coveredImages: Set<string>;
@@ -321,7 +328,7 @@ export function collectRuntimeImages(messages: readonly LegacyChatMessage[],
       }
     } else if (message.image_base64 !== undefined && message.image_base64 !== null) {
       for (const base64 of message.image_base64) {
-        const descriptor = refs[imageIndex] ?? fallback('image/jpeg');
+        const descriptor = refs[imageIndex] ?? fallback(legacyImageMime(base64));
         result.push({
           messageIndex,
           imageIndex,
@@ -427,7 +434,7 @@ export function overrideMessageImagesWithCanonical(message: LegacyChatMessage,
         parts.push(imagePart(payload.mimeType, payload.base64));
         replaced += 1;
       } else if (hasNonEmptyBase64(legacyBase64)) {
-        parts.push(imagePart('image/jpeg', legacyBase64));
+        parts.push(imagePart(legacyImageMime(legacyBase64), legacyBase64));
       }
     });
     message.multimodal_content = parts.some(part => part.type === 'image_url') ? parts : null;
@@ -485,7 +492,7 @@ export function retainSelectedImagesForMultimodal(messages: LegacyChatMessage[],
       message.image_base64.forEach((image, imageIndex) => {
         if (!hasNonEmptyBase64(image)) return;
         if (selected.has(imageSlotKey(messageIndex, imageIndex))) {
-          parts.push(imagePart('image/jpeg', image));
+          parts.push(imagePart(legacyImageMime(image), image));
           validImages += 1;
         } else {
           dropped += 1;

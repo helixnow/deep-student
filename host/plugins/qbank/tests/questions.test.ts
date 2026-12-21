@@ -439,6 +439,87 @@ describe('question_repo.rs / question_bank_service.rs', () => {
     } finally { await f.dispose(); }
   });
 
+  it.each(['hash', 'history', 'favorite'])('rolls back a failed %s side effect before retrying a question edit', async failure => {
+    const f = await fixture();
+    try {
+      const original = await f.host.invoke<Question>('qbank_create_question', { params: questionParams() });
+      const row = () => f.db.one('SELECT * FROM questions WHERE id=?1', [original.id]);
+      const before = row();
+      f.db.exec(`CREATE TEMP TABLE reject_question_edit (enabled INTEGER);
+        INSERT INTO reject_question_edit VALUES (1);
+        CREATE TEMP TRIGGER reject_edit BEFORE ${failure === 'history'
+          ? 'INSERT ON question_history WHEN NEW.field_name=\'answer\' AND' : 'UPDATE OF content_hash ON questions WHEN'}
+          (SELECT enabled FROM reject_question_edit) = 1
+        BEGIN SELECT RAISE(ABORT, 'rejected side effect'); END`);
+      const change = () => failure === 'favorite'
+        ? f.host.invoke<Question>('qbank_toggle_favorite', { questionId: original.id })
+        : f.host.invoke<Question>('qbank_update_question', { request: {
+          question_id: original.id, record_history: failure === 'history',
+          params: { tags: ['错因:计算失误'], answer: 'B', content: 'Edited', is_favorite: true,
+            expected_updated_at: original.updated_at },
+        } });
+      await expect(change()).rejects.toMatchObject({ error_type: 'Database' });
+      expect(row()).toEqual(before);
+      expect(f.db.pluck('SELECT COUNT(*) FROM question_history')).toBe(0);
+      f.db.run('UPDATE reject_question_edit SET enabled=0');
+      expect(await change()).toMatchObject({ is_favorite: true });
+      expect(f.db.pluck('SELECT COUNT(*) FROM question_history')).toBe(failure === 'history' ? 2 : 0);
+    } finally { await f.dispose(); }
+  });
+
+  it('keeps concurrent tags, favorites and corrected verdicts when an older window retries', async () => {
+    const f = await fixture();
+    try {
+      const { id } = await f.host.invoke<Question>('qbank_create_question', { params: questionParams() });
+      const read = () => f.host.invoke<Question>('qbank_get_question', { questionId: id });
+      const mistakes = () => f.host.invoke<{ items: Question[] }>('qbank_list_mistakes', { request: {} });
+      const update = (base: Question, data: Partial<Question>) => f.host.invoke<Question>('qbank_update_question', {
+        request: { question_id: id, params: { ...data, expected_updated_at: base.updated_at }, record_history: false },
+      });
+      const wrong = await f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', {
+        request: { question_id: id, user_answer: 'B', client_request_id: 'mistake' },
+      });
+      const first = await read();
+      const other = await update(first, { tags: ['算术', '窗口二'] });
+      await expect(update(first, { tags: ['算术', '错因:公式记错'] })).rejects.toMatchObject({ error_type: 'Database' });
+      const tagged = await update(await read(), { tags: [...other.tags, '错因:计算失误'] });
+      const starred = await update(tagged, { is_favorite: true });
+      expect((await mistakes()).items).toMatchObject([{ id, tags: tagged.tags, is_favorite: true }]);
+      const correct = () => f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', {
+        request: { question_id: id, user_answer: 'B', regrade_submission_id: wrong.submission_id, is_correct_override: true },
+      });
+      await correct();
+      await correct();
+      await expect(update(starred, { tags: ['算术'] })).rejects.toMatchObject({ error_type: 'Database' });
+      expect((await mistakes()).items).toHaveLength(0);
+      expect(await read()).toMatchObject({ tags: tagged.tags, is_favorite: true, is_correct: true,
+        attempt_count: 1, correct_count: 1 });
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions WHERE question_id=?1', [id])).toBe(1);
+    } finally { await f.dispose(); }
+  });
+
+  it.each([true, false])('does not apply an old self-assessment to a replacement question (explicit ID: %s)', async explicit => {
+    const f = await fixture();
+    try {
+      const { id } = await f.host.invoke<Question>('qbank_create_question', {
+        params: { ...questionParams(), question_type: 'short_answer', options: null },
+      });
+      const answer = { question_id: id, user_answer: '2' };
+      const pending = await f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', { request: answer });
+      expect(pending.is_correct).toBeNull();
+      const newer = await f.host.invoke<Question>('qbank_update_question', {
+        request: { question_id: id, params: { content: '3+4=?', answer: '7', tags: ['新题'], is_favorite: true } },
+      });
+      await expect(f.host.invoke('qbank_submit_answer', {
+        request: { ...answer, is_correct_override: false, regrade_submission_id: explicit ? pending.submission_id : null },
+      })).rejects.toMatchObject({ error_type: 'Validation' });
+      expect(await f.host.invoke('qbank_get_question', { questionId: id })).toEqual(newer);
+      expect(f.db.all('SELECT id,is_correct FROM answer_submissions WHERE question_id=?1', [id]))
+        .toEqual([{ id: pending.submission_id, is_correct: null }]);
+      expect(await f.host.invoke('qbank_list_mistakes', { request: {} })).toMatchObject({ items: [] });
+    } finally { await f.dispose(); }
+  });
+
   it('regrades against the submitted concept and subject after the question is retagged', async () => {
     const f = await fixtureWithMastery();
     try {

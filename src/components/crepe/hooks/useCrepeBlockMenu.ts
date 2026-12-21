@@ -2,7 +2,7 @@
  * Crepe 块操作菜单完整状态与交互 Hook
  *
  * 负责：
- * - 块句柄 pointerdown / pointerup / keydown 监听与无障碍属性注入
+ * - 块句柄点击和键盘菜单请求、无障碍属性注入
  * - 菜单状态同步失效（doc/note/readonly 切换时无竞态残留）
  * - 视口钳制、目标块多选高亮矩形追踪、键盘导航 + typeahead + Android 返回键拦截
  * - 官方块操作（含持久身份复制/跨页移动/块链接）与社区槽位贡献行执行及错误上报
@@ -13,8 +13,8 @@ import type React from 'react';
 import type { Crepe } from '@milkdown/crepe';
 import type { EditorView as ProseEditorView } from '@milkdown/prose/view';
 import i18next from 'i18next';
-import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { registerBackHandler, BACK_PRIORITY, hasOpenRadixOverlayBesides } from '@/app/navigation/androidBackCoordinator';
+import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry';
 import { getErrorMessage } from '@/utils/errorUtils';
 import type { useOptionalUiKernel } from '@/ui-kernel/react';
 import type { EditorBlockMenuContribution, SlotEntry } from '@/ui-sdk';
@@ -40,11 +40,12 @@ import {
 import {
   isBlockTargetCurrent,
   resolveBlockHandleTarget,
-  resolveBlockSelection,
+  resolveMenuBlockSelection,
   resolveStableBlockTarget,
   type BlockTarget,
 } from '../blockTarget';
 import { canEditCrepeView, executeCrepeCommand } from '../commandRegistry';
+import { CREPE_OPEN_BLOCK_MENU_EVENT } from '../plugins/blockSelection/events';
 import { preflightRootBlockIdentity } from '../plugins/blockIdentity/commands';
 import { buildBlockLink } from '../plugins/blockIdentity/links';
 import type { CrepeBlockActionsHost } from '../types';
@@ -329,7 +330,7 @@ export function useCrepeBlockMenu({
     const view = viewRef.current;
     if (!view || !canEditCrepeView(view) || readonlyRef.current) return;
     try {
-      const target = resolveBlockSelection(view);
+      const target = resolveMenuBlockSelection(view);
       if (!target) return;
       const coords = view.coordsAtPos(Math.min(target.pos + 1, view.state.doc.content.size));
       const rows = collectMenuRows(view, target);
@@ -351,43 +352,32 @@ export function useCrepeBlockMenu({
     const container = containerRef.current;
     if (!container) return;
 
-    let pending: { handle: Element; x: number; y: number; pointerId: number } | null = null;
-    const getMenuHandle = (target: EventTarget | null) => {
-      if (!(target instanceof Element)) return null;
-      const handle = target.closest('.milkdown-block-handle');
-      const operation = target.closest('.operation-item');
-      if (!handle || !operation) return null;
-      const items = Array.from(handle.querySelectorAll('.operation-item'));
-      return items.indexOf(operation) === 1 ? handle : null;
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      const handle = getMenuHandle(event.target);
-      pending = handle ? { handle, x: event.clientX, y: event.clientY, pointerId: event.pointerId } : null;
-    };
-    const openHandleMenu = (handle: Element) => {
+    const openHandleMenu = (handle: Element, pointer: boolean, captured?: BlockTarget) => {
       const view = viewRef.current;
       if (!view || readonlyRef.current) return;
       const rect = handle.getBoundingClientRect();
-      const target = resolveBlockHandleTarget(view, handle);
-      if (!target) return;
+      const target = captured ?? resolveBlockHandleTarget(view, handle);
+      if (!target || !isBlockTargetCurrent(view, target)) return;
       const rows = collectMenuRows(view, target);
       // 先按句柄位置放置；渲染后由 useLayoutEffect 按菜单实测尺寸钳入视口
       setBlockMenu({
         target,
         noteId: noteIdRef.current,
+        grip: { left: handle.querySelectorAll('.operation-item')[1]?.getBoundingClientRect().left ?? rect.left, pointer },
         x: rect.right + 6,
         y: Math.max(8, rect.top),
         rows,
       });
     };
-    const onPointerUp = (event: PointerEvent) => {
-      const current = pending;
-      pending = null;
-      if (!current || current.pointerId !== event.pointerId) return;
-      if (Math.hypot(event.clientX - current.x, event.clientY - current.y) >= 8) return;
-      event.preventDefault();
-      event.stopPropagation();
-      openHandleMenu(getMenuHandle(event.target) ?? current.handle);
+    const onOpenRequest = (event: Event) => {
+      if (event.defaultPrevented || !(event.target instanceof Element)) return;
+      if (event.target === viewRef.current?.dom) {
+        event.preventDefault();
+        openBlockMenuAtSelection();
+      } else if (event.target.matches('.milkdown-block-handle')) {
+        event.preventDefault();
+        openHandleMenu(event.target, true, (event as CustomEvent<BlockTarget>).detail);
+      }
     };
     const onHandleKeyDown = (event: KeyboardEvent) => {
       if (isComposingKeyEvent(event)) return;
@@ -397,8 +387,8 @@ export function useCrepeBlockMenu({
       if (!operation) return;
       event.preventDefault();
       event.stopPropagation();
-      const menuHandle = getMenuHandle(operation);
-      if (menuHandle) openHandleMenu(menuHandle);
+      const handle = operation.closest('.milkdown-block-handle');
+      if (handle && operation === handle.querySelectorAll('.operation-item')[1]) openHandleMenu(handle, false);
       // Crepe 的加号仅监听 pointerup，键盘激活复用它的插入与菜单流程。
       else operation.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
     };
@@ -414,16 +404,14 @@ export function useCrepeBlockMenu({
         operation.tabIndex = 0;
       });
     });
-    container.addEventListener('pointerdown', onPointerDown, true);
-    container.addEventListener('pointerup', onPointerUp, true);
+    container.addEventListener(CREPE_OPEN_BLOCK_MENU_EVENT, onOpenRequest);
     container.addEventListener('keydown', onHandleKeyDown, true);
     return () => {
       cancelAnimationFrame(accessibilityFrame);
-      container.removeEventListener('pointerdown', onPointerDown, true);
-      container.removeEventListener('pointerup', onPointerUp, true);
+      container.removeEventListener(CREPE_OPEN_BLOCK_MENU_EVENT, onOpenRequest);
       container.removeEventListener('keydown', onHandleKeyDown, true);
     };
-  }, [isReady, readonly, noteId, containerRef, collectMenuRows, noteIdRef, readonlyRef, setBlockMenu, viewRef]);
+  }, [isReady, readonly, noteId, containerRef, collectMenuRows, noteIdRef, readonlyRef, setBlockMenu, viewRef, openBlockMenuAtSelection]);
 
   // 切换笔记或只读状态时立即清空块菜单与跨页移动弹窗
   useLayoutEffect(() => {
@@ -433,74 +421,141 @@ export function useCrepeBlockMenu({
 
   // Paint the captured sibling range without changing PM selection, document or history.
   // The body portal is independent of editor NodeViews (including upload widgets).
-  const updateBlockMenuHighlights = useCallback(() => {
+  useLayoutEffect(() => {
     if (!blockMenu) {
       setBlockMenuHighlights([]);
       return;
     }
     const { target } = blockMenu;
-    const view = viewRef.current;
-    if (
-      !view
-      || blockMenuRef.current !== blockMenu
-      || readonlyRef.current
-      || blockMenu.noteId !== noteIdRef.current
-      || !isBlockTargetCurrent(view, target)
-    ) {
-      setBlockMenu(null);
-      return;
+    const view = target.view;
+    const el = blockMenuElRef.current;
+    if (!el) return;
+    const clips: HTMLElement[] = [];
+    for (let ancestor = view.dom.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      if (/(auto|scroll|hidden|clip|overlay)/.test(getComputedStyle(ancestor).overflowY)) clips.push(ancestor);
     }
-    const rects: BlockMenuHighlight[] = [];
-    let pos = target.pos;
-    for (const node of target.nodes) {
-      const dom = view.nodeDOM(pos);
-      if (dom instanceof HTMLElement) {
-        const { left, top, width, height } = dom.getBoundingClientRect();
-        if (width > 0 && height > 0) rects.push({ pos, left, top, width, height });
+    let origin: BlockMenuHighlight | undefined;
+    let frame: number | null = null;
+    const update = () => {
+      frame = null;
+      if (blockMenuRef.current !== blockMenu) return;
+      if (readonlyRef.current || blockMenu.noteId !== noteIdRef.current || viewRef.current !== view
+        || !isBlockTargetCurrent(view, target)) {
+        setBlockMenu(null);
+        return;
       }
-      pos += node.nodeSize;
-    }
-    setBlockMenuHighlights(rects);
-  }, [blockMenu, noteIdRef, readonlyRef, setBlockMenu, viewRef]);
-
-  useLayoutEffect(() => {
-    if (!blockMenu) {
-      setBlockMenuHighlights([]);
-      return;
-    }
-    updateBlockMenuHighlights();
-    const observer = new ResizeObserver(updateBlockMenuHighlights);
-    observer.observe(blockMenu.target.view.dom);
-    return () => {
-      observer.disconnect();
+      const rects: BlockMenuHighlight[] = [];
+      let pos = target.pos;
+      for (const node of target.nodes) {
+        const dom = view.nodeDOM(pos);
+        if (dom instanceof HTMLElement) {
+          const { left, top, width, height } = dom.getBoundingClientRect();
+          if (width > 0 && height > 0) rects.push({
+            pos, left, top, width, height,
+            alreadySelected: dom.matches('.ds-block-selected, .ProseMirror-selectednode'),
+          });
+        }
+        pos += node.nodeSize;
+      }
+      let clipTop = 0, clipBottom = window.innerHeight;
+      for (const ancestor of clips) {
+        const bounds = ancestor.getBoundingClientRect();
+        if (!bounds.height) continue;
+        clipTop = Math.max(clipTop, bounds.top);
+        clipBottom = Math.min(clipBottom, bounds.bottom);
+      }
+      const visible = rects.filter(r => r.top < clipBottom && r.top + r.height > clipTop);
+      // A document scroll must not leave an actionable menu over a different block.
+      if (!visible.length && (rects.length || origin)) {
+        setBlockMenu(null);
+        return;
+      }
+      const anchor = rects[0];
+      origin ??= anchor;
+      const dx = anchor && origin ? anchor.left - origin.left : 0;
+      const dy = anchor && origin ? anchor.top - origin.top : 0;
+      // Prefer the outer gutter. If it cannot hold the menu, place it
+      // below or above the target rather than on top of its first line.
+      const gap = 8;
+      const style = getComputedStyle(el);
+      const inset = (name: string) => parseFloat(style.getPropertyValue(name)) || 0;
+      const toolbar = inset('--mobile-toolbar-height') + inset('--mobile-toolbar-keyboard-offset');
+      const bottom = window.innerHeight - toolbar - gap;
+      const coarse = isCoarsePointer();
+      // With the keyboard open, six touch rows may not fit on either side.
+      // Keep at least two actions reachable and let the rest scroll in place.
+      let limit = '';
+      if (coarse && visible.length) {
+        const first = visible[0];
+        const last = visible[visible.length - 1];
+        const room = Math.floor(Math.max(first.top - 2 * gap, bottom - last.top - last.height - gap));
+        if (room >= 2 * 44 + 12 && room < 380) limit = `${room}px`;
+      }
+      if (el.style.getPropertyValue('--ds-block-menu-room') !== limit) {
+        el.style.setProperty('--ds-block-menu-room', limit);
+      }
+      const rect = el.getBoundingClientRect();
+      const leftEdge = (blockMenu.grip?.left ?? blockMenu.x) + dx - gap - rect.width;
+      const beside = leftEdge >= gap && !coarse;
+      const left = beside ? leftEdge : Math.max(gap, Math.min(blockMenu.x + dx, window.innerWidth - rect.width - gap));
+      let preferred = blockMenu.y + dy;
+      if (!beside && visible.length) {
+        const below = visible[visible.length - 1].top + visible[visible.length - 1].height + gap;
+        const above = visible[0].top - gap - rect.height;
+        if (below + rect.height <= bottom) preferred = below;
+        else if (above >= gap) preferred = above;
+        else {
+          // A tall block or range can exceed both free regions. Preserve
+          // the row at the invocation point whenever the viewport allows.
+          const row = visible.find(r => r.top <= preferred + gap && r.top + r.height >= preferred - gap) ?? visible[0];
+          const rowBottom = row.top + row.height;
+          const spaceAbove = row.top - gap;
+          const spaceBelow = bottom - rowBottom;
+          preferred = spaceBelow >= rect.height + gap || spaceBelow >= spaceAbove
+            ? rowBottom + gap
+            : row.top - gap - rect.height;
+        }
+      }
+      const top = Math.max(gap, Math.min(preferred, bottom - rect.height));
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
+      setBlockMenuHighlights(visible.map(r => {
+        const top = Math.max(r.top, clipTop);
+        return { ...r, top, height: Math.min(r.top + r.height, clipBottom) - top };
+      }));
     };
-  }, [blockMenu, updateBlockMenuHighlights]);
-
-  useEventRegistry(
-    blockMenu
-      ? [{ target: 'window', type: 'scroll', options: true, listener: updateBlockMenuHighlights }]
-      : [],
-    [blockMenu, updateBlockMenuHighlights],
-  );
+    const schedule = () => {
+      if (frame === null) frame = requestAnimationFrame(update);
+    };
+    const onScroll = (event: Event) => {
+      if (event.target === window || event.target === document
+        || (event.target instanceof Element && event.target.contains(view.dom))) schedule();
+    };
+    update();
+    if (!isCoarsePointer()) el.focus({ preventScroll: true });
+    const observer = new ResizeObserver(schedule);
+    observer.observe(view.dom);
+    observer.observe(el);
+    const unsubscribe = registerEventEntries([{ target: 'window', type: 'scroll', listener: onScroll, options: true }]);
+    const editor = blockMenu.target.view.dom;
+    const visibility = new MutationObserver(() => {
+      if (editor.closest('[inert], [hidden], .hidden')) setBlockMenu(null);
+    });
+    for (let host = editor.parentElement; host && host !== document.body; host = host.parentElement) {
+      visibility.observe(host, { attributeFilter: ['inert', 'hidden', 'class'] });
+    }
+    return () => {
+      visibility.disconnect();
+      observer.disconnect();
+      unsubscribe();
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [blockMenu, noteIdRef, readonlyRef, setBlockMenu, viewRef]);
 
   // 菜单开/关（对象变化）时重置键盘高亮
   useEffect(() => {
     blockMenuActiveRef.current = -1;
     setBlockMenuActive(-1);
-  }, [blockMenu]);
-
-  // 按菜单实测尺寸钳入视口，替代固定高度估算（菜单项增减后无需回调整数值）
-  useLayoutEffect(() => {
-    const el = blockMenuElRef.current;
-    if (!blockMenu || !el) return;
-    const rect = el.getBoundingClientRect();
-    const left = Math.max(8, Math.min(blockMenu.x, window.innerWidth - rect.width - 8));
-    const top = Math.max(8, Math.min(blockMenu.y, window.innerHeight - rect.height - 8));
-    if (left !== blockMenu.x) el.style.left = `${left}px`;
-    if (top !== blockMenu.y) el.style.top = `${top}px`;
-    if (!isCoarsePointer()) {
-      el.focus({ preventScroll: true });
-    }
   }, [blockMenu]);
 
   useLayoutEffect(() => {
@@ -530,6 +585,7 @@ export function useCrepeBlockMenu({
       if (event instanceof KeyboardEvent && isComposingKeyEvent(event)) return;
       if (!blockMenu) return;
       if (event instanceof KeyboardEvent) {
+        if (event.key === 'Escape' && hasOpenRadixOverlayBesides(null)) return;
         // 子菜单由 AppMenu 处理方向键、激活和返回，不能在捕获阶段执行父级命令。
         if (event.key !== 'Tab' && event.target instanceof Element
           && event.target.closest('.crepe-block-menu[data-app-menu-sub-content]')) return;
@@ -632,6 +688,15 @@ export function useCrepeBlockMenu({
   useEffect(() => {
     if (!blockMenuOpen) return;
     return registerBackHandler(() => {
+      const editor = blockMenuRef.current?.target.view.dom;
+      if (!editor?.isConnected || editor.closest('[inert], [hidden], .hidden')) return false;
+      if (hasOpenRadixOverlayBesides(null)) return false;
+      // 子菜单 portal 不在根节点内，复用本实例触发器的 ArrowLeft 收起和焦点恢复。
+      const group = blockMenuElRef.current?.querySelector('[data-block-group][aria-expanded="true"]');
+      if (group) {
+        group.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+        return true;
+      }
       setBlockMenu(null);
       return true;
     }, BACK_PRIORITY.overlay);

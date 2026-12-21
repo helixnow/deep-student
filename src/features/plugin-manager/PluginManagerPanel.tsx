@@ -238,6 +238,14 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
   const community = filtered.filter((plugin) => plugin.origin === 'community');
   const officialGroups = officialPluginGroups(official);
   const selected = state.plugins.find((plugin) => plugin.id === selectedId);
+  useEffect(() => {
+    // A successful inventory read can remove the current item while its drawer is open.
+    // A later installation with the same id must start with a fresh view.
+    if (state.status !== 'ready' || selectedId === null || selected) return;
+    if (state.config?.pluginId === selectedId) controller.closeConfig();
+    openerRef.current = null;
+    setSelectedId(null);
+  }, [controller, selected, selectedId, state.config, state.status]);
   const names = useMemo(() => new Map(state.plugins.map((plugin) => [plugin.id, pluginName(plugin, t)])), [state.plugins, t]);
   // 详情开着时插件才跑起来（例如刚点了「启动插件」），Host 这时才报告它可配置：就地读出设置，不必关掉重开。
   const selectedConfigurable = selected !== undefined && selected.configurable !== false;
@@ -282,8 +290,12 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
     controller.closeConfig();
     setSelectedId(null);
     requestAnimationFrame(() => {
+      if (openerRef.current) return;
       const fallback = id ? pluginElement(id)?.querySelector<HTMLElement>('button') : undefined;
-      (opener?.isConnected ? opener : fallback)?.focus({ preventScroll: true });
+      // Enabling a filtered-out plugin can remove both the opener and its entire row.
+      const target = opener?.isConnected ? opener : fallback
+        ?? rootRef.current?.querySelector<HTMLElement>('[role="search"] [role="radio"][aria-checked="true"]');
+      target?.focus({ preventScroll: true });
     });
   };
   function pluginElement(id: string): HTMLElement | undefined {
@@ -329,9 +341,10 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
     /\bPROFILE_READ_FAILED\b/.test(state.error.detail);
   const profileCorrupted = state.profileCorrupted || listFailedWithProfileReadError;
   const profileErrorDetail = state.profileError ?? (listFailedWithProfileReadError ? state.error?.detail ?? null : null);
-  const config = state.config;
-  const listLoading = state.status === 'loading' || state.status === 'idle';
-  const noPlugins = !listLoading && state.plugins.length === 0;
+  const config = state.config?.pluginId === selectedId ? state.config : null;
+  const listLoading = (state.status === 'loading' || state.status === 'idle') && state.plugins.length === 0;
+  const listUnavailable = state.status === 'error' && state.plugins.length === 0;
+  const noPlugins = state.status === 'ready' && state.plugins.length === 0;
   useRefreshOnReturn(() => controller.refresh(), !listLoading);
 
   const handleResetCorruptedProfile = async () => {
@@ -347,12 +360,12 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
   };
 
   const narrowing = needle !== '' || filter === 'disabled' || filter === 'problem' || filter === 'safeModePaused';
-  const showMine = filter !== 'builtin' && (!narrowing || filter === 'safeModePaused' || community.length > 0);
+  const showMine = !listUnavailable && filter !== 'builtin' && (!narrowing || filter === 'safeModePaused' || community.length > 0);
   const showStarters = !narrowing && filter !== 'builtin';
-  const showOfficial = filter !== 'mine' && filter !== 'safeModePaused' && !noPlugins && (!narrowing || official.length > 0);
+  const showOfficial = filter !== 'mine' && filter !== 'safeModePaused' && official.length > 0;
   // 清单读完再出现：首帧只有一条「正在读取」，渠道那一行不先占位再跳动。
   const showChannel = channelEnabled && filter === 'all' && !needle && !listLoading;
-  const nothingMatches = !listLoading && !noPlugins && filtered.length === 0 && (narrowing || filter === 'builtin');
+  const nothingMatches = state.status === 'ready' && !noPlugins && filtered.length === 0 && (narrowing || filter === 'builtin');
 
   /** 一个插件在卡片/详情里共用的派生事实与动作。 */
   const facts = (plugin: ManagedPlugin) => {
@@ -529,6 +542,51 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
     </div>
   );
 
+  const errorInDetail = selected && (state.error?.pluginId === selected.id || state.error?.code === 'LIST_FAILED');
+  const errorBanner = state.error && !profileCorrupted ? (() => {
+    const effectiveCode = resolveManagerErrorCode(state.error.code, state.error.detail);
+    const friendly = describeManagerError(t, state.error.code, state.error.detail);
+    return (
+      <div
+        role="alert"
+        data-testid="plugin-manager-error"
+        className="flex min-w-0 flex-wrap items-start justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive [overflow-wrap:anywhere]"
+      >
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex items-center gap-1.5 font-medium">
+            <WarningCircle className="size-4 shrink-0" aria-hidden="true" />
+            {state.error.code === 'LIST_FAILED'
+              ? t('error.list')
+              : state.error.code === 'RELOAD_FAILED'
+                ? t('error.reload')
+                : t('error.title')}
+          </div>
+          {state.error.pluginId && !errorInDetail && <p>{names.get(state.error.pluginId) ?? state.error.pluginId}</p>}
+          <p className="break-words text-xs leading-relaxed text-foreground/90">
+            {friendly.explanation}
+          </p>
+          <details className="text-xs text-muted-foreground">
+            <summary className="cursor-pointer select-none hover:text-foreground">
+              {effectiveCode === 'PLUGIN_INSTALL_FAILED'
+                ? t('error.technicalGeneric')
+                : t('error.technical', { code: effectiveCode })}
+            </summary>
+            <p className="mt-1 break-words font-mono text-2xs opacity-85">{friendly.technical}</p>
+          </details>
+        </div>
+        {state.error.code === 'LIST_FAILED' ? (
+          <DsButton variant="outline" size="sm" disabled={state.status === 'loading'} onClick={() => void controller.refresh()}>
+            {t('actions.retry')}
+          </DsButton>
+        ) : (
+          <DsButton variant="ghost" size="sm" className={COARSE_TOUCH} onClick={() => controller.clearError()}>
+            {t('actions.dismiss')}
+          </DsButton>
+        )}
+      </div>
+    );
+  })() : null;
+
   return (
     <div ref={rootRef} className={cn('space-y-1 pb-10 text-left ui-fade-in-slow', className)} data-testid="plugin-manager">
       <SettingSection title={t('title')} description={t('subtitle')} hideHeader>
@@ -616,42 +674,7 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
               </DsButton>
             </div>
           </div>
-        ) : state.error && !listFailedWithProfileReadError ? (() => {
-          const effectiveCode = resolveManagerErrorCode(state.error.code, state.error.detail);
-          const friendly = describeManagerError(t, state.error.code, state.error.detail);
-          return (
-            <div
-              role="alert"
-              data-testid="plugin-manager-error"
-              className="flex items-start justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
-            >
-              <div className="min-w-0 space-y-1">
-                <div className="flex items-center gap-1.5 font-medium">
-                  <WarningCircle className="size-4 shrink-0" aria-hidden="true" />
-                  {state.error.code === 'LIST_FAILED'
-                    ? t('error.list')
-                    : state.error.code === 'RELOAD_FAILED'
-                      ? t('error.reload')
-                      : t('error.title')}
-                </div>
-                <p className="break-words text-xs leading-relaxed text-foreground/90">
-                  {friendly.explanation}
-                </p>
-                <details className="text-xs text-muted-foreground">
-                  <summary className="cursor-pointer select-none hover:text-foreground">
-                    {effectiveCode === 'PLUGIN_INSTALL_FAILED'
-                      ? t('error.technicalGeneric')
-                      : t('error.technical', { code: effectiveCode })}
-                  </summary>
-                  <p className="mt-1 break-words font-mono text-2xs opacity-85">{friendly.technical}</p>
-                </details>
-              </div>
-              <DsButton variant="ghost" size="sm" className={COARSE_TOUCH} onClick={() => controller.clearError()}>
-                {t('actions.dismiss')}
-              </DsButton>
-            </div>
-          );
-        })() : profileResetResult ? (
+        ) : !errorInDetail && errorBanner ? errorBanner : profileResetResult ? (
           <div
             role="status"
             data-testid="plugin-profile-reset-success"
@@ -700,6 +723,7 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
           </div>
         ) : null}
 
+        {safeMode && !errorInDetail ? errorBanner : null}
         {state.notice?.kind === 'package' ? (
           <InstallFeedback result={state.notice.result} safeMode={safeMode} onDismiss={() => controller.dismissNotice()} />
         ) : null}
@@ -969,6 +993,7 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
                 <DsDialogTitle id={configTitleId}>{pluginName(selected, t)}</DsDialogTitle>
               </DsDialogHeader>
               <DsDialogBody className="py-4">
+                {errorInDetail ? errorBanner : null}
                 <PluginDetail plugin={selected} platform={state.platform ?? 'desktop'} safeMode={safeMode}
                   busy={fact.busy} pendingEnabled={fact.pendingEnabled} uiStatus={fact.uiStatus}
                   errorBudget={errorBudgetOf(errorBudget, selected.id, selected.origin)} autoUninstalled={fact.autoUninstalled}
@@ -991,11 +1016,14 @@ export function PluginManagerPanel({ controller, errorBudget, uiStatus, models, 
                     </div>
                   ) : (
                     <ConfigForm
+                      key={config.pluginId}
                       pluginId={config.pluginId}
                       schema={config.config.schema}
                       values={config.config.values}
                       revision={config.config.revision}
                       saving={config.saving}
+                      reloading={config.reloading}
+                      reloadError={config.reloadError}
                       conflict={config.conflict}
                       message={config.message}
                       issues={config.issues}

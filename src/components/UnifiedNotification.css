@@ -1,8 +1,18 @@
 /* 通知容器：桌面端固定在右下角避让区，完全避开窗口标题栏、二级 Tab 与顶部工具栏 */
 .notification-container {
+  --notif-top: calc(max(var(--mobile-storage-warning-height, 0px), var(--mobile-safe-area-top, env(safe-area-inset-top, 0px))) + 60px);
+  --notif-inset: max(var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px)), var(--keyboard-inset, 0px));
+  --notif-bottom: calc(20px + var(--notif-inset));
+  --notif-space: max(0px, calc(100dvh - var(--notif-top) - var(--notif-bottom)));
+
   position: fixed;
   inset: auto 20px calc(20px + var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px))) auto;
   width: min(420px, calc(100vw - 32px));
+  max-height: var(--notif-space);
+  padding: 5px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
   transform: none;
   display: flex;
   flex-direction: column;
@@ -10,6 +20,19 @@
   gap: 6px;
   z-index: var(--z-toast);
   pointer-events: none;
+}
+
+/* The stack scrolls when the keyboard or short landscape viewport leaves too little room. */
+.notification-container > div {
+  flex: none;
+  min-width: 0;
+}
+
+@media (width >= 768px) {
+  .notification-container {
+    bottom: var(--notif-bottom);
+    right: max(20px, var(--mobile-safe-area-right, env(safe-area-inset-right, 0px)));
+  }
 }
 
 /* 统一通知样式 */
@@ -40,6 +63,7 @@
   background: var(--notif-fill);
   border: 1px solid var(--notif-stroke-color);
   pointer-events: auto;
+  touch-action: pan-y pinch-zoom;
 
   opacity: 1;
   transform: translateY(0) scale(1);
@@ -98,12 +122,33 @@
   --notif-fill: color-mix(in srgb, hsl(var(--warning)) 6%, hsl(var(--card)) 94%);
 }
 
-.unified-notification-content {
-  flex: 1 1 auto;
+.unified-notification-content,
+.unified-notification-body,
+.unified-notification-controls {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.unified-notification-content {
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+}
+
+/* Keep the controls together. When they would squeeze out the message, give them a new line. */
+.unified-notification-body {
+  flex: 1 1 7rem;
+}
+
+.unified-notification-controls {
+  margin-inline-start: auto;
+}
+
+.unified-notification-copy-failed {
+  margin-inline-start: auto;
+  font-size: var(--font-size-sm, 12px);
+  color: hsl(var(--destructive));
 }
 
 .unified-notification-icon {
@@ -131,7 +176,7 @@
 .unified-notification-text {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 12px;
+  font-size: var(--font-size-sm, 12px);
   font-weight: 500;
   line-height: 1.35;
   color: hsl(var(--foreground));
@@ -141,21 +186,19 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   white-space: normal;
-  word-break: break-word;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
   overflow: hidden;
   max-height: 2.7em;
   transition: max-height 250ms var(--ease-standard);
 }
 
+/* Pointer focus fires between down and click. Expanding at that point moves the pressed button. */
 .unified-notification-text.expanded,
-.unified-notification:focus-within .unified-notification-text {
+.unified-notification:has(:focus-visible) .unified-notification-text {
   display: block;
   -webkit-line-clamp: unset;
-  white-space: normal;
-  word-break: break-word;
-  overflow-wrap: break-word;
-  max-height: 60dvh;
+  white-space: pre-wrap;
+  max-height: min(60dvh, max(2.7em, calc(var(--notif-space, 100dvh) - 100px)));
   overflow-y: auto;
   transition: max-height 300ms var(--ease-standard), white-space 0ms;
 }
@@ -172,19 +215,22 @@
   border: 1px solid hsl(var(--notif-accent) / 0.22);
   background: hsl(var(--notif-accent) / 0.08);
   color: hsl(var(--foreground) / 0.72);
-  font-size: 11px;
+  font-size: var(--font-size-xs, 11px);
   font-weight: 650;
   line-height: 1;
 }
 
-.unified-notification-action {
-  flex: 0 0 auto;
+.unified-notification-controls .unified-notification-action {
+  flex: 0 1 auto;
+  min-width: 0;
   height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
   min-height: 24px;
   padding: 2px 8px;
   border: 0;
   border-radius: 4px;
-  font-size: 12px;
+  font-size: var(--font-size-sm, 12px);
   font-weight: 600;
   line-height: 1.2;
   background: hsl(var(--foreground) / 0.05);
@@ -198,7 +244,7 @@
   transition: color 150ms ease-out, opacity 150ms ease-out, background-color 150ms ease-out, text-decoration-color 150ms ease-out;
 }
 
-.unified-notification-action:hover,
+.unified-notification-action:active,
 .unified-notification-action:focus-visible {
   background: hsl(var(--foreground) / 0.06);
   color: hsl(var(--foreground));
@@ -224,7 +270,7 @@
   transition: background-color 150ms ease-out, color 150ms ease-out, opacity 150ms ease-out;
 }
 
-.unified-notification-close:hover,
+.unified-notification-close:active,
 .unified-notification-close:focus-visible {
   color: hsl(var(--foreground) / 0.88);
   background: hsl(var(--foreground) / 0.08);
@@ -237,7 +283,7 @@
   stroke-width: 2;
 }
 
-.unified-notification-copy {
+.unified-notification-controls .unified-notification-copy {
   flex: 0 0 auto;
   width: 18px;
   height: 18px;
@@ -254,11 +300,25 @@
   transition: background-color 150ms ease-out, color 150ms ease-out, opacity 150ms ease-out;
 }
 
-.unified-notification-copy:hover,
+.unified-notification-copy:active,
 .unified-notification-copy:focus-visible {
   color: hsl(var(--foreground) / 0.88);
   background: hsl(var(--foreground) / 0.08);
   opacity: 1;
+}
+
+@media (hover: hover) {
+  .unified-notification-controls button:hover {
+    color: hsl(var(--foreground));
+    background: hsl(var(--foreground) / 8%);
+    opacity: 1;
+  }
+}
+
+.unified-notification-text:focus-visible,
+.unified-notification-copy:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 .unified-notification-copy-icon {
@@ -296,7 +356,8 @@
   .unified-notification.show,
   .unified-notification.hide,
   .unified-notification-text,
-  .unified-notification-text.expanded {
+  .unified-notification-text.expanded,
+  .unified-notification:has(:focus-visible) .unified-notification-text {
     animation: none !important;
     transition: none !important;
   }
@@ -306,31 +367,13 @@
   }
 }
 
-/* ★ 2026-07-08 移动端审计：触屏设备关闭/复制按钮触控目标放大
-   （基准 18px 对指尖过小；桌面鼠标环境保持紧凑） */
-@media (pointer: coarse) {
-  .unified-notification-close,
-  .unified-notification-copy {
-    position: relative;
-    width: 32px;
-    height: 32px;
-  }
-
-  /* L-6：视觉保持 32px，用透明伪元素把命中区扩到 44×44（TouchTarget extend
-     同款做法）。相邻按钮扩区有少量重叠，按 DOM 后者（关闭钮）优先，可接受。 */
-  .unified-notification-close::before,
-  .unified-notification-copy::before {
-    content: '';
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    width: 44px;
-    height: 44px;
-    transform: translate(-50%, -50%);
-  }
-
-  .unified-notification-close {
-    margin-right: -8px;
+/* Use physical targets so copy, close and action never share a tap area. */
+@media (any-pointer: coarse) {
+  .unified-notification-controls .unified-notification-close,
+  .unified-notification-controls .unified-notification-copy {
+    width: var(--touch-target-size, 44px);
+    height: var(--touch-target-size, 44px);
+    margin-right: 0;
   }
 
   .unified-notification-close-icon,
@@ -339,9 +382,13 @@
     height: 14px;
   }
 
-  .unified-notification-action {
-    min-height: 44px;
-    padding: 0 10px; /* keep readable, do not shrink hit */
+  .unified-notification-controls .unified-notification-action {
+    min-height: var(--touch-target-size, 44px);
+    padding: 4px 10px;
+  }
+
+  .unified-notification-count {
+    font-size: var(--m-text-caption, 12px);
   }
 }
 
@@ -349,7 +396,9 @@
    置于顶部安全区与 UnifiedMobileHeader 下方居中，绝不压盖底部聊天输入框、资源选择框或侧栏底部导航 */
 @media (max-width: 767.98px) {
   .notification-container {
-    inset: calc(max(var(--mobile-storage-warning-height, 0px), var(--mobile-safe-area-top, var(--android-safe-area-top, env(safe-area-inset-top, 0px)))) + 60px) auto auto 50%;
+    --notif-bottom: calc(12px + var(--notif-inset));
+
+    inset: var(--notif-top) auto auto 50%;
     width: calc(100vw - 20px);
     transform: translateX(-50%);
     align-items: center;
@@ -357,8 +406,10 @@
 
   /* Keep the player's back and background-play controls available after saving an excerpt. */
   body:has([data-media-source-kind]:not([inert] *, [aria-hidden="true"] *)) .notification-container {
+    --notif-bottom: max(calc(72px + var(--mobile-safe-area-bottom, 0px)), calc(12px + var(--notif-inset)));
+
     top: auto;
-    bottom: calc(72px + max(var(--mobile-safe-area-bottom, 0px), var(--keyboard-inset, 0px)));
+    bottom: var(--notif-bottom);
   }
 
   .unified-notification {
@@ -385,7 +436,7 @@
     min-height: 36px;
   }
 
-  .unified-notification[data-passive] .unified-notification-close {
+  .unified-notification[data-passive] .unified-notification-controls {
     display: none;
   }
 
@@ -393,28 +444,15 @@
     transform: translateY(-10px);
     transition-timing-function: ease-in;
   }
+}
 
-  .unified-notification-text {
-    font-size: 12px;
+/* Short landscape windows can trade width for a single, reachable row above the keyboard. */
+@media (height <= 420px) {
+  .unified-notification {
+    max-width: min(410px, calc(100vw - 32px));
   }
 
-  /* ★ 2026-07-20（R11）：移动端收起态放宽为最多两行 —— 两击确认
-     （unifiedConfirm）的「再次点击确认」提示与长错误文案在单行省略下
-     不点开完全读不到；两行 clamp 保证关键信息首屏可见。
-     展开态（.expanded，专属更高优先级选择器）仍走整段换行 + 60vh 滚动。 */
-  .unified-notification-text {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    white-space: normal;
-    word-break: break-word;
-    overflow-wrap: break-word;
-    max-height: 2.7em;
-  }
-
-  .unified-notification-text.expanded {
-    display: block;
-    -webkit-line-clamp: unset;
-    max-height: 60dvh;
+  .unified-notification-body {
+    flex-basis: 6rem;
   }
 }

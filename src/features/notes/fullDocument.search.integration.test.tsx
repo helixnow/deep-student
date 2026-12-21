@@ -10,6 +10,8 @@ import { createFullDocumentApi, type FullDocumentViewHost } from './fullDocument
 import { FindReplacePanel } from './components/FindReplacePanel';
 import { searchHighlightPlugin, collectSearchMatches, replaceAllSearchMatches } from '@/components/crepe/plugins/searchHighlight';
 import { togglePlugin } from '@/components/crepe/plugins/toggle';
+import { calloutPlugin } from '@/components/crepe/plugins/callout';
+import { wikilinkPlugin } from '@/components/crepe/plugins/wikilink';
 import { installSearchWorkerHarness } from '@/components/crepe/plugins/__tests__/searchWorkerTestHarness';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({
@@ -29,7 +31,7 @@ async function createHost(prefix: string, tail = '') {
   const root = document.createElement('div');
   document.body.appendChild(root);
   const crepe = new Crepe({ root, defaultValue: prefix });
-  crepe.editor.use(searchHighlightPlugin).use(togglePlugin());
+  crepe.editor.use(searchHighlightPlugin).use(togglePlugin()).use(calloutPlugin()).use(wikilinkPlugin({ getNotes: () => [] }));
   await crepe.create();
   const view = crepe.editor.ctx.get(editorViewCtx);
   let windowed = !!tail;
@@ -173,5 +175,74 @@ describe('full draft search with real Crepe and real worker', () => {
     expect(host.view.state.doc).toBe(original);
     expect(host.api.isDocumentWindowed!()).toBe(true);
     expect(host.dirty).toBe(false);
+  });
+});
+
+describe('editor search boundaries', () => {
+  async function showSearch(prefix: string, query: string, replacement: string, tail = '') {
+    const host = await createHost(prefix, tail);
+    const panel = render(<FindReplacePanel editorApi={host.api} initialQuery={query} onClose={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole('search')).toHaveAttribute('aria-busy', 'false'));
+    const find = screen.getByRole('textbox', { name: 'notes:findReplace.findLabel' });
+    fireEvent.click(screen.getByRole('button', { name: 'notes:findReplace.showReplace' }));
+    const replace = screen.getByRole('textbox', { name: 'notes:findReplace.replaceLabel' });
+    fireEvent.change(replace, { target: { value: replacement } });
+    return { ...host, panel, find, replace };
+  }
+
+  it('does not restart a cancelled regex worker and save after the panel was closed', async () => {
+    const { replace, panel, save, crepe } = await showSearch('cat cat', 'cat', 'dog');
+    const harness = installSearchWorkerHarness();
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '使用正则表达式' }));
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      const started = vi.spyOn(Worker.prototype, 'postMessage');
+      fireEvent.keyDown(replace, { key: 'Enter', ctrlKey: true });
+      panel.unmount();
+      expect(started).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(crepe.getMarkdown().trim()).toBe('cat cat');
+    } finally { harness.cleanup(); }
+  });
+
+  it.each(['toggle', 'note'])('releases a temporary %s reveal as soon as the query clears', async type => {
+    const { root, find, save, view } = await showSearch('> [!' + type + ']- Fold\n> hidden needle\n', 'needle', '');
+    const fold = root.querySelector('.crepe-callout__fold, .milkdown-toggle__arrow');
+    expect(fold).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.change(find, { target: { value: '' } });
+    expect(fold).toHaveAttribute('aria-expanded', 'false');
+    expect(save).not.toHaveBeenCalled();
+    expect(undoDepth(view.state)).toBe(0);
+  });
+
+  it('rejects a partial wikilink replacement atomically and allows replacing a plain hit', async () => {
+    const { replace, find, save, crepe } = await showSearch('看 [[note-id|小猫咪]] 和 猫\n', '猫', '狗');
+    expect(screen.getByText('1/2')).toBeVisible();
+    await act(async () => { fireEvent.keyDown(replace, { key: 'Enter', ctrlKey: true }); });
+    expect(screen.getByRole('alert')).toBeVisible();
+    expect(crepe.getMarkdown().trim()).toBe('看 [[note-id|小猫咪]] 和 猫');
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.keyDown(find, { key: 'Enter' });
+    await act(async () => { fireEvent.keyDown(replace, { key: 'Enter' }); });
+    expect(save).toHaveBeenCalledOnce();
+    expect(crepe.getMarkdown().trim()).toBe('看 [[note-id|小猫咪]] 和 狗');
+  });
+
+  it('keeps a surrogate pair whole across mark boundaries after serialization and reopening', async () => {
+    const { replace, crepe } = await showSearch('A**B** 犬', 'AB', '😀');
+    await act(async () => { fireEvent.keyDown(replace, { key: 'Enter' }); });
+    expect(crepe.getMarkdown()).toContain('😀');
+    const reopened = await createHost(crepe.getMarkdown());
+    expect(reopened.view.state.doc.textContent).toBe('😀 犬');
+  });
+
+  it('offers Undo after a trailing paragraph was appended to a replaced heading in the hidden tail', async () => {
+    const { replace, view, save } = await showSearch('Prefix', 'needle', 'new', '\n- list\n\n## needle\n');
+    await act(async () => { fireEvent.keyDown(replace, { key: 'Enter' }); });
+    expect(save).toHaveBeenCalledOnce();
+    expect(view.state.doc.textContent).toContain('new');
+    fireEvent.click(screen.getByRole('button', { name: 'notes:findReplace.undoReplace' }));
+    expect(view.state.doc.textContent).toBe('Prefixlistneedle');
+    expect(undoDepth(view.state)).toBe(0);
   });
 });

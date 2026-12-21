@@ -1,6 +1,6 @@
 import React from 'react';
 import * as platform from '@/utils/platform';
-import { saveContentNow } from '@/shared/content/contentDirtyRegistry';
+import { isContentDirty, saveContentNow } from '@/shared/content/contentDirtyRegistry';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import zhNotes from '@/locales/zh-CN/notes.json';
@@ -185,6 +185,19 @@ describe('Notes locale parity for Stage 5 fixes', () => {
     expect(zhNotes.actions.undo).toBeTruthy();
     expect(enNotes.actions.undo).toBeTruthy();
   });
+});
+
+it('exposes a reversible Notion input profile without advertising the conflicting focus shortcut', () => {
+  render(<NotesPageActionsMenu {...makePageMenuProps()} />);
+  const button = screen.getByText('Markdown').closest('button')!;
+  expect(button).toHaveAttribute('aria-pressed', 'false');
+  fireEvent.click(button);
+  try {
+    expect(button).toHaveAttribute('aria-pressed', 'true');
+    expect(button).toHaveTextContent('Notion');
+    expect(screen.queryByText(/^(Ctrl\+Shift\+U|⌘⇧U)$/)).toBeNull();
+  } finally { fireEvent.click(button); }
+  expect(button).toHaveTextContent('Markdown');
 });
 
 describe('NotesPageActionsMenu Move to Trash', () => {
@@ -393,6 +406,60 @@ describe('NoteLearningViews inline Move to Trash and Delete key', () => {
 });
 
 describe('NotesEditorHeader draft vs commit title sync and keyboard exit', () => {
+  it('allows the same rename again after an external title change or history restore', async () => {
+    const save = vi.fn(async (_title: string) => {});
+    const header = (title: string) => (
+      <NotesEditorHeader noteId="title-history" initialTitle={title} lastSaved={null} onTitleChange={save} />
+    );
+    const view = render(header('Original'));
+    const input = screen.getByRole('textbox', { name: zhNotes.header.documentTitle });
+    const rename = async () => {
+      fireEvent.change(input, { target: { value: 'Final' } });
+      await act(async () => { fireEvent.blur(input); });
+    };
+    await rename();
+    view.rerender(header('Final'));
+    view.rerender(header('Restored'));
+    expect(input).toHaveValue('Restored');
+    await rename();
+    expect(save.mock.calls).toEqual([['Final'], ['Final']]);
+  });
+
+  it('keeps a failed rename editable and retries the same title from the keyboard', async () => {
+    const save = vi.fn(async (_title: string) => {}).mockRejectedValueOnce(new Error('offline'));
+    render(<NotesEditorHeader noteId="retry-title" initialTitle="Old" lastSaved={null} onTitleChange={save} />);
+    const input = screen.getByRole('textbox', { name: zhNotes.header.documentTitle });
+    fireEvent.change(input, { target: { value: '中文笔记 · Version 2' } });
+    await act(async () => { fireEvent.blur(input); });
+    expect(input).toHaveValue('中文笔记 · Version 2');
+    expect(input).toHaveAccessibleDescription(zhNotes.errors.title_save_failed);
+    expect(isContentDirty('note', 'retry-title')).toBe(true);
+    await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+    expect(save.mock.calls).toEqual([['中文笔记 · Version 2'], ['中文笔记 · Version 2']]);
+    expect(isContentDirty('note', 'retry-title')).toBe(false);
+    expect(input).not.toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it.each([false, true])('preserves edits made during a pending title write (failed: %s)', async failed => {
+    let settle!: () => void;
+    const save = vi.fn(async (_title: string) => {}).mockImplementationOnce(() =>
+      new Promise<void>((resolve, reject) => { settle = () => failed ? reject(new Error('offline')) : resolve(); }));
+    render(<NotesEditorHeader noteId="slow-title" initialTitle="Old" lastSaved={null} onTitleChange={save} />);
+    const input = screen.getByRole('textbox', { name: zhNotes.header.documentTitle });
+    fireEvent.change(input, { target: { value: 'First' } });
+    let pending!: Promise<boolean>;
+    await act(async () => {
+      if (failed) fireEvent.blur(input);
+      else pending = saveContentNow('note', 'slow-title');
+    });
+    fireEvent.change(input, { target: { value: 'Second' } });
+    await act(async () => { settle(); if (pending) await pending; });
+    expect(input).toHaveValue('Second');
+    expect(isContentDirty('note', 'slow-title')).toBe(true);
+    await act(async () => { fireEvent.blur(input); });
+    expect(save.mock.calls).toEqual([['First'], ['Second']]);
+  });
+
   it('restores an Android title after a reload, never over a different saved title', async () => {
     const android = vi.spyOn(platform, 'isAndroidMobileShell').mockReturnValue(true);
     const key = 'notes:pending-title:title-restore';

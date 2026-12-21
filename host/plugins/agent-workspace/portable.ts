@@ -15,7 +15,7 @@ export { resolveImage } from './src/vfs-resolver/image.ts';
 export {
   resolveEssay, resolveInsightCard, resolveMindmap, resolveNote, resolveTranslation,
 } from './src/vfs-resolver/resources.ts';
-export { textbookFileRow } from './repository/vfs-resolver-repository.ts';
+export { captureVfsSource, fileExtractedTextRow, readableFileBinding, resolveVfsSource, sameFileBinding, textbookFileRow } from './repository/vfs-resolver-repository.ts';
 export { completionMessageExists, nowCompletionTimestamp } from './src/workspace/completion-outbox.ts';
 export {
   MAX_CONCURRENT_WORKERS, MAX_SUBAGENT_DEPTH, SUBAGENT_WAIT_BUDGET_SECS, WORKER_PIPELINE_CANCEL_GRACE_SECS,

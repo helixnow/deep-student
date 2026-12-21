@@ -3,7 +3,9 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { AnimatePresence, motion, useMotionValue, animate } from 'framer-motion';
 import { Pause, Play, Square, Coffee, Brain, ArrowsOut, PictureInPicture, CaretLeft, CaretRight, SkipForward, X } from '@phosphor-icons/react';
-import { usePomodoroStore, syncPomodoroSettingsFromBackend } from '../stores/usePomodoroStore';
+import {
+  POMODORO_STORAGE_KEY, syncPomodoroSettingsFromBackend, syncSharedTimer, usePomodoroStore,
+} from '../stores/usePomodoroStore';
 import type { PomodoroState } from '../types';
 import { MIN_FOCUS_SECONDS_FOR_CREDIT } from '../utils/focusDuration';
 import { useLocalDateKey } from '../utils/localDate';
@@ -80,7 +82,10 @@ const phaseProgress = (
 };
 
 function miniPhaseKey(state: PomodoroState): string {
-  return JSON.stringify([state.sessionStartTime, state.mode, state.status, state.currentTaskId]);
+  const clock = state.status === 'paused'
+    ? [state.timeLeft, state.pausedFractionMs]
+    : state.phaseEndsAt ?? state.phaseStartedAt;
+  return JSON.stringify([state.phaseId ?? state.sessionStartTime, state.mode, state.status, state.currentTaskId, clock]);
 }
 
 /** 初次就绪和后续刷新都使用本轮锁定的时长与模式。 */
@@ -185,7 +190,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
 }) => {
   const { t } = useTranslation('todo');
   const {
-    mode, status, timeLeft, currentTaskId, currentTaskTitle, settings, sessionStartTime,
+    mode, status, timeLeft, currentTaskId, currentTaskTitle, settings, sessionStartTime, phaseId,
     sessionCountUp, sessionDuration, phaseExtraSeconds, pause, resume, stop, skipBreak,
     tick, syncCalendarDay, syncWallClock, isImmersive, setImmersive,
   } = usePomodoroStore();
@@ -249,6 +254,9 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
     [
       { target: 'document', type: 'visibilitychange', listener: () => syncWallClock() },
       { target: 'window', type: 'focus', listener: () => syncWallClock() },
+      { target: 'window', type: 'storage', listener: (event: Event) => {
+        if ((event as StorageEvent).key === POMODORO_STORAGE_KEY) syncSharedTimer();
+      } },
     ],
     [syncWallClock],
   );
@@ -261,7 +269,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
 
   useEffect(broadcastCurrentPhase, [
     mode, status, timeLeft, currentTaskId, currentTaskTitle, settings,
-    countUpWork, phaseExtraSeconds, sessionDuration, sessionStartTime,
+    countUpWork, phaseExtraSeconds, sessionDuration, sessionStartTime, phaseId,
   ]);
 
   // ★ 3.2 置顶小窗：监听小窗命令 + ready 请求；停止时收回小窗

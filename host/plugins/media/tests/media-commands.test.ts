@@ -347,6 +347,36 @@ it('media_progress_get and media_progress_set round-trip via the command layer',
   }).finished).toBe(false);
 });
 
+it('media_progress_set duration-only updates leave another player’s position, completion and recency intact', async () => {
+  insertFile('file_talk', 'talk.mp3', 'audio/mpeg');
+  conn.exec(`INSERT INTO resources (id, hash, type, storage_mode, data, ref_count, created_at, updated_at)
+    VALUES ('res_talk', 'hash_talk', 'audio', 'inline', '', 0, 1, 1)`);
+  conn.run("UPDATE files SET resource_id = 'res_talk' WHERE id = 'file_talk'");
+  const resourceId = 'file_talk';
+  await expect(host.invoke('media_progress_set', { resourceId, durationMs: 8_000 }))
+    .resolves.toMatchObject({ lastPositionMs: 0, watchedMs: 0, finished: false, durationMs: 8_000 });
+  await host.invoke('media_progress_set', {
+    resourceId, positionMs: 75_000, watchedDeltaMs: 12_345, finished: false,
+  });
+  conn.run('UPDATE media_progress SET updated_at = 1234 WHERE resource_id = ?1', [resourceId]);
+
+  const corrected = await host.invoke('media_progress_set', { resourceId: 'res_talk', durationMs: 78_000 });
+  expect(corrected).toEqual({
+    resourceId, lastPositionMs: 75_000, watchedMs: 12_345, finished: false, durationMs: 78_000, updatedAt: 1234,
+  });
+  await expect(host.invoke('media_progress_get', { resourceId })).resolves.toEqual(corrected);
+  await expect(host.invoke('media_library_list', {})).resolves.toMatchObject([{
+    id: resourceId, lastWatchedAt: 1234, durationMs: 78_000,
+    progress: { lastPositionMs: 75_000, watchedMs: 12_345, finished: false },
+  }]);
+  // Malformed legacy data must not let a failed readback partially commit a duration update.
+  conn.run("UPDATE media_progress SET watched_ms = 'invalid' WHERE resource_id = ?1", [resourceId]);
+  await expect(host.invoke('media_progress_set', { resourceId, durationMs: 99_000 }))
+    .rejects.toContain('database-failed');
+  expect(conn.pluck('SELECT duration_ms FROM media_progress WHERE resource_id = ?1', [resourceId]))
+    .toBe(78_000);
+});
+
 it('D1-L18-M03 media_progress_get/set map each database step to database-failed (commands.rs:533-566)', async () => {
   insertFile('file_talk', 'talk.mp3', 'audio/mpeg');
   const dbFailed = (message: string) => JSON.stringify({ code: 'database-failed', message });
@@ -440,6 +470,60 @@ it('L18-M01 media_transcript_get snapshots scheduler running state (commands.rs:
   pdfRunning = false;
   await expect(host.invoke('media_transcript_get', { resourceId: 'file_running' }))
     .resolves.toMatchObject({ status: 'none' });
+});
+
+it('keeps the library in sync with queued, running and interrupted transcription on reopen', async () => {
+  insertFile('file_recording', 'lecture.mp3', 'audio/mpeg');
+  const expectStatus = async (status: string) => {
+    await expect(host.invoke('media_library_list', {}))
+      .resolves.toMatchObject([{ id: 'file_recording', transcript: { status } }]);
+    await expect(host.invoke('media_transcript_get', { resourceId: 'file_recording' }))
+      .resolves.toMatchObject({ status });
+  };
+  pdfRunning = true;
+  await expectStatus('queued');
+  conn.run("UPDATE files SET processing_status = 'asr' WHERE id = 'file_recording'");
+  repos.mediaTranscripts.applyPlan(conn, 'file_recording', [{ startMs: 0, endMs: 3000 }]);
+  await expectStatus('running');
+  pdfRunning = false;
+  await expectStatus('partial');
+  conn.run("UPDATE files SET processing_status = 'error' WHERE id = 'file_recording'");
+  await expectStatus('error');
+});
+
+it('invalid replacement captions leave the current transcription running', async () => {
+  insertFile('file_busy', 'lecture.mp3', 'audio/mpeg');
+  pdfRunning = true;
+  const subtitle = path.join(root, 'empty.srt');
+  fs.writeFileSync(subtitle, 'No timed captions');
+  await expect(host.invoke('media_transcript_import', { resourceId: 'file_busy', path: subtitle }))
+    .rejects.toContain('invalid-input');
+  expect(pdfRunning).toBe(true);
+  expect(startedFiles).toEqual([]);
+});
+
+it('rolls back a failed caption replacement with its projection and preserves playback progress', async () => {
+  const resourceId = 'file_replace';
+  insertFile(resourceId, 'lecture.mp3', 'audio/mpeg');
+  const info = loadMediaFile(conn, resourceId);
+  importSubtitle(conn, repos.mediaTranscripts, repos.files, info, 'old.srt',
+    Buffer.from('1\n00:00:00,000 --> 00:00:08,000\noriginal\n'));
+  const progress = await host.invoke('media_progress_set', {
+    resourceId, positionMs: 5_400_000, durationMs: 7_200_000, watchedDeltaMs: 25_000, finished: false,
+  });
+  const before = await host.invoke('media_transcript_get', { resourceId });
+  const subtitle = path.join(root, 'new.srt');
+  fs.writeFileSync(subtitle, '1\n01:00:00,000 --> 01:00:01,000\nreplacement\n');
+  conn.exec(`CREATE TRIGGER reject_replacement BEFORE UPDATE OF extracted_text ON files
+    BEGIN SELECT RAISE(ABORT, 'projection rejected'); END;`);
+  await expect(host.invoke('media_transcript_import', { resourceId, path: subtitle })).rejects.toBeDefined();
+  expect(await host.invoke('media_transcript_get', { resourceId })).toEqual(before);
+  expect(await host.invoke('media_progress_get', { resourceId })).toEqual(progress);
+  expect(startedFiles).toEqual([]);
+  conn.exec('DROP TRIGGER reject_replacement');
+  await expect(host.invoke('media_transcript_import', { resourceId, path: subtitle }))
+    .resolves.toMatchObject({ segments: [{ text: 'replacement' }] });
+  expect(await host.invoke('media_progress_get', { resourceId })).toEqual(progress);
 });
 
 it('L18-M01 cancellation failure is a wire database error and stops import before writes', async () => {
@@ -658,6 +742,19 @@ it('media_chapters uses the first related handout with anchors', async () => {
     { title: '二、正则化', seconds: 750 },
   ]);
   expect(await host.invoke('media_chapters', { resourceId: '   ' })).toEqual([]);
+
+  conn.run(`INSERT INTO resources (id, hash, type, storage_mode, data, ref_count, created_at, updated_at)
+    VALUES ('res_lec', 'hash_lec', 'audio', 'inline', '', 0, 1, 1)`);
+  conn.run("UPDATE files SET resource_id = 'res_lec' WHERE id = 'file_lec'");
+  noteContents.set('note_new', [
+    '## Opening', '[媒体@file_lec:00:30]', '## Summary [媒体 @res_lec:1:31:30]',
+    '## Other', '[媒体@file_else:00:09]',
+  ].join('\n'));
+  for (const resourceId of ['file_lec', 'res_lec']) {
+    await expect(host.invoke('media_chapters', { resourceId })).resolves.toEqual([
+      { title: 'Opening', seconds: 30 }, { title: 'Summary', seconds: 5490 },
+    ]);
+  }
 });
 
 it('textbooks_update_bookmarks persists the array and refreshes updated_at', async () => {

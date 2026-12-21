@@ -1,6 +1,8 @@
 import React, { useMemo, memo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Brain } from '@phosphor-icons/react';
+import { isCodeFenceClose, parseCodeFenceOpen } from './markdownCodeRanges';
+import { isTableSeparator } from './markdownTableRows';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { handleMarkdownCopyEvent } from './markdownCopyFidelity';
 import { BlockedMarkdownRenderer } from './BlockedMarkdownRenderer';
@@ -61,12 +63,6 @@ const EMPTY_REMARK_PLUGINS: any[] = [];
 // - 在 natural preset 下文本以 API 原生速度流出，partial text 仅短暂可见
 //
 // KaTeX 已有 `throwOnError: false` 兜底，单点解析失败不会让组件崩。
-function isTableDelimiterLine(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
-  return /^\|?(?:\s*:?-{1,}:?\s*\|)+\s*(?::?-{1,}:?\s*\|?)?$/.test(trimmed);
-}
-
 function isClosedTableLine(line: string): boolean {
   const trimmed = line.trim();
   return trimmed.startsWith('|') && trimmed.endsWith('|') && !trimmed.endsWith('\\|');
@@ -189,19 +185,20 @@ export function stabilizeStreamingMarkdownTables(
   const normalized = content.includes('\r') ? content.replace(/\r\n/g, '\n') : content;
   const lines = normalized.split('\n');
   const output: string[] = [];
-  let inCodeFence = false;
+  let openFence: string | null = null;
   let i = 0;
 
   while (i < lines.length) {
     const line = lines[i];
-    if (/^\s{0,3}(?:```|~~~)/.test(line)) {
-      inCodeFence = !inCodeFence;
+    if (openFence) {
+      if (isCodeFenceClose(line, openFence)) openFence = null;
       output.push(line);
       i += 1;
       continue;
     }
 
-    if (inCodeFence || !line.includes('|')) {
+    openFence = parseCodeFenceOpen(line);
+    if (openFence || !line.includes('|')) {
       output.push(line);
       i += 1;
       continue;
@@ -237,7 +234,7 @@ export function stabilizeStreamingMarkdownTables(
       continue;
     }
 
-    if (!isTableDelimiterLine(nextLine)) {
+    if (!isTableSeparator(nextLine)) {
       output.push(line);
       i += 1;
       continue;
@@ -269,13 +266,13 @@ export function stabilizeStreamingMarkdownTables(
       const isLastLineOfStream = i === lines.length - 1;
       const isClosed = isClosedTableLine(rowLine);
 
-      // 末尾未闭合的半截表格行：直接剥离
-      if (isLastLineOfStream && !isClosed) {
+      // 允许省略外侧竖线。已有完整列数时不能隐藏最后一行。
+      const rawCells = splitMarkdownTableCells(rowLine);
+      if (isLastLineOfStream && !isClosed && rawCells.length < colCount) {
         i += 1;
         continue;
       }
 
-      const rawCells = splitMarkdownTableCells(rowLine);
       const paddedCells = rawCells.slice(0, colCount);
       while (paddedCells.length < colCount) {
         paddedCells.push('');
@@ -292,7 +289,7 @@ export function stabilizeStreamingMarkdownTables(
         continue;
       }
 
-      if (rawCells.length === colCount && isClosed) {
+      if (rawCells.length >= colCount) {
         output.push(rowLine);
       } else {
         output.push(`| ${paddedCells.join(' | ')} |`);

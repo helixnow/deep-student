@@ -699,6 +699,8 @@ export function runDialecticReflection(input: DialecticReflectionInput): Dialect
         suggestedPayload: {
           subject: wp.subject,
           knowledge_point: wp.knowledge_point,
+          last_seen: wp.last_seen,
+          profileVersion: input.learnerProfile.version,
           daysAgo,
         },
       });

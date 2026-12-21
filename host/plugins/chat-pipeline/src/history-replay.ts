@@ -6,6 +6,7 @@ import { sanitizeRetrievalOutputForLlm } from './citations.ts';
 import type { LegacyChatMessage } from './microcompact.ts';
 import { nowEpochNanos, toRfc3339Opts } from '../../../platform/time/index.ts';
 import { applyToolResultBudget, cloneAgentJson, DEFAULT_TOOL_RESULT_CHAR_BUDGET, isRawJsonAtom, type AgentJson } from '../../../kernel/agent-api.ts';
+import { needsToolEvidence } from './tool-evidence.ts';
 
 export function historyMessage(role: string, content: string): LegacyChatMessage {
   return { role, content, timestamp: toRfc3339Opts(nowEpochNanos(), 'AutoSi', true),
@@ -115,6 +116,7 @@ function toolPair(id: string, name: string, input: unknown, output: unknown, suc
   if (sourceBlockId != null && sourceBlockId !== '') {
     tool.metadata = { sourceBlockId };
   }
+  if (needsToolEvidence(name)) assistant.evidenceTool = tool.evidenceTool = name;
   return [assistant, tool];
 }
 

@@ -1,5 +1,3 @@
-import { fs } from '../src/local-runtime.ts';
-import { dirname } from '../../../platform/util/path.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type { CoordinatedDatabaseName, DatabaseHandle, StorageService } from '../../../platform/storage/api.ts';
 import type { PathsService } from '../../../platform/paths/api.ts';
@@ -7,17 +5,11 @@ import type { BatchQuarantineResult } from '../api.ts';
 import { buildIdColumnMap } from './conflict-commands.ts';
 import { retryQuarantinedChange } from '../repository/quarantine.ts';
 import { isMasterySubjectSource, type MasteryHooks } from '../repository/apply-databases.ts';
-import { listQuarantineIds, sqliteTableExists } from '../repository/conflicts.ts';
+import { listQuarantineIds, quarantineRowId } from '../repository/conflicts.ts';
 import { activeV5HeadCommit, hydrateV5HeadCommitFromState } from '../repository/v5-head-commit.ts';
+import { openQuarantine, queryDatabases as databases } from '../repository/query-databases.ts';
 
-const databases: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
-function open(storage: StorageService, name: CoordinatedDatabaseName): DatabaseHandle {
-  const path = storage.pathOf(name);
-  if (!fs.existsSync(dirname(path))) throw new Error(`unable to open database file: ${path}`);
-  return storage.openFile(path, { profile: 'plain' });
-}
 
 function refreshMastery(name: CoordinatedDatabaseName, db: DatabaseHandle, mastery: MasteryHooks | undefined,
   appliedTables: ReadonlySet<string>): void {
@@ -39,26 +31,22 @@ export async function retryQuarantine(
   storage: StorageService,
   paths: PathsService,
   databaseName: string,
-  quarantineId: number,
+  quarantineId: number | string,
   mastery?: MasteryHooks,
 ): Promise<boolean> {
   const name = databases.find(value => value === databaseName);
   if (!name) throw new CommandError(`未知数据库: ${databaseName}`);
-  let db: DatabaseHandle;
+  const db = openQuarantine(storage, name);
+  if (!db) return false;
   try {
-    db = open(storage, name);
-  } catch (error) {
-    throw new CommandError(`打开数据库 ${databaseName} 失败: ${message(error)}`);
-  }
-  try {
-    if (!sqliteTableExists(db, '__sync_quarantine')) return false;
     let applied: boolean;
     const appliedTables = new Set<string>();
     try {
+      const id = quarantineRowId(quarantineId);
       const device = await paths.deviceId();
       for (let commit = activeV5HeadCommit(db); commit; commit = activeV5HeadCommit(db)) await commit;
       hydrateV5HeadCommitFromState(storage, name, db);
-      applied = retryQuarantinedChange(db, quarantineId, buildIdColumnMap(), device, false,
+      applied = retryQuarantinedChange(db, id, buildIdColumnMap(), device, false,
         { onApplied: change => appliedTables.add(change.table_name) });
     } catch (error) {
       throw new CommandError(`重试隔离记录失败: ${message(error)}`);
@@ -78,16 +66,10 @@ export async function retryAllQuarantine(storage: StorageService, paths: PathsSe
   const errors: string[] = [];
   const device = await paths.deviceId();
   for (const name of databases) {
-    if (!fs.existsSync(storage.pathOf(name))) continue;
-    let db: DatabaseHandle;
-    try {
-      db = open(storage, name);
-    } catch {
-      continue;
-    }
+    const db = openQuarantine(storage, name);
+    if (!db) continue;
     try {
       for (let commit = activeV5HeadCommit(db); commit; commit = activeV5HeadCommit(db)) await commit;
-      if (!sqliteTableExists(db, '__sync_quarantine')) continue;
       hydrateV5HeadCommitFromState(storage, name, db);
       let quarantineIds;
       try {

@@ -305,6 +305,65 @@ describe('textbook_bookmarks', () => {
 describe('textbook_highlights', () => {
   const rect = { x: 0.1, y: 0.1, width: 0.2, height: 0.1 };
 
+  const readerNote = {
+    id: 'hl-dbab27fd-ab04-4020-b1fd-28bce84563eb', pageIndex: 1, text: 'Same line',
+    color: '#fef08a', rects: [rect], createdAt: 5, coordVersion: 2,
+    comment: '原始批注\nCheck the second example', updatedAt: 10,
+  };
+
+  it('keeps reader comments and timestamps when the tool mutates other highlights', async () => {
+    const h = harness();
+    const book = textbook(2);
+    const seeded = textbooks.replaceHighlightsIfVersion(conn, book.id, [readerNote], book.updatedAt);
+    const added = output(await run(h, 'textbook_highlights', {
+      action: 'add', textbook_id: book.id, page_index: 1, text: readerNote.text,
+      color: '#bfdbfe', rects: [rect], expected_updated_at: seeded.updatedAt,
+    }));
+    expect(reload(book.id).highlights[0]).toEqual(readerNote);
+    const id = (added.annotation as { id: string }).id;
+    output(await run(h, 'textbook_highlights', {
+      action: 'remove', textbook_id: book.id, highlight_id: id, expected_updated_at: reload(book.id).updatedAt,
+    }));
+    expect(reload(book.id).highlights).toEqual([readerNote]);
+  });
+
+  it('translates the reader’s one-based pages at the zero-based tool boundary in both directions', async () => {
+    const h = harness();
+    const book = textbook(2);
+    const seeded = textbooks.replaceHighlightsIfVersion(conn, book.id, [readerNote], book.updatedAt);
+    const getPage = async (page_index: number) => output(await run(h, 'textbook_highlights', {
+      action: 'get', textbook_id: book.id, page_index,
+    }));
+    expect((await getPage(0)).items).toMatchObject([{ id: readerNote.id, pageIndex: 0 }]);
+    expect((await getPage(1)).items).toEqual([]);
+    const changed = output(await run(h, 'textbook_highlights', {
+      action: 'update', textbook_id: book.id, highlight_id: readerNote.id, page_index: 1,
+      color: '#fecaca', expected_updated_at: seeded.updatedAt,
+    }));
+    expect(changed.previous).toMatchObject({ pageIndex: 0 });
+    expect(changed.annotation).toMatchObject({ pageIndex: 1 });
+    expect(reload(book.id).highlights).toEqual([{ ...readerNote, pageIndex: 2, color: '#fecaca' }]);
+    expect((await getPage(1)).items).toMatchObject([{ id: readerNote.id, pageIndex: 1 }]);
+  });
+
+  it('does not relabel legacy pixel coordinates as fractions when only the color changes', async () => {
+    const h = harness();
+    const book = textbook(2);
+    const legacy = { ...readerNote, rects: [{ x: 25, y: 35, width: 80, height: 12 }] };
+    const { coordVersion: _version, ...pixels } = legacy;
+    const seeded = textbooks.replaceHighlightsIfVersion(conn, book.id, [pixels], book.updatedAt);
+    output(await run(h, 'textbook_highlights', {
+      action: 'update', textbook_id: book.id, highlight_id: pixels.id,
+      color: '#fecaca', expected_updated_at: seeded.updatedAt,
+    }));
+    expect(reload(book.id).highlights).toEqual([{ ...pixels, color: '#fecaca' }]);
+    output(await run(h, 'textbook_highlights', {
+      action: 'update', textbook_id: book.id, highlight_id: pixels.id, rects: [rect],
+      expected_updated_at: reload(book.id).updatedAt,
+    }));
+    expect(reload(book.id).highlights).toEqual([{ ...readerNote, color: '#fecaca' }]);
+  });
+
   it('adds and filters highlights, persisting only the serde fields with coordVersion 2', async () => {
     const h = harness();
     const book = textbook();

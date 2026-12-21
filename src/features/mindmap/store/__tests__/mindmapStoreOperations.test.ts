@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MindMapDocument, MindMapNode } from '../../types';
+import type { CanvasExportLayout, MindMapDocument, MindMapNode } from '../../types';
+import { DEFAULT_LAYOUT_CONFIG } from '../../constants';
+import { TreeLayoutEngine } from '../../layouts/mindmap/TreeLayoutEngine';
 
-const { snapdomMock, saveBinaryFileMock, showGlobalNotificationMock } = vi.hoisted(() => ({
+const { snapdomMock, saveBinaryFileMock, saveTextFileMock, showGlobalNotificationMock } = vi.hoisted(() => ({
   snapdomMock: vi.fn(),
   saveBinaryFileMock: vi.fn(),
+  saveTextFileMock: vi.fn(),
   showGlobalNotificationMock: vi.fn(),
 }));
 
@@ -14,7 +17,7 @@ vi.mock('@zumer/snapdom', () => ({
 vi.mock('@/utils/fileManager', () => ({
   fileManager: {
     saveBinaryFile: saveBinaryFileMock,
-    saveTextFile: vi.fn().mockResolvedValue({ canceled: false }),
+    saveTextFile: saveTextFileMock,
   },
 }));
 
@@ -39,7 +42,7 @@ import {
   expandToDepth as pureExpandToDepth,
 } from '../../utils/node/update';
 import { computeSummaryBraceGeometry, resolveSiblingRangeForSummary } from '../../utils/summaryBraces';
-import { exportToImage, MAX_CANVAS_DIMENSION } from '../../utils/exporters';
+import { canRasterizeVectorLayout, exportToImage, MAX_CANVAS_DIMENSION } from '../../utils/exporters';
 import {
   __resetMindMapCardProjectionForTests,
   registerMindMapCardProjectionSink,
@@ -95,6 +98,7 @@ describe('MindMap Store Operations — structural sharing, batch updates & index
     __resetMindMapCardProjectionForTests();
     snapdomMock.mockReset();
     saveBinaryFileMock.mockReset();
+    saveTextFileMock.mockReset().mockResolvedValue({ canceled: false });
     showGlobalNotificationMock.mockReset();
     globalThis.localStorage?.clear();
     globalThis.sessionStorage?.clear();
@@ -136,6 +140,86 @@ describe('MindMap Store Operations — structural sharing, batch updates & index
     );
     expect(geom).not.toBeNull();
     expect(geom?.orientation).toBe('right');
+  });
+
+  it('preserves a multi-selection without a primary focus when undoing and redoing a summary', () => {
+    const store = createMindMapStore();
+    const selection = ['branch_0', 'branch_1'];
+    store.setState({ document: buildBalancedTree(2, 1), selection, focusedNodeId: null });
+    const id = store.getState().addSummaryBrace(selection, '知识点')!;
+    store.getState().updateSummaryBrace(id, '总结');
+    store.getState().undo();
+    expect(store.getState().document.summaries?.[0].label).toBe('知识点');
+    expect(store.getState()).toMatchObject({ selection, focusedNodeId: null });
+    store.getState().redo();
+    expect(store.getState().document.summaries?.[0].label).toBe('总结');
+    expect(store.getState()).toMatchObject({ selection, focusedNodeId: null });
+  });
+
+  it('releases old indexes on root changes without invalidating other windows or undo and redo', () => {
+    const a = createMindMapStore();
+    const b = createMindMapStore();
+    const doc = buildBalancedTree(2, 2);
+    a.setState({ document: doc });
+    b.setState({ document: doc });
+    const first = getCachedNodeIndex(doc.root);
+    const id = 'leaf_0_0';
+    a.getState().setSelection([id]);
+    a.getState().setFocusedNodeId(id);
+    expect(getCachedNodeIndex(doc.root)).toBe(first);
+    a.getState().updateNode(id, { text: 'A' });
+    const secondRoot = a.getState().document.root;
+    const second = getCachedNodeIndex(secondRoot);
+    expect(a.getState().history.past[0].document.root).toBe(doc.root);
+    expect(first.nodeById.get(id)?.text).toBe('Leaf 0-0');
+    const shared = getCachedNodeIndex(b.getState().document.root);
+    expect(shared).not.toBe(first);
+    expect(shared.nodeById.get(id)).toBe(first.nodeById.get(id));
+    a.getState().deleteNodes([id]);
+    expect(getCachedNodeIndex(secondRoot)).not.toBe(second);
+    const index = () => getCachedNodeIndex(a.getState().document.root);
+    expect(index().nodeById.has(id)).toBe(false);
+    a.getState().undo();
+    expect(index().nodeById.get(id)?.text).toBe('A');
+    expect(a.getState().focusedNodeId).toBe(id);
+    expect(a.getState().selection).toEqual([id]);
+    a.getState().undo();
+    expect(index().nodeById.get(id)?.text).toBe('Leaf 0-0');
+    a.getState().redo();
+    expect(index().parentById.get(id)?.id).toBe('branch_0');
+    expect(index().indexById.get(id)).toBe(0);
+    expect(index().depthById.get(id)).toBe(2);
+    a.getState().redo();
+    expect(index().nodeById.has(id)).toBe(false);
+    expect(getCachedNodeIndex(b.getState().document.root).nodeById.get(id)?.text).toBe('Leaf 0-0');
+  });
+
+  it('restores focus to the outermost collapsed ancestor after undo', () => {
+    const store = createMindMapStore();
+    const doc = buildBalancedTree(1, 1);
+    doc.root.collapsed = true;
+    doc.root.children[0].collapsed = true;
+    store.setState({ document: doc, focusedNodeId: 'leaf_0_0' });
+    store.getState().expandAll();
+    store.getState().undo();
+    expect(store.getState().focusedNodeId).toBe('root');
+    store.getState().redo();
+    expect(store.getState().focusedNodeId).toBe('leaf_0_0');
+  });
+
+  it('preserves selection order and skips notifications for an equivalent large selection', () => {
+    const store = createMindMapStore();
+    const ids = Array.from({ length: 9000 }, (_, index) => String(index));
+    store.getState().setSelection(ids);
+    const listener = vi.fn();
+    const unsubscribe = store.subscribe(listener);
+    store.getState().setSelection([...ids]);
+    store.getState().setSelection([...ids].reverse());
+    expect(listener).not.toHaveBeenCalled();
+    expect(store.getState().selection).toBe(ids);
+    store.getState().setSelection([...ids.slice(1), 'replacement']);
+    expect(listener).toHaveBeenCalledOnce();
+    unsubscribe();
   });
 
   it('broadcasts a single Zustand set() per mutation while preserving undo/redo snapshots', () => {
@@ -451,6 +535,96 @@ describe('MindMap Store Operations — structural sharing, batch updates & index
     ]);
   });
 
+  it('exports the focused branch and unlocks subsequent exports after failure, cancellation or success', async () => {
+    const store = createMindMapStore();
+    const doc = buildBalancedTree(2, 122);
+    const root = doc.root.children[0];
+    const layout: CanvasExportLayout = {
+      ...new TreeLayoutEngine().calculate(root, DEFAULT_LAYOUT_CONFIG, 'right'),
+      root, styleId: 'default', direction: 'right', edgeType: 'bezier',
+    };
+    store.setState({ document: doc });
+    store.getState().setReactFlowGetter(() => ({ getNodes: () => [], getExportLayout: () => layout }));
+    const exportSvg = () => exportToImage({ format: 'svg', store });
+    saveTextFileMock.mockRejectedValueOnce(new Error('save failed')).mockResolvedValueOnce({ canceled: true });
+    await expect(exportSvg()).rejects.toThrow('save failed');
+    await expect(exportSvg()).resolves.toMatchObject({ saved: false });
+    await expect(exportSvg()).resolves.toMatchObject({ saved: true });
+    await expect(exportSvg()).resolves.toMatchObject({ saved: true });
+    const svg = saveTextFileMock.mock.calls[3][0].content;
+    expect(svg).toContain('Branch 0');
+    expect(svg).toContain('Leaf 0-121');
+    expect(svg).not.toContain('Root Topic');
+    expect(svg).not.toContain('Branch 1');
+    expect(snapdomMock).not.toHaveBeenCalled();
+  });
+
+  it('holds the original layout while switching views and editing during a small SVG export', async () => {
+    const store = createMindMapStore();
+    const doc = buildBalancedTree(2, 2);
+    const root = doc.root;
+    const layout: CanvasExportLayout = {
+      ...new TreeLayoutEngine().calculate(root, DEFAULT_LAYOUT_CONFIG, 'right'),
+      root, styleId: 'default', direction: 'right', edgeType: 'bezier',
+    };
+    store.setState({ document: doc, currentView: 'mindmap' });
+    store.getState().setReactFlowGetter(() => ({ getNodes: () => [], getExportLayout: () => layout }));
+    const container = document.createElement('div');
+    container.innerHTML = '<div class="react-flow"></div>';
+    const task = exportToImage({ format: 'svg', container, store, isCancelled: () => false });
+    expect(store.getState().isExporting).toBe(false);
+    const concurrent = exportToImage({ format: 'svg', store });
+    store.getState().updateNode('root', { text: 'New title' });
+    store.setState({ currentView: 'outline', editingNodeId: 'root' });
+    container.replaceChildren();
+    await expect(concurrent).rejects.toThrow('already in progress');
+    await expect(task).resolves.toMatchObject({ saved: true });
+    const saved = saveTextFileMock.mock.calls[0][0].content;
+    expect(saved).toContain('Root Topic');
+    expect(saved).not.toContain('New title');
+    expect(store.getState().document.root.text).toBe('New title');
+    expect(store.getState()).toMatchObject({ currentView: 'outline', editingNodeId: 'root' });
+    expect(snapdomMock).not.toHaveBeenCalled();
+  });
+
+  it('does not touch the live canvas or save when background export is cancelled or missing layout', async () => {
+    const store = createMindMapStore();
+    const doc = buildBalancedTree(2, 1);
+    const container = document.createElement('div');
+    container.innerHTML = '<div class="react-flow"></div>';
+    store.setState({ document: doc, editingNodeId: 'root' });
+    store.getState().setReactFlowGetter(() => ({ getNodes: () => [{ id: 'root', position: { x: 0, y: 0 }, data: {} }] }));
+    await expect(exportToImage({ format: 'png', store, container, isCancelled: () => false }))
+      .rejects.toThrow('Layout not ready');
+    await expect(exportToImage({ format: 'png', store, container, isCancelled: () => true }))
+      .resolves.toEqual({ saved: false });
+    expect(store.getState().editingNodeId).toBe('root');
+    expect(saveBinaryFileMock).not.toHaveBeenCalled();
+    expect(snapdomMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps rich content on the DOM path but rasterizes large trees with task badges', () => {
+    const doc = buildBalancedTree(12, 10);
+    const root = doc.root;
+    const layout: CanvasExportLayout = {
+      ...new TreeLayoutEngine().calculate(root, DEFAULT_LAYOUT_CONFIG, 'right'),
+      root, styleId: 'default', direction: 'right', edgeType: 'bezier',
+    };
+    const leaf = root.children[0].children[0];
+    leaf.completed = true;
+    leaf.priority = 2;
+    leaf.progress = 75;
+    leaf.href = 'https://example.com';
+    expect(canRasterizeVectorLayout(doc, layout)).toBe(true);
+    leaf.text = '$x^2$';
+    expect(canRasterizeVectorLayout(doc, layout)).toBe(false);
+    leaf.text = 'Heading';
+    leaf.imageAssetId = 'image-1';
+    expect(canRasterizeVectorLayout(doc, layout)).toBe(false);
+    root.children[0].collapsed = true;
+    expect(canRasterizeVectorLayout(doc, layout)).toBe(true);
+  });
+
   it('clamps exportToImage scale by MAX_CANVAS_DIMENSION (16384px) on wide single-axis graphs', async () => {
     const store = createMindMapStore();
     // Content width = 9880 + (40 + 20) * 2 = 10000px; height = 1000px.
@@ -496,6 +670,10 @@ describe('MindMap Store Operations — structural sharing, batch updates & index
       });
       expect(res.saved).toBe(true);
       expect(snapdomMock).toHaveBeenCalledTimes(1);
+      expect(snapdomMock.mock.calls[0]?.[1].exclude).toEqual(expect.arrayContaining([
+        '.react-flow__handle', '.mm-canvas-mode-switch', '.mm-canvas-touch-actions',
+        '.mm-node-actions', '.mm-collapse-btn:not(.is-collapsed)',
+      ]));
       const passedOptions = snapdomMock.mock.calls[0]?.[1] as { scale: number };
       expect(passedOptions.scale).toBeLessThanOrEqual(MAX_CANVAS_DIMENSION / 10_000);
       expect(passedOptions.scale).toBe(1.63);

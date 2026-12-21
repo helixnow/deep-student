@@ -468,6 +468,9 @@ export async function createBackup(context: BackupContext, options: CreateBackup
           ? `已选择的数据库不是普通文件 ${id}: ${src}`
           : `核心数据库必须是普通文件 ${id}: ${src}`);
       }
+      // SQLite accepts a zero-byte file as a new database. Opening it for an
+      // online snapshot would turn a truncated source into a valid empty copy.
+      if (stat.size === 0) throw new Error(`核心数据库 ${id} 为 0 字节，已中止备份，请先检查本机数据`);
       const dest = join(backupDir, `${id}.db`);
       await snapshotDatabase(ctx, src, dest);
       const file = await fileEntryAsync(backupDir, `${id}.db`, id);
@@ -641,6 +644,10 @@ async function verifySnapshotFiles(
         failFile(`文件大小不匹配 ${file.path}: expected=${file.size}, actual=${metadata.size}`);
         continue;
       }
+      if (file.database_id != null && metadata.size === 0) {
+        failFile(`核心数据库 ${file.path} 为 0 字节，请选择其他恢复点`);
+        continue;
+      }
       const actual = await sha256FileAsync(path, file.size);
       if (actual !== file.sha256.toLowerCase()) {
         failFile(`校验和不匹配 ${file.path}: expected=${file.sha256}, actual=${actual}`);
@@ -761,6 +768,7 @@ function inspectBackupFile(backupDir: string, relative: string, checkedDirectori
 
 /** Metadata only. Full integrity checks still run on explicit verification and restore. */
 function hasDeclaredFiles(root: string, manifest: BackupManifest): boolean {
+  if (manifest.files.some(file => file.database_id != null && file.size === 0)) return false;
   const dir = join(root, manifest.backup_id);
   const checked = new Set<string>();
   try {

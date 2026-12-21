@@ -9,7 +9,9 @@ export function hasValidOcrPages(pages: readonly (string | null)[], threshold: n
   return pages.some(text => hasValidText(text, threshold));
 }
 export function classifyPdfContent(text: string | null | undefined, threshold: number): 'text' | 'scanned' {
-  return hasValidText(text, threshold) ? 'text' : 'scanned';
+  // Page delimiters are synthetic. A missing text layer counts as zero
+  // characters, independently of whether any OCR text is ready.
+  return hasValidText(text?.replaceAll('\f', '') ?? '', threshold) ? 'text' : 'scanned';
 }
 function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};

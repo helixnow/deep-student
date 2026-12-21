@@ -503,6 +503,27 @@ describe('data_governance_restore_backup', () => {
     expect(dataSpace.restoreCutoverPending()).toBeNull();
   });
 
+  it('does not rotate an inactive slot, an invalid identity pair or an orphaned marker', async () => {
+    const { host } = await createBackupHost({ secrets: true });
+    hosts.push(host);
+    const dataSpace = makeDataSpace(host.app.dataDir, createPublication());
+    host.ctx.provide('dataSpace', dataSpace);
+    const target = dataSpace.inactiveDir();
+    const marker = {
+      backup_id: 'selected', snapshot_epoch: 'epoch', created_at: '2026-01-01T00:00:00Z',
+      old_device_id: 'previous', new_device_id: 'previous',
+    };
+    persistRestoreActivationMarker(target, marker);
+    await expect(finalizeRestoreActivation(host.ctx, target)).rejects.toThrow('维护租约');
+    dataSpace.markRestoreCutoverPending('slotB', marker.backup_id);
+    await expect(finalizeRestoreActivation(host.ctx, target)).rejects.toThrow('活动槽');
+    await dataSpace.initializeOnStart();
+    host.ctx.provide('paths', {});
+    await expect(finalizeRestoreActivation(host.ctx, target)).rejects.toThrow('设备 ID 无效');
+    expect(dataSpace.restoreCutoverPending()?.activation_committed).toBe(false);
+    expect(JSON.parse(readFileSync(restoreActivationMarkerPath(target), 'utf8'))).toEqual(marker);
+  });
+
   // Rust commands_restore.rs:56-65,165-171：serde 必填字段缺失/类型错误在任何轮换前失败。
   it.each([
     [{ backup_id: 'b', snapshot_epoch: 'e' }, '解析恢复激活标记失败: missing field `created_at`'],

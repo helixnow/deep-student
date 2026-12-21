@@ -6,7 +6,10 @@ import { EditorView as ProseView } from '@milkdown/prose/view';
 import { history, undo, undoDepth } from '@milkdown/prose/history';
 import type { CrepeEditorApi } from '../types';
 import { bullet, doc, item, p, schema, textPos, wrap } from './blockCommandFixtures';
-import { resolveBlockHandleTarget } from '../blockTarget';
+import { BlockRangeSelection } from '../plugins/blockSelection/range';
+import { resolveBlockHandleTarget, resolveBlockSelection } from '../blockTarget';
+import { CREPE_OPEN_BLOCK_MENU_EVENT } from '../plugins/blockSelection/events';
+import { handleAndroidBack } from '@/app/navigation/androidBackCoordinator';
 
 // Mount the actual React host and use real PM state/view/commands. Only the heavy
 // Crepe bootstrap and unrelated integrations are replaced; menu and drag are real.
@@ -117,6 +120,100 @@ const group = (id: string) => menu()!.querySelector<HTMLElement>(`[data-block-gr
 const openFormats = () => fireEvent.keyDown(group('turn-into'), { key: 'ArrowRight' });
 
 describe('CrepeEditor desktop block menu host wiring', () => {
+  it.each(['turn-into', 'layout'])('Android back leaves the %s submenu before closing the selection menu', async (id) => {
+    const { openSelection, dispatch, view } = await mountHost();
+    const selection = view.state.selection;
+    openSelection();
+    fireEvent.click(group(id));
+    expect(group(id)).toHaveAttribute('aria-expanded', 'true');
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(group(id)).toHaveAttribute('aria-expanded', 'false');
+    expect(group(id)).toHaveFocus();
+    act(() => { expect(handleAndroidBack()).toBe(true); });
+    expect(menu()).toBeNull();
+    expect(highlights()).toHaveLength(0);
+    expect(handleAndroidBack()).toBe(false);
+    expect(view.state.selection).toBe(selection);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('removes both menu levels when the editor moves off screen', async () => {
+    const { openSelection, view } = await mountHost();
+    openSelection();
+    openFormats();
+    view.dom.parentElement!.setAttribute('inert', '');
+    await waitFor(() => expect(menu()).toBeNull());
+    expect(handleAndroidBack()).toBe(false);
+  });
+
+
+  it('opens exactly once when pointer capture retargets the release to the wrapper', async () => {
+    const { handle, dispatch } = await mountHost();
+    const wrapper = handle.closest('.crepe-editor-wrapper')!;
+    const requests = vi.fn();
+    handle.addEventListener(CREPE_OPEN_BLOCK_MENU_EVENT, requests);
+    fireEvent.pointerDown(handle.children[1], { button: 0, clientX: 10, clientY: 75 });
+    fireEvent.pointerUp(wrapper, { button: 0, clientX: 13, clientY: 75 });
+    expect(requests).toHaveBeenCalledTimes(1);
+    expect(menu()).not.toBeNull();
+    expect(dispatch).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Once the drag threshold was crossed, returning to the original pixel
+    // must not reinterpret the release as a click.
+    fireEvent.pointerDown(handle.children[1], { button: 0, clientX: 10, clientY: 75 });
+    fireEvent.pointerMove(wrapper, { button: 0, clientX: 18, clientY: 75 });
+    fireEvent.pointerUp(wrapper, { button: 0, clientX: 10, clientY: 75 });
+    expect(menu()).toBeNull();
+    expect(requests).toHaveBeenCalledTimes(1);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the target visible beside a wide gutter and preserves keyboard focus on the current item', async () => {
+    const { handle, openHandle, view } = await mountHost();
+    vi.spyOn(handle.children[1], 'getBoundingClientRect').mockReturnValue({
+      ...rect(60), left: 416, right: 442, width: 26,
+    });
+    openHandle();
+    const root = menu() as HTMLElement;
+    expect(root).toHaveAttribute('data-pointer-opened', 'true');
+    expect(Number.parseFloat(root.style.left) + root.getBoundingClientRect().width).toBe(408);
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(group('turn-into')).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(view.dom).toHaveFocus();
+    openHandle(true);
+    expect(menu()).not.toHaveAttribute('data-pointer-opened');
+  });
+
+  it('places the menu below the highlighted block when the gutter is narrow', async () => {
+    const { openHandle } = await mountHost();
+    openHandle();
+    const target = highlights()[0];
+    const bottom = Number.parseFloat(target.style.top) + Number.parseFloat(target.style.height);
+    expect(Number.parseFloat((menu() as HTMLElement).style.top)).toBeGreaterThanOrEqual(bottom + 8);
+  });
+
+  it('claims editor-local keyboard requests and follows the anchor until it leaves the viewport', async () => {
+    const { view } = await mountHost();
+    const request = new CustomEvent(CREPE_OPEN_BLOCK_MENU_EVENT, { bubbles: true, cancelable: true });
+    act(() => { view.dom.dispatchEvent(request); });
+    expect(request.defaultPrevented).toBe(true);
+    const root = menu() as HTMLElement;
+    expect(root).not.toBeNull();
+    const start = Number.parseFloat(root.style.top);
+    const anchor = view.nodeDOM(Number(highlights()[0].dataset.blockMenuTargetPos)) as HTMLElement;
+    const bounds = vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(rect(40));
+    fireEvent.scroll(root);
+    expect(Number.parseFloat(root.style.top)).toBe(start);
+    fireEvent.scroll(view.dom.parentElement!);
+    await waitFor(() => expect(Number.parseFloat(root.style.top)).toBe(start - 20));
+    bounds.mockReturnValue(rect(-75));
+    fireEvent.scroll(view.dom.parentElement!);
+    await waitFor(() => expect(menu()).toBeNull());
+    expect(highlights()).toHaveLength(0);
+  });
+
   it('marks the captured format and navigates only enabled actions without editing', async () => {
     const { openHandle, dispatch } = await mountHost();
     openHandle(true);
@@ -186,6 +283,9 @@ describe('CrepeEditor desktop block menu host wiring', () => {
     const { view, dispatch, openSelection } = await mountHost();
     act(() => view.dispatch(view.state.tr.setSelection(TextSelection.create(original,
       textPos(original, 'first'), textPos(original, 'target') + 2))));
+    const range = resolveBlockSelection(view)!;
+    act(() => view.dispatch(view.state.tr.setSelection(
+      BlockRangeSelection.create(original, range.pos, range.to, textPos(original, 'first')))));
     dispatch.mockClear();
     openSelection();
     const positions = highlights().map((el) => el.dataset.blockMenuTargetPos);
@@ -225,6 +325,11 @@ describe('CrepeEditor desktop block menu host wiring', () => {
     const { view, handle, openHandle } = await mountHost();
     act(() => view.dispatch(view.state.tr.setSelection(TextSelection.create(original,
       textPos(original, 'first'), textPos(original, 'target') + 2))));
+    // A partial text range must not silently turn into a two-block deletion.
+    expect(resolveBlockHandleTarget(view, handle)?.nodes).toHaveLength(1);
+    const range = resolveBlockSelection(view)!;
+    act(() => view.dispatch(view.state.tr.setSelection(
+      BlockRangeSelection.create(original, range.pos, range.to, textPos(original, 'first')))));
     openHandle();
     expect(highlights()).toHaveLength(2);
     fireEvent.keyDown(window, { key: 'Escape' });

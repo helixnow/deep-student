@@ -19,12 +19,32 @@ import { type ApkgExportCard, type TemplateConfigTuple } from './apkg-exporter.t
 import type { AnkiCard } from '../../../../contracts/ipc/generated/_shared.ts';
 import { AnkiCardDecodeError } from './anki-cards.ts';
 
+import type { VfsDatabase } from '../../vfs/api.ts';
+import type { VfsReposService } from '../../vfs-repos/api.ts';
+import type { VfsImageResolver } from './apkg-export-media.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 
 export function ankiMediaDirectory(ctx: Context): string {
   const manager = ctx.reflect.get('fileManagerPaths', false) as FileManagerPathsService | undefined;
   const base = manager?.getPersistentAppDataDir() ?? path.dirname(ctx.storage.pathOf('mistakes'));
   return path.join(base, 'anki_media');
+}
+
+/** VFS id from the image mask composer. The blob owner enforces containment
+ * and resolves live file/resource ids, including on portable runtimes. */
+export function ankiExportImageResolver(ctx: Context): VfsImageResolver {
+  return fileId => {
+    const database = ctx.get('vfsDatabase') as VfsDatabase | undefined;
+    const repos = ctx.get('vfsRepo') as VfsReposService | undefined;
+    if (!database || !repos) return;
+    const asset = repos.files.lookupVfsImageAsset?.(database.getConnSafe(), fileId);
+    if (!asset?.blobRelativePath) return;
+    const mime = asset.blobMimeType || asset.mimeType || '';
+    const type = /^image\/(png|jpeg|gif|webp|bmp|avif)$/i.exec(mime);
+    if (!type) return;
+    const source = repos.blobs.resolveBlobPath(database.blobsDir(), asset.blobRelativePath);
+    if (source) return { path: source, extension: '.' + type[1]!.toLowerCase() };
+  };
 }
 
 export interface AnkiPluginRuntime {

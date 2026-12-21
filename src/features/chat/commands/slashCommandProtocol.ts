@@ -487,7 +487,7 @@ export const BUILTIN_SLASH_COMMANDS: readonly BuiltinSlashCommandSpec[] = [
     descriptionKey: 'chatV2:slashCommands.quiz.description',
     argumentHintKey: 'chatV2:slashCommands.quiz.argHint',
     aliases: ['practice', 'exam'],
-    keywords: ['出题', '测验', '刷题', '练习', '错题训练', 'chuti'],
+    keywords: ['出题', '测验', '自测', '刷题', '练习', '错题训练', 'chuti'],
     featuredOrder: 19,
     allowEmptySubmit: true,
   },
@@ -692,6 +692,18 @@ export function parseSubmittedBuiltinSlashCommand(input: string): ParsedBuiltinS
     firstArgLower: firstArg.toLowerCase(),
     restAfterFirstArg,
   };
+}
+
+export const ANSWER_FIRST_QUIZ_FLAG = '--wait';
+
+export function buildAnswerFirstQuizDraft(draft: string): string {
+  const parsed = parseSubmittedBuiltinSlashCommand(draft);
+  if (parsed?.spec.id === 'quiz') {
+    if (parsed.firstArgLower === ANSWER_FIRST_QUIZ_FLAG) return draft;
+    // Insert after the original command, preserving alias, case and topic formatting.
+    return draft.replace(/^(\s*\/\S+)/, `$1 ${ANSWER_FIRST_QUIZ_FLAG}`);
+  }
+  return `/quiz ${ANSWER_FIRST_QUIZ_FLAG} ${draft}`;
 }
 
 const ZERO_MODEL_COMMANDS: ReadonlySet<BuiltinSlashCommandId> = new Set<BuiltinSlashCommandId>([

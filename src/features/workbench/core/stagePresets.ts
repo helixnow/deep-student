@@ -49,9 +49,13 @@ export interface StagePresetContext {
   sidecar?: StudyFlowSidecarKind;
   /** When switching into a clean space, minimize floating windows outside the preset pair */
   closeUnmatched?: boolean;
+  /** The switcher can change spaces while resource lookups are pending. */
+  isSpaceCurrent?: () => boolean;
 }
 
 export interface AppliedStagePresetResult {
+  /** A newer layout or window selection superseded the lookup before any changes. */
+  cancelled?: true;
   presetId: StudyFlowStagePresetId;
   sidecar: StudyFlowSidecarKind;
   leftWindowId: string | null;
@@ -478,9 +482,7 @@ function ensureHydratedChatWindow(recentSessionId: string | null): string {
     if (existingChat.minimized) {
       useWindowStore.getState().minimizeWindow(existingChat.id, false);
     }
-    if (recentSessionId && !existingChat.instanceKey) {
-      openChatSession(recentSessionId, 'api');
-    }
+    // The singleton owns its current (or pending) session even when its instance key is empty.
     return existingChat.id;
   }
   if (recentSessionId) {
@@ -501,6 +503,7 @@ function minimizeUnrelatedWindows(targetIds: ReadonlySet<string>): void {
   const store = useWindowStore.getState();
   const restoreFloatingEntries: Array<{ id: string; mode: DisplayMode }> = [];
   for (const win of Object.values(store.windows)) {
+    if (store.transientPhases?.[win.id] === 'closing') continue;
     if (targetIds.has(win.id)) {
       if (win.minimized) {
         store.minimizeWindow(win.id, false);
@@ -620,7 +623,8 @@ function pickSecondaryReferenceWindow(
 ): string {
   const secondaryTypes = ['file-preview', 'textbook', 'file', 'media', 'exam', 'files'];
   const candidates = Object.values(windows).filter(
-    (win) => !excludeIds.has(win.id) && secondaryTypes.includes(win.typeId),
+    (win) => !excludeIds.has(win.id) && secondaryTypes.includes(win.typeId)
+      && useWindowStore.getState().transientPhases?.[win.id] !== 'closing',
   );
   if (candidates.length > 0) {
     candidates.sort(
@@ -652,10 +656,33 @@ function dispatchPreferMindMapTab(rootFolderId?: string | null): void {
   }
 }
 
+let latestPresetRequest = 0;
+
 export async function applyStudyFlowStagePreset(
   presetId: StudyFlowStagePresetId,
   ctx?: StagePresetContext,
 ): Promise<AppliedStagePresetResult> {
+  const request = ++latestPresetRequest;
+  const initial = useWindowStore.getState();
+  const stage = useStagePresetStore.getState();
+  // Read all missing resources before opening, navigating or minimizing any window.
+  // A background task may add a window without changing the user's selection.
+  // Keep that task, but respect newer layouts, foreground choices and approved closes.
+  const superseded = (...targets: (WorkbenchWindow | null)[]) => {
+    const current = useWindowStore.getState();
+    return request !== latestPresetRequest || stage !== useStagePresetStore.getState()
+      || ctx?.isSpaceCurrent?.() === false
+      || initial.focusStack.at(-1) !== current.focusStack.at(-1)
+      || targets.some((win) => win && current.transientPhases?.[win.id] === 'closing')
+      || Object.values(initial.windows).some((win) =>
+        current.windows[win.id]?.displayMode !== win.displayMode
+        || current.windows[win.id]?.minimized !== win.minimized
+        || (current.transientPhases?.[win.id] === 'closing' && initial.transientPhases?.[win.id] !== 'closing'));
+  };
+  const cancelled = (): AppliedStagePresetResult => ({
+    cancelled: true, presetId, sidecar: null, leftWindowId: null, rightWindowId: null,
+    sidecarWindowId: null, splitRatio: null,
+  });
   if (presetId === 'freeform-desktop') {
     const store = useWindowStore.getState();
     const tiledWindows = Object.values(store.windows).filter((win) =>
@@ -697,7 +724,7 @@ export async function applyStudyFlowStagePreset(
     }
     if (ctx?.closeUnmatched) {
       for (const win of Object.values(useWindowStore.getState().windows)) {
-        if (!win.minimized) {
+        if (!win.minimized && store.transientPhases?.[win.id] !== 'closing') {
           useWindowStore.getState().minimizeWindow(win.id, true);
         }
       }
@@ -727,6 +754,18 @@ export async function applyStudyFlowStagePreset(
       READER_WINDOW_TYPE_IDS,
     );
 
+    const existingNotesHost = pickMostRecentWindow(readerWindows, NOTES_HOST_TYPE_IDS);
+    const existingSidecar = requestedSidecar === 'chat' || requestedSidecar === 'flashcards'
+      ? pickMostRecentWindow(readerWindows, [requestedSidecar]) : null;
+    const [recentReader, recentMindmapOrNote, recentChatId] = await Promise.all([
+      existingReader ? null : resolveRecentReaderNode(ctx?.rootFolderId),
+      existingNotesHost ? null : resolveRecentNotesNode('mindmap', ctx?.rootFolderId, false),
+      requestedSidecar === 'chat' && !existingSidecar
+        ? resolveRecentChatSessionId() : null,
+    ]);
+    const primary = existingReader ?? pickMostRecentWindow(readerWindows, [recentReader?.appTypeId ?? 'files']);
+    if (superseded(primary, existingNotesHost, existingSidecar)) return cancelled();
+
     let leftWinId: string;
     if (existingReader) {
       if (existingReader.minimized) {
@@ -734,7 +773,6 @@ export async function applyStudyFlowStagePreset(
       }
       leftWinId = existingReader.id;
     } else {
-      const recentReader = await resolveRecentReaderNode(ctx?.rootFolderId);
       if (recentReader) {
         leftWinId = ensureAppWindow(
           recentReader.appTypeId,
@@ -758,13 +796,6 @@ export async function applyStudyFlowStagePreset(
       }
     }
 
-    const existingNotesHost = pickMostRecentWindow(
-      useWindowStore.getState().windows,
-      NOTES_HOST_TYPE_IDS,
-    );
-    const recentMindmapOrNote = existingNotesHost
-      ? null
-      : await resolveRecentNotesNode('mindmap', ctx?.rootFolderId, false);
     const rightWinId = ensureHydratedNotesWindow(
       existingNotesHost,
       recentMindmapOrNote,
@@ -799,8 +830,6 @@ export async function applyStudyFlowStagePreset(
     }
 
     if (requestedSidecar === 'chat' || requestedSidecar === 'flashcards') {
-      const recentChatId =
-        requestedSidecar === 'chat' ? await resolveRecentChatSessionId() : null;
       const sidecarWinId =
         requestedSidecar === 'chat'
           ? ensureHydratedChatWindow(recentChatId)
@@ -845,10 +874,13 @@ export async function applyStudyFlowStagePreset(
       useWindowStore.getState().windows,
       NOTES_HOST_TYPE_IDS,
     );
+    const existingChat = pickMostRecentWindow(initial.windows, ['chat']);
+    const existingSidecar = requestedSidecar ? pickMostRecentWindow(initial.windows, [requestedSidecar]) : null;
     const [recentNote, recentChatId] = await Promise.all([
       existingNotesHost ? Promise.resolve(null) : resolveRecentNotesNode('note', ctx?.rootFolderId, false),
-      resolveRecentChatSessionId(),
+      existingChat ? null : resolveRecentChatSessionId(),
     ]);
+    if (superseded(existingNotesHost, existingChat, existingSidecar)) return cancelled();
     const leftWinId = ensureHydratedNotesWindow(
       existingNotesHost,
       recentNote,
@@ -897,6 +929,14 @@ export async function applyStudyFlowStagePreset(
   const currentWindows = useWindowStore.getState().windows;
   const openExam = pickMostRecentWindow(currentWindows, ['exam']);
   const openFlashcards = pickMostRecentWindow(currentWindows, ['flashcards']);
+  const existingNotes = pickMostRecentWindow(currentWindows, ['notes']);
+  const existingChat = pickMostRecentWindow(currentWindows, ['chat']);
+  const [recentExamTarget, recentCorrectionNote, recentChatId] = await Promise.all([
+    openExam || openFlashcards || ctx?.defaultDeckId ? null : resolveRecentExamTarget(ctx?.rootFolderId),
+    existingNotes ? null : resolveRecentNotesNode('note', ctx?.rootFolderId, true),
+    existingChat ? null : resolveRecentChatSessionId(),
+  ]);
+  if (superseded(openExam, openFlashcards, existingNotes, existingChat)) return cancelled();
 
   let leftWinId: string;
   if (
@@ -915,9 +955,6 @@ export async function applyStudyFlowStagePreset(
     }
     leftWinId = openFlashcards.id;
   } else {
-    const recentExamTarget = ctx?.defaultDeckId
-      ? null
-      : await resolveRecentExamTarget(ctx?.rootFolderId);
     if (recentExamTarget) {
       const { examNode } = recentExamTarget;
       leftWinId = ensureAppWindow(
@@ -944,15 +981,6 @@ export async function applyStudyFlowStagePreset(
     }
   }
 
-  const afterLeftWindows = useWindowStore.getState().windows;
-  const existingNotes = pickMostRecentWindow(afterLeftWindows, ['notes']);
-  const existingChat = pickMostRecentWindow(afterLeftWindows, ['chat']);
-  const [recentCorrectionNote, recentChatId] = await Promise.all([
-    existingNotes
-      ? Promise.resolve(null)
-      : resolveRecentNotesNode('note', ctx?.rootFolderId, true),
-    resolveRecentChatSessionId(),
-  ]);
   const wantsThreePane =
     (Boolean(existingNotes) && Boolean(existingChat)) ||
     ctx?.sidecar === 'chat' ||

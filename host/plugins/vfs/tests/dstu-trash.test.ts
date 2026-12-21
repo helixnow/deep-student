@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
@@ -68,6 +68,96 @@ describe('dstu trash commands', { timeout: 60_000 }, () => {
     return create({ type: 'note', name, content });
   }
 
+  const folder = (title: string, parentId?: string) =>
+    invoke<{ id: string }>('dstu_folder_create', { title, parentId });
+  const fileIn = async (folderId: string, content = 'a') => {
+    const file = await create({ type: 'file', name: '同名.txt', fileBase64: Buffer.from(content).toString('base64') });
+    await invoke('dstu_move_to_folder', { resourceId: file.id, targetFolderId: folderId });
+    return file;
+  };
+
+  it.each([true, false])('restores overlapping trash selections once in tree order (parent first: %s)', async parentFirst => {
+    const parent = await folder('单元');
+    const child = await folder('课后', parent.id);
+    const file = await fileIn(child.id);
+    await invoke('dstu_folder_delete', { folderId: parent.id });
+    const replacement = await folder('单元');
+    const other = await fileIn(replacement.id, 'b');
+    const paths = [parent.id, child.id, file.id].map(id => `/_trash/${id}`);
+    if (!parentFirst) paths.reverse();
+    await expect(invoke('dstu_restore_many', { paths })).resolves.toBe(3);
+    expect(await invoke('dstu_list_trash')).toEqual([]);
+    expect(conn.pluck('SELECT parent_id FROM folders WHERE id=?1', [child.id])).toBe(parent.id);
+    expect(await invoke('dstu_get_resource_location', { resourceId: file.id })).toMatchObject({
+      folderId: child.id, fullPath: `单元 (1)/课后/${file.id}`,
+    });
+    expect(await invoke('dstu_get_resource_location', { resourceId: other.id })).toMatchObject({
+      folderId: replacement.id, fullPath: `单元/${other.id}`,
+    });
+    const restored = (host.eventsNamed('dstu:change') as Array<{ type: string; path: string }>)
+      .filter(event => event.type === 'restored');
+    expect(restored.map(event => event.path)).toEqual(paths);
+  });
+
+  it('keeps a separately restored file reachable when its original folder is still trashed', async () => {
+    const parent = await folder('原目录');
+    const file = await fileIn(parent.id);
+    await invoke('dstu_folder_delete', { folderId: parent.id });
+    await invoke('dstu_trash_restore', { id: file.id, itemType: 'file' });
+    const root = await invoke<DstuNode[]>('dstu_list', { path: '/' });
+    expect(root.map(item => item.id)).toContain(file.id);
+    await invoke('dstu_trash_restore', { id: parent.id, itemType: 'folder' });
+    expect(await invoke('dstu_get_resource_location', { resourceId: file.id })).toMatchObject({
+      folderId: null, fullPath: `/${file.id}`,
+    });
+  });
+
+  it('rolls back a file restore on membership failure and allows retry', async () => {
+    const parent = await folder('保留');
+    const file = await fileIn(parent.id);
+    await invoke('dstu_soft_delete', { id: file.id, itemType: 'file' });
+    conn.exec(`CREATE TEMP TRIGGER fail_restore BEFORE UPDATE OF deleted_at ON folder_items
+      WHEN NEW.deleted_at IS NULL AND (SELECT title FROM folders WHERE id = NEW.folder_id) = '保留'
+      BEGIN SELECT RAISE(ABORT, 'test membership blocked'); END`);
+    const restore = () => invoke('dstu_trash_restore', { id: file.id, itemType: 'file' });
+    await expect(restore()).rejects.toBeDefined();
+    expect((await invoke<DstuNode[]>('dstu_list_trash')).map(row => row.id)).toEqual([file.id]);
+    expect(host.eventsNamed('dstu:change')).not.toContainEqual(expect.objectContaining({ type: 'restored' }));
+    await invoke('dstu_folder_rename', { folderId: parent.id, title: '重试' });
+    await expect(restore()).resolves.toBeNull();
+    expect(await invoke('dstu_list_trash')).toEqual([]);
+    expect(await invoke('dstu_get_resource_location', { resourceId: file.id })).toMatchObject({ folderId: parent.id });
+  });
+
+  it.each(['dstu_delete_many', 'dstu_soft_delete'])('does not resurrect an earlier %s when restoring the parent', async cmd => {
+    const parent = await folder('历史');
+    const note = await create({ type: 'note', name: '旧记录', metadata: { folderId: parent.id } });
+    const sibling = await fileIn(parent.id);
+    await invoke(cmd, cmd === 'dstu_delete_many' ? { paths: [note.id] } : { id: note.id, itemType: 'note' });
+    await invoke('dstu_folder_delete', { folderId: parent.id });
+    await invoke('dstu_trash_restore', { id: parent.id, itemType: 'folder' });
+    expect((await invoke<DstuNode[]>('dstu_list_trash')).map(node => node.id)).toEqual([note.id]);
+    expect(conn.pluck('SELECT status FROM files WHERE id=?1', [sibling.id])).toBe('active');
+    await invoke('dstu_trash_restore', { id: note.id, itemType: 'note' });
+    expect(conn.pluck('SELECT folder_id FROM folder_items WHERE item_id=?1 AND deleted_at IS NULL', [note.id])).toBe(parent.id);
+  });
+
+  it('releases a failed batch commit so the same connection can retry', async () => {
+    const note = await createNote('延期约束');
+    conn.exec(`CREATE TEMP TABLE guard_parent (id INTEGER PRIMARY KEY);
+      CREATE TEMP TABLE guard_child (parent_id INTEGER REFERENCES guard_parent(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TEMP TRIGGER block_commit AFTER UPDATE OF deleted_at ON notes
+        WHEN NEW.deleted_at IS NOT NULL BEGIN INSERT INTO guard_child VALUES (1); END;`);
+    const perform = () => invoke('dstu_delete_many', { paths: [note.id] });
+    await expect(perform()).rejects.toContain('提交事务失败');
+    expect(conn.inTransaction).toBe(false);
+    expect(await invoke('dstu_list_trash')).toEqual([]);
+    expect(host.eventsNamed('dstu:change')).not.toContainEqual(expect.objectContaining({ type: 'deleted' }));
+    conn.exec('INSERT INTO guard_parent VALUES (1)');
+    await expect(perform()).resolves.toBe(1);
+    expect((await invoke<DstuNode[]>('dstu_list_trash')).map(row => row.id)).toEqual([note.id]);
+  });
+
   it('soft deletes, lists and restores a note with the Rust trash paths', async () => {
     const note = await createNote('回收站笔记');
     await expect(invoke('dstu_soft_delete', { id: note.id, itemType: 'note' })).resolves.toBeNull();
@@ -107,9 +197,19 @@ describe('dstu trash commands', { timeout: 60_000 }, () => {
       name: '图',
       content: '{"root":{"id":"root","text":"根"}}',
     });
-    await invoke('dstu_soft_delete', { id: note.id, itemType: 'note' });
-    await invoke('dstu_soft_delete', { id: translation.id, itemType: 'translation' });
-    await invoke('dstu_soft_delete', { id: mindmap.id, itemType: 'mindmap' });
+    // The cross-type sort key is epoch milliseconds. Make the three
+    // instants distinct even when all three transactions fit in one tick.
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'], now: start });
+    try {
+      await invoke('dstu_soft_delete', { id: note.id, itemType: 'note' });
+      vi.setSystemTime(start + 1);
+      await invoke('dstu_soft_delete', { id: translation.id, itemType: 'translation' });
+      vi.setSystemTime(start + 2);
+      await invoke('dstu_soft_delete', { id: mindmap.id, itemType: 'mindmap' });
+    } finally {
+      vi.useRealTimers();
+    }
 
     const all = await invoke<DstuNode[]>('dstu_list_trash', { limit: 10 });
     expect(all.map(node => node.id)).toEqual([mindmap.id, translation.id, note.id]);
@@ -120,6 +220,24 @@ describe('dstu trash commands', { timeout: 60_000 }, () => {
 
     const page = await invoke<DstuNode[]>('dstu_list_trash', { limit: 1, offset: 1 });
     expect(page.map(node => node.id)).toEqual([translation.id]);
+  });
+
+  it('keeps tied translations and mind maps on distinct, repeatable trash pages', async () => {
+    const translation = await create({ type: 'translation', name: '译' });
+    const mindmap = await create({ type: 'mindmap', name: '图', content: '{"root":{"id":"root","text":"根"}}' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await invoke('dstu_soft_delete', { id: translation.id, itemType: 'translation' });
+      await invoke('dstu_soft_delete', { id: mindmap.id, itemType: 'mindmap' });
+    } finally {
+      vi.useRealTimers();
+    }
+    const all = await invoke<DstuNode[]>('dstu_list_trash', { limit: 2 });
+    expect(all.map(row => row.id).sort()).toEqual([translation.id, mindmap.id].sort());
+    expect(all[0]!.updatedAt).toBe(all[1]!.updatedAt);
+    const first = await invoke<DstuNode[]>('dstu_list_trash', { limit: 1, offset: 0 });
+    const second = await invoke<DstuNode[]>('dstu_list_trash', { limit: 1, offset: 1 });
+    expect([...first, ...second]).toEqual(all);
   });
 
   it('restores many paths atomically and keeps the transaction on failure', async () => {

@@ -1,0 +1,37 @@
+/* The available height belongs to the chat pane, which can be much shorter
+   than the viewport. Let the details shrink while keeping the decisions in flow. */
+.chat-v2 .chat-composer-motion-frame:has([data-slot="tool-approval"]),
+.chat-v2 .chat-composer-motion-frame > div:has([data-slot="tool-approval"]),
+.chat-v2 .chat-composer-motion-frame :is(
+  .unified-input-docked, [data-slot="thread-content-shell"],
+  [data-composer-panel-anchor], [data-slot="blocking-interaction"]
+):has([data-slot="tool-approval"]) {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 1;
+  min-height: 0;
+}
+
+/* A CLI and a chat tool can both be waiting. Share the pane instead of
+   letting the longer command squeeze the other description down to zero.
+   The panel itself can scroll if even the control rows no longer fit. */
+.chat-v2 [data-composer-panel-anchor]:has([data-slot="tool-approval"]):has([data-slot="external-approval"]) {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.chat-v2 :where([data-composer-panel-anchor]):has([data-slot="tool-approval"]):has([data-slot="external-approval"])
+  > div:is([data-slot="composer-inline-panel"], [data-slot="blocking-interaction"]) {
+  flex: 0 1 20rem;
+  min-height: 6rem;
+  max-height: max-content;
+}
+
+.chat-v2 :where([data-composer-panel-anchor]):has([data-slot="external-approval"])
+  > div[data-slot="blocking-interaction"]:has([data-slot="tool-approval"] input) {
+  min-height: 9.5rem;
+}
+
+.chat-v2 [data-composer-panel-anchor]:has([data-slot="external-approval"]) [data-slot="tool-approval"] > div:has(input) {
+  flex-wrap: nowrap;
+}

@@ -178,6 +178,7 @@
   "unsynced": {
     "title": "未同步文件（{{count}}）",
     "pendingUploadTitle": "待上传变更 ({{count}})",
+    "pendingUploadLoadFailed": "无法读取本机待上传的变更。{{error}}",
     "pendingUploadEmpty": "本地无待上传变更",
     "description": "对照云端清单与本地文件的只读体检：列出云端有、但本设备上还没有的对象，并说明原因与处理办法。不会写入或删除任何数据。",
     "checkNow": "重新检查",

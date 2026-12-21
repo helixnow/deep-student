@@ -38,22 +38,22 @@ export class BuiltinResourceExecutor implements ToolExecutor {
       let output: Record<string, unknown>;
       switch (name) {
         case 'resource_read': {
-          const scope = resolveResourceTurnScope(ctx, true);
+          const scope = resolveResourceTurnScope(ctx, true, true);
           output = executeResourceRead(ctx.services, call.arguments, scope);
           break;
         }
         case 'resource_list': {
-          const scope = resolveResourceTurnScope(ctx);
+          const scope = resolveResourceTurnScope(ctx, false, true);
           output = executeResourceList(ctx.services, args, scope);
           break;
         }
         case 'resource_search': {
-          const scope = resolveResourceTurnScope(ctx);
+          const scope = resolveResourceTurnScope(ctx, false, true);
           output = executeResourceSearch(ctx.services, args, scope);
           break;
         }
         case 'folder_list': {
-          const scope = resolveResourceTurnScope(ctx);
+          const scope = resolveResourceTurnScope(ctx, false, true);
           output = executeFolderList(ctx.services, args, scope);
           break;
         }

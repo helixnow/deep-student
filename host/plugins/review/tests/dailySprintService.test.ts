@@ -534,6 +534,7 @@ describe('DailySprintService & dstu.review remote integration', () => {
         spaceId: 'space_calc',
         readinessBefore: sprintPlan.readinessBefore,
         totalElapsedSeconds: 420,
+        aiHelpItemIds: [fsrsItem.sprintItemId, fsrsItem.sprintItemId, 'unrated'],
         completedItems: [
           {
             sprintItemId: fsrsItem.sprintItemId,
@@ -632,6 +633,9 @@ describe('DailySprintService & dstu.review remote integration', () => {
     // Verify settlement summary & strictly improved Exam Readiness
     expect(settlement.totalCompleted).toBe(3);
     expect(settlement.passedCount).toBe(3);
+    expect(settlement.firstRatingPassedCount).toBe(3);
+    expect(settlement.aiHelpOpenedCount).toBe(1);
+    expect(settlement.firstRatingWithoutAiCount).toBe(2);
     expect(settlement.againCount).toBe(0);
     expect(settlement.byKind).toEqual({
       fsrsCards: 1,

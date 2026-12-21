@@ -112,6 +112,7 @@ vi.mock('../../../search/globalSearchProviders', () => {
       id: 'chat', kind: 'chat', debounceMs: 250, minChars: 2,
       search: () => runSearch('chat', () => searchMocks.chatItems),
     }),
+    isChatSearchResultAvailable: async () => true,
     openChatInWorkbenchForAgent: (sessionId: string) => {
       searchMocks.openChatCalls.push(sessionId);
       return searchMocks.openChatWindowId;

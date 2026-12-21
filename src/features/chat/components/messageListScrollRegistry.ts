@@ -7,7 +7,7 @@
  *
  * 方案：MessageList 挂载期把「按 messageId 程序化滚动」的 handle 注册到
  * 这里（key = sessionId），内部按渲染模式分派——虚拟化模式走
- * @tanstack/react-virtual 的 scrollToIndex，直渲模式先补齐尾部窗口再按
+ * @tanstack/react-virtual 的行偏移，直渲模式先补齐尾部窗口再按
  * DOM 定位；滚动后等目标行真实挂载才报成功。消费方（workbench
  * chat/register.ts）只依赖本注册表，不感知列表内部实现。
  *
@@ -39,7 +39,8 @@ export interface ChatMessageListScrollHandle {
   openSearch?: (query: string) => void;
 }
 
-const handles = new Map<string, ChatMessageListScrollHandle[]>();
+// 用注册项区分同一 handle 的多次挂载，保证迟到或重复的注销只清理自己。
+const handles = new Map<string, Array<{ handle: ChatMessageListScrollHandle }>>();
 const readyListeners = new Set<(id: string, handle: ChatMessageListScrollHandle) => void>();
 
 /** 冷启动时等待目标会话的消息列表挂载，换会话立即取消等待。 */
@@ -70,11 +71,12 @@ export function registerChatMessageListScrollHandle(
   handle: ChatMessageListScrollHandle,
 ): () => void {
   const mounted = handles.get(sessionId) ?? [];
-  mounted.push(handle);
+  const entry = { handle };
+  mounted.unshift(entry);
   handles.set(sessionId, mounted);
   readyListeners.forEach((listener) => listener(sessionId, handle));
   return () => {
-    const index = mounted.indexOf(handle);
+    const index = mounted.indexOf(entry);
     if (index < 0) return;
     mounted.splice(index, 1);
     if (!mounted.length) handles.delete(sessionId);
@@ -88,6 +90,7 @@ export function getChatMessageListScrollHandle(
   const mounted = handles.get(sessionId);
   if (!mounted?.length) return null;
   // 指定了窗口就等它自己挂载，不能把定位交给碰巧已经就绪的另一个副本。
-  if (windowId) return mounted.find(handle => handle.windowId === windowId) ?? null;
-  return mounted.find(handle => handle.isFocused?.()) ?? mounted[mounted.length - 1];
+  // 同窗新旧列表短暂重叠时，指定窗口、当前焦点与默认回退均优先最近挂载的列表。
+  if (windowId) return mounted.find(({ handle }) => handle.windowId === windowId)?.handle ?? null;
+  return mounted.find(({ handle }) => handle.isFocused?.())?.handle ?? mounted[0].handle;
 }

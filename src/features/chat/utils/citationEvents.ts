@@ -20,6 +20,10 @@ export interface CitationHighlightEvent {
   index: number;
   /** 消息 ID（可选，用于定位特定消息的来源面板） */
   messageId?: string;
+  /** 同一消息的多个回答、共享来源可能各有 [知识库-1]。 */
+  itemId?: string;
+  /** 同一个回答可在多个学习桌面窗口内显示。 */
+  sourceWindowId?: string;
 }
 
 type CitationEventListener = (event: CitationHighlightEvent) => void;

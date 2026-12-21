@@ -104,6 +104,42 @@ describe('useSwipeRating', () => {
     expect(tap.preventDefault).not.toHaveBeenCalled();
   });
 
+  it('cancels a swipe when a second finger touches the card and accepts the next single swipe', () => {
+    const onRate = vi.fn();
+    const { result } = renderHook(() => useSwipeRating({ enabled: true, resetKey: 'card', onRate }));
+    const handlers = result.current.handlers;
+    act(() => {
+      handlers.onPointerDown(pointerEvent());
+      handlers.onPointerMove(pointerEvent({ clientX: 20 }));
+      handlers.onPointerDown(pointerEvent({ pointerId: 2, isPrimary: false, clientX: 150 }));
+      handlers.onPointerMove(pointerEvent({ clientX: 100 }));
+      handlers.onPointerUp(pointerEvent({ clientX: 100 }));
+      handlers.onPointerUp(pointerEvent({ pointerId: 2, clientX: 50 }));
+    });
+    expect(onRate).not.toHaveBeenCalled();
+    expect(result.current.state.dragging).toBe(false);
+    swipeRight(handlers);
+    expect(onRate).toHaveBeenCalledExactlyOnceWith(3);
+  });
+
+  it('does not resume a mouse swipe after the mouse button was released off the card', () => {
+    const onRate = vi.fn();
+    const { result } = renderHook(() => useSwipeRating({ enabled: true, resetKey: 'card', onRate }));
+    const handlers = result.current.handlers;
+    const mouse = (clientX: number, buttons: number) => pointerEvent({ pointerType: 'mouse', clientX, buttons });
+    act(() => {
+      handlers.onPointerDown(mouse(3, 1));
+      // No pointerup inside the card, because the pointer left before capture.
+      handlers.onPointerMove(mouse(140, 0));
+    });
+    expect(result.current.state.dragging).toBe(false);
+    act(() => {
+      handlers.onPointerDown(mouse(145, 1));
+      handlers.onPointerUp(mouse(145, 0));
+    });
+    expect(onRate).not.toHaveBeenCalled();
+  });
+
   it('clears an interrupted drag when reviewing is disabled, then accepts a new pointer', () => {
     const onRate = vi.fn();
     const { result, rerender } = renderHook(({ enabled }) =>

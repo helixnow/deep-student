@@ -11,6 +11,7 @@ import {
   handleStreamComplete,
   flushPendingBackendEvents,
   flushOrphanTerminals,
+  isEventProcessed,
 } from '../../core/middleware/eventBridge';
 import { chunkBuffer } from '../../core/middleware/chunkBuffer';
 import type { SessionEventPayload } from '../types';
@@ -28,10 +29,13 @@ import {
   clearStreamReconnectMetaPatch,
   forceSettlePendingStreamCompletion as forceSettlePendingStreamCompletionPure,
 } from './streamLifecycle';
+import { displaysContinuation } from '../../core/store/continuation';
 import type { TauriAdapterHost } from './adapterHost';
+import { recoverDetachedStream } from './cancelAlignment';
 
 export function beginStreamExpectation(host: TauriAdapterHost, messageId: string): void {
   if (!messageId) return;
+  host.awaitingDetachedTerminal = false;
   host.cancelPendingStreamCompletion();
   host.streamExpectation = createStreamExpectation(messageId);
 }
@@ -84,6 +88,13 @@ export function armPendingStreamCompletion(host: TauriAdapterHost, pending: Pend
   }, STREAM_COMPLETE_SETTLE_DELAY_MS);
 }
 
+/** Check before terminal cleanup clears the bridge's processed sequence ids. */
+export function hasMissingBlockTail(host: TauriAdapterHost, payload: SessionEventPayload): boolean {
+  if (payload.lastBlockSequenceId === undefined || !payload.messageId) return false;
+  if (!payload.streamRequestId && host.getCurrentState().messageMap.get(payload.messageId)?.variants?.length) return false;
+  return !isEventProcessed(host.sessionId, payload.lastBlockSequenceId);
+}
+
 /**
  * stream_complete 收尾执行体：32ms 静默窗口到期后由定时器调用，
  * 或被 goal 续跑的新 stream_start 经 forceSettlePendingStreamCompletion
@@ -107,15 +118,21 @@ export function settleStreamCompletion(host: TauriAdapterHost, payload: SessionE
   flushPendingBackendEvents(host.getCurrentState());
   flushOrphanTerminals(host.getCurrentState());
   chunkBuffer.flushSession(host.sessionId);
+  const { continuation, messageMap } = host.getCurrentState();
+  const message = messageMap.get(payload.messageId);
+  const selected = !continuation || (message && displaysContinuation(message, continuation.variantId));
+  const missingTail = hasMissingBlockTail(host, payload);
   host.clearStreamExpectation(payload.messageId);
   host.store.completeStream('success');
-  host.store.updateMessageMeta(
-    payload.messageId,
-    clearStreamReconnectMetaPatch({ clearTerminalError: true }),
-  );
+  if (selected) {
+    host.store.updateMessageMeta(
+      payload.messageId,
+      clearStreamReconnectMetaPatch({ clearTerminalError: true }),
+    );
+  }
   handleStreamComplete(host.store, {
     messageId: payload.messageId,
-    usage: payload.usage,
+    usage: selected ? payload.usage : undefined,
   }).catch((err) => {
     reportAdapterError({
       code: 'stream_cleanup_failed',
@@ -125,6 +142,9 @@ export function settleStreamCompletion(host: TauriAdapterHost, payload: SessionE
       cause: err,
     });
   });
+  if (missingTail && host.getCurrentState().sessionStatus === 'idle') {
+    void recoverDetachedStream(host, payload.messageId);
+  }
 }
 
 /**

@@ -184,6 +184,26 @@ describe('folder_repo.rs', { timeout: 120_000 }, () => {
     expect(state!.mm_indexed_at).toBeNull();
   });
 
+  it('batch move counts only active memberships and preserves deleted locations for restore', () => {
+    const source = newFolder('原目录');
+    const target = newFolder('目的地');
+    repo().createFolder(db, source);
+    repo().createFolder(db, target);
+    const active = files().createFileInFolder(db, 'active_move', '同名.txt', 3, 'document', null, null, null, source.id);
+    const deleted = files().createFileInFolder(db, 'trash_move', '同名.txt', 4, 'document', null, null, null, source.id);
+    files().deleteFile(db, deleted.id);
+    db.run("UPDATE resources SET index_state='indexed' WHERE source_id=?1", [deleted.id]);
+    db.run("INSERT INTO path_cache (item_type,item_id,full_path,folder_path,updated_at) VALUES ('file',?1,?2,'/原目录','x')",
+      [active.id, `/原目录/${active.id}`]);
+    const moved = repo().moveItemsBatch(db, [['file', active.id], ['file', deleted.id], ['file', 'file_missing']], target.id);
+    expect(moved).toBe(1);
+    expect(db.pluck('SELECT count(*) FROM path_cache WHERE item_id=?1', [active.id])).toBe(0);
+    expect(repo().getFolderItemByItemId(db, 'file', active.id)?.folderId).toBe(target.id);
+    expect(db.pluck('SELECT index_state FROM resources WHERE source_id=?1', [deleted.id])).toBe('indexed');
+    files().restoreFile(db, deleted.id);
+    expect(repo().getFolderItemByItemId(db, 'file', deleted.id)?.folderId).toBe(source.id);
+  });
+
   it('test_list_items_by_folder_handles_text_created_at', () => {
     const folder = newFolder('附件');
     repo().createFolder(db, folder);

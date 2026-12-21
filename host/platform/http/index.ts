@@ -32,6 +32,7 @@ export interface HttpTransportInit {
   readonly signal?: AbortSignal;
   readonly redirect: 'follow' | 'manual' | 'error';
   readonly requestTimeoutMs?: number | null;
+  readonly bypassLoopback?: boolean;
 }
 
 export type HttpTransport = (url: string, init: HttpTransportInit) => Promise<Response>;
@@ -126,6 +127,7 @@ export function createHttpService(options: HttpServiceOptions): HttpService {
       ...(init.body !== undefined ? { body: init.body } : {}),
       ...(signal ? { signal } : {}),
       ...(timeoutMs !== undefined ? { requestTimeoutMs: timeoutMs } : {}),
+      ...(init.bypassLoopback ? { bypassLoopback: true } : {}),
     };
     const headers = toHeaders(init.headers);
     const destination = init.destination ?? 'any';
@@ -254,6 +256,7 @@ export function createDesktopHttp(options: DesktopHttpOptions = {}): HttpService
     ...(init.body !== undefined && init.body !== null ? { body: init.body as RequestInit['body'] } : {}),
     ...(init.signal ? { signal: init.signal } : {}),
     ...(init.requestTimeoutMs !== undefined ? { requestTimeoutMs: init.requestTimeoutMs } : {}),
+    ...(init.bypassLoopback ? { bypassLoopback: true } : {}),
   } as RequestInit);
   const resolveHost = options.pinned?.resolve ?? systemResolveHost;
   return {

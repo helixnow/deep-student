@@ -2,14 +2,17 @@
  * L03 owns ordering (summary → one transaction → memory flush), lineage, cooldown and locks.
  * Chat rows are written only through the L04 owner methods with the caller's transaction.
  */
+import { filteredSummary, hasProtectedTool, RECHECK_TOOL } from './tool-evidence.ts';
 import type { Context } from '@deepseek-ai/cordis';
-import { ChatV2Error, type ChatMessage, type ChatSession, type MessageBlock, type ChatV2Emitter } from '../../chat/api.ts';
+import { ChatV2Error, historyDeletionSnapshot, withHistorySnapshot,
+  type MessageBlock, type ChatMessage, type ChatSession, type ChatV2Emitter } from '../../chat/api.ts';
+import { flushAuthorization, isAllowedFlushSource } from '../../memory/api.ts';
 import type { ApiConfig, LLMManager, StandardModel2Output } from '../../llm/api.ts';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/index.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import type { PersistenceBlock } from './persistence-port.ts';
-import type { HistoryCompactionRecord } from './history-port.ts';
+import type { HistoryCompactionRecord, PipelineHistoryStore } from './history-port.ts';
 import {
   HEAD_USER_TURNS, MAX_SUMMARY_INPUT_TOKENS, MAX_TAIL_TOKENS, MIN_SUMMARY_INPUT_TOKENS, MIN_TAIL_TOKENS,
   SUMMARY_INPUT_RATIO, TAIL_PRESERVE_RATIO, effectiveUsableTokens, estimateMessageTokens,
@@ -51,7 +54,7 @@ export interface CompactionOwnerStore {
   getSession(sessionId: string): ChatSession | null;
   getSessionMessageIdsWithConn(conn: SqlExecutor, sessionId: string): string[];
   getMessagesByIdsWithConn(conn: SqlExecutor, sessionId: string, messageIds: string[]): ChatMessage[];
-  getMessageBlocksWithConn(conn: SqlExecutor, messageId: string): PersistenceBlock[];
+  getHistoryBlocksWithReplayWithConn: PipelineHistoryStore['getHistoryBlocksWithReplayWithConn'];
   getActiveCompactionWithConn(conn: SqlExecutor, sessionId: string): HistoryCompactionRecord | null;
   createMessageWithConn(conn: SqlExecutor, message: ChatMessage): void;
   createBlockWithConn(conn: SqlExecutor, block: PersistenceBlock): void;
@@ -60,11 +63,12 @@ export interface CompactionOwnerStore {
   markAvailableSkillsSnapshotStaleWithConn(conn: SqlExecutor, sessionId: string): number | bigint | null;
 }
 export const COMPACTION_OWNER_METHODS = ['getSession', 'getSessionMessageIdsWithConn', 'getMessagesByIdsWithConn',
-  'getMessageBlocksWithConn', 'getActiveCompactionWithConn', 'createMessageWithConn', 'createBlockWithConn',
+  'getHistoryBlocksWithReplayWithConn', 'getActiveCompactionWithConn', 'createMessageWithConn', 'createBlockWithConn',
   'createCompactionWithConn', 'setSessionLastCompactionWithConn', 'markAvailableSkillsSnapshotStaleWithConn',
 ] as const satisfies readonly (keyof CompactionOwnerStore)[];
 
 export interface CompactionFlushScopeSnapshot {
+  policy?: string;
   spaceId: string | null;
   namespaceFolderId: string | null;
   memoryScope: 'space_isolated' | 'space_and_global' | 'global_only' | null;
@@ -93,6 +97,7 @@ interface PreparedCompaction {
   summaryBlock: PersistenceBlock;
   record: CompactionRecordInput;
   summaryTokens: number;
+  sourceIsCurrent(tx: SqlExecutor): boolean;
   memoryFlushes: PendingMemoryFlush[];
 }
 
@@ -110,7 +115,7 @@ export class CompactionRunner {
     if (!ctx.needsCompaction) return { kind: 'notNeeded', reason: 'notTriggered' };
     const sessionId = ctx.sessionId;
     const model = ctx.options.model2OverrideId ?? ctx.options.modelId ?? null;
-    const outcome = await this.runWithFeedback(sessionId, model, 'auto', [ctx.userMessageId, ctx.assistantMessageId],
+    const outcome = await this.runWithFeedback(sessionId, model, 'auto', [ctx.retrySourceUserId ?? ctx.userMessageId, ctx.assistantMessageId],
       ctx.options.contextLimit ?? null, ctx.options.memoryEnabled ?? null, ctx.cancellationToken(), emitter);
     ctx.needsCompaction = false;
     if (!compactionDidCompact(outcome)) {
@@ -121,7 +126,7 @@ export class CompactionRunner {
 
   /** compaction.rs:301 compact_for_request (single-variant form). */
   compactForRequest(ctx: PipelineContext, emitter: ChatV2Emitter, budgetError: unknown): Promise<boolean> {
-    return this.compactForRequestWith(ctx.sessionId, ctx.options, [ctx.userMessageId, ctx.assistantMessageId],
+    return this.compactForRequestWith(ctx.sessionId, ctx.options, [ctx.retrySourceUserId ?? ctx.userMessageId, ctx.assistantMessageId],
       emitter, ctx.cancellationToken(), budgetError);
   }
 
@@ -248,16 +253,23 @@ export class CompactionRunner {
       let mode: string | null = null;
       try { mode = owner.getSession(sessionId)?.mode ?? null; } catch { mode = null; }
       const profile = compactionProfileForMode(mode);
-      const ids = owner.getSessionMessageIdsWithConn(conn, sessionId);
-      const exclude = new Set(excludeIds);
-      const candidates = owner.getMessagesByIdsWithConn(conn, sessionId, ids).filter(message => !exclude.has(message.id));
-      const blocksByMsg = new Map<string, MessageBlock[]>();
-      for (const message of candidates) {
-        try { blocksByMsg.set(message.id, owner.getMessageBlocksWithConn(conn, message.id)); }
-        catch (error) { log.warn(`[compaction] load blocks failed for ${message.id}: ${text(error)}`); }
-      }
-      const messages = candidates.filter(message =>
-        !(blocksByMsg.get(message.id)?.some(block => block.type === BLOCK_TYPE_COMPACTION_SUMMARY) ?? false));
+      const { messages, blocksByMsg, previous, deleted } = withHistorySnapshot(conn, tx => {
+        const exclude = new Set(excludeIds);
+        // A summary covers a contiguous prefix. Crossing an excluded source
+        // would also hide it from later sends. Keep intervening hints in the tail.
+        const allIds = owner.getSessionMessageIdsWithConn(tx, sessionId);
+        const stop = allIds.findIndex(id => exclude.has(id));
+        const ids = stop < 0 ? allIds : allIds.slice(0, stop);
+        const candidates = owner.getMessagesByIdsWithConn(tx, sessionId, ids);
+        const previous = owner.getActiveCompactionWithConn(tx, sessionId);
+        // A summary artifact can have been written after the target reply.
+        const blockIds = previous && ids.includes(historyBoundaryId(previous)) && !ids.includes(previous.summaryMessageId)
+          ? [...ids, previous.summaryMessageId] : ids;
+        const [blocksByMsg] = owner.getHistoryBlocksWithReplayWithConn(tx, blockIds);
+        const messages = candidates.filter(message =>
+          !blocksByMsg.get(message.id)?.some(block => block.type === BLOCK_TYPE_COMPACTION_SUMMARY));
+        return { messages, blocksByMsg, previous, deleted: historyDeletionSnapshot(tx, sessionId, ids.at(-1)) };
+      });
       const apiConfig = await this.resolveApiConfigById(effectiveModelId);
       const modelForTokens = apiConfig?.model ?? effectiveModelId;
       const usable = effectiveUsableTokens(apiConfig, contextLimit);
@@ -274,13 +286,17 @@ export class CompactionRunner {
         log.info(`[compaction] sparse-session guard: msgs=${messages.length} turns=${turns.length} est_tokens=${estimated} usable=${usable} -> ${small ? 'skip (small)' : 'proceed (large)'}`);
         if (small) return { kind: 'notNeeded', reason: 'sessionTooShort' };
       }
-      const previous = owner.getActiveCompactionWithConn(conn, sessionId);
       const visibleStartOf = (record: HistoryCompactionRecord | null) => {
         if (record === null) return null;
         const index = messages.findIndex(message => message.id === historyBoundaryId(record));
         return index < 0 ? null : index + (isSummaryOnly(record) ? 1 : 0);
       };
-      const visibleStart = visibleStartOf(previous) ?? 0;
+      const boundary = visibleStartOf(previous);
+      const textBeforeTail = previous && boundary !== null ? blocksByMsg.get(previous.summaryMessageId)
+        ?.find(block => block.type === BLOCK_TYPE_COMPACTION_SUMMARY)?.content : null;
+      let previousSummary = textBeforeTail && rustTrim(textBeforeTail) ? textBeforeTail : null;
+      const previousVisible = previousSummary === null ? null : boundary;
+      const visibleStart = previousVisible ?? 0;
       const tailBudgetRaw = reason === 'manual'
         ? Math.trunc(Math.min(messages.slice(visibleStart).reduce((sum, message) => sum + estimate(message), 0), usable) * TAIL_PRESERVE_RATIO)
         : Math.trunc(usable * TAIL_PRESERVE_RATIO);
@@ -302,16 +318,27 @@ export class CompactionRunner {
       const summaryMessageId = `msg_${globalThis.crypto.randomUUID()}`;
       const tailBoundaryId = tailStart?.id ?? summaryMessageId;
       const rangeEnd = tailStart ?? messages.at(-1)!;
+      const excludedHistoryDigest = deleted(rangeEnd.id, !tailStart);
+      // Later chunks and repair prompts can contain earlier source text. Check
+      // each dispatch as well as the final write, without holding a transaction
+      // while waiting for the provider.
+      const sourceIsCurrent = (tx: SqlExecutor) =>
+        (owner.getActiveCompactionWithConn(tx, sessionId)?.id ?? null) === (previous?.id ?? null)
+        && owner.getSessionMessageIdsWithConn(tx, sessionId).includes(rangeEnd.id)
+        && historyDeletionSnapshot(tx, sessionId, rangeEnd.id)(rangeEnd.id, !tailStart) === excludedHistoryDigest;
       log.debug(`[compaction] tail_start=${tailBoundaryId} idx=${tail.tailStartIdx} tail_tokens~${tail.tailTokens} budget=${tailBudget}`);
-      let previousSummary: string | null = null;
       if (previous !== null) {
-        previousSummary = owner.getMessageBlocksWithConn(conn, previous.summaryMessageId)
-          .find(block => block.type === BLOCK_TYPE_COMPACTION_SUMMARY)?.content ?? null;
+        const prior = blocksByMsg.get(previous.summaryMessageId)?.find(block => block.type === BLOCK_TYPE_COMPACTION_SUMMARY);
+        if (previousSummary && !filteredSummary(prior?.toolOutput)) {
+          const covered = messages.slice(0, visibleStart).map(message => blocksByMsg.get(message.id));
+          if (!covered.length || covered.some(blocks => !blocks || hasProtectedTool([blocks]))) {
+            previousSummary = RECHECK_TOOL;
+          }
+        }
       }
       const headTurns = recovery ? 0 : Math.min(HEAD_USER_TURNS, turns.length);
       const headEnd = headTurns > 0 ? turns[headTurns - 1]!.end : 0;
       const anchorEnd = reason === 'manual' ? 0 : headEnd;
-      const previousVisible = visibleStartOf(previous);
       const middleStart = previousVisible === null ? anchorEnd : Math.max(previousVisible, anchorEnd);
       const middleEnd = tail.tailStartIdx;
       if (middleStart >= middleEnd) {
@@ -339,13 +366,20 @@ export class CompactionRunner {
       const auditIdentifiers = extractOpaqueIdentifiers(escapeUntrustedPromptData(renderMessagesForPrompt(messages,
         blocksByMsg, recentStart, middleEnd, perMsgCap, modelForTokens)), IDENTIFIER_AUDIT_MAX);
       let flushSegments: [number, string, string][] = [];
-      const flushScope = deps.resolveFlushScope ? deps.resolveFlushScope(sessionId) : null;
+      const flushScope = memoryEnabled !== false && deps.resolveFlushScope ? deps.resolveFlushScope(sessionId) : null;
       if (memoryEnabled === false) {
         log.info(`[compaction] session memory disabled; skip memory flush enqueue: session=${sessionId}`);
       } else if (flushScope !== null && flushScope.scopeStatus !== 'resolved') {
         log.info(`[compaction] session scope unavailable (${flushScope.scopeStatus}); skip memory flush enqueue: session=${sessionId}`);
       } else if (middleStart < middleEnd) {
-        const flushText = renderMessagesForPrompt(messages, blocksByMsg, middleStart, middleEnd, perMsgCap, modelForTokens);
+        // Screen complete turns BEFORE truncation or splitting. Otherwise a
+        // trailing refusal can be severed from the original or its echo.
+        const flushText = turns.flatMap(({ start, end }) => {
+          if (start < middleStart || start >= middleEnd) return [];
+          const stop = Math.min(end, middleEnd);
+          return [renderMessagesForPrompt(messages, blocksByMsg, start, stop, perMsgCap,
+            modelForTokens, isAllowedFlushSource)];
+        }).join('');
         flushSegments = splitMemoryFlushSegment(flushText).map((segment, ordinal) => [ordinal,
           buildMemoryFlushSegmentId(sessionId, previous?.id ?? null, messages[middleStart]!.id, rangeEnd.id, ordinal), segment]);
       }
@@ -384,6 +418,7 @@ export class CompactionRunner {
             rolling = rolling === null ? null
               : truncateTextToTokenBudget(rolling, clamp(Math.floor(requestBudget / 3), 256, 12_000), modelForTokens);
             const prompt = buildCompactionPrompt(profile, headText, chunk, rolling);
+            if (!withHistorySnapshot(conn, sourceIsCurrent)) { abort.reason = 'staleLineage'; return { ok: true, value: null }; }
             const result = await race(deps.summarize(effectiveModelId, prompt, sessionId));
             if (result === null) { abort.reason = 'cancelled'; return { ok: true, value: null }; }
             if (result instanceof Error) {
@@ -402,6 +437,7 @@ export class CompactionRunner {
               const missingSection = missing.length === 0 ? ''
                 : `\n\n以下关键标识符缺失，必须逐字出现在摘要中（不得改写、截断或省略）：\n${missing.map(id => `- ${id}`).join('\n')}`;
               const repairPrompt = `${profile.system}\n\n上一次输出未通过结构、长度或标识符保真校验。请完整保留全部 ${profile.requiredHeadings.length} 个规定标题，在不超过约 ${hardCap} tokens 的前提下重新输出；不要解释。${missingSection}\n\n<invalid_summary_data>\n${escapeUntrustedPromptData(repairInput)}\n</invalid_summary_data>`;
+              if (!withHistorySnapshot(conn, sourceIsCurrent)) { abort.reason = 'staleLineage'; return { ok: true, value: null }; }
               const repaired = await race(deps.summarize(effectiveModelId, repairPrompt, sessionId));
               if (repaired === null) { abort.reason = 'cancelled'; return { ok: true, value: null }; }
               if (repaired instanceof Error) {
@@ -442,7 +478,8 @@ export class CompactionRunner {
           return { ok: true, value: {
             summaryMessage: { id: summaryMessageId, sessionId, role: 'assistant', blockIds: [summaryBlockId], timestamp: now },
             summaryBlock: { id: summaryBlockId, messageId: summaryMessageId, type: BLOCK_TYPE_COMPACTION_SUMMARY,
-              status: 'success', content: summaryText, toolOutput: { sessionId, compactionId,
+              status: 'success', content: summaryText, toolOutput: { sessionId, compactionId, toolEvidenceFiltered: true,
+                ...(excludedHistoryDigest === null ? {} : { excludedHistoryDigest }),
                 previousCompactionId: previous?.id ?? null, reason, createdAt: now,
                 rangeStartMessageId: messages[middleStart]!.id, rangeEndMessageId: rangeEnd.id,
                 tailStartMessageId: tailBoundaryId, compactedMessageCount: compactedCount,
@@ -450,14 +487,15 @@ export class CompactionRunner {
                 summaryPasses: chunks.length, summaryDegraded: usedFallback, modelId: actualModelId,
                 modelConfigId: effectiveModelId },
               startedAt: now, endedAt: now, firstChunkAt: now, blockIndex: 0 },
-            record, summaryTokens,
+            record, summaryTokens, sourceIsCurrent,
             memoryFlushes: flushSegments.map(([ordinal, segmentId, segmentText]) => ({
               segmentId,
               compactionId,
               sessionId,
               segmentOrdinal: ordinal,
               segmentText,
-              extractionJson: null,
+              extractionJson: flushScope?.policy === undefined ? null
+                : JSON.stringify({ phase: 'queued', policy: flushScope.policy, toolEvidenceFiltered: true }),
               factsCompleted: 0,
               activitiesCompleted: 0,
               ...(flushScope === null ? {} : {
@@ -470,6 +508,14 @@ export class CompactionRunner {
           } };
         }, prepared => {
           try {
+            // A summary call may have crossed a permission change.
+            if (flushScope?.policy !== undefined && prepared.memoryFlushes.length > 0) {
+              const latest = deps.resolveFlushScope?.(sessionId);
+              if (!latest || flushAuthorization(latest.policy) !== flushAuthorization(flushScope.policy) || latest.spaceId !== flushScope.spaceId
+                || latest.memoryScope !== flushScope.memoryScope || latest.scopeStatus !== 'resolved') {
+                prepared.memoryFlushes = [];
+              }
+            }
             const persisted = this.persist(prepared);
             if (!persisted) abort.reason = 'staleLineage';
             return { ok: true, value: persisted };
@@ -491,9 +537,7 @@ export class CompactionRunner {
     const { owner, log } = this.deps();
     const db = this.deps().connection();
     return db.transaction((tx: SqlExecutor) => {
-      // The active record is selected through sessions.last_compaction_id by the owner.
-      const current = owner.getActiveCompactionWithConn(tx, prepared.record.sessionId)?.id ?? null;
-      if (current !== prepared.record.previousCompactionId) {
+      if (!prepared.sourceIsCurrent(tx)) {
         log.warn(`[compaction] active lineage changed before commit for session=${prepared.record.sessionId}; discarding stale summary`);
         return false;
       }

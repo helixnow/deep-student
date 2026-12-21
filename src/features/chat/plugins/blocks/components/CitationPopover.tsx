@@ -12,13 +12,16 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/utils/cn';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import {
@@ -31,145 +34,14 @@ import {
   Play,
   Lightbulb,
 } from '@phosphor-icons/react';
-import type { MediaTimeRange, RetrievalSource, RetrievalSourceType } from './types';
+import type { RetrievalSource, RetrievalSourceType } from './types';
 import { openUrl } from '@/utils/urlOpener';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { CitationSourceContext } from '../../../utils/citationSourceContext';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
-import {
-  findFirstMediaRef,
-  formatMediaRefTimestamp,
-} from '@/features/learning-hub/apps/views/media/mediaRefTime';
+import { extractCitationLocator, getCitationWebUrl } from './citationLocator';
 
-// ============================================================================
-// 精确引用定位解析（S1：P.N / mm:ss / 笔记 / 导图 / 本地文档）
-// ============================================================================
-
-export type CitationLocatorKind =
-  | 'media'
-  | 'page'
-  | 'note'
-  | 'mindmap'
-  | 'markdown'
-  | 'local'
-  | 'web'
-  | 'none';
-
-export interface CitationLocatorInfo {
-  kind: CitationLocatorKind;
-  /** 1-based PDF 页码 */
-  pageNumber: number | null;
-  /** 音视频起播秒数 */
-  mediaSeconds: number | null;
-  /** 格式化后的 `mm:ss` / `h:mm:ss` */
-  mediaTimestamp: string | null;
-  sourceId: string | null;
-  resourceType: string | null;
-}
-
-function isHttpLikeUrl(value?: string): boolean {
-  return Boolean(value && (value.startsWith('http://') || value.startsWith('https://')));
-}
-
-function isValidTimeRange(value: unknown): value is MediaTimeRange {
-  if (!value || typeof value !== 'object') return false;
-  const candidate = value as Record<string, unknown>;
-  return (
-    typeof candidate.startMs === 'number' &&
-    Number.isFinite(candidate.startMs) &&
-    candidate.startMs >= 0
-  );
-}
-
-/**
- * 从 RetrievalSource（含 metadata 或透传字段）解析精确来源定位信息。
- * 纯函数，便于单测验证。
- */
-export function extractCitationLocator(source: RetrievalSource): CitationLocatorInfo {
-  const meta = (source.metadata ?? {}) as Record<string, unknown>;
-  const raw = source as RetrievalSource & Record<string, unknown>;
-
-  const rawPageIndex =
-    typeof meta.pageIndex === 'number'
-      ? meta.pageIndex
-      : typeof raw.pageIndex === 'number'
-        ? raw.pageIndex
-        : undefined;
-  const pageNumber =
-    typeof rawPageIndex === 'number' && Number.isFinite(rawPageIndex) && rawPageIndex >= 0
-      ? Math.floor(rawPageIndex) + 1
-      : null;
-
-  const rawTimeRange = isValidTimeRange(meta.timeRange)
-    ? meta.timeRange
-    : isValidTimeRange(raw.timeRange)
-      ? raw.timeRange
-      : undefined;
-  const rawMediaCitation =
-    typeof meta.mediaCitation === 'string'
-      ? meta.mediaCitation
-      : typeof raw.mediaCitation === 'string'
-        ? raw.mediaCitation
-        : undefined;
-
-  const parsedMediaRef = rawMediaCitation ? findFirstMediaRef([rawMediaCitation]) : null;
-  const mediaSeconds = rawTimeRange
-    ? Math.max(0, Math.floor(rawTimeRange.startMs / 1000))
-    : parsedMediaRef
-      ? parsedMediaRef.seconds
-      : null;
-  const mediaTimestamp = mediaSeconds !== null ? formatMediaRefTimestamp(mediaSeconds) : null;
-
-  const sourceIdCandidate =
-    (typeof meta.sourceId === 'string' && meta.sourceId) ||
-    (typeof meta.source_id === 'string' && meta.source_id) ||
-    (typeof raw.sourceId === 'string' && raw.sourceId) ||
-    parsedMediaRef?.resourceId ||
-    null;
-  const resourceIdCandidate =
-    (typeof meta.resourceId === 'string' && meta.resourceId) ||
-    (typeof raw.resourceId === 'string' && raw.resourceId) ||
-    null;
-  const resourceType =
-    (typeof meta.resourceType === 'string' && meta.resourceType) ||
-    (typeof meta.resource_type === 'string' && meta.resource_type) ||
-    (typeof raw.resourceType === 'string' && raw.resourceType) ||
-    null;
-  const pathCandidate =
-    (typeof meta.path === 'string' && meta.path) ||
-    (typeof raw.path === 'string' && raw.path) ||
-    null;
-
-  let kind: CitationLocatorKind = 'none';
-  if (mediaSeconds !== null) {
-    kind = 'media';
-  } else if (pageNumber !== null) {
-    kind = 'page';
-  } else if (sourceIdCandidate?.startsWith('mm_') || resourceType === 'mindmap') {
-    kind = 'mindmap';
-  } else if (sourceIdCandidate?.startsWith('note_') || resourceType === 'note') {
-    kind = 'note';
-  } else if (
-    (sourceIdCandidate || resourceIdCandidate || pathCandidate) &&
-    !isHttpLikeUrl(source.url) &&
-    (resourceType === 'markdown' || /\.(md|markdown)$/i.test(pathCandidate || source.title || ''))
-  ) {
-    kind = 'markdown';
-  } else if ((sourceIdCandidate || resourceIdCandidate || pathCandidate) && !isHttpLikeUrl(source.url)) {
-    kind = 'local';
-  } else if (isHttpLikeUrl(source.url)) {
-    kind = 'web';
-  }
-
-  return {
-    kind,
-    pageNumber,
-    mediaSeconds,
-    mediaTimestamp,
-    sourceId: sourceIdCandidate,
-    resourceType,
-  };
-}
+export { extractCitationLocator, type CitationLocatorInfo, type CitationLocatorKind } from './citationLocator';
 
 // ============================================================================
 // 图标映射
@@ -193,6 +65,10 @@ const POPOVER_GAP = 6;
 const VIEWPORT_MARGIN = 8;
 
 export interface CitationPopoverProps {
+  id?: string;
+  focusAction?: boolean;
+  onFocus?: () => void;
+  onBlur?: (event: React.FocusEvent) => void;
   /** 来源数据 */
   source: RetrievalSource;
   /** 锚点元素（徽章容器） */
@@ -221,6 +97,10 @@ export interface CitationPopoverProps {
  * 4. Escape / 点击外部 / 页面滚动关闭；关闭时焦点归还锚点
  */
 export const CitationPopover: React.FC<CitationPopoverProps> = ({
+  id,
+  focusAction,
+  onFocus,
+  onBlur,
   source,
   anchorEl,
   onClose,
@@ -232,9 +112,10 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
 }) => {
   const { t } = useTranslation('chatV2');
   const popRef = useRef<HTMLDivElement | null>(null);
+  const snippetId = useId();
 
   const Icon = sourceTypeIcons[source.type] || FileText;
-  const hasUrl = !!source.url;
+  const webUrl = getCitationWebUrl(source.url);
   const locator = extractCitationLocator(source);
   const hasLocalLocator =
     locator.kind === 'media' ||
@@ -243,8 +124,8 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
     locator.kind === 'mindmap' ||
     locator.kind === 'markdown' ||
     locator.kind === 'local';
-  const showJumpCta = Boolean(onLocate) && (hasLocalLocator || !hasUrl);
-  const hasFooter = showJumpCta || hasUrl;
+  const showJumpCta = Boolean(onLocate) && (hasLocalLocator || !webUrl);
+  const hasFooter = showJumpCta || !!webUrl;
 
   const jumpCtaLabel = (() => {
     switch (locator.kind) {
@@ -268,22 +149,31 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
     }
   })();
 
+  const returnFocus = useCallback(() => {
+    if (popRef.current?.contains(document.activeElement)) {
+      anchorEl?.querySelector('button')?.focus({ preventScroll: true });
+    }
+  }, [anchorEl]);
+
   const handleOpenUrl = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
-      if (source.url) {
-        openUrl(source.url);
+      if (webUrl) {
+        returnFocus();
+        void openUrl(webUrl);
+        onClose();
       }
     },
-    [source.url],
+    [webUrl, onClose, returnFocus],
   );
 
   const handleJumpClick = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
+      returnFocus();
       onLocate?.();
     },
-    [onLocate],
+    [onLocate, returnFocus],
   );
 
   // 锚定定位：优先在锚点下方展开，放不下时翻到上方；水平居中并钳制在视口内
@@ -291,32 +181,45 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
     const pop = popRef.current;
     if (!pop || !anchorEl) return;
 
-    const rect = anchorEl.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const height = pop.offsetHeight;
-
-    const fitsBelow = rect.bottom + POPOVER_GAP + height <= vh - VIEWPORT_MARGIN;
-    const fitsAbove = rect.top - POPOVER_GAP - height >= VIEWPORT_MARGIN;
-    const placeBelow = fitsBelow || !fitsAbove;
-
-    const top = placeBelow
-      ? Math.min(rect.bottom + POPOVER_GAP, vh - height - VIEWPORT_MARGIN)
-      : rect.top - POPOVER_GAP - height;
-    const left = Math.min(
-      Math.max(rect.left + rect.width / 2 - POPOVER_WIDTH / 2, VIEWPORT_MARGIN),
-      Math.max(vw - POPOVER_WIDTH - VIEWPORT_MARGIN, VIEWPORT_MARGIN),
-    );
-
-    pop.style.top = `${Math.max(top, VIEWPORT_MARGIN)}px`;
-    pop.style.left = `${left}px`;
-    // .ui-zoom-fade-in 的缩放原点朝向锚点，进场更自然
-    pop.style.setProperty('--ui-zoom-origin', placeBelow ? 'top center' : 'bottom center');
-    pop.style.visibility = 'visible';
+    const viewport = window.visualViewport;
+    const position = () => {
+      const rect = anchorEl.getBoundingClientRect();
+      const x = viewport?.offsetLeft ?? 0;
+      const y = viewport?.offsetTop ?? 0;
+      const vw = viewport?.width || window.innerWidth;
+      const vh = viewport?.height || window.innerHeight;
+      const width = Math.max(0, Math.min(POPOVER_WIDTH, vw - VIEWPORT_MARGIN * 2));
+      const below = y + vh - VIEWPORT_MARGIN - rect.bottom - POPOVER_GAP;
+      const above = rect.top - POPOVER_GAP - y - VIEWPORT_MARGIN;
+      pop.style.width = `${width}px`;
+      const placeBelow = below >= Math.max(pop.scrollHeight, pop.offsetHeight) || below >= above;
+      const maxHeight = Math.max(0, Math.min(vh - VIEWPORT_MARGIN * 2, placeBelow ? below : above));
+      pop.style.maxHeight = `${maxHeight}px`;
+      const height = Math.min(pop.offsetHeight, maxHeight);
+      const top = placeBelow ? rect.bottom + POPOVER_GAP : rect.top - POPOVER_GAP - height;
+      const center = rect.left + rect.width / 2;
+      const left = Math.min(Math.max(center - width / 2, x + VIEWPORT_MARGIN), x + vw - width - VIEWPORT_MARGIN);
+      pop.style.top = `${Math.max(y + VIEWPORT_MARGIN, Math.min(top, y + vh - height - VIEWPORT_MARGIN))}px`;
+      pop.style.left = `${left}px`;
+      pop.style.setProperty('--ui-zoom-origin', `${Math.max(0, Math.min(width, center - left))}px ${placeBelow ? 'top' : 'bottom'}`);
+      pop.style.visibility = 'visible';
+    };
+    position();
+    return registerEventEntries([
+      { target: 'window', type: 'resize', listener: position },
+      ...(viewport ? [{ target: viewport, type: 'resize', listener: position }] : []),
+    ]);
   }, [anchorEl, source]);
+
+  useLayoutEffect(() => {
+    if (focusAction && !exiting) {
+      popRef.current?.querySelector('button')?.focus();
+    }
+  }, [focusAction, exiting]);
 
   // Escape / 点击外部 / 滚动 关闭
   useEffect(() => {
+    if (exiting) return;
     const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -328,38 +231,33 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
       if (e.key !== 'Escape') return;
       e.stopPropagation();
       // 焦点在浮层内时归还给锚点内的徽章按钮
-      if (popRef.current?.contains(document.activeElement)) {
-        (anchorEl?.querySelector('button') as HTMLElement | null)?.focus();
-      }
+      returnFocus();
       onClose();
     };
     const handleScroll = (e: Event) => {
       // 浮层内部（snippet 区域）的滚动不应关闭浮层
-      const target = e.target as Node | null;
-      if (target && popRef.current?.contains(target)) return;
+      if (e.target instanceof Node && popRef.current?.contains(e.target)) return;
       onClose();
     };
 
-    document.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('scroll', handleScroll, true);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown, true);
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('scroll', handleScroll, true);
-    };
-  }, [anchorEl, onClose]);
+    return registerEventEntries([
+      { target: 'document', type: 'pointerdown', listener: handlePointerDown, options: true },
+      { target: 'window', type: 'keydown', listener: handleKeyDown },
+      { target: 'window', type: 'scroll', listener: handleScroll, options: true },
+    ]);
+  }, [anchorEl, onClose, exiting, returnFocus]);
 
   // 📱 Android 系统返回键：浮层挂载即处于打开态，返回键先关浮层（overlay 级），
   // 避免穿透到底层导航。onClose 经 ref 读取，保持注册在整个挂载期稳定。
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   useEffect(() => {
+    if (exiting) return;
     return registerBackHandler(() => {
       onCloseRef.current();
       return true;
     }, BACK_PRIORITY.overlay);
-  }, []);
+  }, [exiting]);
 
   if (typeof document === 'undefined') {
     return null;
@@ -367,7 +265,13 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
 
   return createPortal(
     <div
+      id={id}
       ref={popRef}
+      role="group"
+      aria-label={source.title || t(`citation.${source.type}`)}
+      onFocus={onFocus}
+      onBlur={onBlur}
+      {...(exiting ? { inert: '' } : {})}
       data-citation-popover="true"
       style={{
         position: 'fixed',
@@ -378,7 +282,8 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
         left: 0,
       }}
       className={cn(
-        'z-50 rounded-lg border border-border shadow-lg',
+        'z-50 overflow-y-auto overscroll-contain rounded-lg border border-border shadow-lg [overflow-wrap:anywhere]',
+        exiting && 'pointer-events-none',
         'bg-popover text-popover-foreground',
         'ui-zoom-fade-in ui-zoom-fade-out',
         className,
@@ -390,19 +295,23 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
     >
       {/* 卡片主体：点击定位来源面板（与徽章点击同路径） */}
       <div
-        role="button"
-        tabIndex={0}
+        role={onLocate ? 'button' : undefined}
+        tabIndex={onLocate ? 0 : undefined}
+        aria-label={onLocate ? `${jumpCtaLabel} · ${source.title}` : undefined}
+        aria-describedby={onLocate ? snippetId : undefined}
         className={cn(
-          'block w-full text-left cursor-pointer rounded-t-lg',
+          'block w-full text-left rounded-t-lg',
+          onLocate && 'cursor-pointer',
           !hasFooter && 'rounded-b-lg',
           'transition-colors duration-150 motion-reduce:transition-none',
           'hover:bg-muted/40 focus-visible:outline-none focus-visible:bg-muted/40',
         )}
-        onClick={() => onLocate?.()}
+        onClick={handleJumpClick}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
+          if (onLocate && (e.key === 'Enter' || e.key === ' ')) {
             e.preventDefault();
-            onLocate?.();
+            returnFocus();
+            onLocate();
           }
         }}
       >
@@ -412,9 +321,14 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
             <Icon size={16} className="text-muted-foreground" />
           </div>
           <div className="flex-1 min-w-0">
-            <h4 className="font-medium text-sm text-foreground line-clamp-2">
+            <h4 className="font-medium text-sm text-foreground whitespace-normal">
               {source.title}
             </h4>
+            {webUrl && (
+              <div className="mt-1 text-xs text-muted-foreground" title={webUrl}>
+                {new URL(webUrl).hostname}
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-1.5 mt-1">
               <span className="text-xs text-muted-foreground">
                 {t(`citation.${source.type}`)}
@@ -436,7 +350,7 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
                   <span>{locator.mediaTimestamp}</span>
                 </span>
               )}
-              {source.score !== undefined && (
+              {typeof source.score === 'number' && Number.isFinite(source.score) && (
                 <span className="px-1.5 py-0.5 rounded text-xs bg-primary/10 text-primary">
                   {Math.round(source.score * 100)}%
                 </span>
@@ -445,9 +359,9 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
           </div>
         </div>
 
-        {/* 内容区域（clamp 而非滚动，保持 hover 卡片轻量） */}
+        {/* 内容区域 */}
         <div className="p-3">
-          <p className="text-sm text-muted-foreground leading-relaxed line-clamp-5">
+          <p id={snippetId} className="text-sm text-muted-foreground leading-relaxed whitespace-pre-wrap">
             {source.snippet || t('blocks.retrieval.noSnippet')}
           </p>
         </div>
@@ -455,28 +369,30 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
 
       {/* 底部操作：显式跳页/寻址/打开笔记 CTA 或外链打开 */}
       {hasFooter && (
-        <div className="flex items-center gap-1.5 p-2 border-t border-border/50">
+        <div className="sticky bottom-0 flex items-center gap-1.5 border-t border-border/50 bg-popover p-2">
           {showJumpCta && (
             <DsButton
               variant="ghost"
               size="sm"
               data-citation-jump-cta="true"
+              aria-describedby={snippetId}
               onClick={handleJumpClick}
-              className="flex-1 justify-center gap-1.5 text-primary hover:text-primary"
+              className="h-auto min-h-[var(--button-height-sm)] min-w-0 flex-1 justify-center gap-1.5 whitespace-normal py-1 text-primary hover:text-primary lg:h-auto"
             >
               {locator.kind === 'media' ? (
                 <Play size={13} weight="fill" aria-hidden="true" />
               ) : (
                 <ArrowRight size={14} aria-hidden="true" />
               )}
-              <span className="truncate">{jumpCtaLabel}</span>
+              <span className="min-w-0">{jumpCtaLabel}</span>
             </DsButton>
           )}
-          {hasUrl && (
+          {webUrl && (
             <DsButton
               variant="ghost"
               size="sm"
               onClick={handleOpenUrl}
+              aria-describedby={snippetId}
               className={cn(showJumpCta ? 'shrink-0 px-2' : 'w-full')}
               title={showJumpCta ? t('blocks.retrieval.openSource') : undefined}
               aria-label={showJumpCta ? t('blocks.retrieval.openSource') : undefined}
@@ -496,7 +412,8 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
 // 引用标记组件（用于内容中的引用标记）
 // ============================================================================
 
-export interface CitationBadgeProps {
+export interface CitationBadgeProps extends Pick<React.ButtonHTMLAttributes<HTMLButtonElement>,
+  'aria-label' | 'aria-expanded' | 'aria-controls' | 'aria-keyshortcuts' | 'onKeyDown' | 'disabled'> {
   /** 引用序号 */
   index: number;
   /**
@@ -528,6 +445,7 @@ export const CitationBadge: React.FC<CitationBadgeProps> = ({
   onFocus,
   onBlur,
   className,
+  ...buttonProps
 }) => {
   return (
     <DsButton
@@ -536,12 +454,14 @@ export const CitationBadge: React.FC<CitationBadgeProps> = ({
       onClick={onClick}
       onFocus={onFocus}
       onBlur={onBlur}
+      {...buttonProps}
       className={cn(
         '!inline-flex !h-[17px] !min-h-0 !min-w-[17px] !px-1 mx-0.5 align-[0.12em]',
         '!rounded-full !text-2xs font-medium leading-none tabular-nums',
         'bg-primary/10 text-primary',
         'hover:bg-primary/20',
         coarseHitClassFor24,
+        '[@media(pointer:coarse)]:!min-w-6 [@media(pointer:coarse)]:!h-6',
         className
       )}
     >
@@ -592,9 +512,13 @@ export const CitationBadgeWithPopover: React.FC<CitationBadgeWithPopoverProps> =
   const openTimerRef = useRef<number | undefined>(undefined);
   const closeTimerRef = useRef<number | undefined>(undefined);
   const [open, setOpen] = useState(false);
-  const [source, setSource] = useState<RetrievalSource | null>(null);
-  const lastSourceRef = useRef<RetrievalSource | null>(null);
-  if (source) lastSourceRef.current = source;
+  const [focusAction, setFocusAction] = useState(false);
+  const popoverId = useId();
+  // 预览与跳转始终读取本轮的来源。流式更新替换 resolver 时不再保留旧片段、URL 或页码。
+  const source = useMemo(() => (
+    citationType && resolveSource && citationIndex > 0 ? resolveSource(citationType, citationIndex) : null
+  ), [citationType, citationIndex, resolveSource]);
+  const locator = useMemo(() => source ? extractCitationLocator(source) : null, [source]);
   const presence = useMotionPresence(open && !!source, {
     exitMs: readCssDurationMs('--dropdown-close-dur', 150),
     enter: 'animation',
@@ -605,33 +529,47 @@ export const CitationBadgeWithPopover: React.FC<CitationBadgeWithPopoverProps> =
     window.clearTimeout(closeTimerRef.current);
   }, []);
 
-  useEffect(() => clearTimers, [clearTimers]);
-
   const closeNow = useCallback(() => {
     clearTimers();
     setOpen(false);
+    setFocusAction(false);
   }, [clearTimers]);
+
+  // 同名同序号也可能切换到另一份资料。取消旧触发，正文继续补全同一条摘要时则保持打开。
+  useLayoutEffect(() => {
+    closeNow();
+    return clearTimers;
+  }, [closeNow, clearTimers, citationType, citationIndex, source?.id, source?.url,
+    locator?.sourceId, locator?.pageNumber, locator?.mediaSeconds]);
 
   const scheduleOpen = useCallback(() => {
     window.clearTimeout(closeTimerRef.current);
-    if (open || !resolveSource || !citationType || citationIndex <= 0) return;
+    if (open || !source) return;
     window.clearTimeout(openTimerRef.current);
-    openTimerRef.current = window.setTimeout(() => {
-      const resolved = resolveSource(citationType, citationIndex);
-      if (resolved) {
-        setSource(resolved);
-        setOpen(true);
-      }
-    }, HOVER_OPEN_DELAY_MS);
-  }, [open, resolveSource, citationType, citationIndex]);
+    openTimerRef.current = window.setTimeout(() => setOpen(true), HOVER_OPEN_DELAY_MS);
+  }, [open, source]);
 
   const scheduleClose = useCallback(() => {
-    window.clearTimeout(openTimerRef.current);
-    window.clearTimeout(closeTimerRef.current);
-    closeTimerRef.current = window.setTimeout(() => {
-      setOpen(false);
-    }, HOVER_CLOSE_DELAY_MS);
-  }, []);
+    clearTimers();
+    closeTimerRef.current = window.setTimeout(closeNow, HOVER_CLOSE_DELAY_MS);
+  }, [clearTimers, closeNow]);
+
+  const handleMouseLeave = useCallback(() => {
+    if (document.getElementById(popoverId)?.contains(document.activeElement)) return;
+    scheduleClose();
+  }, [popoverId, scheduleClose]);
+
+  const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'Escape') {
+      closeNow();
+    } else if (e.key === 'ArrowDown' && source) {
+      e.preventDefault();
+      e.stopPropagation();
+      clearTimers();
+      setFocusAction(true);
+      setOpen(true);
+    }
+  }, [closeNow, clearTimers, source]);
 
   const cancelClose = useCallback(() => {
     window.clearTimeout(closeTimerRef.current);
@@ -653,21 +591,13 @@ export const CitationBadgeWithPopover: React.FC<CitationBadgeWithPopoverProps> =
   }, [closeNow, onNavigate]);
 
   // 裸数字 `[N]` 仅当当前消息确实存在对应 RAG 来源时渲染为交互徽章，否则原样还原 `[N]` 文本
-  if (bareNumeric) {
-    const resolvedBare =
-      citationType && resolveSource && citationIndex > 0
-        ? resolveSource(citationType, citationIndex)
-        : null;
-    if (!resolvedBare) {
-      return <>[{citationIndex}]</>;
-    }
-  }
+  if (bareNumeric && !source) return <>[{citationIndex}]</>;
 
   // 孤儿 [知识库-N]：本条消息没有对应的知识库来源（例如跨轮次综合引用或工具读取资料后按
   // 知识库格式标注）。不能 return null 吞掉标记导致正文出现空白缺口；改渲染为非交互式的
   // 淡色引用胶囊，保留序号与来源提示，避免死按钮误导。
   const isOrphanRag =
-    citationType === 'rag' && !!resolveSource && citationIndex > 0 && !resolveSource('rag', citationIndex);
+    citationType === 'rag' && !!resolveSource && citationIndex > 0 && !source;
   if (isOrphanRag) {
     const ragLabel = t('citation.rag', { defaultValue: 'Knowledge Base' });
     const orphanTooltip = `${ragLabel} [${citationIndex}]`;
@@ -688,30 +618,47 @@ export const CitationBadgeWithPopover: React.FC<CitationBadgeWithPopoverProps> =
     );
   }
 
+  const location = locator?.kind === 'page'
+    ? t('blocks.retrieval.jumpToPage', { page: locator.pageNumber })
+    : locator?.kind === 'media' ? locator.mediaTimestamp : null;
+  const label = [
+    citationType && t(`citation.${citationType}`), citationIndex, source?.title, location,
+  ].filter(Boolean).join(' · ');
+
   return (
     <span
       ref={anchorRef}
       className="inline-flex align-baseline"
       data-citation-anchor="true"
       onMouseEnter={scheduleOpen}
-      onMouseLeave={scheduleClose}
+      onMouseLeave={handleMouseLeave}
     >
       <CitationBadge
         index={Math.max(citationIndex - 1, 0)}
         prefix={prefix}
+        aria-label={label}
+        aria-expanded={source ? open : undefined}
+        aria-controls={open && source ? popoverId : undefined}
+        aria-keyshortcuts={source ? 'ArrowDown' : undefined}
+        disabled={!!resolveSource && !source}
+        onKeyDown={handleKeyDown}
         onClick={handleClick}
         onFocus={scheduleOpen}
         onBlur={scheduleClose}
         className={className}
       />
-      {presence.mounted && lastSourceRef.current && (
+      {presence.mounted && source && (
         <CitationPopover
-          source={lastSourceRef.current}
+          id={popoverId}
+          source={source}
+          focusAction={focusAction}
+          onFocus={cancelClose}
+          onBlur={scheduleClose}
           anchorEl={anchorRef.current}
           onClose={closeNow}
-          onLocate={handleLocate}
+          onLocate={onNavigate ? handleLocate : undefined}
           onMouseEnter={cancelClose}
-          onMouseLeave={scheduleClose}
+          onMouseLeave={handleMouseLeave}
           exiting={presence.exiting}
         />
       )}

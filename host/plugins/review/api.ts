@@ -77,6 +77,29 @@ export { prepareMediaTextForGeneration, containsMediaAnchor, mediaCitationSecond
 export { range as studyTimeRange, addSeconds as addStudyTimeSeconds, totalSeconds as totalStudyTimeSeconds } from './repository/study-time.ts';
 export type MasterySource = 'qbank' | 'fsrs' | 'insight' | 'essay';
 export type MasteryOutcome = 'correct' | 'wrong' | { rating: number };
+export interface QbankScope {
+  /** Stable identifiers supplied by the exercise owner, never inferred from titles. */
+  examId?: string;
+  goalId?: string;
+}
+
+/** Verified against the original submission and a single live verdict. The
+ * caller must authorize the exam in the current study space before each read. */
+export interface ExamEvidence {
+  id: string;
+  createdAt: string;
+  itemId: string;
+  outcome: 'correct' | 'wrong';
+  conceptKey: string;
+  conceptLabel: string;
+  subject: string | null;
+  examId: string;
+  goalId: string | null;
+  submissionId: string;
+  revision: number;
+  questionVersion: string;
+  submissionVersion: string;
+}
 export interface MasteryEvent {
   id: string;
   createdAt: string;
@@ -100,6 +123,8 @@ export interface MasteryWeakPointEvidence {
   total: number;
   wrongCount: number;
   recentWrongSummary: string;
+  /** Between the weak and recovery thresholds, only refresh a retained entry. */
+  existingOnly?: boolean;
   /** Timestamp of the last contributing event, including after remote replay. */
   lastSignalAt?: string | null;
   /** Real subject extracted from tags/source (RFC-001 M2), falls back to '掌握度' when absent. */
@@ -114,6 +139,7 @@ export interface MasteryProfileSink {
 export interface MasteryService {
   recordQbankAnswer(questionId: string, tags: string[], correct: boolean): Wire.MasteryState;
   recordQbankAnswerWithConn(conn: SqlExecutor, submissionId: string, questionId: string, tags: string[], correct: boolean): Wire.MasteryState;
+  getQbankSubmissionStateWithConn(conn: SqlExecutor, submissionId: string): Wire.MasteryState | null;
   recordQbankVerdictCorrectionWithConn(conn: SqlExecutor, submissionId: string, questionId: string, tags: string[], correct: boolean): Wire.MasteryState;
   recordQbankVerdictCorrection(submissionId: string, questionId: string, tags: string[], correct: boolean): Wire.MasteryState;
   recordFsrsRating(cardId: string, tags: string[], rating: number): Wire.MasteryState | null;
@@ -138,6 +164,8 @@ export interface MasteryService {
   weakConcepts(limit: number): Wire.MasteryState[];
   overviewSummary(limit: number): Wire.MasteryOverviewSummary;
   todayPriorityReview(limit: number): Wire.MasteryPriorityReviewItem[];
+  listExamEvidence(examId: string, limit: number, offset: number): ExamEvidence[];
+  getExamEvidence(examId: string, eventId: string): ExamEvidence | null;
   listEvents(concept: string, limit: number): MasteryEvent[];
 }
 /**

@@ -8,7 +8,7 @@
  * - 空白搜索 / 无结果分别给出空态提示，无结果态附「清空搜索」快捷出口。
  */
 
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, MagnifyingGlass, X } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
@@ -16,17 +16,17 @@ import { DsButton } from '@/components/ui/DsButton';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import {
   WorkbenchSidebarRow,
-  WorkbenchSidebarRowLabel,
   WorkbenchSidebarSurface,
 } from '@/features/workbench/components/sidebar';
 import {
   SETTINGS_BACK_BUTTON_LABEL,
   SETTINGS_NAV_ITEM_LABEL_CLASS_NAME,
 } from './sidebarSettings';
-import { revealSettingsSection } from './settingsSearchReveal';
-import type { SettingsSearchIndexItem, SettingsSidebarCategory } from './useSettingsNavigation';
-import { SettingsAboutFooter } from './SettingsAboutFooter';
+import { Input } from '@/components/ui/shad/Input';
+import { revealSettingsResult, useSettingsSearch, useSettingsSearchKeys, type SettingsSearchHit } from './settingsSearch';
+import { settingsDirectoryEntries, type SettingsSearchIndexItem, type SettingsSidebarCategory, type SettingsSidebarNavItem } from './useSettingsNavigation';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
+import { SettingsAboutFooter } from './SettingsAboutFooter';
 
 export interface SettingsSidebarProps {
   isSmallScreen: boolean;
@@ -37,7 +37,7 @@ export interface SettingsSidebarProps {
   sidebarSearchFocused: boolean;
   setSidebarSearchFocused: (v: boolean) => void;
   settingsSearchIndex: SettingsSearchIndexItem[];
-  sidebarNavItems: Array<{ value: string; label: string; icon: React.ComponentType<{ className?: string }> }>;
+  sidebarNavItems: SettingsSidebarNavItem[];
   /** 一级分类；省略时保留旧的平铺导航，便于嵌入方和旧测试渐进迁移。 */
   sidebarCategories?: SettingsSidebarCategory[];
   activeTab: string;
@@ -65,36 +65,37 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
   const { t } = useTranslation(['settings']);
   const isCollapsed = !isSmallScreen && globalLeftPanelCollapsed;
   const searchListId = useId();
+  const keys = useSettingsSearchKeys();
 
-  // 设置搜索：label 或 keywords 命中即列出，点击/Enter 跳转对应 tab 并定位高亮
-  const searchQuery = sidebarSearchQuery.trim().toLowerCase();
-  // 只输入了空白字符：不列结果也不无结果报错，给「输入关键词」提示
+  const inputRef = useRef<HTMLInputElement>(null);
+  const navListRef = useRef<HTMLUListElement>(null);
+  const searchQuery = sidebarSearchQuery.trim();
   const isWhitespaceQuery = sidebarSearchQuery.length > 0 && searchQuery.length === 0;
-  const searchResults = useMemo(() => {
-    if (!searchQuery) return [];
-    return settingsSearchIndex.filter(
-      (item) =>
-        item.label.toLowerCase().includes(searchQuery) ||
-        item.keywords.some((k) => k.toLowerCase().includes(searchQuery))
-    );
-  }, [searchQuery, settingsSearchIndex]);
+  const searchResults = useSettingsSearch(settingsSearchIndex, sidebarNavItems, searchQuery);
+  // 注册项动态增删时，维持已选目标而非复用上一次的数组下标。
+  const [selectedResult, setSelectedResult] = useState<SettingsSearchHit | null>(null);
+  const activeResultIndex = Math.max(0, searchResults.findIndex((item) =>
+    item.tab === selectedResult?.tab && item.label === selectedResult.label && item.subTab === selectedResult.subTab));
+  const activeOptionId = searchResults.length ? `${searchListId}-option-${activeResultIndex}` : undefined;
+  const changeQuery = useCallback((value: string) => {
+    setSelectedResult(null);
+    setSidebarSearchQuery(value);
+  }, [setSidebarSearchQuery]);
+  const clearQuery = () => {
+    changeQuery('');
+    inputRef.current?.focus();
+  };
 
-  // 键盘选择：↑/↓ 移动高亮项，Enter 跳转（roving active index，随查询重置）
-  const [activeResultIndex, setActiveResultIndex] = useState(0);
   useEffect(() => {
-    setActiveResultIndex(0);
-  }, [searchQuery]);
+    if (!isCollapsed && activeOptionId) {
+      document.getElementById(activeOptionId)?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeOptionId, searchQuery, isCollapsed]);
 
-  const clampedActiveIndex = Math.min(activeResultIndex, Math.max(searchResults.length - 1, 0));
-  const optionId = (index: number) => `${searchListId}-option-${index}`;
-
-  // 高亮项变化后保持可见（列表滚动容器内）
   useEffect(() => {
-    if (!searchQuery || searchResults.length === 0) return;
-    const el = document.getElementById(optionId(clampedActiveIndex));
-    el?.scrollIntoView({ block: 'nearest' });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clampedActiveIndex, searchQuery, searchResults.length]);
+    if (isCollapsed || sidebarSearchQuery) return;
+    navListRef.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'nearest' });
+  }, [isCollapsed, sidebarSearchQuery, activeTab]);
 
   const tabLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -105,24 +106,37 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
     return map;
   }, [sidebarNavItems, sidebarCategories]);
 
-  const activateSearchResult = (item: SettingsSearchIndexItem) => {
-    const allowed = setActiveTab(item.tab);
-    if (allowed === false) return;
-    if (item.tab === 'data-governance' && item.subTab) {
-      useSettingsShellStore.getState().requestDataGovernanceTab(item.subTab);
-    }
-    // tab 内容 lazy 加载：交给 reveal 轮询定位 + 高亮命中行
-    revealSettingsSection(item.label);
-    setSidebarSearchQuery('');
+  // 脏数据确认框只负责切页。确认后再执行定位，取消则保留输入和原高亮。
+  const pendingTab = useSettingsShellStore((state) => state.pendingRoute ? null : state.pendingTabChange);
+  const deferredResult = useRef<SettingsSearchHit | null>(null);
+  const finishSearch = useCallback((item: SettingsSearchHit) => {
+    revealSettingsResult(item);
+    changeQuery('');
     if (isSmallScreen) setSidebarOpen(false);
+  }, [changeQuery, isSmallScreen, setSidebarOpen]);
+
+  useEffect(() => {
+    const item = deferredResult.current;
+    if (!item || pendingTab === item.tab) return;
+    deferredResult.current = null;
+    if (activeTab === item.tab) finishSearch(item);
+  }, [activeTab, pendingTab, finishSearch]);
+
+  const activateSearchResult = (item: SettingsSearchHit) => {
+    if (setActiveTab(item.tab) === false) {
+      if (useSettingsShellStore.getState().pendingTabChange === item.tab) deferredResult.current = item;
+      return;
+    }
+    finishSearch(item);
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (keys.ignore(e) || e.currentTarget.value !== sidebarSearchQuery) return;
     if (e.key === 'Escape') {
       if (sidebarSearchQuery) {
         e.preventDefault();
-        setSidebarSearchQuery('');
+        e.stopPropagation();
+        clearQuery();
       }
       return;
     }
@@ -130,24 +144,27 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();
-        setActiveResultIndex(Math.min(clampedActiveIndex + 1, searchResults.length - 1));
+        setSelectedResult(searchResults[Math.min(activeResultIndex + 1, searchResults.length - 1)]);
         break;
       case 'ArrowUp':
         e.preventDefault();
-        setActiveResultIndex(Math.max(clampedActiveIndex - 1, 0));
+        setSelectedResult(searchResults[Math.max(activeResultIndex - 1, 0)]);
         break;
       case 'Home':
         e.preventDefault();
-        setActiveResultIndex(0);
+        setSelectedResult(searchResults[0]);
         break;
       case 'End':
         e.preventDefault();
-        setActiveResultIndex(searchResults.length - 1);
+        setSelectedResult(searchResults[searchResults.length - 1]);
         break;
       case 'Enter': {
         e.preventDefault();
-        const item = searchResults[clampedActiveIndex];
-        if (item) activateSearchResult(item);
+        if (e.repeat) return;
+        // 复用同一颗结果按钮，让工作台窄窗也收到导航点击并收起抽屉。
+        if (activeOptionId) {
+          e.currentTarget.ownerDocument.getElementById(activeOptionId)?.querySelector('button')?.click();
+        }
         break;
       }
       default:
@@ -166,8 +183,10 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
       data-shell-layer={!isSmallScreen ? 'navigation' : undefined}
       data-shell-surface={!isSmallScreen ? 'navigation' : undefined}
       data-settings-sidebar
+      aria-hidden={isCollapsed || undefined}
       className={cn(
         'study-shell-sidebar-frame font-sidebar-study-ui h-full w-full min-w-0 flex flex-col overflow-hidden bg-[color:var(--shell-navigation-panel)] text-[color:var(--shell-navigation-foreground)]',
+        '[@media(pointer:coarse)]:[&_.desktop-shell-nav-row]:!min-h-[var(--touch-target-size)]',
         !isSmallScreen && 'border-r border-[color:var(--shell-navigation-border)]'
       )}
       style={desktopShellPaddingStyle}
@@ -178,10 +197,10 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
             variant="nav"
             size="md"
             onClick={onBack}
-            className="desktop-shell-nav-row !w-full !justify-start !px-2.5 !py-1.5 [@media(pointer:coarse)]:!min-h-11 text-left"
+            className="desktop-shell-nav-row !w-full !justify-start !px-2.5 !py-1.5 text-left"
           >
             <ArrowLeft size={18} className="h-[18px] w-[18px]" />
-            <span className="truncate">
+            <span className={`truncate ${SETTINGS_NAV_ITEM_LABEL_CLASS_NAME}`}>
               {t('sidebar.back_to_home', { defaultValue: SETTINGS_BACK_BUTTON_LABEL })}
             </span>
           </DsButton>
@@ -193,27 +212,35 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
         <div className="shrink-0 px-2 pb-1">
           <div className="relative">
             <MagnifyingGlass
+              aria-hidden
               size={14}
               className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[color:var(--sidebar-muted,var(--muted-foreground))] opacity-60"
             />
-            <input
+            <Input
+              ref={inputRef}
               type="search"
               value={sidebarSearchQuery}
-              onChange={(e) => setSidebarSearchQuery(e.target.value)}
+              onChange={(e) => changeQuery(e.target.value)}
               onKeyDown={handleSearchKeyDown}
               onFocus={() => setSidebarSearchFocused(true)}
-              onBlur={() => setSidebarSearchFocused(false)}
+              onCompositionStart={keys.startComposition}
+              onCompositionEnd={keys.endComposition}
+              onBlur={() => {
+                keys.endComposition();
+                setSidebarSearchFocused(false);
+              }}
               placeholder={t('sidebar.search_placeholder')}
               aria-label={t('sidebar.search_placeholder')}
               role="combobox"
               aria-expanded={showSearchResults}
-              aria-controls={searchListId}
+              aria-controls={showSearchResults ? searchListId : undefined}
               aria-autocomplete="list"
-              aria-activedescendant={showSearchResults ? optionId(clampedActiveIndex) : undefined}
+              aria-activedescendant={activeOptionId}
               data-settings-search
+              data-wb-drawer-escape={sidebarSearchQuery ? '' : undefined}
               className={cn(
-                'h-8 [@media(pointer:coarse)]:h-11 w-full appearance-none rounded-lg border border-transparent bg-[color:var(--interactive-hover)]/60',
-                'pl-8 pr-2.5 text-ui [@media(pointer:coarse)]:text-[16px] text-[color:var(--sidebar-foreground)] placeholder:text-[color:var(--sidebar-muted,var(--muted-foreground))] placeholder:opacity-70',
+                'h-8 min-h-8 py-1 w-full appearance-none rounded-lg border border-transparent bg-[color:var(--interactive-hover)]/60',
+                'pl-8 pr-2.5 text-ui text-[color:var(--sidebar-foreground)] placeholder:text-[color:var(--sidebar-muted,var(--muted-foreground))] placeholder:opacity-70',
                 'outline-none transition-colors focus:border-[color:var(--border)] focus:bg-background',
                 'focus-visible:outline-none focus-visible:ring-0 focus-visible:border-[color:var(--border)] focus-visible:bg-background',
                 '[&::-webkit-search-cancel-button]:hidden'
@@ -223,19 +250,18 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
         </div>
       )}
 
-      <CustomScrollArea
-        aria-label={t('sidebar.navigation_label')}
-        role="navigation"
-        className={cn('min-h-0 flex-1', isCollapsed && 'pointer-events-none opacity-0')}
+      {!isCollapsed && <CustomScrollArea
+        className="min-h-0 flex-1"
         // OverlayScrollbars 会把 viewport 的 padding 强制清零，边距必须放在内层
         viewportClassName="h-full w-full min-h-0"
         trackOffsetTop={4}
         trackOffsetBottom={4}
       >
-        <div className={cn('py-1', isCollapsed ? 'px-0' : 'px-2')}>
+        <div className="px-2 py-1">
           {isWhitespaceQuery ? (
             <div
               className="flex flex-col items-center gap-1 px-3 py-6 text-center"
+              role="status"
               data-settings-search-empty="prompt"
             >
               <MagnifyingGlass size={20} className="text-[color:var(--sidebar-muted,var(--muted-foreground))] opacity-50" aria-hidden />
@@ -248,22 +274,26 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
               <ul id={searchListId} role="listbox" aria-label={t('sidebar.search_placeholder')} className="space-y-0.5">
                 {searchResults.map((item, idx) => (
                   <li
-                    key={`${item.tab}-${idx}`}
-                    id={optionId(idx)}
+                    key={`${item.tab}-${item.subTab ?? ''}-${item.label}`}
+                    id={`${searchListId}-option-${idx}`}
                     role="option"
-                    aria-selected={idx === clampedActiveIndex}
+                    aria-selected={idx === activeResultIndex}
                   >
                     <WorkbenchSidebarRow
                       rowType="nav"
-                      isActive={idx === clampedActiveIndex}
+                      isActive={idx === activeResultIndex}
+                      hideLeadingSlot
+                      tabIndex={-1}
+                      onMouseDown={(event) => event.preventDefault()}
+                      className="!h-auto !min-h-11 !whitespace-normal !leading-4 [overflow-wrap:anywhere]"
                       onClick={() => activateSearchResult(item)}
                       onMouseMove={() => {
-                        if (idx !== clampedActiveIndex) setActiveResultIndex(idx);
+                        if (idx !== activeResultIndex) setSelectedResult(item);
                       }}
                     >
                       <span className="flex min-w-0 flex-col items-start text-left">
-                        <span className={`truncate ${SETTINGS_NAV_ITEM_LABEL_CLASS_NAME}`}>{item.label}</span>
-                        <span className="truncate text-xs text-[color:var(--sidebar-muted,var(--muted-foreground))] opacity-70">
+                        <span className={SETTINGS_NAV_ITEM_LABEL_CLASS_NAME}>{item.label}</span>
+                        <span className="text-xs text-[color:var(--sidebar-muted,var(--muted-foreground))] opacity-70">
                           {tabLabelMap.get(item.tab) ?? item.tab}
                         </span>
                       </span>
@@ -287,8 +317,9 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
                 <DsButton
                   variant="ghost"
                   size="sm"
-                  onClick={() => setSidebarSearchQuery('')}
-                  className="mt-1 h-7 gap-1 px-2 text-xs"
+                  data-wb-drawer-stay
+                  onClick={clearQuery}
+                  className="mt-1 !h-auto min-h-7 !whitespace-normal gap-1 px-2 py-1 text-xs"
                 >
                   <X size={12} weight="bold" />
                   {t('sidebar.clear_search')}
@@ -296,17 +327,17 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
               </div>
             )
           ) : (
-            <ul className="space-y-0.5" data-settings-category-list={sidebarCategories?.length ? '' : undefined}>
-              {(sidebarCategories?.length ? sidebarCategories : sidebarNavItems).map((item) => {
+            <ul ref={navListRef} className="space-y-0.5" data-settings-category-list={sidebarCategories?.length ? '' : undefined}>
+              {(sidebarCategories?.length ? settingsDirectoryEntries(sidebarCategories, sidebarNavItems) : sidebarNavItems).map((item) => {
                 const Icon = item.icon;
-                const category = sidebarCategories?.find((entry) => entry.value === item.value);
+                const category = 'items' in item ? item : undefined;
                 const isActive = category
                   ? category.items.some((child) => child.value === activeTab)
                   : activeTab === item.value;
                 const targetTab = category?.items[0]?.value ?? item.value;
 
                 return (
-                  <li key={item.value}>
+                  <li key={`${category ? 'category' : 'tab'}-${item.value}`}>
                     <WorkbenchSidebarRow
                       rowType="nav"
                       isActive={isActive}
@@ -320,11 +351,9 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
                       title={undefined}
                       leftSlot={<Icon className="h-[18px] w-[18px] flex-shrink-0" />}
                     >
-                      {!isCollapsed && (
-                        <WorkbenchSidebarRowLabel>
-                          <span className={SETTINGS_NAV_ITEM_LABEL_CLASS_NAME}>{item.label}</span>
-                        </WorkbenchSidebarRowLabel>
-                      )}
+                      <span className={cn(SETTINGS_NAV_ITEM_LABEL_CLASS_NAME, 'block whitespace-normal leading-4 [overflow-wrap:anywhere]')}>
+                        {item.label}
+                      </span>
                     </WorkbenchSidebarRow>
                   </li>
                 );
@@ -332,8 +361,8 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
             </ul>
           )}
         </div>
-      </CustomScrollArea>
-      {Boolean(sidebarCategories?.length) && !isCollapsed && (
+      </CustomScrollArea>}
+      {Boolean(sidebarCategories?.length) && tabLabelMap.has('about') && !isCollapsed && (
         <SettingsAboutFooter
           active={activeTab === 'about'}
           onOpen={() => {

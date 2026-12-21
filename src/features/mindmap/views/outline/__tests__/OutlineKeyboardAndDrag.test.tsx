@@ -11,7 +11,7 @@ import {
   ensureOutlineFocusTargetVisible,
   prepareOutlineResume,
 } from '../../../utils/viewContinuity';
-import { resolveOutlineCaretOffsetFromPoint } from '../../../utils/outlineCaret';
+import { resolveOutlineCaretOffsetFromPoint, takeOutlineSelection } from '../../../utils/outlineCaret';
 import { flattenOutlineTree } from '../../../utils/searchFilter';
 import {
   computeOutlineProjectedLevel,
@@ -119,6 +119,29 @@ function makeVirtualizedCollapsedDoc(branchCount: number): MindMapDocument {
 }
 
 describe('Outline View: Flyweight Single-Active-Editor & Click-to-Char Caret', () => {
+  it('moves vertically in one keypress from the middle of a single line and leaves Shift selection native', () => {
+    const store = mountStore(makeVirtualizedCollapsedDoc(200), { focusedNodeId: 'b_1' });
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <OutlineView />
+      </MindMapStoreContext.Provider>,
+    );
+
+    for (const [key, target] of [['ArrowDown', 'b_2'], ['ArrowUp', 'b_1']]) {
+      const input = container.querySelector<HTMLTextAreaElement>('textarea.node-input')!;
+      input.style.lineHeight = '24px';
+      input.style.padding = '2px 0';
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, value: 28 });
+      input.setSelectionRange(3, 3);
+      expect(fireEvent.keyDown(input, { key, shiftKey: true })).toBe(true);
+      expect(input).toHaveFocus();
+      expect(fireEvent.keyDown(input, { key })).toBe(false);
+      const next = container.querySelector<HTMLTextAreaElement>(`[data-node-id="${target}"] textarea`)!;
+      expect(next).toHaveFocus();
+      expect(next.selectionStart).toBe(3);
+    }
+  });
+
   it('mounts 0 textareas when unfocused and maintains strictly 1 active textarea across row switches with identical layout styles', () => {
     const store = mountStore(makeRichHierarchyDoc(), { focusedNodeId: null });
 
@@ -363,7 +386,296 @@ describe('Outline View: Alt+Shift+ArrowUp/Down Sibling Reorder, Alt+0..5 Level F
   });
 });
 
+describe('Outline View: touch reading and editing', () => {
+  function renderTouchOutline(store: MindMapStoreApi, initialScrollTop: number | null = null) {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(pointer: coarse)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    }));
+    const ref = React.createRef<OutlineViewHandle>();
+    const result = render(
+      <MindMapStoreContext.Provider value={store}>
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <OutlineView ref={ref} initialScrollTop={initialScrollTop} />
+        </MindMapActiveContext.Provider>
+      </MindMapStoreContext.Provider>,
+    );
+    return { ...result, ref };
+  }
+
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('keeps the active draft and selection through touch indentation and finishes without reopening', () => {
+    const store = mountStore(makeRichHierarchyDoc());
+    const { container } = renderTouchOutline(store);
+    const buttons = () => container.querySelectorAll<HTMLButtonElement>('.outline-touch-edit-bar button');
+    expect(buttons()).toHaveLength(0);
+    fireEvent.click(container.querySelector('[data-node-id="ch_2"] [data-outline-flyweight]')!);
+    const input = container.querySelector<HTMLTextAreaElement>('textarea.node-input')!;
+    const [outdent, indent, done] = Array.from(buttons());
+    expect(outdent).toBeDisabled();
+    expect(indent).toBeEnabled();
+    fireEvent.change(input, { target: { value: '未提交的访谈记录' } });
+    input.setSelectionRange(2, 4);
+    expect(fireEvent.pointerDown(indent)).toBe(false);
+    fireEvent.click(indent);
+    const moved = store.getState().document.root.children[0].children.at(-1);
+    expect(moved).toMatchObject({ id: 'ch_2', text: '未提交的访谈记录' });
+    expect(input).toHaveFocus();
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 4]);
+    expect(outdent).toBeEnabled();
+    fireEvent.click(outdent);
+    expect(store.getState().document.root.children[1].id).toBe('ch_2');
+    expect(input).toHaveFocus();
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 4]);
+    fireEvent.change(input, { target: { value: '继续记录' } });
+    fireEvent.click(done);
+    expect(store.getState().document.root.children[1].text).toBe('继续记录');
+    expect(buttons()).toHaveLength(0);
+    expect(container.querySelector('textarea')).toBeNull();
+  });
+
+  it('disables both touch moves for the first child of a focused branch', () => {
+    const store = mountStore(makeRichHierarchyDoc());
+    store.getState().setViewRootId('ch_1');
+    const { container } = renderTouchOutline(store);
+    fireEvent.click(container.querySelector('[data-node-id="sec_1_1"] [data-outline-flyweight]')!);
+    const [outdent, indent, done] = Array.from(container.querySelectorAll('.outline-touch-edit-bar button'));
+    expect(outdent).toBeDisabled();
+    expect(indent).toBeDisabled();
+    expect(done).toBeEnabled();
+  });
+
+  it('does not save an unfinished IME candidate into the document when indenting by touch', () => {
+    const store = mountStore(makeRichHierarchyDoc());
+    const { container } = renderTouchOutline(store);
+    fireEvent.click(container.querySelector('[data-node-id="ch_2"] [data-outline-flyweight]')!);
+    const input = container.querySelector<HTMLTextAreaElement>('textarea.node-input')!;
+    const [, indent, done] = Array.from(container.querySelectorAll('.outline-touch-edit-bar button'));
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: 'zhong' } });
+    fireEvent.click(indent);
+    const moved = () => store.getState().document.root.children[0].children.at(-1);
+    expect(moved()).toMatchObject({ id: 'ch_2', text: 'Chapter Two Derivatives' });
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue('zhong');
+    fireEvent.change(input, { target: { value: '中' } });
+    fireEvent.compositionEnd(input);
+    fireEvent.click(done);
+    expect(moved()?.text).toBe('中');
+  });
+
+  it('reveals the same touch editor when Enter at the start inserts a row above it', async () => {
+    const store = mountStore(makeRichHierarchyDoc());
+    const { container } = renderTouchOutline(store);
+    fireEvent.click(container.querySelector('[data-node-id="ch_2"] [data-outline-flyweight]')!);
+    const input = container.querySelector<HTMLTextAreaElement>('textarea.node-input')!;
+    input.setSelectionRange(0, 0);
+    const viewport = input.closest<HTMLElement>('.mm-outline-list')!;
+    // WebView 忽略 scroll-margin，输入框底部有 5.5px 落在键盘工具栏下。
+    vi.spyOn(viewport, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 48, 360, 438));
+    vi.spyOn(input, 'getBoundingClientRect').mockReturnValue(new DOMRect(60, 461.5, 240, 30));
+    const before = viewport.scrollTop;
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    expect(store.getState().document.root.children[2].id).toBe('ch_2');
+    expect(input).toHaveFocus();
+    expect(viewport.scrollTop - before).toBe(5.5 + 22);
+  });
+
+  it('reveals the saved canvas selection without opening an editor until the title is tapped', () => {
+    const id = 'b_150_target';
+    const store = mountStore(makeVirtualizedCollapsedDoc(220), { focusedNodeId: id });
+    store.setState({ selection: [id] });
+    prepareOutlineResume(id, { nodeId: id, caret: 3, selectionEnd: 8 });
+    const { container, ref } = renderTouchOutline(store);
+    const row = container.querySelector<HTMLElement>(`[data-node-id="${id}"]`)!;
+    expect(row).toHaveClass('focused');
+    expect(store.getState().selection).toEqual([id]);
+    expect(ref.current!.getScrollTop()).toBeGreaterThan(3500);
+    expect(container.querySelector('textarea')).toBeNull();
+
+    expect(takeOutlineSelection(id)).toBeNull();
+    fireEvent.click(row.querySelector('[data-outline-flyweight]')!);
+    const input = row.querySelector('textarea')!;
+    expect(input).toHaveFocus();
+    expect(input.selectionStart).toBe(input.value.length);
+    act(() => input.blur());
+    expect(row.querySelector('textarea')).toBeNull();
+    expect(store.getState().focusedNodeId).toBe(id);
+  });
+
+  it('preserves the saved viewport and keeps delayed focus restoration in reading mode', () => {
+    const store = mountStore(makeVirtualizedCollapsedDoc(220), { focusedNodeId: 'b_70' });
+    const { container, ref } = renderTouchOutline(store, 2900);
+    expect(ref.current!.getScrollTop()).toBe(2900);
+    expect(container.querySelector('textarea')).toBeNull();
+    prepareOutlineResume(null, { nodeId: 'b_71', caret: 1, selectionEnd: 3 });
+    act(() => store.getState().setFocusedNodeId('b_71'));
+    expect(takeOutlineSelection('b_71')).toBeNull();
+    expect(takeOutlineSelection('b_71', store)).toEqual({ start: 1, end: 3 });
+    act(() => ref.current!.scrollFocusedIntoView());
+    expect(ref.current!.getScrollTop()).toBe(2900);
+    expect(container.querySelector('[data-node-id="b_71"]')).toHaveClass('focused');
+    expect(container.querySelector('textarea')).toBeNull();
+  });
+
+  it('keeps the touch menu selection and toggles other rows without editing', () => {
+    const store = mountStore(makeRichHierarchyDoc(), { focusedNodeId: null });
+    const { container, getByRole } = renderTouchOutline(store);
+    fireEvent.click(container.querySelector('[data-node-id="ch_1"] button.app-menu-trigger')!);
+    fireEvent.click(getByRole('menuitem', { name: /outline\.selectMultiple|多选/ }));
+    expect(store.getState().selection).toEqual(['ch_1']);
+    const firstToggle = container.querySelector('[data-node-id="ch_1"] button[role="checkbox"]')!;
+    const secondToggle = container.querySelector('[data-node-id="ch_2"] button[role="checkbox"]')!;
+    expect(firstToggle).toBeChecked();
+    expect(secondToggle).not.toBeChecked();
+    expect(container.querySelector('button.app-menu-trigger')).toBeNull();
+    const second = container.querySelector('[data-node-id="ch_2"] [data-outline-flyweight]')!;
+    fireEvent.click(second);
+    expect(store.getState().selection).toEqual(['ch_1', 'ch_2']);
+    expect(secondToggle).toBeChecked();
+    expect(container.querySelector('textarea')).toBeNull();
+    fireEvent.click(second);
+    expect(store.getState().selection).toEqual(['ch_1']);
+    expect(secondToggle).not.toBeChecked();
+    fireEvent.click(secondToggle);
+    expect(store.getState().selection).toEqual(['ch_1', 'ch_2']);
+    fireEvent.click(secondToggle);
+    fireEvent.click(firstToggle);
+    expect(store.getState().selection).toEqual([]);
+    expect(container.querySelector('[data-node-id="ch_1"] button.app-menu-trigger')).toBeTruthy();
+  });
+
+  it('edits a child created from the touch menu, then restores undo and redo selections without editing', () => {
+    const store = mountStore(makeRichHierarchyDoc(), { focusedNodeId: 'ch_1' });
+    store.setState({ selection: ['ch_1'] });
+    const { container, getByRole } = renderTouchOutline(store);
+    fireEvent.click(container.querySelector('[data-node-id="ch_1"] button.app-menu-trigger')!);
+    fireEvent.click(getByRole('menuitem', { name: /actions\.addChild|添加子节点/ }));
+    const added = store.getState().focusedNodeId;
+    expect(added).toBe(store.getState().document.root.children[0].children[0].id);
+    expect(container.querySelector(`[data-node-id="${added}"] textarea`)).toHaveFocus();
+    act(() => store.getState().undo());
+    expect(store.getState().selection).toEqual(['ch_1']);
+    expect(container.querySelector('textarea')).toBeNull();
+    act(() => store.getState().redo());
+    expect(store.getState().selection).toEqual([added]);
+    expect(container.querySelector('textarea')).toBeNull();
+  });
+
+  it('saves the next Chinese draft after keyboard undo and ignores a trailing Enter after blur', () => {
+    const store = mountStore(makeRichHierarchyDoc(), { focusedNodeId: 'ch_1' });
+    const { container } = renderTouchOutline(store);
+    const row = container.querySelector('[data-node-id="ch_1"]')!;
+    const edit = () => {
+      fireEvent.click(row.querySelector('[data-outline-flyweight]')!);
+      return row.querySelector('textarea')!;
+    };
+    const first = edit();
+    fireEvent.change(first, { target: { value: '撤销这次修改' } });
+    fireEvent.keyDown(first, { key: 'z', ctrlKey: true });
+    expect(store.getState().document.root.children[0].text).toBe('Chapter One Foundations');
+    expect(row.querySelector('textarea')).toBeNull();
+
+    const next = edit();
+    fireEvent.compositionStart(next);
+    fireEvent.keyDown(next, { key: 'Enter', keyCode: 229 });
+    fireEvent.change(next, { target: { value: '新的中文标题' } });
+    fireEvent.compositionEnd(next);
+    act(() => next.blur());
+    fireEvent.keyDown(document, { key: 'Enter' });
+    expect(store.getState().document.root.children).toHaveLength(3);
+    expect(store.getState().document.root.children[0].text).toBe('新的中文标题');
+    expect(container.querySelector('textarea')).toBeNull();
+  });
+
+  it('does not retain composition across blur without compositionend or insert a sibling on Esc then Enter', async () => {
+    const store = mountStore(makeRichHierarchyDoc(), { focusedNodeId: 'ch_1' });
+    const { container } = renderTouchOutline(store);
+    const row = container.querySelector('[data-node-id="ch_1"]')!;
+    fireEvent.click(row.querySelector('[data-outline-flyweight]')!);
+    const input = row.querySelector('textarea')!;
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: '已上屏' } });
+    act(() => input.blur());
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    fireEvent.click(row.querySelector('[data-outline-flyweight]')!);
+    fireEvent.keyDown(row.querySelector('textarea')!, { key: 'Escape' });
+    expect(row.querySelector('textarea')).toBeNull();
+    fireEvent.keyDown(document, { key: 'Enter' });
+    expect(row.querySelector('textarea')).toHaveFocus();
+    expect(row.querySelector('textarea')).toHaveValue('已上屏');
+    expect(store.getState().document.root.children).toHaveLength(3);
+  });
+
+  it.each(['Escape', 'ArrowUp', 'Backspace'])('returns from a touch note to its title on %s', (key) => {
+    const doc = makeRichHierarchyDoc();
+    doc.root.children[0].note = '备注';
+    const store = mountStore(doc);
+    const { container } = renderTouchOutline(store);
+    const row = container.querySelector('[data-node-id="ch_1"]')!;
+    fireEvent.click(row.querySelector('.node-note')!);
+    const note = row.querySelector<HTMLTextAreaElement>('.node-note-input')!;
+    fireEvent.change(note, { target: { value: key === 'Backspace' ? '' : '改过的备注' } });
+    note.setSelectionRange(0, 0);
+    fireEvent.keyDown(note, { key });
+    expect(store.getState().document.root.children[0].note).toBe(key === 'Backspace' ? undefined : '改过的备注');
+    expect(store.getState().editingNoteNodeId).toBeNull();
+    expect(row.querySelector('textarea[data-mm-outline-input]')).toHaveFocus();
+  });
+
+  it('discards the edit request for a filtered-out child before later bullet selection', () => {
+    const store = mountStore(makeRichHierarchyDoc(), { focusedNodeId: 'ch_1' });
+    store.setState({ searchFilterMode: true, searchQuery: 'Foundations', searchResults: ['ch_1'] });
+    const { container, getByRole } = renderTouchOutline(store);
+    fireEvent.click(container.querySelector('[data-node-id="ch_1"] button.app-menu-trigger')!);
+    fireEvent.click(getByRole('menuitem', { name: /actions\.addChild|添加子节点/ }));
+    const id = store.getState().document.root.children[0].children[0].id;
+    expect(store.getState().focusedNodeId).toBe('ch_1');
+    expect(container.querySelector(`[data-node-id="${id}"]`)).toBeNull();
+    act(() => store.setState({ searchFilterMode: false, searchQuery: '', searchResults: [] }));
+    fireEvent.click(container.querySelector(`[data-node-id="${id}"] .node-bullet-container`)!);
+    expect(store.getState().focusedNodeId).toBe(id);
+    expect(container.querySelector('textarea')).toBeNull();
+  });
+
+  it('focuses a newly added row and follows Enter and split into the next editor', () => {
+    const store = mountStore(makeRichHierarchyDoc(), { focusedNodeId: 'ch_1' });
+    const { container } = renderTouchOutline(store);
+    const editor = () => container.querySelector<HTMLTextAreaElement>('textarea[data-mm-outline-input]')!;
+    fireEvent.click(container.querySelector('.outline-ghost-row')!);
+    expect(editor()).toHaveFocus();
+    expect(editor().value).toBe('');
+    fireEvent.change(editor(), { target: { value: 'FirstSecond' } });
+    editor().setSelectionRange(5, 5);
+    fireEvent.keyDown(editor(), { key: 'Enter' });
+    expect(editor()).toHaveFocus();
+    expect(editor().value).toBe('Second');
+    editor().setSelectionRange(6, 6);
+    fireEvent.keyDown(editor(), { key: 'Enter' });
+    expect(editor()).toHaveFocus();
+    expect(editor().value).toBe('');
+  });
+});
+
 describe('Outline View: Dual-Mode Switching Continuity Zero-Race Hardening', () => {
+  it('keeps desktop keyboard entry and child creation focused', () => {
+    const store = mountStore(makeRichHierarchyDoc());
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <MindMapActiveContext.Provider value={{ isActive: true, resourceId: null }}>
+          <OutlineView />
+        </MindMapActiveContext.Provider>
+      </MindMapStoreContext.Provider>,
+    );
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    const root = container.querySelector('[data-node-id="root"] textarea')!;
+    expect(root).toHaveFocus();
+    fireEvent.keyDown(root, { key: 'Enter', ctrlKey: true });
+    const added = store.getState().document.root.children[0].id;
+    expect(container.querySelector(`[data-node-id="${added}"] textarea`)).toHaveFocus();
+  });
+
   it('auto-expands collapsed ancestor chain without polluting undo history, centers virtual window, and focuses target row with saved caret', () => {
     const store = mountStore(makeVirtualizedCollapsedDoc(220), {
       focusedNodeId: 'b_150_target',

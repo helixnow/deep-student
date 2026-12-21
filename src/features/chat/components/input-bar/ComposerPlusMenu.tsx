@@ -21,6 +21,7 @@ import {
   Camera,
   Check,
   Desktop,
+  Exam,
   FolderOpen,
   FolderSimple,
   Globe,
@@ -75,6 +76,7 @@ export interface ComposerPlusMenuProps {
   onAddAttachment: () => void;
   onOpenResourceLibrary?: () => void;
   onOpenCamera?: () => void;
+  onDraftAnswerFirstQuiz?: () => void;
   /** 移动端：打开内联技能面板（替代桌面端的技能 SubContent 飞出层） */
   onOpenSkillPanel?: () => void;
   sessionId?: string;
@@ -135,6 +137,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
   onAddAttachment,
   onOpenResourceLibrary,
   onOpenCamera,
+  onDraftAnswerFirstQuiz,
   onOpenSkillPanel,
   sessionId,
   permissionPreset = 'relaxed',
@@ -351,6 +354,17 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = React.memo(({
                   </AppMenuItem>
                 )}
               </AppMenuGroup>
+
+              {onDraftAnswerFirstQuiz && (
+                <AppMenuItem
+                  className={mobileItemClass}
+                  icon={<Exam className="w-4 h-4" />}
+                  onClick={onDraftAnswerFirstQuiz}
+                  data-testid="plus-menu-answer-first-quiz"
+                >
+                  {t('chatV2:slashCommands.quiz.answerFirstLabel')}
+                </AppMenuItem>
+              )}
 
               {showBrowserTabs && browserTabs && (
                 <>

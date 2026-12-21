@@ -80,15 +80,19 @@ export const ContextRefChips: React.FC<ContextRefChipsProps> = memo(
           className
         )}
       >
-        {displayRefs.map((ref) => {
+        {displayRefs.map((ref, index) => {
           const Icon = getTypeIcon(ref.typeId);
           const labelKey = getTypeLabelKey(ref.typeId);
           const fallbackTypeLabel = labelKey.startsWith('chatV2:') ? t(labelKey) : labelKey;
           const rawDisplayName = ref.displayName?.trim();
-          const label =
-            rawDisplayName && !isInternalResourceId(rawDisplayName)
+          const folder = ref.typeId === 'folder';
+          const baseLabel =
+            rawDisplayName && (folder || !isInternalResourceId(rawDisplayName))
               ? rawDisplayName
               : fallbackTypeLabel;
+          const duplicate = folder && displayRefs.some(other =>
+            other.resourceId !== ref.resourceId && other.typeId === 'folder' && other.displayName?.trim() === rawDisplayName);
+          const label = duplicate ? `#${index + 1} · ${baseLabel}` : baseLabel;
           const colorClass = getTypeColorClass(ref.typeId);
           const isSticky = ref.isSticky;
           const isSelection = ref.typeId === 'selection';

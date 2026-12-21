@@ -7,7 +7,7 @@
  * - weekly byWeekday 以周一为一周起点，interval 按周差取模
  */
 import { describe, it, expect } from 'vitest';
-import { nextRepeatOccurrence } from '@/features/todo/types';
+import { nextRepeatOccurrence, parseRepeatRule } from '@/features/todo/types';
 
 describe('nextRepeatOccurrence', () => {
   it('daily 按 interval 推进', () => {
@@ -101,5 +101,19 @@ describe('nextRepeatOccurrence', () => {
 
   it('非法日期返回 null', () => {
     expect(nextRepeatOccurrence({ freq: 'daily', interval: 1 }, 'bad-date')).toBeNull();
+    expect(nextRepeatOccurrence({ freq: 'daily', interval: 1 }, '2026-02-29')).toBeNull();
+  });
+
+  it('很早的每日、工作日和每周计划仍可预览下一期', () => {
+    expect(nextRepeatOccurrence({ freq: 'daily', interval: 1 }, '2010-01-01', '2026-12-21')).toBe('2026-12-21');
+    expect(nextRepeatOccurrence({ freq: 'weekdays', interval: 1 }, '2000-01-03', '2026-12-19')).toBe('2026-12-21');
+    expect(nextRepeatOccurrence({ freq: 'weekly', interval: 1 }, '1900-01-01', '2026-12-20')).toBe('2026-12-21');
+  });
+
+  it('和宿主一样识别历史的非补零结束日，跨夏令时仍按自然周对齐', () => {
+    const rule = parseRepeatRule('{"freq":"weekly","interval":2,"byWeekday":[1,3,5],"until":"2026-3-16"}')!;
+    expect(rule.until).toBe('2026-03-16');
+    expect(nextRepeatOccurrence(rule, '2016-03-04', '2026-03-15')).toBe('2026-03-16');
+    expect(nextRepeatOccurrence(rule, '2016-03-04', '2026-03-17')).toBeNull();
   });
 });

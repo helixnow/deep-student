@@ -68,3 +68,44 @@ it('aborts backoff sleep and remaining batches immediately when AbortSignal fire
   await expect(service.generateEmbeddingsBatch(['x'], preAborted.signal)).rejects.toThrow('Embedding generation cancelled');
   expect(call).toHaveBeenCalledTimes(1);
 });
+
+function injectedRuntime(callEmbeddingApi: EmbeddingRuntime['callEmbeddingApi']): EmbeddingRuntime {
+  return {
+    getEmbeddingModelConfig: async () => ({ id: 'model', model: 'm1' }),
+    modelFingerprintForConfig: () => 'fp-m1',
+    callEmbeddingApi,
+  };
+}
+
+it.each([
+  { vectors: [[NaN]] }, { vectors: [[1e45]] }, { vectors: [[0]] }, { vectors: [[]] },
+  { vectors: [['1' as unknown as number]] }, { vectors: [[1], [1]] }, { vectors: [new Array<number>(2)] },
+])('blocks malformed runtime payloads before any chunk association %#', async ({ vectors }) => {
+  const call = vi.fn(async () => vectors);
+  const service = new VfsEmbeddingService(injectedRuntime(call));
+  await expect(service.generateEmbedding('q')).rejects.toThrow('嵌入');
+  await expect(service.generateEmbeddingsBatch(['q'])).rejects.toThrow('嵌入');
+  await expect(service.generateEmbeddingsForChunks([
+    { index: 1, text: 'q', start_pos: 0, end_pos: 1, source_id: null, page_index: null },
+  ])).rejects.toThrow('嵌入');
+  expect(call).toHaveBeenCalledTimes(3);
+});
+
+it('keeps the original text bound to the vector if a caller mutates input while pending', async () => {
+  const chunks = [{ index: 5, text: 'alpha', start_pos: 0, end_pos: 5, source_id: null, page_index: null }];
+  const call = vi.fn(async () => [[1]]);
+  const service = new VfsEmbeddingService(injectedRuntime(call));
+  const pending = service.generateEmbeddingsForChunks(chunks);
+  chunks[0]!.text = 'bravo';
+  expect((await pending).chunks[0]!.chunk.text).toBe('alpha');
+  expect(call).toHaveBeenCalledWith(['alpha'], 'model');
+});
+
+it('rejects cross-batch dimension drift and does not retry a malformed HTTP 200', async () => {
+  const call = vi.fn().mockResolvedValueOnce([[1]]).mockResolvedValueOnce([[0, 1]])
+    .mockRejectedValue({ message: 'bad index', details: { code: 'INVALID_EMBEDDING_RESPONSE' } });
+  const service = new VfsEmbeddingService(injectedRuntime(call), 1);
+  await expect(service.generateEmbeddingsBatch(['a', 'b'])).rejects.toThrow('嵌入维度不一致');
+  await expect(service.generateEmbeddingsBatch(['a'])).rejects.toThrow('bad index');
+  expect(call).toHaveBeenCalledTimes(3);
+});

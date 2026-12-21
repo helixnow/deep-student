@@ -295,6 +295,10 @@ describe('auto memory extraction (persistence.rs:1584)', () => {
   });
   it('skips when the model already wrote fact memories this turn', () => {
     expect(llmWroteFactMemory([{ toolName: 'builtin-memory_write', input: {} }])).toBe(true);
+    const failed = { toolName: 'builtin-memory_write', input: {}, success: false };
+    expect(llmWroteFactMemory([failed])).toBe(true);
+    expect(llmWroteFactMemory([{ ...failed, error: 'permission denied' }])).toBe(true);
+    expect(llmWroteFactMemory([{ ...failed, error: 'SQLITE_BUSY' }])).toBe(false);
     expect(llmWroteFactMemory([{ toolName: 'memory_write_smart', input: { memory_type: 'study' } }])).toBe(false);
     expect(llmWroteFactMemory([{ toolName: 'builtin-memory_write_batch', input: { default_memory_type: 'study',
       items: [{ memory_type: 'fact' }] } }])).toBe(true);

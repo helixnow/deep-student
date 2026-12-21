@@ -14,7 +14,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { Label } from '@/components/ui/shad/Label';
 import { Textarea } from '@/components/ui/shad/Textarea';
-import { Badge } from '@/components/ui/shad/Badge';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { CustomScrollArea } from './custom-scroll-area';
 import { AppSelect } from '@/components/ui/app-menu';
 import {
@@ -36,7 +36,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { LatexText } from '@/components/LatexText';
 import { loadQuestionImageUrls } from '@/components/questionImageLoader';
-import { normalizeQuestionImageRole } from '@/api/questionBankApi';
+import { expectedQuestionMaterials, normalizeQuestionImageRole, type QuestionMaterial } from '@/api/questionBankApi';
 import type { Question, QuestionType, Difficulty, QuestionImage, QuestionStructuredData } from '@/api/questionBankApi';
 import {
   type ExtendedQuestionType,
@@ -55,7 +55,7 @@ import {
   BlanksEditor,
 } from '@/components/question-types';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
-import { QuestionMaterialView } from './QuestionMaterialView';
+import { QuestionMaterialView, readLegacyMaterialQuestion } from './QuestionMaterialView';
 import { QuestionSourceViewer, type QuestionSourceRef } from './QuestionSourceViewer';
 
 export interface QuestionInlineEditorProps {
@@ -265,8 +265,39 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const initialDataRef = useRef<EditableQuestion | null>(null);
 
-  // 初始化编辑数据
+  const tagInputRef = useRef<HTMLInputElement>(null);
+  const [materialDirty, setMaterialDirty] = useState(false);
+  const [refreshRetry, setRefreshRetry] = useState<Question | null>(null);
+  const latestEdit = useRef(editData);
+  latestEdit.current = editData;
+  const baseline = useRef<{ examId?: string; id?: string; source?: Question | null; materials: QuestionMaterial[] }>();
+  const acceptMaterial = (updated: QuestionMaterial) => {
+    const base = baseline.current;
+    if (!base || base.id !== question?.id || base.examId !== examId) return;
+    base.materials = base.materials.map(item => item.id === updated.id ? updated : item);
+  };
+  const isDirty = (initialDataRef.current !== null
+    && JSON.stringify(editData) !== JSON.stringify(initialDataRef.current))
+    || markAsMistake || materialDirty;
+  const dirtyRef = useRef(isDirty);
+  dirtyRef.current = isDirty || isSaving;
+  useEffect(() => () => { baseline.current = undefined; }, []);
+
+  // A bank refresh can rebuild a question while a local edit is in progress.
+  // Keep the draft and the revision from which it was made together.
   useEffect(() => {
+    if (mode === 'edit' && question && dirtyRef.current &&
+        baseline.current?.id === question.id && baseline.current.examId === examId) return;
+    const previous = baseline.current;
+    const sameQuestion = previous && previous.id === question?.id && previous.examId === examId;
+    const materials = (question?.materials ?? []).map(item => {
+      const saved = sameQuestion && previous.materials.find(candidate => candidate.id === item.id);
+      return saved && saved.version > item.version ? saved : item;
+    });
+    baseline.current = { examId, id: question?.id, source: question, materials };
+    setIsSaving(false);
+    setRefreshRetry(null);
+    setError(null);
     setIsUploadingImage(false);
     if (mode === 'create') {
       const initialData: EditableQuestion = {
@@ -288,7 +319,6 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       };
       initialDataRef.current = initialData;
       setEditData(initialData);
-      setError(null);
       setTagInput('');
       setImagePreviewUrls({});
       setShowDiscardConfirm(false);
@@ -330,10 +360,6 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       return () => { cancelled = true; };
     }
   }, [question, mode, examId]);
-
-  const isDirty = (initialDataRef.current !== null
-    && JSON.stringify(editData) !== JSON.stringify(initialDataRef.current))
-    || markAsMistake;
 
   const questionSource = useMemo(() => getQuestionSourceRefs(question), [question]);
   const sourceRefCount = questionSource.sourceRefs.length + questionSource.answerSourceRefs.length;
@@ -652,6 +678,9 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
   }, [editData.structured, editData.answer, qTypeExt, blanksActive]);
 
   const handleSave = useCallback(async () => {
+    if (materialDirty || isSaving) return;
+    const base = baseline.current;
+    if (!base || base.id !== question?.id || base.examId !== examId) return;
     // 结构化题型先做表单校验，避免落库半成品标准答案
     const structuredError = validateStructured();
     if (structuredError) {
@@ -664,8 +693,14 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
 
     const structuredPayload = buildStructuredPayload();
     const answerPayload = buildAnswerPayload();
+    let committed = refreshRetry && !isDirty ? refreshRetry : null;
 
     try {
+      if (committed) {
+        await onSave?.(committed);
+        if (baseline.current === base && latestEdit.current === editData) onCancel();
+        return;
+      }
       if (!editData.content.trim()) {
         setContentTouched(true);
         setError(t('exam_sheet:questionBank.create.contentRequired'));
@@ -753,10 +788,18 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
         editData.questionType === 'multiple_choice' ||
         editData.questionType === 'indefinite_choice';
       const shouldMarkReview = markAsMistake && question.status !== 'review';
-      await invoke('qbank_update_question', {
+      let revision = base.source?.updatedAt;
+      if (!revision && base.source && base.materials.length) {
+        const live = await readLegacyMaterialQuestion({ ...base.source, materials: base.materials }, sourceExamId);
+        if (baseline.current !== base) return;
+        revision = live.updated_at;
+      }
+      const saved = await invoke<{ id?: string; updated_at?: string; materials?: QuestionMaterial[] }>('qbank_update_question', {
         request: {
           question_id: question.id,
           params: {
+            expected_updated_at: revision,
+            expected_materials: expectedQuestionMaterials(base.materials),
             content: editData.content,
             question_type: editData.questionType || null,
             options: isChoiceEdit && editData.options.length > 0
@@ -766,7 +809,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
             structured_data: structuredPayload,
             explanation: editData.explanation || null,
             difficulty: editData.difficulty || null,
-            tags: editData.tags.length > 0 ? editData.tags : null,
+            tags: editData.tags,
             user_note: editData.userNote || null,
             ...(shouldMarkReview ? { status: 'review' } : {}),
             images: editData.images.length > 0
@@ -777,6 +820,18 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
         },
       });
 
+      if (baseline.current !== base) return;
+      if (saved?.id && saved.id !== question.id) throw new Error('QBANK_CONFLICT');
+      if (base.materials.length || saved?.materials?.length) {
+        if (saved?.id !== question.id || !saved.updated_at || saved.materials?.length !== base.materials.length
+            || base.materials.some((item, i) => {
+              const result = saved.materials?.[i];
+              return result?.id !== item.id || (Number.isSafeInteger(item.version)
+                ? result.version !== item.version : result.content !== item.content);
+            })) {
+          throw new Error('QBANK_CONFLICT');
+        }
+      }
       if (shouldMarkReview && sourceExamId) {
         try {
           await invoke('review_plan_get_or_create', {
@@ -790,6 +845,8 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
 
       const updatedQuestion: Question = {
         ...question,
+        updatedAt: saved?.updated_at ?? question.updatedAt,
+        materials: saved?.materials ?? base.materials,
         content: editData.content,
         questionType: editData.questionType as QuestionType,
         options: isChoiceEdit ? editData.options : [],
@@ -803,15 +860,26 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
         structured_data: structuredPayload as unknown as QuestionStructuredData | null,
       };
 
+      if (baseline.current !== base) return;
+      committed = updatedQuestion;
+      base.source = updatedQuestion;
+      initialDataRef.current = editData;
+      setMarkAsMistake(false);
       await onSave?.(updatedQuestion);
-      onCancel();
+      if (baseline.current === base && latestEdit.current === editData) onCancel();
     } catch (err: unknown) {
-      console.error('[QuestionInlineEditor] Save failed:', err);
-      setError(err instanceof Error ? err.message : String(err));
+      if (baseline.current !== base) return;
+      if (committed) {
+        setRefreshRetry(committed);
+        setError(t('common:messages.success.saved') + ' · ' + t('learningHub:error.refreshFailedRetry'));
+        return;
+      }
+      const message = getErrorMessage(err);
+      setError(message.includes('QBANK_CONFLICT') ? t('common:vfsErrors.versionConflict') : message);
     } finally {
-      setIsSaving(false);
+      if (baseline.current === base) setIsSaving(false);
     }
-  }, [question, editData, onSave, onCancel, mode, examId, onCreate, t, validateStructured, buildStructuredPayload, buildAnswerPayload, markAsMistake, sourceExamId]);
+  }, [refreshRetry, isDirty, materialDirty, isSaving, question, editData, onSave, onCancel, mode, examId, onCreate, t, validateStructured, buildStructuredPayload, buildAnswerPayload, markAsMistake, sourceExamId]);
 
   const handleCancelRequest = useCallback(() => {
     if (!isDirty || isSaving) {
@@ -821,6 +889,8 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
     setShowDiscardConfirm(true);
   }, [isDirty, isSaving, onCancel]);
 
+  const editingSource = materialDirty && baseline.current?.id === question?.id
+    ? baseline.current?.source : question;
   const contentMissing = !editData.content.trim();
   // 即时必填反馈：离开题干输入框或尝试保存后，空题干立刻标红提示
   const showContentRequired = contentMissing && contentTouched;
@@ -864,12 +934,17 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
       {/* 内容区内部滚动 + 页脚钉底：矮窗口下保存按钮不再被截断 */}
       <CustomScrollArea className="min-h-0 flex-1" viewportClassName="space-y-4 p-4">
         {/* issue 491：共享材料独立编辑（OCC），不随题目字段保存覆盖 */}
-        {mode === 'edit' && question && (question.materials?.length ?? 0) > 0 && (
+        {mode === 'edit' && editingSource && (editingSource.materials?.length ?? 0) > 0 && (
           <QuestionMaterialView
-            materials={question.materials ?? []}
+            materials={editingSource.materials ?? []}
             mode="edit"
             compact
-            onUpdated={() => {
+            question={editingSource}
+            disabled={isSaving}
+            onDirtyChange={setMaterialDirty}
+            onReloaded={acceptMaterial}
+            onUpdated={(updated) => {
+              acceptMaterial(updated);
               // 题目集视图监听该事件后全量刷新，所有关联子题同步材料版本
               window.dispatchEvent(new CustomEvent('qbank:refresh', {
                 detail: { source: 'user', action: 'update_material' },
@@ -879,7 +954,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
         )}
         {/* 错误提示 */}
         {error && (
-          <div className="flex items-center gap-2 p-2.5 rounded-md bg-destructive/10 text-destructive text-sm">
+          <div role="alert" className="flex items-center gap-2 p-2.5 rounded-md bg-destructive/10 text-destructive text-sm [overflow-wrap:anywhere]">
             <WarningCircle size={16} className="flex-shrink-0" />
             <span>{error}</span>
           </div>
@@ -1202,6 +1277,8 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           <Label className="text-xs">{t('exam_sheet:questionBank.edit.tags')}</Label>
           <div className="flex items-center gap-1.5">
             <Input
+              ref={tagInputRef}
+              aria-label={t('exam_sheet:questionBank.edit.tags')}
               value={tagInput}
               onChange={(e) => setTagInput(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && !isComposingKeyEvent(e) && (e.preventDefault(), handleAddTag())}
@@ -1223,16 +1300,20 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           {editData.tags.length > 0 && (
             <div className="flex flex-wrap gap-1 mt-1">
               {editData.tags.map((tag) => (
-                <Badge
+                <DsButton
                   key={tag}
-                  variant="secondary"
-                  // 触屏视觉保持小巧，用 after 伪元素把命中区扩到 ≥44px（28 + 8×2）
-                  className="cursor-pointer hover:bg-destructive/20 text-xs h-5 relative [@media(pointer:coarse)]:h-7 [@media(pointer:coarse)]:px-2 [@media(pointer:coarse)]:after:absolute [@media(pointer:coarse)]:after:-inset-y-2 [@media(pointer:coarse)]:after:inset-x-0 [@media(pointer:coarse)]:after:content-['']"
-                  onClick={() => handleRemoveTag(tag)}
+                  variant="ghost"
+                  size="sm"
+                  aria-label={t('exam_sheet:removeQuestionTag', { tag })}
+                  className="!h-auto min-h-6 max-w-full whitespace-normal rounded-full bg-secondary px-2 text-xs hover:bg-destructive/20 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]"
+                  onClick={() => {
+                    handleRemoveTag(tag);
+                    tagInputRef.current?.focus({ preventScroll: true });
+                  }}
                 >
-                  {tag}
-                  <X size={10} className="ml-0.5" />
-                </Badge>
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{tag}</span>
+                  <X size={10} aria-hidden="true" className="shrink-0" />
+                </DsButton>
               ))}
             </div>
           )}
@@ -1516,6 +1597,11 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           )}
         </div>
         <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+          {materialDirty && (
+            <span role="status" className="text-xs text-muted-foreground">
+              {t('exam_sheet:materials.title')} · {t('practice:batch.save.dirty')}
+            </span>
+          )}
           <DsButton
             variant="ghost"
             size="sm"
@@ -1527,7 +1613,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
           <DsButton
             size="sm"
             onClick={handleSave}
-            disabled={isSaving || isUploadingImage}
+            disabled={isSaving || isUploadingImage || materialDirty}
             className="ui-press"
           >
             {isSaving ? (
@@ -1537,7 +1623,7 @@ export const QuestionInlineEditor: React.FC<QuestionInlineEditorProps> = ({
             )}
             {mode === 'create'
               ? t('exam_sheet:questionBank.create.submit')
-              : t('common:actions.save')}
+              : refreshRetry && !isDirty ? t('common:retry') : t('common:actions.save')}
           </DsButton>
         </div>
       </div>

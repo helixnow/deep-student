@@ -11,6 +11,11 @@ import type { LearnerProfile } from './src/learner-profile.ts';
 
 export type * from '../../../contracts/ipc/generated/L17-memory-research.ts';
 export type { InsightCommandService, CandidateMemory, ExtractionResult };
+
+/** Shared reading instructions for the two chat retrieval tools. */
+export const MEMORY_SCHEDULE_GUIDE = '日程按本轮日历核对。先从所有命中里找每周常规，按组织、对象和动作对齐简称与全称。'
+  + '再逐日核对例外，例外日期与提问日期不同就按常规答。已知每周安排即可推得下周，不需要另有下周通知。'
+  + '历史提问或“待查”不推翻常规。引用常规所在的来源，不能只读第一条。';
 /**
  * Host-internal Rust `MemoryAuditLogItem`: `id`/`duration_ms` are exact i64 values. The kernel
  * projects bigint to the JSON number of the {@link MemoryAuditLogItem} wire DTO only at the IPC edge.
@@ -75,6 +80,8 @@ export interface MemoryRetrievalService {
     signal: AbortSignal | null,
     scope?: MemoryOperationScope | null,
   ): Promise<MemorySearchResult[]>;
+  /** Verify issued rows against the live scope immediately before delivery. */
+  isCurrent?(rows: readonly MemorySearchResult[]): boolean;
   /** Rust `MemoryCompressor::compress` via the L02 memory-decision role. */
   compress(query: string, results: MemorySearchResult[]): Promise<CompressedRetrievalMemory[]>;
 }
@@ -138,6 +145,7 @@ export interface MasteryProfileSinkEvidence {
   total: number;
   wrongCount: number;
   recentWrongSummary: string;
+  existingOnly?: boolean;
   lastSignalAt?: string | null;
   subject?: string | null;
   relapseCount?: number;
@@ -160,7 +168,11 @@ export interface FlushFact {
   content: string;
   folder: string | null;
 }
+export { flushAuthorization, isAllowedFlushSource } from './src/compaction-flush.ts';
 export interface FlushExtraction {
+  /** Host-generated checkpoints only. Model JSON cannot supply these fields. */
+  fences?: Array<string | null>;
+  policy?: string;
   facts: FlushFact[];
   activities: string[];
 }
@@ -214,6 +226,8 @@ export interface FlushReceiptReservation {
 }
 
 export interface FlushApplyOptions {
+  /** Device-local authorization stamp from before the flush model ran. */
+  policy?: string;
   /** Ledger segment id; when null the fact writes are not idempotent (Rust `flush_segment`). */
   segmentId: string | null;
   sessionId: string | null;
@@ -266,6 +280,7 @@ export interface MemoryService {
   getAutoExtractFrequency(): AutoExtractFrequency;
   getEvolutionTuning(): EvolutionTuning;
   isPrivacyMode(): boolean;
+  captureFlushPolicy?(scope?: MemoryOperationScope | null): string;
   isAutoCreateSubfolders(): boolean;
   getDefaultCategory(): string;
   setPrivacyMode(enabled: boolean): void;
@@ -293,7 +308,9 @@ export interface MemoryService {
   /** Rust `insight_run_jobs`: drain one consolidation batch; returns the processed count. */
   runInsightJobs(batchSize: number): number;
   /** Rust `CompactionMemoryFlush::extract`: memory-decision LLM call + tolerant parse. */
-  extractCompactionSegment(segmentText: string, signal?: AbortSignal | null): Promise<FlushExtraction>;
+  extractCompactionSegment(segmentText: string, signal?: AbortSignal | null,
+    scope?: MemoryOperationScope | null, queuedPolicy?: string): Promise<FlushExtraction>;
+  hasFlushRevocation?(): boolean;
   /**
    * Persists one extraction with per-fact idempotency receipts and daily-log
    * activities. Safe to retry after a crash; returns progress for the L03 ledger.

@@ -12,7 +12,7 @@ import { TauriAPI } from '@/utils/tauriApi';
 import { DataGovernanceApi, type BackupJobSummary } from '@/api/dataGovernance';
 import { hasCompleteSyncStatus } from '@/types/dataGovernance';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
-import { pauseAutoSyncAfterRestore } from '@/stores/syncStatusStore';
+import { pauseAutoSyncAfterRestore, useGlobalSyncStore } from '@/stores/syncStatusStore';
 import {
   CLOUD_ENCRYPTION_PASSWORD_MIN_CHARS,
   notifyErrorDeduped,
@@ -29,23 +29,57 @@ import {
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
 
-// Only compare repository locations. Editing a password or republishing the same
-// directory does not establish that leftover files have been cleaned up.
+// Match the host's cloudTargetLocation. Re-entering a password or adding a
+// trailing slash does not establish that a different repository was selected.
 function repositoryLocation({ provider, root, webdav, s3, ftp }: cloudApi.CloudStorageConfig) {
   const address = provider === 'webdav'
-    ? [webdav?.endpoint.trim(), webdav?.username.trim()]
+    ? [webdav?.endpoint?.trim().replace(/\/+$/, ''), webdav?.username?.trim()]
     : provider === 's3'
-      ? [s3?.endpoint.trim(), s3?.bucket.trim(), s3?.region?.trim()]
-      : [ftp?.host.trim(), ftp?.port, ftp?.username.trim()];
-  return JSON.stringify([provider, root?.trim(), ...address]);
+      ? [s3?.endpoint?.trim().replace(/\/+$/, ''), s3?.bucket?.trim(), s3?.accessKeyId?.trim(),
+          s3?.region?.trim() || null, s3?.pathStyle ?? false]
+      : [ftp?.host?.trim(), ftp?.port ?? 21, ftp?.username?.trim(), ftp?.useTls ?? false];
+  const directory = root?.trim().replace(/^\/+|\/+$/g, '').trim() || 'deep-student-sync';
+  return JSON.stringify([provider, directory, ...address]);
 }
 
-// 删除和残留提示属于本次应用会话中的仓库，无需保留上传凭据或写入持久存储。
+function sameArchive(selected: cloudApi.BackupVersion, current?: cloudApi.BackupVersion) {
+  return current?.id === selected.id && current.deviceId === selected.deviceId && current.size === selected.size
+    && current.checksum?.toLowerCase() === selected.checksum?.toLowerCase();
+}
+
+// Transfers already hold the global sync lock. Keep just enough public state
+// for another settings panel to follow the stage and refresh its own history.
 type RepositoryVersion = { location: string; versionId: string };
-const useRepositoryDeletes = create<{
+type DeferredFailure = { operation: 'upload'; location: string } | ({ operation: 'delete' | 'restore' } & RepositoryVersion);
+interface RepositoryTransfer {
+  owner: symbol;
+  location: string;
+  versionId: string | null;
+  progress: SyncOpProgress;
+  operationId?: string;
+  done?: boolean;
+}
+const useRepositoryOperations = create<{
   pending: RepositoryVersion[];
   unremoved: RepositoryVersion[];
-}>(() => ({ pending: [], unremoved: [] }));
+  transfer: RepositoryTransfer | null;
+  failures: DeferredFailure[];
+}>(() => ({ pending: [], unremoved: [], transfer: null, failures: [] }));
+
+// An IPC rejection can land after the initiating form is gone. Store only
+// the action and its public target, never the raw exception or credentials.
+function deferFailure(failure: DeferredFailure) {
+  useRepositoryOperations.setState(state => ({
+    failures: [...state.failures.filter(item => item.location !== failure.location), failure],
+  }));
+}
+
+function deleteFailure(versionId: string, error: string, retryable = true): SyncOpProgress {
+  return {
+    operation: 'delete', versionId, stageIndex: 1, stageTotal: 1, stageLabel: '',
+    bytesDone: 0, bytesTotal: 0, isTransferring: false, error, retryable,
+  };
+}
 
 // Once upload/import takes ownership the host handles the file, including
 // resumable imports. Release unclaimed files if the handoff was interrupted.
@@ -121,7 +155,6 @@ export function useCloudBackupRestore({
   const [uploading, setUploading] = useState(false);
   const [uploadConfirmOpen, setUploadConfirmOpen] = useState(false);
   const [downloading, setDownloading] = useState(false);
-  const [restoreVersionId, setRestoreVersionId] = useState<string | null>(null);
 
   const [repoChecking, setRepoChecking] = useState(false);
   const [repoCheckReport, setRepoCheckReport] = useState<RepoCheckReport | null>(null);
@@ -137,15 +170,63 @@ export function useCloudBackupRestore({
   const [pendingDeleteVersionId, setPendingDeleteVersionId] = useState<string | null>(null);
   const [confirmingDeleteVersionId, setConfirmingDeleteVersionId] = useState<string | null>(null);
   const location = configPhase === 'published' ? repositoryLocation(buildConfig()) : null;
-  const deletingVersionId = useRepositoryDeletes(
+  const deletingVersionId = useRepositoryOperations(
     state => state.pending.find(entry => entry.location === location)?.versionId ?? null,
   );
-  const unremoved = useRepositoryDeletes(state => state.unremoved);
-  useEffect(() => useRepositoryDeletes.subscribe((next, previous) => {
-    if (location && previous.pending.some(entry => entry.location === location)
-      && !next.pending.some(entry => entry.location === location)) void refreshStatus();
-  }), [location, refreshStatus]);
+  const unremoved = useRepositoryOperations(state => state.unremoved);
+  const transfer = useRepositoryOperations(state => state.transfer?.location === location ? state.transfer : null);
+  const failure = useRepositoryOperations(state => state.failures.find(item => item.location === location));
+  const ownTransfer = useRef<symbol | null>(null);
   const repositoryChanged = useRef(false);
+  useEffect(() => {
+    if (!location) return;
+    const active = useRepositoryOperations.getState().transfer;
+    if (active?.location === location && active.owner !== ownTransfer.current) setOpProgress(active.progress);
+    return useRepositoryOperations.subscribe((next, previous) => {
+      if (next.transfer !== previous.transfer && next.transfer?.location === location) {
+        const progress = next.transfer.progress;
+        const isNewStage = next.transfer.owner !== previous.transfer?.owner;
+        setOpProgress(prev => !isNewStage && prev?.error ? prev : progress);
+      }
+      const deleting = next.pending.some(entry => entry.location === location);
+      const wasDeleting = previous.pending.some(entry => entry.location === location);
+      const uploadStarted = next.transfer?.location === location
+        && next.transfer.progress.operation === 'upload' && !previous.transfer;
+      if ((deleting && !wasDeleting) || uploadStarted) {
+        repositoryChanged.current = true;
+        setRepoCheckReport(null);
+        setRepoCheckError(null);
+        setPendingRecovery(null);
+      }
+      if (wasDeleting && !deleting) void refreshStatus();
+      // The initiating panel awaits its own refresh and keeps detailed errors.
+      if (previous.transfer?.location === location && previous.transfer.owner !== ownTransfer.current && !next.transfer) {
+        setOpProgress(prev => prev?.error ? prev : null);
+        const { operation, stageIndex } = previous.transfer.progress;
+        if (operation === 'upload' && stageIndex >= 3) void refreshStatus();
+      }
+    });
+  }, [location, refreshStatus, setOpProgress]);
+
+  useEffect(() => {
+    if (!failure || transfer || deletingVersionId) return;
+    useRepositoryOperations.setState(state => ({ failures: state.failures.filter(item => item !== failure) }));
+    if (failure.operation === 'delete') {
+      setOpProgress(deleteFailure(failure.versionId, `${t('cloudStorage:errors.deleteFailed')} · ${failure.versionId}`));
+    } else if (failure.operation === 'restore') {
+      // Cutover was already requested. Do not replay a restore from a new panel.
+      setOpProgress({
+        operation: 'download', stageIndex: 3, stageTotal: 3, stageLabel: t('cloudStorage:progress.restoreDatabase'),
+        bytesDone: 0, bytesTotal: 0, isTransferring: false, retryable: false,
+        error: `${t('data:restore_failed')} · ${failure.versionId}`,
+      });
+    } else {
+      setOpProgress({
+        operation: 'upload', stageIndex: 3, stageTotal: 4, stageLabel: t('cloudStorage:progress.uploadCloud'),
+        bytesDone: 0, bytesTotal: 0, isTransferring: false, error: t('cloudStorage:errors.uploadFailed'),
+      });
+    }
+  }, [deletingVersionId, failure, setOpProgress, t, transfer]);
 
   useEffect(() => {
     if (!confirmingDeleteVersionId) return;
@@ -153,9 +234,10 @@ export function useCloudBackupRestore({
       setConfirmingDeleteVersionId(null);
       setPendingDeleteVersionId(null);
     };
-    if (!showHistory) return cancel();
+    if (!showHistory || restoreConfirmOpen || uploadConfirmOpen || pendingRecovery) return cancel();
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing) return;
+      if (event.target instanceof Element && event.target.closest('[role="alertdialog"]')) return;
       event.preventDefault();
       event.stopPropagation();
       cancel();
@@ -168,7 +250,7 @@ export function useCloudBackupRestore({
       window.clearTimeout(timer);
       removeEscape();
     };
-  }, [confirmingDeleteVersionId, showHistory]);
+  }, [confirmingDeleteVersionId, showHistory, restoreConfirmOpen, uploadConfirmOpen, pendingRecovery]);
 
   useEffect(() => {
     let active = true;
@@ -236,10 +318,12 @@ export function useCloudBackupRestore({
     const onLocalChange = () => {
       void loadIncrementalSyncTimestamp();
     };
-    window.addEventListener('data-governance:local-change', onLocalChange);
+    const unregister = registerEventEntries([
+      { target: 'window', type: 'data-governance:local-change', listener: onLocalChange },
+    ]);
     return () => {
       active = false;
-      window.removeEventListener('data-governance:local-change', onLocalChange);
+      unregister();
     };
   }, []);
 
@@ -269,6 +353,7 @@ export function useCloudBackupRestore({
     let unlisten: UnlistenFn | null = null;
     let disposed = false;
     listen<{
+      operationId?: string;
       operation: 'upload' | 'download';
       stage: 'transferring' | 'done';
       stageLabel: string;
@@ -276,20 +361,28 @@ export function useCloudBackupRestore({
       bytesTotal: number;
       percent: number;
     }>('cloud-sync-progress', (event) => {
-      const { operation, stage, bytesDone, bytesTotal } = event.payload;
-      setOpProgress(prev => {
-        if (!prev || prev.operation !== operation) return prev;
-        if (stage === 'done') {
-          return { ...prev, bytesDone: bytesTotal, bytesTotal, isTransferring: false };
-        }
-        return { ...prev, bytesDone, bytesTotal, isTransferring: true };
+      if (disposed) return;
+      const { operationId, operation, stage, bytesDone, bytesTotal } = event.payload;
+      const active = useRepositoryOperations.getState().transfer;
+      if (!active || active.done || (active.operationId && active.operationId !== operationId)) return;
+      const previous = active.progress;
+      if (previous.operation !== operation || previous.stageIndex !== (operation === 'download' ? 1 : 3)) return;
+      const done = stage === 'done';
+      // Downloads start at 0/0 until the provider has measured the object.
+      if (!done && previous.isTransferring && (bytesDone < previous.bytesDone
+        || (bytesDone === previous.bytesDone && bytesTotal <= previous.bytesTotal))) return;
+      useRepositoryOperations.setState({
+        transfer: {
+          ...active, operationId, done,
+          progress: { ...previous, bytesDone: done ? bytesTotal : bytesDone, bytesTotal, isTransferring: !done },
+        },
       });
     }).then(u => {
       if (disposed) u();
       else unlisten = u;
     }).catch(error => console.warn('[cloud-backup] progress unavailable:', error));
     return () => { disposed = true; unlisten?.(); };
-  }, [setOpProgress]);
+  }, []);
 
   const resolveBackupId = useCallback((job: BackupJobSummary | null): string | null => {
     const stats = job?.result?.stats as Record<string, unknown> | undefined;
@@ -311,7 +404,6 @@ export function useCloudBackupRestore({
   }, []);
 
   const abortCtrlRef = useRef<AbortController | null>(null);
-  const activeGovernanceJobRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -321,13 +413,14 @@ export function useCloudBackupRestore({
 
   const waitForGovernanceJob = useCallback(async (
     jobId: string,
-    kind: 'export' | 'import',
+    kind: 'export' | 'import' | 'restore',
     inactivityTimeoutMs = 15 * 60 * 1000
   ): Promise<BackupJobSummary> => {
     abortCtrlRef.current?.abort();
     const ctrl = new AbortController();
-    abortCtrlRef.current = ctrl;
-    activeGovernanceJobRef.current = jobId;
+    // After restoreBackup accepts a cutover the host can commit it even if
+    // settings closes. Keep its observer and write barrier until the result.
+    abortCtrlRef.current = kind === 'restore' ? null : ctrl;
 
     const startedAt = Date.now();
     const hardDeadlineMs = 24 * 60 * 60 * 1000;
@@ -388,9 +481,7 @@ export function useCloudBackupRestore({
           : `backup job made no progress: ${kind} (${Math.floor(inactivityTimeoutMs / 1000)}s)`
       );
     } finally {
-      if (activeGovernanceJobRef.current === jobId) {
-        activeGovernanceJobRef.current = null;
-      }
+      if (abortCtrlRef.current === ctrl) abortCtrlRef.current = null;
     }
   }, [t]);
 
@@ -399,8 +490,10 @@ export function useCloudBackupRestore({
     stageIndex: number,
     stageTotal: number,
     stageLabel: string,
+    versionId: string | null = null,
   ) => {
-    setOpProgress({
+    if (!location) return;
+    const progress = {
       operation,
       stageIndex,
       stageTotal,
@@ -409,8 +502,11 @@ export function useCloudBackupRestore({
       bytesTotal: 0,
       isTransferring: false,
       error: null,
-    });
-  }, [setOpProgress]);
+    };
+    const owner = Symbol();
+    ownTransfer.current = owner;
+    useRepositoryOperations.setState({ transfer: { owner, location, progress, versionId } });
+  }, [location]);
 
   const resolveCloudZipEncryptionArgs = useCallback((): {
     encryptionPassword?: string;
@@ -425,6 +521,22 @@ export function useCloudBackupRestore({
     }
     return {};
   }, [encryptionPasswordConfigured, encryptionPassword]);
+
+  const beginTransfer = useCallback(() => {
+    if (useRepositoryOperations.getState().pending.some(entry => entry.location === location)) {
+      showGlobalNotification('warning', t('cloudStorage:errors.governanceBusy'));
+      return false;
+    }
+    if (useSystemStatusStore.getState().maintenanceMode) {
+      showGlobalNotification('warning', t('common:maintenance.banner_description'));
+      return false;
+    }
+    if (!useGlobalSyncStore.getState().beginSync('cloud-backup')) {
+      showGlobalNotification('warning', t('data:governance.sync_already_running'));
+      return false;
+    }
+    return true;
+  }, [location, t]);
 
   const requestBackupAndUpload = useCallback(() => {
     if (!hasSavedConfig || configPhase !== 'published') {
@@ -461,10 +573,12 @@ export function useCloudBackupRestore({
       );
       return;
     }
+    if (!beginTransfer()) return;
     const revision = getConfigRevision();
     setUploading(true);
     enterMaintenanceMode(t('cloudStorage:progress.maintenanceBackup'));
-    setOpProgress({ operation: 'upload', stageIndex: 1, stageTotal: 4, stageLabel: t('cloudStorage:progress.backupDatabase'), bytesDone: 0, bytesTotal: 0, isTransferring: false, error: null });
+    const maintenanceGeneration = useSystemStatusStore.getState().maintenanceGeneration;
+    setStage('upload', 1, 4, t('cloudStorage:progress.backupDatabase'));
     let uploadedArchiveSlotRestorable = false;
     let zipPath: string | undefined;
     try {
@@ -514,6 +628,7 @@ export function useCloudBackupRestore({
           uploadedArchiveSlotRestorable = true;
         }
       } catch (e: unknown) {
+        if (revision !== getConfigRevision()) return;
         throw new Error(t('cloudStorage:errors.packageZipFailed', { error: localizeCloudError(e) }));
       }
 
@@ -531,6 +646,10 @@ export function useCloudBackupRestore({
           uploadedArchiveSlotRestorable ? 'disaster_recovery' : 'partial_archive',
         );
       } catch (e: unknown) {
+        if (revision !== getConfigRevision()) {
+          if (location) deferFailure({ location, operation: 'upload' });
+          return;
+        }
         throw new Error(t('cloudStorage:errors.uploadFileFailed', { error: localizeCloudError(e) }));
       }
 
@@ -554,11 +673,14 @@ export function useCloudBackupRestore({
       notifyErrorDeduped('error', msg);
     } finally {
       await releaseUnclaimedTransfer(zipPath);
-      if (revision !== getConfigRevision()) setOpProgress(null);
-      exitMaintenanceMode();
+      if (revision !== getConfigRevision()) setOpProgress(prev => prev?.error ? prev : null);
+      useRepositoryOperations.setState({ transfer: null });
+      if (maintenanceGeneration === useSystemStatusStore.getState().maintenanceGeneration) exitMaintenanceMode();
+      useGlobalSyncStore.getState().endSync();
       setUploading(false);
     }
   }, [
+    beginTransfer,
     buildConfig,
     configPhase,
     connectionStatus,
@@ -569,6 +691,7 @@ export function useCloudBackupRestore({
     getConfigRevision,
     hasSavedConfig,
     localizeCloudError,
+    location,
     refreshStatus,
     resolveBackupId,
     resolveCloudZipEncryptionArgs,
@@ -608,6 +731,9 @@ export function useCloudBackupRestore({
   } | null>(null);
   const unremovedVersions = unremoved.filter(entry => entry.location === location).map(entry => entry.versionId);
   useEffect(() => {
+    ownTransfer.current = null;
+    setUploading(false);
+    setDownloading(false);
     lastRestoreVersionIdRef.current = null;
     setUploadConfirmOpen(false);
     setRepoChecking(false);
@@ -615,7 +741,7 @@ export function useCloudBackupRestore({
     setRepoCheckError(null);
     setPendingRecovery(null);
     repoCheckRevision.current = null;
-  }, [configPhase, pairingRevision]);
+  }, [configPhase, location, pairingRevision]);
 
   useEffect(() => {
     // A target change after import still needs to show the local backup ID.
@@ -654,14 +780,15 @@ export function useCloudBackupRestore({
       showGlobalNotification('warning', t('cloudStorage:history.portableArchiveNotRestorable'));
       return;
     }
+    if (!beginTransfer()) return;
     lastRestoreVersionIdRef.current = { id: versionId, action, recovery };
     setDownloading(true);
     if (action === 'restore') enterMaintenanceMode(t('cloudStorage:progress.maintenanceRestore'));
-    setRestoreVersionId(versionId);
+    const maintenanceGeneration = useSystemStatusStore.getState().maintenanceGeneration;
     const stageTotal = action === 'import' ? 2 : 3;
-    setOpProgress({ operation: 'download', stageIndex: 1, stageTotal, stageLabel: t('cloudStorage:progress.downloadCloud'), bytesDone: 0, bytesTotal: 0, isTransferring: false, error: null });
+    setStage('download', 1, stageTotal, t('cloudStorage:progress.downloadCloud'), versionId);
 
-    let downloadResult: { localPath: string; manifestChecksumVerified?: boolean } | undefined;
+    let downloadResult: { localPath: string; version?: cloudApi.BackupVersion; manifestChecksumVerified?: boolean } | undefined;
     try {
       const target = buildConfig();
       try {
@@ -674,11 +801,22 @@ export function useCloudBackupRestore({
           downloadResult = await cloudApi.downloadBackup(target, versionId, downloadDir, undefined, { forImport: true });
         }
       } catch (e: unknown) {
+        if (revision !== getConfigRevision()) return;
         throw new Error(t('cloudStorage:errors.downloadBackupFailed', { error: localizeCloudError(e) }));
       }
 
       if (revision !== getConfigRevision()) return;
-      setStage('download', 2, stageTotal, t('cloudStorage:progress.importZip'));
+      // A newer manifest can reuse an ID. The host verifies against that
+      // manifest, so also compare the bytes with the version the user chose.
+      if (!recovery && knownVersion && (downloadResult.version || knownVersion.checksum)
+        && !sameArchive(knownVersion, downloadResult.version)) {
+        lastRestoreVersionIdRef.current = null;
+        const error = t('cloudStorage:history.reselectVersion');
+        setOpProgress(prev => prev ? { ...prev, error, retryable: false } : null);
+        void refreshStatus();
+        return;
+      }
+      setStage('download', 2, stageTotal, t('cloudStorage:progress.importZip'), versionId);
       let importedBackupId: string;
       let importSummary: BackupJobSummary;
       try {
@@ -693,6 +831,7 @@ export function useCloudBackupRestore({
         importedBackupId = resolveBackupId(importSummary) ?? '';
         if (!importedBackupId) throw new Error('backup_id missing from import result');
       } catch (e: unknown) {
+        if (revision !== getConfigRevision()) return;
         throw new Error(t('cloudStorage:errors.importZipFailed', { error: localizeCloudError(e) }));
       }
 
@@ -733,6 +872,7 @@ export function useCloudBackupRestore({
       try {
         spaceCheck = await DataGovernanceApi.checkDiskSpaceForRestore(importedBackupId);
       } catch (e: unknown) {
+        if (revision !== getConfigRevision()) return;
         throw new Error(
           t('cloudStorage:errors.restoreDatabaseFailed', { error: localizeCloudError(e) }),
         );
@@ -747,19 +887,25 @@ export function useCloudBackupRestore({
       }
 
       if (revision !== getConfigRevision()) return;
-      setStage('download', 3, 3, t('cloudStorage:progress.restoreDatabase'));
+      if (maintenanceGeneration !== useSystemStatusStore.getState().maintenanceGeneration) {
+        throw new Error(t('common:maintenance.banner_description'));
+      }
+      setStage('download', 3, 3, t('cloudStorage:progress.restoreDatabase'), versionId);
       try {
         const restoreJob = await DataGovernanceApi.restoreBackup(
           importedBackupId, undefined, cloudApi.toRuntimeCloudStorageConfig(target),
         );
-        const restored = await waitForGovernanceJob(restoreJob.job_id, 'import');
+        const restored = await waitForGovernanceJob(restoreJob.job_id, 'restore');
         if (restored.result?.stats?.pre_restore_restorable === false) {
           showGlobalNotification('warning', t('data:governance.pre_restore_incomplete'));
         }
       } catch (e: unknown) {
+        if (revision !== getConfigRevision()) {
+          if (location) deferFailure({ operation: 'restore', location, versionId });
+          return;
+        }
         if (readCloudStorageErrorCode(e) === 'E_CLOUD_CONFIG_TARGET_CHANGED') {
           lastRestoreVersionIdRef.current = null;
-          if (revision !== getConfigRevision()) return;
           onAccessError?.(e);
           const msg = t('cloudStorage:errors.restoreTargetChanged', { id: importedBackupId });
           setOpProgress(prev => prev ? { ...prev, error: msg, retryable: false } : null);
@@ -771,7 +917,7 @@ export function useCloudBackupRestore({
 
       lastRestoreVersionIdRef.current = null;
       pauseAutoSyncAfterRestore();
-      setOpProgress(null);
+      if (revision === getConfigRevision()) setOpProgress(null);
       showGlobalNotification('success', t('cloudStorage:download.successRestart'));
       requireMaintenanceRestart(t('cloudStorage:progress.maintenanceRestore'));
       try {
@@ -789,12 +935,16 @@ export function useCloudBackupRestore({
       notifyErrorDeduped('error', msg);
     } finally {
       await releaseUnclaimedTransfer(downloadResult?.localPath);
-      if (revision !== getConfigRevision()) setOpProgress(null);
-      if (action === 'restore') exitMaintenanceMode();
+      if (revision !== getConfigRevision()) setOpProgress(prev => prev?.error ? prev : null);
+      useRepositoryOperations.setState({ transfer: null });
+      if (action === 'restore' && maintenanceGeneration === useSystemStatusStore.getState().maintenanceGeneration) {
+        exitMaintenanceMode();
+      }
+      useGlobalSyncStore.getState().endSync();
       setDownloading(false);
-      setRestoreVersionId(null);
     }
   }, [
+    beginTransfer,
     buildConfig,
     configPhase,
     encryptionPasswordConfigured,
@@ -806,7 +956,9 @@ export function useCloudBackupRestore({
     connectionStatus,
     repoChecking,
     repoCheckReport,
+    refreshStatus,
     localizeCloudError,
+    location,
     onAccessError,
     requireMaintenanceRestart,
     resolveBackupId,
@@ -834,9 +986,20 @@ export function useCloudBackupRestore({
 
   const retryFailedOperation = useCallback(() => {
     if (!opProgress?.error || opProgress.retryable === false) return;
+    // Retry only opens confirmation. Keep the error and its focus target
+    // until the user actually starts a new operation or dismisses the error.
     if (opProgress.operation === 'upload') {
-      setOpProgress(null);
       requestBackupAndUpload();
+      return;
+    }
+    if (opProgress.operation === 'delete') {
+      const version = versions.find(item => item.id === opProgress.versionId && item.deviceId === currentDeviceId);
+      if (!version || historyState !== 'ready') {
+        setOpProgress({ ...opProgress, error: t('cloudStorage:history.reselectVersion'), retryable: false });
+        return;
+      }
+      setPendingDeleteVersionId(version.id);
+      setDeleteConfirmOpen(true);
       return;
     }
     const last = lastRestoreVersionIdRef.current;
@@ -844,14 +1007,13 @@ export function useCloudBackupRestore({
       setOpProgress(null);
       return;
     }
-    setOpProgress(null);
     if (last.recovery) {
       if (repoCheckReport?.problems.includes(last.recovery)) setPendingRecovery(last.recovery);
       else showGlobalNotification('warning', t('cloudStorage:repoCheck.recoverUnavailable'));
       return;
     }
     openRestoreConfirm(last.id, last.action);
-  }, [opProgress, requestBackupAndUpload, openRestoreConfirm, repoCheckReport, setOpProgress, t]);
+  }, [currentDeviceId, historyState, opProgress, requestBackupAndUpload, openRestoreConfirm, repoCheckReport, setOpProgress, t, versions]);
 
   const handleRepoCheck = useCallback(async () => {
     if (deletingVersionId || repoChecking) return;
@@ -879,7 +1041,7 @@ export function useCloudBackupRestore({
       }
       // A check cannot resolve deletions started after it or account for truncated listings.
       if (report.status === 'ok' && !report.listingTruncated && !report.problemsTruncated) {
-        useRepositoryDeletes.setState(state => ({
+        useRepositoryOperations.setState(state => ({
           unremoved: state.unremoved.filter(entry => entry.location !== location || !unremoved.includes(entry)),
         }));
       }
@@ -899,26 +1061,45 @@ export function useCloudBackupRestore({
 
   const handleDeleteVersion = useCallback(async () => {
     const versionId = pendingDeleteVersionId;
-    if (deletingVersionId || !versionId || configPhase !== 'published' || historyState !== 'ready' || !versions.some(v => v.id === versionId)) return;
+    const selected = versions.find(item => item.id === versionId);
+    if (deletingVersionId || !versionId || !selected || configPhase !== 'published' || historyState !== 'ready') return;
 
     const revision = getConfigRevision();
     const config = buildConfig();
     const target = repositoryLocation(config);
-    if (useRepositoryDeletes.getState().pending.some(entry => entry.location === target)) return;
+    if (useRepositoryOperations.getState().pending.some(entry => entry.location === target)
+      || useSystemStatusStore.getState().maintenanceMode || useGlobalSyncStore.getState().isSyncing) {
+      setDeleteConfirmOpen(false);
+      setPendingDeleteVersionId(null);
+      showGlobalNotification('warning', t('cloudStorage:errors.governanceBusy'));
+      return;
+    }
     const deletion = { location: target, versionId };
-    useRepositoryDeletes.setState(state => ({ pending: [...state.pending, deletion] }));
-    repositoryChanged.current = true;
-    setRepoCheckReport(null);
-    setRepoCheckError(null);
+    useRepositoryOperations.setState(state => ({ pending: [...state.pending, deletion] }));
     setDeleteConfirmOpen(false);
     setPendingDeleteVersionId(null);
+    setOpProgress(prev => prev?.operation === 'delete' ? null : prev);
     try {
+      // The delete command accepts only an ID. Check that a second client
+      // hasn't replaced the selected archive while confirmation was open.
+      if (selected.checksum) {
+        const current = await cloudApi.listVersions(config);
+        if (revision !== getConfigRevision()) return;
+        if (!sameArchive(selected, current.find(item => item.id === versionId))) {
+          setOpProgress(deleteFailure(versionId, t('cloudStorage:history.reselectVersion'), false));
+          return;
+        }
+        if (useSystemStatusStore.getState().maintenanceMode || useGlobalSyncStore.getState().isSyncing) {
+          setOpProgress(deleteFailure(versionId, t('cloudStorage:errors.governanceBusy')));
+          return;
+        }
+      }
       await cloudApi.deleteVersion(config, versionId);
       if (revision !== getConfigRevision()) return;
       showGlobalNotification('success', t('cloudStorage:messages.versionDeleted'));
     } catch (e: unknown) {
       if (cloudApi.getCloudStorageErrorCode(e) === 'E_CLOUD_VERSION_FILE_REMAINS') {
-        useRepositoryDeletes.setState(state => ({
+        useRepositoryOperations.setState(state => ({
           unremoved: [
             ...state.unremoved.filter(entry => entry.location !== target || entry.versionId !== versionId),
             deletion,
@@ -931,14 +1112,17 @@ export function useCloudBackupRestore({
           return;
         }
       } else if (revision === getConfigRevision()) {
-        showGlobalNotification('error', `${t('cloudStorage:errors.deleteFailed')}: ${localizeCloudError(e)}`);
+        const error = `${t('cloudStorage:errors.deleteFailed')} · ${versionId} — ${localizeCloudError(e)}`;
+        setOpProgress(deleteFailure(versionId, error));
+      } else {
+        deferFailure({ ...deletion, operation: 'delete' });
       }
     } finally {
-      useRepositoryDeletes.setState(state => ({
+      useRepositoryOperations.setState(state => ({
         pending: state.pending.filter(entry => entry !== deletion),
       }));
     }
-  }, [buildConfig, configPhase, deletingVersionId, getConfigRevision, historyState, localizeCloudError, pendingDeleteVersionId, t, versions]);
+  }, [buildConfig, configPhase, deletingVersionId, getConfigRevision, historyState, localizeCloudError, pendingDeleteVersionId, setOpProgress, t, versions]);
 
   return {
     effectiveDeviceLastSyncTime,
@@ -946,11 +1130,11 @@ export function useCloudBackupRestore({
     currentDeviceId,
     showHistory,
     setShowHistory,
-    uploading,
+    uploading: transfer?.progress.operation === 'upload',
     uploadConfirmOpen,
     setUploadConfirmOpen,
-    downloading,
-    restoreVersionId,
+    downloading: transfer?.progress.operation === 'download',
+    restoreVersionId: transfer?.versionId ?? null,
     repoChecking,
     repoCheckReport,
     repoCheckError,

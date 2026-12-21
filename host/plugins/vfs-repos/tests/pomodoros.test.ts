@@ -57,6 +57,22 @@ function completedPomodoros(itemId: string): number {
 }
 
 describe('pomodoro_repo.rs', { timeout: 120_000 }, () => {
+  it('keeps tomorrow out of today and the last seven days after the clock moves back', () => {
+    const current = pomodoros().createRecord(db, recordParams(null, 'work', 'completed'));
+    for (const status of ['completed', 'interrupted']) {
+      const future = pomodoros().createRecord(db, recordParams(null, 'work', status));
+      const tomorrow = new Date(`${localDateString(1)}T00:00:00`).toISOString();
+      db.run('UPDATE pomodoro_records SET created_at = ?1 WHERE id = ?2', [tomorrow, future.id]);
+    }
+    expect(pomodoros().getDailyStats(db, 7).at(-1)).toMatchObject({ completedCount: 1, focusSeconds: 1500 });
+    expect(pomodoros().getTodayStats(db)).toEqual({
+      completedCount: 1, totalFocusSeconds: 1500, completedFocusSeconds: 1500, interruptedCount: 0,
+    });
+    expect(pomodoros().listTodayRecords(db).map(row => row.id)).toEqual([current.id]);
+    expect(pomodoros().getHourlyStats(db, 7).reduce((sum, hour) => sum + hour.focusSeconds, 0)).toBe(1500);
+    expect(pomodoros().listRange(db, localDateString(1), localDateString(1))).toHaveLength(2);
+  });
+
   it('focus_seconds_by_local_date_sums_work_focus_only', () => {
     pomodoros().createRecord(db, recordParams(null, 'work', 'completed'));
     const interrupted = recordParams(null, 'work', 'interrupted');

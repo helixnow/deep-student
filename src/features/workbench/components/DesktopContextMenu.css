@@ -44,7 +44,16 @@
   transform-origin: top left;
   animation: wb-desk-menu-in var(--wb-anim-open-duration, 160ms)
     var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1)) both;
-  /* 不设 overflow:hidden——子菜单以嵌套面板飞出，不能被裁剪 */
+}
+
+/* Submenus render in their own portal. Each level can scroll independently. */
+[data-wb-desk-menu],
+[data-wb-statusbar-menu],
+.wb-desk-menu-sub {
+  max-width: min(360px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 :root[data-wb-material='reduced'] .wb-desk-menu,

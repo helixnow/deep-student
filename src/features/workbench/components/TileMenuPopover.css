@@ -31,7 +31,8 @@
   margin-top: 4px;
   display: grid;
   width: max-content;
-  overflow: visible;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   grid-template-columns: repeat(3, auto);
   gap: 2px;
   padding: 6px;

@@ -113,7 +113,7 @@ export function createBlockActions(
                 // ✅ 健壮性优化：只有块存在时才从活跃集合移除
                 if (status === 'success' || status === 'error') {
                   draft.activeBlockIds = removeFromSet(draft.activeBlockIds, blockId);
-                } else {
+                } else if (draft.sessionStatus !== 'aborting') {
                   // A transient tool retry reopens the same logical block after an error.
                   draft.activeBlockIds = addToSet(draft.activeBlockIds, blockId);
                 }
@@ -346,6 +346,7 @@ export function createBlockActions(
         },
 
         addActiveBlock: (blockId: string): void => {
+          if (getState().sessionStatus === 'aborting') return;
           // ✅ P0-006: 使用优化的 Set 操作，避免不必要的复制
           set((s) => ({
             activeBlockIds: addToSet(s.activeBlockIds, blockId),

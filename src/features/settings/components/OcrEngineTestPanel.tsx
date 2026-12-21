@@ -4,7 +4,7 @@
  * 用于对比不同 OCR 引擎的速度和质量
  */
 
-import React, { useState, useCallback, useRef, useMemo } from 'react';
+import React, { useState, useCallback, useRef, useLayoutEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { 
   Play, 
@@ -20,10 +20,12 @@ import {
   Upload,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { ScrollArea } from '@/components/ui/scroll-area';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { invoke } from '@tauri-apps/api/core';
 import { UnifiedDragDropZone, FILE_TYPES } from '@/components/shared/UnifiedDragDropZone';
+import { convertHeicToJpeg, isHeicFile } from '@/utils/heicConversion';
+import { getErrorDetails } from '@/utils/errorUtils';
 import { formatOcrEngineDisplayName } from './ocrEngineDisplayName';
 
 /** OCR 测试区域 */
@@ -47,11 +49,12 @@ interface OcrTestResponse {
 /** 已配置的 OCR 模型 */
 interface AvailableOcrModel {
   configId: string;
+  vendorId?: string;
   model: string;
   engineType: string;
   name: string;
   isFree: boolean;
-  description?: string;
+  description?: string | null;
   supportsGrounding: boolean;
   enabled: boolean;
 }
@@ -59,130 +62,196 @@ interface AvailableOcrModel {
 interface OcrEngineTestPanelProps {
   availableModels: AvailableOcrModel[];
   onClose?: () => void;
+  thinkingEnabled?: boolean | null;
+  disabled?: boolean;
 }
+
+// test_ocr_engine 限制的是整个 data URL（30 MiB），包含 Base64 膨胀与头部。
+const MAX_DATA_URL_LENGTH = 30 * 1024 * 1024;
+const MAX_IMAGE_BYTES = Math.floor((MAX_DATA_URL_LENGTH - 'data:image/jpeg;base64,'.length) / 4) * 3;
+const MAX_IMAGE_MB = Number((MAX_IMAGE_BYTES / 1024 / 1024).toFixed(1));
+
+type TestResult = OcrTestResponse & { configId: string; isFree: boolean };
 
 export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
   availableModels,
   onClose,
+  thinkingEnabled,
+  disabled = false,
 }) => {
-  const { t } = useTranslation(['settings', 'common', 'notes']);
+  const { t } = useTranslation(['settings', 'common', 'notes', 'quickAssistant']);
   const clickInputRef = useRef<HTMLInputElement>(null);
-  // 50MB - 与后端图片上限（attachment_repo.rs MAX_IMAGE_BYTES）保持一致
-  const maxImageSizeMB = 50;
-  const maxImageSize = maxImageSizeMB * 1024 * 1024;
-  // 测试所有已配置的引擎（不按 engineType 去重，支持同类型多引擎对比）
-  const engineModels = availableModels;
-  
-  const [selectedImage, setSelectedImage] = useState<string | null>(null);
-  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const uploadButton = useRef<HTMLButtonElement>(null);
+  const startButton = useRef<HTMLButtonElement>(null);
+  const fileRead = useRef({ revision: 0, reader: null as FileReader | null });
+  const run = useRef({ revision: 0, pending: false });
+  const [image, setImage] = useState<{ src: string; revision: number } | null>(null);
+  const [reading, setReading] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [results, setResults] = useState<OcrTestResponse[]>([]);
+  const [results, setResults] = useState<TestResult[]>([]);
 
-  // M9 fix: 处理 UnifiedDragDropZone 的文件上传
-  const handleFilesDropped = useCallback((files: File[]) => {
-    const file = files[0];
-    if (!file) return;
-    const ext = file.name.split('.').pop()?.toLowerCase();
-    const hasValidExt = !!ext && FILE_TYPES.IMAGE.extensions.includes(ext);
-    const hasValidMime = !!file.type && FILE_TYPES.IMAGE.mimeTypes.includes(file.type);
-    if (!hasValidExt && !hasValidMime) {
-      showGlobalNotification('warning', t('settings:ocr.select_image_warning'));
-      return;
-    }
+  // 每个配置单独测试，绝不因为同属一个适配器而去重，也不把图片发送到已关闭的引擎。
+  const engineModels = availableModels.filter(model =>
+    model.enabled && model.configId?.trim() && model.model?.trim() && model.engineType?.trim());
+  const engineKey = JSON.stringify(engineModels.map(model =>
+    [model.configId, model.vendorId, model.engineType, model.model, model.name, model.isFree]));
 
-    if (file.size > maxImageSize) {
-      // settings:ocr.image_too_large 文案写死 10MB，改用带 {{limit}} 插值的 key
-      showGlobalNotification('warning', t('notes:upload.image_too_large', { limit: maxImageSizeMB }));
-      return;
-    }
-
-    // 读取文件为 base64
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const base64 = e.target?.result as string;
-      setSelectedImage(base64);
-      setImagePreview(base64);
-      setResults([]); // 清空之前的结果
-    };
-    reader.readAsDataURL(file);
-  }, [maxImageSize, t]);
-
-  // 执行对比测试
-  const handleRunTest = useCallback(async () => {
-    if (!selectedImage) {
-      showGlobalNotification('warning', t('settings:ocr.select_image_first'));
-      return;
-    }
-
-    if (engineModels.length === 0) {
-      showGlobalNotification('warning', t('settings:ocr.no_available_engines'));
-      return;
-    }
-
-    setTesting(true);
-    setResults([]);
-
-    try {
-      // M8 fix: 并行测试所有引擎，提升速度
-      const promises = engineModels.map(async (model): Promise<OcrTestResponse> => {
-        try {
-          return await invoke<OcrTestResponse>('test_ocr_engine', {
-            request: {
-              imageBase64: selectedImage,
-              engineType: model.engineType,
-              configId: model.configId,
-            },
-          });
-        } catch (error: unknown) {
-          return {
-            engineType: model.engineType,
-            engineName: model.name,
-            text: '',
-            regions: [],
-            elapsedMs: 0,
-            success: false,
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      });
-
-      const testResults = await Promise.all(promises);
-      setResults(testResults);
-
-      const successCount = testResults.filter((r) => r.success).length;
-      if (successCount === 0) {
-        const firstError = testResults.find((r) => r.error)?.error;
-        showGlobalNotification(
-          'error',
-          firstError
-            ? `${t('settings:status.test_failed')}: ${firstError}`
-            : t('settings:status.test_failed'),
-        );
-      } else if (successCount < testResults.length) {
-        showGlobalNotification(
-          'warning',
-          `${t('settings:ocr.test_complete', { count: testResults.length })} (${successCount}/${testResults.length})`,
-        );
-      } else {
-        showGlobalNotification('success', t('settings:ocr.test_complete', { count: testResults.length }));
-      }
-    } catch (error: unknown) {
-      console.error('OCR 测试失败:', error);
-      showGlobalNotification('error', `${t('settings:ocr.error')}: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      setTesting(false);
-    }
-  }, [selectedImage, engineModels, t]);
-
-  // 清除选择
-  const handleClear = useCallback(() => {
-    setSelectedImage(null);
-    setImagePreview(null);
+  // 此 IPC 无中断协议，取消后结束界面等待并丢弃已发请求的结果和通知。
+  const cancelTest = useCallback(() => {
+    run.current.revision++;
+    run.current.pending = false;
+    setTesting(false);
     setResults([]);
   }, []);
 
+  useLayoutEffect(() => {
+    const state = run.current;
+    cancelTest();
+    return () => { state.revision++; };
+  }, [engineKey, thinkingEnabled, disabled, cancelTest]);
+
+  useLayoutEffect(() => {
+    const state = fileRead.current;
+    return () => {
+      state.revision++;
+      state.reader?.abort();
+    };
+  }, []);
+
+  const handleClear = () => {
+    fileRead.current.revision++;
+    fileRead.current.reader?.abort();
+    cancelTest();
+    setReading(false);
+    setImage(null);
+    requestAnimationFrame(() => uploadButton.current?.focus());
+  };
+
+  const handleFilesDropped = useCallback(async (files: File[]) => {
+    const file = files[0];
+    if (!file) return;
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+    const type = file.type.toLowerCase();
+    const heic = isHeicFile(file);
+    const knownMime = type && type !== 'application/octet-stream';
+    if (ext === 'pdf' || type === 'image/svg+xml' || ext === 'svg'
+      || (knownMime ? !FILE_TYPES.IMAGE.mimeTypes.includes(type) && !heic : !FILE_TYPES.IMAGE.extensions.includes(ext))) {
+      showGlobalNotification('warning', t('settings:ocr.select_image_warning'));
+      return;
+    }
+    if (!file.size) {
+      showGlobalNotification('warning', t('common:image_answer.read_failed'));
+      return;
+    }
+    const tooLarge = () => showGlobalNotification('warning', t('notes:upload.image_too_large', { limit: MAX_IMAGE_MB }));
+    if (file.size > MAX_IMAGE_BYTES) {
+      tooLarge();
+      return;
+    }
+
+    const state = fileRead.current;
+    const revision = ++state.revision;
+    state.reader?.abort();
+    cancelTest();
+    setReading(true);
+    const failed = () => {
+      if (revision !== state.revision) return;
+      setReading(false);
+      showGlobalNotification('error', t('common:image_answer.read_failed'));
+    };
+    try {
+      const source = heic ? await convertHeicToJpeg(file) : file;
+      if (revision !== state.revision) return;
+      if (source.size > MAX_IMAGE_BYTES) {
+        setReading(false);
+        tooLarge();
+        return;
+      }
+      const reader = new FileReader();
+      state.reader = reader;
+      reader.onerror = failed;
+      reader.onload = () => {
+        if (revision !== state.revision) return;
+        const src = reader.result;
+        if (typeof src !== 'string' || !src) return failed();
+        if (src.length > MAX_DATA_URL_LENGTH) {
+          setReading(false);
+          tooLarge();
+          return;
+        }
+        setImage({ src, revision });
+      };
+      reader.readAsDataURL(source);
+    } catch {
+      failed();
+    }
+  }, [cancelTest, t]);
+
+  const testError = (error: unknown) => {
+    if (error && typeof error === 'object' && 'error_type' in error && error.error_type === 'Conflict') {
+      return t('settings:ocr.test_target_changed');
+    }
+    const { code, message } = getErrorDetails(error);
+    const status = code || message;
+    if (status === '401' || status === '403') return t('settings:byok.errors.authFailed', { status });
+    if (code === 'ETIMEDOUT') return t('settings:byok.errors.networkTimeout');
+    if (code === 'ENETUNREACH' || /^(failed to fetch|fetch failed|offline)$/i.test(message ?? '')) {
+      return t('common:utils.errors.network_fetch_failed');
+    }
+    // 供应商的原始错误可能回显请求头、图片或密钥。
+    return t('settings:byok.errors.safeDetail');
+  };
+
+  const handleRunTest = async () => {
+    const state = run.current;
+    if (disabled || !image || reading || state.pending || !engineModels.length) return;
+    const revision = ++state.revision;
+    state.pending = true;
+    setTesting(true);
+    setResults([]);
+
+    const completed = await Promise.all(engineModels.map(async (model): Promise<TestResult> => {
+      const identity = {
+        configId: model.configId, isFree: model.isFree, engineType: model.engineType,
+        engineName: model.name?.trim() || model.model,
+      };
+      const failure = (error: string, elapsedMs = 0): TestResult => ({
+        ...identity, success: false, error, text: '', regions: [], elapsedMs,
+      });
+      try {
+        const result = await invoke<OcrTestResponse>('test_ocr_engine', {
+          request: {
+            imageBase64: image.src, engineType: model.engineType, configId: model.configId,
+            expected: { model: model.model, ...(model.vendorId && { vendorId: model.vendorId }) },
+          },
+        });
+        const elapsedMs = Number.isFinite(result?.elapsedMs) ? result.elapsedMs : 0;
+        if (result?.success !== true) return failure(testError(result?.error), elapsedMs);
+        if (typeof result.text !== 'string' || !result.text.trim()) {
+          return failure(t('quickAssistant:messages.ocr_empty'), elapsedMs);
+        }
+        const regions = Array.isArray(result.regions) ? result.regions.filter(region =>
+          typeof region?.text === 'string' && (region.bbox === null ||
+            (Array.isArray(region.bbox) && region.bbox.length === 4 && region.bbox.every(Number.isFinite)))) : [];
+        return { ...identity, text: result.text, regions, elapsedMs, success: true, error: null };
+      } catch (error) {
+        return failure(testError(error));
+      }
+    }));
+    if (revision !== state.revision) return;
+    state.pending = false;
+    setResults(completed);
+    setTesting(false);
+    const count = completed.length;
+    const succeeded = completed.filter(result => result.success).length;
+    if (!succeeded) showGlobalNotification('error', t('settings:status.test_failed'));
+    else if (succeeded < count) {
+      showGlobalNotification('warning', `${t('settings:ocr.test_complete', { count })} (${succeeded}/${count})`);
+    } else showGlobalNotification('success', t('settings:ocr.test_complete', { count }));
+  };
+
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4 [overflow-wrap:anywhere]">
       <input
         ref={clickInputRef}
         type="file"
@@ -198,41 +267,57 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
       <div className="flex items-center justify-between">
         <h3 className="text-base font-semibold text-foreground">{t('settings:ocr.test_title')}</h3>
         {onClose && (
-          <DsButton variant="ghost" size="sm" iconOnly onClick={onClose} className="[@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11" aria-label={t('settings:a11y.close')}>
+          <DsButton variant="ghost" size="sm" iconOnly onClick={() => { handleClear(); onClose(); }} aria-label={t('settings:a11y.close')}>
             <X size={16} />
           </DsButton>
         )}
       </div>
 
       {/* M9 fix: 使用 UnifiedDragDropZone 替代原生 input */}
-      {imagePreview ? (
+      {reading && (
+        <div className="flex items-center justify-center gap-2" role="status">
+          <CircleNotch size={14} className="animate-spin" />
+          {t('common:loading')}
+          <DsButton variant="ghost" size="sm" onClick={handleClear}>{t('common:cancel')}</DsButton>
+        </div>
+      )}
+      {image ? (
         <div className="border-2 border-dashed border-border rounded-lg p-4 space-y-3">
           <div className="relative">
             <img
-              src={imagePreview}
+              key={image.revision}
+              src={image.src}
+              onLoad={() => {
+                if (image.revision !== fileRead.current.revision) return;
+                setReading(false);
+              }}
+              onError={() => {
+                if (image.revision !== fileRead.current.revision) return;
+                handleClear();
+                showGlobalNotification('error', t('common:image_answer.read_failed'));
+              }}
               alt={t('settings:ocr.test_image')}
               className="max-h-48 mx-auto rounded-lg shadow-sm"
             />
-            <DsButton variant="ghost" size="icon" iconOnly onClick={handleClear} className="absolute top-2 right-2 !p-1 !rounded-full bg-foreground/60 text-background hover:bg-[var(--overlay-control-hover-strong)] [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11" aria-label={t('common:clear', { defaultValue: 'Clear' })}>
+            <DsButton variant="ghost" size="icon" iconOnly onClick={handleClear} className="absolute top-2 right-2 !p-1 !rounded-full bg-foreground/60 text-background hover:bg-[var(--overlay-control-hover-strong)]" aria-label={t('common:clear', { defaultValue: 'Clear' })}>
               <X size={14} />
             </DsButton>
           </div>
-          <div className="flex justify-center gap-2">
+          <div className="flex flex-wrap justify-center gap-2">
             <DsButton
               variant="outline"
               size="sm"
               onClick={() => clickInputRef.current?.click()}
-              className="[@media(pointer:coarse)]:!min-h-11"
             >
               <ImageIcon size={14} />
               {t('settings:ocr.change_image')}
             </DsButton>
             <DsButton
+              ref={startButton}
               onClick={handleRunTest}
-              disabled={testing || engineModels.length === 0}
+              disabled={disabled || reading || testing || engineModels.length === 0}
               size="sm"
               variant="primary"
-              className="[@media(pointer:coarse)]:!min-h-11"
             >
               {testing ? (
                 <>
@@ -246,6 +331,14 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
                 </>
               )}
             </DsButton>
+            {testing && (
+              <DsButton size="sm" variant="outline" onClick={() => {
+                cancelTest();
+                requestAnimationFrame(() => startButton.current?.focus());
+              }}>
+                {t('common:cancel')}
+              </DsButton>
+            )}
           </div>
         </div>
       ) : (
@@ -254,40 +347,42 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
           onFilesDropped={handleFilesDropped}
           acceptedFileTypes={[FILE_TYPES.IMAGE]}
           maxFiles={1}
-          maxFileSize={maxImageSize}
+          maxFileSize={MAX_IMAGE_BYTES}
           className="rounded-lg"
         >
-          <div
-            className="flex flex-col items-center justify-center py-8 cursor-pointer"
+          <DsButton
+            ref={uploadButton}
+            variant="ghost"
+            className="!h-auto w-full flex-col whitespace-normal py-8 text-center"
             onClick={() => clickInputRef.current?.click()}
           >
             <Upload size={32} className="text-muted-foreground mb-2" />
-            <p className="text-sm text-muted-foreground">{t('settings:ocr.upload_hint')}</p>
-            <p className="text-xs text-muted-foreground/70 mt-1">{t('settings:ocr.upload_formats')}</p>
-          </div>
+            <span className="text-sm text-muted-foreground">{t('settings:ocr.upload_hint')}</span>
+            <span className="text-xs text-muted-foreground">JPG · PNG · WebP · GIF · BMP · HEIC · ≤ {MAX_IMAGE_MB} MB</span>
+          </DsButton>
         </UnifiedDragDropZone>
       )}
 
       {/* 测试结果 */}
       {results.length > 0 && (
         <div className="space-y-3">
-          <h4 className="text-sm font-medium flex items-center gap-2">
+          <h4 role="status" className="text-sm font-medium flex items-center gap-2">
             <FileText size={14} />
             {t('settings:ocr.test_results')}
           </h4>
           
-          <div className="grid gap-3">
-            {results.map((result, index) => (
+          <div className="grid min-w-0 grid-cols-1 gap-3">
+            {results.map(result => (
               <div
-                key={`${result.engineType}-${index}`}
+                key={result.configId}
                 className={`
-                  border rounded-lg p-3
+                  min-w-0 border rounded-lg p-3
                   ${result.success ? 'border-border' : 'border-destructive/40 bg-destructive/5'}
                 `}
               >
                 {/* 引擎信息头 */}
-                <div className="flex items-center justify-between mb-2">
-                  <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     {result.success ? (
                       <CheckCircle size={16} className="text-success" />
                     ) : (
@@ -296,12 +391,7 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
                     <span className="font-medium text-sm">
                       {formatOcrEngineDisplayName(result.engineType, result.engineName, t)}
                     </span>
-                    {!engineModels[index]?.enabled && (
-                      <span className="text-xs px-1.5 py-0.5 bg-muted text-muted-foreground rounded">
-                        {t('settings:ocr.disabled')}
-                      </span>
-                    )}
-                    {engineModels[index]?.isFree && (
+                    {result.isFree && (
                       <span className="text-xs px-1.5 py-0.5 bg-success/10 text-success rounded">
                         {t('settings:ocr.free')}
                       </span>
@@ -316,7 +406,7 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
                 {result.success ? (
                   <>
                     {/* 识别统计 */}
-                    <div className="flex items-center gap-4 text-xs text-muted-foreground mb-2">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground mb-2">
                       <span className="flex items-center gap-1">
                         <FileText size={12} />
                         {result.text.length} {t('settings:ocr.chars')}
@@ -328,12 +418,12 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
                     </div>
                     
                     {/* 识别文本预览 */}
-                    <CustomScrollArea className="h-32 rounded bg-muted/50" viewportClassName="p-2">
-                      <pre className="text-xs whitespace-pre-wrap font-mono">
+                    <ScrollArea className="h-32 rounded bg-muted/50" viewportClassName="p-2">
+                      <pre className="text-xs whitespace-pre-wrap font-mono [overflow-wrap:anywhere]">
                         {result.text.slice(0, 500)}
                         {result.text.length > 500 && '...'}
                       </pre>
-                    </CustomScrollArea>
+                    </ScrollArea>
 
                     {/* 区域详情（可折叠） */}
                     {result.regions.length > 0 && result.regions.some(r => r.bbox) && (
@@ -341,7 +431,7 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
                         <summary className="text-xs text-muted-foreground cursor-pointer hover:text-foreground [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:inline-flex [@media(pointer:coarse)]:items-center">
                           {t('settings:ocr.view_regions')} {result.regions.filter(r => r.bbox).length} {t('settings:ocr.regions_count')}
                         </summary>
-                        <CustomScrollArea className="mt-2 h-40" viewportClassName="pr-1">
+                        <ScrollArea className="mt-2 h-40" viewportClassName="pr-1">
                           <div className="space-y-1">
                             {result.regions.filter(r => r.bbox).map((region, idx) => (
                             <div key={idx} className="text-xs bg-muted/30 rounded px-2 py-1">
@@ -352,7 +442,7 @@ export const OcrEngineTestPanel: React.FC<OcrEngineTestPanelProps> = ({
                             </div>
                             ))}
                           </div>
-                        </CustomScrollArea>
+                        </ScrollArea>
                       </details>
                     )}
                   </>

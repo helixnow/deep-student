@@ -12,6 +12,17 @@ function oldIso(days: number): string {
 }
 
 describe('memory evolution cycle', () => {
+  it('keeps newly imported and recently recalled facts searchable above the folder quota', async () => {
+    current = await setupMemoryHost();
+    const { host, db } = current;
+    const service = host.ctx.memory as unknown as MemoryServiceImpl;
+    for (let i = 0; i < 52; i++) service.write('学习记录', '第' + i + '项', '学习记录' + i, 'create');
+    const recalled = service.write('学习记录', '回顾', '十月考试', 'create');
+    db.run('UPDATE notes SET tags = ?1, updated_at = ?2 WHERE id = ?3',
+      [JSON.stringify(['_type:fact', '_last_hit:' + Date.now()]), oldIso(150), recalled.noteId]);
+    await service.spawnPostWriteMaintenance();
+    expect(db.pluck("SELECT count(*) FROM notes WHERE tags LIKE '%_archived%'")).toBe(0);
+  });
   it('demotes stale, promotes high-frequency and archives dormant memories', async () => {
     current = await setupMemoryHost();
     const { host, db } = current;

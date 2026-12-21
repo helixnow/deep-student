@@ -273,6 +273,8 @@ export interface SettleSprintSessionRequest {
   /** Presence time has its own local-midnight accounting and retry queue. */
   studyTimeSource?: 'presence';
   completedItems: SprintCompletedItemRecord[];
+  /** Items where the learner opened AI help, whether or not a prompt was sent. */
+  aiHelpItemIds?: string[];
   clientMindmapSignalsAfter?: ClientMindmapReciteSignal[] | null;
 }
 
@@ -289,7 +291,14 @@ export interface SprintSessionSettlement {
   /** Verified percentage-point delta: (after - before) * 100, e.g. +2.7 */
   readinessDeltaPctPoints: number | null;
   totalCompleted: number;
+  /** Absent on settlements recorded before item receipts were checked. */
+  unconfirmedCount?: number;
   passedCount: number;
+  /** Counts only confirmed items. Older receipts lack these breakdowns. */
+  firstRatingPassedCount?: number;
+  aiHelpOpenedCount?: number;
+  /** First-rating passes for items whose AI prompt was not displayed. */
+  firstRatingWithoutAiCount?: number;
   againCount: number;
   totalElapsedSeconds: number;
   studyTimeRecordedSeconds: number;

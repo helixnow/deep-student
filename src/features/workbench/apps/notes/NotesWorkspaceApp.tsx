@@ -22,7 +22,7 @@ import {
   type NotesWorkspaceCommandAction,
   type NotesWorkspaceCommandDetail,
 } from '@/command-palette/modules/notes.commands';
-import { publishNotesFindQuery, type NotesFindMatch } from '@/events/notesFindQuery';
+import { publishNotesFindQuery, type NotesFindMatch, type NotesFindQuery } from '@/events/notesFindQuery';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { useIsMobile } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -801,11 +801,13 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     }
   }, [pushNavHistory]);
 
-  const openResource = useCallback((rawRef: NotesWorkspaceResourceRef, title?: string) => {
+  const openResource = useCallback((rawRef: NotesWorkspaceResourceRef, title?: string, background = false) => {
     const ref = normalizeWorkspaceResourceRef(rawRef);
     if (!ref) return Promise.resolve();
-    setCourseBaseOpen(false);
-    setHasInteractiveTabOpen(true);
+    if (!background) {
+      setCourseBaseOpen(false);
+      setHasInteractiveTabOpen(true);
+    }
     const knownNode = resourcesRef.current.find((item) => item.id === ref.id);
     if (knownNode && !resourceUpdatedAtRef.current.has(ref.id)) {
       resourceUpdatedAtRef.current.set(ref.id, knownNode.updatedAt ?? 0);
@@ -823,6 +825,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
         ),
       }];
     });
+    if (background) return Promise.resolve();
     if (rightTabKeyRef.current === key) {
       focusedPaneRef.current = 'right';
       setFocusedPane('right');
@@ -1316,12 +1319,14 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     resourceUpdatedAtRef.current.set(result.value.id, result.value.updatedAt ?? Date.now());
     await loadResources({ blocking: false });
     await openResource({ type: 'note', id: result.value.id }, trimmed);
-  }, [contextualFolderId, loadResources, openResource, t]);
+    if (backlinksOverlay) closeBacklinks();
+  }, [backlinksOverlay, closeBacklinks, contextualFolderId, loadResources, openResource, t]);
 
   useEffect(() => {
     if (!isActive) return;
     return setWikilinkCreateContext({
       folderId: contextualFolderId,
+      onLinked: () => loadResources({ blocking: false }),
       onCreated: async (noteId, title) => {
         await loadResources({ blocking: false });
         await openResource({ type: 'note', id: noteId }, title);
@@ -1697,20 +1702,47 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     [recentSearchResources, resources, explorerOpen],
   );
 
+  // A background result must not steal focus. Hold its location locally until
+  // that tab is activated, and discard it if the tab is closed unseen.
+  const backgroundFinds = useRef(new Map<string, NotesFindQuery>());
+  useEffect(() => {
+    const pending = backgroundFinds.current;
+    for (const key of pending.keys()) {
+      if (!tabs.some(tab => tab.key === key)) pending.delete(key);
+    }
+    if (!isActive || !activeTab) return;
+    const request = pending.get(activeTab.key);
+    if (request) {
+      pending.delete(activeTab.key);
+      publishNotesFindQuery(request);
+    }
+  }, [activeTab, isActive, tabs]);
+
   const openWorkspaceSearchResult = useCallback(async (
     node: DstuNode,
-    context?: { mode: NotesSearchMode; query: string; match?: NotesFindMatch },
+    context?: { mode: NotesSearchMode; query: string; match?: NotesFindMatch; newTab?: boolean },
   ) => {
     const type = resourceType(node.type);
     if (!type) return;
-    await openResource({ type, id: node.id }, node.name);
+    const key = `${type}:${node.id}`;
+    const background = Boolean(context?.newTab && mainActiveTabRef.current
+      && mainActiveTabRef.current.key !== key && rightTabKeyRef.current !== key);
+    const request = type === 'note' && context?.mode === 'full-text' && context.query.trim()
+      ? { noteId: node.id, query: context.query, ...(context.match && { match: context.match, readFirst: true }) }
+      : undefined;
+    if (background && request) backgroundFinds.current.set(key, request);
+    else backgroundFinds.current.delete(key);
+    await openResource({ type, id: node.id }, node.name, background);
+    if (background) return;
     // 搜索可能从「文件」子屏进入：打开结果后一并收起子屏，直达编辑器
     if (sizeClassRef.current === 'compact') setExplorerOpen(false);
-    if (type === 'note' && context?.mode === 'full-text' && context.query.trim()) {
-      publishNotesFindQuery({ noteId: node.id, query: context.query,
-        ...(context.match && { match: context.match, readFirst: true }) });
-    }
+    if (request) publishNotesFindQuery(request);
   }, [openResource]);
+
+  const openLinkedNote = useCallback(async (node: DstuNode) => {
+    await openWorkspaceSearchResult(node);
+    if (backlinksOverlay) closeBacklinks();
+  }, [backlinksOverlay, closeBacklinks, openWorkspaceSearchResult]);
 
   const onWorkspaceCommand = useCallback((event: Event) => {
     const action = (event as CustomEvent<NotesWorkspaceCommandDetail>).detail?.action as NotesWorkspaceCommandAction | undefined;
@@ -1823,6 +1855,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
           window.dispatchEvent(
             new CustomEvent('notes:toggle-active-recall', {
               detail: {
+                windowId,
                 noteId: activeTabRef.current.id,
                 paneId: focusedPaneRef.current,
               },
@@ -1836,6 +1869,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
           window.dispatchEvent(
             new CustomEvent('notes:open-inline-copilot', {
               detail: {
+                windowId,
                 noteId: activeTabRef.current.id,
                 paneId: focusedPaneRef.current,
               },
@@ -2038,6 +2072,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
           .map((entry) => ({
             id: entry.id,
             title: entry.id === item.id ? previousName : entry.name,
+            path: entry.path,
           }));
         void syncWikiLinksAfterNoteRename({
           noteId: item.id,
@@ -2370,6 +2405,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
     const customEvent = new CustomEvent('notes:insert-wikilink', {
       cancelable: true,
       detail: {
+        windowId,
         noteId: currentNote.id,
         paneId: focusedPaneRef.current,
         targetId: payload.noteId,
@@ -2415,7 +2451,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
       right: splitTabRef.current?.id === currentNote.id ? cur.right + 1 : cur.right,
     }));
     await loadResources({ blocking: false });
-  }, [activeResource, loadResources, t]);
+  }, [activeResource, loadResources, t, windowId]);
 
   const handleOpenAmbientCompare = useCallback((item: AmbientRelatedMatch) => {
     void openResourceInRightSplit({ type: 'note', id: item.id }, item.title);
@@ -2742,9 +2778,9 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
                         onActiveTabChange={handleBacklinksActiveTabChange}
                         activeResource={activeResource}
                         notes={resourcesWithFavorites}
-                        onOpenResource={openWorkspaceSearchResult}
+                        onOpenResource={openLinkedNote}
                         onClose={closeBacklinks}
-                        hideCloseButton={sizeClass !== 'compact' && !focusMode}
+                        hideCloseButton={!backlinksOverlay && !focusMode}
                         onCreateFromUnresolved={createFromUnresolved}
                         onRefresh={() => { void loadResources({ blocking: false }); }}
                         outlineContent={(
@@ -2776,7 +2812,7 @@ export const NotesWorkspaceApp: React.FC<AppWindowProps> = ({
                                 activeResource={activeResource}
                                 notes={resourcesWithFavorites}
                                 requestedScope={graphScopeRequest}
-                                onOpenResource={openWorkspaceSearchResult}
+                                onOpenResource={openLinkedNote}
                               />
                             </React.Suspense>
                           </ErrorBoundary>

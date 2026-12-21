@@ -1,8 +1,11 @@
 import { create } from 'zustand';
+import { invoke } from '@tauri-apps/api/core';
 import { dispatchTypedEvent } from '@/events';
+import i18n from '@/i18n';
 import { groupCache, setGroupsCache } from '@/shared/study-space/groupCache';
 import type { SessionGroup } from '@/features/chat/types/group';
 import {
+  ALL_SPACES_FILTER_KEY,
   INBOX_FOLDER_ID,
   INBOX_SPACE_FILTER_KEY,
   INBOX_SPACE_ID,
@@ -21,7 +24,6 @@ import {
 import {
   addSpaceMount,
   getStudySpaceProfile,
-  listSpaceMounts,
   listStudySpaceProfiles,
   removeSpaceMount,
   synthesizeDefaultProfile,
@@ -32,35 +34,44 @@ export const ACTIVE_STUDY_SPACE_STORAGE_KEY = 'ds.studySpace.activeId.v1';
 
 export type StudySpaceViewFilter = 'all' | 'inbox' | string;
 
-let hydrationGeneration = 0;
+type MountUpdate = (mounts: StudySpaceMount[]) => StudySpaceMount[];
+interface PendingRead {
+  profileSaved: boolean;
+  rootFolderId?: string;
+  mountUpdates: MountUpdate[];
+}
+const pendingReads = new Map<string, PendingRead>();
 let inFlightHydrationFetch: {
-  signature: string;
-  promise: Promise<[StudySpaceProfile[], StudySpaceMount[]]>;
+  signature: string | null;
+  promise: Promise<void>;
 } | null = null;
 const inFlightSpaceRefresh = new Map<string, Promise<StudySpace | null>>();
 const removedSpaceIds = new Set<string>();
-const profileSaveGeneration = new Map<string, number>();
-const spaceRefreshGeneration = new Map<string, number>();
+const profileSaveGeneration = new Map<string, symbol>();
 
 export type StagedCreateSpaceProfileDraft = Omit<
   UpsertStudySpaceProfileInput,
   'spaceId' | 'rootFolderId'
 >;
 
+function normalizeActiveSpaceId(value: unknown): ActiveSpaceSelection {
+  const id = typeof value === 'string' ? value.trim() : '';
+  return !id || id === 'null' || id === 'ungrouped' || id === INBOX_FOLDER_ID ||
+    id === INBOX_SPACE_FILTER_KEY || id === ALL_SPACES_FILTER_KEY ? INBOX_SPACE_ID : id;
+}
+
 function readPersistedActiveSpaceId(): ActiveSpaceSelection {
   if (typeof window === 'undefined') return INBOX_SPACE_ID;
   try {
-    const raw = window.localStorage.getItem(ACTIVE_STUDY_SPACE_STORAGE_KEY);
-    if (
-      raw === null ||
-      raw === '' ||
-      raw === 'null' ||
-      raw === INBOX_SPACE_FILTER_KEY
-    ) {
-      return INBOX_SPACE_ID;
+    const raw = window.localStorage.getItem(ACTIVE_STUDY_SPACE_STORAGE_KEY)?.trim();
+    // Older workbench and sprint snapshots also accept a JSON string or { spaceId }.
+    if (raw?.startsWith('"') || raw?.startsWith('{')) {
+      const parsed: unknown = JSON.parse(raw);
+      return normalizeActiveSpaceId(
+        parsed && typeof parsed === 'object' && 'spaceId' in parsed ? parsed.spaceId : parsed,
+      );
     }
-    const trimmed = raw.trim();
-    return trimmed.length > 0 ? trimmed : INBOX_SPACE_ID;
+    return normalizeActiveSpaceId(raw);
   } catch {
     return INBOX_SPACE_ID;
   }
@@ -152,6 +163,127 @@ export interface StudySpaceStoreState {
   resetForTests: () => void;
 }
 
+function activeSpaceDetail(
+  state: StudySpaceStoreState,
+  fallbackGroup?: SessionGroup,
+): StudySpaceChangedEventDetail {
+  const spaceId = state.activeSpaceId;
+  const group = spaceId ? state.groupsById[spaceId] ?? fallbackGroup : undefined;
+  const profile = spaceId ? state.profilesBySpaceId[spaceId] : undefined;
+  return {
+    spaceId,
+    rootFolderId: spaceId === INBOX_SPACE_ID
+      ? INBOX_FOLDER_ID
+      : profile?.rootFolderId.trim() || (group && inferLegacyRootFolderId(group)) || '',
+    defaultDeckId: profile?.defaultDeckId ?? null,
+    targetRetention: profile?.targetRetention ?? STUDY_SPACE_DEFAULTS.targetRetention,
+    memoryScope: profile?.memoryScope ?? STUDY_SPACE_DEFAULTS.memoryScope,
+    workbenchLayoutPreset: profile?.workbenchLayoutPreset ?? STUDY_SPACE_DEFAULTS.workbenchLayoutPreset,
+  };
+}
+
+function notifyInboxFallback(previous: string): void {
+  // A different window may have explicitly chosen a different space since we opened.
+  if (readPersistedActiveSpaceId() === previous) writePersistedActiveSpaceId(INBOX_SPACE_ID);
+  const state = useStudySpaceStore.getState();
+  if (state.activeSpaceId === INBOX_SPACE_ID) {
+    dispatchTypedEvent(STUDY_SPACE_CHANGED_EVENT, activeSpaceDetail(state));
+  }
+}
+
+// A stale dialog can outlive an archive. The profile upsert revives soft-deleted
+// rows, so checking only after the write would already be too late.
+function writableSpaceId(value: string): string {
+  const id = normalizeActiveSpaceId(value);
+  if (!id || removedSpaceIds.has(id)) throw new Error(i18n.t('common:messages.error.not_found'));
+  return id;
+}
+
+function invalidateSpace(spaceId: string): void {
+  removedSpaceIds.add(spaceId);
+  pendingReads.delete(spaceId);
+  inFlightSpaceRefresh.delete(spaceId);
+  profileSaveGeneration.delete(spaceId);
+  if (inFlightHydrationFetch) inFlightHydrationFetch.signature = null;
+}
+
+// The host moves direct root mounts when a group changes folders. Nested
+// mounts stay in their original subfolders.
+function moveRootMounts(
+  id: string, rows: StudySpaceMount[], previous: string | undefined, next: string,
+): StudySpaceMount[] {
+  if (!previous || !next || previous === next) return rows;
+  const move: MountUpdate = (mounts) => mounts.map((mount) =>
+    mount.targetFolderId === previous ? { ...mount, targetFolderId: next } : mount,
+  );
+  const read = pendingReads.get(id);
+  if (read) {
+    read.rootFolderId = next;
+    read.mountUpdates.push(move);
+  }
+  return move(rows);
+}
+
+async function readMounts(spaceId?: string): Promise<StudySpaceMount[] | null> {
+  // The shared best-effort list helper turns a failed read into an authoritative [].
+  // Keep the previous bucket on failure, but do clear it on a real empty response.
+  try {
+    const rows = await invoke<StudySpaceMount[]>('vfs_space_mount_list', { spaceId });
+    return Array.isArray(rows) ? rows : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Only the newest read for a given space can publish. Replay confirmed local changes
+ * on that snapshot so a single add/remove never drops other, still-unread mounts. */
+async function readSpaces(ids: string[], singleId?: string): Promise<void> {
+  const reads = new Map<string, PendingRead>();
+  for (const id of ids) {
+    const read = { profileSaved: false, mountUpdates: [] };
+    reads.set(id, read);
+    pendingReads.set(id, read);
+    inFlightSpaceRefresh.delete(id);
+  }
+  const [profiles, mounts] = await Promise.all([
+    singleId
+      ? getStudySpaceProfile(singleId).then((profile) => profile ? [profile] : [])
+      : listStudySpaceProfiles(),
+    readMounts(singleId),
+  ]);
+  const profileMap = new Map(profiles.map((profile) => [profile.spaceId, profile]));
+  const mountMap = new Map<string, StudySpaceMount[]>();
+  for (const mount of mounts ?? []) {
+    if (!reads.has(mount.spaceId)) continue;
+    const bucket = mountMap.get(mount.spaceId) ?? [];
+    bucket.push(mount);
+    mountMap.set(mount.spaceId, bucket);
+  }
+  const state = useStudySpaceStore.getState();
+  const profilesBySpaceId = { ...state.profilesBySpaceId };
+  const mountsBySpaceId = { ...state.mountsBySpaceId };
+  let changed = false;
+  for (const [id, read] of reads) {
+    if (pendingReads.get(id) !== read) continue;
+    pendingReads.delete(id);
+    const group = state.groupsById[id];
+    if (!group) continue;
+    changed = true;
+    const existing = (read.profileSaved ? undefined : profileMap.get(id)) ?? profilesBySpaceId[id];
+    const profile = existing ?? synthesizeDefaultProfile(group);
+    const root = read.rootFolderId ?? (profile.rootFolderId || inferLegacyRootFolderId(group));
+    profilesBySpaceId[id] = root && root !== profile.rootFolderId
+      ? { ...profile, rootFolderId: root }
+      : profile;
+    if (mounts) {
+      mountsBySpaceId[id] = read.mountUpdates.reduce(
+        (rows, update) => update(rows), mountMap.get(id) ?? [],
+      );
+    }
+  }
+  if (changed) useStudySpaceStore.setState({ profilesBySpaceId, mountsBySpaceId });
+}
+
 export const useStudySpaceStore = create<StudySpaceStoreState>((set, get) => ({
   activeSpaceId: readPersistedActiveSpaceId(),
   viewFilter: 'all',
@@ -162,99 +294,50 @@ export const useStudySpaceStore = create<StudySpaceStoreState>((set, get) => ({
   stagedCreateProfileDraft: null,
 
   hydrateFromGroups: async (groups) => {
-    const generation = ++hydrationGeneration;
     const activeGroups = groups.filter((group) => group.persistStatus === 'active');
     setGroupsCache(activeGroups);
-    const nextGroupsById: Record<string, SessionGroup> = {};
+    const groupsById: Record<string, SessionGroup> = {};
     for (const group of activeGroups) {
-      nextGroupsById[group.id] = group;
+      groupsById[group.id] = group;
       removedSpaceIds.delete(group.id);
     }
     const before = get();
+    const profilesBySpaceId = { ...before.profilesBySpaceId };
+    const mountsBySpaceId = { ...before.mountsBySpaceId };
     for (const id of Object.keys(before.groupsById)) {
-      if (!nextGroupsById[id]) removedSpaceIds.add(id);
+      if (groupsById[id]) continue;
+      invalidateSpace(id);
+      delete profilesBySpaceId[id];
+      delete mountsBySpaceId[id];
     }
-    const profilesAtStart = before.profilesBySpaceId;
-    const mountsAtStart = before.mountsBySpaceId;
-    // Publish the authoritative group list before awaiting IPC. Local removals or edits
-    // made while the reads are in flight must not be replaced by this snapshot.
-    set({ loading: true, groupsById: nextGroupsById });
-    if (before.activeSpaceId !== INBOX_SPACE_ID && !nextGroupsById[before.activeSpaceId]) {
-      get().setActiveSpace(INBOX_SPACE_ID);
+    for (const group of groups) {
+      if (group.persistStatus !== 'active' && !groupsById[group.id]) invalidateSpace(group.id);
     }
-
-    // Coalesce concurrent startup hydration IPC pairs for the same active group snapshot
-    // while allowing a changed group set (e.g., archive/create) to supersede immediately.
-    const groupSignature = activeGroups
-      .map((group) => `${group.id}:${group.updatedAt}`)
-      .sort()
-      .join('|');
-    let fetchPromise = inFlightHydrationFetch?.signature === groupSignature
-      ? inFlightHydrationFetch.promise
-      : null;
-    if (!fetchPromise) {
-      const entry = {
-        signature: groupSignature,
-        promise: Promise.all([
-          listStudySpaceProfiles(),
-          listSpaceMounts({}),
-        ]).finally(() => {
-          if (inFlightHydrationFetch === entry) {
-            inFlightHydrationFetch = null;
-          }
-        }),
-      };
-      inFlightHydrationFetch = entry;
-      fetchPromise = entry.promise;
-    }
-
-    const [fetchedProfiles, fetchedMounts] = await fetchPromise;
-    if (generation !== hydrationGeneration) return;
-    const current = get();
-    const fetchedBySpaceId = new Map<string, StudySpaceProfile>();
-    for (const profile of fetchedProfiles) {
-      fetchedBySpaceId.set(profile.spaceId, profile);
-    }
-
-    const nextProfilesBySpaceId: Record<string, StudySpaceProfile> = {};
-    const nextMountsBySpaceId: Record<string, StudySpaceMount[]> = {};
-    for (const id of Object.keys(current.groupsById)) {
-      const group = current.groupsById[id]!;
-      const existing = current.profilesBySpaceId[id] !== profilesAtStart[id]
-        ? current.profilesBySpaceId[id]
-        : fetchedBySpaceId.get(id) ?? current.profilesBySpaceId[id];
-      const inferredRoot = inferLegacyRootFolderId(group) ?? '';
-      if (!existing) {
-        nextProfilesBySpaceId[id] = synthesizeDefaultProfile(group);
-      } else if (!existing.rootFolderId && inferredRoot) {
-        nextProfilesBySpaceId[id] = {
-          ...existing,
-          rootFolderId: inferredRoot,
-        };
-      } else {
-        nextProfilesBySpaceId[id] = existing;
-      }
-      nextMountsBySpaceId[id] = current.mountsBySpaceId[id] !== mountsAtStart[id]
-        ? (current.mountsBySpaceId[id] ?? [])
-        : [];
-    }
-
-    for (const mount of fetchedMounts) {
-      const sid = mount.spaceId;
-      if (!current.groupsById[sid]) continue;
-      if (current.mountsBySpaceId[sid] !== mountsAtStart[sid]) continue;
-      nextMountsBySpaceId[sid]!.push(mount);
-    }
-
+    const previous = before.activeSpaceId;
+    const fallback = previous !== null && !groupsById[previous];
+    // Publish the authoritative group list before awaiting IPC.
     set({
-      profilesBySpaceId: nextProfilesBySpaceId,
-      mountsBySpaceId: nextMountsBySpaceId,
-      loading: false,
+      loading: true, groupsById, profilesBySpaceId, mountsBySpaceId,
+      activeSpaceId: fallback ? INBOX_SPACE_ID : previous,
     });
+    if (fallback) notifyInboxFallback(previous);
+
+    const signature = activeGroups.map((group) => `${group.id}:${group.updatedAt}`).sort().join('|');
+    if (inFlightHydrationFetch?.signature === signature) return inFlightHydrationFetch.promise;
+    const entry = {
+      signature,
+      promise: readSpaces(Object.keys(groupsById)).finally(() => {
+        if (inFlightHydrationFetch !== entry) return;
+        inFlightHydrationFetch = null;
+        set({ loading: false });
+      }),
+    };
+    inFlightHydrationFetch = entry;
+    return entry.promise;
   },
 
   getStudySpace: (spaceId, group) => {
-    if (!spaceId) return null;
+    if (!spaceId || (group && group.id !== spaceId)) return null;
     const state = get();
     const resolvedGroup =
       group ?? state.groupsById[spaceId] ?? groupCache.get(spaceId);
@@ -267,91 +350,32 @@ export const useStudySpaceStore = create<StudySpaceStoreState>((set, get) => ({
   },
 
   refreshStudySpace: async (spaceId, group) => {
-    if (removedSpaceIds.has(spaceId)) return null;
+    if (!spaceId || removedSpaceIds.has(spaceId) || (group && group.id !== spaceId)) return null;
     if (!get().groupsById[spaceId] && group) get().upsertGroupInState(group);
     const pending = inFlightSpaceRefresh.get(spaceId);
     if (pending) return pending;
-    const generation = (spaceRefreshGeneration.get(spaceId) ?? 0) + 1;
-    spaceRefreshGeneration.set(spaceId, generation);
-    const before = get();
-    const task = (async (): Promise<StudySpace | null> => {
-      const [profile, mounts] = await Promise.all([
-        getStudySpaceProfile(spaceId),
-        listSpaceMounts({ spaceId }),
-      ]);
-      const current = get();
-      if (removedSpaceIds.has(spaceId) || !current.groupsById[spaceId]) return null;
-      if (spaceRefreshGeneration.get(spaceId) !== generation) return current.getStudySpace(spaceId);
-      set({
-        profilesBySpaceId: profile && current.profilesBySpaceId[spaceId] === before.profilesBySpaceId[spaceId]
-          ? { ...current.profilesBySpaceId, [spaceId]: profile } : current.profilesBySpaceId,
-        mountsBySpaceId: current.mountsBySpaceId[spaceId] === before.mountsBySpaceId[spaceId]
-          ? { ...current.mountsBySpaceId, [spaceId]: mounts } : current.mountsBySpaceId,
+    const task = readSpaces([spaceId], spaceId)
+      .then(() => get().getStudySpace(spaceId))
+      .finally(() => {
+        if (inFlightSpaceRefresh.get(spaceId) === task) inFlightSpaceRefresh.delete(spaceId);
       });
-      return get().getStudySpace(spaceId);
-    })().finally(() => {
-      if (inFlightSpaceRefresh.get(spaceId) === task) {
-        inFlightSpaceRefresh.delete(spaceId);
-      }
-    });
     inFlightSpaceRefresh.set(spaceId, task);
     return task;
   },
 
   setActiveSpace: (spaceId, _options) => {
-    const normalizedId: ActiveSpaceSelection =
-      typeof spaceId === 'string' && spaceId.trim().length > 0 &&
-      spaceId !== INBOX_FOLDER_ID && spaceId !== INBOX_SPACE_FILTER_KEY && spaceId !== 'ungrouped'
-        ? spaceId.trim()
-        : INBOX_SPACE_ID;
-
+    const normalizedId = normalizeActiveSpaceId(spaceId);
+    if (normalizedId && removedSpaceIds.has(normalizedId)) return;
     if (get().activeSpaceId !== normalizedId) set({ activeSpaceId: normalizedId });
-    writePersistedActiveSpaceId(normalizedId);
-
     const state = get();
-    if (normalizedId !== null) {
-      const knownGroup = state.groupsById[normalizedId];
-      if (knownGroup && !groupCache.get(normalizedId)) {
-        const allGroups = Object.values(state.groupsById);
-        if (allGroups.length > 0) {
-          setGroupsCache(allGroups);
-        }
-      }
+    if (state.activeSpaceId !== normalizedId) return;
+    writePersistedActiveSpaceId(normalizedId);
+    if (normalizedId && state.groupsById[normalizedId] && !groupCache.has(normalizedId)) {
+      groupCache.set(normalizedId, state.groupsById[normalizedId]);
     }
-
-    const detail: StudySpaceChangedEventDetail = (() => {
-      if (normalizedId === null) {
-        return {
-          spaceId: INBOX_SPACE_ID,
-          rootFolderId: INBOX_FOLDER_ID,
-          defaultDeckId: null,
-          targetRetention: STUDY_SPACE_DEFAULTS.targetRetention,
-          memoryScope: STUDY_SPACE_DEFAULTS.memoryScope,
-          workbenchLayoutPreset: STUDY_SPACE_DEFAULTS.workbenchLayoutPreset,
-        };
-      }
-      const group = state.groupsById[normalizedId] ?? groupCache.get(normalizedId);
-      const profile = state.profilesBySpaceId[normalizedId];
-      const rootFolderId =
-        profile?.rootFolderId ||
-        (group ? inferLegacyRootFolderId(group) : null) ||
-        '';
-      return {
-        spaceId: normalizedId,
-        rootFolderId,
-        defaultDeckId: profile?.defaultDeckId ?? null,
-        targetRetention:
-          profile?.targetRetention ?? STUDY_SPACE_DEFAULTS.targetRetention,
-        memoryScope: profile?.memoryScope ?? STUDY_SPACE_DEFAULTS.memoryScope,
-        workbenchLayoutPreset:
-          profile?.workbenchLayoutPreset ??
-          STUDY_SPACE_DEFAULTS.workbenchLayoutPreset,
-      };
-    })();
-
-    // WorkbenchDesktop is the sole layout owner; do not race its snapshot restore
-    // with a second preset applier after dispatching this event.
-    dispatchTypedEvent(STUDY_SPACE_CHANGED_EVENT, detail);
+    // WorkbenchDesktop is the sole layout owner.
+    const cached = normalizedId ? groupCache.get(normalizedId) : undefined;
+    dispatchTypedEvent(STUDY_SPACE_CHANGED_EVENT, activeSpaceDetail(state, cached));
   },
 
   setViewFilter: (viewFilter) => {
@@ -380,7 +404,8 @@ export const useStudySpaceStore = create<StudySpaceStoreState>((set, get) => ({
     set((state) => {
       const nextGroupsById = { ...state.groupsById, [group.id]: group };
       const existingProfile = state.profilesBySpaceId[group.id];
-      const inferredRoot = inferLegacyRootFolderId(group) ?? '';
+      const inferredRoot = group.rootFolderId?.trim() || existingProfile?.rootFolderId ||
+        inferLegacyRootFolderId(group) || '';
       const nextProfile = existingProfile
         ? inferredRoot && existingProfile.rootFolderId !== inferredRoot
           ? { ...existingProfile, rootFolderId: inferredRoot }
@@ -394,14 +419,18 @@ export const useStudySpaceStore = create<StudySpaceStoreState>((set, get) => ({
         },
         mountsBySpaceId: {
           ...state.mountsBySpaceId,
-          [group.id]: state.mountsBySpaceId[group.id] ?? [],
+          [group.id]: moveRootMounts(
+            group.id, state.mountsBySpaceId[group.id] ?? [],
+            existingProfile?.rootFolderId ?? state.groupsById[group.id]?.rootFolderId ?? undefined,
+            nextProfile.rootFolderId,
+          ),
         },
       };
     });
   },
 
   removeGroupFromState: (spaceId) => {
-    removedSpaceIds.add(spaceId);
+    invalidateSpace(spaceId);
     groupCache.delete(spaceId);
     const wasActive = get().activeSpaceId === spaceId;
     set((state) => {
@@ -410,9 +439,6 @@ export const useStudySpaceStore = create<StudySpaceStoreState>((set, get) => ({
       const { [spaceId]: _m, ...nextMountsBySpaceId } = state.mountsBySpaceId;
       const nextActiveSpaceId =
         state.activeSpaceId === spaceId ? INBOX_SPACE_ID : state.activeSpaceId;
-      if (state.activeSpaceId === spaceId) {
-        writePersistedActiveSpaceId(INBOX_SPACE_ID);
-      }
       return {
         groupsById: nextGroupsById,
         profilesBySpaceId: nextProfilesBySpaceId,
@@ -420,19 +446,20 @@ export const useStudySpaceStore = create<StudySpaceStoreState>((set, get) => ({
         activeSpaceId: nextActiveSpaceId,
       };
     });
-    if (wasActive) get().setActiveSpace(INBOX_SPACE_ID);
+    if (wasActive) notifyInboxFallback(spaceId);
   },
 
   saveSpaceProfile: async (input) => {
-    const generation = (profileSaveGeneration.get(input.spaceId) ?? 0) + 1;
-    profileSaveGeneration.set(input.spaceId, generation);
-    const existing = get().profilesBySpaceId[input.spaceId];
+    const spaceId = writableSpaceId(input.spaceId);
+    const generation = Symbol();
+    profileSaveGeneration.set(spaceId, generation);
+    const existing = get().profilesBySpaceId[spaceId];
     const effectiveRootFolderId =
       input.rootFolderId.trim() ||
       existing?.rootFolderId ||
       (() => {
         const group =
-          get().groupsById[input.spaceId] ?? groupCache.get(input.spaceId);
+          get().groupsById[spaceId] ?? groupCache.get(spaceId);
         return group ? inferLegacyRootFolderId(group) ?? '' : '';
       })();
 
@@ -440,71 +467,71 @@ export const useStudySpaceStore = create<StudySpaceStoreState>((set, get) => ({
       ...input,
       rootFolderId: effectiveRootFolderId,
     });
-    if (removedSpaceIds.has(input.spaceId) || profileSaveGeneration.get(input.spaceId) !== generation) return saved;
-    set((state) => ({
-      profilesBySpaceId: {
-        ...state.profilesBySpaceId,
-        [saved.spaceId]: saved,
-      },
-    }));
+    if (removedSpaceIds.has(spaceId) || profileSaveGeneration.get(spaceId) !== generation) return saved;
+    const read = pendingReads.get(saved.spaceId);
+    if (read) read.profileSaved = true;
+    set((state) => {
+      const rows = state.mountsBySpaceId[saved.spaceId] ?? [];
+      const moved = moveRootMounts(
+        saved.spaceId, rows, state.profilesBySpaceId[saved.spaceId]?.rootFolderId, saved.rootFolderId,
+      );
+      return {
+        profilesBySpaceId: { ...state.profilesBySpaceId, [saved.spaceId]: saved },
+        mountsBySpaceId: moved === rows
+          ? state.mountsBySpaceId : { ...state.mountsBySpaceId, [saved.spaceId]: moved },
+      };
+    });
     return saved;
   },
 
   mountItemToSpace: async (input) => {
+    const spaceId = writableSpaceId(input.spaceId);
     const created = await addSpaceMount(input);
-    if (removedSpaceIds.has(input.spaceId)) return created;
-    set((state) => {
-      const current = state.mountsBySpaceId[created.spaceId] ?? [];
-      const deduplicated = current.filter(
-        (m) =>
-          m.id !== created.id &&
-          !(
-            m.targetFolderId === created.targetFolderId &&
-            m.itemType === created.itemType &&
-            m.itemId === created.itemId
-          ),
-      );
-      return {
-        mountsBySpaceId: {
-          ...state.mountsBySpaceId,
-          [created.spaceId]: [...deduplicated, created],
-        },
-      };
-    });
+    if (removedSpaceIds.has(spaceId)) return created;
+    const add: MountUpdate = (rows) => [
+      ...rows.filter((mount) => mount.id !== created.id && !(
+        mount.targetFolderId === created.targetFolderId &&
+        mount.itemType === created.itemType && mount.itemId === created.itemId
+      )),
+      created,
+    ];
+    pendingReads.get(created.spaceId)?.mountUpdates.push(add);
+    set((state) => ({
+      mountsBySpaceId: {
+        ...state.mountsBySpaceId,
+        [created.spaceId]: add(state.mountsBySpaceId[created.spaceId] ?? []),
+      },
+    }));
     return created;
   },
 
   unmountItemFromSpace: async (spaceId, input) => {
+    if (spaceId) writableSpaceId(spaceId);
     await removeSpaceMount(input);
     if (removedSpaceIds.has(spaceId)) return;
-    set((state) => {
-      const nextMountsBySpaceId = { ...state.mountsBySpaceId };
-      // Learning Hub may know only the mount ID before the spaces are hydrated.
-      // Remove it from every known bucket rather than writing an empty-space bucket.
-      for (const id of spaceId ? [spaceId] : Object.keys(nextMountsBySpaceId)) {
-        nextMountsBySpaceId[id] = (nextMountsBySpaceId[id] ?? []).filter((mount) => {
-          if (input.mountId && mount.id === input.mountId) return false;
-          if (
-            input.targetFolderId && input.itemType && input.itemId &&
-            mount.targetFolderId === input.targetFolderId &&
-            mount.itemType === input.itemType && mount.itemId === input.itemId
-          ) return false;
-          return true;
-        });
-      }
-      return {
-        mountsBySpaceId: nextMountsBySpaceId,
-      };
-    });
+    const remove: MountUpdate = (rows) => rows.filter((mount) => input.mountId
+      ? mount.id !== input.mountId
+      : mount.targetFolderId !== input.targetFolderId ||
+        mount.itemType !== input.itemType || mount.itemId !== input.itemId,
+    );
+    // Learning Hub can have a mount ID before it knows the owning space.
+    for (const [id, read] of pendingReads) {
+      if (!spaceId || id === spaceId) read.mountUpdates.push(remove);
+    }
+    const mountsBySpaceId = { ...get().mountsBySpaceId };
+    for (const id of spaceId ? [spaceId] : Object.keys(mountsBySpaceId)) {
+      const rows = mountsBySpaceId[id];
+      if (rows) mountsBySpaceId[id] = remove(rows);
+    }
+    set({ mountsBySpaceId });
   },
 
   resetForTests: () => {
-    hydrationGeneration += 1;
+    pendingReads.clear();
     inFlightHydrationFetch = null;
     inFlightSpaceRefresh.clear();
     removedSpaceIds.clear();
     profileSaveGeneration.clear();
-    spaceRefreshGeneration.clear();
     groupCache.clear();
     writePersistedActiveSpaceId(INBOX_SPACE_ID);
     set({
@@ -518,6 +545,22 @@ export const useStudySpaceStore = create<StudySpaceStoreState>((set, get) => ({
     });
   },
 }));
+
+// The initial selection may precede its deck, retention or memory settings. Keep
+// consumers in this window current without persisting another window's selection.
+useStudySpaceStore.subscribe((state, before) => {
+  const id = state.activeSpaceId;
+  if (!id || id !== before.activeSpaceId ||
+    (state.profilesBySpaceId[id] === before.profilesBySpaceId[id] &&
+      state.groupsById[id] === before.groupsById[id])) return;
+  const previous = activeSpaceDetail(before);
+  const next = activeSpaceDetail(state);
+  if (previous.rootFolderId !== next.rootFolderId || previous.defaultDeckId !== next.defaultDeckId ||
+    previous.targetRetention !== next.targetRetention || previous.memoryScope !== next.memoryScope ||
+    previous.workbenchLayoutPreset !== next.workbenchLayoutPreset) {
+    dispatchTypedEvent(STUDY_SPACE_CHANGED_EVENT, next);
+  }
+});
 
 export function resetStudySpaceStoreForTests(): void {
   useStudySpaceStore.getState().resetForTests();

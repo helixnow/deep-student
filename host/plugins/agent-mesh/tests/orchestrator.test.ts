@@ -1035,6 +1035,47 @@ describe('external CLI session ownership', () => {
     }
   });
 
+  it('sends one interrupt per live turn when the global hook and workbench stop overlap', async () => {
+    let ready!: () => void;
+    let release!: () => void;
+    const active = new Promise<void>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const { mesh, cli } = setup(async function* () {
+      yield { type: 'approval_requested', requestId: 'one', toolName: 'Read' };
+      ready();
+      await hold;
+    });
+    const { chatSessionId } = request;
+    try {
+      mesh.swarm.startSession({ chatSessionId, title: 'practice', goal: 'review', members: [request] });
+      const { threadId } = await mesh.startTurn({ ...request, awaitCompletion: false });
+      await active;
+      expect(mesh.cancelForEmergencyStop('user_emergency_stop')).toBe(1);
+      const result = await mesh.swarmControl({ chatSessionId, action: 'emergency_stop_all' });
+      expect(result).toMatchObject({ session: { status: 'paused' }, interruptedThreadIds: [threadId] });
+      expect(cli.interruptedThreads.map((entry) => entry.threadId)).toEqual([threadId]);
+      release();
+      await mesh.waitForThreadIdle(threadId);
+      expect(mesh.storage.getThread(threadId)?.status).toBe('stopped');
+    } finally {
+      release();
+      await mesh.dispose();
+    }
+  });
+
+  it('reports the exact thread that was taken over and rejects stale thread handles', async () => {
+    const { mesh } = setup();
+    try {
+      const { threadId } = await mesh.startTurn(request);
+      const target = { chatSessionId: request.chatSessionId, threadId, humanControlled: true };
+      await expect(mesh.setHumanControlled(target)).resolves.toMatchObject(target);
+      await expect(mesh.setHumanControlled({ ...target, threadId: 'missing' })).rejects.toThrow();
+      expect(mesh.storage.getThread(threadId)?.humanControlled).toBe(true);
+    } finally {
+      await mesh.dispose();
+    }
+  });
+
   it('refuses to steer, stop or take control of another chat’s thread', async () => {
     const { mesh, cli } = setup();
     try {

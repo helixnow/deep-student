@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const layout = vi.hoisted(() => ({ scrollHeight: 400, clientHeight: 400 }));
 
 vi.mock('@/components/custom-scroll-area', () => ({
-  CustomScrollArea: ({ viewportRef, children, ...props }: {
+  CustomScrollArea: ({ viewportRef, viewportProps, children, ...props }: {
     viewportRef: (element: HTMLDivElement | null) => void;
+    viewportProps?: React.HTMLAttributes<HTMLDivElement>;
     children: React.ReactNode;
   }) => {
     const ref = React.useCallback((element: HTMLDivElement | null) => {
@@ -18,7 +19,7 @@ vi.mock('@/components/custom-scroll-area', () => ({
       }
       viewportRef(element);
     }, [viewportRef]);
-    return <div {...props}><div ref={ref} data-testid="review-viewport">{children}</div></div>;
+    return <div {...props}><div ref={ref} data-testid="review-viewport" {...viewportProps}>{children}</div></div>;
   },
 }));
 vi.mock('@/components/anki/AnkiTemplateCardFace', () => ({
@@ -61,7 +62,7 @@ const swipe: UseSwipeRatingResult = {
   state: { dx: 0, dy: 0, dragging: false, direction: null, progress: 0, flyout: null },
   reset: vi.fn(),
   handlers: {
-    onPointerDown: vi.fn(), onPointerMove: vi.fn(), onPointerUp: vi.fn(),
+    onPointerDownCapture: vi.fn(), onPointerDown: vi.fn(), onPointerMove: vi.fn(), onPointerUp: vi.fn(),
     onPointerCancel: vi.fn(), onClickCapture: vi.fn(),
   },
 };
@@ -95,15 +96,19 @@ afterEach(() => vi.unstubAllGlobals());
 describe('ReviewCardSurface scroll gestures', () => {
   it('lets vertical touch scrolling take over when the iframe grows after the first measurement', () => {
     const { container } = renderSurface();
+    const viewport = screen.getByTestId('review-viewport');
     expect(stage(container).style.touchAction).toBe('none');
+    expect(viewport.style.touchAction).toBe('none');
     layout.scrollHeight = 1600;
     const content = container.querySelector('.wb-fc-card-content')!;
     act(() => ControlledResizeObserver.resize(content));
     expect(stage(container).style.touchAction).toBe('pan-y');
+    expect(viewport.style.touchAction).toBe('pan-y');
 
     layout.scrollHeight = 400;
     act(() => ControlledResizeObserver.resize(content));
     expect(stage(container).style.touchAction).toBe('none');
+    expect(viewport.style.touchAction).toBe('none');
   });
 
   it('remeasures when the viewport changes size and disconnects the observers on unmount', () => {

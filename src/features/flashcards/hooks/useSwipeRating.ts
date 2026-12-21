@@ -66,6 +66,7 @@ export interface UseSwipeRatingResult {
   /** 强制复位（评分失败等场景把飞出的卡片拉回来） */
   reset: () => void;
   handlers: {
+    onPointerDownCapture: React.PointerEventHandler<HTMLElement>;
     onPointerDown: React.PointerEventHandler<HTMLElement>;
     onPointerMove: React.PointerEventHandler<HTMLElement>;
     onPointerUp: React.PointerEventHandler<HTMLElement>;
@@ -115,23 +116,38 @@ export function useSwipeRating({
     if (!enabled && gestureRef.current.pointerId !== null) reset();
   }, [enabled, reset]);
 
+  // Touch swipes can end without a click. Even on the next question's front,
+  // a new pointer press ends suppression of the previous gesture's click.
+  const onPointerDownCapture = React.useCallback(() => {
+    gestureRef.current.suppressClick = false;
+  }, []);
+
   const onPointerDown = React.useCallback<React.PointerEventHandler<HTMLElement>>((event) => {
     if (!enabled) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     // 滚动条自己管理指针捕获；冒泡到舞台的拖动不能被当成滑动评分。
     if (event.target instanceof Element && event.target.closest('.os-scrollbar')) return;
     const gesture = gestureRef.current;
-    if (gesture.pointerId !== null) return;
-    gesture.suppressClick = false;
+    // A pinch or a second finger must not finish the first finger's rating.
+    if ((gesture.pointerId !== null && gesture.pointerId !== event.pointerId)
+      || (event.pointerType === 'touch' && event.isPrimary === false)) {
+      reset();
+      return;
+    }
     gesture.pointerId = event.pointerId;
     gesture.startX = event.clientX;
     gesture.startY = event.clientY;
     gesture.moved = false;
-  }, [enabled]);
+  }, [enabled, reset]);
 
   const onPointerMove = React.useCallback<React.PointerEventHandler<HTMLElement>>((event) => {
     const gesture = gestureRef.current;
     if (gesture.pointerId !== event.pointerId) return;
+    // The mouse may leave the stage before it crosses the capture threshold.
+    if (event.pointerType === 'mouse' && event.buttons === 0) {
+      reset();
+      return;
+    }
     const dx = event.clientX - gesture.startX;
     const dy = event.clientY - gesture.startY;
     if (!gesture.moved) {
@@ -150,7 +166,7 @@ export function useSwipeRating({
       progress: Math.min(dominant / threshold, 1),
       flyout: null,
     });
-  }, [threshold]);
+  }, [threshold, reset]);
 
   const finishGesture = React.useCallback((event: React.PointerEvent<HTMLElement>, cancelled: boolean) => {
     const gesture = gestureRef.current;
@@ -201,6 +217,6 @@ export function useSwipeRating({
   return {
     state,
     reset,
-    handlers: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onClickCapture },
+    handlers: { onPointerDownCapture, onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onClickCapture },
   };
 }

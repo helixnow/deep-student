@@ -32,7 +32,9 @@ export async function cancelStreaming(taskId: string): Promise<void> {
 }
 
 /** `clear_cancel_sender`。 */
-export async function clearCancelSender(taskId: string): Promise<void> {
+export async function clearCancelSender(taskId: string, owner?: AbortSignal): Promise<void> {
+  // 暂停后可立即继续。旧流的 finally 只能清理自己注册的通道。
+  if (owner && CANCEL_CONTROLLERS.get(taskId)?.signal !== owner) return;
   CANCEL_CONTROLLERS.delete(taskId);
 }
 

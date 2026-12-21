@@ -31,6 +31,9 @@ import {
   type MeshToolCallItem,
   type PeerExchangeRecord,
   approvalDelivered,
+  interruptDelivered,
+  takeoverDelivered,
+  type InterruptReceipt,
   type ApprovalReceipt,
   type RespondApprovalRequest,
   type RevertCheckpointRequest,
@@ -45,7 +48,8 @@ import {
   type SwarmSessionState,
   type WorkspaceBinding,
 } from './types';
-import { useAgentMeshStore } from './store/useAgentMeshStore';
+import { selectSessionThreads, useAgentMeshStore } from './store/useAgentMeshStore';
+import { createSnapshotReader, isObsoleteSwarm, mergeSnapshotThreads, setSnapshotIssue } from './sessionSnapshot';
 
 export type GenericAgentMeshHostCaller = (
   method: keyof AgentMeshHostBridge,
@@ -53,6 +57,7 @@ export type GenericAgentMeshHostCaller = (
 ) => Promise<unknown>;
 
 let activeBridge: AgentMeshHostBridge | null = null;
+let snapshotReader: ReturnType<typeof createSnapshotReader> | undefined;
 let optimisticThreadSeq = 0;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -468,11 +473,13 @@ function normalizeHostSessionSnapshot(
   if (!rec) return null;
   const chatSessionId = String(rec.chatSessionId ?? fallbackSessionId).trim();
   if (!chatSessionId) return null;
+  const swarm = rec.swarm !== undefined ? normalizeHostSwarmState(rec.swarm, chatSessionId) : undefined;
+  const previousSwarm = useAgentMeshStore.getState().swarmBySession[chatSessionId];
   if (Array.isArray(rec.agents)) {
     const normalizedAgents = rec.agents
       .map(normalizeHostDetectedAgent)
       .filter((a): a is DetectedMeshAgent => a !== null);
-    if (normalizedAgents.length > 0) {
+    if (!rec.agents.length || normalizedAgents.length > 0) {
       useAgentMeshStore.getState().setAgents(normalizedAgents);
     }
   }
@@ -485,7 +492,7 @@ function normalizeHostSessionSnapshot(
     threads: Array.isArray(rec.threads)
       ? rec.threads
           .map(normalizeHostThreadState)
-          .filter((t): t is MeshThreadState => t !== null)
+          .filter((t): t is MeshThreadState => t?.chatSessionId === chatSessionId)
       : undefined,
     peerExchanges: Array.isArray(rec.peerExchanges)
       ? rec.peerExchanges
@@ -502,10 +509,8 @@ function normalizeHostSessionSnapshot(
           .map(normalizeHostLease)
           .filter((l): l is MeshFileLease => l !== null)
       : undefined,
-    swarm:
-      rec.swarm !== undefined
-        ? normalizeHostSwarmState(rec.swarm, chatSessionId)
-        : undefined,
+    swarm: swarm && (swarm.chatSessionId !== chatSessionId || isObsoleteSwarm(previousSwarm, swarm))
+      ? undefined : swarm,
   };
 }
 
@@ -521,7 +526,7 @@ function adaptHostCallerToBridge(
       setWorkspaceBinding: (input) => call('setWorkspaceBinding', input) as Promise<WorkspaceBinding | null>,
       startTurn: (input) => call('startTurn', input) as ReturnType<NonNullable<AgentMeshHostBridge['startTurn']>>,
       steerTurn: (input) => call('steerTurn', input) as Promise<{ ok?: boolean } | void>,
-      interruptTurn: (input) => call('interruptTurn', input) as Promise<{ ok?: boolean } | void>,
+      interruptTurn: (input) => call('interruptTurn', input) as Promise<InterruptReceipt>,
       respondApproval: (input) => call('respondApproval', input) as Promise<ApprovalReceipt>,
       setHumanControlled: (input) => call('setHumanControlled', input) as Promise<{ ok?: boolean } | void>,
       getSessionSnapshot: (sid) => call('getSessionSnapshot', sid) as Promise<AgentMeshSessionSnapshot | null>,
@@ -545,13 +550,20 @@ function adaptHostCallerToBridge(
  */
 export function registerAgentMeshHostBridge(
   bridge: AgentMeshHostBridge | GenericAgentMeshHostCaller | null,
+  sharedReader?: ReturnType<typeof createSnapshotReader>,
 ): () => void {
   const adapted = adaptHostCallerToBridge(bridge);
+  snapshotReader?.dispose();
+  snapshotReader = sharedReader ?? (adapted?.getSessionSnapshot
+    ? createSnapshotReader(adapted.getSessionSnapshot.bind(adapted), prepareInlineSnapshot)
+    : undefined);
   activeBridge = adapted;
   useAgentMeshStore.getState().setHostBridgeConnected(Boolean(adapted));
 
   return () => {
     if (activeBridge === adapted) {
+      snapshotReader?.dispose();
+      snapshotReader = undefined;
       activeBridge = null;
       useAgentMeshStore.getState().setHostBridgeConnected(false);
     }
@@ -717,66 +729,81 @@ export async function steerTurn(input: SteerExternalTurnRequest): Promise<boolea
 }
 
 export async function interruptTurn(input: InterruptExternalTurnRequest): Promise<boolean> {
-  if (!activeBridge?.interruptTurn) {
-    useAgentMeshStore.getState().patchThread(input.threadId, {
-      status: 'stopped',
-      pendingApproval: null,
-    });
-    return false;
-  }
-  await activeBridge.interruptTurn(input);
+  const bridge = activeBridge;
+  const current = () => useAgentMeshStore.getState().threads[input.threadId];
+  const prior = current();
+  if (!bridge?.interruptTurn || (prior && input.chatSessionId && prior.chatSessionId !== input.chatSessionId)) return false;
+  const receipt = await bridge.interruptTurn(input);
+  if (!interruptDelivered(receipt, input.threadId)) return false;
+  if (bridge !== activeBridge || !prior || current() !== prior) return true;
   useAgentMeshStore.getState().patchThread(input.threadId, {
     status: 'stopped',
     pendingApproval: null,
+    childSubagents: [],
+    activeBgTaskCount: 0,
   });
   return true;
 }
 
 export async function respondApproval(input: RespondApprovalRequest): Promise<boolean> {
   const { threadId, requestId, decision } = input;
-  const pending = useAgentMeshStore.getState().threads[threadId]?.pendingApproval;
+  const current = () => useAgentMeshStore.getState().threads[threadId]?.pendingApproval;
+  const pending = current();
+  const bridge = activeBridge;
   // The standalone composer can be given an approval directly, without a store projection.
-  if (!activeBridge?.respondApproval || (pending && pending.requestId !== requestId)) return false;
-  const receipt = await activeBridge.respondApproval(input);
+  if (!bridge?.respondApproval || (pending && pending.requestId !== requestId)) return false;
+  const receipt = await bridge.respondApproval(input);
   if (!approvalDelivered(receipt, threadId)) return false;
-  // The event projector ignores this receipt if a newer request has arrived in the meantime.
+  // The next prompt may reuse the same request ID with a different target.
+  if (bridge !== activeBridge || current() !== pending) return true;
   applyAgentMeshBackendEvent({ type: 'approval_resolved', threadId, requestId, decision });
   return true;
 }
 
 export async function setHumanControlled(input: SetHumanControlledRequest): Promise<boolean> {
-  const prevHumanControlled = useAgentMeshStore.getState().threads[input.threadId]?.humanControlled;
-  useAgentMeshStore.getState().patchThread(input.threadId, {
-    humanControlled: input.humanControlled,
-  });
-  if (!activeBridge?.setHumanControlled) {
-    return false;
+  const bridge = activeBridge;
+  const current = () => useAgentMeshStore.getState().threads[input.threadId];
+  const prior = current();
+  if (!bridge?.setHumanControlled || (prior && input.chatSessionId && prior.chatSessionId !== input.chatSessionId)) return false;
+  const target = { ...input, chatSessionId: input.chatSessionId ?? prior?.chatSessionId };
+  const receipt = await bridge.setHumanControlled(target);
+  if (!takeoverDelivered(receipt, { ...target, rosterName: prior?.rosterName })) return false;
+  if (bridge === activeBridge && prior && current() === prior) {
+    useAgentMeshStore.getState().patchThread(input.threadId, { humanControlled: input.humanControlled });
   }
-  try {
-    await activeBridge.setHumanControlled(input);
-    return true;
-  } catch (err) {
-    if (prevHumanControlled !== undefined) {
-      useAgentMeshStore.getState().patchThread(input.threadId, {
-        humanControlled: prevHumanControlled,
-      });
-    }
-    throw err;
-  }
+  return true;
 }
 
-export async function getSessionSnapshot(
+export function getSessionSnapshot(
   chatSessionId: string,
 ): Promise<AgentMeshSessionSnapshot | null> {
-  if (!chatSessionId || !activeBridge?.getSessionSnapshot) {
-    return null;
-  }
-  const raw = await activeBridge.getSessionSnapshot(chatSessionId);
-  const snapshot = normalizeHostSessionSnapshot(raw, chatSessionId);
-  if (snapshot) {
-    useAgentMeshStore.getState().hydrateSessionSnapshot(snapshot);
-  }
-  return snapshot;
+  return chatSessionId && snapshotReader ? snapshotReader.read(chatSessionId) : Promise.resolve(null);
+}
+
+// Take the baseline before invoking the host. Events and optimistic edits received
+// while the RPC was in flight take precedence, without losing unrelated fields.
+export function prepareInlineSnapshot(sessionId: string) {
+  const before = useAgentMeshStore.getState();
+  return (raw: Record<string, unknown>) => {
+    const now = useAgentMeshStore.getState();
+    const snapshot = normalizeHostSessionSnapshot(
+      before.agents === now.agents ? raw : { ...raw, agents: undefined },
+      sessionId,
+    );
+    if (!snapshot) return null;
+    if (before.workspaceBindings[sessionId] !== now.workspaceBindings[sessionId]) snapshot.workspaceBinding = undefined;
+    if (before.swarmBySession[sessionId] !== now.swarmBySession[sessionId]) snapshot.swarm = undefined;
+    if (before.peerExchanges[sessionId] !== now.peerExchanges[sessionId]) snapshot.peerExchanges = undefined;
+    if (before.checkpoints[sessionId] !== now.checkpoints[sessionId]) snapshot.checkpoints = undefined;
+    if (before.fileLeases !== now.fileLeases) snapshot.fileLeases = undefined;
+    if (snapshot.threads && before.threads !== now.threads) {
+      snapshot.threads = mergeSnapshotThreads(
+        snapshot.threads, selectSessionThreads(before, sessionId), selectSessionThreads(now, sessionId),
+      );
+    }
+    now.hydrateSessionSnapshot(snapshot);
+    return snapshot;
+  };
 }
 
 export async function getCheckpointDiff(
@@ -1187,27 +1214,17 @@ export function applyAgentMeshBackendEvent(event: AgentMeshBackendEvent): void {
       break;
     }
     case 'human_controlled_changed': {
-      if (event.threadId) {
-        store.patchThread(event.threadId, {
-          humanControlled: event.humanControlled,
-          updatedAt: now,
-        });
-      } else if (event.chatSessionId && event.target) {
-        const cleanTarget = normalizeAgentHandle(event.target);
-        const sessionIds = store.sessionThreadOrder[event.chatSessionId] ?? [];
-        for (const tid of sessionIds) {
-          const th = store.threads[tid];
-          if (
-            th &&
-            (normalizeAgentHandle(th.rosterName ?? '') === cleanTarget ||
-              normalizeAgentHandle(th.agentId) === cleanTarget)
-          ) {
-            store.patchThread(tid, {
-              humanControlled: event.humanControlled,
-              updatedAt: now,
-            });
-          }
-        }
+      // Older hosts only named the roster. A takeover belongs to a single assignment.
+      const target = normalizeAgentHandle(event.target ?? '');
+      const ids = event.chatSessionId ? store.sessionThreadOrder[event.chatSessionId] ?? [] : [];
+      const threadId = event.threadId ?? (target && ids.findLast((id) => {
+        const thread = store.threads[id];
+        return thread && (normalizeAgentHandle(thread.rosterName ?? '') === target ||
+          normalizeAgentHandle(thread.agentId) === target);
+      }));
+      const thread = threadId && store.threads[threadId];
+      if (thread && (!event.chatSessionId || thread.chatSessionId === event.chatSessionId)) {
+        store.patchThread(thread.threadId, { humanControlled: event.humanControlled, updatedAt: now });
       }
       break;
     }
@@ -1240,6 +1257,8 @@ export function applyAgentMeshBackendEvent(event: AgentMeshBackendEvent): void {
     }
     case 'swarm_updated': {
       const normalized = normalizeHostSwarmState(event.swarm, event.chatSessionId);
+      if (normalized && (normalized.chatSessionId !== event.chatSessionId ||
+        isObsoleteSwarm(store.swarmBySession[event.chatSessionId], normalized))) break;
       store.setSwarmState(event.chatSessionId, normalized);
       break;
     }
@@ -1278,6 +1297,10 @@ export function applyAgentMeshBackendEvent(event: AgentMeshBackendEvent): void {
       );
       if (normalized) {
         store.hydrateSessionSnapshot(normalized);
+        if (normalized.swarm !== undefined) {
+          snapshotReader?.invalidate(normalized.chatSessionId);
+          setSnapshotIssue(normalized.chatSessionId, undefined);
+        }
       }
       break;
     }

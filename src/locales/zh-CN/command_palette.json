@@ -410,6 +410,7 @@
   },
 
   "error": {
+    "open_resource_failed": "无法打开此资源，请重新搜索后再试。",
     "execute_failed": "命令执行失败",
     "command_not_found": "命令不存在",
     "invalid_shortcut": "无效的快捷键"

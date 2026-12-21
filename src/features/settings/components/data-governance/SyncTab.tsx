@@ -49,6 +49,7 @@ import {
 } from "@/components/ui/shad/Table";
 import { AppSelect } from "@/components/ui/app-menu";
 import { CloudStorageSection } from "../CloudStorageSection";
+import { getFailedSyncRequest, readSyncDestination, runWithSyncRequest } from "../cloud-sync/syncRetry";
 import { DevicePairingSection } from "../DevicePairingSection";
 import {
   classifySyncE2eeError,
@@ -232,6 +233,8 @@ const readHasUnsavedCloudDraft = (): boolean => {
     : false;
 };
 
+const readCloudBackupRunning = () => getGlobalSyncStoreSafe()?.getState?.().source === "cloud-backup";
+
 const readConflictJumpRequestSeq = (): number => {
   const store = getGlobalSyncStoreSafe();
   return typeof store?.getState === "function"
@@ -267,6 +270,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   const { t, i18n } = useTranslation(["data", "common", "sync", "cloudStorage"]);
   const [cloudEditorMounted, setCloudEditorMounted] = React.useState(showCloudSettingsEditor);
   const [quarantineCount, setQuarantineCount] = React.useState(0);
+  const quarantineRequest = React.useRef(0);
   const [recordRoot, setRecordRoot] = React.useState<VerifiedRecordRoot | null>(null);
   const emptyRoot = recordRoot?.state === "empty" ? recordRoot.target : null;
   const [confirmRoot, setConfirmRoot] = React.useState<SafeCloudStorageConfig | null>(null);
@@ -278,6 +282,11 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   const hasUnsavedCloudDraft = React.useSyncExternalStore(
     subscribeGlobalSyncStore,
     readHasUnsavedCloudDraft,
+    () => false,
+  );
+  const cloudBackupRunning = React.useSyncExternalStore(
+    subscribeGlobalSyncStore,
+    readCloudBackupRunning,
     () => false,
   );
   const conflictJumpRequestSeq = React.useSyncExternalStore(
@@ -302,8 +311,9 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   }, [conflictJumpRequestSeq, handleJumpToConflicts]);
 
   const handleRunSyncGuarded = React.useCallback(
-    (direction: "upload" | "download" | "bidirectional") => {
-      if (hasUnsavedCloudDraft) {
+    (direction: SyncProgressDirection, confirmedTarget?: SafeCloudStorageConfig, previewId?: string) => {
+      if (syncRunning || getGlobalSyncStoreSafe()?.getState?.().isSyncing) return false;
+      if (hasUnsavedCloudDraft || readHasUnsavedCloudDraft()) {
         showGlobalNotification(
           "warning",
           t("data:governance.unsaved_cloud_draft_sync_warning", {
@@ -314,19 +324,43 @@ export const SyncTab: React.FC<SyncTabProps> = ({
         if (!showCloudSettingsEditor) {
           onSetCloudSettingsEditorOpen(true);
         }
-        return;
+        return false;
       }
-      void onRunSync(direction, syncStrategy);
+      if ((direction === "initialize_empty" || direction === "upload_missing") && !confirmedTarget) {
+        showGlobalNotification("warning", t("data:governance.initialize_target_changed"));
+        return false;
+      }
+      const target = confirmedTarget ?? readSyncDestination();
+      return runWithSyncRequest({ direction, target }, () => {
+        if (previewId) return onRunSync(direction, syncStrategy, target, previewId);
+        if (target) return onRunSync(direction, syncStrategy, target);
+        return onRunSync(direction, syncStrategy);
+      });
     },
     [
       hasUnsavedCloudDraft,
       onRunSync,
       onSetCloudSettingsEditorOpen,
       showCloudSettingsEditor,
+      syncRunning,
       syncStrategy,
       t,
     ],
   );
+
+  const failedRequest = getFailedSyncRequest(syncProgress);
+  const canRetry = !failedRequest || (failedRequest.target &&
+    failedRequest.direction !== "initialize_empty" && failedRequest.direction !== "upload_missing");
+  const retrySync = () => {
+    if (syncRunning || loading || hasUnsavedCloudDraft || readHasUnsavedCloudDraft()) return;
+    const request = getFailedSyncRequest(syncProgress);
+    if (!request) return onRetrySync?.();
+    if (!request.target || request.direction === "initialize_empty" || request.direction === "upload_missing") {
+      showGlobalNotification("warning", t("data:governance.initialize_target_changed"));
+      return;
+    }
+    void handleRunSyncGuarded(request.direction, request.target);
+  };
 
   const effectiveUnresolvedConflictCount = Math.max(
     unresolvedConflictCount,
@@ -334,9 +368,10 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   );
 
   const refreshQuarantineCount = React.useCallback(async () => {
+    const request = ++quarantineRequest.current;
     try {
       const items = await DataGovernanceApi.listQuarantine(500, 0);
-      setQuarantineCount(Array.isArray(items) ? items.length : 0);
+      if (request === quarantineRequest.current && Array.isArray(items)) setQuarantineCount(items.length);
     } catch {
       // ignore in environments without quarantine backend
     }
@@ -370,6 +405,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
 
   React.useEffect(() => {
     if (!showPendingBreakdown) return;
+    setDetailedPendingTables({});
     let active = true;
     invoke<{
       total_pending_changes: number;
@@ -442,7 +478,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
         })
       : localizeBackendErrorText(syncProgress.current_item, i18n?.language)
     : "-";
-  const showSyncProgress = syncRunning || Boolean(sanitizedSyncError);
+  const showSyncProgress = !cloudBackupRunning && (syncRunning || Boolean(sanitizedSyncError));
   // [R09-e2ee] 端到端加密类失败先归类为“人话”，原文保留在下方供排查/搜索
   const syncErrorE2eeKind = rawSyncError
     ? classifySyncE2eeError(rawSyncError) ??
@@ -501,6 +537,8 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   }, [leaseExpiry]);
 
   const conflictRefreshSignal = `${syncStatus?.total_pending_changes ?? 0}:${syncStatus?.total_synced_changes ?? 0}`;
+  const syncPercent = syncProgress && Number.isFinite(syncProgress.percent)
+    ? Math.min(100, Math.max(0, Math.round(syncProgress.percent))) : undefined;
   const syncProgressCounter =
     syncProgress &&
     (syncProgress.phase === "uploading" ||
@@ -836,7 +874,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 variant="outline"
                 size="sm"
                 onClick={onDetectConflicts}
-                disabled={loading || !cloudSyncConfigured}
+                disabled={loading || syncRunning || hasUnsavedCloudDraft || !cloudSyncConfigured}
                 title={
                   !cloudSyncConfigured
                     ? t("sync:indicator.configureCloudFirstTooltip", {
@@ -1038,8 +1076,8 @@ export const SyncTab: React.FC<SyncTabProps> = ({
           </div>
         ) : (
           <div className="rounded-2xl bg-muted p-4 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="text-sm text-muted-foreground">
+            <div className="flex flex-col @[600px]/sync:flex-row @[600px]/sync:items-center justify-between gap-3">
+              <div className="min-w-0 text-sm text-muted-foreground">
                 <span className="font-medium text-foreground">
                   {t("data:governance.cloud_sync_provider")}
                 </span>
@@ -1055,11 +1093,13 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 @[600px]/sync:shrink-0">
                 <span className="text-sm text-muted-foreground">
                   {t("data:governance.merge_strategy")}
                 </span>
                 <AppSelect
+                  ariaLabel={t("data:governance.merge_strategy")}
+                  disabled={syncRunning}
                   value={syncStrategy}
                   onValueChange={(v) =>
                     onSyncStrategyChange(v as MergeStrategy)
@@ -1162,7 +1202,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   onConfirm={() => {
                     if (confirmRoot !== emptyRoot || hasUnsavedCloudDraft || loading || syncRunning) return;
                     setConfirmRoot(null);
-                    void onRunSync("initialize_empty", syncStrategy, emptyRoot);
+                    void handleRunSyncGuarded("initialize_empty", emptyRoot);
                   }}
                 />
               </div>
@@ -1219,12 +1259,12 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 data-testid="active-sync-progress-panel"
                 className="rounded-lg border border-primary/30 bg-primary/5 p-4 space-y-3"
               >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div role="status" className="flex min-w-0 flex-wrap items-center gap-2">
                     {syncRunning ? (
                       <CircleNotch
                         size={16}
-                        className="animate-spin text-primary"
+                        className="motion-safe:animate-spin text-primary"
                       />
                     ) : (
                       <XCircle size={16} className="text-destructive" />
@@ -1265,7 +1305,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   >
                     <div className="flex items-start gap-1.5 text-xs text-destructive">
                       <XCircle size={12} className="mt-0.5 shrink-0" />
-                      <span>
+                      <span className="min-w-0 [overflow-wrap:anywhere]">
                         {syncErrorKind
                           ? t(syncErrorHumanKeys[syncErrorKind], {
                               expiresAt:
@@ -1320,12 +1360,12 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                       </details>
                     )}
                     <div className="flex flex-wrap items-center gap-2 pl-[18px]">
-                      {onRetrySync && (
+                      {onRetrySync && canRetry && (
                         <DsButton
                           variant={leaseCountdown?.expired ? "primary" : "outline"}
                           size="sm"
-                          onClick={onRetrySync}
-                          disabled={syncRunning}
+                          onClick={retrySync}
+                          disabled={loading || syncRunning || hasUnsavedCloudDraft}
                           data-testid="sync-terminal-retry-btn"
                         >
                           <ArrowClockwise size={12} className="mr-1" />
@@ -1350,14 +1390,19 @@ export const SyncTab: React.FC<SyncTabProps> = ({
 
                 {syncRunning && (
                   <div className="space-y-1">
-                    <div className="flex justify-between text-xs text-muted-foreground">
-                      <span>{localizedProgressItem}</span>
-                      <span>{Math.round(syncProgress.percent)}%</span>
+                    <div className="flex justify-between gap-2 text-xs text-muted-foreground">
+                      <span className="min-w-0 [overflow-wrap:anywhere]">{localizedProgressItem}</span>
+                      <span className="shrink-0 tabular-nums">{syncPercent === undefined ? "—" : `${syncPercent}%`}</span>
                     </div>
-                    <div className="h-2 bg-secondary rounded-full overflow-hidden">
+                    <div
+                      role="progressbar"
+                      aria-label={t("data:sync_settings.sync_progress_label")}
+                      aria-valuenow={syncPercent}
+                      className="h-2 bg-secondary rounded-full overflow-hidden"
+                    >
                       <div
-                        className="h-full bg-primary transition-all duration-300 ease-out"
-                        style={{ width: `${syncProgress.percent}%` }}
+                        className="h-full bg-primary motion-safe:transition-all duration-300 ease-out"
+                        style={{ width: `${syncPercent ?? 0}%` }}
                       />
                     </div>
                     <div className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
@@ -1395,7 +1440,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 target={recordRoot.target}
                 disabled={loading || syncRunning || hasUnsavedCloudDraft}
                 onConfirm={(previewId) =>
-                  onRunSync("upload_missing", syncStrategy, recordRoot.target, previewId)}
+                  handleRunSyncGuarded("upload_missing", recordRoot.target, previewId)}
               />
             )}
           </div>
@@ -1424,7 +1469,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
           onCloudConfigChanged();
           onRefresh();
         }}
-        onRunSync={(direction, target) => onRunSync(direction, syncStrategy, target)}
+        onRunSync={handleRunSyncGuarded}
       />
 
       {/* 冲突信息（区分纯清单版本差异与真实记录级冲突；不再暴露已停用的批量清单级覆盖按钮） */}

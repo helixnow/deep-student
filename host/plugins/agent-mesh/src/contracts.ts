@@ -614,6 +614,7 @@ export type AgentMeshEvent =
   | {
       type: 'human_controlled_changed';
       chatSessionId: string;
+      threadId?: string;
       target: string;
       humanControlled: boolean;
     }

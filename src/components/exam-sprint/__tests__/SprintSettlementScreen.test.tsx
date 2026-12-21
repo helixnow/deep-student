@@ -63,6 +63,7 @@ function buildSettlementFixture(
     readinessDeltaPctPoints: 2.7,
     totalCompleted: 28,
     passedCount: 24,
+    firstRatingPassedCount: 24,
     againCount: 4,
     totalElapsedSeconds: 840,
     studyTimeRecordedSeconds: 840,
@@ -143,6 +144,26 @@ describe('SprintSettlementScreen', () => {
 
     fireEvent.click(screen.getByTestId('settlement-finish-button'));
     expect(onFinish).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes retries, opened AI prompts, and old receipts without a first-rating breakdown', () => {
+    const settlement = buildSettlementFixture({
+      totalCompleted: 2, passedCount: 2, firstRatingPassedCount: 1,
+      aiHelpOpenedCount: 2, firstRatingWithoutAiCount: 0, againCount: 1,
+    });
+    const view = render(<SprintSettlementScreen settlement={settlement} onFinish={vi.fn()} />);
+    expect(screen.getByTestId('settlement-first-pass-rate')).toHaveTextContent('50.0%');
+    expect(screen.getByTestId('settlement-ai-help')).toHaveTextContent('2 项打开过 AI 讲解');
+    expect(screen.getByTestId('settlement-no-ai-pass')).toHaveTextContent('0 项');
+    expect(screen.getByTestId('settlement-encouragement')).toHaveTextContent(zhReview.examSprint.settlement.encouragePractice);
+
+    const legacy = buildSettlementFixture({ firstRatingPassedCount: undefined, unconfirmedCount: 2 });
+    view.rerender(<SprintSettlementScreen settlement={legacy} onFinish={vi.fn()} />);
+    expect(screen.getByText(zhReview.examSprint.settlement.metricFinalPass)).toBeInTheDocument();
+    expect(screen.queryByText(zhReview.examSprint.settlement.metricFirstPass)).toBeNull();
+    expect(screen.queryByTestId('settlement-ai-help')).toBeNull();
+    expect(screen.queryByTestId('settlement-no-ai-pass')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('2 项评分未获确认');
   });
 
   it('handles cold-start null retrievability without NaN and enforces zero emojis across both zh-CN and en-US examSprint bundles', () => {

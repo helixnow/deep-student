@@ -1,10 +1,10 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu';
 
 const {
-  getContent, search, watch, get, update, fetchBacklinksFromBackend,
+  getContent, search, watch, get, update, fetchBacklinksFromBackend, fetchOutgoingLinksFromBackend,
   publishNotesFindQuery, publishNotesHeadingTarget,
 } = vi.hoisted(() => ({
   getContent: vi.fn(),
@@ -13,6 +13,7 @@ const {
   get: vi.fn(),
   update: vi.fn(),
   fetchBacklinksFromBackend: vi.fn(),
+  fetchOutgoingLinksFromBackend: vi.fn(),
   publishNotesFindQuery: vi.fn(),
   publishNotesHeadingTarget: vi.fn(),
 }));
@@ -35,7 +36,7 @@ vi.mock('@/features/notes/headingTargetBridge', async (importOriginal) => {
 // 单独的用例把它 mock 成成功返回，验证后端优先路径。
 vi.mock('../backlinksBackend', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../backlinksBackend')>();
-  return { ...actual, fetchBacklinksFromBackend };
+  return { ...actual, fetchBacklinksFromBackend, fetchOutgoingLinksFromBackend };
 });
 
 import {
@@ -51,8 +52,8 @@ import {
   registerContentDirtyChecker,
 } from '../../content/contentDirtyRegistry';
 
-/** 每次完整加载的 search 次数：2 目标 × 8 变体 + note:// + 未链接提及标题查询 */
-const SEARCHES_PER_LOAD = 18;
+/** 每次完整加载的 search 次数：2 目标 × 9 变体 + 2 路径 + 扩展名 + note:// + 未链接提及标题查询 */
+const SEARCHES_PER_LOAD = 23;
 
 const notes: DstuNode[] = [
   {
@@ -124,6 +125,23 @@ describe('extractContextSnippet', () => {
     expect(snippet!.after).not.toContain('note://');
   });
 
+  it('shows readable mathematical context and keeps raw match offsets intact', () => {
+    const content = '- [x] **向量** $A\\boldsymbol{x} = \\lambda x$ [[Target]] [课件](https://example.com/notes) $$\\frac{a}{b}$$';
+    const start = content.indexOf('[[Target]]');
+    const snippet = extractContextSnippet(content, start, start + 10, 80)!;
+    expect(snippet.before.trim()).toBe('向量 Ax = λ x');
+    expect(snippet.match).toBe('[[Target]]');
+    expect(snippet.after.trim()).toBe('课件 …');
+  });
+
+  it('bounds excerpts around the match without splitting emoji or leaking a clipped URL', () => {
+    const content = '[课件](https://example.com/' + 'a'.repeat(60) + ')📚[[Target]]$5 per item, $10 total';
+    const start = content.indexOf('[[Target]]');
+    const snippet = extractContextSnippet(content, start, start + 10, 32, undefined, 3)!;
+    expect(snippet.before).toBe('课件📚');
+    expect(snippet.after).toBe('$5 per item, $10 total');
+  });
+
   it('gently cleans Markdown table pipe separators and heading hashes in context snippets', () => {
     const content = '### 核心结论\n| 概念 | 说明 |\n| --- | :---: |\n| [[Target]] | 关键性质 |';
     const start = content.indexOf('[[Target]]');
@@ -148,6 +166,7 @@ describe('NotesBacklinksPanel', () => {
     publishNotesFindQuery.mockReset();
     publishNotesHeadingTarget.mockReset();
     fetchBacklinksFromBackend.mockReset();
+    fetchOutgoingLinksFromBackend.mockReset().mockRejectedValue(new Error('command unavailable'));
     fetchBacklinksFromBackend.mockRejectedValue(new Error('command unavailable'));
     __resetContentDirtyRegistry();
     localStorage.clear();
@@ -875,6 +894,163 @@ describe('NotesBacklinksPanel', () => {
       'note',
       { expectedUpdatedAtMs: notes[3].updatedAt },
     );
+  });
+
+  it('uses stored link owners beyond the visible list, and keeps missing IDs out of the creation flow', async () => {
+    const heading = '第一节';
+    const token = '[[代数#第一节|第一章]]';
+    const missing = '[[note_CaSe123456|已删除]]';
+    const body = token + ' ' + missing;
+    getContent.mockResolvedValue({ ok: true, value: body });
+    fetchBacklinksFromBackend.mockResolvedValue([]);
+    fetchOutgoingLinksFromBackend.mockResolvedValue([
+      { targetId: 'note_hidden', targetTitle: '教材', alias: '第一章', heading, position: 0, resolved: true, linkType: 'wikilink' },
+      { targetId: null, targetTitle: 'note_CaSe123456', alias: '已删除', heading: null,
+        position: new TextEncoder().encode(token + ' ').length, resolved: false, linkType: 'wikilink' },
+    ]);
+    const { onOpenResource } = renderPanel({ onCreateFromUnresolved: vi.fn() });
+    const out = await screen.findByRole('region', { name: /出链/ });
+    fireEvent.click(within(out).getByText('第一章'));
+    await waitFor(() => expect(onOpenResource).toHaveBeenCalledWith(expect.objectContaining({ id: 'note_hidden' })));
+    expect(publishNotesHeadingTarget).toHaveBeenCalledWith({ noteId: 'note_hidden', heading });
+    expect(screen.getByText(missing).closest('button')).toBeNull();
+  });
+
+  it('keeps the outgoing owner over a visible homonym when only the incoming command fails', async () => {
+    fetchOutgoingLinksFromBackend.mockResolvedValue([
+      { targetId: 'hidden', targetTitle: 'Beta', alias: null, heading: null, position: 0, resolved: true, linkType: 'wikilink' },
+    ]);
+    const { onOpenResource } = renderPanel();
+    const out = await screen.findByRole('region', { name: /出链/ });
+    fireEvent.click(within(out).getByRole('button', { name: '打开 Beta' }));
+    await waitFor(() => expect(onOpenResource).toHaveBeenCalledWith(expect.objectContaining({ id: 'hidden' })));
+    expect(search).toHaveBeenCalledWith('[[note_alpha]]', { typeFilter: 'note', limit: BACKLINK_CANDIDATE_LIMIT + 1 });
+    const incoming = screen.getByRole('region', { name: /反向链接/ });
+    expect(within(incoming).getByRole('button', { name: '打开 Gamma' })).toBeInTheDocument();
+  });
+
+  it('discovers alias and qualified path sources on the fallback search route without stealing a homonym', async () => {
+    const active = { ...notes[0], metadata: { props: { alias: 'LA' } } };
+    const other = { ...active, id: 'other', path: '/science/other', metadata: {} };
+    const queries = new Map([['[[LA', notes[1]], ['/Alpha', notes[2]], ['【【Alpha', notes[3]]]);
+    search.mockImplementation(async (query: string) => ({
+      ok: true, value: queries.has(query) ? [queries.get(query)] : [],
+    }));
+    const sources = new Map([
+      [notes[1].path, '[[LA|Intro]]'],
+      [notes[2].path, '[[math/Alpha.md]] [[science/Alpha]]'],
+      [notes[3].path, '【【Alpha＃章】】'],
+    ]);
+    getContent.mockImplementation(async (path) => ({ ok: true, value: sources.get(path) ?? '' }));
+    renderPanel({ activeResource: active, notes: [...notes, other] });
+    const incoming = await screen.findByRole('region', { name: /反向链接/ });
+    expect(within(incoming).getAllByRole('button', { name: /打开 / })).toHaveLength(3);
+    expect(within(incoming).getAllByRole('button', { name: '打开 Gamma' })).toHaveLength(1);
+    expect(within(incoming).getByRole('button', { name: '打开 Beta' })).toBeInTheDocument();
+    expect(within(incoming).getByRole('button', { name: '打开 Delta' })).toBeInTheDocument();
+  });
+
+  it('discards reads overtaken by a watch change and never reuses the old body on reopen', async () => {
+    fetchBacklinksFromBackend.mockResolvedValue([]);
+    let finish!: () => void;
+    getContent.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ok: true, value: '[[Beta]]' });
+    }));
+    const { rerender } = renderPanel();
+    await waitFor(() => expect(getContent).toHaveBeenCalledTimes(1));
+    getContent.mockResolvedValue({ ok: true, value: '[[Gamma]]' });
+    act(() => {
+      watch.mock.calls[0][1]({ type: 'updated', node: { ...notes[0], updatedAt: 3 }, path: notes[0].path });
+      finish();
+    });
+    await waitFor(() => expect(getContent).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole('button', { name: '打开 Gamma' })).toBeInTheDocument();
+    const props = { notes, activeResource: notes[0], onOpenResource: vi.fn(), onClose: vi.fn() };
+    rerender(<NotesBacklinksPanel {...props} open={false} />);
+    getContent.mockResolvedValue({ ok: true, value: '[[Delta]]' });
+    rerender(<NotesBacklinksPanel {...props} open />);
+    expect(await screen.findByRole('button', { name: '打开 Delta' })).toBeInTheDocument();
+  });
+
+  it('avoids linking duplicate mentions to the first title and keeps conflicts visible after refreshing', async () => {
+    mockDeltaMentionLibrary();
+    const earlier = { ...notes[0], id: 'a', sourceId: 'a', path: '/elsewhere/a' };
+    update.mockResolvedValue({ ok: false, error: { toUserMessage: () => '另一窗口已编辑' } });
+    renderPanel({ notes: [...notes, earlier] });
+    fireEvent.click(await screen.findByRole('button', { name: '在「Delta」中转为链接' }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith(notes[3].path,
+      'Talks about [[note_alpha|Alpha]] in plain text.', 'note', { expectedUpdatedAtMs: notes[3].updatedAt }));
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(SEARCHES_PER_LOAD * 2));
+    expect(screen.getByRole('alert')).toHaveTextContent('另一窗口已编辑');
+  });
+
+  it('does not convert an unrelated remaining mention after another window removed the selected one', async () => {
+    mockDeltaMentionLibrary('First Alpha. Second Alpha.');
+    renderPanel();
+    const buttons = await screen.findAllByRole('button', { name: '在「Delta」中转为链接' });
+    getContent.mockResolvedValue({ ok: true, value: 'First Alpha.' });
+    fireEvent.click(buttons[1]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('未找到');
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('keeps a persisted backlink usable without its optional snippet if that source became unreadable', async () => {
+    fetchBacklinksFromBackend.mockResolvedValue([{
+      sourceId: notes[1].id, sourceTitle: 'Beta', sourceUpdatedAt: '2026-12-19', alias: '关键项',
+      heading: null, position: 0,
+    }]);
+    getContent.mockImplementation(async (path) => path === notes[1].path
+      ? { ok: false, error: new Error('offline') }
+      : { ok: true, value: '[[Gamma]]' });
+    const { onOpenResource } = renderPanel();
+    const region = await screen.findByRole('region', { name: /反向链接/ });
+    const source = within(region).getByRole('button', { name: '打开 Beta' });
+    expect(screen.getByRole('button', { name: '打开 Gamma' })).toBeInTheDocument();
+    fireEvent.click(source);
+    await waitFor(() => expect(onOpenResource).toHaveBeenCalledWith(notes[1]));
+    expect(publishNotesFindQuery).toHaveBeenCalledWith({ noteId: notes[1].id, query: '关键项' });
+  });
+
+  it('distinguishes same-name destinations by path and heading and makes a closing group inert', async () => {
+    fetchBacklinksFromBackend.mockResolvedValue([]);
+    const other = { ...notes[1], id: 'note_2', path: 'English/note_2' };
+    getContent.mockResolvedValue({ ok: true, value: '[[math/Beta#One]] [[English/Beta#Two]]' });
+    renderPanel({ notes: [...notes, other] });
+    const region = await screen.findByRole('region', { name: /出链/ });
+    const buttons = within(region).getAllByRole('button', { name: '打开 Beta' });
+    expect(buttons[0]).toHaveAccessibleDescription(/math.*One/);
+    expect(buttons[1]).toHaveAccessibleDescription(/English.*Two/);
+    const toggle = within(region).getByRole('button', { expanded: true });
+    fireEvent.click(toggle);
+    expect(document.getElementById(toggle.getAttribute('aria-controls')!)).toHaveAttribute('inert');
+    expect(within(region).queryByRole('button', { name: '打开 Beta' })).toBeNull();
+    fireEvent.click(toggle);
+    expect(within(region).getAllByRole('button', { name: '打开 Beta' })).toHaveLength(2);
+  });
+
+  it.each(['one', 'all'])('never converts a mention after the same path returns another ID (%s)', async (mode) => {
+    mockDeltaMentionLibrary('First Alpha. Second Alpha.');
+    renderPanel();
+    const buttons = await screen.findAllByRole('button', { name: '在「Delta」中转为链接' });
+    get.mockResolvedValue({ ok: true, value: { ...notes[3], id: 'different' } });
+    fireEvent.click(mode === 'one' ? buttons[0] : screen.getByTestId('notes-backlinks-convert-all'));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('cancels a pending mention conversion when its panel has switched to another note', async () => {
+    mockDeltaMentionLibrary();
+    const { rerender } = renderPanel();
+    const convert = await screen.findByRole('button', { name: '在「Delta」中转为链接' });
+    let finish!: () => void;
+    get.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ ok: true, value: notes[3] });
+    }));
+    fireEvent.click(convert);
+    rerender(<NotesBacklinksPanel open notes={notes} activeResource={notes[1]} onOpenResource={vi.fn()} onClose={vi.fn()} />);
+    await act(async () => finish());
+    await screen.findByRole('region', { name: /出链/ });
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('injects hideHeader into custom outlineContent elements to prevent duplicate outline headings', async () => {

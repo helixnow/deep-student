@@ -77,7 +77,11 @@ vi.mock('react-pdf', () => ({
     if (typeof width === 'number') {
       renderedPageWidths.push(width);
     }
-    return <div data-testid={`mock-pdf-page-${pageNumber ?? 1}`} data-width={width} />;
+    return (
+      <div data-testid={`mock-pdf-page-${pageNumber ?? 1}`} data-width={width}>
+        <div className="react-pdf__Page__textContent textLayer" />
+      </div>
+    );
   },
   Thumbnail: () => null,
   pdfjs: { GlobalWorkerOptions: { workerSrc: '' }, version: '4.0.0' },
@@ -375,7 +379,7 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
     expect(getByTestId('pdf-highlight-mode-bar')).toHaveTextContent('pdf:toolbar.highlight_mode_touch');
     const page = container.querySelector<HTMLElement>('[data-page-number="1"]')!;
     const word = document.createTextNode('Committee');
-    page.appendChild(word);
+    page.querySelector('.textLayer')!.appendChild(word);
     const bounds = new DOMRect(12, 20, 320, 440);
     page.getBoundingClientRect = () => bounds;
     const range = document.createRange();
@@ -397,6 +401,30 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
     })]);
     expect(selection.isCollapsed).toBe(true);
     expect(container.querySelector('.ds-pdf__highlight-bar')).toBeNull();
+  });
+
+  it('does not notify the annotation owner when a page control is selected', async () => {
+    vi.stubGlobal('__DS_PLATFORM__', { kind: 'mobile', os: 'android' });
+    restoreResizeObserver = installMockResizeObserver().restore;
+    const onHighlightsChange = vi.fn();
+    const { container } = render(
+      <EnhancedPdfViewer url="lecture.pdf" enableTextSelection onHighlightsChange={onHighlightsChange} />,
+    );
+    const page = container.querySelector<HTMLElement>('[data-page-number="1"]')!;
+    const control = page.appendChild(document.createElement('button'));
+    control.textContent = 'Select page';
+    const range = document.createRange();
+    range.selectNodeContents(control.firstChild!);
+    range.getBoundingClientRect = () => new DOMRect(44, 64, 80, 22);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    onHighlightsChange.mockClear();
+    fireEvent.touchEnd(control);
+    document.dispatchEvent(new Event('selectionchange'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(onHighlightsChange).not.toHaveBeenCalled();
+    expect(selection.toString()).toBe('Select page');
   });
 
   it('keeps the last measured page height while a retained library tab is hidden', () => {

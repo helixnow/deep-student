@@ -11,7 +11,7 @@ import {
   clearComposerDraft,
   readComposerDraft,
   writeComposerDraft,
-} from '../composerDraftStorage';
+} from '@/shared/chat/composerDraftStorage';
 import { createDefaultPanelStates, type AttachmentMeta } from '../../../core/types/common';
 
 const { showGlobalNotificationMock } = vi.hoisted(() => ({
@@ -90,6 +90,8 @@ function renderComposerTextarea(overrides: Partial<ComposerTextareaProps> = {}, 
     skillSlash: {
       open: false,
       query: '',
+      activeParentCommand: null,
+      stepOutSubpicker: vi.fn(() => null),
       suggestions: [],
       selectedIndex: 0,
       setSelectedIndex: vi.fn(),
@@ -104,7 +106,7 @@ function renderComposerTextarea(overrides: Partial<ComposerTextareaProps> = {}, 
 
   const view = render(<div onKeyDown={parentKeydown}><ComposerTextarea {...props} /></div>);
   const textarea = screen.getByTestId('input-bar-v2-textarea') as HTMLTextAreaElement;
-  return { ...view, textarea, onSend: props.onSend, onStop: props.onStop, onInputChange: props.onInputChange };
+  return { ...view, props, textarea, onSend: props.onSend, onStop: props.onStop, onInputChange: props.onInputChange };
 }
 
 describe('ComposerTextarea CJK IME composition Enter guard (G20)', () => {
@@ -115,6 +117,22 @@ describe('ComposerTextarea CJK IME composition Enter guard (G20)', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each([true, false])('keeps a native candidate through a focus render before input (mobile %s)', (isMobile) => {
+    const { textarea, props, rerender, onInputChange } = renderComposerTextarea({ isMobile, inputValue: '' });
+    textarea.focus();
+    fireEvent.compositionStart(textarea);
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '候选词');
+    rerender(<div><ComposerTextarea {...props} textareaViewportHeight={84} /></div>);
+    expect(textarea.value).toBe('候选词');
+    expect(onInputChange).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(textarea, { data: '候选词' });
+    expect(onInputChange).toHaveBeenCalledWith('候选词');
+    rerender(<div><ComposerTextarea {...props} inputValue="新草稿" /></div>);
+    expect(textarea.value).toBe('新草稿');
+    rerender(<div><ComposerTextarea {...props} inputValue="" /></div>);
+    expect(textarea.value).toBe('');
   });
 
   it('coalesces mobile viewport and window resize events and stops listening on unmount', () => {

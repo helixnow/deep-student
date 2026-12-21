@@ -108,9 +108,10 @@ export const VariantStatusIcon: React.FC<VariantStatusIconProps> = ({
   return (
     <Icon
       size={iconSize}
+      aria-hidden="true"
       className={cn(
         colorClass,
-        animate && 'animate-spin',
+        animate && 'animate-spin motion-reduce:animate-none',
         className
       )}
     />

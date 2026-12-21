@@ -20,12 +20,13 @@ import {
   listFoldersByParent,
   listLiveNotesInFolders,
   type MemoryVfsDependencies,
+  type PlacedVfsNote,
   type VfsNote,
 } from '../repository/vfs.ts';
-import { isReservedSystemName, normalizeFolderSegments, relativizeFolderPath, TAG_ARCHIVED } from './memory-utils.ts';
+import { isReservedSystemName, normalizeFolderSegments, TAG_ARCHIVED, TAG_DAILY_LOG } from './memory-utils.ts';
 
 export const SPACES_CONTAINER_TITLE = 'Spaces';
-export const TAG_AUTO_IMPORTANT = '_auto_important';
+export { TAG_AUTO_IMPORTANT } from './memory-utils.ts';
 export const TAG_PINNED = '_pinned';
 export const TAG_SPACE_PREFIX = '_space:';
 export const TAG_SESSION_PREFIX = '_session:';
@@ -52,14 +53,16 @@ export interface ResolvedMemoryNamespace {
   readonly allMemoryFolderIds: ReadonlySet<string>;
 }
 
+function normalizeSpaceFolderLabel(label: string): string {
+  // Unicode Cc is exactly C0, DEL and C1. Keep legacy lookup and creation in sync.
+  return label.replace(/[/\\\p{Cc}\s]+/gu, ' ').trim();
+}
+
 export function sanitizeSpaceFolderLabel(
   rawLabel: string | null | undefined,
   spaceId: string,
 ): string {
-  const cleaned = (rawLabel ?? '')
-    .replace(/[/\\\u0000-\u001f\u007f-\u009f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleaned = normalizeSpaceFolderLabel(rawLabel ?? '');
   const suffix = spaceId.replace(/[^A-Za-z0-9_-]/g, '').slice(-6) || 'space';
   if (cleaned === '' || cleaned === '.' || cleaned === '..' || isReservedSystemName(cleaned)) {
     return `Space-${suffix}`;
@@ -134,10 +137,7 @@ function findUnambiguousLegacySpaceFolder(
   if (groupInfo === null || !groupInfo.isNameUnique) {
     return null;
   }
-  const expectedTitle = groupInfo.name
-    .replace(/[/\\\u0000-\u001f\u007f-\u009f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const expectedTitle = normalizeSpaceFolderLabel(groupInfo.name);
   if (expectedTitle === '' || isReservedSystemName(expectedTitle)) {
     return null;
   }
@@ -572,6 +572,26 @@ export function ensureNoteWritableInNamespace(
   return note;
 }
 
+/** A renamed system note retains its owner tags. Archived user notes remain restorable. */
+export function isVisibleMemoryNote(note: VfsNote, path?: string): boolean {
+  return !note.tags.includes('_system') && !note.tags.includes(TAG_DAILY_LOG)
+    && !isInternalMemoryVfsNode({ name: note.title, path });
+}
+
+/** Use the same name/path rules as the VFS, before applying any page or candidate limit. */
+export function listVisibleMemoryNotes(db: SqlExecutor, folderIds: readonly string[]) {
+  const paths = new Map<string, string>();
+  for (const id of folderIds) {
+    const path = buildFolderPath(db, id);
+    if (!isInternalMemoryVfsNode({ path })) paths.set(id, path);
+  }
+  const visible: Array<PlacedVfsNote & { folderPath: string }> = [];
+  for (const entry of listLiveNotesInFolders(db, [...paths.keys()])) {
+    if (isVisibleMemoryNote(entry.note)) visible.push({ ...entry, folderPath: paths.get(entry.folderId)! });
+  }
+  return visible;
+}
+
 /**
  * Collects all eligible live memory notes for search/list in `ns` BEFORE top-K,
  * compression, reranking, or LLM calls. Never creates folders.
@@ -590,20 +610,12 @@ export function collectEligibleSearchNotes(
     namespaceRootId: string | null,
   ) => {
     if (namespaceRootId === null) return;
-    const placed = listLiveNotesInFolders(db, [...folderIds], { excludeSystemNotes: true });
-    const paths = new Map<string, string>();
-    const root = purpose === 'user_retrieval' ? buildFolderPath(db, namespaceRootId) : '';
+    const placed = purpose === 'user_retrieval'
+      ? listVisibleMemoryNotes(db, [...folderIds])
+      : listLiveNotesInFolders(db, [...folderIds], { excludeSystemNotes: true });
     for (const { note, folderId } of placed) {
-      if (note.title.startsWith('__') || note.tags.includes(TAG_ARCHIVED)) continue;
-      if (purpose === 'user_retrieval') {
-        // 内部目录下的普通标题也不能占用候选。按目录读取当前路径，避免逐条查祖先。
-        let path = paths.get(folderId);
-        if (path === undefined) {
-          path = relativizeFolderPath(buildFolderPath(db, folderId), root);
-          paths.set(folderId, path);
-        }
-        if (isInternalMemoryVfsNode({ name: note.title, path })) continue;
-      }
+      if (note.tags.includes(TAG_ARCHIVED)) continue;
+      if (purpose === 'internal_dedup' && note.title.startsWith('__')) continue;
       out.set(note.id, { note, folderId, namespaceRootId });
     }
   };

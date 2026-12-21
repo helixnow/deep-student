@@ -30,8 +30,16 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { notifyLearningSync } from '@/events/learningSync';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
 import { isWebUiShell } from '@/utils/platform';
-import { getErrorMessage } from '@/utils/errorUtils';
+import { getErrorDetails, getErrorMessage } from '@/utils/errorUtils';
 import { cn } from '@/lib/utils';
+import {
+  conflictIds, conflictKey, conflictPageSize, pairKey, readConflictWindow, sameConflict, withoutResolved,
+  type ConflictGroup,
+} from './recordConflictQueue';
+import {
+  dbJsonEquals, isJsonObject, JsonFloat, stringifyJsonLossless, type DbJson,
+} from '../../../../../host/platform/util/lossless-json';
+import { parseJsonDocument, type JsonNode } from '../../../../../host/platform/util/json-exact';
 
 type TranslateFn = (key: string, opts?: Record<string, unknown>) => string;
 
@@ -46,7 +54,10 @@ export function getConflictFieldDisplayName(fieldKey: string, t: TranslateFn): s
 const changedMergeBaselineCode = '[E_SYNC_MERGE_LOCAL_UPDATED]';
 
 // The host reports this only after the record transaction commits.
-const profileRefreshFailed = (error: unknown) => getErrorMessage(error).includes('E_SYNC_PROFILE_REFRESH');
+function profileRefreshFailed(error: unknown) {
+  const { code, message } = getErrorDetails(error);
+  return code === 'E_SYNC_PROFILE_REFRESH' || message?.startsWith('[E_SYNC_PROFILE_REFRESH]');
+}
 
 function formatConflictError(
   error: unknown,
@@ -169,12 +180,7 @@ function summarizeReadableTitle(
   return firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine;
 }
 
-interface ConflictPair {
-  databaseName: string;
-  tableName: string;
-  recordId: string;
-  locals: RecordConflictRow[];
-  clouds: RecordConflictRow[];
+interface ConflictPair extends ConflictGroup {
   decision?: ConflictDecision;
   answers?: { local: AnswerTotals; cloud: AnswerTotals };
 }
@@ -363,10 +369,10 @@ export interface ConflictFieldDiffRow {
   selectedSource: 'local' | 'cloud' | 'both' | 'custom';
 }
 
-function groupConflicts(rows: RecordConflictRow[]): ConflictPair[] {
+function groupConflicts(rows: RecordConflictRow[]) {
   const byKey = new Map<string, ConflictPair>();
   for (const r of rows) {
-    const key = `${r.database_name}|${r.table_name}|${r.record_id}`;
+    const key = conflictKey(r.database_name, r.table_name, r.record_id);
     const pair = byKey.get(key) ?? {
       databaseName: r.database_name,
       tableName: r.table_name,
@@ -378,7 +384,7 @@ function groupConflicts(rows: RecordConflictRow[]): ConflictPair[] {
     else pair.clouds.push(r);
     byKey.set(key, pair);
   }
-  return Array.from(byKey.values()).map((pair) => {
+  for (const pair of byKey.values()) {
     pair.locals.sort((a, b) => a.id - b.id);
     pair.clouds.sort((a, b) => a.id - b.id);
     pair.decision = conflictDecision(pair);
@@ -393,13 +399,39 @@ function groupConflicts(rows: RecordConflictRow[]): ConflictPair[] {
         pair.answers = { local, cloud };
       }
     }
-    return pair;
-  });
+  }
+  return { pairs: Array.from(byKey.values()), pairsByKey: byKey };
+}
+
+// Some supported WebViews do not expose JSON.parse numeric source tokens.
+// Losing a number can also hide a review/delete marker from the bulk filter.
+function conflictValue(node: JsonNode): DbJson {
+  switch (node.kind) {
+    case 'null': return null;
+    case 'bool':
+    case 'string': return node.value;
+    case 'object': return Object.fromEntries(node.members.map(({ key, value }) => [key, conflictValue(value)]));
+    case 'array': return node.items.map(conflictValue);
+    case 'number': {
+      const { raw } = node.value;
+      const value = Number(raw);
+      if (/[.eE]/.test(raw)) return new JsonFloat(value, raw);
+      return Number.isSafeInteger(value) ? value : BigInt(raw);
+    }
+  }
+}
+
+const parseConflictJson = (text: string) => conflictValue(parseJsonDocument(text));
+
+// SQLite integers can exceed 2^53. Preserve numeric tokens through every
+// structured edit, including edits to an unrelated field or note body.
+function formatMergeJson(value: unknown): string {
+  return stringifyJsonLossless(value as DbJson, true);
 }
 
 function tryFormatJson(s: string): string {
   try {
-    return JSON.stringify(JSON.parse(s), null, 2);
+    return formatMergeJson(parseConflictJson(s));
   } catch {
     return s;
   }
@@ -411,27 +443,11 @@ function tryFormatJson(s: string): string {
 export function parseConflictPlainObject(raw?: string | null): Record<string, unknown> | null {
   if (typeof raw !== 'string') return null;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return null;
+    const parsed = parseConflictJson(raw);
+    return isJsonObject(parsed) ? parsed : null;
   } catch {
     return null;
   }
-}
-
-function canonicalizeValue(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalizeValue(item)).join(',')}]`;
-  }
-  const entries = Object.keys(value as Record<string, unknown>)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${canonicalizeValue((value as Record<string, unknown>)[key])}`);
-  return `{${entries.join(',')}}`;
 }
 
 export function areConflictFieldValuesEqual(
@@ -442,7 +458,7 @@ export function areConflictFieldValuesEqual(
 ): boolean {
   if (aPresent !== bPresent) return false;
   if (!aPresent) return true;
-  return canonicalizeValue(aValue) === canonicalizeValue(bValue);
+  return dbJsonEquals(aValue as DbJson, bValue as DbJson);
 }
 
 export function formatConflictFieldValue(
@@ -457,7 +473,7 @@ export function formatConflictFieldValue(
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   try {
-    return JSON.stringify(value, null, 2);
+    return formatMergeJson(value);
   } catch {
     return String(value);
   }
@@ -533,12 +549,11 @@ export function applyFieldChoiceToMergedObject(
   sourceObj: Record<string, unknown>,
   fieldKey: string,
 ): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...mergedObj };
   if (Object.prototype.hasOwnProperty.call(sourceObj, fieldKey)) {
-    next[fieldKey] = sourceObj[fieldKey];
-  } else {
-    delete next[fieldKey];
+    return { ...mergedObj, [fieldKey]: sourceObj[fieldKey] };
   }
+  const next = { ...mergedObj };
+  delete next[fieldKey];
   return next;
 }
 
@@ -571,7 +586,18 @@ export function getConflictCopyLabelForLocale(locale?: string | null): string {
     : '本地冲突副本';
 }
 
+const snapshotKey = (batch: SyncSnapshotBatchRow) => JSON.stringify([batch.database_name, batch.batch_id]);
 const sourcePageSize = 50;
+const disclosureClass = 'cursor-pointer max-lg:min-h-[var(--touch-target-size)] max-lg:py-3 [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]';
+const wrapActionClass = '!h-auto min-w-0 max-w-full !whitespace-normal [overflow-wrap:anywhere] py-1.5 max-lg:min-h-[var(--touch-target-size)] lg:min-h-[var(--button-height-sm)]';
+
+// React calls this stable ref only when the copyable field mounts. Let
+// keyboard users continue there if removal of the editor left focus on body.
+function focusDetachedDraft(field: HTMLTextAreaElement | null) {
+  if (field && document.activeElement === document.body && !field.closest('[hidden], [inert]')) {
+    field.focus();
+  }
+}
 
 function RestoredSyncRecords({ batch }: { batch: SyncSnapshotBatchRow }) {
   const { t } = useTranslation(['data', 'common']);
@@ -600,7 +626,7 @@ function RestoredSyncRecords({ batch }: { batch: SyncSnapshotBatchRow }) {
         size="sm"
         aria-expanded={offset !== null}
         onClick={() => showPage(offset === null ? 0 : null)}
-        className="min-h-8 text-xs [@media(pointer:coarse)]:min-h-11"
+        className={cn(wrapActionClass, 'text-xs')}
       >
         {offset === null ? t('data:governance.snapshot_read_source') : t('data:governance.snapshot_hide_source')}
       </DsButton>
@@ -615,7 +641,7 @@ function RestoredSyncRecords({ batch }: { batch: SyncSnapshotBatchRow }) {
             <p role="status">{t('data:governance.snapshot_source_empty')}</p>
           ) : rows.map((row, index) => (
             <details key={offset + index} className="rounded border border-border/40 bg-background p-2">
-              <summary className="cursor-pointer py-1">
+              <summary className={cn(disclosureClass, "py-1")}>
                 <span className="font-medium">{getConflictTableDisplayName(row.table_name, t)}</span>
                 {' · '}{t(`data:governance.snapshot_source_${row.source}`)}
                 {row.side === 'local' && <> · {t('data:governance.snapshot_source_local')}</>}
@@ -656,15 +682,22 @@ export const RecordConflictsPanel: React.FC<{
   const { t, i18n } = useTranslation(['data', 'common', 'sync']);
   const [rows, setRows] = useState<RecordConflictRow[]>([]);
   const [totalGroups, setTotalGroups] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const openedLimit = useRef(conflictPageSize);
+  // Block re-entry before React commits disabled buttons. A baseline read
+  // may be superseded by a refresh, a write must complete on the host.
+  const operationInFlight = useRef<'write' | { pair: ConflictPair } | null>(null);
   const [resolvingKey, setResolvingKey] = useState<string | null>(null);
-  const [pendingKeepLocalKey, setPendingKeepLocalKey] = useState<string | null>(null);
-  const [mergeEditing, setMergeEditing] = useState<string | null>(null);
+  const [pendingKeepLocal, setPendingKeepLocal] = useState<ConflictPair | null>(null);
   const [mergeLocalData, setMergeLocalData] = useState<string | null>();
   const [answerMergeJson, setAnswerMergeJson] = useState<string>();
-  const [mergeConflictIds, setMergeConflictIds] = useState<number[]>([]);
+  const [mergeSource, setMergeSource] = useState<ConflictPair | null>(null);
   const [mergeNeedsRefresh, setMergeNeedsRefresh] = useState(false);
-  const openingMerge = useRef(false);
+  const draftNumber = useRef(0);
+  const [detachedDrafts, setDetachedDrafts] = useState<Array<{
+    id: number; databaseName: string; tableName: string; recordId: string; text: string;
+  }>>([]);
   const [mergeText, setMergeText] = useState('');
   const [rawJsonOpen, setRawJsonOpen] = useState(false);
   const [purging, setPurging] = useState(false);
@@ -672,6 +705,10 @@ export const RecordConflictsPanel: React.FC<{
   // [R11-history] 自动快照批次（批量解决/库级策略覆盖前系统自动创建，可单批回退）
   const [snapshotBatches, setSnapshotBatches] = useState<SyncSnapshotBatchRow[]>([]);
   const [snapshotLimit, setSnapshotLimit] = useState(20);
+  const [snapshotLoading, setSnapshotLoading] = useState(true);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const snapshotGeneration = useRef(0);
+  const snapshotSection = useRef<HTMLDivElement>(null);
   const [rollingBackBatch, setRollingBackBatch] = useState<string | null>(null);
   const [pendingBulkResolution, setPendingBulkResolution] = useState<{
     resolution: ResolutionSide; targets: ConflictPair[];
@@ -685,6 +722,7 @@ export const RecordConflictsPanel: React.FC<{
   const sectionRef = useRef<HTMLElement | null>(null);
   const titleId = React.useId();
   const returnToConflict = useRef<string | null>(null);
+  const keepLocalBar = useRef<HTMLDivElement>(null);
   const [deleteDialogExiting, setDeleteDialogExiting] = useState(false);
   const onCountChangeRef = useRef(onCountChange);
   onCountChangeRef.current = onCountChange;
@@ -702,7 +740,59 @@ export const RecordConflictsPanel: React.FC<{
     return () => window.clearTimeout(timer);
   }, [focusSignal]);
 
-  const pairs = useMemo(() => groupConflicts(rows), [rows]);
+  const { pairs, pairsByKey } = useMemo(() => groupConflicts(rows), [rows]);
+  const mergeEditing = mergeSource && pairKey(mergeSource);
+  const busy = resolvingKey !== null || rollingBackBatch !== null || purging;
+  const decisionsDisabled = busy || loading || loadError !== null;
+  const mergeConflictIds = useMemo(() => mergeSource ? conflictIds(mergeSource) : [], [mergeSource]);
+
+  const closeMerge = useCallback(() => {
+    setMergeSource(null);
+    setMergeLocalData(undefined);
+    setAnswerMergeJson(undefined);
+    setMergeNeedsRefresh(false);
+    setMergeText('');
+    setRawJsonOpen(false);
+  }, []);
+
+  React.useLayoutEffect(() => {
+    const isCurrent = (pair: ConflictPair) => {
+      const current = pairsByKey.get(pairKey(pair));
+      return current && sameConflict(current, pair);
+    };
+    const operation = operationInFlight.current;
+    if (operation && operation !== 'write' && !isCurrent(operation.pair)) {
+      operationInFlight.current = null;
+      setResolvingKey(null);
+      returnToConflict.current = pairKey(operation.pair);
+    }
+    if (pendingKeepLocal && !isCurrent(pendingKeepLocal)) setPendingKeepLocal(null);
+    if ((pendingDelete && !isCurrent(pendingDelete.pair)) ||
+        (pendingBulkResolution && !pendingBulkResolution.targets.every(isCurrent))) {
+      setPendingDelete(null);
+      setPendingBulkResolution(null);
+      showGlobalNotification('warning', tRef.current('data:governance.conflict_changed'));
+    }
+    // A focus refresh can observe our own committed row before the write
+    // reply arrives. Only detach the draft after that request has settled.
+    if (!mergeSource || (operation === 'write' && resolvingKey === mergeEditing)) return;
+    const current = pairsByKey.get(pairKey(mergeSource));
+    if (!current || current.decision) {
+      // Another device may have settled this group. Leave a copyable draft
+      // without letting it lock other groups or attach to a future conflict.
+      const { databaseName, tableName, recordId } = mergeSource;
+      const draft = { id: ++draftNumber.current, databaseName, tableName, recordId, text: mergeText };
+      setDetachedDrafts(current => [...current, draft]);
+      closeMerge();
+    } else if (!sameConflict(current, mergeSource)) {
+      setMergeNeedsRefresh(true);
+    }
+  }, [pairsByKey, pendingKeepLocal, pendingDelete, pendingBulkResolution, mergeSource, mergeText, closeMerge, resolvingKey, mergeEditing]);
+
+  useEffect(() => () => {
+    ++requestGeneration.current;
+    ++snapshotGeneration.current;
+  }, []);
 
   React.useLayoutEffect(() => {
     if (deleteDialogExiting) return;
@@ -716,10 +806,17 @@ export const RecordConflictsPanel: React.FC<{
     if (active && active !== document.body && active !== section) return;
     const card = Array.from(section.querySelectorAll<HTMLElement>('[data-conflict-key]'))
       .find(el => el.dataset.conflictKey === key);
-    const target = card ?? section;
+    const target = card?.querySelector<HTMLElement>('[data-conflict-editor]') ?? card ?? section;
     target.focus({ preventScroll: true });
     target.scrollIntoView?.({ block: 'start' });
-  }, [deleteDialogExiting, loading, resolvingKey]);
+  }, [deleteDialogExiting, loading, resolvingKey, mergeEditing, pendingKeepLocal]);
+
+  React.useLayoutEffect(() => {
+    if (!pendingKeepLocal) return;
+    const bar = keepLocalBar.current;
+    bar?.focus({ preventScroll: true });
+    bar?.scrollIntoView?.({ block: 'nearest' });
+  }, [pendingKeepLocal]);
 
   const siblingContextMap = useMemo(() => {
     const resourcesById = new Map<string, { local?: Record<string, unknown>; cloud?: Record<string, unknown> }>();
@@ -745,18 +842,16 @@ export const RecordConflictsPanel: React.FC<{
     return { resourcesById, notesByResourceId };
   }, [pairs]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (append?: { rows: RecordConflictRow[]; total: number }) => {
+    if (!sectionRef.current) return;
     const generation = ++requestGeneration.current;
     setLoading(true);
     try {
-      const [list, counts] = await Promise.all([
-        DataGovernanceApi.listRecordConflicts(500, 0),
-        DataGovernanceApi.countRecordConflicts(),
-      ]);
-      if (requestGeneration.current === generation) {
+      const result = await readConflictWindow(openedLimit.current, () => requestGeneration.current === generation, append);
+      if (result && requestGeneration.current === generation) {
+        const { list, counts, total: nextTotalGroups } = result;
         setRows(list);
-        // count API 的 total_groups 与本面板的 (table, record) 分组分页口径一致
-        const nextTotalGroups = counts.total_groups ?? 0;
+        setLoadError(null);
         setTotalGroups(nextTotalGroups);
         onCountChangeRef.current?.(nextTotalGroups);
         useGlobalSyncStore?.getState?.()?.setUnresolvedConflictCount?.(
@@ -802,7 +897,7 @@ export const RecordConflictsPanel: React.FC<{
                       const resId = note.resourceId ?? note.resource_id;
                       if (resId && resourcesNeedingNoteLookup.has(resId)) {
                         resourceToNoteId.set(resId, note.id);
-                        previews[`vfs|resources|${resId}`] = {
+                        previews[conflictKey('vfs', 'resources', resId)] = {
                           noteId: note.id,
                           resourceId: resId,
                           ...(typeof note.title === 'string' && note.title ? { title: note.title } : {}),
@@ -833,10 +928,10 @@ export const RecordConflictsPanel: React.FC<{
                       ...(typeof resId === 'string' ? { resourceId: resId } : {}),
                     };
                     fetchedByNoteId.set(noteId, entry);
-                    previews[`vfs|notes|${noteId}`] = entry;
+                    previews[conflictKey('vfs', 'notes', noteId)] = entry;
                     if (typeof resId === 'string' && resId) {
-                      previews[`vfs|resources|${resId}`] = {
-                        ...previews[`vfs|resources|${resId}`],
+                      previews[conflictKey('vfs', 'resources', resId)] = {
+                        ...previews[conflictKey('vfs', 'resources', resId)],
                         ...entry,
                       };
                     }
@@ -848,8 +943,8 @@ export const RecordConflictsPanel: React.FC<{
               for (const [resId, noteId] of resourceToNoteId.entries()) {
                 const entry = fetchedByNoteId.get(noteId);
                 if (entry) {
-                  previews[`vfs|resources|${resId}`] = {
-                    ...previews[`vfs|resources|${resId}`],
+                  previews[conflictKey('vfs', 'resources', resId)] = {
+                    ...previews[conflictKey('vfs', 'resources', resId)],
                     ...entry,
                     resourceId: resId,
                   };
@@ -869,44 +964,59 @@ export const RecordConflictsPanel: React.FC<{
         }
       }
     } catch (e: unknown) {
-      showGlobalNotification('error', tRef.current('data:governance.conflict_load_failed', { error: formatConflictError(e, tRef.current) }));
+      if (requestGeneration.current !== generation) return;
+      const message = tRef.current('data:governance.conflict_load_failed', { error: formatConflictError(e, tRef.current) });
+      setLoadError(message);
+      showGlobalNotification('error', message);
     } finally {
-      if (requestGeneration.current === generation) {
-        setLoading(false);
-      }
+      if (requestGeneration.current === generation) setLoading(false);
     }
   }, []);
 
-  const loadMore = useCallback(async () => {
-    const generation = ++requestGeneration.current;
-    setLoading(true);
-    try {
-      const next = await DataGovernanceApi.listRecordConflicts(500, pairs.length);
-      if (requestGeneration.current !== generation) return;
-      setRows((current) => {
-        const byId = new Map(current.map((row) => [`${row.database_name}:${row.id}`, row]));
-        for (const row of next) {
-          byId.set(`${row.database_name}:${row.id}`, row);
-        }
-        return Array.from(byId.values());
-      });
-    } catch (e: unknown) {
-      showGlobalNotification('error', t('data:governance.conflict_load_failed', {
-        error: formatConflictError(e, t),
-      }));
-    } finally {
-      if (requestGeneration.current === generation) {
-        setLoading(false);
-      }
-    }
-  }, [pairs.length, t]);
+  const loadMore = () => {
+    openedLimit.current = pairs.length + conflictPageSize;
+    void refresh({ rows, total: totalGroups });
+  };
 
   useEffect(() => {
     void refresh();
   }, [refresh, refreshSignal]);
 
-  const pairKey = (p: ConflictPair) =>
-    `${p.databaseName}|${p.tableName}|${p.recordId}`;
+  const refreshSnapshots = useCallback(async () => {
+    if (!sectionRef.current) return;
+    const generation = ++snapshotGeneration.current;
+    setSnapshotLoading(true);
+    try {
+      const batches = await DataGovernanceApi.listSyncSnapshotBatches(snapshotLimit);
+      if (snapshotGeneration.current !== generation) return;
+      if (!Array.isArray(batches)) throw new Error(tRef.current('data:load_failed'));
+      setSnapshotBatches(batches);
+      setPendingRollbackBatch(pending => {
+        if (!pending) return null;
+        return batches.find(batch => snapshotKey(batch) === snapshotKey(pending) &&
+          !batch.rolled_back_at && batch.reason === pending.reason && batch.record_count === pending.record_count) ?? null;
+      });
+      setSnapshotError(null);
+    } catch (error) {
+      if (snapshotGeneration.current !== generation) return;
+      setSnapshotError(tRef.current('data:governance.snapshot_load_failed', { error: formatConflictError(error, tRef.current) }));
+    } finally {
+      if (snapshotGeneration.current === generation) setSnapshotLoading(false);
+    }
+  }, [snapshotLimit]);
+
+  // Do not keep a write locked behind superseded reads. Each query owns
+  // its loading state and accepts only its latest response.
+  const refreshAll = useCallback(() => {
+    void refresh();
+    void refreshSnapshots();
+  }, [refresh, refreshSnapshots]);
+
+  const retire = useCallback((groups: ConflictPair[]) => {
+    ++requestGeneration.current;
+    setRows(current => withoutResolved(current, groups));
+    setTotalGroups(current => Math.max(0, current - groups.length));
+  }, []);
 
   const handleResolve = useCallback(
     async (
@@ -915,7 +1025,7 @@ export const RecordConflictsPanel: React.FC<{
       merged?: string,
       options?: { confirmedCloudOnlyKeepLocal?: boolean; mergeAnswers?: boolean },
     ) => {
-      if (resolvingKey !== null || openingMerge.current) return;
+      if (operationInFlight.current || decisionsDisabled) return;
       const key = pairKey(p);
       // cloud-only 组（无 local 快照，典型为 LWW 门败方 DELETE/覆盖）的「保留本地」
       // 语义 = 驳回云端败方变更、保留本地当前业务表行（后端缺 local 侧时自动回退）。
@@ -923,21 +1033,18 @@ export const RecordConflictsPanel: React.FC<{
       if (
         resolution === 'keep_local' &&
         p.locals.length === 0 &&
-        !options?.confirmedCloudOnlyKeepLocal &&
-        pendingKeepLocalKey !== key
+        !options?.confirmedCloudOnlyKeepLocal
       ) {
-        setPendingKeepLocalKey(key);
+        setPendingKeepLocal(p);
         return;
       }
-      if (pendingKeepLocalKey === key) {
-        setPendingKeepLocalKey(null);
-      }
+      setPendingKeepLocal(null);
+      operationInFlight.current = 'write';
       setResolvingKey(key);
       returnToConflict.current = key;
       try {
         const expectedConflictIds = [
-          ...p.locals.map((local) => local.id),
-          ...p.clouds.map((cloud) => cloud.id),
+          ...conflictIds(p),
           ...(p.decision?.kind === 'grade' ? p.decision.relatedIds : []),
         ];
         if (p.decision?.kind === 'grade' && p.decision.activity) {
@@ -975,6 +1082,8 @@ export const RecordConflictsPanel: React.FC<{
             merged,
           );
         }
+        retire([p]);
+        if (mergeEditing === key) closeMerge();
         if (resolution === 'keep_both') {
           showGlobalNotification('success', t('data:governance.conflict_resolved_keep_both'));
         } else {
@@ -983,15 +1092,9 @@ export const RecordConflictsPanel: React.FC<{
             record: conflictPreviews[key]?.title ?? p.recordId,
           }));
         }
-        if (mergeEditing === key) {
-          setMergeEditing(null);
-          setMergeLocalData(null);
-          setMergeNeedsRefresh(false);
-          setMergeText('');
-          setRawJsonOpen(false);
-        }
         notifyLearningSync(p.databaseName);
         window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+        refreshAll();
         // Neither retaining a trashed note nor purging it publishes a new
         // editor body. Dispatching the old preview here could repopulate a tab.
         if (p.databaseName === 'vfs' && p.decision?.kind !== 'cascade'
@@ -1029,41 +1132,35 @@ export const RecordConflictsPanel: React.FC<{
             }));
           }
         }
-        await refresh();
       } catch (e: unknown) {
         if (profileRefreshFailed(e)) {
-          // Do not offer committed IDs again if fetching the next page fails.
-          const ids = new Set([...p.locals, ...p.clouds].map(row => row.id));
-          setRows(current => current.filter(row => row.database_name !== p.databaseName || !ids.has(row.id)));
-          if (mergeEditing === key) {
-            setMergeEditing(null);
-            setMergeLocalData(null);
-            setMergeText('');
-            setMergeNeedsRefresh(false);
-            setRawJsonOpen(false);
-          }
+          retire([p]);
+          if (mergeEditing === key) closeMerge();
           notifyLearningSync(p.databaseName);
           window.dispatchEvent(new CustomEvent('data-governance:local-change'));
           showGlobalNotification('warning', formatConflictError(e, t));
-          await refresh();
+          refreshAll();
           return;
         }
         if (resolution === 'merged' && (getErrorMessage(e).includes(changedMergeBaselineCode) || isOutdatedDecision(e))) {
           setMergeNeedsRefresh(true);
         }
-        if (isOutdatedDecision(e)) await refresh();
+        if (isOutdatedDecision(e)) void refresh();
         showGlobalNotification('error', t('data:governance.conflict_resolve_failed', { error: formatConflictError(e, t) }));
       } finally {
+        operationInFlight.current = null;
         setResolvingKey(null);
       }
     },
-    [conflictPreviews, i18n?.language, mergeConflictIds, mergeEditing, mergeLocalData, pendingKeepLocalKey, refresh, resolvingKey, siblingContextMap.notesByResourceId, t],
+    [closeMerge, conflictPreviews, decisionsDisabled, i18n?.language, mergeConflictIds, mergeEditing, mergeLocalData, refresh, refreshAll, retire, siblingContextMap.notesByResourceId, t],
   );
 
   const loadMergeBaseline = useCallback(async (p: ConflictPair, keepDraft = false) => {
-    if (openingMerge.current || resolvingKey !== null) return;
+    if (operationInFlight.current || decisionsDisabled) return;
     const key = pairKey(p);
-    openingMerge.current = true;
+    const request = { pair: p };
+    operationInFlight.current = request;
+    setPendingKeepLocal(null);
     setResolvingKey(key);
     try {
       const snapshot = await invoke<{ data_json: string | null; answer_merge_json?: string } | null>('data_governance_get_record_conflict_local_data', {
@@ -1071,29 +1168,43 @@ export const RecordConflictsPanel: React.FC<{
         tableName: p.tableName,
         recordId: p.recordId,
       });
+      if (!sectionRef.current || operationInFlight.current !== request) return;
       // The envelope distinguishes a deleted record from a bridge without a live snapshot.
       const currentLocal = snapshot?.data_json;
       if (keepDraft && currentLocal === undefined) throw new Error(t('data:governance.merge_local_updated'));
       setMergeLocalData(currentLocal);
       setAnswerMergeJson(snapshot?.answer_merge_json);
-      setMergeConflictIds([...p.locals, ...p.clouds].map(side => side.id));
+      setMergeSource(p);
       setMergeNeedsRefresh(false);
       if (!keepDraft) {
         const cloud = p.clouds[p.clouds.length - 1]?.data_json;
         const previousLocal = p.locals[p.locals.length - 1]?.data_json;
-        const sameLocal = currentLocal === undefined || (previousLocal !== undefined
-          && canonicalizeValue(parseConflictPlainObject(currentLocal)) === canonicalizeValue(parseConflictPlainObject(previousLocal)));
+        // A new cloud-only row has no local candidate. Starting with null
+        // would silently turn Write Back into a deletion of the only version.
+        let sameLocal = currentLocal === undefined || (currentLocal === null && previousLocal === undefined);
+        if (currentLocal !== undefined && previousLocal !== undefined) {
+          try {
+            sameLocal = dbJsonEquals(parseConflictJson(currentLocal ?? 'null'), parseConflictJson(previousLocal));
+          } catch {
+            // Keep an unparseable legacy snapshot available as raw text.
+            sameLocal = (currentLocal ?? 'null') === previousLocal;
+          }
+        }
         setMergeText(sameLocal ? tryFormatJson(cloud ?? currentLocal ?? previousLocal ?? 'null') : currentLocal ?? 'null');
         setRawJsonOpen(false);
       }
-      setMergeEditing(key);
+      returnToConflict.current = key;
     } catch (error) {
+      if (!sectionRef.current || operationInFlight.current !== request) return;
+      returnToConflict.current = key;
       showGlobalNotification('error', t('data:governance.conflict_load_failed', { error: formatConflictError(error, t) }));
     } finally {
-      openingMerge.current = false;
-      setResolvingKey(null);
+      if (operationInFlight.current === request) {
+        operationInFlight.current = null;
+        setResolvingKey(null);
+      }
     }
-  }, [resolvingKey, t]);
+  }, [decisionsDisabled, t]);
 
   // A deletion of review history or an independent file copy needs a
   // separate choice. Freeze the other groups and their IDs at confirmation.
@@ -1115,20 +1226,16 @@ export const RecordConflictsPanel: React.FC<{
   const executeBulkResolve = useCallback(async (
     { resolution, targets }: { resolution: ResolutionSide; targets: ConflictPair[] },
   ) => {
-    if (targets.length === 0) return;
-
-    setLoading(true);
+    if (!targets.length || operationInFlight.current || decisionsDisabled || mergeEditing !== null) return;
+    operationInFlight.current = 'write';
     setResolvingKey('bulk');
-    let resolved = 0;
+    const committed: ConflictPair[] = [];
     let profilePending = false;
     const failures: string[] = [];
     try {
       // 后端全局数据治理锁是单持有者；顺序执行避免 Promise 风暴和静默部分超时。
       for (const pair of targets) {
-        const expectedConflictIds = [
-          ...pair.locals.map((local) => local.id),
-          ...pair.clouds.map((cloud) => cloud.id),
-        ];
+        const expectedConflictIds = conflictIds(pair);
         try {
           await DataGovernanceApi.resolveRecordConflict(
             pair.databaseName,
@@ -1138,16 +1245,18 @@ export const RecordConflictsPanel: React.FC<{
             expectedConflictIds,
             undefined,
           );
-          resolved += 1;
+          committed.push(pair);
         } catch (error) {
           if (profileRefreshFailed(error)) {
-            resolved += 1;
+            committed.push(pair);
             profilePending = true;
             continue;
           }
-          failures.push(`${getConflictTableDisplayName(pair.tableName, t)}/${pair.recordId}: ${formatConflictError(error, t)}`);
+          failures.push(`${getDatabaseDisplayName(pair.databaseName, t)}/${getConflictTableDisplayName(pair.tableName, t)}/${pair.recordId}: ${formatConflictError(error, t)}`);
         }
       }
+      const resolved = committed.length;
+      if (resolved) retire(committed);
       if (failures.length > 0) {
         showGlobalNotification('warning', t('data:governance.conflict_bulk_partial', {
           resolved,
@@ -1161,26 +1270,18 @@ export const RecordConflictsPanel: React.FC<{
           count: resolved,
         }));
       }
-      if (resolved > 0) notifyLearningSync();
-      window.dispatchEvent(new CustomEvent('data-governance:local-change'));
-      await refresh();
+      if (resolved) {
+        notifyLearningSync();
+        window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+      }
+      refreshAll();
     } finally {
+      operationInFlight.current = null;
       setResolvingKey(null);
-      setLoading(false);
     }
-  }, [refresh, t]);
+  }, [decisionsDisabled, mergeEditing, refreshAll, retire, t]);
 
-  // [R11-history] 撤销入口：加载最近的自动快照批次（只读）
-  const refreshSnapshots = useCallback(async () => {
-    try {
-      const batches = await DataGovernanceApi.listSyncSnapshotBatches(snapshotLimit);
-      setSnapshotBatches(batches);
-    } catch (e: unknown) {
-      showGlobalNotification('error', tRef.current('data:governance.snapshot_load_failed', { error: formatConflictError(e, tRef.current) }));
-    }
-  }, [snapshotLimit]);
-
-  useRefreshOnReturn(() => { void refresh(); void refreshSnapshots(); });
+  useRefreshOnReturn(refreshAll);
 
   useEffect(() => {
     void refreshSnapshots();
@@ -1188,8 +1289,9 @@ export const RecordConflictsPanel: React.FC<{
 
   // [R11-history] 单批回退：使用显式确认弹窗后按批次恢复记录到快照时的状态
   const executeRollbackBatch = useCallback(async (batch: SyncSnapshotBatchRow) => {
-    if (batch.reason === 'restored_source') return;
-    setRollingBackBatch(batch.batch_id);
+    if (batch.reason === 'restored_source' || batch.rolled_back_at || operationInFlight.current || snapshotLoading || snapshotError) return;
+    operationInFlight.current = 'write';
+    setRollingBackBatch(snapshotKey(batch));
     try {
       const outcome = await DataGovernanceApi.rollbackSyncSnapshotBatch(
         batch.database_name,
@@ -1200,13 +1302,21 @@ export const RecordConflictsPanel: React.FC<{
         deleted: outcome.deleted,
         skipped: outcome.skipped,
       }));
-      await Promise.all([refresh(), refreshSnapshots()]);
-    } catch (e: unknown) {
-      showGlobalNotification('error', t('data:governance.snapshot_rollback_failed', { error: formatConflictError(e, t) }));
+    } catch (error) {
+      if (!profileRefreshFailed(error)) {
+        showGlobalNotification('error', t('data:governance.snapshot_rollback_failed', { error: formatConflictError(error, t) }));
+        return;
+      }
+      notifyLearningSync(batch.database_name);
+      showGlobalNotification('warning', formatConflictError(error, t));
     } finally {
+      operationInFlight.current = null;
       setRollingBackBatch(null);
     }
-  }, [refresh, refreshSnapshots, t]);
+    setSnapshotBatches(current => current.filter(item => snapshotKey(item) !== snapshotKey(batch)));
+    window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+    refreshAll();
+  }, [refreshAll, snapshotError, snapshotLoading, t]);
 
   const snapshotReasonLabel = useCallback((reason: string): string => {
     switch (reason) {
@@ -1224,6 +1334,8 @@ export const RecordConflictsPanel: React.FC<{
   }, [t]);
 
   const handlePurgeResolved = useCallback(async () => {
+    if (operationInFlight.current) return;
+    operationInFlight.current = 'write';
     setPurging(true);
     try {
       const n = await DataGovernanceApi.purgeResolvedConflicts(30);
@@ -1232,6 +1344,7 @@ export const RecordConflictsPanel: React.FC<{
     } catch (e: unknown) {
       showGlobalNotification('error', t('data:governance.conflict_purge_failed', { error: formatConflictError(e, t) }));
     } finally {
+      operationInFlight.current = null;
       setPurging(false);
     }
   }, [refresh, t]);
@@ -1309,7 +1422,7 @@ export const RecordConflictsPanel: React.FC<{
           isDiff ? 'bg-warning/12 text-foreground ring-1 ring-warning/25' : 'text-foreground/85',
         )}
       >
-        <dt className="text-2xs font-medium text-muted-foreground" title={fieldKey}>
+        <dt className="text-2xs font-medium text-muted-foreground [overflow-wrap:anywhere]" title={fieldKey}>
           {fieldKey === 'user_answer' && extraPrimary?.decision?.kind === 'grade' && extraPrimary.decision.activity?.mode === 'continued'
             ? t('data:governance.disputed_attempt')
             : fieldKey === 'answer' && extraPrimary?.answers ? t('data:governance.answer_reference')
@@ -1361,7 +1474,7 @@ export const RecordConflictsPanel: React.FC<{
         </dl>
         {collapsedMetadataKeys.length > 0 && (
           <details className="rounded border border-border/30 bg-background/40 px-2 py-1">
-            <summary className="cursor-pointer select-none text-2xs text-muted-foreground hover:text-foreground">
+            <summary className={cn(disclosureClass, 'select-none text-2xs text-muted-foreground hover:text-foreground')}>
               {t('data:governance.conflict_metadata_toggle', { count: collapsedMetadataKeys.length })}
             </summary>
             <dl className="mt-1.5 space-y-1">
@@ -1400,71 +1513,98 @@ export const RecordConflictsPanel: React.FC<{
         jumpHighlighted && 'ring-2 ring-warning/60 ring-offset-2 ring-offset-background',
       )}
     >
-      <GroupTitle
-        title={
-          <span id={titleId} className="tabular-nums">
-            {/* 标题只报未解决冲突总数；「已加载 X/Y」的分页细节留给下方加载更多按钮 */}
-            {t('sync:record_conflict_panel.title', {
-              count: Math.max(totalGroups, pairs.length),
-            })}
-          </span>
-        }
-        description={
-          <div className="space-y-0.5">
-            <p>{t('data:governance.conflict_panel_desc')}</p>
-            {bulkPairs.length !== pairs.length && <p>{t('data:governance.conflict_individual_only')}</p>}
-            {/* [R11-history] 「可撤销」人话：批量/库级覆盖前自动快照，误操作可回退 */}
-            <p>{t('sync:record_conflict_panel.undoable_hint')}</p>
-          </div>
-        }
-        actions={
-          <>
-            <DsButton
-              variant="outline"
-              size="sm"
-              onClick={() => requestBulkResolve('keep_local')}
-              disabled={loading || bulkPairs.length === 0 || resolvingKey !== null}
-              className="max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
-            >
-              {t('data:governance.conflict_bulk_keep_local')}
-            </DsButton>
-            <DsButton
-              variant="outline"
-              size="sm"
-              onClick={() => requestBulkResolve('keep_cloud')}
-              disabled={loading || bulkPairs.every((p) => p.clouds.length === 0) || resolvingKey !== null}
-              className="max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
-            >
-              {t('data:governance.conflict_bulk_use_cloud')}
-            </DsButton>
-            <DsButton
-              variant="outline"
-              size="sm"
-              onClick={handlePurgeResolved}
-              disabled={purging}
-              className="max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
-              title={t('data:governance.conflict_purge_title')}
-            >
-              <Trash size={14} className="mr-1.5" />
-              {t('data:governance.conflict_purge_button')}
-            </DsButton>
-          </>
-        }
-      />
+      <div className="mb-3">
+        <GroupTitle
+          title={
+            <span id={titleId} className="tabular-nums">
+              {/* 标题只报未解决冲突总数；「已加载 X/Y」的分页细节留给下方加载更多按钮 */}
+              {t('sync:record_conflict_panel.title', {
+                count: Math.max(totalGroups, pairs.length),
+              })}
+            </span>
+          }
+          description={
+            <div className="space-y-0.5">
+              <p>{t('data:governance.conflict_panel_desc')}</p>
+              {bulkPairs.length !== pairs.length && <p>{t('data:governance.conflict_individual_only')}</p>}
+              {/* [R11-history] 「可撤销」人话：批量/库级覆盖前自动快照，误操作可回退 */}
+              <p>{t('sync:record_conflict_panel.undoable_hint')}</p>
+            </div>
+          }
+        />
+        <div className="flex min-w-0 flex-wrap justify-end gap-2 px-1">
+          <DsButton
+            variant="outline"
+            size="sm"
+            onClick={() => requestBulkResolve('keep_local')}
+            disabled={decisionsDisabled || mergeEditing !== null || bulkPairs.length === 0}
+            className={wrapActionClass}
+          >
+            {t('data:governance.conflict_bulk_keep_local')}
+          </DsButton>
+          <DsButton
+            variant="outline"
+            size="sm"
+            onClick={() => requestBulkResolve('keep_cloud')}
+            disabled={decisionsDisabled || mergeEditing !== null || bulkPairs.every((p) => p.clouds.length === 0)}
+            className={wrapActionClass}
+          >
+            {t('data:governance.conflict_bulk_use_cloud')}
+          </DsButton>
+          <DsButton
+            variant="outline"
+            size="sm"
+            onClick={handlePurgeResolved}
+            disabled={busy}
+            className={wrapActionClass}
+            title={t('data:governance.conflict_purge_title')}
+          >
+            <Trash size={14} className="mr-1.5" />
+            {t('data:governance.conflict_purge_button')}
+          </DsButton>
+        </div>
+      </div>
       <div className="rounded-2xl bg-muted p-4 space-y-3">
-        {pairs.length === 0 && !loading && (
+        {loadError && (
+          <div className="space-y-2 rounded-md border border-destructive/30 bg-destructive/5 p-3">
+            <div role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">{loadError}</div>
+            <DsButton size="sm" variant="ghost" disabled={loading || busy}
+              onClick={() => { returnToConflict.current = mergeEditing ?? ''; void refresh(); }}>
+              {t('common:actions.retry')}
+            </DsButton>
+          </div>
+        )}
+        {detachedDrafts.map(draft => (
+          <div key={draft.id} role="group" aria-labelledby={`${titleId}-draft-${draft.id}`}
+            className="space-y-2 rounded-md border border-warning/40 p-3 text-xs [overflow-wrap:anywhere]">
+            <p id={`${titleId}-draft-${draft.id}`} className="font-medium">
+              {getDatabaseDisplayName(draft.databaseName, t)} · {getConflictTableDisplayName(draft.tableName, t)} · {draft.recordId}
+            </p>
+            <p role="alert">{t('data:governance.conflict_changed')}</p>
+            <Textarea ref={focusDetachedDraft} readOnly aria-label={t('data:governance.merge_raw_json_summary')}
+              className="scroll-area--native h-32 w-full font-mono text-xs" value={draft.text} />
+            <DsButton size="sm" variant="ghost" onClick={() => {
+              sectionRef.current?.focus({ preventScroll: true });
+              setDetachedDrafts(current => current.filter(item => item.id !== draft.id));
+            }}>
+              {t('common:actions.close')}
+            </DsButton>
+          </div>
+        ))}
+        {!pairs.length && loading && !loadError && <p role="status" className="text-sm text-muted-foreground">{t('common:loading')}</p>}
+        {pairs.length === 0 && !loading && !loadError && totalGroups === 0 && (
           <div className="text-sm text-muted-foreground flex items-center gap-2 py-4">
             <CheckCircle size={16} className="text-success" />
             {t('data:governance.conflict_empty')}
           </div>
         )}
-        {pairs.length < totalGroups && (
+        {!loadError && pairs.length < totalGroups && (
           <DsButton
             variant="outline"
             size="sm"
             onClick={() => void loadMore()}
-            disabled={loading}
-            className="w-full [@media(pointer:coarse)]:!min-h-11"
+            disabled={loading || busy}
+            className={cn(wrapActionClass, 'w-full')}
           >
             {loading && <CircleNotch size={14} className="mr-1.5 animate-spin" />}
             {t('data:governance.conflict_load_more', {
@@ -1473,9 +1613,10 @@ export const RecordConflictsPanel: React.FC<{
             })}
           </DsButton>
         )}
-        {pairs.map((p) => {
+        {pairs.map((p, index) => {
+          const contextId = `${titleId}-context-${index}`;
+          const databaseLabel = getDatabaseDisplayName(p.databaseName, t);
           const key = pairKey(p);
-          const isResolving = resolvingKey === key;
           const isEditing = !p.decision && mergeEditing === key;
           const latestLocal = p.locals[p.locals.length - 1];
           const latestCloud = p.clouds[p.clouds.length - 1];
@@ -1636,9 +1777,9 @@ export const RecordConflictsPanel: React.FC<{
               data-conflict-key={key}
               tabIndex={-1}
               role="group"
-              aria-label={readableTitle ?? friendlyTableName}
+              aria-label={`${readableTitle ?? p.recordId} · ${databaseLabel} · ${friendlyTableName}`}
               data-testid={`conflict-card-${p.recordId}`}
-              className="min-w-0 rounded-lg border border-border/50 bg-background/40 p-3 space-y-2.5 [container-type:inline-size] scroll-mt-4 focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-w-0 rounded-lg border border-border/50 bg-background/40 p-3 space-y-2.5 [overflow-wrap:anywhere] [container-type:inline-size] scroll-mt-4 focus-visible:ring-2 focus-visible:ring-ring"
             >
               {/* 窄屏：标题行 + 操作按钮自动换行，避免 360px 横向溢出 */}
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1646,9 +1787,9 @@ export const RecordConflictsPanel: React.FC<{
                   <div className="text-sm font-semibold text-foreground break-words">
                     {readableTitle ?? friendlyTableName}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                  <div id={contextId} className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                     <span title={p.databaseName}>
-                      {getDatabaseDisplayName(p.databaseName, t)}
+                      {databaseLabel}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span title={p.tableName}>{friendlyTableName}</span>
@@ -1660,7 +1801,7 @@ export const RecordConflictsPanel: React.FC<{
                     )}
                   </div>
                   <details className="pt-0.5 text-2xs text-muted-foreground/80">
-                    <summary className="cursor-pointer select-none hover:text-foreground">
+                    <summary className={cn(disclosureClass, 'select-none hover:text-foreground')}>
                       {t('data:governance.conflict_technical_id_label')}
                     </summary>
                     <div className="mt-0.5 font-mono break-all">
@@ -1694,8 +1835,8 @@ export const RecordConflictsPanel: React.FC<{
                         <DsButton
                           size="sm"
                           variant="primary"
-                          className="min-h-11 whitespace-normal"
-                          disabled={isResolving}
+                          className={wrapActionClass}
+                          disabled={decisionsDisabled}
                           onClick={() => void handleResolve(p, 'merged', answerMergeJson, { mergeAnswers: true })}
                         >
                           {t('data:governance.answer_merge_apply')}
@@ -1746,7 +1887,7 @@ export const RecordConflictsPanel: React.FC<{
                         {decision.page && <p className="font-medium">{t('data:governance.file_local_page', { page: decision.page })}</p>}
                         {decision.bookmarks.length > 0 && (
                           <details>
-                            <summary className="cursor-pointer">
+                            <summary className={disclosureClass}>
                               {t('data:governance.file_local_bookmarks', { count: decision.bookmarks.length })}
                             </summary>
                             <ul className="mt-1 space-y-1 break-words">
@@ -1776,10 +1917,11 @@ export const RecordConflictsPanel: React.FC<{
                   <DsButton
                     variant="outline"
                     size="sm"
+                    aria-describedby={contextId}
                     onClick={() => choose('keep_local')}
                     aria-label={pairs.length > 1 || removesContent('keep_local')
                       ? `${localLabel} · ${readableTitle ?? p.recordId}` : undefined}
-                    disabled={resolvingKey !== null || isEditing}
+                    disabled={decisionsDisabled || isEditing}
                     className="!h-auto min-h-[44px] sm:min-h-[36px] min-w-0 max-w-full w-full sm:w-auto justify-center !whitespace-normal [overflow-wrap:anywhere] text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
                     title={!latestLocal ? t('data:governance.conflict_cloud_only_hint') : undefined}
                   >
@@ -1788,10 +1930,11 @@ export const RecordConflictsPanel: React.FC<{
                   <DsButton
                     variant="outline"
                     size="sm"
+                    aria-describedby={contextId}
                     onClick={() => choose('keep_cloud')}
                     aria-label={pairs.length > 1 || removesContent('keep_cloud')
                       ? `${cloudLabel} · ${readableTitle ?? p.recordId}` : undefined}
-                    disabled={resolvingKey !== null || isEditing || !latestCloud || activity?.canUseCloud === false}
+                    disabled={decisionsDisabled || isEditing || !latestCloud || activity?.canUseCloud === false}
                     className="!h-auto min-h-[44px] sm:min-h-[36px] min-w-0 max-w-full w-full sm:w-auto justify-center !whitespace-normal [overflow-wrap:anywhere] text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
                     title={
                       p.clouds.length > 1
@@ -1806,9 +1949,10 @@ export const RecordConflictsPanel: React.FC<{
                       <DsButton
                         variant="primary"
                         size="sm"
+                        aria-describedby={contextId}
                         data-testid="conflict-keep-both-button"
                         onClick={() => handleResolve(p, 'keep_both')}
-                        disabled={isResolving || isEditing || !canKeepBoth}
+                        disabled={decisionsDisabled || isEditing || !canKeepBoth}
                         className="!h-auto min-h-[44px] sm:min-h-[36px] min-w-0 max-w-full w-full sm:w-auto justify-center !whitespace-normal [overflow-wrap:anywhere] text-center leading-tight border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary hover:bg-primary/15"
                         title={
                           canKeepBoth
@@ -1821,8 +1965,9 @@ export const RecordConflictsPanel: React.FC<{
                       <DsButton
                         variant="outline"
                         size="sm"
+                        aria-describedby={contextId}
                         onClick={() => void loadMergeBaseline(p)}
-                        disabled={resolvingKey !== null || mergeEditing !== null}
+                        disabled={decisionsDisabled || mergeEditing !== null}
                         className="!h-auto min-h-[44px] sm:min-h-[36px] min-w-0 max-w-full w-full sm:w-auto justify-center !whitespace-normal [overflow-wrap:anywhere] text-center leading-tight border border-border/60 bg-background/80 px-3 py-1.5 text-xs hover:bg-muted/60"
                       >
                         <PencilSimple size={14} className="mr-1 shrink-0" />
@@ -1832,37 +1977,49 @@ export const RecordConflictsPanel: React.FC<{
                   )}
                 </div>
               </div>
-              {pendingKeepLocalKey === key && !latestLocal && (
+              {pendingKeepLocal && sameConflict(p, pendingKeepLocal) && !latestLocal && (
                 <div
+                  ref={keepLocalBar}
                   data-testid="conflict-keep-local-confirm-bar"
                   role="alertdialog"
+                  tabIndex={-1}
+                  aria-describedby={`${titleId}-confirm`}
                   aria-label={t('data:governance.keep_local')}
+                  onKeyDown={event => {
+                    if (event.key !== 'Escape' || busy) return;
+                    event.stopPropagation();
+                    returnToConflict.current = key;
+                    setPendingKeepLocal(null);
+                  }}
                   className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
                 >
-                  <span className="min-w-0 flex-1 break-words">
+                  <span id={`${titleId}-confirm`} className="min-w-0 grow basis-48 [overflow-wrap:anywhere]">
                     {t('data:governance.conflict_keep_local_cloud_only_confirm', {
                       table: p.tableName,
                       record: p.recordId,
                     })}
                   </span>
-                  <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <DsButton
                       variant="outline"
                       size="sm"
-                      disabled={isResolving}
+                      disabled={decisionsDisabled}
                       onClick={() => void handleResolve(p, 'keep_local', undefined, { confirmedCloudOnlyKeepLocal: true })}
                       data-testid="conflict-keep-local-confirm-button"
-                      className="h-7 border-warning/50 bg-background text-xs font-medium max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
+                      className={cn(wrapActionClass, 'border-warning/50 bg-background text-xs font-medium')}
                     >
                       {t('data:governance.keep_local')} · {t('common:confirm')}
                     </DsButton>
                     <DsButton
                       variant="ghost"
                       size="sm"
-                      disabled={isResolving}
-                      onClick={() => setPendingKeepLocalKey(null)}
+                      disabled={decisionsDisabled}
+                      onClick={() => {
+                        returnToConflict.current = key;
+                        setPendingKeepLocal(null);
+                      }}
                       data-testid="conflict-keep-local-cancel-button"
-                      className="h-7 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
+                      className={cn(wrapActionClass, 'text-xs')}
                     >
                       {t('common:cancel')}
                     </DsButton>
@@ -1888,7 +2045,7 @@ export const RecordConflictsPanel: React.FC<{
                   <div className="font-medium text-foreground">
                     {t('data:governance.conflict_content_diff')}
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-2 [@container(min-width:26rem)]:grid-cols-2">
                     <div className="min-w-0 rounded border border-border/30 bg-background/70 p-2">
                       <div className="mb-1 text-2xs font-medium text-muted-foreground">
                         {t('data:governance.local')}
@@ -1909,7 +2066,7 @@ export const RecordConflictsPanel: React.FC<{
                 </div>
               )}
               {/* local/cloud 对比：<sm 上下堆叠，360px 下零横向溢出 */}
-              <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2 text-xs [@container(min-width:26rem)]:grid-cols-2">
                 <div className="min-w-0 rounded border border-border/30 bg-muted/20 p-2">
                   <div className="mb-1 flex flex-wrap items-center gap-1.5 text-muted-foreground">
                     <span className="font-medium text-foreground">{t('data:governance.local')}</span>
@@ -1998,12 +2155,15 @@ export const RecordConflictsPanel: React.FC<{
                 </div>
               </div>
               {isEditing && (
-                <div className="space-y-3 pt-2 border-t border-border/30">
+                <div data-conflict-editor role="group" tabIndex={-1}
+                  aria-label={t(p.answers ? 'data:governance.compare_answers' : 'data:governance.manual_merge')}
+                  aria-describedby={contextId}
+                  className="space-y-3 scroll-mt-4 pt-2 border-t border-border/30 focus-visible:ring-2 focus-visible:ring-ring">
                   <div className="text-xs text-muted-foreground">
                     {t('data:governance.merge_hint')}
                   </div>
                   {mergeNeedsRefresh && (
-                    <DsButton variant="ghost" size="sm" onClick={() => void loadMergeBaseline(p, true)} disabled={isResolving}>
+                    <DsButton variant="ghost" size="sm" className={wrapActionClass} onClick={() => void loadMergeBaseline(p, true)} disabled={decisionsDisabled}>
                       {t('data:governance.merge_refresh_comparison')}
                     </DsButton>
                   )}
@@ -2038,26 +2198,26 @@ export const RecordConflictsPanel: React.FC<{
                           <DsButton
                             variant="outline"
                             size="sm"
-                            disabled={!localParsed}
+                            disabled={busy || !localParsed}
                             onClick={() => {
                               if (localParsed) {
-                                setMergeText(JSON.stringify(localParsed, null, 2));
+                                setMergeText(formatMergeJson(localParsed));
                               }
                             }}
-                            className="h-7 text-xs max-md:min-h-11"
+                            className={cn(wrapActionClass, 'text-xs')}
                           >
                             {t('data:governance.merge_select_all_local')}
                           </DsButton>
                           <DsButton
                             variant="outline"
                             size="sm"
-                            disabled={!cloudParsed}
+                            disabled={busy || !cloudParsed}
                             onClick={() => {
                               if (cloudParsed) {
-                                setMergeText(JSON.stringify(cloudParsed, null, 2));
+                                setMergeText(formatMergeJson(cloudParsed));
                               }
                             }}
-                            className="h-7 text-xs max-md:min-h-11"
+                            className={cn(wrapActionClass, 'text-xs')}
                           >
                             {t('data:governance.merge_select_all_cloud')}
                           </DsButton>
@@ -2082,7 +2242,7 @@ export const RecordConflictsPanel: React.FC<{
                             >
                               <div className="flex flex-wrap items-center justify-between gap-1.5">
                                 <span
-                                  className="font-medium text-foreground break-words"
+                                  className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]"
                                   title={fieldRow.key}
                                 >
                                   {friendlyFieldLabel}
@@ -2104,11 +2264,11 @@ export const RecordConflictsPanel: React.FC<{
                                       : t('data:governance.merge_same_badge')}
                                 </span>
                               </div>
-                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 min-w-0">
+                              <div className="grid grid-cols-1 gap-2 [@container(min-width:26rem)]:grid-cols-2 min-w-0">
                                 <DsButton
                                   type="button"
                                   variant="ghost"
-                                  disabled={!localParsed}
+                                  disabled={busy || !localParsed}
                                   aria-label={t('data:governance.merge_use_local_field', { field: friendlyFieldLabel })}
                                   aria-pressed={fieldRow.matchesLocal}
                                   onClick={() => {
@@ -2118,7 +2278,7 @@ export const RecordConflictsPanel: React.FC<{
                                       localParsed,
                                       fieldRow.key,
                                     );
-                                    setMergeText(JSON.stringify(next, null, 2));
+                                    setMergeText(formatMergeJson(next));
                                   }}
                                   className={cn(
                                     '!h-auto min-w-0 w-full flex-col items-start justify-start gap-1 whitespace-normal rounded-md border px-2.5 py-2 text-left font-normal transition-colors',
@@ -2128,7 +2288,7 @@ export const RecordConflictsPanel: React.FC<{
                                       : 'border-border/30 bg-background/40 text-muted-foreground hover:border-border/60 hover:text-foreground',
                                   )}
                                 >
-                                  <div className="flex w-full items-center justify-between gap-2 text-2xs font-medium text-muted-foreground">
+                                  <div className="flex w-full flex-wrap items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
                                     <span>{t('data:governance.merge_local_col')}</span>
                                     {fieldRow.matchesLocal && (
                                       <span className="text-primary">{t('data:governance.merge_selected_badge')}</span>
@@ -2146,7 +2306,7 @@ export const RecordConflictsPanel: React.FC<{
                                 <DsButton
                                   type="button"
                                   variant="ghost"
-                                  disabled={!cloudParsed}
+                                  disabled={busy || !cloudParsed}
                                   aria-label={t('data:governance.merge_use_cloud_field', { field: friendlyFieldLabel })}
                                   aria-pressed={fieldRow.matchesCloud}
                                   onClick={() => {
@@ -2156,7 +2316,7 @@ export const RecordConflictsPanel: React.FC<{
                                       cloudParsed,
                                       fieldRow.key,
                                     );
-                                    setMergeText(JSON.stringify(next, null, 2));
+                                    setMergeText(formatMergeJson(next));
                                   }}
                                   className={cn(
                                     '!h-auto min-w-0 w-full flex-col items-start justify-start gap-1 whitespace-normal rounded-md border px-2.5 py-2 text-left font-normal transition-colors',
@@ -2166,7 +2326,7 @@ export const RecordConflictsPanel: React.FC<{
                                       : 'border-border/30 bg-background/40 text-muted-foreground hover:border-border/60 hover:text-foreground',
                                   )}
                                 >
-                                  <div className="flex w-full items-center justify-between gap-2 text-2xs font-medium text-muted-foreground">
+                                  <div className="flex w-full flex-wrap items-center justify-between gap-1 text-2xs font-medium text-muted-foreground">
                                     <span>{t('data:governance.merge_cloud_col')}</span>
                                     {fieldRow.matchesCloud && (
                                       <span className="text-primary">{t('data:governance.merge_selected_badge')}</span>
@@ -2198,15 +2358,17 @@ export const RecordConflictsPanel: React.FC<{
 
                   {isEditing && mergedParsed && bodyEditKey && (
                     <div className="space-y-1.5 rounded-lg border border-border/40 bg-background/60 p-3">
-                      <label className="text-xs font-medium text-foreground">
+                      <label htmlFor={`${titleId}-body`} className="text-xs font-medium text-foreground">
                         {t('data:governance.conflict_note_body')}
                       </label>
                       <Textarea
+                        id={`${titleId}-body`}
+                        readOnly={busy}
                         data-testid="conflict-manual-body-editor"
                         className="scroll-area--native min-h-24 w-full text-xs font-sans"
                         value={typeof mergedParsed[bodyEditKey] === 'string' ? (mergedParsed[bodyEditKey] as string) : ''}
                         onChange={(e) => {
-                          setMergeText(JSON.stringify({ ...mergedParsed, [bodyEditKey]: e.target.value }, null, 2));
+                          setMergeText(formatMergeJson({ ...mergedParsed, [bodyEditKey]: e.target.value }));
                         }}
                       />
                     </div>
@@ -2224,7 +2386,7 @@ export const RecordConflictsPanel: React.FC<{
                           setRawJsonOpen((prev) => !prev);
                         }
                       }}
-                      className="flex cursor-pointer list-none items-center gap-1.5 py-1 text-xs font-medium text-muted-foreground select-none hover:text-foreground"
+                      className={cn(disclosureClass, 'flex list-none items-center gap-1.5 py-1 text-xs font-medium text-muted-foreground select-none hover:text-foreground')}
                     >
                       <CaretRight
                         size={12}
@@ -2234,6 +2396,8 @@ export const RecordConflictsPanel: React.FC<{
                     </summary>
                     <div className="pt-2 pb-1">
                       <Textarea
+                        readOnly={busy}
+                        aria-label={t('data:governance.merge_raw_json_summary')}
                         data-testid="conflict-raw-json-textarea"
                         className="scroll-area--native h-32 w-full text-xs font-mono"
                         value={mergeText}
@@ -2243,18 +2407,16 @@ export const RecordConflictsPanel: React.FC<{
                     </div>
                   </details>
 
-                  <div className="flex gap-2 justify-end">
+                  <div className="flex flex-wrap gap-2 justify-end">
                     <DsButton
                       variant="outline"
                       size="sm"
+                      disabled={busy}
                       onClick={() => {
-                        setMergeEditing(null);
-                        setMergeLocalData(null);
-                        setMergeNeedsRefresh(false);
-                        setMergeText('');
-                        setRawJsonOpen(false);
+                        returnToConflict.current = key;
+                        closeMerge();
                       }}
-                      className="h-7 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
+                      className={cn(wrapActionClass, 'text-xs')}
                     >
                       {t('common:actions.cancel')}
                     </DsButton>
@@ -2270,8 +2432,8 @@ export const RecordConflictsPanel: React.FC<{
                         }
                         void handleResolve(p, 'merged', mergeText);
                       }}
-                      disabled={isResolving || mergeNeedsRefresh}
-                      className="h-7 text-xs max-md:min-h-11 [@media(pointer:coarse)]:!min-h-11"
+                      disabled={decisionsDisabled || mergeNeedsRefresh}
+                      className={cn(wrapActionClass, 'text-xs')}
                     >
                       {t('data:governance.write_back')}
                     </DsButton>
@@ -2283,7 +2445,8 @@ export const RecordConflictsPanel: React.FC<{
         })}
 
         {/* [R11-history] 撤销入口：自动快照批次列表 + 单批回退 */}
-        <div className="pt-3 border-t border-border/30 space-y-2">
+        <div ref={snapshotSection} tabIndex={-1} role="group" aria-label={t('data:governance.snapshot_section_title')}
+          className="pt-3 border-t border-border/30 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-sm font-medium">
               {t('data:governance.snapshot_section_title')}
@@ -2292,20 +2455,33 @@ export const RecordConflictsPanel: React.FC<{
           <div className="text-xs text-muted-foreground">
             {t('data:governance.snapshot_section_desc')}
           </div>
-          {snapshotBatches.length === 0 && (
+          {snapshotError && (
+            <div className="space-y-1 text-xs">
+              <p role="alert" className="text-destructive [overflow-wrap:anywhere]">{snapshotError}</p>
+              <DsButton variant="ghost" size="sm" disabled={busy || snapshotLoading} onClick={() => {
+                snapshotSection.current?.focus({ preventScroll: true });
+                void refreshSnapshots();
+              }}>
+                {t('common:actions.retry')}
+              </DsButton>
+            </div>
+          )}
+          {!snapshotBatches.length && snapshotLoading && !snapshotError &&
+            <p role="status" className="text-xs text-muted-foreground">{t('common:loading')}</p>}
+          {snapshotBatches.length === 0 && !snapshotLoading && !snapshotError && (
             <div className="text-xs text-muted-foreground py-1">
               {t('data:governance.snapshot_empty')}
             </div>
           )}
           {snapshotBatches.map((batch) => {
-            const isRollingBack = rollingBackBatch === batch.batch_id;
+            const isRollingBack = rollingBackBatch === snapshotKey(batch);
             const rolledBack = Boolean(batch.rolled_back_at);
             return (
               <div
-                key={`${batch.database_name}|${batch.batch_id}`}
+                key={snapshotKey(batch)}
                 className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/30 bg-muted/20 p-2 text-xs"
               >
-                <div className="space-x-2 break-all">
+                <div className="min-w-0 space-x-2 break-all">
                   <span className="font-medium">{snapshotReasonLabel(batch.reason)}</span>
                   <span className="text-muted-foreground">{getDatabaseDisplayName(batch.database_name, t)}</span>
                   <span className="text-muted-foreground">{formatDetectedAt(batch.created_at)}</span>
@@ -2323,8 +2499,8 @@ export const RecordConflictsPanel: React.FC<{
                     variant="ghost"
                     size="sm"
                     onClick={() => setPendingRollbackBatch(batch)}
-                    disabled={rolledBack || rollingBackBatch !== null || loading}
-                    className="h-7 text-xs"
+                    disabled={rolledBack || snapshotLoading || snapshotError !== null || busy || mergeEditing !== null}
+                    className={cn(wrapActionClass, 'text-xs')}
                     title={t('data:governance.snapshot_rollback_confirm', { count: batch.record_count })}
                   >
                     {isRollingBack && <CircleNotch size={12} className="mr-1 animate-spin" />}
@@ -2358,7 +2534,7 @@ export const RecordConflictsPanel: React.FC<{
           setPendingDelete(null);
           if (choice) void handleResolve(choice.pair, choice.resolution);
         }}
-        disabled={loading || resolvingKey !== null}
+        disabled={decisionsDisabled}
       />
       <DsAlertDialog
         open={pendingBulkResolution !== null}
@@ -2385,7 +2561,7 @@ export const RecordConflictsPanel: React.FC<{
           setPendingBulkResolution(null);
           if (action) void executeBulkResolve(action);
         }}
-        disabled={loading}
+        disabled={decisionsDisabled || mergeEditing !== null}
       />
 
       {/* 显式快照批次回退确认弹窗 */}
@@ -2410,7 +2586,7 @@ export const RecordConflictsPanel: React.FC<{
           setPendingRollbackBatch(null);
           if (target) void executeRollbackBatch(target);
         }}
-        disabled={rollingBackBatch !== null || loading}
+        disabled={snapshotLoading || snapshotError !== null || busy || mergeEditing !== null}
       />
     </section>
   );

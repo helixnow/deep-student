@@ -11,12 +11,13 @@ import {
 } from '@phosphor-icons/react';
 import { unifiedConfirm } from '@/utils/unifiedDialogs';
 import { cn } from '@/utils/cn';
+import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { DsButton } from '@/components/ui/DsButton';
 import { Input } from '@/components/ui/shad/Input';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/shad/Select';
 import { commandRegistry } from '../registry/commandRegistry';
 import { isGlobalCommandEnabled } from '../registry/capabilityRegistry';
-import { shortcutManager, type ShortcutConflict } from '../registry/shortcutManager';
+import { shortcutManager } from '../registry/shortcutManager';
 import { formatShortcut, buildShortcutString } from '../registry/shortcutUtils';
 import { CATEGORY_CONFIG, type Command, type CommandCategory } from '../registry/types';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -34,10 +35,9 @@ interface ShortcutSettingsProps {
 }
 
 interface EditingState {
-  commandId: string;
+  command: Command;
   listening: boolean;
   newShortcut: string | null;
-  conflict: ShortcutConflict | null;
 }
 
 const GroupTitle = ({ title, rightSlot }: { title: string; rightSlot?: React.ReactNode }) => (
@@ -50,14 +50,16 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<CommandCategory | 'all'>('all');
   const [editing, setEditing] = useState<EditingState | null>(null);
+  const searchRef = React.useRef<HTMLInputElement>(null);
   const recorderRef = React.useRef<HTMLDivElement>(null);
   const returnToCommand = React.useRef<string | null>(null);
   const [version, setVersion] = useState(0);
 
   useEffect(() => {
-    return shortcutManager.subscribe(() => {
-      setVersion((v) => v + 1);
-    });
+    const update = () => setVersion((v) => v + 1);
+    const stopShortcuts = shortcutManager.subscribe(update);
+    const stopCommands = commandRegistry.subscribe(update);
+    return () => { stopShortcuts(); stopCommands(); };
   }, []);
 
   const allCommands = useMemo(() => {
@@ -142,19 +144,30 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
     return sortedGroups;
   }, [filteredCommands]);
 
-  const startEditing = useCallback((commandId: string) => {
+  const startEditing = useCallback((command: Command) => {
     setEditing({
-      commandId,
+      command,
       listening: true,
       newShortcut: null,
-      conflict: null,
     });
   }, []);
 
+  // 注册表会随窗口和语言变化。旧录制不能落到后来同 ID 的命令上。
+  React.useLayoutEffect(() => {
+    if (editing && commandById.get(editing.command.id) !== editing.command) {
+      setEditing(null);
+      if (document.activeElement === document.body) searchRef.current?.focus({ preventScroll: true });
+    }
+  }, [editing, commandById]);
+
+  const conflict = editing?.newShortcut
+    ? shortcutManager.checkConflict(editing.newShortcut, editing.command.id)
+    : null;
+
   const finishEditing = useCallback(() => {
-    returnToCommand.current = editing?.commandId ?? null;
+    returnToCommand.current = editing?.command.id ?? null;
     setEditing(null);
-  }, [editing?.commandId]);
+  }, [editing?.command.id]);
 
   const restoreTrigger = useCallback((button: HTMLButtonElement | null) => {
     if (!button || returnToCommand.current !== button.dataset.shortcutId) return;
@@ -170,16 +183,8 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
   };
 
   const saveShortcut = useCallback(() => {
-    if (!editing || !editing.newShortcut) return;
-
-    const conflict = shortcutManager.setShortcut(editing.commandId, editing.newShortcut);
-    if (conflict) {
-      setEditing({
-        ...editing,
-        conflict,
-      });
-      return;
-    }
+    if (!editing?.newShortcut || commandRegistry.getById(editing.command.id) !== editing.command) return;
+    if (shortcutManager.setShortcut(editing.command.id, editing.newShortcut)) return;
 
     showGlobalNotification('success', t('command_palette:shortcut_saved'));
     finishEditing();
@@ -262,7 +267,7 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
   }, [editing?.listening]);
 
   const recordShortcut = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!editing?.listening || event.key === 'Escape') return;
+    if (!editing?.listening || event.key === 'Escape' || isComposingKeyEvent(event) || event.repeat) return;
     event.preventDefault();
     event.stopPropagation();
     const shortcut = buildShortcutString(event.nativeEvent);
@@ -271,7 +276,6 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
       ...editing,
       listening: false,
       newShortcut: shortcut,
-      conflict: shortcutManager.checkConflict(shortcut, editing.commandId),
     });
   };
 
@@ -295,7 +299,9 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
             <div className="relative min-w-[200px] flex-1">
               <MagnifyingGlass size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground/50" />
               <Input
+                ref={searchRef}
                 type="search"
+                aria-label={t('command_palette:search_shortcuts')}
                 placeholder={t('command_palette:search_shortcuts')}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -339,7 +345,7 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
             const renderCommandRow = (command: Command) => {
                   const effectiveShortcut = shortcutManager.getShortcut(command.id);
                   const hasCustom = shortcutManager.hasCustomShortcut(command.id);
-                  const isEditing = editing?.commandId === command.id;
+                  const isEditing = editing?.command === command;
 
                   return (
                     <div
@@ -368,7 +374,7 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
                             data-shortcut-editor
                             className="flex items-center gap-2 ui-slide-fade-in [--ui-enter-x:8px]"
                             onKeyDown={(event) => {
-                              if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+                              if (event.key !== 'Escape' || isComposingKeyEvent(event)) return;
                               event.preventDefault();
                               event.stopPropagation();
                               finishEditing();
@@ -390,19 +396,19 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
                                 <kbd className="inline-flex min-w-[3.25rem] items-center justify-center rounded-md border border-border/65 bg-background/90 px-2 py-1 text-center font-mono text-xs text-foreground shadow-2xs">
                                   {editing.newShortcut ? formatShortcut(editing.newShortcut) : '—'}
                                 </kbd>
-                                {editing.conflict && (
+                                {conflict && (
                                   <div className="flex items-center gap-1 text-xs text-warning bg-warning/10 px-2 py-1 rounded">
                                     <Warning size={11} className="shrink-0" />
                                     <span>
                                       {t('command_palette:conflict_with')}{' '}
-                                      {editing.conflict.commands.map(getCommandLabel).join(', ')}
+                                      {conflict.commands.map(getCommandLabel).join(', ')}
                                     </span>
                                   </div>
                                 )}
-                                <DsButton size="sm" onClick={saveShortcut} disabled={!editing.newShortcut || !!editing.conflict}>
+                                <DsButton size="sm" onClick={saveShortcut} disabled={!editing.newShortcut || !!conflict}>
                                   {t('common:save')}
                                 </DsButton>
-                                <DsButton autoFocus size="sm" variant="ghost" onClick={() => startEditing(command.id)}>
+                                <DsButton autoFocus size="sm" variant="ghost" onClick={() => startEditing(command)}>
                                   {t('command_palette:re_record')}
                                 </DsButton>
                                 <DsButton size="sm" variant="ghost" onClick={finishEditing}>
@@ -418,7 +424,7 @@ export function ShortcutSettings({ className, scrollElement = null }: ShortcutSe
                               variant="ghost"
                               ref={restoreTrigger}
                               data-shortcut-id={command.id}
-                              onClick={() => startEditing(command.id)}
+                              onClick={() => startEditing(command)}
                               title={t('command_palette:edit_shortcut')}
                               aria-label={`${getCommandLabel(command.id)} - ${t('command_palette:edit_shortcut')}`}
                               className={cn(

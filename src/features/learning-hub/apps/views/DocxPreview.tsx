@@ -79,6 +79,8 @@ interface DocxPreviewProps {
   zoomScale?: number;
   /** 外部控制：字号比例（由 FileContentView 管理） */
   fontScale?: number;
+  /** 工作台分屏使用预览区域的断点，独立挂载时沿用视口。 */
+  narrowPane?: boolean;
 }
 
 /**
@@ -91,13 +93,15 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
   className = '',
   zoomScale: externalZoomScale,
   fontScale: externalFontScale,
+  narrowPane,
 }) => {
   const { t } = useTranslation(['learningHub']);
   const isMobile = useIsMobile();
-  const deskPaddingX = isMobile ? DESK_PADDING_X_MOBILE : DESK_PADDING_X;
-  const deskPaddingY = isMobile ? DESK_PADDING_Y_MOBILE : DESK_PADDING_Y;
-  const pageFallbackPaddingX = isMobile ? PAGE_FALLBACK_PADDING_X_MOBILE : PAGE_FALLBACK_PADDING_X;
-  const pageFallbackPaddingY = isMobile ? PAGE_FALLBACK_PADDING_Y_MOBILE : PAGE_FALLBACK_PADDING_Y;
+  const isNarrow = narrowPane ?? isMobile;
+  const deskPaddingX = isNarrow ? DESK_PADDING_X_MOBILE : DESK_PADDING_X;
+  const deskPaddingY = isNarrow ? DESK_PADDING_Y_MOBILE : DESK_PADDING_Y;
+  const pageFallbackPaddingX = isNarrow ? PAGE_FALLBACK_PADDING_X_MOBILE : PAGE_FALLBACK_PADDING_X;
+  const pageFallbackPaddingY = isNarrow ? PAGE_FALLBACK_PADDING_Y_MOBILE : PAGE_FALLBACK_PADDING_Y;
   // autoScale 计算在 effect 中读取（避免因断点切换整体重建 observers 之外的逻辑）
   const deskPaddingXRef = useRef(deskPaddingX);
   deskPaddingXRef.current = deskPaddingX;
@@ -109,7 +113,8 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
   const viewportRef = useRef<HTMLDivElement>(null);
   const renderTokenRef = useRef(0);
   const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [errorKey, setErrorKey] = useState<string | null>(null);
+  const error = errorKey ? t(errorKey) : null;
   const [autoScale, setAutoScale] = useState(1);
   const [pageInfo, setPageInfo] = useState<{ current: number; total: number }>({ current: 1, total: 0 });
   const [indicatorVisible, setIndicatorVisible] = useState(false);
@@ -135,9 +140,9 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
   // 上限 1.6），页面布局宽度不变，文本页内重排为更多行换取可读字号；
   // 用户手动调节的 fontScale 在补偿基础上继续生效。
   const mobileFontCompensation = useMemo(() => {
-    if (!isMobile || autoScale >= 0.7) return 1;
+    if (!isNarrow || autoScale >= 0.7) return 1;
     return Math.min(1.6, Number(Math.sqrt(0.7 / autoScale).toFixed(3)));
-  }, [isMobile, autoScale]);
+  }, [isNarrow, autoScale]);
   const effectiveFontScale = useMemo(
     () => Number((fontScale * mobileFontCompensation).toFixed(3)),
     [fontScale, mobileFontCompensation]
@@ -153,7 +158,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
 
     const renderDocx = async () => {
       setIsLoading(true);
-      setError(null);
+      setErrorKey(null);
       setPageInfo({ current: 1, total: 0 });
 
       try {
@@ -161,7 +166,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         const normalizedBase64 = normalizeBase64(base64Content);
         if (!normalizedBase64) {
           if (isMounted && renderToken === renderTokenRef.current) {
-            setError(t('learningHub:docPreview.emptyContent'));
+            setErrorKey('learningHub:docPreview.emptyContent');
             setIsLoading(false);
           }
           return;
@@ -183,7 +188,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
                 : containerIssue === 'truncated'
                   ? 'learningHub:officePreview.corruptedOrTruncated'
                   : 'learningHub:officePreview.invalidFormat';
-            setError(t(key));
+            setErrorKey(key);
             setIsLoading(false);
           }
           return;
@@ -238,18 +243,15 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         }
       } catch (err: unknown) {
         const rawMessage = err instanceof Error ? err.message : '';
-        if (CORRUPT_ARCHIVE_ERROR_RE.test(rawMessage)) {
-          debugLog.warn('DOCX container unreadable:', rawMessage);
-        } else {
-          console.error('Failed to render DOCX:', err);
-        }
         if (isMounted && renderToken === renderTokenRef.current) {
-          // 清除可能残留的部分渲染内容
-          container.innerHTML = '';
-          const message = CORRUPT_ARCHIVE_ERROR_RE.test(rawMessage)
-            ? t('learningHub:officePreview.corruptedOrTruncated')
-            : (rawMessage || t('learningHub:docPreview.renderDocxFailed'));
-          setError(message);
+          debugLog.warn('[DocxPreview] Failed to render DOCX:', err);
+          container.replaceChildren();
+          styleContainer?.replaceChildren();
+          setErrorKey(
+            CORRUPT_ARCHIVE_ERROR_RE.test(rawMessage)
+              ? 'learningHub:officePreview.corruptedOrTruncated'
+              : 'learningHub:docPreview.renderDocxFailed',
+          );
           setIsLoading(false);
         }
       }
@@ -264,8 +266,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
       container.innerHTML = '';
       if (styleContainer) styleContainer.innerHTML = '';
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- t/scopeSelector 不加入依赖：语言切换不应重新渲染文档，实例作用域在组件生命周期内恒定
-  }, [base64Content]);
+  }, [base64Content, scopeSelector]);
 
   // 自适应宽度：ResizeObserver 监听视口与内容尺寸变化；
   // MutationObserver 仅在结构变化时兜底，且做 150ms 防抖收敛
@@ -348,8 +349,10 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
     setPageInfo({ current: 1, total: sections.length });
     if (sections.length < 2) return;
 
+    const renderToken = renderTokenRef.current;
     const observer = new IntersectionObserver(
       (entries) => {
+        if (renderToken !== renderTokenRef.current) return;
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
           const index = sections.indexOf(entry.target as HTMLElement);
@@ -408,6 +411,8 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
       className={`relative min-h-0 overflow-hidden ${className}`}
       data-docx-instance={instanceId}
       aria-busy={isLoading && !error}
+      role="region"
+      aria-label={fileName ? t('learningHub:docPreview.docxPreviewLabel', { name: fileName }) : t('learningHub:docPreview.docxPreviewDefault')}
       tabIndex={0}
       onKeyDown={handleKeyDown}
     >
@@ -439,7 +444,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
       )}
       {error && (
         <div
-          className="absolute inset-0 z-10 flex items-center justify-center p-8"
+          className="absolute inset-0 z-10 flex items-center justify-center overflow-auto p-4"
           style={{ background: 'var(--docx-desk)' }}
           role="alert"
         >
@@ -462,7 +467,6 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         <div
           ref={containerRef}
           className={`docx-content-wrapper${!isLoading && !error ? ' ui-rise-in' : ''}`}
-          aria-label={fileName ? t('learningHub:docPreview.docxPreviewLabel', { name: fileName }) : t('learningHub:docPreview.docxPreviewDefault')}
           style={{
             ['--docx-scale' as string]: effectiveScale.toString(),
             [FONT_SCALE_VAR as string]: effectiveFontScale.toString(),
