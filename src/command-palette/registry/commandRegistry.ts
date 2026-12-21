@@ -445,7 +445,9 @@ class CommandRegistry implements ICommandRegistry {
     }
 
     if (this.running.has(command)) return false;
-    if (!this.isCommandVisibleInView(command, deps.getCurrentView()) || (command.isEnabled && !command.isEnabled(deps))) {
+    // Global plugin commands also run from menus without an active view.
+    const outsideView = command.visibleInViews?.length && !command.visibleInViews.includes(deps.getCurrentView());
+    if (outsideView || (command.isEnabled && !command.isEnabled(deps))) {
       console.warn(`[CommandRegistry] 命令 "${id}" 当前不可用`);
       deps.showNotification('warning', i18next.t('command_palette:notifications.command_not_available'));
       return false;
