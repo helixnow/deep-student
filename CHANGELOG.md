@@ -10,6 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.28](https://github.com/helixnow/deep-student/compare/v0.20.27...v0.20.28) (2026-12-21)
+
+
+### Bug Fixes
+
+* improve memory, knowledge search and background mind map exports ([#644](https://github.com/helixnow/deep-student/issues/644)) ([3759aa3](https://github.com/helixnow/deep-student/commit/3759aa3a746ecd138087c7005e1fc8776699446d))
+* improve mobile interactions and study workflows ([#642](https://github.com/helixnow/deep-student/issues/642)) ([c51159f](https://github.com/helixnow/deep-student/commit/c51159f14e3a53c73044980e2a3c8c875728ae0f))
+* preserve study drafts and isolate workbench actions across sessions ([#643](https://github.com/helixnow/deep-student/issues/643)) ([88ec020](https://github.com/helixnow/deep-student/commit/88ec0203d0af997cbafd5282f1babc5ff228d6fe))
+
 ## [0.20.27](https://github.com/helixnow/deep-student/compare/v0.20.26...v0.20.27) (2026-12-20)
 
 
