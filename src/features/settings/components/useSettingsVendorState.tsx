@@ -226,6 +226,9 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
   }, [selectedVendorProfiles, selectedVendor]);
   const selectedVendorIsSiliconflow = ((selectedVendor?.providerType ?? '').toLowerCase() === 'siliconflow');
   useEffect(() => {
+    // Saving a new provider starts an asynchronous catalog reload. The
+    // previous catalog cannot tell us whether the selected ID still exists.
+    if (vendorLoading) return;
     if (sortedVendors.length === 0) {
       setSelectedVendorId(null);
       return;
@@ -233,7 +236,7 @@ export function useSettingsVendorState(deps: UseSettingsVendorStateDeps) {
     if (!selectedVendorId || !sortedVendors.some(v => v.id === selectedVendorId)) {
       setSelectedVendorId((defaultVendor ?? sortedVendors[0]).id);
     }
-  }, [sortedVendors, selectedVendorId, defaultVendor]);
+  }, [vendorLoading, sortedVendors, selectedVendorId, defaultVendor]);
 
   // Connection fields (including credentials) never follow a provider change.
   useEffect(() => {

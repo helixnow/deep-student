@@ -88,6 +88,20 @@ describe('useSettingsVendorState add vendor flow', () => {
     }
   });
 
+  it('keeps the saved provider selected across the catalog reload and falls back after removal', async () => {
+    const first: VendorConfig = { id: 'first', name: 'First', providerType: 'custom', baseUrl: 'https://first.invalid', apiKey: '' };
+    const added = { ...first, id: 'added', name: 'Added', baseUrl: 'https://second.invalid' };
+    const deps = createDeps({ vendors: [first] });
+    const { result, rerender } = renderHook(useSettingsVendorState, { initialProps: deps });
+    rerender({ ...deps, vendorLoading: true });
+    await act(async () => { await result.current.handleSaveVendorModal(added); });
+    expect(result.current.selectedVendorId).toBe(added.id);
+    rerender({ ...deps, vendors: [first, added] });
+    expect(result.current.selectedVendor?.id).toBe(added.id);
+    rerender(deps);
+    expect(result.current.selectedVendorId).toBe(first.id);
+  });
+
   it('opens the add-vendor form without immediately persisting a default vendor', () => {
     const deps = createDeps();
     const { result } = renderHook(() => useSettingsVendorState(deps));
