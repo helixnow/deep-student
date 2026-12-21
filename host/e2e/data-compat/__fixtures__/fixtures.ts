@@ -133,6 +133,11 @@ export function buildDatabase(active: string, db: FixtureDb, omitLast = false, s
       const columns = Object.keys(row);
       conn.prepare(`INSERT INTO ${quote(table)} (${columns.map(quote).join(',')}) VALUES (${columns.map(() => '?').join(',')})`).run(...Object.values(row));
     }
+    // Replay fixtures represent the same device. Supply the same initial device-local
+    // authority in each copy, while leaving all subsequent revocation triggers active.
+    if (db === 'vfs' && conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_write_guards'").get()) {
+      conn.prepare("UPDATE memory_write_guards SET fingerprint=? WHERE guard_key='authority'").run('0'.repeat(32));
+    }
     if (conn.prepare('PRAGMA foreign_key_check').all().length) throw new Error(`${db}: fixture foreign keys invalid`);
     if (conn.pragma('integrity_check', { simple: true }) !== 'ok') throw new Error(`${db}: fixture integrity invalid`);
   } finally { conn.close(); }

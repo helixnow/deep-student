@@ -7,6 +7,8 @@
  */
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import type { SelectionSourceKind } from '@/features/chat/context/selectionRef';
+import { isSelectionSourceKind } from '@/shared/selection/selectionRefData';
 import { describe, expect, it } from 'vitest';
 
 const read = (file: string) => readFileSync(path.join(process.cwd(), file), 'utf8');
@@ -21,6 +23,7 @@ describe('translation workbench text selection', () => {
     const view = read('src/features/learning-hub/apps/views/TranslationContentView.tsx');
     expect(view).toContain("import('@/features/pdf/components/PdfSelectionActions')");
     expect(view).toMatch(/<SelectionActions[\s\S]*?containerRef=\{workbenchAreaRef\}[\s\S]*?selectionSourceId=\{node\.id\}[\s\S]*?selectionKind="translation"/);
-    expect(read('src/features/chat/context/selectionRef.ts')).toMatch(/SelectionSourceKind = [^;]*'translation'/);
+    const source: SelectionSourceKind = 'translation';
+    expect(isSelectionSourceKind(source)).toBe(true);
   });
 });

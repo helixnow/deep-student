@@ -41,7 +41,6 @@ export interface DockContextMenuProps {
 
 export function DockContextMenu({ typeId, children }: DockContextMenuProps) {
   const { t } = useTranslation();
-  const labelId = React.useId();
   const pinned = useDockPinned();
   const isPinned = pinned.includes(typeId);
 
@@ -80,11 +79,10 @@ export function DockContextMenu({ typeId, children }: DockContextMenuProps) {
       <AppMenuTrigger asChild>{children}</AppMenuTrigger>
       <AppMenuContent
         width={224}
-        aria-labelledby={labelId}
+        aria-label={appLabel}
         className="wb-dockmenu"
         data-testid="wb-dock-context-menu"
       >
-        <span hidden id={labelId}>{appLabel}</span>
         <DockMenuRows dock={dock} />
       </AppMenuContent>
     </AppMenu>

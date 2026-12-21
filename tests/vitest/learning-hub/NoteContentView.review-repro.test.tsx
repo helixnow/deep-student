@@ -211,9 +211,26 @@ describe('real Crepe full-document contract', () => {
     expect(api.getFullDocument().markdown).toBe('NEWER USER DRAFT\n');
   });
 
+  const image = '![important description](notes_assets/test.png "caption")';
+  it('preserves descriptive alt text and title through a full document replacement', async () => {
+    const { api } = await setup();
+    await act(async () => { await api.replaceFullDocument(image, api.getFullDocument()); });
+    expect(api.getFullDocument().markdown).toContain(image);
+  });
+
   it('rejects descriptive image alt text that Crepe image-block would overwrite with a size ratio', async () => {
-    const { api, setMarkdown } = await setup();
-    await expect(api.replaceFullDocument('![important description](notes_assets/test.png "caption")', api.getFullDocument())).rejects.toThrow('lose content');
+    const { api, crepe, setMarkdown } = await setup();
+    // Reproduce the legacy ratio-only writer, even with the lossless schema installed.
+    const spec = crepe.editor.ctx.get(schemaCtx).nodes['image-block'].spec as any;
+    const previous = spec.toMarkdown;
+    spec.toMarkdown = { ...previous, runner(state: any, node: any) {
+      state.openNode('paragraph');
+      state.addNode('image', undefined, undefined, { url: node.attrs.src, title: node.attrs.caption, alt: '1.00' });
+      state.closeNode();
+    } };
+    try {
+      await expect(api.replaceFullDocument(image, api.getFullDocument())).rejects.toThrow('lose content');
+    } finally { spec.toMarkdown = previous; }
     expect(setMarkdown).not.toHaveBeenCalled();
   });
 

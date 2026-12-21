@@ -38,12 +38,12 @@ describe('X5 reachable components (production sink binding; not the missing prod
       const p = f.payloads();
       expect(p[0]).toEqual({ sessionId: f.session, eventType: 'stream_start', messageId: 'msg_x5',
         modelId: 'model_x5', timestamp: expect.any(Number), streamGeneration: 7, sequenceId: 0 });
-      const base = { sessionId: f.session, skillStateVersion: 3, roundId: 'round_x5' };
+      const base = { sessionId: f.session, streamGeneration: 7, skillStateVersion: 3, roundId: 'round_x5' };
       expect(p[1]).toEqual({ ...base, sequenceId: 0, type: 'content', phase: 'start', messageId: 'msg_x5', blockId: 'blk_1' });
       expect(p[2]).toEqual({ ...base, sequenceId: 1, type: 'content', phase: 'chunk', blockId: 'blk_1', chunk: '固定回答' });
       expect(p[3]).toEqual({ ...base, sequenceId: 2, type: 'content', phase: 'end', blockId: 'blk_1', result: { content: '固定回答' } });
       expect(p[4]).toEqual({ sessionId: f.session, eventType: 'stream_complete', messageId: 'msg_x5', durationMs: 12,
-        timestamp: expect.any(Number), streamGeneration: 7, sequenceId: 1 });
+        lastBlockSequenceId: p[3]!.sequenceId, timestamp: expect.any(Number), streamGeneration: 7, sequenceId: 1 });
       expect(f.wire().map(e => e.event)).toEqual([
         `chat_v2_session_${f.session}`, ...Array(3).fill(`chat_v2_event_${f.session}`), `chat_v2_session_${f.session}`,
       ]);

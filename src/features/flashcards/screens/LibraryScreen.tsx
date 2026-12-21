@@ -295,7 +295,11 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const backToToday = useCallback(() => setScreen('today'), [setScreen]);
 
   const items = useFlashcardsLibraryStore((state) => state.items);
-  const deferredItems = useDeferredValue(items);
+  const deferredPage = useDeferredValue(items);
+  const actionError = useFlashcardsLibraryStore((state) => state.actionError);
+  // A partial batch failure exposes retry immediately. Its rows and selection
+  // must refer to the same revision as the error, even during a deferred render.
+  const deferredItems = actionError ? items : deferredPage;
   const total = useFlashcardsLibraryStore((state) => state.total);
   const statusCounts = useFlashcardsLibraryStore((state) => state.statusCounts);
   const page = useFlashcardsLibraryStore((state) => state.page);
@@ -306,7 +310,6 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   // 数据已返回时，延迟渲染的列表仍可能是上一页（包括首屏的空数组）。
   const listPending = !loaded || loading || deferredItems !== items;
   const loadError = useFlashcardsLibraryStore((state) => state.loadError);
-  const actionError = useFlashcardsLibraryStore((state) => state.actionError);
   const busyCardId = useFlashcardsLibraryStore((state) => state.busyCardId);
   const bulkBusy = useFlashcardsLibraryStore((state) => state.bulkBusy);
   const statusFilter = useFlashcardsLibraryStore((state) => state.statusFilter);

@@ -11,7 +11,6 @@ import {
   INBOX_SPACE_ID,
   STUDY_SPACE_CHANGED_EVENT,
   STUDY_SPACE_DEFAULTS,
-  STUDY_SPACE_IPC_COMMANDS,
   inferLegacyRootFolderId,
   type ActiveSpaceSelection,
   type CreateSpaceMountInput,
@@ -229,7 +228,7 @@ async function readMounts(spaceId?: string): Promise<StudySpaceMount[] | null> {
   // The shared best-effort list helper turns a failed read into an authoritative [].
   // Keep the previous bucket on failure, but do clear it on a real empty response.
   try {
-    const rows = await invoke<StudySpaceMount[]>(STUDY_SPACE_IPC_COMMANDS.listMounts, { spaceId });
+    const rows = await invoke<StudySpaceMount[]>('vfs_space_mount_list', { spaceId });
     return Array.isArray(rows) ? rows : null;
   } catch {
     return null;

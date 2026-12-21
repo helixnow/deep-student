@@ -181,26 +181,31 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({
   }, [load, apiConfigs]);
 
   // 一次只允许一项修改。打断先前的回前台刷新，失败时直接恢复快照，无需依赖第二次联网。
-  const save = async (command: string, args: Record<string, unknown>, next?: AvailableOcrModel[]) => {
+  type Change =
+    | { kind: 'thinking'; enabled: boolean }
+    | { kind: 'add' | 'remove'; configId: string }
+    | { kind: 'order'; rows: AvailableOcrModel[] };
+  const save = async (change: Change, write: () => Promise<boolean>) => {
+    const next = change.kind === 'order' ? change.rows : undefined;
     const op = operations.current;
     if (op.saving || loadState !== 'ready') return;
     op.saving = true;
     const revision = ++op.revision;
     setSaving(true);
     if (next) showRows(next);
-    if (command === 'set_ocr_thinking_enabled') {
+    if (change.kind === 'thinking') {
       const active = list.current?.ownerDocument.activeElement;
       if (active instanceof HTMLButtonElement) saveControl.current = active;
-      setThinkingEnabled(Boolean(args.enabled));
-    } else if (command === 'add_ocr_engine') {
+      setThinkingEnabled(change.enabled);
+    } else if (change.kind === 'add') {
       saveControl.current = selector.current?.querySelector<HTMLButtonElement>('button[aria-expanded]') ?? null;
     }
     try {
-      const ok = await invoke<boolean>(command, args);
+      const ok = await write();
       if (revision !== op.revision) return;
       if (ok === false) throw new Error('OCR setting rejected');
-      const adding = command === 'add_ocr_engine';
-      const removing = command === 'remove_ocr_engine';
+      const adding = change.kind === 'add';
+      const removing = change.kind === 'remove';
       if (adding || removing || (next && ok)) {
         if (adding) setShowAddDialog(false);
         // 宿主可能已合并另一窗口的开关或排序。回读失败时仅提供刷新，不重放写入。
@@ -210,10 +215,10 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({
           setLoadState('failed');
           return;
         }
-        const id = String(args.configId);
+        const id = 'configId' in change ? change.configId : '';
         showRows(rows, adding || removing ? { id, index: engines.findIndex(row => row.configId === id) } : undefined);
         if (!adding && !removing) return;
-        if (rows.some(row => row.configId === args.configId) !== adding) {
+        if (rows.some(row => row.configId === id) !== adding) {
           showGlobalNotification('error', t('settings:ocr.saveFailed'));
           return;
         }
@@ -240,10 +245,10 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({
 
   const saveOrder = (rows: AvailableOcrModel[]) => {
     const next = rows.map((row, priority) => ({ ...row, priority }));
-    return save('update_ocr_engine_priority', {
+    return save({ kind: 'order', rows: next }, () => invoke<boolean>('update_ocr_engine_priority', {
       engineList: next.map(({ configId, enabled }) => ({ configId, enabled })),
       base: engines,
-    }, next);
+    }));
   };
 
   const move = (index: number, offset: number) => {
@@ -263,7 +268,9 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({
   const handleAddEngineById = (id: string) => {
     const config = candidates.find(candidate => candidate.id === id);
     if (!config) return;
-    void save('add_ocr_engine', { configId: id, model: config.model, name: config.name?.trim() || config.model });
+    void save({ kind: 'add', configId: id }, () => invoke<boolean>('add_ocr_engine', {
+      configId: id, model: config.model, name: config.name?.trim() || config.model,
+    }));
   };
 
   const available = (engine: AvailableOcrModel) => {
@@ -468,7 +475,7 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({
               size="sm"
               checked={thinkingEnabled}
               aria-label={t('settings:ocr.thinking_label')}
-              onCheckedChange={enabled => void save('set_ocr_thinking_enabled', { enabled })}
+              onCheckedChange={enabled => void save({ kind: 'thinking', enabled }, () => invoke<boolean>('set_ocr_thinking_enabled', { enabled }))}
               disabled={saving}
               title={thinkingEnabled ? t('settings:ocr.thinking_on') : t('settings:ocr.thinking_off')}
               className="shrink-0"
@@ -558,7 +565,9 @@ export const OcrEngineCard: React.FC<OcrEngineCardProps> = ({
           if (!deleteTarget) return;
           const base = deleteTarget.engine;
           setDeleteTarget(null);
-          await save('remove_ocr_engine', { configId: base.configId, base });
+          await save({ kind: 'remove', configId: base.configId }, () => invoke<boolean>('remove_ocr_engine', {
+            configId: base.configId, base,
+          }));
         }}
       />
     </section>

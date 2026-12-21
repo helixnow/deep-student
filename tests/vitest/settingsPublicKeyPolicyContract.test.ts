@@ -1105,6 +1105,52 @@ function resolveSaveSettingsObjectKeys(
 ): string[] {
   const objResolved = resolveObjectExpression(project, filePath, rawExpr, localBindings, contextNode, 0);
   if (objResolved?.objectLiteral) {
+    const literal = objResolved.objectLiteral;
+    // A preference batch starts empty and is populated from a fixed list of
+    // [publicKey, field, fallback] tuples. Inspect all writes, including keys
+    // filtered out of a particular save. Unknown writes must fail closed.
+    if (!literal.properties.length && ts.isIdentifier(rawExpr) && ts.isVariableDeclaration(literal.parent)) {
+      const owner = findEnclosingFunction(literal);
+      if (!owner?.body) return [];
+      const keys = new Set<string>();
+      let unresolved = false;
+      const visit = (node: ts.Node) => {
+        if (!ts.isIdentifier(node) || node.text !== rawExpr.text) return ts.forEachChild(node, visit);
+        const access = node.parent;
+        if (node === rawExpr || access === literal.parent || ts.isShorthandPropertyAssignment(access)) return;
+        if (!ts.isElementAccessExpression(access) || access.expression !== node ||
+            !ts.isBinaryExpression(access.parent) || access.parent.left !== access ||
+            access.parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken) {
+          unresolved = true;
+          return;
+        }
+        const index = access.argumentExpression;
+        const loop = ts.findAncestor(access, ts.isForOfStatement);
+        if (!ts.isIdentifier(index) || !loop || !ts.isVariableDeclarationList(loop.initializer)
+            || !(loop.initializer.flags & ts.NodeFlags.Const)) {
+          unresolved = true;
+          return;
+        }
+        const pattern = loop.initializer.declarations[0]?.name;
+        const first = pattern && ts.isArrayBindingPattern(pattern) && pattern.elements[0];
+        const fields = ts.isIdentifier(loop.expression) && collectLocalBindings(loop).get(loop.expression.text)?.expr;
+        const tuples = fields && ts.isVariableDeclaration(fields.parent) &&
+          ts.isVariableDeclarationList(fields.parent.parent) && (fields.parent.parent.flags & ts.NodeFlags.Const) &&
+          unwrapExpression(fields);
+        if (!first || !ts.isBindingElement(first) || !ts.isIdentifier(first.name) || first.name.text !== index.text ||
+            !tuples || !ts.isArrayLiteralExpression(tuples)) {
+          unresolved = true;
+          return;
+        }
+        for (const tuple of tuples.elements) {
+          if (ts.isArrayLiteralExpression(tuple) && tuple.elements.length && ts.isStringLiteral(tuple.elements[0])) {
+            keys.add(tuple.elements[0].text);
+          } else unresolved = true;
+        }
+      };
+      visit(owner.body);
+      return unresolved ? [] : [...keys];
+    }
     return extractObjectLiteralKeys(project, objResolved.filePath, objResolved.objectLiteral, localBindings, contextNode, 0);
   }
   // Support `Object.fromEntries(Object.entries(typedObj).map(...))`
@@ -1496,6 +1542,26 @@ describe('settings public key policy AST contract', () => {
       );
     }
   }, 30_000);
+
+  it('audits every tuple in a filtered settings batch and rejects unresolved writes', () => {
+    const batch = (key: string, extra = '') => scanSingleSourceText('src/synthetic/preferences.ts', `
+      import { saveSettings } from '@/utils/settingsApi';
+      const fields = [['theme', 'theme'], [${key}, 'token']] as const;
+      function save(config, changed) {
+        const values = {};
+        for (const [key, field] of fields) {
+          if (!changed.has(key)) continue;
+          values[key] = config[field];
+        }
+        ${extra}
+        return { values, save: () => saveSettings(values) };
+      }
+    `);
+    expect(batch("'auto_save'")).toEqual([]);
+    expect(batch("'deepseek.api_key'").map(v => v.candidate)).toEqual(['deepseek.api_key']);
+    expect(batch('unknown')).toHaveLength(1);
+    expect(batch("'auto_save'", 'values[unknown] = 1;')).toHaveLength(1);
+  });
 
   it('catches forbidden literal, template, prefix, wrapper, and unguarded dynamic setting keys', () => {
     const violations = scanSingleSourceText(

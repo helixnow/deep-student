@@ -15,6 +15,7 @@ import { addVisualViewportChangeListener, getVisualViewportSize } from '../visua
 interface PopoverContextValue {
   open: boolean;
   setOpen: (open: boolean) => void;
+  containerId: string;
   containerRef: React.RefObject<HTMLDivElement>;
   contentRef: React.RefObject<HTMLDivElement>;
   triggerRef: React.MutableRefObject<HTMLElement | null>;
@@ -94,8 +95,8 @@ export function Popover({ open, onOpenChange, children }: PopoverProps) {
   }, [actualOpen, setOpen, closeWithEscape]);
 
   return (
-    <PopoverContext.Provider value={{ open: actualOpen, setOpen, containerRef, contentRef, triggerRef }}>
-      <div id={containerId} ref={containerRef} className="relative inline-flex" onKeyDown={(event) => {
+    <PopoverContext.Provider value={{ open: actualOpen, setOpen, containerId, containerRef, contentRef, triggerRef }}>
+      <div id={actualOpen ? containerId : undefined} ref={containerRef} className="relative inline-flex" onKeyDown={(event) => {
         // Portals bubble through this root too. Consume Escape before a parent
         // dialog's document listener, while letting nested menus handle it first.
         if (event.target instanceof Node && (containerRef.current?.contains(event.target) || contentRef.current?.contains(event.target))) {
@@ -372,7 +373,7 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
     const node = (
       <div
         role="dialog"
-        data-back-host={ctx.containerRef.current.id}
+        data-back-host={ctx.containerId}
         ref={assignContentRef}
           className={cn(
             'fixed min-w-[200px] rounded-lg border border-border/40 bg-popover p-1.5 text-sm outline-none shadow-none',
