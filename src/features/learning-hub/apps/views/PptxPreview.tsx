@@ -29,7 +29,10 @@ import {
 } from './previewUtils';
 import { inspectOfficeZipContainer } from './officeZipContainer';
 import { sanitizeRenderedDom } from './sanitizeRenderedDom';
-import { OFFICE_MATH, renderOfficeMath } from './officeMath';
+import { OFFICE_MATH, renderOfficeMath, type MathTextBinding } from './officeMath';
+import { readSlidePaths, selectAlternateContent } from './office/slideEquationEditXml';
+import { SlideEquationEditor } from './office/SlideEquationEditor';
+import type { OfficePackageEdit } from './office/officePackageEdit';
 import type { SlideNavInfo } from './UnifiedPreviewToolbar';
 
 // PPTX 幻灯片选择器（pptx-preview 库生成的结构）
@@ -106,7 +109,7 @@ interface FallbackPptxSlide {
 }
 
 // 仅恢复文字、换行和展示型公式，不能让幻灯片内容直接进入 innerHTML。
-function paragraphContent(paragraph: Element, rendered?: Element): DocumentFragment {
+function paragraphContent(paragraph: Element, rendered?: Element, bindText?: MathTextBinding): DocumentFragment {
   const content = document.createDocumentFragment();
   // Reuse sanitized text runs when inserting omitted equations. Replacing them
   // with plain text would discard the document's own font and foreground.
@@ -116,7 +119,7 @@ function paragraphContent(paragraph: Element, rendered?: Element): DocumentFragm
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     if (node.namespaceURI === OFFICE_MATH && node.localName === 'oMath') {
-      const formula = renderOfficeMath(node);
+      const formula = renderOfficeMath(node, false, bindText);
       const color = runs?.[runIndex - 1]?.style.color || runs?.[runIndex]?.style.color;
       if (color) formula.setAttribute('style', `color: ${color}`);
       content.append(formula);
@@ -124,7 +127,15 @@ function paragraphContent(paragraph: Element, rendered?: Element): DocumentFragm
     } else if (node.localName === 't') {
       const text = node.textContent ?? '';
       const run = runs?.[runIndex++];
-      content.append(run?.textContent?.replace(/\u00a0/g, ' ') === text ? run : text);
+      const matched = run?.textContent?.replace(/\u00a0/g, ' ') === text;
+      if (bindText) {
+        const span = matched ? run : document.createElement('span');
+        if (!matched) span.textContent = text;
+        bindText(node, span);
+        content.append(span);
+      } else {
+        content.append(matched ? run : text);
+      }
     } else if (node.localName === 'br') {
       content.append(document.createElement('br'));
     }
@@ -270,15 +281,6 @@ async function renderSlideModel(
   source.slides.forEach((_, index) => previewer.htmlRender.renderSlide(index));
 }
 
-function selectAlternateContent(source: Document) {
-  for (const alternate of Array.from(source.getElementsByTagNameNS('*', 'AlternateContent'))) {
-    const branches = Array.from(alternate.children);
-    const branch = branches.find(item => item.getElementsByTagNameNS(OFFICE_MATH, 'oMath').length)
-      ?? branches.find(item => item.localName === 'Fallback') ?? branches[0];
-    if (branch) alternate.replaceWith(...Array.from(branch.children));
-  }
-}
-
 async function restoreSlideMath(zip: JSZip, path: string, slide: Element): Promise<void> {
   const xml = await zip.file(path)?.async('string');
   if (!xml) return;
@@ -311,67 +313,6 @@ async function embeddedSlideImages(zip: JSZip, path: string): Promise<Map<string
     if (data) images.set(id, 'data:image/' + type + ';base64,' + data);
   }
   return images;
-}
-
-function resolveSlideXmlPaths(
-  zipEntries: string[],
-  presentationXml: string | null,
-  relsXml: string | null,
-): string[] {
-  if (presentationXml && typeof DOMParser !== 'undefined') {
-    const parser = new DOMParser();
-    const presDoc = parser.parseFromString(presentationXml, 'application/xml');
-    const root = presDoc.documentElement;
-    if (root.localName !== 'presentation') throw new Error('Invalid presentation XML');
-    // 仅主列表定义页序。PowerPoint 的分节扩展中另有一份不带 r:id 的 p14:sldIdLst。
-    const slideList = Array.from(root.children).find((el) => el.localName === 'sldIdLst');
-    if (!slideList) return [];
-    if (!relsXml) throw new Error('Missing slide relationships XML');
-    const relDoc = parser.parseFromString(relsXml, 'application/xml');
-    const relMap = new Map<string, string>();
-    const relNodes = relDoc.getElementsByTagName('*');
-    for (let i = 0; i < relNodes.length; i += 1) {
-      const node = relNodes[i];
-      if (node.localName !== 'Relationship') continue;
-      const id = node.getAttribute('Id');
-      const target = node.getAttribute('Target');
-      if (id && target) {
-        const normalized = target.replace(/^(?:\.\/|\/)+/, '');
-        relMap.set(id, normalized.startsWith('ppt/') ? normalized : `ppt/${normalized}`);
-      }
-    }
-
-    const ordered: string[] = [];
-    const seen = new Set<string>();
-    for (const node of Array.from(slideList.children)) {
-      if (node.localName !== 'sldId') continue;
-      const rId =
-        node.getAttribute('r:id') ??
-        node.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
-      const resolved = rId ? relMap.get(rId) : undefined;
-      // 缺失页面不能直接跳过，否则之后所有引用和页码都会指错。
-      if (!resolved || seen.has(resolved)) throw new Error('Invalid slide relationship XML');
-      seen.add(resolved);
-      ordered.push(resolved);
-    }
-    return ordered;
-  }
-
-  return zipEntries
-    .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
-    .sort((a, b) => {
-      const numA = Number(/slide(\d+)\.xml$/i.exec(a)?.[1] ?? 0);
-      const numB = Number(/slide(\d+)\.xml$/i.exec(b)?.[1] ?? 0);
-      return numA - numB;
-    });
-}
-
-async function readSlidePaths(zip: JSZip): Promise<string[]> {
-  const [presentation, rels] = await Promise.all([
-    zip.file('ppt/presentation.xml')?.async('string'),
-    zip.file('ppt/_rels/presentation.xml.rels')?.async('string'),
-  ]);
-  return resolveSlideXmlPaths(Object.keys(zip.files), presentation ?? null, rels ?? null);
 }
 
 // 部分 PptxGenJS 文稿为每页声明一个母版，实际共用第一个。pptx-preview
@@ -449,6 +390,7 @@ async function renderMinimalPptxFallback(
     if (doc.documentElement.localName !== 'sld') throw new Error('Invalid slide XML');
     selectAlternateContent(doc);
     const blocks: FallbackPptxSlide['blocks'] = [];
+    const positions = new Map(Array.from(doc.getElementsByTagNameNS('*', 'p'), (p, index) => [p, index]));
     const images = doc.getElementsByTagNameNS('*', 'pic').length
       ? await embeddedSlideImages(zip, slidePaths[i]) : null;
     if (!isCurrent()) return 0;
@@ -472,7 +414,10 @@ async function renderMinimalPptxFallback(
             if (tc.hasAttribute('rowSpan')) cell.rowSpan = Math.max(1, Number(tc.getAttribute('rowSpan')) || 1);
             Array.from(tc.getElementsByTagNameNS('*', 'p')).forEach((paragraph, index) => {
               if (index) cell.append('\n');
-              cell.append(paragraphContent(paragraph));
+              const line = document.createElement('span');
+              line.dataset.pptxParagraph = String(positions.get(paragraph));
+              line.append(paragraphContent(paragraph));
+              cell.append(line);
             });
           }
         }
@@ -494,6 +439,7 @@ async function renderMinimalPptxFallback(
         const line = paragraphContent(el);
         if (!line.textContent?.trim()) continue;
         const p = document.createElement(blocks.length === 0 ? 'h2' : 'p');
+        p.dataset.pptxParagraph = String(positions.get(el));
         p.append(line);
         blocks.push(p);
       }
@@ -561,6 +507,7 @@ interface SlideThumbMeta {
 const THUMB_LAZY_ROOT_MARGIN = '160px 0px';
 
 interface PptxPreviewProps {
+  editSession?: OfficePackageEdit;
   /** Base64 编码的 PPTX 文件内容 */
   base64Content: string;
   /** 文件名 */
@@ -686,6 +633,7 @@ const SlideThumbnail: React.FC<{
  * 将 PPTX 文件渲染为可视化的幻灯片内容
  */
 export const PptxPreview: React.FC<PptxPreviewProps> = ({
+  editSession,
   base64Content,
   fileName,
   className = '',
@@ -1062,6 +1010,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
   const onSlideInfoChangeRef = useRef(onSlideInfoChange);
   onSlideInfoChangeRef.current = onSlideInfoChange;
   const toggleThumbnails = useCallback(() => setThumbnailsOpen((prev) => !prev), []);
+  const closeThumbnails = useCallback(() => setThumbnailsOpen(false), []);
 
   useEffect(() => {
     if (!thumbnailsOpen) return;
@@ -1100,6 +1049,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
   // 键盘导航：PageUp/PageDown/方向左右 = 上/下一张；Home/End = 首/末张
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (totalSlides === 0 || e.ctrlKey || e.metaKey || e.altKey) return;
+    if ((e.target as Element).closest('[data-slide-edit-panel]')) return;
     if (e.key === 'Escape' && thumbnailsOpen) {
       e.preventDefault();
       e.stopPropagation();
@@ -1245,7 +1195,25 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
           )}
         </div>
       </div>
+      {editSession?.editing && showThumbRail && !isLoading && (
+        <SlideEquationEditor
+          session={editSession}
+          base64Content={base64Content}
+          canvas={containerRef}
+          paragraphContent={paragraphContent}
+          closeThumbnails={closeThumbnails}
+        />
+      )}
       <style>{`
+        .pptx-container [data-slide-editable], [data-slide-edit-panel] [data-slide-run] { cursor: text; }
+        .pptx-container [data-slide-editable]:is(:hover, :focus-visible, [aria-pressed=true]) {
+          outline: 1px solid hsl(var(--primary) / .65);
+          outline-offset: 2px;
+        }
+        .pptx-container [data-slide-selected], [data-slide-edit-panel] [data-slide-selected] {
+          background-color: hsl(var(--primary) / .18);
+        }
+        [data-slide-edit-panel] math { font-family: "STIX Two Math", "Cambria Math", math, serif; }
         /* 整体容器 */
         .pptx-container .pptx-content-wrapper {
           min-height: 200px;

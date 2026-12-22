@@ -10,7 +10,7 @@ import { convertOffice, OfficeClient, officeCapabilities } from './officeClient'
 
 const OfficeEditor = lazy(() => import('./OfficeEditor'));
 const TextbookPdfViewer = lazy(() => import('@/features/pdf/components/TextbookPdfViewer'));
-type Loaded = { client: OfficeClient } | { pdf: File; pages: number } | 'lightweight' | 'equations';
+type Loaded = { client: OfficeClient } | { pdf: File; pages: number } | 'lightweight';
 
 function hasUnsupportedContent(reason: unknown) {
   const { message, code } = getErrorDetails(reason);
@@ -70,7 +70,7 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
           return { client: session };
         } catch (reason) {
           // The PDF converter uses the same importer and also drops the equation text box.
-          if (hasUnsupportedContent(reason)) return 'equations';
+          if (hasUnsupportedContent(reason)) return 'lightweight';
           // A grid remains interactive in the lightweight spreadsheet viewer.
         }
       }
@@ -81,8 +81,8 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
       }
       return 'lightweight';
     }
-    void load().then(result => { if (!disposed) setLoaded(result); }, reason => {
-      if (!disposed) setLoaded(hasUnsupportedContent(reason) ? 'equations' : 'lightweight');
+    void load().then(result => { if (!disposed) setLoaded(result); }, () => {
+      if (!disposed) setLoaded('lightweight');
     });
     return () => {
       disposed = true;
@@ -91,14 +91,6 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
   }, [activated, base64Content, kind, readOnly]);
 
   if (loaded === 'lightweight') return <>{lightweight}</>;
-  if (loaded === 'equations') return (
-    <div className="flex h-full min-h-0 flex-col">
-      <p role="status" className="shrink-0 px-3 py-1.5 text-center text-xs leading-5 text-muted-foreground">
-        {t('officeEditor.formulaPreview')}
-      </p>
-      <div className="min-h-0 flex-1">{lightweight}</div>
-    </div>
-  );
   const pending = <PreviewStatus tone="loading" title={t('officeEditor.loading')} delayMs={150} />;
   if (!loaded) return pending;
   if ('pdf' in loaded) return (

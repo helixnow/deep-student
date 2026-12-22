@@ -300,6 +300,10 @@ export default defineConfig({
   optimizeDeps: {
     entries: ['web/client/entry.ts', 'src/main.tsx'],
     include: [
+      // Avoid invalidating an active workbook when its first formula loads the lazy engine.
+      '@univerjs/core', '@univerjs/core/facade',
+      '@univerjs/engine-formula', '@univerjs/engine-formula/facade',
+      '@univerjs/sheets', '@univerjs/sheets-formula',
       'mustache',
       'dompurify',
       'cmdk',

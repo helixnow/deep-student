@@ -33,7 +33,8 @@ async function renderWord(body: string, header?: string[]) {
       xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
       xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
-      <w:p>${header.map(image => `<w:r><w:drawing>${image}</w:drawing></w:r>`).join('')}</w:p></w:hdr>`);
+      <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Lead</w:t>
+      ${header.map(image => `<w:drawing>${image}</w:drawing>`).join('')}<w:t>Tail</w:t></w:r></w:p></w:hdr>`);
   }
   const base64Content = await zip.generateAsync({ type: 'base64' });
   const { container } = render(<DocxPreview fileName="sample.docx" base64Content={base64Content} narrowPane />);
@@ -60,6 +61,10 @@ it('keeps the cover image behind the text, centered against the page instead of 
     [picture, picture.replace('behindDoc="1"', 'behindDoc="0"')]);
   const image = root.querySelector<HTMLImageElement>('header img')!;
   const anchor = image.parentElement!.style;
+  expect(root.querySelectorAll('header p')).toHaveLength(1);
+  // Writer may combine two images and surrounding text in a single run.
+  expect(root.querySelectorAll('header p img')).toHaveLength(2);
+  expect(root.querySelector('header p')?.textContent).toBe('LeadTail');
   expect(image.src).toMatch(/^data:/);
   expect(anchor.position).toBe('absolute');
   expect(anchor.width).toBe(image.style.width);
@@ -79,4 +84,83 @@ it('scrolls tables independently without splitting nested tables or enclosing th
   expect(root.querySelectorAll('article table')).toHaveLength(3);
   expect(root.querySelector('td > table')).not.toBeNull();
   expect(root.querySelector('article > p')?.textContent).toBe('Text');
+});
+
+const cached = '<w:lastRenderedPageBreak/>';
+const bothColumns = `<w:sectPr>${landscape}<w:cols w:num="2" w:space="709"/></w:sectPr>`;
+const cell = (content: string) => `<w:tc><w:p><w:r>${content}</w:r></w:p></w:tc>`;
+
+it('flows row-start Word marks through columns before creating a new sheet and preserves the grid proportions', async () => {
+  const rows = ['A', 'B', 'C', 'D'].map((text, i) =>
+    `<w:tr>${cell((i ? cached : '') + '<w:t>' + text + '</w:t>')}${cell('')}</w:tr>`);
+  const root = await renderWord(`<w:tbl><w:tblPr><w:tblW w:type="dxa" w:w="9000"/></w:tblPr>
+    <w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="6000"/></w:tblGrid>
+    ${rows.join('')}</w:tbl>${bothColumns}`);
+  const pages = Array.from(root.querySelectorAll('section.docx-multicolumn'));
+  expect(pages.map(page => Array.from(page.querySelectorAll('article > div'), col => col.textContent))).toEqual([
+    ['A', 'B'], ['C', 'D'],
+  ]);
+  expect(root.querySelectorAll('tr')).toHaveLength(4);
+  expect(root.querySelectorAll('article p[data-section]')).toHaveLength(0);
+  for (const table of root.querySelectorAll('table')) {
+    expect(table.style.tableLayout).toBe('fixed');
+    expect(table.style.width).toMatch(/^min\(100%, 450(\.0+)?pt\)$/);
+    expect(parseFloat(table.querySelector('col')!.style.width)).toBeCloseTo(100 / 3);
+  }
+});
+
+it('uses the remaining printable height across tables after the editor drops cached breaks', async () => {
+  const row = (text: string, height: number) => `<w:tr><w:trPr><w:trHeight w:val="${height}"/></w:trPr>
+    ${cell('<w:t>' + text + '</w:t>')}</w:tr>`;
+  // 10000 - 500 - 500 = 9000 twips per column. The first two rows fit
+  // precisely. The next two each require their own column.
+  const root = await renderWord(`<w:tbl>${row('A', 4500)}</w:tbl>
+    <w:tbl>${row('B', 4500)}${row('C', 4800)}${row('D', 4800)}</w:tbl>
+    <w:sectPr><w:pgSz w:w="16000" w:h="10000"/><w:pgMar w:top="500" w:bottom="500"/>
+    <w:cols w:num="2" w:space="700"/></w:sectPr>`);
+  expect(Array.from(root.querySelectorAll('article'), article => article.textContent)).toEqual(['ABC', 'D']);
+  expect(Array.from(root.querySelector('article')!.children, column => column.textContent)).toEqual(['AB', 'C']);
+  expect(root.querySelectorAll('tr')).toHaveLength(4);
+});
+
+it('prioritizes saved Word boundaries over declared minimum row heights', async () => {
+  const rows = ['A', 'B', 'C'].map(text =>
+    `<w:tr><w:trPr><w:trHeight w:val="7500"/></w:trPr>${cell((text === 'C' ? cached : '') + '<w:t>' + text + '</w:t>')}</w:tr>`);
+  const root = await renderWord(`<w:tbl>${rows.join('')}</w:tbl>${bothColumns}`);
+  expect(root.querySelectorAll('section.docx-preview')).toHaveLength(1);
+  expect(Array.from(root.querySelector('article')!.children, column => column.textContent)).toEqual(['AB', 'C']);
+});
+
+it('uses explicit column and page breaks in the same run without duplicating adjacent cached breaks', async () => {
+  const root = await renderWord(`<w:p><w:r>
+    <w:t>A</w:t><w:br w:type="column"/>${cached}<w:t>B</w:t>
+    <w:br w:type="page"/>${cached}<w:t>C</w:t><w:br w:type="column"/><w:t>D</w:t>
+    </w:r></w:p>${bothColumns}`);
+  expect(Array.from(root.querySelectorAll('article'), article => article.textContent)).toEqual(['AB', 'CD']);
+  expect(Array.from(root.querySelectorAll('article > div'), div => div.textContent)).toEqual(['A', 'B', 'C', 'D']);
+});
+
+it('follows direct paragraph pagination and rendered breaks on a single column without empty edge pages', async () => {
+  const root = await renderWord(`<w:p><w:r>${cached}<w:t>First</w:t>${cached}<w:t>Second</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Third</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pageBreakBefore w:val="0"/></w:pPr><w:r><w:t>More</w:t>${cached}</w:r></w:p>
+    <w:sectPr>${portrait}</w:sectPr>`);
+  expect(Array.from(root.querySelectorAll('article'), article => article.textContent)).toEqual(['First', 'Second', 'ThirdMore']);
+});
+
+it('preserves a deliberately blank page between manual breaks even when Word caches the same boundaries', async () => {
+  const root = await renderWord(`<w:p><w:r><w:t>A</w:t><w:br w:type="page"/>${cached}
+    <w:br w:type="page"/>${cached}<w:t>B</w:t></w:r></w:p><w:sectPr>${portrait}</w:sectPr>`);
+  expect(Array.from(root.querySelectorAll('article'), article => article.textContent)).toEqual(['A', '', 'B']);
+});
+
+it('keeps merged rows and partial cell content together', async () => {
+  const root = await renderWord(`<w:tbl>
+    <w:tr>${cell('<w:t>A</w:t>')}<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p/></w:tc></w:tr>
+    <w:tr>${cell(cached + '<w:t>B</w:t>')}<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc></w:tr>
+    <w:tr>${cell('<w:t>C</w:t>' + cached + '<w:t>D</w:t>')}${cell('')}</w:tr>
+    </w:tbl><w:sectPr>${portrait}</w:sectPr>`);
+  expect(root.querySelectorAll('table')).toHaveLength(1);
+  expect(root.querySelector('td[rowspan="2"]')).not.toBeNull();
+  expect(root.querySelector('table')?.textContent).toBe('ABCD');
 });

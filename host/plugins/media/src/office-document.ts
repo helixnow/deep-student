@@ -194,10 +194,17 @@ class OfficeSession {
       case 'input':
         for (const event of action.events) {
           signal.throwIfAborted();
+          let input = editorInput(event);
+          if (doc.initialInfo.documentType === 'text' && input.op === 'paste') {
+            // Writer consumes a final LF as the clipboard terminator. Keep the user's
+            // last paragraph break in the same paste (and undo) operation.
+            const text = input.text.replace(/\r\n?/g, '\n');
+            input = { ...input, text: text.endsWith('\n') ? text + '\n' : text };
+          }
           this.editingCell = doc.initialInfo.documentType === 'spreadsheet' &&
             (event.op === 'composition' || event.op === 'paste' || (event.op === 'key' &&
               (event.character !== 0 || event.key === 1283 || event.key === 1286)));
-          try { await doc.input(editorInput(event)); }
+          try { await doc.input(input); }
           finally { this.editingCell = false; }
         }
         break;

@@ -11,10 +11,10 @@ vi.mock('../officeClient', () => ({
   OfficeClient: { open: vi.fn() }, convertOffice: vi.fn(), officeCapabilities: vi.fn(),
 }));
 
-function preview(native: boolean) {
+function preview(native: boolean, resourceId?: string) {
   vi.mocked(officeCapabilities).mockResolvedValue({ native, convert: true });
   render(<OfficePreview kind="pptx" previewType="pptx" fileName="slides.pptx" base64Content="AQID"
-    showToolbar zoomScale={1} fontScale={1} onZoomChange={vi.fn()} onFontChange={vi.fn()}
+    showToolbar resourceId={resourceId} zoomScale={1} fontScale={1} onZoomChange={vi.fn()} onFontChange={vi.fn()}
     onZoomReset={vi.fn()} onFontReset={vi.fn()} lightweight={<div>Slide text</div>} />);
 }
 
@@ -23,17 +23,17 @@ afterEach(() => { cleanup(); vi.resetAllMocks(); });
 describe('Office preview fallback', () => {
   it('skips conversion when opening the original would drop its equations', async () => {
     vi.mocked(OfficeClient.open).mockRejectedValue(new Error('OFFICE_UNSUPPORTED_CONTENT'));
-    preview(true);
+    preview(true, 'sample-slides');
     expect(await screen.findByText('Slide text')).toBeVisible();
-    expect(screen.getByRole('status')).toHaveTextContent('officeEditor.formulaPreview');
+    expect(screen.queryByRole('status')).toBeNull();
     expect(convertOffice).not.toHaveBeenCalled();
   });
 
-  it('explains the same limitation on hosts that only convert', async () => {
+  it('shows the lightweight slide without a banner on conversion-only hosts', async () => {
     vi.mocked(convertOffice).mockRejectedValue({ error: { message: 'OFFICE_UNSUPPORTED_CONTENT' } });
     preview(false);
     expect(await screen.findByText('Slide text')).toBeVisible();
-    expect(screen.getByRole('status')).toHaveTextContent('officeEditor.formulaPreview');
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
   it('retains the ordinary conversion path for unrelated errors', async () => {

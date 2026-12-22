@@ -28,6 +28,7 @@ import {
 import { inspectOfficeZipContainer } from './officeZipContainer';
 import { sanitizeRenderedDom } from './sanitizeRenderedDom';
 import { sanitizeDocxGeneratedStyles } from './sanitizeGeneratedStyles';
+import { layoutWordColumns, prepareWordPagination } from './office/wordPagination';
 import { MATHML, OFFICE_MATH, renderOfficeMath } from './officeMath';
 
 const CORRUPT_ARCHIVE_ERROR_RE =
@@ -72,9 +73,28 @@ function staticMath(source: Element): Element {
   return result;
 }
 
-interface MathDocumentPart {
+interface WordDocumentPart {
   _xmlDocument?: XMLDocument;
   parseXml?(root: Element): void;
+}
+
+// Writer can save adjacent images in a single w:r. docx-preview replaces
+// all preceding run children when it encounters a drawing. Separate these
+// runs in the parser's in-memory XML, retaining the run formatting.
+function separateWordDrawings(xml: XMLDocument) {
+  let changed = false;
+  for (const drawing of Array.from(xml.getElementsByTagNameNS(xml.documentElement.namespaceURI, 'drawing'))) {
+    const run = drawing.parentElement;
+    const prior = drawing.previousElementSibling;
+    if (run?.localName !== 'r' || !prior || prior.localName === 'rPr') continue;
+    const leading = run.cloneNode(false);
+    const format = run.firstElementChild?.localName === 'rPr' ? run.firstElementChild : null;
+    while (run.firstChild && run.firstChild !== drawing) leading.appendChild(run.firstChild);
+    if (format) run.prepend(format.cloneNode(true));
+    run.before(leading);
+    changed = true;
+  }
+  return changed;
 }
 
 interface WordEquation {
@@ -98,14 +118,15 @@ function displayAlignment(source: Element): WordEquation['alignment'] {
 // docx-preview 0.3.7 遇到单侧积分、缺省根次或没有 dPr 的括号会在
 // 生成 DOM 时中断整份文档。复用 keepOrigin 的 XML，在排版前用简单
 // 数学文本占位。按部件中的原始位置标识，可处理被跳过的修订和重复页眉。
-function prepareDocxMath(parts: MathDocumentPart[] = []): Map<string, WordEquation> {
+function prepareDocxParts(parts: WordDocumentPart[] = []): Map<string, WordEquation> {
   const expressions = new Map<string, WordEquation>();
   for (const part of parts) {
     const xml = part._xmlDocument;
     if (!xml || !part.parseXml) continue;
     if (!['document', 'hdr', 'ftr', 'footnotes', 'endnotes', 'comments'].includes(xml.documentElement.localName)) continue;
     const equations = Array.from(xml.getElementsByTagNameNS(OFFICE_MATH, 'oMath'));
-    if (!equations.length) continue;
+    const drawingsChanged = separateWordDrawings(xml);
+    if (!equations.length && !drawingsChanged) continue;
     for (const equation of equations) {
       const key = 'docx-math-' + expressions.size;
       expressions.set(key, { source: equation, alignment: displayAlignment(equation) });
@@ -123,6 +144,16 @@ function prepareDocxMath(parts: MathDocumentPart[] = []): Map<string, WordEquati
 }
 
 function sanitizeDocxContent(container: HTMLElement, expressions: Map<string, WordEquation>): void {
+  // The renderer nests drawing DIVs inside runs. Serializing that DOM for
+  // sanitization would close the paragraph before the image, losing alignment
+  // and introducing an extra empty paragraph after it.
+  for (const drawing of container.querySelectorAll<HTMLElement>('p div:has(> img)')) {
+    const inline = container.ownerDocument.createElement('span');
+    inline.style.cssText = drawing.style.cssText;
+    inline.className = drawing.className;
+    inline.append(...Array.from(drawing.childNodes));
+    drawing.replaceWith(inline);
+  }
   // The shared HTML sanitizer drops the entire MathML subtree. Only inert placeholders
   // pass through the HTML parser. The restored nodes never pass through innerHTML.
   const formulas = Array.from(container.getElementsByTagNameNS(MATHML, 'math'));
@@ -391,14 +422,16 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         };
         const source = await parseAsync(normalizedBuffer, options);
         if (!isMounted || renderToken !== renderTokenRef.current) return;
-        const expressions = prepareDocxMath(source?.parts);
+        const expressions = prepareDocxParts(source?.parts);
         positionPageBackgrounds(source?.parts);
+        prepareWordPagination(source?.documentPart?.body);
         await renderDocument(source, detachedContent, detachedStyleContainer, options);
 
         if (isMounted && renderToken === renderTokenRef.current) {
           // ★ 渲染后使用 DOMPurify 进行完整安全消毒（移除危险标签+属性+协议）
           sanitizeDocxContent(detachedContent, expressions);
           isolateTableScroll(detachedContent);
+          layoutWordColumns(detachedContent);
           // 字号缩放：内联 font-size 改写为 calc(原值 × 缩放变量)，保留文档层级
           applyInlineFontScale(detachedContent);
           // 消毒完成后才一次性提交进真实 DOM
@@ -608,6 +641,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
           className={`docx-content-wrapper${!isLoading && !error ? ' ui-rise-in' : ''}`}
           style={{
             ['--docx-scale' as string]: effectiveScale.toString(),
+            ['--docx-manual-font-scale' as string]: fontScale.toString(),
             [FONT_SCALE_VAR as string]: effectiveFontScale.toString(),
           } as React.CSSProperties}
         />
@@ -709,6 +743,8 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         ${scopeSelector} :where(section.docx-preview, section.docx) {
           color: var(--docx-ink);
           font-size: calc(12pt * var(${FONT_SCALE_VAR}, 1));
+          /* Don't inherit the app shell's 1.5 line spacing inside the document. */
+          line-height: normal;
         }
 
         /* 图片安全约束：不超出纸面（文档内显式尺寸仍然生效） */
@@ -718,7 +754,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         }
 
         /* wrapNone 的浮动插图在库中用零宽占位节点定位，不能按占位宽度压缩。 */
-        ${scopeSelector} :where(section.docx-preview, section.docx) div[style*="width: 0px"][style*="height: 0px"] > img {
+        ${scopeSelector} :where(section.docx-preview, section.docx) :is(div, span)[style*="width: 0px"][style*="height: 0px"] > img {
           max-width: none;
         }
         ${scopeSelector} :where(section.docx-preview, section.docx) article {
@@ -726,6 +762,19 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         }
         ${scopeSelector} .docx-table-scroll > table {
           max-width: 100%;
+        }
+        /* 多栏纸张不能自动放大正文挤乱栏宽，仍响应用户主动调整的字号。 */
+        ${scopeSelector} section.docx-multicolumn {
+          ${FONT_SCALE_VAR}: var(--docx-manual-font-scale, 1);
+        }
+        /* Negative paragraph margins must not hide text behind the scroll edge. */
+        ${scopeSelector} .docx-multicolumn tr > td:first-child p[style*="margin-inline-start: -"]:has(img) {
+          margin-inline-start: 0 !important;
+        }
+        ${scopeSelector} .docx-multicolumn article > div,
+        ${scopeSelector} .docx-multicolumn article td span {
+          min-width: 0;
+          overflow-wrap: anywhere;
         }
         ${scopeSelector} math {
           font-family: "STIX Two Math", "Cambria Math", "Latin Modern Math", "Noto Sans Math", math, serif;

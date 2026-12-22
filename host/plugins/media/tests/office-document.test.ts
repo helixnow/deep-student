@@ -189,6 +189,30 @@ it('opens private Writer bytes, edits, undoes, renders and reopens the original-
   } finally { await host.dispose(); }
 });
 
+it('repaginates a multiline paste in Writer and preserves its final paragraph break across undo and export', async context => {
+  const host = await createHost();
+  try {
+    const run = <T>(request: unknown) => fromTab<T>(host, 'web-6', request);
+    if (!(await run<{ native: boolean }>({ op: 'capabilities' })).native) return context.skip();
+    const bytes = await writer.generateDocx({ blocks: [{ type: 'paragraph', text: 'Original' }] });
+    const opened = await run<OfficeOpened>({ op: 'open', format: 'docx', base64: toBase64(bytes) });
+    const { sessionId } = opened;
+    const text = Array.from({ length: 160 }, (_, i) => '第 ' + i + ' 行').join('\r\n') + '\r\n\r\n';
+    const edited = await run<OfficeState>({ op: 'input', sessionId, events: [{ op: 'paste', text }] });
+    expect(edited.info.height).toBeGreaterThan(opened.info.height);
+    expect(edited.info.rectangles).not.toBe(opened.info.rectangles);
+    const undo = await run<OfficeState>({ op: 'command', sessionId, command: 'Undo' });
+    expect(undo.info.rectangles).toBe(opened.info.rectangles);
+    const redo = await run<OfficeState>({ op: 'command', sessionId, command: 'Redo' });
+    expect(redo.info.rectangles).toBe(edited.info.rectangles);
+    const copy = await run<OfficeSnapshot>({ op: 'snapshot', sessionId });
+    await run({ op: 'close', sessionId });
+    const reopened = await run<OfficeOpened>({ op: 'open', format: 'docx', base64: copy.base64, readOnly: true });
+    const state = await run<OfficeState>({ op: 'command', command: 'SelectAll', sessionId: reopened.sessionId });
+    expect(state.selection.replace(/\r\n/g, '\n')).toBe(text.replace(/\r\n/g, '\n') + 'Original');
+  } finally { await host.dispose(); }
+});
+
 it('tracks active Calc edits even when saving before Enter, without dirtying on navigation', async context => {
   const host = await createHost();
   try {

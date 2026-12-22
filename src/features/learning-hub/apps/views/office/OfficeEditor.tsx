@@ -4,11 +4,10 @@ import {
   ArrowBendUpLeft, ArrowBendUpRight, CaretDown, Check, CircleNotch, DotsThree, FloppyDisk,
   PencilSimple, Presentation, TextB, TextItalic, TextUnderline,
 } from '@phosphor-icons/react';
-import { vfsFileApi } from '@/api/vfsFileApi';
+import { officeCopyName, saveOfficeCopy } from './officePackageEdit';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { DsButton } from '@/components/ui/DsButton';
 import { AppMenu, AppMenuContent, AppMenuItem, AppMenuSeparator, AppMenuTrigger } from '@/components/ui/app-menu';
-import { emitDstuFolderChange } from '@/dstu/folderEvents';
 import { dispatchTypedEvent } from '@/events/registry';
 import { registerContentDirtyChecker, registerContentSaveHandler } from '@/shared/content/contentDirtyRegistry';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
@@ -20,13 +19,7 @@ import { OfficeParts } from './OfficeParts';
 import { OfficePresentation } from './OfficePresentation';
 import { OfficeSelectionActions } from './OfficeSelectionActions';
 import { officePages } from './officeViewportGeometry';
-import type { OfficeClient, OfficeFormat, OfficeInfo } from './officeClient';
-
-const mime: Record<OfficeFormat, string> = {
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-};
+import type { OfficeClient, OfficeInfo } from './officeClient';
 
 interface Props extends RichDocumentPreviewProps { client: OfficeClient; onFallback: () => void }
 
@@ -43,7 +36,7 @@ function Tool({ title, onClick, pressed, disabled, children, className = '', but
   return (
     <DsButton ref={buttonRef} size="icon" iconOnly variant="ghost" title={title} aria-label={title} aria-pressed={pressed}
       disabled={disabled} onMouseDown={event => event.preventDefault()} onClick={onClick}
-      className={'!h-8 !w-8 shrink-0 ' + (pressed ? 'bg-accent text-accent-foreground ' : '') + className}>
+      className={'!h-8 !w-8 max-md:!size-11 shrink-0 ' + (pressed ? 'bg-accent text-accent-foreground ' : '') + className}>
       {children}
     </DsButton>
   );
@@ -91,7 +84,7 @@ export default function OfficeEditor({
   const editable = editing && !readOnly;
   const sourceId = dirty ? undefined : copy?.id ?? resourceId;
   const sourceName = dirty ? t('officeEditor.draft', { name: fileName }) : copy?.name ?? fileName;
-  const copyName = t('officeEditor.copyName', { name: fileName.replace(/\.(docx|pptx|xlsx)$/i, ''), format: kind });
+  const copyName = officeCopyName(fileName, t('officeEditor.copyName', { name: '', format: kind }));
 
   useEffect(() => client.subscribe(next => {
     setInfo(previous => sameGeometry(previous, next.info) ? previous : next.info);
@@ -112,15 +105,11 @@ export default function OfficeEditor({
     setSaving(true);
     const save = async () => {
       const snapshot = await client.snapshot();
-      const { file, sourceId } = await vfsFileApi.upload({
-        name: copyName, base64Content: snapshot.base64, mimeType: mime[kind],
-        fileType: 'document', duplicateMode: 'independent',
-      });
+      const file = await saveOfficeCopy(kind, copyName, snapshot.base64);
       client.markSaved(snapshot.revision);
       setSaved(snapshot.revision);
-      setCopy({ id: file.id || sourceId, name: file.fileName });
-      emitDstuFolderChange({ kind: 'item-added', itemId: file.id, itemType: 'file', folderId: null });
-      showGlobalNotification('success', t('officeEditor.saved', { name: file.fileName }));
+      setCopy(file);
+      showGlobalNotification('success', t('officeEditor.saved', { name: file.name }));
     };
     inFlight.current = save().finally(() => {
       inFlight.current = undefined;
@@ -202,7 +191,7 @@ export default function OfficeEditor({
   return (
     <div ref={root} onKeyDown={keydown} data-rich-document-preview={kind} data-office-editor={editable ? 'edit' : 'read'}
       className="@container relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
-      <div className="flex h-10 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border/40 px-1.5 text-muted-foreground [scrollbar-width:thin]"
+      <div className="flex h-10 max-md:h-12 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border/40 px-1.5 text-muted-foreground [scrollbar-width:thin]"
         role="group" aria-label={t('officeEditor.tools')}>
         <OfficeParts client={client} info={info} current={part} onSelect={navigate} refresh={revision} />
         {!compact && <AppMenu mode="dropdown">
@@ -241,7 +230,7 @@ export default function OfficeEditor({
             onClick={() => setEditing(!editing)}><PencilSimple size={16} /></Tool>
           {(dirty || editable || copy) && (
             <DsButton size="sm" variant={dirty ? 'primary' : 'ghost'} disabled={!dirty || saving}
-              title={t('officeEditor.save')} aria-label={t('officeEditor.save')} className="shrink-0 gap-1 !px-2 text-xs"
+              title={t('officeEditor.save')} aria-label={t('officeEditor.save')} className="shrink-0 gap-1 !px-2 text-xs max-md:!min-w-11 max-md:!h-11"
               onClick={() => void saveCopy().catch(actionFailed)}>
               {saving ? <CircleNotch size={16} className="animate-spin" /> : !dirty && copy ? <Check size={16} /> : <FloppyDisk size={16} />}
               <span className="hidden @[490px]:inline">{t(!dirty && copy ? 'officeEditor.savedLabel' : 'officeEditor.save')}</span>
@@ -250,7 +239,7 @@ export default function OfficeEditor({
         </>}
         <AppMenu mode="dropdown">
           <AppMenuTrigger asChild>
-            <DsButton variant="ghost" size="icon" className="!h-8 !w-8 shrink-0" aria-label={t('officeEditor.more')} title={t('officeEditor.more')}>
+            <DsButton variant="ghost" size="icon" className="!h-8 !w-8 max-md:!size-11 shrink-0" aria-label={t('officeEditor.more')} title={t('officeEditor.more')}>
               <DotsThree size={19} weight="bold" />
             </DsButton>
           </AppMenuTrigger>
@@ -258,7 +247,7 @@ export default function OfficeEditor({
             {compact && <>
               <AppMenuItem onClick={() => onZoomChange(stepZoom(zoomScale, 1))}>{t('previewToolbar.zoomIn')}</AppMenuItem>
               <AppMenuItem onClick={() => onZoomChange(stepZoom(zoomScale, -1))}>{t('previewToolbar.zoomOut')}</AppMenuItem>
-              <AppMenuItem onClick={() => onZoomChange(1)}>{t('previewToolbar.resetZoom')} · {Math.round(zoomScale * 100)}%</AppMenuItem>
+              <AppMenuItem onClick={() => onZoomChange(1)}>{t(kind === 'xlsx' ? 'previewToolbar.resetZoom' : 'officeEditor.fit')} · {Math.round(zoomScale * 100)}%</AppMenuItem>
               <AppMenuSeparator />
             </>}
             {editable && !showFormatting && <>

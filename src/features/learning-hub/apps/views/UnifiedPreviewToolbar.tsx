@@ -55,6 +55,8 @@ export interface SlideNavInfo {
 
 /** 工具栏 Props 类型 */
 export interface UnifiedPreviewToolbarProps {
+  editActions?: React.ReactNode;
+  downloadOriginal?: boolean;
   /** 预览类型 */
   previewType: ToolbarPreviewType;
   /** 当前缩放比例 */
@@ -71,6 +73,7 @@ export interface UnifiedPreviewToolbarProps {
   onFontReset?: () => void;
   /** 幻灯片导航信息（仅 pptx 使用） */
   slideNav?: SlideNavInfo | null;
+  compactZoom?: boolean;
   /** 下载完整文件回调 */
   onDownload?: () => void | Promise<void>;
   /** 下载进行中状态 */
@@ -134,6 +137,9 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
   onFontReset,
   className = '',
   slideNav,
+  editActions,
+  compactZoom = false,
+  downloadOriginal,
   onDownload,
   isDownloading = false,
 }) => {
@@ -177,15 +183,16 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
 
   return (
     <div
-      className={`modern-viewer-toolbar modern-viewer-toolbar--glass [@media(pointer:coarse)]:[&_button]:min-h-11 [@media(pointer:coarse)]:[&_button]:min-w-11 ${className}`}
+      className={`modern-viewer-toolbar modern-viewer-toolbar--glass max-md:!h-12 max-md:[&_button]:min-h-11 [@media(pointer:coarse)]:[&_button]:min-h-11 [@media(pointer:coarse)]:[&_button]:min-w-11 ${className}`}
       role="toolbar"
       aria-label={t('learningHub:officePreview.toolbarLabel')}
     >
+      {editActions && <>{editActions}<div className="modern-viewer-divider" /></>}
       {/* 缩放控制区域 */}
       <div className="modern-viewer-toolbar-group" role="group" aria-label={t('learningHub:previewToolbar.zoomMenu')}>
-        <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleZoomOut} disabled={zoomScale <= ZOOM_MIN} title={withShortcut(t('learningHub:previewToolbar.zoomOut'), ' −')} aria-label={t('learningHub:previewToolbar.zoomOut')}>
+        {!compactZoom && <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleZoomOut} disabled={zoomScale <= ZOOM_MIN} title={withShortcut(t('learningHub:previewToolbar.zoomOut'), ' −')} aria-label={t('learningHub:previewToolbar.zoomOut')}>
           <MagnifyingGlassMinus size={16} />
-        </DsButton>
+        </DsButton>}
 
         {/* 缩放百分比 = 预设档位菜单触发器 */}
         <AppMenu mode="dropdown">
@@ -199,6 +206,15 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
           </AppMenuTrigger>
           <AppMenuContent align="center" width={168}>
             <AppMenuLabel>{t('learningHub:previewToolbar.zoomMenu')}</AppMenuLabel>
+            {compactZoom && <>
+              <AppMenuItem disabled={zoomScale >= ZOOM_MAX} onClick={handleZoomIn}>
+                {t('learningHub:previewToolbar.zoomIn')}
+              </AppMenuItem>
+              <AppMenuItem disabled={zoomScale <= ZOOM_MIN} onClick={handleZoomOut}>
+                {t('learningHub:previewToolbar.zoomOut')}
+              </AppMenuItem>
+              <AppMenuSeparator />
+            </>}
             {ZOOM_PRESETS.map((preset) => (
               <AppMenuItem
                 key={preset}
@@ -217,9 +233,9 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
           </AppMenuContent>
         </AppMenu>
 
-        <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleZoomIn} disabled={zoomScale >= ZOOM_MAX} title={withShortcut(t('learningHub:previewToolbar.zoomIn'), ' +')} aria-label={t('learningHub:previewToolbar.zoomIn')}>
+        {!compactZoom && <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleZoomIn} disabled={zoomScale >= ZOOM_MAX} title={withShortcut(t('learningHub:previewToolbar.zoomIn'), ' +')} aria-label={t('learningHub:previewToolbar.zoomIn')}>
           <MagnifyingGlassPlus size={16} />
-        </DsButton>
+        </DsButton>}
 
         {/* 📱 <md 隐藏独立重置按钮：同一操作已收纳在缩放档位菜单的「恢复默认缩放」，
             窄屏（375-430px）上省出 ~44px，让 docx/xlsx 的缩放+字号双分组不再溢出 */}
@@ -322,8 +338,8 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
               className="modern-viewer-icon-button"
               onClick={() => { void onDownload(); }}
               disabled={isDownloading}
-              title={t('learningHub:file.saveToDevice')}
-              aria-label={t('learningHub:file.saveToDevice')}
+              title={t(downloadOriginal ? 'learningHub:officeEditor.original' : 'learningHub:file.saveToDevice')}
+              aria-label={t(downloadOriginal ? 'learningHub:officeEditor.original' : 'learningHub:file.saveToDevice')}
             >
               <DownloadSimple size={16} />
             </DsButton>
