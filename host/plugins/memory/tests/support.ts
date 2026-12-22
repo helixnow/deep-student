@@ -737,3 +737,14 @@ export async function setupMemoryHost(options: {
     },
   };
 }
+
+export function globalToolContext(sessionId: string) {
+  return {
+    session_id: sessionId,
+    study_context: {
+      sessionId, spaceId: null, memoryScope: 'global_only', memoryFolderId: null,
+      workspaceId: null, runtimeRootId: null, rootFolderId: null, folderIds: [],
+      spaceRootFolderPath: null, contextLabel: null, kbRestricted: false, mountedResourceIds: [],
+    } satisfies import('../../chat/api.ts').TurnStudyContext,
+  };
+}

@@ -5,7 +5,7 @@ import { localDate } from '../src/daily-log.ts';
 import { MEMORY_TOOL_NAMES } from '../src/memory-executor.ts';
 import { MEMORY_EXECUTABLE_TOOL_NAMES } from '../src/memory-tool-executor.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
-import { setupMemoryHost, type MemoryHost } from './support.ts';
+import { globalToolContext, setupMemoryHost, type MemoryHost } from './support.ts';
 
 let current: MemoryHost | undefined;
 afterEach(async () => { await current?.dispose(); current = undefined; });
@@ -23,7 +23,7 @@ async function setup() {
 async function call(executor: ToolExecutor, name: string, args: unknown, options: { signal?: AbortSignal | null; window?: boolean } = {}) {
   const signal = options.signal ?? null;
   const ctx = {
-    session_id: 'sess_c', message_id: 'msg_c', block_id: 'blk_c', tool_call_id: 'call_c', cancellation_token: signal,
+    ...globalToolContext('sess_c'), message_id: 'msg_c', block_id: 'blk_c', tool_call_id: 'call_c', cancellation_token: signal,
     isCancelled: () => signal?.aborted ?? false,
     tryWindow: () => (options.window === false ? null : { window: 'main', webview: 'main' }),
     runId: () => 'run_c',
@@ -260,7 +260,9 @@ describe('MemoryToolExecutor curation tools', () => {
   });
 
   it('memory_write_batch runs bounded concurrently in input order and aborts early on cancellation', async () => {
-    const { executor, service } = await setup();
+    const { executor, service: root } = await setup();
+    const service = root.scoped(globalToolContext('sess_c').study_context);
+    root.scoped = () => service;
     const started: string[] = [];
     const origWriteSmart = service.writeSmart.bind(service);
     let inFlight = 0;
@@ -343,7 +345,9 @@ describe('MemoryToolExecutor curation tools', () => {
   });
 
   it('memory_rule_upsert clears pre-exam expiry on negated promotion and preserves explicit future cutoff dates', async () => {
-    const { executor, service } = await setup();
+    const { executor, service: root } = await setup();
+    const service = root.scoped(globalToolContext('sess_c').study_context);
+    root.scoped = () => service;
     service.getSpaceExamDate = () => '2026-06-15';
 
     const tempRule = await call(executor, 'memory_rule_upsert', {

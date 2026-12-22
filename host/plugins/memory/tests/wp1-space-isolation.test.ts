@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { setupMemoryHost, type MemoryHost } from './support.ts';
+import { globalToolContext, setupMemoryHost, type MemoryHost } from './support.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
 import { MemoryToolExecutor } from '../src/memory-tool-executor.ts';
 import type {
@@ -120,6 +120,63 @@ function makeToolCtx(
 }
 
 describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Context Boundaries', () => {
+  it('restricts agent tools to the resolved pool and fails closed without scope or in privacy mode', async () => {
+    const h = current = await setupMemoryHost();
+    const svc = serviceOf(h);
+    const executor = new MemoryToolExecutor({
+      service: () => svc, llmAvailable: () => true, emit() {},
+      log: { debug() {}, info() {}, warn() {} },
+    });
+    const global = globalToolContext('inbox').study_context;
+    const contexts = [global, ...['a', 'b'].map(spaceId => {
+      const rootFolderId = makeFolder(h, 'fld_' + spaceId, spaceId);
+      h.repos.studySpaces.upsertProfile(h.db, { spaceId, rootFolderId, memoryScope: 'space_isolated' });
+      return { ...global, sessionId: spaceId, spaceId, rootFolderId, memoryScope: 'space_isolated' as const };
+    })].map(study => makeToolCtx(h, study.sessionId, study));
+    const run = (ctx: ExecutionContext, name: string, args = {}) => executor.execute({
+      id: 'tool', name, arguments: { ...args, admin_all_spaces: true, scope: 'admin_all_spaces' },
+    }, ctx);
+    const ids: string[] = [];
+    for (const ctx of contexts) {
+      const title = 'secret-' + ctx.session_id;
+      const result = await run(ctx, 'memory_write', { title, content: title });
+      expect(result.success).toBe(true);
+      const id = (result.output as { note_id: string }).note_id;
+      ids.push(id);
+      insertLexicalUnit(h, h.notes.repository.getNote(id, h.db)!.resourceId, title);
+    }
+    for (const [i, ctx] of contexts.entries()) {
+      expect((await run(ctx, 'memory_list')).output).toMatchObject({ count: 1, items: [{ id: ids[i] }] });
+      for (const [j, note_id] of ids.entries()) {
+        if (i === j) continue;
+        expect((await run(ctx, 'memory_read', { note_id })).output).toMatchObject({ found: false });
+        expect((await run(ctx, 'memory_update_by_id', { note_id, content: 'bad' })).success).toBe(false);
+        expect((await run(ctx, 'memory_delete', { note_id })).success).toBe(false);
+        const search = await run(ctx, 'memory_search', { query: 'secret-' + contexts[j]!.session_id });
+        expect(search.success).toBe(true);
+        expect(JSON.stringify(search.output)).not.toContain(note_id);
+      }
+    }
+    const denied = async (ctx: ExecutionContext) => {
+      for (const name of ['memory_list', 'memory_export_all', 'memory_search', 'memory_read',
+        'memory_write', 'memory_update_by_id', 'memory_delete']) {
+        const result = await run(ctx, name, { note_id: ids[0], query: 'secret', title: 'bad', content: 'bad' });
+        expect(result, name).toMatchObject({ success: false, output: null, error: expect.stringMatching(/unavailable/) });
+      }
+    };
+    const missing = makeToolCtx(h, 'missing', null);
+    await denied(missing);
+    await denied({ ...missing, chat_v2_db: { getConnSafe: () => h.storage.database('chat_v2') } as never });
+    await denied(makeToolCtx(h, 'inbox', global, { kind: 'unavailable', reason: 'session_not_found' }));
+    await denied(makeToolCtx(h, 'wrong', global));
+    await denied(makeToolCtx(h, '', global));
+    svc.setPrivacyMode(true);
+    for (const ctx of contexts) await denied(ctx);
+    for (const [i, noteId] of ids.entries()) {
+      expect(await h.host.invoke('memory_read', { noteId })).toMatchObject({ content: 'secret-' + contexts[i]!.session_id });
+    }
+  });
+
   it('creates zero folders on empty namespace reads, binds distinct physical memory_folder_id for identically named spaces, and survives folder + space renames', async () => {
     const groups = new Map<string, InspectedSpaceGroup>();
     current = await setupMemoryHost({

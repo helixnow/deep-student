@@ -6,7 +6,7 @@ import type { MemoryOperationScope, MemorySearchResult } from '../api.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
 import type { FusedRetrievalHit } from '../../vfs-index/api.ts';
 import { currentRecallRows, packMemoryToolRows } from '../src/recall-delivery.ts';
-import { setupMemoryHost, type MemoryHost } from './support.ts';
+import { globalToolContext, setupMemoryHost, type MemoryHost } from './support.ts';
 
 let host: MemoryHost | undefined;
 afterEach(async () => { await host?.dispose(); host = undefined; });
@@ -156,6 +156,7 @@ it('applies the exact budget at the real memory_search tool event, including bot
   fakeIndex(host, ids);
   let emitted: unknown;
   const context = {
+    ...globalToolContext('sess_m'),
     block_id: 'blk_m', tool_call_id: 'call_m', cancellation_token: null, isCancelled: () => false,
     emitToolCallStart() {}, emitToolCallEnd(value: { result: unknown }) { emitted = value.result; },
     emitToolCallError(error: string) { throw new Error(error); },
@@ -180,6 +181,7 @@ it('fetches the current value by id without an index and rejects revoke / regran
   const executor = registry.all().find(t => t.name() === 'MemoryToolExecutor') as ToolExecutor;
   const note = svc.write(null, '物理课', '周三', 'create');
   const context = {
+    ...globalToolContext('sess_m'),
     block_id: 'blk_m', tool_call_id: 'call_m', cancellation_token: null, isCancelled: () => false,
     emitToolCallStart() {}, emitToolCallEnd() {}, emitToolCallError(error: string) { throw new Error(error); },
   } as unknown as ExecutionContext;

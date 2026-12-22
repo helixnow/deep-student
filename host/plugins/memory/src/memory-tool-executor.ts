@@ -51,43 +51,31 @@ function studyContextToMemoryScope(ctx: ExecutionContext, study: TurnStudyContex
   };
 }
 
-function resolveToolMemoryScope(ctx: ExecutionContext): MemoryOperationScope | undefined {
-  if (ctx.study_context_resolution !== undefined && ctx.study_context_resolution !== null) {
-    if (ctx.study_context_resolution.kind === 'unavailable') {
-      return {
-        sessionId: ctx.session_id,
-        messageId: ctx.message_id,
-        spaceId: null,
-        memoryScope: 'global_only',
-        unavailable: true,
-        unavailableReason: ctx.study_context_resolution.reason,
-      };
-    }
-    return studyContextToMemoryScope(ctx, ctx.study_context_resolution.value);
+// Only the trusted management IPC uses the unscoped service. An ungrouped
+// session still needs a resolved global_only context.
+function resolveToolMemoryScope(ctx: ExecutionContext): MemoryOperationScope {
+  const sessionId = ctx.session_id?.trim();
+  if (!sessionId) throw new Error('Memory namespace unavailable: empty_session_id');
+  let resolution = ctx.study_context_resolution;
+  if (!resolution && ctx.study_context) {
+    resolution = { kind: 'resolved', value: ctx.study_context };
   }
-  if (ctx.study_context !== undefined && ctx.study_context !== null) {
-    return studyContextToMemoryScope(ctx, ctx.study_context);
+  if (!resolution) {
+    if (!ctx.chat_v2_db) throw new Error('Memory namespace unavailable: chat_v2_db_unavailable');
+    const port = ctx.services?.get?.('chatRetrievalScope');
+    if (!port?.resolveTurnStudyContext) throw new Error('Memory namespace unavailable: missing resolver');
+    resolution = port.resolveTurnStudyContext(ctx.chat_v2_db, sessionId);
   }
-  if (ctx.chat_v2_db !== null && ctx.chat_v2_db !== undefined && ctx.services && typeof ctx.services.get === 'function') {
-    const scopePort = ctx.services.get('chatRetrievalScope');
-    if (scopePort?.resolveTurnStudyContext && ctx.session_id) {
-      const resolution = scopePort.resolveTurnStudyContext(ctx.chat_v2_db, ctx.session_id);
-      if (resolution.kind === 'resolved') {
-        return studyContextToMemoryScope(ctx, resolution.value);
-      }
-      if (resolution.reason !== 'session_not_found') {
-        return {
-          sessionId: ctx.session_id,
-          messageId: ctx.message_id,
-          spaceId: null,
-          memoryScope: 'global_only',
-          unavailable: true,
-          unavailableReason: resolution.reason,
-        };
-      }
-    }
+  if (resolution.kind !== 'resolved') {
+    throw new Error(`Memory namespace unavailable: ${resolution.reason}`);
   }
-  return undefined;
+  const study = resolution.value;
+  if (study.sessionId !== sessionId || (study.spaceId === null
+    ? study.memoryScope !== 'global_only'
+    : !study.spaceId.trim() || !['global_only', 'space_isolated', 'space_and_global'].includes(study.memoryScope))) {
+    throw new Error('Memory namespace unavailable: invalid study context');
+  }
+  return studyContextToMemoryScope(ctx, study);
 }
 
 /** Rust per-tool `ctx.is_cancelled()` errors raised before `get_service`. */
@@ -252,18 +240,12 @@ export class MemoryToolExecutor implements ToolExecutor {
     }
     const rawService = this.service();
     const scope = resolveToolMemoryScope(ctx);
-    const readOnly = READ_ONLY_MEMORY_TOOLS.has(stripped);
-    if (scope?.unavailable && !readOnly) {
-      throw new Error(`Memory namespace unavailable: ${scope.unavailableReason ?? 'unavailable'}`);
-    }
-    if (readOnly) {
-      try { rawService.getConfig(); }
-      catch (error) { return { error: '记忆功能配置读取失败', details: errorText(error) }; }
-    } else {
-      const hint = this.ensureRootConfigured(rawService);
+    if (rawService.config.isPrivacyMode()) throw new Error('Memory unavailable: privacy mode');
+    const scopedService = rawService.scoped(scope);
+    if (!READ_ONLY_MEMORY_TOOLS.has(stripped)) {
+      const hint = this.ensureRootConfigured(scopedService);
       if (hint !== null) return hint;
     }
-    const scopedService = scope === undefined ? rawService : rawService.scoped(scope);
     return body(args, scopedService, ctx);
   }
 
