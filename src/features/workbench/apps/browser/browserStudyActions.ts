@@ -5,14 +5,14 @@
  * 1. 笔记图片持久化：`NotesAPI.saveAsset` -> `notes_assets/...`（兼容 `.dsnote` 归档与 DOCX 讲义导出）；
  *    闪卡图片持久化：`vfsFileApi.upload` -> `vfs://<sourceId>`；
  * 2. 学习笔记落库：`saveTextAsNote` / `appendTextToNoteAndNotify`（CAS 乐观锁防覆盖）；
- * 3. 闪卡直达复习：`ankiApiAdapter.saveAnkiCards` -> `invoke('fsrs_enqueue_cards')` 两步连调
+ * 3. 闪卡直达复习：`ankiApiAdapter.saveAnkiCards` -> `queueSavedFlashcards` 两步连调
  *    + `requestFlashcardsDueRefresh()` & `emitFlashcardsChanged('browser-capture')`；
  * 4. 双向秒级回跳：注册 `namespace: 'browser'` 的 `CustomSemanticAnchor` 处理器，
  *    同视频免刷新 `videoControl({ action: 'seek', timeSec })` 瞬跳，论文/网页跳 `#:~:text=` 原位高亮，
  *    非 Workbench 壳层回退外部打开 URL。
  */
-import { invoke } from '@tauri-apps/api/core';
 import { vfsFileApi } from '@/api/vfsFileApi';
+import { queueSavedFlashcards } from '@/components/anki/utils/queueSavedFlashcard';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import {
@@ -21,7 +21,7 @@ import {
   useBrowserSessionStore,
   type BrowserTabInfo,
 } from '@/features/browser';
-import { emitFlashcardsChanged, requestFlashcardsDueRefresh } from '@/features/flashcards';
+import { emitFlashcardsChanged } from '@/features/flashcards';
 import i18n from '@/i18n';
 import { ankiApiAdapter } from '@/services/ankiApiAdapter';
 import {
@@ -464,12 +464,27 @@ export async function saveBrowserExcerptAsNote(
   return { ok: true, noteId: savedNoteId };
 }
 
+export interface BrowserFlashcardResult {
+  /** Both persistence and queue confirmation succeeded. */
+  ok: boolean;
+  persisted: boolean;
+  queued: boolean;
+  cardIds?: string[];
+  savedCardIds: string[];
+  unconfirmedCardIds: string[];
+  error?: string;
+}
+
+function unsavedFlashcard(error: string): BrowserFlashcardResult {
+  return { ok: false, persisted: false, queued: false, savedCardIds: [], unconfirmedCardIds: [], error };
+}
+
 /**
  * 2. 右键划选 / 框选浮层 -> 真实两步连调 `save_anki_cards` -> `fsrs_enqueue_cards` 制作闪卡
  */
 export async function createBrowserFlashcardAndEnqueue(
   input: BrowserExcerptInput,
-): Promise<{ ok: boolean; cardIds?: string[]; error?: string }> {
+): Promise<BrowserFlashcardResult> {
   const bodyText = input.semanticMarkdown?.trim() || input.selectionText?.trim() || '';
   const parsedImage = parseCaptureImageInput(input.imageDataUrl);
 
@@ -478,7 +493,7 @@ export async function createBrowserFlashcardAndEnqueue(
       defaultValue: '未选中可制作闪卡的内容',
     });
     showGlobalNotification('warning', msg);
-    return { ok: false, error: msg };
+    return unsavedFlashcard(msg);
   }
 
   if (parsedImage.kind === 'invalid') {
@@ -490,12 +505,14 @@ export async function createBrowserFlashcardAndEnqueue(
         defaultValue: '制作闪卡失败：{{error}}',
       }),
     );
-    return { ok: false, error: errText };
+    return unsavedFlashcard(errText);
   }
 
   let persistentImageRef: string | null = null;
   const newlyUploaded = parsedImage.kind === 'data_url';
-  let cardPersisted = false;
+  let savedCardIds: string[];
+  let anchor: CustomSemanticAnchor | null;
+  let pageTitle: string;
 
   try {
     if (parsedImage.kind === 'data_url') {
@@ -504,12 +521,13 @@ export async function createBrowserFlashcardAndEnqueue(
       persistentImageRef = parsedImage.ref;
     }
 
-    const { anchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
+    const { anchor: sourceAnchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
       ...input,
       quoteText: bodyText,
     });
 
-    const pageTitle =
+    anchor = sourceAnchor;
+    pageTitle =
       input.pageTitle?.replace(/[\r\n]+/g, ' ').trim() ||
       i18n.t('workbench:browser.excerptFallbackTitle', { defaultValue: '网页摘录' });
     const lines = bodyText
@@ -577,63 +595,16 @@ export async function createBrowserFlashcardAndEnqueue(
       },
     });
 
-    const savedIds = (response.savedIds ?? []).filter(Boolean);
-    const duplicatedIds = (response.duplicatedIds ?? []).filter(Boolean);
-    const mappingIds = (response.cardIdMappings ?? [])
-      .map((m) => m.persistedId)
-      .filter(Boolean);
-    const persistedIds = Array.from(new Set([...savedIds, ...duplicatedIds, ...mappingIds]));
-    if (persistedIds.length === 0) {
+    savedCardIds = [...new Set([
+      ...(response.savedIds ?? []),
+      ...(response.duplicatedIds ?? []),
+      ...(response.cardIdMappings ?? []).map(mapping => mapping.persistedId),
+    ].filter(id => id?.trim()))];
+    if (savedCardIds.length === 0) {
       throw new Error(response.failed?.[0]?.error || 'save_anki_cards returned empty card IDs');
     }
-
-    // 卡片已成功落库：若后续入队异常，严禁误删已引用该图片的落库闪卡资产！
-    cardPersisted = true;
-
-    // 关键第 2 步：显式入队复习队列，确保今日待复习计数立即生效！
-    await invoke('fsrs_enqueue_cards', { ankiCardIds: persistedIds });
-    requestFlashcardsDueRefresh();
-    emitFlashcardsChanged('browser-capture');
-
-    try {
-      const kernel = getAppKernel();
-      if (anchor) await kernel?.anchors?.upsertAnchorEdges(
-        persistedIds.map((cardId) => ({
-          sourceKind: 'flashcard' as const,
-          sourceResourceId: cardId,
-          sourceAnchor: {
-            kind: 'custom' as const,
-            namespace: 'flashcard',
-            resourceId: cardId,
-            locator: cardId,
-            label: pageTitle.slice(0, 60),
-          },
-          sourceLabel: pageTitle.slice(0, 60),
-          targetAnchor: anchor,
-        })),
-      );
-    } catch (edgeErr) {
-      void edgeErr;
-    }
-
-    showGlobalNotification(
-      'success',
-      i18n.t('workbench:browser.flashcardSavedAndEnqueued', {
-        defaultValue: '已生成闪卡并加入今日待复习队列',
-      }),
-      undefined,
-      {
-        action: {
-          label: i18n.t('workbench:apps.flashcards', { defaultValue: '闪卡' }),
-          onClick: () => {
-            launchWorkbenchApp({ typeId: 'flashcards', reason: 'api' });
-          },
-        },
-      },
-    );
-    return { ok: true, cardIds: persistedIds };
   } catch (err: unknown) {
-    if (newlyUploaded && !cardPersisted) {
+    if (newlyUploaded) {
       cleanupUploadedVfsImage(persistentImageRef);
     }
     const errText = getErrorMessage(err);
@@ -644,8 +615,52 @@ export async function createBrowserFlashcardAndEnqueue(
         defaultValue: '制作闪卡失败：{{error}}',
       }),
     );
-    return { ok: false, error: errText };
+    return unsavedFlashcard(errText);
   }
+
+  emitFlashcardsChanged('browser-capture');
+  try {
+    const kernel = getAppKernel();
+    if (anchor) await kernel?.anchors?.upsertAnchorEdges(
+      savedCardIds.map((cardId) => ({
+        sourceKind: 'flashcard' as const,
+        sourceResourceId: cardId,
+        sourceAnchor: {
+          kind: 'custom' as const,
+          namespace: 'flashcard',
+          resourceId: cardId,
+          locator: cardId,
+          label: pageTitle.slice(0, 60),
+        },
+        sourceLabel: pageTitle.slice(0, 60),
+        targetAnchor: anchor,
+      })),
+    );
+  } catch (edgeErr) {
+    void edgeErr;
+  }
+
+  const { replaceKey, unconfirmedCardIds } = await queueSavedFlashcards(savedCardIds);
+  const queued = unconfirmedCardIds.length === 0;
+  if (queued) {
+    showGlobalNotification(
+      'success',
+      i18n.t('workbench:browser.flashcardSavedAndEnqueued', {
+        defaultValue: '已生成闪卡并加入今日待复习队列',
+      }),
+      undefined,
+      {
+        replaceKey,
+        action: {
+          label: i18n.t('workbench:apps.flashcards', { defaultValue: '闪卡' }),
+          onClick: () => {
+            launchWorkbenchApp({ typeId: 'flashcards', reason: 'api' });
+          },
+        },
+      },
+    );
+  }
+  return { ok: queued, persisted: true, queued, cardIds: savedCardIds, savedCardIds, unconfirmedCardIds };
 }
 
 interface QueuedLessonBatchState {

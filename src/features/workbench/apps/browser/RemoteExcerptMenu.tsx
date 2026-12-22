@@ -71,10 +71,11 @@ export function RemoteExcerptMenu({ sessionId, pageUrl }: { sessionId: string; p
       setStatus('empty');
       return;
     }
-    const action = asCard ? createBrowserFlashcardAndEnqueue : saveBrowserExcerptAsNote;
-    const result = await action(excerpt).catch(() => null);
+    const persisted = asCard
+      ? await createBrowserFlashcardAndEnqueue(excerpt).then(result => result.persisted, () => false)
+      : await saveBrowserExcerptAsNote(excerpt).then(result => result.ok, () => false);
     if (seq.current !== id) return;
-    if (result?.ok) toggle(false);
+    if (persisted) toggle(false);
     else setStatus('failed');
   };
   const pageOnly = excerpt && buildTextFragmentHighlightUrl(pageUrl, excerpt.semanticMarkdown, excerpt) === sourcePage(pageUrl);

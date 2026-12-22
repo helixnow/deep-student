@@ -2564,16 +2564,14 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   );
 
   const handleRegionCreateFlashcard = useCallback(
-    async (payload: BrowserPointPromptPayload): Promise<boolean> => {
-      const res = await createBrowserFlashcardAndEnqueue({
+    (payload: BrowserPointPromptPayload) =>
+      createBrowserFlashcardAndEnqueue({
         semanticMarkdown: payload.semanticMarkdown,
         rawTexList: payload.rawTexList,
         imageDataUrl: payload.imageDataUrl,
         pageUrl: payload.pageUrl || session.currentUrl,
         pageTitle: payload.pageTitle || session.title,
-      });
-      return res.ok;
-    },
+      }),
     [session.currentUrl, session.title],
   );
 

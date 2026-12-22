@@ -24,7 +24,7 @@ export type BrowserPointPromptRect = BrowserCaptureRegionRect;
 
 export type BrowserRegionPickerAction = 'ask_ai' | 'save_to_note' | 'create_flashcard';
 
-export type BrowserRegionPersistenceOutcome = boolean | { ok: boolean } | void;
+export type BrowserRegionPersistenceOutcome = boolean | { ok: boolean; persisted?: boolean } | void;
 
 export interface BrowserPointPromptPayload {
   handoffId?: string;
@@ -104,9 +104,8 @@ function normalizeRegionRect(
 }
 
 function didPersistenceSucceed(outcome: BrowserRegionPersistenceOutcome): boolean {
-  if (outcome === false) return false;
-  if (typeof outcome === 'object' && outcome !== null && outcome.ok === false) return false;
-  return true;
+  if (typeof outcome === 'object' && outcome !== null) return outcome.persisted ?? outcome.ok;
+  return outcome !== false;
 }
 
 function parseCssHslTriplet(raw: string): { h: string; s: string; l: string; lightness: number } | null {
