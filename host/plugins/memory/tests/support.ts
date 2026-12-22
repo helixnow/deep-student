@@ -733,13 +733,22 @@ export async function setupMemoryHost(options: {
   };
 }
 
+export function toolResolver(resolveTurnStudyContext: () => import('../../chat/api.ts').StudyContextResolution) {
+  return {
+    get: (key: string) => key === 'chatRetrievalScope' ? { resolveTurnStudyContext } : undefined,
+  } as unknown as import('../../chat/api.ts').ExecutionContext['services'];
+}
+
 export function globalToolContext(sessionId: string) {
+  const study = {
+    sessionId, spaceId: null, memoryScope: 'global_only', memoryFolderId: null,
+    workspaceId: null, runtimeRootId: null, rootFolderId: null, folderIds: [],
+    spaceRootFolderPath: null, contextLabel: null, kbRestricted: false, mountedResourceIds: [],
+  } satisfies import('../../chat/api.ts').TurnStudyContext;
   return {
     session_id: sessionId,
-    study_context: {
-      sessionId, spaceId: null, memoryScope: 'global_only', memoryFolderId: null,
-      workspaceId: null, runtimeRootId: null, rootFolderId: null, folderIds: [],
-      spaceRootFolderPath: null, contextLabel: null, kbRestricted: false, mountedResourceIds: [],
-    } satisfies import('../../chat/api.ts').TurnStudyContext,
+    study_context: { ...study },
+    chat_v2_db: {},
+    services: toolResolver(() => ({ kind: 'resolved', value: study })),
   };
 }

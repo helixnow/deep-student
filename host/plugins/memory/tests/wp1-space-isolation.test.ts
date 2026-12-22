@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { globalToolContext, setupMemoryHost, type MemoryHost } from './support.ts';
+import { globalToolContext, setupMemoryHost, toolResolver, type MemoryHost } from './support.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
 import { MemoryToolExecutor } from '../src/memory-tool-executor.ts';
 import type {
@@ -83,10 +83,12 @@ function makeToolCtx(
     round_id: null,
     tool_call_id: 'tc_1',
     emitter: {} as never,
-    services: h.host.ctx,
+    services: toolResolver(() => studyContext
+      ? { kind: 'resolved', value: studyContext }
+      : { kind: 'unavailable', reason: 'session_not_found' }),
     canvas_note_id: null,
     tauri_window: null,
-    chat_v2_db: null,
+    chat_v2_db: { getConnSafe: () => h.storage.database('chat_v2') } as never,
     skill_contents: null,
     skill_embedded_tools: null,
     skill_admission_errors: null,
@@ -166,15 +168,78 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
     };
     const missing = makeToolCtx(h, 'missing', null);
     await denied(missing);
-    await denied({ ...missing, chat_v2_db: { getConnSafe: () => h.storage.database('chat_v2') } as never });
+    const inbox = contexts[0]!;
+    await denied({ ...inbox, chat_v2_db: null });
+    await denied({ ...inbox, services: h.host.ctx });
+    await denied({ ...inbox, services: toolResolver(() => ({ kind: 'unavailable', reason: 'session_deleted' })) });
+    await denied({ ...inbox, services: toolResolver(() => ({ kind: 'unavailable', reason: 'session_read_failed' })) });
+    for (const name of ['learner_profile_get', 'learner_profile_update', 'memory_write']) {
+      expect(await run({ ...inbox, memory_enabled: false }, name)).toMatchObject({
+        success: false, output: null, error: 'Memory unavailable: disabled',
+      });
+    }
     await denied(makeToolCtx(h, 'inbox', global, { kind: 'unavailable', reason: 'session_not_found' }));
     await denied(makeToolCtx(h, 'wrong', global));
     await denied(makeToolCtx(h, '', global));
     svc.setPrivacyMode(true);
     for (const ctx of contexts) await denied(ctx);
+    for (const name of ['learner_profile_get', 'learner_profile_update']) {
+      expect(await run(inbox, name)).toMatchObject({
+        success: false, output: null, error: 'Memory unavailable: privacy mode',
+      });
+    }
     for (const [i, noteId] of ids.entries()) {
       expect(await h.host.invoke('memory_read', { noteId })).toMatchObject({ content: 'secret-' + contexts[i]!.session_id });
     }
+  });
+
+  it('accepts first binding but rejects a changed namespace mid-turn using live session data', async () => {
+    const h = current = await setupMemoryHost();
+    const svc = serviceOf(h);
+    const executor = new MemoryToolExecutor({
+      service: () => svc, llmAvailable: () => true, emit() {},
+      log: { debug() {}, info() {}, warn() {} },
+    });
+    const db = h.storage.database('chat_v2');
+    const now = new Date().toISOString();
+    for (const id of ['a', 'b']) {
+      const rootFolderId = makeFolder(h, 'fld_' + id, id);
+      h.repos.studySpaces.upsertProfile(h.db, { spaceId: id, rootFolderId, memoryScope: 'space_isolated' });
+      createGroupWithConn(db, { id, name: id, defaultSkillIds: [], sortOrder: 0, persistStatus: 'active',
+        createdAt: now, updatedAt: now, pinnedResourceIds: [rootFolderId], rootFolderId });
+    }
+    createSessionWithConn(db, { id: 's', groupId: 'a', mode: 'chat', titleLocked: false,
+      persistStatus: 'active', createdAt: now, updatedAt: now });
+    const live = () => resolveTurnStudyContext({ getConnSafe: () => db } as never, 's', {
+      vfsDatabase: () => ({ getConnSafe: () => h.db }), folders: () => h.repos.folders,
+      studySpaces: () => h.repos.studySpaces,
+    });
+    const initial = live();
+    if (initial.kind !== 'resolved') throw new Error(initial.reason);
+    expect(initial.value.memoryFolderId).toBeNull();
+    const ctx = { ...makeToolCtx(h, 's', initial.value), services: toolResolver(live) };
+    const run = (context: ExecutionContext, name = 'memory_list') => executor.execute({
+      id: 'tool', name, arguments: { title: 'preference', content: 'concise' },
+    }, context);
+    const changed = (patch: Partial<TurnStudyContext>) => toolResolver(() => ({
+      kind: 'resolved', value: { ...initial.value, ...patch },
+    }));
+    for (const patch of [{ memoryFolderId: 'fld_b' }, { memoryScope: 'global_only' as const }, { rootFolderId: 'fld_b' }]) {
+      expect(await run({ ...ctx, services: changed(patch) })).toMatchObject({ success: false, output: null });
+    }
+    expect((await run(ctx, 'memory_write')).success).toBe(true);
+    const bound = live();
+    if (bound.kind !== 'resolved') throw new Error(bound.reason);
+    expect(bound.value.memoryFolderId).toBeTruthy();
+    expect((await run(ctx)).output).toMatchObject({ count: 1 });
+    expect(await run({ ...ctx, study_context_resolution: bound, services: changed({ memoryFolderId: 'fld_b' }) }))
+      .toMatchObject({ success: false, output: null });
+    updateSessionGroupWithConn(db, 's', 'b');
+    expect(live()).toMatchObject({ kind: 'resolved', value: { spaceId: 'b' } });
+    for (const name of ['memory_list', 'memory_write']) {
+      expect(await run(ctx, name)).toMatchObject({ success: false, output: null, error: expect.stringMatching(/changed/) });
+    }
+    expect(svc.getSpaceMemoryFolderId('b')).toBeNull();
   });
 
   it('creates zero folders on empty namespace reads, binds distinct physical memory_folder_id for identically named spaces, and survives folder + space renames', async () => {

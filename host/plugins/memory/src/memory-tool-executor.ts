@@ -53,19 +53,13 @@ function studyContextToMemoryScope(ctx: ExecutionContext, study: TurnStudyContex
 
 // Only the trusted management IPC uses the unscoped service. An ungrouped
 // session still needs a resolved global_only context.
-function resolveToolMemoryScope(ctx: ExecutionContext): MemoryOperationScope {
+function resolveToolMemoryScope(ctx: ExecutionContext, service: MemoryServiceImpl): MemoryOperationScope {
   const sessionId = ctx.session_id?.trim();
   if (!sessionId) throw new Error('Memory namespace unavailable: empty_session_id');
-  let resolution = ctx.study_context_resolution;
-  if (!resolution && ctx.study_context) {
-    resolution = { kind: 'resolved', value: ctx.study_context };
-  }
-  if (!resolution) {
-    if (!ctx.chat_v2_db) throw new Error('Memory namespace unavailable: chat_v2_db_unavailable');
-    const port = ctx.services?.get?.('chatRetrievalScope');
-    if (!port?.resolveTurnStudyContext) throw new Error('Memory namespace unavailable: missing resolver');
-    resolution = port.resolveTurnStudyContext(ctx.chat_v2_db, sessionId);
-  }
+  if (!ctx.chat_v2_db) throw new Error('Memory namespace unavailable: chat_v2_db_unavailable');
+  const port = ctx.services?.get?.('chatRetrievalScope');
+  if (!port?.resolveTurnStudyContext) throw new Error('Memory namespace unavailable: missing resolver');
+  const resolution = port.resolveTurnStudyContext(ctx.chat_v2_db, sessionId);
   if (resolution.kind !== 'resolved') {
     throw new Error(`Memory namespace unavailable: ${resolution.reason}`);
   }
@@ -74,6 +68,22 @@ function resolveToolMemoryScope(ctx: ExecutionContext): MemoryOperationScope {
     ? study.memoryScope !== 'global_only'
     : !study.spaceId.trim() || !['global_only', 'space_isolated', 'space_and_global'].includes(study.memoryScope))) {
     throw new Error('Memory namespace unavailable: invalid study context');
+  }
+  const initial = ctx.study_context_resolution;
+  if (initial?.kind === 'unavailable') throw new Error(`Memory namespace unavailable: ${initial.reason}`);
+  for (const prior of [initial?.value, ctx.study_context]) {
+    if (!prior) continue;
+    if (prior.sessionId !== sessionId || prior.spaceId !== study.spaceId || prior.workspaceId !== study.workspaceId
+      || prior.memoryScope !== study.memoryScope || prior.rootFolderId !== study.rootFolderId) {
+      throw new Error('Memory namespace unavailable: study context changed');
+    }
+    // The first write can bind an empty namespace during this turn. Only accept
+    // a newly provisioned folder when the live VFS binding confirms its owner.
+    if ((prior.memoryFolderId ?? null) !== (study.memoryFolderId ?? null)
+      && (prior.memoryFolderId != null || !study.spaceId || !study.memoryFolderId
+        || service.getSpaceMemoryFolderId(study.spaceId) !== study.memoryFolderId)) {
+      throw new Error('Memory namespace unavailable: memory folder changed');
+    }
   }
   return studyContextToMemoryScope(ctx, study);
 }
@@ -238,10 +248,10 @@ export class MemoryToolExecutor implements ToolExecutor {
       const label = stripped.replace('memory_', '').replace('update_by_id', 'update');
       throw new Error(early === undefined ? `Memory ${label} cancelled before start` : early());
     }
+    if (ctx.memory_enabled === false) throw new Error('Memory unavailable: disabled');
     const rawService = this.service();
-    const scope = resolveToolMemoryScope(ctx);
     if (rawService.config.isPrivacyMode()) throw new Error('Memory unavailable: privacy mode');
-    const scopedService = rawService.scoped(scope);
+    const scopedService = rawService.scoped(resolveToolMemoryScope(ctx, rawService));
     if (!READ_ONLY_MEMORY_TOOLS.has(stripped)) {
       const hint = this.ensureRootConfigured(scopedService);
       if (hint !== null) return hint;
