@@ -115,15 +115,44 @@ node tests/visual/lib/boot-check.mjs --static --dist DIR        # 只扫环，�
   |---|---|---|
   | 调试面板 | `debug-panels.*` | 插件清单、各面板 DOM |
   | 仪表盘 | `dashboard.*` | 桌面/移动 × 已加载/空/出错/加载中/嵌入的 DOM；图表刻度与路径；每个按钮的动作（导航、事件、IPC、store、下载、打开的对话框及其一级动作） |
-  | 编辑器扩展 | `editor.*` | Crepe 功能配置；`editor.use` 顺序（50 条）；schema；ProseMirror 插件与按键探测矩阵；input rules；斜杠菜单与工具栏 DOM |
+  | 编辑器扩展 | `editor.*` | Crepe 功能配置；`editor.use` 顺序（54 条）；schema；ProseMirror 插件与按键探测矩阵；input rules；斜杠菜单与工具栏 DOM |
   | Finder 右键菜单 | `finder-menu.json` | 11 种条件 × 6 种目标，共 63 个用例；每个用例记录条目、禁用、危险标记和点击后的回调 |
   | 工作台菜单 | `workbench-menus.json` | 桌面、Dock、状态栏应用/窗口/品牌菜单；记录条目、快捷键、勾选、禁用和子菜单 |
   | 笔记树右键菜单 | `notes-tree-menu.<目标>.json` | 6 种目标：VFS 文件夹、嵌套文件夹、路径文件夹、笔记、收藏笔记、导图。记录条目，以及 Shift+F10 打开的条目是否相同；每个条目在全新挂载上点击，记录后端调用、事件、标签页与分屏、打开的对话框或行内面板及其后续操作（命名后回车、确认删除）、行内重命名 |
 
 - i18n：每个套件都有 `vi.mock('react-i18next', () => import('./i18nMock'))`。命名空间与 CT 共用 mock 相同，只修了一处：`t(key, '后备文案')` 先查语言包，查不到才用后备文案。共用 mock 直接返回后备文案，所以工作台菜单里的应用名曾显示成 typeId。
-- golden 只写一次：`W16_CAPTURE_GOLDEN=1` 时文件不存在才写，已有文件不覆盖。要更新，先删掉对应文件再采集，删除和重采单独提交。不一致时实际结果写到 `tests/visual/.out/evidence/`。
+- `expectGolden` 对每份基准只写一次。`W16_CAPTURE_GOLDEN=1` 仅创建缺失文件，已有文件保持原样。验收已确认的行为变化时，给受影响的断言指定新版本路径，保留旧文件。采集后逐项比对差异，再关闭采集开关运行验收。实际结果与预期不一致时会写入 `tests/visual/.out/evidence/`。
 - 不一致时，断言消息里带着差异行（`harness.tsx` 的 `describeTextDiff`）：首个不同的行号、两边的行号范围、前后各 2 行上下文，最多 30 行。服务器的 JSON 报告只保留断言消息、不保留 vitest 的 diff，只在 Linux 上红的 golden 靠这段消息就能定位。
 - W18/W19 迁移这些模块时，全部套件必须照旧通过。
+
+#### UI 验收基准 v2 / v3
+
+下表列出五个套件默认读取的文件。路径相对于 `src/ui-plugins/testing/__golden__/evidence/`。关闭采集时，文件缺失或内容不符都会导致验收失败，测试不会回退到旧版本。
+
+| 套件 | 版本化基准 | 验收内容 |
+|---|---|---|
+| `dashboardDom` | `v2/today-center.*.txt`、`v2/overview.*.txt` | 今日与总览页面结构、周报和 AI 复盘按钮的触控尺寸与换行样式 |
+| `dashboard.golden` | `v2/dashboard.*.dom.txt`、`v2/dashboard.actions.json` | 桌面和移动端的不同数据状态、周报弹窗结构及按钮行为 |
+| `editorExtensions.golden` | `v3/editor.*.assembly.json`、`v3/editor.*.slash-menu.dom.txt` | 笔记与纯文本模板编辑器的插件顺序、快捷键处理和斜杠菜单。表格粘贴先于通用剪贴板处理 |
+| `markdownPluginOrder.golden` | `v2/markdown-plugin-order.json` | 96 种组合的插件顺序、参数及重复渲染稳定性。参数摘要包含题目目标 ID 的正则表达式 |
+| `workbenchContextMenus.golden` | `v2/workbench-context-menus.json` | 程序坞菜单的可访问名称、桌面菜单的尺寸与键盘焦点。先验证名称引用，再替换每次挂载生成的 ID |
+
+以下断言仍读取原基准：
+
+- `dashboardDom` 从 `src/components/dashboard/__tests__/__golden__/` 读取 `overview.charts.txt` 和 `today-center.clicks.json`。
+- `dashboard.golden` 用 `dashboard.json` 核对 IPC 调用和样式表摘要。
+- `editorExtensions.golden` 用 `editor.*.toolbar.dom.txt` 核对选区工具栏收起后的 DOM。
+
+在仓库根目录运行以下命令验收，保持采集开关关闭。
+
+```bash
+DEEP_STUDENT_BUILD_NUMBER=20000 W16_CAPTURE_GOLDEN=0 npx vitest run -c vitest.config.ts --maxWorkers=2 \
+  src/components/dashboard/__tests__/dashboardDom.test.tsx \
+  src/ui-plugins/testing/__tests__/evidence/dashboard.golden.test.tsx \
+  src/ui-plugins/testing/__tests__/evidence/editorExtensions.golden.test.tsx \
+  src/ui-plugins/official/content/__tests__/markdownPluginOrder.golden.test.tsx \
+  src/ui-plugins/official/menu/__tests__/workbenchContextMenus.golden.test.tsx
+```
 
 ### 7 减少动态效果的开销（motion）
 
