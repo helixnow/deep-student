@@ -46,15 +46,19 @@ function strippedLockSha(lockObj) {
   return hash(JSON.stringify(copy));
 }
 
+export function assertReleaseVersions(version, pkg, tauri, npm) {
+  assert.match(version ?? '', VERSION, 'release version must be X.Y.Z');
+  assert.equal(pkg.version, version, 'package.json version mismatch');
+  assert.equal(tauri.version, version, 'resources/app/tauri.conf.json version mismatch');
+  assert.equal(npm.version, version, 'package-lock.json root version mismatch');
+  assert.equal(npm.packages?.['']?.version, version, 'package-lock.json packages[""] version mismatch');
+}
+
 export function verifyMetadata(root, expectedVersion) {
   const pkg = json(root, 'package.json');
   const version = expectedVersion || pkg.version;
-  assert.match(version ?? '', VERSION, 'release version must be X.Y.Z');
-  assert.equal(pkg.version, version, 'package.json version mismatch');
-  assert.equal(json(root, 'resources/app/tauri.conf.json').version, version, 'resources/app/tauri.conf.json version mismatch');
   const npm = json(root, 'package-lock.json');
-  assert.equal(npm.version, version, 'package-lock.json root version mismatch');
-  assert.equal(npm.packages?.['']?.version, version, 'package-lock.json packages[""] version mismatch');
+  assertReleaseVersions(version, pkg, json(root, 'resources/app/tauri.conf.json'), npm);
   const mobileLock = json(root, 'mobile/package-lock.json');
   const notices = read(root, 'resources/legal/THIRD_PARTY_NOTICES.txt');
   const npmStrippedSha = strippedLockSha(npm);

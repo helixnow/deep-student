@@ -29,6 +29,8 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24'
+      - name: Check release PR version and remote tag availability
+        run: node scripts/ci/ci-changes.mjs --check-release
       - run: node --test scripts/__tests__/*.test.mjs
       - run: node scripts/generate-version.mjs --check
       - run: node scripts/ci/check-public-surface.mjs
