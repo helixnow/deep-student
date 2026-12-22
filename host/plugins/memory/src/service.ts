@@ -137,6 +137,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
   private isScopedView = false;
   readonly activeScope: MemoryOperationScope | null | undefined = undefined;
   readonly namespaceKey: string | undefined = undefined;
+  readonly revalidateToolScope?: () => void;
 
   constructor(ctx: Context) {
     super(ctx, 'memory');
@@ -162,7 +163,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
    */
   scoped(
     scope: MemoryOperationScope | null | undefined,
-    opts?: { namespaceKey?: string },
+    opts?: { namespaceKey?: string; revalidateToolScope?: () => void },
   ): MemoryServiceImpl {
     if (scope === undefined && opts === undefined && this.activeScope === undefined) {
       return this;
@@ -188,6 +189,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       isScopedView: true,
       activeScope: scope,
       namespaceKey: opts?.namespaceKey,
+      revalidateToolScope: opts?.revalidateToolScope,
     });
     view.profiles = new MemoryProfileStore(view);
     view.dailyLog = new MemoryDailyLogStore(view);

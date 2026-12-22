@@ -53,7 +53,10 @@ function studyContextToMemoryScope(ctx: ExecutionContext, study: TurnStudyContex
 
 // Only the trusted management IPC uses the unscoped service. An ungrouped
 // session still needs a resolved global_only context.
-function resolveToolMemoryScope(ctx: ExecutionContext, service: MemoryServiceImpl): MemoryOperationScope {
+function resolveToolStudyContext(ctx: ExecutionContext, service: MemoryServiceImpl,
+  dispatched?: TurnStudyContext): TurnStudyContext {
+  if (ctx.memory_enabled === false) throw new Error('Memory unavailable: disabled');
+  if (service.config.isPrivacyMode()) throw new Error('Memory unavailable: privacy mode');
   const sessionId = ctx.session_id?.trim();
   if (!sessionId) throw new Error('Memory namespace unavailable: empty_session_id');
   if (!ctx.chat_v2_db) throw new Error('Memory namespace unavailable: chat_v2_db_unavailable');
@@ -71,7 +74,7 @@ function resolveToolMemoryScope(ctx: ExecutionContext, service: MemoryServiceImp
   }
   const initial = ctx.study_context_resolution;
   if (initial?.kind === 'unavailable') throw new Error(`Memory namespace unavailable: ${initial.reason}`);
-  for (const prior of [initial?.value, ctx.study_context]) {
+  for (const prior of dispatched ? [dispatched] : [initial?.value, ctx.study_context]) {
     if (!prior) continue;
     if (prior.sessionId !== sessionId || prior.spaceId !== study.spaceId || prior.workspaceId !== study.workspaceId
       || prior.memoryScope !== study.memoryScope || prior.rootFolderId !== study.rootFolderId) {
@@ -85,7 +88,7 @@ function resolveToolMemoryScope(ctx: ExecutionContext, service: MemoryServiceImp
       throw new Error('Memory namespace unavailable: memory folder changed');
     }
   }
-  return studyContextToMemoryScope(ctx, study);
+  return study;
 }
 
 /** Rust per-tool `ctx.is_cancelled()` errors raised before `get_service`. */
@@ -248,10 +251,11 @@ export class MemoryToolExecutor implements ToolExecutor {
       const label = stripped.replace('memory_', '').replace('update_by_id', 'update');
       throw new Error(early === undefined ? `Memory ${label} cancelled before start` : early());
     }
-    if (ctx.memory_enabled === false) throw new Error('Memory unavailable: disabled');
     const rawService = this.service();
-    if (rawService.config.isPrivacyMode()) throw new Error('Memory unavailable: privacy mode');
-    const scopedService = rawService.scoped(resolveToolMemoryScope(ctx, rawService));
+    const study = resolveToolStudyContext(ctx, rawService);
+    const scopedService = rawService.scoped(studyContextToMemoryScope(ctx, study), {
+      revalidateToolScope: () => { resolveToolStudyContext(ctx, rawService, study); },
+    });
     if (!READ_ONLY_MEMORY_TOOLS.has(stripped)) {
       const hint = this.ensureRootConfigured(scopedService);
       if (hint !== null) return hint;

@@ -194,7 +194,11 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
   });
 
   it('accepts first binding but rejects a changed namespace mid-turn using live session data', async () => {
-    const h = current = await setupMemoryHost();
+    let target = '';
+    const h = current = await setupMemoryHost({ memoryDecision: () => {
+      updateSessionGroupWithConn(db, 's', 'b');
+      return JSON.stringify({ event: 'UPDATE', target_note_id: target, confidence: 0.95, reason: 'changed preference' });
+    } });
     const svc = serviceOf(h);
     const executor = new MemoryToolExecutor({
       service: () => svc, llmAvailable: () => true, emit() {},
@@ -227,14 +231,19 @@ describe('WP-1: Physical Study Space Memory Isolation, Dynamic Bindings, & Conte
     for (const patch of [{ memoryFolderId: 'fld_b' }, { memoryScope: 'global_only' as const }, { rootFolderId: 'fld_b' }]) {
       expect(await run({ ...ctx, services: changed(patch) })).toMatchObject({ success: false, output: null });
     }
-    expect((await run(ctx, 'memory_write')).success).toBe(true);
+    const write = await run(ctx, 'memory_write');
+    expect(write.success).toBe(true);
+    target = (write.output as { note_id: string }).note_id;
     const bound = live();
     if (bound.kind !== 'resolved') throw new Error(bound.reason);
     expect(bound.value.memoryFolderId).toBeTruthy();
     expect((await run(ctx)).output).toMatchObject({ count: 1 });
     expect(await run({ ...ctx, study_context_resolution: bound, services: changed({ memoryFolderId: 'fld_b' }) }))
       .toMatchObject({ success: false, output: null });
-    updateSessionGroupWithConn(db, 's', 'b');
+    const smart = await executor.execute({ id: 'smart', name: 'memory_write_smart',
+      arguments: { title: 'preference', content: 'more detail', idempotency_key: 'change-preference' } }, ctx);
+    expect(smart).toMatchObject({ success: false, output: null, error: expect.stringMatching(/study context changed/) });
+    expect(svc.read(target)?.content).toBe('concise');
     expect(live()).toMatchObject({ kind: 'resolved', value: { spaceId: 'b' } });
     for (const name of ['memory_list', 'memory_write']) {
       expect(await run(ctx, name)).toMatchObject({ success: false, output: null, error: expect.stringMatching(/changed/) });

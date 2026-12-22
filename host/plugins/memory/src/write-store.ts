@@ -79,6 +79,7 @@ export interface WriteStoreHost {
   rootId(): string;
   activeWriteRootId(): string | null;
   captureAuthority?(): string;
+  revalidateToolScope?(): void;
   isNoteWritableInActiveScope?(noteId: string): boolean;
   inOuterTransaction(): boolean;
   provenanceTags(): string[];
@@ -443,6 +444,8 @@ export class MemoryWriteStore {
       }
     }
     try {
+      // A batch item or a reservation wait can outlive the original tool admission.
+      this.host.revalidateToolScope?.();
       if (auth !== authority(this.host)) throw new Error('CONFLICT(memory.fact.authorization): 写入授权已变更');
       // The fact path must await retrieval/decision before opening the SQLite transaction.
       // Earlier filtering/explicit/privacy branches retain their Rust order and do no search.
