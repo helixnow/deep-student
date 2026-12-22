@@ -437,15 +437,14 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     try {
       // Sidebar and page join one cached/in-flight list request. Counts are
       // independent: a failed count must not discard an otherwise usable list.
-      const [listResult, totalCount, ungroupedCount] = await Promise.allSettled([
+      const [listResult, totalCount] = await Promise.allSettled([
         useSessionListStore.getState().ensureLoaded(),
         invoke<number>('chat_v2_count_sessions', { status: 'active' }),
-        invoke<number>('chat_v2_count_sessions', { status: 'active', groupId: '' }),
+        loadUngroupedCount(),
       ]);
       if (listResult.status === 'rejected') throw listResult.reason;
       const allSessions = useSessionListStore.getState().sessions;
       if (totalCount.status === 'fulfilled') setTotalSessionCount(totalCount.value);
-      if (ungroupedCount.status === 'fulfilled') setUngroupedSessionCount(ungroupedCount.value);
 
       // 竞态保护：异步列表加载期间用户已主动切换会话或点击「新会话」时，绝不覆盖用户选择
       if (hasActiveUserChoice()) {
@@ -540,7 +539,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     setCurrentSessionId,
     setIsInitialLoading,
     setTotalSessionCount,
-    setUngroupedSessionCount,
+    loadUngroupedCount,
     t,
   ]);
 
