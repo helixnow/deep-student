@@ -28,6 +28,7 @@ export type AnchorMatchQuality = 'exact-focused' | 'exact-mounted' | false;
 export interface AnchorRevealContext {
   pulse: boolean;
   signal?: AbortSignal;
+  readonly targetScopeId?: string;
 }
 
 export interface AnchorRevealHandler<K extends SemanticAnchorKind = SemanticAnchorKind> {
@@ -210,6 +211,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
 
   private async revealWithHandler(
     entry: RegisteredHandlerEntry, anchor: SemanticAnchor, pulse: boolean, signal?: AbortSignal,
+    targetScopeId?: string,
   ): Promise<boolean> {
     if (!entry.active || signal?.aborted) return false;
     const controller = new AbortController();
@@ -221,7 +223,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
     controller.signal.addEventListener('abort', cancel, { once: true });
     try {
       return Boolean(await Promise.race([
-        entry.handler.reveal(anchor, { pulse, signal: controller.signal }), cancelled,
+        entry.handler.reveal(anchor, { pulse, signal: controller.signal, ...(targetScopeId ? { targetScopeId } : {}) }), cancelled,
       ])) && entry.active && !controller.signal.aborted;
     } finally {
       entry.lifetime.signal.removeEventListener('abort', abort);
@@ -240,7 +242,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
         while (!waiter.signal?.aborted && (entry = this.findBestHandler(waiter.anchor, attempted, waiter.targetScopeId))) {
           attempted.add(entry.seq);
           try {
-            const ok = await this.revealWithHandler(entry, waiter.anchor, waiter.pulse, waiter.signal);
+            const ok = await this.revealWithHandler(entry, waiter.anchor, waiter.pulse, waiter.signal, waiter.targetScopeId);
             if (ok && entry.active && !waiter.signal?.aborted) {
               waiter.settle({ claimed: true, revealed: true });
               return;
@@ -387,7 +389,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
       let revealed = false;
       try {
         revealed = Boolean(
-          await this.revealWithHandler(existing, anchor, pulse, options?.signal),
+          await this.revealWithHandler(existing, anchor, pulse, options?.signal, options?.targetScopeId),
         );
       } catch (error) {
         this.onError?.(error);

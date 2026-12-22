@@ -46,6 +46,86 @@ beforeEach(() => { registry = new AnchorRegistry(); focusWindow.mockClear(); });
 afterEach(() => { cleanup(); document.body.replaceChildren(); vi.useRealTimers(); });
 
 describe('PDF reveal lifecycle', () => {
+  it.each([0, 4])('silences a synchronous route abort with %i loaded pages', async (numPages) => {
+    vi.useFakeTimers();
+    const options = { ...setup('pdf_a', numPages), onRevealFeedback: vi.fn() };
+    const view = renderHook((props) => usePdfAnchorReveal(props), { initialProps: options });
+    const controller = new AbortController();
+    await act(async () => {
+      const result = registry.reveal({ ...anchor, rect }, { signal: controller.signal });
+      controller.abort();
+      expect(await result).toMatchObject({ ok: false, outcome: 'unhandled' });
+    });
+    view.rerender({ ...options, numPages: 4 });
+    await vi.runAllTimersAsync();
+    expect(options.onNavigate).toHaveBeenCalledTimes(numPages ? 1 : 0);
+    expect(options.onRevealFeedback.mock.calls).toEqual(numPages ? [] : [
+      [{ status: 'pending', reason: 'document-loading', requestedPage: 3 }],
+    ]);
+  });
+
+  it.each([
+    { firstScope: undefined, nextScope: undefined, cancelled: true },
+    { firstScope: 'win-a', nextScope: 'win-b', cancelled: false },
+    { firstScope: 'win-a', nextScope: undefined, cancelled: false },
+    { firstScope: 'win-a', nextScope: 'win-a', cancelled: true },
+  ])('coordinates readers from $firstScope to $nextScope', async ({ firstScope, nextScope, cancelled }) => {
+    vi.useFakeTimers();
+    const first = { ...setup(), focusScopeId: 'win-a', onRevealFeedback: vi.fn() };
+    const next = { ...setup(), focusScopeId: nextScope ?? 'win-b', onRevealFeedback: vi.fn() };
+    renderHook(() => usePdfAnchorReveal(first));
+    renderHook(() => usePdfAnchorReveal(next));
+    addPage(next.viewportRef.current, 2);
+    first.containerRef.current.tabIndex = next.containerRef.current.tabIndex = 0;
+    await act(async () => {
+      first.containerRef.current.focus();
+      expect((await registry.reveal({ ...anchor, rect }, { targetScopeId: firstScope })).ok).toBe(true);
+      next.containerRef.current.focus();
+      expect((await registry.reveal({ ...anchor, page: 2, rect }, { targetScopeId: nextScope })).ok).toBe(true);
+    });
+    expect(first.onNavigate).toHaveBeenCalledExactlyOnceWith(3);
+    expect(next.onRevealFeedback).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      status: 'exact', page: 2, via: 'rect',
+    }));
+    await act(async () => { await vi.runAllTimersAsync(); });
+    if (cancelled) expect(first.onRevealFeedback).not.toHaveBeenCalled();
+    else expect(first.onRevealFeedback).toHaveBeenCalledExactlyOnceWith({
+      status: 'degraded', reason: 'page-timeout', page: 3, requestedPage: 3, targetScopeId: firstScope,
+    });
+  });
+
+  it('treats a raw whitespace quote as page-only even without registry sanitization', async () => {
+    const register = vi.spyOn(registry, 'registerAnchorRevealHandler');
+    const options = { ...setup(), onRevealFeedback: vi.fn() };
+    addText(addPage(options.viewportRef.current, 3), 'text');
+    renderHook(() => usePdfAnchorReveal(options));
+    const handler = register.mock.calls[0][1];
+    await act(async () => {
+      await handler.reveal({ ...anchor, quote: '   ' }, { pulse: true });
+      await vi.dynamicImportSettled();
+    });
+    expect(options.onRevealFeedback).toHaveBeenCalledExactlyOnceWith({ status: 'page-only', page: 3 });
+  });
+
+  it('cancels the text layer wait when the handler signal aborts', async () => {
+    vi.useFakeTimers();
+    const register = vi.spyOn(registry, 'registerAnchorRevealHandler');
+    const options = { ...setup(), onRevealFeedback: vi.fn() };
+    addPage(options.viewportRef.current, 3);
+    renderHook(() => usePdfAnchorReveal(options));
+    const controller = new AbortController();
+    await act(async () => {
+      await register.mock.calls[0][1].reveal({ ...anchor, quote: 'target passage' }, {
+        pulse: true, signal: controller.signal,
+      });
+      await vi.dynamicImportSettled();
+      expect(vi.getTimerCount()).toBe(1);
+      controller.abort();
+      await vi.runAllTimersAsync();
+    });
+    expect(options.onRevealFeedback).not.toHaveBeenCalled();
+  });
+
   it('raises an already mounted background reader before navigating to its source page', async () => {
     const options = setup();
     options.containerRef.current.dataset.wbWindowId = 'reader';

@@ -4872,7 +4872,9 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         : reason === 'quote-unlocated'
           ? t('pdf:interop.quote_unlocated', { page })
           : t('pdf:interop.page_timeout', { page });
-      showGlobalNotification('warning', message, undefined, { replaceKey: 'pdf-anchor-reveal' });
+      const resourceId = interopResourceId ?? matchedResourceIds[0] ?? 'unknown';
+      const scope = feedback.targetScopeId ? `:${feedback.targetScopeId}` : '';
+      showGlobalNotification('warning', message, undefined, { replaceKey: `pdf-anchor-reveal:${resourceId}${scope}` });
     },
     onNavigate: (targetPage) => {
       initialScrollDoneRef.current = true;
