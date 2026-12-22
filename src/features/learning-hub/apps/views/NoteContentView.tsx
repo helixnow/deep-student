@@ -1057,6 +1057,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     persisted: null as string | null,
     updatedAt: null as number | null,
     title: '',
+    titleEdit: null as { title: string; updatedAt: number | null } | null,
     tags: [] as string[],
     saving: false,
     softRefresh: null as Promise<void> | null,
@@ -1080,11 +1081,22 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     if (displayTitle) setTitle(displayTitle);
   }, [displayTitle]);
   const [tags, setTags] = useState<string[]>((node.metadata?.tags as string[]) || []);
-  useLayoutEffect(() => {
-    if (contentNoteId !== noteDocument.id) return;
-    noteDocument.title = title;
-    noteDocument.tags = tags;
-  }, [contentNoteId, noteDocument, tags, title]);
+  // The header owns the draft and only calls onTitleChange at commit. Capture
+  // its first edit before a concurrent body save can adopt a remote rename.
+  const titleEditEvents = {
+    onChangeCapture(event: React.FormEvent<HTMLDivElement>) {
+      const input = event.target;
+      if (!(input instanceof HTMLTextAreaElement) || !input.matches('.notes-document-title')) return;
+      if (input.value.trim() === title.trim()) noteDocument.titleEdit = null;
+      else noteDocument.titleEdit ??= { title: noteDocument.title, updatedAt: noteDocument.updatedAt };
+    },
+    onKeyDownCapture(event: React.KeyboardEvent<HTMLDivElement>) {
+      if (event.key === 'Escape' && !event.nativeEvent.isComposing &&
+          event.target instanceof HTMLTextAreaElement && event.target.matches('.notes-document-title')) {
+        noteDocument.titleEdit = null;
+      }
+    },
+  };
   const editorApiRef = useRef<CrepeEditorApi | null>(null);
 
   const loadingNoteIdRef = React.useRef<string | null>(null);
@@ -1093,6 +1105,13 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     noteDocument.updatedAt = ms;
     if (noteDocument.active) setLastKnownUpdatedAt(ms);
   }, [noteDocument]);
+  const applyMetadataSnapshot = useCallback((snapshot: DstuNode) => {
+    noteDocument.title = snapshot.name ?? '';
+    noteDocument.tags = (snapshot.metadata?.tags as string[]) ?? [];
+    updateKnownBaseline(snapshot.updatedAt ?? null);
+    setTitle(noteDocument.title);
+    setTags(noteDocument.tags);
+  }, [noteDocument, updateKnownBaseline]);
   const refreshMetadataBaseline = useCallback(async () => {
     // A different window can write between a successful metadata change and
     // the readback, even on the very first attempt. Keep the old token unless
@@ -1227,24 +1246,18 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     setLoadMoreError(null);
     noteDocument.persisted = contentStr;
     pendingExternalUpdatedAtRef.current = null;
-    const resolvedUpdatedAt = freshNode?.updatedAt ?? targetNode.updatedAt ?? null;
-    const resolvedTitle = displayTitleRef.current ?? freshNode?.name ?? targetNode.name ?? '';
-    updateKnownBaseline(resolvedUpdatedAt);
-    setTitle(resolvedTitle);
-    noteDocument.title = resolvedTitle;
-    setTags(((freshNode?.metadata?.tags ?? targetNode.metadata?.tags) as string[]) || []);
+    applyMetadataSnapshot(freshNode ?? targetNode);
+    if (!freshNode && displayTitleRef.current) setTitle(displayTitleRef.current);
     setIsLoading(false);
-  }, [noteDocument, readInstanceLineWindowSetting, setMarkdownWindow, updateKnownBaseline]);
+  }, [applyMetadataSnapshot, noteDocument, readInstanceLineWindowSetting, setMarkdownWindow]);
 
   const loadNoteContentRef = useRef(loadNoteContent);
   loadNoteContentRef.current = loadNoteContent;
 
   useEffect(() => {
-    setTitle(node.name || '');
-    setTags((node.metadata?.tags as string[]) || []);
+    applyMetadataSnapshot(node);
     setBacklinksOpen(false);
     pendingExternalUpdatedAtRef.current = null;
-    updateKnownBaseline(node.updatedAt ?? null);
     void loadNoteContent({ forceNodeRefresh: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在切换 node.id 时重拉，避免保存回写标题/标签引发自触发重拉瀑布
   }, [node.id]);
@@ -1314,9 +1327,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         return;
       }
       if (nodeResult.ok && nodeResult.value) {
-        updateKnownBaseline(nodeResult.value.updatedAt ?? noteDocument.updatedAt);
-        setTitle(nodeResult.value.name || '');
-        setTags((nodeResult.value.metadata?.tags as string[]) || []);
+        applyMetadataSnapshot(nodeResult.value);
         onTitleChangeRef.current?.(nodeResult.value.name || '');
       }
       const latest = typeof contentResult.value === 'string' ? contentResult.value : '';
@@ -1348,7 +1359,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       return;
     }
     return promise;
-  }, [noteDocument, hostWindowId, initialLineWindow, isSavingMetadataForNote, node.id, node.path, setMarkdownWindow, updateKnownBaseline]);
+  }, [noteDocument, hostWindowId, initialLineWindow, isSavingMetadataForNote, node.id, node.path, setMarkdownWindow, applyMetadataSnapshot]);
 
   const refreshFromDiskRef = useRef(refreshFromDisk);
   refreshFromDiskRef.current = refreshFromDisk;
@@ -1567,9 +1578,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
 
           const nextExpectedUpdatedAt = latestNode.value.updatedAt ?? noteDocument.updatedAt ?? undefined;
           if (isViewStillCurrent()) {
-            updateKnownBaseline(latestNode.value.updatedAt ?? noteDocument.updatedAt);
-            setTitle(latestNode.value.name || '');
-            setTags((latestNode.value.metadata?.tags as string[]) || []);
+            applyMetadataSnapshot(latestNode.value);
           }
           result = await writeContent(nextExpectedUpdatedAt);
           if (result.ok) {
@@ -1674,7 +1683,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     } finally {
       noteDocument.saving = false;
     }
-  }, [noteDocument, hostWindowId, initialLineWindow, node.id, node.path, node.type, readOnly, t, refreshFromDisk, setMarkdownWindow, updateKnownBaseline]);
+  }, [noteDocument, hostWindowId, initialLineWindow, node.id, node.path, node.type, readOnly, t, refreshFromDisk, setMarkdownWindow, updateKnownBaseline, applyMetadataSnapshot]);
 
   // 标题变更（仅由 NotesEditorHeader 失焦/回车/切篇/卸载提交态调用，绝不在草稿键入期触发）
   const handleTitleChange = useCallback(async (newTitle: string) => {
@@ -1686,8 +1695,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     }
     const savedNoteId = node.id;
     const savedNotePath = node.path;
-    const previousTitle = noteDocument.title;
-    const expectedUpdatedAt = noteDocument.updatedAt;
+    const { title: previousTitle, updatedAt: expectedUpdatedAt } = noteDocument.titleEdit ?? noteDocument;
     const trimmedNext = newTitle.trim();
     const trimmedPrevious = (previousTitle || '').trim();
 
@@ -1720,6 +1728,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
         reportError(result.error, i18n.t('backend_errors:note_content.update_title_action', { defaultValue: '更新标题' }));
         throw new Error(result.error.toUserMessage());
       }
+      noteDocument.titleEdit = null;
       noteDocument.title = trimmedNext;
       if (noteDocument.active) {
         setTitle(trimmedNext);
@@ -2262,7 +2271,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     return (
       <>
         {swrLoadingBar}
-        {editorOrSkeleton}
+        <div className="contents" {...titleEditEvents}>{editorOrSkeleton}</div>
       </>
     );
   }
@@ -2279,6 +2288,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       <div
         className={cn('flex-1 min-w-0 min-h-0 flex-col', propertiesReplaceEditor ? 'hidden' : 'flex')}
         data-note-content-area
+        {...titleEditEvents}
       >
         {editorOrSkeleton}
       </div>
