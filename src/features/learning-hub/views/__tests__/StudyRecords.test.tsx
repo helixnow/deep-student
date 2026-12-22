@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { StudyRecords } from '../StudyRecords';
 import { manageStudyRecords, type StudyPage, type StudyRecord } from '@/api/memoryApi';
@@ -108,6 +108,48 @@ it('clears the draft and old sources on invalidation and only allows confirmed w
   fireEvent.click(screen.getByText('withdraw'));
   expect(await screen.findByText('empty')).toBeVisible();
   expect(manage).toHaveBeenLastCalledWith('current', 0, { action: 'withdraw', id: item.id, revision: 2 });
+});
+
+it('identifies restricted records of the same kind and revision before withdrawing the second', async () => {
+  const ids = ['claim_1234567890abcdef111111', 'claim_1234567890abcdef222222'];
+  const items: StudyRecord[] = ids.map(id => ({
+    ...item, id, kind: 'plan', revision: 1, content: null, sources: [],
+  }));
+  manage.mockResolvedValueOnce({ ...page, items }).mockResolvedValueOnce({ ...page, items: [items[0]] });
+  openRecords();
+  const rows = (await screen.findAllByText('review')).map(text => within(text.closest('section')!));
+  expect(rows).toHaveLength(2);
+  rows.forEach((row, index) => {
+    const identifier = row.getByTitle(ids[index]);
+    expect(identifier).toBeVisible();
+    expect(identifier).toHaveTextContent(index === 0 ? 'claim_12…111111' : 'claim_12…222222');
+    expect(row.getByRole('button', { name: `startWithdraw ${ids[index]}` })).toBeVisible();
+    expect(row.queryByText('复习讲义')).toBeNull();
+    expect(row.queryByText('note_math')).toBeNull();
+    expect(row.queryByText('why')).toBeNull();
+    expect(row.queryByText(/sourceCount/)).toBeNull();
+    expect(row.queryByRole('list')).toBeNull();
+    expect(row.queryByText('edit')).toBeNull();
+  });
+  fireEvent.click(rows[1].getByText('startWithdraw'));
+  expect(rows[1].getByText('confirm')).toBeVisible();
+  expect(rows[1].getByText(ids[1])).toBeVisible();
+  expect(screen.queryByText(ids[0])).toBeNull();
+  expect(manage).toHaveBeenCalledTimes(1);
+  fireEvent.click(rows[1].getByRole('button', { name: `withdraw ${ids[1]}` }));
+  await waitFor(() => expect(screen.queryByTitle(ids[1])).toBeNull());
+  expect(screen.getByTitle(ids[0])).toBeVisible();
+  expect(manage).toHaveBeenCalledTimes(2);
+  expect(manage).toHaveBeenLastCalledWith('current', 0, { action: 'withdraw', id: ids[1], revision: 1 });
+});
+
+it('shows full restricted IDs when their abbreviated forms would be identical', async () => {
+  const ids = ['claim_12aaaaaa345678', 'claim_12bbbbbb345678'];
+  manage.mockResolvedValueOnce({
+    ...page, items: ids.map(id => ({ ...item, id, content: null, sources: [] })),
+  });
+  openRecords();
+  for (const id of ids) expect(await screen.findByText(id)).toBeVisible();
 });
 
 it('uses the corrected record and its new revision for subsequent actions', async () => {

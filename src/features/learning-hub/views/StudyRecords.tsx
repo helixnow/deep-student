@@ -8,6 +8,21 @@ import { manageStudyRecords, type StudyChange, type StudyPage } from '@/api/memo
 const current = () => sessionManager.getCurrentSessionId();
 const subscribe = (onChange: () => void) => sessionManager.subscribe(onChange);
 
+function RestrictedRecordId({ id, items }: { id: string; items: StudyPage['items'] }) {
+  const compact = (value: string) =>
+    value.length > 15 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value;
+  const shortId = compact(id);
+  const ambiguous = items.some(other =>
+    other.content === null && other.id !== id && compact(other.id) === shortId
+  );
+  const displayId = ambiguous ? id : shortId;
+  return (
+    <code className="min-w-0 break-all" title={displayId === id ? undefined : id}>
+      {displayId}
+    </code>
+  );
+}
+
 export function StudyRecords() {
   const session = useSyncExternalStore(subscribe, current, () => null);
   return session ? <RecordsForSession key={session} session={session} /> : null;
@@ -125,7 +140,9 @@ function RecordsForSession({ session }: { session: string }) {
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 tabular-nums text-muted-foreground">
               <span>{label(item.kind)}</span>
               <span>v{item.revision}</span>
-              {item.content !== null && (
+              {item.content === null ? (
+                <RestrictedRecordId id={item.id} items={page.items} />
+              ) : (
                 <span>{t('learningHub:memory.study.sourceCount', { count: item.sources.length })}</span>
               )}
             </div>
@@ -155,7 +172,12 @@ function RecordsForSession({ session }: { session: string }) {
             )}
             {edit?.id === item.id ? (
               <>
-                {edit.remove ? <p>{label('confirm')}</p> : (
+                {edit.remove ? (
+                  <div>
+                    <p>{label('recordId')} <code className="break-all">{item.id}</code></p>
+                    <p>{label('confirm')}</p>
+                  </div>
+                ) : (
                   <textarea
                     aria-label={label('edit')}
                     className="min-h-20 w-full rounded border bg-background p-2 text-base"
@@ -172,6 +194,7 @@ function RecordsForSession({ session }: { session: string }) {
                   <DsButton
                     size="sm"
                     variant={edit.remove ? 'danger' : 'default'}
+                    aria-label={edit.remove ? `${label('withdraw')} ${item.id}` : undefined}
                     disabled={busy || (!edit.remove && !edit.text.trim())}
                     onClick={() => void load(0, edit.remove
                       ? { action: 'withdraw', id: item.id, revision: item.revision }
@@ -190,6 +213,7 @@ function RecordsForSession({ session }: { session: string }) {
                   </DsButton>
                 )}
                 <DsButton variant="ghost" size="sm" disabled={busy}
+                  aria-label={`${label('startWithdraw')} ${item.id}`}
                   onClick={() => setEdit({ id: item.id, text: '', remove: true })}>
                   {label('startWithdraw')}
                 </DsButton>
