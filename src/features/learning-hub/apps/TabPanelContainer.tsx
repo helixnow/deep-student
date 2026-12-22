@@ -114,6 +114,7 @@ const TabPanelItem = React.memo<TabPanelItemProps>(({
           type={tab.type}
           resourceId={tab.resourceId}
           dstuPath={tab.dstuPath}
+          title={tab.title}
           onClose={managedClose ? undefined : handleClose}
           focusScopeId={focusScopeId}
           hostWindowId={tab.type === 'mindmap' ? mindmapHostWindowId : undefined}

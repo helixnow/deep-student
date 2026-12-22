@@ -753,6 +753,8 @@ const NoteEditorSkeleton: React.FC<{ label: string }> = ({ label }) => (
  */
 const NoteContentView: React.FC<ContentViewProps> = ({
   node,
+  displayPath = node.path,
+  displayTitle,
   onClose,
   onTitleChange,
   readOnly = false,
@@ -771,6 +773,8 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   const readOnlyRef = useRef(readOnly);
   const onSaveStateChangeRef = useRef(onSaveStateChange);
   const latestNodeRef = useRef(node);
+  const displayTitleRef = useRef(displayTitle);
+  displayTitleRef.current = displayTitle;
   focusOnActiveRef.current = focusOnActive;
   isActiveRef.current = isActive;
   readOnlyRef.current = readOnly;
@@ -785,7 +789,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   // Fallback path-derived breadcrumbs when rendered outside NotesWorkspaceApp (e.g. standalone Learning Hub)
   const resolvedBreadcrumbs = useMemo(() => {
     if (noteBreadcrumbs !== undefined) return noteBreadcrumbs;
-    const rawSegments = node.path.split('/').filter(Boolean);
+    const rawSegments = displayPath.split('/').filter(Boolean);
     if (rawSegments.length <= 1) return undefined;
     const folderSegments = rawSegments
       .slice(0, -1)
@@ -796,7 +800,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
       accum += `/${seg}`;
       return { id: accum, title: seg, type: 'folder' as const };
     });
-  }, [noteBreadcrumbs, node.path]);
+  }, [noteBreadcrumbs, displayPath]);
 
   // N-1: 与 App shell 的 <768 断点对齐（useIsMobile 为 min-width:768 的精确取反）
   const contentHostRef = useRef<HTMLDivElement>(null);
@@ -1072,6 +1076,9 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   }, [noteDocument]);
   const [contentNoteId, setContentNoteId] = useState<string | null>(null);
   const [title, setTitle] = useState<string>(node.name || '');
+  useEffect(() => {
+    if (displayTitle) setTitle(displayTitle);
+  }, [displayTitle]);
   const [tags, setTags] = useState<string[]>((node.metadata?.tags as string[]) || []);
   useLayoutEffect(() => {
     if (contentNoteId !== noteDocument.id) return;
@@ -1221,7 +1228,7 @@ const NoteContentView: React.FC<ContentViewProps> = ({
     noteDocument.persisted = contentStr;
     pendingExternalUpdatedAtRef.current = null;
     const resolvedUpdatedAt = freshNode?.updatedAt ?? targetNode.updatedAt ?? null;
-    const resolvedTitle = freshNode?.name ?? targetNode.name ?? '';
+    const resolvedTitle = displayTitleRef.current ?? freshNode?.name ?? targetNode.name ?? '';
     updateKnownBaseline(resolvedUpdatedAt);
     setTitle(resolvedTitle);
     noteDocument.title = resolvedTitle;

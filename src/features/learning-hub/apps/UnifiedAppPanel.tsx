@@ -49,6 +49,8 @@ export interface UnifiedAppPanelProps {
   resourceId: string;
   /** DSTU 真实路径（用户在 Learning Hub 中看到的文件夹路径，如 /1111/abc.pdf） */
   dstuPath: string;
+  /** 标签标题可独立于资源加载更新。 */
+  title?: string;
   /** 关闭回调 */
   onClose?: () => void;
   /** 标题变更回调（资源加载后更新标题） */
@@ -93,6 +95,9 @@ export interface UnifiedAppPanelProps {
 export interface ContentViewProps {
   /** DSTU 节点数据 */
   node: DstuNode;
+  /** 展示路径可能不含 ID，读写始终使用 node.path。 */
+  displayPath?: string;
+  displayTitle?: string;
   /** 关闭回调 */
   onClose?: () => void;
   /** 标题变更回调（子视图标题更新后通知父级同步） */
@@ -185,6 +190,7 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
   type,
   resourceId,
   dstuPath,
+  title,
   onClose,
   onTitleChange,
   readOnly,
@@ -216,6 +222,8 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
 
   // ★ 标签页修复：用 ref 持有 onTitleChange，避免其引用变化导致 useEffect 重新触发 dstu.get()
   //   TabPanelContainer 在 tab 增删时会重建闭包，如果 onTitleChange 在 deps 中会导致所有已有 tab 重新加载
+  const titleRef = useRef(title);
+  titleRef.current = title;
   const onTitleChangeRef = useRef(onTitleChange);
   onTitleChangeRef.current = onTitleChange;
 
@@ -231,7 +239,7 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
 
   // ★ 资源标识变化时在 render 阶段同步进入加载态（React 官方「根据 props 调整 state」模式），
   //   消除 effect 生效前旧资源内容在新标识下多渲染一帧的问题
-  const loadKey = `${resourceId}:${dstuPath}:${reloadNonce}:${localReloadNonce}`;
+  const loadKey = `${resourceId}:${reloadNonce}:${localReloadNonce}`;
   const [prevLoadKey, setPrevLoadKey] = useState(loadKey);
   if (prevLoadKey !== loadKey) {
     setPrevLoadKey(loadKey);
@@ -243,6 +251,7 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
   useEffect(() => {
     // ★ 竞态防护：resourceId 快速切换时，丢弃已过期请求的结果，避免旧资源覆盖新资源
     let cancelled = false;
+    const titleAtStart = titleRef.current;
 
     const loadResource = async () => {
       setIsLoading(true);
@@ -270,7 +279,10 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
 
       setNode(result.value);
       onNodeLoadedRef.current?.(result.value);
-      onTitleChangeRef.current?.(result.value.name || t('common:untitled'));
+      // 恢复标签时宿主可能已经重绑了更新的标题，不回写过期名称。
+      if (titleRef.current === titleAtStart) {
+        onTitleChangeRef.current?.(result.value.name || t('common:untitled'));
+      }
       setIsLoading(false);
     };
 
@@ -278,9 +290,9 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
     return () => {
       cancelled = true;
     };
-    // ★ 资源标识、真实路径或重载计数变化时重新加载；t 变化不触发资源重取
+    // ★ 只在资源标识或重载计数变化时重新加载；t 变化不触发资源重取
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resourceId, dstuPath, reloadNonce, localReloadNonce]);
+  }, [resourceId, reloadNonce, localReloadNonce]);
 
   // 稳定的标题回调：引用不随父级重渲染变化，避免破坏 commonProps 的 memo
   const handleTitleChange = useCallback((newTitle: string) => {
@@ -327,6 +339,8 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
     if (!node) return null;
     return {
       node,
+      displayPath: dstuPath && dstuPath !== `/${node.id}` ? dstuPath : node.path,
+      displayTitle: title || undefined,
       onClose: hasOnClose ? handleClose : undefined,
       onTitleChange: handleTitleChange,
       readOnly,
@@ -343,7 +357,7 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
       onNoteBreadcrumbClick,
       suppressFloatingToc,
     };
-  }, [node, hasOnClose, handleClose, handleTitleChange, readOnly, isActive, focusOnActive, focusScopeId, pdfToolbarVariant, handleSaveStateChange, hostWindowId, propertiesPanelDisabled, externalSettingsNavigation, externalSettingsOpen, noteBreadcrumbs, onNoteBreadcrumbClick, suppressFloatingToc]);
+  }, [node, dstuPath, title, hasOnClose, handleClose, handleTitleChange, readOnly, isActive, focusOnActive, focusScopeId, pdfToolbarVariant, handleSaveStateChange, hostWindowId, propertiesPanelDisabled, externalSettingsNavigation, externalSettingsOpen, noteBreadcrumbs, onNoteBreadcrumbClick, suppressFloatingToc]);
 
   // ★ 性能：memo 化视图元素。元素引用不变时 React 会直接跳过该子树的重渲染
   //（即使子组件未包 React.memo），使父级因 className/闭包变化引起的重渲染不再波及内容视图
