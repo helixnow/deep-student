@@ -140,7 +140,8 @@ export function patchSessionMetadata(
 
 function applySessionSettingsMetadata(existing: unknown, settings: SessionSettings): unknown {
   const base = patchSessionMetadata(existing, settings.metadata, settings.metadata !== undefined);
-  if (!settings.togglePinned && !settings.metadataPatch) return base;
+  const replacingSuperMetadata = settings.metadata !== undefined && isActiveSuperMetadata(base);
+  if (!settings.togglePinned && !settings.metadataPatch && !replacingSuperMetadata) return base;
 
   const next: Record<string, unknown> = base && typeof base === 'object' && !Array.isArray(base)
     ? { ...base } : {};
@@ -149,10 +150,8 @@ function applySessionSettingsMetadata(existing: unknown, settings: SessionSettin
     if (value === null) delete next[key];
     else next[key] = value;
   }
-  if (settings.togglePinned) next.pinned = isActiveSuperMetadata(next) ? true : !next.pinned;
-  else if (isActiveSuperMetadata(next) && settings.metadataPatch && 'pinned' in settings.metadataPatch) {
-    next.pinned = true;
-  }
+  if (isActiveSuperMetadata(next)) next.pinned = true;
+  else if (settings.togglePinned) next.pinned = !next.pinned;
   return Object.keys(next).length ? next : undefined;
 }
 

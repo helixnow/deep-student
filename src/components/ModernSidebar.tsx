@@ -66,7 +66,7 @@ import { CommonTooltip } from '@/components/shared/CommonTooltip';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import type { ChatSession } from '@/features/chat/types/session';
 import type { SessionGroup } from '@/features/chat/types/group';
-import { buildPinnedSessionMetadata, isSessionPinned } from '@/features/chat/utils/sessionPin';
+import { buildPinnedSessionMetadata, isSessionPinned, isSuperAgentSession } from '@/features/chat/utils/sessionPin';
 import { getSessionTitleText } from '@/features/chat/utils/sessionTitle';
 import { useSidebarSessionData } from '@/features/chat/hooks/useSessionManagement';
 import {
@@ -548,18 +548,23 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   }, [currentView, handleViewChange]);
 
   const handleRecentSessionPinToggle = useCallback(async (session: ChatSession) => {
-    const nextMetadata = buildPinnedSessionMetadata(session.metadata, !isSessionPinned(session));
+    const effectivePinned = isSuperAgentSession(session) || !isSessionPinned(session);
 
     try {
-      await invoke('chat_v2_update_session_settings', {
+      const updated = await invoke<ChatSession | undefined>('chat_v2_update_session_settings', {
         sessionId: session.id,
-        settings: { metadata: nextMetadata ?? null },
+        settings: { metadataPatch: { pinned: effectivePinned ? true : null } },
       });
 
       setRecentSessions((previous) =>
         sortSessionsByUpdatedAt(
           previous.map((item) =>
-            item.id === session.id ? { ...item, metadata: nextMetadata } : item
+            item.id === session.id
+              ? {
+                  ...item,
+                  metadata: updated ? updated.metadata : buildPinnedSessionMetadata(item.metadata, effectivePinned),
+                }
+              : item
           )
         )
       );
@@ -568,7 +573,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
       console.warn('[ModernSidebar] Failed to toggle recent session pin:', error);
       showGlobalNotification('error', getErrorMessage(error));
     }
-  }, []);
+  }, [setRecentSessions]);
 
   const resetDeleteConfirmation = useCallback(() => {
     setConfirmingDeleteSessionId(null);

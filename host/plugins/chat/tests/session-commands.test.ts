@@ -218,6 +218,33 @@ describe('chat_v2 session and block commands', () => {
     expect(afterUnpinPatch.metadata).toMatchObject({ pinned: true, note: 'y' });
   });
 
+  it('enforces the active super pin on legacy replacements but leaves title-only updates alone', async () => {
+    const sessionId = 'sess_super_legacy';
+    const original = { ...superMetadata('ws_a'), pinned: false };
+    seedSession(sessionId, original);
+    const update = (settings: object) =>
+      host.invoke<ChatSession>('chat_v2_update_session_settings', { sessionId, settings });
+    expect((await update({ title: 'Renamed' })).metadata).toEqual(original);
+    for (const metadata of [{ pinned: false }, { pinned: null }, {}, null]) {
+      expect((await update({ metadata })).metadata).toEqual(superMetadata('ws_a'));
+      expect(getSession(f.db, sessionId)?.metadata).toEqual(superMetadata('ws_a'));
+    }
+  });
+
+  it('keeps authority and plan edits interleaved with another window pinning and unpinning', async () => {
+    const sessionId = 'sess_sidebar_pin';
+    seedSession(sessionId, { authorityMode: 'craft' });
+    const patch = (metadataPatch: object) =>
+      host.invoke<ChatSession>('chat_v2_update_session_settings', { sessionId, settings: { metadataPatch } });
+    const edit = { authorityMode: 'plan', plan: { batchId: 'new' } };
+    await patch(edit);
+    expect((await patch({ pinned: true })).metadata).toEqual({ ...edit, pinned: true });
+    await patch({ plan: { batchId: 'next' } });
+    expect(getSession(f.db, sessionId)?.metadata).toEqual({ ...edit, plan: { batchId: 'next' }, pinned: true });
+    await patch({ pinned: null });
+    expect(getSession(f.db, sessionId)?.metadata).toEqual({ authorityMode: 'plan', plan: { batchId: 'next' } });
+  });
+
   it('serializes pin toggles with unrelated metadata changes in either order', async () => {
     const sessionId = 'sess_pin';
     seedSession(sessionId, { pinned: false, chatV2Draft: { hidden: true }, availableSkillsSnapshot: 'owned' });

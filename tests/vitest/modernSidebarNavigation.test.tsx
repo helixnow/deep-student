@@ -8,7 +8,7 @@ import { createOfficialUiTestKernel } from '@/ui-plugins/testing/render';
 import { UiKernelProvider } from '@/ui-kernel/react';
 import type { UiKernel } from '@/ui-kernel/kernel';
 import { ModernSidebar, reorderSidebarSessionGroups } from '@/components/ModernSidebar';
-import { __resetSessionListStoreForTests } from '@/features/chat/stores/sessionListStore';
+import { __resetSessionListStoreForTests, useSessionListStore } from '@/features/chat/stores/sessionListStore';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import {
   markChatPageReady,
@@ -1197,7 +1197,7 @@ describe('ModernSidebar shell navigation', () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith('chat_v2_update_session_settings', {
         sessionId: 'session-1',
-        settings: { metadata: { pinned: true } },
+        settings: { metadataPatch: { pinned: true } },
       });
     });
 
@@ -1489,7 +1489,7 @@ describe('ModernSidebar shell navigation', () => {
   it('moves pinned sessions into a dedicated section above recent and unpins from the context menu', async () => {
     const user = userEvent.setup();
     let sessions = [
-      { id: 'session-1', title: '会话 A', updatedAt: '2026-04-10T00:00:00Z', createdAt: '2026-04-10T00:00:00Z', mode: 'chat' },
+      { id: 'session-1', title: '会话 A', metadata: { authorityMode: 'craft' }, updatedAt: '2026-04-10T00:00:00Z', createdAt: '2026-04-10T00:00:00Z', mode: 'chat' },
       { id: 'session-2', title: '会话 B', updatedAt: '2026-04-10T00:10:00Z', createdAt: '2026-04-10T00:10:00Z', mode: 'chat' },
     ];
 
@@ -1501,12 +1501,13 @@ describe('ModernSidebar shell navigation', () => {
         return Promise.resolve([]);
       }
       if (command === 'chat_v2_update_session_settings') {
-        sessions = sessions.map((session) =>
-          session.id === payload.sessionId
-            ? { ...session, metadata: payload.settings.metadata ?? undefined }
-            : session
-        );
-        return Promise.resolve(null);
+        const metadata = { authorityMode: 'plan', plan: { batchId: 'remote' } };
+        const updated = {
+          ...sessions[0],
+          metadata: payload.settings.metadataPatch.pinned ? { ...metadata, pinned: true } : metadata,
+        };
+        sessions = [updated, sessions[1]];
+        return Promise.resolve(updated);
       }
       return Promise.resolve([]);
     });
@@ -1524,6 +1525,11 @@ describe('ModernSidebar shell navigation', () => {
     fireEvent.click(await screen.findByText('置顶线程'));
 
     const pinnedNav = await screen.findByRole('navigation', { name: '置顶会话' });
+    expect(invokeMock).toHaveBeenCalledWith('chat_v2_update_session_settings', {
+      sessionId: 'session-1', settings: { metadataPatch: { pinned: true } },
+    });
+    const currentMetadata = () => useSessionListStore.getState().sessions.find(row => row.id === 'session-1')?.metadata;
+    expect(currentMetadata()).toEqual({ authorityMode: 'plan', plan: { batchId: 'remote' }, pinned: true });
     const pinnedLabel = screen.getByText('置顶');
     const recentLabel = screen.getByText('课题');
 
@@ -1541,6 +1547,10 @@ describe('ModernSidebar shell navigation', () => {
     await waitFor(() => {
       expect(screen.queryByRole('navigation', { name: '置顶会话' })).not.toBeInTheDocument();
     });
+    expect(invokeMock).toHaveBeenCalledWith('chat_v2_update_session_settings', {
+      sessionId: 'session-1', settings: { metadataPatch: { pinned: null } },
+    });
+    expect(currentMetadata()).toEqual({ authorityMode: 'plan', plan: { batchId: 'remote' } });
     expect(screen.queryByText('置顶')).not.toBeInTheDocument();
   });
 
@@ -1657,7 +1667,7 @@ describe('ModernSidebar shell navigation', () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith('chat_v2_update_session_settings', {
         sessionId: 'session-1',
-        settings: { metadata: { pinned: true } },
+        settings: { metadataPatch: { pinned: true } },
       });
     });
 
