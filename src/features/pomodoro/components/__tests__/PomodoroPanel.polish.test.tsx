@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
@@ -122,6 +122,20 @@ describe('PomodoroPanel tactile & keyboard UX polish', () => {
     expect(usePomodoroStore.getState().settings.workDuration).toBe(45 * 60);
     expect(preset45).toHaveAttribute('aria-pressed', 'true');
     expect(preset25).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('does not upgrade a held preview at the one-minute boundary in the todo panel', () => {
+    usePomodoroStore.setState({ mode: 'work', status: 'paused', sessionDuration: 1500, timeLeft: 1441,
+      sessionStartTime: new Date(Date.now() - 60000).toISOString() });
+    render(<PomodoroPanel />);
+    const button = screen.getByRole('button', { name: 'pomodoro.controls.finishEarlyShort' });
+    fireEvent.pointerDown(button);
+    act(() => usePomodoroStore.setState({ timeLeft: 1440 }));
+    fireEvent.pointerUp(button);
+    fireEvent.click(button);
+    expect(usePomodoroStore.getState()).toMatchObject({ mode: 'work', completedPomodorosToday: 0 });
+    fireEvent.click(button);
+    expect(usePomodoroStore.getState()).toMatchObject({ mode: 'short_break', completedPomodorosToday: 1 });
   });
 
   it.each([15, 59, 60])('handles an early finish at %i elapsed seconds using the workbench rule', (elapsed) => {

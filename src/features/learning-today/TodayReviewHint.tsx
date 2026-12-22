@@ -10,6 +10,8 @@ import { Books, Cards, ListChecks, Notebook, Play, WarningDiamond, X } from '@ph
 import { TodayLoadFailure, useTodayFailures } from '@/features/learning-today/TodayLoadFailure';
 import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/lib/utils';
+import { SprintSelection } from '@/components/exam-sprint/SprintSelection';
+import { useSprintPreview } from '@/components/exam-sprint/useSprintPreview';
 import { openDailySprint, useSprintLauncherSnapshot } from '@/components/exam-sprint';
 import { WeakConceptsStrip, useWeakConcepts } from '@/components/dashboard/WeakConceptsStrip';
 import { WeeklyReportActions } from '@/components/dashboard/WeeklyReportActions';
@@ -94,7 +96,8 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
   const today = useSyncExternalStore(subscribeTodayLearning, getTodayLearningSnapshot, getTodayLearningSnapshot);
   const { failed, retry, reportTodoFailure } = useTodayFailures(today.failed, refreshTodayLearning);
   const todoDueCount = useTodayTodoCount(undefined, reportTodoFailure);
-  const { readiness: sprintReadiness } = useSprintLauncherSnapshot();
+  const plan = useSprintPreview(useSprintLauncherSnapshot());
+  const { readiness: sprintReadiness } = plan;
   const weak = useWeakConcepts(WEAK_CONCEPTS_ON_HOME);
   const starterDismissed = useSyncExternalStore(subscribeStarterDismissed, readStarterDismissed, () => false);
 
@@ -109,7 +112,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
   const isNewLearner = today.cardsTotal === 0 && today.plansTotal === 0 && items.length === 0 && weak !== null && !hasWeak;
   const showStarter = !failed.length && isNewLearner && !starterDismissed;
 
-  if (showStarter) {
+  if (showStarter && !plan.resumeLabel) {
     const dismiss = () => {
       dismissStarterGlobally();
     };
@@ -151,9 +154,9 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
 
   // 有卡片或复习计划（做过题）就留着周报入口：没到期、薄弱点又只有无标签题时也能看本周周报
   const hasHistory = (today.cardsTotal ?? 0) > 0 || (today.plansTotal ?? 0) > 0;
-  if (!failed.length && items.length === 0 && !hasWeak && !hasHistory) return null;
+  if (!plan.resumeLabel && !failed.length && items.length === 0 && !hasWeak && !hasHistory) return null;
 
-  const hasSprintTargets = today.cards > 0 || today.mistakes > 0;
+  const hasSprintTargets = Boolean(plan.resumeLabel || today.cards > 0 || today.mistakes > 0);
   const onlyNotesDue = !hasSprintTargets && today.notes > 0;
   const activeSpaceHasSprintItems = Boolean(
     sprintReadiness && sprintReadiness.selectedSprintCount > 0,
@@ -167,8 +170,8 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
         );
 
   const handleStartSprint = () => {
-    if (activeSpaceHasSprintItems) {
-      openDailySprint({ source: 'today-hint' });
+    if (plan.resumeLabel || activeSpaceHasSprintItems) {
+      openDailySprint({ source: 'today-hint', ...plan.launchOptions });
     } else {
       openDailySprint({
         source: 'today-hint',
@@ -209,11 +212,12 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
               variant="ghost"
               size="sm"
               data-testid="today-sprint-cta"
+              disabled={plan.loading}
               onClick={handleStartSprint}
-              className="max-w-full lg:min-h-9 gap-1.5 rounded-pill border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/[0.18] hover:text-primary active:opacity-80"
+              className="max-w-full lg:min-h-9 gap-1.5 rounded-lg border border-transparent bg-primary px-3 py-1.5 text-xs font-medium tabular-nums text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground active:opacity-80"
             >
               <Play size={12} weight="fill" aria-hidden="true" />
-              <span className="truncate">{t('review:examSprint.hud.startCta', { minutes: estimatedSprintMinutes })}</span>
+              <span className="truncate">{plan.resumeLabel ?? t('review:examSprint.hud.startCta', { minutes: estimatedSprintMinutes })}</span>
             </DsButton>
           ) : onlyNotesDue ? (
             <DsButton
@@ -246,6 +250,15 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
           <WeeklyReportActions compact />
         </div>
       </div>
+
+      {!plan.resumeLabel && hasSprintTargets && activeSpaceHasSprintItems && sprintReadiness?.breakdown && (
+        <div className="border-t border-border/40 bg-primary/[0.035] px-3 py-2">
+          <SprintSelection plan={plan} hasTodo={todoDueCount > 0} />
+          {sprintReadiness.newIntakeFrozen && (
+            <p className="mt-1.5 text-xs text-foreground">{t('review:examSprint.hud.frozenIntake')}</p>
+          )}
+        </div>
+      )}
 
       {/* 中段：等宽 KPI 宫格 */}
       {items.length > 0 && (

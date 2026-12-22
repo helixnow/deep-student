@@ -1,6 +1,6 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { PracticeDraft, PracticeAttempt } from '@/api/practiceApi';
 import type { Question, SubmitResult } from '@/api/questionBankApi';
 
@@ -96,6 +96,61 @@ beforeEach(() => {
 });
 
 describe('drill shortcut regressions', () => {
+  it('suspends editing, submitting and navigation while the owner confirms a discard', async () => {
+    const submit = submitMock();
+    const navigate = vi.fn();
+    const props = { questions: [choice, { ...choice, id: 'q2' }], onNavigate: navigate };
+    const view = render(drill(submit, choice, true, props));
+    key('b');
+    view.rerender(drill(submit, choice, true, { ...props, navigationPending: true }));
+    expect(view.container.querySelector<HTMLElement>('[data-agent-qbank-editor]')?.inert).toBe(true);
+    key('a'); key('Enter'); key('ArrowRight');
+    expect(screen.getByRole('radio', { name: 'Beta' })).toBeChecked();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    view.rerender(drill(submit, choice, true, props));
+    key('Enter');
+    await waitFor(() => expect(submit).toHaveBeenCalledExactlyOnceWith('q1', 'B', 'single_choice'));
+  });
+
+  it('a standalone editor defaults to Cancel and invalidates the request on an external jump', async () => {
+    const submit = submitMock();
+    const navigate = vi.fn();
+    const props = { questions: [choice, { ...choice, id: 'q2' }], onNavigate: navigate };
+    const view = render(drill(submit, choice, true, props));
+    key('b'); key('ArrowRight');
+    const prompt = await screen.findByRole('alertdialog');
+    await waitFor(() => expect(within(prompt).getByRole('button', { name: '取消' })).toHaveFocus());
+    key('Enter');
+    expect(submit).not.toHaveBeenCalled();
+    view.rerender(drill(submit, choice, true, { ...props, currentIndex: 1 }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('uses native single-choice controls and moves drill focus on a shortcut', () => {
+    render(drill());
+    key('1');
+    const alpha = screen.getByRole('radio', { name: /Alpha/ });
+    const beta = screen.getByRole('radio', { name: /Beta/ });
+    expect(alpha).toHaveFocus();
+    key('b', alpha);
+    expect(beta).toHaveFocus();
+    expect(beta).toBeChecked();
+    expect(alpha).not.toBeChecked();
+  });
+
+  it('keeps true/false radio focus on the number choice', () => {
+    render(drill(submitMock(), { ...choice, questionType: 'true_false', options: [] }));
+    key('2');
+    const no = screen.getByRole('radio', { name: '错误' });
+    expect(no).toHaveFocus();
+    expect(no).toBeChecked();
+    key('1', no);
+    expect(screen.getByRole('radio', { name: '正确' })).toHaveFocus();
+    expect(no).not.toBeChecked();
+  });
+
   it('selects and submits outside inputs, but inactive windows yield', async () => {
     const submit = submitMock();
     const surface = render(drill(submit, choice, false));
@@ -181,6 +236,70 @@ describe('drill shortcut regressions', () => {
 });
 
 describe('whole-paper shortcuts', () => {
+  it('moves focus with letter/number answers and releases only the choice group on Escape', async () => {
+    saved.questions[0].options = [...choice.options!, { key: 'C', content: 'Gamma' }];
+    await batch();
+    const beta = screen.getByRole('radio', { name: /Beta/ });
+    const gamma = screen.getByRole('radio', { name: /Gamma/ });
+    fireEvent.click(beta);
+    beta.focus();
+    key('c', beta);
+    expect(gamma).toHaveFocus();
+    expect(gamma).toBeChecked();
+    expect(beta).not.toBeChecked();
+    expect(key(' ', gamma)).toBe(true);
+    expect(key('ArrowRight', gamma)).toBe(true); // native radio group owns arrows
+    expect(screen.getByText('First draft question')).toBeVisible();
+    key('2', gamma);
+    expect(beta).toHaveFocus();
+    expect(beta).toBeChecked();
+    key('Escape', beta);
+    const prompt = screen.getByText('First draft question').closest('[data-practice-prompt]')!;
+    expect(prompt).toHaveFocus();
+    key('ArrowRight', prompt);
+    await screen.findByText('Second draft question');
+    expect(saved.answers).toEqual({ q1: 'B' });
+  });
+
+  it.each(['multiple_choice', 'indefinite_choice'] as const)('moves through %s without toggling on arrows', async (kind) => {
+    saved.questions[0].question_type = kind;
+    await batch();
+    const alpha = screen.getByRole('checkbox', { name: /Alpha/ });
+    const beta = screen.getByRole('checkbox', { name: /Beta/ });
+    key('1');
+    expect(alpha).toHaveFocus();
+    expect(alpha).toBeChecked();
+    key('ArrowLeft', alpha);
+    expect(beta).toHaveFocus();
+    expect(beta).not.toBeChecked();
+    expect(key(' ', beta)).toBe(true);
+    key('B', beta);
+    expect(beta).toBeChecked();
+    key('1', beta);
+    expect(alpha).toHaveFocus();
+    expect(alpha).not.toBeChecked();
+    expect(beta).toBeChecked();
+  });
+
+  it('keeps IME and text interactions out of the choice group', async () => {
+    await batch();
+    const beta = screen.getByRole('radio', { name: /Beta/ });
+    beta.focus();
+    key('1', beta, { isComposing: true });
+    key('1', beta, { keyCode: 229 });
+    key('1', beta, { ctrlKey: true });
+    expect(beta).toHaveFocus();
+    const editor = document.createElement('div');
+    editor.setAttribute('contenteditable', 'true');
+    document.body.append(editor);
+    editor.focus();
+    expect(key('a', editor)).toBe(true);
+    expect(key('ArrowRight', editor)).toBe(true);
+    expect(screen.getByRole('radio', { name: /Alpha/ })).not.toBeChecked();
+    expect(screen.getByText('First draft question')).toBeVisible();
+    editor.remove();
+  });
+
   it('selects with numbers and letters, persists latest input before navigating without grading', async () => {
     await batch();
     key('1');
@@ -361,7 +480,7 @@ describe('whole-paper shortcuts', () => {
     const modal = screen.getByRole('dialog', { name: '错题重做' });
     expect(modal).toHaveFocus();
     key('1', document.activeElement!);
-    expect(screen.getByRole('radio', { name: /Alpha/ })).toBeChecked();
+    expect(within(modal).getByRole('radio', { name: /Alpha/ })).toBeChecked();
     key('Enter', document.activeElement!);
     await screen.findByText('Second draft question');
     expect(submit).not.toHaveBeenCalled();

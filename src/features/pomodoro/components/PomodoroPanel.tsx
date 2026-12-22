@@ -57,22 +57,22 @@ import { usePomodoroTodayStats } from './usePomodoroStats';
 import { noiseEngine, NOISE_TYPES, type NoiseType } from '../noiseEngine';
 import { formatFocusDisplay, formatFocusTooltip, formatPomodoroPhase, MIN_FOCUS_SECONDS_FOR_CREDIT } from '../utils/focusDuration';
 import { PomodoroStatsContent } from './PomodoroStatsPopover';
+import { useFocusInterruption } from './useFocusInterruption';
+import { clockLayout } from '../utils/clockLayout';
 import { RollingTime } from './RollingTime';
 import '../styles/pomodoro-panel.css';
 
 /** 空闲态时长快捷预设（分钟）；内联自定义走设置区滑杆 */
 const DURATION_PRESETS = [15, 25, 45, 60] as const;
 
-/** 放弃确认的自动回退时长（ms）：留足人工与慢操作确认时间 */
-const STOP_CONFIRM_TIMEOUT_MS = 15000;
-
 /** 延长阶段 chips：+1min / +5min（休息阶段常显；专注倒计时临近结束时显示） */
 const ExtendChips: React.FC<{
   onExtend: (seconds: number) => void;
+  available: boolean;
   /** 触控友好尺寸（≥44px hit area） */
   touch?: boolean;
   className?: string;
-}> = ({ onExtend, touch = false, className }) => {
+}> = ({ onExtend, available, touch = false, className }) => {
   const { t } = useTranslation('todo');
   return (
     <>
@@ -81,12 +81,15 @@ const ExtendChips: React.FC<{
           key={minutes}
           variant="utility"
           size="sm"
+          disabled={!available}
+          aria-hidden={!available}
           onClick={() => onExtend(minutes * 60)}
           title={t('pomodoro.controls.extendTitle', { count: minutes })}
           aria-label={t('pomodoro.controls.extendTitle', { count: minutes })}
           className={cn(
             'gap-0 !rounded-full !px-2.5 text-xs font-medium tabular-nums transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
             touch ? 'flex-shrink-0 !px-3 text-sm' : 'h-6',
+            !available && 'invisible',
             className,
           )}
         >
@@ -466,9 +469,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     mode,
     status,
     timeLeft,
-    currentTaskId,
     currentTaskTitle,
-    sessionStartTime,
     settings,
     completedPomodorosToday,
     sessionCountUp,
@@ -481,12 +482,10 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     start,
     pause,
     resume,
-    stop,
     skipBreak,
     extendPhase,
     completeCurrentSession,
     finishWorkEarly,
-    skipPhase,
     updateSettings,
     setImmersive,
   } = usePomodoroStore();
@@ -608,27 +607,10 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     keepPanelFocusAlive();
   }, [skipBreak, keepPanelFocusAlive]);
 
-  // ==== 放弃确认（内联二次确认，非弹窗）====
-  // 专注阶段进度会被记为 interrupted，误触成本高 → 停止先变确认态；
-  // 休息阶段停止无损（不写记录），直接停。超时/失焦自动回退。
-  const [confirmingStop, setConfirmingStop] = useState(false);
-  const confirmTimerRef = useRef<number | null>(null);
-
-  const clearConfirmTimer = useCallback(() => {
-    if (confirmTimerRef.current != null) {
-      window.clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
-    }
-  }, []);
-
-  const cancelStopConfirm = useCallback(() => {
-    clearConfirmTimer();
-    setConfirmingStop(false);
-  }, [clearConfirmTimer]);
-
   // 正计时阶段：会话锁定的计时模式优先；旧持久化会话无该字段时回退设置
   //（严格真值判断会让旧数据下「完成」按钮消失）
   const isCountUpWork = mode === 'work' && (sessionCountUp ?? settings.countUp);
+  const countUpReadout = mode === 'idle' ? settings.countUp : isCountUpWork;
 
   const totalDuration = (() => {
     const base = (() => {
@@ -655,46 +637,17 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
     : t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' });
   const finishHint = isShortFocusPreview ? t('pomodoro.controls.finishEarlyShortHint') : finishLabel;
 
-  const handleStop = useCallback(() => {
-    if (mode === 'work' && elapsedWorkSeconds > 10 && !confirmingStop) {
-      setConfirmingStop(true);
-      clearConfirmTimer();
-      confirmTimerRef.current = window.setTimeout(() => {
-        confirmTimerRef.current = null;
-        setConfirmingStop(false);
-      }, STOP_CONFIRM_TIMEOUT_MS);
-      return;
-    }
-    cancelStopConfirm();
-    stop(true);
-    showGlobalNotification(
-      'info',
-      t('pomodoro.notifications.stopped', { defaultValue: '已停止当前番茄钟' }),
-    );
+  const { pending, finishGuard, begin, cancel: cancelStopConfirm, confirm } = useFocusInterruption(elapsedWorkSeconds, () => {
+    showGlobalNotification('info', t('pomodoro.notifications.stopped', { defaultValue: '已停止当前番茄钟' }));
     keepPanelFocusAlive();
-  }, [
-    mode,
-    elapsedWorkSeconds,
-    confirmingStop,
-    clearConfirmTimer,
-    cancelStopConfirm,
-    stop,
-    t,
-    keepPanelFocusAlive,
-  ]);
-
+  }, !isImmersive);
+  const confirmingStop = !!pending;
   const handleFinish = () => {
-    if (isShortFocusPreview) handleStop();
+    if (confirmingStop) return;
+    if (isShortFocusPreview) begin();
     else if (isCountUpWork) completeCurrentSession();
     else finishWorkEarly();
   };
-
-  // 换任务时 mode 仍可能是 work，旧一轮的停止确认不能沿用。
-  useEffect(() => {
-    cancelStopConfirm();
-  }, [mode, currentTaskId, sessionStartTime, cancelStopConfirm]);
-
-  useEffect(() => clearConfirmTimer, [clearConfirmTimer]);
 
   const progress =
     mode === 'idle'
@@ -713,6 +666,11 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   const handlePanelKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (isImmersive) return;
+      if (confirmingStop && e.key === 'Escape' && !e.nativeEvent.isComposing) {
+        e.stopPropagation();
+        cancelStopConfirm();
+        return;
+      }
       if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target;
@@ -751,7 +709,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         s.setNoiseEnabled(!s.noiseEnabled);
       }
     },
-    [isImmersive, keepPanelFocusAlive],
+    [isImmersive, keepPanelFocusAlive, confirmingStop, cancelStopConfirm],
   );
 
   const getModeInfo = (): ModeInfo => {
@@ -808,6 +766,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
 
   // 延长阶段 chips：休息阶段常显；专注倒计时剩余 <2min 时也给一次「再来一分钟」的机会
   const isBreakMode = mode === 'short_break' || mode === 'long_break';
+  const reserveExtension = isBreakMode || (mode === 'work' && !isCountUpWork);
   const showExtendChips =
     isBreakMode || (mode === 'work' && !isCountUpWork && timeLeft > 0 && timeLeft <= 120);
 
@@ -955,7 +914,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
 
   // ==== 停止 / 放弃确认（内联二次确认，随处复用）====
   const abandonConfirmLabel = t('pomodoro.controls.abandonConfirm');
-  const abandonLabel = t('pomodoro.controls.abandon');
+  const abandonLabel = pending === 'rest' ? t('pomodoro.controls.interruptForBreak') : t('pomodoro.controls.abandon');
   const renderStopControl = (touch: boolean) => {
     if (mode === 'idle') return null;
     if (confirmingStop) {
@@ -971,14 +930,14 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
               touch ? 'w-full text-sm tabular-nums' : 'pl-1 text-xs',
             )}
           >
-            {touch ? t('pomodoro.controls.stopProgress', { time: formatTime(elapsedWorkSeconds) }) : abandonConfirmLabel}
+            {t('pomodoro.controls.stopProgress', { time: formatTime(elapsedWorkSeconds) })}
           </span>
           <DsButton
             type="button"
             variant="danger"
             size="sm"
             data-testid="pomodoro-stop-confirm-btn"
-            onClick={() => handleStop()}
+            onClick={confirm}
             title={abandonLabel}
             aria-label={abandonLabel}
             className={cn(
@@ -992,7 +951,8 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             type="button"
             variant="ghost"
             size="sm"
-            onClick={() => cancelStopConfirm()}
+            autoFocus
+            onClick={cancelStopConfirm}
             className={cn(
               '!px-2 text-xs transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
               touch ? 'flex-shrink-0 text-sm' : 'h-7',
@@ -1009,7 +969,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
         variant="utility"
         size="sm"
         data-testid="pomodoro-stop-btn"
-        onClick={() => handleStop()}
+        onClick={() => begin()}
         title={t('pomodoro.controls.stop')}
         aria-label={t('pomodoro.controls.stop')}
         className={cn(
@@ -1128,7 +1088,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
               defaultValue: '番茄钟正在独立窗口中运行',
             })}
           </span>
-          <span className="flex-shrink-0 font-mono tabular-nums text-primary">{formatTime(timeLeft)}</span>
+          <span className="flex-shrink-0 font-mono tabular-nums text-primary" style={clockLayout(totalDuration, countUpReadout)}>{formatTime(timeLeft)}</span>
         </div>
         <div className="flex flex-shrink-0 items-center gap-1.5 min-w-0 max-w-full">
           <DsButton
@@ -1193,18 +1153,23 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
                     <DsButton
                       variant="utility"
                       size="sm"
+                      {...finishGuard}
                       onClick={handleFinish}
                       title={finishHint}
                       aria-label={finishLabel}
                       className="grow !px-1 text-sm transition-[transform,background-color,border-color,color] duration-150 ease-standard active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
                     >
-                      {t(isShortFocusPreview ? 'pomodoro.controls.finishPreviewCompact' : 'pomodoro.controls.finishCompact')}
+                      <span className="pomodoro-fixed-finish"
+                        data-alt={t(isShortFocusPreview ? 'pomodoro.controls.finishCompact' : 'pomodoro.controls.finishPreviewCompact')}>
+                        <span>{t(isShortFocusPreview ? 'pomodoro.controls.finishPreviewCompact' : 'pomodoro.controls.finishCompact')}</span>
+                      </span>
                     </DsButton>
                     <DsButton
                       type="button"
                       variant="utility"
                       size="sm"
-                      onClick={() => skipPhase()}
+                      onClick={() => begin('rest')}
+                      disabled={confirmingStop}
                       title={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
                       aria-label={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
                       className="!border-border/75 !bg-background/90 !px-1 text-sm font-medium !text-foreground transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-muted/80 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
@@ -1231,7 +1196,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
               </div>
             )}
             {/* 休息时常显，专注加时归入更多，剩余两分钟时不挤走待办。 */}
-            {showExtendChips && (isBreakMode || mobileMoreOpen) && <ExtendChips touch onExtend={extendPhase} />}
+            {reserveExtension && (isBreakMode || mobileMoreOpen) && <ExtendChips touch onExtend={extendPhase} available={showExtendChips && !pending} />}
             {mobileMoreOpen && (
               <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5">
                 <DsButton
@@ -1313,7 +1278,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
           <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
             {/* 逐位滚动：每秒仅变化的数字位做 transform 过渡 */}
             <RollingTime
-              text={formatTime(timeLeft)}
+              text={formatTime(timeLeft)} plannedSeconds={totalDuration} countUp={countUpReadout}
               className={cn(
                 'font-mono font-semibold tabular-nums transition-[color,opacity] duration-150 ease-standard',
                 mode === 'idle'
@@ -1427,19 +1392,24 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
               <DsButton
                 variant="utility"
                 size="sm"
+                {...finishGuard}
                 onClick={handleFinish}
-                disabled={isShortFocusPreview && confirmingStop}
+                disabled={confirmingStop}
                 title={finishHint}
                 aria-label={finishLabel}
                 className="h-7 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1.5 !border-[color:hsl(var(--success))]/35 !bg-[color:hsl(var(--success))]/10 !px-2.5 text-xs !text-[color:hsl(var(--success))] transition-[transform,background-color,border-color,color] duration-150 ease-standard hover:!bg-[color:hsl(var(--success))]/15 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100"
               >
                 <CheckCircle size={14} className="shrink-0" />
-                <span className="min-w-0 truncate">{finishLabel}</span>
+                <span className="pomodoro-fixed-finish min-w-0 truncate"
+                  data-alt={t(isShortFocusPreview ? 'pomodoro.controls.finishEarly' : 'pomodoro.controls.finishEarlyShort')}>
+                  <span className="truncate">{finishLabel}</span>
+                </span>
               </DsButton>
               <DsButton
                 variant="ghost"
                 size="sm"
-                onClick={() => skipPhase()}
+                onClick={() => begin('rest')}
+                disabled={confirmingStop}
                 title={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
                 aria-label={t('pomodoro.controls.skipPhase', { defaultValue: '跳过到休息' })}
                 className="h-7 min-w-0 max-w-full !shrink overflow-hidden truncate gap-1 !px-2 text-xs text-muted-foreground hover:text-foreground"
@@ -1506,7 +1476,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
           )}
 
           {/* 延长阶段：休息中常显；专注倒计时剩余 <2min 时也显示 */}
-          {showExtendChips && <ExtendChips onExtend={extendPhase} />}
+          {reserveExtension && <ExtendChips onExtend={extendPhase} available={showExtendChips && !pending} />}
 
           {/* 环境音开关（全局状态收敛在 store：noiseEnabled/setNoiseEnabled） */}
           <DsButton
@@ -1674,7 +1644,7 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
             </span>
             <span className="inline-flex items-baseline gap-1">
               <RollingTime
-                text={formatTime(timeLeft)}
+                text={formatTime(timeLeft)} plannedSeconds={totalDuration} countUp={countUpReadout}
                 className="font-mono text-xl font-semibold leading-none tabular-nums text-foreground"
               />
               {mode !== 'idle' && (

@@ -134,7 +134,11 @@
     "unansweredBanner": "还有 {{count}} 道题未作答",
     "jumpToUnanswered": "跳到未答题",
     "correctRateLabel": "正确率",
-    "configuredCount": "实际出题"
+    "configuredCount": "目标题量",
+    "adjustDistribution": "自定义题型和难度配比",
+    "shortfall": "按当前条件最多可抽 {{count}} 题，考试仍为 {{minutes}} 分钟。可在上方调整时长。",
+    "noEligible": "没有符合条件的题目，请检查是否包含错题或补充题库。",
+    "startAvailable": "按 {{count}} 题开始考试"
   },
   "daily": {
     "title": "每日一练",
@@ -525,7 +529,8 @@
       "reviewOnly": "仅错题"
     },
     "shortcutNextAfterSubmit": "提交后下一题",
-    "inlineShortcutHint": "1-9 / A-D 选择 · Enter 提交 · ← → 切题",
+    "choiceFocusHint": "选项内用方向键改选。多选题用方向键移动、空格勾选。按 Esc 回到题干，再用左右键切题。",
+    "inlineShortcutHint": "字母或数字选答 · Enter 提交 · Esc 后 ← → 切题",
     "inlineShortcutHintAfterSubmit": "Enter 下一题 · ← → 切题",
     "aiRetry": "重试",
     "noteSaving": "保存中…",
@@ -537,7 +542,7 @@
     "imageCollapse": "点击收起图片",
     "shortcutFavorite": "收藏/取消收藏",
     "shortcutTrueFalse": "判断题选择",
-    "inlineShortcutHintTrueFalse": "1 正确 · 2 错误 · Enter 提交 · ← → 切题",
+    "inlineShortcutHintTrueFalse": "1 正确 · 2 错误 · Enter 提交 · Esc 后 ← → 切题",
     "inlineShortcutHintGeneric": "Enter 提交 · ← → 切题 · F 收藏",
     "trueFalse": {
       "true": "正确",
@@ -773,10 +778,17 @@
     "lastResult": "最近成绩 {{correct}} / {{total}}",
     "selectedOption": "已选",
     "multiChoiceHint": "可多选",
+    "markedCount": "标记待查 {{count}} 题",
+    "revisitAnswered": "回看第 {{index}} 题，已答",
+    "revisitUnanswered": "回看第 {{index}} 题，未答",
+    "inlineChoiceNavHint": "方向键移动 · Esc 后 ← → 切题",
     "inlineNavHint": "← → 切题 · Enter 下一题",
     "inlineReviewNavHint": "← → 切题"
   },
   "reviewView": {
+    "caughtUpTitle": "当前没有待纠正的错题",
+    "caughtUpDesc": "已掌握 {{count}} / {{total}} 题。可以继续巩固其余题目。",
+    "continuePractice": "继续练习",
     "searchPlaceholder": "搜索错题内容或题号...",
     "clearSearch": "清空搜索",
     "clearFilters": "清空筛选",

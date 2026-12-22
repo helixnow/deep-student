@@ -9,6 +9,7 @@
  */
 
 import React from 'react';
+import { clockSlots } from '../utils/clockLayout';
 import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { motionSafe, tweenFast } from '@/styles/motion-springs';
@@ -17,19 +18,24 @@ export const RollingTime: React.FC<{
   /** 已格式化的时间文本，如 "24:59" */
   text: string;
   className?: string;
-}> = ({ text, className }) => {
+  plannedSeconds?: number;
+  countUp?: boolean;
+}> = ({ text, className, plannedSeconds = 0, countUp }) => {
   const transition = motionSafe(tweenFast);
   return (
     <span
-      className={cn('inline-flex', className)}
+      className={cn('inline-flex justify-end', className)}
+      style={{ minInlineSize: clockSlots(plannedSeconds, countUp) + 'ch', letterSpacing: 'normal' }}
       role="timer"
+      data-slots={clockSlots(plannedSeconds, countUp)}
       aria-label={text}
     >
       {text.split('').map((ch, i) => (
         <span
-          // 槽位按位置固定；位数变化（正计时跨 100 分钟）时整体重排一次
-          key={i}
-          className="relative inline-flex justify-center overflow-hidden"
+          // 从秒个位编号，增减分钟百位时不让冒号和秒位重新进场。
+          key={text.length - i}
+          className="relative inline-flex shrink-0 justify-center overflow-hidden"
+          style={{ width: '1ch' }}
           aria-hidden="true"
         >
           <AnimatePresence mode="popLayout" initial={false}>

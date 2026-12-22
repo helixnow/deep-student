@@ -1,12 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import {
   applyAnchoredReplacement,
+  applySuggestionToDraft,
   buildSuggestionChange,
   extractErrSuggestedReplacement,
   findAnchoredIndex,
   markerOriginalText,
 } from './suggestionAnchors';
-import type { StreamingMarker } from './streamingMarkerParser';
+import { parseStreamingContent, type StreamingMarker } from './streamingMarkerParser';
+import { reconcileMarkersWithOriginal } from './reconcileAnnotatedMarkers';
 
 const marker = (partial: Partial<StreamingMarker> & { type: StreamingMarker['type'] }): StreamingMarker => ({
   content: '',
@@ -182,5 +184,112 @@ describe('buildSuggestionChange（从 marker 流构造锚定修改）', () => {
     expect(change).not.toBeNull();
     expect(change!.original).toBe('have');
     expect(change!.replacement).toBe('has');
+  });
+});
+
+describe('提交快照与当前草稿的安全写回', () => {
+  const context = '相同上下文'.repeat(6);
+  const item = marker({ type: 'replace', oldText: '走了15公里。', newText: '走了15 km。' });
+  const repeated = [
+    marker({ type: 'text', content: '晨起' + context + item.oldText + context + '夜晚' + context }),
+    item, marker({ type: 'text', content: context }),
+  ];
+  const source = repeated.map(markerOriginalText).join('');
+  const change = buildSuggestionChange(repeated, 1)!;
+  const applied = new Set([change.key!]);
+
+  it.each(['', '🌕'])('两个方向均按 UTF-16 偏移区分两侧均相同的目标 %s', prefix => {
+    const text = prefix + source;
+    const at = text.lastIndexOf(change.original);
+    const result = applySuggestionToDraft(text, source, change, new Set())!;
+    expect(result.index).toBe(at);
+    expect(result.text.slice(0, at)).toBe(text.slice(0, at));
+    expect(applySuggestionToDraft(result.text, source, change, applied, true)).toEqual({ text, index: at });
+  });
+
+  it('补回解析器裁掉的首尾空白，不裁掉实际稿件中的缩进与换行', () => {
+    const draft = '  ' + source + '\r\n';
+    const result = applySuggestionToDraft(draft, draft, change, new Set())!;
+    expect(result.index).toBe(draft.lastIndexOf(change.original));
+    expect(applySuggestionToDraft(result.text, draft, change, applied, true)?.text).toBe(draft);
+  });
+
+  it('拒绝所有歧义，不因目标被修改后只剩第一处而错写', () => {
+    const altered = source.slice(0, source.lastIndexOf(change.original)) + '我走了20公里。' + context;
+    expect(applySuggestionToDraft(altered, source, change, new Set())).toBeNull();
+    expect(applySuggestionToDraft(source + source, source, change, new Set())).toBeNull();
+    expect(applySuggestionToDraft(source, '错轮次' + source, change, new Set())).toBeNull();
+    expect(applyAnchoredReplacement(source, change.original, change.replacement, change.before, change.after)).toBeNull();
+    expect(applyAnchoredReplacement('abcabc', 'abc', 'def')).toBeNull();
+    expect(applyAnchoredReplacement('甲乙甲乙', '', '字', '甲', '乙')).toBeNull();
+  });
+
+  it('保留原始编号并支持乱序撤销相邻采纳项和重复接缝的删除', () => {
+    const markers = [
+      marker({ type: 'text', content: '甲乙甲' }),
+      marker({ type: 'del', content: '中间' }),
+      marker({ type: 'text', content: '乙' }),
+      marker({ type: 'ins', content: '这一项不在原文' }),
+      marker({ type: 'replace', oldText: '尾', newText: '结尾' }),
+    ];
+    const original = '甲乙甲中间乙尾';
+    const del = buildSuggestionChange(markers, 1)!;
+    const tail = buildSuggestionChange(markers, 4)!;
+    const keys = new Set<string>();
+    const first = applySuggestionToDraft(original, original, del, keys)!;
+    expect(first.text).toBe('甲乙甲乙尾');
+    keys.add(del.key!);
+    const second = applySuggestionToDraft(first.text, original, tail, keys)!;
+    keys.add(tail.key!);
+    const undoDel = applySuggestionToDraft(second.text, original, del, keys, true)!;
+    expect(undoDel).toEqual({ index: 3, text: '甲乙甲中间乙结尾' });
+    keys.delete(del.key!);
+    expect(applySuggestionToDraft(undoDel.text, original, tail, keys, true)?.text).toBe(original);
+  });
+
+  it('手动改掉已采纳目标后，不撤销原来就存在的同一句', () => {
+    const markers = [marker({ type: 'text', content: item.newText! }), item];
+    const submitted = markers.map(markerOriginalText).join('');
+    const c = buildSuggestionChange(markers, 1)!;
+    expect(applySuggestionToDraft(item.newText + '改过了', submitted, c, new Set([c.key!]), true)).toBeNull();
+  });
+
+  it('重叠字串不能跳过后一处', () => {
+    const markers = [marker({ type: 'text', content: '清晨，人' }), marker({ type: 'replace', oldText: '人人', newText: '都' })];
+    const submitted = '清晨，人人人';
+    const c = buildSuggestionChange(markers, 1)!;
+    expect(applySuggestionToDraft(submitted, submitted, c, new Set())).toEqual({ index: 4, text: '清晨，人都' });
+    expect(findAnchoredIndex(submitted, '人人', '人')).toBe(4);
+  });
+});
+
+describe('普通文本中的列表前缀必须由提交稿逐字验证', () => {
+  it.each(['1. 常识\n2. ', '- 第一段写了花木。\n- ', '2026. 清晨 \n', '一、常识\n二、'])('保留 %s 及精确写回位置', prefix => {
+    const body = '我在山边的小镇读书，写下那三个';
+    const marked = prefix + body + '<replace old="错别字" new="生僻字" reason="意思不符"/>。';
+    const source = prefix + body + '错别字。';
+    const parsed = parseStreamingContent(marked, true);
+    const cachedText = parsed.markers.map(markerOriginalText).join('');
+    const verified = reconcileMarkersWithOriginal(parsed.markers, source);
+    expect(verified.map(markerOriginalText).join('')).toBe(source);
+    expect(parseStreamingContent(marked, true).markers.map(markerOriginalText).join('')).toBe(cachedText);
+    for (const stream of [parsed.markers, verified]) {
+      const change = buildSuggestionChange(stream, stream.findIndex(m => m.type === 'replace'))!;
+      const applied = applySuggestionToDraft(source, source, change, new Set())!;
+      expect(applied).toEqual({ text: prefix + body + '生僻字。', index: source.indexOf('错别字') });
+      const keys = new Set([change.key!]);
+      expect(applySuggestionToDraft(applied.text, source, change, keys, true)?.text).toBe(source);
+      expect(applySuggestionToDraft(source.replace('错别字', '另一词'), source, change, new Set())).toBeNull();
+    }
+  });
+
+  it('同一列表内有多个相同词，用户改掉第二处后不得写到第一行', () => {
+    const stream = parseStreamingContent('1. 错别字\n2. <replace old="错别字" new="生僻字" reason="替换"/>', true).markers;
+    const source = '1. 错别字\n2. 错别字';
+    const change = buildSuggestionChange(stream, stream.findIndex(m => m.type === 'replace'))!;
+    expect(applySuggestionToDraft(source, source, change, new Set())?.index).toBe(source.lastIndexOf('错别字'));
+    expect(applySuggestionToDraft('1. 错别字\n2. 用户改过', source, change, new Set())).toBeNull();
+    const wrongList = '1. 错别字\n3. 错别字';
+    expect(applySuggestionToDraft(wrongList, wrongList, change, new Set())).toBeNull();
   });
 });

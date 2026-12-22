@@ -116,6 +116,20 @@ describe('S2-05 CSV batch import & mixed subjective mock exam', () => {
     });
   });
 
+  it('distinguishes the target from eligible questions before the timer starts', () => {
+    const panel = render(<MockExamMode examId="exam-1" stats={{ total: 3, review: 1 }} />);
+    expect(screen.getByRole('status')).toHaveTextContent('目标题量 30 题');
+    expect(screen.getByRole('status')).toHaveTextContent('最多可抽 3 题');
+    expect(screen.getByRole('button', { name: '按 3 题开始考试' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: '包含错题' }));
+    expect(screen.getByRole('button', { name: '按 2 题开始考试' })).toBeEnabled();
+    fireEvent.change(screen.getByLabelText('考试时长（分钟）'), { target: { value: '15' } });
+    expect(screen.getByRole('status')).toHaveTextContent('仍为 15 分钟');
+    panel.rerender(<MockExamMode examId="exam-1" stats={{ total: 1, review: 1 }} />);
+    expect(screen.getByRole('button', { name: '开始考试' })).toBeDisabled();
+    expect(mocks.generateMockExam).not.toHaveBeenCalled();
+  });
+
   it('honors explicit type distribution count (short_answer: 1) without padding 30 single-choice questions and localizes ShortAnswer in ScoreCard', async () => {
     mocks.generateMockExam.mockResolvedValue({
       id: 'mock-1',
@@ -139,6 +153,7 @@ describe('S2-05 CSV batch import & mixed subjective mock exam', () => {
     });
 
     const { rerender } = render(<MockExamMode examId="exam-1" />);
+    fireEvent.click(screen.getByText('自定义题型和难度配比'));
     const increaseShortAnswer = screen.getByRole('button', { name: /增加.*简答题|stepper\.increase/ });
     fireEvent.click(increaseShortAnswer);
     fireEvent.click(screen.getByRole('button', { name: /开始考试/ }));

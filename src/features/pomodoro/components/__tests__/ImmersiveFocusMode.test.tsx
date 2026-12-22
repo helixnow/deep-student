@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ImmersiveFocusMode } from '../ImmersiveFocusMode';
 import { usePomodoroStore } from '../../stores/usePomodoroStore';
@@ -117,6 +117,21 @@ describe('immersive focus control ownership', () => {
     expect(state().status).toBe('paused');
     fireEvent.keyDown(dialog, { key: 'Escape' });
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a held preview from completing the immersive stopwatch on key repeat', () => {
+    usePomodoroStore.setState({ sessionCountUp: true, status: 'running', phaseStartedAt: Date.now() - 59000,
+      timeLeft: 59, completedPomodorosToday: 0 });
+    render(<ImmersiveFocusMode onClose={vi.fn()} />);
+    const button = screen.getByRole('button', { name: /结束预览/ });
+    fireEvent.keyDown(button, { key: ' ' });
+    act(() => usePomodoroStore.setState({ timeLeft: 60, phaseStartedAt: Date.now() - 60000 }));
+    fireEvent.keyDown(button, { key: ' ', repeat: true });
+    fireEvent.keyUp(button, { key: ' ' });
+    fireEvent.click(button);
+    expect(state()).toMatchObject({ mode: 'work', completedPomodorosToday: 0 });
+    fireEvent.click(button);
+    expect(state()).toMatchObject({ mode: 'short_break', completedPomodorosToday: 1 });
   });
 
   it('does not treat a second preview tap as tapping the explicit abandon control', () => {

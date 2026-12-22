@@ -1,0 +1,63 @@
+/* This is a separate 264 × 56 WebView. The main viewport's lg: breakpoint never matches. */
+.pomodoro-mini {
+  --mini-hit: 34px;
+
+  color: hsl(var(--foreground));
+  gap: 3px;
+  padding: 0 9px 0 13px;
+}
+
+.pomodoro-mini .mini-time {
+  font-size: clamp(13px, .94rem, 16px);
+  margin-inline: 2px;
+}
+
+.pomodoro-mini .mini-tool {
+  width: var(--mini-hit);
+  height: var(--mini-hit);
+  flex: 0 0 var(--mini-hit);
+  padding: 0;
+  border-radius: 50%;
+}
+
+.pomodoro-mini .mini-tool svg {
+  width: 17px;
+  height: 17px;
+}
+
+.pomodoro-mini .mini-main:not(:disabled) {
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+}
+
+.pomodoro-mini .mini-message {
+  white-space: pre-line;
+  font-size: clamp(11px, .75rem, 13px);
+  line-height: 1.25;
+}
+
+.pomodoro-mini .mini-confirm {
+  padding: 0 9px;
+  font-size: 12px;
+  height: var(--mini-hit);
+  border-radius: 18px;
+}
+
+@media (pointer: coarse) {
+  .pomodoro-mini {
+    --mini-hit: 44px;
+
+    gap: 2px;
+    padding: 0 5px 0 9px;
+  }
+
+  .pomodoro-mini[data-sheet="more"] .mini-time {
+    margin-inline: 0;
+    font-size: 14px;
+  }
+
+  .pomodoro-mini .mini-tool svg {
+    width: 19px;
+    height: 19px;
+  }
+}

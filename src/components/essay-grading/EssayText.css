@@ -1,0 +1,91 @@
+/* 所有规则仅在批注的展示层生效。编辑器、复制内容和定位仍使用原始字符串。 */
+.essay-measure {
+  white-space: pre;
+}
+
+.essay-reading,
+.essay-excerpt {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.essay-reading:lang(zh),
+.essay-excerpt:lang(zh) {
+  line-break: strict;
+  text-spacing-trim: trim-start;
+  text-autospace: normal;
+}
+
+.essay-reading {
+  font-size: var(--font-size-md);
+  line-height: 1.95;
+}
+
+.essay-excerpt {
+  display: block;
+  font-size: var(--font-size-base);
+  white-space: pre-wrap;
+  line-height: 1.75;
+}
+
+.essay-excerpt[data-short='true'] {
+  text-wrap: balance;
+}
+
+/* 按实际批阅栏宽度增强，不按窗口判断分屏。英文或短列保持自然行距。 */
+.essay-line {
+  container: essay-line / inline-size;
+  font-size: var(--font-size-md);
+}
+
+@container essay-line (min-width: 15em) {
+  .essay-reading:lang(zh)[data-han='true'] {
+    max-width: round(down, 100%, 1em);
+    text-align: justify;
+  }
+}
+
+.essay-reading [data-marker-index] {
+  box-decoration-break: clone;
+  scroll-margin-block: 1em min(8rem, 20vh);
+}
+
+.essay-reading [data-marker-index][aria-expanded='true'] {
+  outline: 1px solid hsl(var(--primary) / 80%);
+  outline-offset: 1px;
+}
+
+.essay-reading [data-marker-index]:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+/* 逐句详情的原句和改写在窄列上下排布，给整句留出完整行宽。 */
+.essay-detail-body {
+  container: essay-detail / inline-size;
+}
+
+@container essay-detail (max-width: 34em) {
+  .essay-detail-change {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.25rem;
+  }
+
+  .essay-detail-change > svg {
+    transform: rotate(90deg);
+  }
+}
+
+/* 小字号的彩色字向主题正文色靠拢。保留原有语义色和底纹，兼顾深浅两种底色。 */
+.essay-annotations .text-warning {
+  color: color-mix(in srgb, hsl(var(--warning)) 52%, hsl(var(--foreground)));
+}
+
+.essay-annotations .text-success {
+  color: color-mix(in srgb, hsl(var(--success)) 58%, hsl(var(--foreground)));
+}
+
+.essay-annotations .text-destructive {
+  color: color-mix(in srgb, hsl(var(--destructive)) 58%, hsl(var(--foreground)));
+}

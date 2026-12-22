@@ -1,5 +1,6 @@
 import React, { useState, useLayoutEffect, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { DsAlertDialog } from '@/components/ui/DsDialog';
 import {
   CircleNotch,
   CheckCircle,
@@ -292,61 +293,21 @@ export const ExamHeaderAndTabs: React.FC<ExamHeaderAndTabsProps> = ({
       );
     }
 
-    if (pendingPracticeExitView !== null) {
+    if (pendingPracticeExitView || pendingDraftNavigation) {
+      const discard = !!pendingDraftNavigation;
       return (
-        <div
-          className="flex-shrink-0 border-b border-border/40 bg-muted/50 px-3 py-2 sm:px-4 ui-drop-in"
-          role="alert"
-          aria-label={t('practice:session.exitTitle')}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <WarningCircle size={14} className="shrink-0 text-warning" aria-hidden="true" />
-              <div className="min-w-0 flex-1">
-                <span className="text-xs font-medium text-foreground">{t('practice:session.exitTitle')}</span>
-                <span className="mx-1.5 text-muted-foreground/40">·</span>
-                <span className="text-xs text-muted-foreground">{t('practice:session.exitDescription')}</span>
-              </div>
-            </div>
-            <div className="flex items-center justify-end gap-1.5 ml-auto">
-              <DsButton variant="ghost" size="sm" className="!h-7 px-2.5 text-xs" onClick={onCancelPracticeExit}>
-                {t('common:cancel')}
-              </DsButton>
-              <DsButton variant="warning" size="sm" className="!h-7 px-2.5 text-xs" onClick={onConfirmPracticeExit}>
-                {t('practice:session.exitConfirm')}
-              </DsButton>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    if (pendingDraftNavigation !== null) {
-      return (
-        <div
-          className="flex-shrink-0 border-b border-border/40 bg-muted/50 px-3 py-2 sm:px-4 ui-drop-in"
-          role="alert"
-          aria-label={t('editor.discardDraftTitle')}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <WarningCircle size={14} className="shrink-0 text-destructive" aria-hidden="true" />
-              <div className="min-w-0 flex-1">
-                <span className="text-xs font-medium text-foreground">{t('editor.discardDraftTitle')}</span>
-                <span className="mx-1.5 text-muted-foreground/40">·</span>
-                <span className="text-xs text-muted-foreground">{t('editor.discardDraftDescription')}</span>
-              </div>
-            </div>
-            <div className="flex items-center justify-end gap-1.5 ml-auto">
-              <DsButton variant="ghost" size="sm" className="!h-7 px-2.5 text-xs" onClick={onCancelDiscardDraft}>
-                {t('common:cancel')}
-              </DsButton>
-              <DsButton variant="danger" size="sm" className="!h-7 px-2.5 text-xs" onClick={onConfirmDiscardDraft}>
-                {t('common:actions.discard')}
-              </DsButton>
-            </div>
-          </div>
-        </div>
+        <DsAlertDialog
+          key={discard ? 'discard' : 'leave'}
+          open
+          title={t(discard ? 'editor.discardDraftTitle' : 'practice:session.exitTitle')}
+          description={t(discard ? 'editor.discardDraftDescription' : 'practice:session.exitDescription')}
+          confirmText={t(discard ? 'common:actions.discard' : 'practice:session.exitConfirm')}
+          cancelText={t('common:cancel')}
+          onOpenChange={open => {
+            if (!open) (discard ? onCancelDiscardDraft : onCancelPracticeExit)();
+          }}
+          onConfirm={discard ? onConfirmDiscardDraft : onConfirmPracticeExit}
+        />
       );
     }
 

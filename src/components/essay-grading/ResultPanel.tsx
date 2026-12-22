@@ -40,7 +40,7 @@ import type { GradingErrorKind } from '../../essay-grading/essayGradingApi';
 import { inferGradingPhase } from '../../essay-grading/gradingPhase';
 import {
   hasInlineMarkers,
-  parseStreamingContent,
+  parseGradingResult,
   removeSectionTags,
 } from '../../essay-grading/streamingMarkerParser';
 import type { SuggestionChange } from '../../essay-grading/suggestionAnchors';
@@ -52,7 +52,7 @@ import {
   formatStaleRubricBannerMessage,
   type StaleRubricInfo,
 } from './rubricResultContext';
-import { SentenceDetailView } from './SentenceDetailView';
+import { SentenceDetailView, groupOfMarker } from './SentenceDetailView';
 import { isSuggestionErr } from './StreamingAnnotatedText';
 
 type MarkerFilter = 'all' | 'errors' | 'suggestions' | 'highlights';
@@ -253,9 +253,10 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
   // 解析主视图切换标签与句子批注统计（流式期间使用 deferred 内容降低重解析开销）
   const deferredResult = useDeferredValue(gradingResult);
   const parseTarget = isGrading ? deferredResult : gradingResult;
+  // 总览与逐句页必须消费同一份原文校验结果，尤其是校验会补上前缀或插入项时。
   const parseResult = useMemo(
-    () => (parseTarget ? parseStreamingContent(parseTarget, !isGrading) : { markers: [], score: null, scorePending: false, polishItems: [], modelEssay: null }),
-    [parseTarget, isGrading],
+    () => parseGradingResult(parseTarget || '', !isGrading, originalText),
+    [parseTarget, isGrading, originalText],
   );
   const strippedContent = useMemo(
     () => (gradingResult ? removeSectionTags(gradingResult) : ''),
@@ -301,11 +302,9 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
   }, [tabs, activeTab]);
 
   useEffect(() => {
-    if (isGrading) {
-      setSelectedMarkerIndex(null);
-      setMarkerFilter('all');
-    }
-  }, [isGrading]);
+    setSelectedMarkerIndex(null);
+    setMarkerFilter('all');
+  }, [isGrading, currentRound]);
 
   useEffect(() => {
     if (selectedMarkerIndex != null && selectedMarkerIndex >= parseResult.markers.length) {
@@ -330,10 +329,21 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
     return { all: errors + suggestions + highlights, errors, suggestions, highlights };
   }, [parseResult.markers]);
 
+  // 总览没有分类筛选。回到逐句时保留兼容筛选，冲突时回到全部，不另选首项。
+  const selectFromOverview = useCallback((index: number | null) => {
+    const marker = index == null ? null : parseResult.markers[index];
+    const group = marker ? groupOfMarker(marker) : null;
+    if (group) setMarkerFilter(previous => previous === group ? previous : 'all');
+    setSelectedMarkerIndex(group ? index : null);
+  }, [parseResult.markers]);
+
   const handleFilterChange = useCallback((nextFilter: MarkerFilter) => {
     setMarkerFilter(nextFilter);
-    setSelectedMarkerIndex(null);
-  }, []);
+    const marker = selectedMarkerIndex == null ? null : parseResult.markers[selectedMarkerIndex];
+    if (marker && nextFilter !== 'all' && nextFilter !== groupOfMarker(marker)) {
+      setSelectedMarkerIndex(null);
+    }
+  }, [parseResult.markers, selectedMarkerIndex]);
 
   const showEmptyState = !gradingResult && !isGrading && !error;
   // 有结果后标题行并入分段 Tab 行，省出一整行给正文
@@ -860,6 +870,9 @@ export const ResultPanel = React.forwardRef<HTMLDivElement, ResultPanelProps>(({
             <div className="flex-1 min-h-0 overflow-hidden">
               <GradingStreamRenderer
                 content={gradingResult}
+                preParsedResult={parseResult}
+                activeMarkerIndex={selectedMarkerIndex}
+                onMarkerSelect={selectFromOverview}
                 isStreaming={isGrading}
                 placeholder={error ? '' : t('essay_grading:result_section.placeholder')}
                 showStats={false}

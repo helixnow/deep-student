@@ -1,13 +1,7 @@
 /**
- * 采纳批改建议的前后文锚定定位工具。
- *
- * 建议卡片给出的 original 片段可能在正文中出现多次（高频词、重复句式），
- * 仅用全局 indexOf 会替换到错误位置。这里以批改结果中该标记前后的原文
- * 片段作为锚点，在多个候选位置中挑选上下文匹配度最高的一处；
- * 同时支持反向替换（撤销已采纳的修改），包括「撤销删除」这类
- * 目标片段为空、需要按前后文接缝重插原文的场景。
+ * 写回使用提交快照、批注原始下标和已采纳集合复原位置。
+ * 所有偏移采用 JS 字符串的 UTF-16 单位，与输入区一致。
  */
-
 import type { StreamingMarker } from './streamingMarkerParser';
 
 /** 一处可落回原文的修改（由批注详情卡产出，Workbench 消费） */
@@ -22,107 +16,32 @@ export interface SuggestionChange {
   after?: string;
   /** 建议的稳定标识（轮次内 marker 下标 + 内容），用于「已采纳」状态 */
   key?: string;
+  /** 仅在渲染与回调间共享原始流引用。落盘仍只保存 key，不额外存储正文。 */
+  anchor?: { markers: StreamingMarker[]; index: number };
 }
 
 /** 上下文锚点的参考长度（字符）：够区分重复片段，又不至于因远处小改动失配 */
 export const SUGGESTION_CONTEXT_CHARS = 24;
 
-/** 候选位置枚举上限：防御性限制，正常作文不会到达 */
-const MAX_OCCURRENCES = 200;
-
-/** text 结尾与 anchor 结尾重合的最长字符数 */
-function commonSuffixLength(text: string, anchor: string): number {
-  let n = 0;
-  while (
-    n < text.length &&
-    n < anchor.length &&
-    text[text.length - 1 - n] === anchor[anchor.length - 1 - n]
-  ) {
-    n += 1;
-  }
-  return n;
+/** 唯一的完整命中，第二次从 +1 起查找以包含重叠。 */
+function onlyOccurrence(text: string, pattern: string): number {
+  if (!pattern) return -1;
+  const start = text.indexOf(pattern);
+  return start < 0 || text.indexOf(pattern, start + 1) >= 0 ? -1 : start;
 }
 
-/** text 开头与 anchor 开头重合的最长字符数 */
-function commonPrefixLength(text: string, anchor: string): number {
-  let n = 0;
-  while (n < text.length && n < anchor.length && text[n] === anchor[n]) {
-    n += 1;
-  }
-  return n;
-}
-
-function findOccurrences(text: string, target: string): number[] {
-  const indices: number[] = [];
-  let from = 0;
-  while (indices.length < MAX_OCCURRENCES) {
-    const idx = text.indexOf(target, from);
-    if (idx === -1) break;
-    indices.push(idx);
-    from = idx + Math.max(1, target.length);
-  }
-  return indices;
-}
-
-/**
- * 目标片段为空（撤销删除时重插原文）时，按 before/after 的接缝定位插入点。
- * 找不到可靠接缝返回 -1。
- */
-function findJunctionIndex(text: string, before?: string, after?: string): number {
-  const beforeAnchor = (before ?? '').slice(-SUGGESTION_CONTEXT_CHARS);
-  const afterAnchor = (after ?? '').slice(0, SUGGESTION_CONTEXT_CHARS);
-  if (!beforeAnchor && !afterAnchor) return -1;
-
-  if (beforeAnchor) {
-    for (const idx of findOccurrences(text, beforeAnchor)) {
-      const junction = idx + beforeAnchor.length;
-      // 同时有两侧锚点时必须在同一接缝完整相邻；只命中 before 就插入
-      // 会在用户已改动正文后把撤销内容重插到错误的重复片段。
-      if (afterAnchor && !text.startsWith(afterAnchor, junction)) continue;
-      return junction;
-    }
-    return -1;
-  }
-
-  const afterMatches = findOccurrences(text, afterAnchor);
-  return afterMatches.length === 1 ? afterMatches[0] : -1;
-}
-
-/**
- * 在 text 中定位 target 的最佳出现位置（前后文锚定评分，取匹配度最高者）。
- * target 为空串时退化为接缝定位。找不到返回 -1。
- */
+/** 只读查找保留无锚点时的首项语义。写回不能使用这个降级策略。 */
 export function findAnchoredIndex(
   text: string,
   target: string,
   before?: string,
   after?: string
 ): number {
-  if (!target) return findJunctionIndex(text, before, after);
-
-  const occurrences = findOccurrences(text, target);
-  if (occurrences.length === 0) return -1;
-  if (occurrences.length === 1 || (!before && !after)) return occurrences[0];
-
-  let best = occurrences[0];
-  let bestScore = -1;
-  for (const idx of occurrences) {
-    const beforeSlice = text.slice(Math.max(0, idx - SUGGESTION_CONTEXT_CHARS), idx);
-    const afterSlice = text.slice(
-      idx + target.length,
-      idx + target.length + SUGGESTION_CONTEXT_CHARS
-    );
-    const score =
-      commonSuffixLength(beforeSlice, before ?? '') +
-      commonPrefixLength(afterSlice, after ?? '');
-    if (score > bestScore) {
-      bestScore = score;
-      best = idx;
-    }
-  }
-  // 有锚点却完全不匹配时安全失败，而不是退化为全局第一处。
-  // 目标重复的场景中，静默替错位置比提示用户手动处理更危险。
-  return bestScore > 0 ? best : -1;
+  const left = (before ?? '').slice(-SUGGESTION_CONTEXT_CHARS);
+  const right = (after ?? '').slice(0, SUGGESTION_CONTEXT_CHARS);
+  if (!left && !right) return target ? text.indexOf(target) : -1;
+  const at = onlyOccurrence(text, left + target + right);
+  return at < 0 ? -1 : at + left.length;
 }
 
 export interface AnchoredReplacement {
@@ -133,7 +52,7 @@ export interface AnchoredReplacement {
 }
 
 /**
- * 锚定替换：把 text 中锚点匹配度最高的一处 target 替换为 replacement。
+ * 兼容没有提交快照的调用：目标与给定锚点组合必须完整且唯一。
  * 定位失败（原文已被手动改动）返回 null，由调用方提示用户。
  */
 export function applyAnchoredReplacement(
@@ -143,7 +62,9 @@ export function applyAnchoredReplacement(
   before?: string,
   after?: string
 ): AnchoredReplacement | null {
-  const index = findAnchoredIndex(text, target, before, after);
+  const index = before || after
+    ? findAnchoredIndex(text, target, before, after)
+    : onlyOccurrence(text, target);
   if (index < 0) return null;
   return {
     text: text.slice(0, index) + replacement + text.slice(index + target.length),
@@ -166,6 +87,19 @@ export function markerOriginalText(marker: StreamingMarker): string {
     default:
       return marker.content ?? '';
   }
+}
+
+/**
+ * 学生可能真的写了“1. ”或“- ”。只在未清理的整篇标记流逐字对应提交稿时
+ * 才恢复这些字符。绝不根据编号规律猜测前缀，也不修改解析器共享缓存。
+ */
+export function restoreVerifiedText(markers: StreamingMarker[], submitted: string): StreamingMarker[] {
+  if (!markers.some(m => m.type === 'text' && m.verbatimText != null && m.content !== m.verbatimText)) return markers;
+  const literal = markers.map(m =>
+    m.type === 'text' && m.verbatimText != null ? { ...m, content: m.verbatimText } : m
+  );
+  const source = literal.map(markerOriginalText).join('');
+  return source.trim() && source.trim() === submitted.trim() ? literal : markers;
 }
 
 const ERR_VAGUE_CANDIDATE_RE = /^(?:如|例如|比如|或|或者|之类|等|更|合理|正确|适当|合适|复数|单数|过去式|现在时)/;
@@ -258,5 +192,82 @@ export function buildSuggestionChange(
     before: before.slice(-SUGGESTION_CONTEXT_CHARS),
     after: after.slice(0, SUGGESTION_CONTEXT_CHARS),
     key: `${index}:${original}=>${replacement}`,
+    anchor: { markers, index },
+  };
+}
+
+/**
+ * 有手改时必须能无歧义地把目标映射到当前稿。先验证整稿（包括前后追加），
+ * 其次只放行唯一的原句及完整两侧锚点，且其前缀或后缀从头到尾未被修改。
+ * 空接缝、重复句和已消失的目标都不能靠邻近字符“猜”位置。
+ */
+function locateRevision(draft: string, expected: string, offset: number, target: string): number {
+  if (draft === expected) return offset;
+  const embedded = onlyOccurrence(draft, expected);
+  if (embedded >= 0 && (target || (offset > 0 && offset < expected.length))) {
+    return embedded + offset;
+  }
+  if (!target || onlyOccurrence(expected, target) !== offset) return -1;
+  const at = onlyOccurrence(draft, target);
+  if (at < 0) return -1;
+  const left = expected.slice(0, offset);
+  const right = expected.slice(offset + target.length);
+  const editedLeft = draft.slice(0, at);
+  const editedRight = draft.slice(at + target.length);
+  if (editedLeft !== left && editedRight !== right) return -1;
+  return editedLeft.endsWith(left.slice(-SUGGESTION_CONTEXT_CHARS))
+    && editedRight.startsWith(right.slice(0, SUGGESTION_CONTEXT_CHARS)) ? at : -1;
+}
+
+/** 根据同一轮次实际提交的稿件、未过滤的 marker 流和已采纳项，应用或撤销一次修改。 */
+export function applySuggestionToDraft(
+  draft: string,
+  submitted: string,
+  change: SuggestionChange,
+  appliedKeys: ReadonlySet<string>,
+  undo = false,
+): AnchoredReplacement | null {
+  const { anchor, key } = change;
+  const target = undo ? change.replacement : change.original;
+  const replacement = undo ? change.original : change.replacement;
+  if (!change.original || (key && appliedKeys.has(key) !== undo)) return null;
+  if (!anchor) {
+    // 兼容旧调用端：手改后没有可靠的提交位置，不允许把剩余的同句当成原目标。
+    if (!undo && submitted !== draft) return null;
+    const result = applyAnchoredReplacement(draft, target, replacement, change.before, change.after);
+    if (undo && result?.text !== submitted) return null;
+    return result;
+  }
+
+  const { markers, index } = anchor;
+  const actual = buildSuggestionChange(markers, index);
+  if (!actual || actual.original !== change.original || actual.replacement !== change.replacement || actual.key !== key) return null;
+
+  // 只在点击时重建目标位置。前面的替换或删除会改变后文偏移，不修改解析结果。
+  const source = restoreVerifiedText(markers, submitted).map(markerOriginalText);
+  // 解析器会裁去协议外侧空白。只补回提交稿中可逐字验证的首尾空白。
+  const replay = source.join('');
+  const start = submitted.indexOf(replay);
+  const end = start + replay.length;
+  if (start < 0 || submitted.slice(0, start).trim() || submitted.slice(end).trim()) return null;
+  const expected = source.slice();
+  let found = 0;
+  if (appliedKeys.size) {
+    for (let i = 0; i < markers.length; i++) {
+      const item = buildSuggestionChange(markers, i);
+      if (item?.key && appliedKeys.has(item.key)) {
+        expected[i] = item.replacement;
+        found++;
+      }
+    }
+  }
+  if (found !== appliedKeys.size || expected[index] !== target) return null;
+  const offset = start + expected.slice(0, index).join('').length;
+  const revision = submitted.slice(0, start) + expected.join('') + submitted.slice(end);
+  const at = locateRevision(draft, revision, offset, target);
+  if (at < 0 || !draft.startsWith(target, at)) return null;
+  return {
+    text: draft.slice(0, at) + replacement + draft.slice(at + target.length),
+    index: at,
   };
 }

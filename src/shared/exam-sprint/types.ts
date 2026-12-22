@@ -53,6 +53,9 @@ export interface ExamReadinessSnapshot {
   /** Counts feeding today's Sprint */
   totalActiveItems: number;
   selectedSprintCount: number;
+  /** Actual selection, including new cards. Older snapshots only report the total. */
+  selectedByKind?: { cards: number; mistakes: number; mindmap: number };
+  selectedNewCardCount?: number;
   estimatedSprintMinutes: number;
   estimatedSprintSeconds: number;
   deferredBacklogCount: number;

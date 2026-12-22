@@ -15,6 +15,7 @@ import { buildSuggestionChange, type SuggestionChange } from '@/essay-grading/su
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { isSuggestionErr } from './StreamingAnnotatedText';
+import { EssayExcerpt, useEssaySelectionGuard } from './EssayText';
 import {
   Warning,
   ArrowRight,
@@ -29,7 +30,6 @@ import {
 } from '@phosphor-icons/react';
 import type { Icon } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
-import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 
@@ -73,7 +73,7 @@ const MARKER_BADGE_CONFIG: Partial<Record<StreamingMarker['type'], { icon: Icon;
 type GroupId = 'errors' | 'suggestions' | 'highlights';
 
 /** 与 StreamingAnnotatedText 筛选语义一致：偏建议的 err 子类型归入建议组 */
-const groupOfMarker = (marker: StreamingMarker): GroupId | null => {
+export const groupOfMarker = (marker: StreamingMarker): GroupId | null => {
   switch (marker.type) {
     case 'del':
       return 'errors';
@@ -140,11 +140,10 @@ const InlineCopyButton: React.FC<{ text: string; label: string; copiedLabel: str
       aria-label={copied ? copiedLabel : label}
       onClick={(e) => { void handleCopy(e); }}
       className={cn(
-        coarseHitClassFor24,
-        'h-6 px-1.5 ml-auto shrink-0 gap-1 text-xs transition-colors duration-200 motion-reduce:transition-none',
+        'px-1.5 ml-auto shrink-0 gap-1 transition-colors duration-200 motion-reduce:transition-none',
         copied
           ? 'text-success hover:text-success'
-          : 'text-muted-foreground/50 hover:text-foreground'
+          : 'text-muted-foreground hover:text-foreground'
       )}
     >
       {copied ? <Check size={12} /> : <Copy size={12} />}
@@ -158,22 +157,22 @@ const MarkerContent: React.FC<{ marker: StreamingMarker }> = ({ marker }) => {
   switch (marker.type) {
     case 'replace':
       return (
-        <div className="flex flex-wrap items-start gap-2 text-sm">
-          <span className="max-w-full break-words text-destructive/80 line-through decoration-destructive/50 bg-destructive/[0.05] px-1 rounded-sm">{marker.oldText}</span>
+        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-start gap-2 text-sm essay-detail-change">
+          <span className="max-w-full break-words text-destructive line-through decoration-destructive/50 bg-destructive/[0.05] px-1 rounded-sm"><EssayExcerpt text={marker.oldText} /></span>
           <ArrowRight size={15} className="text-muted-foreground/40 shrink-0 mt-0.5" />
-          <span className="max-w-full break-words text-warning font-medium bg-warning/[0.08] px-1 rounded-sm">{marker.newText}</span>
+          <span className="max-w-full break-words text-warning font-medium bg-warning/[0.08] px-1 rounded-sm"><EssayExcerpt text={marker.newText} /></span>
         </div>
       );
     case 'del':
       return (
         <div className="text-sm break-words">
-          <span className="text-destructive/80 line-through decoration-destructive/50 bg-destructive/[0.05] px-1 rounded-sm">{marker.content}</span>
+          <span className="inline-block max-w-full text-destructive line-through decoration-destructive/50 bg-destructive/[0.05] px-1 rounded-sm"><EssayExcerpt text={marker.content} /></span>
         </div>
       );
     case 'ins':
       return (
         <div className="flex flex-wrap items-center gap-2 text-sm">
-          <span className="max-w-full break-words text-warning bg-warning/[0.08] px-1 rounded-sm">{marker.content}</span>
+          <span className="max-w-full break-words text-warning bg-warning/[0.08] px-1 rounded-sm"><EssayExcerpt text={marker.content} /></span>
         </div>
       );
     case 'err':
@@ -184,24 +183,24 @@ const MarkerContent: React.FC<{ marker: StreamingMarker }> = ({ marker }) => {
               'underline decoration-wavy underline-offset-4',
               isSuggestionErr(marker)
                 ? 'text-warning decoration-warning/60'
-                : 'text-destructive/85 decoration-destructive/50'
+                : 'text-destructive decoration-destructive/50'
             )}
           >
-            {marker.content}
+            <EssayExcerpt text={marker.content} />
           </span>
         </div>
       );
     case 'note':
       return (
-        <div className="text-sm text-warning border-b border-dashed border-warning/70 inline">
-          {marker.content}
+        <div className="text-sm text-warning border-b border-dashed border-warning/70 w-fit max-w-full">
+          <EssayExcerpt text={marker.content} />
         </div>
       );
     case 'good':
       return (
         <div className="text-sm">
-          <span className="text-success bg-success/[0.08] rounded-sm px-1">
-            {marker.content}
+          <span className="inline-block max-w-full text-success bg-success/[0.08] rounded-sm px-1">
+            <EssayExcerpt text={marker.content} />
           </span>
         </div>
       );
@@ -222,6 +221,7 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
   hideGroupJumpBar = false,
 }) => {
   const { t } = useTranslation(['essay_grading']);
+  const selectionGuard = useEssaySelectionGuard();
   const cardRefs = useRef(new Map<number, HTMLDivElement>());
   const groupRefs = useRef(new Map<GroupId, HTMLDivElement>());
 
@@ -276,7 +276,7 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
   useEffect(() => {
     if (activeMarkerIndex == null) return;
     const reduceMotion = typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    cardRefs.current.get(activeMarkerIndex)?.scrollIntoView({ block: 'nearest', behavior: reduceMotion ? 'auto' : 'smooth' });
+    cardRefs.current.get(activeMarkerIndex)?.scrollIntoView?.({ block: 'nearest', behavior: reduceMotion ? 'auto' : 'smooth' });
   }, [activeMarkerIndex]);
 
   const visibleGroups = useMemo(
@@ -300,7 +300,8 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
   }
 
   const scrollToGroup = (group: GroupId) => {
-    groupRefs.current.get(group)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    groupRefs.current.get(group)?.scrollIntoView?.({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
   };
 
   const handleCardClick = (originalIndex: number) => {
@@ -309,7 +310,7 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
   };
 
   return (
-    <div className={cn('space-y-5', className)}>
+    <div className={cn('essay-annotations space-y-5', className)}>
       {/* 分组摘要头：仅在外层未提供单行筛选条时展示，避免双层筛选重叠 */}
       {!hideGroupJumpBar && (
         <div data-wb-blur-surface className="flex items-center gap-1.5 flex-wrap sticky top-0 z-10 -mx-1 px-1 py-1.5 bg-background/95 backdrop-blur-sm">
@@ -410,6 +411,7 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
                     )}
                   >
                     <div
+                      {...selectionGuard}
                       role={onMarkerSelect ? 'button' : undefined}
                       tabIndex={onMarkerSelect ? 0 : undefined}
                       aria-pressed={onMarkerSelect ? isActive : undefined}
@@ -421,11 +423,11 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
                           handleCardClick(originalIndex);
                         }
                       }}
-                      className={cn(onMarkerSelect && 'cursor-pointer')}
+                      className={cn(onMarkerSelect && 'cursor-pointer focus-visible:outline-primary')}
                     >
                       {/* 条目头部：原文段落锚点 (#M · ¶P) + 轻量语义标签 */}
                       <div className="flex flex-wrap items-center gap-2 mb-1.5">
-                        <span className="font-mono text-2xs tabular-nums text-muted-foreground/65 select-none">
+                        <span className="font-mono text-2xs tabular-nums text-muted-foreground select-none">
                           {anchorText}
                         </span>
                         {marker.type === 'err' ? (
@@ -448,22 +450,22 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
                       </div>
 
                       {/* 条目内容 */}
-                      <div className="space-y-1.5">
+                      <div className="essay-detail-body space-y-1.5">
                         <MarkerContent marker={marker} />
                         {marker.type === 'err' && suggestionText && (
                           <div className="flex flex-wrap items-center gap-1.5 text-xs">
                             <span className="text-muted-foreground/60">{t('essay_grading:annotation_card.suggestion')}</span>
                             <ArrowRight size={12} className="text-muted-foreground/40 shrink-0" />
-                            <span className="font-medium text-warning bg-warning/[0.08] px-1.5 py-0.5 rounded-sm">
-                              {suggestionText}
+                            <span className="min-w-0 max-w-full font-medium text-warning bg-warning/[0.08] px-1.5 py-0.5 rounded-sm">
+                              <EssayExcerpt text={suggestionText} />
                             </span>
                           </div>
                         )}
 
                         {/* 详细解释：无重复内嵌边框，依靠排版层级呼吸 */}
                         {explanation && (
-                          <div className="text-xs text-muted-foreground/80 leading-relaxed pt-0.5">
-                            {explanation}
+                          <div className="text-sm text-muted-foreground leading-relaxed pt-0.5">
+                            <EssayExcerpt text={explanation} />
                           </div>
                         )}
                       </div>
@@ -490,7 +492,7 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
                                 variant="ghost"
                                 size="sm"
                                 onClick={() => onUndoSuggestion(applyChange)}
-                                className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/65 hover:text-foreground hover:bg-[var(--interactive-hover)]')}
+                                className="gap-1 px-2 text-muted-foreground hover:text-foreground"
                               >
                                 <ArrowCounterClockwise size={12} />
                                 {t('essay_grading:markers.undo')}
@@ -502,7 +504,7 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
                             variant="ghost"
                             size="sm"
                             onClick={() => onApplySuggestion(applyChange)}
-                            className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-primary/85 hover:text-primary hover:bg-primary/10')}
+                            className="gap-1 px-2 bg-primary/10 text-primary hover:bg-primary/15"
                           >
                             <Check size={12} />
                             {t('essay_grading:markers.apply')}
@@ -514,7 +516,7 @@ export const SentenceDetailView: React.FC<SentenceDetailViewProps> = ({
                         size="sm"
                         data-testid="annotation-ask-ai"
                         onClick={handleAskAi}
-                        className={cn(coarseHitClassFor24, '!h-6 gap-1 px-2 text-xs text-muted-foreground/70 hover:text-primary hover:bg-primary/10')}
+                        className="gap-1 px-2 text-muted-foreground hover:text-primary hover:bg-primary/10"
                       >
                         <ChatCircleText size={12} />
                         {t('essay_grading:annotation_card.ask_ai', { defaultValue: '追问 AI' })}

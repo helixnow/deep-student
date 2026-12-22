@@ -196,7 +196,7 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
           onDirtyChange={onMaterialDirtyChange}
           onUpdated={onMaterialUpdated}
         />
-        <div className="prose prose-sm dark:prose-invert max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
+        <div tabIndex={-1} data-practice-prompt className="rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background prose prose-sm dark:prose-invert max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
           <QuestionContentBlock
             content={currentQuestion.content || currentQuestion.ocrText || t('editor.noContent')}
           />
@@ -275,7 +275,7 @@ export const QuestionEditorStage: React.FC<QuestionEditorStageProps> = ({
 
             {/* 内联快捷键提示（桌面端，按题型展示对应提示） */}
             {isDesktop && !isSmallScreen && (
-              <p className="text-center text-xs text-muted-foreground/60 select-none">
+              <p className="text-center text-xs text-muted-foreground select-none">
                 {submitResult
                   ? t('editor.inlineShortcutHintAfterSubmit')
                   : isChoiceQuestion

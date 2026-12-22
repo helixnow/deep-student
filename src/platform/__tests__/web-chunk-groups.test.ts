@@ -109,6 +109,18 @@ function reachable(graph: Record<string, ChunkInfo>, start: string): Set<string>
 }
 
 describe('WebUI app-shell chunk groups: strict downward-only DAG', () => {
+  it('shares the browser clipboard without evaluating the app before web bootstrap', async () => {
+    const clipboard = '/app/src/platform/browser-clipboard.ts';
+    const chunks = await chunkGraph({
+      '/app/web/client/entry.ts': `import { read } from '${clipboard}'; globalThis.boot(read); void import('/app/src/main.tsx');`,
+      '/app/src/main.tsx': `import { read } from '${clipboard}'; globalThis.mount(read);`,
+      [clipboard]: 'export const read = () => navigator.clipboard.readText();',
+    }, '/app/web/client/entry.ts', webShellChunks);
+    expect(chunks.entry.dynamicImports).toContain('app-main');
+    expect(reachable(chunks, 'entry')).not.toContain('app-main');
+    expect(reachable(chunks, 'app-main')).not.toContain('entry');
+  });
+
   it('app-main owns src/main.tsx and its static closure, so the boot path starts there', async () => {
     const chunks = await chunkGraph(webGraph, '/app/web/client/entry.ts', webShellChunks);
     expect(chunks['app-main']).toBeDefined();

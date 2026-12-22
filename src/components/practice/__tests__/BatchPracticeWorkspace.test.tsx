@@ -27,6 +27,7 @@ vi.mock('@/features/chat/components/renderers', () => ({
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: mocks.notify }));
 
 import BatchPracticeWorkspace from '../BatchPracticeWorkspace';
+import { takeSavedPractice } from '../practiceViewportHandoff';
 import PracticeRecords from '../PracticeRecords';
 import { readUngradedDraft } from '../ungradedDraft';
 import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
@@ -800,6 +801,13 @@ it('keeps answer and navigation shortcuts available with a side-by-side answer s
     expect(screen.getByRole('complementary', { name: '答题卡' })).toBeInTheDocument();
     fireEvent.keyDown(document.activeElement!, { key: 'b' });
     expect(screen.getByRole('radio', { name: 'Option beta' })).toBeChecked();
+    expect(screen.getByRole('radio', { name: 'Option beta' })).toHaveFocus();
+    expect(screen.getByText(i18n.t('practice:batch.inlineChoiceNavHint'))).toHaveTextContent('Esc');
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
+    expect(screen.getByText('First question')).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(document.activeElement).toHaveTextContent('First question');
+    expect(screen.getByRole('complementary', { name: '答题卡' })).toBeInTheDocument();
     fireEvent.keyDown(document.activeElement!, { key: 'ArrowRight' });
     await screen.findByText('Second question');
     const jump = () => screen.getByRole('button', { name: i18n.t('practice:answerSheet.jumpTo', { index: 1 }) });
@@ -1808,4 +1816,61 @@ it('offers missing answers at the end and confirms before submitting a completed
   fireEvent.click(screen.getByRole('button', { name: '检查并交卷' }));
   expect(await screen.findByRole('dialog')).toHaveTextContent('未答 0 题');
   expect(mocks.invoke.mock.calls.some(([command]) => command === 'qbank_submit_practice')).toBe(false);
+});
+
+it('lets a student return to a flagged question from submission without grading it', async () => {
+  const saved = { ...draft(), marked_ids: ['q2'] };
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return saved;
+    if (command === 'qbank_save_practice') return { ...saved, ...args.request, revision: 2 };
+  });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  fireEvent.click(screen.getByRole('button', { name: '交卷' }));
+  fireEvent.click(await screen.findByRole('button', { name: '回看第 2 题，未答' }));
+  await screen.findByText('Second question');
+  // The question can render before DsDialog finishes its exit animation.
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  expect(mocks.invoke.mock.calls.some(([command]) => command === 'qbank_submit_practice')).toBe(false);
+});
+
+it('waits for the previous host to finish saving before reading its draft', async () => {
+  const updated = { ...draft(), current_index: 1, answers: { q2: 'B' }, marked_ids: ['q2'] };
+  mocks.invoke.mockImplementation(async command => command === 'qbank_get_practice' ? updated : undefined);
+  let resolve!: (saved: boolean) => void;
+  const pending = new Promise<boolean>(done => { resolve = done; });
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} resumeReady={pending} />);
+  expect(mocks.invoke.mock.calls.some(([command]) => command === 'qbank_get_practice')).toBe(false);
+  await act(async () => resolve(true));
+  await screen.findByText('Second question');
+  expect(screen.getByRole('radio', { name: 'Option beta' })).toBeChecked();
+  expect(screen.getByRole('button', { name: '标记待查' })).toHaveAttribute('aria-pressed', 'true');
+  fireEvent.click(screen.getByRole('button', { name: '交卷' }));
+  expect(await screen.findByRole('button', { name: '回看第 2 题，已答' })).toBeInTheDocument();
+});
+
+it('does not silently show an older saved answer when the previous host failed to flush', async () => {
+  render(<BatchPracticeWorkspace practiceId="draft1" onBack={vi.fn()} resumeReady={Promise.resolve(false)} />);
+  await screen.findByText('保存失败');
+  expect(mocks.invoke.mock.calls.some(([command]) => command === 'qbank_get_practice')).toBe(false);
+});
+
+it('does not revive the last draft after a normal close or across banks', async () => {
+  mocks.invoke.mockImplementation(async command => command === 'qbank_get_practice' ? draft() : undefined);
+  try {
+    vi.stubGlobal('innerWidth', 1280);
+    const open = () => render(<BatchPracticeWorkspace viewportScope="bank-1" practiceId="draft1" onBack={vi.fn()} />);
+    const original = open();
+    await screen.findByText('First question');
+    original.unmount();
+    expect(takeSavedPractice('bank-1')).toBeNull();
+    const again = open();
+    await screen.findByText('First question');
+    vi.stubGlobal('innerWidth', 390);
+    again.unmount();
+    expect(takeSavedPractice('bank-2')).toBeNull();
+    expect(takeSavedPractice('bank-1')).toBeNull();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

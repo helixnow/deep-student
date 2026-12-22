@@ -9,12 +9,15 @@
 
 import type { GradeCode } from './types';
 import type { ErrorType } from './markerTypes';
+import { reconcileMarkersWithOriginal } from './reconcileAnnotatedMarkers';
 
 export type MarkerType = 'del' | 'ins' | 'replace' | 'note' | 'good' | 'err' | 'text' | 'pending';
 
 export interface StreamingMarker {
   type: MarkerType;
   content: string;
+  /** 仅普通文本保留清理 Markdown 前的值，供提交稿逐字核验，不直接用作显示或写回。 */
+  verbatimText?: string;
   // del
   reason?: string;
   // replace
@@ -771,11 +774,11 @@ function decorateMarker(marker: StreamingMarker, codeBlocks: Map<string, string>
   const cached = decoratedMarkerCache.get(marker);
   if (cached) return cached;
 
-  let content = restorePlaceholdersInText(marker.content, codeBlocks);
-  if (marker.type === 'text') {
-    content = cleanMarkdownSyntax(content);
-  }
-  const decorated = content === marker.content ? marker : { ...marker, content };
+  const literal = restorePlaceholdersInText(marker.content, codeBlocks);
+  const content = marker.type === 'text' ? cleanMarkdownSyntax(literal) : literal;
+  const decorated = content !== literal
+    ? { ...marker, content, verbatimText: literal }
+    : content === marker.content ? marker : { ...marker, content };
   decoratedMarkerCache.set(marker, decorated);
   return decorated;
 }
@@ -807,6 +810,14 @@ export function parseStreamingContent(text: string, isComplete: boolean): Stream
   const result = doParseStreamingContent(text, isComplete);
   lastParseCache = { text, isComplete, result };
   return result;
+}
+
+/** 总览与逐句视图共用同一份校验结果，保留原始解析缓存供其他提交稿复用。 */
+export function parseGradingResult(text: string, isComplete: boolean, originalText?: string | null): StreamingParseResult {
+  const parsed = parseStreamingContent(text, isComplete);
+  if (!isComplete || !originalText?.trim()) return parsed;
+  const markers = reconcileMarkersWithOriginal(parsed.markers, originalText);
+  return markers === parsed.markers ? parsed : { ...parsed, markers };
 }
 
 function doParseStreamingContent(text: string, isComplete: boolean): StreamingParseResult {

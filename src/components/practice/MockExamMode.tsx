@@ -17,7 +17,8 @@ import { Progress } from '@/components/ui/shad/Progress';
 import { Badge } from '@/components/ui/shad/Badge';
 import { Input } from '@/components/ui/shad/Input';
 import { Label } from '@/components/ui/shad/Label';
-import { Switch } from '@/components/ui/shad/Switch';
+import { Checkbox } from '@/components/ui/shad/Checkbox';
+import type { QuestionBankStats } from '@/api/questionBankApi';
 import {
   FileText,
   Clock,
@@ -78,6 +79,7 @@ function normalizeScoreCardTypeKey(rawType: string): string {
 }
 
 interface MockExamModeProps {
+  stats?: Pick<QuestionBankStats, 'total' | 'review'> | null;
   examId: string;
   onStart?: (session: MockExamSession) => void;
   onSubmit?: (scoreCard: MockExamScoreCard) => void;
@@ -111,6 +113,7 @@ const SCORE_RING_CIRCUMFERENCE = 2 * Math.PI * SCORE_RING_RADIUS;
 
 export const MockExamMode: React.FC<MockExamModeProps> = ({
   examId,
+  stats,
   onStart,
   onSubmit,
   currentQuestionId,
@@ -269,6 +272,11 @@ export const MockExamMode: React.FC<MockExamModeProps> = ({
     return Math.max(typeCount, diffCount, totalCount);
   }, [typeDistribution, difficultyDistribution, totalCount, totalCountTouched]);
   
+  // This is a preflight estimate. The generated session remains authoritative.
+  const available = stats ? Math.max(0, stats.total - (includeMistakes ? 0 : stats.review)) : null;
+  const shortfall = available !== null && available < configuredCount;
+  const fieldId = React.useId();
+
   // 更新题型配比
   const handleTypeChange = useCallback((key: string, value: number) => {
     setTypeDistribution((prev) => ({
@@ -527,8 +535,9 @@ export const MockExamMode: React.FC<MockExamModeProps> = ({
           {/* 基本配置 */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-2">
-              <Label>{t('mockExam.duration')}</Label>
+              <Label htmlFor={fieldId + '-duration'}>{t('mockExam.duration')}</Label>
               <Input
+                id={fieldId + '-duration'}
                 type="number"
                 min={10}
                 max={180}
@@ -546,12 +555,12 @@ export const MockExamMode: React.FC<MockExamModeProps> = ({
                   setDurationMinutes(next);
                   setDurationDraft(String(next));
                 }}
-                className="[@media(pointer:coarse)]:text-[16px]"
-/>
+              />
             </div>
             <div className="space-y-2">
-              <Label>{t('mockExam.totalCount')}</Label>
+              <Label htmlFor={fieldId + '-totalCount'}>{t('mockExam.totalCount')}</Label>
               <Input
+                id={fieldId + '-totalCount'}
                 type="number"
                 min={1}
                 max={100}
@@ -571,77 +580,85 @@ export const MockExamMode: React.FC<MockExamModeProps> = ({
                   setTotalCount(next);
                   setTotalCountDraft(String(next));
                 }}
-                className="[@media(pointer:coarse)]:text-[16px]"
-/>
+              />
             </div>
           </div>
           
-          {/* 开关选项 */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <Label>{t('mockExam.shuffle')}</Label>
-              <Switch checked={shuffle} onCheckedChange={setShuffle} />
-            </div>
-            <div className="flex items-center justify-between">
-              <Label>{t('mockExam.includeMistakes')}</Label>
-              <Switch checked={includeMistakes} onCheckedChange={setIncludeMistakes} />
-            </div>
+          {/* These are choices for the next exam, not persistent settings. */}
+          <div className="flex flex-wrap gap-x-6">
+            <label className="flex min-h-[var(--touch-target-size)] cursor-pointer items-center gap-2 text-sm">
+              <Checkbox checked={shuffle} onCheckedChange={v => setShuffle(v === true)} />
+              {t('mockExam.shuffle')}
+            </label>
+            <label className="flex min-h-[var(--touch-target-size)] cursor-pointer items-center gap-2 text-sm">
+              <Checkbox checked={includeMistakes} onCheckedChange={v => setIncludeMistakes(v === true)} />
+              {t('mockExam.includeMistakes')}
+            </label>
           </div>
-          
-          {/* 题型配比 */}
-          <div className="space-y-3">
-            <Label className="flex items-center gap-1">
-              <GearSix size={16} />
-              {t('mockExam.typeDistribution')}
-              <span className="text-muted-foreground text-xs">{t('mockExam.optional')}</span>
-            </Label>
-            {/* 出题数 = max(题型配比和, 难度配比和, 总题数)，配比拉大会覆盖总题数 */}
-            <p className="text-xs text-muted-foreground">{t('mockExam.distributionHint')}</p>
-            <div className="space-y-1.5">
-              {QUESTION_TYPE_KEYS.map((key) => (
-                <CountStepperRow
-                  key={key}
-                  label={t(`questionType.${key}`)}
-                  value={typeDistribution[key] || 0}
-                  onChange={(value) => handleTypeChange(key, value)}
-                  max={100}
-/>
-              ))}
-            </div>
-          </div>
-          
-          {/* 难度配比 */}
-          <div className="space-y-3">
-            <Label className="flex items-center gap-1">
-              <Target size={16} />
-              {t('mockExam.difficultyDistribution')}
-              <span className="text-muted-foreground text-xs">{t('mockExam.optional')}</span>
-            </Label>
-            <div className="space-y-1.5">
-              {DIFFICULTY_KEYS.map(({ key, color }) => (
-                <CountStepperRow
-                  key={key}
-                  label={t(`difficultyLevel.${key}`)}
-                  labelClassName={color}
-                  value={difficultyDistribution[key] || 0}
-                  onChange={(value) => handleDifficultyChange(key, value)}
-                  max={100}
-/>
-              ))}
-            </div>
+          <div role="status" className="space-y-1.5 rounded-xl border border-border/60 bg-muted/30 px-4 py-3 text-sm">
+            <p className="font-medium tabular-nums">
+              {t('mockExam.configuredCount')} {configuredCount} {t('mockExam.questions')} · {durationMinutes} {t('mockExam.minutes')}
+            </p>
+            {shortfall && (
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {available === 0
+                  ? t('mockExam.noEligible')
+                  : t('mockExam.shortfall', { count: available, minutes: durationMinutes })}
+              </p>
+            )}
           </div>
 
-          {/* 实际出题数摘要 */}
-          <div className="text-sm text-muted-foreground">
-            {t('mockExam.configuredCount')}{' '}
-            <span className="font-medium text-foreground tabular-nums">{configuredCount}</span>{' '}
-            {t('mockExam.questions')}
-          </div>
-          
+          <details className="space-y-5">
+            <summary className="min-h-[var(--touch-target-size)] cursor-pointer rounded-lg py-3 text-sm font-medium text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+              {t('mockExam.adjustDistribution')}
+            </summary>
+            {/* 题型配比 */}
+            <div className="space-y-3">
+              <Label className="flex items-center gap-1">
+                <GearSix size={16} />
+                {t('mockExam.typeDistribution')}
+                <span className="text-muted-foreground text-xs">{t('mockExam.optional')}</span>
+              </Label>
+              {/* 出题数 = max(题型配比和, 难度配比和, 总题数)，配比拉大会覆盖总题数 */}
+              <p className="text-xs text-muted-foreground">{t('mockExam.distributionHint')}</p>
+              <div className="space-y-1.5">
+                {QUESTION_TYPE_KEYS.map((key) => (
+                  <CountStepperRow
+                    key={key}
+                    label={t(`questionType.${key}`)}
+                    value={typeDistribution[key] || 0}
+                    onChange={(value) => handleTypeChange(key, value)}
+                    max={100}
+                  />
+                ))}
+              </div>
+            </div>
+
+            {/* 难度配比 */}
+            <div className="space-y-3">
+              <Label className="flex items-center gap-1">
+                <Target size={16} />
+                {t('mockExam.difficultyDistribution')}
+                <span className="text-muted-foreground text-xs">{t('mockExam.optional')}</span>
+              </Label>
+              <div className="space-y-1.5">
+                {DIFFICULTY_KEYS.map(({ key, color }) => (
+                  <CountStepperRow
+                    key={key}
+                    label={t(`difficultyLevel.${key}`)}
+                    labelClassName={color}
+                    value={difficultyDistribution[key] || 0}
+                    onChange={(value) => handleDifficultyChange(key, value)}
+                    max={100}
+                  />
+                ))}
+              </div>
+            </div>
+          </details>
           <DsButton
             onClick={handleStart}
-            disabled={isLoadingPractice}
-            className="w-full [@media(pointer:coarse)]:!min-h-11"
+            disabled={isLoadingPractice || available === 0}
+            className="w-full min-h-[var(--touch-target-size)] bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary"
           >
             {isLoadingPractice ? (
               <>
@@ -651,7 +668,7 @@ export const MockExamMode: React.FC<MockExamModeProps> = ({
             ) : (
               <>
                 <Play size={16} className="mr-2" />
-                {t('mockExam.start')}
+                {shortfall && available ? t('mockExam.startAvailable', { count: available }) : t('mockExam.start')}
               </>
             )}
           </DsButton>

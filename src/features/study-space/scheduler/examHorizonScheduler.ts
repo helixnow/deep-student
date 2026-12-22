@@ -1192,6 +1192,12 @@ export function runExamHorizonTriage(input: ExamHorizonTriageInput): ExamHorizon
     currentRetrievability,
     totalActiveItems,
     selectedSprintCount: interleavedItems.length,
+    selectedNewCardCount: interleavedItems.length - selectedDueCount,
+    selectedByKind: {
+      cards: interleavedItems.filter((item) => item.kind === 'fsrs_card').length,
+      mistakes: interleavedItems.filter((item) => item.kind === 'mistake_question').length,
+      mindmap: interleavedItems.filter((item) => item.kind === 'mindmap_cloze').length,
+    },
     estimatedSprintMinutes,
     estimatedSprintSeconds,
     deferredBacklogCount,

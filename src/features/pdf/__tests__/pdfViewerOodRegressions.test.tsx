@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dstu } from '@/dstu';
 import { cancelPdfProcessing, getPdfProcessingStatus, retryPdfProcessing, startPdfProcessing } from '@/api/vfsPdfProcessingApi';
 import { usePdfProcessingStore } from '../stores/pdfProcessingStore';
-import { pdfViewStateKey, savePdfViewState } from '../pdfViewState';
+import { loadPdfViewState, pdfViewStateKey, savePdfViewState } from '../pdfViewState';
 import { addTypedEventListener, dispatchTypedEvent } from '@/events';
 import { usePdfPageRefs } from '@/features/chat/components/input-bar/usePdfPageRefs';
 import type { PdfPageRefTarget } from '@/features/chat/components/input-bar/pdfPageRefRouting';
@@ -1242,6 +1242,62 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
       // Click Done exits highlight mode cleanly
       fireEvent.click(screen.getByRole('button', { name: 'Done' }));
       expect(screen.queryByTestId('pdf-highlight-mode-bar')).toBeNull();
+    });
+
+    it.each(['back', 'command'])('cancels a deferred query replay after another %s navigation', async (action) => {
+      mockState.documentBehavior.pageTexts.set(8, '27.3 table and 41.0 in the text');
+      mockState.virtualItemCount = 8;
+      const onPageChange = vi.fn();
+      let jumpToPage: (index: number) => void;
+      const { container } = render(<EnhancedPdfViewer url="paper.pdf" onPageChange={onPageChange}
+        onRegisterCommands={commands => { jumpToPage = commands.jumpToPage; }} />);
+      await waitFor(() => expect(mockState.pageRenderLog.length).toBeGreaterThan(0));
+      fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+      const search = screen.getByRole('searchbox');
+      for (const word of ['27.3', '41.0']) {
+        fireEvent.change(search, { target: { value: word } });
+        fireEvent.keyDown(search, { key: 'Enter' });
+        await waitFor(() => expect(container.querySelector('.ds-search-mark--current')).toHaveTextContent(word));
+      }
+      const step = (index: number) => fireEvent.click(container.querySelectorAll('.ds-search-history-step')[index]);
+      step(0);
+      expect(search).toHaveValue('27.3');
+      if (action === 'back') step(0);
+      else act(() => jumpToPage(10));
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 320)); });
+      expect(onPageChange).toHaveBeenLastCalledWith(action === 'back' ? 0 : 10);
+      if (action === 'back') {
+        for (const word of ['27.3', '41.0']) {
+          step(1);
+          await waitFor(() => expect(container.querySelector('.ds-search-mark--current')).toHaveTextContent(word));
+        }
+      }
+    });
+
+    it('inherits zoom for a new file and restores the previous custom scale after explicit fit width', async () => {
+      const a = '/tb_zoom_A';
+      const b = '/tb_zoom_B';
+      const view = (resourcePath: string) =>
+        <EnhancedPdfViewer url={resourcePath + '.pdf'} resourcePath={resourcePath} defaultScale="PageWidth" />;
+      savePdfViewState(a, { zoomMode: 'custom', scale: 1.5, page: 8 });
+      try {
+        const { container, rerender } = render(view(a));
+        const readout = () => container.querySelector('.ds-zoom-readout')?.textContent;
+        await waitFor(() => expect(mockState.pageRenderLog.length).toBeGreaterThan(0));
+        const initial = readout();
+        rerender(view(b));
+        await act(async () => {});
+        expect(readout()).toBe(initial);
+        fireEvent.click(screen.getByTitle(enPdfLocale.toolbar.zoom_level));
+        fireEvent.click(screen.getByText(enPdfLocale.toolbar.fit_width));
+        await waitFor(() => expect(loadPdfViewState(b).zoomMode).toBe('fitWidth'));
+        rerender(view(a));
+        await act(async () => {});
+        expect(readout()).toBe(initial);
+        expect(loadPdfViewState(a)).toMatchObject({ zoomMode: 'custom', scale: 1.5, page: 8 });
+      } finally {
+        [a, b].forEach(key => localStorage.removeItem(pdfViewStateKey(key)));
+      }
     });
 
     it('advances search results 1-by-1 on Enter and Next without changing customTextRenderer identity', async () => {

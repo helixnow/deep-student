@@ -220,12 +220,45 @@ describe('GlobalPomodoroWidget & Pomodoro settings backend sync', () => {
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '49');
   });
 
+  it('opens the mini menu only once on a double click and returns focus to More', async () => {
+    await openMini();
+    fireEvent.click(screen.getByLabelText('pomodoro.controls.more'), { detail: 1 });
+    const back = screen.getByLabelText(/^(返回|Back|common:back)$/);
+    expect(back).toHaveFocus();
+    fireEvent.click(back, { detail: 2 });
+    expect(back).toBeInTheDocument();
+    expect(screen.getByLabelText('pomodoro.miniWindow.unpin')).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(back, { detail: 1 });
+    expect(screen.getByLabelText('pomodoro.controls.more')).toHaveFocus();
+    expect(mocks.emit.mock.calls.some(([name]) => name === EVT_MINI_COMMAND)).toBe(false);
+  });
+
+  it('keeps the same mini controls across a minute and cancels stop on a task change', async () => {
+    usePomodoroStore.setState({ sessionCountUp: true, status: 'running', phaseStartedAt: Date.now() - 59_000, timeLeft: 59 });
+    await openMini();
+    const more = screen.getByLabelText('pomodoro.controls.more');
+    expect(screen.queryByLabelText('pomodoro.controls.finish')).toBeNull();
+    fireEvent.click(more);
+    const finish = screen.getByLabelText('pomodoro.controls.finish');
+    expect(finish).toBeDisabled();
+    act(() => usePomodoroStore.setState({ timeLeft: 60 }));
+    expect(screen.getByLabelText('pomodoro.controls.finish')).toBe(finish);
+    expect(finish).toBeEnabled();
+    fireEvent.click(screen.getByLabelText('pomodoro.controls.stop'));
+    expect(screen.getByText('pomodoro.controls.abandon')).toBeVisible();
+    act(() => usePomodoroStore.setState({ currentTaskId: 'other', currentTaskTitle: 'History' }));
+    expect(screen.queryByText('pomodoro.controls.abandon')).toBeNull();
+    expect(screen.getByLabelText('pomodoro.controls.more')).toBeVisible();
+    expect(mocks.emit.mock.calls.some(([name]) => name === EVT_MINI_COMMAND)).toBe(false);
+  });
+
   it('accepts one stopwatch finish and ignores repeated finish commands during the break', async () => {
     usePomodoroStore.setState({
       sessionCountUp: true, status: 'running', phaseStartedAt: Date.now() - 75_000,
       timeLeft: 75, currentTaskId: null,
     });
     await openMini();
+    fireEvent.click(screen.getByLabelText('pomodoro.controls.more'));
     fireEvent.click(screen.getByLabelText('pomodoro.controls.finish'));
     const finish = mocks.emit.mock.calls.find(([name]) => name === EVT_MINI_COMMAND)?.[1];
     await act(async () => {

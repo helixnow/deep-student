@@ -1,3 +1,4 @@
+import { clockLayout } from '../utils/clockLayout';
 import React, { useEffect, useRef, useState, useCallback, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -100,6 +101,7 @@ function broadcastCurrentPhase(): void {
     strictMode: s.settings.strictMode,
     progress: phaseProgress(s.mode, s.timeLeft, countUp, s.settings, s.phaseExtraSeconds, s.sessionDuration),
     countUp,
+    plannedSeconds: s.sessionDuration == null ? undefined : s.sessionDuration + s.phaseExtraSeconds,
     phaseKey: miniPhaseKey(s),
   });
 }
@@ -582,6 +584,7 @@ export const GlobalPomodoroWidget: React.FC<GlobalPomodoroWidgetProps> = ({
                   'flex-shrink-0 font-mono text-sm font-medium tabular-nums tracking-wider transition-colors duration-200 motion-reduce:transition-none',
                   status === 'running' ? 'text-foreground' : 'text-muted-foreground',
                 )}
+                style={clockLayout((sessionDuration ?? settings.workDuration) + phaseExtraSeconds, mode === 'work' && countUpWork)}
               >
                 {formatTime(timeLeft)}
               </span>

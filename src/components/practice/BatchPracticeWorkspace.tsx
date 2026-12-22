@@ -35,6 +35,7 @@ import {
   normalizeQuestionImageRole,
   parseImageAnswerEnvelope,
 } from '@/api/questionBankApi';
+import { isMobileHost, offerSavedPractice } from './practiceViewportHandoff';
 import { PracticeAnswerInput } from './PracticeAnswerInput';
 import { matchesPracticeSource } from '@/services/practice/practiceSource';
 import { saveQuestionMetadata } from '@/services/practice/questionMetadata';
@@ -182,6 +183,9 @@ const FEEDBACK_TABLE_CLASSES =
 
 export interface BatchPracticeWorkspaceProps {
   request?: CreatePracticeRequest;
+  /** Only an active question-bank host can resume a saved draft after a viewport switch. */
+  viewportScope?: string;
+  resumeReady?: Promise<boolean>;
   practiceId?: string;
   submitted?: boolean;
   onBack: () => void;
@@ -197,6 +201,8 @@ export interface BatchPracticeWorkspaceProps {
 
 export default function BatchPracticeWorkspace({
   request,
+  viewportScope,
+  resumeReady,
   practiceId,
   submitted,
   onBack,
@@ -309,6 +315,8 @@ export default function BatchPracticeWorkspace({
     pendingCount: number;
   } | null>(null);
   const mounted = useRef(true);
+  const activeHost = useRef(isActive);
+  activeHost.current = isActive;
   const callbackRef = useRef(onChanged);
   callbackRef.current = onChanged;
   const dirtyCallbackRef = useRef(onDirtyChange);
@@ -432,6 +440,7 @@ export default function BatchPracticeWorkspace({
 
   useEffect(() => {
     mounted.current = true;
+    const sourceMobile = isMobileHost();
     onFlushReady?.(async () => {
       if (submitRef.current || busyRef.current || navigatingRef.current) throw new Error(t('batch.busy'));
       if (!await flushForExit()) throw new Error(t('batch.unsavedAfterSubmit'));
@@ -442,9 +451,16 @@ export default function BatchPracticeWorkspace({
       pendingExit.current?.(false);
       pendingExit.current = null;
       onFlushReady?.(null);
-      void flush().catch(() => {});
+      // A timer tick alone marks a draft dirty. Hand off the existing flush,
+      // so the replacement host cannot read an older answer or index.
+      const loaded = draftRef.current;
+      const ready = flush().then(() => true, () => false);
+      if (viewportScope && !readOnly && activeHost.current !== false && loaded && !uploadingRef.current
+          && !navigatingRef.current && !submitRef.current && !busyRef.current) {
+        offerSavedPractice(viewportScope, loaded.id, sourceMobile, ready);
+      }
     };
-  }, [flush, flushForExit, onFlushReady, t]);
+  }, [flush, flushForExit, onFlushReady, t, viewportScope, readOnly]);
 
   const installPaper = useCallback((paper: PracticeDraft | PracticeAttempt) => {
     const isResult = 'submitted_at' in paper;
@@ -485,6 +501,10 @@ export default function BatchPracticeWorkspace({
       try {
         if (readOnly && !submitted) throw new Error(translate('batch.readOnly'));
         if (!id) throw new Error(translate('batch.noQuestions'));
+        if (resumeReady) {
+          if (!await resumeReady) throw new Error(translate('batch.save.error'));
+          if (cancelled) return;
+        }
         const paper = submitted ? await practiceApi.getAttempt(id) : await openPractice(initialRequest ?? id);
         if (!cancelled) installPaper(paper);
         void practiceApi.resumeGrading().catch(() => {});
@@ -498,7 +518,7 @@ export default function BatchPracticeWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [id, submitted, installPaper, readOnly]);
+  }, [id, submitted, installPaper, readOnly, resumeReady]);
 
   // Polls, notifications and the initial read can finish out of order. Accept a
   // successful response until a newer one lands, even with a slow polling loop.
@@ -728,6 +748,7 @@ export default function BatchPracticeWorkspace({
     listener: event => {
       if (!sheetOpen || confirmOpen || isActive === false || !(event instanceof KeyboardEvent)
           || event.key !== 'Escape' || event.defaultPrevented || event.isComposing
+          || (event.target instanceof HTMLInputElement && event.target.hasAttribute('data-practice-option'))
           || isKeyEventFromOtherModal(event, rootRef.current)
           || document.querySelector('[role="menu"][data-state="open"]')) return;
       event.preventDefault();
@@ -1702,8 +1723,8 @@ export default function BatchPracticeWorkspace({
                     })
                   }
                   className={cn(
-                    '!h-9 sm:!h-7 !px-2 text-xs',
-                    marked.includes(question.id) ? 'text-warning' : 'text-muted-foreground hover:text-foreground',
+                    'min-h-[var(--touch-target-size)] lg:min-h-8 !px-2 text-xs',
+                    marked.includes(question.id) ? 'bg-warning/10 text-warning hover:bg-warning/15 hover:text-warning' : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
                   <BookmarkSimple
@@ -1717,7 +1738,7 @@ export default function BatchPracticeWorkspace({
             {!!question.materials?.length && (
               <QuestionMaterialView materials={question.materials} canRevealAnswer={hasSubmittedAttempt} />
             )}
-            <div ref={questionRef} tabIndex={-1} className="w-full min-w-0 max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
+            <div ref={questionRef} data-practice-prompt tabIndex={-1} className="rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background w-full min-w-0 max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
               <MarkdownRenderer content={question.content} />
             </div>
             <QuestionImagesSection
@@ -1789,6 +1810,7 @@ export default function BatchPracticeWorkspace({
           {!attempt ? (
               <>
                 <fieldset
+                  className="w-full min-w-0"
                   disabled={busy || uploading || navigating || Boolean(draft?.deadline && Date.parse(draft.deadline) <= tick)}
                 >
                   <PracticeAnswerInput
@@ -2329,8 +2351,10 @@ export default function BatchPracticeWorkspace({
               {position + 1} / {filteredIndices.length}
             </span>
             {!isSmallScreen && (
-              <span className="hidden lg:inline text-2xs text-muted-foreground/60">
-                {attempt || atEnd ? t('batch.inlineReviewNavHint') : t('batch.inlineNavHint')}
+              <span className="hidden text-center text-xs text-muted-foreground md:inline">
+                {shortcutOptions.actions.selectOption || shortcutOptions.actions.selectTrueFalse
+                  ? t('batch.inlineChoiceNavHint')
+                  : attempt || atEnd ? t('batch.inlineReviewNavHint') : t('batch.inlineNavHint')}
               </span>
             )}
           </div>
@@ -2340,11 +2364,11 @@ export default function BatchPracticeWorkspace({
             </DsButton>
           ) : (
             <DsButton
-              variant="ghost"
+              variant="primary"
               size="sm"
               disabled={busy || uploading || navigating || (!draft && nextIndex == null)}
               onClick={advance}
-              className="min-h-11 bg-primary/[0.08] px-3 text-primary hover:bg-primary/[0.14] hover:text-primary sm:min-h-9"
+              className="min-h-[var(--touch-target-size)] bg-primary/10 px-4 text-primary hover:bg-primary/15 hover:text-primary lg:min-h-9"
             >
               {atEnd ? t(missingTarget != null ? 'batch.fillMissing' : 'batch.checkSubmission') : t('editor.nextQuestion')}
               <ArrowRight size={15} />
@@ -2492,6 +2516,33 @@ export default function BatchPracticeWorkspace({
           <p className={cn('mt-2 text-sm', firstUnansweredIndex >= 0 ? 'text-warning' : 'text-muted-foreground')}>
             {t('batch.unansweredCount', { count: unansweredCount })}
           </p>
+          {marked.length > 0 && (
+            <div className="mt-4 space-y-2">
+              <p className="flex items-center gap-1.5 text-sm text-foreground">
+                <BookmarkSimple aria-hidden="true" size={15} weight="fill" className="text-warning" />
+                {t('batch.markedCount', { count: marked.length })}
+              </p>
+              <div className="flex max-h-40 flex-wrap gap-2 overflow-y-auto p-1">
+                {questions.map((q, i) => marked.includes(q.id) && (
+                  <DsButton
+                    key={q.id}
+                    variant="outline"
+                    size="sm"
+                    className="min-h-[var(--touch-target-size)] min-w-[var(--touch-target-size)] bg-muted/50 tabular-nums"
+                    disabled={busy || uploading || navigating}
+                    aria-label={t(hasAnswer(answers[q.id]) ? 'batch.revisitAnswered' : 'batch.revisitUnanswered', { index: i + 1 })}
+                    onClick={() => {
+                      setConfirmOpen(false);
+                      void navigate(i);
+                    }}
+                  >
+                    {i + 1}
+                    {!hasAnswer(answers[q.id]) && <span className="text-warning">{t('mockExam.unanswered')}</span>}
+                  </DsButton>
+                ))}
+              </div>
+            </div>
+          )}
         </DsDialogBody>
         <DsDialogFooter>
           <DsButton variant="ghost" onClick={() => setConfirmOpen(false)}>

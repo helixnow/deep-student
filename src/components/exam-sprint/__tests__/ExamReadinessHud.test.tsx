@@ -1,5 +1,5 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { resetCtInvokeHandlers, setCtInvokeHandlers } from '../../../../tests/ct/mocks/tauri-core-mock';
 import zhReview from '../../../locales/zh-CN/review.json';
@@ -7,9 +7,12 @@ import enReview from '../../../locales/en-US/review.json';
 import { ExamReadinessHud } from '../ExamReadinessHud';
 import {
   getSprintLauncherSnapshot,
+  refreshSprintReadiness,
   resetSprintLauncherStoreForTest,
   setSprintReadinessForTest,
 } from '../sprintLauncherStore';
+import { getLocalSprintDateKey, getSprintCheckpointStorageKey } from '../sprintCheckpointStorage';
+import { sanitizeExamReadinessSnapshot } from '../sprintBridge';
 import type { ExamReadinessSnapshot } from '../sprintContracts';
 
 const EMOJI_RE = /[\p{Extended_Pictographic}]/u;
@@ -217,6 +220,153 @@ describe('ExamReadinessHud', () => {
     });
     fireEvent.click(idleCta);
     expect(getSprintLauncherSnapshot().isOpen).toBe(false);
+  });
+
+  const exam = buildHudReadiness({
+    daysUntilExam: 1,
+    newIntakeFrozen: true,
+    selectedSprintCount: 47,
+    selectedByKind: { cards: 37, mistakes: 10, mindmap: 0 },
+    deferredBacklogCount: 13,
+    estimatedSprintMinutes: 15,
+    breakdown: { fsrsDueCount: 50, fsrsNewCount: 0, mistakeDueCount: 10, mindmapWeakCount: 0 },
+  });
+  const config = {
+    spaceId: exam.spaceId, rootFolderId: null, defaultDeckId: null, examDate: exam.examDate,
+    sprintBudgetMinutes: 15, baseTargetRetention: 0.88, dayRolloverHour: 4,
+  };
+  const shorter = {
+    ...exam,
+    selectedSprintCount: 29,
+    selectedByKind: { cards: 21, mistakes: 8, mindmap: 0 },
+    deferredBacklogCount: 31,
+    estimatedSprintMinutes: 10,
+  };
+
+  it('keeps the due backlog visible during the freeze and previews only the selected round', async () => {
+    const calls: unknown[] = [];
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        calls.push(payload);
+        return shorter;
+      },
+    });
+    setSprintReadinessForTest(exam, config);
+    render(<ExamReadinessHud variant="mobile-banner" />);
+    expect(screen.getByTestId('hud-mobile-breakdown')).toHaveTextContent('暂停普通新卡');
+    expect(screen.getByTestId('hud-mobile-deferred')).toHaveTextContent('13');
+    fireEvent.click(screen.getByRole('button', { name: '10 分钟' }));
+    await waitFor(() => expect(screen.getByTestId('hud-mobile-deferred')).toHaveTextContent('31'));
+    expect(screen.getByTestId('sprint-selection')).toHaveTextContent('21 / 50');
+    expect(calls).toEqual([expect.objectContaining({
+      method: 'getExamReadiness',
+      args: [expect.objectContaining({ spaceId: exam.spaceId, sprintBudgetMinutesOverride: 10 })],
+    })]);
+    fireEvent.click(screen.getByTestId('hud-mobile-sprint-cta'));
+    expect(getSprintLauncherSnapshot().launchOptions?.sprintBudgetMinutesOverride).toBe(10);
+    expect(getSprintLauncherSnapshot().config?.sprintBudgetMinutes).toBe(15);
+  });
+
+  it('ignores a stale preview after returning to the original budget', async () => {
+    let resolve!: (value: ExamReadinessSnapshot) => void;
+    const response = new Promise<ExamReadinessSnapshot>((done) => { resolve = done; });
+    setCtInvokeHandlers({ 'plugin:host|call': async () => response });
+    setSprintReadinessForTest(exam, config);
+    render(<ExamReadinessHud variant="mobile-banner" />);
+    fireEvent.click(screen.getByRole('button', { name: '10 分钟' }));
+    expect(screen.getByTestId('hud-mobile-sprint-cta')).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '15 分钟' }));
+    await act(async () => { resolve(shorter); await response; });
+    expect(screen.getByTestId('hud-mobile-deferred')).toHaveTextContent('13');
+    fireEvent.click(screen.getByTestId('hud-mobile-sprint-cta'));
+    expect(getSprintLauncherSnapshot().launchOptions?.sprintBudgetMinutesOverride).toBeNull();
+  });
+
+  it('falls back to totals when the host omits a selection or returns inconsistent counts', () => {
+    for (const selectedByKind of [undefined, { cards: 38, mistakes: 10, mindmap: 0 },
+      { cards: 37.1, mistakes: 10, mindmap: 0 }, { cards: 38, mistakes: 10, mindmap: -1 }]) {
+      const parsed = sanitizeExamReadinessSnapshot({ ...exam, selectedByKind });
+      expect(parsed?.selectedByKind).toBeUndefined();
+      expect(parsed?.selectedSprintCount).toBe(47);
+    }
+    setSprintReadinessForTest({ ...exam, selectedByKind: undefined }, { ...config, sprintBudgetMinutes: 5 });
+    render(<ExamReadinessHud variant="mobile-banner" />);
+    expect(screen.queryByTestId('sprint-selection')).toBeNull();
+    expect(screen.queryByRole('group', { name: '本轮时长' })).toBeNull();
+    expect(screen.getByTestId('hud-mobile-deferred')).toHaveTextContent('47');
+    expect(screen.getByTestId('hud-mobile-breakdown')).toHaveTextContent('暂停普通新卡');
+  });
+
+  it('preserves the chosen budget across same-scope snapshots but requests fresh counts', async () => {
+    let calls = 0;
+    setCtInvokeHandlers({
+      'plugin:host|call': async () => {
+        calls += 1;
+        return calls === 1 ? shorter : { ...shorter, deferredBacklogCount: 27 };
+      },
+    });
+    setSprintReadinessForTest(exam, config);
+    render(<ExamReadinessHud variant="mobile-banner" />);
+    fireEvent.click(screen.getByRole('button', { name: '10 分钟' }));
+    await waitFor(() => expect(screen.getByTestId('hud-mobile-deferred')).toHaveTextContent('31'));
+    act(() => setSprintReadinessForTest({ ...exam, computedAtMs: Date.now() }, { ...config }));
+    await waitFor(() => expect(screen.getByTestId('hud-mobile-deferred')).toHaveTextContent('27'));
+    expect(calls).toBe(2);
+    expect(screen.getByRole('button', { name: '10 分钟' })).toHaveAttribute('aria-pressed', 'true');
+    act(() => setSprintReadinessForTest({ ...exam, examDate: null }, { ...config, examDate: null }));
+    expect(screen.getByRole('button', { name: '15 分钟' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('does not invent a 15-minute config when the plan is available but configuration fails', async () => {
+    const methods: string[] = [];
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        methods.push(String(payload?.method));
+        if (payload?.method === 'getExamHorizonConfig') throw new Error('offline');
+        return { ...exam, selectedByKind: undefined, selectedSprintCount: 14, estimatedSprintMinutes: 5 };
+      },
+    });
+    await refreshSprintReadiness({ spaceId: exam.spaceId });
+    render(<ExamReadinessHud variant="mobile-banner" />);
+    expect(screen.queryByRole('group', { name: '本轮时长' })).toBeNull();
+    expect(screen.getByTestId('hud-mobile-set-exam')).toBeDisabled();
+    expect(screen.getByTestId('hud-mobile-sprint-cta')).toHaveTextContent('预计 5 分钟');
+    fireEvent.click(screen.getByTestId('hud-mobile-sprint-cta'));
+    expect(getSprintLauncherSnapshot().launchOptions?.sprintBudgetMinutesOverride).toBeNull();
+    expect(methods).not.toContain('updateExamHorizonConfig');
+  });
+
+  it.each([false, true])('reflects an existing round without changing its checkpoint (settling=%s)', (settlementPending) => {
+    const key = getSprintCheckpointStorageKey(exam.spaceId);
+    const checkpoint = JSON.stringify({
+      version: 1, dateKey: getLocalSprintDateKey(), planSessionId: 'saved', plan: { items: [] },
+      queue: Array(47).fill({}), completedRecords: [{}], cursor: 1, settlementPending,
+    });
+    localStorage.setItem(key, checkpoint);
+    try {
+      setSprintReadinessForTest(exam, config);
+      render(<ExamReadinessHud variant="mobile-banner" />);
+      expect(screen.queryByTestId('sprint-plan')).toBeNull();
+      expect(screen.getByTestId('hud-mobile-sprint-cta')).toHaveTextContent(
+        settlementPending ? '继续结算 · 已作答 1 次' : '继续上轮 · 第 2 / 47 项',
+      );
+      expect(localStorage.getItem(key)).toBe(checkpoint);
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
+  it('excludes unadmitted new cards from a frozen round and its due deferrals', () => {
+    setSprintReadinessForTest({
+      ...exam,
+      selectedSprintCount: 2, deferredBacklogCount: 0, selectedNewCardCount: 0,
+      selectedByKind: { cards: 2, mistakes: 0, mindmap: 0 },
+      breakdown: { fsrsDueCount: 2, fsrsNewCount: 300, mistakeDueCount: 0, mindmapWeakCount: 0 },
+    }, config);
+    render(<ExamReadinessHud variant="mobile-banner" />);
+    expect(screen.getByTestId('sprint-selection')).toHaveTextContent('2 / 2');
+    expect(screen.getByTestId('sprint-plan')).toHaveTextContent('300 张新卡未加入');
+    expect(screen.getByTestId('hud-mobile-deferred')).toHaveTextContent('到期顺延 0');
   });
 
   it('maintains 100% examSprint key tree parity between zh-CN/review.json and en-US/review.json', () => {

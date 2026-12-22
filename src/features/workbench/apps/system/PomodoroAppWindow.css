@@ -157,6 +157,7 @@
 /* ==== 计时盘 ========================================================== */
 
 .wb-sys-pomo-dial-wrap {
+  container-type: inline-size;
   position: relative;
   width: 216px;
   height: 216px;
@@ -477,6 +478,7 @@
 }
 
 .wb-sys-pomo-preview-note {
+  text-wrap: balance;
   font-size: 12px;
   color: hsl(var(--muted-foreground));
   text-align: center;
@@ -782,4 +784,139 @@
 
 :where(:root[data-wb-material='minimal']) .wb-sys-pomo {
   --wb-sys-pomo-view-ms: 0ms;
+}
+
+/* A long reading is sized once for the phase, never in response to a disappearing digit. */
+.wb-sys-pomo .wb-sys-pomo-readout { padding-inline: 6px; }
+
+.wb-sys-pomo .wb-sys-pomo-readout .wb-sys-pomo-time[data-slots='6'] {
+  position: relative;
+  right: .25ch;
+}
+
+.wb-sys-pomo .wb-sys-pomo-readout .wb-sys-pomo-time[data-slots='7'] {
+  font-size: 17.5cqw;
+  position: relative;
+  right: .5ch;
+}
+
+.wb-sys-pomo .wb-sys-pomo-play {
+  inline-size: 108px;
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  border-radius: var(--radius-shell-control, 8px);
+}
+
+.wb-sys-pomo[data-status='running'] .wb-sys-pomo-play {
+  background: hsl(var(--primary) / 12%);
+  color: hsl(var(--primary));
+}
+
+.wb-sys-pomo .wb-sys-pomo-play:hover {
+  background: hsl(var(--primary) / 88%);
+  color: hsl(var(--primary-foreground));
+}
+
+.wb-sys-pomo-exit-detail {
+  order: 1;
+  flex-basis: 100%;
+  text-align: center;
+  text-wrap: balance;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: hsl(var(--foreground));
+}
+
+/* 提示与加时在同一位置交替，最长译文与触控按钮始终参与尺寸计算。 */
+.wb-sys-pomo-phase-slot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  place-items: center center;
+}
+
+.wb-sys-pomo-phase-slot > * {
+  grid-area: 1 / 1;
+  max-width: 100%;
+}
+
+@container wb-pomo (min-height: 341px) {
+  .wb-sys-pomo-phase-slot .wb-sys-pomo-preview-note {
+    place-self: stretch stretch;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+.wb-sys-pomo-phase-slot .wb-sys-pomo-extensions button {
+  border-radius: 999px;
+  border-color: hsl(var(--primary) / 18%);
+  background: hsl(var(--primary) / 6%);
+  color: hsl(var(--primary));
+  padding-inline: 12px;
+}
+
+.wb-sys-pomo-phase-slot .wb-sys-pomo-extensions button:hover {
+  background: hsl(var(--primary) / 12%);
+}
+
+.wb-sys-pomo-phase-slot > [aria-hidden="true"],
+.wb-sys-pomo-today[aria-hidden="true"] { visibility: hidden; }
+.wb-sys-pomo .wb-sys-pomo-controls [data-pomo-origin="preview"] { inline-size: 120px; }
+
+/* 让确认动作出现在上一行，避开停止、预览、跳过的原始落点。 */
+.wb-sys-pomo-controls[data-deciding="true"]::before {
+  content: "";
+  height: var(--touch-target-size, 44px);
+}
+
+.wb-sys-pomo .wb-sys-pomo-stop-confirm {
+  place-content: flex-start center;
+  flex-wrap: wrap;
+  width: 100%;
+  position: absolute;
+  inset: 0;
+  padding: 5px 6px 0;
+  gap: 8px;
+}
+
+@media (width >= 1024px) and (pointer: fine) {
+  .wb-sys-pomo-controls[data-deciding="true"]::before { height: 2rem; }
+}
+
+@container wb-pomo (max-width: 369px) {
+  .wb-sys-pomo .wb-sys-pomo-controls { gap: 3px; }
+  .wb-sys-pomo .wb-sys-pomo-play { inline-size: 90px; }
+
+  .wb-sys-pomo .wb-sys-pomo-controls [data-pomo-origin="preview"] {
+    inline-size: 110px;
+    padding-inline: 5px;
+    gap: 4px;
+  }
+
+  .wb-sys-pomo-today-unit {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+}
+
+@container wb-pomo (max-width: 318px) {
+  .wb-sys-pomo .wb-sys-pomo-play {
+    inline-size: 80px;
+    padding-inline: 4px;
+  }
+  .wb-sys-pomo .wb-sys-pomo-controls [data-pomo-origin="preview"] { inline-size: 44px; }
+  .wb-sys-pomo .wb-sys-pomo-secondary-btn { padding-inline: 7px; }
+  .wb-sys-pomo-btn-label { display: none; }
+}
+
+@container wb-pomo (max-height: 540px) {
+  .wb-sys-pomo-hero:has(.wb-sys-pomo-phase-slot) {
+    gap: 11px;
+    padding-block: 12px;
+  }
 }

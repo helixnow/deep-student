@@ -134,7 +134,11 @@
     "unansweredBanner": "{{count}} questions still unanswered",
     "jumpToUnanswered": "Go to unanswered",
     "correctRateLabel": "Accuracy",
-    "configuredCount": "Will generate"
+    "configuredCount": "Target",
+    "adjustDistribution": "Customize question types and difficulty",
+    "shortfall": "At most {{count}} questions are available. The duration stays at {{minutes}} minutes. You can adjust it above.",
+    "noEligible": "No matching questions. Check whether mistakes are included or add more questions.",
+    "startAvailable": "Start exam with {{count}} questions"
   },
   "daily": {
     "title": "Daily Practice",
@@ -525,7 +529,8 @@
       "reviewOnly": "Wrong Only"
     },
     "shortcutNextAfterSubmit": "Next after submit",
-    "inlineShortcutHint": "1-9 / A-D select · Enter submit · ← → navigate",
+    "choiceFocusHint": "Use arrows to select an answer. For checkboxes, move with arrows and toggle with Space. Press Esc to return to the question, then ← or → to navigate.",
+    "inlineShortcutHint": "Letter or number to choose · Enter to submit · Esc then ← → to navigate",
     "inlineShortcutHintAfterSubmit": "Enter next question · ← → navigate",
     "aiRetry": "Retry",
     "noteSaving": "Saving…",
@@ -537,7 +542,7 @@
     "imageCollapse": "Click to collapse image",
     "shortcutFavorite": "Favorite / unfavorite",
     "shortcutTrueFalse": "True/False pick",
-    "inlineShortcutHintTrueFalse": "1 True · 2 False · Enter submit · ← → navigate",
+    "inlineShortcutHintTrueFalse": "1 True · 2 False · Enter to submit · Esc then ← → to navigate",
     "inlineShortcutHintGeneric": "Enter submit · ← → navigate · F favorite",
     "trueFalse": {
       "true": "True",
@@ -773,10 +778,17 @@
     "lastResult": "Latest result {{correct}} / {{total}}",
     "selectedOption": "Selected",
     "multiChoiceHint": "Select all that apply",
+    "markedCount": "Flagged for review: {{count}}",
+    "revisitAnswered": "Revisit question {{index}}, answered",
+    "revisitUnanswered": "Revisit question {{index}}, unanswered",
+    "inlineChoiceNavHint": "Arrows for choices · Esc then ← → to navigate",
     "inlineNavHint": "← → Navigate · Enter Next",
     "inlineReviewNavHint": "← → Navigate"
   },
   "reviewView": {
+    "caughtUpTitle": "No mistakes to review right now",
+    "caughtUpDesc": "You’ve mastered {{count}} of {{total}} questions. Keep practicing the rest.",
+    "continuePractice": "Continue practicing",
     "searchPlaceholder": "Search mistakes...",
     "clearSearch": "Clear search",
     "clearFilters": "Clear filters",

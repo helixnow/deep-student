@@ -13,6 +13,8 @@ import { Brain, Cards, ListChecks, Notebook, Play, WarningDiamond } from '@phosp
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassFor28, coarseHitClassFor36 } from '@/components/ui/coarseHit';
+import { SprintSelection } from '@/components/exam-sprint/SprintSelection';
+import { useSprintPreview } from '@/components/exam-sprint/useSprintPreview';
 import { openDailySprint, useSprintLauncherSnapshot } from '@/components/exam-sprint';
 import {
   getTodayLearningSnapshot,
@@ -71,16 +73,18 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
     safeGetTodayLearningSnapshot,
     safeGetTodayLearningSnapshot,
   );
-  const { readiness: sprintReadiness } = useSprintLauncherSnapshot();
   const { failed, retry, reportTodoFailure } = useTodayFailures(today.failed, refreshTodayLearning);
   const resolvedTodoDue = useResolvedTodayTodoCount(todoDueCount, reportTodoFailure);
 
-  const hasSprintTargets = today.cards > 0 || today.mistakes > 0;
+  const plan = useSprintPreview(useSprintLauncherSnapshot(), inTodayTodoView);
+  const hasSprintTargets = Boolean(plan.resumeLabel || today.cards > 0 || today.mistakes > 0);
+  const canPlan = inTodayTodoView && hasSprintTargets;
+  const { readiness: sprintReadiness } = plan;
   const onlyNotesDue = !hasSprintTargets && today.notes > 0;
   const reviewDueTotal = today.cards + today.mistakes + today.notes;
   const totalDue = reviewDueTotal + resolvedTodoDue;
 
-  if (!failed.length && (inTodayTodoView ? totalDue <= 0 : reviewDueTotal <= 0)) {
+  if (!plan.resumeLabel && !failed.length && (inTodayTodoView ? totalDue <= 0 : reviewDueTotal <= 0)) {
     return null;
   }
 
@@ -96,8 +100,8 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
         );
 
   const handleStartSprint = () => {
-    if (activeSpaceHasSprintItems) {
-      openDailySprint({ source: 'todo-today' });
+    if (plan.resumeLabel || activeSpaceHasSprintItems) {
+      openDailySprint({ source: 'todo-today', ...plan.launchOptions });
     } else {
       openDailySprint({
         source: 'todo-today',
@@ -170,7 +174,7 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
       )}
     >
       <TodayLoadFailure failed={failed} retry={retry} />
-      <div className="flex flex-col gap-1.5 @[520px]/today-summary:flex-row @[520px]/today-summary:items-center @[520px]/today-summary:justify-between @[520px]/today-summary:gap-3">
+      <div className="flex flex-col gap-1.5 @[520px]/today-summary:flex-row @[520px]/today-summary:flex-wrap @[520px]/today-summary:items-center @[520px]/today-summary:justify-between @[520px]/today-summary:gap-x-3">
         <div
           data-testid="today-summary-metrics-row"
           className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none"
@@ -184,7 +188,7 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
           {activeCategories.map((cat, index) => (
             <React.Fragment key={cat.key}>
               {index > 0 && (
-                <span className="shrink-0 select-none text-xs text-muted-foreground/45" aria-hidden="true">
+                <span className="hidden shrink-0 select-none text-xs text-muted-foreground/45 @[360px]/today-summary:inline" aria-hidden="true">
                   ·
                 </span>
               )}
@@ -199,10 +203,10 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
                 aria-label={`${cat.fullLabel} ${cat.count}`}
                 className={cn(
                   coarseHitClassFor28,
-                  'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 gap-1 rounded-md border-transparent px-1.5 text-sm font-normal text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground',
+                  'h-7 [@media(pointer:coarse)]:!min-h-0 shrink-0 gap-1 rounded-md border-transparent px-1 text-xs @[360px]/today-summary:px-1.5 @[360px]/today-summary:text-sm font-normal text-muted-foreground hover:bg-[var(--interactive-hover)] hover:text-foreground',
                 )}
               >
-                <span className="shrink-0 text-primary/80">{cat.icon}</span>
+                <span className="hidden shrink-0 text-primary/80 @[360px]/today-summary:inline-flex">{cat.icon}</span>
                 <span>{cat.shortLabel}</span>
                 <span className="font-mono font-semibold tabular-nums text-foreground">
                   {cat.count}
@@ -220,6 +224,7 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
                 variant="ghost"
                 size="sm"
                 data-testid="today-summary-sprint"
+                disabled={plan.loading}
                 onClick={handleStartSprint}
                 className={cn(
                   coarseHitClassFor36,
@@ -228,7 +233,7 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
               >
                 <Play size={12} weight="fill" aria-hidden="true" />
                 <span>
-                  {t('learningHub:todaySummary.startSprint', {
+                  {plan.resumeLabel ?? t('learningHub:todaySummary.startSprint', {
                     minutes: estimatedSprintMinutes,
                     defaultValue: '开始今日冲刺 · 预计 {{minutes}} 分钟',
                   })}
@@ -258,6 +263,19 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
           </div>
         )}
       </div>
+      {canPlan && plan.canReserve && (
+        <details className="mt-1 text-xs text-muted-foreground">
+          <summary className="w-fit cursor-pointer py-1.5 text-primary tabular-nums">
+            {plan.failed ? <span role="alert">{t('review:examSprint.hud.previewError')}</span>
+              : resolvedTodoDue === 0 ? t('review:examSprint.hud.roundOnly')
+              : t(plan.reserved ? 'review:examSprint.hud.timeReserved' : 'review:examSprint.hud.allocate',
+                { saved: plan.reserveMinutes })}
+          </summary>
+          <div className="max-w-xl pb-1">
+            <SprintSelection plan={plan} errorInSummary />
+          </div>
+        </details>
+      )}
     </section>
   );
 };

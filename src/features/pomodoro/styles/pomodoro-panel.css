@@ -97,3 +97,19 @@
     transform: scaleY(0.6);
   }
 }
+
+/* 预览结束与提前完成标签互换时，其他操作保持原位。 */
+.pomodoro-fixed-finish {
+  display: inline-grid;
+  white-space: nowrap;
+  align-items: center;
+  text-align: center;
+}
+
+.pomodoro-fixed-finish > span,
+.pomodoro-fixed-finish::before { grid-area: 1 / 1; }
+
+.pomodoro-fixed-finish::before {
+  content: attr(data-alt);
+  visibility: hidden;
+}

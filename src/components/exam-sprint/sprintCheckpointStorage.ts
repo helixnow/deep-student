@@ -1,3 +1,4 @@
+import { registerEventEntries } from '@/hooks/useEventRegistry';
 import type {
   SprintCompletedItemRecord,
   SprintCompoundPlan,
@@ -27,6 +28,33 @@ export interface PersistedSprintCheckpoint {
   elapsedSeconds: number;
 }
 
+// Storage events only reach other documents. Notify launchers in this window as well.
+const subscribers = new Set<() => void>();
+let stopListening: (() => void) | undefined;
+
+function notifyCheckpoints() {
+  for (const listener of subscribers) listener();
+}
+
+function onStorage(event: Event) {
+  if (!(event instanceof StorageEvent)) return;
+  if (!event.key || event.key.startsWith(SPRINT_CHECKPOINT_STORAGE_PREFIX)) notifyCheckpoints();
+}
+
+export function subscribeSprintCheckpoints(listener: () => void) {
+  subscribers.add(listener);
+  if (subscribers.size === 1) {
+    stopListening = registerEventEntries([{ target: 'window', type: 'storage', listener: onStorage }]);
+  }
+  return () => {
+    subscribers.delete(listener);
+    if (!subscribers.size) {
+      stopListening?.();
+      stopListening = undefined;
+    }
+  };
+}
+
 export function getLocalSprintDateKey(now: Date = new Date()): string {
   const year = now.getFullYear();
   const month = String(now.getMonth() + 1).padStart(2, '0');
@@ -48,10 +76,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function loadSprintCheckpoint(
   scopeId: string | null | undefined,
 ): PersistedSprintCheckpoint | null {
-  if (typeof globalThis.localStorage === 'undefined') return null;
-  const key = getSprintCheckpointStorageKey(scopeId);
+  return parseSprintCheckpoint(readSprintCheckpoint(scopeId));
+}
+
+export function readSprintCheckpoint(scopeId: string | null | undefined): string | null {
   try {
-    const raw = globalThis.localStorage.getItem(key);
+    return globalThis.localStorage?.getItem(getSprintCheckpointStorageKey(scopeId)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseSprintCheckpoint(raw: string | null): PersistedSprintCheckpoint | null {
+  try {
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed) || parsed.version !== 1) return null;
@@ -97,11 +134,11 @@ export function saveSprintCheckpoint(
     savedAtMs?: number;
   },
 ): void {
-  if (typeof globalThis.localStorage === 'undefined') return;
   const key = getSprintCheckpointStorageKey(scopeId);
   if (checkpoint.completedRecords.length === 0 && !checkpoint.aiHelpItemIds?.length) {
     try {
       globalThis.localStorage.removeItem(key);
+      notifyCheckpoints();
     } catch {
       // Ignore storage removal errors.
     }
@@ -122,6 +159,7 @@ export function saveSprintCheckpoint(
   };
   try {
     globalThis.localStorage.setItem(key, JSON.stringify(payload));
+    notifyCheckpoints();
   } catch {
     // Ignore storage quota / private mode failures.
   }
@@ -131,7 +169,6 @@ export function clearSprintCheckpoint(
   scopeId: string | null | undefined,
   expectedPlanSessionId?: string | null,
 ): void {
-  if (typeof globalThis.localStorage === 'undefined') return;
   const key = getSprintCheckpointStorageKey(scopeId);
   try {
     if (expectedPlanSessionId) {
@@ -141,6 +178,7 @@ export function clearSprintCheckpoint(
       }
     }
     globalThis.localStorage.removeItem(key);
+    notifyCheckpoints();
   } catch {
     // Ignore storage removal errors.
   }

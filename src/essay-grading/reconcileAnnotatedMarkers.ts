@@ -11,7 +11,7 @@
  *   由渲染层以醒目的「建议补充」样式区分，绝不伪装为学生原文。
  */
 import type { StreamingMarker } from './streamingMarkerParser';
-import { markerOriginalText } from './suggestionAnchors';
+import { markerOriginalText, restoreVerifiedText } from './suggestionAnchors';
 
 /** 触发原文比对的最小有效字符数（不含空白与标点），避免误伤短衔接词/标点 */
 const MIN_CHECK_CHARS = 10;
@@ -265,6 +265,8 @@ export function reconcileMarkersWithOriginal(
   originalText?: string | null,
 ): StreamingMarker[] {
   if (!originalText || !originalText.trim()) return markers;
+  const verified = restoreVerifiedText(markers, originalText);
+  if (verified !== markers) return verified;
   const { normalized: normalizedOriginal, origIndices } = normalizeWithIndexMap(originalText);
   if (Array.from(normalizedOriginal).length < MIN_CHECK_CHARS) return markers;
 

@@ -13,8 +13,7 @@ import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMe
 import { useTranslation } from 'react-i18next';
 import { StreamingMarkdownRenderer } from '../features/chat/components/renderers';
 import { EssayScoreSummary, StreamingAnnotatedText, isSuggestionErr } from '../components/essay-grading/StreamingAnnotatedText';
-import { hasInlineMarkers, hasScoreMarker, parseStreamingContent, removeScoreTag, removeSectionTags } from './streamingMarkerParser';
-import { reconcileMarkersWithOriginal } from './reconcileAnnotatedMarkers';
+import { type StreamingParseResult, hasInlineMarkers, hasScoreMarker, parseGradingResult, removeScoreTag, removeSectionTags } from './streamingMarkerParser';
 import type { SuggestionChange } from './suggestionAnchors';
 import { SentenceDetailView } from '../components/essay-grading/SentenceDetailView';
 import { PolishSectionView } from '../components/essay-grading/PolishSectionView';
@@ -33,6 +32,10 @@ export type ViewMode = 'annotated' | 'raw';
 type MarkerFilter = 'all' | 'errors' | 'suggestions' | 'highlights';
 
 interface GradingStreamRendererProps {
+  /** 由 ResultPanel 提供同一轮次、已做原文校验的标记和选中下标。 */
+  preParsedResult?: StreamingParseResult;
+  activeMarkerIndex?: number | null;
+  onMarkerSelect?: (index: number | null) => void;
   content: string;
   isStreaming: boolean;
   placeholder?: string;
@@ -90,6 +93,9 @@ const SectionGeneratingPlaceholder: React.FC<{ label: string }> = ({ label }) =>
  */
 export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
   content,
+  preParsedResult,
+  activeMarkerIndex,
+  onMarkerSelect,
   isStreaming,
   placeholder,
   showStats = true,
@@ -122,7 +128,9 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
 
   // 选中批注（parseStreamingContent().markers 原始下标）
   // overview 行内批注与 details 卡片共享此状态实现双向联动
-  const [selectedMarkerIndex, setSelectedMarkerIndex] = useState<number | null>(null);
+  const [internalMarkerIndex, setInternalMarkerIndex] = useState<number | null>(null);
+  const selectedMarkerIndex = activeMarkerIndex === undefined ? internalMarkerIndex : activeMarkerIndex;
+  const setSelectedMarkerIndex = onMarkerSelect ?? setInternalMarkerIndex;
 
   // 在剥离 section 标签后检测 inline markers，避免 section 内部误触发
   const strippedContent = useMemo(() => removeSectionTags(content), [content]);
@@ -134,19 +142,10 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
   // 流结束后回到实时值做一次完整解析，避免完成态短暂落后。
   const deferredContent = useDeferredValue(content);
   const parseTarget = isStreaming ? deferredContent : content;
-  const rawParseResult = useMemo(
-    () => parseStreamingContent(parseTarget, !isStreaming),
-    [parseTarget, isStreaming]
+  const parseResult = useMemo(
+    () => preParsedResult ?? parseGradingResult(parseTarget, !isStreaming, originalText),
+    [parseTarget, isStreaming, originalText, preParsedResult],
   );
-
-  // 原文核验：完成态下将模型私自插入的未提交长句/段落转为建议补充 (ins)，绝不伪装成学生原文
-  const parseResult = useMemo(() => {
-    if (isStreaming || !originalText || !originalText.trim()) return rawParseResult;
-    const reconciled = reconcileMarkersWithOriginal(rawParseResult.markers, originalText);
-    return reconciled === rawParseResult.markers
-      ? rawParseResult
-      : { ...rawParseResult, markers: reconciled };
-  }, [rawParseResult, isStreaming, originalText]);
 
   const hasReconciledMarkers = useMemo(
     () => parseResult.markers.some((m) => m.type !== 'text' && m.type !== 'pending'),
@@ -173,20 +172,20 @@ export const GradingStreamRenderer: React.FC<GradingStreamRendererProps> = ({
   // 新一轮流式开始时重置选中与筛选无关的瞬态
   useEffect(() => {
     if (isStreaming) setSelectedMarkerIndex(null);
-  }, [isStreaming]);
+  }, [isStreaming, setSelectedMarkerIndex]);
 
   // 选中下标越界（内容重置/回放旧轮次）时清除
   useEffect(() => {
     if (selectedMarkerIndex != null && selectedMarkerIndex >= parseResult.markers.length) {
       setSelectedMarkerIndex(null);
     }
-  }, [selectedMarkerIndex, parseResult.markers.length]);
+  }, [selectedMarkerIndex, parseResult.markers.length, setSelectedMarkerIndex]);
 
   const handleFilterChange = useCallback((filter: MarkerFilter) => {
     setMarkerFilter(filter);
     // 切换筛选后选中的批注可能被隐藏，直接收起
     setSelectedMarkerIndex(null);
-  }, []);
+  }, [setSelectedMarkerIndex]);
 
   // 筛选计数（与 SentenceDetailView 对齐，跳过空白标记）
   const filterCounts = useMemo(() => {

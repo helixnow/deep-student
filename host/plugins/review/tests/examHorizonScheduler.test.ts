@@ -317,6 +317,9 @@ describe('Exam-Horizon FSRS Scheduler & Smart Triage (Host)', () => {
 
     expect(triage.snapshot.newIntakeFrozen).toBe(true);
     expect(triage.snapshot.dailyNewCardQuota).toBe(0);
+    expect(triage.snapshot.selectedNewCardCount).toBe(
+      triage.selectedItems.filter((item) => item.kind === 'fsrs_card' && item.state === 0).length,
+    );
     const unseenSelected = triage.selectedItems.filter(
       (item) => item.kind === 'fsrs_card' && item.state === 0,
     );
@@ -401,6 +404,11 @@ describe('Exam-Horizon FSRS Scheduler & Smart Triage (Host)', () => {
     expect(result.snapshot.estimatedSprintSeconds).toBe(totalSeconds);
     expect(result.deferredBacklogCount).toBeGreaterThan(400);
     expect(result.snapshot.deferredBacklogCount).toBe(result.deferredBacklogCount);
+    expect(result.snapshot.selectedByKind).toEqual({
+      cards: result.selectedItems.filter((item) => item.kind === 'fsrs_card').length,
+      mistakes: result.selectedItems.filter((item) => item.kind === 'mistake_question').length,
+      mindmap: result.selectedItems.filter((item) => item.kind === 'mindmap_cloze').length,
+    });
 
     const kinds = new Set(result.selectedItems.map((item) => item.kind));
     expect(kinds.has('fsrs_card')).toBe(true);

@@ -731,8 +731,11 @@
       "finishEarlyShortHint": "专注不足 1 分钟，仅作为短时预览结束，不计入完整番茄数",
       "finishCompact": "提前完成",
       "finishPreviewCompact": "结束（不计数）",
-      "stopProgress": "停止将保留 {{time}}，不计番茄",
+      "stopProgress": "保留 {{time}} 专注时间，不计番茄",
       "skipBreak": "跳过休息",
+      "interruptForBreak": "中断并休息",
+      "eligibleHint": "已满 1 分钟，可提前完成",
+      "startBreak": "开始休息",
       "skipPhase": "跳过到休息",
       "bindTodo": "绑定待办任务",
       "bindTodoNone": "不绑定任务（自由专注）",
@@ -759,6 +762,7 @@
       "spaceShortcutHint": "Space 启停"
     },
     "miniWindow": {
+      "stopProgress": "保留 {{time}}\n不计番茄",
       "close": "收回到主窗口",
       "openFailed": "置顶小窗打开失败，请重试",
       "pin": "窗口置顶",

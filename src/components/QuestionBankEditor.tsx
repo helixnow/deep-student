@@ -7,6 +7,7 @@ import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useQbankAiGrading } from '@/hooks/useQbankAiGrading';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
+import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { usePracticeShortcuts, type PracticeShortcutOptions } from './practice/usePracticeShortcuts';
 import { ImageCropDialog } from '@/components/ImageCropDialog';
 import { loadQuestionImageUrls, QUESTION_IMAGE_LOAD_ERROR } from '@/components/questionImageLoader';
@@ -131,6 +132,8 @@ export interface QuestionBankEditorProps {
   onDraftDirtyChange?: (dirty: boolean) => void;
   /** Lets an owning resource view confirm an externally-triggered navigation. */
   onDraftNavigationRequested?: (targetIndex: number) => void;
+  /** Parent confirmation owns keyboard, pointer and navigation until resolved. */
+  navigationPending?: boolean;
   /** ★ 标签页：当前面板是否为活跃标签页（控制计时器暂停） */
   isActive?: boolean;
 }
@@ -172,6 +175,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   onUpdateUserNote,
   onDraftDirtyChange,
   onDraftNavigationRequested,
+  navigationPending = false,
   isActive,
 }) => {
   const { t } = useTranslation('practice');
@@ -301,7 +305,8 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   // 匹配题配对 / 排序题当前排列（结构化题型作答状态）
   const [matchingPairs, setMatchingPairs] = useState<MatchingPair[]>([]);
   const [orderingOrder, setOrderingOrder] = useState<string[]>([]);
-  const [pendingNavigationIndex, setPendingNavigationIndex] = useState<number | null>(null);
+  const [pendingJump, setPendingJump] = useState<{ from: string; to: string; index: number } | null>(null);
+  const navigationBlocked = navigationPending || !!pendingJump;
 
   // 图片作答（主观题/填空题）：压缩上传后的信封引用 + 上传中状态
   const [answerImages, setAnswerImages] = useState<QuestionImage[]>([]);
@@ -330,6 +335,12 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   // 响应式断点
   const { isSmallScreen } = useBreakpoint();
   const containerRef = useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    const stage = containerRef.current;
+    if (!stage || !navigationBlocked) return;
+    stage.inert = true;
+    return () => { stage.inert = false; };
+  }, [navigationBlocked, isSmallScreen, isLoading, error]);
 
   useEffect(() => {
     if (!isSmallScreen || !showSettingsPanel) return;
@@ -523,6 +534,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     // 关闭上一题遗留的内联删除确认，避免误删旧题
     setDeleteConfirmOpen(false);
     setDeleteTargetId(null);
+    setPendingJump(null);
     return () => {
       answerImageUploadRef.current = null;
     };
@@ -585,7 +597,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   }, [questions, searchQuery]);
 
   const handleOptionClick = useCallback((key: string) => {
-    if (submitResult || submitInFlightRef.current || answerImageUploadRef.current) return;
+    if (navigationBlocked || submitResult || submitInFlightRef.current || answerImageUploadRef.current) return;
 
     const isMulti = currentQuestion?.questionType === 'multiple_choice'
       || currentQuestion?.questionType === 'indefinite_choice';
@@ -603,7 +615,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     } else {
       setSelectedAnswer(key);
     }
-  }, [currentQuestion?.questionType, submitResult]);
+  }, [currentQuestion?.questionType, submitResult, navigationBlocked]);
 
   // 提前定义 canSubmit 以供提交与键盘快捷键使用
   const canSubmit = useMemo(() => {
@@ -668,7 +680,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   }, []);
 
   const handleSubmit = useCallback(async () => {
-    if (!currentQuestion || !onSubmitAnswer || !canSubmit) return;
+    if (navigationBlocked || !currentQuestion || !onSubmitAnswer || !canSubmit) return;
     // 防重入：isSubmitting state 在同一帧内读到旧值，双击/连点/Enter 连按会触发两次提交
     if (isSubmitting || submitInFlightRef.current || answerImageUploadRef.current) return;
 
@@ -809,7 +821,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       submitInFlightRef.current = false;
       setIsSubmitting(false);
     }
-  }, [currentQuestion, canSubmit, qType, selectedAnswer, selectedOptions, fillBlankAnswers, matchingData, matchingPairs, orderingData, orderingOrder, answerImages, onSubmitAnswer, onRefreshQuestion, onGradingResolved, recordPracticeSessionAnswer, practiceSessionOwner, totalQuestions, resolvedElapsedTime, resetAiGrading, startAiGrading, onTimerRunningChange, t, isSubmitting]);
+  }, [navigationBlocked, currentQuestion, canSubmit, qType, selectedAnswer, selectedOptions, fillBlankAnswers, matchingData, matchingPairs, orderingData, orderingOrder, answerImages, onSubmitAnswer, onRefreshQuestion, onGradingResolved, recordPracticeSessionAnswer, practiceSessionOwner, totalQuestions, resolvedElapsedTime, resetAiGrading, startAiGrading, onTimerRunningChange, t, isSubmitting]);
 
   // 重做当前题目
   const handleRetry = useCallback(() => {
@@ -990,17 +1002,18 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   useEffect(() => () => onDraftDirtyChange?.(false), [onDraftDirtyChange]);
 
   const requestNavigate = useCallback((targetIndex: number) => {
-    if (!onNavigate || targetIndex === currentIndex || submitInFlightRef.current || answerImageUploadRef.current) return;
+    if (navigationBlocked || !onNavigate || targetIndex === currentIndex || submitInFlightRef.current || answerImageUploadRef.current) return;
     if (hasUnsavedDraft) {
       if (onDraftNavigationRequested) {
         onDraftNavigationRequested(targetIndex);
         return;
       }
-      setPendingNavigationIndex(targetIndex);
+      const target = questions[targetIndex];
+      if (currentQuestion && target) setPendingJump({ from: currentQuestion.id, to: target.id, index: targetIndex });
       return;
     }
     onNavigate(targetIndex);
-  }, [currentIndex, hasUnsavedDraft, onDraftNavigationRequested, onNavigate]);
+  }, [navigationBlocked, questions, currentQuestion, currentIndex, hasUnsavedDraft, onDraftNavigationRequested, onNavigate]);
 
   const handleNavigate = useCallback((direction: 'prev' | 'next') => {
     const newIndex = direction === 'prev'
@@ -1012,7 +1025,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     requestNavigate(newIndex);
   }, [browseMode, currentIndex, practiceMode, questions, requestNavigate, selectedTag]);
 
-  const shortcutBusy = isSubmitting || isUploadingAnswerImage || isManualGrading || isDeleting;
+  const shortcutBusy = navigationBlocked || isSubmitting || isUploadingAnswerImage || isManualGrading || isDeleting;
   const shortcutActions: PracticeShortcutOptions['actions'] = {
     previous: onNavigate && currentIndex > 0 ? () => handleNavigate('prev') : undefined,
     next: onNavigate && currentIndex < totalQuestions - 1 ? () => handleNavigate('next') : undefined,
@@ -1188,36 +1201,22 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     />
   );
 
-  /** 内联未保存草稿提示条：替代模态确认框，锚定在底部导航上方 */
-  const draftNavigationBanner = pendingNavigationIndex !== null ? (
-    <div className="ui-rise-in mx-auto max-w-[50rem] px-1 pb-2">
-      <div className="flex items-center gap-2 rounded-md border border-warning/30 bg-warning/[0.08] px-3 py-2">
-        <WarningCircle size={16} className="flex-shrink-0 text-warning" />
-        <span className="flex-1 min-w-0 truncate text-xs text-warning">
-          {t('common:confirmMessages.unsaved_changes')}
-        </span>
-        <DsButton
-          variant="ghost"
-          size="sm"
-          className="!h-7 !px-2 text-xs"
-          onClick={() => setPendingNavigationIndex(null)}
-        >
-          {t('common:cancel')}
-        </DsButton>
-        <DsButton
-          variant="ghost"
-          size="sm"
-          className="!h-7 !px-2 text-xs bg-warning/10 text-warning hover:bg-warning/20"
-          onClick={() => {
-            const targetIndex = pendingNavigationIndex;
-            setPendingNavigationIndex(null);
-            if (targetIndex !== null) onNavigate?.(targetIndex);
-          }}
-        >
-          {t('common:actions.discard')}
-        </DsButton>
-      </div>
-    </div>
+  // Standalone editors have no owning resource view, but follow the same modal rules.
+  const draftNavigationDialog = pendingJump && isActive !== false ? (
+    <DsAlertDialog
+      open
+      title={t('editor.discardDraftTitle')}
+      description={t('editor.discardDraftDescription')}
+      confirmText={t('common:actions.discard')}
+      cancelText={t('common:cancel')}
+      onOpenChange={open => { if (!open) setPendingJump(null); }}
+      onConfirm={() => {
+        setPendingJump(null);
+        if (hasUnsavedDraft && pendingJump.from === currentQuestion.id && questions[pendingJump.index]?.id === pendingJump.to) {
+          onNavigate?.(pendingJump.index);
+        }
+      }}
+    />
   ) : null;
 
   const answerInputNode = (
@@ -1430,7 +1429,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
               style={{ paddingBottom: 'max(0.5rem, var(--android-safe-area-bottom, env(safe-area-inset-bottom, 0px)))' }}
             >
               {/* 未保存草稿的内联确认条 */}
-              {draftNavigationBanner}
+              {draftNavigationDialog}
               <div className="flex items-center justify-between gap-2">
                 {/* 触控目标 ≥44px（h-11），拇指可达 */}
                 <DsButton
@@ -1555,7 +1554,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       <div className="flex-shrink-0 border-t border-border/35 bg-background/95 backdrop-blur-sm safe-area-bottom">
         <div className="px-4 py-2.5">
           {/* 未保存草稿的内联确认条 */}
-          {draftNavigationBanner}
+          {draftNavigationDialog}
           <div className="max-w-[50rem] mx-auto flex items-center justify-between gap-4">
             <DsButton
               variant="ghost"
