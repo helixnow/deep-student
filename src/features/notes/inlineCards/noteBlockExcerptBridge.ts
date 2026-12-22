@@ -39,6 +39,7 @@ export interface BuildNoteBlockExcerptParams extends BuildNoteBlockAnchorParams 
 
 export interface NoteBlockRevealHost {
   noteId: string;
+  scopeId?: string;
   aliasResourceId?: string | null;
   isFocused?: () => boolean;
   materializeFullDocument?: () => Promise<unknown> | unknown;
@@ -208,6 +209,7 @@ export function createNoteAnchorRevealHandler(
   host: NoteBlockRevealHost,
 ): AnchorRevealHandler<'note'> {
   return {
+    scopeId: host.scopeId,
     canHandle: (anchor) => {
       const targetId = host.noteId?.trim();
       if (!targetId) return false;

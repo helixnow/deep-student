@@ -42,6 +42,7 @@ vi.mock('react-i18next', () => ({
 
 import { ReviewSessionScreen } from '../screens/ReviewSessionScreen';
 import { useFsrsReviewStore, type ReviewCard } from '../store/fsrsReviewStore';
+import { addTypedEventListener, dispatchTypedEvent } from '@/events/registry';
 
 function seedCard(card: ReviewCard): void {
   useFsrsReviewStore.setState({
@@ -74,6 +75,120 @@ describe('ReviewSessionScreen — back to the source while reviewing', () => {
     dispatchMock.mockReset();
     openTarget.mockReset();
     notify.mockReset();
+  });
+
+  it('shows scroll actions only at the overflowing edges without flipping or rating the card', () => {
+    seedCard({
+      id: 's1', front: 'Q', back: 'A',
+      extraFields: {
+        _source_anchor: 'ds-anchor://v1/note/n?block=b1',
+        _source_anchors_extra: JSON.stringify(['ds-anchor://v1/pdf/f?page=3', 'ds-anchor://v1/media/m?t=13000']),
+      },
+    });
+    useFsrsReviewStore.setState({ flipped: true });
+    render(<ReviewSessionScreen />);
+    const row = screen.getByRole('group', { name: '查看出处' });
+    const viewport = row.querySelector<HTMLElement>('.overflow-x-auto')!;
+    const left = () => screen.queryByRole('button', { name: 'actions.scrollLeft' });
+    const right = () => screen.queryByRole('button', { name: 'actions.scrollRight' });
+    let width = 320;
+    Object.defineProperties(viewport, {
+      clientWidth: { get: () => width },
+      scrollWidth: { value: 320 },
+      scrollBy: { value: vi.fn() },
+    });
+    fireEvent.scroll(viewport);
+    expect(left()).toBeNull();
+    expect(right()).toBeNull();
+    expect(viewport.style.maskImage).toBe('');
+    width = 160;
+    fireEvent.scroll(viewport);
+    expect(left()).toBeNull();
+    expect(viewport.style.maskImage).toContain('linear-gradient');
+    fireEvent.click(right()!);
+    expect(viewport.scrollBy).toHaveBeenCalledWith(expect.objectContaining({ left: 160 }));
+    viewport.scrollLeft = 80;
+    fireEvent.scroll(viewport);
+    expect(left()).toBeTruthy();
+    expect(right()).toBeTruthy();
+    viewport.scrollLeft = 160;
+    fireEvent.scroll(viewport);
+    expect(right()).toBeNull();
+    fireEvent.click(left()!);
+    expect(viewport.scrollBy).toHaveBeenCalledWith(expect.objectContaining({ left: -160 }));
+    width = 320;
+    fireEvent.scroll(viewport);
+    expect(viewport.style.maskImage).toBe('');
+    expect(left()).toBeNull();
+    expect(right()).toBeNull();
+    expect(openTarget).not.toHaveBeenCalled();
+    expect(useFsrsReviewStore.getState()).toMatchObject({ flipped: true, sessionRatedCount: 0 });
+  });
+
+  it('keeps a revealed card while reading sources, accepts note edits, and returns to the live queue', async () => {
+    const extraFields = {
+      _source_anchor: 'ds-anchor://v1/note/n?block=blk_1',
+      _source_anchors_extra: JSON.stringify(['ds-anchor://v1/pdf/f?page=3']),
+    };
+    seedCard({ id: 's1', ankiCardId: 'a1', front: 'Q', back: 'A', extraFields });
+    useFsrsReviewStore.setState({ flipped: true });
+    const { rerender } = render(<ReviewSessionScreen />);
+    expect(screen.getByRole('button', { name: '查看出处 session.backToNote' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '查看出处 p.3' }));
+    expect(openTarget).toHaveBeenCalledWith({
+      kind: 'anchor', anchorUri: 'ds-anchor://v1/pdf/f?page=3', locatorLabel: 'p.3',
+    }, 'flashcards-review');
+    rerender(<ReviewSessionScreen isActive={false} />);
+    invokeMock.mockImplementation(async (name: string) => name === 'get_anki_library_card_content'
+      ? { id: 'a1', stateId: 's1', front: 'Q', back: 'Edited', extra_fields: extraFields }
+      : null);
+    act(() => dispatchTypedEvent('fsrs:library-refresh', { reason: 'inline-note-sync', cardIds: ['a2'] }));
+    expect(invokeMock).not.toHaveBeenCalledWith('get_anki_library_card_content', expect.anything());
+    act(() => dispatchTypedEvent('fsrs:library-refresh', { reason: 'inline-note-sync', cardIds: ['a1'] }));
+    await waitFor(() => expect(useFsrsReviewStore.getState().queue[0].back).toBe('Edited'));
+    const navigate = vi.fn();
+    const off = addTypedEventListener('NAVIGATE_TO_VIEW', navigate);
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'session.returnToCard' }));
+      expect(navigate.mock.calls[0][0]).toEqual({ view: 'flashcards' });
+      rerender(<ReviewSessionScreen />);
+      expect(useFsrsReviewStore.getState()).toMatchObject({
+        queue: [{ id: 's1', ankiCardId: 'a1', back: 'Edited' }], flipped: true, sessionRatedCount: 0,
+      });
+      expect(screen.queryByRole('button', { name: 'session.returnToCard' })).toBeNull();
+    } finally {
+      off();
+    }
+  });
+
+  it('only offers the current review when a different card is now active', () => {
+    seedCard({ id: 'one', front: 'Q', back: 'A', extraFields: { _source_anchor: 'ds-anchor://v1/pdf/f?page=3' } });
+    useFsrsReviewStore.setState({ flipped: true });
+    const { rerender } = render(<ReviewSessionScreen />);
+    fireEvent.click(screen.getByRole('button', { name: '查看出处 p.3' }));
+    rerender(<ReviewSessionScreen isActive={false} />);
+    act(() => seedCard({ id: 'two', front: 'Q2', back: 'A2' }));
+    expect(screen.queryByRole('button', { name: 'session.returnToCard' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'session.returnToReview' })).toBeTruthy();
+    act(() => useFsrsReviewStore.setState(s => ({ sessionGeneration: s.sessionGeneration + 1 })));
+    expect(screen.queryByRole('button', { name: 'session.returnToReview' })).toBeNull();
+  });
+
+  it('returns to the queue summary without rating a card suspended from its source note', async () => {
+    seedCard({ id: 's1', ankiCardId: 'a1', front: 'Q', back: 'A',
+      extraFields: { _source_anchor: 'ds-anchor://v1/note/n?block=b1' } });
+    useFsrsReviewStore.setState({ flipped: true });
+    const { rerender } = render(<ReviewSessionScreen />);
+    fireEvent.click(screen.getByRole('button', { name: '查看出处 session.backToNote' }));
+    rerender(<ReviewSessionScreen isActive={false} />);
+    invokeMock.mockImplementation(async (name: string) => name === 'get_anki_library_card_content'
+      ? { id: 'a1', stateId: 's1', suspended: true }
+      : null);
+    act(() => dispatchTypedEvent('fsrs:library-refresh', { reason: 'inline-note-sync', cardIds: ['a1'] }));
+    await waitFor(() => expect(useFsrsReviewStore.getState().queue).toEqual([]));
+    expect(useFsrsReviewStore.getState().sessionRatedCount).toBe(0);
+    expect(screen.queryByRole('button', { name: 'session.returnToCard' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'session.returnToReview' })).toBeTruthy();
   });
 
   it('opens the task page from a revealed card, only resolving the source when clicked', async () => {
@@ -122,6 +237,22 @@ describe('ReviewSessionScreen — back to the source while reviewing', () => {
     await act(async () => { resolveSource({ id: 'anki_1', sourceRef: { kind: 'note', id: 'note_1' } }); });
     expect(useFsrsReviewStore.getState().queue[0].id).toBe('two');
     expect(openTarget).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('does not attach a return action to another view during a pending source lookup', async () => {
+    let resolveSource!: (value: unknown) => void;
+    const lookup = new Promise(resolve => { resolveSource = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'get_anki_library_card_content' ? lookup : null);
+    seedCard({ id: 'one', ankiCardId: 'anki_1', front: 'Q', back: 'A', sourcePage: 17 });
+    useFsrsReviewStore.setState({ flipped: true });
+    const { rerender } = render(<ReviewSessionScreen />);
+    fireEvent.click(screen.getByRole('button', { name: '查看出处 p.17' }));
+    expect(invokeMock).toHaveBeenCalledWith('get_anki_library_card_content', { cardId: 'anki_1' });
+    rerender(<ReviewSessionScreen isActive={false} />);
+    await act(async () => { resolveSource({ id: 'anki_1', sourceRef: { kind: 'note', id: 'note_1' } }); });
+    expect(openTarget).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'session.returnToCard' })).toBeNull();
     expect(notify).not.toHaveBeenCalled();
   });
 

@@ -1,16 +1,52 @@
 import { describe, expect, it, vi } from 'vitest';
+import { addTypedEventListener } from '@/events';
+import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { shouldChatHandleOpenNote, shouldWorkbenchHandleOpenNote } from '../openNoteEvent';
 
-const { get, setMetadata } = vi.hoisted(() => ({ get: vi.fn(), setMetadata: vi.fn() }));
+const { get, setMetadata, reveal } = vi.hoisted(() => ({ get: vi.fn(), setMetadata: vi.fn(), reveal: vi.fn() }));
+vi.mock('@/ui-kernel/bootstrap', () => ({ getAppKernel: () => ({ anchors: { reveal } }) }));
 vi.mock('@/dstu', () => ({
   dstu: { get, setMetadata },
   updatedAtToVersionToken: (ms: number) => `v${ms}`,
 }));
 
 import {
-  attachNoteOrigin, chatCitationsToNoteMarkdown, noteOriginFromNode, parseNoteOrigin, serializeNoteOrigin,
+  attachNoteOrigin, chatCitationsToNoteMarkdown, navigateToNoteOrigin, noteOriginFromNode, parseNoteOrigin, serializeNoteOrigin,
 } from '../noteOrigin';
 
 describe('note origin', () => {
+  it('brings an already mounted source note to the front, preserving the block that was revealed', async () => {
+    const anchor = { kind: 'note' as const, resourceId: 'note_origin', blockId: 'blk_existing', heading: 'Study' };
+    reveal.mockResolvedValueOnce({ ok: true, outcome: 'revealed-in-open-pane' });
+    const onOpen = vi.fn();
+    const unsubscribe = addTypedEventListener('DSTU_OPEN_NOTE', onOpen);
+    try {
+      await navigateToNoteOrigin({
+        kind: 'resource', resourceId: anchor.resourceId, locator: 'block:blk_existing',
+        anchorUri: serializeSemanticAnchor(anchor),
+      });
+      const detail = onOpen.mock.calls[0]?.[0];
+      expect(detail).toMatchObject({ noteId: 'note_origin', blockId: 'blk_existing', source: 'notes-editor' });
+      expect(shouldWorkbenchHandleOpenNote(detail)).toBe(true);
+      expect(shouldChatHandleOpenNote(detail)).toBe(false);
+    } finally { unsubscribe(); }
+  });
+
+  it('keeps non-contiguous source cells and revision when opening the saved note source', async () => {
+    const cells = Array.from({ length: 32 }, (_, index) => 'C' + (index * 2 + 1)).join(',');
+    const anchor = {
+      kind: 'custom' as const, namespace: 'table', resourceId: 'file_csv', locator: cells,
+      params: { revision: '123' },
+    };
+    const origin = { kind: 'resource' as const, resourceId: 'file_csv', locator: 'cells:' + cells, anchorUri: serializeSemanticAnchor(anchor) };
+    const saved = parseNoteOrigin(serializeNoteOrigin(origin));
+    expect(saved).toMatchObject(origin);
+    reveal.mockResolvedValue({ ok: true });
+    await navigateToNoteOrigin(saved!);
+    expect(reveal).toHaveBeenCalledWith(anchor, { splitIfClosed: true, pulse: true });
+    expect(parseNoteOrigin(JSON.stringify({ ...origin, resourceId: 'other' }))).not.toHaveProperty('anchorUri');
+    expect(parseNoteOrigin(JSON.stringify({ ...origin, locator: 'cells:B4' }))).not.toHaveProperty('anchorUri');
+  });
   it('round-trips chat and resource origins and rejects malformed values', () => {
     const chat = { kind: 'chat' as const, sessionId: 's1', messageId: 'm1', title: '复习讨论' };
     expect(parseNoteOrigin(serializeNoteOrigin(chat))).toEqual(chat);

@@ -1,8 +1,8 @@
 import type { createPreviewController } from './previewLifetime';
+import type { ChatPreviewSource } from '@/utils/sourceWindowId';
 
-export interface PdfRefOpenEvent extends CustomEvent<{
+export interface PdfRefOpenEvent extends CustomEvent<ChatPreviewSource & {
   sourceId?: string;
-  sourceWindowId?: string;
   pageNumber: number;
   quote?: string;
 }> {

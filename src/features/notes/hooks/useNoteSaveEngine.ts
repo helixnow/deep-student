@@ -478,19 +478,28 @@ export function useNoteSaveEngine({
       const resolvedNoteId = targetNoteId ?? noteIdRef.current;
       if (!resolvedNoteId || readOnly || isComposingRef.current) return;
       const inSourceMode = Boolean(sourceModeRef?.current && resolvedNoteId === noteIdRef.current);
-      if (inSourceMode) {
-        const markdown = fallbackMarkdown ?? draftByNoteRef.current.get(resolvedNoteId) ?? contentRef.current;
-        void syncInlineCardsForNote({ noteId: resolvedNoteId, noteTitle: noteTitleRef.current || undefined, doc: null, markdown }).catch(() => {});
-        return;
-      }
-      const liveApi = editorNoteIdRef.current === resolvedNoteId ? lifecycleApiRef.current : null;
+      const liveApi = !inSourceMode && editorNoteIdRef.current === resolvedNoteId ? lifecycleApiRef.current : null;
       let liveView: EditorView | null = null;
       try { liveView = liveApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx) ?? null; }
       catch { liveView = null; }
       if (liveView?.composing) return;
-      const doc = liveView && !liveView.isDestroyed ? liveView.state.doc : null;
-      const markdown = !doc ? (fallbackMarkdown ?? draftByNoteRef.current.get(resolvedNoteId) ?? contentRef.current) : undefined;
-      void syncInlineCardsForNote({ noteId: resolvedNoteId, noteTitle: noteTitleRef.current || undefined, doc, markdown }).catch(() => {});
+      // The synchronizer prunes absent cards. Never submit only the visible
+      // prefix of a long note, or the next note's draft during a transition.
+      const windowed = liveApi?.isDocumentWindowed?.();
+      const doc = !windowed && liveView && !liveView.isDestroyed ? liveView.state.doc : null;
+      let markdown: string | undefined;
+      if (!doc) {
+        if (windowed) {
+          try { markdown = liveApi?.getFullMarkdown?.(); }
+          catch { return; }
+        } else {
+          markdown = fallbackMarkdown ?? draftByNoteRef.current.get(resolvedNoteId)
+            ?? (noteIdRef.current === resolvedNoteId ? contentRef.current : undefined);
+        }
+        if (markdown === undefined) return;
+      }
+      void syncInlineCardsForNote({ noteId: resolvedNoteId, noteTitle: noteTitleRef.current || undefined, doc, markdown })
+        .catch(() => showGlobalNotification('warning', i18n.t('notes:inlineCards.syncFailed')));
     },
     [readOnly, editorNoteIdRef, lifecycleApiRef, sourceModeRef],
   );

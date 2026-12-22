@@ -448,20 +448,21 @@ h4.notes-learn-props-title {
   font-size: 0.875rem;
 }
 
-.notes-origin-link {
+.notes-origin-row .notes-origin-link {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  height: 32px;
-  padding: 0 8px;
+  min-height: var(--button-height-sm, 32px);
+  height: auto;
+  padding: 4px 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: hsl(var(--foreground));
   font: inherit;
   font-size: 0.875rem;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   transition: background-color 120ms ease;
 }
@@ -476,9 +477,40 @@ h4.notes-learn-props-title {
 }
 
 .notes-origin-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.notes-origin-location,
+.notes-origin-ranges {
+  display: block;
+  font-size: var(--font-size-xs, 0.75rem);
+  font-variant-numeric: tabular-nums;
+  color: hsl(var(--muted-foreground));
+  overflow-wrap: anywhere;
+}
+
+.notes-origin-ranges {
+  padding-inline: 8px;
+}
+
+.notes-origin-ranges summary {
+  padding-block: 4px;
+  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .notes-origin-row .notes-origin-link,
+  .notes-origin-ranges summary {
+    min-height: var(--touch-target-size, 44px);
+  }
+
+  .notes-origin-ranges summary {
+    padding-block: 12px;
+  }
 }
 
 .notes-origin-arrow {

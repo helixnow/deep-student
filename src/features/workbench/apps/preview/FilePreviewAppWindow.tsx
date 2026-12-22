@@ -16,6 +16,8 @@ import {
 } from '@phosphor-icons/react';
 import UnifiedAppPanel from '@/features/learning-hub/apps/UnifiedAppPanel';
 import { useReferenceToChat, type SourceType } from '@/features/learning-hub/useReferenceToChat';
+import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
+import { selectionAnchor } from '@/dstu/selectionAnchor';
 import type { DstuNode } from '@/dstu/types';
 import { DsButton } from '@/components/ui/DsButton';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
@@ -36,6 +38,7 @@ import { saveResourceToDevice } from '@/features/learning-hub/apps/views/saveRes
 import { getErrorMessage } from '@/utils/errorUtils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import type { AppWindowProps } from '../../core/types';
+import { useChatPreviewOrigins } from '../../core/chatPreviewOrigin';
 import { useDragRenderPause } from '../../hooks/useDragRenderPause';
 import { ContentEmptyState } from '../content/ContentEmptyState';
 import { normalizeResourceInstanceKey } from '../content/resourceIdentity';
@@ -74,6 +77,7 @@ interface SearchState {
 export interface PreviewSelectionMetadata {
   selectedText?: string;
   locator?: string;
+  anchorUri?: string;
 }
 
 export function getPreviewHighlightNames(instanceKey: string | null): {
@@ -331,7 +335,12 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
     searchStateRef.current = searchState;
   }, [searchState]);
   const [toolbarWidth, setToolbarWidth] = useState(Number.POSITIVE_INFINITY);
-  const epubSelectionRef = useRef<PreviewSelectionMetadata>({});
+  const [previewSelection, setPreviewSelection] = useState<PreviewSelectionMetadata>({});
+  const targetSessionId = useSelectionTargetSessionId();
+  const cells = previewSelection.locator?.startsWith('cells:') ? previewSelection : undefined;
+  const referenceLabel = cells
+    ? t('filePreview.attachCells', { range: cells.locator?.slice('cells:'.length) })
+    : t('filePreview.referenceToChat');
   const printCleanupRef = useRef<(() => void) | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const actionInFlight = useRef(false);
@@ -491,19 +500,16 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
 
   // Bound per resourceId: with the previous `[]` deps, mounting through the
   // empty state left previewRootRef.current null and the listener never bound.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setPreviewSelection({});
     const root = previewRootRef.current;
     if (!root) return;
-    const handleEpubSelection = (event: Event) => {
-      epubSelectionRef.current = (event as CustomEvent<PreviewSelectionMetadata>).detail ?? {};
+    const handleSelection = (event: Event) => {
+      setPreviewSelection((event as CustomEvent<PreviewSelectionMetadata>).detail ?? {});
     };
-    root.addEventListener('file-preview-selection', handleEpubSelection);
-    return () => root.removeEventListener('file-preview-selection', handleEpubSelection);
+    root.addEventListener('file-preview-selection', handleSelection);
+    return () => root.removeEventListener('file-preview-selection', handleSelection);
   }, [resourceId]);
-
-  useEffect(() => {
-    epubSelectionRef.current = {};
-  }, [node?.id]);
 
   const navigateSearch = useCallback((delta: number) => {
     const { ranges, current } = searchStateRef.current;
@@ -647,18 +653,39 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
     if (!node) return;
     const sourceType = sourceTypeForNode(node);
     if (!sourceType) throw new Error(t('filePreview.referenceNotSupported'));
+    // A selected range must never fall back to sending the entire file.
+    if (cells || previewRootRef.current?.querySelector('[data-csv-cell][data-selected]')) {
+      const source = {
+        kind: 'document' as const, sourceId: node.id, title: node.name,
+        locator: cells?.locator, anchorUri: cells?.anchorUri,
+      };
+      const { selectionToChat, MAX_SELECTION_TEXT_CHARS } = await import('@/features/chat');
+      if (cells?.selectedText && cells.selectedText.length > MAX_SELECTION_TEXT_CHARS) {
+        showGlobalNotification('warning', t('learningHub:filePreview.csvTooLarge'));
+      } else if (!cells?.selectedText?.trim() || !selectionAnchor(source)) {
+        showGlobalNotification('warning', t('learningHub:filePreview.csvStale'));
+      } else {
+        await selectionToChat({ text: cells.selectedText, targetSessionId, source });
+      }
+      return;
+    }
     const domSelectionMetadata = previewRootRef.current
       ? getPreviewSelectionMetadata(previewRootRef.current)
       : {};
     const selectionMetadata = domSelectionMetadata.selectedText
       ? domSelectionMetadata
-      : epubSelectionRef.current;
+      : previewSelection;
+    const origin = useChatPreviewOrigins.getState()[windowId];
     await referenceToChat({
       sourceType,
       sourceId: node.sourceId || node.id,
+      target: targetSessionId ? {
+        sessionId: targetSessionId,
+        canAttach: () => useChatPreviewOrigins.getState()[windowId] === origin,
+      } : undefined,
       metadata: { title: node.name, ...selectionMetadata },
     });
-  }), [node, referenceToChat, runAction, t]);
+  }), [cells, node, previewSelection, referenceToChat, runAction, t, targetSessionId, windowId]);
 
   // Window-level shortcuts gated on window focus: reliable regardless of
   // which element inside the preview currently has DOM focus.
@@ -794,7 +821,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
         </>
       )}
       <ToolbarAction
-        label={t('filePreview.referenceToChat')}
+        label={referenceLabel}
         disabled={!node || !canReferenceToChat() || busyAction !== null}
         busy={busyAction === 'reference'}
         onClick={() => { void handleReference(); }}
@@ -950,7 +977,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
           </>
         )}
         <ToolbarAction
-          label={t('filePreview.referenceToChat')}
+          label={referenceLabel}
           disabled={!node || !canReferenceToChat() || busyAction !== null}
           busy={busyAction === 'reference'}
           onClick={() => { void handleReference(); }}

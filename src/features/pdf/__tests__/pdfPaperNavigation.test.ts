@@ -243,7 +243,9 @@ describe('Paper reading context snapshot & outline target page planning', () => 
     expect(snapshot).toContain('### [PDF@tb_attn:1] 第 1 页正文');
     expect(snapshot).toContain('### [PDF@tb_attn:3] 第 3 页正文');
     expect(snapshot).toContain('builtin-resource_read(resource_id="tb_attn"');
-    expect(buildSelectedPagesLocator([3, 7])).toBe('page:3-7');
+    expect(buildSelectedPagesLocator([3, 4, 5, 6, 7])).toBe('page:3-7');
+    expect(buildSelectedPagesLocator([3, 7])).toBe('page:3,7');
+    expect(buildSelectedPagesLocator([7, 3, 6, 7])).toBe('page:3,6-7');
 
     // current_page 导读模式同样携带论文目录大纲，帮助模型定位当前页所属章节脉络
     const currentPageSnapshot = buildPaperReadingContextSnapshot({

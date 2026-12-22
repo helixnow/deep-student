@@ -52,6 +52,7 @@ import {
   type AgentHighlightState,
 } from './plugins/agentHighlight';
 import { blockIdentityKey, copyBlockWithFreshIdentity } from './plugins/blockIdentity';
+import { preflightRootBlockIdentity } from './plugins/blockIdentity/commands';
 import { focusBlockId } from './plugins/blockIdentity/links';
 import { openToggleView } from './plugins/toggle/view';
 import { flashLocatedHeading } from './plugins/searchHighlight';
@@ -426,6 +427,22 @@ export function createCrepeEditorApi(deps: CrepeApiBuilderDeps): CrepeEditorApiW
     configureBlockActions: (host) => {
       blockActionsHostRef.current = host;
       notifyCrepeCommandState(viewRef.current);
+    },
+
+    ensureBlockIdentity: async target => {
+      const crepe = crepeRef.current;
+      const host = blockActionsHostRef.current;
+      const noteId = noteIdRef.current;
+      if (!crepe || !host || !noteId) throw new Error(i18next.t('notes:blockIdentity.hostRequired'));
+      if (host.isDocumentWindowed()) throw new Error(i18next.t('notes:blockIdentity.fullDocumentRequired'));
+      const fullMarkdown = host.getFullMarkdown();
+      crepe.editor.action(ctx => preflightRootBlockIdentity(ctx, target, fullMarkdown, identityOriginalRef.current));
+      const ids = await host.transferService.ensureIdentities(noteId, fullMarkdown);
+      const id = ids[target.fromIndex];
+      if (!id || noteIdRef.current !== noteId || crepe !== crepeRef.current) {
+        throw new Error(i18next.t('notes:inlineCards.staleSelection'));
+      }
+      return id;
     },
 
     setBlockIdentityMode: (enabled) => {

@@ -4,10 +4,13 @@ import { useTranslation } from 'react-i18next';
 import { SidebarFrameWithLeftRailIcon } from '@/app/shell/DesktopShellIcons';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import { DsButton } from '@/components/ui/DsButton';
+import { ChatSessionMaterials } from './ChatSessionMaterials';
 import { cn } from '@/utils/cn';
 
 interface ChatRightPanelControlsProps {
   target: HTMLElement;
+  sessionId?: string;
+  onReturnToMessage?: (id: string, windowId?: string) => void;
   expanded: boolean;
   onToggle: () => void;
   /** Width including the divider. An overlay has no split. */
@@ -18,7 +21,7 @@ interface ChatRightPanelControlsProps {
 /** The window owns the only pane toggle. Hosted tools can navigate within the pane,
  * but must not add another button that dismisses the entire pane. */
 export function ChatRightPanelControls({
-  target, expanded, onToggle, width, setToolbarHost,
+  target, sessionId, onReturnToMessage, expanded, onToggle, width, setToolbarHost,
 }: ChatRightPanelControlsProps) {
   const { t } = useTranslation('chatV2');
   const label = t(expanded ? 'page.hideRightSidebar' : 'page.showRightSidebar');
@@ -34,11 +37,12 @@ export function ChatRightPanelControls({
         full ? 'flex-1' : 'shrink-0',
         split && 'border-l border-[color:var(--shell-inspector-border)]',
       )}
-      style={{ width: split ? width : full ? undefined : 40 }}
+      style={{ width: split ? width : full ? undefined : sessionId ? 70 : 40 }}
     >
       {setToolbarHost && (
         <div ref={setToolbarHost} className="h-full min-w-0 flex-1" />
       )}
+      {sessionId && <ChatSessionMaterials key={sessionId} sessionId={sessionId} onReturnToMessage={onReturnToMessage} />}
       <Tooltip>
         <TooltipTrigger asChild>
           <DsButton

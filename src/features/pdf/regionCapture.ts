@@ -123,3 +123,11 @@ export function captureBaseName(documentTitle: string | undefined, fallback: str
   const base = (documentTitle ?? '').replace(/\.pdf$/i, '').replace(/[\\/:*?"<>|]+/g, ' ').trim();
   return base || fallback;
 }
+
+/** Distinguish crops on the same page even after the canvas is scrolled or zoomed. */
+export function capturePositionSuffix(rect?: { x: number; y: number; w: number; h: number }): string {
+  if (!rect) return '';
+  const centreX = Math.round(100 * (rect.x + rect.w / 2));
+  const centreY = Math.round(100 * (rect.y + rect.h / 2));
+  return ` · ${centreX}%, ${centreY}%`;
+}

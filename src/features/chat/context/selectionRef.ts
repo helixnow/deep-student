@@ -21,12 +21,15 @@ import { ensureActiveChatSession } from '@/features/chat/pages/ensureActiveChatS
 import { resourceStoreApi } from '@/features/chat/resources';
 import { requestChatSessionNavigation } from '../navigation/pendingChatNavigation';
 import type { SelectionRefData } from '@/shared/selection/selectionRefData';
+import { selectionAnchor } from '@/dstu/selectionAnchor';
 import type { ContextRef } from '@/features/chat/resources/types';
+import { appendToChatDraft } from '../utils/appendToChatDraft';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { useViewStore } from '@/stores/viewStore';
 import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { useWindowStore } from '@/features/workbench/core/windowStore';
+import { useChatPreviewOrigins } from '@/shared/selection/chatPreviewOrigin';
 import { SELECTION_TYPE_ID } from './definitions/selection';
 
 // ============================================================================
@@ -41,12 +44,15 @@ export interface SelectionToChatParams {
   source: SelectionRefData['source'];
   /** A selection inside a chat window belongs to that window's session. */
   targetSessionId?: string;
+  /** An explicit action may suggest a question. Never submit it or replace the current draft. */
+  draftText?: string;
   /** 静默挂载（如发送消息时将「选择此页」自动注入上下文，不额外弹通知） */
   silent?: boolean;
 }
 
 export interface SelectionToChatResult {
   success: boolean;
+  sessionId?: string;
   contextRef?: ContextRef;
   error?: string;
 }
@@ -70,10 +76,11 @@ export const MAX_SELECTION_TEXT_CHARS = 20_000;
 /** 构建 chip / 通知用的来源显示名，如「《机器学习系统》第 47 页」 */
 /** 定位符转成给人看的位置（page:3 → 第 3 页）；未知格式（导图节点 id 等）不展示 */
 export function describeSelectionLocator(locator?: string): string | undefined {
-  const match = locator?.match(/^(page|slide|chapter|section):(\d+)(?:-(\d+))?$/);
+  const cells = locator?.match(/^cells:([A-Z]+[1-9]\d*(?::[A-Z]+[1-9]\d*)?(?:,[A-Z]+[1-9]\d*(?::[A-Z]+[1-9]\d*)?)*)$/);
+  if (cells) return cells[1];
+  const match = locator?.match(/^(page|slide|chapter|section):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/);
   if (!match) return undefined;
-  const [, kind, from, to] = match;
-  const value = to ? `${from}-${to}` : from;
+  const [, kind, value] = match;
   const defaults: Record<string, string> = {
     page: '第 {{value}} 页',
     slide: '第 {{value}} 张幻灯片',
@@ -89,6 +96,16 @@ export function buildSelectionDisplayName(source: SelectionRefData['source'], te
     return normalized.length > 36 ? `${normalized.slice(0, 36)}…` : normalized;
   }
   const parts = [source.title, describeSelectionLocator(source.locator)].filter(Boolean);
+  const anchor = selectionAnchor(source);
+  if ((anchor?.kind === 'pdf' || anchor?.kind === 'note') && !source.pagesContext && text?.trim()) {
+    const quote = Array.from(text.replace(/\s+/g, ' ').trim());
+    const short = `“${quote.slice(0, 22).join('')}${quote.length > 22 ? '…' : ''}”`;
+    if (anchor.kind === 'pdf' && anchor.rect) {
+      const { x, y, w, h } = anchor.rect;
+      parts.push(`· ↔${Math.round((x + w / 2) * 100)}% ↕${Math.round((y + h / 2) * 100)}%`);
+    }
+    parts.unshift(parts.length ? `${short} ·` : short);
+  }
   if (parts.length > 0) return parts.join(' ');
   return t('selectionRef.fallbackName', { defaultValue: '选区引用' }, 'chatV2');
 }
@@ -109,8 +126,22 @@ function isChatWindowFocused(): boolean {
   return typeId === 'chat' || typeId === 'chat-session';
 }
 
+/** Capture the reader before awaiting storage. A toast can outlive focus or the reader itself. */
+export function captureChatReturn(sessionId?: string) {
+  if (!sessionId || !workbenchBus.isEnabled()) return null;
+  const readerId = useWindowStore.getState().focusStack.at(-1);
+  const origin = readerId && useChatPreviewOrigins.getState()[readerId];
+  if (!readerId || !origin || origin.sessionId !== sessionId) return null;
+  return () => {
+    if (useChatPreviewOrigins.getState()[readerId] !== origin) return false;
+    origin.returnToChat();
+    return true;
+  };
+}
+
 /** 通过就绪握手打开指定会话，避免延迟重发覆盖用户后续选择。 */
-function openChatSession(sessionId: string): void {
+export function openChatSession(sessionId: string, returnToReader = captureChatReturn(sessionId)): void {
+  if (returnToReader?.()) return;
   if (workbenchBus.isEnabled()) {
     workbenchBus.launch({ typeId: 'chat', placement: { mode: 'beside' }, reason: 'command' });
   } else {
@@ -124,7 +155,9 @@ function openChatSession(sessionId: string): void {
  * 提示里给「去对话」直达那一个会话；否则用户从侧栏点进别的会话找不到这条引用，
  * 它过后又冒在不相干的新会话里。
  */
-export function notifyAddedToChat(sessionId: string, description: string): void {
+export function notifyAddedToChat(
+  sessionId: string, _description: string, detached = false, returnToReader = captureChatReturn(sessionId),
+): void {
   // 学习桌面：视图恒为 chat-v2，按「对话窗口是否在最前」判断（PDF 等窗口里引用时要给「去对话」）
   const notInChat = workbenchBus.isEnabled()
     ? !isChatWindowFocused()
@@ -132,12 +165,13 @@ export function notifyAddedToChat(sessionId: string, description: string): void 
   showGlobalNotification(
     'success',
     t('selectionRef.added', { defaultValue: '已引用到对话' }, 'chatV2'),
-    description,
-    notInChat
+    // Full source names and excerpts live in the composer, not in a transient action label.
+    undefined,
+    notInChat || detached || returnToReader
       ? {
           action: {
             label: t('selectionRef.goToChat', { defaultValue: '去对话' }, 'chatV2'),
-            onClick: () => openChatSession(sessionId),
+            onClick: () => openChatSession(sessionId, returnToReader),
           },
         }
       : undefined,
@@ -186,8 +220,11 @@ export async function selectionToChat(
     return { success: false, error: 'empty selection' };
   }
 
+  // A reader outside chat can collect excerpts in its space's draft without switching the visible conversation.
+  const deferActivation = !params.targetSessionId && (source.kind === 'pdf' || source.kind === 'document' || source.kind === 'note');
+  const returnToReader = captureChatReturn(params.targetSessionId);
   const activeSessionId = params.targetSessionId ?? await ensureActiveChatSession(
-    source.kind === 'message' ? { preferFreshDraft: false } : undefined,
+    source.kind === 'message' ? { preferFreshDraft: false } : deferActivation ? { deferActivation: true } : undefined,
   );
   if (!activeSessionId || !sessionManager.has(activeSessionId)) {
     const errorMsg = t('selectionRef.noSession', { defaultValue: '没有可用的会话' }, 'chatV2');
@@ -209,14 +246,13 @@ export async function selectionToChat(
       showGlobalNotification('warning', errorMsg);
       return { success: false, error: errorMsg };
     }
-    const displayName = contextRef.displayName;
     store.getState().addContextRef(contextRef);
+    if (params.draftText?.trim()) appendToChatDraft(store.getState(), params.draftText);
     if (!params.silent) {
-      notifyAddedToChat(activeSessionId, displayName ?? source.title ?? text);
+      notifyAddedToChat(activeSessionId, '', deferActivation, returnToReader);
     }
 
-    console.log(LOG_PREFIX, 'selection added:', { kind: source.kind, locator: source.locator });
-    return { success: true, contextRef };
+    return { success: true, sessionId: activeSessionId, contextRef };
   } catch (error) {
     const errorMsg = getErrorMessage(error);
     console.error(LOG_PREFIX, 'failed:', error);

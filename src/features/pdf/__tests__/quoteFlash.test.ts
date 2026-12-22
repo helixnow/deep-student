@@ -43,6 +43,13 @@ describe('findQuoteSpans', () => {
     expect(hits.map((s) => s.textContent)).toEqual(['拉格朗日中值', '定理 的几何意义：曲线上', '至少有一点的切线', ' 与弦平行。']);
   });
 
+  it('does not jump to the first occurrence of a repeated quote without coordinates', () => {
+    const heading = 'Two sites report total enrolled patients';
+    const layer = spans(heading + ' = 48', heading + ' = 142');
+    expect(findQuoteSpans(layer, heading)).toEqual([]);
+    expect(findQuoteSpans(layer, heading + ' = 142')).toEqual([layer[1]]);
+  });
+
   it('falls back to a shorter prefix when the model paraphrased the tail', () => {
     const layer = spans('费马引理：若函数在极值点可导，', '则导数为零。');
     expect(findQuoteSpans(layer, '费马引理：若函数在极值点可导，那么它的导数等于 0')).toHaveLength(2);

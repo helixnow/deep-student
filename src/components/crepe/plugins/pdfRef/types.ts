@@ -1,6 +1,7 @@
 /**
  * pdfref:// 回链插件：事件契约
  */
+import type { ChatPreviewSource } from '@/utils/sourceWindowId';
 
 /** document 级事件（复用既有打开机制，勿改名） */
 export const PDF_REF_EVENTS = {
@@ -12,17 +13,22 @@ export const PDF_REF_EVENTS = {
   OPEN_PDF_REF: 'pdf-ref:open',
 } as const;
 
-export interface PdfRefOpenDetail {
+export interface PdfRefOpenDetail extends ChatPreviewSource {
   sourceId: string;
   pageNumber: number;
   quote?: string;
-  sourceWindowId?: string;
 }
 
-export function dispatchOpenPdfRef(sourceId: string, pageNumber: number, quote?: string, sourceWindowId?: string): void {
+export function dispatchOpenPdfRef(
+  sourceId: string,
+  pageNumber: number,
+  quote?: string,
+  sourceWindowId?: string,
+  source?: ChatPreviewSource,
+): void {
   document.dispatchEvent(
     new CustomEvent<PdfRefOpenDetail>(PDF_REF_EVENTS.OPEN_PDF_REF, {
-      detail: sourceWindowId ? { sourceId, pageNumber, quote, sourceWindowId } : { sourceId, pageNumber, quote },
+      detail: { ...source, ...(sourceWindowId && { sourceWindowId }), sourceId, pageNumber, quote },
     }),
   );
 }

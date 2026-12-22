@@ -1,5 +1,5 @@
 /**
- * PDF 框选工具层：在页面上拖出一个框，裁出那块画面（公式、图表、三线表、扫描页都行），支持 4 种模式：
+ * PDF 框选工具层：在页面上拖出一个框，裁出那块画面（公式、图表、三线表、扫描页都行），支持 6 种模式：
  * 1. `ask`（默认）：作为图片附件交给当前会话输入框，框完即退出（与粘贴图片走同一条上传流程）；
  * 2. `pin`：将框选出的架构图/公式/表格钉在阅读器角落悬浮对照（Sioyek Portal 风格）；
  * 3. `latex`：自动 OCR + 模型整理为标准 `$$ ... $$` LaTeX 公式代码，就地可编辑、一键复制或送入对话；
@@ -13,20 +13,23 @@
  */
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { DotsSixVertical } from '@phosphor-icons/react';
+import { ChatDots, Copy, DotsSixVertical, DotsThree, Image, NotePencil, Quotes, X } from '@phosphor-icons/react';
+import { AppMenu, AppMenuContent, AppMenuItem, AppMenuTrigger } from '@/components/ui/app-menu';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { BACK_PRIORITY, registerVisibilityGuardedBackHandler } from '@/app/navigation/androidBackCoordinator';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { cn } from '@/utils/cn';
 import { isKeyEventFromOtherModal } from '@/utils/modalKeyGuard';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { dispatchTypedEvent } from '@/events/registry';
-import type { NormalizedRect } from '@/ui-kernel/contracts/interop';
+import { serializeSemanticAnchor, type NormalizedRect } from '@/ui-kernel/contracts/interop';
+import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
+import { SaveAsNoteFolderPicker, truncateNoteTitle, useSaveAsNoteFlow } from '@/shared/notes';
 import type { RegionCaptureMode } from '../pdfRegionExtract';
-import { captureBaseName, capturePdfRegion, rectFromPoints, type ScreenRect } from '../regionCapture';
-import { sendSelectionToChatInput } from '../selectionStudyActions';
+import { captureBaseName, capturePositionSuffix, capturePdfRegion, rectFromPoints, type ScreenRect } from '../regionCapture';
+import { buildPdfExcerptNote } from '../selectionStudyActions';
 import {
   buildExcerptDragLabel,
   buildPdfExcerptPayload,
@@ -53,6 +56,7 @@ export interface PinRegionPayload {
   blob: Blob;
   page: number;
   title: string;
+  rect?: NormalizedRect;
 }
 
 export interface PdfRegionCaptureProps {
@@ -102,6 +106,7 @@ interface ExtractionCardState {
   mode: 'latex' | 'table';
   page: number;
   blob: Blob;
+  rect?: NormalizedRect;
   text: string;
   failed: boolean;
 }
@@ -122,10 +127,15 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
   viewStateKey,
 }) => {
   const { t } = useTranslation(['pdf', 'common']);
+  const targetSessionId = useSelectionTargetSessionId();
+  const noteFlow = useSaveAsNoteFlow({ openSource: 'pdf-selection' });
   const layerRef = useRef<HTMLDivElement>(null);
   const [frame, setFrame] = useState<ScreenRect | null>(null);
   const dragRef = useRef<{ pointerId: number; start: Point } | null>(null);
   const [dragBox, setDragBox] = useState<ScreenRect | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const resultCloseRef = useRef<HTMLButtonElement>(null);
+  const resultTextRef = useRef<HTMLTextAreaElement>(null);
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<CaptureMode>(initialMode);
   const [extractionCard, setExtractionCard] = useState<ExtractionCardState | null>(null);
@@ -150,6 +160,7 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
     captureSeqRef.current += 1;
     visionAbortRef.current?.abort();
     setDragBox(null);
+    setMoreOpen(false);
     setBusy(false);
     setExtractionCard(null);
     setExcerptCard(null);
@@ -168,7 +179,7 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
       operationRef.current += 1;
       captureSeqRef.current += 1;
     };
-  }, [interopResourceId, viewStateKey, cancelCapture, releasePointer]);
+  }, [interopResourceId, targetSessionId, viewStateKey, cancelCapture, releasePointer]);
 
   // 覆盖层跟着页面视口的位置与尺寸（侧栏开合、窗口缩放都会变）
   useLayoutEffect(() => {
@@ -178,15 +189,40 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
     const measure = () => {
       const outer = container.getBoundingClientRect();
       const inner = viewport.getBoundingClientRect();
-      setFrame({ left: inner.left - outer.left, top: inner.top - outer.top, width: inner.width, height: inner.height });
+      const visible = hasCard && window.visualViewport;
+      const top = visible ? Math.max(inner.top, visible.offsetTop) : inner.top;
+      const bottom = visible ? Math.min(inner.bottom, visible.offsetTop + visible.height) : inner.bottom;
+      setFrame({ left: inner.left - outer.left, top: top - outer.top, width: inner.width, height: Math.max(0, bottom - top) });
     };
     measure();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(container);
-    observer.observe(viewport);
-    return () => observer.disconnect();
-  }, [containerRef, viewportRef]);
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    observer?.observe(container);
+    observer?.observe(viewport);
+    const visible = hasCard && window.visualViewport;
+    const stop = visible && registerEventEntries([
+      { target: visible, type: 'resize', listener: measure },
+      { target: visible, type: 'scroll', listener: measure },
+    ]);
+    return () => {
+      observer?.disconnect();
+      if (stop) stop();
+    };
+  }, [containerRef, viewportRef, hasCard]);
+
+  useLayoutEffect(() => {
+    const focus = hasCard
+      ? resultCloseRef.current
+      : layerRef.current?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]');
+    focus?.focus({ preventScroll: true });
+  }, [hasCard]);
+
+  // 在不支持 field-sizing 的 WebView 里也只滚动正文，避免长 OCR 文本产生嵌套滚动区。
+  useLayoutEffect(() => {
+    const field = resultTextRef.current;
+    if (!field || window.CSS?.supports?.('field-sizing', 'content')) return;
+    field.style.height = 'auto';
+    field.style.height = field.scrollHeight + 'px';
+  }, [excerptCard?.extractedText, extractionCard?.text, frame?.width]);
 
   // 捕获阶段接 Esc：框选模式下 Esc 只用来退出框选，不再落到阅读器 / 外层的 Esc 处理
   useEventRegistry([{
@@ -194,18 +230,22 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
     type: 'keydown',
     listener: (event) => {
       const keyEvent = event as KeyboardEvent;
-      if (keyEvent.key !== 'Escape' || isKeyEventFromOtherModal(keyEvent, layerRef.current)) return;
+      if (moreOpen || noteFlow.pickerProps.open || keyEvent.key !== 'Escape' || keyEvent.isComposing) return;
+      if (keyEvent.target instanceof Element && keyEvent.target !== document.body && !containerRef.current?.contains(keyEvent.target)) return;
+      if (isKeyEventFromOtherModal(keyEvent, layerRef.current)) return;
       keyEvent.preventDefault();
       keyEvent.stopPropagation();
       exitCapture();
     },
     options: true,
-  }], [exitCapture]);
+  }], [containerRef, exitCapture, moreOpen, noteFlow.pickerProps.open]);
 
   useEffect(() => registerVisibilityGuardedBackHandler(containerRef, () => {
+    if (noteFlow.pickerProps.open) return false;
+    if (moreOpen) { setMoreOpen(false); return true; }
     exitCapture();
     return true;
-  }, BACK_PRIORITY.overlay), [containerRef, exitCapture]);
+  }, BACK_PRIORITY.overlay), [containerRef, exitCapture, moreOpen, noteFlow.pickerProps.open]);
 
   const toLayerBox = useCallback((selection: ScreenRect): ScreenRect | null => {
     const layer = layerRef.current?.getBoundingClientRect();
@@ -214,26 +254,21 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
   }, []);
 
   const sendCapturedBlobToChat = useCallback(
-    async (blob: Blob, page: number, prefillPrompt?: string): Promise<boolean> => {
+    async (blob: Blob, page: number, rect?: NormalizedRect, prefillPrompt?: string): Promise<boolean> => {
+      const position = capturePositionSuffix(rect);
       const name = captureBaseName(documentTitle, t('pdf:capture.untitled'));
       const file = new File(
         [blob],
-        `${t('pdf:capture.file_name', { name, page })}.png`,
+        `${t('pdf:capture.file_name', { name, page })}${position}.png`,
         { type: 'image/png' },
       );
       // 动态 import：聊天会话链路不静态打进 PDF 侧 chunk（同划词「引用到聊天」）
+      const operation = operationRef.current;
       const { sendImageToChat } = await import('@/features/chat/context/imageToChat');
-      const sent = await sendImageToChat(file, t('pdf:capture.source', { name, page }));
-      if (sent && prefillPrompt) {
-        sendSelectionToChatInput({
-          text: prefillPrompt,
-          sourceName: documentTitle || name,
-          page,
-        });
-      }
-      return sent;
+      if (!mountedRef.current || operationRef.current !== operation) return false;
+      return sendImageToChat(file, t('pdf:capture.source', { name, page }) + position, targetSessionId, prefillPrompt);
     },
-    [documentTitle, t],
+    [documentTitle, targetSessionId, t],
   );
 
   /** 选框相对目标页包裹层的归一化坐标（coordVersion 2）；越出页面的部分夹到页内 */
@@ -408,7 +443,8 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
         onPinRegion({
           blob: outcome.blob,
           page: outcome.page,
-          title: t('pdf:pinned.card_title', { name, page: outcome.page }),
+          ...(normRect ? { rect: normRect } : {}),
+          title: t('pdf:pinned.card_title', { name, page: outcome.page }) + capturePositionSuffix(normRect),
         });
         showGlobalNotification('success', t('pdf:pinned.pinned_toast', { page: outcome.page }));
         onExitRef.current();
@@ -424,6 +460,7 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
             mode,
             page: outcome.page,
             blob: outcome.blob,
+            rect: normRect,
             text: extracted.content,
             failed: false,
           });
@@ -433,6 +470,7 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
             mode,
             page: outcome.page,
             blob: outcome.blob,
+            rect: normRect,
             text: '',
             failed: true,
           });
@@ -440,8 +478,8 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
         return;
       }
 
-      const sent = await sendCapturedBlobToChat(outcome.blob, outcome.page);
-      if (sent) onExitRef.current();
+      const sent = await sendCapturedBlobToChat(outcome.blob, outcome.page, normRect);
+      if (sent && isCurrent()) onExitRef.current();
     } catch {
       if (isCurrent()) showGlobalNotification('error', t('pdf:capture.failed'));
     } finally {
@@ -512,9 +550,9 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
 
   const handleWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
     // Ctrl / ⌘ + 滚轮（含触控板捏合）留给阅读器缩放，不转发成滚动
-    if (event.ctrlKey || event.metaKey) return;
+    if (event.ctrlKey || event.metaKey || hasCard) return;
     viewportRef.current?.scrollBy({ left: event.deltaX, top: event.deltaY });
-  }, [viewportRef]);
+  }, [viewportRef, hasCard]);
 
   const handleCopyExtracted = useCallback(async () => {
     if (!extractionCard?.text.trim()) return;
@@ -536,10 +574,55 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
     const sent = await sendCapturedBlobToChat(
       extractionCard.blob,
       extractionCard.page,
+      extractionCard.rect,
       t(promptKey),
     );
     if (sent) onExitRef.current();
   }, [extractionCard, sendCapturedBlobToChat, t]);
+
+  const attachExcerpt = async (kind: 'text' | 'image') => {
+    if (!excerptCard || !interopResourceId || busy) return;
+    const { page, rect, blob, extractedText } = excerptCard;
+    const text = extractedText.trim();
+    const operation = operationRef.current;
+    setBusy(true);
+    try {
+      if (kind === 'image') {
+        await sendCapturedBlobToChat(blob, page, rect);
+      } else if (text) {
+        const anchor = buildRegionAnchor(page, rect, text);
+        const { selectionToChat } = await import('@/features/chat/context/selectionRef');
+        if (!mountedRef.current || operationRef.current !== operation) return;
+        await selectionToChat({
+          text,
+          targetSessionId,
+          source: {
+            kind: 'pdf', sourceId: interopResourceId, title: documentTitle, locator: `page:${page}`,
+            ...(anchor ? { anchorUri: serializeSemanticAnchor(anchor) } : {}),
+          },
+        });
+      }
+    } catch {
+      showGlobalNotification('error', t('pdf:capture.attach_failed'));
+    } finally {
+      if (mountedRef.current && operationRef.current === operation) setBusy(false);
+    }
+  };
+
+  const saveExcerpt = () => {
+    if (!excerptCard || !interopResourceId) return;
+    const { page, rect, extractedText } = excerptCard;
+    const text = extractedText.trim();
+    const title = text ? truncateNoteTitle(text, 30) : t('pdf:capture.source', {
+      name: captureBaseName(documentTitle, t('pdf:capture.untitled')), page,
+    }) + capturePositionSuffix(rect);
+    noteFlow.start({
+      title,
+      ...buildPdfExcerptNote({
+        text, sourceId: interopResourceId, aliasResourceId: interopAliasResourceId, page, rect, documentTitle,
+      }, t),
+    });
+  };
 
   const endOwnedDragRef = useRef<(() => void) | null>(null);
 
@@ -622,6 +705,7 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
 
   useEffect(() => handleRegionDragEnd, [handleRegionDragEnd, interopResourceId]);
 
+  const captureHintId = React.useId();
   const hint = busy
     ? mode === 'latex' || mode === 'table'
       ? t('pdf:capture.extracting')
@@ -633,7 +717,7 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
         : mode === 'table'
           ? t('pdf:capture.hint_table')
           : mode === 'excerpt'
-            ? t('pdf:interop.drag_region')
+            ? t('pdf:capture.hint_excerpt')
             : mode === 'occlusion'
               ? t('pdf:interop.create_occlusion_card')
               : isTouch
@@ -642,12 +726,18 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
 
   const availableModes: Array<{ id: CaptureMode; label: string }> = [
     { id: 'ask', label: t('pdf:capture.mode_ask') },
+    ...(interopResourceId ? [{ id: 'excerpt' as const, label: t('pdf:interop.drag_region') }] : []),
     ...(onPinRegion ? [{ id: 'pin' as const, label: t('pdf:capture.mode_pin') }] : []),
     { id: 'latex', label: t('pdf:capture.mode_latex') },
     { id: 'table', label: t('pdf:capture.mode_table') },
-    ...(interopResourceId ? [{ id: 'excerpt' as const, label: t('pdf:interop.drag_region') }] : []),
     { id: 'occlusion', label: t('pdf:interop.create_occlusion_card') },
   ];
+
+  const resultTitle = extractionCard
+    ? t(extractionCard.mode === 'latex' ? 'pdf:capture.result_latex_title' : 'pdf:capture.result_table_title')
+    : t('pdf:interop.drag_region');
+  const hasExcerptText = Boolean(excerptCard?.extractedText.trim());
+  const noteLabel = t(hasExcerptText ? 'pdf:capture.save_excerpt' : 'pdf:capture.save_region_link');
 
   return (
     <div
@@ -667,13 +757,14 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
       onLostPointerCapture={handlePointerCancel}
       onWheel={handleWheel}
     >
-      <div
+      {!hasCard && <div
         className="ds-pdf__capture-hud ui-rise-in"
         onPointerDown={(event) => event.stopPropagation()}
       >
         <div
           className="ds-pdf__capture-modes"
           role="radiogroup"
+          aria-describedby={captureHintId}
           aria-label={t('pdf:toolbar.capture_ask')}
         >
           {availableModes.map((item) => (
@@ -683,6 +774,7 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
               size="sm"
               role="radio"
               aria-checked={mode === item.id}
+              title={mode === item.id ? hint : item.label}
               disabled={busy}
               className={cn(
                 'ds-pdf__capture-mode-btn',
@@ -698,13 +790,12 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
           ))}
         </div>
 
-        <div className="ds-pdf__capture-hint" role="status">
-          <span>{hint}</span>
-          <DsButton variant="ghost" size="sm" onClick={exitCapture}>
-            {t('common:cancel')}
-          </DsButton>
-        </div>
-      </div>
+        <span className="ds-pdf__capture-hint" role="status" id={captureHintId} title={hint}>{hint}</span>
+        <DsButton variant="ghost" size="icon" iconOnly className="ds-pdf__capture-cancel"
+          title={t('common:cancel')} aria-label={t('common:cancel')} onClick={exitCapture}>
+          <X size={16} />
+        </DsButton>
+      </div>}
 
       {dragBox ? (
         <div
@@ -714,217 +805,221 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
         />
       ) : null}
 
-      {extractionCard ? (
+      {hasCard && (
         <div
           className="ds-pdf__capture-result ui-rise-in"
           role="dialog"
-          aria-label={
-            extractionCard.mode === 'latex'
-              ? t('pdf:capture.result_latex_title')
-              : t('pdf:capture.result_table_title')
-          }
+          aria-label={resultTitle}
+          data-testid={excerptCard ? 'pdf-region-excerpt-card' : undefined}
+          data-track={excerptCard?.track}
           onPointerDown={(event) => event.stopPropagation()}
         >
           <div className="ds-pdf__capture-result-header">
-            <span className="ds-pdf__capture-result-title">
-              {extractionCard.mode === 'latex'
-                ? t('pdf:capture.result_latex_title')
-                : t('pdf:capture.result_table_title')}
-            </span>
-            <span className="ds-pdf__capture-result-meta font-mono tabular-nums">
-              P.{extractionCard.page}
-            </span>
-          </div>
-
-          {extractionCard.failed ? (
-            <p className="ds-pdf__capture-result-empty">
-              {t('pdf:capture.extract_fallback_hint')}
-            </p>
-          ) : (
-            <textarea
-              className="ds-pdf__capture-result-textarea font-mono tabular-nums"
-              rows={extractionCard.mode === 'table' ? 7 : 5}
-              value={extractionCard.text}
-              onChange={(e) =>
-                setExtractionCard((prev) =>
-                  prev ? { ...prev, text: e.target.value } : null,
-                )
-              }
-            />
-          )}
-
-          <div className="ds-pdf__capture-result-actions">
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={() => setExtractionCard(null)}
-            >
-              {t('pdf:capture.reselect')}
-            </DsButton>
-            {onPinRegion && (
+            {excerptCard && !isTouch && (
               <DsButton
                 variant="ghost"
-                size="sm"
-                onClick={() => {
-                  const name = captureBaseName(documentTitle, t('pdf:capture.untitled'));
-                  onPinRegion({
-                    blob: extractionCard.blob,
-                    page: extractionCard.page,
-                    title: t('pdf:pinned.card_title', { name, page: extractionCard.page }),
-                  });
-                  showGlobalNotification(
-                    'success',
-                    t('pdf:pinned.pinned_toast', { page: extractionCard.page }),
-                  );
-                  onExitRef.current();
-                }}
+                size="icon"
+                iconOnly
+                draggable
+                onDragStart={handleRegionDragStart}
+                onDragEnd={handleRegionDragEnd}
+                data-testid="pdf-region-drag-chip"
+                title={t('pdf:capture.drag_to_note_or_map')}
+                aria-label={t('pdf:capture.drag_to_note_or_map')}
+                className="shrink-0 cursor-grab text-muted-foreground active:cursor-grabbing"
               >
-                {t('pdf:capture.mode_pin')}
+                <DotsSixVertical size={16} aria-hidden="true" />
               </DsButton>
             )}
+            <span className="ds-pdf__capture-result-title min-w-0 flex-1 truncate">{resultTitle}</span>
+            <span className="ds-pdf__capture-result-meta shrink-0 font-mono tabular-nums">
+              P.{excerptCard?.page ?? extractionCard?.page}
+            </span>
             <DsButton
+              ref={resultCloseRef}
               variant="ghost"
-              size="sm"
-              onClick={() => void handleFallbackAskInChat()}
+              size="icon"
+              iconOnly
+              aria-label={t('pdf:a11y.close')}
+              title={t('pdf:a11y.close')}
+              onClick={exitCapture}
             >
-              {t('pdf:capture.ask_in_chat')}
+              <X size={16} aria-hidden="true" />
             </DsButton>
-            {!extractionCard.failed && (
-              <DsButton
-                variant="ghost"
-                size="sm"
-                className="border-[color:var(--button-primary-border)] bg-[color:var(--button-primary-surface)] text-[color:var(--button-primary-foreground)] hover:bg-[color:var(--button-primary-hover)] active:bg-[color:var(--button-primary-active)]"
-                onClick={() => void handleCopyExtracted()}
-              >
-                {t('pdf:capture.copy_result')}
-              </DsButton>
-            )}
           </div>
-        </div>
-      ) : null}
 
-      {excerptCard ? (
-        <div
-          className="ds-pdf__capture-result ui-rise-in"
-          role="dialog"
-          aria-label={t('pdf:interop.drag_region')}
-          data-testid="pdf-region-excerpt-card"
-          data-track={excerptCard.track}
-          onPointerDown={(event) => event.stopPropagation()}
-        >
-          <div className="ds-pdf__capture-result-header">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="ds-pdf__capture-result-title">{t('pdf:interop.drag_region')}</span>
-              <span
-                className="inline-flex items-center gap-1 rounded-full border border-border/35 px-2 py-0.5 text-[11px] text-muted-foreground"
-                data-testid="pdf-region-track-badge"
-              >
-                <span
-                  className={cn(
-                    'h-1.5 w-1.5 shrink-0 rounded-full',
-                    excerptCard.recognizing
-                      ? 'bg-warning'
-                      : excerptCard.track === 'image-only'
-                        ? 'bg-muted-foreground'
-                        : 'bg-primary',
-                  )}
-                  aria-hidden="true"
+          <div className="ds-pdf__capture-result-body">
+            {excerptCard && (
+              <>
+                {excerptCard.dataUrl && (
+                  <img
+                    src={excerptCard.dataUrl}
+                    alt=""
+                    draggable={false}
+                    className="max-h-40 w-full rounded-md object-contain"
+                  />
+                )}
+                <div className="flex min-w-0 items-center justify-between gap-1">
+                  <span
+                    className="min-w-0 truncate text-xs text-muted-foreground"
+                    data-testid="pdf-region-track-badge"
+                    role="status"
+                  >
+                    {excerptCard.recognizing
+                      ? t('pdf:interop.recognizing_region')
+                      : excerptCard.track === 'vision-ocr'
+                        ? t('pdf:interop.track_vision_badge')
+                        : excerptCard.track === 'native-text'
+                          ? t('pdf:interop.track_native_badge')
+                          : t('pdf:interop.track_image_only_badge')}
+                  </span>
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    disabled={excerptCard.recognizing}
+                    data-testid="pdf-region-recognize-btn"
+                    onClick={() => void handleRecognizeExcerptRegion()}
+                  >
+                    {t('pdf:interop.recognize_region')}
+                  </DsButton>
+                </div>
+                <textarea
+                  ref={resultTextRef}
+                  className={cn('ds-pdf__capture-result-textarea', excerptCard.latex && 'font-mono tabular-nums')}
+                  rows={3}
+                  data-testid="pdf-region-excerpt-text"
+                  aria-label={t('pdf:interop.extracted_text_placeholder')}
+                  placeholder={t('pdf:interop.extracted_text_placeholder')}
+                  value={excerptCard.extractedText}
+                  onChange={(event) => {
+                    const text = event.target.value;
+                    setExcerptCard((prev) => prev && ({
+                      ...prev, extractedText: text, latex: extractLatexFromRecognizedText(text),
+                    }));
+                  }}
                 />
-                <span>
-                  {excerptCard.recognizing
-                    ? t('pdf:interop.recognizing_region')
-                    : excerptCard.track === 'vision-ocr'
-                      ? t('pdf:interop.track_vision_badge')
-                      : excerptCard.track === 'native-text'
-                        ? t('pdf:interop.track_native_badge')
-                        : t('pdf:interop.track_image_only_badge')}
-                </span>
-              </span>
-            </div>
-            <span className="ds-pdf__capture-result-meta font-mono tabular-nums">P.{excerptCard.page}</span>
-          </div>
-          {excerptCard.dataUrl ? (
-            <img
-              src={excerptCard.dataUrl}
-              alt=""
-              draggable={false}
-              className="max-h-40 w-full rounded-md border border-border/35 object-contain"
-            />
-          ) : null}
-          <textarea
-            className={cn(
-              'ds-pdf__capture-result-textarea',
-              excerptCard.latex && 'font-mono tabular-nums',
+              </>
             )}
-            rows={3}
-            data-testid="pdf-region-excerpt-text"
-            placeholder={t('pdf:interop.extracted_text_placeholder')}
-            value={excerptCard.extractedText}
-            onChange={(event) => {
-              const nextValue = event.target.value;
-              setExcerptCard((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      extractedText: nextValue,
-                      latex: extractLatexFromRecognizedText(nextValue),
-                    }
-                  : null,
-              );
-            }}
-          />
+            {extractionCard && (extractionCard.failed ? (
+              <p className="ds-pdf__capture-result-empty">{t('pdf:capture.extract_fallback_hint')}</p>
+            ) : (
+              <textarea
+                ref={resultTextRef}
+                aria-label={resultTitle}
+                className="ds-pdf__capture-result-textarea font-mono tabular-nums"
+                rows={extractionCard.mode === 'table' ? 7 : 5}
+                value={extractionCard.text}
+                onChange={(event) => {
+                  const text = event.target.value;
+                  setExtractionCard((prev) => prev && { ...prev, text });
+                }}
+              />
+            ))}
+          </div>
+
           <div className="ds-pdf__capture-result-actions">
-            <DsButton
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                cancelCapture();
-              }}
-            >
-              {t('pdf:capture.reselect')}
-            </DsButton>
-            <DsButton
-              variant="ghost"
-              size="sm"
-              disabled={excerptCard.recognizing}
-              data-testid="pdf-region-recognize-btn"
-              onClick={() => void handleRecognizeExcerptRegion()}
-            >
-              {t('pdf:interop.recognize_region')}
-            </DsButton>
-            <DsButton
-              variant="ghost"
-              size="sm"
-              data-testid="pdf-region-occlusion-btn"
-              onClick={() =>
-                void openOcclusionBuilder(
-                  excerptCard.blob,
-                  excerptCard.page,
-                  excerptCard.rect,
-                )
-              }
-            >
-              {t('pdf:interop.create_occlusion_card')}
-            </DsButton>
-            <button
-              type="button"
-              draggable
-              onDragStart={handleRegionDragStart}
-              onDragEnd={handleRegionDragEnd}
-              data-testid="pdf-region-drag-chip"
-              title={t('pdf:interop.drag_region')}
-              aria-label={t('pdf:interop.drag_region')}
-              className={cn(
-                'inline-flex h-7 select-none items-center gap-1 rounded-full border border-border/35 bg-card/95 px-2.5',
-                'cursor-grab text-xs text-muted-foreground transition-colors hover:text-foreground active:cursor-grabbing',
-              )}
-            >
-              <DotsSixVertical size={14} aria-hidden="true" />
-              <span>{t('pdf:interop.drag_region')}</span>
-            </button>
+            <AppMenu open={moreOpen} onOpenChange={setMoreOpen}>
+              <AppMenuTrigger asChild>
+                <DsButton variant="ghost" size="icon" iconOnly aria-label={t('pdf:toolbar.more')} title={t('pdf:toolbar.more')}>
+                  <DotsThree size={18} weight="bold" />
+                </DsButton>
+              </AppMenuTrigger>
+              <AppMenuContent align="start" aria-label={t('pdf:toolbar.more')}>
+                <AppMenuItem onClick={cancelCapture}>{t('pdf:capture.reselect')}</AppMenuItem>
+                {excerptCard && (
+                  <AppMenuItem
+                    data-testid="pdf-region-occlusion-btn"
+                    onClick={() => void openOcclusionBuilder(excerptCard.blob, excerptCard.page, excerptCard.rect)}
+                  >
+                    {t('pdf:interop.create_occlusion_card')}
+                  </AppMenuItem>
+                )}
+                {extractionCard && onPinRegion && (
+                  <AppMenuItem onClick={() => {
+                    const { blob, page, rect } = extractionCard;
+                    const name = captureBaseName(documentTitle, t('pdf:capture.untitled'));
+                    onPinRegion({
+                      blob, page, rect,
+                      title: t('pdf:pinned.card_title', { name, page }) + capturePositionSuffix(rect),
+                    });
+                    showGlobalNotification('success', t('pdf:pinned.pinned_toast', { page }));
+                    onExitRef.current();
+                  }}>
+                    {t('pdf:capture.mode_pin')}
+                  </AppMenuItem>
+                )}
+              </AppMenuContent>
+            </AppMenu>
+            {excerptCard && (
+              <DsButton
+                variant="ghost"
+                size="icon"
+                iconOnly
+                title={noteLabel}
+                aria-label={noteLabel}
+                disabled={busy || (!excerptCard.rect && !hasExcerptText)}
+                onClick={saveExcerpt}
+              >
+                <NotePencil size={16} aria-hidden="true" />
+              </DsButton>
+            )}
+            <span className="flex-1" />
+            {excerptCard && (
+              <>
+                <DsButton
+                  aria-label={t('pdf:capture.attach_image')}
+                  title={t('pdf:capture.attach_image')}
+                  variant={hasExcerptText ? 'ghost' : 'primary'}
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void attachExcerpt('image')}
+                >
+                  <Image className="ds-pdf__capture-icon hidden" size={16} aria-hidden="true" />
+                  <span className="ds-pdf__capture-label">{t('pdf:capture.attach_image')}</span>
+                </DsButton>
+                <DsButton
+                  aria-label={t('pdf:capture.attach_text')}
+                  title={t('pdf:capture.attach_text')}
+                  variant={hasExcerptText ? 'primary' : 'ghost'}
+                  size="sm"
+                  disabled={busy || !hasExcerptText}
+                  onClick={() => void attachExcerpt('text')}
+                >
+                  <Quotes className="ds-pdf__capture-icon hidden" size={16} aria-hidden="true" />
+                  <span className="ds-pdf__capture-label">{t('pdf:capture.attach_text')}</span>
+                </DsButton>
+              </>
+            )}
+            {extractionCard && (
+              <>
+                <DsButton
+                  aria-label={t('pdf:capture.ask_in_chat')}
+                  title={t('pdf:capture.ask_in_chat')}
+                  variant={extractionCard.failed ? 'primary' : 'ghost'}
+                  size="sm"
+                  onClick={() => void handleFallbackAskInChat()}
+                >
+                  <ChatDots className="ds-pdf__capture-icon hidden" size={16} aria-hidden="true" />
+                  <span className="ds-pdf__capture-label">{t('pdf:capture.ask_in_chat')}</span>
+                </DsButton>
+                {!extractionCard.failed && (
+                  <DsButton
+                    aria-label={t('pdf:capture.copy_result')}
+                    title={t('pdf:capture.copy_result')}
+                    variant="primary"
+                    size="sm"
+                    onClick={() => void handleCopyExtracted()}
+                  >
+                    <Copy className="ds-pdf__capture-icon hidden" size={16} aria-hidden="true" />
+                    <span className="ds-pdf__capture-label">{t('pdf:capture.copy_result')}</span>
+                  </DsButton>
+                )}
+              </>
+            )}
           </div>
         </div>
-      ) : null}
+      )}
+      <SaveAsNoteFolderPicker {...noteFlow.pickerProps} />
     </div>
   );
 };

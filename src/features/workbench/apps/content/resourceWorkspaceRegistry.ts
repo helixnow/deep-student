@@ -9,6 +9,12 @@ export interface WorkbenchHydrateRecentResourceDetail {
 }
 
 const activeResources = new Map<ResourceWorkspaceType, string | null>();
+const activeListeners = new Set<() => void>();
+
+export function subscribeActiveWorkspaceResource(listener: () => void) {
+  activeListeners.add(listener);
+  return () => { activeListeners.delete(listener); };
+}
 const openHandlers = new Map<ResourceWorkspaceType, Set<(resourceId: string) => void>>();
 const pendingResources = new Map<ResourceWorkspaceType, string>();
 interface ActiveResourceWaiter {
@@ -53,6 +59,7 @@ export function setResourceWorkspaceActive(
   resourceId: string | null,
 ): void {
   activeResources.set(type, resourceId);
+  activeListeners.forEach(listener => listener());
   if (!resourceId) return;
   const waiters = activeWaiters.get(type);
   if (!waiters) return;
@@ -103,5 +110,5 @@ export function clearResourceWorkspaceActive(
   resourceId?: string | null,
 ): void {
   if (resourceId !== undefined && activeResources.get(type) !== resourceId) return;
-  activeResources.delete(type);
+  if (activeResources.delete(type)) activeListeners.forEach(listener => listener());
 }

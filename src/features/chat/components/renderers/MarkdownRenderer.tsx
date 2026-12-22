@@ -1,4 +1,4 @@
-import { resolveSourceWindowId } from '@/utils/sourceWindowId';
+import { resolveChatPreviewSource } from '@/utils/sourceWindowId';
 import React, { useMemo, useEffect, useCallback, useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BookOpen, ImageBroken } from '@phosphor-icons/react';
@@ -981,7 +981,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
           detail: {
             sourceId: sourceId || undefined,
             pageNumber,
-            sourceWindowId: resolveSourceWindowId(target),
+            ...resolveChatPreviewSource(target),
           },
         }));
       }
@@ -1327,8 +1327,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
 
         const note = /^#ds-note-(note_[A-Za-z0-9_-]+)$/.exec(href);
         if (note) {
+          const source = resolveChatPreviewSource(e.currentTarget);
           window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-            detail: { type: 'note', id: note[1], title: e.currentTarget.textContent || note[1] },
+            detail: {
+              type: 'note', id: note[1], title: e.currentTarget.textContent || note[1],
+              ...((source.sourceSessionId || source.sourceMessageId) && source),
+            },
           }));
           return;
         }

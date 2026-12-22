@@ -112,11 +112,13 @@ vi.mock('@/features/chat/services/selectionCardGeneration', () => ({
 }));
 
 import { PdfSelectionActions } from '../PdfSelectionActions';
+import { parseSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { SelectionTargetSessionProvider } from '@/shared/selection/SelectionTargetSessionContext';
 import { sharedPdfExcerptGuard } from '../../interop/pdfInteropBridge';
 
 const SELECTED = '费曼路径积分表述';
 
-function renderActions(props: Partial<React.ComponentProps<typeof PdfSelectionActions>> = {}) {
+function renderActions(props: Partial<React.ComponentProps<typeof PdfSelectionActions>> = {}, sessionId?: string) {
   // 阅读器根节点先于选区存在；延后一帧挂载，工具条才量得到定位容器
   const Host: React.FC = () => {
     const containerRef = React.useRef<HTMLDivElement>(null);
@@ -128,6 +130,7 @@ function renderActions(props: Partial<React.ComponentProps<typeof PdfSelectionAc
         <div data-page-number="3" className="textLayer">
           <span data-testid="page-text">{SELECTED}</span>
         </div>
+        <SelectionTargetSessionProvider value={sessionId}>
         {mounted && (
           <PdfSelectionActions
             containerRef={containerRef}
@@ -137,6 +140,7 @@ function renderActions(props: Partial<React.ComponentProps<typeof PdfSelectionAc
             {...props}
           />
         )}
+        </SelectionTargetSessionProvider>
       </div>
     );
   };
@@ -159,6 +163,7 @@ beforeEach(() => {
   window.getSelection()?.removeAllRanges();
   generateCardsFromSelection.mockReset();
   saveAsNoteStart.mockReset();
+  selectionToChatMock.mockReset();
   emitAutoExcerptMock.mockReset();
   sharedPdfExcerptGuard.reset();
   selectionState = {
@@ -361,6 +366,40 @@ describe('cards and chat handoff', () => {
     expect(input.contextAfter).toBe('后文');
   });
 
+  it('keeps equal quotes on the same page distinct and saves the same region to the note', async () => {
+    const view = renderActions({ selectionSourceId: 'file_lecture', interopResourceId: 'file_lecture' }, 'session_from_reader');
+    const page = screen.getByTestId('page-text').parentElement!;
+    page.getBoundingClientRect = () => new DOMRect(0, 0, 500, 1000);
+    for (const y of [100, 600]) {
+      selectTextInsidePage();
+      const range = window.getSelection()!.getRangeAt(0);
+      range.getClientRects = () => [new DOMRect(50, y, 150, 50)] as unknown as DOMRectList;
+      selectionState = { ...selectionState, isVisible: true, selectionRect: { top: y, left: 50, width: 150, height: 50, bottom: y + 50 } };
+      view.rerender(<view.Host />);
+      fireEvent.click(button('添加到聊天'));
+      if (y === 100) {
+        await waitFor(() => expect(selectionToChatMock).toHaveBeenCalledTimes(1));
+        window.getSelection()!.removeAllRanges();
+        selectionState = { ...selectionState, isVisible: false };
+        view.rerender(<view.Host />);
+      }
+    }
+    fireEvent.click(button('保存为笔记'));
+    await waitFor(() => expect(selectionToChatMock).toHaveBeenCalledTimes(2));
+    const calls = selectionToChatMock.mock.calls.map(([call]) => call);
+    for (const [index, call] of calls.entries()) {
+      expect(call).toMatchObject({
+        text: SELECTED, targetSessionId: 'session_from_reader', source: { locator: 'page:3' },
+      });
+      expect(parseSemanticAnchor(call.source.anchorUri)).toMatchObject({
+        kind: 'pdf', resourceId: 'file_lecture', page: 3, quote: SELECTED,
+        rect: { x: 0.1, y: index === 0 ? 0.1 : 0.6, w: 0.3, h: 0.05 },
+      });
+    }
+    expect(saveAsNoteStart.mock.calls[0][0].origin.anchorUri).toBe(calls[1].source.anchorUri);
+    expect(saveAsNoteStart.mock.calls[0][0].content).toContain(`> ${SELECTED}\n> — [量子力学讲义 · p.3](${calls[1].source.anchorUri})`);
+  });
+
   it('sends the selection snapshot with its page locator (not the whole document) when the resource is known', async () => {
     const onQuoteToChat = vi.fn();
     renderActions({ onQuoteToChat, selectionSourceId: 'file_lecture' });
@@ -498,6 +537,26 @@ describe('academic paper reading upgrades (reflow, lenses, pin-to-annotation, sh
     expect(toolbar).toHaveClass('ds-pdf__selection-grid');
     expect(toolbar.querySelector('[draggable="true"]')).toBeNull();
     expect(toolbar.querySelectorAll('button').length).toBeGreaterThanOrEqual(8);
+  });
+
+  it('keeps a quick card draft while the region picker temporarily owns the reader', async () => {
+    const props = { headerSlot: <span>colors</span>, suspended: false };
+    const view = renderActions(props);
+    selectTextInsidePage();
+    expect(button('添加到聊天')).toBeEnabled();
+    expect(screen.queryByRole('button', { name: '快速闪卡' })).toBeNull();
+    fireEvent.click(button('更多'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: '快速闪卡' }));
+    const front = await screen.findByTestId('pdf-quick-card-front');
+    fireEvent.change(front, { target: { value: '未保存的编辑' } });
+    selectionState = { ...selectionState, isVisible: false };
+    props.suspended = true;
+    view.rerender(<view.Host />);
+    expect(front).not.toBeVisible();
+    props.suspended = false;
+    view.rerender(<view.Host />);
+    expect(front).toBeVisible();
+    expect(front).toHaveValue('未保存的编辑');
   });
 
   it('merges highlight headerSlot and draggable excerpt chip into a single SelectionToolbar popover', () => {

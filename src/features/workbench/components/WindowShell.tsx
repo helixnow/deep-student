@@ -15,6 +15,8 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ContainerSizeProvider } from '@/hooks/useBreakpoint';
+import { SelectionTargetSessionProvider } from '@/shared/selection/SelectionTargetSessionContext';
+import { useChatPreviewOrigin } from '../core/chatPreviewOrigin';
 import type {
   DisplayMode,
   Frame,
@@ -382,6 +384,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
 }) => {
   const { t } = useTranslation('workbench');
   const win = useWindowStore((s) => s.windows[windowId]);
+  const previewOrigin = useChatPreviewOrigin(win);
   const desktopSize = useWindowStore((s) => s.desktopSize);
   const ratio = useWindowStore((s) =>
     getTilingRatioForWindow(s.windows, s.tilingRatios, windowId),
@@ -1455,6 +1458,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
     >
       <WindowTitleBar
         windowId={windowId}
+        previewOrigin={previewOrigin}
         appTypeId={win.typeId}
         title={win.title}
         focused={focused}
@@ -1487,7 +1491,9 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
               : Math.max(0, Math.round(liveFrame.h - TITLEBAR_HEIGHT))
           }
         >
-          {children ?? <WindowBody windowId={windowId} />}
+          <SelectionTargetSessionProvider value={previewOrigin?.sessionId}>
+            {children ?? <WindowBody windowId={windowId} />}
+          </SelectionTargetSessionProvider>
         </ContainerSizeProvider>
       </div>
       <WindowResizeHandles

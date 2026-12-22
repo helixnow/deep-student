@@ -6,6 +6,9 @@
  * 编辑中 Esc 取消、Ctrl/Cmd+Enter 保存。
  */
 import React from 'react';
+import { createPortal } from 'react-dom';
+import { dispatchTypedEvent } from '@/events/registry';
+import { Z_INDEX } from '@/config/zIndex';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowCounterClockwise,
@@ -31,6 +34,7 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { ReviewSourceRow, reviewSourceLinkClass } from '@/components/review/ReviewSourceRow';
 import { coarseHitClassFor32 } from '@/components/ui/coarseHit';
 import { Input } from '@/components/ui/shad/Input';
 import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/components/ui/app-menu/AppMenu';
@@ -47,7 +51,7 @@ import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
 import {
   cardMediaSourceTexts,
   openCardSourceTarget,
-  resolveCardSource,
+  resolveCardMediaSource,
   resolveCardUnderlyingAnchors,
 } from '../cardSource';
 import {
@@ -82,6 +86,7 @@ import { usePersistedUndoExpiry } from '../hooks/usePersistedUndoExpiry';
 import { UndoNudge } from '../review/UndoNudge';
 import { formatDuration, useCardAnswerClock, useNow } from '../review/useSessionClock';
 import { openReviewCardSource } from '../review/openReviewCardSource';
+import { subscribeInlineReviewUpdates } from '../review/inlineReviewUpdates';
 import { askAiAboutCard, askAiAboutCards } from '../review/askAiAboutCard';
 import { getReviewCardSpeechText, hasReviewCardAudio } from '../review/cardSpeechText';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -193,6 +198,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   const ratingPreviews = useFsrsReviewStore((state) => state.ratingPreviews);
   const sessionGeneration = useFsrsReviewStore((state) => state.sessionGeneration);
   const current = queue[queueIndex];
+  React.useEffect(() => subscribeInlineReviewUpdates(), [sessionGeneration]);
 
   // The Again and leech actions can edit a different card from the one on screen.
   // A peer rating may remove that target while the learner is typing.
@@ -230,19 +236,34 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   }, [editing, errorKind, isActive, ratingBusy, sessionGeneration]);
 
   const beginSourceLookup = useLatestCardLookup(isActive && !editing ? current : null);
+  const [sourceVisit, setSourceVisit] = React.useState<{
+    generation: number; cardId: string; rated: number;
+  } | null>(null);
+  // The review stays mounted while the source is focused. Never restart its queue on return.
+  React.useLayoutEffect(() => {
+    if (isActive) setSourceVisit(null);
+  }, [isActive, sessionGeneration, current?.id, sessionRatedCount]);
+  const rememberSourceVisit = React.useCallback(() => {
+    if (current) setSourceVisit({ generation: sessionGeneration, cardId: current.id, rated: sessionRatedCount });
+  }, [current, sessionGeneration, sessionRatedCount]);
   const openSource = React.useCallback(async (anchor?: { anchorUri: string; locatorLabel: string }) => {
     if (!current) return;
     const isCurrent = beginSourceLookup();
     try {
       if (anchor) {
+        rememberSourceVisit();
         await openCardSourceTarget({ kind: 'anchor', ...anchor }, 'flashcards-review');
-      } else if (!await openReviewCardSource(current, isCurrent) && isCurrent()) {
+      } else if (!await openReviewCardSource(current, isCurrent, rememberSourceVisit) && isCurrent()) {
+        setSourceVisit(null);
         showGlobalNotification('info', t('session.noSource'));
       }
     } catch {
-      if (isCurrent()) showGlobalNotification('warning', t('session.sourceFailed'));
+      if (isCurrent()) {
+        setSourceVisit(null);
+        showGlobalNotification('warning', t('session.sourceFailed'));
+      }
     }
-  }, [beginSourceLookup, current, t]);
+  }, [beginSourceLookup, current, rememberSourceVisit, t]);
   const askAi = React.useCallback(() => {
     if (current) askAiAboutCard(current, t);
   }, [current, t]);
@@ -513,9 +534,8 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   }, [lastSuspended, queue]);
 
   // 音视频转写制成的卡：翻面后可回看讲到该知识点的片段；评「重来」后提示条里也给回看入口
-  const currentMediaSource = React.useMemo(() => findReviewCardMediaSource(current), [current]);
-  const currentUnderlyingAnchors = React.useMemo(() => {
-    if (!current) return [];
+  const { currentMediaSource, currentUnderlyingAnchors } = React.useMemo(() => {
+    if (!current) return { currentMediaSource: null, currentUnderlyingAnchors: [] };
     const texts = cardMediaSourceTexts({
       back: current.back,
       front: current.front,
@@ -523,55 +543,59 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
       extra_fields: current.extraFields,
     });
     const card = { extraFields: current.extraFields };
-    const anchors = resolveCardUnderlyingAnchors(card, texts);
-    if (current.extraFields?._origin_kind === 'pdf-quick-local') {
-      const source = resolveCardSource(card, texts);
-      if (source?.kind === 'anchor' && !anchors.some(item => item.anchorUri === source.anchorUri)) {
-        anchors.unshift({ ...source, kind: 'pdf' });
-      }
-    }
-    return anchors;
-  }, [current]);
+    const anchors = resolveCardUnderlyingAnchors(card, texts, true);
+    const singleNote = anchors.filter(a => a.kind === 'note').length === 1;
+    return {
+      currentMediaSource: resolveCardMediaSource(card, texts),
+      currentUnderlyingAnchors: anchors.map(anchor => ({
+        ...anchor,
+        locatorLabel: anchor.kind === 'note' && singleNote
+          ? t('session.backToNote')
+          : anchor.locatorLabel || t(`session.sourceKind.${anchor.kind}`),
+      })),
+    };
+  }, [current, t]);
   const lastReviewMediaSource = React.useMemo(() => {
     if (!lastReview || lastReview.rating !== 1) return null;
     return findReviewCardMediaSource(lastReview.queueSnapshot?.find((card) => card.id === lastReview.cardStateId));
   }, [lastReview]);
-  const renderMediaChip = (source: CardMediaSource) => (
+  const renderMediaLink = (source: CardMediaSource) => (
     <DsButton
       type="button"
       variant="ghost"
       size="sm"
-      className="wb-fc-media-chip max-w-full gap-1 rounded-full text-xs"
+      className={reviewSourceLinkClass}
       aria-label={t('review.rewatchSourceTitle', { time: source.label })}
-      title={t('review.rewatchSourceTitle', { time: source.label })}
       // 窗口级快捷键会把 Space/Enter 当翻面/评分，聚焦本按钮时让给按钮本身
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
       }}
-      onClick={() => openCardMediaSource(source.resourceId, source.seconds)}
+      onClick={() => {
+        rememberSourceVisit();
+        openCardMediaSource(source.resourceId, source.seconds);
+      }}
     >
       <Play size={11} weight="fill" aria-hidden="true" />
-      <span className="truncate">{t('review.rewatchSource', { time: source.label })}</span>
+      <span>{t('review.rewatchSource', { time: source.label })}</span>
     </DsButton>
   );
   const taskPage = current?.ankiCardId && !currentMediaSource && !currentUnderlyingAnchors.length &&
     !current.extraFields?._source_anchor ? current.sourcePage : undefined;
-  const renderSourceChip = (label: string, onClick: () => void, key: string) => (
+  const renderSourceLink = (label: string, onClick: () => void, key: string) => (
     <DsButton
       key={key}
       type="button"
       variant="ghost"
       size="sm"
-      className="wb-fc-media-chip max-w-full gap-1 rounded-full text-xs tabular-nums"
+      className={reviewSourceLinkClass}
       aria-label={`${t('session.viewSource')} ${label}`}
-      title={label}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
       }}
       onClick={onClick}
     >
       <ArrowSquareOut size={11} aria-hidden="true" />
-      <span className="truncate">{label}</span>
+      <span>{label}</span>
     </DsButton>
   );
 
@@ -1044,6 +1068,37 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     );
   }
 
+  const sourceReturn = !isActive && sourceVisit && sourceVisit.generation === sessionGeneration && createPortal(
+    <div
+      className="fixed left-1/2 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-1 rounded-full border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+      style={{
+        bottom: 'calc(4.5rem + max(var(--keyboard-inset, 0px), var(--mobile-safe-area-bottom, 0px)))',
+        zIndex: Z_INDEX.popover,
+      }}
+    >
+      <DsButton
+        type="button" variant="ghost" size="sm"
+        className="gap-1.5 rounded-full px-3 text-primary"
+        onClick={() => {
+          setSourceVisit(null);
+          dispatchTypedEvent('NAVIGATE_TO_VIEW', { view: 'flashcards' });
+        }}
+      >
+        <ArrowLeft size={15} aria-hidden="true" />
+        {!isSessionEnded && sourceVisit.cardId === current?.id && sourceVisit.rated === sessionRatedCount
+          ? t('session.returnToCard') : t('session.returnToReview')}
+      </DsButton>
+      <DsButton
+        type="button" variant="ghost" iconOnly size="sm"
+        className="rounded-full" aria-label={t('session.dismissReturn')}
+        onClick={() => setSourceVisit(null)}
+      >
+        <X size={14} aria-hidden="true" />
+      </DsButton>
+    </div>,
+    document.body,
+  );
+
   if (!editing && isSessionEnded) {
     const stillDue = (remainingDueAfterSession ?? 0) > 0;
     // If we rated cards this session then the queue was reconciled empty,
@@ -1086,13 +1141,14 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     if ((showAsEmpty || sessionDone) && persistedUndoBanner) {
       return (
         <div className="flex h-full min-h-0 flex-col">
+          {sourceReturn}
           <div className="px-4 pt-3 sm:px-5">{persistedUndoBanner}</div>
           <div className="min-h-0 flex-1">{summaryNode}</div>
         </div>
       );
     }
 
-    return summaryNode;
+    return <>{sourceReturn}{summaryNode}</>;
   }
 
   // 进度按「本轮已评 / (已评 + 剩余)」：学习步骤中的卡会回到队尾，queueIndex 常停在 0，
@@ -1105,6 +1161,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   // 底部留出移动端手势导航安全区（评分栏贴屏幕底部，避免与 Home indicator 冲突）
   return (
     <div ref={sessionRef} className="wb-fc-session flex h-full min-h-0 flex-col gap-3 px-4 pt-4 pb-[calc(1rem+var(--mobile-safe-area-bottom,0px))] sm:px-5 sm:pt-5 sm:pb-[calc(1.25rem+var(--mobile-safe-area-bottom,0px))]">
+      {sourceReturn}
       {!editing && (
         <div
           className="wb-fc-session-progress"
@@ -1566,15 +1623,15 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
           ) : null}
           backAccessory={
             currentMediaSource || taskPage || currentUnderlyingAnchors.length > 0 ? (
-              <div role="group" aria-label={t('session.viewSource')} className="flex max-w-full items-center gap-1">
-                {currentMediaSource ? renderMediaChip(currentMediaSource) : null}
-                {taskPage ? renderSourceChip(`p.${taskPage}`, () => void openSource(), 'task-page') : null}
-                {currentUnderlyingAnchors.map(({ locatorLabel, anchorUri }) => renderSourceChip(
+              <ReviewSourceRow label={t('session.viewSource')}>
+                {currentMediaSource ? renderMediaLink(currentMediaSource) : null}
+                {taskPage ? renderSourceLink(`p.${taskPage}`, () => void openSource(), 'task-page') : null}
+                {currentUnderlyingAnchors.map(({ locatorLabel, anchorUri }) => renderSourceLink(
                   locatorLabel,
                   () => void openSource({ anchorUri, locatorLabel }),
                   anchorUri,
                 ))}
-              </div>
+              </ReviewSourceRow>
             ) : null
           }
         />
@@ -1593,7 +1650,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               secondaryAction={lastAgainCard ? (
                 <div className="flex flex-wrap items-center gap-1">
                   {deferredFeedback}
-                  {lastReviewMediaSource ? renderMediaChip(lastReviewMediaSource) : null}
+                  {lastReviewMediaSource ? renderMediaLink(lastReviewMediaSource) : null}
                   <DsButton
                     type="button"
                     variant="ghost"
@@ -1626,7 +1683,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                     </DsButton>
                   ) : null}
                 </div>
-              ) : (lastReviewMediaSource ? renderMediaChip(lastReviewMediaSource) : deferredFeedback)}
+              ) : (lastReviewMediaSource ? renderMediaLink(lastReviewMediaSource) : deferredFeedback)}
             />
           </div>
           <RatingBar

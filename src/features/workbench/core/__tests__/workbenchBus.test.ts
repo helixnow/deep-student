@@ -74,6 +74,27 @@ afterEach(() => {
 });
 
 describe('workbenchBus async activation', () => {
+  it('opens a new workspace beside the conversation without repositioning an existing workspace', () => {
+    const session = openTarget();
+    const state = useWindowStore.getState;
+    state().setDisplayMode(session, 'tiled-left');
+    const request = {
+      typeId: 'translation', reason: 'api' as const,
+      placement: { mode: 'beside' as const, anchorWindowId: session },
+    };
+    const off = registerResourceWorkspace('translation', vi.fn());
+    try {
+      const first = workbenchBus.launch({ ...request, instanceKey: 'tr_first' })!;
+      expect(state().windows[first].displayMode).toBe('tiled-right');
+      expect(state().windows[first].instanceKey).toBeNull();
+      state().setDisplayMode(first, 'floating');
+      expect(workbenchBus.launch({ ...request, instanceKey: 'tr_second' })).toBe(first);
+      expect(state().windows[first].displayMode).toBe('floating');
+    } finally {
+      off();
+    }
+  });
+
   it.each(['exam', 'essay', 'translation'] as const)('%s 资源请求复用同一个工作区并发送内部定位事件', (typeId) => {
     const events: unknown[] = [];
     const unregister = registerResourceWorkspace(typeId, (resourceId) => {

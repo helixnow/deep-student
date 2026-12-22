@@ -5,11 +5,13 @@ import { ANCHOR_PULSE_DURATION_MS, clampRevealPage, rotateNormalizedRect, waitFo
 
 interface PdfRevealOptions {
   documentKey: unknown;
+  focusScopeId?: string;
   resourceIds: readonly string[];
   containerRef: React.RefObject<HTMLElement | null>;
   viewportRef: React.RefObject<HTMLElement | null>;
   numPages: number;
   onNavigate: (page: number) => void;
+  onPageOnly?: (page: number, requestedPage: number) => void;
 }
 
 /** 每个挂载的阅读器独立注册；回调只读取当前文档与最新导航参数。 */
@@ -45,14 +47,23 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
       pending.current = null;
       const page = clampRevealPage(anchor.page, latest.current.numPages);
       latest.current.onNavigate(page);
-      if (!pulse) return true;
+      // A rectangle from a missing page must never be painted on a different page.
+      if (page !== anchor.page) {
+        latest.current.onPageOnly?.(page, anchor.page);
+        return true;
+      }
+      if (!pulse || (!anchor.rect && !anchor.quote)) return true;
       const controller = new AbortController();
       controllerRef.current = controller;
       const { signal } = controller;
       const documentKey = latest.current.documentKey;
       const isCurrent = () => !signal.aborted && latest.current.documentKey === documentKey && matches(anchor) && key === seq.current;
       void waitForPdfPageElement(latest.current.viewportRef.current, page, { isCurrent, signal }).then((pageEl) => {
-        if (!pageEl || !isCurrent()) return;
+        if (!isCurrent()) return;
+        if (!pageEl) {
+          latest.current.onPageOnly?.(page, anchor.page);
+          return;
+        }
         const rect = anchor.rect && rotateNormalizedRect(anchor.rect, 0);
         if (rect) {
           setOverlay({ page, rect, key });
@@ -61,12 +72,17 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
           });
           rafRef.current = requestAnimationFrame(() => {
             rafRef.current = null;
-            if (isCurrent()) pageEl.querySelector('.ds-pdf__anchor-pulse')?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+            if (isCurrent()) pageEl.querySelector('.ds-pdf__anchor-pulse')?.scrollIntoView?.({
+              block: 'center',
+              behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+            });
           });
         } else if (anchor.quote) {
-          void import('../quoteFlash').then(({ flashQuoteOnPage }) => {
+          void import('../quoteFlash').then(async ({ flashQuoteOnPage }) => {
             const root = latest.current.viewportRef.current;
-            if (isCurrent() && root) void flashQuoteOnPage(root, page, anchor.quote!, 3000, signal);
+            if (!isCurrent() || !root) return;
+            const located = await flashQuoteOnPage(root, page, anchor.quote!, 3000, signal);
+            if (isCurrent() && !located) latest.current.onPageOnly?.(page, anchor.page);
           });
         }
       });
@@ -84,6 +100,7 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
     let disposed = false;
     const canHandle = (anchor: PdfSemanticAnchor) => !disposed && latest.current.documentKey === documentKey && matches(anchor);
     const unregister = getAppKernel().anchors.registerAnchorRevealHandler('pdf', {
+      scopeId: options.focusScopeId,
       canHandle: (anchor) => {
         if (!canHandle(anchor)) return false;
         return latest.current.containerRef.current?.contains(document.activeElement) ? 'exact-focused' : 'exact-mounted';
@@ -106,7 +123,7 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
       disposed = true;
       unregister();
     };
-  }, [options.documentKey, idsKey, apply, matches]);
+  }, [options.documentKey, options.focusScopeId, idsKey, apply, matches]);
 
   useEffect(() => {
     const request = pending.current;

@@ -71,7 +71,7 @@ import { PdfViewportPriorityContext, renderCancelablePdfCanvas } from './Cancela
 import type { PinnedPdfRegion } from './PdfPinnedRegionsOverlay';
 import type { PinRegionPayload } from './PdfRegionCapture';
 import { resourceIdFromDstuPath } from '../pdfAnnotationList';
-import { sendSelectionToChatInput } from '../selectionStudyActions';
+import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { openUrl } from '@/utils/urlOpener';
 import { isMobilePlatform } from '@/utils/platform';
@@ -268,6 +268,7 @@ export interface EnhancedPdfViewerProps {
   /** P0 选区即上下文：源资源 id（tb_xxx/file_xxx），透传给 PdfSelectionActions。
    *  提供时划词条渲染「引用到聊天」（选区快照 + page locator 的结构化 contextRef）。 */
   selectionSourceId?: string;
+  focusScopeId?: string;
 }
 
 const ZOOM_LEVELS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0];
@@ -605,7 +606,9 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   onBookmarksChange,
   onQuoteToChat,
   selectionSourceId,
+  focusScopeId,
 }) => {
+  const targetSessionId = useSelectionTargetSessionId();
   const { t } = useTranslation(['pdf', 'textbook', 'common', 'workbench']);
 
   // ========== PDF 设置集成 ==========
@@ -2079,7 +2082,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       showHighlightMenu || activeHighlightId !== null || refPreviewCard !== null ||
       showPaperGuideMenu || showMoreMenu || showZoomMenu ||
       sidebarMode !== 'none' || showSearch || highlightToolActive;
-    if (!hasOverlay) return;
+    if (!hasOverlay || regionCaptureActive) return;
     return registerVisibilityGuardedBackHandler(containerRef, () => {
       if (selectionTranslation) {
         setSelectionTranslation(null);
@@ -2125,6 +2128,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       return false;
     }, BACK_PRIORITY.overlay);
   }, [
+    regionCaptureActive,
     showHighlightMenu,
     activeHighlightId,
     refPreviewCard,
@@ -2772,6 +2776,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       const newEntry: PinnedPdfRegion = {
         id: `pin-${crypto.randomUUID()}`,
         page: payload.page,
+        rect: payload.rect,
         title: payload.title,
         blob: payload.blob,
         imageUrl: nextUrl,
@@ -3018,21 +3023,21 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         title: readableTitle, sourceId: effectiveSourceId, numPages, currentPage, mode,
         outlineText: formatPdfOutlineForAgent(outline, outlinePages), pageTexts,
       });
-      const result = await selectionToChat({
+      const pages = pageTexts.map(item => item.page);
+      await selectionToChat({
         text: snapshot,
+        targetSessionId,
+        draftText: attachOnly ? undefined : prompt,
         source: {
-          kind: 'pdf', sourceId: effectiveSourceId ?? undefined,
-          locator: buildSelectedPagesLocator(pageTexts.map(item => item.page), currentPage),
+          kind: 'pdf', sourceId: effectiveSourceId ?? undefined, pagesContext: true,
+          pages,
+          locator: buildSelectedPagesLocator(pages, currentPage),
           title: fileName || readableTitle,
         },
-        silent: !attachOnly,
       });
-      if (result.success && !attachOnly && pdfDocRef.current === doc) {
-        sendSelectionToChatInput({ text: prompt, sourceName: fileName || readableTitle, page: currentPage });
-      }
     },
     [fileName, currentPage, numPages, selectedPages, outline, outlinePages,
-      selectionSourceId, resourcePath, extractPdfPageAcademicText, t],
+      selectionSourceId, targetSessionId, resourcePath, extractPdfPageAcademicText, t],
   );
 
   // 跳转到书签页面（桌面侧栏保持打开便于连续跳转；移动端由调用处关闭子屏）
@@ -3992,6 +3997,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      // 框选的关闭、输入和菜单按键由框选层处理，不能同时触发翻页或关闭底下的面板。
+      if (regionCaptureActive && (e.key === 'Escape' || (e.target instanceof Element && e.target.closest('.ds-pdf__capture-result')))) return;
       // 如果焦点在输入框中，忽略大部分快捷键
       const isInputFocused = document.activeElement?.tagName === 'INPUT' || 
                               document.activeElement?.tagName === 'TEXTAREA';
@@ -4216,6 +4223,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       container.removeEventListener('keydown', handleKeyDown);
     };
   }, [
+    regionCaptureActive,
     showSearch,
     showHighlightMenu,
     highlightToolActive,
@@ -4780,11 +4788,17 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   useEffect(() => setAutoExcerptActive(false), [fileSourceKey, resourcePath]);
   const anchorPulseOverlay = usePdfAnchorReveal({
     documentKey: fileSourceKey,
+    focusScopeId,
     resourceIds: matchedResourceIds,
     containerRef,
     viewportRef: pageContainerRef,
     // 源变化的首帧仍可能留着旧 numPages，不能用它裁剪新文档的定位页码。
     numPages: switchingDocument ? 0 : numPages,
+    onPageOnly: (page, requestedPage) => {
+      showGlobalNotification('info', page === requestedPage
+        ? t('pdf:interop.page_only', { page })
+        : t('pdf:interop.page_changed', { page, requestedPage }));
+    },
     onNavigate: (targetPage) => {
       initialScrollDoneRef.current = true;
       goToPage(targetPage, { forceJump: true });
@@ -6080,10 +6094,11 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
           key={resourcePath ?? fileName ?? 'pdf'}
           containerRef={containerRef}
           enabled={resolvedEnableTextSelection && !highlightToolActive}
+          suspended={regionCaptureActive}
           isMobileLike={isMobileLike}
           documentTitle={fileName}
           onQuoteToChat={onQuoteToChat}
-          selectionSourceId={selectionSourceId}
+          selectionSourceId={interopResourceId}
           onPinToAnnotation={canPersistAnnotations ? handlePinToAnnotation : undefined}
           interopResourceId={interopResourceId}
           interopAliasResourceId={vfsNodeResourceId}
@@ -6258,7 +6273,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       )}
 
       {/* 文内引用 / 图表 / 公式就地预览卡片（不跳离当前页即可查看完整参考文献题录或图注） */}
-      {refPreviewCard && (
+      {!regionCaptureActive && refPreviewCard && (
         <div
           ref={isMobileLike ? undefined : refPreviewMenu.ref}
           className={`ds-pdf__ref-preview-card ui-rise-in ${isMobileLike ? 'ds-pdf__ref-preview-card--mobile' : ''}`}
@@ -6339,7 +6354,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
       {/* 移动端划词色板条（桌面端已与共享层 SelectionToolbar 合并为单一气泡，避免多气泡重叠） */}
 
-      {showHighlightMenu && isMobileLike && (
+      {!regionCaptureActive && showHighlightMenu && isMobileLike && (
         <div className="ds-pdf__highlight-bar ui-rise-in" role="toolbar" aria-label={t('pdf:selection.menu_label')}>
           <span className="ds-pdf__highlight-bar-label">{t('pdf:toolbar.highlight')}</span>
           {canPersistAnnotations && rotation === 0 && (
@@ -6430,7 +6445,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       )}
 
       {/* 桌面端点按高亮块后的浮动操作层：5 色语义切换 + 批注笔记内联编辑 + 复制引文 + 删除 */}
-      {activeHighlight && activeHighlightAnchor && !showHighlightMenu && (
+      {!regionCaptureActive && activeHighlight && activeHighlightAnchor && !showHighlightMenu && (
         <div
           ref={highlightActionMenu.ref}
           className="ds-highlight-menu ds-highlight-menu--action"
@@ -6530,7 +6545,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       )}
 
       {/* 触屏点按页面内高亮块后的轻量操作条（复用底部选色条样式）：改色 + 批注编辑 + 删除 */}
-      {activeHighlight && !activeHighlightAnchor && !showHighlightMenu && (
+      {!regionCaptureActive && activeHighlight && !activeHighlightAnchor && !showHighlightMenu && (
         <div className="ds-pdf__highlight-bar ds-pdf__highlight-bar--column ui-rise-in" role="toolbar" aria-label={t('pdf:toolbar.highlights')}>
           <div className="ds-pdf__highlight-bar-row">
             {(Object.entries(HIGHLIGHT_COLORS) as [keyof typeof HIGHLIGHT_COLORS, string][]).map(([name, color]) => (

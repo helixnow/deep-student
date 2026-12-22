@@ -1063,7 +1063,7 @@
 /* Use the localized accessible label verbatim. No translated HTML is injected. */
 .notes-crepe-shell .milkdown-toolbar .toolbar-item:is(
   [data-toolbar-item='block-type'], [data-toolbar-item='highlight'],
-  [data-toolbar-item='cloze'], [data-toolbar-item='recall']
+  [data-toolbar-item='cloze'], [data-toolbar-item='create-qa'], [data-toolbar-item='recall']
 ) {
   width: auto;
   padding-inline: 7px;
@@ -1075,7 +1075,7 @@
 
 .notes-crepe-shell .milkdown-toolbar :is(
   [data-toolbar-item='block-type'], [data-toolbar-item='highlight'],
-  [data-toolbar-item='cloze'], [data-toolbar-item='recall']
+  [data-toolbar-item='cloze'], [data-toolbar-item='create-qa'], [data-toolbar-item='recall']
 )::after {
   content: attr(aria-label);
 }

@@ -150,6 +150,8 @@ interface PopoverContentProps extends React.HTMLAttributes<HTMLDivElement> {
   sideOffset?: number; // 与触发器的间距，默认 8
   portal?: boolean; // 是否通过 portal/fixed 定位渲染，默认 true
   collisionPadding?: number; // 与屏幕边缘的最小距离，默认 8
+  /** Limit a composer popover to one side of its trigger, above the soft keyboard. */
+  fitToTriggerSide?: boolean;
 }
 
 export interface PopoverPositionInput {
@@ -221,12 +223,14 @@ export function resolvePopoverPosition({
 }
 
 export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentProps>(function PopoverContent(
-  { className, align = 'center', side = 'bottom', sideOffset = 8, portal = true, collisionPadding = 8, style, ...rest },
+  { className, align = 'center', side = 'bottom', sideOffset = 8, portal = true, collisionPadding = 8,
+    fitToTriggerSide = false, style, ...rest },
   forwardedRef,
 ) {
   const ctx = React.useContext(PopoverContext);
   const isMenu = rest.role === 'menu';
-  const [position, setPosition] = React.useState<(PopoverPosition & { maxHeight?: number }) | null>(null);
+  const useVisualBounds = isMenu || fitToTriggerSide;
+  const [position, setPosition] = React.useState<(PopoverPosition & { maxHeight?: number; origin?: string }) | null>(null);
   const localContentRef = React.useRef<HTMLDivElement | null>(null);
 
   const assignContentRef = React.useCallback((node: HTMLDivElement | null) => {
@@ -246,37 +250,50 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
     if (!ctx?.containerRef.current || !localContentRef.current) return;
 
     const rect = ctx.containerRef.current.getBoundingClientRect();
-    const { width: viewportWidth, height: viewportHeight } = isMenu
+    const { width: viewportWidth, height: viewportHeight } = useVisualBounds
       ? getVisualViewportSize()
       : { width: window.innerWidth, height: window.innerHeight };
-    const bounds = isMenu ? menuBounds(viewportHeight, collisionPadding) : undefined;
-    const maxHeight = bounds && Math.max(0, bounds.bottom - bounds.top);
+    const bounds = useVisualBounds ? menuBounds(viewportHeight, collisionPadding) : undefined;
+    let maxHeight = bounds && Math.max(0, bounds.bottom - bounds.top);
+    let placement = side;
+    let height = localContentRef.current.offsetHeight;
+    if (fitToTriggerSide && bounds) {
+      const above = Math.max(0, Math.min(bounds.bottom, rect.top - sideOffset) - bounds.top);
+      const below = Math.max(0, bounds.bottom - Math.max(bounds.top, rect.bottom + sideOffset));
+      if (height > (side === 'top' ? above : below)) placement = above >= below ? 'top' : 'bottom';
+      maxHeight = placement === 'top' ? above : below;
+      height = Math.min(height, maxHeight);
+    }
 
     // offset* is unaffected by ui-zoom-fade-in scale/translate. Using the
     // transformed rect here makes overflow collision placement visibly jump.
     const nextPosition = resolvePopoverPosition({
       triggerRect: rect,
       contentWidth: localContentRef.current.offsetWidth,
-      contentHeight: localContentRef.current.offsetHeight,
+      contentHeight: height,
       viewportWidth,
       viewportHeight,
       verticalBounds: bounds,
       align,
-      side,
+      side: placement,
       sideOffset,
       collisionPadding,
     });
 
+    const origin = fitToTriggerSide
+      ? `${rect.left + rect.width / 2 - nextPosition.left}px ${placement === 'top' ? 'bottom' : 'top'}`
+      : undefined;
     setPosition((current) => (
       current
       && current.left === nextPosition.left
       && current.top === nextPosition.top
       && current.maxHeight === maxHeight
+      && current.origin === origin
       && current.translateX === nextPosition.translateX
         ? current
-        : { ...nextPosition, maxHeight }
+        : { ...nextPosition, maxHeight, origin }
     ));
-  }, [ctx?.containerRef, align, side, sideOffset, collisionPadding, isMenu]);
+  }, [ctx?.containerRef, align, side, sideOffset, collisionPadding, useVisualBounds, fitToTriggerSide]);
 
   const presence = useMotionPresence(!!ctx?.open, {
     exitMs: readCssDurationMs('--dropdown-close-dur', 150),
@@ -334,8 +351,8 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
       }
     });
     window.addEventListener('resize', handleResize, { passive: true });
-    const removeBounds = isMenu ? subscribeMenuBounds(updatePosition) : undefined;
-    const removeViewport = isMenu ? addVisualViewportChangeListener(updatePosition) : undefined;
+    const removeBounds = useVisualBounds ? subscribeMenuBounds(updatePosition) : undefined;
+    const removeViewport = useVisualBounds ? addVisualViewportChangeListener(updatePosition) : undefined;
 
     return () => {
       removeBounds?.();
@@ -345,7 +362,7 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
       scrollParents.forEach((parent) => parent.removeEventListener('scroll', handleScroll));
       window.removeEventListener('resize', handleResize);
     };
-  }, [ctx?.open, ctx?.containerRef, portal, updatePosition, isMenu]);
+  }, [ctx?.open, ctx?.containerRef, portal, updatePosition, useVisualBounds]);
 
   if (!ctx || !presence.mounted) return null;
 
@@ -387,6 +404,11 @@ export const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentPro
           left: finalLeft,
           top: finalTop,
           ...(isMenu ? { maxHeight: position?.maxHeight, overflowY: 'auto' } : {}),
+          ...(fitToTriggerSide && position && {
+            '--popover-available-height': `${position.maxHeight}px`,
+            '--ui-zoom-origin': position.origin,
+            overflowY: 'auto',
+          }),
           ...(finalTranslateX !== 0 ? { transform: `translateX(${finalTranslateX}%)` } : {}),
           ...style,
         }}

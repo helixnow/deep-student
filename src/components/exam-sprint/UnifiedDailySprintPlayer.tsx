@@ -26,6 +26,7 @@ import { cn } from '@/utils/cn';
 import { controlOwnsActivation } from '@/utils/keyboard';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { resourceTypeAnchorKind } from '@/shared/resource-types/lookup';
+import { showMountedReviewSource } from '@/platform/navigation/reviewAnchorNavigation';
 import { checkpointStudyTime } from '@/shared/studyTimeSession';
 import { speak as speakTts, stop as stopTts } from '@/utils/tts';
 import SprintFsrsCardStage from './cards/SprintFsrsCardStage';
@@ -36,7 +37,6 @@ import SprintMistakeCardStage, {
 import SprintMindmapClozeStage from './cards/SprintMindmapClozeStage';
 import SprintSettlementScreen from './SprintSettlementScreen';
 import {
-  normalizeSprintAnchorInput,
   resolveItemSourceAnchors,
   revealSprintSourceAnchor,
 } from './sourceAnchorBridge';
@@ -103,49 +103,6 @@ function normalizeProjectedSourceKind(raw: string | null | undefined): StageProj
     default:
       return null;
   }
-}
-
-function parseAnchorJsonList(raw: string | undefined): ResolvedSprintSourceAnchor[] {
-  if (!raw || !raw.trim()) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const out: ResolvedSprintSourceAnchor[] = [];
-    for (const entry of parsed) {
-      const normalized = normalizeSprintAnchorInput(entry);
-      if (normalized) out.push(normalized);
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-function resolvePlayerItemAnchors(item: SprintCompoundQueueItem): ResolvedSprintSourceAnchor[] {
-  const base = resolveItemSourceAnchors(item);
-  if (item.kind !== 'fsrs_card') return base;
-
-  const seen = new Set(base.map((anchor) => anchor.canonicalUri));
-  const merged = [...base];
-  const pushIfNew = (candidate: ResolvedSprintSourceAnchor | null) => {
-    if (!candidate || seen.has(candidate.canonicalUri)) return;
-    seen.add(candidate.canonicalUri);
-    merged.push(candidate);
-  };
-
-  const fields = item.fields ?? {};
-  const primaryFieldUri = fields._source_anchor?.trim();
-  if (primaryFieldUri) {
-    pushIfNew(normalizeSprintAnchorInput(primaryFieldUri));
-  }
-  for (const extra of parseAnchorJsonList(fields._source_anchors_extra)) {
-    pushIfNew(extra);
-  }
-  for (const extra of parseAnchorJsonList(fields.AnchorsJson)) {
-    pushIfNew(extra);
-  }
-
-  return merged;
 }
 
 function normalizeStageFsrsItem(
@@ -705,6 +662,8 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 
   const currentEntry = phase.kind === 'active' ? (queue[cursor] ?? null) : null;
   const currentItem = currentEntry?.item ?? null;
+  const sourceEntry = useRef(currentEntry);
+  sourceEntry.current = currentEntry;
   const cancelPendingAi = useCallback(() => {
     pendingAiRef.current?.abort();
     pendingAiRef.current = null;
@@ -718,7 +677,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   }, [cancelPendingAi]);
 
   const resolvedAnchors = useMemo<ResolvedSprintSourceAnchor[]>(
-    () => (currentItem ? resolvePlayerItemAnchors(currentItem) : []),
+    () => (currentItem ? resolveItemSourceAnchors(currentItem) : []),
     [currentItem],
   );
   const primarySourceAnchor: ResolvedSprintSourceAnchor | null = resolvedAnchors[0] ?? null;
@@ -844,16 +803,25 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       if (!anchor) return;
       const sessionSeq = sessionSeqRef.current;
       const res = await revealSprintSourceAnchor(anchor, { anchorRevealer });
-      if (sessionSeq !== sessionSeqRef.current) return;
+      if (sessionSeq !== sessionSeqRef.current || sourceEntry.current !== currentEntry) return;
       if (!res.ok) {
         showGlobalNotification('warning', t('examSprint.player.sourceUnavailable'));
         return;
+      }
+      const semantic = anchor.semanticAnchor;
+      if (res.outcome === 'revealed-in-open-pane' && semantic) {
+        // The sprint owns its return bar. Only use the Notes-owned source for note windows.
+        showMountedReviewSource(semantic, semantic.kind === 'note' ? 'flashcards-review' : 'exam-sprint');
+      }
+      if ((res.outcome === 'opened-via-host' || res.outcome === 'opened-via-host-fallback')
+        && !(semantic?.kind === 'custom' && semantic.namespace === 'browser')) {
+        showGlobalNotification('info', t('flashcards:session.sourcePositionUnavailable'));
       }
       cancelPendingAi();
       setDockReason('source');
       setSplitDocked(true);
     },
-    [anchorRevealer, cancelPendingAi, primarySourceAnchor, t],
+    [anchorRevealer, cancelPendingAi, currentEntry, primarySourceAnchor, t],
   );
 
   const handleAskAi = useCallback(() => {

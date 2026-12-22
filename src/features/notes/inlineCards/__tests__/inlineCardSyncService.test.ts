@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AnchorRegistry } from '@/ui-kernel/services/anchors';
+import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -141,6 +142,39 @@ describe('inlineCardSyncService (Idempotent FSRS Sync & Edge Pruning)', () => {
     expect(res.dedupedCards).toHaveLength(1);
     expect(mocks.saveAnkiCards).toHaveBeenCalledTimes(1);
     expect(mocks.saveAnkiCards.mock.calls[0][0].cards).toHaveLength(1);
+  });
+
+  it('keeps distinct same-page regions through sync and refreshes the original card if only a link changes', async () => {
+    const region = (x: number) => serializeSemanticAnchor({
+      kind: 'pdf', resourceId: 'paper', page: 2, rect: { x, y: 0.1, w: 0.2, h: 0.2 },
+    });
+    const left = region(0.1);
+    const right = region(0.7);
+    const noteId = 'note_passengers';
+    const base = '<!-- ds:block-id=counts -->\n\nHow many? >> 48';
+    const first = await syncInlineCardsForNote({
+      noteId, markdown: base + ' [↗](' + left + ') [↗](' + right + ') [↗](' + left + ')',
+    });
+    const saved = mocks.saveAnkiCards.mock.calls[0][0].cards[0];
+    expect(saved.back).toBe('48');
+    expect(saved.fields._source_anchor).toBe('ds-anchor://v1/note/note_passengers?block=counts');
+    expect(JSON.parse(saved.fields._source_anchors_extra)).toEqual([left, right]);
+    const edges = () => mocks.anchors!.queryAnchorEdgesByTarget({ targetResourceIds: ['paper'], targetKind: 'pdf' });
+    expect(await edges()).toHaveLength(2);
+
+    const next = await syncInlineCardsForNote({ noteId, markdown: base + ' [↗](' + right + ')' });
+    expect(next.changedCards[0].cardId).toBe(first.savedIds[0]);
+    expect(mocks.dispatchTypedEvent).toHaveBeenLastCalledWith('ds:flashcards-changed', { reason: 'inline-note-sync' });
+    expect(mocks.dispatchTypedEvent).toHaveBeenCalledWith('fsrs:library-refresh', {
+      reason: 'inline-note-sync', cardIds: [first.savedIds[0]],
+    });
+    expect(JSON.parse(mocks.saveAnkiCards.mock.calls[1][0].cards[0].fields._source_anchors_extra)).toEqual([right]);
+    expect((await edges()).map(edge => edge.targetAnchorUri)).toEqual([right]);
+    const edited = await syncInlineCardsForNote({ noteId, markdown: base.replace('How many?', 'Passengers at 16:00?') });
+    expect(edited.changedCards[0].cardId).toBe(first.savedIds[0]);
+    expect(mocks.saveAnkiCards.mock.calls[2][0].cards[0].fields._source_anchors_extra).toBeUndefined();
+    expect(await edges()).toEqual([]);
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === 'fsrs_enqueue_cards')).toHaveLength(1);
   });
 
   it('deletes the last removed card and broadcasts the change even without a save batch', async () => {

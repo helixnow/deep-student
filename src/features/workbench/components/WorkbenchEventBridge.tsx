@@ -24,7 +24,8 @@
  * 注：旧版 Anki 面板事件桥接已拆除。
  */
 import React, { Suspense, useEffect, useRef, useState } from 'react';
-import { getChatMessageListScrollHandle } from '@/features/chat/components/messageListScrollRegistry';
+import { getChatMessageListScrollHandle, whenChatMessageListReady } from '@/features/chat/components/messageListScrollRegistry';
+import type { ChatPreviewSource } from '@/utils/sourceWindowId';
 import { resolveContextRefPreview, type ContextRefPreviewDetail } from '@/dstu/contextRefPreview';
 import { checkPreviewSource } from '@/dstu/previewFile';
 import { requestPdfFocusUntilHandled, type PdfRefOpenEvent } from '@/events/pdfFocus';
@@ -40,6 +41,10 @@ import { hubListen } from '../core/eventHub';
 import { workbenchBus } from '../core/workbenchBus';
 import type { LaunchPlacement } from '../core/types';
 import { useWindowStore } from '../core/windowStore';
+import { clearChatPreviewOrigin, useChatPreviewOrigins } from '../core/chatPreviewOrigin';
+import { exitImmersive, isWindowImmersive } from '../core/immersiveMode';
+import { recomputeLifecycles } from '../core/scheduler';
+import { useStudySpaceStore } from '@/stores/studySpaceStore';
 import {
   isNotesWorkspaceResourceType,
   resourceTypeToAppTypeId,
@@ -181,6 +186,14 @@ function besidePlacement(sourceWindowId: unknown): LaunchPlacement {
   };
 }
 
+function chatSessionForWindow(windowId: string): string | null {
+  const { windows, transientPhases } = useWindowStore.getState();
+  const owner = windows[windowId];
+  if (!owner || transientPhases?.[windowId] === 'closing') return null;
+  if (owner.typeId === CHAT_APP_TYPE_ID) return sessionManager.getCurrentSessionId();
+  return owner.typeId === CHAT_SESSION_APP_TYPE_ID ? owner.instanceKey : null;
+}
+
 /** 等待文件检查时跟随来源，开窗后改为跟随阅读器。切走再切回也不能续用旧跳转。 */
 function previewOwnerChanged(windowId?: string | null): () => boolean {
   const initial = useWindowStore.getState();
@@ -299,8 +312,71 @@ export const WorkbenchEventBridge: React.FC = () => {
       };
     };
 
+    // Preserve the exact conversation across foreground switches, but never carry a
+    // destination across a closed window, a changed conversation, or a space switch.
+    const pruneOrigins = () => {
+      const { windows } = useWindowStore.getState();
+      for (const [id, source] of Object.entries(useChatPreviewOrigins.getState())) {
+        if (!windows[id] || chatSessionForWindow(source.windowId) !== source.sessionId) {
+          clearChatPreviewOrigin(id);
+        }
+      }
+    };
+    const resetOrigins = () => useChatPreviewOrigins.setState({}, true);
+    const offWindows = useWindowStore.subscribe?.(pruneOrigins);
+    const offSessions = sessionManager.subscribe?.(e => {
+      if (e.type === 'current-session-changed') pruneOrigins();
+    });
+    const offSpace = useStudySpaceStore.subscribe((next, prev) => {
+      if (next.activeSpaceId !== prev.activeSpaceId) resetOrigins();
+    });
+
+    const bindChatOrigin = (readerId: string, resourceId: string, source?: ChatPreviewSource) => {
+      // A window id alone is a placement hint (e.g. a citation in a note).
+      if (!source?.sourceWindowId || !source.sourceSessionId || source.sourceWindowId === readerId) return;
+      const windowId = source.sourceWindowId;
+      const sessionId = source.sourceSessionId;
+      if (chatSessionForWindow(windowId) !== sessionId) return;
+      if (!useWindowStore.getState().windows[readerId]) return;
+      const messageId = source.sourceMessageId;
+      const returnToChat = () => {
+        if (useChatPreviewOrigins.getState()[readerId]?.returnToChat !== returnToChat
+          || chatSessionForWindow(windowId) !== sessionId) return;
+        currentPreview?.abort();
+        if (isWindowImmersive(readerId)) exitImmersive();
+        useWindowStore.getState().focusWindow(windowId);
+        recomputeLifecycles();
+        if (!messageId) return;
+        const { controller, isStale } = beginPreview(windowId);
+        const cancel = useWindowStore.subscribe(() => {
+          if (isStale()) controller.abort();
+        });
+        const missing = () => {
+          if (!isStale()) announceBridgeFailure(i18n.t('workbench:bridge.questionLocationMissing'));
+          controller.abort();
+        };
+        const timeout = window.setTimeout(missing, 10000);
+        const off = whenChatMessageListReady(sessionId, async handle => {
+          if (isStale()) return controller.abort();
+          const result = await handle.scrollToMessage(messageId, controller.signal)
+            .catch(() => ({ status: 'view_not_ready' as const }));
+          if (isStale()) return controller.abort();
+          if (result.status !== 'scrolled') return missing();
+          if (result.element?.parentElement) {
+            const flash = await import('@/shared/utils/agentFlash').catch(() => null);
+            if (!isStale()) flash?.agentFlash('chat', messageId, { scroll: false, scope: result.element.parentElement });
+          }
+          controller.abort();
+        }, windowId);
+        const cleanup = () => { cancel(); off(); window.clearTimeout(timeout); };
+        if (controller.signal.aborted) cleanup();
+        else controller.signal.addEventListener('abort', cleanup, { once: true });
+      };
+      useChatPreviewOrigins.setState({ [readerId]: { resourceId, windowId, sessionId, messageId, returnToChat } });
+    };
+
     const launchCheckedResource = async (rawId: string, {
-      type, title, placement, pageNumber, quote, seconds,
+      type, title, placement, pageNumber, quote, seconds, source,
     }: {
       type?: string;
       title?: string;
@@ -308,9 +384,13 @@ export const WorkbenchEventBridge: React.FC = () => {
       pageNumber?: number;
       quote?: string;
       seconds?: number;
+      source?: ChatPreviewSource;
     } = {}) => {
       const id = normalizeResourceInstanceKey(rawId);
       if (!id) return;
+      // A deferred attachment lookup may outlive the chat that initiated it.
+      if (source?.sourceWindowId && source.sourceSessionId
+        && chatSessionForWindow(source.sourceWindowId) !== source.sourceSessionId) return;
       const preview = beginPreview(placement?.anchorWindowId);
       const { controller, isStale, watchSource } = preview;
       if (isStale()) return controller.abort();
@@ -338,6 +418,7 @@ export const WorkbenchEventBridge: React.FC = () => {
           announceBridgeFailure(i18n.t('workbench:a11y.previewFailed'));
           return;
         }
+        bindChatOrigin(targetScopeId, id, source);
         if (seconds === undefined && !pageNumber) return controller.abort();
         preview.bindReader(targetScopeId);
         const focus = { targetScopeId, isStale };
@@ -354,10 +435,13 @@ export const WorkbenchEventBridge: React.FC = () => {
     };
 
     const onAttachmentPreview = (e: Event) => {
-      const { id, type, title } = (e as CustomEvent<{ id?: string; type?: string; title?: string }>)
-        .detail ?? {};
+      const source = (e as CustomEvent<ChatPreviewSource & { id?: string; type?: string; title?: string }>).detail;
+      const { id, type, title } = source ?? {};
       if (!id) return;
-      void launchCheckedResource(id, { type, title });
+      void launchCheckedResource(id, {
+        type, title, source,
+        placement: source.sourceWindowId ? besidePlacement(source.sourceWindowId) : undefined,
+      });
     };
 
     const onContextRefPreview = async (detail: ContextRefPreviewDetail, event: CustomEvent<ContextRefPreviewDetail>) => {
@@ -365,10 +449,11 @@ export const WorkbenchEventBridge: React.FC = () => {
       // 在 document 的捕获阶段接管，避免主聊天页也查询同一引用、打开第二份预览。
       event.stopPropagation();
       const state = useWindowStore.getState();
-      const windowId = state.focusStack.at(-1);
+      const windowId = detail.sourceWindowId || state.focusStack.at(-1);
       const owner = windowId ? state.windows[windowId] : undefined;
       const mainChat = owner?.typeId === CHAT_APP_TYPE_ID;
       const sessionId = mainChat ? sessionManager.getCurrentSessionId() : owner?.instanceKey;
+      if (detail.sourceSessionId && detail.sourceSessionId !== sessionId) return;
       const preview = beginPreview(windowId);
       const { controller, isStale } = preview;
       const failed = () => announceBridgeFailure(i18n.t('workbench:a11y.previewFailed'));
@@ -430,10 +515,22 @@ export const WorkbenchEventBridge: React.FC = () => {
         }
 
         const { id, type, title, pageNumber, quote, heading, nodeId } = target;
-        const targetScopeId = launchResourceWindow(id, type, title);
+        const targetScopeId = launchResourceWindow(id, type, title,
+          detail.sourceWindowId ? besidePlacement(detail.sourceWindowId) : undefined);
         if (!targetScopeId) return failed();
+        bindChatOrigin(targetScopeId, id, detail);
         preview.bindReader(targetScopeId);
-        if (pageNumber) {
+        if (target.anchorUri) {
+          cancelOnWindowChange();
+          const { getAppKernel } = await import('@/ui-kernel/bootstrap');
+          if (isStale()) return;
+          const result = await getAppKernel().anchors.reveal(target.anchorUri, {
+            targetScopeId, signal: controller.signal,
+          });
+          if (!result.ok && !isStale()) {
+            announceBridgeFailure(i18n.t('workbench:bridge.readerLocationMissing'));
+          }
+        } else if (pageNumber) {
           requestPdfFocusUntilHandled({ sourceId: id, pageNumber, quote, targetScopeId, isStale });
           pendingFocus = true;
         } else if (heading) {
@@ -481,15 +578,18 @@ export const WorkbenchEventBridge: React.FC = () => {
         event.sourceLookup = { ...beginPreview(windowId), sessionId };
         return;
       }
-      void launchCheckedResource(sourceId, { pageNumber, quote, placement: besidePlacement(sourceWindowId) });
+      void launchCheckedResource(sourceId, {
+        pageNumber, quote, source: event.detail, placement: besidePlacement(sourceWindowId),
+      });
     };
 
     const onMediaRefOpen = (e: Event) => {
-      const { resourceId, seconds, sourceWindowId } = (e as CustomEvent<MediaRefOpenDetail>).detail ?? {};
+      const source = (e as CustomEvent<MediaRefOpenDetail>).detail;
+      const { resourceId, seconds, sourceWindowId } = source ?? {};
       if (typeof resourceId !== 'string' || !resourceId || !Number.isFinite(seconds) || seconds < 0) return;
       // 未完成校验或开窗前，任何保活播放器都不能领取这一笔。
       clearPendingMediaFocus(resourceId);
-      void launchCheckedResource(resourceId, { type: 'file', seconds, placement: besidePlacement(sourceWindowId) });
+      void launchCheckedResource(resourceId, { type: 'file', seconds, source, placement: besidePlacement(sourceWindowId) });
     };
 
     const onNavigateToNote = (e: Event) => {
@@ -644,6 +744,10 @@ export const WorkbenchEventBridge: React.FC = () => {
     window.addEventListener('DSTU_NAVIGATE_TO_KNOWLEDGE_BASE', onNavigateToKnowledgeBase);
     return () => {
       currentPreview?.abort();
+      offWindows?.();
+      offSessions?.();
+      offSpace();
+      resetOrigins();
       window.removeEventListener('navigate-to-session', onNavigateToSession);
       window.removeEventListener('CHAT_V2_SET_INPUT', onSetInput);
       window.removeEventListener('CHAT_NEW_SESSION', onNewSession);

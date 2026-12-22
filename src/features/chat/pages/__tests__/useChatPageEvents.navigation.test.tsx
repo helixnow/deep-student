@@ -532,6 +532,26 @@ describe('useChatPageEvents navigation handshake', () => {
     }
   });
 
+  it('leaves every artifact preview to the workbench bridge when it is enabled', () => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(true);
+    const deps = makeDeps({ isInitialLoading: false });
+    const page = render(<Harness deps={deps} />);
+    try {
+      for (const type of ['exam', 'essay', 'translation', 'file']) {
+        act(() => {
+          window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
+            detail: { id: type + '_1', type, title: type },
+          }));
+        });
+      }
+      expect(deps.setOpenApp).not.toHaveBeenCalled();
+      expect(deps.showAttachment).not.toHaveBeenCalled();
+    } finally {
+      page.unmount();
+      enabled.mockRestore();
+    }
+  });
+
   it('hands the resolved PDF and original window to the workbench without a hidden chat preview', async () => {
     const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(true);
     const deps = makeDeps({ isInitialLoading: false });

@@ -3,7 +3,7 @@
  *
  * Implements:
  * 1. `<50ms` in-memory fast-path routing to mounted viewers (`'exact-focused'` > `'exact-mounted'`).
- * 2. Closed-pane auto-split fallback (`splitIfClosed !== false`) with a `1500ms` pending reveal flush.
+ * 2. Closed-pane auto-split fallback (`splitIfClosed !== false`) with a bounded pending reveal flush.
  * 3. Live in-memory + optional Tauri SQLite (`vfs_anchor_edges_*`) backlink edge graph.
  */
 import {
@@ -31,6 +31,8 @@ export interface AnchorRevealContext {
 }
 
 export interface AnchorRevealHandler<K extends SemanticAnchorKind = SemanticAnchorKind> {
+  /** Identifies the host that owns the reader, not the document itself. */
+  scopeId?: string;
   /** Synchronous check (<1ms): does this mounted viewer currently hold `anchor.resourceId` (or `aliasResourceId`)? */
   canHandle: (anchor: Extract<SemanticAnchor, { kind: K }>) => AnchorMatchQuality;
   /** Scrolls/seeks to the exact sub-resource coordinate and triggers highlight pulse if `ctx.pulse` is true. */
@@ -41,6 +43,8 @@ export interface AnchorRevealHandler<K extends SemanticAnchorKind = SemanticAnch
 }
 
 export interface AnchorRevealOptions {
+  /** A host has already requested this reader. Wait only for that host, without opening a second pane. */
+  targetScopeId?: string;
   /** Open in a split/adjacent pane if no currently mounted pane holds this resource (default: true). */
   splitIfClosed?: boolean;
   /** Trigger visual pulse on the revealed target (default: true). */
@@ -121,6 +125,7 @@ interface PendingWaiterOutcome {
 
 interface PendingRevealWaiter {
   readonly anchor: SemanticAnchor;
+  readonly targetScopeId?: string;
   readonly pulse: boolean;
   readonly signal?: AbortSignal;
   claimed: boolean;
@@ -161,13 +166,13 @@ export class AnchorRegistry implements UiAnchorsHandle {
 
   private readonly openAnchor?: OpenAnchorAdapter;
   private readonly anchorEdgesAdapter?: AnchorEdgesAdapter;
-  private readonly pendingRevealTimeoutMs: number;
+  private readonly pendingRevealTimeoutMs?: number;
   private readonly onError?: (error: unknown) => void;
 
   constructor(options: AnchorRegistryOptions = {}) {
     this.openAnchor = options.openAnchor;
     this.anchorEdgesAdapter = options.anchorEdges;
-    this.pendingRevealTimeoutMs = options.pendingRevealTimeoutMs ?? DEFAULT_PENDING_REVEAL_TIMEOUT_MS;
+    this.pendingRevealTimeoutMs = options.pendingRevealTimeoutMs;
     this.onError = options.onError;
   }
 
@@ -232,7 +237,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
       const attempted = new Set(waiter.failedHandlers);
       try {
         let entry: RegisteredHandlerEntry | null;
-        while (!waiter.signal?.aborted && (entry = this.findBestHandler(waiter.anchor, attempted))) {
+        while (!waiter.signal?.aborted && (entry = this.findBestHandler(waiter.anchor, attempted, waiter.targetScopeId))) {
           attempted.add(entry.seq);
           try {
             const ok = await this.revealWithHandler(entry, waiter.anchor, waiter.pulse, waiter.signal);
@@ -251,7 +256,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
     });
   }
 
-  private findBestHandler(anchor: SemanticAnchor, excluded?: ReadonlySet<number>): RegisteredHandlerEntry | null {
+  private findBestHandler(anchor: SemanticAnchor, excluded?: ReadonlySet<number>, targetScopeId?: string): RegisteredHandlerEntry | null {
     const bucket = this.handlersByKind.get(anchor.kind);
     if (!bucket || bucket.size === 0) return null;
 
@@ -260,6 +265,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
 
     for (const entry of bucket.values()) {
       if (!entry.active || excluded?.has(entry.seq)) continue;
+      if (targetScopeId && entry.handler.scopeId !== targetScopeId) continue;
       let quality: AnchorMatchQuality = false;
       try {
         quality = entry.handler.canHandle(anchor);
@@ -282,6 +288,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
     anchor: SemanticAnchor,
     pulse: boolean,
     signal?: AbortSignal,
+    targetScopeId?: string,
   ): PendingRevealWaiter {
     let settleFn!: (outcome: PendingWaiterOutcome) => void;
     const handles: {
@@ -320,6 +327,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
 
     const waiter: PendingRevealWaiter = {
       anchor,
+      targetScopeId,
       pulse,
       signal: lifetime.signal,
       claimed: false,
@@ -338,9 +346,13 @@ export class AnchorRegistry implements UiAnchorsHandle {
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    // A cold PDF may still be importing its viewer and loading the document.
+    // Keep exact regions alive for the same window as the PDF page focus path.
+    const timeout = this.pendingRevealTimeoutMs ??
+      (anchor.kind === 'pdf' ? 5000 : DEFAULT_PENDING_REVEAL_TIMEOUT_MS);
     handles.timer = setTimeout(() => {
       settle({ claimed: false, revealed: false });
-    }, this.pendingRevealTimeoutMs);
+    }, timeout);
 
     this.pendingWaiters.add(waiter);
     // Viewers can register before their document/player is ready, without registering again.
@@ -370,7 +382,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
     // 1. Fast path (<50ms in-memory): route directly to an already-mounted viewer.
     const attemptedHandlers = new Set<number>();
     let existing: RegisteredHandlerEntry | null;
-    while ((existing = this.findBestHandler(anchor, attemptedHandlers))) {
+    while ((existing = this.findBestHandler(anchor, attemptedHandlers, options?.targetScopeId))) {
       attemptedHandlers.add(existing.seq);
       let revealed = false;
       try {
@@ -390,6 +402,13 @@ export class AnchorRegistry implements UiAnchorsHandle {
       }
     }
 
+    // A targeted preview opens asynchronously inside a host that already owns
+    // the navigation. The global auto-split fallback could open a duplicate.
+    if (options?.targetScopeId && !this.disposed && !options.signal?.aborted) {
+      const waiter = this.createPendingWaiter(anchor, pulse, options.signal, options.targetScopeId);
+      const { revealed } = await waiter.promise;
+      return { ok: revealed, outcome: revealed ? 'opened-and-revealed' : 'unhandled', elapsedMs: elapsed() };
+    }
     // 2. Closed-pane auto-split fallback.
     if (!splitIfClosed || !this.openAnchor || options?.signal?.aborted || this.disposed) {
       return {

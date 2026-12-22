@@ -5,6 +5,26 @@
  */
 export function resolveSourceWindowId(target: EventTarget | null | undefined): string | undefined {
   if (typeof Element === 'undefined' || !(target instanceof Element)) return undefined;
-  const id = target.closest('[data-window-id]')?.getAttribute('data-window-id');
+  const owner = target.closest('[data-window-id], [data-wb-window-id]');
+  const id = owner?.getAttribute('data-window-id') || owner?.getAttribute('data-wb-window-id');
   return id || undefined;
+}
+
+export interface ChatPreviewSource {
+  sourceWindowId?: string;
+  sourceSessionId?: string;
+  sourceMessageId?: string;
+}
+
+/** Resolve before awaiting a file lookup. A session can be mounted in several windows. */
+export function resolveChatPreviewSource(target: EventTarget | null | undefined): ChatPreviewSource {
+  if (typeof Element === 'undefined' || !(target instanceof Element)) return {};
+  const sourceWindowId = resolveSourceWindowId(target);
+  const sourceSessionId = target.closest('[data-wb-chat-session]')?.getAttribute('data-wb-chat-session');
+  const sourceMessageId = target.closest('[data-chat-message-id]')?.getAttribute('data-chat-message-id');
+  return {
+    ...(sourceWindowId && { sourceWindowId }),
+    ...(sourceSessionId && { sourceSessionId }),
+    ...(sourceMessageId && { sourceMessageId }),
+  };
 }

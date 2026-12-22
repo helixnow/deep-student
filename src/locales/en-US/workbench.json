@@ -1502,6 +1502,7 @@
     "showInFolder": "Show in Folder",
     "print": "Print",
     "referenceToChat": "Reference to chat",
+    "attachCells": "Attach selected cells {{range}} to chat",
     "previous": "Previous",
     "next": "Next",
     "searchPlaceholder": "Find in document…",
@@ -1569,6 +1570,10 @@
     }
   },
   "bridge": {
+    "returnToQuestion": "Back to question",
+    "returnToChat": "Back to chat",
+    "readerLocationMissing": "Opened the file, but could not locate the original selection",
+    "questionLocationMissing": "Returned to chat, but could not locate the original message",
     "knowledgeLocateFailed": "Could not locate this knowledge source",
     "fileDeletedOrMissing": "The original file has been deleted or moved to Trash and cannot be opened"
   },

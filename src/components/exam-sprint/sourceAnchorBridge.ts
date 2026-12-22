@@ -1,5 +1,6 @@
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { openQuestionInExam } from '@/events/examQuestionFocus';
+import { reviewAnchorLocation } from '@/platform/navigation/reviewAnchorLabels';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import {
   parseSemanticAnchor,
@@ -229,11 +230,20 @@ export function normalizeSprintAnchorInput(
 
   // 2. `SprintSourceAnchor` or serialized hybrid anchor record
   const explicitUri = nullableTrimmed(raw.anchorUri);
+  const resolved = explicitUri ? parseLegacyDsAnchorUri(explicitUri) : null;
   const kind = normalizeAnchorKind(raw.kind);
   const resourceId = nullableTrimmed(raw.resourceId);
 
-  if (!kind || !resourceId) {
-    return explicitUri ? parseLegacyDsAnchorUri(explicitUri) : null;
+  if (!kind || !resourceId) return resolved;
+  if (resolved?.semanticAnchor) {
+    // The envelope may omit exact locations (PDF crops, media ranges, note blocks).
+    // Keep its title and excerpt, but use the link as the authoritative destination.
+    if (resolved.kind !== kind || resolved.resourceId !== resourceId) return resolved;
+    const target = sanitizeSemanticAnchor({ ...raw, ...resolved.semanticAnchor }) ?? resolved.semanticAnchor;
+    return {
+      ...resolvedFromSemanticAnchor(target, resolved.canonicalUri),
+      quote: resolved.quote ?? nullableTrimmed(raw.quote),
+    };
   }
 
   const page =
@@ -301,40 +311,15 @@ export function buildCanonicalSprintAnchorUri(anchor: SprintAnchorInput): string
   return `ds-anchor://v1/${anchor.kind}/${encodeURIComponent(anchor.resourceId)}`;
 }
 
-function parseJsonAnchorList(rawJson: string | undefined): ResolvedSprintSourceAnchor[] {
-  if (!rawJson || !rawJson.trim()) return [];
-  const trimmed = rawJson.trim();
-  if (trimmed.startsWith('ds-anchor://v1/')) {
-    const single = normalizeSprintAnchorInput(trimmed);
-    return single ? [single] : [];
-  }
+function parseJsonAnchorList(rawJson: string | undefined): unknown[] {
+  if (typeof rawJson !== 'string' || !rawJson.trim()) return [];
+  if (rawJson.trim().startsWith('ds-anchor://v1/')) return [rawJson];
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (Array.isArray(parsed)) {
-      const out: ResolvedSprintSourceAnchor[] = [];
-      for (const entry of parsed) {
-        const norm = normalizeSprintAnchorInput(entry);
-        if (norm) out.push(norm);
-      }
-      return out;
-    }
-    const single = normalizeSprintAnchorInput(parsed);
-    return single ? [single] : [];
+    const parsed: unknown = JSON.parse(rawJson);
+    return Array.isArray(parsed) ? parsed : [parsed];
   } catch {
     return [];
   }
-}
-
-function dedupeAnchorIdentity(anchor: ResolvedSprintSourceAnchor): string {
-  return [
-    anchor.kind,
-    anchor.resourceId,
-    anchor.page ?? '',
-    anchor.startMs ?? '',
-    anchor.blockId ?? '',
-    anchor.nodeId ?? '',
-    anchor.questionId ?? '',
-  ].join('|');
 }
 
 export function resolveItemSourceAnchors(
@@ -345,9 +330,18 @@ export function resolveItemSourceAnchors(
   const seenIdentities = new Set<string>();
 
   const pushAnchor = (candidate: unknown) => {
-    const normalized = normalizeSprintAnchorInput(candidate);
-    if (!normalized) return;
-    const identity = dedupeAnchorIdentity(normalized);
+    let normalized: ResolvedSprintSourceAnchor | null;
+    let identity: string;
+    try {
+      normalized = normalizeSprintAnchorInput(candidate);
+      if (!normalized) return;
+      identity = normalized.semanticAnchor
+        ? reviewAnchorLocation(normalized.semanticAnchor)
+        : normalized.canonicalUri;
+    } catch {
+      // An invalid imported locator must not suppress the remaining review sources.
+      return;
+    }
     if (seenUris.has(normalized.canonicalUri) || seenIdentities.has(identity)) return;
     seenUris.add(normalized.canonicalUri);
     seenIdentities.add(identity);
@@ -411,6 +405,13 @@ export function resolveItemSourceAnchors(
     pushAnchor(item.sourceAnchor);
   }
 
+  // Keep the existing explicit source/excerpt order. Projected fields also occur in standalone stages.
+  if (item.kind === 'fsrs_card') {
+    if (item.fields._source_anchor) pushAnchor(item.fields._source_anchor);
+    for (const raw of [item.fields._source_anchors_extra, item.fields.AnchorsJson]) {
+      for (const entry of parseJsonAnchorList(raw)) pushAnchor(entry);
+    }
+  }
   return ordered;
 }
 

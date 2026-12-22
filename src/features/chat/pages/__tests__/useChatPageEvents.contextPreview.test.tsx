@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@t
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getOpenResourceHandler } from '@/dstu/openResource';
+import { getAppKernel } from '@/ui-kernel/bootstrap';
+import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { usePdfFocusListener } from '@/features/learning-hub/apps/views/usePdfFocusListener';
 import { FINDER_HOST_IDS, getFinderStore, resetFinderStoreRegistryForTests } from '@/features/learning-hub/stores/finderStore';
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
@@ -177,7 +179,7 @@ it('cancels an in-flight message scroll and reports only the latest failure', as
   }
 });
 
-it.each(['page:2', 'page:2-4'])('opens a page bundle at its first selected page without quoting its markup (%s)', async locator => {
+it.each(['page:2', 'page:2-4', 'page:2,4-5'])('opens a page bundle at its first selected page without quoting its markup (%s)', async locator => {
   const { card } = mount();
   const reader = (focusScopeId: string) => renderHook(() => usePdfFocusListener({
     enabled: true, nodeId: 'file_book', focusScopeId,
@@ -207,6 +209,38 @@ it('refuses a selection when its saved version points to a different snapshot', 
   expect(invoke).toHaveBeenCalledOnce();
   expect(deps.setOpenApp).not.toHaveBeenCalled();
   expect(notify).toHaveBeenCalledOnce();
+});
+
+it('opens the exact table range in the chat reader, even if another reader holds the same file', async () => {
+  const { card, deps } = mount('selection', false);
+  const registry = getAppKernel().anchors;
+  const other = vi.fn(() => true);
+  const reveal = vi.fn(() => true);
+  const anchor = {
+    kind: 'custom' as const, namespace: 'table', resourceId: 'file_timetable',
+    locator: 'C2:C6', params: { revision: 'v1' },
+  };
+  const source = {
+    kind: 'document', sourceId: anchor.resourceId, locator: 'cells:C2:C6', anchorUri: serializeSemanticAnchor(anchor),
+  };
+  const disposeOther = registry.registerAnchorRevealHandler('custom', {
+    scopeId: 'learning-hub', canHandle: () => 'exact-focused', reveal: other,
+  });
+  const disposeActive = registry.registerAnchorRevealHandler('custom', {
+    scopeId: CHAT_PANEL_PDF_FOCUS_SCOPE, canHandle: () => 'exact-mounted', reveal,
+  });
+  try {
+    invoke.mockResolvedValueOnce({ hash: 'hash', type: 'retrieval', data: { source, text: '12 27 20 35 48' } })
+      .mockResolvedValueOnce({ status: 'active' });
+    await userEvent.setup().click(card);
+    await waitFor(() => expect(reveal).toHaveBeenCalledWith(anchor, expect.objectContaining({ pulse: true })));
+    expect(other).not.toHaveBeenCalled();
+    expect(deps.setOpenApp).toHaveBeenCalledOnce();
+    expect(notify).not.toHaveBeenCalled();
+  } finally {
+    disposeActive();
+    disposeOther();
+  }
 });
 
 it.each(['mobile', 'desktop', 'hidden'])('respects a newer search after rotation in the %s panel', async panel => {

@@ -174,7 +174,7 @@ export {
 export { ensureActiveChatSession } from './pages/ensureActiveChatSession';
 export { restoreDraftSession } from './adapters/restoreDraftSession';
 export { appendToChatDraft } from './utils/appendToChatDraft';
-export { createSelectionRef } from './context/selectionRef';
+export { createSelectionRef, selectionToChat, MAX_SELECTION_TEXT_CHARS } from './context/selectionRef';
 
 /** 校验之前确认过的草稿，不能把同 ID 重建的会话当作原来的接收方。 */
 export function isChatDraftReady(store: ChatStoreApi): boolean {

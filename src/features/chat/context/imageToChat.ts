@@ -7,15 +7,21 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import { ensureActiveChatSession } from '@/features/chat/pages/ensureActiveChatSession';
 import { queueChatInputFiles } from './chatInputInbox';
-import { notifyAddedToChat } from './selectionRef';
+import { captureChatReturn, notifyAddedToChat } from './selectionRef';
+import { appendToChatDraft } from '../utils/appendToChatDraft';
 
-export async function sendImageToChat(file: File, description: string): Promise<boolean> {
-  const sessionId = await ensureActiveChatSession();
-  if (!sessionId || !sessionManager.has(sessionId)) {
+export async function sendImageToChat(
+  file: File, description: string, targetSessionId?: string, draftText?: string,
+): Promise<boolean> {
+  const returnToReader = captureChatReturn(targetSessionId);
+  const sessionId = targetSessionId ?? await ensureActiveChatSession({ deferActivation: true });
+  const store = sessionId && sessionManager.get(sessionId);
+  if (!sessionId || !store) {
     showGlobalNotification('warning', t('selectionRef.noSession', { defaultValue: '没有可用的会话' }, 'chatV2'));
     return false;
   }
   queueChatInputFiles(sessionId, [file]);
-  notifyAddedToChat(sessionId, description);
+  if (draftText?.trim()) appendToChatDraft(store.getState(), draftText);
+  notifyAddedToChat(sessionId, description, !targetSessionId, returnToReader);
   return true;
 }

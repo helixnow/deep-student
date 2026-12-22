@@ -29,9 +29,10 @@ import remarkMath from 'remark-math';
 import katex from 'katex';
 // 对齐聊天 MarkdownRenderer：注册 mhchem 扩展，使 \ce{}/\pu{} 化学式可渲染
 import 'katex/contrib/mhchem';
-import { ArrowsDownUp, CaretDown, CaretUp, Check, Copy, FileText, Globe, NotePencil, Quotes } from '@phosphor-icons/react';
+import { ArrowCounterClockwise, ArrowsDownUp, CaretDown, CaretUp, Check, Copy, DotsThree, FileText, Globe, NotePencil, Quotes, SelectionPlus, Warning, X } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppMenu, AppMenuContent, AppMenuItem, AppMenuSeparator, AppMenuTrigger } from '@/components/ui/app-menu';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
 import {
@@ -45,6 +46,12 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { ensureKatexStyles } from '@/utils/lazyStyles';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
+import { SaveAsNoteFolderPicker, useSaveAsNoteFlow } from '@/shared/notes/useSaveAsNoteFlow';
+import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
+import {
+  csvColumnName, csvSelection, parseCsvAddress, parseCsvNumber, rememberCsvView,
+  restoreCsvView, summarizeCsvSelection, tableReference, type CsvCell, type CsvSort,
+} from './TextFilePreviewSelection';
 import { isSemanticAnchorUri } from '@/ui-kernel/contracts/interop';
 import {
   SourceImageViewer,
@@ -340,7 +347,7 @@ function usePrismHighlight(code: string, languageName: string | null, enabled: b
 // 通用小部件：复制按钮 / 元信息条
 // ============================================================================
 
-const CopyTextButton: React.FC<{ text: string }> = ({ text }) => {
+const CopyTextButton: React.FC<{ text: string; menuLabel?: string }> = ({ text, menuLabel }) => {
   const { t } = useTranslation(['learningHub']);
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -352,7 +359,14 @@ const CopyTextButton: React.FC<{ text: string }> = ({ text }) => {
   const handleCopy = useCallback(async () => {
     try {
       const ok = await copyTextToClipboard(text);
-      if (!ok) return;
+      if (!ok) {
+        showGlobalNotification('error', t('learningHub:filePreview.copyFailed'));
+        return;
+      }
+      if (menuLabel) {
+        showGlobalNotification('success', t('learningHub:filePreview.copied'));
+        return;
+      }
       setCopied(true);
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopied(false), 2000);
@@ -360,7 +374,11 @@ const CopyTextButton: React.FC<{ text: string }> = ({ text }) => {
       console.warn('[TextFilePreview] Copy failed:', err);
       showGlobalNotification('error', getErrorMessage(err));
     }
-  }, [text]);
+  }, [text, menuLabel, t]);
+
+  if (menuLabel) {
+    return <AppMenuItem icon={<Copy size={16} />} onClick={handleCopy}>{menuLabel}</AppMenuItem>;
+  }
 
   return (
     <button
@@ -374,6 +392,59 @@ const CopyTextButton: React.FC<{ text: string }> = ({ text }) => {
       <span>{copied ? t('learningHub:filePreview.copied') : t('learningHub:filePreview.copy')}</span>
     </button>
   );
+};
+
+/** CSV 和 Markdown 共用一行。工作台把它嵌入窗口栏，阅读侧栏按自己的宽度收起次要操作。 */
+const ReaderToolbar: React.FC<{
+  children: React.ReactNode;
+  copyText: string;
+  selectionText?: string;
+  details: React.ReactNode;
+  menuActions?: React.ReactNode;
+  warning?: string;
+}> = ({ children, copyText, selectionText, details, menuActions, warning }) => {
+  const { t } = useTranslation(['learningHub']);
+  const host = usePreviewShellTrailingHost();
+  const label = t('learningHub:filePreview.moreActions');
+  const bar = (
+    <div
+      role="group"
+      aria-label={t('learningHub:filePreview.readerActions')}
+      className={cn(
+        '@container/reader flex h-11 flex-nowrap select-none items-center gap-0.5 whitespace-nowrap text-xs text-muted-foreground',
+        host
+          ? 'min-w-[17rem] w-[56rem] justify-end'
+          : 'sticky left-0 top-0 z-20 w-full min-w-0 bg-background px-2',
+      )}
+    >
+      {children}
+      <span className="hidden shrink-0 @[40rem]/reader:inline-flex">
+        <CopyTextButton text={selectionText ?? copyText} />
+      </span>
+      <AppMenu mode="dropdown">
+        <AppMenuTrigger asChild>
+          <DsButton variant="ghost" size="sm" iconOnly className="shrink-0" aria-label={label} aria-description={warning} title={warning || label}>
+            {warning
+              ? <Warning size={18} className="text-warning" aria-hidden="true" />
+              : <DotsThree size={18} weight="bold" aria-hidden="true" />}
+          </DsButton>
+        </AppMenuTrigger>
+        <AppMenuContent align="end" width={264}>
+          {selectionText !== undefined && (
+            <CopyTextButton text={selectionText} menuLabel={t('learningHub:filePreview.csvCopySelection')} />
+          )}
+          {menuActions}
+          <CopyTextButton text={copyText} menuLabel={t('learningHub:filePreview.copyAll')} />
+          <AppMenuSeparator />
+          <div className="space-y-1 whitespace-normal px-3 py-1.5 text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">
+            {warning && <p role="note" className="text-warning">{warning}</p>}
+            {details}
+          </div>
+        </AppMenuContent>
+      </AppMenu>
+    </div>
+  );
+  return host ? <PreviewPortal container={host}>{bar}</PreviewPortal> : bar;
 };
 
 interface FileMetaBarProps {
@@ -660,6 +731,10 @@ export interface TextFilePreviewProps {
   /** 用资源 ID 区分同名文件，隐藏或只读的预览不参与共编。 */
   resourceId?: string;
   canCoEdit?: boolean;
+  /** Current stored file version. Do not restore an older selection after a replacement. */
+  sourceRevision?: string;
+  focusScopeId?: string;
+  isActive?: boolean;
   /** 转笔记需要完整 Markdown，保留原文件的网页来源头。 */
   onConvertToNote?: (content: string) => void;
   /** 网页入库原地址（只读 extra.sourceUrl） */
@@ -813,147 +888,478 @@ export function detectCsvDelimiter(text: string, ext: string): string {
   return bestCount > 0 ? best : (ext === 'tsv' ? '\t' : ',');
 }
 
-type CsvSort = { col: number; dir: 'asc' | 'desc' };
-
-function parseCsvNumber(value: string): number | null {
-  const s = value.trim();
-  if (!s) return null;
-  const n = Number(s.replace(/,/g, ''));
-  return Number.isFinite(n) ? n : null;
+interface CsvRowProps {
+  line: number;
+  cells: string[];
+  colCount: number;
+  header: boolean;
+  focusCol?: number;
+  firstCol?: number;
+  lastCol?: number;
 }
+
+// A pointer crossing one row should not rebuild all cells in the file.
+const CsvRow = React.memo(function CsvRow({
+  line, cells, colCount, header, focusCol, firstCol, lastCol,
+}: CsvRowProps) {
+  return (
+    <tr className={cn('hover:bg-accent/50', header ? 'bg-muted/60 font-medium' : 'even:bg-muted/20')}>
+      <th scope="row" className="sticky left-0 z-10 border border-border bg-muted px-2 py-1.5 text-right align-top font-mono text-xs font-normal text-muted-foreground">
+        {line}
+      </th>
+      {Array.from({ length: colCount }, (_, col) => {
+        const value = cells[col] ?? '';
+        const address = csvColumnName(col) + line;
+        const active = firstCol !== undefined && lastCol !== undefined && col >= firstCol && col <= lastCol;
+        return (
+          <td
+            key={col}
+            data-csv-cell={address}
+            data-selected={active || undefined}
+            aria-label={address + ' ' + value}
+            tabIndex={col === focusCol ? 0 : -1}
+            className={cn(
+              'max-w-[36rem] cursor-cell whitespace-pre-wrap break-words border border-border px-3 py-1.5 align-top focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary [@media(pointer:coarse)]:h-11',
+              active && 'bg-primary/15 text-foreground ring-1 ring-inset ring-primary/40',
+            )}
+          >
+            {value}
+          </td>
+        );
+      })}
+    </tr>
+  );
+});
 
 interface CsvTableProps {
   parsed: ParsedCsv;
-  hasHeader: boolean;
   revealFull: boolean;
+  meta: { dimensions: string; delimiter: string; copyText: string };
+  fileName: string;
+  resourceId?: string;
+  sourceRevision?: string;
+  focusScopeId?: string;
+  isActive: boolean;
+  targetSessionId?: string;
+  viewKey?: string;
 }
 
-const CsvTable: React.FC<CsvTableProps> = ({ parsed, hasHeader, revealFull }) => {
+const CsvTable: React.FC<CsvTableProps> = ({
+  parsed, revealFull, meta, fileName, resourceId, sourceRevision, focusScopeId, isActive, targetSessionId, viewKey,
+}) => {
   const { t } = useTranslation(['learningHub']);
-  // 数据源切换时在 render 阶段重置排序（parsed 由上层 useMemo 保证身份稳定）
-  const [sortState, setSortState] = useState<{ key: ParsedCsv; sort: CsvSort | null }>({
-    key: parsed,
-    sort: null,
-  });
-  if (sortState.key !== parsed) {
-    setSortState({ key: parsed, sort: null });
+  const tableRef = useRef<HTMLTableElement>(null);
+  const drag = useRef<number | null>(null);
+  const origin = useRef<CsvCell | null>(null);
+  const [extend, setExtend] = useState(false);
+  const [pending, setPending] = useState(false);
+  const save = useSaveAsNoteFlow({ openSource: 'table-selection' });
+  const [view, setView] = useState(() => ({
+    parsed, ...restoreCsvView(viewKey, parsed.rows.length, parsed.colCount),
+  }));
+  // Even an unversioned caller may replace the underlying text in place.
+  if (parsed !== view.parsed) {
+    setView({ parsed, selection: null, sort: null, hasHeader: true });
   }
-  const sort = sortState.key === parsed && sortState.sort && sortState.sort.col < parsed.colCount
-    ? sortState.sort
-    : null;
+  const { sort, hasHeader, selection } = view;
+  const selected = useMemo(() => new Set(selection?.lines), [selection]);
+  const summary = useMemo(() => parsed === view.parsed && selection
+    ? summarizeCsvSelection(parsed.rows, selection)
+    : null, [parsed, view.parsed, selection]);
+  const reference = useMemo(() => summary && tableReference(summary.locator, resourceId, sourceRevision),
+    [summary, resourceId, sourceRevision]);
 
-  const headerCells = hasHeader ? parsed.rows[0] ?? [] : null;
+  // The host toolbar's quote action must carry the same selected fragment
+  // as the in-table action. Do not let a stale range turn into a file quote.
+  useLayoutEffect(() => {
+    const table = tableRef.current;
+    if (!table || !isActive) return;
+    // The table must still be connected for this final event to bubble.
+    return () => {
+      table.dispatchEvent(new CustomEvent('file-preview-selection', { bubbles: true, detail: {} }));
+    };
+  }, [isActive]);
+  useEffect(() => {
+    if (!isActive) return;
+    tableRef.current?.dispatchEvent(new CustomEvent('file-preview-selection', {
+      bubbles: true,
+      detail: summary ? {
+        selectedText: summary.text,
+        locator: 'cells:' + summary.locator,
+        anchorUri: reference?.anchorUri,
+      } : {},
+    }));
+  }, [summary, reference, isActive]);
 
-  const bodyRows = useMemo(() => {
-    const source = hasHeader ? parsed.rows.slice(1) : parsed.rows;
-    // line = 文件内记录序号（1 起；有表头时数据从第 2 条记录开始）
-    return source.map((cells, i) => ({ cells, line: i + (hasHeader ? 2 : 1) }));
-  }, [parsed, hasHeader]);
-
-  const sortedRows = useMemo(() => {
-    if (!sort) return bodyRows;
+  const rows = useMemo(() => {
+    const records = parsed.rows.map((cells, index) => ({ cells, line: index + 1 }));
+    if (!sort) return records;
     const { col, dir } = sort;
     const factor = dir === 'asc' ? 1 : -1;
-    return [...bodyRows].sort((a, b) => {
+    const data = hasHeader ? records.slice(1) : records;
+    data.sort((a, b) => {
       const av = a.cells[col] ?? '';
       const bv = b.cells[col] ?? '';
       const an = parseCsvNumber(av);
       const bn = parseCsvNumber(bv);
       if (an !== null && bn !== null) return (an - bn) * factor;
-      if (an !== null) return -factor; // 数字排在文本之前
+      if (an !== null) return -factor;
       if (bn !== null) return factor;
       return av.localeCompare(bv, undefined, { numeric: true }) * factor;
     });
-  }, [bodyRows, sort]);
-
-  const visibleRows = revealFull ? sortedRows : sortedRows.slice(0, CSV_FIRST_CHUNK_ROWS);
+    return hasHeader ? [records[0], ...data] : data;
+  }, [parsed, hasHeader, sort]);
+  const visibleRows = revealFull ? rows : rows.slice(0, CSV_FIRST_CHUNK_ROWS);
 
   const cycleSort = (col: number) => {
-    setSortState((prev) => {
-      const current = prev.key === parsed ? prev.sort : null;
-      if (!current || current.col !== col) return { key: parsed, sort: { col, dir: 'asc' } };
-      if (current.dir === 'asc') return { key: parsed, sort: { col, dir: 'desc' } };
-      return { key: parsed, sort: null };
-    });
+    const next: CsvSort | null = sort?.col !== col ? { col, dir: 'asc' }
+      : sort.dir === 'asc' ? { col, dir: 'desc' } : null;
+    setView(prev => ({ ...prev, sort: next }));
   };
 
-  const padCells = (cells: string[]): string[] =>
-    cells.length >= parsed.colCount
-      ? cells
-      : [...cells, ...Array<string>(parsed.colCount - cells.length).fill('')];
+  const first = selection
+    ? { line: selection.lines[0], col: selection.firstCol }
+    : { line: rows[0].line, col: 0 };
+  const cellElement = useCallback(({ line, col }: CsvCell) =>
+    tableRef.current?.querySelector<HTMLTableCellElement>('[data-csv-cell="' + csvColumnName(col) + line + '"]'), []);
 
+  useLayoutEffect(() => {
+    if (!viewKey || view.parsed !== parsed) return;
+    rememberCsvView(viewKey, view);
+  }, [viewKey, view, parsed]);
+
+  // Revisit the selected cell only on activation/mount, never when dragging.
+  const wasActive = useRef(false);
+  useEffect(() => {
+    const active = isActive && revealFull;
+    if (active && !wasActive.current && selection) {
+      cellElement({ line: selection.lines[0], col: selection.firstCol })
+        ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+    wasActive.current = active;
+  }, [isActive, revealFull, cellElement, selection]);
+
+  useEffect(() => {
+    if (!resourceId || !isActive || !revealFull) return;
+    return getAppKernel().anchors.registerAnchorRevealHandler('custom', {
+      scopeId: focusScopeId,
+      canHandle: anchor => anchor.namespace === 'table' && anchor.resourceId === resourceId
+        ? 'exact-focused' : false,
+      reveal: (anchor, { signal }) => {
+        if (signal?.aborted) return false;
+        const range = parseCsvAddress(anchor.locator, parsed.rows.length, parsed.colCount);
+        if (!range || !sourceRevision || sourceRevision !== anchor.params?.revision) {
+          origin.current = null;
+          setExtend(false);
+          setView(prev => ({ ...prev, selection: null }));
+          showGlobalNotification('warning', t('learningHub:filePreview.csvStale'));
+          // Handled here: do not open another copy of the same outdated file.
+          return true;
+        }
+        const start = { line: range.lines[0], col: range.firstCol };
+        const target = cellElement(start);
+        if (!target) return false;
+        origin.current = start;
+        setExtend(false);
+        setView(prev => ({ ...prev, selection: range }));
+        target.focus({ preventScroll: true });
+        target.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+        return true;
+      },
+    });
+  }, [focusScopeId, resourceId, isActive, revealFull, parsed, sourceRevision, cellElement, t]);
+
+  const select = (next: CsvCell, continuing: boolean) => {
+    const start = continuing && selection ? origin.current ?? first : next;
+    origin.current = start;
+    const range = csvSelection(rows, start, next);
+    setView(prev => ({ ...prev, selection: range }));
+  };
+  const clear = () => {
+    origin.current = null;
+    drag.current = null;
+    setExtend(false);
+    setView(prev => ({ ...prev, selection: null }));
+  };
+  const targetCell = (target: EventTarget) => {
+    const element = target instanceof Element ? target.closest<HTMLTableCellElement>('td[data-csv-cell]') : null;
+    const row = element?.parentElement;
+    if (!element || !(row instanceof HTMLTableRowElement)) return null;
+    const index = row.sectionRowIndex;
+    const record = visibleRows[index];
+    return record ? { line: record.line, col: element.cellIndex - 1, index } : null;
+  };
+  const pick = (event: React.MouseEvent<HTMLTableSectionElement>) => {
+    const cell = targetCell(event.target);
+    if (!cell) return;
+    select(cell, event.shiftKey || extend);
+    setExtend(false);
+  };
+  const onKeyDown = (event: React.KeyboardEvent<HTMLTableSectionElement>) => {
+    const cell = targetCell(event.target);
+    if (!cell) return;
+    const { index, col } = cell;
+    if (event.key === 'Escape' && selection) {
+      event.stopPropagation();
+      clear();
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c' && summary) {
+      event.preventDefault();
+      void copyTextToClipboard(summary.text);
+      return;
+    }
+    let row = index;
+    let column = col;
+    switch (event.key) {
+      case 'ArrowUp': row--; break;
+      case 'ArrowDown': row++; break;
+      case 'ArrowLeft': column--; break;
+      case 'ArrowRight': column++; break;
+      case 'Home': column = 0; break;
+      case 'End': column = parsed.colCount - 1; break;
+      case ' ':
+      case 'Enter': break;
+      default: return;
+    }
+    event.preventDefault();
+    if (!visibleRows[row] || column < 0 || column >= parsed.colCount) return;
+    const next = { line: visibleRows[row].line, col: column };
+    if (event.shiftKey && !selection) {
+      const previous = { line: rows[index].line, col };
+      origin.current = previous;
+      setView(prev => ({ ...prev, selection: csvSelection(rows, previous, next) }));
+    } else {
+      select(next, event.shiftKey || extend);
+    }
+    cellElement(next)?.focus();
+    setExtend(false);
+  };
+
+  const canQuote = Boolean(summary?.text.trim() && resourceId && reference);
+  const attach = async () => {
+    if (!summary || !resourceId || !reference || pending) return;
+    setPending(true);
+    try {
+      const { selectionToChat, MAX_SELECTION_TEXT_CHARS } = await import('@/features/chat');
+      if (summary.text.length > MAX_SELECTION_TEXT_CHARS) {
+        showGlobalNotification('warning', t('learningHub:filePreview.csvTooLarge'));
+        return;
+      }
+      await selectionToChat({
+        text: summary.text,
+        targetSessionId,
+        source: {
+          kind: 'document', sourceId: resourceId, title: fileName,
+          locator: 'cells:' + summary.locator, anchorUri: reference.anchorUri,
+        },
+      });
+    } catch (error) {
+      showGlobalNotification('error', getErrorMessage(error));
+    } finally {
+      setPending(false);
+    }
+  };
+  const saveNote = () => {
+    if (!summary || !resourceId || !reference) return;
+    // Keep arbitrary cell text literal. Only the generated source link is active.
+    const title = fileName + ' · ' + summary.locator;
+    const label = title.replace(/([\\[\]])/g, '\\$1').replace(/[\r\n]+/g, ' ');
+    let fenceLength = 3;
+    for (const match of summary.text.matchAll(/`+/g)) {
+      fenceLength = Math.max(fenceLength, match[0].length + 1);
+    }
+    const fence = '`'.repeat(fenceLength);
+    save.start({
+      title, suggestedTitle: title,
+      content: fence + '\n' + summary.text + '\n' + fence + '\n\n[' + label + '](' + reference.anchorUri + ')',
+      origin: {
+        kind: 'resource', resourceId, title: fileName,
+        locator: 'cells:' + summary.locator, anchorUri: reference.anchorUri,
+      },
+    });
+  };
+  const toggleHeader = () => setView(prev => ({ ...prev, hasHeader: !prev.hasHeader, sort: null }));
+  const toolClass = 'shrink-0 gap-1 px-2 text-xs [@media(pointer:coarse)]:min-w-11';
+  const extendLabel = t(extend ? 'learningHub:filePreview.csvChooseEnd' : 'learningHub:filePreview.csvExtend');
+  const count = summary && t('learningHub:filePreview.csvCount', { count: summary.cells });
+  const total = summary?.total;
+  const totalText = total == null ? '' : total.toLocaleString(undefined, {
+    maximumSignificantDigits: 15,
+    notation: Math.abs(total) >= 1e15 || (total !== 0 && Math.abs(total) < 1e-5) ? 'scientific' : 'standard',
+  });
+  const sum = totalText && t('learningHub:filePreview.csvSum', { value: totalText });
+  const warning = resourceId && summary && !reference
+    ? t(sourceRevision ? 'learningHub:filePreview.csvTooLarge' : 'learningHub:filePreview.csvUnversioned')
+    : undefined;
+  const hint = t('learningHub:filePreview.csvSelectHint');
+  const fileDetails = [meta.dimensions, meta.delimiter].join(' · ');
   return (
-    <table className="w-max min-w-full border-collapse text-sm">
-      <thead>
-        <tr>
-          <th
-            scope="col"
-            aria-label={t('learningHub:filePreview.csvRowNumber')}
-            className="sticky top-0 z-10 select-none border border-border bg-muted px-2 py-1.5"
-          />
-          {Array.from({ length: parsed.colCount }, (_, i) => {
-            const dir = sort?.col === i ? sort.dir : null;
-            const nextActionLabel =
-              dir === null
-                ? t('learningHub:filePreview.sortAsc')
-                : dir === 'asc'
-                  ? t('learningHub:filePreview.sortDesc')
-                  : t('learningHub:filePreview.sortNone');
-            return (
-              <th
-                key={i}
-                scope="col"
-                aria-sort={dir === 'asc' ? 'ascending' : dir === 'desc' ? 'descending' : 'none'}
-                className="sticky top-0 z-10 border border-border bg-muted p-0 text-left font-medium"
-              >
-                <button
-                  type="button"
-                  onClick={() => cycleSort(i)}
-                  title={nextActionLabel}
-                  // 📱 触屏：表头排序按钮 ≥44px 高，避免误触相邻列
-                  className="ui-state-colors group flex w-full items-center gap-1 px-3 py-1.5 text-left hover:bg-accent [@media(pointer:coarse)]:min-h-11"
-                >
-                  <span className={cn('max-w-[24rem] truncate', !headerCells && 'text-muted-foreground')}>
-                    {headerCells
-                      ? headerCells[i] ?? ''
-                      : t('learningHub:filePreview.csvColumn', { index: i + 1 })}
-                  </span>
-                  {dir === 'asc' ? (
-                    <CaretUp size={12} weight="bold" className="shrink-0 text-primary" aria-hidden="true" />
-                  ) : dir === 'desc' ? (
-                    <CaretDown size={12} weight="bold" className="shrink-0 text-primary" aria-hidden="true" />
-                  ) : (
-                    <ArrowsDownUp
-                      size={12}
-                      // 触屏无 hover：排序指示常显低透明度，提示表头可点排序
-                      className="ui-state-colors shrink-0 text-muted-foreground opacity-0 group-hover:opacity-70 [@media(pointer:coarse)]:opacity-50"
-                      aria-hidden="true"
-                    />
-                  )}
-                </button>
-              </th>
-            );
-          })}
-        </tr>
-      </thead>
-      <tbody>
-        {visibleRows.map(({ cells, line }) => (
-          <tr key={line} className="even:bg-muted/20 hover:bg-accent/50">
-            <td className="select-none border border-border bg-muted/40 px-2 py-1.5 text-right align-top font-mono text-xs text-muted-foreground">
-              {line}
-            </td>
-            {padCells(cells).map((cell, c) => (
-              <td
-                key={c}
-                className="max-w-[36rem] whitespace-pre-wrap break-words border border-border px-3 py-1.5 align-top"
-              >
-                {cell}
-              </td>
+    <>
+      <ReaderToolbar
+        copyText={meta.copyText}
+        selectionText={summary?.text}
+        warning={warning}
+        menuActions={summary && (
+          <>
+            <AppMenuItem icon={<X size={16} />} onClick={clear}>{t('learningHub:filePreview.csvClear')}</AppMenuItem>
+            <AppMenuItem checked={hasHeader} onClick={toggleHeader}>{t('learningHub:filePreview.csvHeaderRow')}</AppMenuItem>
+          </>
+        )}
+        details={(
+          <>
+            {summary && <p className="font-medium text-foreground">{[summary.locator, count, sum].filter(Boolean).join(' · ')}</p>}
+            <p>{fileDetails}</p>
+            <p>{hint}</p>
+          </>
+        )}
+      >
+        {summary ? (
+          <>
+            <DsButton
+              variant="ghost" size="sm"
+              draggable={canQuote && summary.text.length <= 4000}
+              onDragStart={event => {
+                if (!reference || !getAppKernel().dnd.startExcerptDrag(event.nativeEvent, {
+                  excerptKind: 'text', text: summary.text, sourceTitle: fileName, anchor: reference.anchor,
+                })) event.preventDefault();
+              }}
+              title={summary.locator}
+              onClick={() => cellElement(first)?.focus()}
+              className="min-w-11 max-w-[12rem] shrink rounded bg-muted px-1.5 font-mono text-xs font-medium text-foreground"
+            >
+              <span className="truncate">{summary.locator}</span>
+            </DsButton>
+            <span role="status" className="mr-auto flex shrink-0 items-center gap-1.5 px-1 tabular-nums" title={[count, sum].filter(Boolean).join(' · ')}>
+              <span className={sum ? 'sr-only @[32rem]/reader:not-sr-only' : undefined}>{count}</span>
+              {sum && (
+                <span className="font-medium text-foreground">
+                  {total != null && totalText.length > 8 ? (
+                    <>
+                      <span className="sr-only @[32rem]/reader:not-sr-only">{sum}</span>
+                      <span aria-hidden="true" className="@[32rem]/reader:hidden">∑ ≈{total.toExponential(2)}</span>
+                    </>
+                  ) : sum}
+                </span>
+              )}
+            </span>
+            <DsButton variant="ghost" size="sm" className={cn(toolClass, extend && 'bg-primary/10 text-primary')}
+              aria-label={extendLabel} title={extendLabel} aria-pressed={extend} onClick={() => setExtend(!extend)}>
+              <SelectionPlus size={16} aria-hidden="true" />
+              <span className="hidden @[40rem]/reader:inline">{extendLabel}</span>
+            </DsButton>
+            {resourceId && (
+              <>
+                <DsButton variant="primary" size="sm" className={cn(toolClass, 'bg-primary/10 font-semibold text-primary hover:bg-primary/15')} onClick={() => void attach()} disabled={!canQuote || pending}
+                  title={warning || t('learningHub:filePreview.csvAsk')} aria-label={t('learningHub:filePreview.csvAsk')}>
+                  <Quotes size={16} aria-hidden="true" className="@[21rem]/reader:hidden @[32rem]/reader:block" />
+                  <span className="hidden @[21rem]/reader:inline">{t('learningHub:filePreview.csvAsk')}</span>
+                </DsButton>
+                <DsButton variant="ghost" size="sm" className={toolClass} onClick={saveNote} disabled={!canQuote || save.isSaving}
+                  title={warning || t('learningHub:filePreview.csvNote')} aria-label={t('learningHub:filePreview.csvNote')}>
+                  <NotePencil size={16} aria-hidden="true" />
+                  <span className="hidden @[40rem]/reader:inline">{t('learningHub:filePreview.csvNote')}</span>
+                </DsButton>
+              </>
+            )}
+            <DsButton variant="ghost" size="sm" iconOnly className="hidden shrink-0 @[40rem]/reader:inline-flex" onClick={clear}
+              title={t('learningHub:filePreview.csvClear')} aria-label={t('learningHub:filePreview.csvClear')}>
+              <X size={16} aria-hidden="true" />
+            </DsButton>
+          </>
+        ) : (
+          <>
+            <span className="shrink-0 px-1 tabular-nums" title={fileDetails}>
+              <span className="hidden @[21rem]/reader:inline">{meta.dimensions}</span>
+              <span className="@[21rem]/reader:hidden">{(parsed.rows.length + parsed.hiddenRows).toLocaleString()} × {parsed.colCount.toLocaleString()}</span>
+            </span>
+            <span className="mr-auto min-w-0 truncate px-1 text-muted-foreground">
+              <span className="hidden @[32rem]/reader:inline" title={hint}>{hint}</span>
+            </span>
+            <label className="flex shrink-0 cursor-pointer select-none items-center gap-1.5 [@media(pointer:coarse)]:min-h-11">
+              <input
+                type="checkbox"
+                checked={hasHeader}
+                onChange={toggleHeader}
+                className="h-3.5 w-3.5 cursor-pointer accent-primary"
+              />
+              <span>{t('learningHub:filePreview.csvHeaderRow')}</span>
+            </label>
+          </>
+        )}
+      </ReaderToolbar>
+      {parsed.hiddenRows > 0 && (
+        <div className="px-4 pb-2 text-xs text-warning" role="note">
+          {t('learningHub:docPreview.csvTruncated', { shown: CSV_MAX_RENDER_ROWS, hidden: parsed.hiddenRows })}
+        </div>
+      )}
+      <div className="scroll-area--native min-w-0 w-full overflow-x-auto px-3 pt-1">
+        <table ref={tableRef} className="w-max min-w-full select-none border-collapse text-sm tabular-nums"
+          onPointerUp={() => { drag.current = null; }}
+          onPointerCancel={() => { drag.current = null; }}
+        >
+          <thead>
+            <tr>
+              <th scope="col" aria-label={t('learningHub:filePreview.csvRowNumber')}
+                className="sticky left-0 z-10 border border-border bg-muted px-2 py-1.5" />
+              {Array.from({ length: parsed.colCount }, (_, i) => {
+                const dir = sort?.col === i ? sort.dir : null;
+                const sortAction = dir === null ? t('learningHub:filePreview.sortAsc')
+                  : dir === 'asc' ? t('learningHub:filePreview.sortDesc') : t('learningHub:filePreview.sortNone');
+                const label = csvColumnName(i);
+                const title = [label, hasHeader ? parsed.rows[0][i] : '', sortAction].filter(Boolean).join(' · ');
+                return (
+                  <th key={i} scope="col" aria-sort={dir === 'asc' ? 'ascending' : dir === 'desc' ? 'descending' : 'none'}
+                    className="border border-border bg-muted p-0 font-medium">
+                    <DsButton variant="ghost" size="sm" onClick={() => cycleSort(i)} title={title} aria-label={title}
+                      className="ui-state-colors group flex w-full items-center justify-center gap-1 px-3 py-1.5 text-xs hover:bg-accent [@media(pointer:coarse)]:min-h-11">
+                      {label}
+                      {dir === 'asc' ? <CaretUp size={12} className="text-primary" aria-hidden="true" />
+                        : dir === 'desc' ? <CaretDown size={12} className="text-primary" aria-hidden="true" />
+                          : <ArrowsDownUp size={12} className="text-muted-foreground opacity-50 group-hover:opacity-100" aria-hidden="true" />}
+                    </DsButton>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody
+            onKeyDown={onKeyDown}
+            onPointerDown={event => {
+              if (event.button !== 0 || event.pointerType === 'touch') return;
+              drag.current = event.pointerId;
+              pick(event);
+            }}
+            onPointerOver={event => {
+              if (drag.current !== event.pointerId || !(event.buttons & 1)) return;
+              const cell = targetCell(event.target);
+              if (cell) select(cell, true);
+            }}
+            onPointerUp={event => {
+              // A native pan dispatches pointercancel, leaving the selection alone.
+              if (event.pointerType === 'touch') pick(event);
+            }}
+            onClick={event => {
+              if (event.detail === 0 && !(event.nativeEvent as PointerEvent).pointerType) pick(event);
+            }}
+          >
+            {visibleRows.map(({ cells, line }) => (
+              <CsvRow
+                key={line}
+                line={line}
+                cells={cells}
+                colCount={parsed.colCount}
+                header={line === 1 && hasHeader}
+                focusCol={line === first.line ? first.col : undefined}
+                firstCol={selected.has(line) ? selection?.firstCol : undefined}
+                lastCol={selected.has(line) ? selection?.lastCol : undefined}
+              />
             ))}
-          </tr>
-        ))}
-      </tbody>
-    </table>
+          </tbody>
+        </table>
+      </div>
+      <SaveAsNoteFolderPicker {...save.pickerProps} />
+    </>
   );
 };
 
@@ -1073,6 +1479,9 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
   fileName,
   className,
   resourceId,
+  sourceRevision,
+  focusScopeId,
+  isActive = true,
   canCoEdit = true,
   onConvertToNote,
   sourceUrl,
@@ -1125,6 +1534,11 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
     }
   }, [normalizedBibtex, t]);
 
+  const ext = getExtension(fileName);
+  const isTabular = ext === 'csv' || ext === 'tsv';
+  const isMarkdown = ext === 'md' || ext === 'markdown';
+  const actionClass = 'shrink-0 gap-1 px-2 text-xs text-muted-foreground [@media(pointer:coarse)]:min-w-11';
+  const webpageLabelClass = isMarkdown ? 'hidden @[52rem]/reader:inline' : undefined;
   const webpageMetaActions = (safeSourceUrl || normalizedBibtex) ? (
     <>
       {safeSourceUrl && (
@@ -1133,11 +1547,12 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
           size="sm"
           data-testid="tfp-open-source-url"
           onClick={handleOpenSourceUrl}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--interactive-hover)] hover:text-foreground"
+          className={actionClass}
+          aria-label={t('learningHub:filePreview.openOriginalWebpage')}
           title={safeSourceUrl}
         >
-          <Globe size={12} aria-hidden="true" />
-          <span>{t('learningHub:filePreview.openOriginalWebpage')}</span>
+          <Globe size={16} aria-hidden="true" />
+          <span className={webpageLabelClass}>{t('learningHub:filePreview.openOriginalWebpage')}</span>
         </DsButton>
       )}
       {normalizedBibtex && (
@@ -1146,15 +1561,16 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
           size="sm"
           data-testid="tfp-copy-bibtex"
           onClick={() => void handleCopyBibtex()}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--interactive-hover)] hover:text-foreground"
+          className={actionClass}
+          aria-label={t('learningHub:filePreview.copyBibtex')}
           title={t('learningHub:filePreview.copyBibtexHint')}
         >
           {bibtexCopied ? (
-            <Check size={12} className="text-success" aria-hidden="true" />
+            <Check size={16} className="text-success" aria-hidden="true" />
           ) : (
-            <Quotes size={12} aria-hidden="true" />
+            <Quotes size={16} aria-hidden="true" />
           )}
-          <span>
+          <span className={webpageLabelClass}>
             {bibtexCopied
               ? t('learningHub:filePreview.bibtexCopiedShort')
               : t('learningHub:filePreview.copyBibtex')}
@@ -1163,9 +1579,6 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
       )}
     </>
   ) : null;
-  const ext = getExtension(fileName);
-  const isTabular = ext === 'csv' || ext === 'tsv';
-  const isMarkdown = ext === 'md' || ext === 'markdown';
   const isCodeLike = !isTabular && !isMarkdown && CODE_LIKE_EXTENSIONS.has(ext);
 
   const csvDelimiter = useMemo(
@@ -1178,12 +1591,8 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
     [isTabular, csvDelimiter, content]
   );
 
-  // 「首行为表头」开关（默认开）；内容切换时 render 阶段重置
-  const [csvHeaderState, setCsvHeaderState] = useState({ key: content, hasHeader: true });
-  if (csvHeaderState.key !== content) {
-    setCsvHeaderState({ key: content, hasHeader: true });
-  }
-  const csvHasHeader = csvHeaderState.key === content ? csvHeaderState.hasHeader : true;
+  const targetSessionId = useSelectionTargetSessionId();
+  const [sourceView, setSourceView] = useState(false);
 
   // 共编、撤销和复制都针对完整正文，渲染上限只用于 DOM 展示。
   const originalMarkdown = useMemo(
@@ -1246,6 +1655,7 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
 
   useLayoutEffect(() => {
     coEditManagerRef.current = isMarkdown ? new AgentCoEditHistoryManager(originalMarkdown) : null;
+    setSourceView(false);
     setCoEditMarkdown(null);
     setHasAgentCoEditBatch(false);
   }, [isMarkdown, originalMarkdown, resourceId, fileName]);
@@ -1375,7 +1785,16 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
         className={cn('min-h-full', className)}
         data-md-hidden-ranges={mdSyntaxVisibility?.hiddenRanges.length ?? 0}
       >
-        <FileMetaBar ext={ext} items={textMetaItems} copyText={displayContent}>
+        <ReaderToolbar copyText={displayContent} details={textMetaItems.join(' · ')}>
+          <DsButton
+            variant="ghost"
+            size="sm"
+            aria-pressed={sourceView}
+            onClick={() => setSourceView(previous => !previous)}
+            className={cn(actionClass, 'mr-auto font-medium text-foreground')}
+          >
+            {t(sourceView ? 'learningHub:filePreview.readMarkdown' : 'learningHub:filePreview.viewSource')}
+          </DsButton>
           {webpageMetaActions}
           {canCoEdit && hasAgentCoEditBatch && (
             <DsButton
@@ -1383,9 +1802,12 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
               size="sm"
               data-testid="tfp-undo-agent-coedit"
               onClick={handleUndoAgentCoEdit}
-              className="inline-flex items-center gap-1 rounded border border-success/35 bg-success/10 px-1.5 py-0.5 text-xs text-success transition-colors hover:bg-success/20"
+              className={cn(actionClass, 'text-success hover:bg-success/10')}
+              title={t('learningHub:textPreview.undoAgentCoedit', '撤销 AI 共编')}
+              aria-label={t('learningHub:textPreview.undoAgentCoedit', '撤销 AI 共编')}
             >
-              <span>{t('learningHub:textPreview.undoAgentCoedit', '撤销 AI 共编')}</span>
+              <ArrowCounterClockwise size={16} aria-hidden="true" />
+              <span className="hidden @[40rem]/reader:inline">{t('learningHub:textPreview.undoAgentCoedit', '撤销 AI 共编')}</span>
             </DsButton>
           )}
           {onConvertToNote && (
@@ -1397,14 +1819,15 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
                   ? content
                   : content.slice(0, content.length - originalMarkdown.length) + coEditMarkdown,
               )}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-[var(--interactive-hover)] hover:text-foreground"
+              className={actionClass}
+              aria-label={t('learningHub:filePreview.convertToNote')}
               title={t('learningHub:filePreview.convertToNoteHint')}
             >
-              <NotePencil size={12} aria-hidden="true" />
-              <span>{t('learningHub:filePreview.convertToNote')}</span>
+              <NotePencil size={16} aria-hidden="true" />
+              <span className="hidden @[28rem]/reader:inline">{t('learningHub:filePreview.convertToNote')}</span>
             </DsButton>
           )}
-        </FileMetaBar>
+        </ReaderToolbar>
         <div
           className="px-4 pb-4"
           onClick={(e) => {
@@ -1414,15 +1837,21 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
         >
           {truncationNotice}
           {/* break-words：长 URL / 无空格长词在 375px 视口下不得撑出横向溢出 */}
-          <div className="prose prose-sm dark:prose-invert max-w-none break-words">
-            <ReactMarkdown
-              remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-              urlTransform={allowSafeMarkdownHref}
-              components={markdownComponents as any}
-            >
+          {sourceView ? (
+            <pre className="m-0 whitespace-pre-wrap break-words py-3 font-mono text-sm leading-6 text-foreground">
               {cappedText}
-            </ReactMarkdown>
-          </div>
+            </pre>
+          ) : (
+            <div className="prose prose-sm dark:prose-invert max-w-none break-words">
+              <ReactMarkdown
+                remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+                urlTransform={allowSafeMarkdownHref}
+                components={markdownComponents as any}
+              >
+                {cappedText}
+              </ReactMarkdown>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -1437,48 +1866,32 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
         : csvDelimiter === ';'
           ? t('learningHub:filePreview.delimiterSemicolon')
           : t('learningHub:filePreview.delimiterComma');
+
+    const viewKey = sourceRevision && resourceId && (focusScopeId || targetSessionId)
+      ? 'ds:csv:' + JSON.stringify([focusScopeId, targetSessionId, resourceId, sourceRevision])
+      : undefined;
     return (
       <div className={cn('min-h-full pb-4', className)}>
-        {/* sticky left：横向滚动时元信息条/提示保持可见 */}
-        <div className="sticky left-0 z-20">
-          <FileMetaBar
-            ext={ext}
-            items={[
-              t('learningHub:filePreview.metaTable', {
-                rows: totalRows.toLocaleString(),
-                cols: parsedCsv.colCount.toLocaleString(),
-              }),
-              delimiterLabel,
-            ]}
-            copyText={content}
-          >
-            <label className="flex cursor-pointer select-none items-center gap-1.5 [@media(pointer:coarse)]:min-h-11">
-              <input
-                type="checkbox"
-                checked={csvHasHeader}
-                onChange={(e) => setCsvHeaderState({ key: content, hasHeader: e.target.checked })}
-                className="h-3.5 w-3.5 cursor-pointer accent-primary"
-              />
-              <span>{t('learningHub:filePreview.csvHeaderRow')}</span>
-            </label>
-          </FileMetaBar>
-          {parsedCsv.hiddenRows > 0 && (
-            <div className="px-4 pb-2 text-xs text-warning" role="note">
-              {t('learningHub:docPreview.csvTruncated', {
-                shown: CSV_MAX_RENDER_ROWS,
-                hidden: parsedCsv.hiddenRows,
-              })}
-            </div>
-          )}
-        </div>
-        <div className="scroll-area--native min-w-0 w-full overflow-x-auto px-4 pt-1">
-          <CsvTable
-            key={csvHasHeader ? 'with-header' : 'no-header'}
-            parsed={parsedCsv}
-            hasHeader={csvHasHeader}
-            revealFull={revealFull}
-          />
-        </div>
+        <CsvTable
+          key={viewKey ?? resourceId ?? fileName}
+          parsed={parsedCsv}
+          revealFull={revealFull}
+          fileName={fileName}
+          resourceId={resourceId}
+          sourceRevision={sourceRevision}
+          focusScopeId={focusScopeId}
+          isActive={isActive}
+          targetSessionId={targetSessionId}
+          viewKey={viewKey}
+          meta={{
+            dimensions: t('learningHub:filePreview.metaTable', {
+              rows: totalRows.toLocaleString(),
+              cols: parsedCsv.colCount.toLocaleString(),
+            }),
+            delimiter: delimiterLabel,
+            copyText: content,
+          }}
+        />
       </div>
     );
   }

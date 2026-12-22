@@ -682,6 +682,9 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
             content={fileContent}
             fileName={node.name}
             resourceId={node.id}
+            sourceRevision={String(node.metadata?.contentHash || node.updatedAt || '')}
+            focusScopeId={focusScopeId}
+            isActive={isActive}
             canCoEdit={isActive && !readOnly}
             onConvertToNote={
               !readOnly && /\.(md|markdown)$/i.test(node.name)
@@ -728,6 +731,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // 优先使用 filePath（本地文件），否则使用从数据库加载的 pdfFile
   return (
     <TextbookPdfViewer
+      focusScopeId={focusScopeId}
       isActive={isActive}
       file={pdfFile}
       filePath={effectiveFilePath || ''}

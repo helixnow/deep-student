@@ -1502,6 +1502,7 @@
     "showInFolder": "在文件夹中显示",
     "print": "打印",
     "referenceToChat": "引用到对话",
+    "attachCells": "将选区 {{range}} 附到提问",
     "previous": "上一个",
     "next": "下一个",
     "searchPlaceholder": "在文档中查找…",
@@ -1569,6 +1570,10 @@
     }
   },
   "bridge": {
+    "returnToQuestion": "回到提问",
+    "returnToChat": "回到对话",
+    "readerLocationMissing": "已打开文件，未能定位原选区",
+    "questionLocationMissing": "已回到对话，未能定位原消息",
     "knowledgeLocateFailed": "无法定位该知识来源",
     "fileDeletedOrMissing": "原文件已删除或移入回收站，无法打开"
   },

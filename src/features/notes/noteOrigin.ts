@@ -9,6 +9,13 @@
 import { dstu, updatedAtToVersionToken, type DstuNode } from '@/dstu';
 import { requestChatSessionNavigation } from '@/features/chat/navigation/pendingChatNavigation';
 import { getChatMessageListScrollHandle } from '@/features/chat/components/messageListScrollRegistry';
+import { selectionAnchor } from '@/dstu/selectionAnchor';
+import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { getAppKernel } from '@/ui-kernel/bootstrap';
+import { showMountedReviewSource as showMountedAnchorSource } from '@/platform/navigation/reviewAnchorNavigation';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
+import i18next from 'i18next';
 import { dispatchPdfCitationNavigation, parsePdfLocatorParams } from './pdfCitationNav';
 
 export const NOTE_ORIGIN_PROP_KEY = '_origin';
@@ -16,11 +23,31 @@ const MAX_TITLE = 80;
 
 export type NoteOrigin =
   | { kind: 'chat'; sessionId: string; messageId?: string; title?: string }
-  | { kind: 'resource'; resourceId: string; page?: number; highlightId?: string; locator?: string; title?: string; quote?: string };
+  | { kind: 'resource'; resourceId: string; page?: number; highlightId?: string; locator?: string; anchorUri?: string; title?: string; quote?: string };
+
+function exactSource(origin: Extract<NoteOrigin, { kind: 'resource' }>) {
+  const { page, resourceId, locator, anchorUri } = origin;
+  if (!anchorUri) return;
+  return selectionAnchor({
+    kind: page ? 'pdf' : locator?.startsWith('block:') ? 'note' : 'document',
+    sourceId: resourceId,
+    locator: page ? `page:${page}` : locator,
+    anchorUri,
+  });
+}
 
 const clip = (value: string | undefined) => (value && value.length > MAX_TITLE ? `${value.slice(0, MAX_TITLE - 1)}…` : value);
 
+function clipResourceTitle(title: string | undefined): string | undefined {
+  if (!title || title.length <= MAX_TITLE) return title;
+  const chars = Array.from(title);
+  if (chars.length <= MAX_TITLE) return title;
+  const tail = splitFilenameForMiddleEllipsis(title)?.tail ?? '';
+  return chars.slice(0, Math.max(0, MAX_TITLE - 1 - Array.from(tail).length)).join('') + '…' + tail;
+}
+
 export function serializeNoteOrigin(origin: NoteOrigin): string {
+  const source = origin.kind === 'resource' ? exactSource(origin) : undefined;
   return JSON.stringify(origin.kind === 'chat'
     ? { kind: 'chat', sessionId: origin.sessionId, messageId: origin.messageId, title: clip(origin.title) }
     : {
@@ -28,8 +55,9 @@ export function serializeNoteOrigin(origin: NoteOrigin): string {
       resourceId: origin.resourceId,
       page: origin.page,
       ...(origin.highlightId ? { highlightId: origin.highlightId.slice(0, 128) } : {}),
-      ...(origin.locator ? { locator: clip(origin.locator) } : {}),
-      title: clip(origin.title),
+      ...(origin.locator ? { locator: source ? origin.locator : clip(origin.locator) } : {}),
+      ...(source ? { anchorUri: serializeSemanticAnchor(source) } : {}),
+      title: clipResourceTitle(origin.title),
       quote: origin.quote?.slice(0, 160),
     });
 }
@@ -48,12 +76,16 @@ export function parseNoteOrigin(raw: unknown): NoteOrigin | null {
         ? value.highlightId.trim().slice(0, 128)
         : undefined;
       const locator = typeof value.locator === 'string' && value.locator.trim() ? value.locator.trim() : undefined;
+      const anchor = typeof value.anchorUri === 'string' && exactSource({
+        kind: 'resource', resourceId: value.resourceId, page, locator, anchorUri: value.anchorUri,
+      });
       return {
         kind: 'resource',
         resourceId: value.resourceId,
         page,
         ...(highlightId ? { highlightId } : {}),
         ...(locator ? { locator } : {}),
+        ...(anchor ? { anchorUri: serializeSemanticAnchor(anchor) } : {}),
         title,
         quote: typeof value.quote === 'string' ? value.quote.slice(0, 160) : undefined,
       };
@@ -99,6 +131,16 @@ export async function navigateToNoteOrigin(
       }
       await wait(100);
     }
+    return;
+  }
+  const source = exactSource(origin);
+  if (source) {
+    const result = await getAppKernel().anchors.reveal(source, { splitIfClosed: true, pulse: true });
+    if (result.outcome === 'revealed-in-open-pane') showMountedAnchorSource(source, 'notes-editor');
+    if (result.ok) return;
+  }
+  if (origin.locator?.startsWith('cells:') || origin.locator?.startsWith('block:')) {
+    showGlobalNotification('warning', i18next.t('notes:origin.unavailable'));
     return;
   }
   const locatorParams = parsePdfLocatorParams(origin.locator);

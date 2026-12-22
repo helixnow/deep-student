@@ -140,6 +140,20 @@ describe('noteBlockExcerptBridge (Note Block DS_EXCERPT_MIME & Reveal Bridge)', 
 });
 
 describe('note reveal lifetime', () => {
+  it('locates the requested note in the requested window, even if the same note is focused elsewhere', async () => {
+    const registry = new AnchorRegistry();
+    const current = vi.fn(() => true);
+    const other = vi.fn(() => true);
+    const disposeA = registerNoteBlockRevealHandler({ noteId: 'same', scopeId: 'A', focusBlock: current }, registry);
+    const disposeB = registerNoteBlockRevealHandler({ noteId: 'same', scopeId: 'B', isFocused: () => true, focusBlock: other }, registry);
+    const result = await registry.reveal({ kind: 'note', resourceId: 'same', blockId: 'counts' }, { targetScopeId: 'A' });
+    expect(result.ok).toBe(true);
+    expect(current).toHaveBeenCalledWith('counts');
+    expect(other).not.toHaveBeenCalled();
+    disposeA();
+    disposeB();
+  });
+
   it.each(['abort', 'dispose'] as const)('stops before focusing a new note after %s', async (action) => {
     const registry = new AnchorRegistry();
     const controller = new AbortController();

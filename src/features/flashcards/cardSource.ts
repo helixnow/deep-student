@@ -6,6 +6,10 @@
  * 复习会话拿到的到期卡不带来源字段时，按卡片 id 回查卡片库补齐。
  */
 import { dispatchTypedEvent } from '@/events/registry';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
+import i18n from '@/i18n';
+import { distinguishReviewLabels, reviewAnchorLocation } from '@/platform/navigation/reviewAnchorLabels';
+import { showMountedReviewSource } from '@/platform/navigation/reviewAnchorNavigation';
 import { isWorkbenchHostEnabled } from '@/shared/workbenchHost';
 import { isMobilePlatform } from '@/utils/platform';
 import type { AnkiLibraryCard } from '@/types';
@@ -24,7 +28,7 @@ import {
   formatMediaRefTimestamp,
   normalizeSemanticAnchorUri,
   openCardMediaSource,
-  parseCardAnchorsJson,
+  readSupplementaryCardAnchors,
   parseMediaRefTimestamp,
   type CardMediaSource,
 } from './library/cardMediaSource';
@@ -161,9 +165,12 @@ async function openSemanticAnchorUri(anchorUri: string, source: string): Promise
     return;
   }
   const canonicalUri = parsed ? (safeSerializeSemanticAnchor(parsed) ?? anchorUri) : anchorUri;
-  return getAppKernel()
-    .anchors.reveal(canonicalUri, { splitIfClosed: true, pulse: true })
-    .then(() => undefined);
+  const result = await getAppKernel().anchors.reveal(canonicalUri, { splitIfClosed: true, pulse: true });
+  if (!result.ok) throw new Error('Unable to open the card source');
+  if (result.outcome === 'opened-via-host' && !(parsed?.kind === 'custom' && parsed.namespace === 'browser')) {
+    showGlobalNotification('info', i18n.t('flashcards:session.sourcePositionUnavailable'));
+  }
+  if (result.outcome === 'revealed-in-open-pane' && parsed) showMountedReviewSource(parsed, source);
 }
 
 function dispatchResourceNavigation(
@@ -254,18 +261,16 @@ function dispatchResourceNavigation(
  * 打开制卡来源：语义锚点直接走 `kernel.anchors.reveal`；音视频时间戳走 `media-ref:open`；
  * 笔记走 `DSTU_OPEN_NOTE`；导图/题库走语义锚点；资料走 `pdf-ref:open` + 带回执跳页。
  */
-export function openCardSourceRef(ref: CardSourceRef, source = 'flashcards-library'): void {
+export function openCardSourceRef(ref: CardSourceRef, source = 'flashcards-library'): Promise<void> | void {
   if (ref.anchorUri) {
     const parsedAnchor = parseNormalizedSemanticAnchor(ref.anchorUri);
     if (parsedAnchor) {
-      void openSemanticAnchorUri(ref.anchorUri, source);
-      return;
+      return openSemanticAnchorUri(ref.anchorUri, source);
     }
   }
   if (!ref.id) return;
   if (parseNormalizedSemanticAnchor(ref.id)) {
-    void openSemanticAnchorUri(ref.id, source);
-    return;
+    return openSemanticAnchorUri(ref.id, source);
   }
   const refMedia = findMediaSourceFromRef(ref);
   if (refMedia) {
@@ -278,12 +283,12 @@ export function openCardSourceRef(ref: CardSourceRef, source = 'flashcards-libra
   }
   if (ref.kind === 'mindmap') {
     const uri = safeSerializeSemanticAnchor({ kind: 'mindmap', resourceId: ref.id });
-    if (uri) void openSemanticAnchorUri(uri, source);
+    if (uri) return openSemanticAnchorUri(uri, source);
     return;
   }
   if (ref.kind === 'qbank') {
     const uri = safeSerializeSemanticAnchor({ kind: 'qbank', resourceId: ref.id });
-    if (uri) void openSemanticAnchorUri(uri, source);
+    if (uri) return openSemanticAnchorUri(uri, source);
     return;
   }
   dispatchResourceNavigation(ref.id, { page: ref.page, quote: ref.quote, source });
@@ -350,8 +355,10 @@ function extractPerCardSemanticAnchorCandidate(
 function extractCardAnchorsJsonList(
   card: Partial<CardSourceInput> | null | undefined,
 ): SemanticAnchor[] {
-  const raw = readCardFieldValue(card, 'AnchorsJson');
-  return parseCardAnchorsJson(raw);
+  return readSupplementaryCardAnchors({
+    _source_anchors_extra: readCardFieldValue(card, '_source_anchors_extra') ?? undefined,
+    AnchorsJson: readCardFieldValue(card, 'AnchorsJson') ?? undefined,
+  });
 }
 
 function extractInlineSemanticAnchorsFromTexts(
@@ -462,59 +469,46 @@ export function resolveCardMediaSource(
   return null;
 }
 
-/**
- * 提取卡片挂载的底层文献/题库/笔记语义锚点（如思维导图投影卡或背诵错题卡在 `AnchorsJson` 或正背面
- * 携带的 PDF `1-based` 页码反链），自动排除主出处本身与已由 `▶ mm:ss` 呈现的媒体锚点。
- */
+/** The first media cue has its own play button. Preserve the rest, including distinct regions on one page. */
 export function resolveCardUnderlyingAnchors(
   card: Partial<CardSourceInput> | null | undefined,
   texts: Array<string | null | undefined> = [],
+  includePrimary = false,
 ): CardUnderlyingAnchor[] {
-  const primary = resolveCardSource(card, texts);
-  const primaryUri = primary?.kind === 'anchor' ? primary.anchorUri : null;
-  const primaryMindMapKey = (() => {
-    if (!primaryUri) return null;
-    const parsed = parseNormalizedSemanticAnchor(primaryUri);
-    return parsed?.kind === 'mindmap' ? `${parsed.resourceId}#${parsed.nodeId ?? ''}` : null;
-  })();
-
+  const source = resolveCardSource(card, texts);
+  const primary = source?.kind === 'anchor' ? parseNormalizedSemanticAnchor(source.anchorUri) : null;
   const candidates = [
+    ...(primary ? [primary] : []),
     ...extractCardAnchorsJsonList(card),
     ...extractInlineSemanticAnchorsFromTexts(texts),
   ];
+  const media = candidates.some(a => a.kind === 'media') ? resolveCardMediaSource(card, texts) : null;
   const seen = new Set<string>();
   const out: CardUnderlyingAnchor[] = [];
-
+  const labels: Array<{ label: string; hint?: string }> = [];
+  let hasMediaButton = false;
   for (const anchor of candidates) {
-    if (anchor.kind === 'media') continue;
-    if (
-      anchor.kind === 'mindmap' &&
-      primaryMindMapKey &&
-      `${anchor.resourceId}#${anchor.nodeId ?? ''}` === primaryMindMapKey
-    ) {
+    const uri = safeSerializeSemanticAnchor(anchor);
+    if (!uri) continue;
+    const location = reviewAnchorLocation(anchor);
+    if (seen.has(location)) continue;
+    seen.add(location);
+    if (anchor.kind === 'media' && !hasMediaButton && media?.resourceId === anchor.resourceId
+      && media.seconds === anchor.startMs / 1000) {
+      hasMediaButton = true;
       continue;
     }
-    const canonicalForIdentity: SemanticAnchor =
-      anchor.kind === 'pdf'
-        ? {
-            kind: 'pdf',
-            resourceId: anchor.resourceId,
-            page: Math.max(1, Math.floor(anchor.page)),
-            ...(anchor.rect ? { rect: anchor.rect } : {}),
-            ...(anchor.quote ? { quote: anchor.quote } : {}),
-            ...(anchor.aliasResourceId ? { aliasResourceId: anchor.aliasResourceId } : {}),
-          }
-        : anchor;
-    const uri = safeSerializeSemanticAnchor(canonicalForIdentity);
-    if (!uri || uri === primaryUri || seen.has(uri)) continue;
-    seen.add(uri);
-    out.push({
-      kind: canonicalForIdentity.kind,
-      anchorUri: uri,
-      locatorLabel: formatAnchorShortLocator(canonicalForIdentity),
-    });
+    const label = formatAnchorShortLocator(anchor) ||
+      (anchor.kind === 'custom' ? anchor.locator : anchor.label) || '';
+    labels.push({ label, hint: ('quote' in anchor && anchor.quote) || anchor.label });
+    out.push({ kind: anchor.kind, anchorUri: uri, locatorLabel: label });
   }
-  return out;
+
+  const uniqueLabels = distinguishReviewLabels(labels);
+  out.forEach((anchor, i) => { anchor.locatorLabel = uniqueLabels[i]; });
+  return !includePrimary && source?.kind === 'anchor'
+    ? out.filter(anchor => anchor.anchorUri !== source.anchorUri)
+    : out;
 }
 
 /** 只看卡片自身能解析出的出处：单卡语义锚点 URI、导图节点锚点、笔记/带页码资料、音视频时间点、纯资料引用、语义反链/PDF 页码引用、生成会话。 */
@@ -607,7 +601,7 @@ export function openCardSourceTarget(
   if (target.kind === 'anchor') {
     return openSemanticAnchorUri(target.anchorUri, source);
   }
-  if (target.kind === 'ref') openCardSourceRef(target.ref, source);
+  if (target.kind === 'ref') return openCardSourceRef(target.ref, source);
   else if (target.kind === 'media') openCardMediaSource(target.media.resourceId, target.media.seconds);
   else jumpToChatSession(target.sessionId);
 }

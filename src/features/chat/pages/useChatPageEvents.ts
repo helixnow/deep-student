@@ -35,6 +35,8 @@ import { isTauriRuntimeAvailable } from '../adapters/tauri/runtime';
 import { getAdapterErrorFlag } from '../adapters/errors/adapterErrorChannel';
 import { CHAT_PANEL_PDF_FOCUS_SCOPE } from './chatPdfFocus';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
+import type { ChatPreviewSource } from '@/utils/sourceWindowId';
+import type { OpenApp } from './useChatReaderTabs';
 import type { TFunction } from 'i18next';
 import {
   resolveClassicShellOpenNoteTarget,
@@ -67,7 +69,11 @@ import {
 import { resolveMediaResourceName } from '../components/MediaCitationBadge';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
-const WORKBENCH_HANDLED_ATTACHMENT_TYPES = new Set(['note', 'file', 'textbook', 'mindmap']);
+function previewOrigin(detail?: ChatPreviewSource): ChatPreviewSource {
+  if (!detail?.sourceMessageId) return {};
+  const { sourceMessageId, sourceSessionId, sourceWindowId } = detail;
+  return { sourceMessageId, sourceSessionId, sourceWindowId };
+}
 
 export interface UseChatPageEventsDeps {
   notesContext: { openCanvasWithNote?: (noteId: string) => void } | null;
@@ -83,7 +89,7 @@ export interface UseChatPageEventsDeps {
   canvasSidebarOpen: boolean;
   toggleCanvasSidebar: () => void;
   setPendingOpenResource: React.Dispatch<React.SetStateAction<ResourceListItem | null>>;
-  setOpenApp: React.Dispatch<React.SetStateAction<{ type: ResourceType; id: string; title: string; filePath?: string } | null>>;
+  setOpenApp: React.Dispatch<React.SetStateAction<OpenApp | null>>;
   isSmallScreen: boolean;
   setMobileResourcePanelOpen: React.Dispatch<React.SetStateAction<boolean>>;
   toggleRightPanel: () => void;
@@ -461,7 +467,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   }, [currentSessionId]);
 
   const handleAttachmentPreview = useCallback((event: Event) => {
-    const customEvent = event as CustomEvent<{
+    const customEvent = event as CustomEvent<ChatPreviewSource & {
       id: string;
       type: string;
       title: string;
@@ -469,9 +475,11 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
 
     const { id, type, title } = customEvent.detail ?? {};
     if (!id) return;
+    const origin = previewOrigin(customEvent.detail);
+    if (origin.sourceSessionId && origin.sourceSessionId !== currentSessionIdRef.current) return;
     // Workbench 下这些资源由 WorkbenchEventBridge 在对应桌面应用窗中打开（如 NotesWorkspaceApp），
     // 对话侧若再打开右侧面板会挂载重复的编辑器/阅读器实例。
-    if (workbenchBus.isEnabled() && WORKBENCH_HANDLED_ATTACHMENT_TYPES.has(type)) {
+    if (workbenchBus.isEnabled()) {
       return;
     }
     contextPreview.current?.abort();
@@ -481,16 +489,13 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
     // 面板不会重挂载、不再回报真实文件名——保留已知标题
     setOpenApp((prev) =>
       prev && prev.id === id && prev.title
-        ? { ...prev, type: type as ResourceType }
-        : { type: type as ResourceType, id, title },
+        ? { ...prev, type: type as ResourceType, ...origin }
+        : { type: type as ResourceType, id, title, ...origin },
     );
 
-    if (isSmallScreen) {
-      // 📱 移动端：向右滑动打开附件预览（MobileSlidingLayout rightPanel）
-      setMobileResourcePanelOpen(true);
-    } else {
-      showAttachment();
-    }
+    // Close an active interactive page before exposing the reader, including on mobile.
+    showAttachment();
+    if (isSmallScreen) setMobileResourcePanelOpen(true);
   }, [isSmallScreen, showAttachment, setMobileResourcePanelOpen, setOpenApp]);
 
   useEventRegistry([
@@ -557,7 +562,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       const inChatPanel = !pdf || id.startsWith('tb_') || id.startsWith('file_') || id.startsWith('att_');
       if (inChatPanel) {
         window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-          detail: { id, type, title: title || (pdf ? 'PDF' : id) },
+          detail: { id, type, title: title || (pdf ? 'PDF' : id), ...previewOrigin(detail) },
         }));
       } else {
         window.dispatchEvent(new CustomEvent('NAVIGATE_TO_VIEW', {
@@ -565,6 +570,17 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         }));
       }
       // 面板的打开事件会结束原查询。翻页与节点定位从此绑定新面板。
+      if (inChatPanel && target.anchorUri) {
+        const focus = beginPreview(id);
+        const { getAppKernel } = await import('@/ui-kernel/bootstrap');
+        if (focus.isStale()) return;
+        const result = await getAppKernel().anchors.reveal(target.anchorUri, {
+          targetScopeId: CHAT_PANEL_PDF_FOCUS_SCOPE,
+          signal: focus.controller.signal,
+        });
+        if (focus.isStale() || result.ok) return;
+        showGlobalNotification('warning', t('studyScope.locateFailed'));
+      }
       if (pageNumber) {
         requestPdfFocusUntilHandled({
           sourceId: id, pageNumber, quote,
@@ -710,7 +726,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         // Give the workbench its normal file-opening event with the resolved
         // source, preserving the originating window and text highlight.
         controller.abort();
-        dispatchOpenPdfRef(sourceId, pageNumber, quote, customEvent.detail.sourceWindowId);
+        dispatchOpenPdfRef(sourceId, pageNumber, quote, customEvent.detail.sourceWindowId, previewOrigin(customEvent.detail));
         return;
       }
 
@@ -737,6 +753,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
                 id: sourceId,
                 type: isTextbook ? 'textbook' : 'file',
                 title: 'PDF',
+                ...previewOrigin(customEvent.detail),
               },
             }));
           });
@@ -798,7 +815,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
       if (isStale()) return;
       if (!await canOpenFile(resourceId, controller) || isStale()) return;
       window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-        detail: { id: resourceId, type: 'file', title },
+        detail: { id: resourceId, type: 'file', title, ...previewOrigin(detail) },
       }));
       const focus = { targetScopeId: CHAT_PANEL_PDF_FOCUS_SCOPE, isStale: beginPreview(resourceId).isStale };
       rememberPendingMediaFocus(resourceId, seconds, focus);

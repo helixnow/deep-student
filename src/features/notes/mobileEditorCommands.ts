@@ -512,6 +512,7 @@ export function buildMobileEditorCommands(
         action === 'camera' ||
         action === 'highlight' ||
         action === 'cloze' ||
+        action === 'create-qa' ||
         action === 'ask-ai' ||
         action === 'quote-to-chat' ||
         action === 'excerpt-to-mindmap'

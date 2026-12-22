@@ -5,6 +5,7 @@
  */
 
 import type { PdfFitMode } from './stores/pdfSettingsStore';
+import { formatPageList } from '@/shared/selection/selectionRefData';
 
 /** 只随当前文档保留标量。页中心相对坐标允许页间空隙、缩放和窗口重排。 */
 export interface ReadingPosition {
@@ -727,13 +728,12 @@ export function resolvePaperGuideTargetPages(input: {
 }
 
 /**
- * 将页码集合转换为 `selectionRef` 标准 locator（如 `page:3` 或 `page:3-7`）。
+ * 将页码集合转换为精确的选区位置，例如 `page:3,6-7`。
  */
 export function buildSelectedPagesLocator(pages: readonly number[], fallbackPage = 1): string {
-  const valid = pages.filter((p) => Number.isInteger(p) && p >= 1).sort((a, b) => a - b);
+  const valid = [...new Set(pages.filter(p => Number.isSafeInteger(p) && p >= 1))].sort((a, b) => a - b);
   if (valid.length === 0) return `page:${Math.max(1, fallbackPage)}`;
-  if (valid.length === 1) return `page:${valid[0]}`;
-  return `page:${valid[0]}-${valid[valid.length - 1]}`;
+  return `page:${formatPageList(valid)}`;
 }
 
 export interface BuildPaperContextSnapshotInput {

@@ -2,20 +2,31 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContentViewProps } from '@/features/learning-hub/apps/UnifiedAppPanel';
+import { TextFilePreview } from '@/features/learning-hub/apps/views/TextFilePreview';
+import { tableReference } from '@/features/learning-hub/apps/views/TextFilePreviewSelection';
+import { SelectionTargetSessionProvider } from '@/shared/selection/SelectionTargetSessionContext';
 import FilePreviewAppWindow, { findTextRanges } from '../FilePreviewAppWindow';
 import { QuickLookHost, requestQuickLook, closeQuickLook } from '../quickLook';
 
-const { get, save, open, notify } = vi.hoisted(() => ({
+const { get, save, open, notify, attach, referenceToChat } = vi.hoisted(() => ({
   get: vi.fn(), save: vi.fn(), open: vi.fn(), notify: vi.fn(),
+  attach: vi.fn(), referenceToChat: vi.fn(),
 }));
 vi.mock('@/dstu', () => ({ dstu: { get } }));
 vi.mock('@/features/learning-hub/apps/views/NoteContentView', () => ({ default: () => null }));
 vi.mock('@/features/learning-hub/apps/views/FileContentView', () => ({
-  default: ({ node, focusScopeId }: ContentViewProps) =>
-    <pre data-scope={focusScopeId}>{node.name}</pre>,
+  default: ({ node, focusScopeId }: ContentViewProps) => node.name.endsWith('.csv')
+    ? <TextFilePreview fileName={node.name} resourceId={node.id} focusScopeId={focusScopeId}
+        sourceRevision="v1" content={'item,amount\nA,12\nB,27\nC,50'} />
+    : <pre data-scope={focusScopeId}>{node.name}</pre>,
 }));
 vi.mock('@/features/learning-hub/useReferenceToChat', () => ({
-  useReferenceToChat: () => ({ canReferenceToChat: () => true }),
+  useReferenceToChat: () => ({ canReferenceToChat: () => true, referenceToChat }),
+}));
+vi.mock('@/features/chat', () => ({ selectionToChat: attach, MAX_SELECTION_TEXT_CHARS: 20_000 }));
+vi.mock('@/shared/notes/useSaveAsNoteFlow', () => ({
+  useSaveAsNoteFlow: () => ({ start: vi.fn(), pickerProps: {} }),
+  SaveAsNoteFolderPicker: () => null,
 }));
 vi.mock('@/features/learning-hub/apps/views/saveResourceToDevice', () => ({
   saveResourceToDevice: save,
@@ -32,7 +43,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 vi.mock('react-i18next', async (importOriginal) => ({
   ...await importOriginal<typeof import('react-i18next')>(),
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en-US' } }),
 }));
 
 const props = {
@@ -54,6 +65,52 @@ afterEach(() => {
 });
 
 describe('file preview window', () => {
+  it('uses the selected CSV cells in the originating session, including after reopening', async () => {
+    const csv = { id: 'file_csv', sourceId: 'other-id', name: 'amounts.csv', type: 'file' };
+    get.mockResolvedValue({ ok: true, value: csv });
+    const preview = () => render(
+      <SelectionTargetSessionProvider value="origin">
+        <FilePreviewAppWindow {...props} instanceKey={csv.id} />
+      </SelectionTargetSessionProvider>,
+    );
+    const view = preview();
+    fireEvent.click(await screen.findByRole('cell', { name: 'B2 12' }));
+    fireEvent.click(screen.getByRole('cell', { name: 'B3 27' }), { shiftKey: true });
+    const quote = () => screen.findByRole('button', { name: 'filePreview.attachCells' });
+    fireEvent.click(await quote());
+    const selected = {
+      text: '12\n27', targetSessionId: 'origin',
+      source: { kind: 'document', sourceId: csv.id, title: csv.name, locator: 'cells:B2:B3',
+        anchorUri: tableReference('B2:B3', csv.id, 'v1')!.anchorUri },
+    };
+    await waitFor(() => expect(attach).toHaveBeenCalledWith(selected));
+    view.unmount();
+    preview();
+    fireEvent.click(await quote());
+    await waitFor(() => expect(attach).toHaveBeenCalledTimes(2));
+    expect(attach).toHaveBeenLastCalledWith(selected);
+    expect(referenceToChat).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'learningHub:filePreview.csvClear' }));
+    fireEvent.click(screen.getByRole('button', { name: 'filePreview.referenceToChat' }));
+    expect(referenceToChat).toHaveBeenCalledWith(expect.objectContaining({
+      sourceId: csv.sourceId, target: expect.objectContaining({ sessionId: 'origin' }),
+    }));
+  });
+
+  it.each([
+    ['short', 'csvStale'],
+    ['x'.repeat(20_001), 'csvTooLarge'],
+  ])('does not send the whole file for a range without a usable anchor ($1)', async (selectedText, key) => {
+    render(<FilePreviewAppWindow {...props} instanceKey="a" />);
+    fireEvent(await screen.findByText('a.txt'), new CustomEvent('file-preview-selection', {
+      bubbles: true, detail: { locator: 'cells:B2:B3', selectedText },
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'filePreview.attachCells' }));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith('warning', 'learningHub:filePreview.' + key));
+    expect(referenceToChat).not.toHaveBeenCalled();
+    expect(attach).not.toHaveBeenCalled();
+  });
+
   it('locates literal text in the original node after Unicode case expansion', () => {
     const root = document.createElement('pre');
     root.textContent = 'İ A+B a+b';

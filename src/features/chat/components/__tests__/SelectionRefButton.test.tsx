@@ -33,7 +33,7 @@ describe('selection and PDF source controls', () => {
     }
   });
 
-  it.each(['第 17 页', 'p. 17-18', '第 3 章', 'slide 12'])('keeps %s separate from the ellipsized source after sending', (position) => {
+  it.each(['第 17 页', 'p. 17-18', '第 2,4-5 页', 'p. 2,4-5', '第 3 章', 'slide 12'])('keeps %s separate from the ellipsized source after sending', (position) => {
     const name = 'Photosynthesis - lecture notes on light-dependent reactions.pdf';
     const ref = { ...selection, displayName: name + ' ' + position };
     const open = vi.fn();

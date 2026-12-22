@@ -1,13 +1,13 @@
 /**
  * Chat V2 - useFilePreviewsFromRefs Hook
  *
- * 从上下文引用中提取文件引用，并异步获取文件内容用于预览显示。
+ * 先读取文件引用。已支持的格式直接交给阅读器，只有未知格式才解析文本。
  * 
  * ★ VFS 引用模式改造（2025-12-10）
  * 新架构下，文件以引用形式存储在 `_meta.contextSnapshot.userRefs` 中：
  * 1. ContextRef.resourceId 指向 resources 表 (res_xxx)
  * 2. Resource.data 存储 VfsContextRefData JSON（只有引用，无实际内容）
- * 3. 需要通过 vfs_resolve_resource_refs 获取真实文件 base64
+ * 3. 表格、文档和媒体只需要 VFS 身份，打开或播放时才读取文件
  *
  * @example
  * ```tsx
@@ -22,6 +22,8 @@ import { resourceStoreApi } from '../resources';
 import { resolveResourceRefsV2 } from '../context/vfsRefApi';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { VfsErrorCode } from '@/shared/result';
+import type { AttachmentMeta } from '../core/types/common';
+import { resolveFilePreviewMode } from '@/features/learning-hub';
 
 // ============================================================================
 // 类型定义
@@ -87,7 +89,8 @@ function isFileRef(ref: ContextRef): boolean {
  * @returns 文件预览列表和加载状态
  */
 export function useFilePreviewsFromRefs(
-  contextSnapshot?: ContextSnapshot
+  contextSnapshot?: ContextSnapshot,
+  attachments?: AttachmentMeta[],
 ): UseFilePreviewsFromRefsResult {
   const [filePreviews, setFilePreviews] = useState<FilePreview[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -143,9 +146,19 @@ export function useFilePreviewsFromRefs(
           try {
             const refData = JSON.parse(resource.data) as VfsContextRefData;
             for (const vfsRef of refData.refs) {
-              if (vfsRef.type === 'file') {
+              if (vfsRef.type !== 'file' || !vfsRef.sourceId) continue;
+              const metadata = refData.refs.length === 1 ? resource.metadata : undefined;
+              const name = vfsRef.name || metadata?.name || ref.displayName || '';
+              const mimeType = metadata?.mimeType || 'application/octet-stream';
+              const mode = resolveFilePreviewMode(mimeType, name);
+              if (mode === 'none' || mode === 'image') {
                 allVfsRefs.push({ contextRef: ref, vfsRef });
+                continue;
               }
+              previews.push({
+                id: ref.resourceId, name, mimeType, size: metadata?.size,
+                content: '', isText: mode === 'text', ref, sourceId: vfsRef.sourceId,
+              });
             }
           } catch (parseErr: unknown) {
             console.error('[useFilePreviewsFromRefs] Invalid VfsContextRefData format:', ref.resourceId, getErrorMessage(parseErr));
@@ -230,8 +243,37 @@ export function useFilePreviewsFromRefs(
   }, [fileRefs]);
 
   const isCurrentSnapshot = loadedRefs === fileRefs;
+  // Assistant attachments and older messages can have only a VFS attachment,
+  // without a matching context snapshot. Never load a previewUrl or host path here.
+  const visiblePreviews = useMemo(() => {
+    if (!isCurrentSnapshot && fileRefs.length) return [];
+    const result = isCurrentSnapshot ? filePreviews : [];
+    if (!attachments?.length) return result;
+    const combined = [...result];
+    for (const item of attachments) {
+      if (item.status === 'error') continue;
+      // chat_v2_load_session strips sourceId/resourceId from attachment metadata.
+      // Its UI id (e.g. att_res_*) cannot supersede the source in the snapshot.
+      const sourceId = item.sourceId || (!fileRefs.length && item.id?.startsWith('file_') ? item.id : '');
+      if (!/^(att|file)_[\w-]+$/.test(sourceId)) continue;
+      if (combined.some((f) => f.sourceId === sourceId || f.ref.resourceId === item.resourceId)) continue;
+      const mode = resolveFilePreviewMode(item.mimeType, item.name);
+      if (mode !== 'audio' && mode !== 'video') continue;
+      combined.push({
+        id: item.id,
+        name: item.name,
+        mimeType: item.mimeType,
+        size: item.size,
+        content: '',
+        isText: false,
+        ref: { resourceId: item.resourceId ?? sourceId, hash: '', typeId: 'file' },
+        sourceId,
+      });
+    }
+    return combined;
+  }, [isCurrentSnapshot, fileRefs, filePreviews, attachments]);
   return {
-    filePreviews: isCurrentSnapshot ? filePreviews : [],
+    filePreviews: visiblePreviews,
     isLoading: fileRefs.length > 0 && (isLoading || !isCurrentSnapshot),
     error: isCurrentSnapshot ? error : null,
   };

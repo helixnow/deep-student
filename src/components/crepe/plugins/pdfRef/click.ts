@@ -12,6 +12,7 @@ import type { EditorView } from '@milkdown/prose/view';
 
 import { parsePdfRefHref } from './protocol';
 import { dispatchOpenPdfRef } from './types';
+import { readCrepeLinkHref } from '../../crepeViewAccess';
 
 /**
  * 从 click 目标解析 pdfref:// 链接。可单测。
@@ -29,7 +30,7 @@ export function handlePdfRefLinkClick(
   if (!(anchor instanceof HTMLAnchorElement)) return false;
   if (!view.dom.contains(anchor)) return false;
 
-  const refTarget = parsePdfRefHref(anchor.getAttribute('href'));
+  const refTarget = parsePdfRefHref(readCrepeLinkHref(anchor, view));
   if (!refTarget) return false;
 
   event.preventDefault();

@@ -1,4 +1,5 @@
 import type { ContextRefPreviewDetail } from '@/dstu/contextRefPreview';
+import type { ChatPreviewSource } from '@/utils/sourceWindowId';
 import type { ContextRef } from '../context/types';
 
 export function buildContextRefPreviewDetail(
@@ -15,10 +16,11 @@ export function buildContextRefPreviewDetail(
 
 export function dispatchContextRefPreview(
   ref: ContextRef,
-  pathMap?: Record<string, string>
+  pathMap?: Record<string, string>,
+  source?: ChatPreviewSource,
 ): void {
   document.dispatchEvent(new CustomEvent('context-ref:preview', {
-    detail: buildContextRefPreviewDetail(ref, pathMap),
+    detail: { ...source, ...buildContextRefPreviewDetail(ref, pathMap) },
     bubbles: true,
   }));
 }

@@ -2363,12 +2363,14 @@
     "pick": "从左侧选择一个模板"
   },
   "origin": {
+    "unavailable": "找不到原来的选区，请打开资料重新选择。",
     "label": "来源",
-    "chat": "来自对话",
-    "resource": "来自资料",
-    "resource_page": "来自资料 · 第 {{page}} 页",
-    "resource_chapter": "来自资料 · {{chapter}}",
-    "resource_locator": "来自资料 · {{locator}}",
+    "chat": "对话",
+    "resource": "资料",
+    "resource_page": "第 {{page}} 页",
+    "resource_chapter": "第 {{chapter}} 章",
+    "block": "笔记段落",
+    "ranges": "{{first}} … {{last}}，共 {{count}} 段",
     "open": "回到来源"
   },
   "selection": {
@@ -2406,6 +2408,23 @@
     "collapse": "收起其余通知"
   },
   "inlineCards": {
+    "createQa": "问答制卡",
+    "question": "问题",
+    "questionPrompt": "复习时想问自己什么？",
+    "answer": "我的答案",
+    "references": "关联出处",
+    "selectedSources": "已选 {{count}} 项",
+    "otherSources": "其他出处（{{count}}）",
+    "quoteHint": "引用块保留原文。请用「问答制卡」把选文和出处加入复习。",
+    "invalidQa": "问题限 200 字，答案限 2000 字。请移除会改变问答格式的制卡标记。",
+    "useStableBlocks": "为整篇笔记启用段落链接。升级后需使用支持段落链接的版本编辑。",
+    "linkedHint": "在所选内容后插入独立的问答段落。修改该段的问题或答案将同步更新同一张复习卡。",
+    "legacyHint": "插入问答段落并加入复习。这篇笔记未启用段落链接，修改问题可能会生成新卡。",
+    "cancel": "取消",
+    "insert": "插入并加入复习",
+    "upgradeAndInsert": "启用段落链接并制卡",
+    "staleSelection": "笔记或选区已变化，请重新选择要制卡的内容。",
+    "syncFailed": "复习卡同步失败。请检查笔记并重新保存。",
     "badge_qa": "问答卡",
     "badge_cloze": "挖空卡",
     "synced_tooltip": "已同步至当前学习空间闪卡组",

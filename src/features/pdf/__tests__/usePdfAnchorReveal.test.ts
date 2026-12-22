@@ -44,6 +44,20 @@ describe('PDF reveal lifecycle', () => {
     expect(focusWindow.mock.invocationCallOrder[0]).toBeLessThan(options.onNavigate.mock.invocationCallOrder[0]);
   });
 
+  it('uses the originating reader even when the same PDF is mounted in a second window', async () => {
+    const first = { ...setup(), focusScopeId: 'first' };
+    const other = { ...setup(), focusScopeId: 'second' };
+    renderHook(() => usePdfAnchorReveal(first));
+    renderHook(() => usePdfAnchorReveal(other));
+    await act(async () => {
+      await registry.reveal({ kind: 'pdf', resourceId: 'pdf_a', page: 18 }, {
+        targetScopeId: 'first', pulse: false,
+      });
+    });
+    expect(first.onNavigate).toHaveBeenCalledWith(18);
+    expect(other.onNavigate).not.toHaveBeenCalled();
+  });
+
   it('routes two PDFs and a media viewer independently and unregisters only the disposed viewer', async () => {
     const a = setup();
     const b = setup('pdf_b');
@@ -75,6 +89,18 @@ describe('PDF reveal lifecycle', () => {
     expect(result.ok).toBe(false);
     await act(async () => { await registry.reveal({ kind: 'pdf', resourceId: 'pdf_b', page: 3 }, { pulse: false }); });
     expect(nextNavigate).toHaveBeenLastCalledWith(3);
+  });
+
+  it('reports the nearest page instead of painting a stale rectangle on it', async () => {
+    const options = { ...setup('pdf_a', 4), onPageOnly: vi.fn() };
+    addPage(options.viewportRef.current, 4);
+    const view = renderHook(() => usePdfAnchorReveal(options));
+    await act(async () => {
+      await registry.reveal({ kind: 'pdf', resourceId: 'pdf_a', page: 8, rect: { x: 0.1, y: 0.2, w: 0.4, h: 0.1 } });
+    });
+    expect(options.onNavigate).toHaveBeenCalledWith(4);
+    expect(options.onPageOnly).toHaveBeenCalledWith(4, 8);
+    expect(view.result.current).toBeNull();
   });
 
   it('retains only the last pre-load reveal and navigates when the new PDF loads', async () => {

@@ -14,16 +14,17 @@ import { Slice } from '@milkdown/prose/model';
 import i18next from 'i18next';
 import { vfsFileApi } from '@/api/vfsFileApi';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
+import { showMountedReviewSource as showMountedAnchorSource } from '@/platform/navigation/reviewAnchorNavigation';
 import {
   formatAnchorShortLocator,
-  isSemanticAnchorUri,
+  parseSemanticAnchor,
   type ExcerptDragPayload,
   type NoteSemanticAnchor,
 } from '@/ui-kernel/contracts/interop';
 import type { useOptionalUiKernel } from '@/ui-kernel/react';
 import { debugLog } from '../../../debug-panel/debugMasterSwitch';
 import { canEditCrepeView } from '../commandRegistry';
-import { withCrepeEditorView, type EditorViewRef } from '../crepeViewAccess';
+import { readCrepeLinkHref, withCrepeEditorView, type EditorViewRef } from '../crepeViewAccess';
 
 type OptionalUiKernel = ReturnType<typeof useOptionalUiKernel>;
 
@@ -86,19 +87,26 @@ export function useCrepeExcerptDrop({
       if (event.defaultPrevented || event.button !== 0) return;
       if (!(event.target instanceof Element)) return;
       const link = event.target.closest('a[href]');
-      const href = link?.getAttribute('href')?.trim();
-      if (!href || !isSemanticAnchorUri(href)) return;
+      const href = link && readCrepeLinkHref(link, viewRef.current)?.trim();
+      const anchor = href && parseSemanticAnchor(href);
+      if (!anchor) return;
       event.preventDefault();
       event.stopPropagation();
       const kernel = uiKernelRef.current ?? getAppKernel();
-      void kernel.anchors.reveal(href, { splitIfClosed: true, pulse: true });
+      const noteId = noteIdRef.current;
+      void kernel.anchors.reveal(anchor, { splitIfClosed: true, pulse: true }).then(result => {
+        if (!noteId || noteIdRef.current !== noteId || !container.isConnected) return;
+        if (result.outcome === 'revealed-in-open-pane' && anchor.resourceId !== noteId) {
+          showMountedAnchorSource(anchor, 'notes-editor');
+        }
+      });
     };
 
     container.addEventListener('click', onAnchorClick, true);
     return () => {
       container.removeEventListener('click', onAnchorClick, true);
     };
-  }, [isReady, containerRef, uiKernelRef]);
+  }, [isReady, containerRef, uiKernelRef, noteIdRef, viewRef]);
 
   // Register `DS_EXCERPT_MIME` drop target when editable to insert cited Markdown + record anchor edge.
   useEffect(() => {

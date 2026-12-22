@@ -2363,12 +2363,14 @@
     "pick": "Pick a template on the left"
   },
   "origin": {
+    "unavailable": "The original selection could not be located. Open the source and select it again.",
     "label": "Source",
-    "chat": "From chat",
-    "resource": "From material",
-    "resource_page": "From material · p. {{page}}",
-    "resource_chapter": "From material · {{chapter}}",
-    "resource_locator": "From material · {{locator}}",
+    "chat": "Chat",
+    "resource": "Material",
+    "resource_page": "Page {{page}}",
+    "resource_chapter": "Chapter {{chapter}}",
+    "block": "Note paragraph",
+    "ranges": "{{first}} … {{last}} · {{count}} ranges",
     "open": "Go to source"
   },
   "selection": {
@@ -2406,6 +2408,23 @@
     "collapse": "Hide extra notices"
   },
   "inlineCards": {
+    "createQa": "Q&A card",
+    "question": "Question",
+    "questionPrompt": "What do you want to recall?",
+    "answer": "My answer",
+    "references": "Linked sources",
+    "selectedSources": "{{count}} selected",
+    "otherSources": "Other sources ({{count}})",
+    "quoteHint": "Quotations preserve the original text. Choose Q&A card to review this selection with its sources.",
+    "invalidQa": "Use up to 200 characters for the question and 2,000 for the answer. Remove markup that changes the Q&A format.",
+    "useStableBlocks": "Enable block links for this note. Future edits will require a version that supports block links.",
+    "linkedHint": "A Q&A paragraph will follow the selection. Editing its question or answer will update the same review card.",
+    "legacyHint": "Insert a Q&A paragraph and add it to review. Without block links, changing the question may create another card.",
+    "cancel": "Cancel",
+    "insert": "Insert and review",
+    "upgradeAndInsert": "Enable block links and create card",
+    "staleSelection": "The note or selection changed. Select the text again.",
+    "syncFailed": "Review cards could not sync. Check the note and save it again.",
     "badge_qa": "QA Card",
     "badge_cloze": "Cloze Card",
     "synced_tooltip": "Synced to current Study Space deck",

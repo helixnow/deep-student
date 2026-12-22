@@ -61,6 +61,7 @@ export interface SandboxWorkbenchSurfaceProps {
   onToggleFullView?: () => void;
   /** Undefined for a standalone toolbar. Null while the window mounts or detaches its own toolbar. */
   toolbarHost?: HTMLElement | null;
+  leadingAction?: React.ReactNode;
   scrollPosition?: React.MutableRefObject<CanvasScrollPosition | null>;
   className?: string;
   onClose?: () => void;
@@ -91,6 +92,7 @@ export function SandboxWorkbenchSurface({
   embedded = false,
   fullView = false,
   toolbarHost,
+  leadingAction,
   scrollPosition,
   onToggleFullView,
   className,
@@ -780,6 +782,7 @@ export function SandboxWorkbenchSurface({
           inChat ? 'flex min-w-0 items-center gap-2 pl-2' : 'flex min-w-0 flex-wrap items-center gap-2'
         }
       >
+        {inChat && leadingAction}
         {(!inChat || useInteractiveHtmlCanvas || hasSyncedWidgetState) && (
           <span
             data-testid="sandbox-artifact-status-dot"

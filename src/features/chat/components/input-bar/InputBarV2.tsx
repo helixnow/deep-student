@@ -91,7 +91,7 @@ import { useMessageHandoff } from './useMessageHandoff';
 import { useRecentChatModels } from '../../hooks/useRecentChatModels';
 import { COMPOSER_PANEL_KEYS } from '../../core/types/common';
 import { QUEUE_HARD_CAP } from '../../core/types/queue';
-import { StudyScopeChip } from './StudyScopeChip';
+import type { StudyScopeChipProps } from './StudyScopeChip';
 import { resolveComposerRoute } from './resolveComposerRoute';
 import { usePdfPageRefs } from './usePdfPageRefs';
 import { useBrowserInputBridge } from './useBrowserInputBridge';
@@ -2245,9 +2245,11 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
       (Boolean(selectedSessionCliAgent) || hasBoundWorkspace) && !hasExternalMentionChip;
     const pendingExternalApproval = activeExternalThread?.pendingApproval ?? null;
 
-    const selections = (pendingContextRefs ?? []).filter((ref) => ref.typeId === 'selection' && !ref.autoLoaded);
-    let studyScopeChip: React.ReactNode;
-    if (hasPdfPageRefs || selections.length > 0) {
+    const materials = (pendingContextRefs ?? []).filter((ref) =>
+      !ref.autoLoaded && ref.typeId !== 'skill' && ref.typeId !== 'skill_instruction' &&
+      !attachments.some((attachment) => attachment.resourceId === ref.resourceId));
+    let studyScope: StudyScopeChipProps | undefined;
+    if (hasPdfPageRefs || materials.length > 0 || attachments.length > 0) {
       const { explicitExternalAgent, isSingleExternalFastPath, isSwarmBroadcastFastPath, isMultiAgentCoordinatorRoute } =
         resolveComposerRoute(selectedAgents, selectedModels, selectedSessionCliAgent);
       const route = isSwarmBroadcastFastPath && isAgentMeshHostConnected()
@@ -2282,19 +2284,12 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         }
         if (route === 'coordinator') recipients.push(...selectedAgents.map((agent) => `@${agentMentionLabel(agent)}`));
       }
-      studyScopeChip = (
-        <StudyScopeChip
-          selections={selections}
-          pageRefs={pdfPageRefs}
-          recipients={recipients}
-          route={route}
-          authorityMode={authorityMode}
-          permissionPreset={permissionPreset}
-          webSearchEnabled={webSearchEnabled}
-          ragEnabled={ragEnabled}
-          hasAttachments={attachments.length > 0}
-        />
-      );
+      studyScope = {
+        materials, attachments, pageRefs: pdfPageRefs, recipients, route,
+        authorityMode, permissionPreset, webSearchEnabled, ragEnabled,
+        onRemoveSelection: isStreaming ? undefined : removeContextRef,
+        onRemovePage: isStreaming ? undefined : removePdfPageRef,
+      };
     }
 
     const mergedComposerInlinePanel = useMemo(() => {
@@ -2580,7 +2575,7 @@ export const InputBarV2: React.FC<InputBarV2Props> = memo(
         }}
         onRefreshBrowserTabs={refreshBrowserTabs}
         // ★ PDF 页码引用
-        studyScopeChip={studyScopeChip}
+        studyScope={studyScope}
         pdfPageRefs={pdfPageRefs}
         onRemovePdfPageRef={removePdfPageRef}
         onClearPdfPageRefs={clearPdfPageRefs}

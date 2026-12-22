@@ -33,6 +33,7 @@ import { ModelMentionChips } from './ModelMentionChip';
 import { ContextRefChips } from './ContextRefChips';
 import { PageRefChips } from './PageRefChips';
 import { AttachmentPreviewChips } from './AttachmentPreviewChips';
+import { StudyScopeChip } from './StudyScopeChip';
 import { BoundSkillChipsBar } from '../../skills/components/BoundSkillChipsBar';
 import { useMobileLayoutSafe } from '@/components/layout/MobileLayoutContext';
 import { useOverlayCoordinator } from '@/components/shared/OverlayCoordinator';
@@ -202,7 +203,7 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
   onAttachBrowserTab,
   onAttachAllBrowserTabs,
   onRefreshBrowserTabs,
-  studyScopeChip,
+  studyScope,
   pdfPageRefs,
   onRemovePdfPageRef,
   onClearPdfPageRefs,
@@ -1337,24 +1338,33 @@ const InputBarUIInner: React.FC<InputBarUIExtendedProps> = ({
               />
             )}
 
-            {studyScopeChip ? (
-              <div className="flex min-w-0 max-w-full items-center gap-1.5 sm:contents">
-                <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:contents">
+            {(studyScope || attachments.length > 0 || pdfPageRefs?.pages.length || pendingContextRefs?.some(
+              ref => !ref.autoLoaded && ref.typeId !== 'skill' && ref.typeId !== 'skill_instruction'
+            )) && (
+              <div className="flex w-full min-w-0 items-center gap-1.5" data-testid="composer-material-row">
+                <div
+                  data-testid="composer-material-scroll"
+                  className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto overflow-y-hidden overscroll-x-contain py-0.5 [container-type:inline-size]"
+                >
                   {referenceChips}
+                  <AttachmentPreviewChips
+                    attachments={attachments}
+                    onRemove={onRemoveAttachment}
+                    onRetry={attPipeline.handleRetryAttachmentChip}
+                    onInjectModesChange={attPipeline.handleInjectModesChange}
+                    isMobile={isMobile}
+                    onToggleDetails={toggleAttachmentPanel}
+                    disabled={isStreaming}
+                  />
                 </div>
-                {studyScopeChip}
+                {studyScope && (
+                  <StudyScopeChip {...studyScope}
+                    onRemoveAttachment={isStreaming ? undefined : onRemoveAttachment}
+                    onInjectModesChange={isStreaming ? undefined : attPipeline.handleInjectModesChange}
+                  />
+                )}
               </div>
-            ) : referenceChips}
-
-            <AttachmentPreviewChips
-              attachments={attachments}
-              onRemove={onRemoveAttachment}
-              onRetry={attPipeline.handleRetryAttachmentChip}
-              onInjectModesChange={attPipeline.handleInjectModesChange}
-              isMobile={isMobile}
-              onToggleDetails={toggleAttachmentPanel}
-              disabled={isStreaming}
-            />
+            )}
 
             {pastedPills.length > 0 && (
               <div

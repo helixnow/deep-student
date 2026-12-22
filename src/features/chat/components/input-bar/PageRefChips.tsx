@@ -8,6 +8,7 @@ import { X, BookOpen } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassForBadge16 } from '@/components/ui/coarseHit';
+import { formatPageList } from '@/shared/selection/selectionRefData';
 import type { PdfPageRefsState } from './usePdfPageRefs';
 
 export interface PageRefChipsProps {
@@ -25,23 +26,7 @@ export function formatPageRanges(
   if (pages.length === 0) return '';
   if (pages.length === 1) return t('chatV2:pageRef.singlePage', { page: pages[0] });
 
-  const ranges: [number, number][] = [];
-  let start = pages[0];
-  let end = pages[0];
-
-  for (let i = 1; i < pages.length; i++) {
-    if (pages[i] === end + 1) {
-      end = pages[i];
-    } else {
-      ranges.push([start, end]);
-      start = pages[i];
-      end = pages[i];
-    }
-  }
-  ranges.push([start, end]);
-
-  const parts = ranges.map(([s, e]) => (s === e ? `${s}` : `${s}-${e}`));
-  return t('chatV2:pageRef.pageRanges', { pages: parts.join(', ') });
+  return t('chatV2:pageRef.pageRanges', { pages: formatPageList(pages).replace(/,/g, ', ') });
 }
 
 export const PageRefChips: React.FC<PageRefChipsProps> = memo(
@@ -61,7 +46,7 @@ export const PageRefChips: React.FC<PageRefChipsProps> = memo(
       >
         <div
           className={cn(
-            'inline-flex h-7 min-w-0 max-w-full items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium',
+            'inline-flex h-7 min-w-0 max-w-full shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium',
             'border-border/40 bg-muted/70 text-foreground'
           )}
           title={`${pageRefs.sourceName} ${label}`}

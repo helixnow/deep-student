@@ -30,7 +30,17 @@ const MAX_KEEPALIVE_TABS = 5;
 // 类型定义
 // ============================================================================
 
-export interface TabPanelContainerProps {
+interface ReaderHost {
+  focusScopeId?: string;
+  mindmapHostWindowId?: string;
+  pdfToolbarVariant?: 'reader' | 'preview';
+  managedClose?: boolean;
+  /** The conversation already owns a split control. Keep both panes under the same parent. */
+  inlineComparison?: boolean;
+  onPaneFocus?: (tabId: string) => void;
+}
+
+export interface TabPanelContainerProps extends ReaderHost {
   tabs: OpenTab[];
   activeTabId: string | null;
   splitView?: SplitViewState | null;
@@ -59,7 +69,8 @@ const PanelLoading: React.FC<{ label?: string }> = ({ label }) => (
 // 单个保活面板（memo：切换标签时不重渲染其余隐藏面板）
 // ============================================================================
 
-interface TabPanelItemProps {
+interface TabPanelItemProps extends ReaderHost {
+  comparisonSide?: 'left' | 'right';
   tab: OpenTab;
   visible: boolean;
   interactive: boolean;
@@ -76,6 +87,7 @@ interface TabPanelItemProps {
  */
 const TabPanelItem = React.memo<TabPanelItemProps>(({
   tab, visible, interactive, reloadNonce, loadingLabel, onClose, onTitleChange,
+  focusScopeId, mindmapHostWindowId, pdfToolbarVariant, managedClose, comparisonSide, onPaneFocus, inlineComparison,
 }) => {
   const handleClose = useCallback(() => onClose(tab.tabId), [onClose, tab.tabId]);
   const handleTitleChange = useCallback(
@@ -85,11 +97,16 @@ const TabPanelItem = React.memo<TabPanelItemProps>(({
 
   return (
     <div
+      onPointerDownCapture={comparisonSide ? () => onPaneFocus?.(tab.tabId) : undefined}
+      onFocusCapture={comparisonSide ? () => onPaneFocus?.(tab.tabId) : undefined}
       className={cn(
-        'absolute inset-0 min-h-0 flex-col',
+        'absolute inset-y-0 min-h-0 min-w-0 flex-col',
+        comparisonSide === 'left' ? 'left-0 right-1/2 border-r border-border' :
+          comparisonSide === 'right' ? 'left-1/2 right-0' : 'inset-x-0',
         // ui-rise-in：切换标签时重新挂类，内容轻量升入（与 ExamContentView 视图切换
         // 同一动效词汇；reduced-motion 由 ui-motion.css 统一降级）
-        visible ? 'flex ui-rise-in' : 'hidden',
+        visible ? 'flex' : 'hidden',
+        visible && !inlineComparison && 'ui-rise-in',
       )}
     >
       <Suspense fallback={<PanelLoading label={loadingLabel} />}>
@@ -97,7 +114,10 @@ const TabPanelItem = React.memo<TabPanelItemProps>(({
           type={tab.type}
           resourceId={tab.resourceId}
           dstuPath={tab.dstuPath}
-          onClose={handleClose}
+          onClose={managedClose ? undefined : handleClose}
+          focusScopeId={focusScopeId}
+          hostWindowId={tab.type === 'mindmap' ? mindmapHostWindowId : undefined}
+          pdfToolbarVariant={pdfToolbarVariant}
           onTitleChange={handleTitleChange}
           isActive={interactive}
           focusOnActive={interactive}
@@ -117,6 +137,7 @@ TabPanelItem.displayName = 'TabPanelItem';
 
 export const TabPanelContainer: React.FC<TabPanelContainerProps> = ({
   tabs, activeTabId, splitView, onClose, onTitleChange, onCloseSplitView, tabReloadKeys, isSurfaceActive = true, className,
+  focusScopeId, mindmapHostWindowId, pdfToolbarVariant, managedClose, inlineComparison, onPaneFocus,
 }) => {
   // 同时加载 learningHub 命名空间（分屏标题使用 learningHub:splitView.title）
   const { t } = useTranslation(['common', 'learningHub']);
@@ -164,12 +185,33 @@ export const TabPanelContainer: React.FC<TabPanelContainerProps> = ({
       tab={tab}
       visible={visible}
       interactive={visible && isSurfaceActive}
+      focusScopeId={focusScopeId}
+      mindmapHostWindowId={mindmapHostWindowId}
+      pdfToolbarVariant={pdfToolbarVariant}
+      managedClose={managedClose}
+      inlineComparison={inlineComparison}
+      onPaneFocus={onPaneFocus}
+      comparisonSide={inlineComparison && splitView && visible
+        ? (tab.tabId === splitView.rightTabId ? 'right' : 'left')
+        : undefined}
       reloadNonce={tabReloadKeys?.[tab.tabId] ?? 0}
       loadingLabel={loadingLabel}
       onClose={handleClose}
       onTitleChange={handleTitleChange}
     />
   );
+
+  // In a narrow chat column the outer divider already resizes the reader.
+  // Moving a tab into PanelGroup's second panel remounts its editor and loses
+  // the selected text, scroll position and Markdown source mode.
+  if (inlineComparison) {
+    return (
+      <div className={cn('relative h-full min-h-0 overflow-hidden', className)}>
+        {tabs.filter(tab => keepAliveIds.has(tab.tabId)).map(tab =>
+          renderTabPanel(tab, tab.tabId === activeTabId || tab.tabId === splitView?.rightTabId))}
+      </div>
+    );
+  }
 
   // ★ F7 修复：普通模式与分屏模式共用同一棵 PanelGroup 树。
   // 之前两种模式返回不同的根结构（div vs PanelGroup），开/关分屏会让

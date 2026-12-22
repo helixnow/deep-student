@@ -19,7 +19,8 @@ import React, { Suspense, lazy, useState, useEffect, useCallback, useMemo, useRe
 import { useTranslation } from 'react-i18next';
 import { CircleNotch } from '@phosphor-icons/react';
 import type { ContentViewProps } from '../UnifiedAppPanel';
-import { invoke, convertFileSrc } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
+import { getMediaStreamUrl } from './media/mediaStreamSource';
 import { PreviewProvider, usePreviewContext, type PreviewType } from './PreviewContext';
 import type { ToolbarPreviewType } from './UnifiedPreviewToolbar';
 import { usePdfLoader } from '@/hooks/usePdfLoader';
@@ -41,7 +42,7 @@ import { useIsMobile } from '@/hooks/useBreakpoint';
 import { saveFiltersForFileName, saveResourceToDevice } from './saveResourceToDevice';
 import { canOpenFilesExternally, openFileExternally } from '@/utils/systemFileOpener';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
-import { isMobilePlatform, isWebUiShell, supportsStreamProtocol } from '@/utils/platform';
+import { isMobilePlatform } from '@/utils/platform';
 
 /**
  * 富文档（docx/xlsx/pptx/epub）在 WebView 内整份解析，且预览组件需要 base64：
@@ -100,45 +101,6 @@ import {
 /** 加载指示延迟：对齐 UnifiedAppPanel 的 150ms 策略，快速加载不闪 spinner */
 const LOADING_INDICATOR_DELAY_MS = 150;
 const SLOW_DOCUMENT_LOAD_MS = 10_000;
-const WEBUI_CUSTOM_MEDIA_PROTOCOL_RE = /^(filestream|bilistream|asset):\/\/(?:localhost\/)?(.*)$/i;
-
-/**
- * WebUI 浏览器外壳里原生协议（filestream:// 等）无法被 <audio>/<video> 直接加载：
- * 在挂载播放器之前先改写为 HTTP 206 Range 端点 `/api/protocol/<scheme>/<path>`，
- * 避免播放器首帧用裸协议触发一次假性致命错误。
- */
-function normalizeWebUiMediaStreamUrl(rawUrl: string | null | undefined): string {
-  if (typeof rawUrl !== 'string') return '';
-  const trimmed = rawUrl.trim();
-  if (!trimmed || !isWebUiShell()) return trimmed;
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('blob:') ||
-    trimmed.startsWith('data:') ||
-    trimmed.startsWith('/')
-  ) {
-    return trimmed;
-  }
-  const match = WEBUI_CUSTOM_MEDIA_PROTOCOL_RE.exec(trimmed);
-  if (!match) return trimmed;
-  const scheme = match[1].toLowerCase();
-  const rest = match[2] ?? '';
-  const queryIdx = rest.indexOf('?');
-  const rawPath = queryIdx >= 0 ? rest.slice(0, queryIdx) : rest;
-  const rawQuery = queryIdx >= 0 ? rest.slice(queryIdx) : '';
-  let decodedPath = rawPath;
-  try {
-    decodedPath = decodeURIComponent(rawPath);
-  } catch {
-    decodedPath = rawPath;
-  }
-  const origin =
-    typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
-      ? window.location.origin
-      : '';
-  return `${origin}/api/protocol/${encodeURIComponent(scheme)}/${encodeURIComponent(decodedPath)}${rawQuery}`;
-}
 
 /**
  * 媒体源描述
@@ -604,33 +566,13 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
             ? resolveAudioMimeType(mimeType, node.name)
             : resolveVideoMimeType(mimeType, node.name);
 
-          if (!streamBlocked && supportsStreamProtocol()) {
-            try {
-              const canStream = await invoke<boolean>('filestream_check_access', {
-                path: blobPath,
-              });
-              if (!isMounted) return;
-              if (canStream) {
-                // VFS blob 落盘为 <hash>.bin，协议按扩展名只能推断出 octet-stream；
-                // 通过 ?mime= 覆盖告知真实媒体类型（WKWebView 对 Content-Type 敏感）。
-                // 仅取主类型：后端 sanitize 拒绝含 ';codecs=' 参数的覆盖值。
-                const mimeParam = encodeURIComponent(
-                  (mediaMimeType.split(';')[0] ?? '').trim(),
-                );
-                const streamBaseUrl = convertFileSrc(blobPath, 'filestream');
-                // 基址可能自带查询串（自定义协议外壳），不能直接再拼一个 `?`
-                const sep = streamBaseUrl.includes('?') ? '&' : '?';
-                const streamUrl = normalizeWebUiMediaStreamUrl(`${streamBaseUrl}${sep}mime=${mimeParam}`);
-                setMediaSource({
-                  url: streamUrl,
-                  kind: 'stream',
-                });
-                return;
-              }
-            } catch {
-              // filestream 协议与本次改动并行落地，不可假设已存在；异常时静默回退
-            }
+          if (!streamBlocked) {
+            const url = await getMediaStreamUrl(blobPath, mediaMimeType);
             if (!isMounted) return;
+            if (url) {
+              setMediaSource({ url, kind: 'stream' });
+              return;
+            }
           }
 
           const mediaFileSize = await invoke<number>('get_file_size', { path: blobPath });
@@ -992,6 +934,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
       if (pdfFile || pdfFilePath) {
         return (
           <TextbookPdfViewer
+            focusScopeId={focusScopeId ?? hostWindowId}
             file={pdfFile}
             filePath={pdfFilePath || ''}
             fileName={node.name}
@@ -1174,6 +1117,9 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
               content={textContent}
               fileName={node.name}
               resourceId={node.id}
+              sourceRevision={contentHash || String(node.updatedAt ?? '')}
+              focusScopeId={focusScopeId ?? hostWindowId}
+              isActive={isActive}
               canCoEdit={isActive && !readOnly}
               sourceUrl={webpageSourceUrl}
               bibtex={webpageBibtex}

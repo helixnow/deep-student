@@ -11,6 +11,9 @@ import { createChatStore } from '../../core/store/createChatStore';
 import type { BackendMessageForRestore, BackendBlockForRestore } from '../../core/types/store';
 import '../../plugins/blocks/content';
 import { MessageItem } from '../MessageItem';
+import * as Notes from '@/shared/notes';
+import { resourceStoreApi } from '../../resources';
+import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ writeText: vi.fn() }));
@@ -79,6 +82,42 @@ afterEach(() => {
 });
 
 describe('MessageItem content actions on restored messages', () => {
+  it('keeps the exact table range from the paired question separate from answer citations on save', async () => {
+    const store = restore([content('单班人数是 48，累计人数是 142。')]);
+    const ref = { typeId: 'selection', resourceId: 'res_rows', hash: 'h1', displayName: 'ferry.csv C2:C6' };
+    const messageMap = new Map(store.getState().messageMap);
+    const user = messageMap.get('other')!;
+    messageMap.set('other', {
+      ...user, _meta: { ...user._meta, contextSnapshot: { userRefs: [ref], retrievalRefs: [] } },
+    });
+    store.setState({ messageMap, pendingContextRefs: [{ ...ref, resourceId: 'unsent', displayName: 'private draft' }] });
+    const anchorUri = serializeSemanticAnchor({
+      kind: 'custom', namespace: 'table', resourceId: 'file_ferry', locator: 'C2:C6', params: { revision: 'v1' },
+    });
+    const source = { kind: 'document', sourceId: 'file_ferry', locator: 'cells:C2:C6', anchorUri };
+    const read = vi.spyOn(resourceStoreApi, 'get').mockResolvedValue({
+      type: 'retrieval', hash: 'h1', data: JSON.stringify({ text: '12 27 20 35 48', source }),
+    } as never);
+    const start = vi.fn();
+    const saveNote = vi.spyOn(Notes, 'useSaveAsNoteFlow').mockReturnValue({
+      start, isSaving: false, pickerProps: { open: false } as never,
+    });
+    try {
+      render(item(store));
+      await menuAction('保存为笔记');
+      await waitFor(() => expect(start).toHaveBeenCalledOnce());
+      expect(read).toHaveBeenCalledExactlyOnceWith('res_rows');
+      const request = start.mock.calls[0][0];
+      expect(request.origin).toMatchObject({ kind: 'chat', sessionId, messageId: id });
+      expect(request.content).toContain('提问时附上的材料');
+      expect(request.content).toContain(`[ferry.csv C2:C6](${anchorUri})`);
+      expect(request.content).not.toContain('private draft');
+    } finally {
+      saveNote.mockRestore();
+      read.mockRestore();
+    }
+  });
+
   it('copies only the body in display order with Markdown spacing intact', async () => {
     const first = '    const x = 42;  ';
     const last = '第二行🙂  ';

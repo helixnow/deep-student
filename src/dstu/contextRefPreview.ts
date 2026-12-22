@@ -1,10 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import { isSelectionSourceKind, type SelectionRefData } from '@/shared/selection/selectionRefData';
+import { selectionAnchor } from './selectionAnchor';
+import type { ChatPreviewSource } from '@/utils/sourceWindowId';
 import { normalizeResourceInstanceKey } from '@/shared/content/resourceIdentity';
 import { folderApi } from './api/folderApi';
 import { checkPreviewSource } from './previewFile';
 
-export interface ContextRefPreviewDetail {
+export interface ContextRefPreviewDetail extends ChatPreviewSource {
   resourceId: string;
   hash: string;
   typeId: string;
@@ -25,6 +27,7 @@ type PreviewTarget =
       quote?: string;
       heading?: string;
       nodeId?: string;
+      anchorUri?: string;
     };
 
 function readSelection(raw: unknown): SelectionRefData | null {
@@ -92,24 +95,28 @@ export async function resolveContextRefPreview(
   }
 
   const title = source.title;
+  const anchor = selectionAnchor(source);
+  const anchorUri = anchor ? source.anchorUri : undefined;
   const quote = typeof selection.text === 'string' && selection.text.trim() ? selection.text : undefined;
   const locator = source.locator ?? '';
   if (source.kind === 'pdf') {
     // 「选择此页」可生成页码区间。其快照含标题和引用标记，不能作为逐字引文高亮。
-    const page = /^page:([1-9]\d*)(?:-([1-9]\d*))?$/.exec(locator);
+    const page = /^page:([1-9]\d*)((?:-[1-9]\d*)?(?:,[1-9]\d*(?:-[1-9]\d*)?)*)$/.exec(locator);
     const pageNumber = page ? Number(page[1]) : undefined;
     const type = id.startsWith('tb_') ? 'textbook' : 'file';
     return {
       kind: 'resource', id, type, title, pdf: true,
+      ...(anchorUri ? { anchorUri } : {}),
       pageNumber: Number.isSafeInteger(pageNumber) ? pageNumber : undefined,
       quote: source.pagesContext || page?.[2] ? undefined : quote,
     };
   }
   if (source.kind === 'note') {
-    return { kind: 'resource', id, type: 'note', title, heading: /^heading:(.+)$/s.exec(locator)?.[1] };
+    const heading = anchor?.kind === 'note' ? anchor.heading : /^heading:(.+)$/s.exec(locator)?.[1];
+    return { kind: 'resource', id, type: 'note', title, heading, ...(anchorUri ? { anchorUri } : {}) };
   }
   if (source.kind === 'mindmap') {
     return { kind: 'resource', id, type: 'mindmap', title, nodeId: /^node:(.+)$/s.exec(locator)?.[1], quote };
   }
-  return { kind: 'resource', id, type: source.kind === 'translation' ? 'translation' : 'file', title };
+  return { kind: 'resource', id, type: source.kind === 'translation' ? 'translation' : 'file', title, ...(anchorUri ? { anchorUri } : {}) };
 }

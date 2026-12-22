@@ -75,10 +75,10 @@ export function resetInlineCardSyncCache(noteId?: string): void {
 }
 
 export function computeInlineCardDedupFingerprint(card: ParsedInlineCard): string {
-  if (card.kind === 'cloze') {
-    return `cloze:${(card.clozeText ?? '').trim()}`;
-  }
-  return `qa:${card.front.length}:${card.front}|${card.back}`;
+  const text = card.kind === 'cloze'
+    ? `cloze:${(card.clozeText ?? '').trim()}`
+    : `qa:${card.front.length}:${card.front}|${card.back}`;
+  return [text, ...(card.referencedAnchors ?? []).map(anchor => serializeSemanticAnchor(anchor))].join('\0');
 }
 
 export function deduplicateInlineCards(cards: readonly ParsedInlineCard[]): ParsedInlineCard[] {
@@ -111,7 +111,7 @@ interface FsrsEnqueueResponseShape {
   }>;
 }
 
-function buildInlineNoteProjectorAdapter(): ProjectedFlashcardHostAdapter {
+function buildInlineNoteProjectorAdapter(cardIds: string[]): ProjectedFlashcardHostAdapter {
   return {
     saveCards: ({ documentId, cards, options }) =>
       ankiApiAdapter.saveAnkiCards({ documentId, cards, options }),
@@ -140,7 +140,8 @@ function buildInlineNoteProjectorAdapter(): ProjectedFlashcardHostAdapter {
       return kernel.anchors.pruneAnchorEdgesBySource(params);
     },
     notifyFlashcardsChanged: (reason) => {
-      for (const name of ['fsrs:library-refresh', 'fsrs:stats-refresh', 'ds:flashcards-changed']) {
+      dispatchTypedEvent('fsrs:library-refresh', { reason, cardIds });
+      for (const name of ['fsrs:stats-refresh', 'ds:flashcards-changed']) {
         dispatchTypedEvent(name, { reason });
       }
     },
@@ -212,7 +213,10 @@ async function executeInlineCardSync(
     ...(noteTitle ? { label: noteTitle } : {}),
   });
 
-  const adapter = buildInlineNoteProjectorAdapter();
+  const adapter = buildInlineNoteProjectorAdapter([
+    ...changedCards.map(card => card.cardId),
+    ...removedEntries.map(entry => entry.cardId),
+  ]);
 
   for (const removed of removedEntries) {
     let content: LibraryCardStateContent | null = null;
@@ -268,7 +272,7 @@ async function executeInlineCardSync(
     extraFields: {
       _inline_hash: card.contentHash,
     },
-    anchors: [card.sourceAnchor],
+    anchors: [card.sourceAnchor, ...(card.referencedAnchors ?? [])],
     sourceLabel: card.front.slice(0, 120),
     sourceRef: noteAnchorUri,
     edgeSourceResourceId: trimmedNoteId,

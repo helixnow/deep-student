@@ -10,6 +10,7 @@ import type { AgentHighlightMeta, AgentHighlightState } from './plugins/agentHig
 import type { CrepePluginsOptions } from './plugins';
 import type { CrepeFormattingState } from './formattingState';
 import type { BlockTransferService } from './blockTransfer/service';
+import type { BlockTarget } from './blockTarget';
 import type { CrepeCommandId, CrepeCommandRequest } from './commandRegistry';
 
 export interface CrepeDocumentCapabilities {
@@ -95,6 +96,8 @@ export interface CrepeEditorApi {
   insertImageFromDevice?: () => void;
   /** Bind after NotesCrepeEditor has attached the complete-document/save lifecycle. */
   configureBlockActions?: (host: CrepeBlockActionsHost | null) => void;
+  /** Explicit user opt-in. Upgrade the full document through the existing storage host. */
+  ensureBlockIdentity?: (target: BlockTarget) => Promise<string>;
   /** Root IDs only. Host materializes a windowed note before calling this. */
   focusBlock?: (blockId: string) => boolean;
   /** Format metadata for an upgraded but empty note; does not generate IDs on open. */
