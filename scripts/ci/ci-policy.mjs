@@ -25,7 +25,26 @@ function versionParts(version) {
 }
 
 function headings(log) {
-  return [...log.matchAll(/^ {0,3}##[ \t]+\[?v?(\d+\.\d+\.\d+)(?=\]|\s|$)/gmu)].map((m) => m[1]);
+  return [...log.matchAll(/^ {0,3}##[ \t]+\[?v?(\d+\.\d+\.\d+)(?=\]|\s|$)/gmu)];
+}
+
+function validateChangelog(base, head, version) {
+  const previous = headings(base);
+  const current = headings(head);
+  assert.ok(current.length === previous.length + 1 && current[0][1] === version &&
+    !previous.some((match) => match[1] === version), 'expected one new changelog heading for ' + version);
+
+  // Release Please inserts a single block between the introduction and the first old release.
+  const intro = head.slice(0, current[0].index);
+  if (previous.length) {
+    assert.ok(intro === base.slice(0, previous[0].index) &&
+      head.slice(current[1].index) === base.slice(previous[0].index), 'changelog history must be preserved');
+  } else {
+    // The first release may add a title to an empty file or blank lines after the introduction.
+    assert.ok((intro.startsWith(base) && !intro.slice(base.length).trim()) ||
+      (!base && intro.trim() === '# Changelog'), 'changelog introduction must be preserved');
+  }
+  assert.doesNotMatch(head, /\bv(\d+\.\d+\.\d+)\.\.\.v\1\b/u, 'changelog compares a version to itself');
 }
 
 function validateMetadata({ base, head }) {
@@ -35,11 +54,7 @@ function validateMetadata({ base, head }) {
   const first = to.findIndex((part, i) => part !== from[i]);
   assert.ok(first >= 0 && to[first] > from[first], 'manifest version must increase');
   assertReleaseVersions(version, head[PACKAGE], head[TAURI], head[LOCK]);
-  const previous = headings(base[LOG]);
-  const current = headings(head[LOG]);
-  assert.ok(!previous.includes(version) && current.filter((v) => v === version).length === 1 &&
-    current.filter((v) => !previous.includes(v)).length === 1, 'expected one new changelog heading for ' + version);
-  assert.doesNotMatch(head[LOG], /\bv(\d+\.\d+\.\d+)\.\.\.v\1\b/u, 'changelog compares a version to itself');
+  validateChangelog(base[LOG], head[LOG], version);
   return version;
 }
 
@@ -61,8 +76,10 @@ function versionOnly({ base, head }) {
 
 const providerPaths = [
   'host/plugins/sync-providers/', 'host/plugins/sync/', 'host/plugins/backup/',
-  'host/platform/storage/', 'host/platform/secrets/', 'scripts/ci/', '.github/actions/',
-  '.github/workflows/',
+  'host/platform/storage/', 'host/platform/secrets/', 'host/platform/http/', 'host/platform/net-policy/',
+  'host/platform/time/', 'host/platform/crypto/', 'host/platform/files/', 'host/platform/errors/',
+  'host/platform/paths/', 'host/platform/util/', 'host/platform/zip/',
+  'scripts/ci/', '.github/actions/', '.github/workflows/',
 ];
 
 function providerInput(path) {

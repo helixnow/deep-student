@@ -43,6 +43,14 @@ test('provider paths cover storage, sync, backup, dependencies, tooling and work
   }
 });
 
+test('each direct platform dependency of sync providers triggers the provider contract', () => {
+  for (const path of ['http/api.ts', 'net-policy/ip.ts', 'time/index.ts', 'crypto/encoding.ts',
+    'files/cloud-transfer.ts', 'errors/api.ts', 'paths/device-id-core.ts', 'util/path.ts',
+    'zip/node/file.ts', 'secrets/dsbk-stream.ts']) {
+    assert.equal(classify(['host/platform/' + path]).providerContract, true, path);
+  }
+});
+
 test('unknown, empty, malformed or incomplete lists always run all jobs', () => {
   for (const files of [undefined, [], [''], [null], ['README.md', undefined]]) {
     assert.deepEqual(classify(files), fullCI);
@@ -112,12 +120,51 @@ test('missing, duplicate, previously published, extra and self-comparing changel
   for (const entry of ['', '## [0.10.0]\n## 0.10.0', '## [0.10.0]\n## [0.11.0]',
     '## [0.10.0](https://example.org/compare/v0.10.0...v0.10.0)']) {
     const { metadata } = release();
-    metadata.head[log] = entry;
+    metadata.head[log] = entry + '\n' + metadata.base[log];
     assert.throws(() => validateRelease(metadata, new Set()), /changelog/);
   }
   const { metadata } = release();
-  metadata.base[log] = metadata.head[log];
+  metadata.base[log] = '## [0.10.0]\n';
+  metadata.head[log] = '## [0.10.0]\n' + metadata.base[log];
   assert.throws(() => validateRelease(metadata, new Set()), /changelog/);
+});
+
+test('release-please can insert one release above intact changelog history', () => {
+  const base = snapshot('0.20.28');
+  const head = snapshot('0.20.29');
+  const input = { release: true, metadata: { base, head } };
+  const intro = '# Changelog | 更新日志\n\nAll notable changes.\n\n';
+  const entry = '## [0.20.29](https://example.org/compare/v0.20.28...v0.20.29) (2026-12-22)\n\n### Bug Fixes\n\n* Fix sync\n\n';
+  const latest = '## [0.20.28]\n\n* Latest fix\n\n';
+  const middle = '## [0.20.27]\n\n* Earlier fix\n\n';
+  const oldest = '## [0.20.26]\n\n* First fix\n';
+  base[log] = intro + latest + middle + oldest;
+  head[log] = intro + entry + latest + middle + oldest;
+  validateRelease(input.metadata, new Set());
+  assert.deepEqual(classify(releaseFiles, input), bump);
+
+  for (const invalid of [
+    '## [0.20.29]\n',
+    intro + entry + latest + oldest,
+    intro + entry + latest + middle.replace('Earlier fix', 'Changed') + oldest,
+    intro + entry + middle + latest + oldest,
+    intro + latest + entry + middle + oldest,
+    entry + latest + middle + oldest,
+  ]) {
+    head[log] = invalid;
+    assert.throws(() => validateRelease(input.metadata, new Set()), /changelog/);
+    assert.deepEqual(classify(releaseFiles, input), fullCI);
+  }
+});
+
+test('the first release accepts an empty changelog or a title without version history', () => {
+  for (const original of ['', '# Changelog\n']) {
+    const input = release();
+    input.metadata.base[log] = original;
+    input.metadata.head[log] = '# Changelog\n\n## [0.10.0]\n\n* First release\n';
+    validateRelease(input.metadata, new Set());
+    assert.deepEqual(classify(releaseFiles, input), bump);
+  }
 });
 
 test('code, scripts, dependency and nested lock version changes cannot use release-only', () => {
