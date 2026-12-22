@@ -599,7 +599,7 @@ export async function createBrowserFlashcardAndEnqueue(
       ...(response.savedIds ?? []),
       ...(response.duplicatedIds ?? []),
       ...(response.cardIdMappings ?? []).map(mapping => mapping.persistedId),
-    ].filter(id => id?.trim()))];
+    ].map(id => id?.trim()).filter(Boolean))];
     if (savedCardIds.length === 0) {
       throw new Error(response.failed?.[0]?.error || 'save_anki_cards returned empty card IDs');
     }
@@ -640,9 +640,7 @@ export async function createBrowserFlashcardAndEnqueue(
     void edgeErr;
   }
 
-  const { replaceKey, unconfirmedCardIds } = await queueSavedFlashcards(savedCardIds);
-  const queued = unconfirmedCardIds.length === 0;
-  if (queued) {
+  const { unconfirmedCardIds } = await queueSavedFlashcards(savedCardIds, undefined, (replaceKey) => {
     showGlobalNotification(
       'success',
       i18n.t('workbench:browser.flashcardSavedAndEnqueued', {
@@ -659,7 +657,8 @@ export async function createBrowserFlashcardAndEnqueue(
         },
       },
     );
-  }
+  });
+  const queued = unconfirmedCardIds.length === 0;
   return { ok: queued, persisted: true, queued, cardIds: savedCardIds, savedCardIds, unconfirmedCardIds };
 }
 

@@ -314,10 +314,50 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it('deduplicates saved, duplicate and mapped IDs and retries only the shrinking pending set', async () => {
+  it('keeps the newer browser success and its action when an older same-card retry fails late', async () => {
+    const input = { selectionText: 'same passage', pageUrl: capture.pageUrl };
+    const busy = new Error('busy');
+    let rejectRetry!: (error: Error) => void;
+    mocks.invoke.mockRejectedValueOnce(busy)
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectRetry = reject; }))
+      .mockResolvedValueOnce({ enqueued: 0 });
+
+    await createBrowserFlashcardAndEnqueue(input);
+    const retry = mocks.notify.mock.calls[0][3].action.onClick;
+    const older = retry();
+    expect(await createBrowserFlashcardAndEnqueue(input)).toMatchObject({ queued: true });
+    rejectRetry(busy);
+    await older;
+    await retry();
+
+    expect(mocks.notify.mock.calls.map(([type, , , options]) => [type, options.replaceKey])).toEqual([
+      ['warning', 'flashcard-queue:anki_card_88'],
+      ['success', 'flashcard-queue:anki_card_88'],
+    ]);
+    expect(mocks.invoke).toHaveBeenCalledTimes(3);
+    mocks.notify.mock.calls[1][3].action.onClick();
+    expect(mocks.launchWorkbenchApp).toHaveBeenCalledWith({ typeId: 'flashcards', reason: 'api' });
+  });
+
+  it('suppresses a late initial browser success without disabling the newer warning', async () => {
+    let confirm!: () => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise<void>(resolve => { confirm = resolve; }))
+      .mockRejectedValueOnce(new Error('busy'));
+    const older = createBrowserFlashcardAndEnqueue(capture);
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    expect(await createBrowserFlashcardAndEnqueue(capture)).toMatchObject({ queued: false });
+    confirm();
+    expect(await older).toMatchObject({ queued: true });
+    expect(mocks.notify).toHaveBeenCalledTimes(1);
+    await mocks.notify.mock.calls[0][3].action.onClick();
+    expect(mocks.invoke).toHaveBeenCalledTimes(3);
+    expect(mocks.notify.mock.calls.map(([type]) => type)).toEqual(['warning', 'success']);
+  });
+
+  it('trims and deduplicates saved, duplicate and mapped IDs and retries only the shrinking pending set', async () => {
     mocks.saveAnkiCards.mockResolvedValueOnce({
-      savedIds: ['c', 'a', '', 'c'], duplicatedIds: ['a', 'b'],
-      cardIdMappings: [{ persistedId: 'b' }, { persistedId: 'd' }],
+      savedIds: [' c ', 'a', ' ', 'c'], duplicatedIds: [' a', 'b '],
+      cardIdMappings: [{ persistedId: 'b' }, { persistedId: ' d ' }],
     });
     const busy = new Error('busy');
     mocks.invoke.mockRejectedValueOnce(busy).mockResolvedValueOnce({ enqueued: 0 })
@@ -331,18 +371,20 @@ describe('browserStudyActions Wave 3 real study closures', () => {
       expect.objectContaining({ sourceResourceId, targetAnchor: expect.objectContaining({ namespace: 'browser' }) })
     ));
     expect(mocks.emitFlashcardsChanged).toHaveBeenCalledWith('browser-capture');
+    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(1);
 
-    let confirm!: () => void;
-    mocks.invoke.mockImplementationOnce(() => new Promise<void>(resolve => { confirm = resolve; }))
-      .mockRejectedValueOnce(busy);
+    let rejectPending!: (error: Error) => void;
+    mocks.invoke.mockResolvedValueOnce({ enqueued: 0 })
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectPending = reject; }));
     const retry = mocks.notify.mock.calls[0][3].action.onClick;
     const first = retry();
     await retry();
     expect(mocks.invoke).toHaveBeenCalledTimes(6);
     expect(mocks.notify).toHaveBeenCalledTimes(1);
-    confirm();
+    await vi.waitFor(() => expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(2));
+    rejectPending(busy);
     await first;
-    expect(mocks.requestFlashcardsDueRefresh).not.toHaveBeenCalled();
+    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(2);
     await mocks.notify.mock.calls[1][3].action.onClick();
     await retry(); // A stale click after confirmation must have no effect.
     expect(mocks.invoke.mock.calls).toEqual(['c', 'a', 'b', 'd', 'c', 'b', 'b'].map(id =>
@@ -352,7 +394,7 @@ describe('browserStudyActions Wave 3 real study closures', () => {
       ['warning', 'flashcard-queue:a,b,c,d'],
       ['success', 'flashcard-queue:a,b,c,d'],
     ]);
-    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(1);
+    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(3);
     expect(mocks.saveAnkiCards).toHaveBeenCalledTimes(1);
     expect(mocks.vfsUpload).toHaveBeenCalledTimes(1);
     expect(mocks.vfsDelete).not.toHaveBeenCalled();

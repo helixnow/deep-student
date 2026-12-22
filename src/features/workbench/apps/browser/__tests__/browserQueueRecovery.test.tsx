@@ -74,6 +74,29 @@ describe('saved flashcard recovery notifications', () => {
     expect(screen.queryByText('x2')).toBeNull();
   });
 
+  it('keeps the latest batch retry usable after an older retry succeeds late', async () => {
+    render(<NotificationContainer />);
+    const busy = new Error('busy');
+    let confirm!: () => void;
+    enqueue.mockRejectedValueOnce(busy).mockResolvedValueOnce({ enqueued: 0 });
+    await act(async () => { await queueSavedFlashcards([' c1 ', 'c2', 'c1']); });
+    // A single-card operation must not invalidate the original batch, even with only c1 pending.
+    await act(async () => { await queueSavedFlashcard('c1'); });
+    enqueue.mockImplementationOnce(() => new Promise<void>(resolve => { confirm = resolve; }));
+    fireEvent.click(retryButton());
+    expect(enqueue).toHaveBeenLastCalledWith('c1');
+
+    enqueue.mockRejectedValueOnce(busy);
+    await act(async () => { await queueSavedFlashcards(['c2', 'c1']); });
+    await act(async () => { confirm(); });
+    expect(screen.queryByText(confirmed)).toBeNull();
+    expect(retryButton()).toBeEnabled();
+    await act(async () => { fireEvent.click(retryButton()); });
+    expect(enqueue.mock.calls.flat()).toEqual(['c1', 'c2', 'c1', 'c1', 'c2', 'c1', 'c2']);
+    expect(screen.queryByText(unconfirmed)).toBeNull();
+    expect(screen.getByText(confirmed)).toBeVisible();
+  });
+
   it('keeps one retry target while the unconfirmed batch shrinks and replaces it on success', async () => {
     render(<NotificationContainer />);
     const busy = new Error('busy');
