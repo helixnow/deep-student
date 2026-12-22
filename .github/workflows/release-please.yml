@@ -2,6 +2,7 @@ name: Release PR
 on:
   push:
     branches: [main]
+  workflow_dispatch: {}
 permissions:
   contents: write
   pull-requests: write
@@ -11,71 +12,57 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release-please:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     env:
       BOT_TOKEN_CONFIGURED: ${{ secrets.RELEASE_PLEASE_TOKEN != '' && 'true' || 'false' }}
     steps:
-      - name: Reconcile labels for existing release tags
+      # Queued runs and manual recovery must evaluate the latest main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          sparse-checkout: .release-please-manifest.json
+          sparse-checkout-cone-mode: false
+      - name: Verify published baseline and reconcile release labels
+        id: baseline
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
+          PUSH_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push && "$PUSH_MESSAGE" =~ ^chore\(main\):\ release\ [0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "Release commit merged. Leaving tag creation to the release workflow."
+            exit 0
+          fi
+          version=$(jq -er '.["."] | select(type == "string" and test("^[0-9]+[.][0-9]+[.][0-9]+$"))' .release-please-manifest.json)
+          # Query once for both the current manifest and older pending labels.
+          if ! tags=$(git ls-remote --refs --tags origin | cut -f2); then
+            echo "::error::Could not query remote release tags"
+            exit 1
+          fi
+          if ! grep -Fxq "refs/tags/v$version" <<< "$tags"; then
+            echo "Waiting for the release workflow to tag v$version. Run Release PR on main once the tag exists."
+            exit 0
+          fi
           gh pr list --state merged --label 'autorelease: pending' --json number,title \
             --jq '.[] | [.number,.title] | @tsv' | while IFS=$'\t' read -r number title; do
-            if [[ "$title" =~ release\ ([0-9]+\.[0-9]+\.[0-9]+) ]]; then
-              tag="v${BASH_REMATCH[1]}"
-              if [ -n "$(git ls-remote --tags "https://github.com/$GH_REPO.git" "refs/tags/$tag")" ]; then
-                gh pr edit "$number" --remove-label 'autorelease: pending' --add-label 'autorelease: tagged'
-              fi
+            if [[ "$title" =~ release\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]] && grep -Fxq "refs/tags/v${BASH_REMATCH[1]}" <<< "$tags"; then
+              gh pr edit "$number" --remove-label 'autorelease: pending' --add-label 'autorelease: tagged'
             fi
           done
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071
-        id: release
+        if: steps.baseline.outputs.ready == 'true'
         with:
           # Use a GitHub App/fine-grained bot token to trigger PR CI without
           # GITHUB_TOKEN recursion/approval restrictions.
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           skip-github-release: true
 
-      - name: Enable auto-merge on release PR
-        if: env.BOT_TOKEN_CONFIGURED == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${GH_TOKEN:-}" ]]; then
-            echo "RELEASE_PLEASE_TOKEN is not configured; leaving release PR for manual merge."
-            exit 0
-          fi
-          pr_info=$(gh pr list --repo "$GH_REPO" --state open --base main --limit 20 \
-            --json number,headRefName,isCrossRepository,autoMergeRequest,labels \
-            --jq '[.[]
-              | select(.isCrossRepository == false)
-              | select(.headRefName == "release-please--branches--main" or (.headRefName | startswith("release-please--branches--main--")))
-            ][0] | if . == null then "" else [
-              (.number | tostring),
-              (if any(.labels[]; .name == "autorelease: hold") then "hold" else "ready" end),
-              (if .autoMergeRequest != null then "enabled" else "disabled" end)
-            ] | @tsv end')
-          if [[ -z "$pr_info" ]]; then
-            echo "No open release PR found."
-            exit 0
-          fi
-          IFS=$'\t' read -r pr_number hold_state auto_merge_state <<< "$pr_info"
-          if [[ "$hold_state" == "hold" ]]; then
-            echo "Release PR #$pr_number has 'autorelease: hold' label; skipping auto-merge."
-            exit 0
-          fi
-          if [[ "$auto_merge_state" == "enabled" ]]; then
-            echo "Auto-merge is already enabled on Release PR #$pr_number."
-            exit 0
-          fi
-          gh pr merge "$pr_number" --repo "$GH_REPO" --auto --squash --delete-branch
-
       - name: Dispatch required checks for repository-token release PRs
-        if: env.BOT_TOKEN_CONFIGURED != 'true'
+        if: steps.baseline.outputs.ready == 'true' && env.BOT_TOKEN_CONFIGURED != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
