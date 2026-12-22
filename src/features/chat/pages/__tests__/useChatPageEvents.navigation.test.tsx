@@ -70,6 +70,26 @@ function makeDeps(
 }
 
 describe('useChatPageEvents navigation handshake', () => {
+  it('toggles the triggering session once and suppresses its toast after navigation', async () => {
+    const deps = makeDeps();
+    const view = render(<Harness deps={deps} />);
+    let finish!: (session: object) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const refreshed = vi.fn();
+    window.addEventListener('chat-v2:sessions-updated', refreshed, { once: true });
+    window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.CHAT_BOOKMARK_SESSION));
+    expect(invokeMock).toHaveBeenCalledWith('chat_v2_update_session_settings', {
+      sessionId: 'sess_current', settings: { togglePinned: true },
+    });
+    view.rerender(<Harness deps={{ ...deps, currentSessionId: 'sess_other' }} />);
+    await act(async () => finish({ metadata: { pinned: true } }));
+    expect(refreshed).toHaveBeenCalledOnce();
+    expect(notifyMock).not.toHaveBeenCalled();
+    invokeMock.mockResolvedValueOnce({ metadata: { pinned: false } });
+    await act(async () => { window.dispatchEvent(new CustomEvent(COMMAND_EVENTS.CHAT_BOOKMARK_SESSION)); });
+    expect(notifyMock).toHaveBeenCalledWith('success', 'sidebar.unpinned');
+  });
+
   it('routes the panel shortcut to the same toggle as the title bar', () => {
     const deps = makeDeps();
     render(<Harness deps={deps} />);
@@ -528,6 +548,26 @@ describe('useChatPageEvents navigation handshake', () => {
       sessionManager.setCurrentSessionId(null);
       await sessionManager.destroy(id);
       off();
+      enabled.mockRestore();
+    }
+  });
+
+  it('leaves every artifact preview to the workbench bridge when it is enabled', () => {
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(true);
+    const deps = makeDeps({ isInitialLoading: false });
+    const page = render(<Harness deps={deps} />);
+    try {
+      for (const type of ['exam', 'essay', 'translation', 'file']) {
+        act(() => {
+          window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
+            detail: { id: type + '_1', type, title: type },
+          }));
+        });
+      }
+      expect(deps.setOpenApp).not.toHaveBeenCalled();
+      expect(deps.showAttachment).not.toHaveBeenCalled();
+    } finally {
+      page.unmount();
       enabled.mockRestore();
     }
   });

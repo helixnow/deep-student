@@ -78,6 +78,31 @@ function renderInputBar({
 }
 
 describe('InputBarUI attachment preview chips', () => {
+  it('shares one scrolling strip between selected text and screenshots, keeping the scope trigger outside it', () => {
+    const attachments: AttachmentMeta[] = [{
+      id: 'shot', name: 'p2.png', type: 'image', mimeType: 'image/png', size: 2048, status: 'ready',
+      injectModes: { image: ['image'] },
+    }];
+    const materials = [{ typeId: 'selection', resourceId: 'quote', hash: 'h', displayName: 'Book p. 2' }];
+    render(<InputBarUI
+      inputValue="" canSend canAbort={false} isStreaming={false} attachments={attachments}
+      panelStates={createDefaultPanelStates()} onInputChange={vi.fn()} onSend={vi.fn()} onAbort={vi.fn()}
+      onAddAttachment={vi.fn()} onUpdateAttachment={vi.fn()} onRemoveAttachment={vi.fn()} onClearAttachments={vi.fn()}
+      onSetPanelState={vi.fn()} placeholder="Ask" pendingContextRefs={materials}
+      onRemoveContextRef={vi.fn()} onClearContextRefs={vi.fn()}
+      studyScope={{ materials, attachments, recipients: ['model'], route: 'model', authorityMode: 'ask',
+        permissionPreset: 'cautious', webSearchEnabled: false, ragEnabled: false }}
+    />);
+    const strip = screen.getByTestId('composer-material-scroll');
+    expect(strip).toHaveClass('flex-nowrap', 'overflow-x-auto');
+    expect(within(strip).getByText('p. 2')).toBeInTheDocument();
+    expect(within(strip).getByRole('listitem', { name: 'p2.png' })).toBeInTheDocument();
+    expect(within(strip).getByTestId('attachment-chip-mode-shot')).toBeInTheDocument();
+    const scope = screen.getByTestId('composer-study-scope');
+    expect(screen.getByTestId('composer-material-row')).toContainElement(scope);
+    expect(strip).not.toContainElement(scope);
+  });
+
   it('ignores Enter with an empty composer and keeps Send disabled', () => {
     const onSend = vi.fn();
     renderInputBar({ attachments: [], onSend });

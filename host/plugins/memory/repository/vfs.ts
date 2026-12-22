@@ -31,6 +31,7 @@ export interface MemoryVfsDependencies {
     readonly resources: Pick<ResourceRepository, 'createOrReuseWithHash'>;
     readonly indexStates: Pick<IndexStateRepository,
       'markPending' | 'markDisabledWithReason' | 'markIndexed'>;
+    readonly embeddingDims: Pick<VfsReposService['embeddingDims'], 'refreshCountsFromSegments'>;
     readonly embeddingUnits: Pick<import('../../vfs-repos/api.ts').IndexUnitRepository,
       'purgeIndexArtifactsByResource'>;
     readonly todos: Pick<TodoRepository,
@@ -753,6 +754,11 @@ export function updateNote(deps: MemoryVfsDependencies, db: SqlExecutor, noteId:
 export function deleteNoteWithFolderItem(deps: MemoryVfsDependencies, db: SqlExecutor,
   noteId: string): void {
   deps.notes.deleteNoteWithFolderItem(noteId, db);
+}
+
+/** Match Notes' shared-resource rule after soft deletion, on the writer connection. */
+export function hasLiveNoteReference(db: SqlExecutor, resourceId: string): boolean {
+  return !!db.pluck('SELECT EXISTS(SELECT 1 FROM notes WHERE resource_id=?1 AND deleted_at IS NULL)', [resourceId]);
 }
 
 export type MemoryResourceWriter = Pick<ResourceRepository, 'createOrReuseWithHash'>;

@@ -183,6 +183,23 @@ describe('Cross-Plugin Interop Protocol v1 - SemanticAnchor URI & Helpers', () =
 });
 
 describe('AnchorRegistry routing, Cordis fiber disposal, and backlink edges', () => {
+  it.each(['mounted', 'pending'])('forwards the requested scope to a %s reader', async (path) => {
+    kernel = new UiKernel();
+    const { anchors } = kernel;
+    const reveal = vi.fn(() => true);
+    const mount = () => anchors.registerAnchorRevealHandler('pdf', {
+      scopeId: 'win-a', canHandle: () => 'exact-mounted', reveal,
+    });
+    const anchor = { kind: 'pdf', resourceId: 'pdf_a', page: 3 } as const;
+    if (path === 'mounted') mount();
+    const result = anchors.reveal(anchor, { targetScopeId: 'win-a' });
+    if (path === 'pending') mount();
+    expect(await result).toMatchObject({
+      ok: true, outcome: path === 'mounted' ? 'revealed-in-open-pane' : 'opened-and-revealed',
+    });
+    expect(reveal).toHaveBeenCalledExactlyOnceWith(anchor, expect.objectContaining({ targetScopeId: 'win-a' }));
+  });
+
   it('routes to open mounted handlers in <50ms, prefers exact-focused over exact-mounted, and auto-disposes on plugin unload', async () => {
     kernel = new UiKernel();
     const calls: string[] = [];

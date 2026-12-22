@@ -30,6 +30,8 @@ export interface PomodoroMiniState {
   progress?: number;
   /** 当前工作阶段是否正计时（小窗据此显示"完成"按钮）；旧版主窗口不发送 */
   countUp?: boolean;
+  /** 本轮锁定的目标秒数，含加时。旧主窗口不发送。 */
+  plannedSeconds?: number;
   /** 小窗操作时原样回传，避免延迟的命令误作用于另一阶段。 */
   phaseKey?: string;
 }
@@ -90,7 +92,7 @@ export async function openPomodoroMiniWindow(): Promise<boolean> {
     }
     const win = new WebviewWindow(POMODORO_MINI_LABEL, {
       url: 'index.html?window=pomodoro-mini',
-      // 264：容纳 hover 滑出的完整控制簇（完成/暂停/停止/置顶/关闭）仍留出任务名空间
+      // 264：固定三个操作位，更多操作在同窗内切换
       width: 264,
       height: 56,
       resizable: false,

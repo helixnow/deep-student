@@ -2,6 +2,9 @@ import type { NativeOfficeWriter } from './api.ts';
 
 export function createOfficeWriter(warn: (message: string) => void): NativeOfficeWriter {
   return {
+    async reviewGenerated(bytes, format, spec, signal) {
+      return (await import('./layout-review.ts')).reviewGenerated(bytes, format, spec, signal);
+    },
     async generateDocx(spec) {
       const [{ generateDocx }, { image }] = await Promise.all([import('./docx.ts'), import('../image/index.ts')]);
       return generateDocx(spec, image);

@@ -9,6 +9,7 @@
  * - 两种数据视图：文件夹视图 / 资源浏览视图
  */
 
+import { selectedLocation, type SearchLocation } from '@/dstu/searchLocations';
 import type { ContextRef } from '@/features/chat/context/types';
 import type { ReferenceNode } from '@/features/notes/types/reference';
 import type { FolderItemType, VfsFolderItem } from '@/dstu/types/folder';
@@ -93,6 +94,7 @@ export interface ResourceListItem {
   contentPreview?: string;
   /** Transient query from a note body match. Never persisted in tab history. */
   snippetQuery?: string;
+  searchLocation?: SearchLocation;
   /** 更新时间戳（毫秒） */
   updatedAt: number;
   /** 创建时间戳（毫秒） */
@@ -509,6 +511,7 @@ export function dstuNodeToResourceListItem(
     path: node.path,
     size: node.size,
     ...(node.type === 'note' && typeof node.metadata?.snippetQuery === 'string' && { snippetQuery: node.metadata.snippetQuery }),
+    searchLocation: selectedLocation(node),
     // 从 metadata 提取更多信息
     ...(node.metadata?.isFavorite !== undefined && { isFavorite: Boolean(node.metadata.isFavorite) }),
     ...(node.metadata?.contentPreview && { contentPreview: String(node.metadata.contentPreview) }),

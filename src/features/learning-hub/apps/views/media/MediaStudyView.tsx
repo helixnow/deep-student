@@ -54,6 +54,7 @@ import { setPendingSettingsRoute } from '@/utils/pendingSettingsTab';
 import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
 import { formatTranscriptForWebExport } from './transcriptExport';
 import { isWebUiShell } from '@/utils/platform';
+import { normalizeWebUiMediaStreamUrl as normalizeWebUiMediaUrl } from './mediaStreamSource';
 import { isTauriEnvironment, openUrl } from '@/utils/urlOpener';
 import {
   isSupportedSubtitleFileName,
@@ -191,7 +192,6 @@ function writePauseAtCheckpoints(value: boolean): void {
 
 const toolbarButtonClass =
   'h-8 [@media(pointer:coarse)]:!h-11 [@media(pointer:coarse)]:!min-w-11';
-const WEBUI_CUSTOM_MEDIA_PROTOCOL_RE = /^(filestream|bilistream|asset):\/\/(?:localhost\/)?(.*)$/i;
 const LIBRARY_SUBTITLE_EXT_RE = /\.(srt|vtt|ass|ssa)$/i;
 
 function isLibrarySubtitleNode(node: DstuNode): boolean {
@@ -215,38 +215,6 @@ function resolveSubtitleMimeType(fileName: string): string {
   return 'text/plain;charset=utf-8';
 }
 
-function normalizeWebUiMediaUrl(rawUrl: string | null | undefined): string {
-  if (typeof rawUrl !== 'string') return '';
-  const trimmed = rawUrl.trim();
-  if (!trimmed || !isWebUiShell()) return trimmed;
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('blob:') ||
-    trimmed.startsWith('data:') ||
-    trimmed.startsWith('/')
-  ) {
-    return trimmed;
-  }
-  const match = WEBUI_CUSTOM_MEDIA_PROTOCOL_RE.exec(trimmed);
-  if (!match) return trimmed;
-  const scheme = match[1].toLowerCase();
-  const rest = match[2] ?? '';
-  const queryIdx = rest.indexOf('?');
-  const rawPath = queryIdx >= 0 ? rest.slice(0, queryIdx) : rest;
-  const rawQuery = queryIdx >= 0 ? rest.slice(queryIdx) : '';
-  let decodedPath = rawPath;
-  try {
-    decodedPath = decodeURIComponent(rawPath);
-  } catch {
-    decodedPath = rawPath;
-  }
-  const origin =
-    typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
-      ? window.location.origin
-      : '';
-  return `${origin}/api/protocol/${encodeURIComponent(scheme)}/${encodeURIComponent(decodedPath)}${rawQuery}`;
-}
 
 export interface MediaStudyViewProps {
   kind: 'audio' | 'video';

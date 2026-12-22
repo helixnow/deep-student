@@ -14,6 +14,7 @@ import { usePomodoroStore } from '../stores/usePomodoroStore';
 import { useLocalDateKey } from '../utils/localDate';
 import { noiseEngine, NOISE_TYPES } from '../noiseEngine';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
+import { useFocusInterruption } from './useFocusInterruption';
 import { RollingTime } from './RollingTime';
 
 /**
@@ -71,6 +72,8 @@ const IMMERSIVE_MOTION_CSS = `
 .pomodoro-immersive::backdrop { background: transparent; }
 .pomodoro-focus-header { padding-top: calc(1rem + var(--focus-top)); }
 .pomodoro-focus-hint { padding-bottom: calc(1.5rem + var(--focus-bottom)); }
+.pomodoro-immersive [role=timer][data-slots="6"] { font-size: min(3.75rem, calc(var(--focus-dial) * .212)); position: relative; right: .25ch; }
+.pomodoro-immersive [role=timer][data-slots="7"] { font-size: min(3.75rem, calc(var(--focus-dial) * .175)); position: relative; right: .5ch; }
 .pomodoro-immersive [role=timer] { font-size: min(3.75rem, calc(var(--focus-dial) * .25)); }
 @media (max-height: 520px) and (orientation: landscape) {
   .pomodoro-immersive {
@@ -172,9 +175,7 @@ export const ImmersiveFocusMode: React.FC<{
     mode,
     status,
     timeLeft,
-    currentTaskId,
     currentTaskTitle,
-    sessionStartTime,
     settings,
     completedPomodorosToday,
     streakDays,
@@ -185,7 +186,6 @@ export const ImmersiveFocusMode: React.FC<{
     setNoiseEnabled,
     pause,
     resume,
-    stop,
     start,
     skipBreak,
     extendPhase,
@@ -210,11 +210,28 @@ export const ImmersiveFocusMode: React.FC<{
   //（与 PomodoroPanel / PomodoroAppWindow 同口径，否则旧数据下
   //  正计时会话会被当成倒计时：进度环反向、误显 +5 加时按钮）
   const isCountUpWork = mode === 'work' && (sessionCountUp ?? settings.countUp);
+  const countUpReadout = mode === 'idle' ? settings.countUp : isCountUpWork;
   const pauseLocked = settings.strictMode && mode === 'work' && status === 'running';
+
+  const elapsedWorkSeconds =
+    mode === 'work'
+      ? isCountUpWork
+        ? timeLeft
+        : Math.max(
+            0,
+            (sessionDuration ?? settings.workDuration) + Math.max(0, phaseExtraSeconds) - timeLeft,
+          )
+      : 0;
+
+  const isPreview = isCountUpWork && elapsedWorkSeconds < MIN_FOCUS_SECONDS_FOR_CREDIT;
+  const { pending, finishGuard, begin, confirm, cancel } = useFocusInterruption(elapsedWorkSeconds, () => {
+    showGlobalNotification('info', t('pomodoro.notifications.stopped', { defaultValue: '已停止当前番茄钟' }));
+  });
+  const confirmingStop = !!pending;
 
   // Android 系统返回键 = 退出沉浸模式（与 ESC 同语义；桌面端无 Android 桥接，零影响）
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  onCloseRef.current = confirmingStop ? cancel : onClose;
   useEffect(() => {
     return registerBackHandler(() => {
       onCloseRef.current();
@@ -264,7 +281,7 @@ export const ImmersiveFocusMode: React.FC<{
         if (isEditableTarget(e.target)) return;
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
       const button = e.target instanceof Element ? e.target.closest('button') : null;
@@ -361,48 +378,6 @@ export const ImmersiveFocusMode: React.FC<{
     }
   }, [mode, status, start, pause, resume]);
 
-  // 放弃专注会写入 interrupted 记录；沉浸态也使用二次点击确认，避免大按钮误触。
-  const [confirmingStop, setConfirmingStop] = useState(false);
-  const stopConfirmTimerRef = useRef<number | null>(null);
-  const elapsedWorkSeconds =
-    mode === 'work'
-      ? isCountUpWork
-        ? timeLeft
-        : Math.max(
-            0,
-            (sessionDuration ?? settings.workDuration) + Math.max(0, phaseExtraSeconds) - timeLeft,
-          )
-      : 0;
-
-  const isPreview = isCountUpWork && elapsedWorkSeconds < MIN_FOCUS_SECONDS_FOR_CREDIT;
-  const handleStop = useCallback(() => {
-    if (mode === 'work' && elapsedWorkSeconds > 10 && !confirmingStop) {
-      setConfirmingStop(true);
-      if (stopConfirmTimerRef.current != null) window.clearTimeout(stopConfirmTimerRef.current);
-      stopConfirmTimerRef.current = window.setTimeout(() => {
-        stopConfirmTimerRef.current = null;
-        setConfirmingStop(false);
-      }, 5000);
-      return;
-    }
-    if (stopConfirmTimerRef.current != null) {
-      window.clearTimeout(stopConfirmTimerRef.current);
-      stopConfirmTimerRef.current = null;
-    }
-    setConfirmingStop(false);
-    stop(true);
-    showGlobalNotification(
-      'info',
-      t('pomodoro.notifications.stopped', { defaultValue: '已停止当前番茄钟' }),
-    );
-  }, [mode, elapsedWorkSeconds, confirmingStop, stop, t]);
-  useEffect(() => {
-    setConfirmingStop(false);
-    return () => {
-      if (stopConfirmTimerRef.current != null) window.clearTimeout(stopConfirmTimerRef.current);
-    };
-  }, [mode, currentTaskId, sessionStartTime]);
-
   // 触屏：轻触屏幕空白处暂停/恢复（按钮/滑杆等交互元素除外；严格模式给 shake 反馈）
   const handleBackdropTap = useCallback(
     (e: React.MouseEvent) => {
@@ -465,7 +440,7 @@ export const ImmersiveFocusMode: React.FC<{
   // 控制栏淡出（影院模式）：只动 opacity；淡出后禁止误点
   const chromeClass = cn(
     'transition-opacity duration-[400ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
-    !chromeVisible && 'opacity-0 pointer-events-none'
+    !chromeVisible && !confirmingStop && 'opacity-0 pointer-events-none'
   );
 
   // 统一控制按钮语言：次级 = 描边卡片圆钮，主级 = 语义实心圆钮（带按压阻尼反馈）
@@ -487,7 +462,7 @@ export const ImmersiveFocusMode: React.FC<{
       transition={motionSafe({ type: 'tween', duration: 0.3, ease: [0.22, 1, 0.36, 1] })}
       className={cn(
         'pomodoro-immersive fixed inset-0 z-modal m-0 flex h-[100dvh] max-h-none w-full max-w-none flex-col items-center overflow-hidden border-0 bg-background p-0 text-foreground select-none outline-none',
-        !chromeVisible && 'cursor-none'
+        !chromeVisible && !confirmingStop && 'cursor-none'
       )}
       style={{ '--focus-accent': focusAccent } as React.CSSProperties}
       onClick={handleBackdropTap}
@@ -624,7 +599,7 @@ export const ImmersiveFocusMode: React.FC<{
           <div className="absolute inset-0 flex flex-col items-center justify-center">
             {/* 逐位滚动：与 PomodoroPanel 同款 RollingTime，秒位变化不再生硬跳变 */}
             <RollingTime
-              text={formatTime(timeLeft)}
+              text={formatTime(timeLeft)} plannedSeconds={totalDuration} countUp={countUpReadout}
               className={cn(
                 'font-mono font-light tabular-nums tracking-tight transition-colors duration-500 motion-reduce:transition-none',
                 mode === 'idle'
@@ -650,110 +625,115 @@ export const ImmersiveFocusMode: React.FC<{
         {/* 控制按钮 */}
         <div className={cn('pomodoro-focus-controls flex min-w-0 max-w-full flex-col items-center px-3', chromeClass)}>
           <div className="pomodoro-focus-actions mt-4 flex min-w-0 max-w-full flex-wrap items-center justify-center gap-3 sm:gap-5">
-            {/* 停止 */}
-            {mode !== 'idle' && (
-              <button
-                type="button"
-                data-testid="immersive-pomodoro-stop-btn"
-                onClick={handleStop}
-                className={cn(
-                  'inline-flex h-11 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-4 text-xs font-medium text-foreground transition-[transform,background-color,border-color,color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
-                  confirmingStop
-                    ? 'border-destructive/50 bg-destructive/15 text-destructive'
-                    : 'hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive',
+            {confirmingStop ? (
+              <div className="flex min-h-16 items-center justify-center gap-12">
+                <DsButton type="button" variant="utility" autoFocus onClick={cancel}
+                  className="h-11 rounded-full px-4 text-sm">
+                  {t('common:actions.cancel')}
+                </DsButton>
+                <DsButton type="button" variant="danger" data-testid="immersive-pomodoro-stop-btn"
+                  onClick={confirm} className="h-11 rounded-full px-4 text-sm">
+                  {t('pomodoro.controls.abandon', '放弃')}
+                </DsButton>
+              </div>
+            ) : (
+              <>
+                {mode !== 'idle' && (
+                  <DsButton variant="ghost"
+                    type="button"
+                    data-testid="immersive-pomodoro-stop-btn"
+                    onClick={() => begin()}
+                    className="inline-flex h-11 lg:h-11 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-4 text-xs font-medium text-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive transition-[transform,background-color,border-color,color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100"
+                    title={t('pomodoro.controls.stop')}
+                    aria-label={t('pomodoro.controls.stop')}
+                  >
+                    <Square size={15} weight="fill" aria-hidden="true" className="shrink-0" />
+                    <span>{t('pomodoro.controls.stop')}</span>
+                  </DsButton>
                 )}
-                title={confirmingStop
-                  ? t('pomodoro.controls.abandonConfirm', '放弃本次专注？')
-                  : t('pomodoro.controls.stop')}
-                aria-label={confirmingStop
-                  ? t('pomodoro.controls.abandonConfirm', '放弃本次专注？')
-                  : t('pomodoro.controls.stop')}
-              >
-                <Square size={15} weight="fill" aria-hidden="true" className="shrink-0" />
-                <span>{confirmingStop ? t('pomodoro.controls.abandon', '放弃') : t('pomodoro.controls.stop')}</span>
-              </button>
-            )}
 
-            {/* 正计时专注中：完成按钮 */}
-            {isCountUpWork && status === 'running' && (
-              <button
-                disabled={isPreview && confirmingStop}
-                onClick={() => isPreview ? handleStop() : completeCurrentSession()}
-                className="flex items-center justify-center w-16 h-16 rounded-full bg-success text-success-foreground shadow-lg hover:bg-success/90 transition-[transform,background-color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100 disabled:opacity-50"
-                title={isPreview ? t('pomodoro.controls.finishEarlyShortHint') : t('pomodoro.controls.finish')}
-                aria-label={isPreview ? t('pomodoro.controls.finishEarlyShort') : t('pomodoro.controls.finish')}
-              >
-                <CheckCircle size={26} />
-              </button>
-            )}
-
-            {/* 播放/暂停（严格模式专注中隐藏暂停） */}
-            {!pauseLocked && (
-              <button
-                onClick={handleTogglePlay}
-                className={cn(
-                  'flex items-center justify-center w-16 h-16 rounded-full transition-[transform,background-color,border-color,color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
-                  status === 'running'
-                    ? 'border border-border bg-card text-foreground hover:bg-[var(--interactive-hover)]'
-                    : 'bg-primary text-primary-foreground shadow-lg hover:bg-primary/90'
+                {/* 正计时专注中：完成按钮 */}
+                {isCountUpWork && status === 'running' && (
+                  <DsButton variant="ghost" iconOnly
+                    {...finishGuard}
+                    onClick={() => isPreview ? begin() : completeCurrentSession()}
+                    className="flex items-center justify-center w-16 h-16 lg:w-16 lg:h-16 rounded-full bg-success text-success-foreground shadow-lg hover:bg-success/90 transition-[transform,background-color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100 disabled:opacity-50"
+                    title={isPreview ? t('pomodoro.controls.finishEarlyShortHint') : t('pomodoro.controls.finish')}
+                    aria-label={isPreview ? t('pomodoro.controls.finishEarlyShort') : t('pomodoro.controls.finish')}
+                  >
+                    <CheckCircle size={26} />
+                  </DsButton>
                 )}
-                title={status === 'running' ? t('pomodoro.controls.pauseSpace') : t('pomodoro.controls.startSpace')}
-                aria-label={mode === 'idle' ? t('pomodoro.controls.startFocus') : status === 'running' ? t('pomodoro.controls.pause') : t('pomodoro.controls.resume')}
-              >
-                {status === 'running' ? (
-                  <Pause size={24} />
-                ) : (
-                  <Play size={24} className="ml-1" />
-                )}
-              </button>
-            )}
-            {pauseLocked && !isCountUpWork && (
-              <span
-                key={strictNudge}
-                className={cn(
-                  'flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-border bg-muted text-muted-foreground text-xs',
-                  strictNudge > 0 && !prefersReducedMotion && 'pomodoro-strict-shake'
-                )}
-                title={t('pomodoro.strictHint')}
-              >
-                <LockSimple size={12} />
-                {t('pomodoro.strictBadge')}
-              </span>
-            )}
 
-            {/* 加时 +5 分钟（倒计时阶段可用；正计时无目标时长，不显示） */}
-            {mode !== 'idle' && !isCountUpWork && (
-              <button
-                onClick={() => extendPhase(5 * 60)}
-                className={cn(secondaryControlClass, 'font-mono text-sm font-medium tabular-nums')}
-                title={t('pomodoro.controls.extendTitle', { count: 5 })}
-                aria-label={t('pomodoro.controls.extendTitle', { count: 5 })}
-              >
-                +5
-              </button>
-            )}
+                {/* 播放/暂停（严格模式专注中隐藏暂停） */}
+                {!pauseLocked && (
+                  <DsButton variant="ghost" iconOnly
+                    onClick={handleTogglePlay}
+                    className={cn(
+                      'flex items-center justify-center w-16 h-16 lg:w-16 lg:h-16 rounded-full transition-[transform,background-color,border-color,color] duration-150 active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100',
+                      status === 'running'
+                        ? 'border border-border bg-card text-foreground hover:bg-[var(--interactive-hover)]'
+                        : 'bg-primary text-primary-foreground shadow-lg hover:bg-primary/90'
+                    )}
+                    title={status === 'running' ? t('pomodoro.controls.pauseSpace') : t('pomodoro.controls.startSpace')}
+                    aria-label={mode === 'idle' ? t('pomodoro.controls.startFocus') : status === 'running' ? t('pomodoro.controls.pause') : t('pomodoro.controls.resume')}
+                  >
+                    {status === 'running' ? (
+                      <Pause size={24} />
+                    ) : (
+                      <Play size={24} className="ml-1" />
+                    )}
+                  </DsButton>
+                )}
+                {pauseLocked && !isCountUpWork && (
+                  <span
+                    key={strictNudge}
+                    className={cn(
+                      'flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-border bg-muted text-muted-foreground text-xs',
+                      strictNudge > 0 && !prefersReducedMotion && 'pomodoro-strict-shake'
+                    )}
+                    title={t('pomodoro.strictHint')}
+                  >
+                    <LockSimple size={12} />
+                    {t('pomodoro.strictBadge')}
+                  </span>
+                )}
 
-            {/* 跳过（休息阶段可用） */}
-            {(mode === 'short_break' || mode === 'long_break') && (
-              <button
-                type="button"
-                data-testid="immersive-pomodoro-skip-break-btn"
-                onClick={() => skipBreak()}
-                className="inline-flex h-11 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-4 text-xs font-medium text-foreground transition-[transform,background-color,border-color,color] duration-150 hover:bg-[var(--interactive-hover)] active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100"
-                title={t('pomodoro.controls.skipBreak')}
-                aria-label={t('pomodoro.controls.skipBreak')}
-              >
-                <SkipForward size={16} weight="fill" aria-hidden="true" className="shrink-0" />
-                <span>{t('pomodoro.controls.skipBreak')}</span>
-              </button>
+                {/* 加时 +5 分钟（倒计时阶段可用；正计时无目标时长，不显示） */}
+                {mode !== 'idle' && !isCountUpWork && (
+                  <DsButton variant="ghost"
+                    onClick={() => extendPhase(5 * 60)}
+                    className={cn(secondaryControlClass, 'font-mono text-sm font-medium tabular-nums')}
+                    title={t('pomodoro.controls.extendTitle', { count: 5 })}
+                    aria-label={t('pomodoro.controls.extendTitle', { count: 5 })}
+                  >
+                    +5
+                  </DsButton>
+                )}
+
+                {/* 跳过（休息阶段可用） */}
+                {(mode === 'short_break' || mode === 'long_break') && (
+                  <DsButton variant="ghost"
+                    type="button"
+                    data-testid="immersive-pomodoro-skip-break-btn"
+                    onClick={() => skipBreak()}
+                    className="inline-flex h-11 lg:h-11 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-4 text-xs font-medium text-foreground transition-[transform,background-color,border-color,color] duration-150 hover:bg-[var(--interactive-hover)] active:scale-95 motion-reduce:transition-none motion-reduce:active:scale-100"
+                    title={t('pomodoro.controls.skipBreak')}
+                    aria-label={t('pomodoro.controls.skipBreak')}
+                  >
+                    <SkipForward size={16} weight="fill" aria-hidden="true" className="shrink-0" />
+                    <span>{t('pomodoro.controls.skipBreak')}</span>
+                  </DsButton>
+                )}
+              </>
             )}
           </div>
 
           {/* 严格模式 Space no-op 提示（固定高度避免布局跳动） */}
           <div className="mt-3 min-h-5 px-4 text-center" aria-live="polite">
             {confirmingStop ? (
-              <p className="ui-rise-in text-xs text-destructive">
-                {t('pomodoro.controls.abandonConfirm', '放弃本次专注？')}
+              <p className="ui-rise-in text-xs text-foreground">
+                {t('pomodoro.controls.stopProgress', { time: formatTime(elapsedWorkSeconds) })}
               </p>
             ) : strictHintVisible && (
               <p className="text-xs text-muted-foreground ui-rise-in">{t('pomodoro.strictHint')}</p>

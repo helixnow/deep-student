@@ -31,12 +31,14 @@ import {
   ArrowSquareOut,
   Check,
   DotsSixVertical,
+  DotsThree,
   FilePlus,
   Lightning,
   X,
 } from '@phosphor-icons/react';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { DsButton } from '@/components/ui/DsButton';
+import { AppMenu, AppMenuContent, AppMenuItem, AppMenuTrigger } from '@/components/ui/app-menu';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { useOptionalSlot, useOptionalUiKernel } from '@/ui-kernel/react';
 import { SlotEntryScope, runSlotCallback } from '@/ui-kernel/outlet';
@@ -50,11 +52,13 @@ import '../styles/selection-panel.css';
 import { SaveAsNoteFolderPicker, truncateNoteTitle, useSaveAsNoteFlow } from '@/shared/notes';
 import { normalizePdfAcademicText } from '../pdfAcademicText';
 import { buildSelectionNoteContent, type PdfSelectionPayload } from '../pdfSelectionActions';
-import { buildAnnotationSourceLine } from '../pdfAnnotationList';
+import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
 // 静态导入安全：selectionStudyActions 仅静态依赖轻量协议与纯函数，
 // workbench/notes/anki 均为触发时按需动态 import，不拖入 PDF chunk 或启动闭包
 import {
   appendSelectionToActiveNote,
+  buildPdfExcerptNote,
+  pdfExcerptAnchorUri,
   buildQuickCardDraft,
   createQuickLocalCard,
   sendSelectionToChatInput,
@@ -96,6 +100,8 @@ export interface PdfSelectionActionsProps {
   containerRef: React.RefObject<HTMLElement | null>;
   /** 文本层是否启用；关闭时整套划词能力不挂载 */
   enabled: boolean;
+  /** 框选盖住正文期间保留编辑状态，暂停划词操作。 */
+  suspended?: boolean;
   /** 触屏 / 窄屏形态 */
   isMobileLike: boolean;
   /** 文档标题（必须是人类可读的 fileName，不是 DSTU 资源 ID），用于笔记来源行与聊天来源标注 */
@@ -147,6 +153,7 @@ interface SelectionExcerptSnapshot {
 }
 
 interface QuickCardPanelState {
+  rect?: SelectionExcerptSnapshot['rect'];
   sourceText: string;
   page?: number;
   mode: 'basic' | 'cloze';
@@ -170,7 +177,8 @@ const APPEND_FEEDBACK_DURATION_MS = 8000;
 
 export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   containerRef,
-  enabled,
+  enabled: textSelectionEnabled,
+  suspended = false,
   isMobileLike,
   documentTitle,
   onQuoteToChat,
@@ -185,6 +193,8 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   headerSlot,
 }) => {
   const { t } = useTranslation(['pdf', 'chatV2', 'common']);
+  const enabled = textSelectionEnabled && !suspended;
+  const targetSessionId = useSelectionTargetSessionId();
   const pageSelection = useTextSelection(containerRef);
   const selection = selectionOverride ?? pageSelection;
   const panelRef = useRef<HTMLDivElement>(null);
@@ -308,12 +318,12 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   // 用共享可见性守卫注册：保活但不可见的 PDF 实例（ViewLayerRenderer
   // keep-alive 隐藏层）若残留打开的面板，不得吞掉活跃页面的返回键。
   React.useEffect(() => {
-    if (!panelOpen) return;
+    if (!enabled || !panelOpen) return;
     return registerVisibilityGuardedBackHandler(containerRef, () => {
       closePanel();
       return true;
     }, BACK_PRIORITY.overlay);
-  }, [panelOpen, closePanel, containerRef]);
+  }, [enabled, panelOpen, closePanel, containerRef]);
 
   /**
    * 解析当前选区所在页码（1-based，取自页面包裹层的 data-page-number）。
@@ -386,23 +396,51 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     return () => container.removeEventListener('pdf-selection-trigger-action', onTrigger);
   }, [enabled, containerRef, selection.selectedText, handleTranslate, handleExplain]);
 
-  const handleSaveAsNote = useCallback((rawText: string) => {
+  // ---------------------------------------------------------------- 跨插件摘录（拖拽 / 划选即入图）
+  // 选区稳定时立刻快照（页码 + 归一化包围盒 + 文本）：按下拖拽胶囊时浏览器可能已折叠 DOM 选区，
+  // dragstart 只读快照，不依赖实时选区；也从不拦截文本层的 mousedown，原生划词不受影响。
+  const interopEnabled = enabled && selectionKind === 'pdf' && Boolean(interopResourceId) && !selectionOverride;
+  const snapshotRef = useRef<SelectionExcerptSnapshot | null>(null);
+  const [hasDragSnapshot, setHasDragSnapshot] = useState(false);
+
+  const captureSelectionSnapshot = useCallback((): SelectionExcerptSnapshot | null => {
+    const container = containerRef.current;
+    const domSelection = window.getSelection();
+    if (!container || !domSelection || domSelection.rangeCount === 0 || domSelection.isCollapsed) return null;
+    const range = domSelection.getRangeAt(0);
+    const node = range.startContainer;
+    const element = node instanceof Element ? node : node.parentElement;
+    const pageEl = element?.closest('[data-page-number]');
+    if (!pageEl || !container.contains(pageEl)) return null;
+    const page = Number.parseInt(pageEl.getAttribute('data-page-number') ?? '', 10);
+    if (!Number.isInteger(page) || page < 1) return null;
+    const text = normalizeText(domSelection.toString());
+    if (!text) return null;
+    const displayRect = typeof range.getClientRects === 'function'
+      ? computeNormalizedSelectionBounds(range.getClientRects(), pageEl.getBoundingClientRect())
+      : undefined;
+    const rect = displayRect && rotateNormalizedRect(displayRect, -Number(pageEl.getAttribute('data-page-rotation') ?? 0));
+    return { text, page, ...(rect ? { rect } : {}) };
+  }, [containerRef, normalizeText]);
+
+  const resolveExcerpt = useCallback((text: string) => {
+    const live = interopEnabled ? captureSelectionSnapshot() : null;
+    const snapshot = live ?? snapshotRef.current;
+    return snapshot?.text === text
+      ? { page: snapshot.page, rect: snapshot.rect }
+      : { page: resolveSelectionPage(), rect: undefined };
+  }, [captureSelectionSnapshot, interopEnabled, resolveSelectionPage]);
+
+  const handleSaveAsNote = useCallback((rawText: string, captured?: ReturnType<typeof resolveExcerpt>) => {
     const text = normalizeText(rawText);
-    // 有 fileName + 页码时与链路 A 摘录笔记同一落地格式：
-    // 引用块正文 + 来源行「—— 摘自《fileName》第 N 页」（page locator），
-    // 标题取摘录首 30 字。documentTitle 由挂载方保证是 fileName 而非资源 ID。
-    const page = resolveSelectionPage();
-    if (documentTitle && typeof page === 'number') {
+    const { page, rect } = captured ?? resolveExcerpt(text);
+    if ((documentTitle || selectionSourceId) && typeof page === 'number') {
       const compactTitle = truncateNoteTitle(text, 30);
-      const label = t('pdf:selection.note_source', { name: documentTitle, page });
       startSaveAsNote({
-        content: buildSelectionNoteContent({
-          text,
-          // 与批注导出同一格式：有资源 id 时来源行是 pdfref:// 回链，笔记里点击回到原页
-          sourceLabel: buildAnnotationSourceLine({ label, sourceId: selectionSourceId, page, quote: text }),
-        }),
+        ...buildPdfExcerptNote({
+          text, page, rect, sourceId: selectionSourceId, aliasResourceId: interopAliasResourceId, documentTitle,
+        }, t),
         title: compactTitle || documentTitle,
-        origin: selectionSourceId ? { kind: 'resource', resourceId: selectionSourceId, page, title: documentTitle, quote: text.slice(0, 120) } : undefined,
       });
       return;
     }
@@ -453,7 +491,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     startSaveAsNote({
       content: documentTitle ? `> ${documentTitle}\n\n${text}` : text,
     });
-  }, [normalizeText, startSaveAsNote, documentTitle, resolveSelectionPage, resolveFallbackLocator, t, selectionSourceId]);
+  }, [normalizeText, startSaveAsNote, documentTitle, resolveExcerpt, resolveFallbackLocator, t, selectionSourceId, interopAliasResourceId]);
 
   const handleMakeCards = useCallback((rawText: string) => {
     const text = normalizeText(rawText);
@@ -479,7 +517,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     (rawText: string) => {
       const text = normalizeText(rawText);
       if (!text) return;
-      const page = resolveSelectionPage();
+      const { page, rect } = resolveExcerpt(text);
       const fallbackLocator = resolveFallbackLocator?.()?.trim() || undefined;
       void appendSelectionToActiveNote(
         {
@@ -488,6 +526,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
           aliasResourceId: interopAliasResourceId,
           documentTitle,
           page,
+          rect,
           fallbackLocator,
         },
         t,
@@ -506,13 +545,13 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
             setAppendFeedback(null);
           }, APPEND_FEEDBACK_DURATION_MS);
         } else if (result.ok === false && result.reason === 'no_active_note') {
-          handleSaveAsNote(rawText);
+          handleSaveAsNote(rawText, { page, rect });
         }
       });
     },
     [
       normalizeText,
-      resolveSelectionPage,
+      resolveExcerpt,
       resolveFallbackLocator,
       selectionSourceId,
       interopAliasResourceId,
@@ -538,13 +577,14 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     (rawText: string) => {
       const text = normalizeText(rawText);
       if (!text) return;
-      const page = resolveSelectionPage();
+      const { page, rect } = resolveExcerpt(text);
       const draft = buildQuickCardDraft({ text, documentTitle, page });
       setExplainState(null);
       setTranslateState(null);
       setQuickCardState({
         sourceText: text,
         page,
+        rect,
         mode: 'basic',
         front: draft.front,
         back: draft.back,
@@ -554,7 +594,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
         error: null,
       });
     },
-    [normalizeText, resolveSelectionPage, documentTitle],
+    [normalizeText, resolveExcerpt, documentTitle],
   );
 
   const handleWrapCloze = useCallback(() => {
@@ -587,6 +627,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
         aliasResourceId: interopAliasResourceId,
         documentTitle,
         page: quickCardState.page,
+        rect: quickCardState.rect,
       },
       t,
     );
@@ -609,70 +650,41 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   }, [quickCardState, selectionSourceId, interopAliasResourceId, documentTitle, t]);
 
 
-  // P0 选区即上下文：选区快照 + page locator → 结构化 contextRef。
-  // 动态 import 避免把 chat context 链路静态打进 PDF 侧 chunk（同制卡的纪律）。
-  const handleAddAsContext = useCallback((rawText: string) => {
-    if (!selectionSourceId) return;
+  // Capture the anchor before the toolbar clears the DOM selection or the chat import resolves.
+  const handleAddToChat = useCallback((rawText: string) => {
     const text = normalizeText(rawText);
-    const page = resolveSelectionPage();
+    const { page, rect } = resolveExcerpt(text);
+    if (!selectionSourceId && !targetSessionId) {
+      sendSelectionToChatInput({ text, sourceName: documentTitle, page });
+      return;
+    }
+    const anchorUri = pdfExcerptAnchorUri({
+      text, page, rect, sourceId: selectionSourceId, aliasResourceId: interopAliasResourceId, documentTitle,
+    });
+    const locator = page ? `page:${page}` : resolveFallbackLocator?.();
     void import('@/features/chat/context/selectionRef').then(({ selectionToChat }) =>
       selectionToChat({
         text,
+        targetSessionId,
         source: {
           kind: selectionKind,
           sourceId: selectionSourceId,
-          locator: typeof page === 'number' ? `page:${page}` : resolveFallbackLocator?.(),
+          locator,
           title: documentTitle,
+          ...(anchorUri ? { anchorUri } : {}),
         },
       })
     );
-  }, [normalizeText, selectionSourceId, documentTitle, resolveSelectionPage, selectionKind, resolveFallbackLocator]);
-
-  // 工具条「添加到聊天」（唯一入口）：有资源 id 时走选区即上下文（选区快照 + page locator，
-  // 可点回原页）——旧实现走宿主 onQuoteToChat 的整文档引用，selectedText 只塞进 metadata
-  // 而上下文定义不读取，模型拿到的是整本书而非选区；且与「引用到聊天」两个按钮并存易混淆。
-  // 无资源 id（未入库的临时文件）时退回 PREFILL 文本注入。
-  const handleAddToChat = useCallback((rawText: string) => {
-    const text = normalizeText(rawText);
-    if (selectionSourceId) {
-      handleAddAsContext(text);
-      return;
-    }
-    sendSelectionToChatInput({ text, sourceName: documentTitle, page: resolveSelectionPage() });
-  }, [normalizeText, selectionSourceId, handleAddAsContext, documentTitle, resolveSelectionPage]);
+  }, [
+    normalizeText, resolveExcerpt, selectionSourceId, targetSessionId, interopAliasResourceId,
+    documentTitle, resolveFallbackLocator, selectionKind,
+  ]);
 
   // 解释/翻译结果面板的「添加到输入框」：内容是 AI 生成文本而非原文选区，
   // 仍透传 1-based 页码引用，方便回到原文对应页核查
   const handleAddDerivedTextToChat = useCallback((text: string, page?: number) => {
     sendSelectionToChatInput({ text, sourceName: documentTitle, page });
   }, [documentTitle]);
-
-  // ---------------------------------------------------------------- 跨插件摘录（拖拽 / 划选即入图）
-  // 选区稳定时立刻快照（页码 + 归一化包围盒 + 文本）：按下拖拽胶囊时浏览器可能已折叠 DOM 选区，
-  // dragstart 只读快照，不依赖实时选区；也从不拦截文本层的 mousedown，原生划词不受影响。
-  const interopEnabled = enabled && selectionKind === 'pdf' && Boolean(interopResourceId) && !selectionOverride;
-  const snapshotRef = useRef<SelectionExcerptSnapshot | null>(null);
-  const [hasDragSnapshot, setHasDragSnapshot] = useState(false);
-
-  const captureSelectionSnapshot = useCallback((): SelectionExcerptSnapshot | null => {
-    const container = containerRef.current;
-    const domSelection = window.getSelection();
-    if (!container || !domSelection || domSelection.rangeCount === 0 || domSelection.isCollapsed) return null;
-    const range = domSelection.getRangeAt(0);
-    const node = range.startContainer;
-    const element = node instanceof Element ? node : node.parentElement;
-    const pageEl = element?.closest('[data-page-number]');
-    if (!pageEl || !container.contains(pageEl)) return null;
-    const page = Number.parseInt(pageEl.getAttribute('data-page-number') ?? '', 10);
-    if (!Number.isInteger(page) || page < 1) return null;
-    const text = normalizeText(domSelection.toString());
-    if (text.length < 2) return null;
-    const displayRect = typeof range.getClientRects === 'function'
-      ? computeNormalizedSelectionBounds(range.getClientRects(), pageEl.getBoundingClientRect())
-      : undefined;
-    const rect = displayRect && rotateNormalizedRect(displayRect, -Number(pageEl.getAttribute('data-page-rotation') ?? 0));
-    return { text, page, ...(rect ? { rect } : {}) };
-  }, [containerRef, normalizeText]);
 
   const buildSnapshotPayload = useCallback((snapshot: SelectionExcerptSnapshot) => {
     const anchor = buildPdfSemanticAnchor({
@@ -841,7 +853,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     ...contributedExtraActions,
   ];
 
-  if (!enabled) return null;
+  if (!textSelectionEnabled) return null;
 
   const quickCardOriginText = quickCardState
     ? [
@@ -853,10 +865,12 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     : '';
 
   const showInlineDragChip = !isMobileLike && interopEnabled && hasDragSnapshot;
+  const moreLabel = t('pdf:toolbar.more', { defaultValue: '更多' });
+  const useExtraMenu = !isMobileLike && selectionKind === 'pdf' && Boolean(headerSlot || showInlineDragChip);
   const unifiedHeaderSlot =
     headerSlot || showInlineDragChip ? (
-      <div className="flex w-full flex-nowrap items-center justify-between gap-1.5 overflow-x-auto scrollbar-none">
-        <div className="flex shrink-0 flex-nowrap items-center gap-1">{headerSlot}</div>
+      <div className="flex w-full min-w-0 flex-nowrap items-center gap-1">
+        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none">{headerSlot}</div>
         {showInlineDragChip && (
           <DsButton
             variant="ghost"
@@ -868,7 +882,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
             title={t('pdf:interop.drag_excerpt')}
             aria-label={t('pdf:interop.drag_excerpt')}
             className={cn(
-              '!h-6 shrink-0 select-none gap-1 border border-border/35 bg-muted/40 !px-1.5',
+              'ds-pdf-selection-drag !h-6 shrink-0 select-none gap-1 border border-border/35 bg-muted/40 !px-1.5',
               'text-2xs text-muted-foreground',
               'cursor-grab hover:bg-muted hover:text-foreground active:cursor-grabbing',
             )}
@@ -876,6 +890,36 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
             <DotsSixVertical size={12} aria-hidden="true" />
             <span>{t('pdf:interop.drag_excerpt')}</span>
           </DsButton>
+        )}
+        {useExtraMenu && (
+          <AppMenu>
+            <AppMenuTrigger asChild>
+              <DsButton
+                variant="ghost"
+                size="icon"
+                iconOnly
+                className="shrink-0"
+                aria-label={moreLabel}
+                title={moreLabel}
+              >
+                <DotsThree size={18} weight="bold" />
+              </DsButton>
+            </AppMenuTrigger>
+            <AppMenuContent align="end" data-selection-toolbar aria-label={moreLabel}>
+              {allExtraActions.map((action) => (
+                <AppMenuItem
+                  key={action.key}
+                  icon={typeof action.icon === 'function' ? action.icon({ touchTarget: false }) : action.icon}
+                  onClick={() => {
+                    action.run(selection.selectedText);
+                    selection.clear();
+                  }}
+                >
+                  {action.label}
+                </AppMenuItem>
+              ))}
+            </AppMenuContent>
+          </AppMenu>
         )}
       </div>
     ) : undefined;
@@ -885,7 +929,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
       <SelectionToolbar
         selectedText={selection.selectedText}
         selectionRect={selection.selectionRect}
-        isVisible={toolbarVisible}
+        isVisible={enabled && toolbarVisible}
         containerRef={containerRef}
         onClear={selection.clear}
         onExplain={handleExplain}
@@ -894,7 +938,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
         onMakeCards={handleMakeCards}
         onAddToChat={handleAddToChat}
         onAddAsContext={undefined}
-        extraActions={allExtraActions}
+        extraActions={useExtraMenu ? [] : allExtraActions}
         headerSlot={unifiedHeaderSlot}
         dockAwayFromSelection={isMobileLike}
         hideUnavailableActions
@@ -904,6 +948,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
         ariaLabel={t('chatV2:selectionToolbar.ariaLabel')}
         className={cn(
           'z-30 max-w-[calc(100%-16px)]',
+          useExtraMenu && 'ds-pdf-selection-compact',
           unifiedHeaderSlot
             ? '[&>div]:flex-nowrap [&>div]:overflow-x-auto [&>div]:scrollbar-none'
             : isMobileLike ? 'ds-pdf__selection-grid' : 'flex-nowrap overflow-x-auto scrollbar-none',
@@ -914,6 +959,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
       {panelOpen && (
         <div
           ref={panelRef}
+          style={suspended ? { display: 'none' } : undefined}
           className={cn(
             'ds-pdf__selection-panel ui-rise-in border-border/35 bg-popover/95 backdrop-blur-md',
             isMobileLike && quickCardState && 'ds-pdf-mobile-card',
@@ -1202,7 +1248,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
         </div>
       )}
 
-      {appendFeedback && (
+      {!suspended && appendFeedback && (
         <div
           role="status"
           aria-live="polite"

@@ -33,7 +33,7 @@ import {
   isHiddenDraftSessionId,
   isHiddenDraftSessionMetadata,
   clearHiddenDraftSessionId,
-  clearHiddenDraftSessionMetadata,
+  DRAFT_SESSION_METADATA_KEY,
   isLocalDraftPlaceholder,
 } from './draftSession';
 import { getOrCreateHiddenDraftSession } from './ensureActiveChatSession';
@@ -120,6 +120,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
   const fallbackEarlyNewSessionIntentRef = useRef(false);
   const earlyNewSessionIntentRef = deps.earlyNewSessionIntentRef ?? fallbackEarlyNewSessionIntentRef;
 
+  const countRequest = useRef(0);
   const deleting = useRef(new Set<string>());
   useEffect(() => {
     const release = retainSessionListStore();
@@ -127,19 +128,22 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     const epoch = selectionEpochRef;
     return () => {
       epoch.current++;
+      countRequest.current++;
       pending.clear();
       release();
     };
   }, [selectionEpochRef]);
 
   const loadUngroupedCount = useCallback(async () => {
+    const request = ++countRequest.current;
     try {
       const count = await invoke<number>('chat_v2_count_sessions', {
         status: 'active',
         groupId: '',
       });
-      setUngroupedSessionCount(count);
+      if (request === countRequest.current) setUngroupedSessionCount(count);
     } catch (error) {
+      if (request !== countRequest.current) return;
       console.error('[ChatV2Page] Failed to load ungrouped count:', getErrorMessage(error));
     }
   }, [setUngroupedSessionCount]);
@@ -157,14 +161,13 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
 
     const promotion = (async () => {
       try {
-        const nextMetadata = clearHiddenDraftSessionMetadata(metadata);
         const promotedSession = await invoke<ChatSession>('chat_v2_update_session_settings', {
           sessionId,
-          settings: { metadata: nextMetadata ?? null },
+          settings: { metadataPatch: { [DRAFT_SESSION_METADATA_KEY]: null } },
         });
 
         sessionManager.get(sessionId)?.setState({
-          sessionMetadata: nextMetadata,
+          sessionMetadata: promotedSession.metadata ?? null,
         });
         clearHiddenDraftSessionId(draftScope, sessionId);
         if (keepActive && currentSessionIdRef.current === sessionId) {
@@ -434,15 +437,14 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     try {
       // Sidebar and page join one cached/in-flight list request. Counts are
       // independent: a failed count must not discard an otherwise usable list.
-      const [listResult, totalCount, ungroupedCount] = await Promise.allSettled([
+      const [listResult, totalCount] = await Promise.allSettled([
         useSessionListStore.getState().ensureLoaded(),
         invoke<number>('chat_v2_count_sessions', { status: 'active' }),
-        invoke<number>('chat_v2_count_sessions', { status: 'active', groupId: '' }),
+        loadUngroupedCount(),
       ]);
       if (listResult.status === 'rejected') throw listResult.reason;
       const allSessions = useSessionListStore.getState().sessions;
       if (totalCount.status === 'fulfilled') setTotalSessionCount(totalCount.value);
-      if (ungroupedCount.status === 'fulfilled') setUngroupedSessionCount(ungroupedCount.value);
 
       // 竞态保护：异步列表加载期间用户已主动切换会话或点击「新会话」时，绝不覆盖用户选择
       if (hasActiveUserChoice()) {
@@ -537,7 +539,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     setCurrentSessionId,
     setIsInitialLoading,
     setTotalSessionCount,
-    setUngroupedSessionCount,
+    loadUngroupedCount,
     t,
   ]);
 

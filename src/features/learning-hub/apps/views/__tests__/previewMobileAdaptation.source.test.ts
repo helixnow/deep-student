@@ -13,6 +13,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { parse } from 'postcss';
 
 const viewsDir = path.join(process.cwd(), 'src/features/learning-hub/apps/views');
 
@@ -23,25 +24,54 @@ function read(fileName: string): string {
 describe('UnifiedPreviewToolbar mobile adaptation', () => {
   const source = read('UnifiedPreviewToolbar.tsx');
 
-  it('hides the standalone zoom-reset button below md (action stays reachable via zoom menu)', () => {
-    const zoomResetButton = source.match(/<DsButton[^>]*onClick=\{onZoomReset\}[^>]*className="[^"]*max-md:hidden[^"]*"[^>]*\/?>|className="modern-viewer-icon-button max-md:hidden" onClick=\{onZoomReset\}/);
-    expect(zoomResetButton, 'zoom reset 按钮应带 max-md:hidden').not.toBeNull();
-    // 菜单内的重置项必须保留，作为移动端的等价入口
-    expect(source).toContain("<AppMenuItem disabled={zoomIsDefault} onClick={onZoomReset}>");
+  const css = parse(readFileSync('src/shared/styles/app.css', 'utf8'));
+  const scope = '.modern-viewer-toolbar-unified';
+
+  function styles(selector: string, query?: string) {
+    const declarations: Record<string, string> = {};
+    css.walkRules(`${scope} ${selector}`, (rule) => {
+      if (query && (rule.parent?.type !== 'atrule' || rule.parent.params !== query)) return;
+      rule.walkDecls(({ prop, value }) => { declarations[prop] = value; });
+    });
+    return declarations;
+  }
+
+  function expectCompactModes() {
+    for (const query of ['(width < 768px)', 'viewer-toolbar (width <= 520px)']) {
+      expect(styles('.modern-viewer-toolbar-inner', query)).toMatchObject({
+        '--viewer-full-display': 'none',
+        '--viewer-compact-display': 'inline',
+      });
+    }
+  }
+
+  it.each([
+    ['zoom', 'onZoomReset', 'resetDefault'],
+    ['font', 'onFontReset', 'resetFont'],
+  ])('folds the standalone %s reset into its menu in both compact modes', (_, callback, label) => {
+    expectCompactModes();
+    expect(styles('.modern-viewer-reset').display).toBe('var(--viewer-full-display, inline-flex)');
+    const button = source.split('<DsButton').find(tag => tag.split('>')[0].includes(`onClick={${callback}}`));
+    expect(button?.split('>')[0]).toContain('modern-viewer-reset');
+    const item = source.split('<AppMenuItem').find(tag => tag.split('>')[0].includes(`onClick={${callback}}`));
+    expect(item?.split('</AppMenuItem>')[0]).toContain(`previewToolbar.${label}`);
   });
 
-  it('hides the font-reset button below md', () => {
-    expect(source).toContain('className="modern-viewer-icon-button max-md:hidden" onClick={onFontReset}');
+  it('switches from the full slide label to an unbroken numeric readout', () => {
+    expectCompactModes();
+    expect(styles('.modern-viewer-slide-full').display).toBe('var(--viewer-full-display, inline)');
+    expect(styles('.modern-viewer-slide-compact').display).toBe('var(--viewer-compact-display, none)');
+    expect(styles('.modern-viewer-zoom-readout')['white-space']).toBe('nowrap');
+    expect(source).toContain('{slideNav.current + 1} / {slideNav.total}');
   });
 
-  it('renders a compact numeric slide readout below md and keeps the full label for md+', () => {
-    expect(source).toContain('max-md:hidden');
-    expect(source).toMatch(/md:hidden[^"]*"[^>]*aria-hidden="true"\s*>\s*\{slideNav\.current \+ 1\} \/ \{slideNav\.total\}/);
-  });
-
-  it('keeps coarse-pointer touch targets at >=44px on toolbar buttons', () => {
-    expect(source).toContain('[@media(pointer:coarse)]:[&_button]:min-h-11');
-    expect(source).toContain('[@media(pointer:coarse)]:[&_button]:min-w-11');
+  it('sizes every coarse-pointer button, including percentage triggers, in CSS alone', () => {
+    expect(source).not.toMatch(/max-md:!h-|pointer:coarse|min-[hw]-11/);
+    expect(source).toContain('modern-viewer-zoom-trigger');
+    expect(styles('button', '(pointer: coarse)')).toMatchObject({
+      'min-height': '44px',
+      'min-width': '44px',
+    });
   });
 });
 

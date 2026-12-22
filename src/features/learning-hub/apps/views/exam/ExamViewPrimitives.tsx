@@ -37,6 +37,7 @@ export interface PendingViewNavigation {
 }
 
 export interface PendingDraftNavigation {
+  sourceQuestionId: string | null;
   examId: string;
   proceed: () => void;
 }

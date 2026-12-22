@@ -92,7 +92,7 @@ it('docs.extractPagedTextFromBytes: pptx per slide behind presentation.pptx gate
     { type: 'content', title: '要点', bullets: ['甲'] },
   ] });
   const pages = await host.ctx.docs.extractPagedTextFromBytes('Deck.PPTX', deck);
-  expect(pages).toEqual(['<!-- Slide 1 -->\n\n**标题**\n\n1. 副标题', '<!-- Slide 2 -->\n\n**要点**\n\n1. 甲']);
+  expect(pages).toEqual(['<!-- Slide 1 -->\n\n**标题**\n\n副标题', '<!-- Slide 2 -->\n\n**要点**\n\n1. 甲']);
   expect(await host.invoke('parse_document_from_base64', { fileName: 'deck.pptx', base64Content: b64(deck) }))
     .toBe(pages!.join('\n\n'));
   const encrypted = zipPackage([['EncryptedPackage', 'secret']]);

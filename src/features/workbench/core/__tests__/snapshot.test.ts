@@ -38,6 +38,30 @@ afterEach(() => {
 });
 
 describe('sanitizeSnapshot — 白名单剥离', () => {
+  it('preserves the last unconstrained placement through a compact snapshot', async () => {
+    const frame = { x: 48, y: 48, w: 980, h: 660 };
+    const id = store().openWindow({ typeId: 'snap-app', initialFrame: frame });
+    store().setDesktopSize({ w: 767, h: 830 });
+    await flushSnapshot();
+    resetWindowStoreForTests({ w: 895, h: 760 });
+    const snapshot = await loadSnapshot();
+    store().hydrate(snapshot!.windows, {});
+    expect(store().windows[id].frame.w).toBeCloseTo(895);
+    store().setDesktopSize({ w: 1600, h: 900 });
+    expect(store().windows[id].frame).toEqual(frame);
+  });
+
+  it('rejects malformed optional placements including stray fields', () => {
+    const frame = { x: 52, y: 48, w: 1080, h: 720 };
+    const read = (preferredPlacement: unknown) => sanitizeSnapshot({
+      version: 1, windows: [{ ...makeWin({ id: 'a' }), preferredPlacement }],
+    })!.windows[0].preferredPlacement;
+    expect(read({ frame, desktop: { w: 0, h: 650 } })).toBeUndefined();
+    expect(read({ frame: { ...frame, x: Infinity }, desktop: { w: 850, h: 650 } })).toBeUndefined();
+    const desktop = { w: 1440, h: 900 };
+    expect(read({ frame, desktop: { ...desktop, injected: 1 }, payload: 'extra' })).toEqual({ frame, desktop });
+  });
+
   it('剥离窗口记录上的 lifecycle / payload / 未知注入字段', () => {
     const result = sanitizeSnapshot({
       version: 1,

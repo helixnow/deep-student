@@ -9,7 +9,8 @@ import { mobileRuntimePackages, packageLockHash, shippedNpmPackages } from './sh
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 // Electron copies this into resources/licenses/; Vite serves it to the frontend in development.
 const outputPath = path.join(repoRoot, 'resources', 'legal', 'THIRD_PARTY_NOTICES.txt');
-const legalFilePattern = /^(?:licen[cs]e|copying|notice|copyright)(?:$|[._-])/i;
+const legalFilePattern = /^(?:licen[cs]e|copying|notice|copyright)(?:$|[._-])|\.(?:licen[cs]e|notice)$/i;
+const officeKit = '@deepseek-ai/libreoffice-kit';
 
 function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
@@ -42,22 +43,13 @@ function readText(filePath) {
   return compactWhitespace(buffer.toString('utf8').replace(/\r\n/g, '\n').trim());
 }
 
-function legalFilesIn(directory, explicitFile, sourceBase = '') {
-  const candidates = new Set();
-  if (explicitFile) {
-    const resolvedExplicitFile = path.isAbsolute(explicitFile)
-      ? explicitFile
-      : path.resolve(directory, explicitFile);
-    if (fs.existsSync(resolvedExplicitFile)) candidates.add(resolvedExplicitFile);
-  }
-  if (fs.existsSync(directory)) {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      if (entry.isFile() && legalFilePattern.test(entry.name)) {
-        candidates.add(path.join(directory, entry.name));
-      }
-    }
-  }
-  return [...candidates]
+function legalFilesIn(directory, sourceBase = '', licenseTree = false) {
+  if (!fs.existsSync(directory)) return [];
+  // Only descend into explicitly declared license trees. A package's node_modules
+  // and its platform binaries are accounted for separately.
+  return fs.readdirSync(directory, { withFileTypes: true, recursive: licenseTree })
+    .filter(entry => entry.isFile() && (licenseTree || legalFilePattern.test(entry.name)))
+    .map(entry => path.join(entry.parentPath, entry.name))
     .sort()
     .map((filePath) => ({
       source: sourceBase
@@ -87,7 +79,15 @@ function npmLicense(manifest, lockedPackage) {
 
 const ASSET_LICENSE_SUBDIRS = new Map([
   ['pdfjs-dist', ['cmaps', 'iccs', 'standard_fonts', 'wasm']],
+  [officeKit, ['frame-forwarding', 'frame-forwarding/src', 'frame-forwarding/licenses']],
+  ['koffi', ['vendor/node-addon-api', 'vendor/node-api-headers']],
 ]);
+
+/** Keep the checker and generator on the same package-specific license paths. */
+export function packageLegalFiles(directory, name, sourceBase = '') {
+  return ['', ...(ASSET_LICENSE_SUBDIRS.get(name) ?? [])].flatMap((subdir) =>
+    legalFilesIn(path.join(directory, subdir), sourceBase && path.posix.join(sourceBase, subdir), subdir.endsWith('/licenses')));
+}
 
 function appendUniqueLegalFiles(record, candidateFiles) {
   const knownTexts = new Set(record.legalFiles.map((item) => sha256(item.text)));
@@ -100,11 +100,37 @@ function appendUniqueLegalFiles(record, candidateFiles) {
   }
 }
 
+// Keyring 2.1.2 publishes one LICENSE.third-party.md per architecture. Within
+// each OS the crate lists and license bodies are identical. Keep one original
+// per OS so an offline macOS build also carries the Linux and Windows notices.
+const keyringNotices = new Map([
+  ['darwin-x64', 'darwin-arm64'],
+  ['linux-arm64-gnu', 'linux-x64-gnu'],
+  ['linux-arm64-musl', 'linux-x64-gnu'],
+  ['linux-x64-musl', 'linux-x64-gnu'],
+  ['win32-arm64-msvc', 'win32-x64-msvc'],
+]);
+
 function appendOverrideNotice(record, name, version) {
-  const overridePath = path.join(repoRoot, 'scripts', 'licenses', 'overrides', `${name.replaceAll('/', '__')}@${version}.txt`);
+  const prefix = '@napi-rs/keyring-';
+  const sibling = version === '2.1.2' && name.startsWith(prefix) && keyringNotices.get(name.slice(prefix.length));
+  const sourceName = sibling ? prefix + sibling : name;
+  const overridePath = path.join(repoRoot, 'scripts', 'licenses', 'overrides', `${sourceName.replaceAll('/', '__')}@${version}.txt`);
   if (!fs.existsSync(overridePath)) return;
   const text = readText(overridePath);
   if (text) {
+    if (sibling) {
+      const original = record.legalFiles.find(file => file.source.endsWith('/LICENSE.third-party.md'));
+      if (original) {
+        const body = text.slice(text.indexOf('## Crates'));
+        if (!original.text.endsWith(body)) throw new Error(`Different Keyring dependency notices for ${record.id}.`);
+        record.legalFiles = record.legalFiles.filter(file => file !== original);
+      }
+      record.legalFiles.push({
+        source: `npm/${record.id}/LICENSE.third-party.md`,
+        text: `The crates and license texts for ${record.id} are identical to those for ${sourceName}@${version}.`,
+      });
+    }
     appendUniqueLegalFiles(record, [{
       source: `scripts/licenses/overrides/${path.basename(overridePath)}`,
       text,
@@ -117,6 +143,7 @@ function appendOverrideNotice(record, name, version) {
 export function collectNpmRecords() {
   const { lock, shipped } = shippedNpmPackages(repoRoot);
   const records = new Map();
+  const kit = lock.packages[`node_modules/${officeKit}`];
 
   for (const packagePath of [...shipped.keys()].sort()) {
     const lockedPackage = lock.packages[packagePath];
@@ -126,13 +153,17 @@ export function collectNpmRecords() {
       if (lockedPackage.optional === true && lockedPackage.license) {
         const name = packagePath.split('node_modules/').at(-1);
         const version = lockedPackage.version || 'unknown';
-        records.set(`${name}@${version}`, {
+        const id = `${name}@${version}`;
+        if (records.has(id)) continue;
+        const record = {
           ecosystem: 'NPM',
-          id: `${name}@${version}`,
+          id,
           license: lockedPackage.license,
           repository: '',
           legalFiles: [],
-        });
+        };
+        appendOverrideNotice(record, name, version);
+        records.set(id, record);
         continue;
       }
       throw new Error(`Missing installed production package: ${packagePath}. Run npm ci first.`);
@@ -148,10 +179,7 @@ export function collectNpmRecords() {
       repository: repositoryUrl(manifest.repository),
       legalFiles: [],
     };
-    appendUniqueLegalFiles(record, legalFilesIn(packageDirectory, undefined, `npm/${id}`));
-    for (const subdir of ASSET_LICENSE_SUBDIRS.get(name) ?? []) {
-      appendUniqueLegalFiles(record, legalFilesIn(path.join(packageDirectory, subdir), undefined, `npm/${id}/${subdir}`));
-    }
+    appendUniqueLegalFiles(record, packageLegalFiles(packageDirectory, name, `npm/${id}`));
     appendOverrideNotice(record, name, version);
     if (record.license === 'UNKNOWN' && record.legalFiles.some((item) => /\bMIT License\b/i.test(item.text))) {
       record.license = 'MIT';
@@ -159,6 +187,13 @@ export function collectNpmRecords() {
     records.set(id, record);
   }
 
+  // The selected engine carries its complete licenses/ and sources/ trees. Point every
+  // platform at the same source notice, including optional packages absent on this host.
+  for (const [name, version] of Object.entries(kit?.optionalDependencies ?? {})) {
+    if (!name.startsWith(`${officeKit}-`)) continue;
+    const engine = records.get(`${name}@${version}`);
+    if (engine) appendOverrideNotice(engine, officeKit, kit.version);
+  }
   return [...records.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
@@ -250,7 +285,7 @@ function collectMobileRuntimeRecords() {
       legalFiles: [],
     };
     if (fs.existsSync(packageDirectory)) {
-      appendUniqueLegalFiles(record, legalFilesIn(packageDirectory, undefined, `mobile/${id}`));
+      appendUniqueLegalFiles(record, packageLegalFiles(packageDirectory, name, `mobile/${id}`));
     }
     appendOverrideNotice(record, name, version);
     records.set(id, record);
@@ -403,7 +438,7 @@ function render(records, npmLockHash, mobileLockHash, mplSourceAvailabilityNotic
     'license inventory.',
     ...(mplSourceAvailabilityNotice ? ['', mplSourceAvailabilityNotice] : []),
     '',
-    'Generated by: scripts/generate-third-party-notices.mjs',
+    'Generated by: scripts/licenses/generate-third-party-notices.mjs',
     `package-lock.json SHA256: ${npmLockHash}`,
     `mobile/package-lock.json SHA256: ${mobileLockHash}`,
     '',
@@ -452,7 +487,7 @@ function main() {
   const output = render(records, packageLockHash(npmLock), mobile.mobileLockHash, wasm.mplSourceAvailabilityNotice);
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, output, 'utf8');
-  console.log(`Wrote ${path.relative(repoRoot, outputPath)} (${records.length} components).`);
+  process.stdout.write(`Wrote ${path.relative(repoRoot, outputPath)} (${records.length} components).\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) main();

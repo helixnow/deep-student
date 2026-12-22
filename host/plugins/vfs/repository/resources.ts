@@ -1165,7 +1165,11 @@ export function getResourceSourceWithConn(
 ): { sourceId: string | null; sourceTable: string | null } | undefined {
   return database(() => {
     const row = conn.get<{ source_id: string | null; source_table: string | null }>(
-      'SELECT source_id, source_table FROM resources WHERE id = ?1',
+      `SELECT source_id, source_table FROM resources r WHERE id = ?1
+         AND (r.source_table NOT IN ('files', 'textbooks') OR EXISTS (
+           SELECT 1 FROM files f WHERE f.id = r.source_id AND f.status = 'active'
+             AND f.deleted_at IS NULL AND (f.resource_id IS NULL OR f.resource_id = r.id)
+         ))`,
       [resourceId],
     );
     return row === undefined
@@ -1175,3 +1179,22 @@ export function getResourceSourceWithConn(
 }
 
 export { getFolderWithConn };
+
+/**
+ * Only expand an already resolved PDF. One entry per page even when adjacent
+ * chunks overlap. The resource/unit and segment/unit indexes bound this lookup.
+ */
+export function searchPdfIndexPages(
+  conn: SqlExecutor, resourceId: string, query: string, limit: number,
+): Array<{ page: number; text: string }> {
+  return database(() => conn.all<{ page: number; text: string }>(
+    `SELECT u.unit_index + 1 AS page, u.text_content AS text
+       FROM vfs_index_units u
+      WHERE u.resource_id = ?1 AND u.unit_index >= 0
+        AND u.text_content LIKE ?2 ESCAPE '\\'
+        AND EXISTS (SELECT 1 FROM vfs_index_segments s
+                     WHERE s.unit_id = u.id AND s.content_text LIKE ?2 ESCAPE '\\')
+      ORDER BY u.unit_index LIMIT ?3`,
+    [resourceId, `%${escapeLikePattern(query)}%`, limit],
+  ));
+}

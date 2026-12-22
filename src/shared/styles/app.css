@@ -1309,21 +1309,47 @@ main {
   box-shadow: inset 0 1px 0 hsl(var(--foreground) / 0.06);
 }
 
-/* 工具栏分组容器：缩放组｜页码组｜字号组 */
-.modern-viewer-toolbar-group {
+/* 让查询容器的内容宽度等于可用宽度，内层负责留白和分组。 */
+.modern-viewer-toolbar-unified {
+  padding: 0;
+}
+
+.modern-viewer-toolbar-unified .modern-viewer-toolbar-inner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 8px;
+}
+
+.modern-viewer-toolbar-unified .modern-viewer-toolbar-group {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
-/* 缩放百分比触发按钮（点击弹出档位菜单） */
-.modern-viewer-zoom-trigger {
+.modern-viewer-toolbar-unified .modern-viewer-divider {
+  margin: 0;
+}
+
+.modern-viewer-toolbar-unified .modern-viewer-icon-button {
+  width: 28px;
+  height: 28px;
+}
+
+.modern-viewer-toolbar-unified .modern-viewer-zoom-readout {
+  white-space: nowrap;
+  min-width: 7ch;
+}
+
+/* 缩放与字号百分比共用菜单触发器。 */
+.modern-viewer-toolbar-unified .modern-viewer-zoom-trigger {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 52px;
-  height: 26px;
+  min-width: 60px;
+  height: 28px;
+  white-space: nowrap;
   padding: 0 8px;
   border: none;
   border-radius: 6px;
@@ -1359,72 +1385,104 @@ main {
   opacity: 1;
 }
 
-@media (pointer: coarse) {
-  .modern-viewer-zoom-trigger {
-    height: 36px;
-  }
-}
-
-/* app.css 晚于 tailwind utilities 加载，.modern-viewer-icon-button 的 display:inline-flex
-   会覆盖同特异度的 max-md:hidden；此处显式恢复窄视口与窄分屏容器下的重置按钮收起，
-   并在 <480px 下收紧间距/读数最小宽度，确保 360px 视口内缩放+字号双组 0 溢出 */
-@media (width < 768px) {
-  .modern-viewer-toolbar button[class*="max-md:hidden"] {
-    display: none;
-  }
-}
-
-@container viewer-toolbar (width <= 520px) {
-  .modern-viewer-toolbar button[class*="max-md:hidden"] {
-    display: none;
-  }
-}
-
+/* ImageViewer 的控件直接挂在外层，保留其原有窄屏间距。 */
 @media (width < 480px) {
-  .modern-viewer-toolbar {
+  .modern-viewer-toolbar:not(.modern-viewer-toolbar-unified) {
     gap: 2px;
     padding: 0 4px;
   }
 
-  .modern-viewer-toolbar-group {
-    gap: 1px;
-  }
-
-  .modern-viewer-divider {
+  .modern-viewer-toolbar > .modern-viewer-divider {
     margin: 0 1px;
   }
 
-  .modern-viewer-zoom-trigger {
-    min-width: 46px;
-    padding: 0 4px;
-  }
-
-  .modern-viewer-zoom-readout {
+  .modern-viewer-toolbar > .modern-viewer-zoom-readout {
     min-width: 2.5rem;
   }
 }
 
 @container viewer-toolbar (width < 480px) {
-  .modern-viewer-toolbar {
-    gap: 2px;
-    padding: 0 4px;
-  }
-
-  .modern-viewer-toolbar-group {
-    gap: 1px;
-  }
-
-  .modern-viewer-divider {
+  .modern-viewer-toolbar > .modern-viewer-divider {
     margin: 0 1px;
   }
 
-  .modern-viewer-zoom-trigger {
-    min-width: 46px;
-    padding: 0 4px;
+  .modern-viewer-toolbar > .modern-viewer-zoom-readout {
+    min-width: 2.5rem;
+  }
+}
+
+/* 先收纳独立重置、缩短页码，窄分屏和手机共用同一组显示规则。 */
+@media (width < 768px) {
+  .modern-viewer-toolbar-unified .modern-viewer-toolbar-inner {
+    --viewer-full-display: none;
+    --viewer-compact-display: inline;
+  }
+}
+
+@container viewer-toolbar (width <= 520px) {
+  .modern-viewer-toolbar-unified .modern-viewer-toolbar-inner {
+    --viewer-full-display: none;
+    --viewer-compact-display: inline;
+
+    gap: 4px;
+    padding-inline: 4px;
   }
 
-  .modern-viewer-zoom-readout {
-    min-width: 2.5rem;
+  .modern-viewer-toolbar-unified .modern-viewer-zoom-trigger {
+    min-width: 48px;
+    padding-inline: 4px;
+  }
+}
+
+@container viewer-toolbar (width < 360px) {
+  .modern-viewer-toolbar-unified .modern-viewer-divider {
+    display: none;
+  }
+
+  .modern-viewer-toolbar-unified .modern-viewer-zoom-trigger {
+    padding-inline: 0;
+  }
+
+  .modern-viewer-toolbar-unified .modern-viewer-zoom-readout {
+    font-size: 11px;
+  }
+}
+
+.modern-viewer-toolbar-unified .modern-viewer-reset {
+  display: var(--viewer-full-display, inline-flex);
+}
+
+.modern-viewer-toolbar-unified .modern-viewer-slide-full {
+  display: var(--viewer-full-display, inline);
+}
+
+.modern-viewer-toolbar-unified .modern-viewer-slide-compact {
+  display: var(--viewer-compact-display, none);
+}
+
+@media (pointer: coarse) {
+  .modern-viewer-toolbar-unified {
+    height: 48px;
+  }
+
+  .modern-viewer-toolbar-unified button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* 触屏完整双组比桌面更宽，提前收纳，避免刚越过 520px 时溢出。 */
+  @container viewer-toolbar (width <= 600px) {
+    .modern-viewer-toolbar-unified .modern-viewer-toolbar-inner {
+      --viewer-full-display: none;
+      --viewer-compact-display: inline;
+    }
+  }
+
+  /* 双组触屏再收纳缩放步进，菜单保留逐档操作。 */
+  @container viewer-toolbar (width < 448px) {
+    .modern-viewer-toolbar-unified .modern-viewer-zoom-collapsible > .modern-viewer-icon-button {
+      display: none;
+    }
   }
 }
 

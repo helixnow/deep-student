@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { ArrowCounterClockwise, BookOpen, CaretDown, ChatTeardropText, CircleNotch, Code, CornersIn, DotsThree, EyeSlash, GitDiff, ImageSquare, MagicWand, Microphone, PencilLine, Printer, Robot, TreeStructure, X } from '@phosphor-icons/react';
 import { editorViewCtx } from '@milkdown/kit/core';
+import { readCrepeLinkHref, resolveCrepeEditorView } from '@/components/crepe/crepeViewAccess';
 import { inlineSyncConfig } from '@milkdown/plugin-automd';
 import type { EditorState } from '@milkdown/prose/state';
 import type { CrepeFormattingState } from '@/components/crepe/formattingState';
@@ -35,11 +36,12 @@ import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useTauriDragAndDrop } from '@/hooks/useTauriDragAndDrop';
 import { SelectionToolbar, useTextSelection } from '@/shared/selection';
+import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
+import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { cn } from '@/utils/cn';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
-import { isMacOS, isMobilePlatform } from '@/utils/platform';
-import { openQuickAssistantWindow } from '@/quick-assistant/window';
+import { isMacOS } from '@/utils/platform';
 import { insertWikilink } from '@/components/crepe/plugins/wikilink/autocomplete';
 import { parseWorkbenchDragData, WB_RESOURCE_MIME } from '@/features/workbench/hooks/useDesktopDrop';
 import type { ContentSaveState } from '@/features/workbench/apps/content/contentDirtyRegistry';
@@ -54,9 +56,12 @@ import { isNotionEditing, subscribeEditingProfile } from '@/components/crepe/edi
 import { isReviewShortcut } from './aiReviewModel';
 import { resolveBannerSlots, type BannerId } from './bannerPriority';
 import { FindReplacePanel } from './components/FindReplacePanel';
+import { watchSelectionCounter, watchWorkbenchReadingAnchor } from './workbenchReadingAnchor';
 import { useMobileEditorViewport } from './useMobileEditorViewport';
 import { MobileEditorToolbar, type MobileEditorToolbarSelectionActions } from './components/MobileEditorToolbar';
 import { NoteActiveRecallBar } from './components/NoteActiveRecallBar';
+import { NoteSelectionCardDialog } from './components/NoteSelectionCardDialog';
+import { captureSelectionCard, insertSelectionCard, type SelectionCardDraft } from './inlineCards/selectionCard';
 import { NoteFloatingToc } from './components/NoteFloatingToc';
 import {
   isInlineCopilotShortcut,
@@ -81,7 +86,7 @@ import { consumeNotesHeadingTarget, NOTES_HEADING_TARGET_EVENT, notesHeadingTarg
 import { useNoteConflict, type NoteConflictAction } from './hooks/useNoteConflict';
 import { prefersReducedMotion, useNoteFocusMode } from './hooks/useNoteFocusMode';
 import { AUTO_SAVE_DEBOUNCE_MS, countNoteChars, fullMarkdownForReporting, useNoteSaveEngine } from './hooks/useNoteSaveEngine';
-import { emitNoteBlockAutoExcerpt, registerNoteBlockRevealHandler } from './inlineCards/noteBlockExcerptBridge';
+import { buildNoteBlockSemanticAnchor, emitNoteBlockAutoExcerpt, isNoteRevealHostVisible, registerNoteBlockRevealHandler } from './inlineCards/noteBlockExcerptBridge';
 import {
   dispatchCompanionPromptToChat,
   dispatchInlineCopilotIntent,
@@ -356,6 +361,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   const noteSelection = useTextSelection(selectionContainerRef);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const notesShellRef = useRef<HTMLDivElement>(null);
+  const selectionTargetSessionId = useSelectionTargetSessionId();
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
   const prevIsActiveRef = useRef(isActive);
@@ -1095,55 +1101,89 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     } catch { /* 编辑器未就绪 */ }
   }, [editorApi, effectiveReadOnly]);
 
+  const [qaDraft, setQaDraft] = useState<SelectionCardDraft | null>(null);
+  useEffect(() => { setQaDraft(null); }, [noteId, sourceMode]);
+
+  const handleSelectionQa = useCallback(() => {
+    if (!noteId || !editorApi || effectiveReadOnly || currentRenderedNoteRef.current !== noteId) return;
+    const view = editorApi.getCrepe()?.editor.ctx.get(editorViewCtx);
+    if (!view || view.isDestroyed) return;
+    const draft = captureSelectionCard(view, noteId);
+    if (!draft) return;
+    if (draft.identity === 'optional' && (!editorApi.ensureBlockIdentity || editorApi.isDocumentWindowed?.())) {
+      draft.identity = 'legacy';
+    }
+    setQaDraft(draft);
+  }, [noteId, editorApi, effectiveReadOnly, currentRenderedNoteRef]);
+
   const handleSelectionCloze = useCallback(() => {
     if (effectiveReadOnly) return;
     try {
       const view = editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
-      if (view && !view.isDestroyed) toggleClozeSelection(view);
+      if (!view || view.isDestroyed) return;
+      // Quoted excerpts are deliberately excluded from the inline scanner.
+      // Keep the source intact instead of creating an unsyncable cloze in it.
+      const { $from } = view.state.selection;
+      for (let level = 1; level <= $from.depth; level++) {
+        if ($from.node(level).type.name === 'blockquote') {
+          showGlobalNotification('info', t('notes:inlineCards.quoteHint'));
+          return;
+        }
+      }
+      toggleClozeSelection(view);
     } catch { /* 编辑器未就绪 */ }
+  }, [editorApi, effectiveReadOnly, t]);
+
+  const resolveSelectionBlockId = useCallback((): string | undefined => {
+    try {
+      const view = editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
+      if (!view || view.isDestroyed) return;
+      // In reading mode the DOM selection can differ from ProseMirror's
+      // last caret. Only cite a single block when both endpoints agree.
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed && selection.rangeCount) {
+        const range = selection.getRangeAt(0);
+        const root = (node: Node) => {
+          const el = node instanceof Element ? node : node.parentElement;
+          return view.dom.contains(el) ? el?.closest<HTMLElement>('[data-ds-block-id]') : undefined;
+        };
+        const first = root(range.startContainer);
+        if (first || effectiveReadOnly) {
+          return first && first === root(range.endContainer) ? first.dataset.dsBlockId : undefined;
+        }
+      }
+      const { $from, $to, empty } = view.state.selection;
+      if (empty || !$from.depth || !$to.depth || $from.before(1) !== $to.before(1)) return;
+      return $from.node(1).attrs.dsBlockId || undefined;
+    } catch { return; }
   }, [editorApi, effectiveReadOnly]);
 
-  const handleSelectionAddAsContext = useCallback((text: string) => {
+  const attachNoteSelection = useCallback(async (text: string, ask: boolean) => {
     if (!noteId) return;
     const heading = resolveSelectionHeading();
-    void import('@/features/chat/context/selectionRef').then(({ selectionToChat }) =>
-      selectionToChat({ text, source: { kind: 'note', sourceId: noteId, title: initialTitle ?? undefined, locator: heading ? `heading:${heading}` : undefined } }),
-    );
-  }, [noteId, initialTitle, resolveSelectionHeading]);
-
-  const handleSelectionAskAi = useCallback((text: string) => {
-    handleSelectionAddAsContext(text);
-    if (!isMobilePlatform()) {
-      void openQuickAssistantWindow().catch((error: unknown) => {
-        showGlobalNotification('error', getErrorMessage(error));
-      });
+    const blockId = resolveSelectionBlockId();
+    const anchor = buildNoteBlockSemanticAnchor({ noteId, blockId, headingPath: heading, noteTitle: initialTitle });
+    try {
+      const { selectionToChat, openChatSession } = await import('@/features/chat/context/selectionRef');
+      const result = await selectionToChat({ text, targetSessionId: selectionTargetSessionId, source: {
+        kind: 'note', sourceId: noteId, title: initialTitle ?? undefined,
+        locator: blockId ? `block:${blockId}` : heading ? `heading:${heading}` : undefined,
+        anchorUri: anchor && blockId ? serializeSemanticAnchor(anchor) : undefined,
+      } });
+      if (ask && result.success && result.sessionId && currentRenderedNoteRef.current === noteId) {
+        openChatSession(result.sessionId);
+      }
+    } catch (error) {
+      showGlobalNotification('error', getErrorMessage(error));
     }
-  }, [handleSelectionAddAsContext]);
+  }, [noteId, initialTitle, resolveSelectionHeading, resolveSelectionBlockId, selectionTargetSessionId, currentRenderedNoteRef]);
+
+  const handleSelectionAddAsContext = useCallback((text: string) => void attachNoteSelection(text, false), [attachNoteSelection]);
+  const handleSelectionAskAi = useCallback((text: string) => void attachNoteSelection(text, true), [attachNoteSelection]);
 
   const handleSelectionExcerptToMindmap = useCallback((text: string) => {
     if (!noteId || !text.trim()) return;
-    let blockId: string | undefined;
-    try {
-      const view = editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
-      if (view && !view.isDestroyed) {
-        const { $from } = view.state.selection;
-        for (let depth = $from.depth; depth >= 1; depth -= 1) {
-          const attrs = $from.node(depth).attrs as Record<string, unknown> | undefined;
-          const attrId = attrs?.dsBlockId ?? attrs?.blockId;
-          if (typeof attrId === 'string' && attrId.trim()) {
-            blockId = attrId.trim();
-            break;
-          }
-        }
-        if (!blockId) {
-          const domPos = view.domAtPos($from.pos);
-          const el = domPos.node instanceof Element ? domPos.node : domPos.node.parentElement;
-          const host = el?.closest('[data-ds-block-id], [data-block-id]');
-          const domId = host?.getAttribute('data-ds-block-id') ?? host?.getAttribute('data-block-id');
-          if (domId?.trim()) blockId = domId.trim();
-        }
-      }
-    } catch { /* 编辑器未就绪 */ }
+    const blockId = resolveSelectionBlockId();
     const hasActiveMindmap = Boolean(getAppKernel()?.dnd?.hasAutoExcerptListeners?.());
     const payload = emitNoteBlockAutoExcerpt({ noteId, blockId, noteTitle: initialTitle ?? undefined, headingPath: resolveSelectionHeading() ?? undefined, markdownText: text });
     if (!payload) { showGlobalNotification('error', t('notes:selection.excerptToMindmapFailed', '摘录失败：当前笔记未就绪')); return; }
@@ -1152,7 +1192,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       return;
     }
     showGlobalNotification('success', t('notes:selection.excerptToMindmapSent', '已发送摘录到思维导图'));
-  }, [editorApi, noteId, initialTitle, resolveSelectionHeading, t]);
+  }, [noteId, initialTitle, resolveSelectionBlockId, resolveSelectionHeading, t]);
 
   const resolveCurrentSelectedText = useCallback((): string => {
     if (getMobileToolbarOwner() !== mobileToolbarInstanceId || currentRenderedNoteRef.current !== noteId
@@ -1388,6 +1428,12 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         run: () => editorApi?.openBlockMenuAtSelection?.(),
       });
       actions.push({
+        key: 'create-qa',
+        label: t('notes:inlineCards.createQa'),
+        icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="7" width="18" height="14" rx="3"/><path d="M6 3h12m-6 8v6m-3-3h6"/></svg>',
+        run: handleSelectionQa,
+      });
+      actions.push({
         key: 'recall',
         label: t('notes:selection.recall', '遮住自测'),
         icon: '<svg viewBox="0 0 24 24" fill="none"><path d="M3 4l18 16M8 6C5 7 3 10 2 12c4 6 9 7 14 5M11 5c5 0 9 3 11 7l-3 3" stroke="currentColor" stroke-width="2"/></svg>',
@@ -1406,7 +1452,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       { key: 'excerpt-to-mindmap', label: t('notes:selection.excerptToMindmap', '摘录到导图'), icon: EXCERPT_TO_MINDMAP_ICON, run: handleSelectionExcerptToMindmap },
     );
     return actions;
-  }, [noteId, editorApi, blockType, activateAuxiliaryBar, effectiveReadOnly, resolveSelectionEditorState, handleSelectionHighlight, handleSelectionCloze, openInlineCopilot, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap, t]);
+  }, [noteId, editorApi, blockType, activateAuxiliaryBar, effectiveReadOnly, resolveSelectionEditorState, handleSelectionHighlight, handleSelectionCloze, handleSelectionQa, openInlineCopilot, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap, t]);
 
   const hasMobileSelection = selectedCharCount > 0 || Boolean(noteSelection.isVisible && noteSelection.selectedText.trim());
   const mobileSelectionActions = useMemo<MobileEditorToolbarSelectionActions | undefined>(() => {
@@ -1414,6 +1460,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     return {
       onHighlight: handleSelectionHighlight,
       onCloze: handleSelectionCloze,
+      onCreateQa: handleSelectionQa,
       onRecall: () => activateAuxiliaryBar('activeRecall'),
       onAskAi: () => {
         const text = resolveCurrentSelectedText();
@@ -1428,7 +1475,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         if (text) handleSelectionExcerptToMindmap(text);
       },
     };
-  }, [activateAuxiliaryBar, noteId, handleSelectionHighlight, handleSelectionCloze, resolveCurrentSelectedText, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap]);
+  }, [activateAuxiliaryBar, noteId, handleSelectionHighlight, handleSelectionCloze, handleSelectionQa, resolveCurrentSelectedText, handleSelectionAskAi, handleSelectionAddAsContext, handleSelectionExcerptToMindmap]);
 
   // ── 原位 AI 微指令、主动回忆遮罩、课堂录音与双链光标插入监听 ──
   useEffect(() => {
@@ -1645,9 +1692,23 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   useEffect(() => {
     if (!editorApi || !noteId) return;
+    const isVisible = () => isNoteRevealHostVisible(notesShellRef.current);
     return registerNoteBlockRevealHandler({
       noteId,
+      scopeId: notesShellRef.current?.closest('[data-wb-window-id]')?.getAttribute('data-wb-window-id')
+        ?? (selectionTargetSessionId ? 'chat-attachment-panel' : undefined),
       isFocused: () => Boolean(typeof document !== 'undefined' && document.activeElement && notesShellRef.current?.contains(document.activeElement)),
+      isVisible,
+      activateHost: async (signal) => {
+        const owner = notesShellRef.current?.closest<HTMLElement>('[data-wb-window-id]');
+        const windowId = owner?.dataset.wbWindowId;
+        if (windowId && !owner.hasAttribute('data-focused')) {
+          const { useWindowStore } = await import('@/features/workbench');
+          if (signal?.aborted || !isVisible() || !owner.contains(notesShellRef.current)) return false;
+          if (!owner.hasAttribute('data-focused')) useWindowStore.getState().focusWindow(windowId);
+        }
+        return true;
+      },
       materializeFullDocument: () => (editorApi as FullDocumentSearchApi).materializeFullDocument?.(),
       focusBlock: (blockId) => {
         explicitNavAtRef.current = Date.now();
@@ -1671,7 +1732,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         scrollViewportRef.current?.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
       },
     });
-  }, [editorApi, noteId]);
+  }, [editorApi, noteId, selectionTargetSessionId]);
 
   useEffect(() => {
     const handleCreateFromWikilink = (event: Event) => {
@@ -2079,6 +2140,19 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     return true;
   }, []);
 
+  useEffect(() => {
+    const viewport = scrollViewportRef.current;
+    if (!viewport || !acrWindowId || !isActive || !editorApi || isFindReplaceOpen || sourceMode) return;
+    return watchWorkbenchReadingAnchor(viewport, isComposingRef);
+  }, [acrWindowId, isActive, editorApi, isFindReplaceOpen, sourceMode, noteId, isComposingRef]);
+
+  useEffect(() => {
+    const viewport = scrollViewportRef.current;
+    const counter = notesShellRef.current?.querySelector<HTMLElement>('.notes-selection-counter');
+    if (!acrWindowId || !isActive || !viewport || !counter) return;
+    return watchSelectionCounter(viewport, counter);
+  }, [acrWindowId, isActive, selectedCharCount, sourceMode, activeRecallOpen, isFindReplaceOpen, noteId]);
+
   // Android adjustResize can leave the selection underneath a fixed toolbar after
   // rotation. Scroll the editor viewport only, not the whole app or its drawers.
   useEffect(() => {
@@ -2298,7 +2372,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
       const target = event.target as HTMLElement | null;
       const anchor = target?.closest<HTMLAnchorElement>('a[href]');
       if (!anchor) return;
-      const href = anchor.getAttribute('href');
+      const href = readCrepeLinkHref(anchor, resolveCrepeEditorView(editorApi?.getCrepe?.()));
       if (!isPdfCitationHref(href)) return;
 
       const currentNoteId = save.noteIdRef.current;
@@ -2318,7 +2392,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
     shell.addEventListener('click', onCaptureClick, true);
     return () => shell.removeEventListener('click', onCaptureClick, true);
-  }, [acrWindowId, save.noteIdRef]);
+  }, [acrWindowId, save.noteIdRef, editorApi]);
 
   const handleViewportScroll = useCallback(() => {
     const viewport = scrollViewportRef.current;
@@ -3256,6 +3330,18 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
               windowId={acrWindowId}
             />
           </React.Suspense>
+        )}
+
+        {qaDraft && qaDraft.noteId === noteId && !sourceMode && editorApi && (
+          <NoteSelectionCardDialog draft={qaDraft} onClose={() => setQaDraft(null)}
+            onSubmit={async (text, links, upgrade) => {
+              if (effectiveReadOnly || currentRenderedNoteRef.current !== noteId) return false;
+              if (!await insertSelectionCard(editorApi, qaDraft, text, links, upgrade)) return false;
+              // The usual save path owns card sync. An insertion alone never
+              // claims persistence or enrollment before the host confirms it.
+              void save.flushNoteDraft(noteId).catch(error => showGlobalNotification('error', getErrorMessage(error)));
+              return true;
+            }} />
         )}
 
         <MobileEditorToolbar

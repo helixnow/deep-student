@@ -165,6 +165,8 @@ export interface SprintLauncherSnapshot {
   config: ExamHorizonConfig | null;
   readiness: ExamReadinessSnapshot | null;
   loadingReadiness: boolean;
+  /** True if a plan exists but its persistent budget could not be verified. */
+  configUnavailable?: boolean;
 }
 
 export const SPRINT_BUDGET_PRESETS = [10, 15, 25, 40] as const;

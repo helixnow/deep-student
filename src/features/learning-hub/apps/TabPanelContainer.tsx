@@ -7,7 +7,7 @@
  * 支持分屏模式：当 splitView 不为 null 时，左右双面板布局。
  */
 
-import React, { lazy, Suspense, useCallback, useRef } from 'react';
+import React, { lazy, Suspense, useCallback, useRef, useState } from 'react';
 import { CircleNotch, X, SidebarSimple, DotsSixVertical } from '@phosphor-icons/react';
 import { PanelGroup, Panel, PanelResizeHandle } from 'react-resizable-panels';
 import { cn } from '@/lib/utils';
@@ -25,12 +25,23 @@ const UnifiedAppPanel = lazy(() => import('./UnifiedAppPanel').then(m => ({ defa
  * 重建，状态由各自 store/后端持久化兜底）。
  */
 const MAX_KEEPALIVE_TABS = 5;
+const SPLIT_HANDLE_WIDTH = '0.375rem';
 
 // ============================================================================
 // 类型定义
 // ============================================================================
 
-export interface TabPanelContainerProps {
+interface ReaderHost {
+  focusScopeId?: string;
+  mindmapHostWindowId?: string;
+  pdfToolbarVariant?: 'reader' | 'preview';
+  managedClose?: boolean;
+  /** The conversation already owns a split control. Keep both panes under the same parent. */
+  inlineComparison?: boolean;
+  onPaneFocus?: (tabId: string) => void;
+}
+
+export interface TabPanelContainerProps extends ReaderHost {
   tabs: OpenTab[];
   activeTabId: string | null;
   splitView?: SplitViewState | null;
@@ -59,7 +70,9 @@ const PanelLoading: React.FC<{ label?: string }> = ({ label }) => (
 // 单个保活面板（memo：切换标签时不重渲染其余隐藏面板）
 // ============================================================================
 
-interface TabPanelItemProps {
+interface TabPanelItemProps extends ReaderHost {
+  dragging?: boolean;
+  comparisonSide?: 'left' | 'right';
   tab: OpenTab;
   visible: boolean;
   interactive: boolean;
@@ -75,7 +88,8 @@ interface TabPanelItemProps {
  * 重渲染。抽成 memo 组件 + 稳定回调后，切换只重渲染显隐状态变化的两个面板。
  */
 const TabPanelItem = React.memo<TabPanelItemProps>(({
-  tab, visible, interactive, reloadNonce, loadingLabel, onClose, onTitleChange,
+  tab, visible, interactive, dragging, reloadNonce, loadingLabel, onClose, onTitleChange,
+  focusScopeId, mindmapHostWindowId, pdfToolbarVariant, managedClose, comparisonSide, onPaneFocus, inlineComparison,
 }) => {
   const handleClose = useCallback(() => onClose(tab.tabId), [onClose, tab.tabId]);
   const handleTitleChange = useCallback(
@@ -85,11 +99,20 @@ const TabPanelItem = React.memo<TabPanelItemProps>(({
 
   return (
     <div
+      onPointerDownCapture={comparisonSide ? () => onPaneFocus?.(tab.tabId) : undefined}
+      onFocusCapture={comparisonSide ? () => onPaneFocus?.(tab.tabId) : undefined}
       className={cn(
-        'absolute inset-0 min-h-0 flex-col',
+        'absolute inset-y-0 min-h-0 min-w-0 flex-col',
+        'inset-x-0',
+        dragging && 'pointer-events-none',
+        comparisonSide === 'left' && 'col-start-1 col-end-2',
+        comparisonSide === 'right' && 'col-start-3 col-end-4',
+        comparisonSide && !inlineComparison && 'overflow-hidden',
+        comparisonSide === 'left' && inlineComparison && 'border-r border-border',
         // ui-rise-in：切换标签时重新挂类，内容轻量升入（与 ExamContentView 视图切换
         // 同一动效词汇；reduced-motion 由 ui-motion.css 统一降级）
-        visible ? 'flex ui-rise-in' : 'hidden',
+        visible ? 'flex' : 'hidden',
+        visible && !inlineComparison && 'ui-rise-in',
       )}
     >
       <Suspense fallback={<PanelLoading label={loadingLabel} />}>
@@ -97,7 +120,11 @@ const TabPanelItem = React.memo<TabPanelItemProps>(({
           type={tab.type}
           resourceId={tab.resourceId}
           dstuPath={tab.dstuPath}
-          onClose={handleClose}
+          title={tab.title}
+          onClose={managedClose ? undefined : handleClose}
+          focusScopeId={focusScopeId}
+          hostWindowId={tab.type === 'mindmap' ? mindmapHostWindowId : undefined}
+          pdfToolbarVariant={pdfToolbarVariant}
           onTitleChange={handleTitleChange}
           isActive={interactive}
           focusOnActive={interactive}
@@ -117,12 +144,16 @@ TabPanelItem.displayName = 'TabPanelItem';
 
 export const TabPanelContainer: React.FC<TabPanelContainerProps> = ({
   tabs, activeTabId, splitView, onClose, onTitleChange, onCloseSplitView, tabReloadKeys, isSurfaceActive = true, className,
+  focusScopeId, mindmapHostWindowId, pdfToolbarVariant, managedClose, inlineComparison, onPaneFocus,
 }) => {
   // 同时加载 learningHub 命名空间（分屏标题使用 learningHub:splitView.title）
   const { t } = useTranslation(['common', 'learningHub']);
 
   const handleClose = useCallback((tabId: string) => onClose(tabId), [onClose]);
   const handleTitleChange = useCallback((tabId: string, title: string) => onTitleChange(tabId, title), [onTitleChange]);
+
+  const [layout, setLayout] = useState([50, 50]);
+  const [dragging, setDragging] = useState(false);
 
   // LRU 记录：tabId → 最近活跃序号（数值越大越新）
   const lruRef = useRef<Map<string, number>>(new Map());
@@ -157,6 +188,7 @@ export const TabPanelContainer: React.FC<TabPanelContainerProps> = ({
   }
 
   // 渲染单个 tab 面板内容（保活逻辑，见 TabPanelItem）
+  const resizable = splitView && !inlineComparison;
   const loadingLabel = t('loading');
   const renderTabPanel = (tab: OpenTab, visible: boolean) => (
     <TabPanelItem
@@ -164,6 +196,16 @@ export const TabPanelContainer: React.FC<TabPanelContainerProps> = ({
       tab={tab}
       visible={visible}
       interactive={visible && isSurfaceActive}
+      dragging={Boolean(visible && resizable && dragging)}
+      focusScopeId={focusScopeId}
+      mindmapHostWindowId={mindmapHostWindowId}
+      pdfToolbarVariant={pdfToolbarVariant}
+      managedClose={managedClose}
+      inlineComparison={inlineComparison}
+      onPaneFocus={onPaneFocus}
+      comparisonSide={splitView && visible
+        ? (tab.tabId === splitView.rightTabId ? 'right' : 'left')
+        : undefined}
       reloadNonce={tabReloadKeys?.[tab.tabId] ?? 0}
       loadingLabel={loadingLabel}
       onClose={handleClose}
@@ -171,46 +213,36 @@ export const TabPanelContainer: React.FC<TabPanelContainerProps> = ({
     />
   );
 
-  // ★ F7 修复：普通模式与分屏模式共用同一棵 PanelGroup 树。
-  // 之前两种模式返回不同的根结构（div vs PanelGroup），开/关分屏会让
-  // 所有保活 tab 卸载重建——编辑器光标/撤销历史/滚动位置全部丢失，
-  // 未保存草稿也要依赖卸载兜底保存。现在仅被分屏的那个 tab 移动容器，
-  // 其余 tab 实例完全保留。
-  const rightTab = splitView ? tabs.find(t => t.tabId === splitView.rightTabId) : undefined;
+  // 所有保活标签始终是同一网格下的直接子节点。PanelGroup 只管理分隔条与比例，
+  // 两侧按相同的剩余宽度分配 fr，拖动或恢复比例时无需移动编辑器。
+  const columns = inlineComparison ? '1fr 0 1fr' : `${layout[0]}fr ${SPLIT_HANDLE_WIDTH} ${layout[1]}fr`;
 
   return (
-    <PanelGroup
-      direction="horizontal"
-      autoSaveId="learning-hub-split-view"
-      className={cn('h-full min-h-0 overflow-hidden', className)}
+    <div
+      className={cn('relative grid h-full min-h-0 overflow-hidden', className)}
+      style={{ gridTemplateColumns: splitView ? columns : undefined }}
     >
-      {/* 左侧面板：普通模式下占满全宽 */}
-      <Panel defaultSize={splitView ? 50 : 100} minSize={25} id="split-left" order={1}>
-        <div className="relative h-full min-h-0 overflow-hidden">
-          {/* ★ Y3 修复：右侧分屏 tab 不在左侧重复渲染。
-              之前左侧 map 中包含右侧 tab 的隐藏实例，导致同一资源双实例
-              （重复加载、重复事件监听、编辑器互相干扰） */}
-          {/* ★ M3：超出 LRU 保活上限的 tab 直接卸载，不再隐藏驻留 */}
-          {tabs
-            .filter(tab => !splitView || tab.tabId !== splitView.rightTabId)
-            .filter(tab => keepAliveIds.has(tab.tabId) || tab.tabId === activeTabId)
-            .map(tab => renderTabPanel(tab, tab.tabId === activeTabId))}
-        </div>
-      </Panel>
-
-      {splitView && (
-        <>
+      {resizable && (
+        <PanelGroup
+          direction="horizontal"
+          autoSaveId="learning-hub-split-view"
+          onLayout={setLayout}
+          className="absolute inset-0"
+        >
+          <Panel defaultSize={50} minSize={25} id="split-left" order={1} />
           {/* 分隔条 — 仅桌面分支（≥768）可达；触屏热区不用 Resizable.tsx 的 ::after 范式：
               react-resizable-panels 在 document 层用 getBoundingClientRect + hitAreaMargins
               做命中检测，伪元素不参与。coarse 19px：6px 可视宽 + 2×19 = 44px 热区 */}
           <PanelResizeHandle
+            onDragging={setDragging}
             hitAreaMargins={{ coarse: 19, fine: 5 }}
-            className="w-1.5 bg-border/50 hover:bg-primary/30 active:bg-primary/50 transition-colors flex items-center justify-center group"
+            style={{ width: SPLIT_HANDLE_WIDTH }}
+            className="relative z-10 bg-border/50 hover:bg-primary/30 active:bg-primary/50 transition-colors flex items-center justify-center group"
           >
             <DotsSixVertical size={12} className="text-muted-foreground/40 group-hover:text-muted-foreground transition-colors" />
           </PanelResizeHandle>
 
-          {/* 右侧面板：分屏 tab */}
+          {/* 右侧面板只承载分屏控件 */}
           <Panel defaultSize={50} minSize={25} id="split-right" order={2}>
             <div className="relative h-full min-h-0 overflow-hidden">
               {/* 右侧面板顶部关闭按钮 */}
@@ -230,15 +262,17 @@ export const TabPanelContainer: React.FC<TabPanelContainerProps> = ({
                   <X size={14} />
                 </button>
               </div>
-              {rightTab ? renderTabPanel(rightTab, true) : (
+              {!openTabIds.has(splitView.rightTabId) && (
                 <div className="flex items-center justify-center h-full text-muted-foreground text-sm">
                   {t('learningHub:splitView.empty')}
                 </div>
               )}
             </div>
           </Panel>
-        </>
+        </PanelGroup>
       )}
-    </PanelGroup>
+      {tabs.filter(tab => keepAliveIds.has(tab.tabId)).map(tab =>
+        renderTabPanel(tab, tab.tabId === activeTabId || tab.tabId === splitView?.rightTabId))}
+    </div>
   );
 };

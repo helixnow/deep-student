@@ -111,6 +111,7 @@ vi.mock('@/dstu/adapters/notesDstuAdapter', () => ({
 vi.mock('@/features/chat/context/selectionRef', () => ({
   selectionToChat: (...args: unknown[]) => mocks.selectionToChatMock(...args),
   createSelectionRef: mocks.createSelectionRef,
+  openChatSession: vi.fn(),
 }));
 
 vi.mock('@/features/chat', async () => ({

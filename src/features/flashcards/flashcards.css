@@ -438,29 +438,9 @@
 .wb-fc-card-accessory {
   flex-shrink: 0;
   max-width: 100%;
-  padding: 4px;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
+  min-width: 0;
+  padding-block-start: 4px;
   animation: wb-fc-fade-up 180ms var(--wb-ease-out, cubic-bezier(0.16, 1, 0.3, 1));
-}
-
-.wb-fc-card-accessory .wb-fc-media-chip {
-  font-variant-numeric: tabular-nums;
-  color: hsl(var(--primary));
-  background: hsl(var(--popover) / 92%);
-  box-shadow: 0 1px 2px hsl(var(--foreground) / 6%), 0 4px 12px hsl(var(--foreground) / 8%);
-  backdrop-filter: var(--composer-panel-backdrop-filter, none);
-}
-
-.wb-fc-undo-nudge .wb-fc-media-chip {
-  flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
-  color: hsl(var(--primary));
-}
-
-.wb-fc-card-accessory .wb-fc-media-chip:hover,
-.wb-fc-undo-nudge .wb-fc-media-chip:hover {
-  background: hsl(var(--primary) / 10%);
 }
 
 /* 翻面动画：内容已同步切换，动画呈现后半程翻转（-90° → 0°）。

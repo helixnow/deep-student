@@ -65,7 +65,10 @@ vi.mock('@/services/ankiApiAdapter', () => ({
 
 vi.mock('@/features/flashcards', () => ({
   emitFlashcardsChanged: (...args: unknown[]) => mocks.emitFlashcardsChanged(...args),
-  requestFlashcardsDueRefresh: (...args: unknown[]) => mocks.requestFlashcardsDueRefresh(...args),
+}));
+
+vi.mock('@/events/flashcards', () => ({
+  requestFlashcardsDueRefresh: mocks.requestFlashcardsDueRefresh,
 }));
 
 vi.mock('@/shared/workbenchHost', () => ({
@@ -153,6 +156,42 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     useBrowserSessionStore.getState().reset();
   });
 
+  it('keeps separate host deduplication scopes for two distinct source passages', async () => {
+    for (const prefix of ['乙组', '乙组', '甲组']) {
+      await createBrowserFlashcardAndEnqueue({
+        selectionText: '同一句', pageUrl: 'https://example.org/lesson', prefix, suffix: '记录数据。',
+      });
+    }
+    const [first, retry, second] = mocks.saveAnkiCards.mock.calls.map(args => args[0]);
+    expect(first.documentId).toBe(retry.documentId);
+    expect(first.cards[0].id).toBe(retry.cards[0].id);
+    expect(first.documentId).not.toBe(second.documentId);
+    expect(first.cards[0].fields.SourceUrl).not.toBe(second.cards[0].fields.SourceUrl);
+  });
+
+  it('keeps a preformatted example intact and honors page-only captures', async () => {
+    const semanticMarkdown = '```\nfor v in values:\n    print(v)\n```';
+    const pageUrl = 'https://example.org/lesson';
+    await createBrowserFlashcardAndEnqueue({ pageUrl, semanticMarkdown, pageOnly: true });
+    const saved = mocks.saveAnkiCards.mock.calls[0][0].cards[0];
+    expect(saved.back).toBe(semanticMarkdown);
+    expect(saved.fields.SourceUrl).toBe(pageUrl);
+    await saveBrowserExcerptAsNote({ pageUrl, semanticMarkdown, pageOnly: true });
+    expect(mocks.saveTextAsNoteAndNotify.mock.calls[0][0].content).toContain(semanticMarkdown);
+  });
+
+  it('saves a long excerpt even when text fragments exceed the locator budget', async () => {
+    const input = { selectionText: '热'.repeat(54), pageUrl: 'https://example.com/test-page.html' };
+    expect(await saveBrowserExcerptAsNote(input)).toMatchObject({ ok: true });
+    const content = mocks.saveTextAsNoteAndNotify.mock.calls[0][0].content;
+    expect(content).toContain(input.selectionText);
+    expect(content).toContain('[打开原网页](' + input.pageUrl + ')');
+    expect(await createBrowserFlashcardAndEnqueue(input)).toMatchObject({ ok: true });
+    const card = mocks.saveAnkiCards.mock.calls[0][0].cards[0];
+    expect(card.back).toBe(input.selectionText);
+    expect(card.fields.SourceUrl).toBe(input.pageUrl);
+  });
+
   it('persists note screenshots via NotesAPI.saveAsset into notes_assets/... and escapes bracketed titles (P1-4)', async () => {
     expect(escapeMarkdownLinkLabel('[2401.12345] Attention\nIs All You Need')).toBe(
       '\\[2401.12345\\] Attention Is All You Need',
@@ -200,7 +239,8 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     expect(mocks.notify).toHaveBeenCalledWith('error', expect.any(String));
   });
 
-  it('executes two-step save_anki_cards -> fsrs_enqueue_cards and preserves persisted card image if step 2 fails (P1-4)', async () => {
+  it('saves the image and confirms a resolved enqueue even with no new queue entries', async () => {
+    mocks.invoke.mockResolvedValueOnce({ enqueued: 0 });
     const res = await createBrowserFlashcardAndEnqueue({
       semanticMarkdown: '微积分基本定理\n$$\\int_a^b f(x)\\,dx = F(b) - F(a)$$',
       imageDataUrl: 'data:image/png;base64,QUFCQg==',
@@ -208,8 +248,12 @@ describe('browserStudyActions Wave 3 real study closures', () => {
       pageTitle: '微积分讲义',
     });
 
-    expect(res).toEqual({ ok: true, cardIds: ['anki_card_88'] });
+    expect(res).toEqual({
+      ok: true, persisted: true, queued: true, cardIds: ['anki_card_88'],
+      savedCardIds: ['anki_card_88'], unconfirmedCardIds: [],
+    });
     expect(mocks.saveAnkiCards).toHaveBeenCalledTimes(1);
+    expect(mocks.saveAnkiCards.mock.calls[0][0].options.max_cards_per_mistake).toBe(1);
     const savedCard = mocks.saveAnkiCards.mock.calls[0][0].cards[0];
     expect(savedCard.images).toEqual(['vfs://img_asset_101']);
     expect(savedCard.fields._source_origin).toBe('browser_capture');
@@ -221,28 +265,141 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(1);
     expect(mocks.emitFlashcardsChanged).toHaveBeenCalledWith('browser-capture');
 
-    // Step 2 enqueue fails AFTER card is already persisted -> MUST NOT delete vfs://img_asset_101
-    mocks.vfsDelete.mockClear();
-    mocks.invoke.mockRejectedValueOnce(new Error('enqueue queue busy'));
-    const failedStep2 = await createBrowserFlashcardAndEnqueue({
-      semanticMarkdown: '微积分基本定理\n$$\\int_a^b f(x)\\,dx = F(b) - F(a)$$',
-      imageDataUrl: 'data:image/png;base64,QUFCQg==',
-      pageUrl: 'https://example.edu/calculus/ftc',
-      pageTitle: '微积分讲义',
-    });
-    expect(failedStep2.ok).toBe(false);
+    expect(mocks.notify).toHaveBeenCalledWith('success', expect.any(String), undefined,
+      expect.objectContaining({ replaceKey: 'flashcard-queue:anki_card_88' }));
     expect(mocks.vfsDelete).not.toHaveBeenCalled();
+  });
 
-    // Step 1 saveAnkiCards fails BEFORE card is persisted -> MUST clean up orphan VFS image
+  const capture = {
+    semanticMarkdown: '微积分基本定理',
+    imageDataUrl: 'data:image/png;base64,QUFCQg==',
+    pageUrl: 'https://example.edu/calculus/ftc',
+    pageTitle: '微积分讲义',
+  };
+
+  it('cleans up only the new image when saving fails and never queues an unsaved card', async () => {
     mocks.saveAnkiCards.mockRejectedValueOnce(new Error('db write failed'));
-    const failedStep1 = await createBrowserFlashcardAndEnqueue({
-      semanticMarkdown: '微积分基本定理',
-      imageDataUrl: 'data:image/png;base64,QUFCQg==',
-      pageUrl: 'https://example.edu/calculus/ftc',
-      pageTitle: '微积分讲义',
+    expect(await createBrowserFlashcardAndEnqueue(capture)).toEqual({
+      ok: false, persisted: false, queued: false, error: 'db write failed',
+      savedCardIds: [], unconfirmedCardIds: [],
     });
-    expect(failedStep1.ok).toBe(false);
     expect(mocks.vfsDelete).toHaveBeenCalledWith('img_asset_101');
+    mocks.saveAnkiCards.mockResolvedValueOnce({ savedIds: [' ', ''], failed: [{ error: 'empty' }] });
+    expect(await createBrowserFlashcardAndEnqueue({ ...capture, imageDataUrl: 'vfs://old' }))
+      .toMatchObject({ persisted: false, error: 'empty' });
+    expect(mocks.vfsDelete).toHaveBeenCalledTimes(1);
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    expect(mocks.emitFlashcardsChanged).not.toHaveBeenCalled();
+    expect(mocks.upsertAnchorEdges).not.toHaveBeenCalled();
+  });
+
+  it('keeps the image, library update and source edge when the only enqueue fails', async () => {
+    mocks.invoke.mockRejectedValueOnce(new Error('queue busy'));
+    expect(await createBrowserFlashcardAndEnqueue(capture)).toEqual({
+      ok: false, persisted: true, queued: false, cardIds: ['anki_card_88'],
+      savedCardIds: ['anki_card_88'], unconfirmedCardIds: ['anki_card_88'],
+    });
+    expect(mocks.vfsDelete).not.toHaveBeenCalled();
+    expect(mocks.emitFlashcardsChanged).toHaveBeenCalledWith('browser-capture');
+    expect(mocks.upsertAnchorEdges).toHaveBeenCalledWith([expect.objectContaining({
+      sourceResourceId: 'anki_card_88', targetAnchor: expect.objectContaining({ namespace: 'browser' }),
+    })]);
+    expect(mocks.notify).toHaveBeenCalledTimes(1);
+    expect(mocks.notify).toHaveBeenCalledWith('warning', expect.any(String), undefined,
+      expect.objectContaining({ replaceKey: 'flashcard-queue:anki_card_88' }));
+    await mocks.notify.mock.calls[0][3].action.onClick();
+    expect(mocks.saveAnkiCards).toHaveBeenCalledTimes(1);
+    expect(mocks.invoke).toHaveBeenCalledTimes(2);
+    expect(mocks.invoke).toHaveBeenLastCalledWith('fsrs_enqueue_cards', { ankiCardIds: ['anki_card_88'] });
+    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the newer browser success and its action when an older same-card retry fails late', async () => {
+    const input = { selectionText: 'same passage', pageUrl: capture.pageUrl };
+    const busy = new Error('busy');
+    let rejectRetry!: (error: Error) => void;
+    mocks.invoke.mockRejectedValueOnce(busy)
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectRetry = reject; }))
+      .mockResolvedValueOnce({ enqueued: 0 });
+
+    await createBrowserFlashcardAndEnqueue(input);
+    const retry = mocks.notify.mock.calls[0][3].action.onClick;
+    const older = retry();
+    expect(await createBrowserFlashcardAndEnqueue(input)).toMatchObject({ queued: true });
+    rejectRetry(busy);
+    await older;
+    await retry();
+
+    expect(mocks.notify.mock.calls.map(([type, , , options]) => [type, options.replaceKey])).toEqual([
+      ['warning', 'flashcard-queue:anki_card_88'],
+      ['success', 'flashcard-queue:anki_card_88'],
+    ]);
+    expect(mocks.invoke).toHaveBeenCalledTimes(3);
+    mocks.notify.mock.calls[1][3].action.onClick();
+    expect(mocks.launchWorkbenchApp).toHaveBeenCalledWith({ typeId: 'flashcards', reason: 'api' });
+  });
+
+  it('suppresses a late initial browser success without disabling the newer warning', async () => {
+    let confirm!: () => void;
+    mocks.invoke.mockImplementationOnce(() => new Promise<void>(resolve => { confirm = resolve; }))
+      .mockRejectedValueOnce(new Error('busy'));
+    const older = createBrowserFlashcardAndEnqueue(capture);
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledTimes(1));
+    expect(await createBrowserFlashcardAndEnqueue(capture)).toMatchObject({ queued: false });
+    confirm();
+    expect(await older).toMatchObject({ queued: true });
+    expect(mocks.notify).toHaveBeenCalledTimes(1);
+    await mocks.notify.mock.calls[0][3].action.onClick();
+    expect(mocks.invoke).toHaveBeenCalledTimes(3);
+    expect(mocks.notify.mock.calls.map(([type]) => type)).toEqual(['warning', 'success']);
+  });
+
+  it('trims and deduplicates saved, duplicate and mapped IDs and retries only the shrinking pending set', async () => {
+    mocks.saveAnkiCards.mockResolvedValueOnce({
+      savedIds: [' c ', 'a', ' ', 'c'], duplicatedIds: [' a', 'b '],
+      cardIdMappings: [{ persistedId: 'b' }, { persistedId: ' d ' }],
+    });
+    const busy = new Error('busy');
+    mocks.invoke.mockRejectedValueOnce(busy).mockResolvedValueOnce({ enqueued: 0 })
+      .mockRejectedValueOnce(busy).mockResolvedValueOnce({ enqueued: 1 });
+    const result = await createBrowserFlashcardAndEnqueue(capture);
+    expect(result).toMatchObject({
+      ok: false, persisted: true, queued: false,
+      savedCardIds: ['c', 'a', 'b', 'd'], unconfirmedCardIds: ['c', 'b'],
+    });
+    expect(mocks.upsertAnchorEdges).toHaveBeenCalledWith(result.savedCardIds.map(sourceResourceId =>
+      expect.objectContaining({ sourceResourceId, targetAnchor: expect.objectContaining({ namespace: 'browser' }) })
+    ));
+    expect(mocks.emitFlashcardsChanged).toHaveBeenCalledWith('browser-capture');
+    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(1);
+
+    let rejectPending!: (error: Error) => void;
+    mocks.invoke.mockResolvedValueOnce({ enqueued: 0 })
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectPending = reject; }));
+    const retry = mocks.notify.mock.calls[0][3].action.onClick;
+    const first = retry();
+    await retry();
+    expect(mocks.invoke).toHaveBeenCalledTimes(6);
+    expect(mocks.notify).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(2));
+    rejectPending(busy);
+    await first;
+    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(2);
+    await mocks.notify.mock.calls[1][3].action.onClick();
+    await retry(); // A stale click after confirmation must have no effect.
+    expect(mocks.invoke.mock.calls).toEqual(['c', 'a', 'b', 'd', 'c', 'b', 'b'].map(id =>
+      ['fsrs_enqueue_cards', { ankiCardIds: [id] }]));
+    expect(mocks.notify.mock.calls.map(([type, , , options]) => [type, options.replaceKey])).toEqual([
+      ['warning', 'flashcard-queue:a,b,c,d'],
+      ['warning', 'flashcard-queue:a,b,c,d'],
+      ['success', 'flashcard-queue:a,b,c,d'],
+    ]);
+    expect(mocks.requestFlashcardsDueRefresh).toHaveBeenCalledTimes(3);
+    expect(mocks.saveAnkiCards).toHaveBeenCalledTimes(1);
+    expect(mocks.vfsUpload).toHaveBeenCalledTimes(1);
+    expect(mocks.vfsDelete).not.toHaveBeenCalled();
+    expect(mocks.upsertAnchorEdges).toHaveBeenCalledTimes(1);
+    expect(mocks.emitFlashcardsChanged).toHaveBeenCalledTimes(1);
   });
 
   it('captures course video moment via NotesAPI.saveAsset: creates note on 1st click and CAS-appends on 2nd click', async () => {

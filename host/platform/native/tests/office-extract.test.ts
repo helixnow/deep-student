@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { writeZip } from '../../util/node.ts';
+import { readZip, writeZip } from '../../util/node.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import native from '../index.ts';
 import { OfficeParsingError } from '../office/api.ts';
@@ -183,7 +183,14 @@ describe('nativeOffice pptx (document_parser.rs extract_pptx_*, pptx-to-md 0.2.0
       { type: 'content', title: '要点', bullets: ['甲', '乙'] },
       { type: 'table', title: '表', headers: ['a', 'b'], rows: [['1', '2']] },
     ] });
-    expect(await extract('g.pptx', bytes)).toBe('<!-- Slide 1 -->\n\n**标题**\n\n1. 副标题\n\n<!-- Slide 2 -->\n\n**要点**\n\n1. 甲\n\n2. 乙'
+    // A subtitle is a plain editable text shape. The following slide still contains a real list.
+    const archive = readZip(bytes);
+    const cover = archive.read('ppt/slides/slide1.xml').toString();
+    expect(cover.match(/<p:sp>/gu)).toHaveLength(2);
+    expect(cover).toContain('<a:t>副标题</a:t>');
+    expect(cover).not.toMatch(/<a:bu(?:Char|AutoNum)\b/u);
+    expect(archive.read('ppt/slides/slide2.xml').toString().match(/<a:buChar\b/gu)).toHaveLength(2);
+    expect(await extract('g.pptx', bytes)).toBe('<!-- Slide 1 -->\n\n**标题**\n\n副标题\n\n<!-- Slide 2 -->\n\n**要点**\n\n1. 甲\n\n2. 乙'
       + '\n\n<!-- Slide 3 -->\n\n**表**\n\n| a | b |\n| --- | --- |\n| 1 | 2 |');
   });
 

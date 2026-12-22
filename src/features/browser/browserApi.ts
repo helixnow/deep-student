@@ -702,6 +702,26 @@ export function parseBrowserExtractedContent(raw: unknown): BrowserExtractedCont
   };
 }
 
+export async function readVisibleSelection(sessionId: string) {
+  const raw = asRecord(await invokeBrowser<unknown>('browser_extract_content', { sessionId, selectionOnly: true }));
+  if (!raw || raw.kind !== 'selection') return null;
+  const text = raw.preformatted === true && typeof raw.text === 'string'
+    ? raw.text : pickString(raw, 'text')?.trim();
+  const url = pickString(raw, 'url');
+  if (!text || !url || text.length > 8000) return null;
+  return {
+    selectionText: text,
+    preformatted: raw.preformatted === true,
+    pageOnly: raw.pageOnly === true,
+    documentToken: pickString(raw, 'documentToken'),
+    pageUrl: url,
+    pageTitle: pickString(raw, 'title')?.slice(0, 300),
+    prefix: pickString(raw, 'prefix')?.slice(-32),
+    suffix: pickString(raw, 'suffix')?.slice(0, 32),
+    formula: pickString(raw, 'formula')?.slice(0, 1000),
+  };
+}
+
 export async function extractContent(
   sessionId: string,
   options?: BrowserExtractContentOptions,
@@ -1110,6 +1130,7 @@ export const browserApi = {
   switchTab,
   closeTab,
   remoteInput,
+  readVisibleSelection,
   extractContent,
   savePageToVfs,
   importDownloadToVfs,

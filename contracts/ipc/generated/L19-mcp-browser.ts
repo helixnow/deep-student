@@ -595,6 +595,7 @@ export interface Commands {
       sessionId: string;
       maxChars?: number | null;
       startIndex?: number | null;
+      selectionOnly?: boolean | null;
     };
     result: unknown;
     error: string;

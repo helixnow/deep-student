@@ -19,15 +19,9 @@ import { useTranslation } from 'react-i18next';
 import { LearningHubSidebar } from '@/features/learning-hub';
 import type { ResourceListItem } from '@/features/learning-hub/types';
 import { FINDER_HOST_IDS, useFinderStore } from '@/features/learning-hub/stores/finderStore';
-import { workbenchBus } from '../../core/workbenchBus';
 import { shouldPauseHeavyContent } from '../../core/shellGestureFlags';
 import type { AppWindowProps } from '../../core/types';
 import { useDragRenderPause } from '../../hooks/useDragRenderPause';
-import {
-  isNotesWorkspaceResourceType,
-  resourceTypeToAppTypeId,
-} from '../content/typeMap';
-import { requestWorkspaceResource } from '../notes/workspaceRegistry';
 import { useFilesViewTransition } from './useFilesViewTransition';
 import { useFilesHoverPreview } from './useFilesHoverPreview';
 import { useResourceDragOut } from './useResourceDragOut';
@@ -35,49 +29,8 @@ import './FilesAppWindow.css';
 import { WorkbenchSidebarLayout } from '../system/SystemWindowShared';
 import { useWbSysSize } from '../system/useWbSysSize';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
-import { publishNotesFindQuery } from '@/events/notesFindQuery';
-
-// Opens can finish out of order. Multi-open can also target several distinct notes.
-const pendingFindOpens = new Map<string, Promise<string | null>>();
-
-/**
- * ResourceListItem → workbenchBus.launch 请求。
- * 导出为纯函数便于测试；不可开窗类型返回 null 且不 launch。
- */
-export function launchResourceItem(
-  item: Pick<ResourceListItem, 'id' | 'type' | 'snippetQuery'>,
-  readFirst = false,
-): string | null {
-  const typeId = resourceTypeToAppTypeId(item.type);
-  if (!typeId) return null;
-  const workspaceResourceType = isNotesWorkspaceResourceType(item.type) ? item.type : null;
-  const windowId = workbenchBus.launch({
-    typeId,
-    instanceKey: workspaceResourceType ? undefined : item.id,
-    payload: workspaceResourceType
-      ? { resourceType: workspaceResourceType, resourceId: item.id }
-      : undefined,
-    reason: 'files',
-  });
-  if (windowId && workspaceResourceType) {
-    const opening = requestWorkspaceResource({ type: workspaceResourceType, id: item.id });
-    const query = item.type === 'note' ? item.snippetQuery?.trim() : undefined;
-    if (item.type === 'note') {
-      if (query) pendingFindOpens.set(item.id, opening);
-      else pendingFindOpens.delete(item.id);
-    }
-    void opening.then((opened) => {
-      if (opened && query && pendingFindOpens.get(item.id) === opening) {
-        publishNotesFindQuery({ noteId: item.id, query, readFirst });
-      }
-    }).catch((error) => {
-      console.warn('[workbench:files] Failed to open workspace resource', error);
-    }).finally(() => {
-      if (pendingFindOpens.get(item.id) === opening) pendingFindOpens.delete(item.id);
-    });
-  }
-  return windowId;
-}
+import { launchResourceItem } from './launchResourceItem';
+export { launchResourceItem } from './launchResourceItem';
 
 const FilesAppWindow: React.FC<AppWindowProps> = ({
   windowId,
@@ -192,7 +145,22 @@ const FilesAppWindow: React.FC<AppWindowProps> = ({
   useFilesHoverPreview({ hostRef, enabled: desktopPointerEffectsEnabled });
   useResourceDragOut({ hostRef, windowId, enabled: desktopPointerEffectsEnabled });
 
+  const returnRow = useRef<string | null>(null);
+  useEffect(() => {
+    const id = returnRow.current;
+    if (!isActive || !isVisible || !id) return;
+    const frame = requestAnimationFrame(() => {
+      returnRow.current = null;
+      const row = hostRef.current?.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(id)}"][aria-selected="true"]`);
+      if (!row || hostRef.current?.contains(document.activeElement)) return;
+      row.focus({ preventScroll: true });
+      row.scrollIntoView?.({ block: 'nearest' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [isActive, isVisible]);
+
   const handleOpenApp = useCallback((item: ResourceListItem) => {
+    returnRow.current = item.id;
     launchResourceItem(item, isTouchPrimary);
   }, [isTouchPrimary]);
 

@@ -618,6 +618,47 @@ html[data-wb-dragging] .wb-titlebar.wb-title-bar,
   }
 }
 
+/* Reserve a title-bar action without overlaying the filename or internal tab strip. */
+.wb-titlebar.wb-title-bar .wb-title-return-chat {
+  position: relative;
+  z-index: 10;
+  flex: 0 0 auto;
+  height: 28px;
+  margin-left: auto;
+  max-width: 128px;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.wb-titlebar.wb-title-bar .wb-title-return-chat span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-titlebar.wb-title-bar:has(.wb-title-return-chat) :is(.wb-title-center, .wb-title-app-slot) {
+  right: 144px;
+}
+
+@media (pointer: coarse), (width <= 640px) {
+  .wb-titlebar.wb-title-bar .wb-title-return-chat {
+    width: 44px;
+    height: 44px;
+  }
+
+  .wb-titlebar.wb-title-bar .wb-title-return-chat span {
+    display: none;
+  }
+
+  .wb-titlebar.wb-title-bar .wb-title-return-chat + .wb-title-narrow-menu {
+    margin-left: 0;
+  }
+
+  .wb-titlebar.wb-title-bar:has(.wb-title-return-chat) :is(.wb-title-center, .wb-title-app-slot) {
+    right: 98px;
+  }
+}
+
 /* ==========================================================================
  * 降级：minimal 材质档 + 系统 reduced-motion（时长归零，事件链保留）
  * ========================================================================== */

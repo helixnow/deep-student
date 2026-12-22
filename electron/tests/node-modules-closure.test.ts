@@ -13,8 +13,9 @@ import { builderFilter } from './builder-filter.ts';
 
 interface Target { platform: string; arch: string }
 const require = createRequire(import.meta.url);
-const { collectProductionClosure, productionFileSets, packageFilter } = require('../scripts/node-modules-closure.cjs') as {
+const { collectProductionClosure, productionFileSets, packageFilter, officeEngineForTarget } = require('../scripts/node-modules-closure.cjs') as {
   collectProductionClosure(projectDir: string, target: Target, extraRoots?: readonly string[]): Map<string, string>;
+  officeEngineForTarget(closure: Map<string, string>, target: Target): { name: string };
   productionFileSets(projectDir: string, target: Target, extraRoots?: readonly string[]): Array<{ from: string; to: string; filter: string[] }>;
   packageFilter(name: string, target: Target): string[];
 };
@@ -51,6 +52,34 @@ function fixture() {
 }
 
 describe('production node_modules closure', () => {
+  it.each(['x64', 'arm64'])('checks LibreOfficeKit Windows pipe bindings independently of the Linux engine (%s)', (arch) => {
+    const { project, shared } = fixture();
+    const kit = '@deepseek-ai/libreoffice-kit';
+    const nested = join(shared, kit, 'node_modules');
+    const native = `@koromix/koffi-win32-${arch}`;
+    const platforms = [`win32-${arch}`, `linux-${arch}-glibc`];
+    const engines = Object.fromEntries(platforms.map(platform => [`${kit}-${platform}`, '0.2.4']));
+    pkg(join(shared, kit), { name: kit, optionalDependencies: { ...engines, koffi: '3.1.1' } });
+    for (const platform of platforms) {
+      const name = `${kit}-${platform}`;
+      pkg(join(shared, name), { name, version: '0.2.4', os: [platform.split('-')[0]], cpu: [arch] });
+      writeFileSync(join(shared, name, 'prebuilds.json'), JSON.stringify({
+        platform, status: 'built', version: '0.2.4', engine: { kind: 'native' },
+      }));
+    }
+    const select = (platform: string) => {
+      const target = { platform, arch };
+      return officeEngineForTarget(collectProductionClosure(project, target, [kit]), target).name;
+    };
+    expect(select('linux')).toBe(`${kit}-linux-${arch}-glibc`);
+    expect(() => select('win32')).toThrow(native);
+    pkg(join(nested, 'koffi'), { name: 'koffi', version: '3.1.1', optionalDependencies: { [native]: '3.1.1' } });
+    pkg(join(shared, native), { name: native, version: '3.3.3' });
+    expect(() => select('win32')).toThrow(native);
+    pkg(join(nested, native), { name: native, version: '3.1.1' });
+    expect(select('win32')).toBe(`${kit}-win32-${arch}`);
+  });
+
   it('follows dependencies, installed peers and platform-matching optional packages with Node resolution', () => {
     const { project, shared } = fixture();
     const closure = collectProductionClosure(project, { platform: 'darwin', arch: 'arm64' });

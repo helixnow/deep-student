@@ -313,6 +313,7 @@ const baseProps = {
   instanceKey: null,
   launchPayload: undefined,
   onTitleChange: vi.fn(),
+  requestClose: vi.fn(),
   isActive: true,
   isVisible: true,
 };
@@ -436,6 +437,25 @@ describe('BrowserAppWindow chrome & host modes', () => {
     mockSession.tabs = [];
     rerender(<BrowserAppWindow {...baseProps} />);
     expect(screen.getByRole('textbox')).toHaveFocus();
+  });
+
+  it('rechecks a provisional title and distinguishes reordered tabs with equal first and last segments', async () => {
+    mockBrowserApi.getSurfaceHostMode.mockResolvedValueOnce('remote');
+    const course = (letter: string) => '热力学实验手记 · 第四章 · 课次 ' + letter + ' · 本科讲义';
+    const x = { tabId: 'x', title: course('X'), url: 'https://example.com/X', active: false };
+    const y = { tabId: 'y', title: 'example.com/Y', url: 'https://example.com/Y', active: true };
+    mockSession.tabs = [x, y];
+    mockSession.activeTabId = 'y';
+    mockSession.currentUrl = y.url;
+    const { rerender } = render(<BrowserAppWindow {...baseProps} />);
+    expect(screen.getByRole('tab', { name: y.title })).toHaveAttribute('aria-selected', 'true');
+    await waitFor(() => expect(mockSession.refreshTabs.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 1800 });
+    mockSession.tabs = [{ ...y, title: course('Y') }, x];
+    rerender(<BrowserAppWindow {...baseProps} />);
+    const active = screen.getByRole('tab', { name: course('Y') });
+    expect(active).toHaveAttribute('aria-selected', 'true');
+    expect(active).toHaveTextContent('课次 Y');
+    expect(screen.getByRole('tab', { name: course('X') })).toHaveTextContent('课次 X');
   });
 
   it('focuses the address of the new blank tab and keeps the localized title', async () => {
@@ -643,6 +663,35 @@ describe('BrowserAppWindow chrome & host modes', () => {
     });
     await waitFor(() => expect(mockBrowserApi.setSurfaceVisibility).toHaveBeenCalledWith('bs_1', false, false));
     expect(mockBrowserApi.setSurfaceBounds).not.toHaveBeenCalled();
+  });
+
+  it('drops the rest of a drag after a same-address document replacement', async () => {
+    mockBrowserApi.getSurfaceHostMode.mockResolvedValueOnce('remote');
+    mockSession.screencastFrame = { data: 'AA==', mimeType: 'image/png', width: 500, height: 250, timestamp: 1 };
+    const previous = useBrowserSessionStore.getState();
+    useBrowserSessionStore.setState({
+      sessionId: mockSession.sessionId, currentUrl: mockSession.currentUrl,
+      activeTabId: mockSession.activeTabId, documentRevision: 1,
+    });
+    const { container, unmount } = render(<BrowserAppWindow {...baseProps} />);
+    try {
+      await waitFor(() => expect(container.querySelector('[data-wb-browser-remote-canvas]')).toBeTruthy());
+      const canvas = container.querySelector('[data-wb-browser-remote-canvas]')!;
+      vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 500, 250));
+      const pointer = (type: string, x: number) => fireEvent(canvas,
+        new MouseEvent(type, { bubbles: true, clientX: x, clientY: 25, button: 0, buttons: type === 'pointerup' ? 0 : 1 }));
+      pointer('pointerdown', 40);
+      expect(mockSession.sendRemoteInput).toHaveBeenCalledWith(expect.objectContaining({ type: 'mousePressed' }));
+      act(() => useBrowserSessionStore.setState({ documentRevision: 2 }));
+      await act(async () => {
+        pointer('pointermove', 100);
+        pointer('pointerup', 140);
+      });
+      expect(mockSession.sendRemoteInput).toHaveBeenCalledTimes(1);
+    } finally {
+      unmount();
+      useBrowserSessionStore.setState(previous);
+    }
   });
 
   it('forwards throttled pointerMove and CJK IME compositionEnd in RemoteScreencastViewport', async () => {

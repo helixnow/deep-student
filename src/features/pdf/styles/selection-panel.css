@@ -9,6 +9,25 @@
       底部避让底栏 + 进度细线 + Home Indicator。
    ============================================================================ */
 
+/* 桌面分栏中保留“添加到聊天”文字，辅助操作保留图标、title 和可访问名称。 */
+.ds-pdf-selection-compact > div:last-child > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+@container (max-width: 640px) {
+  .ds-pdf-selection-compact > div:last-child > button:not(:last-child) > span,
+  .ds-pdf-selection-compact .ds-pdf-selection-drag > span {
+    display: none;
+  }
+}
+
+@container (max-width: 340px) {
+  .ds-pdf-selection-compact > div:last-child > button {
+    padding-inline: 6px;
+  }
+}
+
 .ds-pdf__selection-grid[data-selection-toolbar] {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

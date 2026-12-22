@@ -28,7 +28,8 @@ vi.mock('@/features/chat/hooks/useSessionManagement', () => ({
 vi.mock('@/features/chat/superSession/useSuperSessionEntry', () => ({
   useSuperSessionEntry: () => ({ enabled: false, sessionId: null, session: null, refresh: vi.fn() }),
 }));
-vi.mock('@/command-palette/CommandPaletteProvider', () => ({
+vi.mock('@/command-palette/CommandPaletteProvider', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/command-palette/CommandPaletteProvider')>(),
   useCommandPalette: () => ({ openSessionSearch: vi.fn() }),
 }));
 

@@ -12,6 +12,28 @@ describe('Popover overlay coordination', () => {
     vi.unstubAllGlobals();
   });
 
+  it('fits an opted-in composer dialog on one side of the trigger as the keyboard moves', async () => {
+    const viewport = Object.assign(new EventTarget(), { width: 390, height: 406, offsetTop: 0 });
+    vi.stubGlobal('visualViewport', viewport);
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect');
+    rect.mockReturnValue(new DOMRect(270, 235, 92, 44));
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(390);
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(320);
+    render(<Popover>
+      <PopoverTrigger>Scope</PopoverTrigger>
+      <PopoverContent side="top" align="end" collisionPadding={16} fitToTriggerSide>Materials</PopoverContent>
+    </Popover>);
+    fireEvent.click(screen.getByRole('button', { name: 'Scope' }));
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect(dialog.style.getPropertyValue('--popover-available-height')).toBe('211px'));
+    expect(dialog.style.top).toBe('16px');
+    expect(dialog.style.getPropertyValue('--ui-zoom-origin')).toContain('bottom');
+    viewport.height = 830;
+    act(() => { viewport.dispatchEvent(new Event('resize')); });
+    await waitFor(() => expect(dialog.style.top).toBe('287px'));
+    expect(dialog.style.getPropertyValue('--ui-zoom-origin')).toContain('top');
+  });
+
   it('keeps touches inside the portal and closes when a different row is pressed', () => {
     render(
       <>

@@ -12,14 +12,14 @@
  * 本模块零运行时依赖（聊天 / 笔记 / 工作台均可静态 import，不拖入播放器 chunk）。
  */
 
+import type { ChatPreviewSource } from '@/utils/sourceWindowId';
+
 export const MEDIA_REF_OPEN_EVENT = 'media-ref:open';
 export const MEDIA_REF_FOCUS_EVENT = 'media-ref:focus';
 
-export interface MediaRefOpenDetail {
+export interface MediaRefOpenDetail extends ChatPreviewSource {
   resourceId: string;
   seconds: number;
-  /** 点击所在的学习桌面窗口 id：资源窗开在它旁边（L1）；缺省取焦点窗 */
-  sourceWindowId?: string;
 }
 
 export interface MediaFocusEventDetail {
@@ -82,12 +82,17 @@ export function clearPendingMediaFocus(resourceId: string): void {
 }
 
 /** 点击引用徽章 / 笔记锚点 → 打开资源并跳转 */
-export function dispatchOpenMediaRef(resourceId: string, seconds: number, sourceWindowId?: string): void {
+export function dispatchOpenMediaRef(
+  resourceId: string,
+  seconds: number,
+  sourceWindowId?: string,
+  source?: ChatPreviewSource,
+): void {
   if (!isValidTarget(resourceId, seconds)) return;
   rememberPendingMediaFocus(resourceId, seconds);
   document.dispatchEvent(
     new CustomEvent<MediaRefOpenDetail>(MEDIA_REF_OPEN_EVENT, {
-      detail: sourceWindowId ? { resourceId, seconds, sourceWindowId } : { resourceId, seconds },
+      detail: { ...source, ...(sourceWindowId && { sourceWindowId }), resourceId, seconds },
     }),
   );
 }

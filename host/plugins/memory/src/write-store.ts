@@ -7,7 +7,7 @@
  * The facade remains on `MemoryServiceImpl`; this store owns the write logic.
  */
 import { reviseFactLines } from './fact-revision.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type {
   BatchOperationResult, MemoryPurpose, MemoryReadOutput, MemoryType, MemoryWriteOutput,
   SmartWriteOutput,
@@ -15,7 +15,7 @@ import type {
 import type { MemoryVfsDependencies, VfsNote } from '../repository/vfs.ts';
 import {
   addItemToFolder, createNote, deleteNoteWithFolderItem, findNoteByTitle, getNote,
-  getNoteContent, listFoldersByParent, moveItemToFolder, nextUpdatedAt, removeIncomingRefs,
+  getNoteContent, hasLiveNoteReference, listFoldersByParent, moveItemToFolder, nextUpdatedAt, removeIncomingRefs,
   updateNote,
 } from '../repository/vfs.ts';
 import {
@@ -79,6 +79,7 @@ export interface WriteStoreHost {
   rootId(): string;
   activeWriteRootId(): string | null;
   captureAuthority?(): string;
+  revalidateToolScope?(): void;
   isNoteWritableInActiveScope?(noteId: string): boolean;
   inOuterTransaction(): boolean;
   provenanceTags(): string[];
@@ -141,13 +142,7 @@ export class MemoryWriteStore {
     }
     const existing = findNoteByTitle(this.host.db, folderId, title);
     if (existing !== undefined) {
-      this.host.ensureNoteWritable(existing.id);
-      const finalContent = mode === 'append'
-        ? `${getNoteContent(this.host.deps, this.host.db, existing.id)}\n\n${content}` : content;
-      const updated = updateNote(this.host.deps, this.host.db, existing.id, {
-        title, content: finalContent, expectedUpdatedAt: existing.updatedAt,
-      });
-      this.host.markPendingBestEffort(updated.resourceId);
+      const updated = this.updateWithPending(existing, title, content, mode === 'append');
       return { noteId: existing.id, isNew: false, resourceId: updated.resourceId };
     }
     const note = createNote(this.host.deps, this.host.db, { title, content, tags: provTags }, folderId);
@@ -187,59 +182,78 @@ export class MemoryWriteStore {
         throw new Error(`Invalid argument 'content': 内容超过 ${maxChars} 字限制（类型: ${memoryType}）`);
       }
     }
-    const mutate = () => {
-      this.host.ensureNoteWritable(noteId);
-      return updateNote(this.host.deps, this.host.db, noteId, {
-        ...(title === null ? {} : { title }),
-        ...(content === null ? {} : { content }),
-        expectedUpdatedAt: note.updatedAt,
-      });
-    };
-    const updated = this.host.inOuterTransaction()
-      ? mutate()
-      : this.host.vfsDatabase.transaction(
-          tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, mutate),
-          { behavior: 'immediate' },
-        );
-    this.host.markPendingBestEffort(updated.resourceId);
+    const updated = this.updateWithPending(note, title, content);
     this.host.audit({ source, operation: 'update', success: true, noteId: note.id, title,
       contentPreview: content, event: 'UPDATE', sessionId, durationMs: elapsedMs(startedAt) });
     return { noteId: note.id, isNew: false, resourceId: updated.resourceId };
   }
 
+  private updateWithPending(note: VfsNote, title: string | null, content: string | null, append = false): VfsNote {
+    const mutate = () => {
+      this.host.ensureNoteWritable(note.id);
+      const finalContent = append
+        ? `${getNoteContent(this.host.deps, this.host.db, note.id)}\n\n${content}` : content;
+      const updated = updateNote(this.host.deps, this.host.db, note.id, {
+        ...(title === null ? {} : { title }),
+        ...(finalContent === null ? {} : { content: finalContent }),
+        expectedUpdatedAt: note.updatedAt,
+      });
+      markPending(this.host.deps, this.host.db, updated.resourceId);
+      return updated;
+    };
+    return this.host.inOuterTransaction()
+      ? mutate()
+      : this.host.vfsDatabase.transaction(
+          tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, mutate),
+          { behavior: 'immediate' },
+        );
+  }
+
+  /** Only the last live owner may retire the resource. Queue insertion is
+   * mandatory: if it fails, the surrounding transaction restores the note. */
+  private deleteInTransaction(note: VfsNote): boolean {
+    const { db, deps } = this.host;
+    deleteNoteWithFolderItem(deps, db, note.id);
+    return this.retireUnreferencedResource(db, note.resourceId);
+  }
+
+  retireUnreferencedResource(db: SqlExecutor, resourceId: string): boolean {
+    if (hasLiveNoteReference(db, resourceId)) return false;
+    const { deps } = this.host;
+    deps.repos.embeddingUnits.purgeIndexArtifactsByResource(db, resourceId);
+    deps.repos.embeddingDims.refreshCountsFromSegments(db);
+    markDisabled(deps, db, resourceId, 'note deleted');
+    return true;
+  }
+
+  async drainRetiredRows(): Promise<void> {
+    // An enclosing writer can still roll back. The index worker also drains
+    // committed rows. Never acknowledge them through the disabled Lance stub.
+    if (this.host.inOuterTransaction() || this.host.db.inTransaction) return;
+    try {
+      if (!ctxGet(this.host.hostContext, 'vector')) return;
+      const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
+      await index?.indexing.drainLanceOrphanQueue(200);
+    } catch (error) {
+      this.host.warn(`[Memory] Failed to drain retired vector rows: ${errorText(error)}`);
+    }
+  }
+
   async delete(noteId: string, source: SmartWriteSource | 'semantic_dedup' = 'handler',
     sessionId: string | null = null): Promise<void> {
     const startedAt = performance.now();
-    const note = this.host.ensureNoteWritable(noteId);
     const performDelete = () => {
-      this.host.ensureNoteWritable(noteId);
-      deleteNoteWithFolderItem(this.host.deps, this.host.db, noteId);
+      const note = this.host.ensureNoteWritable(noteId);
+      return { note, retired: this.deleteInTransaction(note) };
     };
-    if (this.host.inOuterTransaction()) {
-      performDelete();
-    } else {
-      this.host.vfsDatabase.transaction(
-        tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, performDelete),
-        { behavior: 'immediate' },
-      );
-    }
-    // Rust deletes the main storage first, then the index side, so a vector
-    // failure cannot strand a note whose vectors were already gone.
-    const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
-    if (index === undefined) {
-      this.host.warn('[Memory] vfsIndex is not available; deleted note index cleanup skipped');
-    } else {
-      try {
-        await index.lance.deleteByResource('text', note.resourceId);
-      } catch (error) {
-        this.host.warn(`[Memory] Failed to delete lance index for ${note.resourceId} (will rely on disabled state): ${errorText(error)}`);
-      }
-    }
-    // Rust service.rs:3438: purge runs even when the direct Lance delete failed;
-    // queued lance_row_ids let the orphan drain clean the vectors later.
-    try { this.host.deps.repos.embeddingUnits.purgeIndexArtifactsByResource(this.host.db, note.resourceId); }
-    catch (error) { this.host.warn(`[Memory] Failed to purge index artifacts for ${note.resourceId}: ${errorText(error)}`); }
-    this.host.markDisabledBestEffort(note.resourceId, 'note deleted');
+    const { note, retired } = this.host.inOuterTransaction()
+      ? performDelete()
+      : this.host.vfsDatabase.transaction(
+          tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, performDelete),
+          { behavior: 'immediate' },
+        );
+    // Keep reference cleanup and audit synchronous while the caller owns the transaction.
+    if (retired && !this.host.inOuterTransaction()) await this.drainRetiredRows();
     try { removeIncomingRefs(this.host.deps, this.host.db, noteId, message => this.host.info(message)); }
     catch (error) { this.host.warn(`[Memory] Failed to clean incoming _ref tags for ${noteId}: ${errorText(error)}`); }
     this.host.info(`[Memory] Deleted note: ${noteId}`);
@@ -430,6 +444,8 @@ export class MemoryWriteStore {
       }
     }
     try {
+      // A batch item or a reservation wait can outlive the original tool admission.
+      this.host.revalidateToolScope?.();
       if (auth !== authority(this.host)) throw new Error('CONFLICT(memory.fact.authorization): 写入授权已变更');
       // The fact path must await retrieval/decision before opening the SQLite transaction.
       // Earlier filtering/explicit/privacy branches retain their Rust order and do no search.
@@ -627,7 +643,7 @@ export class MemoryWriteStore {
     if (!add && source === 'auto_extract' && (target !== before.matches[0] || decision.event === 'DELETE')) {
       return decline('自动修改需要唯一同目录同名目标，删除替换需用户确认');
     }
-    let removed: string | undefined;
+    let retired = false;
     const output = this.commitFact(reservation, () => {
       verifyFact(this.host, before, title);
       const folderId = this.host.resolveWriteTargetFolderId(folderPath, true);
@@ -644,11 +660,10 @@ export class MemoryWriteStore {
       if (add) return create(decision.reason);
       const note = verifyCandidate(this.host, target!, version!);
       if (decision.event === 'DELETE') {
-        removed = note.resourceId;
-        deleteNoteWithFolderItem(this.host.deps, this.host.db, note.id);
-        this.host.deps.repos.embeddingUnits.purgeIndexArtifactsByResource(this.host.db, note.resourceId);
-        markDisabled(this.host.deps, this.host.db, note.resourceId, 'note deleted');
-        return create(decision.reason);
+        // Make a reused resource visible to the last-owner check before removing its old note.
+        const replacement = create(decision.reason);
+        retired = this.deleteInTransaction(note);
+        return replacement;
       }
       const prior = getNoteContent(this.host.deps, this.host.db, note.id);
       // Only the legacy verbatim replace_line protocol supplies its replacement via the candidate.
@@ -672,15 +687,7 @@ export class MemoryWriteStore {
       return { noteId: updated.id, resourceId: updated.resourceId, isNew: false, event: decision.event,
         confidence: decision.confidence, reason: decision.reason, downgraded: false };
     });
-    if (removed !== undefined) {
-      try {
-        const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
-        if (!index) throw new Error('vfsIndex is not available');
-        await index.indexing.deleteResourceIndex(removed);
-      } catch (error) {
-        this.host.warn(`[Memory] Failed to delete Lance rows for ${removed} after atomic replacement: ${errorText(error)}`);
-      }
-    }
+    if (retired) await this.drainRetiredRows();
     return output;
   }
 

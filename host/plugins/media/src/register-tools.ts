@@ -13,6 +13,7 @@ import type { VfsIndexService } from '../../vfs-index/api.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
 import type { HttpService } from '../../../platform/http/api.ts';
 import type { NativeImage } from '../../../platform/native/image/api.ts';
+import type { NativeOfficeWriter } from '../../../platform/native/office/api.ts';
 import type { DocumentParser } from './document-parser.ts';
 import { DocumentProcessingExecutor } from './tools/document-processing-executor.ts';
 import { DocxToolExecutor } from './tools/docx-executor.ts';
@@ -66,6 +67,7 @@ export function createMediaToolExecutors(ctx: Context, deps: MediaToolRegistrati
   const llm = (): LLMManager | null => (ctx.get('llm') as LLMManager | undefined) ?? null;
   const office: OfficeToolDeps = {
     repos,
+    reviewGenerated: (ctx.get('nativeOfficeWriter') as NativeOfficeWriter | undefined)?.reviewGenerated,
     parser: () => deps.parser,
     runtimeRoots,
     tempRootPath: sessionId => tempRoot(ctx.app.dataDir, sessionId, true).path,

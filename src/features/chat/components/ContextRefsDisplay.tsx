@@ -8,8 +8,9 @@
  * - 普通类型引用（note、textbook、exam 等）：显示图标 + 标签
  * - image 类型：显示 64x64 缩略图，点击全屏查看（InlineImageViewer）
  * - file 类型：显示文件图标 + 文件名，点击预览
- *   - 富文档（PDF/DOCX 等）：发送 CHAT_OPEN_ATTACHMENT_PREVIEW 事件
- *   - 纯文本：使用 InlineDocumentViewer 内联预览
+ *   - 已支持文件：发送 CHAT_OPEN_ATTACHMENT_PREVIEW 事件
+ *   - 音视频：在消息内播放，或带时间定位进入媒体学习器
+ *   - 仅有解析文本的未知格式：使用 InlineDocumentViewer 兜底
  *
  * 功能：
  * 1. 遍历 refs，使用 contextTypeRegistry.getLabel() 获取标签
@@ -28,6 +29,10 @@ import { contextTypeRegistry } from '../context';
 import type { ContextRef, ContextSnapshot } from '../context/types';
 import { InlineImageViewer } from './InlineImageViewer';
 import { InlineDocumentViewer } from './InlineDocumentViewer';
+import { InlineMediaPreview } from './InlineMediaPreview';
+import { ComposerResourceName } from './input-bar/ComposerResourceName';
+import { resolveFilePreviewMode } from '@/features/learning-hub';
+import { resolveChatPreviewSource } from '@/utils/sourceWindowId';
 import { SelectionRefButton } from './SelectionRefButton';
 import { 
   getFileTypeIconByMime,
@@ -67,6 +72,9 @@ export interface ContextRefsDisplayProps {
   /** Image refs whose payload is deferred while the row is collapsed. */
   unloadedImageCount?: number;
   onRequestAllImages?: () => void;
+  /** Stable message data outlives a virtualized message row. */
+  mediaOwner?: object;
+  align?: 'start' | 'end';
 }
 
 // ============================================================================
@@ -118,46 +126,6 @@ export function sanitizeAttachmentDisplayLabel(raw: string | undefined | null, f
   return value;
 }
 
-/**
- * 判断文件是否为富文档（需要在学习资源管理器中打开）
- * PDF、Word、Excel、PowerPoint 等需要专门的预览器
- */
-function isRichDocument(mimeType: string, fileName: string): boolean {
-  const ext = fileName.split('.').pop()?.toLowerCase() || '';
-  
-  // 扩展名优先判断
-  const richExtensions = ['pdf', 'docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'odt', 'ods', 'odp'];
-  if (richExtensions.includes(ext)) {
-    return true;
-  }
-  
-  // MIME 类型兜底
-  return (
-    mimeType.includes('pdf') ||
-    mimeType.includes('word') ||
-    mimeType.includes('msword') ||
-    mimeType.includes('wordprocessingml') ||
-    mimeType.includes('spreadsheet') ||
-    mimeType.includes('excel') ||
-    mimeType.includes('presentationml') ||
-    mimeType.includes('powerpoint')
-  );
-}
-
-/**
- * 在聊天页面右侧面板打开文件预览
- * 通过 CHAT_OPEN_ATTACHMENT_PREVIEW 事件触发
- */
-function openInChatPanel(file: FilePreview): void {
-  // 发送事件让 ChatV2Page 在右侧面板打开附件（附件统一使用 file 类型）
-  window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-    detail: {
-      id: file.sourceId,
-      type: 'file',
-      title: file.name,
-    }
-  }));
-}
 
 // ============================================================================
 // 图标映射
@@ -303,39 +271,36 @@ const ImageRefItem: React.FC<ImageRefItemProps> = ({ preview, onClick }) => {
 
 interface FileRefItemProps {
   preview: FilePreview;
-  onClick?: () => void;
+  onClick: React.MouseEventHandler<HTMLButtonElement>;
+  mediaOwner?: object;
 }
 
-const FileRefItem: React.FC<FileRefItemProps> = ({ preview, onClick }) => {
+const FileRefItem: React.FC<FileRefItemProps> = ({ preview, onClick, mediaOwner }) => {
   const { t } = useTranslation('chatV2');
   const FileIcon = getFileTypeIconByMime(preview.mimeType);
   const displayName = useMemo(
     () => sanitizeAttachmentDisplayLabel(preview.name, t('contextDef.file.label', { defaultValue: '文件' })),
     [preview.name, t],
   );
+  const mode = resolveFilePreviewMode(preview.mimeType, preview.name);
+  if (mode === 'audio' || mode === 'video') {
+    return <InlineMediaPreview preview={preview} label={displayName} kind={mode} owner={mediaOwner ?? preview.ref} />;
+  }
 
   return (
-    // 低-13：div+onClick -> button，补齐键盘可达与语义
-    <button
-      type="button"
-      className={cn(
-        "relative w-16 h-16 rounded-xl overflow-hidden border border-border/40",
-        "bg-background hover:bg-[var(--interactive-hover)] transition-colors shadow-sm",
-        "flex flex-col items-center justify-center cursor-pointer",
-        "group shrink-0 text-left",
-        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
-      )}
+    <DsButton
+      variant="ghost"
+      size="sm"
+      className="!h-auto min-h-[var(--touch-target-size)] min-w-0 max-w-[min(14rem,100%)] !justify-start gap-2 rounded-xl bg-muted/40 px-3 py-2"
       title={displayName}
       aria-label={displayName}
       onClick={onClick}
     >
-      <div className="shrink-0 drop-shadow-sm mt-1">
-        <FileIcon size={32} />
-      </div>
-      <span className="text-2xs text-foreground/80 font-medium truncate w-full text-center px-1 mt-0.5">
-        {displayName}
+      <span className="shrink-0" aria-hidden>
+        <FileIcon size={22} />
       </span>
-    </button>
+      <ComposerResourceName name={displayName} className="min-w-0 text-sm font-medium" />
+    </DsButton>
   );
 };
 
@@ -349,7 +314,7 @@ const FileRefItem: React.FC<FileRefItemProps> = ({ preview, onClick }) => {
  * 显示用户消息中的上下文引用卡片
  * ★ 统一组件：合并了原 ContextRefsDisplay 和 MessageAttachments 的功能
  * 
- * 选区沿用输入框的横向来源按钮，其他引用保留方形卡片。
+ * 文件保留尾部版本和扩展名，图片和普通资源保留方形卡片。
  */
 export const ContextRefsDisplay: React.FC<ContextRefsDisplayProps> = ({
   contextSnapshot,
@@ -362,6 +327,8 @@ export const ContextRefsDisplay: React.FC<ContextRefsDisplayProps> = ({
   isLoadingFiles = false,
   unloadedImageCount = 0,
   onRequestAllImages,
+  mediaOwner,
+  align = 'end',
 }) => {
   const { t } = useTranslation('chatV2');
 
@@ -417,16 +384,21 @@ export const ContextRefsDisplay: React.FC<ContextRefsDisplayProps> = ({
   }, [imagePreviews, onRequestAllImages]);
 
   // ★ 处理文件点击
-  const handleFileClick = useCallback((file: FilePreview) => {
-    if (isRichDocument(file.mimeType, file.name)) {
-      // 富文档：在聊天页面右侧面板打开
-      openInChatPanel(file);
+  const handleFileClick = useCallback((file: FilePreview, target: EventTarget) => {
+    const mode = resolveFilePreviewMode(file.mimeType, file.name);
+    if (file.sourceId && (mode !== 'none' || !file.content || !file.isText)) {
+      window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
+        detail: {
+          id: file.sourceId, type: 'file',
+          title: sanitizeAttachmentDisplayLabel(file.name, t('contextDef.file.label')),
+          ...resolveChatPreviewSource(target),
+        },
+      }));
     } else {
-      // 简单文本：使用内联文档查看器
       setDocViewerFile(file);
       setDocViewerOpen(true);
     }
-  }, []);
+  }, [t]);
 
   // 没有引用、图片、文件时不渲染
   const hasContent = normalRefs.length > 0 || imagePreviews.length > 0 || filePreviews.length > 0 || unloadedImageCount > 0;
@@ -452,17 +424,21 @@ export const ContextRefsDisplay: React.FC<ContextRefsDisplayProps> = ({
   }));
 
   // 文件项
-  const renderFiles = () => filePreviews.map((preview) => ({
-    type: 'file' as const,
-    key: `file-${preview.id}`,
-    render: () => (
-      <FileRefItem
-        key={`file-${preview.id}`}
-        preview={preview}
-        onClick={() => handleFileClick(preview)}
-      />
-    )
-  }));
+  const renderFiles = () => filePreviews.map((preview) => {
+    const key = JSON.stringify([preview.id, preview.sourceId, preview.ref.hash]);
+    return {
+      type: 'file' as const,
+      key,
+      render: () => (
+        <FileRefItem
+          key={key}
+          preview={preview}
+          mediaOwner={mediaOwner}
+          onClick={(event) => handleFileClick(preview, event.currentTarget)}
+        />
+      ),
+    };
+  });
 
   // 普通引用项
   const renderNormals = () => normalRefs.map((ref) => ({
@@ -493,9 +469,8 @@ export const ContextRefsDisplay: React.FC<ContextRefsDisplayProps> = ({
   const hiddenCount = itemCount - visibleItems.length;
 
   return (
-    <div className={cn('flex min-w-0 max-w-full flex-col items-end gap-2', className)}>
-      {/* 网格布局容器，自动换行，右对齐 */}
-      <div className="flex max-w-full flex-wrap gap-2 justify-end">
+    <div className={cn('flex min-w-0 max-w-full flex-col gap-2', align === 'end' ? 'items-end' : 'items-start', className)}>
+      <div className={cn('flex min-w-0 max-w-full flex-wrap items-start gap-2', align === 'end' ? 'justify-end' : 'justify-start')}>
         
         {/* Loading 占位符 */}
         {isLoadingImages && (

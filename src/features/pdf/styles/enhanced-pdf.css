@@ -1953,6 +1953,12 @@
    双页视图
    ============================================================================ */
 
+/* The virtual rows are absolute. Give their parent a real width so oversized
+   single pages scroll from the left edge rather than being clipped at it. */
+.ds-reading-document {
+  width: 100%;
+}
+
 .ds-pdf__pages-container {
   display: flex;
   flex-direction: column;
@@ -1974,6 +1980,7 @@
 .ds-pdf__page-row.single {
   flex-direction: column;
   align-items: center;
+  align-items: safe center;
   gap: 0;
 }
 
@@ -2421,6 +2428,7 @@
   }
 
   .ds-pdf__jump-pill-btn,
+  .ds-pdf__capture-hud .ds-pdf__capture-cancel,
   .ds-pdf__capture-mode-btn {
     min-width: var(--touch-target-size, 44px);
     min-height: var(--touch-target-size, 44px);
@@ -2845,33 +2853,39 @@
 
 .ds-pdf__capture-hud {
   position: absolute;
-  top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
+  inset-block-start: 10px;
+  inset-inline: 12px;
+  margin-inline: auto;
+  width: fit-content;
   max-width: calc(100% - 24px);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-xl, 16px);
+  background: hsl(var(--popover) / 98%);
+  box-shadow: var(--shadow-content-elevated);
   z-index: 2;
   cursor: default;
 }
 
 .ds-pdf__capture-modes {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
-  border-radius: 999px;
-  border: 1px solid hsl(var(--border) / 35%);
-  background: hsl(var(--popover) / 96%);
-  backdrop-filter: var(--composer-panel-backdrop-filter, none);
-  box-shadow: var(--shadow-content-elevated);
-  max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
+  overscroll-behavior-inline: contain;
+}
+
+.ds-pdf__capture-hud .ds-pdf__capture-cancel {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
 }
 
 .ds-pdf__capture-mode-btn {
+  flex-shrink: 0;
   height: 24px;
   padding: 0 10px;
   border-radius: 999px;
@@ -2901,25 +2915,27 @@
 }
 
 .ds-pdf__capture-hint {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 100%;
-  padding: 4px 4px 4px 12px;
-  border-radius: 999px;
-  border: 1px solid hsl(var(--border) / 35%);
-  background: hsl(var(--popover));
-  color: hsl(var(--popover-foreground));
-  box-shadow: var(--shadow-content-elevated);
-  font-size: var(--font-size-sm);
-  cursor: default;
-}
-
-.ds-pdf__capture-hint > span {
   min-width: 0;
   overflow: hidden;
+  padding-inline: 4px;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--font-size-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@container (width < 720px) {
+  .ds-pdf__capture-layer:not([data-busy]) .ds-pdf__capture-hint {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    clip-path: inset(50%);
+  }
+
+  .ds-pdf__capture-layer[data-busy] .ds-pdf__capture-modes {
+    display: none;
+  }
 }
 
 .ds-pdf__capture-rect {
@@ -2933,9 +2949,12 @@
 .ds-pdf__capture-result {
   position: absolute;
   left: 50%;
-  bottom: 20px;
+  bottom: 12px;
   transform: translateX(-50%);
   width: min(520px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  box-sizing: border-box;
+  overflow: hidden;
   border-radius: 10px;
   border: 1px solid hsl(var(--border) / 35%);
   background: hsl(var(--popover));
@@ -2949,7 +2968,18 @@
   cursor: default;
 }
 
+.ds-pdf__capture-result-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ds-pdf__capture-result-body > * + * {
+  margin-top: 6px;
+}
+
 .ds-pdf__capture-result-header {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2970,10 +3000,13 @@
 }
 
 .ds-pdf__capture-result-textarea {
+  display: block;
   width: 100%;
-  resize: vertical;
+  box-sizing: border-box;
   min-height: 84px;
-  max-height: 220px;
+  field-sizing: content;
+  resize: none;
+  overflow: hidden;
   padding: 8px 10px;
   border-radius: 6px;
   border: 1px solid hsl(var(--border) / 35%);
@@ -3000,12 +3033,38 @@
 
 .ds-pdf__capture-result-actions {
   display: flex;
+  flex: none;
   align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
   padding-top: 6px;
   border-top: 1px solid hsl(var(--border) / 35%);
+}
+
+@container (max-width: 440px) {
+  .ds-pdf__capture-result {
+    width: calc(100% - 16px);
+    padding: 8px;
+    gap: 4px;
+  }
+
+  .ds-pdf__capture-result-actions {
+    gap: 2px;
+  }
+
+  .ds-pdf__capture-result-actions > button {
+    padding-inline: 6px;
+    white-space: nowrap;
+  }
+}
+
+@container (max-width: 340px) {
+  .ds-pdf__capture-result-actions > button > .ds-pdf__capture-label {
+    display: none;
+  }
+
+  .ds-pdf__capture-result-actions > button > .ds-pdf__capture-icon {
+    display: inline;
+  }
 }
 
 /* ============================================================================
@@ -3229,6 +3288,7 @@
     min-height: var(--touch-target-size, 44px);
   }
 
+  .ds-pdf__capture-hud .ds-pdf__capture-cancel,
   .ds-pdf__capture-mode-btn {
     min-width: var(--touch-target-size, 44px);
     min-height: var(--touch-target-size, 44px);
@@ -3837,3 +3897,48 @@
 }
 
 /* stylelint-enable selector-class-pattern */
+
+/* Keep both destinations in a fixed slot below the search controls, including small screens. */
+.ds-search-history {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 3px 0;
+  border-top: 1px solid hsl(var(--border) / 60%);
+}
+
+.ds-search-history .ds-search-history-step {
+  gap: 5px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 0 4px;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--font-size-xs, 12px);
+}
+
+.ds-search-history-step > span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ds-search-history-step b {
+  max-width: 42%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: hsl(var(--primary));
+  font-variant-numeric: tabular-nums;
+}
+
+.ds-reading-cue {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  border-radius: 2px;
+  outline: 2px solid hsl(var(--primary));
+  transform-origin: top left;
+}
+
+@media (pointer: coarse) {
+  .ds-search-history .ds-search-history-step { min-height: var(--touch-target-size, 44px); }
+}

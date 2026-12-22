@@ -79,10 +79,16 @@ describe('PDF page references by conversation', () => {
     const mobile = renderHook(() => usePdfPageRefs('responsive', owner));
     await act(async () => {});
     expect(mobile.result.current.pageRefs?.pages).toEqual([1, 5]);
+    expect(mobile.result.current.pageRefs?.pageTexts?.get(5)).toBe('Extracted on desktop');
+    expect(mobile.result.current.getSelectedPagesContext?.()).toMatchObject({ pages: [1, 5], locator: 'page:1,5' });
     expect(mobile.result.current.buildRefTags()).toBe('[PDF@book:1][PDF@book:5]');
     expect(mobile.result.current.getSelectedPagesContext?.()?.text).toContain('Extracted on desktop');
     act(() => deliverText(target, 1, 'Extracted after resize'));
     expect(mobile.result.current.getSelectedPagesContext?.()?.text).toContain('Extracted after resize');
+    act(() => mobile.result.current.removePageRef(1));
+    expect(mobile.result.current.pageRefs?.pageTexts?.get(1)).toBeUndefined();
+    expect(mobile.result.current.pageRefs?.pageTexts?.get(5)).toBe('Extracted on desktop');
+    expect(mobile.result.current.buildRefTags()).toBe('[PDF@book:5]');
     mobile.unmount();
     await act(async () => {});
     const reopened = renderHook(() => usePdfPageRefs('responsive', owner));

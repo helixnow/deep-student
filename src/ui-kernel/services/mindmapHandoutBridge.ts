@@ -481,7 +481,7 @@ interface ScannedMarkdownAnchor {
   endIndex: number;
 }
 
-function scanAnchorLinksInLine(line: string): ScannedMarkdownAnchor[] {
+export function scanAnchorLinksInLine(line: string): ScannedMarkdownAnchor[] {
   const results: ScannedMarkdownAnchor[] = [];
   let cursor = 0;
 

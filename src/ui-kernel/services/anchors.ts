@@ -3,7 +3,7 @@
  *
  * Implements:
  * 1. `<50ms` in-memory fast-path routing to mounted viewers (`'exact-focused'` > `'exact-mounted'`).
- * 2. Closed-pane auto-split fallback (`splitIfClosed !== false`) with a `1500ms` pending reveal flush.
+ * 2. Closed-pane auto-split fallback (`splitIfClosed !== false`) with a bounded pending reveal flush.
  * 3. Live in-memory + optional Tauri SQLite (`vfs_anchor_edges_*`) backlink edge graph.
  */
 import {
@@ -28,9 +28,12 @@ export type AnchorMatchQuality = 'exact-focused' | 'exact-mounted' | false;
 export interface AnchorRevealContext {
   pulse: boolean;
   signal?: AbortSignal;
+  readonly targetScopeId?: string;
 }
 
 export interface AnchorRevealHandler<K extends SemanticAnchorKind = SemanticAnchorKind> {
+  /** Identifies the host that owns the reader, not the document itself. */
+  scopeId?: string;
   /** Synchronous check (<1ms): does this mounted viewer currently hold `anchor.resourceId` (or `aliasResourceId`)? */
   canHandle: (anchor: Extract<SemanticAnchor, { kind: K }>) => AnchorMatchQuality;
   /** Scrolls/seeks to the exact sub-resource coordinate and triggers highlight pulse if `ctx.pulse` is true. */
@@ -41,6 +44,8 @@ export interface AnchorRevealHandler<K extends SemanticAnchorKind = SemanticAnch
 }
 
 export interface AnchorRevealOptions {
+  /** A host has already requested this reader. Wait only for that host, without opening a second pane. */
+  targetScopeId?: string;
   /** Open in a split/adjacent pane if no currently mounted pane holds this resource (default: true). */
   splitIfClosed?: boolean;
   /** Trigger visual pulse on the revealed target (default: true). */
@@ -112,6 +117,7 @@ interface RegisteredHandlerEntry {
   readonly handler: AnchorRevealHandler<SemanticAnchorKind>;
   active: boolean;
   readonly lifetime: AbortController;
+  detachActiveSignal?: () => void;
 }
 
 interface PendingWaiterOutcome {
@@ -121,8 +127,10 @@ interface PendingWaiterOutcome {
 
 interface PendingRevealWaiter {
   readonly anchor: SemanticAnchor;
+  readonly targetScopeId?: string;
   readonly pulse: boolean;
   readonly signal?: AbortSignal;
+  readonly callerSignal?: AbortSignal;
   claimed: boolean;
   readonly failedHandlers: Set<number>;
   promise: Promise<PendingWaiterOutcome>;
@@ -161,13 +169,13 @@ export class AnchorRegistry implements UiAnchorsHandle {
 
   private readonly openAnchor?: OpenAnchorAdapter;
   private readonly anchorEdgesAdapter?: AnchorEdgesAdapter;
-  private readonly pendingRevealTimeoutMs: number;
+  private readonly pendingRevealTimeoutMs?: number;
   private readonly onError?: (error: unknown) => void;
 
   constructor(options: AnchorRegistryOptions = {}) {
     this.openAnchor = options.openAnchor;
     this.anchorEdgesAdapter = options.anchorEdges;
-    this.pendingRevealTimeoutMs = options.pendingRevealTimeoutMs ?? DEFAULT_PENDING_REVEAL_TIMEOUT_MS;
+    this.pendingRevealTimeoutMs = options.pendingRevealTimeoutMs;
     this.onError = options.onError;
   }
 
@@ -199,29 +207,65 @@ export class AnchorRegistry implements UiAnchorsHandle {
       disposed = true;
       entry.active = false;
       entry.lifetime.abort();
+      entry.detachActiveSignal?.();
+      entry.detachActiveSignal = undefined;
       bucket?.delete(seq);
     };
   }
 
   private async revealWithHandler(
     entry: RegisteredHandlerEntry, anchor: SemanticAnchor, pulse: boolean, signal?: AbortSignal,
+    targetScopeId?: string, postHandoffSignal: AbortSignal | undefined = signal,
   ): Promise<boolean> {
-    if (!entry.active || signal?.aborted) return false;
+    if (!entry.active || signal?.aborted || postHandoffSignal?.aborted) return false;
+    entry.detachActiveSignal?.();
+    entry.detachActiveSignal = undefined;
     const controller = new AbortController();
-    const abort = () => controller.abort();
-    entry.lifetime.signal.addEventListener('abort', abort, { once: true });
-    signal?.addEventListener('abort', abort, { once: true });
+    const handoffAbort = () => controller.abort();
+    const detach = () => {
+      entry.lifetime.signal.removeEventListener('abort', detach);
+      postHandoffSignal?.removeEventListener('abort', postAbort);
+      if (entry.detachActiveSignal === detach) entry.detachActiveSignal = undefined;
+    };
+    const postAbort = () => {
+      detach();
+      controller.abort();
+    };
+    entry.lifetime.signal.addEventListener('abort', handoffAbort, { once: true });
+    signal?.addEventListener('abort', handoffAbort, { once: true });
+    if (postHandoffSignal && postHandoffSignal !== signal) {
+      postHandoffSignal.addEventListener('abort', handoffAbort, { once: true });
+    }
     let cancel!: () => void;
     const cancelled = new Promise<boolean>(resolve => { cancel = () => resolve(false); });
     controller.signal.addEventListener('abort', cancel, { once: true });
+    let handoffSucceeded = false;
     try {
-      return Boolean(await Promise.race([
-        entry.handler.reveal(anchor, { pulse, signal: controller.signal }), cancelled,
-      ])) && entry.active && !controller.signal.aborted;
+      const revealed = Boolean(await Promise.race([
+        entry.handler.reveal(anchor, { pulse, signal: controller.signal, ...(targetScopeId ? { targetScopeId } : {}) }), cancelled,
+      ]));
+      handoffSucceeded = revealed && entry.active && !controller.signal.aborted
+        && !signal?.aborted && !postHandoffSignal?.aborted && !this.disposed;
+      return handoffSucceeded;
     } finally {
-      entry.lifetime.signal.removeEventListener('abort', abort);
-      signal?.removeEventListener('abort', abort);
+      entry.lifetime.signal.removeEventListener('abort', handoffAbort);
+      signal?.removeEventListener('abort', handoffAbort);
+      if (postHandoffSignal && postHandoffSignal !== signal) {
+        postHandoffSignal.removeEventListener('abort', handoffAbort);
+      }
       controller.signal.removeEventListener('abort', cancel);
+      if (handoffSucceeded && postHandoffSignal) {
+        if (postHandoffSignal.aborted) {
+          controller.abort();
+        } else {
+          // Forward only the caller's external abort signal past handoff; unregistering only detaches.
+          postHandoffSignal.addEventListener('abort', postAbort, { once: true });
+          entry.lifetime.signal.addEventListener('abort', detach, { once: true });
+          entry.detachActiveSignal = detach;
+        }
+      } else if (!handoffSucceeded) {
+        controller.abort();
+      }
     }
   }
 
@@ -232,10 +276,12 @@ export class AnchorRegistry implements UiAnchorsHandle {
       const attempted = new Set(waiter.failedHandlers);
       try {
         let entry: RegisteredHandlerEntry | null;
-        while (!waiter.signal?.aborted && (entry = this.findBestHandler(waiter.anchor, attempted))) {
+        while (!waiter.signal?.aborted && (entry = this.findBestHandler(waiter.anchor, attempted, waiter.targetScopeId))) {
           attempted.add(entry.seq);
           try {
-            const ok = await this.revealWithHandler(entry, waiter.anchor, waiter.pulse, waiter.signal);
+            const ok = await this.revealWithHandler(
+              entry, waiter.anchor, waiter.pulse, waiter.signal, waiter.targetScopeId, waiter.callerSignal,
+            );
             if (ok && entry.active && !waiter.signal?.aborted) {
               waiter.settle({ claimed: true, revealed: true });
               return;
@@ -251,7 +297,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
     });
   }
 
-  private findBestHandler(anchor: SemanticAnchor, excluded?: ReadonlySet<number>): RegisteredHandlerEntry | null {
+  private findBestHandler(anchor: SemanticAnchor, excluded?: ReadonlySet<number>, targetScopeId?: string): RegisteredHandlerEntry | null {
     const bucket = this.handlersByKind.get(anchor.kind);
     if (!bucket || bucket.size === 0) return null;
 
@@ -260,6 +306,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
 
     for (const entry of bucket.values()) {
       if (!entry.active || excluded?.has(entry.seq)) continue;
+      if (targetScopeId && entry.handler.scopeId !== targetScopeId) continue;
       let quality: AnchorMatchQuality = false;
       try {
         quality = entry.handler.canHandle(anchor);
@@ -282,6 +329,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
     anchor: SemanticAnchor,
     pulse: boolean,
     signal?: AbortSignal,
+    targetScopeId?: string,
   ): PendingRevealWaiter {
     let settleFn!: (outcome: PendingWaiterOutcome) => void;
     const handles: {
@@ -304,7 +352,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
       if (handles.retry !== undefined) clearInterval(handles.retry);
       cleanupAbort();
       this.pendingWaiters.delete(waiter);
-      lifetime.abort();
+      if (!outcome.revealed) lifetime.abort();
       settleFn(outcome);
     };
 
@@ -320,8 +368,10 @@ export class AnchorRegistry implements UiAnchorsHandle {
 
     const waiter: PendingRevealWaiter = {
       anchor,
+      targetScopeId,
       pulse,
       signal: lifetime.signal,
+      callerSignal: signal,
       claimed: false,
       failedHandlers: new Set(),
       promise,
@@ -338,9 +388,13 @@ export class AnchorRegistry implements UiAnchorsHandle {
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    // A cold PDF may still be importing its viewer and loading the document.
+    // Keep exact regions alive for the same window as the PDF page focus path.
+    const timeout = this.pendingRevealTimeoutMs ??
+      (anchor.kind === 'pdf' ? 5000 : DEFAULT_PENDING_REVEAL_TIMEOUT_MS);
     handles.timer = setTimeout(() => {
       settle({ claimed: false, revealed: false });
-    }, this.pendingRevealTimeoutMs);
+    }, timeout);
 
     this.pendingWaiters.add(waiter);
     // Viewers can register before their document/player is ready, without registering again.
@@ -370,12 +424,12 @@ export class AnchorRegistry implements UiAnchorsHandle {
     // 1. Fast path (<50ms in-memory): route directly to an already-mounted viewer.
     const attemptedHandlers = new Set<number>();
     let existing: RegisteredHandlerEntry | null;
-    while ((existing = this.findBestHandler(anchor, attemptedHandlers))) {
+    while ((existing = this.findBestHandler(anchor, attemptedHandlers, options?.targetScopeId))) {
       attemptedHandlers.add(existing.seq);
       let revealed = false;
       try {
         revealed = Boolean(
-          await this.revealWithHandler(existing, anchor, pulse, options?.signal),
+          await this.revealWithHandler(existing, anchor, pulse, options?.signal, options?.targetScopeId),
         );
       } catch (error) {
         this.onError?.(error);
@@ -390,6 +444,13 @@ export class AnchorRegistry implements UiAnchorsHandle {
       }
     }
 
+    // A targeted preview opens asynchronously inside a host that already owns
+    // the navigation. The global auto-split fallback could open a duplicate.
+    if (options?.targetScopeId && !this.disposed && !options.signal?.aborted) {
+      const waiter = this.createPendingWaiter(anchor, pulse, options.signal, options.targetScopeId);
+      const { revealed } = await waiter.promise;
+      return { ok: revealed, outcome: revealed ? 'opened-and-revealed' : 'unhandled', elapsedMs: elapsed() };
+    }
     // 2. Closed-pane auto-split fallback.
     if (!splitIfClosed || !this.openAnchor || options?.signal?.aborted || this.disposed) {
       return {
@@ -621,6 +682,8 @@ export class AnchorRegistry implements UiAnchorsHandle {
       for (const entry of bucket.values()) {
         entry.active = false;
         entry.lifetime.abort();
+        entry.detachActiveSignal?.();
+        entry.detachActiveSignal = undefined;
       }
     }
     this.handlersByKind.clear();

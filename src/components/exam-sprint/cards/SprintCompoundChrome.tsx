@@ -3,9 +3,10 @@ import { useTranslation } from 'react-i18next';
 import { ArrowSquareOut, ArrowUUpLeft, CaretRight } from '@phosphor-icons/react';
 import { renderCardFaceLatexHtml } from '@/components/anki/utils/cardFaceLatex';
 import { DsButton } from '@/components/ui/DsButton';
-import { coarseHitClassFor28 } from '@/components/ui/coarseHit';
+import { ReviewSourceRow, reviewSourceLinkClass } from '@/components/review/ReviewSourceRow';
 import { cn } from '@/utils/cn';
 import type { NormalizedCompoundExcerpt } from '../compoundCardModel';
+import { distinguishReviewLabels } from '@/platform/navigation/reviewAnchorLabels';
 import { formatProvenancePillLabel } from '../sourceAnchorBridge';
 import {
   type ResolvedSprintSourceAnchor,
@@ -148,6 +149,22 @@ export const SprintCompoundEvidenceBlocks: React.FC<SprintCompoundEvidenceBlocks
                 ? formatProvenancePillLabel(excerpt.anchor, t)
                 : null;
 
+              const target = excerpt.anchor;
+              const sourceLink = target && pillLabel && onRevealAnchor ? (
+                <DsButton
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className={cn(reviewSourceLinkClass, '!h-auto min-h-7 max-w-[45%] whitespace-normal break-all font-mono')}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onRevealAnchor(target);
+                  }}
+                >
+                  {pillLabel}
+                </DsButton>
+              ) : null;
+
               if (excerpt.imageSrc) {
                 return (
                   <div
@@ -178,23 +195,7 @@ export const SprintCompoundEvidenceBlocks: React.FC<SprintCompoundEvidenceBlocks
                             />
                           ) : null}
                         </div>
-                        {excerpt.anchor && pillLabel && onRevealAnchor ? (
-                          <DsButton
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              onRevealAnchor(excerpt.anchor!);
-                            }}
-                            className={cn(
-                              coarseHitClassFor28,
-                              '!h-6 !min-h-0 shrink-0 rounded border border-border/45 bg-card/60 px-2 font-mono text-2xs font-normal tabular-nums text-muted-foreground hover:border-primary/40 hover:text-primary',
-                            )}
-                          >
-                            <span>{pillLabel}</span>
-                          </DsButton>
-                        ) : null}
+                        {sourceLink}
                       </div>
                     ) : null}
                   </div>
@@ -220,23 +221,7 @@ export const SprintCompoundEvidenceBlocks: React.FC<SprintCompoundEvidenceBlocks
                     ) : null}
                   </div>
 
-                  {excerpt.anchor && pillLabel && onRevealAnchor ? (
-                    <DsButton
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onRevealAnchor(excerpt.anchor!);
-                      }}
-                      className={cn(
-                        coarseHitClassFor28,
-                        '!h-6 !min-h-0 shrink-0 rounded border border-border/45 bg-card/60 px-2 font-mono text-2xs font-normal tabular-nums text-muted-foreground hover:border-primary/40 hover:text-primary',
-                      )}
-                    >
-                      <span>{pillLabel}</span>
-                    </DsButton>
-                  ) : null}
+                  {sourceLink}
                 </div>
               );
             })}
@@ -285,125 +270,52 @@ export const SprintProvenanceBar: React.FC<SprintProvenanceBarProps> = ({
 }) => {
   const { t } = useTranslation('review');
 
-  if (anchors.length === 0) return null;
+  const multiple = anchors.length > 1;
+  if (!anchors.length || (!multiple && !revealed)) return null;
 
-  if (anchors.length > 1) {
-    return (
-      <div
-        data-testid="sprint-provenance-bar"
-        className="flex flex-wrap items-center justify-between gap-2 px-0.5 py-1"
-      >
-        <span className="text-xs font-medium text-muted-foreground">
-          {t('examSprint.player.provenance.label')}
-        </span>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {anchors.map((anchor, index) => {
-            const pillLabel = formatProvenancePillLabel(anchor, t);
-            const isPrimary = index === 0;
-            return (
-              <React.Fragment key={anchor.canonicalUri}>
-                {index > 0 ? (
-                  <span className="select-none text-xs text-muted-foreground/60" aria-hidden="true">
-                    ·
-                  </span>
-                ) : null}
-                <DsButton
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid={isPrimary ? primaryButtonTestId : `sprint-provenance-pill-${index}`}
-                  data-provenance-index={index}
-                  data-anchor-uri={anchor.canonicalUri}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onRevealAnchor(anchor);
-                  }}
-                  className={cn(
-                    '!h-auto min-h-[44px] sm:min-h-[38px] gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-xs tabular-nums transition-colors active:scale-95 active:opacity-80',
-                    isPrimary
-                      ? 'border-primary/35 bg-primary/[0.08] font-medium text-primary hover:bg-primary/[0.14]'
-                      : 'border-border/35 bg-card text-foreground hover:border-border/60 hover:bg-muted/60',
-                  )}
-                >
-                  <span>{pillLabel}</span>
-                  {isPrimary ? (
-                    <kbd className="ml-0.5 hidden rounded border border-primary/25 bg-background/70 px-1.5 py-0.5 font-mono text-2xs text-primary sm:inline-block">
-                      O
-                    </kbd>
-                  ) : null}
-                </DsButton>
-              </React.Fragment>
-            );
-          })}
-        </div>
-      </div>
-    );
-  }
-
-  if (!revealed) return null;
-
-  const singleAnchor = anchors[0]!;
-  const singlePill =
-    singleAnchor.kind === 'pdf' && singleAnchor.page !== null && singleAnchor.page >= 1
-      ? `P.${singleAnchor.page}`
-      : singleAnchor.kind === 'media' && singleAnchor.startMs !== null && singleAnchor.startMs >= 0
-        ? formatProvenancePillLabel(singleAnchor, t)
-        : null;
-
+  const label = t('examSprint.player.provenance.label');
+  const locations = distinguishReviewLabels(anchors.map(anchor => ({
+    label: formatProvenancePillLabel(anchor, t),
+    hint: revealed ? anchor.quote || anchor.label : null,
+  })));
+  const SourceIcon = accentPrimary ? ArrowUUpLeft : ArrowSquareOut;
   return (
-    <div
-      data-testid="sprint-provenance-bar"
-      className={cn(
-        'flex items-center gap-2',
-        leadingLabel ? 'justify-between' : 'justify-end',
-      )}
-    >
-      {leadingLabel ? (
-        <span className="truncate text-xs text-muted-foreground">{leadingLabel}</span>
-      ) : null}
-
-      <DsButton
-        type="button"
-        variant="ghost"
-        size="sm"
-        data-testid={primaryButtonTestId}
-        data-provenance-index={0}
-        data-anchor-uri={singleAnchor.canonicalUri}
-        onClick={(event) => {
-          event.stopPropagation();
-          onRevealAnchor(singleAnchor);
-        }}
-        className={cn(
-          '!h-auto min-h-[44px] sm:min-h-[38px] shrink-0 gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors active:scale-95 active:opacity-80',
-          accentPrimary
-            ? 'border-primary/30 bg-primary/[0.08] text-primary hover:bg-primary/[0.14]'
-            : 'border-border/35 bg-card/70 text-muted-foreground hover:bg-muted/60 hover:text-foreground',
-        )}
-      >
-        {accentPrimary ? (
-          <ArrowUUpLeft size={14} weight="bold" aria-hidden="true" />
-        ) : (
-          <ArrowSquareOut size={14} aria-hidden="true" />
-        )}
-        <span>{t('examSprint.player.revealSource')}</span>
-        {singlePill ? (
-          <>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums">{singlePill}</span>
-          </>
-        ) : null}
-        <kbd
-          className={cn(
-            'ml-1 hidden rounded border px-1.5 py-0.5 font-mono text-2xs sm:inline-block',
-            accentPrimary
-              ? 'border-primary/25 bg-background/60 text-primary'
-              : 'border-border/35 bg-muted/50 text-muted-foreground',
-          )}
-        >
-          O
-        </kbd>
-      </DsButton>
+    <div data-testid="sprint-provenance-bar" className="min-w-0 max-w-full">
+      <ReviewSourceRow label={label}>
+        {multiple && <span className="text-xs text-muted-foreground">{label}</span>}
+        {anchors.map((anchor, index) => {
+          const primary = index === 0;
+          const showLocation = multiple || anchor.kind === 'pdf' || anchor.kind === 'media';
+          return (
+            <DsButton
+              key={anchor.canonicalUri}
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid={primary ? primaryButtonTestId : `sprint-provenance-pill-${index}`}
+              data-provenance-index={index}
+              data-anchor-uri={anchor.canonicalUri}
+              aria-keyshortcuts={primary ? 'O' : undefined}
+              className={cn(reviewSourceLinkClass, 'min-h-[44px] lg:min-h-[38px]', multiple && 'font-mono')}
+              onClick={() => onRevealAnchor(anchor)}
+            >
+              {!multiple && (
+                <>
+                  <SourceIcon size={14} aria-hidden="true" />
+                  <span>{t('examSprint.player.revealSource')}</span>
+                </>
+              )}
+              {showLocation && <span className="font-mono">{locations[index]}</span>}
+              {primary && (
+                <kbd aria-hidden="true" className="ml-0.5 hidden font-mono text-2xs text-muted-foreground sm:inline-block">
+                  O
+                </kbd>
+              )}
+            </DsButton>
+          );
+        })}
+        {!multiple && leadingLabel && <span className="text-xs text-muted-foreground">{leadingLabel}</span>}
+      </ReviewSourceRow>
     </div>
   );
 };

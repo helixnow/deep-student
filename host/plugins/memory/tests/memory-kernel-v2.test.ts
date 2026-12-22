@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { setupMemoryHost, type MemoryHost } from './support.ts';
+import { globalToolContext, setupMemoryHost, type MemoryHost } from './support.ts';
 import { createNote } from '../repository/vfs.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
 import type { MemoryInspectionView, MemoryProvider } from '../api.ts';
@@ -31,7 +31,7 @@ function providerOf(host: MemoryHost['host']): MemoryProvider {
 
 function makeToolCtx(sessionId = 'sess_m1'): ExecutionContext {
   return {
-    session_id: sessionId,
+    ...globalToolContext(sessionId),
     message_id: 'msg_1',
     block_id: 'blk_1',
     variant_id: null,

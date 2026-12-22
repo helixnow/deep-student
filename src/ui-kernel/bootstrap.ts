@@ -29,7 +29,7 @@ async function openAnchorViaHost(
   anchor: SemanticAnchor,
   options: { splitIfClosed: boolean },
 ): Promise<boolean> {
-  if (anchor.kind === 'custom') {
+  if (anchor.kind === 'custom' && anchor.namespace !== 'table' && anchor.namespace !== 'office') {
     if (anchor.namespace === 'browser' && /^https?:/i.test(anchor.locator.trim())) {
       const targetUrl = anchor.locator.trim();
       try {
@@ -84,7 +84,9 @@ async function openAnchorViaHost(
 
   switch (anchor.kind) {
     case 'pdf': {
-      if (hasDocument) {
+      // In the classic shell the global chat preview would compete with the
+      // library for a cold reveal. Only the workbench needs this launch event.
+      if (hasDocument && workbenchEnabled) {
         dispatchTypedEvent('pdf-ref:open', {
           sourceId: anchor.resourceId,
           pageNumber: anchor.page,
@@ -110,7 +112,7 @@ async function openAnchorViaHost(
     }
     case 'media': {
       const seconds = anchor.startMs / 1000;
-      if (hasDocument) {
+      if (hasDocument && workbenchEnabled) {
         dispatchTypedEvent('media-ref:open', {
           resourceId: anchor.resourceId,
           seconds,
@@ -173,6 +175,9 @@ async function openAnchorViaHost(
       }
       return true;
     }
+    // CSV/TSV selection and EPUB both use the normal file open path. The
+    // mounted reader claims the pending reveal after checking its own locator.
+    case 'custom':
     case 'epub': {
       await navigateAppEvent('NAVIGATE_TO_VIEW', {
         view: 'learning-hub',

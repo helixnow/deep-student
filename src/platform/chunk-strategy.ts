@@ -358,6 +358,10 @@ export function createManualChunks(options: ManualChunkOptions = {}) {
   const groupLocaleChunks = options.groupLocaleChunks === true;
   const groupWebAppShell = options.groupWebAppShell === true;
   return function manualChunks(id: string, meta: Rollup.ManualChunkMeta): string | undefined {
+    // Web 入口和渲染器都静态引用这个 DOM 模块。并入 app-main 会在桥安装前执行应用。
+    if (groupWebAppShell && normalizePath(id).endsWith('/src/platform/browser-clipboard.ts')) {
+      return 'web-clipboard';
+    }
     if (groupWebAppShell && normalizePath(id).includes('/src/mcp/mcpClientSdk.')) {
       return 'mcp-client-sdk';
     }

@@ -4,7 +4,7 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { sessionManager } from '../core/session/sessionManager';
 import { groupCache } from '../core/store/groupCache';
 import { getSessionTitleText } from '../utils/sessionTitle';
-import { buildPinnedSessionMetadata } from '../utils/sessionPin';
+import { buildPinnedSessionMetadata, isSuperAgentSession } from '../utils/sessionPin';
 import type { CreateGroupRequest, SessionGroup, UpdateGroupRequest } from '../types/group';
 import type { ChatSession } from '../types/session';
 import type { DragEndEvent } from '@dnd-kit/core';
@@ -152,16 +152,19 @@ export function useSessionEdit(deps: UseSessionEditDeps) {
 
   const togglePinSession = useCallback(async (sessionId: string, pinned: boolean, metadata?: ChatSession['metadata']) => {
     try {
-      const nextMetadata = buildPinnedSessionMetadata(metadata, pinned);
-      await invoke('chat_v2_update_session_settings', {
+      const effectivePinned = pinned || isSuperAgentSession({ metadata });
+      const updated = await invoke<ChatSession | undefined>('chat_v2_update_session_settings', {
         sessionId,
-        settings: { metadata: nextMetadata ?? null },
+        settings: { metadataPatch: { pinned: effectivePinned ? true : null } },
       });
 
       setSessions((prev) =>
         prev.map((session) =>
           session.id === sessionId
-            ? { ...session, metadata: nextMetadata }
+            ? {
+                ...session,
+                metadata: updated?.metadata ?? buildPinnedSessionMetadata(session.metadata, effectivePinned),
+              }
             : session
         )
       );

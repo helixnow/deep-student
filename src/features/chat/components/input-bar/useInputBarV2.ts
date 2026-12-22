@@ -13,6 +13,7 @@ import type { ChatStore } from '../../core/types/store';
 import { COMPOSER_PANEL_KEYS, type AttachmentMeta, type PanelStates, type PdfProcessingStatus } from '../../core/types/common';
 import { QUEUE_HARD_CAP, RetiredDraftError } from '../../core/types/queue';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import type { SelectedPdfPagesContextSnapshot } from './usePdfPageRefs';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { resolveDistinctModelDisplayLabel } from '@/utils/modelDisplayLabel';
 import { getCachedModels } from '../../hooks/useAvailableModels';
@@ -79,12 +80,7 @@ export interface UseInputBarV2Options {
   /** ★ 构建 PDF 页码引用标签字符串（如 [PDF@sourceId:1][PDF@sourceId:3]） */
   buildPdfRefTags?: () => string;
   /** ★ 获取「选择此页」抽取的页面正文快照（发送时自动注入 <selection> 上下文） */
-  getSelectedPagesContext?: (external?: boolean) => {
-    sourceId: string;
-    sourceName: string;
-    locator: string;
-    text: string;
-  } | null;
+  getSelectedPagesContext?: (external?: boolean) => SelectedPdfPagesContextSnapshot | null;
   /** ★ 清除 PDF 页码选择（发送成功后调用） */
   clearPdfPageRefs?: () => void;
   /** 发送提交时同步清理会话级 LRU 草稿 */
@@ -570,6 +566,7 @@ export function useInputBarV2(
             kind: 'pdf',
             sourceId: selectedPagesSnapshot.sourceId || undefined,
             locator: selectedPagesSnapshot.locator,
+            pages: selectedPagesSnapshot.pages,
             pagesContext: true,
             title: selectedPagesSnapshot.sourceName,
           },

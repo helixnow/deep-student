@@ -54,11 +54,17 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
     if (input.taskContext !== 'chat_v2' && !usage) throw AppError.configuration('统一流式用量记录需要 F3 llmUsage.recordLlmUsageCacheExtWithIdentity 服务');
     if (runtimeEnv('CHAT_V2_CACHE_DEBUG') === '1' && !usage) throw AppError.configuration('Prompt-cache 调试需要 F3 llmUsage.cacheDebugEnabled 服务');
     assertCurrentDelivery(input);
+    const stateScope = computeReasoningStateScope(config);
+    const officeSample = input.officeSampleForProvider?.(config.id, stateScope, config.isMultimodal === true);
+    if (officeSample) {
+      const chatHistory = [...input.chatHistory];
+      chatHistory.splice(officeSample.index, 0, officeSample.message);
+      input = { ...input, chatHistory };
+    }
     const body = await buildModel2Request(config, input, runtime.settings, runtime.mcp, runtime.webSearch());
     const requestBytes = utf8ByteLength(JSON.stringify(body));
     const started = performance.now();
     const requestId = randomUUID();
-    const stateScope = computeReasoningStateScope(config);
     let close: (() => void) | undefined;
     try {
       if (cancel.aborted || await manager.consumePendingCancel(input.streamEvent)) throw AppError.llm('请求已被用户取消');
@@ -78,7 +84,8 @@ export function createModel2StreamingService(runtime: Model2StreamingRuntime): L
         ? { log_dir: runtime.log?.debugLogs.ensureDir() ?? join(runtime.dataDir, 'logs', 'debug-logs') } : null;
       // Observations include accessibility text as well as images. Neither belongs in debug logs or events.
       logAndEmitLlmRequest('CHAT_STREAM', input.sink, input.streamEvent, input.messageId ?? null,
-        config.model, prepared.request.url, input.desktopScope ? { model: config.model, desktop: true } : prepared.request.body, persist);
+        config.model, prepared.request.url, input.desktopScope ? { model: config.model, desktop: true }
+          : officeSample ? { model: config.model, officePreview: true } : prepared.request.body, persist);
       emitModel2(input, `${input.streamEvent}_start`, { id: requestId, model: config.model, request_bytes: requestBytes }, '发送开始事件失败');
       const established = await establishModel2(prepared, config, input, requestId, retries, manager, cancel, runtime.fetch, runtime.codex);
       close = established.close;

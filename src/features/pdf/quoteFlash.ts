@@ -23,11 +23,13 @@ export function findQuoteSpans(spans: readonly HTMLElement[], quote: string): HT
     joined += text;
     for (let i = 0; i < text.length; i += 1) owner.push(index);
   });
-  for (const length of [24, 12]) {
+  for (const length of [target.length, 24, 12]) {
     const needle = target.slice(0, Math.min(length, target.length));
     if (needle.length < 4) continue;
     const start = joined.indexOf(needle);
     if (start < 0) continue;
+    // Without a region, a repeated quote cannot identify a single passage.
+    if (joined.indexOf(needle, start + 1) !== -1) return [];
     const end = Math.min(start + target.length, joined.length) - 1;
     const hit = new Set<number>();
     for (let i = start; i <= end; i += 1) hit.add(owner[i]);
@@ -46,7 +48,10 @@ export async function flashQuoteOnPage(root: ParentNode, pageNumber: number, quo
     if (spans.length > 0) {
       const hits = findQuoteSpans(spans, quote);
       if (hits.length === 0) return false;
-      hits[0].scrollIntoView({ block: 'center', behavior: 'smooth' });
+      hits[0].scrollIntoView({
+        block: 'center',
+        behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+      });
       hits.forEach((span) => span.classList.add(FLASH_CLASS));
       void waitForPdfTask(FLASH_MS, signal).then(() => hits.forEach((span) => span.classList.remove(FLASH_CLASS)));
       return true;

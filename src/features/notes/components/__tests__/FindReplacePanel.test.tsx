@@ -7,6 +7,7 @@ import type { CrepeEditorApi } from '@/components/crepe/types';
 import { BACK_PRIORITY, handleAndroidBack, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 
 import { FindReplacePanel } from '../FindReplacePanel';
+import { bindSearchQuery, searchLocations } from '@/dstu/searchLocations';
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => undefined },
@@ -134,6 +135,88 @@ describe('FindReplacePanel accessibility', () => {
       initialMatch={{ index: 0, before: '', after: ' cat' }} onClose={vi.fn()} />);
     await act(async () => { await vi.runAllTimersAsync(); });
     expect(screen.getByText('1/2')).toBeVisible();
+  });
+
+  it.each([
+    ['信息熵', '## 第 12 章：信息熵', '第 12 章：信息熵'],
+    ['Entropy', '这里用 **Entropy** 表示信息熵。', '这里用 Entropy 表示信息熵。'],
+    ['Entropy', '- 复习 Entropy 练习。', '复习 Entropy 练习。'],
+    ['Entropy', '行内代码 `Entropy` 函数。', '行内代码 Entropy 函数。'],
+    ['Entropy', '计算 2 * Entropy * 3。', '计算 2 * Entropy * 3。'],
+    ['Entropy', '保留 \\*Entropy\\* 符号。', '保留 *Entropy* 符号。'],
+  ])('resolves %s at the second rendered passage of %s', async (query, source, rendered) => {
+    const { api, view } = createEditor();
+    const schema = view.state.schema;
+    const paragraph = (text: string) => schema.node('paragraph', null, schema.text(text));
+    view.state = EditorState.create({ schema, doc: schema.node('doc', null, [paragraph('first ' + query), paragraph(rendered)]) });
+    const [before, after] = source.split(query);
+    render(<FindReplacePanel editorApi={api} initialQuery={query}
+      initialMatch={{ index: 1, before, after }} onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    expect(screen.getByText('2/2')).toBeVisible();
+    expect(screen.queryByText('notes:findReplace.previewChanged')).toBeNull();
+  });
+
+  it.each([
+    ['second *Tracepoint* here', ['first Tracepoint here', 'second Tracepoint here'], '2/2', false],
+    ['> second Tracepoint here', ['first Tracepoint here', 'second Tracepoint here'], '2/2', false],
+    ['## Tracepoint', ['wholly different Tracepoint section'], '1/1', true],
+    ['## Tracepoint', ['second Tracepoint here', 'Tracepoint'], '2/2', false],
+    ['## Tracepoint', ['Tracepoint', 'Tracepoint'], '1/2', true],
+    ['keep \\*Tracepoint\\* here', ['keep Tracepoint here', 'keep *Tracepoint* here'], '2/2', false],
+    ['keep \\*\\*Tracepoint\\*\\* here', ['keep Tracepoint here', 'keep **Tracepoint** here'], '2/2', false],
+    ['2*Tracepoint*3', ['2Tracepoint3', '2*Tracepoint*3'], '2/2', false],
+  ] as const)('checks the library excerpt %s against the rendered draft %j', async (source, draft, count, warning) => {
+    const query = 'Tracepoint';
+    const [before, after] = source.split(query);
+    const node = bindSearchQuery({
+      type: 'note', id: 'n', name: 'n', sourceId: 'n', path: '/n', createdAt: 1, updatedAt: 1,
+      metadata: { snippet: source, searchLocations: [
+        { snippet: 'first Tracepoint here', offset: 6, before: 'first ', after: ' here' },
+        { snippet: source, offset: before.length, before, after },
+      ] },
+    }, query);
+    const location = searchLocations(node)[1];
+    if (location?.kind !== 'note') throw new Error('Missing note location');
+    const { api, view } = createEditor();
+    const schema = view.state.schema;
+    const body = draft.map(text => schema.node('paragraph', null, schema.text(text)));
+    view.state = EditorState.create({ schema, doc: schema.node('doc', null, body) });
+    render(<FindReplacePanel editorApi={api} initialQuery={query}
+      initialMatch={location.match} onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    expect(screen.getByText(count)).toBeVisible();
+    expect(Boolean(screen.queryByText('notes:findReplace.previewChanged'))).toBe(warning);
+  });
+
+  it('does not claim to identify a saved occurrence when two contexts match', async () => {
+    const { api, view } = createEditor();
+    const schema = view.state.schema;
+    const repeated = schema.node('paragraph', null, schema.text('a cat.'));
+    view.state = EditorState.create({ schema, doc: schema.node('doc', null, [repeated, repeated]) });
+    render(<FindReplacePanel editorApi={api} initialQuery="cat"
+      initialMatch={{ index: 1, before: 'a ', after: '.' }} onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    expect(screen.getByText('1/2')).toBeVisible();
+    expect(screen.getByText('notes:findReplace.previewChanged')).toBeVisible();
+  });
+
+  it('treats different Markdown whitespace as the same preview context', async () => {
+    const { api } = createEditor();
+    render(<FindReplacePanel editorApi={api} initialQuery="cat" readFirst
+      initialMatch={{ index: 0, before: 'cat   ', after: '' }} onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    expect(screen.getByText('2/2')).toBeVisible();
+    expect(screen.queryByText('notes:findReplace.previewChanged')).toBeNull();
+  });
+
+  it('announces a context mismatch instead of jumping to an unverified ordinal', async () => {
+    const { api } = createEditor();
+    render(<FindReplacePanel editorApi={api} initialQuery="cat" readFirst
+      initialMatch={{ index: 1, before: 'removed ', after: '' }} onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    expect(screen.getByText('1/2')).toBeVisible();
+    expect(screen.getByText('notes:findReplace.previewChanged')).toBeVisible();
   });
 
   it('opens a library hit without stealing focus or losing the match on close', async () => {

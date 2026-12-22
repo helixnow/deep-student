@@ -161,7 +161,10 @@ export const officialEditorExtensionEntries: readonly SlotEntry<EditorExtensionC
   // A6：图片 lightbox
   officialEntry('editor:image-lightbox', 90, ({ options }) => (enabled(options.imageLightbox) ? imageLightboxPlugin() : null)),
   // A7：Mod-K 链接快捷键（依赖 LinkTooltip feature）
-  officialEntry('editor:link-keymap', 100, ({ options }) => (enabled(options.linkKeymap) ? linkKeymapPlugin() : null)),
+  officialEntry('editor:link-keymap', 100, ({ options }) => {
+    if (!enabled(options.linkKeymap)) return null;
+    return options.requestCommandPalette ? linkKeymapPlugin(options.requestCommandPalette) : linkKeymapPlugin();
+  }),
   // pdfref:// / note:// 内部链接保留 href（Milkdown 默认把非 http 协议清空，回链与提及点击失效）
   officialEntry('editor:internal-link-schema', 110, () => internalLinkSchema),
   // r5-S4：pdfref:// 来源行回链（点击回到 PDF 对应页，复用 pdf-ref:open 链路）

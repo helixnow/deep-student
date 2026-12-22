@@ -1,5 +1,5 @@
 import React from 'react';
-import { act, render } from '@testing-library/react';
+import { act, render, renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useSessionLifecycle, type UseSessionLifecycleDeps } from '@/features/chat/pages/useSessionLifecycle';
 import { retainSessionListStore, useSessionListStore } from '@/features/chat/stores/sessionListStore';
@@ -276,6 +276,29 @@ describe('useSessionLifecycle hidden draft creation', () => {
     }
   });
 
+
+  it('ignores the slow startup count after an ungrouped count refresh has finished', async () => {
+    let finishStartup!: (count: number) => void;
+    const startup = new Promise<number>((resolve) => { finishStartup = resolve; });
+    const ungrouped = vi.fn().mockReturnValueOnce(startup).mockResolvedValueOnce(4);
+    invokeMock.mockImplementation((command: string, args: { groupId?: string }) => {
+      if (command === 'chat_v2_count_sessions') return args.groupId === '' ? ungrouped() : Promise.resolve(11);
+      return Promise.resolve([]);
+    });
+    createSessionWithDefaultsMock.mockResolvedValueOnce(buildDraftSession('sess_count_draft'));
+    const deps = createDeps();
+    const { result } = renderHook(() => useSessionLifecycle(deps));
+    await act(async () => {
+      const loading = result.current.loadSessions();
+      await result.current.loadUngroupedCount();
+      expect(deps.setUngroupedSessionCount).toHaveBeenCalledWith(4);
+      finishStartup(7);
+      await loading;
+    });
+    expect(ungrouped).toHaveBeenCalledTimes(2);
+    expect(deps.setUngroupedSessionCount).toHaveBeenCalledTimes(1);
+    expect(deps.setTotalSessionCount).toHaveBeenCalledWith(11);
+  });
 
   it('reports an initial list failure and leaves the shared list retryable', async () => {
     vi.mocked(showGlobalNotification).mockClear();

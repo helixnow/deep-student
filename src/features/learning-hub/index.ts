@@ -129,3 +129,13 @@ export {
 export { MemoryKernelPanel } from './views/MemoryKernelPanel';
 export { localizeMemoryFolderTitle } from './memoryFolderLabels';
 export { finderUndoStack } from './utils/finderUndoStack';
+
+// Chat readers share the library's file handling, playback and tab lifecycle.
+export { resolveFilePreviewMode } from './apps/views/filePreviewResolver';
+export { resolveAudioMimeType, resolveVideoMimeType } from './apps/views/mediaPreviewUtils';
+export { getMediaStreamUrl } from './apps/views/media/mediaStreamSource';
+export { claimPlayback, releasePlayback } from './apps/views/media/playbackFocus';
+export { TabPanelContainer } from './apps/TabPanelContainer';
+export { TabBar } from './components/TabBar';
+export { confirmTabClose, isTabDirty } from './closeTabGate';
+export { createTab, type OpenTab, type SplitViewState } from './types/tabs';

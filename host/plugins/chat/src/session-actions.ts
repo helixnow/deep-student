@@ -138,6 +138,23 @@ export function patchSessionMetadata(
   return Object.keys(next).length === 0 ? undefined : next;
 }
 
+function applySessionSettingsMetadata(existing: unknown, settings: SessionSettings): unknown {
+  const base = patchSessionMetadata(existing, settings.metadata, settings.metadata !== undefined);
+  const replacingSuperMetadata = settings.metadata !== undefined && isActiveSuperMetadata(base);
+  if (!settings.togglePinned && !settings.metadataPatch && !replacingSuperMetadata) return base;
+
+  const next: Record<string, unknown> = base && typeof base === 'object' && !Array.isArray(base)
+    ? { ...base } : {};
+  for (const [key, value] of Object.entries(settings.metadataPatch ?? {})) {
+    if (isAuthoritativeKey(key) || key === '__proto__') continue;
+    if (value === null) delete next[key];
+    else next[key] = value;
+  }
+  if (isActiveSuperMetadata(next)) next.pinned = true;
+  else if (settings.togglePinned) next.pinned = !next.pinned;
+  return Object.keys(next).length ? next : undefined;
+}
+
 export function updateSessionSettingsAction(
   db: DatabaseHandle,
   sessionId: string,
@@ -154,7 +171,7 @@ export function updateSessionSettingsAction(
       ...existing,
       updatedAt: now(),
       titleLocked: userRenamed ? true : existing.titleLocked,
-      metadata: patchSessionMetadata(existing.metadata, settings.metadata, settings.metadata !== undefined),
+      metadata: applySessionSettingsMetadata(existing.metadata, settings),
     };
     if (userRenamed) updated.title = settings.title!;
     updateSession(tx, updated);

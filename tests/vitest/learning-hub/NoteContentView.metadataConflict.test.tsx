@@ -1,18 +1,22 @@
 import React from 'react';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu';
+import { registerContentDirtyChecker } from '@/shared/content';
+import { NotesEditorHeader } from '@/features/notes/components/NotesEditorHeader';
 import { addTypedEventListener } from '@/events';
 import { toVfsError, VfsError, VfsErrorCode } from '@/shared/result';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), getContent: vi.fn(), setMetadata: vi.fn(), update: vi.fn(),
   editorProps: null as any,
+  withHeader: false,
+  watch: vi.fn(),
 }));
 vi.mock('@/dstu', () => ({
   dstu: {
     get: mocks.get, getContent: mocks.getContent, setMetadata: mocks.setMetadata, update: mocks.update,
-    watch: () => () => {},
+    watch: mocks.watch,
   },
   updatedAtToVersionToken: (ms: number | null | undefined) => typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toISOString() : undefined,
 }));
@@ -28,7 +32,13 @@ vi.mock('@/features/workbench/apps/notes/wikilinkRenameSync', () => ({
 vi.mock('@/hooks/useBreakpoint', () => ({ useIsMobile: () => false }));
 vi.mock('@/components/layout', () => ({ useMobileSubviewChrome: () => false }));
 vi.mock('@/features/notes/NotesCrepeEditor', () => ({
-  NotesCrepeEditor: (props: any) => { mocks.editorProps = props; return <div data-testid="editor" />; },
+  NotesCrepeEditor: (props: any) => {
+    mocks.editorProps = props;
+    return <div data-testid="editor">
+      {mocks.withHeader && <NotesEditorHeader lastSaved={null} noteId={props.noteId}
+        initialTitle={props.initialTitle} onTitleChange={props.onTitleChange} />}
+    </div>;
+  },
 }));
 vi.mock('@/features/notes/NotesContextPanel', () => ({ NotesContextPanel: () => null }));
 import NoteContentView from '@/features/learning-hub/apps/views/NoteContentView';
@@ -60,6 +70,7 @@ function occBodyUpdates() {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.editorProps = null;
+  mocks.withHeader = false;
   clock = 1000;
   disk = { id: 'note_a', path: '/note_a', type: 'note', name: '旧标题', createdAt: 1000, updatedAt: clock, metadata: { tags: ['old'] } };
   diskBody = 'body\n';
@@ -96,6 +107,62 @@ async function bodySaveInFlight(props: any) {
 }
 
 describe('NoteContentView metadata writes racing the body autosave', () => {
+  it('uses the fresh disk title and version when opening and restoring a stale tab', async () => {
+    const stale = disk;
+    bump({ name: 'Restored' });
+    render(<NoteContentView node={stale} displayTitle={stale.name} isActive />);
+    await screen.findByTestId('editor');
+    expect(mocks.editorProps.initialTitle).toBe('Restored');
+    bump({ name: 'Restored again' });
+    await act(async () => { mocks.watch.mock.calls.at(-1)![1]({ type: 'restored', node: disk }); });
+    expect(mocks.editorProps.initialTitle).toBe('Restored again');
+    await act(async () => { await mocks.editorProps.onTitleChange('Local'); });
+    expect(mocks.setMetadata).toHaveBeenCalledWith('/note_a', { title: 'Local' }, iso(3000));
+  });
+
+  it.each([false, true])('rejects a blurred draft after a remote rename with a dirty body (save body first: %s)', async (saveFirst) => {
+    mocks.withHeader = true;
+    const original = disk;
+    const panel = (displayTitle: string) => <NoteContentView node={original} displayTitle={displayTitle} isActive />;
+    const { rerender } = render(panel(original.name));
+    const input = await screen.findByDisplayValue(original.name);
+    const release = registerContentDirtyChecker('note', original.id, () => true);
+    try {
+      fireEvent.change(input, { target: { value: 'Local' } });
+      bump({ name: 'Remote' });
+      rerender(panel(disk.name));
+      act(() => { mocks.watch.mock.calls.at(-1)![1]({ type: 'updated', node: disk }); });
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+      expect(mocks.editorProps.initialTitle).toBe('Remote');
+      if (saveFirst) {
+        occBodyUpdates();
+        await act(async () => { await mocks.editorProps.onSave('Local body'); });
+        expect(diskBody).toBe('Local body');
+      }
+      expect(input).toHaveValue('Local');
+      fireEvent.blur(input);
+      await waitFor(() => expect(input).toHaveAttribute('aria-invalid', 'true'));
+      expect(mocks.setMetadata).toHaveBeenCalledTimes(1);
+      expect(mocks.setMetadata).toHaveBeenCalledWith('/note_a', { title: 'Local' }, iso(1000));
+      expect(disk.name).toBe('Remote');
+    } finally {
+      release();
+    }
+  });
+
+  it('retries a blurred title draft if only the body version advanced', async () => {
+    mocks.withHeader = true;
+    const props = await openNote();
+    const input = screen.getByDisplayValue(disk.name);
+    fireEvent.change(input, { target: { value: 'Local' } });
+    occBodyUpdates();
+    await act(async () => { await props.onSave('Local body'); });
+    fireEvent.blur(input);
+    await waitFor(() => expect(disk.name).toBe('Local'));
+    expect(mocks.setMetadata.mock.calls.map(call => call[2])).toEqual([iso(1000), iso(2000)]);
+    expect(diskBody).toBe('Local body');
+  });
+
   it('leaves the draft intact while a coordinated write holds the note and allows saving after release', async () => {
     const props = await openNote();
     occBodyUpdates();

@@ -1050,7 +1050,21 @@
     "saveFlashcardEmpty": "未选中可制作闪卡的内容",
     "excerptFallbackTitle": "网页摘录",
     "provenanceSourceLabel": "来源",
-    "openOriginalHighlight": "原网页定位",
+    "openOriginalHighlight": "查找原句",
+    "openOriginalPage": "打开原网页",
+    "locateHint": "请核对高亮及前后文，原文可能已改动",
+    "pageOnlyHint": "仅保留网页地址，无法定位原句。",
+    "excerpt": "摘录",
+    "excerptNote": "存为笔记",
+    "excerptCard": "制成闪卡",
+    "allTabs": "所有标签页",
+    "sharedTabMarker": "共享中",
+    "excerptState": {
+      "loading": "读取选区…",
+      "empty": "请先在当前页选择一段可见正文。",
+      "saving": "保存中…",
+      "failed": "未完成，请重试。"
+    },
     "defaultDeckName": "网页学习摘录",
     "flashcardExplainPrompt": "{{title}}：请解释或推导以下内容",
     "flashcardSavedAndEnqueued": "已生成闪卡并加入今日待复习队列",
@@ -1502,6 +1516,7 @@
     "showInFolder": "在文件夹中显示",
     "print": "打印",
     "referenceToChat": "引用到对话",
+    "attachCells": "将选区 {{range}} 附到提问",
     "previous": "上一个",
     "next": "下一个",
     "searchPlaceholder": "在文档中查找…",
@@ -1569,6 +1584,10 @@
     }
   },
   "bridge": {
+    "returnToQuestion": "回到提问",
+    "returnToChat": "回到对话",
+    "readerLocationMissing": "已打开文件，未能定位原选区",
+    "questionLocationMissing": "已回到对话，未能定位原消息",
     "knowledgeLocateFailed": "无法定位该知识来源",
     "fileDeletedOrMissing": "原文件已删除或移入回收站，无法打开"
   },

@@ -41,6 +41,9 @@ import { consumeIntentionalRemoval } from './dragDropRouting';
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { type ImperativePanelHandle } from 'react-resizable-panels';
+import { selectedLocation } from '@/dstu/searchLocations';
+import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
+import { requestLibraryPdfSearch } from '@/events/libraryPdfSearch';
 import { publishNotesFindQuery } from '@/events/notesFindQuery';
 import { registerOpenResourceHandler, type OpenResourceHandler } from '@/dstu/openResource';
 import type { DstuNode } from '@/dstu/types';
@@ -1234,6 +1237,10 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       ? activeSubviewChrome
       : null;
 
+  const readerTitle = !subviewChrome && screenPosition === 'right' && activeTab?.title
+    && ['note', 'textbook', 'file'].includes(activeTab.type)
+    ? splitFilenameForMiddleEllipsis(activeTab.title) : null;
+
   // 移动端统一顶栏配置 - 抽屉打开时保持顶栏可见，便于一次点击关闭（避免 hidden 后点击穿透叠层）
   useMobileHeader('learning-hub', {
     title: subviewChrome
@@ -1250,6 +1257,12 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
         breadcrumbs={finderBreadcrumbs}
         onNavigate={handleBreadcrumbNavigate}
       />
+    ) : readerTitle && activeTab ? (
+      <h1 title={activeTab.title} aria-label={activeTab.title}
+        className="flex min-w-0 max-w-full items-baseline text-md font-semibold text-[color:var(--shell-navigation-foreground)]">
+        <span className="min-w-0 truncate">{readerTitle.head}</span>
+        <span className="shrink-0 whitespace-pre">{readerTitle.tail}</span>
+      </h1>
     ) : undefined,
     showMenu: !subviewChrome && screenPosition !== 'right' && !(screenPosition === 'center' && isInSubfolder),
     onMenuClick: subviewChrome
@@ -1317,6 +1330,15 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
           title: node.name,
           dstuPath: path,
         });
+        const location = selectedLocation(node);
+        if (node.type === 'note' && node.metadata?.matchSource !== 'index' && typeof node.metadata?.snippetQuery === 'string') {
+          publishNotesFindQuery({
+            noteId: node.id, query: node.metadata.snippetQuery, readFirst: isSmallScreen,
+            ...(location?.kind === 'note' && { match: location.match }),
+          });
+        } else if (node.type === 'textbook' || node.type === 'file') {
+          requestLibraryPdfSearch('learning-hub', node.id, location?.kind === 'pdf' ? location : undefined);
+        }
         if (isSmallScreen) {
           setScreenPosition('right');
         }
@@ -1515,7 +1537,13 @@ export function useLearningHubPageController(deps: LearningHubPageControllerDeps
       dstuPath: item.path || `/${item.id}`,
     });
     if (item.type === 'note' && item.snippetQuery) {
-      publishNotesFindQuery({ noteId: item.id, query: item.snippetQuery, readFirst: isSmallScreen });
+      publishNotesFindQuery({
+        noteId: item.id, query: item.snippetQuery, readFirst: isSmallScreen,
+        ...(item.searchLocation?.kind === 'note' && { match: item.searchLocation.match }),
+      });
+    } else if (item.type === 'textbook' || item.type === 'file') {
+      const target = item.searchLocation;
+      requestLibraryPdfSearch('learning-hub', item.id, target?.kind === 'pdf' ? target : undefined);
     }
     if (isSmallScreen) {
       setScreenPosition('right');

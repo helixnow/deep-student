@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, type RefObject } from 'react';
+import { useState, useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 import i18n from '@/i18n';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -24,6 +24,7 @@ type QuestionBankStoreState = ReturnType<typeof useQuestionBankStore.getState>;
 export interface UseExamDraftGuardOptions {
   sessionId: string;
   viewMode: ViewMode;
+  sourceQuestionId: string | null;
   switchViewMode: (mode: ViewMode) => void;
   gradingMode: GradingMode;
   practiceMode: PracticeMode;
@@ -42,6 +43,7 @@ export interface UseExamDraftGuardOptions {
 
 export function useExamDraftGuard({
   sessionId,
+  sourceQuestionId,
   viewMode,
   switchViewMode,
   gradingMode,
@@ -62,10 +64,31 @@ export function useExamDraftGuard({
   const endReviewSession = useReviewPlanStore((state) => state.endSession);
 
   const [pendingReviewExitView, setPendingReviewExitView] = useState<PendingViewNavigation | null>(null);
-  /** 离开进行中的练习/考试前的确认目标视图（与复习退出同款内联条） */
+  /** 离开进行中的练习/考试前的确认目标视图 */
   const [pendingPracticeExitView, setPendingPracticeExitView] = useState<PendingViewNavigation | null>(null);
   const [draftState, setDraftState] = useState({ examId: sessionId, dirty: false });
-  const [pendingDraftNavigation, setPendingDraftNavigation] = useState<PendingDraftNavigation | null>(null);
+  const [pendingDraftNavigation, setPendingDraft] = useState<PendingDraftNavigation | null>(null);
+  // Identity matters when an old click or animation completes after cancellation.
+  const liveDraft = useRef<PendingDraftNavigation | null>(null);
+  const setPendingDraftNavigation = useCallback((request: PendingDraftNavigation | null) => {
+    liveDraft.current = request;
+    setPendingDraft(request);
+  }, []);
+  const livePracticeExit = useRef<PendingViewNavigation | null>(null);
+  const queuePracticeExit = useCallback((request: PendingViewNavigation | null) => {
+    livePracticeExit.current = request;
+    setPendingPracticeExitView(request);
+  }, []);
+
+  // Invalidate even if the next question is dirty too, or we later return to the same id.
+  useLayoutEffect(() => {
+    setPendingDraftNavigation(null);
+    queuePracticeExit(null);
+    return () => {
+      liveDraft.current = null;
+      livePracticeExit.current = null;
+    };
+  }, [sessionId, viewMode, sourceQuestionId, gradingMode, practiceMode, setPendingDraftNavigation, queuePracticeExit]);
 
   const activeDraftExamIdRef = useRef(sessionId);
   const draftSourcesRef = useRef<Record<DraftSource, boolean>>({
@@ -81,13 +104,14 @@ export function useExamDraftGuard({
     if (activeDraftExamIdRef.current !== sessionId) return;
     draftSourcesRef.current[source] = dirty;
     const nextDirty = Object.values(draftSourcesRef.current).some(Boolean);
+    if (!nextDirty && liveDraft.current) setPendingDraftNavigation(null);
     draftStateRef.current = { examId: sessionId, dirty: nextDirty };
     setDraftState((current) => (
       current.examId === sessionId && current.dirty === nextDirty
         ? current
         : { examId: sessionId, dirty: nextDirty }
     ));
-  }, [sessionId]);
+  }, [sessionId, setPendingDraftNavigation]);
 
   const clearCurrentExamDraft = useCallback(() => {
     if (activeDraftExamIdRef.current !== sessionId) return;
@@ -101,14 +125,15 @@ export function useExamDraftGuard({
   }, [sessionId]);
 
   const requestDraftNavigation = useCallback((proceed: () => void): boolean => {
+    if (activeDraftExamIdRef.current !== sessionId || liveDraft.current || livePracticeExit.current) return false;
     const currentDraft = draftStateRef.current;
     if (currentDraft.examId !== sessionId || !currentDraft.dirty) {
       proceed();
       return true;
     }
-    setPendingDraftNavigation({ examId: sessionId, proceed });
+    setPendingDraftNavigation({ examId: sessionId, sourceQuestionId, proceed });
     return false;
-  }, [sessionId]);
+  }, [sessionId, sourceQuestionId, setPendingDraftNavigation]);
 
   const handlePracticeDraftDirtyChange = useCallback(
     (dirty: boolean) => updateDraftSource('practice', dirty),
@@ -124,9 +149,7 @@ export function useExamDraftGuard({
     draftSourcesRef.current = { practice: false, inlineEditor: false };
     draftStateRef.current = { examId: sessionId, dirty: false };
     setDraftState({ examId: sessionId, dirty: false });
-    setPendingDraftNavigation(null);
     setPendingReviewExitView(null);
-    setPendingPracticeExitView(null);
   }, [sessionId]);
 
   // 视图壳只消费判分侧已有的 dirty 信号；判分侧尚未提供窗口级保存 API，
@@ -225,7 +248,7 @@ export function useExamDraftGuard({
 
     // 离开进行中的练习/考试：内联确认，避免误触丢进度
     if (viewMode === 'practice' && (mode !== 'practice' || changesPractice) && hasInProgressPracticeSession()) {
-      setPendingPracticeExitView({ examId: sessionId, view: mode, afterViewChange });
+      queuePracticeExit({ examId: sessionId, view: mode, afterViewChange });
       return false;
     }
 
@@ -239,12 +262,12 @@ export function useExamDraftGuard({
     switchViewMode,
     viewMode,
     hasInProgressPracticeSession,
+    queuePracticeExit,
   ]);
 
   const requestViewMode = useCallback((mode: ViewMode, afterViewChange?: () => void, changesPractice = false): boolean => {
-    setPendingDraftNavigation(null);
+    if (activeDraftExamIdRef.current !== sessionId || liveDraft.current || livePracticeExit.current) return false;
     setPendingReviewExitView(null);
-    setPendingPracticeExitView(null);
     onResetPendingSettings();
     const requiresNavigation = mode !== viewMode || Boolean(afterViewChange) || changesPractice;
     if (!requiresNavigation) return true;
@@ -263,6 +286,7 @@ export function useExamDraftGuard({
     if (currentDraft.examId === sessionId && currentDraft.dirty) {
       setPendingDraftNavigation({
         examId: sessionId,
+        sourceQuestionId,
         proceed,
       });
       return false;
@@ -270,9 +294,9 @@ export function useExamDraftGuard({
     const handled = applyViewMode(mode, afterViewChange, changesPractice);
     if (handled) afterViewChange?.();
     return handled;
-  }, [applyViewMode, batchFlushRef, gradingMode, onClearBatchState, onResetPendingSettings, sessionId, viewMode]);
+  }, [applyViewMode, batchFlushRef, gradingMode, onClearBatchState, onResetPendingSettings, sessionId, sourceQuestionId, setPendingDraftNavigation, viewMode]);
 
-  // 退出复习 / 丢弃草稿确认的共享动作（行内确认条全端复用）
+  // 退出复习 / 丢弃草稿确认的共享动作
   const confirmReviewExit = useCallback(() => {
     const nextView = pendingReviewExitView;
     setPendingReviewExitView(null);
@@ -289,31 +313,36 @@ export function useExamDraftGuard({
 
   const confirmPracticeExit = useCallback(() => {
     const nextView = pendingPracticeExitView;
-    setPendingPracticeExitView(null);
+    if (livePracticeExit.current !== nextView) return;
+    queuePracticeExit(null);
     if (!nextView || nextView.examId !== sessionId) return;
     onSetTimerRunning(nextView.view === 'practice');
     switchViewMode(nextView.view);
     nextView.afterViewChange?.();
-  }, [onSetTimerRunning, pendingPracticeExitView, sessionId, switchViewMode]);
+  }, [onSetTimerRunning, pendingPracticeExitView, queuePracticeExit, sessionId, switchViewMode]);
 
   const cancelPracticeExit = useCallback(() => {
-    setPendingPracticeExitView(null);
+    if (livePracticeExit.current !== pendingPracticeExitView) return;
+    queuePracticeExit(null);
     onResetPendingSettings();
-  }, [onResetPendingSettings]);
+  }, [onResetPendingSettings, pendingPracticeExitView, queuePracticeExit]);
 
   const confirmDiscardDraft = useCallback(() => {
     const pending = pendingDraftNavigation;
+    if (!pending || liveDraft.current !== pending) return;
     setPendingDraftNavigation(null);
-    if (!pending || pending.examId !== sessionId) return;
+    if (pending.examId !== activeDraftExamIdRef.current || pending.sourceQuestionId !== sourceQuestionId
+      || draftStateRef.current.examId !== sessionId || !draftStateRef.current.dirty) return;
     clearCurrentExamDraft();
     pending.proceed();
-  }, [clearCurrentExamDraft, pendingDraftNavigation, sessionId]);
+  }, [clearCurrentExamDraft, pendingDraftNavigation, sessionId, sourceQuestionId, setPendingDraftNavigation]);
 
   const cancelDiscardDraft = useCallback(() => {
+    if (liveDraft.current !== pendingDraftNavigation) return;
     setPendingDraftNavigation(null);
     // 用户取消导航即取消整个链条：残留的待开设置请求不能在之后手动进入练习时突然弹面板
     onResetPendingSettings();
-  }, [onResetPendingSettings]);
+  }, [onResetPendingSettings, pendingDraftNavigation, setPendingDraftNavigation]);
 
   return {
     draftStateRef,

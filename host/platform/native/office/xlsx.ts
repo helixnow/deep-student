@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs';
 import { Writable } from 'node:stream';
+import { sheetColumnWidth, sheetTextUnits, XLSX_WRAP_WIDTH } from './table-cell.ts';
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' ? value as Record<string, unknown> : {};
 const array = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
@@ -54,6 +55,13 @@ export async function generateXlsx(value: unknown): Promise<Uint8Array> {
     if (totalText > 64 * 1024 * 1024) throw error('XLSX spec 文本总量超过 64MB 上限');
     return result;
   };
+  const generatedValue = (raw: unknown, numericFirst: boolean): ExcelJS.CellValue => {
+    const value = text(raw);
+    // Leading zeros and digits beyond Excel's 15-digit precision must survive an ID round trip.
+    if (typeof raw === 'string' && /^[+-]?(?:0\d+|\d{16,})$/.test(value)) return value;
+    const typed = cellValue(value, numericFirst);
+    return typeof typed === 'number' && !Number.isFinite(typed) ? value : typed;
+  };
   for (const [index, raw] of data.entries()) {
     const sheet = object(raw);
     const name = typeof sheet.name === 'string' ? sheet.name : index === 0 ? 'Sheet1' : '';
@@ -66,13 +74,22 @@ export async function generateXlsx(value: unknown): Promise<Uint8Array> {
     sheetNames.push(actualName);
     const ws = book.addWorksheet(`f7_sheet_${index + 1}`);
     let rowNumber = 1;
-    if (Array.isArray(sheet.headers)) {
-      if (sheet.headers.length > 16384) throw error('XLSX 列数超过 16384 上限');
-      for (const [column, raw] of sheet.headers.entries()) {
-        const cell = ws.getCell(rowNumber, column + 1);
-        cell.value = cellValue(text(raw), false);
-        cell.font = { bold: true };
+    const setCell = (column: number, raw: unknown, header: boolean) => {
+      const cell = ws.getCell(rowNumber, column + 1);
+      cell.value = generatedValue(raw, !header);
+      if (header) cell.font = { bold: true };
+      // Excel widths use digit units. Leave short columns alone and wrap long prose.
+      const content = raw == null ? '' : String(raw);
+      const units = sheetTextUnits(content);
+      if (units > 6) {
+        const col = ws.getColumn(column + 1);
+        col.width = Math.max(col.width ?? 0, sheetColumnWidth(units));
       }
+      if (units > XLSX_WRAP_WIDTH || content.includes('\n')) cell.alignment = { wrapText: true };
+    };
+    if (Array.isArray(sheet.headers) && sheet.headers.length > 0) {
+      if (sheet.headers.length > 16384) throw error('XLSX 列数超过 16384 上限');
+      for (const [column, raw] of sheet.headers.entries()) setCell(column, raw, true);
       rowNumber++;
     }
     if (Array.isArray(sheet.rows)) {
@@ -80,7 +97,7 @@ export async function generateXlsx(value: unknown): Promise<Uint8Array> {
       for (const row of sheet.rows) {
         if (!Array.isArray(row)) throw error('XLSX rows 中的每一项都必须是数组');
         if (row.length > 16384) throw error('XLSX 列数超过 16384 上限');
-        for (const [column, raw] of row.entries()) ws.getCell(rowNumber, column + 1).value = cellValue(text(raw), true);
+        for (const [column, raw] of row.entries()) setCell(column, raw, false);
         rowNumber++;
       }
     }

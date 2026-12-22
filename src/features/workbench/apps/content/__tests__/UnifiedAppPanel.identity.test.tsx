@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu/types';
 
@@ -98,33 +98,44 @@ describe('UnifiedAppPanel workbench identity', () => {
     expect(screen.queryByTestId('note-view')).toBeNull();
   });
 
-  it('同一 ID 的 dstuPath 变化会重新获取节点并更新标题', async () => {
+  it('discards stale loads and reloads the active resource only on explicit request', async () => {
+    let resolveOld!: (result: unknown) => void;
     mocks.get
-      .mockResolvedValueOnce({ ok: true, value: node({ name: 'Before move' }) })
-      .mockResolvedValueOnce({ ok: true, value: node({ name: 'After move', path: '/b/note_1' }) });
+      .mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve; }))
+      .mockResolvedValueOnce({ ok: true, value: node({ id: 'note_2', name: 'Current' }) })
+      .mockResolvedValueOnce({ ok: true, value: node({ id: 'note_2', name: 'Reloaded' }) });
     const onTitleChange = vi.fn();
-    const { rerender } = render(
-      <UnifiedAppPanel
-        type="note"
-        resourceId="note_1"
-        dstuPath="/a/note_1"
-        onTitleChange={onTitleChange}
-      />,
+    const panel = (resourceId: string, reloadNonce = 0) => (
+      <UnifiedAppPanel type="note" resourceId={resourceId} dstuPath="/same" reloadNonce={reloadNonce}
+        onTitleChange={onTitleChange} />
     );
+    const { rerender } = render(panel('note_1'));
+    rerender(panel('note_2'));
+    const current = await screen.findByText('Current');
+    await act(async () => resolveOld({ ok: true, value: node() }));
+    expect(screen.getByText('Current')).toBe(current);
+    expect(onTitleChange).toHaveBeenCalledTimes(1);
+    rerender(panel('note_2', 1));
+    expect(await screen.findByText('Reloaded')).not.toBe(current);
+    expect(mocks.get.mock.calls).toEqual([['/note_1'], ['/note_2'], ['/note_2']]);
+  });
 
-    expect(await screen.findByText('Before move')).toBeTruthy();
-    rerender(
-      <UnifiedAppPanel
-        type="note"
-        resourceId="note_1"
-        dstuPath="/b/note_1"
-        onTitleChange={onTitleChange}
-      />,
+  it('retries a missing resource locally and ignores a stale title during a move', async () => {
+    let resolveRetry!: (result: unknown) => void;
+    mocks.get.mockResolvedValueOnce({ ok: true, value: null })
+      .mockReturnValueOnce(new Promise(resolve => { resolveRetry = resolve; }));
+    const onTitleChange = vi.fn();
+    const panel = (title: string) => (
+      <UnifiedAppPanel type="note" resourceId="note_1" dstuPath={`/folder/${title}`} title={title}
+        onTitleChange={onTitleChange} />
     );
-
-    expect(await screen.findByText('After move')).toBeTruthy();
-    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(2));
-    expect(onTitleChange).toHaveBeenLastCalledWith('After move');
+    const { rerender } = render(panel('Old'));
+    fireEvent.click(await screen.findByRole('button', { name: 'common:reload' }));
+    rerender(panel('Renamed'));
+    await act(async () => resolveRetry({ ok: true, value: node() }));
+    expect(await screen.findByTestId('note-view')).toBeTruthy();
+    expect(onTitleChange).not.toHaveBeenCalled();
+    expect(mocks.get).toHaveBeenCalledTimes(2);
   });
 
   it('strictType 允许 type="file" 加载 node.type="textbook" 的 PDF 附件并挂载 TextbookContentView', async () => {

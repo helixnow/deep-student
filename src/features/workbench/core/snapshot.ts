@@ -118,6 +118,14 @@ function sanitizeFrame(value: unknown): Frame | null {
   return { x, y, w, h };
 }
 
+function pickPreferredPlacement(value: unknown): Pick<WorkbenchWindow, 'preferredPlacement'> {
+  if (!isRecord(value) || !isRecord(value.desktop)) return {};
+  const frame = sanitizeFrame(value.frame);
+  const { w, h } = value.desktop;
+  if (!frame || !isFiniteNumber(w) || !isFiniteNumber(h) || w <= 0 || h <= 0) return {};
+  return { preferredPlacement: { frame, desktop: { w, h } } };
+}
+
 /** 单窗白名单：字段级校验失败可兜底的兜底，结构性失败（id/typeId/frame 坏）返回 null 丢弃 */
 function sanitizeWindow(value: unknown): WorkbenchWindow | null {
   if (!isRecord(value)) return null;
@@ -133,6 +141,7 @@ function sanitizeWindow(value: unknown): WorkbenchWindow | null {
     title: typeof value.title === 'string' ? value.title : '',
     frame,
     restoreFrame: sanitizeFrame(value.restoreFrame),
+    ...pickPreferredPlacement(value.preferredPlacement),
     displayMode: DISPLAY_MODES.has(value.displayMode as DisplayMode)
       ? (value.displayMode as DisplayMode)
       : 'floating',
@@ -296,6 +305,7 @@ function pickShellFields(win: WorkbenchWindow, minimizing: boolean): WorkbenchWi
     title: win.title,
     frame: { ...win.frame },
     restoreFrame: win.restoreFrame ? { ...win.restoreFrame } : null,
+    ...pickPreferredPlacement(win.preferredPlacement),
     displayMode: win.displayMode,
     minimized: win.minimized || minimizing,
     zIndex: win.zIndex,

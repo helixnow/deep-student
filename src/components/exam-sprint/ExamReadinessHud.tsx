@@ -20,6 +20,8 @@ import {
   type DailySprintLaunchSource,
   type ExamReadinessSnapshot,
 } from './sprintContracts';
+import { SprintSelection } from './SprintSelection';
+import { useSprintPreview } from './useSprintPreview';
 import { fetchExamReadiness } from './sprintBridge';
 import {
   openDailySprint,
@@ -52,7 +54,10 @@ function formatCountdownLabel(
 
 export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, className }) => {
   const { t } = useTranslation('review');
-  const { readiness, config } = useSprintLauncherSnapshot();
+  const launcher = useSprintLauncherSnapshot();
+  const { config } = launcher;
+  const plan = useSprintPreview(launcher, variant === 'mobile-banner');
+  const { readiness } = plan;
   const [configOpen, setConfigOpen] = useState(false);
   const [draftExamDate, setDraftExamDate] = useState('');
   const [draftBudget, setDraftBudget] = useState(15);
@@ -63,7 +68,7 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
   const prevConfigOpenRef = useRef(false);
 
   const shouldProbeGlobal = Boolean(
-    readiness && readiness.spaceId !== null && readiness.selectedSprintCount === 0,
+    !plan.resumeLabel && readiness && readiness.spaceId !== null && readiness.selectedSprintCount === 0,
   );
 
   useEffect(() => {
@@ -113,7 +118,7 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
   if (!readiness) return null;
 
   const hasExamDate = readiness.examDate !== null;
-  const hasSprintItems = readiness.selectedSprintCount > 0;
+  const hasSprintItems = Boolean(plan.resumeLabel || readiness.selectedSprintCount > 0);
   const globalHasSprintItems = Boolean(
     !hasSprintItems && globalReadiness && globalReadiness.selectedSprintCount > 0,
   );
@@ -138,19 +143,20 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
       : globalReadiness && globalReadiness.selectedSprintCount > 0
         ? Math.max(1, Math.ceil(globalReadiness.estimatedSprintSeconds / 60))
         : 0;
-  const sprintButtonDisabled = !hasSprintItems && !globalHasSprintItems;
-  const ctaText = hasSprintItems
+  const sprintButtonDisabled = (!hasSprintItems && !globalHasSprintItems)
+    || plan.loading;
+  const ctaText = plan.resumeLabel ?? (hasSprintItems
     ? displayMinutes > 0
       ? t('examSprint.hud.startCta', { minutes: displayMinutes })
       : t('examSprint.hud.startCtaIdle')
     : globalHasSprintItems
       ? t('examSprint.hud.startGlobalCta', { minutes: Math.max(1, globalDisplayMinutes) })
-      : t('examSprint.hud.caughtUpCta');
+      : t('examSprint.hud.caughtUpCta'));
 
   const handleStartSprint = (source: DailySprintLaunchSource) => {
     if (sprintButtonDisabled) return;
     if (hasSprintItems) {
-      openDailySprint({ source });
+      openDailySprint({ source, ...plan.launchOptions });
       return;
     }
     openDailySprint({
@@ -169,7 +175,7 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
       : t('examSprint.hud.readinessPending');
 
   const handleSaveConfig = async () => {
-    if (savingRef.current) return;
+    if (savingRef.current || launcher.configUnavailable) return;
     savingRef.current = true;
     const session = configSessionRef.current;
     setSavingConfig(true);
@@ -308,6 +314,8 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
             size="sm"
             data-testid="hud-header-exam-trigger"
             aria-label={t('examSprint.hud.editConfigLabel')}
+            disabled={launcher.configUnavailable}
+            title={launcher.configUnavailable ? t('examSprint.hud.configUnavailable') : undefined}
             onClick={() => setConfigOpen(true)}
             className={cn(
               coarseHitClassFor28,
@@ -364,6 +372,8 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
             type="button"
             variant="ghost"
             size="sm"
+            disabled={launcher.configUnavailable}
+            title={launcher.configUnavailable ? t('examSprint.hud.configUnavailable') : undefined}
             onClick={() => setConfigOpen(true)}
             aria-label={t('examSprint.hud.editConfigLabel')}
             className={cn(
@@ -397,7 +407,8 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
     );
   }
 
-  const cardsBreakdownCount = readiness.breakdown.fsrsDueCount + readiness.breakdown.fsrsNewCount;
+  const cardsBreakdownCount = readiness.breakdown.fsrsDueCount
+    + (readiness.newIntakeFrozen ? 0 : readiness.breakdown.fsrsNewCount);
   const breakdownParts = [
     cardsBreakdownCount > 0 ? t('examSprint.hud.breakdownCards', { count: cardsBreakdownCount }) : null,
     readiness.breakdown.mistakeDueCount > 0 ? t('examSprint.hud.breakdownMistakes', { count: readiness.breakdown.mistakeDueCount }) : null,
@@ -432,6 +443,8 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
               variant="ghost"
               size="sm"
               data-testid="hud-mobile-set-exam"
+              disabled={launcher.configUnavailable}
+              title={launcher.configUnavailable ? t('examSprint.hud.configUnavailable') : undefined}
               onClick={() => setConfigOpen(true)}
               className={cn(
                 coarseHitClassFor28,
@@ -445,28 +458,16 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
             </DsButton>
           </div>
 
-          {(breakdownParts.length > 0 || readiness.newIntakeFrozen || (hasSprintItems && readiness.deferredBacklogCount > 0)) ? (
-            <div
-              data-testid="hud-mobile-breakdown"
-              className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground"
-            >
-              {breakdownParts.length > 0 ? (
-                <span className="font-mono tabular-nums text-muted-foreground">
-                  {breakdownParts.join(' · ')}
-                </span>
-              ) : null}
-              {readiness.newIntakeFrozen ? (
-                <span className="text-warning">{t('examSprint.hud.frozenIntake')}</span>
-              ) : hasSprintItems && readiness.deferredBacklogCount > 0 ? (
-                <span data-testid="hud-mobile-deferred">
-                  {t('examSprint.hud.deferredHint', {
-                    selected: readiness.selectedSprintCount,
-                    count: readiness.deferredBacklogCount,
-                  })}
-                </span>
-              ) : null}
-            </div>
-          ) : null}
+          <div data-testid="hud-mobile-breakdown" className="space-y-1.5 text-xs text-muted-foreground">
+            {!plan.resumeLabel && !readiness.selectedByKind && breakdownParts.length > 0 && (
+              <span className="font-mono tabular-nums">{breakdownParts.join(' · ')}</span>
+            )}
+            <SprintSelection plan={plan} />
+            {launcher.configUnavailable && <p>{t('examSprint.hud.configUnavailable')}</p>}
+            {readiness.newIntakeFrozen && (
+              <p className="text-foreground">{t('examSprint.hud.frozenIntake')}</p>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center sm:shrink-0">
@@ -477,7 +478,7 @@ export const ExamReadinessHud: React.FC<ExamReadinessHudProps> = ({ variant, cla
             disabled={sprintButtonDisabled}
             data-testid="hud-mobile-sprint-cta"
             onClick={() => handleStartSprint('mobile-banner')}
-            className="min-h-[48px] w-full justify-center gap-1.5 rounded-lg border border-border/65 bg-card/70 px-3 text-xs font-medium tabular-nums text-foreground hover:bg-muted/50 active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:border-border/40 disabled:bg-muted/50 disabled:text-muted-foreground sm:h-8 sm:min-h-0 sm:w-auto sm:whitespace-nowrap"
+            className="min-h-[48px] w-full justify-center gap-1.5 rounded-lg border border-primary/30 bg-primary/10 px-3 text-xs font-medium tabular-nums text-primary hover:bg-primary/15 hover:text-primary active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 disabled:border-border/40 disabled:bg-muted/50 disabled:text-muted-foreground sm:h-8 sm:min-h-0 sm:w-auto sm:whitespace-nowrap"
           >
             {!sprintButtonDisabled ? <Play size={12} weight="fill" aria-hidden="true" className="text-primary" /> : null}
             <span>{ctaText}</span>

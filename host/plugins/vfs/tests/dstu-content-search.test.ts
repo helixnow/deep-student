@@ -267,6 +267,44 @@ describe('dstu_get_content, dstu_search and dstu_search_in_folder', { timeout: 3
     });
   });
 
+  it('groups distinct, current PDF pages inside the selected folder without reviving stale or deleted documents', async () => {
+    const folder = await create('Physics');
+    for (const id of ['file_v3', 'file_outside', 'file_deleted', 'file_replaced']) {
+      seedFile(id, id + '.pdf', { mime: 'application/pdf' });
+      seedResource('res_' + id, '', { sourceId: id, sourceTable: 'files', type: 'file' });
+      conn.run('UPDATE files SET resource_id = ?1 WHERE id = ?2', ['res_' + id, id]);
+      if (id !== 'file_outside') seedMembership(folder.id, 'file', id);
+      for (const page of [63, 8, 11]) {
+        const unit = id + page;
+        const content = id + ' entropy ' + page;
+        conn.run(`INSERT INTO vfs_index_units (id, resource_id, unit_index, text_content, created_at, updated_at)
+          VALUES (?1, ?2, ?3, ?4, 1, 1)`, [unit, 'res_' + id, page - 1, page === 11 ? 'edited' : content]);
+        for (const i of [0, 1]) conn.run(`INSERT INTO vfs_index_segments
+          (id, unit_id, segment_index, modality, embedding_dim, lance_row_id, content_text, created_at, updated_at)
+          VALUES (?1, ?2, ?3, 'text', 3, 'row', ?4, 1, 1)`, [unit + '_' + i, unit, i, content]);
+      }
+    }
+    conn.run("UPDATE files SET deleted_at = '2026-03-01' WHERE id = 'file_deleted'");
+    seedResource('res_active', 'other text');
+    conn.run("UPDATE files SET resource_id = 'res_active' WHERE id = 'file_replaced'");
+    const hits = await invoke<DstuNode[]>('dstu_search_in_folder', { folderId: folder.id, query: 'entropy' });
+    expect(hits).toHaveLength(1);
+    expect(hits[0]).toMatchObject({ id: 'file_v3', metadata: { searchLocations: [
+      { page: 8, snippet: 'file_v3 entropy 8' }, { page: 63, snippet: 'file_v3 entropy 63' },
+    ] } });
+    const all = await invoke<DstuNode[]>('dstu_search', { query: 'entropy' });
+    expect(all.map(hit => hit.id).sort()).toEqual(['file_outside', 'file_v3']);
+  });
+
+  it('keeps a bounded set of literal note passages and marks truncation', async () => {
+    seedNote('note_focus', 'Lesson', { content: 'x_%[x] y\n'.repeat(12) });
+    const results = await invoke<DstuNode[]>('dstu_search', { query: '_%[x]' });
+    const meta = results[0]?.metadata as { searchLocations: unknown[]; moreLocations: boolean };
+    expect(meta.searchLocations).toHaveLength(8);
+    expect(meta.moreLocations).toBe(true);
+    expect(meta.searchLocations[1]).toMatchObject({ before: 'x', after: ' y', offset: 1 });
+  });
+
   it('identifies memory by active folder membership, including default facts and space roots', async () => {
     host.ctx.provide('settings', createSettingsService({
       db: () => storage.database('mistakes'), secureStore: () => null,

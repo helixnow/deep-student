@@ -31,6 +31,8 @@ export interface CrepePluginsOptions {
   imageLightbox?: boolean;
   /** Mod-K 链接快捷键，默认启用 */
   linkKeymap?: boolean;
+  /** Mod-K 无链接动作时由宿主决定是否接管。 */
+  requestCommandPalette?: () => boolean;
   /**
    * pdfref:// 来源行回链（点击回到 PDF 对应页），默认启用。
    * 纯 click 拦截 + pdf-ref:open 派发，无 UI、无数据依赖。

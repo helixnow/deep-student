@@ -18,6 +18,7 @@ vi.mock('@/features/chat/core/session/sessionManager', () => ({
 vi.mock('@/features/chat/resources', () => ({
   resourceStoreApi: {
     createOrReuse: vi.fn(),
+    get: vi.fn(),
   },
 }));
 
@@ -40,11 +41,18 @@ import {
   type SelectionRefData,
 } from '../selectionRef';
 import { selectionDefinition, SELECTION_TYPE_ID } from '../definitions/selection';
+import { selectionLinksForNote } from '../messageSelections';
+import { sendImageToChat } from '../imageToChat';
+import { takeChatInputFiles } from '../chatInputInbox';
+import { parseSemanticAnchor, serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { ensureActiveChatSession } from '@/features/chat/pages/ensureActiveChatSession';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import { resourceStoreApi } from '@/features/chat/resources';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { useViewStore } from '@/stores/viewStore';
+import { workbenchBus } from '@/features/workbench/core/workbenchBus';
+import { useWindowStore } from '@/features/workbench/core/windowStore';
+import { useChatPreviewOrigins } from '@/shared/selection/chatPreviewOrigin';
 import { addTypedEventListener } from '@/events';
 import { markChatPageReady, requestChatSessionNavigation, resetChatNavigationHandshakeForTest } from '../../navigation/pendingChatNavigation';
 
@@ -81,6 +89,12 @@ it('opens a cited selection on readiness without delayed jumps after a manual sw
 });
 
 describe('buildSelectionDisplayName', () => {
+  it('preserves addresses in a multi-range table excerpt', () => {
+    expect(buildSelectionDisplayName({
+      kind: 'document', title: 'ferry.csv', locator: 'cells:A2:B2,A4:B5',
+    })).toBe('ferry.csv A2:B2,A4:B5');
+  });
+
   it('拼接 title 与 locator', () => {
     expect(buildSelectionDisplayName({
       kind: 'pdf', sourceId: 'tb_1', locator: 'page:47', title: '机器学习系统',
@@ -163,6 +177,94 @@ describe('selectionToChat', () => {
     const result = await selectionToChat({ text: '  ', source: { kind: 'note' } });
     expect(result.success).toBe(false);
     expect(mockCreateOrReuse).not.toHaveBeenCalled();
+  });
+
+  it('appends an explicit prompt to the existing draft of the selected reader without changing sessions', async () => {
+    const setInputValue = vi.fn();
+    const state = { inputValue: 'already typed', setInputValue, addContextRef };
+    mockGet.mockReturnValue({ getState: () => state } as never);
+    await selectionToChat({
+      text: '48', source: { kind: 'document', locator: 'cells:C6' }, draftText: 'Explain',
+    });
+    expect(mockEnsure).toHaveBeenCalledWith({ deferActivation: true });
+    expect(setInputValue).toHaveBeenCalledWith('already typed\n\nExplain');
+    const file = new File(['image'], 'excerpt.png', { type: 'image/png' });
+    await sendImageToChat(file, 'p. 2', 'second', 'Check the chart');
+    expect(mockEnsure).toHaveBeenCalledTimes(1);
+    expect(takeChatInputFiles('second')).toEqual([file]);
+    expect(setInputValue).toHaveBeenLastCalledWith('already typed\n\nCheck the chart');
+  });
+
+  it('returns to the original message window after focus moves during storage or before clicking the toast', async () => {
+    const focusStack = useWindowStore.getState().focusStack;
+    const previousOrigins = useChatPreviewOrigins.getState();
+    const enabled = vi.spyOn(workbenchBus, 'isEnabled').mockReturnValue(true);
+    const launch = vi.spyOn(workbenchBus, 'launch').mockReturnValue(null);
+    const original = vi.fn();
+    const other = vi.fn();
+    try {
+      useChatPreviewOrigins.setState({
+        first: { resourceId: 'doc', windowId: 'chat-1', sessionId: 'session', returnToChat: original },
+        second: { resourceId: 'doc', windowId: 'chat-2', sessionId: 'session', returnToChat: other },
+      });
+      useWindowStore.setState({ focusStack: ['first'] });
+      const pending = selectionToChat({
+        text: 'quote', source: { kind: 'pdf', sourceId: 'doc' }, targetSessionId: 'session',
+      });
+      useWindowStore.setState({ focusStack: ['second'] });
+      await pending;
+      const options = vi.mocked(showGlobalNotification).mock.calls.at(-1)![3];
+      expect(vi.mocked(showGlobalNotification).mock.calls.at(-1)?.slice(0, 3))
+        .toEqual(['success', '已引用到对话', undefined]);
+      options!.action!.onClick();
+      expect(original).toHaveBeenCalledOnce();
+      expect(other).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+    } finally {
+      enabled.mockRestore();
+      launch.mockRestore();
+      useWindowStore.setState({ focusStack });
+      useChatPreviewOrigins.setState(previousOrigins, true);
+    }
+  });
+
+  it('links only explicitly selected PDF pages and never highlights page headings as a quote', async () => {
+    const source = {
+      kind: 'pdf' as const, sourceId: 'file_pdf', title: 'Report', pagesContext: true,
+      locator: 'page:2,4-5', pages: [2, 4, 5],
+    };
+    const snapshot = serializeSelectionRefData({ source, text: '### [PDF@file_pdf:2]\n### [PDF@file_pdf:4]' });
+    const [block] = selectionDefinition.formatToBlocks({ data: snapshot } as never);
+    expect(block).toMatchObject({ text: expect.stringContaining('[PDF@file_pdf:4]') });
+    expect(block).not.toMatchObject({ text: expect.stringContaining('cite="[PDF@file_pdf:2]"') });
+    vi.mocked(resourceStoreApi.get).mockResolvedValueOnce({ type: 'retrieval', hash: 'h', data: snapshot } as never);
+    const links = await selectionLinksForNote([{ typeId: 'selection', resourceId: 'res', hash: 'h' }]);
+    expect(buildSelectionDisplayName(source)).toBe('Report 第 2,4-5 页');
+    expect(links.map(link => parseSemanticAnchor(link.slice(link.indexOf('ds-anchor:'), -1))))
+      .toEqual([2, 4, 5].map(page => ({ kind: 'pdf', resourceId: 'file_pdf', page })));
+  });
+
+  it('keeps distinct same-page selections in a note without attaching stale or redirected links', async () => {
+    const make = (x: number, sourceId = 'file_pdf') => {
+      const anchorUri = serializeSemanticAnchor({
+        kind: 'pdf', resourceId: sourceId, page: 2, quote: 'a(x)', rect: { x, y: 0.2, w: 0.12, h: 0.1 },
+      });
+      const source = { kind: 'pdf' as const, title: 'study.pdf', sourceId: 'file_pdf', locator: 'page:2', anchorUri };
+      return serializeSelectionRefData({ text: 'a(x)', source });
+    };
+    const items = [make(0.1), make(0.5), make(0.7, 'file_other'), make(0.3)];
+    const refs = items.map((_, index) => ({
+      typeId: 'selection', hash: 'original', resourceId: String(index), displayName: 'Chapter [2]',
+    }));
+    vi.mocked(resourceStoreApi.get).mockImplementation(async id => ({
+      type: 'retrieval', hash: id === '3' ? 'changed' : 'original', data: items[Number(id)],
+    }) as never);
+    const links = await selectionLinksForNote([...refs, refs[0]]);
+    expect(links).toHaveLength(2);
+    expect(links.map(link => parseSemanticAnchor(link.slice(link.indexOf('ds-anchor:'), -1))))
+      .toEqual([0.1, 0.5].map(x => expect.objectContaining({ rect: { x, y: 0.2, w: 0.12, h: 0.1 } })));
+    expect(links[1]).toContain('quote=a%28x%29');
+    expect(links[1]).toContain('Chapter \\[2\\]');
   });
 
   it('keeps a message selection in the session shown by its own window', async () => {

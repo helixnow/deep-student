@@ -18,13 +18,8 @@ export interface OptionButtonProps {
   isSelected: boolean;
   /** 整题判定（无标准答案时由 AI 评判给出；null = 待判定） */
   isCorrect?: boolean | null;
-  isSubmitted: boolean;
   correctAnswer?: string;
-  /** 稳定回调 + optionKey，配合 React.memo 避免计时器 tick 等无关渲染 */
-  onSelect: (key: string) => void;
   type: 'single' | 'multiple';
-  /** 内联键盘快捷键提示（桌面端），如 "1" */
-  shortcutHint?: string;
 }
 
 export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
@@ -32,10 +27,8 @@ export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
   content,
   isSelected,
   isCorrect,
-  isSubmitted,
   correctAnswer,
-  onSelect,
-  shortcutHint,
+  type,
 }) => {
   const { t } = useTranslation('practice');
   // 扫描/OCR 导入的试卷常没有答案：此时不能拿空答案比对（会把选对的也标成「错误」），
@@ -45,30 +38,22 @@ export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
   const isThisCorrect = hasAnswerKey
     ? correctAnswer!.toUpperCase().includes(optionKey.toUpperCase())
     : isSelected && isCorrect === true;
-  const isWrong = isSubmitted && isSelected && (hasAnswerKey ? !isThisCorrect : isCorrect === false);
-  const showCorrect = isSubmitted && isThisCorrect;
+  const isWrong = isSelected && (hasAnswerKey ? !isThisCorrect : isCorrect === false);
+  const showCorrect = isThisCorrect;
   // 已提交、待 AI 判定：保留选中态，不提前给对错
-  const isPendingVerdict = isSubmitted && isSelected && !showCorrect && !isWrong;
-
-  const handleClick = React.useCallback(() => onSelect(optionKey), [onSelect, optionKey]);
+  const isPendingVerdict = isSelected && !showCorrect && !isWrong;
 
   return (
     <DsButton
       variant="ghost" size="sm"
-      onClick={handleClick}
-      disabled={isSubmitted}
+      disabled
       className={cn(
         'group w-full min-h-[var(--touch-target-size)] !justify-start !h-auto !p-0 !rounded-xl border transition-all',
-        // 未提交：按压缩放反馈（ui-press 使用独立 scale 属性）
-        !isSubmitted && 'ui-press',
-        !isSubmitted && !isSelected && 'border-border/45 bg-card/60 hover:bg-foreground/[0.03] hover:border-border/80',
-        // 选中：描边 + 浅色填充
-        !isSubmitted && isSelected && 'border-primary/45 bg-primary/[0.06]',
         showCorrect && 'border-success/40 bg-success/[0.06]',
         // 答错：轻微 shake
         isWrong && 'border-destructive/35 bg-destructive/[0.05] qbank-anim-shake',
         isPendingVerdict && 'border-primary/45 bg-primary/[0.06]',
-        isSubmitted && !isSelected && !isThisCorrect && 'border-border/35 bg-card/30',
+        !isSelected && !isThisCorrect && 'border-border/35 bg-card/30',
         // DsButton 同时带 disabled:opacity-40/50，按生成的 CSS 顺序会覆盖普通 opacity-100。
         'disabled:!opacity-100 disabled:cursor-default'
       )}
@@ -76,18 +61,15 @@ export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
       <div className="flex w-full items-start gap-3 px-4 py-3 text-left">
         {/* 选项键帽 - 24×24 等宽 */}
         <div className={cn(
-          'flex-shrink-0 w-6 h-6 rounded-md border flex items-center justify-center font-mono text-xs font-medium transition-colors',
-          // 默认 - 极细描边
-          !isSubmitted && !isSelected && 'border-border/60 bg-background/80 text-muted-foreground group-hover:border-border',
-          // 选中 - 主题色填充
-          !isSubmitted && isSelected && 'border-primary bg-primary text-primary-foreground',
+          'flex-shrink-0 w-6 h-6 border flex items-center justify-center font-mono text-xs font-medium transition-colors',
+          type === 'multiple' ? 'rounded-md' : 'rounded-full',
           // 正确 - 绿色填充，保留选项字母
           showCorrect && 'border-success bg-success text-success-foreground qbank-anim-pop',
           // 错误 - 红色填充
           isWrong && 'border-destructive bg-destructive text-destructive-foreground',
           isPendingVerdict && 'border-primary bg-primary text-primary-foreground',
           // 已提交非选中非正确
-          isSubmitted && !isSelected && !isThisCorrect && 'border-border/40 bg-background/50 text-muted-foreground'
+          !isSelected && !isThisCorrect && 'border-border/40 bg-background/50 text-muted-foreground'
         )}>
           {optionKey}
         </div>
@@ -99,13 +81,6 @@ export const OptionButton: React.FC<OptionButtonProps> = React.memo(({
             className="text-sm leading-relaxed text-foreground [&_.katex]:leading-normal"
           />
         </div>
-
-        {/* 内联快捷键提示：仅悬停未提交时淡入 */}
-        {!isSubmitted && shortcutHint && (
-          <kbd className="flex-shrink-0 hidden sm:inline-flex items-center justify-center min-w-[20px] h-5 px-1 rounded border border-border/50 bg-background/80 font-mono text-2xs text-muted-foreground/75 opacity-0 group-hover:opacity-100 transition-opacity">
-            {shortcutHint}
-          </kbd>
-        )}
 
         {/* 图标与文字在同一侧，不遮挡选项字母。 */}
         {showCorrect && (

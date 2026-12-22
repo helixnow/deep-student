@@ -305,7 +305,9 @@ describe('browser_batch approval summary and confidentiality egress gate', () =>
   });
 });
 
-it.each(['builtin-study_evidence', 'builtin-study_publish'])('rejects %s before dispatch when memory is disabled', async tool => {
+it.each([
+  'builtin-study_evidence', 'builtin-study_publish', 'builtin-learner_profile_get', 'builtin-learner_profile_update',
+])('rejects %s before dispatch when memory is disabled', async tool => {
   const register = vi.fn();
   const gate = new ApprovalGateHook(ports('low', register), log);
   const decision = await gate.beforeTool({ ...context('memory_disabled', tool), memoryEnabled: false }, new ToolAdmission());

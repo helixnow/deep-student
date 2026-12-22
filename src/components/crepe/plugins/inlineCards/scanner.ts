@@ -7,10 +7,13 @@
  */
 import type { Node as ProseNode } from '@milkdown/prose/model';
 import { buildProjectedCardId } from '@/shared/flashcard-projection';
+import { scanAnchorLinksInLine } from '@/ui-kernel/services/mindmapHandoutBridge';
 import {
   fnv1a64Hex,
+  parseSemanticAnchor,
   serializeSemanticAnchor,
   type NoteSemanticAnchor,
+  type SemanticAnchor,
 } from '@/ui-kernel/contracts/interop';
 
 export type InlineCardKind = 'qa' | 'cloze';
@@ -18,7 +21,7 @@ export type InlineCardKind = 'qa' | 'cloze';
 export interface ParsedInlineCard {
   /** Deterministic card ID scoped to (noteId, blockId): `card_inline_${fnv1a64Hex(`${noteId}:${blockId}`)}` */
   cardId: string;
-  /** Deterministic hash of card semantics: `fnv1a64Hex(`${kind}\0${front}\0${back}\0${clozeText}`)` */
+  /** Covers the content and explicit links, so a source-only edit also updates the card. */
   contentHash: string;
   kind: InlineCardKind;
   noteId: string;
@@ -34,6 +37,8 @@ export interface ParsedInlineCard {
   /** Canonical ds-anchor://v1/note/<noteId>?block=<blockId> */
   sourceAnchor: NoteSemanticAnchor;
   sourceAnchorUri: string;
+  /** Sources attached directly to this question, in document order. */
+  referencedAnchors?: SemanticAnchor[];
 }
 
 export interface InlineCardDocMatch {
@@ -364,6 +369,7 @@ interface CardUnit {
   text: string;
   blockId: string | null;
   nested: boolean;
+  references?: Map<string, SemanticAnchor>;
 }
 
 function contentKeyOf(content: CompiledUnitContent): string {
@@ -389,10 +395,12 @@ function buildCard(unit: CardUnit, noteId: string): ParsedInlineCard | null {
   } catch {
     return null;
   }
+  const links = new Map(unit.references);
+  links.delete(sourceAnchorUri);
   return {
     cardId: buildProjectedCardId('note_inline', idScope),
     contentHash: fnv1a64Hex(
-      `${content.kind}\0${content.front}\0${content.back}\0${content.clozeText ?? ''}`,
+      [content.kind, content.front, content.back, content.clozeText ?? '', ...links.keys()].join('\0'),
     ),
     kind: content.kind,
     noteId,
@@ -403,6 +411,7 @@ function buildCard(unit: CardUnit, noteId: string): ParsedInlineCard | null {
     cardCount: content.cardCount,
     sourceAnchor,
     sourceAnchorUri,
+    ...(links.size ? { referencedAnchors: [...links.values()] } : {}),
   };
 }
 
@@ -421,7 +430,7 @@ function backtickFence(value: string): string {
 /** For practice keep UTF-16 offsets identical to PM. Protected atoms and
  * inline code occupy their own width, never synthesize fences or expose
  * delimiters such as the "::" inside a code mark to the hint parser. */
-function projectTextblock(node: ProseNode, forRecall: boolean): string {
+function projectTextblock(node: ProseNode, forRecall: boolean, references?: Map<string, SemanticAnchor>): string {
   let out = '';
   node.forEach((child) => {
     const code = child.isText && child.marks.some(mark => mark.type.name === 'inlineCode' || mark.type.name === 'code');
@@ -436,6 +445,15 @@ function projectTextblock(node: ProseNode, forRecall: boolean): string {
         const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : '';
         out += `${fence}${pad}${text}${pad}${fence}`;
       } else {
+        if (references) {
+          const source = readInlineSource(child);
+          if (source) {
+            references.set(source.uri, source.anchor);
+            // Only our explicit reference marker is metadata. Ordinary linked
+            // prose still belongs to the question or answer.
+            if (text === INLINE_REFERENCE_MARKER) return;
+          }
+        }
         out += text;
       }
     } else if (child.type.name === 'math_inline' || child.type.name === 'inlineMath') {
@@ -446,6 +464,16 @@ function projectTextblock(node: ProseNode, forRecall: boolean): string {
     }
   });
   return out;
+}
+
+export const INLINE_REFERENCE_MARKER = '↗';
+
+/** Read real link marks. Literal URLs, code examples and unrelated blocks never add sources. */
+export function readInlineSource(node: ProseNode) {
+  const href = node.marks.find(mark => mark.type.name === 'link')?.attrs.href;
+  if (typeof href !== 'string') return null;
+  const anchor = parseSemanticAnchor(href);
+  return anchor ? { uri: serializeSemanticAnchor(anchor), anchor } : null;
 }
 
 /** Converts a ProseMirror textblock to scan text while preserving inline code & math protection. */
@@ -514,8 +542,10 @@ export function compileInlineCardsFromDoc(
   const noteId = options.noteId?.trim();
   if (!noteId) return [];
   const matches: InlineCardDocMatch[] = [];
-  const push = (unit: CardUnit, node: ProseNode, pos: number) => {
-    const card = buildCard(unit, noteId);
+  const push = (node: ProseNode, pos: number, blockId: string | null, nested: boolean) => {
+    const references = new Map<string, SemanticAnchor>();
+    const text = projectTextblock(node, false, references);
+    const card = buildCard({ text, blockId, nested, references }, noteId);
     if (!card) return;
     matches.push({
       card,
@@ -531,13 +561,13 @@ export function compileInlineCardsFromDoc(
     const blockId = readBlockId(block);
     if (block.isTextblock) {
       if (block.type.spec.code) return;
-      push({ text: textblockToScanText(block), blockId, nested: false }, block, offset);
+      push(block, offset, blockId, false);
       return;
     }
     block.descendants((child, childPos) => {
       if (SKIPPED_NODE_TYPES.has(child.type.name) || child.type.spec.code) return false;
       if (!child.isTextblock) return true;
-      push({ text: textblockToScanText(child), blockId, nested: true }, child, offset + 1 + childPos);
+      push(child, offset + 1 + childPos, blockId, true);
       return false;
     });
   });
@@ -564,6 +594,27 @@ function stripInlineBlockMarker(rawText: string): { cleanedText: string; inlineI
     })
     .trim();
   return { cleanedText, inlineId: extractedId };
+}
+
+function readMarkdownReferences(unit: CardUnit): CardUnit {
+  if (!unit.text.includes('ds-anchor://')) return unit;
+  const references = new Map<string, SemanticAnchor>();
+  const text = unit.text.split('\n').map(line => {
+    const mask = computeProtectedMask(line);
+    let cursor = 0;
+    let content = '';
+    for (const link of scanAnchorLinksInLine(line)) {
+      if (mask[link.startIndex]) continue;
+      const anchor = parseSemanticAnchor(link.uri);
+      if (!anchor) continue;
+      references.set(serializeSemanticAnchor(anchor), anchor);
+      content += line.slice(cursor, link.startIndex);
+      if (link.label !== INLINE_REFERENCE_MARKER) content += link.label;
+      cursor = link.endIndex;
+    }
+    return content + line.slice(cursor);
+  }).join('\n');
+  return { ...unit, text, references };
 }
 
 export function compileInlineCardsFromMarkdown(
@@ -730,6 +781,6 @@ export function compileInlineCardsFromMarkdown(
   closeList();
 
   return units
-    .map((unit) => buildCard(unit, noteId))
+    .map((unit) => buildCard(readMarkdownReferences(unit), noteId))
     .filter((card): card is ParsedInlineCard => card !== null);
 }

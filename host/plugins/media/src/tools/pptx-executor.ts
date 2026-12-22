@@ -7,7 +7,7 @@ import type { ToolCall, ToolConcurrency, ToolResultInfo } from '../../../chat/ap
 import { stripToolNamespace } from '../document-processing.ts';
 import { PPTX_EDIT_GATE_WORDING, canHandle, sensitivityLevel } from '../office-executors.ts';
 import { buildEditFidelityWarning, enforceEditPreflight, preflightForEdit } from '../office-fidelity.ts';
-import { deliverOfficeBytes } from './office-delivery.ts';
+import { deliverGeneratedOffice, deliverOfficeBytes } from './office-delivery.ts';
 import { checkParseSize, withPrefix, type OfficeToolDeps } from './office-common.ts';
 import {
   argumentsOf, replacementPairs, requiredStringArg, runToolCall, stringArg, utf8Length,
@@ -178,9 +178,7 @@ export class PptxToolExecutor {
     const fileName = stringArg(args, 'file_name') ?? 'generated.pptx';
     const folderId = stringArg(args, 'folder_id');
     const bytes = await withPrefix('PPTX 生成失败', () => this.deps.parser().generatePptxFromSpec(args.spec));
-    const output = deliverOfficeBytes(context, this.deps, args, {
-      bytes, format: 'pptx', fileName, folderId, operation: 'create', sourceResourceId: null,
-    });
+    const output = await deliverGeneratedOffice(context, this.deps, args, { bytes, format: 'pptx', fileName, folderId });
     output.message = `已生成 PPTX 文件「${fileName}」(${Math.trunc(bytes.length / 1024)}KB)`;
     return output;
   }

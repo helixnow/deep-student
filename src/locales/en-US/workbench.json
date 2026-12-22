@@ -1050,7 +1050,21 @@
     "saveFlashcardEmpty": "No content selected to create a flashcard",
     "excerptFallbackTitle": "Webpage Excerpt",
     "provenanceSourceLabel": "Source",
-    "openOriginalHighlight": "Original Highlight",
+    "openOriginalHighlight": "Find quote",
+    "openOriginalPage": "Open original page",
+    "locateHint": "Check the highlight and its context. The page may have changed.",
+    "pageOnlyHint": "Page link only. The quote cannot be located.",
+    "excerpt": "Clip",
+    "excerptNote": "Save as note",
+    "excerptCard": "Create flashcard",
+    "allTabs": "All tabs",
+    "sharedTabMarker": "Shared",
+    "excerptState": {
+      "loading": "Reading selection…",
+      "empty": "Select visible text on this page first.",
+      "saving": "Saving…",
+      "failed": "Could not save. Try again."
+    },
     "defaultDeckName": "Web Excerpts",
     "flashcardExplainPrompt": "{{title}}: Explain or derive the following",
     "flashcardSavedAndEnqueued": "Flashcard created and added to today's review queue",
@@ -1502,6 +1516,7 @@
     "showInFolder": "Show in Folder",
     "print": "Print",
     "referenceToChat": "Reference to chat",
+    "attachCells": "Attach selected cells {{range}} to chat",
     "previous": "Previous",
     "next": "Next",
     "searchPlaceholder": "Find in document…",
@@ -1569,6 +1584,10 @@
     }
   },
   "bridge": {
+    "returnToQuestion": "Back to question",
+    "returnToChat": "Back to chat",
+    "readerLocationMissing": "Opened the file, but could not locate the original selection",
+    "questionLocationMissing": "Returned to chat, but could not locate the original message",
     "knowledgeLocateFailed": "Could not locate this knowledge source",
     "fileDeletedOrMissing": "The original file has been deleted or moved to Trash and cannot be opened"
   },

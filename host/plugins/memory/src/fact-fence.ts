@@ -38,6 +38,8 @@ export function snapshotFact(host: WriteStoreHost, folder: string | null | undef
 }
 
 export function verifyFact(host: WriteStoreHost, before: FactFence, title: string): void {
+  // Recheck the chat session after retrieval / model decisions and inside the writer transaction.
+  host.revalidateToolScope?.();
   const now = snapshotFact(host, before.folder, title);
   if (before.stamp !== now.stamp || (before.folderId !== null && before.folderId !== now.folderId)) {
     throw new Error('CONFLICT(memory.fact.precondition): 目标记忆或授权发生变化，请核对最新状态');

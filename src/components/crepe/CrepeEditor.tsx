@@ -49,6 +49,7 @@ import {
 } from './features/imageUpload';
 import { bindInternalFileLinks } from './internalFileLinks';
 import { bindBrowserImageUploads, createUploadLifecycle, handleNativeImageDrop, type UploadLifecycle } from './uploadLifecycle';
+import { CrepeCommandPaletteContext } from './commandPaletteContext';
 import { applyCrepePlugins } from './plugins';
 import { installMilkdownCtxCompat } from './milkdownCtxCompat';
 import { useOptionalSlot, useOptionalUiKernel } from '@/ui-kernel/react';
@@ -563,7 +564,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
     placeholder,
     className = '',
     noteId,
-    plugins: pluginsOptions,
+    plugins,
     selectionActions,
   } = props;
 
@@ -578,6 +579,8 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
   const viewRef = useRef<ProseEditorView | null>(null);
   const dropIndicatorRef = useRef<HTMLDivElement>(null);
 
+  const requestCommandPalette = React.useContext(CrepeCommandPaletteContext);
+  const pluginsOptions = requestCommandPalette ? { requestCommandPalette, ...plugins } : plugins;
   const noteIdRef = useRef(noteId);
   noteIdRef.current = noteId;
   const readonlyRef = useRef(readonly);

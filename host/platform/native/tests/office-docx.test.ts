@@ -14,6 +14,60 @@ function xmlPart(zip: ReturnType<typeof readZip>, part = 'word/document.xml'): D
 }
 
 describe('docx_handout.rs production generator', () => {
+  it('separates editable report titles, headings, body paragraphs and tables', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ title: 'Report', blocks: [
+        { type: 'heading', level: 1, text: 'Overview' },
+        { type: 'paragraph', text: 'Before the table' },
+        { type: 'table', headers: ['Route', 'Total'], rows: [['A', 0]] },
+        { type: 'paragraph', text: 'After the table' },
+      ] });
+      const doc = xmlPart(readZip(bytes));
+      const body = doc.getElementsByTagName('w:body')[0]!;
+      const paragraphs = Array.from(body.children).filter(element => element.tagName === 'w:p');
+      const property = (index: number, tag: string, attribute = 'val') =>
+        paragraphs[index]!.getElementsByTagName('w:' + tag)[0]?.getAttribute('w:' + attribute);
+      expect(paragraphs.map(p => p.textContent)).toEqual(['Report', 'Overview', 'Before the table', 'After the table']);
+      expect(property(0, 'pStyle')).toBe('Title');
+      expect(property(1, 'pStyle')).toBe('Heading1');
+      expect(Number(property(0, 'sz'))).toBeGreaterThan(Number(property(1, 'sz')));
+      expect(Number(property(1, 'sz'))).toBeGreaterThan(Number(property(2, 'sz')));
+      expect(Number(property(0, 'spacing', 'after'))).toBeGreaterThan(Number(property(1, 'spacing', 'after')));
+      expect(Number(property(2, 'spacing', 'after'))).toBeGreaterThan(0);
+      expect(Number(property(3, 'spacing', 'before'))).toBeGreaterThan(0);
+      expect(doc.getElementsByTagName('w:keepNext')).toHaveLength(2);
+      expect(doc.getElementsByTagName('w:tblCellMar')).toHaveLength(1);
+      expect(doc.getElementsByTagName('w:insideV')[0]?.getAttribute('w:val')).toBe('none');
+    } finally { await host.dispose(); }
+  });
+
+  it.each(['default', 'handout', 'official'])('preserves explicit headers and only deduplicates an exact first row in %s', async template => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const headers = ['航班', '早班', '晚班'];
+      const rows = [['FW05', 35, 48], ['FW06', 0, 142]];
+      const bytes = await host.ctx.nativeOfficeWriter.generateDocx({ template, blocks: [
+        { type: 'table', headers, rows },
+        { type: 'table', headers, rows: [headers, ...rows] },
+        { type: 'table', headers, rows: [['航班', '早班', '晚班 '], ...rows] },
+        { type: 'table', header: true, rows: [headers, ...rows] },
+      ] });
+      const tables = Array.from(xmlPart(readZip(bytes)).getElementsByTagName('w:tbl'));
+      const values = tables.map(table => Array.from(table.getElementsByTagName('w:tr'),
+        row => Array.from(row.getElementsByTagName('w:tc'), cell => cell.textContent)));
+      const expected = [headers, ['FW05', '35', '48'], ['FW06', '0', '142']];
+      expect(values).toEqual([expected, expected, [headers, ['航班', '早班', '晚班 '], ...expected.slice(1)], expected]);
+      for (const table of tables.slice(0, 2)) {
+        expect(table.getElementsByTagName('w:tr')[0]!.getElementsByTagName('w:b')).toHaveLength(3);
+      }
+      if (template !== 'default') {
+        expect(tables[3]!.getElementsByTagName('w:tr')[0]!.getElementsByTagName('w:b')).toHaveLength(3);
+        expect(tables[3]!.getElementsByTagName('w:tblW')[0]?.getAttribute('w:w')).toBe('8845');
+      }
+    } finally { await host.dispose(); }
+  });
+
   it('writes editable Word equations for display blocks and inline study text', async () => {
     const host = await createTestHost({ plugins: [native] });
     try {

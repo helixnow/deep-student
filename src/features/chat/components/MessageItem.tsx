@@ -54,6 +54,7 @@ import { isLikelyTruncatedAssistantMessage } from '../utils/detectTruncatedMessa
 import { TextShimmer } from './ui/TextShimmer';
 import { ThinkingIndicator } from './ThinkingIndicator';
 import { dispatchContextRefPreview } from '../utils/contextRefPreview';
+import { resolveChatPreviewSource } from '@/utils/sourceWindowId';
 import { branchSessionFromMessage } from './message/branchFromMessage';
 import { useSessionBranchTargets } from '../core/session/sessionBranchIndex';
 import { requestChatSessionNavigation } from '../navigation/pendingChatNavigation';
@@ -70,7 +71,7 @@ import { ExplainPopover } from './ExplainPopover';
 import { generateCardsFromSelection } from '../services/selectionCardGeneration';
 import { selectionToChat } from '../context/selectionRef';
 import { appendToChatDraft } from '../utils/appendToChatDraft';
-import { getMessageSelections } from '../context/messageSelections';
+import { getMessageSelections, selectionLinksForNote } from '../context/messageSelections';
 import { MessageSearchProvider } from './messageSearchContext';
 import { useMessageSearchVisibility } from '../hooks/useMessageSearchVisibility';
 import { SuperInboxEventMessage } from '../superSession/SuperInboxEventCard';
@@ -884,8 +885,12 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const handleContextRefPreview = useCallback((ref: ContextRef) => {
     // 发射自定义事件，携带 ContextRef 信息
     // 事件将被 ChatContainer 或 App 层监听并处理跳转
-    dispatchContextRefPreview(ref, message?._meta?.contextSnapshot?.pathMap);
-  }, [message]);
+    dispatchContextRefPreview(ref, message?._meta?.contextSnapshot?.pathMap, {
+      ...resolveChatPreviewSource(messageRootRef.current),
+      sourceSessionId: storeSessionId,
+      sourceMessageId: messageId,
+    });
+  }, [message, messageId, storeSessionId]);
   
   // 🆕 从上下文引用获取图片预览（新架构：消息只存引用，图片从 VFS 动态获取）
   const [imagePreviewLimit, setImagePreviewLimit] = useState(CONTEXT_REFS_VISIBLE_COUNT);
@@ -893,12 +898,13 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
   const { imagePreviews, isLoading: isLoadingImages, unloadedImageCount } = useImagePreviewsFromRefs(
     isUser ? message?._meta?.contextSnapshot : undefined,
     imagePreviewLimit,
-    isUser ? message?.attachments : undefined,
+    message?.attachments,
   );
   
   // 🆕 从上下文引用获取文件预览（新架构：消息只存引用，文件从 VFS 动态获取）
   const { filePreviews, isLoading: isLoadingFiles } = useFilePreviewsFromRefs(
-    message?._meta?.contextSnapshot
+    isUser ? message?._meta?.contextSnapshot : undefined,
+    message?.attachments,
   );
   
   // ★ 统一使用 VFS 引用模式（直接使用完整的 ImagePreview 对象）
@@ -1028,16 +1034,19 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
       showGlobalNotification('error', t('messageItem.actions.noContentToExport'));
       return;
     }
+    const state = store.getState();
     const [
       { chatCitationsToNoteMarkdown },
       { buildPdfRefHref },
       { createCitationPattern, resolveCitationTypeAlias },
       { extractSourcesFromMessageBlocks, resolveCitationSource },
+      selectionLinks,
     ] = await Promise.all([
       import('@/features/notes/noteOrigin'),
       import('@/components/crepe/plugins/pdfRef/protocol'),
       import('../utils/citationParser'),
       import('./panels/sourceAdapter'),
+      selectionLinksForNote(getMessageSelections(state, messageId)),
     ]);
     const displayBlocks = getDisplayBlocks();
     const extractedBundle = extractSourcesFromMessageBlocks(displayBlocks);
@@ -1083,8 +1092,10 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
         const link = `[${t('messageItem.actions.notePageRef', { defaultValue: '第 {{page}} 页', page })}](${buildPdfRefHref(id, page)})`;
         return `> ${t('messageItem.actions.noteSourceBacklink', { defaultValue: '原文溯源：{{link}}', link, interpolation: { escapeValue: false } })}`;
       });
-    const noteContent = backlinks.length ? `${content.trimEnd()}\n\n${backlinks.join('\n')}` : content;
-    const state = store.getState();
+    const linkedContent = backlinks.length ? `${content.trimEnd()}\n\n${backlinks.join('\n')}` : content;
+    const noteContent = selectionLinks.length
+      ? `${linkedContent.trimEnd()}\n\n### ${t('studyScope.selectionSources')}\n\n${selectionLinks.join('\n')}`
+      : linkedContent;
     // 来源：这条消息所在的对话——笔记属性面板可一键回到这条消息
     startSaveAsNote({
       content: noteContent,
@@ -1596,15 +1607,13 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
           )}
           {sharedSources}
 
-          {/* ★ 统一上下文引用和附件显示（用户消息）
-              原 ContextRefsDisplay + MessageAttachments 合并为一个组件
-              - 普通引用（note、textbook 等）：图标 + 标签
-              - 图片：64x64 缩略图，点击全屏
-              - 文件：图标 + 文件名，点击预览 */}
-          {isUser && (hasContextRefs(message._meta?.contextSnapshot) || imagePreviews.length > 0 || filePreviews.length > 0 || isLoadingImages || isLoadingFiles) && (
-            <div className="mt-2 flex justify-end">
+          {/* Assistant attachments are outputs. Never repeat the user's input snapshot below an answer. */}
+          {((isUser && hasContextRefs(message._meta?.contextSnapshot)) || imagePreviews.length > 0 || filePreviews.length > 0 || isLoadingImages || isLoadingFiles) && (
+            <div className={cn('mt-2 flex', isUser ? 'justify-end' : 'justify-start')}>
               <ContextRefsDisplay
-                contextSnapshot={message._meta?.contextSnapshot}
+                contextSnapshot={isUser ? message._meta?.contextSnapshot : undefined}
+                mediaOwner={message._meta?.contextSnapshot?.userRefs ?? message.attachments}
+                align={isUser ? 'end' : 'start'}
                 onPreview={handleContextRefPreview}
                 className="justify-end"
                 compact

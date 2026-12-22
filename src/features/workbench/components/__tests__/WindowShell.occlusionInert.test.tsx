@@ -71,6 +71,32 @@ describe('WindowShell Stage occlusion inert/aria-hidden (G12)', () => {
     cleanup();
   });
 
+  it('keeps the same editor mounted and hides the inactive tile only while compact', () => {
+    const left = makeWindow({ id: 'left', displayMode: 'tiled-left', zIndex: 10 });
+    const right = makeWindow({ id: 'right', displayMode: 'tiled-right', zIndex: 11 });
+    useWindowStore.setState({ windows: { left, right }, focusStack: ['left', 'right'] });
+    const pair = (compact: boolean) => (
+      <>
+        <WindowShell windowId="left" compact={compact}><button>Source</button></WindowShell>
+        <WindowShell windowId="right" compact={compact}><input defaultValue="DATA" /></WindowShell>
+      </>
+    );
+    const { container, rerender } = render(pair(false));
+    const editor = screen.getByRole('textbox') as HTMLInputElement;
+    const source = container.querySelector('[data-window-id="left"]')!;
+    editor.focus();
+    editor.setSelectionRange(0, 4, 'backward');
+    rerender(pair(true));
+    expect(source).toHaveAttribute('aria-hidden', 'true');
+    expect(source).toHaveAttribute('inert');
+    expect(document.activeElement).toBe(editor);
+    rerender(pair(false));
+    expect(source).not.toHaveAttribute('inert');
+    expect(screen.getByRole('textbox')).toBe(editor);
+    expect(editor.selectionDirection).toBe('backward');
+    expect(editor.selectionEnd).toBe(4);
+  });
+
   it('marks background windows inert and aria-hidden when occluded by a higher-zIndex maximized foreground window, and blurs trapped focus', () => {
     const bgWin = makeWindow({ id: 'win_bg', title: 'Notes', displayMode: 'floating', zIndex: 10 });
     const fgWin = makeWindow({ id: 'win_fg', title: 'Todo', displayMode: 'floating', zIndex: 20 });

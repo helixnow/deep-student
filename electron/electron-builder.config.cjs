@@ -35,10 +35,14 @@ module.exports = {
     buildResources: 'electron/build',
   },
   // .ts 由 Node 24 类型剥离直接运行，Host（utilityProcess.fork）、worker_threads 入口与 .wasm 都从 app.asar 内加载；
-  // 只有 dlopen 的原生二进制必须解包（sharp 的 libvips 在 macOS 是 .dylib、Linux 是 .so.42）。
+  // 原生二进制及其外部进程会读取的引擎资源必须解包。
   asar: true,
   // RUST-FIX(RF-P3-workshop-compiler): esbuild's native executable must not spawn inside asar.
-  asarUnpack: ['**/*.{node,dylib,so,dll,exe}', '**/*.so.*', '**/node_modules/@esbuild/*/bin/*'],
+  asarUnpack: [
+    '**/*.{node,dylib,so,dll,exe}', '**/*.so.*', '**/node_modules/@esbuild/*/bin/*',
+    // dsoffice is a separate process. Its program directory and manifest must be real files.
+    '**/node_modules/@deepseek-ai/libreoffice-kit-*/**',
+  ],
   // 不用 `electronFuses`：期望值因平台而异（EnableCookieEncryption），在 afterPack 中翻转。
   extraMetadata: {
     main: 'electron/main.ts',
@@ -135,12 +139,18 @@ module.exports = {
   extraResources: [
     // 逐字节复制：electron-builder 使用 fs 复制，不做文本转码。
     { from: 'resources/app/migrations', to: 'migrations' },
-    { from: 'LICENSE', to: 'licenses/DeepStudent-AGPL-3.0.txt' },
+    // electron-builder turns unfiltered extraResources into exclusions relative
+    // to every FileSet. A bare LICENSE would strip every dependency's LICENSE.
+    // File sources are copied directly; scope the exclusion to child paths only.
+    { from: 'LICENSE', to: 'licenses/DeepStudent-AGPL-3.0.txt', filter: ['**/*'] },
     { from: 'resources/legal/THIRD_PARTY_NOTICES.txt', to: 'licenses/THIRD_PARTY_NOTICES.txt' },
   ],
   mac: {
     target: ['dmg', 'zip'],
     ...signing.mac,
+    // This directory contains resources only (no Contents/MacOS/soffice).
+    // Keep the actual Mach-O bin/dsoffice and all native addons in the signing walk.
+    signIgnore: ['/node_modules/@deepseek-ai/libreoffice-kit-darwin-(arm64|x64)/program/LibreOfficeDev\\.app$'],
     gatekeeperAssess: false,
     // resources/app/Info.plist；Electron 自带的是通用文案。
     extendInfo: {

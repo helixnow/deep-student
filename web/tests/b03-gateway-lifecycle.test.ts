@@ -56,9 +56,9 @@ class TabSocket implements WebSocketConnection {
   close() { this.open = false; this.closeListener?.(); }
   onMessage(listener: (data: string | Uint8Array) => void) { this.messageListener = listener; }
   onClose(listener: () => void) { this.closeListener = listener; }
-  invoke(cmd: string, args: unknown, callback = 1) {
+  invoke(cmd: string, args: unknown, callback = 1, headers: Record<string, string> = {}) {
     this.messageListener?.(encodeRendererMessage({
-      type: 'invoke', cmd, callback, error: callback + 1, headers: {},
+      type: 'invoke', cmd, callback, error: callback + 1, headers,
       payload: { contentType: 'application/json', data: JSON.stringify(args) },
     }));
   }
@@ -141,6 +141,32 @@ describe('gateway temporary IO lifecycle', () => {
     expect(await second.result()).toEqual({ ok: true, value: gw.config.productName });
     expect(first.messages).toHaveLength(1);
     expect(second.messages).toHaveLength(1);
+  });
+
+  it('restricts native Office to local sockets and assigns the session owner at the gateway', async () => {
+    const gw = await start();
+    const remote = new TabSocket();
+    const first = new TabSocket();
+    const second = new TabSocket();
+    const request = { request: { op: 'capabilities' } };
+    const headers = { 'x-dstu-office-client': 'web-998877' };
+    gw.attachWebSocket(remote);
+    remote.invoke('office_document', request, 1, headers);
+    expect(await remote.result()).toMatchObject({ ok: false });
+    expect(observed.hostMessages.some(msg => msg.kind === 'invoke')).toBe(false);
+
+    gw.attachWebSocket(first, true);
+    gw.attachWebSocket(second, true);
+    for (const tab of [first, second]) tab.invoke('office_document', request, 1, headers);
+    const owners = observed.hostMessages.filter(msg => msg.kind === 'invoke')
+      .map(msg => (msg as { headers?: Record<string, string> }).headers?.['x-dstu-office-client']);
+    expect(owners).toEqual([expect.stringMatching(/^web-\d+$/), expect.stringMatching(/^web-\d+$/)]);
+    expect(new Set(owners).size).toBe(2);
+    expect(owners).not.toContain(headers['x-dstu-office-client']);
+    first.close();
+    expect(observed.hostMessages.filter(msg => msg.kind === 'window')).toContainEqual({
+      kind: 'window', state: 'destroyed', ref: { window: owners[0], webview: owners[0] },
+    });
   });
 
   it('isolates resource ids and closes only the disconnected tab resources', async () => {

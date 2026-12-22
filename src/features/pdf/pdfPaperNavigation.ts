@@ -1,12 +1,24 @@
 /**
  * 学术论文阅读导航内核：
- * 1. 跨页跳转历史栈（ReadingJumpHistory）——支持点击目录 / 内部引用 / 搜索跳页后一键「返回原处」（Alt+← / Alt+→）
+ * 1. 页内与跨页跳转历史栈（ReadingJumpHistory）——支持点击目录 / 内部引用 / 搜索跳页后一键「返回原处」（Alt+← / Alt+→）
  * 2. 文内引用智能识别与目标页定位（`[12]`、` Vaswani et al. (2017)`、`Fig. 3`、`Table 2`、`Eq. (4)`、`Algorithm 1`、`Appendix B`）
  */
+
+import type { PdfFitMode } from './stores/pdfSettingsStore';
+import { formatPageList } from '@/shared/selection/selectionRefData';
+
+/** 只随当前文档保留标量。页中心相对坐标允许页间空隙、缩放和窗口重排。 */
+export interface ReadingPosition {
+  mode: PdfFitMode;
+  scale: number;
+  center?: { x: number; y: number };
+  match?: { query: string; index: number; ordinal: number };
+}
 
 export interface JumpHistoryEntry {
   page: number;
   label?: string;
+  position?: ReadingPosition;
 }
 
 export interface ReadingJumpHistoryState {
@@ -24,6 +36,9 @@ const MAX_JUMP_HISTORY_DEPTH = 30;
 export interface RecordJumpOptions {
   /** 跳转来源标签（可选，用于提示） */
   label?: string;
+  position?: ReadingPosition;
+  /** 仅当明确选择不同的页内目标时启用；普通翻页不记录。 */
+  withinPage?: boolean;
   /** 显式引用/目录跳转：即使相邻页（|to - from| === 1）也压栈 */
   force?: boolean;
   /** 非强制跳转时的最小页码跨度（单页默认 2，双页 spread 默认 3） */
@@ -31,7 +46,7 @@ export interface RecordJumpOptions {
 }
 
 /**
- * 记录一次跨页跳转。默认仅在跨越至少 minDelta（默认 2）页时记录，避免正常逐页翻阅污染「返回原处」栈；
+ * 记录一次显式跳转。默认仅在跨越至少 minDelta（默认 2）页时记录，避免正常逐页翻阅污染「返回原处」栈；
  * 点击 PDF 内部链接、目录、书签、批注或图表定位时可传 `force: true`。
  */
 export function recordReadingJump(
@@ -45,7 +60,7 @@ export function recordReadingJump(
     !Number.isInteger(toPage) ||
     fromPage < 1 ||
     toPage < 1 ||
-    fromPage === toPage
+    (fromPage === toPage && !(options?.withinPage && options.position))
   ) {
     return state;
   }
@@ -55,49 +70,54 @@ export function recordReadingJump(
     return state;
   }
 
-  const last = state.backStack[state.backStack.length - 1];
-  const nextBack =
-    last && last.page === fromPage
-      ? [...state.backStack.slice(0, -1), { page: fromPage, label: options?.label ?? last.label }]
-      : [...state.backStack, { page: fromPage, label: options?.label }];
-
-  const trimmedBack =
-    nextBack.length > MAX_JUMP_HISTORY_DEPTH
-      ? nextBack.slice(nextBack.length - MAX_JUMP_HISTORY_DEPTH)
-      : nextBack;
+  const last = peekJumpBackEntry(state);
+  const entry: JumpHistoryEntry = { page: fromPage, label: options?.label, position: options?.position };
+  const replace = last && samePosition(last, entry);
+  if (replace) entry.label ??= last.label;
 
   return {
-    backStack: trimmedBack,
+    backStack: [...(replace ? state.backStack.slice(0, -1) : state.backStack), entry].slice(-MAX_JUMP_HISTORY_DEPTH),
     forwardStack: [],
   };
 }
 
-/**
- * 后退到跳转前的页面，并将当前页推入前进栈。
- */
-export function navigateJumpBack(
+function samePosition(a: JumpHistoryEntry, b: JumpHistoryEntry): boolean {
+  const x = a.position;
+  const y = b.position;
+  return a.page === b.page && x?.mode === y?.mode && x?.scale === y?.scale &&
+    x?.center?.x === y?.center?.x && x?.center?.y === y?.center?.y &&
+    x?.match?.query === y?.match?.query && x?.match?.ordinal === y?.match?.ordinal;
+}
+
+function traverseHistory(
   state: ReadingJumpHistoryState,
+  direction: 'backStack' | 'forwardStack',
   currentPage: number,
-): { targetPage: number | null; nextState: ReadingJumpHistoryState } {
-  if (state.backStack.length === 0) {
-    return { targetPage: null, nextState: state };
+  position?: ReadingPosition,
+) {
+  const other = direction === 'backStack' ? 'forwardStack' : 'backStack';
+  const entries = state[direction];
+  const current: JumpHistoryEntry = { page: currentPage, position };
+  let end = entries.length;
+  while (end > 0) {
+    const target = entries[--end];
+    if (target.page === currentPage && (!target.position || samePosition(current, target))) continue;
+    current.label = target.label;
+    const nextState = { ...state, [direction]: entries.slice(0, end) };
+    if (Number.isInteger(currentPage) && currentPage >= 1) {
+      nextState[other] = [...state[other], current].slice(-MAX_JUMP_HISTORY_DEPTH);
+    }
+    return { targetPage: target.page, target, nextState };
   }
-  const nextBack = state.backStack.slice(0, -1);
-  const target = state.backStack[state.backStack.length - 1]!;
-  if (target.page === currentPage) {
-    return navigateJumpBack({ backStack: nextBack, forwardStack: state.forwardStack }, currentPage);
-  }
-  const nextForward =
-    Number.isInteger(currentPage) && currentPage >= 1
-      ? [...state.forwardStack, { page: currentPage, label: target.label }].slice(-MAX_JUMP_HISTORY_DEPTH)
-      : state.forwardStack;
   return {
-    targetPage: target.page,
-    nextState: {
-      backStack: nextBack,
-      forwardStack: nextForward,
-    },
+    targetPage: null,
+    target: null,
+    nextState: entries.length ? { ...state, [direction]: [] } : state,
   };
+}
+
+export function navigateJumpBack(state: ReadingJumpHistoryState, currentPage: number, position?: ReadingPosition) {
+  return traverseHistory(state, 'backStack', currentPage, position);
 }
 
 export function peekJumpBackEntry(state: ReadingJumpHistoryState): JumpHistoryEntry | null {
@@ -108,32 +128,8 @@ export function peekJumpForwardEntry(state: ReadingJumpHistoryState): JumpHistor
   return state.forwardStack[state.forwardStack.length - 1] ?? null;
 }
 
-/**
- * 前进到返回前的目标页面。
- */
-export function navigateJumpForward(
-  state: ReadingJumpHistoryState,
-  currentPage: number,
-): { targetPage: number | null; nextState: ReadingJumpHistoryState } {
-  if (state.forwardStack.length === 0) {
-    return { targetPage: null, nextState: state };
-  }
-  const nextForward = state.forwardStack.slice(0, -1);
-  const target = state.forwardStack[state.forwardStack.length - 1]!;
-  if (target.page === currentPage) {
-    return navigateJumpForward({ backStack: state.backStack, forwardStack: nextForward }, currentPage);
-  }
-  const nextBack =
-    Number.isInteger(currentPage) && currentPage >= 1
-      ? [...state.backStack, { page: currentPage, label: target.label }].slice(-MAX_JUMP_HISTORY_DEPTH)
-      : state.backStack;
-  return {
-    targetPage: target.page,
-    nextState: {
-      backStack: nextBack,
-      forwardStack: nextForward,
-    },
-  };
+export function navigateJumpForward(state: ReadingJumpHistoryState, currentPage: number, position?: ReadingPosition) {
+  return traverseHistory(state, 'forwardStack', currentPage, position);
 }
 
 // ============================================================================
@@ -732,13 +728,12 @@ export function resolvePaperGuideTargetPages(input: {
 }
 
 /**
- * 将页码集合转换为 `selectionRef` 标准 locator（如 `page:3` 或 `page:3-7`）。
+ * 将页码集合转换为精确的选区位置，例如 `page:3,6-7`。
  */
 export function buildSelectedPagesLocator(pages: readonly number[], fallbackPage = 1): string {
-  const valid = pages.filter((p) => Number.isInteger(p) && p >= 1).sort((a, b) => a - b);
+  const valid = [...new Set(pages.filter(p => Number.isSafeInteger(p) && p >= 1))].sort((a, b) => a - b);
   if (valid.length === 0) return `page:${Math.max(1, fallbackPage)}`;
-  if (valid.length === 1) return `page:${valid[0]}`;
-  return `page:${valid[0]}-${valid[valid.length - 1]}`;
+  return `page:${formatPageList(valid)}`;
 }
 
 export interface BuildPaperContextSnapshotInput {

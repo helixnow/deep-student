@@ -1,4 +1,4 @@
-import { resolveSourceWindowId } from '@/utils/sourceWindowId';
+import { resolveChatPreviewSource } from '@/utils/sourceWindowId';
 import { dispatchOpenMediaRef } from '@/features/learning-hub/apps/views/media/mediaRefEvents';
 import { publishMindmapNodeTarget } from '@/features/mindmap/nodeTargetBridge';
 import { publishNotesQuoteTarget } from '@/features/notes/quoteTarget';
@@ -22,7 +22,7 @@ export function precisionCitationAction(source: RetrievalSource, mobileHost: str
       label: `P.${pageNumber}`,
       open: (element: HTMLElement) => {
         document.dispatchEvent(new CustomEvent('pdf-ref:open', {
-          detail: { sourceId: id, pageNumber, quote: quote || undefined, sourceWindowId: resolveSourceWindowId(element) },
+          detail: { sourceId: id, pageNumber, quote: quote || undefined, ...resolveChatPreviewSource(element) },
         }));
       },
     };
@@ -30,14 +30,14 @@ export function precisionCitationAction(source: RetrievalSource, mobileHost: str
   if (kind === 'media' && mediaSeconds !== null) {
     return {
       label: mediaTimestamp,
-      open: (element: HTMLElement) => dispatchOpenMediaRef(id, mediaSeconds, resolveSourceWindowId(element)),
+      open: (element: HTMLElement) => dispatchOpenMediaRef(id, mediaSeconds, undefined, resolveChatPreviewSource(element)),
     };
   }
   if (kind !== 'note' && kind !== 'mindmap' && kind !== 'markdown') return null;
   const type = kind === 'markdown' ? (id.startsWith('tb_') ? 'textbook' : 'file') : kind;
   return {
     label: null,
-    open: () => {
+    open: (element: HTMLElement) => {
       if (kind === 'mindmap') {
         if (quote) publishMindmapNodeTarget({
           mindmapId: id, chunkText: quote,
@@ -46,7 +46,10 @@ export function precisionCitationAction(source: RetrievalSource, mobileHost: str
       } else if (quote) {
         publishNotesQuoteTarget({ noteId: id, quote });
       }
-      window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', { detail: { id, type, title } }));
+      const origin = resolveChatPreviewSource(element);
+      window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
+        detail: { id, type, title, ...((origin.sourceSessionId || origin.sourceMessageId) && origin) },
+      }));
     },
   };
 }

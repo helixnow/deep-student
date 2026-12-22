@@ -218,10 +218,10 @@
     "cleared": "Input and result cleared",
     "clear_blocked_grading": "Cannot clear while grading is in progress",
     "suggestion_applied": "Suggestion applied",
-    "suggestion_not_found": "Original text not found in the essay; it may have been edited",
+    "suggestion_not_found": "Could not identify this sentence. No changes made. Check your draft or grade it again.",
     "suggestion_blocked_grading": "Cannot apply suggestions while grading is in progress",
     "suggestion_undone": "Change reverted",
-    "suggestion_undo_failed": "Could not locate the applied change; the text may have been edited"
+    "suggestion_undo_failed": "Could not identify the edit. Nothing was undone. Check your current draft."
   },
   "round_navigation": {
     "title": "Round Navigation",

@@ -12,6 +12,7 @@ import type { ContextRef } from '../../resources/types';
 import type { ApprovalRequestData } from '../ToolApprovalCard';
 import type { BlockingInteraction } from '../../core/types/store';
 import type { PdfPageRefsState } from './usePdfPageRefs';
+import type { StudyScopeChipProps } from './StudyScopeChip';
 import type { ReasoningLevelOption, ReasoningLevel } from '@/utils/reasoning';
 import type { ContextWindowUsage } from './contextWindowUsage';
 import type { ContextCompactionInfo } from './contextCompactionInfo';
@@ -385,8 +386,8 @@ export interface InputBarUIProps {
 
   // ========== PDF 页码引用（精准提问） ==========
 
-  /** 仅在手动引用选文或选页时显示。 */
-  studyScopeChip?: React.ReactNode;
+  /** 手动附加的资料和本次对话的处理方。 */
+  studyScope?: StudyScopeChipProps;
   /** 当前选中的 PDF 页码引用 */
   pdfPageRefs?: PdfPageRefsState | null;
   /** 移除单个页码引用 */

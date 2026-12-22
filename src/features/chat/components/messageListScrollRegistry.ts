@@ -47,14 +47,15 @@ const readyListeners = new Set<(id: string, handle: ChatMessageListScrollHandle)
 export function whenChatMessageListReady(
   sessionId: string,
   onReady: (handle: ChatMessageListScrollHandle) => void,
+  windowId?: string,
 ): () => void {
-  const handle = getChatMessageListScrollHandle(sessionId);
+  const handle = getChatMessageListScrollHandle(sessionId, windowId);
   if (handle) {
     onReady(handle);
     return () => {};
   }
   const listener = (id: string, next: ChatMessageListScrollHandle) => {
-    if (id !== sessionId) return;
+    if (id !== sessionId || (windowId && next.windowId !== windowId)) return;
     readyListeners.delete(listener);
     onReady(next);
   };

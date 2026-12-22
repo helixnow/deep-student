@@ -124,6 +124,94 @@ describe('PomodoroAppWindow todo binding & <60s preview guard (S4-10)', () => {
     checkState('pomodoro.modes.breakPaused');
   });
 
+  it('keeps six slots without padding the visible minutes or changing the spoken time', () => {
+    usePomodoroStore.setState({ mode: 'work', status: 'paused', sessionDuration: 6000, timeLeft: 6000 });
+    const { container } = render(<PomodoroAppWindow windowId="w-pomo" instanceKey={null} launchPayload={null}
+      isActive isVisible onTitleChange={vi.fn()} requestClose={vi.fn()} />);
+    const digits = container.querySelector('.wb-sys-pomo-time')!;
+    expect(digits).toHaveStyle({ minInlineSize: '6ch' });
+    expect(digits).toHaveTextContent(/^100:00$/);
+    act(() => usePomodoroStore.setState({ timeLeft: 5999 }));
+    expect(digits).toHaveStyle({ minInlineSize: '6ch' });
+    expect(digits).toHaveTextContent(/^99:59$/);
+    expect(screen.getByRole('timer')).toHaveAccessibleName(/ 99:59$/);
+  });
+
+  it('offers an explicit interrupt-to-rest decision and discards stale confirmations', () => {
+    usePomodoroStore.setState({ mode: 'work', status: 'paused', sessionDuration: 1500, timeLeft: 1410 });
+    render(<PomodoroAppWindow windowId="w-pomo" instanceKey={null} launchPayload={null}
+      isActive isVisible onTitleChange={vi.fn()} requestClose={vi.fn()} />);
+    const request = () => fireEvent.click(screen.getByLabelText('跳过到休息'));
+    request();
+    expect(usePomodoroStore.getState().mode).toBe('work');
+    expect(screen.queryByTestId('pomodoro-stop-btn')).toBeNull();
+    fireEvent.keyDown(screen.getByRole('button', {name: 'common:actions.cancel'}), { key: 'Escape' });
+    request();
+    act(() => usePomodoroStore.setState({ currentTaskId: 'changed' }));
+    expect(screen.queryByTestId('pomodoro-stop-confirm-btn')).toBeNull();
+    request();
+    fireEvent.click(screen.getByTestId('pomodoro-stop-confirm-btn'));
+    expect(usePomodoroStore.getState()).toMatchObject({ mode: 'short_break', completedPomodorosToday: 0 });
+  });
+
+  it('blocks the second click in a pointer sequence, then lets a fresh keyboard confirmation through', () => {
+    usePomodoroStore.setState({ mode: 'work', status: 'paused', sessionDuration: 1500, timeLeft: 1465 });
+    render(<PomodoroAppWindow windowId="w-pomo" instanceKey={null} launchPayload={null}
+      isActive isVisible onTitleChange={vi.fn()} requestClose={vi.fn()} />);
+    const preview = () => screen.getByRole('button', { name: '结束预览（不足 1 分钟不计番茄）' });
+    fireEvent.click(preview(), { detail: 1 });
+    const confirm = screen.getByTestId('pomodoro-stop-confirm-btn');
+    fireEvent.click(confirm, { detail: 2 });
+    expect(usePomodoroStore.getState().mode).toBe('work');
+    const cancel = screen.getByRole('button', { name: 'common:actions.cancel' });
+    expect(cancel).toHaveFocus();
+    fireEvent.keyDown(cancel, { key: 'Escape' });
+    expect(preview()).toHaveFocus();
+    fireEvent.click(preview());
+    fireEvent.click(screen.getByTestId('pomodoro-stop-confirm-btn'), { detail: 0 });
+    expect(usePomodoroStore.getState()).toMatchObject({ mode: 'idle', completedPomodorosToday: 0 });
+  });
+
+  it.each(['pointer', 'Space', 'repeated Space'])('never upgrades a held preview to a finish on %s release', input => {
+    usePomodoroStore.setState({ mode: 'work', status: 'paused', sessionDuration: 1500, timeLeft: 1441,
+      sessionStartTime: new Date(Date.now() - 60000).toISOString() });
+    render(<PomodoroAppWindow windowId="w-pomo" instanceKey={null} launchPayload={null}
+      isActive isVisible onTitleChange={vi.fn()} requestClose={vi.fn()} />);
+    const button = screen.getByRole('button', { name: '结束预览（不足 1 分钟不计番茄）' });
+    button.focus();
+    if (input === 'pointer') fireEvent.pointerDown(button);
+    else fireEvent.keyDown(button, { key: ' ' });
+    act(() => usePomodoroStore.setState({ timeLeft: 1440 }));
+    if (input === 'repeated Space') fireEvent.keyDown(button, { key: ' ', repeat: true });
+    if (input === 'pointer') fireEvent.pointerUp(button);
+    else fireEvent.keyUp(button, { key: ' ' });
+    fireEvent.click(button);
+    expect(button).toHaveFocus();
+    expect(button).toHaveAccessibleName('提前完成并记录');
+    expect(usePomodoroStore.getState()).toMatchObject({ mode: 'work', completedPomodorosToday: 0 });
+    fireEvent.pointerDown(button);
+    fireEvent.pointerUp(button);
+    fireEvent.click(button);
+    expect(usePomodoroStore.getState()).toMatchObject({ mode: 'short_break', completedPomodorosToday: 1 });
+  });
+
+  it('reserves the same extension buttons throughout the countdown, disabling them when unavailable', () => {
+    usePomodoroStore.setState({ mode: 'work', status: 'paused', sessionDuration: 1500, timeLeft: 121 });
+    const { container } = render(<PomodoroAppWindow windowId="w-pomo" instanceKey={null} launchPayload={null}
+      isActive isVisible onTitleChange={vi.fn()} requestClose={vi.fn()} />);
+    const extensions = container.querySelectorAll('.wb-sys-pomo-extensions button');
+    expect(extensions).toHaveLength(2);
+    expect(extensions[0]).toBeDisabled();
+    expect(extensions[0].parentElement).toHaveAttribute('aria-hidden', 'true');
+    act(() => usePomodoroStore.setState({ timeLeft: 120 }));
+    expect(extensions[0]).toBeEnabled();
+    expect(extensions[0].parentElement).toHaveAttribute('aria-hidden', 'false');
+    fireEvent.click(extensions[0]);
+    expect(usePomodoroStore.getState().timeLeft).toBe(180);
+    expect(extensions[0]).toBeDisabled();
+    expect(extensions[1]).toBeDisabled();
+  });
+
   it('offers cancel, whole-session transfer, or an interrupted record before switching tasks', async () => {
     usePomodoroStore.getState().start('old', 'Task A');
     usePomodoroStore.setState({ timeLeft: 300, phaseEndsAt: Date.now() + 300000 });

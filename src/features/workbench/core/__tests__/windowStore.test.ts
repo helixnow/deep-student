@@ -593,6 +593,52 @@ describe('windowStore — hydrate 与 desktopSize', () => {
     expect(store().focusStack.at(-1)).toBe(live);
   });
 
+  it.each(['floating', 'maximized', 'tiled-right'] as const)(
+    'returns %s placement after repeated compact stops without enlarging beyond available space', (mode) => {
+      const desktop = { w: 1440, h: 868 };
+      resetWindowStoreForTests(desktop);
+      const initialFrame = { x: 48, y: 48, w: 980, h: 660 };
+      const id = store().openWindow({ typeId: 'test-big', initialFrame });
+      store().setDisplayMode(id, mode);
+      store().minimizeWindow(id);
+      for (const w of [768, 767, 320, 767, 320, 800, 1024]) {
+        store().setDesktopSize({ w, h: w < 600 ? 530 : 868 });
+        const win = store().windows[id];
+        const f = win.restoreFrame ?? win.frame;
+        if (w >= 768) expect(f.x + f.w).toBeLessThanOrEqual(w);
+      }
+      store().setDesktopSize(desktop);
+      store().focusWindow(id);
+      store().setDisplayMode(id, 'floating');
+      expect(store().windows[id].frame).toEqual(initialFrame);
+      expect(store().windows[id].preferredPlacement).toBeUndefined();
+    },
+  );
+
+  it.each(['moveWindow', 'commitFloatingFrame'] as const)(
+    'honours a new %s commit in place of the preferred placement', (action) => {
+      const id = store().openWindow({ typeId: 'test-big' });
+      store().setDesktopSize({ w: 850, h: 790 });
+      const adjusted = { x: 66, y: 32, w: 710, h: 512 };
+      store()[action]!(id, adjusted);
+      store().setDesktopSize({ w: 1600, h: 900 });
+      expect(store().windows[id].frame).toEqual(adjusted);
+    },
+  );
+
+  it('keeps a user-parked edge and an independent new placement after a tear-out', () => {
+    const original = { x: 665, y: 80, w: 1050, h: 680 };
+    const parked = store().openWindow({ typeId: 'test-big', initialFrame: original });
+    const tiled = store().openWindow({ typeId: 'test-big' });
+    store().setDisplayMode(tiled, 'tiled-left');
+    store().setDesktopSize({ w: 765, h: 720 });
+    const adjusted = { x: 47, y: 20, w: 660, h: 512 };
+    store().commitFloatingFrame!(tiled, adjusted);
+    store().setDesktopSize({ w: 1600, h: 900 });
+    expect(store().windows[tiled].frame).toEqual(adjusted);
+    expect(store().windows[parked].frame).toEqual(original);
+  });
+
   it('desktopSize 缩小时比桌面还大的 floating 窗同步收缩适配（内容不再被截断）', () => {
     // 桌面 1600x1200 时摆下的浮窗；原生窗口随后缩到 800x600
     const floatId = store().openWindow({
@@ -634,3 +680,34 @@ describe('windowStore — 新窗默认尺寸避开 Dock', () => {
   });
 });
 
+
+describe('windowStore — paired edge drop', () => {
+  beforeEach(() => resetWindowStoreForTests({ w: 1440, h: 900 }));
+
+  it('reveals both tiles together, without exposing the floating window through the seam', () => {
+    const left = store().openWindow({ typeId: 'test-app' });
+    store().setDisplayMode(left, 'tiled-left');
+    const floating = store().openWindow({ typeId: 'test-app' });
+    const second = store().openWindow({ typeId: 'test-app' });
+    const right = store().openWindow({ typeId: 'test-app' });
+    const original = store().windows[floating];
+    store().setDisplayMode(right, 'tiled-right', { revealPair: true });
+    expect(store().focusStack).toEqual([floating, second, left, right]);
+    expect(store().windows[floating].frame).toEqual(original.frame);
+    expect(store().windows[floating].displayMode).toBe('floating');
+    expectFocusInvariant();
+    store().focusWindow(floating);
+    expect(store().focusStack.at(-1)).toBe(floating);
+    expectFocusInvariant();
+  });
+
+  it('leaves the front window alone on programmatic placement or a background drag', () => {
+    const left = store().openWindow({ typeId: 'test-app' });
+    const right = store().openWindow({ typeId: 'test-app' });
+    const foreground = store().openWindow({ typeId: 'test-app' });
+    store().setDisplayMode(left, 'tiled-left');
+    store().setDisplayMode(right, 'tiled-right', { revealPair: true });
+    expect(store().focusStack).toEqual([left, right, foreground]);
+    expectFocusInvariant();
+  });
+});

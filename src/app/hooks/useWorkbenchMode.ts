@@ -13,8 +13,7 @@ import { loadWorkbenchHost } from '../workbench/load';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { APP_EVENTS, addAppEventListener } from '@/events';
 import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
-
-const WEBUI_MOBILE_BREAKPOINT_PX = 768;
+import { isEditingWorkbenchNote, WEBUI_MOBILE_BREAKPOINT_PX } from '@/shared/workbenchViewport';
 
 function readSmallWebUiViewport(): boolean {
   return (
@@ -82,8 +81,13 @@ export function useWorkbenchMode(i18n: I18n) {
   }, []);
 
   const [isSmallWebUiViewport, setIsSmallWebUiViewport] = useState<boolean>(readSmallWebUiViewport);
-  const isSmallWebUiViewportRef = useRef(isSmallWebUiViewport);
-  isSmallWebUiViewportRef.current = isSmallWebUiViewport;
+  // Track physical crossings separately from the chosen shell. During a narrow
+  // visit the user may switch documents, save or close a window. None of those
+  // should cause another resize within the same range to re-mount the shell.
+  const lastSmall = useRef(isSmallWebUiViewport);
+  useEffect(() => {
+    if (!workbenchMode) setIsSmallWebUiViewport(lastSmall.current);
+  }, [workbenchMode]);
 
   useEventRegistry(
     typeof window !== 'undefined' && isWebUiShell()
@@ -92,26 +96,26 @@ export function useWorkbenchMode(i18n: I18n) {
             target: 'window' as const,
             type: 'resize',
             listener: () => {
-              const nextSmall =
-                window.innerWidth > 0 && window.innerWidth < WEBUI_MOBILE_BREAKPOINT_PX;
-              const prevSmall = isSmallWebUiViewportRef.current;
-              if (prevSmall === nextSmall) return;
-              // 若用户从宽屏缩窄到小屏且有未保存窗口，避免静默卸载丢失草稿
-              if (nextSmall && hasDirtyWorkbenchWindows()) return;
-              if (nextSmall && !prevSmall) {
+              if (window.innerWidth <= 0) return;
+              const nextSmall = window.innerWidth < WEBUI_MOBILE_BREAKPOINT_PX;
+              if (lastSmall.current === nextSmall) return;
+              lastSmall.current = nextSmall;
+              if (nextSmall && workbenchMode && !isMobilePlatform()) {
+                // Preserve the actual editor, never replay a stale offset into a
+                // potentially different note. Cold small-screen loads stay mobile.
+                if (hasDirtyWorkbenchWindows() || isEditingWorkbenchNote()) return;
                 try {
                   handoffWorkbenchToLegacy();
                 } catch {
                   /* 交接是尽力而为的增强，失败不阻塞断点切换 */
                 }
               }
-              isSmallWebUiViewportRef.current = nextSmall;
               setIsSmallWebUiViewport(nextSmall);
             },
           },
         ]
       : [],
-    [],
+    [workbenchMode],
   );
 
   // Workbench 仅桌面端生效（设计文档：移动端不适用，继续现有滑动布局）；

@@ -53,6 +53,8 @@ export interface WorkbenchWindow {
   frame: Frame;
   /** 进入 tiled/maximized 前的原始 frame（macOS 恢复语义） */
   restoreFrame: Frame | null;
+  /** User's floating placement while the available desktop temporarily constrains it. */
+  preferredPlacement?: { frame: Frame; desktop: Size };
   displayMode: DisplayMode;
   minimized: boolean;
   zIndex: number;
@@ -630,7 +632,8 @@ export interface WorkbenchStoreState {
   focusWindow: (id: string) => void;
   minimizeWindow: (id: string, minimized?: boolean) => void;
   moveWindow: (id: string, frame: Frame) => void;
-  setDisplayMode: (id: string, mode: DisplayMode) => void;
+  /** Explicitly dropping a second half can bring its partner above older floating windows. */
+  setDisplayMode: (id: string, mode: DisplayMode, options?: { revealPair?: boolean }) => void;
   /**
    * 批量切换 displayMode（单次 set，供 tileAll 等避免 N 次订阅/强制布局）。
    * 语义与逐次 setDisplayMode 一致（restoreFrame 进出 floating 规则相同）。

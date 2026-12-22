@@ -452,7 +452,8 @@ export class ApprovalGateHook {
         ctx = { ...ctx, cancellation: ctx.cancellation ? AbortSignal.any([revoked, ctx.cancellation]) : revoked };
       } catch (error) { return block(errorText(error)); }
     }
-    const isMemory = shortName.startsWith('memory_') || shortName === 'study_evidence' || shortName === 'study_publish';
+    const isMemory = shortName.startsWith('memory_') || shortName.startsWith('learner_profile_')
+      || shortName === 'study_evidence' || shortName === 'study_publish';
     const isRag = shortName.startsWith('rag_') || shortName === 'unified_search' || shortName === 'multimodal_search';
     if (isMemory && !ctx.memoryEnabled) return block('memory 功能已关闭，工具调用被拦截');
     if (isRag && !ctx.ragEnabled) return block('RAG 功能已关闭，工具调用被拦截');

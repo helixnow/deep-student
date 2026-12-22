@@ -24,7 +24,7 @@ import {
 import { useEssayGradingStream } from '../essay-grading/useEssayGradingStream';
 import { toGradingResponseLanguage } from '../essay-grading/responseLanguage';
 import {
-  applyAnchoredReplacement,
+  applySuggestionToDraft,
   type SuggestionChange,
 } from '../essay-grading/suggestionAnchors';
 import {
@@ -1988,19 +1988,14 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     showGlobalNotification('success', t('essay_grading:toast.cleared'));
   }, [isGrading, inputText, gradingResult, topicText, uploadedImages.length, topicImages.length, resetGradingState, draftKey, draftSettingKey, t]);
 
-  // ★ 应用批改建议：前后文锚定定位（同一片段多次出现时选上下文匹配度最高的一处），
-  // 替代此前的全局 indexOf；成功后记录已采纳 key，支持撤销
+  // 按提交快照和已采纳集合定位原句，拒绝有歧义的写回。
   const handleApplySuggestion = useCallback((change: SuggestionChange) => {
     if (isGrading) {
       showGlobalNotification('warning', t('essay_grading:toast.suggestion_blocked_grading'));
       return;
     }
-    const applied = applyAnchoredReplacement(
-      inputText ?? '',
-      change.original ?? '',
-      change.replacement ?? '',
-      change.before,
-      change.after
+    const applied = applySuggestionToDraft(
+      inputText ?? '', originalText ?? '', change, appliedSuggestionKeys,
     );
     if (!applied) {
       showGlobalNotification('warning', t('essay_grading:toast.suggestion_not_found'));
@@ -2011,7 +2006,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       setAppliedSuggestionKeys(prev => new Set(prev).add(change.key!));
     }
     showGlobalNotification('success', t('essay_grading:toast.suggestion_applied'));
-  }, [isGrading, inputText, t]);
+  }, [isGrading, inputText, originalText, appliedSuggestionKeys, t]);
 
   // ★ 撤销已采纳的建议：反向锚定替换（replacement → original）；
   // del 类建议撤销时 replacement 为空，按前后文接缝重插被删除的原文
@@ -2020,12 +2015,8 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       showGlobalNotification('warning', t('essay_grading:toast.suggestion_blocked_grading'));
       return;
     }
-    const undone = applyAnchoredReplacement(
-      inputText ?? '',
-      change.replacement ?? '',
-      change.original ?? '',
-      change.before,
-      change.after
+    const undone = applySuggestionToDraft(
+      inputText ?? '', originalText ?? '', change, appliedSuggestionKeys, true,
     );
     if (!undone) {
       showGlobalNotification('warning', t('essay_grading:toast.suggestion_undo_failed'));
@@ -2040,7 +2031,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       });
     }
     showGlobalNotification('success', t('essay_grading:toast.suggestion_undone'));
-  }, [isGrading, inputText, t]);
+  }, [isGrading, inputText, originalText, appliedSuggestionKeys, t]);
 
   // ★ 批改结果「存为笔记」：整理题目/正文/批改结果为 Markdown，改走共享
   // saveTextAsNote 流程（先选目录，成功 toast 带「打开笔记」动作），与聊天消息 /

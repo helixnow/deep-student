@@ -120,6 +120,15 @@ test('release-please workflow hoists BOT_TOKEN_CONFIGURED to job-level env befor
   const jobEnvIdx = workflow.indexOf('BOT_TOKEN_CONFIGURED:');
   const stepsIdx = workflow.indexOf('    steps:');
   assert.ok(jobEnvIdx > 0 && stepsIdx > jobEnvIdx, 'BOT_TOKEN_CONFIGURED must be declared in job-level env before steps:');
-  assert.match(workflow, /if:\s*env\.BOT_TOKEN_CONFIGURED == 'true'/);
-  assert.match(workflow, /if:\s*env\.BOT_TOKEN_CONFIGURED != 'true'/);
+
+  assert.match(workflow, /if: steps\.baseline\.outputs\.ready == 'true' && env\.BOT_TOKEN_CONFIGURED != 'true'/);
+});
+
+test('release PRs require maintainer merge and support recovery on main', () => {
+  const workflow = readFileSync(join(projectRoot, '.github', 'workflows', 'release-please.yml'), 'utf8');
+  assert.doesNotMatch(workflow, /gh pr merge|--auto\b/);
+  assert.match(workflow, /workflow_dispatch:/);
+  assert.match(workflow, /ref: main/);
+  assert.match(workflow, /release-please-action@\w+\s+if: steps\.baseline\.outputs\.ready == 'true'/);
+  assert.match(workflow, /skip-github-release: true/);
 });

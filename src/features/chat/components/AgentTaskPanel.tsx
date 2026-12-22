@@ -19,6 +19,7 @@
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useStore } from 'zustand';
+import { resolveSourceWindowId } from '@/utils/sourceWindowId';
 import { useShallow } from 'zustand/react/shallow';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -438,16 +439,20 @@ export const AgentTaskPanel: React.FC<Props> = ({
    * - generative-ui / anki-cards → 面板内手风琴展开（产物即视图，无别的完整应用）
    * - note / file → 右侧附件预览面板（复用学习资源管理器预览器，完整编辑器）
    */
-  const openArtifact = useCallback((entry: ArtifactEntry) => {
+  const openArtifact = useCallback((entry: ArtifactEntry, element: EventTarget) => {
     if (entry.kind === 'generative-ui' || entry.kind === 'anki-cards') {
       setOpenArtifactId((prev) => (prev === entry.artifactId ? null : entry.artifactId));
       return;
     }
     if (!entry.targetId) return;
     window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-      detail: { id: entry.targetId, type: entry.kind, title: entry.title },
+      detail: {
+        id: entry.targetId, type: entry.kind, title: entry.title,
+        sourceSessionId: sessionId, sourceMessageId: entry.sourceMessageId,
+        sourceWindowId: resolveSourceWindowId(element),
+      },
     }));
-  }, []);
+  }, [sessionId]);
 
   /** 手风琴详情（仅 generative-ui / anki-cards 调用） */
   const renderArtifactDetail = useCallback((entry: ArtifactEntry) => {
@@ -862,7 +867,7 @@ export const AgentTaskPanel: React.FC<Props> = ({
                           <DsButton
                             variant="ghost"
                             size="sm"
-                            onClick={() => openArtifact(entry)}
+                            onClick={(event) => openArtifact(entry, event.currentTarget)}
                             aria-expanded={expandable ? isOpen : undefined}
                             className="!flex !h-auto min-h-11 w-full !min-w-0 !justify-start !gap-2 !whitespace-normal !rounded-[5px] !border-none !bg-transparent !px-2 !py-1.5 text-left text-caption font-normal text-foreground hover:!bg-[color:var(--interactive-hover)] [@container_(min-width:420px)]:min-h-7 [@container_(min-width:420px)]:!py-1"
                           >

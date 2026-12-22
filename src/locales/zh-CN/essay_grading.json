@@ -218,10 +218,10 @@
     "cleared": "已清空输入与批改结果",
     "clear_blocked_grading": "批改进行中，无法清空",
     "suggestion_applied": "已应用修改建议",
-    "suggestion_not_found": "未在正文中找到对应原文，可能已被修改",
+    "suggestion_not_found": "无法确认原句位置，未修改正文。请核对原稿或重新批改。",
     "suggestion_blocked_grading": "批改进行中，暂不能应用建议",
     "suggestion_undone": "已撤销该修改",
-    "suggestion_undo_failed": "未能定位已应用的修改，正文可能已被手动改动"
+    "suggestion_undo_failed": "无法确认改动位置，未撤销。请核对当前正文。"
   },
   "round_navigation": {
     "title": "轮次导航",

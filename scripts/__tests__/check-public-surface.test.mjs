@@ -20,6 +20,28 @@ function writeRel(rootDir, relPath, content) {
   fs.writeFileSync(abs, content);
 }
 
+test('allows the root contributor instructions while rejecting unrelated root notes', () => {
+  withTempWorkspace((rootDir) => {
+    const trackedFiles = ['AGENTS.md', 'working-notes.md'];
+    for (const file of trackedFiles) writeRel(rootDir, file, 'example');
+    const { errors } = auditPublicSurface({ rootDir, trackedFiles, ignoredButTrackedFiles: [] });
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /^\[root-file\] "working-notes\.md"/u);
+  });
+});
+
+test('the root guide exception does not cover nested guides or exempt sensitive content', () => {
+  withTempWorkspace((rootDir) => {
+    const trackedFiles = ['AGENTS.md', 'src/AGENTS.md'];
+    writeRel(rootDir, 'AGENTS.md', ['', 'Users', 'jdoe', 'secret'].join('/'));
+    writeRel(rootDir, 'src/AGENTS.md', 'example');
+    const { errors } = auditPublicSurface({ rootDir, trackedFiles, ignoredButTrackedFiles: [] });
+    assert.equal(errors.length, 2);
+    assert.match(errors[0], /macOS user path/u);
+    assert.match(errors[1], /^\[internal-artifact\] "src\/AGENTS\.md"/u);
+  });
+});
+
 test('only allows the published frontend guides', () => {
   withTempWorkspace((rootDir) => {
     const guides = ['README', 'components', 'design-tokens', 'patterns', 'ui-review-checklist']

@@ -32,6 +32,7 @@ import {
   ImageAnswerDisplay,
   canAddImageAnswerImage,
 } from '@/components/question-types';
+import { PracticeChoices } from '@/components/practice/PracticeChoices';
 import { OptionButton } from './QuestionMediaPrimitives';
 
 export interface QuestionAnswerInputSectionProps {
@@ -156,24 +157,29 @@ export const QuestionAnswerInputSection: React.FC<QuestionAnswerInputSectionProp
   };
 
   if (isChoiceQuestion && currentQuestion.options) {
+    if (!submitResult) {
+      return (
+        <PracticeChoices
+          options={currentQuestion.options}
+          multiple={isMultiSelect}
+          showNumbers={!isSmallScreen}
+          isSelected={key => isMultiSelect ? selectedOptions.has(key) : selectedAnswer === key}
+          onSelect={onOptionClick}
+          renderContent={content => <LatexText content={content} className="text-sm leading-relaxed text-foreground [&_.katex]:leading-normal" />}
+        />
+      );
+    }
     return (
-      <div className="space-y-3" data-practice-choice>
-        {currentQuestion.options.map((opt, index) => (
+      <div className="space-y-3">
+        {currentQuestion.options.map(opt => (
           <OptionButton
             key={opt.key}
             optionKey={opt.key}
             content={opt.content}
-            isSelected={
-              isMultiSelect
-                ? selectedOptions.has(opt.key)
-                : selectedAnswer === opt.key
-            }
-            isSubmitted={!!submitResult}
-            isCorrect={submitResult?.isCorrect ?? null}
-            correctAnswer={submitResult?.correctAnswer}
-            onSelect={onOptionClick}
+            isSelected={isMultiSelect ? selectedOptions.has(opt.key) : selectedAnswer === opt.key}
+            isCorrect={submitResult.isCorrect ?? null}
+            correctAnswer={submitResult.correctAnswer}
             type={isMultiSelect ? 'multiple' : 'single'}
-            shortcutHint={!isSmallScreen && index < 9 ? String(index + 1) : undefined}
           />
         ))}
       </div>
@@ -181,15 +187,15 @@ export const QuestionAnswerInputSection: React.FC<QuestionAnswerInputSectionProp
   }
 
   if (qType === 'true_false') {
-    return (
-      <div data-practice-choice>
-        <TrueFalseAnswer
-          value={selectedAnswer === 'true' || selectedAnswer === 'false' ? selectedAnswer : ''}
-          onChange={(v) => onSelectAnswer(v)}
-          submitted={!!submitResult}
-          correctAnswer={submitResult ? trueFalseCorrectAnswer : null}
-        />
-      </div>
+    return submitResult ? (
+      <TrueFalseAnswer
+        value={selectedAnswer === 'true' || selectedAnswer === 'false' ? selectedAnswer : ''}
+        onChange={onSelectAnswer}
+        submitted
+        correctAnswer={trueFalseCorrectAnswer}
+      />
+    ) : (
+      <PracticeChoices binary isSelected={key => selectedAnswer === key} onSelect={onSelectAnswer} showNumbers={!isSmallScreen} />
     );
   }
 

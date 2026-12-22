@@ -34,6 +34,7 @@ import {
 } from '../core/tiling';
 import { beginInteraction, endInteraction } from '../core/interactionTrace';
 import { beginShellSettling, endShellSettling } from '../core/shellGestureFlags';
+import { TILE_ZONE_I18N_KEY } from './tileZoneLabels';
 import { useWindowStore } from '../core/windowStore';
 import {
   getActiveSnapZone,
@@ -164,12 +165,15 @@ export interface SnapPreviewProps {
   margin?: number;
   /** 桌面区左上角相对视口的偏移（fixed 定位换算），缺省 (0,0) */
   desktopOffset?: { x: number; y: number };
+  /** The current work area excludes a visible Dock. Tiling releases that space. */
+  releasedDockHeight?: number;
 }
 
 const SnapPreviewComponent: React.FC<SnapPreviewProps> = ({
   zone: zoneProp,
   margin = DEFAULT_TILE_MARGIN,
   desktopOffset,
+  releasedDockHeight = 0,
 }) => {
   const { t } = useTranslation('workbench');
   const storeZone = useSyncExternalStore(
@@ -224,7 +228,17 @@ const SnapPreviewComponent: React.FC<SnapPreviewProps> = ({
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const mode = zoneToDisplayMode(zone);
-  const frame = mode ? computeTiledFrame(mode, { desktopSize, margin }) : null;
+  const snapSize = { ...desktopSize, h: desktopSize.h + releasedDockHeight };
+  const activeId = useWindowStore((s) => zone ? s.focusStack.at(-1) : undefined);
+  const retainedRatio = useWindowStore((s) =>
+    activeId && s.windows[activeId]?.displayMode === mode
+      ? getTilingRatioForWindow(s.windows, s.tilingRatios, activeId)
+      : undefined,
+  );
+  const frame = mode ? computeTiledFrame(mode, {
+    desktopSize: snapSize, margin, ratio: retainedRatio,
+  }) : null;
+  const label = mode && (mode === 'maximized' ? 'tile.fill' : TILE_ZONE_I18N_KEY[mode]);
   if (frame) lastFrameRef.current = frame;
 
   useEffect(() => {
@@ -300,8 +314,8 @@ const SnapPreviewComponent: React.FC<SnapPreviewProps> = ({
   }, [rx, ry, rw, rh, offsetX, offsetY]);
 
   // ---- 平铺落位 spring 动画（displayMode 进入 tiled/maximized 时触发）----
-  const settleCtxRef = useRef({ margin, offsetX, offsetY });
-  settleCtxRef.current = { margin, offsetX, offsetY };
+  const settleCtxRef = useRef({ margin, offsetX, offsetY, releasedDockHeight });
+  settleCtxRef.current = { margin, offsetX, offsetY, releasedDockHeight };
   useEffect(() => {
     type PendingSettle = {
       id: string;
@@ -385,7 +399,10 @@ const SnapPreviewComponent: React.FC<SnapPreviewProps> = ({
           h: rect.height,
         };
         const to = computeTiledFrame(cur.displayMode, {
-          desktopSize: state.desktopSize,
+          desktopSize: {
+            ...state.desktopSize,
+            h: state.desktopSize.h + (state.focusStack.at(-1) === id ? ctx.releasedDockHeight : 0),
+          },
           margin: cur.displayMode === 'maximized' ? 0 : ctx.margin,
           ratio:
             cur.displayMode === 'tiled-left' || cur.displayMode === 'tiled-right'
@@ -428,6 +445,7 @@ const SnapPreviewComponent: React.FC<SnapPreviewProps> = ({
       }}
     >
       <div className="wb-snap-inner" />
+      {label && <span className="wb-snap-destination">{t(label)}</span>}
       {altHeld && zone !== null && (
         <div className="wb-snap-alt-badge" data-wb-snap-alt-badge>
           <span className="wb-snap-alt-key">⌥</span>

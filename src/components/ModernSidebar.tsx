@@ -66,7 +66,7 @@ import { CommonTooltip } from '@/components/shared/CommonTooltip';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import type { ChatSession } from '@/features/chat/types/session';
 import type { SessionGroup } from '@/features/chat/types/group';
-import { buildPinnedSessionMetadata, isSessionPinned } from '@/features/chat/utils/sessionPin';
+import { buildPinnedSessionMetadata, isSessionPinned, isSuperAgentSession } from '@/features/chat/utils/sessionPin';
 import { getSessionTitleText } from '@/features/chat/utils/sessionTitle';
 import { useSidebarSessionData } from '@/features/chat/hooks/useSessionManagement';
 import {
@@ -82,7 +82,7 @@ import { hasPendingSidebarMove, moveSidebarSession } from '@/api/moveSidebarSess
 import { SessionListLoadError, SessionPageError } from './sidebar/SessionListLoadError';
 import type { AppUpdaterController } from '@/hooks/useAppUpdater';
 import type { CurrentView } from '@/types/navigation';
-import { useCommandPalette } from '@/command-palette/CommandPaletteProvider';
+import { useCommandPalette, useCommandShortcut } from '@/command-palette/CommandPaletteProvider';
 import { pageLifecycleTracker } from '@/debug-panel/services/pageLifecycleTracker';
 import { StudyComposeIcon } from './icons/StudySidebarIcons';
 import {
@@ -417,7 +417,8 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
     () => isMacOS() && !isMobilePlatform() && isFinePointerDesktopSurface(),
     []
   );
-  const newSessionShortcutLabel = useMemo(() => formatShortcut('mod+n'), []);
+  const newSessionShortcut = useCommandShortcut('chat.new-session');
+  const newSessionShortcutLabel = formatShortcut(newSessionShortcut ?? '') || undefined;
   const shouldShowUpdateBadge = Boolean(
     !sidebarCollapsed && updater && !updater.checking && updater.available && updater.info
   );
@@ -548,18 +549,23 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
   }, [currentView, handleViewChange]);
 
   const handleRecentSessionPinToggle = useCallback(async (session: ChatSession) => {
-    const nextMetadata = buildPinnedSessionMetadata(session.metadata, !isSessionPinned(session));
+    const effectivePinned = isSuperAgentSession(session) || !isSessionPinned(session);
 
     try {
-      await invoke('chat_v2_update_session_settings', {
+      const updated = await invoke<ChatSession | undefined>('chat_v2_update_session_settings', {
         sessionId: session.id,
-        settings: { metadata: nextMetadata ?? null },
+        settings: { metadataPatch: { pinned: effectivePinned ? true : null } },
       });
 
       setRecentSessions((previous) =>
         sortSessionsByUpdatedAt(
           previous.map((item) =>
-            item.id === session.id ? { ...item, metadata: nextMetadata } : item
+            item.id === session.id
+              ? {
+                  ...item,
+                  metadata: updated ? updated.metadata : buildPinnedSessionMetadata(item.metadata, effectivePinned),
+                }
+              : item
           )
         )
       );
@@ -568,7 +574,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
       console.warn('[ModernSidebar] Failed to toggle recent session pin:', error);
       showGlobalNotification('error', getErrorMessage(error));
     }
-  }, []);
+  }, [setRecentSessions]);
 
   const resetDeleteConfirmation = useCallback(() => {
     setConfirmingDeleteSessionId(null);
@@ -1050,7 +1056,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
         data-tour-id={`nav-${view}`}
         data-sidebar-new-session={isNewSessionAction || undefined}
         leftSlot={renderNavigationIcon(item.origin, item.owner, item.id, Icon, { className: 'size-[18px]', strokeWidth: 2 })}
-        rightSlot={isNewSessionAction && shouldShowMacDesktopNewSessionShortcut ? (
+        rightSlot={isNewSessionAction && shouldShowMacDesktopNewSessionShortcut && newSessionShortcutLabel ? (
           <NewSessionShortcutHint shortcut={newSessionShortcutLabel} />
         ) : undefined}
       >
@@ -1421,7 +1427,11 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
       data-sidebar-section-action="create-conversation"
       className="relative z-10 ml-auto flex shrink-0 items-center gap-1 text-[color:var(--shell-navigation-foreground)] opacity-0 transition-opacity duration-150 group-hover/sidebar-top-section:opacity-100 group-focus-within/sidebar-top-section:opacity-100 [@media(pointer:coarse)]:opacity-100 motion-reduce:transition-none"
     >
-      <CommonTooltip content={newConversationLabel} position="right" shortcut={formatShortcut('mod+n')}>
+      <CommonTooltip
+        content={newConversationLabel}
+        position="right"
+        {...(newSessionShortcutLabel && { shortcut: newSessionShortcutLabel })}
+      >
         <DsButton
           variant="ghost"
           size="icon"

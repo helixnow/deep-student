@@ -137,6 +137,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
   private isScopedView = false;
   readonly activeScope: MemoryOperationScope | null | undefined = undefined;
   readonly namespaceKey: string | undefined = undefined;
+  readonly revalidateToolScope?: () => void;
 
   constructor(ctx: Context) {
     super(ctx, 'memory');
@@ -162,7 +163,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
    */
   scoped(
     scope: MemoryOperationScope | null | undefined,
-    opts?: { namespaceKey?: string },
+    opts?: { namespaceKey?: string; revalidateToolScope?: () => void },
   ): MemoryServiceImpl {
     if (scope === undefined && opts === undefined && this.activeScope === undefined) {
       return this;
@@ -188,6 +189,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       isScopedView: true,
       activeScope: scope,
       namespaceKey: opts?.namespaceKey,
+      revalidateToolScope: opts?.revalidateToolScope,
     });
     view.profiles = new MemoryProfileStore(view);
     view.dailyLog = new MemoryDailyLogStore(view);
@@ -670,7 +672,7 @@ export class MemoryServiceImpl extends Service implements MemoryService {
    * Any lookup failure means "not a memory note", matching the Rust `ok()?`
    * chain so generic note deletion is never blocked.
    */
-  captureNoteDelete(noteId: string): (() => void) | null {
+  captureNoteDelete(noteId: string): ((tx?: TransactionScope) => void) | null {
     try {
       const ns = resolveMemoryNamespaceReadOnly({
         deps: this.deps,
@@ -685,24 +687,23 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       if (!ns.allMemoryFolderIds.has(location.folderId)) {
         return null;
       }
-      return () => this.cleanupDeletedMemoryNote(noteId, note.resourceId, note.title);
+      return tx => {
+        const finish = (scope: TransactionScope) => this.cleanupDeletedMemoryNote(scope, note);
+        if (tx) finish(tx);
+        else this.vfsDatabase.transaction(finish, { behavior: 'immediate' });
+      };
     } catch (error) {
       this.warn(`[Memory] Failed to capture memory note delete context for ${noteId}: ${errorText(error)}`);
       return null;
     }
   }
 
-  /** Rust `cleanup_deleted_memory_note`: best-effort index purge + audit. */
-  private cleanupDeletedMemoryNote(noteId: string, resourceId: string, title: string): void {
-    const index = ctxGet(this.hostCtx, 'vfsIndex') as VfsIndexService | undefined;
-    if (index === undefined) {
-      this.warn(`[Memory] vfsIndex is not available; deleted memory note ${noteId} index cleanup skipped`);
-    } else {
-      void index.indexing.deleteResourceIndex(resourceId).catch(error => {
-        this.warn(`[Memory] Failed to purge index artifacts for deleted memory note ${noteId}: ${errorText(error)}`);
-      });
+  private cleanupDeletedMemoryNote(tx: TransactionScope, note: VfsNote): void {
+    const { id: noteId, resourceId, title } = note;
+    if (this.writes.retireUnreferencedResource(tx, resourceId)) {
+      tx.afterCommit(() => { void this.writes.drainRetiredRows(); });
     }
-    insertAuditLog(this.db, {
+    insertAuditLog(tx, {
       source: 'handler', operation: 'delete', success: true,
       noteId, title, contentPreview: null, folder: null, event: 'DELETE',
       confidence: null,

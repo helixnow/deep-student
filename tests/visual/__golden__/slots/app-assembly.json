@@ -54,6 +54,39 @@
           }
         },
         {
+          "id": "finderDesktop:add",
+          "key": null,
+          "order": 10,
+          "owner": "dstu.ui.menu",
+          "origin": "builtin",
+          "value": {
+            "items": "ƒ",
+            "menu": "finder.desktop"
+          }
+        },
+        {
+          "id": "finderDesktopShortcut:open",
+          "key": null,
+          "order": 10,
+          "owner": "dstu.ui.menu",
+          "origin": "builtin",
+          "value": {
+            "items": "ƒ",
+            "menu": "finder.desktopShortcut"
+          }
+        },
+        {
+          "id": "tab:split",
+          "key": null,
+          "order": 10,
+          "owner": "dstu.ui.menu",
+          "origin": "builtin",
+          "value": {
+            "items": "ƒ",
+            "menu": "finder.tab"
+          }
+        },
+        {
           "id": "window:list",
           "key": null,
           "order": 10,
@@ -76,6 +109,39 @@
           }
         },
         {
+          "id": "finderDesktop:root",
+          "key": null,
+          "order": 20,
+          "owner": "dstu.ui.menu",
+          "origin": "builtin",
+          "value": {
+            "items": "ƒ",
+            "menu": "finder.desktop"
+          }
+        },
+        {
+          "id": "finderDesktopShortcut:rename",
+          "key": null,
+          "order": 20,
+          "owner": "dstu.ui.menu",
+          "origin": "builtin",
+          "value": {
+            "items": "ƒ",
+            "menu": "finder.desktopShortcut"
+          }
+        },
+        {
+          "id": "tab:pin",
+          "key": null,
+          "order": 20,
+          "owner": "dstu.ui.menu",
+          "origin": "builtin",
+          "value": {
+            "items": "ƒ",
+            "menu": "finder.tab"
+          }
+        },
+        {
           "id": "window:tile",
           "key": null,
           "order": 20,
@@ -95,6 +161,28 @@
           "value": {
             "items": "ƒ",
             "menu": "workbench.brand"
+          }
+        },
+        {
+          "id": "finderDesktopShortcut:remove",
+          "key": null,
+          "order": 30,
+          "owner": "dstu.ui.menu",
+          "origin": "builtin",
+          "value": {
+            "items": "ƒ",
+            "menu": "finder.desktopShortcut"
+          }
+        },
+        {
+          "id": "tab:close",
+          "key": null,
+          "order": 30,
+          "owner": "dstu.ui.menu",
+          "origin": "builtin",
+          "value": {
+            "items": "ƒ",
+            "menu": "finder.tab"
           }
         }
       ]

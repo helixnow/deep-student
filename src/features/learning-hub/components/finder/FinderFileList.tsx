@@ -2,6 +2,7 @@ import React, { useRef, useCallback, useMemo, useState, useEffect, useLayoutEffe
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { CircleNotch, FolderOpen, Plus, ArrowClockwise, ArrowRight, WarningCircle, MagnifyingGlass, UploadSimple, X } from '@phosphor-icons/react';
+import { useEmbeddingReadiness, isVectorIndexUnavailable } from '../../embeddingReadiness';
 import { DsButton } from '@/components/ui/DsButton';
 import { touchTargetClassName } from '@/components/ui/TouchTarget';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -452,6 +453,19 @@ const FinderFileRow = React.memo(function FinderFileRow({
     />
   );
 });
+
+function FinderSearchHint() {
+  const { t } = useTranslation('learningHub');
+  const readiness = useEmbeddingReadiness();
+  // The backend exposes readiness, not per-query coverage. Do not assert
+  // that all PDFs are unindexed, or that configuring a model guarantees a hit.
+  const missing = readiness?.ready === false && !isVectorIndexUnavailable(readiness);
+  return (
+    <p className="max-w-[340px] text-center text-ui leading-relaxed text-muted-foreground">
+      {t(missing ? 'finder.searchCoverageMissing' : 'finder.searchCoverage')}
+    </p>
+  );
+}
 
 interface FinderFileListProps {
   items: DstuNode[];
@@ -1197,6 +1211,13 @@ export function FinderFileList({
     }
   }, [viewMode, gridColumns, listVirtualizer, gridVirtualizer]);
 
+  // Fast preview navigation can move beyond the mounted virtual rows.
+  useEffect(() => {
+    if (selectedIds.size !== 1 || !document.querySelector('[data-finder-quick-look]')) return;
+    const index = items.findIndex(item => selectedIds.has(item.id));
+    if (index >= 0) scrollItemIntoView(index);
+  }, [selectedIds, items, scrollItemIntoView]);
+
   // 触发内联重命名时（如底部工具栏「重命名」按钮），若目标项在虚拟列表屏外先滚动进视口再挂载输入框
   useEffect(() => {
     if (!editingId) return;
@@ -1445,9 +1466,8 @@ export function FinderFileList({
           <p role="status" className="max-w-full text-center text-md font-medium text-foreground/80 mb-1 break-words [overflow-wrap:anywhere]">
             {t('finder.empty.searchNoResults', { query: searchQuery.trim() })}
           </p>
-          <p className="text-ui text-muted-foreground text-center max-w-[260px]">
-            {t('finder.empty.searchHint')}
-          </p>
+          {isTrashView ? <p className="text-ui text-muted-foreground">{t('finder.empty.searchHint')}</p>
+            : <FinderSearchHint />}
           {onClearSearch && (
             <DsButton
               variant="outline"

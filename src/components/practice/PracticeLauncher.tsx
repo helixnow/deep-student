@@ -468,6 +468,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
             {activeAdvanced === 'mock_exam' && (
               <MockExamMode
                 examId={examId}
+                stats={stats}
                 embedded
                 onStart={() => onStartPractice('mock_exam')}
                 currentQuestionId={currentQuestionId}

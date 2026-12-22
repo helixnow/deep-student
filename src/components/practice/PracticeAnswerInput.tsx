@@ -1,6 +1,6 @@
-import React, { useId, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Camera, Check, Image as ImagePlus, CircleNotch, X } from '@phosphor-icons/react';
+import { Camera, Image as ImagePlus, CircleNotch, X } from '@phosphor-icons/react';
 import { isMobilePlatform } from '@/utils/platform';
 import type { Question } from '@/api/questionBankApi';
 import {
@@ -33,7 +33,7 @@ import {
 } from '@/components/question-types/structured';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
-import { cn } from '@/utils/cn';
+import { PracticeChoices } from './PracticeChoices';
 
 interface Props {
   question: Question;
@@ -45,7 +45,6 @@ interface Props {
 
 export function PracticeAnswerInput({ question, value, onChange, onUploadingChange, onPrimaryAction }: Props) {
   const { t } = useTranslation('practice');
-  const answerGroup = useId();
   const fileRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
   const numericInputRef = useRef<HTMLInputElement>(null);
@@ -108,113 +107,21 @@ export function PracticeAnswerInput({ question, value, onChange, onUploadingChan
   return (
     <div className="space-y-3">
       {isChoiceQuestion && question.options?.length ? (
-        <div className="space-y-2.5" data-practice-choice>
-          {multiple && (
-            <p className="text-xs text-muted-foreground">{t('batch.multiChoiceHint')}</p>
-          )}
-          {question.options.map((option) => {
-            const checked = multiple ? text.includes(option.key) : text === option.key;
-            return (
-              <label
-                key={option.key}
-                className={cn(
-                  'ui-press group flex min-h-[var(--touch-target-size)] cursor-pointer items-start gap-3 rounded-xl border px-4 py-3 transition-[background-color,border-color,box-shadow,transform] duration-150 motion-reduce:transition-none',
-                  'has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring has-[:focus-visible]:ring-offset-1',
-                  checked
-                    ? 'border-primary/60 bg-primary/[0.08]'
-                    : 'border-border/45 bg-card/60 hover:border-border/80 hover:bg-foreground/[0.03]',
-                )}
-              >
-                <input
-                  className="sr-only"
-                  type={multiple ? 'checkbox' : 'radio'}
-                  name={answerGroup}
-                  checked={checked}
-                  onChange={() => {
-                    if (!multiple) updateText(option.key);
-                    else {
-                      const selected = new Set(text.split(''));
-                      if (selected.has(option.key)) selected.delete(option.key);
-                      else selected.add(option.key);
-                      updateText([...selected].sort().join(''));
-                    }
-                  }}
-                />
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    'mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center border font-mono text-xs font-medium transition-colors duration-150 motion-reduce:transition-none',
-                    multiple ? 'rounded-md' : 'rounded-full',
-                    checked
-                      ? 'border-primary bg-primary text-primary-foreground'
-                      : 'border-border/60 bg-background/80 text-muted-foreground group-hover:border-border',
-                  )}
-                >
-                  {option.key}
-                </span>
-                <div className="min-w-0 flex-1 pt-0.5 [overflow-wrap:anywhere] text-sm leading-relaxed text-foreground [&_.katex]:[font-size:1em] [&_.katex]:leading-normal [&_.katex-html]:align-baseline">
-                  <MarkdownRenderer content={option.content} />
-                </div>
-                <Check
-                  size={15}
-                  weight="bold"
-                  aria-hidden="true"
-                  className={cn(
-                    'mt-1 shrink-0 text-primary transition-opacity duration-150 motion-reduce:transition-none',
-                    checked ? 'opacity-100' : 'opacity-0',
-                  )}
-                />
-              </label>
-            );
-          })}
-        </div>
+        <PracticeChoices
+          options={question.options}
+          multiple={multiple}
+          isSelected={key => multiple ? text.includes(key) : text === key}
+          onSelect={key => {
+            if (!multiple) return updateText(key);
+            const selected = new Set(text.split(''));
+            if (selected.has(key)) selected.delete(key);
+            else selected.add(key);
+            updateText([...selected].sort().join(''));
+          }}
+          renderContent={content => <MarkdownRenderer content={content} />}
+        />
       ) : question.questionType === 'true_false' ? (
-        <div className="flex gap-3" data-practice-choice>
-          {['true', 'false'].map((answer) => {
-            const checked = text === answer;
-            return (
-              <label
-                key={answer}
-                className={cn(
-                  'ui-press flex min-h-[var(--touch-target-size)] flex-1 cursor-pointer items-center gap-3 rounded-xl border px-4 py-2.5 text-sm transition-[background-color,border-color,box-shadow,transform] duration-150 motion-reduce:transition-none',
-                  'focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-1',
-                  checked
-                    ? 'border-primary/60 bg-primary/[0.08] font-medium text-foreground shadow-soft'
-                    : 'border-border/45 bg-card/60 text-foreground/85 hover:border-border/80 hover:bg-foreground/[0.03]',
-                )}
-              >
-                <input
-                  className="sr-only"
-                  type="radio"
-                  name={answerGroup}
-                  checked={checked}
-                  onChange={() => updateText(answer)}
-                />
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    'flex h-6 w-6 shrink-0 items-center justify-center rounded-full border font-mono text-xs font-medium transition-colors duration-150 motion-reduce:transition-none',
-                    checked
-                      ? 'border-primary bg-primary text-primary-foreground'
-                      : 'border-border/60 bg-background/80 text-muted-foreground',
-                  )}
-                >
-                  {answer === 'true' ? 'T' : 'F'}
-                </span>
-                <span className="flex-1">{t(`batch.${answer}`)}</span>
-                <Check
-                  size={15}
-                  weight="bold"
-                  aria-hidden="true"
-                  className={cn(
-                    'shrink-0 text-primary transition-opacity duration-150 motion-reduce:transition-none',
-                    checked ? 'opacity-100' : 'opacity-0',
-                  )}
-                />
-              </label>
-            );
-          })}
-        </div>
+        <PracticeChoices binary isSelected={key => text === key} onSelect={updateText} />
       ) : question.questionType === 'fill_blank' ? (
         <FillBlankAnswer
           answers={Array.from({ length: count }, (_, i) => blanks[i] ?? '')}

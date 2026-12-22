@@ -251,6 +251,7 @@ interface TabState {
 }
 
 export interface SelectionContextSnapshot {
+  pageOnly?: boolean;
   selectionMarkdown?: string;
   exactText?: string;
   prefix?: string;
@@ -293,7 +294,22 @@ export function buildSelectionContextScript(): string {
       } catch (_mjErr) { void _mjErr; }
     }
 
+    // Detached clones have no layout. Keep the original nodes for visibility
+    // checks without attaching untrusted subtrees or modifying the page.
+    var originals = new WeakMap();
+    function indexSelection(source, copy) {
+      var child = copy.firstChild;
+      for (var current = source.firstChild; current && child; current = current.nextSibling) {
+        if (!range.intersectsNode(current)) continue;
+        if (child.nodeType === 1 && current.nodeType === 1) {
+          originals.set(child, current);
+          indexSelection(current, child);
+        }
+        child = child.nextSibling;
+      }
+    }
     function isHiddenEl(el) {
+      el = originals.get(el) || el;
       if (!el || el.nodeType !== 1) return false;
       if (el.hidden === true) return true;
       if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
@@ -506,7 +522,10 @@ export function buildSelectionContextScript(): string {
     var enclosingPre = !enclosingMath && ancEl && typeof ancEl.closest === 'function'
       ? ancEl.closest('pre')
       : null;
-    if (enclosingMath) {
+    var partialMath = enclosingMath && String(range.toString()).trim() !== String(enclosingMath.textContent || '').trim();
+    if (partialMath) {
+      selectionMarkdown = rawSelText;
+    } else if (enclosingMath) {
       var em = extractMath(enclosingMath);
       if (em.tex) {
         selectionMarkdown = em.display ? '$$\\n' + em.tex + '\\n$$' : '$' + em.tex + '$';
@@ -516,6 +535,7 @@ export function buildSelectionContextScript(): string {
     }
     if (!selectionMarkdown && typeof range.cloneContents === 'function') {
       var frag = range.cloneContents();
+      if (anc.nodeType !== 3 && typeof range.intersectsNode === 'function') indexSelection(anc, frag);
       selectionMarkdown = renderNode(frag).replace(/\\n{3,}/g, '\\n\\n').trim();
     }
     if (!selectionMarkdown) {
@@ -552,7 +572,7 @@ export function buildSelectionContextScript(): string {
           var prevTextNode = preWalker.previousNode();
           while (prevTextNode && preAcc.length < 128) {
             var pv = String(prevTextNode.nodeValue || '');
-            if (pv) preAcc = pv.slice(-128) + preAcc;
+            if (pv && !hasHiddenAncestor(prevTextNode, ctxContainer)) preAcc = pv.slice(-128) + preAcc;
             prevTextNode = preWalker.previousNode();
           }
           prefix = preAcc.slice(-128).replace(/\\s+/g, ' ').slice(-64);
@@ -567,7 +587,7 @@ export function buildSelectionContextScript(): string {
           var nextTextNode = postWalker.nextNode();
           while (nextTextNode && postAcc.length < 128) {
             var nv = String(nextTextNode.nodeValue || '');
-            if (nv) postAcc += nv.slice(0, 128);
+            if (nv && !hasHiddenAncestor(nextTextNode, ctxContainer)) postAcc += nv.slice(0, 128);
             nextTextNode = postWalker.nextNode();
           }
           suffix = postAcc.slice(0, 128).replace(/\\s+/g, ' ').slice(0, 64);
@@ -575,7 +595,29 @@ export function buildSelectionContextScript(): string {
       }
     } catch (_ctxErr) { void _ctxErr; }
 
+    // Count possible matches locally. Retain only a rolling search window.
+    // A missing match, duplicate or exhausted budget means no exact link.
+    function uniquePassage(left, quote, right) {
+      const key = value => value.replace(/\\s+/g,'').toLowerCase();
+      const needle = key(left).slice(-12) + key(quote) + key(right).slice(0,12);
+      if (!needle || needle.length > 512 || !document.body) return false;
+      const nodes = document.createTreeWalker(document.body, 4);
+      let tail = '', hits = 0, budget = 300000, remaining = 16000;
+      for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+        if (--remaining < 0) return false;
+        if (!node.parentElement || node.parentElement.closest('input,select,textarea,script,style,template,[contenteditable],[role=textbox]') ||
+            hasHiddenAncestor(node, document.body)) continue;
+        budget -= node.length;
+        if (budget < 0) return false;
+        const windowText = tail + key(node.nodeValue);
+        const i = windowText.indexOf(needle);
+        if (i >= 0 && (++hits > 1 || windowText.indexOf(needle, i + 1) >= 0)) return false;
+        tail = windowText.slice(Math.max(0,windowText.length - needle.length + 1));
+      }
+      return hits === 1;
+    }
     return {
+      pageOnly: Boolean(enclosingMath) || !uniquePassage(prefix, exactText, suffix),
       selectionMarkdown: selectionMarkdown,
       exactText: exactText,
       prefix: prefix,
@@ -1333,6 +1375,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
           return null;
         }
         return {
+          pageOnly: rec.pageOnly === true,
           ...(typeof rec.selectionMarkdown === 'string' ? { selectionMarkdown: rec.selectionMarkdown } : {}),
           ...(typeof rec.exactText === 'string' ? { exactText: rec.exactText } : {}),
           ...(typeof rec.prefix === 'string' ? { prefix: rec.prefix } : {}),
@@ -1373,7 +1416,7 @@ export class BrowserContentSurface implements BrowserSurfaceLike {
 
       const dispatchPayload = (action: BrowserLearningAction, snap: SelectionContextSnapshot | null) => {
         const anchorText = snap?.exactText?.trim() ? snap.exactText.trim() : selectionText;
-        const highlightUrl = buildW3cTextFragmentUrl(
+        const highlightUrl = !snap || snap.pageOnly ? pageUrl : buildW3cTextFragmentUrl(
           pageUrl,
           anchorText,
           snap?.prefix ?? '',

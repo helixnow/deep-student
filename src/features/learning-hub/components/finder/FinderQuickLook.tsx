@@ -10,9 +10,12 @@
  * - 点击遮罩关闭
  * - 「打开」按钮走宿主 onOpen（消费 LearningHubSidebarProps.onOpenPreview）
  */
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
+import { searchLocations } from '@/dstu/searchLocations';
+import { FinderSearchExcerpts } from './FinderSearchExcerpts';
 import { ArrowSquareOut, X } from '@phosphor-icons/react';
 import {
   loadQuickLookVisual,
@@ -66,15 +69,40 @@ function formatSize(bytes?: number): string {
 export interface FinderQuickLookProps {
   item: DstuNode;
   onClose: () => void;
+  onNavigate?: (step: 1 | -1) => void;
+  locationIndex?: number;
+  onLocationChange?: (index: number) => void;
   /** 「打开」按钮：由宿主接 onOpenPreview / handleOpen */
   onOpen?: (item: DstuNode) => void;
 }
 
-export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps) {
+export function FinderQuickLook({
+  item, onClose, onOpen, onNavigate, locationIndex = 0, onLocationChange,
+}: FinderQuickLookProps) {
   const { t, i18n } = useTranslation(['learningHub', 'common']);
   // 取消预览时回到来源文件；打开时由目标窗口接管焦点。
   const opening = useRef(false);
   const cardRef = useFocusTrap<HTMLDivElement>(true, { restoreFocus: () => !opening.current });
+
+  const title = splitFilenameForMiddleEllipsis(item.name || item.id);
+  const locations = useMemo(() => searchLocations(item), [item]);
+  const current = locations[locationIndex] ? locationIndex : 0;
+  const hasHits = locations.length > 0;
+  const indexOnly = !hasHits && item.metadata?.matchSource === 'index'
+    && typeof item.metadata.snippet === 'string';
+
+  // React can reuse the old button or remove it before focus is checked.
+  // Remember the focused control category, leaving Open/Close alone.
+  const focusWasExcerpt = useRef(false);
+  const previousId = useRef(item.id);
+  useLayoutEffect(() => {
+    const changed = previousId.current !== item.id;
+    previousId.current = item.id;
+    if (!changed || !focusWasExcerpt.current) return;
+    const card = cardRef.current;
+    const next = card?.querySelector<HTMLElement>('[data-location-index][aria-pressed="true"]');
+    (next ?? card?.querySelector<HTMLElement>('button'))?.focus({ preventScroll: true });
+  }, [item.id, cardRef]);
 
   // 空格 / Esc 关闭：capture 层拦截，避免同一按键再触发列表清选或页面滚动
   useEventRegistry(
@@ -85,11 +113,33 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
         options: true,
         listener: (event: Event) => {
           const keyEvent = event as KeyboardEvent;
-          if (keyEvent.key !== 'Escape' && keyEvent.key !== ' ') return;
+          if (keyEvent.isComposing || keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey) return;
           const target = keyEvent.target as HTMLElement | null;
           if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
             return;
           }
+          if (onNavigate && (keyEvent.key === 'ArrowDown' || keyEvent.key === 'ArrowUp')) {
+            keyEvent.preventDefault();
+            keyEvent.stopPropagation();
+            onNavigate(keyEvent.key === 'ArrowDown' ? 1 : -1);
+            return;
+          }
+          if (hasHits && onLocationChange && (keyEvent.key === 'ArrowLeft' || keyEvent.key === 'ArrowRight')) {
+            keyEvent.preventDefault();
+            keyEvent.stopPropagation();
+            const next = Math.max(0, Math.min(locations.length - 1, current + (keyEvent.key === 'ArrowRight' ? 1 : -1)));
+            onLocationChange(next);
+            cardRef.current?.querySelector<HTMLElement>(`[data-location-index="${next}"]`)?.focus();
+            return;
+          }
+          if (keyEvent.key === 'Enter' && onOpen && target?.closest?.('[data-location-index][aria-pressed="true"]')) {
+            keyEvent.preventDefault();
+            keyEvent.stopPropagation();
+            opening.current = true;
+            onOpen(item);
+            return;
+          }
+          if (keyEvent.key !== 'Escape' && keyEvent.key !== ' ') return;
           if (keyEvent.key === ' ' && target?.closest?.('button, a[href], select, [role="button"], [role="slider"]')) return;
           keyEvent.preventDefault();
           keyEvent.stopPropagation();
@@ -97,7 +147,7 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
         },
       },
     ],
-    [onClose],
+    [onClose, onOpen, item, onNavigate, current, hasHits, locations, onLocationChange, cardRef],
   );
 
   // 📱 Android 返回键：浮层打开时先关浮层（契约第 4 条）。自绘 portal 无
@@ -116,7 +166,7 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
     : t(`learningHub:resourceType.${item.type === 'retrieval' ? 'file' : item.type}`);
 
   // ★ 可视预览：图片原图 / PDF 首页。加载中显示 shimmer，失败回退类型图标。
-  const visualKind = resolveQuickLookVisual(item);
+  const visualKind = hasHits || indexOnly ? null : resolveQuickLookVisual(item);
   const [visual, setVisual] = useState<QuickLookVisualResult | null>(null);
   const [visualLoading, setVisualLoading] = useState(Boolean(visualKind));
   const [visualFailed, setVisualFailed] = useState(false);
@@ -155,12 +205,13 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
   const showVisual = Boolean(visualKind) && !visualFailed && (visualLoading || visual !== null);
 
   const contentPreview = useMemo(() => {
-    const raw = item.metadata?.contentPreview ?? item.metadata?.snippet;
+    const raw = indexOnly || item.metadata?.snippetQuery
+      ? item.metadata?.snippet : item.metadata?.contentPreview ?? item.metadata?.snippet;
     return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
-  }, [item.metadata]);
+  }, [item.metadata, indexOnly]);
 
   const proceduralCoverUrl = useMemo(() => {
-    if (showVisual || item.type === 'folder') return null;
+    if (hasHits || indexOnly || showVisual || item.type === 'folder') return null;
     const isTextResource =
       item.type === 'note' ||
       item.type === 'essay' ||
@@ -172,7 +223,7 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
       title: cleanTitle,
       preview: contentPreview ?? '',
     });
-  }, [showVisual, item.type, item.name, item.id, contentPreview]);
+  }, [hasHits, indexOnly, showVisual, item.type, item.name, item.id, contentPreview]);
 
   const metaRows: Array<{ label: string; value: string }> = [
     {
@@ -206,17 +257,24 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
     >
       <div
         ref={cardRef}
+        onFocusCapture={event => { focusWasExcerpt.current = Boolean(event.target.closest('[data-location-index]')); }}
         tabIndex={-1}
         data-wb-blur-surface
         className={cn(
-          'flex w-[min(420px,calc(100vw-2rem))] max-h-[min(70vh,560px)] flex-col overflow-hidden',
+          'flex max-h-[min(82dvh,620px)] flex-col overflow-hidden',
+          hasHits ? 'w-[min(540px,calc(100vw-2rem))]' : 'w-[min(420px,calc(100vw-2rem))]',
           'rounded-2xl border border-border/60 bg-background/95 shadow-card-lg backdrop-blur-xl'
         )}
       >
         {/* 标题栏 */}
         <div className="flex shrink-0 items-center gap-2 border-b border-border/40 px-3 py-2">
-          <span className="min-w-0 flex-1 truncate text-sm font-medium" title={item.name}>
-            {item.name || item.id}
+          <span className="flex min-w-0 flex-1 truncate text-sm font-medium" title={item.name}>
+            {title ? (
+              <>
+                <span className="min-w-0 truncate">{title.head}</span>
+                <span className="shrink-0 whitespace-pre">{title.tail}</span>
+              </>
+            ) : <span className="truncate">{item.name || item.id}</span>}
           </span>
           <DsButton
             variant="ghost"
@@ -238,7 +296,16 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
 
         {/* 主体 */}
         <div className="flex min-h-0 flex-col items-center gap-3 overflow-y-auto px-5 py-5">
-          {showVisual ? (
+          {hasHits ? (
+            <FinderSearchExcerpts
+              locations={locations}
+              current={current}
+              more={item.metadata?.moreLocations === true}
+              onSelect={index => onLocationChange?.(index)}
+            />
+          ) : indexOnly ? (
+            <span className="text-sm text-muted-foreground">{t('learningHub:finder.indexOnly')}</span>
+          ) : showVisual ? (
             visualLoading ? (
               /* 加载骨架：与预览图同占位，避免布局跳动 */
               <div
@@ -275,18 +342,18 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
           ) : (
             <Icon size={96} />
           )}
-          <span className="text-xs text-muted-foreground">{typeLabel}</span>
+          {!hasHits && !indexOnly && <span className="text-xs text-muted-foreground">{typeLabel}</span>}
 
-          {contentPreview && (
+          {!hasHits && contentPreview && (
             <p className="w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg bg-muted/40 px-3 py-2 text-xs leading-relaxed text-foreground/80 line-clamp-6">
               {contentPreview}
             </p>
           )}
 
           <dl className="w-full space-y-1 text-xs">
-            {metaRows.map((row) => (
+            {metaRows.filter(row => row.value !== '--').map((row) => (
               <div key={row.label} className="flex items-baseline gap-2">
-                <dt className="w-16 shrink-0 text-muted-foreground/70">{row.label}</dt>
+                <dt className="w-16 shrink-0 text-muted-foreground">{row.label}</dt>
                 <dd className="min-w-0 flex-1 truncate text-foreground/80" title={row.value}>
                   {row.value}
                 </dd>
@@ -297,13 +364,15 @@ export function FinderQuickLook({ item, onClose, onOpen }: FinderQuickLookProps)
 
         {/* 底部：打开 + 关闭提示 */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/40 px-3 py-2">
-          <span className="text-2xs text-muted-foreground/60">
-            {t('learningHub:finder.quickLook.closeHint')}
+          <span className="text-caption text-muted-foreground">
+            {onNavigate ? t(hasHits && locations.length > 1 ? 'learningHub:finder.locationKeys' : 'learningHub:finder.previewKeys')
+              : t(locations.length > 1 ? 'learningHub:finder.excerptKeys' : 'learningHub:finder.closeKey')}
           </span>
           {onOpen && (
             <DsButton
               variant="default"
               size="sm"
+              className="shrink-0 font-medium text-primary hover:bg-primary/10"
               onClick={() => {
                 opening.current = true;
                 onOpen(item);

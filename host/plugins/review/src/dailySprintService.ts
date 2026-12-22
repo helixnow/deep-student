@@ -14,6 +14,7 @@ import {
   DEFAULT_BASE_TARGET_RETENTION,
   compressIntervalForExamHorizon,
   computeDaysUntilExam,
+  countSprintKinds,
   computeEffectiveTargetRetention,
   interleaveSprintQueue,
   logicalLocalDateKey,
@@ -1843,6 +1844,8 @@ export class DailySprintService {
     const readinessBefore = {
       ...before,
       selectedSprintCount: items.length,
+      selectedByKind: countSprintKinds(items),
+      selectedNewCardCount: items.length - selectedDueCount,
       estimatedSprintSeconds: estimatedSeconds,
       estimatedSprintMinutes: items.length === 0 ? 0 : Math.max(1, Math.round(estimatedSeconds / 60)),
       deferredBacklogCount,

@@ -34,6 +34,7 @@ describe('Workbench chunk vs startup closure (FE-B4)', () => {
       'src/features/workbench/core/besidePlacement.ts',
       'src/features/workbench/core/liquidGlassAppearanceStore.ts',
       'src/features/workbench/core/liquidGlassSurface.ts',
+      'src/features/workbench/apps/files/launchResourceItem.ts',
     ]);
     expect(current.entry.filter((file) => !golden.entry.includes(file) && !smallStartupModules.has(file))).toEqual([]);
     expect(current.boot.filter((file) => !golden.entry.includes(file) && !golden.boot.includes(file) && !smallStartupModules.has(file))).toEqual([]);

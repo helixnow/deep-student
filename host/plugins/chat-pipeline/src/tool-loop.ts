@@ -30,6 +30,7 @@ import {
   type TransientSkillMessages,
 } from './skill-injection.ts';
 import { buildSkillToolContractOptions } from './tool-round.ts';
+import { insertOfficeSamples, reviewModelScope, type OfficeSampleBatch } from './office-samples.ts';
 import { isMcpToolAllowedByPolicy, prepareExternalToolSchema } from './canonical-tools.ts';
 import {
   assignFinalRoundReasoningItems, freezeToolFaceForPromptCache, retainFailedRoundUsage,
@@ -107,6 +108,7 @@ export interface RoundUsageRecord {
 }
 
 export interface ToolRoundInput {
+  officeModelScope?: string;
   ctx: PipelineContext; emitter: ChatV2Emitter; adapter: ChatV2StreamingAdapter;
   desktopSignal?: AbortSignal | null;
   toolCalls: StreamingToolCall[]; recursionDepth: number; frozenToolSchemas: Map<string, unknown>;
@@ -117,6 +119,7 @@ export interface ToolRoundInput {
 }
 /** Window-level state carried between rounds (tool_loop.rs:478–534). */
 export interface ToolRoundState {
+  officeSamples?: OfficeSampleBatch;
   injectedSkillIds: Set<string>;
   inLoopSkillBatches: [string, string | null, LegacyChatMessage[]][];
   retrievalPageImageBatches: [string, LegacyChatMessage][];
@@ -316,6 +319,10 @@ export class ToolLoop {
         if (!await paused) throw new ChatV2Error('Cancelled');
         continue;
       }
+      const officeModelScope = reviewModelScope(wrapConfig, ctx.executionSnapshot);
+      const officeSamples = state.officeSamples;
+      state.officeSamples = undefined;
+      let officeAuthorScope: string | undefined;
       const roundId = `tool-round-${recursionDepth}`;
       const adapter = new ChatV2StreamingAdapter(bindStreamingSink(emitter), ctx.assistantMessageId, {
         enableThinking, skillStateVersion: ctx.options.skillStateVersion, roundId, modelConfig: wrapConfig,
@@ -587,6 +594,16 @@ export class ToolLoop {
         const outcome = await runStreamWithWatchdog({
           cancellation: requestSignal,
           start: abandoned => this.deps.model2.callUnifiedModel2Stream({ context, chatHistory: history,
+            // Resolve the author on each real transport attempt. A fallback gets ordinary history
+            // without the sample, and never grants the primary access to a fallback's new output.
+            ...(officeModelScope ? { officeSampleForProvider: (id: string, scope: string, vision: boolean) => {
+              officeAuthorScope = vision && id + ':' + scope === officeModelScope ? officeModelScope : undefined;
+              if (!officeAuthorScope || !officeSamples) return;
+              const current = [...delivery.messages];
+              const sample = insertOfficeSamples(current, officeSamples, officeAuthorScope,
+                ctx.executionSnapshot?.generationPlan.imageBudget ?? 0);
+              if (sample) return { index: current.indexOf(sample), message: messageForModel2(sample) };
+            } } : {}),
             ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}), subject: '',
             ...(sharedWith ? { desktopScope: sharedWith.scope } : {}),
             enableChainOfThought: true, enableThinking, taskContext: 'chat_v2', sink: sinkUntilAbandoned(outlet, abandoned),
@@ -806,7 +823,7 @@ export class ToolLoop {
         }
         adapter.markPreparingPromoted();
         const next = await this.deps.toolRounds.run({ ctx, emitter, adapter, toolCalls, recursionDepth, desktopSignal: desktop?.signal,
-          frozenToolSchemas, mcpToolNameMapping: mapping, state,
+          frozenToolSchemas, mcpToolNameMapping: mapping, state, officeModelScope: officeAuthorScope,
           injectWorkspaceMessages: () => {
             ensureActive();
             const workspace = this.deps.workspace, workspaceId = ctx.workspaceId;

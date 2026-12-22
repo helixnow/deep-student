@@ -133,6 +133,16 @@ export function parseCardAnchorsJson(raw: string | null | undefined): SemanticAn
   }
 }
 
+/** Live projections and exported cards use different names. A malformed field must not hide the other. */
+export function readSupplementaryCardAnchors(
+  fields: Record<string, string | undefined> | null | undefined,
+): SemanticAnchor[] {
+  return [
+    ...parseCardAnchorsJson(fields?._source_anchors_extra),
+    ...parseCardAnchorsJson(fields?.AnchorsJson),
+  ];
+}
+
 /**
  * 兼容 `[媒体@file_xxx:01:23]` 以及带空格的 `[媒体 @file_xxx:01:23]` / `[media @file_xxx:01:23]`。
  */
@@ -255,7 +265,7 @@ export function findReviewCardMediaSource(card: ReviewCard | null | undefined): 
       };
     }
   }
-  const fromAnchorsJson = parseCardAnchorsJson(card.extraFields?.AnchorsJson).find(
+  const fromAnchorsJson = readSupplementaryCardAnchors(card.extraFields).find(
     (anchor): anchor is Extract<SemanticAnchor, { kind: 'media' }> => anchor.kind === 'media',
   );
   if (fromAnchorsJson) {
@@ -271,6 +281,7 @@ export function findReviewCardMediaSource(card: ReviewCard | null | undefined): 
 
 const INTERNAL_PROVENANCE_FIELD_KEYS = new Set([
   '_source_anchor',
+  '_source_anchors_extra',
   '_source_origin',
   'AnchorsJson',
   'SourceMindMapId',

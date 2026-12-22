@@ -12,6 +12,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { search as dstuSearch } from '@/dstu/api';
 import { formatDstuSearchSubtitle, stripSnippetMarkers } from '@/dstu/searchSubtitle';
 export { formatDstuSearchSubtitle, isInternalDstuPath, stripSnippetMarkers } from '@/dstu/searchSubtitle';
+import { bindSearchQuery, selectedLocation } from '@/dstu/searchLocations';
+import { launchResourceItem } from '../apps/files/launchResourceItem';
 import type { DstuNode } from '@/dstu/types';
 import type { AnkiLibraryCard, AnkiLibraryListResponse } from '@/types';
 import type { Command } from '@/command-palette/registry/types';
@@ -135,7 +137,8 @@ export async function fetchDstuSearchResults(
   const settled = await dstuSearch(query, { limit: limit + 4 });
   if (signal.aborted) return [];
   if (!settled.ok) throw settled.error;
-  return settled.value.filter((node) => node.type !== 'folder').slice(0, limit);
+  return settled.value.filter((node) => node.type !== 'folder').slice(0, limit)
+    .map(node => bindSearchQuery(node, query));
 }
 
 /**
@@ -400,6 +403,16 @@ export async function fetchChatSearchResults(
 export function openDstuInWorkbench(node: DstuNode): void {
   const targetId = (node.id || node.sourceId || '').trim();
   if (!targetId) return;
+  const location = selectedLocation(node);
+  if (node.type === 'note' && !node.metadata?.heading && node.metadata?.matchSource !== 'index'
+    && typeof node.metadata?.snippetQuery === 'string') {
+    launchResourceItem({ id: targetId, type: 'note', snippetQuery: node.metadata.snippetQuery, searchLocation: location });
+    return;
+  }
+  if (location?.kind === 'pdf' && (node.type === 'textbook' || node.type === 'file')) {
+    launchResourceItem({ id: targetId, type: node.type, searchLocation: location });
+    return;
+  }
   const typeId =
     node.type === 'note' || node.type === 'mindmap'
       ? node.type

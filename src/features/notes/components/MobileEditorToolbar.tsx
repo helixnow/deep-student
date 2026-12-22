@@ -78,6 +78,7 @@ import './MobileEditorToolbar.css';
 export type MobileEditorToolbarSelectionActions = {
   onHighlight?: () => void;
   onCloze?: () => void;
+  onCreateQa?: () => void;
   onRecall?: () => void;
   onAskAi?: () => void;
   onQuoteToChat?: () => void;
@@ -467,6 +468,16 @@ export const MobileEditorToolbar: React.FC<MobileEditorToolbarProps> = ({
                 isSelectionAction: true,
               },
             ]
+          : []),
+        ...(resolvedSelectionActions?.onCreateQa
+          ? [{
+              id: 'create-qa',
+              labelKey: 'notes:inlineCards.createQa',
+              defaultLabel: '问答制卡',
+              icon: <Cards size={18} weight={ICON_WEIGHT} aria-hidden />,
+              onAction: resolvedSelectionActions.onCreateQa,
+              isSelectionAction: true,
+            }]
           : []),
         ...(resolvedSelectionActions?.onRecall && (commands.isActionActive?.('highlight') || commands.isActionActive?.('cloze'))
           ? [{

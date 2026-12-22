@@ -3,6 +3,8 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetCtInvokeHandlers, setCtInvokeHandlers } from '../../../../tests/ct/mocks/tauri-core-mock';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
+import { resolveItemSourceAnchors } from '../sourceAnchorBridge';
+import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { UnifiedDailySprintPlayer } from '../UnifiedDailySprintPlayer';
 import { buildFallbackSettlement, MINDMAP_RECITE_STATS_PREFIX } from '../sprintBridge';
 import type { SettleSprintSessionRequest } from '../sprintContracts';
@@ -177,6 +179,35 @@ function buildPlanFixture(): DailySprintPlan {
 }
 
 describe('UnifiedDailySprintPlayer', () => {
+  it('retains exact rectangles from all source fields while deduplicating repeated anchors', () => {
+    const card = buildPlanFixture().items[0];
+    if (card.kind !== 'fsrs_card') throw new Error('Missing FSRS fixture');
+    const first = { kind: 'pdf' as const, resourceId: 'doc', page: 2, rect: { x: 0.1, y: 0.1, w: 0.3, h: 0.2 } };
+    const second = { ...first, rect: { ...first.rect, y: 0.5 } };
+    const entries = resolveItemSourceAnchors({
+      ...card, sourceAnchor: null,
+      fields: {
+        SourceAnchors: JSON.stringify([first, second]),
+        _source_anchors_extra: JSON.stringify([serializeSemanticAnchor(first)]),
+        AnchorsJson: JSON.stringify([{ ...second, label: 'Duplicate' }, 'ds-anchor://v1/media/m?t=3000']),
+      },
+    });
+    expect(entries.map(x => x.semanticAnchor)).toEqual([first, second, { kind: 'media', resourceId: 'm', startMs: 3000 }]);
+  });
+
+  it('preserves destinations stored only in sprint links even if the legacy fields are null', () => {
+    const card = buildPlanFixture().items[0];
+    if (card.kind !== 'fsrs_card' || !card.sourceAnchor) throw new Error('Missing FSRS source');
+    const note = { ...card.sourceAnchor, blockId: null };
+    const media = { ...note, kind: 'media' as const, resourceId: 'lecture',
+      anchorUri: 'ds-anchor://v1/media/lecture?t=13000', startMs: null };
+    const entries = resolveItemSourceAnchors({ ...card, sourceAnchors: [note, media] });
+    expect(entries.map(x => x.semanticAnchor)).toEqual([
+      expect.objectContaining({ kind: 'note', blockId: 'blk_3', label: note.label }),
+      expect.objectContaining({ kind: 'media', startMs: 13000 }),
+    ]);
+  });
+
   beforeEach(() => {
     resetCtInvokeHandlers();
     localStorage.clear();

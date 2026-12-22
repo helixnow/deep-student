@@ -731,8 +731,11 @@
       "finishEarlyShortHint": "Sessions under 1 minute end as a short preview without logging a full pomodoro",
       "finishCompact": "Finish early",
       "finishPreviewCompact": "End (no credit)",
-      "stopProgress": "Stop and keep {{time}} without counting a pomodoro?",
+      "stopProgress": "Keep {{time}} without counting a pomodoro.",
       "skipBreak": "Skip Break",
+      "interruptForBreak": "End & rest",
+      "eligibleHint": "One minute reached. You can finish early.",
+      "startBreak": "Start break",
       "skipPhase": "Skip to break",
       "bindTodo": "Link todo task",
       "bindTodoNone": "No task linked",
@@ -759,6 +762,7 @@
       "spaceShortcutHint": "Space to toggle"
     },
     "miniWindow": {
+      "stopProgress": "Keep {{time}}\nNo credit",
       "close": "Return to main window",
       "openFailed": "Failed to open the floating window, please try again",
       "pin": "Keep on top",

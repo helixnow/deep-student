@@ -81,10 +81,14 @@ class TestCdpSocket implements RemoteCdpWebSocketLike {
         this.emitMessage({ id: parsed.id, result: { data: 'iVBORw0KGgo=' } });
         return;
       }
+      if (parsed.method === 'DOM.getNodeForLocation') {
+        this.emitMessage({ id: parsed.id, result: { backendNodeId: 42 } });
+        return;
+      }
       if (parsed.method === 'Page.getLayoutMetrics') {
         this.emitMessage({
           id: parsed.id,
-          result: { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 } },
+          result: { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720, pageX: 0, pageY: 0 } },
         });
         return;
       }

@@ -6,7 +6,7 @@ import { MEMORY_TOOL_NAMES } from '../src/memory-executor.ts';
 import { MEMORY_EXECUTABLE_TOOL_NAMES, parseWriteMode } from '../src/memory-tool-executor.ts';
 import { invalidArgs } from '../src/memory-tools-curation.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
-import { setupMemoryHost, type MemoryHost } from './support.ts';
+import { globalToolContext, setupMemoryHost, type MemoryHost } from './support.ts';
 
 let current: MemoryHost | undefined;
 afterEach(async () => { await current?.dispose(); current = undefined; });
@@ -24,6 +24,7 @@ async function setup(withLlm = true) {
 function context(signal: AbortSignal | null = null) {
   const recorded = { starts: 0, ends: [] as unknown[], errors: [] as string[] };
   const ctx = {
+    ...globalToolContext('sess_m'),
     block_id: 'blk_m', tool_call_id: 'call_m', cancellation_token: signal,
     isCancelled: () => signal?.aborted ?? false, tryWindow: () => ({ window: 'main', webview: 'main' }),
     runId: () => 'call_m',

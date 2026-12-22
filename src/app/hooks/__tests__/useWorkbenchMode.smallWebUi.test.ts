@@ -1,8 +1,9 @@
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { i18n as I18n } from 'i18next';
 
-const { isWebUiShellMock } = vi.hoisted(() => ({
+const { isWebUiShellMock, mobilePlatform } = vi.hoisted(() => ({
+  mobilePlatform: vi.fn(() => false),
   isWebUiShellMock: vi.fn(() => true),
 }));
 
@@ -11,7 +12,7 @@ vi.mock('@/utils/platform', async (importOriginal) => {
   return {
     ...actual,
     isDesktop: () => false,
-    isMobilePlatform: () => false,
+    isMobilePlatform: () => mobilePlatform(),
     isWebUiShell: () => isWebUiShellMock(),
   };
 });
@@ -32,6 +33,7 @@ vi.mock('@/features/settings/components/workbenchMode', () => ({
   resolveWorkbenchModeEnabled: vi.fn(async () => ({ enabled: true })),
 }));
 
+import { handoffWorkbenchToLegacy, hasDirtyWorkbenchWindows } from '@/shared/workbenchHost';
 import { useWorkbenchMode } from '../useWorkbenchMode';
 
 const fakeI18n = { t: (k: string) => k } as unknown as I18n;
@@ -43,9 +45,32 @@ describe('useWorkbenchMode small WebUI viewport cold start', () => {
     vi.clearAllMocks();
     localStorage.clear();
     isWebUiShellMock.mockReturnValue(true);
+    mobilePlatform.mockReturnValue(false);
   });
 
+  function resize(width: number) {
+    act(() => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+      window.dispatchEvent(new Event('resize'));
+    });
+  }
+
+  function noteEditor(focused: boolean) {
+    const note = document.createElement('section');
+    note.dataset.wbWindow = '';
+    if (focused) note.dataset.focused = 'true';
+    note.innerHTML = `<div data-wb-notes-workspace><div class="notes-crepe-shell" data-note-id="a">
+      <div class="ProseMirror" contenteditable="true" tabindex="0"></div>
+    </div></div>`;
+    document.body.append(note);
+    const editor = note.querySelector<HTMLElement>('.ProseMirror')!;
+    editor.focus();
+    return editor;
+  }
+
   afterEach(() => {
+    document.querySelectorAll('[data-wb-window]').forEach((node) => node.remove());
+    vi.mocked(hasDirtyWorkbenchWindows).mockReturnValue(false);
     Object.defineProperty(window, 'innerWidth', {
       configurable: true,
       writable: true,
@@ -79,5 +104,70 @@ describe('useWorkbenchMode small WebUI viewport cold start', () => {
     await waitFor(() => {
       expect(result.current.workbenchActive).toBe(true);
     });
+  });
+
+  it('keeps the live editor across repeated crossings and respects a later focus change', () => {
+    resize(1440);
+    const { result } = renderHook(() => useWorkbenchMode(fakeI18n));
+    const editor = noteEditor(true);
+    for (const width of [768, 767, 600, 390, 768, 767, 1440]) {
+      resize(width);
+      expect(result.current.workbenchActive).toBe(true);
+      expect(document.activeElement).toBe(editor);
+    }
+    expect(handoffWorkbenchToLegacy).not.toHaveBeenCalled();
+    editor.blur();
+    resize(767);
+    expect(result.current.workbenchActive).toBe(false);
+    expect(handoffWorkbenchToLegacy).toHaveBeenCalledTimes(1);
+  });
+
+  it('never pins a background or modal note editor', () => {
+    resize(1440);
+    const { result } = renderHook(() => useWorkbenchMode(fakeI18n));
+    const editor = noteEditor(false);
+    resize(600);
+    expect(result.current.workbenchActive).toBe(false);
+    resize(1440);
+    editor.closest('section')!.dataset.focused = 'true';
+    editor.setAttribute('aria-modal', 'true');
+    resize(600);
+    expect(result.current.workbenchActive).toBe(false);
+  });
+
+  it('retains a dirty desktop through one narrow visit, then re-evaluates next time', () => {
+    resize(1440);
+    const { result } = renderHook(() => useWorkbenchMode(fakeI18n));
+    vi.mocked(hasDirtyWorkbenchWindows).mockReturnValue(true);
+    resize(767);
+    vi.mocked(hasDirtyWorkbenchWindows).mockReturnValue(false);
+    resize(600);
+    expect(result.current.workbenchActive).toBe(true);
+    resize(768);
+    resize(767);
+    expect(result.current.workbenchActive).toBe(false);
+  });
+
+  it('keeps mobile platform shells outside the desktop at all widths', () => {
+    mobilePlatform.mockReturnValue(true);
+    resize(1440);
+    const { result } = renderHook(() => useWorkbenchMode(fakeI18n));
+    noteEditor(true);
+    resize(390);
+    expect(result.current.workbenchActive).toBe(false);
+    resize(1440);
+    expect(result.current.workbenchActive).toBe(false);
+    expect(handoffWorkbenchToLegacy).not.toHaveBeenCalled();
+  });
+
+  it('does not mistake an inline search field for the active document', () => {
+    resize(1440);
+    const { result } = renderHook(() => useWorkbenchMode(fakeI18n));
+    const editor = noteEditor(true);
+    const search = document.createElement('input');
+    editor.parentElement!.append(search);
+    search.focus();
+    resize(600);
+    expect(result.current.workbenchActive).toBe(false);
   });
 });

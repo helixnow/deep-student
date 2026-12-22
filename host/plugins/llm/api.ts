@@ -307,6 +307,10 @@ export interface UnifiedModel2StreamInput {
   isDeliveryCurrent?: () => boolean;
   /** A local desktop grant only covers the selected provider, endpoint, protocol and model. */
   desktopScope?: string;
+  /** The transient generated-file preview is only eligible for its original provider attempt.
+   * Keep it out of ordinary history and the modality requirements for failover. */
+  officeSampleForProvider?: (id: string, scope: string, vision: boolean) =>
+    { index: number; message: Model2HistoryMessage } | undefined;
   context: Record<string, import('../../platform/errors/api.ts').JsonValue>;
   chatHistory: Model2HistoryMessage[];
   subject: string;

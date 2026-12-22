@@ -6,6 +6,9 @@ export function PracticeShortcutHints(props: Pick<PracticeShortcutOptions, 'acti
   const { t } = useTranslation('practice');
   return (
     <div className="space-y-1.5 text-xs text-muted-foreground">
+      {(props.actions.selectOption || props.actions.selectTrueFalse) && (
+        <p className="max-w-64 leading-relaxed text-foreground">{t('editor.choiceFocusHint')}</p>
+      )}
       {getPracticeShortcutHints(props).map(hint => (
         <div key={hint.label} className="flex items-start justify-between gap-4">
           <span>{t(hint.label)}</span>

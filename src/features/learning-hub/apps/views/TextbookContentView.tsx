@@ -33,6 +33,7 @@ import { PreviewProvider, usePreviewContext } from './PreviewContext';
 import type { ToolbarPreviewType } from './UnifiedPreviewToolbar';
 import { resolveTextbookPreviewType } from './textbookPreviewResolver';
 import { RichDocumentPreview } from './RichDocumentPreview';
+import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
 import { TextFilePreview } from './TextFilePreview';
 import { CONVERT_MARKDOWN_TO_NOTE_EVENT } from '../../dragDropRouting';
 import EpubPreview from './EpubPreview';
@@ -80,6 +81,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   node,
   isActive = true,
   readOnly = false,
+  onSaveStateChange,
   focusScopeId,
   pdfToolbarVariant,
 }) => {
@@ -240,6 +242,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // 加载非 PDF 文件内容
   useEffect(() => {
     if (!needsFileContent) return;
+    if ((isDocx || isXlsx || isPptx) && fileContent && isContentDirty('textbook', node.id)) return;
     
     let isMounted = true;
     setContentLoading(true);
@@ -381,7 +384,8 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
       isMounted = false;
     };
 
-  }, [needsFileContent, isText, effectiveFilePath, effectiveFileSize, node.id, node.name, node.size, t, contentRetryCount, relinkTick]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- fileContent is the output of this load, not a new load request.
+  }, [needsFileContent, isDocx, isXlsx, isPptx, isText, effectiveFilePath, effectiveFileSize, node.id, node.name, node.size, t, contentRetryCount, relinkTick]);
   
   // 从 node.metadata 提取阅读进度
   const readingProgress = useMemo<ReadingProgress | undefined>(() => {
@@ -606,6 +610,11 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     content: string
   ) => (
     <RichDocumentPreview
+      resourceType="textbook"
+      isActive={isActive}
+      readOnly={readOnly}
+      focusScopeId={focusScopeId}
+      onSaveStateChange={onSaveStateChange}
       kind={kind}
       base64Content={content}
       fileName={node.name}
@@ -682,6 +691,9 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
             content={fileContent}
             fileName={node.name}
             resourceId={node.id}
+            sourceRevision={String(node.metadata?.contentHash || node.updatedAt || '')}
+            focusScopeId={focusScopeId}
+            isActive={isActive}
             canCoEdit={isActive && !readOnly}
             onConvertToNote={
               !readOnly && /\.(md|markdown)$/i.test(node.name)
@@ -728,6 +740,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   // 优先使用 filePath（本地文件），否则使用从数据库加载的 pdfFile
   return (
     <TextbookPdfViewer
+      focusScopeId={focusScopeId}
       isActive={isActive}
       file={pdfFile}
       filePath={effectiveFilePath || ''}

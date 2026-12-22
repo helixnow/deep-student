@@ -141,3 +141,18 @@ describe('ReviewQuestionsView destructive actions (inline confirmation)', () => 
     expect(onStartReview).toHaveBeenCalledTimes(1);
   });
 });
+
+it('distinguishes an empty review queue from mastering every question', () => {
+  const onQuestionClick = vi.fn();
+  const mastered = { ...reviewQuestion, status: 'mastered' as const };
+  const pending = { ...reviewQuestion, id: 'q2', status: 'in_progress' as const, attemptCount: 4 };
+  const view = render(<ReviewQuestionsView questions={[mastered, pending]} onQuestionClick={onQuestionClick} />);
+  expect(screen.getByRole('heading')).toHaveTextContent('practice:reviewView.caughtUpTitle');
+  expect(screen.queryByText('review:questions.emptyTitle')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'practice:reviewView.continuePractice' }));
+  expect(onQuestionClick).toHaveBeenCalledWith(1);
+  view.rerender(<ReviewQuestionsView questions={[mastered]} />);
+  expect(screen.getByRole('heading')).toHaveTextContent('review:questions.emptyTitle');
+  view.rerender(<ReviewQuestionsView questions={[{ ...pending, status: 'new', attemptCount: 0 }]} />);
+  expect(screen.getByRole('heading')).toHaveTextContent('practice:reviewView.noPracticeYetTitle');
+});

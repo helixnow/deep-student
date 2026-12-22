@@ -95,7 +95,7 @@ describe('QuestionBankEditor AI markdown rendering', () => {
     expect(screen.getByRole('region', { name: '解析' })).toContainElement(document.querySelector('.markdown-content h1'));
     expect(onSubmitAnswer).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole('button', { name: /选项A/i }));
+    fireEvent.click(screen.getByRole('radio', { name: /选项A/i }));
     fireEvent.click(screen.getByRole('button', { name: /提交答案|submit/i }));
     await waitFor(() => expect(onSubmitAnswer).toHaveBeenCalledWith('q1', 'A', 'single_choice'));
     expect(document.querySelector('.markdown-content h1')?.textContent).toContain('一级标题');

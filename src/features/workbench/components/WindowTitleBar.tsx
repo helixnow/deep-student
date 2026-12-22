@@ -14,7 +14,8 @@
  */
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { DotsThree } from '@phosphor-icons/react';
+import { ArrowBendUpLeft, DotsThree } from '@phosphor-icons/react';
+import type { ChatPreviewOrigin } from '../core/chatPreviewOrigin';
 import {
   AppMenu,
   AppMenuContent,
@@ -50,6 +51,7 @@ export const TILE_MENU_LONGPRESS_DELAY = 400;
 
 export interface WindowTitleBarProps {
   windowId: string;
+  previewOrigin?: ChatPreviewOrigin;
   /** App type enables app-specific chrome, such as Notes tabs in the title bar. */
   appTypeId?: string;
   title: string;
@@ -153,6 +155,7 @@ const GlyphPlus = () => (
 
 export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   windowId,
+  previewOrigin,
   appTypeId,
   title,
   focused,
@@ -580,6 +583,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
     appTypeId === 'skills';
   /** 长标题被渐隐截断时，悬停标题栏空白区可见完整标题（三键自带 title 优先） */
   const barTooltip = titleOverflow ? title : undefined;
+  const returnLabel = previewOrigin?.messageId ? t('bridge.returnToQuestion') : t('bridge.returnToChat');
   // Chat titles share the row with both pane controls, so a long title cannot cross the divider.
   const centeredTitle = !suppressCenteredTitle && (
     <div
@@ -752,6 +756,26 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
         </div>
       ) : null}
       {!seamlessChat && centeredTitle}
+      {previewOrigin && (
+        <DsButton
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="wb-title-return-chat"
+          data-wb-no-drag
+          aria-label={returnLabel}
+          title={returnLabel}
+          onPointerDown={stop}
+          onDoubleClick={stop}
+          onClick={event => {
+            event.stopPropagation();
+            previewOrigin.returnToChat();
+          }}
+        >
+          <ArrowBendUpLeft size={15} weight="bold" aria-hidden />
+          <span>{returnLabel}</span>
+        </DsButton>
+      )}
       {isNarrowViewport ? (
         <div
           className="wb-title-accessory wb-title-narrow-menu"

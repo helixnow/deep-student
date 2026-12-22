@@ -33,6 +33,7 @@ import {
   type AgentRuntimeOptions,
 } from './agentRuntime';
 import { useWindowStore } from './windowStore';
+import { clearChatPreviewOrigin } from '@/shared/selection/chatPreviewOrigin';
 import { recomputeLifecycles } from './scheduler';
 import { confirmWindowClose } from './windowCloseGuard';
 import {
@@ -315,6 +316,9 @@ export const workbenchBus = {
     const store = useWindowStore.getState();
     const ensureFocusedVisible = (windowId: string | null): string | null => {
       if (windowId) {
+        // A launch can reuse the same physical reader from a different chat or from Files.
+        // Only a chat-originated open will bind a new destination after this launch.
+        clearChatPreviewOrigin(windowId);
         const fresh = useWindowStore.getState();
         const win = fresh.windows[windowId];
         const phase = fresh.transientPhases?.[windowId];
@@ -326,19 +330,24 @@ export const workbenchBus = {
       return windowId;
     };
 
+    const open = (target: LaunchRequest) => ensureFocusedVisible(
+      target.placement?.mode === 'beside' && !target.dropPoint
+        ? launchBeside(target)
+        : store.openWindow({
+          typeId: target.typeId,
+          instanceKey: target.instanceKey ?? null,
+          payload: target.payload,
+          dropPoint: target.dropPoint,
+        }),
+    );
     const workspaceResource = toWorkspaceResource(req.typeId, req.instanceKey);
     if (workspaceResource && appRegistry.get(NOTES_WORKSPACE_TYPE_ID)) {
-      const windowId = ensureFocusedVisible(
-        store.openWindow({
-          typeId: NOTES_WORKSPACE_TYPE_ID,
-          instanceKey: null,
-          payload: {
-            resourceType: workspaceResource.type,
-            resourceId: workspaceResource.id,
-          },
-          dropPoint: req.dropPoint,
-        }),
-      );
+      const windowId = open({
+        ...req,
+        typeId: NOTES_WORKSPACE_TYPE_ID,
+        instanceKey: undefined,
+        payload: { resourceType: workspaceResource.type, resourceId: workspaceResource.id },
+      });
       if (windowId) {
         void requestWorkspaceResource(workspaceResource, windowId).catch((error) => {
           console.warn('[workbench:notes] failed to open resource:', error);
@@ -348,28 +357,13 @@ export const workbenchBus = {
     }
     if (RESOURCE_WORKSPACE_TYPE_IDS.has(req.typeId)) {
       const resourceId = req.instanceKey?.trim() || null;
-      const windowId = ensureFocusedVisible(
-        store.openWindow({
-          typeId: req.typeId,
-          instanceKey: null,
-          payload: resourceId ? { resourceId } : req.payload,
-          dropPoint: req.dropPoint,
-        }),
-      );
+      const windowId = open({
+        ...req, instanceKey: undefined, payload: resourceId ? { resourceId } : req.payload,
+      });
       if (resourceId) requestResourceWorkspace(req.typeId as ResourceWorkspaceType, resourceId);
       return windowId;
     }
-    if (req.placement?.mode === 'beside' && !req.dropPoint) {
-      return ensureFocusedVisible(launchBeside(req));
-    }
-    return ensureFocusedVisible(
-      store.openWindow({
-        typeId: req.typeId,
-        instanceKey: req.instanceKey ?? null,
-        payload: req.payload,
-        dropPoint: req.dropPoint,
-      }),
-    );
+    return open(req);
   },
 
   /** 读取并清空最近一次 activate 的结构化回执 */

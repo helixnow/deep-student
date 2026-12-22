@@ -60,7 +60,7 @@ describe('background residency wiring (real Electron + stub Host)', () => {
     const address = server.address();
     if (address === null || typeof address === 'string') throw new Error('no port');
     const tmp = mkdtempSync(join(tmpdir(), 'dstu-residency-'));
-    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
     const reportPath = join(tmp, 'report.json');
     const env: NodeJS.ProcessEnv & { DS_ELECTRON_USER_DATA: string } = {
       ...process.env,

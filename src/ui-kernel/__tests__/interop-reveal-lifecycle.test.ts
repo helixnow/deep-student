@@ -4,6 +4,39 @@ import { AnchorRegistry } from '../services/anchors';
 const anchor = { kind: 'pdf', resourceId: 'file_cold', page: 218 } as const;
 
 describe('anchor reveal lifecycle', () => {
+  it('waits for the requested host without reusing an unrelated reader or launching a duplicate', async () => {
+    const otherWindow = vi.fn(() => true);
+    const openAnchor = vi.fn(() => true);
+    const reveal = vi.fn(() => true);
+    const registry = new AnchorRegistry({ openAnchor });
+    registry.registerAnchorRevealHandler('pdf', {
+      scopeId: 'other', canHandle: () => 'exact-focused', reveal: otherWindow,
+    });
+    const result = registry.reveal(anchor, { targetScopeId: 'chat' });
+    registry.registerAnchorRevealHandler('pdf', {
+      scopeId: 'chat', canHandle: () => 'exact-mounted', reveal,
+    });
+    expect(await result).toMatchObject({ ok: true, outcome: 'opened-and-revealed' });
+    expect(reveal).toHaveBeenCalledOnce();
+    expect(otherWindow).not.toHaveBeenCalled();
+    expect(openAnchor).not.toHaveBeenCalled();
+    registry.dispose();
+  });
+
+  it('does not consume a later mount after a scoped lookup is cancelled', async () => {
+    const reveal = vi.fn(() => true);
+    const registry = new AnchorRegistry();
+    const controller = new AbortController();
+    const result = registry.reveal(anchor, { targetScopeId: 'chat', signal: controller.signal });
+    controller.abort();
+    registry.registerAnchorRevealHandler('pdf', {
+      scopeId: 'chat', canHandle: () => 'exact-mounted', reveal,
+    });
+    expect(await result).toMatchObject({ ok: false, outcome: 'unhandled' });
+    expect(reveal).not.toHaveBeenCalled();
+    registry.dispose();
+  });
+
   it('does not open a cold pane after immediate caller cancellation', async () => {
     const openAnchor = vi.fn(() => true);
     const registry = new AnchorRegistry({ openAnchor });
@@ -14,6 +47,23 @@ describe('anchor reveal lifecycle', () => {
     expect(openAnchor).not.toHaveBeenCalled();
     registry.dispose();
   });
+  it('keeps an exact region until the PDF viewer mounts during a cold open', async () => {
+    vi.useFakeTimers();
+    const registry = new AnchorRegistry({ openAnchor: () => true });
+    try {
+      const region = { ...anchor, rect: { x: 0.1, y: 0.2, w: 0.45, h: 0.1 } };
+      const reveal = vi.fn(() => true);
+      const result = registry.reveal(region);
+      await vi.advanceTimersByTimeAsync(2200);
+      registry.registerAnchorRevealHandler('pdf', { canHandle: () => 'exact-mounted', reveal });
+      expect(await result).toMatchObject({ ok: true, outcome: 'opened-and-revealed' });
+      expect(reveal).toHaveBeenCalledWith(expect.objectContaining(region), expect.anything());
+    } finally {
+      registry.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it('waits for a cold viewer mounted 80ms after the host opens its tab', async () => {
     const reveal = vi.fn(() => true);
     const registry = new AnchorRegistry({ pendingRevealTimeoutMs: 250, openAnchor: () => {

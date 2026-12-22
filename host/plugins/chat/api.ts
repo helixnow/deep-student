@@ -19,6 +19,7 @@ import type {
 
 export type * from '../../../contracts/ipc/generated/L04-chat-session.ts';
 export { ChatV2Error } from './src/error.ts';
+export { attachGeneratedOfficeSample, takeGeneratedOfficeSample } from './src/generated-office-sample.ts';
 export type { ChatV2ErrorData } from './src/error.ts';
 export { ChatV2State, StreamGuard, AgentKillSwitch, KILL_SWITCH_BLOCKED_MESSAGE,
   KILL_SWITCH_STATE_UNAVAILABLE_MESSAGE, KILL_SWITCH_CHANGED_EVENT } from './src/state.ts';

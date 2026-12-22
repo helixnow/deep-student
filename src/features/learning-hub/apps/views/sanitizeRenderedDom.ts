@@ -12,42 +12,15 @@
 
 import DOMPurify from 'dompurify';
 
-/** 允许的安全 data: URI 前缀（图片等静态资源） */
-const SAFE_DATA_PREFIXES = [
-  'data:image/',
-  'data:font/',
-  'data:application/font',
-] as const;
+// docx-preview 解压的图片由 FileReader 以 octet-stream 输出。只允许在
+// 图片上下文使用这些数据，不能把相同的 data: URL 作为链接打开。
+const EMBEDDED_IMAGE = /^data:(?:image\/[\w.+*-]+|application\/octet-stream);base64,/i;
+const SVG_PAINT_ATTRS = ['fill', 'stroke', 'clip-path', 'marker-end', 'marker-start', 'filter', 'mask'];
 
-/**
- * 判断 href 是否为不安全协议
- */
-function isUnsafeHref(href: string): boolean {
-  const normalized = href.trim().toLowerCase();
-
-  // 直接不安全的协议
-  if (
-    normalized.startsWith('javascript:') ||
-    normalized.startsWith('vbscript:')
-  ) {
-    return true;
-  }
-
-  // data: URI 默认视为不安全，除非在安全白名单中
-  if (normalized.startsWith('data:')) {
-    return !SAFE_DATA_PREFIXES.some((prefix) => normalized.startsWith(prefix));
-  }
-
-  return false;
-}
-
-/**
- * 判断 href 是否指向外部资源（http/https）——这类链接需要 rel=noopener 加固，
- * 防止目标页面通过 window.opener 反向操纵应用窗口
- */
-function isExternalHref(href: string): boolean {
-  const normalized = href.trim().toLowerCase();
-  return normalized.startsWith('http:') || normalized.startsWith('https:');
+function externalPaint(value: string): boolean {
+  if (/[\\]|\/\*|(?:image-set|expression)\s*\(/i.test(value)) return true;
+  const local = value.replace(/url\(\s*(['"]?)(?:#[\w.:-]+|data:(?:image\/[\w.+*-]+|application\/octet-stream);base64,[a-z0-9+/=]+)\1\s*\)/gi, '');
+  return /url\s*\(/i.test(local);
 }
 
 /**
@@ -63,7 +36,7 @@ function isExternalHref(href: string): boolean {
  */
 export function sanitizeRenderedDom(container: HTMLElement): void {
   // 使用 DOMPurify 进行完整的 HTML 消毒
-  const cleanHtml = DOMPurify.sanitize(container.innerHTML, {
+  const clean = DOMPurify.sanitize(container.innerHTML, {
     // 允许文档渲染所需的标签
     ALLOWED_TAGS: [
       // 结构标签
@@ -109,13 +82,12 @@ export function sanitizeRenderedDom(container: HTMLElement): void {
     ],
     // 允许安全的 data: URI（图片）
     ALLOW_DATA_ATTR: false,
-    ADD_URI_SAFE_ATTR: ['src'],
+    RETURN_DOM_FRAGMENT: true,
   });
 
-  container.innerHTML = cleanHtml;
-
-  // 额外的 href 协议检查（DOMPurify 保留了 href，我们做更严格的检查）
-  sanitizeRenderedLinks(container);
+  // 先在惰性片段中过滤自动加载的外部地址，避免再经 innerHTML 解析。
+  sanitizeRenderedLinks(clean);
+  container.replaceChildren(clean);
 }
 
 /**
@@ -125,7 +97,7 @@ export function sanitizeRenderedDom(container: HTMLElement): void {
  *
  * @param container - 要处理的 DOM 容器元素
  */
-export function sanitizeRenderedLinks(container: HTMLElement): void {
+export function sanitizeRenderedLinks(container: HTMLElement | DocumentFragment): void {
   // 使用 TreeWalker 高效遍历所有元素节点
   const walker = document.createTreeWalker(
     container,
@@ -133,20 +105,34 @@ export function sanitizeRenderedLinks(container: HTMLElement): void {
     null,
   );
 
-  let currentNode: Node | null = walker.currentNode;
+  let currentNode: Node | null = walker.nextNode();
 
   while (currentNode) {
-    const el = currentNode as Element;
-
-    // 检查并清理超链接
-    if (el.tagName === 'A' && el.hasAttribute('href')) {
-      const href = el.getAttribute('href') ?? '';
-      if (isUnsafeHref(href)) {
+    const el = currentNode as HTMLElement | SVGElement;
+    const src = el.getAttribute('src');
+    if (src != null && !EMBEDDED_IMAGE.test(src)) el.removeAttribute('src');
+    if (el.hasAttribute('style') && externalPaint(el.getAttribute('style') ?? '')) {
+      for (const name of Array.from(el.style)) {
+        if (externalPaint(el.style.getPropertyValue(name))) el.style.removeProperty(name);
+      }
+      el.setAttribute('style', el.style.cssText);
+    }
+    if (el.namespaceURI === 'http://www.w3.org/2000/svg') {
+      for (const name of SVG_PAINT_ATTRS) {
+        const value = el.getAttribute(name);
+        if (value && externalPaint(value)) el.removeAttribute(name);
+      }
+    }
+    const href = el.getAttribute('href')?.trim();
+    if (href != null && !href.startsWith('#')) {
+      if (el.localName !== 'a') {
+        if (el.localName !== 'image' || !EMBEDDED_IMAGE.test(href)) el.removeAttribute('href');
+      } else if (!/^(?:https?:\/\/|mailto:|tel:)/i.test(href)) {
         el.removeAttribute('href');
         el.setAttribute('data-blocked', 'unsafe-protocol');
-        (el as HTMLElement).style.cursor = 'not-allowed';
-        (el as HTMLElement).style.opacity = '0.6';
-      } else if (isExternalHref(href)) {
+        el.style.cursor = 'not-allowed';
+        el.style.opacity = '0.6';
+      } else {
         // 外链加固：切断 window.opener 反向引用
         el.setAttribute('rel', 'noopener noreferrer');
       }

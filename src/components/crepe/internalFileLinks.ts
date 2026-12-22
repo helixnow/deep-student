@@ -3,6 +3,7 @@ import i18next from 'i18next';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { showGlobalNotification } from '../UnifiedNotification';
+import { readCrepeLinkHref } from './crepeViewAccess';
 
 async function openFile(id: string, view: EditorView) {
   try {
@@ -31,9 +32,7 @@ export function bindInternalFileLinks(container: HTMLElement, view: EditorView):
     } else if (view.dom.contains(link)) {
       // Ordinary editor clicks still move the caret and open the link preview.
       if (view.editable && !event.ctrlKey && !event.metaKey && event.detail !== 0) return;
-      const pos = view.posAtDOM(link, 0);
-      if (pos < 0) return;
-      destination = view.state.doc.nodeAt(pos)?.marks.find(mark => mark.type.name === 'link')?.attrs.href;
+      destination = readCrepeLinkHref(link, view);
     }
     if (typeof destination !== 'string' || !destination.startsWith('vfs://')) return;
     event.preventDefault();

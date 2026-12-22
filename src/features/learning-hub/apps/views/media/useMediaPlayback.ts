@@ -15,6 +15,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { claimPlayback, releasePlayback } from './playbackFocus';
 
 /** 可选倍速档位 */
 export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3] as const;
@@ -244,8 +245,9 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
       setCurrentTime(el.currentTime);
       updateBuffered();
     };
-    const handlePlay = () => { noteProgress(); setIsPlaying(true); };
+    const handlePlay = () => { claimPlayback(el); noteProgress(); setIsPlaying(true); };
     const handlePause = () => {
+      releasePlayback(el);
       invalidatePlay();
       // pause / ended 可能早于下一次 timeupdate 或节流后的动画帧。
       setCurrentTime(el.currentTime);
@@ -290,6 +292,7 @@ export function useMediaPlayback<T extends HTMLMediaElement>({
 
     return () => {
       invalidatePlay();
+      releasePlayback(el);
       window.clearInterval(watchdog);
       el.removeEventListener('loadedmetadata', handleLoadedMetadata);
       el.removeEventListener('durationchange', handleDurationChange);

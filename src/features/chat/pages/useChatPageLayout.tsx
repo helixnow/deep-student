@@ -10,6 +10,7 @@ import {
 } from '@/components/layout/DesktopHeaderContext';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { MobileBreadcrumb } from '@/features/learning-hub/components/MobileBreadcrumb';
+import { ChatSessionMaterials } from '../components/ChatSessionMaterials';
 import { GoalStatusChip } from '../components/GoalStatusChip';
 import { CHAT_OPEN_MESSAGE_SEARCH_EVENT } from '../components/MessageSearchBar';
 import { groupEditorSubmitRef } from '../components/groups/GroupEditorDialog';
@@ -51,6 +52,7 @@ export interface UseChatPageLayoutDeps {
   closeMobileSandbox: () => void;
   sandboxOwnerKey: SandboxOwnerKey;
   openAppTitle: string | null;
+  setReaderTitleHost?: (element: HTMLDivElement | null) => void;
   closeMobileOpenApp: () => void;
   groupEditorOpen: boolean;
   groupEditorMode: 'create' | 'edit';
@@ -69,7 +71,7 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
     mobileResourcePanelOpen, finderBreadcrumbs, finderJumpToBreadcrumb,
     setMobileResourcePanelOpen, setSessionSheetOpen, setViewMode,
     mobileSandboxOpen, closeMobileSandbox, sandboxOwnerKey,
-    openAppTitle, closeMobileOpenApp,
+    openAppTitle, setReaderTitleHost, closeMobileOpenApp,
     groupEditorOpen, groupEditorMode, editingGroupName, currentSessionGroupName = null, isSmallScreen = false, closeGroupEditor,
     resourceMultiSelectActive, resourceMultiSelectToggleRef,
   } = deps;
@@ -265,6 +267,7 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
   } : mobileResourcePanelOpen ? (
     openAppTitle !== null ? {
       title: openAppTitle || t('common:untitled', '未命名'),
+      titleNode: setReaderTitleHost ? <div className="w-full min-w-0" ref={setReaderTitleHost} /> : undefined,
       showBackArrow: true,
       onMenuClick: closeMobileOpenApp,
       rightActions: (
@@ -344,14 +347,17 @@ export function useChatPageLayout(deps: UseChatPageLayoutDeps) {
         : (
           <>
             {currentSessionId ? <GoalStatusChip sessionId={currentSessionId} compact /> : null}
+            {currentSessionId && currentSessionHasMessages && (
+              <ChatSessionMaterials key={currentSessionId} sessionId={currentSessionId} />
+            )}
             {sessionSearchAction}
             {sessionNewChatAction}
           </>
         ),
   }, [
-    currentSessionId, homepageNewChatAction, sessionSearchAction, sessionNewChatAction, browserNewChatAction, headerTitle, chatHeaderTitleNode, mobileResourcePanelOpen, viewMode, isMinimalChatHeader,
+    currentSessionId, currentSessionHasMessages, homepageNewChatAction, sessionSearchAction, sessionNewChatAction, browserNewChatAction, headerTitle, chatHeaderTitleNode, mobileResourcePanelOpen, viewMode, isMinimalChatHeader,
     finderBreadcrumbs, handleFinderBreadcrumbNavigate, t,
-    mobileSandboxOpen, closeMobileSandbox, openAppTitle, closeMobileOpenApp,
+    mobileSandboxOpen, closeMobileSandbox, openAppTitle, setReaderTitleHost, closeMobileOpenApp,
     sandboxOwnerKey, sandboxInspectorOpen, refreshSandboxSession, setSandboxInspectorOpen,
     groupEditorOpen, groupEditorMode, closeGroupEditor,
     setSessionSheetOpen,

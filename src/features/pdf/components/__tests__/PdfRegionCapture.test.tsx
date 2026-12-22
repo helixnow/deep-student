@@ -35,7 +35,17 @@ vi.mock('../../interop/pdfInteropBridge', async (importOriginal) => ({
   decodeCapturedRegion: decodeMock,
 }));
 
+const { attachSelection, startNote } = vi.hoisted(() => ({ attachSelection: vi.fn(), startNote: vi.fn() }));
+vi.mock('@/features/chat/context/selectionRef', () => ({ selectionToChat: attachSelection }));
+vi.mock('@/shared/notes', () => ({
+  useSaveAsNoteFlow: () => ({ start: startNote, pickerProps: { open: false } }),
+  SaveAsNoteFolderPicker: () => null,
+  truncateNoteTitle: (text: string) => text,
+}));
+
 import { PdfRegionCapture } from '../PdfRegionCapture';
+import { parseSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { SelectionTargetSessionProvider } from '@/shared/selection/SelectionTargetSessionContext';
 
 class TestPointerEvent extends MouseEvent {
   pointerId: number;
@@ -150,6 +160,58 @@ describe('PdfRegionCapture', () => {
     expect(description).toBe('pdf:capture.source|{"name":"线性代数","page":3}');
   });
 
+  it('shows the occlusion action once and restores the instruction for the next mode', () => {
+    render(<Harness onExit={vi.fn()} />);
+    const mode = 'pdf:interop.create_occlusion_card';
+    fireEvent.click(screen.getByRole('radio', { name: mode }));
+    expect(screen.getAllByText(mode)).toHaveLength(1);
+    expect(screen.getByRole('radiogroup')).not.toHaveAttribute('aria-describedby');
+    fireEvent.click(screen.getByRole('radio', { name: 'pdf:capture.mode_latex' }));
+    expect(screen.getByRole('radiogroup')).toHaveAccessibleDescription('pdf:capture.hint_latex');
+  });
+
+  it('attaches image and edited text independently, keeping one destination and an exact region link', async () => {
+    captureMock.mockResolvedValue({ kind: 'ok', blob: new Blob(['png'], { type: 'image/png' }), page: 3 });
+    sendImageToChatMock.mockResolvedValue(true);
+    const onExit = vi.fn();
+    render(
+      <SelectionTargetSessionProvider value="session_of_origin">
+        <Harness onExit={onExit} interopResourceId="file_math" />
+      </SelectionTargetSessionProvider>,
+    );
+    const page = document.createElement('div');
+    page.dataset.pageNumber = '3';
+    page.getBoundingClientRect = () => new DOMRect(0, 0, 500, 1000);
+    screen.getByTestId('viewport').appendChild(page);
+    fireEvent.click(screen.getByRole('radio', { name: 'pdf:interop.drag_region' }));
+    drag({ x: 50, y: 100 }, { x: 150, y: 300 });
+    const field = await screen.findByTestId('pdf-region-excerpt-text');
+    expect(sendImageToChatMock).not.toHaveBeenCalled();
+    expect(attachSelection).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'pdf:capture.save_region_link' }));
+    expect(startNote.mock.calls[0][0].content).toContain('](ds-anchor://v1/pdf/');
+    fireEvent.change(field, { target: { value: 'A(x) = 48' } });
+    fireEvent.click(screen.getByRole('button', { name: 'pdf:capture.attach_text' }));
+    await waitFor(() => expect(attachSelection).toHaveBeenCalledTimes(1));
+    const input = attachSelection.mock.calls[0][0];
+    expect(input).toMatchObject({ text: 'A(x) = 48', targetSessionId: 'session_of_origin' });
+    expect(parseSemanticAnchor(input.source.anchorUri)).toMatchObject({
+      resourceId: 'file_math', page: 3, rect: { x: 0.1, y: 0.1, w: 0.2, h: 0.2 },
+    });
+    expect(sendImageToChatMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'pdf:capture.attach_image' }));
+    await waitFor(() => expect(sendImageToChatMock).toHaveBeenCalledTimes(1));
+    const [file, , target] = sendImageToChatMock.mock.calls[0];
+    expect(target).toBe('session_of_origin');
+    expect(file.name).toContain('20%, 20%');
+    expect(onExit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'pdf:capture.save_excerpt' }));
+    const note = startNote.mock.calls[1][0].content;
+    const uri = note.match(/\]\((ds-anchor:[^)]+)\)/)?.[1];
+    expect(parseSemanticAnchor(uri)).toEqual(parseSemanticAnchor(input.source.anchorUri));
+    expect(startNote.mock.calls[1][0].origin.anchorUri).toBe(input.source.anchorUri);
+  });
+
   it('stays in capture mode after a misclick without bothering the reader', async () => {
     captureMock.mockResolvedValue({ kind: 'too-small' });
     const onExit = vi.fn();
@@ -256,6 +318,58 @@ describe('PdfRegionCapture', () => {
     expect(onExit).not.toHaveBeenCalled();
   });
 
+  it('keeps close and attachment controls outside the scroll body, with reselect in More', async () => {
+    captureMock.mockResolvedValue({ kind: 'ok', blob: new Blob(['png'], { type: 'image/png' }), page: 3 });
+    decodeMock.mockResolvedValue({ dataUrl: 'data:image/png;base64,PREVIEW', width: 600, height: 300 });
+    const onExit = vi.fn();
+    render(<Harness onExit={onExit} interopResourceId="pdf_a" />);
+    fireEvent.click(screen.getByRole('radio', { name: 'pdf:interop.drag_region' }));
+    drag({ x: 10, y: 10 }, { x: 100, y: 100 });
+    const card = await screen.findByTestId('pdf-region-excerpt-card');
+    const body = card.querySelector('.ds-pdf__capture-result-body')!;
+    expect(body).toContainElement(screen.getByTestId('pdf-region-excerpt-text'));
+    expect(body).toContainElement(card.querySelector('img'));
+    expect(screen.queryByRole('radiogroup')).toBeNull();
+    for (const name of ['pdf:a11y.close', 'pdf:capture.attach_image', 'pdf:capture.attach_text']) {
+      expect(body).not.toContainElement(screen.getByRole('button', { name }));
+    }
+    expect(screen.getByRole('button', { name: 'pdf:a11y.close' })).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'pdf:toolbar.more' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'pdf:capture.reselect' }));
+    expect(screen.getByRole('radiogroup')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(onExit).not.toHaveBeenCalled();
+    drag({ x: 20, y: 10 }, { x: 130, y: 150 });
+    fireEvent.click(await screen.findByRole('button', { name: 'pdf:a11y.close' }));
+    expect(onExit).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows a reduced visual viewport without exiting on Escape from another pane', async () => {
+    const visual = Object.assign(new EventTarget(), { offsetTop: 0, height: 660 });
+    vi.stubGlobal('visualViewport', visual);
+    try {
+      const onExit = vi.fn();
+      captureMock.mockResolvedValue({ kind: 'ok', blob: new Blob(['png'], { type: 'image/png' }), page: 1 });
+      extractStructuredMock.mockResolvedValue({ source: 'llm', content: 'a = 1' });
+      render(<><input data-testid="chat" /><Harness onExit={onExit} /></>);
+      screen.getByTestId('viewport').getBoundingClientRect = () => new DOMRect(0, 60, 370, 600);
+      fireEvent.click(screen.getByRole('radio', { name: 'pdf:capture.mode_latex' }));
+      drag({ x: 20, y: 85 }, { x: 200, y: 150 });
+      const field = await screen.findByRole('textbox', { name: 'pdf:capture.result_latex_title' });
+      fireEvent.change(field, { target: { value: 'a = 2' } });
+      visual.height = 390;
+      act(() => { visual.dispatchEvent(new Event('resize')); });
+      expect(screen.getByTestId('pdf-region-capture')).toHaveStyle({ height: '330px' });
+      fireEvent.keyDown(screen.getByTestId('chat'), { key: 'Escape' });
+      expect(onExit).not.toHaveBeenCalled();
+      expect(field).toHaveValue('a = 2');
+      fireEvent.keyDown(field, { key: 'Escape' });
+      expect(onExit).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('opens occlusion with original image pixels and dimensions, not the downsized drag preview', async () => {
     const blob = new Blob(['png'], { type: 'image/png' });
     captureMock.mockResolvedValue({ kind: 'ok', blob, page: 3 });
@@ -270,7 +384,8 @@ describe('PdfRegionCapture', () => {
       fireEvent.click(screen.getByRole('radio', { name: 'pdf:interop.drag_region' }));
       drag({ x: 10, y: 10 }, { x: 100, y: 100 });
       await screen.findByTestId('pdf-region-excerpt-card');
-      fireEvent.click(screen.getByTestId('pdf-region-occlusion-btn'));
+      fireEvent.click(screen.getByRole('button', { name: 'pdf:toolbar.more' }));
+      fireEvent.click(await screen.findByTestId('pdf-region-occlusion-btn'));
       await waitFor(() => expect(onOpen).toHaveBeenCalledTimes(1));
       expect((onOpen.mock.calls[0][0] as CustomEvent).detail).toMatchObject({
         imageBlob: blob, imageDataUrl: 'data:image/png;base64,ORIGINAL', naturalWidth: 2400, naturalHeight: 1200,

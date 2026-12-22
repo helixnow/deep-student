@@ -26,7 +26,9 @@ describe('modern sidebar icon contract', () => {
 
     expect(sidebarSource).toContain("import { CommonTooltip } from '@/components/shared/CommonTooltip';");
     expect(sidebarSource).toContain('StudyComposeIcon');
-    expect(conversationSectionAction).toContain('<CommonTooltip content={newConversationLabel} position="right" shortcut={formatShortcut(\'mod+n\')}>');
+    expect(conversationSectionAction).toMatch(
+      /<CommonTooltip\s+content=\{newConversationLabel\}\s+position="right"[^>]*shortcut: newSessionShortcutLabel/
+    );
     expect(conversationSectionAction).toContain('data-sidebar-section-action="create-conversation"');
     expect(conversationSectionAction).toContain('ml-auto flex shrink-0 items-center gap-1 text-[color:var(--shell-navigation-foreground)]');
     expect(conversationSectionAction).toContain('<StudyComposeIcon className="w-3.5 h-3.5" />');

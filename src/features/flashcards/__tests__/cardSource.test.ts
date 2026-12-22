@@ -31,6 +31,7 @@ import {
 } from '../cardSource';
 import {
   findCardMediaSource,
+  findReviewCardMediaSource,
   withoutCardMediaSourceRefs,
 } from '../library/cardMediaSource';
 import { openReviewCardSource } from '../review/openReviewCardSource';
@@ -173,6 +174,35 @@ describe('resolveCardSource & MindMap/PDF/Media provenance resolution', () => {
     expect(resolveCardSource({ sourceType: 'apkg_import' }, ['正面', '背面'])).toBeNull();
   });
 
+  it('combines projected and legacy anchors, distinguishes two regions, and keeps every media cue', () => {
+    const primary = 'ds-anchor://v1/note/n?block=blk_1';
+    const first = { kind: 'pdf', resourceId: 'doc', page: 2, rect: { x: 0.1, y: 0.1, w: 0.4, h: 0.2 }, quote: 'Group A' };
+    const second = { ...first, rect: { ...first.rect, y: 0.5 }, quote: 'Group B' };
+    const extraFields = {
+      _source_anchor: primary,
+      _source_anchors_extra: JSON.stringify([primary, first, 'ds-anchor://v1/media/lecture?t=3000']),
+      AnchorsJson: JSON.stringify([{ ...first, label: 'Repeated title' }, second, 'ds-anchor://v1/media/lecture?t=4000']),
+    };
+    const underlying = resolveCardUnderlyingAnchors({ extraFields });
+    expect(underlying.map(a => a.locatorLabel)).toEqual(['p.2 · Group A', 'p.2 · Group B', '00:04']);
+    expect(underlying[0].anchorUri).toContain('rect=');
+    expect(underlying[1].anchorUri).not.toBe(underlying[0].anchorUri);
+    expect(resolveCardUnderlyingAnchors({ extraFields }, [], true)[0].anchorUri).toBe(primary);
+    expect(resolveCardMediaSource({ extra_fields: extraFields })?.seconds).toBe(3);
+    expect(findReviewCardMediaSource({ id: 's', front: 'Q', back: 'A', extraFields })?.seconds).toBe(3);
+    expect(cardMediaSourceTexts({ fields: extraFields })).toEqual(['', '', '']);
+    expect(resolveCardUnderlyingAnchors({ fields: { ...extraFields, AnchorsJson: 'malformed' } }))
+      .toHaveLength(1);
+  });
+
+  it('keeps distinct unquoted crops addressable even if both have the same title', () => {
+    const first = { kind: 'pdf', resourceId: 'doc', page: 2, label: 'P', rect: { x: 0.1, y: 0.1, w: 0.4, h: 0.2 } };
+    const second = { ...first, rect: { ...first.rect, y: 0.5 } };
+    const fields = { _source_anchors_extra: JSON.stringify([first, second]) };
+    expect(resolveCardUnderlyingAnchors({ fields }, [], true).map(a => a.locatorLabel))
+      .toEqual(['p.2 · P · 1', 'p.2 · P · 2']);
+  });
+
   it('keeps cardSource.ts, cardMediaSource.ts, and cardMathPreview.tsx free of cross-feature deep imports', () => {
     for (const relPath of [
       'src/features/flashcards/cardSource.ts',
@@ -230,6 +260,35 @@ describe('findLibraryCard', () => {
 describe('openCardSourceTarget', () => {
   beforeEach(() => {
     revealMock.mockClear();
+  });
+
+  it('shows a mounted spreadsheet without discarding the selected cells or review return target', async () => {
+    const anchorUri = 'ds-anchor://v1/custom/table?id=file_1&loc=C2%3AC6';
+    const navigate = vi.fn();
+    const off = addTypedEventListener('NAVIGATE_TO_VIEW', detail => navigate(detail));
+    try {
+      revealMock.mockResolvedValueOnce({ ok: true, outcome: 'revealed-in-open-pane', elapsedMs: 1 });
+      await openCardSourceTarget({ kind: 'anchor', anchorUri, locatorLabel: 'C2:C6' }, 'flashcards-review');
+      expect(revealMock).toHaveBeenCalledWith(anchorUri, { splitIfClosed: true, pulse: true });
+      expect(navigate).toHaveBeenCalledWith({ view: 'learning-hub', openResource: '/file_1', returnTo: 'flashcards' });
+    } finally {
+      off();
+    }
+  });
+
+  it('brings a mounted note block to the front through the Notes-owned route', async () => {
+    const openNote = vi.fn();
+    const off = addTypedEventListener('DSTU_OPEN_NOTE', detail => openNote(detail));
+    try {
+      revealMock.mockResolvedValueOnce({ ok: true, outcome: 'revealed-in-open-pane', elapsedMs: 1 });
+      await openReviewCardSource({
+        id: 'due', front: 'Q', back: 'A',
+        extraFields: { _source_anchor: 'ds-anchor://v1/note/note_1?block=blk_1' },
+      });
+      expect(openNote).toHaveBeenCalledWith({ noteId: 'note_1', blockId: 'blk_1', source: 'flashcards-review' });
+    } finally {
+      off();
+    }
   });
 
   it('brings a quick-card PDF on screen and keeps the review return path on Android', async () => {

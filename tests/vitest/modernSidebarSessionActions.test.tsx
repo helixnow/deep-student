@@ -21,7 +21,8 @@ const render = officialUiRender();
 const { invoke, notify } = vi.hoisted(() => ({ invoke: vi.fn(), notify: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: notify }));
-vi.mock('@/command-palette/CommandPaletteProvider', () => ({
+vi.mock('@/command-palette/CommandPaletteProvider', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/command-palette/CommandPaletteProvider')>(),
   useCommandPalette: () => ({ openSessionSearch: vi.fn() }),
 }));
 

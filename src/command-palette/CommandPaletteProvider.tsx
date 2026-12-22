@@ -17,6 +17,7 @@ import React, {
   useEffect,
   useLayoutEffect,
   useRef,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -37,6 +38,7 @@ import type { CommandView, DependencyResolver, Command } from './registry/types'
 import { commandRegistry } from './registry/commandRegistry';
 import { shortcutManager } from './registry/shortcutManager';
 import { normalizeShortcut, buildShortcutString, isPaletteShortcutBlocked, isTextEditingShortcut } from './registry/shortcutUtils';
+import { CrepeCommandPaletteContext } from '@/components/crepe/commandPaletteContext';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 
@@ -92,6 +94,17 @@ interface CommandPaletteProviderProps {
   isDarkMode: boolean;
   /** 切换语言 */
   switchLanguage: (lang: 'zh-CN' | 'en-US') => void;
+}
+
+// The regular keyboard pipeline deliberately ignores events owned by rich
+// editors. After the link command has declined, invoke the existing menu intent
+// directly. A synthetic window keydown has no Node target and loses this context.
+function requestCommandPalette(): boolean {
+  if (typeof window === 'undefined' || shortcutManager.isRecording() ||
+      shortcutManager.hasCustomShortcut('global.command-palette') ||
+      document.activeElement?.closest('[inert], [aria-modal="true"], dialog[open]')) return false;
+  window.dispatchEvent(new CustomEvent(MENU_COMMAND_PALETTE_EVENT));
+  return true;
 }
 
 // ==================== Provider 组件 ====================
@@ -458,12 +471,34 @@ export function CommandPaletteProvider({
   
   return (
     <CommandPaletteContext.Provider value={contextValue}>
-      {children}
+      <CrepeCommandPaletteContext.Provider value={requestCommandPalette}>
+        {children}
+      </CrepeCommandPaletteContext.Provider>
     </CommandPaletteContext.Provider>
   );
 }
 
 // ==================== Hook ====================
+
+function subscribeCommandShortcut(onChange: () => void) {
+  const stopShortcuts = shortcutManager.subscribe(onChange);
+  const stopCommands = commandRegistry.subscribe(onChange);
+  return () => {
+    stopShortcuts();
+    stopCommands();
+  };
+}
+
+/** 仅在命令尚未注册且用户没有覆盖时使用回退值，禁用也属于显式覆盖。 */
+export function useCommandShortcut(commandId: string, fallbackDefault?: string): string | undefined {
+  const getSnapshot = () => {
+    if (fallbackDefault && !commandRegistry.getById(commandId) && !shortcutManager.hasCustomShortcut(commandId)) {
+      return fallbackDefault;
+    }
+    return shortcutManager.getShortcut(commandId);
+  };
+  return useSyncExternalStore(subscribeCommandShortcut, getSnapshot, getSnapshot);
+}
 
 export function useCommandPalette() {
   const context = useContext(CommandPaletteContext);

@@ -152,6 +152,21 @@ export function resolveCrepeEditorView(
 }
 
 /**
+ * Milkdown writes href="" for app protocols. Read the original mark only in
+ * this editor, never use its label as a destination or write it back to HTML.
+ * Callers must parse the expected internal protocol before navigating.
+ */
+export function readCrepeLinkHref(link: Element, view?: ProseEditorView | null): string | null {
+  const href = link.getAttribute('href');
+  if (href !== '' || !view || view.isDestroyed || !view.dom.contains(link)) return href;
+  try {
+    const pos = view.posAtDOM(link, 0);
+    const destination = pos >= 0 && view.state.doc.nodeAt(pos)?.marks.find(mark => mark.type.name === 'link')?.attrs.href;
+    return typeof destination === 'string' ? destination : null;
+  } catch { return null; }
+}
+
+/**
  * 在拿到存活的 ProseMirror EditorView（以及可用的 Milkdown Ctx）后执行回调。
  * 若回调本身抛出异常，将原样透传而不静默吞掉。
  */

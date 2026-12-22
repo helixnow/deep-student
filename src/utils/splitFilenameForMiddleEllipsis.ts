@@ -42,7 +42,7 @@ export function splitFilenameForMiddleEllipsis(
     return { head, tail };
   }
 
-  const noExtSuffix = /([_-]v?\d{1,4})$/i.exec(trimmed);
+  const noExtSuffix = /([_-]v?\d{1,4}| v\d{1,4})$/i.exec(trimmed);
   if (noExtSuffix && trimmed.length - noExtSuffix[1].length >= 6) {
     const tail = noExtSuffix[1];
     const head = trimmed.slice(0, trimmed.length - tail.length);

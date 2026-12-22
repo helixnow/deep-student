@@ -107,6 +107,7 @@ vi.mock('@/features/notes/components/NoteLearningPropertiesSection', () => ({
   NoteLearningPropertiesSection: () => <div data-testid="mock-learning-props" />,
 }));
 
+import { UnifiedAppPanel } from '../../UnifiedAppPanel';
 import NoteContentView, { resetNoteContentViewSettingCacheForTests } from '../NoteContentView';
 
 const ok = <T,>(value: T) => ({ ok: true as const, value });
@@ -170,6 +171,29 @@ describe('NoteContentView integration — barrel diet, IPC waterfall, backlinks 
     expect(withoutComments).toMatch(/React\.lazy\(\s*\(\)\s*=>\s*import\(\s*['"]@\/features\/notes\/NotesContextPanel['"]\s*\)/);
     expect(withoutComments).toMatch(/React\.lazy\(\s*\(\)\s*=>\s*import\(\s*['"]@\/features\/notes\/components\/NoteLearningPropertiesSection['"]\s*\)/);
     expect(/\p{Extended_Pictographic}/u.test(raw)).toBe(false);
+  });
+
+  it('keeps the editor and its draft across display path, title and breadcrumb changes', async () => {
+    const panel = (dstuPath: string, title: string, folder?: string) => (
+      <UnifiedAppPanel type="note" resourceId="note_cur" dstuPath={dstuPath} title={title} isActive
+        noteBreadcrumbs={folder ? [{ id: 'folder', title: folder, type: 'folder' }] : undefined} />
+    );
+    const { rerender } = render(panel('/课程/讲义', '讲义'));
+    const editor = await screen.findByTestId('mock-prosemirror');
+    editor.textContent = '未保存段落';
+    const loads = mocks.get.mock.calls.length;
+    expect(mocks.editorProps.breadcrumbs[0].title).toBe('课程');
+    rerender(panel('/归档/讲义', '讲义'));
+    expect(mocks.editorProps.breadcrumbs[0].title).toBe('归档');
+    expect(screen.getByTestId('mock-prosemirror')).toBe(editor);
+    rerender(panel('/归档/讲义', '新标题'));
+    expect(mocks.editorProps.initialTitle).toBe('新标题');
+    rerender(panel('/归档/讲义', '新标题', '工作区'));
+    expect(mocks.editorProps.breadcrumbs[0].title).toBe('工作区');
+    expect(screen.getByTestId('mock-prosemirror')).toBe(editor);
+    expect(editor.textContent).toBe('未保存段落');
+    expect(mocks.get).toHaveBeenCalledTimes(loads);
+    expect(mocks.getContent.mock.calls).toEqual([['/note_cur']]);
   });
 
   it('collapses open/switch IPC waterfall by running OCC snapshot concurrently with cached line window setting and avoiding prop-echo reloads', async () => {

@@ -1,0 +1,225 @@
+import React from 'react';
+import { cleanup, render, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import JSZip from 'jszip';
+import { DocxPreview } from '../DocxPreview';
+
+const beforeCleanup = vi.hoisted(() => vi.fn<(container: HTMLElement) => void>());
+vi.mock('docx-preview', async importOriginal => {
+  const { parseAsync, renderDocument } = await importOriginal<typeof import('docx-preview')>();
+  return {
+    parseAsync,
+    async renderDocument(...args: Parameters<typeof renderDocument>) {
+      const result = await renderDocument(...args);
+      beforeCleanup(args[1]);
+      return result;
+    },
+  };
+});
+vi.mock('@/hooks/useBreakpoint', () => ({ useIsMobile: () => true }));
+vi.mock('@/i18n', () => ({ default: { t: (key: string) => key } }));
+vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock('@/debug-panel/debugMasterSwitch', () => ({ debugLog: { warn: vi.fn() } }));
+
+afterEach(() => {
+  cleanup();
+  beforeCleanup.mockReset();
+});
+
+const ns = 'http://www.w3.org/1998/Math/MathML';
+const run = (value: string) => '<m:r><m:t>' + value + '</m:t></m:r>';
+const base = (value: string) => '<m:e>' + run(value) + '</m:e>';
+
+async function equationDocument(extra = '') {
+  const square = (value: string) =>
+    '<m:sSup><m:e>' + run(value) + '</m:e><m:sup>' + run('2') + '</m:sup></m:sSup>';
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  zip.file('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+  zip.file('word/document.xml',
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>' +
+    '<w:p><w:r><w:t>Before</w:t></w:r><m:oMath>' +
+    square('a') + run('+') + square('b') + run('=') + square('c') +
+    '</m:oMath><w:r><w:t>After</w:t></w:r></w:p>' + extra + '<w:sectPr/></w:body></w:document>');
+  return zip.generateAsync({ type: 'base64' });
+}
+
+async function renderEquations(...equations: string[]) {
+  const paragraphs = equations.map(body => `<w:p><m:oMathPara><m:oMath>${body}</m:oMath></m:oMathPara></w:p>`);
+  const data = await equationDocument(paragraphs.join(''));
+  const { container } = render(<DocxPreview base64Content={data} fileName="examples.docx" narrowPane />);
+  await waitFor(() => expect(container.querySelector('[aria-busy="true"]')).toBeNull());
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  const formulas = Array.from(container.querySelectorAll('article math'));
+  expect(formulas).toHaveLength(equations.length + 1);
+  expect(formulas[0].parentElement?.textContent).toBe('Beforea2+b2=c2After');
+  return formulas.slice(1);
+}
+
+describe('DOCX static equations', () => {
+  it('uses display spacing for a standalone Word equation while keeping text and numbered formulas inline', async () => {
+    const expression = `<m:oMathPara><m:oMathParaPr><m:jc m:val="right"/></m:oMathParaPr>
+      <m:oMath>${run('a=b±c')}<m:r><m:rPr><m:nor/></m:rPr><m:t>A+B</m:t></m:r>
+        <m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr>
+        <m:sub>${run('1')}</m:sub><m:sup>${run('n')}</m:sup>${base('x')}</m:nary>
+      </m:oMath></m:oMathPara>`;
+    const data = await equationDocument(`<w:p>${expression}</w:p><w:p>${expression}<w:r><w:t>(3)</w:t></w:r></w:p>`);
+    const { container } = render(<DocxPreview base64Content={data} fileName="layout.docx" narrowPane />);
+    await waitFor(() => expect(container.querySelectorAll('article math')).toHaveLength(3));
+    const [inline, block, numbered] = Array.from(container.querySelectorAll('article math'));
+    expect(inline.hasAttribute('display')).toBe(false);
+    expect(block.getAttribute('display')).toBe('block');
+    expect(block.getAttribute('displaystyle')).toBe('true');
+    expect(block.getAttribute('data-align')).toBe('right');
+    expect(Array.from(block.querySelectorAll('mo'), op => op.textContent)).toEqual(['=', '±', '∑']);
+    expect(block.querySelector('mo[largeop="true"]')?.textContent).toBe('∑');
+    expect(numbered.hasAttribute('display')).toBe(false);
+    expect(numbered.textContent).toBe(block.textContent);
+    expect(numbered.closest('p')?.textContent).toBe(block.textContent + '(3)');
+  });
+
+  it('keeps matrix cells and equation rows separate inside delimiters, including aligned terms', async () => {
+    const [matrix, equations] = await renderEquations(
+      `<m:d><m:e><m:m><m:mr>${base('1')}${base('0')}</m:mr><m:mr>${base('0')}${base('1')}</m:mr></m:m></m:e></m:d>`,
+      `<m:d><m:dPr><m:begChr m:val="{"/><m:endChr m:val=""/></m:dPr><m:e><m:eqArr>
+        <m:e><m:sSubSup>${base('v')}<m:sub>${run('a')}</m:sub><m:sup>${run('3')}</m:sup></m:sSubSup>${run('&amp;=1')}</m:e>
+        ${base('y&amp;=2')}</m:eqArr></m:e></m:d>`,
+    );
+    const rows = (formula: Element) => Array.from(formula.querySelectorAll('mtr'),
+      row => Array.from(row.children, cell => cell.textContent));
+    expect(rows(matrix)).toEqual([['1', '0'], ['0', '1']]);
+    expect(matrix.textContent).toBe('(1001)');
+    expect(equations.querySelector('mo')?.textContent).toBe('{');
+    expect(rows(equations)).toEqual([['va3', '=1'], ['y', '=2']]);
+    expect(equations.querySelector('mtd msubsup')?.textContent).toBe('va3');
+  });
+
+  it('places one-sided, hidden and explicit integral limits without empty script slots', async () => {
+    const lower = '<m:sub>' + run('0') + '</m:sub>';
+    const upper = '<m:sup>' + run('t') + '</m:sup>';
+    const integral = (settings: string, limits: string) =>
+      `<m:nary><m:naryPr><m:chr m:val="∫"/>${settings}</m:naryPr>${limits}${base('u')}</m:nary>`;
+    const [one, hidden, right, both, none] = await renderEquations(
+      integral('', lower), integral('<m:limLoc m:val="undOvr"/><m:subHide m:val="true"/>', lower + upper),
+      integral('<m:limLoc m:val="subSup"/>', lower + upper),
+      integral('<m:limLoc m:val="undOvr"/>', lower + upper),
+      integral('<m:subHide m:val="1"/><m:supHide m:val="on"/>', lower + upper),
+    );
+    expect(one.querySelector('msub')?.textContent).toBe('∫0');
+    expect(hidden.querySelector('mover')?.textContent).toBe('∫t');
+    expect(right.querySelector('msubsup')?.textContent).toBe('∫0t');
+    expect(both.querySelector('munderover')?.textContent).toBe('∫0t');
+    expect(none.querySelector('munderover, msubsup')).toBeNull();
+    expect(none.textContent).toBe('∫u');
+  });
+
+  it('preserves nested short radicals and the difference between stacked, barless and linear fractions', async () => {
+    const fraction = (type: string, denominator: string) =>
+      `<m:f><m:fPr><m:type m:val="${type}"/></m:fPr><m:num>${run('1')}</m:num><m:den>${denominator}</m:den></m:f>`;
+    const [simple, binomial, linear, root] = await renderEquations(
+      fraction('bar', '<m:rad>' + base('u') + '</m:rad>'),
+      fraction('noBar', run('k')), fraction('lin', run('z')),
+      `<m:rad><m:deg>${run('3')}</m:deg>${base('a')}</m:rad>`,
+    );
+    expect(simple.querySelector('mfrac msqrt')?.textContent).toBe('u');
+    expect(simple.querySelector('mfrac')?.hasAttribute('linethickness')).toBe(false);
+    expect(binomial.querySelector('mfrac')?.getAttribute('linethickness')).toBe('0');
+    expect(linear.textContent).toBe('1/z');
+    expect(Array.from(root.querySelector('mroot')!.children, part => part.textContent)).toEqual(['a', '3']);
+  });
+
+  it('retains delimiters, group braces and left-side scripts', async () => {
+    const [delimited, grouped, pre] = await renderEquations(
+      `<m:d><m:dPr><m:sepChr m:val=";"/></m:dPr>${base('a')}${base('b')}${base('c')}</m:d>`,
+      `<m:groupChr><m:groupChrPr><m:pos m:val="top"/><m:chr m:val="⏞"/></m:groupChrPr>${base('g')}</m:groupChr>`,
+      `<m:sPre><m:sub>${run('p')}</m:sub><m:sup>${run('q')}</m:sup>${base('A')}</m:sPre>`,
+    );
+    expect(delimited.textContent).toBe('(a;b;c)');
+    expect(grouped.querySelector('mover mo')?.textContent).toBe('⏞');
+    expect(Array.from(pre.querySelector('mmultiscripts')!.children, part =>
+      part.localName === 'mprescripts' ? part.localName : part.textContent)).toEqual(['A', 'mprescripts', 'p', 'q']);
+  });
+
+  it('does not shift or expose a deleted formula when matching the following equation', async () => {
+    const data = await equationDocument(`<w:p><w:del><m:oMath>${run('removed')}</m:oMath></w:del>
+      <m:oMath><m:acc><m:accPr><m:chr m:val="^"/></m:accPr>${base('k')}</m:acc></m:oMath></w:p>`);
+    const { container } = render(<DocxPreview base64Content={data} fileName="changes.docx" />);
+    await waitFor(() => expect(container.querySelector('math mover')?.textContent).toBe('k^'));
+    expect(container.querySelectorAll('article math')).toHaveLength(2);
+    expect(container.querySelector('article')?.textContent).not.toMatch(/removed|docx-math-/);
+  });
+
+  it('keeps the footnote equation in its own part without copying attributes or foreign nodes', async () => {
+    const document = await equationDocument(
+      '<w:p><w:r><w:footnoteReference w:id="1"/></w:r><m:oMath>' + run('x') + '</m:oMath></w:p>');
+    const archive = await JSZip.loadAsync(document, { base64: true });
+    archive.file('word/_rels/document.xml.rels', `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+    </Relationships>`);
+    archive.file('word/footnotes.xml', `<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+      <w:footnote w:id="1"><w:p><m:oMath><m:f onclick="discard()"><m:num>${run('1')}</m:num>
+        <m:den>${run('k')}</m:den><w:object>ignored</w:object></m:f></m:oMath></w:p></w:footnote>
+    </w:footnotes>`);
+    const file = await archive.generateAsync({ type: 'base64' });
+    const { container } = render(<DocxPreview base64Content={file} fileName="note.docx" />);
+    await waitFor(() => expect(container.querySelector('li math mfrac')?.textContent).toBe('1k'));
+    expect(container.querySelectorAll('article math')).toHaveLength(2);
+    expect(container.querySelector('article math mfrac, math [onclick], math object')).toBeNull();
+  });
+
+  it('restores simultaneous scripts inside a Word table without removing fractions or radicals', async () => {
+    const data = await equationDocument(`<w:tbl><w:tr><w:tc><w:p><m:oMath>
+      <m:sSubSup><m:e><m:r><m:t>x</m:t></m:r></m:e>
+        <m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t>2</m:t></m:r></m:sup>
+      </m:sSubSup><m:r><m:t>=</m:t></m:r>
+      <m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den>
+        <m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e><m:r><m:t>b</m:t></m:r></m:e></m:rad>
+      </m:den></m:f>
+    </m:oMath></w:p></w:tc></w:tr></w:tbl>`);
+    const { container } = render(<DocxPreview base64Content={data} fileName="notes.docx" narrowPane />);
+    await waitFor(() => expect(container.querySelector('td math msubsup')?.textContent).toBe('xi2'));
+    expect(container.querySelector('td math mfrac msqrt')?.textContent).toBe('b');
+    expect(container.querySelector('td math')?.textContent).toBe('xi2=ab');
+    expect(container.querySelectorAll('math msup')).toHaveLength(3);
+  });
+
+  it('preserves all three superscripts from a real OMML paragraph in reading order', async () => {
+    const { container } = render(<DocxPreview base64Content={await equationDocument()} fileName="equation.docx" narrowPane />);
+    await waitFor(() => expect(container.querySelectorAll('math msup')).toHaveLength(3));
+    const formula = container.querySelector('math')!;
+    expect(formula.namespaceURI).toBe(ns);
+    expect(formula.parentElement?.textContent).toBe('Beforea2+b2=c2After');
+    expect(Array.from(formula.querySelectorAll('msup'), power => power.lastElementChild?.textContent)).toEqual(['2', '2', '2']);
+    expect(container.querySelector('[data-section^="docx-formula-"]')).toBeNull();
+  });
+
+  it('keeps only inert math nodes and text, and still sanitizes the surrounding HTML', async () => {
+    beforeCleanup.mockImplementationOnce(root => {
+      const formula = root.querySelector('math')!;
+      formula.setAttribute('href', 'https://example.invalid/');
+      formula.setAttribute('style', 'background-image:url(https://example.invalid/asset)');
+      formula.setAttribute('onclick', 'ignored');
+      formula.querySelector('ms')!.setAttribute('class', 'external');
+      for (const tag of ['maction', 'mglyph', 'annotation-xml', 'script', 'style']) {
+        const node = document.createElementNS(ns, tag);
+        node.setAttribute('src', 'https://example.invalid/');
+        node.textContent = 'discard';
+        formula.append(node);
+      }
+      formula.append(document.createElementNS('http://www.w3.org/2000/svg', 'image'));
+      formula.append(document.createElement('mrow'));
+      formula.parentElement!.setAttribute('onclick', 'ignored');
+      formula.parentElement!.append(document.createElement('iframe'));
+    });
+    const { container } = render(<DocxPreview base64Content={await equationDocument()} fileName="equation.docx" />);
+    await waitFor(() => expect(container.querySelector('math')).toBeTruthy());
+    const formula = container.querySelector('math')!;
+    expect(formula.textContent).toBe('a2+b2=c2');
+    for (const node of [formula, ...Array.from(formula.querySelectorAll('*'))]) {
+      expect(node.namespaceURI).toBe(ns);
+      expect(node.attributes).toHaveLength(0);
+    }
+    expect(container.querySelector('iframe, [onclick], math image, math maction, math mglyph, math annotation-xml, math script, math style')).toBeNull();
+  });
+});

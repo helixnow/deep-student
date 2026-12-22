@@ -7,3 +7,4 @@ export interface NoticeRecord {
 }
 
 export function collectNpmRecords(): NoticeRecord[];
+export function packageLegalFiles(directory: string, name: string, sourceBase?: string): NoticeRecord['legalFiles'];

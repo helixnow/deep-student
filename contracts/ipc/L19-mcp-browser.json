@@ -511,6 +511,22 @@
             "x-option": "null"
           },
           "optional": true
+        },
+        {
+          "key": "selectionOnly",
+          "rustName": "selectionOnly",
+          "schema": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "x-option": "null"
+          },
+          "optional": true
         }
       ],
       "injected": [],

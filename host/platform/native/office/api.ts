@@ -67,8 +67,23 @@ export interface NativeOfficeText {
   extractPlainText(bytes: Uint8Array): string;
   extractCsv(bytes: Uint8Array): string;
 }
+export interface OfficeLayoutReview {
+  report: {
+    status: 'rendered';
+    /** Physical page/slide count, or visible worksheet count. Only the stated region was checked. */
+    page_count?: number;
+    sheet_count?: number;
+    sample: { page?: number; sheet?: string; range?: string; width: number; height: number };
+    missing_fonts: string[];
+    findings: string[];
+  };
+  /** Request-local only. Never put these bytes or any local path into a persisted tool block. */
+  image?: { mime: 'image/png' | 'image/jpeg'; bytes: Uint8Array };
+}
+
 /** OOXML generation; VFS delivery and edit fidelity gates remain in L18. */
 export interface NativeOfficeWriter {
+  reviewGenerated?(bytes: Uint8Array, format: 'docx' | 'pptx' | 'xlsx', spec: unknown, signal: AbortSignal): Promise<OfficeLayoutReview>;
   generateDocx(spec: unknown): Promise<Uint8Array>;
   generatePptx(spec: unknown): Promise<Uint8Array>;
   generateXlsx(spec: unknown): Promise<Uint8Array>;

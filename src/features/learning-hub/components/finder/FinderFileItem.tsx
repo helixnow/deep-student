@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { pageSummary } from '@/dstu/searchLocations';
 import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
 import { DsButton } from '@/components/ui/DsButton';
 import { coarseHitClassForBadge16 } from '@/components/ui/coarseHit';
@@ -315,6 +316,7 @@ export const FinderFileItem = React.memo(function FinderFileItem({
   const snippet = typeof item.metadata?.snippet === 'string' ? item.metadata.snippet : undefined;
   const excerpt = typeof item.metadata?.snippetQuery === 'string'
     ? searchExcerpt(snippet, item.metadata.snippetQuery) : null;
+  const pages = pageSummary(item);
   const matchSource = item.metadata?.matchSource as string | undefined;
   // ★ 记忆系统改造：提取记忆元数据
   const memoryMeta = extractMemoryMeta(item);
@@ -552,8 +554,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
               isSelected ? 'text-primary-foreground' : 'text-muted-foreground')}>
               {excerpt ? (
                 <>
+                  {pages && <span className="mr-2 max-w-[42%] shrink-0 truncate font-medium tabular-nums">{pages}</span>}
                   <span className="min-w-0 max-w-[40%] truncate whitespace-pre">{excerpt.before}</span>
-                  <mark className="max-w-full shrink-0 truncate rounded-sm bg-amber-300/40 text-inherit">{excerpt.match}</mark>
+                  <mark className="max-w-[52%] shrink-0 truncate rounded-sm bg-amber-200 px-0.5 font-medium text-amber-950">{excerpt.match}</mark>
                   <span className="min-w-0 flex-1 truncate whitespace-pre">{excerpt.after}</span>
                 </>
               ) : `${indexLabel} ${snippet}`}
@@ -815,6 +818,11 @@ export const FinderFileItem = React.memo(function FinderFileItem({
             <Check size={9} strokeWidth={3} />
           </span>
         )}
+        {pages && !isTrashView && (
+          <span className="pointer-events-none absolute -bottom-0.5 max-w-[85px] truncate rounded bg-background px-1 text-2xs font-medium tabular-nums text-foreground shadow-2xs">
+            {pages}
+          </span>
+        )}
         {memorySource && (
           <span className="pointer-events-none absolute -top-1 -right-4 rounded bg-background px-1 text-2xs font-medium text-foreground shadow-2xs">
             {memorySource}
@@ -1026,7 +1034,11 @@ export const SortableFinderFileItem = React.memo(function SortableFinderFileItem
         if (event.target === event.currentTarget && !props.isEditing) props.onContextMenu?.(event);
       }}
       aria-label={source ? `${label} · ${source}` : label || undefined}
-      className={props.viewMode === 'grid' ? 'flex w-full max-w-[132px] justify-center min-w-0 outline-none' : 'h-full min-w-0 outline-none'}
+      className={cn(
+        'min-w-0 outline-none focus-visible:relative focus-visible:z-10 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring',
+        props.isSelected && 'focus-visible:outline-primary-foreground',
+        props.viewMode === 'grid' ? 'flex w-full max-w-[132px] justify-center' : 'h-full',
+      )}
     >
       <FinderFileItem
         {...props}

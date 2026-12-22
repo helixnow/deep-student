@@ -130,9 +130,10 @@ export async function enrichQuickLookNode(
     ? node.metadata.contentPreview.trim()
     : null;
 
+  const hasSearchPreview = typeof node.metadata?.snippetQuery === 'string' || node.metadata?.matchSource === 'index';
   const [detailRes, contentRes, readablePath] = await Promise.all([
     dstu.get(node.path).catch(() => null),
-    shouldFetchContentPreview(node) ? dstu.getContent(node.path).catch(() => null) : Promise.resolve(null),
+    !hasSearchPreview && shouldFetchContentPreview(node) ? dstu.getContent(node.path).catch(() => null) : Promise.resolve(null),
     resolveHumanReadablePath(node, options.currentPath, options.t),
   ]);
 
@@ -153,6 +154,13 @@ export async function enrichQuickLookNode(
 
   const nextMetadata: Record<string, unknown> = {
     ...(freshNode.metadata ?? node.metadata ?? {}),
+    ...(hasSearchPreview && {
+      snippet: node.metadata?.snippet,
+      snippetQuery: node.metadata?.snippetQuery,
+      searchLocations: node.metadata?.searchLocations,
+      moreLocations: node.metadata?.moreLocations,
+      matchSource: node.metadata?.matchSource,
+    }),
   };
   if (contentPreview) {
     nextMetadata.contentPreview = contentPreview;

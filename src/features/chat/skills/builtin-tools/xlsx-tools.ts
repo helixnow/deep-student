@@ -62,6 +62,8 @@ export const xlsxToolsSkill: SkillDefinition = {
 
 ## xlsx_create spec 格式说明
 
+生成前按原始数据核对每列的表头、单位和数值，逐项复算比较、合计与占比。生成后用原始数据复核各列及表中结论，发现不符就更正并重新生成。
+
 spec 是一个 JSON 对象，支持两种格式：
 
 ### 多工作表格式
@@ -92,7 +94,7 @@ spec 是一个 JSON 对象，支持两种格式：
 }
 \`\`\`
 
-数字字符串会自动识别并以数字类型写入 Excel。
+创建表格时会自动识别数字。带前导零或超过 15 位的整数编号请使用字符串，工具会将其保留为文本。
 `,
   embeddedTools: [
     {
@@ -240,8 +242,11 @@ spec 是一个 JSON 对象，支持两种格式：
     {
       name: 'builtin-xlsx_create',
       description:
-        '从 JSON spec 生成格式化 XLSX（多工作表、表头加粗、数字自动识别），默认存学习资源，也可写入已授权 workspace。' +
-        '返回 TaskObjectHandle；workspace 输出附带可撤销的 mutation receipt/change set。',
+        '从 JSON spec 生成格式化 XLSX（多工作表、表头加粗、数字自动识别），默认存学习资源，也可写入已授权 workspace。带前导零或超过 15 位的整数编号用字符串保留。' +
+        '返回 TaskObjectHandle。workspace 输出附带可撤销的 mutation receipt/change set。' +
+        '生成前按源数据逐行对齐列名与单位，逐项复算比较、合计及占比。生成后回查原值，核对各列顺序、零值、汇总及文字判断的大小方向。' +
+        '读取 layout_review 的抽样范围、缺失字体和问题。有图时检查工作表名、可见单元格和表头。发现矛盾时以原始数据纠正 spec 并重新生成。' +
+        '交付时分别说明各列数值与结论、实际目检的工作表及单元格范围。未见图片不得声称目检，版面报告不能证明内容正确。',
       inputSchema: {
         type: 'object',
         properties: {

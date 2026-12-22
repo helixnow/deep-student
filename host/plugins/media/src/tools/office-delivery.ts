@@ -6,6 +6,8 @@
  * workspace root with hash-bound overwrite.
  */
 import { createHash } from 'node:crypto';
+import type { NativeOfficeWriter } from '../../../../platform/native/office/api.ts';
+import { attachGeneratedOfficeSample } from '../../../chat/api.ts';
 import type { RuntimeRootsService } from '../../../agent-workspace/api.ts';
 import type { VfsReposService } from '../../../vfs-repos/api.ts';
 import {
@@ -36,6 +38,7 @@ export interface WorkspaceBytesWriter {
 }
 
 export interface OfficeDeliveryDeps {
+  reviewGenerated?: NativeOfficeWriter['reviewGenerated'];
   repos(): Pick<VfsReposService, 'files' | 'blobs'>;
   runtimeRoots(): RuntimeRootsService | null;
   /** `temp_root(app, session_id, true).path`. */
@@ -74,6 +77,43 @@ export function deliverOfficeBytes(
   return options.target === 'vfs'
     ? deliverVfs(context, deps, delivery)
     : deliverWorkspace(context, deps, delivery, options);
+}
+
+/** Commit the requested file first. Only the create path may inspect freshly generated
+ * bytes. Never reopen a VFS import, a workspace path, or a file from an edit operation. */
+export async function deliverGeneratedOffice(
+  context: MediaToolContext, deps: OfficeDeliveryDeps, args: Record<string, unknown>,
+  delivery: Omit<OfficeDelivery, 'operation' | 'sourceResourceId'>,
+): Promise<Record<string, unknown>> {
+  const output = deliverOfficeBytes(context, deps, args, { ...delivery, operation: 'create', sourceResourceId: null });
+  const { format, bytes } = delivery;
+  const cancellation = context.cancellation_token;
+  if (!deps.reviewGenerated || bytes.byteLength > 16 * 1024 * 1024 || cancellation?.aborted) {
+    output.layout_review = { status: cancellation?.aborted ? 'cancelled' : !deps.reviewGenerated ? 'unavailable' : 'too_large' };
+    return output;
+  }
+  let timeout: AbortSignal | undefined;
+  try {
+    timeout = AbortSignal.timeout(6500);
+    const signal = cancellation ? AbortSignal.any([cancellation, timeout]) : timeout;
+    const review = await Promise.race([
+      new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true })),
+      deps.reviewGenerated(bytes, format, args.spec, signal),
+    ]);
+    if (!review || signal.aborted) {
+      output.layout_review = { status: timeout.aborted ? 'timeout' : 'cancelled' };
+    } else {
+      output.layout_review = review.report;
+      if (review.image) attachGeneratedOfficeSample(review.report, review.image);
+    }
+  } catch (cause) {
+    // The renderer's diagnostics can contain absolute temporary paths.
+    const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : null;
+    const unavailable = code === 'unavailable' || code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND';
+    output.layout_review = { status: timeout?.aborted || code === 'timeout' ? 'timeout'
+      : cancellation?.aborted ? 'cancelled' : unavailable ? 'unavailable' : 'failed' };
+  }
+  return output;
 }
 
 function deliverVfs(

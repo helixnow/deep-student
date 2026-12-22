@@ -34,9 +34,12 @@ const { fuseConfig, isReleaseSigning, macSigning } = require('../scripts/app-har
   macSigning(env: NodeJS.ProcessEnv, projectDir: string): { signed: boolean; mac: Record<string, unknown> };
 };
 const plist = require('plist') as { parse(xml: string): Record<string, unknown> };
-const { packageFilter, collectProductionClosure } = require('../scripts/node-modules-closure.cjs') as {
+const { packageFilter, collectProductionClosure, officeEngineForTarget } = require('../scripts/node-modules-closure.cjs') as {
   packageFilter(name: string, target: { platform: string; arch: string }): string[];
   collectProductionClosure(projectDir: string, target: { platform: string; arch: string }): Map<string, string>;
+  officeEngineForTarget(closure: Map<string, string>, target: { platform: string; arch: string }): {
+    name: string; prebuild: { files: Record<string, string>; engine: { executable: string } };
+  };
 };
 const root = resolve(import.meta.dirname, '..', '..');
 const macMain = require('../scripts/mac-main-stub.cjs');
@@ -194,7 +197,53 @@ it('afterPack copies migrations byte for byte and flips the platform\'s fuses (m
 });
 
 it('unpacks native binaries from app.asar; .ts entries and .wasm stay inside', () => {
-  expect(config.asarUnpack).toEqual(['**/*.{node,dylib,so,dll,exe}', '**/*.so.*', '**/node_modules/@esbuild/*/bin/*']);
+  expect(config.asarUnpack).toEqual([
+    '**/*.{node,dylib,so,dll,exe}', '**/*.so.*', '**/node_modules/@esbuild/*/bin/*',
+    '**/node_modules/@deepseek-ai/libreoffice-kit-*/**',
+  ]);
+});
+
+it('ships the complete LibreOfficeKit engine on disk and keeps the Node adapter in ASAR', () => {
+  const target = { platform: process.platform, arch: process.arch };
+  const closure = collectProductionClosure(root, target);
+  const { name, prebuild } = officeEngineForTarget(closure, target);
+  const entry = '@deepseek-ai/libreoffice-kit';
+  expect([...closure.keys()].filter(key => key.startsWith(entry + '-'))).toEqual([name]);
+  const include = builderFilter(packageFilter(name, target));
+  const { Minimatch } = require('minimatch');
+  const patterns = config.asarUnpack.map(pattern => new Minimatch(pattern));
+  const unpack = (file: string) => patterns.some(pattern => pattern.match('node_modules/' + file));
+  for (const file of ['package.json', 'prebuilds.json', ...Object.keys(prebuild.files)]) {
+    expect(include(file) && unpack(name + '/' + file), file).toBe(true);
+  }
+  expect(unpack(entry + '/lib/index.js')).toBe(false);
+  expect(unpack(name + '/' + prebuild.engine.executable)).toBe(true);
+  closure.delete(name);
+  expect(() => officeEngineForTarget(closure, target)).toThrow(name);
+});
+
+it('keeps LibreOfficeKit notices and only the target frame-forwarding prebuild', () => {
+  const kit = '@deepseek-ai/libreoffice-kit';
+  // A bare extraResources entry named LICENSE excludes that filename in
+  // *every* dependency FileSet, including the adapter's own license.
+  expect(config.extraResources).toContainEqual({
+    from: 'LICENSE', to: 'licenses/DeepStudent-AGPL-3.0.txt', filter: ['**/*'],
+  });
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    for (const arch of ['arm64', 'x64']) {
+      const include = builderFilter(packageFilter(kit, { platform, arch }));
+      for (const file of ['LICENSE', 'NOTICE', 'frame-forwarding/LICENSE', 'frame-forwarding/src/win-delay-load.LICENSE']) {
+        expect(include(file), file).toBe(true);
+      }
+      for (const build of ['darwin-arm64', 'darwin-x64', 'win32-arm64', 'win32-x64']) {
+        expect(include(`frame-forwarding/prebuilds/${build}/frame-forwarding.node`)).toBe(build === `${platform}-${arch}`);
+      }
+    }
+  }
+  const ignored = (file: string) => (config.mac.signIgnore as string[]).some(pattern => new RegExp(pattern).test(file));
+  const engine = '/app.asar.unpacked/node_modules/' + kit + '-darwin-arm64';
+  expect(ignored(engine + '/program/LibreOfficeDev.app')).toBe(true);
+  expect(ignored(engine + '/bin/dsoffice')).toBe(false);
 });
 
 it('does not copy frontend-only or build-only packages into app.asar node_modules', () => {

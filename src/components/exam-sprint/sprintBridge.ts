@@ -151,6 +151,15 @@ export function sanitizeExamReadinessSnapshot(raw: unknown): ExamReadinessSnapsh
     : computeDaysUntilExamLocal(examDate);
   const totalActiveItems = nonNegativeInt(raw.totalActiveItems);
   const breakdownRaw = isRecord(raw.breakdown) ? raw.breakdown : {};
+  const selectedSprintCount = nonNegativeInt(raw.selectedSprintCount);
+  const byKind = isRecord(raw.selectedByKind) ? raw.selectedByKind : null;
+  const selected = byKind && [byKind.cards, byKind.mistakes, byKind.mindmap].every(
+    (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0,
+  ) ? {
+    cards: nonNegativeInt(byKind.cards),
+    mistakes: nonNegativeInt(byKind.mistakes),
+    mindmap: nonNegativeInt(byKind.mindmap),
+  } : null;
 
   return {
     spaceId: typeof raw.spaceId === 'string' ? raw.spaceId : null,
@@ -168,7 +177,13 @@ export function sanitizeExamReadinessSnapshot(raw: unknown): ExamReadinessSnapsh
     currentRetrievability:
       totalActiveItems === 0 ? null : finiteRatioOrNull(raw.currentRetrievability),
     totalActiveItems,
-    selectedSprintCount: nonNegativeInt(raw.selectedSprintCount),
+    selectedSprintCount,
+    ...(selected && selected.cards + selected.mistakes + selected.mindmap === selectedSprintCount
+      ? { selectedByKind: selected } : {}),
+    ...(selected && typeof raw.selectedNewCardCount === 'number'
+      && Number.isSafeInteger(raw.selectedNewCardCount) && raw.selectedNewCardCount >= 0
+      && raw.selectedNewCardCount <= Math.min(selected.cards, nonNegativeInt(breakdownRaw.fsrsNewCount))
+      ? { selectedNewCardCount: raw.selectedNewCardCount } : {}),
     estimatedSprintMinutes: nonNegativeInt(raw.estimatedSprintMinutes),
     estimatedSprintSeconds: nonNegativeInt(raw.estimatedSprintSeconds),
     deferredBacklogCount: nonNegativeInt(raw.deferredBacklogCount),
@@ -309,10 +324,16 @@ export async function commitFsrsSprintRatingInline(
 
 export async function fetchExamHorizonConfig(
   spaceId: string | null = null,
+  requireConfirmedBudget = false,
 ): Promise<ExamHorizonConfig> {
   try {
     const raw = await examSprintClient.getExamHorizonConfig(spaceId);
     if (isRecord(raw)) {
+      if (requireConfirmedBudget && (!Number.isInteger(raw.sprintBudgetMinutes)
+        || raw.sprintBudgetMinutes < 5 || raw.sprintBudgetMinutes > 120
+        || (raw.spaceId ?? null) !== spaceId)) {
+        throw new Error('Missing or invalid sprint budget for this space');
+      }
       return {
         spaceId: typeof raw.spaceId === 'string' ? raw.spaceId : spaceId,
         rootFolderId: typeof raw.rootFolderId === 'string' ? raw.rootFolderId : null,
@@ -329,9 +350,10 @@ export async function fetchExamHorizonConfig(
             : 4,
       };
     }
-  } catch {
-    // Fall back to deterministic default config when Host remote is unavailable.
+  } catch (error) {
+    if (requireConfirmedBudget) throw error;
   }
+  if (requireConfirmedBudget) throw new Error('Missing sprint configuration');
   return {
     spaceId,
     rootFolderId: null,
@@ -473,6 +495,8 @@ export function buildFallbackSettlement(
     ...request.readinessBefore,
     predictedExamRetrievability: after,
     selectedSprintCount: Math.max(0, request.readinessBefore.selectedSprintCount - finalItems.length),
+    selectedNewCardCount: undefined,
+    selectedByKind: undefined, // Offline settlement only knows the remaining total.
     computedAtMs: Date.now(),
   };
 

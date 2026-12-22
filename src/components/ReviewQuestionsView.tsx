@@ -488,45 +488,49 @@ const ReviewQuestionCard: React.FC<{
 };
 
 /**
- * 零错题空状态（区分「尚未练习」与「已全部掌握」两种学生情境）
+ * 错题清空与整库掌握是两种状态。奖杯仅用于整库掌握。
  */
 const EmptyState: React.FC<{
   hasPracticedAny: boolean;
-  hasQuestions: boolean;
+  total: number;
   masteredCount: number;
-  onStartFirstPractice?: () => void;
-}> = ({ hasPracticedAny, hasQuestions, masteredCount, onStartFirstPractice }) => {
+  onPractice?: () => void;
+}> = ({ hasPracticedAny, total, masteredCount, onPractice }) => {
+  const allMastered = total > 0 && total === masteredCount;
   const { t } = useTranslation(['review', 'practice']);
   return (
     <div className="ui-rise-in motion-reduce:animate-none flex h-full flex-col items-center justify-center px-6 py-12 text-center">
-      {hasPracticedAny ? (
+      {allMastered ? (
         <Award size={26} className="mb-3 text-success/80" aria-hidden="true" />
       ) : (
         <BookOpen size={26} className="mb-3 text-muted-foreground/70" aria-hidden="true" />
       )}
       <h3 className="mb-1.5 text-sm font-medium text-foreground">
-        {hasPracticedAny ? t('review:questions.emptyTitle') : t('practice:reviewView.noPracticeYetTitle')}
+        {allMastered ? t('review:questions.emptyTitle')
+          : hasPracticedAny ? t('practice:reviewView.caughtUpTitle') : t('practice:reviewView.noPracticeYetTitle')}
       </h3>
-      {hasPracticedAny ? (
+      {allMastered ? (
         <p className="max-w-sm text-sm text-muted-foreground">
           <Trans i18nKey="review:questions.emptyDesc" components={{ br: <br /> }} />
         </p>
       ) : (
         <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
-          {t('practice:reviewView.noPracticeYetDesc')}
+          {hasPracticedAny
+            ? t('practice:reviewView.caughtUpDesc', { count: masteredCount, total })
+            : t('practice:reviewView.noPracticeYetDesc')}
         </p>
       )}
-      {hasPracticedAny && masteredCount > 0 && (
+      {allMastered && (
         <span className="mt-3 inline-flex items-center gap-1.5 rounded-pill border border-success/25 bg-success/10 px-2.5 py-0.5 font-mono text-xs tabular-nums text-success">
           <Check size={12} weight="bold" aria-hidden="true" />
           {t('practice:reviewView.masteredBadge', { count: masteredCount })}
         </span>
       )}
       <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-        {!hasPracticedAny && hasQuestions && onStartFirstPractice && (
-          <DsButton variant="primary" size="sm" onClick={onStartFirstPractice}>
+        {!allMastered && onPractice && (
+          <DsButton variant="primary" size="sm" onClick={onPractice}>
             <Play size={13} weight="fill" />
-            {t('practice:reviewView.startFirstPractice')}
+            {t(hasPracticedAny ? 'practice:reviewView.continuePractice' : 'practice:reviewView.startFirstPractice')}
           </DsButton>
         )}
         <DsButton
@@ -767,13 +771,15 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
   // 空状态
   if (reviewQuestions.length === 0) {
     const masteredCount = stats?.mastered ?? questions.filter((q) => q.status === 'mastered').length;
-    const hasPracticedAny = masteredCount > 0 || questions.some((q) => (q.attemptCount || 0) > 0);
+    const hasPracticedAny = masteredCount > 0 || (stats?.inProgress ?? 0) > 0 ||
+      questions.some((q) => (q.attemptCount || 0) > 0 || q.status === 'in_progress');
+    const next = questions.findIndex(q => q.status !== 'mastered');
     return (
       <EmptyState
         hasPracticedAny={hasPracticedAny}
-        hasQuestions={questions.length > 0}
+        total={stats?.total ?? questions.length}
         masteredCount={masteredCount}
-        onStartFirstPractice={onQuestionClick && questions.length > 0 ? () => onQuestionClick(0) : undefined}
+        onPractice={onQuestionClick && next >= 0 ? () => onQuestionClick(next) : undefined}
       />
     );
   }

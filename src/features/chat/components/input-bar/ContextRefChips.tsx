@@ -14,6 +14,7 @@ import { coarseHitClassForBadge16 } from '@/components/ui/coarseHit';
 import type { ContextRef } from '../../resources/types';
 import type { AttachmentMeta } from '../../core/types/common';
 import { dispatchContextRefPreview } from '../../utils/contextRefPreview';
+import { resolveChatPreviewSource } from '@/utils/sourceWindowId';
 import { SelectionRefButton } from '../SelectionRefButton';
 
 export interface ContextRefChipsProps {
@@ -90,8 +91,8 @@ export const ContextRefChips: React.FC<ContextRefChipsProps> = memo(
             rawDisplayName && (folder || !isInternalResourceId(rawDisplayName))
               ? rawDisplayName
               : fallbackTypeLabel;
-          const duplicate = folder && displayRefs.some(other =>
-            other.resourceId !== ref.resourceId && other.typeId === 'folder' && other.displayName?.trim() === rawDisplayName);
+          const duplicate = (folder || ref.typeId === 'selection') && displayRefs.some(other =>
+            other.resourceId !== ref.resourceId && other.typeId === ref.typeId && other.displayName?.trim() === rawDisplayName);
           const label = duplicate ? `#${index + 1} · ${baseLabel}` : baseLabel;
           const colorClass = getTypeColorClass(ref.typeId);
           const isSticky = ref.isSticky;
@@ -101,7 +102,7 @@ export const ContextRefChips: React.FC<ContextRefChipsProps> = memo(
             <div
               key={`${ref.resourceId}-${ref.hash}`}
               className={cn(
-                'context-ref-chip inline-flex min-w-0 max-w-full items-center rounded-lg border text-xs font-medium',
+                'context-ref-chip inline-flex min-w-0 max-w-full shrink-0 items-center rounded-lg border text-xs font-medium',
                 isSelection ? 'gap-0.5' : 'h-7 gap-1.5 px-2.5',
                 'transition-colors duration-150 cursor-default',
                 colorClass,
@@ -114,7 +115,7 @@ export const ContextRefChips: React.FC<ContextRefChipsProps> = memo(
                   draft
                   label={label}
                   title={`${fallbackTypeLabel}: ${label}`}
-                  onClick={() => dispatchContextRefPreview(ref)}
+                  onClick={(event) => dispatchContextRefPreview(ref, undefined, resolveChatPreviewSource(event.currentTarget))}
                 />
               ) : (
                 <>

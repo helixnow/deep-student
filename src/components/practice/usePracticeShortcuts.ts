@@ -103,6 +103,9 @@ function targetOwnsKey(event: KeyboardEvent, root: HTMLElement): boolean {
   const choice = control.closest('[data-practice-choice]');
   if (!choice || !root.contains(choice)) return true;
   if (control instanceof HTMLInputElement && !['radio', 'checkbox'].includes(control.type)) return true;
+  // Leave single-choice navigation to the browser. A checkbox row moves focus
+  // inside PracticeChoices without changing the other items or the question.
+  if (control.hasAttribute('data-practice-option') && event.key.startsWith('Arrow')) return true;
   // Choice radios have no native Enter activation. Real buttons keep Enter/Space.
   return event.key === ' ' || (event.key === 'Enter' && !(control instanceof HTMLInputElement));
 }
@@ -115,16 +118,22 @@ export function usePracticeShortcuts(options: PracticeShortcutOptions) {
     const { enabled, rootRef, actions, optionKeys = [] } = latest.current;
     if (!enabled || ignoresKey(event) || !ownsPracticeEvent(event, rootRef.current) || targetOwnsKey(event, rootRef.current!)) return;
     let action: (() => void) | undefined;
+    let selectedKey: string | undefined;
     if (actions.selectOption) {
       const option = /^[1-9]$/.test(event.key)
         ? optionKeys[Number(event.key) - 1]
         : /^[a-z]$/i.test(event.key)
           ? optionKeys.find(key => key.toLowerCase() === event.key.toLowerCase())
           : undefined;
-      if (option) action = () => actions.selectOption!(option);
+      if (option) {
+        selectedKey = option;
+        action = () => actions.selectOption!(option);
+      }
     }
     if (!action && actions.selectTrueFalse && (event.key === '1' || event.key === '2')) {
-      action = () => actions.selectTrueFalse!(event.key === '1' ? 'true' : 'false');
+      const value = event.key === '1' ? 'true' : 'false';
+      selectedKey = value;
+      action = () => actions.selectTrueFalse!(value);
     }
     if (!action) {
       const command = COMMANDS.find(binding => binding.key === (event.key.length === 1 ? event.key.toLowerCase() : event.key));
@@ -132,6 +141,12 @@ export function usePracticeShortcuts(options: PracticeShortcutOptions) {
     }
     if (!action) return;
     event.preventDefault();
+    if (selectedKey) {
+      // Never click() here: it would toggle a multiple-choice answer twice.
+      // Labels can contain rich Markdown, so target only our own answer inputs.
+      const controls = rootRef.current?.querySelectorAll<HTMLInputElement>('input[data-practice-option]:enabled');
+      if (controls) Array.from(controls).find(input => input.value === selectedKey && isVisible(input))?.focus();
+    }
     action();
   }, []);
   useEventRegistry([{ target: 'window', type: 'keydown', listener: handleKeyDown as EventListener }], [handleKeyDown]);

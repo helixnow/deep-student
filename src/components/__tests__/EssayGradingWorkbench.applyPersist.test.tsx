@@ -5,6 +5,7 @@ import { isContentDirty, saveContentNow } from '@/features/workbench/apps/conten
 import { EssayGradingAPI } from '@/essay-grading/essayGradingApi';
 import { TauriAPI } from '@/utils/tauriApi';
 import type { GradingRequest } from '@/essay-grading/useEssayGradingStream';
+import { StreamingAnnotatedText } from '@/components/essay-grading/StreamingAnnotatedText';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 
 const mocks = vi.hoisted(() => ({
@@ -16,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   saveTextFile: vi.fn(async (_params: { content: string }) => ({ canceled: false })),
   saveNote: vi.fn(),
   clipboard: vi.fn(),
+  renderAnnotations: false,
   roundInputText: 'Nowadays many students spends too much time on phones.',
   roundGradingResult:
     'Nowadays many students <replace old="spends" new="spend" reason="主谓一致"/> too much time on phones.',
@@ -123,6 +125,11 @@ vi.mock('@/components/essay-grading/GradingMain', () => ({
       <button onClick={props.onExportResult}>Export</button>
       <button onClick={props.onSaveAsNote}>Note</button>
       <button onClick={props.onCopyResult}>Copy</button>
+      {mocks.renderAnnotations && <StreamingAnnotatedText
+        text={props.gradingResult} isStreaming={false} showScore={false}
+        onApplySuggestion={props.onApplySuggestion} onUndoSuggestion={props.onUndoSuggestion}
+        appliedSuggestionKeys={props.appliedSuggestionKeys}
+      />}
       <div data-testid="essay-input-text">{props.inputText}</div>
       <div data-testid="essay-applied-count">{props.appliedSuggestionKeys?.size}</div>
       <button
@@ -171,7 +178,52 @@ describe('EssayGradingWorkbench draft and round persistence', () => {
   });
 
   afterEach(() => {
+    mocks.renderAnnotations = false;
     cleanup();
+  });
+
+  it.each(['same24', 'emoji', 'gone', 'overlap', 'undoGone'])('真实 Workbench 处理建议与撤销 %s', async scenario => {
+    const repeated = '两边上下文相同'.repeat(5);
+    const overlap = scenario === 'overlap';
+    const old = overlap ? '人人' : '我走了15公里。';
+    const next = overlap ? '都' : '我走了15 km。';
+    const left = overlap ? '清晨，人' : next + repeated + old + repeated + '第二天，' + repeated;
+    const right = overlap ? '准备出发。' : repeated;
+    const input = left + old + right;
+    const grading = left + `<replace old="${old}" new="${next}" reason="修改"/>` + right;
+    const rounds = await EssayGradingAPI.getRounds(sessionId);
+    vi.mocked(EssayGradingAPI.getRounds).mockResolvedValueOnce([
+      rounds[0], { ...rounds[1], input_text: input, grading_result: grading },
+    ]);
+    mocks.renderAnnotations = true;
+    const { container } = render(<EssayGradingWorkbench dstuMode={makeDstuMode()} />);
+    await screen.findByText('Previous round');
+    const body = screen.getByLabelText('Body');
+    expect(body).toHaveValue(input);
+    const prefix = scenario === 'emoji' ? '🌙' : '';
+    const original = prefix + left + (scenario === 'gone' ? '我走了20公里。' : old) + right;
+    fireEvent.change(body, { target: { value: original } });
+    fireEvent.click(container.querySelector('[data-marker-index]')!);
+    fireEvent.click(screen.getByText('essay_grading:markers.apply'));
+    if (scenario === 'gone') {
+      expect(body).toHaveValue(original);
+      expect(screen.getByTestId('essay-applied-count')).toHaveTextContent('0');
+      expect(showGlobalNotification).toHaveBeenCalledWith('warning', 'essay_grading:toast.suggestion_not_found');
+      return;
+    }
+    expect(body).toHaveValue(prefix + left + next + right);
+    expect(screen.getByTestId('essay-applied-count')).toHaveTextContent('1');
+    const edited = left + '自己已改写。' + right;
+    if (scenario === 'undoGone') fireEvent.change(body, { target: { value: edited } });
+    fireEvent.click(screen.getByText('essay_grading:markers.undo'));
+    if (scenario === 'undoGone') {
+      expect(body).toHaveValue(edited);
+      expect(screen.getByTestId('essay-applied-count')).toHaveTextContent('1');
+      expect(showGlobalNotification).toHaveBeenCalledWith('warning', 'essay_grading:toast.suggestion_undo_failed');
+    } else {
+      expect(body).toHaveValue(original);
+      expect(screen.getByTestId('essay-applied-count')).toHaveTextContent('0');
+    }
   });
 
   it('retries with the revised text and topic after a failed request', async () => {

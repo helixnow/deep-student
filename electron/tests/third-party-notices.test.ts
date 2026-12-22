@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { collectNpmRecords } from '../../scripts/licenses/generate-third-party-notices.mjs';
+import { collectNpmRecords, packageLegalFiles } from '../../scripts/licenses/generate-third-party-notices.mjs';
 import {
   electronRuntimeLockPaths,
   lockPathOfModule,
@@ -53,6 +53,57 @@ describe('third-party notices list what ships, not what is a production dependen
     // pdf.worker、cmaps、standard_fonts、wasm 由 vite-plugin-static-copy 原样复制。
     expect(via.get('node_modules/pdfjs-dist')).toContain('static-copy');
     for (const name of BUILD_ONLY) expect(via.has(`node_modules/${name}`), name).toBe(false);
+  });
+
+  it('lists the desktop adapter and each engine with the corresponding source locations', () => {
+    const { shipped } = shippedNpmPackages(root);
+    const records = new Map(collectNpmRecords().map(record => [record.id, record]));
+    const kit = '@deepseek-ai/libreoffice-kit';
+    const adapter = records.get(`${kit}@0.2.5`)!;
+    expect(adapter.legalFiles.map(file => file.source)).toEqual(expect.arrayContaining(
+      ['LICENSE', 'NOTICE', 'frame-forwarding/LICENSE', 'frame-forwarding/src/win-delay-load.LICENSE']
+        .map(file => `npm/${adapter.id}/${file}`),
+    ));
+    for (const target of ['darwin-arm64', 'darwin-x64', 'linux-arm64-glibc', 'linux-x64-glibc', 'win32-arm64', 'win32-x64']) {
+      const name = `${kit}-${target}`;
+      expect(shipped.get(`node_modules/${name}`)).toEqual(new Set(['electron']));
+      const engine = records.get(`${name}@0.2.4`)!;
+      expect(engine.license).toBe('MPL-2.0');
+      const source = engine.legalFiles.map(file => file.text).join('\n');
+      expect(source).toContain('https://github.com/LibreOffice/core/tree/bce0998afefdbc355585ca324285661a2170ba77');
+      expect(source).toContain('sources/core-changes.patch');
+      expect(source).toContain('licenses/LibreOffice-third-party.html');
+    }
+    for (const version of ['3.1.1', '3.3.3']) {
+      const files = records.get(`koffi@${version}`)!.legalFiles.map(file => file.source);
+      expect(files).toContain(`npm/koffi@${version}/vendor/node-api-headers/LICENSE`);
+    }
+  });
+
+  it('collects SDK license trees and suffixed licenses without sweeping unrelated files into the adapter', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ds-sdk-licenses-'));
+    for (const file of ['frame-forwarding/licenses/third-party/MIT.txt', 'frame-forwarding/src/win-delay-load.LICENSE',
+      'frame-forwarding/src/implementation.cc', 'node_modules/another/LICENSE']) {
+      mkdirSync(dirname(join(dir, file)), { recursive: true });
+      writeFileSync(join(dir, file), file);
+    }
+    const files = packageLegalFiles(dir, '@deepseek-ai/libreoffice-kit', 'sdk');
+    expect(files.map(file => file.source).sort()).toEqual([
+      'sdk/frame-forwarding/licenses/third-party/MIT.txt', 'sdk/frame-forwarding/src/win-delay-load.LICENSE',
+    ]);
+  });
+
+  it('keeps Keyring crate licenses for all desktop architectures regardless of the build host', () => {
+    const records = collectNpmRecords().filter(record => record.id.startsWith('@napi-rs/keyring-'));
+    expect(records).toHaveLength(8);
+    for (const record of records) {
+      const body = record.legalFiles.map(file => file.text).join('\n');
+      expect(body, record.id).toContain('## Crates');
+      expect(body, record.id).toContain('## License texts');
+      if (record.id.includes('-linux-')) expect(body).toContain('## libdbus 1.14.4');
+      if (record.id.includes('-darwin-')) expect(body).toContain('apple-native-keyring-store');
+      if (record.id.includes('-win32-')) expect(body).toContain('windows-native-keyring-store');
+    }
   });
 
   it('a manifest generated for another lock is rejected instead of silently used', () => {

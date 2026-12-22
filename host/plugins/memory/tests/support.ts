@@ -532,13 +532,9 @@ export function createReposDouble(): VfsReposService {
     indexStates: indexStatesDouble(),
     todos: todosDouble(),
     studySpaces: new StudySpaceRepo(),
-    // Not exercised by the ordinary memory unit fixture; atomic DELETE replacement is
-    // verified with the real L11 owner in note-content-owner.test.ts, not a purge clone.
-    embeddingUnits: {
-      purgeIndexArtifactsByResource: () => {
-        throw new Error('vfs-repos double: purgeIndexArtifactsByResource is not implemented');
-      },
-    },
+    // This double has no Lance rows. Real queue writes use the owners in delete-index-purge.test.ts.
+    embeddingUnits: { purgeIndexArtifactsByResource: () => 0 },
+    embeddingDims: { refreshCountsFromSegments() {} },
   } as unknown as VfsReposService;
 }
 
@@ -735,5 +731,25 @@ export async function setupMemoryHost(options: {
       storage.dispose();
       fs.rmSync(dir, { recursive: true, force: true });
     },
+  };
+}
+
+export function toolResolver(resolveTurnStudyContext: () => import('../../chat/api.ts').StudyContextResolution) {
+  return {
+    get: (key: string) => key === 'chatRetrievalScope' ? { resolveTurnStudyContext } : undefined,
+  } as unknown as import('../../chat/api.ts').ExecutionContext['services'];
+}
+
+export function globalToolContext(sessionId: string) {
+  const study = {
+    sessionId, spaceId: null, memoryScope: 'global_only', memoryFolderId: null,
+    workspaceId: null, runtimeRootId: null, rootFolderId: null, folderIds: [],
+    spaceRootFolderPath: null, contextLabel: null, kbRestricted: false, mountedResourceIds: [],
+  } satisfies import('../../chat/api.ts').TurnStudyContext;
+  return {
+    session_id: sessionId,
+    study_context: { ...study },
+    chat_v2_db: {},
+    services: toolResolver(() => ({ kind: 'resolved', value: study })),
   };
 }

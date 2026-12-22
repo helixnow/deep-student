@@ -39,6 +39,9 @@ export interface ExamReadinessSnapshot {
   currentRetrievability: number | null;
   totalActiveItems: number;
   selectedSprintCount: number;
+  /** Actual selection, including new cards. Older snapshots only report the total. */
+  selectedByKind?: { cards: number; mistakes: number; mindmap: number };
+  selectedNewCardCount?: number;
   estimatedSprintMinutes: number;
   estimatedSprintSeconds: number;
   deferredBacklogCount: number;
@@ -49,6 +52,16 @@ export interface ExamReadinessSnapshot {
     mindmapWeakCount: number;
   };
   computedAtMs: number;
+}
+
+export function countSprintKinds(items: ReadonlyArray<Pick<SprintQueueItem, 'kind'>>) {
+  const counts = { cards: 0, mistakes: 0, mindmap: 0 };
+  for (const item of items) {
+    if (item.kind === 'fsrs_card') counts.cards += 1;
+    else if (item.kind === 'mistake_question') counts.mistakes += 1;
+    else counts.mindmap += 1;
+  }
+  return counts;
 }
 
 export interface SprintSourceAnchor {
@@ -1436,6 +1449,8 @@ export function selectExamHorizonCandidates<C extends TriageSignal>(input: ExamH
     currentRetrievability,
     totalActiveItems,
     selectedSprintCount: selectedEvaluated.length,
+    selectedNewCardCount: selectedEvaluated.length - selectedDueCount,
+    selectedByKind: countSprintKinds(selectedEvaluated.map((entry) => entry.input)),
     estimatedSprintMinutes,
     estimatedSprintSeconds,
     deferredBacklogCount,

@@ -414,6 +414,9 @@
   flex: 1 1 auto;
   min-width: 0;
   overflow-x: auto;
+}
+
+.wb-browser-tab-list:not([data-overflow='true']) {
   scrollbar-width: none;
 }
 
@@ -794,3 +797,76 @@
 }
 
 
+
+.wb-browser-excerpt {
+  color: hsl(var(--primary));
+  background: hsl(var(--primary) / 8%);
+  gap: 4px;
+}
+
+.wb-browser-excerpt-menu {
+  width: min(272px, 85vw);
+}
+
+.wb-browser-excerpt-preview {
+  padding: 8px 10px;
+  color: hsl(var(--muted-foreground));
+  line-height: 1.55;
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.wb-browser-excerpt-preview blockquote {
+  white-space: pre-wrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+  margin: 6px 0 0;
+  padding-inline-start: 8px;
+  border-inline-start: 2px solid hsl(var(--primary) / 60%);
+  color: hsl(var(--foreground));
+}
+
+.wb-browser-tab-strip .wb-browser-all-tabs {
+  pointer-events: auto;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-browser-tab-summary {
+  display: block;
+  white-space: normal;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  max-width: min(320px, 75vw);
+}
+
+.wb-browser-tab-summary small {
+  display: block;
+  color: hsl(var(--muted-foreground));
+}
+
+.wb-browser-source-hint {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 14px;
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+  background: hsl(var(--primary) / 5%);
+  border-bottom: 1px solid var(--wb-glass-border, hsl(var(--border) / 45%));
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+
+.wb-browser-source-hint strong {
+  color: hsl(var(--primary));
+  font-weight: 500;
+}
+
+.wb-browser-source-hint strong + div {
+  max-height: 4.5em;
+  overflow-y: auto;
+}

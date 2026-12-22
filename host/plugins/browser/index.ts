@@ -779,10 +779,12 @@ export default definePlugin({
       try { return await browserService.closeTab(args.sessionId, args.tabId); }
       catch (error) { return browserFail(error); }
     });
-    ctx.commands.register<{ sessionId: string; maxChars?: number | null; startIndex?: number | null }>(
-      'browser_extract_content', async args => {
+    ctx.commands.register<{ sessionId: string; maxChars?: number | null; startIndex?: number | null; selectionOnly?: boolean | null }>(
+      'browser_extract_content', async (args, call) => {
         try {
+          if (args.selectionOnly === true) assertTrustedAppUiCaller('browser_extract_content', call);
           return await browserService.extractContent(args.sessionId, {
+            ...(args.selectionOnly === true ? { selectionOnly: true } : {}),
             ...(args.maxChars != null ? { maxChars: args.maxChars } : {}),
             ...(args.startIndex != null ? { startIndex: args.startIndex } : {}),
           });

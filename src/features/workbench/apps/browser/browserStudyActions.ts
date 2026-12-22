@@ -5,14 +5,14 @@
  * 1. 笔记图片持久化：`NotesAPI.saveAsset` -> `notes_assets/...`（兼容 `.dsnote` 归档与 DOCX 讲义导出）；
  *    闪卡图片持久化：`vfsFileApi.upload` -> `vfs://<sourceId>`；
  * 2. 学习笔记落库：`saveTextAsNote` / `appendTextToNoteAndNotify`（CAS 乐观锁防覆盖）；
- * 3. 闪卡直达复习：`ankiApiAdapter.saveAnkiCards` -> `invoke('fsrs_enqueue_cards')` 两步连调
+ * 3. 闪卡直达复习：`ankiApiAdapter.saveAnkiCards` -> `queueSavedFlashcards` 两步连调
  *    + `requestFlashcardsDueRefresh()` & `emitFlashcardsChanged('browser-capture')`；
  * 4. 双向秒级回跳：注册 `namespace: 'browser'` 的 `CustomSemanticAnchor` 处理器，
  *    同视频免刷新 `videoControl({ action: 'seek', timeSec })` 瞬跳，论文/网页跳 `#:~:text=` 原位高亮，
  *    非 Workbench 壳层回退外部打开 URL。
  */
-import { invoke } from '@tauri-apps/api/core';
 import { vfsFileApi } from '@/api/vfsFileApi';
+import { queueSavedFlashcards } from '@/components/anki/utils/queueSavedFlashcard';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import {
@@ -21,7 +21,7 @@ import {
   useBrowserSessionStore,
   type BrowserTabInfo,
 } from '@/features/browser';
-import { emitFlashcardsChanged, requestFlashcardsDueRefresh } from '@/features/flashcards';
+import { emitFlashcardsChanged } from '@/features/flashcards';
 import i18n from '@/i18n';
 import { ankiApiAdapter } from '@/services/ankiApiAdapter';
 import {
@@ -42,10 +42,12 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { NotesAPI } from '@/utils/notesApi';
 import { openUrl } from '@/utils/urlOpener';
 
+import { buildBrowserWebpageAnchor, excerptHint, sourcePage, type ExcerptContext } from './browserSource';
+export { buildBrowserWebpageAnchor, buildTextFragmentHighlightUrl } from './browserSource';
+
 export const BROWSER_ANCHOR_NAMESPACE = 'browser' as const;
 
-export interface BrowserExcerptInput {
-  selectionText?: string;
+export interface BrowserExcerptInput extends ExcerptContext {
   semanticMarkdown?: string;
   rawTexList?: string[];
   imageDataUrl?: string | null;
@@ -190,56 +192,6 @@ export function buildCanonicalVideoTimestampUrl(rawUrl: string, timeSec: number)
   } catch {
     return rawUrl;
   }
-}
-
-/** 构造 W3C Text Fragment 高亮链接（`#:~:text=...`），用于论文/网页原位回跳高亮 */
-export function buildTextFragmentHighlightUrl(rawUrl: string, quoteText?: string | null): string {
-  if (!rawUrl) return '';
-  const base = rawUrl.split('#:~:text=')[0] ?? rawUrl;
-  const cleanedQuote = (quoteText ?? '')
-    .replace(/\$\$[\s\S]*?\$\$/g, ' ')
-    .replace(/\$[^$\n]+\$/g, ' ')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/[`*_#>[\]()]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleanedQuote.length < 4) return base;
-  const snippet = Array.from(cleanedQuote).slice(0, 64).join('').trim();
-  if (!snippet) return base;
-  const encoded = encodeURIComponent(snippet);
-  return base.includes('#') ? `${base}:~:text=${encoded}` : `${base}#:~:text=${encoded}`;
-}
-
-export function buildBrowserWebpageAnchor(params: {
-  pageUrl: string;
-  pageTitle?: string;
-  quoteText?: string | null;
-}): {
-  anchor: CustomSemanticAnchor;
-  anchorUri: string;
-  highlightUrl: string;
-} {
-  const safeUrl = params.pageUrl.trim() || 'https://example.com/';
-  const highlightUrl = buildTextFragmentHighlightUrl(safeUrl, params.quoteText);
-  const resourceId = `web_${fnv1a64Hex(safeUrl.split('#')[0] || safeUrl)}`;
-  const cleanTitle = params.pageTitle?.replace(/[\r\n]+/g, ' ').trim();
-  const anchor: CustomSemanticAnchor = {
-    kind: 'custom',
-    namespace: BROWSER_ANCHOR_NAMESPACE,
-    resourceId,
-    locator: highlightUrl.slice(0, 1800),
-    ...(cleanTitle ? { label: cleanTitle.slice(0, 80) } : {}),
-    params: {
-      mode: 'webpage',
-      baseUrl: safeUrl.slice(0, 240),
-      ...(params.quoteText?.trim() ? { quote: params.quoteText.trim().slice(0, 180) } : {}),
-    },
-  };
-  return {
-    anchor,
-    anchorUri: serializeSemanticAnchor(anchor),
-    highlightUrl,
-  };
 }
 
 export function buildBrowserVideoAnchor(params: {
@@ -399,8 +351,7 @@ export async function saveBrowserExcerptAsNote(
   }
 
   const { anchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
-    pageUrl: input.pageUrl,
-    pageTitle: input.pageTitle,
+    ...input,
     quoteText: bodyText,
   });
   const fallbackTitle = i18n.t('workbench:browser.excerptFallbackTitle', {
@@ -409,9 +360,9 @@ export async function saveBrowserExcerptAsNote(
   const sourceLabel = i18n.t('workbench:browser.provenanceSourceLabel', {
     defaultValue: '来源',
   });
-  const originalHighlightLabel = i18n.t('workbench:browser.openOriginalHighlight', {
-    defaultValue: '原网页定位',
-  });
+  const originalHighlightLabel = excerptHint(highlightUrl)
+    ? i18n.t('workbench:browser.openOriginalHighlight', { defaultValue: '查找原句' })
+    : i18n.t('workbench:browser.openOriginalPage', { defaultValue: '打开原网页' });
   const rawDisplayTitle = input.pageTitle?.trim() || input.pageUrl || fallbackTitle;
   const safeDisplayTitle = escapeMarkdownLinkLabel(rawDisplayTitle);
   const safeHighlightLabel = escapeMarkdownLinkLabel(originalHighlightLabel);
@@ -428,9 +379,10 @@ export async function saveBrowserExcerptAsNote(
     if (imageRef) {
       sections.push(`![${safeDisplayTitle}](${imageRef})`);
     }
-    sections.push(
-      `${sourceLabel}：[${safeDisplayTitle}](${anchorUri}) · [${safeHighlightLabel}](${highlightUrl})`,
-    );
+    if (highlightUrl) {
+      const title = anchorUri ? `[${safeDisplayTitle}](${anchorUri})` : safeDisplayTitle;
+      sections.push(`${sourceLabel}：${title} · [${safeHighlightLabel}](${highlightUrl})`);
+    }
     return sections.join('\n\n');
   };
 
@@ -496,7 +448,7 @@ export async function saveBrowserExcerptAsNote(
 
   try {
     const kernel = getAppKernel();
-    await kernel?.anchors?.upsertAnchorEdges([
+    if (anchor) await kernel?.anchors?.upsertAnchorEdges([
       {
         sourceKind: 'note',
         sourceResourceId: savedNoteId,
@@ -512,12 +464,27 @@ export async function saveBrowserExcerptAsNote(
   return { ok: true, noteId: savedNoteId };
 }
 
+export interface BrowserFlashcardResult {
+  /** Both persistence and queue confirmation succeeded. */
+  ok: boolean;
+  persisted: boolean;
+  queued: boolean;
+  cardIds?: string[];
+  savedCardIds: string[];
+  unconfirmedCardIds: string[];
+  error?: string;
+}
+
+function unsavedFlashcard(error: string): BrowserFlashcardResult {
+  return { ok: false, persisted: false, queued: false, savedCardIds: [], unconfirmedCardIds: [], error };
+}
+
 /**
  * 2. 右键划选 / 框选浮层 -> 真实两步连调 `save_anki_cards` -> `fsrs_enqueue_cards` 制作闪卡
  */
 export async function createBrowserFlashcardAndEnqueue(
   input: BrowserExcerptInput,
-): Promise<{ ok: boolean; cardIds?: string[]; error?: string }> {
+): Promise<BrowserFlashcardResult> {
   const bodyText = input.semanticMarkdown?.trim() || input.selectionText?.trim() || '';
   const parsedImage = parseCaptureImageInput(input.imageDataUrl);
 
@@ -526,7 +493,7 @@ export async function createBrowserFlashcardAndEnqueue(
       defaultValue: '未选中可制作闪卡的内容',
     });
     showGlobalNotification('warning', msg);
-    return { ok: false, error: msg };
+    return unsavedFlashcard(msg);
   }
 
   if (parsedImage.kind === 'invalid') {
@@ -538,12 +505,14 @@ export async function createBrowserFlashcardAndEnqueue(
         defaultValue: '制作闪卡失败：{{error}}',
       }),
     );
-    return { ok: false, error: errText };
+    return unsavedFlashcard(errText);
   }
 
   let persistentImageRef: string | null = null;
   const newlyUploaded = parsedImage.kind === 'data_url';
-  let cardPersisted = false;
+  let savedCardIds: string[];
+  let anchor: CustomSemanticAnchor | null;
+  let pageTitle: string;
 
   try {
     if (parsedImage.kind === 'data_url') {
@@ -552,13 +521,13 @@ export async function createBrowserFlashcardAndEnqueue(
       persistentImageRef = parsedImage.ref;
     }
 
-    const { anchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
-      pageUrl: input.pageUrl,
-      pageTitle: input.pageTitle,
+    const { anchor: sourceAnchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
+      ...input,
       quoteText: bodyText,
     });
 
-    const pageTitle =
+    anchor = sourceAnchor;
+    pageTitle =
       input.pageTitle?.replace(/[\r\n]+/g, ' ').trim() ||
       i18n.t('workbench:browser.excerptFallbackTitle', { defaultValue: '网页摘录' });
     const lines = bodyText
@@ -568,7 +537,10 @@ export async function createBrowserFlashcardAndEnqueue(
 
     let front = '';
     let back = '';
-    if (lines.length >= 2) {
+    if (bodyText.startsWith('```')) {
+      front = pageTitle;
+      back = bodyText;
+    } else if (lines.length >= 2) {
       front = lines[0];
       back = lines.slice(1).join('\n\n');
     } else if (bodyText && persistentImageRef) {
@@ -587,16 +559,10 @@ export async function createBrowserFlashcardAndEnqueue(
       back = input.pageUrl || pageTitle;
     }
 
-    const normalizedDocKey = (() => {
-      try {
-        const u = new URL(input.pageUrl);
-        return `${u.origin}${u.pathname}`;
-      } catch {
-        return input.pageUrl.split('#')[0] || input.pageUrl || 'browser_capture';
-      }
-    })();
-    const documentId = `brdoc_${fnv1a64Hex(normalizedDocKey)}`;
-    const cardSeed = `${input.pageUrl}|${bodyText.slice(0, 240)}|${persistentImageRef ?? ''}`;
+    // The host also deduplicates equal card content within a document.
+    // Keep retries idempotent without merging two distinct source passages.
+    const documentId = `brdoc_${fnv1a64Hex(highlightUrl || sourcePage(input.pageUrl) || 'browser_capture')}`;
+    const cardSeed = `${highlightUrl || input.pageUrl}|${bodyText}|${persistentImageRef ?? ''}`;
     const deterministicId = `brcard_${fnv1a64Hex(cardSeed)}`;
 
     const response = await ankiApiAdapter.saveAnkiCards({
@@ -613,8 +579,8 @@ export async function createBrowserFlashcardAndEnqueue(
             Front: front,
             Back: back,
             _source_origin: 'browser_capture',
-            _source_anchor: anchorUri,
-            SourceUrl: highlightUrl,
+            ...(anchorUri ? { _source_anchor: anchorUri } : {}),
+            ...(highlightUrl ? { SourceUrl: highlightUrl } : {}),
           },
         },
       ],
@@ -625,66 +591,20 @@ export async function createBrowserFlashcardAndEnqueue(
         note_type: 'basic',
         enable_images: Boolean(persistentImageRef),
         max_cards_per_source: 1,
+        max_cards_per_mistake: 1,
       },
     });
 
-    const savedIds = (response.savedIds ?? []).filter(Boolean);
-    const duplicatedIds = (response.duplicatedIds ?? []).filter(Boolean);
-    const mappingIds = (response.cardIdMappings ?? [])
-      .map((m) => m.persistedId)
-      .filter(Boolean);
-    const persistedIds = Array.from(new Set([...savedIds, ...duplicatedIds, ...mappingIds]));
-    if (persistedIds.length === 0) {
+    savedCardIds = [...new Set([
+      ...(response.savedIds ?? []),
+      ...(response.duplicatedIds ?? []),
+      ...(response.cardIdMappings ?? []).map(mapping => mapping.persistedId),
+    ].map(id => id?.trim()).filter(Boolean))];
+    if (savedCardIds.length === 0) {
       throw new Error(response.failed?.[0]?.error || 'save_anki_cards returned empty card IDs');
     }
-
-    // 卡片已成功落库：若后续入队异常，严禁误删已引用该图片的落库闪卡资产！
-    cardPersisted = true;
-
-    // 关键第 2 步：显式入队复习队列，确保今日待复习计数立即生效！
-    await invoke('fsrs_enqueue_cards', { ankiCardIds: persistedIds });
-    requestFlashcardsDueRefresh();
-    emitFlashcardsChanged('browser-capture');
-
-    try {
-      const kernel = getAppKernel();
-      await kernel?.anchors?.upsertAnchorEdges(
-        persistedIds.map((cardId) => ({
-          sourceKind: 'flashcard' as const,
-          sourceResourceId: cardId,
-          sourceAnchor: {
-            kind: 'custom' as const,
-            namespace: 'flashcard',
-            resourceId: cardId,
-            locator: cardId,
-            label: pageTitle.slice(0, 60),
-          },
-          sourceLabel: pageTitle.slice(0, 60),
-          targetAnchor: anchor,
-        })),
-      );
-    } catch (edgeErr) {
-      void edgeErr;
-    }
-
-    showGlobalNotification(
-      'success',
-      i18n.t('workbench:browser.flashcardSavedAndEnqueued', {
-        defaultValue: '已生成闪卡并加入今日待复习队列',
-      }),
-      undefined,
-      {
-        action: {
-          label: i18n.t('workbench:apps.flashcards', { defaultValue: '闪卡' }),
-          onClick: () => {
-            launchWorkbenchApp({ typeId: 'flashcards', reason: 'api' });
-          },
-        },
-      },
-    );
-    return { ok: true, cardIds: persistedIds };
   } catch (err: unknown) {
-    if (newlyUploaded && !cardPersisted) {
+    if (newlyUploaded) {
       cleanupUploadedVfsImage(persistentImageRef);
     }
     const errText = getErrorMessage(err);
@@ -695,8 +615,51 @@ export async function createBrowserFlashcardAndEnqueue(
         defaultValue: '制作闪卡失败：{{error}}',
       }),
     );
-    return { ok: false, error: errText };
+    return unsavedFlashcard(errText);
   }
+
+  emitFlashcardsChanged('browser-capture');
+  try {
+    const kernel = getAppKernel();
+    if (anchor) await kernel?.anchors?.upsertAnchorEdges(
+      savedCardIds.map((cardId) => ({
+        sourceKind: 'flashcard' as const,
+        sourceResourceId: cardId,
+        sourceAnchor: {
+          kind: 'custom' as const,
+          namespace: 'flashcard',
+          resourceId: cardId,
+          locator: cardId,
+          label: pageTitle.slice(0, 60),
+        },
+        sourceLabel: pageTitle.slice(0, 60),
+        targetAnchor: anchor,
+      })),
+    );
+  } catch (edgeErr) {
+    void edgeErr;
+  }
+
+  const { unconfirmedCardIds } = await queueSavedFlashcards(savedCardIds, undefined, (replaceKey) => {
+    showGlobalNotification(
+      'success',
+      i18n.t('workbench:browser.flashcardSavedAndEnqueued', {
+        defaultValue: '已生成闪卡并加入今日待复习队列',
+      }),
+      undefined,
+      {
+        replaceKey,
+        action: {
+          label: i18n.t('workbench:apps.flashcards', { defaultValue: '闪卡' }),
+          onClick: () => {
+            launchWorkbenchApp({ typeId: 'flashcards', reason: 'api' });
+          },
+        },
+      },
+    );
+  });
+  const queued = unconfirmedCardIds.length === 0;
+  return { ok: queued, persisted: true, queued, cardIds: savedCardIds, savedCardIds, unconfirmedCardIds };
 }
 
 interface QueuedLessonBatchState {
@@ -977,7 +940,7 @@ export async function executeBrowserAnchorReveal(
   if (anchor.namespace !== BROWSER_ANCHOR_NAMESPACE) return false;
   const mode = anchor.params?.mode === 'video' ? 'video' : 'webpage';
   const targetUrl = anchor.locator.trim();
-  if (!/^https?:\/\//i.test(targetUrl) || options?.signal?.aborted) return false;
+  if (!sourcePage(targetUrl) || options?.signal?.aborted) return false;
   const baseUrl = anchor.params?.baseUrl?.trim() || targetUrl;
   const rawTime = anchor.params?.timeSec != null ? Number(anchor.params.timeSec) : Number.NaN;
   const timeSec = Number.isFinite(rawTime) && rawTime >= 0 ? rawTime : undefined;
@@ -1050,7 +1013,25 @@ export async function executeBrowserAnchorReveal(
     if (useBrowserSessionStore.getState().pendingAnchorReveal === pending) store.setPendingAnchorReveal(null);
     return false;
   }
-  return !options?.signal?.aborted;
+  if (options?.signal?.aborted) return false;
+  if (mode === 'webpage') {
+    const live = useBrowserSessionStore.getState();
+    if (live.lastError) return false;
+    // Navigation alone cannot confirm a highlight. Keep the expected quote
+    // available beside that page even when the original has been edited.
+    if (sourcePage(live.currentUrl) === sourcePage(targetUrl)) {
+      live.setPendingAnchorReveal({
+        mode, url: targetUrl, createdAt: Date.now(),
+        quote: excerptHint(targetUrl) || anchor.params?.quote,
+        highlightUrl: excerptHint(targetUrl) ? targetUrl : undefined,
+      });
+    } else {
+      showGlobalNotification('warning', i18n.t('workbench:browser.pageOnlyHint', {
+        defaultValue: '仅保留网页地址，无法定位原句。',
+      }));
+    }
+  }
+  return true;
 }
 
 let fallbackHandlerRegistered = false;

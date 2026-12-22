@@ -62,6 +62,7 @@ import {
   type ViewMode,
 } from './exam/ExamViewPrimitives';
 import { useExamPracticeTimers } from './exam/useExamPracticeTimers';
+import { usePracticeViewportHandoff, type SavedPractice } from '@/components/practice/practiceViewportHandoff';
 import { useExamDraftGuard } from './exam/useExamDraftGuard';
 import { useExamQbankControlBridge } from './exam/useExamQbankControlBridge';
 import { useExamAuthoringDrafts } from './exam/useExamAuthoringDrafts';
@@ -98,6 +99,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   readOnly = false,
   isActive,
   focusScopeId,
+  hostWindowId,
   onSaveStateChange,
 }) => {
   // 'review' 需显式加入：secondaryTabs 与退出确认使用 review:* 文案，
@@ -110,6 +112,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   );
 
   const sessionId = node.id;
+  const viewportScope = JSON.stringify([hostWindowId ?? null, focusScopeId ?? null, sessionId]);
   // 视口级移动判断保留给移动壳顶栏 / Android 硬件返回键；面板内部紧凑排版优先按容器实宽判断
   const isViewportMobile = useIsMobile();
   const { isSmallScreen: isSmallContainer, isCompact: isCompactContainer } = useBreakpoint();
@@ -142,7 +145,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   const hasQuestions = questions.length > 0;
   const [gradingMode, setGradingMode] = useState<GradingMode>('on_submit');
   const [batchRequest, setBatchRequest] = useState<CreatePracticeRequest | null>(null);
-  const [batchRecord, setBatchRecord] = useState<{ id: string; submitted: boolean } | null>(null);
+  const [batchRecord, setBatchRecord] = useState<{ id: string; submitted: boolean; ready?: Promise<boolean> } | null>(null);
   const batchFlushRef = useRef<(() => Promise<void>) | null>(null);
   const batchNavigateRef = useRef<((target: number | string) => Promise<void>) | null>(null);
   const setBatchNavigate = useCallback((fn: ((target: number | string) => Promise<void>) | null) => { batchNavigateRef.current = fn; }, []);
@@ -235,6 +238,18 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     return () => { latestSessionScopeRef.current = null; };
   }, [sessionScope]);
 
+  const restorePractice = useCallback((saved: SavedPractice) => {
+    if (peekPendingExamQuestionFocus(sessionId)) return;
+    setBatchRecord({ ...saved, submitted: false });
+    setViewMode('practice');
+  }, [sessionId]);
+  const cancelViewportHandoff = usePracticeViewportHandoff(
+    viewportScope,
+    isActive,
+    readOnly || viewMode !== 'list' || !!batchRequest || !!batchRecord,
+    restorePractice,
+  );
+
   // 视图切换走 transition：懒加载 chunk 未就绪时保持当前视图渲染，
   // 避免整个内容区退化为 Suspense fallback 的闪烁
   const switchViewMode = useCallback((mode: ViewMode) => {
@@ -285,6 +300,50 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     switchViewMode,
   });
 
+  // 高级模式题目过滤：根据 session 的 question_ids 过滤出子集
+  const practiceQuestions = useMemo(() => {
+    const orderQuestionsByIds = (questionIds: string[]) => {
+      const questionMap = new Map(questions.map((question) => [question.id, question]));
+      return questionIds
+        .map((questionId) => questionMap.get(questionId))
+        .filter((question): question is Question => Boolean(question));
+    };
+
+    if (practiceMode === 'sequential' && groupPracticeIds) return orderQuestionsByIds(groupPracticeIds);
+    switch (practiceMode) {
+      case 'mock_exam': {
+        return orderQuestionsByIds(activeMockExamSession?.question_ids || []);
+      }
+      case 'timed': {
+        return orderQuestionsByIds(activeTimedSession?.question_ids || []);
+      }
+      case 'daily': {
+        return orderQuestionsByIds(activeDailyPractice?.question_ids || []);
+      }
+      case 'paper': {
+        return orderQuestionsByIds(activeGeneratedPaper?.questions?.map((question) => question.id) || []);
+      }
+      case 'by_tag': {
+        if (!selectedTag) return [];
+        if (selectedTag === '__untagged__') {
+          return questions.filter((question) => !question.tags || question.tags.length === 0);
+        }
+        return questions.filter((question) => question.tags?.includes(selectedTag));
+      }
+      default:
+        return questions;
+    }
+  }, [practiceMode, groupPracticeIds, questions, selectedTag, activeMockExamSession, activeTimedSession, activeDailyPractice, activeGeneratedPaper]);
+
+  // 高级模式下 currentIndex 需要映射到过滤后的子集
+  const practiceCurrentIndex = useMemo(() => {
+    if (practiceQuestions === questions) return currentIndex;
+    const currentQ = questions[currentIndex];
+    if (!currentQ) return 0;
+    const idx = practiceQuestions.findIndex(q => q.id === currentQ.id);
+    return idx >= 0 ? idx : 0;
+  }, [practiceQuestions, questions, currentIndex]);
+
   const {
     draftStateRef,
     pendingReviewExitView,
@@ -302,6 +361,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     cancelDiscardDraft,
   } = useExamDraftGuard({
     sessionId,
+    sourceQuestionId: viewMode === 'practice' ? practiceQuestions[practiceCurrentIndex]?.id ?? null : null,
     viewMode,
     switchViewMode,
     gradingMode,
@@ -334,6 +394,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     if (isLoading || questions.length === 0) return;
     const pending = peekPendingExamQuestionFocus(sessionId);
     if (!pending) return;
+    cancelViewportHandoff();
     const targetIndex = questions.findIndex((question) => question.id === pending.questionId);
     clearPendingExamQuestionFocus(sessionId, pending.questionId);
     if (targetIndex < 0) {
@@ -345,7 +406,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       else navigate(targetIndex);
       pending.acknowledge?.(true);
     });
-  }, [isLoading, navigate, questions, requestViewMode, sessionId]);
+  }, [cancelViewportHandoff, isLoading, navigate, questions, requestViewMode, sessionId]);
 
   // 管理视图筛选（搜索逐键触发大列表过滤）降级为 transition，保持输入流畅
   const handleFilterChange = useCallback((filters: ManageFilters) => {
@@ -356,6 +417,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
 
   // 会话切换：重置上一会话的 UI 状态，防止旧会话的详情/错误/弹窗/筛选串到新会话（快速切换场景）
   useEffect(() => {
+    if (latestSessionIdRef.current === sessionId) return;
     latestSessionIdRef.current = sessionId;
     setSessionDetail(null);
     setSessionDetailError(null);
@@ -677,41 +739,6 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     });
   }, [questions, manageFilters]);
 
-  // 高级模式题目过滤：根据 session 的 question_ids 过滤出子集
-  const practiceQuestions = useMemo(() => {
-    const orderQuestionsByIds = (questionIds: string[]) => {
-      const questionMap = new Map(questions.map((question) => [question.id, question]));
-      return questionIds
-        .map((questionId) => questionMap.get(questionId))
-        .filter((question): question is Question => Boolean(question));
-    };
-
-    if (practiceMode === 'sequential' && groupPracticeIds) return orderQuestionsByIds(groupPracticeIds);
-    switch (practiceMode) {
-      case 'mock_exam': {
-        return orderQuestionsByIds(activeMockExamSession?.question_ids || []);
-      }
-      case 'timed': {
-        return orderQuestionsByIds(activeTimedSession?.question_ids || []);
-      }
-      case 'daily': {
-        return orderQuestionsByIds(activeDailyPractice?.question_ids || []);
-      }
-      case 'paper': {
-        return orderQuestionsByIds(activeGeneratedPaper?.questions?.map((question) => question.id) || []);
-      }
-      case 'by_tag': {
-        if (!selectedTag) return [];
-        if (selectedTag === '__untagged__') {
-          return questions.filter((question) => !question.tags || question.tags.length === 0);
-        }
-        return questions.filter((question) => question.tags?.includes(selectedTag));
-      }
-      default:
-        return questions;
-    }
-  }, [practiceMode, groupPracticeIds, questions, selectedTag, activeMockExamSession, activeTimedSession, activeDailyPractice, activeGeneratedPaper]);
-
   const examTitle = sessionDetail?.summary?.exam_name?.trim() || node.name?.trim();
 
   useEffect(() => {
@@ -757,15 +784,6 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     });
     return ids;
   }, [questions]);
-
-  // 高级模式下 currentIndex 需要映射到过滤后的子集
-  const practiceCurrentIndex = useMemo(() => {
-    if (practiceQuestions === questions) return currentIndex;
-    const currentQ = questions[currentIndex];
-    if (!currentQ) return 0;
-    const idx = practiceQuestions.findIndex(q => q.id === currentQ.id);
-    return idx >= 0 ? idx : 0;
-  }, [practiceQuestions, questions, currentIndex]);
 
   // 将过滤子集的 index 映射回全量 questions 的 index
   const handlePracticeNavigate = useCallback((index: number) => {
@@ -1482,7 +1500,11 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   return (
     <div
       ref={agentFlashRootRef}
-      onPointerDownCapture={handleRootPointerDownCapture}
+      onPointerDownCapture={event => {
+        cancelViewportHandoff();
+        handleRootPointerDownCapture(event);
+      }}
+      onKeyDownCapture={cancelViewportHandoff}
       onDragStart={handleRootDragStart}
       className="@container/exam-content relative flex h-full min-h-0 w-full min-w-0 max-w-full flex-col overflow-x-hidden overflow-y-hidden bg-background"
     >
@@ -1529,10 +1551,10 @@ const ExamContentView: React.FC<ContentViewProps> = ({
         pendingReviewExitView={pendingReviewExitView}
         onCancelReviewExit={cancelReviewExit}
         onConfirmReviewExit={confirmReviewExit}
-        pendingPracticeExitView={pendingPracticeExitView}
+        pendingPracticeExitView={isActive === false ? null : pendingPracticeExitView}
         onCancelPracticeExit={cancelPracticeExit}
         onConfirmPracticeExit={confirmPracticeExit}
-        pendingDraftNavigation={pendingDraftNavigation}
+        pendingDraftNavigation={isActive === false ? null : pendingDraftNavigation}
         onCancelDiscardDraft={cancelDiscardDraft}
         onConfirmDiscardDraft={confirmDiscardDraft}
         activeGenerationTask={activeGenerationTask}
@@ -1577,6 +1599,8 @@ const ExamContentView: React.FC<ContentViewProps> = ({
               batchRequest || batchRecord ? (
                 <BatchPracticeWorkspace
                   key={batchRequest?.id ?? batchRecord?.id}
+                  viewportScope={viewportScope}
+                  resumeReady={batchRecord?.ready}
                   readOnly={readOnly}
                   request={batchRequest ?? undefined}
                   practiceId={batchRecord?.id}
@@ -1759,6 +1783,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
                 onUpdateUserNote={readOnly ? undefined : handleUpdateUserNote}
                 onDeleteQuestion={readOnly ? undefined : handleDeleteQuestion}
                 onBack={handleBackToLauncher}
+                navigationPending={!!pendingDraftNavigation || !!pendingPracticeExitView}
                 onDraftDirtyChange={handlePracticeDraftDirtyChange}
                 onDraftNavigationRequested={requestPracticeNavigate}
               />

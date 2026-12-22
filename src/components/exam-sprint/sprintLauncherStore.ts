@@ -109,7 +109,7 @@ export async function refreshSprintReadiness(override?: {
     rootFolderId: targetRootFolderId,
     defaultDeckId: targetDeckId,
     loadingReadiness: true,
-    ...(targetSpaceId !== state.spaceId || targetRootFolderId !== state.rootFolderId
+    ...(targetSpaceId !== state.spaceId || targetRootFolderId !== state.rootFolderId || targetDeckId !== state.defaultDeckId
       ? { readiness: null, config: null } : {}),
   });
 
@@ -120,12 +120,13 @@ export async function refreshSprintReadiness(override?: {
         rootFolderId: targetRootFolderId,
         defaultDeckIdOverride: targetDeckId,
       }),
-      fetchExamHorizonConfig(targetSpaceId),
+      fetchExamHorizonConfig(targetSpaceId, true).catch(() => null),
     ]);
     if (reqId !== requestCounter) return readiness;
     setState({
       readiness,
       config,
+      configUnavailable: !config,
       loadingReadiness: false,
     });
     return readiness;
@@ -342,6 +343,7 @@ export function setSprintReadinessForTest(
   setState({
     readiness,
     config,
+    configUnavailable: false,
     spaceId: readiness?.spaceId ?? config?.spaceId ?? state.spaceId,
     loadingReadiness: false,
   });

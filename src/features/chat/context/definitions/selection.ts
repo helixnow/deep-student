@@ -90,7 +90,9 @@ export const selectionDefinition: ContextTypeDefinition = {
     // PDF 选区：给出页码引用标记。没有它时模型只会套用 [知识库-N]，而这一轮并没有
     // 知识库来源，渲染出来是点了没反应的死徽章
     const pdfSourceId = source?.sourceId ?? resource.sourceId;
-    const page = locator?.match(/^page:(\d+)/)?.[1];
+    // Page bundles carry one marker per heading. A single cite would incorrectly attribute
+    // every passage in the bundle to the first page.
+    const page = locator?.match(/^page:(\d+)$/)?.[1];
     if (source?.kind === 'pdf' && pdfSourceId && page) {
       attrs.cite = `[PDF@${pdfSourceId}:${page}]`;
     }

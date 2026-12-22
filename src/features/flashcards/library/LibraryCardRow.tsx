@@ -4,6 +4,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import {
   ArrowCounterClockwise,
   ArrowSquareOut,
@@ -247,16 +248,32 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   const sourceSessionId = sourceRef ? null : (card.sourceSessionId?.trim() || legacySessionId);
   const sourceTexts = useMemo(() => cardMediaSourceTexts(card), [card]);
   const sourceTarget = useMemo(() => resolveCardSource(card, sourceTexts), [card, sourceTexts]);
+  const openSource = async (target: NonNullable<typeof sourceTarget>) => {
+    try {
+      await openCardSourceTarget(target, 'flashcards-library');
+    } catch {
+      showGlobalNotification('warning', translate('session.sourceFailed'));
+    }
+  };
   const mediaSource = useMemo(() => resolveCardMediaSource(card, sourceTexts), [card, sourceTexts]);
-  const underlyingAnchors = useMemo(
-    () => resolveCardUnderlyingAnchors(card, sourceTexts),
-    [card, sourceTexts],
-  );
+  const { primaryLocator, underlyingAnchors } = useMemo(() => {
+    const anchors = resolveCardUnderlyingAnchors(card, sourceTexts, true);
+    const primary = sourceTarget?.kind === 'anchor'
+      ? anchors.find(anchor => anchor.anchorUri === sourceTarget.anchorUri)
+      : undefined;
+    return {
+      primaryLocator: primary?.locatorLabel,
+      underlyingAnchors: anchors.filter(anchor => anchor !== primary).map(anchor => ({
+        ...anchor,
+        locatorLabel: anchor.locatorLabel || translate('session.sourceKind.' + anchor.kind),
+      })),
+    };
+  }, [card, sourceTexts, sourceTarget, translate]);
   const sourceOrigin = card.extra_fields?._source_origin ?? card.fields?._source_origin ?? null;
-  const sourceKey = sourceRef
-    ? (sourceRef.kind === 'note' ? 'library.source.note' : 'library.source.resource')
-    : sourceTarget?.kind === 'anchor'
-      ? (sourceTarget.anchorUri.startsWith('ds-anchor://v1/note/') ? 'library.source.note' : 'library.source.resource')
+  const sourceKey = sourceTarget?.kind === 'anchor'
+    ? (sourceTarget.anchorUri.startsWith('ds-anchor://v1/note/') ? 'library.source.note' : 'library.source.resource')
+    : sourceRef
+      ? (sourceRef.kind === 'note' ? 'library.source.note' : 'library.source.resource')
       : sourceSessionId ? 'library.source.chat'
         : sourceLabelKey(card.sourceType, sourceOrigin) ?? (mediaSource ? 'library.source.resource' : null);
   const relativeDue = card.enqueued && !card.suspended
@@ -766,10 +783,11 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                             variant="ghost"
                             size="sm"
                             className="!h-auto !min-h-0 !min-w-0 !border-0 !bg-transparent !px-1 !py-0 gap-0.5 text-xs font-normal text-primary hover:underline"
-                            onClick={() => void openCardSourceTarget(sourceTarget, 'flashcards-library')}
+                            onClick={() => void openSource(sourceTarget)}
                           >
                             <ArrowSquareOut size={11} aria-hidden="true" />
-                            {translate('library.viewSource')}
+                            {translate(sourceKey === 'library.source.note' ? 'session.backToNote' : 'library.viewSource')}
+                            {primaryLocator && sourceKey !== 'library.source.note' ? ' · ' + primaryLocator : ''}
                           </DsButton>
                         ) : null}
                         {mediaSource ? (
@@ -795,16 +813,9 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                             className="!h-auto !min-h-0 !min-w-0 !border-0 !bg-transparent !px-1 !py-0 gap-0.5 text-xs font-normal text-primary hover:underline tabular-nums"
                             aria-label={`${translate('library.viewSource')} ${anchor.locatorLabel}`}
                             title={anchor.locatorLabel}
-                            onClick={() =>
-                              void openCardSourceTarget(
-                                {
-                                  kind: 'anchor',
-                                  anchorUri: anchor.anchorUri,
-                                  locatorLabel: anchor.locatorLabel,
-                                },
-                                'flashcards-library',
-                              )
-                            }
+                            onClick={() => void openSource({
+                              kind: 'anchor', anchorUri: anchor.anchorUri, locatorLabel: anchor.locatorLabel,
+                            })}
                           >
                             <ArrowSquareOut size={11} aria-hidden="true" />
                             {anchor.locatorLabel}

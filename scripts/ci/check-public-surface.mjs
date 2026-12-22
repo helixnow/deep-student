@@ -42,6 +42,7 @@ export const ALLOWED_ROOT_FILES = new Set([
   '.stylelintignore',
   '.stylelintrc.json',
   'ACKNOWLEDGMENTS.md',
+  'AGENTS.md',
   'CHANGELOG.md',
   'LICENSE',
   'README.md',
@@ -375,7 +376,8 @@ export function auditPublicSurface({
       }
     }
 
-    if (FORBIDDEN_BASENAME_SHA256.has(sha256Lower(base)) || FORBIDDEN_BASENAME_RE.test(base)) {
+    // Only the root contributor guide is public. Keep scanning its contents below.
+    if (file !== 'AGENTS.md' && (FORBIDDEN_BASENAME_SHA256.has(sha256Lower(base)) || FORBIDDEN_BASENAME_RE.test(base))) {
       errors.push(`[internal-artifact] "${file}" matches forbidden internal/migration artifact pattern`);
     }
 

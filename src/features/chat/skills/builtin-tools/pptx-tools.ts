@@ -59,6 +59,8 @@ export const pptxToolsSkill: SkillDefinition = {
 
 ## pptx_create spec 格式说明
 
+生成前按原始数据核对每列的表头、单位和数值，逐项复算比较、合计与占比。生成后用原始数据复核各页标题、要点和数据表，发现不符就更正并重新生成。
+
 spec 是一个 JSON 对象，包含 title 和 slides 数组：
 \`\`\`json
 {
@@ -75,7 +77,9 @@ spec 是一个 JSON 对象，包含 title 和 slides 数组：
 支持的幻灯片类型：
 - **title**: 标题页（title + subtitle）
 - **content**: 内容页（title + bullets 要点列表）
-- **table**: 表格页（title + headers + rows）
+- **table**: 表格页（title + headers + rows，单元格支持字符串、数字、布尔值，null 留空）
+
+长表格会按完整数据行分页，续页重复标题和表头。按 layout_review.page_count 报告实际页数，未返回时可用 pptx_get_metadata 查询。仅检查了 sample.page 标记的抽样页。单行过长或列过多时请先按内容拆分。
 - **blank**: 空白页（仅 title）
 `,
   embeddedTools: [
@@ -183,7 +187,11 @@ spec 是一个 JSON 对象，包含 title 和 slides 数组：
       name: 'builtin-pptx_create',
       description:
         '从 JSON spec 生成格式化 PPTX（标题页/内容页/表格页/空白页），默认存学习资源，也可写入已授权 workspace。' +
-        '返回 TaskObjectHandle；workspace 输出附带可撤销的 mutation receipt/change set。',
+        '返回 TaskObjectHandle。workspace 输出附带可撤销的 mutation receipt/change set。' +
+        '生成前按原始数据逐列核对数值与单位，逐项复算比较、合计及占比，再写各页结论。生成后回查原值，核对标题和要点的判断与大小方向。' +
+        '长表按整行自动分页并重复标题与表头。用 layout_review.page_count 报告实际页数，缺失时可用 pptx_get_metadata 查询。' +
+        '读取 layout_review 的抽样范围、缺失字体和问题。有图时检查文字和表格是否截断、遮挡或越界。发现矛盾时以原始数据纠正 spec 并重新生成。' +
+        '交付时分别说明各列数值与结论、实际目检的幻灯片页码。未见图片不得声称目检，版面报告不能证明内容正确。',
       inputSchema: {
         type: 'object',
         properties: {

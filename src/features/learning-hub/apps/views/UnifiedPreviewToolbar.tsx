@@ -171,165 +171,196 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
   // 是否显示字号控制
   const showFontControl = supportsFontControl(previewType) && onFontChange;
 
+  const showSlides = previewType === 'pptx' && slideNav && slideNav.total > 0;
+  const hasSecondaryControls = Boolean(showFontControl || showSlides);
+  const fontPercentText = formatPercent(fontScale);
+  const fontLabel = t('learningHub:previewToolbar.currentFont', { value: fontPercentText });
   const zoomIsDefault = isSameScale(zoomScale, 1);
   const fontIsDefault = isSameScale(fontScale, 1);
   const zoomPercentText = formatPercent(zoomScale);
 
   return (
     <div
-      className={`modern-viewer-toolbar modern-viewer-toolbar--glass [@media(pointer:coarse)]:[&_button]:min-h-11 [@media(pointer:coarse)]:[&_button]:min-w-11 ${className}`}
+      className={`modern-viewer-toolbar modern-viewer-toolbar--glass modern-viewer-toolbar-unified ${className}`}
       role="toolbar"
       aria-label={t('learningHub:officePreview.toolbarLabel')}
     >
-      {/* 缩放控制区域 */}
-      <div className="modern-viewer-toolbar-group" role="group" aria-label={t('learningHub:previewToolbar.zoomMenu')}>
-        <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleZoomOut} disabled={zoomScale <= ZOOM_MIN} title={withShortcut(t('learningHub:previewToolbar.zoomOut'), ' −')} aria-label={t('learningHub:previewToolbar.zoomOut')}>
-          <MagnifyingGlassMinus size={16} />
-        </DsButton>
+      <div className="modern-viewer-toolbar-inner">
+        {/* 缩放控制区域 */}
+        <div
+          className={`modern-viewer-toolbar-group ${hasSecondaryControls ? 'modern-viewer-zoom-collapsible' : ''}`}
+          role="group"
+          aria-label={t('learningHub:previewToolbar.zoomMenu')}
+        >
+          <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleZoomOut} disabled={zoomScale <= ZOOM_MIN} title={withShortcut(t('learningHub:previewToolbar.zoomOut'), ' −')} aria-label={t('learningHub:previewToolbar.zoomOut')}>
+            <MagnifyingGlassMinus size={16} />
+          </DsButton>
 
-        {/* 缩放百分比 = 预设档位菜单触发器 */}
-        <AppMenu mode="dropdown">
-          <AppMenuTrigger
-            className="modern-viewer-zoom-trigger"
-            title={t('learningHub:previewToolbar.zoomMenu')}
-            aria-label={t('learningHub:previewToolbar.currentZoom', { value: zoomPercentText })}
-          >
-            <span aria-live="polite">{zoomPercentText}</span>
-            <CaretUp size={10} className="modern-viewer-zoom-trigger-caret" aria-hidden="true" />
-          </AppMenuTrigger>
-          <AppMenuContent align="center" width={168}>
-            <AppMenuLabel>{t('learningHub:previewToolbar.zoomMenu')}</AppMenuLabel>
-            {ZOOM_PRESETS.map((preset) => (
-              <AppMenuItem
-                key={preset}
-                checked={isSameScale(zoomScale, preset)}
-                shortcut={preset === 1 ? `${MOD_KEY_LABEL} 0` : undefined}
-                aria-label={t('learningHub:previewToolbar.zoomTo', { value: formatPercent(preset) })}
-                onClick={() => onZoomChange(preset)}
-              >
-                <span className="tabular-nums">{formatPercent(preset)}</span>
+          {/* 缩放百分比 = 预设档位菜单触发器 */}
+          <AppMenu mode="dropdown">
+            <AppMenuTrigger
+              className="modern-viewer-zoom-trigger"
+              title={t('learningHub:previewToolbar.zoomMenu')}
+              aria-label={t('learningHub:previewToolbar.currentZoom', { value: zoomPercentText })}
+            >
+              <span aria-live="polite">{zoomPercentText}</span>
+              <CaretUp size={10} className="modern-viewer-zoom-trigger-caret" aria-hidden="true" />
+            </AppMenuTrigger>
+            <AppMenuContent align="center" width={168} collisionPadding={16}>
+              <AppMenuLabel>{t('learningHub:previewToolbar.zoomMenu')}</AppMenuLabel>
+              {hasSecondaryControls && (
+                <>
+                  <AppMenuItem onClick={handleZoomOut} disabled={zoomScale <= ZOOM_MIN}>
+                    {t('learningHub:previewToolbar.zoomOut')}
+                  </AppMenuItem>
+                  <AppMenuItem onClick={handleZoomIn} disabled={zoomScale >= ZOOM_MAX}>
+                    {t('learningHub:previewToolbar.zoomIn')}
+                  </AppMenuItem>
+                  <AppMenuSeparator />
+                </>
+              )}
+              {ZOOM_PRESETS.map((preset) => (
+                <AppMenuItem
+                  key={preset}
+                  checked={isSameScale(zoomScale, preset)}
+                  shortcut={preset === 1 ? `${MOD_KEY_LABEL} 0` : undefined}
+                  aria-label={t('learningHub:previewToolbar.zoomTo', { value: formatPercent(preset) })}
+                  onClick={() => onZoomChange(preset)}
+                >
+                  <span className="tabular-nums">{formatPercent(preset)}</span>
+                </AppMenuItem>
+              ))}
+              <AppMenuSeparator />
+              <AppMenuItem disabled={zoomIsDefault} onClick={onZoomReset}>
+                {t('learningHub:previewToolbar.resetDefault')}
               </AppMenuItem>
-            ))}
-            <AppMenuSeparator />
-            <AppMenuItem disabled={zoomIsDefault} onClick={onZoomReset}>
-              {t('learningHub:previewToolbar.resetDefault')}
-            </AppMenuItem>
-          </AppMenuContent>
-        </AppMenu>
+            </AppMenuContent>
+          </AppMenu>
 
-        <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleZoomIn} disabled={zoomScale >= ZOOM_MAX} title={withShortcut(t('learningHub:previewToolbar.zoomIn'), ' +')} aria-label={t('learningHub:previewToolbar.zoomIn')}>
-          <MagnifyingGlassPlus size={16} />
-        </DsButton>
+          <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleZoomIn} disabled={zoomScale >= ZOOM_MAX} title={withShortcut(t('learningHub:previewToolbar.zoomIn'), ' +')} aria-label={t('learningHub:previewToolbar.zoomIn')}>
+            <MagnifyingGlassPlus size={16} />
+          </DsButton>
 
-        {/* 📱 <md 隐藏独立重置按钮：同一操作已收纳在缩放档位菜单的「恢复默认缩放」，
-            窄屏（375-430px）上省出 ~44px，让 docx/xlsx 的缩放+字号双分组不再溢出 */}
-        <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button max-md:hidden" onClick={onZoomReset} disabled={zoomIsDefault} title={withShortcut(t('learningHub:previewToolbar.resetZoom'), ' 0')} aria-label={t('learningHub:previewToolbar.resetZoom')}>
-          <ArrowCounterClockwise size={14} />
-        </DsButton>
-      </div>
+          <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button modern-viewer-reset" onClick={onZoomReset} disabled={zoomIsDefault} title={withShortcut(t('learningHub:previewToolbar.resetZoom'), ' 0')} aria-label={t('learningHub:previewToolbar.resetZoom')}>
+            <ArrowCounterClockwise size={14} />
+          </DsButton>
+        </div>
 
-      {/* 幻灯片页码控制区域（仅 pptx） */}
-      {previewType === 'pptx' && slideNav && slideNav.total > 0 && (
-        <>
-          <div className="modern-viewer-divider" />
+        {/* 幻灯片页码控制区域（仅 pptx） */}
+        {showSlides && (
+          <>
+            <div className="modern-viewer-divider" />
 
-          <div className="modern-viewer-toolbar-group" role="group" aria-label={t('learningHub:previewToolbar.slideNavGroup')}>
-            {slideNav.onToggleThumbnails && (
+            <div className="modern-viewer-toolbar-group" role="group" aria-label={t('learningHub:previewToolbar.slideNavGroup')}>
+              {slideNav.onToggleThumbnails && (
+                <DsButton
+                  variant="ghost"
+                  size="icon"
+                  iconOnly
+                  className={`modern-viewer-icon-button ${slideNav.thumbnailsOpen ? 'bg-accent text-accent-foreground' : ''}`}
+                  onClick={slideNav.onToggleThumbnails}
+                  aria-expanded={Boolean(slideNav.thumbnailsOpen)}
+                  title={t('learningHub:previewToolbar.toggleThumbnails')}
+                  aria-label={t('learningHub:previewToolbar.toggleThumbnails')}
+                >
+                  <SidebarSimple size={16} />
+                </DsButton>
+              )}
+              <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={() => slideNav.navigateTo(Math.max(0, slideNav.current - 1))} disabled={slideNav.current === 0} title={t('learningHub:previewToolbar.prevSlide')} aria-label={t('learningHub:previewToolbar.prevSlide')}>
+                <CaretLeft size={16} />
+              </DsButton>
+
+              <span
+                className="modern-viewer-zoom-readout"
+                aria-live="polite"
+                aria-label={t('learningHub:docPreview.slideNav', { current: slideNav.current + 1, total: slideNav.total })}
+              >
+                <span className="modern-viewer-slide-full">
+                  {t('learningHub:docPreview.slideNav', { current: slideNav.current + 1, total: slideNav.total })}
+                </span>
+                <span className="modern-viewer-slide-compact tabular-nums" aria-hidden="true">
+                  {slideNav.current + 1} / {slideNav.total}
+                </span>
+              </span>
+
+              <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={() => slideNav.navigateTo(Math.min(slideNav.total - 1, slideNav.current + 1))} disabled={slideNav.current === slideNav.total - 1} title={t('learningHub:previewToolbar.nextSlide')} aria-label={t('learningHub:previewToolbar.nextSlide')}>
+                <CaretRight size={16} />
+              </DsButton>
+            </div>
+          </>
+        )}
+
+        {/* 字号控制区域（仅 docx/xlsx） */}
+        {showFontControl && (
+          <>
+            <div className="modern-viewer-divider" />
+
+            <div className="modern-viewer-toolbar-group" role="group" aria-label={t('learningHub:previewToolbar.fontGroup')}>
+              <TextT size={14} className="text-muted-foreground" aria-hidden="true" />
+
+              <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleFontDecrease} disabled={fontScale <= FONT_MIN} title={t('learningHub:previewToolbar.fontDecrease')} aria-label={t('learningHub:previewToolbar.fontDecrease')}>
+                <Minus size={14} />
+              </DsButton>
+
+              {onFontReset ? (
+                <AppMenu mode="dropdown">
+                  <AppMenuTrigger
+                    className="modern-viewer-zoom-trigger"
+                    title={t('learningHub:previewToolbar.fontGroup')}
+                    aria-label={fontLabel}
+                  >
+                    <span aria-live="polite">{fontPercentText}</span>
+                    <CaretUp size={10} className="modern-viewer-zoom-trigger-caret" aria-hidden="true" />
+                  </AppMenuTrigger>
+                  <AppMenuContent align="center" width={168} collisionPadding={16}>
+                    <AppMenuLabel>{t('learningHub:previewToolbar.fontGroup')}</AppMenuLabel>
+                    <AppMenuItem disabled={fontIsDefault} onClick={onFontReset}>
+                      {t('learningHub:previewToolbar.resetFont')}
+                    </AppMenuItem>
+                  </AppMenuContent>
+                </AppMenu>
+              ) : (
+                <span className="modern-viewer-zoom-readout" title={fontLabel} aria-label={fontLabel} aria-live="polite">
+                  {fontPercentText}
+                </span>
+              )}
+
+              <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleFontIncrease} disabled={fontScale >= FONT_MAX} title={t('learningHub:previewToolbar.fontIncrease')} aria-label={t('learningHub:previewToolbar.fontIncrease')}>
+                <Plus size={14} />
+              </DsButton>
+
+              {onFontReset && (
+                <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button modern-viewer-reset" onClick={onFontReset} disabled={fontIsDefault} title={t('learningHub:previewToolbar.resetFont')} aria-label={t('learningHub:previewToolbar.resetFont')}>
+                  <ArrowCounterClockwise size={14} />
+                </DsButton>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* 下载文件按钮（富文档预览统一入口） */}
+        {onDownload && (
+          <>
+            <div className="modern-viewer-divider" />
+            <div className="modern-viewer-toolbar-group" role="group" aria-label={t('learningHub:file.saveToDevice')}>
               <DsButton
                 variant="ghost"
                 size="icon"
                 iconOnly
-                className={`modern-viewer-icon-button ${slideNav.thumbnailsOpen ? 'bg-accent text-accent-foreground' : ''}`}
-                onClick={slideNav.onToggleThumbnails}
-                aria-expanded={Boolean(slideNav.thumbnailsOpen)}
-                title={t('learningHub:previewToolbar.toggleThumbnails')}
-                aria-label={t('learningHub:previewToolbar.toggleThumbnails')}
+                data-testid="preview-toolbar-download-btn"
+                className="modern-viewer-icon-button"
+                onClick={() => { void onDownload(); }}
+                disabled={isDownloading}
+                aria-busy={isDownloading}
+                title={t('learningHub:file.saveToDevice')}
+                aria-label={t('learningHub:file.saveToDevice')}
               >
-                <SidebarSimple size={16} />
+                <DownloadSimple size={16} />
               </DsButton>
-            )}
-            <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={() => slideNav.navigateTo(Math.max(0, slideNav.current - 1))} disabled={slideNav.current === 0} title={t('learningHub:previewToolbar.prevSlide')} aria-label={t('learningHub:previewToolbar.prevSlide')}>
-              <CaretLeft size={16} />
-            </DsButton>
-
-            {/* 📱 <md 用紧凑的「n / N」页码（完整中文文案在 375px 宽下会把工具栏挤出可视区） */}
-            <span
-              className="modern-viewer-zoom-readout"
-              aria-live="polite"
-              aria-label={t('learningHub:docPreview.slideNav', { current: slideNav.current + 1, total: slideNav.total })}
-            >
-              <span className="max-md:hidden">
-                {t('learningHub:docPreview.slideNav', { current: slideNav.current + 1, total: slideNav.total })}
-              </span>
-              <span className="tabular-nums md:hidden" aria-hidden="true">
-                {slideNav.current + 1} / {slideNav.total}
-              </span>
-            </span>
-
-            <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={() => slideNav.navigateTo(Math.min(slideNav.total - 1, slideNav.current + 1))} disabled={slideNav.current === slideNav.total - 1} title={t('learningHub:previewToolbar.nextSlide')} aria-label={t('learningHub:previewToolbar.nextSlide')}>
-              <CaretRight size={16} />
-            </DsButton>
-          </div>
-        </>
-      )}
-
-      {/* 字号控制区域（仅 docx/xlsx） */}
-      {showFontControl && (
-        <>
-          <div className="modern-viewer-divider" />
-
-          <div className="modern-viewer-toolbar-group" role="group" aria-label={t('learningHub:previewToolbar.fontGroup')}>
-            <TextT size={14} className="text-muted-foreground" aria-hidden="true" />
-
-            <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleFontDecrease} disabled={fontScale <= FONT_MIN} title={t('learningHub:previewToolbar.fontDecrease')} aria-label={t('learningHub:previewToolbar.fontDecrease')}>
-              <Minus size={14} />
-            </DsButton>
-
-            <span
-              className="modern-viewer-zoom-readout"
-              title={t('learningHub:previewToolbar.currentFont', { value: formatPercent(fontScale) })}
-              aria-label={t('learningHub:previewToolbar.currentFont', { value: formatPercent(fontScale) })}
-              aria-live="polite"
-            >
-              {formatPercent(fontScale)}
-            </span>
-
-            <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button" onClick={handleFontIncrease} disabled={fontScale >= FONT_MAX} title={t('learningHub:previewToolbar.fontIncrease')} aria-label={t('learningHub:previewToolbar.fontIncrease')}>
-              <Plus size={14} />
-            </DsButton>
-
-            {/* 📱 <md 隐藏字号重置：0.1 步进从任意档位都能精确回到 100%（读数即时可见），
-                窄屏优先保证增减按钮 ≥44px 触控目标且不横向溢出 */}
-            {onFontReset && (
-              <DsButton variant="ghost" size="icon" iconOnly className="modern-viewer-icon-button max-md:hidden" onClick={onFontReset} disabled={fontIsDefault} title={t('learningHub:previewToolbar.resetFont')} aria-label={t('learningHub:previewToolbar.resetFont')}>
-                <ArrowCounterClockwise size={14} />
-              </DsButton>
-            )}
-          </div>
-        </>
-      )}
-
-      {/* 下载文件按钮（富文档预览统一入口） */}
-      {onDownload && (
-        <>
-          <div className="modern-viewer-divider" />
-          <div className="modern-viewer-toolbar-group" role="group" aria-label={t('learningHub:file.saveToDevice')}>
-            <DsButton
-              variant="ghost"
-              size="icon"
-              iconOnly
-              data-testid="preview-toolbar-download-btn"
-              className="modern-viewer-icon-button"
-              onClick={() => { void onDownload(); }}
-              disabled={isDownloading}
-              title={t('learningHub:file.saveToDevice')}
-              aria-label={t('learningHub:file.saveToDevice')}
-            >
-              <DownloadSimple size={16} />
-            </DsButton>
-          </div>
-        </>
-      )}
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 });

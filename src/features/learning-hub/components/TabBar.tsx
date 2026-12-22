@@ -55,6 +55,8 @@ import {
 // ============================================================================
 
 export interface TabBarProps {
+  /** The containing window already supplies the surface and bottom separator. */
+  embedded?: boolean;
   tabs: OpenTab[];
   activeTabId: string | null;
   onSwitch: (tabId: string) => void;
@@ -444,7 +446,7 @@ function useScrollOverflow(ref: React.RefObject<HTMLDivElement | null>, attached
 
 export const TabBar: React.FC<TabBarProps> = ({
   tabs, activeTabId, onSwitch, onClose, splitView, onSplitView, onCloseSplitView, setTabs,
-  onTogglePin, onCloseOthers, onCloseRight, actionsSlotRef,
+  onTogglePin, onCloseOthers, onCloseRight, actionsSlotRef, embedded,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const hasTabs = tabs.length > 0;
@@ -534,9 +536,9 @@ export const TabBar: React.FC<TabBarProps> = ({
   if (tabs.length === 0) return null;
 
   return (
-    <div className={cn(tabs.length === 1 && tabs[0].type === 'note' && 'max-md:hidden', "notes-tabbar-host flex-shrink-0 relative flex items-stretch h-[38px] [@media(pointer:coarse)]:h-[44px] bg-[color:var(--shell-toolbar-surface,var(--background))] z-10")}
+    <div className={cn(tabs.length === 1 && tabs[0].type === 'note' && 'max-md:hidden', "notes-tabbar-host flex-shrink-0 relative flex items-stretch h-[38px] [@media(pointer:coarse)]:h-[44px] bg-[color:var(--shell-toolbar-surface,var(--background))] z-10", embedded && "!h-full !bg-transparent")}
          data-no-screen-swipe
-         style={{ borderBottom: '1px solid color-mix(in srgb, var(--foreground) 8%, transparent)' }}>
+         style={embedded ? undefined : { borderBottom: '1px solid color-mix(in srgb, var(--foreground) 8%, transparent)' }}>
       {/* 左滚动按钮 */}
       {canScrollLeft && (
         <button

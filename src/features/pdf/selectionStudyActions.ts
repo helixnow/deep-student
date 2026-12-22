@@ -19,7 +19,7 @@
 import type { TFunction } from 'i18next';
 import { APP_EVENTS, dispatchAppEvent, type PrefillChatInputDetail } from '@/events';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { serializeSemanticAnchor, type NormalizedRect } from '@/ui-kernel/contracts/interop';
 import {
   buildPdfQuoteHref,
   buildSelectionNoteContent,
@@ -171,6 +171,7 @@ export interface PdfActiveNoteExcerptInput {
   text: string;
   sourceId?: string;
   aliasResourceId?: string;
+  rect?: NormalizedRect;
   documentTitle?: string;
   page?: number;
   fallbackLocator?: string;
@@ -200,15 +201,52 @@ function stripFileExtension(name?: string): string {
   return name.replace(/\.(pdf|docx?|pptx?|xlsx?|epub|md|markdown|txt)$/i, '').trim();
 }
 
-/**
- * 组装追加到当前活跃笔记的 Markdown 片段：`> quote` + 可点击 `pdfref://` 回链。
- * 纯函数，便于单测。
- */
+export function pdfExcerptAnchorUri(input: PdfActiveNoteExcerptInput): string | undefined {
+  if (!input.sourceId || !input.page || !input.rect) return;
+  return serializeSemanticAnchor(buildPdfSemanticAnchor({
+    resourceId: input.sourceId,
+    aliasResourceId: input.aliasResourceId,
+    page: input.page,
+    rect: input.rect,
+    quote: input.text.trim(),
+    documentTitle: input.documentTitle,
+  }));
+}
+
+/** 新建笔记的来源按钮和正文链接共用同一个 PDF 选区。追加只保留正文来源，不改目标笔记的来源。 */
+export function buildPdfExcerptNote(input: PdfActiveNoteExcerptInput, t: TFunction) {
+  const anchorUri = pdfExcerptAnchorUri(input);
+  const quote = input.text.trim().slice(0, 120);
+  return {
+    content: buildPdfExcerptMarkdown(input, t, anchorUri),
+    origin: input.sourceId
+      ? {
+          kind: 'resource' as const,
+          resourceId: input.sourceId,
+          ...(typeof input.page === 'number' ? { page: input.page } : {}),
+          ...(input.fallbackLocator ? { locator: input.fallbackLocator } : {}),
+          ...(input.documentTitle ? { title: input.documentTitle } : {}),
+          ...(quote ? { quote } : {}),
+          ...(anchorUri ? { anchorUri } : {}),
+        }
+      : undefined,
+  };
+}
+
 export function buildPdfExcerptMarkdown(
   input: PdfActiveNoteExcerptInput,
   t: TFunction,
+  anchorUri = pdfExcerptAnchorUri(input),
 ): string {
   const text = input.text.trim();
+  if (anchorUri) {
+    const uri = anchorUri.replaceAll('(', '%28').replaceAll(')', '%29');
+    const label = [input.documentTitle, `p.${input.page}`]
+      .filter(Boolean).join(' · ').replace(/[\\[\]]/g, '\\$&').replace(/[\r\n]+/g, ' ');
+    // Keep the citation in the same block as the excerpt so it survives note-to-card conversion.
+    const quote = text ? `${formatSelectionQuoteBlock(text)}\n` : '';
+    return `${quote}> — [${label}](${uri})\n`;
+  }
   if (!text) return '';
   if (input.documentTitle && typeof input.page === 'number' && input.page > 0) {
     const label = t('pdf:selection.note_source', {
@@ -349,6 +387,7 @@ async function recordPdfBacklinkEdge(params: {
   sourceLabel?: string;
   pdfSourceId?: string;
   aliasResourceId?: string;
+  rect?: NormalizedRect;
   page?: number;
   quote?: string;
   documentTitle?: string;
@@ -362,6 +401,7 @@ async function recordPdfBacklinkEdge(params: {
     const targetAnchor = buildPdfSemanticAnchor({
       resourceId: params.pdfSourceId,
       aliasResourceId: params.aliasResourceId,
+      rect: params.rect,
       page: params.page,
       quote: params.quote,
       documentTitle: params.documentTitle,
@@ -410,23 +450,11 @@ export async function appendSelectionToActiveNote(
     return { ok: false, reason: 'no_active_note' };
   }
 
-  const appendedMarkdown = buildPdfExcerptMarkdown({ ...input, text }, t);
+  const { content: appendedMarkdown, origin } = buildPdfExcerptNote({ ...input, text }, t);
   if (!appendedMarkdown) return { ok: false, reason: 'empty' };
 
   try {
     const sharedNotes = await import('@/shared/notes');
-    const origin =
-      input.sourceId
-        ? {
-            kind: 'resource' as const,
-            resourceId: input.sourceId,
-            ...(typeof input.page === 'number' ? { page: input.page } : {}),
-            ...(input.fallbackLocator ? { locator: input.fallbackLocator } : {}),
-            ...(input.documentTitle ? { title: input.documentTitle } : {}),
-            quote: text.slice(0, 120),
-          }
-        : undefined;
-
     let noteTitle = noteId;
     if (typeof sharedNotes.appendTextToNote === 'function') {
       const result = await sharedNotes.appendTextToNote({
@@ -478,6 +506,7 @@ export async function appendSelectionToActiveNote(
       sourceLabel: noteTitle,
       pdfSourceId: input.sourceId,
       aliasResourceId: input.aliasResourceId,
+      rect: input.rect,
       page: input.page,
       quote: text,
       documentTitle: input.documentTitle,
@@ -656,6 +685,7 @@ export interface QuickLocalCardInput {
   sourceText: string;
   sourceId?: string;
   aliasResourceId?: string;
+  rect?: NormalizedRect;
   documentTitle?: string;
   page?: number;
   deckName?: string;
@@ -744,6 +774,7 @@ export async function createQuickLocalCard(
         buildPdfSemanticAnchor({
           resourceId: input.sourceId!,
           aliasResourceId: input.aliasResourceId,
+          rect: input.rect,
           page: input.page!,
           quote: input.sourceText,
           documentTitle: input.documentTitle,
@@ -833,6 +864,7 @@ export async function createQuickLocalCard(
       sourceLabel: trimmedFront.slice(0, 60),
       pdfSourceId: input.sourceId,
       aliasResourceId: input.aliasResourceId,
+      rect: input.rect,
       page: input.page,
       quote: input.sourceText,
       documentTitle: input.documentTitle,

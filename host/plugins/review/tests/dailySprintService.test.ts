@@ -173,6 +173,14 @@ describe('DailySprintService & dstu.review remote integration', () => {
     expect(plan.items.reduce((sum, item) => sum + item.triage.estimatedSeconds, 0)).toBe(300);
     expect(plan.readinessBefore.estimatedSprintSeconds).toBe(300);
     expect(plan.readinessBefore.selectedSprintCount).toBe(6);
+    expect(plan.readinessBefore.selectedNewCardCount).toBe(
+      plan.items.filter((item) => item.kind === 'fsrs_card' && item.state === 0).length,
+    );
+    expect(plan.readinessBefore.selectedByKind).toEqual({
+      cards: plan.items.filter((item) => item.kind === 'fsrs_card').length,
+      mistakes: plan.items.filter((item) => item.kind === 'mistake_question').length,
+      mindmap: plan.items.filter((item) => item.kind === 'mindmap_cloze').length,
+    });
     expect(plan.readinessBefore.deferredBacklogCount).toBe(4);
     expect(plan.deferredBacklogCount).toBe(4);
   });

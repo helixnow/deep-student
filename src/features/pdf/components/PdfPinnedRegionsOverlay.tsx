@@ -18,7 +18,9 @@ import {
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { cn } from '@/utils/cn';
-import { captureBaseName } from '../regionCapture';
+import { captureBaseName, capturePositionSuffix } from '../regionCapture';
+import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
+import type { NormalizedRect } from '@/ui-kernel/contracts/interop';
 
 // ============================================================================
 // Props 与数据类型
@@ -27,6 +29,7 @@ import { captureBaseName } from '../regionCapture';
 export interface PinnedPdfRegion {
   id: string;
   page: number;
+  rect?: NormalizedRect;
   title: string;
   blob: Blob;
   imageUrl: string;
@@ -63,6 +66,7 @@ export const PdfPinnedRegionsOverlay: React.FC<PdfPinnedRegionsOverlayProps> = (
   onJumpToPage,
 }) => {
   const { t } = useTranslation(['pdf', 'common']);
+  const targetSessionId = useSelectionTargetSessionId();
   const dragStateRef = useRef<{
     id: string;
     pointerId: number;
@@ -141,18 +145,19 @@ export const PdfPinnedRegionsOverlay: React.FC<PdfPinnedRegionsOverlayProps> = (
     async (region: PinnedPdfRegion) => {
       try {
         const name = captureBaseName(documentTitle, t('pdf:capture.untitled'));
+        const position = capturePositionSuffix(region.rect);
         const file = new File(
           [region.blob],
-          `${t('pdf:capture.file_name', { name, page: region.page })}.png`,
+          `${t('pdf:capture.file_name', { name, page: region.page })}${position}.png`,
           { type: 'image/png' },
         );
         const { sendImageToChat } = await import('@/features/chat/context/imageToChat');
-        await sendImageToChat(file, t('pdf:capture.source', { name, page: region.page }));
+        await sendImageToChat(file, t('pdf:capture.source', { name, page: region.page }) + position, targetSessionId);
       } catch {
         showGlobalNotification('error', t('pdf:capture.failed'));
       }
     },
-    [documentTitle, t],
+    [documentTitle, targetSessionId, t],
   );
 
   if (regions.length === 0) return null;

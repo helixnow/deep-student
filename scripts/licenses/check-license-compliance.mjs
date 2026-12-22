@@ -2,12 +2,15 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import electronPackaging from '../../electron/electron-builder.config.cjs';
+import { packageLegalFiles } from './generate-third-party-notices.mjs';
 import { mobileRuntimePackages, packageLockHash, shippedNpmPackages } from './shipped-npm-packages.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const noticePath = path.join(repoRoot, 'resources', 'legal', 'THIRD_PARTY_NOTICES.txt');
+const officeKit = '@deepseek-ai/libreoffice-kit';
+const officeKitPath = `node_modules/${officeKit}`;
 
 const npmLock = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package-lock.json'), 'utf8'));
 const { lock: mobileLock, shipped: mobileShipped } = mobileRuntimePackages(repoRoot);
@@ -63,11 +66,43 @@ function normalizedLicense(manifest, lockedPackage) {
   return typeof lockedPackage.license === 'string' ? lockedPackage.license : '';
 }
 
-function hasLegalFile(directory) {
-  if (!fs.existsSync(directory)) return false;
-  return fs.readdirSync(directory, { withFileTypes: true }).some(
-    (entry) => entry.isFile() && /^(?:licen[cs]e|copying|notice|copyright)(?:$|[._-])/i.test(entry.name),
-  );
+async function checkOfficeKit(notices, shipped) {
+  const kit = npmLock.packages[officeKitPath];
+  if (!kit || !shipped.has(officeKitPath)) return;
+  const kitDir = path.join(repoRoot, officeKitPath);
+  const normalizedNotices = notices.replace(/\s+/g, ' ');
+  for (const file of ['LICENSE', 'NOTICE', 'frame-forwarding/LICENSE', 'frame-forwarding/src/win-delay-load.LICENSE']) {
+    const body = fs.readFileSync(path.join(kitDir, file), 'utf8').trim().replace(/\s+/g, ' ');
+    if (!body || !normalizedNotices.includes(body)) {
+      fail(`Missing or incomplete ${officeKit}/${file} in the generated notices.`);
+    }
+  }
+  for (const entry of ['https://github.com/deepseek-ai/dsh-libreoffice-kit/tree/', 'sources/core-changes.patch',
+    'licenses/LibreOffice-third-party.html', 'sources/engine/native/patches/']) {
+    if (!notices.includes(entry)) fail(`Missing LibreOffice source or license location: ${entry}`);
+  }
+  const engines = Object.entries(kit.optionalDependencies ?? {}).filter(([name]) => name.startsWith(`${officeKit}-`));
+  for (const [name, version] of [[officeKit, kit.version], ...engines]) {
+    const lockPath = `node_modules/${name}`;
+    const targets = shipped.get(lockPath);
+    if (!targets?.has('electron') || targets.has('frontend') || npmLock.packages[lockPath]?.version !== version) {
+      fail(`Expected ${name}@${version} in the desktop runtime only.`);
+    }
+    if (!notices.includes(`NPM: ${name}@${version}\n  License: MPL-2.0\n  Notices: `)) {
+      fail(`Missing LibreOffice package or source notice for ${name}@${version}.`);
+    }
+    const dir = path.join(repoRoot, lockPath);
+    // Other architectures are optional. Verify the selected package using the upstream
+    // inventory, including nonstandard filenames, nested licenses and all patch files.
+    if (name === officeKit || !fs.existsSync(dir)) continue;
+    const { verifyEnginePackage } = await import(pathToFileURL(path.join(dir, 'sources/scripts/verify-artifacts.mjs')).href);
+    verifyEnginePackage(dir);
+    const { source, version: installed } = JSON.parse(fs.readFileSync(path.join(dir, 'prebuilds.json'), 'utf8'));
+    const coreUrl = `${source.repository.replace(/\.git$/, '')}/tree/${source.revision}`;
+    if (installed !== version || !notices.includes(coreUrl) || !notices.includes(`LibreOffice Core ${source.version}`)) {
+      fail(`Mismatched LibreOffice version or Core source notice for ${name}@${version}.`);
+    }
+  }
 }
 
 if (!fs.existsSync(noticePath)) {
@@ -94,6 +129,18 @@ if (!fs.existsSync(noticePath)) {
     fail('Generated notices are missing the MPL-2.0 Section 3.2(b) repository source availability notice.');
   }
   const { shipped: shippedNpm } = shippedNpmPackages(repoRoot);
+  for (const lockPath of shippedNpm.keys()) {
+    if (!lockPath.startsWith('node_modules/@napi-rs/keyring-')) continue;
+    const id = `${lockPath.slice('node_modules/'.length)}@${npmLock.packages[lockPath].version}`;
+    if (!notices.includes(`NPM: ${id}\n  License: MIT\n  Notices: `)) {
+      fail(`Missing target-specific third-party notices for ${id}.`);
+    }
+  }
+  try {
+    await checkOfficeKit(notices, shippedNpm);
+  } catch (error) {
+    fail(`LibreOffice distribution materials: ${error.message}`);
+  }
   const requiredNpm = [
     '@embedpdf/pdfium',
     ...(shippedNpm.has('node_modules/format') ? ['format@0.2.2'] : []),
@@ -117,7 +164,7 @@ if (!fs.existsSync(noticePath)) {
   if (/\/(?:Users|Volumes)\//.test(notices) || /[A-Za-z]:\\\\Users\\\\/.test(notices)) {
     fail('Generated notices contain a machine-specific absolute path.');
   }
-  for (const match of notices.matchAll(/^  License: (.+)$/gm)) {
+  for (const match of notices.matchAll(/^ {2}License: (.+)$/gm)) {
     const license = match[1];
     if (isDisallowedLicense(license)) {
       fail(`License requires explicit compatibility review: ${license}`);
@@ -166,7 +213,7 @@ for (const packagePath of [...shipped.keys()].sort()) {
     continue;
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-  if (!normalizedLicense(manifest, lockedPackage) && !hasLegalFile(directory)) {
+  if (!normalizedLicense(manifest, lockedPackage) && !packageLegalFiles(directory, manifest.name).length) {
     fail(`${manifest.name || packagePath}@${manifest.version || lockedPackage.version} has no declared license or license file.`);
   }
 }
@@ -181,4 +228,4 @@ for (const [from, to] of [
   if (!fs.existsSync(path.join(repoRoot, from))) fail(`Missing bundled license source: ${from}`);
 }
 
-if (!process.exitCode) console.log('[license-compliance] OK');
+if (!process.exitCode) process.stdout.write('[license-compliance] OK\n');

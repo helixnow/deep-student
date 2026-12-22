@@ -13,10 +13,10 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { cn } from '@/utils/cn';
+import { resolveChatPreviewSource } from '@/utils/sourceWindowId';
 import { DsButton } from '@/components/ui/DsButton';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { coarseHitClassFor24 } from '@/components/ui/coarseHit';
-import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { InlineImageViewer } from '../InlineImageViewer';
 import { AttachmentInjectModeSelector } from './AttachmentInjectModeSelector';
 import { usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
@@ -78,6 +78,14 @@ function getAttachmentIcon(attachment: AttachmentMeta): React.ElementType {
 
 function isImageAttachment(attachment: AttachmentMeta): boolean {
   return attachment.type === 'image' || getMediaTypeForAttachment(attachment) === 'image';
+}
+
+export function openComposerAttachment(attachment: AttachmentMeta, trigger: EventTarget | null) {
+  const id = attachment.sourceId || attachment.resourceId;
+  if (!id) return;
+  window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
+    detail: { ...resolveChatPreviewSource(trigger), id, type: 'file', title: attachment.name },
+  }));
 }
 
 function willLikelyTruncate(attachment: AttachmentMeta): boolean {
@@ -199,7 +207,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
     [imageAttachments]
   );
 
-  const handleChipClick = useCallback((attachment: AttachmentMeta) => {
+  const handleChipClick = useCallback((attachment: AttachmentMeta, trigger: EventTarget) => {
     const isNarrowMobile = isMobile
       || (typeof window !== 'undefined' && window.innerWidth <= 640);
     if (isNarrowMobile && onToggleDetails) {
@@ -214,16 +222,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
       return;
     }
 
-    const sourceId = attachment.sourceId || attachment.resourceId;
-    if (!sourceId) return;
-
-    window.dispatchEvent(new CustomEvent('CHAT_OPEN_ATTACHMENT_PREVIEW', {
-      detail: {
-        id: sourceId,
-        type: 'file',
-        title: attachment.name,
-      },
-    }));
+    openComposerAttachment(attachment, trigger);
   }, [imageAttachments, isMobile, onToggleDetails]);
 
   const handleCloseImageViewer = useCallback(() => {
@@ -244,18 +243,10 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
 
   return (
     <>
-      <CustomScrollArea
+      <div
         role="list"
         aria-label={t('analysis:input_bar.attachments.title')}
-        orientation="both"
-        fullHeight={false}
-        className={cn(
-          'attachment-preview-chips [container-type:inline-size] max-h-[72px] w-full max-sm:max-h-[52px]',
-          className
-        )}
-        viewportClassName={cn(
-          'flex max-h-[72px] max-sm:max-h-[52px] flex-nowrap items-center gap-1.5 pr-1 md:flex-wrap md:content-start'
-        )}
+        className={cn('attachment-preview-chips flex shrink-0 items-center gap-1.5 max-sm:max-h-[52px]', className)}
       >
         {attachments.map((attachment, index) => {
           const Icon = getAttachmentIcon(attachment);
@@ -308,18 +299,16 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
               role="listitem"
               aria-label={displayName}
               aria-describedby={statusId}
-              className="group/attachment-chip ui-rise-in relative inline-flex min-w-0 shrink-0 items-center"
+              className="group/attachment-chip ui-rise-in relative inline-flex min-w-0 shrink-0 items-center rounded-lg bg-muted/60"
             >
               <div
-                onClick={() => {
-                  if (!disabled) handleChipClick(attachment);
+                onClick={event => {
+                  if (!disabled) handleChipClick(attachment, event.currentTarget);
                 }}
                 className={cn(
-                  'attachment-preview-chip inline-flex h-7 w-max items-center justify-start gap-1.5 rounded-lg border bg-[color:var(--surface-panel-strong)] py-0 pl-1.5 pr-2.5 text-xs font-medium text-foreground shadow-sm transition-[background-color,border-color,box-shadow] duration-150 hover:bg-[color:var(--button-plain-hover-bg)] motion-reduce:transition-none [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] max-sm:min-h-11',
+                  'attachment-preview-chip inline-flex h-7 w-max items-center justify-start gap-1.5 rounded-lg py-0 pl-1.5 pr-2.5 text-xs font-medium text-foreground transition-colors hover:bg-[color:var(--button-plain-hover-bg)] motion-reduce:transition-none [@media(pointer:coarse)]:min-h-[var(--touch-target-size)] max-sm:min-h-11',
                   !disabled && '[@media(pointer:coarse)]:gap-1 [@media(pointer:coarse)]:pl-0 max-sm:gap-1 max-sm:pl-0',
-                  isError
-                    ? 'border-destructive/40 hover:border-destructive/60'
-                    : 'border-[color:var(--input-shell-border)] hover:border-[color:var(--button-plain-border)]',
+                  isError && 'bg-destructive/10',
                   disabled && 'pointer-events-none opacity-60'
                 )}
                 title={
@@ -386,7 +375,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                   aria-describedby={statusId}
                   onClick={(event) => {
                     event.stopPropagation();
-                    handleChipClick(attachment);
+                    handleChipClick(attachment, event.currentTarget);
                   }}
                   className="inline-flex h-full min-w-0 items-center gap-1.5 rounded-lg bg-transparent p-0 text-left text-inherit outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer disabled:cursor-default"
                 >
@@ -458,17 +447,18 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
                           : `${t('chatV2:injectMode.label')}: ${modeSummary}`
                       }
                       className={cn(
-                        'ml-1 h-7 gap-1 rounded-lg border px-2 text-xs font-medium shadow-sm [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
+                        'h-7 gap-1 rounded-lg px-2 text-xs font-medium [@media(pointer:coarse)]:min-h-[var(--touch-target-size)]',
                         chipStatus.lifecycle === 'partial'
-                          ? 'border-warning/40 bg-warning/10 text-warning hover:bg-warning/15'
-                          : 'border-[color:var(--input-shell-border)] bg-[color:var(--surface-panel-strong)] text-muted-foreground hover:border-[color:var(--button-plain-border)] hover:text-foreground',
+                          ? 'bg-warning/10 text-warning hover:bg-warning/15'
+                          : 'text-muted-foreground hover:text-foreground',
                       )}
                     >
                       <span className="whitespace-nowrap leading-none">{modeSummary}</span>
                       <CaretDown size={10} weight="bold" aria-hidden="true" />
                     </DsButton>
                   </PopoverTrigger>
-                  <PopoverContent side="top" align="start" className="w-auto p-2.5">
+                  <PopoverContent side="top" align="start" fitToTriggerSide collisionPadding={16}
+                    className="max-h-[var(--popover-available-height,100dvh)] w-auto max-w-[calc(100vw-32px)] p-2.5">
                     <div className="flex flex-col gap-1.5">
                       <span className="text-2xs font-medium text-muted-foreground">
                         {t('chatV2:injectMode.label')}
@@ -546,7 +536,7 @@ export const AttachmentPreviewChips: React.FC<AttachmentPreviewChipsProps> = mem
             </div>
           );
         })}
-      </CustomScrollArea>
+      </div>
 
       {imageUrls.length > 0 && (
         <InlineImageViewer
