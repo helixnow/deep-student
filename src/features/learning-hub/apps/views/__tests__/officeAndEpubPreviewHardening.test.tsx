@@ -55,7 +55,8 @@ vi.mock('pptx-preview', () => ({
 }));
 
 vi.mock('docx-preview', () => ({
-  renderAsync: (
+  parseAsync: async (buffer: ArrayBuffer) => buffer,
+  renderDocument: (
     buffer: ArrayBuffer,
     bodyContainer: HTMLElement,
     styleContainer: HTMLElement | null,

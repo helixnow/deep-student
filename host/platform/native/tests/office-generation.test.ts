@@ -5,6 +5,38 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import native from '../index.ts';
 
 describe('document_parser.rs Office generation', () => {
+  it('paginates long tables as editable complete rows with repeated headings before the next slide', async () => {
+    const host = await createTestHost({ plugins: [native] });
+    try {
+      const headers = ['Route', 'Region', 'Morning', 'Evening', 'Total'];
+      const rows = Array.from({ length: 50 }, (_, i) => ['route-' + i,
+        i % 3 === 0 ? 'Northern and Southern' : 'West', i, i + 1, i * 2 + 1]);
+      const bytes = await host.ctx.nativeOfficeWriter.generatePptx({ slides: [
+        { type: 'title', title: 'Weekly report' },
+        { type: 'table', title: 'Route details', headers, rows },
+        { type: 'content', title: 'Summary', bullets: ['See all routes'] },
+      ] });
+      const zip = readZip(bytes);
+      const { slide_count: count } = await host.ctx.nativeOffice.extractPptxMetadata(bytes);
+      expect(count).toBeGreaterThan(3);
+      const actual: string[][] = [];
+      for (let page = 2; page < count; page++) {
+        const xml = zip.read(`ppt/slides/slide${page}.xml`).toString();
+        const doc = new JSDOM(xml, { contentType: 'application/xml' }).window.document;
+        expect(doc.getElementsByTagName('p:sp')[0]?.textContent).toBe('Route details');
+        expect(doc.getElementsByTagName('a:tbl')).toHaveLength(1);
+        const [heading, ...body] = Array.from(doc.getElementsByTagName('a:tr'),
+          row => Array.from(row.getElementsByTagName('a:tc'),
+            cell => Array.from(cell.getElementsByTagName('a:t'), run => run.textContent).join('')));
+        expect(heading).toEqual(headers);
+        expect(body.length).toBeGreaterThan(0);
+        actual.push(...body);
+      }
+      expect(actual).toEqual(rows.map(row => row.map(String)));
+      expect(zip.read(`ppt/slides/slide${count}.xml`).toString()).toContain('<a:t>Summary</a:t>');
+    } finally { await host.dispose(); }
+  });
+
   it('uses separate title and subtitle text boxes and a readable, rectangular native PPTX table', async () => {
     const host = await createTestHost({ plugins: [native] });
     try {

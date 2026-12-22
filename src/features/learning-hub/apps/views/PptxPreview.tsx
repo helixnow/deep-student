@@ -49,11 +49,33 @@ function prepareStaticCharts(previewer: ReturnType<typeof initPptxPreview>): Pro
   const source = previewer.pptx;
   const layers = [...(source?.slides ?? []), ...(source?.slideLayouts ?? []), ...(source?.slideMaster ?? [])];
   for (const layer of layers) {
-    for (const node of layer.nodes ?? []) {
-      if (node.options?.series) node.options.animation = false;
+    const nodes = [...(layer.nodes ?? [])];
+    while (nodes.length) {
+      const node = nodes.pop();
+      if (node?.nodes) nodes.push(...node.nodes);
+      const options = node?.options;
+      if (!options?.series) continue;
+      options.animation = false;
+      // A missing Office color scheme becomes an empty array. Let ECharts
+      // choose its palette, otherwise every bar and line has no paint.
+      if (Array.isArray(options.color) && !options.color.length) delete options.color;
     }
   }
   return new Promise<void>((resolve) => window.setTimeout(resolve, 0)).then(waitForNextFrame);
+}
+
+// SVG paint opacity is lost when rebuilding the sanitized DOM. ECharts uses
+// a transparent black path behind each title and legend. Preserve only these
+// numeric properties as CSS, which passes through the existing style sanitizer.
+function preserveChartOpacity(container: HTMLElement) {
+  for (const property of ['fill-opacity', 'stroke-opacity']) {
+    container.querySelectorAll<SVGElement>(`.chart-node svg [${property}]`).forEach(element => {
+      const value = Number(element.getAttribute(property));
+      if (value >= 0 && value <= 1 && !element.style.getPropertyValue(property)) {
+        element.style.setProperty(property, String(value));
+      }
+    });
+  }
 }
 
 /** 缩略图画布固定宽度（px），克隆节点按此宽度等比缩放 */
@@ -84,16 +106,25 @@ interface FallbackPptxSlide {
 }
 
 // 仅恢复文字、换行和展示型公式，不能让幻灯片内容直接进入 innerHTML。
-function paragraphContent(paragraph: Element): DocumentFragment {
+function paragraphContent(paragraph: Element, rendered?: Element): DocumentFragment {
   const content = document.createDocumentFragment();
+  // Reuse sanitized text runs when inserting omitted equations. Replacing them
+  // with plain text would discard the document's own font and foreground.
+  const runs = rendered?.querySelectorAll<HTMLElement>(':scope > span');
+  let runIndex = 0;
   const nodes = paragraph.getElementsByTagName('*');
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     if (node.namespaceURI === OFFICE_MATH && node.localName === 'oMath') {
-      content.append(renderOfficeMath(node));
+      const formula = renderOfficeMath(node);
+      const color = runs?.[runIndex - 1]?.style.color || runs?.[runIndex]?.style.color;
+      if (color) formula.setAttribute('style', `color: ${color}`);
+      content.append(formula);
       i += node.getElementsByTagName('*').length;
     } else if (node.localName === 't') {
-      content.append(node.textContent ?? '');
+      const text = node.textContent ?? '';
+      const run = runs?.[runIndex++];
+      content.append(run?.textContent?.replace(/\u00a0/g, ' ') === text ? run : text);
     } else if (node.localName === 'br') {
       content.append(document.createElement('br'));
     }
@@ -108,17 +139,158 @@ function containsOfficeMath(source: unknown): boolean {
     .some(([key, value]) => key.endsWith(':oMath') || containsOfficeMath(value));
 }
 
+type PresentationModel = ReturnType<typeof initPptxPreview>['pptx'];
+type SlideModel = PresentationModel['slides'][number];
+
+// pptx-preview only reads direct drawing nodes. PowerPoint can place an entire
+// text box (including its placeholder and surrounding prose) inside mc:Choice.
+// Choose the math-bearing version where supported, otherwise the fallback.
+// Rebuild only affected slide nodes; never recompress the entire media archive.
+async function restoreAlternateShapes(slide: SlideModel) {
+  const tree = slide.source?.['p:sld']?.['p:cSld']?.['p:spTree'];
+  const alternate = tree?.['mc:AlternateContent'];
+  if (!alternate) return;
+  const keys = ['p:sp', 'p:pic', 'p:graphicFrame', 'p:grpSp', 'p:cxnSp'];
+  let changed = false;
+  for (const item of [alternate].flat()) {
+    const choices = [item['mc:Choice']].flat().filter(Boolean);
+    const branch = [choices.find(containsOfficeMath), item['mc:Fallback'], ...choices]
+      .find(candidate => candidate && keys.some(key => candidate[key]));
+    for (const key of keys) {
+      if (!branch?.[key]) continue;
+      tree[key] = [tree[key] ?? [], branch[key]].flat();
+      changed = true;
+    }
+  }
+  if (changed) {
+    slide.nodes = [];
+    await slide._loadNodes();
+  }
+}
+
+type Transform = Record<string, { attrs?: Record<string, string> } | undefined>;
+interface DrawingNode {
+  source?: Record<string, { 'a:xfrm'?: Transform }>;
+  offset: { x: number; y: number };
+  extend: { w: number; h: number };
+  nodes?: DrawingNode[];
+}
+
+// Nested groups may use tiny local units. Converting each coordinate to whole
+// pixels before applying the parent scale collapses a valid child to zero.
+function positionGroup(group: DrawingNode) {
+  const transform = group.source?.['p:grpSpPr']?.['a:xfrm'];
+  const origin = transform?.['a:chOff']?.attrs;
+  const extent = transform?.['a:chExt']?.attrs;
+  if (!group.nodes || !origin || !extent || !(+extent.cx > 0 && +extent.cy > 0)) return;
+  const scaleX = group.extend.w / +extent.cx;
+  const scaleY = group.extend.h / +extent.cy;
+  for (const child of group.nodes) {
+    const local = child.source?.['p:grpSpPr']?.['a:xfrm'] ?? child.source?.['p:spPr']?.['a:xfrm'];
+    const off = local?.['a:off']?.attrs;
+    const ext = local?.['a:ext']?.attrs;
+    if (!off || !ext) continue;
+    const x = (+off.x - +origin.x) * scaleX;
+    const y = (+off.y - +origin.y) * scaleY;
+    const w = +ext.cx * scaleX;
+    const h = +ext.cy * scaleY;
+    if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) continue;
+    child.offset = { x, y };
+    child.extend = { w, h };
+    positionGroup(child);
+  }
+}
+
+// Read only numeric cache values already embedded in this presentation. Two
+// axes may omit different points, so join by OOXML index, never array position.
+function scatterPoints(series: Element, axis: 'xVal' | 'yVal') {
+  const points = new Map<number, number>();
+  const source = series.getElementsByTagNameNS('*', axis)[0];
+  for (const point of Array.from(source?.getElementsByTagNameNS('*', 'pt') ?? [])) {
+    const index = point.getAttribute('idx');
+    const value = point.getElementsByTagNameNS('*', 'v')[0]?.textContent?.trim();
+    if (index && Number.isSafeInteger(+index) && value && Number.isFinite(+value)) points.set(+index, +value);
+  }
+  return points;
+}
+
+async function restoreScatterChart(zip: JSZip, path: string | undefined) {
+  if (!path || !/^ppt\/charts\/[^/\\]+\.xml$/i.test(path)) return;
+  const xml = await zip.file(path)?.async('string');
+  if (!xml) return;
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  const chart = doc.getElementsByTagNameNS('*', 'scatterChart')[0];
+  if (!chart) return;
+  const style = chart.getElementsByTagNameNS('*', 'scatterStyle')[0]?.getAttribute('val') || 'marker';
+  const lines = /^(line|smooth)/.test(style);
+  const series = Array.from(chart.getElementsByTagNameNS('*', 'ser'), item => {
+    const x = scatterPoints(item, 'xVal');
+    const y = scatterPoints(item, 'yVal');
+    const data = Array.from(x.keys()).sort((a, b) => a - b)
+      .filter(index => y.has(index)).map(index => [x.get(index), y.get(index)]);
+    const label = item.getElementsByTagNameNS('*', 'tx')[0];
+    return {
+      type: lines ? 'line' : 'scatter', data,
+      name: label?.getElementsByTagNameNS('*', 'v')[0]?.textContent ?? '',
+      showSymbol: /marker/i.test(style), smooth: style.startsWith('smooth'), silent: true,
+    };
+  }).filter(item => item.data.length);
+  if (!series.length) return;
+  return {
+    series, animation: false, tooltip: { show: false },
+    xAxis: { type: 'value', scale: true }, yAxis: { type: 'value', scale: true },
+    grid: { top: 20, bottom: 12, left: 12, right: 24, containLabel: true },
+    legend: { show: series.length > 1 },
+  };
+}
+
+async function renderSlideModel(
+  previewer: ReturnType<typeof initPptxPreview>, buffer: ArrayBuffer,
+  emptyChart: string, isCurrent: () => boolean,
+) {
+  // Older preview adapters expose only the combined entry point.
+  if (typeof previewer.load !== 'function') return previewer.preview(buffer);
+  const source = await previewer.load(buffer);
+  for (const slide of source.slides) {
+    if (!isCurrent()) return;
+    await restoreAlternateShapes(slide);
+    for (const node of slide.nodes) {
+      positionGroup(node);
+      if (node.options?.series?.length !== 0) continue;
+      const id = node.source?.['a:graphic']?.['a:graphicData']?.['c:chart']?.attrs?.['r:id'];
+      if (!id) continue;
+      const chart = await restoreScatterChart(source._zipContents, slide.rels[id]?.target);
+      node.options = chart ?? {
+        series: [], animation: false,
+        title: { text: emptyChart, left: 'center', top: 'middle', textStyle: { fontSize: 14, fontWeight: 'normal' } },
+      };
+    }
+  }
+  if (!isCurrent()) return;
+  source.slides.forEach((_, index) => previewer.htmlRender.renderSlide(index));
+}
+
+function selectAlternateContent(source: Document) {
+  for (const alternate of Array.from(source.getElementsByTagNameNS('*', 'AlternateContent'))) {
+    const branches = Array.from(alternate.children);
+    const branch = branches.find(item => item.getElementsByTagNameNS(OFFICE_MATH, 'oMath').length)
+      ?? branches.find(item => item.localName === 'Fallback') ?? branches[0];
+    if (branch) alternate.replaceWith(...Array.from(branch.children));
+  }
+}
+
 async function restoreSlideMath(zip: JSZip, path: string, slide: Element): Promise<void> {
   const xml = await zip.file(path)?.async('string');
   if (!xml) return;
   const source = new DOMParser().parseFromString(xml, 'application/xml');
+  selectAlternateContent(source);
   const paragraphs = source.getElementsByTagNameNS('*', 'p');
   const rendered = slide.querySelectorAll('.slide-wrapper p');
   if (paragraphs.length !== rendered.length) return;
   rendered.forEach((target, index) => {
     const paragraph = paragraphs[index];
     if (paragraph.getElementsByTagNameNS(OFFICE_MATH, 'oMath').length) {
-      target.replaceChildren(paragraphContent(paragraph));
+      target.replaceChildren(paragraphContent(paragraph, target));
     }
   });
 }
@@ -275,6 +447,7 @@ async function renderMinimalPptxFallback(
     if (!xml) throw new Error('Missing slide XML');
     const doc = parser.parseFromString(xml, 'application/xml');
     if (doc.documentElement.localName !== 'sld') throw new Error('Invalid slide XML');
+    selectAlternateContent(doc);
     const blocks: FallbackPptxSlide['blocks'] = [];
     const images = doc.getElementsByTagNameNS('*', 'pic').length
       ? await embeddedSlideImages(zip, slidePaths[i]) : null;
@@ -339,7 +512,7 @@ async function renderMinimalPptxFallback(
 
   for (const slide of slides) {
     const card = document.createElement('div');
-    card.className = `pptx-preview-slide-wrapper pptx-preview-slide-wrapper-${slide.index - 1}`;
+    card.className = `pptx-preview-slide-wrapper pptx-preview-slide-wrapper-${slide.index - 1} pptx-fallback-slide`;
     card.style.width = `${width}px`;
     card.style.minHeight = `${height}px`;
     card.style.position = 'relative';
@@ -520,6 +693,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
   onSlideInfoChange,
 }) => {
   const { t } = useTranslation(['learningHub']);
+  const emptyChart = t('learningHub:docPreview.chartUnavailable', { defaultValue: t('learningHub:file.loadFailed') });
   const containerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const renderTokenRef = useRef(0);
@@ -634,14 +808,15 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
         let primaryFailedError: unknown = null;
         try {
           try {
-            await previewer.preview(normalizedBuffer);
+            const current = () => isMounted && renderToken === renderTokenRef.current;
+            await renderSlideModel(previewer, normalizedBuffer, emptyChart, current);
             const source = previewer.pptx;
             if (isMounted && source?._zipContents && !source.slides.length) {
               const repaired = await withoutUnusedMasterDeclarations(source._zipContents);
               if (repaired) {
                 await waitForChartSnapshots();
                 if (!isMounted) return;
-                await previewer.preview(repaired);
+                await renderSlideModel(previewer, repaired, emptyChart, current);
               }
             }
           } catch (previewErr: unknown) {
@@ -655,6 +830,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
             chartPaints.add(paint);
             try {
               await paint;
+              preserveChartOpacity(detached);
             } finally {
               chartPaints.delete(paint);
             }
@@ -735,7 +911,7 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
       // 清空容器内容（使用 effect 内捕获的引用，避免 cleanup 时 ref 已变化）
       container.innerHTML = '';
     };
-  }, [base64Content]);
+  }, [base64Content, emptyChart]);
 
   // 自适应宽度计算
   useEffect(() => {
@@ -1094,6 +1270,13 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
           width: max-content;
         }
         
+        /* Slide paper and its thumbnail must not inherit the app's dark-mode
+           text color. Inline slide and run colors still take precedence. */
+        .pptx-container .pptx-preview-slide-wrapper,
+        .pptx-thumb-canvas .pptx-thumb-slide {
+          color: #000;
+        }
+
         /* 每个幻灯片容器：默认白底卡片（无 !important，保留内联/主题背景）+ 柔投影 + 圆角 */
         .pptx-container .pptx-preview-wrapper > .pptx-preview-slide-wrapper,
         .pptx-container .pptx-preview-wrapper > div[class*="slide"] {
@@ -1135,12 +1318,20 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
           height: auto;
         }
         
-        /* 表格样式 */
-        .pptx-container table {
+        /* 主库已按幻灯片坐标定位表格，并在格内的 text-wrapper 上设置原始边距。 */
+        .pptx-container table, .pptx-thumb-canvas table {
           border-collapse: collapse;
-          margin: 8px 0;
+          table-layout: fixed;
+          width: 100%;
+          margin: 0;
         }
-        .pptx-container td, .pptx-container th {
+        .pptx-container td, .pptx-thumb-canvas td {
+          padding: 0;
+        }
+        .pptx-fallback-slide table {
+          table-layout: auto;
+        }
+        .pptx-fallback-slide td, .pptx-fallback-slide th {
           border: 1px solid hsl(var(--border));
           padding: 8px;
         }

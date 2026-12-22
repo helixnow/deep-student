@@ -14,7 +14,7 @@ import { preferredScrollBehavior } from '@/styles/motion-springs';
 
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { renderAsync } from 'docx-preview';
+import { parseAsync, renderDocument } from 'docx-preview';
 import { FileX } from '@phosphor-icons/react';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
@@ -72,31 +72,76 @@ function staticMath(source: Element): Element {
   return result;
 }
 
-function sanitizeDocxContent(container: HTMLElement, documentXml?: XMLDocument): void {
+interface MathDocumentPart {
+  _xmlDocument?: XMLDocument;
+  parseXml?(root: Element): void;
+}
+
+interface WordEquation {
+  source: Element;
+  alignment?: 'left' | 'center' | 'right';
+}
+
+function displayAlignment(source: Element): WordEquation['alignment'] {
+  const group = source.parentElement;
+  const paragraph = group?.parentElement;
+  if (group?.localName !== 'oMathPara' || paragraph?.localName !== 'p') return;
+  // 有正文、题号或多段算式时仍留在原行，避免单独居中拆散上下文。
+  if (group.getElementsByTagNameNS(OFFICE_MATH, 'oMath').length !== 1 ||
+    Array.from(paragraph.children).some(node =>
+      node !== group && node.localName !== 'pPr' && (node.textContent?.trim() || node.localName === 'r'))) return;
+  const jc = group.getElementsByTagNameNS(OFFICE_MATH, 'jc')[0]?.getAttributeNS(OFFICE_MATH, 'val') ??
+    paragraph.getElementsByTagNameNS(paragraph.namespaceURI, 'jc')[0]?.getAttributeNS(paragraph.namespaceURI, 'val');
+  return jc === 'left' || jc === 'right' ? jc : 'center';
+}
+
+// docx-preview 0.3.7 遇到单侧积分、缺省根次或没有 dPr 的括号会在
+// 生成 DOM 时中断整份文档。复用 keepOrigin 的 XML，在排版前用简单
+// 数学文本占位。按部件中的原始位置标识，可处理被跳过的修订和重复页眉。
+function prepareDocxMath(parts: MathDocumentPart[] = []): Map<string, WordEquation> {
+  const expressions = new Map<string, WordEquation>();
+  for (const part of parts) {
+    const xml = part._xmlDocument;
+    if (!xml || !part.parseXml) continue;
+    if (!['document', 'hdr', 'ftr', 'footnotes', 'endnotes', 'comments'].includes(xml.documentElement.localName)) continue;
+    const equations = Array.from(xml.getElementsByTagNameNS(OFFICE_MATH, 'oMath'));
+    if (!equations.length) continue;
+    for (const equation of equations) {
+      const key = 'docx-math-' + expressions.size;
+      expressions.set(key, { source: equation, alignment: displayAlignment(equation) });
+      const placeholder = xml.createElementNS(OFFICE_MATH, 'm:oMath');
+      const run = xml.createElementNS(OFFICE_MATH, 'm:r');
+      const text = xml.createElementNS(OFFICE_MATH, 'm:t');
+      text.textContent = key;
+      run.append(text);
+      placeholder.append(run);
+      equation.replaceWith(placeholder);
+    }
+    part.parseXml(xml.documentElement);
+  }
+  return expressions;
+}
+
+function sanitizeDocxContent(container: HTMLElement, expressions: Map<string, WordEquation>): void {
   // The shared HTML sanitizer drops the entire MathML subtree. Only inert placeholders
   // pass through the HTML parser. The restored nodes never pass through innerHTML.
   const formulas = Array.from(container.getElementsByTagNameNS(MATHML, 'math'));
   const slots = new Map<string, Element>();
   const selector = 'span[data-section^="docx-formula-"]';
   if (formulas.length) {
-    // 仅补回正文中库未支持的运算。页眉、脚注等属于其他部件，不参与对应。
-    const body = formulas.filter(formula => formula.closest('article'));
-    const original = documentXml?.getElementsByTagNameNS(OFFICE_MATH, 'oMath');
-    const replacements = new Map<Element, Element>();
-    if (original && original.length === body.length) {
-      body.forEach((formula, index) => {
-        const source = original[index];
-        if (['sSubSup', 'limUpp', 'acc', 'bar'].some(tag => source.getElementsByTagNameNS(OFFICE_MATH, tag).length)) {
-          replacements.set(formula, renderOfficeMath(source));
-        }
-      });
-    }
     container.querySelectorAll(selector).forEach(item => item.removeAttribute('data-section'));
     for (const formula of formulas) {
       if (!container.contains(formula)) continue;
       const slot = container.ownerDocument.createElement('span');
       slot.dataset.section = 'docx-formula-' + slots.size;
-      slots.set(slot.dataset.section, replacements.get(formula) ?? staticMath(formula));
+      const entry = expressions.get(formula.firstElementChild?.textContent ?? '');
+      const rendered = entry ? renderOfficeMath(entry.source, !!entry.alignment) : staticMath(formula);
+      if (entry?.alignment) {
+        rendered.setAttribute('display', 'block');
+        rendered.setAttribute('displaystyle', 'true');
+        rendered.setAttribute('data-align', entry.alignment);
+      }
+      slots.set(slot.dataset.section, rendered);
       formula.replaceWith(slot);
     }
   }
@@ -118,6 +163,68 @@ function applyInlineFontScale(root: HTMLElement): void {
     const value = el.style.fontSize;
     if (!value || value.includes(FONT_SCALE_VAR)) continue;
     el.style.fontSize = `calc(${value} * var(${FONT_SCALE_VAR}, 1))`;
+  }
+}
+
+interface DrawingNode {
+  type: string;
+  children?: DrawingNode[];
+  src?: string;
+  cssStyle?: Record<string, string>;
+}
+
+// docx-preview represents wrapNone as a zero-size relative box and discards
+// page alignment. Recover the page-relative background inside its own part,
+// so a repeated header uses the same position on every sheet.
+function positionPageBackgrounds(parts: { _xmlDocument?: XMLDocument; rootElement?: DrawingNode }[] = []) {
+  const wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  for (const { _xmlDocument: xml, rootElement } of parts) {
+    if (!xml || !rootElement || !['header', 'footer'].includes(rootElement.type)) continue;
+    const images = new Map<string, DrawingNode[]>();
+    const visit = (node: DrawingNode) => {
+      const image = node.children?.[0];
+      if (node.type === 'drawing' && image?.src && node.cssStyle?.width === '0px') {
+        const drawings = images.get(image.src) ?? [];
+        drawings.push(node);
+        images.set(image.src, drawings);
+      }
+      node.children?.forEach(visit);
+    };
+    visit(rootElement);
+    for (const anchor of Array.from(xml.getElementsByTagNameNS(wp, 'anchor'))) {
+      if (!anchor.getElementsByTagNameNS(wp, 'wrapNone').length) continue;
+      const id = anchor.getElementsByTagNameNS('*', 'blip')[0]?.getAttributeNS(rel, 'embed');
+      // One image relationship can be reused by both foreground and background.
+      const drawing = id && images.get(id)?.shift();
+      if (!['1', 'true', 'on'].includes(anchor.getAttribute('behindDoc') ?? '')) continue;
+      if (!drawing || !drawing.cssStyle || !drawing.children?.[0]?.cssStyle) continue;
+      const horizontal = anchor.getElementsByTagNameNS(wp, 'positionH')[0];
+      const vertical = anchor.getElementsByTagNameNS(wp, 'positionV')[0];
+      if (horizontal?.getAttribute('relativeFrom') !== 'page' || vertical?.getAttribute('relativeFrom') !== 'page') continue;
+      const x = horizontal.getElementsByTagNameNS(wp, 'align')[0]?.textContent;
+      const y = vertical.getElementsByTagNameNS(wp, 'align')[0]?.textContent;
+      const dx = x === 'center' ? 50 : x === 'right' ? 100 : 0;
+      const dy = y === 'center' ? 50 : y === 'bottom' ? 100 : 0;
+      const { width, height } = drawing.children[0].cssStyle;
+      Object.assign(drawing.cssStyle, {
+        position: 'absolute', width, height, zIndex: '-1', pointerEvents: 'none',
+        left: x ? `${dx}%` : drawing.cssStyle.left,
+        top: y ? `${dy}%` : drawing.cssStyle.top,
+        transform: `translate(-${dx}%, -${dy}%)`,
+      });
+    }
+  }
+}
+
+// A Word section can contain many unrelated tables. The horizontal overflow
+// of one table must not shift the surrounding paragraphs or the other tables.
+function isolateTableScroll(root: HTMLElement) {
+  for (const table of root.querySelectorAll('article > table, header > table, footer > table')) {
+    const wrapper = root.ownerDocument.createElement('div');
+    wrapper.className = 'docx-table-scroll';
+    table.before(wrapper);
+    wrapper.append(table);
   }
 }
 
@@ -254,8 +361,8 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         container.innerHTML = '';
         if (styleContainer) styleContainer.innerHTML = '';
 
-        // ★ 内容与样式都渲染进离屏容器（experimental=false 时 renderAsync
-        //   不做布局测量，离屏渲染安全）。这样进行中的旧 renderAsync 永远
+        // ★ 内容与样式都渲染进离屏容器（experimental=false 时 renderDocument
+        //   不做布局测量，离屏渲染安全）。这样进行中的旧渲染任务永远
         //   触碰不到真实 DOM：切换文件时若旧文档解析得慢、在新渲染开始后才
         //   完成，其"未经消毒"的输出只会写进已被丢弃的离屏节点，而不会
         //   晚到覆盖页面（消毒步骤因 token 过期被跳过的竞态由此根除）
@@ -265,7 +372,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
           className: 'docx-preview',
           inWrapper: true,
           ignoreWidth: false,
-          ignoreHeight: true, // 忽略高度，让内容自适应
+          ignoreHeight: false, // 仅设置 min-height，短封面保留纸高，长正文仍可自然伸展
           ignoreFonts: false,
           breakPages: true,
           ignoreLastRenderedPageBreak: true,
@@ -282,11 +389,16 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
           keepOrigin: true,
           debug: false,
         };
-        const source = await renderAsync(normalizedBuffer, detachedContent, detachedStyleContainer, options);
+        const source = await parseAsync(normalizedBuffer, options);
+        if (!isMounted || renderToken !== renderTokenRef.current) return;
+        const expressions = prepareDocxMath(source?.parts);
+        positionPageBackgrounds(source?.parts);
+        await renderDocument(source, detachedContent, detachedStyleContainer, options);
 
         if (isMounted && renderToken === renderTokenRef.current) {
           // ★ 渲染后使用 DOMPurify 进行完整安全消毒（移除危险标签+属性+协议）
-          sanitizeDocxContent(detachedContent, source?.documentPart?._xmlDocument);
+          sanitizeDocxContent(detachedContent, expressions);
+          isolateTableScroll(detachedContent);
           // 字号缩放：内联 font-size 改写为 calc(原值 × 缩放变量)，保留文档层级
           applyInlineFontScale(detachedContent);
           // 消毒完成后才一次性提交进真实 DOM
@@ -326,7 +438,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
     };
   }, [base64Content, scopeSelector]);
 
-  // renderAsync 完成后一次性提交文档。在移除骨架屏的同一帧计算纸张宽度，
+  // 渲染完成后一次性提交文档。在移除骨架屏的同一帧计算纸张宽度，
   // 避免手机先显示原宽页面再缩小。图片加载和面板调整由同一个观察器处理。
   useLayoutEffect(() => {
     if (isLoading || error) return;
@@ -574,9 +686,14 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
           padding: ${pageFallbackPaddingY}px ${pageFallbackPaddingX}px;
           margin-bottom: 28px;
           box-sizing: border-box;
-          overflow-wrap: break-word;
+          isolation: isolate;
+          overflow-wrap: anywhere;
           content-visibility: auto;
           contain-intrinsic-size: auto 794px auto 1123px;
+        }
+        /* 显式页高的横向纸张不应先占用一张竖版 A4 的空间。 */
+        ${scopeSelector} :is(section.docx-preview, section.docx)[style*="min-height"] {
+          contain-intrinsic-height: auto 0px;
         }
 
         /* 文档同时省略 w:pgSz 时避免 max-content 无限撑宽，默认收敛到 A4 纸宽（794px@96dpi） */
@@ -600,11 +717,40 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
           height: auto;
         }
 
-        /* 只在长算式或宽表溢出时横滑，避免整张纸被一行不可拆分的内容压缩。 */
-        ${scopeSelector} :where(section.docx-preview, section.docx) article:has(table, math) {
+        /* wrapNone 的浮动插图在库中用零宽占位节点定位，不能按占位宽度压缩。 */
+        ${scopeSelector} :where(section.docx-preview, section.docx) div[style*="width: 0px"][style*="height: 0px"] > img {
+          max-width: none;
+        }
+        ${scopeSelector} :where(section.docx-preview, section.docx) article {
+          min-width: 0;
+        }
+        ${scopeSelector} .docx-table-scroll > table {
+          max-width: 100%;
+        }
+        ${scopeSelector} math {
+          font-family: "STIX Two Math", "Cambria Math", "Latin Modern Math", "Noto Sans Math", math, serif;
+        }
+        ${scopeSelector} math * {
+          font-family: inherit;
+        }
+        /* The app reset removes MathML's default cell spacing, joining adjacent digits. */
+        ${scopeSelector} math mtd {
+          padding: 0.18em 0.35em;
+        }
+        ${scopeSelector} math[display="block"] {
+          math-style: normal;
+          line-height: normal;
+          width: max-content;
+          margin: 0.4em auto;
+        }
+        ${scopeSelector} math[data-align="left"] { margin-left: 0; }
+        ${scopeSelector} math[data-align="right"] { margin-right: 0; }
+        ${scopeSelector} .docx-table-scroll,
+        ${scopeSelector} :where(section.docx-preview, section.docx) p:has(math):not(td p) {
           min-width: 0;
           max-width: 100%;
           overflow-x: auto;
+          scrollbar-width: thin;
         }
 
         /* 被安全策略拦截的链接：明确的禁用观感 */

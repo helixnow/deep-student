@@ -6,11 +6,14 @@ import type {
 import type { OfficeDocumentCommandArgs } from '../../../../contracts/ipc/generated/L18-media-docs.ts';
 import type { CallContext } from '../../../kernel/api.ts';
 import { AppError, CommandError } from '../../../platform/errors/api.ts';
+import { memoryZipSource, ZipReader } from '../../../platform/zip/core/index.ts';
 import {
   convertOfficePdf, decodeOfficeBytes, encodeOfficeBytes,
   loadLibreOfficeKit, officeConversionSupported, resolveEnginePackage,
 } from '../../../platform/native/office/libreoffice-runtime.ts';
 import type { MediaPluginDeps } from './plugin-deps.ts';
+import { xmlTokens } from './document-xml.ts';
+import { MAX_PACKAGE_BYTES, MAX_PART_BYTES, MAX_PARTS } from './office-fidelity.ts';
 import { editorInput, MAX_DOCUMENT_BYTES, requiresWritable, validateOfficeRequest } from './office-document-request.ts';
 
 const OPTIONS = {
@@ -22,6 +25,7 @@ const OPTIONS = {
 const MAX_PROCESSES = 5;
 const MAX_PENDING = 32;
 const GEOMETRY_EVENTS = new Set([0, 1, 2, 3, 4, 5, 6, 13, 14, 17]);
+const CELL_FORMULA = 19;
 
 type OfficeReply = OfficeOpened | OfficeState | OfficeFrame | OfficeSnapshot |
   { base64: string; pageCount: number } | { native: boolean; convert: boolean } | null;
@@ -50,12 +54,37 @@ async function capabilities() {
   }
 }
 
+// Impress can omit an entire equation shape in the preview, PDF and saved copy.
+// Check actual DrawingML math, including AlternateContent choices, before either engine runs.
+async function hasSlideEquations(bytes: Uint8Array, signal: AbortSignal): Promise<boolean> {
+  const zip = await ZipReader.open(memoryZipSource(bytes), { maxEntries: MAX_PARTS });
+  let remaining = MAX_PACKAGE_BYTES;
+  for (const entry of zip.entries) {
+    if (!/^ppt\/slides\/[^/]+\.xml$/i.test(entry.name)) continue;
+    signal.throwIfAborted();
+    if (entry.size > remaining || entry.size > MAX_PART_BYTES) fail('OFFICE_INVALID_REQUEST');
+    remaining -= entry.size;
+    const data = await zip.readEntry(entry);
+    const encoding = data[0] === 0xff ? 'utf-16le' : data[0] === 0xfe ? 'utf-16be' : 'utf-8';
+    const slide = new TextDecoder(encoding).decode(data);
+    if (!slide.includes('oMath')) continue;
+    let mathDepth = 0;
+    for (const token of xmlTokens(slide)) {
+      if (token.local === 'm') mathDepth += token.kind === 'start' ? 1 : -1;
+      if (mathDepth > 0 && token.kind === 'start' && token.local === 'oMath') return true;
+    }
+  }
+  return false;
+}
+
 class OfficeSession {
   private readonly events: OfficeState['events'] = [];
   private readonly unsubscribe: () => void;
   private tail: Promise<unknown> = Promise.resolve();
   private closing?: Promise<void>;
   private pending = 0;
+  private editingCell = false;
+  private cellEdits = 0;
   private presenting = false;
   private readonly doc: EditorDocument;
   readonly owner: string;
@@ -73,6 +102,10 @@ class OfficeSession {
     this.unsubscribe = doc.onEvent(event => {
       if (event.kind === 'failure') {
         void this.close().catch(onCleanupError);
+      } else if (event.kind === 'callback' && event.type === CELL_FORMULA && this.editingCell) {
+        // Calc may keep its document revision unchanged until Enter even though a snapshot
+        // already includes the new cell text. Navigation also emits this event, so ignore it.
+        this.cellEdits += 1;
       } else if (event.kind === 'callback' && GEOMETRY_EVENTS.has(event.type) && event.payload.length <= 16_384) {
         if (this.events.length === 64) this.events.shift();
         this.events.push({ type: event.type, payload: event.payload });
@@ -114,7 +147,7 @@ class OfficeSession {
     const selection = this.presenting ? '' : await this.doc.getSelection('text/plain;charset=utf-8');
     return {
       info: { width, height, documentType, part, rectangles, parts: [...parts] },
-      revision: this.doc.revision,
+      revision: this.doc.revision + this.cellEdits,
       // Never advertise a prefix as the whole selection: replacing it would delete unseen text.
       selection: selection.length <= 256 * 1024 && new TextEncoder().encode(selection).byteLength <= 256 * 1024
         ? selection : '',
@@ -154,14 +187,18 @@ class OfficeSession {
         return this.frame(await doc.presentationFrame());
       case 'snapshot': {
         const { bytes, revision } = await doc.exportSnapshot();
-        return { base64: encodeOfficeBytes(bytes, MAX_DOCUMENT_BYTES), revision };
+        return { base64: encodeOfficeBytes(bytes, MAX_DOCUMENT_BYTES), revision: revision + this.cellEdits };
       }
       case 'part':
         return this.state(await doc.setPart(action.part));
       case 'input':
         for (const event of action.events) {
           signal.throwIfAborted();
-          await doc.input(editorInput(event));
+          this.editingCell = doc.initialInfo.documentType === 'spreadsheet' &&
+            (event.op === 'composition' || event.op === 'paste' || (event.op === 'key' &&
+              (event.character !== 0 || event.key === 1283 || event.key === 1286)));
+          try { await doc.input(editorInput(event)); }
+          finally { this.editingCell = false; }
         }
         break;
       case 'command':
@@ -224,6 +261,7 @@ export function registerOfficeDocument(ctx: Context, plugin: Pick<MediaPluginDep
       try {
         const bytes = decodeOfficeBytes(request.base64, MAX_DOCUMENT_BYTES);
         if (!bytes) throw new CommandError(AppError.validation('OFFICE_INVALID_REQUEST'));
+        if (request.format === 'pptx' && await hasSlideEquations(bytes, signal)) fail('OFFICE_UNSUPPORTED_CONTENT');
         if (request.op === 'convert') {
           const result = await convertOfficePdf({ ...OPTIONS, format: request.format, bytes, signal });
           signal.throwIfAborted();

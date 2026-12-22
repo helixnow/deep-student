@@ -13,11 +13,11 @@ import { preferredScrollBehavior } from '@/styles/motion-springs';
  * - Excel 式单元格点击/拖选高亮 + 行列头联动 + 键盘方向键移动选区
  */
 
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { useTranslation } from 'react-i18next';
 import ExcelJS from 'exceljs';
-import DOMPurify from 'dompurify';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { CaretLeft, CaretRight, DownloadSimple, Warning, Table as TableIcon } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -29,21 +29,6 @@ import {
   waitForNextFrame,
   clampNumber,
 } from './previewUtils';
-/**
- * 使用 DOMPurify 消毒生成的 HTML
- * 仅允许表格相关的安全标签和属性，移除 javascript: 链接等 XSS 向量
- */
-function sanitizeXlsxHtml(rawHtml: string): string {
-  return DOMPurify.sanitize(rawHtml, {
-    ALLOWED_TAGS: [
-      'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th',
-      'colgroup', 'col', 'caption', 'span', 'br', 'b', 'i', 'em', 'strong', 'sub', 'sup',
-    ],
-    ALLOWED_ATTR: ['class', 'style', 'colspan', 'rowspan', 'id', 'data-xlsx-cell', 'data-xlsx-sheet'],
-    ALLOW_DATA_ATTR: false,
-  }) as string;
-}
-
 // ============================================================================
 // 数字格式（numFmt）尽力而为的格式化
 // ============================================================================
@@ -70,102 +55,157 @@ function formatDateValue(date: Date, numFmt?: string): string {
   return date.toLocaleDateString(undefined, options);
 }
 
-/**
- * 常见数字格式的尽力而为渲染：百分比、千分位、固定小数位、货币符号。
- * 无法识别的格式回退为 String(value)，保证不丢数据。
- */
-function formatNumericValue(value: number, numFmt?: string): string {
-  if (!numFmt || numFmt === 'General' || numFmt === '@' || !Number.isFinite(value)) {
-    return String(value);
-  }
-  // 只取正数段；token 探测在剥离引号字面量后的串上进行
-  // （如 0.0"%"、0" kg" 中引号内的 % / 数字不是格式 token）
-  const fmt = numFmt.split(';')[0];
-  const tokenFmt = fmt.replace(/"[^"]*"/g, '');
-  const fracMatch = /\.([0#]+)/.exec(tokenFmt);
-  const frac = fracMatch?.[1] ?? '';
-  // 上限 20：超长小数段（损坏/恶意 numFmt）会让 toFixed/toLocaleString 抛 RangeError
-  const minFrac = Math.min((frac.match(/0/g) ?? []).length, 20);
-  const maxFrac = Math.min(Math.max(minFrac, frac.length), 20);
-
-  if (tokenFmt.includes('%')) {
-    const percentage = (value * 100).toFixed(maxFrac);
-    if (minFrac === maxFrac) return percentage + '%';
-    const [whole, fraction = ''] = percentage.split('.');
-    const digits = fraction.replace(/0+$/, '').padEnd(minFrac, '0');
-    return whole + (digits ? '.' + digits : '') + '%';
-  }
-  if (/^0+$/.test(fmt) && Number.isSafeInteger(value)) {
-    return (value < 0 ? '-' : '') + String(Math.abs(value)).padStart(fmt.length, '0');
-  }
-  if (!/[#0]/.test(tokenFmt)) return String(value);
-
-  const useGrouping = /[#0],[#0]/.test(tokenFmt);
-  let text: string;
-  try {
-    text = value.toLocaleString(undefined, {
-      minimumFractionDigits: minFrac,
-      maximumFractionDigits: maxFrac,
-      useGrouping,
-    });
-  } catch {
-    text = String(value);
-  }
-
-  // 货币符号：优先 [$¥-804] 形式，其次格式串中的裸符号
-  let symbol = '';
-  const bracket = /\[\$([^\]-]+)[^\]]*\]/.exec(fmt);
-  if (bracket) {
-    symbol = bracket[1];
-  } else {
-    const direct = /[$¥€£]/.exec(fmt.replace(/\[[^\]]*\]/g, ''));
-    if (direct) symbol = direct[0];
-  }
-  if (symbol) {
-    text = text.startsWith('-') ? `-${symbol}${text.slice(1)}` : `${symbol}${text}`;
-  }
-  return text;
+/** Decode only display literals. Excel's spacing (_), fill (*) and colour markers
+ * are layout instructions. Never evaluate formula text. */
+function numberAffix(text: string): string {
+  return text.replace(/"([^"]*)"|\\(.)|\[\$([^\]-]*)[^\]]*\]|\[[^\]]*\]|[_*].|\?/g,
+    (_, literal, escaped, currency) => literal ?? escaped ?? currency ?? '');
 }
 
-// ExcelJS 读取公式时将 t="str" 的空 <v/> 和缺失 <v> 都折叠成 undefined。
-// 仅在可见范围内确有无结果公式时，按工作簿关系定位原表并补回显式空串。
-async function restoreEmptyFormulaResults(workbook: ExcelJS.Workbook, buffer: ArrayBuffer): Promise<void> {
-  const missing = new Map<string, Map<string, ExcelJS.Cell>>();
-  for (const sheet of workbook.worksheets) {
-    const cells = new Map<string, ExcelJS.Cell>();
-    sheet.eachRow((row, r) => {
-      if (r > MAX_RENDER_ROWS) return;
-      row.eachCell((cell, c) => {
-        if (c <= MAX_RENDER_COLS && cell.type === ExcelJS.ValueType.Formula && cell.result == null) {
-          cells.set(cell.address, cell);
-        }
-      });
-    });
-    if (cells.size) missing.set(sheet.name, cells);
+function formatNumericValue(value: number, numFmt?: string): string {
+  if (!numFmt || numFmt === 'General' || numFmt === '@' || !Number.isFinite(value)) return String(value);
+  const sections = numFmt.split(/;(?=(?:[^"]*"[^"]*")*[^"]*$)/);
+  const section = value < 0 && sections.length > 1 ? 1 : value === 0 && sections.length > 2 ? 2 : 0;
+  const fmt = sections[section];
+  if (!fmt) return '';
+  // Retain offsets into the original format, so the prefix/suffix preserve quoted units.
+  const tokens = fmt.replace(/"[^"]*"|\[[^\]]*\]|[\\_*]./g, token => ' '.repeat(token.length));
+  const match = /[0#][0#,]*(?:\.[0#]+)?(?:E[+-]0+)?/i.exec(tokens);
+  if (!match) {
+    const literal = numberAffix(fmt).trim();
+    return value === 0 && literal ? literal : String(value);
   }
-  if (!missing.size) return;
-  const { default: JSZip } = await import('jszip');
-  const archive = await JSZip.loadAsync(buffer);
-  const parser = new DOMParser();
-  const readXml = async (path: string) => {
-    const text = await archive.file(path)?.async('string');
-    return text ? parser.parseFromString(text, 'application/xml') : null;
-  };
-  const book = await readXml('xl/workbook.xml');
-  const rels = await readXml('xl/_rels/workbook.xml.rels');
-  if (!book || !rels) return;
-  const paths = new Map(Array.from(rels.getElementsByTagNameNS('*', 'Relationship'),
-    rel => [rel.getAttribute('Id'), rel.getAttribute('Target')]));
-  for (const sheet of Array.from(book.getElementsByTagNameNS('*', 'sheet'))) {
-    const cells = missing.get(sheet.getAttribute('name') ?? '');
-    const target = paths.get(sheet.getAttribute('r:id'));
-    if (!cells || !target) continue;
-    const xml = await readXml(target.startsWith('/') ? target.slice(1) : 'xl/' + target);
-    for (const node of Array.from(xml?.querySelectorAll('c[t="str"]') ?? [])) {
-      const cell = cells.get(node.getAttribute('r') ?? '');
-      if (cell && node.querySelector('v')?.textContent === '') cell.model.result = '';
+  const [integer, fraction = ''] = match[0].split(/[Ee]/)[0].split('.');
+  const minFraction = Math.min(20, fraction.replace(/#/g, '').length);
+  const maxFraction = Math.min(20, fraction.length);
+  const scale = integer.match(/,+$/)?.[0].length ?? 0;
+  const amount = Math.abs(value) * (tokens.includes('%') ? 100 : 1) / (1000 ** scale);
+  const prefix = numberAffix(fmt.slice(0, match.index));
+  const suffix = numberAffix(fmt.slice(match.index + match[0].length));
+  const negative = value < 0 && section === 0 ? '-' : '';
+  const exponent = /E([+-])(0+)/i.exec(match[0]);
+  let amountText: string;
+  if (exponent) {
+    const [mantissa, power] = amount.toExponential(maxFraction).split('e');
+    const sign = power.startsWith('-') ? '-' : exponent[1] === '+' ? '+' : '';
+    amountText = mantissa + 'E' + sign + power.slice(1).padStart(exponent[2].length, '0');
+  } else if (Number.isSafeInteger(amount) && /^0+$/.test(match[0])) {
+    amountText = String(amount).padStart(integer.length, '0');
+  } else {
+    amountText = amount.toLocaleString(undefined, {
+      minimumIntegerDigits: clampNumber(integer.replace(/[^0]/g, '').length, 1, 21),
+      minimumFractionDigits: minFraction, maximumFractionDigits: maxFraction,
+      useGrouping: /[#0],[#0]/.test(integer),
+    });
+  }
+  return negative + prefix + amountText + suffix;
+}
+
+interface SheetMetadata {
+  merges: MergeBounds[];
+  emptyResults: string[];
+  lastRow: number;
+  lastCol: number;
+}
+
+/**
+ * ExcelJS compares literal tag names. Some producers prefix SpreadsheetML (e.g. x:sheet)
+ * instead of using the default namespace. Leave other namespaces, text and CDATA alone.
+ */
+function normalizeGridXml(xml: string): string {
+  const prefix = /\bxmlns:([\w.-]+)\s*=\s*["']http:\/\/schemas\.openxmlformats\.org\/spreadsheetml\/2006\/main["']/.exec(xml)?.[1];
+  if (!prefix) return xml;
+  return xml.replace(/<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|<(\/?)([\w.-]+):/g,
+    (tag, slash, ns) => ns === prefix ? '<' + slash : tag);
+}
+
+function sheetMetadata(xml: string): SheetMetadata {
+  const merges: MergeBounds[] = [];
+  let lastRow = 0;
+  let lastCol = 0;
+  // Preserve merges separately. ExcelJS checks each new merge against every earlier one
+  // and allocates a cell for every covered coordinate, even outside the viewport.
+  const group = /<mergeCells\b[^>]*>([\s\S]*?)<\/mergeCells>/.exec(xml)?.[1];
+  if (group) {
+    for (const [, start, end] of group.matchAll(/<mergeCell\b[^>]*?\bref\s*=\s*["']([A-Z]+\d+):([A-Z]+\d+)["']/gi)) {
+      const a = parseCellAddress(start);
+      const b = parseCellAddress(end);
+      if (!a || !b || a.row < 1 || b.row < a.row || b.col < a.col || b.row > 1048576 || b.col > 16384) continue;
+      merges.push({ top: a.row, left: a.col, bottom: b.row, right: b.col });
+      lastRow = Math.max(lastRow, b.row);
+      lastCol = Math.max(lastCol, b.col);
+    }
+    merges.sort((a, b) => a.top - b.top);
+  }
+
+  // ExcelJS folds a typed empty string result and a missing formula result together.
+  // Only inspect string cells with an explicit empty value. Avoid parsing the full sheet DOM.
+  const emptyResults: string[] = [];
+  if (/\bt=["']str["']/.test(xml)) {
+    for (const [, attr, body] of xml.matchAll(/<c\s+([^>]*\bt=["']str["'][^>]*?)(?<!\/)>([\s\S]*?)<\/c>/g)) {
+      if (!/<f\b/.test(body) || !/<v\s*(?:\/>|><\/v>)/.test(body)) continue;
+      const address = /\br=["']([A-Z]+\d+)["']/.exec(attr)?.[1];
+      if (address) emptyResults.push(address);
     }
   }
+  return { merges, emptyResults, lastRow, lastCol };
+}
+
+/** Build an in-memory grid-only package. The original bytes and download stay untouched. */
+async function readGridWorkbook(buffer: ArrayBuffer): Promise<CachedWorkbook> {
+  const { default: JSZip } = await import('jszip');
+  const archive = await JSZip.loadAsync(buffer);
+  const grid = new JSZip();
+  const parser = new DOMParser();
+  const read = async (path: string) => {
+    const source = await archive.file(path)?.async('string');
+    if (source === undefined) return '';
+    const xml = normalizeGridXml(source);
+    grid.file(path, xml);
+    return xml;
+  };
+  // Include the package declaration in integrity checks even when omitting non-grid parts.
+  const types = await archive.file('[Content_Types].xml')?.async('string');
+  if (!types || parser.parseFromString(types, 'application/xml').documentElement.localName !== 'Types') {
+    throw new Error('Invalid package XML');
+  }
+  const book = parser.parseFromString(await read('xl/workbook.xml'), 'application/xml');
+  const rels = parser.parseFromString(await read('xl/_rels/workbook.xml.rels'), 'application/xml');
+  const paths = new Map(Array.from(rels.getElementsByTagNameNS('*', 'Relationship'),
+    rel => [rel.getAttribute('Id'), rel.getAttribute('Target')]));
+  await read('xl/styles.xml');
+  await read('xl/sharedStrings.xml');
+  const metadata = new Map<string, SheetMetadata>();
+  for (const sheet of Array.from(book.getElementsByTagNameNS('*', 'sheet'))) {
+    const target = paths.get(sheet.getAttribute('r:id'));
+    if (!target) continue;
+    const path = target.startsWith('/') ? target.slice(1) : 'xl/' + target;
+    if (!/^xl\/worksheets\/sheet\d+\.xml$/i.test(path)) continue;
+    const xml = await read(path);
+    if (xml) metadata.set(sheet.getAttribute('name') ?? '', sheetMetadata(xml));
+  }
+  if (!metadata.size && book.getElementsByTagNameNS('*', 'sheet').length) throw new Error('Invalid workbook XML');
+  // Only cell text and presentation are needed. Filter buttons, drawings and linked targets
+  // are not displayed here and can reference package types the grid reader cannot parse.
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(await grid.generateAsync({ type: 'arraybuffer' }), {
+    ignoreNodes: ['mergeCells', 'tableParts', 'drawing', 'picture', 'hyperlinks'],
+  });
+  for (const sheet of workbook.worksheets) {
+    const meta = metadata.get(sheet.name);
+    if (!meta) continue;
+    for (const address of meta.emptyResults) {
+      const pos = parseCellAddress(address);
+      const cell = pos && sheet.findCell(pos.row, pos.col);
+      if (cell?.type === ExcelJS.ValueType.Formula && cell.result == null) cell.model.result = '';
+    }
+    meta.lastRow = Math.max(meta.lastRow, sheet.rowCount);
+    // columnCount skips completely blank rows, including styled, merged templates.
+    for (let i = 1, n = sheet.rowCount; i <= n; i++) {
+      meta.lastCol = Math.max(meta.lastCol, sheet.findRow(i)?.cellCount ?? 0);
+    }
+  }
+  return { workbook, metadata, sheets: new Map() };
 }
 
 /** 将 ExcelJS 单元格值安全地转为字符串（应用常见 numFmt） */
@@ -235,8 +275,6 @@ function isNumericLike(cell: ExcelJS.Cell): boolean {
   return false;
 }
 
-/** 渲染行数上限（超大表格截断展示，避免一次性渲染数十万 DOM 节点卡死页面） */
-const MAX_RENDER_ROWS = 1000;
 /** 渲染列数上限（异常宽表可能声明数千列，同样需要截断） */
 const MAX_RENDER_COLS = 256;
 
@@ -246,7 +284,8 @@ const CORRUPT_XLSX_ERROR_RE =
 
 interface CachedWorkbook {
   workbook: ExcelJS.Workbook;
-  /** 已转换 Sheet 的 HTML 缓存（索引 → SheetData） */
+  metadata: Map<string, SheetMetadata>;
+  /** 已计算 Sheet 的分段与宽度（索引 → SheetData） */
   sheets: Map<number, SheetData>;
 }
 
@@ -334,50 +373,11 @@ interface MergeBounds {
   right: number;
 }
 
-/**
- * 读取工作表的合并区间边界。
- * 优先读 ExcelJS 内部 _merges（Range 对象字典，O(合并数)）；
- * 不能走 worksheet.model.merges——model getter 会序列化整表所有行/单元格，
- * 在超大表（截断前十万行级）上等于把文件重新解析一遍，截断优化全被抵消。
- * _merges 缺失时（未来版本变更）退回 model.merges 的 "A1:B2" 字符串解析。
- */
-function readMergeBounds(worksheet: ExcelJS.Worksheet): MergeBounds[] {
-  const internal = (worksheet as unknown as { _merges?: Record<string, MergeBounds> })._merges;
-  if (internal && typeof internal === 'object') {
-    return Object.values(internal).filter(
-      (m) =>
-        m &&
-        typeof m.top === 'number' &&
-        typeof m.left === 'number' &&
-        typeof m.bottom === 'number' &&
-        typeof m.right === 'number'
-    );
-  }
-  const merges: string[] = (worksheet.model as { merges?: string[] })?.merges ?? [];
-  const bounds: MergeBounds[] = [];
-  for (const range of merges) {
-    const [startAddr, endAddr] = range.split(':');
-    if (!startAddr || !endAddr) continue;
-    const start = parseCellAddress(startAddr);
-    const end = parseCellAddress(endAddr);
-    if (!start || !end) continue;
-    bounds.push({ top: start.row, left: start.col, bottom: end.row, right: end.col });
-  }
-  return bounds;
-}
-
-/**
- * ★ 2026-06-12（审阅问题 M4）：从 worksheet 的合并区间构建 rowspan/colspan 映射。
- * 旧实现的 mergeAttr 永远为空数组（注释自承"跳过"），合并单元格全部错位。
- *
- * ★ 截断边界裁剪：merges 覆盖全表，而渲染网格截断到 maxRow/maxCol。
- * 若不裁剪，跨截断边界的 rowspan/colspan 会越界撑出表格。
- */
-function buildMergeMaps(worksheet: ExcelJS.Worksheet, maxRow: number, maxCol: number): MergeMaps {
+function buildMergeMaps(merges: MergeBounds[], maxRow: number, maxCol: number): MergeMaps {
   const masters = new Map<string, { rowspan: number; colspan: number }>();
   const covered = new Set<string>();
 
-  for (const merge of readMergeBounds(worksheet)) {
+  for (const merge of merges) {
     // 防御异常区间（end 在 start 之前的畸形数据会产生负跨度、错位整行）
     if (merge.bottom < merge.top || merge.right < merge.left) continue;
     // 主单元格（左上角）在截断区外：整个合并区间不会被渲染
@@ -400,15 +400,6 @@ function buildMergeMaps(worksheet: ExcelJS.Worksheet, maxRow: number, maxCol: nu
   }
 
   return { masters, covered };
-}
-
-/** HTML 转义（含引号：sheetName 会进入属性值上下文） */
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 // ============================================================================
@@ -486,33 +477,31 @@ function hexLuminance(hex: string): number {
 
 /**
  * 从 ExcelJS 单元格样式生成内联 CSS。
- * 性能：无样式单元格立即返回空串，不产生额外 DOM 负担；
+ * 性能：无样式单元格不设置行内样式，不产生额外 DOM 负担；
  * 跳过黑色字体/白色填充（交给主题变量，保证暗色主题可读）。
  */
-function cellStyleToCss(cell: ExcelJS.Cell): string {
+function cellStyle(cell: ExcelJS.Cell): React.CSSProperties {
   const style = cell.style;
-  if (!style || (style.font === undefined && style.fill === undefined && style.alignment === undefined)) {
-    return '';
-  }
-  const parts: string[] = [];
+  const css: React.CSSProperties = {};
+  if (!style) return css;
   let hasFontColor = false;
 
   const font = style.font;
   if (font) {
-    if (font.bold) parts.push('font-weight:600');
-    if (font.italic) parts.push('font-style:italic');
+    if (font.bold) css.fontWeight = 600;
+    if (font.italic) css.fontStyle = 'italic';
     const deco: string[] = [];
     if (font.underline && font.underline !== 'none') deco.push('underline');
     if (font.strike) deco.push('line-through');
-    if (deco.length > 0) parts.push(`text-decoration:${deco.join(' ')}`);
+    if (deco.length > 0) css.textDecoration = deco.join(' ');
     if (typeof font.size === 'number' && Number.isFinite(font.size) && font.size > 0 && font.size !== 11) {
       // clamp 防御异常字号（NaN/Infinity 已排除；极端值会撑爆行高）
-      parts.push(`font-size:calc(${clampNumber(font.size, 5, 128)}pt * var(--xlsx-font-scale, 1) * 0.85)`);
+      css.fontSize = `calc(${clampNumber(font.size, 5, 128)}pt * var(--xlsx-font-scale, 1) * 0.85)`;
     }
     const fontColor = resolveColor(font.color as LooseColor | undefined);
     // 黑色字体视为默认色，交给主题 foreground（否则暗色主题下不可读）
     if (fontColor && fontColor !== '#000000') {
-      parts.push(`color:${fontColor}`);
+      css.color = fontColor;
       hasFontColor = true;
     }
   }
@@ -522,11 +511,11 @@ function cellStyleToCss(cell: ExcelJS.Cell): string {
     const fillColor = resolveColor((fill as ExcelJS.FillPattern).fgColor as LooseColor | undefined);
     // 白色填充视为无填充，交给主题背景
     if (fillColor && fillColor !== '#ffffff') {
-      parts.push(`background-color:${fillColor}`);
+      css.backgroundColor = fillColor;
       if (!hasFontColor) {
         // 填充色来自文件数据（假设黑字白底设计），必须按亮度给对比色，
         // 不能用主题 token（暗色主题的 foreground 在浅色填充上不可读）
-        parts.push(`color:${hexLuminance(fillColor) > 0.55 ? '#1f2328' : '#ffffff'}`);
+        css.color = hexLuminance(fillColor) > 0.55 ? '#1f2328' : '#ffffff';
       }
     }
   }
@@ -534,17 +523,14 @@ function cellStyleToCss(cell: ExcelJS.Cell): string {
   const align = style.alignment;
   if (align) {
     if (align.horizontal === 'center' || align.horizontal === 'right' || align.horizontal === 'justify') {
-      parts.push(`text-align:${align.horizontal}`);
+      css.textAlign = align.horizontal;
     } else if (align.horizontal === 'left') {
-      parts.push('text-align:left');
+      css.textAlign = 'left';
     }
-    if (align.vertical === 'top') parts.push('vertical-align:top');
-    else if (align.vertical === 'middle') parts.push('vertical-align:middle');
-    // 窄屏（<32.5rem 视口）下 26rem 固定上限会超出可视宽度，用 80vw 兜底
-    if (align.wrapText) parts.push('white-space:normal;word-break:break-word;max-width:min(26rem,80vw)');
+    if (align.vertical === 'top') css.verticalAlign = 'top';
+    else if (align.vertical === 'middle') css.verticalAlign = 'middle';
   }
-
-  return parts.join(';');
+  return css;
 }
 
 /** Excel 列宽（字符数）→ 像素（Calibri 11 近似），限制在合理区间 */
@@ -552,85 +538,132 @@ function columnWidthPx(width: number): number {
   return Math.round(clampNumber(width * 7 + 5, 28, 480));
 }
 
-interface SheetHtmlResult {
-  html: string;
-  totalRows: number;
-  totalCols: number;
-  renderedRows: number;
-  renderedCols: number;
+interface SheetBlock {
+  start: number;
+  end: number;
+  merges: MergeBounds[];
 }
 
-/** 将 ExcelJS worksheet 转为 HTML table 字符串 */
-function worksheetToHtml(worksheet: ExcelJS.Worksheet, sheetName: string): SheetHtmlResult {
-  // 必须用 rowCount/columnCount（已用区域边界）而非 actualRowCount/actualColumnCount：
-  // actual* 只数"有值"的行/列，数据区内任何空白行、空白列都会让计数小于真实边界，
-  // 导致尾部数据行被静默丢弃且截断提示不出现（totalRows == renderedRows）。
-  // 另外 actualColumnCount 会遍历全表每个单元格，rowCount/columnCount 则是 O(行数)。
-  const totalRows = worksheet.rowCount;
-  const totalCols = worksheet.columnCount;
-  const renderRows = Math.min(totalRows, MAX_RENDER_ROWS);
-  const renderCols = Math.min(totalCols, MAX_RENDER_COLS);
+interface SheetData {
+  worksheet: ExcelJS.Worksheet;
+  totalRows: number;
+  totalCols: number;
+  renderedCols: number;
+  isEmpty: boolean;
+  frozenRows: number;
+  frozenCols: number;
+  pinned?: SheetBlock;
+  blocks: SheetBlock[];
+  widths: number[];
+  width: number;
+}
 
-  if (renderRows === 0 || renderCols === 0) {
-    return { html: '', totalRows, totalCols, renderedRows: 0, renderedCols: 0 };
-  }
-
-  const { masters, covered } = buildMergeMaps(worksheet, renderRows, renderCols);
-
-  const rows: string[] = [];
-  rows.push(`<table data-xlsx-sheet="${escapeHtml(sheetName)}">`);
-
-  // 列宽保真：colgroup（第一列为行号列）
-  rows.push('<colgroup><col>');
-  for (let c = 1; c <= renderCols; c++) {
-    const width = worksheet.getColumn(c)?.width;
-    rows.push(
-      typeof width === 'number' && width > 0
-        ? `<col style="width:${columnWidthPx(width)}px">`
-        : '<col>'
-    );
-  }
-  rows.push('</colgroup>');
-
-  rows.push('<thead><tr><th class="xlsx-corner"></th>');
-  for (let c = 1; c <= renderCols; c++) {
-    rows.push(`<th class="xlsx-column-header">${columnLabel(c)}</th>`);
-  }
-  rows.push('</tr></thead><tbody>');
-
-  // 按固定网格遍历（行/列均含空白），保证合并跨度与列对齐正确
-  for (let r = 1; r <= renderRows; r++) {
-    const row = worksheet.getRow(r);
-    const cells: string[] = [`<th class="xlsx-row-header">${r}</th>`];
-
-    for (let c = 1; c <= renderCols; c++) {
-      const key = `${r}:${c}`;
-      if (covered.has(key)) continue;
-
-      const cell = row.getCell(c);
-      const escaped = escapeHtml(cellToString(cell));
-
-      const span = masters.get(key);
-      const spanAttr = span
-        ? `${span.colspan > 1 ? ` colspan="${span.colspan}"` : ''}${span.rowspan > 1 ? ` rowspan="${span.rowspan}"` : ''}`
-        : '';
-      // 数值/日期默认右对齐（Excel 惯例）；样式仅对有样式的单元格输出，控制 DOM 体积
-      const classAttr = isNumericLike(cell) ? ' class="xlsx-num"' : '';
-      const css = cellStyleToCss(cell);
-      const styleAttr = css ? ` style="${css}"` : '';
-      cells.push(`<td data-xlsx-cell="${columnLabel(c)}${r}"${classAttr}${spanAttr}${styleAttr}>${escaped}</td>`);
+/** Keep a vertical merge in one tbody. Only visible blocks ever create cell nodes. */
+function layoutSheet(worksheet: ExcelJS.Worksheet, meta: SheetMetadata): SheetData {
+  const { lastRow: totalRows, lastCol: totalCols, merges } = meta;
+  const renderedCols = Math.min(totalCols, MAX_RENDER_COLS);
+  const frozen = worksheet.views?.find(view => view.state === 'frozen');
+  const frozenRows = frozen?.state === 'frozen' ? clampNumber(frozen.ySplit ?? 0, 0, totalRows) : 0;
+  const frozenCols = frozen?.state === 'frozen' ? clampNumber(frozen.xSplit ?? 0, 0, renderedCols) : 0;
+  let mergeIndex = 0;
+  const block = (start: number, rows: number): SheetBlock => {
+    const result: SheetBlock = { start, end: Math.min(start + rows - 1, totalRows), merges: [] };
+    while (mergeIndex < merges.length && merges[mergeIndex].top <= result.end) {
+      const range = merges[mergeIndex++];
+      if (range.left > renderedCols) continue;
+      result.merges.push(range);
+      result.end = Math.max(result.end, range.bottom);
     }
-    rows.push(`<tr>${cells.join('')}</tr>`);
-  }
-
-  rows.push('</tbody></table>');
-  return {
-    html: rows.join(''),
-    totalRows,
-    totalCols,
-    renderedRows: renderRows,
-    renderedCols: renderCols,
+    return result;
   };
+  const pinned = frozenRows ? block(1, frozenRows) : undefined;
+  const blocks: SheetBlock[] = [];
+  const blockRows = clampNumber(Math.floor(320 / Math.max(1, renderedCols)), 4, 48);
+  for (let start = (pinned?.end ?? 0) + 1; start <= totalRows;) {
+    const next = block(start, blockRows);
+    blocks.push(next);
+    start = next.end + 1;
+  }
+  const widths = Array.from({ length: renderedCols }, (_, i) => {
+    const width = worksheet.getColumn(i + 1)?.width;
+    return width && width > 0 ? Math.max(84, columnWidthPx(width)) : 144;
+  });
+  // Keep the width stable when a later row contains a long string, date or amount.
+  // Inspect values only when opening this sheet, never inside a scroll handler.
+  worksheet.eachRow(row => row.eachCell((cell, col) => {
+    if (col > renderedCols) return;
+    const value = cell.type === ExcelJS.ValueType.Formula ? cell.result : cell.value;
+    if (typeof value === 'number') {
+      const min = cell.numFmt && /[,$¥€£]/.test(cell.numFmt) ? 144 : 88;
+      widths[col - 1] = Math.max(widths[col - 1], min, String(Math.trunc(value)).length * 9 + 24);
+    } else if (value instanceof Date) {
+      widths[col - 1] = Math.max(widths[col - 1], /[hs]/i.test(cell.numFmt ?? '') ? 206 : 112);
+    } else if (typeof value === 'string' && !cell.alignment?.wrapText) {
+      widths[col - 1] = Math.max(widths[col - 1], Math.min(320, value.length * 8 + 24));
+    }
+  }));
+  return {
+    worksheet, totalRows, totalCols, renderedCols, frozenRows, frozenCols, pinned, blocks,
+    isEmpty: !totalRows || !totalCols, widths, width: widths.reduce((sum, width) => sum + width, 56),
+  };
+}
+
+function rowBlock(sheet: SheetData, row: number): number {
+  if (sheet.pinned && row <= sheet.pinned.end) return -1;
+  let start = 0;
+  let end = sheet.blocks.length - 1;
+  while (start < end) {
+    const mid = (start + end) >> 1;
+    if (sheet.blocks[mid].end < row) start = mid + 1;
+    else end = mid;
+  }
+  return start;
+}
+
+function mergedCell(sheet: SheetData, pos: CellPos): MergeBounds | undefined {
+  const index = rowBlock(sheet, pos.row);
+  const group = index < 0 ? sheet.pinned : sheet.blocks[index];
+  return group?.merges.find(m =>
+    m.top <= pos.row && m.bottom >= pos.row && m.left <= pos.col && m.right >= pos.col);
+}
+
+const GridRows = React.memo(function GridRows({ sheet, block, index, measure }: {
+  sheet: SheetData;
+  block: SheetBlock;
+  index?: number;
+  measure?: (node: HTMLTableSectionElement | null) => void;
+}) {
+  const rows: React.ReactNode[] = [];
+  const { masters, covered } = buildMergeMaps(block.merges, block.end, sheet.renderedCols);
+  for (let r = block.start; r <= block.end; r++) {
+    const row = sheet.worksheet.findRow(r);
+    const cells: React.ReactNode[] = [];
+    for (let c = 1; c <= sheet.renderedCols; c++) {
+      const key = r + ':' + c;
+      if (covered.has(key)) continue;
+      const cell = row?.findCell(c);
+      const span = masters.get(key);
+      const sticky = c + (span?.colspan ?? 1) - 1 <= sheet.frozenCols;
+      const style = cell ? cellStyle(cell) : {};
+      if (sticky) style.left = `var(--xlsx-left-${c}, auto)`;
+      // JSX keeps cell values, links and formula strings literal, including angle brackets.
+      cells.push(<td key={c} data-xlsx-cell={columnLabel(c) + r}
+        className={cell && isNumericLike(cell) ? 'xlsx-num' : undefined}
+        data-frozen-col={sticky || undefined}
+        colSpan={span?.colspan} rowSpan={span?.rowspan} style={style}>
+        {cell && cellToString(cell)}
+      </td>);
+    }
+    rows.push(<tr key={r} aria-rowindex={r + 1} data-xlsx-row={r} data-frozen-row={r <= sheet.frozenRows || undefined}
+      style={r <= sheet.frozenRows ? { top: `var(--xlsx-top-${r}, auto)` } : undefined}>
+      <th className="xlsx-row-header" scope="row">{r}</th>{cells}
+    </tr>);
+  }
+  return <tbody data-index={index} ref={measure}>{rows}</tbody>;
+});
+
+function GridSpace({ height }: { height: number }) {
+  return height > 0 ? <tbody aria-hidden="true"><tr style={{ height }} /></tbody> : null;
 }
 
 interface XlsxPreviewProps {
@@ -648,12 +681,6 @@ interface XlsxPreviewProps {
   onDownload?: () => void | Promise<void>;
   /** 下载进行中状态 */
   isDownloading?: boolean;
-}
-
-interface SheetData extends SheetHtmlResult {
-  name: string;
-  /** 该 sheet 没有任何内容 */
-  isEmpty: boolean;
 }
 
 interface CellPos {
@@ -680,7 +707,7 @@ const ARROW_DELTAS: Record<string, [number, number]> = {
  * XLSX 表格预览组件
  * 将 Excel 文件渲染为可视化的 HTML 表格
  *
- * 性能：workbook 解析一次；HTML 转换按 Sheet 惰性执行并缓存，
+ * 性能：workbook 解析一次；按 Sheet 惰性计算布局，只有视区附近的单元格挂载，
  * 切换 Sheet / 缩放 / 字号变化不会重新解析文件。
  */
 export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
@@ -801,19 +828,13 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
           return;
         }
 
-        // 使用 ExcelJS 解析 XLSX
-        const wb = new ExcelJS.Workbook();
-        await wb.xlsx.load(normalizedBuffer);
+        const entry = await readGridWorkbook(normalizedBuffer);
         if (!isMounted) return;
-        await restoreEmptyFormulaResults(wb, normalizedBuffer);
-
-        if (!isMounted) return;
-        const entry: CachedWorkbook = { workbook: wb, sheets: new Map() };
         setCachedWorkbook(cacheKey, entry);
         setCachedEntry(entry);
         setIsLoading(false);
       } catch (err: unknown) {
-        debugLog.warn('[XlsxPreview] Failed to parse XLSX:', err);
+        debugLog.warn('[XlsxPreview] Failed to parse XLSX', err instanceof Error ? err.name : 'Error');
         if (isMounted) {
           const rawMessage = err instanceof Error ? err.message : '';
           setErrorKey(
@@ -833,41 +854,82 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
     };
   }, [base64Content]);
 
-  const worksheets = cachedEntry?.workbook.worksheets ?? [];
+  const worksheets = useMemo(() => cachedEntry?.workbook.worksheets ?? [], [cachedEntry]);
   const sheetCount = worksheets.length;
 
-  // Sheet 标签元数据一次性计算：rowCount/columnCount 为 O(行数)访问器，
-  // 不能在每次渲染（每次选区变化）时对全部 sheet 重复求值
-  const sheetTabs = useMemo(
-    () =>
-      worksheets.map((worksheet) => ({
-        name: worksheet.name,
-        isBig: worksheet.rowCount > MAX_RENDER_ROWS || worksheet.columnCount > MAX_RENDER_COLS,
-      })),
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- worksheets 派生自 cachedEntry
-    [cachedEntry]
-  );
+  const sheetTabs = useMemo(() => worksheets.map(worksheet => ({
+    name: worksheet.name,
+    isBig: (cachedEntry?.metadata.get(worksheet.name)?.lastCol ?? 0) > MAX_RENDER_COLS,
+  })), [cachedEntry, worksheets]);
 
-  // 惰性转换当前 Sheet（HTML 生成 + DOMPurify 消毒），结果缓存在 LRU 条目上，
-  // 同一文件重新挂载后已转换的 Sheet 也无需重做
-  const currentSheet = useMemo<SheetData | null>(() => {
+  const currentSheet = useMemo(() => {
     const worksheet = worksheets[currentSheetIndex];
     if (!worksheet || !cachedEntry) return null;
-
     const cached = cachedEntry.sheets.get(currentSheetIndex);
     if (cached) return cached;
+    const meta = cachedEntry.metadata.get(worksheet.name);
+    if (!meta) return null;
+    const sheet = layoutSheet(worksheet, meta);
+    cachedEntry.sheets.set(currentSheetIndex, sheet);
+    return sheet;
+  }, [cachedEntry, currentSheetIndex, worksheets]);
 
-    const result = worksheetToHtml(worksheet, worksheet.name);
-    const data: SheetData = {
-      ...result,
-      name: worksheet.name,
-      html: result.html ? sanitizeXlsxHtml(result.html) : '',
-      isEmpty: result.renderedRows === 0 || result.renderedCols === 0,
+  const grid = useVirtualizer<HTMLDivElement, HTMLTableSectionElement>({
+    count: currentSheet?.blocks.length ?? 0,
+    getScrollElement: () => viewportRef.current,
+    getItemKey: i => currentSheetIndex + ':' + i,
+    estimateSize: i => {
+      const block = currentSheet!.blocks[i];
+      return (block.end - block.start + 1) * (20 * fontScale + 9) * zoomScale;
+    },
+    measureElement: element => element.getBoundingClientRect().height ||
+      element.rows.length * (20 * fontScale + 9) * zoomScale,
+    overscan: 2,
+    initialRect: { width: 800, height: 640 },
+  });
+  const visibleBlocks = grid.getVirtualItems();
+  const first = visibleBlocks[0];
+  const last = visibleBlocks.at(-1);
+
+  // Keep workbook panes attached to the actual header edges after zoom, font and pane
+  // changes. If the entire frozen area won't fit, leave room for the scrolling cells.
+  useLayoutEffect(() => {
+    const table = contentRef.current?.querySelector('table');
+    const viewport = viewportRef.current;
+    const head = table?.tHead?.rows[0];
+    if (!currentSheet || !table || !viewport || !head) return;
+    grid.measure();
+    const pinned = Array.from(table.querySelectorAll('tr[data-frozen-row]'));
+    const update = () => {
+      let top = head.offsetHeight;
+      let left = head.cells[0].offsetWidth;
+      let pinnedHeight = top;
+      let pinnedWidth = left;
+      for (let i = 1; i <= currentSheet.frozenCols; i++) {
+        const width = head.cells[i].offsetWidth;
+        const fits = (left + width) * zoomScale <= viewport.clientWidth - 100;
+        table.style.setProperty('--xlsx-left-' + i, fits ? left + 'px' : 'auto');
+        left += width;
+        if (fits) pinnedWidth = left;
+      }
+      for (const row of pinned) {
+        const height = (row as HTMLElement).offsetHeight;
+        const fits = (top + height) * zoomScale <= viewport.clientHeight - 84;
+        table.style.setProperty('--xlsx-top-' + row.getAttribute('data-xlsx-row'), fits ? top + 'px' : 'auto');
+        top += height;
+        if (fits) pinnedHeight = top;
+      }
+      table.style.setProperty('--xlsx-pinned-width', pinnedWidth + 'px');
+      table.style.setProperty('--xlsx-pinned-height', pinnedHeight + 'px');
     };
-    cachedEntry.sheets.set(currentSheetIndex, data);
-    return data;
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- worksheets 派生自 cachedEntry
-  }, [cachedEntry, currentSheetIndex]);
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(update);
+    observer.observe(viewport);
+    observer.observe(head);
+    pinned.forEach(row => observer.observe(row));
+    return () => observer.disconnect();
+  }, [currentSheet, fontScale, grid, zoomScale]);
 
   const handlePrevSheet = () => {
     setCurrentSheetIndex((prev) => Math.max(0, prev - 1));
@@ -981,12 +1043,12 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
       }
     }
 
-    const bodyRows = table.tBodies[0]?.rows;
+    const bodyRows = table.querySelectorAll<HTMLTableRowElement>('tr[data-xlsx-row]');
     if (bodyRows) {
       const cellBudgetOk = count <= MAX_HIGHLIGHT_CELLS;
-      for (let r = r1; r <= r2; r++) {
-        const rowEl = bodyRows[r - 1];
-        if (!rowEl) break;
+      for (const rowEl of bodyRows) {
+        const r = Number(rowEl.dataset.xlsxRow);
+        if (r < r1 || r > r2) continue;
         const rowHeader = rowEl.cells[0];
         if (rowHeader) {
           rowHeader.classList.add('xlsx-header-active');
@@ -1021,7 +1083,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
 
     decoratedRef.current = decorated;
     return cleanup;
-  }, [selection, selectionInfo, currentSheet]);
+  }, [selection, selectionInfo, currentSheet, first?.index, last?.index]);
 
   const cellElement = (pos: CellPos) =>
     contentRef.current?.querySelector<HTMLTableCellElement>(
@@ -1029,7 +1091,12 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
     );
 
   const scrollCellIntoView = (pos: CellPos) => {
-    cellElement(pos)?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    const element = cellElement(pos);
+    if (element) {
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    } else if (currentSheet) {
+      grid.scrollToIndex(rowBlock(currentSheet, pos.row), { align: 'center' });
+    }
   };
 
   // 页签焦点优先于表格选区。Ctrl+PageUp/PageDown 在两处都切换工作表。
@@ -1073,10 +1140,11 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
       }
       const base = e.shiftKey ? selection.focus : selection.anchor;
       // 合并区域只渲染左上角。向右/下跳过整个跨度，从任一方向进入时定位到实际可见的主单元格。
-      const cell = cellElement(base);
-      const row = clampNumber(base.row + (delta[0] > 0 ? cell?.rowSpan ?? 1 : delta[0]), 1, currentSheet.renderedRows);
-      const col = clampNumber(base.col + (delta[1] > 0 ? cell?.colSpan ?? 1 : delta[1]), 1, currentSheet.renderedCols);
-      const next = parseCellAddress(worksheets[currentSheetIndex].getCell(row, col).master.address) ?? { row, col };
+      const merge = mergedCell(currentSheet, base);
+      const row = clampNumber((delta[0] > 0 ? merge?.bottom ?? base.row : base.row) + delta[0], 1, currentSheet.totalRows);
+      const col = clampNumber((delta[1] > 0 ? merge?.right ?? base.col : base.col) + delta[1], 1, currentSheet.renderedCols);
+      const destination = mergedCell(currentSheet, { row, col });
+      const next = destination ? { row: destination.top, col: destination.left } : { row, col };
       setSelection(e.shiftKey ? { anchor: selection.anchor, focus: next } : { anchor: next, focus: next });
       scrollCellIntoView(next);
       e.preventDefault();
@@ -1093,10 +1161,11 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
         viewport.scrollBy({ top: -pageHeight, behavior: preferredScrollBehavior() });
         break;
       case 'Home':
-        viewport.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
+        // Measuring newly mounted blocks adjusts the offset, cancelling smooth jumps.
+        viewport.scrollTo({ top: 0, behavior: 'instant' });
         break;
       case 'End':
-        viewport.scrollTo({ top: viewport.scrollHeight, behavior: preferredScrollBehavior() });
+        viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'instant' });
         break;
       default:
         return;
@@ -1104,13 +1173,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
     e.preventDefault();
   };
 
-  // isEmpty 守卫：totalRows>0 但 renderedRows=0（如仅有空行、columnCount 为 0）时
-  // 不显示"已显示前 0 行"这类误导性提示
-  const isTruncated =
-    !!currentSheet &&
-    !currentSheet.isEmpty &&
-    (currentSheet.totalRows > currentSheet.renderedRows ||
-      currentSheet.totalCols > currentSheet.renderedCols);
+  const isTruncated = currentSheet && !currentSheet.isEmpty && currentSheet.totalCols > currentSheet.renderedCols;
 
   const compactTabs = sheetCount > 8;
 
@@ -1172,13 +1235,6 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
         >
           <Warning size={14} weight="fill" className="flex-shrink-0" aria-hidden="true" />
           <span className="tabular-nums">
-            {currentSheet.totalRows > currentSheet.renderedRows &&
-              t('learningHub:officePreview.rowsTruncatedInfo', {
-                shown: currentSheet.renderedRows,
-                total: currentSheet.totalRows,
-              })}
-            {currentSheet.totalRows > currentSheet.renderedRows &&
-              currentSheet.totalCols > currentSheet.renderedCols && ' · '}
             {currentSheet.totalCols > currentSheet.renderedCols &&
               t('learningHub:officePreview.colsTruncatedInfo', {
                 shown: currentSheet.renderedCols,
@@ -1233,14 +1289,37 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
             onMouseDown={handleCellMouseDown}
             onMouseOver={handleCellMouseOver}
             onPointerDown={handleCellPointerDown}
-            dangerouslySetInnerHTML={{ __html: currentSheet.html }}
-          />
+          >
+            <table data-xlsx-sheet={currentSheet.worksheet.name} aria-rowcount={currentSheet.totalRows + 1}
+              style={{ width: 56 + (currentSheet.width - 56) * Math.max(1, fontScale) }}>
+              <colgroup>
+                <col style={{ width: 56 }} />
+                {currentSheet.widths.map((width, i) => <col key={i} style={{ width: width * Math.max(1, fontScale) }} />)}
+              </colgroup>
+              <thead><tr>
+                <th className="xlsx-corner" />
+                {currentSheet.widths.map((_, i) => (
+                  <th key={i} className="xlsx-column-header" scope="col"
+                    data-frozen-col={i < currentSheet.frozenCols || undefined}
+                    style={i < currentSheet.frozenCols ? { left: `var(--xlsx-left-${i + 1}, auto)` } : undefined}>
+                    {columnLabel(i + 1)}
+                  </th>
+                ))}
+              </tr></thead>
+              {currentSheet.pinned && <GridRows sheet={currentSheet} block={currentSheet.pinned} />}
+              <GridSpace height={(first?.start ?? 0) / zoomScale} />
+              {visibleBlocks.map(item => <GridRows key={item.key} sheet={currentSheet}
+                block={currentSheet.blocks[item.index]} index={item.index} measure={grid.measureElement} />)}
+              {!first && currentSheet.blocks[0] && <GridRows sheet={currentSheet} block={currentSheet.blocks[0]} />}
+              <GridSpace height={(grid.getTotalSize() - (last?.end ?? 0)) / zoomScale} />
+            </table>
+          </div>
         )}
       </CustomScrollArea>
 
       {/* 底部状态条：Sheet 标签（多 Sheet 时）+ 选区信息 + 表格尺寸 */}
       {sheetCount > 0 && !error && (
-        <div className="flex flex-shrink-0 items-center gap-1.5 border-t bg-muted/30 px-2 py-1">
+        <div className="xlsx-status flex flex-shrink-0 items-center gap-1.5 border-t bg-muted/30 px-2 py-1">
           {sheetCount > 1 ? (
             <>
               <DsButton
@@ -1338,7 +1417,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
             )}
             {/* 📱 多 Sheet 时窄屏（<sm）隐藏表格尺寸读数：把宝贵宽度让给 Sheet 标签条与选区信息 */}
             {currentSheet && !currentSheet.isEmpty && (
-              <span className={sheetCount > 1 ? 'tabular-nums max-sm:hidden' : 'tabular-nums'}>
+              <span data-xlsx-size={sheetCount > 1 || undefined} className={sheetCount > 1 ? 'tabular-nums max-sm:hidden' : 'tabular-nums'}>
                 {t('learningHub:officePreview.dimensions', {
                   rows: currentSheet.totalRows,
                   cols: currentSheet.totalCols,
@@ -1350,6 +1429,10 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
       )}
 
       <style>{`
+        .xlsx-status { container-type: inline-size; }
+        @container (max-width: 32rem) {
+          .xlsx-status [data-xlsx-size] { display: none; }
+        }
         .xlsx-container {
           /* 使用 zoom 而非 transform:scale——zoom 参与布局，
              缩小后不残留空白滚动区域、放大后滚动范围完整 */
@@ -1367,21 +1450,27 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
           }
         }
         .xlsx-container table {
-          border-collapse: collapse;
-          width: max-content;
+          border-collapse: separate;
+          border-spacing: 0;
+          table-layout: fixed;
           min-width: 100%;
           font-size: calc(13px * var(--xlsx-font-scale, 1));
         }
         .xlsx-container th,
         .xlsx-container td {
-          border: 1px solid hsl(var(--border));
-          padding: 4px 10px;
+          border-bottom: 1px solid hsl(var(--border));
+          border-right: 1px solid hsl(var(--border));
+          padding: 4px 8px;
           text-align: left;
-          white-space: nowrap;
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
+          line-height: 1.5;
           color: hsl(var(--foreground));
         }
         .xlsx-container td {
           cursor: cell;
+          scroll-margin-left: var(--xlsx-pinned-width, 0);
+          scroll-margin-top: var(--xlsx-pinned-height, 0);
         }
         .xlsx-container td.xlsx-num {
           text-align: right;
@@ -1396,7 +1485,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
         .xlsx-container .xlsx-column-header {
           position: sticky;
           top: 0;
-          z-index: 2;
+          z-index: 4;
           min-width: 4rem;
           text-align: center;
           font-size: calc(11px * var(--xlsx-font-scale, 1));
@@ -1404,7 +1493,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
         .xlsx-container .xlsx-row-header {
           position: sticky;
           left: 0;
-          z-index: 1;
+          z-index: 2;
           min-width: 2.75rem;
           text-align: center;
           font-size: calc(11px * var(--xlsx-font-scale, 1));
@@ -1413,11 +1502,26 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
           position: sticky;
           top: 0;
           left: 0;
-          z-index: 3;
+          z-index: 6;
           min-width: 2.75rem;
         }
-        .xlsx-container tbody tr:hover td:not([style*="background"]) {
-          background-color: hsl(var(--muted) / 0.35);
+        .xlsx-container tbody [data-frozen-row] {
+          position: sticky;
+          z-index: 3;
+        }
+        .xlsx-container [data-frozen-row] td,
+        .xlsx-container td[data-frozen-col] {
+          background-color: hsl(var(--background));
+        }
+        .xlsx-container td[data-frozen-col] {
+          position: sticky;
+          z-index: 1;
+        }
+        .xlsx-container .xlsx-column-header[data-frozen-col] { z-index: 5; }
+        @media (hover: hover) {
+          .xlsx-container tbody tr:hover td:not([style*="background"]) {
+            background-color: color-mix(in srgb, hsl(var(--muted)) 35%, hsl(var(--background)));
+          }
         }
         /* 选区高亮（Excel 式蓝框）：
            inset box-shadow 叠加在内联填充色之上，outline 不参与布局 */
@@ -1431,7 +1535,6 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
         .xlsx-container th.xlsx-header-active {
           box-shadow: inset 0 0 0 9999px hsl(var(--primary) / 0.12);
           color: hsl(var(--primary));
-          font-weight: 600;
         }
         /* Sheet 标签条：溢出横向滚动 + 两端渐隐，隐藏原生滚动条 */
         .xlsx-tabstrip {

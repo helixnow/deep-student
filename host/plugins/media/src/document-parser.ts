@@ -24,6 +24,8 @@ import { DISPLAY_PREFIX, ParsingError } from './document-errors.ts';
 import * as guards from './document-guards.ts';
 import { MAX_DOCUMENT_SIZE } from './document-guards.ts';
 import { extractEpubPagesFromBytes as extractEpubPages } from './document-epub.ts';
+import { xmlTokens } from './document-xml.ts';
+import { zipDirectory, zipEntryData } from './zip.ts';
 import { validateXlsxEdits, validateXlsxReplacements } from './xlsx-bounds.ts';
 import type { NativePdfium } from '../../../platform/native/pdfium/api.ts';
 import {
@@ -150,6 +152,43 @@ function pptxTableRow(trimmed: string): string[] | 'separator' | null {
   const inner = trimmed.slice(1, -1);
   if ([...inner].every(c => c === '-' || c === '|' || c === ':' || c === ' ')) return 'separator';
   return inner.split('|').map(cell => rustTrim(cell));
+}
+
+/** WASI returns slide parts in path order. The editable views need the presentation's
+ * actual sequence, including manual reordering. Keep all original pages if the map is incomplete. */
+function presentationOrder(bytes: Uint8Array, pages: string[]): string[] {
+  const directory = zipDirectory(bytes);
+  const part = (name: string) => {
+    const entry = directory?.find(item => item.name === name);
+    return entry ? zipEntryData(bytes, entry, guards.MAX_SINGLE_ENTRY_SIZE)?.toString('utf8') : undefined;
+  };
+  const presentation = part('ppt/presentation.xml');
+  const relationships = part('ppt/_rels/presentation.xml.rels');
+  if (!presentation || !relationships) return pages;
+  const byNumber = new Map(pages.map(page => [/^<!-- Slide (\d+) -->/u.exec(page)?.[1], page]));
+  if (byNumber.size !== pages.length || byNumber.has(undefined)) return pages;
+  const byId = new Map<string, string>();
+  for (const token of xmlTokens(relationships)) {
+    if (token.kind !== 'start' || token.local !== 'Relationship' || token.attrs.TargetMode === 'External') continue;
+    const number = /^(?:\.\/|\/)?(?:ppt\/)?slides\/slide(\d+)\.xml$/u.exec(token.attrs.Target ?? '')?.[1];
+    if (number && token.attrs.Id) byId.set(token.attrs.Id, number);
+  }
+  const ordered: string[] = [];
+  const stack: string[] = [];
+  // xmlTokens strips attribute prefixes. Distinguish r:id from the numeric id on the same element.
+  for (const token of xmlTokens(presentation.replace(/(\s)[\w.-]+:id(?=\s*=)/gu, '$1relationshipId'))) {
+    if (token.kind === 'end') { stack.pop(); continue; }
+    if (token.kind !== 'start') continue;
+    if (stack.length === 2 && stack[1] === 'sldIdLst' && token.local === 'sldId') {
+      const number = byId.get(token.attrs.relationshipId ?? '');
+      const page = byNumber.get(number);
+      if (page === undefined) return pages;
+      ordered.push(page);
+      byNumber.delete(number);
+    }
+    stack.push(token.local);
+  }
+  return byNumber.size ? pages : ordered;
 }
 
 /** Rust `str::trim_start_matches(pattern)`：重复剥离同一前缀。 */
@@ -601,10 +640,18 @@ export class DocumentParser {
     return [await this.generateDocxFromSpec(spec), total];
   }
 
-  /** `extract_pptx_from_bytes`（:2683）：门禁 + pptx-to-md Markdown。 */
+  /** Normalize the WASI page marker and bold title to the editable parser's heading boundary.
+   * Keep raw extraction unchanged for consumers that need the original Markdown. */
   private async extractPptxMarkdown(bytes: Uint8Array): Promise<string> {
     this.checkOfficePackage(bytes, 'presentation.pptx');
-    return this.officeExtract('presentation.pptx', bytes, pptxUnavailable);
+    const engine = this.officeEngine(pptxUnavailable);
+    const pages = await this.officeCall(() => engine.extractPptxPages(bytes));
+    return presentationOrder(bytes, pages).map(page => {
+      const body = page.replace(/^<!-- Slide \d+ -->\s*/u, '');
+      const heading = /^\*\*(.+?)\*\*(?=\r?\n|$)/u.exec(body);
+      if (heading) return '# ' + heading[1] + body.slice(heading[0].length);
+      return /^#{1,2} /u.test(body) ? body : '#\n' + body;
+    }).join('\n\n');
   }
 
   /** `generate_pptx_from_spec`（:2773）。 */
@@ -657,13 +704,15 @@ export class DocumentParser {
       }
       if (inTable && trimmed !== '' && !trimmed.startsWith('#')) inTable = false;
       if (trimmed === '') continue;
-      if (trimmed.startsWith('# ') || trimmed.startsWith('## ')) {
+      if (trimmed === '#' || trimmed.startsWith('# ') || trimmed.startsWith('## ')) {
         flush();
         title = rustTrim(trimmed.replace(/^#+/, ''));
         bullets = [];
         headers = [];
         rows = [];
         inTable = false;
+      } else if (/^\d+\. /u.test(trimmed)) {
+        bullets.push(trimmed.replace(/^\d+\. /u, ''));
       } else if (trimmed.startsWith('- ') || trimmed.startsWith('* ') || trimmed.startsWith('• ')) {
         bullets.push(trimStartMatches(trimStartMatches(trimStartMatches(trimmed, '- '), '* '), '• '));
       } else if (!inTable) {
@@ -702,7 +751,7 @@ export class DocumentParser {
     };
     for (const line of rustLines(markdown)) {
       const trimmed = rustTrim(line);
-      if (trimmed.startsWith('# ') || trimmed.startsWith('## ')) {
+      if (trimmed === '#' || trimmed.startsWith('# ') || trimmed.startsWith('## ')) {
         flush();
         slideTitle = rustTrim(trimmed.replace(/^#+/, ''));
         headers = [];

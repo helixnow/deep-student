@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { readZip, writeZip } from '../../../platform/util/node.ts';
 import ExcelJS from 'exceljs';
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it } from 'vitest';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
@@ -434,6 +435,29 @@ describe('PptxToolExecutor', () => {
     ],
   };
 
+  it('reads each editable table in presentation order past slide 10 and after rearranging slides', async () => {
+    const slides = Array.from({ length: 12 }, (_, i) => ({
+      type: 'table', title: '记录 ' + (i + 1), headers: ['Item', 'Value'], rows: [['id-' + (i + 1), String(i)]],
+    }));
+    const bytes = await writer.generatePptx({ slides });
+    const archive = readZip(bytes);
+    const main = 'ppt/presentation.xml';
+    const xml = archive.read(main).toString();
+    const ids = xml.match(/<p:sldId\s[^>]+\/>/gu)!;
+    expect(ids).toHaveLength(12);
+    const order = [11, 1, 4, 9, 8, 3, 6, 7, 5, 2, 10, 0];
+    const replacement = '<p:sldIdLst>' + order.map(index => ids[index]).join('') + '</p:sldIdLst>';
+    const rearranged = writeZip(archive.entries.filter(e => !e.isDirectory).map(({ name }) => ({ name,
+      data: name === main ? xml.replace(/<p:sldIdLst>.*?<\/p:sldIdLst>/su, replacement) : archive.read(name),
+    })));
+    for (const [pptx, expected] of [[bytes, slides], [rearranged, order.map(i => slides[i]!)]] as const) {
+      expect((await parser.extractPptxAsSpec(pptx)).slides).toEqual(expected);
+      const tables = await parser.extractPptxTables(pptx);
+      expect(tables.map(t => t.slide_title)).toEqual(expected.map(s => s.title));
+      expect(tables.map(t => t.rows)).toEqual(expected.map(s => s.rows));
+    }
+  });
+
   it('creates, reads, extracts tables and round-trips replacements per changed field', async () => {
     const created = await run(pptx(), 'pptx_create', { spec, file_name: '课件.pptx' });
     expect(created.success, created.error ?? '').toBe(true);
@@ -447,6 +471,7 @@ describe('PptxToolExecutor', () => {
 
     const toSpec = await run(pptx(), 'pptx_to_spec', { resource_id: fileId });
     const slides = (toSpec.output.spec as { slides: Array<Record<string, unknown>> }).slides;
+    expect(slides).toEqual(spec.slides);
     expect(slides.map(slide => slide.type)).toContain('table');
     expect(JSON.stringify(slides)).toContain('惯性定律');
 

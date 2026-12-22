@@ -66,7 +66,8 @@ export function officeLayout(info: OfficeInfo, zoom: number, viewport: OfficeScr
   const top = info.documentType === 'presentation' ? Math.max(margin, (viewport.height - height) / 2) : margin;
   return {
     left, top, scale,
-    width: Math.max(viewport.width, Math.ceil(width + left + margin)),
+    // Avoid a one-pixel horizontal scrollbar from floating-point rounding at fit width.
+    width: !sheet && zoom <= 1 ? viewport.width : Math.max(viewport.width, Math.ceil(width + left + margin)),
     height: Math.max(viewport.height, Math.ceil(height + top + margin)),
   };
 }

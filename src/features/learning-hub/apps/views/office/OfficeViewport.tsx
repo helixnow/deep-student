@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useTranslation } from 'react-i18next';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry';
-import { ZOOM_MAX, ZOOM_MIN } from '../previewUtils';
+import { normalizeBase64, ZOOM_MAX, ZOOM_MIN } from '../previewUtils';
+import { PreviewStatus } from '../PreviewStatus';
 import type { OfficeClient, OfficeInfo, OfficeInput, OfficeRect, OfficeState } from './officeClient';
 import {
   intersects, officeInputArea, officeLayout, officePages, officeRects, officeTiles, twipPoint, visibleArea,
@@ -10,10 +11,12 @@ import {
 } from './officeViewportGeometry';
 import { officeModifiers, useOfficeInput } from './officeViewportInput';
 import { createOfficePainter } from './officeViewportPaint';
+import { officeSheetHeight } from './officeViewportSheet';
 
 interface OfficeViewportProps {
   client: OfficeClient;
   info: OfficeInfo;
+  base64Content?: string;
   zoom: number;
   part: number;
   jump?: { part: number };
@@ -56,7 +59,7 @@ function readFeedback(state: OfficeState, invalidate: (rect?: OfficeRect, revisi
 }
 
 export function OfficeViewport({
-  client, info, zoom, part, jump, editing, refresh, onPartChange, onError, onInputError = onError, onZoomChange,
+  client, info: nativeInfo, base64Content, zoom, part, jump, editing, refresh, onPartChange, onError, onInputError = onError, onZoomChange,
 }: OfficeViewportProps) {
   const { t } = useTranslation('learningHub');
   const viewport = useRef<HTMLDivElement>(null);
@@ -71,9 +74,27 @@ export function OfficeViewport({
   const [painted, setPainted] = useState(false);
   const [feedback, setFeedback] = useState(initialFeedback);
   const [view, setView] = useState(emptyView);
-  const writer = info.documentType === 'text';
-  const sheet = info.documentType === 'spreadsheet';
-  const activePart = writer ? 0 : info.part;
+  const writer = nativeInfo.documentType === 'text';
+  const sheet = nativeInfo.documentType === 'spreadsheet';
+  const activePart = writer ? 0 : nativeInfo.part;
+  const sheetName = sheet ? nativeInfo.parts[activePart]?.name : undefined;
+  const [extent, setExtent] = useState<{ client: OfficeClient; name: string; height: number }>();
+  useEffect(() => {
+    if (!base64Content || !sheetName) return;
+    const controller = new AbortController();
+    void officeSheetHeight(normalizeBase64(base64Content), sheetName, client.state.info.height, controller.signal)
+      .then(height => {
+        if (height && !controller.signal.aborted) setExtent({ client, name: sheetName, height });
+      })
+      .catch(() => {
+        // An unavailable or nonstandard OOXML part must never disable native viewing.
+      });
+    return () => controller.abort();
+  }, [client, base64Content, sheetName]);
+  const info = useMemo(() =>
+    extent?.client === client && extent.name === sheetName && extent.height > nativeInfo.height
+      ? { ...nativeInfo, height: extent.height } : nativeInfo,
+  [client, extent, nativeInfo, sheetName]);
   const ready = view.width > 0 && view.height > 0;
   const pages = useMemo(() => officePages(info), [info]);
   const { layout, area, tiles, visiblePages } = useMemo(() => {
@@ -314,58 +335,64 @@ export function OfficeViewport({
   const point = target ? position(target) : { left: layout.left, top: layout.top };
 
   return (
-    <ScrollArea
-      className="h-full min-h-0 flex-1 bg-muted/40"
-      orientation="both"
-      viewportRef={viewport}
-      viewportClassName="overscroll-contain [overflow-anchor:none] has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring"
-      viewportProps={{ onScroll: measure, role: 'region', 'aria-label': t('officeViewport.reader'), 'aria-busy': !painted }}
-    >
-      <div
-        data-office-viewport=""
-        className="relative isolate select-none overflow-hidden"
-        style={{ width: layout.width, height: layout.height, cursor: sheet ? 'cell' : writer ? 'text' : 'default' }}
-        onMouseDown={mouseDown}
+    <div className="relative flex h-full min-h-0 min-w-0 flex-1">
+      {!painted && (
+        <PreviewStatus tone="loading" title={t('officeEditor.loading')} delayMs={250}
+          className="pointer-events-none absolute inset-0 z-10 bg-background" />
+      )}
+      <ScrollArea
+        className="h-full min-h-0 flex-1 bg-muted/40"
+        orientation="both"
+        viewportRef={viewport}
+        viewportClassName="overscroll-contain [overflow-anchor:none] has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring"
+        viewportProps={{ onScroll: measure, role: 'region', 'aria-label': t('officeViewport.reader'), 'aria-busy': !painted }}
       >
-        {visiblePages.map(page => (
-          <div key={page.x + ':' + page.y} aria-hidden="true"
-            className={sheet ? 'absolute bg-white' : 'absolute bg-white shadow-sm ring-1 ring-border/60'}
-            style={position(page)}
-          />
-        ))}
-        {tiles.map(tile => (
-          <canvas key={tile.key}
-            ref={canvas => {
-              if (canvas) canvases.current.set(tile.key, canvas);
-              else canvases.current.delete(tile.key);
-            }}
-            aria-hidden="true"
-            className="absolute"
-            style={position(tile.rect)}
-            width={tile.pixelWidth}
-            height={tile.pixelHeight}
-          />
-        ))}
-        <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-          {area && feedback.selection.filter(rect => intersects(rect, area)).map((rect, index) => (
-            <div key={index} data-office-selection="" className="absolute bg-primary/25" style={position(rect)} />
+        <div
+          data-office-viewport=""
+          className="relative isolate select-none overflow-hidden"
+          style={{ width: layout.width, height: layout.height, cursor: sheet ? 'cell' : writer ? 'text' : 'default' }}
+          onMouseDown={mouseDown}
+        >
+          {visiblePages.map(page => (
+            <div key={page.x + ':' + page.y} aria-hidden="true"
+              className={sheet ? 'absolute bg-white' : 'absolute bg-white shadow-sm ring-1 ring-border/60'}
+              style={position(page)}
+            />
           ))}
-          {feedback.cell && <div data-office-cell="" className="absolute border-2 border-primary" style={position(feedback.cell)} />}
-          {feedback.shape && <div className="absolute border border-dashed border-primary" style={position(feedback.shape)} />}
-          {focus && editing && caret && (
-            <div data-office-caret="" className="absolute bg-black" style={{ ...position(caret), width: 1.5 }} />
-          )}
+          {tiles.map(tile => (
+            <canvas key={tile.key}
+              ref={canvas => {
+                if (canvas) canvases.current.set(tile.key, canvas);
+                else canvases.current.delete(tile.key);
+              }}
+              aria-hidden="true"
+              className="absolute"
+              style={position(tile.rect)}
+              width={tile.pixelWidth}
+              height={tile.pixelHeight}
+            />
+          ))}
+          <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+            {area && feedback.selection.filter(rect => intersects(rect, area)).map((rect, index) => (
+              <div key={index} data-office-selection="" className="absolute bg-primary/25" style={position(rect)} />
+            ))}
+            {feedback.cell && <div data-office-cell="" className="absolute border-2 border-primary" style={position(feedback.cell)} />}
+            {feedback.shape && <div className="absolute border border-dashed border-primary" style={position(feedback.shape)} />}
+            {focus && editing && caret && (
+              <div data-office-caret="" className="absolute bg-black" style={{ ...position(caret), width: 1.5 }} />
+            )}
+          </div>
+          <textarea
+            ref={input}
+            {...inputProps}
+            aria-label={t(editing ? 'officeViewport.edit' : 'officeViewport.read')}
+            onFocus={() => setFocus(true)}
+            onBlur={event => { setFocus(false); inputProps.onBlur?.(event); }}
+            style={{ left: point.left, top: point.top }}
+            className="pointer-events-none absolute h-px w-px resize-none border-0 p-0 opacity-0"
+          />
         </div>
-        <textarea
-          ref={input}
-          {...inputProps}
-          aria-label={t(editing ? 'officeViewport.edit' : 'officeViewport.read')}
-          onFocus={() => setFocus(true)}
-          onBlur={event => { setFocus(false); inputProps.onBlur?.(event); }}
-          style={{ left: point.left, top: point.top }}
-          className="pointer-events-none absolute h-px w-px resize-none border-0 p-0 opacity-0"
-        />
-      </div>
-    </ScrollArea>
+      </ScrollArea>
+    </div>
   );
 }

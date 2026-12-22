@@ -1,6 +1,7 @@
 {
   "title": "Files",
   "officeEditor": {
+    "formulaPreview": "This presentation is read-only to keep its equations intact.",
     "loading": "Preparing pages…",
     "copyName": "{{name}} (edited).{{format}}",
     "draft": "{{name}} (unsaved)",
@@ -727,6 +728,7 @@
     "fontGroup": "Font size"
   },
   "docPreview": {
+    "chartUnavailable": "Chart data unavailable",
     "emptyContent": "File content is empty",
     "renderDocxFailed": "Failed to render DOCX file",
     "renderPptxFailed": "Failed to render PPTX file",

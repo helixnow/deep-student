@@ -1,11 +1,13 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import JSZip from 'jszip';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import type { OfficeClient, OfficeFrame, OfficeInfo, OfficeInput, OfficeRect, OfficeState } from '../officeClient';
 import { OfficeViewport } from '../OfficeViewport';
 import { officeLayout, officePages, officeRects, officeTiles, twipPoint, visibleArea } from '../officeViewportGeometry';
 import { createOfficePainter } from '../officeViewportPaint';
+import { officeSheetHeight } from '../officeViewportSheet';
 
 vi.mock('@/utils/clipboardUtils', () => ({ copyTextToClipboard: vi.fn(async () => true) }));
 vi.mock('@/i18n', () => ({ default: { t: (key: string) => key } }));
@@ -33,7 +35,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function setup(initialInfo = info, editing = true, zoom = 1) {
+function setup(initialInfo = info, editing = true, zoom = 1, base64Content?: string) {
   const state: OfficeState = { info: initialInfo, selection: '', revision: 0, events: [] };
   const subscribers = new Set<(value: OfficeState) => void>();
   const client = {
@@ -49,7 +51,7 @@ function setup(initialInfo = info, editing = true, zoom = 1) {
     command: vi.fn(async (_name: string) => state),
   };
   const props = {
-    client: client as unknown as OfficeClient, info: initialInfo, part: 0, editing, refresh: 0, zoom,
+    client: client as unknown as OfficeClient, info: initialInfo, part: 0, editing, refresh: 0, zoom, base64Content,
     onPartChange: vi.fn(), onError: vi.fn(), onZoomChange: vi.fn(),
   };
   const mount = render(<OfficeViewport {...props} />);
@@ -65,7 +67,58 @@ function setup(initialInfo = info, editing = true, zoom = 1) {
   return { client, props, scroller, mount, textarea, stage, publish };
 }
 
+async function styledWorkbook() {
+  const zip = new JSZip();
+  zip.file('xl/workbook.xml', '<workbook xmlns:r="urn:test"><sheets><sheet name="Styled" r:id="r2"/><sheet name="Custom" r:id="r9"/></sheets></workbook>');
+  zip.file('xl/_rels/workbook.xml.rels', '<Relationships><Relationship Id="r2" Target="/xl/worksheets/sheet3.xml"/><Relationship Id="r9" Target="worksheets/sheet5.xml"/></Relationships>');
+  zip.file('xl/worksheets/sheet3.xml', '<worksheet><dimension ref="A1:C50000"/><sheetFormatPr defaultRowHeight="15"/><sheetData><row r="50000"><c r="B50000" s="3"/></row></sheetData><mergeCells><mergeCell ref="B50000:C50000"/></mergeCells></worksheet>');
+  zip.file('xl/worksheets/sheet5.xml', '<worksheet><dimension ref="A1:B80"/><sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1" hidden="1"/><row r="80" ht="45" customHeight="1"/></sheetData></worksheet>');
+  return zip.generateAsync({ type: 'base64', compression: 'DEFLATE' });
+}
+
 describe('Office page geometry and rendering', () => {
+  it('does not create a horizontal scrollbar from fractional paper width at fit zoom', () => {
+    const paper = { ...info, width: 12474, height: 17406, rectangles: '284, 284, 11906, 16838' };
+    expect(officeLayout(paper, 1, { ...view, width: 840 }).width).toBe(840);
+    expect(officeLayout(paper, 1.5, { ...view, width: 840 }).width).toBeGreaterThan(840);
+  });
+
+  it('reaches the last merged row even if Calc only reports the first 51 blank rows', async () => {
+    const sheet: OfficeInfo = { ...info, documentType: 'spreadsheet', height: 15300, width: 20107,
+      parts: [{ index: 0, name: 'Styled' }], rectangles: '' };
+    const { client, scroller, stage } = setup(sheet, false, 1, await styledWorkbook());
+    await waitFor(() => expect(stage.style.height).toBe('1000000px'));
+    scroller.scrollTop = 1_000_000 - view.height;
+    fireEvent.scroll(scroller);
+    await waitFor(() => expect(client.render.mock.calls.at(-1)?.[0].y).toBeGreaterThan(14_980_000));
+    expect(stage.querySelectorAll('canvas').length).toBeLessThan(20);
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -scroller.scrollTop, 1341, 1_000_000));
+    fireEvent.mouseDown(stage, { clientX: 95, clientY: view.height - 10, detail: 1 });
+    fireEvent.mouseUp(window, { clientX: 95, clientY: view.height - 10 });
+    expect(client.input.mock.calls[0][0][0]).toMatchObject({ x: 1425, y: 14_999_850 });
+  });
+
+  it('uses the active sheet relationship, counts custom and hidden rows, and never shrinks native content', async () => {
+    const book = await styledWorkbook();
+    const controller = new AbortController();
+    expect(await officeSheetHeight(book, 'Custom', 15300, controller.signal)).toBe(24300);
+    expect(await officeSheetHeight(book, 'Custom', 30000, controller.signal)).toBe(0);
+    expect(await officeSheetHeight(book, 'Missing', 15300, controller.signal)).toBe(0);
+    controller.abort();
+    expect(await officeSheetHeight(book, 'Styled', 15300, controller.signal)).toBe(0);
+  });
+
+  it('shows a delayed first-paint status and removes it without replacing the scroll viewport', async () => {
+    const { client, scroller } = setup();
+    let release!: (frame: OfficeFrame) => void;
+    client.render.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    expect(await screen.findByText('officeEditor.loading')).toBeTruthy();
+    release({ width: 100, height: 100, png: 'AA==' });
+    await waitFor(() => expect(screen.queryByText('officeEditor.loading')).toBeNull());
+    expect(scroller).toBe(screen.getByRole('region'));
+    expect(scroller.getAttribute('aria-busy')).toBe('false');
+  });
+
   it('fits Word at 100%, keeps a natural spreadsheet scale and bounds a large viewport to local tiles', () => {
     const layout = officeLayout(info, 1, view);
     expect(officePages(info)).toHaveLength(2);

@@ -1,6 +1,7 @@
 import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { base64ToBlob } from '@/utils/base64FileUtils';
+import { getErrorDetails } from '@/utils/errorUtils';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { PreviewStatus } from '../PreviewStatus';
 import { normalizeBase64 } from '../previewUtils';
@@ -9,7 +10,12 @@ import { convertOffice, OfficeClient, officeCapabilities } from './officeClient'
 
 const OfficeEditor = lazy(() => import('./OfficeEditor'));
 const TextbookPdfViewer = lazy(() => import('@/features/pdf/components/TextbookPdfViewer'));
-type Loaded = { client: OfficeClient } | { pdf: File; pages: number } | 'lightweight';
+type Loaded = { client: OfficeClient } | { pdf: File; pages: number } | 'lightweight' | 'equations';
+
+function hasUnsupportedContent(reason: unknown) {
+  const { message, code } = getErrorDetails(reason);
+  return message === 'OFFICE_UNSUPPORTED_CONTENT' || code === 'OFFICE_UNSUPPORTED_CONTENT';
+}
 
 function ConvertedPreview({ pdf, pages, source }: { pdf: File; pages: number; source: RichDocumentPreviewProps }) {
   const { resourceId, isActive, focusScopeId, fileName, kind } = source;
@@ -43,7 +49,7 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
   const [base64Content, setBase64Content] = useState(props.base64Content);
   useEffect(() => {
     // A refreshed library entry must not replace an in-progress edit of the same resource.
-    if (loaded && loaded !== 'lightweight' && 'client' in loaded && loaded.client.dirty) return;
+    if (typeof loaded === 'object' && 'client' in loaded && loaded.client.dirty) return;
     setBase64Content(props.base64Content);
   }, [props.base64Content, loaded]);
   const [activated, setActivated] = useState(isActive);
@@ -62,7 +68,9 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
           session = await OfficeClient.open(kind, base64, readOnly);
           if (disposed) await session.close();
           return { client: session };
-        } catch {
+        } catch (reason) {
+          // The PDF converter uses the same importer and also drops the equation text box.
+          if (hasUnsupportedContent(reason)) return 'equations';
           // A grid remains interactive in the lightweight spreadsheet viewer.
         }
       }
@@ -73,8 +81,8 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
       }
       return 'lightweight';
     }
-    void load().then(result => { if (!disposed) setLoaded(result); }, () => {
-      if (!disposed) setLoaded('lightweight');
+    void load().then(result => { if (!disposed) setLoaded(result); }, reason => {
+      if (!disposed) setLoaded(hasUnsupportedContent(reason) ? 'equations' : 'lightweight');
     });
     return () => {
       disposed = true;
@@ -83,6 +91,14 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
   }, [activated, base64Content, kind, readOnly]);
 
   if (loaded === 'lightweight') return <>{lightweight}</>;
+  if (loaded === 'equations') return (
+    <div className="flex h-full min-h-0 flex-col">
+      <p role="status" className="shrink-0 px-3 py-1.5 text-center text-xs leading-5 text-muted-foreground">
+        {t('officeEditor.formulaPreview')}
+      </p>
+      <div className="min-h-0 flex-1">{lightweight}</div>
+    </div>
+  );
   const pending = <PreviewStatus tone="loading" title={t('officeEditor.loading')} delayMs={150} />;
   if (!loaded) return pending;
   if ('pdf' in loaded) return (

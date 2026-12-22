@@ -50,7 +50,7 @@ function Tool({ title, onClick, pressed, disabled, children, className = '', but
 }
 
 export default function OfficeEditor({
-  client, fileName, resourceId, resourceType = 'file', kind, isActive = true, focusScopeId,
+  client, base64Content, fileName, resourceId, resourceType = 'file', kind, isActive = true, focusScopeId,
   onZoomChange, zoomScale, readOnly, onSaveStateChange, onFallback, onDownload, isDownloading,
 }: Props) {
   const { t } = useTranslation('learningHub');
@@ -284,7 +284,7 @@ export default function OfficeEditor({
           {!client.dirty && <DsButton variant="ghost" onClick={onFallback}>{t('officeEditor.lightweight')}</DsButton>}
         </div>
       ) : (
-        <OfficeViewport client={client} info={info} zoom={zoomScale} part={part} jump={jump}
+        <OfficeViewport client={client} info={info} zoom={zoomScale} part={part} jump={jump} base64Content={base64Content}
           onPartChange={kind === 'docx' ? setPart : navigate} editing={editable} onError={viewFailed}
           onInputError={actionFailed} onZoomChange={onZoomChange} refresh={revision} />
       )}

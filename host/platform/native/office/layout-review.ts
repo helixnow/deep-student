@@ -115,6 +115,10 @@ export async function reviewGenerated(
       missing_fonts: result.missingFonts.slice(0, 12),
       findings: emptyRange ? ['抽样范围内的输入单元格均为空，请核对是否遗漏数据。'] : rasterFindings(pixels, format),
     };
+    const slides = format === 'pptx' ? record(spec).slides : undefined;
+    if (Array.isArray(slides) && slides.length && result.pageCount > slides.length) {
+      report.findings.push(`长表格已按完整数据行分页。原规格 ${slides.length} 页，实际生成 ${result.pageCount} 页，仅抽样第 ${tile.page} 页。`);
+    }
     if (png.byteLength <= MAX_VISUAL_BYTES) return { report, image: { mime: 'image/png', bytes: png } };
     try {
       const jpeg = await image.encodeJpegWithinLimit(pixels, MAX_VISUAL_BYTES, [82, 65]);

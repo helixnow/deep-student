@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import JSZip from 'jszip';
 import { expect, it } from 'vitest';
 import type { OfficeFrame, OfficeOpened, OfficeSnapshot, OfficeState } from '../../../../contracts/office-document.ts';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
@@ -188,6 +189,50 @@ it('opens private Writer bytes, edits, undoes, renders and reopens the original-
   } finally { await host.dispose(); }
 });
 
+it('tracks active Calc edits even when saving before Enter, without dirtying on navigation', async context => {
+  const host = await createHost();
+  try {
+    const run = <T>(request: unknown) => fromTab<T>(host, 'web-5', request);
+    if (!(await run<{ native: boolean }>({ op: 'capabilities' })).native) return context.skip();
+    const bytes = await writer.generateXlsx({ sheets: [{ name: 'Data', headers: ['First'], rows: [['Second']] }] });
+    const { sessionId } = await run<OfficeOpened>({ op: 'open', format: 'xlsx', base64: toBase64(bytes) });
+    const key = (key: number, character = 0) => run<OfficeState>({
+      op: 'input', sessionId, events: [0, 1].map(type => ({ op: 'key', type, key, character })),
+    });
+    await run({ op: 'input', sessionId, events: [{ op: 'paste', text: 'Initial' }] });
+    const saved = await run<OfficeSnapshot>({ op: 'snapshot', sessionId });
+    const edited = await key(0, 'Z'.charCodeAt(0));
+    expect(edited.revision).toBeGreaterThan(saved.revision);
+    const next = await run<OfficeSnapshot>({ op: 'snapshot', sessionId });
+    expect(next.revision).toBe(edited.revision);
+    expect((await key(1024)).revision).toBe(next.revision);
+    const copy = await run<OfficeOpened>({ op: 'open', format: 'xlsx', base64: next.base64, readOnly: true });
+    const selected = await run<OfficeState>({ op: 'command', sessionId: copy.sessionId, command: 'SelectAll' });
+    expect(selected.selection.trim().split(/\r?\n/)).toEqual(['Z', 'Second']);
+  } finally { await host.dispose(); }
+});
+
+it('declines native preview and PDF conversion before either can silently drop a slide equation', async () => {
+  const host = await createHost();
+  try {
+    const bytes = await writer.generatePptx({ slides: [{ type: 'content', title: 'Formula', bullets: ['A'] }] });
+    const zip = await JSZip.loadAsync(bytes);
+    const path = 'ppt/slides/slide1.xml';
+    const slide = await zip.file(path)!.async('string');
+    const equation = '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" ' +
+      'xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" ' +
+      'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><mc:Choice Requires="a14">' +
+      '<p:sp><p:txBody><a:p><a14:m><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></a14:m></a:p></p:txBody></p:sp>' +
+      '</mc:Choice></mc:AlternateContent>';
+    zip.file(path, slide.replace('</p:spTree>', equation + '</p:spTree>'));
+    const base64 = await zip.generateAsync({ type: 'base64', compression: 'DEFLATE' });
+    for (const action of [{ op: 'open' }, { op: 'open', readOnly: true }, { op: 'convert' }]) {
+      await expect(host.invoke(command, { request: { ...action, format: 'pptx', base64 } }))
+        .rejects.toMatchObject({ message: 'OFFICE_UNSUPPORTED_CONTENT' });
+    }
+  } finally { await host.dispose(); }
+});
+
 it('runs a real conversion and returns only PDF bytes and page count', async context => {
   const host = await createHost();
   try {
@@ -209,7 +254,7 @@ it('renders a background slide without changing focus and releases Impress on st
     const caps = await host.invoke<{ native: boolean }>(command, { request: { op: 'capabilities' } });
     if (!caps.native) return context.skip();
     const bytes = await writer.generatePptx({ slides: [
-      { type: 'content', title: 'First slide', bullets: ['A'] },
+      { type: 'content', title: 'First slide', bullets: ['Plain text: <m:oMath/>'] },
       { type: 'content', title: 'Second slide', bullets: ['B'] },
     ] });
     const opened = await host.invoke<OfficeOpened>(command, {

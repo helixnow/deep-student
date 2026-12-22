@@ -1,6 +1,7 @@
 {
   "title": "资料库",
   "officeEditor": {
+    "formulaPreview": "为避免编辑时丢失公式，此演示文稿以只读方式打开。",
     "loading": "正在排版…",
     "copyName": "{{name}}（编辑副本）.{{format}}",
     "draft": "{{name}}（未保存）",
@@ -727,6 +728,7 @@
     "fontGroup": "字号调节"
   },
   "docPreview": {
+    "chartUnavailable": "缺少可预览的图表数据",
     "emptyContent": "文件内容为空，无法预览",
     "renderDocxFailed": "渲染 DOCX 文件失败",
     "renderPptxFailed": "渲染 PPTX 文件失败",
