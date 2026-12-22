@@ -10,7 +10,9 @@ import { ExcerptDndHub } from '@/ui-kernel/services/excerpt-dnd';
 import {
   buildNoteBlockExcerptPayload,
   buildNoteBlockSemanticAnchor,
+  createNoteAnchorRevealHandler,
   emitNoteBlockAutoExcerpt,
+  isNoteRevealHostVisible,
   registerNoteBlockRevealHandler,
   startNoteBlockExcerptDrag,
 } from '../noteBlockExcerptBridge';
@@ -140,6 +142,100 @@ describe('noteBlockExcerptBridge (Note Block DS_EXCERPT_MIME & Reveal Bridge)', 
 });
 
 describe('note reveal lifetime', () => {
+  it('opens a retained hidden tab before revealing a mind map source, then reuses the visible tab', async () => {
+    const anchor = buildNoteBlockSemanticAnchor({ noteId: 'source', noteTitle: '概念图' })!;
+    const tab = document.createElement('div');
+    const shell = document.createElement('div');
+    tab.append(shell);
+    tab.hidden = true;
+    document.body.append(tab);
+    const openAnchor = vi.fn(() => {
+      tab.hidden = false;
+      return true;
+    });
+    const registry = new AnchorRegistry({ openAnchor });
+    const activateHost = vi.fn(async () => true);
+    const scrollToTop = vi.fn();
+    const dispose = registerNoteBlockRevealHandler({
+      noteId: 'source', isVisible: () => isNoteRevealHostVisible(shell), activateHost, scrollToTop,
+    }, registry);
+    try {
+      expect((await registry.reveal(anchor)).outcome).toBe('opened-and-revealed');
+      expect(openAnchor).toHaveBeenCalledWith(anchor, { splitIfClosed: true });
+      expect(openAnchor).toHaveBeenCalledBefore(activateHost);
+      expect(activateHost).toHaveBeenCalledBefore(scrollToTop);
+      expect(scrollToTop).toHaveBeenCalledTimes(1);
+
+      expect((await registry.reveal(anchor)).outcome).toBe('revealed-in-open-pane');
+      expect(openAnchor).toHaveBeenCalledTimes(1);
+      expect(scrollToTop).toHaveBeenCalledTimes(2);
+    } finally {
+      dispose();
+      tab.remove();
+    }
+  });
+
+  it.each([
+    ['inert', ''], ['class', 'hidden'], ['data-minimized', 'true'], ['data-occluded', 'true'],
+    ['style', 'display: none'], ['style', 'visibility: hidden'],
+  ])('rejects a shell under %s="%s"', (attribute, value) => {
+    const tab = document.createElement('div');
+    const shell = document.createElement('div');
+    tab.append(shell);
+    tab.setAttribute(attribute, value);
+    document.body.append(tab);
+    try {
+      expect(isNoteRevealHostVisible(shell)).toBe(false);
+    } finally {
+      tab.remove();
+    }
+  });
+
+  it.each(['hide', 'abort', 'fail'] as const)('stops before loading on %s during activation', async (action) => {
+    const controller = new AbortController();
+    let visible = true;
+    const materializeFullDocument = vi.fn();
+    const scrollToTop = vi.fn();
+    const handler = createNoteAnchorRevealHandler({
+      noteId: 'source', isVisible: () => visible, materializeFullDocument, scrollToTop,
+      activateHost: async (signal) => {
+        await Promise.resolve();
+        expect(signal).toBe(controller.signal);
+        if (action === 'hide') visible = false;
+        if (action === 'abort') controller.abort();
+        return action !== 'fail';
+      },
+    });
+    expect(await handler.reveal({ kind: 'note', resourceId: 'source' },
+      { pulse: true, signal: controller.signal })).toBe(false);
+    expect(materializeFullDocument).not.toHaveBeenCalled();
+    expect(scrollToTop).not.toHaveBeenCalled();
+  });
+
+  it.each(['hide', 'abort'] as const)('stops document, heading and block reveals on %s during materialization', async (action) => {
+    for (const target of [{}, { heading: 'Section' }, { blockId: 'block' }]) {
+      const controller = new AbortController();
+      let visible = true;
+      const focusBlock = vi.fn(() => true);
+      const scrollToHeading = vi.fn();
+      const scrollToTop = vi.fn();
+      const handler = createNoteAnchorRevealHandler({
+        noteId: 'source', isVisible: () => visible, focusBlock, scrollToHeading, scrollToTop,
+        materializeFullDocument: async () => {
+          await Promise.resolve();
+          if (action === 'hide') visible = false;
+          else controller.abort();
+        },
+      });
+      const result = await handler.reveal({ kind: 'note', resourceId: 'source', ...target },
+        { pulse: true, signal: controller.signal });
+      expect(result).toBe(false);
+      expect(focusBlock).not.toHaveBeenCalled();
+      expect(scrollToHeading).not.toHaveBeenCalled();
+      expect(scrollToTop).not.toHaveBeenCalled();
+    }
+  });
+
   it('locates the requested note in the requested window, even if the same note is focused elsewhere', async () => {
     const registry = new AnchorRegistry();
     const current = vi.fn(() => true);

@@ -86,7 +86,7 @@ import { consumeNotesHeadingTarget, NOTES_HEADING_TARGET_EVENT, notesHeadingTarg
 import { useNoteConflict, type NoteConflictAction } from './hooks/useNoteConflict';
 import { prefersReducedMotion, useNoteFocusMode } from './hooks/useNoteFocusMode';
 import { AUTO_SAVE_DEBOUNCE_MS, countNoteChars, fullMarkdownForReporting, useNoteSaveEngine } from './hooks/useNoteSaveEngine';
-import { buildNoteBlockSemanticAnchor, emitNoteBlockAutoExcerpt, registerNoteBlockRevealHandler } from './inlineCards/noteBlockExcerptBridge';
+import { buildNoteBlockSemanticAnchor, emitNoteBlockAutoExcerpt, isNoteRevealHostVisible, registerNoteBlockRevealHandler } from './inlineCards/noteBlockExcerptBridge';
 import {
   dispatchCompanionPromptToChat,
   dispatchInlineCopilotIntent,
@@ -1692,11 +1692,23 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   useEffect(() => {
     if (!editorApi || !noteId) return;
+    const isVisible = () => isNoteRevealHostVisible(notesShellRef.current);
     return registerNoteBlockRevealHandler({
       noteId,
       scopeId: notesShellRef.current?.closest('[data-wb-window-id]')?.getAttribute('data-wb-window-id')
         ?? (selectionTargetSessionId ? 'chat-attachment-panel' : undefined),
       isFocused: () => Boolean(typeof document !== 'undefined' && document.activeElement && notesShellRef.current?.contains(document.activeElement)),
+      isVisible,
+      activateHost: async (signal) => {
+        const owner = notesShellRef.current?.closest<HTMLElement>('[data-wb-window-id]');
+        const windowId = owner?.dataset.wbWindowId;
+        if (windowId && !owner.hasAttribute('data-focused')) {
+          const { useWindowStore } = await import('@/features/workbench');
+          if (signal?.aborted || !isVisible() || !owner.contains(notesShellRef.current)) return false;
+          if (!owner.hasAttribute('data-focused')) useWindowStore.getState().focusWindow(windowId);
+        }
+        return true;
+      },
       materializeFullDocument: () => (editorApi as FullDocumentSearchApi).materializeFullDocument?.(),
       focusBlock: (blockId) => {
         explicitNavAtRef.current = Date.now();

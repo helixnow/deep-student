@@ -42,6 +42,8 @@ export interface NoteBlockRevealHost {
   scopeId?: string;
   aliasResourceId?: string | null;
   isFocused?: () => boolean;
+  isVisible?: () => boolean;
+  activateHost?: (signal?: AbortSignal) => Promise<boolean> | boolean;
   materializeFullDocument?: () => Promise<unknown> | unknown;
   focusBlock?: (blockId: string) => boolean | Promise<boolean>;
   pulseBlock?: (blockId: string) => void;
@@ -201,6 +203,18 @@ export function emitNoteBlockAutoExcerpt(
   });
 }
 
+/** Retained tabs and covered windows can stay mounted while another document is active. */
+export function isNoteRevealHostVisible(shell: HTMLElement | null): boolean {
+  if (!shell?.isConnected || shell.closest('[hidden], [inert], .hidden, [data-minimized="true"], [data-occluded="true"]')) {
+    return false;
+  }
+  for (let node: HTMLElement | null = shell; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+  }
+  return true;
+}
+
 /**
  * Builds a reusable `'note'` `AnchorRevealHandler` that scrolls/focuses the exact `blockId`
  * (or falls back to the leaf heading in `headingPath`) and triggers a pulse highlight.
@@ -220,20 +234,26 @@ export function createNoteAnchorRevealHandler(
         alias && (anchor.resourceId === alias || anchor.aliasResourceId === alias),
       );
       if (!matchesPrimary && !matchesAlias) return false;
+      if (host.isVisible && !host.isVisible()) return false;
       return host.isFocused?.() ? 'exact-focused' : 'exact-mounted';
     },
     reveal: async (anchor, { pulse, signal }) => {
-      if (signal?.aborted) return false;
+      const canReveal = () => !signal?.aborted && (host.isVisible?.() ?? true);
+      if (!canReveal()) return false;
+      if (host.activateHost) {
+        const activated = await host.activateHost(signal);
+        if (!activated || !canReveal()) return false;
+      }
       try {
         await host.materializeFullDocument?.();
       } catch {
         // Proceed with best-effort reveal on currently loaded slice.
       }
 
-      if (signal?.aborted) return false;
       if (anchor.blockId && host.focusBlock) {
+        if (!canReveal()) return false;
         const focused = await host.focusBlock(anchor.blockId);
-        if (signal?.aborted) return false;
+        if (!canReveal()) return false;
         if (focused) {
           if (pulse) {
             host.pulseBlock?.(anchor.blockId);
@@ -245,10 +265,11 @@ export function createNoteAnchorRevealHandler(
       if (anchor.heading && host.scrollToHeading) {
         const { leafHeading } = normalizeNoteHeadingPath(anchor.heading);
         const headingTarget = leafHeading || anchor.heading;
+        if (!canReveal()) return false;
         return host.scrollToHeading(headingTarget) !== false;
       }
 
-      if (anchor.blockId || anchor.heading || !host.scrollToTop) return false;
+      if (anchor.blockId || anchor.heading || !host.scrollToTop || !canReveal()) return false;
       host.scrollToTop();
       return true;
     },
