@@ -141,13 +141,7 @@ export class MemoryWriteStore {
     }
     const existing = findNoteByTitle(this.host.db, folderId, title);
     if (existing !== undefined) {
-      this.host.ensureNoteWritable(existing.id);
-      const finalContent = mode === 'append'
-        ? `${getNoteContent(this.host.deps, this.host.db, existing.id)}\n\n${content}` : content;
-      const updated = updateNote(this.host.deps, this.host.db, existing.id, {
-        title, content: finalContent, expectedUpdatedAt: existing.updatedAt,
-      });
-      this.host.markPendingBestEffort(updated.resourceId);
+      const updated = this.updateWithPending(existing, title, content, mode === 'append');
       return { noteId: existing.id, isNew: false, resourceId: updated.resourceId };
     }
     const note = createNote(this.host.deps, this.host.db, { title, content, tags: provTags }, folderId);
@@ -187,25 +181,31 @@ export class MemoryWriteStore {
         throw new Error(`Invalid argument 'content': 内容超过 ${maxChars} 字限制（类型: ${memoryType}）`);
       }
     }
+    const updated = this.updateWithPending(note, title, content);
+    this.host.audit({ source, operation: 'update', success: true, noteId: note.id, title,
+      contentPreview: content, event: 'UPDATE', sessionId, durationMs: elapsedMs(startedAt) });
+    return { noteId: note.id, isNew: false, resourceId: updated.resourceId };
+  }
+
+  private updateWithPending(note: VfsNote, title: string | null, content: string | null, append = false): VfsNote {
     const mutate = () => {
-      this.host.ensureNoteWritable(noteId);
-      const updated = updateNote(this.host.deps, this.host.db, noteId, {
+      this.host.ensureNoteWritable(note.id);
+      const finalContent = append
+        ? `${getNoteContent(this.host.deps, this.host.db, note.id)}\n\n${content}` : content;
+      const updated = updateNote(this.host.deps, this.host.db, note.id, {
         ...(title === null ? {} : { title }),
-        ...(content === null ? {} : { content }),
+        ...(finalContent === null ? {} : { content: finalContent }),
         expectedUpdatedAt: note.updatedAt,
       });
       markPending(this.host.deps, this.host.db, updated.resourceId);
       return updated;
     };
-    const updated = this.host.inOuterTransaction()
+    return this.host.inOuterTransaction()
       ? mutate()
       : this.host.vfsDatabase.transaction(
           tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, mutate),
           { behavior: 'immediate' },
         );
-    this.host.audit({ source, operation: 'update', success: true, noteId: note.id, title,
-      contentPreview: content, event: 'UPDATE', sessionId, durationMs: elapsedMs(startedAt) });
-    return { noteId: note.id, isNew: false, resourceId: updated.resourceId };
   }
 
   /** Only the last live owner may retire the resource. Queue insertion is

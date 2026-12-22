@@ -230,6 +230,26 @@ describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)
     });
   });
 
+  it.each(['update', 'append'] as const)('rolls back title-based %s if pending fails', async mode => {
+    const fx = await setup(undefined);
+    const svc = fx.host.ctx.memory as unknown as MemoryServiceImpl;
+    const note = svc.write(null, 'Original', 'before', 'create');
+    const before = svc.read(note.noteId);
+    const resources = () => fx.db.pluck('SELECT COUNT(*) FROM resources');
+    const count = resources();
+    fx.db.exec(`CREATE TRIGGER fail_pending BEFORE UPDATE OF index_state ON resources
+      WHEN NEW.index_state='pending' BEGIN SELECT RAISE(ABORT, 'pending failed'); END`);
+    expect(() => svc.write(null, 'Original', 'after', mode)).toThrow('pending failed');
+    expect(svc.read(note.noteId)).toEqual(before);
+    expect(resources()).toBe(count);
+    expect(fx.db.pluck('SELECT resource_id FROM notes WHERE id=?1', [note.noteId])).toBe(note.resourceId);
+    fx.db.exec('DROP TRIGGER fail_pending');
+    const updated = svc.write(null, 'Original', 'after', mode);
+    expect(updated.noteId).toBe(note.noteId);
+    expect(svc.read(note.noteId)?.content).toBe(mode === 'append' ? 'before\n\nafter' : 'after');
+    expect(fx.db.pluck('SELECT index_state FROM resources WHERE id=?1', [updated.resourceId])).toBe('pending');
+  });
+
   it('commits pending with the update and rolls back if pending cannot be recorded', async () => {
     const fx = await setup(undefined);
     const svc = fx.host.ctx.memory as unknown as MemoryServiceImpl;
