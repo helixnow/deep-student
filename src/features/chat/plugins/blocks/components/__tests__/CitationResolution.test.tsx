@@ -91,6 +91,10 @@ describe('answer citation identity across Markdown, preview, panel and dispatche
     expect(highlighted()).toHaveTextContent('图乙');
     expect(resolveCitationSource(extractSourcesFromMessageBlocks(blocks), 'rag', 1)?.id).toBe('r2-source-0');
     await user.pointer({ keys: '[TouchA]', target: badges()[1] });
+    expect(pdf).toHaveBeenCalledTimes(1);
+    const touchJump = document.querySelector<HTMLButtonElement>('[data-citation-popover][data-state="open"] [data-citation-jump-cta]')!;
+    expect(touchJump).not.toBeNull();
+    await user.pointer({ keys: '[TouchA]', target: touchJump });
     expect(pdf).toHaveBeenCalledTimes(2);
     expect(pdf.mock.calls[1]).toEqual(pdf.mock.calls[0]);
   });
@@ -307,11 +311,17 @@ describe('citation panel targeting and lifetime', () => {
     expect(toggle).toHaveAttribute('aria-controls');
     expect(region).toContainElement(document.getElementById(toggle.getAttribute('aria-controls')!));
     await user.pointer({ keys: '[TouchA]', target: badges()[0] });
+    const firstJump = document.querySelector<HTMLButtonElement>('[data-citation-popover][data-state="open"] [data-citation-jump-cta]')!;
+    expect(firstJump).not.toBeNull();
+    await user.pointer({ keys: '[TouchA]', target: firstJump });
     expect(region).not.toHaveAttribute('inert');
     await user.pointer({ keys: '[TouchA]', target: highlighted()! });
     expect(container.querySelector('.usp-inline-detail')).toHaveAccessibleName(title);
     expect(container.querySelector('.usp-inline-detail')).toHaveTextContent('来源甲');
     await user.pointer({ keys: '[TouchA]', target: badges()[1] });
+    const secondJump = document.querySelector<HTMLButtonElement>('[data-citation-popover][data-state="open"] [data-citation-jump-cta]')!;
+    expect(secondJump).not.toBeNull();
+    await user.pointer({ keys: '[TouchA]', target: secondJump });
     expect(highlighted()).toHaveTextContent('来源乙');
     expect(container.querySelector('.usp-inline-detail')).toBeNull();
   });

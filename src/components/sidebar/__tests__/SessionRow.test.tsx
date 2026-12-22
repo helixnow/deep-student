@@ -216,7 +216,7 @@ describe('memoized sidebar session rows', () => {
     await mountSidebar();
     fireEvent.click(within(row('Alpha')).getByRole('button', { name: '置顶会话' }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('chat_v2_update_session_settings', {
-      sessionId: 'alpha', settings: { metadata: { pinned: true } },
+      sessionId: 'alpha', settings: { metadataPatch: { pinned: true } },
     }));
     fireEvent.contextMenu(screen.getByRole('button', { name: 'Beta' }));
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }));
