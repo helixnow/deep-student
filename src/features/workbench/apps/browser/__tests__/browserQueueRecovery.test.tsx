@@ -110,6 +110,50 @@ describe('saved flashcard recovery notifications', () => {
     expect(screen.queryByText(unconfirmed)).toBeNull();
     expect(screen.getByText(confirmed)).toBeVisible();
   });
+
+  it('prevents a superseded single-card retry from publishing success over a newer warning', async () => {
+    render(<NotificationContainer />);
+    const busy = new Error('busy');
+    let resolveStale!: () => void;
+    const staleSuccess = vi.fn();
+    const freshSuccess = vi.fn();
+
+    enqueue.mockRejectedValueOnce(busy);
+    const staleRetry = async () => {
+      if (await queueSavedFlashcard('word-1', staleRetry)) staleSuccess();
+    };
+    await act(staleRetry);
+
+    enqueue.mockImplementationOnce(() => new Promise<void>(resolve => { resolveStale = resolve; }));
+    fireEvent.click(retryButton());
+
+    enqueue.mockRejectedValueOnce(busy);
+    const freshRetry = async () => {
+      if (await queueSavedFlashcard('word-1', freshRetry)) freshSuccess();
+    };
+    await act(freshRetry);
+
+    await act(async () => { resolveStale(); });
+    expect(staleSuccess).not.toHaveBeenCalled();
+    expect(screen.getByText(unconfirmed)).toBeVisible();
+
+    enqueue.mockResolvedValueOnce({ enqueued: 1 });
+    await act(async () => { fireEvent.click(retryButton()); });
+    expect(freshSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it('evicts oldest unconfirmed batch owners so abandoned failures do not grow unboundedly', async () => {
+    const busy = new Error('busy');
+    let resolveOldest!: () => void;
+    enqueue.mockImplementationOnce(() => new Promise<void>(resolve => { resolveOldest = resolve; }));
+    const oldestPromise = queueSavedFlashcard('evicted-0');
+    for (let i = 1; i <= 140; i += 1) {
+      enqueue.mockRejectedValueOnce(busy);
+      await queueSavedFlashcard(`evicted-${i}`);
+    }
+    resolveOldest();
+    expect(await oldestPromise).toBe(false);
+  });
 });
 
 describe('browser capture lifecycle', () => {
