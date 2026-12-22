@@ -12,6 +12,7 @@ import { resolveSourceWindowId } from '@/utils/sourceWindowId';
 import { blockRegistry, type BlockComponentProps } from '../../registry';
 import { StreamingBlockRenderer } from '../../components/renderers';
 import { citationEvents } from '../../utils/citationEvents';
+import { CitationHoverGroup } from './components/CitationPopover';
 import { CitationSourceContext } from '../../utils/citationSourceContext';
 import type { RetrievalSource, RetrievalSourceType } from './components/types';
 import { useBlocksByIds, useMessage } from '../../hooks/useChatStore';
@@ -162,14 +163,16 @@ const ContentBlockBase: React.FC<ContentBlockBaseProps> = ({
 
   return (
     <div ref={contentRef} className="chat-message-body chat-message-body--markdown min-w-0 max-w-full">
-      <StreamingBlockRenderer
-        content={displayContent}
-        isStreaming={isStreaming ?? false}
-        onCitationClick={handleCitationClick}
-        resolveCitationImage={resolveCitationImage}
-        blockId={block.id}
-        messageId={block.messageId}
-      />
+      <CitationHoverGroup key={block.id}>
+        <StreamingBlockRenderer
+          content={displayContent}
+          isStreaming={isStreaming ?? false}
+          onCitationClick={handleCitationClick}
+          resolveCitationImage={resolveCitationImage}
+          blockId={block.id}
+          messageId={block.messageId}
+        />
+      </CitationHoverGroup>
       {block.aborted && !isStreaming && !isUserMessage && !messageShowsStop && (
         <p
           data-testid="content-block-aborted-notice"

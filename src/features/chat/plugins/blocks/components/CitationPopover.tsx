@@ -4,7 +4,7 @@
  * - CitationBadge：正文中的 [N] 徽章
  * - CitationPopover：锚定在徽章上的轻量 portal 浮层
  *   （非 Dialog：无全屏 backdrop、无 aria-modal，Escape/点击外部/滚动关闭）
- * - CitationBadgeWithPopover：hover/focus 约 150ms 延迟出预览，
+ * - CitationBadgeWithPopover：消息内共享一张速览卡，
  *   点击徽章仍走 citationEvents 滚动高亮来源面板
  */
 
@@ -38,7 +38,7 @@ import type { RetrievalSource, RetrievalSourceType } from './types';
 import { openUrl } from '@/utils/urlOpener';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { CitationSourceContext } from '../../../utils/citationSourceContext';
-import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
+import { prefersReducedMotion } from '@/styles/motion-springs';
 import { extractCitationLocator, getCitationWebUrl } from './citationLocator';
 
 export { extractCitationLocator, type CitationLocatorInfo, type CitationLocatorKind } from './citationLocator';
@@ -61,8 +61,74 @@ const sourceTypeIcons: Record<RetrievalSourceType, typeof FileText> = {
 // ============================================================================
 
 const POPOVER_WIDTH = 320;
-const POPOVER_GAP = 6;
-const VIEWPORT_MARGIN = 8;
+const POPOVER_GAP = 8;
+const VIEWPORT_MARGIN = 16;
+
+const CHAT_BARS = '[data-slot="chat-session-header"], [data-slot="composer-body"]';
+const BAR_SELECTOR = `header, footer, [role="banner"], [role="contentinfo"], ${CHAT_BARS}`;
+
+function placePreview(pop: HTMLElement, bridge: HTMLElement, anchor: HTMLElement, bars: Element[]) {
+  const rect = anchor.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const x = viewport?.offsetLeft ?? 0;
+  const y = viewport?.offsetTop ?? 0;
+  const vw = viewport?.width || window.innerWidth;
+  const vh = viewport?.height || window.innerHeight;
+  const minX = x + VIEWPORT_MARGIN;
+  const maxX = x + vw - VIEWPORT_MARGIN;
+  let minY = y + VIEWPORT_MARGIN;
+  let maxY = y + vh - VIEWPORT_MARGIN;
+  for (const bar of bars) {
+    const position = getComputedStyle(bar).position;
+    if (position !== 'fixed' && position !== 'sticky' && !bar.matches(CHAT_BARS)) continue;
+    const box = bar.getBoundingClientRect();
+    if (!box.height || box.right <= rect.left || box.left >= rect.right) continue;
+    if (box.bottom <= y || box.top >= y + vh) continue;
+    if (bar.matches('header, [role="banner"], [data-slot="chat-session-header"]')) {
+      minY = Math.max(minY, box.bottom + VIEWPORT_MARGIN);
+    } else {
+      maxY = Math.min(maxY, box.top - VIEWPORT_MARGIN);
+    }
+  }
+
+  const width = Math.max(0, Math.min(POPOVER_WIDTH, maxX - minX));
+  pop.style.width = width + 'px';
+  const fullHeight = Math.max(pop.scrollHeight, pop.offsetHeight);
+  const below = maxY - rect.bottom - POPOVER_GAP;
+  const above = rect.top - POPOVER_GAP - minY;
+  const right = maxX - rect.right - POPOVER_GAP;
+  const left = rect.left - POPOVER_GAP - minX;
+  const side = below >= fullHeight ? 'bottom' : above >= fullHeight ? 'top'
+    : right >= width ? 'right' : left >= width ? 'left'
+    : below >= above ? 'bottom' : 'top';
+  const vertical = side === 'top' || side === 'bottom';
+  const maxHeight = Math.max(0, Math.min(maxY - minY,
+    side === 'top' ? above : side === 'bottom' ? below : Infinity));
+  pop.style.maxHeight = maxHeight + 'px';
+  const height = Math.min(pop.offsetHeight, maxHeight);
+  const cx = rect.left + rect.width / 2;
+  const cy = (rect.top + rect.bottom) / 2;
+  const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
+  const px = clamp(side === 'left' ? rect.left - width - POPOVER_GAP
+    : side === 'right' ? rect.right + POPOVER_GAP : cx - width / 2, minX, maxX - width);
+  const py = clamp(side === 'top' ? rect.top - height - POPOVER_GAP
+    : side === 'bottom' ? rect.bottom + POPOVER_GAP : cy - height / 2, minY, maxY - height);
+  pop.style.left = px + 'px';
+  pop.style.top = py + 'px';
+  pop.style.transformOrigin = vertical
+    ? clamp(cx - px, 0, width) + 'px ' + (side === 'top' ? 'bottom' : 'top')
+    : (side === 'left' ? 'right ' : 'left ') + clamp(cy - py, 0, height) + 'px';
+  pop.style.visibility = 'visible';
+
+  // 独立于滚动容器，指针可以从徽章斜向移到卡片的任一侧。
+  const bx = vertical ? Math.min(px, rect.left) : side === 'left' ? px + width : rect.right;
+  const by = vertical ? (side === 'top' ? py + height : rect.bottom) : Math.min(py, rect.top);
+  bridge.style.left = bx + 'px';
+  bridge.style.top = by + 'px';
+  bridge.style.width = (vertical ? Math.max(px + width, rect.right) - bx : POPOVER_GAP) + 'px';
+  bridge.style.height = (vertical ? POPOVER_GAP : Math.max(py + height, rect.bottom) - by) + 'px';
+  return side;
+}
 
 export interface CitationPopoverProps {
   id?: string;
@@ -81,7 +147,7 @@ export interface CitationPopoverProps {
   onMouseEnter?: () => void;
   /** hover 宽限：鼠标移出浮层时重新计时关闭 */
   onMouseLeave?: () => void;
-  /** 关闭动画进行中：保留挂载并播放 zoom-fade 离场 */
+  /** 退场时禁用交互 */
   exiting?: boolean;
   /** 自定义类名 */
   className?: string;
@@ -91,7 +157,7 @@ export interface CitationPopoverProps {
  * CitationPopover - 引用来源预览浮层
  *
  * 功能：
- * 1. portal 到 body 的锚定浮层（自动上下翻转 + 水平钳制在视口内）
+ * 1. portal 到 body 的锚定浮层（上下优先，空间不足时侧向翻转或限高）
  * 2. 展示来源标题 / 类型 / score / snippet
  * 3. 点击卡片主体 → 定位来源面板；有 url 时提供「打开来源」
  * 4. Escape / 点击外部 / 页面滚动关闭；关闭时焦点归还锚点
@@ -112,6 +178,8 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
 }) => {
   const { t } = useTranslation('chatV2');
   const popRef = useRef<HTMLDivElement | null>(null);
+  const bridgeRef = useRef<HTMLDivElement>(null);
+  const lastAnchor = useRef<HTMLElement | null>(null);
   const snippetId = useId();
 
   const Icon = sourceTypeIcons[source.type] || FileText;
@@ -176,46 +244,50 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
     [onLocate, returnFocus],
   );
 
-  // 锚定定位：优先在锚点下方展开，放不下时翻到上方；水平居中并钳制在视口内
   useLayoutEffect(() => {
     const pop = popRef.current;
-    if (!pop || !anchorEl) return;
-
+    const bridge = bridgeRef.current;
+    if (!pop || !bridge || !anchorEl) return;
+    const bars = Array.from(document.querySelectorAll(BAR_SELECTOR));
+    const position = () => placePreview(pop, bridge, anchorEl, bars);
+    const previous = lastAnchor.current;
+    const from = pop.getBoundingClientRect();
+    if (previous !== anchorEl) pop.scrollTop = 0;
+    const side = position();
+    if (previous !== anchorEl && pop.animate) {
+      pop.getAnimations?.().forEach(animation => animation.cancel());
+      const to = pop.getBoundingClientRect();
+      const offset = { top: '0,4px', bottom: '0,-4px', left: '4px,0', right: '-4px,0' }[side];
+      const transform = previous
+        ? `translate(${from.left - to.left}px,${from.top - to.top}px)`
+        : `translate(${offset}) scale(0.97)`;
+      const start = { opacity: previous ? 0.65 : 0, ...(prefersReducedMotion() ? {} : { transform }) };
+      pop.animate([start, { opacity: 1, transform: 'none' }], {
+        duration: previous ? 200 : 140, easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      });
+    }
+    lastAnchor.current = anchorEl;
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(position) : null;
+    for (const element of [anchorEl, pop, ...bars]) observer?.observe(element);
     const viewport = window.visualViewport;
-    const position = () => {
-      const rect = anchorEl.getBoundingClientRect();
-      const x = viewport?.offsetLeft ?? 0;
-      const y = viewport?.offsetTop ?? 0;
-      const vw = viewport?.width || window.innerWidth;
-      const vh = viewport?.height || window.innerHeight;
-      const width = Math.max(0, Math.min(POPOVER_WIDTH, vw - VIEWPORT_MARGIN * 2));
-      const below = y + vh - VIEWPORT_MARGIN - rect.bottom - POPOVER_GAP;
-      const above = rect.top - POPOVER_GAP - y - VIEWPORT_MARGIN;
-      pop.style.width = `${width}px`;
-      const placeBelow = below >= Math.max(pop.scrollHeight, pop.offsetHeight) || below >= above;
-      const maxHeight = Math.max(0, Math.min(vh - VIEWPORT_MARGIN * 2, placeBelow ? below : above));
-      pop.style.maxHeight = `${maxHeight}px`;
-      const height = Math.min(pop.offsetHeight, maxHeight);
-      const top = placeBelow ? rect.bottom + POPOVER_GAP : rect.top - POPOVER_GAP - height;
-      const center = rect.left + rect.width / 2;
-      const left = Math.min(Math.max(center - width / 2, x + VIEWPORT_MARGIN), x + vw - width - VIEWPORT_MARGIN);
-      pop.style.top = `${Math.max(y + VIEWPORT_MARGIN, Math.min(top, y + vh - height - VIEWPORT_MARGIN))}px`;
-      pop.style.left = `${left}px`;
-      pop.style.setProperty('--ui-zoom-origin', `${Math.max(0, Math.min(width, center - left))}px ${placeBelow ? 'top' : 'bottom'}`);
-      pop.style.visibility = 'visible';
-    };
-    position();
-    return registerEventEntries([
+    const unsubscribe = registerEventEntries([
       { target: 'window', type: 'resize', listener: position },
-      ...(viewport ? [{ target: viewport, type: 'resize', listener: position }] : []),
+      ...(viewport ? [
+        { target: viewport, type: 'resize', listener: position },
+        { target: viewport, type: 'scroll', listener: position },
+      ] : []),
     ]);
+    return () => {
+      observer?.disconnect();
+      unsubscribe();
+    };
   }, [anchorEl, source]);
 
   useLayoutEffect(() => {
     if (focusAction && !exiting) {
       popRef.current?.querySelector('button')?.focus();
     }
-  }, [focusAction, exiting]);
+  }, [focusAction, exiting, anchorEl]);
 
   // Escape / 点击外部 / 滚动 关闭
   useEffect(() => {
@@ -223,15 +295,19 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
     const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (popRef.current?.contains(target)) return;
+      if (popRef.current?.contains(target) || bridgeRef.current?.contains(target)) return;
       if (anchorEl?.contains(target)) return;
+      // 点击其他控件时让浏览器自然转焦。触屏点空白时防止合成 mousedown 再次移走焦点。
+      if (!(target instanceof Element && target.closest('button, a, input, textarea, select, [tabindex], [contenteditable]'))) {
+        if (e.pointerType === 'touch') e.preventDefault();
+        anchorEl?.querySelector('button')?.focus({ preventScroll: true });
+      }
       onClose();
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       e.stopPropagation();
-      // 焦点在浮层内时归还给锚点内的徽章按钮
-      returnFocus();
+      anchorEl?.querySelector('button')?.focus({ preventScroll: true });
       onClose();
     };
     const handleScroll = (e: Event) => {
@@ -245,7 +321,7 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
       { target: 'window', type: 'keydown', listener: handleKeyDown },
       { target: 'window', type: 'scroll', listener: handleScroll, options: true },
     ]);
-  }, [anchorEl, onClose, exiting, returnFocus]);
+  }, [anchorEl, onClose, exiting]);
 
   // 📱 Android 系统返回键：浮层挂载即处于打开态，返回键先关浮层（overlay 级），
   // 避免穿透到底层导航。onClose 经 ref 读取，保持注册在整个挂载期稳定。
@@ -263,7 +339,18 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
     return null;
   }
 
-  return createPortal(
+  const bridge = (
+    <div
+      ref={bridgeRef}
+      aria-hidden="true"
+      data-citation-bridge=""
+      style={{ position: 'fixed' }}
+      className={cn('z-50', exiting && 'pointer-events-none')}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+    />
+  );
+  const card = (
     <div
       id={id}
       ref={popRef}
@@ -285,7 +372,6 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
         'z-50 overflow-y-auto overscroll-contain rounded-lg border border-border shadow-lg [overflow-wrap:anywhere]',
         exiting && 'pointer-events-none',
         'bg-popover text-popover-foreground',
-        'ui-zoom-fade-in ui-zoom-fade-out',
         className,
       )}
       data-state={exiting ? 'closed' : 'open'}
@@ -351,7 +437,7 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
                 </span>
               )}
               {typeof source.score === 'number' && Number.isFinite(source.score) && (
-                <span className="px-1.5 py-0.5 rounded text-xs bg-primary/10 text-primary">
+                <span className="px-1.5 py-0.5 rounded text-xs tabular-nums bg-primary/10 text-primary">
                   {Math.round(source.score * 100)}%
                 </span>
               )}
@@ -403,9 +489,9 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
           )}
         </div>
       )}
-    </div>,
-    document.body,
+    </div>
   );
+  return createPortal(<>{bridge}{card}</>, document.body);
 };
 
 // ============================================================================
@@ -474,8 +560,118 @@ export const CitationBadge: React.FC<CitationBadgeProps> = ({
 // CitationBadgeWithPopover - 徽章 + hover 即时预览
 // ============================================================================
 
-const HOVER_OPEN_DELAY_MS = 150;
-const HOVER_CLOSE_DELAY_MS = 200;
+const HOVER_OPEN_DELAY_MS = 700;
+const HOVER_CLOSE_DELAY_MS = 300;
+const HOVER_SWAP_DELAY_MS = 100;
+
+interface PreviewTarget {
+  anchor: HTMLElement;
+  type: RetrievalSourceType;
+  index: number;
+  navigate: React.RefObject<(() => void) | undefined>;
+  mode: 'hover' | 'keyboard' | 'touch';
+}
+
+function useCitationHover() {
+  const id = useId();
+  const [active, setActive] = useState<PreviewTarget | null>(null);
+  const [pending, setPending] = useState<PreviewTarget | { mode: 'close'; anchor: HTMLElement } | null>(null);
+  const close = useCallback(() => {
+    setPending(null);
+    setActive(null);
+  }, []);
+  const keep = useCallback(() => setPending(null), []);
+  const open = useCallback((target: PreviewTarget) => {
+    setPending(null);
+    setActive(target);
+  }, []);
+  const detach = useCallback((anchor: HTMLElement) => {
+    setPending(prev => prev?.anchor === anchor ? null : prev);
+    setActive(prev => prev?.anchor === anchor ? null : prev);
+  }, []);
+
+  // 同组只有一个待执行动作。移向新徽章时保留现有卡，掠过时取消切换。
+  useLayoutEffect(() => {
+    if (!pending) return;
+    const delay = pending.mode === 'close' ? HOVER_CLOSE_DELAY_MS
+      : active ? HOVER_SWAP_DELAY_MS : HOVER_OPEN_DELAY_MS;
+    const timer = window.setTimeout(() => {
+      if (pending.mode === 'close') close();
+      else open(pending);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [active, pending, open, close]);
+
+  const waiting = !!pending && !active;
+  useEffect(() => {
+    if (!waiting && !active) return;
+    return registerEventEntries([
+      { target: 'window', type: 'blur', listener: close },
+      ...(waiting ? [
+        { target: window, type: 'scroll', listener: close, options: true },
+        { target: document, type: 'pointerdown', listener: close, options: true },
+        { target: window, type: 'keydown', listener: (e: KeyboardEvent) => {
+          if (e.key === 'Escape') close();
+        } },
+      ] : []),
+    ]);
+  }, [waiting, active, close]);
+
+  return useMemo(() => ({
+    id, active, close, open, keep, detach,
+    enter(target: PreviewTarget) {
+      if (document.getElementById(id)?.contains(document.activeElement)) return;
+      setPending(active?.anchor === target.anchor ? null : target);
+    },
+    leave() {
+      if (active?.mode === 'touch' || document.getElementById(id)?.contains(document.activeElement)) {
+        keep();
+      } else {
+        setPending(active ? { mode: 'close', anchor: active.anchor } : null);
+      }
+    },
+    blur(event: React.FocusEvent) {
+      const next = event.relatedTarget;
+      if (next instanceof Node && (active?.anchor.contains(next) || document.getElementById(id)?.contains(next))) {
+        keep();
+      } else {
+        close();
+      }
+    },
+  }), [id, active, close, open, keep, detach]);
+}
+
+const HoverContext = React.createContext<ReturnType<typeof useCitationHover> | null>(null);
+
+export function CitationHoverGroup({ children }: React.PropsWithChildren) {
+  const group = useCitationHover();
+  const { active, close } = group;
+  const resolve = useContext(CitationSourceContext);
+  // 仅保存引用坐标。流式补全或替换来源时在同一轮渲染读取新内容和操作。
+  const source = active && resolve?.(active.type, active.index);
+  return (
+    <HoverContext.Provider value={group}>
+      {children}
+      {active && source && (
+        <CitationPopover
+          id={group.id}
+          source={source}
+          anchorEl={active.anchor}
+          focusAction={active.mode === 'keyboard'}
+          onClose={close}
+          onLocate={active.navigate.current ? () => {
+            close();
+            active.navigate.current?.();
+          } : undefined}
+          onFocus={group.keep}
+          onBlur={group.blur}
+          onMouseEnter={group.keep}
+          onMouseLeave={group.leave}
+        />
+      )}
+    </HoverContext.Provider>
+  );
+}
 
 export interface CitationBadgeWithPopoverProps {
   /** 来源类型（rag/memory/web_search/multimodal） */
@@ -496,7 +692,17 @@ export interface CitationBadgeWithPopoverProps {
  * 来源数据通过 CitationSourceContext resolve（content.tsx 提供）；
  * 无 Provider 或 resolve 不到来源时退化为纯徽章（仅点击定位）。
  */
-export const CitationBadgeWithPopover: React.FC<CitationBadgeWithPopoverProps> = ({
+export function CitationBadgeWithPopover(props: CitationBadgeWithPopoverProps) {
+  const group = useContext(HoverContext);
+  const badge = <GroupedCitationBadge {...props} />;
+  return group ? badge : <CitationHoverGroup>{badge}</CitationHoverGroup>;
+}
+
+function isCoarsePointer() {
+  return window.matchMedia?.('(hover: none)')?.matches || window.matchMedia?.('(pointer: coarse)')?.matches;
+}
+
+const GroupedCitationBadge: React.FC<CitationBadgeWithPopoverProps> = ({
   citationType,
   citationIndex,
   bareNumeric = false,
@@ -509,86 +715,30 @@ export const CitationBadgeWithPopover: React.FC<CitationBadgeWithPopoverProps> =
     ? t(`citation.badgePrefix.${citationType}`, { defaultValue: '' })
     : '';
   const anchorRef = useRef<HTMLSpanElement | null>(null);
-  const openTimerRef = useRef<number | undefined>(undefined);
-  const closeTimerRef = useRef<number | undefined>(undefined);
-  const [open, setOpen] = useState(false);
-  const [focusAction, setFocusAction] = useState(false);
-  const popoverId = useId();
-  // 预览与跳转始终读取本轮的来源。流式更新替换 resolver 时不再保留旧片段、URL 或页码。
-  const source = useMemo(() => (
-    citationType && resolveSource && citationIndex > 0 ? resolveSource(citationType, citationIndex) : null
-  ), [citationType, citationIndex, resolveSource]);
-  const locator = useMemo(() => source ? extractCitationLocator(source) : null, [source]);
-  const presence = useMotionPresence(open && !!source, {
-    exitMs: readCssDurationMs('--dropdown-close-dur', 150),
-    enter: 'animation',
-  });
-
-  const clearTimers = useCallback(() => {
-    window.clearTimeout(openTimerRef.current);
-    window.clearTimeout(closeTimerRef.current);
-  }, []);
-
-  const closeNow = useCallback(() => {
-    clearTimers();
-    setOpen(false);
-    setFocusAction(false);
-  }, [clearTimers]);
-
-  // 同名同序号也可能切换到另一份资料。取消旧触发，正文继续补全同一条摘要时则保持打开。
+  const group = useContext(HoverContext)!;
+  const navigate = useRef(onNavigate);
+  const touch = useRef(false);
+  const source = citationType && resolveSource && citationIndex > 0
+    ? resolveSource(citationType, citationIndex) : null;
+  const locator = source ? extractCitationLocator(source) : null;
+  const { detach } = group;
+  const hasSource = !!source;
   useLayoutEffect(() => {
-    closeNow();
-    return clearTimers;
-  }, [closeNow, clearTimers, citationType, citationIndex, source?.id, source?.url,
-    locator?.sourceId, locator?.pageNumber, locator?.mediaSeconds]);
+    navigate.current = onNavigate;
+  }, [onNavigate]);
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    if (anchor && hasSource) return () => detach(anchor);
+  }, [detach, citationType, citationIndex, hasSource]);
 
-  const scheduleOpen = useCallback(() => {
-    window.clearTimeout(closeTimerRef.current);
-    if (open || !source) return;
-    window.clearTimeout(openTimerRef.current);
-    openTimerRef.current = window.setTimeout(() => setOpen(true), HOVER_OPEN_DELAY_MS);
-  }, [open, source]);
-
-  const scheduleClose = useCallback(() => {
-    clearTimers();
-    closeTimerRef.current = window.setTimeout(closeNow, HOVER_CLOSE_DELAY_MS);
-  }, [clearTimers, closeNow]);
-
-  const handleMouseLeave = useCallback(() => {
-    if (document.getElementById(popoverId)?.contains(document.activeElement)) return;
-    scheduleClose();
-  }, [popoverId, scheduleClose]);
-
-  const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (e.key === 'Escape') {
-      closeNow();
-    } else if (e.key === 'ArrowDown' && source) {
-      e.preventDefault();
-      e.stopPropagation();
-      clearTimers();
-      setFocusAction(true);
-      setOpen(true);
-    }
-  }, [closeNow, clearTimers, source]);
-
-  const cancelClose = useCallback(() => {
-    window.clearTimeout(closeTimerRef.current);
-  }, []);
-
-  const handleClick = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      closeNow();
-      onNavigate?.();
-    },
-    [closeNow, onNavigate],
-  );
-
-  const handleLocate = useCallback(() => {
-    closeNow();
-    onNavigate?.();
-  }, [closeNow, onNavigate]);
+  const open = !!group.active && group.active.anchor === anchorRef.current;
+  const show = (mode: PreviewTarget['mode']) => {
+    const anchor = anchorRef.current;
+    if (!anchor || !citationType || !source) return;
+    const target = { anchor, type: citationType, index: citationIndex, navigate, mode };
+    if (mode === 'hover') group.enter(target);
+    else group.open(target);
+  };
 
   // 裸数字 `[N]` 仅当当前消息确实存在对应 RAG 来源时渲染为交互徽章，否则原样还原 `[N]` 文本
   if (bareNumeric && !source) return <>[{citationIndex}]</>;
@@ -630,38 +780,46 @@ export const CitationBadgeWithPopover: React.FC<CitationBadgeWithPopoverProps> =
       ref={anchorRef}
       className="inline-flex align-baseline"
       data-citation-anchor="true"
-      onMouseEnter={scheduleOpen}
-      onMouseLeave={handleMouseLeave}
+      onPointerDown={(e) => { touch.current = e.pointerType === 'touch'; }}
+      onPointerCancel={() => { touch.current = false; }}
+      onMouseEnter={() => {
+        if (!touch.current && !isCoarsePointer()) show('hover');
+      }}
+      onMouseLeave={group.leave}
     >
       <CitationBadge
         index={Math.max(citationIndex - 1, 0)}
         prefix={prefix}
         aria-label={label}
         aria-expanded={source ? open : undefined}
-        aria-controls={open && source ? popoverId : undefined}
-        aria-keyshortcuts={source ? 'ArrowDown' : undefined}
+        aria-controls={open && source ? group.id : undefined}
+        aria-keyshortcuts={source ? 'ArrowDown Enter' : undefined}
         disabled={!!resolveSource && !source}
-        onKeyDown={handleKeyDown}
-        onClick={handleClick}
-        onFocus={scheduleOpen}
-        onBlur={scheduleClose}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.stopPropagation();
+            group.close();
+          } else if (source && (e.key === 'ArrowDown' || e.key === 'Enter')) {
+            e.preventDefault();
+            e.stopPropagation();
+            show('keyboard');
+          }
+        }}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const preview = touch.current || isCoarsePointer();
+          touch.current = false;
+          if (preview && source) show('touch');
+          else {
+            group.close();
+            onNavigate?.();
+          }
+        }}
+        onFocus={() => { if (!touch.current) show('hover'); }}
+        onBlur={group.blur}
         className={className}
       />
-      {presence.mounted && source && (
-        <CitationPopover
-          id={popoverId}
-          source={source}
-          focusAction={focusAction}
-          onFocus={cancelClose}
-          onBlur={scheduleClose}
-          anchorEl={anchorRef.current}
-          onClose={closeNow}
-          onLocate={onNavigate ? handleLocate : undefined}
-          onMouseEnter={cancelClose}
-          onMouseLeave={handleMouseLeave}
-          exiting={presence.exiting}
-        />
-      )}
     </span>
   );
 };
