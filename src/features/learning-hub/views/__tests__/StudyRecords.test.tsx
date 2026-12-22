@@ -1,44 +1,227 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { StudyRecords } from '../StudyRecords';
-import { manageStudyRecords } from '@/api/memoryApi';
-const active = vi.hoisted(() => ({ id: 'current' }));
-vi.mock('@/features/chat/core/session/sessionManager',()=>({
-  sessionManager:{getCurrentSessionId:()=>active.id,subscribe:()=>()=>{}},
+import { manageStudyRecords, type StudyPage, type StudyRecord } from '@/api/memoryApi';
+
+const active = vi.hoisted(() => ({ id: 'current', listeners: new Set<() => void>() }));
+vi.mock('@/features/chat/core/session/sessionManager', () => ({
+  sessionManager: {
+    getCurrentSessionId: () => active.id,
+    subscribe: (fn: () => void) => {
+      active.listeners.add(fn);
+      return () => active.listeners.delete(fn);
+    },
+  },
 }));
-vi.mock('react-i18next',()=>({ useTranslation:()=>({t:(key:string)=>key.split('.').pop()}) }));
-vi.mock('@/api/memoryApi',()=>({manageStudyRecords:vi.fn()}));
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, options?: { count: number }) =>
+      [key.split('.').pop(), options?.count].join(' ').trim(),
+  }),
+}));
+vi.mock('@/api/memoryApi', () => ({ manageStudyRecords: vi.fn() }));
+
 const manage = vi.mocked(manageStudyRecords);
-const item = {id:'claim_a',kind:'goal' as const,revision:2,expiresAt:null,content:'复习讲义',sources:[
-  {id:'note_math',kind:'vfs' as const,page:12,offset:null},
-]};
-beforeEach(()=>{manage.mockReset();active.id='current';});
-afterEach(cleanup);
-it('opens on demand and requires a second action before withdrawal',async()=>{
-  manage.mockResolvedValueOnce({items:[item],more:false,scope:'数学'}).mockResolvedValueOnce({items:[],more:false,scope:'数学'});
-  render(<StudyRecords/>);
+const item: StudyRecord = {
+  id: 'claim_a', kind: 'goal', revision: 2, expiresAt: null, content: '复习讲义',
+  sources: [{ id: 'note_math', kind: 'vfs', page: 12, offset: 0 }],
+};
+const page: StudyPage = { items: [item], more: false, scope: '数学' };
+const restricted = { ...page, items: [{ ...item, content: null, sources: [] }] };
+
+function pendingPage() {
+  let resolve!: (value: StudyPage) => void;
+  const promise = new Promise<StudyPage>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function openRecords() {
+  const view = render(<StudyRecords />);
   expect(manage).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText('title'));
-  expect(await screen.findByText('复习讲义')).toBeTruthy();
-  expect(screen.getByText(/note_math/)).toBeTruthy();
-  fireEvent.click(screen.getByText('withdraw'));
-  expect(manage).toHaveBeenCalledTimes(1);
-  fireEvent.click(screen.getByText('withdraw'));
-  await waitFor(()=>expect(manage).toHaveBeenLastCalledWith('current',0,{action:'withdraw',id:'claim_a',revision:2}));
-  expect(await screen.findByText('empty')).toBeTruthy();
+  return view;
+}
+
+beforeEach(() => {
+  manage.mockReset();
+  active.id = 'current';
 });
-it('does not show stale text on conflict or offer to reuse withdrawn sources',async()=>{
-  manage.mockResolvedValueOnce({items:[item],more:false,scope:'数学'}).mockRejectedValueOnce(new Error('stale'))
-    .mockResolvedValueOnce({items:[{...item,content:null,sources:[]}],more:false,scope:'数学'});
-  render(<StudyRecords/>);
-  fireEvent.click(screen.getByText('title'));
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+it('keeps mixed text and full IDs readable, including byte zero, without fetching details', async () => {
+  const id = 'claim_' + 'a'.repeat(240);
+  const sourceId = 'note_' + 'b'.repeat(240);
+  const content = '复习 Study https://example.com/' + 'x'.repeat(240) + ' 讲义';
+  manage.mockResolvedValueOnce({
+    ...page, items: [{ ...item, id, content, sources: [{ ...item.sources[0], id: sourceId }] }],
+  });
+  openRecords();
+  expect(await screen.findByText(content)).toHaveClass('whitespace-pre-wrap', 'break-words', 'min-w-0');
+  expect(screen.getByText('sourceCount 1')).toBeVisible();
+  const summary = screen.getByText('why');
+  const details = summary.closest('details')!;
+  expect(details.open).toBe(false);
+  fireEvent.click(summary);
+  await waitFor(() => expect(screen.getByText(sourceId)).toBeVisible());
+  expect(details).toHaveClass('min-w-0');
+  for (const value of [id, sourceId]) expect(screen.getByText(value)).toHaveClass('break-all');
+  for (const value of ['page 12', 'byte 0']) {
+    expect(screen.getByText(value)).toHaveClass('tabular-nums', 'whitespace-nowrap');
+  }
+  expect(manage).toHaveBeenCalledTimes(1);
+});
+
+it('distinguishes a failed read from an empty space and retries in place', async () => {
+  manage.mockRejectedValueOnce(new Error('internal')).mockResolvedValueOnce({ ...page, items: [] });
+  openRecords();
+  expect(await screen.findByRole('alert')).toHaveTextContent('loadError');
+  expect(screen.queryByText('empty')).toBeNull();
+  fireEvent.click(screen.getByText('retry'));
+  expect(await screen.findByText('empty')).toBeVisible();
+  expect(screen.getByText('emptyHint')).toBeVisible();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(manage).toHaveBeenLastCalledWith('current', 0, { action: 'list' });
+});
+
+it('clears the draft and old sources on invalidation and only allows confirmed withdrawal', async () => {
+  manage.mockResolvedValueOnce(page).mockResolvedValueOnce(restricted)
+    .mockResolvedValueOnce({ ...page, items: [] });
+  openRecords();
   fireEvent.click(await screen.findByText('edit'));
-  fireEvent.change(screen.getByRole('textbox'),{target:{value:'更正'}});
-  fireEvent.click(screen.getByText('save'));
-  expect(await screen.findByRole('alert')).toBeTruthy();
-  expect(screen.queryByText('复习讲义')).toBeNull();
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '草稿' } });
   fireEvent.click(screen.getByText('refresh'));
-  expect(await screen.findByText('review')).toBeTruthy();
+  expect(await screen.findByText('review')).toBeVisible();
+  expect(screen.getByText('reviewHint')).toBeVisible();
+  expect(screen.queryByText('复习讲义')).toBeNull();
+  expect(screen.queryByText('note_math')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
   expect(screen.queryByText('edit')).toBeNull();
+  expect(screen.queryByText('why')).toBeNull();
+  expect(screen.queryByText('empty')).toBeNull();
+  fireEvent.click(screen.getByText('startWithdraw'));
+  expect(screen.getByText('confirm')).toBeVisible();
+  expect(manage).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByText('withdraw'));
+  expect(await screen.findByText('empty')).toBeVisible();
+  expect(manage).toHaveBeenLastCalledWith('current', 0, { action: 'withdraw', id: item.id, revision: 2 });
+});
+
+it('uses the corrected record and its new revision for subsequent actions', async () => {
+  manage.mockResolvedValueOnce(page)
+    .mockResolvedValueOnce({ ...page, items: [{ ...item, content: '新目标', revision: 3 }] })
+    .mockResolvedValueOnce({ ...page, items: [] });
+  openRecords();
+  fireEvent.click(await screen.findByText('edit'));
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '新目标' } });
+  fireEvent.click(screen.getByText('save'));
+  expect(await screen.findByText('v3')).toBeVisible();
+  expect(screen.getByText('新目标')).toBeVisible();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  fireEvent.click(screen.getByText('startWithdraw'));
+  fireEvent.click(screen.getByText('cancel'));
+  expect(manage).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByText('startWithdraw'));
+  fireEvent.click(screen.getByText('withdraw'));
+  expect(await screen.findByText('empty')).toBeVisible();
+  expect(manage).toHaveBeenLastCalledWith('current', 0, { action: 'withdraw', id: item.id, revision: 3 });
+});
+
+it('submits the displayed revision and rereads after a conflict without replaying the edit', async () => {
+  manage.mockResolvedValueOnce(page).mockRejectedValueOnce(new Error('stale'))
+    .mockResolvedValueOnce(restricted);
+  openRecords();
+  fireEvent.click(await screen.findByText('edit'));
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '更正' } });
+  fireEvent.click(screen.getByText('save'));
+  expect(await screen.findByRole('alert')).toHaveTextContent('error');
+  expect(manage).toHaveBeenLastCalledWith('current', 0, {
+    action: 'edit', id: item.id, revision: 2, content: '更正',
+  });
+  expect(screen.queryByText('复习讲义')).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  fireEvent.click(screen.getByText('retry'));
+  expect(await screen.findByText('review')).toBeVisible();
+  expect(manage).toHaveBeenLastCalledWith('current', 0, { action: 'list' });
+  expect(screen.queryByText('edit')).toBeNull();
+});
+
+it('retries a failed next page at its offset and returns to the first page', async () => {
+  const first = { ...page, more: true };
+  manage.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({ ...page, items: [{ ...item, content: '第二页' }] })
+    .mockResolvedValueOnce(first);
+  openRecords();
+  fireEvent.click(await screen.findByText('next'));
+  fireEvent.click(await screen.findByText('retry'));
+  expect(await screen.findByText('第二页')).toBeVisible();
+  expect(screen.queryByText('next')).toBeNull();
+  fireEvent.click(screen.getByText('prev'));
+  expect(await screen.findByText('复习讲义')).toBeVisible();
+  expect(manage.mock.calls.map(([, offset]) => offset)).toEqual([0, 8, 8, 0]);
+});
+
+it('drops a late response after switching sessions', async () => {
+  const old = pendingPage();
+  manage.mockReturnValueOnce(old.promise).mockResolvedValueOnce(restricted);
+  openRecords();
+  await waitFor(() => expect(manage).toHaveBeenCalledTimes(1));
+  act(() => {
+    active.id = 'other';
+    active.listeners.forEach(fn => fn());
+  });
+  expect(screen.getByText('title').closest('details')?.open).toBe(false);
+  fireEvent.click(screen.getByText('title'));
+  expect(await screen.findByText('review')).toBeVisible();
+  expect(manage).toHaveBeenLastCalledWith('other', 0, { action: 'list' });
+  await act(async () => old.resolve(page));
+  expect(screen.queryByText('复习讲义')).toBeNull();
+  expect(screen.getByText('review')).toBeVisible();
+});
+
+it('ignores the previous request when closed and reopened in the same session', async () => {
+  const old = pendingPage();
+  manage.mockReturnValueOnce(old.promise).mockResolvedValueOnce(restricted);
+  openRecords();
+  await waitFor(() => expect(manage).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByText('title'));
+  await waitFor(() => expect(screen.getByText('refresh')).toBeEnabled());
+  fireEvent.click(screen.getByText('title'));
+  expect(await screen.findByText('review')).toBeVisible();
+  await act(async () => old.resolve(page));
+  expect(screen.queryByText('复习讲义')).toBeNull();
+});
+
+it('delays feedback until 300 ms and clears the timer on fast completion and unmount', async () => {
+  const fast = pendingPage();
+  const slow = pendingPage();
+  manage.mockResolvedValueOnce(page).mockReturnValueOnce(fast.promise)
+    .mockReturnValueOnce(slow.promise).mockReturnValueOnce(pendingPage().promise);
+  const view = openRecords();
+  await screen.findByText('复习讲义');
+  vi.useFakeTimers();
+  const refresh = screen.getByText('refresh');
+  fireEvent.click(refresh);
+  expect(refresh).toBeDisabled();
+  act(() => { vi.advanceTimersByTime(299); });
+  expect(screen.queryByRole('status')).toBeNull();
+  await act(async () => fast.resolve(page));
+  expect(vi.getTimerCount()).toBe(0);
+  expect(screen.queryByRole('status')).toBeNull();
+
+  fireEvent.click(refresh);
+  act(() => { vi.advanceTimersByTime(300); });
+  expect(screen.getByRole('status')).toHaveTextContent('busy');
+  expect(screen.getByText('复习讲义')).toBeVisible();
+  await act(async () => slow.resolve(page));
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(refresh).toBeEnabled();
+
+  fireEvent.click(refresh);
+  expect(vi.getTimerCount()).toBe(1);
+  view.unmount();
+  expect(vi.getTimerCount()).toBe(0);
 });
