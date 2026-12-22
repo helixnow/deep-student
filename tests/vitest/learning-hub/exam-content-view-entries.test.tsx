@@ -476,7 +476,7 @@ describe('ExamContentView secondary entry points', () => {
     fireEvent.click(screen.getByRole('button', { name: 'configure timed practice' }));
     if (dirty) fireEvent.click(await screen.findByRole('button', { name: '放弃', exact: true }));
 
-    const confirmation = await screen.findByRole('alert', { name: 'practice:session.exitTitle' });
+    const confirmation = await screen.findByRole('alertdialog', { name: 'practice:session.exitTitle' });
     expect(screen.queryByTestId('practice-launcher')).not.toBeInTheDocument();
     fireEvent.click(within(confirmation).getByRole('button', { name: 'practice:session.exitConfirm' }));
     expect(await screen.findByTestId('practice-launcher')).toHaveAttribute('data-requested-mode', 'timed');
@@ -485,13 +485,13 @@ describe('ExamContentView secondary entry points', () => {
   it('guards an in-place practice mode change and applies it only after confirmation', async () => {
     await enterActivePractice();
     fireEvent.click(screen.getByRole('button', { name: 'switch to random practice' }));
-    let confirmation = await screen.findByRole('alert', { name: 'practice:session.exitTitle' });
+    let confirmation = await screen.findByRole('alertdialog', { name: 'practice:session.exitTitle' });
     expect(hookState.setPracticeMode).not.toHaveBeenCalled();
     fireEvent.click(within(confirmation).getByRole('button', { name: 'common:cancel' }));
     expect(hookState.setPracticeMode).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'switch to random practice' }));
-    confirmation = await screen.findByRole('alert', { name: 'practice:session.exitTitle' });
+    confirmation = await screen.findByRole('alertdialog', { name: 'practice:session.exitTitle' });
     fireEvent.click(within(confirmation).getByRole('button', { name: 'practice:session.exitConfirm' }));
     expect(hookState.setPracticeMode).toHaveBeenCalledTimes(1);
     expect(hookState.setPracticeMode).toHaveBeenCalledWith('random');
@@ -505,7 +505,7 @@ describe('ExamContentView secondary entry points', () => {
       detail: { targetResourceId: 'exam_1', enabled: true },
     }));
     expect(storeState.setFocusMode).toHaveBeenCalledWith(true);
-    expect(screen.queryByRole('alert', { name: '放弃未提交的内容？' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('alert', { name: 'practice:session.exitTitle' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog', { name: '放弃未提交的内容？' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog', { name: 'practice:session.exitTitle' })).not.toBeInTheDocument();
   });
 });

@@ -4,7 +4,7 @@ import { getNotesWorkspaceState, subscribeWorkspaceState } from '../apps/notes/w
 import { getResourceWorkspaceActive, subscribeActiveWorkspaceResource } from '../apps/content/resourceWorkspaceRegistry';
 import type { WorkbenchWindow } from './types';
 
-export { useChatPreviewOrigins, type ChatPreviewOrigin } from '@/shared/selection/chatPreviewOrigin';
+export { clearChatPreviewOrigin, useChatPreviewOrigins, type ChatPreviewOrigin } from '@/shared/selection/chatPreviewOrigin';
 
 const noSubscription = () => () => {};
 
@@ -20,11 +20,4 @@ export function useChatPreviewOrigin(win?: WorkbenchWindow) {
       : mutableResource ? getResourceWorkspaceActive(type) : win?.instanceKey,
   );
   return active && origin?.resourceId === active ? origin : undefined;
-}
-
-export function clearChatPreviewOrigin(windowId: string): void {
-  const current = useChatPreviewOrigins.getState();
-  if (!current[windowId]) return;
-  const { [windowId]: _previous, ...remaining } = current;
-  useChatPreviewOrigins.setState(remaining, true);
 }

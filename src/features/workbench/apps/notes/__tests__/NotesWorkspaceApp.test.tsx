@@ -1066,7 +1066,7 @@ describe('NotesWorkspaceApp', () => {
     await screen.findByTestId('note-editor-note_1');
     await waitFor(() => expect(consumeNotesFindRequest('note_1')).toEqual({
       noteId: 'note_1', query: '内容', readFirst: true,
-      match: { index: 1, before: '第二段', after: '待复习' },
+      match: { index: 1, before: '第二段', after: '待复习', rendered: true },
     }));
   });
 

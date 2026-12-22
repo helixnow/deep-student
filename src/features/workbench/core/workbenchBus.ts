@@ -33,7 +33,7 @@ import {
   type AgentRuntimeOptions,
 } from './agentRuntime';
 import { useWindowStore } from './windowStore';
-import { clearChatPreviewOrigin } from './chatPreviewOrigin';
+import { clearChatPreviewOrigin } from '@/shared/selection/chatPreviewOrigin';
 import { recomputeLifecycles } from './scheduler';
 import { confirmWindowClose } from './windowCloseGuard';
 import {

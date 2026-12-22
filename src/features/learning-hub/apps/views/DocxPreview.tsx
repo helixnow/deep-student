@@ -799,7 +799,6 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
           min-width: 0;
           max-width: 100%;
           overflow-x: auto;
-          scrollbar-width: thin;
         }
 
         /* 被安全策略拦截的链接：明确的禁用观感 */

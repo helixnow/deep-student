@@ -414,6 +414,9 @@
   flex: 1 1 auto;
   min-width: 0;
   overflow-x: auto;
+}
+
+.wb-browser-tab-list:not([data-overflow='true']) {
   scrollbar-width: none;
 }
 
@@ -842,11 +845,6 @@
 .wb-browser-tab-summary small {
   display: block;
   color: hsl(var(--muted-foreground));
-}
-
-.wb-browser-tab-list[data-overflow='true'] {
-  scrollbar-width: thin;
-  scrollbar-color: hsl(var(--muted-foreground) / 35%) transparent;
 }
 
 .wb-browser-source-hint {

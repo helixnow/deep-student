@@ -10,7 +10,8 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
 }));
 
-vi.mock('@/features/flashcards/events', () => ({
+vi.mock('@/features/flashcards/events', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/features/flashcards/events')>()),
   requestFlashcardsDueRefresh: vi.fn(),
 }));
 

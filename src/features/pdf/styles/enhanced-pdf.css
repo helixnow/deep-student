@@ -2876,7 +2876,6 @@
   min-width: 0;
   overflow-x: auto;
   overscroll-behavior-inline: contain;
-  scrollbar-width: thin;
 }
 
 .ds-pdf__capture-hud .ds-pdf__capture-cancel {

@@ -10,3 +10,10 @@ export interface ChatPreviewOrigin {
 }
 
 export const useChatPreviewOrigins = create<Record<string, ChatPreviewOrigin>>(() => ({}));
+
+export function clearChatPreviewOrigin(windowId: string): void {
+  const current = useChatPreviewOrigins.getState();
+  if (!current[windowId]) return;
+  const { [windowId]: _previous, ...remaining } = current;
+  useChatPreviewOrigins.setState(remaining, true);
+}

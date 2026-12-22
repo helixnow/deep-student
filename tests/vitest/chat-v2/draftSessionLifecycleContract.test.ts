@@ -45,7 +45,7 @@ describe('hidden draft session lifecycle contract', () => {
     expect(chatPageSource).toContain('promoteHiddenDraftSession(currentSessionId, initialState.sessionMetadata)');
     expect(chatPageSource).toContain('promoteHiddenDraftSession(currentSessionId, state.sessionMetadata)');
     expect(lifecycleSource).toContain('const promoteHiddenDraftSession = useCallback');
-    expect(lifecycleSource).toContain('clearHiddenDraftSessionMetadata(metadata)');
+    expect(lifecycleSource).toContain('metadataPatch: { [DRAFT_SESSION_METADATA_KEY]: null }');
     expect(lifecycleSource).toContain('clearHiddenDraftSessionId(draftScope, sessionId)');
   });
 
