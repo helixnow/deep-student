@@ -26,7 +26,7 @@ Integrates 13 native study apps operated directly by an autonomous study agent.
 </div>
 
 <p align="center">
-  <img src="./docs/assets/readme/en/hero.webp" width="74.5%" alt="DeepStudent Desktop Main Interface (Study Desktop): multi-window workspace with grounded chat, due flashcards, calendar, and AI study briefing" />
+  <img src="./docs/assets/readme/en/hero.webp" width="74.5%" alt="The Study Desktop with a conversation, five new flashcards, the calendar and a study briefing" />
   &nbsp;
   <img src="./docs/assets/readme/en/mobile.webp" width="21.5%" alt="DeepStudent Mobile Main Interface: adaptive touch navigation and study session view" />
   <br />
@@ -55,7 +55,7 @@ Conventional AI study workflows split context across browser chat tabs, PDF read
 - **Risk-tiered approval & reversible edits**: Actions follow Ask / Plan / Craft permission modes. High-risk operations require explicit approval, and agent edits to notes and workspace state are highlighted with per-turn diff review and one-click undo.
 
 <p align="center">
-  <img src="./docs/assets/readme/en/agent.webp" width="92%" alt="The agent opens a note on the Study Desktop and requests approval before a high-risk edit" />
+  <img src="./docs/assets/readme/en/agent.webp" width="92%" alt="The agent adds notes and asks for approval to archive the previous draft" />
 </p>
 
 ### 2. Document Reading, Literature & Media Study
@@ -66,7 +66,7 @@ Conventional AI study workflows split context across browser chat tabs, PDF read
 - **End-to-end source backlinks**: Chat answers, note excerpts, and flashcards retain clickable citations that jump straight back to the exact PDF page, mind map node, or media timestamp.
 
 <p align="center">
-  <img src="./docs/assets/readme/en/media.webp" width="92%" alt="Media study: lecture playback with a synced timestamped transcript and companion Q&A" />
+  <img src="./docs/assets/readme/en/media.webp" width="92%" alt="A video lecture with synchronized subtitles and navigation tabs" />
 </p>
 
 ### 3. Notes, Question Sets, Flashcards & Grading
@@ -82,11 +82,11 @@ Conventional AI study workflows split context across browser chat tabs, PDF read
     <td width="50%"><img src="./docs/assets/readme/en/mindmap.webp" alt="Mind Map: structured concept map in canvas view" /></td>
   </tr>
   <tr>
-    <td><img src="./docs/assets/readme/en/exam.webp" alt="Exam Set: automated grading and AI explanation" /></td>
-    <td><img src="./docs/assets/readme/en/flashcards.webp" alt="Flashcards: FSRS review with four rating buttons" /></td>
+    <td><img src="./docs/assets/readme/en/exam.webp" alt="An exam question with its answer and explanation" /></td>
+    <td><img src="./docs/assets/readme/en/flashcards.webp" alt="A flashcard with the answer revealed and four review ratings" /></td>
   </tr>
   <tr>
-    <td><img src="./docs/assets/readme/en/notes.webp" alt="Notes: highlighted AI edits with an undo bar" /></td>
+    <td><img src="./docs/assets/readme/en/notes.webp" alt="A Markdown note with equations and its backlinks panel" /></td>
     <td><img src="./docs/assets/readme/en/essay.webp" alt="Essay Review: rubric breakdown and inline marks" /></td>
   </tr>
 </table>
@@ -126,8 +126,8 @@ Complete learner documentation: [**English User Guide**](./docs/user-guide/en/RE
 
 ## Data Storage & Privacy
 
-- **Local storage by default**: Materials, notes, conversations, and search indexes are stored locally on your device (SQLite, LanceDB, and local files) with no account required. Before any backup restore cutover, DeepStudent automatically creates a verified safety snapshot for one-click rollback.
-- **Explicit outbound boundaries**: Outbound requests occur only when calling your configured model providers, search engines, or MCP servers. Cloud sync, WeChat remote access, and error reporting remain off unless explicitly enabled.
+- **Local storage by default**: Materials, notes, conversations and indexes stay on your device. No account is required. Before a restore, the app saves the existing data. Check the backup list to see whether that copy supports a full restore.
+- **Network access and sharing**: The desktop app checks for updates on startup by default. Model requests, search, browsing, subtitle imports and MCP tools can use the network. When you share an application window, the selected model service receives screenshots and accessibility information. Cloud sync and error reporting are off by default.
 - **Encrypted cross-device sync & pairing**: Supports QR-paired device setup and encrypted sync (WebDAV and S3-compatible storage on Desktop and WebUI; WebDAV on native Android), with saved credentials masked at rest and in the UI.
 - **Open source & auditable**: Licensed under [AGPL-3.0-or-later](./LICENSE), with all storage, sync, and security implementations inspectable in this repository.
 
@@ -150,19 +150,19 @@ Download the latest release from [GitHub Releases](https://github.com/helixnow/d
 
 | Platform | Package | Architecture |
 |:---:|---|---|
-| macOS | `.dmg` / `.zip` | Apple Silicon / Intel |
-| Windows | `.exe` / `.zip` | x86_64 |
+| macOS | `.dmg` | Apple Silicon / Intel |
+| Windows | `.exe` | x86_64 |
 | Linux | `.deb` / `.AppImage` | x86_64 |
 | Android | `.apk` | arm64 |
-| WebUI / PWA | Self-hosted (`npm run web:prod`) | Modern desktop & mobile browsers |
+| WebUI / PWA | Self-hosted (`npm run build:web && npm run web:prod`) | Modern desktop & mobile browsers |
 
 > **iOS**: Source build via Xcode + Capacitor. See [Build Configuration](./docs/BUILD-CONFIG.md).
 >
-> **macOS Gatekeeper "app is damaged" prompt**: Run `sudo xattr -r -d com.apple.quarantine "/Applications/Deep Student.app"` and reopen the app.
+> **If macOS cannot verify the app**, check your Mac’s chip and download the matching package from the official website or GitHub Releases. If the warning persists, pause installation and report it.
 
 ### Quickstart Workflows
 
-On first launch, paste an API key from any of the **15 preset providers** for automatic setup, or one-click import existing **CC Switch / Magpie / OpenCode / Claude Code / Codex** configs or `ccswitch://` deep links (on Desktop you can also invoke local coding CLIs directly, or connect local Ollama / Codex OAuth under *Settings → Model Service*), then follow a guided 3-minute workflow:
+Choose a model service during setup. The 15 presets support different sign-in methods. Paste an API key and confirm the provider when prompted, sign in to Codex, or connect a local Ollama model. You can also import settings from CC Switch, Magpie, OpenCode, Claude Code or Codex.
 
 1. **[3-Minute Exam Cram Sprint](./docs/user-guide/en/01-quickstart.md#quick-scenario-1-3-minute-exam-cram-sprint)** — Import lecture notes or past papers to generate flashcards and practice questions, set your target exam date and daily budget, and launch a prioritized daily review sprint.
 2. **[3-Minute 40-Page Paper Deep Read](./docs/user-guide/en/01-quickstart.md#quick-scenario-2-3-minute-40-page-paper-deep-read)** — Map out core contributions with AI Paper Guide, read side-by-side with 5-color semantic highlights and pinned figures, and export linked notes plus an annotated PDF.
@@ -182,7 +182,7 @@ DeepStudent
 ├── Surfaces       Electron 45 (macOS · Windows · Linux) · WebUI & PWA (web/) · Capacitor 8.6 (Android · iOS)
 ├── Host Kernel    Cordis 4 plugin tree (host/kernel · host/platform · host/plugins · desktop.json 45 / mobile.json 37)
 ├── UI Kernel      20 official UI plugin directories (src/ui-plugins/official/) · slots & registries · UiErrorBudget
-├── IPC Contracts  contracts/ipc/ schema governance (1,098 commands · 128 events · 1,024 types)
+├── IPC Contracts  contracts/ipc/ schema governance (1,104 commands · 128 events · 1,031 types)
 ├── Data & Engines SQLite (better-sqlite3 / sqlite-wasm) · LanceDB · koffi FFI · f7-native-wasm (WASI-WASM)
 └── Ecosystem      59 built-in skills · MCP · local CLI mesh · 3-tier plugins (.dspack / .dstuplugin / Cordis) · 15 LLM vendors · 9 search · 6 OCR
 ```
@@ -284,7 +284,7 @@ DeepStudent
 │   ├── ui-sdk/                  #   defineUiPlugin & typed frontend services
 │   ├── features/                #   domain UI modules (chat, generative-ui, notes, mindmap, practice, flashcards, media, pdf, …)
 │   └── locales/                 #   i18n catalogs (zh-CN / en-US)
-├── contracts/ipc/               # 1,098 commands · 128 events · 1,024 types
+├── contracts/ipc/               # 1,104 commands · 128 events · 1,031 types
 ├── resources/                   # App config, SQL migrations, workshop templates & legal/ third-party notices
 └── .github/workflows/           # CI gates & multi-platform release pipelines
 ```
@@ -298,7 +298,7 @@ Starting in **v0.20.x**, DeepStudent retired the legacy Tauri 2 / Rust backend (
 
 | Dimension | `0.11.x` (Tauri 2 / Rust) | `0.20.x` (Node / Electron / Cordis) |
 |---|---|---|
-| **Runtime & Kernel** | Tauri 2 + 25-crate Rust Cargo workspace + system WebView; compile-time command wiring | Electron 45 + `UtilityProcess` Host (`MessagePortMain`) + Cordis 4 microkernel (`desktop.json`: 45 modules; `mobile.json`: 37 modules); `contracts/ipc/` governing 1,098 commands, 128 events, and 1,024 types; compatibility bridge preserving the `src/` React UI |
+| **Runtime & Kernel** | Tauri 2 + 25-crate Rust Cargo workspace + system WebView; compile-time command wiring | Electron 45 + `UtilityProcess` Host (`MessagePortMain`) + Cordis 4 microkernel (`desktop.json`: 45 modules; `mobile.json`: 37 modules); `contracts/ipc/` governing 1,104 commands, 128 events, and 1,031 types; compatibility bridge preserving the `src/` React UI |
 | **Plugin Ecosystem & Isolation** | Static built-in plugins only; no runtime package format or AI build loop | 3-tier extension model: zero-code `.dspack` Study Packs, AI Plugin Workshop (14 agent tools, `esbuild` compilation with up to 3 auto-repair passes, hot reload, and version rollback), and full Cordis plugins; Manifest v2 network permissions and Safe Mode recovery |
 | **Native + WASI-WASM Engines** | 30+ native Rust crates compiled into every binary; Rust toolchain required | Native bindings isolated to `host/platform/` and `electron/` (`better-sqlite3`, `@lancedb/lancedb`, `@embedpdf/pdfium`, `@napi-rs/keyring`, `@node-rs/argon2`, `koffi` FFI), paired with prebuilt `f7-native-wasm.wasm` (`wasm32-wasip1`) for document parsing, audio decoding, Starlark, and FSRS — zero Rust toolchain required |
 | **Multi-Surface Parity** | Tauri desktop + Tauri mobile | Shared `src/` UI and `host/` kernel across Desktop (Electron 45), WebUI & PWA (HTTP/WebSocket binary framing + HTTP 206 streaming), and Mobile (Capacitor 8.6 + Web Worker Host + SQLite WASM / OPFS with zero Node runtime dependencies) |

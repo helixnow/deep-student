@@ -26,7 +26,7 @@
 </div>
 
 <p align="center">
-  <img src="./docs/assets/readme/zh/hero.webp" width="74.5%" alt="DeepStudent 桌面端主界面（学习桌面）：多窗口协同展示资料检索问答、待复习闪卡、日程与每日简报" />
+  <img src="./docs/assets/readme/zh/hero.webp" width="74.5%" alt="学习桌面并排显示对话、5 张新卡、日程和学习简报" />
   &nbsp;
   <img src="./docs/assets/readme/zh/mobile.webp" width="21.5%" alt="DeepStudent 移动端主界面：自适应触控导航与学习会话视图" />
   <br />
@@ -55,7 +55,7 @@
 - **风险分级与可逆编辑**：提供 Ask / Plan / Craft 三档权限模式；高风险操作执行前需经用户确认，对笔记与桌面状态的修改均高亮标识并支持按回合一键回退。
 
 <p align="center">
-  <img src="./docs/assets/readme/zh/agent.webp" width="92%" alt="Agent 在学习桌面上读取笔记，并在执行高风险修改前请求审批" />
+  <img src="./docs/assets/readme/zh/agent.webp" width="92%" alt="助手补充笔记后，请求将旧稿移入归档目录" />
 </p>
 
 ### 2. 资料精读、文献检索与音视频伴读
@@ -66,7 +66,7 @@
 - **全链路出处回跳**：对话回答、笔记摘录与闪卡均保留精确来源反向链接，点击即可跳转至原 PDF 页码、导图节点或音视频对应时刻。
 
 <p align="center">
-  <img src="./docs/assets/readme/zh/media.webp" width="92%" alt="音视频学习：网课播放、同步滚动时间戳字幕与伴读问答" />
+  <img src="./docs/assets/readme/zh/media.webp" width="92%" alt="网课播放界面、同步字幕与导航标签" />
 </p>
 
 ### 3. 笔记、题库、闪卡与批改闭环
@@ -82,11 +82,11 @@
     <td width="50%"><img src="./docs/assets/readme/zh/mindmap.webp" alt="思维导图：画布视图结构梳理" /></td>
   </tr>
   <tr>
-    <td><img src="./docs/assets/readme/zh/exam.webp" alt="题目集：判分与 AI 题目解析" /></td>
-    <td><img src="./docs/assets/readme/zh/flashcards.webp" alt="闪卡：FSRS 间隔重复复习与四档评分" /></td>
+    <td><img src="./docs/assets/readme/zh/exam.webp" alt="题目集中的试题、答案和解析" /></td>
+    <td><img src="./docs/assets/readme/zh/flashcards.webp" alt="翻卡后查看答案并从四档中选择复习评分" /></td>
   </tr>
   <tr>
-    <td><img src="./docs/assets/readme/zh/notes.webp" alt="笔记：AI 修改高亮标注与一键撤销" /></td>
+    <td><img src="./docs/assets/readme/zh/notes.webp" alt="含公式的 Markdown 笔记和反向链接面板" /></td>
     <td><img src="./docs/assets/readme/zh/essay.webp" alt="作文批改：分项评分与原文内联批注" /></td>
   </tr>
 </table>
@@ -107,7 +107,7 @@
 | 应用 | 核心定位 |
 |---|---|
 | **对话** | 文档优先分栏阅读问答、交互式讲解卡片、多模型对比、记忆引用标注与精确出处跳转。 |
-| **资源库** | 教材、讲义、论文、笔记、题集与音视频统一管理，导入自动建立全文与向量检索索引。 |
+| **资料库** | 教材、讲义、论文、笔记、题集与音视频统一管理，导入自动建立全文与向量检索索引。 |
 | **浏览器** | 安全隔离内置学习浏览器（桌面端与连接远程服务的 WebUI），支持 460px 分屏、静帧框选提问、网页摘录制卡、网课无弹幕截帧与登录/验证码人工接管。 |
 | **音视频** | 本地音视频转写与 B 站课程导入，时间戳字幕同步、锚定时刻伴读问答、课中测验与图文讲义生成。 |
 | **教材** | PDF / Word / EPUB 阅读器，提供 AI 论文导读、五色语义高亮、框选提问、固定对照与带批注 PDF 导出。 |
@@ -126,8 +126,8 @@
 
 ## 数据存储与隐私
 
-- **默认本地存储**：教材、笔记、对话记录与检索索引均保存在本机（SQLite、LanceDB 与本地文件），无需注册账号；每次执行备份恢复前均自动生成当前状态的安全备份快照，可随时无损回退。
-- **外部通信透明可控**：仅在调用已配置的模型服务、联网搜索或 MCP 工具时向对应服务发送请求；云同步、微信远程通道与错误上报默认关闭，仅在用户主动启用后生效。
+- **默认本地存储**：教材、笔记、对话和索引保存在本机，无需注册。恢复备份前会保留原数据，能否完整回退请查看备份列表的可恢复标记。
+- **联网与共享**：桌面端默认在启动后检查更新。模型请求、搜索、网页浏览、字幕导入和 MCP 工具会按需联网。共享其他应用窗口时，所选模型服务会收到截图和控件信息。云同步和错误报告默认关闭。
 - **多端加密同步与配对**：支持局域网或跨设备扫码配对同步（桌面端与浏览器 WebUI 支持 WebDAV 及 S3 兼容存储，Android 原生客户端支持 WebDAV），云存储凭据全程脱敏保存。
 - **开源可核查**：采用 [AGPL-3.0-or-later](./LICENSE) 许可证开源，全部数据流向与安全边界实现均在本仓库公开。
 
@@ -150,19 +150,19 @@
 
 | 平台 | 安装包格式 | 架构 |
 |:---:|---|---|
-| macOS | `.dmg` / `.zip` | Apple Silicon / Intel |
-| Windows | `.exe` / `.zip` | x86_64 |
+| macOS | `.dmg` | Apple Silicon / Intel |
+| Windows | `.exe` | x86_64 |
 | Linux | `.deb` / `.AppImage` | x86_64 |
 | Android | `.apk` | arm64 |
-| WebUI / PWA | 自托管（`npm run web:prod`） | 现代桌面与移动浏览器 |
+| WebUI / PWA | 自托管（`npm run build:web && npm run web:prod`） | 现代桌面与移动浏览器 |
 
 > **iOS**：支持通过 Xcode + Capacitor 从源码构建，详见 [构建配置](./docs/BUILD-CONFIG.md)。
 >
-> **macOS 提示「已损坏，无法打开」**：在终端执行 `sudo xattr -r -d com.apple.quarantine "/Applications/Deep Student.app"` 后重新打开。
+> **macOS 提示无法验证应用时**，请从官网下载页或 GitHub Releases 重新下载与芯片型号匹配的版本。若仍有提示，先暂停安装并反馈。
 
 ### 快速上手
 
-首次启动后，可在引导页直接粘贴 **15 家预置模型服务商**之一的 API Key 完成自动识别配置，或一键导入本机已有的 **CC Switch / Magpie / OpenCode / Claude Code / Codex** 配置及 `ccswitch://` 深链（桌面端还可直接调用本地编程 CLI，或在「设置 → 模型服务」接入本地 Ollama 与 Codex OAuth），随后可按场景体验完整闭环：
+在首次引导中选择模型服务。15 家预置服务商的连接方式各有不同。可以粘贴 API Key，按提示确认供应商，也可以登录 Codex 或接入本机 Ollama。已有配置可从 CC Switch、Magpie、OpenCode、Claude Code 或 Codex 导入。
 
 1. **[3 分钟考前冲刺](./docs/user-guide/01-快速上手.md#3-分钟考前冲刺)**：导入讲义或历年真题生成闪卡与练习题，设定考试日期与每日复习时长，开启按遗忘曲线动态排期的冲刺队列。
 2. **[3 分钟精读 40 页论文](./docs/user-guide/01-快速上手.md#3-分钟精读-40-页论文)**：使用 AI 论文导读提炼脉络，配合单栏贴合分屏问答、五色语义高亮与跨页图表固定对照，导出可回跳原页的结构化笔记与带批注 PDF。
@@ -182,7 +182,7 @@ DeepStudent
 ├── 运行形态       Electron 45 (macOS · Windows · Linux) · WebUI & PWA (web/) · Capacitor 8.6 (Android · iOS)
 ├── Host 内核      Cordis 4 插件树 (host/kernel · host/platform · host/plugins · desktop.json 45 / mobile.json 37)
 ├── UI 内核        20 个官方 UI 插件目录 (src/ui-plugins/official/) · 插槽与注册表 · UiErrorBudget
-├── IPC 契约       contracts/ipc/ 统一治理 (1,098 条命令 · 128 个事件 · 1,024 个类型定义)
+├── IPC 契约       contracts/ipc/ 统一治理 (1,104 条命令 · 128 个事件 · 1,031 个类型定义)
 ├── 数据与原生层   SQLite (better-sqlite3 / sqlite-wasm) · LanceDB · koffi FFI · f7-native-wasm (WASI-WASM)
 └── 扩展与集成     59 个内置技能 · MCP · 本地 CLI 协同 · 三层插件体系 (.dspack / .dstuplugin / Cordis) · 15 家模型商 · 9 搜索 · 6 OCR
 ```
@@ -284,7 +284,7 @@ DeepStudent
 │   ├── ui-sdk/                  #   defineUiPlugin 与类型化前端服务
 │   ├── features/                #   各业务域界面模块 (chat, generative-ui, notes, mindmap, practice, flashcards, media, pdf 等)
 │   └── locales/                 #   国际化词条 (zh-CN / en-US)
-├── contracts/ipc/               # 1,098 条命令 · 128 个事件 · 1,024 个类型定义
+├── contracts/ipc/               # 1,104 条命令 · 128 个事件 · 1,031 个类型定义
 ├── resources/                   # 应用配置、SQL 迁移、插件工坊模板及 legal/ 第三方许可证声明
 └── .github/workflows/           # CI 门禁与多平台发布流水线
 ```
@@ -298,7 +298,7 @@ DeepStudent
 
 | 维度 | `0.11.x`（Tauri 2 / Rust） | `0.20.x`（Node / Electron / Cordis） |
 |---|---|---|
-| **运行时与内核** | Tauri 2 + 25 个 crate 的 Cargo workspace + 系统 WebView，编译期静态注册命令 | Electron 45 + `UtilityProcess` Host（`MessagePortMain`）+ Cordis 4 微内核（`desktop.json` 装配 45 个模块，`mobile.json` 装配 37 个模块）；`contracts/ipc/` 治理 1,098 条命令、128 个事件与 1,024 个类型定义；兼容桥使 `src/` React 前端平滑保留 |
+| **运行时与内核** | Tauri 2 + 25 个 crate 的 Cargo workspace + 系统 WebView，编译期静态注册命令 | Electron 45 + `UtilityProcess` Host（`MessagePortMain`）+ Cordis 4 微内核（`desktop.json` 装配 45 个模块，`mobile.json` 装配 37 个模块）；`contracts/ipc/` 治理 1,104 条命令、128 个事件与 1,031 个类型定义；兼容桥使 `src/` React 前端平滑保留 |
 | **插件体系与故障隔离** | 仅支持编译期内置插件，无运行时插件包与 AI 构建闭环 | 三层插件架构：零代码 `.dspack` 学习包、AI 插件工坊（14 个 Agent 工具、`esbuild` 编译与最多 3 轮自动修复、热安装与版本回滚）、完整 Cordis 插件；Manifest v2 细粒度网络权限与安全模式隔离恢复 |
 | **原生性能与无 Rust 构建** | 30+ 个原生 Rust crate 编入二进制，强依赖 Rust 工具链 | 原生绑定收敛于 `host/platform/` 与 `electron/`（`better-sqlite3`、`@lancedb/lancedb`、`@embedpdf/pdfium`、`@napi-rs/keyring`、`@node-rs/argon2`、`koffi` FFI），文档解析、音频解码、Starlark 与 FSRS 等通过预编译 `f7-native-wasm.wasm`（`wasm32-wasip1`）运行 |
 | **多端同构** | Tauri 桌面端 + Tauri 移动端 | 同一套 `src/` 与 `host/` 覆盖桌面端（Electron 45）、自托管 WebUI & PWA（HTTP/WebSocket 二进制帧 + HTTP 206 流式读取）与移动端（Capacitor 8.6 + Web Worker Host + SQLite WASM / OPFS，移动端内核零 Node 运行时依赖） |
