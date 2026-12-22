@@ -36,6 +36,8 @@ jobs:
       - run: node scripts/ci/check-public-surface.mjs
 
   plugin-consistency:
+    needs: [changes]
+    if: needs.changes.outputs.mode != 'docs-only'
     name: Plugin Migration Consistency
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -49,6 +51,8 @@ jobs:
       - run: npm run test:plugins
 
   frontend-checks:
+    needs: [changes]
+    if: needs.changes.outputs.mode != 'docs-only'
     name: Frontend · ${{ matrix.task }}
     runs-on: ubuntu-22.04
     timeout-minutes: 25
@@ -73,10 +77,11 @@ jobs:
           npx tsgo --noEmit -p tsconfig.json > "$RUNNER_TEMP/tsgo.log" 2>&1 || TSGO_CODE=$?
           TSC_CODE=0
           npx tsc --noEmit -p tsconfig.json > "$RUNNER_TEMP/tsc.log" 2>&1 || TSC_CODE=$?
-          HOST_CODE=0
-          npm run typecheck:host > "$RUNNER_TEMP/tsc-host.log" 2>&1 || HOST_CODE=$?
-          cat "$RUNNER_TEMP/tsc.log" "$RUNNER_TEMP/tsgo.log" "$RUNNER_TEMP/tsc-host.log"
-          test "$TSC_CODE" -eq 0 && test "$TSGO_CODE" -eq 0 && test "$HOST_CODE" -eq 0
+          cat "$RUNNER_TEMP/tsc.log" "$RUNNER_TEMP/tsgo.log"
+          test "$TSC_CODE" -eq 0 && test "$TSGO_CODE" -eq 0
+      - name: Typecheck host when the reusable host suite is skipped
+        if: matrix.task == 'typecheck' && needs.changes.outputs.mode == 'release-only'
+        run: npm run typecheck:host
       - if: matrix.task == 'lint'
         run: npm run lint && npm run licenses:check && npm run check:frontend-layers && npm run check:lint-ratchet
       - name: Build production bundle
@@ -84,6 +89,9 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=6144
         run: npx vite build && node scripts/ci/check-frontend-startup.mjs && node scripts/ci/check-bundle-size.mjs --warn-only
+      - name: Build web bundle
+        if: matrix.task == 'build' && needs.changes.outputs.mode != 'release-only'
+        run: npm run build:web
       - name: npm audit (informational)
         if: matrix.task == 'lint'
         run: |
@@ -92,19 +100,28 @@ jobs:
 
   frontend:
     name: Frontend
-    needs: [frontend-checks]
+    needs: [changes, frontend-checks]
     if: always()
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
-      - run: test "$RESULT" = success
+      - name: Require frontend checks unless only documentation changed
         env:
+          CHANGES: ${{ needs.changes.result }}
+          MODE: ${{ needs.changes.outputs.mode }}
           RESULT: ${{ needs.frontend-checks.result }}
+        run: |
+          test "$CHANGES" = success
+          if [ "$MODE" = docs-only ]; then
+            test "$RESULT" = skipped
+          else
+            test "$RESULT" = success
+          fi
 
   frontend-tests:
     name: Frontend Tests (Vitest ${{ matrix.shard }}/4)
     needs: [changes]
-    if: needs.changes.outputs.release-only != 'true'
+    if: needs.changes.outputs.mode != 'docs-only' && needs.changes.outputs.mode != 'release-only'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:
@@ -130,187 +147,25 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     outputs:
-      provider-contract: ${{ steps.filter.outputs.provider-contract }}
-      code: ${{ steps.classify.outputs.code }}
-      release-only: ${{ steps.release-classify.outputs.release_only }}
+      # A missing answer must never authorize a skip.
+      mode: ${{ steps.classify.outputs.provider-contract != '' && steps.classify.outputs.mode || 'full' }}
+      provider-contract: ${{ steps.classify.outputs.mode == '' || steps.classify.outputs.provider-contract != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d
-        if: github.event_name == 'pull_request'
-        id: filter
+          # Include the push's before commit, even for multi-commit pushes.
+          fetch-depth: 0
+          sparse-checkout: scripts/ci
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
-          filters: |
-            provider-contract:
-              - 'host/plugins/sync-providers/**'
-              - 'host/plugins/sync/**'
-              - 'host/plugins/backup/**'
-              - 'host/platform/storage/**'
-              - 'host/platform/secrets/**'
-              - 'package-lock.json'
-              - 'scripts/ci/sync-test/docker-compose.yml'
-              - 'scripts/ci/sync-test/**'
-              - 'scripts/ci/**'
-              - '.github/actions/**'
-              - '.github/workflows/ci.yml'
-            all:
-              - '**'
-            docs:
-              - '*.md'
-              - 'docs/**'
-      # Docs-only PRs skip the path-filtered gates. Pushes, mixed changes and a
-      # missing answer all leave code != 'false', so those gates run.
-      - name: Classify docs-only pull requests
-        if: github.event_name == 'pull_request'
-        id: classify
-        env:
-          ALL: ${{ steps.filter.outputs.all_count }}
-          DOCS: ${{ steps.filter.outputs.docs_count }}
-        run: |
-          if [ "${ALL:-0}" -gt 0 ] && [ "$ALL" = "$DOCS" ]; then
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          fi
-      # Version-bump-only release-please PRs / merge commits only change version
-      # metadata and CHANGELOG. Skipping full Vitest/host/Docker re-runs avoids
-      # ~100 min of duplicate CI while still running Frontend (lint/typecheck/build),
-      # Backend (migration gate), and Build Configuration Contracts.
-      - name: Classify version-bump-only release commits
-        id: release-classify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_REF: ${{ github.ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: |
-          node <<'NODE'
-            const { execFileSync } = require('node:child_process');
-            const fs = require('node:fs');
-            const out = process.env.GITHUB_OUTPUT;
-            const emit = (val) => fs.appendFileSync(out, `release_only=${val}\n`);
-
-            const ALLOW = new Set([
-              'package.json',
-              'package-lock.json',
-              'CHANGELOG.md',
-              '.release-please-manifest.json',
-              'resources/app/tauri.conf.json',
-              'src/version.ts',
-              'android/app/build.gradle',
-            ]);
-
-            const SEMVER_CORE = '\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?';
-            const SEMVER_JSON_VERSION_RE = new RegExp(`^[+-]\\s*"version":\\s*"${SEMVER_CORE}",?$`);
-            const MANIFEST_VERSION_RE = new RegExp(`^[+-]\\s*"\\.":\\s*"${SEMVER_CORE}",?$`);
-            const VERSION_TS_LINE_RE = new RegExp(
-              `^[+-]\\s*(?:` +
-                `export\\s+const\\s+(?:APP_)?VERSION\\s*=\\s*['"]${SEMVER_CORE}['"];?|` +
-                `APP_VERSION:\\s*'${SEMVER_CORE}',?|` +
-                `BUILD_NUMBER:\\s*'\\d+',?|` +
-                `GIT_HASH:\\s*'(?:[0-9a-f]{7,64}|unknown)',?|` +
-                `FULL_VERSION:\\s*'${SEMVER_CORE} \\(\\d+\\)',?|` +
-                `SENTRY_RELEASE:\\s*'${SEMVER_CORE}\\+\\d+\\.(?:[0-9a-f]{40}|[0-9a-f]{64}|unknown)',?` +
-                `)(?:\\s*\\/\\/.*)?$`,
-            );
-            const GRADLE_VERSION_LINE_RE = new RegExp(
-              `^[+-]\\s*(?:versionCode(?:\\s*=)?\\s*\\d+|versionName(?:\\s*=)?\\s*["']${SEMVER_CORE}["'])(?:\\s*\\/\\/.*)?$`,
-            );
-
-            const getChangedDiffLines = (diffRange, filePath) => {
-              const fileDiff = execFileSync('git', ['diff', '-U0', diffRange, '--', filePath], { encoding: 'utf8' });
-              return fileDiff
-                .split('\n')
-                .filter((l) => (l.startsWith('+') || l.startsWith('-')) && !l.startsWith('+++') && !l.startsWith('---'));
-            };
-
-            try {
-              const event = process.env.EVENT_NAME || '';
-              const repo = process.env.GITHUB_REPOSITORY || '';
-              const prHeadRepo = process.env.PR_HEAD_REPO || '';
-              const prHeadRef = process.env.PR_HEAD_REF || '';
-
-              const isReleasePr =
-                event === 'pull_request' &&
-                repo.length > 0 &&
-                prHeadRepo === repo &&
-                /^release-please--branches--main/.test(prHeadRef);
-
-              const commitSubject = execFileSync('git', ['log', '-1', '--pretty=%s'], { encoding: 'utf8' }).trim();
-              const isReleasePush =
-                event === 'push' &&
-                process.env.GITHUB_REF === 'refs/heads/main' &&
-                /^chore\(main\): release \d+\.\d+\.\d+/.test(commitSubject);
-
-              if (!isReleasePr && !isReleasePush) {
-                emit('false');
-                process.exit(0);
-              }
-
-              const baseRev = event === 'pull_request' ? 'HEAD^1' : 'HEAD~1';
-              const diffRange = `${baseRev}..HEAD`;
-              const files = execFileSync('git', ['diff', '--name-only', diffRange], { encoding: 'utf8' })
-                .split('\n')
-                .map((s) => s.trim())
-                .filter(Boolean);
-
-              if (files.length === 0 || !files.every((f) => ALLOW.has(f))) {
-                emit('false');
-                process.exit(0);
-              }
-
-              const lineValidators = [
-                ['package.json', SEMVER_JSON_VERSION_RE],
-                ['resources/app/tauri.conf.json', SEMVER_JSON_VERSION_RE],
-                ['.release-please-manifest.json', MANIFEST_VERSION_RE],
-                ['package-lock.json', SEMVER_JSON_VERSION_RE],
-                ['src/version.ts', VERSION_TS_LINE_RE],
-                ['android/app/build.gradle', GRADLE_VERSION_LINE_RE],
-              ];
-
-              for (const [targetFile, pattern] of lineValidators) {
-                if (!files.includes(targetFile)) continue;
-                const changedLines = getChangedDiffLines(diffRange, targetFile);
-                if (changedLines.length === 0 || !changedLines.every((l) => pattern.test(l))) {
-                  emit('false');
-                  process.exit(0);
-                }
-              }
-
-              if (files.includes('package-lock.json')) {
-                const stripRootVersion = (rawJson) => {
-                  const parsed = JSON.parse(rawJson);
-                  if (parsed && typeof parsed === 'object') {
-                    delete parsed.version;
-                    if (parsed.packages && parsed.packages[''] && typeof parsed.packages[''] === 'object') {
-                      delete parsed.packages[''].version;
-                    }
-                  }
-                  return JSON.stringify(parsed);
-                };
-                const baseLockRaw = execFileSync('git', ['show', `${baseRev}:package-lock.json`], {
-                  encoding: 'utf8',
-                  maxBuffer: 64 * 1024 * 1024,
-                });
-                const headLockRaw = fs.readFileSync('package-lock.json', 'utf8');
-                if (stripRootVersion(baseLockRaw) !== stripRootVersion(headLockRaw)) {
-                  emit('false');
-                  process.exit(0);
-                }
-              }
-
-              emit('true');
-            } catch {
-              emit('false');
-            }
-          NODE
+          node-version: '24'
+      - id: classify
+        run: node scripts/ci/ci-changes.mjs
 
   provider-contract:
     name: Cloud Provider Contract Gate (${{ matrix.provider }})
     needs: [changes]
-    if: needs.changes.outputs.release-only != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.provider-contract == 'true')
+    if: needs.changes.outputs.mode == '' || needs.changes.outputs.provider-contract != 'false'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     strategy:
@@ -372,7 +227,7 @@ jobs:
     # The public main ruleset requires this actual host migration check as Backend.
     name: Backend
     needs: [build-config, changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.code != 'false'
+    if: needs.changes.outputs.mode != 'docs-only'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -416,9 +271,12 @@ jobs:
         run: npx vitest run -c vitest.host.config.ts host/platform/storage/tests/migration-integration.test.ts -t 'MIGRATION_FIXTURE_ROOT'
 
   host-checks:
-    needs: [changes]
-    if: needs.changes.outputs.release-only != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.code != 'false')
+    # Same prerequisites as Backend. Every invocation here also requires migration-gate.
+    needs: [build-config, changes]
+    if: needs.changes.outputs.mode != 'docs-only' && needs.changes.outputs.mode != 'release-only'
     uses: ./.github/workflows/host-checks.yml
+    with:
+      migration-gate-enabled: true
     permissions:
       contents: read
 
@@ -432,22 +290,29 @@ jobs:
       - name: Assert required results (only path-filtered jobs may skip)
         env:
           RESULTS: ${{ toJSON(needs) }}
-          PROVIDER_REQUIRED: ${{ needs.changes.outputs.release-only != 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.provider-contract == 'true') }}
-          CODE_REQUIRED: ${{ github.event_name != 'pull_request' || needs.changes.outputs.code != 'false' }}
-          RELEASE_ONLY: ${{ needs.changes.outputs.release-only == 'true' }}
         run: |
           node <<'NODE'
-            const n = JSON.parse(process.env.RESULTS);
-            const releaseOnly = process.env.RELEASE_ONLY === "true";
-            for (const [k, v] of Object.entries(n)) {
-              if (v.result === "skipped" && k === "provider-contract" && process.env.PROVIDER_REQUIRED !== "true") continue;
-              if (v.result === "skipped" && (k === "migration-gate" || k === "host-checks") && process.env.CODE_REQUIRED !== "true") continue;
-              if (v.result === "skipped" && releaseOnly && (k === "frontend-tests" || k === "host-checks" || k === "provider-contract")) continue;
-              if (v.result !== "success") throw Error(`${k}: ${v.result}`);
+            const needs = JSON.parse(process.env.RESULTS);
+            const outputs = needs.changes.outputs;
+            const mode = outputs.mode;
+            const skipped = new Set();
+            if (mode === 'docs-only') {
+              for (const job of ['plugin-consistency', 'migration-gate', 'examples']) skipped.add(job);
+            }
+            if (mode === 'docs-only' || mode === 'release-only') {
+              skipped.add('frontend-tests');
+              skipped.add('host-checks');
+            }
+            if (mode && outputs['provider-contract'] === 'false') skipped.add('provider-contract');
+            for (const [job, { result }] of Object.entries(needs)) {
+              const expected = skipped.has(job) ? 'skipped' : 'success';
+              if (result !== expected) throw Error(`${job}: expected ${expected}, got ${result}`);
             }
           NODE
 
   examples:
+    needs: [changes]
+    if: needs.changes.outputs.mode != 'docs-only'
     name: Community Plugin Examples
     runs-on: ubuntu-22.04
     timeout-minutes: 15

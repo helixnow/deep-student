@@ -2,6 +2,11 @@ name: Electron Host checks
 
 on:
   workflow_call:
+    inputs:
+      migration-gate-enabled:
+        description: The caller requires the same four migration tests in Backend
+        type: boolean
+        default: false
   workflow_dispatch:
   # CI calls this workflow for main, including lockfile changes and dispatched release checks.
   pull_request:
@@ -67,7 +72,19 @@ jobs:
       - name: Install bubblewrap
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
       - name: Host tests (Node ABI shard ${{ matrix.shard }}/4)
-        run: npx vitest run -c vitest.host.config.ts --exclude 'electron/tests/**' --shard=${{ matrix.shard }}/4 --maxWorkers=2
+        env:
+          MIGRATION_GATE: ${{ inputs.migration-gate-enabled }}
+        run: |
+          exclude=(--exclude 'electron/tests/**')
+          if [[ "$MIGRATION_GATE" == true ]]; then
+            exclude+=(
+              --exclude host/platform/storage/tests/migration-compat.test.ts
+              --exclude host/platform/storage/tests/migration-integration.test.ts
+              --exclude host/plugins/backup/tests/migration-behavior.test.ts
+              --exclude host/e2e/data-compat/migrations.test.ts
+            )
+          fi
+          npx vitest run -c vitest.host.config.ts "${exclude[@]}" --shard=${{ matrix.shard }}/4 --maxWorkers=2
 
   host-electron:
     name: Host tests in Electron's Node (native modules, Electron ABI)
