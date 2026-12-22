@@ -719,10 +719,10 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
           : mode === 'excerpt'
             ? t('pdf:capture.hint_excerpt')
             : mode === 'occlusion'
-              ? t('pdf:interop.create_occlusion_card')
+              ? undefined
               : isTouch
-            ? t('pdf:capture.hint_touch')
-            : t('pdf:capture.hint');
+                ? t('pdf:capture.hint_touch')
+                : t('pdf:capture.hint');
 
   const availableModes: Array<{ id: CaptureMode; label: string }> = [
     { id: 'ask', label: t('pdf:capture.mode_ask') },
@@ -764,7 +764,7 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
         <div
           className="ds-pdf__capture-modes"
           role="radiogroup"
-          aria-describedby={captureHintId}
+          aria-describedby={hint ? captureHintId : undefined}
           aria-label={t('pdf:toolbar.capture_ask')}
         >
           {availableModes.map((item) => (
@@ -790,7 +790,7 @@ export const PdfRegionCapture: React.FC<PdfRegionCaptureProps> = ({
           ))}
         </div>
 
-        <span className="ds-pdf__capture-hint" role="status" id={captureHintId} title={hint}>{hint}</span>
+        {hint && <span className="ds-pdf__capture-hint" role="status" id={captureHintId} title={hint}>{hint}</span>}
         <DsButton variant="ghost" size="icon" iconOnly className="ds-pdf__capture-cancel"
           title={t('common:cancel')} aria-label={t('common:cancel')} onClick={exitCapture}>
           <X size={16} />

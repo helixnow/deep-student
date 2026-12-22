@@ -160,6 +160,16 @@ describe('PdfRegionCapture', () => {
     expect(description).toBe('pdf:capture.source|{"name":"线性代数","page":3}');
   });
 
+  it('shows the occlusion action once and restores the instruction for the next mode', () => {
+    render(<Harness onExit={vi.fn()} />);
+    const mode = 'pdf:interop.create_occlusion_card';
+    fireEvent.click(screen.getByRole('radio', { name: mode }));
+    expect(screen.getAllByText(mode)).toHaveLength(1);
+    expect(screen.getByRole('radiogroup')).not.toHaveAttribute('aria-describedby');
+    fireEvent.click(screen.getByRole('radio', { name: 'pdf:capture.mode_latex' }));
+    expect(screen.getByRole('radiogroup')).toHaveAccessibleDescription('pdf:capture.hint_latex');
+  });
+
   it('attaches image and edited text independently, keeping one destination and an exact region link', async () => {
     captureMock.mockResolvedValue({ kind: 'ok', blob: new Blob(['png'], { type: 'image/png' }), page: 3 });
     sendImageToChatMock.mockResolvedValue(true);
