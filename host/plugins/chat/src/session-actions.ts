@@ -149,7 +149,10 @@ function applySessionSettingsMetadata(existing: unknown, settings: SessionSettin
     if (value === null) delete next[key];
     else next[key] = value;
   }
-  if (settings.togglePinned) next.pinned = !next.pinned;
+  if (settings.togglePinned) next.pinned = isActiveSuperMetadata(next) ? true : !next.pinned;
+  else if (isActiveSuperMetadata(next) && settings.metadataPatch && 'pinned' in settings.metadataPatch) {
+    next.pinned = true;
+  }
   return Object.keys(next).length ? next : undefined;
 }
 

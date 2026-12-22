@@ -206,6 +206,16 @@ describe('chat_v2 session and block commands', () => {
     const metadata = updated.metadata as Record<string, unknown>;
     expect((metadata.super_agent as Record<string, unknown>).active).toBe(true);
     expect(metadata.note).toBe('x');
+
+    const afterToggle = await host.invoke<ChatSession>('chat_v2_update_session_settings', {
+      sessionId: 'sess_super_patch', settings: { togglePinned: true },
+    });
+    expect((afterToggle.metadata as Record<string, unknown>).pinned).toBe(true);
+
+    const afterUnpinPatch = await host.invoke<ChatSession>('chat_v2_update_session_settings', {
+      sessionId: 'sess_super_patch', settings: { metadataPatch: { pinned: null, note: 'y' } },
+    });
+    expect(afterUnpinPatch.metadata).toMatchObject({ pinned: true, note: 'y' });
   });
 
   it('serializes pin toggles with unrelated metadata changes in either order', async () => {
