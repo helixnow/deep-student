@@ -3,7 +3,7 @@ export function noteSearchText(content: string): string {
   return content
     .replace(/^[ \t]{0,3}(?:>[ \t]+)+/gm, '')
     .replace(/^[ \t]*(?:[-*+] |\d+[.)] )(?:\[[ xX]\][ \t]+)?/gm, '')
-    .replace(/!?\[([^\[\]\n]*)\]\([^\n)]*\)/g, '$1')
+    .replace(/!?\[([^[\]\n]*)\]\([^\n)]*\)/g, '$1')
     .replace(/^#{1,6}[ \t]+/gm, '')
     // Strip only a paired, word-bounded emphasis marker. Keep arithmetic
     // and escaped literal stars intact until the projection is complete.

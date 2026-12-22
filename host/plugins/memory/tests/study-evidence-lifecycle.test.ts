@@ -1,5 +1,8 @@
+import os from 'node:os';
 import { it, expect, afterEach } from 'vitest';
 import { createTestHost, type TestPluginEntry } from '../../../kernel/testing.ts';
+import { createNodeFiles } from '../../../platform/files/index.ts';
+import type { FilesService } from '../../../platform/files/api.ts';
 import { createSettingsService } from '../../../platform/settings/index.ts';
 import { tokenizer } from '../../../platform/native/tokenizer/index.ts';
 import paths from '../../../platform/paths/index.ts';
@@ -19,7 +22,6 @@ import vfs from '../../vfs/index.ts';
 import repos from '../../vfs-repos/index.ts';
 import notes from '../../notes/index.ts';
 import index from '../../vfs-index/index.ts';
-import { testFiles } from '../../vfs-index/tests/support/files.ts';
 import media from '../../media/index.ts';
 import handlers from '../../vfs-handlers/index.ts';
 import qbank from '../../qbank/index.ts';
@@ -29,6 +31,15 @@ import type { MemoryServiceImpl } from '../src/service.ts';
 import type { StudyEvidence } from '../src/study-evidence.ts';
 import { createLogDouble, createMemoryDecisionDouble } from './support.ts';
 import { createMigratedMemoryStorage } from './fixtures/migrated-schema.ts';
+
+function testFiles(storage: { readonly locations: { readonly baseDir: string } }): FilesService {
+  return createNodeFiles({
+    roots: [
+      { name: 'appData', path: storage.locations.baseDir },
+      { name: 'temp', path: os.tmpdir() },
+    ],
+  });
+}
 
 const sid = 'sess_kb';
 type Model = Parameters<typeof createMemoryDecisionDouble>[0];
