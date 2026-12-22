@@ -404,4 +404,33 @@ describe('PDF reveal lifecycle', () => {
     view.unmount();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('cancels pending page waits when caller aborts two microtasks later or after handoff', async () => {
+    vi.useFakeTimers();
+    const options = { ...setup(), onRevealFeedback: vi.fn(), onPageOnly: vi.fn() };
+    renderHook(() => usePdfAnchorReveal(options));
+
+    const microtaskAbort = new AbortController();
+    let result!: Awaited<ReturnType<typeof registry.reveal>>;
+    await act(async () => {
+      const pending = registry.reveal({ ...anchor, rect }, { signal: microtaskAbort.signal });
+      await Promise.resolve();
+      await Promise.resolve();
+      microtaskAbort.abort();
+      result = await pending;
+      await vi.runAllTimersAsync();
+    });
+    expect(result.ok).toBe(false);
+    expect(result.outcome).toBe('unhandled');
+    expect(options.onRevealFeedback).not.toHaveBeenCalled();
+
+    const postHandoffAbort = new AbortController();
+    await act(async () => {
+      const claimed = await registry.reveal({ ...anchor, rect }, { signal: postHandoffAbort.signal });
+      expect(claimed.ok).toBe(true);
+      postHandoffAbort.abort();
+      await vi.runAllTimersAsync();
+    });
+    expect(options.onRevealFeedback).not.toHaveBeenCalled();
+  });
 });

@@ -117,6 +117,7 @@ interface RegisteredHandlerEntry {
   readonly handler: AnchorRevealHandler<SemanticAnchorKind>;
   active: boolean;
   readonly lifetime: AbortController;
+  detachActiveSignal?: () => void;
 }
 
 interface PendingWaiterOutcome {
@@ -205,6 +206,8 @@ export class AnchorRegistry implements UiAnchorsHandle {
       disposed = true;
       entry.active = false;
       entry.lifetime.abort();
+      entry.detachActiveSignal?.();
+      entry.detachActiveSignal = undefined;
       bucket?.delete(seq);
     };
   }
@@ -214,21 +217,41 @@ export class AnchorRegistry implements UiAnchorsHandle {
     targetScopeId?: string,
   ): Promise<boolean> {
     if (!entry.active || signal?.aborted) return false;
+    entry.detachActiveSignal?.();
+    entry.detachActiveSignal = undefined;
     const controller = new AbortController();
-    const abort = () => controller.abort();
+    const detach = () => {
+      entry.lifetime.signal.removeEventListener('abort', detach);
+      signal?.removeEventListener('abort', abort);
+      if (entry.detachActiveSignal === detach) entry.detachActiveSignal = undefined;
+    };
+    const abort = () => {
+      detach();
+      controller.abort();
+    };
     entry.lifetime.signal.addEventListener('abort', abort, { once: true });
     signal?.addEventListener('abort', abort, { once: true });
     let cancel!: () => void;
     const cancelled = new Promise<boolean>(resolve => { cancel = () => resolve(false); });
     controller.signal.addEventListener('abort', cancel, { once: true });
+    let handoffSucceeded = false;
     try {
-      return Boolean(await Promise.race([
+      const revealed = Boolean(await Promise.race([
         entry.handler.reveal(anchor, { pulse, signal: controller.signal, ...(targetScopeId ? { targetScopeId } : {}) }), cancelled,
-      ])) && entry.active && !controller.signal.aborted;
+      ]));
+      handoffSucceeded = revealed && entry.active && !controller.signal.aborted && !signal?.aborted && !this.disposed;
+      return handoffSucceeded;
     } finally {
       entry.lifetime.signal.removeEventListener('abort', abort);
-      signal?.removeEventListener('abort', abort);
       controller.signal.removeEventListener('abort', cancel);
+      if (handoffSucceeded && signal) {
+        // Keep forwarding caller aborts to async post-claim work, while unregistering only detaches.
+        entry.lifetime.signal.addEventListener('abort', detach, { once: true });
+        entry.detachActiveSignal = detach;
+      } else {
+        detach();
+        if (!handoffSucceeded) controller.abort();
+      }
     }
   }
 
@@ -642,6 +665,8 @@ export class AnchorRegistry implements UiAnchorsHandle {
       for (const entry of bucket.values()) {
         entry.active = false;
         entry.lifetime.abort();
+        entry.detachActiveSignal?.();
+        entry.detachActiveSignal = undefined;
       }
     }
     this.handlersByKind.clear();
