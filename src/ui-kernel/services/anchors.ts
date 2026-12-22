@@ -130,6 +130,7 @@ interface PendingRevealWaiter {
   readonly targetScopeId?: string;
   readonly pulse: boolean;
   readonly signal?: AbortSignal;
+  readonly callerSignal?: AbortSignal;
   claimed: boolean;
   readonly failedHandlers: Set<number>;
   promise: Promise<PendingWaiterOutcome>;
@@ -214,23 +215,27 @@ export class AnchorRegistry implements UiAnchorsHandle {
 
   private async revealWithHandler(
     entry: RegisteredHandlerEntry, anchor: SemanticAnchor, pulse: boolean, signal?: AbortSignal,
-    targetScopeId?: string,
+    targetScopeId?: string, postHandoffSignal: AbortSignal | undefined = signal,
   ): Promise<boolean> {
-    if (!entry.active || signal?.aborted) return false;
+    if (!entry.active || signal?.aborted || postHandoffSignal?.aborted) return false;
     entry.detachActiveSignal?.();
     entry.detachActiveSignal = undefined;
     const controller = new AbortController();
+    const handoffAbort = () => controller.abort();
     const detach = () => {
       entry.lifetime.signal.removeEventListener('abort', detach);
-      signal?.removeEventListener('abort', abort);
+      postHandoffSignal?.removeEventListener('abort', postAbort);
       if (entry.detachActiveSignal === detach) entry.detachActiveSignal = undefined;
     };
-    const abort = () => {
+    const postAbort = () => {
       detach();
       controller.abort();
     };
-    entry.lifetime.signal.addEventListener('abort', abort, { once: true });
-    signal?.addEventListener('abort', abort, { once: true });
+    entry.lifetime.signal.addEventListener('abort', handoffAbort, { once: true });
+    signal?.addEventListener('abort', handoffAbort, { once: true });
+    if (postHandoffSignal && postHandoffSignal !== signal) {
+      postHandoffSignal.addEventListener('abort', handoffAbort, { once: true });
+    }
     let cancel!: () => void;
     const cancelled = new Promise<boolean>(resolve => { cancel = () => resolve(false); });
     controller.signal.addEventListener('abort', cancel, { once: true });
@@ -239,18 +244,27 @@ export class AnchorRegistry implements UiAnchorsHandle {
       const revealed = Boolean(await Promise.race([
         entry.handler.reveal(anchor, { pulse, signal: controller.signal, ...(targetScopeId ? { targetScopeId } : {}) }), cancelled,
       ]));
-      handoffSucceeded = revealed && entry.active && !controller.signal.aborted && !signal?.aborted && !this.disposed;
+      handoffSucceeded = revealed && entry.active && !controller.signal.aborted
+        && !signal?.aborted && !postHandoffSignal?.aborted && !this.disposed;
       return handoffSucceeded;
     } finally {
-      entry.lifetime.signal.removeEventListener('abort', abort);
+      entry.lifetime.signal.removeEventListener('abort', handoffAbort);
+      signal?.removeEventListener('abort', handoffAbort);
+      if (postHandoffSignal && postHandoffSignal !== signal) {
+        postHandoffSignal.removeEventListener('abort', handoffAbort);
+      }
       controller.signal.removeEventListener('abort', cancel);
-      if (handoffSucceeded && signal) {
-        // Keep forwarding caller aborts to async post-claim work, while unregistering only detaches.
-        entry.lifetime.signal.addEventListener('abort', detach, { once: true });
-        entry.detachActiveSignal = detach;
-      } else {
-        detach();
-        if (!handoffSucceeded) controller.abort();
+      if (handoffSucceeded && postHandoffSignal) {
+        if (postHandoffSignal.aborted) {
+          controller.abort();
+        } else {
+          // Forward only the caller's external abort signal past handoff; unregistering only detaches.
+          postHandoffSignal.addEventListener('abort', postAbort, { once: true });
+          entry.lifetime.signal.addEventListener('abort', detach, { once: true });
+          entry.detachActiveSignal = detach;
+        }
+      } else if (!handoffSucceeded) {
+        controller.abort();
       }
     }
   }
@@ -265,7 +279,9 @@ export class AnchorRegistry implements UiAnchorsHandle {
         while (!waiter.signal?.aborted && (entry = this.findBestHandler(waiter.anchor, attempted, waiter.targetScopeId))) {
           attempted.add(entry.seq);
           try {
-            const ok = await this.revealWithHandler(entry, waiter.anchor, waiter.pulse, waiter.signal, waiter.targetScopeId);
+            const ok = await this.revealWithHandler(
+              entry, waiter.anchor, waiter.pulse, waiter.signal, waiter.targetScopeId, waiter.callerSignal,
+            );
             if (ok && entry.active && !waiter.signal?.aborted) {
               waiter.settle({ claimed: true, revealed: true });
               return;
@@ -336,7 +352,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
       if (handles.retry !== undefined) clearInterval(handles.retry);
       cleanupAbort();
       this.pendingWaiters.delete(waiter);
-      lifetime.abort();
+      if (!outcome.revealed) lifetime.abort();
       settleFn(outcome);
     };
 
@@ -355,6 +371,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
       targetScopeId,
       pulse,
       signal: lifetime.signal,
+      callerSignal: signal,
       claimed: false,
       failedHandlers: new Set(),
       promise,

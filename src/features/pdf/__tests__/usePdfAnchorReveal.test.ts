@@ -433,4 +433,83 @@ describe('PDF reveal lifecycle', () => {
     });
     expect(options.onRevealFeedback).not.toHaveBeenCalled();
   });
+
+  it('preserves cold-start targeted and host-opened reveals until pages load, and honors post-alias aborts', async () => {
+    vi.useFakeTimers();
+
+    // 1. Targeted cold start (targetScopeId)
+    const targetedOptions = { ...setup('pdf_a', 0), focusScopeId: 'reader-slot', onRevealFeedback: vi.fn() };
+    const targetedPromise = registry.reveal({ ...anchor, rect }, { targetScopeId: 'reader-slot' });
+    const targetedView = renderHook((props) => usePdfAnchorReveal(props), { initialProps: targetedOptions });
+    const targetedResult = await targetedPromise;
+    expect(targetedResult).toMatchObject({ ok: true, outcome: 'opened-and-revealed' });
+    addPage(targetedOptions.viewportRef.current, 3);
+    await act(async () => {
+      targetedView.rerender({ ...targetedOptions, numPages: 10 });
+    });
+    expect(targetedOptions.onNavigate).toHaveBeenCalledExactlyOnceWith(3);
+    targetedView.unmount();
+
+    // 2. Host-opened cold start (openAnchor)
+    const hostOptions = { ...setup('pdf_b', 0), onRevealFeedback: vi.fn() };
+    let hostView: ReturnType<typeof renderHook<ReturnType<typeof usePdfAnchorReveal>, typeof hostOptions>> | null = null;
+    registry.dispose();
+    registry = new AnchorRegistry({
+      openAnchor: () => {
+        hostView = renderHook((props) => usePdfAnchorReveal(props), { initialProps: hostOptions });
+        return true;
+      },
+    });
+    const hostResult = await registry.reveal({ kind: 'pdf', resourceId: 'pdf_b', page: 3, rect });
+    expect(hostResult).toMatchObject({ ok: true, outcome: 'opened-and-revealed' });
+    addPage(hostOptions.viewportRef.current, 3);
+    await act(async () => {
+      hostView!.rerender({ ...hostOptions, numPages: 10 });
+    });
+    expect(hostOptions.onNavigate).toHaveBeenCalledExactlyOnceWith(3);
+    hostView!.unmount();
+
+    // 2b. Cold-start caller abort after opened-and-revealed cancels pending PDF jump
+    const coldAbortOptions = { ...setup('pdf_d', 0), focusScopeId: 'cold-abort-slot', onRevealFeedback: vi.fn() };
+    const coldCallerAbort = new AbortController();
+    const coldAbortPromise = registry.reveal(
+      { kind: 'pdf', resourceId: 'pdf_d', page: 3, rect },
+      { targetScopeId: 'cold-abort-slot', signal: coldCallerAbort.signal },
+    );
+    const coldAbortView = renderHook((props) => usePdfAnchorReveal(props), { initialProps: coldAbortOptions });
+    const coldAbortResult = await coldAbortPromise;
+    expect(coldAbortResult).toMatchObject({ ok: true, outcome: 'opened-and-revealed' });
+    coldCallerAbort.abort();
+    addPage(coldAbortOptions.viewportRef.current, 3);
+    await act(async () => {
+      coldAbortView.rerender({ ...coldAbortOptions, numPages: 10 });
+      await vi.runAllTimersAsync();
+    });
+    expect(coldAbortOptions.onNavigate).not.toHaveBeenCalled();
+    coldAbortView.unmount();
+
+    // 3. External caller abort still cancels pending reveal after a VFS alias arrives
+    const aliasOptions = { ...setup('pdf_c', 0), onRevealFeedback: vi.fn() };
+    const aliasView = renderHook((props) => usePdfAnchorReveal(props), { initialProps: aliasOptions });
+    const callerAbort = new AbortController();
+    await act(async () => {
+      const claimed = await registry.reveal(
+        { kind: 'pdf', resourceId: 'pdf_c', page: 3, rect },
+        { signal: callerAbort.signal },
+      );
+      expect(claimed.ok).toBe(true);
+    });
+    aliasView.rerender({ ...aliasOptions, resourceIds: ['pdf_c', 'vfs_c'] });
+    callerAbort.abort();
+    addPage(aliasOptions.viewportRef.current, 3);
+    await act(async () => {
+      aliasView.rerender({ ...aliasOptions, resourceIds: ['pdf_c', 'vfs_c'], numPages: 10 });
+      await vi.runAllTimersAsync();
+    });
+    expect(aliasOptions.onNavigate).not.toHaveBeenCalled();
+    expect(aliasOptions.onRevealFeedback).toHaveBeenCalledExactlyOnceWith({
+      status: 'pending', reason: 'document-loading', requestedPage: 3,
+    });
+    aliasView.unmount();
+  });
 });

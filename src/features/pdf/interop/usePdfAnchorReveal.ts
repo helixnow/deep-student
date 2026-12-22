@@ -217,7 +217,7 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
       disposed = true;
       unregister();
     };
-  }, [options.documentKey, options.focusScopeId, idsKey, apply, cancel, finish, matches]);
+  }, [options.documentKey, options.focusScopeId, apply, cancel, finish, matches]);
 
   useEffect(() => {
     if (active.current && !matches(active.current.anchor)) cancel();
