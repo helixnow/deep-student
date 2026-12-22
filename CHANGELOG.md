@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.29](https://github.com/helixnow/deep-student/compare/v0.20.28...v0.20.29) (2026-12-22)
+
+
+### Features
+
+* improve study workflows, office stack, memory safety, CI governance and Kubai UX ([#648](https://github.com/helixnow/deep-student/issues/648)) ([b0e14d0](https://github.com/helixnow/deep-student/commit/b0e14d04baddcf038e38c7dc53a7dec518333fcb))
+
 ## [0.20.28](https://github.com/helixnow/deep-student/compare/v0.20.27...v0.20.28) (2026-12-21)
 
 
