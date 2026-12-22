@@ -11,6 +11,7 @@ import { APP_EVENTS, dispatchAppEvent } from '@/events/app';
 import { createMindMap } from '@/features/mindmap/api/mindmapApi';
 import type { MindMapDocument, MindMapNode } from '@/features/mindmap/types';
 import { markdownListToNodes } from '@/features/mindmap/utils/pasteMarkdown';
+import { buildNoteBlockSemanticAnchor } from '@/features/notes/inlineCards/noteBlockExcerptBridge';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 
@@ -36,7 +37,11 @@ function countNodes(node: MindMapNode): number {
 }
 
 /** 笔记大纲 → 导图文档：只有一个顶级条目时它就是根，否则以笔记标题为根 */
-export function buildMindmapFromNoteMarkdown(markdown: string, noteTitle: string): MindMapDocument | null {
+export function buildMindmapFromNoteMarkdown(
+  markdown: string,
+  noteTitle: string,
+  options?: { noteId?: string | null },
+): MindMapDocument | null {
   const forest = markdownListToNodes(markdown);
   if (forest.length === 0) return null;
   const root: MindMapNode = forest.length === 1
@@ -44,6 +49,17 @@ export function buildMindmapFromNoteMarkdown(markdown: string, noteTitle: string
     : { id: 'root', text: noteTitle, children: forest };
   const total = countNodes(root);
   if (total < MIN_OUTLINE_NODES) return null;
+
+  // Markdown 大纲没有稳定的块 ID，只给根节点记录整篇笔记的出处。
+  if (options?.noteId) {
+    const anchor = buildNoteBlockSemanticAnchor({ noteId: options.noteId, noteTitle });
+    if (anchor && !root.anchors?.some((item) =>
+      item.kind === 'note' && item.resourceId === anchor.resourceId && !item.blockId && !item.heading
+    )) {
+      root.anchors = [...(root.anchors ?? []), anchor];
+    }
+  }
+
   return {
     version: '1.0',
     root: total > OVERVIEW_COLLAPSE_THRESHOLD ? collapseBelow(root, 0) : root,
@@ -70,7 +86,7 @@ export async function generateMindmapFromNote(input: {
   const title = input.noteTitle.trim() || tr('notes:generateMindmap.untitled', '笔记导图');
   let doc: MindMapDocument | null;
   try {
-    doc = buildMindmapFromNoteMarkdown(input.markdown, title);
+    doc = buildMindmapFromNoteMarkdown(input.markdown, title, { noteId: input.noteId });
   } catch (error) {
     // 超深 / 超大大纲（解析器守卫抛错）
     showGlobalNotification('error', tr('notes:generateMindmap.failedWithError', '生成思维导图失败：{{error}}', { error: getErrorMessage(error) }));
