@@ -170,4 +170,9 @@ describe('UnifiedPreviewToolbar layout', () => {
     expect(document.querySelectorAll('.modern-viewer-zoom-trigger')).toHaveLength(2);
     for (const control of screen.getAllByRole('button')) expect(targets.has(control)).toBe(true);
   });
+
+  it('requests a 16px viewport collision margin on both toolbar menus', () => {
+    const source = readFileSync('src/features/learning-hub/apps/views/UnifiedPreviewToolbar.tsx', 'utf8');
+    expect(source.match(/<AppMenuContent[^>]*collisionPadding=\{16\}/g)).toHaveLength(2);
+  });
 });

@@ -206,7 +206,7 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
               <span aria-live="polite">{zoomPercentText}</span>
               <CaretUp size={10} className="modern-viewer-zoom-trigger-caret" aria-hidden="true" />
             </AppMenuTrigger>
-            <AppMenuContent align="center" width={168}>
+            <AppMenuContent align="center" width={168} collisionPadding={16}>
               <AppMenuLabel>{t('learningHub:previewToolbar.zoomMenu')}</AppMenuLabel>
               {hasSecondaryControls && (
                 <>
@@ -312,7 +312,7 @@ export const UnifiedPreviewToolbar: React.FC<UnifiedPreviewToolbarProps> = React
                     <span aria-live="polite">{fontPercentText}</span>
                     <CaretUp size={10} className="modern-viewer-zoom-trigger-caret" aria-hidden="true" />
                   </AppMenuTrigger>
-                  <AppMenuContent align="center" width={168}>
+                  <AppMenuContent align="center" width={168} collisionPadding={16}>
                     <AppMenuLabel>{t('learningHub:previewToolbar.fontGroup')}</AppMenuLabel>
                     <AppMenuItem disabled={fontIsDefault} onClick={onFontReset}>
                       {t('learningHub:previewToolbar.resetFont')}
