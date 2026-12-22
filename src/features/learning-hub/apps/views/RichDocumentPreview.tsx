@@ -6,7 +6,6 @@ import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
 import { isMobilePlatform, isWebUiShell } from '@/utils/platform';
 import { cn } from '@/utils/cn';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
-import { useOfficePackageEdit } from './office/useOfficePackageEdit';
 
 import { UnifiedPreviewToolbar, type ToolbarPreviewType, type SlideNavInfo } from './UnifiedPreviewToolbar';
 import { ZOOM_MIN, ZOOM_MAX, stepZoom, clampNumber } from './previewUtils';
@@ -72,29 +71,28 @@ type SlideNavState = SlideNavInfo | null;
 /** Ctrl+滚轮的缩放灵敏度：deltaY(px) -> 乘法缩放指数 */
 const WHEEL_ZOOM_SENSITIVITY = 0.0022;
 
-const LightweightPreview: React.FC<RichDocumentPreviewProps> = (props) => {
-  const {
-    kind,
-    fileName,
-    showToolbar,
-    previewType,
-    zoomScale,
-    fontScale,
-    onZoomChange,
-    onFontChange,
-    onZoomReset,
-    onFontReset,
-    fallback = null,
-    rootClassName,
-    bodyClassName,
-    resourceId,
-    onDownload,
-    isDownloading = false,
-  } = props;
+const LightweightPreview: React.FC<RichDocumentPreviewProps> = ({
+  kind,
+  base64Content,
+  fileName,
+  showToolbar,
+  previewType,
+  zoomScale,
+  fontScale,
+  onZoomChange,
+  onFontChange,
+  onZoomReset,
+  onFontReset,
+  fallback = null,
+  rootClassName,
+  bodyClassName,
+  resourceId,
+  onDownload,
+  isDownloading = false,
+}) => {
   const [slideNav, setSlideNav] = useState<SlideNavState>(null);
   const { isMobile: isNarrow } = useBreakpoint();
-  const { editSession, actions, runSave, copy, content: base64Content, toolbarDownload } = useOfficePackageEdit(props, isNarrow);
-  const selectionEnabled = !editSession?.editing && Boolean(resourceId) && (kind === 'docx' || kind === 'pptx');
+  const selectionEnabled = Boolean(resourceId) && (kind === 'docx' || kind === 'pptx');
   const handleSlideInfoChange = useCallback((info: SlideNavState) => {
     setSlideNav(info);
   }, []);
@@ -253,14 +251,7 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = (props) => {
   }, [selectZoom]);
 
   return (
-    <div ref={rootRef} data-rich-document-preview={kind} className={cn('relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden', rootClassName)}
-      onKeyDown={event => {
-        if (!editSession?.editing || props.isActive === false || event.defaultPrevented || event.nativeEvent.isComposing ||
-            !(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 's') return;
-        event.preventDefault();
-        event.stopPropagation();
-        runSave();
-      }}>
+    <div ref={rootRef} data-rich-document-preview={kind} className={cn('relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden', rootClassName)}>
       <div className={cn('min-h-0 min-w-0 flex-1 overflow-hidden', bodyClassName)}>
         <Suspense fallback={fallback}>
           {kind === 'docx' && (
@@ -275,7 +266,6 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = (props) => {
           )}
           {kind === 'xlsx' && (
             <XlsxPreview
-              editSession={editSession}
               base64Content={base64Content}
               fileName={fileName}
               className="h-full"
@@ -287,7 +277,6 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = (props) => {
           )}
           {kind === 'pptx' && (
             <PptxPreview
-              editSession={editSession}
               base64Content={base64Content}
               fileName={fileName}
               className="h-full"
@@ -299,8 +288,6 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = (props) => {
       </div>
       {showToolbar && (
         <UnifiedPreviewToolbar
-          editActions={actions}
-          compactZoom={isNarrow && Boolean(actions)}
           previewType={previewType}
           zoomScale={zoomScale}
           fontScale={fontScale}
@@ -309,8 +296,7 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = (props) => {
           onZoomReset={() => selectZoom()}
           onFontReset={onFontReset}
           slideNav={slideNav}
-          onDownload={toolbarDownload}
-          downloadOriginal={Boolean(copy)}
+          onDownload={onDownload}
           isDownloading={isDownloading}
         />
       )}
@@ -320,8 +306,8 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = (props) => {
             containerRef={rootRef}
             enabled
             isMobileLike={isNarrow}
-            documentTitle={copy?.name ?? fileName}
-            selectionSourceId={copy?.id ?? resourceId}
+            documentTitle={fileName}
+            selectionSourceId={resourceId}
             selectionKind="document"
             resolveFallbackLocator={resolveRichDocumentLocator}
           />
@@ -335,8 +321,7 @@ const OfficePreview = lazy(() => import('./office/OfficePreview'));
 
 export function RichDocumentPreview(props: RichDocumentPreviewProps) {
   const lightweight = <LightweightPreview key={props.resourceId ?? props.fileName} {...props} />;
-  // Local WebUI can supply Writer pagination even when using its phone layout.
-  // The gateway checks locality before exposing capabilities. Offline shells use the reader.
+  // Mobile WebUI may use local PDF conversion for Word pagination, never an interactive session.
   const desktop = readShellPlatform()?.kind === 'desktop' && !isMobilePlatform();
   if ((!desktop && !(props.kind === 'docx' && isWebUiShell())) ||
       !props.base64Content || props.base64Content.length > 64 * 1024 * 1024) {
@@ -344,7 +329,7 @@ export function RichDocumentPreview(props: RichDocumentPreviewProps) {
   }
   return (
     <Suspense fallback={props.fallback ?? null}>
-      <OfficePreview key={props.resourceId ?? props.fileName} {...props} lightweight={lightweight} />
+      <OfficePreview key={props.resourceId ?? props.fileName} {...props} allowNative={desktop} lightweight={lightweight} />
     </Suspense>
   );
 }

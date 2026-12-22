@@ -30,7 +30,7 @@ DeepStudent 采用 **AGPL-3.0-or-later** 许可证。第三方组件保留各自
 | :--- | :--- | :--- |
 | 运行时与外壳 | `electron`、`@capacitor/core` / `android` / `ios`、`@deepseek-ai/cordis` | MIT / Apache-2.0 |
 | 存储与原生 N-API | `better-sqlite3`、`@sqlite.org/sqlite-wasm`、`@lancedb/lancedb`、`apache-arrow`、`@napi-rs/keyring`、`@node-rs/argon2`、`koffi` | MIT / Apache-2.0 / Public Domain（SQLite） |
-| 文档与渲染引擎 | `@embedpdf/pdfium`、`pdfjs-dist`、`pdf-lib`、`docx`、`docx-preview`、`exceljs`、`pptxgenjs`、`@univerjs/*` | Apache-2.0 / BSD-3-Clause / MIT |
+| 文档与渲染引擎 | `@embedpdf/pdfium`、`pdfjs-dist`、`pdf-lib`、`docx`、`docx-preview`、`exceljs`、`pptxgenjs` | Apache-2.0 / BSD-3-Clause / MIT |
 | 桌面 Office 引擎 | `@deepseek-ai/libreoffice-kit@0.2.5` 及其平台包 `0.2.4` | MPL-2.0，SDK 和引擎内的第三方组件分别保留原许可 |
 | 前端框架与编辑器 | `react`、`zustand`、`@milkdown/*`、`prosemirror-*`、`@codemirror/*`、`katex`、`mermaid`、`echarts`、`@xyflow/react`、`framer-motion` | MIT / Apache-2.0 |
 | 安全与压缩 | `dompurify`、`@noble/ciphers`、`@noble/hashes`、`jszip`、`pako`、`tar`、`@bokuweb/zstd-wasm` | Apache-2.0 / MIT / Zlib |

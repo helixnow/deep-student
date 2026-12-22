@@ -10,7 +10,7 @@ import { convertOffice, OfficeClient, officeCapabilities } from './officeClient'
 
 const OfficeEditor = lazy(() => import('./OfficeEditor'));
 const TextbookPdfViewer = lazy(() => import('@/features/pdf/components/TextbookPdfViewer'));
-type Loaded = { client: OfficeClient } | { pdf: File; pages: number } | 'lightweight';
+type Loaded = { client: OfficeClient } | { pdf: File; pages: number } | 'lightweight' | 'equations';
 
 function hasUnsupportedContent(reason: unknown) {
   const { message, code } = getErrorDetails(reason);
@@ -42,8 +42,8 @@ function ConvertedPreview({ pdf, pages, source }: { pdf: File; pages: number; so
   );
 }
 
-export default function OfficePreview(props: RichDocumentPreviewProps & { lightweight: React.ReactNode }) {
-  const { kind, isActive = true, lightweight, readOnly = false } = props;
+export default function OfficePreview(props: RichDocumentPreviewProps & { lightweight: React.ReactNode; allowNative: boolean }) {
+  const { kind, isActive = true, lightweight, allowNative, readOnly = false } = props;
   const { t } = useTranslation('learningHub');
   const [loaded, setLoaded] = useState<Loaded>();
   const [base64Content, setBase64Content] = useState(props.base64Content);
@@ -63,14 +63,14 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
       const caps = await officeCapabilities();
       if (disposed) return 'lightweight';
       const base64 = normalizeBase64(base64Content);
-      if (caps?.native) {
+      if (allowNative && caps?.native) {
         try {
           session = await OfficeClient.open(kind, base64, readOnly);
           if (disposed) await session.close();
           return { client: session };
         } catch (reason) {
           // The PDF converter uses the same importer and also drops the equation text box.
-          if (hasUnsupportedContent(reason)) return 'lightweight';
+          if (kind === 'pptx' && hasUnsupportedContent(reason)) return 'equations';
           // A grid remains interactive in the lightweight spreadsheet viewer.
         }
       }
@@ -81,16 +81,24 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
       }
       return 'lightweight';
     }
-    void load().then(result => { if (!disposed) setLoaded(result); }, () => {
-      if (!disposed) setLoaded('lightweight');
+    void load().then(result => { if (!disposed) setLoaded(result); }, reason => {
+      if (!disposed) setLoaded(kind === 'pptx' && hasUnsupportedContent(reason) ? 'equations' : 'lightweight');
     });
     return () => {
       disposed = true;
       void session?.close().catch(() => undefined);
     };
-  }, [activated, base64Content, kind, readOnly]);
+  }, [activated, allowNative, base64Content, kind, readOnly]);
 
   if (loaded === 'lightweight') return <>{lightweight}</>;
+  if (loaded === 'equations') return (
+    <div className="flex h-full min-h-0 flex-col">
+      <p role="status" className="shrink-0 px-3 py-1.5 text-center text-xs leading-5 text-muted-foreground">
+        {t('officeEditor.formulaPreview')}
+      </p>
+      <div className="min-h-0 flex-1">{lightweight}</div>
+    </div>
+  );
   const pending = <PreviewStatus tone="loading" title={t('officeEditor.loading')} delayMs={150} />;
   if (!loaded) return pending;
   if ('pdf' in loaded) return (

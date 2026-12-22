@@ -1,6 +1,6 @@
 {
   "generatedBy": "scripts/licenses/collect-frontend-bundle-packages.mjs",
-  "packageLockSha256": "f6b667ed82aac7847f0c650f4f20bb5b30e1502ba962c6020696af5b852c7fc9",
+  "packageLockSha256": "fbe995fb6b4f625e8b717646badec98deeb23b0f0a36eb24160cecaca6760c22",
   "packages": [
     {
       "path": "node_modules/@babel/runtime",
@@ -166,13 +166,6 @@
     {
       "path": "node_modules/@dnd-kit/utilities",
       "version": "3.2.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@flatten-js/interval-tree",
-      "version": "1.1.3",
       "via": [
         "bundle"
       ]
@@ -1021,69 +1014,6 @@
       ]
     },
     {
-      "path": "node_modules/@univerjs/core",
-      "version": "1.6.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@univerjs/docs",
-      "version": "1.6.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@univerjs/engine-formula",
-      "version": "1.6.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@univerjs/engine-render",
-      "version": "1.6.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@univerjs/protocol",
-      "version": "1.6.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@univerjs/rpc",
-      "version": "1.6.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@univerjs/sheets",
-      "version": "1.6.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@univerjs/sheets-formula",
-      "version": "1.6.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@univerjs/themes",
-      "version": "1.6.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
       "path": "node_modules/@upsetjs/venn.js",
       "version": "2.0.0",
       "via": [
@@ -1121,13 +1051,6 @@
     {
       "path": "node_modules/@vue/shared",
       "version": "3.5.48",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/@wendellhu/redi",
-      "version": "1.1.3",
       "via": [
         "bundle"
       ]
@@ -1255,13 +1178,6 @@
     {
       "path": "node_modules/codemirror",
       "version": "6.0.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/collapse-white-space",
-      "version": "2.1.0",
       "via": [
         "bundle"
       ]
@@ -1554,13 +1470,6 @@
       ]
     },
     {
-      "path": "node_modules/decimal.js",
-      "version": "10.6.0",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
       "path": "node_modules/decimal.js-light",
       "version": "2.5.1",
       "via": [
@@ -1710,13 +1619,6 @@
     {
       "path": "node_modules/framer-motion",
       "version": "12.40.0",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/franc-min",
-      "version": "6.2.0",
       "via": [
         "bundle"
       ]
@@ -1901,13 +1803,6 @@
       "version": "0.16.47",
       "via": [
         "asset",
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/kdbush",
-      "version": "4.1.0",
-      "via": [
         "bundle"
       ]
     },
@@ -2374,13 +2269,6 @@
       ]
     },
     {
-      "path": "node_modules/n-gram",
-      "version": "2.0.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
       "path": "node_modules/nanoid",
       "version": "5.1.16",
       "via": [
@@ -2404,20 +2292,6 @@
     {
       "path": "node_modules/orderedmap",
       "version": "2.1.1",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/ot-json1",
-      "version": "1.0.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/ot-text-unicode",
-      "version": "4.0.0",
       "via": [
         "bundle"
       ]
@@ -2826,13 +2700,6 @@
       ]
     },
     {
-      "path": "node_modules/rxjs",
-      "version": "7.8.2",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
       "path": "node_modules/scheduler",
       "version": "0.23.2",
       "via": [
@@ -2903,13 +2770,6 @@
       ]
     },
     {
-      "path": "node_modules/trigram-utils",
-      "version": "2.0.1",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
       "path": "node_modules/trim-lines",
       "version": "3.0.1",
       "via": [
@@ -2947,13 +2807,6 @@
     {
       "path": "node_modules/tspan",
       "version": "0.4.0",
-      "via": [
-        "bundle"
-      ]
-    },
-    {
-      "path": "node_modules/unicount",
-      "version": "1.1.0",
       "via": [
         "bundle"
       ]

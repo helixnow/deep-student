@@ -2,9 +2,7 @@
 // paragraph. Work with its parsed blocks, so Word's page sizes, headers, notes
 // and page-specific relationships still go through the normal renderer.
 interface Section {
-  columns?: { numberOfColumns?: number };
-  pageSize?: { height?: string };
-  pageMargins?: { top?: string; bottom?: string };
+  columns?: { numberOfColumns?: number; equalWidth?: boolean; columns?: { width?: string }[] };
 }
 
 interface Block {
@@ -36,39 +34,12 @@ function rowBreak(row: Block) {
   if (kind && !row.children?.some(cell => cell.verticalMerge === 'continue')) return kind;
 }
 
-function twips(length?: string) {
-  return length?.endsWith('pt') ? Math.round(parseFloat(length) * 20) : 0;
-}
-
-// Writer drops lastRenderedPageBreak on export. When a multi-column section
-// has no boundaries, the original sheet and row heights still give a lower
-// bound on space consumed. Unknown text heights are never guessed or clipped.
-function columnSpace(section: Section | undefined, blocks: Block[]) {
-  if (!section?.columns?.numberOfColumns || section.columns.numberOfColumns <= 1) return;
-  const height = twips(section.pageSize?.height) - twips(section.pageMargins?.top) - twips(section.pageMargins?.bottom);
-  if (!(height > 0)) return;
-  for (const block of blocks) {
-    if (block.pageBreakBefore) return;
-    for (const fragment of fragments(block)) if (typeof fragment === 'string') return;
-  }
-  return { height, used: 0 };
-}
-
-function* fragments(block: Block, space?: { height: number; used: number }): Generator<Block | Break> {
+function* fragments(block: Block): Generator<Block | Break> {
   const children = block.children ?? [];
   if (block.type === 'table') {
     let start = 0;
     for (const [index, row] of children.entries()) {
-      let kind = rowBreak(row);
-      if (space) {
-        const height = twips(row.cssStyle?.height);
-        if (space.used && space.used + height > space.height &&
-          !row.children?.some(cell => cell.verticalMerge === 'continue')) {
-          kind = 'column';
-          space.used = 0;
-        }
-        space.used += height;
-      }
+      const kind = rowBreak(row);
       if (!kind) continue;
       if (index > start) yield { ...block, children: children.slice(start, index) };
       yield kind;
@@ -113,7 +84,11 @@ export function prepareWordPagination(body?: Block) {
     const section = end.sectionProps ?? body.props;
     const columns = section?.columns?.numberOfColumns || 1;
     const content = body.children.slice(start, index + 1);
-    const space = columnSpace(section, content);
+    // docx-preview defaults equalWidth to true. Explicit column definitions can
+    // still specify different widths, so leave those sections in CSS multicol.
+    const widths = section?.columns?.columns ?? [];
+    const equalWidth = section?.columns?.equalWidth === true &&
+      (!widths.length || (widths.length === columns && widths.every(col => col.width && col.width === widths[0].width)));
     let column = 1;
     let pending: Break | undefined;
     let hasContent = false;
@@ -122,7 +97,9 @@ export function prepareWordPagination(body?: Block) {
       column = page ? 1 : column + 1;
       blocks.push({
         type: 'paragraph',
-        cssStyle: { '$data-section': page ? 'docx-page-break' : 'docx-column-break', display: 'none' },
+        cssStyle: !page && !equalWidth
+          ? { 'break-before': 'column', margin: '0', height: '0' }
+          : { '$data-section': page ? 'docx-page-break' : 'docx-column-break', display: 'none' },
         children: page ? [{ type: 'run', children: [{ type: 'break', break: 'page' }] }] : [],
       });
       hasContent = false;
@@ -130,7 +107,7 @@ export function prepareWordPagination(body?: Block) {
     };
     for (const block of content) {
       if (block.pageBreakBefore) pending = 'page';
-      for (const item of fragments(block, space)) {
+      for (const item of fragments(block)) {
         if (typeof item === 'string') {
           // Cached marks often accompany manual breaks. Only a new piece of
           // content consumes a cached mark. Consecutive manual breaks, however,

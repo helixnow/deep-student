@@ -2,13 +2,6 @@ import { vfsFileApi } from '@/api/vfsFileApi';
 import { emitDstuFolderChange } from '@/dstu/folderEvents';
 import type { OfficeFormat } from './officeClient';
 
-export interface OfficePackageEdit {
-  editing: boolean;
-  saving: boolean;
-  /** Register the current draft, including unconfirmed input, for Save and close. */
-  onChange: (build?: () => Promise<string>) => void;
-}
-
 /** Keep a readable revision number when editing a previously saved copy. */
 export function officeCopyName(fileName: string, localizedSuffix: string) {
   const base = fileName.replace(/\.(docx|xlsx|pptx)$/i, '');

@@ -23,8 +23,6 @@ import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
-import type { OfficePackageEdit } from './office/officePackageEdit';
-import { WorkbookFormulaBar } from './office/WorkbookFormulaBar';
 import {
   normalizeBase64,
   decodeBase64ToArrayBuffer,
@@ -669,7 +667,6 @@ function GridSpace({ height }: { height: number }) {
 }
 
 interface XlsxPreviewProps {
-  editSession?: OfficePackageEdit;
   /** Base64 编码的 XLSX 文件内容 */
   base64Content: string;
   /** 文件名 */
@@ -714,7 +711,6 @@ const ARROW_DELTAS: Record<string, [number, number]> = {
  * 切换 Sheet / 缩放 / 字号变化不会重新解析文件。
  */
 export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
-  editSession,
   base64Content,
   fileName,
   className = '',
@@ -759,12 +755,7 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
     }
   };
   const downloadBusy = isDownloading || localDownloading;
-  const [originalEntry, setCachedEntry] = useState<CachedWorkbook | null>(null);
-  const [draftEntry, setDraftEntry] = useState<CachedWorkbook>();
-  const cachedEntry = editSession?.editing && draftEntry ? draftEntry : originalEntry;
-  useEffect(() => {
-    if (!editSession?.editing) setDraftEntry(undefined);
-  }, [editSession?.editing]);
+  const [cachedEntry, setCachedEntry] = useState<CachedWorkbook | null>(null);
   const [currentSheetIndex, setCurrentSheetIndex] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [errorKey, setErrorKey] = useState<string | null>(null);
@@ -951,14 +942,14 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
   // 活动 Sheet 标签滚入可见区域（多 Sheet 溢出时）
   useEffect(() => {
     activeTabRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
-  }, [currentSheetIndex, originalEntry]);
+  }, [currentSheetIndex, cachedEntry]);
 
   // 切换 Sheet / 更换文件时：清空选区、滚动回左上角
   useEffect(() => {
     draggingRef.current = false;
     setSelection(null);
     viewportRef.current?.scrollTo({ top: 0, left: 0, behavior: 'instant' });
-  }, [currentSheetIndex, originalEntry]);
+  }, [currentSheetIndex, cachedEntry]);
 
   // ==========================================================================
   // 单元格选区（Excel 式点击/拖选高亮）
@@ -1112,7 +1103,6 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.metaKey || e.altKey || isLoading || error || !sheetCount) return;
     const target = e.target as HTMLElement;
-    if (target.tagName === 'INPUT') return;
     const tablist = target.closest('[role="tablist"]');
     if (tablist || e.ctrlKey) {
       let index = currentSheetIndex;
@@ -1202,14 +1192,6 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
       onKeyDown={handleKeyDown}
       aria-busy={isLoading && !error}
     >
-      {editSession?.editing && cachedEntry && currentSheet && !error && !isLoading && (
-        <WorkbookFormulaBar session={editSession} source={base64Content} workbook={cachedEntry.workbook}
-          sheet={currentSheet.worksheet} address={selectionInfo?.single ? selectionInfo.label : undefined}
-          onPreview={async bytes => {
-            const entry = await readGridWorkbook(decodeBase64ToArrayBuffer(bytes));
-            setDraftEntry(entry);
-          }} />
-      )}
       {error && (
         <div
           className="absolute inset-0 z-20 flex items-center justify-center overflow-auto p-4 text-destructive bg-background"

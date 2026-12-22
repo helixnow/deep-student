@@ -109,18 +109,29 @@ it('flows row-start Word marks through columns before creating a new sheet and p
   }
 });
 
-it('uses the remaining printable height across tables after the editor drops cached breaks', async () => {
+it('leaves tables intact when only minimum row heights are available', async () => {
   const row = (text: string, height: number) => `<w:tr><w:trPr><w:trHeight w:val="${height}"/></w:trPr>
     ${cell('<w:t>' + text + '</w:t>')}</w:tr>`;
-  // 10000 - 500 - 500 = 9000 twips per column. The first two rows fit
-  // precisely. The next two each require their own column.
   const root = await renderWord(`<w:tbl>${row('A', 4500)}</w:tbl>
     <w:tbl>${row('B', 4500)}${row('C', 4800)}${row('D', 4800)}</w:tbl>
     <w:sectPr><w:pgSz w:w="16000" w:h="10000"/><w:pgMar w:top="500" w:bottom="500"/>
     <w:cols w:num="2" w:space="700"/></w:sectPr>`);
-  expect(Array.from(root.querySelectorAll('article'), article => article.textContent)).toEqual(['ABC', 'D']);
-  expect(Array.from(root.querySelector('article')!.children, column => column.textContent)).toEqual(['AB', 'C']);
+  expect(Array.from(root.querySelectorAll('article'), article => article.textContent)).toEqual(['ABCD']);
+  expect(Array.from(root.querySelectorAll('table'), table => table.textContent)).toEqual(['A', 'BCD']);
+  expect(root.querySelector('article')!.style.display).not.toBe('grid');
   expect(root.querySelectorAll('tr')).toHaveLength(4);
+});
+
+it('keeps nonuniform columns in the original flow with an explicit column break', async () => {
+  const root = await renderWord(`<w:p><w:r><w:t>A</w:t><w:br w:type="column"/><w:t>B</w:t></w:r></w:p>
+    <w:sectPr>${landscape}<w:cols w:num="2" w:equalWidth="0">
+      <w:col w:w="3000" w:space="700"/><w:col w:w="6000"/>
+    </w:cols></w:sectPr>`);
+  const article = root.querySelector('article')!;
+  expect(article.textContent).toBe('AB');
+  expect(article.style.columnCount).toBe('2');
+  expect(article.style.display).not.toBe('grid');
+  expect(article.querySelectorAll('p')[1].style.breakBefore).toBe('column');
 });
 
 it('prioritizes saved Word boundaries over declared minimum row heights', async () => {

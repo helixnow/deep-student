@@ -4,7 +4,6 @@
  */
 export const MATHML = 'http://www.w3.org/1998/Math/MathML';
 export const OFFICE_MATH = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
-export type MathTextBinding = (source: Element, rendered: Element) => void;
 
 function math(tag: string, ...content: (string | Element)[]): Element {
   const node = document.createElementNS(MATHML, tag);
@@ -14,13 +13,13 @@ function math(tag: string, ...content: (string | Element)[]): Element {
 
 // eqArr 的各个 e 是独立的方程行。普通数学运行中的 & 是对齐点，
 // 普通文本模式（nor）与字面量模式（lit）中的 & 才是可见字符。
-function equationRow(equation: Element, bindText?: MathTextBinding): Element {
+function equationRow(equation: Element): Element {
   const cells = [math('mtd')];
   for (const node of Array.from(equation.children)) {
     if (node.namespaceURI !== OFFICE_MATH || node.localName.endsWith('Pr')) continue;
     if (node.localName !== 'r' || !node.textContent?.includes('&') ||
         ['nor', 'lit'].some(tag => node.getElementsByTagNameNS(OFFICE_MATH, tag).length)) {
-      cells[cells.length - 1].append(renderOfficeMath(node, false, bindText));
+      cells[cells.length - 1].append(renderOfficeMath(node));
       continue;
     }
     const text = Array.from(node.getElementsByTagNameNS(OFFICE_MATH, 't'), t => t.textContent).join('');
@@ -44,12 +43,12 @@ function displayRun(run: Element): Element[] {
   });
 }
 
-export function renderOfficeMath(source: Element, display = false, bindText?: MathTextBinding): Element {
+export function renderOfficeMath(source: Element, display = false): Element {
   const children = Array.from(source.children).filter(node => node.namespaceURI === OFFICE_MATH);
   const child = (name: string) => children.find(node => node.localName === name);
   const part = (name: string) => {
     const node = child(name);
-    return node ? renderOfficeMath(node, display, bindText) : math('mrow');
+    return node ? renderOfficeMath(node, display) : math('mrow');
   };
   const properties = child(source.localName + 'Pr');
   const property = (key: string) => properties?.getElementsByTagNameNS(OFFICE_MATH, key)[0]
@@ -59,14 +58,10 @@ export function renderOfficeMath(source: Element, display = false, bindText?: Ma
     return value === null || value === 'on' || value === 'true' || value === '1';
   };
   const body = () => children.filter(node => !node.localName.endsWith('Pr')).flatMap(node =>
-    display && node.localName === 'r' ? displayRun(node) : [renderOfficeMath(node, display, bindText)]);
+    display && node.localName === 'r' ? displayRun(node) : [renderOfficeMath(node, display)]);
   switch (source.localName) {
     case 'oMath': return math('math', ...body());
-    case 't': {
-      const text = math('mtext', source.textContent ?? '');
-      bindText?.(source, text);
-      return text;
-    }
+    case 't': return math('mtext', source.textContent ?? '');
     case 'sSup': return math('msup', part('e'), part('sup'));
     case 'sSub': return math('msub', part('e'), part('sub'));
     case 'sSubSup': return math('msubsup', part('e'), part('sub'), part('sup'));
@@ -89,12 +84,12 @@ export function renderOfficeMath(source: Element, display = false, bindText?: Ma
       if (left) row.append(math('mo', left));
       children.filter(node => node.localName === 'e').forEach((operand, index) => {
         if (index && separator) row.append(math('mo', separator));
-        row.append(renderOfficeMath(operand, display, bindText));
+        row.append(renderOfficeMath(operand, display));
       });
       if (right) row.append(math('mo', right));
       return row;
     }
-    case 'eqArr': return math('mtable', ...children.filter(node => node.localName === 'e').map(row => equationRow(row, bindText)));
+    case 'eqArr': return math('mtable', ...children.filter(node => node.localName === 'e').map(equationRow));
     case 'm': return math('mtable', ...body());
     case 'mr': return math('mtr', ...body().map(value => math('mtd', value)));
     case 'limLow': return math('munder', part('e'), part('lim'));
