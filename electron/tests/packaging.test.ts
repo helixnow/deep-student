@@ -415,3 +415,14 @@ it('migrations_resource_check_detects_changed_missing_and_extra_files', () => {
   writeFileSync(join(extra.target, 'V3__c.sql'), '');
   expect(verifyMigrations(extra.source, extra.target)).toEqual(['unexpected: V3__c.sql']);
 });
+
+it('packaging scripts pass platform-joined paths to @electron/asar extractFile (Windows sep safety)', () => {
+  // @electron/asar splits directory traversal on path.sep (`\` on win32), so hardcoded `/` paths fail on Windows.
+  const packageScript = readFileSync(join(root, 'electron/scripts/package.mjs'), 'utf8');
+  const packagedAppScript = readFileSync(join(root, 'electron/scripts/packaged-app.mjs'), 'utf8');
+  const workshopScript = readFileSync(join(root, 'electron/scripts/__tests__/workshop-compiler.mjs'), 'utf8');
+  expect(packageScript).toContain("extractFile(archive, join('node_modules', ...adapter.split('/'), ...file.split('/')))");
+  expect(packagedAppScript).toContain("extractFile(archive, join(...file.split('/')))");
+  expect(workshopScript).toContain("extractFile(archive, join(...file.split('/')))");
+  expect(workshopScript).toContain("extractFile(archive, join('electron', '.build', 'version.json'))");
+});
