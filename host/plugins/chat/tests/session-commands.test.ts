@@ -208,6 +208,22 @@ describe('chat_v2 session and block commands', () => {
     expect(metadata.note).toBe('x');
   });
 
+  it('serializes pin toggles with unrelated metadata changes in either order', async () => {
+    const sessionId = 'sess_pin';
+    seedSession(sessionId, { pinned: false, chatV2Draft: { hidden: true }, availableSkillsSnapshot: 'owned' });
+    const update = (settings: object) =>
+      host.invoke<ChatSession>('chat_v2_update_session_settings', { sessionId, settings });
+    const pin = () => update({ togglePinned: true });
+    const edit = (note: string) => update({ metadataPatch: { note, chatV2Draft: null, availableSkillsSnapshot: 'bad' } });
+    await Promise.all([edit('first'), pin()]);
+    expect(getSession(f.db, sessionId)?.metadata).toEqual({ pinned: true, note: 'first', availableSkillsSnapshot: 'owned' });
+    await Promise.all([pin(), edit('second')]);
+    expect(getSession(f.db, sessionId)?.metadata).toEqual({ pinned: false, note: 'second', availableSkillsSnapshot: 'owned' });
+    const toggles = await Promise.all([pin(), pin()]);
+    expect(toggles.map(row => (row.metadata as { pinned: boolean }).pinned).sort()).toEqual([false, true]);
+    expect(getSession(f.db, sessionId)?.metadata).toMatchObject({ pinned: false, note: 'second' });
+  });
+
   it('settings_metadata_replaces_normal_fields_and_preserves_runtime_keys', async () => {
     seedSession('sess_settings_normal_patch', {
       authorityMode: 'plan', plan: { batchId: 'batch-1' }, pinned: false,

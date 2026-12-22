@@ -750,6 +750,8 @@ export type SessionReferencingResource = {
 /** dstu_agent::chat_v2::types::SessionSettings */
 export type SessionSettings = {
   title?: string | null;
+  togglePinned?: boolean;
+  metadataPatch?: { [key: string]: unknown };
   metadata?: unknown | null;
 };
 /** dstu_agent::chat_v2::types::SessionState */

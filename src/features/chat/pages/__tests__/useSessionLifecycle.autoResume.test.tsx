@@ -184,6 +184,7 @@ describe('useSessionLifecycle auto-resume', () => {
     sessionsRef: React.MutableRefObject<ChatSession[]>;
     setCurrentSessionId: ReturnType<typeof vi.fn>;
     setIsInitialLoading: ReturnType<typeof vi.fn>;
+    setUngroupedSessionCount: ReturnType<typeof vi.fn>;
   }
 
   function renderLifecycle(options?: {
@@ -223,6 +224,7 @@ describe('useSessionLifecycle auto-resume', () => {
       sessionsRef,
       setCurrentSessionId,
       setIsInitialLoading,
+      setUngroupedSessionCount: vi.fn(),
     };
 
     function Harness() {
@@ -238,7 +240,7 @@ describe('useSessionLifecycle auto-resume', () => {
         setCurrentSessionId,
         setIsLoading: vi.fn(),
         setTotalSessionCount: vi.fn(),
-        setUngroupedSessionCount: vi.fn(),
+        setUngroupedSessionCount: api.setUngroupedSessionCount!,
         setIsInitialLoading,
         sessionsRef,
         t: ((key: string) => key) as unknown as TFunction,
@@ -251,6 +253,20 @@ describe('useSessionLifecycle auto-resume', () => {
     render(<Harness />);
     return api as HarnessApi;
   }
+
+  it('keeps the newest ungrouped count even if selection changes and the older request resolves last', async () => {
+    const api = renderLifecycle();
+    let resolveFirst!: (value: number) => void;
+    invokeMock.mockImplementationOnce(() => new Promise<number>(resolve => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce(7);
+    const first = api.lifecycle.loadUngroupedCount();
+    const second = api.lifecycle.loadUngroupedCount();
+    api.selectionEpochRef.current++;
+    await second;
+    resolveFirst(2);
+    await first;
+    expect(api.setUngroupedSessionCount.mock.calls).toEqual([[7]]);
+  });
 
   function mockSessionListIpc(ungrouped: ChatSession[], grouped: ChatSession[] = []) {
     invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {

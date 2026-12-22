@@ -10666,6 +10666,17 @@
           ],
           "x-option": "null"
         },
+        "togglePinned": {
+          "type": "boolean",
+          "description": "Toggle pinned on the latest metadata in the session write transaction."
+        },
+        "metadataPatch": {
+          "type": "object",
+          "additionalProperties": {
+            "x-rust": "serde_json::Value"
+          },
+          "description": "Merge ordinary keys after metadata replacement. Null removes a key. Backend-owned keys are ignored."
+        },
         "metadata": {
           "anyOf": [
             {

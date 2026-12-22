@@ -33,7 +33,7 @@ import {
   isHiddenDraftSessionId,
   isHiddenDraftSessionMetadata,
   clearHiddenDraftSessionId,
-  clearHiddenDraftSessionMetadata,
+  DRAFT_SESSION_METADATA_KEY,
   isLocalDraftPlaceholder,
 } from './draftSession';
 import { getOrCreateHiddenDraftSession } from './ensureActiveChatSession';
@@ -120,6 +120,7 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
   const fallbackEarlyNewSessionIntentRef = useRef(false);
   const earlyNewSessionIntentRef = deps.earlyNewSessionIntentRef ?? fallbackEarlyNewSessionIntentRef;
 
+  const countRequest = useRef(0);
   const deleting = useRef(new Set<string>());
   useEffect(() => {
     const release = retainSessionListStore();
@@ -127,19 +128,22 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
     const epoch = selectionEpochRef;
     return () => {
       epoch.current++;
+      countRequest.current++;
       pending.clear();
       release();
     };
   }, [selectionEpochRef]);
 
   const loadUngroupedCount = useCallback(async () => {
+    const request = ++countRequest.current;
     try {
       const count = await invoke<number>('chat_v2_count_sessions', {
         status: 'active',
         groupId: '',
       });
-      setUngroupedSessionCount(count);
+      if (request === countRequest.current) setUngroupedSessionCount(count);
     } catch (error) {
+      if (request !== countRequest.current) return;
       console.error('[ChatV2Page] Failed to load ungrouped count:', getErrorMessage(error));
     }
   }, [setUngroupedSessionCount]);
@@ -157,14 +161,13 @@ export function useSessionLifecycle(deps: UseSessionLifecycleDeps) {
 
     const promotion = (async () => {
       try {
-        const nextMetadata = clearHiddenDraftSessionMetadata(metadata);
         const promotedSession = await invoke<ChatSession>('chat_v2_update_session_settings', {
           sessionId,
-          settings: { metadata: nextMetadata ?? null },
+          settings: { metadataPatch: { [DRAFT_SESSION_METADATA_KEY]: null } },
         });
 
         sessionManager.get(sessionId)?.setState({
-          sessionMetadata: nextMetadata,
+          sessionMetadata: promotedSession.metadata ?? null,
         });
         clearHiddenDraftSessionId(draftScope, sessionId);
         if (keepActive && currentSessionIdRef.current === sessionId) {

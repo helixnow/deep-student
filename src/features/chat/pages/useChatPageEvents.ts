@@ -119,6 +119,11 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
   const isInitialLoadingRef = useRef(isInitialLoading);
   isInitialLoadingRef.current = isInitialLoading;
   // navigate-to-session 存在性校验是异步的：只让最新一次请求生效
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const currentSessionIdRef = useRef(currentSessionId);
   currentSessionIdRef.current = currentSessionId;
   const contextPreview = useRef<AbortController | null>(null);
@@ -920,20 +925,16 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
         console.log('[ChatV2Page] CHAT_BOOKMARK_SESSION triggered');
         const sessionId = currentSessionIdRef.current;
         if (sessionId) {
+          const isCurrent = () => mounted.current && currentSessionIdRef.current === sessionId
+            && useViewStore.getState().currentView === 'chat-v2';
           try {
-            const currentSession = await invoke<{ metadata?: Record<string, unknown> } | null>(
-              'chat_v2_get_session',
-              { sessionId },
-            );
-            const existingMeta = currentSession?.metadata && typeof currentSession.metadata === 'object'
-              ? currentSession.metadata
-              : {};
-            const nextPinned = !existingMeta.pinned;
-            await invoke('chat_v2_update_session_settings', {
+            const updated = await invoke<ChatSession>('chat_v2_update_session_settings', {
               sessionId,
-              settings: { metadata: { ...existingMeta, pinned: nextPinned } },
+              settings: { togglePinned: true },
             });
             window.dispatchEvent(new CustomEvent('chat-v2:sessions-updated'));
+            if (!isCurrent()) return;
+            const nextPinned = updated.metadata?.pinned;
             showGlobalNotification(
               'success',
               nextPinned
@@ -942,6 +943,7 @@ export function useChatPageEvents(deps: UseChatPageEventsDeps) {
             );
           } catch (error) {
             console.error('[ChatV2Page] Failed to bookmark session:', getErrorMessage(error));
+            if (!isCurrent()) return;
             showGlobalNotification('error', getErrorMessage(error));
           }
         }
