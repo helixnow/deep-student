@@ -37,6 +37,11 @@ function popover() {
   return document.querySelector<HTMLElement>('[data-citation-popover][data-state="open"]');
 }
 
+function move(x: number, y: number, target: Element = document.body) {
+  // jsdom may lack PointerEvent, but the document listener still needs client coordinates.
+  fireEvent(target, new MouseEvent('pointermove', { bubbles: true, clientX: x, clientY: y }));
+}
+
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => {
   cleanup();
@@ -47,7 +52,7 @@ afterEach(() => {
 });
 
 describe('inline citation preview', () => {
-  it('waits 700ms, keeps the card across the bridge and grants a full 300ms on leave', () => {
+  it('waits 700ms, keeps the card across a diagonal gap and grants a full 300ms on leave', () => {
     const { container } = render(citation(source));
     const anchor = container.querySelector('[data-citation-anchor]')!;
     fireEvent.mouseEnter(anchor);
@@ -61,13 +66,15 @@ describe('inline citation preview', () => {
     fireEvent.mouseEnter(anchor);
     advance(300);
     expect(popover()).toBe(card);
-    const bridge = document.querySelector<HTMLElement>('[data-citation-bridge]')!;
-    expect(bridge.style.height).toBe('8px');
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 200, 20, 20));
+    vi.spyOn(card, 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 240, 320, 150));
     fireEvent.mouseLeave(anchor);
-    fireEvent.mouseEnter(bridge);
+    move(130, 224);
+    advance(200);
+    move(260, 236);
     advance(500);
     expect(popover()).toBe(card);
-    fireEvent.mouseLeave(bridge);
+    move(300, 245, card);
     fireEvent.mouseEnter(card);
     advance(500);
     expect(popover()).toBe(card);
@@ -77,6 +84,53 @@ describe('inline citation preview', () => {
     advance(1);
     expect(popover()).toBeNull();
     expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it('leaves the button under the gap clickable and dismisses on its pointerdown', () => {
+    const click = vi.fn();
+    const { container } = render(<>{citation(source)}
+      <button style={{ position: 'fixed', left: 320, top: 232 }} onClick={click}>Under gap</button>
+    </>);
+    const anchor = container.querySelector('[data-citation-anchor]')!;
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(220, 210, 20, 20));
+    fireEvent.mouseEnter(anchor);
+    advance(700);
+    expect(popover()).not.toBeNull();
+    const button = screen.getByText('Under gap');
+    // jsdom has no hit testing. Any interactive bridge here would intercept the real click.
+    const bridge = document.querySelector('[data-citation-bridge]');
+    expect(bridge && getComputedStyle(bridge).pointerEvents !== 'none').toBeFalsy();
+    fireEvent.pointerDown(button);
+    fireEvent.click(button);
+    expect(click).toHaveBeenCalledOnce();
+    expect(popover()).toBeNull();
+  });
+
+  it('tracks the flipped gap and starts just one 300ms countdown when moving outside it', () => {
+    const { container } = render(citation(source));
+    const anchor = container.querySelector('[data-citation-anchor]')!;
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(400, 200, 20, 20));
+    fireEvent.mouseEnter(anchor);
+    advance(700);
+    const card = popover()!;
+    const bounds = vi.spyOn(card, 'getBoundingClientRect').mockReturnValue(new DOMRect(440, 140, 320, 160));
+    fireEvent.mouseLeave(anchor);
+    move(435, 260);
+    advance(350);
+    expect(popover()).toBe(card);
+    bounds.mockReturnValue(new DOMRect(60, 140, 320, 160));
+    fireEvent.resize(window);
+    move(385, 160);
+    advance(350);
+    expect(popover()).toBe(card);
+    move(398, 150); // inside the gap's bounding box but outside the trapezoid
+    advance(150);
+    move(405, 100);
+    advance(149);
+    move(430, 80);
+    expect(popover()).toBe(card);
+    advance(1);
+    expect(popover()).toBeNull();
   });
 
   it('skips passing triggers and swaps a single mounted card within a message', () => {
@@ -104,8 +158,14 @@ describe('inline citation preview', () => {
     fireEvent.mouseLeave(b);
     advance(150);
     expect(card).toHaveTextContent('第一章');
+    vi.spyOn(a, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 200, 20, 20));
+    vi.spyOn(card, 'getBoundingClientRect').mockReturnValue(new DOMRect(16, 40, 320, 140));
+    move(150, 190);
     fireEvent.mouseEnter(b);
-    advance(200);
+    move(150, 190, b);
+    advance(50);
+    move(160, 190);
+    advance(50);
     expect(document.querySelectorAll('[data-citation-popover]')).toHaveLength(1);
     expect(popover()).toBe(card);
     expect(card).toHaveTextContent('第二章');
@@ -186,6 +246,12 @@ describe('inline citation preview', () => {
     tap();
     expect(popover()).toHaveTextContent('第一章');
     expect(navigate).not.toHaveBeenCalled();
+    tap();
+    advance(700);
+    expect(popover()).toBeNull();
+    expect(navigate).not.toHaveBeenCalled();
+    tap();
+    expect(document.querySelector('[data-citation-bridge]')).toBeNull();
     fireEvent.pointerDown(document.body);
     expect(popover()).toBeNull();
     expect(badge).toHaveFocus();
@@ -269,6 +335,60 @@ describe('inline citation preview', () => {
     expect(popover()).not.toBeNull();
     fireEvent.scroll(window);
     expect(popover()).toBeNull();
+  });
+
+  it('ignores other windows and hidden bars while respecting the active chat and global bars', () => {
+    vi.stubGlobal('innerWidth', 800);
+    vi.stubGlobal('innerHeight', 620);
+    const bars = <><div data-slot="chat-session-header" /><div data-slot="composer-body" /></>;
+    const { container } = render(<>
+      <header style={{ position: 'fixed' }} />
+      <div data-wb-window="front">
+        <div data-wb-chat-session="one">
+          {citation(source)}
+          <div style={{ visibility: 'hidden' }}>{bars}</div>
+          <div data-minimized="true">{bars}</div>
+          <div data-occluded="true">{bars}</div>
+          <div hidden>{bars}</div>
+          <div inert="">{bars}</div>
+          <div style={{ display: 'none' }}>{bars}</div>
+          <div data-slot="composer-body" data-testid="active-composer" />
+        </div>
+        <div data-wb-chat-session="two">{bars}</div>
+      </div>
+      <div data-wb-window="back">{bars}</div>
+    </>);
+    for (const bar of container.querySelectorAll('[data-slot]')) {
+      const top = bar.matches('[data-slot="composer-body"]') ? 395 : 320;
+      vi.spyOn(bar, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, top, 800, 44));
+    }
+    vi.spyOn(screen.getByTestId('active-composer'), 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(0, 560, 800, 60));
+    vi.spyOn(screen.getByRole('banner'), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 800, 50));
+    const anchor = container.querySelector('[data-citation-anchor]')!;
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(220, 210, 20, 20));
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(450);
+    fireEvent.mouseEnter(anchor);
+    advance(700);
+    expect(popover()!.style.maxHeight).toBe('478px');
+    expect(popover()!.style.top).toBe('66px');
+  });
+
+  it('preserves a usable scroll area between fixed bars on a cramped screen', () => {
+    vi.stubGlobal('innerWidth', 360);
+    vi.stubGlobal('innerHeight', 180);
+    const anchor = document.createElement('span');
+    vi.spyOn(anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(170, 80, 20, 20));
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(250);
+    render(<><header style={{ position: 'fixed' }} /><footer style={{ position: 'fixed' }} />
+      <CitationPopover source={source} anchorEl={anchor} onClose={vi.fn()} /></>);
+    vi.spyOn(screen.getByRole('banner'), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 360, 50));
+    vi.spyOn(screen.getByRole('contentinfo'), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 130, 360, 50));
+    fireEvent.resize(window);
+    const { top, maxHeight } = popover()!.style;
+    expect(parseFloat(maxHeight)).toBeGreaterThanOrEqual(64);
+    expect(parseFloat(top)).toBeGreaterThanOrEqual(50);
+    expect(parseFloat(top) + parseFloat(maxHeight)).toBeLessThanOrEqual(130);
   });
 
   it('flips the origin with the final edge and keeps the scroll area clear of fixed bars', () => {

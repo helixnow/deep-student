@@ -63,11 +63,21 @@ const sourceTypeIcons: Record<RetrievalSourceType, typeof FileText> = {
 const POPOVER_WIDTH = 320;
 const POPOVER_GAP = 8;
 const VIEWPORT_MARGIN = 16;
+const MIN_PREVIEW_HEIGHT = 64;
 
 const CHAT_BARS = '[data-slot="chat-session-header"], [data-slot="composer-body"]';
 const BAR_SELECTOR = `header, footer, [role="banner"], [role="contentinfo"], ${CHAT_BARS}`;
 
-function placePreview(pop: HTMLElement, bridge: HTMLElement, anchor: HTMLElement, bars: Element[]) {
+function isVisibleBar(bar: Element) {
+  if (bar.closest('[hidden], [inert], [data-minimized="true"], [data-occluded="true"]')) return false;
+  for (let node: Element | null = bar; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+  }
+  return true;
+}
+
+function placePreview(pop: HTMLElement, anchor: HTMLElement, bars: Element[]) {
   const rect = anchor.getBoundingClientRect();
   const viewport = window.visualViewport;
   const x = viewport?.offsetLeft ?? 0;
@@ -76,20 +86,46 @@ function placePreview(pop: HTMLElement, bridge: HTMLElement, anchor: HTMLElement
   const vh = viewport?.height || window.innerHeight;
   const minX = x + VIEWPORT_MARGIN;
   const maxX = x + vw - VIEWPORT_MARGIN;
-  let minY = y + VIEWPORT_MARGIN;
-  let maxY = y + vh - VIEWPORT_MARGIN;
+  const owner = anchor.closest('[data-wb-window]');
+  const chatSelector = '[data-wb-chat-session], [data-wb-chat-session-window]';
+  const chat = anchor.closest(chatSelector);
+  let top = y;
+  let bottom = y + vh;
+  let fixedTop = top;
+  let fixedBottom = bottom;
   for (const bar of bars) {
+    const barOwner = bar.closest('[data-wb-window]');
+    const barChat = bar.closest(chatSelector);
+    if ((barOwner && barOwner !== owner) || (barChat && barChat !== chat)) continue;
     const position = getComputedStyle(bar).position;
-    if (position !== 'fixed' && position !== 'sticky' && !bar.matches(CHAT_BARS)) continue;
+    const fixed = position === 'fixed' || position === 'sticky';
+    if (!fixed && (!bar.matches(CHAT_BARS) || barOwner !== owner || barChat !== chat)) continue;
+    if (!isVisibleBar(bar)) continue;
     const box = bar.getBoundingClientRect();
     if (!box.height || box.right <= rect.left || box.left >= rect.right) continue;
     if (box.bottom <= y || box.top >= y + vh) continue;
     if (bar.matches('header, [role="banner"], [data-slot="chat-session-header"]')) {
-      minY = Math.max(minY, box.bottom + VIEWPORT_MARGIN);
+      top = Math.max(top, box.bottom);
+      if (fixed) fixedTop = Math.max(fixedTop, box.bottom);
     } else {
-      maxY = Math.min(maxY, box.top - VIEWPORT_MARGIN);
+      bottom = Math.min(bottom, box.top);
+      if (fixed) fixedBottom = Math.min(fixedBottom, box.top);
     }
   }
+
+  // 空间不足时先让出留白，再优先保留固定栏。连固定栏之间也放不下时只扩到可操作高度。
+  const minimum = Math.min(MIN_PREVIEW_HEIGHT, vh);
+  if (bottom - top < minimum) {
+    top = fixedTop;
+    bottom = fixedBottom;
+    if (bottom - top < minimum) {
+      top = Math.max(y, Math.min((top + bottom - minimum) / 2, y + vh - minimum));
+      bottom = top + minimum;
+    }
+  }
+  const margin = Math.min(VIEWPORT_MARGIN, (bottom - top - minimum) / 2);
+  const minY = top + margin;
+  const maxY = bottom - margin;
 
   const width = Math.max(0, Math.min(POPOVER_WIDTH, maxX - minX));
   pop.style.width = width + 'px';
@@ -102,7 +138,7 @@ function placePreview(pop: HTMLElement, bridge: HTMLElement, anchor: HTMLElement
     : right >= width ? 'right' : left >= width ? 'left'
     : below >= above ? 'bottom' : 'top';
   const vertical = side === 'top' || side === 'bottom';
-  const maxHeight = Math.max(0, Math.min(maxY - minY,
+  const maxHeight = Math.max(minimum, Math.min(maxY - minY,
     side === 'top' ? above : side === 'bottom' ? below : Infinity));
   pop.style.maxHeight = maxHeight + 'px';
   const height = Math.min(pop.offsetHeight, maxHeight);
@@ -120,13 +156,6 @@ function placePreview(pop: HTMLElement, bridge: HTMLElement, anchor: HTMLElement
     : (side === 'left' ? 'right ' : 'left ') + clamp(cy - py, 0, height) + 'px';
   pop.style.visibility = 'visible';
 
-  // 独立于滚动容器，指针可以从徽章斜向移到卡片的任一侧。
-  const bx = vertical ? Math.min(px, rect.left) : side === 'left' ? px + width : rect.right;
-  const by = vertical ? (side === 'top' ? py + height : rect.bottom) : Math.min(py, rect.top);
-  bridge.style.left = bx + 'px';
-  bridge.style.top = by + 'px';
-  bridge.style.width = (vertical ? Math.max(px + width, rect.right) - bx : POPOVER_GAP) + 'px';
-  bridge.style.height = (vertical ? POPOVER_GAP : Math.max(py + height, rect.bottom) - by) + 'px';
   return side;
 }
 
@@ -178,7 +207,6 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
 }) => {
   const { t } = useTranslation('chatV2');
   const popRef = useRef<HTMLDivElement | null>(null);
-  const bridgeRef = useRef<HTMLDivElement>(null);
   const lastAnchor = useRef<HTMLElement | null>(null);
   const snippetId = useId();
 
@@ -246,10 +274,9 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
 
   useLayoutEffect(() => {
     const pop = popRef.current;
-    const bridge = bridgeRef.current;
-    if (!pop || !bridge || !anchorEl) return;
+    if (!pop || !anchorEl) return;
     const bars = Array.from(document.querySelectorAll(BAR_SELECTOR));
-    const position = () => placePreview(pop, bridge, anchorEl, bars);
+    const position = () => placePreview(pop, anchorEl, bars);
     const previous = lastAnchor.current;
     const from = pop.getBoundingClientRect();
     if (previous !== anchorEl) pop.scrollTop = 0;
@@ -295,7 +322,7 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
     const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (popRef.current?.contains(target) || bridgeRef.current?.contains(target)) return;
+      if (popRef.current?.contains(target)) return;
       if (anchorEl?.contains(target)) return;
       // 点击其他控件时让浏览器自然转焦。触屏点空白时防止合成 mousedown 再次移走焦点。
       if (!(target instanceof Element && target.closest('button, a, input, textarea, select, [tabindex], [contenteditable]'))) {
@@ -339,17 +366,6 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
     return null;
   }
 
-  const bridge = (
-    <div
-      ref={bridgeRef}
-      aria-hidden="true"
-      data-citation-bridge=""
-      style={{ position: 'fixed' }}
-      className={cn('z-50', exiting && 'pointer-events-none')}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
-    />
-  );
   const card = (
     <div
       id={id}
@@ -491,7 +507,7 @@ export const CitationPopover: React.FC<CitationPopoverProps> = ({
       )}
     </div>
   );
-  return createPortal(<>{bridge}{card}</>, document.body);
+  return createPortal(card, document.body);
 };
 
 // ============================================================================
@@ -572,6 +588,22 @@ interface PreviewTarget {
   mode: 'hover' | 'keyboard' | 'touch';
 }
 
+// 沿实际相向的两条边插值，覆盖翻转、贴边偏移和动画中的间隙，不创建命中层。
+function inPreviewGap(anchor: DOMRect, card: DOMRect, x: number, y: number) {
+  const vertical = card.top >= anchor.bottom || card.bottom <= anchor.top;
+  let t: number;
+  if (card.top >= anchor.bottom) t = (y - anchor.bottom) / (card.top - anchor.bottom);
+  else if (card.bottom <= anchor.top) t = (y - anchor.top) / (card.bottom - anchor.top);
+  else if (card.left >= anchor.right) t = (x - anchor.right) / (card.left - anchor.right);
+  else if (card.right <= anchor.left) t = (x - anchor.left) / (card.right - anchor.left);
+  else return false;
+  if (!(t >= 0 && t <= 1)) return false;
+  const interpolate = (a: number, b: number) => a + (b - a) * t;
+  return vertical
+    ? x >= interpolate(anchor.left, card.left) && x <= interpolate(anchor.right, card.right)
+    : y >= interpolate(anchor.top, card.top) && y <= interpolate(anchor.bottom, card.bottom);
+}
+
 function useCitationHover() {
   const id = useId();
   const [active, setActive] = useState<PreviewTarget | null>(null);
@@ -601,6 +633,35 @@ function useCitationHover() {
     }, delay);
     return () => window.clearTimeout(timer);
   }, [active, pending, open, close]);
+
+  useEffect(() => {
+    if (active?.mode !== 'hover') return;
+    const card = document.getElementById(id);
+    if (!card) return;
+    const { anchor } = active;
+    let inside = false;
+    const onMove = (event: PointerEvent) => {
+      if (event.pointerType === 'touch') return;
+      const target = event.target;
+      if (card.contains(document.activeElement) || anchor.contains(document.activeElement) ||
+          (target instanceof Node && (card.contains(target) || anchor.contains(target)))) {
+        inside = false;
+        return;
+      }
+      const next = !(target instanceof Element && target.closest('[data-citation-anchor]')) &&
+        inPreviewGap(anchor.getBoundingClientRect(), card.getBoundingClientRect(), event.clientX, event.clientY);
+      if (next === inside) return;
+      inside = next;
+      // 只在穿越边界时改变关闭任务，不打断移向相邻徽章的切换。
+      setPending(prev => {
+        if (next) return prev?.mode === 'close' ? null : prev;
+        return prev ?? { mode: 'close', anchor };
+      });
+    };
+    return registerEventEntries([
+      { target: 'document', type: 'pointermove', listener: onMove, options: { passive: true } },
+    ]);
+  }, [active, id]);
 
   const waiting = !!pending && !active;
   useEffect(() => {
@@ -810,8 +871,10 @@ const GroupedCitationBadge: React.FC<CitationBadgeWithPopoverProps> = ({
           e.stopPropagation();
           const preview = touch.current || isCoarsePointer();
           touch.current = false;
-          if (preview && source) show('touch');
-          else {
+          if (preview && source) {
+            if (open && group.active?.mode === 'touch') group.close();
+            else show('touch');
+          } else {
             group.close();
             onNavigate?.();
           }
