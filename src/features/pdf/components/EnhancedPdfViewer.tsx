@@ -4864,10 +4864,15 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     viewportRef: pageContainerRef,
     // 源变化的首帧仍可能留着旧 numPages，不能用它裁剪新文档的定位页码。
     numPages: switchingDocument ? 0 : numPages,
-    onPageOnly: (page, requestedPage) => {
-      showGlobalNotification('info', page === requestedPage
-        ? t('pdf:interop.page_only', { page })
-        : t('pdf:interop.page_changed', { page, requestedPage }));
+    onRevealFeedback: (feedback) => {
+      if (feedback.status !== 'degraded') return;
+      const { reason, page, requestedPage } = feedback;
+      const message = reason === 'out-of-range'
+        ? t('pdf:interop.out_of_range', { page, requestedPage })
+        : reason === 'quote-unlocated'
+          ? t('pdf:interop.quote_unlocated', { page })
+          : t('pdf:interop.page_timeout', { page });
+      showGlobalNotification('warning', message, undefined, { replaceKey: 'pdf-anchor-reveal' });
     },
     onNavigate: (targetPage) => {
       initialScrollDoneRef.current = true;

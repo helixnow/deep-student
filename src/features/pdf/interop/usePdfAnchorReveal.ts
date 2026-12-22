@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import type { NormalizedRect, PdfSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { ANCHOR_PULSE_DURATION_MS, clampRevealPage, rotateNormalizedRect, waitForPdfPageElement, waitForPdfTask } from './pdfInteropBridge';
+
+type DegradationReason = 'out-of-range' | 'quote-unlocated' | 'page-timeout';
+
+/** Local progress and outcome, independent of the registry's boolean handoff. */
+export type PdfAnchorRevealFeedback =
+  | { status: 'pending'; reason: 'document-loading'; requestedPage: number }
+  | { status: 'page-only'; page: number }
+  | { status: 'exact'; page: number; via: 'rect' | 'quote' }
+  | { status: 'degraded'; reason: DegradationReason; page: number; requestedPage: number };
 
 interface PdfRevealOptions {
   documentKey: unknown;
@@ -11,6 +20,8 @@ interface PdfRevealOptions {
   viewportRef: React.RefObject<HTMLElement | null>;
   numPages: number;
   onNavigate: (page: number) => void;
+  onRevealFeedback?: (feedback: PdfAnchorRevealFeedback) => void;
+  /** Legacy fallback for degraded reveals when onRevealFeedback is absent. */
   onPageOnly?: (page: number, requestedPage: number) => void;
 }
 
@@ -26,7 +37,11 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
   const idsKey = JSON.stringify(options.resourceIds);
 
   const cancel = useCallback(() => {
+    seq.current += 1;
+    pending.current = null;
+    setOverlay(null);
     controllerRef.current?.abort();
+    controllerRef.current = null;
     if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     rafRef.current = null;
   }, []);
@@ -37,22 +52,31 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
   }, []);
   const apply = useCallback((anchor: PdfSemanticAnchor, pulse: boolean): boolean => {
       if (!matches(anchor)) return false;
-      cancel();
-      const key = ++seq.current;
-      setOverlay(null);
+      const key = seq.current;
       if (latest.current.numPages <= 0) {
         pending.current = { anchor, pulse };
+        latest.current.onRevealFeedback?.({ status: 'pending', reason: 'document-loading', requestedPage: anchor.page });
         return true;
       }
       pending.current = null;
       const page = clampRevealPage(anchor.page, latest.current.numPages);
+      const degrade = (reason: DegradationReason) => {
+        const { onRevealFeedback, onPageOnly } = latest.current;
+        if (onRevealFeedback) onRevealFeedback({ status: 'degraded', reason, page, requestedPage: anchor.page });
+        else onPageOnly?.(page, anchor.page);
+      };
       latest.current.onNavigate(page);
+      if (key !== seq.current) return true;
       // A rectangle from a missing page must never be painted on a different page.
       if (page !== anchor.page) {
-        latest.current.onPageOnly?.(page, anchor.page);
+        degrade('out-of-range');
         return true;
       }
-      if (!pulse || (!anchor.rect && !anchor.quote)) return true;
+      const rect = anchor.rect && rotateNormalizedRect(anchor.rect, 0);
+      if (!pulse || (!rect && !anchor.quote)) {
+        latest.current.onRevealFeedback?.({ status: 'page-only', page });
+        return true;
+      }
       const controller = new AbortController();
       controllerRef.current = controller;
       const { signal } = controller;
@@ -61,10 +85,9 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
       void waitForPdfPageElement(latest.current.viewportRef.current, page, { isCurrent, signal }).then((pageEl) => {
         if (!isCurrent()) return;
         if (!pageEl) {
-          latest.current.onPageOnly?.(page, anchor.page);
+          degrade('page-timeout');
           return;
         }
-        const rect = anchor.rect && rotateNormalizedRect(anchor.rect, 0);
         if (rect) {
           setOverlay({ page, rect, key });
           void waitForPdfTask(ANCHOR_PULSE_DURATION_MS, signal).then(() => {
@@ -82,18 +105,24 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
             const root = latest.current.viewportRef.current;
             if (!isCurrent() || !root) return;
             const located = await flashQuoteOnPage(root, page, anchor.quote!, 3000, signal);
-            if (isCurrent() && !located) latest.current.onPageOnly?.(page, anchor.page);
+            if (!isCurrent()) return;
+            if (located) latest.current.onRevealFeedback?.({ status: 'exact', page, via: 'quote' });
+            else degrade('quote-unlocated');
           });
         }
       });
       return true;
-  }, [cancel, matches]);
+  }, [matches]);
 
+  // Clear the previous document's pulse before the next document can paint.
+  useLayoutEffect(() => cancel, [options.documentKey, cancel]);
+
+  // A pulse replaced before React commits the overlay never counts as a hit.
   useEffect(() => {
-    pending.current = null;
-    setOverlay(null);
-    return cancel;
-  }, [options.documentKey, cancel]);
+    if (overlay && overlay.key === seq.current) {
+      latest.current.onRevealFeedback?.({ status: 'exact', page: overlay.page, via: 'rect' });
+    }
+  }, [overlay]);
 
   useEffect(() => {
     const documentKey = options.documentKey;
@@ -107,6 +136,8 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
       },
       reveal: async (anchor, ctx) => {
         if (ctx.signal?.aborted || !canHandle(anchor)) return false;
+        cancel();
+        const key = seq.current;
         // Occluded readers stay mounted. A jump in the hidden window would
         // consume the request without ever taking the learner to the passage.
         const owner = latest.current.containerRef.current?.closest<HTMLElement>('[data-wb-window-id]');
@@ -114,6 +145,8 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
         if (windowId && !owner.dataset.focused) {
           const { useWindowStore } = await import('@/features/workbench');
           if (ctx.signal?.aborted || !canHandle(anchor)) return false;
+          // A newer jump owns this reader. Don't retry the old one in another window.
+          if (key !== seq.current) return true;
           useWindowStore.getState().focusWindow(windowId);
         }
         return apply(anchor, ctx.pulse);
@@ -123,7 +156,7 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
       disposed = true;
       unregister();
     };
-  }, [options.documentKey, options.focusScopeId, idsKey, apply, matches]);
+  }, [options.documentKey, options.focusScopeId, idsKey, apply, cancel, matches]);
 
   useEffect(() => {
     const request = pending.current;
