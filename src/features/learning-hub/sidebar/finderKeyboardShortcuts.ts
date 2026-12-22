@@ -69,8 +69,9 @@ export function handleFinderKeyDown(
   if (quickLookItem) return; // 预览层独占键盘，列表不处理选择、撤销或删除。
 
   // 检查焦点是否在 Learning Hub 容器内
-  if (!containerRef.current?.contains(document.activeElement) && 
-      !containerRef.current?.contains(e.target as Node)) {
+  if (!(e.target instanceof Node) || (
+    !containerRef.current?.contains(document.activeElement) && !containerRef.current?.contains(e.target)
+  )) {
     return;
   }
   

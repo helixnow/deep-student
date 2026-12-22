@@ -455,7 +455,7 @@ export class ShellBrowserSurface implements BrowserSurfaceHost {
     }));
   }
 
-  async extractContent(options?: { maxChars?: number; startIndex?: number }): Promise<JsonValue> {
+  async extractContent(options?: { maxChars?: number; startIndex?: number; selectionOnly?: boolean }): Promise<JsonValue> {
     return runBridgeOp(() => this.shell.request<JsonValue>(OP.extractContent, options ?? {}));
   }
 

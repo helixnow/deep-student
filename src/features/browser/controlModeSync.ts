@@ -242,6 +242,7 @@ function applyNavigatedPayload(payload: unknown): void {
   const syncAddressDraft = !state.addressDraft || state.addressDraft === state.currentUrl;
   useBrowserSessionStore.setState({
     ...(sessionId ? { sessionId } : {}),
+    documentRevision: (state.documentRevision ?? 0) + 1,
     currentUrl: nextUrl,
     title: typeof p.title === 'string' ? p.title : state.title,
     canGoBack: p.canGoBack ?? p.can_go_back ?? state.canGoBack,

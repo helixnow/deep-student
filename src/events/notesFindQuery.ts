@@ -5,6 +5,8 @@ export interface NotesFindMatch {
   index: number;
   before: string;
   after: string;
+  /** Already projected to visible text. Literal markup must stay literal. */
+  rendered?: true;
 }
 
 export interface NotesFindQuery {

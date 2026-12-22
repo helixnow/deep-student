@@ -35,6 +35,7 @@ import {
   type FlashcardSearchItem,
   type SessionSearchItem,
 } from '@/features/workbench/search/globalSearchProviders';
+import { selectedLocation } from '@/dstu/searchLocations';
 import { requestChatSessionNavigation, type ChatSearchTarget } from '@/shared/pendingChatNavigation';
 import type { DependencyResolver } from '../registry/types';
 
@@ -193,7 +194,7 @@ export async function openFileFromPalette(deps: DependencyResolver, node: DstuNo
       );
       return;
     }
-    if (node.type === 'note') {
+    if (node.type === 'note' || selectedLocation(node)?.kind === 'pdf') {
       openDstuInWorkbench({ ...node, id: targetId });
       return;
     }

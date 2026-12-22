@@ -38,6 +38,7 @@ import {
   searchFilesWithConn,
   searchImagesWithConn,
   searchIndexSegmentsWithConn,
+  searchPdfIndexPages,
   searchMindmapsWithConn,
   searchTextbooksWithConn,
   type NoteListLog,
@@ -146,10 +147,36 @@ function markMemoryNotes(conn: SqlExecutor, results: DstuNode[]): DstuNode[] {
   return results;
 }
 
-function liveNoteSnippet(conn: SqlExecutor, noteId: string, query: string): string | undefined {
-  if (!query) return undefined;
-  const content = getNoteContentWithConn(conn, noteId);
-  return content === undefined ? undefined : buildSnippet(content, query, 160);
+// A short, bounded set of excerpts, never an occurrence count. Use the existing
+// note read. No index-only note may become an editor deep link.
+const LOCATION_LIMIT = 8;
+
+function attachNoteExcerpts(conn: SqlExecutor, node: DstuNode, query: string): boolean {
+  const needle = rustTrim(query);
+  if (!needle) return false;
+  const text = getNoteContentWithConn(conn, node.id);
+  if (!text) return false;
+  const snippet = buildSnippet(text, needle, 160);
+  if (snippet === undefined) return false;
+  const locations = [];
+  const literal = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
+  for (const match of text.matchAll(literal)) {
+    if (locations.length > LOCATION_LIMIT) break;
+    const end = match.index + match[0].length;
+    const left = text.slice(Math.max(0, match.index - 64), match.index).split(/[\r\n]/).pop() ?? '';
+    const right = text.slice(end, end + 92).split(/[\r\n]/)[0] ?? '';
+    locations.push({
+      before: left.slice(-24), after: right.slice(0, 24),
+      snippet: left + match[0] + right,
+      offset: left.length,
+    });
+  }
+  node.metadata = {
+    ...metadataOf(node), snippet,
+    ...(locations.length > 0 && { searchLocations: locations.slice(0, LOCATION_LIMIT) }),
+    ...(locations.length > LOCATION_LIMIT && { moreLocations: true }),
+  };
+  return true;
 }
 
 /** `search_notes` (search_helpers.rs:124-244). */
@@ -175,8 +202,7 @@ export function searchNotes(
   const results: DstuNode[] = [];
 
   const pushNote = (node: DstuNode): void => {
-    const snippet = liveNoteSnippet(conn, node.id, query);
-    if (snippet !== undefined) node.metadata = { ...metadataOf(node), snippet };
+    attachNoteExcerpts(conn, node, query);
     results.push(node);
   };
 
@@ -262,7 +288,7 @@ export function searchAll(deps: DstuSearchDeps, query: string, options: DstuList
 
   const existingIds = new Set(filtered.map(node => node.id));
   const indexLimit = Math.max(options.getLimit() - filtered.length, 20);
-  const indexResults = options.getOffset() === 0 ? searchByIndex(deps, query, indexLimit, existingIds, folderId) : [];
+  const indexResults = options.getOffset() === 0 ? searchByIndex(deps, query, indexLimit, existingIds, folderId, filtered) : [];
   filtered = filtered.concat(filterTypes(options, indexResults));
 
   // A PDF can match both files and textbooks. Prefer the textbook projection.
@@ -319,6 +345,7 @@ export function searchByIndex(
   limit: number,
   existingIds: Set<string>,
   folderId?: string,
+  titleResults: DstuNode[] = [],
 ): DstuNode[] {
   const conn = deps.database.getConnSafe();
   const hits = folderId === undefined
@@ -326,18 +353,41 @@ export function searchByIndex(
     : folderIndexHits(conn, folderId, query, limit);
   if (hits.length === 0) return [];
   const results: DstuNode[] = [];
+  // searchAll keeps the first title projection when files and textbooks
+  // describe the same PDF, so attach the excerpt to that same instance.
+  const pdfTitles = new Map<string, DstuNode>();
+  for (const node of titleResults) {
+    if (node.type === 'textbook' && !pdfTitles.has(node.id)) pdfTitles.set(node.id, node);
+  }
+  let pageLookups = 0;
   for (const hit of hits) {
     const resource = getResourceSourceWithConn(conn, hit.resourceId);
     if (resource === undefined || resource.sourceId === null || resource.sourceTable === null) continue;
-    if (existingIds.has(resource.sourceId)) continue;
-    const node = resolveSourceToNode(deps, resource.sourceId, resource.sourceTable);
-    if (node === undefined) continue;
-    // Only a hit verified against the current note can be targeted by the editor.
-    const live = node.type === 'note' ? liveNoteSnippet(conn, node.id, query) : undefined;
-    const snippet = live ?? buildSnippet(hit.contentText, query, 160);
+    const title = resource.sourceTable === 'files' || resource.sourceTable === 'textbooks'
+      ? pdfTitles.get(resource.sourceId) : undefined;
+    if (existingIds.has(resource.sourceId) && !title) continue;
+    const node = title ?? resolveSourceToNode(deps, resource.sourceId, resource.sourceTable);
+    if (node === undefined || isHidden(node.name)) continue;
+    const live = node.type === 'note' && attachNoteExcerpts(conn, node, query);
+    const snippet = live ? undefined : buildSnippet(hit.contentText, query, 160);
     if (snippet !== undefined) {
-      node.metadata = { ...metadataOf(node), snippet, ...(live === undefined && { matchSource: 'index' }) };
+      node.metadata = { ...metadataOf(node), snippet, matchSource: 'index' };
+      // Limit extra work on unpaged results. A missing page location always
+      // remains an index excerpt, never a guessed page-1 link.
+      if (node.type === 'textbook' && (node.previewType === 'pdf' || /\.pdf$/i.test(node.name))
+        && pageLookups++ < 24) {
+        const pages = searchPdfIndexPages(conn, hit.resourceId, query, LOCATION_LIMIT + 1);
+        const searchLocations = pages.slice(0, LOCATION_LIMIT).flatMap(({ page, text }) => {
+          const excerpt = buildSnippet(text, query, 160);
+          return excerpt ? [{ page, snippet: excerpt }] : [];
+        });
+        if (searchLocations.length) node.metadata = {
+          ...metadataOf(node), snippet: searchLocations[0]!.snippet, searchLocations,
+          ...(pages.length > LOCATION_LIMIT && { moreLocations: true }),
+        };
+      }
     }
+    if (title) continue;
     existingIds.add(node.id);
     results.push(node);
   }
@@ -404,10 +454,9 @@ export function searchInFolderCommand(
         case 'note': {
           const note = getNoteWithConn(conn, item.itemId);
           if (!note) break;
-          const snippet = bodyHits.has(note.id) ? liveNoteSnippet(conn, note.id, query) : undefined;
-          if (snippet === undefined && !titleMatches(note.title, queryLower)) break;
           node = noteToDstuNode(note);
-          if (snippet !== undefined) node.metadata = { ...metadataOf(node), snippet };
+          const live = bodyHits.has(note.id) && attachNoteExcerpts(conn, node, query);
+          if (!live && !titleMatches(note.title, queryLower)) node = undefined;
           break;
         }
         case 'textbook': {
@@ -444,7 +493,7 @@ export function searchInFolderCommand(
 
     const existingIds = new Set(results.map(node => node.id));
     // SQLite LIMIT -1 leaves paging to the filtered, sorted union below.
-    results.push(...searchByIndex(deps, query, -1, existingIds, folderId));
+    results.push(...searchByIndex(deps, query, -1, existingIds, folderId, results));
     const type = typeFilterOf(opts);
     const requiredProps = normalizePropFilters(opts);
     const requiredTags = (opts.tags ?? []).map(tag => rustTrim(tag).toLowerCase()).filter(Boolean);

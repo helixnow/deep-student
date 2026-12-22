@@ -74,6 +74,7 @@ interface FinderBatchToolbarProps {
   /** 单选打开、快速预览与重命名入口 */
   onOpenSelected?: () => void;
   onQuickLookSelected?: () => void;
+  hasSearchExcerpts?: boolean;
   onRenameSelected?: () => void;
 }
 
@@ -114,6 +115,7 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
   isTrashView = false,
   onOpenSelected,
   onQuickLookSelected,
+  hasSearchExcerpts = false,
   onRenameSelected,
 }: FinderBatchToolbarProps) {
   const { t } = useTranslation(['learningHub', 'common']);
@@ -318,11 +320,17 @@ export const FinderBatchToolbar = React.memo(function FinderBatchToolbar({
                 iconOnly
                 onClick={onQuickLookSelected}
                 disabled={isProcessing}
-                className={cn(actionIconBtnClass, 'text-accent-foreground hover:bg-[var(--interactive-hover)]')}
-                title={t('finder.quickLook.title')}
-                aria-label={t('finder.quickLook.title')}
+                className={cn(
+                  actionIconBtnClass, 'text-accent-foreground hover:bg-[var(--interactive-hover)]',
+                  hasSearchExcerpts && '@[650px]/batch-toolbar:!w-auto @[650px]/batch-toolbar:!px-2 @[650px]/batch-toolbar:!gap-1',
+                )}
+                title={t(hasSearchExcerpts ? 'finder.previewExcerpts' : 'finder.quickLook.title')}
+                aria-label={t(hasSearchExcerpts ? 'finder.previewExcerpts' : 'finder.quickLook.title')}
               >
                 <Eye size={16} />
+                {hasSearchExcerpts && (
+                  <span className="hidden text-xs @[650px]/batch-toolbar:inline">{t('finder.previewExcerpts')}</span>
+                )}
               </DsButton>
             )}
             {!isTrashView && selectedCount === 1 && onRenameSelected && (

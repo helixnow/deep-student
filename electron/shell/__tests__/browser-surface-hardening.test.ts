@@ -521,7 +521,7 @@ describe('BrowserContentSurface Electron integration', () => {
     ).toBe(true);
   });
 
-  it('emits trusted native context-menu learning actions with zero Emoji when selectionText is non-empty', async () => {
+  it.each(['unique', 'ambiguous', 'unavailable'])('emits trusted native context-menu learning actions with zero Emoji for %s selections', async mode => {
     const { surface, nativeEvents } = createSurface('darwin');
     await surface.createContentWindow({
       url: 'https://example.edu/notes',
@@ -540,6 +540,9 @@ describe('BrowserContentSurface Electron integration', () => {
     view.webContents.emit('context-menu', {}, { selectionText: '   ' });
     expect(electronMocks.menuTemplates.length).toBe(0);
 
+    view.webContents.executeJavaScript.mockResolvedValueOnce((mode === 'unavailable' ? null : {
+      exactText: 'Compactness theorem', pageOnly: mode === 'ambiguous',
+    }) as never);
     view.webContents.emit('context-menu', {}, { selectionText: 'Compactness theorem' });
     expect(electronMocks.menuTemplates.length).toBe(1);
     expect(electronMocks.menuPopupSpy).toHaveBeenCalledTimes(1);
@@ -552,7 +555,9 @@ describe('BrowserContentSurface Electron integration', () => {
     template[1]!.click!();
     template[2]!.click!();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    const expectedFrag = `${'https://example.edu/notes'}#:` + '~:text=Compactness%20theorem';
+    const expectedFrag = mode === 'unique'
+      ? 'https://example.edu/notes#:~:text=Compactness%20theorem'
+      : 'https://example.edu/notes';
     expect(nativeEvents.filter((e) => e.event === CONTEXT_MENU_LEARNING_ACTION_EVENT).map((e) => e.payload)).toEqual([
       {
         action: 'ask_ai',

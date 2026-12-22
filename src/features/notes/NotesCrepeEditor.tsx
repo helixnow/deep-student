@@ -56,6 +56,7 @@ import { isNotionEditing, subscribeEditingProfile } from '@/components/crepe/edi
 import { isReviewShortcut } from './aiReviewModel';
 import { resolveBannerSlots, type BannerId } from './bannerPriority';
 import { FindReplacePanel } from './components/FindReplacePanel';
+import { watchSelectionCounter, watchWorkbenchReadingAnchor } from './workbenchReadingAnchor';
 import { useMobileEditorViewport } from './useMobileEditorViewport';
 import { MobileEditorToolbar, type MobileEditorToolbarSelectionActions } from './components/MobileEditorToolbar';
 import { NoteActiveRecallBar } from './components/NoteActiveRecallBar';
@@ -2126,6 +2127,19 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     }
     return true;
   }, []);
+
+  useEffect(() => {
+    const viewport = scrollViewportRef.current;
+    if (!viewport || !acrWindowId || !isActive || !editorApi || isFindReplaceOpen || sourceMode) return;
+    return watchWorkbenchReadingAnchor(viewport, isComposingRef);
+  }, [acrWindowId, isActive, editorApi, isFindReplaceOpen, sourceMode, noteId, isComposingRef]);
+
+  useEffect(() => {
+    const viewport = scrollViewportRef.current;
+    const counter = notesShellRef.current?.querySelector<HTMLElement>('.notes-selection-counter');
+    if (!acrWindowId || !isActive || !viewport || !counter) return;
+    return watchSelectionCounter(viewport, counter);
+  }, [acrWindowId, isActive, selectedCharCount, sourceMode, activeRecallOpen, isFindReplaceOpen, noteId]);
 
   // Android adjustResize can leave the selection underneath a fixed toolbar after
   // rotation. Scroll the editor viewport only, not the whole app or its drawers.

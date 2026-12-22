@@ -366,10 +366,18 @@ export class BrowserRuntimeService {
   }
 
   /** Subscribe native callbacks when the surface appears after construction. */
-  attachSurface(surface: BrowserSurfaceHost): void {
+  attachSurface(surface: BrowserSurfaceHost, opening?: BrowserSession): void {
     this.unsubscribe?.();
     const callbacks = {
-      pageFinished: (url: string) => { void this.onPageFinished(url); },
+      pageFinished: (url: string) => {
+        // A local page may finish before createContentWindow returns. Keep its
+        // completion on the private session until the surface is ready.
+        if (!this.session && opening?.alive) {
+          if (url !== 'about:blank' || opening.url === url) opening.markLoaded(url, this.now());
+          return;
+        }
+        void this.onPageFinished(url);
+      },
       titleChanged: (title: string, url: string | null) => { void this.onTitleChanged(title, url); },
       navigationBlocked: (url: string, reason: string) => { void this.onNavigationBlocked(url, reason); },
       downloadStarted: (url: string, filename: string, savePath?: string | null) => {
@@ -1396,15 +1404,21 @@ export class BrowserRuntimeService {
       ...(ephemeral ? { ephemeral: true } : {}),
     };
     const surface = this.surface;
-    await surfaceOp(() => surface.createContentWindow(createOptions));
-    if (surface.waitForReady !== undefined) await surfaceOp(() => surface.waitForReady!());
-    this.attachSurface(this.surface);
+    this.attachSurface(surface, session);
+    try {
+      await surfaceOp(() => surface.createContentWindow(createOptions));
+      if (surface.waitForReady !== undefined) await surfaceOp(() => surface.waitForReady!());
+    } catch (error) {
+      this.unsubscribe?.();
+      this.unsubscribe = null;
+      throw error;
+    }
 
     this.factsTracker.reset();
     this.sessionMode = surface.hostMode() === 'remote'
       ? 'remote'
       : (options.headless === true || surface.hostMode() === 'headless' ? 'headless' : 'interactive');
-    this.factsTracker.recordNavigation(options.url);
+    this.factsTracker.recordNavigation(session.url);
 
     this.surfaceSequence = null;
     this.surfaceMaskSignature = null;
@@ -1669,7 +1683,12 @@ export class BrowserRuntimeService {
     if (this.surfaceHostMode() === 'detached') return 'detached';
     if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
     const surface = this.surface;
-    const inner = await surfaceOp(() => surface.mainViewportSize(), 'main window size failed: ');
+    // A screencast is its own CSS viewport, not a sub-rectangle in a native window.
+    // Mapping it back onto the previous remote viewport made every resize a no-op.
+    const remote = this.surfaceHostMode() === 'remote';
+    const inner = remote
+      ? { width: Math.min(4096, Math.round(viewportWidth)), height: Math.min(4096, Math.round(viewportHeight)) }
+      : await surfaceOp(() => surface.mainViewportSize(), 'main window size failed: ');
     const bounds = physicalSurfaceBounds({
       x, y, width, height, viewportWidth, viewportHeight,
     }, inner);
@@ -1678,7 +1697,10 @@ export class BrowserRuntimeService {
     if (!physical.ok) throw new BrowserFailure(physical.error);
     const inputPhysical = physicalSurfaceOcclusions(inputOcclusions, viewportWidth, viewportHeight, inner);
     if (!inputPhysical.ok) throw new BrowserFailure(inputPhysical.error);
-    if (this.surfaceSequence !== null && sequence <= this.surfaceSequence) return 'embedded';
+    if (this.surfaceSequence !== null && sequence <= this.surfaceSequence) return remote ? 'remote' : 'embedded';
+    if (remote && (bounds.value.width > 4096 || bounds.value.height > 4096)) {
+      throw validation('remote viewport exceeds supported dimensions');
+    }
     await surfaceOp(() => surface.setContentBounds(bounds.value));
     const desiredMask = maskSignatureFromBoundsAndOcclusions(bounds.value, physical.value);
     const inputChanged = this.surfaceInputOcclusions === null
@@ -1695,7 +1717,7 @@ export class BrowserRuntimeService {
       this.surfaceInputOcclusions = inputPhysical.value.map(rect => ({ ...rect }));
     }
     this.surfaceSequence = sequence;
-    return 'embedded';
+    return remote ? 'remote' : 'embedded';
   }
 
   async setSurfaceVisibility(sessionId: string, visible: boolean, focus: boolean): Promise<string> {
@@ -2560,14 +2582,20 @@ export class BrowserRuntimeService {
 
   async extractContent(
     sessionId: string,
-    options?: { maxChars?: number; startIndex?: number; mode?: string },
+    options?: { maxChars?: number; startIndex?: number; mode?: string; selectionOnly?: boolean },
   ): Promise<JsonValue> {
-    await this.bridgeState(sessionId);
+    const state = await this.bridgeState(sessionId);
+    if (options?.selectionOnly && (state.controlMode !== 'user' || this.surfaceHostMode() !== 'remote')) {
+      throw validation('selection capture needs an interactive user-controlled remote page');
+    }
     if (this.surface === null) throw notFound(`window ${BROWSER_CONTENT_LABEL}`);
     if (typeof this.surface.extractContent !== 'function') {
       throw validation('extractContent is unsupported on this browser surface');
     }
-    return this.surface.extractContent(options as { maxChars?: number; startIndex?: number });
+    const data = await this.surface.extractContent(options);
+    if (options?.selectionOnly && (this.session?.id !== sessionId || this.session.controlMode !== 'user' ||
+        this.session.activeTabId !== state.activeTabId || !this.session.alive)) return null;
+    return data;
   }
 
   async listTabs(sessionId: string): Promise<BrowserTabInfo[]> {

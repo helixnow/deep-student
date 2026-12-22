@@ -615,3 +615,9 @@
     padding-bottom: calc(36px + var(--wb-dock-clearance, 0px));
   }
 }
+
+/* The modal owns commands while open. Leave the text selection in the editor. */
+[data-wb-desktop]:has([data-wb-apps-open='true']) .notes-crepe-shell .milkdown-toolbar {
+  visibility: hidden;
+  pointer-events: none;
+}

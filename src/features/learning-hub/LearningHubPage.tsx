@@ -97,6 +97,7 @@ export const LearningHubPage: React.FC = () => {
       <MobileSubviewChromeProvider value={subviewChromeHost}>
       <MobileResourceMenuContext.Provider value={resourceMenuContext}>
       <div
+        data-library-search-host="learning-hub"
         className="study-shell-page relative flex h-full min-h-0 w-full flex-col overflow-hidden"
       >
         <MobileSlidingLayout
@@ -196,7 +197,7 @@ export const LearningHubPage: React.FC = () => {
 
   // ========== 桌面端：分栏布局 ==========
   return (
-    <div className="study-shell-page h-full min-h-0 w-full overflow-hidden">
+    <div data-library-search-host="learning-hub" className="study-shell-page h-full min-h-0 w-full overflow-hidden">
       <PanelGroup
         direction="horizontal"
         className="h-full min-h-0"

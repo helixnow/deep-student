@@ -192,6 +192,28 @@ describe('browser runtime service (service.rs state machine)', () => {
     expect(events.map(entry => entry.event)).toContain('browser:closed');
   });
 
+  it('preserves a fast first load without publishing a session before creation succeeds', async () => {
+    const { service, surface } = harness();
+    surface.createContentWindow = async options => {
+      surface.present = true;
+      surface.callbacks?.pageFinished('about:blank');
+      surface.callbacks?.pageFinished(options.url);
+      expect(service.getState(null)).toBeNull();
+    };
+    const opened = await service.openSession({ url: OPEN_URL });
+    expect(opened).toMatchObject({ url: OPEN_URL, loading: false, historyLen: 1 });
+  });
+
+  it('does not mistake a startup blank page for completion of the requested page', async () => {
+    const { service, surface } = harness();
+    surface.createContentWindow = async () => {
+      surface.present = true;
+      surface.callbacks?.pageFinished('about:blank');
+    };
+    const opened = await service.openSession({ url: OPEN_URL });
+    expect(opened).toMatchObject({ url: OPEN_URL, loading: true });
+  });
+
   it('rejects closed settings gates without creating a window', async () => {
     const { service, surface, settings } = harness();
     settings.save(WORKBENCH_BROWSER_ENABLED, 'false');
@@ -358,6 +380,18 @@ describe('browser runtime service (service.rs state machine)', () => {
       opened.id, 0, 0, 100, 100, 1_000, 500, [], [], 1,
     )).toBe('embedded');
     expect(surface.bounds).toHaveLength(1);
+  });
+
+  it('does not rescale a remote viewport to the previous physical size', async () => {
+    const { service, surface } = harness();
+    surface.hostMode = () => 'remote';
+    const opened = await service.openSession({ url: OPEN_URL });
+    await service.setSurfaceBounds(opened.id, 0, 0, 918, 517, 918, 517, [], [], 1);
+    const mode = await service.setSurfaceBounds(opened.id, 0, 0, 458, 489, 458, 489, [], [], 2);
+    expect(mode).toBe('remote');
+    expect(surface.bounds.at(-1)).toEqual({ x: 0, y: 0, width: 458, height: 489 });
+    await service.setSurfaceBounds(opened.id, 0, 0, 918, 517, 918, 517, [], [], 1);
+    expect(surface.bounds).toHaveLength(2);
   });
 
   it('delegates bridge actions and exposes snapshots', async () => {
@@ -879,6 +913,11 @@ describe('browser runtime service (service.rs state machine)', () => {
           cancel: true,
         }, { window: 'main', webview: 'browser-content' })).rejects.toMatch(/^FORBIDDEN:/);
 
+        await expect(host.invoke('browser_extract_content', {
+          sessionId: opened.id,
+          selectionOnly: true,
+        }, { window: 'main', webview: 'browser-content' })).rejects.toMatch(/^FORBIDDEN:/);
+
         // Trusted main WebView succeeds
         const shared = await host.invoke<{ sharedTab: { tabId: string } | null }>('browser_share_tab', {
           sessionId: opened.id,
@@ -901,6 +940,7 @@ describe('browser runtime service (service.rs state machine)', () => {
         expect(recordError.mock.calls.map(([event]) => event.operation)).toEqual([
           'browser_share_tab',
           'browser_resume_agent_control',
+          'browser_extract_content',
           'browser_video_control',
           'browser_capture_video_moment',
         ]);

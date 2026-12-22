@@ -21,6 +21,7 @@ import {
   ArrowSquareOut,
   BookmarkSimple,
   Camera,
+  CaretDown,
   Crosshair,
   DotsThree,
   DownloadSimple,
@@ -99,6 +100,8 @@ import {
   type BrowserPointPromptPayload,
   type BrowserPointPromptRect,
 } from './BrowserRegionPickerOverlay';
+import { sourcePage } from './browserSource';
+import { RemoteExcerptMenu } from './RemoteExcerptMenu';
 import { LocalhostOriginGrantDialog } from './LocalhostOriginGrantDialog';
 import {
   BROWSER_ANCHOR_NAMESPACE,
@@ -205,11 +208,12 @@ function parseContextMenuLearningPayload(raw: unknown): BrowserContextMenuLearni
       ? obj.sessionId
       : typeof obj.session_id === 'string'
         ? obj.session_id
-        : null;
+        : typeof obj.browserSessionId === 'string' ? obj.browserSessionId : null;
   return {
     action: actionRaw as BrowserContextMenuLearningAction,
     selectionText,
     ...(semanticMarkdown ? { semanticMarkdown } : {}),
+    ...(typeof obj.highlightUrl === 'string' ? { highlightUrl: obj.highlightUrl } : {}),
     ...(rawTexList ? { rawTexList } : {}),
     ...(codeBlocks ? { codeBlocks } : {}),
     ...(nodeSummary !== undefined ? { nodeSummary } : {}),
@@ -524,10 +528,42 @@ const TabStrip: React.FC<{
 }) => {
   const { t } = useTranslation('workbench');
   const listRef = useRef<HTMLDivElement>(null);
+  const [overflow, setOverflow] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const allTabsRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || typeof ResizeObserver !== 'function') return;
+    const measure = () => {
+      const available = list.clientWidth + (allTabsRef.current?.offsetWidth ?? 0);
+      const minWidth = tabs.length * 112 + Math.max(0, tabs.length - 1) * 4;
+      setOverflow(available > 0 && minWidth > available);
+      list.querySelector('[aria-selected="true"]')?.parentElement
+        ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    measure();
+    return () => observer.disconnect();
+  }, [tabs.length]);
+  const getTitle = (tab: BrowserTabInfo) => tab.url === 'about:blank'
+    ? t('browser.tabs.untitled')
+    : tab.title.trim() || tab.url.trim() || t('browser.tabs.untitled');
+  const prefixes = new Map<string, number>();
+  const occurrences = new Map<string, number>();
+  const parts = (label: string) => label.split(/\s+[·|–—-]\s+/);
+  const order = tabs.map(tab => tab.tabId).join('|');
+  for (const tab of tabs) {
+    const key = getTitle(tab).slice(0, 5);
+    for (const part of new Set(parts(getTitle(tab)))) {
+      occurrences.set(part, (occurrences.get(part) ?? 0) + 1);
+    }
+    prefixes.set(key, (prefixes.get(key) ?? 0) + 1);
+  }
   useLayoutEffect(() => {
     listRef.current?.querySelector('[aria-selected="true"]')?.parentElement
       ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [activeTabId, tabs.length]);
+  }, [activeTabId, order, overflow]);
   if (tabs.length === 0) return null;
 
   return (
@@ -537,13 +573,15 @@ const TabStrip: React.FC<{
       aria-label={t('browser.tabs.list')}
       data-wb-browser-tab-strip
     >
-      <div className="wb-browser-tab-list" ref={listRef}>
+      <div className="wb-browser-tab-list" ref={listRef} data-overflow={overflow}>
         {tabs.map((tab, index) => {
           const isActiveTab = activeTabId ? tab.tabId === activeTabId : tab.active;
           const isSharedTab = Boolean(sharedTabId && tab.tabId === sharedTabId);
-          const label = tab.url === 'about:blank'
-            ? t('browser.tabs.untitled')
-            : tab.title.trim() || tab.url.trim() || t('browser.tabs.untitled');
+          const label = getTitle(tab);
+          const sameStart = (prefixes.get(label.slice(0, 5)) ?? 0) > 1;
+          const caption = sameStart
+            ? parts(label).reverse().find(part => part.length <= 12 && occurrences.get(part) === 1) ?? label
+            : label;
           const closeLabel = `${t('browser.closeTab')} · ${label}`;
           return (
             <div
@@ -560,6 +598,7 @@ const TabStrip: React.FC<{
                 role="tab"
                 aria-selected={isActiveTab}
                 title={label}
+                aria-label={label}
                 tabIndex={isActiveTab ? 0 : -1}
                 onKeyDown={(event) => {
                   if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
@@ -583,7 +622,7 @@ const TabStrip: React.FC<{
                 onClick={() => onSelectTab(tab.tabId)}
               >
                 <TabFavicon url={tab.faviconUrl} loading={tab.loading} />
-                <span className="min-w-0 truncate">{label}</span>
+                <span className="min-w-0 truncate" dir={sameStart && caption === label ? "rtl" : "auto"}><bdi>{caption}</bdi></span>
                 {isSharedTab ? (
                   <LinkSimple
                     size={12}
@@ -610,6 +649,29 @@ const TabStrip: React.FC<{
           );
         })}
       </div>
+      {overflow && (
+        <AppMenu open={menuOpen} onOpenChange={setMenuOpen}>
+          <AppMenuTrigger asChild>
+            <DsButton ref={allTabsRef} size="sm" variant="ghost" className="wb-browser-all-tabs"
+              data-testid="wb-browser-all-tabs" aria-label={t('browser.allTabs')}
+              onPointerDown={inTitlebar ? event => event.stopPropagation() : undefined}>
+              {tabs.length}<CaretDown size={12} aria-hidden />
+            </DsButton>
+          </AppMenuTrigger>
+          <AppMenuContent align="end">
+            {tabs.map(tab => {
+              let site = '';
+              try { site = new URL(tab.url).host; } catch { /* empty tab */ }
+              return <AppMenuItem key={tab.tabId} checked={tab.tabId === activeTabId}
+                onClick={() => onSelectTab(tab.tabId)}>
+                <span className="wb-browser-tab-summary">{getTitle(tab)}
+                  <small>{site}{tab.tabId === sharedTabId ? ' · ' + t('browser.sharedTabMarker') : ''}</small>
+                </span>
+              </AppMenuItem>;
+            })}
+          </AppMenuContent>
+        </AppMenu>
+      )}
       <DsButton
         variant="ghost"
         size="sm"
@@ -784,6 +846,7 @@ const RemoteScreencastViewport: React.FC<{
     [],
   );
 
+  const dragStart = useRef<{ x: number; y: number } | null>(null);
   const handlePointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       event.preventDefault();
@@ -806,6 +869,7 @@ const RemoteScreencastViewport: React.FC<{
       if (controlMode === 'agent') {
         onAutoTakeOver?.();
       }
+      dragStart.current = event.button === 0 ? coords : null;
       onRemoteInput({
         type: 'mousePressed',
         x: coords.x,
@@ -831,6 +895,7 @@ const RemoteScreencastViewport: React.FC<{
         x: coords.x,
         y: coords.y,
         ...(event.buttons ? { buttons: event.buttons } : {}),
+        ...(dragStart.current && (event.buttons & 1) ? { button: 'left' as const } : {}),
         modifiers: eventModifiers(event),
       });
     },
@@ -840,7 +905,13 @@ const RemoteScreencastViewport: React.FC<{
   const handlePointerUp = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       const coords = mapPointerCoords(event.clientX, event.clientY);
+      const origin = dragStart.current;
+      dragStart.current = null;
       if (!coords) return;
+      // A short or slow-network drag can end between throttled move frames.
+      if (event.button === 0 && origin && Math.hypot(coords.x - origin.x, coords.y - origin.y) > 3) {
+        onRemoteInput({ type: 'mouseMoved', ...coords, button: 'left', buttons: 1, modifiers: eventModifiers(event) });
+      }
       onRemoteInput({
         type: 'mouseReleased',
         x: coords.x,
@@ -1791,6 +1862,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   const dismissLocalOriginPrompt = useBrowserSessionStore((s) => s.dismissLocalOriginPrompt);
   const activeVideo = useBrowserSessionStore((s) => s.activeVideo);
   const setActiveVideo = useBrowserSessionStore((s) => s.setActiveVideo);
+  const documentRevision = useBrowserSessionStore(s => s.documentRevision);
   const pendingAnchorReveal = useBrowserSessionStore((s) => s.pendingAnchorReveal);
   const setPendingAnchorReveal = useBrowserSessionStore((s) => s.setPendingAnchorReveal);
   const cachedSurfaceSnapshotUrl = useBrowserSessionStore((s) => s.cachedSurfaceSnapshotUrl);
@@ -2574,6 +2646,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       if (parsed.action === 'save_to_note') {
         void saveBrowserExcerptAsNote({
           selectionText: parsed.selectionText,
+          highlightUrl: parsed.highlightUrl,
           semanticMarkdown: parsed.semanticMarkdown,
           rawTexList: parsed.rawTexList,
           pageUrl,
@@ -2585,6 +2658,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       if (parsed.action === 'create_flashcard') {
         void createBrowserFlashcardAndEnqueue({
           selectionText: parsed.selectionText,
+          highlightUrl: parsed.highlightUrl,
           semanticMarkdown: parsed.semanticMarkdown,
           rawTexList: parsed.rawTexList,
           pageUrl,
@@ -2821,10 +2895,16 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   const tRef = useRef(t);
   tRef.current = t;
 
+  const sourceHint = pendingAnchorReveal?.mode === 'webpage' ? pendingAnchorReveal : null;
+  const onSourcePage = sourceHint && sourcePage(session.currentUrl) === sourcePage(sourceHint.url);
+  useEffect(() => {
+    if (sourceHint && !onSourcePage && !session.loading) setPendingAnchorReveal(null);
+  }, [sourceHint, onSourcePage, session.loading, setPendingAnchorReveal]);
+
   // 冷启动或新开课页完成加载后，受控探测重试网课秒级 seek（成功后才清锚点，超时无视频如实提示）
   useEffect(() => {
     if (
-      !pendingAnchorReveal ||
+      !pendingAnchorReveal || pendingAnchorReveal.mode !== 'video' ||
       !session.sessionId ||
       session.loading ||
       typeof browserApi.videoControl !== 'function'
@@ -2843,7 +2923,7 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
       }
       return undefined;
     }
-    if (pendingAnchorReveal.mode !== 'video' || pendingAnchorReveal.timeSec === undefined) {
+    if (pendingAnchorReveal.timeSec === undefined) {
       setPendingAnchorReveal(null);
       return undefined;
     }
@@ -3065,13 +3145,42 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     });
   }, [session]);
 
+  // The host verifies a press before dispatch. Keep drag moves and release
+  // behind that check, discard rejected gestures and never replay on a new tab.
+  const pointerSequence = useRef<{
+    pending: Promise<boolean>;
+    isCurrent: () => boolean;
+  } | null>(null);
   const handleRemoteInput = useCallback(
     (event: BrowserRemoteInputEvent) => {
+      if (event.type === 'mousePressed') {
+        const { sessionId, activeTabId, currentUrl } = session;
+        const generation = pageGeneration.current;
+        pointerSequence.current = {
+          pending: session.sendRemoteInput(event).then(() => true, () => false),
+          isCurrent: () => {
+            const live = useBrowserSessionStore.getState();
+            return generation === pageGeneration.current && live.sessionId === sessionId &&
+              live.activeTabId === activeTabId && live.currentUrl === currentUrl &&
+              live.documentRevision === documentRevision;
+          },
+        };
+        return;
+      }
+      const gesture = pointerSequence.current;
+      if (gesture && (event.type === 'mouseMoved' || event.type === 'mouseReleased')) {
+        gesture.pending = gesture.pending.then(async allowed => {
+          if (!allowed || !gesture.isCurrent()) return false;
+          return session.sendRemoteInput(event).then(() => true, () => false);
+        });
+        if (event.type === 'mouseReleased') pointerSequence.current = null;
+        return;
+      }
       void session.sendRemoteInput(event).catch(() => {
         // Remote input errors are non-fatal; session state remains authoritative.
       });
     },
-    [session],
+    [session, documentRevision],
   );
 
   const handleRemoteFrameAck = useCallback(
@@ -3135,6 +3244,18 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     void refreshTabs();
   }, [refreshTabs, session.sessionId, session.currentUrl, session.title]);
 
+  // Chromium can publish a provisional URL as the tab title before the
+  // document's title reaches the target list. Recheck that metadata once.
+  const provisionalTitle = hostMode === 'remote' && !session.loading && session.tabs.some(tab =>
+    tab.tabId === session.activeTabId && Boolean(sourcePage(tab.url)) &&
+    (!tab.title.trim() || tab.title.trim() === tab.url || tab.title.trim() === tab.url.replace(/^https?:\/\//i, '')),
+  );
+  useEffect(() => {
+    if (!provisionalTitle || !session.sessionId || !isVisible || gatesDisabled) return;
+    const timer = setTimeout(() => void refreshTabs(), 600);
+    return () => clearTimeout(timer);
+  }, [provisionalTitle, session.sessionId, session.activeTabId, session.currentUrl, isVisible, gatesDisabled, refreshTabs]);
+
   const visibleTabs = !gatesDisabled && session.sessionId ? session.tabs : [];
   const sharedTabId = session.sharedTab?.kind === 'user_tab' ? session.sharedTab.tabId : null;
 
@@ -3194,6 +3315,11 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         <div className="wb-browser-toolbar-actions">
           {!gatesDisabled ? (
             <>
+              {hostMode === 'remote' && session.sessionId && session.controlMode === 'user' &&
+                !session.loading && Boolean(sourcePage(session.currentUrl)) && (
+                  <RemoteExcerptMenu key={session.sessionId + ':' + session.activeTabId + ':' + session.currentUrl + ':' + documentRevision}
+                    sessionId={session.sessionId} pageUrl={session.currentUrl} />
+                )}
               <DsButton
                 variant="ghost"
                 size="sm"
@@ -3320,6 +3446,18 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
           <ToolbarControlStatus controlMode={session.controlMode} onTakeOver={handleTakeOver} />
         </div>
       </div>
+      {sourceHint && onSourcePage && !gatesDisabled && (
+        <div className="wb-browser-source-hint" role="status" data-testid="wb-browser-source-hint">
+          <div className="min-w-0">
+            <strong>{sourceHint.highlightUrl ? t('browser.locateHint') : t('browser.pageOnlyHint')}</strong>
+            {sourceHint.quote && <div title={sourceHint.quote}>{sourceHint.quote}</div>}
+          </div>
+          <DsButton size="sm" variant="ghost" iconOnly aria-label={t('browser.dismissError')}
+            onClick={() => setPendingAnchorReveal(null)}>
+            <X size={14} aria-hidden />
+          </DsButton>
+        </div>
+      )}
       {!gatesDisabled && session.sessionId && activeVideo?.hasVideo ? (
         <div
           className="wb-browser-video-bar"
@@ -3417,7 +3555,9 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         </div>
       ) : !gatesDisabled &&
         session.sessionId &&
-        session.pendingHandoff !== null ? (
+        session.pendingHandoff !== null &&
+        (session.pendingHandoff.chatSessionId || session.pendingHandoff.toolCallId ||
+          session.pendingHandoff.reason === 'password_blocked') ? (
         <div
           className="wb-browser-handback"
           role="region"

@@ -26,6 +26,7 @@ import type {
 } from '../api.ts';
 import type { BridgeError, JsonValue } from './command-result.ts';
 import { isBlockedExecutableFilename } from './download-runtime.ts';
+import { READ_VISIBLE_SELECTION } from './visible-selection.ts';
 import { MAX_BROWSER_DOWNLOAD_BYTES } from './service.ts';
 
 export interface BrowserScreencastFrame {
@@ -1309,14 +1310,31 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     return { ok: true, ref, x, y };
   }
 
+  // DOM.getNodeForLocation uses CSS page coordinates. The input protocol and
+  // elementFromPoint use viewport coordinates. Inspect the *same* point after
+  // scrolling. Missing geometry is not permission to dispatch a click.
+  private async nodeAtViewportPoint(x: number, y: number) {
+    type Viewport = { pageX?: number; pageY?: number; scale?: number };
+    const metrics = await this.sendSessionCdp<{ cssVisualViewport?: Viewport; cssLayoutViewport?: Viewport }>(
+      'Page.getLayoutMetrics', {},
+    );
+    const viewport = metrics.cssVisualViewport ?? metrics.cssLayoutViewport;
+    const dx = viewport?.pageX;
+    const dy = viewport?.pageY;
+    if (typeof dx !== 'number' || !Number.isFinite(dx) || typeof dy !== 'number' || !Number.isFinite(dy) ||
+        (viewport?.scale !== undefined && viewport.scale !== 1)) {
+      throw new Error('unable to map the visible viewport to page coordinates');
+    }
+    return this.sendSessionCdp<{ backendNodeId?: number; nodeId?: number; frameId?: string }>('DOM.getNodeForLocation', {
+      x: Math.round(x + dx), y: Math.round(y + dy),
+      includeUserAgentShadowDOM: true, ignorePointerEventsNone: false,
+    });
+  }
+
   private async assertNotOccludedAt(ref: string, targetBackendNodeId: number, x: number, y: number): Promise<void> {
     let hitBackendId: number | null = null;
     try {
-      const located = await this.sendSessionCdp<{ backendNodeId?: number }>('DOM.getNodeForLocation', {
-        x: Math.round(x),
-        y: Math.round(y),
-        includeUserAgentShadowDOM: true,
-      });
+      const located = await this.nodeAtViewportPoint(x, y);
       if (typeof located.backendNodeId === 'number') {
         hitBackendId = located.backendNodeId;
       }
@@ -1384,18 +1402,17 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
   }
 
   private async assertCoordinateNotPasswordOrOtp(x: number, y: number): Promise<void> {
+    const session = this.activeSessionId;
+    const epoch = this.snapshotEpoch;
     const rx = Math.round(x);
     const ry = Math.round(y);
     let hitBackendId: number | null = null;
     try {
-      const located = await this.sendSessionCdp<{ backendNodeId?: number }>('DOM.getNodeForLocation', {
-        x: rx,
-        y: ry,
-        includeUserAgentShadowDOM: true,
-      });
-      if (typeof located.backendNodeId === 'number') {
-        hitBackendId = located.backendNodeId;
+      const located = await this.nodeAtViewportPoint(rx, ry);
+      if (typeof located.backendNodeId !== 'number' || located.backendNodeId <= 0) {
+        throw new Error('no node at the visible point');
       }
+      hitBackendId = located.backendNodeId;
     } catch (error) {
       this.log('warn', `[remote-cdp] DOM.getNodeForLocation failed (fail-closed): ${String(error)}`);
       throw makeBridgeError(
@@ -1523,6 +1540,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         'failed to verify click coordinate is not a password or OTP field (fail-closed)',
         { reason: 'password_check_failed', takeoverRequired: true, x: rx, y: ry },
       );
+    }
+    if (!this.present || this.activeSessionId !== session || this.snapshotEpoch !== epoch) {
+      throw makeBridgeError('BLOCKED', 'page changed while checking the input target', { x: rx, y: ry });
     }
     if (pageHit?.sensitive === true) {
       throw makeBridgeError(
@@ -2505,8 +2525,26 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     maxChars?: number;
     startIndex?: number;
     mode?: BrowserExtractContentMode;
+    selectionOnly?: boolean;
   }): Promise<JsonValue> {
     this.ensureSessionReady();
+    if (options?.selectionOnly === true) {
+      const sid = this.activeSessionId;
+      const epoch = this.snapshotEpoch;
+      const tab = this.activeTargetId;
+      const sameTab = () => this.present && sid === this.activeSessionId && tab === this.activeTargetId && epoch === this.snapshotEpoch;
+      const tree = await this.sendSessionCdp<{ frameTree?: { frame?: { id?: string } } }>('Page.getFrameTree', {});
+      const frameId = tree.frameTree?.frame?.id;
+      if (!frameId || !sameTab()) return null;
+      const world = await this.sendSessionCdp<{ executionContextId?: number }>('Page.createIsolatedWorld', {
+        frameId, worldName: 'deepstudent-user-selection',
+      });
+      if (!world.executionContextId || !sameTab()) return null;
+      const result = await this.sendSessionCdp<{ result?: { value?: JsonValue } }>('Runtime.evaluate', {
+        contextId: world.executionContextId, expression: READ_VISIBLE_SELECTION, returnByValue: true,
+      });
+      return sameTab() ? result.result?.value ?? null : null;
+    }
     const mode: BrowserExtractContentMode = options?.mode ?? 'article';
     const extracted = await this.evalValue<{
       url?: string;
@@ -3016,15 +3054,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
     const roundedX = Math.round(x);
     const roundedY = Math.round(y);
-    const located = await this.sendSessionCdp<{ backendNodeId?: number; nodeId?: number; frameId?: string }>(
-      'DOM.getNodeForLocation',
-      {
-        x: roundedX,
-        y: roundedY,
-        includeUserAgentShadowDOM: true,
-        ignorePointerEventsNone: false,
-      },
-    );
+    const located = await this.nodeAtViewportPoint(roundedX, roundedY);
     const backendDOMNodeId = located?.backendNodeId;
     if (typeof backendDOMNodeId !== 'number' || backendDOMNodeId <= 0) {
       return { found: false, x: roundedX, y: roundedY };
@@ -3175,6 +3205,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     await this.attachTarget(created.targetId);
     await this.sendCdp('Target.activateTarget', { targetId: created.targetId });
     this.activeTargetId = created.targetId;
+    await this.applyViewportMetrics(this.viewportWidth, this.viewportHeight);
     const trimmedUrl = url.trim();
     if (trimmedUrl !== '' && trimmedUrl.toLowerCase() !== 'about:blank') {
       this.allowHostInitiatedNavigation(this.activeSessionId ?? undefined, url);
@@ -3201,6 +3232,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     await this.sendCdp('Target.activateTarget', { targetId: tabId });
     await this.attachTarget(tabId);
     this.activeTargetId = tabId;
+    await this.applyViewportMetrics(this.viewportWidth, this.viewportHeight);
     this.refMap.clear();
     this.lastSnapshotText = null;
     this.inflightRequests.clear();
@@ -3317,13 +3349,27 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.screencastListener = onFrame;
     this.screencastFormat = options?.format ?? 'jpeg';
     this.screencastOptions = options ? { ...options } : {};
-    await this.sendSessionCdp('Page.startScreencast', {
+    const target = this.activeTargetId;
+    const session = this.activeSessionId;
+    const start = () => this.sendSessionCdp('Page.startScreencast', {
       format: this.screencastFormat,
-      quality: this.screencastOptions.quality ?? 60,
-      maxWidth: this.screencastOptions.maxWidth ?? this.viewportWidth,
-      maxHeight: this.screencastOptions.maxHeight ?? this.viewportHeight,
+      quality: options?.quality ?? 60,
+      maxWidth: options?.maxWidth ?? this.viewportWidth,
+      maxHeight: options?.maxHeight ?? this.viewportHeight,
       everyNthFrame: 1,
     });
+    try {
+      await start();
+    } catch (error) {
+      // Navigating away from a new blank tab can deactivate its first renderer.
+      // Only reactivate a managed tab while it is still the requested surface.
+      const current = () => this.activeTargetId === target && this.activeSessionId === session &&
+        this.screencastListener === onFrame;
+      if (!target || !current() || !this.managedPageTargets.has(target) ||
+          !String(error).includes('Not attached to an active page')) throw error;
+      await this.sendCdp('Target.activateTarget', { targetId: target });
+      if (current()) await start();
+    }
   }
 
   async stopScreencast(): Promise<void> {
@@ -3346,17 +3392,12 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         this.log('debug', `[remote-cdp] stopScreencast on previous tab ignored: ${String(error)}`);
       }
     }
-    if (nextSessionId !== null && nextSessionId !== previousSessionId) {
+    if (nextSessionId !== null && nextSessionId !== previousSessionId &&
+        this.activeSessionId === nextSessionId && this.screencastListener) {
       try {
-        await this.sendCdp('Page.startScreencast', {
-          format: this.screencastFormat,
-          quality: this.screencastOptions?.quality ?? 60,
-          maxWidth: this.screencastOptions?.maxWidth ?? this.viewportWidth,
-          maxHeight: this.screencastOptions?.maxHeight ?? this.viewportHeight,
-          everyNthFrame: 1,
-        }, nextSessionId);
+        await this.startScreencast(this.screencastListener, this.screencastOptions ?? undefined);
       } catch (error) {
-        this.log('debug', `[remote-cdp] startScreencast on switched tab failed: ${String(error)}`);
+        this.log('warn', `[remote-cdp] startScreencast on switched tab failed: ${String(error)}`);
       }
     }
   }
@@ -3887,6 +3928,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         }
         if (isOtherTabSession) break;
         if (frame && !frame.parentId && typeof frame.url === 'string') {
+          // A renderer-initiated refresh can commit a new document at
+          // exactly the same URL, independent of our own navigation commands.
+          this.snapshotEpoch += 1;
           this.currentUrl = frame.url;
           this.refMap.clear();
           this.subscriber?.pageFinished(frame.url);

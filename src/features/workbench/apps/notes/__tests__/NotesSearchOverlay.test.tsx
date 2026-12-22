@@ -53,7 +53,7 @@ describe('NotesSearchOverlay', () => {
     expect(second).toHaveFocus();
     fireEvent.click(second);
     expect(open).toHaveBeenCalledWith(hit, { mode: 'full-text', query: 'a.b',
-      match: { index: 1, before: 'second ', after: ' here' } });
+      match: { index: 1, rendered: true, before: 'second ', after: ' here' } });
   });
 
   it('drops late preview responses after changing query and leaves ordinary opening available on error', async () => {
@@ -155,7 +155,7 @@ describe('NotesSearchOverlay', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show matches in this note' }));
     fireEvent.click(await screen.findByRole('button', { name: /Second.*Algebra/ }), { ctrlKey: true });
     expect(open).toHaveBeenCalledWith(match, { mode: 'full-text', query: 'Algebra', newTab: true,
-      match: { index: 1, before: 'Second ', after: '!' } });
+      match: { index: 1, rendered: true, before: 'Second ', after: '!' } });
   });
 
   it('retains a selected body hit when loading more titles inserts rows above it', async () => {

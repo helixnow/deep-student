@@ -20,6 +20,7 @@ import {
   MagnifyingGlass,
   X,
 } from '@phosphor-icons/react';
+import { splitFilenameForMiddleEllipsis } from '@/utils/splitFilenameForMiddleEllipsis';
 import { renderHighlightedText } from '@/shared/renderHighlightedText';
 import { DsButton } from '@/components/ui/DsButton';
 import { useImeSafeControlledValue } from '@/components/ui/shad/useImeSafeControlledValue';
@@ -673,6 +674,8 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
 
   const renderResultRow = (item: GlobalSearchItem, index: number) => {
     const active = index === activeIndex;
+    const resourceTitle = item.kind === 'dstu' && !item.id.startsWith('dstu:flashcard:')
+      ? splitFilenameForMiddleEllipsis(item.title) : null;
     const typeId = item.kind === 'app' ? item.id.replace(/^app:/, '') : null;
     return (
       <li key={item.id} role="presentation">
@@ -686,7 +689,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
           data-wb-apps-active={active || undefined}
           data-wb-apps-kind={item.kind}
           aria-selected={active}
-          aria-label={item.kind === 'chat' ? [item.title, item.subtitle].filter(Boolean).join(' ') : undefined}
+          aria-label={item.kind === 'chat' || resourceTitle ? [item.title, item.subtitle].filter(Boolean).join(' ') : undefined}
           onClick={() => activateItem(item)}
           onFocus={() => setSelectedId(item.id)}
           onMouseMove={() => {
@@ -709,7 +712,12 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
             <span className="wb-apps-item-name">{item.title}</span>
           ) : (
             <span className="wb-apps-command-text">
-              <span className="wb-apps-item-name">{item.title}</span>
+              {resourceTitle ? (
+                <span className="wb-apps-item-name !flex min-w-0 items-baseline" title={item.title}>
+                  <span className="min-w-0 truncate">{resourceTitle.head}</span>
+                  <span className="shrink-0 whitespace-pre" data-search-title-tail>{resourceTitle.tail}</span>
+                </span>
+              ) : <span className="wb-apps-item-name">{item.title}</span>}
               {item.subtitle && (
                 <span className="wb-apps-command-desc">
                   {item.kind === 'chat' ? renderHighlightedText(item.subtitle, query) : item.subtitle}

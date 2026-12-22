@@ -108,6 +108,7 @@ export interface BrowserPendingAnchorReveal {
   mode: 'video' | 'webpage';
   url: string;
   highlightUrl?: string;
+  quote?: string;
   timeSec?: number;
   createdAt: number;
 }
@@ -163,6 +164,7 @@ export interface BrowserContextMenuLearningPayload {
   action: BrowserContextMenuLearningAction;
   selectionText: string;
   semanticMarkdown?: string;
+  highlightUrl?: string;
   rawTexList?: string[];
   codeBlocks?: string[];
   nodeSummary?: string | null;
@@ -360,6 +362,8 @@ export interface BrowserSessionSnapshot {
 }
 
 export interface BrowserSessionState extends BrowserSessionSnapshot {
+  /** Client-side invalidation counter, including same-address document commits. */
+  documentRevision?: number;
   /** content 窗是否视为可见（TS 侧协调；真源仍在 Rust 窗生命周期） */
   contentVisible: boolean;
   /** 地址栏草稿（仅 UI；提交后走 navigate） */

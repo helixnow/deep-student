@@ -239,6 +239,12 @@ describe('browser controlModeSync R2-10', () => {
     });
   });
 
+  it('invalidates a delayed selection when a new document commits at the same URL', () => {
+    const state = useBrowserSessionStore.getState();
+    __applyNavigatedPayloadForTest({ sessionId: 'sess-br-1', url: state.currentUrl, loading: false });
+    expect(useBrowserSessionStore.getState().documentRevision).toBe((state.documentRevision ?? 0) + 1);
+  });
+
   it('screencast-frame 事件更新最新远程画面帧', () => {
     __applyScreencastFramePayloadForTest({
       data: '/9j/4AAQSkZJRg==',

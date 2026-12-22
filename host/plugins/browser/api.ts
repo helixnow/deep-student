@@ -141,7 +141,7 @@ export interface BrowserSurfaceHost {
   pressKey?(key: string, modifiers?: string[]): Promise<JsonValue>;
   selectOption?(ref: string, values: string[]): Promise<JsonValue>;
   waitFor?(options: BrowserWaitOptions): Promise<JsonValue>;
-  extractContent?(options?: { maxChars?: number; startIndex?: number }): Promise<JsonValue>;
+  extractContent?(options?: { maxChars?: number; startIndex?: number; selectionOnly?: boolean }): Promise<JsonValue>;
   listTabs?(): Promise<BrowserTabInfo[]>;
   newTab?(url: string): Promise<BrowserTabInfo>;
   switchTab?(tabId: string): Promise<BrowserTabInfo>;
@@ -204,7 +204,7 @@ export interface BrowserService {
   pressKey?(sessionId: string, key: string, modifiers?: string[]): Promise<JsonValue>;
   selectOption?(sessionId: string, ref: string, values: string[]): Promise<JsonValue>;
   waitFor?(sessionId: string, options: BrowserWaitOptions): Promise<JsonValue>;
-  extractContent?(sessionId: string, options?: { maxChars?: number; startIndex?: number }): Promise<JsonValue>;
+  extractContent?(sessionId: string, options?: { maxChars?: number; startIndex?: number; selectionOnly?: boolean }): Promise<JsonValue>;
   listTabs?(sessionId: string): Promise<BrowserTabInfo[]>;
   newTab?(sessionId: string, url: string, fromAgent?: boolean): Promise<BrowserTabInfo>;
   switchTab?(sessionId: string, tabId: string): Promise<BrowserTabInfo>;

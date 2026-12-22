@@ -153,6 +153,42 @@ describe('browserStudyActions Wave 3 real study closures', () => {
     useBrowserSessionStore.getState().reset();
   });
 
+  it('keeps separate host deduplication scopes for two distinct source passages', async () => {
+    for (const prefix of ['乙组', '乙组', '甲组']) {
+      await createBrowserFlashcardAndEnqueue({
+        selectionText: '同一句', pageUrl: 'https://example.org/lesson', prefix, suffix: '记录数据。',
+      });
+    }
+    const [first, retry, second] = mocks.saveAnkiCards.mock.calls.map(args => args[0]);
+    expect(first.documentId).toBe(retry.documentId);
+    expect(first.cards[0].id).toBe(retry.cards[0].id);
+    expect(first.documentId).not.toBe(second.documentId);
+    expect(first.cards[0].fields.SourceUrl).not.toBe(second.cards[0].fields.SourceUrl);
+  });
+
+  it('keeps a preformatted example intact and honors page-only captures', async () => {
+    const semanticMarkdown = '```\nfor v in values:\n    print(v)\n```';
+    const pageUrl = 'https://example.org/lesson';
+    await createBrowserFlashcardAndEnqueue({ pageUrl, semanticMarkdown, pageOnly: true });
+    const saved = mocks.saveAnkiCards.mock.calls[0][0].cards[0];
+    expect(saved.back).toBe(semanticMarkdown);
+    expect(saved.fields.SourceUrl).toBe(pageUrl);
+    await saveBrowserExcerptAsNote({ pageUrl, semanticMarkdown, pageOnly: true });
+    expect(mocks.saveTextAsNoteAndNotify.mock.calls[0][0].content).toContain(semanticMarkdown);
+  });
+
+  it('saves a long excerpt even when text fragments exceed the locator budget', async () => {
+    const input = { selectionText: '热'.repeat(54), pageUrl: 'https://example.com/test-page.html' };
+    expect(await saveBrowserExcerptAsNote(input)).toMatchObject({ ok: true });
+    const content = mocks.saveTextAsNoteAndNotify.mock.calls[0][0].content;
+    expect(content).toContain(input.selectionText);
+    expect(content).toContain('[打开原网页](' + input.pageUrl + ')');
+    expect(await createBrowserFlashcardAndEnqueue(input)).toMatchObject({ ok: true });
+    const card = mocks.saveAnkiCards.mock.calls[0][0].cards[0];
+    expect(card.back).toBe(input.selectionText);
+    expect(card.fields.SourceUrl).toBe(input.pageUrl);
+  });
+
   it('persists note screenshots via NotesAPI.saveAsset into notes_assets/... and escapes bracketed titles (P1-4)', async () => {
     expect(escapeMarkdownLinkLabel('[2401.12345] Attention\nIs All You Need')).toBe(
       '\\[2401.12345\\] Attention Is All You Need',
@@ -210,6 +246,7 @@ describe('browserStudyActions Wave 3 real study closures', () => {
 
     expect(res).toEqual({ ok: true, cardIds: ['anki_card_88'] });
     expect(mocks.saveAnkiCards).toHaveBeenCalledTimes(1);
+    expect(mocks.saveAnkiCards.mock.calls[0][0].options.max_cards_per_mistake).toBe(1);
     const savedCard = mocks.saveAnkiCards.mock.calls[0][0].cards[0];
     expect(savedCard.images).toEqual(['vfs://img_asset_101']);
     expect(savedCard.fields._source_origin).toBe('browser_capture');

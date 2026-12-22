@@ -4,7 +4,7 @@ import { persist } from 'zustand/middleware';
 import { useSyncExternalStore } from 'react';
 import type { DstuNode, DstuNodeType, DstuListOptions } from '@/dstu/types';
 import { dstu } from '@/dstu/api';
-import { searchExcerpt } from '@/shared/notes/searchExcerpt';
+import { bindSearchQuery } from '@/dstu/searchLocations';
 import { folderApi, trashApi } from '@/dstu';
 import type { BreadcrumbItem as BackendBreadcrumbItem } from '@/dstu/api/folderApi';
 import { reportError, VfsErrorCode, type VfsError } from '@/shared/result';
@@ -117,6 +117,8 @@ export function areFinderItemsEquivalent(a: DstuNode[], b: DstuNode[]): boolean 
       left.resourceHash !== right.resourceHash ||
       left.sourceId !== right.sourceId ||
       left.metadata?.snippet !== right.metadata?.snippet ||
+      left.metadata?.moreLocations !== right.metadata?.moreLocations ||
+      JSON.stringify(left.metadata?.searchLocations) !== JSON.stringify(right.metadata?.searchLocations) ||
       left.metadata?.snippetQuery !== right.metadata?.snippetQuery ||
       left.metadata?.matchSource !== right.metadata?.matchSource ||
       left.metadata?.isMemory !== right.metadata?.isMemory ||
@@ -945,10 +947,7 @@ export function createFinderStore(bucketId: string) {
           // 过滤记忆/VFS 内部系统保留文件（如 __memory_hard_rules__ / __learner_profile__ / __system__ / __cat_path:...__）
           // Bind the query to its result, not the live input during debounce.
           const visibleSearchItems = result.value.filter((item) => !isInternalMemoryVfsNode(item))
-            .map((item) => item.type === 'note' && item.metadata?.matchSource !== 'index'
-              && searchExcerpt(item.metadata?.snippet, searchQuery)
-              ? { ...item, metadata: { ...item.metadata, snippetQuery: searchQuery } }
-              : item);
+            .map((item) => bindSearchQuery(item, searchQuery));
           // type / size 会在后端查询参数中降级为 name，且 recent / trash
           // 也不保证返回当前排序；所有搜索结果统一在前端按 Finder 规则重排。
           const sortedItems = sortItems(visibleSearchItems, sortBy, sortOrder);

@@ -254,3 +254,31 @@ export function applyActiveSearchMarkInViewport(
   });
   return matchedNodes[0] ?? null;
 }
+
+/** Verify both the page and its short context. Page numbers alone can become stale. */
+export function findLibraryPdfHit(
+  hits: ReadonlyArray<{ pageIndex: number; text: string; offset: number }>,
+  target: { page: number; query: string; snippet: string },
+): number {
+  const query = target.query.trim().toLowerCase();
+  if (!query) return -1;
+  const excerpt = normalizePdfLigatures(target.snippet).toLowerCase();
+  const at = excerpt.indexOf(query);
+  if (at < 0) return -1;
+  const fold = (text: string) => text.toLowerCase().replace(/\s/g, '');
+  const left = fold(excerpt.slice(0, at).replace(/^…/, ''));
+  const right = fold(excerpt.slice(at + query.length).replace(/…$/, ''));
+  const needle = fold(query);
+  // Nearby words can be identical in separate exercises. Verify the full
+  // indexed excerpt and leave an ambiguous location to the document search.
+  let found = -1;
+  for (const [index, { pageIndex, text, offset }] of hits.entries()) {
+    const end = offset + query.length;
+    if (pageIndex !== target.page || fold(text.slice(offset, end)) !== needle ||
+        !fold(text.slice(Math.max(0, offset - 512), offset)).endsWith(left) ||
+        !fold(text.slice(end, end + 512)).startsWith(right)) continue;
+    if (found !== -1) return -1;
+    found = index;
+  }
+  return found;
+}

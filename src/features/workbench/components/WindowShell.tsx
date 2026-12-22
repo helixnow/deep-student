@@ -73,6 +73,7 @@ import { WindowTitleBar, TITLEBAR_HEIGHT } from './WindowTitleBar';
 import { WindowResizeHandles, type ResizeDirection } from './WindowResizeHandles';
 import { WindowBody } from './WindowBody';
 import { TILE_SETTLE_DURATION_MS } from './SnapPreview';
+import { TILE_ZONE_I18N_KEY } from './tileZoneLabels';
 import type { TileMenuAction } from './TileMenuPopover';
 import { shouldNotifyAgentUserInput } from '../agent/inputProbe';
 import { useWindowPresence } from '../agent/presenceStore';
@@ -98,18 +99,6 @@ const RESTORE_SETTLE_MS = TILE_SETTLE_DURATION_MS;
  * - 光标全屏盾、scheduler hint 刷新仍延后（hint 会唤醒全部 WindowBody React 树）。
  * - scheduler 使用明确 begin/end，不得恢复定时续期。
  */
-
-/** 与 useWorkbenchShortcuts TILE_ZONE_I18N_KEY 对齐（windowTiled 公告 zone） */
-const TILE_ZONE_I18N_KEY: Partial<Record<DisplayMode, string>> = {
-  'tiled-left': 'tile.zone.left',
-  'tiled-right': 'tile.zone.right',
-  'tiled-tl': 'tile.zone.topLeft',
-  'tiled-tr': 'tile.zone.topRight',
-  'tiled-bl': 'tile.zone.bottomLeft',
-  'tiled-br': 'tile.zone.bottomRight',
-  'tiled-top': 'tile.zone.top',
-  'tiled-bottom': 'tile.zone.bottom',
-};
 
 function cursorForResizeEdge(dir: ResizeDirection): WorkbenchCursorKind {
   switch (dir) {
@@ -356,6 +345,8 @@ export interface WindowShellProps {
   windowId: string;
   /** 平铺间距 px（设置项由 P11 接线；0 = 关闭 margins），默认 8 */
   tileMargin?: number;
+  /** One full-width surface without mutating the stored desktop layout. */
+  compact?: boolean;
   /** 拖动中吸附区变化（Desktop 层渲染 SnapPreview，P11 接线） */
   onSnapZoneChange?: (windowId: string, zone: SnapZone) => void;
   /** 指针引擎注入（默认内置实现；P11 接入 P2 useWindowPointer 适配器） */
@@ -378,6 +369,7 @@ interface RestoreAnimationSession {
 const WindowShellImpl: React.FC<WindowShellProps> = ({
   windowId,
   tileMargin = DEFAULT_TILE_MARGIN,
+  compact = false,
   onSnapZoneChange,
   usePointer,
   children,
@@ -397,6 +389,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
   );
   // 后台窗口被更高层级的最大化窗口完全覆盖时，从无障碍树与键盘 Tab 链摘除（平铺/浮动多窗不受影响）。
   const occluded = useWindowStore((s) => {
+    if (compact) return !focused;
     const self = s.windows[windowId];
     if (!self || self.minimized) return false;
     for (const other of Object.values(s.windows)) {
@@ -536,7 +529,9 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
           return { x, y, w, h };
         })()
       : rawFloatingFrame;
-  const frame: Frame = tiledFrame ?? clampedFloatingFrame;
+  const frame: Frame = compact
+    ? { x: 0, y: 0, w: desktopSize.w, h: desktopSize.h }
+    : tiledFrame ?? clampedFloatingFrame;
   // 手势中 frameRef 由引擎直写；勿用 store 快照覆盖，否则重渲染会跳回旧位
   if (!gestureRef.current) {
     frameRef.current = frame;
@@ -1135,7 +1130,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
             runRestoreSettle(final, tiledTarget);
           }
         } else {
-          store.setDisplayMode(windowId, zoneMode);
+          store.setDisplayMode(windowId, zoneMode, { revealPair: true });
         }
       } else if (typeof store.commitFloatingFrame === 'function') {
         // tear-out / 从平铺拖走：松手才写 floating + frame（合并单次 set，
@@ -1245,11 +1240,12 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
 
   const handleMovePointerDown = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
+      if (compact) return;
       cancelRestoreSettle();
       // 适配器已在 pointerdown 抬升壳层；引擎过阈值后才 tear-out / commit
       pointer.onMovePointerDown(e);
     },
-    [pointer, cancelRestoreSettle],
+    [pointer, cancelRestoreSettle, compact],
   );
 
   const handleResizePointerDown = useCallback(
@@ -1429,7 +1425,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
           ? dragAnchorRef.current.y
           : liveFrame.y,
         width: liveFrame.w,
-        height: liveFrame.h,
+        height: compact ? '100%' : liveFrame.h,
         transform:
           activeGesture?.kind === 'move' && dragAnchorRef.current
             ? `translate3d(${liveFrame.x - dragAnchorRef.current.x}px, ${liveFrame.y - dragAnchorRef.current.y}px, 0)`
@@ -1437,11 +1433,12 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
         zIndex: dragZRef.current ?? win.zIndex,
         display: 'flex',
         flexDirection: 'column',
-        visibility: win.minimized ? 'hidden' : undefined,
+        visibility: win.minimized || (compact && !focused) ? 'hidden' : undefined,
         // 桌面窗口层为 pointer-events:none（P11 总装：让空桌面引导可点），最小化窗壳也不拦截指针
-        pointerEvents: win.minimized ? 'none' : 'auto',
+        pointerEvents: win.minimized || (compact && !focused) ? 'none' : 'auto',
       }}
       data-wb-window
+      data-wb-compact={compact || undefined}
       data-wb-window-id={windowId}
       data-window-id={windowId}
       data-display-mode={visualDisplayMode}
@@ -1497,7 +1494,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
         </ContainerSizeProvider>
       </div>
       <WindowResizeHandles
-        disabled={win.displayMode !== 'floating'}
+        disabled={compact || win.displayMode !== 'floating'}
         onResizePointerDown={handleResizePointerDown}
       />
     </section>

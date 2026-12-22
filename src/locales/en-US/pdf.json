@@ -95,6 +95,7 @@
     "outline": "Outline",
     "sidebar": "Sidebar panels",
     "search": "Search",
+    "library_excerpt_changed": "The indexed passage could not be verified. Showing matches in the current PDF instead.",
     "search_placeholder": "Search in document...",
     "select_page_short": "Select",
     "search_matches": "Show matching passages",

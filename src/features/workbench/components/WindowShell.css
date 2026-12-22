@@ -289,3 +289,24 @@
     left: -8px;
   }
 }
+
+/* A focused shell can contain a toolbar button. Show the in-place editing cue
+   only while the note body actually owns keyboard input. */
+.wb-window-focused:has(.notes-crepe-shell .ProseMirror:focus) {
+  border-color: color-mix(in srgb, hsl(var(--primary)) 55%, var(--wb-window-border));
+}
+
+.wb-window[data-wb-compact='true'] {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.wb-window[data-wb-compact='true'] > .wb-titlebar {
+  cursor: default;
+}
+
+/* The selected-word count remains available to assistive technology. */
+.wb-window .notes-selection-counter[data-selection-overlap] {
+  animation: none;
+  opacity: 0;
+}

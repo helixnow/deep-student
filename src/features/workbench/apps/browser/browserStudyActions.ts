@@ -42,10 +42,12 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { NotesAPI } from '@/utils/notesApi';
 import { openUrl } from '@/utils/urlOpener';
 
+import { buildBrowserWebpageAnchor, excerptHint, sourcePage, type ExcerptContext } from './browserSource';
+export { buildBrowserWebpageAnchor, buildTextFragmentHighlightUrl } from './browserSource';
+
 export const BROWSER_ANCHOR_NAMESPACE = 'browser' as const;
 
-export interface BrowserExcerptInput {
-  selectionText?: string;
+export interface BrowserExcerptInput extends ExcerptContext {
   semanticMarkdown?: string;
   rawTexList?: string[];
   imageDataUrl?: string | null;
@@ -190,56 +192,6 @@ export function buildCanonicalVideoTimestampUrl(rawUrl: string, timeSec: number)
   } catch {
     return rawUrl;
   }
-}
-
-/** 构造 W3C Text Fragment 高亮链接（`#:~:text=...`），用于论文/网页原位回跳高亮 */
-export function buildTextFragmentHighlightUrl(rawUrl: string, quoteText?: string | null): string {
-  if (!rawUrl) return '';
-  const base = rawUrl.split('#:~:text=')[0] ?? rawUrl;
-  const cleanedQuote = (quoteText ?? '')
-    .replace(/\$\$[\s\S]*?\$\$/g, ' ')
-    .replace(/\$[^$\n]+\$/g, ' ')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/[`*_#>[\]()]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleanedQuote.length < 4) return base;
-  const snippet = Array.from(cleanedQuote).slice(0, 64).join('').trim();
-  if (!snippet) return base;
-  const encoded = encodeURIComponent(snippet);
-  return base.includes('#') ? `${base}:~:text=${encoded}` : `${base}#:~:text=${encoded}`;
-}
-
-export function buildBrowserWebpageAnchor(params: {
-  pageUrl: string;
-  pageTitle?: string;
-  quoteText?: string | null;
-}): {
-  anchor: CustomSemanticAnchor;
-  anchorUri: string;
-  highlightUrl: string;
-} {
-  const safeUrl = params.pageUrl.trim() || 'https://example.com/';
-  const highlightUrl = buildTextFragmentHighlightUrl(safeUrl, params.quoteText);
-  const resourceId = `web_${fnv1a64Hex(safeUrl.split('#')[0] || safeUrl)}`;
-  const cleanTitle = params.pageTitle?.replace(/[\r\n]+/g, ' ').trim();
-  const anchor: CustomSemanticAnchor = {
-    kind: 'custom',
-    namespace: BROWSER_ANCHOR_NAMESPACE,
-    resourceId,
-    locator: highlightUrl.slice(0, 1800),
-    ...(cleanTitle ? { label: cleanTitle.slice(0, 80) } : {}),
-    params: {
-      mode: 'webpage',
-      baseUrl: safeUrl.slice(0, 240),
-      ...(params.quoteText?.trim() ? { quote: params.quoteText.trim().slice(0, 180) } : {}),
-    },
-  };
-  return {
-    anchor,
-    anchorUri: serializeSemanticAnchor(anchor),
-    highlightUrl,
-  };
 }
 
 export function buildBrowserVideoAnchor(params: {
@@ -399,8 +351,7 @@ export async function saveBrowserExcerptAsNote(
   }
 
   const { anchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
-    pageUrl: input.pageUrl,
-    pageTitle: input.pageTitle,
+    ...input,
     quoteText: bodyText,
   });
   const fallbackTitle = i18n.t('workbench:browser.excerptFallbackTitle', {
@@ -409,9 +360,9 @@ export async function saveBrowserExcerptAsNote(
   const sourceLabel = i18n.t('workbench:browser.provenanceSourceLabel', {
     defaultValue: '来源',
   });
-  const originalHighlightLabel = i18n.t('workbench:browser.openOriginalHighlight', {
-    defaultValue: '原网页定位',
-  });
+  const originalHighlightLabel = excerptHint(highlightUrl)
+    ? i18n.t('workbench:browser.openOriginalHighlight', { defaultValue: '查找原句' })
+    : i18n.t('workbench:browser.openOriginalPage', { defaultValue: '打开原网页' });
   const rawDisplayTitle = input.pageTitle?.trim() || input.pageUrl || fallbackTitle;
   const safeDisplayTitle = escapeMarkdownLinkLabel(rawDisplayTitle);
   const safeHighlightLabel = escapeMarkdownLinkLabel(originalHighlightLabel);
@@ -428,9 +379,10 @@ export async function saveBrowserExcerptAsNote(
     if (imageRef) {
       sections.push(`![${safeDisplayTitle}](${imageRef})`);
     }
-    sections.push(
-      `${sourceLabel}：[${safeDisplayTitle}](${anchorUri}) · [${safeHighlightLabel}](${highlightUrl})`,
-    );
+    if (highlightUrl) {
+      const title = anchorUri ? `[${safeDisplayTitle}](${anchorUri})` : safeDisplayTitle;
+      sections.push(`${sourceLabel}：${title} · [${safeHighlightLabel}](${highlightUrl})`);
+    }
     return sections.join('\n\n');
   };
 
@@ -496,7 +448,7 @@ export async function saveBrowserExcerptAsNote(
 
   try {
     const kernel = getAppKernel();
-    await kernel?.anchors?.upsertAnchorEdges([
+    if (anchor) await kernel?.anchors?.upsertAnchorEdges([
       {
         sourceKind: 'note',
         sourceResourceId: savedNoteId,
@@ -553,8 +505,7 @@ export async function createBrowserFlashcardAndEnqueue(
     }
 
     const { anchor, anchorUri, highlightUrl } = buildBrowserWebpageAnchor({
-      pageUrl: input.pageUrl,
-      pageTitle: input.pageTitle,
+      ...input,
       quoteText: bodyText,
     });
 
@@ -568,7 +519,10 @@ export async function createBrowserFlashcardAndEnqueue(
 
     let front = '';
     let back = '';
-    if (lines.length >= 2) {
+    if (bodyText.startsWith('```')) {
+      front = pageTitle;
+      back = bodyText;
+    } else if (lines.length >= 2) {
       front = lines[0];
       back = lines.slice(1).join('\n\n');
     } else if (bodyText && persistentImageRef) {
@@ -587,16 +541,10 @@ export async function createBrowserFlashcardAndEnqueue(
       back = input.pageUrl || pageTitle;
     }
 
-    const normalizedDocKey = (() => {
-      try {
-        const u = new URL(input.pageUrl);
-        return `${u.origin}${u.pathname}`;
-      } catch {
-        return input.pageUrl.split('#')[0] || input.pageUrl || 'browser_capture';
-      }
-    })();
-    const documentId = `brdoc_${fnv1a64Hex(normalizedDocKey)}`;
-    const cardSeed = `${input.pageUrl}|${bodyText.slice(0, 240)}|${persistentImageRef ?? ''}`;
+    // The host also deduplicates equal card content within a document.
+    // Keep retries idempotent without merging two distinct source passages.
+    const documentId = `brdoc_${fnv1a64Hex(highlightUrl || sourcePage(input.pageUrl) || 'browser_capture')}`;
+    const cardSeed = `${highlightUrl || input.pageUrl}|${bodyText}|${persistentImageRef ?? ''}`;
     const deterministicId = `brcard_${fnv1a64Hex(cardSeed)}`;
 
     const response = await ankiApiAdapter.saveAnkiCards({
@@ -613,8 +561,8 @@ export async function createBrowserFlashcardAndEnqueue(
             Front: front,
             Back: back,
             _source_origin: 'browser_capture',
-            _source_anchor: anchorUri,
-            SourceUrl: highlightUrl,
+            ...(anchorUri ? { _source_anchor: anchorUri } : {}),
+            ...(highlightUrl ? { SourceUrl: highlightUrl } : {}),
           },
         },
       ],
@@ -625,6 +573,7 @@ export async function createBrowserFlashcardAndEnqueue(
         note_type: 'basic',
         enable_images: Boolean(persistentImageRef),
         max_cards_per_source: 1,
+        max_cards_per_mistake: 1,
       },
     });
 
@@ -648,7 +597,7 @@ export async function createBrowserFlashcardAndEnqueue(
 
     try {
       const kernel = getAppKernel();
-      await kernel?.anchors?.upsertAnchorEdges(
+      if (anchor) await kernel?.anchors?.upsertAnchorEdges(
         persistedIds.map((cardId) => ({
           sourceKind: 'flashcard' as const,
           sourceResourceId: cardId,
@@ -977,7 +926,7 @@ export async function executeBrowserAnchorReveal(
   if (anchor.namespace !== BROWSER_ANCHOR_NAMESPACE) return false;
   const mode = anchor.params?.mode === 'video' ? 'video' : 'webpage';
   const targetUrl = anchor.locator.trim();
-  if (!/^https?:\/\//i.test(targetUrl) || options?.signal?.aborted) return false;
+  if (!sourcePage(targetUrl) || options?.signal?.aborted) return false;
   const baseUrl = anchor.params?.baseUrl?.trim() || targetUrl;
   const rawTime = anchor.params?.timeSec != null ? Number(anchor.params.timeSec) : Number.NaN;
   const timeSec = Number.isFinite(rawTime) && rawTime >= 0 ? rawTime : undefined;
@@ -1050,7 +999,25 @@ export async function executeBrowserAnchorReveal(
     if (useBrowserSessionStore.getState().pendingAnchorReveal === pending) store.setPendingAnchorReveal(null);
     return false;
   }
-  return !options?.signal?.aborted;
+  if (options?.signal?.aborted) return false;
+  if (mode === 'webpage') {
+    const live = useBrowserSessionStore.getState();
+    if (live.lastError) return false;
+    // Navigation alone cannot confirm a highlight. Keep the expected quote
+    // available beside that page even when the original has been edited.
+    if (sourcePage(live.currentUrl) === sourcePage(targetUrl)) {
+      live.setPendingAnchorReveal({
+        mode, url: targetUrl, createdAt: Date.now(),
+        quote: excerptHint(targetUrl) || anchor.params?.quote,
+        highlightUrl: excerptHint(targetUrl) ? targetUrl : undefined,
+      });
+    } else {
+      showGlobalNotification('warning', i18n.t('workbench:browser.pageOnlyHint', {
+        defaultValue: '仅保留网页地址，无法定位原句。',
+      }));
+    }
+  }
+  return true;
 }
 
 let fallbackHandlerRegistered = false;

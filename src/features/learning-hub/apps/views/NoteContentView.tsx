@@ -804,6 +804,8 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   const prevContentWidthRef = useRef(0);
   const isViewportMobile = useIsMobile();
   const isSmallScreen = isViewportMobile;
+  const smallScreenRef = useRef(isSmallScreen);
+  smallScreenRef.current = isSmallScreen;
   const [rightPanelVisible, setRightPanelVisible] = useState(false);
   const [backlinksOpen, setBacklinksOpen] = useState(false);
 
@@ -1838,24 +1840,26 @@ const NoteContentView: React.FC<ContentViewProps> = ({
   const handleEditorReady = useCallback((api: CrepeEditorApi | null) => {
     editorApiRef.current = api;
     const titleTakesFocus = !readOnlyRef.current && !noteDocument.fullContent.trim();
-    if (api && !isSmallScreen && focusOnActiveRef.current && isActiveRef.current && !titleTakesFocus) {
+    if (api && !smallScreenRef.current && focusOnActiveRef.current && isActiveRef.current && !titleTakesFocus) {
       window.requestAnimationFrame(() => {
-        if (api === editorApiRef.current && isActiveRef.current && focusOnActiveRef.current
+        if (!smallScreenRef.current && api === editorApiRef.current && isActiveRef.current && focusOnActiveRef.current
           && !isFocusAlreadyInsideHost()) api.focus();
       });
     }
-  }, [noteDocument, isFocusAlreadyInsideHost, isSmallScreen]);
+  }, [noteDocument, isFocusAlreadyInsideHost]);
 
   useEffect(() => {
-    if (isSmallScreen || !focusOnActive || !isActive) return;
+    // Merely getting wider is not a new activation. Preserve the user's most
+    // recent focus (e.g. a command panel or a different compact window).
+    if (smallScreenRef.current || !focusOnActive || !isActive) return;
     const editor = editorApiRef.current;
     if (editor) {
       window.requestAnimationFrame(() => {
-        if (editor === editorApiRef.current && isActiveRef.current && focusOnActiveRef.current
+        if (!smallScreenRef.current && editor === editorApiRef.current && isActiveRef.current && focusOnActiveRef.current
           && !isFocusAlreadyInsideHost()) editor.focus();
       });
     }
-  }, [focusOnActive, isActive, node.id, isFocusAlreadyInsideHost, isSmallScreen]);
+  }, [focusOnActive, isActive, node.id, isFocusAlreadyInsideHost]);
 
   const extendEditorApi = useCallback((api: CrepeEditorApi): CrepeEditorApi => {
     const assertCurrentNote = () => {

@@ -27,6 +27,7 @@ import type {
   WorkbenchStoreState,
   WorkbenchWindow,
 } from './types';
+import { getTiledPeerWindow } from './tiling';
 import { appRegistry } from './appRegistry';
 import { FLOATING_DOCK_CLEARANCE, TITLEBAR_HEIGHT } from './metrics';
 
@@ -247,6 +248,27 @@ function adaptFrameToDesktop(
   return { x, y, w, h };
 }
 
+function equalFrame(a: Frame, b: Frame): boolean {
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+}
+
+/** Always fit from the last unconstrained placement, not a previously shrunk
+ * result. Keep the original desktop so deliberately parked edges stay parked. */
+function fitPlacement(win: WorkbenchWindow, previous: Size, desktop: Size): WorkbenchWindow {
+  const key = win.displayMode === 'floating' ? 'frame' : 'restoreFrame';
+  const current = win[key];
+  if (!current) return win;
+  const preferred = win.preferredPlacement ?? { frame: current, desktop: previous };
+  const minimum = appRegistry.get(win.typeId)?.minSize ?? ADAPT_FALLBACK_MIN_SIZE;
+  const fitted = adaptFrameToDesktop(preferred.frame, preferred.desktop, desktop, minimum, 'resize');
+  if (equalFrame(fitted, current)) return win;
+  return {
+    ...win,
+    [key]: fitted,
+    preferredPlacement: equalFrame(fitted, preferred.frame) ? undefined : preferred,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // O11：hydrate 后回调（snapshot.ts 注册逐帧唤醒调度；无注册时退化为
 // scheduler 下一帧全量重算的原有行为）
@@ -463,11 +485,11 @@ export const useWindowStore = create<WorkbenchStoreState>((set, get) => ({
     set((s) => {
       const win = s.windows[id];
       if (!win) return s;
-      return { windows: { ...s.windows, [id]: { ...win, frame } } };
+      return { windows: { ...s.windows, [id]: { ...win, frame, preferredPlacement: undefined } } };
     });
   },
 
-  setDisplayMode: (id, mode: DisplayMode) => {
+  setDisplayMode: (id, mode: DisplayMode, options) => {
     set((s) => {
       const win = s.windows[id];
       if (!win || win.displayMode === mode) return s;
@@ -475,7 +497,24 @@ export const useWindowStore = create<WorkbenchStoreState>((set, get) => ({
         ...s.windows,
         [id]: applyDisplayModeTransition(win, mode),
       };
-      return { windows, tilingRatios: pruneTilingRatios(s.tilingRatios, windows) };
+      const tilingRatios = pruneTilingRatios(s.tilingRatios, windows);
+      if (options?.revealPair && s.focusStack.at(-1) === id) {
+        const peer = getTiledPeerWindow(windows, id);
+        const index = peer ? s.focusStack.indexOf(peer.id) : -1;
+        // Move the partner directly below the dropped tile in one update.
+        // Reuse the same z slots. No intermediate focus or MRU timestamp swap.
+        if (peer && index >= 0 && index < s.focusStack.length - 2) {
+          const focusStack = [...s.focusStack];
+          focusStack.splice(index, 1);
+          focusStack.splice(-1, 0, peer.id);
+          for (let i = index; i < focusStack.length - 1; i++) {
+            const key = focusStack[i];
+            windows[key] = { ...windows[key], zIndex: s.windows[s.focusStack[i]].zIndex };
+          }
+          return { windows, tilingRatios, focusStack };
+        }
+      }
+      return { windows, tilingRatios };
     });
   },
 
@@ -485,13 +524,13 @@ export const useWindowStore = create<WorkbenchStoreState>((set, get) => ({
       if (!win) return s;
       // 已是 floating：等价 moveWindow
       if (win.displayMode === 'floating') {
-        return { windows: { ...s.windows, [id]: { ...win, frame } } };
+        return { windows: { ...s.windows, [id]: { ...win, frame, preferredPlacement: undefined } } };
       }
       // managed → floating + 落位 frame 合并为单次 set（拖拽松手 commit 热路径）；
       // restoreFrame 清空规则沿用 applyDisplayModeTransition，frame 以落位值为准
       const windows = {
         ...s.windows,
-        [id]: { ...applyDisplayModeTransition(win, 'floating'), frame },
+        [id]: { ...applyDisplayModeTransition(win, 'floating'), frame, preferredPlacement: undefined },
       };
       return { windows, tilingRatios: pruneTilingRatios(s.tilingRatios, windows) };
     });
@@ -538,13 +577,9 @@ export const useWindowStore = create<WorkbenchStoreState>((set, get) => ({
       let changed = false;
       const windows = { ...s.windows };
       for (const win of Object.values(s.windows)) {
-        const frameKey = win.displayMode === 'floating' ? 'frame' : 'restoreFrame';
-        const f = win[frameKey];
-        if (!f) continue;
-        const minSize = appRegistry.get(win.typeId)?.minSize ?? ADAPT_FALLBACK_MIN_SIZE;
-        const adapted = adaptFrameToDesktop(f, s.desktopSize, size, minSize, 'resize');
-        if (adapted.x !== f.x || adapted.y !== f.y || adapted.w !== f.w || adapted.h !== f.h) {
-          windows[win.id] = { ...win, [frameKey]: adapted };
+        const fitted = fitPlacement(win, s.desktopSize, size);
+        if (fitted !== win) {
+          windows[win.id] = fitted;
           changed = true;
         }
       }
@@ -573,6 +608,10 @@ export const useWindowStore = create<WorkbenchStoreState>((set, get) => ({
       // 启动期间创建的窗口已在当前桌面落位，不能再套用旧快照的缩放比例。
       if (preserveExisting && beforeHydrate.windows[win.id]) {
         map[win.id] = { ...win, zIndex: Z_BASE + index };
+        return;
+      }
+      if (win.preferredPlacement) {
+        map[win.id] = { ...fitPlacement(win, win.preferredPlacement.desktop, desktop), zIndex: Z_BASE + index };
         return;
       }
       const minSize = appRegistry.get(win.typeId)?.minSize ?? ADAPT_FALLBACK_MIN_SIZE;

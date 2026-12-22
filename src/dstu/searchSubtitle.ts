@@ -1,3 +1,4 @@
+import { pageSummary, selectedLocation } from './searchLocations';
 import type { DstuNode } from './types';
 
 /** FTS snippet 可能包含 <b> / <mark> 高亮标记与 HTML 实体，纯文本展示时还原并剥离 */
@@ -38,10 +39,10 @@ function formatReadableDstuPath(path: string | undefined): string {
 
 /** 格式化 DSTU 搜索结果副标题：正文 snippet 存在时优先展示命中片段并附带可读路径，屏蔽内部 ID 段 */
 export function formatDstuSearchSubtitle(node: DstuNode): string {
-  const rawSnippet = typeof node.metadata?.snippet === 'string'
-    ? stripSnippetMarkers(node.metadata.snippet)
-    : '';
+  const location = selectedLocation(node);
+  const excerpt = location?.kind === 'note' ? location.snippet : node.metadata?.snippet;
+  const rawSnippet = typeof excerpt === 'string' ? stripSnippetMarkers(excerpt) : '';
   const readablePath = formatReadableDstuPath(node.path);
   if (!rawSnippet) return readablePath;
-  return readablePath ? `${rawSnippet} · ${readablePath}` : rawSnippet;
+  return [pageSummary(node), rawSnippet, readablePath].filter(Boolean).join(' · ');
 }

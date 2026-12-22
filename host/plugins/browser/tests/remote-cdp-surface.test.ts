@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   RemoteCdpBrowserSurface,
   type BrowserScreencastFrame,
@@ -83,7 +83,10 @@ class InMemoryCdpSocket implements RemoteCdpWebSocketLike {
   }
 }
 
-function createHarness(customHandler?: CdpHandler, extraOptions?: Partial<RemoteCdpSurfaceOptions>) {
+type CdpOverride = (...args: Parameters<CdpHandler>) => Record<string, unknown> | undefined |
+  Promise<Record<string, unknown> | undefined>;
+
+function createHarness(customHandler?: CdpOverride, extraOptions?: Partial<RemoteCdpSurfaceOptions>) {
   const sockets: InMemoryCdpSocket[] = [];
   const tabs: Array<{ targetId: string; type: string; url: string; title: string }> = [];
   let axVersion = 1;
@@ -196,6 +199,8 @@ function createHarness(customHandler?: CdpHandler, extraOptions?: Partial<Remote
           return { node: { nodeName: 'INPUT', attributes: ['type', 'password', 'name', 'pass'] } };
         }
         return { node: { nodeName: describedNodeName, attributes: describedAttrs } };
+      case 'DOM.getNodeForLocation':
+        return { backendNodeId: 101 };
       case 'DOM.getBoxModel':
         return { model: { content: [100, 200, 200, 200, 200, 240, 100, 240] } };
       case 'DOM.resolveNode':
@@ -227,7 +232,7 @@ function createHarness(customHandler?: CdpHandler, extraOptions?: Partial<Remote
       case 'Page.captureScreenshot':
         return { data: 'iVBORw0KGgo=' };
       case 'Page.getLayoutMetrics':
-        return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 } };
+        return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720, pageX: 0, pageY: 0 } };
       default:
         return {};
     }
@@ -370,6 +375,90 @@ describe('RemoteCdpBrowserSurface', () => {
       atTop: true,
       atBottom: true,
     });
+  });
+
+  it('retries the inactive initial screen once after activating its own target', async () => {
+    let attempts = 0;
+    const { surface, sockets } = createHarness(method => {
+      if (method === 'Page.startScreencast' && ++attempts === 1) throw new Error('Not attached to an active page');
+      return undefined;
+    });
+    await surface.createContentWindow(CREATE_OPTS);
+    await surface.startScreencast(() => {});
+    expect(attempts).toBe(2);
+    expect(sockets[0]?.sent.some(m => m.method === 'Target.activateTarget' && m.params?.targetId === 'target-1')).toBe(true);
+    await surface.stopScreencast();
+  });
+
+  it('reactivates the new tab when its initial renderer was replaced during screencast migration', async () => {
+    let inactive = true;
+    const { surface, sockets } = createHarness((method, _args, sessionId) => {
+      if (method === 'Page.startScreencast' && sessionId === 'cdp-sess-target-2' && inactive) {
+        inactive = false;
+        throw new Error('Not attached to an active page');
+      }
+      return undefined;
+    });
+    await surface.createContentWindow(CREATE_OPTS);
+    await surface.startScreencast(() => {}, { quality: 70 });
+    await surface.newTab('https://example.org/lesson');
+    const commands = sockets[0]!.sent;
+    const starts = commands.filter(m => m.method === 'Page.startScreencast' && m.sessionId === 'cdp-sess-target-2');
+    expect(starts).toHaveLength(2);
+    expect(commands[commands.indexOf(starts[1]!) - 1]).toMatchObject({
+      method: 'Target.activateTarget', params: { targetId: 'target-2' },
+    });
+    expect(starts[1]!.params).toMatchObject({ quality: 70 });
+  });
+
+  it('does not press on a document replaced during the coordinate check', async () => {
+    let release: (() => void) | undefined;
+    const { surface, sockets } = createHarness(async method => {
+      if (method === 'Page.getLayoutMetrics') {
+        await new Promise<void>(resolve => { release = resolve; });
+        return { cssVisualViewport: { pageX: 0, pageY: 0 } };
+      }
+      return undefined;
+    });
+    await surface.createContentWindow(CREATE_OPTS);
+    const press = surface.remoteInput({ type: 'mousePressed', x: 10, y: 10, button: 'left' });
+    await vi.waitFor(() => expect(release).toBeDefined());
+    sockets[0]!.pushServerEvent('Page.frameNavigated', {
+      frame: { id: 'top', loaderId: 'replacement', url: CREATE_OPTS.url },
+    }, 'cdp-sess-target-1');
+    release!();
+    await expect(press).rejects.toMatchObject({ code: 'BLOCKED' });
+    expect(sockets[0]!.sent.some(m => m.method === 'Input.dispatchMouseEvent')).toBe(false);
+  });
+
+  it.each(['tab', 'same-url', 'redirect', 'iframe'])('isolates the current selection across %s events', async mode => {
+    let release: (() => void) | undefined;
+    const { surface, sockets } = createHarness(async (method, args) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top' } } };
+      if (method === 'Page.createIsolatedWorld') {
+        expect(args.frameId).toBe('top');
+        return { executionContextId: 18 };
+      }
+      if (method === 'Runtime.evaluate' && args.contextId === 18) {
+        await new Promise<void>(resolve => { release = resolve; });
+        return { result: { value: { kind: 'selection', text: 'excerpt' } } };
+      }
+      return undefined;
+    });
+    await surface.createContentWindow(CREATE_OPTS);
+    const read = surface.extractContent({ selectionOnly: true });
+    await vi.waitFor(() => expect(release).toBeDefined());
+    if (mode === 'tab') await surface.newTab('about:blank');
+    else sockets[0]!.pushServerEvent('Page.frameNavigated', {
+      frame: {
+        id: mode === 'iframe' ? 'child' : 'top', loaderId: 'next',
+        ...(mode === 'iframe' ? { parentId: 'top' } : {}),
+        url: mode === 'redirect' ? 'https://example.com/other' : CREATE_OPTS.url,
+      },
+    }, 'cdp-sess-target-1');
+    release!();
+    if (mode === 'iframe') expect(await read).toMatchObject({ kind: 'selection', text: 'excerpt' });
+    else expect(await read).toBeNull();
   });
 
   it('captures screenshots (with optional SoM overlay), waits, extracts content, manages tabs, and collects console/network logs', async () => {
@@ -625,6 +714,24 @@ describe('RemoteCdpBrowserSurface', () => {
       kind: 'Bridge',
       code: 'NOT_INTERACTABLE',
     });
+  });
+
+  it('checks the scrolled document node but dispatches in viewport coordinates', async () => {
+    const { surface, sockets } = createHarness(method => {
+      if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 11, pageY: 2150, scale: 1 } };
+      return undefined;
+    });
+    await surface.createContentWindow(CREATE_OPTS);
+    await surface.remoteInput({ type: 'mousePressed', x: 158, y: 248, button: 'left', buttons: 1 });
+    expect(sockets[0]!.sent.find(e => e.method === 'DOM.getNodeForLocation')?.params).toMatchObject({ x: 169, y: 2398 });
+    expect(sockets[0]!.sent.find(e => e.method === 'Input.dispatchMouseEvent')?.params).toMatchObject({ x: 158, y: 248 });
+  });
+
+  it('keeps the coordinate guard closed when page geometry is missing', async () => {
+    const { surface, sockets } = createHarness(method => method === 'Page.getLayoutMetrics' ? {} : undefined);
+    await surface.createContentWindow(CREATE_OPTS);
+    await expect(surface.clickAt(158, 248)).rejects.toMatchObject({ code: 'BLOCKED' });
+    expect(sockets[0]!.sent.some(e => e.method === 'Input.dispatchMouseEvent')).toBe(false);
   });
 
   it('blocks coordinate clickAt(x, y) when DOM.getNodeForLocation resolves a password or OTP input', async () => {

@@ -166,28 +166,21 @@
 [data-wb-tiling-divider]::after {
   content: '';
   position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 4px;
-  height: 44px;
+  inset: 10% auto 10% calc(50% - 1px);
+  width: 2px;
   border-radius: 999px;
-  background: color-mix(in hsl, hsl(var(--foreground)) 44%, transparent 56%);
-  box-shadow:
-    inset 0 1px 0 var(--wb-glass-highlight),
-    0 1px 6px hsl(var(--shadow-base, 0 0% 0%) / 0.22);
   pointer-events: none;
+  background: hsl(var(--primary) / 0.55);
   opacity: 0;
-  transform: translate(-50%, -50%) scaleY(0.55);
+  transform: scaleY(0.8);
   transition:
     opacity var(--wb-tile-divider-fade, 140ms) var(--wb-ease-out, ease-out),
-    transform var(--wb-tile-divider-fade, 140ms) var(--wb-ease-spring, cubic-bezier(0.3, 1.24, 0.32, 1));
-  will-change: transform, opacity;
+    transform var(--wb-tile-divider-fade, 140ms) var(--wb-ease-out, ease-out);
 }
 
-[data-wb-tiling-divider]:hover::after,
-[data-wb-tiling-divider].wb-tile-divider-active::after {
+[data-wb-tiling-divider]:is(:hover, :focus-within, .wb-tile-divider-active)::after {
+  transform: scaleY(1);
   opacity: 1;
-  transform: translate(-50%, -50%) scaleY(1);
 }
 
 /* 触屏：20px 命中带手指难点中，扩到 44px（8px 本体 ± 18px）。
@@ -228,4 +221,38 @@
   [data-wb-tiling-divider]::after {
     transition: none;
   }
+}
+
+/* Keep the destination on the target, away from both edge pointer and Alt hint. */
+.wb-snap-skin .wb-snap-destination {
+  position: absolute;
+  inset: 16% auto auto 50%;
+  transform: translateX(-50%);
+  max-width: 92%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: var(--wb-radius-lg);
+  border: 1px solid var(--wb-glass-border);
+  background: hsl(var(--background) / 0.94);
+  color: hsl(var(--foreground));
+  padding: 5px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  box-shadow: 0 2px 8px hsl(var(--shadow-base, 0 0% 0%) / 0.12);
+}
+
+/* Let the seam recede while reading. Leave restore visible and discoverable. */
+[data-wb-tiling-divider] .wb-tiling-indicator > span:last-child {
+  opacity: 0;
+  transition: opacity var(--wb-motion-quick, 140ms) var(--wb-ease-out, ease-out);
+}
+
+[data-wb-tiling-divider]:is(:hover, :focus-within, .wb-tile-divider-active) .wb-tiling-indicator > span:last-child {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-wb-tiling-divider] .wb-tiling-indicator > span:last-child { transition: none; }
 }

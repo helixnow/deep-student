@@ -14,6 +14,7 @@ import { undo as pmUndo } from '@milkdown/prose/history';
 import type { EditorView } from '@milkdown/prose/view';
 import type { Node as ProseNode } from '@milkdown/prose/model';
 import type { FullDocumentSearchApi, FullDocumentSnapshot } from '../fullDocument';
+import { noteSearchContext } from '@/shared/notes/noteSearchText';
 import type { NotesFindMatch } from '@/events/notesFindQuery';
 import { revealToggleAtPosition } from '@/components/crepe/plugins/toggle/view';
 import { revealCalloutsAtPosition } from '@/components/crepe/plugins/callout/view';
@@ -57,17 +58,32 @@ function prefersReducedMotion(): boolean {
 
 /** Markdown 序号可能因链接地址、标记和未保存编辑偏移。优先定位相同的段内上下文。 */
 function resolvePreviewMatch(doc: ProseNode, matches: SearchMatch[], preview: NotesFindMatch): number {
-  const fallback = Math.max(0, Math.min(preview.index, matches.length - 1));
-  if (!matches.length || (!preview.before && !preview.after)) return fallback;
-  const sameContext = ({ from, to }: SearchMatch) => {
+  if (!matches.length) return -1;
+  const visible = preview.rendered ? preview : noteSearchContext(preview.before, preview.after);
+  if (!visible) return -1;
+  // Compare inside the current paragraph, tolerating whitespace changes but
+  // never treating an old ordinal as proof when multiple contexts agree.
+  const fold = (text: string) => text.replace(/\s+/gu, ' ');
+  const left = fold(visible.before);
+  const right = fold(visible.after);
+  let found = -1;
+  for (const [index, { from, to }] of matches.entries()) {
     const $from = doc.resolve(from);
-    const before = doc.textBetween(Math.max($from.start(), from - preview.before.length), from);
-    const after = doc.textBetween(to, Math.min($from.end(), to + preview.after.length));
-    return before === preview.before && after === preview.after;
-  };
-  if (sameContext(matches[fallback])) return fallback;
-  const exact = matches.findIndex(sameContext);
-  return exact < 0 ? fallback : exact;
+    // A standalone heading has no adjacent text. Only another whole block
+    // can verify it, never the same word embedded in an unrelated sentence.
+    if (!left.trim() && !right.trim()) {
+      if (from !== $from.start() || to !== $from.end()) continue;
+      if (found !== -1) return -1;
+      found = index;
+      continue;
+    }
+    const before = doc.textBetween(Math.max($from.start(), from - left.length * 2), from);
+    const after = doc.textBetween(to, Math.min($from.end(), to + right.length * 2));
+    if (!fold(before).endsWith(left) || !fold(after).startsWith(right)) continue;
+    if (found !== -1) return -1;
+    found = index;
+  }
+  return found;
 }
 
 export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
@@ -98,6 +114,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
   const [searching, setSearching] = useState(false);
   const [replacing, setReplacing] = useState(false);
   const busy = searching || replacing;
+  const [previewChanged, setPreviewChanged] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [documentTick, setDocumentTick] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -153,6 +170,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
 
   useEffect(() => {
     pendingMatch.current = initialMatch;
+    setPreviewChanged(false);
     setFindText(initialQuery);
     if (initialMatch) {
       setCaseSensitive(false);
@@ -339,7 +357,10 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       const nearest = anchor === null ? 0 : matches.findIndex((m) => m.from >= anchor);
       const preview = pendingMatch.current;
       const usePreview = preview && findText === initialQuery && !useRegex && !wholeWord && !caseSensitive;
-      const index = usePreview ? resolvePreviewMatch(doc, matches, preview)
+      const resolved = usePreview ? resolvePreviewMatch(doc, matches, preview) : undefined;
+      if (resolved !== undefined) setPreviewChanged(resolved < 0);
+      else if (findText !== initialQuery) setPreviewChanged(false);
+      const index = resolved !== undefined ? Math.max(0, resolved)
         : nearest >= 0 ? nearest : afterReplacement !== null ? 0 : Math.max(0, matches.length - 1);
       if (usePreview && matches.length > 0) pendingMatch.current = undefined;
       syncHighlight(findText, index, options);
@@ -796,6 +817,11 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       <p id={scopeHintId} className="notes-find-replace__scope px-3 pb-1 text-xs text-muted-foreground" aria-live="polite">
         {replaceFeedback ? <><span className="text-success">{replaceFeedback}</span><span className="sr-only">{scopeHint}</span></> : scopeHint}
       </p>
+      {previewChanged && !searchError && matchCount > 0 && (
+        <p role="status" className="px-3 pb-1 text-xs text-muted-foreground">
+          {t('notes:findReplace.previewChanged')}
+        </p>
+      )}
       {searchError && <p role="alert" className="px-3 pb-1 text-xs text-destructive [overflow-wrap:anywhere]">{t(`notes:findReplace.errors.${searchError}`, {
         defaultValue: searchError === 'search_timeout' ? '正则搜索超时，已终止。请简化表达式。'
           : searchError === 'search_cancelled' ? '已取消搜索。修改查询可重新搜索。'

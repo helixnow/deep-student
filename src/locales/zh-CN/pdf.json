@@ -95,6 +95,7 @@
     "outline": "目录",
     "sidebar": "侧栏面板",
     "search": "搜索",
+    "library_excerpt_changed": "无法核对索引中的原文，已改为在当前 PDF 中查找。",
     "search_placeholder": "输入搜索内容...",
     "select_page_short": "选页",
     "search_matches": "查看匹配原句",

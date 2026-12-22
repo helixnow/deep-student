@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
+import { searchLocations, restoredLocationIndex, type ExcerptChoice } from '@/dstu/searchLocations';
 import { notesDstuAdapter } from '@/dstu/adapters/notesDstuAdapter';
 import { exportResourceById } from './utils/exportResource';
 import { UnifiedDragDropZone, FILE_TYPES } from '@/components/shared/UnifiedDragDropZone';
@@ -135,6 +136,19 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
   } = props;
   const { addRecent, attachImportProgress, baseQuickAccessType, canAddToChatInCurrentView, canCreateInCurrentView, canDeleteInCurrentView, canDragDropInCurrentView, canInject, canMoveInCurrentView, canPasteHere, canRecordMoveUndo, canSearchInCurrentView, cancelInlineEdit, canvasError, canvasIsLoading, canvasItems, canvasLastSelectedId, canvasRequestIdRef, canvasSearchQuery, canvasSelectedIds, clearSelection, clipboardCount, commandEventsEnabled, containerRef, contextMenuOpen, contextMenuPosition, contextMenuTarget, creatingLearningNote, currentCreatableFolderId, currentPath, currentPathDisplay, currentQuickAccessType, debouncedSearchQuery, deleteConfirmOpen, deleteTarget, displayBreadcrumbs, displayQuickLookItem, displayedItems, effectivePath, effectiveQuickAccessCollapsed, ensureCreatableView, enterCanvasFolder, enterFolder, error, examsMistakesActive, examsView, executeBatchDelete, executeBatchPermanentDelete, executeCopyEntries, executeEmptyTrash, executePermanentDelete, favoriteCount, finderFileInputRef, finderRefresh, finderStore, focusSearchInput, getItemDisplayName, getSelectedNodes, goBack, goCanvasBack, goCanvasForward, goCanvasUp, goForward, goUp, handleBatchAddToChat, handleBatchDelete, handleBatchMove, handleBatchMoveConfirm, handleBatchRestore, handleClearSelection, handleConfirmDelete, handleContainerContextMenu, handleContextMenu, handleCopyFromContextMenu, handleCopySelection, handleDeleteFolder, handleDeleteResource, handleDuplicateFromContextMenu, handleDuplicateSelection, handleEmptyStateCreate, handleEmptyTrash, handleExportFolder, handleExportResource, handleFilesDrop, handleImportMarkdownNote, handleInlineEditCancel, handleInlineEditConfirm, handleMakeCards, handleMoveItem, handleMoveItems, handleMoveTo, handleNewEssay, handleNewExam, handleNewFolder, handleNewMindMap, handleNewNote, handleNewTextbook, handleImportIndependent, handleNewTranslation, handleOpen, handleOpenFolder, handleOpenMany, handleOpenRenameDialog, handleOpenRenameResourceDialog, handlePaste, handlePathsDrop, handlePermanentDeleteItem, handleQuickAccessNavigate, handleQuickLookOpen, handleReferenceToChat, handleRefresh, handleRestoreItem, handleSelectAll, handleSilentRefresh, handleSpecialDrop, handleToggleFavorite, handleUndoLastOperation, handleWebFileInputChange, history, historyIndex, importMarkdownFileObjects, importMarkdownPathNotes, importPaths, importProgress, injectToChat, inlineEdit, isBatchProcessing, isCanvasPathBlocked, isDeleting, isDragDropEnabled, isInMemoryFolder, isInjecting, isLearningHubViewActive, isLoading, isMountedRef, isMultiSelectMode, isSearching, isSmallScreen, isTouchPrimary, isTrashView, items, jumpCanvasToBreadcrumb, jumpToBreadcrumb, lastLoadSignatureRef, memoryTreeView, mobileCreateMenuOpen, mobileCreateMenuTriggerRef, mobileSearchExpanded, searchExpandSeq, moveDialogOpen, moveTargetIds, moveUndoSourceFolderId, multiSelectActive, navigateCanvasQuickAccess, navigateCanvasTo, navigateTo, notesLearningView, notifyMarkdownImportResult, openImportedMarkdownNote, parentDropTargets, pathsDropHandledRef, pendingFolderDraft, pendingFolderDraftRef, pendingFolderSequenceRef, queryItemsForPath, quickAccessCollapsed, quickAccessNavigate, quickAccessNode, quickLookItem, refreshCanvas, resetCanvasLocalSelection, resetCanvasLocalState, resolveContextTargetNodes, searchMeta, searchPlaceholder, searchQuery, select, selectAll, selectedIds, setAttachImportProgress, setCanvasError, setCanvasIsLoading, setCanvasItems, setCanvasLastSelectedId, setCanvasSearchQuery, setCanvasSelectedIds, setContextMenuOpen, setContextMenuPosition, setContextMenuTarget, setCreatingLearningNote, setDeleteConfirmOpen, setDeleteTarget, setExamsView, setFavoriteCount, setImportProgress, setIsBatchProcessing, setIsDeleting, setIsMultiSelectMode, setMemoryTreeView, setMobileCreateMenuOpen, setMobileSearchExpanded, setMoveDialogOpen, setMoveTargetIds, setNotesLearningView, setPendingFolderDraft, setQuickAccessCollapsed, setQuickLookItem, setSearchQuery, setSelectedIds, setSorting, setViewMode, shouldRenderQuickAccess, showSoftDeleteUndoToast, softDeleteUndoGenRef, softDeleteUndoInFlightRef, sortBy, sortOrder, specialDropTargets, startInlineEdit, storeClearSelection, storeCurrentPath, storeEnterFolder, storeError, storeGoBack, storeGoForward, storeGoUp, storeHistory, storeHistoryIndex, storeIsLoading, storeItems, storeJumpToBreadcrumb, storeNavigateTo, storeQuickAccessNavigate, storeSearchQuery, storeSelect, storeSelectAll, storeSelectedIds, storeSetSearchQuery, storeSetSelectedIds, t, toggleMultiSelect, viewCapabilities, viewMode } = useLearningHubSidebarController(props);
 
+  const [chosenExcerpt, setChosenExcerpt] = useState<ExcerptChoice | null>(null);
+  const withExcerpt = useCallback((item: DstuNode) => {
+    const locationIndex = restoredLocationIndex(item, chosenExcerpt);
+    return locationIndex < 0 ? item : { ...item, metadata: { ...item.metadata, locationIndex } };
+  }, [chosenExcerpt]);
+  useEffect(() => {
+    if (!chosenExcerpt) return;
+    const current = items.find(item => item.id === chosenExcerpt.id);
+    if (searchQuery.trim() !== chosenExcerpt.location.query || (current && restoredLocationIndex(current, chosenExcerpt) < 0)) {
+      setChosenExcerpt(null);
+    }
+  }, [chosenExcerpt, searchQuery, items]);
+
   const selectedSingleItem = selectedIds.size === 1
     ? displayedItems.find((item) => selectedIds.has(item.id)) ?? null
     : null;
@@ -152,8 +166,8 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
     ) {
       handleClearSelection();
     }
-    handleOpen(item);
-  }, [handleClearSelection, handleOpen, isMultiSelectMode, isSmallScreen, isTrashView, mode, selectedIds]);
+    handleOpen(withExcerpt(item));
+  }, [withExcerpt, handleClearSelection, handleOpen, isMultiSelectMode, isSmallScreen, isTrashView, mode, selectedIds]);
 
   useCommandEvents(
     {
@@ -378,6 +392,7 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
             onSelectAll={handleSelectAll}
             onClearSelection={handleClearSelection}
             onOpenSelected={selectedSingleItem && !isTrashView ? () => handleOpenFromFinder(selectedSingleItem) : undefined}
+            hasSearchExcerpts={Array.isArray(selectedSingleItem?.metadata?.searchLocations)}
             onQuickLookSelected={selectedSingleItem && !isTrashView && !isPendingFolderId(selectedSingleItem.id) ? () => setQuickLookItem(selectedSingleItem) : undefined}
             onRenameSelected={
               selectedSingleItem && !isTrashView && !isPendingFolderId(selectedSingleItem.id)
@@ -510,9 +525,28 @@ export function LearningHubSidebar(props: LearningHubSidebarProps) {
       {/* ★ Quick Look：空格快速预览浮层（空格/Esc/点遮罩关闭） */}
       {quickLookItem && (
         <FinderQuickLook
-          item={displayQuickLookItem ?? quickLookItem}
-          onClose={() => setQuickLookItem(null)}
-          onOpen={() => handleQuickLookOpen(quickLookItem)}
+          item={displayQuickLookItem?.id === quickLookItem.id ? displayQuickLookItem : quickLookItem}
+          locationIndex={Math.max(0, restoredLocationIndex(quickLookItem, chosenExcerpt))}
+          onLocationChange={index => {
+            const location = searchLocations(quickLookItem)[index];
+            if (location) setChosenExcerpt({ id: quickLookItem.id, location });
+          }}
+          onNavigate={displayedItems.length > 1 ? step => {
+            const index = displayedItems.findIndex(item => item.id === quickLookItem.id);
+            const next = displayedItems[index + step];
+            if (index < 0 || !next || isPendingFolderId(next.id)) return;
+            select(next.id, 'single');
+            setQuickLookItem(next);
+          } : undefined}
+          onClose={() => {
+            setQuickLookItem(null);
+            requestAnimationFrame(() => {
+              const row = containerRef.current?.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(quickLookItem.id)}"]`);
+              row?.focus({ preventScroll: true });
+              row?.scrollIntoView?.({ block: 'nearest' });
+            });
+          }}
+          onOpen={() => handleQuickLookOpen(withExcerpt(quickLookItem))}
         />
       )}
 

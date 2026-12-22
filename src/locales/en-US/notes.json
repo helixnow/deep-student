@@ -759,6 +759,7 @@
     "inputRequired": "Enter content to search",
     "editorNotReady": "Editor not ready yet",
     "findUnsupported": "Current editor does not support find",
+    "previewChanged": "Could not verify the excerpt. Find starts at the first match in the current note.",
     "noMatch": "No matches found",
     "noMatchLoadedPortion": "No matches in the loaded portion (long note)",
     "scopeLoadedPortion": "Scope: the loaded portion of this long note. Unloaded content is excluded from find and replace.",

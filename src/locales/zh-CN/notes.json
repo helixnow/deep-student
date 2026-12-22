@@ -732,6 +732,7 @@
     "inputRequired": "请输入查找内容",
     "editorNotReady": "编辑器尚未就绪",
     "findUnsupported": "当前编辑器不支持查找",
+    "previewChanged": "未能核对原片段，已从当前笔记的第一处匹配开始。",
     "noMatch": "未找到匹配",
     "noMatchLoadedPortion": "已加载部分无匹配（长文）",
     "scopeLoadedPortion": "范围：当前笔记已加载部分（长文），未加载内容不参与查找和替换。",

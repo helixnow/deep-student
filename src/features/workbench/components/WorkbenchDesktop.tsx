@@ -67,6 +67,9 @@ import { ImmersiveHint } from './ImmersiveHint';
 import { DesktopShortcutsLayer } from './DesktopShortcuts';
 import { WindowShell } from './WindowShell';
 import { SnapPreview } from './SnapPreview';
+import { CompactWindowStrip } from './CompactWindowStrip';
+import { isWebUiShell } from '@/utils/platform';
+import { WEBUI_MOBILE_BREAKPOINT_PX } from '@/shared/workbenchViewport';
 import { enableInteractionTrace } from '../core/interactionTrace';
 import { isWorkbenchDiagnosticsRequested } from '../core/workbenchDiagnosticsGate';
 import {
@@ -806,7 +809,10 @@ export const WorkbenchDesktop: React.FC = () => {
     const pair = getActiveTilingPair(orderedWindows);
     return pair ? { leftId: pair.left.id, rightId: pair.right.id } : null;
   }, [orderedWindows]);
-  const isNarrowDesktop = useWindowStore((s) => s.desktopSize.w > 0 && s.desktopSize.w <= 767);
+  const isNarrowDesktop = useWindowStore((s) => s.desktopSize.w > 0 && s.desktopSize.w < WEBUI_MOBILE_BREAKPOINT_PX);
+  // Only retained Web sessions reach the compact desktop. Native mobile and a
+  // narrow Web cold start stay in the standard mobile shell.
+  const compact = isNarrowDesktop && isWebUiShell();
   const windowLayerBottomStyle = isNarrowDesktop
     ? 'var(--wb-mobile-dock-clearance, 0px)'
     : `${desktopDockClearancePx}px`;
@@ -966,6 +972,8 @@ export const WorkbenchDesktop: React.FC = () => {
           />
         )}
 
+        {compact && !immersiveWindowId && <CompactWindowStrip />}
+
         {/* 窗口层：自成 stacking context（COORDINATION 裁决），内部 zIndex 与 overlay 定值互不干扰。
             层本身指针穿透（空桌面引导可点），窗口壳 / 中缝各自恢复 pointer-events */}
         <div
@@ -982,11 +990,12 @@ export const WorkbenchDesktop: React.FC = () => {
             <WindowShell
               key={win.id}
               windowId={win.id}
+              compact={compact}
               tileMargin={tileMargin}
               onSnapZoneChange={handleSnapZoneChange}
             />
           ))}
-          {tilingPair && (
+          {tilingPair && !compact && (
             <TilingDivider
               leftId={tilingPair.leftId}
               rightId={tilingPair.rightId}
@@ -1030,7 +1039,11 @@ export const WorkbenchDesktop: React.FC = () => {
       <ImmersiveHint />
 
       {/* SnapPreview 使用工作区测得的物理偏移，固定层也不会碰到顶栏。 */}
-      <SnapPreview margin={tileMargin} desktopOffset={desktopOffset} />
+      <SnapPreview
+        margin={tileMargin}
+        desktopOffset={desktopOffset}
+        releasedDockHeight={isNarrowDesktop ? 0 : desktopDockClearancePx}
+      />
 
       {devPanel && <WorkbenchDevPanel />}
       <ContentCloseConfirmationHost />

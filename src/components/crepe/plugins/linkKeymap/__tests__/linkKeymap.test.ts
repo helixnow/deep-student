@@ -2,6 +2,8 @@ import { Schema } from '@milkdown/prose/model';
 import { EditorState, TextSelection } from '@milkdown/prose/state';
 import { describe, expect, it, vi } from 'vitest';
 
+import { MENU_COMMAND_PALETTE_EVENT } from '@/menu/menuEvents';
+import { shortcutManager } from '@/command-palette/registry/shortcutManager';
 import { createLinkKeymapBindings, createModKLinkCommand } from '../index';
 import { setEditingProfile } from '../../../editingProfile';
 import { resolveLinkKeymapAction } from '../resolveLinkAction';
@@ -153,12 +155,8 @@ describe('createLinkKeymapBindings / Mod-k', () => {
       expect(addLink).not.toHaveBeenCalled();
       expect(editLink).not.toHaveBeenCalled();
       expect(dispatched).toHaveLength(1);
-      const ev = dispatched[0] as KeyboardEvent;
-      expect(ev.type).toBe('keydown');
-      expect(ev.key).toBe('k');
-      expect(ev.code).toBe('KeyK');
-      expect(ev.metaKey || ev.ctrlKey).toBe(true);
-      expect(ev.target instanceof Element).toBe(false);
+      expect(dispatched[0]).toBeInstanceOf(CustomEvent);
+      expect(dispatched[0].type).toBe(MENU_COMMAND_PALETTE_EVENT);
     }
   });
 
@@ -176,11 +174,24 @@ describe('createLinkKeymapBindings / Mod-k', () => {
       const dispatched = dispatchSpy.mock.calls.map(([event]) => event);
       dispatchSpy.mockRestore();
       expect(dispatched).toHaveLength(1);
-      const ev = dispatched[0] as KeyboardEvent;
-      expect(ev.type).toBe('keydown');
-      expect(ev.key).toBe('k');
-      expect(ev.metaKey || ev.ctrlKey).toBe(true);
-      expect(ev.target instanceof Element).toBe(false);
+      expect(dispatched[0]).toBeInstanceOf(CustomEvent);
+      expect(dispatched[0].type).toBe(MENU_COMMAND_PALETTE_EVENT);
+    }
+  });
+
+  it('leaves composition and customized shortcuts alone', () => {
+    const state = stateWithSelection('', 1, 1);
+    const cmd = createModKLinkCommand({} as never);
+    const spy = vi.spyOn(window, 'dispatchEvent');
+    const shortcut = vi.spyOn(shortcutManager, 'hasCustomShortcut');
+    try {
+      expect(cmd(state, undefined, { composing: true } as never)).toBe(false);
+      shortcut.mockReturnValue(true);
+      expect(cmd(state)).toBe(false);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      shortcut.mockRestore();
+      spy.mockRestore();
     }
   });
 

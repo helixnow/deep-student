@@ -16,6 +16,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Input } from '@/components/ui/shad/Input';
 import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
+import { noteSearchText } from '@/shared/notes/noteSearchText';
 import type { NotesFindMatch } from '@/events/notesFindQuery';
 import {
   BACK_PRIORITY,
@@ -284,11 +285,7 @@ const NoteMatchPreviews: React.FC<{
   const preview = useMemo(() => {
     if (!content || !query.trim()) return null;
     // 仅预览正文，避免将常见 Markdown 链接地址和图片路径列作正文命中。
-    const text = content
-      .replace(/\\([=*~])/g, '$1')
-      .replace(/^[ \t]*(?:[-*+] |\d+[.)] )(?:\[[ xX]\][ \t]+)?/gm, '')
-      .replace(/!?\[([^[\]\n]*)\]\([^\n)]*\)/g, '$1')
-      .replace(/^#{1,6}[ \t]+/gm, '').replace(/(==|\*\*|~~)([^\n]+?)\1/g, '$2');
+    const text = noteSearchText(content);
     const pattern = new RegExp(escapeRegExp(query.trim()), 'giu');
     const offsets: number[] = [];
     for (const hit of text.matchAll(pattern)) offsets.push(hit.index!);
@@ -318,7 +315,7 @@ const NoteMatchPreviews: React.FC<{
         return (
           <DsButton key={position} variant="ghost" size="sm" disabled={disabled}
             className="notes-search-match-preview"
-            onClick={event => onChoose({ index, before, after }, event.ctrlKey || event.metaKey)}>
+            onClick={event => onChoose({ index, before, after, rendered: true }, event.ctrlKey || event.metaKey)}>
             <span className="notes-search-match-index">{index + 1}</span>
             <span>{before}<mark className="nso-hl">{text.slice(position, end)}</mark>{after}</span>
           </DsButton>

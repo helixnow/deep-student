@@ -18,6 +18,7 @@ import {
 import {
   applyActiveSearchMarkInViewport,
   collectPageSearchMatches,
+  findLibraryPdfHit,
   createSearchProgressThrottle,
   normalizePdfLigatures,
   renderSearchHighlightedText,
@@ -70,6 +71,7 @@ import {
 import { PdfViewportPriorityContext, renderCancelablePdfCanvas } from './CancelablePdfCanvas';
 import type { PinnedPdfRegion } from './PdfPinnedRegionsOverlay';
 import type { PinRegionPayload } from './PdfRegionCapture';
+import { receiveLibraryPdfSearch, type LibraryPdfTarget } from '@/events/libraryPdfSearch';
 import { resourceIdFromDstuPath } from '../pdfAnnotationList';
 import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
@@ -781,10 +783,15 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const [replaySequence, setReplaySequence] = useState(0);
   const previousQueryRef = useRef<JumpHistoryEntry | null>(null);
   const replayQueryRef = useRef<JumpHistoryEntry | null>(null);
+  const pendingLibraryRef = useRef<LibraryPdfTarget | null>(null);
+  const [libraryHit, setLibraryHit] = useState<{
+    pageIndex: number; matchIndex: number; ranges: Map<number, SearchItemRange[]>;
+  } | null>(null);
   const pendingCenterRef = useRef(false);
   const cancelCueRef = useRef<(() => void) | undefined>(undefined);
   const startRectRef = useRef<DOMRect | undefined>(undefined);
   const interruptReadingJump = useCallback(() => {
+    pendingLibraryRef.current = null;
     pendingRestoreRef.current = null;
     unmarkedOriginRef.current = null;
     pendingCenterRef.current = false;
@@ -1093,6 +1100,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     if (prevFileSourceKeyRef.current === fileSourceKey) return;
     prevFileSourceKeyRef.current = fileSourceKey;
     replacedDocumentRef.current = true;
+    setLibraryHit(null);
     pdfDocRef.current = null;
     resizeAnchorRef.current = null;
     docLoadSeqRef.current += 1;
@@ -2005,13 +2013,15 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   // 页内搜索高亮：各页通过 WeakMap 缓存的 getPageSearchTextRenderer 稳定输出带 data-match-page/ordinal 的 <mark>，
   // 此处仅命令式切换 .ds-search-mark--current 并把当前命中居中到视口，点击 Next/Prev 零 TextLayer 重建。
   const searchHighlightActive = showSearch && searchRangesByPage.size > 0;
-  const currentSearchMatch = selectedMatchRef.current ? searchResults[currentSearchIndex] : undefined;
+  const currentSearchMatch = showSearch
+    ? selectedMatchRef.current ? searchResults[currentSearchIndex] : undefined
+    : libraryHit ?? undefined;
 
   useEffect(() => {
     const viewport = pageContainerRef.current;
     if (!viewport) return;
 
-    if (!showSearch || currentSearchMatch === undefined) {
+    if (currentSearchMatch === undefined) {
       applyActiveSearchMarkInViewport(viewport, undefined);
       return;
     }
@@ -4784,6 +4794,66 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   }, [selectionSourceId, resourcePath, vfsNodeResourceId]);
   const matchedResourceKey = JSON.stringify(matchedResourceIds);
 
+  // Verify only the page selected in the library. User input, a newer
+  // request or a source change interrupts the jump, including an in-flight read.
+  useEffect(() => {
+    if (showSearch) {
+      pendingLibraryRef.current = null;
+      setLibraryHit(null);
+    }
+  }, [showSearch]);
+
+  useEffect(() => {
+    const doc = pdfDocRef.current;
+    if (switchingDocument || !numPages || !doc) return;
+    const host = containerRef.current?.closest<HTMLElement>('[data-wb-window-id], [data-library-search-host]');
+    const windowId = host?.dataset.wbWindowId ?? host?.dataset.librarySearchHost;
+    if (!windowId) return;
+    return receiveLibraryPdfSearch(windowId, matchedResourceIds, target => {
+      clearSearchResults();
+      setShowSearch(false);
+      setSearchQuery('');
+      setLibraryHit(null);
+      const request = { ...target };
+      pendingLibraryRef.current = request;
+      const current = () => pendingLibraryRef.current === request && pdfDocRef.current === doc && fileSourceKey.active;
+      const fallback = () => {
+        if (!current()) return;
+        pendingLibraryRef.current = null;
+        showGlobalNotification('warning', t('pdf:toolbar.library_excerpt_changed'));
+        setSearchQuery(target.query);
+        setShowSearch(true);
+      };
+      const verify = async () => {
+        const pageIndex = target.page;
+        if (pageIndex > doc.numPages) return fallback();
+        const page = await doc.getPage(pageIndex);
+        if (!current()) return;
+        const text = await page.getTextContent();
+        if (!current()) return;
+        const matches = collectPageSearchMatches(
+          text.items as Array<{ str?: string; hasEOL?: boolean }>, target.query.trim().toLowerCase(),
+        );
+        const matchIndex = findLibraryPdfHit(
+          matches.offsets.map(offset => ({ pageIndex, text: matches.text, offset })), target,
+        );
+        if (matchIndex < 0) return fallback();
+        const ranges = new Map<number, SearchItemRange[]>();
+        for (const [item, entries] of matches.itemRanges) {
+          const selected = entries.filter(entry => entry.matchOrdinal === matchIndex);
+          if (selected.length) ranges.set(item, selected);
+        }
+        initialScrollDoneRef.current = true;
+        goToPageRef.current(pageIndex, { forceJump: true });
+        // The ordinary search observer handles virtualized text layers,
+        // zoom and scroll interruption without a second scroll controller.
+        pendingCenterRef.current = true;
+        setLibraryHit({ pageIndex, matchIndex, ranges });
+      };
+      void verify().catch(fallback);
+    });
+  }, [switchingDocument, numPages, matchedResourceIds, clearSearchResults, fileSourceKey, t]);
+
   // 定位脉冲：pointer-events: none（CSS），绝不挡住下方划词 / 点击；1800ms 自动淡出
   useEffect(() => setAutoExcerptActive(false), [fileSourceKey, resourcePath]);
   const anchorPulseOverlay = usePdfAnchorReveal({
@@ -5055,12 +5125,13 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const renderPage = useCallback((pageNum: number) => {
     // 搜索高亮激活时即使用户关闭了文本选择也临时渲染文本层（否则命中不可见）
     const enableTextLayer =
-      (resolvedEnableTextSelection || searchHighlightActive) &&
+      (resolvedEnableTextSelection || searchHighlightActive || libraryHit?.pageIndex === pageNum) &&
       Math.abs(pageNum - currentPage) <= textLayerRange;
     const enableAnnotationLayer =
       pdfSettings.enableAnnotationLayerByDefault &&
       Math.abs(pageNum - currentPage) <= annotationLayerRange;
-    const pageSearchRanges = searchHighlightActive ? searchRangesByPage.get(pageNum) : undefined;
+    const pageSearchRanges = searchHighlightActive ? searchRangesByPage.get(pageNum)
+      : libraryHit?.pageIndex === pageNum ? libraryHit.ranges : undefined;
     const customTextRenderer = pageSearchRanges
       ? getPageSearchTextRenderer(pageSearchRanges)
       : ligatureTextRenderer;
@@ -5253,6 +5324,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     rotation,
     scale,
     searchHighlightActive,
+    libraryHit,
     searchRangesByPage,
     textLayerRange,
     trimMargins,

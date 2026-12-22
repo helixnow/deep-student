@@ -1,0 +1,50 @@
+/* The strip occupies its own row. No animated layout or transient overlay over the editor. */
+.wb-compact-windows {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: var(--wb-z-window-layer);
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: none;
+  padding: 3px 6px 4px;
+  height: 42px;
+  background: hsl(var(--background));
+  border-bottom: 1px solid hsl(var(--border));
+}
+
+.wb-compact-windows .wb-compact-window {
+  flex: 1 0 92px;
+  min-width: 0;
+  height: 34px;
+  gap: 6px;
+  padding-inline: 8px;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.wb-compact-windows .wb-compact-window[aria-pressed='true'] {
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font-weight: 600;
+  box-shadow: inset 0 -2px hsl(var(--primary));
+}
+
+.wb-compact-windows .wb-compact-window:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+.wb-compact-windows ~ [data-wb-window-layer] {
+  top: 42px;
+}
+
+/* The note toolbar is a fixed portal. Reserve the same bottom lane as the
+   window layer instead of covering the Dock reveal handle with formatting. */
+@media (max-width: 767px) {
+  :root:has([data-wb-compact='true'][data-focused]) .mobile-editor-toolbar:not([data-keyboard-open='true']):not([data-collapsed='true']) {
+    bottom: max(var(--wb-mobile-dock-handle-clearance, 0px), var(--wb-mobile-dock-clearance, 0px));
+  }
+}

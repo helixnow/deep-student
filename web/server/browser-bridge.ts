@@ -843,6 +843,9 @@ export class WebBrowserBridge {
       }
 
       case 'browser.extractContent': {
+        if (args.selectionOnly === true) {
+          return this.requireActiveSurface().extractContent({ selectionOnly: true });
+        }
         const extractOptions: Parameters<RemoteCdpBrowserSurface['extractContent']>[0] = {};
         if (typeof args.maxChars === 'number' && Number.isFinite(args.maxChars)) {
           extractOptions.maxChars = args.maxChars;
