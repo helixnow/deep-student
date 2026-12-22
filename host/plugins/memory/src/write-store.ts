@@ -7,7 +7,7 @@
  * The facade remains on `MemoryServiceImpl`; this store owns the write logic.
  */
 import { reviseFactLines } from './fact-revision.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type {
   BatchOperationResult, MemoryPurpose, MemoryReadOutput, MemoryType, MemoryWriteOutput,
   SmartWriteOutput,
@@ -213,10 +213,29 @@ export class MemoryWriteStore {
   private deleteInTransaction(note: VfsNote): boolean {
     const { db, deps } = this.host;
     deleteNoteWithFolderItem(deps, db, note.id);
-    if (hasLiveNoteReference(db, note.resourceId)) return false;
-    deps.repos.embeddingUnits.purgeIndexArtifactsByResource(db, note.resourceId);
-    markDisabled(deps, db, note.resourceId, 'note deleted');
+    return this.retireUnreferencedResource(db, note.resourceId);
+  }
+
+  retireUnreferencedResource(db: SqlExecutor, resourceId: string): boolean {
+    if (hasLiveNoteReference(db, resourceId)) return false;
+    const { deps } = this.host;
+    deps.repos.embeddingUnits.purgeIndexArtifactsByResource(db, resourceId);
+    deps.repos.embeddingDims.refreshCountsFromSegments(db);
+    markDisabled(deps, db, resourceId, 'note deleted');
     return true;
+  }
+
+  async drainRetiredRows(): Promise<void> {
+    // An enclosing writer can still roll back. The index worker also drains
+    // committed rows. Never acknowledge them through the disabled Lance stub.
+    if (this.host.inOuterTransaction() || this.host.db.inTransaction) return;
+    try {
+      if (!ctxGet(this.host.hostContext, 'vector')) return;
+      const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
+      await index?.indexing.drainLanceOrphanQueue(200);
+    } catch (error) {
+      this.host.warn(`[Memory] Failed to drain retired vector rows: ${errorText(error)}`);
+    }
   }
 
   async delete(noteId: string, source: SmartWriteSource | 'semantic_dedup' = 'handler',
@@ -232,16 +251,8 @@ export class MemoryWriteStore {
           tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, performDelete),
           { behavior: 'immediate' },
         );
-    // An outer transaction can still roll back. Leave its rows to the durable queue.
-    if (retired && !this.host.inOuterTransaction() && !this.host.db.inTransaction) {
-      try {
-        const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
-        if (!index) throw new Error('vfsIndex is not available');
-        await index.lance.deleteByResource('text', note.resourceId);
-      } catch (error) {
-        this.host.warn(`[Memory] Failed to delete lance index for ${note.resourceId} (will rely on disabled state): ${errorText(error)}`);
-      }
-    }
+    // Keep reference cleanup and audit synchronous while the caller owns the transaction.
+    if (retired && !this.host.inOuterTransaction()) await this.drainRetiredRows();
     try { removeIncomingRefs(this.host.deps, this.host.db, noteId, message => this.host.info(message)); }
     catch (error) { this.host.warn(`[Memory] Failed to clean incoming _ref tags for ${noteId}: ${errorText(error)}`); }
     this.host.info(`[Memory] Deleted note: ${noteId}`);
@@ -629,7 +640,7 @@ export class MemoryWriteStore {
     if (!add && source === 'auto_extract' && (target !== before.matches[0] || decision.event === 'DELETE')) {
       return decline('自动修改需要唯一同目录同名目标，删除替换需用户确认');
     }
-    let removed: string | undefined;
+    let retired = false;
     const output = this.commitFact(reservation, () => {
       verifyFact(this.host, before, title);
       const folderId = this.host.resolveWriteTargetFolderId(folderPath, true);
@@ -646,8 +657,10 @@ export class MemoryWriteStore {
       if (add) return create(decision.reason);
       const note = verifyCandidate(this.host, target!, version!);
       if (decision.event === 'DELETE') {
-        if (this.deleteInTransaction(note)) removed = note.resourceId;
-        return create(decision.reason);
+        // Make a reused resource visible to the last-owner check before removing its old note.
+        const replacement = create(decision.reason);
+        retired = this.deleteInTransaction(note);
+        return replacement;
       }
       const prior = getNoteContent(this.host.deps, this.host.db, note.id);
       // Only the legacy verbatim replace_line protocol supplies its replacement via the candidate.
@@ -671,15 +684,7 @@ export class MemoryWriteStore {
       return { noteId: updated.id, resourceId: updated.resourceId, isNew: false, event: decision.event,
         confidence: decision.confidence, reason: decision.reason, downgraded: false };
     });
-    if (removed !== undefined && removed !== output.resourceId && !this.host.inOuterTransaction() && !this.host.db.inTransaction) {
-      try {
-        const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
-        if (!index) throw new Error('vfsIndex is not available');
-        await index.indexing.deleteResourceIndex(removed);
-      } catch (error) {
-        this.host.warn(`[Memory] Failed to delete Lance rows for ${removed} after atomic replacement: ${errorText(error)}`);
-      }
-    }
+    if (retired) await this.drainRetiredRows();
     return output;
   }
 

@@ -30,7 +30,7 @@ interface LogEntry {
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => { await cleanup?.(); cleanup = undefined; });
 
-async function setup(vector: { connect(path: string): Promise<never> } | undefined) {
+async function setup(vector: { connect(path: string): Promise<unknown> } | undefined) {
   const { dir, storage, report } = await createMigratedMemoryStorage('memory-delete-purge-');
   expect(report.success).toBe(true);
   const settings = createSettingsService({
@@ -97,7 +97,7 @@ async function writeIndexedNote(fx: Fixture, title: string, lanceRowId: string) 
     textContent: `${title} body`, textSource: 'native',
   });
   fx.repos.embeddingSegments.create(fx.db, {
-    unitId: unit.id, segmentIndex: 0, modality: 'text', embeddingDim: 4, lanceRowId,
+    unitId: unit.id, segmentIndex: 0, modality: 'text', embeddingDim: 64, lanceRowId,
     contentText: `${title} body`, contentHash: null, startPos: 0, endPos: 1, metadataJson: null,
   });
   return written;
@@ -120,7 +120,8 @@ const memoryLogs = (logs: readonly LogEntry[]) => logs.filter(entry => entry.tar
 
 describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)', () => {
   it('delete_with_source: Lance delete failure only warns; purge still queues orphans; info precedes audit', async () => {
-    const fx = await setup({ connect: async () => { throw new Error('vector engine offline'); } });
+    const connect = vi.fn(async () => { throw new Error('vector engine offline'); });
+    const fx = await setup({ connect });
     const target = await writeIndexedNote(fx, 'Delete target', 'lance-row-target');
     const referrer = await fx.host.invoke('memory_write', {
       title: 'Referrer', content: 'points at target',
@@ -147,17 +148,14 @@ describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)
       .toEqual(['keep']);
 
     const deleteLogs = memoryLogs(fx.logs.slice(before));
-    const lanceWarn = deleteLogs.findIndex(entry => entry.level === 'warn' && entry.message.startsWith(
-      `[Memory] Failed to delete lance index for ${target.resourceId} (will rely on disabled state): `));
-    expect(lanceWarn).toBeGreaterThanOrEqual(0);
-    expect(deleteLogs[lanceWarn]!.message).toContain('vector engine offline');
-    expect(deleteLogs[lanceWarn]!.indexState).toBe('disabled');
-    expect(deleteLogs.some(entry => entry.message.startsWith('[Memory] Failed to purge index artifacts'))).toBe(false);
+    expect(connect).toHaveBeenCalled();
+    expect(fx.db.get('SELECT retry_count, last_error FROM __lance_orphan_queue WHERE lance_row_id=?1',
+      ['lance-row-target'])).toEqual({ retry_count: 1, last_error: 'lance delete failed' });
     const refInfo = deleteLogs.findIndex(entry => entry.level === 'info'
       && entry.message === `[Memory] Removed dangling _ref tags pointing to ${target.noteId} from 1 notes`);
     const deletedInfo = deleteLogs.findIndex(entry => entry.level === 'info'
       && entry.message === `[Memory] Deleted note: ${target.noteId}`);
-    expect(refInfo).toBeGreaterThan(lanceWarn);
+    expect(refInfo).toBeGreaterThanOrEqual(0);
     expect(deletedInfo).toBeGreaterThan(refInfo);
     expect(deleteLogs[refInfo]!.indexState).toBe('disabled');
     expect(deleteLogs[deletedInfo]!.deleteAudits).toBe(0);
@@ -192,7 +190,7 @@ describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)
       [target.noteId])).toBe(1);
   });
 
-  it('rolls back soft deletion, memberships and index changes if queue insertion fails', async () => {
+  it.each(['memory_delete', 'vfs_delete_note'] as const)('%s rolls back if queue insertion fails', async command => {
     const fx = await setup(undefined);
     const target = await writeIndexedNote(fx, 'Purge fails', 'lance-row-purge');
     const before = counts(fx.db, target.resourceId, 'lance-row-purge');
@@ -200,7 +198,8 @@ describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)
     const previous = state();
     fx.db.exec(`CREATE TRIGGER fail_orphan BEFORE INSERT ON __lance_orphan_queue
       BEGIN SELECT RAISE(ABORT, 'orphan queue offline'); END`);
-    await expect(fx.host.invoke('memory_delete', { noteId: target.noteId })).rejects.toThrow('orphan queue offline');
+    await expect(fx.host.invoke(command, command === 'memory_delete' ? { noteId: target.noteId } : { id: target.noteId }))
+      .rejects.toThrow('orphan queue offline');
     expect(await fx.host.invoke('memory_read', { noteId: target.noteId })).toMatchObject({ title: 'Purge fails' });
     expect(counts(fx.db, target.resourceId, 'lance-row-purge')).toEqual(before);
     expect(state()).toBe(previous);
@@ -208,7 +207,7 @@ describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)
       [target.noteId])).toBe(0);
   });
 
-  it('retains shared units and vectors until the last live note is deleted', async () => {
+  it.each(['memory_delete', 'vfs_delete_note'] as const)('%s retains shared units until the last owner', async command => {
     const connect = vi.fn(async () => { throw new Error('offline'); });
     const fx = await setup({ connect });
     const target = await writeIndexedNote(fx, 'Shared', 'row-shared');
@@ -218,16 +217,129 @@ describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)
     fx.db.run("UPDATE resources SET index_state='indexed' WHERE id=?1", [target.resourceId]);
     const before = counts(fx.db, target.resourceId, 'row-shared');
     connect.mockClear();
-    await fx.host.invoke('memory_delete', { noteId: target.noteId });
+    const remove = (noteId: string) => fx.host.invoke(command, command === 'memory_delete' ? { noteId } : { id: noteId });
+    await remove(target.noteId);
+    expect(fx.db.pluck("SELECT COUNT(*) FROM memory_audit_log WHERE note_id=?1 AND operation='delete'",
+      [target.noteId])).toBe(1);
     expect(connect).not.toHaveBeenCalled();
     expect(counts(fx.db, target.resourceId, 'row-shared')).toEqual(before);
     expect(fx.db.pluck('SELECT index_state FROM resources WHERE id=?1', [target.resourceId])).toBe('indexed');
     expect(await fx.host.invoke('memory_read', { noteId: peer.noteId })).toMatchObject({ content: 'Shared body' });
-    await fx.host.invoke('memory_delete', { noteId: peer.noteId });
+    await remove(peer.noteId);
+    await vi.waitFor(() => expect(fx.db.pluck('SELECT retry_count FROM __lance_orphan_queue WHERE lance_row_id=?1',
+      ['row-shared'])).toBe(1));
     expect(connect).toHaveBeenCalled();
+    expect(fx.db.pluck('SELECT index_state FROM resources WHERE id=?1', [target.resourceId])).toBe('disabled');
     expect(counts(fx.db, target.resourceId, 'row-shared')).toMatchObject({
       units: 0, queued: { resource_id: target.resourceId },
     });
+  });
+
+  it('keeps both modalities queued on partial failure and retries only the retired row IDs', async () => {
+    const attempts: Array<[string, string]> = [];
+    let fail = true;
+    const fx = await setup({ connect: async () => ({
+      tableNames: async () => ['vfs_emb_text_64', 'vfs_emb_multimodal_64'],
+      openTable: async (table: string) => ({
+        delete: async (filter: string) => {
+          attempts.push([table, filter]);
+          if (fail && table === 'vfs_emb_multimodal_64') throw new Error('multimodal offline');
+        },
+      }),
+    }) });
+    const target = await writeIndexedNote(fx, 'Dual', 'old-text');
+    const unitId = fx.db.pluck<string>("SELECT unit_id FROM vfs_index_segments WHERE lance_row_id='old-text'")!;
+    fx.repos.embeddingSegments.create(fx.db, {
+      unitId, segmentIndex: 0, modality: 'multimodal', embeddingDim: 64, lanceRowId: 'old-mm',
+      contentText: null, contentHash: null, startPos: null, endPos: null, metadataJson: null,
+    });
+    const dims = fx.repos.embeddingDims;
+    const modalities = ['text', 'multimodal'];
+    for (const modality of modalities) dims.register(fx.db, 64, modality);
+    dims.refreshCountsFromSegments(fx.db);
+    const records = () => modalities.map(m => dims.getByKey(fx.db, 64, m)?.recordCount);
+    expect(records()).toEqual([1, 1]);
+    attempts.length = 0;
+    await fx.host.invoke('memory_delete', { noteId: target.noteId });
+    expect(records()).toEqual([0, 0]);
+    expect(fx.db.pluck('SELECT COUNT(*) FROM __lance_orphan_queue WHERE retry_count=1')).toBe(2);
+    expect(attempts.map(([table]) => table)).toEqual(['vfs_emb_text_64', 'vfs_emb_multimodal_64']);
+    fail = false;
+    fx.db.exec('UPDATE __lance_orphan_queue SET next_retry_at=0');
+    expect(await fx.host.ctx.vfsIndex.indexing.drainLanceOrphanQueue(200)).toBe(2);
+    expect(attempts).toHaveLength(4);
+    for (const [, filter] of attempts) {
+      expect(filter).toContain('embedding_id IN');
+      expect(filter).toContain('old-text');
+      expect(filter).toContain('old-mm');
+      expect(filter).not.toContain(target.resourceId);
+    }
+    expect(fx.db.pluck('SELECT COUNT(*) FROM __lance_orphan_queue')).toBe(0);
+    expect(fx.db.pluck('SELECT index_state FROM resources WHERE id=?1', [target.resourceId])).toBe('disabled');
+  });
+
+  it('does not touch vectors or persist a retirement on outer rollback', async () => {
+    const connect = vi.fn(async () => { throw new Error('offline'); });
+    const fx = await setup({ connect });
+    const target = await writeIndexedNote(fx, 'Rollback', 'rollback-row');
+    const svc = fx.host.ctx.memory as unknown as MemoryServiceImpl;
+    const before = counts(fx.db, target.resourceId, 'rollback-row');
+    let deletion: Promise<void> | undefined;
+    connect.mockClear();
+    expect(() => fx.db.transaction(tx => svc.withDbOverride(tx as unknown as DatabaseHandle, () => {
+      deletion = svc.delete(target.noteId);
+      expect(counts(fx.db, target.resourceId, 'rollback-row').queued).toBeDefined();
+      throw new Error('outer rollback');
+    }))).toThrow('outer rollback');
+    await deletion;
+    expect(connect).not.toHaveBeenCalled();
+    expect(counts(fx.db, target.resourceId, 'rollback-row')).toEqual(before);
+    expect(svc.read(target.noteId)).not.toBeNull();
+    expect(fx.db.pluck("SELECT COUNT(*) FROM memory_audit_log WHERE note_id=?1 AND operation='delete'",
+      [target.noteId])).toBe(0);
+  });
+
+  it.each(['distinct', 'reused', 'shared'])('retires only the last owner on smart DELETE (%s)', async kind => {
+    const fx = await setup({ connect: async () => ({ tableNames: async () => [] }) });
+    const svc = fx.host.ctx.memory as unknown as MemoryServiceImpl;
+    const target = await writeIndexedNote(fx, 'Preference', 'smart-row');
+    const before = counts(fx.db, target.resourceId, 'smart-row');
+    const indexing = fx.host.ctx.vfsIndex.indexing;
+    const deleteIndex = vi.spyOn(indexing, 'deleteResourceIndex');
+    const drain = vi.spyOn(indexing, 'drainLanceOrphanQueue');
+    vi.spyOn(svc, 'memoryDecisionCompletion').mockReturnValue({
+      callMemoryDecisionRawPrompt: async () => ({ assistant_message: JSON.stringify({
+        event: 'DELETE', target_note_id: target.noteId, confidence: 0.99, reason: 'replacement',
+      }) }),
+    });
+    if (kind === 'shared') {
+      const peer = svc.write(null, 'Other owner', 'Preference body', 'create');
+      fx.db.run('UPDATE notes SET resource_id=?1 WHERE id=?2', [target.resourceId, peer.noteId]);
+    }
+    if (kind === 'reused') {
+      const create = svc.deps.notes.createNoteInFolder;
+      vi.spyOn(svc.deps.notes, 'createNoteInFolder').mockImplementationOnce((params, folder, db) => {
+        const note = create(params, folder, db);
+        db!.run('UPDATE notes SET resource_id=?1 WHERE id=?2', [target.resourceId, note.id]);
+        return { ...note, resourceId: target.resourceId };
+      });
+    }
+    fx.db.run("UPDATE resources SET index_state='indexed' WHERE id=?1", [target.resourceId]);
+    const result = await svc.writeSmart(null, 'Preference', 'I prefer short answers', 'fact', null, null);
+    expect(result).toMatchObject({ event: 'DELETE', isNew: true });
+    expect(svc.read(target.noteId)).toBeNull();
+    expect(deleteIndex).not.toHaveBeenCalled();
+    const state = fx.db.pluck('SELECT index_state FROM resources WHERE id=?1', [target.resourceId]);
+    if (kind === 'distinct') {
+      expect(drain).toHaveBeenCalled();
+      expect(state).toBe('disabled');
+      expect(counts(fx.db, target.resourceId, 'smart-row')).toMatchObject({ units: 0, queued: undefined });
+    } else {
+      expect(drain).not.toHaveBeenCalled();
+      expect(result.resourceId === target.resourceId).toBe(kind === 'reused');
+      expect(state).toBe(kind === 'reused' ? 'pending' : 'indexed');
+      expect(counts(fx.db, target.resourceId, 'smart-row')).toEqual(before);
+    }
   });
 
   it.each(['update', 'append'] as const)('rolls back title-based %s if pending fails', async mode => {

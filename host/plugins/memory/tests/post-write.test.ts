@@ -73,7 +73,7 @@ describe('post-write side effects', () => {
 
     const resourceId = updated.resourceId;
     await host.host.invoke('memory_delete', { noteId: created.noteId });
-    expect(host.index.deleted).toContain(resourceId);
+    expect(host.index.deleted).not.toContain(resourceId);
     await vi.waitFor(() => {
       expect(host.db.get<{ index_state: string }>(
         'SELECT index_state FROM resources WHERE id = ?1', [resourceId])?.index_state)

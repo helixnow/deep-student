@@ -4,7 +4,7 @@ import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import { VfsError } from '../../vfs/portable.ts';
 import { VfsRepositoryError } from '../../vfs-repos/api.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, TransactionScope } from '../../../platform/storage/api.ts';
 import type { NoteRepository } from '../../notes/api.ts';
 import type { VfsNote } from '../../../../contracts/ipc/generated/_shared.ts';
 import { validateIdFormat } from './resources.ts';
@@ -132,18 +132,16 @@ export function deleteNote(deps: NoteDeps, id: string): null {
   } catch (error) {
     return fail(error);
   }
-  const continuations = deps.hooks.capture(id);
   try {
-    deps.notes.deleteNoteWithFolderItem(id, deps.conn());
+    deps.conn().transaction(tx => {
+      // The note, its memberships and any durable cleanup must commit together.
+      // Existing zero-argument hooks ignore the optional transaction scope.
+      const continuations: Array<(scope: TransactionScope) => void> = deps.hooks.capture(id);
+      deps.notes.deleteNoteWithFolderItem(id, tx);
+      for (const run of continuations) run(tx);
+    }, { behavior: 'immediate' });
   } catch (error) {
     return fail(error);
-  }
-  for (const run of continuations) {
-    try {
-      run();
-    } catch (error) {
-      deps.log.warn('[VFS::handlers] Note delete continuation failed for %s: %s', id, error);
-    }
   }
   return null;
 }

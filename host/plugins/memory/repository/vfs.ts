@@ -31,6 +31,7 @@ export interface MemoryVfsDependencies {
     readonly resources: Pick<ResourceRepository, 'createOrReuseWithHash'>;
     readonly indexStates: Pick<IndexStateRepository,
       'markPending' | 'markDisabledWithReason' | 'markIndexed'>;
+    readonly embeddingDims: Pick<VfsReposService['embeddingDims'], 'refreshCountsFromSegments'>;
     readonly embeddingUnits: Pick<import('../../vfs-repos/api.ts').IndexUnitRepository,
       'purgeIndexArtifactsByResource'>;
     readonly todos: Pick<TodoRepository,

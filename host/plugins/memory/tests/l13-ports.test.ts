@@ -293,9 +293,11 @@ describe('memory note-delete hook', () => {
     }) as MemoryWriteOutput;
     const continuation = recorder.registered[0]!.captureDelete(written.noteId);
     expect(continuation).not.toBeNull();
+    current.notes.repository.deleteNoteWithFolderItem(written.noteId, current.db);
     continuation!();
 
-    await expect.poll(() => current!.index.deleted).toContain(written.resourceId);
+    expect(current.index.deleted).not.toContain(written.resourceId);
+    expect(current.db.pluck('SELECT index_state FROM resources WHERE id=?1', [written.resourceId])).toBe('disabled');
     const audit = current.db.get<{ operation: string; note_id: string; source: string }>(
       "SELECT operation, note_id, source FROM memory_audit_log WHERE note_id = ?1 AND operation = 'delete'",
       [written.noteId]);

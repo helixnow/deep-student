@@ -534,6 +534,7 @@ export function createReposDouble(): VfsReposService {
     studySpaces: new StudySpaceRepo(),
     // This double has no Lance rows. Real queue writes use the owners in delete-index-purge.test.ts.
     embeddingUnits: { purgeIndexArtifactsByResource: () => 0 },
+    embeddingDims: { refreshCountsFromSegments() {} },
   } as unknown as VfsReposService;
 }
 
