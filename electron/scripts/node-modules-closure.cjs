@@ -78,7 +78,31 @@ const PACKAGE_EXCLUDES = Object.freeze({
 
 /** 某个顶层包的 FileSet filter：先全选，再按顺序排除（electron-builder 的过滤是后出现的规则优先）。 */
 function packageFilter(name, target) {
+  // LibreOfficeKit ships the exact source patches, headers and notices for this
+  // engine. Applying COMMON_EXCLUDES to it would silently strip part of them.
+  if (name.startsWith('@deepseek-ai/libreoffice-kit-')) return ['**/*'];
+  if (name === '@deepseek-ai/libreoffice-kit') {
+    const platform = `${target.platform}-${target.arch}`;
+    return ['**/*', '!frame-forwarding/prebuilds/**', `frame-forwarding/prebuilds/${platform}/**`];
+  }
   return ['**/*', ...COMMON_EXCLUDES, ...(PACKAGE_EXCLUDES[name]?.(target) ?? [])];
+}
+
+/** npm treats the platform-specific engine as optional, even when its download fails. */
+function officeEngineForTarget(closure, target) {
+  const entry = '@deepseek-ai/libreoffice-kit';
+  const platform = `${target.platform}-${target.arch}${target.platform === 'linux' ? '-glibc' : ''}`;
+  const name = `${entry}-${platform}`;
+  const version = readManifest(closure.get(entry)).optionalDependencies[name];
+  const dir = closure.get(name);
+  if (!dir || !version || readManifest(dir).version !== version) {
+    throw new Error(`Desktop packaging requires ${name}@${version ?? 'unsupported'}; install optional dependencies for the target platform.`);
+  }
+  const prebuild = JSON.parse(readFileSync(path.join(dir, 'prebuilds.json'), 'utf8'));
+  if (prebuild.platform !== platform || prebuild.version !== version || prebuild.status !== 'built' || prebuild.engine?.kind !== 'native') {
+    throw new Error(`Incompatible LibreOfficeKit prebuild for ${platform}`);
+  }
+  return { name, prebuild };
 }
 
 /**
@@ -140,4 +164,4 @@ function productionFileSets(projectDir, target, extraRoots = []) {
     .map((key) => ({ from: closure.get(key), to: `node_modules/${key}`, filter: packageFilter(packageNameOf(key), target) }));
 }
 
-module.exports = { collectProductionClosure, productionFileSets, platformMatches, packageFilter };
+module.exports = { collectProductionClosure, productionFileSets, platformMatches, packageFilter, officeEngineForTarget };

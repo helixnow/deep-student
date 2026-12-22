@@ -11,4 +11,7 @@ export function selectionAnchor(source: SelectionRefData['source']) {
   if (kind === 'note' && anchor.kind === 'note' && anchor.blockId && locator === `block:${anchor.blockId}`) return anchor;
   if (kind === 'document' && anchor.kind === 'custom' && anchor.namespace === 'table'
     && locator === `cells:${anchor.locator}`) return anchor;
+  if (kind === 'document' && anchor.kind === 'custom' && anchor.namespace === 'office'
+    && /^(?:docx|pptx|xlsx):[1-9]\d*$/.test(anchor.locator)
+    && locator === `office:${anchor.locator}`) return anchor;
 }

@@ -1,6 +1,9 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 
 import { registerEventEntries } from '@/hooks/useEventRegistry';
+import type { ContentSaveState } from '@/shared/content/contentDirtyRegistry';
+import { readShellPlatform } from '@/ui-kernel/services/shell-platform';
+import { isMobilePlatform } from '@/utils/platform';
 import { cn } from '@/utils/cn';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 
@@ -16,7 +19,12 @@ const PdfSelectionActions = lazy(() =>
 
 type RichDocumentKind = 'docx' | 'xlsx' | 'pptx';
 
-interface RichDocumentPreviewProps {
+export interface RichDocumentPreviewProps {
+  resourceType?: 'file' | 'textbook';
+  isActive?: boolean;
+  readOnly?: boolean;
+  focusScopeId?: string;
+  onSaveStateChange?: (state: ContentSaveState) => void;
   kind: RichDocumentKind;
   base64Content: string;
   fileName: string;
@@ -63,7 +71,7 @@ type SlideNavState = SlideNavInfo | null;
 /** Ctrl+滚轮的缩放灵敏度：deltaY(px) -> 乘法缩放指数 */
 const WHEEL_ZOOM_SENSITIVITY = 0.0022;
 
-export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
+const LightweightPreview: React.FC<RichDocumentPreviewProps> = ({
   kind,
   base64Content,
   fileName,
@@ -308,5 +316,20 @@ export const RichDocumentPreview: React.FC<RichDocumentPreviewProps> = ({
     </div>
   );
 };
+
+const OfficePreview = lazy(() => import('./office/OfficePreview'));
+
+export function RichDocumentPreview(props: RichDocumentPreviewProps) {
+  const lightweight = <LightweightPreview {...props} />;
+  if (readShellPlatform()?.kind !== 'desktop' || isMobilePlatform() ||
+      !props.base64Content || props.base64Content.length > 64 * 1024 * 1024) {
+    return lightweight;
+  }
+  return (
+    <Suspense fallback={props.fallback ?? null}>
+      <OfficePreview key={props.resourceId ?? props.fileName} {...props} lightweight={lightweight} />
+    </Suspense>
+  );
+}
 
 export default RichDocumentPreview;

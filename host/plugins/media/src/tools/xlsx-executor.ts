@@ -9,7 +9,7 @@ import { stripToolNamespace } from '../document-processing.ts';
 import { XLSX_EDIT_GATE_WORDING, canHandle, sensitivityLevel } from '../office-executors.ts';
 import { buildEditFidelityWarning, enforceEditPreflight, preflightForEdit } from '../office-fidelity.ts';
 import { collectOverwrittenFormulaCells } from '../xlsx-formulas.ts';
-import { deliverOfficeBytes } from './office-delivery.ts';
+import { deliverGeneratedOffice, deliverOfficeBytes } from './office-delivery.ts';
 import { checkParseSize, withPrefix, type OfficeToolDeps } from './office-common.ts';
 import {
   argumentsOf, replacementPairs, requiredStringArg, runToolCall, stringArg, utf8Length,
@@ -168,9 +168,7 @@ export class XlsxToolExecutor {
     const fileName = stringArg(args, 'file_name') ?? 'generated.xlsx';
     const folderId = stringArg(args, 'folder_id');
     const bytes = await withPrefix('XLSX 生成失败', () => this.deps.parser().generateXlsxFromSpec(args.spec));
-    const output = deliverOfficeBytes(context, this.deps, args, {
-      bytes, format: 'xlsx', fileName, folderId, operation: 'create', sourceResourceId: null,
-    });
+    const output = await deliverGeneratedOffice(context, this.deps, args, { bytes, format: 'xlsx', fileName, folderId });
     output.message = `已生成 XLSX 文件「${fileName}」(${Math.trunc(bytes.length / 1024)}KB)`;
     return output;
   }

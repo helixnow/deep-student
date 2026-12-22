@@ -1,16 +1,16 @@
 # Third-Party Licenses | 第三方许可证
 
-本文件说明 DeepStudent（`v0.20.x` Electron / Capacitor / WebUI & PWA / Cordis 4 架构）的第三方许可证策略与重点依赖。随发行包交付的完整组件清单、版权声明与许可证全文由 `scripts/licenses/generate-third-party-notices.mjs` 生成至 `resources/legal/THIRD_PARTY_NOTICES.txt`（唯一权威路径；Electron 打包时复制到安装包 `resources/licenses/`，开发期由 Vite 提供给前端）。
+本文件说明 DeepStudent 的第三方许可证策略与重点依赖。`scripts/licenses/generate-third-party-notices.mjs` 将组件清单、版权声明、许可证及原生组件的源码获取方式写入 `resources/legal/THIRD_PARTY_NOTICES.txt`。Electron 将其复制到安装包 `resources/licenses/`，开发期由 Vite 提供给前端。原生引擎的完整第三方声明与源码材料保留在对应平台包中。
 
-This file describes DeepStudent's third-party licensing policy and notable dependencies (`v0.20.x` Electron / Capacitor / WebUI & PWA / Cordis 4 architecture). The complete component inventory, copyright notices, and license texts distributed with releases are generated at `resources/legal/THIRD_PARTY_NOTICES.txt` (single authoritative path, copied into `resources/licenses/` by Electron packaging and served by Vite in development).
+The component inventory, license notices and source locations are generated in `resources/legal/THIRD_PARTY_NOTICES.txt`. Electron copies the file to `resources/licenses/`. The platform-specific engine package also carries its original third-party notices and source materials.
 
-> 更新时间 / Updated: 2026-12-06
+> 更新时间 / Updated 2026-12-22
 
 ---
 
 ## 许可证合规声明
 
-DeepStudent 采用 **AGPL-3.0-or-later** 许可证。所有随发行包交付的第三方依赖均与该许可证兼容，并由 `npm run licenses:check` 持续门禁校验（禁止引入 `GPL-2.0-only`、`SSPL`、`BUSL`、`Commons-Clause` 或未授权专有依赖）：
+DeepStudent 采用 **AGPL-3.0-or-later** 许可证。第三方组件保留各自的授权条款。`npm run licenses:check` 核对组件清单、声明和已安装原生包的完整性，并检查项目禁止引入的许可类型。商业发行或变更分发方式时，应逐项核对实际交付的组件、修改内容和源码提供方式。
 
 - **MIT / Apache-2.0 / ISC / BSD-2-Clause / BSD-3-Clause / Zlib**：宽松许可证，允许在 AGPL-3.0 项目中使用，随包保留原版权声明与许可证文本
 - **MPL-2.0**：弱 Copyleft，修改文件需开源（本项目使用 `dompurify` 未修改源码，且优先选用其双许可中的 Apache-2.0 选项）
@@ -24,15 +24,34 @@ DeepStudent 采用 **AGPL-3.0-or-later** 许可证。所有随发行包交付的
 > 校验命令 / Check: `npm run licenses:check`
 > 前端产物包清单收集：`npm run licenses:frontend-packages`（写入 `resources/legal/frontend-bundle-packages.json`）
 
-生成器离线读取根目录 `package-lock.json` 与 `mobile/package-lock.json` 中实际随发行包交付的运行时依赖闭包，排除纯开发期工具（如 `eslint`、`playwright`、`vitest`、`sharp` 等 devDependency），并自动收集各包内的 `LICENSE` / `COPYING` / `NOTICE` / `COPYRIGHT` 文件。
+生成器离线读取根目录 `package-lock.json`、`mobile/package-lock.json` 和前端构建清单，收集发行包中各组件的 `LICENSE` / `COPYING` / `NOTICE` / `COPYRIGHT` 文件，覆盖单独授权的 SDK 和嵌套依赖。
 
 | 分类 | 代表性依赖 | 许可证 / 合规说明 |
 | :--- | :--- | :--- |
 | 运行时与外壳 | `electron`、`@capacitor/core` / `android` / `ios`、`@deepseek-ai/cordis` | MIT / Apache-2.0 |
 | 存储与原生 N-API | `better-sqlite3`、`@sqlite.org/sqlite-wasm`、`@lancedb/lancedb`、`apache-arrow`、`@napi-rs/keyring`、`@node-rs/argon2`、`koffi` | MIT / Apache-2.0 / Public Domain（SQLite） |
 | 文档与渲染引擎 | `@embedpdf/pdfium`、`pdfjs-dist`、`pdf-lib`、`docx`、`docx-preview`、`exceljs`、`pptxgenjs`、`@univerjs/*` | Apache-2.0 / BSD-3-Clause / MIT |
+| 桌面 Office 引擎 | `@deepseek-ai/libreoffice-kit@0.2.5` 及其平台包 `0.2.4` | MPL-2.0，SDK 和引擎内的第三方组件分别保留原许可 |
 | 前端框架与编辑器 | `react`、`zustand`、`@milkdown/*`、`prosemirror-*`、`@codemirror/*`、`katex`、`mermaid`、`echarts`、`@xyflow/react`、`framer-motion` | MIT / Apache-2.0 |
 | 安全与压缩 | `dompurify`、`@noble/ciphers`、`@noble/hashes`、`jszip`、`pako`、`tar`、`@bokuweb/zstd-wasm` | Apache-2.0 / MIT / Zlib |
+
+---
+
+## 桌面 Office 引擎的源码与许可
+
+适配器 [LibreOffice Kit 0.2.5](https://github.com/deepseek-ai/dsh-libreoffice-kit/tree/103dba4b8ac104f1fed096b6adc534057419f56a) 的源码对应上游标签 `libreoffice-kit-v0.2.5`，位于 `packages/entry` 和 `packages/frame-forwarding`。npm 包保留根目录的 `LICENSE`、`NOTICE`、SDK 的 `frame-forwarding/LICENSE` 以及 `frame-forwarding/src/win-delay-load.LICENSE`。这些文件的内容也收录在总声明中。
+
+原生平台包使用 [LibreOffice Core 26.8.0.3](https://github.com/LibreOffice/core/tree/bce0998afefdbc355585ca324285661a2170ba77)。需要获取对应源码时，可下载上述版本的 Core，再从适用的 `@deepseek-ai/libreoffice-kit-<target>@0.2.4` 包取得补丁和构建材料。以 Apple Silicon 为例，运行 `npm pack @deepseek-ai/libreoffice-kit-darwin-arm64@0.2.4` 并解开归档。其他目标可将 `darwin-arm64` 替换为 `darwin-x64`、`win32-arm64`、`win32-x64`、`linux-arm64-glibc` 或 `linux-x64-glibc`。
+
+| 平台包内路径 | 内容 |
+| --- | --- |
+| `prebuilds.json` | 引擎版本、上游源码提交、文件和许可证清单 |
+| `sources/core-source.json`、`sources/core.json` | 上游版本和本次构建配置 |
+| `sources/core-changes.patch`、`sources/engine/native/patches/` | 合并补丁与分项补丁 |
+| `sources/engine/`、`sources/scripts/` | 原生实现和构建脚本 |
+| `licenses/` | `LibreOffice-MPL-2.0.txt`、`LibreOffice-third-party.html`、`DeepSeek-Harness-MIT.txt` 和平台适用的 `webgpu/` 声明 |
+
+桌面版资源目录下的 `app.asar.unpacked/node_modules/@deepseek-ai/libreoffice-kit-<target>/` 保留该平台的 `licenses/` 和 `sources/` 原件。根据 [MPL 2.0 第 3 节](https://www.mozilla.org/en-US/MPL/2.0/#responsibilities)，发行方应向接收者说明如何取得受该许可约束的源码及修改，并保留相应声明。更换引擎或自行修改受许可约束的文件后，需同步更新源码获取说明和实际提供的文件。
 
 ---
 

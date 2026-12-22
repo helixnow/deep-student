@@ -15,6 +15,7 @@ import agentSkillsPlugin from '../../agent-skills/index.ts';
 import orchestrationPlugin from '../../agent-orchestration/index.ts';
 import mediaPlugin from '../../media/index.ts';
 import { mcpEntryRevision } from '../../agent-skills/api.ts';
+import { loadLibreOfficeKit, officeConversionSupported, resolveEnginePackage } from '../../../platform/native/office/libreoffice-runtime.ts';
 import type { ToolFacePrefixSnapshot } from '../api.ts';
 
 let host: Awaited<ReturnType<typeof createPipelineHost>>;
@@ -49,10 +50,11 @@ beforeAll(async () => {
     stripMcpNamespace: (name: string) => name } };
   host = await createPipelineHost({ llm: true, provide: { mcp } });
   await host.install(agentSkillsPlugin, orchestrationPlugin, mediaPlugin);
-  await host.ctx.llm.saveApiConfigurations([{ id: 'tool-config', name: 'tool test', apiKey: '', authMode: 'none',
+  const config = { id: 'tool-config', name: 'tool test', apiKey: '', authMode: 'none',
     baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, model: 'tool-model',
     apiProtocol: 'openai_chat_completions', modelAdapter: 'general', supportsTools: true,
-    enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false }]);
+    enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false };
+  await host.ctx.llm.saveApiConfigurations([config, { ...config, id: 'office-vision', model: 'office-fixture', isMultimodal: true }]);
   const persistence = persistenceStorePort();
   const service = host.ctx.chatSession;
   Object.assign(service, persistence, historyStorePort(service, persistence), {
@@ -76,7 +78,7 @@ const schema = (name: string, properties: Record<string, unknown> = {}, required
 const askUserSchema = schema('builtin-ask_user', { question: { type: 'string' }, options: { type: 'array' } }, ['question']);
 
 let sequence = 0;
-function turn(options: { mcpToolSchemas?: McpSchema[]; schemaToolIds?: string[]; skillContents?: Record<string, string>;
+function turn(options: { modelId?: string; mcpToolSchemas?: McpSchema[]; schemaToolIds?: string[]; skillContents?: Record<string, string>;
   skillEmbeddedTools?: Record<string, McpSchema[]> }) {
   const sessionId = `real_runtime_${++sequence}`;
   host.ctx.chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: false, persistStatus: 'active',
@@ -93,6 +95,35 @@ function turn(options: { mcpToolSchemas?: McpSchema[]; schemaToolIds?: string[];
 const hasTokenizer = (() => { try { createRequire(import.meta.url)('tiktoken'); return true; } catch { return false; } })();
 
 describe.skipIf(!hasTokenizer)('production tool runtime through the real tool loop', () => {
+  it.skipIf(!officeConversionSupported)('passes a real generated DOCX preview to its originating vision model', async ctx => {
+    const kit = await loadLibreOfficeKit();
+    try { await kit.discoverRuntime({ resolveEnginePackage }); }
+    catch (error) {
+      if (error instanceof kit.ConversionError && error.code === 'unavailable') return ctx.skip();
+      throw error;
+    }
+    const tool = schema('builtin-docx_create', { spec: { type: 'object' } }, ['spec']);
+    const t = turn({ modelId: 'office-vision', mcpToolSchemas: [tool] });
+    requests.length = 0;
+    responses = [
+      toolCallTurn('call_docx', tool.name, { spec: { blocks: [
+        { type: 'table', headers: ['Ferry', 'A', 'B'], rows: [['FW05', 35, 48]] },
+      ] } }),
+      answerTurn('checked'),
+    ];
+    expect(await t.run()).toBe(t.assistantId);
+    expect(requests).toHaveLength(2);
+    const blocks = host.ctx.chatSession.getMessageBlocks(t.assistantId);
+    expect(blocks.find(b => b.toolName === tool.name)).toMatchObject({
+      status: 'success', toolOutput: { file_id: expect.any(String),
+        layout_review: { status: 'rendered', sample: { page: 1 } } },
+    });
+    const messages = JSON.stringify(requests[1]!.messages);
+    expect(messages).toContain('layout_review');
+    expect(messages).toContain('data:image/png;base64,iVBORw0KGgo');
+    expect(JSON.stringify(blocks)).not.toMatch(/iVBORw0KGgo|dstu-office-/);
+  }, 20_000);
+
   it('attempt_completion is advertised, executes through the registry and ends the loop without another provider round', async () => {
     const t = turn({ schemaToolIds: ['todo_init'] });
     requests.length = 0;

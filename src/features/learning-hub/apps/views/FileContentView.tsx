@@ -70,6 +70,7 @@ import {
 import { resolveFilePreviewMode } from './filePreviewResolver';
 import { formatFileSize } from './previewUtils';
 import { RichDocumentPreview } from './RichDocumentPreview';
+import { isContentDirty } from '@/shared/content/contentDirtyRegistry';
 import { TextFilePreview } from './TextFilePreview';
 import { CONVERT_MARKDOWN_TO_NOTE_EVENT } from '../../dragDropRouting';
 import EpubPreview from './EpubPreview';
@@ -140,6 +141,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
   node,
   isActive = true,
   readOnly = false,
+  onSaveStateChange,
   focusScopeId,
   pdfToolbarVariant,
   hostWindowId,
@@ -468,6 +470,8 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
 
   // 加载文件内容
   useEffect(() => {
+    // Metadata refreshes (including renames) must not unmount a writable Office draft.
+    if (needsRichPreview && base64Content && isContentDirty('file', node.id)) return;
     let isMounted = true;
 
     const exceedsTextLimit = (size: number) => {
@@ -788,6 +792,11 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     content: string
   ) => (
     <RichDocumentPreview
+      resourceType="file"
+      isActive={isActive}
+      readOnly={readOnly}
+      focusScopeId={focusScopeId}
+      onSaveStateChange={onSaveStateChange}
       kind={kind}
       base64Content={content}
       fileName={node.name}

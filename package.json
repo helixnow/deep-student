@@ -68,6 +68,7 @@
     "@aws-sdk/client-s3": "3.1153.0",
     "@bokuweb/zstd-wasm": "0.0.27",
     "@deepseek-ai/cordis": "4.0.5",
+    "@deepseek-ai/libreoffice-kit": "0.2.5",
     "@deepseek-ai/schemastery": "3.18.5",
     "@embedpdf/pdfium": "2.15.1",
     "@lancedb/lancedb": "0.22.1",

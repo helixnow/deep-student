@@ -241,7 +241,9 @@ spec 是一个 JSON 对象，支持两种格式：
       name: 'builtin-xlsx_create',
       description:
         '从 JSON spec 生成格式化 XLSX（多工作表、表头加粗、数字自动识别），默认存学习资源，也可写入已授权 workspace。' +
-        '返回 TaskObjectHandle；workspace 输出附带可撤销的 mutation receipt/change set。',
+        '返回 TaskObjectHandle。workspace 输出附带可撤销的 mutation receipt/change set。' +
+        '先读 layout_review 的实际抽样范围、缺失字体和发现的问题。如有随附渲染图，核对工作表名称、可见单元格和表头是否完整。' +
+        '只按实际看到的问题修正原 spec 并重新生成，交付最终文件。未附图或未检查的部分不可声称已目检。',
       inputSchema: {
         type: 'object',
         properties: {

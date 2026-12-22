@@ -11,6 +11,7 @@ import { createPipelineHost } from './chat-host.ts';
 import { persistenceStorePort } from './persistence-store-port.ts';
 import { historyStorePort } from './history-store-port.ts';
 import { PlanGateManager } from '../src/authority-mode.ts';
+import { attachGeneratedOfficeSample } from '../../chat/api.ts';
 import type { AuthorityState, ChatToolRuntime, JsonValue, ToolFacePrefixSnapshot, ToolSensitivity } from '../api.ts';
 
 let host: Awaited<ReturnType<typeof createPipelineHost>>;
@@ -64,10 +65,11 @@ const prefixes = new Map<string, ToolFacePrefixSnapshot>();
 beforeAll(async () => {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   host = await createPipelineHost({ llm: true, provide: { chatToolRuntime: runtime } });
-  await host.ctx.llm.saveApiConfigurations([{ id: 'tool-config', name: 'tool test', apiKey: '', authMode: 'none',
+  const config = { id: 'tool-config', name: 'tool test', apiKey: '', authMode: 'none',
     baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, model: 'tool-model',
     apiProtocol: 'openai_chat_completions', modelAdapter: 'general', supportsTools: true,
-    enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false }]);
+    enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false } as const;
+  await host.ctx.llm.saveApiConfigurations([config, { ...config, id: 'office-vision', model: 'office-fixture', isMultimodal: true }]);
   const persistence = persistenceStorePort();
   const service = host.ctx.chatSession;
   Object.assign(service, persistence, historyStorePort(service, persistence), {
@@ -88,7 +90,7 @@ afterAll(async () => {
 const echoTool = { name: 'builtin-echo_text', description: 'Echo text back',
   inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } };
 let sequence = 0;
-function turn() {
+function turn(modelId = 'tool-config', tool = echoTool) {
   const sessionId = `tool_round_${++sequence}`;
   host.ctx.chatSession.createSession({ id: sessionId, mode: 'chat', titleLocked: false, persistStatus: 'active',
     createdAt: '2026-11-04T00:00:00Z', updatedAt: '2026-11-04T00:00:00Z' });
@@ -96,11 +98,11 @@ function turn() {
   host.ctx.backendEvents.listen(`chat_v2_session_${sessionId}`, value => { events.push(value as typeof events[number]); });
   host.ctx.backendEvents.listen(`chat_v2_event_${sessionId}`, value => { events.push(value as typeof events[number]); });
   const assistantId = `msg_tool_assistant_${sequence}`;
-  const apiName = host.ctx.chatPipeline.prepareExternalToolSchema(echoTool, true)!.apiName;
+  const apiName = host.ctx.chatPipeline.prepareExternalToolSchema(tool, true)!.apiName;
   return { sessionId, assistantId, events, apiName, run: () => host.ctx.chatPipeline.execute({ window: 'main', webview: 'main' },
     { sessionId, content: 'please echo', userMessageId: `msg_tool_user_${sequence}`, assistantMessageId: assistantId,
-      options: { modelId: 'tool-config', enableThinking: false, memoryEnabled: false, webSearchEnabled: false,
-        mcpToolSchemas: [echoTool] } }, new AbortController().signal, null) };
+      options: { modelId, enableThinking: false, memoryEnabled: false, webSearchEnabled: false,
+        mcpToolSchemas: [tool] } }, new AbortController().signal, null) };
 }
 
 /** Checkpoint B (tool_loop.rs:2337) always estimates tool output tokens with the native tokenizer.
@@ -110,6 +112,27 @@ function turn() {
 const hasTokenizer = (() => { try { createRequire(import.meta.url)('tiktoken'); return true; } catch { return false; } })();
 
 describe.skipIf(!hasTokenizer)('tool round: provider tool call → L03 gate → owner executor → second round → final save', () => {
+  it.each(['office-vision', 'tool-config'])('keeps Office checks in the receipt and sends the sample only to the authoring visual model (%s)', async modelId => {
+    authority = { authorityMode: 'craft', permissionPreset: 'full_access', plan: null }; sensitivity = 'low';
+    const t = turn(modelId, { ...echoTool, name: 'builtin-docx_create' });
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    vi.mocked(runtime.execute).mockImplementationOnce(async (call, init) => {
+      const output = { success: true, layout_review: { status: 'rendered', sample: { page: 1 } } };
+      attachGeneratedOfficeSample(output.layout_review, { mime: 'image/png', bytes: Buffer.from(png, 'base64') });
+      return { toolCallId: call.id, blockId: init.blockId, toolName: call.name, input: call.arguments, output, success: true };
+    });
+    requests.length = 0;
+    responses = [toolCallTurn(t.apiName, '{"text":"report"}'), answerTurn('checked')];
+    expect(await t.run()).toBe(t.assistantId);
+    expect(requests).toHaveLength(2);
+    const messages = requests[1]!.messages as { role: string; content: unknown }[];
+    const receipt = messages.find(message => message.role === 'tool');
+    expect(String(receipt?.content)).toContain('layout_review');
+    expect(String(receipt?.content)).not.toContain('base64');
+    expect(JSON.stringify(messages).includes('data:image/png;base64,' + png)).toBe(modelId === 'office-vision');
+    expect(JSON.stringify(host.ctx.chatSession.getMessageBlocks(t.assistantId))).not.toContain(png);
+  });
+
   it('executes an admitted low-sensitivity tool and feeds the result into the next provider request', async () => {
     authority = { authorityMode: 'craft', permissionPreset: 'full_access', plan: null }; sensitivity = 'low';
     const t = turn(); requests.length = 0; executed.length = 0;

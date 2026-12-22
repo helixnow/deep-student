@@ -6,6 +6,7 @@ import { rustTrim } from '../../util/portable.ts';
 import { fromBase64, toBase64 } from '../../crypto/encoding.ts';
 import type { NativeImage, RgbaImage } from '../image/api.ts';
 import { buildRichParagraphChildren, latexToDocxMath } from './docx-math.ts';
+import { tableCellText } from './table-cell.ts';
 
 type DocxImage = Pick<NativeImage, 'decodeRgba' | 'resizeDimensions' | 'resizeRgba' | 'encode'>;
 
@@ -284,7 +285,7 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
         if (handout && caption !== '') children.push(centered(caption, '黑体', 24, true));
         const rows = array(block.rows).map((row, i) => {
           const header = handout && block.header === true && i === 0;
-          const cells = array(row).map(cell => new TableCell({ children: [paragraph(str(cell), handout
+          const cells = array(row).map(cell => new TableCell({ children: [paragraph(tableCellText(cell), handout
             ? { size: 21, font: fonts(header ? '黑体' : '仿宋'), bold: header } : { size: 24 },
           { ...(header ? { alignment: AlignmentType.CENTER } : {}) })] }));
           return cells.length === 0 && handout ? null : new TableRow({ children: cells });

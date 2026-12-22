@@ -923,6 +923,16 @@ export interface Commands {
     result: string;
     error: Shared.AppError;
   };
+  /** host/plugins/media/index.ts */
+  office_document: {
+    args: {
+      request: {
+        op: string;
+      };
+    };
+    result: { [key: string]: unknown } | null;
+    error: Shared.AppError;
+  };
   /** src/commands.rs:4121 `parse_document_from_base64` */
   parse_document_from_base64: {
     args: {
@@ -1330,6 +1340,8 @@ export type MediaTranscriptImportCommandArgs = Commands['media_transcript_import
 export type MediaTranscriptImportCommandResult = Commands['media_transcript_import']['result'];
 export type NotesExportDocxCommandArgs = Commands['notes_export_docx']['args'];
 export type NotesExportDocxCommandResult = Commands['notes_export_docx']['result'];
+export type OfficeDocumentCommandArgs = Commands['office_document']['args'];
+export type OfficeDocumentCommandResult = Commands['office_document']['result'];
 export type ParseDocumentFromBase64CommandArgs = Commands['parse_document_from_base64']['args'];
 export type ParseDocumentFromBase64CommandResult = Commands['parse_document_from_base64']['result'];
 export type ParseDocumentFromPathCommandArgs = Commands['parse_document_from_path']['args'];

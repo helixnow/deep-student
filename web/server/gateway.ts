@@ -632,7 +632,7 @@ export interface WebHostGateway {
   isReady(): boolean;
   isSafeMode(): boolean;
   setSafeMode(enabled: boolean): Promise<void>;
-  attachWebSocket(ws: WebSocketConnection): void;
+  attachWebSocket(ws: WebSocketConnection, localOffice?: boolean): void;
   handleProtocolHttp(
     scheme: string,
     rawPath: string,
@@ -1331,7 +1331,7 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
       pluginUi = new PluginUiRegistry(runtimeSafeMode);
       await restartHost();
     },
-    attachWebSocket(ws: WebSocketConnection) {
+    attachWebSocket(ws: WebSocketConnection, localOffice = false) {
       if (restartInFlight || shuttingDown) {
         ws.close(1012, 'Host restarting');
         return;
@@ -1413,6 +1413,17 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
             });
             return;
           }
+          if (msg.cmd === 'office_document') {
+            if (!localOffice) {
+              sendToTab(tab, {
+                type: 'result', callbackId: msg.error, otherId: msg.callback,
+                body: ShellRuntime.encodeBody('Office preview requires a local connection.'),
+              });
+              return;
+            }
+            // Never take the document owner from a renderer-supplied IPC header.
+            msg.headers = { 'x-dstu-office-client': tab.id };
+          }
           // Keep the canonical main capability identity, but give each connection its own
           // resource/pending-invoke domain and reply route (callback ids are tab-local).
           runtime.handleWebviewInvoke(virtualMainWindow as never, tab.id, msg, `${options.localOrigin}/`, 'main');
@@ -1426,7 +1437,13 @@ export function createWebHostGateway(options: WebGatewayOptions): WebHostGateway
       ws.onClose(() => {
         screencastSubscriptions.delete(tab.id);
         tabs.delete(tab.id);
-        if (!tab.retired) runtime.webviewGone(tab.id, 'window-closed');
+        if (!tab.retired) {
+          runtime.webviewGone(tab.id, 'window-closed');
+          // Release only this connection's documents, never another main window's resources.
+          if (localOffice) activeBridge.sendMessage({
+            kind: 'window', ref: { window: tab.id, webview: tab.id }, state: 'destroyed',
+          });
+        }
       });
     },
 

@@ -29,7 +29,7 @@ async function openAnchorViaHost(
   anchor: SemanticAnchor,
   options: { splitIfClosed: boolean },
 ): Promise<boolean> {
-  if (anchor.kind === 'custom' && anchor.namespace !== 'table') {
+  if (anchor.kind === 'custom' && anchor.namespace !== 'table' && anchor.namespace !== 'office') {
     if (anchor.namespace === 'browser' && /^https?:/i.test(anchor.locator.trim())) {
       const targetUrl = anchor.locator.trim();
       try {

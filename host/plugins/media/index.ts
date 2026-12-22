@@ -10,6 +10,7 @@ import { MediaTranscriberCordisService } from './src/media-transcriber.ts';
 import { createMediaPluginDeps } from './src/plugin-deps.ts';
 import { QuestionImportVisionCordisService } from './src/question-import-vision.ts';
 import { registerBilibiliCommands } from './src/register-bilibili.ts';
+import { registerOfficeDocument } from './src/office-document.ts';
 import { registerFileCommands } from './src/register-files.ts';
 import { registerHandoutCommands } from './src/register-handout.ts';
 import { registerMediaCommands } from './src/register-media.ts';
@@ -54,7 +55,7 @@ export default definePlugin({
       'voice_input_transcribe',
       'handout_cancel', 'handout_release', 'notes_export_docx', 'pin_images', 'unpin_images',
       'handout_llm_complete', 'handout_vlm_caption',
-      'parse_document_from_path', 'parse_document_from_base64',
+      'parse_document_from_path', 'parse_document_from_base64', 'office_document',
       'init_pdf_ocr_session', 'upload_pdf_ocr_page', 'process_pdf_ocr', 'start_pdf_ocr_backend',
       'test_ocr_engine'],
   },
@@ -108,6 +109,7 @@ export default definePlugin({
     registerVoiceCommands(ctx, plugin);
     registerOcrCommands(ctx, { ocr, plugin });
     registerFileCommands(ctx, { docs, plugin });
+    registerOfficeDocument(ctx, plugin);
     registerMediaCommands(ctx, plugin);
     registerTextbookCommands(ctx, { docs, plugin });
     registerBilibiliCommands(ctx, plugin);

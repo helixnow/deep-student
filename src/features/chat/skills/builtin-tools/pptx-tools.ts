@@ -75,7 +75,7 @@ spec 是一个 JSON 对象，包含 title 和 slides 数组：
 支持的幻灯片类型：
 - **title**: 标题页（title + subtitle）
 - **content**: 内容页（title + bullets 要点列表）
-- **table**: 表格页（title + headers + rows）
+- **table**: 表格页（title + headers + rows，单元格支持字符串、数字、布尔值，null 留空）
 - **blank**: 空白页（仅 title）
 `,
   embeddedTools: [
@@ -183,7 +183,9 @@ spec 是一个 JSON 对象，包含 title 和 slides 数组：
       name: 'builtin-pptx_create',
       description:
         '从 JSON spec 生成格式化 PPTX（标题页/内容页/表格页/空白页），默认存学习资源，也可写入已授权 workspace。' +
-        '返回 TaskObjectHandle；workspace 输出附带可撤销的 mutation receipt/change set。',
+        '返回 TaskObjectHandle。workspace 输出附带可撤销的 mutation receipt/change set。' +
+        '先读 layout_review 的实际抽样范围、缺失字体和发现的问题。如有随附渲染图，核对表格页或内容页的文字是否被截断、遮挡或超出页面。' +
+        '只按实际看到的问题修正原 spec 并重新生成，交付最终文件。未附图或未检查的部分不可声称已目检。',
       inputSchema: {
         type: 'object',
         properties: {

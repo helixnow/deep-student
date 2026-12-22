@@ -88,11 +88,14 @@ function insertMediaFile(id: string, name: string, mime: string, fileType = 'aud
   );
 }
 
-it('installs the mobile media plugin with its declared commands', () => {
+it('installs the mobile media plugin with its declared commands', async () => {
   const declared = new Set(mobileMedia.meta.commands ?? []);
   expect(mobileMedia.meta.platforms).toEqual(['mobile']);
   expect(declared.has('media_library_list')).toBe(true);
   expect(declared.has('media_bilibili_create')).toBe(true);
+  expect(declared.has('office_document')).toBe(true);
+  await expect(host.invoke('office_document', { request: { op: 'capabilities' } }))
+    .resolves.toEqual({ native: false, convert: false });
   expect(mobileMedia.meta.provides).toContain('mediaTranscriber');
 });
 

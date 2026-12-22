@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { tableCellText } from './table-cell.ts';
 
 // pptxgenjs 4.0.1's CJS `export default` declaration is a namespace under NodeNext.
 // Require the actual CJS constructor, retaining the small API surface used here.
@@ -37,8 +38,8 @@ export async function generatePptx(value: unknown): Promise<Uint8Array> {
       const columns = Math.max(headers.length, array(rows[0]).length, 1);
       const width = Math.floor(8_000_000 / columns);
       const table: string[][] = [];
-      if (headers.length > 0) table.push(headers.map(v => str(v)));
-      for (const row of rows) if (Array.isArray(row)) table.push(row.map(v => str(v)));
+      if (headers.length > 0) table.push(headers.map(tableCellText));
+      for (const row of rows) if (Array.isArray(row)) table.push(row.map(tableCellText));
       if (table.length > 0) slide.addTable(table, {
         x: inch(457200), y: inch(1600200), w: inch(width * columns),
         colW: Array.from({ length: columns }, () => inch(width)), autoPage: false,

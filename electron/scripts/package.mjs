@@ -13,7 +13,7 @@
  * 外置盘：`DS_ELECTRON_PACKAGE_OUTPUT=/Volumes/DSWork/<new-directory> ...`（打包后校验也使用此目录）。
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,7 +35,7 @@ const root = join(electronDir, '..');
 const require = createRequire(import.meta.url);
 const { hasNotarizeCredentials, isReleaseSigning, normalizeNotarizeEnv } = require('./app-hardening.cjs');
 const config = require('../electron-builder.config.cjs');
-const { collectProductionClosure } = require('./node-modules-closure.cjs');
+const { collectProductionClosure, officeEngineForTarget } = require('./node-modules-closure.cjs');
 const { listPackage } = require('@electron/asar');
 
 const platform = flags.has('--mac')
@@ -105,6 +105,9 @@ function findResources() {
   return candidates.find((path) => existsSync(join(path, 'migrations'))) ?? null;
 }
 
+const target = { platform: { mac: 'darwin', win: 'win32', linux: 'linux' }[platform], arch: targetArch };
+const closure = collectProductionClosure(root, target);
+const office = officeEngineForTarget(closure, target);
 await buildPreload();
 const { version: appVersion } = ensureVersionInfo();
 process.stdout.write(`[package] backend Sentry DSN ${writeBundledSentryDsn(root, process.env) ? 'embedded from SENTRY_DSN' : 'not embedded (SENTRY_DSN unset)'}\n`);
@@ -171,9 +174,14 @@ if (!flags.has('--skip-verify')) {
   }
   process.stdout.write(`[migrations] ${join(resources, 'migrations')} 与源目录逐字节一致\n`);
 
-  const target = { platform: { mac: 'darwin', win: 'win32', linux: 'linux' }[platform], arch: targetArch };
-  const closure = collectProductionClosure(root, target);
   const archive = join(resources, 'app.asar');
+  const engineDir = join(`${archive}.unpacked`, 'node_modules', office.name);
+  // Use the vendor's file list, including all licenses and source patches. macOS
+  // signs dsoffice during packaging, so its bytes differ from the npm archive.
+  for (const file of ['package.json', 'prebuilds.json', ...Object.keys(office.prebuild.files)]) {
+    accessSync(join(engineDir, file), constants.R_OK);
+  }
+  if (target.platform !== 'win32') accessSync(join(engineDir, office.prebuild.engine.executable), constants.X_OK);
   const packed = new Set(listPackage(archive, { isPack: false }).map((entry) => entry.split(sep).join('/')));
   const missing = [...closure.keys()].filter((key) => {
     const manifest = `node_modules/${key}/package.json`;

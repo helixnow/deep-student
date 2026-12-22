@@ -23,7 +23,7 @@ const COMMANDS = [
   'media_bilibili_transport_status', 'media_chapters', 'media_checkpoints', 'media_library_list',
   'media_progress_get', 'media_progress_set', 'media_related_notes', 'media_study_ledger',
   'media_transcribe_cancel', 'media_transcribe_estimate', 'media_transcribe_start',
-  'media_transcript_export', 'media_transcript_get', 'media_transcript_import', 'notes_export_docx',
+  'media_transcript_export', 'media_transcript_get', 'media_transcript_import', 'notes_export_docx', 'office_document',
   'parse_document_from_base64', 'parse_document_from_path', 'pause_pdf_ocr_session', 'pin_images',
   'process_pdf_ocr', 'remove_ocr_engine', 'resume_pdf_ocr_session', 'save_available_ocr_models',
   'save_pdf_to_temp', 'set_ocr_engine_type', 'set_ocr_thinking_enabled', 'skip_pdf_ocr_page',
@@ -38,7 +38,7 @@ const SERVICES = [
 ];
 
 it('declares and registers exactly the frozen command set, protocol, services and executors', async () => {
-  expect(COMMANDS).toHaveLength(75);
+  expect(COMMANDS).toHaveLength(76);
   expect([...(media.meta.commands ?? [])].sort()).toEqual(COMMANDS);
   expect(media.meta.provides).toEqual(SERVICES);
   expect(media.inject).toEqual(['settings', 'paths', 'storage']);

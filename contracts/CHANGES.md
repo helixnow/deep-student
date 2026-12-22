@@ -1,5 +1,9 @@
 # IPC 变更
 
+## 2026-12-22
+
+新增 `office_document`。本机宿主按连接隔离 Office 会话，接受内存文件、视口、绘制、输入、幻灯放映和原格式导出请求。快照由调用方另存，不接受文件系统路径。请求与返回值见 `contracts/office-document.ts`。
+
 ## 2026-12-21
 
 `update_ocr_engine_priority` 和 `remove_ocr_engine` 新增可选参数 `base`，分别接收编辑前的 OCR 引擎列表和打开确认框时的引擎条目。宿主保留其他窗口独立修改的开关和顺序，遇到排序冲突、目标已删除或被替换时返回 `Conflict`。省略该参数时保留原调用方式。

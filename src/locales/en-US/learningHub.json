@@ -1,5 +1,57 @@
 {
   "title": "Files",
+  "officeEditor": {
+    "loading": "Preparing pages…",
+    "copyName": "{{name}} (edited).{{format}}",
+    "draft": "{{name}} (unsaved)",
+    "saved": "Copy saved to library · {{name}}",
+    "failed": "Operation failed. {{reason}}",
+    "bold": "Bold",
+    "italic": "Italic",
+    "underline": "Underline",
+    "tools": "Document tools",
+    "fit": "Fit width",
+    "undo": "Undo",
+    "redo": "Redo",
+    "page": "Page {{n}}",
+    "slide": "Slide {{n}}",
+    "changed": "The selection changed. Select the text again.",
+    "finish": "Finish editing",
+    "edit": "Edit document",
+    "save": "Save a copy",
+    "savedLabel": "Copy saved",
+    "more": "More document actions",
+    "openCopy": "Open saved copy",
+    "original": "Download original",
+    "lightweight": "Preview original in lightweight mode",
+    "viewFailed": "Could not display this document. Keep the tab open to preserve unsaved changes.",
+    "retry": "Retry"
+  },
+  "officeSelection": {
+    "trigger": "Selection",
+    "actions": "Selection actions",
+    "empty": "Select text or cells in the document first.",
+    "ask": "Ask in chat",
+    "note": "Save to note",
+    "cards": "Make cards",
+    "rewrite": "AI rewrite",
+    "instruction": "Rewrite instructions",
+    "placeholder": "For example, remove repetition and keep all numbers and units",
+    "preview": "Preview rewrite",
+    "generating": "Rewriting",
+    "cancel": "Stop",
+    "before": "Before",
+    "after": "After",
+    "reject": "Discard",
+    "apply": "Apply changes",
+    "editAndApply": "Edit and apply",
+    "applying": "Applying",
+    "invalid": "No valid rewrite was returned. Please try again.",
+    "same": "The text is unchanged. Try different instructions.",
+    "shape": "The rows or columns no longer match. Try different instructions.",
+    "tooLong": "The excerpt exceeds the limit. Select a shorter passage.",
+    "changed": "The selection changed. Select the passage again."
+  },
   "sidebar": {
     "title": "Finder"
   },
@@ -596,6 +648,19 @@
     "matchPosition": "Match {{current}} of {{total}}",
     "previousMatch": "Previous match",
     "nextMatch": "Next match"
+  },
+  "officeSlides": {
+    "start": "Present from current slide",
+    "title": "Slide show",
+    "exit": "End slide show",
+    "pause": "Pause slide show",
+    "resume": "Resume slide show",
+    "previous": "Previous step",
+    "next": "Next step",
+    "advance": "Click slide to advance",
+    "previousPage": "Previous page",
+    "nextPage": "Next page",
+    "failed": "This presentation could not play. Return to the preview."
   },
   "officePreview": {
     "toolbarLabel": "Preview toolbar",
@@ -2140,5 +2205,10 @@
     "dailyNewLimitMore": "More scheduling settings…",
     "unscheduledHint": "You have {{count}} cards ready in your library. Add them to your daily review plan to schedule them automatically.",
     "hasCardsNoneDueHint": "You have {{count}} cards in your library with nothing due today. Browse your library or adjust your daily new-card limit anytime."
+  },
+  "officeViewport": {
+    "reader": "Office document view",
+    "read": "Select and copy document contents",
+    "edit": "Edit document contents"
   }
 }

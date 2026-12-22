@@ -79,7 +79,11 @@ function hasVisiblePptxContent(slides: NodeListOf<Element>): boolean {
 
 interface FallbackPptxSlide {
   index: number;
-  paragraphs: string[];
+  blocks: Array<string | string[][]>;
+}
+
+function paragraphText(paragraph: Element): string {
+  return Array.from(paragraph.getElementsByTagNameNS('*', 't'), run => run.textContent ?? '').join('').trim();
 }
 
 function resolveSlideXmlPaths(
@@ -164,7 +168,7 @@ async function orderRenderedSlides(
 /**
  * 极简/非标准 PPTX 回退渲染器：
  * 部分无母版/无坐标框（<a:xfrm>）的合法 OOXML 演示文稿会被 pptx-preview 渲染成空画布。
- * 此处直接按 ppt/presentation.xml 顺序解析每页 slide XML 文本段落，生成兼容缩放与导航的幻灯片节点。
+ * 按演示顺序保留段落和表格。所有文本通过 textContent 写入，不复制 XML 属性和样式。
  */
 async function renderMinimalPptxFallback(
   container: HTMLElement,
@@ -187,26 +191,26 @@ async function renderMinimalPptxFallback(
     if (!xml) throw new Error('Missing slide XML');
     const doc = parser.parseFromString(xml, 'application/xml');
     if (doc.documentElement.localName !== 'sld') throw new Error('Invalid slide XML');
-    const paragraphs: string[] = [];
+    const blocks: FallbackPptxSlide['blocks'] = [];
     const allNodes = doc.getElementsByTagName('*');
     for (let j = 0; j < allNodes.length; j += 1) {
       const el = allNodes[j];
-      if (el.localName !== 'p') continue;
-      let line = '';
-      const subNodes = el.getElementsByTagName('*');
-      for (let k = 0; k < subNodes.length; k += 1) {
-        if (subNodes[k].localName === 't') {
-          line += subNodes[k].textContent ?? '';
-        }
+      if (el.localName === 'tbl') {
+        const rows = Array.from(el.children).filter(row => row.localName === 'tr').map(row =>
+          Array.from(row.children).filter(cell => cell.localName === 'tc').map(cell =>
+            Array.from(cell.getElementsByTagNameNS('*', 'p'), paragraphText).join('\n')));
+        if (rows.some(row => row.length)) blocks.push(rows);
+        // Cell paragraphs belong to this table and must not be repeated below it.
+        j += el.getElementsByTagName('*').length;
+      } else if (el.localName === 'p') {
+        const line = paragraphText(el);
+        if (line) blocks.push(line);
       }
-      const trimmed = line.trim();
-      if (trimmed) paragraphs.push(trimmed);
     }
-    slides.push({ index: i + 1, paragraphs });
+    slides.push({ index: i + 1, blocks });
   }
 
-  const hasAnyText = slides.some((s) => s.paragraphs.length > 0);
-  if (!hasAnyText) return 0;
+  if (!slides.some(slide => slide.blocks.length)) return 0;
 
   const width = Math.max(320, Math.min(960, Math.round(renderWidth || 960)));
   const height = Math.round((width * 9) / 16);
@@ -222,7 +226,7 @@ async function renderMinimalPptxFallback(
     card.style.minHeight = `${height}px`;
     card.style.position = 'relative';
     card.style.boxSizing = 'border-box';
-    card.style.padding = '40px 48px';
+    card.style.padding = width < 480 ? '24px' : '40px 48px';
     card.style.display = 'flex';
     card.style.flexDirection = 'column';
     card.style.justifyContent = 'center';
@@ -236,7 +240,26 @@ async function renderMinimalPptxFallback(
     inner.style.flexDirection = 'column';
     inner.style.gap = '12px';
 
-    slide.paragraphs.forEach((text, pIdx) => {
+    slide.blocks.forEach((text, pIdx) => {
+      if (typeof text !== 'string') {
+        const scroll = document.createElement('div');
+        scroll.style.overflowX = 'auto';
+        const table = document.createElement('table');
+        table.style.width = '100%';
+        table.style.whiteSpace = 'pre-wrap';
+        table.style.overflowWrap = 'anywhere';
+        for (const cells of text) {
+          const row = table.insertRow();
+          for (const value of cells) {
+            const cell = row.insertCell();
+            cell.style.minWidth = '5em';
+            cell.textContent = value;
+          }
+        }
+        scroll.appendChild(table);
+        inner.appendChild(scroll);
+        return;
+      }
       const p = document.createElement(pIdx === 0 ? 'h2' : 'p');
       p.textContent = text;
       p.style.margin = '0';

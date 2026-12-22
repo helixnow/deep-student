@@ -49,6 +49,52 @@ const PAGE_FALLBACK_PADDING_Y = 28;
 const PAGE_FALLBACK_PADDING_X_MOBILE = 16;
 const PAGE_FALLBACK_PADDING_Y_MOBILE = 20;
 
+const MATHML = 'http://www.w3.org/1998/Math/MathML';
+const STATIC_MATH_TAGS = new Set([
+  'math', 'mrow', 'mi', 'mn', 'mo', 'ms', 'mtext', 'mfrac', 'msqrt', 'mroot',
+  'msub', 'msup', 'msubsup', 'munder', 'mover', 'munderover', 'mtable', 'mtr', 'mtd',
+]);
+
+/** Rebuild presentation MathML only. Never copy attributes, foreign nodes or HTML. */
+function staticMath(source: Element): Element {
+  const tag = source.localName;
+  // docx-preview emits <ms> for ordinary runs, including nested runs in exponent tokens.
+  const name = tag === 'ms' ? 'mtext' : (tag === 'mn' || tag === 'mo') && source.childElementCount ? 'mrow' : tag;
+  const result = source.ownerDocument.createElementNS(MATHML, name);
+  for (const child of Array.from(source.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      result.append(child.textContent ?? '');
+    } else if (child instanceof Element && child.namespaceURI === MATHML && STATIC_MATH_TAGS.has(child.localName)) {
+      result.append(staticMath(child));
+    }
+  }
+  return result;
+}
+
+function sanitizeDocxContent(container: HTMLElement): void {
+  // The shared HTML sanitizer drops the entire MathML subtree. Only inert placeholders
+  // pass through the HTML parser. The restored nodes never pass through innerHTML.
+  const formulas = Array.from(container.getElementsByTagNameNS(MATHML, 'math'));
+  const slots = new Map<string, Element>();
+  const selector = 'span[data-section^="docx-formula-"]';
+  if (formulas.length) {
+    container.querySelectorAll(selector).forEach(item => item.removeAttribute('data-section'));
+    for (const formula of formulas) {
+      if (!container.contains(formula)) continue;
+      const slot = container.ownerDocument.createElement('span');
+      slot.dataset.section = 'docx-formula-' + slots.size;
+      slots.set(slot.dataset.section, staticMath(formula));
+      formula.replaceWith(slot);
+    }
+  }
+  sanitizeRenderedDom(container);
+  if (!slots.size) return;
+  for (const slot of Array.from(container.querySelectorAll<HTMLSpanElement>(selector))) {
+    const formula = slots.get(slot.dataset.section ?? '');
+    if (formula && slot.parentElement instanceof HTMLElement) slot.replaceWith(formula);
+  }
+}
+
 /**
  * 将 docx-preview 写在元素内联样式里的 font-size 改写为
  * calc(原值 × var(--docx-font-scale))，与生成样式的改写策略保持一致，
@@ -228,7 +274,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
 
         if (isMounted && renderToken === renderTokenRef.current) {
           // ★ 渲染后使用 DOMPurify 进行完整安全消毒（移除危险标签+属性+协议）
-          sanitizeRenderedDom(detachedContent);
+          sanitizeDocxContent(detachedContent);
           // 字号缩放：内联 font-size 改写为 calc(原值 × 缩放变量)，保留文档层级
           applyInlineFontScale(detachedContent);
           // 消毒完成后才一次性提交进真实 DOM

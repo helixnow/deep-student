@@ -682,6 +682,7 @@ commands.allow = [
   "openai_codex_usage",
   "optimize_chat_embeddings_table",
   "optimize_lance_database",
+  "office_document",
   "parse_document_from_base64",
   "parse_document_from_path",
   "pause_document_processing",

@@ -2179,6 +2179,46 @@
       "frontend": "app"
     },
     {
+      "name": "office_document",
+      "lane": "L18-media-docs",
+      "source": "host/plugins/media/index.ts",
+      "async": true,
+      "args": [
+        {
+          "key": "request",
+          "schema": {
+            "type": "object",
+            "properties": {
+              "op": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "additionalProperties": true
+          },
+          "optional": false
+        }
+      ],
+      "injected": [],
+      "result": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": true
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "error": {
+        "$ref": "_shared.json#/$defs/AppError"
+      },
+      "frontend": "app"
+    },
+    {
       "name": "parse_document_from_base64",
       "lane": "L18-media-docs",
       "rust": {

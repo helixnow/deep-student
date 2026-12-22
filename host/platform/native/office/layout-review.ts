@@ -1,0 +1,89 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { RenderImagesRequest } from '@deepseek-ai/libreoffice-kit';
+import { image } from '../image/index.ts';
+import type { RgbaImage } from '../image/api.ts';
+import type { OfficeLayoutReview } from './api.ts';
+import { runWithOfficeConverter } from './libreoffice-runtime.ts';
+
+const MAX_VISUAL_BYTES = 512 * 1024;
+const MAX_RASTER_BYTES = 5 * 1024 * 1024;
+type Format = 'docx' | 'pptx' | 'xlsx';
+const record = (value: unknown) => value && typeof value === 'object' ? value as Record<string, unknown> : {};
+
+/** Sample one useful region of the generated file. A cover alone rarely exercises deck layout. */
+function sample(format: Format, spec: unknown): Pick<RenderImagesRequest, 'pages' | 'sheet' | 'range'> {
+  const data = record(spec);
+  if (format === 'xlsx') {
+    const sheet = Array.isArray(data.sheets) && data.sheets.length ? record(data.sheets[0]) : data;
+    const rows = Array.isArray(sheet.rows) ? sheet.rows : [];
+    const header = Array.isArray(sheet.headers) ? sheet.headers : [];
+    const height = Math.max(1, Math.min(20, rows.length + Number(header.length > 0)));
+    const width = Math.min(8, Math.max(1, header.length,
+      ...rows.slice(0, height).map(row => Array.isArray(row) ? row.length : 0)));
+    return { sheet: typeof sheet.name === 'string' ? sheet.name : 'Sheet1',
+      range: 'A1:' + String.fromCharCode(64 + width) + height };
+  }
+  if (format === 'pptx' && Array.isArray(data.slides)) {
+    const table = data.slides.findIndex(slide => record(slide).type === 'table');
+    const content = data.slides.findIndex(slide => record(slide).type !== 'title');
+    return { pages: [(table >= 0 ? table : Math.max(0, content)) + 1] };
+  }
+  return { pages: [1] };
+}
+
+/** Report only observable pixels. Bleed may be intentional, and interior text can still overlap. */
+export function rasterFindings({ width, height, rgba }: RgbaImage, format: Format): string[] {
+  // Impress rasterizes its page outline into the outer pixels, even on an empty slide.
+  const inset = format === 'pptx' && width > 4 && height > 4 ? 2 : 0;
+  const background = (inset * width + inset) * 4;
+  let uniform = true;
+  const edges = new Set<string>();
+  for (let y = inset; y < height - inset; y++) {
+    for (let x = inset; x < width - inset; x++) {
+      const i = (y * width + x) * 4;
+      if (rgba[i] === rgba[background] && rgba[i + 1] === rgba[background + 1]
+        && rgba[i + 2] === rgba[background + 2] && rgba[i + 3] === rgba[background + 3]) continue;
+      uniform = false;
+      if (format === 'xlsx') return []; // Grid lines at a selected range boundary are expected.
+      if (x === inset) edges.add('左');
+      if (x === width - inset - 1) edges.add('右');
+      if (y === inset) edges.add('上');
+      if (y === height - inset - 1) edges.add('下');
+    }
+  }
+  if (uniform) return ['抽样图为纯色，没有可见内容。请核对该页是否应为空白。'];
+  return edges.size ? ['抽样图的' + [...edges].join('、') + '边缘有内容，请检查是否截断。满版设计可忽略。'] : [];
+}
+
+/** Only receives bytes just written by the local OOXML generator, never a path or an imported document. */
+export async function reviewGenerated(
+  bytes: Uint8Array, format: Format, spec: unknown, signal: AbortSignal,
+): Promise<OfficeLayoutReview> {
+  return runWithOfficeConverter({
+    bytes, format, signal, timeoutMs: 6000, maxInputBytes: 16 * 1024 * 1024, maxOutputBytes: MAX_RASTER_BYTES,
+  }, async (converter, inputPath, workDir) => {
+    const result = await converter.renderImages({
+      inputPath, outputDir: join(workDir, 'preview'), ...sample(format, spec),
+      dpi: 96, maxPages: 1, maxPixels: 1_600_000, maxDimension: 1600,
+    }, signal);
+    const tile = result.images[0];
+    if (!tile || tile.byteLength > MAX_RASTER_BYTES) throw new Error('Invalid Office sample.');
+    const png = await readFile(tile.path, { signal });
+    const pixels = await image.decodeRgba(png);
+    signal.throwIfAborted();
+    const report: OfficeLayoutReview['report'] = {
+      status: 'rendered',
+      ...(format === 'xlsx' ? { sheet_count: result.pageCount } : { page_count: result.pageCount }),
+      sample: { width: pixels.width, height: pixels.height,
+        ...(tile.page ? { page: tile.page } : { sheet: tile.sheet, range: tile.range }) },
+      missing_fonts: result.missingFonts.slice(0, 12),
+      findings: rasterFindings(pixels, format),
+    };
+    if (png.byteLength <= MAX_VISUAL_BYTES) return { report, image: { mime: 'image/png', bytes: png } };
+    try {
+      const jpeg = await image.encodeJpegWithinLimit(pixels, MAX_VISUAL_BYTES, [82, 65]);
+      return { report, image: { mime: 'image/jpeg', bytes: jpeg } };
+    } catch { return { report }; }
+  });
+}

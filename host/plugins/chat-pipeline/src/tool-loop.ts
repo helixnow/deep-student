@@ -30,6 +30,7 @@ import {
   type TransientSkillMessages,
 } from './skill-injection.ts';
 import { buildSkillToolContractOptions } from './tool-round.ts';
+import { insertOfficeSamples, reviewModelScope, type OfficeSampleBatch } from './office-samples.ts';
 import { isMcpToolAllowedByPolicy, prepareExternalToolSchema } from './canonical-tools.ts';
 import {
   assignFinalRoundReasoningItems, freezeToolFaceForPromptCache, retainFailedRoundUsage,
@@ -107,6 +108,7 @@ export interface RoundUsageRecord {
 }
 
 export interface ToolRoundInput {
+  officeModelScope?: string;
   ctx: PipelineContext; emitter: ChatV2Emitter; adapter: ChatV2StreamingAdapter;
   desktopSignal?: AbortSignal | null;
   toolCalls: StreamingToolCall[]; recursionDepth: number; frozenToolSchemas: Map<string, unknown>;
@@ -117,6 +119,7 @@ export interface ToolRoundInput {
 }
 /** Window-level state carried between rounds (tool_loop.rs:478–534). */
 export interface ToolRoundState {
+  officeSamples?: OfficeSampleBatch;
   injectedSkillIds: Set<string>;
   inLoopSkillBatches: [string, string | null, LegacyChatMessage[]][];
   retrievalPageImageBatches: [string, LegacyChatMessage][];
@@ -309,6 +312,9 @@ export class ToolLoop {
       const enableThinking = ctx.options.enableThinking ?? true;
       log.info(`[ChatV2::pipeline] enable_thinking=${enableThinking} (from options: ${ctx.options.enableThinking == null ? 'None' : `Some(${ctx.options.enableThinking})`})`);
       const wrapConfig = await this.resolveActiveApiConfig(ctx);
+      const officeModelScope = reviewModelScope(wrapConfig, ctx.executionSnapshot);
+      const officeSamples = state.officeSamples;
+      state.officeSamples = undefined;
       ensureActive();
       // The user may have taken over while resolving the model or compacting.
       const paused = desktopSession?.waitForReturn(ctx.sessionId, ctx.assistantMessageId, signal);
@@ -386,6 +392,9 @@ export class ToolLoop {
             ? undefined
             : { maxBeforeEvict: state.browserScreenshotMaxBeforeEvict };
           insertOrReplaceBrowserScreenshotMessage(messages, roundLast, screenshot, retentionOptions);
+        }
+        if (officeSamples) {
+          insertOfficeSamples(messages, officeSamples, officeModelScope, ctx.executionSnapshot?.generationPlan.imageBudget ?? 0);
         }
         log.debug(`[ChatV2::pipeline] Added ALL ${toolMessages.length} tool result messages to chat history (tool_results count: ${ctx.toolResults.length})`);
       }
@@ -806,7 +815,7 @@ export class ToolLoop {
         }
         adapter.markPreparingPromoted();
         const next = await this.deps.toolRounds.run({ ctx, emitter, adapter, toolCalls, recursionDepth, desktopSignal: desktop?.signal,
-          frozenToolSchemas, mcpToolNameMapping: mapping, state,
+          frozenToolSchemas, mcpToolNameMapping: mapping, state, officeModelScope,
           injectWorkspaceMessages: () => {
             ensureActive();
             const workspace = this.deps.workspace, workspaceId = ctx.workspaceId;

@@ -84,7 +84,7 @@ spec 是一个 JSON 对象，包含 title（可选）和 blocks 数组：
 支持的 block 类型：
 - **heading**: 标题（level 1-6）
 - **paragraph**: 段落（支持 bold/italic/alignment）
-- **table**: 表格（rows 为二维字符串数组）
+- **table**: 表格（rows 是二维数组，单元格支持字符串、数字、布尔值，null 留空）
 - **list**: 列表（ordered=true 有序，false 无序）
 - **code**: 代码块（等宽字体）
 - **pagebreak**: 分页符
@@ -197,7 +197,9 @@ alignment 可选值：left / center / right / justify
       name: 'builtin-docx_create',
       description:
         '从 JSON spec 生成格式化 DOCX（标题 6 级、段落粗体/斜体/对齐、表格、列表、代码块、分页符），默认存学习资源，也可写入已授权 workspace。' +
-        '返回 TaskObjectHandle；workspace 输出附带可撤销的 mutation receipt/change set。',
+        '返回 TaskObjectHandle。workspace 输出附带可撤销的 mutation receipt/change set。' +
+        '先读 layout_review 的实际抽样范围、缺失字体和发现的问题。如有随附渲染图，核对首页标题、换行、表格内容和分页。' +
+        '只按实际看到的问题修正原 spec 并重新生成，交付最终文件。未附图或未检查的部分不可声称已目检。',
       inputSchema: {
         type: 'object',
         properties: {

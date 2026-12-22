@@ -13,7 +13,7 @@ export function showMountedReviewSource(anchor: SemanticAnchor, source: string):
     });
   } else if (!isWorkbenchHostEnabled() && (
     ['pdf', 'media', 'epub', 'mindmap'].includes(anchor.kind)
-    || (anchor.kind === 'custom' && anchor.namespace === 'table')
+    || (anchor.kind === 'custom' && (anchor.namespace === 'table' || anchor.namespace === 'office'))
   )) {
     dispatchTypedEvent('NAVIGATE_TO_VIEW', {
       view: 'learning-hub',

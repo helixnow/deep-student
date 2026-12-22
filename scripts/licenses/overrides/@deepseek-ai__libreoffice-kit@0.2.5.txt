@@ -1,0 +1,32 @@
+LibreOffice Kit for desktop — source availability and redistribution notices
+
+The adapter @deepseek-ai/libreoffice-kit@0.2.5 and the matching native
+engines @deepseek-ai/libreoffice-kit-<target>@0.2.4 are distributed under
+the Mozilla Public License 2.0 (MPL-2.0). Individual components retain their
+own licenses. The source of the covered software is available under MPL-2.0.
+
+Adapter and SDK source (release tag libreoffice-kit-v0.2.5)
+https://github.com/deepseek-ai/dsh-libreoffice-kit/tree/103dba4b8ac104f1fed096b6adc534057419f56a
+See packages/entry and packages/frame-forwarding. The adapter package
+includes LICENSE, NOTICE, frame-forwarding/LICENSE and the separate
+frame-forwarding/src/win-delay-load.LICENSE.
+
+LibreOffice Core 26.8.0.3
+https://github.com/LibreOffice/core/tree/bce0998afefdbc355585ca324285661a2170ba77
+For the engine changes and corresponding build inputs use the sources/
+directory in the native package for your platform. sources/core-source.json
+identifies the upstream revision. sources/core.json records the build
+configuration. sources/core-changes.patch contains the combined changes.
+The individual patches, source files and build scripts are provided in
+sources/engine/native/patches/, sources/engine/ and sources/scripts/.
+
+In the desktop application's resources directory, open
+app.asar.unpacked/node_modules/@deepseek-ai/libreoffice-kit-<target>/.
+The native package includes prebuilds.json and the complete licenses/ tree,
+including licenses/LibreOffice-MPL-2.0.txt, licenses/LibreOffice-third-party.html,
+licenses/DeepSeek-Harness-MIT.txt and licenses/webgpu/ where applicable.
+To obtain these files independently, unpack the corresponding public npm
+archive. For example, run npm pack @deepseek-ai/libreoffice-kit-darwin-arm64@0.2.4
+and extract package/sources/ and package/licenses/ from the resulting .tgz.
+Replace darwin-arm64 with the target in the component inventory for your
+system (darwin-x64, win32-arm64, win32-x64, linux-arm64-glibc or linux-x64-glibc).

@@ -6,6 +6,7 @@ import type { ApiConfig } from '../../llm/api.ts';
 import type { JsonValue } from '../api.ts';
 import { budgetEvidenceRows } from './tool-evidence.ts';
 import { cloneAgentJson, preBudgetOutput } from '../../../kernel/agent-api.ts';
+import { collectOfficeSamples } from './office-samples.ts';
 import type { McpToolSchema } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import type { PipelineContext } from './pipeline-context.ts';
 import { retryToolCheck } from './incremental-persistence.ts';
@@ -361,6 +362,7 @@ export class ToolRounds implements ToolRoundRunner {
     const snapshot = ctx.executionSnapshot;
     const lastId = withReasoning.at(-1)?.toolCallId;
     if (lastId) {
+      state.officeSamples = collectOfficeSamples(results, lastId, input.officeModelScope);
       const baseImages = countRequestImages(ctx.chatHistory)
         + (ctx.compiledCurrentUserMessage ? countRequestImages([ctx.compiledCurrentUserMessage]) : 0);
       if (snapshot?.resolvedModelIsMultimodal && state.retrievalPageImageBudget === null) {

@@ -401,6 +401,24 @@ describe('G24 PPTX theme background, XLSX truncated guard, and EPUB blob URL lif
       expect(mocks.pptxPreviewFn).toHaveBeenCalledTimes(1);
     });
 
+    it('keeps table cells paired and in order in the lightweight slide fallback', async () => {
+      const data = await createValidZipBase64({
+        'ppt/slides/slide1.xml': `<sld xmlns:a="urn:drawing">
+          <a:p><a:t>Schedule</a:t></a:p>
+          <a:tbl>
+            <a:tr><a:tc><a:p><a:t>14:00</a:t></a:p></a:tc><a:tc/></a:tr>
+            <a:tr><a:tc><a:p><a:t>16:00</a:t></a:p></a:tc><a:tc><a:p><a:t>48</a:t></a:p></a:tc></a:tr>
+          </a:tbl><a:p><a:t>End</a:t></a:p></sld>`,
+      });
+      mocks.pptxPreviewFn.mockImplementationOnce(async () => {});
+      render(<PptxPreview base64Content={data} fileName="table.pptx" />);
+      const table = await screen.findByRole('table');
+      expect(Array.from(table.querySelectorAll('tr'), row =>
+        Array.from(row.cells, cell => cell.textContent))).toEqual([['14:00', ''], ['16:00', '48']]);
+      expect(screen.getAllByText('48')).toHaveLength(1);
+      expect(screen.getByText('End')).toBeVisible();
+    });
+
     it('falls back to OOXML slide text extraction when pptx-preview produces an empty slide canvas', async () => {
       const minimalPptxBase64 = await createValidZipBase64({
         '[Content_Types].xml': '<Types/>',

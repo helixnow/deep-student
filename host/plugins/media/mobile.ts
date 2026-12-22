@@ -52,7 +52,7 @@ const COMMANDS = [
   'voice_input_transcribe',
   'handout_cancel', 'handout_release', 'notes_export_docx', 'pin_images', 'unpin_images',
   'handout_llm_complete', 'handout_vlm_caption',
-  'parse_document_from_path', 'parse_document_from_base64',
+  'parse_document_from_path', 'parse_document_from_base64', 'office_document',
   'init_pdf_ocr_session', 'upload_pdf_ocr_page', 'process_pdf_ocr', 'start_pdf_ocr_backend',
   'test_ocr_engine',
 ] as const;
@@ -63,7 +63,7 @@ const PORTABLE = [
   'media_transcript_get', 'media_transcript_import', 'media_transcript_export', 'media_chapters', 'media_checkpoints', 'media_study_ledger',
   'textbooks_update_bookmarks', 'textbooks_add', 'textbooks_relink', 'vfs_get_file_blob_path', 'voice_input_transcribe',
   'tts_deepseek',
-  'parse_document_from_path', 'parse_document_from_base64', 'test_pdfium_status', 'test_ocr_engine',
+  'parse_document_from_path', 'parse_document_from_base64', 'office_document', 'test_pdfium_status', 'test_ocr_engine',
   'get_image_as_base64', 'compress_image', 'get_recent_document_tasks',
   'get_pdf_ocr_temp_dir', 'save_pdf_to_temp', 'init_pdf_ocr_session', 'upload_pdf_ocr_page',
   'start_pdf_ocr_backend', 'process_pdf_ocr', 'cancel_pdf_ocr_session', 'pause_pdf_ocr_session', 'resume_pdf_ocr_session',
@@ -155,8 +155,12 @@ export default definePlugin({
     });
     ctx.commands.register<{text: string; voiceId?: string | null}, string>('tts_deepseek', ({ text, voiceId }) =>
       synthesizeDeepseek((ctx.get('llm') as LLMManager | undefined) ?? null, asrFetch, text, voiceId));
-    // `vfs_get_file_blob_path`：移动端没有磁盘 blob（blobs 在 VFS 库里，不在 `blobsDir` 路径上），
-    // 与 Rust「文件不存在」一致返回 null；前端的 pdfstream 预览回退到 base64 / 附件字节。
+    ctx.commands.register<{ request: { op: string } }, { native: boolean; convert: boolean }>(
+      'office_document', ({ request }) => {
+        if (request.op === 'capabilities') return { native: false, convert: false };
+        throw new CommandError(AppError.configuration('OFFICE_UNAVAILABLE'));
+      });
+    // 移动端没有磁盘 blob，pdfstream 退回到附件字节。
     ctx.commands.register('vfs_get_file_blob_path', () => null);
     // `textbooks_update_bookmarks`：纯 SQL（vfs 库），与桌面同一仓储。
     ctx.commands.register<{ id: string; bookmarks: unknown[] }, boolean>(
