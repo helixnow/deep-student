@@ -5,7 +5,7 @@ import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry
 import { ZOOM_MAX, ZOOM_MIN } from '../previewUtils';
 import type { OfficeClient, OfficeInfo, OfficeInput, OfficeRect, OfficeState } from './officeClient';
 import {
-  intersects, officeLayout, officePages, officeRects, officeTiles, twipPoint, visibleArea,
+  intersects, officeInputArea, officeLayout, officePages, officeRects, officeTiles, twipPoint, visibleArea,
   type OfficeScroll,
 } from './officeViewportGeometry';
 import { officeModifiers, useOfficeInput } from './officeViewportInput';
@@ -36,17 +36,20 @@ interface Feedback {
 const initialFeedback: Feedback = { visible: true, selection: [] };
 const emptyView: OfficeScroll = { x: 0, y: 0, width: 0, height: 0, dpr: 1 };
 
-function readFeedback(state: OfficeState, invalidate: (rect?: OfficeRect) => void) {
+function readFeedback(state: OfficeState, invalidate: (rect?: OfficeRect, revision?: number) => void) {
   const next: Partial<Feedback> = {};
   // LibreOfficeKitCallbackType. Empty payloads clear the corresponding overlay.
   for (const { type, payload } of state.events) {
     switch (type) {
-      case 0: invalidate(officeRects(payload)[0]); break;
+      case 0: invalidate(officeRects(payload)[0], state.revision); break;
       case 1: next.caret = officeRects(payload)[0]; break;
       case 2: next.selection = officeRects(payload); break;
       case 5: next.visible = payload === 'true' || payload === '1'; break;
       case 6: next.shape = officeRects(payload)[0]; break;
-      case 17: next.cell = officeRects(payload)[0]; break;
+      case 17:
+        next.cell = officeRects(payload)[0];
+        if (next.cell) next.caret = undefined;
+        break;
     }
   }
   return next;
@@ -58,7 +61,6 @@ export function OfficeViewport({
   const { t } = useTranslation('learningHub');
   const viewport = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
-  const selection = useRef('');
   const canvases = useRef(new Map<string, HTMLCanvasElement>());
   const painter = useRef<ReturnType<typeof createOfficePainter> | null>(null);
   const releaseDrag = useRef<(() => void) | null>(null);
@@ -66,20 +68,24 @@ export function OfficeViewport({
   const errorHandler = useRef(onError);
   errorHandler.current = onError;
   const [focus, setFocus] = useState(false);
+  const [painted, setPainted] = useState(false);
   const [feedback, setFeedback] = useState(initialFeedback);
   const [view, setView] = useState(emptyView);
   const writer = info.documentType === 'text';
   const sheet = info.documentType === 'spreadsheet';
   const activePart = writer ? 0 : info.part;
   const ready = view.width > 0 && view.height > 0;
-  const layout = officeLayout(info, zoom, view);
   const pages = useMemo(() => officePages(info), [info]);
-  const area = ready ? visibleArea(info, layout, view) : null;
-  const { tiles, visiblePages } = area
-    ? officeTiles(writer ? pages : [pages[activePart] ?? pages[0]], area, activePart)
-    : { tiles: [], visiblePages: [] };
+  const { layout, area, tiles, visiblePages } = useMemo(() => {
+    const layout = officeLayout(info, zoom, view);
+    const area = ready ? visibleArea(info, layout, view) : null;
+    const grid = area
+      ? officeTiles(writer ? pages : [pages[activePart] ?? pages[0]], area, activePart)
+      : { tiles: [], visiblePages: [] };
+    return { layout, area: area && officeInputArea(info, area), ...grid };
+  }, [info, zoom, view, ready, writer, pages, activePart]);
   const inputProps = useOfficeInput({
-    client, viewport, selection, info, part, zoom, editing, onError: onInputError, onZoomChange, onPartChange,
+    client, viewport, input, cell: feedback.cell, info, part, zoom, editing, onError: onInputError, onZoomChange, onPartChange,
   });
 
   const measure = useCallback(() => {
@@ -139,7 +145,9 @@ export function OfficeViewport({
     const old = previousLayout.current;
     previousLayout.current = { layout, view };
     if (old && old.layout.scale !== layout.scale) {
-      const point = wheelPoint.current ?? { x: old.view.width / 2, y: 0 };
+      // Keep the first visible column in place on toolbar/keyboard zoom. A sheet
+      // is much wider than its data, so centering it can hide the entire table.
+      const point = wheelPoint.current ?? { x: sheet ? 0 : old.view.width / 2, y: 0 };
       wheelPoint.current = null;
       const ratio = layout.scale / old.layout.scale;
       node.scrollLeft = (old.view.x + point.x - old.layout.left) * ratio + layout.left - point.x;
@@ -160,17 +168,19 @@ export function OfficeViewport({
       const index = pages.findIndex(page => page.y + page.height > y);
       if (index >= 0 && index !== part) onPartChange(index);
     }
-  }, [layout, view, writer, pages, part, jump, ready, onPartChange, measure]);
+  }, [layout, view, writer, sheet, pages, part, jump, ready, onPartChange, measure]);
 
   useLayoutEffect(() => {
-    const renderer = createOfficePainter(client, error => errorHandler.current(error));
+    setPainted(false);
+    const renderer = createOfficePainter(client, error => errorHandler.current(error), () => setPainted(true));
     painter.current = renderer;
-    selection.current = client.state.selection;
+    let selected = Boolean(client.state.selection);
     setFeedback({ ...initialFeedback, ...readFeedback(client.state, renderer.invalidate) });
     const unsubscribe = client.subscribe(state => {
       if (state.info.documentType !== 'text' && state.info.part !== activePart) return;
-      selection.current = state.selection;
       const patch = readFeedback(state, renderer.invalidate);
+      if (selected && !state.selection && !patch.selection) patch.selection = [];
+      selected = Boolean(state.selection);
       if (Object.keys(patch).length) setFeedback(prev => ({ ...prev, ...patch }));
     });
     return () => {
@@ -182,13 +192,17 @@ export function OfficeViewport({
   }, [client, activePart]);
 
   useLayoutEffect(() => {
+    if (viewport.current && (viewport.current.scrollTop !== view.y || viewport.current.scrollLeft !== view.x)) return;
     painter.current?.update(area, tiles, canvases.current, refresh);
-  }, [area, tiles, refresh]);
+  }, [area, tiles, refresh, view, client, activePart]);
 
   const caret = feedback.visible ? feedback.caret : undefined;
   const target = caret ?? feedback.cell;
+  const previousTarget = useRef<OfficeRect>();
   useLayoutEffect(() => {
     const node = viewport.current;
+    if (target === previousTarget.current) return;
+    previousTarget.current = target;
     if (!node || !target || !focus || releaseDrag.current) return;
     const y = layout.top + target.y * layout.scale;
     const x = layout.left + target.x * layout.scale;
@@ -201,7 +215,7 @@ export function OfficeViewport({
   }, [target, focus, layout.left, layout.top, layout.scale]);
 
   const mouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
     // Calc establishes its initial grid geometry during the first native paint.
     if (event.target instanceof HTMLCanvasElement && !event.target.dataset.officePainted) return;
     if (!editing && event.detail > 1) return;
@@ -209,7 +223,10 @@ export function OfficeViewport({
     const count = Math.min(3, Math.max(1, event.detail));
     const mouse = (type: 0 | 1 | 2, e: MouseEvent, extend = false): OfficeInput => {
       const box = stage.getBoundingClientRect();
-      const point = twipPoint(e.clientX - box.left, e.clientY - box.top, layout, info);
+      const clip = viewport.current?.getBoundingClientRect();
+      const x = clip?.width ? Math.max(clip.left, Math.min(clip.right, e.clientX)) : e.clientX;
+      const y = clip?.height ? Math.max(clip.top, Math.min(clip.bottom, e.clientY)) : e.clientY;
+      const point = twipPoint(x - box.left, y - box.top, layout, info);
       return { op: 'mouse', type, count, buttons: 1, modifiers: extend ? 4096 : officeModifiers(e), ...point };
     };
     // Read mode must never leave a native button pressed while the pointer moves:
@@ -222,6 +239,7 @@ export function OfficeViewport({
     let busy = false;
     let pending = false;
     let released = false;
+    let scrollFrame = 0;
     const flush = () => {
       if (busy || !pending || released) return;
       pending = false;
@@ -231,14 +249,35 @@ export function OfficeViewport({
         flush();
       });
     };
+    const scrollAtEdge = () => {
+      scrollFrame = 0;
+      const node = viewport.current;
+      if (released || !node) return;
+      const box = node.getBoundingClientRect();
+      if (!box.width || !box.height) return;
+      const delta = (coordinate: number, min: number, max: number) => {
+        const outside = coordinate - Math.max(min, Math.min(max, coordinate));
+        return Math.sign(outside) * Math.min(36, Math.ceil(Math.abs(outside) / 2));
+      };
+      const x = node.scrollLeft;
+      const y = node.scrollTop;
+      node.scrollLeft += delta(last.clientX, box.left, box.right);
+      node.scrollTop += delta(last.clientY, box.top, box.bottom);
+      if (x === node.scrollLeft && y === node.scrollTop) return;
+      pending = true;
+      flush();
+      scrollFrame = requestAnimationFrame(scrollAtEdge);
+    };
     const move = (e: MouseEvent) => {
       last = e;
       pending = true;
       flush();
+      if (!scrollFrame) scrollFrame = requestAnimationFrame(scrollAtEdge);
     };
     const end = (e?: MouseEvent) => {
       if (released) return;
       released = true;
+      if (scrollFrame) cancelAnimationFrame(scrollFrame);
       unregister();
       releaseDrag.current = null;
       if (!editing) {
@@ -279,8 +318,8 @@ export function OfficeViewport({
       className="h-full min-h-0 flex-1 bg-muted/40"
       orientation="both"
       viewportRef={viewport}
-      viewportClassName="overscroll-contain [overflow-anchor:none]"
-      viewportProps={{ onScroll: measure, role: 'region', 'aria-label': t('officeViewport.reader') }}
+      viewportClassName="overscroll-contain [overflow-anchor:none] has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-ring"
+      viewportProps={{ onScroll: measure, role: 'region', 'aria-label': t('officeViewport.reader'), 'aria-busy': !painted }}
     >
       <div
         data-office-viewport=""
@@ -322,7 +361,7 @@ export function OfficeViewport({
           {...inputProps}
           aria-label={t(editing ? 'officeViewport.edit' : 'officeViewport.read')}
           onFocus={() => setFocus(true)}
-          onBlur={() => setFocus(false)}
+          onBlur={event => { setFocus(false); inputProps.onBlur?.(event); }}
           style={{ left: point.left, top: point.top }}
           className="pointer-events-none absolute h-px w-px resize-none border-0 p-0 opacity-0"
         />

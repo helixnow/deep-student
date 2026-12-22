@@ -30,6 +30,16 @@
   "officeSelection": {
     "trigger": "Selection",
     "actions": "Selection actions",
+    "reading": "Reading the selection",
+    "readFailed": "Could not read the selection",
+    "retry": "Retry",
+    "copy": "Copy selection",
+    "copyResult": "Copy rewrite",
+    "copied": "Copied",
+    "copyFailed": "Could not copy. Please try again.",
+    "attachFailed": "Could not attach the selection. Please try again.",
+    "cardsFailed": "Card generation could not start. Please try again.",
+    "tooShort": "Select a longer passage to make cards.",
     "empty": "Select text or cells in the document first.",
     "ask": "Ask in chat",
     "note": "Save to note",
@@ -650,6 +660,11 @@
     "nextMatch": "Next match"
   },
   "officeSlides": {
+    "searchPages": "Enter page number",
+    "searchSlides": "Find slide by number or name",
+    "searchSheets": "Find sheet by number or name",
+    "noMatches": "No matches",
+    "range": "Show items {{from}}–{{to}}",
     "start": "Present from current slide",
     "title": "Slide show",
     "exit": "End slide show",

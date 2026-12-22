@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowBendUpLeft, ArrowBendUpRight, CaretDown, Check, CircleNotch, DotsThree, FloppyDisk,
@@ -10,7 +10,6 @@ import { DsButton } from '@/components/ui/DsButton';
 import { AppMenu, AppMenuContent, AppMenuItem, AppMenuSeparator, AppMenuTrigger } from '@/components/ui/app-menu';
 import { emitDstuFolderChange } from '@/dstu/folderEvents';
 import { dispatchTypedEvent } from '@/events/registry';
-import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { registerContentDirtyChecker, registerContentSaveHandler } from '@/shared/content/contentDirtyRegistry';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { getErrorMessage } from '@/utils/errorUtils';
@@ -37,12 +36,12 @@ function sameGeometry(a: OfficeInfo, b: OfficeInfo) {
     a.parts.every((part, index) => part.name === b.parts[index]?.name);
 }
 
-function Tool({ title, onClick, pressed, disabled, children, className = '' }: {
+function Tool({ title, onClick, pressed, disabled, children, className = '', buttonRef }: {
   title: string; onClick: () => void; pressed?: boolean; disabled?: boolean;
-  children: React.ReactNode; className?: string;
+  children: React.ReactNode; className?: string; buttonRef?: React.Ref<HTMLButtonElement>;
 }) {
   return (
-    <DsButton size="icon" iconOnly variant="ghost" title={title} aria-label={title} aria-pressed={pressed}
+    <DsButton ref={buttonRef} size="icon" iconOnly variant="ghost" title={title} aria-label={title} aria-pressed={pressed}
       disabled={disabled} onMouseDown={event => event.preventDefault()} onClick={onClick}
       className={'!h-8 !w-8 shrink-0 ' + (pressed ? 'bg-accent text-accent-foreground ' : '') + className}>
       {children}
@@ -69,6 +68,23 @@ export default function OfficeEditor({
   const [copy, setCopy] = useState<{ name: string; id: string }>();
   const [failure, setFailure] = useState(false);
   const root = useRef<HTMLDivElement>(null);
+  const playButton = useRef<HTMLButtonElement>(null);
+  const restorePlayFocus = useRef(false);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const node = root.current;
+    if (!node || presenting) return;
+    if (restorePlayFocus.current && isActive) playButton.current?.focus({ preventScroll: true });
+    restorePlayFocus.current = false;
+    const measure = () => setWidth(node.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [presenting, isActive]);
+  const compact = width < 400;
+  const showHistory = width >= 570;
+  const showFormatting = width >= 700;
   const inFlight = useRef<Promise<void>>();
   const pages = useMemo(() => officePages(info), [info]);
   const dirty = revision !== saved;
@@ -156,21 +172,17 @@ export default function OfficeEditor({
     });
   }, [sourceId, isActive, focusScopeId, kind, select, presenting]);
 
-  useEffect(() => {
-    if (!isActive || presenting) return;
-    const keydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || !(event.ctrlKey || event.metaKey) || event.altKey ||
-          (!root.current?.contains(document.activeElement) && !root.current?.matches(':hover'))) return;
-      if (event.key.toLowerCase() === 's' && !readOnly) {
-        event.preventDefault();
-        void saveCopy().catch(actionFailed);
-      } else if (['+', '=', '-', '0'].includes(event.key)) {
-        event.preventDefault();
-        onZoomChange(event.key === '0' ? 1 : stepZoom(zoomScale, event.key === '-' ? -1 : 1));
-      }
-    };
-    return registerEventEntries([{ target: 'document', type: 'keydown', listener: keydown as EventListener }]);
-  }, [actionFailed, onZoomChange, zoomScale, readOnly, presenting, saveCopy, isActive]);
+  const keydown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    // Portalled menus and other panes own their own shortcuts, regardless of pointer position.
+    if (!isActive || event.defaultPrevented || event.nativeEvent.isComposing ||
+        !(event.ctrlKey || event.metaKey) || event.altKey || !event.currentTarget.contains(event.target as Node)) return;
+    const save = event.key.toLowerCase() === 's' && !readOnly;
+    if (!save && !['+', '=', '-', '0'].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (save) void saveCopy().catch(actionFailed);
+    else onZoomChange(event.key === '0' ? 1 : stepZoom(zoomScale, event.key === '-' ? -1 : 1));
+  };
 
   const run = (cmd: Parameters<OfficeClient['command']>[0]) => { void client.command(cmd).catch(actionFailed); };
   const formatActions = [
@@ -180,19 +192,20 @@ export default function OfficeEditor({
   ] as const;
 
   if (presenting) {
-    return <OfficePresentation client={client} info={info} current={part} onExit={index => {
+    return <OfficePresentation client={client} info={info} current={part} isActive={isActive} onExit={index => {
+      restorePlayFocus.current = isActive;
       setPresenting(false);
       if (index !== info.part) void client.setPart(index).catch(actionFailed);
     }} />;
   }
 
   return (
-    <div ref={root} data-rich-document-preview={kind} data-office-editor={editable ? 'edit' : 'read'}
+    <div ref={root} onKeyDown={keydown} data-rich-document-preview={kind} data-office-editor={editable ? 'edit' : 'read'}
       className="@container relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
       <div className="flex h-10 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border/40 px-1.5 text-muted-foreground [scrollbar-width:thin]"
         role="group" aria-label={t('officeEditor.tools')}>
         <OfficeParts client={client} info={info} current={part} onSelect={navigate} refresh={revision} />
-        <AppMenu mode="dropdown">
+        {!compact && <AppMenu mode="dropdown">
           <AppMenuTrigger className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs tabular-nums hover:bg-accent"
             aria-label={t('previewToolbar.currentZoom', { value: Math.round(zoomScale * 100) + '%' })}>
             {Math.round(zoomScale * 100)}%<CaretDown size={12} aria-hidden />
@@ -202,17 +215,16 @@ export default function OfficeEditor({
               {scale === 1 && kind !== 'xlsx' ? t('officeEditor.fit') : Math.round(scale * 100) + '%'}
             </AppMenuItem>)}
           </AppMenuContent>
-        </AppMenu>
-        {kind === 'pptx' && <Tool title={t('officeSlides.start')} onClick={() => setPresenting(true)}>
+        </AppMenu>}
+        {kind === 'pptx' && <Tool buttonRef={playButton} title={t('officeSlides.start')} onClick={() => setPresenting(true)}>
           <Presentation size={17} />
         </Tool>}
-        {editable && (
-          <div className="hidden shrink-0 items-center @[540px]:flex">
+        {editable && showHistory && (
+          <div className="flex shrink-0 items-center">
             <Tool title={t('officeEditor.undo')} onClick={() => run('Undo')}><ArrowBendUpLeft size={16} /></Tool>
             <Tool title={t('officeEditor.redo')} onClick={() => run('Redo')}><ArrowBendUpRight size={16} /></Tool>
-            <div className="hidden items-center @[680px]:flex">
-              {formatActions.map(([cmd, title, Icon]) => <Tool key={cmd} title={title} onClick={() => run(cmd)}><Icon size={16} /></Tool>)}
-            </div>
+            {showFormatting && formatActions.map(([cmd, title, Icon]) =>
+              <Tool key={cmd} title={title} onClick={() => run(cmd)}><Icon size={16} /></Tool>)}
           </div>
         )}
         <span className="flex-1" />
@@ -243,9 +255,17 @@ export default function OfficeEditor({
             </DsButton>
           </AppMenuTrigger>
           <AppMenuContent align="end" width={220}>
-            {editable && <>
-              <AppMenuItem onClick={() => run('Undo')}>{t('officeEditor.undo')}</AppMenuItem>
-              <AppMenuItem onClick={() => run('Redo')}>{t('officeEditor.redo')}</AppMenuItem>
+            {compact && <>
+              <AppMenuItem onClick={() => onZoomChange(stepZoom(zoomScale, 1))}>{t('previewToolbar.zoomIn')}</AppMenuItem>
+              <AppMenuItem onClick={() => onZoomChange(stepZoom(zoomScale, -1))}>{t('previewToolbar.zoomOut')}</AppMenuItem>
+              <AppMenuItem onClick={() => onZoomChange(1)}>{t('previewToolbar.resetZoom')} · {Math.round(zoomScale * 100)}%</AppMenuItem>
+              <AppMenuSeparator />
+            </>}
+            {editable && !showFormatting && <>
+              {!showHistory && <>
+                <AppMenuItem onClick={() => run('Undo')}>{t('officeEditor.undo')}</AppMenuItem>
+                <AppMenuItem onClick={() => run('Redo')}>{t('officeEditor.redo')}</AppMenuItem>
+              </>}
               {formatActions.map(([cmd, title]) => <AppMenuItem key={cmd} onClick={() => run(cmd)}>{title}</AppMenuItem>)}
               <AppMenuSeparator />
             </>}

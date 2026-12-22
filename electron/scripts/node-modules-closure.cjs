@@ -93,7 +93,8 @@ function officeEngineForTarget(closure, target) {
   const entry = '@deepseek-ai/libreoffice-kit';
   const platform = `${target.platform}-${target.arch}${target.platform === 'linux' ? '-glibc' : ''}`;
   const name = `${entry}-${platform}`;
-  const version = readManifest(closure.get(entry)).optionalDependencies[name];
+  const optional = readManifest(closure.get(entry)).optionalDependencies;
+  const version = optional[name];
   const dir = closure.get(name);
   if (!dir || !version || readManifest(dir).version !== version) {
     throw new Error(`Desktop packaging requires ${name}@${version ?? 'unsupported'}; install optional dependencies for the target platform.`);
@@ -101,6 +102,18 @@ function officeEngineForTarget(closure, target) {
   const prebuild = JSON.parse(readFileSync(path.join(dir, 'prebuilds.json'), 'utf8'));
   if (prebuild.platform !== platform || prebuild.version !== version || prebuild.status !== 'built' || prebuild.engine?.kind !== 'native') {
     throw new Error(`Incompatible LibreOfficeKit prebuild for ${platform}`);
+  }
+  if (target.platform === 'win32') {
+    // Windows creates the helper's pipes through Koffi. A failed optional
+    // download can leave the adapter resolving the app's incompatible binary.
+    const nativeName = `@koromix/koffi-${platform}`;
+    const wrapper = resolvePackageDir('koffi', closure.get(entry));
+    const native = wrapper && resolvePackageDir(nativeName, wrapper);
+    const bundled = new Set(closure.values());
+    if (!bundled.has(wrapper) || !bundled.has(native)
+      || readManifest(wrapper).version !== optional.koffi || readManifest(native).version !== optional.koffi) {
+      throw new Error(`LibreOfficeKit requires koffi and ${nativeName} at version ${optional.koffi}; install optional dependencies for Windows.`);
+    }
   }
   return { name, prebuild };
 }

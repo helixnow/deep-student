@@ -59,6 +59,8 @@ export const pptxToolsSkill: SkillDefinition = {
 
 ## pptx_create spec 格式说明
 
+生成前按原始数据核对每列的表头、单位和数值，逐项复算比较、合计与占比。生成后用原始数据复核各页标题、要点和数据表，发现不符就更正并重新生成。
+
 spec 是一个 JSON 对象，包含 title 和 slides 数组：
 \`\`\`json
 {
@@ -184,8 +186,9 @@ spec 是一个 JSON 对象，包含 title 和 slides 数组：
       description:
         '从 JSON spec 生成格式化 PPTX（标题页/内容页/表格页/空白页），默认存学习资源，也可写入已授权 workspace。' +
         '返回 TaskObjectHandle。workspace 输出附带可撤销的 mutation receipt/change set。' +
-        '先读 layout_review 的实际抽样范围、缺失字体和发现的问题。如有随附渲染图，核对表格页或内容页的文字是否被截断、遮挡或超出页面。' +
-        '只按实际看到的问题修正原 spec 并重新生成，交付最终文件。未附图或未检查的部分不可声称已目检。',
+        '生成前按原始数据逐列核对数值与单位，逐项复算比较、合计及占比，再写各页结论。生成后回查原值，核对标题和要点的判断与大小方向。' +
+        '读取 layout_review 的抽样范围、缺失字体和问题。有图时检查文字和表格是否截断、遮挡或越界。发现矛盾时以原始数据纠正 spec 并重新生成。' +
+        '交付时分别说明各列数值与结论、实际目检的幻灯片页码。未见图片不得声称目检，版面报告不能证明内容正确。',
       inputSchema: {
         type: 'object',
         properties: {

@@ -37,7 +37,8 @@ export type OfficeAction =
   | { op: 'command'; command: 'Undo' | 'Redo' | 'SelectAll' | 'Bold' | 'Italic' | 'Underline' };
 export type OfficeRequest =
   | { op: 'capabilities' }
-  | { op: 'open' | 'convert'; format: OfficeFormat; base64: string }
+  | { op: 'open'; format: OfficeFormat; base64: string; readOnly?: boolean }
+  | { op: 'convert'; format: OfficeFormat; base64: string }
   | (OfficeAction & {sessionId: string});
 export interface OfficeOpened extends OfficeState {sessionId: string}
 export interface OfficeSnapshot {base64: string; revision: number}

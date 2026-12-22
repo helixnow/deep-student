@@ -37,7 +37,7 @@ function ConvertedPreview({ pdf, pages, source }: { pdf: File; pages: number; so
 }
 
 export default function OfficePreview(props: RichDocumentPreviewProps & { lightweight: React.ReactNode }) {
-  const { kind, isActive = true, lightweight } = props;
+  const { kind, isActive = true, lightweight, readOnly = false } = props;
   const { t } = useTranslation('learningHub');
   const [loaded, setLoaded] = useState<Loaded>();
   const [base64Content, setBase64Content] = useState(props.base64Content);
@@ -59,7 +59,7 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
       const base64 = normalizeBase64(base64Content);
       if (caps?.native) {
         try {
-          session = await OfficeClient.open(kind, base64);
+          session = await OfficeClient.open(kind, base64, readOnly);
           if (disposed) await session.close();
           return { client: session };
         } catch {
@@ -80,7 +80,7 @@ export default function OfficePreview(props: RichDocumentPreviewProps & { lightw
       disposed = true;
       void session?.close().catch(() => undefined);
     };
-  }, [activated, base64Content, kind]);
+  }, [activated, base64Content, kind, readOnly]);
 
   if (loaded === 'lightweight') return <>{lightweight}</>;
   const pending = <PreviewStatus tone="loading" title={t('officeEditor.loading')} delayMs={150} />;

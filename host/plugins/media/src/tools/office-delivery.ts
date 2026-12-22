@@ -87,13 +87,15 @@ export async function deliverGeneratedOffice(
 ): Promise<Record<string, unknown>> {
   const output = deliverOfficeBytes(context, deps, args, { ...delivery, operation: 'create', sourceResourceId: null });
   const { format, bytes } = delivery;
-  const timeout = AbortSignal.timeout(6500);
-  const signal = context.cancellation_token ? AbortSignal.any([context.cancellation_token, timeout]) : timeout;
-  if (!deps.reviewGenerated || bytes.byteLength > 16 * 1024 * 1024 || signal.aborted) {
-    output.layout_review = { status: signal.aborted ? 'cancelled' : !deps.reviewGenerated ? 'unavailable' : 'too_large' };
+  const cancellation = context.cancellation_token;
+  if (!deps.reviewGenerated || bytes.byteLength > 16 * 1024 * 1024 || cancellation?.aborted) {
+    output.layout_review = { status: cancellation?.aborted ? 'cancelled' : !deps.reviewGenerated ? 'unavailable' : 'too_large' };
     return output;
   }
+  let timeout: AbortSignal | undefined;
   try {
+    timeout = AbortSignal.timeout(6500);
+    const signal = cancellation ? AbortSignal.any([cancellation, timeout]) : timeout;
     const review = await Promise.race([
       new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true })),
       deps.reviewGenerated(bytes, format, args.spec, signal),
@@ -108,8 +110,8 @@ export async function deliverGeneratedOffice(
     // The renderer's diagnostics can contain absolute temporary paths.
     const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : null;
     const unavailable = code === 'unavailable' || code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND';
-    output.layout_review = { status: timeout.aborted || code === 'timeout' ? 'timeout'
-      : signal.aborted ? 'cancelled' : unavailable ? 'unavailable' : 'failed' };
+    output.layout_review = { status: timeout?.aborted || code === 'timeout' ? 'timeout'
+      : cancellation?.aborted ? 'cancelled' : unavailable ? 'unavailable' : 'failed' };
   }
   return output;
 }

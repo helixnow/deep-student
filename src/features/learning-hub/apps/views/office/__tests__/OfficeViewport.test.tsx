@@ -33,22 +33,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function setup(initialInfo = info, editing = true) {
+function setup(initialInfo = info, editing = true, zoom = 1) {
   const state: OfficeState = { info: initialInfo, selection: '', revision: 0, events: [] };
   const subscribers = new Set<(value: OfficeState) => void>();
   const client = {
     state,
+    selectionAfterInput: vi.fn(async () => ({ selection: state.selection, version: 1 })),
     subscribe(listener: (value: OfficeState) => void) {
       subscribers.add(listener);
       return () => subscribers.delete(listener);
     },
     render: vi.fn(async (_rect: OfficeRect, width: number, height: number) => ({ width, height, png: 'AA==' })),
     input: vi.fn(async (_events: OfficeInput[]) => state),
-    viewport: vi.fn(async () => state),
+    viewport: vi.fn(async (_area: Parameters<OfficeClient['viewport']>[0]) => state),
     command: vi.fn(async (_name: string) => state),
   };
   const props = {
-    client: client as unknown as OfficeClient, info: initialInfo, part: 0, editing, refresh: 0, zoom: 1,
+    client: client as unknown as OfficeClient, info: initialInfo, part: 0, editing, refresh: 0, zoom,
     onPartChange: vi.fn(), onError: vi.fn(), onZoomChange: vi.fn(),
   };
   const mount = render(<OfficeViewport {...props} />);
@@ -56,6 +57,7 @@ function setup(initialInfo = info, editing = true) {
   Object.defineProperties(scroller, { clientWidth: { value: view.width }, clientHeight: { value: view.height } });
   fireEvent.scroll(scroller);
   const publish = (events: OfficeState['events'], selection = '') => act(() => {
+    state.selection = selection;
     for (const listener of subscribers) listener({ ...state, events, selection });
   });
   const textarea = screen.getByRole('textbox');
@@ -111,9 +113,38 @@ describe('Office page geometry and rendering', () => {
     expect(report).not.toHaveBeenCalled();
   });
 
+  it('ignores a retired tile failure, updates only the edited tile and reports a current paint failure', async () => {
+    let fail!: (error: unknown) => void;
+    const renderTile = vi.fn(async (_rect: OfficeRect) => ({ width: 100, height: 100, png: 'AA==' }));
+    renderTile.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const client = { viewport: vi.fn(async () => undefined), render: renderTile } as unknown as OfficeClient;
+    const report = vi.fn();
+    const painter = createOfficePainter(client, report);
+    const area = { x: 0, y: 0, width: 900, height: 1800, pixelSize: 100, twipSize: 900 };
+    const tile = (key: string, y: number) => ({ key, rect: { x: 0, y, width: 900, height: 900 }, pixelWidth: 100, pixelHeight: 100 });
+    const canvases = new Map(['a', 'b', 'c'].map(key => [key, document.createElement('canvas')] as const));
+    painter.update(area, [tile('a', 0)], canvases, 0);
+    await waitFor(() => expect(renderTile).toHaveBeenCalledTimes(1));
+    const visible = [tile('b', 900), tile('c', 1800)];
+    painter.update({ ...area, y: 900 }, visible, canvases, 0);
+    fail(new Error('gone'));
+    await waitFor(() => expect(draw).toHaveBeenCalledTimes(2));
+    expect(report).not.toHaveBeenCalled();
+    painter.invalidate({ x: 0, y: 950, width: 10, height: 10 }, 1);
+    painter.update({ ...area, y: 900 }, visible, canvases, 1);
+    await waitFor(() => expect(draw).toHaveBeenCalledTimes(3));
+    expect(renderTile.mock.calls.map(([rect]) => rect.y)).toEqual([0, 900, 1800, 900]);
+    const failure = new Error('current tile');
+    renderTile.mockRejectedValueOnce(failure);
+    painter.invalidate();
+    await waitFor(() => expect(report).toHaveBeenCalledExactlyOnceWith(failure));
+    painter.dispose();
+  });
+
   it('reports visible Word pages without snapping back and jumps to an explicit repeated target', async () => {
     const { props, mount, scroller } = setup();
     await waitFor(() => expect(draw).toHaveBeenCalled());
+    expect(scroller.getAttribute('aria-busy')).toBe('false');
     scroller.scrollTop = 985;
     fireEvent.scroll(scroller);
     expect(props.onPartChange).toHaveBeenLastCalledWith(1);
@@ -128,6 +159,35 @@ describe('Office page geometry and rendering', () => {
 });
 
 describe('Office viewport input', () => {
+  it('keeps the leftmost visible column in view when zooming a sheet from the toolbar', () => {
+    const { mount, props, scroller } = setup({ ...info, documentType: 'spreadsheet', rectangles: '' }, false);
+    mount.rerender(<OfficeViewport {...props} zoom={2} />);
+    expect(scroller.scrollLeft).toBe(0);
+    scroller.scrollLeft = 256;
+    fireEvent.scroll(scroller);
+    mount.rerender(<OfficeViewport {...props} zoom={1} />);
+    expect(scroller.scrollLeft).toBe(128);
+  });
+
+  it.each([[1, 2], [2, 1], [2, 2]])(
+    'keeps the Calc selection handle away from the A1 click at zoom %d and DPR %d',
+    async (zoom, dpr) => {
+      vi.stubGlobal('devicePixelRatio', dpr);
+      const workbook = { ...info, documentType: 'spreadsheet' as const, width: 20107, height: 15300, rectangles: '' };
+      const { client, stage } = setup(workbook, false, zoom);
+      await waitFor(() => expect(stage.querySelector('[data-office-painted]')).toBeTruthy());
+      const viewport = client.viewport.mock.calls[0][0];
+      expect(viewport.twipSize / viewport.pixelSize).toBe(15);
+      const [paint, pixels] = client.render.mock.calls[0];
+      expect(paint.width / pixels).toBe(15 / (zoom * dpr));
+      fireEvent.mouseDown(stage, { clientX: 27 * zoom, clientY: 8 * zoom, detail: 1 });
+      fireEvent.mouseMove(window, { clientX: 155 * zoom, clientY: 52 * zoom, buttons: 1 });
+      fireEvent.mouseUp(window, { clientX: 155 * zoom, clientY: 52 * zoom });
+      expect(client.input.mock.calls[0][0][0]).toMatchObject({ x: 405, y: 120, modifiers: 0 });
+      expect(client.input.mock.calls[1][0][0]).toMatchObject({ x: 2325, y: 780, modifiers: 4096 });
+    },
+  );
+
   it.each(['text', 'spreadsheet', 'presentation'] as const)(
     'extends a %s selection in read mode without native dragging or double-clicking',
     documentType => {
@@ -150,7 +210,7 @@ describe('Office viewport input', () => {
     },
   );
 
-  it('maps double clicks and drag to native document points and overlays the returned caret and selection', () => {
+  it('maps double clicks and drag to native document points and overlays the returned caret and selection', async () => {
     const { client, publish, stage, textarea } = setup();
     fireEvent.mouseDown(stage, { clientX: 116, clientY: 216, detail: 2 });
     fireEvent.mouseMove(window, { clientX: 216, clientY: 216, buttons: 1 });
@@ -165,10 +225,40 @@ describe('Office viewport input', () => {
     expect(stage.querySelector('[data-office-caret]')).toBeTruthy();
     expect(stage.querySelector<HTMLElement>('[data-office-selection]')?.style.left).toBe('116px');
     fireEvent.keyDown(textarea, { key: 'c', metaKey: true });
-    expect(copyTextToClipboard).toHaveBeenCalledWith('Selected');
+    await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledWith('Selected'));
     publish([{ type: 5, payload: 'false' }, { type: 2, payload: 'EMPTY' }]);
     expect(stage.querySelector('[data-office-caret]')).toBeNull();
     expect(stage.querySelector('[data-office-selection]')).toBeNull();
+  });
+
+  it('extends a read-mode range beyond the window edge and stops scrolling on mouse-up', async () => {
+    const { client, stage, scroller } = setup(info, false);
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 632, 360));
+    vi.spyOn(stage, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, -scroller.scrollTop, 632, 1800));
+    fireEvent.mouseDown(stage, { clientX: 116, clientY: 216, detail: 1 });
+    fireEvent.mouseMove(window, { clientX: 216, clientY: 460, buttons: 1 });
+    await waitFor(() => expect(scroller.scrollTop).toBeGreaterThan(0));
+    fireEvent.mouseUp(window, { clientX: 216, clientY: 460 });
+    const y = scroller.scrollTop;
+    await new Promise(requestAnimationFrame);
+    expect(scroller.scrollTop).toBe(y);
+    expect(client.input.mock.calls.at(-1)?.[0][0]).toMatchObject({
+      op: 'mouse', type: 0, modifiers: 4096, y: (360 + y - 16) * 15,
+    });
+  });
+
+  it('copies only the acknowledged range and aborts cut when selection changes, even for identical text', async () => {
+    const { client, textarea, publish } = setup();
+    publish([{ type: 2, payload: '1500,3000,1500,200' }], 'stale');
+    client.selectionAfterInput.mockResolvedValueOnce({ selection: 'current', version: 2 });
+    fireEvent.keyDown(textarea, { key: 'c', ctrlKey: true });
+    await waitFor(() => expect(copyTextToClipboard).toHaveBeenCalledExactlyOnceWith('current'));
+    act(() => textarea.focus());
+    client.selectionAfterInput.mockResolvedValueOnce({ selection: 'same', version: 2 });
+    client.selectionAfterInput.mockResolvedValueOnce({ selection: 'same', version: 3 });
+    fireEvent.keyDown(textarea, { key: 'x', ctrlKey: true });
+    await waitFor(() => expect(client.selectionAfterInput).toHaveBeenCalledTimes(3));
+    expect(client.input).not.toHaveBeenCalled();
   });
 
   it('commits IME only once, forwards text and paste, and routes undo without stealing save', () => {
@@ -212,5 +302,41 @@ describe('Office viewport input', () => {
     expect(client.command).not.toHaveBeenCalled();
     publish([{ type: 17, payload: '1920, 1500, 959, 299, 2, 5' }]);
     expect(stage.querySelector<HTMLElement>('[data-office-cell]')?.style.left).toBe('128px');
+  });
+
+  it('distinguishes clearing a selected cell from erasing text and ignores destructive modified keys', () => {
+    const { client, textarea, publish } = setup({ ...info, documentType: 'spreadsheet' });
+    publish([{ type: 17, payload: '0, 300, 959, 299, 0, 1' }], 'Apple');
+    fireEvent.keyDown(textarea, { key: 'Backspace' });
+    fireEvent.input(textarea, { target: { value: 'b' } });
+    fireEvent.keyDown(textarea, { key: 'Backspace' });
+    fireEvent.keyDown(textarea, { key: 'Delete', shiftKey: true });
+    fireEvent.keyDown(textarea, { key: 'Backspace', altKey: true });
+    fireEvent.keyDown(textarea, { key: 'Delete', metaKey: true });
+    fireEvent(textarea, new InputEvent('beforeinput', { inputType: 'deleteContentBackward', cancelable: true }));
+    expect(client.input.mock.calls.map(([batch]) => batch[0])).toEqual([
+      { op: 'key', type: 0, character: 0, key: 1286 },
+      { op: 'key', type: 0, character: 98, key: 0 },
+      { op: 'key', type: 0, character: 0, key: 1283 },
+      { op: 'key', type: 0, character: 0, key: 1283 },
+    ]);
+  });
+
+  it('cancels interrupted IME pre-edit on blur without duplicating a late commit or swallowing the next key', () => {
+    const { client, textarea } = setup();
+    fireEvent.compositionStart(textarea);
+    fireEvent.compositionUpdate(textarea, { data: '拼' });
+    fireEvent.keyDown(textarea, { key: 'z', ctrlKey: true });
+    fireEvent.blur(textarea);
+    fireEvent.compositionEnd(textarea, { data: '拼' });
+    fireEvent.keyDown(textarea, { key: 'ArrowRight' });
+    expect(client.command).not.toHaveBeenCalled();
+    expect(client.input.mock.calls.flatMap(([batch]) => batch)).toEqual([
+      { op: 'composition', type: 0, text: '拼' },
+      { op: 'composition', type: 0, text: '' },
+      { op: 'composition', type: 2, text: '' },
+      { op: 'key', type: 0, character: 0, key: 1027 },
+      { op: 'key', type: 1, character: 0, key: 1027 },
+    ]);
   });
 });

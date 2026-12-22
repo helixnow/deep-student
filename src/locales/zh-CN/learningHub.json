@@ -30,6 +30,16 @@
   "officeSelection": {
     "trigger": "选区",
     "actions": "选区操作",
+    "reading": "正在读取选区",
+    "readFailed": "无法读取选区",
+    "retry": "重试",
+    "copy": "复制选区",
+    "copyResult": "复制改写结果",
+    "copied": "已复制",
+    "copyFailed": "复制失败，请重试。",
+    "attachFailed": "无法附到提问，请重试。",
+    "cardsFailed": "制卡任务未启动，请重试。",
+    "tooShort": "选文太短，请多选一些内容再制卡。",
     "empty": "请先在文档中选择文字或单元格。",
     "ask": "附到提问",
     "note": "摘到笔记",
@@ -650,6 +660,11 @@
     "nextMatch": "下一处"
   },
   "officeSlides": {
+    "searchPages": "输入页码",
+    "searchSlides": "按页码或幻灯片名称查找",
+    "searchSheets": "按序号或工作表名称查找",
+    "noMatches": "没有匹配项",
+    "range": "查看第 {{from}}–{{to}} 项",
     "start": "从当前页放映",
     "title": "幻灯片放映",
     "exit": "结束放映",

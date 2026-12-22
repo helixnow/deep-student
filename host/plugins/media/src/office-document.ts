@@ -11,7 +11,7 @@ import {
   loadLibreOfficeKit, officeConversionSupported, resolveEnginePackage,
 } from '../../../platform/native/office/libreoffice-runtime.ts';
 import type { MediaPluginDeps } from './plugin-deps.ts';
-import { editorInput, MAX_DOCUMENT_BYTES, validateOfficeRequest } from './office-document-request.ts';
+import { editorInput, MAX_DOCUMENT_BYTES, requiresWritable, validateOfficeRequest } from './office-document-request.ts';
 
 const OPTIONS = {
   timeoutMs: 60_000,
@@ -59,13 +59,15 @@ class OfficeSession {
   private presenting = false;
   private readonly doc: EditorDocument;
   readonly owner: string;
+  readonly controller: AbortController;
   private readonly release: () => void;
   private readonly encode: MediaPluginDeps['encodePng'];
 
-  constructor(doc: EditorDocument, owner: string, encode: MediaPluginDeps['encodePng'], release: () => void,
-    onCleanupError: () => void) {
+  constructor(doc: EditorDocument, owner: string, controller: AbortController,
+    encode: MediaPluginDeps['encodePng'], release: () => void, onCleanupError: () => void) {
     this.doc = doc;
     this.owner = owner;
+    this.controller = controller;
     this.encode = encode;
     this.release = release;
     this.unsubscribe = doc.onEvent(event => {
@@ -80,8 +82,11 @@ class OfficeSession {
 
   close(): Promise<void> {
     if (!this.closing) {
-      this.unsubscribe();
-      this.closing = this.doc.close().finally(this.release);
+      // Reject new work immediately, but let accepted edits and snapshots finish in order.
+      this.closing = this.tail.then(() => {
+        this.unsubscribe();
+        return this.doc.close();
+      }).finally(this.release);
     }
     return this.closing;
   }
@@ -93,8 +98,9 @@ class OfficeSession {
     this.pending += 1;
     const next = this.tail.then(async () => {
       signal.throwIfAborted();
-      if (this.closing) fail('OFFICE_SESSION_CLOSED');
-      return this.perform(action, signal);
+      const result = await this.perform(action, signal);
+      signal.throwIfAborted();
+      return result;
     }).finally(() => {
       this.pending -= 1;
     });
@@ -127,12 +133,19 @@ class OfficeSession {
 
   private async perform(action: OfficeAction, signal: AbortSignal): Promise<OfficeReply> {
     const doc = this.doc;
+    if (!doc.writable && requiresWritable(action)) fail('OFFICE_READ_ONLY');
     if (this.presenting && !['presentation', 'frame', 'state'].includes(action.op)) fail('OFFICE_PLAYBACK_ACTIVE');
     switch (action.op) {
       case 'render':
         return this.frame(await doc.render(action.rect, action.pixelWidth, action.pixelHeight));
       case 'presentation':
         if (doc.initialInfo.documentType !== 'presentation') fail('OFFICE_NOT_PRESENTATION');
+        // A second native start tears down the live player before validating its new part.
+        if (this.presenting && action.control.action === 'start') fail('OFFICE_PLAYBACK_ACTIVE');
+        if (!this.presenting && action.control.action !== 'start') {
+          if (action.control.action === 'stop') return null;
+          fail('OFFICE_PLAYBACK_STOPPED');
+        }
         await doc.presentation(action.control);
         this.presenting = action.control.action !== 'stop';
         return null;
@@ -167,12 +180,17 @@ export function registerOfficeDocument(ctx: Context, plugin: Pick<MediaPluginDep
   const log = ctx.logger('media.office');
   const onCleanupError = () => log.warn('Native Office session cleanup failed.');
   const lifetime = new AbortController();
-  let opening = 0;
+  const opening = new Map<AbortController, string>();
   ctx.on('host/window', (ref, state) => {
     if (state !== 'destroyed' && state !== 'page-load-started') return;
     if (ref.window !== ref.webview) return;
+    for (const [controller, caller] of opening) {
+      if (caller === ref.webview) controller.abort();
+    }
     for (const session of sessions.values()) {
-      if (session.owner === ref.webview) void session.close().catch(onCleanupError);
+      if (session.owner !== ref.webview) continue;
+      session.controller.abort();
+      void session.close().catch(onCleanupError);
     }
   });
   ctx.effect(() => async () => {
@@ -184,7 +202,7 @@ export function registerOfficeDocument(ctx: Context, plugin: Pick<MediaPluginDep
     const caller = owner(call);
     validateOfficeRequest(request);
     if (request.op === 'capabilities') return capabilities();
-    const signal = AbortSignal.any([lifetime.signal, call.signal]);
+    let signal = AbortSignal.any([lifetime.signal, call.signal]);
     try {
       signal.throwIfAborted();
       if ('sessionId' in request) {
@@ -194,34 +212,43 @@ export function registerOfficeDocument(ctx: Context, plugin: Pick<MediaPluginDep
           await session.close();
           return null;
         }
+        signal = AbortSignal.any([signal, session.controller.signal]);
         return await session.run(request, signal);
       }
 
       // Reserve before the first await, including during font discovery and conversion.
-      if (sessions.size + opening >= MAX_PROCESSES) fail('OFFICE_BUSY');
-      opening += 1;
+      if (sessions.size + opening.size >= MAX_PROCESSES) fail('OFFICE_BUSY');
+      const controller = new AbortController();
+      signal = AbortSignal.any([signal, controller.signal]);
+      opening.set(controller, caller);
       try {
         const bytes = decodeOfficeBytes(request.base64, MAX_DOCUMENT_BYTES);
         if (!bytes) throw new CommandError(AppError.validation('OFFICE_INVALID_REQUEST'));
-        if (request.op === 'convert') return await convertOfficePdf({ ...OPTIONS, format: request.format, bytes, signal });
+        if (request.op === 'convert') {
+          const result = await convertOfficePdf({ ...OPTIONS, format: request.format, bytes, signal });
+          signal.throwIfAborted();
+          return result;
+        }
         const { openDocument } = await import('@deepseek-ai/libreoffice-kit/editor');
+        signal.throwIfAborted();
         // openDocument owns a separate native process and a private profile per document.
         const doc = await openDocument({
-          bytes, format: request.format, writable: true, renderBackend: 'raster', options: OPTIONS, signal,
+          bytes, format: request.format, writable: !request.readOnly, renderBackend: 'raster', options: OPTIONS, signal,
         });
         const sessionId = globalThis.crypto.randomUUID();
-        const session = new OfficeSession(doc, caller, plugin.encodePng, () => sessions.delete(sessionId), onCleanupError);
-        sessions.set(sessionId, session);
+        const session = new OfficeSession(doc, caller, controller,
+          plugin.encodePng, () => sessions.delete(sessionId), onCleanupError);
         try {
           const state = await session.state(doc.initialInfo);
           signal.throwIfAborted();
+          sessions.set(sessionId, session);
           return { ...state, sessionId };
         } catch (error) {
           await session.close();
           throw error;
         }
       } finally {
-        opening -= 1;
+        opening.delete(controller);
       }
     } catch (error) {
       if (error instanceof CommandError) throw error;

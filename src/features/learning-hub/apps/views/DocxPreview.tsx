@@ -12,7 +12,7 @@ import { preferredScrollBehavior } from '@/styles/motion-springs';
  * 工具栏已移至 FileContentView 统一管理
  */
 
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { renderAsync } from 'docx-preview';
 import { FileX } from '@phosphor-icons/react';
@@ -28,6 +28,7 @@ import {
 import { inspectOfficeZipContainer } from './officeZipContainer';
 import { sanitizeRenderedDom } from './sanitizeRenderedDom';
 import { sanitizeDocxGeneratedStyles } from './sanitizeGeneratedStyles';
+import { MATHML, OFFICE_MATH, renderOfficeMath } from './officeMath';
 
 const CORRUPT_ARCHIVE_ERROR_RE =
   /end of central directory|corrupted zip|corrupt|invalid signature|bad compressed|unexpected eof|invalid stored block|invalid distance|invalid literal|unknown compression/i;
@@ -49,7 +50,6 @@ const PAGE_FALLBACK_PADDING_Y = 28;
 const PAGE_FALLBACK_PADDING_X_MOBILE = 16;
 const PAGE_FALLBACK_PADDING_Y_MOBILE = 20;
 
-const MATHML = 'http://www.w3.org/1998/Math/MathML';
 const STATIC_MATH_TAGS = new Set([
   'math', 'mrow', 'mi', 'mn', 'mo', 'ms', 'mtext', 'mfrac', 'msqrt', 'mroot',
   'msub', 'msup', 'msubsup', 'munder', 'mover', 'munderover', 'mtable', 'mtr', 'mtd',
@@ -59,7 +59,8 @@ const STATIC_MATH_TAGS = new Set([
 function staticMath(source: Element): Element {
   const tag = source.localName;
   // docx-preview emits <ms> for ordinary runs, including nested runs in exponent tokens.
-  const name = tag === 'ms' ? 'mtext' : (tag === 'mn' || tag === 'mo') && source.childElementCount ? 'mrow' : tag;
+  const name = (tag === 'ms' || tag === 'mn' || tag === 'mo') && source.childElementCount
+    ? 'mrow' : tag === 'ms' ? 'mtext' : tag;
   const result = source.ownerDocument.createElementNS(MATHML, name);
   for (const child of Array.from(source.childNodes)) {
     if (child.nodeType === Node.TEXT_NODE) {
@@ -71,19 +72,31 @@ function staticMath(source: Element): Element {
   return result;
 }
 
-function sanitizeDocxContent(container: HTMLElement): void {
+function sanitizeDocxContent(container: HTMLElement, documentXml?: XMLDocument): void {
   // The shared HTML sanitizer drops the entire MathML subtree. Only inert placeholders
   // pass through the HTML parser. The restored nodes never pass through innerHTML.
   const formulas = Array.from(container.getElementsByTagNameNS(MATHML, 'math'));
   const slots = new Map<string, Element>();
   const selector = 'span[data-section^="docx-formula-"]';
   if (formulas.length) {
+    // 仅补回正文中库未支持的运算。页眉、脚注等属于其他部件，不参与对应。
+    const body = formulas.filter(formula => formula.closest('article'));
+    const original = documentXml?.getElementsByTagNameNS(OFFICE_MATH, 'oMath');
+    const replacements = new Map<Element, Element>();
+    if (original && original.length === body.length) {
+      body.forEach((formula, index) => {
+        const source = original[index];
+        if (['sSubSup', 'limUpp', 'acc', 'bar'].some(tag => source.getElementsByTagNameNS(OFFICE_MATH, tag).length)) {
+          replacements.set(formula, renderOfficeMath(source));
+        }
+      });
+    }
     container.querySelectorAll(selector).forEach(item => item.removeAttribute('data-section'));
     for (const formula of formulas) {
       if (!container.contains(formula)) continue;
       const slot = container.ownerDocument.createElement('span');
       slot.dataset.section = 'docx-formula-' + slots.size;
-      slots.set(slot.dataset.section, staticMath(formula));
+      slots.set(slot.dataset.section, replacements.get(formula) ?? staticMath(formula));
       formula.replaceWith(slot);
     }
   }
@@ -148,7 +161,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
   const deskPaddingY = isNarrow ? DESK_PADDING_Y_MOBILE : DESK_PADDING_Y;
   const pageFallbackPaddingX = isNarrow ? PAGE_FALLBACK_PADDING_X_MOBILE : PAGE_FALLBACK_PADDING_X;
   const pageFallbackPaddingY = isNarrow ? PAGE_FALLBACK_PADDING_Y_MOBILE : PAGE_FALLBACK_PADDING_Y;
-  // autoScale 计算在 effect 中读取（避免因断点切换整体重建 observers 之外的逻辑）
+  // 观察尺寸变化时始终扣除当前台面留白。
   const deskPaddingXRef = useRef(deskPaddingX);
   deskPaddingXRef.current = deskPaddingX;
   const containerRef = useRef<HTMLDivElement>(null);
@@ -181,17 +194,12 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
     [autoScale, zoomScale]
   );
 
-  // 📱 移动端字号适读补偿：autoScale 把整页压到 <0.7（375px 下 A4 约 0.44）
-  // 时正文视觉字号跌破可读下限。按 √ 曲线给字号变量乘补偿（0.7 处连续、
-  // 上限 1.6），页面布局宽度不变，文本页内重排为更多行换取可读字号；
-  // 用户手动调节的 fontScale 在补偿基础上继续生效。
-  const mobileFontCompensation = useMemo(() => {
-    if (!isNarrow || autoScale >= 0.7) return 1;
-    return Math.min(1.6, Number(Math.sqrt(0.7 / autoScale).toFixed(3)));
-  }, [isNarrow, autoScale]);
+  // 按纸张实际缩放量补偿字号。平板分屏可能比竖屏手机还窄。
+  // 让常见的 12pt 正文尽量保持 12px，同时限制重排幅度。
+  const fitFontScale = Math.min(1.8, Math.max(1, 0.75 / autoScale));
   const effectiveFontScale = useMemo(
-    () => Number((fontScale * mobileFontCompensation).toFixed(3)),
-    [fontScale, mobileFontCompensation]
+    () => Number((fontScale * fitFontScale).toFixed(3)),
+    [fontScale, fitFontScale]
   );
 
   useEffect(() => {
@@ -253,7 +261,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         //   晚到覆盖页面（消毒步骤因 token 过期被跳过的竞态由此根除）
         const detachedContent = document.createElement('div');
         const detachedStyleContainer = document.createElement('div');
-        await renderAsync(normalizedBuffer, detachedContent, detachedStyleContainer, {
+        const options = {
           className: 'docx-preview',
           inWrapper: true,
           ignoreWidth: false,
@@ -269,12 +277,16 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
           renderFootnotes: true,
           renderEndnotes: true,
           renderComments: true,
+          renderAltChunks: false,
+          // 复用库已解析的 OOXML，避免为还原上下标再次解压移动端文档。
+          keepOrigin: true,
           debug: false,
-        });
+        };
+        const source = await renderAsync(normalizedBuffer, detachedContent, detachedStyleContainer, options);
 
         if (isMounted && renderToken === renderTokenRef.current) {
           // ★ 渲染后使用 DOMPurify 进行完整安全消毒（移除危险标签+属性+协议）
-          sanitizeDocxContent(detachedContent);
+          sanitizeDocxContent(detachedContent, source?.documentPart?._xmlDocument);
           // 字号缩放：内联 font-size 改写为 calc(原值 × 缩放变量)，保留文档层级
           applyInlineFontScale(detachedContent);
           // 消毒完成后才一次性提交进真实 DOM
@@ -314,73 +326,34 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
     };
   }, [base64Content, scopeSelector]);
 
-  // 自适应宽度：ResizeObserver 监听视口与内容尺寸变化；
-  // MutationObserver 仅在结构变化时兜底，且做 150ms 防抖收敛
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-
-    let frame = 0;
-    let debounceTimer = 0;
-    let observedTarget: HTMLElement | null = null;
-    let resizeObserver: ResizeObserver | null = null;
-    let mutationObserver: MutationObserver | null = null;
-
-    const getScaleTarget = () =>
-      (container.querySelector('.docx-preview-wrapper') as HTMLElement | null) ??
-      (container.querySelector('.docx-wrapper') as HTMLElement | null);
+  // renderAsync 完成后一次性提交文档。在移除骨架屏的同一帧计算纸张宽度，
+  // 避免手机先显示原宽页面再缩小。图片加载和面板调整由同一个观察器处理。
+  useLayoutEffect(() => {
+    if (isLoading || error) return;
+    const viewport = viewportRef.current;
+    const target = containerRef.current?.querySelector<HTMLElement>('.docx-preview-wrapper, .docx-wrapper');
+    if (!viewport || !target) return;
 
     const updateScale = () => {
-      const viewport = viewportRef.current;
-      const target = getScaleTarget();
-      if (!viewport || !target) return;
-      // 内容尺寸变化（如图片异步加载）直接由 ResizeObserver 捕获，
-      // 无需依赖 DOM 变更事件
-      if (resizeObserver && target !== observedTarget) {
-        if (observedTarget) resizeObserver.unobserve(observedTarget);
-        resizeObserver.observe(target);
-        observedTarget = target;
-      }
       const availableWidth = viewport.clientWidth - deskPaddingXRef.current * 2;
       const contentWidth = target.scrollWidth || target.clientWidth;
       if (availableWidth <= 0 || !contentWidth) return;
       const nextAutoScale = Math.min(1, availableWidth / contentWidth);
-      setAutoScale((prev) => {
-        if (Math.abs(prev - nextAutoScale) < 0.01) return prev;
-        return Number(nextAutoScale.toFixed(3));
-      });
+      setAutoScale(Number(nextAutoScale.toFixed(3)));
     };
-
-    const scheduleUpdate = () => {
-      if (frame) cancelAnimationFrame(frame);
+    updateScale();
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
       frame = requestAnimationFrame(updateScale);
-    };
-
-    // 结构性变更（renderAsync 批量插入节点、sanitize 重写等）会触发
-    // 大量 mutation 记录，这里做时间防抖，收敛为一次测量
-    const debouncedSchedule = () => {
-      window.clearTimeout(debounceTimer);
-      debounceTimer = window.setTimeout(scheduleUpdate, 150);
-    };
-
-    mutationObserver = new MutationObserver(debouncedSchedule);
-    mutationObserver.observe(container, { childList: true, subtree: true });
-
-    resizeObserver = new ResizeObserver(scheduleUpdate);
-    if (viewportRef.current) {
-      resizeObserver.observe(viewportRef.current);
-    }
-
-    scheduleUpdate();
-
+    });
+    observer.observe(viewport);
+    observer.observe(target);
     return () => {
-      if (frame) cancelAnimationFrame(frame);
-      window.clearTimeout(debounceTimer);
-      resizeObserver?.disconnect();
-      mutationObserver?.disconnect();
+      cancelAnimationFrame(frame);
+      observer.disconnect();
     };
-  // deskPaddingX：断点切换改变可用宽度，需重算 autoScale（observers 重建成本可忽略）
-  }, [base64Content, deskPaddingX]);
+  }, [isLoading, error, deskPaddingX]);
 
   // 页码跟踪：IntersectionObserver 用视口中线判定当前页
   useEffect(() => {
@@ -399,6 +372,10 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
     const observer = new IntersectionObserver(
       (entries) => {
         if (renderToken !== renderTokenRef.current) return;
+        if (viewport.scrollTop <= 0) {
+          setPageInfo(prev => prev.current === 1 ? prev : { ...prev, current: 1 });
+          return;
+        }
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
           const index = sections.indexOf(entry.target as HTMLElement);
@@ -418,7 +395,11 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
 
   // 页码浮标：翻页时短暂浮现，随后淡出（不打断阅读）
   useEffect(() => {
-    if (isLoading || error || pageInfo.total <= 1) return;
+    const viewport = viewportRef.current;
+    if (isLoading || error || pageInfo.total <= 1 || !viewport || viewport.scrollHeight <= viewport.clientHeight) {
+      setIndicatorVisible(false);
+      return;
+    }
     setIndicatorVisible(true);
     window.clearTimeout(indicatorTimerRef.current);
     indicatorTimerRef.current = window.setTimeout(() => setIndicatorVisible(false), 1600);
@@ -617,6 +598,13 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
         ${scopeSelector} :where(section.docx-preview, section.docx) img {
           max-width: 100%;
           height: auto;
+        }
+
+        /* 只在长算式或宽表溢出时横滑，避免整张纸被一行不可拆分的内容压缩。 */
+        ${scopeSelector} :where(section.docx-preview, section.docx) article:has(table, math) {
+          min-width: 0;
+          max-width: 100%;
+          overflow-x: auto;
         }
 
         /* 被安全策略拦截的链接：明确的禁用观感 */

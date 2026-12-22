@@ -139,7 +139,10 @@ module.exports = {
   extraResources: [
     // 逐字节复制：electron-builder 使用 fs 复制，不做文本转码。
     { from: 'resources/app/migrations', to: 'migrations' },
-    { from: 'LICENSE', to: 'licenses/DeepStudent-AGPL-3.0.txt' },
+    // electron-builder turns unfiltered extraResources into exclusions relative
+    // to every FileSet. A bare LICENSE would strip every dependency's LICENSE.
+    // File sources are copied directly; scope the exclusion to child paths only.
+    { from: 'LICENSE', to: 'licenses/DeepStudent-AGPL-3.0.txt', filter: ['**/*'] },
     { from: 'resources/legal/THIRD_PARTY_NOTICES.txt', to: 'licenses/THIRD_PARTY_NOTICES.txt' },
   ],
   mac: {

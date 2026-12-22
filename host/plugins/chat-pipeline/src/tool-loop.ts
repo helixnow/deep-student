@@ -312,9 +312,6 @@ export class ToolLoop {
       const enableThinking = ctx.options.enableThinking ?? true;
       log.info(`[ChatV2::pipeline] enable_thinking=${enableThinking} (from options: ${ctx.options.enableThinking == null ? 'None' : `Some(${ctx.options.enableThinking})`})`);
       const wrapConfig = await this.resolveActiveApiConfig(ctx);
-      const officeModelScope = reviewModelScope(wrapConfig, ctx.executionSnapshot);
-      const officeSamples = state.officeSamples;
-      state.officeSamples = undefined;
       ensureActive();
       // The user may have taken over while resolving the model or compacting.
       const paused = desktopSession?.waitForReturn(ctx.sessionId, ctx.assistantMessageId, signal);
@@ -322,6 +319,10 @@ export class ToolLoop {
         if (!await paused) throw new ChatV2Error('Cancelled');
         continue;
       }
+      const officeModelScope = reviewModelScope(wrapConfig, ctx.executionSnapshot);
+      const officeSamples = state.officeSamples;
+      state.officeSamples = undefined;
+      let officeAuthorScope: string | undefined;
       const roundId = `tool-round-${recursionDepth}`;
       const adapter = new ChatV2StreamingAdapter(bindStreamingSink(emitter), ctx.assistantMessageId, {
         enableThinking, skillStateVersion: ctx.options.skillStateVersion, roundId, modelConfig: wrapConfig,
@@ -392,9 +393,6 @@ export class ToolLoop {
             ? undefined
             : { maxBeforeEvict: state.browserScreenshotMaxBeforeEvict };
           insertOrReplaceBrowserScreenshotMessage(messages, roundLast, screenshot, retentionOptions);
-        }
-        if (officeSamples) {
-          insertOfficeSamples(messages, officeSamples, officeModelScope, ctx.executionSnapshot?.generationPlan.imageBudget ?? 0);
         }
         log.debug(`[ChatV2::pipeline] Added ALL ${toolMessages.length} tool result messages to chat history (tool_results count: ${ctx.toolResults.length})`);
       }
@@ -596,6 +594,16 @@ export class ToolLoop {
         const outcome = await runStreamWithWatchdog({
           cancellation: requestSignal,
           start: abandoned => this.deps.model2.callUnifiedModel2Stream({ context, chatHistory: history,
+            // Resolve the author on each real transport attempt. A fallback gets ordinary history
+            // without the sample, and never grants the primary access to a fallback's new output.
+            ...(officeModelScope ? { officeSampleForProvider: (id: string, scope: string, vision: boolean) => {
+              officeAuthorScope = vision && id + ':' + scope === officeModelScope ? officeModelScope : undefined;
+              if (!officeAuthorScope || !officeSamples) return;
+              const current = [...delivery.messages];
+              const sample = insertOfficeSamples(current, officeSamples, officeAuthorScope,
+                ctx.executionSnapshot?.generationPlan.imageBudget ?? 0);
+              if (sample) return { index: current.indexOf(sample), message: messageForModel2(sample) };
+            } } : {}),
             ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}), subject: '',
             ...(sharedWith ? { desktopScope: sharedWith.scope } : {}),
             enableChainOfThought: true, enableThinking, taskContext: 'chat_v2', sink: sinkUntilAbandoned(outlet, abandoned),
@@ -815,7 +823,7 @@ export class ToolLoop {
         }
         adapter.markPreparingPromoted();
         const next = await this.deps.toolRounds.run({ ctx, emitter, adapter, toolCalls, recursionDepth, desktopSignal: desktop?.signal,
-          frozenToolSchemas, mcpToolNameMapping: mapping, state, officeModelScope,
+          frozenToolSchemas, mcpToolNameMapping: mapping, state, officeModelScope: officeAuthorScope,
           injectWorkspaceMessages: () => {
             ensureActive();
             const workspace = this.deps.workspace, workspaceId = ctx.workspaceId;

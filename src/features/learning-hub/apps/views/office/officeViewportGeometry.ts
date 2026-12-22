@@ -1,5 +1,8 @@
 import type { OfficeInfo, OfficeRect } from './officeClient';
 
+/** Input coordinates are already converted to twips (1440 per inch at 96 CSS px/in). */
+const CALC_TWIPS_PER_PIXEL = 1440 / 96;
+
 /** Native page and selection rectangles use twips, with extra fields on cell/shape callbacks. */
 export function officeRects(payload: string): OfficeRect[] {
   let value = payload.trim();
@@ -55,7 +58,7 @@ export function intersects(a: OfficeRect, b: OfficeRect) {
 export function officeLayout(info: OfficeInfo, zoom: number, viewport: OfficeScroll) {
   const sheet = info.documentType === 'spreadsheet';
   const margin = sheet ? 0 : viewport.width < 500 ? 8 : 16;
-  const fit = sheet ? 1 / 15 : Math.max(1, viewport.width - 2 * margin) / info.width;
+  const fit = sheet ? 1 / CALC_TWIPS_PER_PIXEL : Math.max(1, viewport.width - 2 * margin) / info.width;
   const scale = fit * zoom;
   const width = info.width * scale;
   const height = info.height * scale;
@@ -84,6 +87,15 @@ export function visibleArea(info: OfficeInfo, layout: OfficeLayout, view: Office
     height: Math.max(1, Math.min(endY, info.height) - y),
     pixelSize, twipSize,
   };
+}
+
+/** Calc applies client zoom again when hit-testing selection handles. Sending tile
+ * density here can turn an ordinary click inside A1 into a destructive autofill.
+ * Keep the input grid at 100%, independently of zoom and display density. */
+export function officeInputArea(info: OfficeInfo, area: ReturnType<typeof visibleArea>) {
+  return info.documentType === 'spreadsheet'
+    ? { ...area, twipSize: area.pixelSize * CALC_TWIPS_PER_PIXEL }
+    : area;
 }
 
 /** Stable twip grid. Paint the visible tiles first and retain a small scrolling margin. */

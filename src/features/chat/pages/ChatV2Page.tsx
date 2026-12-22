@@ -8,6 +8,7 @@
  */
 
 import { useChatReaderTabs, type OpenApp } from './useChatReaderTabs';
+import { useChatReaderOutlet } from './useChatReaderOutlet';
 import { getChatMessageListScrollHandle } from '../components/messageListScrollRegistry';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { MindmapEmbedHostContext } from '@/shared/mindmap/embedHost';
@@ -220,6 +221,14 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     return () => observer.disconnect();
   }, [isSmallScreen]);
 
+  const sandboxWorkbenchOpen = useSandboxWorkbenchStore(
+    (state) => selectSandboxWorkbenchOwnerState(state, sandboxOwnerKey).isOpen,
+  );
+  const {
+    host: readerHost, attach: attachReader, attachmentPreviewOpen, setAttachmentPreviewOpen,
+    mobileResourcePanelOpen, setMobileResourcePanelOpen, canvasSidebarOpen, setCanvasSidebarOpen,
+  } = useChatReaderOutlet(isSmallScreen, !!openApp && !sandboxWorkbenchOpen);
+
   // 🔧 P1-26 + P1-28: 包装 setCurrentSessionId
   // - 同步更新 sessionManager（P1-26）
   // - 保存到 localStorage（P1-28）
@@ -270,17 +279,13 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
       useSandboxWorkbenchStore.getState().closeSession(sandboxOwnerKey);
     }
     setCurrentSessionIdState(newId);
-  }, [sandboxOwnerKey, resetReader]);
+  }, [sandboxOwnerKey, resetReader, setAttachmentPreviewOpen, setMobileResourcePanelOpen]);
   // 🔧 P1-005 修复：使用 ref 追踪最新状态，避免 deleteSession 中的闭包竞态条件
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
-  const [attachmentPreviewOpen, setAttachmentPreviewOpen] = useState(false);
   const [sessionSheetOpen, setSessionSheetOpen] = useState(false);
   const sandboxActiveSession = useSandboxWorkbenchStore(
     (state) => selectSandboxWorkbenchOwnerState(state, sandboxOwnerKey).activeSession,
-  );
-  const sandboxWorkbenchOpen = useSandboxWorkbenchStore(
-    (state) => selectSandboxWorkbenchOwnerState(state, sandboxOwnerKey).isOpen,
   );
   const activateSandboxOwner = useSandboxWorkbenchStore((state) => state.activateOwner);
   const openSandboxWorkbench = useSandboxWorkbenchStore((state) => state.openWorkbench);
@@ -288,8 +293,6 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   const handleSandboxOwnerActivation = useCallback(() => {
     activateSandboxOwner(sandboxOwnerKey);
   }, [activateSandboxOwner, sandboxOwnerKey]);
-  // 移动端：资源库右侧滑屏状态
-  const [mobileResourcePanelOpen, setMobileResourcePanelOpen] = useState(false);
   // ★ 移动端右屏资源库多选状态：学习资源面板不再自带次顶栏，多选切换按钮
   // 上移全局顶栏（useChatPageLayout 渲染），此处仅镜像状态 + 透传切换句柄。
   const [resourceMultiSelectActive, setResourceMultiSelectActive] = useState(false);
@@ -336,14 +339,13 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
 
   // Learning Hub 学习资源状态
   // NotesProvider 已退役，canvasSidebarOpen/toggleCanvasSidebar 为本地 state
-  const [canvasSidebarOpen, setCanvasSidebarOpen] = useState(false);
   const toggleCanvasSidebar = useCallback(() => {
     setCanvasSidebarOpen(prev => {
       const next = !prev;
       window.dispatchEvent(new CustomEvent(next ? 'canvas:opened' : 'canvas:closed'));
       return next;
     });
-  }, []);
+  }, [setCanvasSidebarOpen]);
 
   // P1 产物面板已收敛为会话底部可折叠产物列表（AgentTaskPanel 产物分区），
   // 顶栏入口与 DesktopSecondaryPanelMode 'artifacts' 已移除
@@ -812,7 +814,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   const closeMobileSandbox = useCallback(() => {
     closeSandboxWorkbench(sandboxOwnerKey);
     setMobileResourcePanelOpen(false);
-  }, [closeSandboxWorkbench, sandboxOwnerKey]);
+  }, [closeSandboxWorkbench, sandboxOwnerKey, setMobileResourcePanelOpen]);
   // 右屏资源预览的来源：右屏收起状态下直接带着资源进入（聊天正文附件/徽章经
   // CHAT_OPEN_ATTACHMENT_PREVIEW 或 openResource）→ 视为"从聊天打开"；
   // 右屏已展开时在资源库列表里点开 → 视为"从资源库打开"
@@ -846,7 +848,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     } else {
       setOpenApp(null);
     }
-  }, [setOpenApp]);
+  }, [setOpenApp, setMobileResourcePanelOpen]);
 
   // ===== Android 返回键：中屏子视图（会话浏览 / 分组编辑器）逐层返回 =====
   // 左/右屏由 MobileSlidingLayout 以 overlay 优先级先行消费，这里只处理中屏内容
@@ -934,7 +936,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   const showAttachment = useCallback(() => {
     if (sandboxWorkbenchOpen) closeSandboxWorkbench(sandboxOwnerKey);
     if (!isSmallScreen) setAttachmentPreviewOpen(true);
-  }, [sandboxWorkbenchOpen, closeSandboxWorkbench, sandboxOwnerKey, isSmallScreen]);
+  }, [sandboxWorkbenchOpen, closeSandboxWorkbench, sandboxOwnerKey, isSmallScreen, setAttachmentPreviewOpen]);
 
   const handleOpenApp = useCallback((item: ResourceListItem) => {
     console.log('[ChatV2Page] handleOpenApp:', item);
@@ -958,14 +960,14 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     setFocusRequested(false);
     setOpenApp(null);
     setAttachmentPreviewOpen(false);
-  }, [setOpenApp]);
+  }, [setOpenApp, setAttachmentPreviewOpen]);
 
   const handleCloseSandbox = useCallback(() => {
     setReadingLayoutRequested(false);
     setAttachmentPreviewOpen(!!openApp && !isSmallScreen);
     setCanvasSidebarOpen(false);
     setMobileResourcePanelOpen(!!openApp && isSmallScreen);
-  }, [openApp, isSmallScreen, setCanvasSidebarOpen, setMobileResourcePanelOpen]);
+  }, [openApp, isSmallScreen, setCanvasSidebarOpen, setMobileResourcePanelOpen, setAttachmentPreviewOpen]);
   const desktopSecondaryPanelMode: DesktopSecondaryPanelMode | null = sandboxWorkbenchOpen && sandboxActiveSession
     ? 'sandbox'
     : attachmentPreviewOpen && openApp
@@ -978,7 +980,10 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
   const hasReadingDocument = allowReadingLayout && !isSmallScreen
     && desktopSecondaryPanelMode === 'attachment' && !!openApp && isReadingResource(openApp.type);
   const readingLayoutAvailable = hasReadingDocument && readingViewportWideEnough;
-  const readerFullView = focusRequested && desktopSecondaryPanelMode === 'attachment' && !isSmallScreen;
+  // The navigation may leave less than two usable panes even on a tablet.
+  // Fit the reader to that space without changing the user's focus preference.
+  const compactReader = desktopContent.width > 0 && desktopContent.width < MIN_CHAT_SPLIT_WIDTH;
+  const readerFullView = (focusRequested || compactReader) && desktopSecondaryPanelMode === 'attachment' && !isSmallScreen;
   const readingLayoutActive = readingLayoutAvailable && readingLayoutRequested && !readerFullView
     && globalLeftPanelCollapsed && desktopContent.fillsShell && desktopContent.width >= MIN_READING_LAYOUT_WIDTH;
   const readingChatWidth = getChatReadingWidth(desktopContent.width, preferredReadingChatWidth);
@@ -1042,9 +1047,14 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     if (!readerFullView || isSuspended) return;
     return addTypedEventListener('keydown', (_detail, raw) => {
       const event = raw as unknown as KeyboardEvent;
-      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing) setFocusRequested(false);
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      setFocusRequested(false);
+      if (compactReader) {
+        setAttachmentPreviewOpen(false);
+        setCanvasSidebarOpen(false);
+      }
     });
-  }, [readerFullView, isSuspended]);
+  }, [readerFullView, compactReader, isSuspended, setAttachmentPreviewOpen, setCanvasSidebarOpen]);
   const toggleSandboxFullView = useCallback(() => setSandboxFullViewRequested(value => !value), []);
   const canvasWidth = getChatSecondaryWidth(desktopContent.width, preferredCanvasWidth);
   // Use one layout measurement for the header and body. Container units in a
@@ -1220,7 +1230,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     setAttachmentPreviewOpen(false);
     setCanvasSidebarOpen(false);
     setMobileResourcePanelOpen(true);
-  }, [sandboxActiveSession, sandboxWorkbenchOpen, setCanvasSidebarOpen, setMobileResourcePanelOpen]);
+  }, [sandboxActiveSession, sandboxWorkbenchOpen, setCanvasSidebarOpen, setMobileResourcePanelOpen, setAttachmentPreviewOpen]);
 
   const navigateToShellView = useCallback((view: 'learning-hub' | 'skills-management' | 'settings') => {
     window.dispatchEvent(new CustomEvent('NAVIGATE_TO_VIEW', { detail: { view } }));
@@ -1308,7 +1318,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
       agentFlash('chat', messageId, { scroll: false, scope: result.element?.parentElement });
     }
   }, [isSmallScreen, narrowDesktopOverlay, openApp?.sourceWindowId, sandboxWorkbenchOpen, closeSandboxWorkbench,
-    sandboxOwnerKey, setCanvasSidebarOpen, setMobileResourcePanelOpen, t]);
+    sandboxOwnerKey, setCanvasSidebarOpen, setMobileResourcePanelOpen, t, setAttachmentPreviewOpen]);
 
   /** 面板工具栏里的笔记页面级操作位（见 NotesChromeSlotContext）：与面板标题合为一行 */
   const [panelNotesChromeSlot, setPanelNotesChromeSlot] = useState<HTMLDivElement | null>(null);
@@ -1331,19 +1341,19 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     handleCloseApp();
     if (isSmallScreen) setMobileResourcePanelOpen(true);
     else if (!canvasSidebarOpen) toggleCanvasSidebar();
-  }, [handleCloseApp, isSmallScreen, canvasSidebarOpen, toggleCanvasSidebar]);
+  }, [handleCloseApp, isSmallScreen, canvasSidebarOpen, toggleCanvasSidebar, setMobileResourcePanelOpen]);
 
+  const readerProps = {
+    reader, mobile: isSmallScreen, compare: canCompare, focus: readerFullView,
+    readAlong: readingLayoutActive, onClose: closeReaderTab,
+    sessionId: currentSessionId && !isLocalDraftPlaceholder(currentSessionId) ? currentSessionId : undefined,
+  };
   const renderOpenAppPanel = (
     options?: { fullScreen?: boolean; behindCanvas?: boolean; openAppOverride?: OpenApp | null }
   ) => {
     const panelOpenApp = options?.openAppOverride ?? openApp ?? reader.mountedTabs[0];
     if (!panelOpenApp) return null;
     const host = options?.fullScreen ? mobileTitleHost : hasPanelToolbar && !options?.behindCanvas ? toolbarHost : null;
-    const props = {
-      reader, mobile: isSmallScreen, compare: canCompare, focus: readerFullView,
-      readAlong: readingLayoutActive, onClose: closeReaderTab,
-      sessionId: currentSessionId && !isLocalDraftPlaceholder(currentSessionId) ? currentSessionId : undefined,
-    };
     const toolbar = (
       <div
         data-chat-document={panelOpenApp.type}
@@ -1354,10 +1364,10 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
         )}
       >
         <ChatReaderHeader
-          {...props}
+          {...readerProps}
           fileIcon={getAppIcon(panelOpenApp.type)} openIcon={ArrowSquareOut}
           notesSlot={setPanelNotesChromeSlot}
-          toggleFocus={!isSmallScreen && desktopSecondaryPanelMode === 'attachment' ? () => setFocusRequested(v => !v) : undefined}
+          toggleFocus={!isSmallScreen && !compactReader && desktopSecondaryPanelMode === 'attachment' ? () => setFocusRequested(v => !v) : undefined}
           toggleReading={readingLayoutAvailable ? toggleReadingLayout : undefined}
           openCanvas={sandboxActiveSession ? () => openSandboxWorkbench(sandboxOwnerKey) : undefined}
           canvasTitle={sandboxActiveSession?.title || 'HTML'}
@@ -1368,14 +1378,7 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
     return (
       <div className="flex h-full min-h-0 flex-col">
         {host ? createPortal(toolbar, host) : !options?.fullScreen && !hasPanelToolbar && toolbar}
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <NotesChromeSlotContext.Provider value={isSmallScreen && options?.fullScreen ? null : panelNotesChromeSlot}>
-            <ChatReaderPane
-              {...props}
-              active={!isSuspended && !sandboxWorkbenchOpen && !!openApp && (isSmallScreen ? mobileResourcePanelOpen : desktopSecondaryPanelOpen)}
-            />
-          </NotesChromeSlotContext.Provider>
-        </div>
+        <div ref={attachReader} className="min-h-0 flex-1 overflow-hidden" />
       </div>
     );
   };
@@ -1564,7 +1567,9 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
                 fullView
                   ? 'absolute inset-0 z-20'
                   : 'absolute inset-y-0 right-0 z-20 border-l border-[color:var(--shell-inspector-border)] shadow-[-12px_0_32px_hsl(var(--shadow-base)/0.14)]',
-                fullView && !desktopSecondaryPanelOpen && 'bg-transparent',
+                // A parked reader keeps its dimensions, but its opaque shell,
+                // border and shadow must not obscure the conversation.
+                !desktopSecondaryPanelOpen && 'invisible',
                 !desktopSecondaryPanelOpen && 'pointer-events-none',
               )
             : 'shrink-0 border-l border-[color:var(--shell-inspector-border)]',
@@ -1775,6 +1780,15 @@ export const ChatV2Page: React.FC<ChatV2PageProps> = ({
         </div>
       )}
 
+      {readerHost && reader.mountedTabs.length > 0 && createPortal(
+        <NotesChromeSlotContext.Provider value={isSmallScreen ? null : panelNotesChromeSlot}>
+          <ChatReaderPane
+            {...readerProps}
+            active={!isSuspended && !sandboxWorkbenchOpen && !!openApp && panelExpanded}
+          />
+        </NotesChromeSlotContext.Provider>,
+        readerHost,
+      )}
       {panelTarget && (
         <ChatRightPanelControls
           target={panelTarget}

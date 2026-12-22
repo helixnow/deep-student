@@ -39,8 +39,8 @@ export class OfficeClient {
     this.savedRevision = initial.revision;
   }
 
-  static async open(format: OfficeFormat, base64: string) {
-    const result = await request<OfficeOpened>({ op: 'open', format, base64 });
+  static async open(format: OfficeFormat, base64: string, readOnly = false) {
+    const result = await request<OfficeOpened>({ op: 'open', format, base64, readOnly });
     if (!result?.sessionId || !result.info) throw new Error('Office editor unavailable');
     return new OfficeClient(result);
   }
@@ -52,7 +52,12 @@ export class OfficeClient {
 
   // A mouse-up can be queued behind a paint. Freeze the passage only after that input.
   selectionAfterInput() {
-    return this.pending.then(() => ({ selection: this.value.selection, version: this.appliedSequence }));
+    const sequence = this.inputSequence;
+    return this.pending.then(() => {
+      if (this.closing) throw new DOMException('Office view closed', 'AbortError');
+      if (sequence !== this.appliedSequence) throw new Error('Office selection unavailable');
+      return { selection: this.value.selection, version: this.appliedSequence };
+    });
   }
 
   subscribe(listener: Listener) {

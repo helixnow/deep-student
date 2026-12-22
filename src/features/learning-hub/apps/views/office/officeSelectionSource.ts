@@ -14,18 +14,20 @@ export interface OfficeSelection {
 }
 
 export function officeSelectionLocation({ part, partName, locator }: OfficeSelection): string {
-  return [partName || `#${part + 1}`, locator && locator !== partName ? locator : ''].filter(Boolean).join(' · ');
+  return [partName || `#${part + 1}`, locator && locator !== partName ? locator : '']
+    .filter(Boolean).join(' · ').replace(/\s+/g, ' ').trim();
 }
 
 export function officeSelectionSource(input: OfficeSelection): SelectionRefData['source'] {
   const { format, fileName, part, resourceId, locator } = input;
   const position = `${format}:${part + 1}`;
-  const title = [fileName, officeSelectionLocation(input)].filter(Boolean).join(' · ');
+  const location = officeSelectionLocation(input);
+  const title = [fileName.replace(/\s+/g, ' ').trim(), location].filter(Boolean).join(' · ');
   let anchorUri: string | undefined;
   if (resourceId && Number.isSafeInteger(part) && part >= 0) {
     try {
       anchorUri = serializeSemanticAnchor({
-        kind: 'custom', namespace: 'office', resourceId, locator: position,
+        kind: 'custom', namespace: 'office', resourceId, locator: position, label: location,
         params: locator ? { position: locator } : undefined,
       });
     } catch {
@@ -33,6 +35,17 @@ export function officeSelectionSource(input: OfficeSelection): SelectionRefData[
     }
   }
   return { kind: 'document', sourceId: resourceId, locator: `office:${position}`, title, anchorUri };
+}
+
+/** CardForge forwards source_ref unchanged, and review prefers its semantic anchor to the file. */
+export function officeSelectionCardSource(input: OfficeSelection) {
+  if (!input.resourceId) return;
+  const { anchorUri } = officeSelectionSource(input);
+  return {
+    kind: 'resource' as const, id: input.resourceId, title: input.fileName,
+    quote: Array.from(input.selection).slice(0, 120).join(''),
+    ...(anchorUri && { anchorUri }),
+  };
 }
 
 /** Keep document text literal, including Markdown links and fences provided by a file. */

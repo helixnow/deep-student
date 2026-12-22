@@ -17,11 +17,13 @@ function decodePng(png: string): Promise<HTMLImageElement> {
  * The native process serializes painting with user input. Keep only one paint in flight.
  * The next iteration reads the latest viewport and skips every tile that scrolled away.
  */
-export function createOfficePainter(client: OfficeClient, onError: (error: unknown) => void) {
+export function createOfficePainter(client: OfficeClient, onError: (error: unknown) => void, onReady?: () => void) {
   let surfaces = new Map<string, Surface>();
   let viewport: Area | undefined;
   let lastArea: Area | undefined;
   let lastRefresh: number | undefined;
+  let invalidatedRevision: number | undefined;
+  let painted = false;
   let busy = false;
   let disposed = false;
 
@@ -33,7 +35,13 @@ export function createOfficePainter(client: OfficeClient, onError: (error: unkno
         if (viewport) {
           const pending = viewport;
           viewport = undefined;
-          await client.viewport(pending);
+          try {
+            await client.viewport(pending);
+          } catch (error) {
+            if (lastArea !== pending) continue;
+            throw error;
+          }
+          if (disposed || !lastArea) return;
         }
         const surface = Array.from(surfaces.values()).find(item => item.dirty);
         if (!surface) {
@@ -42,16 +50,29 @@ export function createOfficePainter(client: OfficeClient, onError: (error: unkno
         }
         surface.dirty = false;
         const { canvas, tile } = surface;
-        const frame = await client.render(tile.rect, tile.pixelWidth, tile.pixelHeight);
-        if (surfaces.get(tile.key) !== surface) continue;
-        const image = await decodePng(frame.png);
+        const obsolete = () => surface.dirty || surfaces.get(tile.key) !== surface;
+        let image: HTMLImageElement;
+        try {
+          const frame = await client.render(tile.rect, tile.pixelWidth, tile.pixelHeight);
+          if (obsolete()) continue;
+          image = await decodePng(frame.png);
+        } catch (error) {
+          // A late failure from a part or tile that is no longer visible does not
+          // invalidate the new viewport. Current failures use the owner's Retry UI.
+          if (obsolete()) continue;
+          throw error;
+        }
         // A repaint replaces the complete previous image only when the new one is decoded.
-        if (surfaces.get(tile.key) !== surface) continue;
+        if (obsolete()) continue;
         const context = canvas.getContext('2d');
         if (!context) throw new Error('Office canvas unavailable');
         context.globalCompositeOperation = 'copy';
         context.drawImage(image, 0, 0, canvas.width, canvas.height);
         canvas.dataset.officePainted = 'true';
+        if (!painted) {
+          painted = true;
+          onReady?.();
+        }
       }
     } catch (error) {
       if (!disposed) onError(error);
@@ -63,11 +84,14 @@ export function createOfficePainter(client: OfficeClient, onError: (error: unkno
   return {
     update(area: Area | null, tiles: OfficeTile[], canvases: Map<string, HTMLCanvasElement>, refresh: number) {
       const next = new Map<string, Surface>();
+      // Precise engine invalidations already queued every affected tile. A revision
+      // without any invalidation still requires an unconditional refresh.
+      const repaintAll = lastRefresh !== refresh && invalidatedRevision !== refresh;
       for (const tile of tiles) {
         const canvas = canvases.get(tile.key);
         if (!canvas) continue;
         const existing = surfaces.get(tile.key);
-        next.set(tile.key, existing?.canvas === canvas && lastRefresh === refresh
+        next.set(tile.key, existing?.canvas === canvas && !repaintAll
           ? existing : { tile, canvas, dirty: true });
       }
       surfaces = next;
@@ -82,7 +106,8 @@ export function createOfficePainter(client: OfficeClient, onError: (error: unkno
       }
       void paint();
     },
-    invalidate(rect?: OfficeRect) {
+    invalidate(rect?: OfficeRect, revision?: number) {
+      invalidatedRevision = revision;
       for (const surface of surfaces.values()) {
         if (!rect || intersects(surface.tile.rect, rect)) surface.dirty = true;
       }

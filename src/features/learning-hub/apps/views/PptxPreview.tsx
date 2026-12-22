@@ -29,6 +29,7 @@ import {
 } from './previewUtils';
 import { inspectOfficeZipContainer } from './officeZipContainer';
 import { sanitizeRenderedDom } from './sanitizeRenderedDom';
+import { OFFICE_MATH, renderOfficeMath } from './officeMath';
 import type { SlideNavInfo } from './UnifiedPreviewToolbar';
 
 // PPTX 幻灯片选择器（pptx-preview 库生成的结构）
@@ -79,11 +80,65 @@ function hasVisiblePptxContent(slides: NodeListOf<Element>): boolean {
 
 interface FallbackPptxSlide {
   index: number;
-  blocks: Array<string | string[][]>;
+  blocks: HTMLElement[];
 }
 
-function paragraphText(paragraph: Element): string {
-  return Array.from(paragraph.getElementsByTagNameNS('*', 't'), run => run.textContent ?? '').join('').trim();
+// 仅恢复文字、换行和展示型公式，不能让幻灯片内容直接进入 innerHTML。
+function paragraphContent(paragraph: Element): DocumentFragment {
+  const content = document.createDocumentFragment();
+  const nodes = paragraph.getElementsByTagName('*');
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.namespaceURI === OFFICE_MATH && node.localName === 'oMath') {
+      content.append(renderOfficeMath(node));
+      i += node.getElementsByTagName('*').length;
+    } else if (node.localName === 't') {
+      content.append(node.textContent ?? '');
+    } else if (node.localName === 'br') {
+      content.append(document.createElement('br'));
+    }
+  }
+  return content;
+}
+
+// pptx-preview 的解析结果仍含公式，但渲染时直接略过。只读取有公式的页，
+// 保留原布局、图片和图表，避免为文本框重新构造整份文稿。
+function containsOfficeMath(source: unknown): boolean {
+  return !!source && typeof source === 'object' && Object.entries(source)
+    .some(([key, value]) => key.endsWith(':oMath') || containsOfficeMath(value));
+}
+
+async function restoreSlideMath(zip: JSZip, path: string, slide: Element): Promise<void> {
+  const xml = await zip.file(path)?.async('string');
+  if (!xml) return;
+  const source = new DOMParser().parseFromString(xml, 'application/xml');
+  const paragraphs = source.getElementsByTagNameNS('*', 'p');
+  const rendered = slide.querySelectorAll('.slide-wrapper p');
+  if (paragraphs.length !== rendered.length) return;
+  rendered.forEach((target, index) => {
+    const paragraph = paragraphs[index];
+    if (paragraph.getElementsByTagNameNS(OFFICE_MATH, 'oMath').length) {
+      target.replaceChildren(paragraphContent(paragraph));
+    }
+  });
+}
+
+async function embeddedSlideImages(zip: JSZip, path: string): Promise<Map<string, string>> {
+  const images = new Map<string, string>();
+  const rels = await zip.file(path.replace(/([^/]+)$/, '_rels/$1.rels'))?.async('string');
+  if (!rels) return images;
+  const xml = new DOMParser().parseFromString(rels, 'application/xml');
+  for (const rel of Array.from(xml.getElementsByTagNameNS('*', 'Relationship'))) {
+    const id = rel.getAttribute('Id');
+    if (!id || rel.getAttribute('TargetMode') === 'External' || !rel.getAttribute('Type')?.endsWith('/image')) continue;
+    const target = rel.getAttribute('Target') ?? '';
+    const match = /^(?:\.\.\/|\/?ppt\/)(media\/[^/\\]+\.(png|jpe?g|gif|webp|bmp))$/i.exec(target);
+    if (!match) continue;
+    const data = await zip.file('ppt/' + match[1])?.async('base64');
+    const type = match[2].toLowerCase().replace(/^jpg$/, 'jpeg');
+    if (data) images.set(id, 'data:image/' + type + ';base64,' + data);
+  }
+  return images;
 }
 
 function resolveSlideXmlPaths(
@@ -147,6 +202,30 @@ async function readSlidePaths(zip: JSZip): Promise<string[]> {
   return resolveSlideXmlPaths(Object.keys(zip.files), presentation ?? null, rels ?? null);
 }
 
+// 部分 PptxGenJS 文稿为每页声明一个母版，实际共用第一个。pptx-preview
+// 遇到不存在的母版就停止加载，返回 0 页。只在内存副本中过滤未引用的
+// 孤立类型声明，不能移除被引用的母版或跳过原稿中的页面。
+async function withoutUnusedMasterDeclarations(zip: JSZip): Promise<ArrayBuffer | null> {
+  const typePath = '[Content_Types].xml';
+  const types = await zip.file(typePath)?.async('string');
+  const rels = await zip.file('ppt/_rels/presentation.xml.rels')?.async('string');
+  if (!types || !rels) return null;
+  const parser = new DOMParser();
+  const relationships = parser.parseFromString(rels, 'application/xml');
+  if (relationships.documentElement.localName !== 'Relationships') return null;
+  const used = new Set(Array.from(relationships.getElementsByTagNameNS('*', 'Relationship'),
+    rel => rel.getAttribute('Target')?.split('/').pop()));
+  const doc = parser.parseFromString(types, 'application/xml');
+  const unused = Array.from(doc.getElementsByTagNameNS('*', 'Override')).filter(node => {
+    const path = node.getAttribute('PartName')?.match(/^\/ppt\/slideMasters\/(slideMaster\d+\.xml)$/);
+    return path && !used.has(path[1]) && !zip.file(path[0].slice(1));
+  });
+  if (!unused.length) return null;
+  unused.forEach(node => node.remove());
+  zip.file(typePath, new XMLSerializer().serializeToString(doc));
+  return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' });
+}
+
 // pptx-preview 按文件编号排序，且部分解析失败时仍可能成功返回前几张。
 // 复用已解包的目录按文稿顺序排列。缺页时交给完整的 XML 回退路径处理。
 async function orderRenderedSlides(
@@ -157,6 +236,11 @@ async function orderRenderedSlides(
   if (!source?._zipContents) return true;
   const paths = await readSlidePaths(source._zipContents);
   if (paths.length !== slides.length) return false;
+  for (const [index, slide] of source.slides.entries()) {
+    if (slides[index] && containsOfficeMath(slide.source)) {
+      await restoreSlideMath(source._zipContents, slide.name, slides[index]);
+    }
+  }
   if (paths.every((path, i) => source.slides[i]?.name === path)) return true;
   const byPath = new Map(source.slides.map((slide, i) => [slide.name, slides[i]]));
   const ordered = paths.map((path) => byPath.get(path));
@@ -192,19 +276,53 @@ async function renderMinimalPptxFallback(
     const doc = parser.parseFromString(xml, 'application/xml');
     if (doc.documentElement.localName !== 'sld') throw new Error('Invalid slide XML');
     const blocks: FallbackPptxSlide['blocks'] = [];
+    const images = doc.getElementsByTagNameNS('*', 'pic').length
+      ? await embeddedSlideImages(zip, slidePaths[i]) : null;
+    if (!isCurrent()) return 0;
     const allNodes = doc.getElementsByTagName('*');
     for (let j = 0; j < allNodes.length; j += 1) {
       const el = allNodes[j];
       if (el.localName === 'tbl') {
-        const rows = Array.from(el.children).filter(row => row.localName === 'tr').map(row =>
-          Array.from(row.children).filter(cell => cell.localName === 'tc').map(cell =>
-            Array.from(cell.getElementsByTagNameNS('*', 'p'), paragraphText).join('\n')));
-        if (rows.some(row => row.length)) blocks.push(rows);
+        const scroll = document.createElement('div');
+        scroll.style.overflowX = 'auto';
+        const table = document.createElement('table');
+        table.style.width = '100%';
+        table.style.whiteSpace = 'pre-wrap';
+        table.style.overflowWrap = 'anywhere';
+        for (const tr of Array.from(el.children).filter(row => row.localName === 'tr')) {
+          const row = table.insertRow();
+          for (const tc of Array.from(tr.children).filter(cell => cell.localName === 'tc')) {
+            if (['hMerge', 'vMerge'].some(attr => ['1', 'true'].includes(tc.getAttribute(attr) ?? ''))) continue;
+            const cell = row.insertCell();
+            cell.style.minWidth = '5em';
+            if (tc.hasAttribute('gridSpan')) cell.colSpan = Math.max(1, Number(tc.getAttribute('gridSpan')) || 1);
+            if (tc.hasAttribute('rowSpan')) cell.rowSpan = Math.max(1, Number(tc.getAttribute('rowSpan')) || 1);
+            Array.from(tc.getElementsByTagNameNS('*', 'p')).forEach((paragraph, index) => {
+              if (index) cell.append('\n');
+              cell.append(paragraphContent(paragraph));
+            });
+          }
+        }
+        scroll.append(table);
+        if (table.querySelector('td')) blocks.push(scroll);
         // Cell paragraphs belong to this table and must not be repeated below it.
         j += el.getElementsByTagName('*').length;
+      } else if (el.localName === 'pic' && images) {
+        const blip = el.getElementsByTagNameNS('*', 'blip')[0];
+        const src = images.get(blip?.getAttribute('r:embed') ?? '');
+        if (src) {
+          const image = document.createElement('img');
+          image.alt = el.getElementsByTagNameNS('*', 'cNvPr')[0]?.getAttribute('descr') ?? '';
+          image.loading = 'lazy';
+          image.src = src;
+          blocks.push(image);
+        }
       } else if (el.localName === 'p') {
-        const line = paragraphText(el);
-        if (line) blocks.push(line);
+        const line = paragraphContent(el);
+        if (!line.textContent?.trim()) continue;
+        const p = document.createElement(blocks.length === 0 ? 'h2' : 'p');
+        p.append(line);
+        blocks.push(p);
       }
     }
     slides.push({ index: i + 1, blocks });
@@ -240,35 +358,16 @@ async function renderMinimalPptxFallback(
     inner.style.flexDirection = 'column';
     inner.style.gap = '12px';
 
-    slide.blocks.forEach((text, pIdx) => {
-      if (typeof text !== 'string') {
-        const scroll = document.createElement('div');
-        scroll.style.overflowX = 'auto';
-        const table = document.createElement('table');
-        table.style.width = '100%';
-        table.style.whiteSpace = 'pre-wrap';
-        table.style.overflowWrap = 'anywhere';
-        for (const cells of text) {
-          const row = table.insertRow();
-          for (const value of cells) {
-            const cell = row.insertCell();
-            cell.style.minWidth = '5em';
-            cell.textContent = value;
-          }
-        }
-        scroll.appendChild(table);
-        inner.appendChild(scroll);
-        return;
-      }
-      const p = document.createElement(pIdx === 0 ? 'h2' : 'p');
-      p.textContent = text;
+    slide.blocks.forEach((p, pIdx) => {
+      inner.appendChild(p);
+      if (p.tagName !== 'P' && p.tagName !== 'H2') return;
       p.style.margin = '0';
+      p.style.overflowX = 'auto';
       p.style.lineHeight = pIdx === 0 ? '1.35' : '1.6';
       p.style.fontSize = pIdx === 0 ? '24px' : '16px';
       p.style.fontWeight = pIdx === 0 ? '600' : '400';
       p.style.color = pIdx === 0 ? 'hsl(var(--card-foreground))' : 'hsl(var(--muted-foreground))';
       p.style.wordBreak = 'break-word';
-      inner.appendChild(p);
     });
 
     card.appendChild(inner);
@@ -536,6 +635,15 @@ export const PptxPreview: React.FC<PptxPreviewProps> = ({
         try {
           try {
             await previewer.preview(normalizedBuffer);
+            const source = previewer.pptx;
+            if (isMounted && source?._zipContents && !source.slides.length) {
+              const repaired = await withoutUnusedMasterDeclarations(source._zipContents);
+              if (repaired) {
+                await waitForChartSnapshots();
+                if (!isMounted) return;
+                await previewer.preview(repaired);
+              }
+            }
           } catch (previewErr: unknown) {
             primaryFailedError = previewErr;
           }

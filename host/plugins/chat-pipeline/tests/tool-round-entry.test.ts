@@ -28,8 +28,8 @@ const sse = (...events: unknown[]) => (response: ServerResponse) => {
   response.end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
 };
 const usage = { prompt_tokens: 9, completion_tokens: 3, total_tokens: 12 };
-const toolCallTurn = (name: string, args: string) => sse(
-  { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_echo_1', type: 'function', function: { name, arguments: args } }] } }] },
+const toolCallTurn = (name: string, args: string, id = 'call_echo_1') => sse(
+  { choices: [{ delta: { tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: args } }] } }] },
   { choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage });
 const answerTurn = (text: string) => sse({ choices: [{ delta: { content: text }, finish_reason: 'stop' }], usage });
 
@@ -69,7 +69,10 @@ beforeAll(async () => {
     baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, model: 'tool-model',
     apiProtocol: 'openai_chat_completions', modelAdapter: 'general', supportsTools: true,
     enabled: true, isMultimodal: false, isReasoning: false, isEmbedding: false, isReranker: false } as const;
-  await host.ctx.llm.saveApiConfigurations([config, { ...config, id: 'office-vision', model: 'office-fixture', isMultimodal: true }]);
+  await host.ctx.llm.saveApiConfigurations([config,
+    { ...config, id: 'office-vision', model: 'office-fixture', isMultimodal: true },
+    { ...config, id: 'office-backup', model: 'backup-vision', baseUrl: config.baseUrl + '/backup', isMultimodal: true },
+  ]);
   const persistence = persistenceStorePort();
   const service = host.ctx.chatSession;
   Object.assign(service, persistence, historyStorePort(service, persistence), {
@@ -111,16 +114,20 @@ function turn(modelId = 'tool-config', tool = echoTool) {
  */
 const hasTokenizer = (() => { try { createRequire(import.meta.url)('tiktoken'); return true; } catch { return false; } })();
 
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+function mockOfficeReport() {
+  vi.mocked(runtime.execute).mockImplementationOnce(async (call, init) => {
+    const output = { success: true, layout_review: { status: 'rendered', sample: { page: 1 } } };
+    attachGeneratedOfficeSample(output.layout_review, { mime: 'image/png', bytes: Buffer.from(png, 'base64') });
+    return { toolCallId: call.id, blockId: init.blockId, toolName: call.name, input: call.arguments, output, success: true };
+  });
+}
+
 describe.skipIf(!hasTokenizer)('tool round: provider tool call → L03 gate → owner executor → second round → final save', () => {
   it.each(['office-vision', 'tool-config'])('keeps Office checks in the receipt and sends the sample only to the authoring visual model (%s)', async modelId => {
     authority = { authorityMode: 'craft', permissionPreset: 'full_access', plan: null }; sensitivity = 'low';
     const t = turn(modelId, { ...echoTool, name: 'builtin-docx_create' });
-    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-    vi.mocked(runtime.execute).mockImplementationOnce(async (call, init) => {
-      const output = { success: true, layout_review: { status: 'rendered', sample: { page: 1 } } };
-      attachGeneratedOfficeSample(output.layout_review, { mime: 'image/png', bytes: Buffer.from(png, 'base64') });
-      return { toolCallId: call.id, blockId: init.blockId, toolName: call.name, input: call.arguments, output, success: true };
-    });
+    mockOfficeReport();
     requests.length = 0;
     responses = [toolCallTurn(t.apiName, '{"text":"report"}'), answerTurn('checked')];
     expect(await t.run()).toBe(t.assistantId);
@@ -132,6 +139,31 @@ describe.skipIf(!hasTokenizer)('tool round: provider tool call → L03 gate → 
     expect(JSON.stringify(messages).includes('data:image/png;base64,' + png)).toBe(modelId === 'office-vision');
     expect(JSON.stringify(host.ctx.chatSession.getMessageBlocks(t.assistantId))).not.toContain(png);
   });
+
+  it.each([['office-backup', 'backup-vision'], ['tool-config', 'tool-model']])(
+    'keeps Office images private across a 503 failover to %s and a return to the primary', async (backup, model) => {
+      const t = turn('office-vision', { ...echoTool, name: 'builtin-docx_create' });
+      mockOfficeReport();
+      mockOfficeReport();
+      requests.length = 0;
+      responses = [
+        toolCallTurn(t.apiName, '{"text":"report"}'),
+        res => { res.writeHead(503); res.end('unavailable'); },
+        toolCallTurn(t.apiName, '{"text":"revision"}', 'call_revision'),
+        answerTurn('checked'),
+      ];
+      const policy = await host.ctx.llm.getFailoverPolicy();
+      try {
+        await host.ctx.llm.saveFailoverPolicy({ ...policy, enabled: true, autoDegradeChat: true, defaultFallbacks: [backup] });
+        expect(await t.run()).toBe(t.assistantId);
+      } finally { await host.ctx.llm.saveFailoverPolicy(policy); }
+      expect(requests.map(r => r.model)).toEqual(['office-fixture', 'office-fixture', model, 'office-fixture']);
+      expect(JSON.stringify(requests[1])).toContain('data:image/png;base64,' + png);
+      for (const request of requests.slice(2)) {
+        expect(JSON.stringify(request.messages)).toContain('layout_review');
+        expect(JSON.stringify(request)).not.toMatch(/data:image|iVBORw0KGgo/);
+      }
+    });
 
   it('executes an admitted low-sensitivity tool and feeds the result into the next provider request', async () => {
     authority = { authorityMode: 'craft', permissionPreset: 'full_access', plan: null }; sensitivity = 'low';

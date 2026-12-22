@@ -37,6 +37,11 @@ it('denies remote callers and unsafe requests before loading or invoking an engi
     const sessionId = randomUUID();
     for (const request of [
       { op: 'open', format: 'docx', base64: 'UEsDBA==', path: 'user.docx' },
+      { op: 'open', format: 'docx', base64: 'UEsDBA==', readOnly: 'false' },
+      { op: 'open', format: 'docx', base64: 'UEsDBA==', readOnly: null },
+      { op: 'open', format: 'docx', base64: 'UEsDBA==', writable: true },
+      { op: 'convert', format: 'docx', base64: 'UEsDBA==', readOnly: false },
+      { op: 'state', sessionId, readOnly: false },
       { op: 'convert', format: 'pptx', base64: 'not-a-document' },
       { op: 'open', format: 'docm', base64: 'UEsDBA==' },
       { op: 'snapshot', sessionId, outputPath: 'file' },
@@ -51,6 +56,92 @@ it('denies remote callers and unsafe requests before loading or invoking an engi
       { op: 'presentation', sessionId, control: { action: 'start', part: 0, pixelWidth: 512, pixelHeight: 0 } },
     ]) {
       await expect(host.invoke(command, { request })).rejects.toMatchObject({ message: 'OFFICE_INVALID_REQUEST' });
+    }
+  } finally { await host.dispose(); }
+});
+
+it('cancels work on reload, releases failed opens and leaves the other tab connected', async context => {
+  const host = await createHost();
+  try {
+    const caps = await host.invoke<{ native: boolean; convert: boolean }>(command, { request: { op: 'capabilities' } });
+    if (!caps.native) return context.skip();
+    const base64 = toBase64(await writer.generateDocx({ blocks: [{ type: 'paragraph', text: 'Isolation' }] }));
+    const request = { op: 'open', format: 'docx', base64 };
+    const resumed = fromTab<OfficeOpened>(host, 'web-2', request);
+    const pending = [host.startInvoke(command, { request })];
+    if (caps.convert) pending.push(host.startInvoke(command, { request: { ...request, op: 'convert' } }));
+    // Let the kernel dispatch each invocation before the native workers finish opening the file.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    host.window(source, 'page-load-started');
+    await Promise.all(pending.map(handle => expect(handle.result).rejects.toMatchObject({ message: 'OFFICE_CANCELLED' })));
+    const { sessionId } = await resumed;
+    await expect(fromTab(host, 'web-2', { op: 'state', sessionId })).resolves.toMatchObject({
+      info: { documentType: 'text' },
+    });
+    await fromTab(host, 'web-2', { op: 'close', sessionId });
+    await Promise.all(Array.from({ length: 5 }, () =>
+      expect(host.invoke(command, { request: { ...request, base64: 'UEsDBA==' } }))
+        .rejects.toMatchObject({ message: 'OFFICE_OPERATION_FAILED' })));
+    await expect(host.invoke(command, { request })).resolves.toMatchObject({ info: { documentType: 'text' } });
+  } finally { await host.dispose(); }
+});
+
+it('drains edits and a queued snapshot before concurrent close requests release the document', async context => {
+  const host = await createHost();
+  try {
+    const run = <T>(request: unknown) => fromTab<T>(host, 'web-3', request);
+    if (!(await run<{ native: boolean }>({ op: 'capabilities' })).native) return context.skip();
+    const base64 = toBase64(await writer.generateDocx({ blocks: [{ type: 'paragraph', text: 'Before' }] }));
+    const { sessionId } = await run<OfficeOpened>({ op: 'open', format: 'docx', base64, readOnly: false });
+    await run({ op: 'command', command: 'SelectAll', sessionId });
+    const [state, copy] = await Promise.all([
+      run<OfficeState>({ op: 'input', sessionId, events: [{ op: 'paste', text: 'ONE' }, { op: 'paste', text: 'TWO' }] }),
+      run<OfficeSnapshot>({ op: 'snapshot', sessionId }),
+      run({ op: 'close', sessionId }),
+      run({ op: 'close', sessionId }),
+    ]);
+    expect(copy.revision).toBe(state.revision);
+    const reopened = await run<OfficeOpened>({ op: 'open', format: 'docx', base64: copy.base64 });
+    const selected = await run<OfficeState>({ op: 'command', command: 'SelectAll', sessionId: reopened.sessionId });
+    expect(selected.selection.trim()).toBe('ONETWO');
+  } finally { await host.dispose(); }
+});
+
+it('preserves native selections in read-only Writer, Calc and Impress without accepting any edits', async context => {
+  const host = await createHost();
+  try {
+    const run = <T>(request: unknown) => fromTab<T>(host, 'web-4', request);
+    if (!(await run<{ native: boolean }>({ op: 'capabilities' })).native) return context.skip();
+    const inputs = [
+      ['docx', await writer.generateDocx({ blocks: [{ type: 'paragraph', text: 'Original' }] })],
+      ['xlsx', await writer.generateXlsx({ sheets: [{ name: 'Test', headers: ['Header'], rows: [['Original']] }] })],
+      ['pptx', await writer.generatePptx({ slides: [{ type: 'content', title: 'Original', bullets: ['Text'] }] })],
+    ] as const;
+    const navigation = { op: 'key', type: 0, character: 0, key: 1027 };
+    for (const [format, bytes] of inputs) {
+      const { sessionId } = await run<OfficeOpened>({ op: 'open', format, base64: toBase64(bytes), readOnly: true });
+      const selected = await run<OfficeState>({ op: 'command', command: 'SelectAll', sessionId });
+      if (format === 'pptx') {
+        // Impress selects the actual slide objects when no text box is in edit mode.
+        expect(selected.events.some(e => e.type === 6 && /^\d+,/.test(e.payload))).toBe(true);
+      } else {
+        expect(selected.selection).toContain('Original');
+      }
+      for (const action of [
+        { op: 'snapshot' },
+        { op: 'command', command: 'Undo' },
+        { op: 'input', events: [navigation, { op: 'paste', text: 'No' }] },
+        { op: 'input', events: [{ op: 'composition', type: 0, text: '改' }] },
+        { op: 'input', events: [{ ...navigation, character: 88 }] },
+        { op: 'input', events: [{ ...navigation, key: 1286 }] },
+      ]) {
+        await expect(run({ ...action, sessionId })).rejects.toMatchObject({ message: 'OFFICE_READ_ONLY' });
+      }
+      expect(await run({ op: 'state', sessionId })).toMatchObject({
+        revision: selected.revision, selection: selected.selection,
+      });
+      await run({ op: 'input', sessionId, events: [navigation, { ...navigation, type: 1 }] });
+      await run({ op: 'close', sessionId });
     }
   } finally { await host.dispose(); }
 });
@@ -134,10 +225,15 @@ it('renders a background slide without changing focus and releases Impress on st
     await run({ op: 'presentation', control: { action: 'start', pixelWidth: 320, pixelHeight: 180, part: 0 } });
     const first = await run<OfficeFrame>({ op: 'frame' });
     expect(first).toMatchObject({ width: 320, height: 180, part: 0 });
+    await expect(run({ op: 'presentation', control: { action: 'start', pixelWidth: 320, pixelHeight: 180, part: 12 } }))
+      .rejects.toMatchObject({ message: 'OFFICE_PLAYBACK_ACTIVE' });
+    expect((await run<OfficeFrame>({ op: 'frame' })).part).toBe(0);
     await expect(run({ op: 'command', command: 'Undo' })).rejects.toMatchObject({ message: 'OFFICE_PLAYBACK_ACTIVE' });
     await run({ op: 'presentation', control: { action: 'goto', part: 1 } });
     expect((await run<OfficeFrame>({ op: 'frame' })).part).toBe(1);
     await run({ op: 'presentation', control: { action: 'stop' } });
+    await run({ op: 'presentation', control: { action: 'stop' } });
+    await expect(run({ op: 'frame' })).rejects.toMatchObject({ message: 'OFFICE_PLAYBACK_STOPPED' });
     expect((await run<OfficeState>({ op: 'part', part: 1 })).info.part).toBe(1);
     await run({ op: 'close' });
   } finally { await host.dispose(); }

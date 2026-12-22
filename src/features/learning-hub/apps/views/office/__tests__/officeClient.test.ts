@@ -26,6 +26,24 @@ beforeEach(() => {
 });
 
 describe('OfficeClient', () => {
+  it('opens a restricted document in read-only mode on the host', async () => {
+    await OfficeClient.open('pptx', 'preview', true);
+    expect(invoke).toHaveBeenCalledWith('office_document', {
+      request: { op: 'open', format: 'pptx', base64: 'preview', readOnly: true },
+    });
+  });
+
+  it('does not copy the preceding selection after a failed or abandoned input', async () => {
+    const client = await OfficeClient.open('docx', 'original');
+    invoke.mockRejectedValueOnce(new Error('input rejected'));
+    await expect(client.command('SelectAll')).rejects.toThrow('input rejected');
+    await expect(client.selectionAfterInput()).rejects.toThrow('selection unavailable');
+    await client.command('SelectAll');
+    expect((await client.selectionAfterInput()).selection).toBe('same words');
+    await client.close();
+    await expect(client.selectionAfterInput()).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
   it('exports queued input and keeps subsequent edits dirty when upload finishes', async () => {
     const client = await OfficeClient.open('docx', 'original');
     const first = edit(client, 'a');

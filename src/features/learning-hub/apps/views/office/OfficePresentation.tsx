@@ -5,6 +5,7 @@ import { CaretLeft, CaretRight, CircleNotch, Pause, Play, X } from '@phosphor-ic
 import { DsButton } from '@/components/ui/DsButton';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { registerVisibilityGuardedBackHandler } from '@/platform/navigation/backHandlers';
 import { Z_INDEX } from '@/config/zIndex';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import type { OfficeClient, OfficeInfo } from './officeClient';
@@ -15,14 +16,15 @@ interface PresentationProps {
   client: OfficeClient;
   info: OfficeInfo;
   current: number;
+  isActive?: boolean;
   onExit: (part: number) => void;
 }
 
 const actionClass = 'text-white/90 hover:bg-white/15 hover:text-white active:bg-white/20';
 
-export function OfficePresentation({ client, info, current, onExit }: PresentationProps) {
+export function OfficePresentation({ client, info, current, isActive = true, onExit }: PresentationProps) {
   const { t } = useTranslation('learningHub');
-  const root = useFocusTrap(true, { initialFocus: false });
+  const root = useFocusTrap(isActive, { initialFocus: false });
   const stage = useRef<HTMLDivElement>(null);
   const image = useRef<HTMLImageElement>(null);
   const playback = useRef<ReturnType<typeof runSlideshow> | null>(null);
@@ -45,27 +47,47 @@ export function OfficePresentation({ client, info, current, onExit }: Presentati
       onExit(value) { exit.current(value); },
     });
     playback.current = player;
+    const unregisterBack = registerVisibilityGuardedBackHandler(root, () => {
+      player.send({ action: 'stop' });
+      return true;
+    });
     let fullscreen = false;
-    const unregister = registerEventEntries([{
-      target: 'document', type: 'fullscreenchange',
-      listener: () => {
-        if (document.fullscreenElement === dialog) fullscreen = true;
-        else if (fullscreen) player.send({ action: 'stop' });
+    function visibilityChanged() {
+      // The OS may take the window out of fullscreen while changing apps.
+      // Keep the current slide in windowed mode when the user returns.
+      if (document.hidden) fullscreen = false;
+      else fullscreen = document.fullscreenElement === dialog;
+      player.setHidden(document.hidden);
+    }
+    visibilityChanged();
+    const unregister = registerEventEntries([
+      { target: 'document', type: 'visibilitychange', listener: visibilityChanged },
+      {
+        target: 'document', type: 'fullscreenchange',
+        listener: () => {
+          if (document.fullscreenElement === dialog) fullscreen = true;
+          else if (fullscreen && !document.hidden) player.send({ action: 'stop' });
+        },
       },
-    }]);
+    ]);
     // Keep the full-window stage usable in WebViews that refuse OS fullscreen.
     queueMicrotask(() => {
-      if (playback.current !== player) return;
+      if (playback.current !== player || document.hidden || dialog.hidden) return;
       dialog.focus({ preventScroll: true });
       void dialog.requestFullscreen?.().catch(() => {});
     });
     return () => {
       unregister();
+      unregisterBack();
       playback.current = null;
       player.dispose();
       if (document.fullscreenElement === dialog) void document.exitFullscreen().catch(() => {});
     };
   }, [client, root]);
+
+  useEffect(() => {
+    if (!isActive) playback.current?.send({ action: 'stop' });
+  }, [isActive]);
 
   const stop = () => playback.current?.send({ action: 'stop' });
   const advance = () => playback.current?.send({ action: 'next' });
@@ -116,9 +138,9 @@ export function OfficePresentation({ client, info, current, onExit }: Presentati
 
   return createPortal(
     <div ref={root} role="dialog" aria-modal="true" aria-label={t('officeSlides.title')} tabIndex={-1}
-      data-overlay-container="true" onKeyDown={keyDown}
-      className="fixed inset-0 flex min-h-0 min-w-0 flex-col overflow-hidden bg-black pt-[env(safe-area-inset-top)] text-white outline-none"
-      style={{ zIndex: Z_INDEX.imageViewer }}>
+      data-overlay-container="true" onKeyDown={keyDown} hidden={!isActive}
+      className="@container fixed inset-0 flex min-h-0 min-w-0 flex-col overflow-hidden bg-black pt-[env(safe-area-inset-top)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] text-white outline-none"
+      style={{ zIndex: Z_INDEX.imageViewer, display: isActive ? undefined : 'none' }}>
       <div ref={stage} className="relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
         <DsButton variant="ghost" onClick={advance} disabled={!ready || failed} style={{ scale: 'none' }}
           aria-label={t('officeSlides.advance')} aria-keyshortcuts="ArrowRight PageDown Space"

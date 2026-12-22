@@ -253,6 +253,78 @@ describe('G24 PPTX theme background, XLSX truncated guard, and EPUB blob URL lif
   });
 
   describe('PptxPreview', () => {
+    it('recovers the original layout when an unused slide master exists only in the type manifest', async () => {
+      const zip = new JSZip();
+      const path = 'ppt/slides/slide1.xml';
+      zip.file(path, '<sld><p><t>Study</t></p></sld>');
+      zip.file('[Content_Types].xml', `<Types><Override PartName="/ppt/slideMasters/slideMaster1.xml"/>
+        <Override PartName="/ppt/slideMasters/slideMaster2.xml"/></Types>`);
+      zip.file('ppt/_rels/presentation.xml.rels', '<Relationships><Relationship Id="master" Target="slideMasters/slideMaster1.xml"/></Relationships>');
+      zip.file('ppt/slideMasters/slideMaster1.xml', '<sldMaster/>');
+      const model = { _zipContents: zip, slides: [] as { name: string }[] };
+      mocks.pptxModel.mockReturnValueOnce(model);
+      mocks.pptxPreviewFn.mockImplementationOnce(async () => {}).mockImplementationOnce(async (root: HTMLElement, buffer: ArrayBuffer) => {
+        const recovered = await JSZip.loadAsync(buffer);
+        const types = await recovered.file('[Content_Types].xml')!.async('string');
+        expect(types).toContain('slideMaster1.xml');
+        expect(types).not.toContain('slideMaster2.xml');
+        model.slides.push({ name: path });
+        root.innerHTML = '<div class="pptx-preview-wrapper"><div class="pptx-preview-slide-wrapper"><svg><rect width="34"/></svg>Study</div></div>';
+      });
+      const { container } = render(<PptxPreview base64Content={await zip.generateAsync({ type: 'base64' })} fileName="study.pptx" />);
+      await screen.findByText('Study');
+      expect(container.querySelector('.pptx-preview-slide-wrapper svg rect')?.getAttribute('width')).toBe('34');
+    });
+
+    const slideWithMath = `<sld xmlns:a="urn:drawing" xmlns:a14="urn:ext" xmlns:r="urn:rels"
+      xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+      <a:p><a:t>Before </a:t><a14:m><m:oMath>
+        <m:f><m:num><m:r><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>y</m:t></m:r></m:den></m:f>
+      </m:oMath></a14:m><a:t> after</a:t></a:p>
+      <pic><cNvPr descr="Diagram"/><a:blip r:embed="fig"/></pic>
+      <pic><a:blip r:embed="remote"/></pic>
+    </sld>`;
+
+    it('fills an ignored inline PowerPoint equation without replacing the rendered slide', async () => {
+      const zip = new JSZip();
+      const name = 'ppt/slides/slide1.xml';
+      zip.file(name, slideWithMath);
+      mocks.pptxModel.mockReturnValueOnce({
+        _zipContents: zip, slides: [{ name, source: { 'a14:m': { 'm:oMath': {} } } }],
+      });
+      mocks.pptxPreviewFn.mockImplementationOnce(async (root: HTMLElement) => {
+        root.innerHTML = `<div class="pptx-preview-wrapper"><div class="pptx-preview-slide-wrapper">
+          <div class="slide-wrapper"><p>Before  after</p><svg><rect width="77" /></svg></div>
+        </div></div>`;
+      });
+      const { container } = render(<PptxPreview base64Content={await zip.generateAsync({ type: 'base64' })} fileName="math.pptx" />);
+      await waitFor(() => expect(container.querySelector('.slide-wrapper p math mfrac')?.textContent).toBe('xy'));
+      expect(container.querySelector('.slide-wrapper p')?.textContent).toBe('Before xy after');
+      expect(container.querySelector('.slide-wrapper rect')?.getAttribute('width')).toBe('77');
+    });
+
+    it('keeps merged cells, line breaks, formulas and only local embedded images in a minimal deck', async () => {
+      const data = await createValidZipBase64({
+        'ppt/slides/slide1.xml': slideWithMath.replace('</sld>', `<a:tbl>
+          <a:tr><a:tc gridSpan="2"><a:p><a:t>Title</a:t><a:br/><a:t>Subtitle</a:t></a:p></a:tc><a:tc hMerge="1"/></a:tr>
+          <a:tr><a:tc/><a:tc><a:p><a:t>17</a:t></a:p></a:tc></a:tr></a:tbl></sld>`),
+        'ppt/slides/_rels/slide1.xml.rels': `<Relationships>
+          <Relationship Id="fig" Type="urn:picture/image" Target="../media/fig.png"/>
+          <Relationship Id="remote" Type="urn:picture/image" TargetMode="External" Target="https://remote.invalid/fig.png"/>
+        </Relationships>`,
+        'ppt/media/fig.png': new Uint8Array([137, 80, 78, 71]),
+      });
+      mocks.pptxPreviewFn.mockImplementationOnce(async () => {});
+      const { container } = render(<PptxPreview base64Content={data} fileName="minimal.pptx" />);
+      const table = await screen.findByRole('table');
+      expect(table.querySelectorAll('td')).toHaveLength(3);
+      expect(table.querySelector('td[colspan="2"] br')).not.toBeNull();
+      expect(container.querySelector('math mfrac')?.textContent).toBe('xy');
+      expect(container.querySelectorAll('.slide-wrapper img')).toHaveLength(1);
+      expect(screen.getByAltText('Diagram').getAttribute('src')).toBe('data:image/png;base64,iVBORw==');
+      expect(container.innerHTML).not.toContain('remote.invalid');
+    });
+
     it('orders primary slides by presentation and draws the final chart before taking a static snapshot', async () => {
       const zip = new JSZip();
       zip.file('ppt/presentation.xml', `<presentation xmlns:r="urn:rels">
@@ -451,6 +523,28 @@ describe('G24 PPTX theme background, XLSX truncated guard, and EPUB blob URL lif
   });
 
   describe('XlsxPreview', () => {
+    it('preserves zero, false, empty, error and absent formula caches, leading zeros and optional decimals', async () => {
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet('Records');
+      sheet.addRow([
+        { formula: '1-1', result: 0 }, { formula: '1=2', result: false }, { formula: '""', result: '' },
+        { formula: 'SUM(A1:B1)' }, { formula: '1/0', result: { error: '#DIV/0!' } }, 7, 0.1295,
+        { formula: '"<img onerror=discard()>"' }, new Date('2026-06-15T05:30:00Z'),
+      ]);
+      sheet.getCell('F1').numFmt = '00000';
+      sheet.getCell('G1').numFmt = '0.##%';
+      sheet.getCell('I1').numFmt = 'yyyy-mm-dd hh:mm:ss';
+      const input = bytesToBase64(new Uint8Array(await workbook.xlsx.writeBuffer()));
+      render(<XlsxPreview base64Content={input} fileName="records.xlsx" />);
+      const table = await screen.findByRole('table');
+      expect(Array.from(table.querySelectorAll('td'), cell => cell.textContent)).toEqual([
+        '0', 'FALSE', '', '=SUM(A1:B1)', '#DIV/0!', '00007', '12.95%', '="<img onerror=discard()>"',
+        new Date('2026-06-15T05:30:00Z').toLocaleString(undefined, { timeZone: 'UTC' }),
+      ]);
+      expect(table.querySelector('td[data-xlsx-cell="A1"]')).toHaveClass('xlsx-num');
+      expect(table.querySelector('img')).toBeNull();
+    });
+
     it('navigates merged cells and tabs, then drops stale controls on failure and reopens cleanly', async () => {
       const workbook = new ExcelJS.Workbook();
       const sheet = workbook.addWorksheet('Merged');

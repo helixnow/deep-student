@@ -36,7 +36,7 @@ const require = createRequire(import.meta.url);
 const { hasNotarizeCredentials, isReleaseSigning, normalizeNotarizeEnv } = require('./app-hardening.cjs');
 const config = require('../electron-builder.config.cjs');
 const { collectProductionClosure, officeEngineForTarget } = require('./node-modules-closure.cjs');
-const { listPackage } = require('@electron/asar');
+const { extractFile, listPackage } = require('@electron/asar');
 
 const platform = flags.has('--mac')
   ? 'mac'
@@ -182,6 +182,15 @@ if (!flags.has('--skip-verify')) {
     accessSync(join(engineDir, file), constants.R_OK);
   }
   if (target.platform !== 'win32') accessSync(join(engineDir, office.prebuild.engine.executable), constants.X_OK);
+  // extraResources exclusions also apply to individual dependency FileSets.
+  // Validate the resulting archive, not just the configured include patterns.
+  const adapter = '@deepseek-ai/libreoffice-kit';
+  for (const file of ['LICENSE', 'NOTICE', 'frame-forwarding/LICENSE', 'frame-forwarding/src/win-delay-load.LICENSE']) {
+    const packaged = extractFile(archive, `node_modules/${adapter}/${file}`);
+    if (!packaged.equals(readFileSync(join(closure.get(adapter), file)))) {
+      throw new Error(`Packaged LibreOfficeKit notice differs from the installed file: ${file}`);
+    }
+  }
   const packed = new Set(listPackage(archive, { isPack: false }).map((entry) => entry.split(sep).join('/')));
   const missing = [...closure.keys()].filter((key) => {
     const manifest = `node_modules/${key}/package.json`;

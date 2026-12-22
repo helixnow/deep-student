@@ -63,9 +63,11 @@ function formatDateValue(date: Date, numFmt?: string): string {
   const hasTime = /[hs]/.test(fmt) || /:m|m:/.test(fmt);
   // 分钟 m 总是紧邻 ':' 或 h；剔除这些组合后剩余的 m 才是月份
   const hasDate = /[yd]/.test(fmt) || /m/.test(fmt.replace(/:m{1,2}|m{1,2}:|h+m{1,2}/g, ''));
-  if (hasTime && hasDate) return date.toLocaleString();
-  if (hasTime && !hasDate) return date.toLocaleTimeString();
-  return date.toLocaleDateString();
+  // Excel 存储无时区的日历时间，ExcelJS 解码为 UTC。按本机时区读会错日或错时。
+  const options = { timeZone: 'UTC' };
+  if (hasTime && hasDate) return date.toLocaleString(undefined, options);
+  if (hasTime) return date.toLocaleTimeString(undefined, options);
+  return date.toLocaleDateString(undefined, options);
 }
 
 /**
@@ -87,7 +89,14 @@ function formatNumericValue(value: number, numFmt?: string): string {
   const maxFrac = Math.min(Math.max(minFrac, frac.length), 20);
 
   if (tokenFmt.includes('%')) {
-    return `${(value * 100).toFixed(minFrac)}%`;
+    const percentage = (value * 100).toFixed(maxFrac);
+    if (minFrac === maxFrac) return percentage + '%';
+    const [whole, fraction = ''] = percentage.split('.');
+    const digits = fraction.replace(/0+$/, '').padEnd(minFrac, '0');
+    return whole + (digits ? '.' + digits : '') + '%';
+  }
+  if (/^0+$/.test(fmt) && Number.isSafeInteger(value)) {
+    return (value < 0 ? '-' : '') + String(Math.abs(value)).padStart(fmt.length, '0');
   }
   if (!/[#0]/.test(tokenFmt)) return String(value);
 
@@ -118,6 +127,47 @@ function formatNumericValue(value: number, numFmt?: string): string {
   return text;
 }
 
+// ExcelJS 读取公式时将 t="str" 的空 <v/> 和缺失 <v> 都折叠成 undefined。
+// 仅在可见范围内确有无结果公式时，按工作簿关系定位原表并补回显式空串。
+async function restoreEmptyFormulaResults(workbook: ExcelJS.Workbook, buffer: ArrayBuffer): Promise<void> {
+  const missing = new Map<string, Map<string, ExcelJS.Cell>>();
+  for (const sheet of workbook.worksheets) {
+    const cells = new Map<string, ExcelJS.Cell>();
+    sheet.eachRow((row, r) => {
+      if (r > MAX_RENDER_ROWS) return;
+      row.eachCell((cell, c) => {
+        if (c <= MAX_RENDER_COLS && cell.type === ExcelJS.ValueType.Formula && cell.result == null) {
+          cells.set(cell.address, cell);
+        }
+      });
+    });
+    if (cells.size) missing.set(sheet.name, cells);
+  }
+  if (!missing.size) return;
+  const { default: JSZip } = await import('jszip');
+  const archive = await JSZip.loadAsync(buffer);
+  const parser = new DOMParser();
+  const readXml = async (path: string) => {
+    const text = await archive.file(path)?.async('string');
+    return text ? parser.parseFromString(text, 'application/xml') : null;
+  };
+  const book = await readXml('xl/workbook.xml');
+  const rels = await readXml('xl/_rels/workbook.xml.rels');
+  if (!book || !rels) return;
+  const paths = new Map(Array.from(rels.getElementsByTagNameNS('*', 'Relationship'),
+    rel => [rel.getAttribute('Id'), rel.getAttribute('Target')]));
+  for (const sheet of Array.from(book.getElementsByTagNameNS('*', 'sheet'))) {
+    const cells = missing.get(sheet.getAttribute('name') ?? '');
+    const target = paths.get(sheet.getAttribute('r:id'));
+    if (!cells || !target) continue;
+    const xml = await readXml(target.startsWith('/') ? target.slice(1) : 'xl/' + target);
+    for (const node of Array.from(xml?.querySelectorAll('c[t="str"]') ?? [])) {
+      const cell = cells.get(node.getAttribute('r') ?? '');
+      if (cell && node.querySelector('v')?.textContent === '') cell.model.result = '';
+    }
+  }
+}
+
 /** 将 ExcelJS 单元格值安全地转为字符串（应用常见 numFmt） */
 function cellToString(cell: ExcelJS.Cell): string {
   const v = cell.value;
@@ -139,10 +189,14 @@ function cellToString(cell: ExcelJS.Cell): string {
     if ('error' in v) {
       return String((v as ExcelJS.CellErrorValue).error ?? '');
     }
-    if ('result' in v) {
-      // 公式单元格：取 result（result 本身也可能是日期或错误对象）
-      const r = (v as ExcelJS.CellFormulaValue).result;
-      if (r == null) return '';
+    if ('formula' in v || 'sharedFormula' in v) {
+      // ExcelJS 的 value 副本会漏掉 0、false 和空字符串。没有缓存结果时
+      // 只展示经过下游转义的公式原文，不求值，也不把空字符串当成缺失。
+      const r = cell.result as ExcelJS.CellFormulaValue['result'];
+      if (r == null) {
+        const formula = cell.formula;
+        return formula ? '=' + formula : '';
+      }
       if (r instanceof Date) return formatDateValue(r, numFmt);
       if (typeof r === 'number') return formatNumericValue(r, numFmt);
       if (typeof r === 'boolean') return r ? 'TRUE' : 'FALSE';
@@ -165,11 +219,12 @@ function cellToString(cell: ExcelJS.Cell): string {
 }
 
 /** 值是否为数值/日期类（Excel 默认右对齐） */
-function isNumericLike(v: ExcelJS.CellValue): boolean {
+function isNumericLike(cell: ExcelJS.Cell): boolean {
+  const v = cell.value;
   if (typeof v === 'number' || v instanceof Date) return true;
   if (v && typeof v === 'object') {
-    if ('result' in v) {
-      const r = (v as ExcelJS.CellFormulaValue).result;
+    if ('formula' in v || 'sharedFormula' in v) {
+      const r = cell.result;
       return typeof r === 'number' || r instanceof Date;
     }
     // 与 cellToString 的超链接分支保持一致：text 可能是数值（reconcile 塞入原值）
@@ -560,7 +615,7 @@ function worksheetToHtml(worksheet: ExcelJS.Worksheet, sheetName: string): Sheet
         ? `${span.colspan > 1 ? ` colspan="${span.colspan}"` : ''}${span.rowspan > 1 ? ` rowspan="${span.rowspan}"` : ''}`
         : '';
       // 数值/日期默认右对齐（Excel 惯例）；样式仅对有样式的单元格输出，控制 DOM 体积
-      const classAttr = isNumericLike(cell.value) ? ' class="xlsx-num"' : '';
+      const classAttr = isNumericLike(cell) ? ' class="xlsx-num"' : '';
       const css = cellStyleToCss(cell);
       const styleAttr = css ? ` style="${css}"` : '';
       cells.push(`<td data-xlsx-cell="${columnLabel(c)}${r}"${classAttr}${spanAttr}${styleAttr}>${escaped}</td>`);
@@ -749,6 +804,8 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
         // 使用 ExcelJS 解析 XLSX
         const wb = new ExcelJS.Workbook();
         await wb.xlsx.load(normalizedBuffer);
+        if (!isMounted) return;
+        await restoreEmptyFormulaResults(wb, normalizedBuffer);
 
         if (!isMounted) return;
         const entry: CachedWorkbook = { workbook: wb, sheets: new Map() };

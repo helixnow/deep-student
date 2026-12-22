@@ -1,6 +1,6 @@
 import type { EditorInput } from '@deepseek-ai/libreoffice-kit/editor';
 import type {
-  OfficeInput, OfficePresentationControl, OfficeRect, OfficeRequest,
+  OfficeAction, OfficeInput, OfficePresentationControl, OfficeRect, OfficeRequest,
 } from '../../../../contracts/office-document.ts';
 import { AppError, CommandError } from '../../../platform/errors/api.ts';
 
@@ -112,7 +112,12 @@ export function validateOfficeRequest(value: unknown): asserts value is OfficeRe
   const request = value as OfficeRequest;
   if (request.op === 'capabilities') return fields(value, 'op');
   if (request.op === 'open' || request.op === 'convert') {
-    fields(value, 'op', 'format', 'base64');
+    if (request.op === 'open') {
+      fields(value, 'op', 'format', 'base64', 'readOnly');
+      check(value.readOnly === undefined || typeof value.readOnly === 'boolean');
+    } else {
+      fields(value, 'op', 'format', 'base64');
+    }
     check(['docx', 'xlsx', 'pptx'].includes(request.format));
     check(typeof request.base64 === 'string' && request.base64.length <= 4 * Math.ceil(MAX_DOCUMENT_BYTES / 3));
     return;
@@ -158,6 +163,18 @@ export function validateOfficeRequest(value: unknown): asserts value is OfficeRe
       break;
     default: check(false);
   }
+}
+
+/** Check the whole batch before moving a read-only selection. */
+export function requiresWritable(action: OfficeAction): boolean {
+  if (action.op === 'command') return action.command !== 'SelectAll';
+  if (action.op !== 'input') return action.op === 'snapshot';
+  return action.events.some(event => {
+    if (event.op === 'mouse') return false;
+    if (event.op !== 'key' || event.character !== 0) return true;
+    const code = event.key & 4095;
+    return !(code >= 1024 && code <= 1031) && code !== 1281 && code !== 1282;
+  });
 }
 
 export function editorInput(event: OfficeInput): EditorInput {

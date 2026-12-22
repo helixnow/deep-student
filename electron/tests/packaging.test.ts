@@ -224,6 +224,11 @@ it('ships the complete LibreOfficeKit engine on disk and keeps the Node adapter 
 
 it('keeps LibreOfficeKit notices and only the target frame-forwarding prebuild', () => {
   const kit = '@deepseek-ai/libreoffice-kit';
+  // A bare extraResources entry named LICENSE excludes that filename in
+  // *every* dependency FileSet, including the adapter's own license.
+  expect(config.extraResources).toContainEqual({
+    from: 'LICENSE', to: 'licenses/DeepStudent-AGPL-3.0.txt', filter: ['**/*'],
+  });
   for (const platform of ['darwin', 'win32', 'linux']) {
     for (const arch of ['arm64', 'x64']) {
       const include = builderFilter(packageFilter(kit, { platform, arch }));

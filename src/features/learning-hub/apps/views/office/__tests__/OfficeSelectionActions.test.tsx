@@ -3,13 +3,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SelectionTargetSessionProvider } from '@/shared/selection/SelectionTargetSessionContext';
 import { selectionAnchor } from '@/dstu/selectionAnchor';
+import { resolveCardSource } from '@/features/flashcards/cardSource';
 import { OfficeSelectionActions, type OfficeSelectionActionsProps } from '../OfficeSelectionActions';
 import { officeSelectionNote, officeSelectionSource } from '../officeSelectionSource';
 
-const { ask, cards, save, invoke, apply } = vi.hoisted(() => ({
-  ask: vi.fn(), cards: vi.fn(), save: vi.fn(), invoke: vi.fn(), apply: vi.fn(),
+const { ask, cards, save, invoke, apply, copy } = vi.hoisted(() => ({
+  ask: vi.fn(), cards: vi.fn(), save: vi.fn(), invoke: vi.fn(), apply: vi.fn(), copy: vi.fn(),
 }));
 
+vi.mock('@/utils/clipboardUtils', () => ({ copyTextToClipboard: copy }));
 vi.mock('@tauri-apps/api/core', async original => ({
   ...(await original<typeof import('@tauri-apps/api/core')>()), invoke,
 }));
@@ -44,7 +46,8 @@ function mockReply(value: unknown) {
   invoke.mockImplementation(async command => command === 'handout_llm_complete' ? JSON.stringify(value) : undefined);
 }
 beforeEach(() => {
-  for (const mock of [ask, cards, save, invoke, apply]) mock.mockReset();
+  for (const mock of [ask, cards, save, invoke, apply, copy]) mock.mockReset();
+  copy.mockResolvedValue(true);
   ask.mockResolvedValue({ success: true });
   cards.mockResolvedValue({ ok: true });
   apply.mockResolvedValue(undefined);
@@ -52,6 +55,90 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('Office selection actions', () => {
+  it('ignores a dismissed native read even after another selection has opened', async () => {
+    const first = Promise.withResolvers<{ selection: string; version: number }>();
+    const read = vi.fn().mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce({ selection: base.selection, version: 4 });
+    open({ selectionAfterInput: read, version: 4 });
+    expect(screen.getByRole('status')).toHaveTextContent('reading');
+    action('actions');
+    action('actions');
+    expect(await screen.findByText(base.selection)).toBeVisible();
+    await act(async () => { first.resolve({ selection: 'Old text', version: 3 }); });
+    expect(screen.queryByText('Old text')).toBeNull();
+    action('copy');
+    await waitFor(() => expect(copy).toHaveBeenCalledExactlyOnceWith(base.selection));
+  });
+
+  it('retries the native selection in place after a failed read', async () => {
+    const read = vi.fn().mockRejectedValueOnce(new Error('Native editor busy'))
+      .mockResolvedValueOnce({ selection: base.selection, version: 5 });
+    open({ selectionAfterInput: read, version: 5 });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Native editor busy');
+    expect(screen.queryByRole('button', { name: 'ask' })).toBeNull();
+    action('retry');
+    expect(await screen.findByText(base.selection)).toBeVisible();
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+  });
+
+  it('preserves tabs when copying and shows failures without replacing the selection', async () => {
+    const selection = 'A\tB\r\n1\t2\r\n';
+    copy.mockRejectedValueOnce(new Error('Clipboard unavailable'));
+    open({ readOnly: true, selection, format: 'xlsx' });
+    action('copy');
+    expect(await screen.findByRole('alert')).toHaveTextContent('copyFailed');
+    action('copy');
+    expect(await screen.findByRole('button', { name: 'copied' })).toBeEnabled();
+    expect(copy).toHaveBeenLastCalledWith(selection);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('keeps the instruction after a failed model call and can copy the corrected result without applying it', async () => {
+    const source = 'Name\tValue\r\nOld\t24\r\n';
+    const replacement = 'Item\tValue\nNew\t24';
+    invoke.mockImplementation(async command => {
+      if (command === 'handout_llm_complete') throw new Error('Model unavailable');
+    });
+    open({ format: 'xlsx', selection: source });
+    preview('Rename headings');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Model unavailable');
+    expect(screen.getByRole('textbox')).toHaveValue('Rename headings');
+    invoke.mockImplementation(async command => command === 'handout_llm_complete'
+      ? '```json\n' + JSON.stringify({ replacement }) + '\n```' : undefined);
+    action('preview');
+    await screen.findByTestId('office-rewrite-review');
+    action('copyResult');
+    await waitFor(() => expect(copy).toHaveBeenCalledExactlyOnceWith(replacement));
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('allows a user to retry an unsuccessful attachment or card task without closing the panel', async () => {
+    ask.mockResolvedValueOnce({ success: false, error: 'Session closed' });
+    cards.mockResolvedValueOnce({ ok: false, reason: 'too_short' });
+    open();
+    action('ask');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Session closed');
+    action('cards');
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('tooShort'));
+    expect(screen.getByRole('button', { name: 'note' })).toBeEnabled();
+  });
+
+  it('does not display a late model response after a version change or a read-only switch', async () => {
+    const pending = Promise.withResolvers<string>();
+    invoke.mockImplementation(async command => command === 'handout_llm_complete' ? pending.promise : undefined);
+    const view = open({ version: 6 });
+    preview();
+    const requestId = invoke.mock.calls[0][1].requestId;
+    view.rerender(<SelectionTargetSessionProvider value="origin">
+      <OfficeSelectionActions {...base} readOnly version={7} />
+    </SelectionTargetSessionProvider>);
+    expect(invoke).toHaveBeenCalledWith('handout_cancel', { requestId });
+    await act(async () => { pending.resolve('{"replacement":"unrelated"}'); });
+    expect(screen.queryByText('unrelated')).toBeNull();
+    expect(screen.getByRole('button', { name: 'note' })).toBeDisabled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it('waits for the last drag reply before freezing a passage for study actions', async () => {
     let finish!: (passage: { selection: string; version: number }) => void;
     const selectionAfterInput = () => new Promise<{ selection: string; version: number }>(resolve => { finish = resolve; });
@@ -121,8 +208,16 @@ describe('Office selection actions', () => {
     action('cards');
     await waitFor(() => expect(cards).toHaveBeenCalledWith(expect.objectContaining({
       selectedText: base.selection,
-      sourceRef: { kind: 'resource', id: base.resourceId, title: base.fileName, quote: base.selection },
+      sourceRef: {
+        kind: 'resource', id: base.resourceId, title: base.fileName, quote: base.selection,
+        anchorUri: officeSelectionSource(base).anchorUri,
+      },
     })));
+    const origin = officeSelectionNote(base).origin;
+    expect(resolveCardSource({ sourceRef: cards.mock.calls[0][0].sourceRef })).toEqual({
+      kind: 'anchor', anchorUri: origin?.kind === 'resource' ? origin.anchorUri : undefined,
+      locatorLabel: base.partName,
+    });
     expect(invoke).not.toHaveBeenCalled();
   });
 

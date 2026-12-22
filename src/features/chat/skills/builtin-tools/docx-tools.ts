@@ -64,7 +64,12 @@ export const docxToolsSkill: SkillDefinition = {
 
 ## docx_create spec 格式说明
 
-spec 是一个 JSON 对象，包含 title（可选）和 blocks 数组：
+生成前按原始数据逐列核对表头、单位和数值，逐项复算比较、合计与占比，再据此写标题、摘要和正文。生成后用原始数据复核每句结论，发现不符就更正文稿并重新生成。
+
+spec 是一个 JSON 对象，包含可选的 title 和 blocks 数组。title 会直接排成文档标题，首个 heading 从正文小节开始，避免重复主标题。
+表格的 headers 放表头，rows 只放数据。已有表头包含在 rows 首行时可省略 headers。
+修正默认学习资源（vfs）中的文件时，重新调用 docx_create 保存新版本，仅传修正后的 spec、file_name 和可选 folder_id。
+root_id、relative_path、overwrite_policy 和 expected_sha256 仅用于已授权的 workspace，写入 vfs 时全部省略。
 \`\`\`json
 {
   "title": "文档标题",
@@ -72,7 +77,7 @@ spec 是一个 JSON 对象，包含 title（可选）和 blocks 数组：
     { "type": "heading", "level": 1, "text": "一级标题" },
     { "type": "heading", "level": 2, "text": "二级标题" },
     { "type": "paragraph", "text": "正文内容", "bold": false, "italic": false, "alignment": "left" },
-    { "type": "table", "rows": [["表头1","表头2"],["数据1","数据2"]] },
+    { "type": "table", "headers": ["表头1","表头2"], "rows": [["数据1",0],["数据2",48]] },
     { "type": "list", "ordered": true, "items": ["第一项","第二项","第三项"] },
     { "type": "list", "ordered": false, "items": ["无序项1","无序项2"] },
     { "type": "code", "text": "代码内容" },
@@ -84,7 +89,7 @@ spec 是一个 JSON 对象，包含 title（可选）和 blocks 数组：
 支持的 block 类型：
 - **heading**: 标题（level 1-6）
 - **paragraph**: 段落（支持 bold/italic/alignment）
-- **table**: 表格（rows 是二维数组，单元格支持字符串、数字、布尔值，null 留空）
+- **table**: 表格（可选 headers 是一维表头数组，rows 是二维数据数组，单元格支持字符串、数字、布尔值，null 留空）
 - **list**: 列表（ordered=true 有序，false 无序）
 - **code**: 代码块（等宽字体）
 - **pagebreak**: 分页符
@@ -197,16 +202,18 @@ alignment 可选值：left / center / right / justify
       name: 'builtin-docx_create',
       description:
         '从 JSON spec 生成格式化 DOCX（标题 6 级、段落粗体/斜体/对齐、表格、列表、代码块、分页符），默认存学习资源，也可写入已授权 workspace。' +
-        '返回 TaskObjectHandle。workspace 输出附带可撤销的 mutation receipt/change set。' +
-        '先读 layout_review 的实际抽样范围、缺失字体和发现的问题。如有随附渲染图，核对首页标题、换行、表格内容和分页。' +
-        '只按实际看到的问题修正原 spec 并重新生成，交付最终文件。未附图或未检查的部分不可声称已目检。',
+        '返回 TaskObjectHandle。spec.title 已排成主标题，首个 heading 从正文小节开始。表格用 headers 放表头，rows 只放数据。' +
+        '修正默认 vfs 文件时重新生成一份，只传 spec、file_name 和可选 folder_id。root_id、relative_path、overwrite_policy、expected_sha256 仅适用于 workspace。' +
+        '生成前按原始数据逐列核对数值与单位，逐项复算比较、合计及占比，再写结论。生成后回查各列原值，逐句核对标题和正文的判断，尤其核对大小方向。' +
+        '读取 layout_review 的抽样范围、缺失字体和问题。有图时检查首页标题、换行和表格。发现矛盾时以原始数据纠正 spec 并重新生成。' +
+        '交付时分别说明各列数值与结论、实际目检的页码。未见图片不得声称目检，版面报告不能证明内容正确。',
       inputSchema: {
         type: 'object',
         properties: {
           spec: {
             type: 'object',
             description:
-              '文档规格 JSON：title（可选）+ blocks 数组，block 类型 heading/paragraph/table/list/code/pagebreak。',
+              'title 可选，已有 title 时不要在首个 heading 重复主标题。blocks 支持 heading/paragraph/table/list/code/pagebreak。table 示例 {"type":"table","headers":["航班","人数"],"rows":[["FW05",35],["FW06",0]]}。',
           },
           file_name: {
             type: 'string',

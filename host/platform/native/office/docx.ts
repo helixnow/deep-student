@@ -1,5 +1,5 @@
 import {
-  AlignmentType, Document, ExternalHyperlink, ImageRun, LineRuleType, Math as DocxMath, Packer, PageBreak, Paragraph,
+  AlignmentType, BorderStyle, Document, ExternalHyperlink, ImageRun, LineRuleType, Math as DocxMath, Packer, PageBreak, Paragraph,
   Table, TableCell, TableRow, TextRun, WidthType, type IParagraphOptions, type IRunOptions,
 } from 'docx';
 import { rustTrim } from '../../util/portable.ts';
@@ -16,6 +16,10 @@ const str = (value: unknown): string => typeof value === 'string' ? value : '';
 const array = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const fonts = (cn: string): IRunOptions['font'] => ({ ascii: 'Times New Roman', hAnsi: 'Times New Roman', eastAsia: cn, cs: 'Times New Roman' });
 const exact = { line: 560, lineRule: LineRuleType.EXACT };
+const reportInk = '192D43';
+const reportHeading = '305570';
+const reportRule = { style: BorderStyle.SINGLE, size: 4, color: 'B6C5D1' };
+const noRule = { style: BorderStyle.NONE, size: 0 };
 const headingLevel = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 1;
 
 const MAX_DOCX_IMAGE_BYTES = 50 * 1024 * 1024;
@@ -249,10 +253,16 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
   const spec = object(value);
   const handout = spec.template === 'handout' || spec.template === 'official';
   const children: Array<Paragraph | Table> = [];
+  const reportText = (text: string, run: IRunOptions = {}, alignment?: IParagraphOptions['alignment']) =>
+    paragraph(text, { size: 24, color: reportInk, ...run }, {
+      alignment,
+      spacing: { line: 336, lineRule: LineRuleType.AUTO, before: children.at(-1) instanceof Table ? 240 : 0, after: 180 },
+    });
   const title = handout ? rustTrim(str(spec.title)) : str(spec.title);
   if (handout ? title !== '' : typeof spec.title === 'string') {
-    children.push(paragraph(title, handout ? { size: 44, bold: true, font: fonts('宋体') } : { size: 48, bold: true },
-      handout ? { style: 'Title', alignment: AlignmentType.CENTER, spacing: { before: 240, after: 480 } } : { style: 'Heading1' }));
+    children.push(paragraph(title, handout ? { size: 44, bold: true, font: fonts('宋体') } : { size: 52, bold: true, color: reportInk },
+      handout ? { style: 'Title', alignment: AlignmentType.CENTER, spacing: { before: 240, after: 480 } }
+        : { style: 'Title', keepNext: true, spacing: { before: 0, after: 320 } }));
   }
   if (handout) for (const key of ['subtitle', 'date']) {
     const line = rustTrim(str(spec[key]));
@@ -262,10 +272,11 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
     const block = object(raw), content = str(block.text);
     switch (block.type) {
       case 'heading': {
-        const level = headingLevel(block.level);
+        const level = Math.min(6, Math.max(1, headingLevel(block.level)));
         children.push(handout ? body(content, level <= 1 ? '黑体' : level === 2 ? '楷体' : '仿宋', level > 2, {
-          style: `Heading${Math.min(6, Math.max(1, level))}`, keepNext: true, alignment: AlignmentType.LEFT,
-        }) : paragraph(content, { bold: true, size: [24, 48, 36, 32, 28][level] ?? 24 }, { style: `Heading${Math.min(6, level)}` }));
+          style: `Heading${level}`, keepNext: true, alignment: AlignmentType.LEFT,
+        }) : paragraph(content, { bold: true, color: reportHeading, size: [34, 30, 28, 26, 24, 24][level - 1] },
+          { style: `Heading${level}`, keepNext: true, spacing: { before: 280, after: 140 } }));
         break;
       }
       case 'paragraph': {
@@ -274,7 +285,7 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
         else {
           const alignment = block.alignment === undefined ? undefined : ({ center: AlignmentType.CENTER, right: AlignmentType.RIGHT,
             both: AlignmentType.BOTH, justify: AlignmentType.BOTH }[str(block.alignment)] ?? AlignmentType.LEFT);
-          children.push(paragraph(content, { size: 24, bold: block.bold === true, italics: block.italic === true }, { alignment }));
+          children.push(reportText(content, { bold: block.bold === true, italics: block.italic === true }, alignment));
         }
         break;
       }
@@ -283,19 +294,31 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
       case 'table': {
         const caption = rustTrim(str(block.caption));
         if (handout && caption !== '') children.push(centered(caption, '黑体', 24, true));
-        const rows = array(block.rows).map((row, i) => {
-          const header = handout && block.header === true && i === 0;
+        const headers = array(block.headers);
+        const data = array(block.rows);
+        const first = array(data[0]);
+        const hasHeaders = headers.length > 0;
+        const repeated = hasHeaders && first.length === headers.length
+          && headers.every((value, column) => value === first[column]);
+        const rows = (hasHeaders && !repeated ? [headers, ...data] : data).map((row, i) => {
+          const header = i === 0 && (hasHeaders || (handout && block.header === true));
           const cells = array(row).map(cell => new TableCell({ children: [paragraph(tableCellText(cell), handout
-            ? { size: 21, font: fonts(header ? '黑体' : '仿宋'), bold: header } : { size: 24 },
-          { ...(header ? { alignment: AlignmentType.CENTER } : {}) })] }));
+            ? { size: 21, font: fonts(header ? '黑体' : '仿宋'), bold: header }
+            : { size: 24, bold: header, color: header ? reportHeading : reportInk },
+          { ...(header && handout ? { alignment: AlignmentType.CENTER } : {}) })] }));
           return cells.length === 0 && handout ? null : new TableRow({ children: cells });
         }).filter((row): row is TableRow => row !== null);
-        children.push(new Table({ rows, ...(handout ? { width: { size: 8845, type: WidthType.DXA } } : {}) }));
+        children.push(new Table({ rows, ...(handout ? { width: { size: 8845, type: WidthType.DXA } } : {
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          margins: { top: 104, bottom: 104, left: 108, right: 108 },
+          borders: { top: reportRule, bottom: reportRule, insideHorizontal: reportRule,
+            left: noRule, right: noRule, insideVertical: noRule },
+        }) }));
         break;
       }
       case 'list': array(block.items).forEach((item, index) => {
         const line = `${block.ordered === true ? `${index + 1}. ` : handout ? '● ' : '• '}${str(item)}`;
-        children.push(handout ? body(line) : paragraph(line, { size: 24 }));
+        children.push(handout ? body(line) : reportText(line));
       }); break;
       case 'code': {
         const lines = handout ? content.split(/\r?\n/u) : [content];
@@ -306,7 +329,7 @@ export async function generateDocx(value: unknown, image: DocxImage): Promise<Ui
         break;
       }
       case 'pagebreak': children.push(new Paragraph({ children: [new PageBreak()] })); break;
-      default: if (handout ? content !== '' : typeof block.text === 'string') children.push(handout ? body(content) : paragraph(content, { size: 24 }));
+      default: if (handout ? content !== '' : typeof block.text === 'string') children.push(handout ? body(content) : reportText(content));
     }
   }
   const document = new Document({
