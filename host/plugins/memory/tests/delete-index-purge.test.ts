@@ -1,9 +1,4 @@
-/**
- * Rust `MemoryService::delete_with_source` (service.rs:3416-3484) through the
- * real L10/L11/L12 owners: direct Lance delete warns only, the L11 purge runs
- * independently, then disabled state, incoming `_ref` cleanup, the success
- * info, and finally the audit row.
- */
+/** Real Notes, VFS and index owners. SQLite commits before optional Lance cleanup. */
 import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -156,8 +151,7 @@ describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)
       `[Memory] Failed to delete lance index for ${target.resourceId} (will rely on disabled state): `));
     expect(lanceWarn).toBeGreaterThanOrEqual(0);
     expect(deleteLogs[lanceWarn]!.message).toContain('vector engine offline');
-    // The warn fires before the purge and disabled marker ran.
-    expect(deleteLogs[lanceWarn]!.indexState).not.toBe('disabled');
+    expect(deleteLogs[lanceWarn]!.indexState).toBe('disabled');
     expect(deleteLogs.some(entry => entry.message.startsWith('[Memory] Failed to purge index artifacts'))).toBe(false);
     const refInfo = deleteLogs.findIndex(entry => entry.level === 'info'
       && entry.message === `[Memory] Removed dangling _ref tags pointing to ${target.noteId} from 1 notes`);
@@ -198,38 +192,56 @@ describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)
       [target.noteId])).toBe(1);
   });
 
-  it('delete_with_source: purge failure only warns; disabled, ref cleanup, info and audit still follow', async () => {
+  it('rolls back soft deletion, memberships and index changes if queue insertion fails', async () => {
     const fx = await setup(undefined);
     const target = await writeIndexedNote(fx, 'Purge fails', 'lance-row-purge');
-    const seeded = counts(fx.db, target.resourceId, 'lance-row-purge');
-    expect(seeded).toMatchObject({ segments: 1, orphanSegments: 1 });
-    fx.db.exec('ALTER TABLE __lance_orphan_queue RENAME TO __lance_orphan_queue_moved');
-    fx.watch.db = fx.db;
-    fx.watch.noteId = target.noteId;
-    fx.watch.resourceId = target.resourceId;
-    const before = fx.logs.length;
-    await expect(fx.host.invoke('memory_delete', { noteId: target.noteId })).resolves.toBeNull();
+    const before = counts(fx.db, target.resourceId, 'lance-row-purge');
+    const state = () => fx.db.pluck('SELECT index_state FROM resources WHERE id=?1', [target.resourceId]);
+    const previous = state();
+    fx.db.exec(`CREATE TRIGGER fail_orphan BEFORE INSERT ON __lance_orphan_queue
+      BEGIN SELECT RAISE(ABORT, 'orphan queue offline'); END`);
+    await expect(fx.host.invoke('memory_delete', { noteId: target.noteId })).rejects.toThrow('orphan queue offline');
+    expect(await fx.host.invoke('memory_read', { noteId: target.noteId })).toMatchObject({ title: 'Purge fails' });
+    expect(counts(fx.db, target.resourceId, 'lance-row-purge')).toEqual(before);
+    expect(state()).toBe(previous);
+    expect(fx.db.pluck("SELECT COUNT(*) FROM memory_audit_log WHERE note_id=?1 AND operation='delete' AND success=1",
+      [target.noteId])).toBe(0);
+  });
 
-    expect(fx.db.pluck<string>('SELECT deleted_at FROM notes WHERE id = ?1', [target.noteId])).toBeTruthy();
-    // The purge statement failed before deleting units, so the artifacts stay for the drain/sweeper.
-    expect(fx.db.pluck<number>('SELECT COUNT(*) FROM vfs_index_units WHERE resource_id = ?1',
-      [target.resourceId])).toBe(seeded.units);
-    expect(fx.db.pluck<number>('SELECT COUNT(*) FROM vfs_index_segments WHERE lance_row_id = ?1',
-      ['lance-row-purge'])).toBe(1);
-    expect(fx.db.pluck<string>('SELECT index_state FROM resources WHERE id = ?1', [target.resourceId]))
-      .toBe('disabled');
-    const deleteLogs = memoryLogs(fx.logs.slice(before));
-    const purgeWarn = deleteLogs.findIndex(entry => entry.level === 'warn' && entry.message.startsWith(
-      `[Memory] Failed to purge index artifacts for ${target.resourceId}: `));
-    expect(purgeWarn).toBeGreaterThanOrEqual(0);
-    expect(deleteLogs[purgeWarn]!.message).toContain('__lance_orphan_queue');
-    expect(deleteLogs[purgeWarn]!.indexState).not.toBe('disabled');
-    const deletedInfo = deleteLogs.findIndex(entry => entry.level === 'info'
-      && entry.message === `[Memory] Deleted note: ${target.noteId}`);
-    expect(deletedInfo).toBeGreaterThan(purgeWarn);
-    expect(deleteLogs[deletedInfo]!.deleteAudits).toBe(0);
-    expect(fx.db.pluck<number>(
-      "SELECT COUNT(*) FROM memory_audit_log WHERE note_id = ?1 AND operation = 'delete'",
-      [target.noteId])).toBe(1);
+  it('retains shared units and vectors until the last live note is deleted', async () => {
+    const connect = vi.fn(async () => { throw new Error('offline'); });
+    const fx = await setup({ connect });
+    const target = await writeIndexedNote(fx, 'Shared', 'row-shared');
+    const svc = fx.host.ctx.memory as unknown as MemoryServiceImpl;
+    const peer = svc.write(null, 'Other owner', 'Shared body', 'create');
+    fx.db.run('UPDATE notes SET resource_id=?1 WHERE id=?2', [target.resourceId, peer.noteId]);
+    fx.db.run("UPDATE resources SET index_state='indexed' WHERE id=?1", [target.resourceId]);
+    const before = counts(fx.db, target.resourceId, 'row-shared');
+    connect.mockClear();
+    await fx.host.invoke('memory_delete', { noteId: target.noteId });
+    expect(connect).not.toHaveBeenCalled();
+    expect(counts(fx.db, target.resourceId, 'row-shared')).toEqual(before);
+    expect(fx.db.pluck('SELECT index_state FROM resources WHERE id=?1', [target.resourceId])).toBe('indexed');
+    expect(await fx.host.invoke('memory_read', { noteId: peer.noteId })).toMatchObject({ content: 'Shared body' });
+    await fx.host.invoke('memory_delete', { noteId: peer.noteId });
+    expect(connect).toHaveBeenCalled();
+    expect(counts(fx.db, target.resourceId, 'row-shared')).toMatchObject({
+      units: 0, queued: { resource_id: target.resourceId },
+    });
+  });
+
+  it('commits pending with the update and rolls back if pending cannot be recorded', async () => {
+    const fx = await setup(undefined);
+    const svc = fx.host.ctx.memory as unknown as MemoryServiceImpl;
+    const note = svc.write(null, 'Original', 'before', 'create');
+    fx.db.run("UPDATE resources SET index_state='indexed' WHERE id=?1", [note.resourceId]);
+    fx.db.exec(`CREATE TRIGGER fail_pending BEFORE UPDATE OF index_state ON resources
+      WHEN NEW.index_state='pending' BEGIN SELECT RAISE(ABORT, 'pending failed'); END`);
+    expect(() => svc.updateById(note.noteId, 'Failed', null)).toThrow('pending failed');
+    expect(svc.read(note.noteId)?.title).toBe('Original');
+    fx.db.exec('DROP TRIGGER fail_pending');
+    const updated = svc.updateById(note.noteId, 'Updated', 'after');
+    expect(fx.db.pluck('SELECT index_state FROM resources WHERE id=?1', [updated.resourceId])).toBe('pending');
+    expect(svc.read(note.noteId)).toMatchObject({ title: 'Updated', content: 'after' });
   });
 });

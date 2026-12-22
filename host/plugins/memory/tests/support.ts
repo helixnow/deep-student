@@ -532,13 +532,8 @@ export function createReposDouble(): VfsReposService {
     indexStates: indexStatesDouble(),
     todos: todosDouble(),
     studySpaces: new StudySpaceRepo(),
-    // Not exercised by the ordinary memory unit fixture; atomic DELETE replacement is
-    // verified with the real L11 owner in note-content-owner.test.ts, not a purge clone.
-    embeddingUnits: {
-      purgeIndexArtifactsByResource: () => {
-        throw new Error('vfs-repos double: purgeIndexArtifactsByResource is not implemented');
-      },
-    },
+    // This double has no Lance rows. Real queue writes use the owners in delete-index-purge.test.ts.
+    embeddingUnits: { purgeIndexArtifactsByResource: () => 0 },
   } as unknown as VfsReposService;
 }
 

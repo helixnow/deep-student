@@ -15,7 +15,7 @@ import type {
 import type { MemoryVfsDependencies, VfsNote } from '../repository/vfs.ts';
 import {
   addItemToFolder, createNote, deleteNoteWithFolderItem, findNoteByTitle, getNote,
-  getNoteContent, listFoldersByParent, moveItemToFolder, nextUpdatedAt, removeIncomingRefs,
+  getNoteContent, hasLiveNoteReference, listFoldersByParent, moveItemToFolder, nextUpdatedAt, removeIncomingRefs,
   updateNote,
 } from '../repository/vfs.ts';
 import {
@@ -189,11 +189,13 @@ export class MemoryWriteStore {
     }
     const mutate = () => {
       this.host.ensureNoteWritable(noteId);
-      return updateNote(this.host.deps, this.host.db, noteId, {
+      const updated = updateNote(this.host.deps, this.host.db, noteId, {
         ...(title === null ? {} : { title }),
         ...(content === null ? {} : { content }),
         expectedUpdatedAt: note.updatedAt,
       });
+      markPending(this.host.deps, this.host.db, updated.resourceId);
+      return updated;
     };
     const updated = this.host.inOuterTransaction()
       ? mutate()
@@ -201,45 +203,45 @@ export class MemoryWriteStore {
           tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, mutate),
           { behavior: 'immediate' },
         );
-    this.host.markPendingBestEffort(updated.resourceId);
     this.host.audit({ source, operation: 'update', success: true, noteId: note.id, title,
       contentPreview: content, event: 'UPDATE', sessionId, durationMs: elapsedMs(startedAt) });
     return { noteId: note.id, isNew: false, resourceId: updated.resourceId };
   }
 
+  /** Only the last live owner may retire the resource. Queue insertion is
+   * mandatory: if it fails, the surrounding transaction restores the note. */
+  private deleteInTransaction(note: VfsNote): boolean {
+    const { db, deps } = this.host;
+    deleteNoteWithFolderItem(deps, db, note.id);
+    if (hasLiveNoteReference(db, note.resourceId)) return false;
+    deps.repos.embeddingUnits.purgeIndexArtifactsByResource(db, note.resourceId);
+    markDisabled(deps, db, note.resourceId, 'note deleted');
+    return true;
+  }
+
   async delete(noteId: string, source: SmartWriteSource | 'semantic_dedup' = 'handler',
     sessionId: string | null = null): Promise<void> {
     const startedAt = performance.now();
-    const note = this.host.ensureNoteWritable(noteId);
     const performDelete = () => {
-      this.host.ensureNoteWritable(noteId);
-      deleteNoteWithFolderItem(this.host.deps, this.host.db, noteId);
+      const note = this.host.ensureNoteWritable(noteId);
+      return { note, retired: this.deleteInTransaction(note) };
     };
-    if (this.host.inOuterTransaction()) {
-      performDelete();
-    } else {
-      this.host.vfsDatabase.transaction(
-        tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, performDelete),
-        { behavior: 'immediate' },
-      );
-    }
-    // Rust deletes the main storage first, then the index side, so a vector
-    // failure cannot strand a note whose vectors were already gone.
-    const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
-    if (index === undefined) {
-      this.host.warn('[Memory] vfsIndex is not available; deleted note index cleanup skipped');
-    } else {
+    const { note, retired } = this.host.inOuterTransaction()
+      ? performDelete()
+      : this.host.vfsDatabase.transaction(
+          tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, performDelete),
+          { behavior: 'immediate' },
+        );
+    // An outer transaction can still roll back. Leave its rows to the durable queue.
+    if (retired && !this.host.inOuterTransaction() && !this.host.db.inTransaction) {
       try {
+        const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
+        if (!index) throw new Error('vfsIndex is not available');
         await index.lance.deleteByResource('text', note.resourceId);
       } catch (error) {
         this.host.warn(`[Memory] Failed to delete lance index for ${note.resourceId} (will rely on disabled state): ${errorText(error)}`);
       }
     }
-    // Rust service.rs:3438: purge runs even when the direct Lance delete failed;
-    // queued lance_row_ids let the orphan drain clean the vectors later.
-    try { this.host.deps.repos.embeddingUnits.purgeIndexArtifactsByResource(this.host.db, note.resourceId); }
-    catch (error) { this.host.warn(`[Memory] Failed to purge index artifacts for ${note.resourceId}: ${errorText(error)}`); }
-    this.host.markDisabledBestEffort(note.resourceId, 'note deleted');
     try { removeIncomingRefs(this.host.deps, this.host.db, noteId, message => this.host.info(message)); }
     catch (error) { this.host.warn(`[Memory] Failed to clean incoming _ref tags for ${noteId}: ${errorText(error)}`); }
     this.host.info(`[Memory] Deleted note: ${noteId}`);
@@ -644,10 +646,7 @@ export class MemoryWriteStore {
       if (add) return create(decision.reason);
       const note = verifyCandidate(this.host, target!, version!);
       if (decision.event === 'DELETE') {
-        removed = note.resourceId;
-        deleteNoteWithFolderItem(this.host.deps, this.host.db, note.id);
-        this.host.deps.repos.embeddingUnits.purgeIndexArtifactsByResource(this.host.db, note.resourceId);
-        markDisabled(this.host.deps, this.host.db, note.resourceId, 'note deleted');
+        if (this.deleteInTransaction(note)) removed = note.resourceId;
         return create(decision.reason);
       }
       const prior = getNoteContent(this.host.deps, this.host.db, note.id);
@@ -672,7 +671,7 @@ export class MemoryWriteStore {
       return { noteId: updated.id, resourceId: updated.resourceId, isNew: false, event: decision.event,
         confidence: decision.confidence, reason: decision.reason, downgraded: false };
     });
-    if (removed !== undefined) {
+    if (removed !== undefined && removed !== output.resourceId && !this.host.inOuterTransaction() && !this.host.db.inTransaction) {
       try {
         const index = ctxGet(this.host.hostContext, 'vfsIndex') as VfsIndexService | undefined;
         if (!index) throw new Error('vfsIndex is not available');
