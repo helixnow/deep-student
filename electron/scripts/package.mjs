@@ -186,7 +186,8 @@ if (!flags.has('--skip-verify')) {
   // Validate the resulting archive, not just the configured include patterns.
   const adapter = '@deepseek-ai/libreoffice-kit';
   for (const file of ['LICENSE', 'NOTICE', 'frame-forwarding/LICENSE', 'frame-forwarding/src/win-delay-load.LICENSE']) {
-    const packaged = extractFile(archive, `node_modules/${adapter}/${file}`);
+    // @electron/asar's Filesystem.searchNodeFromDirectory splits only on path.sep (`\` on win32).
+    const packaged = extractFile(archive, join('node_modules', ...adapter.split('/'), ...file.split('/')));
     if (!packaged.equals(readFileSync(join(closure.get(adapter), file)))) {
       throw new Error(`Packaged LibreOfficeKit notice differs from the installed file: ${file}`);
     }

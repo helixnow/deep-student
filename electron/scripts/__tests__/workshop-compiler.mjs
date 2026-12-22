@@ -26,9 +26,9 @@ const sourcePaths = [...git('ls-tree', '-r', '--name-only', sourceSha, 'host/plu
 const asar = require('@electron/asar');
 for (const file of sourcePaths) {
   const expected = spawnSync('git', ['show', `${sourceSha}:${file}`], { cwd: checkout });
-  if (expected.status !== 0 || !asar.extractFile(archive, file).equals(expected.stdout)) throw new Error(`Packaged source does not match ${sourceSha}: ${file}`);
+  if (expected.status !== 0 || !asar.extractFile(archive, join(...file.split('/'))).equals(expected.stdout)) throw new Error(`Packaged source does not match ${sourceSha}: ${file}`);
 }
-const bundledVersion = JSON.parse(asar.extractFile(archive, 'electron/.build/version.json').toString());
+const bundledVersion = JSON.parse(asar.extractFile(archive, join('electron', '.build', 'version.json')).toString());
 if (bundledVersion.gitRevision !== sourceSha) throw new Error(`Packaged build SHA ${bundledVersion.gitRevision} differs from ${sourceSha}`);
 const result = join(root, 'result.json');
 const probe = join(root, 'probe.mjs');

@@ -75,6 +75,6 @@ export function isolatedEnv(root, extra = {}) {
 /** 读包内应用文件：`Resources/app.asar`（asar 打包）或 `Resources/app/`。 */
 export function readAppFile(contentsDir, file) {
   const archive = join(contentsDir, 'Resources', 'app.asar');
-  if (existsSync(archive)) return require('@electron/asar').extractFile(archive, file).toString('utf8');
+  if (existsSync(archive)) return require('@electron/asar').extractFile(archive, join(...file.split('/'))).toString('utf8');
   return readFileSync(join(contentsDir, 'Resources', 'app', ...file.split('/')), 'utf8');
 }
