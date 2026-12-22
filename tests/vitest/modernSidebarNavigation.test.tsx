@@ -127,7 +127,8 @@ vi.mock('@/components/UnifiedNotification', () => ({
 
 // ModernSidebar 为瘦身构建改为深路径 import（绕开 barrel），
 // mock 必须打在同一个模块路径上才生效
-vi.mock('@/command-palette/CommandPaletteProvider', () => ({
+vi.mock('@/command-palette/CommandPaletteProvider', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/command-palette/CommandPaletteProvider')>(),
   useCommandPalette: () => ({
     openSessionSearch: openSessionSearchMock,
   }),
@@ -499,12 +500,13 @@ describe('ModernSidebar shell navigation', () => {
     expect(sidebarSource).toContain('function isFinePointerDesktopSurface(): boolean');
     expect(sidebarSource).toContain("window.matchMedia('(pointer: fine)').matches");
     expect(sidebarSource).toContain('() => isMacOS() && !isMobilePlatform() && isFinePointerDesktopSurface()');
-    expect(sidebarSource).toContain("formatShortcut('mod+n')");
+    expect(sidebarSource).toContain("useCommandShortcut('chat.new-session')");
+    expect(sidebarSource).toContain('<NewSessionShortcutHint shortcut={newSessionShortcutLabel} />');
     expect(sidebarSource).toContain("className={isNewSessionAction ? 'group/new-session-action' : undefined}");
     expect(sidebarSource).toContain('group-hover/new-session-action:opacity-100');
     expect(sidebarSource).toContain('group-focus-visible/new-session-action:opacity-100');
     expect(sidebarSource).toContain('lg:inline-flex');
-    expect(sidebarSource).toContain('rightSlot={isNewSessionAction && shouldShowMacDesktopNewSessionShortcut ? (');
+    expect(sidebarSource).toContain('rightSlot={isNewSessionAction && shouldShowMacDesktopNewSessionShortcut && newSessionShortcutLabel ? (');
   });
 
   it('falls back to the default chat label when the current session title is unavailable', async () => {

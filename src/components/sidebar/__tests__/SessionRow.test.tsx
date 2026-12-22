@@ -36,7 +36,8 @@ vi.mock('@/features/chat/core/session/sessionPrefetch', () => ({
   beginSessionHoverPrefetch: beginPrefetch,
   cancelSessionHoverPrefetch: cancelPrefetch,
 }));
-vi.mock('@/command-palette/CommandPaletteProvider', () => ({
+vi.mock('@/command-palette/CommandPaletteProvider', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/command-palette/CommandPaletteProvider')>(),
   useCommandPalette: () => ({ openSessionSearch: () => undefined }),
 }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));

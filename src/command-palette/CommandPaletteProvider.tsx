@@ -17,6 +17,7 @@ import React, {
   useEffect,
   useLayoutEffect,
   useRef,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -478,6 +479,26 @@ export function CommandPaletteProvider({
 }
 
 // ==================== Hook ====================
+
+function subscribeCommandShortcut(onChange: () => void) {
+  const stopShortcuts = shortcutManager.subscribe(onChange);
+  const stopCommands = commandRegistry.subscribe(onChange);
+  return () => {
+    stopShortcuts();
+    stopCommands();
+  };
+}
+
+/** 仅在命令尚未注册且用户没有覆盖时使用回退值，禁用也属于显式覆盖。 */
+export function useCommandShortcut(commandId: string, fallbackDefault?: string): string | undefined {
+  const getSnapshot = () => {
+    if (fallbackDefault && !commandRegistry.getById(commandId) && !shortcutManager.hasCustomShortcut(commandId)) {
+      return fallbackDefault;
+    }
+    return shortcutManager.getShortcut(commandId);
+  };
+  return useSyncExternalStore(subscribeCommandShortcut, getSnapshot, getSnapshot);
+}
 
 export function useCommandPalette() {
   const context = useContext(CommandPaletteContext);
