@@ -17,31 +17,18 @@ import type { Command } from '@milkdown/prose/state';
 import { TextSelection } from '@milkdown/prose/state';
 import { $prose } from '@milkdown/kit/utils';
 
-import { MENU_COMMAND_PALETTE_EVENT } from '@/menu/menuEvents';
-import { shortcutManager } from '@/command-palette/registry/shortcutManager';
 import { resolveLinkKeymapAction } from './resolveLinkAction';
 
 export { findWordRangeAtCaret, resolveLinkKeymapAction } from './resolveLinkAction';
 export type { LinkKeymapAction } from './resolveLinkAction';
 
-// The regular keyboard pipeline deliberately ignores events owned by rich
-// editors. After the link command has declined, invoke the existing menu intent
-// directly. A synthetic window keydown has no Node target and loses this context.
-function requestCommandPalette(): boolean {
-  if (typeof window === 'undefined' || shortcutManager.isRecording() ||
-      shortcutManager.hasCustomShortcut('global.command-palette') ||
-      document.activeElement?.closest('[inert], [aria-modal="true"], dialog[open]')) return false;
-  window.dispatchEvent(new CustomEvent(MENU_COMMAND_PALETTE_EVENT));
-  return true;
-}
-
 /** 供单测：构造 Mod-k Command（不经 $prose） */
-export function createModKLinkCommand(ctx: Ctx): Command {
+export function createModKLinkCommand(ctx: Ctx, requestCommandPalette?: () => boolean): Command {
   return (state, dispatch, view) => {
     if (view?.composing) return false;
     const action = resolveLinkKeymapAction(state);
     if (!action) {
-      return requestCommandPalette();
+      return requestCommandPalette?.() ?? false;
     }
 
     try {
@@ -63,21 +50,21 @@ export function createModKLinkCommand(ctx: Ctx): Command {
       return true;
     } catch {
       // LinkTooltip 未注册时回落至全局命令面板，避免 Mod-K 变成无响应
-      return requestCommandPalette();
+      return requestCommandPalette?.() ?? false;
     }
   };
 }
 
 /** 供单测：裸 keymap 绑定表 */
-export function createLinkKeymapBindings(ctx: Ctx) {
+export function createLinkKeymapBindings(ctx: Ctx, requestCommandPalette?: () => boolean) {
   return {
-    'Mod-k': createModKLinkCommand(ctx),
+    'Mod-k': createModKLinkCommand(ctx, requestCommandPalette),
   } as const;
 }
 
 /**
  * Milkdown 统一入口。不自行挂到 Crepe；由接线方 `editor.use(linkKeymapPlugin())`。
  */
-export function linkKeymapPlugin() {
-  return $prose((ctx) => keymap(createLinkKeymapBindings(ctx)));
+export function linkKeymapPlugin(requestCommandPalette?: () => boolean) {
+  return $prose((ctx) => keymap(createLinkKeymapBindings(ctx, requestCommandPalette)));
 }

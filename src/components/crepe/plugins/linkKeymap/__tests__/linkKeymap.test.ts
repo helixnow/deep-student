@@ -2,8 +2,6 @@ import { Schema } from '@milkdown/prose/model';
 import { EditorState, TextSelection } from '@milkdown/prose/state';
 import { describe, expect, it, vi } from 'vitest';
 
-import { MENU_COMMAND_PALETTE_EVENT } from '@/menu/menuEvents';
-import { shortcutManager } from '@/command-palette/registry/shortcutManager';
 import { createLinkKeymapBindings, createModKLinkCommand } from '../index';
 import { setEditingProfile } from '../../../editingProfile';
 import { resolveLinkKeymapAction } from '../resolveLinkAction';
@@ -134,65 +132,34 @@ describe('createLinkKeymapBindings / Mod-k', () => {
     expect(editLink).not.toHaveBeenCalled();
   });
 
-  it('Mod-k forwards to window Command Palette shortcut when caret has no word around', () => {
-    const addLink = vi.fn();
-    const editLink = vi.fn();
-    const cmd = createModKLinkCommand({
-      get: () => ({ addLink, editLink }),
-    } as never);
-    const doc = schema.node('doc', null, [schema.node('paragraph', null, [])]);
-    const state = EditorState.create({
-      schema,
-      doc,
-      selection: TextSelection.create(doc, 1),
-    });
-    const dispatchSpy = vi.spyOn(window, 'dispatchEvent');
-    try {
-      expect(cmd(state)).toBe(true);
-    } finally {
-      const dispatched = dispatchSpy.mock.calls.map(([event]) => event);
-      dispatchSpy.mockRestore();
-      expect(addLink).not.toHaveBeenCalled();
-      expect(editLink).not.toHaveBeenCalled();
-      expect(dispatched).toHaveLength(1);
-      expect(dispatched[0]).toBeInstanceOf(CustomEvent);
-      expect(dispatched[0].type).toBe(MENU_COMMAND_PALETTE_EVENT);
-    }
+  it('only consumes a blank Mod-k when the host handles it', () => {
+    const state = stateWithSelection('a  b', 3, 3);
+    expect(createModKLinkCommand({} as never)(state)).toBe(false);
+    const request = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const cmd = createLinkKeymapBindings({} as never, request)['Mod-k'];
+    expect(cmd(state)).toBe(false);
+    expect(cmd(state)).toBe(true);
+    expect(request).toHaveBeenCalledTimes(2);
   });
 
-  it('Mod-k falls back to window Command Palette shortcut when linkTooltipAPI is unavailable', () => {
-    const cmd = createModKLinkCommand({
-      get: () => {
-        throw new Error('linkTooltipAPI not registered');
-      },
-    } as never);
+  it('delegates when linkTooltipAPI is unavailable', () => {
+    const ctx = { get: () => { throw new Error('linkTooltipAPI not registered'); } } as never;
     const state = stateWithSelection('hello', 1, 6);
-    const dispatchSpy = vi.spyOn(window, 'dispatchEvent');
-    try {
-      expect(cmd(state)).toBe(true);
-    } finally {
-      const dispatched = dispatchSpy.mock.calls.map(([event]) => event);
-      dispatchSpy.mockRestore();
-      expect(dispatched).toHaveLength(1);
-      expect(dispatched[0]).toBeInstanceOf(CustomEvent);
-      expect(dispatched[0].type).toBe(MENU_COMMAND_PALETTE_EVENT);
-    }
+    expect(createModKLinkCommand(ctx)(state)).toBe(false);
+    const request = vi.fn(() => true);
+    expect(createModKLinkCommand(ctx, request)(state)).toBe(true);
+    expect(request).toHaveBeenCalledOnce();
   });
 
-  it('leaves composition and customized shortcuts alone', () => {
-    const state = stateWithSelection('', 1, 1);
-    const cmd = createModKLinkCommand({} as never);
-    const spy = vi.spyOn(window, 'dispatchEvent');
-    const shortcut = vi.spyOn(shortcutManager, 'hasCustomShortcut');
-    try {
-      expect(cmd(state, undefined, { composing: true } as never)).toBe(false);
-      shortcut.mockReturnValue(true);
-      expect(cmd(state)).toBe(false);
-      expect(spy).not.toHaveBeenCalled();
-    } finally {
-      shortcut.mockRestore();
-      spy.mockRestore();
-    }
+  it('does not edit links or open the palette during IME composition', () => {
+    const request = vi.fn(() => true);
+    const get = vi.fn();
+    const cmd = createModKLinkCommand({ get } as never, request);
+    const view = { composing: true } as never;
+    expect(cmd(stateWithSelection('', 1, 1), undefined, view)).toBe(false);
+    expect(cmd(stateWithSelection('中文', 1, 3), undefined, view)).toBe(false);
+    expect(get).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
   });
 
   it('Mod-k calls addLink on non-empty selection', () => {
