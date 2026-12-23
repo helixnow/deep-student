@@ -19,7 +19,7 @@ const { collectProductionClosure, productionFileSets, packageFilter, officeEngin
   productionFileSets(projectDir: string, target: Target, extraRoots?: readonly string[]): Array<{ from: string; to: string; filter: string[] }>;
   packageFilter(name: string, target: Target): string[];
 };
-const builderConfig = require('../electron-builder.config.cjs') as { files: string[] };
+const builderConfig = require('../electron-builder.config.cjs') as { files: string[]; asarUnpack: string[] };
 
 function pkg(dir: string, manifest: Record<string, unknown>): void {
   mkdirSync(dir, { recursive: true });
@@ -111,6 +111,26 @@ describe('production node_modules closure', () => {
     expect(yallist).toEqual({ from: realpathSync(join(shared, 'tar', 'node_modules', 'yallist')), to: 'node_modules/tar/node_modules/yallist', filter: packageFilter('yallist', { platform: 'darwin', arch: 'arm64' }) });
     expect(JSON.parse(readFileSync(join(yallist.from, 'package.json'), 'utf8')).version).toBe('5.0.0');
     expect(productionFileSets(project, { platform: 'linux', arch: 'x64' }).map((set) => set.to)).toContain('node_modules/native-linux-x64');
+  });
+
+  it.each([
+    ['darwin', 'arm64', 'bin/esbuild'],
+    ['win32', 'x64', 'esbuild.exe'],
+    ['linux', 'x64', 'bin/esbuild'],
+  ])('drops only the esbuild wrapper CLI and ships the %s-%s executable', (platform, arch, binary) => {
+    const { project, shared } = fixture();
+    const native = `@esbuild/${platform}-${arch}`;
+    pkg(join(shared, 'esbuild'), { name: 'esbuild', optionalDependencies: { [native]: '1' } });
+    pkg(join(shared, native), { name: native, os: [platform], cpu: [arch] });
+    const sets = productionFileSets(project, { platform, arch }, ['esbuild']);
+    const includes = (name: string) => builderFilter(sets.find(set => set.to === `node_modules/${name}`)!.filter);
+    const wrapper = includes('esbuild');
+    expect(wrapper('bin/esbuild')).toBe(false);
+    expect(wrapper('lib/main.js')).toBe(true);
+    const executable = includes(native);
+    expect(executable('package.json')).toBe(true);
+    expect(executable(binary)).toBe(true);
+    expect(builderFilter(builderConfig.asarUnpack)(`app/node_modules/${native}/${binary}`)).toBe(true);
   });
 
   it('extra roots join the closure as required packages with their own dependencies', () => {

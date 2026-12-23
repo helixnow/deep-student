@@ -68,12 +68,19 @@ const COMMON_EXCLUDES = Object.freeze([
  * - tiktoken：Node 入口 `tiktoken.cjs` 只用 `tiktoken_bg.cjs` 与完整 wasm；`encoders/`、`lite/` 是 lite 版的词表。
  * - exceljs：`excel.js` → `lib/`；`dist/` 是浏览器构建。
  * - docx：有 `exports` 时 Node 只走 `index.cjs` / `index.mjs`（及同名子入口），umd / iife 是浏览器构建。
+ * - esbuild：Workshop 从 lib/main.js 调用解包的 @esbuild/<平台> 原生程序，不使用包装包的 bin/。
+ * - pdf-lib：保留 main 和 module 对应的 cjs/、es/，不带浏览器构建和源码。
+ * - pdfjs-dist：Host 只导入 legacy/build/pdf.mjs，保留同目录的 worker 和共享资源。
+ *   前端 worker 由 Vite 直接从安装目录复制，不经过此处的 FileSet。
  */
 const PACKAGE_EXCLUDES = Object.freeze({
   'better-sqlite3': (target) => ['!deps{,/**}', '!src{,/**}', '!prebuilds/**', `prebuilds/${target.platform}-${target.arch}.node`, '!build/**', 'build/Release/*.node'],
   tiktoken: () => ['!encoders{,/**}', '!lite{,/**}'],
   exceljs: () => ['!dist{,/**}'],
   docx: () => ['!dist/*.{iife.js,umd.cjs}'],
+  esbuild: () => ['!bin{,/**}'],
+  'pdf-lib': () => ['!dist{,/**}', '!src{,/**}'],
+  'pdfjs-dist': () => ['!build{,/**}', '!web{,/**}', '!legacy/web{,/**}', '!types{,/**}'],
 });
 
 /** 某个顶层包的 FileSet filter：先全选，再按顺序排除（electron-builder 的过滤是后出现的规则优先）。 */
