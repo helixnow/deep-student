@@ -199,3 +199,18 @@ test('code, scripts, dependency and nested lock version changes cannot use relea
     assert.deepEqual(classify(releaseFiles, input), fullCI);
   }
 });
+
+test('all five platforms build on dispatch and skip only verified docs or release pushes', () => {
+  const builds = workflow('build-all-platforms');
+  assert.match(builds, /workflow_dispatch:\s+push:\s+branches: \[main\]/);
+  assert.match(builds, /cancel-in-progress: false/);
+  const [changes, ...platforms] = builds.split('\n  build-');
+  assert.ok(changes.includes("changes:\n    if: github.event_name == 'push'"));
+  assert.match(changes, /fetch-depth: 0[\s\S]*id: classify\s+run: node scripts\/ci\/ci-changes\.mjs/);
+  assert.ok(changes.includes("skip: ${{ steps.classify.outputs.mode == 'docs-only' || steps.classify.outputs.mode == 'release-only' }}"));
+  assert.deepEqual(platforms.map((job) => job.split(':')[0]).sort(), ['android', 'ios', 'linux', 'macos', 'windows']);
+  for (const job of platforms) {
+    assert.ok(job.includes("needs: changes\n    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}"));
+    assert.match(job, /uses: actions\/upload-artifact@/);
+  }
+});

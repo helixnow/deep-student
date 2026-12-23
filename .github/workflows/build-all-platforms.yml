@@ -26,7 +26,28 @@ env:
   DEEP_STUDENT_BUILD_NUMBER: '20000'
 
 jobs:
+  changes:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      # Release builds its own artifacts. Missing or unknown classifications still build.
+      skip: ${{ steps.classify.outputs.mode == 'docs-only' || steps.classify.outputs.mode == 'release-only' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          sparse-checkout: scripts/ci
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - id: classify
+        run: node scripts/ci/ci-changes.mjs
+
+  # Manual runs skip changes, so override the implicit success() dependency check.
   build-macos:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     name: macOS arm64
     runs-on: macos-26
     steps:
@@ -98,6 +119,8 @@ jobs:
           retention-days: 14
 
   build-windows:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     name: Windows x64
     runs-on: windows-latest
     steps:
@@ -166,6 +189,8 @@ jobs:
           retention-days: 14
 
   build-linux:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     name: Linux x64
     runs-on: ubuntu-latest
     steps:
@@ -236,6 +261,8 @@ jobs:
           retention-days: 14
 
   build-android:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     name: Android debug APK
     runs-on: ubuntu-latest
     steps:
@@ -284,6 +311,8 @@ jobs:
           retention-days: 14
 
   build-ios:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}
     name: iOS simulator app
     runs-on: macos-26
     steps:
