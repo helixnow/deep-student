@@ -58,12 +58,28 @@ function resize(element: Element) {
     }
   });
 }
+// TanStack removes its listener on unmount but leaves the trailing scroll
+// callback scheduled. Track only timers created by these synthetic scrolls.
+const scrollTimers = new Set<ReturnType<typeof window.setTimeout>>();
+
+function dispatchScroll(viewport: HTMLElement) {
+  const timers = vi.spyOn(viewport.ownerDocument.defaultView!, 'setTimeout');
+  try {
+    fireEvent.scroll(viewport);
+  } finally {
+    for (const result of timers.mock.results) {
+      if (result.type === 'return') scrollTimers.add(result.value);
+    }
+    timers.mockRestore();
+  }
+}
+
 async function advance(count = 1) {
   for (let i = 0; i < count; i++) {
     await act(async () => {
       for (const viewport of [...pendingScroll]) {
         pendingScroll.delete(viewport);
-        if (viewport.isConnected) fireEvent.scroll(viewport);
+        if (viewport.isConnected) dispatchScroll(viewport);
       }
       for (const [id, callback] of [...frames]) {
         if (frames.delete(id)) callback(performance.now());
@@ -74,7 +90,7 @@ async function advance(count = 1) {
 function readAt(viewport: HTMLElement, top: number) {
   viewport.scrollTop = top;
   pendingScroll.delete(viewport);
-  fireEvent.scroll(viewport);
+  dispatchScroll(viewport);
 }
 
 function enableVirtualScroll() {
@@ -140,6 +156,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  for (const timer of scrollTimers) window.clearTimeout(timer);
+  scrollTimers.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.clearAllMocks();

@@ -238,6 +238,7 @@ it('builds missing page images and supplies OCR to chat on the first pass for an
   const h = await startHost();
   const { llmOcrModels, llmOcrHedge, vfsRepo } = h.ctx;
   vi.spyOn(llmOcrModels, 'inspectFreeTextOcrAvailable').mockResolvedValue(true);
+  vi.spyOn(llmOcrModels, 'getFreeTextOcrCandidatesByPriority').mockResolvedValue([{ kind: 'systemOcr' }]);
   vi.spyOn(llmOcrHedge, 'prepareCandidates').mockResolvedValue([]);
   vi.spyOn(llmOcrHedge, 'runPrepared').mockResolvedValue('Scanned example');
   // Simulate a failed eager render. Recovery must use the stored inline original.

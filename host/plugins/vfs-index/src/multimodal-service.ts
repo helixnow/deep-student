@@ -82,6 +82,8 @@ export interface VfsMultimodalDeps {
 
 export { MM_INDEX_PROGRESS_EVENT, type IndexProgressEvent };
 
+class MissingPageImageError extends Error {}
+
 /** Rust `InvalidState` is retryable; the by-source caller resets to pending. */
 class MultimodalAssignmentChangedError extends Error {
   constructor(message: string) {
@@ -467,7 +469,7 @@ export class VfsMultimodalService {
       if (page.image_mime === null) page.image_mime = 'image/png';
     }
     if (failedPages.length > 0) {
-      throw new Error(`多模态页面缺少可读取的原图或 blob_hash: [${failedPages.join(', ')}]`);
+      throw new MissingPageImageError(`多模态页面缺少可读取的原图或 blob_hash: [${failedPages.join(', ')}]`);
     }
 
     // Check the current assignment even on cache hits. All pages can belong
@@ -823,23 +825,33 @@ export class VfsMultimodalService {
       ));
       return result;
     } catch (error) {
-      if (!this.ownsRequest(resourceId, options)) throw error;
+      const request = this.requests.get(resourceId);
+      const active = request?.active === options;
+      if (!active && request?.preparing !== options) throw error;
+      const repos = this.requireRepositories();
+      const state = repos.indexStates.getMmIndexState(this.db, resourceId)?.state;
+      if (state === 'disabled' && (active || !options.reopen)) throw error;
+
       const retryable = error instanceof MultimodalAssignmentChangedError;
       const message = messageOf(error);
-      const repos = this.requireRepositories();
-      // Avoid double-incrementing `mm_index_retry_count` when `indexResourcePagesWithOptions`
-      // already transitioned the resource row to `failed`.
-      const alreadyMarkedFailed = !retryable
-        && repos.indexStates.getMmIndexState(this.db, resourceId)?.state === 'failed';
-      updateBusinessMmState(
-        this.db, sourceType, sourceId,
-        retryable ? 'pending' : 'failed',
-        retryable ? null : message,
-        0,
-        0,
-        repos,
-        { updateResourceState: !alreadyMarkedFailed },
-      );
+      // A setup failure ends the current progress notification without replacing
+      // a working index. Missing source images are a content failure even before
+      // activation, provided no other request is running or has finished indexing.
+      const missingSource = error instanceof MissingPageImageError
+        && !request?.active && state !== 'indexed' && state !== 'indexing';
+      if (active || missingSource) {
+        // The active page pipeline can already have incremented the retry count.
+        const alreadyMarkedFailed = active && !retryable && state === 'failed';
+        updateBusinessMmState(
+          this.db, sourceType, sourceId,
+          retryable ? 'pending' : 'failed',
+          retryable ? null : message,
+          0,
+          0,
+          repos,
+          { updateResourceState: !alreadyMarkedFailed },
+        );
+      }
       progress?.(progressEvent(sourceType, sourceId, pages.length, retryable ? 'pending' : 'failed', message, 0, 0, 0));
       throw error;
     }
