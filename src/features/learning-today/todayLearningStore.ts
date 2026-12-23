@@ -25,11 +25,14 @@ const CARD_REFRESH_EVENTS = [
 ] as const;
 
 const EMPTY: TodayLearning = { cards: 0, mistakes: 0, notes: 0, dueNotes: [] };
+type RefreshScope = 'all' | Set<LearningSource>;
 
 let snapshot: TodayLearning = EMPTY;
 let inflight: Promise<void> | null = null;
 let planTimer: ReturnType<typeof setTimeout> | undefined;
-let pending: 'all' | Set<LearningSource> | undefined;
+let activeScope: RefreshScope | null = null;
+let pending: RefreshScope | undefined;
+let subscriptionGap = true;
 let timer: ReturnType<typeof setInterval> | null = null;
 let disposeVisible: (() => void) | null = null;
 let disposeRefreshEvents: Array<() => void> = [];
@@ -42,9 +45,18 @@ export function getTodayLearningSnapshot(): TodayLearning {
   return snapshot;
 }
 
-/** A newly mounted view can join the shared first read without invalidating it. */
+/** Share a full read only if it covers the latest subscription gap. */
 export function ensureTodayLearning(): Promise<void> {
-  return inflight ?? refreshTodayLearning();
+  if (inflight) {
+    if (pending === 'all') return inflight;
+    if (!subscriptionGap) {
+      if (activeScope === 'all') return inflight;
+      // Before the batch starts, a continuously watched snapshot only needs
+      // the sources invalidated by this turn's notifications.
+      if (activeScope === null && listeners.size > 0) return inflight;
+    }
+  }
+  return refreshTodayLearning(false);
 }
 
 function scheduleDueRefresh(midnight: number, at?: number): void {
@@ -75,8 +87,10 @@ async function drainRefreshes(): Promise<void> {
   if (pending !== 'all') await Promise.resolve();
   try {
     while (pending) {
-      const sources = pending === 'all' ? false : [...pending];
+      activeScope = pending;
       pending = undefined;
+      if (activeScope === 'all') subscriptionGap = false;
+      const sources = activeScope === 'all' ? false : [...activeScope];
       try {
         const now = new Date();
         const midnight = new Date(now).setHours(24, 0, 0, 0);
@@ -108,6 +122,7 @@ async function drainRefreshes(): Promise<void> {
       }
     }
   } finally {
+    activeScope = null;
     inflight = null;
   }
 }
@@ -158,9 +173,9 @@ function start(): void {
   for (const name of ['review://changed', 'review-changed']) {
     subscribeHost(name, () => { void refreshTodayLearning(['mistakes']); });
   }
-  subscribeHost<DstuWatchEvent>('dstu:change', change => {
+  subscribeHost<DstuWatchEvent | null | undefined>('dstu:change', change => {
     // Metadata changes arrive as updates. Deletions can omit the node.
-    const type = change.node?.type;
+    const type = change?.node?.type;
     if (!type || type === 'note' || type === 'folder') refreshNotes();
   });
   void ensureTodayLearning();
@@ -182,10 +197,15 @@ function stop(): void {
 }
 
 export function subscribeTodayLearning(listener: () => void): () => void {
+  // A read begun without watchers can miss changes up to this mount.
+  if (listeners.size === 0) subscriptionGap = true;
   listeners.add(listener);
   start();
   return () => {
     listeners.delete(listener);
-    if (listeners.size === 0) stop();
+    if (listeners.size === 0) {
+      subscriptionGap = true;
+      stop();
+    }
   };
 }

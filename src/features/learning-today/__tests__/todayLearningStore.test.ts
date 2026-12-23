@@ -192,6 +192,64 @@ describe('todayLearningStore', () => {
     expect(getTodayLearningSnapshot()).toMatchObject({ cards: 1, mistakes: 0, notes: 0 });
   });
 
+  it('waits for fresh mistakes and due notes when a card read is already running', async () => {
+    const initial = { cards: 2, mistakes: 0, notes: 0, dueNotes: [] };
+    const dueNotes = [{ id: 'n1', name: 'Review', reviewDate: '2026-01-01' }];
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    loadTodayLearning.mockReset()
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce(async () => {
+        await blocked;
+        return { ...initial, cards: 1 };
+      })
+      .mockResolvedValueOnce({ cards: 1, mistakes: 3, notes: 1, dueNotes });
+    const unsubscribe = subscribeTodayLearning(() => {});
+    try {
+      await ensureTodayLearning();
+      requestFlashcardsDueRefresh();
+      await Promise.resolve();
+      expect(loadTodayLearning).toHaveBeenLastCalledWith(expect.any(Date), initial, ['cards']);
+      const fresh = ensureTodayLearning();
+      expect(ensureTodayLearning()).toBe(fresh);
+      release();
+      await fresh;
+      expect(loadTodayLearning.mock.calls.map(call => call[2])).toEqual([false, ['cards'], false]);
+      expect(getTodayLearningSnapshot()).toMatchObject({ mistakes: 3, notes: 1, dueNotes });
+    } finally {
+      release();
+      unsubscribe();
+    }
+  });
+
+  it.each(['before unmount', 'while unsubscribed'] as const)(
+    'replaces a full read started %s with one full read on remount',
+    async timing => {
+      const stale = { cards: 0, mistakes: 0, notes: 0, dueNotes: [] };
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      loadTodayLearning.mockReset()
+        .mockImplementationOnce(async () => {
+          await blocked;
+          return stale;
+        })
+        .mockResolvedValueOnce({ ...stale, mistakes: 2, notes: 4 });
+      if (timing === 'before unmount') subscribeTodayLearning(() => {})();
+      else void refreshTodayLearning();
+      const unsubscribe = subscribeTodayLearning(() => {});
+      try {
+        const fresh = ensureTodayLearning();
+        release();
+        await fresh;
+        expect(loadTodayLearning.mock.calls.map(call => call[2])).toEqual([false, false]);
+        expect(getTodayLearningSnapshot()).toMatchObject({ mistakes: 2, notes: 4 });
+      } finally {
+        release();
+        unsubscribe();
+      }
+    },
+  );
+
   it.each([
     { extra: [] as const, expected: ['mistakes'] },
     { extra: ['notes', 'mistakes'] as const, expected: ['mistakes', 'notes'] },
@@ -210,10 +268,9 @@ describe('todayLearningStore', () => {
     const unsubscribe = subscribeTodayLearning(() => {});
     try {
       await ensureTodayLearning();
-      requestFlashcardsDueRefresh();
+      const draining = refreshTodayLearning(['cards']);
       await Promise.resolve();
       expect(loadTodayLearning).toHaveBeenLastCalledWith(expect.any(Date), initial, ['cards']);
-      const draining = ensureTodayLearning();
       window.dispatchEvent(new CustomEvent(TODAY_LEARNING_REFRESH_EVENT, { detail: { sources: ['mistakes'] } }));
       for (const source of extra) void refreshTodayLearning(source === false ? false : [source]);
       release();
@@ -223,6 +280,24 @@ describe('todayLearningStore', () => {
       expect(getTodayLearningSnapshot().mistakes).toBe(0);
     } finally {
       release();
+      unsubscribe();
+    }
+  });
+
+  it('refreshes notes for null and undefined DSTU payloads but skips typed files', async () => {
+    vi.useFakeTimers();
+    listen.mockReset().mockResolvedValue(() => {});
+    loadTodayLearning.mockReset().mockResolvedValue({ cards: 0, mistakes: 0, notes: 0, dueNotes: [] });
+    const unsubscribe = subscribeTodayLearning(() => {});
+    try {
+      await ensureTodayLearning();
+      const onChange = listen.mock.calls.find(([name]) => name === 'dstu:change')![1];
+      for (const payload of [null, undefined, { node: { type: 'file' } }]) {
+        expect(() => onChange({ payload })).not.toThrow();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(loadTodayLearning.mock.calls.map(call => call[2])).toEqual([false, ['notes'], ['notes']]);
+    } finally {
       unsubscribe();
     }
   });
