@@ -232,108 +232,191 @@ function normalizeAnchorKind(rawKind: string): SprintSourceAnchor['kind'] | null
   return null;
 }
 
-function parseDsAnchorUri(
-  uri: string,
-  fallbackLabel: string | null = null,
-): SprintSourceAnchor | null {
-  const trimmed = uri.trim();
-  if (!trimmed.startsWith('ds-anchor://v1/')) return null;
-  const rest = trimmed.slice('ds-anchor://v1/'.length);
-  const qIndex = rest.indexOf('?');
-  const pathPart = qIndex >= 0 ? rest.slice(0, qIndex) : rest;
-  const queryPart = qIndex >= 0 ? rest.slice(qIndex + 1) : '';
-  const segments = pathPart.split('/');
-  if (segments.length !== 2 || rest.includes('#')) return null;
+const legacyAnchorKeys = new Map([
+  ['p', 'page'], ['ms', 't'], ['startMs', 't'], ['endMs', 'end'],
+  ['blockId', 'block'], ['nodeId', 'node'], ['question', 'q'], ['questionId', 'q'],
+]);
 
-  const kind = normalizeAnchorKind(segments[0]!);
-  if (kind === null) return null;
-  let resourceId: string;
+function validResourceId(id: string): boolean {
+  return !!id && id === id.trim() && id !== '.' && !id.includes('..') && !/[\\/\x00-\x1f\x7f]/.test(id);
+}
+
+function anchorParams(query: string): URLSearchParams | null {
+  // URLSearchParams silently replaces malformed UTF-8 and keeps duplicate keys.
   try {
-    resourceId = decodeURIComponent(segments[1]!);
+    decodeURIComponent(query);
   } catch {
     return null;
   }
-  if (!resourceId.trim() || resourceId !== resourceId.trim() || resourceId.split('/').includes('..')) return null;
-
-  let page: number | null = null;
-  let startMs: number | null = null;
-  let blockId: string | null = null;
-  let nodeId: string | null = null;
-  let questionId: string | null = null;
-  let quote: string | null = null;
-  let label = fallbackLabel;
-
-  if (queryPart.length > 0) {
-    const params = new URLSearchParams(queryPart);
-    const pRaw = params.get('page') ?? params.get('p');
-    if (pRaw !== null) {
-      page = Number(pRaw);
-      if (!/^\d+$/.test(pRaw) || !Number.isSafeInteger(page) || page < 1) return null;
-    }
-    const msRaw = params.get('t') ?? params.get('startMs') ?? params.get('ms');
-    if (msRaw !== null) {
-      startMs = Number(msRaw);
-      if (!/^\d+$/.test(msRaw) || !Number.isSafeInteger(startMs)) return null;
-    }
-    const end = params.get('end') ?? params.get('endMs');
-    if (kind === 'media' && end !== null &&
-      (!/^\d+$/.test(end) || !Number.isSafeInteger(Number(end)) || Number(end) < (startMs ?? 0))) return null;
-    if (kind === 'pdf' && params.has('rect')) {
-      const parts = params.get('rect')!.split(',');
-      const [x, y, w, h] = parts.map(Number) as [number, number, number, number];
-      if (parts.length !== 4 || parts.some(part => !part.trim() || !Number.isFinite(Number(part)))
-        || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1.000001 || y + h > 1.000001) return null;
-    }
-    blockId = nullableTrimmed(params.get('block') ?? params.get('blockId'));
-    nodeId = nullableTrimmed(params.get('node') ?? params.get('nodeId'));
-    questionId = nullableTrimmed(params.get('q') ?? params.get('question') ?? params.get('questionId'));
-    quote = nullableTrimmed(params.get('quote'));
-    label = nullableTrimmed(params.get('label')) ?? label;
+  const params = new URLSearchParams();
+  for (const [key, value] of new URLSearchParams(query)) {
+    const name = legacyAnchorKeys.get(key) ?? key;
+    if (params.has(name) && params.get(name) !== value) return null;
+    params.set(name, value);
   }
-
-  return {
-    anchorUri: trimmed,
-    kind,
-    resourceId,
-    label,
-    page,
-    startMs,
-    blockId,
-    nodeId,
-    questionId,
-    quote,
-  };
+  for (const name of ['page', 't', 'end']) {
+    const raw = params.get(name);
+    if (raw !== null && (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)))) return null;
+  }
+  if (params.has('page') && Number(params.get('page')) < 1) return null;
+  if (params.has('end') && Number(params.get('end')) < Number(params.get('t'))) return null;
+  if (params.has('rect')) {
+    const parts = params.get('rect')!.split(',');
+    const [x, y, w, h] = parts.map(Number) as [number, number, number, number];
+    if (parts.length !== 4 || parts.some(part => !part.trim() || !Number.isFinite(Number(part)))
+      || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1.000001 || y + h > 1.000001) return null;
+  }
+  return params;
 }
 
-function anchorFromOutboundEdge(
-  edge: examSprintRepo.OutboundAnchorEdgeRow,
+type SprintKind = SprintSourceAnchor['kind'];
+
+function createSprintSources(
+  db: SqlExecutor | null,
+  aliases: VfsReposService['idAlias'] | undefined,
+  debug: (message: string) => void,
+) {
+  // Cache only within this harvest. A subsequent plan must see new tombstones.
+  const entities = new Map<string, ReturnType<typeof examSprintRepo.readSprintEntity>>();
+  function target(id: string, kind: SprintKind | null) {
+    if (!validResourceId(id)) return null;
+    if (!db) return kind ? { id, kind } : null;
+    if (!entities.has(id)) entities.set(id, examSprintRepo.readSprintEntity(db, id, aliases, debug));
+    const live = entities.get(id);
+    return live && validResourceId(live.id) && (!kind || kind === live.kind) ? live : null;
+  }
+
+  function parseDsAnchorUri(uri: string, fallbackLabel: string | null): SprintSourceAnchor | null {
+    const prefix = 'ds-anchor://v1/';
+    if (!uri.startsWith(prefix) || uri.includes('#')) return null;
+    const rest = uri.slice(prefix.length);
+    const separator = rest.indexOf('?');
+    const path = separator < 0 ? rest : rest.slice(0, separator);
+    const query = separator < 0 ? '' : rest.slice(separator + 1);
+    const segments = path.split('/');
+    if (segments.length !== 2) return null;
+    const kind = normalizeAnchorKind(segments[0]!);
+    if (!kind) return null;
+    let id: string;
+    try {
+      id = decodeURIComponent(segments[1]!);
+    } catch {
+      return null;
+    }
+    const params = anchorParams(query);
+    if (!params) return null;
+    const live = target(id, kind);
+    if (!live) return null;
+    // Replace just the path. Rectangles, ranges, headings and other precise
+    // locators have no separate fields in the Sprint wire contract.
+    const suffix = separator < 0 ? '' : rest.slice(separator);
+    return {
+      anchorUri: live.id === id && kind === segments[0]
+        ? uri : `${prefix}${kind}/${encodeURIComponent(live.id)}${suffix}`,
+      kind, resourceId: live.id,
+      label: nullableTrimmed(params.get('label')) ?? fallbackLabel,
+      page: params.has('page') ? Number(params.get('page')) : null,
+      startMs: params.has('t') ? Number(params.get('t')) : null,
+      blockId: nullableTrimmed(params.get('block')),
+      nodeId: nullableTrimmed(params.get('node')),
+      questionId: nullableTrimmed(params.get('q')),
+      quote: nullableTrimmed(params.get('quote')),
+    };
+  }
+
+  function fromEdge(edge: examSprintRepo.OutboundAnchorEdgeRow): SprintSourceAnchor | null {
+    const kind = normalizeAnchorKind(edge.targetKind);
+    const live = kind && target(edge.targetResourceId, kind);
+    if (!live) return null;
+    const uri = edge.targetAnchorUri ?? `ds-anchor://v1/${kind}/${encodeURIComponent(live.id)}`;
+    const parsed = parseDsAnchorUri(uri, edge.sourceLabel);
+    if (!parsed || parsed.resourceId !== live.id || parsed.kind !== kind) return null;
+    return withLocation(parsed, edge.targetPage, edge.targetStartMs);
+  }
+
+  function withLocation(anchor: SprintSourceAnchor, page: unknown, startMs: unknown) {
+    if (!anchor.anchorUri) return anchor;
+    const separator = anchor.anchorUri.includes('?') ? '&' : '?';
+    if (anchor.kind === 'pdf' && anchor.page === null && typeof page === 'number') {
+      return parseDsAnchorUri(`${anchor.anchorUri}${separator}page=${page}`, anchor.label);
+    }
+    if (anchor.kind === 'media' && anchor.startMs === null && typeof startMs === 'number') {
+      return parseDsAnchorUri(`${anchor.anchorUri}${separator}t=${startMs}`, anchor.label);
+    }
+    return anchor;
+  }
+
+  function project(entry: unknown): unknown {
+    if (typeof entry === 'string') return parseDsAnchorUri(entry, null)?.anchorUri ?? null;
+    if (!isPlainRecord(entry)) return null;
+    const kind = typeof entry.kind === 'string' ? normalizeAnchorKind(entry.kind) : null;
+    if (entry.kind != null && !kind) return null;
+    if (!kind && entry.anchorUri == null) return null;
+    const parsed = typeof entry.anchorUri === 'string' ? parseDsAnchorUri(entry.anchorUri, null) : null;
+    if (entry.anchorUri != null && !parsed) return null;
+    const id = entry.resourceId ?? parsed?.resourceId;
+    const live = typeof id === 'string' && target(id, kind ?? parsed?.kind ?? null);
+    if (!live || (parsed && (parsed.resourceId !== live.id || parsed.kind !== live.kind))) return null;
+    return { ...entry, kind: live.kind, resourceId: live.id, ...(parsed && { anchorUri: parsed.anchorUri }) };
+  }
+
+  function projectQuestionData(data: unknown): unknown {
+    const result = sanitizeWireJsonValue(data);
+    if (isPlainRecord(result)) {
+      for (const key of ['sourceAnchors', 'anchors']) {
+        const entries = result[key];
+        if (Array.isArray(entries)) result[key] = entries.map(project).filter(entry => entry != null);
+      }
+    }
+    return result;
+  }
+
+  return { target, parseDsAnchorUri, fromEdge, withLocation, project, projectQuestionData };
+}
+
+type SprintSources = ReturnType<typeof createSprintSources>;
+
+function projectCardSources(
+  fields: Record<string, string>, sources: SprintSources, label: string | null,
 ): SprintSourceAnchor | null {
-  if (edge.targetAnchorUri !== null) {
-    const parsed = parseDsAnchorUri(edge.targetAnchorUri, edge.sourceLabel);
-    if (parsed !== null) {
-      if (parsed.resourceId !== edge.targetResourceId) return null;
-      return {
-        ...parsed,
-        page: parsed.page ?? edge.targetPage,
-        startMs: parsed.startMs ?? edge.targetStartMs,
-        label: parsed.label ?? edge.sourceLabel,
-      };
+  // Standalone players read these fields independently of the primary anchor.
+  let primary: SprintSourceAnchor | null = null;
+  for (const name of ['_source_anchor', 'SourceAnchorUri', 'source_anchor_uri']) {
+    const uri = fields[name];
+    if (uri === undefined) continue;
+    const anchor = sources.parseDsAnchorUri(uri, label);
+    if (!anchor?.anchorUri) delete fields[name];
+    else {
+      fields[name] = anchor.anchorUri;
+      primary ??= anchor;
     }
   }
-  const kind = normalizeAnchorKind(edge.targetKind);
-  if (kind === null) return null;
-  return {
-    anchorUri: null,
-    kind,
-    resourceId: edge.targetResourceId,
-    label: edge.sourceLabel,
-    page: edge.targetPage,
-    startMs: edge.targetStartMs,
-    blockId: null,
-    nodeId: null,
-    questionId: null,
-    quote: null,
-  };
+
+  for (const key of ['SourceAnchors', 'source_anchors', 'Anchors', 'anchors', '_source_anchors_extra', 'AnchorsJson',
+    'Excerpts', 'excerpts']) {
+    const raw = fields[key];
+    if (!raw) continue;
+    const excerpts = key === 'Excerpts' || key === 'excerpts';
+    const plainUri = raw.trimStart().startsWith('ds-anchor://');
+    let value: unknown;
+    try {
+      value = plainUri ? raw : JSON.parse(raw);
+    } catch {
+      continue; // Non-JSON custom fields are not anchor lists.
+    }
+    const entries = Array.isArray(value) ? value : [value];
+    const clean = entries.map(entry => {
+      if (!excerpts) return sources.project(entry);
+      if (!isPlainRecord(entry)) return entry;
+      const { anchor, anchorUri, ...content } = entry;
+      const resolved = sources.project(anchor);
+      const uri = typeof anchorUri === 'string' && sources.project(anchorUri);
+      return { ...content, ...(resolved ? { anchor: resolved } : {}), ...(uri ? { anchorUri: uri } : {}) };
+    }).filter(entry => entry != null);
+    if (!clean.length) delete fields[key];
+    else fields[key] = plainUri ? String(clean[0]) : JSON.stringify(Array.isArray(value) ? clean : clean[0]);
+  }
+  return primary;
 }
 
 function detectCardFormat(
@@ -366,19 +449,15 @@ function resolveFsrsCardSourceAnchor(
   vfsDb: SqlExecutor | null,
   card: examSprintRepo.HydratedAnkiSprintCard,
   debug: (message: string) => void,
-  aliases: VfsReposService['idAlias'] | undefined,
+  sources: SprintSources,
 ): SprintSourceAnchor | null {
   // A task can span multiple nodes, time ranges or pages. Prefer the card's
   // own projection, then legacy card fields, its edge, task and finally origin.
-  const fields = card.extraFields;
-  for (const uri of [fields._source_anchor, fields.SourceAnchorUri, fields.source_anchor_uri]) {
-    if (typeof uri !== 'string') continue;
-    const parsed = parseDsAnchorUri(uri, card.originalDocumentName);
-    if (parsed) return parsed;
-  }
+  const primary = projectCardSources(card.extraFields, sources, card.originalDocumentName);
+  if (primary) return primary;
   const edge = examSprintRepo.readOutboundAnchorForSource(vfsDb, 'flashcard', card.ankiCardId, '', debug);
   if (edge) {
-    const resolved = anchorFromOutboundEdge(edge);
+    const resolved = sources.fromEdge(edge);
     if (resolved) return resolved;
   }
 
@@ -390,122 +469,83 @@ function resolveFsrsCardSourceAnchor(
       debug(`[exam-sprint] card source_ref parse skipped for ${card.ankiCardId}: ${errorText(error)}`);
     }
   }
-  if (typeof ref === 'string') return parseDsAnchorUri(ref, card.originalDocumentName);
+  const task = typeof ref === 'string' ? sources.parseDsAnchorUri(ref, card.originalDocumentName)
+    : isPlainRecord(ref) ? resolveTaskSource(ref, card, sources) : null;
+  if (task) return task;
 
-  const entity = (id: string) => examSprintRepo.readSprintEntity(vfsDb, id, aliases, debug);
-  if (isPlainRecord(ref)) {
-    const str = (value: unknown) => typeof value === 'string' ? nullableTrimmed(value) : null;
-    const ids = [str(ref.id), str(ref.resourceId), str(ref.source_id)].filter((id): id is string => !!id);
-    const id = ids[0];
-    const rawKind = (str(ref.kind) ?? str(ref.type) ?? '').toLowerCase();
-    const label = str(ref.title) ?? card.originalDocumentName;
-    const quote = str(ref.quote);
-    const uri = str(ref.anchorUri) ?? str(ref.anchor_uri);
-    const anchor = uri && parseDsAnchorUri(uri, label);
-    // Never combine a locator with another entity's id, title or excerpt.
-    const sameTarget = (other: string) => {
-      if (!id || other === id) return true;
-      const source = entity(id);
-      return source && source.id === entity(other)?.id;
-    };
-    if (ids.some(other => !sameTarget(other))) return null;
-    if (anchor) {
-      if (!sameTarget(anchor.resourceId)) return null;
-      const declared = normalizeAnchorKind(rawKind);
-      if (declared && declared !== anchor.kind) return null;
-      if (anchor.kind !== 'pdf' || anchor.page !== null) {
-        return { ...anchor, quote: anchor.quote ?? quote };
-      }
-    }
-    if (!id) return null;
-    const target = ['resource', 'textbook', 'file'].includes(rawKind) ? entity(id) : null;
-    const kind = target?.kind ?? normalizeAnchorKind(rawKind);
-    if (!kind) return null;
-    const resourceId = target?.id ?? id;
-    const cue = kind === 'media'
-      ? mediaCitationSecondsFor([card.front, card.back, card.text].join('\n'), resourceId) : null;
-    const startMs = cue !== null ? cue * 1000 : ref.startMs;
-    return {
-      anchorUri: null, kind, resourceId, label, quote,
-      page: kind === 'pdf' && typeof ref.page === 'number' && Number.isSafeInteger(ref.page) && ref.page > 0
-        ? ref.page : null,
-      startMs: kind === 'media' && typeof startMs === 'number' && Number.isSafeInteger(startMs) && startMs >= 0
-        ? startMs : null,
-      blockId: kind === 'note' ? str(ref.blockId) : null,
-      nodeId: kind === 'mindmap' ? str(ref.nodeId) : null,
-      questionId: kind === 'qbank' ? str(ref.questionId) : null,
-    };
-  }
-
-  const id = card.sourceId ?? card.documentId;
   const type = card.sourceType?.toLowerCase() ?? '';
-  const declared = normalizeAnchorKind(type);
-  const target = !declared && ['resource', 'file', 'textbook', 'document', ''].includes(type) ? entity(id) : null;
-  const kind = declared ?? target?.kind;
-  return kind
-    ? parseDsAnchorUri(`ds-anchor://v1/${kind}/${encodeURIComponent(target?.id ?? id)}`, card.originalDocumentName)
-    : null;
+  const kind = normalizeAnchorKind(type);
+  if (!kind && !['resource', 'file', 'textbook', 'document', ''].includes(type)) return null;
+  const origin = sources.target(card.sourceId ?? card.documentId, kind);
+  return origin ? sources.parseDsAnchorUri(
+    `ds-anchor://v1/${origin.kind}/${encodeURIComponent(origin.id)}`, card.originalDocumentName,
+  ) : null;
+}
+
+function resolveTaskSource(
+  ref: Record<string, unknown>, card: examSprintRepo.HydratedAnkiSprintCard, sources: SprintSources,
+): SprintSourceAnchor | null {
+  const str = (value: unknown) => typeof value === 'string' ? nullableTrimmed(value) : null;
+  const rawKind = (str(ref.kind) ?? str(ref.type) ?? '').toLowerCase();
+  const declared = normalizeAnchorKind(rawKind);
+  const label = str(ref.title) ?? card.originalDocumentName;
+  const quote = str(ref.quote);
+  const uri = ref.anchorUri ?? ref.anchor_uri;
+  const anchor = typeof uri === 'string' ? sources.parseDsAnchorUri(uri, label) : null;
+  if (uri != null && !anchor) return null;
+  if (declared && anchor && declared !== anchor.kind) return null;
+  if (!declared && !['resource', 'textbook', 'file', 'document', ''].includes(rawKind)) return null;
+
+  // Compare all supplied handles after alias resolution, never just the raw IDs.
+  const ids = [ref.id, ref.resourceId, ref.source_id].filter((id): id is string => typeof id === 'string' && !!id);
+  let live = anchor ? { id: anchor.resourceId, kind: anchor.kind } : null;
+  for (const id of ids) {
+    const target = sources.target(id, declared ?? live?.kind ?? null);
+    if (!target || (live && (live.id !== target.id || live.kind !== target.kind))) return null;
+    live = target;
+  }
+  if (!live) return null;
+  if (anchor) {
+    const located = sources.withLocation(anchor, ref.page, ref.startMs);
+    return located && { ...located, quote: located.quote ?? quote };
+  }
+  const { kind, id: resourceId } = live;
+  const cue = kind === 'media'
+    ? mediaCitationSecondsFor([card.front, card.back, card.text].join('\n'), resourceId) : null;
+  const startMs = cue !== null ? cue * 1000 : ref.startMs;
+  return {
+    anchorUri: null, kind, resourceId, label, quote,
+    page: kind === 'pdf' && typeof ref.page === 'number' && Number.isSafeInteger(ref.page) && ref.page > 0
+      ? ref.page : null,
+    startMs: kind === 'media' && typeof startMs === 'number' && Number.isSafeInteger(startMs) && startMs >= 0
+      ? startMs : null,
+    blockId: kind === 'note' ? str(ref.blockId) : null,
+    nodeId: kind === 'mindmap' ? str(ref.nodeId) : null,
+    questionId: kind === 'qbank' ? str(ref.questionId) : null,
+  };
 }
 
 function resolveQuestionSourceAnchor(
-  vfsDb: SqlExecutor | null,
+  vfsDb: SqlExecutor,
   question: Question,
   examName: string | null,
   debug: (message: string) => void,
+  sources: SprintSources,
 ): SprintSourceAnchor | null {
-  const edge = examSprintRepo.readOutboundAnchorForSource(
-    vfsDb,
-    'qbank',
-    question.id,
-    '',
-    debug,
+  const edge = examSprintRepo.readOutboundAnchorForSource(vfsDb, 'qbank', question.id, '', debug);
+  const linked = edge && sources.fromEdge(edge);
+  if (linked) return linked;
+
+  for (const ref of question.source_refs ?? []) {
+    const live = ref.source_id && sources.target(ref.source_id, null);
+    if (!live) continue;
+    const page = live.kind === 'pdf' && ref.page != null ? `?page=${ref.page}` : '';
+    const anchor = sources.parseDsAnchorUri(`ds-anchor://v1/${live.kind}/${encodeURIComponent(live.id)}${page}`, examName);
+    if (anchor) return anchor;
+  }
+  return sources.parseDsAnchorUri(
+    `ds-anchor://v1/qbank/${encodeURIComponent(question.exam_id)}?q=${encodeURIComponent(question.id)}`, examName,
   );
-  if (edge !== null) {
-    const resolved = anchorFromOutboundEdge(edge);
-    if (resolved !== null) return resolved;
-  }
-
-  if (Array.isArray(question.source_refs) && question.source_refs.length > 0) {
-    const firstRef = question.source_refs[0]!;
-    const srcId = nullableTrimmed(firstRef.source_id);
-    if (srcId !== null) {
-      const kind: SprintSourceAnchor['kind'] = srcId.startsWith('note_')
-        ? 'note'
-        : srcId.startsWith('mm_')
-          ? 'mindmap'
-          : 'pdf';
-      const page =
-        firstRef.page !== null && firstRef.page !== undefined && Number.isFinite(firstRef.page)
-          ? Math.max(1, Math.trunc(firstRef.page))
-          : null;
-      const uriPage = page !== null ? `?page=${page}` : '';
-      return {
-        anchorUri: `ds-anchor://v1/${kind}/${encodeURIComponent(srcId)}${uriPage}`,
-        kind,
-        resourceId: srcId,
-        label: examName,
-        page,
-        startMs: null,
-        blockId: null,
-        nodeId: null,
-        questionId: question.id,
-        quote: null,
-      };
-    }
-  }
-
-  return {
-    anchorUri: `ds-anchor://v1/qbank/${encodeURIComponent(question.exam_id)}?question=${encodeURIComponent(question.id)}`,
-    kind: 'qbank',
-    resourceId: question.exam_id,
-    label: examName,
-    page: null,
-    startMs: null,
-    blockId: null,
-    nodeId: null,
-    questionId: question.id,
-    quote: null,
-  };
 }
 
 function sanitizeAndMergeBlankRanges(
@@ -1128,6 +1168,7 @@ export class DailySprintService {
     }
 
     const log = this.logger();
+    const sources = createSprintSources(vfsDb, repos.idAlias, msg => log.debug(msg));
     const activePlans: ReviewPlan[] = [];
     try {
       let offset = 0;
@@ -1235,6 +1276,7 @@ export class DailySprintService {
         question,
         examName,
         (msg) => log.debug(msg),
+        sources,
       );
 
       candidates.push({
@@ -1251,7 +1293,7 @@ export class DailySprintService {
         options,
         answer: question.answer ?? null,
         explanation: question.explanation ?? null,
-        structuredData: sanitizeWireJsonValue(question.structured_data),
+        structuredData: sources.projectQuestionData(question.structured_data),
         originalPromptPreview: null,
         originalAnswerPreview: null,
         status: plan.status,
@@ -1284,56 +1326,26 @@ export class DailySprintService {
     mindmapId: string,
     mindmapTitle: string,
     node: RawMindmapNodeShape,
-  ): SprintSourceAnchor {
-    const log = this.logger();
+    sources: SprintSources,
+  ): SprintSourceAnchor | null {
     const edge = examSprintRepo.readOutboundAnchorForSource(
-      vfsDb,
-      'mindmap',
-      mindmapId,
-      node.id,
-      (msg) => log.debug(msg),
+      vfsDb, 'mindmap', mindmapId, node.id, (msg) => this.logger().debug(msg),
     );
-    if (edge !== null) {
-      const fromEdge = anchorFromOutboundEdge(edge);
-      if (fromEdge !== null) return fromEdge;
+    const linked = edge && sources.fromEdge(edge);
+    if (linked) return linked;
+    const href = node.href && sources.parseDsAnchorUri(node.href, mindmapTitle);
+    if (href) return href;
+    for (const ref of node.refs) {
+      const kind = normalizeAnchorKind(ref.type);
+      if (!kind) continue;
+      const location = kind === 'mindmap' ? `?node=${encodeURIComponent(node.id)}` : '';
+      const uri = `ds-anchor://v1/${kind}/${encodeURIComponent(ref.sourceId)}${location}`;
+      const anchor = sources.parseDsAnchorUri(uri, ref.name ?? mindmapTitle);
+      if (anchor) return anchor;
     }
-
-    if (node.href !== null && node.href.startsWith('ds-anchor://v1/')) {
-      const fromHref = parseDsAnchorUri(node.href, mindmapTitle);
-      if (fromHref !== null) return fromHref;
-    }
-
-    if (node.refs.length > 0) {
-      const firstRef = node.refs[0]!;
-      const mappedKind = normalizeAnchorKind(firstRef.type);
-      if (mappedKind !== null) {
-        return {
-          anchorUri: `ds-anchor://v1/${mappedKind}/${encodeURIComponent(firstRef.sourceId)}`,
-          kind: mappedKind,
-          resourceId: firstRef.sourceId,
-          label: firstRef.name ?? mindmapTitle,
-          page: null,
-          startMs: null,
-          blockId: null,
-          nodeId: mappedKind === 'mindmap' ? node.id : null,
-          questionId: null,
-          quote: null,
-        };
-      }
-    }
-
-    return {
-      anchorUri: `ds-anchor://v1/mindmap/${encodeURIComponent(mindmapId)}?node=${encodeURIComponent(node.id)}`,
-      kind: 'mindmap',
-      resourceId: mindmapId,
-      label: mindmapTitle,
-      page: null,
-      startMs: null,
-      blockId: null,
-      nodeId: node.id,
-      questionId: null,
-      quote: null,
-    };
+    return sources.parseDsAnchorUri(
+      `ds-anchor://v1/mindmap/${encodeURIComponent(mindmapId)}?node=${encodeURIComponent(node.id)}`, mindmapTitle,
+    );
   }
 
   private harvestMindmapCandidates(params: {
@@ -1349,6 +1361,7 @@ export class DailySprintService {
     }
 
     const log = this.logger();
+    const sources = createSprintSources(vfsDb, repos.idAlias, msg => log.debug(msg));
     let mindmaps: ReturnType<VfsReposService['mindmaps']['listMindmaps']> = [];
     try {
       mindmaps = repos.mindmaps.listMindmaps(vfsDb);
@@ -1464,7 +1477,8 @@ export class DailySprintService {
             smoothedError >= 0.45 ||
             (attempts === 0 && (hasExplicitBlanks || isHighPriorityTarget));
 
-          out.push({
+          const sourceAnchor = this.resolveMindmapNodeAnchor(vfsDb, mm.id, mindmapTitle, node, sources);
+          if (sourceAnchor) out.push({
             kind: 'mindmap_cloze',
             mindmapId: mm.id,
             mindmapTitle,
@@ -1486,7 +1500,7 @@ export class DailySprintService {
             inActiveSpaceScope: inScope,
             hasExamPriorityTag: isHighPriorityTarget,
             conceptTags,
-            sourceAnchor: this.resolveMindmapNodeAnchor(vfsDb, mm.id, mindmapTitle, node),
+            sourceAnchor,
           });
         }
 
@@ -1630,7 +1644,7 @@ export class DailySprintService {
     );
     const vfsDb = this.tryVfsDb();
     const debugLog = (msg: string) => this.logger().debug(msg);
-    const aliases = this.tryVfsRepos()?.idAlias;
+    const sources = createSprintSources(vfsDb, this.tryVfsRepos()?.idAlias, debugLog);
     const queue: SprintQueueItem[] = [];
     for (const entry of evaluated.selected) {
       const signal = entry.input;
@@ -1648,7 +1662,7 @@ export class DailySprintService {
         ...entry,
         input: {
           ...signal, front: card.front, back: card.back, templateId: card.templateId, fields,
-          sourceAnchor: resolveFsrsCardSourceAnchor(vfsDb, card, debugLog, aliases),
+          sourceAnchor: resolveFsrsCardSourceAnchor(vfsDb, card, debugLog, sources),
         },
       }));
     }
@@ -1685,7 +1699,7 @@ export class DailySprintService {
                 : null,
             answer: cachedVariant.answer ?? null,
             explanation: cachedVariant.explanation ?? null,
-            structuredData: sanitizeWireJsonValue(cachedVariant.structured_data),
+            structuredData: sources.projectQuestionData(cachedVariant.structured_data),
             originalPromptPreview: truncateText(originalQuestion.content, 180),
             originalAnswerPreview: originalQuestion.answer ?? null,
           };
@@ -1721,7 +1735,7 @@ export class DailySprintService {
             options: resolved.options,
             answer: resolved.answer,
             explanation: resolved.explanation,
-            structuredData: sanitizeWireJsonValue(resolved.structuredData),
+            structuredData: sources.projectQuestionData(resolved.structuredData),
             originalPromptPreview: truncateText(originalQuestion.content, 180),
             originalAnswerPreview: originalQuestion.answer ?? null,
           };
@@ -1822,6 +1836,7 @@ export class DailySprintService {
     const vfsDb = this.tryVfsDb();
     const repos = this.tryVfsRepos();
 
+    const sources = createSprintSources(vfsDb, repos?.idAlias, msg => this.logger().debug(msg));
     let originalQuestion: MistakeQuestionRecord | null = null;
     if (qbank !== null) {
       try {
@@ -1872,7 +1887,7 @@ export class DailySprintService {
             : null,
         answer: originalQuestion.answer ?? null,
         explanation: originalQuestion.explanation ?? null,
-        structuredData: sanitizeWireJsonValue(originalQuestion.structured_data),
+        structuredData: sources.projectQuestionData(originalQuestion.structured_data),
         questionType: originalQuestion.question_type,
         fallbackReason: 'image_question_unsupported',
       };
@@ -1888,7 +1903,7 @@ export class DailySprintService {
 
     return {
       ...resolved,
-      structuredData: sanitizeWireJsonValue(resolved.structuredData),
+      structuredData: sources.projectQuestionData(resolved.structuredData),
     };
   }
 

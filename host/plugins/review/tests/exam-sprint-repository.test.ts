@@ -33,6 +33,19 @@ function setup() {
   return { ...fixture, vfs };
 }
 
+function seedSources(vfs: ReturnType<typeof setup>['vfs']) {
+  vfs.exec(`INSERT INTO resources (id, hash, type, created_at, updated_at) VALUES
+      ('r_note', 'note', 'note', 0, 0), ('r_map', 'map', 'mindmap', 0, 0),
+      ('r_book', 'book', 'file', 0, 0), ('r_exam', 'exam', 'exam', 0, 0);
+    INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, created_at, updated_at) VALUES
+      ('book', 'r_book', 'book', 'Text', 1, 'textbook', 'application/pdf', 0, 0),
+      ('lecture', NULL, 'lecture', 'Audio', 1, 'audio', 'audio/mpeg', 0, 0);
+    INSERT INTO notes (id, resource_id, title, created_at, updated_at) VALUES ('note_1', 'r_note', 'Note', 0, 0);
+    INSERT INTO mindmaps (id, resource_id, title, created_at, updated_at) VALUES ('map', 'r_map', 'Map', 0, 0);
+    INSERT INTO exam_sheets (id, resource_id, status, temp_id, metadata_json, preview_json, created_at, updated_at)
+      VALUES ('exam', 'r_exam', 'completed', 'temp', '{}', '{}', 0, 0);`);
+}
+
 function seedCard(db: ReturnType<typeof mistakesFixture>['db'], id: string, sourceId: string) {
   db.run(`INSERT INTO document_tasks (id, document_id, original_document_name, segment_index,
     content_segment, status, anki_generation_options_json) VALUES (?1, ?2, 'Notes', 0, '', 'Completed', '{}')`, [`task_${id}`, sourceId]);
@@ -44,6 +57,7 @@ function seedCard(db: ReturnType<typeof mistakesFixture>['db'], id: string, sour
 describe('Sprint SQL against migration schemas', () => {
   it('plays Basic and Cloze cards from generation and local save with their exact source links', async () => {
     const { db, storage, vfs } = setup();
+    seedSources(vfs);
     const config = {
       id: 'test', model: 'test', enabled: true, modelAdapter: 'openai', apiKey: '', maxOutputTokens: 4096,
       apiProtocol: 'openai_chat', providerType: 'openai', baseUrl: 'https://example.test/v1',
@@ -119,8 +133,12 @@ describe('Sprint SQL against migration schemas', () => {
       INSERT INTO resources (id, hash, type, source_id, created_at, updated_at)
         VALUES ('res_book', 'hash1', 'file', 'old_book', 0, 0), ('res_note', 'hash2', 'note', 'note', 0, 0),
           ('ambiguous', 'hash3', 'file', NULL, 0, 0);
-      INSERT INTO notes (id, resource_id, title, created_at, updated_at) VALUES ('note', 'res_note', 'Note', 0, 0);
+      INSERT INTO resources (id, hash, type, created_at, updated_at) VALUES ('res_n', 'hash4', 'note', 0, 0);
+      INSERT INTO notes (id, resource_id, title, created_at, updated_at) VALUES
+        ('note', 'res_note', 'Note', 0, 0), ('n', 'res_n', 'N', 0, 0);
       INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, created_at, updated_at, deleted_at) VALUES
+        ('old', NULL, 'old', 'old', 1, 'attachment', 'application/pdf', 0, 0, NULL),
+        ('f', NULL, 'f', 'f', 1, 'document', 'application/pdf', 0, 0, NULL),
         ('book', NULL, '1', 'book', 1, 'document', 'application/pdf', 0, 0, NULL),
         ('tb_office', NULL, '2', 'book.pdf', 1, 'document', 'application/msword', 0, 0, NULL),
         ('att_epub', NULL, '3', 'book.pdf', 1, 'document', 'application/epub+zip', 0, 0, NULL),
@@ -166,6 +184,127 @@ describe('Sprint SQL against migration schemas', () => {
     expect(anchors.get('upper')).toMatchObject({ kind: 'note', blockId: 'b' });
     expect(anchors.get('lower')).toMatchObject({ kind: 'pdf', page: 2 });
     for (const id of [...missing, 'conflict', 'mixed']) expect(anchors.get(id), id).toBeNull();
+  });
+
+  it('retains explicit card links only when VFS is unavailable or the target is live', async () => {
+    const { db, storage } = setup();
+    seedCard(db, 'offline', 'missing');
+    const uri = 'ds-anchor://v1/pdf/book?page=8';
+    db.run("UPDATE anki_cards SET extra_fields_json = ?1 WHERE id = 'offline'", [JSON.stringify({ _source_anchor: uri })]);
+    const host = await createTestHost({ plugins: [review], provide: { storage } });
+    hosts.push(host);
+    const service = new DailySprintService(host.ctx);
+    const request = { spaceId: null, enableAiVariants: false };
+    expect((await service.buildDailySprintPlan(request)).items[0]?.sourceAnchor).toBeNull();
+    const database = storage.database.bind(storage);
+    vi.spyOn(storage, 'database').mockImplementation(name => {
+      if (name === 'vfs') throw new Error('VFS unavailable');
+      return database(name);
+    });
+    expect((await service.buildDailySprintPlan(request)).items[0]).toMatchObject({
+      sourceAnchor: { anchorUri: uri, page: 8 }, fields: { _source_anchor: uri },
+    });
+  });
+
+  it('checks parent tombstones on every direct entity lookup and requires PDF MIME for legacy types', () => {
+    const { vfs } = setup();
+    seedSources(vfs);
+    const read = (id: string) => repo.readSprintEntity(vfs, id, undefined, vi.fn());
+    for (const type of ['textbook', 'attachment']) {
+      for (const mime of ['application/octet-stream', 'application/epub+zip', 'application/msword', null, 'application/pdf']) {
+        vfs.run("UPDATE files SET type = ?1, mime_type = ?2, file_name = 'text.pdf' WHERE id = 'book'", [type, mime]);
+        expect(read('book')).toEqual(mime === 'application/pdf' ? { id: 'book', kind: 'pdf' } : null);
+      }
+    }
+    const ids = ['book', 'map', 'note_1', 'exam'];
+    for (const id of ids) expect(read(id)?.id).toBe(id);
+    vfs.exec('UPDATE resources SET deleted_at = 1');
+    for (const id of ids) expect(read(id)).toBeNull();
+    expect(read('lecture')).toEqual({ kind: 'media', id: 'lecture' });
+  });
+
+  it('projects only live canonical links across card fields, edges, task refs and origins', async () => {
+    const { db, vfs, storage } = setup();
+    seedSources(vfs);
+    vfs.exec(`CREATE TABLE __sync_id_aliases(table_name TEXT, remote_id TEXT, canonical_id TEXT);
+      INSERT INTO __sync_id_aliases VALUES ('files','remote','book'), ('files','sound','lecture'),
+        ('notes','memo','note_1'), ('mindmaps','diagram','map'), ('exam_sheets','test','exam');
+      INSERT INTO files (id, sha256, file_name, size, type, mime_type, created_at, updated_at)
+        VALUES ('word', 'word', 'word.pdf', 1, 'document', 'application/msword', 0, 0);`);
+    const pdf = 'ds-anchor://v1/pdf/remote?page=4&rect=0,0,0.5,0.5&quote=A%20B&label=Text';
+    const canonical = pdf.replace('remote', 'book');
+    const media = 'ds-anchor://v1/media/sound?t=900&end=1800';
+    const note = 'ds-anchor://v1/note/memo?block=b&heading=Title';
+    const bad = 'ds-anchor://v1/pdf/word?page=2';
+    const secondary = JSON.stringify([bad, media, { kind: 'note', resourceId: 'memo', anchorUri: note },
+      { kind: 'mindmap', resourceId: 'diagram', nodeId: 'leaf' }, { kind: 'pdf', resourceId: 'lecture', page: 2 }]);
+    const lists = ['SourceAnchors', 'source_anchors', 'Anchors', 'anchors', 'AnchorsJson', '_source_anchors_extra'];
+    const fields = {
+      _source_anchor: pdf, SourceAnchorUri: bad, source_anchor_uri: 'ds-anchor://v1/note/book',
+      ...Object.fromEntries(lists.map(key => [key, secondary])),
+      Excerpts: JSON.stringify([{ text: 'keep', anchorUri: bad }, { anchor: pdf, anchorUri: note }]),
+    };
+    const refs: Record<string, unknown> = {
+      fields: null, legacy: null, edge: null, reverse: null, mismatch: null, scalar: media,
+      structured: { kind: 'pdf', id: 'book', anchorUri: pdf },
+      exam: 'ds-anchor://v1/qbank/test?q=Q1', node: 'ds-anchor://v1/mindmap/diagram?node=leaf',
+      badScalar: bad, badRef: { kind: 'pdf', id: 'word', anchorUri: bad },
+      duplicate: 'ds-anchor://v1/pdf/book?page=2&page=5', reversed: media + '&startMs=1000',
+      fallback: bad, origin: null,
+    };
+    for (const [id, source_ref] of Object.entries(refs)) {
+      seedCard(db, id, ['origin', 'fallback'].includes(id) ? 'memo' : 'missing');
+      db.run('UPDATE document_tasks SET anki_generation_options_json = ?1 WHERE id = ?2',
+        [JSON.stringify({ source_ref }), 'task_' + id]);
+    }
+    db.run("UPDATE anki_cards SET extra_fields_json = ?1 WHERE id = 'fields'", [JSON.stringify(fields)]);
+    db.run("UPDATE anki_cards SET extra_fields_json = ?1 WHERE id = 'legacy'",
+      [JSON.stringify({ _source_anchor: bad, SourceAnchorUri: note, source_anchor_uri: pdf })]);
+    for (const [id, target, uri] of [['edge', 'book', pdf], ['reverse', 'remote', canonical],
+      ['mismatch', 'lecture', pdf], ['legacy', 'book', pdf]] as const) {
+      vfs.run(`INSERT INTO vfs_anchor_edges (edge_id, source_kind, source_resource_id, source_sub_id, source_anchor_uri,
+        target_kind, target_resource_id, target_anchor_uri, created_at, updated_at)
+        VALUES (?1, 'flashcard', ?1, '', 'ds-anchor://v1/flashcard/card', 'pdf', ?2, ?3, 0, 0)`, [id, target, uri]);
+    }
+    const host = await createTestHost({ plugins: [review, vfsRepos], provide: {
+      storage, paths: { appDataDir: dirname(db.path), os: { temp: tmpdir() }, dataSpaceDeviceId: async () => 'device' },
+    } });
+    hosts.push(host);
+    const sprint = new DailySprintService(host.ctx);
+    async function build() {
+      const plan = await sprint.buildDailySprintPlan({ spaceId: null, enableAiVariants: false, sprintBudgetMinutesOverride: 60 });
+      return new Map(plan.items.filter(item => item.kind === 'fsrs_card').map(item => [item.ankiCardId, item]));
+    }
+    const cards = await build();
+    for (const id of ['fields', 'edge', 'reverse', 'structured']) {
+      expect(cards.get(id)?.sourceAnchor, id).toMatchObject({ resourceId: 'book', anchorUri: canonical });
+    }
+    const projected = cards.get('fields')!.fields;
+    expect(projected._source_anchor).toBe(canonical);
+    expect(projected.SourceAnchorUri).toBeUndefined();
+    expect(projected.source_anchor_uri).toBeUndefined();
+    const liveNote = note.replace('memo', 'note_1');
+    const liveMedia = media.replace('sound', 'lecture');
+    for (const key of lists) expect(JSON.parse(projected[key]!)).toEqual([
+      liveMedia, { kind: 'note', resourceId: 'note_1', anchorUri: liveNote },
+      { kind: 'mindmap', resourceId: 'map', nodeId: 'leaf' },
+    ]);
+    expect(JSON.parse(projected.Excerpts!)).toEqual([{ text: 'keep' }, { anchor: canonical, anchorUri: liveNote }]);
+    expect(cards.get('legacy')?.fields).toMatchObject({ SourceAnchorUri: liveNote, source_anchor_uri: canonical });
+    expect(cards.get('legacy')?.fields._source_anchor).toBeUndefined();
+    expect(cards.get('legacy')?.sourceAnchor?.anchorUri).toBe(liveNote);
+    expect(cards.get('scalar')?.sourceAnchor?.anchorUri).toBe(liveMedia);
+    expect(cards.get('exam')?.sourceAnchor?.anchorUri).toBe('ds-anchor://v1/qbank/exam?q=Q1');
+    expect(cards.get('node')?.sourceAnchor?.anchorUri).toBe('ds-anchor://v1/mindmap/map?node=leaf');
+    for (const id of ['badScalar', 'badRef', 'duplicate', 'reversed', 'mismatch']) {
+      expect(cards.get(id)?.sourceAnchor, id).toBeNull();
+    }
+    for (const id of ['origin', 'fallback']) expect(cards.get(id)?.sourceAnchor?.resourceId).toBe('note_1');
+    vfs.exec('UPDATE resources SET deleted_at = 1; UPDATE files SET deleted_at = 1 WHERE id = \'lecture\';');
+    const after = await build();
+    for (const id of Object.keys(refs)) expect(after.get(id)?.sourceAnchor, id).toBeNull();
+    for (const key of [...lists, '_source_anchor']) expect(after.get('fields')?.fields[key]).toBeUndefined();
+    expect(JSON.parse(after.get('fields')!.fields.Excerpts!)).toEqual([{ text: 'keep' }, {}]);
   });
 
   it('expands canonical subfolders, nested/cyclic mounts and resource aliases without leaking a missing scope', () => {
@@ -256,6 +395,7 @@ describe('Sprint SQL against migration schemas', () => {
 
   it('ranks occlusions without reading playback data and resolves sources only for the final sprint', async () => {
     const { db, vfs, storage } = setup();
+    seedSources(vfs);
     seedCard(db, 'template', 'note');
     db.exec(`UPDATE fsrs_card_states SET suspended = 1;
       WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 40)

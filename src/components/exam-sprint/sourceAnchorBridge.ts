@@ -72,146 +72,69 @@ function resolvedFromSemanticAnchor(
   };
 }
 
-function parseLegacyDsAnchorUri(rawUri: string): ResolvedSprintSourceAnchor | null {
-  const trimmed = rawUri.trim();
-  if (!trimmed.startsWith('ds-anchor://v1/')) return null;
+const legacyAnchorKeys = new Map([
+  ['p', 'page'], ['ms', 't'], ['startMs', 't'], ['endMs', 'end'],
+  ['blockId', 'block'], ['nodeId', 'node'], ['question', 'q'], ['questionId', 'q'],
+]);
 
-  const strict = parseSemanticAnchor(trimmed);
-  if (strict) {
-    // Older sprint records use ?question= where canonical anchors use ?q=.
-    if (strict.kind === 'qbank' && !strict.questionId) {
-      const query = new URLSearchParams(trimmed.split('?')[1]);
-      const questionId = nullableTrimmed(query.get('question') ?? query.get('questionId'));
-      if (questionId) return resolvedFromSemanticAnchor({ ...strict, questionId });
-    }
-    return resolvedFromSemanticAnchor(strict, trimmed);
-  }
-
-  const rest = trimmed.slice('ds-anchor://v1/'.length);
-  const qIndex = rest.indexOf('?');
-  const pathPart = qIndex >= 0 ? rest.slice(0, qIndex) : rest;
-  const queryPart = qIndex >= 0 ? rest.slice(qIndex + 1) : '';
-  const segments = pathPart.split('/').filter((seg) => seg.length > 0);
-  if (segments.length < 2) return null;
-
-  const kind = normalizeAnchorKind(segments[0]);
-  if (!kind || kind === 'custom' || kind === 'epub') return null;
-
-  let resourceId: string;
-  try {
-    resourceId = decodeURIComponent(segments[1]!);
-  } catch {
-    resourceId = segments[1]!;
-  }
-  if (!resourceId.trim()) return null;
-
-  const params = new URLSearchParams(queryPart);
-  const pageRaw = params.get('page') ?? params.get('p');
-  const page =
-    pageRaw !== null && Number.isFinite(Number(pageRaw)) && Number(pageRaw) >= 1
-      ? Math.trunc(Number(pageRaw))
-      : null;
-
-  const startRaw = params.get('t') ?? params.get('startMs') ?? params.get('ms');
-  const startMs =
-    startRaw !== null && Number.isFinite(Number(startRaw)) && Number(startRaw) >= 0
-      ? Math.trunc(Number(startRaw))
-      : null;
-
-  const endRaw = params.get('end') ?? params.get('endMs');
-  const endMs =
-    endRaw !== null && Number.isFinite(Number(endRaw)) && Number(endRaw) >= 0
-      ? Math.trunc(Number(endRaw))
-      : null;
-
-  const blockId = nullableTrimmed(params.get('block') ?? params.get('blockId'));
-  const nodeId = nullableTrimmed(params.get('node') ?? params.get('nodeId'));
-  const questionId = nullableTrimmed(params.get('q') ?? params.get('question') ?? params.get('questionId'));
-  const quote = nullableTrimmed(params.get('quote'));
-  const label = nullableTrimmed(params.get('label'));
-
-  const candidateSemantic = buildBestEffortSemanticAnchor({
-    kind,
-    resourceId,
-    label,
-    page,
-    startMs,
-    endMs,
-    blockId,
-    nodeId,
-    questionId,
-    quote,
-  });
-
-  return {
-    canonicalUri: trimmed,
-    semanticAnchor: candidateSemantic,
-    kind,
-    resourceId,
-    label,
-    page,
-    startMs,
-    endMs,
-    blockId,
-    nodeId,
-    questionId,
-    quote,
-  };
+function validResourceId(id: string): boolean {
+  return !!id && id === id.trim() && id !== '.' && !id.includes('..') && !/[\\/\x00-\x1f\x7f]/.test(id);
 }
 
-function buildBestEffortSemanticAnchor(fields: {
-  kind: SemanticAnchorKind;
-  resourceId: string;
-  label: string | null;
-  page: number | null;
-  startMs: number | null;
-  endMs?: number | null;
-  blockId: string | null;
-  nodeId: string | null;
-  questionId: string | null;
-  quote: string | null;
-}): SemanticAnchor | null {
-  const base = {
-    resourceId: fields.resourceId,
-    ...(fields.label ? { label: fields.label } : {}),
-  };
-  switch (fields.kind) {
-    case 'pdf':
-      return sanitizeSemanticAnchor({
-        kind: 'pdf',
-        ...base,
-        page: fields.page !== null && fields.page >= 1 ? fields.page : 1,
-        ...(fields.quote ? { quote: fields.quote } : {}),
-      });
-    case 'media':
-      return sanitizeSemanticAnchor({
-        kind: 'media',
-        ...base,
-        startMs: fields.startMs !== null && fields.startMs >= 0 ? fields.startMs : 0,
-        ...(fields.endMs !== null && fields.endMs !== undefined ? { endMs: fields.endMs } : {}),
-        ...(fields.quote ? { quote: fields.quote } : {}),
-      });
-    case 'note':
-      return sanitizeSemanticAnchor({
-        kind: 'note',
-        ...base,
-        ...(fields.blockId ? { blockId: fields.blockId } : {}),
-      });
-    case 'mindmap':
-      return sanitizeSemanticAnchor({
-        kind: 'mindmap',
-        ...base,
-        ...(fields.nodeId ? { nodeId: fields.nodeId } : {}),
-      });
-    case 'qbank':
-      return sanitizeSemanticAnchor({
-        kind: 'qbank',
-        ...base,
-        ...(fields.questionId ? { questionId: fields.questionId } : {}),
-      });
-    default:
-      return null;
+function anchorParams(query: string): URLSearchParams | null {
+  // URLSearchParams silently replaces malformed UTF-8 and keeps duplicate keys.
+  try {
+    decodeURIComponent(query);
+  } catch {
+    return null;
   }
+  const params = new URLSearchParams();
+  for (const [key, value] of new URLSearchParams(query)) {
+    const name = legacyAnchorKeys.get(key) ?? key;
+    if (params.has(name) && params.get(name) !== value) return null;
+    params.set(name, value);
+  }
+  for (const name of ['page', 't', 'end']) {
+    const raw = params.get(name);
+    if (raw !== null && (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)))) return null;
+  }
+  if (params.has('page') && Number(params.get('page')) < 1) return null;
+  if (params.has('end') && Number(params.get('end')) < Number(params.get('t'))) return null;
+  if (params.has('rect')) {
+    const parts = params.get('rect')!.split(',');
+    const [x, y, w, h] = parts.map(Number) as [number, number, number, number];
+    if (parts.length !== 4 || parts.some(part => !part.trim() || !Number.isFinite(Number(part)))
+      || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1.000001 || y + h > 1.000001) return null;
+  }
+  return params;
+}
+
+function parseLegacyDsAnchorUri(uri: string): ResolvedSprintSourceAnchor | null {
+  const prefix = 'ds-anchor://v1/';
+  if (!uri.startsWith(prefix) || uri.includes('#')) return null;
+  const rest = uri.slice(prefix.length);
+  const separator = rest.indexOf('?');
+  const path = separator < 0 ? rest : rest.slice(0, separator);
+  const query = separator < 0 ? '' : rest.slice(separator + 1);
+  const segments = path.split('/');
+  if (segments.length !== 2) return null;
+  try {
+    if (!validResourceId(decodeURIComponent(segments[1]!))) return null;
+  } catch {
+    return null;
+  }
+
+  const params = anchorParams(query);
+  if (!params) return null;
+  // A bare card origin opens at the beginning. Never default a supplied invalid locator.
+  const original = new URLSearchParams(query);
+  if (segments[0] === 'pdf' && !params.has('page')) params.set('page', '1');
+  if (segments[0] === 'media' && !params.has('t')) params.set('t', '0');
+  const canonicalUri = params.toString() === original.toString() ? uri : `${prefix}${path}?${params}`;
+  const semantic = parseSemanticAnchor(canonicalUri);
+  if (!semantic || !validResourceId(semantic.resourceId)) return null;
+  const resolved = resolvedFromSemanticAnchor(semantic, canonicalUri);
+  return { ...resolved, quote: resolved.quote ?? nullableTrimmed(params.get('quote')) };
 }
 
 export function normalizeSprintAnchorInput(
@@ -222,19 +145,12 @@ export function normalizeSprintAnchorInput(
   }
   if (!isRecord(raw)) return null;
 
-  // 1. Direct `SemanticAnchor` from `@/ui-kernel/contracts/interop`
-  const directSemantic = sanitizeSemanticAnchor(raw);
-  if (directSemantic && !('anchorUri' in raw)) {
-    return resolvedFromSemanticAnchor(directSemantic);
-  }
-
-  // 2. `SprintSourceAnchor` or serialized hybrid anchor record
-  const explicitUri = nullableTrimmed(raw.anchorUri);
-  const resolved = explicitUri ? parseLegacyDsAnchorUri(explicitUri) : null;
+  const explicitUri = raw.anchorUri;
+  const resolved = typeof explicitUri === 'string' ? parseLegacyDsAnchorUri(explicitUri) : null;
+  if (explicitUri != null && !resolved) return null;
   const kind = normalizeAnchorKind(raw.kind);
-  const resourceId = nullableTrimmed(raw.resourceId);
-
-  if (!kind || !resourceId) return resolved;
+  const resourceId = raw.resourceId;
+  if (!kind || typeof resourceId !== 'string' || !validResourceId(resourceId)) return resolved;
   if (resolved?.semanticAnchor) {
     // The envelope may omit exact locations (PDF crops, media ranges, note blocks).
     // Keep its title and excerpt, but use the link as the authoritative destination.
@@ -246,61 +162,15 @@ export function normalizeSprintAnchorInput(
     };
   }
 
-  const page =
-    typeof raw.page === 'number' && Number.isFinite(raw.page) && raw.page >= 1
-      ? Math.trunc(raw.page)
-      : null;
-  const startMs =
-    typeof raw.startMs === 'number' && Number.isFinite(raw.startMs) && raw.startMs >= 0
-      ? Math.trunc(raw.startMs)
-      : null;
-  const endMs =
-    typeof raw.endMs === 'number' && Number.isFinite(raw.endMs) && raw.endMs >= 0
-      ? Math.trunc(raw.endMs)
-      : null;
-  const blockId = nullableTrimmed(raw.blockId);
-  const nodeId = nullableTrimmed(raw.nodeId);
-  const questionId = nullableTrimmed(raw.questionId);
-  const quote = nullableTrimmed(raw.quote);
-  const label = nullableTrimmed(raw.label);
-
-  const semantic =
-    directSemantic
-    ?? buildBestEffortSemanticAnchor({
-      kind,
-      resourceId,
-      label,
-      page,
-      startMs,
-      endMs,
-      blockId,
-      nodeId,
-      questionId,
-      quote,
-    });
-
-  let canonicalUri: string;
-  if (explicitUri && explicitUri.startsWith('ds-anchor://v1/')) {
-    canonicalUri = explicitUri;
-  } else if (semantic) {
-    canonicalUri = serializeSemanticAnchor(semantic);
-  } else {
-    canonicalUri = `ds-anchor://v1/${kind}/${encodeURIComponent(resourceId)}`;
-  }
-
+  const semantic = sanitizeSemanticAnchor({
+    ...raw, kind, resourceId,
+    page: raw.page ?? 1,
+    startMs: raw.startMs ?? 0,
+  });
+  if (!semantic) return null;
   return {
-    canonicalUri,
-    semanticAnchor: semantic,
-    kind,
-    resourceId,
-    label,
-    page,
-    startMs,
-    endMs,
-    blockId,
-    nodeId,
-    questionId,
-    quote,
+    ...resolvedFromSemanticAnchor(semantic),
+    quote: 'quote' in semantic ? semantic.quote ?? null : nullableTrimmed(raw.quote),
   };
 }
 
@@ -355,6 +225,11 @@ export function resolveItemSourceAnchors(
   }
 
   if (item.kind === 'fsrs_card') {
+    // Prefer the host's verified card projection, then legacy fields in standalone stages.
+    if (item.sourceAnchor) pushAnchor(item.sourceAnchor);
+    for (const uri of [item.fields._source_anchor, item.fields.SourceAnchorUri, item.fields.source_anchor_uri]) {
+      if (uri) pushAnchor(uri);
+    }
     const fieldCandidates = [
       item.fields.SourceAnchors,
       item.fields.source_anchors,
@@ -401,13 +276,9 @@ export function resolveItemSourceAnchors(
     }
   }
 
-  if (item.sourceAnchor) {
-    pushAnchor(item.sourceAnchor);
-  }
-
-  // Keep the existing explicit source/excerpt order. Projected fields also occur in standalone stages.
-  if (item.kind === 'fsrs_card') {
-    if (item.fields._source_anchor) pushAnchor(item.fields._source_anchor);
+  if (item.kind !== 'fsrs_card') {
+    if (item.sourceAnchor) pushAnchor(item.sourceAnchor);
+  } else {
     for (const raw of [item.fields._source_anchors_extra, item.fields.AnchorsJson]) {
       for (const entry of parseJsonAnchorList(raw)) pushAnchor(entry);
     }

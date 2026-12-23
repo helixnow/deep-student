@@ -413,14 +413,22 @@ export function readSprintEntity(
     if (resource?.deleted_at != null) return null;
     const sourceId = nullableTrimmedString(resource?.source_id) ?? id;
     const rows = db.all<{ id: string; kind: 'note' | 'mindmap' | 'qbank' | 'file'; type: string | null; mime: string | null }>(
-      `SELECT id, 'file' AS kind, type, mime_type AS mime FROM files
-         WHERE (id = ?2 OR resource_id = ?1) AND deleted_at IS NULL AND status = 'active'
-       UNION ALL SELECT id, 'note', NULL, NULL FROM notes
-         WHERE (id = ?3 OR resource_id = ?1) AND deleted_at IS NULL
-       UNION ALL SELECT id, 'mindmap', NULL, NULL FROM mindmaps
-         WHERE (id = ?4 OR resource_id = ?1) AND deleted_at IS NULL
-       UNION ALL SELECT id, 'qbank', NULL, NULL FROM exam_sheets
-         WHERE (id = ?5 OR resource_id = ?1) AND deleted_at IS NULL`,
+      `SELECT f.id, 'file' AS kind, f.type, f.mime_type AS mime FROM files f
+         LEFT JOIN resources r ON r.id = f.resource_id
+         WHERE (f.id = ?2 OR f.resource_id = ?1) AND f.deleted_at IS NULL AND f.status = 'active'
+           AND (r.id IS NULL OR r.deleted_at IS NULL)
+       UNION ALL SELECT f.id, 'note', NULL, NULL FROM notes f
+         LEFT JOIN resources r ON r.id = f.resource_id
+         WHERE (f.id = ?3 OR f.resource_id = ?1) AND f.deleted_at IS NULL
+           AND (r.id IS NULL OR r.deleted_at IS NULL)
+       UNION ALL SELECT f.id, 'mindmap', NULL, NULL FROM mindmaps f
+         LEFT JOIN resources r ON r.id = f.resource_id
+         WHERE (f.id = ?4 OR f.resource_id = ?1) AND f.deleted_at IS NULL
+           AND (r.id IS NULL OR r.deleted_at IS NULL)
+       UNION ALL SELECT f.id, 'qbank', NULL, NULL FROM exam_sheets f
+         LEFT JOIN resources r ON r.id = f.resource_id
+         WHERE (f.id = ?5 OR f.resource_id = ?1) AND f.deleted_at IS NULL
+           AND (r.id IS NULL OR r.deleted_at IS NULL)`,
       [resource ? resourceId : null, canonical('files', sourceId), canonical('notes', sourceId),
         canonical('mindmaps', sourceId), canonical('exam_sheets', sourceId)],
     );
@@ -430,7 +438,7 @@ export function readSprintEntity(
     const type = row.type?.toLowerCase();
     const mime = row.mime?.split(';')[0]?.trim().toLowerCase();
     const generic = !mime || mime === 'application/octet-stream';
-    if ((mime === 'application/pdf' && ['document', 'file', 'pdf'].includes(type ?? ''))
+    if ((mime === 'application/pdf' && ['document', 'file', 'pdf', 'textbook', 'attachment'].includes(type ?? ''))
       || (generic && type === 'pdf')) return { id: row.id, kind: 'pdf' };
     const media = type === 'audio' || type === 'video' || type === 'media';
     if ((generic && media) || ((media || type === 'document' || type === 'file')
