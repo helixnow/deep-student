@@ -109,6 +109,9 @@
     "yaml": "^2.8.2"
   },
   "overrides": {
+    "@deepseek-ai/libreoffice-kit": {
+      "fflate": "$fflate"
+    },
     "exceljs": {
       "unzipper": "0.12.5"
     },
