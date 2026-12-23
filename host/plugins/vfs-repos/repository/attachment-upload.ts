@@ -90,7 +90,7 @@ export class AttachmentUploadPipeline {
       if (!startsWithPdfHeader(data)) {
         throw invalidArgument('content', '不是有效的 PDF 文档（缺少 PDF 文件头）');
       }
-      try { this.host.processing?.checkPdfEncryption(data, params.name); }
+      try { await this.host.processing?.checkPdfEncryption(data, params.name); }
       catch (error) { throw invalidArgument('content', errorMessage(error)); }
     }
 
@@ -111,7 +111,8 @@ export class AttachmentUploadPipeline {
           || existing.name.toLowerCase().endsWith('.pdf');
         const needsRepair = isExistingPdf && (existing.pageCount ?? 0) === 0
           && (existing.extractedText === undefined || existing.extractedText.trim() === '');
-        if (needsRepair && this.host.processing !== null) {
+        if (needsRepair && this.host.processing !== null
+          && this.host.getProcessingStatus(conn, existing.id)[0] !== 'cancelled') {
           await this.repairExistingPdf(conn, blobsDir, data, existing);
         }
       }
@@ -404,7 +405,8 @@ export class AttachmentUploadPipeline {
       const readyModes = hasText ? ['text'] : [];
       const progress = JSON.stringify({ stage: 'page_compression', percent: 25, readyModes });
       conn.run(`UPDATE files SET preview_json = ?1, extracted_text = ?2, page_count = ?3,
-          processing_status = 'page_compression', processing_progress = ?4 WHERE id = ?5`,
+          processing_status = 'page_compression', processing_progress = ?4
+          WHERE id = ?5 AND processing_status IS NOT 'cancelled'`,
       [repairedPreview, repairedText, repairedPages, progress, existing.id]);
       logInfo(`[VFS::AttachmentRepo] Repaired PDF ${existing.id}: pages=${repairedPages}, `
         + `text_len=${utf8Length(repairedText)}`);

@@ -160,7 +160,8 @@ function formatPdfPageText(
 }
 
 export function formatPdfTextWithPageMarkers(name: string, sourceId: string, text: string): string {
-  const ocrPages = splitPdfTextByOcrHeaders(text);
+  // Physical page boundaries take priority over header-like text in a document.
+  const ocrPages = text.includes('\f') ? null : splitPdfTextByOcrHeaders(text);
   if (ocrPages && ocrPages.length > 0) {
     return ocrPages
       .map(page => formatPdfPageText(name, sourceId, page.pageNumber, page.text, true))
@@ -179,12 +180,13 @@ export function formatPdfTextWithPageMarkers(name: string, sourceId: string, tex
 function splitPdfTextByOcrHeaders(
   text: string
 ): Array<{ pageNumber: number; text: string }> | null {
-  const regex = /---\s*第\s*(\d+)\s*页\s*---/g;
+  const regex = /^---[ \t]*第[ \t]*(\d+)[ \t]*页[ \t]*---[ \t]*$/gm;
   let match: RegExpExecArray | null;
   const pages: Array<{ pageNumber: number; text: string }> = [];
   let lastContentStart = 0;
 
   while ((match = regex.exec(text)) !== null) {
+    if (!pages.length && text.slice(0, match.index).trim()) return null;
     const pageNumber = Number(match[1]);
     if (!Number.isFinite(pageNumber) || pageNumber <= 0) {
       continue;
@@ -211,7 +213,9 @@ function parseOcrPageBlock(text: string): { pageNumber: number; text: string } |
 }
 
 function stripPdfOcrBlocks(text: string): string {
-  return text.replace(/<pdf_ocr[^>]*>[\s\S]*?<\/pdf_ocr>/gi, '').trim();
+  // Form feeds at either end are physical page boundaries.
+  const native = text.replace(/<pdf_ocr[^>]*>[\s\S]*?<\/pdf_ocr>/gi, '');
+  return native.trim() ? native : '';
 }
 
 function shouldWrapPdfText(text: string): boolean {
@@ -225,6 +229,36 @@ function extractPdfOcrFromContent(content?: string): string | null {
     .filter(Boolean);
   if (matches.length === 0) return null;
   return matches.join('\n\n');
+}
+
+/** The host already escapes OCR in <pdf_ocr>. Undo just that layer before formatting. */
+function decodeOcrContent(text: string): string {
+  return text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+}
+
+/** Older references prefix the whole OCR block. Newer ones place it on its page. */
+export function formatMixedPdfPages(
+  name: string, sourceId: string, content: string, native = stripPdfOcrBlocks(content),
+  displayNative = native,
+): string | null {
+  const ocr = extractPdfOcrFromContent(content);
+  const scans = ocr ? splitPdfTextByOcrHeaders(ocr) : null;
+  if (!scans?.length || !native) return null;
+  const pages = native.split('\f');
+  if (scans.some(page => page.pageNumber > pages.length)) return null;
+  const entries = scans.map(({ pageNumber, text }) => ({
+    pageNumber,
+    text: createXmlTextBlock('pdf_ocr', formatPdfPageText(name, sourceId, pageNumber, decodeOcrContent(text), true),
+      { name, source_id: sourceId }).text,
+  }));
+  // Truncate the native source before adding markup. OCR pages retain their original numbers.
+  const displayPages = displayNative === native ? pages : displayNative.split('\f');
+  displayPages.forEach((part, index) => {
+    if (part.trim()) entries.push({
+      pageNumber: index + 1, text: formatPdfPageText(name, sourceId, index + 1, part, true),
+    });
+  });
+  return entries.sort((a, b) => a.pageNumber - b.pageNumber).map(entry => entry.text).join('\n\n');
 }
 
 /**
@@ -313,11 +347,19 @@ export const fileDefinition: ContextTypeDefinition = {
           console.warn('[FileDef] PDF image mode but no multimodal blocks:', sourceId);
         }
         
+        const MAX_TEXT_LENGTH = 100 * 1024;
+        const raw = resolved.content || '';
+        const native = includeOcr ? stripPdfOcrBlocks(raw) : raw;
+        const displayContent = native.slice(0, MAX_TEXT_LENGTH);
+        const mixed = includeOcr && includeText
+          ? formatMixedPdfPages(name, sourceId, raw, native, displayContent) : null;
         // 2. OCR 模式：从 multimodalBlocks 中获取 OCR 文本块
-        if (includeOcr) {
-          const ocrBlocks = resolved.multimodalBlocks?.filter(b => b.type === 'text');
+        if (includeOcr && !mixed) {
+          const ocrBlocks = resolved.multimodalBlocks?.filter(b =>
+            b.type === 'text' && b.text?.trim() && !b.text.trim().startsWith('<pdf_page'));
           if (ocrBlocks && ocrBlocks.length > 0) {
             const ocrPages: string[] = [];
+            const nativePages = includeText ? displayContent.split('\f') : [];
             ocrBlocks.forEach((block, index) => {
               const raw = block.text || '';
               if (!raw.trim()) return;
@@ -325,6 +367,7 @@ export const fileDefinition: ContextTypeDefinition = {
               const parsed = parseOcrPageBlock(raw);
               const pageNumber = parsed?.pageNumber ?? (index + 1);
               const pageText = parsed?.text ?? raw;
+              if (parsed && escapeXmlContent(nativePages[pageNumber - 1]?.trim() ?? '') === pageText.trim()) return;
               const pageContent = formatPdfPageText(
                 name,
                 sourceId,
@@ -344,12 +387,12 @@ export const fileDefinition: ContextTypeDefinition = {
             const fallbackOcr = extractPdfOcrFromContent(resolved.content);
             if (fallbackOcr) {
               const formatted = shouldWrapPdfText(fallbackOcr)
-                ? formatPdfTextWithPageMarkers(name, sourceId, fallbackOcr)
+                ? formatPdfTextWithPageMarkers(name, sourceId, decodeOcrContent(fallbackOcr))
                 : fallbackOcr;
               const ocrAttrs: Record<string, string | undefined> = { name, source_id: sourceId };
               if (mimeType) ocrAttrs.type = mimeType;
               blocks.push(createXmlTextBlock('pdf_ocr', formatted, ocrAttrs));
-            } else {
+            } else if (!includeText || !native || resolved.warning) {
               // ★ N2 修复：OCR 不可用时插入占位提示，不再静默丢弃
               // ★ P1-5 + P1-4 修复（二轮审阅）：
               //   1. 使用 <ocr_status> 标签，避免模型误解为实际 OCR 结果
@@ -371,31 +414,20 @@ export const fileDefinition: ContextTypeDefinition = {
         
         // 3. 文本模式：使用解析的文本内容
         if (includeText || (!includeImage && !includeOcr)) {
-          let content = resolved.content || '';
-          if (includeOcr && content) {
-            content = stripPdfOcrBlocks(content);
-          }
+          const content = native;
           if (content) {
             const attrs: Record<string, string | undefined> = { name };
             if (mimeType) attrs.type = mimeType;
             if (size) attrs.size = formatFileSize(size);
             
-            const MAX_TEXT_LENGTH = 100 * 1024;
-            let displayContent = content;
-            if (displayContent.length > MAX_TEXT_LENGTH) {
-              displayContent = displayContent.substring(0, MAX_TEXT_LENGTH);
-              const formatted = shouldWrapPdfText(displayContent)
-                ? formatPdfTextWithPageMarkers(name, sourceId, displayContent)
-                : displayContent;
-              // ★ 截断提示前置：让模型（和 RAW 请求查看者）第一时间知道内容不完整
-              blocks.push(createTextBlock(buildTruncationNotice(name, size)));
-              blocks.push(createXmlTextBlock('attachment', formatted, attrs));
+            const truncated = content.length > MAX_TEXT_LENGTH;
+            const formatted = mixed ?? (shouldWrapPdfText(displayContent)
+              ? formatPdfTextWithPageMarkers(name, sourceId, displayContent)
+              : displayContent);
+            if (truncated) blocks.push(createTextBlock(buildTruncationNotice(name, size)));
+            blocks.push(createXmlTextBlock('attachment', formatted, attrs));
+            if (truncated) {
               blocks.push(createTextBlock(`[Note: File content truncated. Original size: ${formatFileSize(size)}]`));
-            } else {
-              const formatted = shouldWrapPdfText(displayContent)
-                ? formatPdfTextWithPageMarkers(name, sourceId, displayContent)
-                : displayContent;
-              blocks.push(createXmlTextBlock('attachment', formatted, attrs));
             }
           }
         }

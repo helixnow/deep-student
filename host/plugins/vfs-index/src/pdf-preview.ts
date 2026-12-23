@@ -155,6 +155,11 @@ export function readPdfPreviewMaxPages(db: SqlExecutor): number {
   return DEFAULT_PDF_PREVIEW_MAX_PAGES;
 }
 
+/** Limit new work by physical page number without truncating a sparse or previously expanded cache. */
+export function pdfPagesWithinLimit(pages: readonly PreviewPage[], configuredMax: number): readonly PreviewPage[] {
+  return configuredMax > 0 ? pages.filter(page => page.pageIndex < configuredMax) : pages;
+}
+
 export function effectivePreviewPageTarget(totalPages: number | bigint, configuredMax: number): number {
   const total = typeof totalPages === 'bigint' ? Number(totalPages) : Math.floor(totalPages);
   if (!Number.isFinite(total) || total <= 0) return 0;
@@ -163,11 +168,22 @@ export function effectivePreviewPageTarget(totalPages: number | bigint, configur
     : Math.min(total, PDF_PREVIEW_HARD_CEILING);
 }
 
+/** Older file rows can contain just the number of eagerly rendered pages. */
+export function knownPdfPageCount(fileCount: number | null, preview: PreviewJson | null): number | bigint {
+  const count = fileCount ?? 0;
+  return preview && preview.totalPages > count ? preview.totalPages : count;
+}
+
 export function needsPreviewExpansion(
   preview: PreviewJson,
   totalPages: number | bigint,
   configuredMax: number,
 ): boolean {
   const target = effectivePreviewPageTarget(totalPages, configuredMax);
-  return target > 0 && preview.pages.length < target;
+  if (preview.pages.length < target) return true;
+  // A failed page can leave a gap even when the array length meets the cap.
+  for (let index = 0; index < target; index++) {
+    if (Number(preview.pages[index]!.pageIndex) !== index) return true;
+  }
+  return false;
 }

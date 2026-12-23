@@ -18,7 +18,7 @@ import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import { loadStartupProfile, OFFICIAL_PROFILE_PATH } from '../../../kernel/profile.ts';
 import { PluginAdmin } from '../../../kernel/plugin-admin.ts';
 import { UserProfileStore } from '../../../kernel/profile-store.ts';
-import type { VfsUploadFileResult } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
+import type { ResolvedResource, VfsUploadAttachmentResult, VfsUploadFileResult } from '../../../../contracts/ipc/generated/L13-vfs-api.ts';
 import { PDFDocument } from 'pdf-lib';
 
 interface ChangeRow { id: number; table_name: string; record_id: string; operation: string }
@@ -147,8 +147,12 @@ it('completes a large JPEG after empty OCR without another recognition request',
   expect(completion).toMatchObject({ stage: 'completed', readyModes: ['image'], percent: 100 });
 });
 
-it('recovers and persists text and page count when importing an empty-password RC4 PDF', async () => {
+it('recovers and persists text and page count when the eager preview of a readable PDF is missing', async () => {
   const h = await startHost();
+  // The reader normally produces both pages now. Exercise the recovery path separately.
+  vi.spyOn(h.ctx.vfsRepo.attachmentProcessing, 'renderPdf').mockResolvedValueOnce({
+    previewJson: null, extractedText: null, pageCount: 0,
+  });
   const bytes = fs.readFileSync(new URL('./support/empty-user-password-rc4.pdf', import.meta.url));
   const file = await uploadPdf(h, 'owner-protected.pdf', bytes);
 
@@ -164,6 +168,97 @@ it('recovers and persists text and page count when importing an empty-password R
   await waitFor(() => h.ctx.vfsRepo.files.getFile(conn, file.id)?.previewJson !== undefined, 15_000);
   const preview = JSON.parse(h.ctx.vfsRepo.files.getFile(conn, file.id)!.previewJson!);
   expect(preview.pages).toHaveLength(2);
+});
+
+it('accepts readable owner-protected chat attachments and rejects unreadable ones before storing', async () => {
+  const h = await startHost();
+  const upload = (name: string, bytes: Buffer) => h.invoke<VfsUploadAttachmentResult>('vfs_upload_attachment', {
+    params: { name, mimeType: 'application/pdf', base64Content: bytes.toString('base64') },
+  });
+  const bytes = fs.readFileSync(new URL('./support/empty-user-password-rc4.pdf', import.meta.url));
+  const { sourceId } = await upload('readable.pdf', bytes);
+  await waitForCompletion(h, sourceId);
+  const conn = h.ctx.vfsDatabase.getConnSafe();
+  const file = h.ctx.vfsRepo.files.getFile(conn, sourceId);
+  expect(file?.extractedText).toContain('Page two of the encrypted reference.');
+  expect(JSON.parse(file!.previewJson!).pages).toHaveLength(2);
+
+  await expect(upload('unreadable.pdf', Buffer.from('%PDF-1.4\n/Encrypt 2 0 R'))).rejects.toThrow('加密');
+  expect(conn.pluck("SELECT COUNT(*) FROM files WHERE file_name = 'unreadable.pdf'")).toBe(0);
+});
+
+it('does not start OCR after the user cancels an in-flight chat preview', async () => {
+  const h = await startHost();
+  const pdf = await PDFDocument.create();
+  pdf.addPage([200, 200]);
+  const base64Content = Buffer.from(await pdf.save()).toString('base64');
+  const processing = h.ctx.vfsRepo.attachmentProcessing;
+  let finish!: () => void;
+  const paused = new Promise<void>(resolve => { finish = resolve; });
+  const render = vi.spyOn(processing, 'renderPdf').mockImplementationOnce(async () => {
+    await paused;
+    return { previewJson: null, extractedText: null, pageCount: 1 };
+  });
+  const start = vi.spyOn(h.ctx.vfsIndex.pdf, 'startPipeline');
+  const { sourceId } = await h.invoke<VfsUploadAttachmentResult>('vfs_upload_attachment', {
+    params: { name: 'cancel.pdf', mimeType: 'application/pdf', base64Content },
+  });
+  try {
+    await waitFor(() => render.mock.calls.length > 0, 5_000);
+    expect(await h.invoke('vfs_cancel_pdf_processing', { fileId: sourceId })).toBe(true);
+  } finally {
+    finish();
+  }
+  await render.mock.results[0]!.value;
+  expect(h.ctx.vfsIndex.pdf.getStatus(sourceId)?.stage).toBe('cancelled');
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('keeps a cancelled scan paused on re-attachment until the user explicitly retries', async () => {
+  const h = await startHost();
+  const { vfsRepo, vfsDatabase } = h.ctx;
+  const db = vfsDatabase.getConnSafe();
+  const pdf = await PDFDocument.create();
+  pdf.addPage([200, 200]);
+  const bytes = await pdf.save();
+  const params = { name: 'paused.pdf', mimeType: 'application/pdf', base64Content: Buffer.from(bytes).toString('base64') };
+  const { sourceId } = await vfsRepo.attachments.uploadBytesWithConn(db, vfsDatabase.blobsDir(), params, bytes);
+  vfsRepo.files.applyProcessingStatus(db, sourceId, 'cancelled',
+    JSON.stringify({ stage: 'cancelled', percent: 0, readyModes: [], mediaType: 'pdf' }), null, Date.now(), null);
+  const render = vi.spyOn(vfsRepo.attachmentProcessing, 'renderPdf');
+  const result = await h.invoke<VfsUploadAttachmentResult>('vfs_upload_attachment', { params });
+  expect(result).toMatchObject({ sourceId, isNew: false, processingStatus: 'cancelled' });
+  expect(render).not.toHaveBeenCalled();
+  expect(h.ctx.vfsIndex.pdf.getStatus(sourceId)?.stage).toBe('cancelled');
+  await h.invoke('vfs_retry_pdf_processing', { fileId: sourceId });
+  expect(await waitForCompletion(h, sourceId)).toMatchObject({ totalPages: 1, readyModes: ['image'] });
+});
+
+it('builds missing page images and supplies OCR to chat on the first pass for an inline scan', async () => {
+  const h = await startHost();
+  const { llmOcrModels, llmOcrHedge, vfsRepo } = h.ctx;
+  vi.spyOn(llmOcrModels, 'inspectFreeTextOcrAvailable').mockResolvedValue(true);
+  vi.spyOn(llmOcrHedge, 'prepareCandidates').mockResolvedValue([]);
+  vi.spyOn(llmOcrHedge, 'runPrepared').mockResolvedValue('Scanned example');
+  // Simulate a failed eager render. Recovery must use the stored inline original.
+  vi.spyOn(vfsRepo.attachmentProcessing, 'renderPdf').mockResolvedValueOnce({
+    previewJson: null, extractedText: null, pageCount: 0,
+  });
+  const pdf = await PDFDocument.create();
+  pdf.addPage([200, 200]).drawRectangle({ x: 10, y: 10, width: 100, height: 100 });
+  const name = 'scan.pdf';
+  const { sourceId, resourceHash, attachment } = await h.invoke<VfsUploadAttachmentResult>('vfs_upload_attachment', {
+    params: { name, mimeType: 'application/pdf', base64Content: Buffer.from(await pdf.save()).toString('base64') },
+  });
+  expect(attachment.blobHash).toBeUndefined();
+  expect(await waitForCompletion(h, sourceId)).toMatchObject({
+    stage: 'completed', readyModes: ['image', 'ocr'], totalPages: 1,
+  });
+  const [ocr, image] = await h.invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+    refs: ['ocr', 'image'].map(mode => ({ sourceId, resourceHash, type: 'file', name, injectModes: { pdf: [mode] } })),
+  });
+  expect(ocr?.content).toContain('Scanned example');
+  expect(image?.multimodalBlocks).toContainEqual(expect.objectContaining({ type: 'image', mediaType: 'image/jpeg' }));
 });
 
 it('completes a rendered PDF with issues when OCR returns no text', async () => {

@@ -31,6 +31,87 @@ afterAll(async () => {
   await core?.host.dispose();
 });
 
+it('keeps physical page numbers and fills only empty native pages in automatic PDF mode', async () => {
+  const native = '\fsecond native\f\fend';
+  const ocr = JSON.stringify(['scanned cover', 'second duplicate', 'scanned third', 'end duplicate']);
+  db.run(`INSERT INTO files (id,sha256,file_name,size,created_at,updated_at,page_count,extracted_text,ocr_pages_json)
+    VALUES ('file_mixed','mixed','mixed.pdf',4,'now','now',4,?,?)`, [native, ocr]);
+  const content = async (source: VfsResourceRef) => (await read(source))
+    .map(block => block.type === 'text' ? block.text : '').join('');
+  for (const type of ['file', 'textbook'] as const) {
+    const input = ref(type, 'file_mixed', 'mixed.pdf');
+    const auto = await content(input);
+    expect(auto).toContain('[PDF@file_mixed:1] mixed.pdf 第1页\nscanned cover');
+    expect(auto).toContain('[PDF@file_mixed:2] mixed.pdf 第2页\nsecond native');
+    expect(auto).toContain('[PDF@file_mixed:3] mixed.pdf 第3页\nscanned third');
+    expect(auto).toContain('[PDF@file_mixed:4] mixed.pdf 第4页\nend');
+    expect(auto).not.toContain('duplicate');
+    const explicit = await content({ ...input, injectModes: { pdf: ['text'] } });
+    expect(explicit).not.toContain('scanned');
+    expect(explicit).toContain('[PDF@file_mixed:4] mixed.pdf 第4页\nend');
+  }
+  db.run("UPDATE files SET ocr_pages_json = ? WHERE id='file_mixed'",
+    [JSON.stringify(['end', ' second native ', 'scanned third', 'end'])]);
+  const both = await content({ ...ref('file', 'file_mixed', 'mixed.pdf'), injectModes: { pdf: ['text', 'ocr'] } });
+  expect(both.match(/second native/g)).toHaveLength(1);
+  expect(both).toContain('第1页\nend');
+  expect(both).toContain('第3页\nscanned third');
+  expect(both).toContain('第4页\nend');
+  db.run("UPDATE files SET extracted_text = NULL, ocr_pages_json = ? WHERE id='file_mixed'",
+    [JSON.stringify([null, null, 'scanned third', null])]);
+  parse.mockResolvedValueOnce(native);
+  const fallback = await content(ref('file', 'file_mixed', 'mixed.pdf'));
+  expect(fallback).toContain('[PDF@file_mixed:3] mixed.pdf 第3页\nscanned third');
+  expect(fallback).toContain('[PDF@file_mixed:4] mixed.pdf 第4页\nend');
+});
+
+it('interleaves both sources in page order and rejects mismatched automatic alignment', async () => {
+  const ocr = JSON.stringify({ pages: [
+    { pageIndex: 1, blocks: [{ text: '中文' }], text: 'hello' }, null,
+    { pageIndex: 2, text: 'last' }, { pageIndex: 0, text: 'extra' },
+    { pageIndex: 1, text: ' __OCR_FAILED__ ' },
+  ] });
+  db.run("INSERT INTO files (id,sha256,file_name,size,created_at,updated_at,page_count,extracted_text,ocr_pages_json) VALUES ('file_dual','dual','dual.pdf',4,'now','now',3,?,?)",
+    ['first\f\flast', ocr]);
+  for (const type of ['file', 'textbook'] as const) {
+    const input = ref(type, 'file_dual', 'dual.pdf');
+    const both = (await read({ ...input, injectModes: { pdf: ['text', 'ocr'] } }))
+      .map(block => block.type === 'text' ? block.text : '').join('');
+    expect(both.match(/第\d页\n\S+(?=<\/pdf_page>)/g)).toEqual([
+      '第1页\nextra', '第1页\nfirst', '第2页\n中文', '第3页\nlast',
+    ]);
+    expect(both).not.toContain('__OCR_FAILED__');
+  }
+  db.exec("UPDATE files SET page_count=5 WHERE id='file_dual'");
+  const auto = JSON.stringify(await read(ref('textbook', 'file_dual', 'dual.pdf')));
+  expect(auto).not.toContain('中文');
+});
+
+it('uses existing OCR only as a default fallback for scanned files and textbooks', async () => {
+  db.exec(`INSERT INTO files (id,sha256,file_name,size,created_at,updated_at,ocr_pages_json)
+    VALUES ('file_scan','scan','scan.pdf',4,'now','now','[null,"second page"]')`);
+  const before = parse.mock.calls.length;
+  for (const type of ['file', 'textbook'] as const) {
+    const scan = ref(type, 'file_scan', 'scan.pdf');
+    const automatic = JSON.stringify(await read(scan));
+    expect(automatic).toContain('[PDF@file_scan:2]');
+    expect(automatic).toContain('second page');
+  }
+  expect(parse.mock.calls.length).toBe(before);
+  const scan = ref('file', 'file_scan', 'scan.pdf');
+  const text = JSON.stringify(await read({ ...scan, injectModes: { pdf: ['text'] } }));
+  expect(text).toContain('parsed body');
+  expect(text).not.toContain('second page');
+  db.exec("UPDATE files SET page_count=3 WHERE id='file_scan'");
+  expect(JSON.stringify(await read(scan))).toContain('parsed body');
+  parse.mockRejectedValueOnce(new Error('unreadable binary'));
+  expect(JSON.stringify(await read(scan))).toContain('second page');
+  db.exec("UPDATE files SET extracted_text='native body' WHERE id='file_scan'");
+  const native = JSON.stringify(await read(scan));
+  expect(native).toContain('native body');
+  expect(native).not.toContain('second page');
+});
+
 it('filters the referenced note, not its shared body or an explicit historical excerpt', async () => {
   db.exec(`
     INSERT INTO resources (id,hash,type,data,created_at,updated_at)

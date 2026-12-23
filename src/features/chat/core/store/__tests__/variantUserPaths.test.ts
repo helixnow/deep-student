@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { handleBackendEventWithSequence, resetBridgeState, type BackendEvent } from '../../middleware/eventBridge';
+import {
+  flushPendingBackendEvents, handleBackendEvents, handleBackendEventWithSequence, hasPendingBackendWork,
+  isBlockSequenceComplete, resetBridgeState, type BackendEvent,
+} from '../../middleware/eventBridge';
+import { chunkBuffer } from '../../middleware/chunkBuffer';
 import '../../../plugins/events/content';
 import { createChatStore } from '../createChatStore';
 import type { Variant, VariantStatus, Message } from '../../types/message';
@@ -192,6 +196,67 @@ describe('variant actions on the session store', () => {
     await vi.advanceTimersByTimeAsync(200);
     expect(active()).toBe('a');
     expect(sync.mock.calls).toEqual([[messageId, 'a']]);
+  });
+
+  it('keeps the first delta in order when a batch and live events use different store snapshots', () => {
+    const { store, state } = setup([], '');
+    store.setState({ currentStreamingMessageId: messageId, sessionStatus: 'streaming' });
+    const block = { type: 'content', messageId, blockId: 'batch' } as const;
+    const content = () => state().blocks.get(block.blockId)?.content;
+    resetBridgeState(state().sessionId);
+    try {
+      handleBackendEvents(state(), [
+        { ...block, phase: 'start', sequenceId: 0 },
+        { ...block, phase: 'chunk', sequenceId: 1, chunk: 'A' },
+        { ...block, phase: 'chunk', sequenceId: 2, chunk: 'B' },
+      ]);
+      expect(content()).toBe('A');
+      handleBackendEventWithSequence(state(), { ...block, phase: 'chunk', sequenceId: 3, chunk: 'C' });
+      expect(content()).toBe('A');
+      handleBackendEventWithSequence(state(), { ...block, phase: 'end', sequenceId: 4 });
+      expect(content()).toBe('ABC');
+    } finally {
+      resetBridgeState(state().sessionId);
+    }
+  });
+
+  it.each([
+    ['complete', [1, 2, 0, 3], 0],
+    ['cancel', [1, 2, 0, 3], 0],
+    ['complete', [2, 0, 3, 1], 58],
+    ['cancel', [3, 1, 2, 0], 58],
+    ['complete', [2, 3, 0, 1, 1], 58],
+    ['complete', [0, 1, 2, 3], 58],
+  ] as const)('orders late chunks around a sibling start on %s (%j at offset %i)', (terminal, order, offset) => {
+    const { state, store } = setup([], '');
+    store.setState({ currentStreamingMessageId: messageId, sessionStatus: 'streaming' });
+    const session = state().sessionId;
+    resetBridgeState(session);
+    const x = { type: 'content', blockId: 'x', messageId } as const;
+    const events: BackendEvent[] = [
+      { ...x, phase: 'start' },
+      { ...x, phase: 'chunk', chunk: 'A' },
+      { ...x, blockId: 'y', phase: 'start' },
+      { ...x, phase: 'chunk', chunk: 'B' },
+    ];
+    try {
+      for (const index of order) {
+        handleBackendEventWithSequence(state(), { ...events[index]!, sequenceId: offset + index });
+      }
+      // The first text must be visible synchronously, before the frame buffer drains.
+      expect(state().blocks.get('x')?.content).toBe('A');
+      if (terminal === 'complete') {
+        handleBackendEventWithSequence(state(), { ...x, phase: 'end', sequenceId: offset + 4, result: { content: 'AB' } });
+      }
+      flushPendingBackendEvents(state());
+      chunkBuffer.flushSession(session);
+      expect(state().blocks.get('x')?.content).toBe('AB');
+      expect(isBlockSequenceComplete(session, offset + (terminal === 'complete' ? 4 : 3))).toBe(true);
+      expect(hasPendingBackendWork(session)).toBe(false);
+    } finally {
+      chunkBuffer.flushAndCleanupSession(session);
+      resetBridgeState(session);
+    }
   });
 
   it('routes out-of-order content to its explicit variant and waits for the real stream terminal', () => {

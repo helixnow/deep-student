@@ -219,6 +219,7 @@ export function captureVfsSource(db: SqlExecutor, input: VfsResourceRef) {
 
 export interface TextbookFileRow {
   fileName: string | null;
+  pageCount: number | null;
   ocrPagesJson: string | null;
   extractedText: string | null;
   previewJson: string | null;
@@ -229,17 +230,19 @@ export function textbookFileRow(db: SqlExecutor, sourceId: string): TextbookFile
   try {
     const row = db.get<{
       fileName: string | null;
+      pageCount: number | null;
       ocrPagesJson: string | null;
       extractedText: string | null;
       previewJson: string | null;
     }>(
-      'SELECT file_name AS fileName, ocr_pages_json AS ocrPagesJson, extracted_text AS extractedText, preview_json AS previewJson FROM files f ' +
+      'SELECT file_name AS fileName, page_count AS pageCount, ocr_pages_json AS ocrPagesJson, extracted_text AS extractedText, preview_json AS previewJson FROM files f ' +
       fileWhereSql(db),
       [sourceId],
     );
     if (!row) return null;
     return {
       fileName: row.fileName ?? null,
+      pageCount: row.pageCount ?? null,
       ocrPagesJson: row.ocrPagesJson ?? null,
       extractedText: row.extractedText ?? null,
       previewJson: row.previewJson ?? null,

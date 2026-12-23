@@ -381,6 +381,23 @@ describe('composer resource picker navigation and references', () => {
     expect(store.getState().pendingContextRefs[0].injectModes).toEqual({ pdf: ['text'] });
   });
 
+  it('keeps both native and scanned pages in the selected PDF and its pending reference', async () => {
+    const store = createChatStore('mixed-pdf');
+    const pdf = { ...file, name: 'Mixed.pdf', type: 'textbook' };
+    list.mockResolvedValue(success([pdf]));
+    getRefs.mockResolvedValue(reference(pdf.id, pdf.name));
+    createResource.mockResolvedValue({ resourceId: 'mixed-pdf', hash: 'hash' });
+    vi.spyOn(processing, 'fetchLibraryAttachmentProcessing').mockResolvedValue({
+      status: 'ready', processingStatus: { stage: 'completed', readyModes: ['text', 'image', 'ocr'] },
+    });
+    const close = vi.fn();
+    render(<ComposerResourcePicker store={store} onClose={close} />);
+    await click(pdf.name);
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(store.getState().attachments[0].injectModes).toEqual({ pdf: ['text', 'ocr'] });
+    expect(store.getState().pendingContextRefs[0].injectModes).toEqual({ pdf: ['text', 'ocr'] });
+  });
+
   it('finds a tail after the host has filtered a reserved name from a full search window', async () => {
     list.mockResolvedValueOnce(success([]));
     const tail = { id: 'note_last', type: 'note', name: 'Last lesson' };

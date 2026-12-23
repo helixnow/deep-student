@@ -108,6 +108,7 @@ export function setProcessingErrorRow(
 
 export interface PdfRuntimeFileRow {
   id: string;
+  sha256: string;
   resourceId: string | null;
   blobHash: string | null;
   mimeType: string | null;
@@ -122,7 +123,7 @@ export interface PdfRuntimeFileRow {
 
 export function getPdfRuntimeFileRow(db: SqlExecutor, fileId: string): PdfRuntimeFileRow | null {
   const row = db.get(
-    `SELECT id, resource_id, blob_hash, mime_type, file_name, size, page_count,
+    `SELECT id, sha256, resource_id, blob_hash, mime_type, file_name, size, page_count,
             extracted_text, preview_json, ocr_pages_json, compressed_blob_hash
      FROM files WHERE id = ?1`,
     [fileId],
@@ -130,6 +131,7 @@ export function getPdfRuntimeFileRow(db: SqlExecutor, fileId: string): PdfRuntim
   if (row === undefined) return null;
   return {
     id: String(row['id']),
+    sha256: text(row['sha256']),
     resourceId: nullableText(row['resource_id']),
     blobHash: nullableText(row['blob_hash']),
     mimeType: nullableText(row['mime_type']),
@@ -223,6 +225,10 @@ export function listPdfIdsMissingPreview(
   const effectiveCap = Number.isFinite(maxPages) && maxPages > 0
     ? Math.min(Math.floor(maxPages), 65_535)
     : 0;
+  // Renderers store pages in order. If an early page is absent, a later page
+  // can occupy the last slot under the cap. Probe that slot without expanding
+  // every PDF into rows. The runtime checks the full prefix before rendering.
+  const lastSlot = `$.pages[${Math.max(0, effectiveCap - 1)}].pageIndex`;
   return db.all<Row>(
     `SELECT id FROM files
      WHERE mime_type = 'application/pdf'
@@ -233,17 +239,26 @@ export function listPdfIdsMissingPreview(
          preview_json IS NULL
          OR (
            json_valid(preview_json)
-           AND COALESCE(json_array_length(preview_json, '$.pages'), 0)
-             < CASE WHEN ?2 > 0 THEN MIN(page_count, ?2) ELSE MIN(page_count, 65535) END
+           AND (
+             COALESCE(json_array_length(preview_json, '$.pages'), 0)
+               < CASE WHEN ?2 > 0 THEN MIN(page_count, ?2) ELSE MIN(page_count, 65535) END
+             OR (
+               ?2 > 0 AND page_count >= ?2
+               AND json_type(preview_json, ?3) = 'integer'
+               AND json_extract(preview_json, ?3) <> ?2 - 1
+             )
+           )
          )
        )
      LIMIT ?1`,
-    [limit, effectiveCap],
+    [limit, effectiveCap, lastSlot],
   ).map((row) => text(row['id']));
 }
 
 export interface FileOcrSourceRow {
   id: string;
+  sha256: string;
+  blobHash: string | null;
   resourceId: string | null;
   previewJson: string | null;
   mimeType: string | null;
@@ -253,13 +268,15 @@ export interface FileOcrSourceRow {
 /** `find_file` lookup used by indexing-time OCR recovery. */
 export function getFileOcrSourceRow(db: SqlExecutor, fileId: string): FileOcrSourceRow | null {
   const row = db.get(
-    `SELECT id, resource_id, preview_json, mime_type, ocr_pages_json
+    `SELECT id, sha256, blob_hash, resource_id, preview_json, mime_type, ocr_pages_json
      FROM files WHERE id = ?1`,
     [fileId],
   );
   if (row === undefined) return null;
   return {
     id: text(row['id']),
+    sha256: text(row['sha256']),
+    blobHash: nullableText(row['blob_hash']),
     resourceId: nullableText(row['resource_id']),
     previewJson: nullableText(row['preview_json']),
     mimeType: nullableText(row['mime_type']),
@@ -286,10 +303,18 @@ export function getFileIdByResourceRow(db: SqlExecutor, resourceId: string): str
   return bySource === undefined ? null : text(bySource['id']);
 }
 
-export function getFileBlobHashRow(db: SqlExecutor, fileId: string): string | null {
-  return nullableText(db.pluck<unknown>(
-    'SELECT blob_hash FROM files WHERE id = ?1', [fileId],
-  ));
+/** Verify the original bytes and the live file/resource relationship after asynchronous OCR. */
+export function matchesOcrSource(db: SqlExecutor, file: FileOcrSourceRow, resourceId = file.resourceId): boolean {
+  return db.get(
+    `SELECT 1 FROM files f
+     WHERE f.id = ?1 AND f.sha256 = ?2 AND f.blob_hash IS ?3 AND f.resource_id IS ?4
+       AND f.deleted_at IS NULL AND f.status = 'active'
+       AND (?5 IS NULL OR EXISTS (
+         SELECT 1 FROM resources r WHERE r.id = ?5 AND r.deleted_at IS NULL
+           AND (r.id = f.resource_id OR (f.resource_id IS NULL AND r.source_id = f.id))
+       ))`,
+    [file.id, file.sha256, file.blobHash, file.resourceId, resourceId],
+  ) !== undefined;
 }
 
 export function getProcessingProgressJson(db: SqlExecutor, fileId: string): string | null {

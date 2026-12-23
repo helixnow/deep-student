@@ -15,6 +15,7 @@ import { PdfProcessingService } from '../src/pdf-service.ts';
 import type { ProcessingProgress, ProcessingStage } from '../api.ts';
 import type { MediaTranscriberService } from '../api.ts';
 import { bindVfsTableOwners } from '../repository/owners.ts';
+import { listPdfIdsMissingPreview } from '../repository/pdf.ts';
 import { realOwner } from './support/real-owner.ts';
 
 interface Harness {
@@ -220,6 +221,30 @@ function insertFile(
 }
 
 describe('Rust pdf_processing_service.rs native stages', () => {
+  it.each(['rebound', 'empty', 'newer'])('keeps foreground OCR from overwriting a changed source or cache (%s)', async mode => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(new Uint8Array([1]));
+    const pages = [{ pageIndex: 0, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/png' }];
+    db.run("UPDATE files SET page_count=1, preview_json=? WHERE id='file_pdf'",
+      [JSON.stringify({ pages, totalPages: 1, renderDpi: 150, renderedAt: 'now' })]);
+    const cache = mode === 'empty' ? '[""]' : '["newer"]';
+    const context = deps(db);
+    const recognize = vi.fn(async () => {
+      if (mode === 'rebound') db.run("UPDATE files SET blob_hash=NULL WHERE id='file_pdf'");
+      else db.run("UPDATE files SET ocr_pages_json=? WHERE id='file_pdf'", [cache]);
+      return 'stale text';
+    });
+    const runtime = new NativePdfStageRuntime({
+      ...context.deps, ocr: () => ({ available: async () => true, recognize }),
+    });
+    const result = await runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    expect(recognize).toHaveBeenCalledOnce();
+    expect(result.readyModes.includes('ocr')).toBe(mode === 'newer');
+    expect(db.pluck("SELECT ocr_pages_json FROM files WHERE id='file_pdf'")).toBe(mode === 'rebound' ? null : cache);
+    expect(db.pluck("SELECT ocr_text FROM resources WHERE id='res_pdf'")).toBeNull();
+  });
+
   it.each(['offline', 'cancel', 'marker'])('keeps the original cache when no new page succeeded (%s)', async mode => {
     const { db } = freshDb();
     insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
@@ -248,6 +273,38 @@ describe('Rust pdf_processing_service.rs native stages', () => {
     else expect(result.failedStages).toMatchObject([{ stage: 'ocr_processing', retriable: true }]);
     expect(db.pluck("SELECT ocr_pages_json FROM files WHERE id = 'file_pdf'")).toBe(cache);
     expect(db.pluck("SELECT ocr_text FROM resources WHERE id = 'res_pdf'")).toBe('original formatting');
+  });
+
+  it.each(['page text', ''])('advertises only nonempty OCR when paused after a page containing "%s"', async text => {
+    const { db, base } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const pages = [0, 1].map(pageIndex => {
+      const blobHash = storeBlob(Uint8Array.of(pageIndex));
+      return { pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/png' };
+    });
+    db.run("UPDATE files SET page_count = 2, preview_json = ?1 WHERE id = 'file_pdf'",
+      [JSON.stringify({ pages, totalPages: 2, renderDpi: 150, renderedAt: 'now' })]);
+    let release!: (value: string) => void;
+    const delayed = new Promise<string>(resolve => { release = resolve; });
+    const runtime = new NativePdfStageRuntime({
+      ...deps(db).deps,
+      ocr: () => ({ available: async () => true, recognize: async (_url, bytes) => bytes[0] === 0 ? text : delayed }),
+    });
+    const service = new PdfProcessingService({ db, appDataDir: base, events: { emit() {} }, runtime });
+    try {
+      await service.startPipeline('file_pdf');
+      await vi.waitFor(() => expect(service.getStatus('file_pdf')?.progress.currentPage).toBe(1));
+      expect(service.cancel('file_pdf')).toBe(true);
+      expect(service.getStatus('file_pdf')).toMatchObject({
+        stage: 'cancelled',
+        progress: { stage: 'cancelled', currentPage: 1, totalPages: 2, readyModes: text ? ['image', 'ocr'] : ['image'] },
+      });
+    } finally {
+      release('late reply');
+      await service.dispose();
+    }
+    expect(JSON.parse(db.pluck<string>("SELECT ocr_pages_json FROM files WHERE id = 'file_pdf'")!))
+      .toMatchObject({ coveredPages: 1, pages: [{ pageIndex: 0 }] });
   });
 
   it.each(['model', 'read'])('preserves good and blank pages after %s failure; retry only reprocesses the failed page', async (failure) => {
@@ -419,6 +476,235 @@ describe('Rust pdf_processing_service.rs native stages', () => {
       const previewJson = db.pluck<unknown>("SELECT preview_json FROM files WHERE id = 'file_pdf'");
       expect(previewJson).not.toBeNull();
     }, { timeout: 10_000 });
+  });
+
+  it('detects gaps inside a capped preview and reports partial text when OCR is disabled', async () => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(new Uint8Array([2]));
+    const page = (pageIndex: number) => ({ pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/jpeg' });
+    const preview = { pages: [page(0), page(2)], totalPages: 3, renderDpi: 150, renderedAt: 'now' };
+    const saved = JSON.stringify({ totalPages: 3, pages: [{ pageIndex: 0, text: 'kept' }] });
+    db.run("UPDATE files SET page_count = 3, preview_json = ?1, ocr_pages_json = ?2 WHERE id = 'file_pdf'",
+      [JSON.stringify(preview), saved]);
+    expect(listPdfIdsMissingPreview(db, 10, 2)).toEqual(['file_pdf']);
+    expect(listPdfIdsMissingPreview(db, 10, 1)).toEqual([]);
+    preview.pages.splice(1, 0, page(1));
+    db.run("UPDATE files SET preview_json = ?1 WHERE id = 'file_pdf'", [JSON.stringify(preview)]);
+    expect(listPdfIdsMissingPreview(db, 10, 2)).toEqual([]);
+    const context = deps(db);
+    const runtime = new NativePdfStageRuntime({
+      ...context.deps, ocrConfig: () => ({ ...context.deps.ocrConfig(), ocrScannedPdf: false }),
+    });
+    const result = await runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    expect(result.readyModes).toContain('ocr');
+    expect(result.failedStages).toMatchObject([{ stage: 'ocr_processing', retriable: true, message: expect.stringContaining('2 页') }]);
+    expect(db.pluck("SELECT ocr_pages_json FROM files WHERE id = 'file_pdf'")).toBe(saved);
+  });
+
+  it('backfills a missing first page once even when later cached pages meet the cap', async () => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const second = { pageIndex: 1, blobHash: storeBlob(new Uint8Array([2])), width: 2, height: 2, mimeType: 'image/jpeg' };
+    const preview = { pages: [second], totalPages: 2, renderDpi: 150, renderedAt: 'now' };
+    db.run("UPDATE files SET page_count = 2, preview_json = ?1 WHERE id = 'file_pdf'", [JSON.stringify(preview)]);
+    db.run("INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at) VALUES ('indexing.pdf_preview_max_pages', '1', 1)");
+    const runtime = new NativePdfStageRuntime(deps(db, { pdfium: pdfium(new Uint8Array(), '') }).deps);
+    const tracked: Promise<void>[] = [];
+    const scope = { signal: new AbortController().signal, track: (task: Promise<void>) => tracked.push(task) };
+    expect(runtime.backfillMissingPreviews(10, scope)).toBe(1);
+    await Promise.all(tracked);
+    const stored = parsePreviewJson(db.pluck<string>("SELECT preview_json FROM files WHERE id = 'file_pdf'")!);
+    expect(stored?.pages).toMatchObject([{ pageIndex: 0 }, second]);
+    expect(stored?.isTruncated).toBe(false);
+    expect(runtime.backfillMissingPreviews(10, scope)).toBe(0);
+    db.run("UPDATE files SET preview_json = ?1 WHERE id = 'file_pdf'",
+      [JSON.stringify({ ...preview, pages: [{ ...second, pageIndex: '1' }] })]);
+    expect(runtime.backfillMissingPreviews(10, scope)).toBe(0);
+  });
+
+  it.each(['missing image', 'duplicate page', 'short file count', 'empty preview'])(
+    'restores missing scan pages without repeating cached OCR (%s)', async scenario => {
+      const { db } = freshDb();
+      insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+      const blobHash = storeBlob(new Uint8Array([1, 2, 3]));
+      const first = { pageIndex: 0, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/jpeg' };
+      const pages = scenario === 'empty preview' ? [] : [first];
+      if (scenario === 'duplicate page') pages.push(first);
+      if (scenario === 'missing image') {
+        pages.push({ ...first, pageIndex: 1, blobHash: 'missing', compressedBlobHash: 'missing' });
+      }
+      const totalPages = pages.length ? 2 : 0;
+      const preview = { pages, renderDpi: 150, totalPages, renderedAt: 'now' };
+      db.run("UPDATE files SET page_count = ?1, preview_json = ?2, ocr_pages_json = ?3 WHERE id = 'file_pdf'", [
+        scenario === 'short file count' ? 1 : totalPages, JSON.stringify(preview), JSON.stringify(['first']),
+      ]);
+      const context = deps(db, { pdfium: pdfium(new Uint8Array(), '') });
+      const recognize = vi.fn(async () => 'second');
+      const runtime = new NativePdfStageRuntime({
+        ...context.deps, ocr: () => ({ available: async () => true, recognize }),
+      });
+      const result = await runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+      expect(result).toMatchObject({ totalPages: 2, readyModes: expect.arrayContaining(['image', 'ocr']) });
+      expect(result.failedStages).toBeUndefined();
+      expect(recognize).toHaveBeenCalledOnce();
+      const stored = parsePreviewJson(db.pluck<string>("SELECT preview_json FROM files WHERE id = 'file_pdf'")!);
+      expect(stored?.pages.map(p => p.pageIndex)).toEqual([0, 1]);
+      if (pages.length) expect(stored?.pages[0]?.blobHash).toBe(blobHash);
+      expect(db.pluck<string>("SELECT ocr_text FROM resources WHERE id = 'res_pdf'")).toContain('second');
+    },
+  );
+
+  it('exposes the only readable OCR page when two other pages fail', async () => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const pages = [0, 1, 2].map(pageIndex => {
+      const blobHash = storeBlob(new Uint8Array([pageIndex]));
+      return { pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/png' };
+    });
+    db.run("UPDATE files SET page_count = 3, preview_json = ?1, extracted_text = ?2 WHERE id = 'file_pdf'",
+      [JSON.stringify({ pages, totalPages: 3, renderDpi: 150, renderedAt: 'now' }), 'intro\f\f']);
+    const runtime = new NativePdfStageRuntime({
+      ...deps(db).deps,
+      ocr: () => ({ available: async () => true, recognize: async (_url, bytes) =>
+        bytes[0] === 1 ? 'readable' : '__OCR_FAILED__' }),
+    });
+    const result = await runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    expect(result.readyModes).toEqual(expect.arrayContaining(['text', 'ocr']));
+    expect(result.failedStages).toMatchObject([{ stage: 'ocr_processing', retriable: true }]);
+    expect(db.pluck("SELECT ocr_text FROM resources WHERE id = 'res_pdf'")).toBe('第 2 页\nreadable');
+  });
+
+  it('only OCRs empty pages of long mixed PDFs after they enter the configured page range', async () => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(new Uint8Array([1]));
+    const pages = [0, 1, 2].map(pageIndex => ({
+      pageIndex, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/jpeg',
+    }));
+    db.run("UPDATE files SET page_count = 3, preview_json = ?1, extracted_text = ?2 WHERE id = 'file_pdf'",
+      [JSON.stringify({ pages, totalPages: 3, renderDpi: 150, renderedAt: 'now' }), 'x'.repeat(200) + '\f\fend']);
+    db.run("INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at) VALUES ('indexing.pdf_preview_max_pages', '1', 1)");
+    const context = deps(db);
+    const recognize = vi.fn(async () => 'middle');
+    let enabled = true;
+    const runtime = new NativePdfStageRuntime({
+      ...context.deps, ocrConfig: () => ({ ...context.deps.ocrConfig(), enabled }),
+      ocr: () => ({ available: async () => true, recognize }),
+    });
+    const run = () => runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    await run();
+    db.run("UPDATE vfs_indexing_config SET value = '0' WHERE key = 'indexing.pdf_preview_max_pages'");
+    enabled = false;
+    expect((await run()).failedStages).toMatchObject([{ stage: 'ocr_processing', retriable: true }]);
+    expect(recognize).not.toHaveBeenCalled();
+    enabled = true;
+    expect((await run()).readyModes).toEqual(expect.arrayContaining(['ocr', 'text']));
+    await run();
+    enabled = false;
+    expect((await run()).failedStages).toBeUndefined();
+    expect(recognize).toHaveBeenCalledOnce();
+    expect(JSON.parse(db.pluck<string>("SELECT ocr_pages_json FROM files WHERE id = 'file_pdf'")!)).toMatchObject({
+      totalPages: 3, pages: [{ pageIndex: 1 }],
+    });
+  });
+
+  it.each(['complete preview', 'missing first page', 'cached second OCR'])(
+    'limits OCR by physical page without trimming the preview or existing OCR (%s)', async scenario => {
+      const { db } = freshDb();
+      insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+      const blobHash = storeBlob(new Uint8Array([1]));
+      const second = { pageIndex: 1, blobHash, width: 2, height: 2, mimeType: 'image/jpeg' };
+      const pages = scenario === 'complete preview' ? [{ ...second, pageIndex: 0, compressedBlobHash: blobHash }, second] : [second];
+      const cached = scenario === 'cached second OCR'
+        ? JSON.stringify({ totalPages: 2, coveredPages: 0, pages: [{ pageIndex: 1, text: 'second' }] }) : null;
+      db.run("UPDATE files SET page_count = 2, preview_json = ?1, ocr_pages_json = ?2 WHERE id = 'file_pdf'",
+        [JSON.stringify({ pages, totalPages: 2, renderDpi: 150, renderedAt: 'now' }), cached]);
+      db.run("INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at) VALUES ('indexing.pdf_preview_max_pages', '1', 1)");
+      const context = deps(db, { pdfium: pdfium(new Uint8Array(), '') });
+      const recognize = vi.fn(async () => 'second').mockResolvedValueOnce('first');
+      const runtime = new NativePdfStageRuntime({
+        ...context.deps, ocr: () => ({ available: async () => true, recognize }),
+      });
+      const status = vi.fn();
+      const run = () => runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status });
+      expect((await run()).failedStages).toBeUndefined();
+      expect(status).not.toHaveBeenCalledWith('page_compression');
+      expect(recognize).toHaveBeenCalledOnce();
+      const stored = parsePreviewJson(db.pluck<string>("SELECT preview_json FROM files WHERE id = 'file_pdf'")!);
+      expect(stored?.pages.map(page => page.pageIndex)).toEqual([0, 1]);
+      expect(stored?.pages[1]).toEqual(second);
+      expect(JSON.parse(db.pluck<string>("SELECT ocr_pages_json FROM files WHERE id = 'file_pdf'")!)).toMatchObject({
+        totalPages: 2, pages: cached ? [{ pageIndex: 0 }, { pageIndex: 1 }] : [{ pageIndex: 0 }],
+      });
+      db.run("UPDATE vfs_indexing_config SET value = '0' WHERE key = 'indexing.pdf_preview_max_pages'");
+      expect((await run()).failedStages).toBeUndefined();
+      expect(recognize).toHaveBeenCalledTimes(cached ? 1 : 2);
+      expect(db.pluck<string>("SELECT ocr_text FROM resources WHERE id = 'res_pdf'")).toBe('第 1 页\nfirst\n\n第 2 页\nsecond');
+    },
+  );
+
+  it.each(['ocr', 'text'])('leaves a retry when all previews are lost and only partial %s survives', async mode => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const saved = mode === 'ocr' ? JSON.stringify(['page one']) : null;
+    db.run("UPDATE files SET page_count = 2, extracted_text = ?1, ocr_pages_json = ?2 WHERE id = 'file_pdf'",
+      [mode === 'text' ? 'page 1' : '', saved]);
+    const reader = pdfium(new Uint8Array(), '');
+    vi.spyOn(reader, 'open').mockRejectedValue(new Error('Temporarily unavailable'));
+    const runtime = new NativePdfStageRuntime(deps(db, { pdfium: reader }).deps);
+    const result = await runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    expect(result.readyModes).toEqual([mode]);
+    expect(result.failedStages).toMatchObject([{ stage: 'page_rendering', retriable: true }]);
+    expect(db.pluck("SELECT ocr_pages_json FROM files WHERE id = 'file_pdf'")).toBe(saved);
+  });
+
+  it.each(['missing preview', 'missing blobs'])('keeps page two and retries only page one after rendering fails (%s)', async mode => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const preview = mode === 'missing preview' ? null : JSON.stringify({
+      pages: [0, 1].map(pageIndex => ({
+        pageIndex, blobHash: 'missing-' + pageIndex, width: 2, height: 2, mimeType: 'image/jpeg',
+      })),
+      renderDpi: 150, totalPages: 2, renderedAt: 'now',
+    });
+    db.run("UPDATE files SET page_count = 2, extracted_text = 'p1', preview_json = ?1 WHERE id = 'file_pdf'", [preview]);
+    const reader = pdfium(new Uint8Array(), '');
+    const document = await reader.open(new Uint8Array());
+    const page = vi.spyOn(document, 'page').mockRejectedValueOnce(new Error('Page one render failed'));
+    vi.spyOn(reader, 'open').mockResolvedValue(document);
+    const recognize = vi.fn(async () => 'first').mockResolvedValueOnce('second');
+    const runtime = new NativePdfStageRuntime({
+      ...deps(db, { pdfium: reader }).deps, ocr: () => ({ available: async () => true, recognize }),
+    });
+    const run = () => runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    const partial = await run();
+    expect(partial.failedStages).toMatchObject([{ retriable: true }]);
+    expect(partial.readyModes).toContain('ocr');
+    expect(JSON.parse(db.pluck<string>("SELECT ocr_pages_json FROM files WHERE id = 'file_pdf'")!))
+      .toMatchObject({ coveredPages: 0, pages: [{ pageIndex: 1, blocks: [{ text: 'second' }] }] });
+    expect((await run()).failedStages).toBeUndefined();
+    expect(page.mock.calls).toEqual([[0], [1], [0]]);
+    expect(recognize).toHaveBeenCalledTimes(2);
+    expect(db.pluck("SELECT ocr_text FROM resources WHERE id = 'res_pdf'")).toBe('第 1 页\nfirst\n\n第 2 页\nsecond');
+  });
+
+  it('keeps OCR for the readable page and reports a missing page when the original cannot be opened', async () => {
+    const { db } = freshDb();
+    insertFile(db, storeBlob(new TextEncoder().encode('%PDF-1.4')));
+    const blobHash = storeBlob(new Uint8Array([1]));
+    const preview = { renderDpi: 150, totalPages: 2, renderedAt: 'now', pages: [
+      { pageIndex: 0, blobHash, compressedBlobHash: blobHash, width: 2, height: 2, mimeType: 'image/jpeg' },
+    ] };
+    db.run("UPDATE files SET page_count = 2, preview_json = ?1 WHERE id = 'file_pdf'", [JSON.stringify(preview)]);
+    const reader = pdfium(new Uint8Array(), '');
+    vi.spyOn(reader, 'open').mockRejectedValue(new Error('Unreadable PDF'));
+    const context = deps(db, { pdfium: reader, ocrText: 'first page' });
+    const runtime = new NativePdfStageRuntime(context.deps);
+    const result = await runtime.run('file_pdf', 'ocr_processing', new AbortController().signal, { progress() {}, status() {} });
+    expect(result.failedStages).toMatchObject([{ stage: 'page_rendering', retriable: true }]);
+    expect(result.readyModes).toContain('ocr');
+    expect(db.pluck<string>("SELECT ocr_text FROM resources WHERE id = 'res_pdf'")).toContain('first page');
   });
 
   it('persists physical page numbers when previews are truncated and an earlier OCR page is missing', async () => {

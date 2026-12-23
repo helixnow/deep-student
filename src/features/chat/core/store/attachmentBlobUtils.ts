@@ -11,7 +11,35 @@
 
 import type { ContextRef } from '../../context/types';
 import type { AttachmentMeta } from '../types/common';
+import type { QueuedMessage } from '../types/queue';
 import type { ChatStore } from '../types/store';
+
+// Keep folder membership only while the draft holds the actual reference.
+// The serialized chat ref stays small; the VFS snapshot owns the member list.
+const folderMembers = new WeakMap<ContextRef, ReadonlySet<string>>();
+export function rememberDroppedFolder(ref: ContextRef, sourceIds: readonly string[]): void {
+  folderMembers.set(ref, new Set(sourceIds));
+}
+export function droppedFolderMembers(ref: ContextRef): readonly string[] | undefined {
+  const members = folderMembers.get(ref);
+  return members && [...members];
+}
+export function isSourceInDroppedFolder(refs: readonly ContextRef[], sourceId: string): boolean {
+  return refs.some(ref => folderMembers.get(ref)?.has(sourceId));
+}
+
+export function queuedMessageUsesSource(message: QueuedMessage, sourceId: string): boolean {
+  return message.attachments.some(file => file.sourceId === sourceId) || isSourceInDroppedFolder(message.contextRefs, sourceId);
+}
+
+/** A queue handoff moves both files and folder references out of the composer. */
+export function isSourceInPendingReferences(state: ChatStore, sourceId: string): boolean {
+  const usesSource = (message: QueuedMessage) => queuedMessageUsesSource(message, sourceId);
+  return isSourceInDroppedFolder(state.pendingContextRefs, sourceId)
+    || state.queuedMessages.some(usesSource)
+    || state.unsentDrafts.some(usesSource)
+    || (state.preparingQueuedMessage !== null && usesSource(state.preparingQueuedMessage));
+}
 
 interface AttachmentWithPreview {
   previewUrl?: string;

@@ -7,6 +7,7 @@ import { usePdfProcessingProgress } from '@/hooks/usePdfProcessingProgress';
 import { usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
 import { isCurrentChatModelMultimodal } from '@/features/chat/hooks/useAvailableModels';
 import { useTauriDragAndDrop, type DroppedLibraryImportItem, type DroppedPathFile } from '@/hooks/useTauriDragAndDrop';
+import { resolveFileMimeType } from '@/shared/fileMime';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { useStudySpaceStore } from '@/stores/studySpaceStore';
@@ -20,7 +21,9 @@ import { describeHeicConversionError, isHeicFile, prepareHeicFiles } from '@/uti
 import { getBatchPdfProcessingStatus, retryPdfProcessing, type PdfProcessingStatusResponse } from '@/api/vfsPdfProcessingApi';
 import { needsProcessingStatusHydration, resolveLibraryAttachmentProcessing } from './libraryAttachmentProcessing';
 import { vfsRefApi, type UploadAttachmentResult } from '../../context/vfsRefApi';
-import { importComposerDirectory, isSourceInDroppedFolder } from './composerDirectoryImport';
+import { importComposerDirectory } from './composerDirectoryImport';
+import { isSourceInDroppedFolder, isSourceInPendingReferences } from '../../core/store/attachmentBlobUtils';
+import { closedDraftUsesSource } from '../../core/store/queueDraftStorage';
 import { abortStagedUpload, shouldUseStagedUpload, stageBlobUpload, stagePathUpload } from '@/utils/stagedUpload';
 import { isWebUiShell } from '@/utils/platform';
 import { buildFileAccept } from '@/utils/fileAccept';
@@ -29,6 +32,7 @@ import { IMAGE_TYPE_ID } from '../../context/definitions/image';
 import { FILE_TYPE_ID } from '../../context/definitions/file';
 import { FOLDER_TYPE_ID } from '../../context/definitions/folder';
 import { sessionManager } from '../../core/session/sessionManager';
+import { cancelUnlinkedAttachmentProcessing } from '../../core/store/sessionActions';
 import { groupCache } from '../../core/store/groupCache';
 import { logAttachment } from '../../debug/chatV2Logger';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
@@ -80,6 +84,26 @@ import {
 } from './composerDraftAndPaste';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
+
+// Both the host job and the progress store belong to the source, even when
+// the initiating composer unmounts or another session uses the same file.
+const startingRetries = new Set<string>();
+
+// Only one concurrent upload sees isNew. Keep that information until the
+// last pending reference links or is abandoned, regardless of removal order.
+const creatingSources = new Map<string, { count: number; isNew: boolean }>();
+function trackCreatingSource(sourceId: string, isNew: boolean): () => boolean {
+  const pending = creatingSources.get(sourceId) ?? { count: 0, isNew: false };
+  pending.count++;
+  pending.isNew ||= isNew;
+  creatingSources.set(sourceId, pending);
+  return () => {
+    pending.count--;
+    if (pending.count > 0) return false;
+    creatingSources.delete(sourceId);
+    return pending.isNew;
+  };
+}
 
 interface UseComposerAttachmentPipelineOptions {
   t: TFunction;
@@ -188,7 +212,7 @@ export function useComposerAttachmentPipeline({
     { androidExtraMimeTypes: ['application/octet-stream'] },
   ), []);
 
-  const { beginUpload, isCurrent: isUploadScopeCurrent, isOwnerAlive, ownerStore, attachmentRetries, directoryPaths } =
+  const { beginUpload, isCurrent: isUploadScopeCurrent, isOwnerAlive, ownerStore, directoryPaths } =
     useAttachmentUploadScope(sessionId, attachments);
   const liveAttachmentCountRef = useRef(attachments.length);
   useEffect(() => {
@@ -254,10 +278,10 @@ export function useComposerAttachmentPipeline({
 
     sourcesToProcess.forEach((source) => {
       const fileName = source.name;
-      const fileMime = source.mimeType;
       const fileSize = source.size;
       const fileExt = getFileExtension(fileName);
-      const mediaType = getAttachmentMediaType(fileMime, fileName);
+      const mediaType = getAttachmentMediaType(source.mimeType, fileName);
+      const fileMime = mediaType ? resolveFileMimeType(fileName, source.mimeType) : source.mimeType;
       const isImage = mediaType === 'image';
       const isAudio = fileMime.startsWith('audio/') || ATTACHMENT_AUDIO_TYPES.includes(fileMime) || ATTACHMENT_AUDIO_EXTENSIONS.includes(fileExt);
       const isVideo = fileMime.startsWith('video/') || ATTACHMENT_VIDEO_TYPES.includes(fileMime) || ATTACHMENT_VIDEO_EXTENSIONS.includes(fileExt);
@@ -347,6 +371,7 @@ export function useComposerAttachmentPipeline({
       };
 
       const runVfsUpload = async (uploadContent: () => Promise<UploadAttachmentResult>) => {
+        let creatingReference = false;
         try {
           const typeId = isImage ? IMAGE_TYPE_ID : FILE_TYPE_ID;
 
@@ -361,6 +386,26 @@ export function useComposerAttachmentPipeline({
           });
 
           const uploadResult = await uploadContent();
+          // OCR may start before the upload IPC returns. A reused source
+          // can already belong to another consumer.
+          if (mediaType) {
+            const { sourceId } = uploadResult;
+            creatingReference = true;
+            const releaseSource = trackCreatingSource(sourceId, uploadResult.isNew);
+            upload.onFinish((abandoned) => {
+              if (!releaseSource() || !abandoned || !isOwnerAlive()) return;
+              if (!ownerStore && (attachmentsRef.current.some(a => a.id !== attachmentId && a.sourceId === sourceId)
+                || isSourceInDroppedFolder(pendingContextRefs ?? [], sourceId))) return;
+              const shared = sessionManager.getAllSessionIds().some(id => {
+                const state = sessionManager.peek(id)?.getState();
+                return state && (state.attachments.some(a => a.id !== attachmentId && a.sourceId === sourceId)
+                  || isSourceInPendingReferences(state, sourceId));
+              });
+              if (!shared && !closedDraftUsesSource(sourceId, id => !!sessionManager.peek(id))) {
+                cancelUnlinkedAttachmentProcessing(attachmentId, sourceId);
+              }
+            });
+          }
           if (!upload.isActive()) return;
 
           logAttachment('ui', 'vfs_upload_done', {
@@ -372,6 +417,9 @@ export function useComposerAttachmentPipeline({
           onUpdateAttachment(attachmentId, {
             uploadProgress: 40,
             uploadStage: 'creating',
+            // Other composers must see the shared source even while both
+            // createOrReuse calls are pending. The chip still cannot be sent.
+            ...(mediaType ? { sourceId: uploadResult.sourceId } : {}),
           });
 
           const refData = JSON.stringify({
@@ -437,6 +485,7 @@ export function useComposerAttachmentPipeline({
           });
 
           onContextRefCreated?.({ contextRef, attachmentId });
+          creatingReference = false;
 
           if (mediaType) {
             const stage = (uploadResult.processingStatus
@@ -511,6 +560,7 @@ export function useComposerAttachmentPipeline({
           onUpdateAttachment(attachmentId, {
             status: 'error',
             previewUrl: blobPreviewUrl,
+            sourceId: undefined,
             error: errorDetail
               ? t('chatV2:input.attachmentUploadFailedDetail', { detail: errorDetail })
               : t('chatV2:input.attachmentUploadFailed'),
@@ -519,7 +569,7 @@ export function useComposerAttachmentPipeline({
           });
           console.error('[InputBarUI] VFS upload failed:', errorDetail);
         } finally {
-          upload.finish();
+          upload.finish(creatingReference);
         }
       };
 
@@ -564,7 +614,7 @@ export function useComposerAttachmentPipeline({
           }
           return vfsRefApi.uploadAttachment({
             name: file.name,
-            mimeType: file.type || 'application/octet-stream',
+            mimeType: fileMime || 'application/octet-stream',
             stagedUploadId,
             type: isImage ? 'image' : 'file',
           });
@@ -585,7 +635,7 @@ export function useComposerAttachmentPipeline({
 
         void runVfsUpload(() => vfsRefApi.uploadAttachment({
           name: file.name,
-          mimeType: file.type || 'application/octet-stream',
+          mimeType: fileMime || 'application/octet-stream',
           base64Content: base64Result,
           type: isImage ? 'image' : 'file',
         }));
@@ -612,7 +662,7 @@ export function useComposerAttachmentPipeline({
         handleReadError();
       }
     });
-  }, [attachmentsRef, availableAttachmentSlots, onAddAttachment, onUpdateAttachment, onRemoveAttachment, discardDuplicateUpload, onContextRefCreated, t, beginUpload, isUploadScopeCurrent, isOwnerAlive, ownerStore, isMobile, sessionId]);
+  }, [attachmentsRef, pendingContextRefs, availableAttachmentSlots, onAddAttachment, onUpdateAttachment, onRemoveAttachment, discardDuplicateUpload, onContextRefCreated, t, beginUpload, isUploadScopeCurrent, isOwnerAlive, ownerStore, isMobile, sessionId]);
 
   const processPreparedFilesToAttachments = useCallback((files: File[]) => {
     if (!files.length || !isOwnerAlive()) return;
@@ -1164,13 +1214,12 @@ export function useComposerAttachmentPipeline({
 
       const timedOutAttachments: typeof processingAttachments = [];
       const activeFileIds = new Set<string>();
-      const retrying = new Set(Array.from(attachmentRetries.values(), retry => retry.sourceId));
 
       for (const att of processingAttachments) {
         const sourceId = att.sourceId as string;
         // Before retry is acknowledged the host still reports the previous
         // terminal status. Don't let that stop the new poll cycle.
-        if (retrying.has(sourceId) || activeFileIds.has(sourceId)) continue;
+        if (startingRetries.has(sourceId) || activeFileIds.has(sourceId)) continue;
         const count = (pollingCountRef.current.get(sourceId) || 0) + 1;
         pollingCountRef.current.set(sourceId, count);
 
@@ -1203,7 +1252,7 @@ export function useComposerAttachmentPipeline({
       }
 
       if (activeFileIds.size === 0) {
-        if (retrying.size) scheduleNext(2000);
+        if (startingRetries.size) scheduleNext(2000);
         return;
       }
 
@@ -1256,7 +1305,7 @@ export function useComposerAttachmentPipeline({
       unlistenVisibility();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [processingAttachmentKey, sessionId, attachmentRetries]);
+  }, [processingAttachmentKey, sessionId]);
 
   useEffect(() => {
     const currentAttachments = attachmentsRef.current;
@@ -1277,14 +1326,17 @@ export function useComposerAttachmentPipeline({
 
       const status = pdfStatusMap.get(att.sourceId);
       if (!status) return;
-      // The viewer can retry the same file after the composer has stopped polling.
+      // Another composer or the viewer can restart a source after this chip
+      // stopped polling. Resume the existing poller if this is now its owner.
       const previousStage = att.processingStatus?.stage;
-      const refreshedPdf = isPdf && (att.status === 'ready' || att.status === 'error')
+      const resumed = isTerminalProcessingStage(previousStage) && !isTerminalProcessingStage(status.stage);
+      const refreshedPdf = isPdf
         && (previousStage === 'completed_with_issues' || previousStage === 'error' || previousStage === 'cancelled')
         && isTerminalProcessingStage(status.stage)
         && (status.stage !== previousStage || status.error !== att.processingStatus?.error
           || status.readyModes.join(',') !== att.processingStatus?.readyModes?.join(','));
-      if (att.status !== 'processing' && !refreshedPdf) return;
+      if (att.status !== 'processing' && !((att.status === 'ready' || att.status === 'error')
+        && (resumed || refreshedPdf))) return;
 
       const lastSynced = syncedStatus.get(att.id);
       const currentStage = status.stage;
@@ -1294,7 +1346,7 @@ export function useComposerAttachmentPipeline({
       const currentPercent = Math.round(status.percent || 0);
       const currentReadyModes = [...(status.readyModes ?? [])].sort().join(',');
 
-      if (lastSynced &&
+      if (!resumed && lastSynced &&
         lastSynced.stage === currentStage &&
         Math.abs(lastSynced.percent - currentPercent) < 5 &&
         lastSynced.readyModes === currentReadyModes &&
@@ -1348,6 +1400,7 @@ export function useComposerAttachmentPipeline({
           readyModes: status.readyModes || [],
         });
         onUpdateAttachment(att.id, {
+          ...(resumed ? { status: 'processing' as const, error: undefined } : {}),
           ...(autoModes ? { injectModes: autoModes } : {}),
           processingStatus: {
             stage: status.stage,
@@ -1362,30 +1415,21 @@ export function useComposerAttachmentPipeline({
     });
   }, [attachmentsRef, pdfStatusMap, onUpdateAttachment, processingAttachmentKey, t]);
 
-  useEffect(() => {
-    for (const [id, retry] of attachmentRetries) {
-      if (!attachments.some((item) => item.id === id && item.sourceId === retry.sourceId)) {
-        attachmentRetries.delete(id);
-      }
-    }
-  }, [attachments, attachmentRetries]);
-
   const handleRetryAttachment = useCallback(async (attachment: AttachmentMeta) => {
     const getAttachment = () => (ownerStore?.getState().attachments ?? attachmentsRef.current).find(
       (item) => item.id === attachment.id && item.sourceId === attachment.sourceId,
     );
     const originalAttachment = getAttachment();
-    if (!attachment.sourceId || !isUploadScopeCurrent() || !originalAttachment || attachmentRetries.has(attachment.id)) return;
-    const previous = usePdfProcessingStore.getState().get(attachment.sourceId);
+    const fileId = attachment.sourceId;
+    if (!fileId || !isUploadScopeCurrent() || !originalAttachment || startingRetries.has(fileId)) return;
+    const previous = usePdfProcessingStore.getState().get(fileId);
     const currentStage = (previous ?? originalAttachment.processingStatus)?.stage;
     const partial = originalAttachment.status === 'ready'
       && (getMediaTypeForAttachment(originalAttachment) === 'pdf'
         ? currentStage === 'completed_with_issues' || currentStage === 'error' || currentStage === 'cancelled'
         : getMissingInjectModesForAttachment(originalAttachment, previous).length > 0);
     if (!partial && originalAttachment.status !== 'error') return;
-    const retry = { sourceId: attachment.sourceId };
-    attachmentRetries.set(attachment.id, retry);
-    const isCurrentRetry = () => isOwnerAlive() && attachmentRetries.get(attachment.id) === retry && !!getAttachment();
+    const isCurrentRetry = () => isOwnerAlive() && !!getAttachment();
     const pending = {
       stage: 'pending' as const,
       percent: 0,
@@ -1393,7 +1437,7 @@ export function useComposerAttachmentPipeline({
       mediaType: getMediaTypeForAttachment(originalAttachment) ?? 'image',
     };
     try {
-      const fileId = attachment.sourceId;
+      startingRetries.add(fileId);
       logAttachment('ui', 'retry_processing_start', {
         attachmentId: attachment.id,
         sourceId: fileId,
@@ -1415,14 +1459,15 @@ export function useComposerAttachmentPipeline({
       }, 'success');
       showGlobalNotification('success', t('chatV2:inputBar.retryStarted'));
     } catch (error) {
+      const progress = usePdfProcessingStore.getState();
+      // The source outlives the initiating chip. Roll back only our own
+      // pending state, even if that chip was removed or its session closed.
+      if (progress.get(fileId) !== pending) return;
+      if (previous) progress.setFullStatus(fileId, previous);
+      else progress.remove(fileId);
       const currentAttachment = getAttachment();
       if (!isCurrentRetry() || (currentAttachment?.status !== 'processing'
         && currentAttachment !== originalAttachment)) return;
-      const progress = usePdfProcessingStore.getState();
-      if (progress.get(attachment.sourceId) === pending) {
-        if (previous) progress.setFullStatus(attachment.sourceId, previous);
-        else progress.remove(attachment.sourceId);
-      }
       logAttachment('ui', 'retry_processing_failed', {
         attachmentId: attachment.id,
         error: getErrorMessage(error),
@@ -1435,9 +1480,9 @@ export function useComposerAttachmentPipeline({
       });
       if (isUploadScopeCurrent()) showGlobalNotification('error', retryErrorMsg);
     } finally {
-      if (attachmentRetries.get(attachment.id) === retry) attachmentRetries.delete(attachment.id);
+      startingRetries.delete(fileId);
     }
-  }, [attachmentsRef, attachmentRetries, onUpdateAttachment, t, isUploadScopeCurrent, isOwnerAlive, ownerStore]);
+  }, [attachmentsRef, onUpdateAttachment, t, isUploadScopeCurrent, isOwnerAlive, ownerStore]);
 
   const handleRetryAttachmentChip = useCallback((attachment: AttachmentMeta) => {
     void handleRetryAttachment(attachment);

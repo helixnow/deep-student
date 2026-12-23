@@ -15,6 +15,7 @@ const {
 }));
 
 vi.mock('../../core/middleware/eventBridge', () => ({
+  flushOrphanTerminals: vi.fn(),
   handleBackendEventWithSequence,
   flushPendingBackendEvents,
   handleStreamComplete,

@@ -321,6 +321,242 @@ describe('Rust multimodal_service.rs page indexing', () => {
     )).toBe('indexed');
   });
 
+  it.each(['cached', 'model during embedding', 'model during write', 'limit during setup',
+    'clear during embedding', 'clear during write', 'clear during expansion'])(
+    'keeps the active model and user settings when indexing changes (%s)', async scenario => {
+      const { db, base, repositories } = await harness();
+      const id = 'res_in_flight';
+      insertResource(db, id, 'textbook');
+      const blobsDir = path.join(base, 'vfs_blobs');
+      const pages = [0, 1].map(pageIndex => {
+        const blob = repositories.blobs.storeBlob(db, blobsDir, Buffer.from(String(pageIndex)), 'image/png');
+        repositories.embeddingUnits.create(db, {
+          resourceId: id, unitIndex: pageIndex, imageBlobHash: blob.hash, imageMimeType: 'image/png',
+          textContent: null, textSource: null,
+        });
+        return { pageIndex, blobHash: blob.hash, width: 1, height: 1, mimeType: 'image/png' };
+      });
+      db.run(`INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, created_at, updated_at, preview_json)
+        VALUES ('file_in_flight', ?1, 'sha', 'test.pdf', 20, 'textbook', 'application/pdf', 1, 1, ?2)`,
+        [id, JSON.stringify({ pages, totalPages: 2, renderDpi: 150, renderedAt: 'now' })]);
+      const fake = fakeStore(db, repositories);
+      const inputs: string[][] = [];
+      const embedding = embeddingCapability(inputs);
+      const { getModelConfig, embed } = embedding;
+      const { writeChunks } = fake.store;
+      let model = 'first';
+      let discarded = 0;
+      const change = async (stage: string) => {
+        if (scenario === 'model during ' + stage) model = 'second';
+        if (scenario === 'clear during ' + stage) await service.deleteResourceIndex(id);
+      };
+      embedding.getModelConfig = async () => ({ ...await getModelConfig(), model });
+      embedding.embed = async (batch, modelId) => {
+        await change('embedding');
+        return embed(batch, modelId);
+      };
+      fake.store.writeChunks = async (...args) => {
+        await writeChunks(...args);
+        await change('write');
+      };
+      fake.store.discardUncommittedRows = async (_modality, _id, ids) => { discarded += ids.length; };
+      if (scenario === 'limit during setup') {
+        repositories.indexingConfig.setConfig(db, 'indexing.pdf_preview_max_pages', '1');
+        embedding.isConfigured = async () => {
+          repositories.indexingConfig.setConfig(db, 'indexing.pdf_preview_max_pages', 'all');
+          return true;
+        };
+      }
+      const service = new VfsMultimodalService({
+        readBytes, db, blobsDir, lanceStore: fake.store, embedding, repositories: () => repositories,
+        backend: { searchMultimodal: async () => { throw new Error('not used'); } },
+        expandTruncatedPreview: async () => { await change('expansion'); return false; },
+      });
+      const source = () => service.indexResourceBySource('textbook', 'file_in_flight', null, false);
+      const states = () => [
+        repositories.indexStates.getMmIndexState(db, id)?.state,
+        db.pluck("SELECT mm_index_state FROM files WHERE id = 'file_in_flight'"),
+        ...repositories.embeddingUnits.getByResource(db, id).map(unit => unit.mmState),
+      ];
+      if (scenario === 'cached') {
+        await source();
+        model = 'second';
+        await source();
+      } else {
+        if (scenario === 'clear during expansion') await expect(source()).rejects.toThrow('已清除');
+        else expect(await service.processPendingBatch(10)).toEqual([0, 0]);
+        expect(discarded).toBe(scenario.endsWith('write') ? 2 : 0);
+        expect(db.pluck("SELECT COUNT(*) FROM vfs_index_segments WHERE modality = 'multimodal'")).toBe(0);
+        if (scenario.startsWith('clear')) {
+          expect(states()).toEqual(Array(4).fill('disabled'));
+          expect(await service.processPendingBatch(10)).toEqual([0, 0]);
+          return;
+        }
+        expect(states()).toEqual(Array(4).fill('pending'));
+        expect(await service.processPendingBatch(10)).toEqual([1, 0]);
+      }
+      expect(states()).toEqual(Array(4).fill('indexed'));
+      expect(inputs.at(-1)).toHaveLength(2);
+      for (const unit of repositories.embeddingUnits.getByResource(db, id)) {
+        expect(repositories.embeddingDims.getProfileById(db, unit.mmProfileId!)?.modelName).toBe(model);
+      }
+    },
+  );
+
+  it.each([false, true])('allows explicit page and source indexing after clearing (force=%s)', async force => {
+    const { db, base, repositories } = await harness();
+    const id = 'res_rebuild';
+    insertResource(db, id, 'textbook');
+    repositories.indexStates.markMmDisabled(db, id);
+    const blobsDir = path.join(base, 'vfs_blobs');
+    const blob = repositories.blobs.storeBlob(db, blobsDir, Buffer.from('original'), 'image/png');
+    const preview = JSON.stringify({
+      pages: [{ pageIndex: 0, blobHash: blob.hash, width: 1, height: 1, mimeType: 'image/png' }],
+      totalPages: 1, renderDpi: 150, renderedAt: 'now',
+    });
+    db.run(`INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, created_at, updated_at,
+      preview_json, mm_index_state) VALUES ('file_rebuild', ?1, 'sha', 'test.pdf', 20, 'textbook',
+      'application/pdf', 1, 1, ?2, 'disabled')`, [id, preview]);
+    const service = new VfsMultimodalService({
+      readBytes, db, blobsDir, lanceStore: fakeStore(db, repositories).store, embedding: embeddingCapability([]),
+      backend: { searchMultimodal: async () => { throw new Error('not used'); } }, repositories: () => repositories,
+      expandTruncatedPreview: async () => false,
+    });
+    const inline = page(0, 'new image');
+    const source = () => service.indexResourceBySource('textbook', 'file_rebuild', null, force);
+    const direct = () => service.indexResourcePages(id, 'textbook', null, [inline], force);
+    for (const start of [source, direct, source]) {
+      expect(repositories.indexStates.getMmIndexState(db, id)?.state).toBe('disabled');
+      expect((await start()).indexed_pages).toBe(1);
+      expect(repositories.indexStates.getMmIndexState(db, id)?.state).toBe('indexed');
+      const unit = repositories.embeddingUnits.getByResource(db, id)[0]!;
+      expect(unit).toMatchObject({ mmState: 'indexed', mmRequired: true });
+      const file = db.get("SELECT mm_index_state, mm_indexed_pages_json FROM files WHERE id='file_rebuild'")!;
+      expect(file.mm_index_state).toBe('indexed');
+      expect(JSON.parse(String(file.mm_indexed_pages_json))).toMatchObject([{ blob_hash: unit.imageBlobHash }]);
+      expect(inline.blob_hash).toBeNull();
+      await service.deleteResourceIndex(id);
+    }
+  });
+
+  it.each(['late success', 'late failure', 'late batch', 'late source', 'failed setup', 'failed profile',
+    'missing image', 'duplicate page', 'missing model', 'older finishes first', 'clear during setup', 'success during setup'])(
+    'keeps the latest explicit rebuild authoritative (%s)', async scenario => {
+      const { db, base, repositories } = await harness();
+      const id = 'res_owned';
+      insertResource(db, id, 'textbook');
+      const blobsDir = path.join(base, 'vfs_blobs');
+      const blob = repositories.blobs.storeBlob(db, blobsDir, Buffer.from('page'), 'image/png');
+      repositories.embeddingUnits.create(db, {
+        resourceId: id, unitIndex: 0, imageBlobHash: blob.hash, imageMimeType: 'image/png',
+        textContent: null, textSource: null,
+      });
+      const preview = JSON.stringify({
+        pages: [{ pageIndex: 0, blobHash: blob.hash, width: 1, height: 1, mimeType: 'image/png' }],
+        totalPages: 1, renderDpi: 150, renderedAt: 'now',
+      });
+      db.run(`INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, created_at, updated_at, preview_json)
+        VALUES ('file_owned', ?1, 'sha', 'book.pdf', 1, 'textbook', 'application/pdf', 1, 1, ?2)`, [id, preview]);
+      const fake = fakeStore(db, repositories);
+      const embedding = embeddingCapability([]);
+      const service = new VfsMultimodalService({
+        readBytes, db, blobsDir, lanceStore: fake.store, embedding, repositories: () => repositories,
+        backend: { searchMultimodal: async () => { throw new Error('not used'); } },
+      });
+      const source = () => service.indexResourceBySource('textbook', 'file_owned', null);
+      const direct = () => service.indexResourcePages(id, 'textbook', null, [page(0, 'page')]);
+      const duplicate = () => service.indexResourcePages(id, 'textbook', null, [
+        page(0, 'different'), page(0, 'duplicate'),
+      ]);
+      const states = () => [
+        repositories.indexStates.getMmIndexState(db, id)?.state,
+        db.pluck("SELECT mm_index_state FROM files WHERE id = 'file_owned'"),
+        repositories.embeddingUnits.getByResource(db, id)[0]?.mmState,
+      ];
+      if (scenario === 'duplicate page') {
+        await service.deleteResourceIndex(id);
+        await expect(duplicate()).rejects.toThrow('duplicate multimodal page index');
+        expect(states()).toEqual(['disabled', 'disabled', 'disabled']);
+      }
+      if (scenario === 'failed setup' || scenario === 'failed profile') {
+        await service.deleteResourceIndex(id);
+        if (scenario === 'failed setup') {
+          embedding.isConfigured = async () => false;
+          await expect(direct()).rejects.toThrow('还没有启用多模态索引');
+          await expect(source()).rejects.toThrow('还没有启用多模态索引');
+          expect(states()).toEqual(['disabled', 'disabled', 'disabled']);
+        } else {
+          fake.store.ensureModelProfileWithFingerprint = () => { throw new Error('profile failed'); };
+          await expect(direct()).rejects.toThrow('profile failed');
+          expect(states()).toEqual(['failed', 'failed', 'failed']);
+          expect(repositories.indexStates.getMmIndexState(db, id)?.retryCount).toBe(1);
+        }
+        return;
+      }
+      let start!: () => void;
+      let resume!: () => void;
+      const started = new Promise<void>(resolve => { start = resolve; });
+      const resumed = new Promise<void>(resolve => { resume = resolve; });
+      const { embed } = embedding;
+      embedding.embed = async (inputs, model) => {
+        embedding.embed = embed;
+        start();
+        await resumed;
+        if (scenario === 'late failure') throw new Error('old failure');
+        return embed(inputs, model);
+      };
+      const old = scenario === 'late batch' ? service.processPendingBatch(10)
+        : scenario === 'late source' ? source() : direct();
+      await started;
+      if (scenario === 'missing image' || scenario === 'duplicate page') {
+        if (scenario === 'duplicate page') {
+          await expect(duplicate()).rejects.toThrow('duplicate multimodal page index');
+          expect(repositories.embeddingUnits.getByResource(db, id)[0]?.imageBlobHash).toBe(blob.hash);
+        } else {
+          await expect(service.indexResourcePages(id, 'textbook', null, [
+            { ...page(0, 'invalid'), image_base64: null },
+          ])).rejects.toThrow('缺少可读取的原图');
+        }
+        expect(states()).toEqual(['indexing', 'indexing', 'indexing']);
+        resume();
+        await expect(old).resolves.toMatchObject({ indexed_pages: 1 });
+      } else if (['missing model', 'older finishes first', 'clear during setup', 'success during setup'].includes(scenario)) {
+        let finishSetup!: (configured: boolean) => void;
+        embedding.isConfigured = () => new Promise(resolve => { finishSetup = resolve; });
+        const invalid = source();
+        if (scenario === 'older finishes first') {
+          resume();
+          await old;
+        } else if (scenario === 'clear during setup') {
+          await service.deleteResourceIndex(id);
+        } else if (scenario === 'success during setup') {
+          embedding.isConfigured = async () => true;
+          await direct();
+        }
+        finishSetup(false);
+        await expect(invalid).rejects.toThrow('还没有启用多模态索引');
+        resume();
+        if (scenario === 'clear during setup' || scenario === 'success during setup') {
+          await expect(old).rejects.toThrow('已清除');
+          if (scenario === 'clear during setup') {
+            expect(states()).toEqual(['disabled', 'disabled', 'disabled']);
+            expect(fake.writes).toHaveLength(0);
+            return;
+          }
+        } else await expect(old).resolves.toMatchObject({ indexed_pages: 1 });
+      } else {
+        if (scenario !== 'late failure') await service.deleteResourceIndex(id);
+        await source();
+        resume();
+        if (scenario === 'late batch') expect(await old).toEqual([0, 0]);
+        else await expect(old).rejects.toThrow(scenario === 'late failure' ? 'old failure' : '已清除');
+      }
+      expect(states()).toEqual(['indexed', 'indexed', 'indexed']);
+      expect(repositories.indexStates.getMmIndexState(db, id)?.retryCount).toBe(0);
+      expect(fake.writes).toHaveLength(1);
+    },
+  );
+
   it('index_resource_by_source reads business preview pages and records mm state', async () => {
     const { db, base, repositories } = await harness();
     insertResource(db, 'res_tb_source', 'textbook');
@@ -377,6 +613,90 @@ describe('Rust multimodal_service.rs page indexing', () => {
     expect(db.pluck<unknown>(
       "SELECT mm_index_state FROM resources WHERE id = 'res_tb_source'",
     )).toBe('indexed');
+  });
+
+  it('limits PDF jobs from the file and pending queue without discarding already indexed pages', async () => {
+    const { db, base, repositories } = await harness();
+    const resourceId = 'res_capped';
+    insertResource(db, resourceId, 'textbook');
+    const inputsSeen: string[][] = [];
+    const fake = fakeStore(db, repositories);
+    const embedding = embeddingCapability(inputsSeen);
+    const service = new VfsMultimodalService({
+      readBytes, db, blobsDir: path.join(base, 'vfs_blobs'), lanceStore: fake.store,
+      backend: { searchMultimodal: async () => { throw new Error('not used'); } },
+      embedding, repositories: () => repositories,
+    });
+    await service.indexResourcePages(resourceId, 'textbook', null, [page(0, 'first'), page(1, 'second')]);
+    const units = repositories.embeddingUnits.getByResource(db, resourceId);
+    const second = units.find(unit => unit.unitIndex === 1)!;
+    const previewJson = JSON.stringify({
+      pages: units.map(unit => ({
+        pageIndex: unit.unitIndex, blobHash: unit.imageBlobHash, width: 2, height: 2, mimeType: 'image/png',
+      })).reverse(),
+      renderDpi: 150, totalPages: 2, renderedAt: 'now',
+    });
+    db.run(`INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, created_at, updated_at, preview_json)
+      VALUES ('file_capped', ?1, 'sha_capped', 'book.pdf', 20, 'textbook', 'application/pdf', 1, 1, ?2)`,
+      [resourceId, previewJson]);
+    repositories.indexingConfig.setConfig(db, 'indexing.pdf_preview_max_pages', '1');
+    const firstInput = Buffer.from('first').toString('base64');
+    expect(await service.indexResourceBySource('textbook', 'file_capped', null)).toMatchObject({ indexed_pages: 1 });
+    expect(inputsSeen[1]).toEqual([firstInput]);
+    repositories.embeddingUnits.setMmState(db, units.find(unit => unit.unitIndex === 0)!.id, 'pending', null);
+    repositories.indexStates.setMmIndexState(db, resourceId, 'pending', null);
+    expect(await service.processPendingBatch(10)).toEqual([1, 0]);
+    expect(inputsSeen[2]).toEqual([firstInput]);
+    expect(repositories.embeddingUnits.getById(db, second.id)).toMatchObject({
+      mmState: 'indexed', mmGeneration: second.mmGeneration, imageBlobHash: second.imageBlobHash,
+    });
+    expect(repositories.embeddingSegments.getByUnitAndModality(db, second.id, 'multimodal')).toHaveLength(1);
+    expect(db.pluck("SELECT preview_json FROM files WHERE id = 'file_capped'")).toBe(previewJson);
+    const indexed = JSON.parse(String(db.pluck("SELECT mm_indexed_pages_json FROM files WHERE id = 'file_capped'")));
+    expect(indexed.map((entry: { page_index: number }) => entry.page_index)).toEqual([0, 1]);
+
+    // A malformed timestamp in a retained page must not break a valid rebuild.
+    db.run('UPDATE vfs_index_units SET mm_indexed_at = 8640000000000001 WHERE id = ?1', [second.id]);
+    const embed = embedding.embed;
+    embedding.embed = async (inputs, model) => (await embed(inputs, model)).map(vector => [...vector, ...vector]);
+    const dimensions = () => repositories.embeddingUnits.getByResource(db, resourceId).map(u => u.mmEmbeddingDim);
+    await service.indexResourceBySource('textbook', 'file_capped', null);
+    expect(dimensions()).toEqual([128, 64]);
+    repositories.indexingConfig.setConfig(db, 'indexing.pdf_preview_max_pages', 'all');
+    await service.indexResourceBySource('textbook', 'file_capped', null, false);
+    expect(dimensions()).toEqual([128, 128]);
+    expect(repositories.embeddingSegments.getByUnitAndModality(db, second.id, 'multimodal')[0]?.embeddingDim).toBe(128);
+  });
+
+  it('stops requeuing a sparse PDF when only pages beyond the configured limit are pending', async () => {
+    const { db, base, repositories } = await harness();
+    const resourceId = 'res_sparse';
+    insertResource(db, resourceId, 'file');
+    const blobsDir = path.join(base, 'vfs_blobs');
+    const blob = repositories.blobs.storeBlob(db, blobsDir, Buffer.from('second'), 'image/png');
+    db.run(`INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, created_at, updated_at)
+      VALUES ('file_sparse', ?1, 'sha_sparse', 'scan.pdf', 20, 'file', 'application/pdf', 1, 1)`, [resourceId]);
+    const unit = repositories.embeddingUnits.create(db, {
+      resourceId, unitIndex: 1, imageBlobHash: blob.hash, imageMimeType: 'image/png', textContent: null, textSource: null,
+    });
+    repositories.indexingConfig.setConfig(db, 'indexing.pdf_preview_max_pages', '1');
+    const inputsSeen: string[][] = [];
+    const service = new VfsMultimodalService({
+      readBytes, db, blobsDir, lanceStore: fakeStore(db, repositories).store,
+      backend: { searchMultimodal: async () => { throw new Error('not used'); } },
+      embedding: embeddingCapability(inputsSeen), repositories: () => repositories,
+    });
+    expect(await service.processPendingBatch(10)).toEqual([1, 0]);
+    expect(inputsSeen).toEqual([]);
+    expect(repositories.embeddingUnits.getById(db, unit.id)).toMatchObject({
+      mmState: 'disabled', imageBlobHash: blob.hash,
+    });
+    expect(await service.processPendingBatch(10)).toEqual([0, 0]);
+    repositories.indexingConfig.setConfig(db, 'indexing.pdf_preview_max_pages', '2');
+    expect(await service.processPendingBatch(10)).toEqual([1, 0]);
+    expect(inputsSeen).toEqual([[Buffer.from('second').toString('base64')]]);
+    expect(repositories.embeddingUnits.getById(db, unit.id)?.mmState).toBe('indexed');
+    expect(await service.processPendingBatch(10)).toEqual([0, 0]);
   });
 
   it('indexResourceBySource increments mm_index_retry_count only once on failure and processPendingBatch skips over-retry resources', async () => {

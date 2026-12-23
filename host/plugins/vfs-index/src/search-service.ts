@@ -27,9 +27,7 @@ import {
 } from '../repository/index-state.ts';
 import {
   clearTextIndexRowsForResource, contentHashChanged, getExamIdForResource,
-  getExamPreviewJson, getFileExtractedTextById, getFileExtractedTextByResource,
-  getFileExtractedTextForRecovery, getFileOcrPagesById, getFileOcrPagesByResource,
-  getResourceOcrValue, getTextbookFileColumns, getTextbookPageColumns, getUnitIdAt,
+  getExamPreviewJson, getResourceOcrValue, getUnitIdAt,
   hasLegacyUnpagedPdf, hasMediaTranscript, incrementEmbeddingDimCountRow,
   insertIndexingUnitRow, insertPlaceholderSegmentRow, listOrphanQueueEntries,
   listPrepareCandidates, markUnitIndexedRow, recoverStuckIndexingRows,

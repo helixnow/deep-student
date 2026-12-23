@@ -20,7 +20,7 @@ import {
   markWorkbenchBlockRestored,
   remapWorkbenchBlockType,
 } from '@/features/chat/utils/workbenchBlockRemap';
-import { revokeAttachmentBlobUrls } from './attachmentBlobUtils';
+import { rememberDroppedFolder, revokeAttachmentBlobUrls } from './attachmentBlobUtils';
 import { restoreSharedContext } from './sharedContext';
 import { isUnfinishedVariant } from './variantActions';
 import { resetTransientRuntimes } from './transientRuntimeRegistry';
@@ -493,7 +493,7 @@ function hasSameIdOrder(left: readonly string[], right: readonly string[]): bool
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
 
-function mergeExistingMessageReferences(
+export function mergeExistingMessageReferences(
   currentMessage: Message,
   backendMessage: LoadSessionResponseType['messages'][number],
   blocks: ReadonlyMap<string, Block>,
@@ -1463,6 +1463,17 @@ export function createRestoreActions(
                         if (!resource) return ref;
                         if (!isRestoreStale() && getState().attachments.includes(file)) {
                           resolvedFiles.set(file, await resolveDraftFile(file, resource));
+                        }
+                        return null;
+                      }
+                      if (ref.typeId === 'folder') {
+                        // Restore the members captured at drop time, even if the directory has since changed.
+                        const resource = await resourceStoreApi.get(ref.resourceId);
+                        if (!resource) return ref;
+                        const members: unknown = JSON.parse(resource.data)?.refs;
+                        if (Array.isArray(members) && !isRestoreStale() && getState().pendingContextRefs.includes(ref)) {
+                          rememberDroppedFolder(ref, members.flatMap(member =>
+                            typeof member?.sourceId === 'string' ? [member.sourceId] : []));
                         }
                         return null;
                       }

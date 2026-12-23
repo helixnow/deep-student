@@ -128,6 +128,14 @@
   grid-template-rows: 1fr;
 }
 
+/* Keep the controls in view without scrolling past the paragraph being read. */
+.chat-v2 [data-slot="message-touch-action-bar"][data-open="true"] {
+  position: sticky;
+  bottom: var(--chat-input-overlap, 0px);
+  translate: 0 min(0px, calc(var(--chat-action-space, 100%) - 100%));
+  z-index: 10;
+}
+
 .chat-v2 .chat-collapse > * {
   overflow: hidden;
   min-height: 0;

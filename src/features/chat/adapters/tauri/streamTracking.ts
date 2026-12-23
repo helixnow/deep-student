@@ -11,7 +11,7 @@ import {
   handleStreamComplete,
   flushPendingBackendEvents,
   flushOrphanTerminals,
-  isEventProcessed,
+  isBlockSequenceComplete,
 } from '../../core/middleware/eventBridge';
 import { chunkBuffer } from '../../core/middleware/chunkBuffer';
 import type { SessionEventPayload } from '../types';
@@ -31,7 +31,7 @@ import {
 } from './streamLifecycle';
 import { displaysContinuation } from '../../core/store/continuation';
 import type { TauriAdapterHost } from './adapterHost';
-import { recoverDetachedStream } from './cancelAlignment';
+import { alignCancelledMessageWithArchive, recoverDetachedStream } from './cancelAlignment';
 
 export function beginStreamExpectation(host: TauriAdapterHost, messageId: string): void {
   if (!messageId) return;
@@ -88,11 +88,38 @@ export function armPendingStreamCompletion(host: TauriAdapterHost, pending: Pend
   }, STREAM_COMPLETE_SETTLE_DELAY_MS);
 }
 
-/** Check before terminal cleanup clears the bridge's processed sequence ids. */
+/** The lifecycle channel can overtake block events. Drain the events already
+ * received while the stream is still active, including on error and cancel. */
+export function flushStreamTail(host: TauriAdapterHost): boolean {
+  const skippedGap = flushPendingBackendEvents(host.getCurrentState());
+  flushOrphanTerminals(host.getCurrentState());
+  chunkBuffer.flushSession(host.sessionId);
+  return skippedGap;
+}
+
+/** Draining a gap can deliver the last event even when preceding text is missing. */
 export function hasMissingBlockTail(host: TauriAdapterHost, payload: SessionEventPayload): boolean {
   if (payload.lastBlockSequenceId === undefined || !payload.messageId) return false;
-  if (!payload.streamRequestId && host.getCurrentState().messageMap.get(payload.messageId)?.variants?.length) return false;
-  return !isEventProcessed(host.sessionId, payload.lastBlockSequenceId);
+  return !isBlockSequenceComplete(host.sessionId, payload.lastBlockSequenceId);
+}
+
+/** Parallel replies have locally selected variants and live-only blocks.
+ * Fill their gaps without replacing the whole message with its archive. */
+export function recoverMissingBlockTail(
+  host: TauriAdapterHost, payload: SessionEventPayload, missingVariantEnds?: ReadonlySet<string>,
+): void {
+  const id = payload.messageId;
+  if (!id || host.getCurrentState().sessionStatus !== 'idle') return;
+  if (payload.streamRequestId || !host.getCurrentState().messageMap.get(id)?.variants?.length) {
+    void recoverDetachedStream(host, id);
+    return;
+  }
+  alignCancelledMessageWithArchive(host, id, { skippedGap: true, missingVariantEnds }).catch(cause => {
+    reportAdapterError({
+      code: 'stream_cleanup_failed', level: 'dev', sessionId: host.sessionId,
+      message: 'Failed to restore missing variant blocks', cause,
+    });
+  });
 }
 
 /**
@@ -111,14 +138,8 @@ export function settleStreamCompletion(host: TauriAdapterHost, payload: SessionE
     return;
   }
 
-  // A terminal event can overtake block events from the separate channel.
-  // Drain sequence-buffered events, materialize any orphan terminal blocks,
-  // and flush batched chunks BEFORE flipping sessionStatus to idle so the
-  // final paragraph renders before terminal action buttons appear.
-  flushPendingBackendEvents(host.getCurrentState());
-  flushOrphanTerminals(host.getCurrentState());
-  chunkBuffer.flushSession(host.sessionId);
-  const { continuation, messageMap } = host.getCurrentState();
+  flushStreamTail(host);
+  const { continuation, messageMap, streamingVariantIds } = host.getCurrentState();
   const message = messageMap.get(payload.messageId);
   const selected = !continuation || (message && displaysContinuation(message, continuation.variantId));
   const missingTail = hasMissingBlockTail(host, payload);
@@ -142,9 +163,7 @@ export function settleStreamCompletion(host: TauriAdapterHost, payload: SessionE
       cause: err,
     });
   });
-  if (missingTail && host.getCurrentState().sessionStatus === 'idle') {
-    void recoverDetachedStream(host, payload.messageId);
-  }
+  if (missingTail) recoverMissingBlockTail(host, payload, streamingVariantIds);
 }
 
 /**

@@ -12,6 +12,7 @@ import type { ContextTypeDefinition, Resource, ContentBlock, FormatOptions } fro
 import { createXmlTextBlock } from '../types';
 import type { MultimodalContentBlock } from '../vfsRefTypes';
 import { t } from '@/utils/i18n';
+import { formatMixedPdfPages } from './file';
 
 /**
  * 将 MultimodalContentBlock 转换为 ContentBlock
@@ -156,11 +157,11 @@ export const textbookDefinition: ContextTypeDefinition = {
       const sourceId = resolved.sourceId || resource.sourceId || resource.id;
       const name = resolvedMetadata?.title || resolved.name || '';
 
+      const modes = options?.injectModes?.pdf;
+      const blocks: ContentBlock[] = [createPdfMetaBlock(name, sourceId)];
       // ★★★ 多模态模式：使用预先获取的 multimodalBlocks（按页图片）
-      if (isMultimodal && resolved.multimodalBlocks && resolved.multimodalBlocks.length > 0) {
+      if (isMultimodal && (!modes?.length || modes.includes('image')) && resolved.multimodalBlocks?.length) {
         console.debug('[TextbookDefinition] Using multimodal blocks, count:', resolved.multimodalBlocks.length);
-        const blocks: ContentBlock[] = [];
-        blocks.push(createPdfMetaBlock(name, sourceId));
 
         const multimodalBlocks = resolved.multimodalBlocks;
         const hasPdfPageLabels = multimodalBlocks.some(
@@ -183,17 +184,18 @@ export const textbookDefinition: ContextTypeDefinition = {
           });
         }
 
-        return blocks;
+        if (!modes?.includes('text') && !modes?.includes('ocr')) return blocks;
       }
 
       // ★ 文本模式：使用实时解析的内容和路径（文档28改造：使用真实路径，移除 subject）
       const content = resolved.content || '';
-      const formatted = content && shouldWrapPdfText(content)
+      const mixed = modes?.includes('text') && modes.includes('ocr')
+        ? formatMixedPdfPages(name, sourceId, content) : null;
+      const formatted = mixed ?? (content && shouldWrapPdfText(content)
         ? formatPdfTextWithPageMarkers(name, sourceId, content)
-        : content;
-      const textBlocks: ContentBlock[] = [createPdfMetaBlock(name, sourceId)];
+        : content);
       if (formatted) {
-        textBlocks.push(createXmlTextBlock('textbook', formatted, {
+        blocks.push(createXmlTextBlock('textbook', formatted, {
           title: name,
           chapter: resolvedMetadata?.chapter,
           'page-range': resolvedMetadata?.pageRange,
@@ -201,12 +203,12 @@ export const textbookDefinition: ContextTypeDefinition = {
           path: resolved.path, // ★ 真实文件夹路径
         }));
       } else {
-        textBlocks.push(createXmlTextBlock('textbook', t('contextDef.textbook.vfsError', { name }, 'chatV2'), {
+        blocks.push(createXmlTextBlock('textbook', t('contextDef.textbook.vfsError', { name }, 'chatV2'), {
           'textbook-id': resolved.sourceId,
           status: 'error',
         }));
       }
-      return textBlocks;
+      return blocks;
     }
 
     // ★★★ 禁止回退：VFS 类型必须有 _resolvedResources ★★★

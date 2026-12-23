@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
@@ -201,6 +201,58 @@ describe('reference command integration', { timeout: 120_000 }, () => {
     expect(repo.getImageOcrText(conn, image.id, vfs.host.ctx.logger)).toBeNull();
     conn.run('UPDATE resources SET deleted_at=NULL WHERE id=?', [image.resourceId!]);
     expect(await read()).toEqual(original);
+    conn.run("UPDATE resources SET ocr_text=' __OCR_FAILED__ ' WHERE id=?", [image.resourceId!]);
+    expect(repo.getImageOcrText(conn, image.id, vfs.host.ctx.logger)).toBeNull();
+    expect(JSON.stringify(await read())).not.toContain('__OCR_FAILED__');
+  });
+
+  it('uses OCR only to fill aligned native page gaps in a mixed PDF by default', async () => {
+    const conn = vfs.storage.database('vfs');
+    const native = 'first\f\fthird';
+    const file = vfs.host.ctx.vfsRepo.files.createFileWithDocDataInFolder(
+      conn, 'refs-mixed', 'Mixed.pdf', 12, 'document', 'application/pdf', null, null, null, null, native, 3,
+    );
+    conn.run('UPDATE files SET ocr_pages_json=? WHERE id=?', ['["duplicate","scanned","duplicate"]', file.id]);
+    const ref = repo.getResourceRef(conn, file.id)!;
+    const read = () => invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+      refs: [ref, { ...ref, injectModes: { pdf: ['text'] } }, { ...ref, injectModes: { pdf: ['ocr'] } }],
+    });
+    const [auto, text, ocr] = await read();
+    expect(auto!.content).toBe('first\fscanned\fthird');
+    expect(text!.content).toBe(native);
+    expect(ocr!.content).toContain('duplicate');
+    expect(ocr!.content).not.toContain('third');
+    conn.run('UPDATE files SET ocr_pages_json=? WHERE id=?', ['["first","scanned","third"]', file.id]);
+    const [both] = await invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+      refs: [{ ...ref, injectModes: { pdf: ['text', 'ocr'] } }],
+    });
+    expect(both!.content?.match(/first/g)).toHaveLength(1);
+    expect(both!.content).toContain('--- 第 2 页 ---\nscanned');
+    expect(both!.content?.match(/third/g)).toHaveLength(1);
+    expect(both!.content?.split('\f')).toEqual(['first', expect.stringContaining('scanned'), 'third']);
+    conn.run('UPDATE files SET page_count=1, preview_json=? WHERE id=?', ['{"totalPages":3}', file.id]);
+    expect((await read())[0]!.content).toBe('first\fscanned\fthird');
+    conn.run('UPDATE files SET page_count=4 WHERE id=?', [file.id]);
+    expect((await read())[0]!.content).toBe(native);
+  });
+
+  it('uses cached page OCR for default scans and respects explicit PDF modes and native text', async () => {
+    const conn = vfs.storage.database('vfs');
+    const file = vfs.host.ctx.vfsRepo.files.createFileWithDocDataInFolder(
+      conn, 'refs-ocr', 'Scan.pdf', 12, 'document', 'application/pdf', null, null, null, null, null, 2,
+    );
+    conn.run('UPDATE files SET ocr_pages_json=? WHERE id=?', ['[null,"<scan>"]', file.id]);
+    const ref = { sourceId: file.id, resourceHash: 'old', type: 'file', name: 'Scan.pdf' };
+    const read = () => invoke<ResolvedResource[]>('vfs_resolve_resource_refs', {
+      refs: [ref, { ...ref, injectModes: { pdf: ['text'] } }, { ...ref, injectModes: { pdf: ['ocr'] } }],
+    });
+    const [automatic, text, ocr] = await read();
+    expect(automatic!.content).toContain('&lt;scan&gt;');
+    expect(automatic!.content).toBe(ocr!.content);
+    expect(automatic!.warning).toBeUndefined();
+    expect(text!.content).not.toContain('pdf_ocr');
+    conn.run('UPDATE files SET extracted_text=? WHERE id=?', ['native layer', file.id]);
+    expect((await read())[0]!.content).toBe('native layer');
   });
 
   it('preserves PDF image-only content, compressed image preference and escaped OCR blocks', async () => {
@@ -252,6 +304,14 @@ describe('reference command integration', { timeout: 120_000 }, () => {
     await expect(invoke('vfs_resolve_resource_refs', { refs: Array(51).fill(ref) })).rejects.toBe('Too many refs to resolve: 51 (max: 50)');
   });
   it('uses sparse OCR indices, blocks and UTF-8 byte lengths', () => {
+    expect(repo.parseOcrPagesJson('[" __OCR_FAILED__ ","valid"]', vfs.host.ctx.logger)).toEqual([null, 'valid']);
+    expect(repo.parseOcrPagesJson(JSON.stringify({ pages: [
+      { pageIndex: 1, text: 'hello', blocks: [{ text: '中文' }] }, null,
+      { pageIndex: 1, text: '__OCR_FAILED__' },
+    ] }), vfs.host.ctx.logger)).toEqual([null, '中文', null]);
+    expect(repo.parseOcrPagesJson(JSON.stringify({
+      total_pages: 4294967296, pages: [{ pageIndex: 4294967296, text: 'invalid' }, { page_index: 1, text: 'valid' }],
+    }), vfs.host.ctx.logger)).toEqual([null, 'valid']);
     expect(repo.parseOcrPagesJson(JSON.stringify({ pages: [{ pageIndex: 2, text: 'a', blocks: [{ text: ' 中文 ' }] }] }), vfs.host.ctx.logger))
       .toEqual([null, null, '中文']);
     file('file_bytes', '中文'.repeat(20), '["abcdefghijklmnopqrstuvwxyz"]');
@@ -269,12 +329,22 @@ describe('reference command integration', { timeout: 120_000 }, () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('resolves stored empty-password RC4 PDFs through the PDF reader when the docs parser rejects encryption', async () => {
+  it.each(['current', 'legacy'])('resolves stored readable protected PDFs with the %s docs parser', async (parser) => {
     const { vfsRepo, vfsDatabase, docs } = vfs.host.ctx;
     const conn = vfsDatabase.getConnSafe();
     const bytes = await readFile(new URL('../../vfs-index/tests/support/empty-user-password-rc4.pdf', import.meta.url));
     const title = 'Owner-protected guideline.pdf';
-    await expect(docs.extractTextFromBase64(title, bytes.toString('base64'))).rejects.toThrow('加密');
+    // A legacy parser may reject the marker before attempting to open the PDF.
+    if (parser === 'legacy') {
+      const legacy = vi.spyOn(docs, 'extractTextFromBase64').mockImplementation(async (name, data) => {
+        docs.checkPdfEncryptionBytes(Buffer.from(data, 'base64'), name);
+        return '';
+      });
+      onTestFinished(() => { legacy.mockRestore(); });
+      await expect(docs.extractTextFromBase64(title, bytes.toString('base64'))).rejects.toThrow('加密');
+    } else {
+      expect(await docs.extractTextFromBase64(title, bytes.toString('base64'))).toContain('Page two of the encrypted reference.');
+    }
     const blob = vfsRepo.blobs.storeBlob(conn, vfsDatabase.blobsDir(), bytes, 'application/pdf', 'pdf');
     const file = vfsRepo.files.createFileWithDocDataInFolder(conn, blob.hash, title, bytes.length,
       'document', 'application/pdf', blob.hash, null, null, null, '', 0);

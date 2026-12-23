@@ -11,6 +11,7 @@ import { VFS_MAX_INJECTION_ITEMS, type VfsResourceRef } from '../../context/vfsR
 import { FOLDER_TYPE_ID } from '../../context/definitions/folder';
 import { resourceStoreApi, type ContextRef } from '../../resources';
 import type { AttachmentMeta } from '../../core/types/common';
+import { rememberDroppedFolder } from '../../core/store/attachmentBlobUtils';
 
 type DroppedDirectory = Extract<DroppedLibraryImportItem, { source: 'native-directory' | 'web-directory' }>;
 
@@ -26,13 +27,6 @@ interface DirectoryReceipt {
   totalEntries: number;
   hasMore: boolean;
   nextOffset: number | null;
-}
-
-// Keep membership only while this draft holds the actual reference. The
-// member list lives in the VFS snapshot, never in the serialized chat ref.
-const folderMembers = new WeakMap<ContextRef, ReadonlySet<string>>();
-export function isSourceInDroppedFolder(refs: readonly ContextRef[], sourceId: string): boolean {
-  return refs.some(ref => folderMembers.get(ref)?.has(sourceId));
 }
 
 interface DirectoryOptions {
@@ -190,7 +184,7 @@ export async function importComposerDirectory({ item, target, upload, update, is
         typeId: FOLDER_TYPE_ID,
         displayName: truncated ? `${name} (${refs.length}/${ids.length})` : name,
       };
-      folderMembers.set(contextRef, new Set(members.map(ref => ref.sourceId)));
+      rememberDroppedFolder(contextRef, members.map(ref => ref.sourceId));
       link(contextRef);
       break;
     }

@@ -827,6 +827,17 @@ describe('Rust vfs/indexing.rs VfsFullIndexingService', () => {
     expect(getIndexState(db, 'res_full_empty')!.error).toBe('笔记内容为空');
   });
 
+  it('recovers an image with a legacy OCR error instead of indexing the error marker', async () => {
+    const { db } = freshDb();
+    insertResource(db, 'res_image', null, { type: 'image' });
+    db.run("UPDATE resources SET ocr_text = ' __OCR_FAILED__ ' WHERE id = 'res_image'");
+    const store = fakeStore();
+    await service(db, store, {
+      ocrRecovery: { recover: async () => 'recovered image text' },
+    }).indexResource('res_image');
+    expect(store.rows.map(row => row.text)).toEqual(['recovered image text']);
+  });
+
   it('index_resource_uses_ocr_recovery_before_chunking', async () => {
     const { db } = freshDb();
     insertResource(db, 'res_image', null, { type: 'image' });
@@ -842,6 +853,18 @@ describe('Rust vfs/indexing.rs VfsFullIndexingService', () => {
     }).indexResource('res_image');
     expect(count).toBeGreaterThan(0);
     expect(progress).toEqual([{ type: 'auto_ocr_completed', resourceId: 'res_image', success: true }]);
+  });
+
+  it('passes aligned native pages to OCR recovery even above the document text threshold', async () => {
+    const { db } = freshDb();
+    insertResource(db, 'res_mixed', null, { type: 'textbook', sourceId: 'tb_mixed' });
+    const pages = ['x'.repeat(120), '', 'end'];
+    db.run("INSERT INTO files (id, resource_id, sha256, file_name, size, extracted_text, page_count, created_at, updated_at) VALUES ('tb_mixed', 'res_mixed', 'sha', 'mixed.pdf', 1, ?1, 3, '0', '0')", [pages.join('\f')]);
+    let requested: readonly string[] | undefined;
+    await service(db, fakeStore(), {
+      ocrRecovery: { async recover(_resource, _emit, native) { requested = native; return null; } },
+    }).indexResource('res_mixed');
+    expect(requested).toEqual(pages);
   });
 
   it('index_resource_propagates_unsupported_unit_types_as_zero', async () => {
@@ -1070,6 +1093,56 @@ describe('Rust vfs/indexing.rs content resolution and search', () => {
       id: 'res_file', hash: 'h', resourceType: 'file', sourceId: 'file_1',
       sourceTable: 'files', storageMode: 'external', data: null, metadataJson: null,
     })).toBe('cached ocr');
+  });
+
+  it('indexes native and scanned textbook pages together without shifting or duplicating text', () => {
+    const { db } = freshDb();
+    insertResource(db, 'res_tb', null, { type: 'textbook', sourceId: 'tb_1' });
+    const resource = { id: 'res_tb', hash: 'h', resourceType: 'textbook', sourceId: 'tb_1',
+      sourceTable: 'files', storageMode: 'external', data: null, metadataJson: null } as const;
+    db.run(`INSERT INTO files (id, resource_id, sha256, file_name, size, extracted_text, page_count, ocr_pages_json, created_at, updated_at)
+      VALUES ('tb_1', 'res_tb', 'sha', 'a.pdf', 1, ?1, 3, ?2, '0', '0')`, ['first\f\fthird', JSON.stringify({
+      totalPages: 4294967296, pages: [{ pageIndex: 0, text: 'duplicate' }, { pageIndex: 1, text: 'scan' }, { pageIndex: 4294967296, text: 'bad' }],
+    })]);
+    expect(resolveIndexablePages(db, resource)).toEqual([
+      { page_index: 0, text: 'first', source_id: 'tb_1' }, { page_index: 1, text: 'scan', source_id: 'tb_1' },
+      { page_index: 2, text: 'third', source_id: 'tb_1' },
+    ]);
+  });
+
+  it.each([
+    { native: 'first page', ocr: ['stale text'], expected: ['first page'] },
+    { native: 'first page\f\flast page', ocr: [null, 'scanned middle', null], expected: ['first page', 'scanned middle', 'last page'] },
+    { native: 'legacy first\f\flast page', ocr: [null, 'scanned middle', null], expected: ['legacy first', 'scanned middle', 'last page'], legacy: true },
+  ])('uses page-aligned native text in single-unit file indexes ($native)', async ({ native, ocr, expected, legacy }) => {
+    const { db } = freshDb();
+    insertResource(db, 'res_file', null, { type: 'file', sourceId: 'file_1' });
+    db.run("INSERT INTO files (id,resource_id,sha256,file_name,size,extracted_text,page_count,ocr_pages_json,created_at,updated_at,mime_type) VALUES ('file_1',?1,'sha','a.pdf',1,?2,?3,?4,'0','0','application/pdf')",
+      [legacy ? null : 'res_file', native, ocr.length, JSON.stringify(ocr)]);
+    const store = fakeStore();
+    await service(db, store).indexResource('res_file');
+    expect(store.rows.map(row => row.text)).toEqual(expected);
+  });
+
+  it('keeps legacy page links but excludes rebound and trashed sources from all indexing reads', () => {
+    const { db } = freshDb();
+    const resource = { id: 'res_old', hash: 'h', resourceType: 'file', sourceId: 'file_bound',
+      sourceTable: 'files', storageMode: 'external', data: null, metadataJson: null } as const;
+    insertResource(db, resource.id, null, { type: 'file', sourceId: resource.sourceId });
+    insertResource(db, 'res_new', null, { type: 'file', sourceId: resource.sourceId });
+    db.run("INSERT INTO files (id,sha256,file_name,size,extracted_text,page_count,preview_json,ocr_pages_json,created_at,updated_at) VALUES ('file_bound','sha','a.pdf',1,?,1,?,?,'0','0')",
+      ['one\f\fthree', '{"totalPages":3}', '[null,"two",null]']);
+    expect(resolveIndexablePages(db, resource)?.map(page => page.text)).toEqual(['one', 'two', 'three']);
+    db.run("UPDATE files SET extracted_text='legacy body', ocr_pages_json=? WHERE id='file_bound'", ['[null,null,null,"stray"]']);
+    expect(resolveIndexablePages(db, resource)).toBeNull();
+    expect(resolveIndexableContent(db, { ...resource, resourceType: 'textbook' })).toBe('legacy body');
+    for (const change of ["resource_id='res_new'", "resource_id=NULL, deleted_at='now'"]) {
+      db.run("UPDATE files SET " + change + " WHERE id='file_bound'");
+      for (const resourceType of ['file', 'textbook', 'image'] as const) {
+        expect(resolveIndexablePages(db, { ...resource, resourceType })).toBeNull();
+        expect(resolveIndexableContent(db, { ...resource, resourceType })).toBeNull();
+      }
+    }
   });
 
   it('resolve_indexable_pages_reads_textbook_ocr_pages', () => {

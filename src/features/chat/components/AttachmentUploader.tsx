@@ -36,6 +36,7 @@ import { formatUserFacingError } from '@/utils/errorUtils';
 import { vfsRefApi } from '../context/vfsRefApi';
 import { shouldUseStagedUpload } from '@/utils/stagedUpload';
 import { buildFileAccept } from '@/utils/fileAccept';
+import { resolveFileMimeType } from '@/shared/fileMime';
 import { logAttachment } from '../debug/chatV2Logger';
 import { useTauriDragAndDrop } from '@/hooks/useTauriDragAndDrop';
 // P1-08: 统一使用核心常量
@@ -213,7 +214,8 @@ export const AttachmentUploader: React.FC<AttachmentUploaderProps> = ({
       }
 
       // 图片与后端 50MB 上限保持一致；其他附件继续使用 200MB 通用上限。
-      const effectiveMaxSize = isImageAttachment(file.type, file.name)
+      const mimeType = resolveFileMimeType(file.name, file.type);
+      const effectiveMaxSize = isImageAttachment(mimeType, file.name)
         ? Math.min(maxSize, ATTACHMENT_IMAGE_MAX_SIZE)
         : maxSize;
       if (file.size > effectiveMaxSize) {
@@ -229,8 +231,8 @@ export const AttachmentUploader: React.FC<AttachmentUploaderProps> = ({
       const attachment: AttachmentMeta = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         name: file.name,
-        type: getAttachmentType(file.type, file.name),
-        mimeType: file.type,
+        type: getAttachmentType(mimeType, file.name),
+        mimeType,
         size: file.size,
         status: 'pending',
       };
@@ -283,7 +285,7 @@ export const AttachmentUploader: React.FC<AttachmentUploaderProps> = ({
           // ★ VFS 引用模式：上传到 VFS，存储引用
           try {
             // 确定资源类型：图片 vs 文件
-            const isImage = isImageAttachment(file.type, file.name);
+            const isImage = isImageAttachment(attachment.mimeType, file.name);
             const typeId = isImage ? IMAGE_TYPE_ID : FILE_TYPE_ID;
 
             // 1. 上传附件到 VFS（自动去重）

@@ -16,7 +16,7 @@ import type { NativeImage } from '../../../platform/native/image/api.ts';
 import type { NativePdfium, PdfiumDocument } from '../../../platform/native/pdfium/api.ts';
 import type { PageSlice, RasterizerResult } from '../api.ts';
 import { Base64DecodeError, decodeBase64Standard } from './base64.ts';
-import { DocumentParser } from './document-parser.ts';
+import { pdfEncryptionError } from './pdf-encryption.ts';
 
 export const RENDER_DPI = 300;
 export const PAGE_WIDTH_INCHES = 8.5;
@@ -105,12 +105,14 @@ async function renderAndStorePdfPages(
   let pdfium: NativePdfium;
   try { pdfium = deps.pdfium(); }
   catch (error) { return fail(AppError.internal(`加载 pdfium 失败: ${messageOf(error)}`)); }
+  const invalidPdf = (reason: string, cause?: unknown): never =>
+    fail(AppError.validation(pdfEncryptionError(pdfBytes, 'document.pdf', cause)?.message ?? reason));
   let document: PdfiumDocument;
   try { document = await pdfium.open(pdfBytes); }
-  catch (error) { return fail(AppError.validation(`PDF 加载失败: ${messageOf(error)}`)); }
+  catch (error) { return invalidPdf(`PDF 加载失败: ${messageOf(error)}`, error); }
   try {
     const totalPages = document.pageCount;
-    if (totalPages === 0) fail(AppError.validation('PDF 中没有页面'));
+    if (totalPages === 0) return invalidPdf('PDF 中没有页面');
     deps.log.info(`[PageRasterizer] PDF 共 ${totalPages} 页，开始 ${RENDER_DPI}DPI 渲染（边渲染边入库）`);
     const pages: PageSlice[] = [];
     for (let pageIdx = 0; pageIdx < totalPages; pageIdx += 1) {
@@ -163,8 +165,6 @@ export async function rasterizePdfCancellable(
 ): Promise<RasterizerResult> {
   const bytes = decodeRasterizerBase64(base64Content);
   checkFileSize(bytes.length);
-  try { new DocumentParser().checkPdfEncryption(bytes, 'document.pdf'); }
-  catch (error) { return fail(AppError.validation(messageOf(error))); }
   return renderAndStorePdfPages(bytes, 'pdf', deps, signal);
 }
 

@@ -2,19 +2,20 @@
 import { CommandError } from '../../../kernel/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { VfsDatabase } from '../api.ts';
+import { storedPdfPageCount } from '../../vfs-repos/api.ts';
 import { DstuFailure } from './dstu-error.ts';
 import { extractResourceInfo } from './path-utils.ts';
 import {
   getEssayContentWithConn,
   getEssaySessionWithConn,
-  getExtractedTextWithConn,
   getExamWithConn,
   getFileContentWithConn,
   getFileWithConn,
   getImageOcrTextWithConn,
   getMindmapContentWithConn,
   getNoteContentWithConn,
-  getOcrPagesTextWithConn,
+  joinOcrPagesText,
+  parseOcrPagesJson,
   getTranslationContentWithConn,
   listEssaysBySessionWithConn,
   resolveFileIdForReadWithConn,
@@ -23,7 +24,6 @@ import {
 /** content_helpers.rs:29-31. */
 const MAX_ESSAY_SESSION_CHARS = 20_000;
 const MAX_ESSAY_SESSION_ROUNDS = 10;
-const TEXT_THRESHOLD = 1000;
 
 export interface DstuContentDeps {
   readonly database: VfsDatabase;
@@ -80,22 +80,25 @@ export function formatExamPreviewForRead(preview: unknown): string {
   return `# 题目集结构化摘要\n统计：页数=${pageCount}，题目数=${cardCount}，含 OCR 题目=${withOcrCount}\n\n${lines.join('\n')}`;
 }
 
-/** `extract_file_text_with_strategy` (ref_handlers.rs:1877-1946) without DocumentParser. */
-function extractFileText(
-  deps: DstuContentDeps,
-  conn: ReturnType<VfsDatabase['getConnSafe']>,
-  sourceId: string,
-): string | undefined {
-  const ocrText = getOcrPagesTextWithConn(conn, sourceId);
-  const ocrLength = ocrText === undefined ? 0 : new TextEncoder().encode(ocrText).length;
-  const parsedText = getExtractedTextWithConn(conn, sourceId);
-  const parsedLength = parsedText === undefined ? 0 : new TextEncoder().encode(parsedText).length;
-
-  // DocumentParser is an L02/F7 native adapter; without it only the stored text is
-  // available, so the OCR-vs-parsed comparison keeps Rust's ordering.
-  if (ocrLength > parsedLength) return ocrText;
-  if (parsedLength > 0) return parsedText;
-  return ocrLength > 0 ? ocrText : undefined;
+function extractFileText(file: ReturnType<typeof getFileWithConn>): string | undefined {
+  if (!file) return undefined;
+  const text = file.extractedText && rustTrim(file.extractedText) ? file.extractedText : undefined;
+  if (!file.ocrPagesJson) return text;
+  const ocr = parseOcrPagesJson(file.ocrPagesJson);
+  if (text?.includes('\f')) {
+    const native = text.split('\f');
+    const count = storedPdfPageCount(file.pageCount, file.previewJson);
+    if (count === native.length || (count === null && ocr.length <= native.length)) {
+      if (!native.some((page, index) => !rustTrim(page) && ocr[index])) return text;
+      return joinOcrPagesText(native.map((page, index) => rustTrim(page) || ocr[index] || null));
+    }
+  }
+  // For documents without reliable page boundaries, keep the existing
+  // whole-document preference and never assign text to a guessed page.
+  const recognized = joinOcrPagesText(ocr);
+  if (!text || !recognized) return text ?? recognized;
+  const encoder = new TextEncoder();
+  return encoder.encode(recognized).length > encoder.encode(text).length ? recognized : text;
 }
 
 function essaySessionContent(
@@ -198,7 +201,7 @@ export function getContentByType(deps: DstuContentDeps, resourceType: string, id
       const resolvedId = resolveFileIdForReadWithConn(conn, id) ?? id;
       const file = getFileWithConn(conn, resolvedId);
       const fileName = file?.fileName ?? 'document.pdf';
-      const text = extractFileText(deps, conn, resolvedId);
+      const text = extractFileText(file);
       if (text !== undefined && text !== '') return text;
       if (options?.imageTextOnly) return getImageOcrTextWithConn(conn, resolvedId) ?? '';
       return `[文档: ${fileName}]`;

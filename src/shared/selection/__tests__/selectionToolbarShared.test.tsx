@@ -10,7 +10,7 @@
 
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, cleanup } from '@testing-library/react';
+import { render, cleanup, fireEvent } from '@testing-library/react';
 
 vi.mock('@/stores/viewStore', () => ({
   useViewStore: (selector: (s: { currentView: string }) => unknown) =>
@@ -52,6 +52,22 @@ function renderToolbar(props: Partial<React.ComponentProps<typeof SharedSelectio
 
 describe('shared SelectionToolbar', () => {
   beforeEach(cleanup);
+
+  it.each([true, false])('clears only its own DOM selection on Escape (contained: %s)', contained => {
+    const onClear = vi.fn();
+    const { container } = renderToolbar({ onClear, dismissOnLeaveView: null });
+    const selection = window.getSelection()!;
+    const text = document.createTextNode('selected text');
+    (contained ? container.firstElementChild! : container).appendChild(text);
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClear).toHaveBeenCalledOnce();
+    expect(selection.toString()).toBe(contained ? '' : 'selected text');
+    selection.removeAllRanges();
+  });
 
   it('is re-exported unchanged from the legacy chat paths', () => {
     expect(ChatSelectionToolbar).toBe(SharedSelectionToolbar);

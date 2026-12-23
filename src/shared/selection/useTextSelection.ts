@@ -109,7 +109,7 @@ function isRectIntersectingBox(
  * 判定选区矩形是否仍在视口及容器/滚动祖先的可视区内。
  * 若选区已随滚动离开可视范围则返回 false，保持工具栏隐藏直至滚回。
  */
-function isSelectionRectInVisibleBounds(rect: SelectionRect, container: HTMLElement): boolean {
+function isSelectionRectInVisibleBounds(rect: SelectionRect, container: HTMLElement, range: Range): boolean {
   const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
   const viewportWidth = window.visualViewport?.width ?? window.innerWidth;
   const rectRight = rect.left + rect.width;
@@ -121,16 +121,13 @@ function isSelectionRectInVisibleBounds(rect: SelectionRect, container: HTMLElem
     return false;
   }
 
-  const containerBox = container.getBoundingClientRect();
-  if (!isRectIntersectingBox(rect, containerBox)) {
-    return false;
-  }
-
-  let ancestor = container.parentElement;
+  // 表格、代码块等滚动区域位于消息容器内部。从选区的共同祖先开始，
+  // 只检查会裁切整段选区的元素，避免跨单元格选区受起始单元格限制。
+  const common = range.commonAncestorContainer;
+  let ancestor = common instanceof Element ? common : common.parentElement;
   while (ancestor && ancestor !== document.body && ancestor !== document.documentElement) {
-    const computed = window.getComputedStyle(ancestor);
-    const overflowDesc = `${computed.overflow} ${computed.overflowY} ${computed.overflowX}`;
-    if (CLIPPING_OVERFLOW_PATTERN.test(overflowDesc)) {
+    const style = ancestor === container ? null : window.getComputedStyle(ancestor);
+    if (!style || CLIPPING_OVERFLOW_PATTERN.test(`${style.overflow} ${style.overflowY} ${style.overflowX}`)) {
       const ancestorBox = ancestor.getBoundingClientRect();
       if (!isRectIntersectingBox(rect, ancestorBox)) {
         return false;
@@ -207,14 +204,16 @@ export function useTextSelection(
     setContextAfter('');
   }, [cancelPendingEvaluationTimers]);
 
-  const hasValidContainerSelection = useCallback((): boolean => {
+  const readContainerSelection = useCallback(() => {
     const container = containerRef.current;
-    if (!container) return false;
+    if (!container) return null;
     const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
-    if (selection.toString().trim().length < MIN_SELECTION_LENGTH) return false;
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+    // 每条消息都监听文档事件，只有选区所属的容器需要提取完整文字。
     const range = selection.getRangeAt(0);
-    return container.contains(range.startContainer) && container.contains(range.endContainer);
+    if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) return null;
+    const text = selection.toString().trim();
+    return text.length >= MIN_SELECTION_LENGTH ? { container, range, text } : null;
   }, [containerRef]);
 
   // 评估当前选区并更新工具栏状态
@@ -228,33 +227,13 @@ export function useTextSelection(
       return;
     }
 
-    const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || !selection.rangeCount) {
+    const current = readContainerSelection();
+    if (!current) {
       clear();
       return;
     }
 
-    const text = selection.toString().trim();
-    if (text.length < MIN_SELECTION_LENGTH) {
-      clear();
-      return;
-    }
-
-    const container = containerRef.current;
-    if (!container) {
-      clear();
-      return;
-    }
-
-    const range = selection.getRangeAt(0);
-    const startInContainer = container.contains(range.startContainer);
-    const endInContainer = container.contains(range.endContainer);
-
-    if (!startInContainer || !endInContainer) {
-      clear();
-      return;
-    }
-
+    const { container, range, text } = current;
     const rect = range.getBoundingClientRect();
     const nextRect: SelectionRect = {
       top: rect.top,
@@ -264,7 +243,7 @@ export function useTextSelection(
       bottom: rect.bottom,
     };
     const ctx = extractContext(container, range, text);
-    const inVisibleBounds = isSelectionRectInVisibleBounds(nextRect, container);
+    const inVisibleBounds = isSelectionRectInVisibleBounds(nextRect, container, range);
 
     setSelectedText(text);
     setSelectionRect(nextRect);
@@ -272,7 +251,7 @@ export function useTextSelection(
     setContextAfter(ctx.after);
     isVisibleRef.current = inVisibleBounds;
     setIsVisible(inVisibleBounds);
-  }, [containerRef, clear]);
+  }, [readContainerSelection, clear]);
 
   // 松手后延迟 30ms 评估定位，避开 iOS/Android 选区放大镜退场
   const scheduleReleaseEvaluation = useCallback(() => {
@@ -390,20 +369,11 @@ export function useTextSelection(
 
   // 捕获阶段监听 scroll：选区存在时立即置 isScrolling = true 隐藏工具栏，
   // 滚动停止 140ms 后重算 range.getBoundingClientRect()，按可视区决定恢复或继续隐藏
-  const handleScroll = useCallback(() => {
-    if (
-      !isVisibleRef.current &&
-      !isScrollingRef.current &&
-      scrollSettleTimerRef.current === null &&
-      !hasValidContainerSelection()
-    ) {
-      return;
-    }
-
-    if (!hasValidContainerSelection()) {
+  const handleViewportChange = useCallback((event: Pick<Event, 'type'>) => {
+    if (!readContainerSelection()) {
       if (isVisibleRef.current) {
         clear();
-      } else if (isScrollingRef.current) {
+      } else if (event.type === 'scroll' && isScrollingRef.current) {
         isScrollingRef.current = false;
         setIsScrolling(false);
       }
@@ -429,14 +399,24 @@ export function useTextSelection(
       setIsScrolling(false);
       evaluateSelection();
     }, MOBILE_LAYOUT.SELECTION_SETTLE_DELAY_MS);
-  }, [clear, cancelPendingEvaluationTimers, evaluateSelection, hasValidContainerSelection]);
+  }, [clear, cancelPendingEvaluationTimers, evaluateSelection, readContainerSelection]);
 
-  const handleResize = useCallback(() => {
-    if (!isVisibleRef.current && !hasValidContainerSelection()) {
-      return;
-    }
-    handleScroll();
-  }, [handleScroll, hasValidContainerSelection]);
+  // A split pane can reflow the selected range without a window resize or
+  // scroll. Observe only the selection owner, including while clipped.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!selectedText || !container || typeof ResizeObserver === 'undefined') return;
+    let width = container.clientWidth;
+    let height = container.clientHeight;
+    const observer = new ResizeObserver(() => {
+      if (width === container.clientWidth && height === container.clientHeight) return;
+      width = container.clientWidth;
+      height = container.clientHeight;
+      handleViewportChange({ type: 'resize' });
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [containerRef, selectedText, handleViewportChange]);
 
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
     if (e.key === 'Escape' && isVisibleRef.current) {
@@ -511,10 +491,10 @@ export function useTextSelection(
       {
         target: docTarget,
         type: 'scroll',
-        listener: handleScroll,
+        listener: handleViewportChange,
         options: { capture: true, passive: true },
       },
-      { target: winTarget, type: 'resize', listener: handleResize },
+      { target: winTarget, type: 'resize', listener: handleViewportChange },
     ];
 
     for (const entry of bindings) {
@@ -544,8 +524,7 @@ export function useTextSelection(
     handleKeyDown,
     handleContextMenu,
     handleSelectionChange,
-    handleScroll,
-    handleResize,
+    handleViewportChange,
     cancelPendingEvaluationTimers,
   ]);
 

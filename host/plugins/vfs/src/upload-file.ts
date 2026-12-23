@@ -9,6 +9,7 @@
  * Thread semantics: Rust runs the body in `spawn_blocking`; this runs on the host
  * event loop with the async F7 renderer awaited before the savepoint (see SPEC).
  */
+import { repairReusedUploadMime, resolveUploadMimeType } from './upload-mime.ts';
 import { subtitleDocumentText, type DocsService } from '../../media/api.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { createWebCrypto } from '../../../platform/crypto/web.ts';
@@ -27,7 +28,7 @@ import { classifyPdfContent } from './ocr.ts';
 import { fileImportKey, type FileDuplicateMode } from './file-import-mode.ts';
 import type { ResourceCreatedHooks } from './resource-created-hooks.ts';
 import type { UploadSaga } from './upload-saga.ts';
-import { decodeStandardBase64, imageNeedsCompression, ownerMediaKind, pdfPreviewNeedsCompression,
+import { decodeStandardBase64, imageNeedsCompression, ownerMediaKind, pdfPreviewNeedsCompression, recoverReusedUploadUnits,
   type MediaKindFn } from './upload-attachment.ts';
 
 type StagedFile = ReturnType<typeof fs.takeStagedUpload>;
@@ -400,7 +401,7 @@ export async function renderPreview(deps: { log: Context['logger'] }, processing
 }
 
 export async function uploadFileCommand(deps: FileUploadDeps, params: VfsUploadFileParams) {
-  try { return await uploadFile(deps, params); }
+  try { return await uploadFile(deps, { ...params, mimeType: resolveUploadMimeType(params.name, params.mimeType) }); }
   catch (error) { throw error instanceof CommandError ? error : new CommandError(message(error)); }
 }
 
@@ -508,8 +509,11 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
       });
     }
     log.info('[VFS::handlers] File reused: %s', existing.id);
-    const reusedPdf = existing.mimeType === 'application/pdf' || existing.fileName.toLowerCase().endsWith('.pdf');
-    const reusedImage = existing.mimeType?.startsWith('image/') ?? false;
+    let reusedFile = repairReusedUploadMime(conn, repos, latest, params.mimeType);
+    const reusedPdf = reusedFile.mimeType === 'application/pdf' || reusedFile.fileName.toLowerCase().endsWith('.pdf');
+    const reusedImage = reusedFile.mimeType?.startsWith('image/') ?? false;
+    try { await recoverReusedUploadUnits(deps, reusedFile, reusedPdf); }
+    catch (error) { log.warn('[VFS::handlers] Failed to recover file units for %s: %s', existing.id, message(error)); }
     let needsProcessing = false;
     if (reusedPdf) {
       if (existing.previewJson === undefined || existing.previewJson === null) {
@@ -533,12 +537,11 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     } else if (reusedImage) {
       needsProcessing = imageNeedsCompression(repos, conn, blobsDir, existing.id);
     }
-    if (needsProcessing && (!reusedPdf || deps.pdf.getStatus(existing.id)?.stage !== 'cancelled')) {
+    if (needsProcessing && deps.pdf.getStatus(existing.id)?.stage !== 'cancelled') {
       startPipeline(deps, existing.id, reusedPdf ? 'ocr_processing' : 'image_compression',
         '[VFS::handlers] Starting media pipeline for reused file: %s (pdf=%s, image=%s)', [reusedPdf, reusedImage],
         '[VFS::handlers] Failed to start media pipeline for reused file %s: %s');
     }
-    let reusedFile = existing;
     if (content !== null && SUBTITLE_EXTENSION.test(params.name) && !existing.extractedText?.trim()) {
       const text = extractSubtitle(deps, params.name, content);
       if (text !== null) {
@@ -643,7 +646,8 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
       if (!existing && repos.files.getBySha256(conn, fileKey)) throw new Error('CONFLICT(vfs.file.reimport)');
       const [file, created] = repos.files.createFileWithDocDataInFolderOutcome(conn, fileKey, params.name, size, fileType,
         params.mimeType, blobHash, null, targetFolderId, previewJson, extractedText, pageCount);
-      return [blobHash, file, created] as [string | null, VfsFile, boolean];
+      const savedFile = created ? file : repairReusedUploadMime(conn, repos, file, params.mimeType);
+      return [blobHash, savedFile, created] as [string | null, VfsFile, boolean];
     });
   } catch (error) {
     log.warn('[VFS::handlers] 上传事务失败，已回滚 DB 写入，开始补偿: %s', message(error));
@@ -673,21 +677,27 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
 
   const needsImageOcr = isImage && ocrConfig.enabled && ocrConfig.ocrImages;
   const needsPdfOcr = isPdf && hasPreviewPages && ocrConfig.enabled && ocrConfig.ocrScannedPdf
-    && classifyPdfContent(extractedText, ocrConfig.pdfTextThreshold) === 'scanned';
-  const needsOcr = needsImageOcr || needsPdfOcr;
+    && classifyPdfContent(extractedText, ocrConfig.pdfTextThreshold, pageCount) === 'scanned';
+  const needsOcr = (needsImageOcr || needsPdfOcr) && file.processingStatus !== 'cancelled';
   log.debug('[VFS::handlers] OCR config: enabled=%s, threshold=%d, images=%s, pdf=%s, needs_ocr=%s',
     ocrConfig.enabled, ocrConfig.pdfTextThreshold, ocrConfig.ocrImages, ocrConfig.ocrScannedPdf, needsOcr);
 
   let indexUnitsCreated = 0;
   let indexQueued = false;
   let indexError: string | null = null;
-  if (file.resourceId !== undefined) {
+  if (file.resourceId !== undefined
+    && (created || !['disabled', 'indexing'].includes(repos.indexStates.getIndexState(conn, file.resourceId)?.state ?? ''))) {
     try {
-      const units = deps.unitBuilder.syncResourceUnits({
-        resourceId: file.resourceId, resourceType: 'file', data: null, ocrText: null, ocrPagesJson,
-        blobHash: file.blobHash ?? null, pageCount: file.pageCount ?? null,
-        extractedText: file.extractedText ?? null, previewJson: file.previewJson ?? null,
-      });
+      // Restoration keeps the stored file and discards the new preview. Use
+      // that same stored source for indexing, including its per-page OCR.
+      const units = !created && deps.unitBuilder.syncResourceUnitsForResourceAsync
+        ? await deps.unitBuilder.syncResourceUnitsForResourceAsync(file.resourceId)
+        : deps.unitBuilder.syncResourceUnits({
+          resourceId: file.resourceId, resourceType: 'file', data: null, ocrText: null,
+          ocrPagesJson: created ? ocrPagesJson : file.ocrPagesJson,
+          blobHash: file.blobHash ?? null, pageCount: file.pageCount ?? null,
+          extractedText: file.extractedText ?? null, previewJson: file.previewJson ?? null,
+        });
       indexUnitsCreated = units.length;
       indexQueued = true;
       log.info('[VFS::handlers] Auto-synced %d units for file %s', units.length, file.id);
@@ -731,7 +741,7 @@ async function uploadFile(deps: FileUploadDeps, params: VfsUploadFileParams): Pr
     deps.hooks.notify(file.id);
   }
 
-  if (isPdf || isImage) {
+  if ((isPdf || isImage) && file.processingStatus !== 'cancelled') {
     startPipeline(deps, file.id, isPdf ? 'ocr_processing' : 'image_compression',
       '[VFS::handlers] Starting media pipeline for file: %s (pdf=%s, image=%s)', [isPdf, isImage],
       '[VFS::handlers] Failed to start media pipeline for file %s: %s');

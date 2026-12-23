@@ -37,6 +37,34 @@ describe('embedding_repo.rs', { timeout: 120_000 }, () => {
     expect(dim.modality).toBe(MODALITY_TEXT);
   });
 
+  it('requeues just the newly allowed visual pages of active PDFs when the cap grows', () => {
+    const { indexingConfig, embeddingUnits } = host.ctx.vfsRepo;
+    const setCap = (value: string) => indexingConfig.setConfig(db, 'indexing.pdf_preview_max_pages', value);
+    setCap('1');
+    for (const id of ['pdf', 'removed', 'other', 'cleared']) {
+      db.run(`INSERT INTO resources (id, hash, type, storage_mode, data, mm_index_state, created_at, updated_at)
+        VALUES (?1, ?1, 'file', 'external', NULL, 'indexed', 1, 1)`, [id]);
+      db.run(`INSERT INTO files (id, resource_id, sha256, file_name, mime_type, size, created_at, updated_at)
+        VALUES (?1, ?1, ?1, ?2, ?3, 4, 1, 1)`,
+      [id, id === 'other' ? 'a.png' : 'a.pdf', id === 'other' ? 'image/png' : 'application/pdf']);
+      for (const unitIndex of [1, 2]) {
+        const unit = embeddingUnits.create(db, {
+          resourceId: id, unitIndex, imageBlobHash: 'page', imageMimeType: 'image/png',
+          textContent: null, textSource: null,
+        });
+        embeddingUnits.setMmState(db, unit.id, 'disabled', null);
+      }
+    }
+    db.run("UPDATE files SET deleted_at = 1 WHERE id = 'removed'");
+    embeddingUnits.clearMultimodalIndex(db, 'cleared');
+    const pending = () => embeddingUnits.listPendingMm(db, 10).map(unit => [unit.resourceId, unit.unitIndex]).sort();
+    setCap('2');
+    expect(pending()).toEqual([['pdf', 1]]);
+    expect(states().getMmIndexState(db, 'pdf')?.state).toBe('pending');
+    setCap('all');
+    expect(pending()).toEqual([['pdf', 1], ['pdf', 2]]);
+  });
+
   it('requeue_paged_pdfs_runs_once_and_only_for_multi_page_files', () => {
     for (const id of ['res_pdf', 'res_one', 'res_note']) {
       db.run(`INSERT INTO resources (id, hash, type, storage_mode, data, index_state, created_at, updated_at)

@@ -10,7 +10,6 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { clearAdapterErrorFlag, reportAdapterError } from '../errors/adapterErrorChannel';
 import { handleStreamAbort } from '../../core/middleware/eventBridge';
 import { logMultiVariant } from '@/shared/debug/channels/multiVariant';
-import { chunkBuffer } from '../../core/middleware/chunkBuffer';
 // 🔧 优化：sessionManager 仅用于获取元数据，不再用于获取 Store 状态
 // 构造函数现在接收 storeApi 参数，消除了循环依赖的核心问题
 import { sessionManager } from '../../core/session/sessionManager';
@@ -43,7 +42,7 @@ import {
 import type { TauriAdapterHost } from './adapterHost';
 import { acceptContinuation, displaysContinuation } from '../../core/store/continuation';
 import { alignCancelledMessageWithArchive, recoverDetachedStream } from './cancelAlignment';
-import { hasMissingBlockTail } from './streamTracking';
+import { flushStreamTail, hasMissingBlockTail, recoverMissingBlockTail } from './streamTracking';
 
 // ★ context_trimmed 提示节流：模块级（按 sessionId 隔离），
 // 适配器重建（会话切换/重连）也不会重置窗口导致刷屏
@@ -448,11 +447,11 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
           break;
         }
         host.streamTerminalRevision++;
-        const missingTail = hasMissingBlockTail(host, payload);
         host.cancelPendingStreamCompletion();
+        flushStreamTail(host);
+        const missingTail = hasMissingBlockTail(host, payload);
+        const missingVariantEnds = host.getCurrentState().streamingVariantIds;
         host.clearStreamExpectation(payload.messageId);
-        // 流式错误 - 重置状态为 idle
-        chunkBuffer.flushSession(host.sessionId);
         // 🔧 P2修复：先重置状态确保 UI 响应，再异步保存
         // 先归一化再收尾，孤儿 preparing 块才能显示后端真实原因而不是通用兜底文案
         const contextOverflow = payload.payload?.code === 'CONTEXT_WINDOW_EXCEEDED';
@@ -471,9 +470,7 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
             cause: err,
           });
         });
-        if (missingTail && host.getCurrentState().sessionStatus === 'idle') {
-          void recoverDetachedStream(host, payload.messageId!);
-        }
+        if (missingTail) recoverMissingBlockTail(host, payload, missingVariantEnds);
         // 显示错误提示（经 errorChannel，避免黑盒 console.error）
         if (payload.error) {
           const current = sessionManager.getCurrentSessionId?.();
@@ -499,7 +496,7 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
         break;
       }
 
-      case 'stream_cancelled':
+      case 'stream_cancelled': {
         if (
           shouldIgnoreStreamLifecycleEvent(payload, {
             currentStreamingMessageId: host.getCurrentState().currentStreamingMessageId,
@@ -517,10 +514,11 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
         }
         host.streamTerminalRevision++;
         host.cancelPendingStreamCompletion();
+        const skippedGap = flushStreamTail(host) || hasMissingBlockTail(host, payload);
+        const missingVariantEnds = host.getCurrentState().streamingVariantIds;
         host.clearStreamExpectation(payload.messageId);
         // 流式被取消 - 由 abortStream 处理状态重置
         console.log(LOG_PREFIX, 'Stream cancelled for message:', payload.messageId);
-        chunkBuffer.flushSession(host.sessionId);
         // 🔧 P2修复：先重置状态确保 UI 响应，再异步保存
         // 用户主动取消时，abortStream 可能已经重置了状态
         // completeStream 内部会检查状态，如果已经是 idle 则不会重复处理
@@ -545,7 +543,10 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
           if (host.getCurrentState().sessionStatus === 'idle') void recoverDetachedStream(host, payload.messageId!);
           break;
         }
-        alignCancelledMessageWithArchive(host, payload.messageId!).catch((err) => {
+        const alignment = skippedGap
+          ? alignCancelledMessageWithArchive(host, payload.messageId!, { skippedGap, missingVariantEnds })
+          : alignCancelledMessageWithArchive(host, payload.messageId!);
+        alignment.catch((err) => {
           reportAdapterError({
             code: 'stream_cleanup_failed',
             level: 'dev',
@@ -555,6 +556,7 @@ export function handleSessionEvent(host: TauriAdapterHost, payload: SessionEvent
           });
         });
         break;
+      }
 
       case 'save_complete':
         console.log(LOG_PREFIX, 'Session saved successfully');

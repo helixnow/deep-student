@@ -11,6 +11,32 @@ import reposPlugin from '../../vfs-repos/index.ts';
 import plugin from '../index.ts';
 import { pathsServiceDouble } from './support/paths-service.ts';
 import { parsePreviewJson } from '../src/pdf-runtime.ts';
+import { findMissingOcrPages, parseStoredOcrPagesMap } from '../src/pdf-ocr-merge.ts';
+
+it('keeps readable OCR despite corrupt indices, blank duplicates and failed blocks', () => {
+  const pages = parseStoredOcrPagesMap(JSON.stringify({ pages: [
+    { pageIndex: -1, text: 'wrong page' }, { pageIndex: 4294967296, text: 'out of range' },
+    { pageIndex: 1, text: 'hello', blocks: [{ text: '汉字' }, { text: '  __OCR_FAILED__' }] },
+    { pageIndex: 1, blocks: [] },
+  ] }));
+  expect([...pages.keys()]).toEqual(['1']);
+  expect(pages.get('1')?.blocks).toMatchObject([{ text: '汉字' }]);
+});
+
+it('only infers omitted legacy blanks when the preview and saved page indices fit the count', () => {
+  const missing = (previewIndices: number[], recorded: number[], total: number) => {
+    const pages = previewIndices.map(pageIndex => ({
+      pageIndex, blobHash: 'scan', width: 1, height: 1, mimeType: 'image/png',
+    }));
+    const json = JSON.stringify({
+      total_pages: total, pages: recorded.map(page_index => ({ page_index, text: 'read' })),
+    });
+    return findMissingOcrPages(pages, parseStoredOcrPagesMap(json, pages)).map(p => p.pageIndex);
+  };
+  expect(missing([0, 1, 2, 3], [0, 2, 3], 3)).toEqual([1]);
+  expect(missing([0, 1, 2], [0, 2], 3)).toEqual([]);
+  expect(missing([0, 2, 3], [0], 3)).toEqual([2, 3]);
+});
 
 const page = '{"pageIndex":0,"blobHash":"page","width":1,"height":1,"mimeType":"image/png"}';
 const preview = `{"pages":[${page}],"renderDpi":150,"totalPages":1,"renderedAt":"recorded"}`;

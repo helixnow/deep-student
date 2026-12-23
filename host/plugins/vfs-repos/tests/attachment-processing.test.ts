@@ -116,6 +116,18 @@ describe('pdf_preview.rs async port', { timeout: 120_000 }, () => {
     expect(dependencies.stored[0]).toMatchObject({ mimeType: 'image/jpeg', extension: 'jpg' });
   });
 
+  it('marks a gap as incomplete without renumbering pages or reducing the page limit', async () => {
+    const dependencies = deps({ pdfium: () => fakePdfium({ pageCount: 3, failPage: 1 }) });
+    const result = await renderPdfPreview(conn, '/blobs', Buffer.from('%PDF-1.4'), DEFAULT_PDF_PREVIEW_CONFIG, dependencies);
+    expect(result.pageCount).toBe(3);
+    expect(result.previewJson).toMatchObject({
+      pages: [{ pageIndex: 0 }, { pageIndex: 2 }],
+      totalPages: 3,
+      maxRenderedPages: DEFAULT_PDF_PREVIEW_CONFIG.maxPages,
+      isTruncated: true,
+    });
+  });
+
   it('uses PNG when compression is disabled', async () => {
     const image = fakeImage();
     const dependencies = deps({ image: () => image, pdfium: () => fakePdfium({ pageCount: 1 }) });
@@ -161,10 +173,10 @@ describe('pdf_preview.rs async port', { timeout: 120_000 }, () => {
     expect(result).toMatchObject({ previewJson: null, extractedText: 'text', pageCount: 0 });
   });
 
-  it('returns an empty result for encrypted PDFs without extracting text', async () => {
+  it('returns an empty preview when the reader requires a password', async () => {
+    const passwordRequired = async (): Promise<never> => { throw new Error('PDF password required'); };
     const dependencies = deps({
-      pdfium: () => fakePdfium({ text: 'should not be read' }),
-      checkEncryption: () => { throw new Error('文件是加密的 PDF 文档'); },
+      pdfium: () => ({ ...fakePdfium(), open: passwordRequired, extractText: passwordRequired }),
     });
     const result = await renderPdfPreview(conn, '/blobs', Buffer.from('%PDF-1.4'), DEFAULT_PDF_PREVIEW_CONFIG, dependencies);
     expect(result).toEqual({ previewJson: null, extractedText: null, pageCount: 0 });
@@ -315,6 +327,24 @@ describe('NativeAttachmentProcessing production assembly', { timeout: 120_000 },
     });
     return { processing, persistBlob, storeBlob, persistedPath };
   }
+
+  it('preserves reader failures when a PDF has an encryption dictionary', async () => {
+    const marker = Object.assign(new Error('encrypted'), { kind: 'EncryptedDocument' });
+    const reader = fakePdfium();
+    const processing = new NativeAttachmentProcessing({
+      pdfium: () => reader,
+      image: () => null,
+      docs: () => ({ ...docs, checkPdfEncryptionBytes() { throw marker; } }),
+      officeText: () => null,
+      blobs: () => new BlobRepo(),
+    });
+    const bytes = Buffer.from('%PDF-1.7\ntrailer << /Encrypt 2 0 R >>');
+    const workerError = new Error('worker unavailable');
+    vi.spyOn(reader, 'open').mockRejectedValueOnce(workerError)
+      .mockRejectedValueOnce(Object.assign(new Error(), { name: 'PasswordException' }));
+    await expect(processing.checkPdfEncryption(bytes, 'sample.pdf')).rejects.toBe(workerError);
+    await expect(processing.checkPdfEncryption(bytes, 'sample.pdf')).rejects.toBe(marker);
+  });
 
   it('delegates PDF rendering, encryption and document text to the owner services', async () => {
     const { processing, persistBlob, storeBlob, persistedPath } = adapter();

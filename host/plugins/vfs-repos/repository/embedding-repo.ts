@@ -12,6 +12,7 @@ import {
 import { EmbeddingDimRepo } from './embedding-dims.ts';
 import { runWithoutChangeLogEcho } from './change-log-echo.ts';
 import { databaseResult } from './errors.ts';
+import { withSavepoint } from './todo-utils.ts';
 
 export const INDEX_STATE_PENDING = 'pending';
 export const INDEX_STATE_INDEXING = 'indexing';
@@ -623,6 +624,33 @@ function mapIds(rows: readonly Row[]): string[] {
   return ids;
 }
 
+/** A cached preview may already contain every page, so expanding the cap
+ * need not cause a preview write or a unit sync. Wake only newly eligible
+ * PDF pages. Explicit index removal clears mm_required and stays disabled. */
+function resumeCappedPdfUnits(conn: SqlExecutor, previous: number, next: number): void {
+  const eligible = `mm_required = 1 AND mm_state = 'disabled' AND image_blob_hash IS NOT NULL
+    AND unit_index >= ?1 AND (?2 = 0 OR unit_index < ?2)`;
+  const ids = mapIds(conn.all<Row>(`
+    SELECT DISTINCT u.resource_id AS id FROM vfs_index_units u
+    JOIN files f ON f.resource_id = u.resource_id
+    JOIN resources r ON r.id = u.resource_id
+    WHERE ${eligible} AND f.deleted_at IS NULL AND f.status = 'active' AND r.deleted_at IS NULL
+      AND (f.mime_type = 'application/pdf' OR f.file_name LIKE '%.pdf')`, [previous, next]));
+  for (let start = 0; start < ids.length; start += 500) {
+    const chunk = ids.slice(start, start + 500);
+    const placeholders = chunk.map(() => '?').join(',');
+    conn.run(`UPDATE vfs_index_units SET mm_state = 'pending', mm_error = NULL
+      WHERE ${eligible} AND resource_id IN (${placeholders})`, [previous, next, ...chunk]);
+    runWithoutChangeLogEcho(conn, 'resources', () => conn.run(`UPDATE resources
+      SET mm_index_state = 'pending', mm_index_error = NULL
+      WHERE id IN (${placeholders}) AND mm_index_state IN ('disabled', 'indexed')`, chunk));
+    runWithoutChangeLogEcho(conn, 'files', () => conn.run(`UPDATE files
+      SET mm_index_state = 'pending', mm_index_error = NULL
+      WHERE resource_id IN (${placeholders}) AND status = 'active' AND deleted_at IS NULL
+        AND mm_index_state IN ('disabled', 'indexed')`, chunk));
+  }
+}
+
 export class IndexingConfigRepo implements IndexingConfigRepository {
   getConfig(conn: SqlExecutor, key: string): string | null {
     return databaseResult(() => getConfig(conn, key));
@@ -634,8 +662,19 @@ export class IndexingConfigRepo implements IndexingConfigRepository {
       const normalized = key === 'indexing.pdf_preview_max_pages' && value.trim().toLowerCase() === 'all'
         ? '0'
         : value;
-      conn.run(`INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at)
+      const save = () => conn.run(`INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at)
         VALUES (?1, ?2, ?3)`, [key, normalized, nowMs()]);
+      if (key === 'indexing.pdf_preview_max_pages') {
+        const previous = Number(getConfig(conn, key));
+        const next = Number(normalized);
+        if (previous > 0 && (next === 0 || next > previous)) {
+          return withSavepoint(conn, 'resume_capped_pdf_units', () => {
+            save();
+            resumeCappedPdfUnits(conn, previous, next);
+          });
+        }
+      }
+      save();
     });
   }
 

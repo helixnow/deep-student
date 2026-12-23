@@ -127,7 +127,7 @@ beforeEach(() => {
     if (!viewport || viewport === this) return new DOMRect(0, 0, width, height);
     let top = bannerHeight(viewport) - viewport.scrollTop;
     if (!this.dataset.chatMessageId) return new DOMRect(0, top, width, this.offsetHeight);
-    if (this.dataset.index) top += parseFloat(this.style.transform.slice('translateY('.length));
+    if (this.dataset.index) top += parseFloat(this.style.top);
     else {
       for (const row of this.parentElement!.children) {
         if (row === this) break;
@@ -150,6 +150,17 @@ afterEach(() => {
 });
 
 describe('MessageList viewport lifecycle', () => {
+  it('places virtual rows in layout coordinates so sticky actions stay in the viewport', async () => {
+    const store = session('virtual-actions', ids(0, 67));
+    render(<MessageList store={store} />);
+    await advance(3);
+    const log = screen.getByRole('log');
+    const last = log.querySelector<HTMLElement>('[data-index="66"]')!;
+    expect(parseFloat(last.style.top)).toBeGreaterThan(height);
+    expect(last.style.transform).toBe('');
+    expect(last.getBoundingClientRect().bottom).toBeLessThanOrEqual(height);
+  });
+
   it('releases a short thread from the very long previous thread’s rendering threshold', async () => {
     const big = session('big', ids(1, 5), {
       blocks: new Map([['long', { content: '中A'.repeat(100_001) } as Block]]),
@@ -320,7 +331,13 @@ describe('MessageList viewport lifecycle', () => {
     resize(input);
     await advance(2);
     expect(log.style.paddingBottom).toBe('96px');
+    const list = log.closest<HTMLElement>('[data-slot="message-list"]')!;
+    expect(list.style.getPropertyValue('--chat-input-overlap')).toBe('96px');
     expect(viewport.scrollTop).toBe(floor(viewport));
+    bounds.mockReturnValue(new DOMRect(0, height, width, 96));
+    resize(input);
+    await advance(2);
+    expect(list.style.getPropertyValue('--chat-input-overlap')).toBe('0px');
   });
 
   it('routes find to one focused window even with multiple visible copies and ignores IME escape', () => {

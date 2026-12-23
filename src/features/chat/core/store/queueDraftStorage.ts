@@ -1,5 +1,7 @@
-import { queueDraftStorageKey } from '@/shared/chat/composerDraftStorage';
+import { queueDraftSessionId, queueDraftStorageKey } from '@/shared/chat/composerDraftStorage';
+import type { ContextRef } from '../../context/types';
 import type { QueuedMessage } from '../types/queue';
+import { droppedFolderMembers, queuedMessageUsesSource, rememberDroppedFolder } from './attachmentBlobUtils';
 import { isValidContextRef } from './pendingContextRefsParser';
 
 // Same lifetime as the per-tab composer draft. Never restore delivery state,
@@ -19,7 +21,13 @@ export function readUnsentDrafts(sessionId: string): QueuedMessage[] {
         id: item.id,
         content: item.content,
         attachments: item.attachments,
-        contextRefs: item.contextRefs,
+        // Membership is local queue metadata. Never forward it as a chat reference.
+        contextRefs: item.contextRefs.map(({ folderSources, ...ref }: ContextRef & { folderSources?: unknown }) => {
+          if (ref.typeId === 'folder' && Array.isArray(folderSources) && folderSources.every(id => typeof id === 'string')) {
+            rememberDroppedFolder(ref, folderSources);
+          }
+          return ref;
+        }),
         createdAt: item.createdAt,
         status: 'draft',
       }];
@@ -29,12 +37,29 @@ export function readUnsentDrafts(sessionId: string): QueuedMessage[] {
   }
 }
 
+/** Consult only this tab's closed queues before cancelling the last live owner. */
+export function closedDraftUsesSource(sourceId: string, isOpen: (id: string) => boolean): boolean {
+  try {
+    const encoded = JSON.stringify(sourceId);
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i);
+      const id = queueDraftSessionId(key);
+      if (!id || isOpen(id) || !sessionStorage.getItem(key!)?.includes(encoded)) continue;
+      if (readUnsentDrafts(id).some(draft => queuedMessageUsesSource(draft, sourceId))) return true;
+    }
+  } catch {
+    // Storage can be disabled. Live queues have already been checked.
+  }
+  return false;
+}
+
 export function saveUnsentDrafts(sessionId: string, drafts: QueuedMessage[], queue: QueuedMessage[]): boolean {
   if (!sessionId) return false;
   const entries = [...drafts, ...queue].map(({ id, content, attachments, contextRefs, createdAt }) => ({
     id, content, createdAt,
     attachments: attachments.map(({ previewUrl: _preview, ...file }) => file),
-    contextRefs: contextRefs.filter(ref => !ref.isSticky && !ref.autoLoaded),
+    contextRefs: contextRefs.filter(ref => !ref.isSticky && !ref.autoLoaded)
+      .map(ref => ({ ...ref, folderSources: droppedFolderMembers(ref) })),
   }));
   const storageKey = queueDraftStorageKey(sessionId);
   try {

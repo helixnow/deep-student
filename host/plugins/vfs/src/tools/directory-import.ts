@@ -16,6 +16,7 @@ import type { VfsUploadFileParams, VfsUploadFileResult } from '../upload-file.ts
 import type { AnkiApkgImportOptions } from '../../../anki/api.ts';
 import type { VfsReposService } from '../../../vfs-repos/api.ts';
 import { fs } from '../local-runtime.ts';
+import { IMAGE_AND_PDF_MIME, resolveUploadMimeType } from '../upload-mime.ts';
 import { createFolderCommand, type FolderCommandDeps } from '../folders.ts';
 import { createdEvent, updatedEvent } from '../dstu-types.ts';
 import { fileToDstuNode, noteToDstuNode } from '../node-converters.ts';
@@ -48,16 +49,7 @@ const URL_SHORTCUT_EXTENSIONS = new Set(['url', 'webloc']);
 const MAX_URL_SHORTCUT_BYTES = 16 * 1024;
 
 const EXTENDED_MIME: Record<string, string> = {
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  gif: 'image/gif',
-  bmp: 'image/bmp',
-  webp: 'image/webp',
-  svg: 'image/svg+xml',
-  heic: 'image/heic',
-  heif: 'image/heif',
-  pdf: 'application/pdf',
+  ...IMAGE_AND_PDF_MIME,
   epub: 'application/epub+zip',
   doc: 'application/msword',
   url: 'application/internet-shortcut',
@@ -796,7 +788,7 @@ async function importSingleFileEntry(
 ): Promise<DirectoryEntryReceipt> {
   const { category, mimeType: inferredMime, ext } = inferCategory(source.name, deps);
   const mimeType = source.explicitMimeType && rustTrim(source.explicitMimeType) !== ''
-    ? asciiLower(rustTrim(source.explicitMimeType))
+    ? resolveUploadMimeType(source.name, asciiLower(rustTrim(source.explicitMimeType)))
     : inferredMime;
 
   const disposeStagedIfUnused = () => {

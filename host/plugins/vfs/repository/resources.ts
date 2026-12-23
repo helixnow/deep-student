@@ -15,6 +15,7 @@ import { nowIso } from './create.ts';
 import { getFolderWithConn } from './folders.ts';
 import { vfsRepositories, vfsRepositoryLog } from './services.ts';
 import { parseOcrPages } from '../src/ocr.ts';
+import { cleanOcrText } from '../../vfs-repos/api.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
 import { fs } from '../src/local-runtime.ts';
 
@@ -1008,7 +1009,7 @@ export function getImageOcrTextWithConn(conn: SqlExecutor, sourceId: string): st
        LIMIT 1`,
       [sourceId],
     );
-    return text === undefined || text === null || rustTrim(text) === '' ? undefined : text;
+    return cleanOcrText(text ?? null) ?? undefined;
   });
 }
 

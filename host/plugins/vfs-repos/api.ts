@@ -7,6 +7,7 @@
  */
 export * from './types/common.ts';
 export { base64ByteLength, MAX_IMAGE_BYTES, normalizeAttachmentBase64 } from './repository/attachment-utils.ts';
+export { cleanPage as cleanOcrText, distinctOcrPages, mixedPdfPages, parseOcrPagesJson, MAX_OCR_PAGES } from './repository/ocr-utils.ts';
 export * from './types/core.ts';
 export * from './types/content.ts';
 export * from './types/indexing.ts';
@@ -20,7 +21,7 @@ export { runWithoutChangeLogEcho } from './repository/change-log-echo.ts';
 export { lookupVfsImageAsset, readFileBlobHash } from './repository/files.ts';
 export { readBlobRelativePath } from './repository/blobs.ts';
 export {
-  DEFAULT_PDF_PREVIEW_CONFIG, type PdfPreviewConfig, type PdfPreviewResult,
+  DEFAULT_PDF_PREVIEW_CONFIG, previewImagesByPage, storedPdfPageCount, type PdfPreviewConfig, type PdfPreviewResult,
 } from './repository/pdf-preview.ts';
 // dstu-core media_types.rs, shared so command lanes do not copy the routing.
 export {

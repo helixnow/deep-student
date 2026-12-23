@@ -4,6 +4,7 @@ import type { NativePdfium } from '../../../platform/native/pdfium/api.ts';
 import type { PdfPagePreview, PdfPreviewJson } from '../api.ts';
 import { logDebug, logInfo, logWarn } from './logger.ts';
 import { utcNow } from './timestamps.ts';
+import { MAX_OCR_PAGES } from './ocr-utils.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 
 export interface PdfPreviewConfig {
@@ -23,6 +24,36 @@ export interface PdfPreviewResult {
   previewJson: PdfPreviewJson | null;
   extractedText: string | null;
   pageCount: number;
+}
+
+/** Older files may have a partial page count in either the row or the preview. */
+export function storedPdfPageCount(count: number | null | undefined, preview: unknown): number | null {
+  if (typeof preview === 'string') {
+    try { preview = JSON.parse(preview); } catch { preview = null; }
+  }
+  const metadata = preview as { totalPages?: unknown; total_pages?: unknown } | null;
+  const valid = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value)
+    && value > 0 && value <= MAX_OCR_PAGES ? value : 0;
+  return Math.max(valid(count), valid(metadata?.totalPages ?? metadata?.total_pages)) || null;
+}
+
+/** Missing renders leave gaps. Match the page number used for native text
+ * and OCR, falling back to array order only for old previews without indices. */
+export function previewImagesByPage(raw: unknown, count: number): Array<[string, string] | null> {
+  const images: Array<[string, string] | null> = Array(count).fill(null);
+  if (!Array.isArray(raw)) return images;
+  raw.forEach((entry, position) => {
+    if (!entry || typeof entry !== 'object') return;
+    const page = entry as Record<string, unknown>;
+    const index = page.pageIndex ?? page.page_index ?? position;
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index >= count) return;
+    const hash = page.compressedBlobHash ?? page.compressed_blob_hash ?? page.blobHash ?? page.blob_hash ?? page.hash ?? page.image_hash;
+    const mime = page.mimeType ?? page.mime_type;
+    if (typeof hash === 'string' && hash && !images[index]) {
+      images[index] = [hash, typeof mime === 'string' && mime.startsWith('image/') ? mime : 'image/png'];
+    }
+  });
+  return images;
 }
 
 export const DEFAULT_PDF_PREVIEW_CONFIG: PdfPreviewConfig = {
@@ -62,15 +93,13 @@ export interface PdfPreviewStoreBlob {
   (conn: SqlExecutor, blobsDir: string, bytes: Uint8Array, mimeType: string, extension: string): { hash: string } | Promise<{ hash: string }>;
 }
 
-/** Lazily resolved F7/L18 capabilities used by the async PDF preview pipeline. */
+/** Lazily resolved F7 capabilities used by the async PDF preview pipeline. */
 export interface PdfPreviewDependencies {
   /** F7 `nativePdfium`; absence reproduces Rust's warn-and-text-only path. */
   pdfium(): NativePdfium | null;
   /** F7 `nativeImage.encode`; absence makes page rendering fail per page. */
   image(): PdfImageEncoder | null;
   storeBlob: PdfPreviewStoreBlob;
-  /** L18 `DocumentParser::check_pdf_encryption_bytes`; Rust pdf_preview checks here too. */
-  checkEncryption?(bytes: Uint8Array, name: string): void;
 }
 
 /**
@@ -221,13 +250,11 @@ async function renderPdfPages(
     const pageTimeoutMs = config.pageTimeoutMs ?? DEFAULT_PDF_PAGE_RENDER_TIMEOUT_MS;
     const totalBudgetMs = config.totalRenderBudgetMs ?? DEFAULT_PDF_TOTAL_RENDER_BUDGET_MS;
     const startedAt = Date.now();
-    let budgetExceeded = false;
 
     const pages: PdfPagePreview[] = [];
     for (let pageIndex = 0; pageIndex < renderPages; pageIndex += 1) {
       if (pageIndex > 0 && Number.isFinite(totalBudgetMs) && totalBudgetMs > 0
         && Date.now() - startedAt >= totalBudgetMs) {
-        budgetExceeded = true;
         logWarn(`[PDF-Preview] Total render budget (${totalBudgetMs}ms) reached after ${pages.length} pages; deferring remaining pages`);
         break;
       }
@@ -248,9 +275,10 @@ async function renderPdfPages(
       throw new Error(`PDF 预渲染失败：${renderPages} 页全部渲染失败`);
     }
 
-    const isTruncated = totalPages > effectiveMaxPages || budgetExceeded;
+    // Missing pages can also be in the middle of the preview if a render failed.
+    const isTruncated = pages.length < totalPages;
     if (isTruncated) {
-      logWarn(`[PDF-Preview] PDF truncated: total ${totalPages} pages, rendered ${pages.length} pages (max: ${effectiveMaxPages})`);
+      logWarn(`[PDF-Preview] Incomplete preview: total ${totalPages} pages, rendered ${pages.length} pages (max: ${effectiveMaxPages})`);
     }
     const preview: PdfPreviewJson = {
       pages,
@@ -268,8 +296,9 @@ async function renderPdfPages(
 }
 
 /**
- * Rust `render_pdf_preview_with_progress`: header check, encrypted check,
- * text extraction, then page rendering; render errors degrade to text-only.
+ * Let the reader decide whether it can open the PDF without credentials.
+ * An /Encrypt entry alone can also describe a readable document.
+ * Render errors degrade to text-only.
  */
 export async function renderPdfPreview(
   conn: SqlExecutor,
@@ -281,13 +310,6 @@ export async function renderPdfPreview(
 ): Promise<PdfPreviewResult> {
   if (!pdfMagic(pdfBytes)) {
     throw new Error('不是有效的 PDF 文档（缺少 PDF 文件头）');
-  }
-  if (deps.checkEncryption !== undefined) {
-    try { deps.checkEncryption(pdfBytes, 'document.pdf'); }
-    catch (error) {
-      logWarn('[PDF-Preview] Encrypted PDF, skipping render:', error);
-      return { previewJson: null, extractedText: null, pageCount: 0 };
-    }
   }
 
   const extractTimeoutMs = config.totalRenderBudgetMs ?? DEFAULT_PDF_TOTAL_RENDER_BUDGET_MS;

@@ -76,6 +76,7 @@ export interface FileRepository {
   getOcrPages(conn: SqlExecutor, fileId: string): (string | null)[];
   getPageOcr(conn: SqlExecutor, fileId: string, pageIndex: number): string | null;
   savePageOcr(conn: SqlExecutor, fileId: string, pageIndex: number, ocrText: string): void;
+  backfillUploadMime(conn: SqlExecutor, file: VfsFile, mimeType: string): VfsFile;
   /** `pdf_processing_service.rs` text extraction: `extracted_text/page_count/updated_at`. */
   backfillExtractedText(conn: SqlExecutor, fileId: string, extractedText: string): void;
   updatePdfExtractedText(conn: SqlExecutor, fileId: string, extractedText: string,

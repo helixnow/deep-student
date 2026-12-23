@@ -12,6 +12,7 @@
  */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
+import { mixedPdfPages } from '../../vfs-repos/api.ts';
 import type { ChunkingConfig, EmbeddingProgressCallback, IndexingConfig, SearchConfig, TextChunk, VfsLanceRow } from '../api.ts';
 import { chunkText, chunkTextWithPages, shouldDisableIndexForMissingNote } from './indexing.ts';
 import type { LaneLogger } from './logger.ts';
@@ -273,15 +274,16 @@ export class VfsFullIndexingService {
     )?.textContent ?? null;
     if (transcriptFirstUnit !== null) content = transcriptFirstUnit;
 
+    let nativePages: string[] | undefined;
     const needsContentRecovery = transcriptFirstUnit !== null
       ? false
       : resource.resourceType === 'textbook' || resource.resourceType === 'file'
         ? (() => {
-          const fileText = getFileExtractedTextForRecovery(
-            db, resource.sourceId ?? resource.id,
-          );
+          const fileText = getFileExtractedTextForRecovery(db, resource.id, resource.sourceId);
           const threshold = this.ocrRecovery?.pdfOcrConfig?.().pdfTextThreshold ?? PDF_TEXT_THRESHOLD;
-          return !hasValidText(fileText, threshold) || !hasValidText(content, 1);
+          if (!hasValidText(fileText, threshold)) return true;
+          if (recoverOcr && threshold > 0) nativePages = mixedPdfPages(fileText);
+          return nativePages !== undefined || !hasValidText(content, 1);
         })()
         : !hasValidText(content, 1);
 
@@ -296,7 +298,7 @@ export class VfsFullIndexingService {
         try {
           const recovered = await this.ocrRecovery.recover(resource, (event) => {
             this.events?.emit('vfs-index-progress', event);
-          });
+          }, nativePages);
           if (recovered !== null) {
             this.logger?.info(`[VfsFullIndexingService] Auto-OCR succeeded for ${resourceId} (${utf8ByteLength(recovered)} chars)`);
             content = recovered;

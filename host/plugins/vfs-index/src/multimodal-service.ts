@@ -34,7 +34,9 @@ import {
 import {
   getImageFileInfo, getSourcePreview, syncBusinessMmStateByResource, updateBusinessMmState,
 } from '../repository/multimodal-source.ts';
-import { getFileIdByResourceRow } from '../repository/pdf.ts';
+import { getFileIdByResourceRow, getMediaMetadata } from '../repository/pdf.ts';
+import { readPdfPreviewMaxPages } from './pdf-preview.ts';
+import { parseMediaType } from './pdf-service.ts';
 import { getResourceType, resolveResourceFolderId } from '../repository/index-content.ts';
 import { refreshCountsFromSegments } from '../repository/index-state.ts';
 import { inTransaction } from './indexing-content.ts';
@@ -49,7 +51,7 @@ export interface MultimodalSearchBackend {
 }
 
 /** L02 VL embedding config carrying the full vector-space identity. */
-export interface MultimodalModelConfig extends EmbeddingModelConfig {}
+export type MultimodalModelConfig = EmbeddingModelConfig;
 
 /** Minimal L02 multimodal embedding surface (config + transport). */
 export interface MultimodalEmbeddingCapability {
@@ -91,6 +93,9 @@ class MultimodalAssignmentChangedError extends Error {
 interface IndexOptions {
   forceRebuild: boolean;
   refreshCounts: boolean;
+  reopen?: boolean;
+  pdfPageLimit?: number;
+  fileId?: string | null;
 }
 
 const EMBED_READ_BATCH = 8;
@@ -114,6 +119,9 @@ function imageExtension(mime: string): string {
 }
 
 export class VfsMultimodalService {
+  // One resource may be rebuilt explicitly while its previous model call is
+  // awaiting a reply. Only the current caller owns publication and rollback.
+  private readonly requests = new Map<string, { active?: IndexOptions; preparing?: IndexOptions }>();
   private readonly db: SqlExecutor;
   private readonly blobsDir: string | undefined;
   private readonly backend: MultimodalSearchBackend;
@@ -225,7 +233,7 @@ export class VfsMultimodalService {
     const candidateIds: string[] = [];
     const seen = new Set<string>();
     const addCandidate = (resourceId: string): void => {
-      if (seen.has(resourceId) || candidateIds.length >= batchLimit) return;
+      if (this.requests.has(resourceId) || seen.has(resourceId) || candidateIds.length >= batchLimit) return;
       seen.add(resourceId);
       const state = repos.indexStates.getMmIndexState(db, resourceId);
       if (state !== null) {
@@ -256,56 +264,64 @@ export class VfsMultimodalService {
     let success = 0;
     let failed = 0;
     for (const resourceId of resourceIds) {
+      if (this.requests.get(resourceId)?.active ||
+        repos.indexStates.getMmIndexState(db, resourceId)?.state !== 'indexing') continue;
       const resourceType = getResourceType(db, resourceId);
       const folderId = resolveResourceFolderId(db, resourceId);
-      if (this.expandTruncatedPreview !== undefined && (resourceType === 'textbook' || resourceType === 'file')) {
-        const fileId = getFileIdByResourceRow(db, resourceId);
-        if (fileId !== null) {
-          try {
-            const expanded = await this.expandTruncatedPreview(fileId);
-            if (expanded) this.syncUnitsForResource?.(resourceId);
-          } catch (error) {
-            this.logger?.warn(
-              `[VfsMultimodalService] Eager preview expansion skipped for ${resourceId}: ${messageOf(error)}`,
-            );
+      const fileId = resourceType === 'textbook' || resourceType === 'file' || resourceType === 'attachment'
+        ? getFileIdByResourceRow(db, resourceId) : null;
+      const options: IndexOptions = { forceRebuild: false, refreshCounts: false, fileId };
+      this.requests.set(resourceId, { active: options, preparing: this.requests.get(resourceId)?.preparing });
+      try {
+        if (this.expandTruncatedPreview !== undefined && (resourceType === 'textbook' || resourceType === 'file')) {
+          if (fileId !== null) {
+            try {
+              const expanded = await this.expandTruncatedPreview(fileId);
+              if (!this.ownsRequest(resourceId, options)) continue;
+              if (expanded) this.syncUnitsForResource?.(resourceId);
+            } catch (error) {
+              this.logger?.warn(
+                `[VfsMultimodalService] Eager preview expansion skipped for ${resourceId}: ${messageOf(error)}`,
+              );
+            }
           }
         }
-      }
-      const pages: VfsMultimodalPage[] = repos.embeddingUnits.getByResource(db, resourceId)
-        .filter((unit) => unit.mmRequired && unit.imageBlobHash !== null)
-        .map((unit) => ({
-          page_index: unit.unitIndex,
-          image_base64: null,
-          image_mime: unit.imageMimeType,
-          // OCR/native text stays a separate unit artifact and is not sent to ME.
-          text_content: null,
-          blob_hash: unit.imageBlobHash,
-        }));
-      try {
+        if (!this.ownsRequest(resourceId, options)) continue;
+        const pdfPageLimit = this.pdfPageLimit(fileId);
+        options.pdfPageLimit = pdfPageLimit;
+        const pages: VfsMultimodalPage[] = repos.embeddingUnits.getByResource(db, resourceId)
+          .filter((unit) => unit.mmRequired && unit.imageBlobHash !== null
+            && (!pdfPageLimit || unit.unitIndex < pdfPageLimit))
+          .map((unit) => ({
+            page_index: unit.unitIndex,
+            image_base64: null,
+            image_mime: unit.imageMimeType,
+            // OCR/native text stays a separate unit artifact and is not sent to ME.
+            text_content: null,
+            blob_hash: unit.imageBlobHash,
+          }));
         // Incremental rebuild: only pages whose image changed become pending;
         // batch-level count refresh happens after the loop.
         const result = await this.indexResourcePagesWithOptions(
           resourceId, resourceType, folderId, pages,
-          { forceRebuild: false, refreshCounts: false },
+          options,
         );
-        const indexedPagesJson = result.indexed_pages > 0
-          ? JSON.stringify(pages
-            .filter((page) => !result.failed_pages.includes(page.page_index))
-            .map((page) => ({
-              page_index: page.page_index,
-              blob_hash: page.blob_hash,
-              embedding_dim: result.dimension,
-              indexing_mode: 'vl_embedding',
-              indexed_at: new Date().toISOString(),
-            })))
-          : null;
+        if (this.requests.get(resourceId)?.active !== options || (pages.length && this.indexDisabled(resourceId))) continue;
+        const indexedPagesJson = this.indexedPagesJson(resourceId, pages, result, pdfPageLimit);
+        const state = indexedPagesJson !== null ? 'indexed' : 'disabled';
+        if (!pages.length && pdfPageLimit) this.setResourceState(resourceId, state, null);
         syncBusinessMmStateByResource(
-          db, resourceId, resourceType,
-          result.indexed_pages > 0 ? 'indexed' : 'disabled',
+          db, resourceId, resourceType, state,
           indexedPagesJson, result.dimension, repos,
         );
         success += 1;
       } catch (error) {
+        if (!this.ownsRequest(resourceId, options)) continue;
+        if (error instanceof MultimodalAssignmentChangedError) {
+          this.setResourceState(resourceId, 'pending', null);
+          syncBusinessMmStateByResource(db, resourceId, resourceType, 'pending', null, 0, repos);
+          continue;
+        }
         failed += 1;
         const errMessage = messageOf(error);
         this.logger?.warn(
@@ -320,6 +336,8 @@ export class VfsMultimodalService {
         syncBusinessMmStateByResource(
           db, resourceId, resourceType, 'failed', errMessage, 0, repos,
         );
+      } finally {
+        this.releaseRequest(resourceId, options);
       }
     }
     if (success > 0 || failed > 0) {
@@ -335,6 +353,7 @@ export class VfsMultimodalService {
   }
 
   async deleteResourceIndex(resourceId: string): Promise<void> {
+    this.requests.delete(resourceId);
     await this.clearResourceMultimodalIndex(resourceId);
   }
 
@@ -350,31 +369,62 @@ export class VfsMultimodalService {
     resourceId: string,
     resourceType: string,
     folderId: string | null,
-    pages: readonly VfsMultimodalPage[],
+    inputPages: readonly VfsMultimodalPage[],
     forceRebuild = true,
   ): Promise<VfsMultimodalIndexResult> {
-    return this.indexResourcePagesWithOptions(
-      resourceId, resourceType, folderId, pages,
-      { forceRebuild, refreshCounts: true },
-      this.progressSink(),
-    );
+    // The service resolves inline bytes to durable blob hashes on its own copy.
+    const pages = inputPages.map(page => ({ ...page }));
+    const options: IndexOptions = { forceRebuild, refreshCounts: true, reopen: this.indexDisabled(resourceId) };
+    this.requests.set(resourceId, { active: this.requests.get(resourceId)?.active, preparing: options });
+    try {
+      const result = await this.indexResourcePagesWithOptions(
+        resourceId, resourceType, folderId, pages, options, this.progressSink(),
+      );
+      if (result.indexed_pages && this.ownsRequest(resourceId, options)) {
+        syncBusinessMmStateByResource(
+          this.db, resourceId, resourceType, 'indexed', this.indexedPagesJson(resourceId, pages, result, 0),
+          result.dimension, this.requireRepositories(),
+        );
+      }
+      return result;
+    } catch (error) {
+      if (this.ownsRequest(resourceId, options)) {
+        const repos = this.requireRepositories();
+        const state = repos.indexStates.getMmIndexState(this.db, resourceId)?.state;
+        if (state === 'failed' || state === 'pending') {
+          syncBusinessMmStateByResource(this.db, resourceId, resourceType, state,
+            state === 'failed' ? messageOf(error) : null, 0, repos);
+        }
+      }
+      throw error;
+    } finally {
+      this.releaseRequest(resourceId, options);
+    }
   }
 
   private async indexResourcePagesWithOptions(
     resourceId: string,
     resourceType: string,
     folderId: string | null,
-    inputPages: readonly VfsMultimodalPage[],
+    pages: readonly VfsMultimodalPage[],
     options: IndexOptions,
     progress: ProgressSink = null,
   ): Promise<VfsMultimodalIndexResult> {
-    if (inputPages.length === 0) {
-      await this.clearResourceMultimodalIndex(resourceId);
+    if (pages.length === 0) {
+      this.checkRequestStart(resourceId, options);
+      if (options.pdfPageLimit) {
+        const repos = this.requireRepositories();
+        inTransaction(this.db, tx => repos.embeddingUnits.syncMultimodalUnits(
+          tx, resourceId, [], false, options.pdfPageLimit,
+        ));
+      } else {
+        await this.clearResourceMultimodalIndex(resourceId, options);
+      }
       return { indexed_pages: 0, dimension: 0, failed_pages: [] };
     }
 
     this.logger?.info(
-      `[VfsMultimodalService] Indexing ${inputPages.length} pages for resource ${resourceId} (type=${resourceType})`,
+      `[VfsMultimodalService] Indexing ${pages.length} pages for resource ${resourceId} (type=${resourceType})`,
     );
 
     // 1. Model configuration. OCR/TM never participate; pages go to ME directly.
@@ -390,7 +440,6 @@ export class VfsMultimodalService {
     const blobsDir = this.requireBlobsDir();
 
     // 2. Durable provenance: persist inline images, then validate blobs.
-    const pages = inputPages.map((page) => ({ ...page }));
     const failedPages: number[] = [];
     for (const page of pages) {
       if (page.blob_hash === null) {
@@ -421,43 +470,49 @@ export class VfsMultimodalService {
       throw new Error(`多模态页面缺少可读取的原图或 blob_hash: [${failedPages.join(', ')}]`);
     }
 
-    // 3. One Unit per page; only the image side is owned here.
-    const units = inTransaction(this.db, (tx) => repos.embeddingUnits.syncMultimodalUnits(
-      tx,
-      resourceId,
-      pages.map((page) => ({
-        resourceId,
-        unitIndex: page.page_index,
-        imageBlobHash: page.blob_hash,
-        imageMimeType: page.image_mime,
-        textContent: null,
-        textSource: null,
-      })),
-      options.forceRebuild,
-    )).units;
-    if (options.refreshCounts) {
-      repos.embeddingDims.refreshCountsFromSegments(this.db);
-    }
-
-    // 4. Short-circuit when every Unit already has exactly one active segment.
-    const allCurrent = units.every((unit) => unit.mmState === 'indexed'
-      && repos.embeddingSegments.getByUnitAndModality(
-        this.db, unit.id, MODALITY_MULTIMODAL,
-      ).length === 1);
-    if (!options.forceRebuild && allCurrent) {
-      const dimension = units[0]?.mmEmbeddingDim ?? 0;
-      this.setResourceState(resourceId, 'indexed', null);
-      return { indexed_pages: units.length, dimension, failed_pages: [] };
-    }
-
-    // Freeze one concrete ME configuration for the whole logical batch.
+    // Check the current assignment even on cache hits. All pages can belong
+    // to the same previous model, including one with the same dimension.
     const modelConfig = await this.embedding.getModelConfig();
     const fingerprint = repos.embeddingDims.modelFingerprintForConfig(
       modelConfig, MODALITY_MULTIMODAL,
     );
+    // Check ownership before touching SQLite. Publish the replacement only
+    // once the whole setup transaction commits, leaving the old owner intact
+    // on duplicate page indices or other repository failures.
+    this.checkRequestStart(resourceId, options);
+    const { units, cachedDimension } = inTransaction(this.db, tx => {
+      const synced = repos.embeddingUnits.syncMultimodalUnits(
+        tx, resourceId, pages.map(page => ({
+          resourceId,
+          unitIndex: page.page_index,
+          imageBlobHash: page.blob_hash,
+          imageMimeType: page.image_mime,
+          textContent: null,
+          textSource: null,
+        })), options.forceRebuild, options.pdfPageLimit,
+      ).units;
+      if (options.refreshCounts) repos.embeddingDims.refreshCountsFromSegments(tx);
 
-    this.setUnitsState(units, 'indexing', null);
-    this.setResourceState(resourceId, 'indexing', null);
+      // A smaller page cap can leave the tail in an older vector space.
+      const dimension = synced[0]?.mmEmbeddingDim;
+      const cached = !options.forceRebuild && dimension
+        ? repos.embeddingDims.getActiveProfile(tx, dimension, MODALITY_MULTIMODAL) : null;
+      if (cached?.modelFingerprint === fingerprint && synced.every(unit => unit.mmState === 'indexed'
+        && unit.mmEmbeddingDim === dimension && unit.mmProfileId === cached.id
+        && repos.embeddingSegments.getByUnitAndModality(tx, unit.id, MODALITY_MULTIMODAL).length === 1)) {
+        repos.indexStates.setMmIndexState(tx, resourceId, 'indexed', null);
+        return { units: synced, cachedDimension: cached.dimension };
+      }
+
+      for (const unit of synced) repos.embeddingUnits.setMmState(tx, unit.id, 'indexing', null);
+      repos.indexStates.setMmIndexState(tx, resourceId, 'indexing', null);
+      syncBusinessMmStateByResource(tx, resourceId, resourceType, 'indexing', null, 0, repos);
+      return { units: synced, cachedDimension: null };
+    });
+    this.activateRequest(resourceId, options);
+    if (cachedDimension !== null) {
+      return { indexed_pages: units.length, dimension: cachedDimension, failed_pages: [] };
+    }
 
     const unitByIndex = new Map(units.map((unit) => [unit.unitIndex, unit]));
 
@@ -493,6 +548,7 @@ export class VfsMultimodalService {
             page.image_mime ?? 'image/png',
           ));
         }
+        this.checkIndexRequest(resourceId, options);
         relay(start, 0, `开始多模态嵌入: 0/${inputs.length}`);
         const chunkEmbeddings = await this.embedding.embed(inputs, modelConfig.id);
         if (chunkEmbeddings.length !== inputs.length) {
@@ -504,7 +560,14 @@ export class VfsMultimodalService {
         relay(start, inputs.length, `多模态嵌入完成: ${inputs.length}/${inputs.length}`);
         embeddings.push(...checkedEmbeddingBatch(chunkEmbeddings, inputs.length, embeddings[0]?.length));
       }
+      await this.ensureAssignmentUnchanged(modelConfig, fingerprint);
+      this.checkIndexRequest(resourceId, options);
     } catch (error) {
+      if (!this.ownsRequest(resourceId, options)) throw error;
+      if (error instanceof MultimodalAssignmentChangedError) {
+        this.resetPending(units, resourceId);
+        throw error;
+      }
       const message = messageOf(error);
       this.setUnitsState(units, 'failed', message);
       this.setResourceState(resourceId, 'failed', message);
@@ -519,7 +582,6 @@ export class VfsMultimodalService {
       throw new Error(message);
     }
 
-    await this.ensureAssignmentUnchanged(modelConfig, fingerprint);
     const dimension = embeddings[0]?.length ?? 0;
     if (dimension === 0 || embeddings.some((embedding) => embedding.length !== dimension)) {
       const message = '多模态嵌入维度为空或批次内不一致';
@@ -528,35 +590,26 @@ export class VfsMultimodalService {
       throw new Error(message);
     }
 
-    // Same dimension does not imply the same vector space: activate the
-    // fingerprint-specific profile before Lance writes.
-    const profile = this.lanceStore.ensureModelProfileWithFingerprint(
-      MODALITY_MULTIMODAL, dimension, modelConfig.id, modelConfig.model, fingerprint,
-    );
-
-    // 6. Build Lance rows with fresh per-Unit generations.
-    const rows = buildMultimodalLanceRows(pages, embeddings, unitByIndex, {
-      resourceId, resourceType, folderId, profileId: profile.id,
-      nextGeneration: (unitId) => this.lanceStore.nextUnitGeneration(unitId, MODALITY_MULTIMODAL),
-    });
-
-    // 7. No empty window: append Lance rows first, then switch the SQLite ledger.
+    let rows: ReturnType<typeof buildMultimodalLanceRows> = [];
     try {
-      await this.ensureAssignmentUnchanged(modelConfig, fingerprint);
-    } catch (error) {
-      this.resetPending(units, resourceId);
-      throw error;
-    }
-    try {
+      // Same dimension does not imply the same vector space: activate the
+      // fingerprint-specific profile before Lance writes.
+      const profile = this.lanceStore.ensureModelProfileWithFingerprint(
+        MODALITY_MULTIMODAL, dimension, modelConfig.id, modelConfig.model, fingerprint,
+      );
+
+      // 6. Build Lance rows with fresh per-Unit generations.
+      rows = buildMultimodalLanceRows(pages, embeddings, unitByIndex, {
+        resourceId, resourceType, folderId, profileId: profile.id,
+        nextGeneration: (unitId) => this.lanceStore.nextUnitGeneration(unitId, MODALITY_MULTIMODAL),
+      });
+
+      // 7. No empty window: append Lance rows first, then switch the SQLite ledger.
       await this.lanceStore.writeChunks(MODALITY_MULTIMODAL, rows);
-    } catch (error) {
-      if (error instanceof MultimodalAssignmentChangedError) {
-        this.resetPending(units, resourceId);
-      }
-      throw error;
-    }
-
-    try {
+      // Settings and deletion can change during the asynchronous append.
+      // Only publish rows after checking both again.
+      await this.ensureAssignmentUnchanged(modelConfig, fingerprint);
+      this.checkIndexRequest(resourceId, options);
       inTransaction(this.db, (tx) => {
         for (const row of rows) {
           const unit = unitByIndex.get(row.chunk_index);
@@ -584,15 +637,20 @@ export class VfsMultimodalService {
         if (options.refreshCounts) repos.embeddingDims.refreshCountsFromSegments(tx);
       });
     } catch (error) {
-      const message = `多模态 Segment 账本提交失败: ${messageOf(error)}`;
+      const message = `多模态索引写入失败: ${messageOf(error)}`;
       try {
-        await this.lanceStore.discardUncommittedRows(
+        if (rows.length > 0) await this.lanceStore.discardUncommittedRows(
           MODALITY_MULTIMODAL, resourceId, rows.map((row) => row.embedding_id),
         );
       } catch (cleanupError) {
         this.logger?.warn(
           `[VfsMultimodalService] Failed to reclaim uncommitted rows for ${resourceId}: ${messageOf(cleanupError)}`,
         );
+      }
+      if (!this.ownsRequest(resourceId, options)) throw error;
+      if (error instanceof MultimodalAssignmentChangedError) {
+        this.resetPending(units, resourceId);
+        throw error;
       }
       this.setUnitsState(units, 'failed', message);
       this.setResourceState(resourceId, 'failed', message);
@@ -601,6 +659,7 @@ export class VfsMultimodalService {
 
     // New generations are active; retire old rows only after the ledger switch.
     for (const row of rows) {
+      this.checkIndexRequest(resourceId, options);
       try {
         await this.lanceStore.deleteByUnitExceptIds(
           MODALITY_MULTIMODAL, resourceId, row.unit_id, [row.embedding_id],
@@ -611,13 +670,17 @@ export class VfsMultimodalService {
         );
       }
     }
+    this.checkIndexRequest(resourceId, options);
     try {
-      await this.lanceStore.deleteByResourceExceptDim(MODALITY_MULTIMODAL, resourceId, dimension);
+      if (!options.pdfPageLimit) {
+        await this.lanceStore.deleteByResourceExceptDim(MODALITY_MULTIMODAL, resourceId, dimension);
+      }
     } catch (error) {
       this.logger?.warn(
         `[VfsMultimodalService] Failed to cleanup retired multimodal profiles for ${resourceId}: ${messageOf(error)}`,
       );
     }
+    this.checkIndexRequest(resourceId, options);
     this.setResourceState(resourceId, 'indexed', null);
 
     this.logger?.info(
@@ -639,27 +702,44 @@ export class VfsMultimodalService {
     this.logger?.info(
       `[VfsMultimodalService] index_resource_by_source: type=${sourceType}, id=${sourceId}`,
     );
-    let source = getSourcePreview(this.db, sourceType, sourceId);
+    const source = getSourcePreview(this.db, sourceType, sourceId);
     if (source.resourceId === null) {
       throw new Error(`Resource not found: ${sourceType}:${sourceId}`);
     }
     const resourceId = source.resourceId;
-    if (this.expandTruncatedPreview !== undefined
-      && sourceType !== 'exam'
-      && sourceType !== 'image') {
+    const options: IndexOptions = { forceRebuild, refreshCounts: true, reopen: this.indexDisabled(resourceId) };
+    this.requests.set(resourceId, { active: this.requests.get(resourceId)?.active, preparing: options });
+    try {
+      return await this.indexSource(resourceId, sourceType, sourceId, folderId, source, options);
+    } finally {
+      this.releaseRequest(resourceId, options);
+    }
+  }
+
+  private async indexSource(
+    resourceId: string, sourceType: string, sourceId: string, folderId: string | null,
+    source: ReturnType<typeof getSourcePreview>, options: IndexOptions,
+  ): Promise<VfsMultimodalIndexResult> {
+    const fileId = sourceType === 'exam' || sourceType === 'image' ? null : sourceId;
+    if (this.expandTruncatedPreview !== undefined && fileId !== null) {
+      let expanded = false;
       try {
-        const expanded = await this.expandTruncatedPreview(sourceId);
-        if (expanded) {
-          this.syncUnitsForResource?.(resourceId);
-          source = getSourcePreview(this.db, sourceType, sourceId);
-        }
+        expanded = await this.expandTruncatedPreview(fileId);
       } catch (error) {
         this.logger?.warn(
           `[VfsMultimodalService] Eager preview expansion failed for ${sourceId}: ${messageOf(error)}`,
         );
       }
+      if (this.requests.get(resourceId)?.preparing !== options || (!options.reopen && this.indexDisabled(resourceId))) {
+        throw new Error('多模态索引已清除或替换');
+      }
+      if (expanded) {
+        this.syncUnitsForResource?.(resourceId);
+        source = getSourcePreview(this.db, sourceType, sourceId);
+      }
     }
 
+    const pdfPageLimit = this.pdfPageLimit(fileId);
     let pages: VfsMultimodalPage[] = [];
     if (source.previewJson !== null) {
       let preview: AttachmentPreview;
@@ -673,6 +753,7 @@ export class VfsMultimodalService {
         throw error;
       }
       pages = preview.pages.flatMap((page) => page.blob_hash === undefined
+        || (pdfPageLimit > 0 && page.page_index >= pdfPageLimit)
         ? []
         : [{
           page_index: Number(BigInt.asIntN(32, page.page_index)),
@@ -712,31 +793,26 @@ export class VfsMultimodalService {
       this.logger?.warn(
         `[VfsMultimodalService] No pages found for resource ${sourceId} (type=${sourceType})`,
       );
-      await this.clearResourceMultimodalIndex(resourceId);
-      updateBusinessMmState(this.db, sourceType, sourceId, 'disabled', null, 0, 0, this.requireRepositories());
+      if (!pdfPageLimit) {
+        this.checkRequestStart(resourceId, options);
+        await this.clearResourceMultimodalIndex(resourceId, options);
+        if (this.requests.get(resourceId)?.active !== options) throw new Error('多模态索引已清除或替换');
+      }
       progress?.(progressEvent(sourceType, sourceId, 0, 'completed', '无可索引内容', 0, 0, 0));
       return { indexed_pages: 0, dimension: 0, failed_pages: [] };
     }
 
-    updateBusinessMmState(this.db, sourceType, sourceId, 'indexing', null, 0, 0, this.requireRepositories());
+    options.pdfPageLimit = pdfPageLimit;
+    options.fileId = fileId;
     try {
       // Inner page events are keyed by the VFS resource id, as in Rust.
       const result = await this.indexResourcePagesWithOptions(
         resourceId, sourceType, folderId, pages,
-        { forceRebuild, refreshCounts: true },
+        options,
         progress,
       );
-      const indexedPagesJson = result.indexed_pages > 0
-        ? JSON.stringify(pages
-          .filter((page) => !result.failed_pages.includes(page.page_index))
-          .map((page) => ({
-            page_index: page.page_index,
-            blob_hash: page.blob_hash,
-            embedding_dim: result.dimension,
-            indexing_mode: 'vl_embedding',
-            indexed_at: new Date().toISOString(),
-          })))
-        : null;
+      this.checkIndexRequest(resourceId, options);
+      const indexedPagesJson = this.indexedPagesJson(resourceId, pages, result, pdfPageLimit);
       updateBusinessMmState(
         this.db, sourceType, sourceId, 'indexed', indexedPagesJson,
         result.dimension, result.indexed_pages, this.requireRepositories(),
@@ -747,6 +823,7 @@ export class VfsMultimodalService {
       ));
       return result;
     } catch (error) {
+      if (!this.ownsRequest(resourceId, options)) throw error;
       const retryable = error instanceof MultimodalAssignmentChangedError;
       const message = messageOf(error);
       const repos = this.requireRepositories();
@@ -769,6 +846,81 @@ export class VfsMultimodalService {
   }
 
   // ---------------------------------------------------------------- helpers
+
+  private checkRequestStart(resourceId: string, options: IndexOptions): void {
+    const request = this.requests.get(resourceId);
+    if (request?.active === options) return this.checkIndexRequest(resourceId, options);
+    if (request?.preparing !== options || (!options.reopen && this.indexDisabled(resourceId))) {
+      throw new Error('多模态索引已清除或替换');
+    }
+    this.checkPageLimit(options);
+  }
+
+  private activateRequest(resourceId: string, options: IndexOptions): void {
+    const request = this.requests.get(resourceId);
+    if (request?.preparing !== options) return;
+    request.active = options;
+    delete request.preparing;
+  }
+
+  private releaseRequest(resourceId: string, options: IndexOptions): void {
+    const request = this.requests.get(resourceId);
+    if (!request) return;
+    if (request.active === options) delete request.active;
+    if (request.preparing === options) delete request.preparing;
+    if (!request.active && !request.preparing) this.requests.delete(resourceId);
+  }
+
+  private ownsRequest(resourceId: string, options: IndexOptions): boolean {
+    return this.requests.get(resourceId)?.active === options && !this.indexDisabled(resourceId);
+  }
+
+  private indexDisabled(resourceId: string): boolean {
+    return this.repositories?.()?.indexStates.getMmIndexState(this.db, resourceId)?.state === 'disabled';
+  }
+
+  private checkIndexRequest(resourceId: string, options: IndexOptions): void {
+    if (!this.ownsRequest(resourceId, options)) throw new Error('多模态索引已清除或替换');
+    this.checkPageLimit(options);
+  }
+
+  private checkPageLimit(options: IndexOptions): void {
+    if (options.fileId && options.pdfPageLimit !== this.pdfPageLimit(options.fileId)) {
+      throw new MultimodalAssignmentChangedError('PDF 页数上限已更改，等待重新索引');
+    }
+  }
+
+  private pdfPageLimit(fileId: string | null): number {
+    if (fileId === null) return 0;
+    const limit = readPdfPreviewMaxPages(this.db);
+    if (!limit) return 0;
+    const file = getMediaMetadata(this.db, fileId);
+    return file && parseMediaType(file.mimeType, file.fileName) === 'pdf' ? limit : 0;
+  }
+
+  private indexedPagesJson(resourceId: string, pages: readonly VfsMultimodalPage[],
+    result: VfsMultimodalIndexResult, pdfPageLimit: number): string | null {
+    const indexed = pages.filter(page => !result.failed_pages.includes(page.page_index)).map(page => ({
+      page_index: page.page_index,
+      blob_hash: page.blob_hash,
+      embedding_dim: result.dimension,
+      indexing_mode: 'vl_embedding',
+      indexed_at: new Date().toISOString(),
+    }));
+    if (pdfPageLimit) {
+      for (const unit of this.requireRepositories().embeddingUnits.getByResource(this.db, resourceId)) {
+        if (unit.unitIndex < pdfPageLimit || unit.mmState !== 'indexed' || unit.mmEmbeddingDim === null) continue;
+        indexed.push({
+          page_index: unit.unitIndex,
+          blob_hash: unit.imageBlobHash,
+          embedding_dim: unit.mmEmbeddingDim,
+          indexing_mode: 'vl_embedding',
+          indexed_at: new Date(unit.mmIndexedAt ?? Date.now()).toJSON() ?? new Date().toISOString(),
+        });
+      }
+    }
+    return indexed.length ? JSON.stringify(indexed) : null;
+  }
 
   private requireRepositories(): VfsReposService {
     const repos = this.repositories?.();
@@ -845,17 +997,20 @@ export class VfsMultimodalService {
     setResourceMmState(this.db, resourceId, state, error);
   }
 
-  private async clearResourceMultimodalIndex(resourceId: string): Promise<void> {
+  private async clearResourceMultimodalIndex(resourceId: string, options?: IndexOptions): Promise<void> {
     const repos = this.repositories?.();
     inTransaction(this.db, (tx) => {
       if (repos !== undefined) {
         repos.embeddingUnits.clearMultimodalIndex(tx, resourceId);
         repos.embeddingDims.refreshCountsFromSegments(tx);
+        syncBusinessMmStateByResource(tx, resourceId, getResourceType(tx, resourceId), 'disabled', null, 0, repos);
       } else {
         clearMultimodalIndex(tx, resourceId);
         refreshCountsFromSegments(tx);
       }
+      this.setResourceState(resourceId, 'disabled', null);
     });
+    if (options) this.activateRequest(resourceId, options);
     try {
       await this.lanceStore.deleteByResource(MODALITY_MULTIMODAL, resourceId);
     } catch (error) {
@@ -863,6 +1018,5 @@ export class VfsMultimodalService {
         `[VfsMultimodalService] Direct Lance cleanup failed for ${resourceId}: ${messageOf(error)}; queued for retry`,
       );
     }
-    this.setResourceState(resourceId, 'disabled', null);
   }
 }

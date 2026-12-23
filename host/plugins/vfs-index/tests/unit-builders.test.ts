@@ -25,6 +25,36 @@ const pdf = (
   }),
 });
 
+it('reconciles partial and invalid stored PDF counts before allocating per-page units', () => {
+  const input = pdf('first\f\fthird', null, '[null,"scan",null]', 3);
+  for (const [pageCount, totalPages] of [[1, 3], [3, 1], [2 ** 32, 3], [3, 2 ** 32], [null, 3]]) {
+    const previewJson = JSON.stringify({ totalPages, pages: [{ pageIndex: 2, blobHash: 'third' }] });
+    const units = build('file', { ...input, pageCount, previewJson });
+    expect(units.map(u => [u.textContent, u.imageBlobHash])).toEqual([['first', null], ['scan', null], ['third', 'third']]);
+  }
+  expect(build('textbook', { pageCount: 2 ** 32, previewJson: 'invalid' })).toHaveLength(1);
+});
+
+it('indexes legacy single-page textbook text and OCR on the same physical page', () => {
+  for (const pageCount of [1, null]) {
+    const input = { pageCount, extractedText: 'Title', ocrText: 'figure label' };
+    expect(build('textbook', input)).toMatchObject([{ unitIndex: 0, textContent: 'Title\nfigure label' }]);
+    expect(build('textbook', { ...input, ocrText: 'T itle' })).toMatchObject([{ unitIndex: 0, textContent: 'Title' }]);
+    expect(build('textbook', { ...input, extractedText: null })).toMatchObject([{ unitIndex: 0, textContent: 'figure label' }]);
+  }
+});
+
+it('keeps single scans without images and ignores stray OCR beyond unpaginated text', () => {
+  for (const type of ['file', 'attachment', 'textbook']) {
+    for (const pageCount of [1, null]) {
+      const units = build(type, { pageCount, ocrPagesJson: '["scan"]' });
+      expect(units.map(u => u.textContent)).toEqual(['scan']);
+    }
+    const units = build(type, { pageCount: 3, extractedText: 'body', ocrPagesJson: '[null,null,null,"stray"]' });
+    expect(units.map(u => u.textContent)).toEqual(['body']);
+  }
+});
+
 it('test_registry_creation', () => {
   expect(registry.get('note')).toBeDefined();
   expect(registry.get('textbook')).toBeDefined();
@@ -93,6 +123,14 @@ it('single_page_attachment_never_writes_file_blob_into_image_field', () => {
   });
   expect(units).toHaveLength(1);
   expect(units[0]!.imageBlobHash).toBeNull();
+});
+
+it('keeps sparse page images paired with the correct OCR when a render fails', () => {
+  const previewJson = JSON.stringify({ pages: [
+    { blobHash: 'first' }, { pageIndex: 2, blobHash: 'third' }, { pageIndex: 4294967296, blobHash: 'bad' },
+  ] });
+  const units = build('file', { ...pdf(null, null, '["one","two","three"]', 3), previewJson });
+  expect(units.map(u => [u.textContent, u.imageBlobHash])).toEqual([['one', 'first'], ['two', null], ['three', 'third']]);
 });
 
 it('parse_preview_pages_reads_camel_case_hashes_and_mime', () => {

@@ -10,6 +10,7 @@ import { TauriAPI } from '@/utils/tauriApi';
 import { dstu, type DstuNode } from '@/dstu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
+import { resolveFileMimeType } from '@/shared/fileMime';
 import { pLimit } from '@/utils/concurrency';
 import i18n from '@/i18n';
 import type { ImportProgressState, ImportStage } from '../components/ImportProgressModal';
@@ -192,6 +193,7 @@ export function resolveUploadMimeType(fileName: string, providedType?: string, i
   const trimmed = providedType?.trim() ?? '';
   const normalized = trimmed.toLowerCase();
   const ext = getFileExtension(fileName);
+  if (IMAGE_EXTENSIONS.has(ext)) return resolveFileMimeType(fileName, trimmed);
   const canonicalByExt = UPLOAD_MIME_FALLBACKS[ext];
   if (canonicalByExt && (!normalized || GENERIC_BROWSER_MIME_TYPES.has(normalized))) {
     return canonicalByExt;

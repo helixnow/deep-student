@@ -78,6 +78,8 @@ export interface SelectionToolbarProps {
   isVisible: boolean;
   /** 定位容器（消息根元素，需 position: relative） */
   containerRef: React.RefObject<HTMLElement | null>;
+  /** Long messages may extend beyond their visible scroll pane and its floating input. */
+  getViewportBounds?: (container: HTMLElement) => { element: HTMLElement; top: number; bottom: number } | undefined;
   /** 清除选择状态 */
   onClear: () => void;
   /** 发送消息回调 */
@@ -284,6 +286,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
   selectionRect,
   isVisible,
   containerRef,
+  getViewportBounds,
   onClear,
   onExplain,
   onTranslate,
@@ -326,6 +329,11 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
     if (!container) return;
 
     const containerRect = container.getBoundingClientRect();
+    const pane = getViewportBounds?.(container);
+    if (pane && (selectionRect.bottom <= pane.top || selectionRect.top >= pane.bottom)) {
+      setPosition(null);
+      return;
+    }
     const hasContainerWidth = containerRect.width > 0;
     const hasContainerHeight = containerRect.height > 0;
     const containerBounds = hasContainerWidth
@@ -365,7 +373,18 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
         const maxLeft = containerRect.width - effectiveToolbarWidth - CONTAINER_PADDING;
         localLeft = Math.max(CONTAINER_PADDING, Math.min(localLeft, maxLeft));
       }
-      if (hasContainerHeight) {
+      if (pane) {
+        const height = toolbarRef.current?.offsetHeight || 36;
+        const minTop = Math.max(0, pane.top) + CONTAINER_PADDING;
+        const maxTop = Math.min(pane.bottom, window.visualViewport?.height ?? window.innerHeight)
+          - height - CONTAINER_PADDING;
+        const above = selectionRect.top - height - 10;
+        const below = selectionRect.bottom + TOUCH_BELOW_OFFSET_PX;
+        const preferBelow = isTouchPrimary || placement === 'below';
+        const useBelow = preferBelow ? below <= maxTop : above < minTop;
+        resolvedPlacement = useBelow ? 'below' : 'above';
+        localTop = Math.max(minTop, Math.min(useBelow ? below : above, maxTop)) - containerRect.top;
+      } else if (hasContainerHeight) {
         const measuredToolbarHeight = toolbarRef.current?.offsetHeight || 36;
         const effectiveContainerBottom = Math.max(
           CONTAINER_PADDING,
@@ -403,7 +422,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
         placement: viewportPos.placement,
       });
     }
-  }, [selectionRect, isVisible, isTouchPrimary, containerRef, placement, viewportBottomInset, dockAwayFromSelection]);
+  }, [selectionRect, isVisible, isTouchPrimary, containerRef, getViewportBounds, placement, viewportBottomInset, dockAwayFromSelection]);
 
   useLayoutEffect(() => {
     updateToolbarPosition();
@@ -417,13 +436,20 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
     const observer = new ResizeObserver(() => updateToolbarPosition());
     if (container) observer.observe(container);
     if (toolbar) observer.observe(toolbar);
+    const pane = container && getViewportBounds?.(container)?.element;
+    const styleObserver = pane && new MutationObserver(updateToolbarPosition);
+    if (pane) {
+      observer.observe(pane);
+      styleObserver?.observe(pane, { attributes: true, attributeFilter: ['style'] });
+    }
     if (typeof document !== 'undefined' && document.documentElement) {
       observer.observe(document.documentElement);
     }
     return () => {
       observer.disconnect();
+      styleObserver?.disconnect();
     };
-  }, [isVisible, containerRef, updateToolbarPosition]);
+  }, [isVisible, containerRef, getViewportBounds, updateToolbarPosition]);
 
   // 全局视图切换离开宿主视图时，强制关闭工具栏
   const currentView = useViewStore((s) => s.currentView);
@@ -439,6 +465,12 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
     const handleEscapeKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
+        // This capture handler runs before the selection hook's keydown.
+        // Leaving its DOM range behind would reopen the toolbar on scroll.
+        const selection = window.getSelection();
+        if (selection?.rangeCount && containerRef.current?.contains(selection.getRangeAt(0).commonAncestorContainer)) {
+          selection.removeAllRanges();
+        }
         onClear();
       }
     };
@@ -446,7 +478,7 @@ export const SelectionToolbar: React.FC<SelectionToolbarProps> = ({
     return () => {
       document.removeEventListener('keydown', handleEscapeKeyDown, true);
     };
-  }, [isVisible, onClear]);
+  }, [isVisible, onClear, containerRef]);
 
   // 键盘可达性：左/右/Home/End 在按钮间移动焦点（roving focus）
   const handleToolbarKeyDown = useCallback((e: React.KeyboardEvent) => {

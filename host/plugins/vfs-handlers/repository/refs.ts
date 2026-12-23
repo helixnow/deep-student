@@ -7,6 +7,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { rustTrim, utf8ByteLength, charCount, takeChars } from '../../../platform/util/portable.ts';
+import { cleanOcrText } from '../../vfs-repos/api.ts';
 import { toBase64 } from '../../../platform/crypto/encoding.ts';
 import { defineQuery } from '../../../platform/storage/query.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
@@ -582,7 +583,7 @@ export function getImageOcrText(conn: SqlExecutor, sourceId: string, log: Contex
     // the OCR body or read a sibling file when an explicit ID is in the trash.
     const value = conn.pluck<string | null>(`SELECT r.ocr_text FROM files t
       JOIN resources r ON r.id = t.resource_id ${fileWhere(conn)}`, [sourceId]);
-    return value != null && rustTrim(value) !== '' ? value : null;
+    return cleanOcrText(value ?? null);
   } catch (error) {
     log.warn('[OCR_DIAG] Could not read image OCR for source_id=%s: %s', sourceId, error);
     return null;

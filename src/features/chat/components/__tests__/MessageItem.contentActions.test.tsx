@@ -11,6 +11,7 @@ import { createChatStore } from '../../core/store/createChatStore';
 import type { BackendMessageForRestore, BackendBlockForRestore } from '../../core/types/store';
 import '../../plugins/blocks/content';
 import { MessageItem } from '../MessageItem';
+import FlowTokenDefaultCodeStub from '../renderers/FlowTokenDefaultCodeStub';
 import * as Notes from '@/shared/notes';
 import { resourceStoreApi } from '../../resources';
 import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
@@ -347,6 +348,83 @@ describe('live changes while message actions are mounted', () => {
     expect(sync).toHaveBeenCalledOnce();
     await userEvent.setup().click(copy());
     expect(clipboard.mock.calls.map(([text]) => text)).toEqual(['first reply', 'persisted']);
+  });
+
+  it('lifts the bar on a partially visible message and closes it when a wheel scroll moves the row away', () => {
+    const { container } = render(
+      <div data-slot="message-list">
+        <div role="region">{item(restore([content('Short answer')]), 480)}</div>
+      </div>
+    );
+    const list = container.querySelector<HTMLElement>('[data-slot="message-list"]')!;
+    list.style.setProperty('--chat-input-overlap', '96px');
+    list.getBoundingClientRect = () => new DOMRect(0, 160, 480, 490);
+    const bar = container.querySelector<HTMLElement>('[data-slot="message-touch-action-bar"]')!;
+    let top = 544;
+    bar.parentElement!.getBoundingClientRect = () => new DOMRect(0, top, 480, 140);
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerDown(container.querySelector('.message')!, { pointerType: 'pen', isPrimary: true });
+      act(() => { vi.advanceTimersByTime(610); });
+      expect(bar.dataset.open).toBe('true');
+      expect(bar.style.getPropertyValue('--chat-action-space')).toBe('10px');
+      top = 800;
+      fireEvent.scroll(screen.getByRole('region'));
+      expect(bar.dataset.open).toBe('false');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores a pen hold on the inner code scrollbar but still allows a hold on code text', () => {
+    const { container } = render(item(restore([content('Long response')]), 480));
+    const slot = document.createElement('div');
+    container.querySelector('.message-content')!.appendChild(slot);
+    render(<FlowTokenDefaultCodeStub className="language-text">{'x'.repeat(160)}</FlowTokenDefaultCodeStub>, { container: slot });
+    const pre = slot.querySelector('pre')!;
+    Object.defineProperties(pre, { clientWidth: { value: 442 }, scrollWidth: { value: 900 } });
+    const toolbar = () => screen.queryByRole('toolbar', { name: '消息快捷操作' });
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerDown(pre, { pointerType: 'pen', isPrimary: true });
+      act(() => { vi.advanceTimersByTime(610); });
+      expect(toolbar()).toBeNull();
+      fireEvent.pointerUp(pre);
+      fireEvent.pointerDown(pre.querySelector('code')!, { pointerType: 'pen', isPrimary: true });
+      act(() => { vi.advanceTimersByTime(610); });
+      expect(toolbar()).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['markdown', 'tool output'])('keeps the narrow message toolbar closed during %s horizontal scrolling', (kind) => {
+    const { container } = render(item(restore([content('| First | Second |\n|---|---|\n| One | Two |')]), 480));
+    const scroller = container.querySelector('.table-scroll-area')!;
+    if (kind === 'tool output') {
+      // ToolOutputView renders a plain overflow wrapper without markdown attributes.
+      scroller.removeAttribute('data-native-scrollbars');
+      scroller.removeAttribute('data-orientation');
+      scroller.className = 'overflow-x-auto';
+      Object.defineProperties(scroller, { clientWidth: { value: 448 }, scrollWidth: { value: 773 } });
+    }
+    const cell = within(scroller as HTMLElement).getByText('One');
+    const toolbar = () => screen.queryByRole('toolbar', { name: '消息快捷操作' });
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerDown(scroller, { pointerType: 'pen' });
+      act(() => { vi.advanceTimersByTime(610); });
+      expect(toolbar()).toBeNull();
+      fireEvent.pointerDown(cell, { pointerType: 'touch' });
+      fireEvent.scroll(scroller);
+      act(() => { vi.advanceTimersByTime(610); });
+      expect(toolbar()).toBeNull();
+      fireEvent.pointerDown(cell, { pointerType: 'touch' });
+      act(() => { vi.advanceTimersByTime(610); });
+      expect(toolbar()).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('hides a still running answer in the long-press toolbar and permits copying the stopped partial', async () => {

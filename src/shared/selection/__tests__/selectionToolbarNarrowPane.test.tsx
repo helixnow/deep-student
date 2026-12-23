@@ -2,7 +2,7 @@ import React, { useRef } from 'react';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render } from '@testing-library/react';
+import { cleanup, render, waitFor } from '@testing-library/react';
 import {
   SelectionToolbar,
   computeSelectionToolbarPosition,
@@ -128,6 +128,37 @@ describe('Gap S3: 460px split-pane PDF container ergonomics & SelectionToolbar c
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevWidth });
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: prevHeight });
     }
+  });
+
+  it('flips inside a shorter scroll pane and hides a selection covered by the input', async () => {
+    const pane = document.createElement('div');
+    const message = document.createElement('div');
+    message.getBoundingClientRect = () => new DOMRect(0, -500, 480, 1600);
+    const renderBar = (top: number, placement: 'auto' | 'below') => (
+      <SelectionToolbar
+        selectedText="selected"
+        selectionRect={{ top, left: 12, width: 30, height: 18, bottom: top + 18 }}
+        containerRef={{ current: message }}
+        getViewportBounds={() => ({
+          element: pane, top: 160, bottom: 554 - Number(pane.style.getPropertyValue('--input-overlap')),
+        })}
+        isVisible
+        placement={placement}
+        dismissOnLeaveView={null}
+        onClear={() => {}}
+      />
+    );
+    const { container, rerender } = render(renderBar(189, 'auto'));
+    const toolbar = container.querySelector<HTMLElement>('[data-selection-toolbar]')!;
+    expect(toolbar.dataset.placement).toBe('below');
+    expect(parseFloat(toolbar.style.top) - 500).toBeGreaterThan(207);
+    rerender(renderBar(524, 'below'));
+    expect(toolbar.dataset.placement).toBe('above');
+    expect(parseFloat(toolbar.style.top) - 500 + 36).toBeLessThan(524);
+    pane.style.setProperty('--input-overlap', '100');
+    await waitFor(() => expect(toolbar).not.toBeVisible());
+    pane.style.setProperty('--input-overlap', '0');
+    await waitFor(() => expect(toolbar).toBeVisible());
   });
 
   it('defines container-type: inline-size and @container (max-width: 540px) overlay sidebar + compact toolbar rules in enhanced-pdf.css', () => {

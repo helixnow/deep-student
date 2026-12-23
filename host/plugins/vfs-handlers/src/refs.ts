@@ -4,7 +4,7 @@ import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { contextWithConn, VfsError } from '../../vfs/portable.ts';
-import type { VfsFile, VfsReposService } from '../../vfs-repos/api.ts';
+import { distinctOcrPages, mixedPdfPages, storedPdfPageCount, type VfsFile, type VfsReposService } from '../../vfs-repos/api.ts';
 import { extractMindmapText, readPdfText } from '../../vfs-index/api.ts';
 import type { DocsService } from '../../media/api.ts';
 import type { GetResourceRefsInput, ResolvedResource, VfsContextRefData, VfsResourceRef,
@@ -225,6 +225,7 @@ async function prepareFile(
     ? repo.resolveImageInjectModes(ref.injectModes?.image, true) : null;
   const pdfModes = !imageModes && (file.mimeType === 'application/pdf' || title.toLowerCase().endsWith('.pdf'))
     ? repo.resolvePdfInjectModes(ref.injectModes?.pdf, true) : null;
+  let readScanOcr = false;
   let recoveredPageCount = 0;
   let imageOcr: string | null | undefined;
   deps.log.info('[PDF_DEBUG] processing content by type: source_id=%s, resource_type=%s, inject_modes=%s', ref.sourceId, ref.type, ref.injectModes ?? null);
@@ -270,20 +271,46 @@ async function prepareFile(
       const modes = pdfModes;
       deps.log.info('[PDF_DEBUG] PDF file: include_text=%s, include_ocr=%s', modes.includeText, modes.includeOcr);
       const parts: string[] = [];
-      if (modes.includeOcr) {
-        const ocr = repo.getOcrPagesText(conn, id, deps.log);
-        if (ocr !== null) {
-          deps.log.info('[PDF_DEBUG] PDF: adding OCR pages text, len=%d', utf8ByteLength(ocr));
-          parts.push(`<pdf_ocr name="${repo.escapeXmlAttr(title)}">${repo.escapeXmlContent(ocr)}</pdf_ocr>`);
-        } else deps.log.info('[PDF_DEBUG] PDF: no OCR pages text available');
-      }
-      if (modes.includeText) {
+      const automatic = ref.injectModes?.pdf == null;
+      readScanOcr = automatic && !file.extractedText?.trim();
+      const pages = (modes.includeOcr || readScanOcr) && file.ocrPagesJson
+        ? repo.parseOcrPagesJson(file.ocrPagesJson, deps.log) : [];
+      const count = storedPdfPageCount(file.pageCount, file.previewJson);
+      const hasScanText = readScanOcr && (count
+        ? pages.length >= count && pages.slice(0, count).every(Boolean) : pages.some(Boolean));
+      if (modes.includeText && !hasScanText) {
         const { text, pageCount } = await extractFileTextDetails(deps, conn, id, title,
           () => readPdfReferenceBase64(deps, conn, id, file, ref.type), true);
         recoveredPageCount = pageCount ?? 0;
         if (text) {
           deps.log.info('[PDF_DEBUG] PDF: adding extracted text, len=%d', utf8ByteLength(text));
-          parts.push(text);
+          // Mix only page-aligned sources. An explicit text request must never
+          // pick up OCR, even when a page has no native text.
+          const native = automatic ? mixedPdfPages(text, Math.max(count ?? 0, recoveredPageCount)) : undefined;
+          if (native) {
+            const ocr = !readScanOcr && file.ocrPagesJson
+              ? repo.parseOcrPagesJson(file.ocrPagesJson, deps.log) : pages;
+            readScanOcr = true;
+            parts.push(native.map((page, index) => page.trim() ? page : ocr[index] ?? page).join('\f'));
+          } else parts.push(text);
+        }
+      }
+      if (modes.includeOcr || (readScanOcr && !parts.length)) {
+        const total = Math.max(count ?? 0, recoveredPageCount);
+        const distinct = distinctOcrPages(pages, parts[0], total);
+        const wrap = (ocr: string) => `<pdf_ocr name="${repo.escapeXmlAttr(title)}">${repo.escapeXmlContent(ocr)}</pdf_ocr>`;
+        // Preserve page delimiters even when the cover is entirely scanned.
+        const native = parts[0]?.includes('\f') ? parts[0].split('\f') : null;
+        if (native && (!total || total === native.length) && distinct.length <= native.length) {
+          parts[0] = native.map((text, index) => {
+            const page = distinct[index];
+            if (!page) return text;
+            const ocr = repo.joinOcrPagesText([page], '第', '页', index);
+            return ocr ? wrap(ocr) + (text ? '\n\n' + text : '') : text;
+          }).join('\f');
+        } else {
+          const ocr = repo.joinOcrPagesText(distinct);
+          if (ocr !== null) parts.unshift(wrap(ocr));
         }
       }
       if (modes.includeImage) {
@@ -327,12 +354,12 @@ async function prepareFile(
         || (imageOcr !== undefined && imageOcr !== repo.getImageOcrText(conn, id, deps.log))) return null;
     } else {
       if ((!pdfModes || pdfModes.includeText) && file.extractedText !== latest.extractedText) return null;
-      if ((!pdfModes || pdfModes.includeImage || pdfModes.includeOcr) && file.ocrPagesJson !== latest.ocrPagesJson) return null;
+      if ((!pdfModes || pdfModes.includeImage || pdfModes.includeOcr || readScanOcr) && file.ocrPagesJson !== latest.ocrPagesJson) return null;
       if (pdfModes?.includeImage && file.previewJson !== latest.previewJson) return null;
     }
     if (pdfModes && content === null) {
       const hasImage = blocks?.some(block => block.type === 'image');
-      const pageCount = latest.pageCount || recoveredPageCount;
+      const pageCount = Math.max(storedPdfPageCount(latest.pageCount, latest.previewJson) ?? 0, recoveredPageCount);
       const pageHint = !hasImage && pageCount > 0 ? `，共 ${pageCount} 页` : '';
       content = `[文档: ${title}${pageHint}]`;
       if (!hasImage && (!pdfModes.includeImage || latest.processingStatus === 'completed_with_issues')) {

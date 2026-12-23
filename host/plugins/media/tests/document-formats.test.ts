@@ -3,12 +3,13 @@
  * differences, through the production `docs` service with real F7 natives.
  * Rust has no unit tests for these branches; these are contract tests.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
-import { pdfium } from '../../../platform/native/pdfium/index.ts';
+import { pdfium, PdfiumError } from '../../../platform/native/pdfium/index.ts';
+import { DocumentParser } from '../src/document-parser.ts';
 import { officeText } from '../../../platform/native/office/text.ts';
 import media from '../index.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
@@ -79,7 +80,24 @@ it('pdf bytes and path extract per-page text joined by form feed, trimmed', asyn
   expect(await host.ctx.docs.extractTextFromPath(file)).toBe('Hello PDF\fSecond page');
 });
 
-it('pdf encryption check runs before pdfium; bytes uses document.pdf, path the real name', async () => {
+it('preserves physical page boundaries around a native page between two scans', async () => {
+  const pdf = textPdf(['', 'Native middle', '']);
+  const file = join(dir, 'mixed.pdf');
+  writeFileSync(file, pdf);
+  const expected = '\fNative middle\f';
+  expect(await host.ctx.docs.extractTextFromBytes('mixed.pdf', pdf)).toBe(expected);
+  expect(await host.ctx.docs.extractTextFromBase64('mixed.pdf', pdf.toString('base64'))).toBe(expected);
+  expect(await host.ctx.docs.extractTextFromPath(file)).toBe(expected);
+});
+
+it('reads both pages of a PDF that opens without a password by bytes and by path', async () => {
+  const file = join(import.meta.dirname, '../../vfs-index/tests/support/empty-user-password-rc4.pdf');
+  const text = await host.ctx.docs.extractTextFromBytes('reference.pdf', readFileSync(file));
+  expect(text).toMatch(/Page one of the encrypted reference\.[^\f]+\fPage two of the encrypted reference\./);
+  expect(await host.ctx.docs.extractTextFromPath(file)).toBe(text);
+});
+
+it('unreadable encrypted PDF errors use document.pdf for bytes and the real name for paths', async () => {
   const encrypted = Buffer.from('%PDF-1.4\n1 0 obj<</Encrypt 2 0 R>>endobj\n%%EOF');
   expect(await failure(() => host.ctx.docs.extractTextFromBytes('x.pdf', encrypted))).toMatchObject({
     kind: 'EncryptedDocument',
@@ -91,6 +109,25 @@ it('pdf encryption check runs before pdfium; bytes uses document.pdf, path the r
     kind: 'EncryptedDocument',
     message: "文档已加密: 文件 'Secret.pdf' 是加密的 PDF 文档，请先解除密码保护后再上传",
   });
+});
+
+it.each([
+  '/EncryptMetadata true', '/Encryption true', '% /Encrypt 2 0 R',
+  '(the key /Encrypt 2 0 R)', '/Encrypt 2 0 Reference', '/Encrypt 2 0',
+])('does not report a password for damaged PDF content %s', async fragment => {
+  const bytes = Buffer.from(`%PDF-1.4\n${fragment}\n%%EOF`);
+  expect(() => host.ctx.docs.checkPdfEncryptionBytes(bytes, 'broken.pdf')).not.toThrow();
+  expect(await failure(() => host.ctx.docs.extractTextFromBytes('broken.pdf', bytes))).toMatchObject({
+    kind: 'PdfParsingError', message: expect.stringContaining('FormatError'),
+  });
+});
+
+it('uses the PDFium password error even without a visible encryption marker', async () => {
+  const parser = new DocumentParser({ pdfium: () => ({
+    ...pdfium, async extractText() { throw new PdfiumError('requires password', 4); },
+  }) });
+  expect(await failure(() => parser.extractTextFromBytes('sample.pdf', Buffer.from('%PDF-1.7'))))
+    .toMatchObject({ kind: 'EncryptedDocument' });
 });
 
 it('pdf load failures are PdfParsingError with the Rust prefix', async () => {

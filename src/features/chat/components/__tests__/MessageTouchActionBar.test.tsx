@@ -25,6 +25,33 @@ async function openActions() {
 }
 
 describe('MessageTouchActionBar', () => {
+  it('does not scroll a long reply to its end when opening the toolbar', async () => {
+    await i18n.init({ lng: 'en-US', resources: { 'en-US': { chatV2: en } } });
+    const observers: ResizeObserverCallback[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: ResizeObserverCallback) { observers.push(callback); }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    try {
+      render(
+        <div data-slot="message-list">
+          <MessageTouchActionBar open isUser={false} isLocked={false} canEdit={false} canDelete
+            onCopy={vi.fn()} onClose={vi.fn()} onDelete={vi.fn()} />
+        </div>,
+      );
+      const row = screen.getByRole('toolbar').closest<HTMLElement>('[data-slot="message-touch-action-bar"]')!;
+      row.parentElement!.getBoundingClientRect = () => new DOMRect(0, 0, 480, 490);
+      row.getBoundingClientRect = () => new DOMRect(0, 1500, 480, 42);
+      row.scrollIntoView = vi.fn();
+      act(() => observers.forEach(callback => callback([], {} as ResizeObserver)));
+      expect(row.scrollIntoView).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('only auto-closes the toolbar that initiated the copy', async () => {
     await i18n.init({ lng: 'en-US', resources: { 'en-US': { chatV2: en } } });
     const close = vi.fn();

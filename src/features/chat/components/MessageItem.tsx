@@ -100,8 +100,24 @@ function markdownFileName(title: string): string {
   return `${base}.md`;
 }
 
-const isMessageControl = (target: EventTarget) => target instanceof Element &&
-  target.closest('button, a, input, textarea, select, summary, [role="button"], [role="menuitem"], [contenteditable="true"]');
+function getMessageViewport(container: HTMLElement) {
+  const list = container.closest<HTMLElement>('[data-slot="message-list"]');
+  if (!list) return;
+  const { top, bottom } = list.getBoundingClientRect();
+  if (bottom <= top) return;
+  const overlap = Number.parseFloat(list.style.getPropertyValue('--chat-input-overlap')) || 0;
+  return { element: list, top, bottom: bottom - overlap };
+}
+
+const isMessageControl = (target: EventTarget) => target instanceof Element && (
+  // Native scrollbar presses target the scroll container itself. Keep text
+  // selection and long presses on the table cells and code inside it intact.
+  target.matches('[data-native-scrollbars="true"][data-orientation="horizontal"], .code-block-scroll-area, .ft-code-content') ||
+  // Code and tool renderers can put the scrollbar on an inner pre. Check
+  // only the direct scroll target, leaving the nested code text selectable.
+  (target.matches('.ft-code-content > pre, .overflow-x-auto, .overflow-x-scroll') && target.scrollWidth > target.clientWidth) ||
+  target.closest('button, a, input, textarea, select, summary, [role="button"], [role="menuitem"], [role="scrollbar"], .os-scrollbar, [contenteditable="true"]')
+);
 
 /**
  * 检查消息是否有共享上下文来源（多变体使用）
@@ -425,6 +441,7 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     if (!longPressEnabled) return {};
     return {
       ...pressHandlers,
+      onScrollCapture: cancelLongPress,
       onPointerDown: (e: React.PointerEvent) => {
         if (e.pointerType === 'mouse' || e.isPrimary === false || isMessageControl(e.target)) return cancelLongPress();
         pressHandlers.onPointerDown(e);
@@ -440,6 +457,41 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
     };
   }, [longPressEnabled, pressHandlers, cancelLongPress]);
   const closeTouchBar = useCallback(() => setTouchBarOpen(false), []);
+
+  // Sticky positioning can't move above the containing block. When only a
+  // sliver of a row is visible, lift the bar by the remaining shortfall.
+  useLayoutEffect(() => {
+    const row = messageRootRef.current;
+    if (!touchBarOpen || !row) return;
+    const bar = row.querySelector<HTMLElement>('[data-slot="message-touch-action-bar"][data-open="true"]');
+    const parent = bar?.parentElement;
+    const viewport = row.closest<HTMLElement>('[role="region"]');
+    const list = row.closest<HTMLElement>('[data-slot="message-list"]');
+    if (!bar || !parent || !viewport || !list) return;
+    const update = () => {
+      const pane = getMessageViewport(row);
+      if (!pane) return;
+      const bounds = parent.getBoundingClientRect();
+      // Wheel and keyboard scrolling have no outside pointerdown. An offscreen
+      // virtual row must not keep the jump button hidden.
+      if (bounds.top >= pane.bottom || bounds.bottom <= pane.top) {
+        closeTouchBar();
+        return;
+      }
+      bar.style.setProperty('--chat-action-space', `${pane.bottom - bounds.top}px`);
+    };
+    update();
+    viewport.addEventListener('scroll', update, { passive: true });
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : undefined;
+    observer?.observe(viewport);
+    const overlapObserver = new MutationObserver(update);
+    overlapObserver.observe(list, { attributes: true, attributeFilter: ['style'] });
+    return () => {
+      viewport.removeEventListener('scroll', update);
+      observer?.disconnect();
+      overlapObserver.disconnect();
+    };
+  }, [touchBarOpen, closeTouchBar]);
 
   // 🆕 翻译 Popover 状态（P0-3：内联卡片挂在消息 DOM 流内，不再需要选区 rect）
   const [translationPopoverState, setTranslationPopoverState] = useState<{
@@ -2143,7 +2195,8 @@ const MessageItemInner: React.FC<MessageItemProps> = ({
         onAddAsContext={isReadOnlySession ? undefined : handleSelectionAddAsContext}
         onMakeCards={handleSelectionMakeCards}
         onSaveAsNote={handleSelectionSaveAsNote}
-        // 移动端为底部输入栏预留避让高度，防止下半屏划词条被输入栏遮挡
+        getViewportBounds={getMessageViewport}
+        // 列表外的消息没有实际输入栏遮挡读数。
         viewportBottomInset={isSmallScreen ? 110 : 0}
         // P0 复审修复：旧「添加到聊天」纯文本预填已由「引用到聊天」（onAddAsContext）
         // 取代，onAddToChat 不再传入——隐藏未接线动作，避免永久 disabled 的死按钮

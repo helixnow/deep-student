@@ -1,7 +1,6 @@
 /** Image / OCR resolution is shared with mobile, independent of the desktop PDF reader. */
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
-import { rustTrim } from '../../../../platform/util/portable.ts';
-import type { VfsReposService } from '../../../vfs-repos/api.ts';
+import { cleanOcrText, type VfsReposService } from '../../../vfs-repos/api.ts';
 import { imageOcrTextRow, readableFileId } from '../../repository/vfs-resolver-repository.ts';
 import { escapeXmlAttr, escapeXmlContent, imageBlock, inferMediaTypeFromName, resolveImageInjectModes, textBlock,
   type ContentBlock, type VfsResolverLogger, type VfsResourceRef } from './model.ts';
@@ -45,8 +44,8 @@ export function resolveImage(db: SqlExecutor, blobsDir: string, ref: VfsResource
     }
   }
   if (includeOcr) {
-    const ocr = imageOcrTextRow(db, fileId);
-    if (ocr !== null && rustTrim(ocr) !== '') {
+    const ocr = cleanOcrText(imageOcrTextRow(db, fileId));
+    if (ocr !== null) {
       blocks.push(textBlock(`<image_ocr name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(ocr)}</image_ocr>`));
     }
   }

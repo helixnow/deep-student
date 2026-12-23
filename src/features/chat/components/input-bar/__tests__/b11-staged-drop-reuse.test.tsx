@@ -2,6 +2,7 @@ import React, { useCallback, useState } from 'react';
 import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useStore } from 'zustand';
+import { usePdfProcessingStore } from '@/features/pdf/stores/pdfProcessingStore';
 import { InputBarUI } from '../InputBarUI';
 import { sessionManager } from '../../../core/session/sessionManager';
 import { createDefaultPanelStates, type AttachmentMeta } from '../../../core/types/common';
@@ -236,6 +237,269 @@ describe('B11 WebUI dropped staged path reuse', () => {
       ui.unmount();
       await sessionManager.destroy('paste-before-idle');
       await sessionManager.destroy('paste-other');
+    }
+  });
+
+  it.each(['remove', 'clear-creating', 'clear-reused', 'clear-linked', 'reuse', 'same-session', 'other-session', 'queued', 'switch'] as const)(
+    'only cancels processing for an abandoned new upload: %s',
+    async (action) => {
+      const sessionId = 'upload-' + action;
+      const store = sessionManager.getOrCreate(sessionId);
+      const other = sessionManager.getOrCreate('upload-other');
+      const response = Promise.withResolvers<unknown>();
+      const resource = Promise.withResolvers<unknown>();
+      const duringCreation = action === 'clear-creating' || action === 'clear-reused' || action === 'clear-linked';
+      if (duringCreation) createOrReuseMock.mockReturnValueOnce(resource.promise);
+      invokeMock.mockImplementation(async (command: string) =>
+        command === 'vfs_upload_attachment' ? response.promise : null,
+      );
+      const ui = render(<SessionComposer sessionId={sessionId} />);
+      try {
+        const picker = ui.container.querySelector('input[type="file"][multiple]')!;
+        fireEvent.change(picker, {
+          target: { files: [new File(['%PDF'], 'lecture.pdf', { type: 'application/pdf' })] },
+        });
+        await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('vfs_upload_attachment', expect.anything()));
+        const pending = store.getState().attachments[0];
+        const sourceId = 'att_' + action;
+        if (action === 'same-session' || action === 'other-session' || action === 'clear-linked' || action === 'queued') {
+          const owner = action === 'other-session' || action === 'queued' ? other : store;
+          act(() => owner.getState().addAttachment({ ...pending, id: 'existing', sourceId, status: 'ready' }));
+          if (action === 'queued') act(() => owner.getState().enqueueMessage('pdf', owner.getState().attachments, []));
+        }
+        if (action === 'switch') ui.rerender(<SessionComposer sessionId="upload-other" />);
+        else if (!duringCreation) act(() => store.getState().removeAttachment(pending.id));
+
+        await act(async () => {
+          response.resolve({ sourceId, resourceHash: 'h', isNew: action !== 'reuse' && action !== 'clear-reused', processingStatus: 'page_rendering' });
+        });
+        if (duringCreation) {
+          expect(createOrReuseMock).toHaveBeenCalledOnce();
+          act(() => store.getState().clearAttachments());
+          if (action !== 'clear-reused') expect(invokeMock).toHaveBeenCalledWith('vfs_cancel_pdf_processing', { fileId: sourceId });
+          await act(async () => { resource.resolve({ resourceId: 'res_1', hash: 'h' }); });
+        }
+
+        const cancels = invokeMock.mock.calls.filter(([cmd]) => cmd === 'vfs_cancel_pdf_processing');
+        expect(cancels).toEqual(action === 'remove' || action === 'clear-creating' || action === 'clear-linked'
+          ? [['vfs_cancel_pdf_processing', { fileId: sourceId }]] : []);
+        expect(other.getState().pendingContextRefs).toEqual([]);
+        if (action === 'switch') {
+          expect(store.getState().attachments).toMatchObject([{ sourceId }]);
+          expect(store.getState().pendingContextRefs).toMatchObject([{ resourceId: 'res_1' }]);
+        } else {
+          expect(store.getState().pendingContextRefs).toEqual([]);
+          expect(store.getState().attachments.some(a => a.id === pending.id)).toBe(false);
+        }
+      } finally {
+        ui.unmount();
+        await sessionManager.destroy(sessionId);
+        await sessionManager.destroy('upload-other');
+      }
+    },
+  );
+
+  it('releases a new upload when reference creation fails without leaving a phantom OCR retry', async () => {
+    const store = sessionManager.getOrCreate('failed-creation');
+    createOrReuseMock.mockRejectedValueOnce(new Error('Reference creation failed'));
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'vfs_upload_attachment'
+      ? { sourceId: 'att_failed', resourceHash: 'h', isNew: true, processingStatus: 'page_rendering' }
+      : null);
+    const ui = render(<SessionComposer sessionId="failed-creation" />);
+    try {
+      fireEvent.change(ui.container.querySelector('input[type="file"][multiple]')!, {
+        target: { files: [new File(['%PDF'], 'lecture.pdf', { type: 'application/pdf' })] },
+      });
+      await waitFor(() => expect(store.getState().attachments[0]?.status).toBe('error'));
+      expect(store.getState().attachments[0]?.sourceId).toBeUndefined();
+      act(() => store.getState().clearAttachments());
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'vfs_cancel_pdf_processing'))
+        .toEqual([['vfs_cancel_pdf_processing', { fileId: 'att_failed' }]]);
+    } finally {
+      ui.unmount();
+      await sessionManager.destroy('failed-creation');
+    }
+  });
+
+  it.each(['linked', 'removed', 'rejected', 'clear-linked'] as const)(
+    'keeps OCR alive until the last shared reference settles: %s', async outcome => {
+      const first = sessionManager.getOrCreate('sharing-a');
+      const second = sessionManager.getOrCreate('sharing-b');
+      const resource = Promise.withResolvers<unknown>();
+      createOrReuseMock.mockReturnValueOnce(resource.promise).mockReturnValueOnce(resource.promise);
+      let uploaded = false;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd !== 'vfs_upload_attachment') return null;
+        const isNew = !uploaded;
+        uploaded = true;
+        return { sourceId: 'att_shared', resourceHash: 'h', isNew, processingStatus: 'page_rendering' };
+      });
+      const ui = render(<SessionComposer sessionId="sharing-a" />);
+      try {
+        for (const [index, sessionId] of ['sharing-a', 'sharing-b'].entries()) {
+          ui.rerender(<SessionComposer sessionId={sessionId} />);
+          fireEvent.change(ui.container.querySelector('input[type="file"][multiple]')!, {
+            target: { files: [new File(['%PDF'], 'lecture.pdf', { type: 'application/pdf' })] },
+          });
+          await waitFor(() => expect(createOrReuseMock).toHaveBeenCalledTimes(index + 1));
+        }
+        if (outcome === 'clear-linked') {
+          act(() => first.getState().addAttachment({
+            ...first.getState().attachments[0], id: 'linked', resourceId: 'res_shared', uploadStage: undefined, status: 'processing',
+          }));
+        }
+        act(() => first.getState().clearAttachments());
+        expect(invokeMock).not.toHaveBeenCalledWith('vfs_cancel_pdf_processing', { fileId: 'att_shared' });
+        if (outcome === 'removed' || outcome === 'clear-linked') {
+          act(() => second.getState().clearAttachments());
+          expect(invokeMock).toHaveBeenCalledWith('vfs_cancel_pdf_processing', { fileId: 'att_shared' });
+        }
+        await act(async () => {
+          if (outcome === 'rejected') resource.reject(new Error('Reference creation failed'));
+          else resource.resolve({ resourceId: 'res_shared', hash: 'h' });
+        });
+        expect(first.getState().attachments).toHaveLength(0);
+        if (outcome === 'linked') {
+          expect(second.getState().attachments).toMatchObject([{ sourceId: 'att_shared', resourceId: 'res_shared' }]);
+          expect(invokeMock).not.toHaveBeenCalledWith('vfs_cancel_pdf_processing', { fileId: 'att_shared' });
+        } else {
+          expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'vfs_cancel_pdf_processing'))
+            .toEqual([['vfs_cancel_pdf_processing', { fileId: 'att_shared' }]]);
+        }
+      } finally {
+        ui.unmount();
+        await sessionManager.destroy('sharing-a');
+        await sessionManager.destroy('sharing-b');
+      }
+    },
+  );
+
+  it.each(['remove', 'destroy', 'no completion event'] as const)(
+    'keeps a shared retry usable in the remaining session after %s', async outcome => {
+      const first = sessionManager.getOrCreate('retry-first');
+      const second = sessionManager.getOrCreate('retry-second');
+      const sourceId = 'att_shared_retry';
+      const previous = {
+        stage: 'completed_with_issues' as const, readyModes: ['text' as const], percent: 100,
+        error: 'OCR failed', mediaType: 'pdf' as const,
+      };
+      usePdfProcessingStore.getState().setFullStatus(sourceId, previous);
+      for (const [id, store] of [first, second].entries()) {
+        store.getState().addAttachment({
+          id: String(id), sourceId, resourceId: 'res_retry', name: 'lesson.pdf', type: 'document',
+          mimeType: 'application/pdf', size: 20, status: 'ready', injectModes: { pdf: ['text'] }, processingStatus: previous,
+        });
+      }
+      const retry = Promise.withResolvers<void>();
+      invokeMock.mockImplementation(async cmd => {
+        if (cmd === 'vfs_retry_pdf_processing') return retry.promise;
+        if (cmd === 'vfs_get_batch_pdf_processing_status') return {
+          statuses: { [sourceId]: { stage: 'completed', readyModes: ['text', 'ocr'] } },
+        };
+        return null;
+      });
+      const ui = render(<SessionComposer sessionId="retry-first" />);
+      try {
+        fireEvent.click(ui.getByRole('button', { name: '重试 lesson.pdf' }));
+        ui.rerender(<SessionComposer sessionId="retry-second" />);
+        if (outcome === 'destroy') await act(async () => { await sessionManager.destroy('retry-first'); });
+        else act(() => first.getState().removeAttachment('0'));
+        expect(second.getState().attachments[0]).toMatchObject({
+          status: 'processing', processingStatus: { readyModes: ['text'] },
+        });
+        expect(invokeMock).not.toHaveBeenCalledWith('vfs_cancel_pdf_processing', { fileId: sourceId });
+        if (outcome === 'no completion event') {
+          await act(async () => { retry.resolve(); });
+          await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+          expect(second.getState().attachments[0]).toMatchObject({
+            status: 'ready', processingStatus: { stage: 'completed', readyModes: ['text', 'ocr'] },
+          });
+        } else {
+          await act(async () => { retry.reject(new Error('Offline')); });
+          expect(usePdfProcessingStore.getState().get(sourceId)).toEqual(previous);
+          expect(ui.getByRole('button', { name: '重试 lesson.pdf' })).toBeEnabled();
+        }
+      } finally {
+        ui.unmount();
+        usePdfProcessingStore.getState().remove(sourceId);
+        if (sessionManager.peek('retry-first')) await sessionManager.destroy('retry-first');
+        await sessionManager.destroy('retry-second');
+      }
+    },
+  );
+
+  it.each(['remount', 'switch', 'late rejection'] as const)(
+    'does not restore an earlier failure during a retry after %s', async action => {
+      const sessionId = 'retry-' + action;
+      const store = sessionManager.getOrCreate(sessionId);
+      sessionManager.getOrCreate('retry-away');
+      const sourceId = 'att_retry';
+      const previous = { stage: 'error' as const, readyModes: [], percent: 0, error: 'old', mediaType: 'pdf' as const };
+      usePdfProcessingStore.getState().setFullStatus(sourceId, previous);
+      store.getState().addAttachment({
+        id: 'retry', name: 'lecture.pdf', mimeType: 'application/pdf', type: 'document', size: 20,
+        sourceId, resourceId: 'res_retry', injectModes: { pdf: ['ocr'] }, status: 'error', error: 'old', processingStatus: previous,
+      });
+      const retry = Promise.withResolvers<void>();
+      invokeMock.mockImplementation(async cmd => {
+        if (cmd === 'vfs_retry_pdf_processing') return retry.promise;
+        if (cmd === 'vfs_get_batch_pdf_processing_status') return { statuses: { [sourceId]: previous } };
+        return null;
+      });
+      let ui = render(<SessionComposer sessionId={sessionId} />);
+      try {
+        fireEvent.click(ui.getByRole('button', { name: '重试 lecture.pdf' }));
+        expect(store.getState().attachments[0].status).toBe('processing');
+        if (action === 'remount') {
+          ui.unmount();
+          ui = render(<SessionComposer sessionId={sessionId} />);
+        } else if (action === 'switch') {
+          ui.rerender(<SessionComposer sessionId="retry-away" />);
+          ui.rerender(<SessionComposer sessionId={sessionId} />);
+        }
+        await act(async () => { await Promise.resolve(); });
+        expect(invokeMock).not.toHaveBeenCalledWith('vfs_get_batch_pdf_processing_status', { fileIds: [sourceId] });
+        act(() => usePdfProcessingStore.getState().update(sourceId, { stage: 'ocr_processing', percent: 60, readyModes: ['image'] }));
+        await act(async () => {
+          if (action === 'late rejection') retry.reject(new Error('Late IPC failure'));
+          else retry.resolve();
+        });
+        expect(store.getState().attachments[0].status).toBe('processing');
+        act(() => usePdfProcessingStore.getState().update(sourceId, { stage: 'completed', percent: 100, readyModes: ['ocr'] }));
+        expect(store.getState().attachments[0].status).toBe('ready');
+      } finally {
+        ui.unmount();
+        usePdfProcessingStore.getState().remove(sourceId);
+        await sessionManager.destroy(sessionId);
+        await sessionManager.destroy('retry-away');
+      }
+    },
+  );
+
+  it.each([
+    ['', 'image/png'],
+    ['application/octet-stream', 'image/png'],
+    ['binary/octet-stream', 'image/png'],
+    ['text/plain', 'text/plain'],
+  ])('only infers an image MIME when the picker supplies no specific type (%s)', async (type, expected) => {
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'vfs_upload_attachment'
+      ? { sourceId: 'att_png', resourceHash: 'h', isNew: true, processingStatus: 'completed' }
+      : null);
+    const ui = render(<DropHarness />);
+    try {
+      fireEvent.change(ui.container.querySelector('input[type="file"][multiple]')!, {
+        target: { files: [new File(['png'], 'scan.PNG', { type })] },
+      });
+      await waitFor(() => expect(createOrReuseMock).toHaveBeenCalledOnce());
+      expect(invokeMock).toHaveBeenCalledWith('vfs_upload_attachment', {
+        params: expect.objectContaining({ attachmentType: 'image', mimeType: expected }),
+      });
+      expect(createOrReuseMock).toHaveBeenCalledWith(expect.objectContaining({
+        metadata: expect.objectContaining({ mimeType: expected }),
+      }));
+      expect(JSON.parse(ui.getByTestId('attachments-json').textContent!)).toMatchObject([{ mimeType: expected }]);
+    } finally {
+      ui.unmount();
     }
   });
 
