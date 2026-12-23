@@ -10,6 +10,11 @@ on:
         description: 'Recover this run; empty automatically reuses matching successful stages'
         default: ''
         type: string
+      macos_arm_runner:
+        description: 'macOS ARM64 runner for new builds. Enable force_rebuild to replace a reusable stage.'
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
       force_rebuild:
         description: 'Rebuild every stage, including binaries (e.g. after rotating embedded configuration)'
         default: false
@@ -34,6 +39,7 @@ jobs:
     with:
       tag_name: ${{ inputs.tag_name }}
       resume_run_id: ${{ inputs.resume_run_id }}
+      macos_arm_runner: ${{ inputs.macos_arm_runner }}
       force_rebuild: ${{ inputs.force_rebuild }}
       allow_unsigned_desktop: ${{ inputs.allow_unsigned_desktop }}
       allow_missing_migration_fixtures: ${{ inputs.allow_missing_migration_fixtures }}

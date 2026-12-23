@@ -4,13 +4,16 @@ name: Build macOS (reusable)
 on:
   workflow_call:
     inputs:
+      macos_arm_runner:
+        type: string
+        default: macos-26
       force_rebuild:
         default: false
         type: boolean
       targets:
         description: Native target matrix
         type: string
-        default: '[{"target":"aarch64-apple-darwin","arch":"arm64","runner":"macos-26"},{"target":"x86_64-apple-darwin","arch":"x64","runner":"macos-15-intel"}]'
+        default: '[{"target":"aarch64-apple-darwin","arch":"arm64"},{"target":"x86_64-apple-darwin","arch":"x64"}]'
       source_sha:
         description: 'Immutable 40-char source commit SHA'
         required: false
@@ -37,7 +40,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ matrix.runner }}
+    # workflow_call accepts strings, so select only fixed runner labels here.
+    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || inputs.macos_arm_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 90
     env:
       RELEASE_SOURCE_SHA: ${{ inputs.source_sha }}

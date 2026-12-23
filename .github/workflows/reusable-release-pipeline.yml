@@ -8,6 +8,9 @@ on:
       resume_run_id:
         default: ''
         type: string
+      macos_arm_runner:
+        type: string
+        default: macos-26
       force_rebuild:
         default: false
         type: boolean
@@ -86,6 +89,7 @@ jobs:
     uses: ./.github/workflows/reusable-release-stage.yml
     with:
       stage: macos-arm
+      macos_arm_runner: ${{ inputs.macos_arm_runner }}
       force_rebuild: ${{ inputs.force_rebuild }}
       source_sha: ${{ needs.verify.outputs.source_sha }}
       tag_name: ${{ inputs.tag_name }}
