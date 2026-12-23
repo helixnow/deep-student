@@ -199,6 +199,7 @@ interface MindMapContentViewProps {
 
 interface MindMapContentViewInnerProps extends MindMapContentViewProps {
   discardedRef: React.MutableRefObject<boolean>;
+  isMobileScreen: boolean;
 }
 
 const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
@@ -210,6 +211,7 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   focusOnActive,
   onSaveStateChange,
   discardedRef,
+  isMobileScreen,
   className,
 }) => {
   const { t } = useTranslation(['mindmap', 'common']);
@@ -289,7 +291,6 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   const outlineResumeRef = useRef<OutlineResumePoint | null>(null);
   const outlineEntry = useRef<{ version: number; focus: string | null } | null>(null);
   const isCoarsePointer = useCoarsePointer();
-  const isMobileScreen = useMobileScreen();
   const normalizedView: 'outline' | 'mindmap' = currentView === 'outline' ? 'outline' : 'mindmap';
   const clampedPresentationStep =
     presentationStepIndex >= 0 && presentationStepIndex < firstLevelBranchIds.length ? presentationStepIndex : -1;
@@ -488,12 +489,15 @@ const MindMapContentViewInner: React.FC<MindMapContentViewInnerProps> = ({
   }, [showSearch, storeApi]);
 
   const handleCloseSearch = useCallback(() => {
-    const start = searchStart.current;
+    const search = storeApi.getState();
+    // 定位是一次导航。关闭命中的定位结果时，保留阅读位置；过滤和未命中仍恢复原视口。
+    const keepLocation = !search.searchFilterMode && !!search.searchResults[search.currentSearchIndex];
+    const start = keepLocation ? null : searchStart.current;
     searchStart.current = null;
     const container = containerRef.current;
     const wasSearching = container?.querySelector('.mm-search-popover')?.contains(window.document.activeElement);
     setShowSearch(false);
-    storeApi.getState().clearSearch();
+    search.clearSearch({ keepLocation });
     setSearchInput('');
     if (!container) return;
     // 输入框卸载时原生焦点会掉到 body。只在用户未切往其他窗口或编辑器时归还。
@@ -1615,6 +1619,7 @@ export const MindMapContentView = forwardRef<MindMapContentViewHandle, MindMapCo
   (props, ref) => {
     const { t } = useTranslation(['mindmap']);
     const [errorNonce, setErrorNonce] = useState(0);
+    const isMobileScreen = useMobileScreen();
     const holderRef = useRef<{
       resourceId: string | undefined; errorNonce: number; store: MindMapStoreApi;
       discardedRef: React.MutableRefObject<boolean>;
@@ -1627,8 +1632,11 @@ export const MindMapContentView = forwardRef<MindMapContentViewHandle, MindMapCo
       holderRef.current.errorNonce !== errorNonce
     ) {
       if (holderRef.current) pendingDestroyRef.current.push(holderRef.current.store);
+      const store = createMindMapStore();
+      // 手机初次查找保留上下文，之后切换模式或旋转屏幕时尊重手动选择。
+      if (isMobileScreen) store.getState().setSearchFilterMode(false);
       holderRef.current = {
-        resourceId: props.resourceId, errorNonce, store: createMindMapStore(), discardedRef: { current: false },
+        resourceId: props.resourceId, errorNonce, store, discardedRef: { current: false },
       };
     }
 
@@ -1685,6 +1693,7 @@ export const MindMapContentView = forwardRef<MindMapContentViewHandle, MindMapCo
             key={`${props.resourceId ?? 'blank'}:${errorNonce}`}
             {...props}
             discardedRef={discardedRef}
+            isMobileScreen={isMobileScreen}
           />
         </MindMapStoreContext.Provider>
       </MindMapErrorBoundary>

@@ -128,6 +128,11 @@ export interface ReviewPlanServiceConfig {
   difficult_threshold: number;
 }
 
+/** A lapse returns the original to mistakes. Graduation promotes it to mastered. */
+export function questionStatusAfterReview(status: ReviewPlanStatus, passed: boolean): 'mastered' | 'review' | null {
+  return status === 'graduated' ? 'mastered' : !passed ? 'review' : null;
+}
+
 export function defaultReviewPlanConfig(): ReviewPlanServiceConfig {
   return {
     initial_ease_factor: DEFAULT_EASE_FACTOR,
@@ -355,9 +360,10 @@ export class ReviewPlanService {
 
   processReview(
     planId: string, quality: number, userAnswer: string | null, timeSpentSeconds: number | null,
-    operationId?: string,
+    operationId?: string, options?: { questionSubmissionPending: boolean },
   ): ProcessReviewResult {
-    return this.processReviewImpl(planId, quality, userAnswer, timeSpentSeconds, null, true, operationId);
+    const sprint = operationId === undefined ? undefined : { operationId, ...options };
+    return this.processReviewImpl(planId, quality, userAnswer, timeSpentSeconds, null, true, sprint);
   }
 
   processReviewWithExpected(
@@ -386,10 +392,11 @@ export class ReviewPlanService {
     timeSpentSeconds: number | null,
     expectedUpdatedAt: string | null,
     recordMastery: boolean,
-    operationId?: string,
+    sprint?: { operationId: string; questionSubmissionPending?: boolean },
     reactivateSuspended = false,
     expectedQuestionUpdatedAt?: string | null,
   ): ProcessReviewResult {
+    const operationId = sprint?.operationId;
     const quality = Math.min(5, qualityInput);
     const plan = withContext(
       `Failed to get review plan: ${requestedPlanId}`,
@@ -492,14 +499,11 @@ export class ReviewPlanService {
             time_spent_seconds: timeSpentSeconds,
           }),
         );
-        // 错题本（questions.status）与 FSRS 计划双向同步：
-        // 计划毕业 → 题目置为 mastered；评 Again/lapse → 确保题目保留在错题本（review）。
-        const targetQuestionStatus: QuestionStatus | null = status === 'graduated'
-          ? 'mastered'
-          : !passed
-            ? 'review'
-            : null;
-        if (targetQuestionStatus !== null && typeof this.repos.questions.updateQuestion === 'function') {
+        const targetQuestionStatus = questionStatusAfterReview(status, passed);
+        // With a real sprint choice, QBank applies this status in the same transaction
+        // as the answer. Changing it here would invalidate the revision on retry.
+        if (!sprint?.questionSubmissionPending && targetQuestionStatus !== null
+            && typeof this.repos.questions.updateQuestion === 'function') {
           try {
             const savedQuestion = tx.savepoint(sp => {
               const currentQuestion = this.repos.questions.getQuestion(sp, plan.question_id);

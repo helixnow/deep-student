@@ -46,6 +46,7 @@ function displaySavedPath(path: string | undefined, suggestedFilename: string): 
  * @returns 是否成功保存（用户取消视为 false 但不报错）
  */
 export async function exportResourceById(resourceId: string, t: TFunction, windowId?: string, noteLayout: 'plain' | 'layout' = 'plain'): Promise<boolean> {
+  const status = { replaceKey: `export:${resourceId}` };
   try {
     // Resolve at the point of consumption, after export I/O, so the last unsaved
     // keystroke and unloaded suffix are included. Keep the backend's metadata header.
@@ -110,81 +111,66 @@ export async function exportResourceById(resourceId: string, t: TFunction, windo
           : formats[0]
     ) as 'markdown' | 'original' | 'zip';
 
-    showGlobalNotification('info', t('contextMenu.exporting', { defaultValue: '正在导出...' }));
+    showGlobalNotification('info', t('contextMenu.exporting', { defaultValue: '正在导出...' }), undefined, status);
     const exportResult = await dstu.exportResource(resourcePath, format);
     if (!exportResult.ok) {
-      showGlobalNotification('error', exportResult.error.toUserMessage());
+      showGlobalNotification('error', exportResult.error.toUserMessage(), undefined, status);
       return false;
     }
 
     const payload = exportResult.value;
+    const suggestedFilename = noteLayout === 'layout' && resourceId.startsWith('note_') && format === 'markdown'
+      ? payload.suggestedFilename.replace(/\.md$/i, '-layout.md')
+      : payload.suggestedFilename;
 
+    let result: Awaited<ReturnType<typeof fileManager.saveTextFile>>;
     if (payload.payloadType === 'text' && typeof payload.content === 'string') {
-      const result = await fileManager.saveTextFile({
+      result = await fileManager.saveTextFile({
         content: format === 'markdown' ? await readExportContent(payload.content) : payload.content,
         title: t('contextMenu.exportSaveTitle', { defaultValue: '导出资源' }),
-        defaultFileName: payload.suggestedFilename,
+        defaultFileName: suggestedFilename,
         filters: [{
           name: payload.suggestedFilename.endsWith('.json') ? 'JSON' : 'Markdown',
           extensions: [payload.suggestedFilename.split('.').pop() || 'md'],
         }],
       });
-      if (!result.canceled) {
-        const shownPath = displaySavedPath(result.path, payload.suggestedFilename);
-        showGlobalNotification(
-          'success',
-          t('contextMenu.exportSuccess', { path: shownPath, defaultValue: `已导出到: ${shownPath}` }),
-        );
-        return true;
-      }
-      return false;
-    }
-
-    if (payload.payloadType === 'binary' && payload.dataBase64) {
+    } else if (payload.payloadType === 'binary' && payload.dataBase64) {
       const binaryStr = atob(payload.dataBase64);
       const bytes = new Uint8Array(binaryStr.length);
       for (let i = 0; i < binaryStr.length; i++) {
         bytes[i] = binaryStr.charCodeAt(i);
       }
       const ext = payload.suggestedFilename.split('.').pop() || 'bin';
-      const result = await fileManager.saveBinaryFile({
+      result = await fileManager.saveBinaryFile({
         data: bytes,
         title: t('contextMenu.exportSaveTitle', { defaultValue: '导出资源' }),
         defaultFileName: payload.suggestedFilename,
         filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
       });
-      if (!result.canceled) {
-        const shownPath = displaySavedPath(result.path, payload.suggestedFilename);
-        showGlobalNotification(
-          'success',
-          t('contextMenu.exportSuccess', { path: shownPath, defaultValue: `已导出到: ${shownPath}` }),
-        );
-        return true;
-      }
-      return false;
-    }
-
-    if (payload.payloadType === 'file' && payload.tempPath) {
-      const result = await fileManager.saveFromSource({
+    } else if (payload.payloadType === 'file' && payload.tempPath) {
+      result = await fileManager.saveFromSource({
         sourcePath: payload.tempPath,
         title: t('contextMenu.exportSaveTitle', { defaultValue: '导出资源' }),
         defaultFileName: payload.suggestedFilename,
       });
-      if (!result.canceled) {
-        const shownPath = displaySavedPath(result.path, payload.suggestedFilename);
-        showGlobalNotification(
-          'success',
-          t('contextMenu.exportSuccess', { path: shownPath, defaultValue: `已导出到: ${shownPath}` }),
-        );
-        return true;
-      }
+    } else {
+      showGlobalNotification('error', t('contextMenu.exportFailed'), undefined, status);
       return false;
     }
-
-    return false;
+    if (result.canceled) {
+      showGlobalNotification('info', t('contextMenu.exportCanceled'), undefined, status);
+      return false;
+    }
+    if (result.downloadRequested) {
+      showGlobalNotification('info', t('common:downloadRequested', { name: suggestedFilename }), undefined, status);
+      return true;
+    }
+    const shownPath = displaySavedPath(result.path, suggestedFilename);
+    showGlobalNotification('success', t('contextMenu.exportSuccess', { path: shownPath, defaultValue: `已导出到: ${shownPath}` }), undefined, status);
+    return true;
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
-    showGlobalNotification('error', `${t('contextMenu.exportFailed', { defaultValue: '导出失败' })}: ${msg}`);
+    showGlobalNotification('error', `${t('contextMenu.exportFailed', { defaultValue: '导出失败' })}: ${msg}`, undefined, status);
     return false;
   }
 }

@@ -156,6 +156,63 @@ describe('markdownToDocxBlocks', () => {
     expect(stripFrontMatter('---\na: 1\n---\nbody')).toBe('body');
   });
 
+  it('keeps literal dollars in explicit text runs so the Word writer cannot pair them as math', () => {
+    const blocks = markdownToDocxBlocks([
+      '材料 \\$5，运费 \\$3。',
+      '',
+      '> 收入 \\$24 和 \\$14，净收入 \\$30。',
+      '',
+      '净收入 $R = 4x + 2y - 8$，即 \\$30。',
+    ].join('\n'));
+
+    expect(blocks).toMatchObject([
+      { type: 'paragraph', runs: [{ text: '材料 $5，运费 $3。' }] },
+      { type: 'paragraph', role: 'note', runs: [{ text: '收入 $24 和 $14，净收入 $30。' }] },
+      {
+        type: 'paragraph',
+        runs: [
+          { text: '净收入 ' },
+          { text: 'R = 4x + 2y - 8', math: true },
+          { text: '，即 $30。' },
+        ],
+      },
+    ]);
+  });
+
+  it('keeps quotes and fenced code in list item runs alongside dollar amounts', () => {
+    const [list] = markdownToDocxBlocks([
+      '- 运费 \\$5',
+      '  > 仅限首件',
+      '- 材料 \\$3',
+      '  > 数量 $x$',
+      '  ```js',
+      '  if (x === 1) {',
+      '    print("$3");',
+      '  }',
+      '  ```',
+      '  - 子项',
+    ].join('\n'));
+
+    const lineBreak = { text: '\n', break: true };
+    expect(list).toMatchObject({
+      type: 'list',
+      richItems: [
+        { depth: 0, runs: [{ text: '运费 $5' }, lineBreak, { text: '仅限首件' }] },
+        {
+          depth: 0,
+          runs: [
+            { text: '材料 $3' }, lineBreak,
+            { text: '数量 ' }, { text: 'x', math: true }, lineBreak,
+            { text: 'if (x === 1) {', code: true }, lineBreak,
+            { text: '  print("$3");', code: true }, lineBreak,
+            { text: '}', code: true },
+          ],
+        },
+        { depth: 1, text: '子项' },
+      ],
+    });
+  });
+
   it('emits dedicated math blocks for display equations and preserves inline math runs in lists and tables', () => {
     const md = [
       '当 $x > 0$ 时满足 $\\alpha + \\beta = 1$，价格 $50 不应误判。',
@@ -352,6 +409,9 @@ describe('print preview guides & appearance cache contracts', () => {
 describe('export helpers', () => {
   it('sanitises file names', () => {
     expect(docxFileName('a/b:c?')).toBe('a b c.docx');
+    expect(docxFileName('复盘', 'handout')).toBe('复盘-Cornell.docx');
+    expect(docxFileName('a'.repeat(79) + '📑more')).toBe('a'.repeat(79) + '📑.docx');
+    expect(new TextEncoder().encode(docxFileName('📑'.repeat(80), 'handout')).length).toBeLessThanOrEqual(255);
     expect(docxFileName('  ')).toBe('note.docx');
   });
   it('decodes base64 to bytes', () => {

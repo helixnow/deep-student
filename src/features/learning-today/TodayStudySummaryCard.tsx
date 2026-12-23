@@ -1,6 +1,6 @@
 /**
  * 统一「今日学习汇总」卡片（待办 / 今日学习入口共用）：
- * 一处清晰聚合展示全部到期项（到期闪卡、到期错题 FSRS、待复习笔记、今日待办），
+ * 一处清晰聚合展示全部到期项（到期闪卡、到期题目 FSRS、待复习笔记、今日待办），
  * 并提供每一项的一键直达按钮与一键开启「今日冲刺」入口，消除分散入口的迷茫感。
  */
 import React, { useSyncExternalStore } from 'react';
@@ -73,7 +73,7 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
       key: 'mistakes',
       testId: 'today-summary-mistakes',
       icon: <WarningDiamond size={14} aria-hidden="true" />,
-      label: t('todo:reviewLink.mistakesLabel', { defaultValue: '错题 FSRS' }),
+      label: t('todo:reviewLink.mistakesLabel', { defaultValue: '题库复习' }),
       count: today.mistakes,
       onClick: () => openTodayReviewTarget('mistakes'),
     },

@@ -756,7 +756,11 @@ export const ResourceAppWorkspace: React.FC<ResourceAppWorkspaceProps> = ({
     const recentThreshold = Date.now() - 30 * 24 * 60 * 60 * 1000;
     return items.filter((item) => {
       if (libraryView === 'recent' && item.updatedAt < recentThreshold) return false;
-      return !normalized || item.name.toLocaleLowerCase().includes(normalized);
+      if (!normalized || item.name.toLocaleLowerCase().includes(normalized)) return true;
+      if (item.type !== 'translation') return false;
+      return [item.metadata?.sourceText, item.metadata?.translatedText].some(
+        text => typeof text === 'string' && text.toLocaleLowerCase().includes(normalized),
+      );
     });
   }, [items, libraryView, query]);
   visibleItemsRef.current = visibleItems;

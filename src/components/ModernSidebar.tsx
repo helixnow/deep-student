@@ -321,6 +321,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
     listFailure,
     pageFailed,
     commitRemoval,
+    exportSession,
     findReplacement,
     setSessions: setRecentSessions,
     setGroups: setRecentGroups,
@@ -1103,6 +1104,7 @@ const ModernSidebarImpl: React.FC<ModernSidebarProps> = ({
       if (session) void handleRecentSessionPinToggle(session);
     },
     archive: handleRecentSessionArchive,
+    exportSession,
     setArchiveConfirmation: setConfirmingArchiveSessionId,
     clearArchiveConfirmation: (sessionId) => {
       setConfirmingArchiveSessionId((current) => current === sessionId ? null : current);

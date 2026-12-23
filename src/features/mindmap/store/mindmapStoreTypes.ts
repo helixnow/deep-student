@@ -562,7 +562,7 @@ export interface MindMapStoreState {
   search: (query: string, options?: SearchOptions) => void;
   nextSearchResult: () => void;
   prevSearchResult: () => void;
-  clearSearch: () => void;
+  clearSearch: (options?: { keepLocation?: boolean }) => void;
   expandToNode: (
     nodeId: string,
     options?: {

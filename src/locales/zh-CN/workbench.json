@@ -282,7 +282,7 @@
     "rhythmAutomationDetail": "运行 {{running}} · 失败 {{failed}} · 启用 {{enabled}}",
     "rhythmTasks": "任务入口",
     "rhythmTasksDetail": "{{count}} 个制卡任务",
-    "rhythmMistakes": "今日到期错题",
+    "rhythmMistakes": "今日到期题目",
     "rhythmMistakesDetail": "{{count}} 道待复习",
     "rhythmNotes": "待复习笔记",
     "rhythmNotesDetail": "{{count}} 篇",
@@ -870,7 +870,7 @@
       },
       "briefing": {
         "title": "AI 学习简报",
-        "desc": "今天到期的卡片、错题、笔记与待办，点哪项进哪项。"
+        "desc": "今天到期的卡片、题目、笔记与待办，点哪项进哪项。"
       }
     },
     "shortcuts": {
@@ -1524,6 +1524,7 @@
     "tooManyMatches": "匹配过多，仅统计前 {{limit}} 处",
     "highlightUnsupported": "当前环境不支持高亮标注，仍可用 Enter 在匹配间跳转",
     "printUnsupported": "该文件类型不支持在预览内打印，可使用系统应用打开后打印",
+    "searchFailed": "查找失败",
     "searchUnavailable": "该文件类型不支持文本搜索",
     "moreActions": "更多操作",
     "closeSearch": "关闭搜索",
@@ -1604,7 +1605,7 @@
     "deepReadingMap": "对照阅读",
     "deepReadingMapHint": "左栏看教材或课程，右栏同步整理导图",
     "noteCocreation": "边看边记",
-    "noteCocreationHint": "左栏记笔记，右栏随时问 AI",
+    "noteCocreationHint": "左栏记笔记，右栏保留当前音视频或与 AI 对话",
     "practiceCorrection": "练习复盘",
     "practiceCorrectionHint": "左栏刷闪卡或做题，右栏复盘错题",
     "freeformDesktop": "自由窗口",

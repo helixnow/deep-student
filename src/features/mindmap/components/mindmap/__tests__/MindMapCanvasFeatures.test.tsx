@@ -40,6 +40,7 @@ import {
   useCanvasEditAutoZoom,
   useCanvasSpotlightCamera,
   CanvasBottomControls,
+  CanvasTopBanners,
 } from '../CanvasBottomControls';
 import { darkTheme, defaultTheme } from '../../../styles/themes';
 import { readFileSync } from 'node:fs';
@@ -196,6 +197,21 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
   });
 
   describe('2. Drag child drop appends to end (useCanvasNodeDrag)', () => {
+    it('announces the target and distinguishes reparenting from sibling reordering outside the zoom layer', () => {
+      const props = {
+        dropTarget: createSampleTree().children[0],
+        breadcrumbPath: [], associatingFromId: null, isCoarsePointer: false,
+        onSetViewRootId: vi.fn(), onClearAssociationMode: vi.fn(),
+      };
+      const { getByRole, rerender } = render(<CanvasTopBanners {...props} dropMode="child" />);
+      expect(getByRole('status')).toHaveTextContent('canvas.dropChild');
+      expect(getByRole('status')).toHaveTextContent('Branch 1');
+      rerender(<CanvasTopBanners {...props} dropMode="sibling-before" />);
+      expect(getByRole('status')).toHaveTextContent('canvas.dropBefore');
+      rerender(<CanvasTopBanners {...props} dropMode="sibling-after" />);
+      expect(getByRole('status')).toHaveTextContent('canvas.dropAfter');
+    });
+
     it('resolves child append index to target.children.length', () => {
       const root = createSampleTree();
       expect(resolveChildAppendIndex(root, 'b1')).toBe(2);

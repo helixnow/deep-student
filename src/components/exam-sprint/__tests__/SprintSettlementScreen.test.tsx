@@ -127,7 +127,8 @@ describe('SprintSettlementScreen', () => {
       expect(el.className).toContain('tabular-nums');
     }
 
-    expect(container.textContent).toContain('闪卡 18 · 错题 6 · 导图节点 4');
+    expect(container.textContent).toContain('闪卡 18 · 题库 6 · 导图节点 4');
+    expect(container.textContent).not.toContain('错题 6');
     expect(container.textContent).toContain('含 3 道 AI 变式');
     expect(container.textContent).toContain('一次通过 24 / 28');
     expect(screen.getByTestId('settlement-encouragement').textContent).toBe(

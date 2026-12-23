@@ -13,6 +13,8 @@ export interface QuestionCompletionStats {
 
 export interface QuestionCompletionCardProps {
   stats: QuestionCompletionStats;
+  recorded?: boolean;
+  awaitingGrade?: boolean;
   onRestart: () => void;
   onDismiss: () => void;
 }
@@ -20,6 +22,8 @@ export interface QuestionCompletionCardProps {
 /** 完成庆祝（内联卡片，随内容滚动，不使用遮罩层） */
 export const QuestionCompletionCard: React.FC<QuestionCompletionCardProps> = ({
   stats,
+  recorded,
+  awaitingGrade,
   onRestart,
   onDismiss,
 }) => {
@@ -39,7 +43,7 @@ export const QuestionCompletionCard: React.FC<QuestionCompletionCardProps> = ({
           {t('editor.congratulations')}
           <Confetti size={16} className="text-warning" />
         </h2>
-        <p className="text-muted-foreground mt-1">{t('editor.completedMessage')}</p>
+        <p role="status" className="text-muted-foreground mt-1">{t(recorded ? 'batch.drillComplete' : 'editor.completedMessage')}</p>
       </div>
       <div className="grid grid-cols-3 gap-2 py-2">
         <div className="p-2 rounded-md bg-muted/50">
@@ -47,7 +51,7 @@ export const QuestionCompletionCard: React.FC<QuestionCompletionCardProps> = ({
           <div className="text-xs text-muted-foreground">{t('editor.answeredCount')}</div>
         </div>
         <div className="p-2 rounded-md bg-success/10">
-          <div className="text-lg font-semibold text-success">{correctRate}%</div>
+          <div className="text-lg font-semibold text-success">{awaitingGrade ? t('batch.result.needs_review') : `${correctRate}%`}</div>
           <div className="text-xs text-success">{t('editor.correctRate')}</div>
         </div>
         <div className="p-2 rounded-md bg-primary/10">

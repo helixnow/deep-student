@@ -37,6 +37,14 @@ describe('file preview selection metadata', () => {
     expect(getPreviewSelectionMetadata(root)).toEqual({ selectedText: 'Two', locator: 'slide:2' });
   });
 
+  it('preserves the root and subscript when attaching an excerpt from Word', () => {
+    const root = document.createElement('div');
+    root.innerHTML = '<section class="docx-preview"><p><math><msqrt><msub><mi>x</mi><mn>1</mn></msub></msqrt></math></p></section>';
+    document.body.appendChild(root);
+    selectText(root.querySelector('mi')!.firstChild as Text);
+    expect(getPreviewSelectionMetadata(root)).toEqual({ selectedText: '$\\sqrt{x_{1}}$', locator: 'section:1' });
+  });
+
   it('builds a line locator for plain text', () => {
     const root = document.createElement('div');
     const pre = document.createElement('pre');

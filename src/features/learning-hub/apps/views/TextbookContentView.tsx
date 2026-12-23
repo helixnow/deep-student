@@ -80,6 +80,7 @@ const LoadingSpinner: React.FC = () => {
 const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   node,
   isActive = true,
+  isVisible = isActive,
   readOnly = false,
   onSaveStateChange,
   focusScopeId,
@@ -160,12 +161,12 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     setPreviewType(contextPreviewType);
   }, [isDocx, isPptx, isText, isXlsx, resolvedPreviewType, setPreviewType]);
 
-  // 首次激活前不拉取 PDF，激活之后隐藏窗口仅暂停画布，保留视口和编辑状态。
-  const [wasActive, setWasActive] = useState(isActive);
+  // 对照阅读中两侧都可见。只在隐藏后暂停画布，保留同一份教材的视口。
+  const [visibleBookId, setVisibleBookId] = useState(isVisible ? node.id : null);
   useEffect(() => {
-    if (isActive) setWasActive(true);
-  }, [isActive]);
-  const loadPdf = isPdf && (isActive || wasActive);
+    if (isVisible) setVisibleBookId(node.id);
+  }, [isVisible, node.id]);
+  const loadPdf = isPdf && (isVisible || visibleBookId === node.id);
 
   // 只在支持流式协议的平台校验原始路径。导入副本的查找、探测和字节回退
   // 由 usePdfLoader 统一执行，避免并发探测和在校验前就把失效路径交给 PDF.js。
@@ -612,6 +613,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
     <RichDocumentPreview
       resourceType="textbook"
       isActive={isActive}
+      isVisible={isVisible}
       readOnly={readOnly}
       focusScopeId={focusScopeId}
       onSaveStateChange={onSaveStateChange}
@@ -741,7 +743,7 @@ const TextbookContentViewInner: React.FC<ContentViewProps> = ({
   return (
     <TextbookPdfViewer
       focusScopeId={focusScopeId}
-      isActive={isActive}
+      isActive={isVisible}
       file={pdfFile}
       filePath={effectiveFilePath || ''}
       fileName={node.name}

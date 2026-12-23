@@ -57,7 +57,7 @@ import {
   markInteraction,
   timeInteractionPhase,
 } from '../core/interactionTrace';
-import { useWorkbenchWindowPointer } from './window-shell/workbenchPointerAdapter';
+import { getWorkbenchDesktopOffset, useWorkbenchWindowPointer } from './window-shell/workbenchPointerAdapter';
 import { appRegistry } from '../core/appRegistry';
 import {
   lockWorkbenchCursor,
@@ -133,7 +133,7 @@ export interface WindowShellPointerArgs {
   onDragStateChange?: (dragging: boolean) => void;
   /**
    * move 越过启动阈值时回调（tear-out 还原）。
-   * 传入武装瞬间的视口指针坐标；拖拽 tear-out 路径不播 restore settle。
+   * 传入按下时的视口指针坐标；拖拽 tear-out 路径不播 restore settle。
    */
   onMoveArmed?: (point: { x: number; y: number }) => void;
   /** tear-out 被 Esc / blur 取消时恢复受管态外观 */
@@ -200,7 +200,7 @@ function computeSessionFrame(
   const { startFrame: sf, kind } = session;
 
   if (kind === 'move') {
-    const x = Math.min(Math.max(sf.x + dx, -(sf.w - 80)), Math.max(0, desktop.w - 80));
+    const x = Math.min(Math.max(sf.x + dx, Math.min(0, MOVE_KEEP_VISIBLE_X - sf.w)), Math.max(0, desktop.w - MOVE_KEEP_VISIBLE_X));
     const y = Math.min(Math.max(sf.y + dy, 0), Math.max(0, desktop.h - TITLEBAR_HEIGHT));
     return { x, y, w: sf.w, h: sf.h };
   }
@@ -971,9 +971,11 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
       const desktop = store.desktopSize;
       const w = desktop.w > 0 ? Math.min(size.w, Math.max(minSize.w, desktop.w)) : size.w;
       const h = desktop.h > 0 ? Math.min(size.h, Math.max(minSize.h, desktop.h)) : size.h;
-      const parentRect = rootRef.current?.parentElement?.getBoundingClientRect();
-      const pointerDesktopX = clientX - (parentRect?.left ?? 0);
-      const pointerDesktopY = clientY - (parentRect?.top ?? 0);
+      // Use the same cached desktop origin as snap testing, without forcing a
+      // layout immediately after changing focus and drag styles.
+      const offset = getWorkbenchDesktopOffset();
+      const pointerDesktopX = clientX - offset.x;
+      const pointerDesktopY = clientY - offset.y;
       const currentFrame = frameRef.current;
       const proportion =
         currentFrame.w > 0
@@ -986,8 +988,8 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
       );
       const rawX = Math.round(pointerDesktopX - proportion * w);
       const rawY = Math.round(pointerDesktopY - grabOffsetY);
-      const minX = MOVE_KEEP_VISIBLE_X - w;
-      const maxX = desktop.w > 0 ? desktop.w - MOVE_KEEP_VISIBLE_X : rawX;
+      const minX = Math.min(0, MOVE_KEEP_VISIBLE_X - w);
+      const maxX = desktop.w > 0 ? Math.max(0, desktop.w - MOVE_KEEP_VISIBLE_X) : rawX;
       const maxY = desktop.h > 0 ? Math.max(0, desktop.h - MOVE_KEEP_VISIBLE_Y) : rawY;
       const newFrame: Frame = {
         x: Math.min(maxX, Math.max(minX, rawX)),
@@ -1455,6 +1457,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
     >
       <WindowTitleBar
         windowId={windowId}
+        clippedLeft={Math.max(0, -frame.x)}
         previewOrigin={previewOrigin}
         appTypeId={win.typeId}
         title={win.title}
@@ -1489,7 +1492,7 @@ const WindowShellImpl: React.FC<WindowShellProps> = ({
           }
         >
           <SelectionTargetSessionProvider value={previewOrigin?.sessionId}>
-            {children ?? <WindowBody windowId={windowId} />}
+            {children ?? <WindowBody windowId={windowId} compact={compact} />}
           </SelectionTargetSessionProvider>
         </ContainerSizeProvider>
       </div>

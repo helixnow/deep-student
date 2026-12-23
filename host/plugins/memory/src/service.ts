@@ -1364,11 +1364,8 @@ export class MemoryServiceImpl extends Service implements MemoryService {
     return content.length === 0 ? null : content;
   }
 
-  /** Rust `refresh_profile_summary` (structured profile from atomic facts, DB only). */
-  refreshProfileSummary(): void {
+  private buildProfileSummary(): string | null {
     const allMemories = this.list(null, 15, 0);
-    if (allMemories.length === 0) return;
-    const systemId = this.ensureSystemFolderId();
     const facts: Array<[string, string]> = [];
     for (const memory of allMemories) {
       if (memory.title.startsWith('__')) continue;
@@ -1383,8 +1380,14 @@ export class MemoryServiceImpl extends Service implements MemoryService {
       const content = getNoteContent(this.deps, this.db, memory.id);
       facts.push([memory.folderPath, content.length > 0 ? content : memory.title]);
     }
-    if (facts.length === 0) return;
-    const profileContent = generateStructuredProfile(facts);
+    return facts.length === 0 ? null : generateStructuredProfile(facts);
+  }
+
+  /** Rust `refresh_profile_summary` (structured profile from atomic facts, DB only). */
+  refreshProfileSummary(): void {
+    const profileContent = this.buildProfileSummary();
+    if (profileContent === null) return;
+    const systemId = this.ensureSystemFolderId();
     const existing = findNoteByTitle(this.db, systemId, PROFILE_NOTE_TITLE);
     if (existing !== undefined) {
       updateNote(this.deps, this.db, existing.id, { content: profileContent });
@@ -1397,10 +1400,19 @@ export class MemoryServiceImpl extends Service implements MemoryService {
   }
 
   getProfile(): MemoryProfileSection[] {
-    if (this._config.getRootFolderId() === null) return [];
+    const rootId = this._config.getRootFolderId();
+    if (rootId === null) return [];
     const summaries = this.listCategorySummaries();
     if (summaries.length > 0) return summaries;
-    const profile = this.getProfileSummary();
+    // Direct edits in Notes bypass maintenance. Only refresh the management
+    // view of a structured system digest. Legacy root notes can also carry
+    // the _system tag, and scoped reads must keep their namespace resolution.
+    const systemId = this.isScopedView ? null : this.findSystemFolderId(rootId);
+    const note = systemId === null ? undefined : findNoteByTitle(this.db, systemId, PROFILE_NOTE_TITLE);
+    const saved = note === undefined ? this.getProfileSummary() : getNoteContent(this.deps, this.db, note.id);
+    const profile = note?.tags.includes('_system') && saved && /^## [^\n]+\n- /u.test(saved)
+      ? this.scoped({ spaceId: null, memoryScope: 'global_only' }).buildProfileSummary()
+      : saved || null;
     return profile === null ? [] : [{ category: '画像', content: profile }];
   }
 

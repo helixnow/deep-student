@@ -44,7 +44,6 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
   const pending = useRef<{ anchor: PdfSemanticAnchor; pulse: boolean } | null>(null);
   const active = useRef<ActiveReveal | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
-  const rafRef = useRef<number | null>(null);
   const seq = useRef(0);
   const idsKey = JSON.stringify(options.resourceIds);
 
@@ -63,8 +62,6 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
     setOverlay(null);
     controllerRef.current?.abort();
     controllerRef.current = null;
-    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    rafRef.current = null;
   }, [finish]);
   const matches = useCallback((anchor: PdfSemanticAnchor) => {
     const { resourceIds } = latest.current;
@@ -124,13 +121,6 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
             finish(key);
             if (isCurrent()) setOverlay(null);
           });
-          rafRef.current = requestAnimationFrame(() => {
-            rafRef.current = null;
-            if (isCurrent()) pageEl.querySelector('.ds-pdf__anchor-pulse')?.scrollIntoView?.({
-              block: 'center',
-              behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
-            });
-          });
         } else if (quote) {
           void import('../quoteFlash').then(async ({ flashQuoteOnPage }) => {
             const root = latest.current.viewportRef.current;
@@ -148,13 +138,34 @@ export function usePdfAnchorReveal(options: PdfRevealOptions) {
   // Clear the previous document's pulse before the next document can paint.
   useLayoutEffect(() => cancel, [options.documentKey, cancel]);
 
-  // A pulse replaced before React commits the overlay never counts as a hit.
-  useEffect(() => {
-    if (overlay && overlay.key === seq.current) {
+  // A virtual row may be replaced between the page wait and the overlay
+  // commit. Recheck on its next React commit while the request is pending.
+  useLayoutEffect(() => {
+    if (!overlay || overlay.key !== seq.current || !active.current) return;
+    const viewport = latest.current.viewportRef.current;
+    const pulse = viewport?.querySelector<HTMLElement>('.ds-pdf__anchor-pulse');
+    if (!viewport || !pulse) return;
+    const alignPulse = () => {
+      if (overlay.key !== seq.current || !active.current) return false;
+      const box = pulse.getBoundingClientRect();
+      if (!viewport.clientWidth || !viewport.clientHeight || !box.width || !box.height) return false;
       finish(overlay.key);
       latest.current.onRevealFeedback?.({ status: 'exact', page: overlay.page, via: 'rect' });
-    }
-  }, [overlay, finish]);
+      pulse.scrollIntoView({
+        block: 'center',
+        inline: box.width > viewport.clientWidth ? 'start' : 'nearest',
+        behavior: 'instant',
+      });
+      return true;
+    };
+    if (alignPulse() || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((_, current) => {
+      if (alignPulse()) current.disconnect();
+    });
+    observer.observe(viewport);
+    observer.observe(pulse);
+    return () => observer.disconnect();
+  });
 
   useEffect(() => {
     const documentKey = options.documentKey;

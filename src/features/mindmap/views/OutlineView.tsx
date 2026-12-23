@@ -1144,7 +1144,7 @@ export const OutlineView = React.forwardRef<OutlineViewHandle, OutlineViewProps>
       });
     });
     return () => cancelAnimationFrame(raf);
-  }, [currentSearchResultId, scrollRowIntoViewById]);
+  }, [currentSearchResultId, searchFilterMode, scrollRowIntoViewById]);
 
   // 引用回链定位
   const handledLocateNonceRef = useRef(0);

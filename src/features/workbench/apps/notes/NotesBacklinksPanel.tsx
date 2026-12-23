@@ -30,6 +30,10 @@ import {
   type UnlinkedMention,
 } from '@/features/notes/unlinkedMentions';
 import { publishNotesFindQuery, type NotesFindMatch } from '@/events/notesFindQuery';
+import { requestBlockLinkOpen } from '@/events/notesBlockLink';
+import { blockIdFromHeading } from '../../../../../contracts/note-block-link';
+import { extractContextSnippet, type ContextSnippet } from '@/shared/notes/backlinkSnippet';
+export { extractContextSnippet, type ContextSnippet } from '@/shared/notes/backlinkSnippet';
 import { noteOccurrenceMatch, outgoingByStart } from '@/shared/notes/wikilinkLocations';
 import { isAutocompleteNoteId } from '@/shared/notes/wikilinkPaths';
 import { publishNotesHeadingTarget } from '@/features/notes/headingTargetBridge';
@@ -219,96 +223,6 @@ export function useRequestedPanelTab(
     }
   }, []);
   return [activeTab, switchTab] as const;
-}
-
-export interface ContextSnippet {
-  before: string;
-  match: string;
-  after: string;
-  truncatedStart: boolean;
-  truncatedEnd: boolean;
-}
-
-// Summaries are plain text, never an HTML or math-rendering surface. Preserve
-// simple expressions; omit complex TeX rather than guessing its meaning.
-const mathText: Readonly<Record<string, string>> = {
-  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', theta: 'θ', lambda: 'λ', pi: 'π',
-  sigma: 'σ', mu: 'μ', omega: 'ω', times: '×', cdot: '·', pm: '±', infty: '∞',
-  leq: '≤', geq: '≥', neq: '≠', in: '∈', to: '→', approx: '≈',
-};
-
-function summarizeMath(formula: string): string {
-  const text = formula.trim()
-    .replace(/\\(?:boldsymbol|mathbf|mathrm|mathit|text)\{([^{}]*)\}/g, '$1')
-    .replace(/\\([A-Za-z]+)/g, (original: string, command: string) => (
-      Object.hasOwn(mathText, command) ? mathText[command] : original
-    ));
-  return /[\\{}]/.test(text) || text.length > 48 ? '…' : text;
-}
-
-function cleanSnippetContext(
-  raw: string,
-  resolveTarget?: (target: string) => string | undefined,
-): string {
-  return raw
-    .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/\$\$([\s\S]+?)\$\$/g, (_, formula: string) => summarizeMath(formula))
-    .replace(/(?<!\\)\$(?!\s)([^$\n]*?\S)\$(?!\d)/g, (_, formula: string) => summarizeMath(formula))
-    .replace(/^[ \t]*(?:>[ \t]*)*(?:[-+*][ \t]+|\d+[.)][ \t]+)?\[[ xX]\][ \t]+/gm, ' ')
-    .replace(/^\s*(?:>{1,3}\s+|[-+*]\s+|\d+[.)]\s+)/gm, ' ')
-    .replace(/!?(?:\[([^\]\n]*)\])\((?:https?:\/\/|attachment:)[^)\n]*\)/gi, '$1')
-    .replace(/(\*\*|__|~~|==)(?!\s)([^\n]*?\S)\1/g, '$2')
-    .replace(/\*\*|`+/g, '')
-    .replace(/(?:^|\n)\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*)?(?=\n|$)/g, ' ')
-    .replace(/\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?/g, ' ')
-    .replace(/(?:^|\n)\s*#{1,6}\s+/g, ' ')
-    .replace(/\[([^\]\n]+)\]\(note:\/\/([^)\s]+)\)/g, (_, label: string, noteId: string) => (
-      label.trim() || resolveTarget?.(noteId.trim()) || noteId.trim()
-    ))
-    .replace(/\[\[([^\]\n]+)\]\]/g, (full: string, inner: string) => {
-      const pipeIdx = inner.indexOf('|');
-      const rawTarget = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).trim();
-      const alias = pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() : '';
-      if (alias) return alias;
-      const hashIdx = rawTarget.indexOf('#');
-      const baseTarget = (hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget).trim();
-      const heading = hashIdx >= 0 ? rawTarget.slice(hashIdx + 1).trim() : '';
-      if (!baseTarget) return full;
-      const resolved = resolveTarget?.(baseTarget);
-      if (resolved) {
-        return heading ? `${resolved}#${heading}` : resolved;
-      }
-      return rawTarget;
-    })
-    .replace(/\s*\|\s*/g, ' ')
-    .replace(/\s+/g, ' ');
-}
-
-/** Extract ~radius chars around a wiki-link occurrence for backlink context. */
-export function extractContextSnippet(
-  content: string,
-  start: number,
-  end: number,
-  radius: number,
-  resolveTarget?: (target: string) => string | undefined,
-  beforeRadius = radius,
-): ContextSnippet | null {
-  if (!content || start < 0 || end <= start || start >= content.length) return null;
-  const safeEnd = Math.min(end, content.length);
-  // A short bounded lookaround avoids slicing a URL, formula, or wiki link
-  // in half. Only shorten display text; navigation keeps raw source offsets.
-  const lookaround = 160;
-  const sliceStart = Math.max(0, start - beforeRadius - lookaround);
-  const sliceEnd = Math.min(content.length, safeEnd + radius + lookaround);
-  const before = Array.from(cleanSnippetContext(content.slice(sliceStart, start), resolveTarget));
-  const after = Array.from(cleanSnippetContext(content.slice(safeEnd, sliceEnd), resolveTarget));
-  return {
-    before: before.slice(Math.max(0, before.length - beforeRadius)).join(''),
-    match: content.slice(start, safeEnd),
-    after: after.slice(0, radius).join(''),
-    truncatedStart: sliceStart > 0 || before.length > beforeRadius,
-    truncatedEnd: sliceEnd < content.length || after.length > radius,
-  };
 }
 
 function compareNoteIds(left: DstuNode, right: DstuNode): number {
@@ -577,13 +491,13 @@ const ContextSnippetView: React.FC<{ snippet: ContextSnippet; matchDisplay?: str
   snippet,
   matchDisplay,
 }) => (
-  <p className="notes-backlinks-panel-context">
+  <span className="notes-backlinks-panel-context">
     {snippet.truncatedStart && <span className="notes-backlinks-panel-context-ellipsis">…</span>}
     <span>{snippet.before}</span>
     <mark className="notes-backlinks-panel-context-mark">{matchDisplay ?? snippet.match}</mark>
     <span>{snippet.after}</span>
     {snippet.truncatedEnd && <span className="notes-backlinks-panel-context-ellipsis">…</span>}
-  </p>
+  </span>
 );
 
 const LinkedNoteRow: React.FC<{
@@ -606,7 +520,8 @@ const LinkedNoteRow: React.FC<{
   const descriptionId = useId();
   const displayTitle = relationshipDisplayTitle(relationship, resource, direction);
   const folder = resource.path.split('/').filter(Boolean).slice(0, -1).join('/');
-  const heading = direction === 'outbound' && relationship.link.heading;
+  const heading = direction === 'outbound' && !blockIdFromHeading(relationship.link.heading)
+    && relationship.link.heading;
   const location = [folder, heading && '#' + heading].filter(Boolean).join(' · ');
   const showsAlias = direction === 'outbound'
     && relationship.link.label
@@ -629,17 +544,14 @@ const LinkedNoteRow: React.FC<{
           <span className="notes-backlinks-panel-link-title">{displayTitle}</span>
           {showsAlias && <span className="notes-backlinks-panel-link-name">{resource.name}</span>}
           {location && <span className="notes-backlinks-panel-link-name" title={location}>{location}</span>}
-          {contextSnippet && <span className="sr-only">
-            {contextSnippet.before}{wikiLinkDisplayText(relationship.link)}{contextSnippet.after}
-          </span>}
+          {contextSnippet && (
+            <ContextSnippetView
+              snippet={contextSnippet}
+              matchDisplay={wikiLinkDisplayText(relationship.link)}
+            />
+          )}
         </span>
       </button>
-      {contextSnippet && (
-        <ContextSnippetView
-          snippet={contextSnippet}
-          matchDisplay={wikiLinkDisplayText(relationship.link)}
-        />
-      )}
     </li>
   );
 };
@@ -1150,6 +1062,8 @@ export const NotesBacklinksPanel: React.FC<NotesBacklinksPanelProps> = ({
     setOpeningResourceId(resource.id);
     setOpenError(null);
     try {
+      const blockId = blockIdFromHeading(locate?.heading);
+      if (blockId && requestBlockLinkOpen({ noteId: resource.id, blockId })) return;
       await onOpenResource(resource);
       // 定位在打开之后发布：桥接层「发布并保留」，编辑器已挂载走事件、
       // 冷挂载走 pending 消费（与全文搜索定位同一条通道）

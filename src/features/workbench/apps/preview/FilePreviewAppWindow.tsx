@@ -19,6 +19,7 @@ import { useReferenceToChat, type SourceType } from '@/features/learning-hub/use
 import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
 import { selectionAnchor } from '@/dstu/selectionAnchor';
 import type { DstuNode } from '@/dstu/types';
+import { MAX_SEARCH_MATCHES, PreviewSearchContext, type CellSearchResults } from '@/components/shared/PreviewSearchContext';
 import { DsButton } from '@/components/ui/DsButton';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
 import {
@@ -35,6 +36,8 @@ import {
 } from '@/components/ui/app-menu';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { saveResourceToDevice } from '@/features/learning-hub/apps/views/saveResourceToDevice';
+import { wordSelectionText } from '@/features/learning-hub';
+import i18n from '@/i18n';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import type { AppWindowProps } from '../../core/types';
@@ -55,7 +58,6 @@ import {
 } from './previewShellUtils';
 import './FilePreviewAppWindow.css';
 
-const MAX_SEARCH_MATCHES = 2_000;
 const PRINT_CLEANUP_TIMEOUT_MS = 60_000;
 
 const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform ?? '');
@@ -71,6 +73,7 @@ const SUPPORTS_HIGHLIGHT_API =
 
 interface SearchState {
   ranges: Range[];
+  status?: 'loading' | 'failed';
   current: number;
 }
 
@@ -125,7 +128,8 @@ export function getPreviewSelectionMetadata(root: HTMLElement): PreviewSelection
   const section = startElement?.closest('section.docx-preview, section.docx');
   if (section?.parentElement) {
     const sections = Array.from(section.parentElement.querySelectorAll(':scope > section'));
-    return { selectedText, locator: `section:${Math.max(1, sections.indexOf(section) + 1)}` };
+    const { text } = wordSelectionText(range, selectedText, i18n.t('learningHub:officeSelection.formulaUnavailable'));
+    return { selectedText: text, locator: `section:${Math.max(1, sections.indexOf(section) + 1)}` };
   }
 
   const pre = startElement?.closest('pre');
@@ -224,26 +228,45 @@ export function findTextRanges(root: HTMLElement, query: string): Range[] {
   const pattern = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
 
   const ranges: Range[] = [];
+  const office = root.closest('[data-rich-document-preview]');
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const parent = node.parentElement;
       if (!parent || parent.closest('[data-file-preview-toolbar]')) return NodeFilter.FILTER_REJECT;
       if (parent.closest('script, style, textarea, input, [aria-hidden="true"]')) return NodeFilter.FILTER_REJECT;
-      return node.textContent?.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+      if (office && !parent.closest('.docx-content-wrapper, .pptx-preview-slide-wrapper')) return NodeFilter.FILTER_REJECT;
+      return node.textContent ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
     },
   });
 
   let node = walker.nextNode();
   while (node && ranges.length < MAX_SEARCH_MATCHES) {
-    const text = node.textContent ?? '';
+    // Inline formatting can split a single word across several Office text runs.
+    const block = office && node.parentElement?.closest('p, li, td, th');
+    const runs = [node];
+    let text = node.textContent ?? '';
+    node = walker.nextNode();
+    while (node && block && node.parentElement?.closest('p, li, td, th') === block) {
+      runs.push(node);
+      text += node.textContent;
+      node = walker.nextNode();
+    }
+    let index = 0;
+    let offset = 0;
+    const advance = (position: number) => {
+      while (index < runs.length - 1 && offset + runs[index].textContent!.length <= position) {
+        offset += runs[index++].textContent!.length;
+      }
+      return runs[index];
+    };
     for (const match of text.matchAll(pattern)) {
       const range = document.createRange();
-      range.setStart(node, match.index);
-      range.setEnd(node, match.index + match[0].length);
+      const end = match.index + match[0].length;
+      range.setStart(advance(match.index), match.index - offset);
+      range.setEnd(advance(end - 1), end - offset);
       ranges.push(range);
       if (ranges.length >= MAX_SEARCH_MATCHES) break;
     }
-    node = walker.nextNode();
   }
   return ranges;
 }
@@ -312,6 +335,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   windowId,
   instanceKey,
   isActive,
+  isVisible = isActive,
   renderThrottleMs = 0,
   onTitleChange,
   requestClose,
@@ -329,6 +353,19 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchState, setSearchState] = useState<SearchState>({ ranges: [], current: 0 });
+  const [cellResults, setCellResults] = useState<CellSearchResults | null>(null);
+  const previewSearch = useMemo(() => {
+    const query = searchOpen ? searchQuery.trim() : '';
+    const match = searchState.ranges[searchState.current]?.startContainer.parentElement;
+    const page = match?.closest('section.docx-preview, section.docx, .pptx-preview-slide-wrapper');
+    const pages = page?.parentElement?.querySelectorAll(
+      ':scope > section.docx-preview, :scope > section.docx, :scope > .pptx-preview-slide-wrapper',
+    );
+    return {
+      query, setCells: setCellResults, sheetName: cellResults?.sheetName,
+      page: page && pages ? { index: Array.from(pages).indexOf(page), count: pages.length } : undefined,
+    };
+  }, [cellResults, searchOpen, searchQuery, searchState]);
   // 通过 ref 读取最新搜索状态，把滚动/高亮副作用留在 setState 之外
   const searchStateRef = useRef<SearchState>(searchState);
   useEffect(() => {
@@ -451,7 +488,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
 
   useEffect(() => {
     clearCssHighlights(highlightNames);
-    if (!searchOpen || !searchQuery.trim() || !previewRootRef.current) {
+    if (cellResults || !searchOpen || !searchQuery.trim() || !previewRootRef.current) {
       setSearchState({ ranges: [], current: 0 });
       return;
     }
@@ -462,19 +499,26 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
     const update = () => {
       if (frame) cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
-        const ranges = findTextRanges(root, searchQuery);
+        // The native Office canvas has no text layer. Wait for the temporary
+        // original-file reader and exclude its controls and loading/error labels.
+        const office = root.querySelector<HTMLElement>('[data-office-search]')
+          ?? root.querySelector<HTMLElement>('[data-rich-document-preview]');
+        const reader = office?.querySelector<HTMLElement>('[role="region"][aria-busy]');
+        if (office && (!reader || reader.getAttribute('aria-busy') === 'true' || reader.querySelector('[role="alert"]'))) {
+          setSearchState({ ranges: [], current: 0, status: reader?.querySelector('[role="alert"]') ? 'failed' : 'loading' });
+          return;
+        }
+        const ranges = findTextRanges(reader ?? root, searchQuery);
         // DOM 变更触发的重扫保留当前命中序号（夹取到新范围内），换关键词才归零
         const current = initialRun
           ? 0
           : Math.min(searchStateRef.current.current, Math.max(0, ranges.length - 1));
         applyCssHighlights(ranges, current, highlightNames);
         setSearchState({ ranges, current });
-        if (initialRun) {
+        if (initialRun && ranges[0]) {
           initialRun = false;
-          if (ranges[0]) {
-            if (!SUPPORTS_HIGHLIGHT_API) selectRangeFallback(ranges[0]);
-            scrollRangeIntoView(ranges[0], root);
-          }
+          if (!SUPPORTS_HIGHLIGHT_API) selectRangeFallback(ranges[0]);
+          scrollRangeIntoView(ranges[0], root);
         }
       });
     };
@@ -482,13 +526,15 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
     const observer = new MutationObserver(update);
     // 只观察内容区：命中计数等工具栏文本变化不应触发全文重扫
     const contentElement = root.querySelector('[data-file-preview-content]') ?? root;
-    observer.observe(contentElement, { childList: true, subtree: true, characterData: true });
+    observer.observe(contentElement, {
+      childList: true, subtree: true, characterData: true, attributeFilter: ['aria-busy'],
+    });
     return () => {
       observer.disconnect();
       if (frame) cancelAnimationFrame(frame);
       clearCssHighlights(highlightNames);
     };
-  }, [highlightNames, searchOpen, searchQuery, node?.id]);
+  }, [highlightNames, searchOpen, searchQuery, node?.id, cellResults]);
 
   useEffect(() => () => {
     clearCssHighlights(highlightNames);
@@ -512,6 +558,10 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
   }, [resourceId]);
 
   const navigateSearch = useCallback((delta: number) => {
+    if (cellResults) {
+      cellResults.navigate(delta);
+      return;
+    }
     const { ranges, current } = searchStateRef.current;
     const total = ranges.length;
     if (!total) return;
@@ -531,7 +581,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
         return;
       }
     }
-  }, [highlightNames]);
+  }, [cellResults, highlightNames]);
 
   const fileFilters = useMemo(() => {
     if (!node) return undefined;
@@ -772,13 +822,14 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
     narrowEmbeddedToolbar && (childOwnsOverflowMenu || canPrint || hasSystemFileMenu);
   const showEmbeddedOverflowMenu =
     !childOwnsOverflowMenu && (collapseEmbeddedActions || hasSystemFileMenu);
-  const truncated = searchState.ranges.length >= MAX_SEARCH_MATCHES;
+  const matchCount = cellResults?.count ?? searchState.ranges.length;
+  const truncated = matchCount >= MAX_SEARCH_MATCHES;
   const hasQuery = Boolean(searchQuery.trim());
-  const countLabel = !hasQuery
-    ? ''
-    : searchState.ranges.length
-      ? `${searchState.current + 1}/${searchState.ranges.length}${truncated ? '+' : ''}`
-      : t('filePreview.noMatches');
+  const countLabel = !hasQuery ? ''
+    : matchCount ? `${(cellResults ?? searchState).current + 1}/${matchCount}${truncated ? '+' : ''}`
+    : !cellResults && searchState.status === 'loading' ? '…'
+    : !cellResults && searchState.status === 'failed' ? t('filePreview.searchFailed')
+    : t('filePreview.noMatches');
   const countHint = truncated
     ? t('filePreview.tooManyMatches', { limit: MAX_SEARCH_MATCHES })
     : !SUPPORTS_HIGHLIGHT_API && hasQuery && searchState.ranges.length
@@ -1029,7 +1080,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
                 iconOnly
                 className="wb-file-preview-search-btn"
                 onClick={() => navigateSearch(-1)}
-                disabled={!searchState.ranges.length}
+                disabled={!matchCount}
                 title={`${t('filePreview.previous')} (Shift+Enter)`}
                 aria-label={t('filePreview.previous')}
               >
@@ -1041,7 +1092,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
                 iconOnly
                 className="wb-file-preview-search-btn"
                 onClick={() => navigateSearch(1)}
-                disabled={!searchState.ranges.length}
+                disabled={!matchCount}
                 title={`${t('filePreview.next')} (Enter)`}
                 aria-label={t('filePreview.next')}
               >
@@ -1118,19 +1169,22 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
         )}
       </div>
       <div className="wb-file-preview-content" data-file-preview-content>
-        <UnifiedAppPanel
-          type="file"
-          resourceId={resourceId}
-          dstuPath={`/${resourceId}`}
-          preferNodeType
-          isActive={isActive}
-          hostWindowId={windowId}
-          focusScopeId={windowId}
-          onNodeLoaded={setNode}
-          onTitleChange={onTitleChange}
-          onClose={requestClose}
-          className="h-full"
-        />
+        <PreviewSearchContext.Provider value={previewSearch}>
+          <UnifiedAppPanel
+            type="file"
+            resourceId={resourceId}
+            dstuPath={`/${resourceId}`}
+            preferNodeType
+            isActive={isActive}
+            isVisible={isVisible}
+            hostWindowId={windowId}
+            focusScopeId={windowId}
+            onNodeLoaded={setNode}
+            onTitleChange={onTitleChange}
+            onClose={requestClose}
+            className="h-full"
+          />
+        </PreviewSearchContext.Provider>
       </div>
     </div>
   );

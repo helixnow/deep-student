@@ -124,9 +124,10 @@ const FrozenPlaceholder: React.FC<{
 
 export interface WindowBodyProps {
   windowId: string;
+  compact?: boolean;
 }
 
-export const WindowBody: React.FC<WindowBodyProps> = ({ windowId }) => {
+export const WindowBody: React.FC<WindowBodyProps> = ({ windowId, compact }) => {
   const { t } = useTranslation('workbench');
   const lifecycle = useWindowLifecycle(windowId);
   const win = useWindowStore((s) => s.windows[windowId]);
@@ -174,7 +175,8 @@ export const WindowBody: React.FC<WindowBodyProps> = ({ windowId }) => {
   const def = useMemo(() => (win ? appRegistry.get(win.typeId) : undefined), [win?.typeId]);
   const { throttleMs } = useWindowRenderHint(windowId);
   const isActive = lifecycle === 'focused';
-  const isVisible = lifecycle === 'focused' || lifecycle === 'visible';
+  // Compact shells hide all but the focused window regardless of desktop geometry.
+  const isVisible = isActive || (!compact && lifecycle === 'visible');
   const hidden = lifecycle === 'background';
   // 仅可见窗需要节流提示；hidden/frozen 已由壳层停绘。
   // hidden 窗另以 isSuspended 显式下传「已停绘」语义：React 树仍全速跑，

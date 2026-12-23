@@ -1,6 +1,9 @@
 import { expect, describe, it, vi } from 'vitest';
 import type { DstuNode } from '@/dstu/types';
 import { bindSearchQuery, pageSummary, searchLocations, selectedLocation, restoredLocationIndex } from '@/dstu/searchLocations';
+import { formatDstuSearchSubtitle } from '@/dstu/searchSubtitle';
+import { noteSearchSource } from '../../../../../contracts/markdown-code';
+import { noteSearchText } from '@/shared/notes/noteSearchText';
 import { receiveLibraryPdfSearch, requestLibraryPdfSearch } from '@/events/libraryPdfSearch';
 import { findLibraryPdfHit } from '@/features/pdf/pdfSearch';
 import { handleFinderKeyDown, type FinderKeyDownContext } from '@/features/learning-hub/sidebar/finderKeyboardShortcuts';
@@ -19,6 +22,34 @@ const pdf = {
 const ready = bindSearchQuery(pdf, ' entropy ');
 
 describe('library location handoff', () => {
+  it('treats spaces after a link as prose while preserving literal code', () => {
+    expect(noteSearchSource('[a](b)    foo\\_bar `x\\_y`\n\n    code\\_file'))
+      .toBe('a    foo_bar `x\\_y`\n\n    code\\_file');
+  });
+
+  it('matches the visible attribution and keeps literal link examples when the host resolved links', () => {
+    const query = 'normal_reading_questions.pdf';
+    const label = `—— 摘自《${query}》第 1 页`;
+    const link = `[${label}](ds-anchor://v1/pdf/file_book?page=1&rect=0,1,2,3&quote=${'abc'.repeat(100)})`;
+    const example = `[示例](ds-anchor://${query})`;
+    const source = link + '\n\n`' + example + '`\n\n~~~\n' + example + '\n~~~';
+    const text = noteSearchSource(source);
+    expect(noteSearchText(source)).toContain(example + '\n\n~~~\n' + example);
+    const entries = text.split('\n').filter(line => line.includes(query)).map(snippet => {
+      const offset = snippet.indexOf(query);
+      return { snippet, offset, before: snippet.slice(0, offset), after: snippet.slice(offset + query.length) };
+    });
+    const note = bindSearchQuery({ ...pdf, path: '/note_book', type: 'note', metadata: {
+      snippet: text, noteLinksProjected: true, searchLocations: entries,
+    } }, query);
+    expect(formatDstuSearchSubtitle(note)).toBe(label);
+    expect(searchLocations(note)).toMatchObject([
+      { snippet: label, match: { before: '—— 摘自《', after: '》第 1 页', rendered: true } },
+      { snippet: example, match: { before: '[示例](ds-anchor://', after: ')' } },
+      { snippet: example, match: { before: '[示例](ds-anchor://', after: ')' } },
+    ]);
+  });
+
   it('retains a selected page, rejects malformed or mismatched hits and never treats stale index notes as live', () => {
     expect(pageSummary(ready)).toBe('p. 8, 63');
     expect(selectedLocation(ready)).toMatchObject({ page: 8 });

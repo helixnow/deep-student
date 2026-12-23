@@ -244,7 +244,7 @@ export function persistGradingResult(
       `作答记录 ${submissionId} 不属于题目 ${question.id}`));
   }
   const outcome = applySubmissionVerdict(host, conn, question, submission,
-    verdict === 'correct', 'ai', now);
+    verdict === 'correct', 'ai', now, { score, feedback, partial: verdict === 'partial' });
   return { outcome, explanationWritten: false };
 }
 

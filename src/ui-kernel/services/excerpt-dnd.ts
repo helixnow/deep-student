@@ -8,16 +8,21 @@
 import {
   DS_EXCERPT_MIME,
   formatAnchorShortLocator,
+  excerptMarkdownDestination,
   sanitizeExcerptDragPayload,
   type ExcerptDragInput,
   type ExcerptDragPayload,
 } from '../contracts/interop';
 import type { UiDisposer } from '../plugin';
 
+export { excerptMarkdownDestination };
+
 const ACTIVE_DRAG_TTL_MS = 15_000;
 
 export interface ExcerptDropTargetOptions {
   canAccept?: (payload: ExcerptDragPayload | null, event: DragEvent) => boolean;
+  /** Handle excerpts before a nested rich-text editor consumes their text/plain fallback. */
+  capture?: boolean;
 }
 
 export interface UiExcerptDndHandle {
@@ -88,11 +93,11 @@ export function buildMarkdownExcerptCitation(payload: ExcerptDragPayload): strin
 
   const bodySource = (payload.text || rawLabel).trim();
   const quotedLines = bodySource
-    .split('\n')
+    .split(/\r?\n/)
     .map((line) => (line ? `> ${line}` : '>'))
     .join('\n');
 
-  return `${quotedLines}\n> \u2014 [${label}](${payload.anchorUri})`;
+  return `${quotedLines}\n> \u2014 [${label}](${excerptMarkdownDestination(payload.anchorUri)})`;
 }
 
 /**
@@ -310,10 +315,11 @@ export class ExcerptDndHub implements UiExcerptDndHandle {
       resetState();
     };
 
-    element.addEventListener('dragenter', onDragEnter);
-    element.addEventListener('dragover', onDragOver);
-    element.addEventListener('dragleave', onDragLeave);
-    element.addEventListener('drop', onDropHandler);
+    const capture = options?.capture === true;
+    element.addEventListener('dragenter', onDragEnter, capture);
+    element.addEventListener('dragover', onDragOver, capture);
+    element.addEventListener('dragleave', onDragLeave, capture);
+    element.addEventListener('drop', onDropHandler, capture);
 
     const win =
       element.ownerDocument?.defaultView ?? (typeof window !== 'undefined' ? window : undefined);
@@ -325,10 +331,10 @@ export class ExcerptDndHub implements UiExcerptDndHandle {
       disposed = true;
       this.activeDisposers.delete(dispose);
       resetState();
-      element.removeEventListener('dragenter', onDragEnter);
-      element.removeEventListener('dragover', onDragOver);
-      element.removeEventListener('dragleave', onDragLeave);
-      element.removeEventListener('drop', onDropHandler);
+      element.removeEventListener('dragenter', onDragEnter, capture);
+      element.removeEventListener('dragover', onDragOver, capture);
+      element.removeEventListener('dragleave', onDragLeave, capture);
+      element.removeEventListener('drop', onDropHandler, capture);
       win?.removeEventListener('dragend', onDragEndOrBlur);
       win?.removeEventListener('blur', onDragEndOrBlur);
     };

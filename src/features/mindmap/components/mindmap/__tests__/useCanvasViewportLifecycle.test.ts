@@ -99,6 +99,23 @@ describe('canvas layout camera', () => {
     expect(fit).toHaveBeenCalledOnce();
   });
 
+  it('does not consume cross-branch focus until the new layout contains the result', () => {
+    vi.useFakeTimers();
+    const { props, rerender } = setup();
+    const next = { ...props, focusedNodeId: 'sibling' };
+    rerender({ ...next, isLayoutComputing: true });
+    act(() => vi.advanceTimersByTime(100));
+    rerender(next);
+    act(() => vi.advanceTimersByTime(100));
+    expect(props.ensureNodeVisible).not.toHaveBeenCalled();
+    expect(props.prevFocusedNodeIdRef.current).toBe('child');
+    const layoutNodes = [...props.layoutNodes, { ...props.layoutNodes[1]!, id: 'sibling' }];
+    rerender({ ...next, layoutNodes, layoutNodeById: new Map(layoutNodes.map(n => [n.id, n])) });
+    act(() => vi.advanceTimersByTime(100));
+    expect(props.ensureNodeVisible).toHaveBeenCalledWith('sibling', 'intersecting');
+    expect(props.prevFocusedNodeIdRef.current).toBe('sibling');
+  });
+
   it('fits a touch branch once its final layout arrives, leaving later panning and exit alone', () => {
     const { props, rerender, fit } = setup();
     const entering = { ...props, touchBranchRootId: 'child', effectiveRootId: 'child' };

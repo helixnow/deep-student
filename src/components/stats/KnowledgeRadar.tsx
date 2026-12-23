@@ -567,6 +567,7 @@ export const KnowledgeRadar: React.FC<KnowledgeRadarProps> = ({
             <BookOpen size={16} className="text-muted-foreground" />
             <span className="font-medium text-foreground">{t('knowledgeRadar.details')}</span>
           </div>
+          <p className="mb-2 text-xs text-muted-foreground">{t('knowledgeRadar.countingRule')}</p>
           <div className="space-y-1 max-h-64 overflow-y-auto">
             {knowledgeStats?.current.map((item, index) => (
               <KnowledgeItem

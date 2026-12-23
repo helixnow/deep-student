@@ -1294,6 +1294,7 @@
 }
 
 .ds-highlight-comment {
+  display: block;
   margin-top: 4px;
   padding: 4px 7px;
   border-radius: 5px;
@@ -1313,6 +1314,7 @@
   color: hsl(var(--muted-foreground));
   margin-top: 3px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -2043,6 +2045,15 @@
 .ds-pdf__page-wrapper .react-pdf__Page__textContent span::selection {
   background: hsl(var(--primary) / 0.4);
   color: transparent;
+}
+
+/* Chromium can resolve a release just beyond a line's last glyph to the
+   preceding line. Extend only line ends while dragging. React-PDF clears
+   .selecting before the highlighter measures the actual selection boxes. */
+.ds-pdf-viewer .selecting span[role="presentation"][dir="ltr"]:where(
+  :last-child, :has(+ br), :has(+ div:last-child)
+) {
+  padding-right: 1em;
 }
 
 /* ============================================================================

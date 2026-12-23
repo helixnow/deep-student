@@ -55,7 +55,7 @@ export function createWorkbenchLearningHandlers(
     },
     'review-mistakes': {
       id: 'review-mistakes',
-      get label() { return labels.reviewMistakes ?? fallbackLabel('workbench.dashboard.review_mistakes', '复习错题'); },
+      get label() { return labels.reviewMistakes ?? fallbackLabel('workbench.dashboard.review_mistakes', '复习题库'); },
       riskLevel: 'low',
       handler: async () => {
         openTodayReviewTarget('mistakes');

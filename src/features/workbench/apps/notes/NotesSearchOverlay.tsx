@@ -17,6 +17,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Input } from '@/components/ui/shad/Input';
 import { useImeCompositionGuard } from '@/shared/notes/imeGuard';
 import { noteSearchText } from '@/shared/notes/noteSearchText';
+import { noteQueryForText } from '../../../../../contracts/markdown-code';
 import type { NotesFindMatch } from '@/events/notesFindQuery';
 import {
   BACK_PRIORITY,
@@ -687,7 +688,9 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
     setOpenError(null);
     try {
       const bodyHit = !!match || activeMode === 'full-text' || !quickOpenResults.includes(resource);
-      await onOpenResource(resource, { mode: bodyHit ? 'full-text' : 'quick-open', query: highlightQuery,
+      const query = resource.type === 'note' && typeof resource.metadata?.snippet === 'string'
+        ? noteQueryForText(resource.metadata.snippet, highlightQuery) : highlightQuery;
+      await onOpenResource(resource, { mode: bodyHit ? 'full-text' : 'quick-open', query,
         ...(match && { match }), ...(newTab && { newTab: true }) });
       // A background tab leaves focus in the original editor.
       restoreFocusRef.current = newTab;
@@ -1000,7 +1003,9 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                 const snippet = index >= titleCount
                   ? stripNotesSearchSnippet(resource.metadata?.snippet)
                   : null;
-                const excerpt = searchExcerpt(snippet, highlightQuery);
+                const bodyQuery = resource.type === 'note' && snippet
+                  ? noteQueryForText(snippet, highlightQuery) : highlightQuery;
+                const excerpt = searchExcerpt(snippet, bodyQuery);
                 const canPreview = searchContent && resource.type === 'note' && Boolean(highlightQuery.trim());
                 const previewOpen = canPreview && expandedNote === resource.id;
                 const previewLabel = previewOpen
@@ -1067,7 +1072,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                       </span>
                       {snippet && !previewOpen && (
                         <span className="notes-search-overlay-result-snippet">
-                          {renderHighlightedText(excerpt ? excerpt.before + excerpt.match + excerpt.after : snippet, highlightQuery)}
+                          {renderHighlightedText(excerpt ? excerpt.before + excerpt.match + excerpt.after : snippet, bodyQuery)}
                         </span>
                       )}
                     </span>
@@ -1095,7 +1100,7 @@ export const NotesSearchOverlay: React.FC<NotesSearchOverlayProps> = ({
                       {previewOpen && <NoteMatchPreviews
                         key={JSON.stringify([resource.path, searchScope])}
                         path={resource.path}
-                        query={highlightQuery}
+                        query={bodyQuery}
                         disabled={isOpening}
                         onChoose={(match, newTab) => void openResult(resource, match, newTab)}
                       />}

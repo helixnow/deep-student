@@ -1,5 +1,6 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
+import { isVectorIndexUnavailable, useEmbeddingReadiness } from '@/hooks/useEmbeddingReadiness';
 import { DsButton } from '@/components/ui/DsButton';
 import type { SearchFailure } from '@/hooks/useAbortableDebouncedQuery';
 
@@ -28,5 +29,20 @@ export function SearchFeedback({ failures, loading, shortQuery, onRetry }: Props
         </DsButton>
       )}
     </div>
+  );
+}
+
+/** Readiness describes model configuration, never coverage of a specific PDF. */
+export function LibrarySearchHint({ empty = false }: { empty?: boolean }) {
+  const { t } = useTranslation('learningHub');
+  const readiness = useEmbeddingReadiness();
+  const missing = readiness?.ready === false && !isVectorIndexUnavailable(readiness);
+  if (!empty && !missing) return null;
+  return (
+    <p className={empty
+      ? 'max-w-[340px] text-center text-ui leading-relaxed text-muted-foreground'
+      : 'shrink-0 px-3 py-2 text-xs leading-relaxed text-muted-foreground'}>
+      {t(missing ? 'finder.searchCoverageMissing' : 'finder.searchCoverage')}
+    </p>
   );
 }

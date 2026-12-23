@@ -323,11 +323,7 @@
   background: transparent;
 }
 
-.wb-fc-chip--new {
-  color: hsl(var(--foreground) / 82%);
-}
-
-.wb-fc-chip--learn {
+.wb-fc-chip--due {
   color: hsl(var(--foreground) / 82%);
 }
 

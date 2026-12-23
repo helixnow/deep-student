@@ -229,7 +229,18 @@ describe('PdfAnnotationsPanel academic comments and semantic color tags', () => 
     expect(onSelect).not.toHaveBeenCalled();
   });
 
-  it('exports highlight comments alongside quotes and pdfref:// backlinks', () => {
+  it('locates the source from the comment text, keeping edits behind the pencil', () => {
+    const onSelect = vi.fn();
+    render(<PdfAnnotationsPanel {...props} highlights={SAMPLE_HIGHLIGHTS} onSelectHighlight={onSelect} />);
+    fireEvent.click(screen.getByText(SAMPLE_HIGHLIGHTS[0]!.comment!));
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(SAMPLE_HIGHLIGHTS[0]);
+    expect(screen.queryByRole('textbox')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '编辑批注笔记' }));
+    expect(screen.getByRole('textbox')).toHaveValue(SAMPLE_HIGHLIGHTS[0]!.comment);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it('exports highlight comments alongside quotes and positional backlinks', () => {
     render(
       <PdfAnnotationsPanel
         highlights={SAMPLE_HIGHLIGHTS}
@@ -244,7 +255,7 @@ describe('PdfAnnotationsPanel academic comments and semantic color tags', () => 
     expect(saveAsNoteStart).toHaveBeenCalledTimes(1);
     const payload = saveAsNoteStart.mock.calls[0]![0] as { content: string; title: string };
     expect(payload.title).toBe('《Attention.pdf》批注汇总');
-    expect(payload.content).toContain('**批注：**用自注意力替代循环结构，实现并行训练。');
-    expect(payload.content).toContain('pdfref://tb_attn?page=2');
+    expect(payload.content).toContain('**批注：** 用自注意力替代循环结构，实现并行训练。');
+    expect(payload.content).toContain('ds-anchor://v1/pdf/tb_attn?page=2&rect=');
   });
 });

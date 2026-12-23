@@ -17,7 +17,7 @@
  * iOS 无分发渠道，保持外链提示。
  */
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { isMobilePlatform, isAndroid } from '../utils/platform';
+import { isMobilePlatform, isAndroid, isWebUiShell } from '../utils/platform';
 import { openLink } from '../utils/urlOpener';
 import { showGlobalNotification } from '../components/UnifiedNotification';
 import i18n from '@/i18n';
@@ -349,6 +349,8 @@ export function useAppUpdater(): AppUpdaterController {
 
   /** 检查更新 */
   const checkForUpdate = useCallback(async (silent = false, startup = false): Promise<boolean> => {
+    // WebUI/PWA 也注入移动端或桌面端的壳桥，但浏览器不负责原生安装包更新。
+    if (isWebUiShell()) return false;
     // 移动端：优先从 R2 检查最新版本，回退到 GitHub API
     if (mobile) {
       setState(prev => ({ ...prev, checking: true, error: null, upToDate: false, isStartupCheck: startup }));
@@ -549,6 +551,7 @@ export function useAppUpdater(): AppUpdaterController {
 
   /** 重启应用以应用已安装的更新（macOS/Linux；Windows 由安装器自动完成） */
   const relaunchApp = useCallback(async () => {
+    if (isWebUiShell()) return;
     try {
       const { relaunch } = await import('@tauri-apps/plugin-process');
       await relaunch();
@@ -641,6 +644,7 @@ export function useAppUpdater(): AppUpdaterController {
 
   /** 下载并安装更新 */
   const downloadAndInstall = useCallback(async () => {
+    if (isWebUiShell()) return;
     if (downloadingRef.current) return; // 防止并发下载
 
     if (readShellPlatform()?.kind === 'mobile') {
@@ -743,7 +747,7 @@ export function useAppUpdater(): AppUpdaterController {
   }, [mobile, android, downloadApkAndInstall, relaunchApp, state.info]);
 
   const performUpdateAction = useCallback(async () => {
-    if (!state.available || !state.info) return;
+    if (isWebUiShell() || !state.available || !state.info) return;
 
     if (readShellPlatform()?.kind === 'mobile') {
       await openLink(state.info.apkUrl || GH_RELEASES_PAGE);
@@ -811,7 +815,7 @@ export function useAppUpdater(): AppUpdaterController {
 
   // 启动后延迟静默检查（受频率设置控制）
   useEffect(() => {
-    if (!shouldAutoCheck()) return;
+    if (isWebUiShell() || !shouldAutoCheck()) return;
     const timer = setTimeout(() => {
       // lastCheck 时间在 checkForUpdate 成功时统一记录（含手动检查），
       // 网络失败不延后下次检查。
@@ -823,7 +827,7 @@ export function useAppUpdater(): AppUpdaterController {
   return useMemo(() => ({
     ...state,
     isMobile: mobile,
-    canInstallInApp: readShellPlatform()?.kind !== 'mobile' && mobile && android,
+    canInstallInApp: !isWebUiShell() && readShellPlatform()?.kind !== 'mobile' && mobile && android,
     checkForUpdate,
     downloadAndInstall,
     relaunchApp,

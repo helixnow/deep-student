@@ -1,6 +1,6 @@
 /** Read-only queries scoped to Finder search. */
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import { escapeLikePattern, type IndexSegmentHit } from './resources.ts';
+import { escapeLikePattern, noteBodyLikePattern, type IndexSegmentHit } from './resources.ts';
 
 /** Match placements by note ID. A normal note can share a resource with a memory. */
 export function memorySearchNoteIds(conn: SqlExecutor, noteIds: readonly string[]): Set<string> {
@@ -35,7 +35,7 @@ export function folderNoteBodyHits(conn: SqlExecutor, folderId: string, query: s
      JOIN resources r ON n.resource_id = r.id
      WHERE fi.folder_id = ?1 AND fi.deleted_at IS NULL AND n.deleted_at IS NULL
        AND r.data LIKE ?2 ESCAPE '\\'`,
-    [folderId, `%${escapeLikePattern(query)}%`],
+    [folderId, noteBodyLikePattern(query)],
   );
   return new Set(rows.map(row => row.id));
 }

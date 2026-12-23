@@ -50,7 +50,7 @@ describe('PdfSelectionActions reuses existing capabilities', () => {
   it('uses the shared selection layer rather than a local copy', () => {
     expect(actionsSource).toContain("from '@/shared/selection'");
     expect(actionsSource).toContain('<SelectionToolbar');
-    expect(actionsSource).toContain('useTextSelection(containerRef)');
+    expect(actionsSource).toContain('useTextSelection(containerRef, readDocumentSelection)');
   });
 
   it('wires explain / translate / save-as-note / make-cards / add-to-chat', () => {

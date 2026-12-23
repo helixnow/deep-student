@@ -8,6 +8,7 @@ import {
   restoreLibraryTemplateFields,
   applyReviewCardEdit,
   getReviewCardEditValues,
+  getTemplateEditFields,
   toRenderableReviewCard,
   type EditableReviewCard,
 } from '../reviewCardEditFields';
@@ -28,6 +29,118 @@ function builtinTemplate(id: string): CustomAnkiTemplate {
 }
 
 describe('manual card templates', () => {
+  it('keeps record identifiers and scheduler values out of optional template fields', () => {
+    const template = builtinTemplate('design-architect');
+    const card = { id: 'internal-card-id', front: 'Gravity', back: 'F = ma', difficulty: 5.23, created_at: 'internal-date' };
+    const render = TemplateRenderService.renderCard(card, template);
+    expect(render.front).toContain('Gravity');
+    expect(render.front).not.toContain(card.id);
+    expect(TemplateRenderService.renderCard({ ...card, fields: { ID: 'exercise-3' } }, template).front)
+      .toContain('exercise-3');
+    const custom = { ...template, fields: ['Front', 'Difficulty', 'Created At'], front_template: '{{Front}}|{{Difficulty}}|{{Created At}}' };
+    expect(TemplateRenderService.renderCard(card, custom).front).toBe('Gravity||');
+    expect(TemplateRenderService.renderCard({ ...card, extra_fields: { Difficulty: 'Hard' } }, custom).front)
+      .toBe('Gravity|Hard|');
+  });
+
+  it('keeps missing options and source labels blank instead of rendering a sibling or internal anchor', () => {
+    const template = {
+      ...builtinTemplate('design-footnote'),
+      is_built_in: false,
+      fields: ['Front', 'Back', 'Optionα', 'Optionβ', 'Source Anchor'],
+      front_template: '{{Front}}|{{Optionα}}|{{Optionβ}}',
+      back_template: '{{Back}}{{#Source Anchor}}|{{Source Anchor}}{{/Source Anchor}}',
+    };
+    const card = { front: 'Q', back: 'B', extraFields: { Optionα: 'A', _source_anchor: 'ds-anchor://doc/test' } };
+    expect(getTemplateEditFields(card, template).additional.map(({ value }) => value)).toEqual(['A', '', '']);
+    expect(TemplateRenderService.renderCard(toRenderableReviewCard(card, template), template))
+      .toEqual({ front: 'Q|A|', back: 'B' });
+    const labeled = { ...card, extraFields: { ...card.extraFields, 'Source Anchor': 'Chapter 1' } };
+    expect(TemplateRenderService.renderCard(toRenderableReviewCard(labeled, template), template).back)
+      .toBe('B|Chapter 1');
+  });
+
+  it('does not merge or overwrite declared fields that share a normalized spelling', () => {
+    const template = {
+      ...builtinTemplate('design-footnote'),
+      is_built_in: false,
+      fields: ['Front', 'Back', 'Example_1', 'Example 1', 'ExampleText', 'example_text'],
+      front_template: '{{Front}}|{{Example_1}}|{{Example 1}}',
+      back_template: '{{Back}}|{{ExampleText}}|{{example_text}}',
+    };
+    const sides = { front: '文具', back: 'stationery' };
+    const card = { ...sides, extraFields: { Example_1: 'A', 'Example 1': 'B', ExampleText: 'C', example_text: 'D' } };
+    expect(acceptsManualCard(template, 'basic')).toBe(true);
+    expect(getTemplateEditFields(card, template).additional.map(({ name, value }) => [name, value])).toEqual([
+      ['Example_1', 'A'], ['Example 1', 'B'], ['ExampleText', 'C'], ['example_text', 'D'],
+    ]);
+    const edit = applyReviewCardEdit(card, sides, template, { Example_1: 'NEW', ExampleText: '' });
+    expect(edit.extraFields).toEqual({
+      Front: '文具', Back: 'stationery', Example_1: 'NEW', 'Example 1': 'B', ExampleText: '', example_text: 'D',
+    });
+    const result = { front: '文具|NEW|B', back: 'stationery||D' };
+    expect(TemplateRenderService.renderCard({ fields: edit.extraFields }, template)).toEqual(result);
+    expect(TemplateRenderService.renderCard(toRenderableReviewCard(edit, template), template)).toEqual(result);
+    const partial = { ...sides, extraFields: { Example_1: 'A', example_text: 'D' } };
+    expect(getTemplateEditFields(partial, template).additional.map(({ value }) => value)).toEqual(['A', '', '', 'D']);
+    expect(TemplateRenderService.renderCard(toRenderableReviewCard(partial, template), template))
+      .toEqual({ front: '文具|A|', back: 'stationery||D' });
+  });
+
+  it('reads a legacy spelling only when unambiguous, and never fills an optional hint with the answer', () => {
+    const template = {
+      ...builtinTemplate('design-footnote'),
+      is_built_in: false, fields: ['Front', 'Back', 'Example_1', 'Explanation'],
+      front_template: '{{Front}}|{{Example_1}}{{#Explanation}}提示 {{Explanation}}{{/Explanation}}',
+      back_template: '{{Back}}',
+    };
+    for (const [fields, expected] of [
+      [{ 'Example 1': 'first' }, 'first'],
+      [{ 'Example 1': 'first', Example1: 'second' }, ''],
+      [{ 'Example 1': 'first', Example_1: '' }, ''],
+    ] as const) {
+      const card = { front: '文具', back: 'stationery', extraFields: fields };
+      expect(getTemplateEditFields(card, template).additional[0].value).toBe(expected);
+      const rendered = TemplateRenderService.renderCard(toRenderableReviewCard(card, template), template);
+      expect(rendered).toEqual({ front: '文具|' + expected, back: 'stationery' });
+    }
+  });
+
+  it('keeps preview and review in sync for Chinese fields, including a cleared optional field', () => {
+    const template: CustomAnkiTemplate = {
+      ...builtinTemplate('design-footnote'),
+      is_built_in: false,
+      fields: ['问题', '例句', '答案', '读音', 'Notes', 'Tags', '_deck', 'AnkiCardOrd'],
+      front_template: '{{问题}} {{例句}}',
+      back_template: '{{答案}} {{#读音}}读音 {{读音}}{{/读音}} {{Notes}} {{Tags}}',
+      field_extraction_rules: { 例句: { field_type: 'Text', is_required: true, description: '例句' } },
+    };
+    expect(acceptsManualCard(template, 'basic')).toBe(true);
+    const card = {
+      front: '文具', back: 'stationery', tags: ['单词'], templateId: template.id,
+      extraFields: { _deck: '英语', _source_origin: 'manual', AnkiCardOrd: '0', 读音: '旧读音' },
+    };
+    expect(getTemplateEditFields(card, template).additional.map(({ name }) => name)).toEqual(['例句', '读音', 'Notes']);
+    const edited = applyReviewCardEdit(card, { front: '文具', back: 'stationery' }, template, {
+      例句: 'Buy some ____.', 读音: '', Notes: '名词', _deck: '误改', AnkiCardOrd: '1', 答案: '误改', 其他: '旧模板',
+    });
+    expect(edited.extraFields).toEqual({
+      问题: '文具', 答案: 'stationery', 例句: 'Buy some ____.', 读音: '', Notes: '名词',
+      _deck: '英语', _source_origin: 'manual', AnkiCardOrd: '0',
+    });
+    const preview = restoreLibraryTemplateFields({
+      front: edited.front, back: edited.back, tags: card.tags, images: [], extra_fields: edited.extraFields,
+    }, template);
+    const review = toRenderableReviewCard({ ...card, ...edited }, template);
+    const result = TemplateRenderService.renderCard(review, template);
+    expect(result).toEqual(TemplateRenderService.renderCard(preview, template));
+    expect(result.front).toBe('文具 Buy some ____.');
+    expect(result.back).toContain('stationery');
+    expect(result.back).toContain('名词 单词');
+    expect(result.back).not.toContain('读音');
+    expect(result.back).not.toContain('Buy some');
+  });
+
   it('does not offer cloze or multi-input templates for a two-sided question', () => {
     expect(acceptsManualCard(builtinTemplate('design-exam'), 'basic')).toBe(false);
     expect(acceptsManualCard(builtinTemplate('design-lab'), 'basic')).toBe(false);
@@ -269,6 +382,16 @@ describe('review card template-aware editing', () => {
     expect(after.back).toContain('new answer');
     expect(after.back).toContain('New note');
     expect(after.back).not.toContain('old answer');
+  });
+
+  it('keeps a legacy cloze ordinal case-insensitive without treating private metadata as content', () => {
+    const text = '{{c1::甲}}和{{c2::乙}}';
+    const card = { front: text, back: '', extraFields: { ankiCardOrd: '1', _Header: '内部记录' } };
+    const template = builtinTemplate('design-redaction');
+    expect(getTemplateEditFields(card, template).additional[0]).toMatchObject({ name: 'Header', value: '' });
+    const edit = applyReviewCardEdit(card, { front: text, back: '' }, template, { Header: '单元一' });
+    expect(edit.front).toBe('甲和{{c2::乙}}');
+    expect(edit.extraFields).toMatchObject({ Header: '单元一', _Header: '内部记录', ankiCardOrd: '1' });
   });
 
   it('allows an empty optional Cloze Extra without synthesizing core back content', () => {

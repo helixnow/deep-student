@@ -111,7 +111,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
 
   const items = [
     { key: 'cards', count: today.cards, icon: <Cards size={14} aria-hidden="true" />, label: t('today_center.cards_due', { defaultValue: '到期卡片' }), onClick: () => openTodayReviewTarget('cards') },
-    { key: 'mistakes', count: today.mistakes, icon: <WarningDiamond size={14} aria-hidden="true" />, label: t('today_center.mistakes_due', { defaultValue: '错题复习' }), onClick: () => openTodayReviewTarget('mistakes') },
+    { key: 'mistakes', count: today.mistakes, icon: <WarningDiamond size={14} aria-hidden="true" />, label: t('today_center.mistakes_due', { defaultValue: '题库复习' }), onClick: () => openTodayReviewTarget('mistakes') },
     { key: 'notes', count: today.notes, icon: <Notebook size={14} aria-hidden="true" />, label: t('today_center.notes_due', { defaultValue: '待复习笔记' }), onClick: () => openTodayReviewTarget('notes') },
     { key: 'todos', count: todoDueCount, icon: <ListChecks size={14} aria-hidden="true" />, label: t('today_center.todo_due', { defaultValue: '今日待办' }), onClick: () => openTodayReviewTarget('todos') },
   ].filter((item) => item.count > 0);

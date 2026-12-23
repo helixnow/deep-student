@@ -148,7 +148,7 @@ describe('Cross-Plugin Interop Protocol v1 - ExcerptDndHub & Auto-Excerpt Bus', 
     ).toBeNull();
   });
 
-  it('tracks nested dragenter/dragleave depth, ignores Files and WB_RESOURCE_MIME, delivers payload on drop, and cleans up on plugin disposal', async () => {
+  it.each([false, true])('tracks nested depth, passes through unrelated drops and cleans up (capture=%s)', async capture => {
     kernel = new UiKernel();
     const hostEl = document.createElement('div');
     const childEl = document.createElement('span');
@@ -164,7 +164,7 @@ describe('Cross-Plugin Interop Protocol v1 - ExcerptDndHub & Auto-Excerpt Bus', 
           apply(ctx) {
             ctx.ui.dnd.registerExcerptDropTarget(hostEl, (payload) => {
               dropped.push(payload);
-            });
+            }, { capture });
           },
         }),
       );
@@ -201,6 +201,15 @@ describe('Cross-Plugin Interop Protocol v1 - ExcerptDndHub & Auto-Excerpt Bus', 
       hostEl.dispatchEvent(wbOver);
       expect(wbOver.defaultPrevented).toBe(false);
       expect(hostEl.dataset.dsExcerptDrop).toBe('idle');
+      const onChildDrop = vi.fn();
+      childEl.addEventListener('drop', onChildDrop);
+      for (const data of [filesDt, wbDt, createMockDataTransfer({ presetTypes: ['text/plain'] })]) {
+        const plainDrop = createDragEvent('drop', data);
+        childEl.dispatchEvent(plainDrop);
+        expect(plainDrop.defaultPrevented).toBe(false);
+      }
+      expect(onChildDrop).toHaveBeenCalledTimes(3);
+      expect(dropped).toHaveLength(0);
 
       // 3. Nested dragenter (host -> child) and dragleave (host -> out) depth tracking.
       const enterParent = createDragEvent('dragenter', excerptDt);
@@ -225,7 +234,8 @@ describe('Cross-Plugin Interop Protocol v1 - ExcerptDndHub & Auto-Excerpt Bus', 
       expect(hostEl.dataset.dsExcerptDrop).toBe('over');
 
       const dropEvent = createDragEvent('drop', excerptDt);
-      hostEl.dispatchEvent(dropEvent);
+      childEl.dispatchEvent(dropEvent);
+      expect(onChildDrop).toHaveBeenCalledTimes(capture ? 3 : 4);
       expect(dropEvent.defaultPrevented).toBe(true);
       expect(hostEl.dataset.dsExcerptDrop).toBe('idle');
       expect(dropped).toHaveLength(1);

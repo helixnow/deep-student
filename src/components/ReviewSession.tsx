@@ -66,6 +66,8 @@ import {
   formatNumericAnswer,
 } from '@/components/question-types/structured';
 
+const QuestionHistoryView = React.lazy(() => import('@/components/QuestionHistoryView'));
+
 // ============================================================================
 // 类型定义
 // ============================================================================
@@ -618,6 +620,8 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
     ? `${session.startTime ?? 0}:${session.currentIndex}:${currentQuestion.id}`
     : null;
   const showAnswer = Boolean(currentItemKey && revealedItemKey === currentItemKey);
+  const [historyItemKey, setHistoryItemKey] = useState<string | null>(null);
+  const viewingHistory = showAnswer && historyItemKey === currentItemKey;
   const revealAnswer = useCallback(() => {
     if (currentItemKey) setRevealedItemKey(currentItemKey);
   }, [currentItemKey]);
@@ -826,10 +830,10 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   }, [session.isActive, currentItem, conflictStatus, showAnswer, revealAnswer, handleRate, handleSkip, belongsToOtherExam, isActive, choiceOptions, toggleOption, suggestedQuality]);
 
   useEventRegistry(
-    session.isActive && currentItem && !belongsToOtherExam && isActive !== false
+    session.isActive && currentItem && !viewingHistory && !belongsToOtherExam && isActive !== false
       ? [{ target: 'window', type: 'keydown', listener: handleKeyDown }]
       : [],
-    [session.isActive, currentItem, belongsToOtherExam, isActive, handleKeyDown],
+    [session.isActive, currentItem, viewingHistory, belongsToOtherExam, isActive, handleKeyDown],
   );
 
   const finishSession = useCallback(() => {
@@ -957,6 +961,23 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
   }
 
   const { plan, question } = currentItem;
+
+  if (viewingHistory && question) {
+    return (
+      <div className={cn('relative h-full min-h-0', className)}>
+        <React.Suspense fallback={<p className="p-4">{t('common:loading')}</p>}>
+          <QuestionHistoryView
+            questionId={question.id}
+            open
+            inline
+            isActive={isActive}
+            showJumpToQuestion={false}
+            onOpenChange={() => setHistoryItemKey(null)}
+          />
+        </React.Suspense>
+      </div>
+    );
+  }
 
   // 题型徽章（穷举映射，含 true_false/matching/ordering/numeric 新题型）
   const typeMeta = getReviewQuestionTypeMeta(question?.question_type);
@@ -1186,6 +1207,17 @@ export const ReviewSession: React.FC<ReviewSessionProps> = ({
                 )}
 
                 {/* 解析 */}
+                {question && (
+                  <DsButton
+                    variant="ghost"
+                    size="sm"
+                    className="mb-3 min-h-11 gap-1.5 text-primary"
+                    onClick={() => setHistoryItemKey(currentItemKey)}
+                  >
+                    <Clock size={16} />
+                    {t('review:history.open')}
+                  </DsButton>
+                )}
                 {question?.explanation && (
                   <div>
                     <h3 className="text-xs font-medium text-primary mb-2">

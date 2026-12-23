@@ -139,10 +139,12 @@ function isSelectionRectInVisibleBounds(rect: SelectionRect, container: HTMLElem
   return true;
 }
 
-export function useTextSelection(
-  containerRef: React.RefObject<HTMLElement | null>
-): UseTextSelectionResult {
+export function useTextSelection<T extends { text: string }>(
+  containerRef: React.RefObject<HTMLElement | null>,
+  readSelection?: (range: Range, text: string) => T | undefined,
+): UseTextSelectionResult & { details?: T } {
   const [selectedText, setSelectedText] = useState('');
+  const [details, setDetails] = useState<T>();
   const [selectionRect, setSelectionRect] = useState<SelectionRect | null>(null);
   const [isVisible, setIsVisible] = useState(false);
   const [isScrolling, setIsScrolling] = useState(false);
@@ -198,6 +200,7 @@ export function useTextSelection(
     }
     isVisibleRef.current = false;
     setSelectedText('');
+    setDetails(undefined);
     setSelectionRect(null);
     setIsVisible(false);
     setContextBefore('');
@@ -212,9 +215,10 @@ export function useTextSelection(
     // 每条消息都监听文档事件，只有选区所属的容器需要提取完整文字。
     const range = selection.getRangeAt(0);
     if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) return null;
-    const text = selection.toString().trim();
-    return text.length >= MIN_SELECTION_LENGTH ? { container, range, text } : null;
-  }, [containerRef]);
+    const raw = selection.toString().trim();
+    if (!readSelection && raw.length < MIN_SELECTION_LENGTH) return null;
+    return { container, range, raw };
+  }, [containerRef, readSelection]);
 
   // 评估当前选区并更新工具栏状态
   const evaluateSelection = useCallback(() => {
@@ -233,7 +237,14 @@ export function useTextSelection(
       return;
     }
 
-    const { container, range, text } = current;
+    const { container, range, raw } = current;
+    // A single selected glyph may represent a complete equation in a document.
+    const snapshot = readSelection?.(range, raw);
+    const text = snapshot?.text ?? raw;
+    if (text.length < MIN_SELECTION_LENGTH) {
+      clear();
+      return;
+    }
     const rect = range.getBoundingClientRect();
     const nextRect: SelectionRect = {
       top: rect.top,
@@ -242,16 +253,17 @@ export function useTextSelection(
       height: rect.height,
       bottom: rect.bottom,
     };
-    const ctx = extractContext(container, range, text);
+    const ctx = extractContext(container, range, raw);
     const inVisibleBounds = isSelectionRectInVisibleBounds(nextRect, container, range);
 
     setSelectedText(text);
+    setDetails(snapshot);
     setSelectionRect(nextRect);
     setContextBefore(ctx.before);
     setContextAfter(ctx.after);
     isVisibleRef.current = inVisibleBounds;
     setIsVisible(inVisibleBounds);
-  }, [readContainerSelection, clear]);
+  }, [readContainerSelection, readSelection, clear]);
 
   // 松手后延迟 30ms 评估定位，避开 iOS/Android 选区放大镜退场
   const scheduleReleaseEvaluation = useCallback(() => {
@@ -530,6 +542,7 @@ export function useTextSelection(
 
   return {
     selectedText,
+    details,
     selectionRect,
     isVisible,
     isScrolling,

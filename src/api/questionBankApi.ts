@@ -535,6 +535,8 @@ export interface QuestionBankStats {
   inProgress: number;
   newCount: number;
   correctRate: number;
+  totalAttempts?: number;
+  totalCorrect?: number;
 }
 
 export interface SubmitResult {

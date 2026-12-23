@@ -13,9 +13,19 @@ import { isExportUnsupportedPlatform } from '@/features/learning-hub/utils/expor
 import { markdownToDocxSpec, type DocxTemplate } from './noteDocxSpec';
 
 /** 文件名去掉系统保留字符 */
-export function docxFileName(title: string): string {
-  const safe = title.replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim().slice(0, 80);
-  return `${safe || 'note'}.docx`;
+export function docxFileName(title: string, template: DocxTemplate = 'default'): string {
+  const clean = title.replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim();
+  // Reserve room for the Cornell suffix on filesystems with a 255-byte name limit.
+  const encoder = new TextEncoder();
+  let safe = '';
+  let bytes = 0;
+  let count = 0;
+  for (const char of clean) {
+    bytes += encoder.encode(char).length;
+    if (++count > 80 || bytes > 240) break;
+    safe += char;
+  }
+  return `${safe || 'note'}${template === 'handout' ? '-Cornell' : ''}.docx`;
 }
 
 export function base64ToBytes(b64: string): Uint8Array {
@@ -54,6 +64,7 @@ export async function exportNoteAsDocx(
   template: DocxTemplate,
   windowId?: string,
 ): Promise<boolean> {
+  const status = { replaceKey: `export-docx:${noteId}` };
   const t = i18n.getFixedT(null, 'notes');
   if (isExportUnsupportedPlatform()) {
     showGlobalNotification('warning', t('chrome.export_docx_unsupported'));
@@ -68,9 +79,9 @@ export async function exportNoteAsDocx(
       template,
       date: template === 'handout' ? formatDate(lang) : undefined,
     });
-    showGlobalNotification('info', t('chrome.export_docx_running'));
+    showGlobalNotification('info', t('chrome.export_docx_running'), undefined, status);
     const b64 = await invoke<string>('notes_export_docx', { spec });
-    const fileName = docxFileName(spec.title || title);
+    const fileName = docxFileName(spec.title || title, template);
     const saved = await fileManager.saveBinaryFile({
       data: base64ToBytes(b64),
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -78,12 +89,19 @@ export async function exportNoteAsDocx(
       defaultFileName: fileName,
       filters: [{ name: 'Word', extensions: ['docx'] }],
     });
-    if (saved.canceled) return false;
+    if (saved.canceled) {
+      showGlobalNotification('info', i18n.t('learningHub:contextMenu.exportCanceled'), undefined, status);
+      return false;
+    }
+    if (saved.downloadRequested) {
+      showGlobalNotification('info', i18n.t('common:downloadRequested', { name: fileName }), undefined, status);
+      return true;
+    }
     const shown = saved.path && !/^(content|ph|asset):\/\//i.test(saved.path) ? saved.path : fileName;
-    showGlobalNotification('success', t('chrome.export_docx_done', { path: shown }));
+    showGlobalNotification('success', t('chrome.export_docx_done', { path: shown }), undefined, status);
     return true;
   } catch (error: unknown) {
-    showGlobalNotification('error', getErrorMessage(error), t('chrome.export_docx_failed'));
+    showGlobalNotification('error', getErrorMessage(error), t('chrome.export_docx_failed'), status);
     return false;
   }
 }

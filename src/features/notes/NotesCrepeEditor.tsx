@@ -1,3 +1,4 @@
+import { blockIdFromHeading } from '../../../contracts/note-block-link';
 import { flashNoteBlock } from '@/components/crepe/plugins/blockSelection/locate';
 /**
  * 笔记模块 Crepe 编辑器（基于 @milkdown/crepe 的 Markdown 编辑器）
@@ -575,6 +576,10 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
   // ── 切换笔记 / 只读态复位 ──
   const initialCharSourceRef = useRef('');
   initialCharSourceRef.current = initialContent;
+  // Loading a translation namespace replaces t without changing the note.
+  // It must not reset a search hit delivered while the editor was mounting.
+  const translationRef = useRef(t);
+  translationRef.current = t;
   useEffect(() => {
     const api = editorNoteIdRef.current === noteId ? lifecycleApiRef.current : null;
     const full = api
@@ -617,9 +622,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     templateInsertionRef.current = null;
     pendingTemplatePropsRef.current = null;
     setHostBusy(!!noteId && lockedNotesRef.current.has(noteId));
-    setHostRefreshError(noteId && invalidNotesRef.current.has(noteId) ? t('notes:host.pending_refresh', '笔记等待刷新。') : null);
+    setHostRefreshError(noteId && invalidNotesRef.current.has(noteId) ? translationRef.current('notes:host.pending_refresh', '笔记等待刷新。') : null);
     bumpDocumentRevision();
-  }, [noteId, bumpDocumentRevision, fullViewMaterializedRef, invalidNotesRef, lockedNotesRef, t]);
+  }, [noteId, bumpDocumentRevision, fullViewMaterializedRef, invalidNotesRef, lockedNotesRef]);
 
   useEffect(() => () => {
     if (tocSyncTimerRef.current) {
@@ -1579,7 +1584,9 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   // ── 查找、定位、Wikilink 与拖放监听 ──
   useEffect(() => {
-    if (!isActive || !noteId) return;
+    // A retained tab can activate before IntersectionObserver restores its
+    // command host. Consume the latest pending query when it becomes visible.
+    if (!isActive || !shellInViewport || !noteId) return;
     const showQuery = ({ query, readFirst, match }: NotesFindQuery) => {
       if (sourceModeRef.current) {
         openSourceSearchWithQuery(query);
@@ -1599,7 +1606,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     const pending = consumeNotesFindRequest(noteId);
     if (pending) showQuery(pending);
     return unlisten;
-  }, [activateAuxiliaryBar, isActive, noteId, openSourceSearchWithQuery]);
+  }, [activateAuxiliaryBar, isActive, shellInViewport, noteId, openSourceSearchWithQuery]);
 
   useEffect(() => {
     const container = dropZoneRef.current;
@@ -1631,12 +1638,29 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   useEffect(() => { void refreshWikilinkNotesCache(); }, [noteId]);
 
+  const pulseBlock = useCallback((blockId: string) => {
+    try {
+      const view = editorApi?.getCrepe?.()?.editor.ctx.get(editorViewCtx);
+      if (!view || view.isDestroyed) return;
+      let blockPos = -1;
+      view.state.doc.forEach((node, pos) => { if (node.attrs?.dsBlockId === blockId) blockPos = pos; });
+      if (blockPos >= 0) flashNoteBlock(view, blockPos);
+    } catch { /* The editor can unmount during materialization. */ }
+  }, [editorApi]);
+
   useEffect(() => {
-    if (!editorApi || !noteId) return;
+    if (!editorApi || !noteId || !isActive) return;
     const scroll = async (heading: string) => {
       explicitNavAtRef.current = Date.now();
       try { await (editorApi as FullDocumentSearchApi).materializeFullDocument(); }
       catch (error) { showGlobalNotification('error', getErrorMessage(error)); return; }
+      if (!isActiveRef.current || currentRenderedNoteRef.current !== noteId) return;
+      const blockId = blockIdFromHeading(heading);
+      if (blockId) {
+        if (editorApi.focusBlock?.(blockId)) pulseBlock(blockId);
+        else showGlobalNotification('warning', t('notes:blockIdentity.missing'));
+        return;
+      }
       editorApi.scrollToHeading?.(heading, 0, heading.toLowerCase().trim(), (docHeading) => notesHeadingTargetMatches(docHeading, heading));
     };
     const onHeadingTarget = (event: Event) => {
@@ -1649,7 +1673,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
     const pending = consumeNotesHeadingTarget(noteId);
     if (pending) void scroll(pending);
     return unlisten;
-  }, [editorApi, noteId]);
+  }, [editorApi, isActive, noteId, pulseBlock, t]);
 
   const locateQuote = useCallback(async (quote: string) => {
     if (!editorApi) return;
@@ -1714,15 +1738,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         explicitNavAtRef.current = Date.now();
         return Boolean(editorApi.focusBlock?.(blockId));
       },
-      pulseBlock: (blockId) => {
-        try {
-          const view = editorApi.getCrepe?.()?.editor.ctx.get(editorViewCtx);
-          if (!view || view.isDestroyed) return;
-          let blockPos = -1;
-          view.state.doc.forEach((node, pos) => { if (node.attrs?.dsBlockId === blockId) blockPos = pos; });
-          if (blockPos >= 0) flashNoteBlock(view, blockPos);
-        } catch { /* Ignore pulse failure if view unmounts concurrently. */ }
-      },
+      pulseBlock,
       scrollToHeading: (heading) => {
         explicitNavAtRef.current = Date.now();
         return editorApi.scrollToHeading?.(heading, 0, heading.toLowerCase().trim(), (docHeading) => notesHeadingTargetMatches(docHeading, heading));
@@ -1732,7 +1748,7 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
         scrollViewportRef.current?.scrollTo({ top: 0, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
       },
     });
-  }, [editorApi, noteId, selectionTargetSessionId]);
+  }, [editorApi, noteId, pulseBlock, selectionTargetSessionId]);
 
   useEffect(() => {
     const handleCreateFromWikilink = (event: Event) => {
@@ -1843,7 +1859,13 @@ const NotesCrepeEditorBody: React.FC<NotesCrepeEditorProps> = ({
 
   const handleFindReplaceClose = useCallback(() => {
     setIsFindReplaceOpen(false);
-    if (!isTouchEditingSurface && !findReadFirst) editorApi?.focus();
+    if (isTouchEditingSurface || findReadFirst || !isActiveRef.current) return;
+    // The find bar becomes inert during its exit animation. Restore focus only
+    // if it stayed there or fell back to body, never over a newly focused field.
+    const active = document.activeElement;
+    if (active === document.body || findReplaceContainerRef.current?.contains(active)) {
+      editorApi?.focus();
+    }
   }, [editorApi, findReadFirst, isTouchEditingSurface]);
 
   const { isDragging: isDraggingOver } = useTauriDragAndDrop({

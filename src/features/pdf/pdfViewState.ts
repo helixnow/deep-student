@@ -43,6 +43,8 @@ export interface PdfViewState {
   trimMargins?: boolean;
   /** 最近阅读页码（1-based），用于刷新后瞬时恢复阅读位置 */
   page?: number;
+  /** 视口中心在该页内的相对坐标，随窗口大小及缩放比例重排。 */
+  center?: { x: number; y: number };
 }
 
 const STORAGE_PREFIX = 'pdf-viewstate:';
@@ -82,6 +84,11 @@ export function normalizePdfViewState(raw: unknown): PdfViewState {
   const page = Number(value.page);
   if (Number.isFinite(page) && page >= 1) {
     state.page = Math.floor(page);
+    const center = value.center as Partial<PdfViewState['center']> | undefined;
+    if (typeof center?.x === 'number' && center.x >= 0 && center.x <= 1 &&
+        typeof center.y === 'number' && center.y >= 0 && center.y <= 1) {
+      state.center = { x: center.x, y: center.y };
+    }
   }
   return state;
 }

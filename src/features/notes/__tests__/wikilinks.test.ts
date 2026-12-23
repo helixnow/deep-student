@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { storedNoteLinkRange } from '@/shared/notes/wikilinkLocations';
 
 import {
   createWikiLinkIndex,
@@ -158,6 +159,25 @@ describe('wikilinks', () => {
 
     expect(parseWikiLinks(markdown).map((link) => link.target)).toEqual(['Real', 'StillParsed']);
     expect(parseNoteMentions(markdown).map((link) => link.target)).toEqual(['note_y']);
+  });
+
+  it('skips block examples inside quoted and indented code, and displays escaped file labels', () => {
+    const link = '[normal\\_reading.pdf](ds-block://note/note_target#blk_data)';
+    const prefix = ['    ' + link, '', '> ~~~', '> ' + link, '> ~~~', '', '`inline', link, 'code`', '', '见 '].join('\n');
+    expect(parseNoteLinks(prefix + link)).toEqual([
+      { raw: link, label: 'normal_reading.pdf', target: 'note_target', heading: '^blk_data',
+        start: prefix.length, end: prefix.length + link.length },
+    ]);
+  });
+
+  it('locates a titled block link with an escaped and formatted label at its saved byte position', () => {
+    const link = '[**证据**\\[1\\]](ds-block://note/note_target#blk_data "title")';
+    const prefix = '<!-- ' + link + ' -->\n\n中文📗 ';
+    const range = { start: prefix.length, end: prefix.length + link.length };
+    expect(parseNoteLinks(prefix + link)).toEqual([
+      { ...range, raw: link, label: '证据[1]', target: 'note_target', heading: '^blk_data' },
+    ]);
+    expect(storedNoteLinkRange(prefix + link, new TextEncoder().encode(prefix).length)).toEqual(range);
   });
 
   // B10：note://id#heading 的 hash 段写入 WikiLink.heading，且 id 不再吞掉 #

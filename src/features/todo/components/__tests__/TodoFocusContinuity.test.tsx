@@ -146,6 +146,26 @@ describe('Task focus actions', () => {
 });
 
 describe('Task focus history', () => {
+  it('distinguishes a credited early finish from an interruption and shows the exact time spent', async () => {
+    history.mockResolvedValue([
+      { ...record(a, 65), status: 'completed' },
+      { ...record(a, 13), id: 'interrupted' },
+    ]);
+    render(detail(a));
+    const group = await screen.findByRole('group', { name: 'Focus History' });
+    expect(group).toHaveTextContent('1 completed · 1 min 18s focused');
+    expect(within(group).getByText('1 min 5s')).toBeInTheDocument();
+    expect(within(group).getByText('Finished early · 25 min planned')).toBeInTheDocument();
+    expect(within(group).getByText('Interrupted')).toBeInTheDocument();
+  });
+
+  it('retains hours and seconds when adding several focus sessions', async () => {
+    history.mockResolvedValue([record(a, 3599), { ...record(a, 65), id: 'other' }]);
+    render(detail(a));
+    const group = await screen.findByRole('group', { name: 'Focus History' });
+    expect(group).toHaveTextContent('0 completed · 1 h 1 min 4s focused');
+  });
+
   it('returns focus to the live timer when the history start button disappears', async () => {
     const user = userEvent.setup();
     history.mockResolvedValue([record(a, 17)]);

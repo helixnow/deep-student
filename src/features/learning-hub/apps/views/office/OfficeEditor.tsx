@@ -10,6 +10,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { AppMenu, AppMenuContent, AppMenuItem, AppMenuSeparator, AppMenuTrigger } from '@/components/ui/app-menu';
 import { dispatchTypedEvent } from '@/events/registry';
 import { registerContentDirtyChecker, registerContentSaveHandler } from '@/shared/content/contentDirtyRegistry';
+import { PreviewSearchContext } from '@/components/shared/PreviewSearchContext';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { getErrorMessage } from '@/utils/errorUtils';
 import type { RichDocumentPreviewProps } from '../RichDocumentPreview';
@@ -18,10 +19,16 @@ import { OfficeViewport } from './OfficeViewport';
 import { OfficeParts } from './OfficeParts';
 import { OfficePresentation } from './OfficePresentation';
 import { OfficeSelectionActions } from './OfficeSelectionActions';
-import { officePages } from './officeViewportGeometry';
-import type { OfficeClient, OfficeInfo } from './officeClient';
+import { intersects, officePages, officeRects } from './officeViewportGeometry';
+import type { OfficeClient, OfficeInfo, OfficeRect } from './officeClient';
+import type { CustomSemanticAnchor } from '@/ui-kernel/contracts/interop';
 
-interface Props extends RichDocumentPreviewProps { client: OfficeClient; onFallback: () => void }
+interface Props extends RichDocumentPreviewProps {
+  client: OfficeClient;
+  lightweight: React.ReactNode;
+  onFallback: () => void;
+  onWordTarget?: (anchor: CustomSemanticAnchor) => void;
+}
 
 function sameGeometry(a: OfficeInfo, b: OfficeInfo) {
   return a.width === b.width && a.height === b.height && a.rectangles === b.rectangles &&
@@ -43,10 +50,12 @@ function Tool({ title, onClick, pressed, disabled, children, className = '', but
 }
 
 export default function OfficeEditor({
-  client, base64Content, fileName, resourceId, resourceType = 'file', kind, isActive = true, focusScopeId,
-  onZoomChange, zoomScale, readOnly, onSaveStateChange, onFallback, onDownload, isDownloading,
+  client, base64Content, fileName, resourceId, resourceType = 'file', kind, isActive = true, isVisible = isActive, focusScopeId,
+  onZoomChange, zoomScale, readOnly, onSaveStateChange, onFallback, onDownload, isDownloading, lightweight, onWordTarget,
 }: Props) {
   const { t } = useTranslation('learningHub');
+  const search = React.useContext(PreviewSearchContext);
+  const searching = Boolean(search?.query);
   const [info, setInfo] = useState(client.state.info);
   const [revision, setRevision] = useState(client.state.revision);
   const [saved, setSaved] = useState(revision);
@@ -55,7 +64,8 @@ export default function OfficeEditor({
   });
   const [editing, setEditing] = useState(false);
   const [part, setPart] = useState(kind === 'docx' ? 0 : info.part);
-  const [jump, setJump] = useState<{ part: number }>();
+  const [jump, setJump] = useState<{ part: number; rect?: OfficeRect }>();
+  const selectionRect = useRef<OfficeRect>();
   const [presenting, setPresenting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [copy, setCopy] = useState<{ name: string; id: string }>();
@@ -137,29 +147,66 @@ export default function OfficeEditor({
   const viewFailed = useCallback((error: unknown) => {
     if ((error as Error)?.name !== 'AbortError') setFailure(true);
   }, []);
-  const select = useCallback(async (index: number) => {
+  const select = useCallback(async (index: number, rect?: OfficeRect) => {
     if (index < 0 || index >= pages.length || presenting) return false;
     if (kind === 'docx') {
       setPart(index);
-      setJump({ part: index });
+      setJump({ part: index, rect });
     } else {
       await client.setPart(index);
     }
     return true;
   }, [client, pages.length, kind, presenting]);
   const navigate = useCallback((index: number) => { void select(index).catch(actionFailed); }, [select, actionFailed]);
+  const positionKey = resourceId && `office-reader:${resourceType}:${resourceId}:${kind}`;
+  const restored = useRef(false);
   useEffect(() => {
-    if (!isActive || !sourceId || presenting) return;
+    if (!positionKey || !isVisible || presenting) return;
+    try {
+      if (!restored.current) {
+        restored.current = true;
+        const stored = localStorage.getItem(positionKey);
+        const index = Number(stored);
+        if (stored !== null && Number.isInteger(index) && index >= 0 && index < pages.length && index !== part) {
+          navigate(index);
+          return;
+        }
+      }
+      if (isActive) localStorage.setItem(positionKey, String(part));
+    } catch {
+      // Private browsing can disable local storage.
+    }
+  }, [positionKey, isVisible, isActive, presenting, part, pages.length, navigate]);
+
+  // Keep the live session mounted. Never disturb a draft or native editing selection.
+  // Writer and the original-file reader can paginate differently.
+  const matchPart = kind === 'xlsx'
+    ? info.parts.findIndex(item => item.name === search?.sheetName)
+    : search?.page?.count === pages.length ? search.page.index : -1;
+  useEffect(() => {
+    if (searching && matchPart >= 0 && part !== matchPart && !editable && !copy && !client.dirty) {
+      navigate(matchPart);
+    }
+  }, [client, copy, editable, matchPart, navigate, part, searching]);
+
+  useEffect(() => {
+    if (!isActive || !sourceId || presenting || searching) return;
     return getAppKernel().anchors.registerAnchorRevealHandler('custom', {
       scopeId: focusScopeId,
       canHandle: anchor => anchor.namespace === 'office' && anchor.resourceId === sourceId ? 'exact-focused' : false,
       reveal: (anchor, { signal }) => {
         const match = /^(docx|xlsx|pptx):([1-9]\d*)$/.exec(anchor.locator);
         if (!match || signal?.aborted || match[1] !== kind) return false;
-        return select(Number(match[2]) - 1);
+        if (kind === 'docx' && anchor.params?.paragraph) {
+          if (client.dirty || copy || !onWordTarget) return false;
+          onWordTarget(anchor);
+          onFallback();
+          return true;
+        }
+        return select(Number(match[2]) - 1, officeRects(anchor.params?.rect ?? '')[0]);
       },
     });
-  }, [sourceId, isActive, focusScopeId, kind, select, presenting]);
+  }, [sourceId, isActive, focusScopeId, kind, select, presenting, searching, client, copy, onWordTarget, onFallback]);
 
   const keydown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     // Portalled menus and other panes own their own shortcuts, regardless of pointer position.
@@ -188,8 +235,9 @@ export default function OfficeEditor({
     }} />;
   }
 
-  return (
+  const editor = (
     <div ref={root} onKeyDown={keydown} data-rich-document-preview={kind} data-office-editor={editable ? 'edit' : 'read'}
+      aria-hidden={searching || undefined} style={searching ? { visibility: 'hidden' } : undefined}
       className="@container relative flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
       <div className="flex h-10 max-md:h-12 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border/40 px-1.5 text-muted-foreground [scrollbar-width:thin]"
         role="group" aria-label={t('officeEditor.tools')}>
@@ -220,7 +268,16 @@ export default function OfficeEditor({
         <OfficeSelectionActions format={kind} fileName={sourceName} resourceId={sourceId} part={part}
           partName={kind === 'xlsx' ? info.parts[part]?.name : t(kind === 'docx' ? 'officeEditor.page' : 'officeEditor.slide', { n: part + 1 })}
           selection={selection} version={version} editing={editable} readOnly={readOnly}
-          selectionAfterInput={() => client.selectionAfterInput()}
+          onLightweight={kind === 'docx' && !dirty && !saving && !copy ? onFallback : undefined}
+          selectionAfterInput={async () => {
+            const settled = await client.selectionAfterInput();
+            const rect = selectionRect.current;
+            if (kind !== 'docx' || !rect || !settled.selection) return settled;
+            const index = pages.findIndex(page => intersects(rect, page));
+            if (index < 0) return settled;
+            return { ...settled, part: index, partName: t('officeEditor.page', { n: index + 1 }),
+              params: { rect: [rect.x, rect.y, rect.width, rect.height].join(',') } };
+          }}
           onApply={async (before, after) => {
             if (readOnly || !await client.replaceSelection(version, before, after)) throw new Error(t('officeEditor.changed'));
             setEditing(true);
@@ -273,9 +330,23 @@ export default function OfficeEditor({
           {!client.dirty && <DsButton variant="ghost" onClick={onFallback}>{t('officeEditor.lightweight')}</DsButton>}
         </div>
       ) : (
-        <OfficeViewport client={client} info={info} zoom={zoomScale} part={part} jump={jump} base64Content={base64Content}
+        <OfficeViewport client={client} info={info} zoom={zoomScale} part={part} jump={jump} selectionRect={selectionRect} base64Content={base64Content}
           onPartChange={kind === 'docx' ? setPart : navigate} editing={editable} onError={viewFailed}
           onInputError={actionFailed} onZoomChange={onZoomChange} refresh={revision} />
+      )}
+    </div>
+  );
+
+  return (
+    <div className="relative h-full min-h-0 min-w-0">
+      {editor}
+      {searching && (
+        <div data-office-search="" className="absolute inset-0 flex min-h-0 flex-col bg-background">
+          <p role="status" className="shrink-0 px-3 py-1.5 text-center text-xs leading-5 text-muted-foreground">
+            {t(editable || dirty || copy ? 'officeEditor.findOriginalEdits' : 'officeEditor.findOriginal')}
+          </p>
+          <div className="min-h-0 flex-1">{lightweight}</div>
+        </div>
       )}
     </div>
   );

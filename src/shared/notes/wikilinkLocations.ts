@@ -1,3 +1,5 @@
+import { markdownLinkContext, visibleNoteUnderscores } from '../../../contracts/markdown-code';
+
 /** The note graph stores UTF-8 offsets, while DOM and JS ranges use UTF-16. */
 export function utf8ByteToCharIndex(content: string, byteOffset: number): number {
   if (byteOffset <= 0) return 0;
@@ -30,8 +32,12 @@ export function storedNoteLinkRange(content: string, position: number) {
     return { start, end };
   }
   if (content[start] === '!' || content[start] === '！') start++;
-  const token = /^(?:\[\[[^[\]\r\n]+\]\]|【【[^【】\r\n]+】】|\[[^\]\r\n]+\]\(note:\/\/[^\s)]+\))/.exec(content.slice(start));
-  return token ? { start, end: start + token[0].length } : null;
+  const token = /^(?:\[\[[^[\]\r\n]+\]\]|【【[^【】\r\n]+】】|\[[^\]\r\n]+\]\((?:note|ds-block):\/\/[^\s)]+\)|<ds-block:\/\/[^>\s]+>)/.exec(content.slice(start));
+  if (token) return { start, end: start + token[0].length };
+  // Escaped brackets, nested formatting and optional titles can span multiple lines.
+  if (content[start] !== '[' || !content.includes('ds-block://', start)) return null;
+  const link = markdownLinkContext(content).blockLinks.find(item => item.start === start);
+  return link ? { start, end: link.end } : null;
 }
 
 export interface StoredOutgoingLink {
@@ -66,8 +72,9 @@ export function outgoingByStart(markdown: string, rows: readonly StoredOutgoingL
 /** A saved target's heading belongs to the destination. Locate incoming links in the source by visible text. */
 export function noteOccurrenceMatch(markdown: string, start: number, end: number, query: string) {
   if (end <= start || !query) return undefined;
-  const display = (text: string) => text
-    .replace(/\[([^\]\n]+)\]\(note:\/\/[^)\s]+\)/g, '$1')
+  const display = (text: string) => visibleNoteUnderscores(text)
+    .replace(/<!--\s*ds:block-id=[A-Za-z0-9_-]+\s*-->/g, '')
+    .replace(/\[([^\]\n]+)\]\((?:note|ds-block):\/\/[^)\s]+\)/g, '$1')
     .replace(/\[\[([^\]\n]+)\]\]/g, (_, inner: string) => {
       const separator = inner.indexOf('|');
       return (separator < 0 ? inner : inner.slice(separator + 1)).trim();

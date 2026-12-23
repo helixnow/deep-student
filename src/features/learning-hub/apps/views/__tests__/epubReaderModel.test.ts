@@ -1,6 +1,6 @@
 import JSZip from 'jszip';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { loadEpubBook, markEpubSearchHits, renderEpubChapter, resolveEpubNavigation, searchEpubBook } from '../epubReaderModel';
+import { epubPassageAt, loadEpubBook, markEpubSearchHits, renderEpubChapter, resolveEpubNavigation, searchEpubBook } from '../epubReaderModel';
 
 async function createMinimalEpub(): Promise<string> {
   const zip = new JSZip();
@@ -136,6 +136,21 @@ describe('epubReaderModel', () => {
     expect(rendered.srcDoc).not.toContain('<script');
     expect(rendered.srcDoc).toContain("script-src 'none'");
     expect(rendered.srcDoc).toContain('font-size: 120%');
+  });
+
+  it.each(['12 分钟', '12分钟'])('matches optional Chinese unit spacing and retains original ranges for %s', (term) => {
+    const doc = new DOMParser().parseFromString('<p>12 <em>分钟</em>、12分钟、1 2分钟</p>', 'text/html');
+    const matches = markEpubSearchHits(doc, term, 10);
+    expect(matches.map(hit => hit.map(el => el.textContent).join(''))).toEqual(['12 分钟', '12分钟']);
+  });
+
+  it('selects a linked leaf paragraph without selecting a chapter or combining unrelated numbers', () => {
+    const doc = new DOMParser().parseFromString(
+      '<section><div>12 <a href="#other">分钟</a></div><p>12</p><p>分钟</p></section>', 'text/html',
+    );
+    expect(epubPassageAt(doc.querySelector('a'))?.textContent).toBe('12 分钟');
+    expect(epubPassageAt(doc.querySelector('section'))).toBeNull();
+    expect(markEpubSearchHits(doc, '12分钟', 10)).toHaveLength(1);
   });
 
   it('reports per-chapter match ordinals so hits can be focused in order', async () => {

@@ -15,7 +15,7 @@
     "new": "New",
     "learning": "Learning",
     "reviewing": "Reviewing",
-    "graduated": "Mastered",
+    "graduated": "Graduated",
     "suspended": "Suspended",
     "overdue": "Overdue",
     "difficult": "Difficult"
@@ -24,11 +24,11 @@
   "stats": {
     "dueToday": "Due Today",
     "totalDue": "Total Due",
-    "mastered": "Mastered",
-    "accuracy": "Avg. Accuracy",
+    "mastered": "Graduated",
+    "accuracy": "Review pass rate",
     "overdueHint": "{{count}} overdue",
     "difficultHint": "{{count}} difficult",
-    "ofTotal": "mastery rate",
+    "ofTotal": "graduation rate",
     "totalReviews": " reviews"
   },
 
@@ -42,7 +42,8 @@
   },
 
   "progress": {
-    "label": "Learning Progress"
+    "label": "Spaced review graduation",
+    "explanation": "Graduation requires a long enough review interval. In the question bank, two correct answers can also mark a question as mastered."
   },
 
   "queue": {
@@ -65,7 +66,7 @@
   "empty": {
     "title": "No questions are due right now",
     "description": "More questions may be due later today. Check the review calendar for upcoming reviews.",
-    "masteredChip": "{{count}} mastered",
+    "masteredChip": "{{count}} graduated",
     "viewCalendar": "View review history"
   },
 
@@ -76,6 +77,17 @@
     "weeks": "{{count}}w",
     "months": "{{count}}mo",
     "years": "{{count}}y"
+  },
+
+  "history": {
+    "open": "View previous answers and ratings",
+    "description": "Answers show grades. Reviews show recall ratings. One session can produce both records.",
+    "rating": "Reviews",
+    "interval": "Spaced review",
+    "manual": "Manual rating",
+    "noChoice": "Only a rating was saved. No answer was recorded.",
+    "partial": "Some records could not be loaded. Only available records are shown.",
+    "pending": "Pending"
   },
 
   "session": {
@@ -161,8 +173,8 @@
     "needsPractice": "Needs More Practice",
     "needsPracticeMsg": "No worries — tricky questions take a few short cycles. FSRS has scheduled quick follow-ups to lock them in.",
     "reviewed": "Reviewed",
-    "correct": "Correct",
-    "accuracy": "Accuracy",
+    "correct": "Passed",
+    "accuracy": "Pass rate",
     "time": "Time",
     "scheduleNote": "Reviewed {{count}} questions · FSRS has scheduled each next optimal review",
     "reviewAgain": "Review Again",
@@ -171,11 +183,11 @@
 
   "calendar": {
     "title": "Review Calendar",
-    "subtitle": "Based on reviews stored here. Restore a full backup to move this calendar.",
+    "subtitle": "Local reviews include practice that advances a plan and sprint ratings. Restore a full backup to move this calendar.",
     "today": "Today",
     "totalReviews": "Total Reviews",
     "passed": "Passed",
-    "accuracy": "Accuracy",
+    "accuracy": "Pass rate",
     "history": "Reviews on this device",
     "noData": "No reviews recorded here for this day",
     "emptyHint": "Review plans sync. Use a full backup to transfer the calendar and daily history.",
@@ -225,7 +237,7 @@
     "attemptCount": "{{count}}x",
     "emptyTitle": "Great! No Wrong Answers",
     "emptyDesc": "You've mastered all questions, keep it up!<br/>Try challenging harder questions.",
-    "masteryTip": "Auto-marked as mastered after <highlight>2 correct</highlight> answers in a row",
+    "masteryTip": "Auto-marked as mastered after <highlight>2 correct</highlight> answers",
     "allMistakes": "Mistakes from all sets",
     "myAnswer": "My Answer",
     "correctAnswer": "Correct Answer",
@@ -319,12 +331,12 @@
     "wrong": "You picked {{picked}}, the answer is {{answer}} — suggested: {{rating}}"
   },
   "dueAll": {
-    "title": "Mistake review",
-    "subtitle": "Mistakes due today across all question sets",
-    "loading": "Preparing due mistakes…",
-    "empty": "No mistakes due today",
-    "emptyHint": "Questions you get wrong join the review plan automatically and show up here when due.",
-    "loadFailed": "Couldn't load due mistakes",
+    "title": "Question review",
+    "subtitle": "Questions due today across all question sets",
+    "loading": "Preparing due questions…",
+    "empty": "No questions due today",
+    "emptyHint": "Questions from all review plans appear here when due, including mistakes added automatically.",
+    "loadFailed": "Couldn't load due questions",
     "details": "Show error details",
     "occupied": "A review is in progress in another question set. Finish or leave it first.",
     "unavailable": "Skipped {{count}} unavailable questions",
@@ -377,11 +389,11 @@
       "settleProgress": "Finish sync · {{answered}} answered",
       "newPool": "{{count}} new cards. Unscheduled new cards are not deferred.",
       "noNewSelected": "{{count}} new cards are outside this round.",
-      "newSelection": "Cards include {{due}} due and {{added}} selected new cards. {{excluded}} new cards left out.",
+      "newSelection": "{{due}} cards available for review, including early reviews. {{added}} new cards selected and {{excluded}} left out.",
       "configUnavailable": "Budget unavailable. Start with the existing plan.",
       "roundOnly": "This round only",
       "cards": "Cards",
-      "mistakes": "Mistakes",
+      "mistakes": "Questions",
       "mindmap": "Map nodes",
       "selection": "Selected {{selected}}, due items deferred {{deferred}}",
       "selected": "Selected",
@@ -394,7 +406,7 @@
       "deferredHint": "{{selected}} high-yield items selected; {{count}} deferred",
       "frozenIntake": "Pre-exam buffer · new intake paused",
       "breakdownCards": "Cards {{count}}",
-      "breakdownMistakes": "Mistakes {{count}}",
+      "breakdownMistakes": "Questions {{count}}",
       "breakdownMindmap": "Map Nodes {{count}}"
     },
     "player": {
@@ -416,7 +428,7 @@
       "settlementFailed": "Couldn't confirm your results. Please retry.",
       "retry": "Retry",
       "emptyTitle": "All caught up for today",
-      "emptyHint": "High-priority flashcards, mistakes, and mindmap nodes are up to date.",
+      "emptyHint": "High-priority flashcards, questions, and mindmap nodes are up to date.",
       "emptyScopedHint": "No sprint items are due in this Study Space today. You can sprint due items across all spaces instead.",
       "sprintAllSpacesCta": "Sprint across all spaces",
       "close": "Close",
@@ -424,11 +436,12 @@
       "remainingLessThanMinute": "< 1m left",
       "modality": {
         "fsrs_card": "Flashcard",
-        "mistake_question": "Mistake",
+        "mistake_question": "Question",
         "ai_variant": "AI Variant",
         "mindmap_cloze": "MindMap Cloze"
       },
       "requeuedBadge": "Retry",
+      "questionRetry": "Retry · Last selection kept, this rating schedules review",
       "revealAnswer": "Show Answer",
       "revealAnalysis": "Show Answer & Analysis",
       "checkAnswer": "Check Answer",
@@ -436,7 +449,7 @@
       "revealSourceOpened": "Source revealed in split view",
       "revealSourceFailed": "Could not locate source anchor",
       "variantBadge": "AI Variant · Transfer Check",
-      "compareOriginal": "Compare original mistake",
+      "compareOriginal": "Compare original question",
       "originalAnswerLabel": "Original answer",
       "scratchpadLabel": "Scratchpad (optional)",
       "scratchpadPlaceholder": "Jot down your derivation or answer before checking...",
@@ -453,7 +466,7 @@
         "mindmap": "MindMap",
         "pdf": "PDF",
         "note": "Inline Note",
-        "qbank": "QBank Mistake",
+        "qbank": "Question bank",
         "media": "Media",
         "epub": "EPUB",
         "custom": "Source"
@@ -482,6 +495,8 @@
       "viewingSourceReturn": "Viewing source · Return to Sprint",
       "restoreFullscreen": "Restore full screen",
       "resumedBadge": "Resumed",
+      "outdatedCheckpoint": "This saved sprint lacks the versions needed to grade the remaining questions. Restart to save your existing ratings and load the latest questions.",
+      "restart": "Restart sprint",
       "undoLast": "Undo previous item",
       "stopReading": "Stop reading aloud",
       "readAloud": "Read aloud",
@@ -500,7 +515,12 @@
     "settlement": {
       "eyebrow": "SPRINT ROUND COMPLETE",
       "partial": "SPRINT RESULTS",
-      "unconfirmed": "This round excludes ratings we couldn’t confirm ({{total}}).",
+      "unconfirmed": "This round excludes ratings we couldn’t confirm ({{total}}). Reopen any questions or plans that have changed.",
+      "reviewAnswers": "Review your answers ({{total}})",
+      "attempt": "Attempt {{number}}",
+      "yourChoice": "Your choice",
+      "noSelection": "No selection",
+      "selfRating": "Self-rating · {{rating}}",
       "settling": "Computing readiness gain...",
       "readinessExamLabel": "Predicted Exam Readiness",
       "readinessRollingLabel": "7-Day Retention Forecast",
@@ -509,7 +529,7 @@
       "durationMinutes": "{{minutes}}m",
       "durationUnderOneMinute": "< 1m",
       "metricCompleted": "Items Completed",
-      "completedBreakdown": "Cards {{cards}} · Mistakes {{mistakes}} · Map Nodes {{mindmaps}}",
+      "completedBreakdown": "Cards {{cards}} · Questions {{mistakes}} · Map Nodes {{mindmaps}}",
       "variantsSolvedNote": "Includes {{count}} AI variants",
       "metricFirstPass": "First-rating pass rate",
       "firstPassDetail": "{{passed}} / {{total}} passed",

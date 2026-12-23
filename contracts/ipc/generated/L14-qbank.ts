@@ -860,8 +860,23 @@ export type PracticeAttempt = {
   created_at: string;
   submitted_at: string;
 };
+/** ImmediatePractice */
+export type ImmediatePractice = {
+  id: string;
+  expected_updated_at?: string;
+  expected_materials?: {
+    id: string;
+    version: number;
+  }[];
+  scope_id: string;
+  title: string;
+  question_ids: string[];
+  revision: number;
+  elapsed_seconds: number;
+};
 /** dstu_qbank::qbank_practice::PracticeDraft */
 export type PracticeDraft = {
+  immediate_results?: PracticeResult[];
   id: string;
   scope_id: string;
   paper_id: string | null;
@@ -900,6 +915,7 @@ export type PracticeResult = {
 };
 /** dstu_qbank::qbank_practice::PracticeSummary */
 export type PracticeSummary = {
+  elapsed_seconds?: number;
   id: string;
   title: string;
   mode: string;
@@ -1427,6 +1443,7 @@ export type StartTimedPracticeRequest = {
 };
 /** deep_student_lib::commands::SubmitAnswerRequest */
 export type SubmitAnswerRequest = {
+  immediate_practice?: ImmediatePractice;
   question_id: string;
   user_answer: string;
   is_correct_override?: boolean | null;

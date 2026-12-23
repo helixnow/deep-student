@@ -101,6 +101,23 @@ describe('live focus summaries and keyboard ownership', () => {
     }));
   });
 
+  it('previews the credited time while paused and records only time spent working', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const timer = usePomodoroStore.getState;
+    timer().start();
+    vi.setSystemTime(Date.now() + 65_000);
+    timer().pause();
+    vi.setSystemTime(Date.now() + 120_000);
+    render(app());
+    const hint = screen.getByText('已专注 01:05，提前完成计 1 次');
+    expect(hint).toHaveAttribute('aria-hidden', 'false');
+    fireEvent.click(screen.getByRole('button', { name: /提前完成并记录/ }));
+    await act(async () => { await timer().flushPendingRecords(); });
+    expect(source.record).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      actualDuration: 65, duration: 1500, status: 'completed',
+    }));
+  });
+
   it('refreshes trend, week and hours after persistence without changing the selected day or range', async () => {
     const { container } = render(<PomodoroStatsContent />);
     const radios = screen.getAllByRole('radio');
@@ -110,6 +127,8 @@ describe('live focus summaries and keyboard ownership', () => {
     source.daily.mockResolvedValue(daily(90));
     await act(async () => { window.dispatchEvent(new CustomEvent(POMODORO_RECORD_SAVED_EVENT)); });
     expect(container.querySelector('strong[data-focus-seconds]')).toHaveAttribute('data-focus-seconds', '90');
+    expect(screen.getByText('pomodoro.statsPopover.activeDailyAvg')).toBeInTheDocument();
+    expect(screen.getByText('pomodoro.statsPopover.weekDailyAvg')).toBeInTheDocument();
     expect(radios[2]).toBeChecked();
     expect(screen.getByRole('button', { pressed: true })).toBe(bar);
     expect(source.hours).toHaveBeenCalledTimes(3);

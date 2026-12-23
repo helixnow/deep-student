@@ -6,9 +6,11 @@ import { createMigratedStorage } from './support/storage.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
 import qbank from '../index.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
+// boundary-allow cross-plugin-impl: exercise scheduling through the published reviewPlan service
+import review from '../../review/index.ts';
 import * as practiceService from '../src/practice-service.ts';
 import { runGradingQueue } from '../src/practice-grading-queue.ts';
-import { loadAttempt, persistAttempt } from '../repository/practice.ts';
+import { loadAttempt, loadDraft, persistAttempt } from '../repository/practice.ts';
 // boundary-allow cross-plugin-impl: 测试用 L11 真实 QuestionRepo 注入 qbank 的写入端口
 import { QuestionRepo } from '../../vfs-repos/repository/questions.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
@@ -45,10 +47,10 @@ function pendingGradingLlm() {
   };
 }
 
-async function fixture() {
+async function fixture(withReview = false) {
   const { storage, base } = await createMigratedStorage('qbank-practice-');
   const host = await createTestHost({
-    plugins: [qbank, vfsRepos],
+    plugins: withReview ? [review, vfsRepos, qbank] : [qbank, vfsRepos],
     provide: {
       storage,
       paths: createPaths({ dataDir: base, platform: process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin',
@@ -56,11 +58,11 @@ async function fixture() {
       // 本文件只测提交/重试状态机；批改队列由 practice-grading-queue.test.ts 覆盖。
       llm: pendingGradingLlm(),
       llmStreaming: { singleShotCompletion: () => new Promise<never>(() => undefined) },
-      mastery: {
+      ...(!withReview && { mastery: {
         recordQbankAnswerWithConn: () => ({}),
         recordQbankVerdictCorrectionWithConn: () => ({}),
         syncLearnerProfile: () => undefined,
-      },
+      } }),
     },
   });
   const db = storage.database('vfs');
@@ -96,6 +98,268 @@ async function createPractice(host: Awaited<ReturnType<typeof fixture>>['host'],
 }
 
 describe('qbank_practice.rs', () => {
+  it('rejects stale inline answers after a source edit or another window advancing the clock', async () => {
+    const f = await fixture();
+    try {
+      const create = (label: string) => f.host.invoke<Question>('qbank_create_question', { params: params(label) });
+      const [first, second, third] = [await create('first'), await create('second'), await create('third')];
+      const round = { id: 'clock', scope_id: first.exam_id, title: 'Practice', question_ids: [first.id, second.id, third.id] };
+      const submit = (q: Question, revision: number, elapsed_seconds: number) =>
+        f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', { request: {
+          question_id: q.id, user_answer: 'A',
+          immediate_practice: { ...round, revision, elapsed_seconds, expected_updated_at: q.updated_at },
+        } });
+      await submit(first, 0, 10);
+      await submit(second, 1, 95);
+      await expect(submit(second, 1, 13)).rejects.toThrow();
+      await expect(submit(third, 2, 15)).rejects.toThrow();
+      const changed = await f.host.invoke<Question>('qbank_update_question', {
+        request: { question_id: third.id, params: { content: 'changed', answer: 'B' } },
+      });
+      await expect(submit(third, 2, 99)).rejects.toThrow();
+      expect(await f.host.invoke('qbank_get_practice', { id: round.id, submitted: false }))
+        .toMatchObject({ revision: 2, elapsed_seconds: 95, current_index: 2 });
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(2);
+      expect(await f.host.invoke('qbank_get_question', { questionId: third.id })).toMatchObject({ attempt_count: 0 });
+      expect((await submit(changed, 2, 101)).is_correct).toBe(false);
+      expect(loadAttempt(f.db, round.id)?.elapsed_seconds).toBe(101);
+    } finally { await f.dispose(); }
+  });
+
+  it('shows partial credit for the exact drill submission until a newer answer supersedes it', async () => {
+    const f = await fixture();
+    try {
+      const q = await f.host.invoke<Question>('qbank_create_question', { params: params() });
+      const round = { id: 'partial', scope_id: q.exam_id, title: 'Practice', question_ids: [q.id], revision: 0, elapsed_seconds: 11 };
+      await f.host.invoke('qbank_submit_answer', { request: { question_id: q.id, user_answer: 'B', immediate_practice: round } });
+      await f.host.invoke('qbank_grade_practice_manually', { id: round.id, questionId: q.id, correct: false, score: 55 });
+      expect(await f.host.invoke('qbank_get_question', { questionId: q.id })).toMatchObject({ last_practice_status: 'partial' });
+      expect(await f.host.invoke('qbank_list_questions', { request: { exam_id: q.exam_id } }))
+        .toMatchObject({ questions: [{ last_practice_status: 'partial' }] });
+      await f.host.invoke('qbank_submit_answer', { request: { question_id: q.id, user_answer: 'B' } });
+      expect(await f.host.invoke('qbank_get_question', { questionId: q.id })).not.toHaveProperty('last_practice_status');
+    } finally { await f.dispose(); }
+  });
+
+  it('archives the one-question selection once, including elapsed time and subsequent corrections', async () => {
+    const f = await fixture(true);
+    try {
+      const q = await f.host.invoke<Question>('qbank_create_question', { params: params() });
+      await f.host.invoke('qbank_create_question', { params: params('other tag', { tags: ['other'] }) });
+      const round = { id: 'single', scope_id: q.exam_id, title: 'Arithmetic',
+        question_ids: [q.id], revision: 0, elapsed_seconds: 64 };
+      const submit = () => f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', {
+        request: { question_id: q.id, user_answer: 'B', immediate_practice: round },
+      });
+      const [one, replay] = await Promise.all([submit(), submit()]);
+      expect(replay.submission_id).toBe(one.submission_id);
+      const reopen = () => f.host.invoke<PracticeAttempt>('qbank_get_practice', { id: round.id, submitted: true });
+      expect(await reopen()).toMatchObject({
+        elapsed_seconds: 64, answers: { [q.id]: 'B' },
+        results: [{ status: 'incorrect', submission_id: one.submission_id }],
+      });
+      await f.host.invoke('qbank_submit_answer', { request: {
+        question_id: q.id, user_answer: 'B', regrade_submission_id: one.submission_id, is_correct_override: true,
+      } });
+      expect((await reopen()).results[0]?.status).toBe('correct');
+      expect(await f.host.invoke('qbank_list_practices', { scopeId: q.exam_id, submitted: true }))
+        .toMatchObject([{ mode: 'immediate', question_count: 1, correct_count: 1, elapsed_seconds: 64 }]);
+      expect(f.db.pluck('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(0);
+      expect(f.db.pluck('SELECT COUNT(*) FROM qbank_practice_attempts')).toBe(1);
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(1);
+      expect(await f.host.invoke('qbank_get_question', { questionId: q.id }))
+        .toMatchObject({ attempt_count: 1, correct_count: 1 });
+    } finally { await f.dispose(); }
+  });
+
+  it('allows grading a saved subjective answer without submitting it or queuing an inline grade twice', async () => {
+    const f = await fixture();
+    try {
+      const q = await f.host.invoke<Question>('qbank_create_question', {
+        params: params('Show your work', { question_type: 'essay', options: [] }),
+      });
+      const round = { id: 'written', scope_id: q.exam_id, title: 'Essay',
+        question_ids: [q.id], revision: 0, elapsed_seconds: 8 };
+      const saved = await f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', {
+        request: { question_id: q.id, user_answer: 'My answer', immediate_practice: round },
+      });
+      expect(saved.needs_manual_grading).toBe(true);
+      expect(loadAttempt(f.db, round.id)).toMatchObject({
+        status: 'needs_review', results: [{ status: 'needs_review', score: null, submission_id: saved.submission_id }],
+      });
+      expect(f.db.pluck('SELECT COUNT(*) FROM qbank_practice_jobs')).toBe(0);
+      await f.host.invoke('qbank_grade_practice_manually', { id: round.id, questionId: q.id, correct: true });
+      expect(loadAttempt(f.db, round.id)).toMatchObject({ status: 'completed', results: [{ status: 'correct' }] });
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(1);
+    } finally { await f.dispose(); }
+  });
+
+  it('resumes a partial drill, keeps only the latest answer per question and rejects stale or batch writes', async () => {
+    const f = await fixture();
+    try {
+      const create = (label: string) => f.host.invoke<Question>('qbank_create_question', { params: params(label) });
+      const [q1, q2, other] = [await create('first'), await create('second'), await create('other')];
+      const round = { id: 'drill1', scope_id: q1.exam_id, title: 'Arithmetic', question_ids: [q1.id, q2.id] };
+      const submit = (question: Question, answer: string, revision: number) =>
+        f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', { request: {
+          question_id: question.id, user_answer: answer, immediate_practice: { ...round, revision, elapsed_seconds: 10 + revision },
+        } });
+      await expect(submit(other, 'B', 0)).rejects.toThrow();
+      expect(f.db.pluck('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(0);
+      await submit(q2, 'B', 0);
+      const partial = await f.host.invoke<PracticeDraft>('qbank_get_practice', { id: round.id, submitted: false });
+      expect(partial).toMatchObject({ revision: 1, current_index: 0, elapsed_seconds: 10, answers: { [q2.id]: 'B' },
+        immediate_results: [{ question_id: q2.id, is_correct: false }] });
+      await expect(f.host.invoke('qbank_submit_practice', { id: round.id, revision: 1 })).rejects.toThrow();
+      await expect(submit(q2, 'A', 0)).rejects.toThrow();
+      const retried = await submit(q2, 'A', partial.revision);
+      await expect(submit(q1, 'A', 1)).rejects.toThrow();
+      await submit(q1, 'A', 2);
+      const attempt = await f.host.invoke<PracticeAttempt>('qbank_get_practice', { id: round.id, submitted: true });
+      expect(attempt).toMatchObject({ status: 'completed', elapsed_seconds: 12, answers: { [q1.id]: 'A', [q2.id]: 'A' },
+        results: [{ question_id: q1.id, is_correct: true }, { submission_id: retried.submission_id, is_correct: true }] });
+      expect(f.db.pluck('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(0);
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(3);
+      expect(f.db.pluck('SELECT COUNT(*) FROM qbank_practice_jobs')).toBe(0);
+    } finally { await f.dispose(); }
+  });
+
+  it('finishes a drill after another window deletes the next question, keeping the original order and submissions', async () => {
+    const f = await fixture();
+    try {
+      const create = (label: string) => f.host.invoke<Question>('qbank_create_question', { params: params(label) });
+      const [first, second, third] = [await create('first'), await create('second'), await create('third')];
+      const round = { id: 'removed', scope_id: first.exam_id, title: 'Practice', question_ids: [first.id, second.id, third.id] };
+      const submit = (question: Question, revision: number) =>
+        f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', { request: {
+          question_id: question.id, user_answer: 'A', immediate_practice: { ...round, revision, elapsed_seconds: 10 + revision },
+        } });
+      const one = await submit(first, 0);
+      await f.host.invoke('qbank_delete_question', { questionId: second.id });
+      expect(await f.host.invoke('qbank_get_practice', { id: round.id, submitted: false })).toMatchObject({
+        revision: 1, current_index: 1, questions: [{ id: first.id }, { id: third.id }],
+      });
+      const three = await submit(third, 1);
+      expect(three.updated_stats.total_count).toBe(2);
+      expect(loadAttempt(f.db, round.id)).toMatchObject({
+        status: 'completed', elapsed_seconds: 11, questions: [{ id: first.id }, { id: third.id }],
+        answers: { [first.id]: 'A', [third.id]: 'A' },
+        results: [{ submission_id: one.submission_id }, { submission_id: three.submission_id }],
+      });
+      expect(f.db.pluck('SELECT COUNT(*) FROM qbank_practice_drafts')).toBe(0);
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(2);
+    } finally { await f.dispose(); }
+  });
+
+  it('keeps deleted answered snapshots and only archives a drill explicitly when no live unanswered question remains', async () => {
+    const f = await fixture();
+    try {
+      const create = (label: string) => f.host.invoke<Question>('qbank_create_question', { params: params(label) });
+      const [first, second, third] = [await create('first'), await create('second'), await create('third')];
+      const ids = [first.id, second.id, third.id];
+      const paper = await createPractice(f.host, ids);
+      const round = { id: 'deleted-last', scope_id: first.exam_id, title: 'Practice' };
+      const submit = (question: Question, revision: number, question_ids: string[]) =>
+        f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', { request: {
+          question_id: question.id, user_answer: 'B',
+          immediate_practice: { ...round, revision, question_ids, elapsed_seconds: 10 + revision },
+        } });
+      const finish = (revision: number) => f.host.invoke<PracticeAttempt>('qbank_submit_practice', { id: round.id, revision });
+      const one = await submit(first, 0, ids);
+      await f.host.invoke('qbank_delete_question', { questionId: first.id });
+      const three = await submit(third, 1, [third.id]);
+      expect(loadDraft(f.db, round.id)?.questions.map(q => q.id)).toEqual(ids);
+      await expect(finish(2)).rejects.toThrow();
+      const get = () => f.host.invoke<PracticeDraft>('qbank_get_practice', { id: round.id, submitted: false });
+      expect(await get()).toMatchObject({
+        revision: 2, current_index: 1, questions: [{ id: first.id }, { id: second.id }, { id: third.id }],
+        immediate_results: [{ submission_id: one.submission_id, source_available: false }, { submission_id: three.submission_id }],
+      });
+      await f.host.invoke('qbank_delete_question', { questionId: second.id });
+      expect((await get()).questions.map(q => q.id)).toEqual([first.id, third.id]);
+      await expect(finish(1)).rejects.toThrow();
+      expect(loadAttempt(f.db, round.id)).toBeNull();
+      expect(loadDraft(f.db, round.id)?.questions.map(q => q.id)).toEqual(ids);
+      const attempt = await finish(2);
+      expect(attempt).toMatchObject({
+        status: 'completed', elapsed_seconds: 11, questions: [{ id: first.id, content: 'first' }, { id: third.id }],
+        answers: { [first.id]: 'B', [third.id]: 'B' },
+        results: [{ submission_id: one.submission_id, source_available: false }, { submission_id: three.submission_id }],
+      });
+      expect(await finish(2)).toEqual(attempt);
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(2);
+      expect(f.db.pluck('SELECT COUNT(*) FROM qbank_practice_jobs')).toBe(0);
+      expect(await f.host.invoke('qbank_get_practice', { id: paper.id, submitted: false })).toEqual(paper);
+    } finally { await f.dispose(); }
+  });
+
+  it('leaves skipped plans untouched, adds missing ones and lapses only the actual wrong answer once', async () => {
+    const f = await fixture(true);
+    try {
+      const create = (label: string) => f.host.invoke<Question>('qbank_create_question', { params: params(label) });
+      const skipped = [await create('paused'), await create('graduated'), await create('future')];
+      const missing = await create('no plan');
+      const wrong = await create('incorrect');
+      for (const [index, question] of [...skipped, wrong].entries()) {
+        await f.host.invoke('review_plan_create', { questionId: question.id, examId: question.exam_id });
+        f.db.run('UPDATE review_plans SET status = ?1, next_review_date = ?2 WHERE question_id = ?3',
+          [['suspended', 'graduated', 'reviewing', 'reviewing'][index]!, '2099-01-01', question.id]);
+      }
+      const plan = (question: Question) => f.db.get('SELECT * FROM review_plans WHERE question_id = ?1', [question.id]);
+      const original = skipped.map(plan);
+      const draft = await createPractice(f.host, [...skipped, missing, wrong].map(q => q.id));
+      const saved = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: { [wrong.id]: 'B' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 10 },
+      });
+      const submit = () => f.host.invoke<PracticeAttempt>('qbank_submit_practice',
+        { id: saved.id, revision: saved.revision });
+      const attempt = await submit();
+      expect(attempt.results.map(r => r.status)).toEqual([
+        'unanswered', 'unanswered', 'unanswered', 'unanswered', 'incorrect',
+      ]);
+      expect(skipped.map(plan)).toEqual(original);
+      expect(plan(missing)).toMatchObject({ status: 'new', total_reviews: 0, consecutive_failures: 0 });
+      expect(plan(wrong)).toMatchObject({ status: 'learning', total_reviews: 1, consecutive_failures: 1 });
+      expect(await submit()).toEqual(attempt);
+      expect(skipped.map(plan)).toEqual(original);
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM review_plans')).toBe(5);
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM review_history')).toBe(1);
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM answer_submissions')).toBe(1);
+    } finally { await f.dispose(); }
+  });
+
+  it('replays only selected questions from a submitted snapshot without changing the original attempt', async () => {
+    const f = await fixture();
+    try {
+      const answered = await f.host.invoke<Question>('qbank_create_question', { params: params('answered') });
+      const skipped = await f.host.invoke<Question>('qbank_create_question', { params: params('skipped') });
+      const ids = [answered.id, skipped.id];
+      const draft = await createPractice(f.host, ids);
+      const saved = await f.host.invoke<PracticeDraft>('qbank_save_practice', {
+        request: { id: draft.id, revision: draft.revision, answers: { [answered.id]: 'A' },
+          marked_ids: [], current_index: 0, elapsed_seconds: 4 },
+      });
+      const submitted = await f.host.invoke<PracticeAttempt>('qbank_submit_practice',
+        { id: draft.id, revision: saved.revision });
+      await f.host.invoke('qbank_update_question', {
+        request: { question_id: skipped.id, params: { answer: 'B' }, record_history: false },
+      });
+      const again = await createPractice(f.host, [skipped.id], {
+        id: 'retry_skipped', attempt_id: submitted.id, mode: 'group',
+      });
+      expect(again.questions).toEqual([submitted.questions[1]]);
+      expect(again.questions[0]!.answer).toBe('A');
+      expect(again.answers).toEqual({});
+      expect((await createPractice(f.host, [], { id: 'retry_all', attempt_id: submitted.id })).questions)
+        .toEqual(submitted.questions);
+      await expect(createPractice(f.host, [skipped.id, 'other'], { id: 'bad_subset', attempt_id: submitted.id }))
+        .rejects.toMatchObject({ message: 'Question not found in practice attempt' });
+      expect(await f.host.invoke('qbank_get_practice', { id: draft.id, submitted: true })).toEqual(submitted);
+      expect(f.db.pluck<number>('SELECT COUNT(*) FROM answer_submissions')).toBe(1);
+    } finally { await f.dispose(); }
+  });
+
   it('keeps the old snapshot on resume but starts new practice with the edited answer and image', async () => {
     const f = await fixture();
     try {

@@ -282,7 +282,7 @@
     "rhythmAutomationDetail": "{{running}} running · {{failed}} failed · {{enabled}} enabled",
     "rhythmTasks": "Tasks",
     "rhythmTasksDetail": "{{count}} card tasks",
-    "rhythmMistakes": "Mistakes due today",
+    "rhythmMistakes": "Questions due today",
     "rhythmMistakesDetail": "{{count}} to review",
     "rhythmNotes": "Notes to review",
     "rhythmNotesDetail": "{{count}} notes",
@@ -870,7 +870,7 @@
       },
       "briefing": {
         "title": "AI learning briefing",
-        "desc": "Cards, mistakes, notes and todos due today; each opens where it belongs."
+        "desc": "Open cards, questions, notes and tasks due today."
       }
     },
     "shortcuts": {
@@ -1524,6 +1524,7 @@
     "tooManyMatches": "Too many matches; only the first {{limit}} are counted",
     "highlightUnsupported": "Match highlighting isn't supported here; press Enter to jump between matches",
     "printUnsupported": "This file type can't be printed from the preview. Open it with a system app to print.",
+    "searchFailed": "Search failed",
     "searchUnavailable": "Text search isn't available for this file type",
     "moreActions": "More actions",
     "closeSearch": "Close search",
@@ -1604,7 +1605,7 @@
     "deepReadingMap": "Split Read",
     "deepReadingMapHint": "Read materials or lectures on the left while mapping key ideas on the right",
     "noteCocreation": "Read & Note",
-    "noteCocreationHint": "Take notes on the left with AI help on the right",
+    "noteCocreationHint": "Take notes on the left with the current media or AI chat on the right",
     "practiceCorrection": "Practice",
     "practiceCorrectionHint": "Review flashcards or quizzes on the left and review mistakes on the right",
     "freeformDesktop": "Freeform",

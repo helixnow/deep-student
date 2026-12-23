@@ -107,12 +107,16 @@ function retainBlockBridge() {
         listNoteIds: async () => (await listNotes()).map(note => note.id), parse: codec.parse,
       });
     },
-    openNote: async noteId => {
-      window.dispatchEvent(new CustomEvent('DSTU_OPEN_NOTE', { detail: { noteId, source: 'notes-editor' } }));
-      const participant = await noteHostCoordinator.waitFor(noteId);
-      await participant.api.materializeFullDocument();
-      return { focusBlock: (id: string) => participant.api.focusBlock?.(id) ?? false };
-    },
+    // Hand the destination and anchor to the shell together. Changing tabs can
+    // unmount this bridge before the destination has registered its editor.
+    openNote: async noteId => ({
+      focusBlock(blockId) {
+        window.dispatchEvent(new CustomEvent('DSTU_OPEN_NOTE', {
+          detail: { noteId, source: 'notes-editor', blockId, heading: '^' + blockId },
+        }));
+        return true;
+      },
+    }),
     onMissing: () => showGlobalNotification('warning', i18next.t('notes:blockIdentity.missing', '引用的笔记块已删除或无法定位。')),
     onError: error => showGlobalNotification('error', getErrorMessage(error)),
   });

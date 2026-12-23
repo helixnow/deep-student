@@ -28,6 +28,7 @@ import { AnkiTemplateCardFace } from '@/components/anki/AnkiTemplateCardFace';
 import { useAnkiTemplateLoader } from '@/hooks/useAnkiTemplateLoader';
 import type { AnkiLibraryCard, AnkiLibraryCardPatch } from '@/types';
 import { useFlashcardsLibraryStore } from '../store/libraryStore';
+import { hasMissingTemplateFields, TemplateFieldInputs } from '../components/TemplateFieldInputs';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import { cardDisplayHeading, getVisibleCardTags } from '../cardDisplay';
 import { hasValidCloze, insertClozeDeletion, nextClozeIndex } from '../cloze';
@@ -41,6 +42,7 @@ import {
 } from '../cardSource';
 import {
   getReviewCardEditValues,
+  getTemplateEditFields,
   restoreLibraryTemplateFields,
   isClozeReviewCard,
   type EditableReviewCard,
@@ -179,7 +181,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
 
   // 模板懒加载：仅展开且卡片带模板时请求（loader 内部有缓存），
   // 用于展开区的模板化卡面预览（AnkiCardPreviewPanel）。
-  const { template } = useAnkiTemplateLoader(renderBody ? card.template_id : null);
+  const { template, loading: templateLoading } = useAnkiTemplateLoader(renderBody ? card.template_id : null);
 
   useEffect(() => {
     if (expanded) {
@@ -225,7 +227,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   }), [card]);
   const previewCard = useMemo(() => restoreLibraryTemplateFields(card, template), [card, template]);
   const isCloze = isClozeReviewCard(editable, previewCard.template_id ? template : null);
-  const draftClozeMode = draft?.clozeMode ?? false;
+  const draftClozeMode = !card.template_id && Boolean(draft?.clozeMode);
   const effectiveIsCloze = isCloze || draftClozeMode;
   const editValues = useMemo(
     () => getReviewCardEditValues(editable, template),
@@ -235,10 +237,18 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   const draftFront = draft?.front?.value ?? editValues.front;
   const draftBack = draft?.back?.value ?? editValues.back;
   const draftTags = draft?.tags?.value ?? card.tags.join(', ');
+  const layout = draft && template ? getTemplateEditFields(editable, template) : null;
+  const namedFields = layout?.additional ?? [];
+  const fieldChanges = Object.fromEntries(Object.entries(draft?.templateFields ?? {}).map(([name, field]) => [name, field.value]));
+  const missingFields = hasMissingTemplateFields(namedFields, fieldChanges);
+  const fieldConflicts = namedFields.filter(({ name, value }) => {
+    const change = draft?.templateFields?.[name];
+    return change && change.original !== value && change.value !== value;
+  });
   const frontConflict = draft?.front && draft.front.original !== editValues.front && draftFront !== editValues.front;
   const backConflict = draft?.back && draft.back.original !== editValues.back && draftBack !== editValues.back;
   const tagsConflict = draft?.tags && !tagsEqual(draft.tags.original, card.tags) && draftTags !== card.tags.join(', ');
-  const conflict = frontConflict || backConflict || tagsConflict;
+  const conflict = frontConflict || backConflict || tagsConflict || fieldConflicts.length > 0;
 
   // 来源优先级：语义锚点 / 带时间戳音视频出处 > 制卡来源笔记 / 资料页 > 生成它的聊天会话 > 旧版 chat_session 来源。
   // 统一走 resolveCardSource / resolveCardMediaSource，确保「查看出处」与「▶ mm:ss」都不丢失时间戳。
@@ -314,7 +324,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
   }, [card.id, setEditDraft]);
 
   const handleSave = async () => {
-    if (!draft || conflict || saving || busy) return;
+    if (!draft || conflict || saving || busy || missingFields || templateLoading) return;
     const nextFront = draftFront.trim();
     const nextBack = draftBack.trim();
     // Cloze 卡：back（Extra）允许为空，但正面必须含有效挖空标记
@@ -330,6 +340,9 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
     if (draftFront !== editValues.front) patch.front = nextFront;
     if (draftBack !== editValues.back) patch.back = nextBack;
     if (draft.tags && draftTags !== card.tags.join(', ')) patch.tags = parseTagsInput(draftTags);
+    if (namedFields.some(({ name, value }) => name in fieldChanges && fieldChanges[name] !== value)) {
+      patch.templateFields = fieldChanges;
+    }
     if (Object.keys(patch).length === 0) {
       setEditDraft(card.id, null);
       return;
@@ -593,9 +606,9 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                 <div>
                   <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
                     <label className="fc-lib-edit-label !mb-0" htmlFor={`fc-lib-front-${card.id}`}>
-                      {translate('library.editFront')}
+                      {layout && layout.front !== 'Front' && !effectiveIsCloze ? layout.front : translate('library.editFront')}
                     </label>
-                    <DsButton
+                    {(!card.template_id || isCloze) && <DsButton
                       type="button"
                       variant="ghost"
                       size="sm"
@@ -609,7 +622,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                         {' '}
                         <code className="font-mono">{`{{c${nextClozeIndex(draftFront)}::...}}`}</code>
                       </span>
-                    </DsButton>
+                    </DsButton>}
                   </div>
                   <Textarea
                     ref={editFrontRef}
@@ -626,7 +639,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                 </div>
                 <div>
                   <label className="fc-lib-edit-label" htmlFor={`fc-lib-back-${card.id}`}>
-                    {translate('library.editBack')}
+                    {layout && layout.back !== 'Back' && !effectiveIsCloze ? layout.back : translate('library.editBack')}
                   </label>
                   <Textarea
                     id={`fc-lib-back-${card.id}`}
@@ -640,6 +653,19 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     className="min-h-[56px] text-base sm:text-sm"
                   />
                 </div>
+                <TemplateFieldInputs
+                  fields={namedFields}
+                  changes={fieldChanges}
+                  disabled={saving}
+                  onChange={({ name, value: original }, value) => setEditDraft(card.id, {
+                    ...draft,
+                    templateFields: {
+                      ...draft.templateFields,
+                      [name]: { original: draft.templateFields?.[name]?.original ?? original, value },
+                    },
+                  })}
+                />
+                {missingFields && <p className="text-xs text-muted-foreground">{t('library.create.missingFields')}</p>}
                 <div>
                   <label className="fc-lib-edit-label" htmlFor={`fc-lib-tags-${card.id}`}>
                     {translate('library.editTags')}
@@ -660,6 +686,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     <p>{t('common:vfsErrors.versionConflict')}</p>
                     {frontConflict && <p>{t('library.editFront')} · {editValues.front}</p>}
                     {backConflict && <p>{t('library.editBack')} · {editValues.back}</p>}
+                    {fieldConflicts.map(({ name, value }) => <p key={name}>{name} · {value}</p>)}
                     {tagsConflict && <p>{t('library.meta.tags')} · {card.tags.join(', ')}</p>}
                     <DsButton
                       type="button"
@@ -670,6 +697,11 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                         ...draft,
                         front: draft.front && { original: editValues.front, value: draftFront },
                         back: draft.back && { original: editValues.back, value: draftBack },
+                        templateFields: {
+                          ...draft.templateFields,
+                          ...Object.fromEntries(fieldConflicts.map(({ name, value }) =>
+                            [name, { original: value, value: fieldChanges[name] }])),
+                        },
                         tags: draft.tags && { original: card.tags, value: draftTags },
                       })}
                     >
@@ -685,7 +717,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     type="button"
                     variant="primary"
                     size="sm"
-                    disabled={saving || busy || conflict}
+                    disabled={saving || busy || conflict || missingFields || templateLoading}
                     onClick={() => void handleSave()}
                     className="wb-fcx-cta-primary text-xs"
                   >
@@ -837,7 +869,7 @@ export const LibraryCardRow: React.FC<LibraryCardRowProps> = ({
                     type="button"
                     variant="default"
                     size="sm"
-                    disabled={busy}
+                    disabled={busy || templateLoading}
                     onClick={beginEdit}
                     className="text-xs"
                   >

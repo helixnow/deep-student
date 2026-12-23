@@ -73,7 +73,7 @@ it('test_auto_extract_frequency', () => {
   expect(shouldRefreshCategories('balanced', 7)).toBe(false);
   expect(shouldRefreshCategories('balanced', 10)).toBe(true);
 });
-it('configuration IPC persists exact keys and values, with Rust defaults and no change events', async () => {
+it('persists configuration and signals privacy changes separately from memory edits', async () => {
   const { host, db } = await setup();
   expect(host.ctx.memory.isPrivacyMode()).toBe(false);
   expect(host.ctx.memory.isAutoCreateSubfolders()).toBe(true);
@@ -97,7 +97,10 @@ it('configuration IPC persists exact keys and values, with Rust defaults and no 
   expect(host.ctx.memory.getAutoExtractFrequency()).toBe('aggressive');
   await expect(host.invoke('memory_set_auto_extract_frequency', { frequency: ' BAD ' })).rejects.toBe(
     "Invalid auto extract frequency 'bad', expected one of: off, balanced, aggressive");
-  expect(host.eventsNamed('memory://changed')).toEqual([]);
+  const privacyChanged = { source: 'user', action: 'privacy_mode', entityIds: [] };
+  expect(host.eventsNamed('memory://changed')).toEqual([privacyChanged]);
+  await host.invoke('memory_set_privacy_mode', { enabled: false });
+  expect(host.eventsNamed('memory://changed')).toEqual([privacyChanged, privacyChanged]);
 });
 
 it('never treats an unreadable or invalid privacy setting as disabled', async () => {
@@ -120,6 +123,7 @@ it('configuration read swallows SQL query errors but writes surface VfsError Dis
   expect(host.ctx.memory.getDefaultCategory()).toBe('通用');
   await expect(host.invoke('memory_set_privacy_mode', { enabled: true })).rejects.toBe(
     'Database error: no such table: memory_config');
+  expect(host.eventsNamed('memory://changed')).toEqual([]);
 });
 it('evolution tuning preserves typed parsing, clamping and f32 rounding', async () => {
   const { host, db } = await setup();

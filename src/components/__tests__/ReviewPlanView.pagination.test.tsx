@@ -1,12 +1,18 @@
 import React from 'react';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ReviewPlanView } from '../ReviewPlanView';
 import { ReviewCalendarView } from '../ReviewCalendarView';
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
-vi.mock('@/features/workbench/agent/domainEvents', () => ({ registerDomainListener: () => () => {} }));
+const events = vi.hoisted(() => new Map<string, () => void>());
+vi.mock('@/features/workbench/agent/domainEvents', () => ({
+  registerDomainListener: (name: string, listener: () => void) => {
+    events.set(name, listener);
+    return () => { events.delete(name); };
+  },
+}));
 
 // The shared test translator returns strings only. Calendar headings use arrays.
 vi.mock('react-i18next', async (importOriginal) => {
@@ -76,6 +82,35 @@ it('starts all 501 due reviews and distinguishes unavailable questions from the 
   expect(count.parentElement).toHaveTextContent('501个题目待复习');
   fireEvent.click(screen.getByRole('button', { name: '开始复习' }));
   expect(onStartReview.mock.calls[1][0]).toHaveLength(500);
+});
+
+it('blocks both entry points while replacing a stale queue after sprint settlement', async () => {
+  let finishRefresh!: () => void;
+  let settled = false;
+  invoke.mockImplementation(async (command) => {
+    if (command === 'review_plan_get_due') {
+      if (!settled) return { plans: [plans[0]], total: 1, has_more: false };
+      await new Promise<void>(resolve => { finishRefresh = resolve; });
+      return { plans: [], total: 0, has_more: false };
+    }
+    return { exam_id: 'A', total_plans: 1, graduated_count: 0, total_reviews: settled ? 7 : 1 };
+  });
+  const start = vi.fn();
+  render(<ReviewPlanView examId="A" questionMap={questions} onStartReview={start} onReviewItemClick={start} />);
+  const all = await screen.findByRole('button', { name: '开始复习' });
+  const single = screen.getByRole('button', { name: /题干 q0/ });
+  expect(single).toBeEnabled();
+  settled = true;
+  await act(async () => { events.get('review://changed')!(); });
+  expect(all).toBeDisabled();
+  expect(single).toBeDisabled();
+  fireEvent.click(all);
+  fireEvent.click(single);
+  expect(start).not.toHaveBeenCalled();
+  await act(async () => { finishRefresh(); });
+  expect(screen.queryByRole('button', { name: '开始复习' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /题干 q0/ })).toBeNull();
+  expect(screen.getByText('7 次复习')).toBeInTheDocument();
 });
 
 it('opens the only active plan after 1000 suspended calendar entries', async () => {

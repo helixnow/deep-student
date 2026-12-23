@@ -73,6 +73,19 @@ describe('PDF evidence continuity', () => {
     expect(alignReadingCenter(host, 8, { x: 0.5, y: 0.5 })).toBe('stable');
   });
 
+  it('retains the vertical position when the spread gutter is at the viewport center', () => {
+    const host = document.createElement('div');
+    host.getBoundingClientRect = () => new DOMRect(0, 0, 1200, 600);
+    for (const [page, left, x] of [[1, 8, 1], [2, 608, 0]]) {
+      const sheet = document.createElement('div');
+      sheet.className = 'ds-pdf__page-wrapper';
+      sheet.dataset.pageNumber = String(page);
+      sheet.getBoundingClientRect = () => new DOMRect(left, -400, 584, 1000);
+      host.appendChild(sheet);
+      expect(captureReadingCenter(host, page)).toEqual({ x, y: 0.7 });
+    }
+  });
+
   it('remeasures a sheet after virtual remount and reflow without relying on absolute scroll offsets', () => {
     const host = document.createElement('div');
     host.getBoundingClientRect = () => new DOMRect(10, 20, 600, 400);

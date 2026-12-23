@@ -1102,7 +1102,7 @@ export async function startWebServer(options: StartWebServerOptions = {}): Promi
     const ws = acceptWebSocketUpgrade(req, socket, head);
     if (ws) {
       const isLoopback = (ip: string | undefined) => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
-      gateway.attachWebSocket(ws, isLoopback(socket.remoteAddress) && isLoopback(clientAddress) &&
+      gateway.attachWebSocket(ws, isLoopback(req.socket.remoteAddress) && isLoopback(clientAddress) &&
         (isLoopback(host) || host === 'localhost') && !req.headers['x-forwarded-for'] && !req.headers.forwarded);
     }
   });

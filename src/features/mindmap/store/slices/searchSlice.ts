@@ -133,14 +133,19 @@ export const createSearchSlice: MindMapSliceCreator<
   function showResult(query: string, options: SearchOptions, results: string[], index: number) {
     const origin = rt.searchOrigin() ?? rt.searchFrame();
     const target = results[index];
+    // 搜索覆盖整棵树。跨出专注分支时必须先让画布能布局该结果；
+    // 在原分支内继续搜索或取消预览时，仍可退回原来的专注范围。
+    const outsideBranch = target && origin.viewRootId && target !== origin.viewRootId &&
+      !collectSteinerAncestorIds(getCachedNodeIndex(origin.root), [target]).has(origin.viewRootId);
     // 每次定位都从搜索前的折叠树出发，切换匹配项不会把沿途所有分支永久展开。
     set((state) => {
       state.searchQuery = query;
       state.searchOptions = options;
       state.searchResults = results;
       state.currentSearchIndex = index;
-      state.selection = origin.selection;
-      state.selectionAnchorId = origin.selectionAnchorId ?? null;
+      state.viewRootId = outsideBranch ? null : origin.viewRootId;
+      state.selection = outsideBranch ? [] : origin.selection;
+      state.selectionAnchorId = outsideBranch ? null : origin.selectionAnchorId ?? null;
       state.focusedNodeId = target ?? origin.focusedNodeId;
       state.document.root = origin.root;
       reconcileFilteredInteractionState(state);
@@ -164,7 +169,17 @@ export const createSearchSlice: MindMapSliceCreator<
     },
     nextSearchResult: () => step(1),
     prevSearchResult: () => step(-1),
-    clearSearch: () => showResult('', {}, [], -1),
+    clearSearch: (options) => {
+      if (options?.keepLocation && rt.searchOrigin()) {
+        rt.rememberSearch(null);
+        // 退出定位后，格式条/键盘不应继续操作搜索前的屏外选区。
+        set((state) => {
+          state.selection = [];
+          state.selectionAnchorId = null;
+        });
+      }
+      showResult('', {}, [], -1);
+    },
 
     setSearchFilterMode: (enabled) => {
       set((state) => { state.searchFilterMode = enabled; });

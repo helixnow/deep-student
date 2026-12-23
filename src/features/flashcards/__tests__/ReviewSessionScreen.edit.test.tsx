@@ -97,6 +97,46 @@ describe('ReviewSessionScreen template-aware editing', () => {
     templateState.initialLoadPending = false;
   });
 
+  it('edits a named field alone, preserving unedited data in the review and due queues', async () => {
+    templateState.lab = { ...labTemplate, fields: ['Front', 'Back', 'Tags', 'Notes', '例句', '读音'] };
+    const original = {
+      id: 'word', ankiCardId: 'anki-word', front: '文具', back: 'stationery', templateId: 'design-lab',
+      tags: ['a,b'], extraFields: { _deck: '听写', Notes: '名词', 例句: 'Buy ___.', 读音: '重读首音节', _note_key: 'keep' },
+    };
+    seedCard(original);
+    render(<ReviewSessionScreen />);
+    fireEvent.click(screen.getByTestId('fc-review-more-actions'));
+    fireEvent.click(screen.getByTestId('fc-review-edit'));
+    expect(screen.getByLabelText('例句')).toHaveValue('Buy ___.');
+    expect(screen.getByTestId('fc-edit-mode-cloze')).toBeDisabled();
+    expect(screen.getByTestId('fc-edit-insert-cloze')).toBeDisabled();
+    expect(screen.queryByLabelText('_deck')).toBeNull();
+    fireEvent.change(screen.getByLabelText('例句'), { target: { value: 'Buy some ___.' } });
+    fireEvent.change(screen.getByLabelText('读音'), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    const expectedFields = { ...original.extraFields, Front: '文具', Back: 'stationery', 例句: 'Buy some ___.', 读音: '' };
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('update_anki_card', {
+      card: expect.objectContaining({ id: 'anki-word', tags: ['a,b'], extra_fields: expectedFields }),
+    }));
+    expect(useFsrsReviewStore.getState().queue[0].extraFields).toEqual(expectedFields);
+    expect(useFsrsReviewStore.getState().dueCards[0].extraFields).toEqual(expectedFields);
+  });
+
+  it('rejects an incompatible conversion before writing a templated manual card', async () => {
+    const original = {
+      id: 'word', ankiCardId: 'anki-word', front: '文具', back: 'stationery', templateId: 'dictation',
+      extraFields: { _source_origin: 'manual', 例句: 'Buy ___.' },
+    };
+    seedCard(original);
+    const updated = await useFsrsReviewStore.getState().updateCurrentCard(
+      '{{c1::文具}}', 'stationery', { note_type: 'Basic', fields: ['Front', 'Back', '例句'] },
+      { forceCloze: true, templateFields: { 例句: 'NEW' } },
+    );
+    expect(updated).toBe(false);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(useFsrsReviewStore.getState().queue).toEqual([original]);
+  });
+
   it('saves the imported reverse card with its own direction and no undefined text field', async () => {
     const extraFields = {
       _anki_fields: '["Front","Back","Source"]', _anki_reversed: '1', AnkiCardOrd: '1', Source: '植物生理 第 7 页',

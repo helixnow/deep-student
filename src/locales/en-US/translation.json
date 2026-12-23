@@ -12,7 +12,8 @@
     "empty": "Enter text and translate to see paragraph-level comparison here"
   },
   "comparison_ux": {
-    "copy_segment": "Copy this segment"
+    "copy_all": "Copy bilingual text",
+    "copy_segment": "Copy this source and translation"
   },
   "tabs": {
     "translate": "Text Translation",

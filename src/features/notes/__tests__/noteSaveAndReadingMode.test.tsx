@@ -9,6 +9,7 @@ import { VfsError, VfsErrorCode } from '@/shared/result';
 
 const mocks = vi.hoisted(() => ({
   crepeMarkdown: 'Initial body',
+  focusBlock: vi.fn(() => true),
   crepeThrowOnGetMarkdown: null as Error | null,
   crepeOnDocumentChange: null as (() => void) | null,
   crepeOnChange: null as ((md: string) => void) | null,
@@ -175,6 +176,7 @@ vi.mock('@/components/crepe', () => ({
           return true;
         },
         focus: vi.fn(),
+        focusBlock: mocks.focusBlock,
         isReadonly: () => false,
         setReadonly: vi.fn(),
         scrollToHeading: vi.fn(),
@@ -233,6 +235,7 @@ describe('P17: flushNoteDraft, reading mode toggle, getMarkdownSafe, and NoteCon
     mocks.crepeOnChange = null;
     mocks.headerOnTitleChange = null;
     mocks.showGlobalNotification.mockReset();
+    mocks.focusBlock.mockClear();
     mocks.watchListeners.clear();
     mocks.dstuGet.mockReset();
     mocks.dstuGet.mockResolvedValue({ ok: true, value: makeNode() });
@@ -247,6 +250,19 @@ describe('P17: flushNoteDraft, reading mode toggle, getMarkdownSafe, and NoteCon
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it('retains a pending block target until its editor is active, even in reading mode', async () => {
+    const { publishNotesHeadingTarget } = await import('../headingTargetBridge');
+    const noteId = 'note-block-navigation';
+    const props = { noteId, initialContent: 'Text', initialTitle: 'Title', readOnly: true, onSave: vi.fn() };
+    publishNotesHeadingTarget({ noteId, heading: '^blk_source' });
+    const { rerender } = render(<NotesCrepeEditor {...props} isActive={false} />);
+    await screen.findByTestId('mock-crepe-editor');
+    expect(mocks.focusBlock).not.toHaveBeenCalled();
+    rerender(<NotesCrepeEditor {...props} isActive />);
+    await waitFor(() => expect(mocks.focusBlock).toHaveBeenCalledWith('blk_source'));
+    expect(props.onSave).not.toHaveBeenCalled();
   });
 
   it('awaits flushNoteDraft before entering reading mode and blocks transition on serialization failure', async () => {

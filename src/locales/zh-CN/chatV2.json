@@ -2191,7 +2191,7 @@
     "openBrowser": "打开浏览视图",
     "exportSession": "导出会话",
     "exportSuccess": "已导出 {{messageCount}} 条消息到 {{path}}",
-    "exportDownload": "已请求下载 {{path}}，请在下载列表中确认。",
+    "exportDownload": "已请求下载，请在下载列表中确认。{{path}}",
     "exportIncomplete": "会话已变化或未读取完整，请等待保存完成后重试。",
     "exportNoPath": "未能确认文件保存位置。",
     "snapshotTooLarge": "会话快照最多可包含 10 万条消息，文件大小不能超过 50 MiB。",

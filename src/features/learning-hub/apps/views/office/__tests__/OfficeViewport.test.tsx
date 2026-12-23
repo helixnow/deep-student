@@ -77,6 +77,20 @@ async function styledWorkbook() {
 }
 
 describe('Office page geometry and rendering', () => {
+  it('centers a Word excerpt using the native selection bounds and marks the original line', () => {
+    const { mount, props, scroller, stage, publish } = setup();
+    const selectionRect = { current: undefined as OfficeRect | undefined };
+    mount.rerender(<OfficeViewport {...props} selectionRect={selectionRect} />);
+    publish([{ type: 2, payload: '1200,9000,3000,240; 1200,9240,960,240' }], 'selected words');
+    expect(selectionRect.current).toEqual({ x: 1200, y: 9000, width: 3000, height: 240 });
+    const jump = { part: 0, rect: selectionRect.current };
+    publish([{ type: 2, payload: '' }]);
+    expect(selectionRect.current).toBeUndefined();
+    mount.rerender(<OfficeViewport {...props} selectionRect={selectionRect} jump={jump} />);
+    expect(scroller.scrollTop).toBeCloseTo(496);
+    expect(stage.querySelector('[data-office-excerpt]')).toBeTruthy();
+  });
+
   it('does not create a horizontal scrollbar from fractional paper width at fit zoom', () => {
     const paper = { ...info, width: 12474, height: 17406, rectangles: '284, 284, 11906, 16838' };
     expect(officeLayout(paper, 1, { ...view, width: 840 }).width).toBe(840);

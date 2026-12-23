@@ -1,6 +1,6 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { AnkiLibraryCard, AnkiLibraryListResponse } from '@/types';
 
 const mocks = vi.hoisted(() => ({
@@ -173,6 +173,58 @@ describe('LibraryScreen', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it('refreshes both the due badge and the filter count at the next active card deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const dueMs = Date.now() + 10_000;
+      mocks.listCards.mockImplementation(async () => {
+        const isDue = Date.now() >= dueMs;
+        return {
+          ...response([
+            card('new', { enqueued: true, state: 0, dueMs: dueMs - 5000 }),
+            card('paused', { enqueued: true, state: 2, suspended: true, dueMs: dueMs - 4000 }),
+            card('step', { enqueued: true, state: 1, dueMs, isDue }),
+          ]),
+          statusCounts: { all: 3, new: 1, learning: 1, suspended: 1, review: 0, notEnqueued: 0, due: Number(isDue) },
+        };
+      });
+      await act(async () => { render(<LibraryScreen />); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(9999); });
+      expect(mocks.listCards).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('library.state.due')).toBeNull();
+      expect(screen.getByTestId('fc-lib-filter-due')).not.toHaveTextContent('1');
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(screen.getByText('library.state.due')).toHaveAttribute('data-status', 'due');
+      expect(screen.getByTestId('fc-lib-filter-due')).toHaveTextContent('1');
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(mocks.listCards).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers deadline requests while hidden and catches up on return', async () => {
+    vi.useFakeTimers();
+    try {
+      const dueMs = Date.now() + 5000;
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      mocks.listCards.mockImplementation(async () => response([
+        card('review', { enqueued: true, state: 2, dueMs, isDue: Date.now() >= dueMs }),
+      ]));
+      await act(async () => { render(<LibraryScreen />); });
+      hidden.mockReturnValue(true);
+      fireEvent(document, new Event('visibilitychange'));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(mocks.listCards).toHaveBeenCalledTimes(1);
+      hidden.mockReturnValue(false);
+      await act(async () => { fireEvent(document, new Event('visibilitychange')); });
+      expect(mocks.listCards).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('library.state.due')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('paginates and resets to page one when a search is submitted', async () => {
@@ -384,6 +436,59 @@ describe('LibraryScreen', () => {
       'success',
       '成功导入 12 张卡片',
     );
+  });
+
+  it('exports the submitted search, with explicit selection taking precedence and no empty fallback', async () => {
+    const matches = [card('stationary'), card('stationery')];
+    mocks.listCards.mockImplementation(async ({ search }) => response(
+      search === 'spelling' ? matches : search ? [] : [...matches, card('other')],
+    ));
+    mocks.saveTextFile.mockResolvedValue({ canceled: false, path: '/tmp/flashcards.csv' });
+    render(<LibraryScreen />);
+    await screen.findByText('front other');
+    const search = screen.getByRole('searchbox');
+    fireEvent.change(search, { target: { value: 'spelling' } });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    await waitFor(() => expect(screen.queryByText('front other')).toBeNull());
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    const csv = await screen.findByTestId('fc-lib-export-csv');
+    expect(csv).toHaveTextContent('library.export.csvFiltered');
+    expect(screen.getByTestId('fc-lib-export-apkg')).toHaveTextContent('library.export.filtered');
+    fireEvent.click(csv);
+    await waitFor(() => expect(mocks.saveTextFile).toHaveBeenCalledTimes(1));
+    expect(mocks.listCards).toHaveBeenLastCalledWith(expect.objectContaining({ search: 'spelling', page_size: 200 }));
+    expect(mocks.saveTextFile.mock.calls[0][0].content).toContain('front stationery');
+    expect(mocks.saveTextFile.mock.calls[0][0].content).toContain('front stationary');
+    expect(mocks.saveTextFile.mock.calls[0][0].content).not.toContain('front other');
+
+    const row = screen.getByText('front stationary').closest('li')!;
+    fireEvent.click(within(row).getByRole('checkbox'));
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    const selectedCsv = await screen.findByTestId('fc-lib-export-csv');
+    expect(selectedCsv).toHaveTextContent('library.export.csvSelected');
+    fireEvent.click(selectedCsv);
+    await waitFor(() => expect(mocks.saveTextFile).toHaveBeenCalledTimes(2));
+    expect(mocks.saveTextFile.mock.calls[1][0].content).toContain('front stationary');
+    expect(mocks.saveTextFile.mock.calls[1][0].content).not.toContain('front stationery');
+
+    fireEvent.change(search, { target: { value: 'missing' } });
+    fireEvent.keyDown(search, { key: 'Enter' });
+    await screen.findByText('library.noMatches');
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    const emptyCsv = await screen.findByTestId('fc-lib-export-csv');
+    expect(emptyCsv).toBeDisabled();
+    fireEvent.click(emptyCsv);
+    expect(mocks.saveTextFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('distinguishes requesting a CSV download from saving a local file', async () => {
+    mocks.listCards.mockResolvedValue(response([card('c1')]));
+    mocks.saveTextFile.mockResolvedValue({ canceled: false, path: 'flashcards.csv', downloadRequested: true });
+    render(<LibraryScreen />);
+    await screen.findByText('front c1');
+    fireEvent.click(screen.getByTestId('fc-lib-more-actions'));
+    fireEvent.click(await screen.findByTestId('fc-lib-export-csv'));
+    await waitFor(() => expect(mocks.showGlobalNotification).toHaveBeenLastCalledWith('info', 'common:downloadRequested'));
   });
 
   it('supports CSV import and CSV export directly on LibraryScreen without APKG invocation', async () => {

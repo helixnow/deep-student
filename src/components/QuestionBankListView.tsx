@@ -254,10 +254,10 @@ export interface QuestionBankListViewProps {
   /** 单题收藏切换回调（可选，行 hover 快捷操作） */
   onToggleFavorite?: (questionId: string) => Promise<void>;
   /**
-   * 题组连续练习（issue 491）：传入该组全部稳定题目 ID。
+   * 题组或筛选结果练习：传入完整范围的稳定 ID，点行时从该题开始。
    * 未提供时回退为跳转到组内第一题（顺序练习会自然连续经过同组成员）。
    */
-  onStartGroupPractice?: (questionIds: string[]) => void;
+  onStartGroupPractice?: (questionIds: string[], startQuestionId?: string) => void;
   /** 题组/材料结构变更后的宿主刷新回调（可选；组件同时派发 qbank:refresh） */
   onStructureChanged?: () => void | Promise<void>;
   /** 更新题目回调 */
@@ -1263,10 +1263,18 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
     apply();
   }, [requestInlineEditorDiscard, viewType]);
   
+  const practiceFiltered = !!onStartGroupPractice && filteredQuestions.length < questions.length;
   const handleQuestionClick = useCallback((index: number) => {
     // ★ 边界修复：筛选结果为空（或索引越界）时「开始做题」不再抛 TypeError
     const target = paginatedQuestions[index];
     if (!target) return;
+    if (practiceFiltered && onStartGroupPractice) {
+      // Include matches on other pages, keeping the selected row as the entry point.
+      // The owning resource view guards unsaved edits on entry to group practice.
+      const start = () => onStartGroupPractice(filteredQuestions.map(q => q.id), target.id);
+      if (onDraftNavigationRequested || requestInlineEditorDiscard({ kind: 'callback', run: start })) start();
+      return;
+    }
     // 找到原始索引（使用预计算 Map，O(1) 查找）
     const originalIndex = questionIndexMap.get(target.id) ?? index;
     if (expandedEditId && inlineEditorDirty) {
@@ -1278,7 +1286,8 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
       return;
     }
     onQuestionClick?.(originalIndex);
-  }, [expandedEditId, inlineEditorDirty, onDraftNavigationRequested, onQuestionClick, paginatedQuestions, questionIndexMap]);
+  }, [expandedEditId, inlineEditorDirty, onDraftNavigationRequested, onQuestionClick, paginatedQuestions,
+    questionIndexMap, practiceFiltered, onStartGroupPractice, filteredQuestions, requestInlineEditorDiscard]);
 
   useEffect(() => {
     onDraftDirtyChange?.(inlineEditorDirty);
@@ -2295,11 +2304,15 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
                 size="sm"
                 disabled={paginatedQuestions.length === 0}
                 onClick={() => handleQuestionClick(0)}
-                aria-label={t('practice:questionBank.startPractice')}
+                aria-label={practiceFiltered
+                  ? t('practice:questionBank.practiceFiltered', { count: filteredQuestions.length })
+                  : t('practice:questionBank.startPractice')}
                 className={cn('!h-7 !min-h-0 !px-2.5 !py-0 max-w-full rounded-lg text-xs font-medium gap-1 flex-shrink-0', coarseHitClassFor28)}
               >
                 <Play size={12} weight="fill" />
-                <span className="hidden @[480px]/qbank-toolbar:inline">{t('practice:questionBank.startPractice')}</span>
+                <span className="hidden @[480px]/qbank-toolbar:inline">{practiceFiltered
+                  ? t('practice:questionBank.practiceFiltered', { count: filteredQuestions.length })
+                  : t('practice:questionBank.startPractice')}</span>
               </DsButton>
             )}
           </div>

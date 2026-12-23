@@ -77,6 +77,24 @@ describe('useTextSelection', () => {
     expect(screen.getByTestId('state').textContent).toBe('visible');
   });
 
+  it('keeps a full equation when the selected range covers only one glyph', async () => {
+    const readEquation = (_range: Range, raw: string) => ({ text: 'x^' + raw, source: 'equation' });
+    function Equation() {
+      const ref = useRef<HTMLDivElement>(null);
+      const selection = useTextSelection(ref, readEquation);
+      return <div ref={ref}>x<sup data-testid="power">2</sup>
+        {selection.isVisible && <output>{selection.details?.source} {selection.selectedText}</output>}
+      </div>;
+    }
+    render(<Equation />);
+    const range = document.createRange();
+    range.selectNodeContents(screen.getByTestId('power'));
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(document, { button: 0 });
+    await flushEvaluation();
+    expect(screen.getByText('equation x^2')).toBeVisible();
+  });
+
   it('rechecks only the active selection when a split pane reflows without a window resize', () => {
     vi.useFakeTimers();
     let resize!: () => void;

@@ -30,6 +30,9 @@ import { sanitizeRenderedDom } from './sanitizeRenderedDom';
 import { sanitizeDocxGeneratedStyles } from './sanitizeGeneratedStyles';
 import { layoutWordColumns, prepareWordPagination } from './office/wordPagination';
 import { MATHML, OFFICE_MATH, renderOfficeMath } from './officeMath';
+import { getAppKernel } from '@/ui-kernel/bootstrap';
+import type { CustomSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { wordSelectionTarget, wordSelectionText } from './office/wordSelection';
 
 const CORRUPT_ARCHIVE_ERROR_RE =
   /end of central directory|corrupted zip|corrupt|invalid signature|bad compressed|unexpected eof|invalid stored block|invalid distance|invalid literal|unknown compression/i;
@@ -266,6 +269,10 @@ const SKELETON_LINES = [
 ] as const;
 
 interface DocxPreviewProps {
+  resourceId?: string;
+  isActive?: boolean;
+  focusScopeId?: string;
+  wordTarget?: CustomSemanticAnchor;
   /** Base64 编码的 DOCX 文件内容 */
   base64Content: string;
   /** 文件名 */
@@ -285,6 +292,10 @@ interface DocxPreviewProps {
  * 将 DOCX 文件渲染为可视化的 HTML 内容
  */
 export const DocxPreview: React.FC<DocxPreviewProps> = ({
+  resourceId,
+  isActive = true,
+  focusScopeId,
+  wordTarget,
   base64Content,
   fileName,
   className = '',
@@ -308,6 +319,7 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
   //   段落/表格/字体等样式）。样式为库生成的 CSS，与文档原始 HTML 隔离，安全。
   const styleContainerRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const handledWordTarget = useRef<CustomSemanticAnchor>();
   const renderTokenRef = useRef(0);
   const [isLoading, setIsLoading] = useState(true);
   const [errorKey, setErrorKey] = useState<string | null>(null);
@@ -499,6 +511,49 @@ export const DocxPreview: React.FC<DocxPreviewProps> = ({
       observer.disconnect();
     };
   }, [isLoading, error, deskPaddingX]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || isLoading || error) return;
+    const copy = (event: ClipboardEvent) => {
+      const selection = window.getSelection();
+      if (event.defaultPrevented || !selection?.rangeCount || selection.isCollapsed || !event.clipboardData) return;
+      const range = selection.getRangeAt(0);
+      if (!container.contains(range.commonAncestorContainer)) return;
+      const raw = selection.toString().trim();
+      const { text } = wordSelectionText(range, raw, t('learningHub:officeSelection.formulaUnavailable'));
+      if (text === raw) return;
+      event.clipboardData.setData('text/plain', text);
+      event.preventDefault();
+    };
+    container.ownerDocument.addEventListener('copy', copy);
+    return () => container.ownerDocument.removeEventListener('copy', copy);
+  }, [isLoading, error, t]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !resourceId || !isActive || isLoading || error) return;
+    const reveal = (anchor: CustomSemanticAnchor) => {
+      const target = wordSelectionTarget(container, anchor);
+      if (!target) return false;
+      target.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+      target.animate?.([{ backgroundColor: 'rgba(250, 204, 21, 0.5)' }, { backgroundColor: 'transparent' }], 1800);
+      return true;
+    };
+    const frame = wordTarget && wordTarget !== handledWordTarget.current ? requestAnimationFrame(() => {
+      if (reveal(wordTarget)) handledWordTarget.current = wordTarget;
+    }) : undefined;
+    const off = getAppKernel().anchors.registerAnchorRevealHandler('custom', {
+      scopeId: focusScopeId,
+      canHandle: anchor => anchor.namespace === 'office' && anchor.resourceId === resourceId &&
+        anchor.locator.startsWith('docx:') ? 'exact-focused' : false,
+      reveal: (anchor, { signal }) => !signal?.aborted && reveal(anchor),
+    });
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      off();
+    };
+  }, [resourceId, focusScopeId, isActive, wordTarget, isLoading, error]);
 
   // 页码跟踪：IntersectionObserver 用视口中线判定当前页
   useEffect(() => {

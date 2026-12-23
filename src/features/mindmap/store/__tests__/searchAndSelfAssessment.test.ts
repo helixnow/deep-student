@@ -23,6 +23,27 @@ function sample() {
 }
 
 describe('temporary search navigation', () => {
+  it('exits a focused branch only for outside results, restoring it on cancellation or a local match', () => {
+    const { getState } = sample();
+    getState().setViewRootId('light');
+    getState().setSearchFilterMode(false);
+    getState().search('气泡');
+    expect(getState()).toMatchObject({ viewRootId: null, focusedNodeId: 'leaf0', selection: [] });
+    getState().search('ATP');
+    expect(getState()).toMatchObject({ viewRootId: 'light', focusedNodeId: 'atp' });
+    getState().search('气泡');
+    getState().clearSearch();
+    expect(getState()).toMatchObject({ viewRootId: 'light', focusedNodeId: 'light', selection: ['light', 'atp'] });
+    getState().search('气泡');
+    getState().nextSearchResult();
+    getState().clearSearch({ keepLocation: true });
+    expect(getState()).toMatchObject({
+      viewRootId: null, focusedNodeId: 'leaf1', selection: [], isDirty: false, history: { past: [] },
+    });
+    expect(getState().document.root.children[2].collapsed).toBe(false);
+    getState().destroy();
+  });
+
   it('opens just the matching path and restores focus, selection and folds on Escape', () => {
     const { getState } = sample();
     const original = getState().document.root;

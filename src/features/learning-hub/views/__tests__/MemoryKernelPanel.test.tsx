@@ -5,6 +5,7 @@ import { MemoryKernelPanel } from '../MemoryKernelPanel';
 import { MemoryView } from '../MemoryView';
 import * as platform from '@/utils/platform';
 import * as memoryApi from '@/api/memoryApi';
+import * as domain from '../memoryDomainRefresh';
 import * as core from '@tauri-apps/api/core';
 
 vi.mock('@/components/UnifiedNotification', () => ({
@@ -87,7 +88,7 @@ describe('MemoryKernelPanel & MemoryView toolbar', () => {
     expect(await screen.findByText('每次回答结尾附 1 道变式自测题')).toBeTruthy();
     expect(screen.getByText('学习偏好与目标')).toBeTruthy();
     expect(screen.getByText('回答偏好与常驻要求')).toBeTruthy();
-    expect(screen.getByText(/新对话自动按此偏好回答/)).toBeTruthy();
+    expect(screen.getByText(/新对话按适用范围带入偏好/)).toBeTruthy();
     expect(screen.getByText('特征值分解')).toBeTruthy();
     expect(screen.getByText('线性代数')).toBeTruthy();
     expect(screen.getByText('考研数学一 130+')).toBeTruthy();
@@ -101,7 +102,8 @@ describe('MemoryKernelPanel & MemoryView toolbar', () => {
 
     // Open expandable injected content preview; raw <memory_kernel> inside <pre> remains untouched
     fireEvent.click(screen.getByText('预览注入内容'));
-    expect(screen.getByText(/新会话首轮自动读取的长期记忆注入内容/)).toBeTruthy();
+    expect(screen.getByText('新对话首轮预览 · 全局通用')).toBeTruthy();
+    expect(screen.getByText(/设为常驻也不会扩大适用范围/)).toBeTruthy();
     const pre = container.querySelector('pre');
     expect(pre?.textContent).toContain('<memory_kernel>');
     expect(pre?.textContent).toContain('每次回答结尾附 1 道变式自测题');
@@ -390,6 +392,33 @@ describe('MemoryKernelPanel & MemoryView toolbar', () => {
     fireEvent.click(await screen.findByRole('button', { name: '删除' }));
     expect(screen.getByRole('button', { name: '确认删除？' })).toBeTruthy();
     expect(screen.getByText('复习特征值分解')).toBeTruthy();
+  });
+
+  it('refreshes an open preview on privacy changes and on return without changing the list size', async () => {
+    let privacyMode = false;
+    const listener = vi.spyOn(domain, 'registerMemoryDomainRefresh').mockReturnValue(() => {});
+    vi.spyOn(memoryApi, 'getMemoryConfig').mockImplementation(async () => ({
+      memoryRootFolderId: 'mem', memoryRootFolderTitle: '记忆', privacyMode,
+      autoExtractFrequency: 'balanced', autoCreateSubfolders: false, defaultCategory: '',
+    }));
+    vi.spyOn(memoryApi, 'listMemory').mockResolvedValue([]);
+    vi.spyOn(memoryApi, 'inspectMemoryKernel').mockImplementation(async () => ({ ...mockView, privacyMode }));
+    const { container } = render(<MemoryView />);
+    fireEvent.click(await screen.findByText('预览注入内容'));
+    expect(container.querySelector('pre')).toHaveTextContent('每次回答结尾');
+    privacyMode = true;
+    await act(async () => { await listener.mock.calls.at(-1)![2]!(); });
+    expect(await screen.findByText(/记忆已停用，新对话不会自动带入/)).toBeVisible();
+    expect(screen.queryByText(/新对话按适用范围带入偏好/)).toBeNull();
+    expect(container.querySelector('pre')).toBeNull();
+    expect(screen.getByText('每次回答结尾附 1 道变式自测题')).toBeVisible();
+    fireEvent.click(screen.getByText('收起预览'));
+    fireEvent.click(screen.getByText('预览注入内容'));
+    expect(container.querySelector('pre')).toBeNull();
+    privacyMode = false;
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await waitFor(() => expect(container.querySelector('pre')).toHaveTextContent('每次回答结尾'));
+    expect(screen.queryByText('隐私模式已开启')).toBeNull();
   });
 
   it('renders MemoryView top toolbar as a single non-wrapping row with primary 新建 button and AppMenu overflow', async () => {

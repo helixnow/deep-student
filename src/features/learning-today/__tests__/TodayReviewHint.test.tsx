@@ -127,7 +127,7 @@ describe('TodayReviewHint', () => {
     Object.assign(snapshot, { cards: 2, mistakes: 3, notes: 1 });
     todoState.count = 4;
     render(<TodayReviewHint />);
-    fireEvent.click(screen.getByText('错题复习'));
+    fireEvent.click(screen.getByText('题库复习'));
     fireEvent.click(screen.getByText('到期卡片'));
     fireEvent.click(screen.getByText('待复习笔记'));
     fireEvent.click(screen.getByText('今日待办'));

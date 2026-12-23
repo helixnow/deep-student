@@ -36,6 +36,30 @@ async function sample(
 }
 
 describe('lightweight presentation fidelity', () => {
+  it('preserves a subtitle default paragraph size specified by the slide', async () => {
+    const slide = await sample(page => {
+      page.addText('正文', { x: 1, y: 2, w: 8, h: 1 });
+    }, xml => xml.replace('<p:nvPr>', '<p:nvPr><p:ph type="subTitle"/>')
+      .replace(/<a:lstStyle\s*\/>|<a:lstStyle>.*?<\/a:lstStyle>/,
+        '<a:lstStyle><a:defPPr><a:defRPr sz="1900"/></a:defPPr></a:lstStyle>'));
+    expect(slide.querySelector<HTMLElement>('p span')?.style.fontSize).toBe('19px');
+  });
+
+  it('inherits body size for multi-line subtitles while keeping title and explicit run sizes', async () => {
+    const slide = await sample(page => {
+      page.addText('标题', { x: 1, y: 1, w: 8, h: 1 });
+      page.addText('这是一段需要在一行显示的文字。\n第二行正文\n第三行正文', {
+        x: 1.5, y: 2.5, w: 7, h: 1.92,
+      });
+      page.addText('指定字号', { x: 1, y: 4.5, w: 8, h: 1, fontSize: 21 });
+    }, xml => xml.replace(/<p:sp>[\s\S]*?<\/p:sp>/g, shape => {
+      const type = shape.includes('标题') ? 'ctrTitle' : 'subTitle';
+      return shape.replace('<p:nvPr>', `<p:nvPr><p:ph type="${type}"/>`);
+    }));
+    const runs = Array.from(slide.querySelectorAll<HTMLElement>('p span'));
+    expect(runs.map(run => run.style.fontSize)).toEqual(['44px', '32px', '32px', '32px', '21px']);
+  });
+
   it('restores a formula and its surrounding runs, using only one compatible drawing per placeholder', async () => {
     const slide = await sample(page => {
       page.addText('Heading', { x: 1, y: 0, w: 8, h: 0.5 });

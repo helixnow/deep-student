@@ -55,8 +55,6 @@ export interface FinderFileItemProps {
   isDragging?: boolean;
   /** 拖拽悬停在此项上（只对文件夹有效） */
   isDropTarget?: boolean;
-  /** spring-load 预备高亮（悬停文件夹倒计时中） */
-  isSpringLoading?: boolean;
   /** 是否正在内联编辑 */
   isEditing?: boolean;
   /** 内联编辑确认回调 */
@@ -80,7 +78,7 @@ export interface FinderFileItemProps {
 interface SortableFinderFileItemProps extends FinderFileItemProps {
   id: string;
   enableDrag?: boolean;
-  /** 是否有活跃拖拽会话；false 时强制清零 isDropTarget/isSpringLoading 防止残留边框 */
+  /** 是否有活跃拖拽会话；false 时强制清零 isDropTarget 防止残留边框 */
   isDragActive?: boolean;
 }
 
@@ -278,7 +276,6 @@ export const FinderFileItem = React.memo(function FinderFileItem({
   isDragOverlay = false,
   isDragging = false,
   isDropTarget = false,
-  isSpringLoading = false,
   isEditing = false,
   onEditConfirm,
   onEditCancel,
@@ -419,11 +416,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
 
   if (viewMode === 'list') {
     const activeDropTarget = isDropTarget && item.type === 'folder';
-    const activeSpringLoading = isSpringLoading && item.type === 'folder' && !activeDropTarget;
     return (
       <div
         data-drop-target={activeDropTarget ? 'true' : undefined}
-        data-spring-loading={activeSpringLoading ? 'true' : undefined}
         className={cn(
           // 触屏/移动壳行高 64px（LIST_ITEM_HEIGHT_TOUCH），用 px 而非 rem，避免根字号把 4rem 缩成 56px
           "@container/finder-row group group/select relative flex h-full min-h-10 min-w-0 overflow-hidden items-center gap-2 px-3 py-1.5 cursor-default select-none",
@@ -439,7 +434,6 @@ export const FinderFileItem = React.memo(function FinderFileItem({
           isDragging && "opacity-40",
           isDragOverlay && "bg-primary text-primary-foreground shadow-lg",
           activeDropTarget && "outline outline-2 outline-primary outline-offset-[-2px] bg-primary/10",
-          activeSpringLoading && "outline outline-2 outline-primary/60 outline-offset-[-2px] bg-primary/10"
         )}
         title={rowTitle}
         onClick={handleClick}
@@ -731,11 +725,9 @@ export const FinderFileItem = React.memo(function FinderFileItem({
     isSelected ? 'bg-primary text-primary-foreground' : 'text-foreground/85',
   );
   const activeGridDropTarget = isDropTarget && item.type === 'folder';
-  const activeGridSpringLoading = isSpringLoading && item.type === 'folder' && !activeGridDropTarget;
   return (
     <div
       data-drop-target={activeGridDropTarget ? 'true' : undefined}
-      data-spring-loading={activeGridSpringLoading ? 'true' : undefined}
       className={cn(
         "group group/select relative flex flex-col items-center justify-start cursor-default select-none",
         isTrashView
@@ -746,7 +738,6 @@ export const FinderFileItem = React.memo(function FinderFileItem({
         isDragging && "opacity-40",
         isDragOverlay && "drop-shadow-lg",
         activeGridDropTarget && "rounded-lg bg-primary/10 outline outline-2 outline-primary",
-        activeGridSpringLoading && "rounded-lg bg-primary/10 outline outline-2 outline-primary/60"
       )}
       onClick={handleClick}
       onDoubleClick={handleDoubleClick}
@@ -1006,9 +997,8 @@ export const SortableFinderFileItem = React.memo(function SortableFinderFileItem
     [setDragRef, setDropRef]
   );
 
-  // 仅在拖拽活跃时允许展示 drop-target / spring-load 高亮，彻底防止拖拽异常取消后残留边框
+  // 仅在拖拽活跃时允许展示 drop-target 高亮，彻底防止拖拽异常取消后残留边框
   const isDropTarget = isDragActive && Boolean(props.isDropTarget || isOver) && isFolder && !isDragging;
-  const isSpringLoading = isDragActive && Boolean(props.isSpringLoading) && isFolder && !isDragging;
   // ★ 剥离 @dnd-kit 在 disabled={!enableDrag} 时注入的 aria-disabled="true" 与 role="button"：
   // 否则内联新建/重命名输入框以及回收站条目会被无障碍树与 Playwright 判定为 disabled！
   const {
@@ -1044,7 +1034,6 @@ export const SortableFinderFileItem = React.memo(function SortableFinderFileItem
         {...props}
         isDragging={isDragActive && isDragging}
         isDropTarget={isDropTarget}
-        isSpringLoading={isSpringLoading}
       />
     </div>
   );

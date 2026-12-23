@@ -1,14 +1,15 @@
 import React from 'react';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { PreviewSearchContext, type CellSearchResults } from '@/components/shared/PreviewSearchContext';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import XlsxPreview from '../XlsxPreview';
 
 vi.mock('@/components/custom-scroll-area', () => ({
   CustomScrollArea: ({ children, viewportRef }: { children: React.ReactNode; viewportRef: React.MutableRefObject<HTMLDivElement | null> }) => (
     <div data-testid="viewport" ref={node => {
-      if (node) node.scrollTo = vi.fn();
+      if (node && !vi.isMockFunction(node.scrollTo)) node.scrollTo = vi.fn();
       viewportRef.current = node;
     }}>{children}</div>
   ),
@@ -36,6 +37,43 @@ async function openBook(book: ExcelJS.Workbook, modify?: (zip: JSZip) => Promise
 }
 
 describe('XlsxPreview grid', () => {
+  it('searches formatted cells across sheets and navigates to virtual rows', async () => {
+    const book = new ExcelJS.Workbook();
+    book.addWorksheet('登记').addRow(['周五']);
+    const other = book.addWorksheet('复核');
+    other.getCell('B1').value = '周五志愿者';
+    other.getCell('C1204').value = 0.75;
+    other.getCell('C1204').numFmt = '0%';
+    const input = Buffer.from(await book.xlsx.writeBuffer()).toString('base64');
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(350);
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(660);
+    const results = vi.fn<(value: CellSearchResults | null) => void>();
+    const search = (query: string) => (
+      <PreviewSearchContext.Provider value={{ query, setCells: results }}>
+        <XlsxPreview base64Content={input} fileName="grid.xlsx" />
+      </PreviewSearchContext.Provider>
+    );
+    const view = render(search('周五'));
+    await waitFor(() => expect(screen.getByText('周五')).toHaveAttribute('data-xlsx-search-current'));
+    expect(results.mock.lastCall?.[0]).toMatchObject({ count: 2, sheetName: '登记' });
+    act(() => results.mock.lastCall?.[0]?.navigate(1));
+    expect(screen.getByText('周五志愿者')).toHaveAttribute('data-xlsx-search-current');
+    expect(results.mock.lastCall?.[0]).toMatchObject({ current: 1, sheetName: '复核' });
+    fireEvent.click(screen.getByRole('tab', { name: '登记' }));
+    expect(results.mock.lastCall?.[0]).toMatchObject({ current: 1, sheetName: '登记' });
+    expect(screen.getByText('周五')).not.toHaveAttribute('data-xlsx-search-current');
+    vi.mocked(screen.getByTestId('viewport').scrollTo).mockClear();
+    view.rerender(search('75%'));
+    expect(results.mock.lastCall?.[0]).toMatchObject({ count: 1, current: 0 });
+    const viewport = screen.getByTestId('viewport');
+    expect(viewport.scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: expect.any(Number) }));
+    fireEvent.scroll(viewport, { target: { scrollTop: 1204 * 29 - 350 } });
+    await waitFor(() => expect(screen.getByText('75%')).toHaveAttribute('data-xlsx-search-current'));
+    view.rerender(search('不存在'));
+    expect(results.mock.lastCall?.[0]).toMatchObject({ count: 0 });
+    expect(screen.getByText('75%')).not.toHaveAttribute('data-xlsx-search-current');
+  });
+
   it('reads prefixed SpreadsheetML and shows literals, quoted currency and all three number sections', async () => {
     const book = new ExcelJS.Workbook();
     const sheet = book.addWorksheet('A & B');

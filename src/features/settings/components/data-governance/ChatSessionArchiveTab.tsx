@@ -1,6 +1,7 @@
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Warning,
@@ -51,6 +52,7 @@ export const ChatSessionArchiveTab: React.FC = () => {
   const [activeGroups, setActiveGroups] = useState<SessionGroup[]>([]);
   const [loading, setLoading] = useState(true);
   const loadRevision = useRef(0);
+  const pendingLoad = useRef(false);
   const [busySessions, setBusySessions] = useState<ReadonlySet<string>>(() => new Set());
   const [actionGroupId, setActionGroupId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState(false);
@@ -62,6 +64,9 @@ export const ChatSessionArchiveTab: React.FC = () => {
 
   const loadArchivedSessions = useCallback(async () => {
     const revision = ++loadRevision.current;
+    pendingLoad.current = true;
+    setConfirmingPermanentDeleteId(null);
+    setConfirmingPermanentDeleteGroupId(null);
     setLoading(true);
     const loadAllArchivedSessions = async (): Promise<ChatSession[]> => {
       const allSessions: ChatSession[] = [];
@@ -99,6 +104,7 @@ export const ChatSessionArchiveTab: React.FC = () => {
     setLoadError([sessionsResult, archivedResult, activeResult].some(result =>
       result.status === 'rejected' || !Array.isArray(result.value)
     ));
+    pendingLoad.current = false;
     setLoading(false);
   }, []);
 
@@ -106,8 +112,20 @@ export const ChatSessionArchiveTab: React.FC = () => {
   useRefreshOnReturn(loadArchivedSessions);
 
   useEffect(() => {
-    void loadArchivedSessions();
-    return invalidateLoad;
+    let mounted = true;
+    const reload = () => { if (mounted) void loadArchivedSessions(); };
+    const listeners = ['chat-v2:sessions-updated', 'chat-v2:groups-updated'].map(event =>
+      listen(event, reload).catch(() => undefined)
+    );
+    window.addEventListener('ds-webui-reconnected', reload);
+    reload();
+    return () => {
+      mounted = false;
+      window.removeEventListener('ds-webui-reconnected', reload);
+      pendingLoad.current = false;
+      invalidateLoad();
+      for (const subscription of listeners) void subscription.then(stop => stop?.());
+    };
   }, [invalidateLoad, loadArchivedSessions]);
 
   const sessionCountLabel = useMemo(() => {
@@ -164,10 +182,10 @@ export const ChatSessionArchiveTab: React.FC = () => {
       } else {
         await invoke('chat_v2_restore_session', { sessionId });
       }
-      // A refresh started in another window focus cycle may still contain this row.
-      invalidateLoad();
-      setLoading(false);
       setSessions(current => current.filter(session => session.id !== sessionId));
+      // An in-flight snapshot may predate this write but include a different
+      // device's changes. Replace it with a fresh read instead of discarding both.
+      if (pendingLoad.current) void loadArchivedSessions();
       window.dispatchEvent(new CustomEvent('chat-v2:sessions-updated'));
       showGlobalNotification('success', operation === 'delete'
         ? t('data:governance.archive_delete_success')
@@ -183,7 +201,7 @@ export const ChatSessionArchiveTab: React.FC = () => {
         return next;
       });
     }
-  }, [actionGroupId, busySessions, invalidateLoad, t]);
+  }, [actionGroupId, busySessions, loadArchivedSessions, t]);
 
   const restoreGroup = useCallback(async (groupId: string) => {
     setConfirmingPermanentDeleteId(null);

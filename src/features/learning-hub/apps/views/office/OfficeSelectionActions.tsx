@@ -19,14 +19,15 @@ export interface OfficeSelectionActionsProps extends OfficeSelection {
   editing: boolean;
   readOnly?: boolean;
   version?: number;
-  selectionAfterInput?: () => Promise<{ selection: string; version: number }>;
+  selectionAfterInput?: () => Promise<{ selection: string; version: number } & Partial<Pick<OfficeSelection, 'part' | 'partName' | 'params'>>>;
+  onLightweight?: () => void;
   onApply: (original: string, replacement: string) => Promise<void>;
 }
 
 type Action = 'read' | 'ask' | 'cards' | 'copy' | 'rewrite' | 'apply';
 
 /** One button in the native toolbar. All actions use the selection frozen when the user opened it. */
-export function OfficeSelectionActions({ editing, onApply, readOnly = false, selectionAfterInput, ...current }: OfficeSelectionActionsProps) {
+export function OfficeSelectionActions({ editing, onApply, readOnly = false, selectionAfterInput, onLightweight, ...current }: OfficeSelectionActionsProps) {
   const { t } = useTranslation(['chatV2', 'learningHub']);
   const label = (key: string) => t(`learningHub:officeSelection.${key}`);
   const targetSessionId = useSelectionTargetSessionId();
@@ -47,7 +48,7 @@ export function OfficeSelectionActions({ editing, onApply, readOnly = false, sel
   const text = passage.selection;
   const changed = Boolean(snapshot && (snapshot.targetSessionId !== targetSessionId ||
     passage.resourceId !== current.resourceId || passage.fileName !== current.fileName ||
-    passage.format !== current.format || passage.part !== current.part || passage.partName !== current.partName ||
+    passage.format !== current.format || (!passage.params?.rect && (passage.part !== current.part || passage.partName !== current.partName)) ||
     passage.locator !== current.locator || passage.version !== current.version || text !== current.selection));
 
   const begin = (action: Action) => {
@@ -190,6 +191,16 @@ export function OfficeSelectionActions({ editing, onApply, readOnly = false, sel
   const filename = splitFilenameForMiddleEllipsis(passage.fileName);
   const copyLabel = label(copied ? 'copied' : replacement !== undefined ? 'copyResult' : 'copy');
   const excerptClass = 'whitespace-pre-wrap [overflow-wrap:anywhere] text-sm leading-relaxed select-text';
+  const wordHint = passage.format === 'docx' && (
+    <div className="text-xs leading-relaxed text-muted-foreground">
+      <p>{label(text.trim() ? 'wordHint' : 'wordEmpty')}</p>
+      {onLightweight && (
+        <DsButton size="sm" variant="ghost" className="!px-0 text-xs text-primary underline" onClick={() => { finish(); onLightweight(); }}>
+          {t('learningHub:officeEditor.lightweight')}
+        </DsButton>
+      )}
+    </div>
+  );
   return (
     <>
       <Popover open={visible} onOpenChange={setOpen}>
@@ -212,7 +223,7 @@ export function OfficeSelectionActions({ editing, onApply, readOnly = false, sel
                 <DsButton size="sm" variant="ghost" onClick={() => void read()}>{label('retry')}</DsButton>
               </div>
             ) : <p role="status" className="text-sm text-muted-foreground">{label('reading')}</p>
-          ) : !text.trim() ? <p className="text-sm text-muted-foreground">{label('empty')}</p> : (
+          ) : !text.trim() ? wordHint || <p className="text-sm text-muted-foreground">{label('empty')}</p> : (
             <>
               <div className="flex min-w-0 shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
                 <DsButton variant="ghost" size="sm" className="min-w-0 !shrink flex-1 !justify-start !px-0 text-xs"
@@ -235,6 +246,7 @@ export function OfficeSelectionActions({ editing, onApply, readOnly = false, sel
               {readOnly || replacement === undefined ? (
                 <div className="min-h-0 space-y-2 overflow-auto overscroll-contain">
                   <p className={expanded ? excerptClass : `line-clamp-2 ${excerptClass}`}>{text}</p>
+                  {wordHint}
                   <div className={`flex shrink-0 items-center gap-1${readOnly ? '' : ' border-b border-border/50 pb-2'}`}>
                     <DsButton size="sm" variant="ghost" className="min-w-0 flex-1 gap-1 !px-1 text-xs"
                       disabled={disabled} onClick={() => void learn('ask')}>

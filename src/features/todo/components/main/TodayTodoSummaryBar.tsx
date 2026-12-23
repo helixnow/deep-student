@@ -4,7 +4,7 @@
  * 设计目标：
  * - 自然学习任务语言（零 FSRS 等工程缩写）
  * - 窄屏上下紧凑双行、宽容器单行左指标右动作：
- *   第一行单行不折行并列展示到期指标（如「闪卡 5 · 错题 1 · 待办 3」），
+ *   第一行单行不折行并列展示到期指标（如「闪卡 5 · 题目 1 · 待办 3」），
  *   紧跟 h-9（36px）干练冲刺主按钮，消除三行松散换行与左下角大块死白。
  */
 import React, { useSyncExternalStore } from 'react';
@@ -134,8 +134,8 @@ export const TodayTodoSummaryBar: React.FC<TodayTodoSummaryBarProps> = ({
       key: 'mistakes',
       testId: 'today-summary-mistakes',
       icon: <WarningDiamond size={14} aria-hidden="true" />,
-      shortLabel: t('learningHub:todaySummary.mistakesShort', { defaultValue: '错题' }),
-      fullLabel: t('learningHub:todaySummary.mistakesFull', { defaultValue: '待复习错题' }),
+      shortLabel: t('learningHub:todaySummary.mistakesShort', { defaultValue: '题目' }),
+      fullLabel: t('learningHub:todaySummary.mistakesFull', { defaultValue: '待复习题目' }),
       count: today.mistakes,
       onClick: () => openTodayReviewTarget('mistakes'),
     },

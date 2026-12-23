@@ -3,7 +3,7 @@
  *
  * 快速添加交互：
  * - 输入时实时解析日期/时间/优先级/重复/提醒/标签，以 chip 内联预览
- * - 每个 chip 可点击 × 移除（把对应 token 从输入文本中剥掉）
+ * - 点击 × 移除识别的字段，取消番茄预估时把时长保留在标题里
  * - Enter 连续添加：提交后保持展开与焦点，可流水式录入
  * - 添加成功时加号图标弹跳转绿（todo-quickadd-pop）
  */
@@ -25,6 +25,7 @@ import { PRIORITY_CONFIG, repeatRuleLabel, serializeRepeatRule } from '../../typ
 import {
   normalizeQuickAddInput,
   parseQuickAddInput,
+  stripQuickAddTokens,
   type QuickAddTokenType,
 } from '../../quickAddParser';
 import { reminderFromDue } from './detail/quickOptions';
@@ -166,7 +167,7 @@ export const TodoQuickAdd: React.FC<{
     inputRef,
     onSaved: showReceipt,
   });
-  const { title, priority, dueDate, suppressDefaultDue } = draft;
+  const { title, priority, dueDate, suppressDefaultDue, literalDuration } = draft;
   const [isExpanded, setIsExpanded] = useState(() => Boolean(title || dueDate || priority !== 'none'));
   const [isComposing, setIsComposing] = useState(false);
   /** 添加成功微动效（加号弹跳转绿），animation key 触发重播 */
@@ -222,7 +223,10 @@ export const TodoQuickAdd: React.FC<{
 
   // 自然语言解析（如「明天交作业 !高」），结果以 chip 预览，提交时应用
   const today = useLocalDateKey();
-  const parsed = useMemo(() => parseQuickAddInput(title, parseLocalDateNoon(today) ?? new Date()), [title, today]);
+  const parsed = useMemo(
+    () => parseQuickAddInput(title, parseLocalDateNoon(today) ?? new Date(), literalDuration),
+    [title, today, literalDuration],
+  );
   // 输入、表单和提交共用一份结果。手动改期时，随任务生成的提醒也要跟随日期。
   const finalDueDate = dueDate || parsed.dueDate || (suppressDefaultDue ? undefined : defaultDueDate);
   const finalPriority = priority !== 'none' ? priority : (parsed.priority ?? 'none');
@@ -261,15 +265,21 @@ export const TodoQuickAdd: React.FC<{
   const removeTokenSpans = useCallback(
     (spans: Array<{ start: number; end: number }>, refocus = true) => {
       if (spans.length === 0) return;
-      let next = title;
-      for (const s of [...spans].sort((a, b) => b.start - a.start)) {
-        next = `${next.slice(0, s.start)} ${next.slice(s.end)}`;
-      }
-      patch({ title: next.replace(/\s{2,}/g, ' ').trim() });
+      // A token may sit inside a dismissed duration ("10 #英语 分钟").
+      // Remove it from the literal too so removing the tag cannot re-enable estimates.
+      const offset = literalDuration ? title.indexOf(literalDuration) : -1;
+      const inside = literalDuration && offset >= 0
+        ? spans.filter(s => s.start >= offset && s.end <= offset + literalDuration.length)
+          .map(s => ({ start: s.start - offset, end: s.end - offset }))
+        : [];
+      patch({
+        title: stripQuickAddTokens(title, spans),
+        literalDuration: literalDuration && inside.length ? stripQuickAddTokens(literalDuration, inside) : literalDuration,
+      });
       // 手工选择优先级或日期时保留控件焦点，避免打断方向键操作和唤起软键盘。
       if (refocus) inputRef.current?.focus();
     },
-    [title, patch],
+    [title, patch, literalDuration],
   );
 
   const removeTokensOfTypes = useCallback(
@@ -286,7 +296,7 @@ export const TodoQuickAdd: React.FC<{
     const finalTitle = (parsed.title || title).trim();
     if (!finalTitle) return;
     // Hand off this entry before awaiting storage. Late replies must never clear the next draft.
-    patch({ title: '', priority: 'none', dueDate: '', suppressDefaultDue: false });
+    patch({ title: '', priority: 'none', dueDate: '', suppressDefaultDue: false, literalDuration: undefined });
     inputRef.current?.focus();
     await submit({
       estimatedPomodoros: parsed.estimatedPomodoros,
@@ -304,10 +314,10 @@ export const TodoQuickAdd: React.FC<{
       if (!containerRef.current || current.title || current.dueDate || current.priority !== 'none' ||
           current.suppressDefaultDue || draftRef.current.targetListId !== targetListId ||
           draftRef.current.defaultDueDate !== defaultDueDate) return false;
-      patch({ title, priority, dueDate, suppressDefaultDue });
+      patch({ title, priority, dueDate, suppressDefaultDue, literalDuration });
       return true;
     });
-  }, [title, parsed, finalPriority, finalDueDate, reminder, priority, dueDate, suppressDefaultDue, defaultDueDate, targetListId, resolvedList, submit, isSubmitting, patch]);
+  }, [title, parsed, finalPriority, finalDueDate, reminder, priority, dueDate, suppressDefaultDue, literalDuration, defaultDueDate, targetListId, resolvedList, submit, isSubmitting, patch]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -383,7 +393,11 @@ export const TodoQuickAdd: React.FC<{
           onBlur={() => setIsComposing(false)}
           onChange={(e) => {
             setIsComposing(false);
-            patch({ title: e.target.value });
+            const value = e.target.value;
+            patch({
+              title: value,
+              literalDuration: literalDuration && value.includes(literalDuration) ? literalDuration : undefined,
+            });
           }}
           onKeyDown={handleKeyDown}
           onFocus={() => setIsExpanded(true)}
@@ -485,10 +499,11 @@ export const TodoQuickAdd: React.FC<{
                 tone="muted"
                 icon={<Brain size={10} />}
                 label={t('todo:stats.pomodoroLoad', { count: parsed.estimatedPomodoros })}
-                removeLabel={removeChipLabel}
-                onRemove={
-                  parsed.durationToken ? () => removeTokensOfTypes('duration') : undefined
-                }
+                removeLabel={t('todo:quickAdd.keepDuration')}
+                onRemove={() => {
+                  patch({ literalDuration: parsed.durationToken });
+                  inputRef.current?.focus();
+                }}
               />
             )}
           </div>

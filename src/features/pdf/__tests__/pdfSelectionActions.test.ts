@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  buildPdfQuoteHref,
   buildSelectionLocator,
   buildSelectionNoteContent,
   formatSelectionQuoteBlock,
   resolveSelectionMenuFrame,
 } from '../pdfSelectionActions';
+
+it('keeps the final code point of a legacy quote intact when truncating an excerpt', () => {
+  const prefix = 'x'.repeat(119);
+  const href = buildPdfQuoteHref('file_a', 1, prefix + '𠮷abc');
+  expect(new URL(href).searchParams.get('quote')).toBe(prefix + '𠮷');
+});
 
 describe('buildSelectionLocator', () => {
   it('emits the page:N locator convention', () => {

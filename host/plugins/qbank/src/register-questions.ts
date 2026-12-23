@@ -1,5 +1,5 @@
 import type {
-  CreateQuestionParams, QuestionFilters, QuestionSearchFilters, UpdateQuestionParams,
+  CreateQuestionParams, QuestionFilters, QuestionSearchFilters, SubmitAnswerRequest, UpdateQuestionParams,
 } from '../api.ts';
 import type { MistakeListFilters } from '../repository/questions.ts';
 import {
@@ -12,7 +12,8 @@ import {
 } from '../../../platform/errors/api.ts';
 import * as questions from './question-service.ts';
 import { updateLinkedMaterial, type LinkedMaterialEdit } from './authoring-service.ts';
-import { serviceCall, type QbankPluginDeps } from './plugin-deps.ts';
+import { serviceCall, serviceCallAsync, type QbankPluginDeps } from './plugin-deps.ts';
+import { submitImmediateAnswer } from './practice-service.ts';
 
 interface ListQuestionsRequest { exam_id: string; filters?: QuestionFilters | null; page?: number; page_size?: number }
 interface ListMistakesRequest { filters?: MistakeListFilters; page?: number; page_size?: number }
@@ -26,10 +27,6 @@ interface UpdateQuestionRequest {
   material_edit?: LinkedMaterialEdit;
 }
 interface BatchUpdateQuestionsRequest { question_ids: string[]; params: UpdateQuestionParams }
-interface SubmitAnswerRequest {
-  question_id: string; user_answer: string; is_correct_override?: boolean | null;
-  client_request_id?: string | null; regrade_submission_id?: string | null;
-}
 
 /** Question CRUD, answer submission, stats and progress commands. */
 export function registerQuestions(deps: QbankPluginDeps): void {
@@ -114,6 +111,13 @@ export function registerQuestions(deps: QbankPluginDeps): void {
       assertString('qbank_submit_answer', req.user_answer, 'request.user_answer');
     });
     const { request } = rawArgs;
+    const round = request.immediate_practice;
+    if (round) return serviceCallAsync(async () => {
+      const host = await deps.practiceHost();
+      const { result, completed } = submitImmediateAnswer(host, request.question_id, request.user_answer, round);
+      if (completed) ctx.backendEvents.emit('qbank://changed', { exam_id: round.scope_id, reason: 'practice_submitted' });
+      return result;
+    });
     return serviceCall(() => {
       const submissionId = request.regrade_submission_id?.trim();
       if (submissionId && request.is_correct_override != null) {

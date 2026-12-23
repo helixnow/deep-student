@@ -266,6 +266,34 @@ describe('EnhancedPdfViewer — debounced ResizeObserver (SOTA03 P0)', () => {
     stop();
   });
 
+  it.each(['wb-shell-dragging', 'wb-shell-resizing'])('waits for the owning shell to release %s', async (gesture) => {
+    const mock = installMockResizeObserver();
+    restoreResizeObserver = mock.restore;
+    const shell = document.createElement('section');
+    const el = shell.appendChild(document.createElement('div'));
+    shell.classList.add(gesture);
+    const onResize = vi.fn();
+    const stop = observeDebouncedResize(el, onResize);
+    mock.instances[0].trigger(880);
+    vi.advanceTimersByTime(1000);
+    mock.instances[0].trigger(910);
+    vi.advanceTimersByTime(1000);
+    expect(onResize).not.toHaveBeenCalled();
+    shell.classList.remove(gesture);
+    await Promise.resolve();
+    vi.advanceTimersByTime(PDF_RESIZE_DEBOUNCE_MS);
+    expect(onResize).toHaveBeenCalledOnce();
+    expect(onResize.mock.calls[0][0][0].contentRect.width).toBe(910);
+    shell.classList.add(gesture);
+    mock.instances[0].trigger(770);
+    vi.advanceTimersByTime(1000);
+    stop();
+    shell.classList.remove(gesture);
+    await Promise.resolve();
+    vi.advanceTimersByTime(1000);
+    expect(onResize).toHaveBeenCalledOnce();
+  });
+
   it('cleanup cancels a pending debounced resize and disconnects the observer', () => {
     const mock = installMockResizeObserver();
     restoreResizeObserver = mock.restore;

@@ -96,6 +96,11 @@ function isBlockedByGlobalOverlay(target: HTMLElement | null): boolean {
   return false;
 }
 
+function canvasNodeSelector(id: string): string {
+  const escaped = globalThis.CSS?.escape?.(id) ?? id.replace(/["\\]/g, '\\$&');
+  return `.react-flow__node[data-id="${escaped}"]`;
+}
+
 function isEscapeBlockedByOverlay(target: HTMLElement | null): boolean {
   if (target?.closest?.(ESCAPE_OVERLAY_TARGET_SELECTOR)) {
     return true;
@@ -177,8 +182,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
         if (active && active !== document.body && active !== canvas && active !== canvas.closest('.mindmap-container') &&
             !(canvas.contains(active) && active.matches('.react-flow__node, [role="treeitem"]'))) return true;
         if (isBlockedByGlobalOverlay(active)) return true;
-        const escaped = globalThis.CSS?.escape?.(id) ?? id.replace(/["\\]/g, '\\$&');
-        const item = canvas.querySelector<HTMLElement>(`.react-flow__node[data-id="${escaped}"] [role="treeitem"]`);
+        const item = canvas.querySelector<HTMLElement>(`${canvasNodeSelector(id)} [role="treeitem"]`);
         if (!item) return false;
         if (active !== item) item.focus({ preventScroll: true });
         return true;
@@ -550,11 +554,7 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
 
         // 测试环境无 ReactFlow 实例时安全回退限域 DOM 查找
         const queryRoot: ParentNode = containerRefRef.current?.current ?? globalThis.document;
-        const escaped =
-          typeof CSS?.escape === 'function' ? CSS.escape(focusedNodeId) : focusedNodeId;
-        const current = queryRoot.querySelector<HTMLElement>(
-          `.react-flow__node[data-id="${escaped}"]`,
-        );
+        const current = queryRoot.querySelector<HTMLElement>(canvasNodeSelector(focusedNodeId));
         if (!current) return false;
         const candidates = Array.from(
           queryRoot.querySelectorAll<HTMLElement>('.react-flow__node[data-id]'),
@@ -912,6 +912,17 @@ export function useMindMapKeyboard(options?: UseMindMapKeyboardOptions): void {
           e.preventDefault();
           handled();
           const targetIds = selection.length > 0 ? selection : [focusedNodeId];
+          if (viewRootId && targetIds.some(id => !getCachedNodeIndex(root).nodeById.has(id))) return;
+          // 搜索定位可能早于异步布局和镜头平移。仅凭焦点删除前，确认该主题已出现在当前画布。
+          // 显式多选可以跨屏（例如全选），不要求整组选区同时挂载。
+          if (!selection.length && canvas) {
+            const node = canvas.querySelector<HTMLElement>(canvasNodeSelector(focusedNodeId));
+            if (!node) return;
+            const item = node.getBoundingClientRect();
+            const viewport = canvas.getBoundingClientRect();
+            if (item.right <= viewport.left || item.left >= viewport.right ||
+                item.bottom <= viewport.top || item.top >= viewport.bottom) return;
+          }
           storeState.deleteNodes(targetIds);
           return;
         }

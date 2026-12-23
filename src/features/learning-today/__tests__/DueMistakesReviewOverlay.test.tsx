@@ -37,7 +37,7 @@ describe('DueMistakesReviewOverlay', () => {
     openDueMistakesReview();
   });
 
-  it('starts one review session over due mistakes from several question sets', async () => {
+  it('starts one review session over due questions from several question sets', async () => {
     loadDueMistakeItems.mockResolvedValue({ items: [item('a', 'exam-1'), item('b', 'exam-2')], missing: 0 });
     render(<DueMistakesReviewOverlay />);
 
@@ -57,7 +57,7 @@ describe('DueMistakesReviewOverlay', () => {
     loadDueMistakeItems.mockResolvedValue({ items: [], missing: 0 });
     render(<DueMistakesReviewOverlay />);
 
-    await screen.findByText('今天没有到期的错题');
+    await screen.findByText('今天没有到期的题目');
     expect(useReviewPlanStore.getState().session.isActive).toBe(false);
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
@@ -69,14 +69,14 @@ describe('DueMistakesReviewOverlay', () => {
     loadDueMistakeItems.mockRejectedValue(new Error('db locked'));
     render(<DueMistakesReviewOverlay />);
     await waitFor(() => expect(screen.getByText('db locked')).toBeInTheDocument());
-    expect(screen.getByText('加载到期错题失败')).toBeInTheDocument();
+    expect(screen.getByText('加载到期题目失败')).toBeInTheDocument();
   });
 
   it('retries a failed load in place and confirms Escape on a desktop review', async () => {
     loadDueMistakeItems.mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce({ items: [item('a', 'exam-1')], missing: 1, failed: 1 });
     render(<ContainerSizeProvider width={960}><DueMistakesReviewOverlay /></ContainerSizeProvider>);
-    expect(await screen.findByRole('alert')).toHaveTextContent('加载到期错题失败');
+    expect(await screen.findByRole('alert')).toHaveTextContent('加载到期题目失败');
     fireEvent.click(screen.getByRole('button', { name: '重试' }));
     await screen.findByTestId('review-session');
     expect(screen.getByText(/暂时无法读取/)).toBeInTheDocument();

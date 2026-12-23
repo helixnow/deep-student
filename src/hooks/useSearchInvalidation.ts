@@ -47,6 +47,7 @@ export function useSearchInvalidation(
     };
     const stopLocal = registerEventEntries([
       { target: 'window', type: 'data-governance:local-change', listener: refreshAll },
+      { target: 'window', type: 'ds-webui-reconnected', listener: refreshAll },
       { target: 'window', type: SYNC_PROGRESS_EVENT, listener: toTypedEventListener(onSync) },
       { target: 'window', type: 'focus', listener: refreshAll },
       { target: 'document', type: 'visibilitychange', listener: () => {
@@ -63,7 +64,7 @@ export function useSearchInvalidation(
         { target: 'window', type: 'chat-v2:groups-updated', listener: refreshSessions },
       ]));
       subscriptions.push(listen('chat-v2:groups-updated', refreshSessions));
-      if (shownEvent) subscriptions.push(listen('chat-v2:sessions-updated', refreshSessions));
+      subscriptions.push(listen('chat-v2:sessions-updated', refreshSessions));
     }
     if (files) {
       stops.push(registerEventEntries([

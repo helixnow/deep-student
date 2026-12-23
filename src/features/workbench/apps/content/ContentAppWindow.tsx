@@ -41,6 +41,7 @@ export function createContentWindowComponent(type: ResourceType): React.FC<AppWi
     instanceKey,
     launchPayload,
     isActive,
+    isVisible,
     renderThrottleMs = 0,
     onTitleChange,
     requestClose,
@@ -139,6 +140,7 @@ export function createContentWindowComponent(type: ResourceType): React.FC<AppWi
             dstuPath={`/${resourceId}`}
             strictType
             isActive={isActive}
+            isVisible={isVisible}
             hostWindowId={windowId}
             onTitleChange={handleTitleChange}
             onClose={requestClose}

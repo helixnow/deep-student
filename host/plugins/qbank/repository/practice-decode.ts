@@ -83,6 +83,7 @@ export const practiceDraft: Decoder<PracticeDraft> = struct<PracticeDraft>('Prac
   questions: req(vec(question)), answers: req(map(string)), marked_ids: req(vec(string)),
   current_index: req(usize), elapsed_seconds: req(u32), duration_seconds: opt(u32), deadline: opt(string),
   revision: req(i64), created_at: req(string), updated_at: req(string),
+  immediate_results: opt(vec(practiceResult), true),
 });
 
 /** qbank_practice.rs:65 */

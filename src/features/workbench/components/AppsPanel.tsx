@@ -30,7 +30,7 @@ import { useWindowStore } from '../core/windowStore';
 import { workbenchBus } from '../core/workbenchBus';
 import type { AppDefinition } from '../core/types';
 import { formatShortcut, shortcutManager, useCommandPaletteSafe, type Command } from '@/command-palette';
-import { SearchFeedback } from '@/components/SearchFeedback';
+import { LibrarySearchHint, SearchFeedback } from '@/components/SearchFeedback';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import {
   CONTENT_SEARCH_MIN_CHARS,
@@ -845,6 +845,8 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
               if (chatState.failures.length) chatState.retry();
             }}
           />
+          {open && searching && !shortQuery && !loading && !failures.includes('files') && !showEmpty
+            && <LibrarySearchHint />}
           {showContentLoading ? (
             <div className="wb-apps-loading" data-testid="wb-apps-loading" role="status">
               {t('workbench:appsPanel.searching')}
@@ -855,9 +857,7 @@ const AppsPanelComponent: React.FC<AppsPanelProps> = ({ className }) => {
               <span className="wb-apps-empty-title">
                 {t('workbench:appsPanel.empty')}
               </span>
-              <span className="wb-apps-empty-hint">
-                {t('workbench:appsPanel.emptyHint')}
-              </span>
+              <LibrarySearchHint empty />
               <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
                 <DsButton
                   type="button"

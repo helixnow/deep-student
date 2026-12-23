@@ -12,6 +12,7 @@ import { Eye } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import type { AnkiCard, CustomAnkiTemplate } from '@/types';
 import { AnkiTemplateCardFace } from './AnkiTemplateCardFace';
+import { isInternalCardField } from '@/utils/isInternalCardField';
 import { cn } from '@/utils/cn';
 
 export interface AnkiCardPreviewPanelProps {
@@ -34,6 +35,7 @@ export const AnkiCardPreviewPanel: React.FC<AnkiCardPreviewPanelProps> = ({
   }, [cardIdentity]);
 
   if (!card) return null;
+  const fields = Object.entries({ ...card.fields, ...card.extra_fields }).filter(([key]) => !isInternalCardField(key));
 
   return (
     <div className={cn('flex min-w-0 flex-col gap-3', className)}>
@@ -100,13 +102,13 @@ export const AnkiCardPreviewPanel: React.FC<AnkiCardPreviewPanelProps> = ({
           </div>
         ) : null}
 
-        {card.fields && Object.keys(card.fields).length > 0 ? (
+        {fields.length > 0 ? (
           <details>
             <summary className="cursor-pointer select-none py-1 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:py-3 font-mono text-xs tabular-nums text-muted-foreground">
-              {t('anki:extra_fields')} ({Object.keys(card.fields).length})
+              {t('anki:extra_fields')} ({fields.length})
             </summary>
             <div className="mt-1 space-y-1">
-              {Object.entries(card.fields).map(([key, value]) => (
+              {fields.map(([key, value]) => (
                 <div key={key} className="flex min-w-0 items-baseline gap-2 text-xs">
                   <span className="shrink-0 text-muted-foreground">{key}:</span>
                   <span className="min-w-0 break-words text-foreground/80">{value}</span>

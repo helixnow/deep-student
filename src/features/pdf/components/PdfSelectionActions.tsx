@@ -50,6 +50,8 @@ import type { SelectionToolbarExtraAction } from '@/shared/selection/SelectionTo
 import type { SelectionSourceKind } from '@/features/chat/context/selectionRef';
 import '../styles/selection-panel.css';
 import { SaveAsNoteFolderPicker, truncateNoteTitle, useSaveAsNoteFlow } from '@/shared/notes';
+import type { SaveAsNoteRequest } from '@/shared/notes/useSaveAsNoteFlow';
+import type { SelectionRefData } from '@/shared/selection/selectionRefData';
 import { normalizePdfAcademicText } from '../pdfAcademicText';
 import { buildSelectionNoteContent, type PdfSelectionPayload } from '../pdfSelectionActions';
 import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
@@ -125,6 +127,8 @@ export interface PdfSelectionActionsProps {
   selectionOverride?: TextSelectionState;
   /** 选区来源类型（引用到聊天的 source.kind），默认 pdf */
   selectionKind?: SelectionSourceKind;
+  /** Rich documents can preserve structured selections such as Word equations. */
+  readDocumentSelection?: (range: Range, text: string) => (SelectionRefData & { note: SaveAsNoteRequest }) | undefined;
   /** 无 PDF 页码时的定位（如 EPUB 的 `chapter:N`），用于引用到聊天 */
   resolveFallbackLocator?: () => string | undefined;
   /** 将 AI 翻译 / 精读结果一键钉入当前选区对应的高亮批注笔记 */
@@ -185,6 +189,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   selectionSourceId,
   selectionOverride,
   selectionKind = 'pdf',
+  readDocumentSelection,
   resolveFallbackLocator,
   onPinToAnnotation,
   interopResourceId,
@@ -195,8 +200,9 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   const { t } = useTranslation(['pdf', 'chatV2', 'common']);
   const enabled = textSelectionEnabled && !suspended;
   const targetSessionId = useSelectionTargetSessionId();
-  const pageSelection = useTextSelection(containerRef);
+  const pageSelection = useTextSelection(containerRef, readDocumentSelection);
   const selection = selectionOverride ?? pageSelection;
+  const documentSelection = selectionOverride ? undefined : pageSelection.details;
   const panelRef = useRef<HTMLDivElement>(null);
 
   const normalizeText = useCallback(
@@ -432,6 +438,10 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   }, [captureSelectionSnapshot, selectionKind, selectionOverride, resolveSelectionPage]);
 
   const handleSaveAsNote = useCallback((rawText: string, captured?: ReturnType<typeof resolveExcerpt>) => {
+    if (documentSelection) {
+      startSaveAsNote(documentSelection.note);
+      return;
+    }
     const text = normalizeText(rawText);
     const { page, rect } = captured ?? resolveExcerpt(text);
     if ((documentTitle || selectionSourceId) && typeof page === 'number') {
@@ -491,14 +501,14 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     startSaveAsNote({
       content: documentTitle ? `> ${documentTitle}\n\n${text}` : text,
     });
-  }, [normalizeText, startSaveAsNote, documentTitle, resolveExcerpt, resolveFallbackLocator, t, selectionSourceId, interopAliasResourceId]);
+  }, [documentSelection, normalizeText, startSaveAsNote, documentTitle, resolveExcerpt, resolveFallbackLocator, t, selectionSourceId, interopAliasResourceId]);
 
   const handleMakeCards = useCallback((rawText: string) => {
     const text = normalizeText(rawText);
     // 动态 import：selectionCardGeneration 顶层静态依赖 cardforge 的 cardAgent，
     // 只在用户真点「制卡」时才载入，避免 cardforge 打进 PDF 侧 chunk
     const { page, rect } = resolveExcerpt(text);
-    const anchorUri = pdfExcerptAnchorUri({
+    const anchorUri = documentSelection?.source.anchorUri ?? pdfExcerptAnchorUri({
       text, page, rect, sourceId: selectionSourceId, aliasResourceId: interopAliasResourceId, documentTitle,
     });
     const input = {
@@ -516,7 +526,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     void import('@/features/chat/services/selectionCardGeneration').then(
       ({ generateCardsFromSelection }) => generateCardsFromSelection(input)
     );
-  }, [normalizeText, selection.contextBefore, selection.contextAfter, t, resolveExcerpt, selectionSourceId, interopAliasResourceId, documentTitle]);
+  }, [documentSelection, normalizeText, selection.contextBefore, selection.contextAfter, t, resolveExcerpt, selectionSourceId, interopAliasResourceId, documentTitle]);
 
   // Gap S2-A：1-Click 追加到当前活跃笔记（> quote + pdfref:// 回链 + View/Undo），无打开笔记时回退目录选择器
   const handleAppendToActiveNote = useCallback(
@@ -534,6 +544,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
           page,
           rect,
           fallbackLocator,
+          documentNote: documentSelection?.note,
         },
         t,
       ).then((result) => {
@@ -559,6 +570,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
       normalizeText,
       resolveExcerpt,
       resolveFallbackLocator,
+      documentSelection,
       selectionSourceId,
       interopAliasResourceId,
       documentTitle,
@@ -672,7 +684,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
       selectionToChat({
         text,
         targetSessionId,
-        source: {
+        source: documentSelection?.source ?? {
           kind: selectionKind,
           sourceId: selectionSourceId,
           locator,
@@ -683,7 +695,7 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     );
   }, [
     normalizeText, resolveExcerpt, selectionSourceId, targetSessionId, interopAliasResourceId,
-    documentTitle, resolveFallbackLocator, selectionKind,
+    documentTitle, resolveFallbackLocator, selectionKind, documentSelection,
   ]);
 
   // 解释/翻译结果面板的「添加到输入框」：内容是 AI 生成文本而非原文选区，

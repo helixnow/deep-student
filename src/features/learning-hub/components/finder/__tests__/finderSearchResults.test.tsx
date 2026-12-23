@@ -10,6 +10,11 @@ import { SortableFinderFileItem } from '../FinderFileItem';
 import { FinderFileList } from '../FinderFileList';
 
 const i18n = createInstance();
+const readiness = vi.hoisted(() => ({ ready: false, vectorIndexAvailable: true }));
+vi.mock('@/hooks/useEmbeddingReadiness', () => ({
+  useEmbeddingReadiness: () => readiness,
+  isVectorIndexUnavailable: () => !readiness.vectorIndexAvailable,
+}));
 vi.mock('react-i18next', async importOriginal => ({
   ...await importOriginal<typeof import('react-i18next')>(),
   useTranslation: () => ({ t: i18n.t.bind(i18n), i18n }),
@@ -54,6 +59,26 @@ it.each(['zh', 'en'])('shows a confirmed %s source for untagged facts and never 
   rerender(row({ isMemory: false, matchSource: 'index', snippet: '旧版 ATP' }));
   expect(screen.getByRole('option')).toHaveTextContent(lang === 'zh' ? '[索引] 旧版 ATP' : '[Index] 旧版 ATP');
   expect(container.querySelector('mark')).toBeNull();
+});
+
+it('explains PDF coverage on partial and empty results only when supported by readiness', async () => {
+  await i18n.changeLanguage('en');
+  const props = {
+    items: [note], viewMode: 'list' as const, selectedIds: new Set<string>(), onOpen: vi.fn(),
+    onSelect: vi.fn(), onContextMenu: vi.fn(), isLoading: false, error: null, searchQuery: 'ATP',
+  };
+  const { rerender } = render(<FinderFileList {...props} />);
+  expect(screen.getByText(en.finder.searchCoverageMissing)).toBeVisible();
+  rerender(<FinderFileList {...props} items={[]} />);
+  expect(screen.getByText(en.finder.searchCoverageMissing)).toBeVisible();
+  rerender(<FinderFileList {...props} isTrashView />);
+  expect(screen.queryByText(en.finder.searchCoverageMissing)).toBeNull();
+  readiness.ready = true;
+  rerender(<FinderFileList {...props} />);
+  expect(screen.queryByText(en.finder.searchCoverageMissing)).toBeNull();
+  rerender(<FinderFileList {...props} items={[]} />);
+  expect(screen.getByText(en.finder.searchCoverage)).toBeVisible();
+  readiness.ready = false;
 });
 
 it('distinguishes waiting, retry and no matches without replacing the search term', async () => {

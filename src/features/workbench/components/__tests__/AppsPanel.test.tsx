@@ -30,6 +30,8 @@ import { setDockPinned } from '../DockPinnedStore';
 import { useWorkbenchOverlay } from '../../core/shortcuts';
 import { shortcutManager } from '@/command-palette';
 import * as browserGates from '@/features/browser/gates';
+import { resetEmbeddingReadinessForTests } from '@/hooks/useEmbeddingReadiness';
+import zh from '@/locales/zh-CN/learningHub.json';
 
 const NullApp: React.FC<AppWindowProps> = () => null;
 
@@ -78,6 +80,7 @@ beforeEach(() => {
   closeAppsPanel();
   invokeMock.mockReset();
   invokeMock.mockResolvedValue([]);
+  resetEmbeddingReadinessForTests();
 });
 
 afterEach(() => {
@@ -157,6 +160,21 @@ describe('AppsPanel', () => {
     });
     expect(screen.getByTestId('wb-apps-empty')).toHaveAttribute('role', 'status');
     expect(screen.getByTestId('wb-apps-result-count')).toHaveAttribute('aria-live', 'polite');
+  });
+
+  it('在已有结果和零结果时提示 PDF 搜索范围，输入不足时不提示', async () => {
+    invokeMock.mockImplementation(async (...args: unknown[]) =>
+      args[0] === 'vfs_get_embedding_readiness' ? { ready: false } : []);
+    render(<AppsPanel />);
+    act(openAppsPanel);
+    const input = screen.getByTestId('wb-apps-search');
+    fireEvent.change(input, { target: { value: 'p' } });
+    expect(screen.queryByText(zh.finder.searchCoverageMissing)).toBeNull();
+    fireEvent.change(input, { target: { value: 'pomo' } });
+    expect(await screen.findByText(zh.finder.searchCoverageMissing)).toBeVisible();
+    expect(screen.getByTestId('wb-apps-item-pomodoro')).toBeVisible();
+    fireEvent.change(input, { target: { value: 'no-hit-anywhere' } });
+    expect(await screen.findByTestId('wb-apps-empty')).toHaveTextContent(zh.finder.searchCoverageMissing);
   });
 
   it('内容检索进行中显示 loading，并播报 aria-live 结果计数', async () => {

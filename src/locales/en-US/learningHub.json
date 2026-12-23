@@ -1,6 +1,8 @@
 {
   "title": "Files",
   "officeEditor": {
+    "findOriginal": "Searching the original file. Close search to return to the document.",
+    "findOriginalEdits": "Searching the original file without your edits. Close search to return to the editor.",
     "formulaPreview": "This presentation is read-only to keep its equations intact.",
     "loading": "Preparing pages…",
     "copyName": "{{name}} (edited).{{format}}",
@@ -29,6 +31,11 @@
     "retry": "Retry"
   },
   "officeSelection": {
+    "section": "Section {{n}}",
+    "formulaUnavailable": "[This equation could not be transcribed accurately. Check the original.]",
+    "wordHint": "This preview extracts plain text and may omit equations. Switch to lightweight preview and reselect the equation.",
+    "wordEmpty": "No text selected. To quote an equation, switch to lightweight preview and select it again.",
+    "convertedHint": "Text copied from this view may omit equations.",
     "trigger": "Selection",
     "actions": "Selection actions",
     "reading": "Reading the selection",
@@ -124,6 +131,7 @@
     "deleteTitle": "Confirm Delete",
     "export": "Export",
     "exportFolderZip": "Export as ZIP",
+    "exportCanceled": "Export canceled",
     "exporting": "Exporting...",
     "exportNoFormats": "This resource does not support export",
     "exportSaveTitle": "Export Resource",
@@ -627,6 +635,9 @@
     "sortNone": "Click to clear sorting"
   },
   "epubPreview": {
+    "selectParagraph": "Select",
+    "tapParagraph": "Tap text",
+    "chooseText": "Tap a paragraph, or tap “Tap text” again to cancel.",
     "loadFailed": "Unable to open EPUB",
     "loading": "Opening ebook...",
     "readerToolbar": "Ebook toolbar",
@@ -902,8 +913,8 @@
     "excerptKeys": "←→ Excerpts   Enter Open   Esc Close",
     "closeKey": "Esc Close",
     "previewKeys": "↑↓ Files   Esc Close",
-    "searchCoverageMissing": "No embedding model configured. Some PDF text may be missing from the index. Open the file by name and use Find in document.",
-    "searchCoverage": "Search includes filenames, note text and indexed content. Try another term or open a PDF and use Find in document.",
+    "searchCoverageMissing": "No embedding model is configured. Search covers filenames, notes and existing indexes. Open an unindexed PDF to search inside it.",
+    "searchCoverage": "Search covers filenames, notes and indexed content. You can also search inside an open PDF.",
     "matchFromIndex": "[Index]",
     "memoryMeta": {
       "source": "Memory",
@@ -1369,8 +1380,9 @@
     "no_content": "(No content)",
     "open_editor": "Editor",
     "no_profile": "No profile",
-    "profile_empty": "Profile empty",
-    "profile_title": "Profile title",
+    "profile_empty": "No memory summary yet.",
+    "profile_title": "What the system knows about me",
+    "profile_source": "This summary covers global memories. Study and experience notes appear by title. Category summaries may update later. Weak areas from practice are tracked separately.",
     "purpose": "Purpose",
     "tree_empty": "Tree empty",
     "tree_load_error": "Tree load error",
@@ -1486,11 +1498,11 @@
     },
     "kernelPanel": {
       "title": "Study Preferences & Goals",
-      "subtitle": "Applied automatically in new chats and kept steady mid-chat",
+      "subtitle": "New chats use preferences and goals that match their scope",
       "collapsedEmptyHint": "Set response style, current goals, and weak areas",
       "collapsedSummary": "{{rules}} preference(s) · {{goals}} goal(s)",
       "addShort": "Add",
-      "privacyPaused": "Auto-updates paused in privacy mode",
+      "privacyPaused": "Privacy mode is on",
       "reflectionButton": "Review suggestions",
       "collapseSuggestions": "Hide suggestions",
       "reflectionTitle": "Check for duplicate or outdated preferences and weak areas",
@@ -1504,12 +1516,12 @@
       "noRulesHint": "No standing requests yet — add how you prefer explanations to be structured",
       "pinnedLabel": "Always apply",
       "pinnedBadge": "Standing",
-      "pinTitle": "When checked, every new chat prioritizes this request",
+      "pinTitle": "Give this request priority in new chats that match its scope",
       "addRulePlaceholder": "Add a preference, e.g. Include 1 practice problem after each explanation without the answer",
       "addRuleButton": "Add rule",
       "bindingScopeAria": "Inspect memory scope",
       "scopeAria": "Scope",
-      "scopeGlobal": "All spaces",
+      "scopeGlobal": "Global",
       "scopeCustomOption": "Custom label…",
       "customScopePlaceholder": "Enter course or task label",
       "rulesOverflowNotice": "{{count}} lower-priority rule(s) are saved but deferred from new chats due to prompt length; remove older rules to free space",
@@ -1529,8 +1541,10 @@
       "addGoalPlaceholder": "Add a goal, e.g. Reach IELTS 7.0 by December",
       "addGoalButton": "Add",
       "removeGoalTitle": "Remove goal",
-      "previewHeading": "Context read automatically at the start of a new chat",
-      "previewEmpty": "No standing context yet"
+      "previewHeading": "First turn of a new chat · {{scope}}",
+      "previewScopeHint": "This preview covers the selected scope. Subject or task preferences apply only in matching chats, even when pinned.",
+      "previewPaused": "Memory is off. New chats won’t automatically use these preferences or goals. You can still view and edit saved items.",
+      "previewEmpty": "No automatic context for this scope yet"
     }
   },
   "desktop": {
@@ -1875,7 +1889,7 @@
       "primaryNav": "Question set navigation",
       "statsSummary": "Learning progress summary",
       "mastery": "Mastered",
-      "correctRate": "Accuracy",
+      "correctRate": "Answer accuracy",
       "viewLoading": "Loading view"
     },
     "library": {
@@ -2237,8 +2251,8 @@
     "ariaLabel": "Today's study summary",
     "cardsShort": "Cards",
     "cardsFull": "Due flashcards",
-    "mistakesShort": "Mistakes",
-    "mistakesFull": "Mistakes to review",
+    "mistakesShort": "Questions",
+    "mistakesFull": "Questions to review",
     "notesShort": "Notes",
     "notesFull": "Notes to review",
     "todosShort": "To-Dos",

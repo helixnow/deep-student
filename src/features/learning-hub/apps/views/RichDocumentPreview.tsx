@@ -1,4 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { CustomSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { readWordSelection } from './office/wordSelection';
 
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import type { ContentSaveState } from '@/shared/content/contentDirtyRegistry';
@@ -22,6 +25,7 @@ type RichDocumentKind = 'docx' | 'xlsx' | 'pptx';
 export interface RichDocumentPreviewProps {
   resourceType?: 'file' | 'textbook';
   isActive?: boolean;
+  isVisible?: boolean;
   readOnly?: boolean;
   focusScopeId?: string;
   onSaveStateChange?: (state: ContentSaveState) => void;
@@ -71,8 +75,11 @@ type SlideNavState = SlideNavInfo | null;
 /** Ctrl+滚轮的缩放灵敏度：deltaY(px) -> 乘法缩放指数 */
 const WHEEL_ZOOM_SENSITIVITY = 0.0022;
 
-const LightweightPreview: React.FC<RichDocumentPreviewProps> = ({
+const LightweightPreview: React.FC<RichDocumentPreviewProps & { wordTarget?: CustomSemanticAnchor }> = ({
   kind,
+  wordTarget,
+  focusScopeId,
+  isActive,
   base64Content,
   fileName,
   showToolbar,
@@ -91,6 +98,11 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = ({
   isDownloading = false,
 }) => {
   const [slideNav, setSlideNav] = useState<SlideNavState>(null);
+  const { t } = useTranslation('learningHub');
+  const readSelection = useCallback((range: Range, raw: string) => resourceId
+    ? readWordSelection(range, raw, resourceId, fileName,
+      n => t('officeSelection.section', { n }), t('officeSelection.formulaUnavailable'))
+    : undefined, [resourceId, fileName, t]);
   const { isMobile: isNarrow } = useBreakpoint();
   const selectionEnabled = Boolean(resourceId) && (kind === 'docx' || kind === 'pptx');
   const handleSlideInfoChange = useCallback((info: SlideNavState) => {
@@ -256,6 +268,10 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = ({
         <Suspense fallback={fallback}>
           {kind === 'docx' && (
             <DocxPreview
+              resourceId={resourceId}
+              isActive={isActive}
+              focusScopeId={focusScopeId}
+              wordTarget={wordTarget}
               narrowPane={isNarrow}
               base64Content={base64Content}
               fileName={fileName}
@@ -309,6 +325,7 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = ({
             documentTitle={fileName}
             selectionSourceId={resourceId}
             selectionKind="document"
+            readDocumentSelection={kind === 'docx' ? readSelection : undefined}
             resolveFallbackLocator={resolveRichDocumentLocator}
           />
         </Suspense>
@@ -320,7 +337,9 @@ const LightweightPreview: React.FC<RichDocumentPreviewProps> = ({
 const OfficePreview = lazy(() => import('./office/OfficePreview'));
 
 export function RichDocumentPreview(props: RichDocumentPreviewProps) {
-  const lightweight = <LightweightPreview key={props.resourceId ?? props.fileName} {...props} />;
+  const [wordTarget, setWordTarget] = useState<CustomSemanticAnchor>();
+  const lightweight = <LightweightPreview key={props.resourceId ?? props.fileName} {...props}
+    wordTarget={wordTarget?.resourceId === props.resourceId ? wordTarget : undefined} />;
   // Mobile WebUI may use local PDF conversion for Word pagination, never an interactive session.
   const desktop = readShellPlatform()?.kind === 'desktop' && !isMobilePlatform();
   if ((!desktop && !(props.kind === 'docx' && isWebUiShell())) ||
@@ -329,7 +348,8 @@ export function RichDocumentPreview(props: RichDocumentPreviewProps) {
   }
   return (
     <Suspense fallback={props.fallback ?? null}>
-      <OfficePreview key={props.resourceId ?? props.fileName} {...props} allowNative={desktop} lightweight={lightweight} />
+      <OfficePreview key={props.resourceId ?? props.fileName} {...props} allowNative={desktop}
+        onWordTarget={setWordTarget} lightweight={lightweight} />
     </Suspense>
   );
 }

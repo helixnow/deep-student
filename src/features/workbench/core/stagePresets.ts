@@ -2,8 +2,8 @@
  * W04 — MarginNote 5 学习流阶段预设（Study-Flow Stage Presets）
  *
  * 将单个学习空间内的认知阶段映射为确定性的 Workbench 窗口分屏几何：
- * - 'deep-reading-map'    精读导图：左栏阅读器/资源库 (48%) + 右栏导图/笔记工作区 (52%)
- * - 'note-cocreation'     笔记共创：左栏笔记/导图工作区 (52%) + 右栏 AI 对话共创 (48%)
+ * - 'deep-reading-map'    对照阅读：并排阅读已打开的文档，或阅读器/资源库 + 导图/笔记
+ * - 'note-cocreation'     边看边记：左栏笔记/导图工作区 (52%) + 右栏当前音视频或 AI 对话 (48%)
  * - 'practice-correction' 刷题订正：左栏闪卡/试卷 (50%) + 右栏错题笔记/AI 诊断 (50%)
  * - 'freeform-desktop'    自由桌面：将所有平铺窗口恢复为浮动窗口及原 restoreFrame
  *
@@ -150,6 +150,10 @@ export function resetStagePresetStoreForTests(): void {
   });
 }
 
+function mostRecentFirst(a: WorkbenchWindow, b: WorkbenchWindow): number {
+  return b.lastFocusedAt - a.lastFocusedAt || b.zIndex - a.zIndex || b.createdAt - a.createdAt;
+}
+
 function pickMostRecentWindow(
   windows: Record<string, WorkbenchWindow>,
   candidateTypeIds: readonly string[],
@@ -158,12 +162,7 @@ function pickMostRecentWindow(
     candidateTypeIds.includes(win.typeId),
   );
   if (candidates.length === 0) return null;
-  candidates.sort(
-    (a, b) =>
-      b.lastFocusedAt - a.lastFocusedAt ||
-      b.zIndex - a.zIndex ||
-      b.createdAt - a.createdAt,
-  );
+  candidates.sort(mostRecentFirst);
   return candidates[0] ?? null;
 }
 
@@ -627,12 +626,7 @@ function pickSecondaryReferenceWindow(
       && useWindowStore.getState().transientPhases?.[win.id] !== 'closing',
   );
   if (candidates.length > 0) {
-    candidates.sort(
-      (a, b) =>
-        b.lastFocusedAt - a.lastFocusedAt ||
-        b.zIndex - a.zIndex ||
-        b.createdAt - a.createdAt,
-    );
+    candidates.sort(mostRecentFirst);
     const chosen = candidates[0]!;
     if (chosen.minimized) {
       useWindowStore.getState().minimizeWindow(chosen.id, false);
@@ -745,16 +739,37 @@ export async function applyStudyFlowStagePreset(
     const defaultRatio = 0.48;
     const requestedSidecar: StudyFlowSidecarKind =
       ctx?.sidecar !== undefined ? ctx.sidecar : null;
-    const readerWindows = useWindowStore.getState().windows;
+    const readerWindows = initial.windows;
+    const openReaders = Object.values(readerWindows)
+      .filter(win => !win.minimized && READER_WINDOW_TYPE_IDS.includes(win.typeId)
+        && initial.transientPhases?.[win.id] !== 'closing')
+      .sort(mostRecentFirst);
     // Keep Reader A when disabling the comparison, even if Reader B was focused last.
-    const existingReader = Object.values(readerWindows).find((win) => !win.minimized
-      && READER_WINDOW_TYPE_IDS.includes(win.typeId)
-      && (win.displayMode === 'tiled-tl' || win.displayMode === 'tiled-left')) ?? pickMostRecentWindow(
-      readerWindows,
-      READER_WINDOW_TYPE_IDS,
-    );
+    const existingReader = openReaders.find(win => win.displayMode === 'tiled-tl' || win.displayMode === 'tiled-left')
+      ?? openReaders[0] ?? pickMostRecentWindow(readerWindows, READER_WINDOW_TYPE_IDS);
 
     const existingNotesHost = pickMostRecentWindow(readerWindows, NOTES_HOST_TYPE_IDS);
+    // The stage button compares two open documents directly. An explicit sidecar
+    // toggle (including null) still controls the reader + notes layout.
+    const keepNotes = existingNotesHost && !existingNotesHost.minimized &&
+      (existingNotesHost.id === initial.focusStack.at(-1) || isTiledDisplayMode(existingNotesHost.displayMode));
+    if (ctx?.sidecar === undefined && !ctx?.closeUnmatched && !keepNotes
+      && existingReader?.instanceKey && existingReader.typeId !== 'media') {
+      const other = openReaders.find(win => win.typeId !== 'media' && win.instanceKey
+        && win.instanceKey !== existingReader.instanceKey);
+      if (other) {
+        if (superseded(existingReader, other)) return cancelled();
+        const splitRatio = initial.tilingRatios[tilingPairKey(existingReader.id, other.id)] ?? defaultRatio;
+        applyTwoPaneSplit(existingReader.id, other.id, splitRatio, 'left');
+        setStagePresetState('deep-reading-map', null);
+        saveSnapshot('layout');
+        return {
+          presetId: 'deep-reading-map', sidecar: null,
+          leftWindowId: existingReader.id, rightWindowId: other.id,
+          sidecarWindowId: null, splitRatio,
+        };
+      }
+    }
     const existingSidecar = requestedSidecar === 'chat' || requestedSidecar === 'flashcards'
       ? pickMostRecentWindow(readerWindows, [requestedSidecar]) : null;
     const [recentReader, recentMindmapOrNote, recentChatId] = await Promise.all([
@@ -874,13 +889,23 @@ export async function applyStudyFlowStagePreset(
       useWindowStore.getState().windows,
       NOTES_HOST_TYPE_IDS,
     );
-    const existingChat = pickMostRecentWindow(initial.windows, ['chat']);
+    // Preserve the active lesson, including when toggling the sidecar from
+    // the notes pane. A background player must not displace a foreground chat.
+    const media = pickMostRecentWindow(initial.windows, ['media']);
+    const focused = initial.windows[initial.focusStack.at(-1) ?? ''];
+    const keepMedia = media && !media.minimized && (
+      focused?.id === media.id ||
+      (stage.activeStagePreset === 'note-cocreation' &&
+        (media.displayMode === 'tiled-right' || media.displayMode === 'tiled-tr') &&
+        (focused?.displayMode === 'tiled-left' || focused?.displayMode === 'tiled-br'))
+    );
+    const companion = keepMedia ? media : pickMostRecentWindow(initial.windows, ['chat']);
     const existingSidecar = requestedSidecar ? pickMostRecentWindow(initial.windows, [requestedSidecar]) : null;
     const [recentNote, recentChatId] = await Promise.all([
       existingNotesHost ? Promise.resolve(null) : resolveRecentNotesNode('note', ctx?.rootFolderId, false),
-      existingChat ? null : resolveRecentChatSessionId(),
+      companion ? null : resolveRecentChatSessionId(),
     ]);
-    if (superseded(existingNotesHost, existingChat, existingSidecar)) return cancelled();
+    if (superseded(existingNotesHost, companion, existingSidecar)) return cancelled();
     const leftWinId = ensureHydratedNotesWindow(
       existingNotesHost,
       recentNote,
@@ -889,7 +914,7 @@ export async function applyStudyFlowStagePreset(
       false,
     );
 
-    const rightWinId = ensureHydratedChatWindow(recentChatId);
+    const rightWinId = keepMedia ? media.id : ensureHydratedChatWindow(recentChatId);
 
     if (requestedSidecar === 'flashcards') {
       const sidecarWinId = ensureAppWindow(

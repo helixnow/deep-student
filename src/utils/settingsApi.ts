@@ -38,7 +38,7 @@ export async function getSetting(key: string): Promise<string | null> {
 }
 
 /** Strict read: native IPC errors propagate instead of switching authority. */
-async function getSettingStrict(key: string): Promise<string | null> {
+export async function getSettingStrict(key: string): Promise<string | null> {
   if (!isTauriRuntime) {
     return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
   }

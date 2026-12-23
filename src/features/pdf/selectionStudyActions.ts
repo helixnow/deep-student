@@ -18,6 +18,7 @@
 
 import type { CardSourceRef } from '@/components/anki/cardforge/types';
 import type { TFunction } from 'i18next';
+import type { SaveAsNoteRequest } from '@/shared/notes/useSaveAsNoteFlow';
 import { APP_EVENTS, dispatchAppEvent, type PrefillChatInputDetail } from '@/events';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { parseSemanticAnchor, serializeSemanticAnchor, type NormalizedRect } from '@/ui-kernel/contracts/interop';
@@ -194,6 +195,7 @@ export interface PdfActiveNoteExcerptInput {
   documentTitle?: string;
   page?: number;
   fallbackLocator?: string;
+  documentNote?: SaveAsNoteRequest;
 }
 
 export type AppendSelectionToActiveNoteResult =
@@ -469,7 +471,7 @@ export async function appendSelectionToActiveNote(
     return { ok: false, reason: 'no_active_note' };
   }
 
-  const { content: appendedMarkdown, origin } = buildPdfExcerptNote({ ...input, text }, t);
+  const { content: appendedMarkdown, origin } = input.documentNote ?? buildPdfExcerptNote({ ...input, text }, t);
   if (!appendedMarkdown) return { ok: false, reason: 'empty' };
 
   try {

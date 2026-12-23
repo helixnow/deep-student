@@ -243,7 +243,7 @@ const ReviewQueueItem: React.FC<ReviewQueueItemProps> = ({
             </span>
             {plan.total_reviews > 0 && (
               <span className="hidden font-mono tabular-nums text-muted-foreground/80 sm:inline">
-                {t('review:accuracy')}:{' '}
+                {t('review:stats.accuracy')}:{' '}
                 {Math.round((plan.total_reviews > 0 ? plan.total_correct / plan.total_reviews : 0) * 100)}%
               </span>
             )}
@@ -689,6 +689,7 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
               </span>
             </div>
             <Progress value={progressPercent} className="h-1" />
+            <p className="text-xs text-muted-foreground">{t('review:progress.explanation')}</p>
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-2xs text-muted-foreground">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span className="flex items-center gap-1">

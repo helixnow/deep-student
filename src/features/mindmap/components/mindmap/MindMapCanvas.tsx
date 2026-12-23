@@ -905,6 +905,8 @@ const MindMapCanvasInner = React.forwardRef<MindMapCanvasHandle, MindMapCanvasPr
           className="react-flow__selection pointer-events-none absolute left-0 top-0 z-30 hidden will-change-transform"
         />
         <CanvasTopBanners
+          dropTarget={drag.dropTargetId ? getCachedNodeIndex(document.root).nodeById.get(drag.dropTargetId) : undefined}
+          dropMode={drag.dropMode}
           breadcrumbPath={breadcrumbPath}
           onSetViewRootId={handleSetViewRootId}
           associatingFromId={assoc.associatingFromId}

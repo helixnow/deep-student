@@ -7,6 +7,7 @@ import type { EnhancedPdfViewerProps } from '../EnhancedPdfViewer';
 
 const reader = vi.hoisted(() => ({
   jumpToPage: vi.fn(),
+  markQuoteLocated: vi.fn(),
   loaded: null as null | ((pages: number) => void),
 }));
 
@@ -18,7 +19,7 @@ vi.mock('../EnhancedPdfViewer', () => ({
   EnhancedPdfViewer: ({ onRegisterCommands, onDocumentLoad }: EnhancedPdfViewerProps) => {
     useEffect(() => {
       reader.loaded = onDocumentLoad!;
-      onRegisterCommands?.({ jumpToPage: reader.jumpToPage });
+      onRegisterCommands?.({ jumpToPage: reader.jumpToPage, markQuoteLocated: reader.markQuoteLocated });
     }, [onDocumentLoad, onRegisterCommands]);
     return null;
   },
@@ -54,11 +55,55 @@ function requestPage(sourceId: string, pageNumber: number, quote?: string) {
   return acknowledge;
 }
 
+function quoteLayer(container: HTMLElement, initialWidth = 600) {
+  let width = initialWidth;
+  const viewport = document.createElement('div');
+  viewport.className = 'ds-pdf__content-viewport';
+  Object.defineProperties(viewport, { clientWidth: { get: () => width }, clientHeight: { value: 450 } });
+  const page = document.createElement('div');
+  page.dataset.pageNumber = '3';
+  page.innerHTML = '<div class="textLayer"><span>Shared words</span></div>';
+  page.getBoundingClientRect = () => new DOMRect(0, 0, 600, 900);
+  const hit = page.querySelector('span')!;
+  hit.scrollIntoView = vi.fn();
+  viewport.appendChild(page);
+  return {
+    hit,
+    mount: () => container.querySelector('.textbook-pdf-viewer')!.appendChild(viewport),
+    expand: () => { width = 600; },
+  };
+}
+
 describe('PDF citation focus when the same preview changes documents', () => {
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     reader.loaded = null;
     reader.jumpToPage.mockClear();
+    reader.markQuoteLocated.mockClear();
+  });
+
+  it.each(['visible', 'collapsed', 'mounting'])('only stops page-top alignment for a laid-out quote (%s)', async state => {
+    vi.useFakeTimers();
+    const { container } = render(<Preview id="a" />);
+    act(() => reader.loaded!(3));
+    const { hit, mount, expand } = quoteLayer(container, state === 'collapsed' ? 0 : 600);
+    if (state !== 'mounting') mount();
+    requestPage('a', 4, 'Shared words');
+    await vi.dynamicImportSettled();
+    expect(reader.markQuoteLocated).not.toHaveBeenCalled();
+    expect(hit.scrollIntoView).not.toHaveBeenCalled();
+    requestPage('a', 3, 'Shared words');
+    await vi.dynamicImportSettled();
+    if (state !== 'visible') {
+      expect(reader.markQuoteLocated).not.toHaveBeenCalled();
+      expect(hit.scrollIntoView).not.toHaveBeenCalled();
+      if (state === 'mounting') mount();
+      else expand();
+      await act(async () => { await vi.advanceTimersByTimeAsync(120); });
+    }
+    expect(reader.markQuoteLocated).toHaveBeenCalledExactlyOnceWith(3);
+    expect(hit.scrollIntoView).toHaveBeenCalledTimes(1);
   });
 
   it('waits for the destination PDF before clamping the page and acknowledging', () => {
@@ -93,12 +138,8 @@ describe('PDF citation focus when the same preview changes documents', () => {
       requestPage('a', 3, 'Shared words');
       await vi.dynamicImportSettled();
       rerender(<Preview id="b" />);
-      const page = document.createElement('div');
-      page.dataset.pageNumber = '3';
-      page.innerHTML = '<div class="textLayer"><span>Shared words</span></div>';
-      const hit = page.querySelector('span')!;
-      hit.scrollIntoView = vi.fn();
-      container.querySelector('.textbook-pdf-viewer')!.appendChild(page);
+      const { hit, mount } = quoteLayer(container);
+      mount();
       await act(async () => { await vi.advanceTimersByTimeAsync(250); });
       expect(hit.scrollIntoView).not.toHaveBeenCalled();
       expect(hit).not.toHaveClass('ds-pdf-quote-flash');

@@ -244,13 +244,15 @@ export function attachPracticeVerdicts(db: SqlExecutor, questions: Question[]): 
   if (!candidates.length || !tableExists(db, 'qbank_practice_attempts')) return;
   const rows = db.all<{ question_id: string; status: string }>(`WITH latest AS (
     SELECT s.id, s.question_id,
-      substr(s.client_request_id, length('practice:') + 1,
-        length(s.client_request_id) - length('practice::') - length(q.value)) AS attempt_id
+      CASE WHEN s.client_request_id LIKE 'drill:%' THEN
+        substr(s.client_request_id, 7, instr(substr(s.client_request_id, 7), ':') - 1)
+      ELSE substr(s.client_request_id, length('practice:') + 1,
+        length(s.client_request_id) - length('practice::') - length(q.value)) END AS attempt_id
     FROM json_each(?1) q JOIN answer_submissions s ON s.id = (
       SELECT id FROM answer_submissions WHERE question_id = q.value AND deleted_at IS NULL
       ORDER BY submitted_at DESC, rowid DESC LIMIT 1
     )
-    WHERE s.client_request_id LIKE 'practice:%'
+    WHERE s.client_request_id LIKE 'practice:%' OR s.client_request_id LIKE 'drill:%'
   )
   SELECT latest.question_id, json_extract(result.value, '$.status') AS status
   FROM (SELECT DISTINCT attempt_id FROM latest) ids

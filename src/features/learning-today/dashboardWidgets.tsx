@@ -25,7 +25,7 @@ const MistakesDueWidget: React.FC<DashboardWidgetProps> = ({ today }) => {
   return (
     <ActionCard
       icon={<WarningDiamond size={18} />}
-      label={t('today_center.mistakes_due', { defaultValue: '错题复习' })}
+      label={t('today_center.mistakes_due', { defaultValue: '题库复习' })}
       count={today.unavailable?.includes('mistakes') && !today.mistakesDue ? null : today.mistakesDue}
       hint={t('today_center.go')}
       highlight={today.mistakesDue > 0}

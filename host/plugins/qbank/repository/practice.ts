@@ -16,6 +16,14 @@ export function loadDraft(db: SqlExecutor, id: string): PracticeDraft | null {
   return raw === undefined ? null : json(raw, practiceDraft);
 }
 
+/** Check the stored selection in one query without reloading every question and its materials. */
+export function removedDrillQuestions(db: SqlExecutor, draft: PracticeDraft): Set<string> {
+  const ids = draft.questions.map(question => question.id);
+  return new Set(db.all<{ id: string }>(
+    `SELECT item.value AS id FROM json_each(?1) item LEFT JOIN questions q ON q.id = item.value
+     WHERE q.id IS NULL OR q.deleted_at IS NOT NULL`, [JSON.stringify(ids)]).map(row => row.id));
+}
+
 export function findBlankDraft(db: SqlExecutor, scopeId: string, paperId: string | null, mode: string,
   questionIds: readonly string[], accepts?: (draft: PracticeDraft) => boolean): PracticeDraft | null {
   const rows = db.all<{ document_json: string }>(
@@ -39,6 +47,39 @@ export function loadAttempt(db: SqlExecutor, id: string): PracticeAttempt | null
   const raw = db.pluck<string>(
     'SELECT document_json FROM qbank_practice_attempts WHERE id = ?1 AND deleted_at IS NULL', [id]);
   return raw === undefined ? null : json(raw, practiceAttempt);
+}
+
+export function refreshStatus(attempt: PracticeAttempt): void {
+  attempt.status = attempt.results.some(result => result.status === 'pending') ? 'grading'
+    : attempt.results.some(result => result.status === 'failed' || result.status === 'needs_review') ? 'needs_review' : 'completed';
+}
+
+/** The inline grader owns these submissions. A later AI or manual verdict
+ * belongs to the exact round and submission, even after a retry or restart. */
+export function updateImmediateVerdict(db: SqlExecutor, submissionId: string, correct: boolean,
+  now: string, ai?: { score: number | null; feedback: string; partial: boolean }): void {
+  const clientId = db.pluck<string | null>(
+    'SELECT client_request_id FROM answer_submissions WHERE id = ?1', [submissionId]);
+  if (!clientId?.startsWith('drill:')) return;
+  const [, id] = clientId.split(':');
+  if (!id) return;
+  const draft = loadDraft(db, id);
+  const attempt = draft ? null : loadAttempt(db, id);
+  const result = (draft?.immediate_results ?? attempt?.results)?.find(r => r.submission_id === submissionId);
+  if (!result || (draft ?? attempt)?.mode !== 'immediate') return;
+  result.is_correct = correct;
+  result.status = ai?.partial ? 'partial' : correct ? 'correct' : 'incorrect';
+  result.score = ai?.partial ? ai.score : ai?.score ?? (correct ? 100 : 0);
+  result.feedback = ai?.feedback ?? result.feedback;
+  result.error = null;
+  if (draft) {
+    // The next answer still owns the same revision. It reloads these verdicts
+    // inside its write transaction and never sends a stale copy from the UI.
+    updateDraft(db, draft, draft.revision);
+  } else if (attempt) {
+    refreshStatus(attempt);
+    persistAttempt(db, attempt, now);
+  }
 }
 
 export function savePaper(db: SqlExecutor, paper: GeneratedPaper, deviceId: string): void {
@@ -162,9 +203,11 @@ export function draftSummary(draft: PracticeDraft, updatedAt: string): PracticeS
 export function attemptSummary(attempt: PracticeAttempt, updatedAt: string): PracticeSummary {
   return {
     id: attempt.id, title: attempt.title, mode: attempt.mode, paper_id: attempt.paper_id,
+    elapsed_seconds: attempt.elapsed_seconds,
     question_count: attempt.questions.length, answered_count: Object.keys(attempt.answers).length,
     correct_count: attempt.results.filter(result => result.is_correct === true).length,
-    pending_count: attempt.results.filter(result => result.status === 'pending' || result.status === 'failed').length,
+    pending_count: attempt.results.filter(result => result.status === 'pending' ||
+      result.status === 'failed' || result.status === 'needs_review').length,
     status: attempt.status, updated_at: updatedAt,
   };
 }

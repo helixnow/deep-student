@@ -1,5 +1,14 @@
 {
   "page_title": "AI Essay Grading",
+  "draft": {
+    "local_only": "No shared draft loaded. View and copy the local version",
+    "clear_failed": "Could not clear the draft. Your text was kept. Please try again.",
+    "conflict": "The same text changed elsewhere. Copy your edits and reopen the essay to compare. The shared draft was kept.",
+    "write_failed": "Could not save the shared draft. Keep your local text and try again.",
+    "compare_local": "Shared draft opened. Compare the local copy",
+    "copy_hint": "Edits will update the local copy. Copy any text you want to keep first.",
+    "local_copy": "Local draft copy"
+  },
   "tabs": {
     "grading": "Essay Grading",
     "history": "Grading History"

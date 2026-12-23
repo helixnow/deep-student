@@ -306,7 +306,7 @@ describe('delivery, failures and retries', () => {
       render(item(restore([content('# 文件\n\n内容')])));
       await menuAction('导出为 Markdown');
       expect(click).toHaveBeenCalledOnce();
-      expect(notify).toHaveBeenCalledWith('info', '已请求下载 文件.md，请在下载列表中确认。');
+      expect(notify).toHaveBeenCalledWith('info', '已请求下载，请在下载列表中确认。文件.md');
     } finally {
       click.mockRestore();
     }

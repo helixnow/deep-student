@@ -2,7 +2,14 @@ import React from 'react';
 import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
+import katex from 'katex';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import { DocxPreview } from '../DocxPreview';
+import { readWordSelection, wordSelectionTarget, wordSelectionText } from '../office/wordSelection';
+import { selectionAnchor } from '@/dstu/selectionAnchor';
 
 const beforeCleanup = vi.hoisted(() => vi.fn<(container: HTMLElement) => void>());
 vi.mock('docx-preview', async importOriginal => {
@@ -57,6 +64,121 @@ async function renderEquations(...equations: string[]) {
 }
 
 describe('DOCX static equations', () => {
+  it('keeps leading signs, numbers and rules as literal text in plain and mixed Markdown excerpts', () => {
+    const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath);
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = '<section class="docx-preview"><p></p></section>';
+    const paragraph = wrapper.querySelector('p')!;
+    for (const formula of [false, true]) {
+      paragraph.innerHTML = '<span>-</span><span> 5 + 2 = </span>' +
+        (formula ? '<math><mtext>−3</mtext></math>' : '<span>−3</span>') +
+        '<span>\n+ 5\n1.</span><span> example\n2) next\n---\n- - -\n***\n___</span>';
+      const range = document.createRange();
+      range.selectNodeContents(paragraph);
+      const selected = readWordSelection(range, range.toString(), 'file_notes', 'Physics.docx', String, 'Unsupported')!;
+      const quote = parser.parse(selected.note.content).children[0];
+      expect(quote).toMatchObject({ type: 'blockquote', children: [{ type: 'paragraph' }] });
+      if (quote.type !== 'blockquote' || quote.children[0].type !== 'paragraph') throw new Error('Missing quote');
+      const body = quote.children[0].children;
+      if (formula) expect(body[1]).toMatchObject({ type: 'inlineMath', value: '−3' });
+      expect(body.map(node => 'value' in node ? node.value : '').join('')).toBe(paragraph.textContent);
+    }
+  });
+
+  it('keeps literal Word spaces between numbers in rendered KaTeX', async () => {
+    const [normal, split] = await renderEquations(
+      '<m:r><m:rPr><m:nor/></m:rPr><m:t>1 2</m:t></m:r>',
+      run('1') + run(' ') + run('2'),
+    );
+    for (const formula of [normal, split]) {
+      const range = document.createRange();
+      range.selectNodeContents(formula);
+      const { text } = wordSelectionText(range, range.toString(), 'Unsupported');
+      const rendered = document.createElement('div');
+      rendered.innerHTML = katex.renderToString(text.slice(1, -1), { output: 'mathml', throwOnError: true });
+      expect(rendered.querySelector('mrow')?.textContent?.replaceAll('\u00a0', ' ')).toBe('1 2');
+    }
+  });
+
+  it('warns when Unicode scripts could overwrite native Word scripts in KaTeX', async () => {
+    const power = '<m:sSup>' + base('x') + '<m:sup>' + run('2') + '</m:sup></m:sSup>';
+    const index = '<m:sSub>' + base('x') + '<m:sub>' + run('i') + '</m:sub></m:sSub>';
+    const expressions = await renderEquations(power + run('³'), index + run('₁'), power + run('ⁿ'), index + run('ᵢ'));
+    expect(expressions.map(node => node.textContent)).toEqual(['x2³', 'xi₁', 'x2ⁿ', 'xiᵢ']);
+    for (const expression of expressions) {
+      const range = document.createRange();
+      range.selectNodeContents(expression);
+      const selected = readWordSelection(range, range.toString(), 'file_notes', 'Physics.docx', String, 'Check original')!;
+      expect(selected.text).toBe('Check original');
+      expect(selected.note.content).toContain('> Check original\n\n');
+      expect(selected.note.content).toContain(selected.source.anchorUri);
+    }
+  });
+
+  it('locates the first selected text when a drag starts at the end of the preceding page', () => {
+    const wrapper = document.createElement('div');
+    wrapper.innerHTML = '<section class="docx"><p>Old</p></section><section class="docx"><p>New<math><msqrt><mi>x</mi></msqrt></math></p></section>';
+    const range = document.createRange();
+    range.setStart(wrapper.querySelector('p')!.firstChild!, 3);
+    range.setEndAfter(wrapper.querySelector('math')!);
+    const selected = readWordSelection(range, range.toString(), 'file_notes', 'Physics.docx', String, 'Unsupported')!;
+    expect(selected.text).toBe('New$\\sqrt{x}$');
+    const anchor = selectionAnchor(selected.source);
+    if (anchor?.kind !== 'custom') throw new Error('Missing document source');
+    expect(anchor.locator).toBe('docx:2');
+    expect(wordSelectionTarget(wrapper, anchor)).toBe(wrapper.querySelectorAll('p')[1]);
+  });
+
+  it('quotes complete radicals and fractions even when dragging only over their arguments', async () => {
+    const sub = (a: string, b: string) => '<m:sSub>' + base(a) + '<m:sub>' + run(b) + '</m:sub></m:sSub>';
+    const [frac, root] = await renderEquations(
+      sub('a', 'n') + run('=') + '<m:f><m:num><m:sSup>' + base('v') + '<m:sup>' + run('2') +
+        '</m:sup></m:sSup></m:num><m:den>' + run('r') + '</m:den></m:f>',
+      sub('v', 'max') + run('=') + '<m:rad><m:e>' + sub('μ', 's') + run('g') + run('r') + '</m:e></m:rad>',
+    );
+    for (const [element, expected] of [
+      [frac.querySelector('mfrac')!, '$a_{n}=\\frac{v^{2}}{r}$'],
+      [root.querySelector('msqrt')!, '$v_{max}=\\sqrt{\\mu_{s}gr}$'],
+    ] as const) {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const selected = readWordSelection(range, range.toString(), 'file_notes', 'Physics.docx', n => 'Section ' + n, 'Unsupported')!;
+      expect(selected.text).toBe(expected);
+      expect(selected.note.title).toBe('Physics.docx · Section 1');
+      expect(selected.note.content).toContain('> ' + expected + '\n\n');
+      expect(selected.note.content).toContain(selected.source.anchorUri);
+      const anchor = selectionAnchor(selected.source);
+      if (anchor?.kind !== 'custom') throw new Error('Missing document source');
+      expect(wordSelectionTarget(element.closest('[data-docx-instance]')!, anchor)).toBe(element.closest('p'));
+    }
+  });
+
+  it('keeps surrounding prose, handles double scripts, and warns instead of flattening unsupported structures', async () => {
+    const [double, array, unsafe, unknown] = await renderEquations(
+      '<m:sSubSup>' + base('v') + '<m:sub>' + run('i') + '</m:sub><m:sup>' + run('3') + '</m:sup></m:sSubSup>',
+      '<m:eqArr>' + base('a') + base('b') + '</m:eqArr>',
+      run('\\href{url}{click}'),
+      '<m:phant>' + base('x') + '</m:phant>',
+    );
+    const text = (node: Node) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return wordSelectionText(range, range.toString(), 'Check the original').text;
+    };
+    expect(text(double)).toBe('$v_{i}^{3}$');
+    expect(text(array)).toBe('Check the original');
+    expect(text(unsafe)).toBe('Check the original');
+    expect(text(unknown)).toBe('Check the original');
+    const before = double.closest('article')!.querySelector('p')!;
+    expect(text(before)).toBe('Before$a^{2}+b^{2}=c^{2}$After');
+    expect(text(before.querySelector('span')!)).toBe('Before');
+    const end = before.querySelector('math')!.lastElementChild!.lastElementChild!.querySelector('mtext')!.firstChild!;
+    const range = document.createRange();
+    range.setStart(end, end.textContent!.length);
+    range.setEndAfter(before.lastElementChild!);
+    expect(wordSelectionText(range, range.toString(), 'Check the original').text).toBe('After');
+  });
+
   it('uses display spacing for a standalone Word equation while keeping text and numbered formulas inline', async () => {
     const expression = `<m:oMathPara><m:oMathParaPr><m:jc m:val="right"/></m:oMathParaPr>
       <m:oMath>${run('a=b±c')}<m:r><m:rPr><m:nor/></m:rPr><m:t>A+B</m:t></m:r>

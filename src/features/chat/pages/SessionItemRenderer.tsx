@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { PencilSimple, Check, X, CircleNotch, PushPin, PushPinSlash, Archive, Trash, FolderSimple, Folder, Export, FileText, BracketsCurly } from '@phosphor-icons/react';
+import { PencilSimple, Check, X, CircleNotch, PushPin, PushPinSlash, Archive, Trash, FolderSimple, Folder } from '@phosphor-icons/react';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { isMobilePlatform } from '@/utils/platform';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
@@ -28,6 +28,7 @@ import {
   useSessionSidebarIndicators,
 } from '../hooks/useSessionSidebarIndicators';
 import { getSessionTitleText } from '../utils/sessionTitle';
+import { SessionExportMenu } from '@/components/sidebar/SessionExportMenu';
 import { exportSessionToFile } from '../components/session-browser/sessionExport';
 import type { SessionOpenTarget } from '../components/session-browser/SessionBrowser';
 import type { SessionGroup } from '../types/group';
@@ -689,29 +690,7 @@ export function useSessionItemRenderer(deps: UseSessionItemRendererDeps) {
                   </AppMenuSubContent>
                 </AppMenuSub>
               )}
-              <AppMenuSub openOnClick>
-                <AppMenuSubTrigger icon={<Export size={16} />}>
-                  {t('page.exportSession')}
-                </AppMenuSubTrigger>
-                <AppMenuSubContent>
-                  <AppMenuItem
-                    icon={<FileText size={16} />}
-                    onClick={() => {
-                      void exportSessionToFile({ sessionId: session.id, title: sessionTitle, format: 'markdown' });
-                    }}
-                  >
-                    Markdown
-                  </AppMenuItem>
-                  <AppMenuItem
-                    icon={<BracketsCurly size={16} />}
-                    onClick={() => {
-                      void exportSessionToFile({ sessionId: session.id, title: sessionTitle, format: 'json' });
-                    }}
-                  >
-                    JSON
-                  </AppMenuItem>
-                </AppMenuSubContent>
-              </AppMenuSub>
+              <SessionExportMenu onExport={exportSessionToFile} sessionId={session.id} title={sessionTitle} label={t('page.exportSession')} />
               {!isSuper && (
                 <AppMenuItem
                   icon={<Archive size={16} />}

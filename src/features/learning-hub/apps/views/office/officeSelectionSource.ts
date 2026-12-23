@@ -10,6 +10,7 @@ export interface OfficeSelection {
   part: number;
   partName: string;
   locator?: string;
+  params?: Readonly<Record<string, string>>;
   selection: string;
 }
 
@@ -28,7 +29,7 @@ export function officeSelectionSource(input: OfficeSelection): SelectionRefData[
     try {
       anchorUri = serializeSemanticAnchor({
         kind: 'custom', namespace: 'office', resourceId, locator: position, label: location,
-        params: locator ? { position: locator } : undefined,
+        params: locator ? { ...input.params, position: locator } : input.params,
       });
     } catch {
       // A temporary file can have no usable VFS identity. Keep the excerpt readable.
@@ -49,7 +50,7 @@ export function officeSelectionCardSource(input: OfficeSelection) {
 }
 
 /** Keep document text literal, including Markdown links and fences provided by a file. */
-export function officeSelectionNote(input: OfficeSelection): SaveAsNoteRequest {
+export function officeSelectionNote(input: OfficeSelection, markdown?: string): SaveAsNoteRequest {
   const { sourceId, title, locator, anchorUri } = officeSelectionSource(input);
   const label = (title || input.fileName).replace(/\s+/g, ' ').trim().replace(/[\\[\]*_`<>]/g, '\\$&');
   const link = anchorUri?.replace(/\(/g, '%28').replace(/\)/g, '%29');
@@ -58,7 +59,7 @@ export function officeSelectionNote(input: OfficeSelection): SaveAsNoteRequest {
   const fence = '`'.repeat(width);
   return {
     title, suggestedTitle: title,
-    content: `${fence}\n${input.selection}\n${fence}\n\n${link ? `[${label}](${link})` : label}`,
+    content: `${markdown ?? `${fence}\n${input.selection}\n${fence}`}\n\n${link ? `[${label}](${link})` : label}`,
     origin: sourceId ? { kind: 'resource', resourceId: sourceId, title: input.fileName, locator, anchorUri } : undefined,
   };
 }

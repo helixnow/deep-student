@@ -253,15 +253,18 @@ function installGlobalListeners(): () => void {
   };
   window.addEventListener('chat-v2:sessions-updated', handleMutation);
   window.addEventListener('chat-v2:groups-updated', handleMutation);
-  const stopHostListener = listen('chat-v2:groups-updated', handleMutation);
-  void stopHostListener.catch(() => {});
+  window.addEventListener('ds-webui-reconnected', handleMutation);
+  const hostListeners = ['chat-v2:groups-updated', 'chat-v2:sessions-updated'].map(event =>
+    listen(event, handleMutation).catch(() => undefined)
+  );
   document.addEventListener('visibilitychange', handleVisibilityChange);
   return () => {
     if (refreshTimer) clearTimeout(refreshTimer);
     refreshTimer = null;
     window.removeEventListener('chat-v2:sessions-updated', handleMutation);
     window.removeEventListener('chat-v2:groups-updated', handleMutation);
-    void stopHostListener.then(unlisten => unlisten(), () => {});
+    window.removeEventListener('ds-webui-reconnected', handleMutation);
+    for (const listener of hostListeners) void listener.then(stop => stop?.());
     document.removeEventListener('visibilitychange', handleVisibilityChange);
   };
 }
@@ -372,6 +375,8 @@ export function retainSessionListStore(): () => void {
     released = true;
     subscriberCount -= 1;
     if (subscriberCount === 0) {
+      // Changes on other devices cannot be observed until listeners return.
+      lastRefreshStartedAt = -Infinity;
       removeGlobalListeners?.();
       removeGlobalListeners = null;
     }

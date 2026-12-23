@@ -89,6 +89,38 @@ describe('canvas topic editing', () => {
     expect(get()._documentVersion).toBe(1);
   });
 
+  it('edits a touch note outside the zoomed node, previews math and appends at the caret in one undo step', () => {
+    const store = createMindMapStore();
+    const root = store.getState().document.root;
+    const note = '几何重数 $g(\\lambda)=1$';
+    store.setState({ document: { ...store.getState().document, root: { ...root, note } } });
+    store.getState().setEditingNoteNodeId(root.id);
+    const before = store.getState().history.past.length;
+    const { container } = render(
+      <MindMapStoreContext.Provider value={store}>
+        <div className="mm-canvas-edit-host mm-touch-editing">
+          <div className="react-flow__node">
+            <NodeContent nodeId={root.id} text={root.text} note={note} isRoot isEditingNote />
+          </div>
+        </div>
+      </MindMapStoreContext.Provider>,
+    );
+    expect(input()).toHaveFocus();
+    expect(input().closest('.react-flow__node')).toBeNull();
+    expect(input().closest('.mm-canvas-edit-host')).not.toBeNull();
+    expect(container.querySelector('.mm-note-preview .katex')).not.toBeNull();
+    expect([input().selectionStart, input().selectionEnd]).toEqual([note.length, note.length]);
+    input().setRangeText('，不能对角化', input().selectionStart, input().selectionEnd, 'end');
+    fireEvent.input(input());
+    expect(fireEvent.pointerDown(button('完成'))).toBe(false);
+    fireEvent.click(button('完成'));
+    expect(store.getState().editingNoteNodeId).toBeNull();
+    expect(store.getState().document.root.note).toBe(note + '，不能对角化');
+    expect(store.getState().history.past).toHaveLength(before + 1);
+    act(() => store.getState().undo());
+    expect(store.getState().document.root.note).toBe(note);
+  });
+
   it('saves a detached title when the user finishes editing, but never revives discarded edits', () => {
     const { get, root, hide, show } = virtualEditor('text');
     type('暂存');

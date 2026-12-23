@@ -10,6 +10,7 @@ import {
   AppMenu, AppMenuContent, AppMenuGroup, AppMenuItem, AppMenuSeparator, AppMenuTrigger,
 } from '@/components/ui/app-menu/AppMenu';
 import { WorkbenchSidebarRow as SidebarRow } from '@/features/workbench/components/sidebar';
+import { SessionExportMenu, type ExportThread } from './SessionExportMenu';
 import { beginSessionHoverPrefetch, cancelSessionHoverPrefetch } from '@/features/chat/core/session/sessionPrefetch';
 
 export interface SessionRowActions {
@@ -21,6 +22,7 @@ export interface SessionRowActions {
   cancelRename: () => void;
   togglePin: (sessionId: string) => void;
   archive: (sessionId: string) => void;
+  exportSession: ExportThread;
   setArchiveConfirmation: (sessionId: string | null) => void;
   clearArchiveConfirmation: (sessionId: string) => void;
   beginDeleteConfirmation: (sessionId: string) => void;
@@ -49,6 +51,7 @@ export function useStableSessionRowActions(actions: SessionRowActions): SessionR
     cancelRename: () => actionsRef.current.cancelRename(),
     togglePin: (id) => actionsRef.current.togglePin(id),
     archive: (id) => actionsRef.current.archive(id),
+    exportSession: options => actionsRef.current.exportSession(options),
     setArchiveConfirmation: (id) => actionsRef.current.setArchiveConfirmation(id),
     clearArchiveConfirmation: (id) => actionsRef.current.clearArchiveConfirmation(id),
     beginDeleteConfirmation: (id) => actionsRef.current.beginDeleteConfirmation(id),
@@ -338,14 +341,10 @@ export const SessionRow = React.memo(function SessionRow({
           actions.setMenuOpen(sessionId, open);
         }}
       >
-        <AppMenuTrigger asChild>
+        <AppMenuTrigger asChild longPress>
           <SidebarRow
             rowType="thread"
             onClick={() => actions.open(sessionId)}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-            }}
             draggable={!collapsed && !isSuper}
             onDragStart={(event) => actions.dragStart(event, sessionId)}
             onDragEnd={actions.dragEnd}
@@ -434,6 +433,7 @@ export const SessionRow = React.memo(function SessionRow({
                 {t('chatV2:page.archiveSession')}
               </AppMenuItem>
             )}
+            <SessionExportMenu onExport={actions.exportSession} sessionId={sessionId} title={sessionTitle} label={t('chatV2:page.exportSession')} />
             <AppMenuSeparator />
             <AppMenuItem
               icon={<Trash size={16} />}
@@ -628,6 +628,7 @@ export const SessionRow = React.memo(function SessionRow({
                   >
                     {t('chatV2:page.archiveSession')}
                   </AppMenuItem>
+                  <SessionExportMenu onExport={actions.exportSession} sessionId={sessionId} title={sessionTitle} label={t('chatV2:page.exportSession')} />
                   <AppMenuSeparator />
                   <AppMenuItem
                     icon={<Trash size={16} />}

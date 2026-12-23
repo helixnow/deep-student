@@ -12,7 +12,8 @@
     "empty": "输入文本并翻译后，将在此显示逐段对照"
   },
   "comparison_ux": {
-    "copy_segment": "复制该段译文"
+    "copy_all": "复制全部双语对照",
+    "copy_segment": "复制这段原文和译文"
   },
   "tabs": {
     "translate": "文本翻译",

@@ -65,8 +65,10 @@ import { useLatestCardLookup } from '../hooks/useLatestCardLookup';
 import { useSwipeRating } from '../hooks/useSwipeRating';
 import { isEditableTarget } from '../isEditableTarget';
 import { isKeyEventFromOtherModal } from '@/utils/modalKeyGuard';
+import { hasMissingTemplateFields, TemplateFieldInputs } from '../components/TemplateFieldInputs';
 import {
   getReviewCardEditValues,
+  getTemplateEditFields,
   isClozeReviewCard,
   type ReviewEditTemplate,
 } from '../reviewCardEditFields';
@@ -213,6 +215,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   )) : undefined;
   const [draftFront, setDraftFront] = React.useState('');
   const [draftBack, setDraftBack] = React.useState('');
+  const [draftFields, setDraftFields] = React.useState<Record<string, string>>({});
   const [draftTags, setDraftTags] = React.useState('');
   const [draftClozeMode, setDraftClozeMode] = React.useState(false);
   const editFrontRef = React.useRef<HTMLTextAreaElement | null>(null);
@@ -461,8 +464,13 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   ], [t]);
 
   const draftClozeInvalid = draftClozeMode && Boolean(draftFront.trim()) && !hasValidCloze(draftFront);
+  const editLayout = editingCard && editTarget?.template ? getTemplateEditFields(editingCard, editTarget.template) : null;
+  const modeLocked = Boolean(editTarget?.card.templateId);
+  const namedSides = editTarget?.template?.is_built_in === false && !draftClozeMode ? editLayout : null;
+  const missingFields = hasMissingTemplateFields(editLayout?.additional ?? [], draftFields);
   const draftIsValid = Boolean(
     editingCard
+    && !missingFields
     && draftFront.trim()
     && (draftClozeMode ? hasValidCloze(draftFront) : draftBack.trim()),
   );
@@ -662,6 +670,11 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     () => upcoming.filter((card) => typeof card.lastReviewMs === 'number').length,
     [upcoming],
   );
+  // A learning step can put a rated card straight back in the queue. Count
+  // rating actions separately from the new and returning cards still to study.
+  const queueProgress = newCount + learnCount === remainingCount
+    ? t('review.queueBreakdown', { rated: sessionRatedCount, fresh: newCount, review: learnCount })
+    : t('review.ratedRemaining', { rated: sessionRatedCount, left: remainingCount });
 
   const flashRating = React.useCallback((rating: FsrsRating) => {
     if (pressTimerRef.current != null) window.clearTimeout(pressTimerRef.current);
@@ -736,6 +749,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     setEditTarget({ card: targetCard, generation: live.sessionGeneration, template: targetTemplate });
     setDraftFront(values.front);
     setDraftBack(values.back);
+    setDraftFields({});
     setDraftTags((targetCard.tags ?? []).join(', '));
     setDraftClozeMode(isClozeReviewCard(targetCard, targetTemplate));
   }, [current?.id, editTemplateLoading, template]);
@@ -779,11 +793,12 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
     editSaveFocus.current = focused instanceof HTMLElement && sessionRef.current?.contains(focused) ? focused : null;
     const saved = await updateCurrentCard(draftFront, draftBack, editTarget.template, {
       cardStateId: target.id,
-      tags: parseTagsInput(draftTags),
+      tags: draftTags === (editTarget.card.tags ?? []).join(', ') ? target.tags ?? [] : parseTagsInput(draftTags),
+      ...(Object.keys(draftFields).length ? { templateFields: draftFields } : {}),
       forceCloze: draftClozeMode,
     });
     if (saved) setEditTarget(null);
-  }, [draftBack, draftClozeMode, draftFront, draftIsValid, draftTags, editingCard, editTarget, sessionGeneration, updateCurrentCard]);
+  }, [draftBack, draftClozeMode, draftFront, draftFields, draftIsValid, draftTags, editingCard, editTarget, sessionGeneration, updateCurrentCard]);
 
   // 完成态「继续复习」：重新拉取到期队列并直接开新一轮，不必回 Today
   const continueWithDue = React.useCallback(() => {
@@ -937,7 +952,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
   const replayAudioLabel = t('session.replayAudio', { defaultValue: 'Replay audio' });
   const mobileChrome = useFlashcardsMobileChrome({
     title: t(editing ? 'session.edit' : 'session.title'),
-    subtitle: !editing && current && !sessionDone ? t('review.ratedRemaining', { rated: sessionRatedCount, left: remainingCount, defaultValue: '{{rated}} rated · {{left}} left' }) : undefined,
+    subtitle: !editing && current && !sessionDone ? queueProgress : undefined,
     onBack: handleMobileBack,
     rightActions: editing ? (
       <DsButton variant="ghost" size="icon" aria-label={t('session.saveEdit')} disabled={ratingBusy || !draftIsValid} onClick={() => void saveEdit()}>
@@ -991,7 +1006,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
         </AppMenuContent>
       </AppMenu>}
     </>,
-  }, [t, editing, current, sessionDone, sessionRatedCount, remainingCount, handleMobileBack, ratingBusy, draftIsValid, saveEdit, ttsLabel, speaking, speechText, handleToggleSpeak, hasCardAudio, handleReplayAudio, replayAudioLabel, canUndoInSession, handleUndoWithFeedback, lastSuspended, resumeLabel, templateLoading, beginEdit, skipCurrent, suspendCurrent, buryCurrent, resumeLastSuspended, openSource, askAi, cardActionEntries, runContributedCardAction]);
+  }, [t, editing, current, sessionDone, queueProgress, handleMobileBack, ratingBusy, draftIsValid, saveEdit, ttsLabel, speaking, speechText, handleToggleSpeak, hasCardAudio, handleReplayAudio, replayAudioLabel, canUndoInSession, handleUndoWithFeedback, lastSuspended, resumeLabel, templateLoading, beginEdit, skipCurrent, suspendCurrent, buryCurrent, resumeLastSuspended, openSource, askAi, cardActionEntries, runContributedCardAction]);
 
   // A save can replace or clear the error banner without confirming the rating.
   const unconfirmed = !editing && !error && !ratingBusy && flipped ? current?.unconfirmedRating : null;
@@ -1169,6 +1184,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
           aria-valuemin={0}
           aria-valuemax={sessionTotal}
           aria-valuenow={sessionRatedCount}
+          aria-valuetext={queueProgress}
           aria-label={t('review.progressLabel')}
         >
           <div className="wb-fc-session-progress-fill" style={{ width: `${progressPct}%` }} />
@@ -1182,7 +1198,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
         >
           <span className="flex min-w-0 items-start gap-1.5">
             <Info size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-info" />
-            {t('session.batchNotice')}
+            {t(queue.length === 1 ? 'session.singleNotice' : 'session.batchNotice')}
           </span>
           <DsButton
             type="button"
@@ -1251,8 +1267,26 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
         </div>
       ) : null}
 
-      {mobileChrome && learningWaitMs != null && !editing && (
-        <p className="mx-auto w-full max-w-[44rem] text-xs text-muted-foreground">{t('review.learningStepHint', { time: formatDuration(learningWaitMs) })}</p>
+      {learningWaitMs != null && !editing && (
+        <div className="mx-auto flex w-full max-w-[44rem] items-center justify-between gap-2 text-xs tabular-nums text-muted-foreground">
+          <span className="flex items-center gap-1.5">
+            <Hourglass size={14} aria-hidden="true" className="shrink-0" />
+            {t('review.learningStepHint', { time: formatDuration(Math.ceil(learningWaitMs / 1000) * 1000) })}
+          </span>
+          <DsButton
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="shrink-0 text-xs"
+            disabled={ratingBusy}
+            onClick={exitSession}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+            }}
+          >
+            {t('review.returnWhenDue')}
+          </DsButton>
+        </div>
       )}
       {!mobileChrome && !editing && <div className="wb-fc-session-toolbar text-muted-foreground/75">
       <div className="wb-fc-session-overview flex items-center justify-between gap-2">
@@ -1279,30 +1313,8 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               {t('review.streak', { count: sessionStreak })}
             </span>
           ) : null}
-          {learningWaitMs != null ? (
-            <span
-              className="wb-fc-chip wb-fc-chip--learn"
-              title={t('review.learningStepHint', { time: formatDuration(learningWaitMs) })}
-            >
-              <Hourglass size={11} aria-hidden="true" />
-              {t('review.learningStep')}
-            </span>
-          ) : null}
-          {newCount > 0 ? (
-            <span className="wb-fc-chip wb-fc-chip--new">
-              {t('review.newCount', { count: newCount })}
-            </span>
-          ) : null}
-          {learnCount > 0 ? (
-            <span className="wb-fc-chip wb-fc-chip--learn">
-              {t('review.learnCount', { count: learnCount })}
-            </span>
-          ) : null}
           <span className="wb-fc-chip wb-fc-chip--due" title={t('review.remainingTitle', { count: remainingCount })}>
-            {t('review.ratedRemaining', {
-              rated: sessionRatedCount,
-              left: remainingCount,
-            })}
+            {queueProgress}
           </span>
           <span
             className="wb-fc-chip wb-fc-chip--timer"
@@ -1474,6 +1486,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                 size="sm"
                 aria-pressed={!draftClozeMode}
                 data-testid="fc-edit-mode-basic"
+                disabled={modeLocked && draftClozeMode}
                 onClick={() => setDraftClozeMode(false)}
                 className={cn(
                   '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
@@ -1491,6 +1504,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
                 size="sm"
                 aria-pressed={draftClozeMode}
                 data-testid="fc-edit-mode-cloze"
+                disabled={modeLocked && !draftClozeMode}
                 onClick={() => setDraftClozeMode(true)}
                 className={cn(
                   '!h-8 !min-h-0 rounded-md px-3 text-sm font-medium whitespace-nowrap',
@@ -1508,6 +1522,7 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               variant="ghost"
               size="sm"
               data-testid="fc-edit-insert-cloze"
+              disabled={modeLocked && !draftClozeMode}
               onClick={handleInsertEditCloze}
               className={cn('!h-9 !min-h-0 gap-1.5 bg-foreground/[0.04] px-3 text-xs hover:bg-foreground/[0.08]', coarseHitClassFor32)}
             >
@@ -1519,8 +1534,9 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
               </span>
             </DsButton>
           </div>
+          {modeLocked && <p className="text-xs text-muted-foreground">{t('session.templateModeLocked')}</p>}
           <label className="flex flex-1 flex-col gap-1.5 text-left text-xs font-medium text-muted-foreground">
-            {t('session.front')}
+            {namedSides && namedSides.front !== 'Front' ? namedSides.front : t('session.front')}
             <textarea
               ref={editFrontRef}
               value={draftFront}
@@ -1536,13 +1552,19 @@ export const ReviewSessionScreen: React.FC<ReviewSessionScreenProps> = ({
             </p>
           ) : null}
           <label className="flex flex-1 flex-col gap-1.5 text-left text-xs font-medium text-muted-foreground">
-            {t('session.back')}
+            {namedSides && namedSides.back !== 'Back' ? namedSides.back : t('session.back')}
             <textarea
               value={draftBack}
               onChange={(event) => setDraftBack(event.target.value)}
               className="min-h-28 flex-1 resize-y rounded-md border border-border bg-background px-3 py-2 text-base font-normal text-foreground outline-none focus:border-ring sm:text-sm"
             />
           </label>
+          <TemplateFieldInputs
+            fields={editLayout?.additional ?? []}
+            changes={draftFields}
+            onChange={({ name }, value) => setDraftFields((prev) => ({ ...prev, [name]: value }))}
+          />
+          {missingFields && <p className="text-xs text-muted-foreground">{t('library.create.missingFields')}</p>}
           <label className="flex flex-col gap-1.5 text-left text-xs font-medium text-muted-foreground">
             {t('library.editTags', { defaultValue: 'Tags (comma separated)' })}
             <Input

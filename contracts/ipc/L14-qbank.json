@@ -9221,9 +9221,38 @@
       "additionalProperties": false,
       "x-rust": "dstu_qbank::qbank_practice::PracticeAttempt"
     },
+    "ImmediatePractice": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "expected_updated_at": { "type": "string" },
+        "expected_materials": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "version": { "type": "integer", "x-int": "i64" }
+            },
+            "required": ["id", "version"]
+          }
+        },
+        "scope_id": { "type": "string" },
+        "title": { "type": "string" },
+        "question_ids": { "type": "array", "items": { "type": "string" } },
+        "revision": { "type": "integer", "x-int": "u32", "minimum": 0, "maximum": 4294967295 },
+        "elapsed_seconds": { "type": "integer", "x-int": "u32", "minimum": 0, "maximum": 4294967295 }
+      },
+      "required": ["id", "scope_id", "title", "question_ids", "revision", "elapsed_seconds"],
+      "additionalProperties": false
+    },
     "PracticeDraft": {
       "type": "object",
       "properties": {
+        "immediate_results": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PracticeResult" }
+        },
         "id": {
           "type": "string"
         },
@@ -9472,6 +9501,12 @@
     "PracticeSummary": {
       "type": "object",
       "properties": {
+        "elapsed_seconds": {
+          "type": "integer",
+          "x-int": "u32",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
         "id": {
           "type": "string"
         },
@@ -12621,6 +12656,9 @@
     "SubmitAnswerRequest": {
       "type": "object",
       "properties": {
+        "immediate_practice": {
+          "$ref": "#/$defs/ImmediatePractice"
+        },
         "question_id": {
           "type": "string"
         },

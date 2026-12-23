@@ -55,6 +55,27 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('Office selection actions', () => {
+  it('directs an empty Word selection to the original equations', () => {
+    const onLightweight = vi.fn();
+    open({ selection: '', onLightweight });
+    expect(screen.getByText('wordEmpty')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'note' })).toBeNull();
+    action('lightweight');
+    expect(onLightweight).toHaveBeenCalledOnce();
+  });
+
+  it('anchors the excerpt at the original selection even after scrolling to a different page', async () => {
+    const settled = { selection: base.selection, version: 4, part: 0, partName: 'Page 1',
+      params: { rect: '120,7500,600,220' } };
+    open({ version: settled.version, selectionAfterInput: async () => settled });
+    await screen.findByText(base.selection);
+    action('note');
+    const note = save.mock.calls[0][0];
+    expect(note.content).toContain(note.origin.anchorUri);
+    expect(selectionAnchor({ kind: 'document', sourceId: base.resourceId, locator: note.origin.locator,
+      anchorUri: note.origin.anchorUri })).toMatchObject({ locator: 'docx:1', params: settled.params });
+  });
+
   it('ignores a dismissed native read even after another selection has opened', async () => {
     const first = Promise.withResolvers<{ selection: string; version: number }>();
     const read = vi.fn().mockReturnValueOnce(first.promise)

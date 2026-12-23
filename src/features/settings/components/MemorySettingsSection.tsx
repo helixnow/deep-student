@@ -8,6 +8,8 @@ import { useTranslation } from 'react-i18next';
 import { Plus, Check, CircleNotch, WarningCircle, ArrowClockwise } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { addTypedEventListener } from '@/events';
+import { registerDomainListener } from '@/features/workbench';
+import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import { AppSelect } from '@/components/ui/app-menu';
 import { Input } from '@/components/ui/shad/Input';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
@@ -44,6 +46,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
   const { t } = useTranslation(['settings', 'common']);
 
   const [config, setConfig] = useState<MemoryConfig | null>(null);
+  const configRequest = React.useRef(0);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -67,15 +70,29 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
     [t]
   );
 
+  const refreshConfig = useCallback(async () => {
+    const request = ++configRequest.current;
+    try {
+      const next = await getMemoryConfig();
+      if (request !== configRequest.current) return;
+      setConfig(next);
+      setLoadFailed(false);
+    } catch (error) {
+      if (request !== configRequest.current) return;
+      setLoadFailed(true);
+      setConfig(null);
+      showGlobalNotification('error', getErrorMessage(error));
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
       setLoadFailed(false);
-      const [configResult, treeResult] = await Promise.all([
-        getMemoryConfig(),
+      const [, treeResult] = await Promise.all([
+        refreshConfig(),
         getFolderTree(),
       ]);
-      setConfig(configResult);
       if (treeResult.ok) {
         setFolders(flattenFolders(treeResult.value));
       }
@@ -86,7 +103,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [flattenFolders]);
+  }, [flattenFolders, refreshConfig]);
 
   useEffect(() => {
     loadData();
@@ -94,6 +111,11 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
       void loadData();
     });
   }, [loadData]);
+
+  useEffect(() => registerDomainListener('memory://changed', ({ action }) => {
+    if (action === 'privacy_mode') void refreshConfig();
+  }), [refreshConfig]);
+  useRefreshOnReturn(refreshConfig);
 
   const handleSelectFolder = useCallback(
     async (folderId: string) => {
@@ -181,7 +203,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
     try {
       setSaving(true);
       await setMemoryPrivacyMode(!enabled);
-      setConfig((prev) => (prev ? { ...prev, privacyMode: !enabled } : prev));
+      await refreshConfig();
       showGlobalNotification(
         'success',
         enabled
@@ -194,7 +216,7 @@ export const MemorySettingsSection: React.FC<MemorySettingsSectionProps> = ({
     } finally {
       setSaving(false);
     }
-  }, [t]);
+  }, [t, refreshConfig]);
 
   if (loading) {
     return (

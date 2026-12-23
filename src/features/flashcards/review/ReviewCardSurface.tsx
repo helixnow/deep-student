@@ -141,7 +141,9 @@ export const ReviewCardSurface: React.FC<ReviewCardSurfaceProps> = ({
   const side = flipped ? 'back' : 'front';
   // 媒体出处锚点由 backAccessory 的回看按钮承载，卡面不再露出原文
   const displayCard = React.useMemo(() => withoutCardMediaSourceRefs(card), [card]);
-  const clozeSource = [displayCard.extraFields?.Text, displayCard.text, displayCard.front].find(hasValidCloze);
+  const clozeSource = template?.note_type?.toLowerCase() === 'basic'
+    ? undefined
+    : [displayCard.extraFields?.Text, displayCard.text, displayCard.front].find(hasValidCloze);
   const isCloze = !!clozeSource;
   const activeClozeIndex = clozeIndexForCard(displayCard.extraFields);
   const revealedClozeText = isCloze ? renderClozeText(clozeSource, flipped, activeClozeIndex) : '';

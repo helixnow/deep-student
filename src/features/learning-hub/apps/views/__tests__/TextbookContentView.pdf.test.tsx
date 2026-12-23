@@ -109,6 +109,16 @@ describe('textbook PDF loading and persistence', () => {
     expect(lastReader().isActive).toBe(false);
   });
 
+  it('paints an unfocused comparison pane without activating a different hidden book', async () => {
+    const { rerender } = render(<TextbookContentView node={book('a')} isActive={false} isVisible />);
+    await screen.findByText('/blob/a');
+    expect(lastReader().isActive).toBe(true);
+    mocks.invoke.mockClear();
+    rerender(<TextbookContentView node={book('b')} isActive={false} isVisible={false} />);
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('reader')).toBeNull();
+  });
+
   it('offers a retry for a stalled load and ignores its late result', async () => {
     vi.useFakeTimers();
     let finish!: (path: string) => void;

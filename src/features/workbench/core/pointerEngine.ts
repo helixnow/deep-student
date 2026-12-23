@@ -32,6 +32,7 @@
  *   再 onCommit(startFrame, null)；
  *   未过启动阈值时取消 / 松手：onMoveDismissed（纯点击）。
  */
+import { MOVE_KEEP_VISIBLE_X } from './metrics';
 import { addTypedEventListener } from '@/events';
 import type { Frame, Size, SnapZone, WindowPointerCallbacks } from './types';
 import {
@@ -45,7 +46,7 @@ export type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 export type GestureKind = 'move' | 'resize';
 
 /** 拖动时窗口水平方向至少保留可见的宽度（px），保证标题栏可再次抓取 */
-export const MOVE_KEEP_VISIBLE_X = 80;
+export { MOVE_KEEP_VISIBLE_X };
 /** 拖动时窗口顶部距桌面底缘至少保留的高度（px） */
 export const MOVE_KEEP_VISIBLE_Y = 40;
 /** appRegistry 查不到 minSize 时的兜底 */
@@ -169,7 +170,7 @@ export interface PointerEngineOptions {
   getEdgeSnapCandidates?: () => EdgeSnapCandidates | null;
   /**
    * move 越过启动阈值时回调一次（消费方 tear-out）。
-   * 传入武装瞬间的指针坐标（视口）；不进冻结契约 WindowPointerCallbacks。
+   * 传入按下时的抓点（视口），首帧可能已跨过很远的距离。
    * resize 立即武装，不触发。
    */
   onMoveArmed?: (point: { x: number; y: number }) => void;
@@ -179,7 +180,7 @@ export interface PointerEngineOptions {
    */
   onMoveDismissed?: () => void;
   /**
-   * tear-out 后的手势被取消（Esc / blur / capture 丢失）时回调：
+   * 已启动的移动手势被取消（Esc / blur / capture 丢失）时回调：
    * 消费方恢复原受管（maximized / tiled）外观，不调用 onCommit 覆写为 floating。
    */
   onMoveCancelled?: () => void;
@@ -324,7 +325,6 @@ interface ActiveGesture {
   captureTarget: Element | null;
   /** pointerdown 原始视口坐标（不受 tear-out 重锚影响，用于判断主动推入边缘方向） */
   initialPointer: { x: number; y: number };
-  startPointer: { x: number; y: number };
   startFrame: Frame;
   /** tear-out 发生前的原始受管 frame（Esc 取消时回退到此，不落盘为 floating） */
   preTearOutFrame: Frame | null;
@@ -474,11 +474,12 @@ export class WindowPointerEngine {
     }
     const cb = this.opts.getCallbacks();
     const restoreFrame = g.preTearOutFrame ?? g.startFrame;
-    const wasTornOut = g.preTearOutFrame !== null;
     this.teardown();
     cb.onFrameChange(restoreFrame);
     if (g.lastZone !== null) cb.onSnapZoneChange(null);
-    if (wasTornOut && this.opts.onMoveCancelled) {
+    // A maximized window can have a restore frame of exactly the same size.
+    // Cancellation must preserve its mode even when the geometry did not change.
+    if (g.kind === 'move' && this.opts.onMoveCancelled) {
       this.opts.onMoveCancelled();
       return;
     }
@@ -540,7 +541,6 @@ export class WindowPointerEngine {
       pointerId: e.pointerId,
       captureTarget: target,
       initialPointer: { x: e.clientX, y: e.clientY },
-      startPointer: { x: e.clientX, y: e.clientY },
       startFrame,
       preTearOutFrame: null,
       baseFrame: startFrame,
@@ -579,7 +579,7 @@ export class WindowPointerEngine {
 
   /**
    * 尝试武装 move。返回 true 表示本帧应继续计算跟手几何；
-   * false 表示未过阈值，或刚完成 tear-out（原点已重置，等下一帧）。
+   * false 表示未过阈值。
    */
   private armMoveIfNeeded(point: GesturePoint): boolean {
     const g = this.gesture;
@@ -589,16 +589,16 @@ export class WindowPointerEngine {
       g.armed = true;
       return true;
     }
-    const dx = point.x - g.startPointer.x;
-    const dy = point.y - g.startPointer.y;
+    const dx = point.x - g.initialPointer.x;
+    const dy = point.y - g.initialPointer.y;
     if (dx * dx + dy * dy < MOVE_ARM_THRESHOLD_PX * MOVE_ARM_THRESHOLD_PX) {
       return false;
     }
     g.armed = true;
     const before = g.startFrame;
-    this.opts.onMoveArmed?.({ x: point.x, y: point.y });
+    this.opts.onMoveArmed?.({ ...g.initialPointer });
     const frame = { ...this.opts.getFrame() };
-    // tear-out 改写了 frame：以当前指针为新原点，本帧零位移
+    // 以按下位置还原窗口，再应用完整位移，避免首帧快慢改变手指在标题栏上的抓点。
     if (
       frame.x !== before.x ||
       frame.y !== before.y ||
@@ -606,14 +606,10 @@ export class WindowPointerEngine {
       frame.h !== before.h
     ) {
       g.preTearOutFrame = before;
-      g.startPointer = { x: point.x, y: point.y };
       g.startFrame = frame;
       g.baseFrame = frame;
       g.lastFrame = frame;
-      g.samples = [{ t: performance.now(), x: point.x, y: point.y }];
-      return false;
     }
-    // 浮动窗：保留原始 down 原点，本帧继续用含阈值过冲的 delta 跟手
     return true;
   }
 
@@ -775,8 +771,8 @@ export class WindowPointerEngine {
   private moveBounds(w: number): { minX: number; maxX: number; maxY: number } {
     const desktop = this.opts.getDesktopSize();
     return {
-      minX: MOVE_KEEP_VISIBLE_X - w,
-      maxX: desktop.w - MOVE_KEEP_VISIBLE_X,
+      minX: Math.min(0, MOVE_KEEP_VISIBLE_X - w),
+      maxX: Math.max(0, desktop.w - MOVE_KEEP_VISIBLE_X),
       maxY: Math.max(0, desktop.h - MOVE_KEEP_VISIBLE_Y),
     };
   }
@@ -784,8 +780,8 @@ export class WindowPointerEngine {
   private computeMoveFrame(point: GesturePoint): Frame {
     const g = this.gesture!;
     const { minX, maxX, maxY } = this.moveBounds(g.startFrame.w);
-    const rawX = g.startFrame.x + (point.x - g.startPointer.x);
-    const rawY = g.startFrame.y + (point.y - g.startPointer.y);
+    const rawX = g.startFrame.x + (point.x - g.initialPointer.x);
+    const rawY = g.startFrame.y + (point.y - g.initialPointer.y);
     // 亚像素跟手 + 硬边界：松手无需回弹 settle（一拖就动、一放就停）
     const x = Math.min(maxX, Math.max(minX, rawX));
     const y = Math.min(maxY, Math.max(0, rawY));
@@ -845,8 +841,8 @@ export class WindowPointerEngine {
     const desktop = this.opts.getDesktopSize();
     const minW = Math.max(1, min.w);
     const minH = Math.max(1, min.h);
-    const dx = point.x - g.startPointer.x;
-    const dy = point.y - g.startPointer.y;
+    const dx = point.x - g.initialPointer.x;
+    const dy = point.y - g.initialPointer.y;
 
     // 1. 先算原始尺寸（亚像素，不取整）
     let w = sf.w;
@@ -931,10 +927,15 @@ export class WindowPointerEngine {
       cancelAnimationFrame(g.rafId);
       g.rafId = 0;
     }
-    if (g.pendingPoint) {
-      const point = g.pendingPoint;
-      g.pendingPoint = null;
-      this.step(point);
+    // A real release can be newer than the last move, even across a snap boundary.
+    // A buttons=0 move on re-entry only tells us the gesture ended outside.
+    const pending = g.pendingPoint;
+    g.pendingPoint = null;
+    if (e.type === 'pointerup' && (e.clientX !== g.lastPoint.x || e.clientY !== g.lastPoint.y
+      || pending || e.altKey !== g.lastPoint.alt || e.shiftKey !== g.lastPoint.shift)) {
+      this.step({ x: e.clientX, y: e.clientY, shift: e.shiftKey === true, alt: e.altKey === true });
+    } else if (pending) {
+      this.step(pending);
     }
 
     // 未过启动阈值：纯点击，不 commit；通知消费方撤掉壳层抬升
@@ -967,7 +968,6 @@ export class WindowPointerEngine {
         pointerId: 0,
         captureTarget: null,
         initialPointer: { x: 0, y: 0 },
-        startPointer: { x: 0, y: 0 },
         startFrame,
         preTearOutFrame: null,
         baseFrame: last,

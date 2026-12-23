@@ -189,6 +189,32 @@ describe('FindReplacePanel accessibility', () => {
     expect(Boolean(screen.queryByText('notes:findReplace.previewChanged'))).toBe(warning);
   });
 
+  it.each([
+    ['normal_reading_answers.pdf', 'normal_reading_answers.pdf'],
+    [String.raw`normal\_reading\_answers.pdf`, 'normal_reading_answers.pdf'],
+    [String.raw`C:\docs\a\_file`, String.raw`C:\docs\a\_file`],
+  ])('opens the rendered library hit for %s with the same query and position', async (query, visible) => {
+    const snippet = 'Check ' + visible;
+    const node = bindSearchQuery({
+      type: 'note', id: 'n', name: 'n', sourceId: 'n', path: '/n', createdAt: 1, updatedAt: 1,
+      metadata: { snippet, searchLocations: [{ snippet, offset: 6, before: 'Check ', after: '' }] },
+    }, query);
+    const location = searchLocations(node)[0];
+    if (location?.kind !== 'note') throw new Error('Missing note location');
+    expect(location.query).toBe(visible);
+    expect(location.snippet).toBe(snippet);
+    const { api, view } = createEditor();
+    const schema = view.state.schema;
+    view.state = EditorState.create({ schema, doc: schema.node('doc', null, [
+      schema.node('paragraph', null, schema.text(snippet)),
+    ]) });
+    render(<FindReplacePanel editorApi={api} initialQuery={location.query}
+      initialMatch={location.match} onClose={vi.fn()} />);
+    await act(async () => { await vi.runAllTimersAsync(); });
+    expect(screen.getByText('1/1')).toBeVisible();
+    expect(screen.queryByText('notes:findReplace.previewChanged')).toBeNull();
+  });
+
   it('does not claim to identify a saved occurrence when two contexts match', async () => {
     const { api, view } = createEditor();
     const schema = view.state.schema;

@@ -1,8 +1,15 @@
 import React from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { useTranslation } from 'react-i18next';
+import { consumeNotesFindRequest, publishNotesFindQuery } from '@/events/notesFindQuery';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { editorViewCtx } from '@milkdown/kit/core';
 import { TextSelection } from '@milkdown/prose/state';
+import { startExcerptDrag } from '@/ui-kernel/services/excerpt-dnd';
+import { getAppKernel } from '@/ui-kernel/bootstrap';
+import { parseSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { readCrepeLinkHref } from '@/components/crepe/crepeViewAccess';
+import { vfsFileApi, type UploadFileResult } from '@/api/vfsFileApi';
 import type { FullDocumentSearchApi } from './fullDocument';
 import { createMarkdownWindow, composeWindowedSave } from './markdownWindow';
 import { aiReviewSessionKey, readAIReviewSession, storeAIReviewSession } from './aiReviewModel';
@@ -20,6 +27,7 @@ vi.mock('@/dstu', () => ({ dstu: { get: mocks.get, setMetadata: mocks.metadata, 
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
 vi.mock('@/i18n', async () => ({ default: (await import('../../../tests/ct/mocks/react-i18next')).i18n }));
 import { NotesCrepeEditor } from './NotesCrepeEditor';
+import { NotesChromeSlotContext } from './notesChromeSlot';
 import i18n from '@/i18n';
 
 let api: FullDocumentSearchApi | null = null;
@@ -72,7 +80,218 @@ async function previewTemplate(text: string) {
   await openPersonalTemplate(text);
   await screen.findByRole('button', { name: '插入当前位置' });
 }
+async function dropCue(text: string, imageDataUrl?: string, target?: Element, clientY = 15) {
+  const view = api!.getCrepe()!.editor.ctx.get(editorViewCtx);
+  // onReady provides the view before React runs the drop registration effect.
+  await waitFor(() => expect(view.dom.closest('.notes-editor-content')?.getAttribute('data-ds-excerpt-drop')).toBe('idle'));
+  vi.spyOn(view, 'posAtCoords').mockReturnValue({ pos: 2, inside: 0 });
+  const formats = new Map<string, string>();
+  const dataTransfer = {
+    setData: (key: string, value: string) => formats.set(key, value),
+    getData: (key: string) => formats.get(key) ?? '',
+    get types() { return [...formats.keys()]; },
+    files: [],
+  } as unknown as DataTransfer;
+  startExcerptDrag({ dataTransfer }, {
+    excerptKind: imageDataUrl ? 'region-image' : 'transcript-cue', text, sourceTitle: 'Commute',
+    imageDataUrl, anchor: { kind: 'media', resourceId: 'audio', startMs: 49000, quote: text },
+  });
+  expect(dataTransfer.getData('text/plain')).toContain('ds-anchor://');
+  // jsdom does not supply the DragEvent constructor checked by Milkdown.
+  vi.stubGlobal('DragEvent', MouseEvent);
+  try {
+    fireEvent.drop(target ?? view.dom, { dataTransfer, clientX: 12, clientY });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  return { view, dataTransfer };
+}
+
 describe('real Notes host entrances', () => {
+  it('locates the latest backlink when a retained tab becomes active before it is visible', async () => {
+    const noteId = 'note_repeat';
+    const slot = document.createElement('div');
+    let reportVisibility!: (visible: boolean) => void;
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        if (target.matches('.notes-crepe-shell')) {
+          reportVisibility = (isIntersecting) => this.callback(
+            [{ target, isIntersecting } as IntersectionObserverEntry], this as unknown as IntersectionObserver,
+          );
+        }
+      }
+      disconnect() {}
+    });
+    const tab = (active: boolean) => (
+      <NotesChromeSlotContext.Provider value={slot}>
+        <div hidden={!active}>
+          <NotesCrepeEditor noteId={noteId} isActive={active} onEditorReady={onReady}
+            initialContent={'[[Field notes#Data]]\n\n[[Field notes]]\n\nSummary'} />
+        </div>
+      </NotesChromeSlotContext.Provider>
+    );
+    const h = render(tab(true));
+    await waitFor(() => expect(api?.getCrepe()).toBeTruthy(), { timeout: 4000 });
+    act(() => reportVisibility(true));
+    act(() => publishNotesFindQuery({ noteId, query: 'Field notes#Data' }));
+    fireEvent.keyDown(await screen.findByDisplayValue('Field notes#Data'), { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('search')).toBeNull());
+
+    h.rerender(tab(false));
+    act(() => reportVisibility(false));
+    h.rerender(tab(true));
+    act(() => publishNotesFindQuery({
+      noteId, query: 'Field notes', match: { index: 1, before: '', after: '' }, readFirst: true,
+    }));
+    act(() => reportVisibility(true));
+    expect(await screen.findByDisplayValue('Field notes')).toBeVisible();
+    expect(await screen.findByText('2/2')).toBeVisible();
+    expect(consumeNotesFindRequest(noteId)).toBeNull();
+  });
+
+  it('preserves a cold-start search hit when lazy translations finish loading', async () => {
+    publishNotesFindQuery({ noteId: 'note_host', query: 'answer.pdf' });
+    const markdown = 'See answer.pdf';
+    const h = await mount(markdown);
+    const find = await screen.findByDisplayValue('answer.pdf');
+    // The test translator is cached by namespace. Replace its function as i18next
+    // does when the requested language resources become available.
+    const translation = renderHook(() => useTranslation(['notes', 'common', 'chatV2']));
+    const changedTranslator = vi.spyOn(translation.result.current, 't');
+    try {
+      h.rerender(<NotesCrepeEditor noteId="note_host" initialContent={markdown} initialTitle="Host" onEditorReady={onReady} onSave={h.onSave} />);
+      expect(find).toHaveFocus();
+      expect(await screen.findByText('1/1')).toBeVisible();
+    } finally {
+      changedTranslator.mockRestore();
+    }
+  });
+
+  it.each([true, false])('returns focus after find closes only if another search has not taken it (new search: %s)', async (openSearch) => {
+    const media = vi.mocked(window.matchMedia).getMockImplementation()!;
+    vi.mocked(window.matchMedia).mockImplementation(query => query.includes('prefers-reduced-motion')
+      ? { ...media(query), matches: false } : media(query));
+    publishNotesFindQuery({ noteId: 'note_host', query: 'answer.pdf' });
+    await mount('See answer.pdf');
+    const view = api!.getCrepe()!.editor.ctx.get(editorViewCtx);
+    const find = await screen.findByDisplayValue('answer.pdf');
+    expect(find).toHaveFocus();
+    fireEvent.keyDown(find, { key: 'Escape' });
+    expect(find.closest('[role="search"]')).toHaveAttribute('data-state', 'closing');
+    expect(document.body).toHaveFocus();
+    const palette = render(<input type="search" aria-label="Global search" />);
+    const search = palette.getByLabelText('Global search');
+    if (openSearch) act(() => search.focus());
+    await waitFor(() => expect(find).not.toBeInTheDocument());
+    expect(openSearch ? search : view.dom).toHaveFocus();
+  });
+
+  it('appends a cue in the blank space below the note, never in its title or at the old cursor', async () => {
+    const h = await mount('Before\n\nAfter\n');
+    const surface = h.container.querySelector('.notes-editor-content')!;
+    const title = surface.querySelector('.notes-document-header')!;
+    select('Before');
+    await dropCue('Wrong target', undefined, title, 780);
+    const { view } = await dropCue('Last cue', undefined, surface, 780);
+    const saved = api!.getFullDocument().markdown;
+    expect(saved).not.toContain('Wrong target');
+    expect(saved).toMatch(/^Before\n\nAfter\n\n> Last cue/);
+    expect(view.dom.querySelectorAll('blockquote a')).toHaveLength(1);
+  });
+
+  it('shows a readable media title and time in the preview and keeps the actual link', async () => {
+    const uri = 'ds-anchor://v1/media/audio?t=49000&label=Commute.mp3';
+    const h = await mount('[Listen](' + uri + ')');
+    const view = api!.getCrepe()!.editor.ctx.get(editorViewCtx);
+    vi.spyOn(view, 'posAtCoords').mockReturnValue({ pos: 2, inside: 0 });
+    act(() => view.focus());
+    fireEvent.mouseMove(view.dom.querySelector('a')!);
+    const preview = await waitFor(() => {
+      const link = h.container.querySelector('.milkdown-link-preview .link-display');
+      expect(link?.textContent).toBe('Commute.mp3 · 00:49');
+      return link!;
+    });
+    const reveal = vi.spyOn(getAppKernel().anchors, 'reveal');
+    try {
+      fireEvent.click(preview);
+      expect(reveal).toHaveBeenCalledWith(expect.objectContaining({ resourceId: 'audio', startMs: 49000 }), expect.anything());
+      expect(readCrepeLinkHref(view.dom.querySelector('a')!, view)).toBe(uri);
+    } finally {
+      reveal.mockRestore();
+    }
+  });
+
+  it.each([
+    ['Bring a table of travel times.', undefined],
+    ['x = (a + b', undefined],
+    ['Take the same route :)', 'vfs://frame(1)'],
+  ] as const)('inserts the transcript once and retains the playable link for %s', async (text, imageUrl) => {
+    await mount('Before\n\nAfter\n');
+    const { view, dataTransfer } = await dropCue(text, imageUrl);
+    await waitFor(() => expect(view.dom.querySelectorAll('blockquote a')).toHaveLength(1));
+    const saved = api!.getFullDocument().markdown;
+    expect(saved.split(text)).toHaveLength(2);
+    expect(saved.match(/ds-anchor:\/\/v1\/media\/audio\?t=49000/g)).toHaveLength(1);
+    expect(view.dom.textContent).not.toContain('ds-anchor://');
+    expect(view.state.doc.firstChild?.textContent).toBe('Before');
+    expect(view.state.doc.lastChild?.textContent).toBe('After');
+    expect(view.dom.querySelector('blockquote')?.textContent).toContain(text);
+    expect(view.dom.textContent).not.toContain('undefined');
+    const link = view.dom.querySelector('blockquote a')!;
+    const destination = readCrepeLinkHref(link, view);
+    expect(parseSemanticAnchor(destination!)).toMatchObject({ kind: 'media', startMs: 49000, quote: text });
+    expect(dataTransfer.getData('text/plain')).toContain('](' + destination + ')');
+    if (imageUrl) expect(saved).toContain('vfs://frame%281%29');
+  });
+
+  it('never links a note closed while its video still was uploading', async () => {
+    const h = await mount('Unchanged\n');
+    const upsert = vi.spyOn(getAppKernel().anchors, 'upsertAnchorEdges');
+    let finish!: (result: UploadFileResult) => void;
+    const pending = new Promise<UploadFileResult>(resolve => { finish = resolve; });
+    const upload = vi.spyOn(vfsFileApi, 'upload').mockReturnValueOnce(pending);
+    try {
+      await dropCue('Remember the example', 'data:image/png;base64,AA==');
+      expect(upload).toHaveBeenCalledOnce();
+      h.unmount();
+      await act(async () => { finish({ sourceId: 'frame' } as UploadFileResult); await pending; });
+      expect(upsert).not.toHaveBeenCalled();
+      expect(h.onSave).not.toHaveBeenCalled();
+    } finally {
+      upload.mockRestore();
+      upsert.mockRestore();
+    }
+  });
+
+  it('does not record a backlink if the editor rejects the insertion', async () => {
+    await mount('Unchanged\n');
+    const view = api!.getCrepe()!.editor.ctx.get(editorViewCtx);
+    const upsert = vi.spyOn(getAppKernel().anchors, 'upsertAnchorEdges');
+    const dispatch = vi.spyOn(view, 'dispatch').mockImplementation(() => {});
+    try {
+      await dropCue('Remember the example');
+      expect(dispatch).toHaveBeenCalled();
+      expect(view.dom.textContent).toBe('Unchanged');
+      expect(upsert).not.toHaveBeenCalled();
+    } finally {
+      dispatch.mockRestore();
+      upsert.mockRestore();
+    }
+  });
+
+  it('does not rewrite the terminal empty paragraph of an untouched legacy note on close', async () => {
+    const original = 'First\n\n<br />\n\nSecond\n\n<br />\n\n';
+    const h = await mount(original);
+    await act(async () => { await api!.flushPendingSave!(); });
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('notes:toolbar.page_actions', 'More note actions') }));
+    fireEvent.click(screen.getByRole('button', { name: /Markdown 源码/ }));
+    expect(api!.getMarkdown()).toBe(original);
+    h.unmount();
+    expect(h.onSave).not.toHaveBeenCalled();
+  });
+
   it('inserts at the remembered selection after preview inputs take focus and persists the full document', async () => {
     const h = await mount('# Keep\n\n😀 before target after\n\n## Tail\n\nUntouched\n');
     select('target');

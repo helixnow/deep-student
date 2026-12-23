@@ -178,6 +178,16 @@ interface SearchSpan {
   start: number;
 }
 
+const PASSAGE_SELECTOR = 'p,div,li,td,th,h1,h2,h3,h4,h5,h6,pre,blockquote,section,figcaption';
+
+/** Some EPUB producers use divs for both paragraphs and entire chapters. */
+export function epubPassageAt(target: Element | null): Element | null {
+  const passage = target?.closest?.(PASSAGE_SELECTOR);
+  if (!passage?.textContent?.trim()) return null;
+  if (passage.matches('div,section') && passage.querySelector(PASSAGE_SELECTOR)) return null;
+  return passage;
+}
+
 // Index and highlight the same text, including phrases split by emphasis or a
 // link. Keep raw offsets so DOM ranges remain valid after whitespace folding.
 function chapterText(document: Document, spans?: SearchSpan[]): string {
@@ -188,9 +198,9 @@ function chapterText(document: Document, spans?: SearchSpan[]): string {
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
     const parent = node.parentElement;
     if (!parent || parent.closest('script,style,title,iframe,object,form,template,[hidden]')) continue;
-    const block = parent.closest('p,div,li,td,th,h1,h2,h3,h4,h5,h6,pre,blockquote,section,body');
+    const block = parent.closest(PASSAGE_SELECTOR) ?? document.body;
     if (length && block !== lastBlock) {
-      chunks.push(' ');
+      chunks.push('\u2029');
       length += 1;
     }
     lastBlock = block;
@@ -202,8 +212,11 @@ function chapterText(document: Document, spans?: SearchSpan[]): string {
 }
 
 function searchPattern(query: string): RegExp {
-  const words = query.trim().split(/\s+/).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return new RegExp(words.join('\\s+'), 'giu');
+  // Chinese text often adds a typographic space between a number and its unit.
+  // Use the same expression for the index and the rendered DOM ranges.
+  const term = query.trim().replace(/(\d)\s*(?=\p{Script=Han})/gu, '$1');
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+  return new RegExp(escaped.replace(/(\d)(?=\p{Script=Han})/gu, '$1[^\\S\\u2029]*'), 'giu');
 }
 
 /** Each logical hit may cover several inline nodes. Keep SVG text in its own namespace. */

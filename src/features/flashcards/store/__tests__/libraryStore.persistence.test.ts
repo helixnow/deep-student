@@ -99,6 +99,20 @@ describe('libraryStore persistence & mobile dialog pick normalization', () => {
     expect(enqueueAnkiLibraryCardMock).not.toHaveBeenCalled();
   });
 
+  it('stores the same named fields on every sibling of a manual cloze note', async () => {
+    saveAnkiCardsMock.mockResolvedValue({ savedIds: ['c1', 'c3'] });
+    const text = '{{c1::氧}} 和 {{c3::碳}}';
+    const ok = await useFlashcardsLibraryStore.getState().createCard({
+      front: text, back: '化学', noteType: 'Cloze', templateId: 'custom',
+      template: { fields: ['Text', 'Extra', '标题'], note_type: 'Cloze' },
+      templateFields: { 标题: '元素' }, enqueue: false,
+    });
+    expect(ok).toBe(true);
+    expect(saveAnkiCardsMock.mock.calls[0][0].cards).toMatchObject(['0', '2'].map(AnkiCardOrd => ({
+      template_id: 'custom', extra_fields: { Text: text, Extra: '化学', 标题: '元素', AnkiCardOrd },
+    })));
+  });
+
   it('refreshes library and returns true with warning actionError when createCard persists but enqueue fails', async () => {
     saveAnkiCardsMock.mockResolvedValue({ savedIds: ['card_saved_1'] });
     enqueueAnkiLibraryCardMock.mockRejectedValue(new Error('queue busy'));

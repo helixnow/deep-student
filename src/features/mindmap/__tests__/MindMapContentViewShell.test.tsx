@@ -993,6 +993,51 @@ describe('MindMapContentView shell modules', () => {
       expect(screen.queryByTestId('mm-presentation-bar')).not.toBeInTheDocument();
     });
 
+    it('opens mobile search in locate mode and keeps the match when closing it', async () => {
+      useMobileScreenMock.mockReturnValue(true);
+      const id = 'mm-search-locate';
+      render(<MindMapContentView resourceId={id} isActive />);
+      await screen.findByTestId('mock-mindmap-view');
+      const store = getMindMapStoreForResource(id)!;
+      act(() => {
+        store.getState().setSelection(['b2']);
+        store.getState().setFocusedNodeId('b2');
+      });
+      fireEvent.keyDown(window, { key: 'f', metaKey: true });
+      expect(store.getState().searchFilterMode).toBe(false);
+      fireEvent.change(screen.getByPlaceholderText('mindmap:toolbar.searchPlaceholder'), {
+        target: { value: '红黑树' },
+      });
+      await waitFor(() => expect(store.getState().focusedNodeId).toBe('b1-1'));
+      fireEvent.click(screen.getByRole('button', { name: 'mindmap:toolbar.closeSearch' }));
+      expect(store.getState()).toMatchObject({
+        searchQuery: '', searchResults: [], focusedNodeId: 'b1-1', selection: [],
+      });
+    });
+
+    it('renders math in the search path and locates a tapped ancestor outside the focused branch', async () => {
+      useMobileScreenMock.mockReturnValue(true);
+      const id = 'mm-search-ancestor';
+      const { container } = render(<MindMapContentView resourceId={id} isActive />);
+      await screen.findByTestId('mock-mindmap-view');
+      const store = getMindMapStoreForResource(id)!;
+      act(() => {
+        store.getState().updateNode('b1', { text: '树高 $h=2$' });
+        store.getState().setViewRootId('b1-1');
+      });
+      fireEvent.keyDown(window, { key: 'f', metaKey: true });
+      fireEvent.change(screen.getByPlaceholderText('mindmap:toolbar.searchPlaceholder'), {
+        target: { value: '红黑树' },
+      });
+      await waitFor(() => expect(container.querySelector('.mm-search-path .katex')).not.toBeNull());
+      fireEvent.click(container.querySelector('.mm-search-path .katex')!);
+      expect(container.querySelector('.mm-search-popover')).toBeNull();
+      expect(store.getState()).toMatchObject({
+        searchQuery: '', viewRootId: null, focusedNodeId: 'b1', selection: ['b1'],
+        nodeLocateRequest: { nodeId: 'b1' },
+      });
+    });
+
     it('auto-closes mobile search/subview on mobile staging tray open and prioritizes mobile staging in Android back LIFO', () => {
       useMobileScreenMock.mockReturnValue(true);
       const { container } = render(<MindMapContentView isActive />);

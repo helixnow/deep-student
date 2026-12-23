@@ -78,6 +78,16 @@ describe('pdf view state persistence', () => {
     expect(normalizePdfViewState({ scale: Number.NaN })).toEqual({});
   });
 
+  it('keeps a finite in-page center only with an associated reading page', () => {
+    const center = { x: 0.375, y: 0.75 };
+    const storage = createFakeStorage();
+    savePdfViewState('/book', { page: 1, center }, storage);
+    expect(loadPdfViewState('/book', storage)).toEqual({ page: 1, center });
+    expect(normalizePdfViewState({ center })).toEqual({});
+    expect(normalizePdfViewState({ page: 2, center: { x: -1, y: 0 } })).toEqual({ page: 2 });
+    expect(normalizePdfViewState({ page: 2, center: { x: 0, y: NaN } })).toEqual({ page: 2 });
+  });
+
   it('keeps savedAt as storage metadata invisible to loaded view state', () => {
     const storage = createFakeStorage();
     savePdfViewState('/tb_1', { viewMode: 'dual' }, storage, 1000);

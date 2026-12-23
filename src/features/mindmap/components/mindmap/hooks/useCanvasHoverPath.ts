@@ -956,8 +956,10 @@ export function useCanvasViewportLifecycle({
   }, [layoutId, layoutDirection, spacingTier, isLayoutComputing, isCanvasReady, hasFitViewRef, touch]);
 
   useEffect(() => {
-    if (!isCanvasReady) return;
+    if (!isCanvasReady || isLayoutComputing) return;
     if (focusedNodeId && focusedNodeId !== prevFocusedNodeIdRef.current) {
+      // 从专注分支跳往整图时，上轮布局还没有目标，不能提前消费此次定位。
+      if (!layoutNodeById.has(focusedNodeId)) return;
       const timer = setTimeout(() => {
         ensureNodeVisible(focusedNodeId, touch ? 'fully' : 'intersecting');
         prevFocusedNodeIdRef.current = focusedNodeId;
@@ -965,7 +967,7 @@ export function useCanvasViewportLifecycle({
       return () => clearTimeout(timer);
     }
     if (!focusedNodeId) prevFocusedNodeIdRef.current = null;
-  }, [focusedNodeId, isCanvasReady, ensureNodeVisible, prevFocusedNodeIdRef, touch]);
+  }, [focusedNodeId, isCanvasReady, isLayoutComputing, layoutNodeById, ensureNodeVisible, prevFocusedNodeIdRef, touch]);
 
   const prevReciteModeRef = useRef(reciteMode);
   useEffect(() => {

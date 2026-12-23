@@ -19,7 +19,8 @@ interface OfficeViewportProps {
   base64Content?: string;
   zoom: number;
   part: number;
-  jump?: { part: number };
+  jump?: { part: number; rect?: OfficeRect };
+  selectionRect?: React.MutableRefObject<OfficeRect | undefined>;
   editing: boolean;
   refresh: number;
   onPartChange: (index: number) => void;
@@ -59,7 +60,7 @@ function readFeedback(state: OfficeState, invalidate: (rect?: OfficeRect, revisi
 }
 
 export function OfficeViewport({
-  client, info: nativeInfo, base64Content, zoom, part, jump, editing, refresh, onPartChange, onError, onInputError = onError, onZoomChange,
+  client, info: nativeInfo, base64Content, zoom, part, jump, selectionRect, editing, refresh, onPartChange, onError, onInputError = onError, onZoomChange,
 }: OfficeViewportProps) {
   const { t } = useTranslation('learningHub');
   const viewport = useRef<HTMLDivElement>(null);
@@ -73,6 +74,7 @@ export function OfficeViewport({
   const [focus, setFocus] = useState(false);
   const [painted, setPainted] = useState(false);
   const [feedback, setFeedback] = useState(initialFeedback);
+  const [excerpt, setExcerpt] = useState<OfficeRect>();
   const [view, setView] = useState(emptyView);
   const writer = nativeInfo.documentType === 'text';
   const sheet = nativeInfo.documentType === 'spreadsheet';
@@ -175,7 +177,13 @@ export function OfficeViewport({
       node.scrollTop = (old.view.y + point.y - old.layout.top) * ratio + layout.top - point.y;
     }
     if (writer && jump && jump !== lastJump.current?.request && pages[jump.part]) {
-      node.scrollTop = Math.max(0, pages[jump.part].y * layout.scale);
+      const page = pages[jump.part];
+      const rect = jump.rect && intersects(page, jump.rect) ? jump.rect : undefined;
+      setExcerpt(rect);
+      node.scrollTop = Math.max(0, rect
+        ? layout.top + rect.y * layout.scale - view.height / 3
+        : page.y * layout.scale);
+      if (rect) node.scrollLeft = Math.max(0, layout.left + rect.x * layout.scale - view.width / 4);
       lastJump.current = { request: jump, scrollTop: node.scrollTop };
     }
     if (node.scrollTop !== view.y || node.scrollLeft !== view.x) {
@@ -191,16 +199,25 @@ export function OfficeViewport({
     }
   }, [layout, view, writer, sheet, pages, part, jump, ready, onPartChange, measure]);
 
+  useEffect(() => {
+    if (!excerpt) return;
+    const timer = window.setTimeout(() => setExcerpt(undefined), 2400);
+    return () => window.clearTimeout(timer);
+  }, [excerpt]);
+
   useLayoutEffect(() => {
     setPainted(false);
     const renderer = createOfficePainter(client, error => errorHandler.current(error), () => setPainted(true));
     painter.current = renderer;
     let selected = Boolean(client.state.selection);
-    setFeedback({ ...initialFeedback, ...readFeedback(client.state, renderer.invalidate) });
+    const initial = { ...initialFeedback, ...readFeedback(client.state, renderer.invalidate) };
+    setFeedback(initial);
+    if (selectionRect) selectionRect.current = initial.selection[0];
     const unsubscribe = client.subscribe(state => {
       if (state.info.documentType !== 'text' && state.info.part !== activePart) return;
       const patch = readFeedback(state, renderer.invalidate);
       if (selected && !state.selection && !patch.selection) patch.selection = [];
+      if (selectionRect && patch.selection) selectionRect.current = patch.selection[0];
       selected = Boolean(state.selection);
       if (Object.keys(patch).length) setFeedback(prev => ({ ...prev, ...patch }));
     });
@@ -210,7 +227,7 @@ export function OfficeViewport({
       painter.current = null;
       releaseDrag.current?.();
     };
-  }, [client, activePart]);
+  }, [client, activePart, selectionRect]);
 
   useLayoutEffect(() => {
     if (viewport.current && (viewport.current.scrollTop !== view.y || viewport.current.scrollLeft !== view.x)) return;
@@ -373,6 +390,7 @@ export function OfficeViewport({
             />
           ))}
           <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+            {excerpt && <div data-office-excerpt="" className="absolute bg-yellow-300/45" style={position(excerpt)} />}
             {area && feedback.selection.filter(rect => intersects(rect, area)).map((rect, index) => (
               <div key={index} data-office-selection="" className="absolute bg-primary/25" style={position(rect)} />
             ))}

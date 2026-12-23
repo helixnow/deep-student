@@ -4,8 +4,10 @@
  * 规则（对齐常见笔记编辑器）：
  * - trim 后非空、单行（无 \r/\n）
  * - 无空白字符
- * - 以 `http://` / `https://` 或 `www.` 开头（大小写不敏感）
+ * - 以 `http://` / `https://` 或 `www.` 开头（大小写不敏感），或完整且有效的块链接
  */
+
+import { parseBlockLink } from '../../../../../contracts/note-block-link';
 
 const URL_PREFIX = /^(https?:\/\/|www\.)/i;
 
@@ -17,7 +19,7 @@ export function isSinglePasteUrl(raw: string): string | null {
   if (!text) return null;
   if (/[\r\n]/.test(text)) return null;
   if (/\s/.test(text)) return null;
-  if (!URL_PREFIX.test(text)) return null;
+  if (!URL_PREFIX.test(text) && !parseBlockLink(text)) return null;
   return text;
 }
 

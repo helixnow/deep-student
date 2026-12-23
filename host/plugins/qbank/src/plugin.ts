@@ -11,7 +11,7 @@ import type {
   QuestionListResult, QuestionSearchFilters, QuestionSearchListResult, SubmitAnswerResult, UpdateQuestionParams,
   dstu_vfs__vfs__repos__question_repo__QuestionBankStats as QuestionBankStats,
 } from '../api.ts';
-import type { QbankExamCascade } from '../api.ts';
+import type { AnswerWriteOptions, QbankExamCascade } from '../api.ts';
 import * as examCascade from '../repository/exam-cascade.ts';
 import type { MistakeListFilters, MistakeListResult } from '../repository/questions.ts';
 import { GenerationSessions } from './generation-session.ts';
@@ -241,8 +241,8 @@ class Qbank extends Service implements QbankPluginService {
     return questions.batchDeleteQuestions(this.host, questionIds);
   }
   submitAnswer(questionId: string, userAnswer: string, isCorrectOverride: boolean | null,
-    clientRequestId: string | null): SubmitAnswerResult {
-    return questions.submitAnswer(this.host, questionId, userAnswer, isCorrectOverride, clientRequestId);
+    clientRequestId: string | null, options?: AnswerWriteOptions): SubmitAnswerResult {
+    return questions.submitAnswer(this.host, questionId, userAnswer, isCorrectOverride, clientRequestId, options);
   }
   regradeSubmission(questionId: string, submissionId: string, isCorrect: boolean): SubmitAnswerResult {
     return questions.regradeSubmission(this.host, questionId, submissionId, isCorrect);

@@ -1,4 +1,5 @@
 import { noteSearchContext } from '@/shared/notes/noteSearchText';
+import { noteQueryForText } from '../../contracts/markdown-code';
 import type { DstuNode } from './types';
 import { searchExcerpt } from '@/shared/notes/searchExcerpt';
 import type { NotesFindMatch } from '@/events/notesFindQuery';
@@ -9,9 +10,10 @@ export type SearchLocation =
 
 /** Bind to the completed request, never to a subsequently edited search box. */
 export function bindSearchQuery(node: DstuNode, value: string): DstuNode {
-  const query = value.trim();
   const meta = node.metadata;
   const note = node.type === 'note' && meta?.matchSource !== 'index';
+  const query = note && typeof meta?.snippet === 'string'
+    ? noteQueryForText(meta.snippet, value.trim()) : value.trim();
   const pdf = (node.type === 'textbook' || node.type === 'file') && meta?.matchSource === 'index'
     && Array.isArray(meta.searchLocations);
   if ((!note && !pdf) || !searchExcerpt(meta?.snippet, query)) return node;
@@ -31,7 +33,9 @@ export function searchLocations(node: DstuNode): SearchLocation[] {
     if (node.type === 'note' && meta.matchSource !== 'index') {
       if (!Number.isInteger(offset) || offset < 0 || typeof before !== 'string' || typeof after !== 'string'
         || snippet.slice(offset, offset + query.length).toLowerCase() !== query.toLowerCase()) continue;
-      const visible = noteSearchContext(snippet.slice(0, offset), snippet.slice(offset + query.length));
+      const visible = noteSearchContext(
+        snippet.slice(0, offset), snippet.slice(offset + query.length), meta.noteLinksProjected === true,
+      );
       if (!visible) continue;
       result.push({
         kind: 'note', query, offset: visible.before.length,

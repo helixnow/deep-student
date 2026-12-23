@@ -15,6 +15,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { dispatchTypedEvent } from '@/events';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { emitExamSheetDebug } from '@/shared/debug/channels/examSheetProcessing';
+import { formatLocalDateKey, shiftLocalDateKey } from '@/shared/utils/localDate';
 import type {
   QuestionType,
   QuestionStatus,
@@ -422,8 +423,15 @@ export interface KnowledgeStatsComparison {
   previous: KnowledgePoint[];
 }
 
-/** 时间范围类型（2026-07 新增 quarter = 近 90 天） */
+/** 学习趋势沿用原有选项键，各范围均为含当天的滚动自然日。 */
 export type DateRange = 'today' | 'week' | 'month' | 'quarter' | 'all';
+const TREND_RANGE_DAYS: Record<DateRange, number> = {
+  today: 1,
+  week: 7,
+  month: 30,
+  quarter: 90,
+  all: 365,
+};
 
 // COMPAT-REMOVED 2026-07-20 (owner: learning-qbank): 题库专属 sync conflict 类型/API 已移除。
 // 无生产生产者（QuestionSyncService::detect_conflicts / save_conflict 零调用）。
@@ -1119,8 +1127,9 @@ interface QuestionBankState {
     owner: PracticeSessionOwner,
     questionId: string,
     isCorrect: boolean | null,
+    correction?: boolean,
   ) => PracticeSessionProgress | null;
-  resetPracticeSession: (owner: PracticeSessionOwner) => PracticeSessionProgress | null;
+  resetPracticeSession: (owner: PracticeSessionOwner, results?: { question_id: string; is_correct: boolean | null }[]) => PracticeSessionProgress | null;
   releasePracticeSession: (owner: PracticeSessionOwner) => void;
 
   // 练习模式状态
@@ -1285,7 +1294,7 @@ export const useQuestionBankStore = create<QuestionBankState>()(
         return next;
       },
 
-      recordPracticeSessionAnswer: (owner, questionId, isCorrect) => {
+      recordPracticeSessionAnswer: (owner, questionId, isCorrect, correction = false) => {
         const key = getPracticeSessionKey(owner);
         if (!key || typeof questionId !== 'string' || questionId.length === 0) return null;
 
@@ -1295,6 +1304,7 @@ export const useQuestionBankStore = create<QuestionBankState>()(
           || previous.examId !== owner.examId
           || previous.viewInstanceId !== owner.viewInstanceId
           || !previous.questionIds.includes(questionId)
+          || (correction && !previous.answeredIds.includes(questionId))
         ) {
           return null;
         }
@@ -1306,11 +1316,12 @@ export const useQuestionBankStore = create<QuestionBankState>()(
         const next: PracticeSessionProgress = {
           ...previous,
           // null（主观题待判定）既不加连对也不中断
-          streakCount: isCorrect === true
+          streakCount: correction ? previous.streakCount : isCorrect === true
             ? previous.streakCount + 1
             : isCorrect === false ? 0 : previous.streakCount,
           // 尝试维度：每次判对 +1（连对/统计用）；正确率用 correctQuestionCount
-          totalCorrectCount: previous.totalCorrectCount + (isCorrect === true ? 1 : 0),
+          totalCorrectCount: Math.max(0, previous.totalCorrectCount + (isCorrect === true ? 1 : 0)
+            - (correction && previous.answeredResults[questionId] === true ? 1 : 0)),
           answeredResults,
           correctQuestionCount: countCorrectQuestions(answeredResults),
           answeredIds: previous.answeredIds.includes(questionId)
@@ -1323,13 +1334,21 @@ export const useQuestionBankStore = create<QuestionBankState>()(
         return next;
       },
 
-      resetPracticeSession: (owner) => {
+      resetPracticeSession: (owner, results) => {
         const key = getPracticeSessionKey(owner);
         if (!key) return null;
         const previous = get().practiceSessions[key];
         if (!previous) return null;
 
         const next = createEmptyPracticeSession(owner, previous.questionIds);
+        if (results?.length) {
+          const allowed = new Set(previous.questionIds);
+          next.answeredResults = Object.fromEntries(results.filter(row => allowed.has(row.question_id))
+            .map(row => [row.question_id, row.is_correct]));
+          next.answeredIds = Object.keys(next.answeredResults);
+          next.correctQuestionCount = countCorrectQuestions(next.answeredResults);
+          next.totalCorrectCount = next.correctQuestionCount;
+        }
         set((state) => ({
           practiceSessions: { ...state.practiceSessions, [key]: next },
         }));
@@ -1930,50 +1949,15 @@ export const useQuestionBankStore = create<QuestionBankState>()(
         set({ isLoadingTrend: true });
         
         try {
-          // 默认日期范围：根据 selectedDateRange 计算
-          const now = new Date();
-          const range = get().selectedDateRange;
-          let defaultStartDate: string;
-          const toLocalDateStr = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-          const defaultEndDate = toLocalDateStr(now);
-          
-          switch (range) {
-            case 'today':
-              defaultStartDate = defaultEndDate;
-              break;
-            case 'week': {
-              const weekAgo = new Date(now);
-              weekAgo.setDate(weekAgo.getDate() - 7);
-              defaultStartDate = toLocalDateStr(weekAgo);
-              break;
-            }
-            case 'month': {
-              const monthAgo = new Date(now);
-              monthAgo.setMonth(monthAgo.getMonth() - 1);
-              defaultStartDate = toLocalDateStr(monthAgo);
-              break;
-            }
-            case 'quarter': {
-              // 近 90 天
-              const quarterAgo = new Date(now);
-              quarterAgo.setDate(quarterAgo.getDate() - 90);
-              defaultStartDate = toLocalDateStr(quarterAgo);
-              break;
-            }
-            case 'all':
-            default: {
-              const yearAgo = new Date(now);
-              yearAgo.setFullYear(yearAgo.getFullYear() - 1);
-              defaultStartDate = toLocalDateStr(yearAgo);
-              break;
-            }
-          }
+          // 趋势接口同时包含起止日期，近 N 天只需回退 N - 1 天。
+          const end = endDate || formatLocalDateKey();
+          const days = TREND_RANGE_DAYS[get().selectedDateRange];
 
           const result = await invoke<LearningTrendPoint[]>('qbank_get_learning_trend', {
             request: {
               exam_id: examId || get().currentExamId,
-              start_date: startDate || defaultStartDate,
-              end_date: endDate || defaultEndDate,
+              start_date: startDate || shiftLocalDateKey(end, 1 - days),
+              end_date: end,
             },
           });
           

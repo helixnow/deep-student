@@ -109,6 +109,21 @@ it('settles/coalesces invokes and preserves subscription identity across reconne
     transport.send(read(27, 28, 'generation'));
     expect(reconnected.sent).toHaveLength(5);
 
+    for (const key of ['essay.draft.test', 'essay_grading.session_context.test']) {
+      const sent = reconnected.sent.length;
+      transport.send(read(121, 122, key));
+      transport.send(read(123, 124, key));
+      expect(reconnected.sent).toHaveLength(sent + 1);
+      reconnected.reply(121, 122, 'before');
+      await Promise.resolve();
+      expect(results.at(-1)).toMatchObject({ callbackId: 123, body: { data: '"before"' } });
+      transport.send(read(125, 126, key));
+      expect(reconnected.sent).toHaveLength(sent + 2);
+      reconnected.reply(125, 126, 'after');
+      await Promise.resolve();
+      expect(results.at(-1)).toMatchObject({ callbackId: 125, body: { data: '"after"' } });
+    }
+
     const listenMsg = (callback: number, handler: number, event = 'test-event'): InvokeMessage => ({
       ...read(callback, callback + 1, ''), cmd: 'plugin:event|listen', payload: {
         contentType: 'application/json', data: JSON.stringify({ event, target: { kind: 'Any' }, handler }),

@@ -238,9 +238,14 @@ export function saveAnkiCardsInDatabase(
     }
     firstInputByCardId.set(cardId, index);
 
+    // A hand-picked Basic model may use Text for an example or a verbatim
+    // cloze snippet. Only infer the note type for legacy or generated input.
+    const templateId = payload.template_id ?? request.template_id ?? null;
+    const manualBasicTemplate = fields._source_origin === 'manual' && nonEmpty(templateId)
+      && request.options?.note_type?.trim().toLowerCase() === 'basic';
     const candidateClozeText = fields.Text ?? payload.text ?? payload.front ?? fields.Front ?? '';
     const { storageIndices: ordinals, empty } = inspectCloze(candidateClozeText);
-    const isCloze = isClozeSavePayload(request, fields, ordinals);
+    const isCloze = !manualBasicTemplate && isClozeSavePayload(request, fields, ordinals);
     if (empty && !ordinals.length && !Object.hasOwn(fields, '_occlusion')
       && (isCloze || !nonEmpty(payload.back ?? fields.Back))) {
       throw new SaveCardsError('Validation', '填空卡正面必须包含有效的挖空标记');
@@ -250,7 +255,6 @@ export function saveAnkiCardsInDatabase(
       const rawClozeText = fields.Text ?? payload.text ?? payload.front ?? fields.Front ?? `Chat card ${index + 1}`;
       const clozeBack = payload.back ?? fields.Extra ?? fields.Back ?? '';
       const explicitOrd = parseNonNegativeInt(fields.AnkiCardOrd);
-      const templateId = payload.template_id ?? request.template_id ?? null;
 
       if (fields.AnkiCardScope !== 'note' && explicitOrd === null && ordinals.length >= 2) {
         const noteKey = nonEmpty(fields._note_key)
@@ -340,9 +344,9 @@ export function saveAnkiCardsInDatabase(
       created_at: now,
       updated_at: now,
       extra_fields: fields,
-      template_id: payload.template_id ?? request.template_id ?? null,
+      template_id: templateId,
     };
-    if (card.text === null) card.text = card.extra_fields.Text ?? null;
+    if (card.text === null && !manualBasicTemplate) card.text = card.extra_fields.Text ?? null;
     cards.push(card);
     cardInputMeta.push({ inputIndex: index, inputId });
   }

@@ -4,6 +4,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { sessionManager } from '../core/session/sessionManager';
 import { pickFallbackResumableSessionId } from '../pages/lastActiveSession';
+import { exportSessionToFile } from '../components/session-browser/sessionExport';
 import { commitSessionRemoval } from '../utils/sessionRemoval';
 import { compareSessionsForSidebar } from '../utils/sessionPin';
 import { LAST_ACTIVE_SESSION_KEY } from '@/shared/chat/sessionStorage';
@@ -71,6 +72,7 @@ export interface SidebarSessionData {
   isLoaded: boolean;
   loadMoreUngrouped: () => Promise<void>;
   refresh: () => Promise<void>;
+  exportSession: typeof exportSessionToFile;
   commitRemoval: typeof commitSidebarRemoval;
   findReplacement: typeof findSidebarReplacement;
   /** 供消费方做乐观更新（置顶/重命名/归档/删除后立即反映到 UI） */
@@ -106,6 +108,7 @@ export function useSidebarSessionData(): SidebarSessionData {
     isLoaded: state.isLoaded,
     loadMoreUngrouped: loadMoreSidebarSessions,
     refresh: refreshSidebarSessions,
+    exportSession: exportSessionToFile,
     commitRemoval: commitSidebarRemoval,
     findReplacement: findSidebarReplacement,
     setSessions: state.setSessions,

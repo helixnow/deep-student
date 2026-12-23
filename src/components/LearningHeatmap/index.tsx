@@ -764,6 +764,7 @@ export function LearningHeatmap({
           {t('heatmap.duration.totalAria', {
             duration: formatStudyDuration(totalStudySeconds, t),
           })}
+          <p className="mt-1 font-normal text-muted-foreground">{t('heatmap.duration.scope')}</p>
         </div>
       )}
       {showLegend && !loading && (

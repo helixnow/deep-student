@@ -652,6 +652,10 @@ describe('DailySprintService & dstu.review remote integration', () => {
       )
       .map((r) => r.source);
     expect(masterySources).toEqual(['fsrs', 'insight', 'qbank']);
+    // A host without QBank submission support already recorded the variant's
+    // self-rating through the original plan.
+    expect(vfsDb.all("SELECT item_id FROM mastery_events WHERE source = 'qbank' AND deleted_at IS NULL"))
+      .toEqual([{ item_id: 'q_lhospital_1' }]);
     expect(settlement.masteryEventsWritten).toBeGreaterThanOrEqual(3);
     expect(settlement.conceptDeltas.length).toBeGreaterThanOrEqual(3);
 

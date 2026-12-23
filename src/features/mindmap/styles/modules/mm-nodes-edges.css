@@ -285,8 +285,12 @@
 
 /* --- 拖拽放置目标高亮 --- */
 .mindmap-container .react-flow__node.mm-dragging {
-  opacity: 0.85;
+  opacity: 0.48;
   z-index: 1000;
+}
+
+.mindmap-container .react-flow__node.mm-drag-descendant {
+  opacity: 0.18;
 }
 
 .mm-dragging .mm-root-node,
@@ -302,12 +306,14 @@
 .mindmap-container .react-flow__node.mm-drop-target {
   /* 保留 React Flow 的绝对定位。改为相对定位会占位并推开后续节点。 */
   overflow: visible;
-  z-index: 50;
+
+  /* React Flow 为选中项写入内联 z-index，命中的目标仍须显示在拖动预览上方。 */
+  z-index: 1001 !important; /* stylelint-disable-line declaration-no-important */
 }
 
 .mm-drop-target.mm-drop-child .mm-root-node,
 .mm-drop-target.mm-drop-child .mm-branch-node {
-  outline: 2.5px dashed var(--mm-primary);
+  outline: 3px solid var(--mm-primary);
   outline-offset: 4px;
   border-radius: var(--mm-radius-row, 6px);
   background-color: color-mix(in srgb, var(--mm-primary) 10%, transparent);
@@ -317,7 +323,7 @@
 }
 
 .mm-drop-target.mm-drop-child [data-node-chrome='underline'] {
-  outline: 2px dashed var(--mm-primary);
+  outline: 3px solid var(--mm-primary);
   outline-offset: 3px;
   background-color: color-mix(in srgb, var(--mm-primary) 10%, transparent);
   transition:

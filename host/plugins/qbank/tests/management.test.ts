@@ -74,6 +74,31 @@ function previewCardCount(db: import('../../../platform/storage/api.ts').Databas
 }
 
 describe('qbank_management/tests.rs', () => {
+  it('rejects a drill answer if the displayed shared material changed independently of its question', async () => {
+    const f = await fixture();
+    try {
+      const read = () => f.host.invoke<Question>('qbank_get_question', { questionId: f.q1.id });
+      const submit = (question: Question) => f.host.invoke('qbank_submit_answer', { request: {
+        question_id: question.id, user_answer: 'blue',
+        immediate_practice: { id: 'reading', scope_id: question.exam_id, title: 'Reading',
+          question_ids: [question.id], revision: 0, elapsed_seconds: 10,
+          expected_updated_at: question.updated_at,
+          expected_materials: question.materials.map(({ id, version }) => ({ id, version })) },
+      } });
+      const displayed = await read();
+      await f.host.invoke('qbank_update_material', {
+        materialId: 'mat_1', content: 'Now the answer is blue', expectedVersion: 1,
+      });
+      const latest = await read();
+      expect(latest.updated_at).toBe(displayed.updated_at);
+      await expect(submit(displayed)).rejects.toMatchObject({ message: expect.stringContaining('QBANK_CONFLICT') });
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(0);
+      expect(f.db.pluck('SELECT COUNT(*) FROM qbank_practice_attempts')).toBe(0);
+      await submit(latest);
+      expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(1);
+    } finally { await f.dispose(); }
+  });
+
   it('guards both questions against an independently edited shared passage, including history', async () => {
     const f = await fixture();
     try {

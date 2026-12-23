@@ -305,6 +305,50 @@ describe('fsrsReviewStore rate completion', () => {
     expect(invokeMock).not.toHaveBeenCalledWith('fsrs_get_due', expect.anything());
   });
 
+  it('keeps a single Up Next practice scoped across repeat ratings and ignores missing targets', async () => {
+    const dueCards = [
+      { id: 'new', front: 'new', back: 'n', lastReviewMs: null },
+      { id: 'spelling', front: 'stationary', back: 'still', lastReviewMs: 1 },
+    ];
+    const get = useFsrsReviewStore.getState;
+    useFsrsReviewStore.setState({ dueCards, dueTotal: 2 });
+    get().startDueSession('gone', 'single');
+    expect(get().screen).toBe('today');
+    get().startDueSession('spelling', 'single');
+    expect(get().sessionMode).toBe('batch');
+    mockInvokeByCommand({
+      fsrs_rate: { logId: 'again', dueMs: Date.now() + 60_000, cardState: { state: 1 } },
+      fsrs_get_due: dueCards,
+    });
+    get().flip();
+    await get().rate(1);
+    expect(get().queue.map((card) => card.id)).toEqual(['spelling']);
+    expect(get().queueIndex).toBe(0);
+    expect(invokeMock).not.toHaveBeenCalledWith('fsrs_get_due', expect.anything());
+  });
+
+  it('requeues an earlier learning deadline before a later one and restores the prior order on undo', async () => {
+    const now = Date.now();
+    const get = useFsrsReviewStore.getState;
+    mockInvokeByCommand({
+      fsrs_rate: { logId: 'sooner', dueMs: now + 60_000, cardState: { state: 1, lastReviewMs: now } },
+      fsrs_undo_last_review: { changed: true, undoneLogId: 'sooner', state: { id: 'a', lastReviewMs: 2 } },
+    });
+    useFsrsReviewStore.setState({
+      screen: 'session', sessionMode: 'batch', flipped: true,
+      queue: [
+        { id: 'a', front: 'stationary', back: 'still', lastReviewMs: 2 },
+        { id: 'b', front: 'stationery', back: 'pens', learningDueMs: now + 600_000 },
+      ],
+    });
+    await get().rate(1);
+    expect(get().queue.map(c => c.learningDueMs)).toEqual([now + 60_000, now + 600_000]);
+    expect(get().queue[get().queueIndex].id).toBe('a');
+    await get().undoLastReview();
+    expect(get().queue.map(c => c.id)).toEqual(['a', 'b']);
+    expect(get().queue[0].learningDueMs).toBeUndefined();
+  });
+
   it('loads the next due batch before showing an early learning step', async () => {
     mockInvokeByCommand({
       fsrs_rate: { logId: 'next-batch', dueMs: Date.now() + 60_000, cardState: { state: 1 } },
@@ -733,6 +777,40 @@ describe('fsrsReviewStore rate completion', () => {
       }),
     ]);
     expect(state.error).toBeNull();
+  });
+
+  it('retains a previously scheduled learning deadline on batch re-entry, without relabeling review cards', async () => {
+    const dueMs = Date.now() + 600_000;
+    mockInvokeByCommand({
+      fsrs_enqueue_cards: {
+        states: [
+          { id: 's2', ankiCardId: 'b', state: 2, dueMs, lastReviewMs: 1 },
+          { id: 's1', ankiCardId: 'a', state: 3, due_ms: dueMs, last_review_ms: 2 },
+        ],
+        reviewCards: [
+          { id: 's1', ankiCardId: 'a', front: 'A', back: '1' },
+          { id: 's2', ankiCardId: 'b', front: 'B', back: '2' },
+        ],
+      },
+    });
+    expect(await useFsrsReviewStore.getState().startBatchSession(['a', 'b'])).toBe(true);
+    const deadlines = useFsrsReviewStore.getState().queue.map(c => [c.id, c.learningDueMs]);
+    expect(deadlines).toEqual([['s2', undefined], ['s1', dueMs]]);
+  });
+
+  it('starts a filtered batch with ready cards in their original order, then earliest learning steps', async () => {
+    const now = Date.now();
+    const states = [
+      { id: 'late', state: 1, dueMs: now + 600_000 },
+      { id: 'due', state: 1, dueMs: now - 1 },
+      { id: 'soon', state: 3, dueMs: now + 60_000 },
+      { id: 'ready', state: 2, dueMs: now - 10_000 },
+    ].map((entry) => ({ ...entry, ankiCardId: entry.id, front: entry.id, back: 'answer' }));
+    mockInvokeByCommand({ fsrs_enqueue_cards: { states } });
+    const get = useFsrsReviewStore.getState;
+    expect(await get().startBatchSession(states.map(c => c.id))).toBe(true);
+    expect(get().queue.map(c => c.id)).toEqual(['due', 'ready', 'soon', 'late']);
+    expect(get().queue[get().queueIndex].id).toBe('due');
   });
 
   it('reviews current library fields instead of stale chat copies and pairs state versions by ID', async () => {

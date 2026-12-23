@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parseSemanticAnchor } from '@/ui-kernel/contracts/interop';
 
 import {
   buildAnnotationSourceLine,
@@ -138,6 +139,19 @@ describe('resourceIdFromDstuPath', () => {
 });
 
 describe('buildAnnotationSourceLine', () => {
+  it('keeps a long quote with parentheses inside the parser budget', () => {
+    const line = buildAnnotationSourceLine({
+      sourceId: 'tb_12345678', page: 1, label: '出处',
+      quote: '结论(1)及条件(2)的说明。' + '中'.repeat(250),
+      highlight: hl({ id: 'long' }),
+    });
+    const href = line.slice('[出处]('.length, -1).replace(/^<|>$/g, '');
+    expect(parseSemanticAnchor(href)).toMatchObject({
+      kind: 'pdf', page: 1, resourceId: 'tb_12345678',
+      rect: { x: 0.1, y: 0.5, w: 0.3, h: 0.02 },
+    });
+  });
+
   it('emits a pdfref:// markdown link when sourceId is known', () => {
     expect(
       buildAnnotationSourceLine({ label: '—— 摘自《x.pdf》第 3 页', sourceId: 'tb_1', page: 3 }),
@@ -157,11 +171,11 @@ describe('buildAnnotationSummaryMarkdown', () => {
     sourceLine: (page: number) => `—— 摘自《x.pdf》第 ${page} 页`,
   };
 
-  it('renders page sections with quote blocks and backlink source lines', () => {
+  it('keeps legacy pixel and missing rectangles on page-and-quote links', () => {
     const md = buildAnnotationSummaryMarkdown({
       highlights: [
-        hl({ id: 'b', pageIndex: 2, text: '第二页摘录' }),
-        hl({ id: 'a', pageIndex: 1, text: '首页摘录\n跨行' }),
+        hl({ id: 'b', pageIndex: 2, text: '第二页摘录', rects: [] }),
+        hl({ id: 'a', pageIndex: 1, text: '首页摘录\n跨行', coordVersion: undefined }),
       ],
       sourceId: 'tb_1',
       labels,
@@ -183,6 +197,23 @@ describe('buildAnnotationSummaryMarkdown', () => {
         '',
       ].join('\n'),
     );
+  });
+
+  it('distinguishes the same sentence at two positions on a page, starting at the first highlighted line', () => {
+    const quote = 'Shade (see Fig. 1) lowers temperatures.';
+    const md = buildAnnotationSummaryMarkdown({
+      highlights: [0.55, 0.2].map(y => hl({
+        id: String(y), text: quote, rects: [
+          { x: 0.2, y, width: 0.6, height: 0.03 },
+          { x: 0.2, y: y + 0.04, width: 0.3, height: 0.03 },
+        ],
+      })),
+      sourceId: 'file_paper', labels,
+    });
+    const anchors = [...md.matchAll(/\]\((ds-anchor:[^)]+)\)/g)].map(match => parseSemanticAnchor(match[1]!));
+    expect(anchors).toEqual([0.2, 0.55].map(y => ({
+      kind: 'pdf', resourceId: 'file_paper', page: 1, quote, rect: { x: 0.2, y, w: 0.6, h: 0.03 },
+    })));
   });
 
   it('degrades source lines to plain text without sourceId', () => {
@@ -218,9 +249,9 @@ describe('buildAnnotationSummaryMarkdown', () => {
         '',
         '> Attention(Q, K, V) = softmax(QK^T / sqrt(d_k))V',
         '',
-        '**批注：**除以 sqrt(d_k) 是为了避免大维度点积把 softmax 推入梯度极小的饱和区。',
+        '**批注：** 除以 sqrt(d_k) 是为了避免大维度点积把 softmax 推入梯度极小的饱和区。',
         '',
-        '[—— 摘自《x.pdf》第 4 页](pdfref://tb_attn?page=4&quote=Attention%28Q%2C%20K%2C%20V%29%20%3D%20softmax%28QK%5ET%20%2F%20sqrt%28d_k%29%29V)',
+        '[—— 摘自《x.pdf》第 4 页](ds-anchor://v1/pdf/tb_attn?page=4&rect=0.1000,0.5000,0.3000,0.0200&quote=Attention%28Q%2C%20K%2C%20V%29%20%3D%20softmax%28QK%5ET%20%2F%20sqrt%28d_k%29%29V)',
         '',
       ].join('\n'),
     );

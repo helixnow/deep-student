@@ -21,15 +21,20 @@ describe('MemoryView domain refresh', () => {
     const refreshTree = vi.fn(async () => {});
     registerDomainListener.mockReturnValue(cleanup);
 
-    const result = registerMemoryDomainRefresh(refreshList, refreshTree);
+    const refreshConfig = vi.fn();
+    const result = registerMemoryDomainRefresh(refreshList, refreshTree, refreshConfig);
 
     expect(registerDomainListener).toHaveBeenCalledTimes(1);
     expect(registerDomainListener).toHaveBeenCalledWith(
       'memory://changed',
       expect.any(Function),
     );
-    const handler = registerDomainListener.mock.calls[0][1] as () => void;
-    handler();
+    const handler = registerDomainListener.mock.calls[0][1];
+    handler({ action: 'privacy_mode' });
+    expect(refreshConfig).toHaveBeenCalledTimes(1);
+    expect(refreshList).not.toHaveBeenCalled();
+    expect(refreshTree).not.toHaveBeenCalled();
+    handler({ action: 'write' });
     await Promise.resolve();
 
     expect(refreshList).toHaveBeenCalledTimes(1);

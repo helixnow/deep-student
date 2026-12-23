@@ -59,6 +59,8 @@ export interface UnifiedAppPanelProps {
   readOnly?: boolean;
   /** ★ 标签页：当前面板是否为活跃面板 */
   isActive?: boolean;
+  /** A tiled reader can be visible while keyboard focus belongs to its neighbor. */
+  isVisible?: boolean;
   /** Workbench hosts can request focus after their internal tab becomes active. */
   focusOnActive?: boolean;
   /** Limits explicitly scoped navigation requests to this reader instance. */
@@ -106,6 +108,7 @@ export interface ContentViewProps {
   readOnly?: boolean;
   /** ★ 标签页：当前视图是否为活跃标签页 */
   isActive?: boolean;
+  isVisible?: boolean;
   /** Request focus when this note view becomes the active workbench tab. */
   focusOnActive?: boolean;
   focusScopeId?: string;
@@ -195,6 +198,7 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
   onTitleChange,
   readOnly,
   isActive,
+  isVisible,
   focusOnActive = false,
   focusScopeId,
   pdfToolbarVariant,
@@ -345,6 +349,7 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
       onTitleChange: handleTitleChange,
       readOnly,
       isActive,
+      isVisible,
       focusOnActive,
       focusScopeId,
       pdfToolbarVariant,
@@ -357,7 +362,7 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
       onNoteBreadcrumbClick,
       suppressFloatingToc,
     };
-  }, [node, dstuPath, title, hasOnClose, handleClose, handleTitleChange, readOnly, isActive, focusOnActive, focusScopeId, pdfToolbarVariant, handleSaveStateChange, hostWindowId, propertiesPanelDisabled, externalSettingsNavigation, externalSettingsOpen, noteBreadcrumbs, onNoteBreadcrumbClick, suppressFloatingToc]);
+  }, [node, dstuPath, title, hasOnClose, handleClose, handleTitleChange, readOnly, isActive, isVisible, focusOnActive, focusScopeId, pdfToolbarVariant, handleSaveStateChange, hostWindowId, propertiesPanelDisabled, externalSettingsNavigation, externalSettingsOpen, noteBreadcrumbs, onNoteBreadcrumbClick, suppressFloatingToc]);
 
   // ★ 性能：memo 化视图元素。元素引用不变时 React 会直接跳过该子树的重渲染
   //（即使子组件未包 React.memo），使父级因 className/闭包变化引起的重渲染不再波及内容视图

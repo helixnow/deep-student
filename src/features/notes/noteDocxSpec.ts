@@ -630,7 +630,7 @@ function mergeAndTrimRuns(runs: DocxInlineRun[]): DocxInlineRun[] {
   return merged;
 }
 
-function hasRichRunFormatting(runs: DocxInlineRun[]): boolean {
+function needsExplicitRuns(runs: DocxInlineRun[]): boolean {
   return runs.some(
     (r) =>
       Boolean(
@@ -642,7 +642,9 @@ function hasRichRunFormatting(runs: DocxInlineRun[]): boolean {
         || r.link
         || r.wikilink
         || r.math
-        || r.break,
+        || r.break
+        // Without runs the Word writer reparses literal dollar signs as math delimiters.
+        || r.text.includes('$'),
       ),
   );
 }
@@ -656,17 +658,26 @@ function extractPhrasingRichRuns(nodes: PhrasingContent[], locale: string): Docx
   const raw: DocxInlineRun[] = [];
   collectPhrasingRuns(nodes, {}, tracker, locale, raw);
   const cleaned = mergeAndTrimRuns(raw);
-  return hasRichRunFormatting(cleaned) ? cleaned : undefined;
+  return needsExplicitRuns(cleaned) ? cleaned : undefined;
 }
 
-function extractBlockContainerRuns(children: Content[], locale: string): DocxInlineRun[] | undefined {
-  const combined: DocxInlineRun[] = [];
+function collectBlockRuns(children: Content[], locale: string, combined: DocxInlineRun[]): void {
   for (const child of children) {
-    if (child.type === 'paragraph' || child.type === 'heading') {
+    if (child.type === 'blockquote') {
+      collectBlockRuns(child.children, locale, combined);
+    } else if (child.type === 'paragraph' || child.type === 'heading') {
       if (combined.length > 0) combined.push({ text: '\n', break: true });
       const totalMarkers = countDoubleEqualMarkers(child.children as PhrasingContent[]);
       const tracker: HighlightTracker = { active: false, remainingPairs: Math.floor(totalMarkers / 2) };
       collectPhrasingRuns(child.children as PhrasingContent[], {}, tracker, locale, combined);
+    } else if (child.type === 'code') {
+      for (const line of child.value.split(/\r?\n/)) {
+        if (combined.length > 0) combined.push({ text: '\n', break: true });
+        combined.push({ text: line, code: true });
+      }
+    } else if (child.type === 'math') {
+      if (combined.length > 0) combined.push({ text: '\n', break: true });
+      combined.push({ text: child.value, math: true });
     } else {
       const fallbackText = cleanText(nodeText(child, locale), locale);
       if (fallbackText) {
@@ -675,8 +686,13 @@ function extractBlockContainerRuns(children: Content[], locale: string): DocxInl
       }
     }
   }
+}
+
+function extractBlockContainerRuns(children: Content[], locale: string): DocxInlineRun[] | undefined {
+  const combined: DocxInlineRun[] = [];
+  collectBlockRuns(children, locale, combined);
   const cleaned = mergeAndTrimRuns(combined);
-  return hasRichRunFormatting(cleaned) ? cleaned : undefined;
+  return needsExplicitRuns(cleaned) ? cleaned : undefined;
 }
 
 function collectImages(nodes: PhrasingContent[], out: Image[] = []): Image[] {
@@ -712,23 +728,14 @@ function collectListData(
   let itemIdx = (typeof list.start === 'number' && list.start > 0 ? list.start : 1);
 
   for (const item of list.children) {
-    const parts: string[] = [];
-    const phrasingBuckets: PhrasingContent[] = [];
-    for (const child of item.children) {
-      if (child.type === 'list') continue;
-      const text = cleanText(nodeText(child, locale), locale);
-      if (text) parts.push(text);
-      if (child.type === 'paragraph') {
-        if (phrasingBuckets.length > 0) phrasingBuckets.push({ type: 'break' });
-        phrasingBuckets.push(...child.children);
-      }
-    }
+    const body = item.children.filter((child) => child.type !== 'list');
+    const parts = body.map((child) => cleanText(nodeText(child, locale), locale)).filter(Boolean);
     const checkbox = item.checked === true ? '☑ ' : item.checked === false ? '☐ ' : '';
     if (item.checked === true || item.checked === false) hasRichMeta = true;
     if (parts.length) {
       const plainBody = parts.join(' ');
       items.push(`${'    '.repeat(depth)}${depth > 0 ? '– ' : ''}${checkbox}${plainBody}`);
-      const runs = phrasingBuckets.length > 0 ? extractPhrasingRichRuns(phrasingBuckets, locale) : undefined;
+      const runs = extractBlockContainerRuns(body, locale);
       if (runs) hasRichMeta = true;
       richItems.push({
         text: plainBody,

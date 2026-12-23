@@ -60,6 +60,7 @@ const hookState = vi.hoisted(() => ({
   isLoading: false,
   error: null,
   loadQuestions: vi.fn(),
+  setDrillDraftDirty: vi.fn(),
   submitAnswer: vi.fn(),
   markCorrect: vi.fn(),
   navigate: vi.fn(),
@@ -159,13 +160,15 @@ vi.mock('@/components/QuestionBankEditor', () => ({
 }));
 
 vi.mock('@/components/QuestionBankListView', () => ({
-  default: ({ onViewAnswer, onQuestionClick }: {
+  default: ({ onViewAnswer, onQuestionClick, onStartGroupPractice }: {
     onViewAnswer?: (index: number) => void;
     onQuestionClick?: (index: number) => void;
+    onStartGroupPractice?: (ids: string[], startId?: string) => void;
   }) => (
     <div data-testid="question-bank-list-view">
       <button type="button" onClick={() => onViewAnswer?.(0)}>view answer of first question</button>
       <button type="button" onClick={() => onQuestionClick?.(0)}>practice first question</button>
+      <button type="button" onClick={() => onStartGroupPractice?.(['q_2', 'q_3'], 'q_3')}>practice filtered row</button>
     </div>
   ),
 }));
@@ -179,19 +182,37 @@ vi.mock('@/components/TagNavigationView', () => ({
 }));
 
 vi.mock('@/components/practice/PracticeLauncher', () => ({
-  default: ({ onStartPractice, onStartDrill, requestedMode }: { onStartPractice?: (mode: string) => void; onStartDrill?: (mode: string) => void; requestedMode?: string }) => (
+  default: ({ onStartPractice, onStartDrill, onResumeDrill, onOpenPractice, requestedMode }: {
+    onStartPractice?: (mode: string) => void;
+    onStartDrill?: (mode: string) => void;
+    onResumeDrill?: (saved: unknown) => void;
+    onOpenPractice?: (id: string, submitted: boolean) => void;
+    requestedMode?: string;
+  }) => (
     <div data-testid="practice-launcher" data-requested-mode={requestedMode}>
       <button type="button" onClick={() => onStartPractice?.('sequential')}>
         start sequential practice
       </button>
+      <button type="button" onClick={() => onOpenPractice?.('saved', false)}>resume paper</button>
       <button type="button" onClick={() => onStartDrill?.('sequential')}>start sequential drill</button>
+      <button type="button" onClick={() => onResumeDrill?.({
+        id: 'old', revision: 1, elapsed_seconds: 9, current_index: 1,
+        questions: [{ id: 'q_3' }, { id: 'q_2' }, { id: 'q_1' }],
+        immediate_results: [{ question_id: 'q_3', is_correct: true }],
+      })}>resume drill</button>
     </div>
   ),
 }));
 
+vi.mock('@/components/practice/PracticeRecords', () => ({
+  default: ({ onOpen }: { onOpen: (id: string, submitted: boolean) => void }) =>
+    <button type="button" onClick={() => onOpen('archived', true)}>open saved results</button>,
+}));
+
 vi.mock('@/components/practice/BatchPracticeWorkspace', () => ({
-  default: ({ request }: { request?: { mode: string; start_question_id?: string } }) => (
-    <div data-testid="batch-practice-workspace" data-mode={request?.mode} data-start={request?.start_question_id} />
+  default: ({ request, practiceId }: { request?: { mode: string; start_question_id?: string; question_ids: string[] }; practiceId?: string }) => (
+    <div data-testid="batch-practice-workspace" data-practice-id={practiceId} data-mode={request?.mode} data-start={request?.start_question_id}
+      data-questions={request?.question_ids.join(',')} />
   ),
 }));
 vi.mock('@/components/practice/PaperLibrary', () => ({ default: () => <div data-testid="paper-library" /> }));
@@ -371,6 +392,95 @@ describe('ExamContentView secondary entry points', () => {
     expect(hookState.navigate).toHaveBeenCalledWith(0);
   });
 
+  it.each([['start sequential drill', 0], ['resume drill', 1]] as const)(
+    '%s navigates by the new or saved round order after finishing on the last question',
+    async (button, index) => {
+      const original = hookState.questions;
+      hookState.questions = ['q_1', 'q_2', 'q_3'].map(id => ({ ...original[0]!, id, attemptCount: 1 }));
+      hookState.currentIndex = 2;
+      try {
+        render(<ExamContentView node={{ id: 'exam_1', name: 'Exam 1', type: 'exam', path: '/exam_1' } as any} />);
+        fireEvent.click(await screen.findByRole('button', { name: 'learningHub:exam.tab.practice' }));
+        fireEvent.click(await screen.findByRole('button', { name: button }));
+        await screen.findByTestId('question-bank-editor');
+        expect(hookState.navigate).toHaveBeenLastCalledWith(index);
+      } finally {
+        hookState.questions = original;
+        hookState.currentIndex = 0;
+      }
+    },
+  );
+
+  it('resumes at the next live unanswered question when a drill source has been removed', async () => {
+    const original = hookState.questions;
+    hookState.questions = [original[0]!];
+    try {
+      render(<ExamContentView node={{ id: 'exam_1', name: 'Exam 1', type: 'exam', path: '/exam_1' } as any} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'learningHub:exam.tab.practice' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'resume drill' }));
+      await screen.findByTestId('question-bank-editor');
+      expect(hookState.navigate).toHaveBeenLastCalledWith(0);
+    } finally { hookState.questions = original; }
+  });
+
+  it('keeps saved results accessible after every live question is deleted', async () => {
+    const original = hookState.questions;
+    hookState.questions = [];
+    try {
+      render(<ExamContentView node={{ id: 'exam_1', name: 'Exam 1', type: 'exam', path: '/exam_1' } as any} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'open saved results' }));
+      expect(await screen.findByTestId('batch-practice-workspace')).toHaveAttribute('data-practice-id', 'archived');
+    } finally { hookState.questions = original; }
+  });
+
+  it('starts a sequential paper at Q1 after a previous drill ended at Q4', async () => {
+    const original = hookState.questions;
+    const ids = ['q_1', 'q_2', 'q_3', 'q_4', 'q_5', 'q_6'];
+    hookState.questions = ids.map(id => ({ ...original[0]!, id, attemptCount: 1 }));
+    hookState.currentIndex = 3;
+    hookState.navigate.mockImplementation(index => { hookState.currentIndex = index; });
+    try {
+      render(<ExamContentView node={{ id: 'exam_1', name: 'Exam 1', type: 'exam', path: '/exam_1' } as any} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'learningHub:exam.tab.practice' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'start sequential practice' }));
+      const workspace = await screen.findByTestId('batch-practice-workspace');
+      expect(workspace).toHaveAttribute('data-start', 'q_1');
+      expect(workspace).toHaveAttribute('data-questions', ids.join(','));
+      expect(workspace).not.toHaveAttribute('data-practice-id');
+    } finally {
+      hookState.questions = original;
+      hookState.currentIndex = 0;
+    }
+  });
+
+  it('continues the saved paper by id without overriding its position', async () => {
+    render(<ExamContentView node={{ id: 'exam_1', name: 'Exam 1', type: 'exam', path: '/exam_1' } as any} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'learningHub:exam.tab.practice' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'resume paper' }));
+    const workspace = await screen.findByTestId('batch-practice-workspace');
+    expect(workspace).toHaveAttribute('data-practice-id', 'saved');
+    expect(workspace).not.toHaveAttribute('data-start');
+    expect(hookState.navigate).not.toHaveBeenCalled();
+  });
+
+  it('keeps the filtered question range and entry point when leaving an earlier timed practice', async () => {
+    const original = hookState.questions;
+    hookState.questions = ['q_1', 'q_2', 'q_3'].map(id => ({ ...original[0]!, id }));
+    hookState.practiceMode = 'timed';
+    hookState.setPracticeMode.mockImplementation(next => { hookState.practiceMode = next; });
+    try {
+      render(<ExamContentView node={{ id: 'exam_1', name: 'Exam 1', type: 'exam', path: '/exam_1' } as any} />);
+      fireEvent.click(await screen.findByRole('button', { name: 'practice filtered row' }));
+      const workspace = await screen.findByTestId('batch-practice-workspace');
+      expect(workspace).toHaveAttribute('data-mode', 'group');
+      expect(workspace).toHaveAttribute('data-start', 'q_3');
+      expect(workspace).toHaveAttribute('data-questions', 'q_2,q_3');
+      expect(hookState.navigate).toHaveBeenCalledWith(2);
+    } finally {
+      hookState.questions = original;
+    }
+  });
+
   it.each(['timed', 'by_tag', 'review_only', 'random'])(
     'opens the clicked question from the list after leaving %s practice',
     async mode => {
@@ -496,6 +606,35 @@ describe('ExamContentView secondary entry points', () => {
     expect(hookState.setPracticeMode).toHaveBeenCalledTimes(1);
     expect(hookState.setPracticeMode).toHaveBeenCalledWith('random');
     expect(screen.getByTestId('question-bank-editor')).toBeInTheDocument();
+  });
+
+  it('keeps the active drill until a workbench mode change is confirmed, then uses the new order', async () => {
+    const original = hookState.questions;
+    hookState.questions = [original[0]!, { ...original[0]!, id: 'q_2', status: 'review' }];
+    try {
+      await enterActivePractice();
+      const acknowledge = vi.fn();
+      const changeMode = (mode: string) => fireEvent(window, new CustomEvent('qbank:control', {
+        detail: { action: 'setPracticeMode', payload: { mode }, acknowledge },
+      }));
+      const editor = screen.getByTestId('question-bank-editor');
+      changeMode('sequential');
+      expect(acknowledge).toHaveBeenCalledWith({ handled: true, currentQuestionId: 'q_1' });
+      expect(screen.getByTestId('question-bank-editor')).toBe(editor);
+      changeMode('review_first');
+      expect(acknowledge).toHaveBeenLastCalledWith(expect.objectContaining({ handled: false, code: 'CONFIRMATION_REQUIRED' }));
+      const confirmation = await screen.findByRole('alertdialog', { name: 'practice:session.exitTitle' });
+      fireEvent.click(within(confirmation).getByRole('button', { name: 'common:cancel' }));
+      expect(hookState.setPracticeMode).not.toHaveBeenCalled();
+      expect(screen.getByTestId('question-bank-editor')).toBe(editor);
+      changeMode('review_first');
+      fireEvent.click(await screen.findByRole('button', { name: 'practice:session.exitConfirm' }));
+      expect(hookState.setPracticeMode).toHaveBeenCalledWith('review_first');
+      expect(hookState.navigate).toHaveBeenLastCalledWith(1);
+      expect(screen.getByTestId('question-bank-editor')).not.toBe(editor);
+    } finally {
+      hookState.questions = original;
+    }
   });
 
   it('enables focus mode in the current practice view without discarding a draft', async () => {

@@ -75,6 +75,7 @@ function createHarness(overrides?: {
   minSize?: { w: number; h: number };
   desktop?: { w: number; h: number };
   enableSnap?: boolean;
+  onMoveCancelled?: () => void;
   onMoveArmed?: (point: { x: number; y: number }) => void;
   /** 动态 frame（tear-out 后 getFrame 返回新值） */
   getFrame?: () => Frame;
@@ -96,6 +97,7 @@ function createHarness(overrides?: {
     }),
     enableSnap: overrides?.enableSnap,
     onMoveArmed: overrides?.onMoveArmed,
+    onMoveCancelled: overrides?.onMoveCancelled,
   });
   return { engine, target, frames, zones, commits, startFrame };
 }
@@ -151,6 +153,43 @@ describe('WindowPointerEngine — 拖动', () => {
     expect(h.engine.isActive()).toBe(false);
   });
 
+  it('uses the release point after a reversal, even if a snap preview was still visible', () => {
+    const h = createHarness();
+    h.engine.startMove(pointerEvent('pointerdown', { clientX: 400, clientY: 120 }), h.target);
+    movePointer(5, 500);
+    flushRaf();
+    expect(h.zones.at(-1)).toBe('left');
+    movePointer(8, 480);
+    releasePointer(510, 220);
+    flushRaf();
+    expect(h.commits).toEqual([{ frame: { x: 210, y: 200, w: 600, h: 400 }, zone: null }]);
+    expect(h.zones.at(-1)).toBeNull();
+  });
+
+  it('keeps the same grab point when the first movement of a tiled window is coalesced', () => {
+    let current = { x: 800, y: 0, w: 800, h: 1000 };
+    const h = createHarness({
+      getFrame: () => current,
+      onMoveArmed: ({ x, y }) => {
+        current = { x: x - 150, y: y - 20, w: 600, h: 400 };
+      },
+    });
+    h.engine.startMove(pointerEvent('pointerdown', { clientX: 1000, clientY: 20 }), h.target);
+    movePointer(540, 175);
+    flushRaf();
+    expect(h.frames.at(-1)).toEqual({ x: 390, y: 155, w: 600, h: 400 });
+    releasePointer(600, 125);
+    expect(h.commits[0].frame).toEqual({ x: 450, y: 105, w: 600, h: 400 });
+  });
+
+  it('reads the resize handle position from pointerup before the next frame', () => {
+    const h = createHarness();
+    h.engine.startResize(pointerEvent('pointerdown', { clientX: 700, clientY: 500 }), 'se', h.target);
+    movePointer(760, 520);
+    releasePointer(805, 610);
+    expect(h.commits[0].frame).toEqual({ x: 100, y: 100, w: 705, h: 510 });
+  });
+
   it('拖动 y 不出上界，且底部保留可见带', () => {
     const h = createHarness();
     h.engine.startMove(pointerEvent('pointerdown', { clientX: 400, clientY: 120 }), h.target);
@@ -167,10 +206,10 @@ describe('WindowPointerEngine — 拖动', () => {
     h.engine.startMove(pointerEvent('pointerdown', { clientX: 400, clientY: 120 }), h.target);
     movePointer(-5000, 120);
     flushRaf();
-    expect(h.frames.at(-1)!.x).toBe(80 - 600); // MOVE_KEEP_VISIBLE_X - w 硬边界
+    expect(h.frames.at(-1)!.x).toBe(200 - 600); // MOVE_KEEP_VISIBLE_X - w 硬边界
     movePointer(5000, 120);
     flushRaf();
-    expect(h.frames.at(-1)!.x).toBe(1600 - 80);
+    expect(h.frames.at(-1)!.x).toBe(1600 - 200);
   });
 
   it('非主键按下不启动手势', () => {
@@ -461,6 +500,21 @@ describe('WindowPointerEngine — 取消与回退', () => {
     flushRaf();
     expect(h.frames.at(-1)).toEqual({ x: 200, y: 120, w: 1400, h: 400 });
     releasePointer(2500, 300);
+  });
+
+  it('does not commit floating on blur when restore dimensions match the maximized window', () => {
+    const cancelled = vi.fn();
+    const h = createHarness({
+      startFrame: { x: 0, y: 0, w: 1600, h: 1000 },
+      onMoveCancelled: cancelled,
+    });
+    h.engine.startMove(pointerEvent('pointerdown', { clientX: 500, clientY: 18 }), h.target);
+    movePointer(500, 98);
+    flushRaf();
+    window.dispatchEvent(new Event('blur'));
+    expect(cancelled).toHaveBeenCalledOnce();
+    expect(h.frames.at(-1)).toEqual(h.startFrame);
+    expect(h.commits).toHaveLength(0);
   });
 
   it('tear-out 后按 Esc 取消回退到受管原位并调用 onMoveCancelled（不提交 floating）', () => {

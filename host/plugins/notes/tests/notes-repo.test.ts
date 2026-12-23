@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { visibleNoteUnderscores } from '../../../../contracts/markdown-code.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { configureNotesRepository, extractNoteLinks, makeSearchSnippet, noteRepository } from '../repository/notes.ts';
@@ -264,6 +265,38 @@ describe('note_repo', () => {
     expect(extractNoteLinks(dangling).map((link) => link.raw_target)).toEqual(['仍是链接']);
   });
 
+  it('keeps nested and indented code literal without excluding list or paragraph continuations', () => {
+    const link = '[hello](ds-block://note/note_abc#blk_test) a\\_b';
+    const code = [
+      '    ' + link, '\t' + link,
+      '> ~~~\n> ' + link + '\n> ~~~', '> ```\n> ' + link + '\n> ```',
+      '`first\n' + link + '\nlast`',
+      '- list\n\n      ' + link,
+    ];
+    for (const example of code) {
+      const prefix = '中文📗\n\n' + example + '\n\n后文 ';
+      expect(extractNoteLinks(prefix + link)).toEqual([
+        { kind: 'noteref', alias: 'hello', raw_target: 'note_abc', heading: '^blk_test', position: Buffer.byteLength(prefix) },
+      ]);
+      expect(visibleNoteUnderscores(prefix + link)).toBe(prefix + link.replace('\\_', '_'));
+    }
+    for (const prefix of ['段落\n    ', '- 列表\n    ']) {
+      expect(extractNoteLinks(prefix + link)).toMatchObject([{ position: Buffer.byteLength(prefix) }]);
+      expect(visibleNoteUnderscores(prefix + link)).toBe(prefix + link.replace('\\_', '_'));
+    }
+  });
+
+  it('indexes only real block links using rendered labels and UTF-8 offsets', () => {
+    const url = 'ds-block://note/note_abc#blk_test';
+    const prefix = '<!-- [示例](' + url + ') -->\n\n📗 见 ';
+    const first = '[证据\\[1\\]](' + url + ' "title")';
+    const second = '[**证据**](' + url + ')';
+    expect(extractNoteLinks(prefix + first + ' 与 ' + second)).toMatchObject([
+      { alias: '证据[1]', position: Buffer.byteLength(prefix) },
+      { alias: '证据', position: Buffer.byteLength(prefix + first + ' 与 ') },
+    ]);
+  });
+
   it('test_make_search_snippet_utf8_boundaries', () => {
     const body = `${'汉'.repeat(300)}目标关键词${'字'.repeat(300)}`;
     const snippet = makeSearchSnippet(body, '目标关键词', 40)!;
@@ -303,6 +336,33 @@ describe('note_repo', () => {
       expect(noteRepository.unresolvedLinks(50, db(storage)).some((link) => link.sourceId === source.id && link.targetTitle === '尚未创建的笔记')).toBe(true);
       const late = createSimple(storage, '尚未创建的笔记', 'later');
       expect(noteRepository.outgoingLinksFor(source.id, db(storage)).some((link) => link.targetId === late.id)).toBe(true);
+    });
+  });
+
+  it('keeps block links in the graph across source edits, target renames and rebuilds', async () => {
+    await withNotes((_host, storage) => {
+      const conn = db(storage);
+      const target = createSimple(storage, 'Observation', 'body');
+      const link = `[数据](ds-block://note/${target.id}#blk_section)`;
+      const prefix = '📎 来源：';
+      const body = [prefix + link, '`' + link + '`', '\\' + link, '!' + link,
+        '[invalid](ds-block://note/bad#_invalid)', '```', link, '```'].join('\n');
+      const source = createSimple(storage, 'Draft', '');
+      noteRepository.updateNote(source.id, { content: body }, conn);
+      noteRepository.updateNote(target.id, { title: 'Edited observation' }, conn);
+      const verify = () => {
+        const row = { alias: '数据', position: Buffer.byteLength(prefix), heading: '^blk_section' };
+        expect(noteRepository.outgoingLinksFor(source.id, conn)).toMatchObject([
+          { ...row, targetId: target.id, targetTitle: 'Edited observation', resolved: true, linkType: 'noteref' },
+        ]);
+        expect(noteRepository.backlinksFor(target.id, conn)).toMatchObject([{ ...row, sourceId: source.id }]);
+      };
+      verify();
+      noteRepository.rebuildNoteLinks(1);
+      verify();
+      noteRepository.purgeNote(target.id, conn);
+      createSimple(storage, target.id, 'collision');
+      expect(noteRepository.outgoingLinksFor(source.id, conn)).toMatchObject([{ targetId: null, resolved: false }]);
     });
   });
 
@@ -571,6 +631,45 @@ describe('note_repo', () => {
       expect(outgoing).toHaveLength(1);
       expect(outgoing[0]!.targetId).toBe(target.id);
     });
+  });
+
+  it('recovers missing block rows once, including block-only and trashed notes, without rebinding titles', () => {
+    const conn = db(storage);
+    const target = createSimple(storage, 'Original', 'body');
+    const block = `[normal\\_reading.pdf](ds-block://note/${target.id}#blk_data)`;
+    const only = createSimple(storage, 'Block only', block);
+    const mixed = createSimple(storage, 'Mixed', '[[Original]]\n\n' + block);
+    const trash = createSimple(storage, 'Trashed', block);
+    createSimple(storage, 'Code', '> ~~~\n> ' + block + '\n> ~~~');
+    noteRepository.deleteNote(trash.id, conn);
+    noteRepository.updateNote(target.id, { title: 'Renamed' }, conn);
+    const namesake = createSimple(storage, 'Original', 'new body');
+    const owner = host.ctx.vfsRepo.noteOwnerWrites!;
+    owner.markNoteLinksBackfillDoneWithConn(conn, Date.now());
+    owner.markNoteLinkIdentityRepairDoneWithConn(conn, Date.now());
+    conn.run("DELETE FROM note_links WHERE link_type='noteref'");
+    const pending = () => conn.pluck('SELECT count(*) FROM __change_log WHERE sync_version=0');
+    const before = pending();
+    conn.exec(`CREATE TRIGGER fail_block_repair BEFORE INSERT ON note_links
+      WHEN NEW.heading='^blk_data' BEGIN SELECT RAISE(ABORT, 'block repair failed'); END`);
+    try {
+      expect(() => noteRepository.backfillNoteLinksOnce(1)).toThrow('block repair failed');
+      expect(owner.isNoteLinkIdentityRepairDoneWithConn(conn, 'blocks')).toBe(false);
+    } finally { conn.exec('DROP TRIGGER fail_block_repair'); }
+    expect(noteRepository.backfillNoteLinksOnce(1)).toBe(false);
+    expect(pending()).toEqual(before);
+    expect(noteRepository.backlinksFor(namesake.id, conn)).toEqual([]);
+    expect(noteRepository.backlinksFor(target.id, conn)).toHaveLength(3);
+    expect(noteRepository.outgoingLinksFor(mixed.id, conn)).toMatchObject([
+      { targetId: target.id, linkType: 'wikilink' },
+      { targetId: target.id, linkType: 'noteref', alias: 'normal_reading.pdf', heading: '^blk_data' },
+    ]);
+    noteRepository.restoreNote(trash.id, conn);
+    expect(noteRepository.backlinksFor(target.id, conn)).toHaveLength(4);
+    expect(noteRepository.getNoteContent(only.id, conn)).toBe(block);
+    conn.run('DELETE FROM note_links WHERE source_id=?1', [only.id]);
+    expect(noteRepository.backfillNoteLinksOnce(1)).toBe(false);
+    expect(noteRepository.outgoingLinksFor(only.id, conn)).toEqual([]);
   });
 
   it('test_backfill_note_links_once_flag_and_retry_semantics', async () => {

@@ -636,6 +636,42 @@ describe('MindMap Canvas Interactions & MiniMap Suite', () => {
       expect(moveNodes).toHaveBeenCalledExactlyOnceWith(['a', 'b', 'c', 'd'], 'target', 0);
     });
 
+    it('previews and commits a child when the pointer, but not the tall dragged card center, hits a short topic', () => {
+      const root = buildTestTree();
+      const source: Node = { id: 'b2', position: { x: 0, y: 600 }, width: 200, height: 150, data: {} };
+      const target: Node = { id: 'b1', position: { x: 250, y: 82 }, width: 100, height: 36, data: {} };
+      const moveNodes = vi.fn(() => true);
+      const { result } = renderHook(() => useCanvasNodeDrag({
+        root, selection: [source.id], effectiveLayoutDirection: 'right',
+        getNodes: () => [source, target], setSelection: vi.fn(), setFocusedNodeId: vi.fn(),
+        moveNodes, prevFocusedNodeIdRef: { current: null },
+        screenToFlowPosition: ({ x, y }) => ({ x: x / 0.36, y: y / 0.36 }),
+      }));
+      const { getByTestId } = render(
+        <div onPointerDownCapture={result.current.onNodePointerDownCapture}>
+          <div data-testid="drag-branch" className="react-flow__node" data-id={source.id} />
+        </div>,
+      );
+      fireEvent(getByTestId('drag-branch'), new MouseEvent('pointerdown', {
+        bubbles: true, clientX: 36, clientY: 228,
+      }));
+      act(() => result.current.onNodeDragStart(
+        new MouseEvent('mousemove', { clientX: 36, clientY: 210 }), source, [source],
+      ));
+      // Drag threshold is 18 screen px in this gesture. The pointer lands at (300, 100) in flow space.
+      const raw = { ...source, position: { x: 200, y: 600 + (36 - 210) / 0.36 } };
+      act(() => result.current.onNodeDrag(
+        new MouseEvent('mousemove', { clientX: 108, clientY: 36 }), raw, [raw],
+      ));
+      expect(result.current).toMatchObject({
+        dropTargetId: 'b1', dropMode: 'child', dropPreview: { kind: 'child-link' },
+      });
+      act(() => result.current.onNodeDragStop(
+        new MouseEvent('mouseup', { clientX: 108, clientY: 36 }), raw, [raw],
+      ));
+      expect(moveNodes).toHaveBeenCalledExactlyOnceWith(['b2'], 'b1', 2);
+    });
+
     it('keeps a leaf under the original grab point across the drag threshold and cancels pending drops', () => {
       const root = buildTestTree();
       const leaf: Node = { id: 'b2_1', position: { x: 200, y: 250 }, width: 100, height: 36, data: {} };

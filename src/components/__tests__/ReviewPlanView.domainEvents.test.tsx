@@ -18,8 +18,14 @@ vi.mock('@/features/workbench/agent/domainEvents', () => ({
 
 vi.mock('@/stores/reviewPlanStore', () => ({
   useReviewViewStore: () => ({
-    dueReviews: [],
-    stats: null,
+    dueReviews: [{
+      id: 'plan', question_id: 'q', exam_id: 'exam_with_ratings', status: 'reviewing',
+      next_review_date: '2026-01-01', interval_days: 3, total_correct: 2, total_reviews: 4,
+    }],
+    stats: {
+      exam_id: 'exam_with_ratings', total_plans: 1, graduated_count: 0, new_count: 0,
+      learning_count: 0, reviewing_count: 1, avg_correct_rate: 0.5, total_reviews: 4,
+    },
     isLoading: false,
     loadDueReviews: mocks.loadDueReviews,
     loadStats: mocks.loadStats,
@@ -57,6 +63,11 @@ describe('ReviewPlanView review domain refresh', () => {
       mocks.listener = listener;
       return mocks.cleanup;
     });
+  });
+
+  it('labels each scheduled question by its review pass rate', () => {
+    const view = render(<ReviewPlanView examId="exam_with_ratings" questionMap={new Map()} />);
+    expect(view.getByText('复习通过率: 50%')).toBeInTheDocument();
   });
 
   it('subscribes while mounted, refreshes due reviews and stats, then cleans up', async () => {

@@ -37,6 +37,7 @@ import { MindmapAgentSuggestionBar } from '../agent/MindmapAgentSuggestionBar';
 import { VersionHistoryPanel } from '../toolbar/VersionHistoryPanel';
 import { ShortcutHelpPanel } from '../toolbar/ShortcutHelpPanel';
 import { InlineCollapse } from '../toolbar/InlineCollapse';
+import { InlineLatex } from '../shared/InlineLatex';
 import { ReciteStatusBar } from '../shared/ReciteStatusBar';
 import type { MindMapNode } from '../../types';
 import type { MindMapKeymap } from '../../utils/mindmapPreferences';
@@ -498,15 +499,23 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
     const setSearchFilterMode = useMindMapStore((state) => state.setSearchFilterMode);
 
     const matchId = searchResults[currentSearchIndex];
-    const matchPath = useMindMapStore((state) => {
-      if (!showSearch || !matchId) return '';
-      const { nodeById, parentById } = getCachedNodeIndex(state.document.root);
-      const parts: string[] = [];
+    const locateNode = useMindMapStore((state) => state.locateNode);
+    const matchRoot = useMindMapStore((state) => showSearch && matchId ? state.document.root : null);
+    const matchPath = useMemo(() => {
+      if (!matchRoot || !matchId) return [];
+      const { nodeById, parentById } = getCachedNodeIndex(matchRoot);
+      const parts: MindMapNode[] = [];
       for (let node = parentById.get(matchId); node; node = parentById.get(node.id)) {
-        parts.push(node.text.trim().split('\n')[0]);
+        parts.push(node);
       }
-      return parts.reverse().join(' › ') || nodeById.get(matchId)?.text || '';
-    });
+      if (!parts.length && nodeById.has(matchId)) parts.push(matchRoot);
+      return parts.reverse();
+    }, [matchRoot, matchId]);
+    const pathRef = useRef<HTMLDivElement>(null);
+    React.useLayoutEffect(() => {
+      const path = pathRef.current;
+      if (path) path.scrollLeft = path.scrollWidth;
+    }, [matchPath]);
     const [localQuery, setLocalQuery] = useState(searchInput);
     const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
     const [searchWholeWord, setSearchWholeWord] = useState(false);
@@ -807,9 +816,28 @@ export const MindMapSearchBanner: React.FC<MindMapSearchBannerProps> = React.mem
               >
                 <X className="w-4 h-4" />
               </DsButton>
-              {matchPath && (
-                <div className="mm-search-path" title={matchPath} aria-live="polite">
-                  <bdi>{matchPath}</bdi>
+              {matchPath.length > 0 && (
+                <div className="mm-search-path" ref={pathRef} aria-live="polite">
+                  {matchPath.map((node, index) => {
+                    const title = node.text.trim().split('\n')[0] || t('mindmap:outline.untitled');
+                    return (
+                      <React.Fragment key={node.id}>
+                        {index > 0 && <span aria-hidden>›</span>}
+                        <DsButton
+                          variant="ghost"
+                          title={title}
+                          aria-label={t('mindmap:canvas.locateTopic', { title })}
+                          onClick={() => {
+                            cancelPendingSearch();
+                            onCloseSearch();
+                            locateNode(node.id);
+                          }}
+                        >
+                          <InlineLatex text={title} />
+                        </DsButton>
+                      </React.Fragment>
+                    );
+                  })}
                 </div>
               )}
       </div>

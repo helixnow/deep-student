@@ -34,6 +34,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { TranslationStreamRenderer } from '../../translation/TranslationStreamRenderer';
 import { isTranslationModelConfigError } from '../../translation/useTranslationStream';
+import { alignTexts } from '@/translation/segmentation';
 import { ComparisonView } from './ComparisonView';
 
 interface TargetPanelProps {
@@ -56,7 +57,7 @@ interface TargetPanelProps {
     onEditTranslation: () => void;
     onSpeak: () => void;
     isSpeaking: boolean;
-    onCopyResult: () => boolean | void | Promise<boolean | void>;
+    onCopyResult: (text: string) => boolean | void | Promise<boolean | void>;
     onExportTranslation: () => void;
     onSaveAsFlashcard?: () => void | Promise<void>;
     isOutdated?: boolean;
@@ -133,19 +134,26 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
     const targetCharCount = React.useMemo(() => Array.from(displayedText).length, [displayedText]);
 
     // ===== 复制按钮成功态 =====
-    const [copiedText, setCopiedText] = useState<string | null>(null);
-    const justCopied = copiedText === translatedText && !isTranslating;
+    const [copiedText, setCopiedText] = useState<{ source: string | null; target: string } | null>(null);
+    const copySource = showComparison ? sourceText : null;
+    const copyLabel = t(showComparison ? 'translation:comparison_ux.copy_all' : 'translation:target_section.copy');
+    const justCopied = copiedText?.target === translatedText && copiedText?.source === copySource && !isTranslating;
     const copyTimerRef = useRef<number | null>(null);
     const markCopied = useCallback(() => {
-        setCopiedText(translatedText);
+        setCopiedText({ source: copySource, target: translatedText });
         if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = window.setTimeout(() => {
             setCopiedText(null);
             copyTimerRef.current = null;
         }, COPY_FEEDBACK_MS);
-    }, [translatedText]);
+    }, [copySource, translatedText]);
     const handleCopy = useCallback(() => {
-        const result = onCopyResult();
+        const text = showComparison
+            ? alignTexts(sourceText, translatedText).pairs
+                .map(({ src, tgt }) => [src, tgt].filter(Boolean).join('\n'))
+                .join('\n\n')
+            : translatedText;
+        const result = onCopyResult(text);
         if (result && typeof (result as Promise<unknown>).then === 'function') {
             void (result as Promise<boolean | void>).then((ok) => {
                 if (ok !== false) markCopied();
@@ -155,7 +163,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
         if (result !== false) {
             markCopied();
         }
-    }, [markCopied, onCopyResult]);
+    }, [markCopied, onCopyResult, showComparison, sourceText, translatedText]);
 
     // ===== 存为生词闪卡（打通查词 → 记忆闭环） =====
     const [savingFlashcard, setSavingFlashcard] = useState(false);
@@ -333,7 +341,7 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                         <DsButton
                             variant="ghost"
                             size="sm"
-                            onClick={() => setShowComparison(!showComparison)}
+                            onClick={() => { setCopiedText(null); setShowComparison(!showComparison); }}
                             aria-pressed={showComparison}
                             aria-label={t('translation:comparison.toggle')}
                             data-testid="translation-comparison-toggle"
@@ -401,13 +409,13 @@ export const TargetPanel = React.forwardRef<HTMLDivElement, TargetPanelProps>(({
                                     <SpeakerHigh size={15} />
                                 </DsButton>
                             </CommonTooltip>
-                            <CommonTooltip content={justCopied ? t('translation:target_section.copied') : t('translation:target_section.copy')}>
+                            <CommonTooltip content={justCopied ? t('translation:target_section.copied') : copyLabel}>
                                 <DsButton
                                     variant="ghost"
                                     size={justCopied ? 'sm' : 'icon'}
                                     onClick={handleCopy}
                                     disabled={isTranslating}
-                                    aria-label={justCopied ? t('translation:target_section.copied') : t('translation:target_section.copy')}
+                                    aria-label={justCopied ? t('translation:target_section.copied') : copyLabel}
                                     data-testid="translation-copy-btn"
                                     className={cn(
                                         coarseHitClassFor32,

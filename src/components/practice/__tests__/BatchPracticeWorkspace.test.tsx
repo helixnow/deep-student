@@ -1,6 +1,7 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import type { PracticeDraft, PracticeAttempt, PracticeResult } from '@/api/practiceApi';
 
 const mocks = vi.hoisted(() => ({
@@ -138,6 +139,50 @@ afterEach(() => {
   localStorage.removeItem('qbank.ungraded.v1.draft1');
   cleanup();
   mocks.listeners.clear();
+});
+
+it('resumes drills in the inline editor and sums only completed rounds for this bank', async () => {
+  const saved = { ...draft(), mode: 'immediate', elapsed_seconds: 19, immediate_results: [{ question_id: 'q1' }] };
+  const open = vi.fn();
+  const resume = vi.fn();
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return saved;
+    if (command === 'qbank_list_practices') return args.submitted
+      ? [{ ...saved, id: 'done', elapsed_seconds: 64 }, { ...saved, id: 'second', mode: 'sequential', elapsed_seconds: 29 }]
+      : [saved];
+  });
+  render(<PracticeRecords scopeId="exam1" onOpen={open} onResumeDrill={resume} />);
+  fireEvent.click(await screen.findByRole('button', { name: /继续练习/ }));
+  await waitFor(() => expect(resume).toHaveBeenCalledWith(saved));
+  expect(open).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: /练习记录/ }));
+  expect(screen.getByText(/已交卷用时合计 01:33/)).toBeInTheDocument();
+  fireEvent.click(screen.getAllByRole('button', { name: /查看结果/ })[0]!);
+  expect(open).toHaveBeenCalledWith('done', true);
+});
+
+it('offers to finish a drill with no remaining live questions without discarding or resubmitting its answers', async () => {
+  const saved = { ...draft(), mode: 'immediate', revision: 4, questions: draft().questions.slice(0, 1),
+    answers: { q1: 'A' }, immediate_results: [resultFor('correct')] };
+  const open = vi.fn();
+  const resume = vi.fn();
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return saved;
+    if (command === 'qbank_list_practices') return args.submitted ? [] : [saved];
+    if (command === 'qbank_submit_practice') return submittedAttempt('correct');
+    throw new Error(command);
+  });
+  render(<PracticeRecords scopeId="exam1" onOpen={open} onResumeDrill={resume} />);
+  const continueButton = await screen.findByRole('button', { name: /继续练习/ });
+  fireEvent.click(continueButton);
+  await screen.findByText(/剩余未答题已移除/);
+  fireEvent.click(screen.getByRole('button', { name: /取消/ }));
+  expect(mocks.invoke.mock.calls.some(([cmd]) => cmd === 'qbank_submit_practice' || cmd === 'qbank_delete_practice')).toBe(false);
+  fireEvent.click(continueButton);
+  fireEvent.click(await screen.findByRole('button', { name: /确认交卷/ }));
+  await waitFor(() => expect(open).toHaveBeenCalledWith('draft1', true));
+  expect(mocks.invoke).toHaveBeenCalledWith('qbank_submit_practice', { id: 'draft1', revision: 4 });
+  expect(resume).not.toHaveBeenCalled();
 });
 
 it('does not transfer a draft delete confirmation to a newly submitted result with the same id', async () => {
@@ -1326,6 +1371,111 @@ it('hides AI analysis when the source was deleted after submission despite the s
   expect(mocks.invoke.mock.calls.some(([command]) => command === 'qbank_ai_grade')).toBe(false);
 });
 
+it('keeps skipped answers hidden until explicitly revealed and offers a separate untimed retry', async () => {
+  const attempt = submittedAttempt(undefined, {
+    mode: 'timed', duration_seconds: 600, answers: { q2: 'B' },
+    results: [resultFor('unanswered', 'q1'), resultFor('correct', 'q2')],
+  });
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return args.submitted ? attempt : null;
+    if (command === 'qbank_create_practice') return {
+      ...draft(), id: args.request.id, questions: [attempt.questions[0]],
+    };
+  });
+  render(<BatchPracticeWorkspace practiceId={attempt.id} submitted onBack={vi.fn()} />);
+  await screen.findByText('First question');
+  expect(screen.getByText('按全部 2 题计分，未答不得分。')).toBeVisible();
+  expect(screen.queryByText('SECRET EXPLANATION')).toBeNull();
+  expect(screen.getByText('Option beta').parentElement?.parentElement?.className).not.toContain('border-success');
+  expect(screen.getByRole('button', { name: '整卷重练' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: '查看本题答案和解析' }));
+  expect(await screen.findByText('SECRET EXPLANATION')).toBeVisible();
+  expect(screen.getByText('Option beta').parentElement?.parentElement?.className).toContain('border-success');
+  fireEvent.click(screen.getByRole('button', { name: /下一题/ }));
+  await screen.findByText('Second question');
+  expect(screen.getByText('SECRET EXPLANATION')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: /上一题/ }));
+  await screen.findByText('First question');
+  expect(screen.queryByText('SECRET EXPLANATION')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '单练未答 1 题' }));
+  expect(await screen.findByRole('radio', { name: 'Option beta' })).not.toBeChecked();
+  expect(mocks.invoke).toHaveBeenCalledWith('qbank_create_practice', { request: expect.objectContaining({
+    question_ids: ['q1'], attempt_id: attempt.id, duration_seconds: undefined, mode: 'group',
+  }) });
+  expect(screen.queryByText('SECRET EXPLANATION')).toBeNull();
+});
+
+it.each([412, 1200])('jumps between the reading position and answer controls at width %i', async width => {
+  const user = userEvent.setup();
+  let measure!: () => void;
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private readonly callback: () => void) {}
+    observe(element: Element) { if (element.tagName === 'FIELDSET') measure = this.callback; }
+    unobserve() {}
+    disconnect() {}
+  });
+  const paper = { ...draft(), id: 'long-question-' + width };
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return args.submitted ? null : paper;
+    if (command === 'qbank_save_practice') return { ...paper, ...args.request, revision: 2 };
+  });
+  try {
+    render(<ContainerSizeProvider width={width}>
+      <BatchPracticeWorkspace practiceId={paper.id} onBack={vi.fn()} />
+    </ContainerSizeProvider>);
+    const prompt = (await screen.findByText('First question')).closest<HTMLElement>('[data-practice-prompt]')!;
+    const viewport = prompt.closest<HTMLElement>('[data-overlayscrollbars-viewport], [data-native-scrollbars=true] > div')!;
+    const answer = screen.getByRole('group', { name: '我的作答' });
+    Object.defineProperty(viewport, 'clientHeight', { value: 600 });
+    Object.defineProperty(answer, 'clientHeight', { value: 350 });
+    let top = 100;
+    answer.getBoundingClientRect = () => new DOMRect(0, top - viewport.scrollTop, width, 350);
+    act(() => measure());
+    expect(screen.queryByRole('button', { name: '跳到作答区' })).toBeNull();
+    top = 1200;
+    viewport.scrollTop = 171;
+    act(() => measure());
+    screen.getByRole('button', { name: '跳到作答区' }).focus();
+    await user.keyboard('{Enter}');
+    fireEvent.scroll(viewport);
+    expect(answer).toHaveFocus();
+    expect(answer.getBoundingClientRect().top).toBe(200);
+    expect(screen.getByRole('radio', { name: 'Option beta' })).not.toBeChecked();
+    expect(screen.queryByText('SECRET EXPLANATION')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '回到原文' }));
+    expect(viewport.scrollTop).toBe(171);
+    expect(prompt).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: /下一题/ }));
+    await screen.findByText('Second question');
+    expect(viewport.scrollTop).toBe(0);
+    expect(screen.queryByRole('button', { name: '回到原文' })).toBeNull();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('resumes the current reading position only in the same draft and question', async () => {
+  const paper = { ...draft(), id: 'reading-position' };
+  mocks.invoke.mockImplementation(async (command, args) => {
+    if (command === 'qbank_get_practice') return args.submitted ? null : paper;
+  });
+  const mount = () => render(<BatchPracticeWorkspace practiceId={paper.id} onBack={vi.fn()} />);
+  const viewport = () => document.querySelector<HTMLElement>('[data-practice-prompt]')!
+    .closest<HTMLElement>('[data-overlayscrollbars-viewport], [data-native-scrollbars=true] > div')!;
+  const view = mount();
+  await screen.findByText('First question');
+  viewport().scrollTop = 318;
+  view.unmount();
+  expect(JSON.parse(sessionStorage.getItem('qbank.practice.scroll.reading-position')!))
+    .toEqual({ questionId: 'q1', top: 318 });
+  const restored = mount();
+  await screen.findByText('First question');
+  expect(viewport().scrollTop).toBe(318);
+  restored.unmount();
+  paper.current_index = 1;
+  mount();
+  await screen.findByText('Second question');
+  expect(viewport().scrollTop).toBe(0);
+});
+
 it('treats whitespace-only answers as unanswered, clears them before submit, and styles unanswered results neutrally (BUG-16)', async () => {
   const base = draft();
   let saved: PracticeDraft = {
@@ -1388,6 +1538,8 @@ it('treats whitespace-only answers as unanswered, clears them before submit, and
     const dialog = await screen.findByRole('dialog');
     expect(dialog).toHaveTextContent('已答 0 / 2 题');
     expect(dialog).toHaveTextContent('未答 2 题');
+    expect(dialog).toHaveTextContent('按全部 2 题计分，未答不得分。');
+    expect(dialog).toHaveTextContent('答案默认隐藏');
     expect(screen.getByRole('button', { name: '跳到未答题' })).toBeInTheDocument();
 
     // Confirm submit: blank-only entries stripped before submit and Today refresh event dispatched

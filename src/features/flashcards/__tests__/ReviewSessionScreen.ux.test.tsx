@@ -38,6 +38,8 @@ vi.mock('react-i18next', () => ({
       if (key === 'review.undoNudgeRated') return `已评：${opts?.rating}`;
       if (key === 'session.deferredSiblings') return `下个学习日恢复常规复习 ${opts?.count} 张`;
       if (key === 'review.ratedRemaining') return `已评 ${opts?.rated} · 剩 ${opts?.left}`;
+      if (key === 'review.queueBreakdown') return `已评 ${opts?.rated} 次 · 新卡 ${opts?.fresh} · 复习 ${opts?.review}`;
+      if (key === 'review.learningStepHint') return `${opts?.time} 后到期`;
       const table: Record<string, string> = {
         'card.noBack': '无背面',
         'card.untitled': '无正面',
@@ -117,6 +119,20 @@ describe('ReviewSessionScreen TTS, audio replay, rescue flows, and mobile editin
     stopTtsMock.mockReset();
     stopTtsMock.mockResolvedValue(undefined);
     replayAudioMock.mockReset();
+  });
+
+  it('distinguishes ratings from unseen cards and lets a learner leave early steps unrated', () => {
+    const now = Date.now();
+    const exit = vi.fn();
+    seedSession(Array.from({ length: 6 }, (_, i) => ({
+      id: String(i), front: String(i), back: 'A', lastReviewMs: now, learningDueMs: now + 600_000,
+    })), { sessionRatedCount: 6, sessionMode: 'batch' });
+    render(<ReviewSessionScreen onExit={exit} />);
+    expect(screen.getByText('已评 6 次 · 新卡 0 · 复习 6')).toBeVisible();
+    expect(screen.getByText('10:00 后到期')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'review.returnWhenDue' }));
+    expect(exit).toHaveBeenCalledOnce();
+    expect(invokeMock).not.toHaveBeenCalledWith('fsrs_rate', expect.anything());
   });
 
   it('speaks the active card face via TTS and exposes clickable Replay Audio when card has APKG sound', async () => {

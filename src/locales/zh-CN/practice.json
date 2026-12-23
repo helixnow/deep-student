@@ -267,7 +267,7 @@
     "stats": {
       "mastered": "已掌握",
       "toReview": "待复习",
-      "correctRate": "正确率"
+      "correctRate": "累计作答正确率"
     },
     "statusShort": {
       "new": "新",
@@ -309,6 +309,7 @@
     "pendingReview": "{{count}} 待复习",
     "correctRate": "正确率",
     "startPractice": "开始做题",
+    "practiceFiltered": "练习筛选的 {{count}} 题",
     "newQuestions": "新题",
     "needsReview": "待复习",
     "masteredFilter": "已掌握",
@@ -659,6 +660,14 @@
     "readOnly": "只读模式下仅可查看已交卷记录",
     "gradingMode": "判分方式",
     "gradeImmediately": "逐题判分",
+    "drillHint": "每次提交都会保存，答完全部题目后自动生成练习记录。切到后台或暂停时，普通练习停止计时。",
+    "drillProgress": "本题已记录 · 本轮已答 {{answered}} / {{total}} 题，答完自动结束",
+    "drillComplete": "本轮已结束，可在「练习记录」查看答案和用时。",
+    "drillUnavailable": "题目已移除或练习已变更，无法继续这一轮。请重新打开练习列表。",
+    "drillFinishRemoved": "剩余未答题已移除。要按已答题结束本轮并保留答题记录吗？",
+    "drillConflict": "题目或练习进度已更新。请刷新题目集，核对练习记录后再继续。",
+    "drillRegradeConflict": "未能改判这次作答。请在「练习记录」中打开对应的练习并核对答案。",
+    "recordedTime": "已交卷用时合计 {{time}}（分:秒）。仅含下列记录，未计入计划复习。全局学习时长未按学科拆分。",
     "gradeOnSubmit": "交卷后判分",
     "specialModes": "专项练习与模拟考试",
     "drill": "刷题",
@@ -672,6 +681,14 @@
     "viewResult": "查看结果",
     "restart": "重新练习",
     "restartShort": "重练",
+    "restartAll": "整卷重练",
+    "practiceUnanswered": "单练未答 {{count}} 题",
+    "unansweredPracticeTitle": "未答题 · {{title}}",
+    "showSolution": "查看本题答案和解析",
+    "jumpToAnswer": "跳到作答区",
+    "backToPrompt": "回到原文",
+    "scoreScope": "按全部 {{total}} 题计分，未答不得分。",
+    "afterSubmitUnanswered": "未答题会纳入复习计划，也可从练习记录单独再练，答案默认隐藏。想保留当前进度，请取消并返回。",
     "yourAnswer": "我的作答",
     "true": "正确",
     "false": "错误",
@@ -735,7 +752,7 @@
     "emptyFilteredResults": "当前筛选条件下没有匹配题目",
     "showAllResults": "查看全部题目",
     "save": { "saved": "已保存", "dirty": "未保存", "saving": "保存中", "error": "保存失败" },
-    "result": { "unanswered": "未作答", "pending": "批改中", "failed": "批改失败", "correct": "回答正确", "incorrect": "回答错误", "partial": "部分正确" },
+    "result": { "unanswered": "未作答", "pending": "批改中", "needs_review": "待批改", "failed": "批改失败", "correct": "回答正确", "incorrect": "回答错误", "partial": "部分正确" },
     "retryGrading": "重新批改",
     "feedbackDraft": "批改反馈草稿（非正式成绩）",
     "diagnostics": {
@@ -801,7 +818,7 @@
   },
   "session": {
     "exitTitle": "离开当前练习？",
-    "exitDescription": "练习尚未完成。限时/模拟考进度可稍后从启动页恢复；普通练习的本轮连对与完成进度仅保存在当前会话中。",
+    "exitDescription": "本轮还有题目未答。已提交的答案和提交时的用时已保存，可从练习页继续。",
     "exitConfirm": "离开练习"
   }
 }

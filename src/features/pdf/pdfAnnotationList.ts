@@ -6,13 +6,13 @@
  * - 排序/分组：页码 → 页内位置 → 创建时间（S1 列表组织）
  * - 筛选：颜色 chips + 文本过滤（S5 子集，纯前端列表过滤）
  * - 汇总导出：highlights[] → Markdown（S2，引用块 + 页标题 + 来源回链行）
- * - 来源行回链：`[…第 N 页](pdfref://<sourceId>?page=N)`（S4 写入侧；
- *   点击侧见 src/components/crepe/plugins/pdfRef）
+ * - 来源行优先定位高亮矩形，旧像素坐标回退到 pdfref:// 页码与引文。
  *
  * 不依赖 React / DOM / i18n：文案由调用方注入（labels），保证可单测。
  */
 
 import { buildPdfQuoteHref, formatSelectionQuoteBlock } from './pdfSelectionActions';
+import { excerptMarkdownDestination, sanitizeNormalizedRect, serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 
 /**
  * 批注列表关心的最小高亮形状（EnhancedPdfViewer 的 Highlight 结构性满足）。
@@ -160,7 +160,7 @@ export function resourceIdFromDstuPath(
 }
 
 /**
- * 来源行：有 sourceId → markdown 回链 `[label](pdfref://id?page=N)`；
+ * 来源行：有 sourceId → 精确选区链接或页码引文链接；
  * 无 sourceId（独立阅读页打开的裸磁盘文件）→ 纯文本 label 降级。
  */
 export function buildAnnotationSourceLine(input: {
@@ -168,9 +168,26 @@ export function buildAnnotationSourceLine(input: {
   sourceId?: string | null;
   page: number;
   quote?: string;
+  highlight?: Pick<AnnotationHighlight, 'coordVersion' | 'rects'>;
 }): string {
   if (!input.sourceId) return input.label;
-  return `[${input.label}](${buildPdfQuoteHref(input.sourceId, input.page, input.quote)})`;
+  const label = input.label.replace(/[\\[\]]/g, '\\$&').replace(/[\r\n]+/g, ' ');
+  // Anchor the first line, just like the sidebar. Repeated sentences on the
+  // same page cannot be disambiguated by text alone.
+  const first = input.highlight?.coordVersion === 2 && input.highlight.rects[0];
+  const rect = first && sanitizeNormalizedRect({ x: first.x, y: first.y, w: first.width, h: first.height });
+  if (rect) {
+    try {
+      const href = serializeSemanticAnchor({
+        kind: 'pdf', resourceId: input.sourceId, page: input.page, rect,
+        quote: input.quote?.replace(/\s+/g, ' ').trim(),
+      });
+      return `[${label}](${excerptMarkdownDestination(href)})`;
+    } catch {
+      // An invalid legacy anchor must not prevent exporting the other notes.
+    }
+  }
+  return `[${label}](${buildPdfQuoteHref(input.sourceId, input.page, input.quote)})`;
 }
 
 // ============================================================================
@@ -212,7 +229,9 @@ export function buildAnnotationSummaryMarkdown(
       lines.push('', formatSelectionQuoteBlock(hl.text));
       const trimmedComment = hl.comment?.trim();
       if (trimmedComment) {
-        lines.push('', `**${commentPrefix}**${trimmedComment}`);
+        // CommonMark needs a boundary after the closing emphasis when the
+        // localized prefix ends in punctuation (e.g. 批注：).
+        lines.push('', `**${commentPrefix.trim()}** ${trimmedComment}`);
       }
       lines.push(
         '',
@@ -221,6 +240,7 @@ export function buildAnnotationSummaryMarkdown(
           sourceId: input.sourceId,
           page: group.page,
           quote: hl.text,
+          highlight: hl,
         }),
       );
     }

@@ -348,6 +348,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({
           ) : null}
           {screen === 'library' ? (
             <LibraryScreen
+              isActive={isActive && !linkedCard}
               autoOpenComposer={Boolean(pendingComposerRequest)}
               autoOpenComposerMode={pendingComposerRequest?.mode}
               autoOpenOcclusionDetail={pendingComposerRequest?.detail}

@@ -1,12 +1,21 @@
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { dispatchTypedEvent } from '@/events';
+import { generateSessionId } from '@/utils/workflowEvents';
 import type { Question as StoredQuestion, GeneratedPaper } from '@/stores/questionBankStore';
 
 /** 与 features/learning-today/todayLearningStore.ts 的 TODAY_LEARNING_REFRESH_EVENT 同名（避免 api → feature 反向依赖）。 */
 const TODAY_LEARNING_REFRESH_EVENT = 'learning-today:refresh';
 
 export type GradingMode = 'immediate' | 'on_submit';
+export interface ImmediatePractice {
+  id: string;
+  scope_id: string;
+  title: string;
+  question_ids: string[];
+  revision: number;
+  initialResults?: PracticeResult[];
+}
 export interface GradingDiagnostics {
   status: 'completed' | 'cancelled' | 'truncated' | 'provider_error' | 'transport_error' | 'incomplete' | 'invalid_result' | 'configuration_error' | 'persistence_error';
   model: string;
@@ -39,12 +48,13 @@ export interface PracticeDraft {
   duration_seconds: number | null;
   deadline: string | null;
   revision: number;
+  immediate_results?: PracticeResult[];
   created_at: string;
   updated_at: string;
 }
 export interface PracticeResult {
   question_id: string;
-  status: 'unanswered' | 'pending' | 'failed' | 'correct' | 'incorrect' | 'partial';
+  status: 'unanswered' | 'pending' | 'needs_review' | 'failed' | 'correct' | 'incorrect' | 'partial';
   is_correct: boolean | null;
   score: number | null;
   feedback: string | null;
@@ -92,6 +102,7 @@ export interface PracticeSummary {
   answered_count: number;
   correct_count: number;
   pending_count: number;
+  elapsed_seconds?: number;
   status: string;
   updated_at: string;
 }
@@ -159,7 +170,7 @@ export const practiceApi = {
 };
 
 export function newPracticeId(): string {
-  return `practice_${crypto.randomUUID()}`;
+  return `practice_${generateSessionId()}`;
 }
 
 /** Default ordering is not an answer until the learner interacts with it. */

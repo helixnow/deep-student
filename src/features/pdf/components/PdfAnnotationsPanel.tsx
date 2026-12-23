@@ -7,8 +7,7 @@
  * - S1：点击批注项经 onSelectHighlight 精确定位到高亮块（滚动 + 闪烁，
  *   由 viewer 侧 focusHighlight 实现——面板不碰页面 DOM）
  * - S2：「导出为笔记」把当前（筛选后）批注按页分组汇总成 Markdown，
- *   走共享 useSaveAsNoteFlow 选目录落库；来源行带 pdfref:// 回链（S4），
- *   在笔记里点击即可跳回原 PDF 对应页
+ *   走共享 useSaveAsNoteFlow 选目录落库；来源行带选区或页码回链。
  *
  * 本组件由 viewer React.lazy 挂载（与 PdfSelectionActions 同一纪律）：
  * shared/notes → FolderPickerDialog 链路不进 PDF 主 chunk。
@@ -154,7 +153,7 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
     });
   }, []);
 
-  // 导出为笔记：当前筛选结果按页分组 → Markdown（来源行带 pdfref:// 回链）
+  // 导出为笔记：当前筛选结果按页分组 → Markdown（来源行带选区回链）
   // → 共享目录选择流程（与划词「保存为笔记」同一落库路径，绝不直写根目录）
   const saveAsNoteFlow = useSaveAsNoteFlow({ openSource: 'pdf-annotations' });
   const startSaveAsNote = saveAsNoteFlow.start;
@@ -303,13 +302,14 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
                       variant="ghost"
                       size="sm"
                       className="!block !h-auto !min-h-0 w-full !whitespace-normal !p-0 text-left"
-                      aria-label={`${t('pdf:annotations.locate', { page: hl.pageIndex })} · ${hl.text}`}
+                      aria-label={`${t('pdf:annotations.locate', { page: hl.pageIndex })} · ${hl.text}${hasComment ? ' · ' + hl.comment : ''}`}
                       onClick={(e) => {
                         e.stopPropagation();
                         onSelectHighlight(hl);
                       }}
                     >
                       <span className="ds-highlight-text">{hl.text}</span>
+                      {hasComment && <span className="ds-highlight-comment">{hl.comment}</span>}
                     </DsButton>
                   )}
                   {failed && (
@@ -374,20 +374,9 @@ export const PdfAnnotationsPanel: React.FC<PdfAnnotationsPanelProps> = ({
                         </DsButton>
                       </div>
                     </div>
-                  ) : hasComment ? (
-                    <div
-                      className="ds-highlight-comment"
-                      onClick={(e) => {
-                        if (!onUpdateHighlightComment) return;
-                        e.stopPropagation();
-                        beginEditComment(hl);
-                      }}
-                    >
-                      {hl.comment}
-                    </div>
                   ) : null}
                   <div className="ds-highlight-meta font-mono tabular-nums">
-                    <span>{t('pdf:toolbar.page', { page: hl.pageIndex })}</span>
+                    <span>{t(isEditing ? 'pdf:toolbar.page' : 'pdf:annotations.locate', { page: hl.pageIndex })}</span>
                     {semanticKey && (
                       <span className="ds-highlight-semantic-tag font-sans">
                         · {t(`pdf:annotations.semantic_${semanticKey}`)}

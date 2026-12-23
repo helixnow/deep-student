@@ -98,6 +98,9 @@ vi.mock('@/components/ui/app-menu/AppMenu', () => {
       return context.open ? <div data-testid="session-context-menu">{children}</div> : null;
     },
     AppMenuGroup: ({ children }: any) => children,
+    AppMenuSub: ({ children }: any) => children,
+    AppMenuSubTrigger: ({ children }: any) => <button type="button">{children}</button>,
+    AppMenuSubContent: ({ children }: any) => <div>{children}</div>,
     AppMenuSeparator: () => null,
     AppMenuItem: ({ children, onClick }: any) => <button type="button" onClick={onClick}>{children}</button>,
     AppMenuSwitchItem: () => null,
