@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { classifyChanges, fullCI, releaseContext, releaseFiles, validateRelease } from '../ci/ci-policy.mjs';
 
@@ -9,6 +10,22 @@ const tauri = 'resources/app/tauri.conf.json';
 const docs = { mode: 'docs-only', providerContract: false };
 const bump = { mode: 'release-only', providerContract: false };
 const classify = (files, options = {}) => classifyChanges({ complete: true, files, release: false, ...options });
+
+// The build-config job runs these tests before installing npm dependencies.
+const workflow = (name) => readFileSync(new URL(`../../.github/workflows/${name}.yml`, import.meta.url), 'utf8');
+
+test('the lint matrix checks licenses first and passes one ESLint report to the ratchet', () => {
+  const checks = workflow('ci').split('\n  frontend-checks:\n')[1].split('\n  frontend:\n')[0];
+  const steps = checks.split('\n      - ').filter((step) => step.includes("if: matrix.task == 'lint'"));
+  const license = steps.findIndex((step) => step.trimEnd().endsWith('run: npm run licenses:check'));
+  const lint = steps.findIndex((step) => step.includes('npm run lint --'));
+  assert.ok(license >= 0 && license < lint);
+  assert.ok(steps.some((step) => step.trimEnd().endsWith('run: npm run check:frontend-layers')));
+  assert.equal(checks.match(/npm run lint\b/g)?.length, 1);
+  assert.ok(steps[lint].includes('report="$RUNNER_TEMP/eslint-report.json"'));
+  assert.ok(steps[lint].includes('npm run lint -- --format json --output-file "$report"'));
+  assert.ok(steps[lint].includes('npm run check:lint-ratchet -- "$report"'));
+});
 
 function snapshot(version) {
   return {
@@ -180,5 +197,22 @@ test('code, scripts, dependency and nested lock version changes cannot use relea
     const input = release();
     mutate(input.metadata.head);
     assert.deepEqual(classify(releaseFiles, input), fullCI);
+  }
+});
+
+test('all five platforms build on dispatch and skip only verified docs or release pushes', () => {
+  const builds = workflow('build-all-platforms');
+  assert.match(builds, /workflow_dispatch:\s+push:\s+branches: \[main\]/);
+  assert.match(builds, /group: build-all-platforms-\$\{\{ github\.sha \}\}/);
+  assert.doesNotMatch(builds, /group: build-all-platforms-\$\{\{ github\.ref \}\}/);
+  assert.match(builds, /cancel-in-progress: false/);
+  const [changes, ...platforms] = builds.split('\n  build-');
+  assert.ok(changes.includes("changes:\n    if: github.event_name == 'push'"));
+  assert.match(changes, /fetch-depth: 0[\s\S]*id: classify\s+run: node scripts\/ci\/ci-changes\.mjs/);
+  assert.ok(changes.includes("skip: ${{ steps.classify.outputs.mode == 'docs-only' || steps.classify.outputs.mode == 'release-only' }}"));
+  assert.deepEqual(platforms.map((job) => job.split(':')[0]).sort(), ['android', 'ios', 'linux', 'macos', 'windows']);
+  for (const job of platforms) {
+    assert.ok(job.includes("needs: changes\n    if: ${{ !cancelled() && needs.changes.outputs.skip != 'true' }}"));
+    assert.match(job, /uses: actions\/upload-artifact@/);
   }
 });

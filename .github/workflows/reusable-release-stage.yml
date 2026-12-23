@@ -14,6 +14,9 @@ on:
       reuse_run_id:
         default: ''
         type: string
+      macos_arm_runner:
+        type: string
+        default: macos-26
       force_rebuild:
         default: false
         type: boolean
@@ -54,12 +57,13 @@ jobs:
     if: inputs.reuse_run_id == '' && startsWith(inputs.stage, 'macos-')
     uses: ./.github/workflows/reusable-build-macos.yml
     with:
+      macos_arm_runner: ${{ inputs.macos_arm_runner }}
       force_rebuild: ${{ inputs.force_rebuild }}
       source_sha: ${{ inputs.source_sha }}
       tag_name: ${{ inputs.tag_name }}
       allow_unsigned: ${{ inputs.allow_unsigned }}
       frontend_dist_artifact: frontend-dist
-      targets: ${{ inputs.stage == 'macos-arm' && '[{"target":"aarch64-apple-darwin","arch":"arm64","runner":"macos-26"}]' || '[{"target":"x86_64-apple-darwin","arch":"x64","runner":"macos-15-intel"}]' }}
+      targets: ${{ inputs.stage == 'macos-arm' && '[{"target":"aarch64-apple-darwin","arch":"arm64"}]' || '[{"target":"x86_64-apple-darwin","arch":"x64"}]' }}
     secrets: inherit
   windows:
     if: inputs.reuse_run_id == '' && inputs.stage == 'windows'

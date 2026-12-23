@@ -132,3 +132,37 @@ test('release PRs require maintainer merge and support recovery on main', () => 
   assert.match(workflow, /release-please-action@\w+\s+if: steps\.baseline\.outputs\.ready == 'true'/);
   assert.match(workflow, /skip-github-release: true/);
 });
+
+const workflow = (name) => readFileSync(join(projectRoot, '.github', 'workflows', name + '.yml'), 'utf8');
+
+test('only a manual rebuild can select the alternate macOS ARM64 runner', () => {
+  const rebuild = workflow('rebuild-release');
+  const pipeline = workflow('reusable-release-pipeline');
+  const stage = workflow('reusable-release-stage');
+  const macos = workflow('reusable-build-macos');
+  assert.doesNotMatch(workflow('release'), /macos_arm_runner/);
+  assert.match(rebuild, /macos_arm_runner:\s+description: .*\s+type: choice\s+options: \[macos-26, macos-15\]\s+default: macos-26/);
+  for (const caller of [rebuild, pipeline, stage]) {
+    assert.ok(caller.includes('macos_arm_runner: ${{ inputs.macos_arm_runner }}'));
+  }
+  for (const callee of [pipeline, stage, macos]) {
+    assert.match(callee, /macos_arm_runner:\s+type: string\s+default: macos-26/);
+  }
+  assert.match(pipeline, /stage: macos-arm\s+macos_arm_runner:/);
+  assert.doesNotMatch(pipeline.split('\n  macos-intel:\n')[1], /macos_arm_runner/);
+  assert.match(stage, /"target":"x86_64-apple-darwin","arch":"x64"/);
+  assert.ok(macos.includes("runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || inputs.macos_arm_runner == 'macos-15' && 'macos-15' || 'macos-26' }}"));
+  assert.match(workflow('build-all-platforms').split('\n  build-ios:\n')[1], /runs-on: macos-26/);
+});
+
+test('force_rebuild reaches the recovery plan and the macOS build', () => {
+  const pipeline = workflow('reusable-release-pipeline');
+  assert.ok(pipeline.includes('FORCE_REBUILD: ${{ inputs.force_rebuild }}\n        run: node scripts/ci/release-recovery.mjs plan'));
+  const arm = pipeline.split('\n  macos-arm:\n')[1].split('\n  macos-intel:\n')[0];
+  assert.ok(arm.includes('reuse_run_id: ${{ needs.plan.outputs.macos-arm }}'));
+  const macos = workflow('reusable-release-stage').split('\n  macos:\n')[1].split('\n  windows:\n')[0];
+  for (const caller of [workflow('rebuild-release'), arm, macos]) {
+    assert.ok(caller.includes('force_rebuild: ${{ inputs.force_rebuild }}'));
+  }
+  assert.ok(workflow('reusable-build-macos').includes('RELEASE_FORCE_REBUILD: ${{ inputs.force_rebuild }}'));
+});

@@ -209,6 +209,7 @@ it('ships the complete LibreOfficeKit engine on disk and keeps the Node adapter 
   const { name, prebuild } = officeEngineForTarget(closure, target);
   const entry = '@deepseek-ai/libreoffice-kit';
   expect([...closure.keys()].filter(key => key.startsWith(entry + '-'))).toEqual([name]);
+  expect(packageFilter(name, target)).toEqual(['**/*']);
   const include = builderFilter(packageFilter(name, target));
   const { Minimatch } = require('minimatch');
   const patterns = config.asarUnpack.map(pattern => new Minimatch(pattern));
@@ -259,17 +260,47 @@ it('does not copy frontend-only or build-only packages into app.asar node_module
   for (const name of ['react', 'mermaid', 'sharp']) expect(manifest.devDependencies[name], name).toBeDefined();
 });
 
-it('ships the PDF.js entry imported by the Host PDF adapter on all desktop targets', () => {
-  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
-    dependencies: Record<string, string>;
-  };
-  expect(manifest.dependencies['pdfjs-dist']).toBeDefined();
-  const entry = 'legacy/build/pdf.mjs';
+it('ships Workshop, PDF and DOCX runtime files without the CLI, browser bundles or viewers', () => {
+  const { dependencies } = require('../../package.json');
+  const packages = [
+    {
+      name: 'esbuild',
+      keep: ['lib/main.js', 'LICENSE.md'],
+      drop: ['bin/esbuild'],
+    },
+    {
+      name: 'pdf-lib',
+      keep: ['cjs/index.js', 'es/index.js', 'LICENSE.md'],
+      drop: ['dist/pdf-lib.js', 'dist/pdf-lib.esm.min.js', 'src/index.ts'],
+    },
+    {
+      name: 'pdfjs-dist',
+      keep: [
+        'legacy/build/pdf.mjs', 'legacy/build/pdf.worker.mjs', 'legacy/build/pdf.worker.min.mjs',
+        'cmaps/90ms-RKSJ-H.bcmap', 'standard_fonts/FoxitSerif.pfb', 'iccs/CGATS001Compat-v2-micro.icc',
+        'wasm/openjpeg.wasm', 'wasm/openjpeg_nowasm_fallback.js', 'wasm/qcms_bg.wasm',
+        'LICENSE', 'cmaps/LICENSE', 'standard_fonts/LICENSE_FOXIT', 'wasm/LICENSE_OPENJPEG',
+      ],
+      drop: ['build/pdf.mjs', 'build/pdf.worker.min.mjs', 'web/pdf_viewer.mjs', 'legacy/web/pdf_viewer.mjs', 'types/src/pdf.d.ts'],
+    },
+    {
+      name: 'docx',
+      keep: ['dist/index.cjs', 'dist/index.mjs', 'dist/math.cjs', 'dist/math.mjs', 'LICENSE'],
+      drop: ['dist/index.umd.cjs', 'dist/index.iife.js'],
+    },
+  ];
+  for (const { name } of packages) expect(dependencies[name], name).toBeDefined();
   for (const platform of ['mac', 'win', 'linux'] as const) {
-    const pdfjs = config[platform].files.find((set) => set.to === 'node_modules/pdfjs-dist');
-    expect(pdfjs, platform).toBeDefined();
-    expect(existsSync(join(pdfjs!.from, entry)), platform).toBe(true);
-    expect(builderFilter(pdfjs!.filter)(entry), platform).toBe(true);
+    for (const { name, keep, drop } of packages) {
+      const set = config[platform].files.find(set => set.to === `node_modules/${name}`);
+      expect(set, `${platform}: ${name}`).toBeDefined();
+      const include = builderFilter(set!.filter);
+      for (const file of ['package.json', ...keep, ...drop]) {
+        const label = `${platform}: ${name}/${file}`;
+        expect(existsSync(join(set!.from, file)), label).toBe(true);
+        expect(include(file), label).toBe(!drop.includes(file));
+      }
+    }
   }
 });
 
