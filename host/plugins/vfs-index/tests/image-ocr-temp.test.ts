@@ -15,6 +15,7 @@ let host: TestHost;
 let observedPath: string | undefined;
 let observedBytes: Buffer | undefined;
 let failOcr = false;
+let recognize: (() => string) | undefined;
 const text = '  OCR text with original whitespace\n';
 
 beforeAll(async () => {
@@ -30,7 +31,7 @@ beforeAll(async () => {
       observedPath = imagePath;
       observedBytes = fs.readFileSync(imagePath);
       if (failOcr) throw { error_type: 'LLM', message: 'engine failed', details: null };
-      return text;
+      return recognize?.() ?? text;
     } },
   } });
 }, 180_000);
@@ -70,6 +71,27 @@ it.each([
   expect(fs.existsSync(observedPath!)).toBe(false);
   expect(result.ocrText).toBe(text);
   expect(result.completed).toMatchObject({ readyModes: expect.arrayContaining(['ocr']) });
+});
+
+it('does not persist the OCR failure marker or advertise it as readable', async () => {
+  recognize = () => '  __OCR_FAILED__\n';
+  try {
+    const result = await processImage('image/gif');
+    expect(result.ocrText).toBeNull();
+    expect(result.completed).toMatchObject({ stage: 'completed_with_issues', readyModes: ['image'] });
+  } finally { recognize = undefined; }
+});
+
+it('keeps a newer recognition that arrives while the provider is running', async () => {
+  recognize = () => {
+    storage.database('vfs').run("UPDATE resources SET ocr_text = 'newer' WHERE id = (SELECT resource_id FROM files WHERE sha256 = 'ocr-image/bmp-false')");
+    return 'stale';
+  };
+  try {
+    const result = await processImage('image/bmp');
+    expect(result.ocrText).toBe('newer');
+    expect(result.completed).toMatchObject({ readyModes: ['image', 'ocr'] });
+  } finally { recognize = undefined; }
 });
 
 it('R12-05 image OCR failure removes the MIME-suffixed file without persisting text', async () => {

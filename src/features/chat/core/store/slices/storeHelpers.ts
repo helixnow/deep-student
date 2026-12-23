@@ -2,7 +2,8 @@ import i18n from 'i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import type { BlockStatus, BlockType } from '../../types/block';
-import type { GetState, SetState } from '../types';
+import { blockStartSequences } from '../../middleware/eventBridge';
+import type { ChatStoreState, GetState, SetState } from '../types';
 import {
   addToSet,
   updateMultipleBlocks,
@@ -53,6 +54,28 @@ export function deepCloneForSnapshot<T>(value: T): T {
   } catch {
     return value;
   }
+}
+
+/** Keep history and other variants in place when a sibling start arrived first. */
+export function insertBlockOrdered(
+  state: ChatStoreState, messageId: string, ids: string[], id: string, startedAt: number,
+): void {
+  if (ids.includes(id)) return;
+  const starts = blockStartSequences(state.sessionId, messageId);
+  const sequence = starts?.get(id);
+  if (starts && sequence !== undefined) {
+    const at = ids.findIndex(other => (starts.get(other) ?? -1) > sequence);
+    if (at < 0) ids.push(id);
+    else ids.splice(at, 0, id);
+    return;
+  }
+  const last = ids.at(-1);
+  if (!last || (state.blocks.get(last)?.startedAt ?? 0) <= startedAt) {
+    ids.push(id);
+    return;
+  }
+  const at = ids.findIndex(other => (state.blocks.get(other)?.startedAt ?? 0) > startedAt);
+  ids.splice(at, 0, id);
 }
 
 export function createBlockInternal(
@@ -110,32 +133,14 @@ export function createBlockInternal(
       };
     }
 
-    const blockStartedAt = block.startedAt;
-    const insertBlockOrdered = (existing: string[]): void => {
-      if (existing.includes(blockId)) return;
-      const lastBlockId = existing.length > 0 ? existing[existing.length - 1] : undefined;
-      const lastBlock = lastBlockId ? s.blocks.get(lastBlockId) : undefined;
-      if (!lastBlockId || (lastBlock?.startedAt ?? 0) <= blockStartedAt) {
-        existing.push(blockId);
-        return;
-      }
-      let insertAt = existing.length;
-      for (let i = 0; i < existing.length; i++) {
-        const b = s.blocks.get(existing[i]);
-        if (b !== undefined && (b.startedAt ?? 0) > blockStartedAt) {
-          insertAt = i;
-          break;
-        }
-      }
-      existing.splice(insertAt, 0, blockId);
-    };
+    const insert = (ids: string[]) => insertBlockOrdered(s, messageId, ids, blockId, block.startedAt);
 
     const messageUpdate = updateSingleMessage(messageId, (draft) => {
-      insertBlockOrdered(draft.blockIds);
+      insert(draft.blockIds);
       const attempt = s.continuation;
       if (attempt?.messageId === messageId && attempt.variantId) {
         const target = draft.variants?.find(v => v.id === attempt.variantId);
-        if (target) insertBlockOrdered(target.blockIds);
+        if (target) insert(target.blockIds);
       } else if (draft.variants) {
         const activeVariant = draft.activeVariantId
           ? draft.variants.find((v) => v.id === draft.activeVariantId)
@@ -149,7 +154,7 @@ export function createBlockInternal(
                 (v) => v.meta?.versioned === true && (v.status === 'streaming' || v.status === 'pending'),
               );
         if (targetVersionedVariant) {
-          insertBlockOrdered(targetVersionedVariant.blockIds);
+          insert(targetVersionedVariant.blockIds);
         }
       }
     })(s);

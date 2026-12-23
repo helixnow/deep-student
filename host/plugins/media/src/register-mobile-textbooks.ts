@@ -13,6 +13,7 @@ import { ensureVfsItemFolderPlacement, type VfsItemPlacementReceipt } from '../.
 import type { VfsIndexService } from '../../vfs-index/api.ts';
 import type { DocsService, MediaService, TextbookImportItemReceipt } from '../api.ts';
 import type { PortableMediaDeps } from './register-media-portable.ts';
+import { pdfEncryptionError } from './pdf-encryption.ts';
 import { extensionOf, toTextbook } from './textbook-record.ts';
 
 const MAX_BYTES = 50 * 1024 * 1024;
@@ -21,7 +22,7 @@ const STAGED_ID = /^dstu-staged:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-
 export function registerMobileTextbooks(
   ctx: Context,
   deps: Pick<PortableMediaDeps, 'vfsDatabase' | 'vfsRepo'>,
-  docs: Pick<DocsService, 'checkPdfEncryptionBytes' | 'extractTextFromBytes' | 'extractPagedTextFromBytes'>,
+  docs: Pick<DocsService, 'extractTextFromBytes' | 'extractPagedTextFromBytes'>,
 ): void {
   const log = ctx.logger('media.textbooks');
   const validation = (message: string) => new CommandError(AppError.validation(message));
@@ -32,7 +33,10 @@ export function registerMobileTextbooks(
     const staged = mobileLocalRuntime(ctx).vfs.takeStagedUpload(id);
     try {
       const name = staged.name();
-      if (!name || /[\/\\\x00-\x1f\x7f]/.test(name) || name.length > 255) throw validation('文件名无效');
+      if (!name || name.length > 255 || /[/\\]/.test(name)
+        || Array.from(name).some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) {
+        throw validation('文件名无效');
+      }
       if (staged.size() > MAX_BYTES) throw validation('教材文件不能超过 50 MB');
       return { name, bytes: staged.readBounded(MAX_BYTES) };
     } finally {
@@ -67,8 +71,9 @@ export function registerMobileTextbooks(
     if (extension === 'pdf') {
       const header = [0x25, 0x50, 0x44, 0x46, 0x2d];
       if (!header.every((value, i) => bytes[i] === value)) throw validation('所选文件不是有效的 PDF');
-      docs.checkPdfEncryptionBytes(bytes, name);
-      const pdf = await webPdf.open(bytes);
+      const pdf = await webPdf.open(bytes).catch(error => {
+        throw pdfEncryptionError(bytes, name, error) ?? error;
+      });
       try {
         return { pageCount: pdf.pageCount, text: null, pages: null };
       } finally {

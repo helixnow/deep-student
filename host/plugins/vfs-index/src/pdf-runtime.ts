@@ -17,9 +17,12 @@ import type { ProcessingIssue, ProcessingProgress, ProcessingStage } from '../ap
 import type { BackfillScope, PdfProgressCallbacks, PdfStageRuntime } from './pdf-service.ts';
 import { parseMediaType } from './pdf-service.ts';
 import { hasValidText, OCR_FAILED_MARKER } from './indexing-content.ts';
-import { updateResourceOcrTextIfEmpty, updateResourceOcrTextRow } from '../repository/index-content.ts';
+import { mixedPdfPages } from '../../vfs-repos/api.ts';
+import { getFileOcrPagesById, updateResourceOcrTextIfEmpty, updateResourceOcrTextRow } from '../repository/index-content.ts';
 import {
-  getPdfRuntimeFileRow, listPdfIdsMissingPreview, updateCompressedBlobHashRow, updateExtractedTextRow,
+  getPdfRuntimeFileRow, getProcessingRow, listPdfIdsMissingPreview, setProcessingProgressJson,
+  matchesOcrSource, type PdfRuntimeFileRow as PdfRuntimeFile,
+  updateCompressedBlobHashRow, updateExtractedTextRow,
   updateOcrPagesJsonRow, updatePreviewJsonOnlyRow, updatePreviewJsonRow, updateResourceOcrTextForFileRow,
 } from '../repository/pdf.ts';
 import { getBool } from '../repository/index-state.ts';
@@ -29,14 +32,17 @@ import {
 } from './pdf-ocr-merge.ts';
 import { getResourceOcrText, getUnitsByResource } from '../repository/index-units.ts';
 import { rustTrim, takeChars, utf8ByteLength } from '../../../platform/util/portable.ts';
-import { compressImagePath, imageExtensionForMime, ProcessingSlots } from './pdf-processing.ts';
 import {
-  effectivePreviewPageTarget, needsPreviewExpansion, parsePreviewJson, readPdfPreviewMaxPages,
+  compressImagePath, imageExtensionForMime, ProcessingSlots, serializeProcessingProgress, tryParseProcessingProgress,
+} from './pdf-processing.ts';
+import {
+  effectivePreviewPageTarget, knownPdfPageCount, needsPreviewExpansion, parsePreviewJson, pdfPagesWithinLimit,
+  readPdfPreviewMaxPages,
   serializePreviewJson, type PreviewJson, type PreviewPage,
 } from './pdf-preview.ts';
 import {
-  compressImage, JPEG_MIME, messageOf, PNG_MIME,
-  type PdfNativeRuntimeDeps, type PdfOcrProvider, type PdfRuntimeFile,
+  compressImage, JPEG_MIME, messageOf, PNG_MIME, readOriginalMediaBytes,
+  type PdfNativeRuntimeDeps, type PdfOcrProvider,
 } from './pdf-runtime-deps.ts';
 import { runMediaStage } from './media-stage.ts';
 import { openPdfWithEmptyPassword, readPdfText } from './pdf-text.ts';
@@ -134,20 +140,31 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     const issues: ProcessingIssue[] = [];
     const readyModes: string[] = [];
     const ocrConfig = this.deps.ocrConfig();
-    if (file.previewJson === null && (!hasValidText(file.extractedText, 1) || !file.pageCount)
+    let preview = parsePreviewJson(file.previewJson);
+    if (preview?.pages.length === 0) preview = null;
+    if (preview === null && (!hasValidText(file.extractedText, 1) || !file.pageCount)
       && atOrBefore(startStage, 'ocr_processing') && !signal.aborted) {
       await this.recoverPdfText(file, signal);
     }
-    let preview = parsePreviewJson(file.previewJson);
-    let totalPages = file.pageCount || preview?.totalPages || 0;
+    const hasText = hasValidText(file.extractedText, 1);
+    const scanned = !hasValidText(file.extractedText, ocrConfig.pdfTextThreshold);
+    let totalPages = knownPdfPageCount(file.pageCount, preview);
     const configuredMaxPages = readPdfPreviewMaxPages(this.deps.db);
-    if (preview !== null && needsPreviewExpansion(preview, totalPages, configuredMaxPages)
+    const ocrEnabled = ocrConfig.enabled && ocrConfig.ocrScannedPdf;
+    const native = !scanned && ocrConfig.pdfTextThreshold > 0
+      ? mixedPdfPages(file.extractedText, totalPages, configuredMaxPages) : undefined;
+    // A readable scan may have no eager preview. Waiting for indexing to
+    // backfill it leaves OCR and the attachment's ready modes one run behind.
+    const needsPages = preview === null
+      ? (!hasText || scanned || (native !== undefined && ocrEnabled)) && totalPages > 0 && atOrBefore(startStage, 'ocr_processing')
+      : needsPreviewExpansion(preview, totalPages, configuredMaxPages);
+    if (needsPages
       && !signal.aborted && this.deps.pdfium() !== undefined && this.deps.nativeImage() !== undefined) {
       try {
         const expanded = await this.expandFilePreviewDeduped(file, preview, signal, callbacks, readyModes);
         if (expanded !== null) {
           preview = expanded;
-          totalPages = file.pageCount || preview.totalPages || totalPages;
+          totalPages = preview.totalPages;
         }
       } catch (error) {
         if (signal.aborted) return { readyModes };
@@ -156,10 +173,35 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
         );
       }
     }
-    const hasText = hasValidText(file.extractedText, 1);
-    const scanned = !hasValidText(file.extractedText, ocrConfig.pdfTextThreshold);
     const existingOcrMap = parseStoredOcrPagesMap(file.ocrPagesJson, preview?.pages);
+    const workPages = pdfPagesWithinLimit(preview?.pages ?? [], configuredMaxPages);
+    const mixed = native !== undefined && native.length === Number(totalPages);
+    const needsOcr = scanned || (mixed && ocrEnabled);
     let hasValidOcr = hasAnyNonEmptyOcrPage(existingOcrMap.values());
+
+    if (mixed && !ocrEnabled && atOrBefore(startStage, 'ocr_processing')) {
+      const missing = native.filter((page, index) => !page.trim() && (!configuredMaxPages || index < configuredMaxPages)
+        && !existingOcrMap.has(ocrPageKey(index))).length;
+      if (missing) issues.push({
+        stage: 'ocr_processing',
+        message: `还有 ${missing} 页没有文本层且未识别，已保留现有文字。可在设置中启用扫描版 PDF 自动 OCR 后重试`,
+        retriable: true,
+      });
+    }
+
+    // A short text layer or an earlier OCR page remains usable even if the
+    // preview is gone. Keep retry available for the missing scanned pages.
+    if (needsOcr && (preview
+      ? needsPages && needsPreviewExpansion(preview, totalPages, configuredMaxPages)
+      : atOrBefore(startStage, 'ocr_processing') && (hasValidOcr || hasText))) {
+      issues.push({
+        stage: 'page_rendering',
+        message: preview
+          ? '部分 PDF 页面未能渲染，已保留可用页面。请检查原文件后重试。'
+          : 'PDF 页面未能渲染，已保留现有文字。可重试以补充识别。',
+        retriable: true,
+      });
+    }
 
     if (hasText) readyModes.push('text');
     if (hasValidOcr) readyModes.push('ocr');
@@ -167,7 +209,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     // Stage 2.5: page compression happens before OCR and gates `image`.
     if (preview?.pages.length) {
       try {
-        const needsCompression = this.pagesNeedCompression(preview);
+        const needsCompression = this.pagesNeedCompression(workPages);
         if (needsCompression && !signal.aborted) {
           callbacks.status('page_compression');
           const started: ProcessingProgress = {
@@ -176,8 +218,11 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
           };
           callbacks.status('page_compression', started);
           this.emit(callbacks, 'page_compression', started);
-          await this.compressPreviewPages(file, preview, signal, callbacks, readyModes);
-          file.previewJson = serializePreviewJson(preview);
+          await this.compressPreviewPages(file, workPages, signal, callbacks, readyModes);
+          if (!signal.aborted) {
+            file.previewJson = serializePreviewJson(preview);
+            updatePreviewJsonOnlyRow(this.deps.db, file.id, file.previewJson);
+          }
         }
       } catch (error) {
         if (signal.aborted) return { readyModes };
@@ -187,30 +232,33 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     }
 
     // Stage 3: OCR for scanned PDFs (full or incremental for newly expanded pages).
-    if (atOrBefore(startStage, 'ocr_processing') && preview?.pages.length && scanned && !signal.aborted) {
-      const missing = findMissingOcrPages(preview.pages, existingOcrMap);
-      if (!ocrConfig.enabled || !ocrConfig.ocrScannedPdf) {
-        if (!hasValidOcr && missing.length > 0) {
+    if (atOrBefore(startStage, 'ocr_processing') && preview?.pages.length && needsOcr && !signal.aborted) {
+      const missing = findMissingOcrPages(workPages, existingOcrMap, native);
+      if (!ocrEnabled) {
+        if (missing.length > 0) {
           issues.push({
             stage: 'ocr_processing',
-            message: hasText
-              ? '该 PDF 的文本少于识别阈值，目前仅可检索已提取的文字。可在设置中启用扫描版 PDF 自动 OCR 后重试'
-              : '该 PDF 缺少文本层且自动 OCR 未启用，内容无法被检索。请在 设置 → OCR 中启用扫描版 PDF OCR（并配置多模态/OCR 模型）后重试',
+            message: hasValidOcr
+              ? `还有 ${missing.length} 页未识别，已保留现有文字。可在设置中启用扫描版 PDF 自动 OCR 后重试`
+              : hasText
+                ? '该 PDF 的文本少于识别阈值，目前仅可检索已提取的文字。可在设置中启用扫描版 PDF 自动 OCR 后重试'
+                : '该 PDF 缺少文本层且自动 OCR 未启用，内容无法被检索。请在 设置 → OCR 中启用扫描版 PDF OCR（并配置多模态/OCR 模型）后重试',
             retriable: true,
           });
         }
       } else if (missing.length > 0) {
-        const cached = preview.pages.length - missing.length;
+        const cached = workPages.length - missing.length;
         callbacks.status('ocr_processing');
         this.emit(callbacks, 'ocr_processing', {
-          stage: 'ocr_processing', currentPage: cached, totalPages, percent: 20 + (cached / preview.pages.length) * 55,
+          stage: 'ocr_processing', currentPage: cached, totalPages, percent: 20 + (cached / workPages.length) * 55,
           readyModes: [...readyModes], mediaType: 'pdf',
         });
         try {
           const result = await this.ocrPdfPages(
-            file, preview, existingOcrMap, missing, signal, callbacks, readyModes,
+            file, preview, existingOcrMap, missing, workPages.length, signal, callbacks, readyModes,
           );
           hasValidOcr = result.usable;
+          if (!hasValidOcr && readyModes.includes('ocr')) readyModes.splice(readyModes.indexOf('ocr'), 1);
           if (result.failed > 0) {
             issues.push({
               stage: 'ocr_processing',
@@ -251,7 +299,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
 
   private async recoverPdfText(file: PdfRuntimeFile, signal: AbortSignal): Promise<void> {
     try {
-      const bytes = await readBlob(this.deps, file.blobHash);
+      const bytes = await readMediaBytes(this.deps, file);
       if (bytes === null || signal.aborted) return;
       const result = await readPdfText(bytes, this.deps.pdfium(), this.deps.logger, signal);
       if (signal.aborted || result.pageCount === 0) return;
@@ -277,20 +325,12 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     options?: { notify?: boolean },
   ): Promise<boolean> {
     const file = getPdfRuntimeFileRow(this.deps.db, fileId);
-    if (file === null || file.blobHash === null) return false;
+    if (file === null) return false;
     if (this.deps.pdfium() === undefined || this.deps.nativeImage() === undefined) return false;
     const notify = options?.notify !== false;
     const preview = parsePreviewJson(file.previewJson);
-    if (preview === null) {
-      const rendered = await this.expandFilePreviewDeduped(file, null, signal);
-      if (notify && rendered !== null && file.resourceId !== null) {
-        this.deps.onPreviewExpanded?.(file.resourceId);
-      }
-      return rendered !== null;
-    }
-    const totalPages = file.pageCount || preview.totalPages || 0;
-    const configuredMaxPages = readPdfPreviewMaxPages(this.deps.db);
-    if (!needsPreviewExpansion(preview, totalPages, configuredMaxPages)) return false;
+    if (preview && !needsPreviewExpansion(preview, knownPdfPageCount(file.pageCount, preview),
+      readPdfPreviewMaxPages(this.deps.db))) return false;
     const expanded = await this.expandFilePreviewDeduped(file, preview, signal);
     if (notify && expanded !== null && file.resourceId !== null) {
       this.deps.onPreviewExpanded?.(file.resourceId);
@@ -320,10 +360,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     const release = (): void => {
       if (this.expandingFiles.get(file.id) === task) this.expandingFiles.delete(file.id);
     };
-    const task = (existing === null
-      ? this.renderPreview(file, signal)
-      : this.expandTruncatedPreviewForFile(file, existing, signal, callbacks, readyModes)
-    ).finally(() => {
+    const task = this.renderPreview(file, existing, signal, callbacks, readyModes).finally(() => {
       signal.removeEventListener('abort', release);
       release();
     });
@@ -332,18 +369,18 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     return task;
   }
 
-  private async expandTruncatedPreviewForFile(
+  private async renderPreview(
     file: PdfRuntimeFile,
-    existing: PreviewJson,
+    existing: PreviewJson | null,
     signal: AbortSignal,
     callbacks?: PdfProgressCallbacks,
     readyModes?: readonly string[],
   ): Promise<PreviewJson | null> {
     const repos = this.deps.repositories();
     if (repos === undefined) throw new Error('L11 vfsRepo service is not available');
-    const bytes = await readBlob(this.deps, file.blobHash);
+    const bytes = await readMediaBytes(this.deps, file);
     if (bytes === null) {
-      this.deps.logger?.warn(`[PdfProcessingService] Blob not found for PDF file ${file.id}: ${file.blobHash}`);
+      this.deps.logger?.warn(`[PdfProcessingService] Source content not found for PDF file ${file.id}`);
       return null;
     }
     if (signal.aborted) return null;
@@ -352,39 +389,53 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     try {
       const totalPages = document.pageCount;
       const renderedCount = effectivePreviewPageTarget(totalPages, configuredMaxPages);
-      if (renderedCount <= existing.pages.length) return null;
-      const existingByIndex = new Map<number, PreviewPage>();
-      for (const page of existing.pages) {
+      const cachedPages = existing?.pages ?? [];
+      if (renderedCount === 0) return null;
+      // A lower limit restricts rendering, but does not invalidate previously cached pages.
+      const pagesByIndex = new Map<number, PreviewPage>();
+      for (const page of cachedPages) {
         const idx = typeof page.pageIndex === 'bigint' ? Number(page.pageIndex) : page.pageIndex;
-        if (Number.isSafeInteger(idx) && idx >= 0 && idx < renderedCount) {
-          existingByIndex.set(idx, page);
+        if (Number.isSafeInteger(idx) && idx >= 0 && idx < totalPages) {
+          pagesByIndex.set(idx, page);
         }
       }
       const image = this.deps.nativeImage();
       if (image === undefined) throw new Error('F7 nativeImage service is not available');
-      const pages: PreviewPage[] = [];
+      // Use the upload JPEG format during active processing so a missing
+      // preview does not require a second compression pass over the entire PDF.
+      // Standalone backfill still creates lossless originals for later processing.
+      const compress = existing !== null || callbacks !== undefined;
+      const mimeType = compress ? JPEG_MIME : PNG_MIME;
+      const extension = compress ? 'jpg' : 'png';
+      const previousCount = pagesByIndex.size;
+      let failedPage = false;
       for (let index = 0; index < renderedCount; index += 1) {
         if (signal.aborted) return null;
-        const cached = existingByIndex.get(index);
-        if (cached !== undefined) {
-          pages.push(cached);
+        if (pagesByIndex.has(index)) continue;
+        let rendered;
+        try {
+          const page = await document.page(index);
+          const { width, height } = fitPage(page.width, page.height);
+          rendered = await page.render({ width, height, annotations: false });
+        } catch (error) {
+          if (signal.aborted) return null;
+          failedPage = true;
+          this.deps.logger?.warn(`[PdfProcessingService] Failed to render ${file.id} page ${index + 1}: ${messageOf(error)}`);
           continue;
         }
-        const page = await document.page(index);
-        const { width, height } = fitPage(page.width, page.height);
-        const rendered = await page.render({ width, height, annotations: false });
-        const jpeg = await image.encode(rendered, { format: 'jpeg', quality: 75 });
         if (signal.aborted) return null;
-        const storedPath = await repos.blobs.persistBlob(this.deps.db, this.deps.blobsDir, jpeg, 'jpg');
+        const encoded = await image.encode(rendered, compress ? { format: 'jpeg', quality: 75 } : { format: 'png' });
         if (signal.aborted) return null;
-        const blob = repos.blobs.storeBlob(this.deps.db, this.deps.blobsDir, jpeg, JPEG_MIME, 'jpg', storedPath);
-        pages.push({
+        const storedPath = await repos.blobs.persistBlob(this.deps.db, this.deps.blobsDir, encoded, extension);
+        if (signal.aborted) return null;
+        const blob = repos.blobs.storeBlob(this.deps.db, this.deps.blobsDir, encoded, mimeType, extension, storedPath);
+        pagesByIndex.set(index, {
           pageIndex: index,
           blobHash: blob.hash,
-          compressedBlobHash: blob.hash,
+          ...(compress ? { compressedBlobHash: blob.hash } : {}),
           width: rendered.width,
           height: rendered.height,
-          mimeType: JPEG_MIME,
+          mimeType,
         });
         if (callbacks !== undefined) {
           this.emit(callbacks, 'page_rendering', {
@@ -397,13 +448,14 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
           });
         }
       }
-      if (signal.aborted) return null;
+      if (signal.aborted || (failedPage && pagesByIndex.size === previousCount)) return null;
+      const pages = [...pagesByIndex.values()].sort((a, b) => Number(a.pageIndex) - Number(b.pageIndex));
       const expanded: PreviewJson = {
         pages,
-        renderDpi: existing.renderDpi || PREVIEW_RENDER_DPI,
+        renderDpi: existing?.renderDpi || PREVIEW_RENDER_DPI,
         totalPages,
         renderedAt: this.nowIso(),
-        isTruncated: totalPages > renderedCount,
+        isTruncated: totalPages > pages.length,
         maxRenderedPages: configuredMaxPages > 0 ? configuredMaxPages : renderedCount,
       };
       const serialized = serializePreviewJson(expanded);
@@ -411,7 +463,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
       file.pageCount = totalPages;
       file.previewJson = serialized;
       this.deps.logger?.info(
-        `[PdfProcessingService] Expanded PDF preview for ${file.id}: ${existing.pages.length} -> ${pages.length}/${totalPages} pages`,
+        `[PdfProcessingService] Expanded PDF preview for ${file.id}: ${cachedPages.length} -> ${pages.length}/${totalPages} pages`,
       );
       return expanded;
     } finally {
@@ -419,62 +471,9 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     }
   }
 
-  private async renderPreview(file: PdfRuntimeFile, signal: AbortSignal): Promise<PreviewJson | null> {
+  private pagesNeedCompression(pages: readonly PreviewPage[]): boolean {
     const repos = this.deps.repositories();
-    if (repos === undefined) throw new Error('L11 vfsRepo service is not available');
-    const bytes = await readBlob(this.deps, file.blobHash);
-    if (bytes === null) {
-      this.deps.logger?.warn(`[PdfProcessingService] Blob not found for PDF file ${file.id}: ${file.blobHash}`);
-      return null;
-    }
-    if (signal.aborted) return null;
-    const configuredMaxPages = readPdfPreviewMaxPages(this.deps.db);
-    const document = await openPdfWithEmptyPassword(bytes, this.deps.pdfium());
-    try {
-      const totalPages = document.pageCount;
-      const renderedCount = effectivePreviewPageTarget(totalPages, configuredMaxPages);
-      const pages: PreviewPage[] = [];
-      for (let index = 0; index < renderedCount; index += 1) {
-        if (signal.aborted) return null;
-        const page = await document.page(index);
-        const { width, height } = fitPage(page.width, page.height);
-        const rendered = await page.render({ width, height, annotations: false });
-        const image = this.deps.nativeImage();
-        if (image === undefined) throw new Error('F7 nativeImage service is not available');
-        const png = await image.encode(rendered, { format: 'png' });
-        if (signal.aborted) return null;
-        const path = await repos.blobs.persistBlob(this.deps.db, this.deps.blobsDir, png, 'png');
-        if (signal.aborted) return null;
-        const blob = repos.blobs.storeBlob(this.deps.db, this.deps.blobsDir, png, PNG_MIME, 'png', path);
-        pages.push({
-          pageIndex: index,
-          blobHash: blob.hash,
-          width: rendered.width,
-          height: rendered.height,
-          mimeType: PNG_MIME,
-        });
-      }
-      const preview: PreviewJson = {
-        pages,
-        renderDpi: PREVIEW_RENDER_DPI,
-        totalPages,
-        renderedAt: this.nowIso(),
-        isTruncated: totalPages > renderedCount,
-        maxRenderedPages: configuredMaxPages > 0 ? configuredMaxPages : renderedCount,
-      };
-      updatePreviewJsonRow(this.deps.db, file.id, serializePreviewJson(preview), totalPages);
-      file.pageCount = totalPages;
-      file.previewJson = serializePreviewJson(preview);
-      return preview;
-    } finally {
-      await document.close();
-    }
-  }
-
-  private pagesNeedCompression(preview: PreviewJson): boolean {
-    const repos = this.deps.repositories();
-    if (preview.pages.length === 0) return false;
-    for (const page of preview.pages) {
+    for (const page of pages) {
       const hash = page.compressedBlobHash;
       if (hash === undefined || rustTrim(hash) === '') return true;
       if (repos !== undefined
@@ -487,15 +486,15 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
 
   private async compressPreviewPages(
     file: PdfRuntimeFile,
-    preview: PreviewJson,
+    pages: readonly PreviewPage[],
     signal: AbortSignal,
     callbacks: PdfProgressCallbacks,
     readyModes: string[],
   ): Promise<void> {
     const repos = this.deps.repositories();
     if (repos === undefined) throw new Error('L11 vfsRepo service is not available');
-    const total = preview.pages.length;
-    for (const [index, page] of preview.pages.entries()) {
+    const total = pages.length;
+    for (const [index, page] of pages.entries()) {
       if (signal.aborted) return;
       const staleHash = page.compressedBlobHash;
       if (staleHash !== undefined && rustTrim(staleHash) !== ''
@@ -551,7 +550,6 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
         percent, readyModes: [...readyModes], mediaType: 'pdf',
       });
     }
-    if (!signal.aborted) updatePreviewJsonOnlyRow(this.deps.db, file.id, serializePreviewJson(preview));
   }
 
   private async ocrPdfPages(
@@ -559,6 +557,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     preview: PreviewJson,
     existingOcrMap: ReadonlyMap<string, StoredOcrPage>,
     pagesToOcr: readonly PreviewPage[],
+    total: number,
     signal: AbortSignal,
     callbacks: PdfProgressCallbacks,
     readyModes: string[],
@@ -569,9 +568,34 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     }
     const repos = this.deps.repositories();
     if (repos === undefined) throw new Error('L11 vfsRepo service is not available');
-    const total = preview.pages.length;
-    const totalPages = file.pageCount || preview.totalPages;
+    const totalPages = knownPdfPageCount(file.pageCount, preview);
     const mergedMap = new Map<string, StoredOcrPage>(existingOcrMap);
+    const readPage = async (page: PreviewPage): Promise<Uint8Array> => {
+      const path = repos.blobs.getBlobPath(this.deps.db, this.deps.blobsDir, page.blobHash);
+      if (path === null) throw new Error('Page image unavailable');
+      const bytes = await this.deps.files().readBytes(path);
+      if (!bytes.length) throw new Error('Page image is empty');
+      return bytes;
+    };
+    // Inspect the cache only after an actual read fails. Concurrent OCR workers
+    // share one repair and reuse all other pages from the original preview.
+    let repair: Promise<PreviewJson | null> | undefined;
+    const rebuildMissing = async (failedPage: PreviewPage) => {
+      if (!this.deps.pdfium() || !this.deps.nativeImage()) return null;
+      const maxPages = readPdfPreviewMaxPages(this.deps.db);
+      const pages: PreviewPage[] = [];
+      for (const cached of preview.pages) {
+        if (signal.aborted) return null;
+        if (maxPages > 0 && cached.pageIndex >= maxPages) {
+          pages.push(cached);
+          continue;
+        }
+        if (cached.blobHash === failedPage.blobHash) continue;
+        const path = repos.blobs.getBlobPath(this.deps.db, this.deps.blobsDir, cached.blobHash);
+        if (path !== null && await this.deps.files().exists(path)) pages.push(cached);
+      }
+      return this.expandFilePreviewDeduped(file, { ...preview, pages }, signal);
+    };
     let failed = 0;
     let completed = total - pagesToOcr.length;
     let cursor = 0;
@@ -580,11 +604,19 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
         if (signal.aborted) return;
         const index = cursor;
         cursor += 1;
-        const page = pagesToOcr[index]!;
+        let page = pagesToOcr[index]!;
         try {
-          const blobPath = repos.blobs.getBlobPath(this.deps.db, this.deps.blobsDir, page.blobHash);
-          if (blobPath === null) throw new Error('Page image unavailable');
-          const bytes = await this.deps.files().readBytes(blobPath);
+          let bytes: Uint8Array;
+          try { bytes = await readPage(page); }
+          catch (error) {
+            if (signal.aborted) return;
+            repair ??= rebuildMissing(page);
+            const restored = (await repair)?.pages.find(item => item.pageIndex === page.pageIndex);
+            if (!restored || signal.aborted) throw error;
+            page = restored;
+            bytes = await readPage(page);
+          }
+          if (signal.aborted) return;
           const mime = page.mimeType === JPEG_MIME ? JPEG_MIME : PNG_MIME;
           const pageText = await this.ocrWithRetry(provider, dataUrl(bytes, mime), bytes, page.pageIndex, signal);
           if (signal.aborted) return;
@@ -617,7 +649,18 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     const saveInterrupted = (): void => {
       if (mergedMap.size === existingOcrMap.size) return;
       try {
+        if (!matchesOcrSource(this.deps.db, file) || getFileOcrPagesById(this.deps.db, file.id) !== file.ocrPagesJson) return;
         this.savePdfOcr(file, totalPages, sortStoredOcrPages(mergedMap.values()), existingOcrMap.size > 0);
+        // cancel() persists its status before aborting. Only advertise text
+        // after the partial cache is durable, without resuming a paused job.
+        if (!hasAnyNonEmptyOcrPage(mergedMap.values())) return;
+        const row = getProcessingRow(this.deps.db, file.id);
+        if (row?.status !== 'cancelled' || !row.progressJson) return;
+        const progress = tryParseProcessingProgress(row.progressJson);
+        if (progress?.stage === 'cancelled' && !progress.readyModes.includes('ocr')) {
+          progress.readyModes.push('ocr');
+          setProcessingProgressJson(this.deps.db, file.id, serializeProcessingProgress(progress));
+        }
       } catch (error) {
         this.deps.logger?.warn(`[PdfProcessingService] Failed to save interrupted OCR for ${file.id}: ${messageOf(error)}`);
       }
@@ -631,27 +674,31 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
       signal.removeEventListener('abort', saveInterrupted);
     }
     if (signal.aborted) return { usable: false, failed: 0 };
+    // A manual edit or a concurrent recovery owns the newer cache. Keep its
+    // actual ready state without replacing even an intentionally blank page.
+    if (!matchesOcrSource(this.deps.db, file)) return { usable: false, failed: 0 };
+    const latest = getFileOcrPagesById(this.deps.db, file.id);
+    if (latest !== file.ocrPagesJson) {
+      const pages = parseStoredOcrPagesMap(latest, preview.pages);
+      return { usable: hasAnyNonEmptyOcrPage(pages.values()), failed: 0 };
+    }
     // A failed retry must not normalize or replace the original cached data.
     if (failed === pagesToOcr.length) {
       return { usable: hasAnyNonEmptyOcrPage(existingOcrMap.values()), failed };
     }
 
     const mergedPages = sortStoredOcrPages(mergedMap.values());
-    const succeededPagesCount = Math.max(0, total - failed);
-    const successRate = total === 0 ? 0 : succeededPagesCount / total;
-    const usable = hasAnyNonEmptyOcrPage(mergedPages) && successRate >= 0.5;
+    // Partial failures are reported separately. A readable page remains
+    // selectable even if most of the other pages are still missing.
+    const usable = hasAnyNonEmptyOcrPage(mergedPages);
     this.savePdfOcr(file, totalPages, mergedPages, existingOcrMap.size > 0);
     if (usable) {
       if (!readyModes.includes('ocr')) readyModes.push('ocr');
       if (failed > 0) {
         this.deps.logger?.info(
-          `[PdfProcessingService] OCR partially succeeded for file ${file.id}: ${succeededPagesCount}/${total} pages OK`,
+          `[PdfProcessingService] OCR partially succeeded for file ${file.id}: ${failed} pages failed`,
         );
       }
-    } else {
-      this.deps.logger?.warn(
-        `[PdfProcessingService] OCR mostly failed for file ${file.id}: ${failed}/${total} pages failed`,
-      );
     }
     return { usable, failed };
   }
@@ -711,7 +758,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     const issues: ProcessingIssue[] = [];
     const readyModes: string[] = ['image'];
     const ocrConfig = this.deps.ocrConfig();
-    let hasOcr = this.resourceOcrText(file.resourceId) !== null;
+    const hasOcr = file.resourceId !== null && getResourceOcrText(this.deps.db, file.resourceId) !== null;
 
     if (hasOcr) readyModes.push('ocr');
 
@@ -746,7 +793,6 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
       try {
         const text = await ocrImageFile(this.deps, file, signal);
         if (text !== null && rustTrim(text) !== '') {
-          hasOcr = true;
           if (!readyModes.includes('ocr')) readyModes.push('ocr');
         }
       } catch (error) {
@@ -769,12 +815,6 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     };
   }
 
-  private resourceOcrText(resourceId: string | null): string | null {
-    if (resourceId === null) return null;
-    const text = getResourceOcrText(this.deps.db, resourceId);
-    return text !== null && rustTrim(text) !== OCR_FAILED_MARKER ? text : null;
-  }
-
   // ---------------------------------------------------------------- vector
 
   /** `stage_vector_indexing` (3309-3595); the caller already wrote `VectorIndexing`. */
@@ -785,6 +825,7 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
     issues: ProcessingIssue[],
     mediaType: 'pdf' | 'image',
   ): Promise<void> {
+    if (!matchesOcrSource(this.deps.db, file)) return;
     if (!getBool(this.deps.db, 'indexing.enabled', true)) {
       this.deps.logger?.info(`[PdfProcessingService] Automatic vector indexing disabled for file: ${file.id}`);
       return;
@@ -859,13 +900,13 @@ export class NativePdfStageRuntime implements PdfStageRuntime {
       if (file === null) continue;
       try {
         let updated: PreviewJson | null = null;
-        if (file.previewJson === null) {
+        const parsed = parsePreviewJson(file.previewJson);
+        if (parsed === null) {
           updated = await this.expandFilePreviewDeduped(file, null, signal);
         } else {
-          const parsed = parsePreviewJson(file.previewJson);
-          const totalPages = file.pageCount || parsed?.totalPages || 0;
+          const totalPages = knownPdfPageCount(file.pageCount, parsed);
           const configuredMaxPages = readPdfPreviewMaxPages(this.deps.db);
-          if (parsed !== null && needsPreviewExpansion(parsed, totalPages, configuredMaxPages)) {
+          if (needsPreviewExpansion(parsed, totalPages, configuredMaxPages)) {
             updated = await this.expandFilePreviewDeduped(file, parsed, signal);
           }
         }
@@ -978,8 +1019,8 @@ async function ocrImageFile(deps: PdfNativeRuntimeDeps, file: PdfRuntimeFile, si
   if (provider === undefined || !(await provider.available())) {
     throw new Error('OCR 模型未配置或不可用');
   }
-  const bytes = await readBlob(deps, file.blobHash);
-  if (bytes === null) throw new Error(`Blob not found: ${file.blobHash}`);
+  const bytes = await readMediaBytes(deps, file);
+  if (bytes === null) throw new Error(`Image content not found: ${file.id}`);
   const mime = file.mimeType ?? PNG_MIME;
   if (signal.aborted) return '';
   deps.logger?.info(`[OCR_DIAG] stage_image_ocr_with_base64 START: file_id=${file.id}, mime_type=${mime}, base64_len=${4 * Math.ceil(bytes.length / 3)}`);
@@ -1012,6 +1053,12 @@ async function ocrImageFile(deps: PdfNativeRuntimeDeps, file: PdfRuntimeFile, si
     if (directory !== undefined) await files.rm(directory, { recursive: true, force: true }).catch(() => undefined);
   }
   if (signal.aborted) return '';
+  // Recognition runs outside the DB. A new file binding or a newer cache
+  // can arrive while the provider is still processing the original bytes.
+  if (!matchesOcrSource(deps.db, file)) return null;
+  const cached = file.resourceId === null ? null : getResourceOcrText(deps.db, file.resourceId);
+  if (cached !== null) return cached;
+  if (rustTrim(ocrText) === OCR_FAILED_MARKER) throw new Error('图片文字识别失败，可重试');
   deps.logger?.info(`[OCR_DIAG] OCR API returned for file_id=${file.id}: text_len=${utf8ByteLength(ocrText)}, preview="${takeChars(ocrText, 100)}"`);
   if (rustTrim(ocrText) === '') {
     deps.logger?.warn(
@@ -1028,13 +1075,8 @@ async function ocrImageFile(deps: PdfNativeRuntimeDeps, file: PdfRuntimeFile, si
   return ocrText;
 }
 
-async function readBlob(deps: PdfNativeRuntimeDeps, blobHash: string | null): Promise<Uint8Array | null> {
-  if (blobHash === null) return null;
-  const repos = deps.repositories();
-  if (repos === undefined) throw new Error('L11 vfsRepo service is not available');
-  const filePath = repos.blobs.getBlobPath(deps.db, deps.blobsDir, blobHash);
-  if (filePath === null) return null;
-  return deps.files().readBytes(filePath);
+function readMediaBytes(deps: PdfNativeRuntimeDeps, file: PdfRuntimeFile): Promise<Uint8Array | null> {
+  return readOriginalMediaBytes(deps.db, deps.blobsDir, deps.repositories(), file, path => deps.files().readBytes(path));
 }
 
 function fitPage(pageWidth: number, pageHeight: number): { width: number; height: number } {

@@ -22,6 +22,7 @@ import { extractDocxWithImagesUnchecked, type DocxTextWithImages } from './docx-
 import { extractJsonText, extractXmlText } from './text-formats.ts';
 import { DISPLAY_PREFIX, ParsingError } from './document-errors.ts';
 import * as guards from './document-guards.ts';
+import { pdfEncryptionError } from './pdf-encryption.ts';
 import { MAX_DOCUMENT_SIZE } from './document-guards.ts';
 import { extractEpubPagesFromBytes as extractEpubPages } from './document-epub.ts';
 import { xmlTokens } from './document-xml.ts';
@@ -244,7 +245,7 @@ export class DocumentParser {
 
   /** ★ M-1：检查 PDF 是否加密：头部 4KB、尾部 4KB、大文件中间 8KB 的 `/Encrypt` 标记。 */
   checkPdfEncryption(bytes: Uint8Array, fileName: string): void {
-    guards.checkPdfEncryption(bytes, fileName);
+    guards.checkPdfEncryption(bytes, fileName, true);
   }
 
   /** 从路径检查 PDF 加密（读取前先检查大小）。 */
@@ -309,30 +310,30 @@ export class DocumentParser {
   }
 
   /** `pdfium_utils::extract_text_from_pdf_*`（:127/:147）：加载失败 → `PDF文档加载失败: …`。 */
-  private async pdfText(bytes: Uint8Array): Promise<string> {
+  private async pdfText(bytes: Uint8Array, fileName: string): Promise<string> {
     const engine = this.#pdfium();
     if (engine === undefined) {
       // `load_pdfium()` 失败同样映射为 PdfParsingError。
       throw new ParsingError('PdfParsingError', 'Pdfium 未加载：宿主未提供 nativePdfium');
     }
+    // Native readers trim each page. Trimming the joined document would drop
+    // form feeds for scanned covers and shift subsequent physical page numbers.
     try { return await engine.extractText(bytes); }
     catch (error) {
-      throw new ParsingError('PdfParsingError', `PDF文档加载失败: ${pdfiumErrorDebug(error)}`);
+      throw pdfEncryptionError(bytes, fileName, error)
+        ?? new ParsingError('PdfParsingError', `PDF文档加载失败: ${pdfiumErrorDebug(error)}`);
     }
   }
 
-  /** `extract_pdf_from_path`（:2325）：metadata 大小 → 加密检查（读文件）→ 提取 → trim。 */
+  /** 保留路径导入的原文件名，用于加载失败时的提示。 */
   private async extractPdfFromPath(filePath: string, fileName: string): Promise<string> {
-    guards.checkFileSize(await this.statSize(filePath));
     const bytes = await this.readFileSafely(filePath);
-    this.checkPdfEncryption(bytes, fileName);
-    return rustTrim(await this.pdfText(bytes));
+    return this.pdfText(bytes, fileName);
   }
 
-  /** `extract_pdf_from_bytes`（:2352）：加密检查（固定名 document.pdf）→ 提取 → trim。 */
+  /** 字节导入沿用固定名 document.pdf。 */
   private async extractPdfFromBytes(bytes: Uint8Array): Promise<string> {
-    this.checkPdfEncryption(bytes, 'document.pdf');
-    return rustTrim(await this.pdfText(bytes));
+    return this.pdfText(bytes, 'document.pdf');
   }
 
   /** `extract_csv_from_bytes`（:4035）：F7 `nativeOfficeText.extractCsv`（大小检查在前）。 */

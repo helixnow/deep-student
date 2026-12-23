@@ -7,6 +7,7 @@
  * `AttachmentConfig`. Thread semantics: Rust runs the body in
  * `spawn_blocking`; here it runs on the host event loop (same gap as R13-02).
  */
+import { repairReusedUploadMime, resolveUploadMimeType } from './upload-mime.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import { CommandError } from '../../../kernel/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
@@ -45,6 +46,36 @@ export interface UploadAttachmentDeps {
   log: Context['logger'];
   /** Overridable only to bind the owner's export; defaults to L11 `mediaKind`. */
   mediaKind?: MediaKindFn;
+}
+
+/** A complete first page alone cannot establish that every page is still indexed.
+ * Whole-document text (including legacy PDFs) may legitimately use only one unit. */
+export async function recoverReusedUploadUnits(
+  deps: Pick<UploadAttachmentDeps, 'conn' | 'repos' | 'unitBuilder'>,
+  file: Pick<vfsReposApi.VfsFile, 'id' | 'resourceId' | 'pageCount' | 'extractedText' | 'previewJson' | 'ocrPagesJson'>,
+  isPdf: boolean,
+): Promise<void> {
+  const { resourceId, extractedText } = file;
+  if (!resourceId || !deps.unitBuilder.syncResourceUnitsForResourceAsync) return;
+  const conn = deps.conn();
+  const count = isPdf ? vfsReposApi.storedPdfPageCount(file.pageCount, file.previewJson) ?? 1 : 1;
+  const { embeddingUnits } = deps.repos;
+  if (embeddingUnits.coversUnitRange(conn, resourceId, count)) return;
+  const state = deps.repos.indexStates.getIndexState(conn, resourceId)?.state;
+  if (state === 'disabled' || state === 'indexing') return;
+  if (count > 1 && embeddingUnits.coversUnitRange(conn, resourceId, 1)
+    && extractedText?.split('\f').length !== count) {
+    // Only inspect the larger payloads on an apparent gap. The attachment
+    // response omits OCR, so look at the original file before deciding.
+    const ocr = file.ocrPagesJson ?? deps.repos.files.getFile(conn, file.id)?.ocrPagesJson;
+    if (!ocr || !vfsReposApi.parseOcrPagesJson(ocr).slice(0, count).some(Boolean)) {
+      if (extractedText?.trim() || !file.previewJson) return;
+      let pages: unknown;
+      try { pages = JSON.parse(file.previewJson)?.pages; } catch { return; }
+      if (!vfsReposApi.previewImagesByPage(pages, count).some(Boolean)) return;
+    }
+  }
+  await deps.unitBuilder.syncResourceUnitsForResourceAsync(resourceId);
 }
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -119,7 +150,7 @@ function* stagedChunks(staged: StagedFile): Generator<Uint8Array> {
 }
 
 export async function uploadAttachmentCommand(deps: UploadAttachmentDeps, params: VfsUploadAttachmentParamsExt) {
-  try { return await uploadAttachment(deps, params); }
+  try { return await uploadAttachment(deps, { ...params, mimeType: resolveUploadMimeType(params.name, params.mimeType) }); }
   catch (error) { throw error instanceof CommandError ? error : new CommandError(message(error)); }
 }
 
@@ -181,27 +212,40 @@ async function uploadAttachment(deps: UploadAttachmentDeps, params: VfsUploadAtt
     result.isNew ? 'uploaded' : 'reused', result.sourceId,
     result.resourceHash.slice(0, Math.min(16, result.resourceHash.length)), `Some(${JSON.stringify(targetFolderId)})`);
 
-  const attachment = result.attachment;
+  const isImage = params.mimeType.startsWith('image/');
+  let attachment = result.attachment;
+  if (!result.isNew && (isPdf || isImage) && attachment.mimeType !== params.mimeType) {
+    const conn = deps.conn();
+    const file = repos.files.getFile(conn, result.sourceId);
+    if (file?.sha256 === result.resourceHash) {
+      const repaired = repairReusedUploadMime(conn, repos, file, params.mimeType);
+      if (repaired.mimeType !== file.mimeType) {
+        attachment = repos.attachments.getById(conn, result.sourceId) ?? attachment;
+      }
+    }
+  }
   if (attachment.resourceId !== undefined && attachment.resourceId !== null) {
     try {
-      const units = deps.unitBuilder.syncResourceUnits({
-        resourceId: attachment.resourceId,
-        resourceType: 'attachment',
-        data: null,
-        ocrText: null,
-        ocrPagesJson: null,
-        blobHash: attachment.blobHash ?? null,
-        pageCount: attachment.pageCount ?? null,
-        extractedText: attachment.extractedText ?? null,
-        previewJson: attachment.previewJson ?? null,
-      });
-      log.info('[VFS::handlers] Auto-synced %d units for attachment %s', units.length, result.sourceId);
+      // The attachment wire object omits OCR and transcript data. Reattaching
+      // must not replace an existing index with this incomplete snapshot.
+      const resourceId = attachment.resourceId;
+      if (result.isNew) {
+        const units = deps.unitBuilder.syncResourceUnits({
+          resourceId, resourceType: 'attachment',
+          blobHash: attachment.blobHash ?? null,
+          pageCount: attachment.pageCount ?? null,
+          extractedText: attachment.extractedText ?? null,
+          previewJson: attachment.previewJson ?? null,
+        });
+        log.info('[VFS::handlers] Auto-synced %d units for attachment %s', units.length, result.sourceId);
+      } else {
+        await recoverReusedUploadUnits(deps, attachment, isPdf);
+      }
     } catch (error) {
       log.warn('[VFS::handlers] Failed to auto-sync units for attachment %s: %s', result.sourceId, message(error));
     }
   }
 
-  const isImage = params.mimeType.startsWith('image/');
   const textReady = () => (attachment.extractedText ?? '').trim() !== '';
   let processingStatus: string | undefined;
   let processingPercent: number | null | undefined;
@@ -276,6 +320,10 @@ async function uploadAttachment(deps: UploadAttachmentDeps, params: VfsUploadAtt
     scheduleAsync(() => {
       const runPipeline = async () => {
         if (needsDeferredPdfRender && deferredPdfBytes !== undefined && repos.attachmentProcessing !== undefined) {
+          // Cancelling, removing or explicitly retrying the attachment supersedes
+          // this deferred job, including while the reader is rendering pages.
+          const stillQueued = () => !deps.pdf.isRunning(fileId) && deps.pdf.getStatus(fileId)?.stage === 'page_rendering';
+          if (!stillQueued()) return;
           try {
             const bgConn = deps.conn();
             const bgBlobsDir = deps.blobsDir();
@@ -285,6 +333,7 @@ async function uploadAttachment(deps: UploadAttachmentDeps, params: VfsUploadAtt
               pageTimeoutMs: 10_000,
               totalRenderBudgetMs: 15_000,
             });
+            if (!stillQueued()) return;
             const renderedPreviewJson = rendered.previewJson === null ? null : JSON.stringify(rendered.previewJson);
             if (renderedPreviewJson !== null) {
               repos.files.updatePdfPreview(bgConn, fileId, renderedPreviewJson, rendered.pageCount);
@@ -318,6 +367,7 @@ async function uploadAttachment(deps: UploadAttachmentDeps, params: VfsUploadAtt
               }
             }
           } catch (renderError) {
+            if (!stillQueued()) return;
             log.warn('[VFS::handlers] Deferred PDF preview render failed for %s: %s', fileId, message(renderError));
           }
         }
@@ -331,7 +381,7 @@ async function uploadAttachment(deps: UploadAttachmentDeps, params: VfsUploadAtt
     });
   }
 
-  const contentKind = isPdf ? classifyPdfContent(attachment.extractedText ?? null, 100) : undefined;
+  const contentKind = isPdf ? classifyPdfContent(attachment.extractedText, 100, attachment.pageCount) : undefined;
   // 命令出站形状以本 lane 的 IPC 契约为准：processingPercent?: number | null（F5 b4a033c65）。
   // L11 的 VfsUploadAttachmentResult 仍是窄类型，不能为迁就它而丢弃 null 或改写对方类型。
   const out: UploadAttachmentWireResult = {

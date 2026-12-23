@@ -9,14 +9,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LoadSessionResponseType } from '../../types';
 import type { ChatStoreState, GetState, SetState } from '../types';
+import { isSourceInDroppedFolder } from '../attachmentBlobUtils';
 import { createRestoreActions } from '../restoreActions';
 
+const getResource = vi.fn();
 const existsMock = vi.fn<(resourceId: string) => Promise<boolean>>();
 
 vi.mock('../../../resources', () => ({
   resourceStoreApi: {
     exists: (resourceId: string) => existsMock(resourceId),
-    get: vi.fn(),
+    get: (id: string) => getResource(id),
     createOrReuse: vi.fn(),
   },
 }));
@@ -92,6 +94,17 @@ afterEach(() => {
 });
 
 describe('restoreFromBackend — 资源 exists 并行校验', () => {
+  it('recovers shared sources in a dropped folder from the saved composer snapshot', async () => {
+    const folder = { ...ref('res_folder0001'), typeId: 'folder' };
+    getResource.mockResolvedValueOnce({ data: JSON.stringify({ refs: [{ sourceId: 'scan' }] }) });
+    const { actions, getState } = createHarness();
+    actions.restoreFromBackend(buildResponse([folder]));
+    await vi.waitFor(() => expect(isSourceInDroppedFolder(getState().pendingContextRefs, 'scan')).toBe(true));
+    expect(getResource).toHaveBeenCalledWith(folder.resourceId);
+    expect(existsMock).not.toHaveBeenCalled();
+    expect(isSourceInDroppedFolder(getState().pendingContextRefs, 'later-addition')).toBe(false);
+  });
+
   it('issues all exists calls before any of them resolves', async () => {
     const refs = [ref('res_aaaaa00001'), ref('res_aaaaa00002'), ref('res_aaaaa00003')];
     const callsAtFirstResolve: number[] = [];

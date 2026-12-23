@@ -1,10 +1,10 @@
 /** 图片 / 文档 / PDF 解引用；文件内容读取归 vfsRepo，解析归 docs。 */
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
-import type { VfsReposService } from '../../../vfs-repos/api.ts';
+import { storedPdfPageCount, type VfsReposService } from '../../../vfs-repos/api.ts';
 import type { DocsService } from '../../../media/api.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
 import { fileExtractedTextRow, pdfFileRow, readableFileBinding, sameFileBinding } from '../../repository/vfs-resolver-repository.ts';
-import { buildPdfMetaBlock, formatPdfPagesText, formatPdfTextWithPageMarkers,
+import { buildPdfMetaBlock, getPdfTextBlocks,
   formatPdfPageText, parsePreviewJson, resolveMultimodalPages,
   MULTIMODAL_BUDGET_MAX_PAGES } from './pdf.ts';
 import { debugLog, escapeXmlAttr, escapeXmlContent,
@@ -22,28 +22,25 @@ function errorMessage(error: unknown): string {
 
 export { resolveImage } from './image.ts';
 
-/** `resolve_file` / `resolve_pdf_fallback`: separate repository failures from parser failures. */
+/** Keep raw page boundaries for the live OCR lookup. Missing bytes return
+ * undefined, a parser failure returns null. */
 async function parseFileFallback(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
-  logger: VfsResolverLogger, services: VfsResolverServices, pdf: boolean, fileId: string): Promise<ContentBlock[]> {
+  logger: VfsResolverLogger, services: VfsResolverServices, pdf: boolean, fileId: string): Promise<string | null | undefined> {
   let content: string | null;
   const label = pdf ? 'PDF' : 'file';
   try {
     content = services.vfsRepo.files.getContent(db, blobsDir, fileId);
   } catch (error) {
     logger.warn(`[VfsResolver] Failed to get ${label} ${ref.sourceId}: ${errorMessage(error)}`);
-    return [];
+    return undefined;
   }
-  if (content === null) return [];
-  let text: string | null = null;
+  if (content === null) return undefined;
   try {
-    text = await services.docs.extractTextFromBase64(ref.name, content);
+    return await services.docs.extractTextFromBase64(ref.name, content);
   } catch (error) {
     logger.warn(`[VfsResolver] Failed to parse ${pdf ? 'PDF' : 'document'} ${ref.sourceId}: ${errorMessage(error)}`);
+    return null;
   }
-  if (text === null) return [textBlock(pdf ? formatPdfPageText(ref, 1, '[PDF 解析失败]') : `[文档解析失败: ${ref.name}]`)];
-  return [textBlock(pdf
-    ? `<pdf_text name="${escapeXmlAttr(ref.name)}">${formatPdfTextWithPageMarkers(ref, text)}</pdf_text>`
-    : `<file name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(text)}</file>`)];
 }
 
 /** Only parsing needs to yield. Keep the result private until all parsers in
@@ -54,15 +51,23 @@ export async function prepareFile(db: SqlExecutor, blobsDir: string, ref: VfsRes
   const file = readableFileBinding(db, ref.sourceId);
   if (!file) return () => [];
   const includeText = !pdf || resolvePdfInjectModes(ref.injectModes?.pdf, isMultimodal)[0];
-  const stored = includeText ? fileExtractedTextRow(db, file.id) : null;
-  const fallback = includeText && (stored === null || (pdf ? stored === '' : rustTrim(stored) === ''))
-    ? await parseFileFallback(db, blobsDir, ref, logger, services, pdf, file.id) : [];
+  const scan = pdf && ref.injectModes?.pdf == null ? pdfFileRow(db, file.id) : null;
+  const stored = scan ? scan.extractedText : includeText ? fileExtractedTextRow(db, file.id) : null;
+  const needsText = includeText && (stored === null || rustTrim(stored) === '');
+  // A partial scan can hide a readable text layer in the original file.
+  const pages = needsText && scan?.ocrPagesJson ? parseOcrPagesJson(scan.ocrPagesJson) : [];
+  const count = pages.length ? storedPdfPageCount(scan?.pageCount, scan?.previewJson) : null;
+  const hasScanText = count ? pages.length >= count && pages.slice(0, count).every(Boolean) : pages.some(Boolean);
+  const fallback = needsText && !hasScanText
+    ? await parseFileFallback(db, blobsDir, ref, logger, services, pdf, file.id) : undefined;
   return () => {
     if (!sameFileBinding(file, readableFileBinding(db, ref.sourceId))) return [];
     if (pdf) return pdfBlocks(db, blobsDir, ref, isMultimodal, logger, fallback);
-    const text = fileExtractedTextRow(db, file.id);
-    return text !== null && rustTrim(text) !== ''
-      ? [textBlock(`<file name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(text)}</file>`)] : fallback;
+    const cached = fileExtractedTextRow(db, file.id);
+    const text = cached?.trim() ? cached : fallback;
+    if (text === undefined) return [];
+    if (text === null) return [textBlock(`[文档解析失败: ${ref.name}]`)];
+    return [textBlock(`<file name="${escapeXmlAttr(ref.name)}">${escapeXmlContent(text)}</file>`)];
   };
 }
 
@@ -79,12 +84,17 @@ export async function resolvePdf(db: SqlExecutor, blobsDir: string, ref: VfsReso
 }
 
 function pdfBlocks(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
-  isMultimodal: boolean, logger: VfsResolverLogger, fallback: ContentBlock[]): ContentBlock[] {
+  isMultimodal: boolean, logger: VfsResolverLogger, fallback: string | null | undefined): ContentBlock[] {
   const [includeText, includeOcr, includeImage, downgraded] = resolvePdfInjectModes(ref.injectModes?.pdf, isMultimodal);
   const row = pdfFileRow(db, ref.sourceId);
-  if (row === null) return fallback;
-  const preview = parsePreviewJson(row.previewJson, logger, 'PDF');
-  const totalPages = preview?.totalPages ?? (row.pageCount !== null && row.pageCount > 0 ? row.pageCount : null);
+  const preview = parsePreviewJson(row?.previewJson ?? null, logger, 'PDF');
+  const totalPages = storedPdfPageCount(row?.pageCount, preview ?? row?.previewJson);
+  const native = row?.extractedText && rustTrim(row.extractedText) ? row.extractedText : fallback;
+  const textBlocks = getPdfTextBlocks(row?.ocrPagesJson, native, ref, includeOcr, includeText, totalPages);
+  if (includeText && native === null) {
+    textBlocks.push(textBlock(formatPdfPageText(ref, 1, '[PDF 解析失败]')));
+  }
+  if (row === null) return textBlocks;
   const blocks: ContentBlock[] = [buildPdfMetaBlock(ref, totalPages)];
   if (downgraded) {
     blocks.push(textBlock('<system_note>模型不支持图片输入，已自动移除 PDF 页面图片，保留 OCR 与文本内容。</system_note>'));
@@ -99,20 +109,8 @@ function pdfBlocks(db: SqlExecutor, blobsDir: string, ref: VfsResourceRef,
       contentAdded = true;
     }
   }
-  if (includeOcr && row.ocrPagesJson !== null) {
-    const text = formatPdfPagesText(ref, parseOcrPagesJson(row.ocrPagesJson));
-    if (text !== null) {
-      blocks.push(textBlock(`<pdf_ocr name="${escapeXmlAttr(ref.name)}">${text}</pdf_ocr>`));
-      contentAdded = true;
-    }
-  }
-  if (includeText) {
-    const textBlocks = row.extractedText !== null && row.extractedText !== ''
-      ? [textBlock(`<pdf_text name="${escapeXmlAttr(ref.name)}">${formatPdfTextWithPageMarkers(ref, row.extractedText)}</pdf_text>`)]
-      : fallback;
-    blocks.push(...textBlocks);
-    contentAdded ||= textBlocks.length > 0;
-  }
+  blocks.push(...textBlocks);
+  contentAdded ||= textBlocks.length > 0;
   if (truncated) {
     blocks.push(textBlock(`<system_note>注意：PDF「${ref.name}」内容较大，已截断为前 ${MULTIMODAL_BUDGET_MAX_PAGES} 页以节省预算。如需完整内容，请使用文本检索模式。</system_note>`));
   }

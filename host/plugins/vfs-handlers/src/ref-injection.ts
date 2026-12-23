@@ -2,77 +2,8 @@
  * Pure context-injection helpers for `ref_handlers.rs`: OCR page parsing/joining
  * (`ocr_utils.rs`), XML escaping and inject-mode resolution (`types.rs`).
  */
-import type { Context } from '@deepseek-ai/cordis';
-import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
-
-const OCR_FAILED_MARKER = '__OCR_FAILED__';
-
-function cleanPage(value: string | null): string | null {
-  if (value === null) return null;
-  if (rustTrim(value) === '' || value === OCR_FAILED_MARKER) return null;
-  return value;
-}
-
-function asArray(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
-/** ocr_utils.rs:44-140 `parse_ocr_pages_json`. */
-export function parseOcrPagesJson(json: string, log: Pick<Context['logger'], 'warn'>): Array<string | null> {
-  const trimmed = rustTrim(json);
-  if (trimmed === '') return [];
-  let value: unknown;
-  try {
-    value = JSON.parse(trimmed);
-  } catch (error) {
-    log.warn('[OcrUtils] Failed to parse ocr_pages_json: %s', error);
-    return [];
-  }
-  if (Array.isArray(value)) {
-    if (!value.every(entry => entry === null || typeof entry === 'string')) {
-      log.warn('[OcrUtils] ocr_pages_json has no pages array');
-      return [];
-    }
-    return value.map(entry => cleanPage(entry as string | null));
-  }
-  if (value === null || typeof value !== 'object') {
-    log.warn('[OcrUtils] ocr_pages_json has no pages array');
-    return [];
-  }
-  const root = value as Record<string, unknown>;
-  const pages = root['pages'];
-  if (!Array.isArray(pages)) {
-    log.warn('[OcrUtils] ocr_pages_json has no pages array');
-    return [];
-  }
-  const unsigned = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0;
-  const indices = pages.map(page => {
-    const row = asRecord(page);
-    const index = row?.['page_index'] ?? row?.['pageIndex'];
-    return unsigned(index) ? index : null;
-  });
-  const present = indices.filter((index): index is number => index !== null);
-  const total = unsigned(root['total_pages']) ? root['total_pages']
-    : present.length ? Math.max(...present) + 1 : pages.length;
-  const result: Array<string | null> = Array(Math.max(total, pages.length)).fill(null);
-  pages.forEach((page, index) => {
-    const row = asRecord(page);
-    const blocks = asArray(row?.['blocks']).map(block => asRecord(block)?.['text'])
-      .filter((text): text is string => typeof text === 'string').map(rustTrim).filter(Boolean).join('\n');
-    const text = typeof row?.['text'] === 'string' ? rustTrim(row['text']) : '';
-    const selected = utf8ByteLength(blocks) >= utf8ByteLength(text) ? blocks : text;
-    const target = indices[index] ?? index;
-    if (target >= result.length) result.push(...Array(target + 1 - result.length).fill(null));
-    result[target] = cleanPage(selected);
-  });
-  return result;
-}
+import { rustTrim } from '../../../platform/util/portable.ts';
+export { parseOcrPagesJson } from '../../vfs-repos/api.ts';
 
 /** ocr_utils.rs:204-234 `join_ocr_pages_text`. */
 export function joinOcrPagesText(

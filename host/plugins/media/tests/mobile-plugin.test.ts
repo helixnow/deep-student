@@ -8,7 +8,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, assert, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, assert, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { pdfium } from '../../../platform/native/pdfium/index.ts';
+import { webPdf } from '../../../platform/native/pdfium/web.ts';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
@@ -141,6 +143,66 @@ it('serves OCR settings from ctx.settings', async () => {
 
 it('has no disk blob paths on mobile', async () => {
   await expect(host.invoke('vfs_get_file_blob_path', { id: 'file_a' })).resolves.toBeNull();
+});
+
+it('lets the reader open a readable protected PDF for mobile text and textbook imports', async () => {
+  const bytes = fs.readFileSync(new URL('../../vfs-index/tests/support/empty-user-password-rc4.pdf', import.meta.url));
+  // The Node test host has no browser PDF worker. Keep the mobile import and page extraction paths.
+  const open = vi.spyOn(webPdf, 'open').mockImplementation(data => pdfium.open(data));
+  try {
+    const docs = host.ctx.get('docs');
+    assert(docs);
+    const name = 'reference.pdf';
+    expect(await docs.extractTextFromBytes(name, bytes)).toContain('Page two of the encrypted reference.');
+    const id = beginMobileStagedUpload(name, bytes.length);
+    appendMobileStagedUpload(id, 0, bytes);
+    const result = await host.invoke('textbooks_add', { sources: ['dstu-staged:' + id] }) as Textbook[];
+    expect(result).toMatchObject([{ file_name: name, page_count: 2 }]);
+  } finally {
+    open.mockRestore();
+  }
+});
+
+it('keeps mobile PDF page numbers across gaps and propagates a complete read failure', async () => {
+  const failure = new Error('broken page');
+  const close = vi.fn(async () => {});
+  const page = async (index: number) => {
+    if (index === 2) throw failure;
+    return {
+      width: 1, height: 1,
+      text: async () => [' ', 'first\fline', '', ' last ', ''][index]!,
+      render: async () => { throw new Error('not used'); },
+    };
+  };
+  const open = vi.spyOn(webPdf, 'open')
+    .mockResolvedValueOnce({ pageCount: 5, page, close })
+    .mockResolvedValueOnce({ pageCount: 2, page: async () => { throw failure; }, close });
+  try {
+    const docs = host.ctx.get('docs');
+    assert(docs);
+    const bytes = Buffer.from('%PDF-1.7');
+    await expect(docs.extractTextFromBytes('partial.pdf', bytes)).resolves.toBe('\ffirst\nline\f\flast\f');
+    await expect(docs.extractTextFromBytes('broken.pdf', bytes)).rejects.toBe(failure);
+    expect(close).toHaveBeenCalledTimes(2);
+  } finally {
+    open.mockRestore();
+  }
+});
+
+it('uses mobile reader errors for password and worker failures', async () => {
+  const password = Object.assign(new Error('password required'), { name: 'PasswordException' });
+  const unavailable = new Error('worker unavailable');
+  const open = vi.spyOn(webPdf, 'open').mockRejectedValueOnce(password).mockRejectedValueOnce(unavailable);
+  try {
+    const docs = host.ctx.get('docs');
+    assert(docs);
+    await expect(docs.extractTextFromBytes('locked.pdf', Buffer.from('%PDF-1.7')))
+      .rejects.toMatchObject({ kind: 'EncryptedDocument' });
+    await expect(docs.extractTextFromBytes('readable.pdf', Buffer.from('%PDF-1.7\ntrailer << /Encrypt 2 0 R >>')))
+      .rejects.toBe(unavailable);
+  } finally {
+    open.mockRestore();
+  }
 });
 
 it('imports actual DOCX bytes, preserves its identity and refuses unrelated bytes during relink', async () => {

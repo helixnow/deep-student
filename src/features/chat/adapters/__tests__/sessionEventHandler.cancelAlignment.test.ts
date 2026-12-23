@@ -2,7 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 
 const { align } = vi.hoisted(() => ({ align: vi.fn(() => Promise.resolve(0)) }));
 vi.mock('../tauri/cancelAlignment', () => ({ alignCancelledMessageWithArchive: align }));
-vi.mock('../../core/middleware/eventBridge', () => ({ handleStreamAbort: vi.fn(() => Promise.resolve()) }));
+vi.mock('../../core/middleware/eventBridge', () => ({
+  handleStreamAbort: vi.fn(() => Promise.resolve()),
+  flushPendingBackendEvents: vi.fn(),
+  flushOrphanTerminals: vi.fn(),
+}));
 
 import { handleSessionEvent } from '../tauri/sessionEventHandler';
 import type { TauriAdapterHost } from '../tauri/adapterHost';

@@ -402,10 +402,13 @@ export class PdfProcessingService {
       if (entry !== undefined && entry.mediaType !== 'pdf') return true;
       const row = getProcessingRow(this.db, fileId);
       if (row === null) return false;
-      // A recovered PDF can wait for a startup gate or a free slot. Ordinary
-      // pending files, already finished jobs and repeat clicks are not tasks.
-      if (entry === undefined && (row.status !== 'pending' || row.error !== RESTART_RECOVERY_REASON
-        || this.detectMediaType(fileId) !== 'pdf')) return false;
+      // Chat defers the first preview until after the upload response. Like
+      // startup recovery, this can be cancelled before a running slot exists.
+      if (entry === undefined) {
+        const waiting = row.status === 'page_rendering'
+          || (row.status === 'pending' && row.error === RESTART_RECOVERY_REASON);
+        if (!waiting || this.detectMediaType(fileId) !== 'pdf') return false;
+      }
       if (row.status === 'completed' || row.status === 'completed_with_issues' || row.status === 'error') return false;
       stoppingPdf = true;
       const progress = parseProcessingProgress(row.progressJson);

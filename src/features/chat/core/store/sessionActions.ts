@@ -49,6 +49,14 @@ function cancelAttachmentProcessing(attachmentId: string, sourceId: string): boo
   return canClear;
 }
 
+// While resource creation is pending, the uploader is the only caller that
+// knows whether the VFS created a new source or returned a shared one.
+export function cancelUnlinkedAttachmentProcessing(attachmentId: string, sourceId: string): void {
+  if (cancelAttachmentProcessing(attachmentId, sourceId)) {
+    usePdfProcessingStore.getState().remove(sourceId);
+  }
+}
+
 export function createSessionActions(
   set: SetState,
   getState: GetState,
@@ -222,6 +230,7 @@ export function createSessionActions(
 
       if (
         attachment?.sourceId &&
+        attachment.uploadStage !== 'creating' &&
         !remainingAttachments.some((a) => a.sourceId === attachment.sourceId) &&
         !isAttachmentSourceShared(attachment.sourceId)
       ) {
@@ -262,7 +271,8 @@ export function createSessionActions(
 
       const sourceIds = new Set<string>();
       for (const att of state.attachments) {
-        if (att.sourceId && !sourceIds.has(att.sourceId) && !isAttachmentSourceShared(att.sourceId)) {
+        if (att.sourceId && att.uploadStage !== 'creating' &&
+          !sourceIds.has(att.sourceId) && !isAttachmentSourceShared(att.sourceId)) {
           sourceIds.add(att.sourceId);
           if (cancelAttachmentProcessing(att.id, att.sourceId)) {
             usePdfProcessingStore.getState().remove(att.sourceId);

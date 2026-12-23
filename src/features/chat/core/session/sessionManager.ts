@@ -8,7 +8,8 @@
 import type { StoreApi } from 'zustand';
 import type { ChatStore } from '../types';
 import { createChatStore } from '../store/createChatStore';
-import { revokeAttachmentBlobUrls } from '../store/attachmentBlobUtils';
+import { isSourceInPendingReferences, revokeAttachmentBlobUrls } from '../store/attachmentBlobUtils';
+import { closedDraftUsesSource } from '../store/queueDraftStorage';
 import { autoSave } from '../middleware/autoSave';
 import { chunkBuffer } from '../middleware/chunkBuffer';
 import {
@@ -141,11 +142,14 @@ export class SessionManagerImpl implements ISessionManager {
     // 3. 创建新 Store
     const store: StoreApi<ChatStore> = createChatStore(sessionId, (sourceId) => {
       for (const otherStore of this.sessions.values()) {
-        if (otherStore !== store && otherStore.getState().attachments.some(attachment => attachment.sourceId === sourceId)) {
+        const state = otherStore.getState();
+        // Queued messages and folder snapshots survive clearing loose attachments.
+        if (isSourceInPendingReferences(state, sourceId)
+          || (otherStore !== store && state.attachments.some(attachment => attachment.sourceId === sourceId))) {
           return true;
         }
       }
-      return false;
+      return closedDraftUsesSource(sourceId, id => this.sessions.has(id));
     });
     this.sessions.set(sessionId, store);
 

@@ -394,6 +394,166 @@ describe.skipIf(!ownerPublished)('vfs_upload_file / vfs_download_paper (producti
     expect(second.indexStatus).toBeUndefined();
   });
 
+  it('schedules image OCR for library files with a generic binary type', async () => {
+    const result = await upload({
+      name: 'scan.PNG', mimeType: 'binary/octet-stream',
+      base64Content: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+    });
+    expect(result.file).toMatchObject({ fileType: 'image', mimeType: 'image/png' });
+    expect(result.ocrStatus?.performed).toBe(false);
+  });
+
+  it.each(['vfs_upload_file', 'vfs_upload_attachment'])(
+    'repairs the original generic PNG row on %s and leaves cancelled OCR paused', async command => {
+      const db = host.ctx.vfsDatabase.getConnSafe();
+      const params = {
+        name: 'legacy.PNG', mimeType: 'application/octet-stream',
+        base64Content: Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.from(command)]).toString('base64'),
+      };
+      const invoke = () => command === 'vfs_upload_file' ? upload(params)
+        : host.invoke('vfs_upload_attachment', { params: { ...params, attachmentType: 'image' } });
+      const start = vi.spyOn(host.ctx.vfsIndex.pdf, 'startPipeline').mockResolvedValue(undefined);
+      try {
+        const original = await upload({ ...params, mimeType: 'text/plain' });
+        // A specific stored MIME takes precedence over a later filename hint.
+        expect((await upload(params)).file).toMatchObject({ fileType: 'document', mimeType: 'text/plain' });
+        expect(start).not.toHaveBeenCalled();
+        db.run("UPDATE files SET mime_type = 'application/octet-stream' WHERE id = ?1", [original.sourceId]);
+        const result = await invoke();
+        expect(result).toMatchObject({
+          isNew: false, sourceId: original.sourceId,
+          ...(command === 'vfs_upload_file'
+            ? { file: { fileType: 'image', mimeType: 'image/png' } }
+            : { attachment: { type: 'image', mimeType: 'image/png' } }),
+        });
+        expect(host.ctx.vfsRepo.files.getFile(db, original.sourceId)).toMatchObject({
+          fileType: 'image', mimeType: 'image/png', sha256: original.resourceHash,
+        });
+        expect(start).toHaveBeenCalledExactlyOnceWith(original.sourceId, 'image_compression');
+        start.mockClear();
+        db.run("UPDATE files SET processing_status = 'cancelled', processing_progress = ?1 WHERE id = ?2",
+          [JSON.stringify({ stage: 'image_compression', percent: 5, readyModes: [] }), original.sourceId]);
+        await invoke();
+        expect(start).not.toHaveBeenCalled();
+        expect(host.ctx.vfsIndex.pdf.getStatus(original.sourceId)?.stage).toBe('cancelled');
+      } finally {
+        start.mockRestore();
+      }
+    },
+  );
+
+  it('keeps indexed OCR on reattachment and on restoration of a paused mixed PDF', async () => {
+    const params = {
+      name: 'restored-scan.pdf', mimeType: 'application/pdf',
+      base64Content: Buffer.from('%PDF-1.4\nrestored-scan').toString('base64'),
+    };
+    const processing = host.ctx.vfsRepo.attachmentProcessing!;
+    const check = vi.spyOn(processing, 'checkPdfEncryption').mockImplementation(() => {});
+    const render = vi.spyOn(processing, 'renderPdf').mockResolvedValue({
+      pageCount: 3, extractedText: '\fmiddle\f', previewJson: null,
+    });
+    const start = vi.spyOn(host.ctx.vfsIndex.pdf, 'startPipeline').mockResolvedValue(undefined);
+    try {
+      const { sourceId } = await upload(params);
+      const db = host.ctx.vfsDatabase.getConnSafe();
+      const { files, embeddingUnits } = host.ctx.vfsRepo;
+      const resourceId = files.getFile(db, sourceId)!.resourceId!;
+      db.run("UPDATE files SET ocr_pages_json = ?1, processing_status = 'cancelled', processing_progress = ?2 WHERE id = ?3",
+        [JSON.stringify(['cover', null, 'back']), JSON.stringify({ stage: 'cancelled', percent: 80, readyModes: ['text', 'ocr'] }), sourceId]);
+      await host.ctx.vfsUnitBuilder.syncResourceUnitsForResourceAsync!(resourceId);
+      const pages = () => embeddingUnits.getByResource(db, resourceId).map(unit => unit.textContent);
+      expect(pages()).toEqual(['cover', 'middle', 'back']);
+      start.mockClear();
+      await expect(host.invoke('vfs_upload_attachment', { params })).resolves.toMatchObject({ sourceId, isNew: false });
+      expect(pages()).toEqual(['cover', 'middle', 'back']);
+      files.deleteFile(db, sourceId);
+      await expect(upload(params)).resolves.toMatchObject({ sourceId, isNew: false });
+      expect(pages()).toEqual(['cover', 'middle', 'back']);
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      start.mockRestore();
+      render.mockRestore();
+      check.mockRestore();
+    }
+  });
+
+  it.each(['vfs_upload_file', 'vfs_upload_attachment'])(
+    'repairs missing mixed PDF units through %s without resuming paused tasks or rebuilding a complete index',
+    async command => {
+      const params = {
+        name: command + '.pdf', mimeType: 'application/pdf',
+        base64Content: Buffer.from('%PDF-1.4\n' + command).toString('base64'),
+      };
+      const processing = host.ctx.vfsRepo.attachmentProcessing!;
+      const check = vi.spyOn(processing, 'checkPdfEncryption').mockImplementation(() => {});
+      const render = vi.spyOn(processing, 'renderPdf').mockResolvedValue({
+        pageCount: 3, extractedText: 'first\f\flast', previewJson: null,
+      });
+      const start = vi.spyOn(host.ctx.vfsIndex.pdf, 'startPipeline').mockResolvedValue(undefined);
+      const builder = host.ctx.vfsUnitBuilder as Required<typeof host.ctx.vfsUnitBuilder>;
+      const sync = vi.spyOn(builder, 'syncResourceUnitsForResourceAsync');
+      try {
+        const { sourceId } = await upload(params);
+        const db = host.ctx.vfsDatabase.getConnSafe();
+        const { files, embeddingUnits, indexStates } = host.ctx.vfsRepo;
+        const id = files.getFile(db, sourceId)!.resourceId!;
+        db.run("UPDATE files SET ocr_pages_json = ?1, processing_status = 'cancelled', processing_progress = ?2 WHERE id = ?3",
+          [JSON.stringify([null, 'middle', null]), JSON.stringify({ stage: 'cancelled', percent: 80, readyModes: ['text', 'ocr'] }), sourceId]);
+        const moveUnits = (from: number, through: number) => {
+          const other = id + '_' + from + '_' + through;
+          db.run("INSERT INTO resources (id, hash, type, storage_mode, created_at, updated_at) VALUES (?1, ?1, 'file', 'external', 1, 1)", [other]);
+          db.run('UPDATE vfs_index_units SET resource_id=?1 WHERE resource_id=?2 AND unit_index BETWEEN ?3 AND ?4',
+            [other, id, from, through]);
+        };
+        const reuse = () => host.invoke(command, { params: { ...params, name: 'copy.pdf' } });
+        const pages = () => embeddingUnits.getByResource(db, id).map(unit => unit.textContent);
+        start.mockClear();
+        sync.mockClear();
+        moveUnits(1, 1);
+        expect(pages()).toEqual(['first', 'last']);
+        db.run('UPDATE files SET page_count = 1, preview_json = ?1 WHERE id = ?2',
+          [JSON.stringify({ totalPages: 3, pages: [] }), sourceId]);
+        await expect(reuse()).resolves.toMatchObject({ sourceId, isNew: false });
+        expect(pages()).toEqual(['first', 'middle', 'last']);
+        await reuse();
+        expect(sync).toHaveBeenCalledOnce();
+        moveUnits(0, 2);
+        await reuse();
+        expect(pages()).toEqual(['first', 'middle', 'last']);
+        expect(sync).toHaveBeenCalledTimes(2);
+        db.run("UPDATE files SET extracted_text = 'whole document', ocr_pages_json = NULL WHERE id = ?1", [sourceId]);
+        moveUnits(1, 2);
+        await reuse();
+        expect(sync).toHaveBeenCalledTimes(2);
+        files.deleteFile(db, sourceId);
+        indexStates.markDisabled(db, id);
+        await reuse();
+        expect(indexStates.getIndexState(db, id)?.state).toBe('disabled');
+        expect(sync).toHaveBeenCalledTimes(2);
+        expect(start).not.toHaveBeenCalled();
+      } finally {
+        sync.mockRestore();
+        start.mockRestore();
+        render.mockRestore();
+        check.mockRestore();
+      }
+    },
+  );
+
+  it('normalizes explicit image MIME casing and whitespace before scheduling OCR', async () => {
+    const start = vi.spyOn(host.ctx.vfsIndex.pdf, 'startPipeline').mockResolvedValueOnce(undefined);
+    try {
+      const result = await upload({
+        name: 'mixed.PNG', mimeType: ' IMAGE/PNG ',
+        base64Content: Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.from('mixed')]).toString('base64'),
+      });
+      expect(result.file).toMatchObject({ fileType: 'image', mimeType: 'image/png' });
+      expect(start).toHaveBeenCalledExactlyOnceWith(result.sourceId, 'image_compression');
+    } finally {
+      start.mockRestore();
+    }
+  });
+
   it('reports pending image OCR per ocr.* settings (handlers.rs:2546-2646)', async () => {
     const image = await upload({ name: 'p.png', mimeType: 'image/png', base64Content: PNG });
     expect(image.file.fileType).toBe('image');

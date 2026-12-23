@@ -128,7 +128,6 @@ class ChunkBufferImpl {
       });
     }
 
-    // 检查是否需要立即刷新（超过最大缓冲大小）
     const buffer = session.buffers.get(blockId)!;
     if (buffer.content.length >= this.config.maxBufferSize) {
       this.flushBlock(sessionId, blockId);

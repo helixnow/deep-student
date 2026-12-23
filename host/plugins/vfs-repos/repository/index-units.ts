@@ -461,6 +461,14 @@ export class IndexUnitRepo implements IndexUnitRepository {
     });
   }
 
+  /** The unique (resource_id, unit_index) index covers this query without reading page bodies. */
+  coversUnitRange(conn: SqlExecutor, resourceId: string, count: number): boolean {
+    return databaseResult(() => Number(conn.pluck<number>(
+      'SELECT COUNT(*) FROM vfs_index_units WHERE resource_id = ?1 AND unit_index >= 0 AND unit_index < ?2',
+      [resourceId, count],
+    )) === count);
+  }
+
   batchCreate(conn: SqlExecutor, inputs: readonly CreateUnitInput[]): VfsIndexUnit[] {
     if (inputs.length === 0) return [];
     return databaseResult(() => withSavepoint(conn, 'vfs_unit_batch_create', () => {
@@ -577,7 +585,7 @@ export class IndexUnitRepo implements IndexUnitRepository {
   }
 
   syncMultimodalUnits(conn: SqlExecutor, resourceId: string, inputs: readonly CreateUnitInput[],
-    forceRebuild: boolean): SyncMultimodalUnitsResult {
+    forceRebuild: boolean, maxPages = 0): SyncMultimodalUnitsResult {
     return databaseResult(() => {
       const existing = getByResource(conn, resourceId);
       const existingMap = new Map<number, VfsIndexUnit>(existing.map(unit => [unit.unitIndex, unit]));
@@ -624,6 +632,14 @@ export class IndexUnitRepo implements IndexUnitRepository {
 
       for (const [index, existingUnit] of existingMap) {
         if (seen.has(index)) continue;
+        // A capped sync does not replace the rest of the document. Retain indexed
+        // segments and stop out-of-range pending pages from requeuing the file.
+        if (maxPages > 0 && index >= maxPages) {
+          if (existingUnit.mmState === 'pending' || existingUnit.mmState === 'failed') {
+            updateUnit(conn, { ...existingUnit, mmState: 'disabled', mmError: null });
+          }
+          continue;
+        }
         const ids = this.segments.listLanceRowIdsByUnitAndModality(
           conn, existingUnit.id, MODALITY_MULTIMODAL);
         orphanedLanceRowIds.push(...ids);

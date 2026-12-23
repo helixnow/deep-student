@@ -68,12 +68,33 @@ export class NativeAttachmentProcessing implements AttachmentProcessingAdapter {
     this.sources = sources;
   }
 
-  checkPdfEncryption(bytes: Uint8Array, name: string): void {
+  checkPdfEncryption(bytes: Uint8Array, name: string): void | Promise<void> {
     const docs = this.sources.docs();
     if (docs === null) {
       throw new Error('L18 docs service is not available: PDF encryption check requires DocumentParser');
     }
-    docs.checkPdfEncryptionBytes(bytes, name);
+    try {
+      docs.checkPdfEncryptionBytes(bytes, name);
+    } catch (error) {
+      // An owner password can restrict editing while allowing ordinary reading.
+      // Only accept a flagged document if the reader can open it without credentials.
+      if (!(error instanceof Error && 'kind' in error && error.kind === 'EncryptedDocument')) throw error;
+      const reader = this.sources.pdfium();
+      if (!reader) throw new Error('PDF 阅读器不可用');
+      return reader.open(bytes, '').then(
+        document => document.close(),
+        (cause: unknown) => {
+          // A failed worker or unavailable engine cannot diagnose the file.
+          if (cause instanceof Error) {
+            const code = cause.name === 'PdfiumError' && 'code' in cause ? cause.code : undefined;
+            if (code === 4 || code === 3 || cause.name === 'PasswordException' || cause.name === 'InvalidPDFException') {
+              throw error;
+            }
+          }
+          throw cause;
+        },
+      );
+    }
   }
 
   renderPdf(conn: SqlExecutor, blobsDir: string, bytes: Uint8Array,
@@ -86,10 +107,6 @@ export class NativeAttachmentProcessing implements AttachmentProcessingAdapter {
         const blobs = this.sources.blobs();
         const path = await blobs.persistBlob(target, dir, imageBytes, extension);
         return blobs.storeBlob(target, dir, imageBytes, mimeType, extension, path);
-      },
-      checkEncryption: (pdfBytes, pdfName) => {
-        const docs = this.sources.docs();
-        if (docs !== null) docs.checkPdfEncryptionBytes(pdfBytes, pdfName);
       },
     }, progress);
   }

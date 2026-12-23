@@ -43,6 +43,7 @@ export const webPdf: NativePdfium = {
     }
     try {
       const doc = await task.promise;
+      if (doc.numPages === 0) throw new Error('PDF 中没有页面');
       return {
         pageCount: doc.numPages,
         async page(index) {
@@ -80,9 +81,23 @@ export const webPdf: NativePdfium = {
   async extractText(bytes) {
     const doc = await webPdf.open(bytes);
     const pages: string[] = [];
+    let pagesRead = 0;
+    let firstError: unknown;
     try {
-      for (let index = 0; index < doc.pageCount; index++) pages.push(await (await doc.page(index)).text());
-      return pages.join('\n\n').trim();
+      // Match the desktop reader's physical page boundaries, including blanks
+      // and unreadable pages, so later text stays attached to the right page.
+      for (let index = 0; index < doc.pageCount; index++) {
+        try {
+          const page = await doc.page(index);
+          pages.push((await page.text()).replaceAll('\f', '\n').trim());
+          pagesRead++;
+        } catch (error) {
+          firstError ??= error;
+          pages.push('');
+        }
+      }
+      if (!pagesRead) throw firstError ?? new Error('PDF 中没有页面');
+      return pages.join('\f');
     } finally { await doc.close(); }
   },
 };

@@ -28,6 +28,7 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { countTextSegmentsForResource } from '../repository/index-content.ts';
 import { getFileIdByResourceRow, getPdfRuntimeFileRow } from '../repository/pdf.ts';
 import { hasUncoveredScannedOcrPages } from './pdf-ocr-merge.ts';
+import { readPdfPreviewMaxPages } from './pdf-preview.ts';
 import { PDF_TEXT_THRESHOLD } from './indexing-content.ts';
 import {
   VfsUnifiedRetriever, type RetrievalRuntime,
@@ -528,6 +529,7 @@ export function syncUnitsAfterPreviewExpansion(
       fileRow.ocrPagesJson,
       fileRow.extractedText,
       pdfTextThreshold,
+      readPdfPreviewMaxPages(db),
     );
 
   if (!hasUnindexedTextUnit && hasTextSegments && !needsScannedOcr) {

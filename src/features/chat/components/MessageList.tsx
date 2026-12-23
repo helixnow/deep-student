@@ -1498,6 +1498,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
     <div
       className="relative h-full"
       data-slot="message-list"
+      style={{ '--chat-input-overlap': `${inputOverlapPx}px` } as React.CSSProperties}
       data-active-chat-search={isSearchOpen && activeSearchMatch && (!desktopChatHeaderTarget || isSmallScreen) ? 'true' : undefined}
       data-chat-jump-visible={showScrollToBottom ? 'true' : undefined}
     >
@@ -1664,10 +1665,11 @@ const MessageListInner: React.FC<MessageListProps> = ({
                 ref={virtualizer.measureElement}
                 style={{
                   position: 'absolute',
-                  top: 0,
+                  // Sticky controls use the row's layout position. A translateY
+                  // offset would move them below the viewport in long threads.
+                  top: virtualRow.start,
                   left: 0,
                   width: '100%',
-                  transform: `translateY(${virtualRow.start}px)`,
                 }}
               >
                 {isUserMessage ? (
@@ -1687,8 +1689,7 @@ const MessageListInner: React.FC<MessageListProps> = ({
                   </motion.div>
                 ) : (
                   // P1-7: 新追加的助手消息轻量入场（与直渲模式一致，复用 chat-msg-enter）；
-                  // keyframes 只碰 opacity + 独立 translate，与外层虚拟行的
-                  // inline transform 定位互不冲突
+                  // keyframes 只碰 opacity + 独立 translate，不改变虚拟行布局。
                   <div className={cn(isNewlyAppended && ASSISTANT_ENTER_CLASS)}>
                     <MessageItem
                       messageId={messageId}

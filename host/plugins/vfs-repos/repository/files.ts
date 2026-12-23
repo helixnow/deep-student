@@ -720,6 +720,17 @@ export class FileRepo implements FileRepository {
     });
   }
 
+  backfillUploadMime(conn: SqlExecutor, file: VfsFile, mimeType: string): VfsFile {
+    return databaseResult(() => {
+      const type = mimeType.startsWith('image/') ? 'image' : file.fileType;
+      conn.run(`UPDATE files SET mime_type = ?1, "type" = ?2, updated_at = ?3
+        WHERE id = ?4 AND sha256 = ?5 AND file_name = ?6 AND mime_type IS ?7 AND "type" = ?8
+          AND status = 'active' AND deleted_at IS NULL`,
+      [mimeType, type, nextFileTimestamp(conn, file.id), file.id, file.sha256, file.fileName, file.mimeType ?? null, file.fileType]);
+      return this.getFile(conn, file.id) ?? file;
+    });
+  }
+
   backfillExtractedText(conn: SqlExecutor, fileId: string, extractedText: string): void {
     databaseResult(() => {
       conn.run(`UPDATE files SET extracted_text = ?1, updated_at = ?3

@@ -163,7 +163,13 @@ describe('plugin manager UI with a real Host', () => {
 
       await user.click(screen.getByRole('switch', { name: `停用 ${ID}` }));
       await waitFor(() => expect(host.runtime.get(ID)).toBeUndefined());
-      await waitFor(() => expect(screen.getByRole('switch', { name: `启用 ${ID}` })).not.toBeChecked());
+      // The switch flips optimistically. Wait for the Host refresh to finish
+      // before checking persistence and using the plugin's other actions.
+      await waitFor(() => {
+        const toggle = screen.getByRole('switch', { name: `启用 ${ID}` });
+        expect(toggle).not.toBeChecked();
+        expect(toggle).toBeEnabled();
+      });
       expect(host.ctx.get('exampleWebSearch')).toBeUndefined();
       expect((await packages.list())[0]?.enabled).toBe(false);
       expect((await store.read()).file.plugins[0]).toMatchObject({ id: ID, disabled: true, config: { label: 'configured-through-ui' } });

@@ -31,8 +31,17 @@ const RAW_REQUEST_BODY_TRUNCATED = '[truncated]';
  */
 export function handleBlockEvent(host: TauriAdapterHost, event: BackendEvent): void {
   if (!host.isSessionRuntimeOwner()) return;
+  if (event.sessionId && event.sessionId !== host.sessionId) return;
   const state = host.getCurrentState();
   if (host.cancelReplayPreparation) return;
+  // A confirmed stream owns the sequence space even if an older message
+  // has left the history window. Retries can rebind before stream_start.
+  const generation = host.streamExpectation?.streamGeneration ?? state.continuation?.streamGeneration;
+  if (generation != null) {
+    if (event.streamGeneration !== undefined && event.streamGeneration !== generation) return;
+    const owner = host.streamExpectation?.messageId ?? state.continuation?.messageId;
+    if (owner && event.messageId && event.messageId !== owner) return;
+  }
   // A continued answer has no variant tag on the wire. Check its owner
   // before either sequence bookkeeping or the per-block handlers run.
   if (event.streamRequestId && event.streamRequestId !== state.continuation?.streamRequestId) return;
@@ -43,8 +52,6 @@ export function handleBlockEvent(host: TauriAdapterHost, event: BackendEvent): v
     }
     delete host.streamExpectation.unconfirmedEvents;
   }
-  const generation = host.streamExpectation?.streamGeneration ?? state.continuation?.streamGeneration;
-  if (!event.variantId && event.streamGeneration !== undefined && generation !== undefined && event.streamGeneration !== generation) return;
   // Block and session events are delivered independently. A matching
   // request id proves admission even if stream_start is still queued.
   if (event.streamRequestId && state.continuation?.phase === 'sent' && event.streamGeneration !== undefined) {

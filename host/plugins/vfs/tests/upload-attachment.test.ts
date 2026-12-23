@@ -57,6 +57,18 @@ describe.skipIf(!ownerMediaKindPublished)('vfs_upload_attachment (production ent
     expect(second.sourceId).toBe(first.sourceId);
   });
 
+  it('recognizes generic PNG uploads before checking the declared attachment type', async () => {
+    const params = {
+      name: 'camera.PNG', mimeType: 'application/octet-stream', attachmentType: 'image',
+      base64Content: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+    };
+    await expect(host.invoke('vfs_upload_attachment', { params: { ...params, mimeType: 'text/plain' } }))
+      .rejects.toThrow(/attachment_type=image/);
+    const result = await host.invoke<UploadResult>('vfs_upload_attachment', { params });
+    expect(result.attachment.mimeType).toBe('image/png');
+    expect(result.processingStatus).toBeDefined();
+  });
+
   it('takes a staged upload in preference to base64 and removes the staged file', async () => {
     const dir = stagingDir(path.join(root, 'cache'));
     const bytes = Buffer.from('staged body');

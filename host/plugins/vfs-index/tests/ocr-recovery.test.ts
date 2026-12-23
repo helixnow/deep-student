@@ -71,6 +71,7 @@ function repositories(db: DatabaseHandle): VfsReposService {
       getBlobPath: (_db: unknown, _dir: unknown, hash: string) => blobFiles.get(hash) ?? null,
     },
     files: owner.files,
+    attachments: owner.attachments,
     exams: owner.exams,
     resources: owner.resources,
   } as unknown as VfsReposService;
@@ -122,6 +123,88 @@ const preview = JSON.stringify({
 });
 
 describe('Rust indexing.rs try_auto_ocr recovery', () => {
+  it.each(['pdf', 'image', 'trashed'])('drops late OCR after the source changes (%s)', async mode => {
+    const { db } = freshDb();
+    insertFile(db, mode === 'image' ? null : preview);
+    if (mode === 'image') db.run("UPDATE files SET mime_type='image/png', blob_hash='page_1' WHERE id='file_ocr'");
+    blob('page_1', 'first');
+    blob('page_2', 'second');
+    const emit = vi.fn();
+    const recognize = vi.fn(async () => {
+      if (mode === 'trashed') db.run("UPDATE files SET deleted_at=1 WHERE id='file_ocr'");
+      else db.run("UPDATE files SET blob_hash='page_2' WHERE id='file_ocr'");
+      return 'stale text';
+    });
+    const recovery = new VfsOcrRecovery({
+      db, readBytes, blobsDir: '/unused', repositories: () => repositories(db), events: { emit },
+      provider: { available: async () => true, recognize },
+    });
+    expect(await recovery.recover(resource(), () => undefined)).toBeNull();
+    expect(recognize).toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+    expect(db.pluck("SELECT ocr_pages_json FROM files WHERE id='file_ocr'")).toBeNull();
+    expect(db.pluck("SELECT ocr_text FROM resources WHERE id='res_ocr'")).toBeNull();
+  });
+
+  it('accepts a historical source link only if the file has no different owner', async () => {
+    const { db } = freshDb();
+    insertFile(db, preview, '["cached"]');
+    db.run("INSERT INTO resources (id,hash,type,storage_mode,data,source_id,created_at,updated_at) VALUES ('res_other','alt','file','external',NULL,'file_ocr',1,1)");
+    const recovery = new VfsOcrRecovery({
+      db, readBytes, blobsDir: '/unused', repositories: () => repositories(db),
+      provider: { available: async () => false, recognize: async () => '' },
+    });
+    const run = () => recovery.recover(resource({ id: 'res_other' }), () => undefined);
+    expect(await run()).toBeNull();
+    expect(db.pluck("SELECT ocr_text FROM resources WHERE id='res_other'")).toBeNull();
+    db.run("UPDATE files SET resource_id=NULL WHERE id='file_ocr'");
+    expect(await run()).toContain('cached');
+  });
+
+  it('preserves native pages and only recovers an aligned blank page once', async () => {
+    const { db } = freshDb();
+    insertFile(db, preview);
+    blob('page_1', 'first page');
+    blob('page_2', 'second page');
+    const recognize = vi.fn(async () => 'second');
+    const recovery = new VfsOcrRecovery({
+      readBytes, db, blobsDir: '/unused', repositories: () => repositories(db),
+      provider: { available: async () => true, recognize },
+    });
+    const run = (native: string[]) => recovery.recover(resource(), () => undefined, native);
+    await run(['first', '', 'last']);
+    expect(recognize).not.toHaveBeenCalled();
+    expect(await run(['first', ''])).toBe('second');
+    await run(['first', '']);
+    expect(recognize).toHaveBeenCalledOnce();
+    expect(JSON.parse(db.pluck<string>("SELECT ocr_pages_json FROM files WHERE id = 'file_ocr'")!))
+      .toMatchObject({ total_pages: 2, pages: [{ page_index: 1 }] });
+  });
+
+  it('limits OCR recovery to physical pages within the cap and preserves the document page count', async () => {
+    const { db } = freshDb();
+    const sparse = JSON.parse(preview);
+    sparse.totalPages = 5;
+    sparse.pages.reverse();
+    insertFile(db, JSON.stringify(sparse));
+    db.run("INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at) VALUES ('indexing.pdf_preview_max_pages', '1', 1)");
+    blob('page_1', 'first page');
+    blob('page_2', 'second page');
+    const recognize = vi.fn(async () => 'second').mockResolvedValueOnce('first');
+    const recovery = new VfsOcrRecovery({
+      readBytes, db, blobsDir: '/unused', repositories: () => repositories(db),
+      provider: { available: async () => true, recognize },
+    });
+    expect(await recovery.recover(resource(), () => undefined)).toBe('first');
+    expect(recognize).toHaveBeenCalledOnce();
+    expect(JSON.parse(db.pluck<string>("SELECT ocr_pages_json FROM files WHERE id = 'file_ocr'")!)).toMatchObject({
+      total_pages: 5, covered_pages: 1, pages: [{ page_index: 0 }],
+    });
+    db.run("UPDATE vfs_indexing_config SET value = '0' WHERE key = 'indexing.pdf_preview_max_pages'");
+    expect(await recovery.recover(resource(), () => undefined)).toBe('first\n\nsecond');
+    expect(recognize).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     { coveredPages: 2, totalPages: 2, pages: [{ pageIndex: 0, text: '已有第一页' }] },
     { covered_pages: 2, total_pages: 2, pages: [{ page_index: 0, text: '已有第一页' }] },
@@ -407,6 +490,83 @@ describe('Rust indexing.rs try_auto_ocr recovery', () => {
       resource: db.get('SELECT * FROM resources WHERE id = ?', ['res_ocr']),
       file: db.get('SELECT ocr_pages_json, processing_progress FROM files WHERE id = ?', ['file_ocr']),
     })}\n`);
+  });
+
+  it.each(['cancelled', 'running', 'disabled', 'no-images', 'unavailable'])(
+    'skips background image OCR for both image and file references when %s', async state => {
+      const { db } = freshDb();
+      insertFile(db, null);
+      db.run("UPDATE files SET mime_type='image/png', blob_hash='page_1', processing_status=? WHERE id='file_ocr'",
+        [state === 'cancelled' ? 'cancelled' : 'completed']);
+      blob('page_1', 'image bytes');
+      const recognize = vi.fn(async () => 'forbidden');
+      const recovery = new VfsOcrRecovery({
+        db, readBytes, blobsDir: '/unused', repositories: () => repositories(db),
+        pdfOcrConfig: () => ({
+          enabled: state !== 'disabled', ocrImages: state !== 'no-images', pdfTextThreshold: 100, ocrScannedPdf: true,
+        }),
+        isPdfRunning: () => state === 'running',
+        provider: { available: async () => state !== 'unavailable', recognize },
+      });
+      for (const resourceType of ['image', 'file'] as const) {
+        expect(await recovery.recover(resource({ resourceType }), () => undefined)).toBeNull();
+      }
+      expect(recognize).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['cancelled', 'replaced', 'failed', 'success'])('publishes only durable image OCR (%s)', async state => {
+    const { db } = freshDb();
+    insertFile(db, null);
+    db.run("UPDATE files SET mime_type='image/png', blob_hash='page_1', processing_status='completed', processing_progress=? WHERE id='file_ocr'",
+      [JSON.stringify({ stage: 'completed', mediaType: 'image', readyModes: ['image'], percent: 100 })]);
+    blob('page_1', 'image bytes');
+    const emit = vi.fn();
+    const recognize = vi.fn(async () => {
+      if (state === 'cancelled') db.run("UPDATE files SET processing_status='cancelled' WHERE id='file_ocr'");
+      if (state === 'replaced') db.run("UPDATE resources SET ocr_text='newer' WHERE id='res_ocr'");
+      return state === 'failed' ? '__OCR_FAILED__' : 'result';
+    });
+    const recovery = new VfsOcrRecovery({
+      db, readBytes, blobsDir: '/unused', repositories: () => repositories(db), events: { emit },
+      provider: { available: async () => true, recognize },
+    });
+    const expected = state === 'replaced' ? 'newer' : state === 'success' ? 'result' : null;
+    expect(await recovery.recover(resource(), () => undefined)).toBe(expected);
+    expect(db.pluck("SELECT ocr_text FROM resources WHERE id='res_ocr'")).toBe(expected);
+    if (state === 'success') {
+      expect(await recovery.recover(resource(), () => undefined)).toBe('result');
+      expect(emit).toHaveBeenCalledExactlyOnceWith('media-processing-progress', expect.objectContaining({
+        mediaType: 'image', status: expect.objectContaining({ readyModes: ['image', 'ocr'] }),
+      }));
+    } else expect(emit).not.toHaveBeenCalled();
+    expect(recognize).toHaveBeenCalledOnce();
+  });
+
+  it('recovers the original inline chat image when the upload had no OCR provider', async () => {
+    const { db } = freshDb();
+    const image = Buffer.from('inline image');
+    db.run(
+      `INSERT INTO resources (id, hash, type, storage_mode, data, created_at, updated_at)
+       VALUES ('res_img', 'h', 'image', 'inline', ?1, 1, 42)`, [image.toString('base64')],
+    );
+    db.run(
+      `INSERT INTO files (id, resource_id, blob_hash, sha256, file_name, size, "type", mime_type,
+         status, created_at, updated_at)
+       VALUES ('att_img', 'res_img', NULL, 'sha', 'scan.png', ?1, 'file', 'image/png',
+         'active', 1, 42)`, [image.length],
+    );
+    const recovery = new VfsOcrRecovery({
+      readBytes, db, blobsDir: '/unused', repositories: () => repositories(db),
+      provider: { available: async () => true, recognize: async (_url, bytes) => {
+        expect(Buffer.from(bytes)).toEqual(image);
+        return '图片文字';
+      } },
+    });
+    expect(await recovery.recover(resource({
+      id: 'res_img', sourceId: 'att_img', resourceType: 'image',
+    }), () => undefined)).toBe('图片文字');
+    expect(db.pluck("SELECT ocr_text FROM resources WHERE id = 'res_img'")).toBe('图片文字');
   });
 
   it('caches image OCR without touching resources.updated_at', async () => {

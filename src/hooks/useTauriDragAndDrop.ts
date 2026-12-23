@@ -13,31 +13,8 @@ import i18n from '@/i18n';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { isWebUiShell } from '@/utils/platform';
 import { STUDY_SPACE_CHANGED_EVENT } from '@/shared/study-space/types';
-
-const EXTENSION_TO_MIME: Record<string, string> = {
-  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
-  bmp: 'image/bmp', webp: 'image/webp', svg: 'image/svg+xml',
-  heic: 'image/heic', heif: 'image/heif',
-  pdf: 'application/pdf',
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  xlsx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.sheet',
-  xls: 'application/vnd.ms-excel',
-  xlsb: 'application/vnd.ms-excel.sheet.binary.macroEnabled.12',
-  ods: 'application/vnd.oasis.opendocument.spreadsheet',
-  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  txt: 'text/plain', md: 'text/markdown', csv: 'text/csv',
-  json: 'application/json', xml: 'application/xml',
-  html: 'text/html', htm: 'text/html',
-  epub: 'application/epub+zip', rtf: 'application/rtf',
-  zip: 'application/zip', rar: 'application/vnd.rar', '7z': 'application/x-7z-compressed',
-  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg',
-  m4a: 'audio/mp4', m4b: 'audio/mp4', flac: 'audio/flac', aac: 'audio/aac',
-  opus: 'audio/opus', wma: 'audio/x-ms-wma', aiff: 'audio/aiff', aif: 'audio/aiff',
-  caf: 'audio/x-caf', weba: 'audio/webm',
-  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
-  mkv: 'video/x-matroska', avi: 'video/x-msvideo', wmv: 'video/x-ms-wmv',
-  flv: 'video/x-flv', '3gp': 'video/3gpp',
-};
+import { resolveFileMimeType } from '@/shared/fileMime';
+export { mimeTypeFromFileName } from '@/shared/fileMime';
 
 const LIBRARY_MEDIA_EXTENSIONS = new Set([
   'mp3', 'wav', 'ogg', 'oga', 'm4a', 'm4b', 'flac', 'aac', 'opus', 'wma', 'aiff', 'aif', 'caf', 'weba',
@@ -84,12 +61,6 @@ export function lookupDroppedPathKind(targetPath: string): 'file' | 'directory' 
     return undefined;
   }
   return cached.kind;
-}
-
-/** 按文件名扩展名推断 MIME（未知扩展名返回 undefined） */
-export function mimeTypeFromFileName(name: string | null | undefined): string | undefined {
-  const match = /\.([a-z0-9]+)$/i.exec(name ?? '');
-  return match ? EXTENSION_TO_MIME[match[1].toLowerCase()] : undefined;
 }
 
 function isSupportedLibraryMediaFile(fileName: string, mimeType?: string): boolean {
@@ -673,8 +644,7 @@ export const useTauriDragAndDrop = ({
             }
 
             const fileName = itemPath.split(/[/\\]/).pop() || 'file';
-            const ext = fileName.includes('.') ? (fileName.split('.').pop()?.toLowerCase() ?? '') : '';
-            const mimeType = EXTENSION_TO_MIME[ext] || 'application/octet-stream';
+            const mimeType = resolveFileMimeType(fileName);
 
             if (maxFileSize && isSupportedLibraryMediaFile(fileName, mimeType)) {
               try {
@@ -761,8 +731,7 @@ export const useTauriDragAndDrop = ({
           }
 
           try {
-            const ext = fileName.split('.').pop()?.toLowerCase() || '';
-            const mimeType = EXTENSION_TO_MIME[ext] || 'application/octet-stream';
+            const mimeType = resolveFileMimeType(fileName);
             let finalFileName = fileName;
             if (!finalFileName.includes('.')) {
               const fallbackExt = isImage ? 'jpg' : 'bin';
@@ -926,7 +895,7 @@ export const useTauriDragAndDrop = ({
       if (libraryHandler && maxFileSize) {
         const directFiles: File[] = [];
         for (const file of candidateFiles) {
-          const mimeType = file.type || mimeTypeFromFileName(file.name) || 'application/octet-stream';
+          const mimeType = resolveFileMimeType(file.name, file.type);
           if (
             isSupportedLibraryMediaFile(file.name, mimeType)
             && file.size > maxFileSize

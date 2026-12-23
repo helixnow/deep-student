@@ -12,7 +12,7 @@ import { joinOcrPagesText, resolveFileIdForReadWithConn } from '../../repository
 import { inspectReadEntityWithConn } from '../../repository/resource-scope.ts';
 import { liveResourceHeader, resourceEvidence } from '../../repository/resource-evidence.ts';
 import { sourceIdForResource } from '../../repository/resource-tools.ts';
-import type { VfsFile } from '../../../vfs-repos/api.ts';
+import { storedPdfPageCount, type VfsFile } from '../../../vfs-repos/api.ts';
 import { readTranscriptRange, formatMediaTimestamp, mediaCitation, type TranscriptRead } from '../media-index.ts';
 import { buildDegradationInfo, collectReadAvailability, fitResourceReadResult, inferTypeFromId, pickResourceReadId,
   sanitizeReadResourceId, type ReadResourceType } from './resource-read-helpers.ts';
@@ -76,13 +76,16 @@ function requestedPageRange(args: Record<string, unknown>): PageRange | null {
 function previewImages(ctx: Context, preview: unknown, range?: PageRange | null): Record<string, unknown>[] {
   const pages = object(preview).pages;
   if (!Array.isArray(pages)) return [];
+  const seen = new Set<number>();
   return pages.flatMap((value, index) => {
-    const page = object(value), pageIndex = uint(page.pageIndex) ?? uint(page.page_index) ?? (range ? null : index);
-    if (pageIndex === null || (range && (pageIndex + 1 < range.start || pageIndex + 1 > range.end))) return [];
+    const page = object(value);
+    const pageIndex = uint(page.pageIndex ?? page.page_index ?? (range ? null : index));
+    if (pageIndex === null || seen.has(pageIndex) || (range && (pageIndex + 1 < range.start || pageIndex + 1 > range.end))) return [];
     const blobHash = str(page.compressedBlobHash) ?? str(page.compressed_blob_hash) ?? str(page.blobHash) ?? str(page.blob_hash);
     if (blobHash === null) return [];
+    seen.add(pageIndex);
     return [{ pageIndex, blobHash, imagePath: previewImagePath(ctx, blobHash) }];
-  });
+  }).sort((a, b) => a.pageIndex - b.pageIndex);
 }
 function filePreview(raw: string | undefined): Record<string, unknown> {
   if (!raw) return {};
@@ -124,7 +127,7 @@ function resourceReadMetadata(ctx: Context, type: string, id: string, file: VfsF
     }
     return { fileName: file.fileName, fileType: file.fileType, mimeType: file.mimeType ?? null, size: file.size,
       ...(id.startsWith('tb_') ? { title: file.fileName, lastPage: file.lastPage ?? null } : {}),
-      pageCount: file.pageCount || uint(preview.totalPages) || null, createdAt: file.createdAt, updatedAt: file.updatedAt ?? null,
+      pageCount: storedPdfPageCount(file.pageCount, preview), createdAt: file.createdAt, updatedAt: file.updatedAt ?? null,
       hasExtractedText: file.extractedText !== undefined && rustTrim(file.extractedText) !== '',
       hasOcrPages: file.ocrPagesJson !== undefined && rustTrim(file.ocrPagesJson) !== '', hasPreviewImages: images.length > 0, previewImages: images };
   });
@@ -367,7 +370,7 @@ export function executeResourceRead(
     try { media = readTranscriptRange(toolVfsDatabase(ctx).getConnSafe(), resolved.readId, timeStart, timeEnd); }
     catch (error) { ctx.logger.warn('[BuiltinResourceExecutor] transcript read failed for %s: %s', resolved.readId, detail(error)); }
   }
-  const pages = file?.pageCount || uint(preview.totalPages) || null;
+  const pages = storedPdfPageCount(file?.pageCount, preview);
   const selected = range && file ? pagedContent(ctx, file, pages, range) : null;
   const logical = selected?.content ?? media?.content ?? readContent();
   const hash = sha256HexSync(logical);

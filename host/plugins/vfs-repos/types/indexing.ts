@@ -110,10 +110,11 @@ export interface IndexUnitRepository {
   listPendingMm(conn: SqlExecutor, limit: number): VfsIndexUnit[];
   getStats(conn: SqlExecutor): UnitStats;
   getByResourceAndIndex(conn: SqlExecutor, resourceId: string, unitIndex: number): VfsIndexUnit | null;
+  coversUnitRange(conn: SqlExecutor, resourceId: string, count: number): boolean;
   batchCreate(conn: SqlExecutor, inputs: readonly CreateUnitInput[]): VfsIndexUnit[];
   syncUnits(conn: SqlExecutor, resourceId: string, inputs: readonly CreateUnitInput[]): SyncUnitsResult;
   syncMultimodalUnits(conn: SqlExecutor, resourceId: string, inputs: readonly CreateUnitInput[],
-    forceRebuild: boolean): SyncMultimodalUnitsResult;
+    forceRebuild: boolean, maxPages?: number): SyncMultimodalUnitsResult;
   clearMultimodalIndex(conn: SqlExecutor, resourceId: string): number;
 }
 /** VfsIndexSegment mirrors index_segment_repo.rs `VfsIndexSegment`. */

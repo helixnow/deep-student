@@ -143,6 +143,8 @@ export interface OpenBlockRecord {
   variantId?: string;
   /** 注册时间 */
   startedAt: number;
+  /** 同一批事件可能共用 start 之前的 Store 快照，首段应按块生命周期判断。 */
+  receivedText?: boolean;
 }
 
 /**
@@ -167,6 +169,10 @@ export interface OrphanTerminalEvent {
 export interface EventContext {
   /** 当前消息 ID */
   messageId: string;
+
+  /** Only newly created blocks in this reply have a wire order. */
+  blockStarts?: Map<string, number>;
+  startsReordered?: boolean;
 
   /** blockId 主键 → 打开中的块记录（生命周期 SSOT） */
   openBlocks: Map<string, OpenBlockRecord>;
@@ -203,12 +209,10 @@ export interface EventBridgeState {
   maxBufferSize: number;
   gapTimer: ReturnType<typeof setTimeout> | null;
   gapDetectedAt: number | null;
-  /**
-   * 🔧 P1: 首个被接受的 start 事件的 sequenceId（会话流基线）。
-   * 首包 start 的 sequenceId > 0 时，比它更早的序号事件属于「基线前事件」
-   * （乱序迟到），不再按过期事件误弃，而是去重后直接处理。
-   */
+  /** 已接收的最早 start 序号。序号按会话递增，流不一定从 0 开始。 */
   initialBaselineSeqId: number;
+  /** 超时或缓冲区满时已跳过缺口，收到最后一包仍需核对归档。 */
+  skippedGap: boolean;
 }
 
 interface ProcessedEventTracker {
@@ -298,6 +302,16 @@ export function isEventProcessed(sessionId: string, sequenceId: number): boolean
   return sequenceId <= tracker.floor || tracker.ids.has(sequenceId);
 }
 
+export function isBlockSequenceComplete(sessionId: string, lastId: number): boolean {
+  const state = bridgeStates.get(sessionId);
+  return !!state && !state.skippedGap && state.lastSequenceId >= lastId && isEventProcessed(sessionId, lastId);
+}
+
+export function blockStartSequences(sessionId: string, messageId: string): ReadonlyMap<string, number> | undefined {
+  const context = activeContexts.get(sessionId);
+  return context?.startsReordered && context.messageId === messageId ? context.blockStarts : undefined;
+}
+
 function markEventProcessed(sessionId: string, sequenceId: number): void {
   let tracker = processedEventIds.get(sessionId);
   if (!tracker) {
@@ -331,6 +345,7 @@ function getOrCreateBridgeState(sessionId: string): EventBridgeState {
       gapTimer: null,
       gapDetectedAt: null,
       initialBaselineSeqId: -1,
+      skippedGap: false,
     };
     bridgeStates.set(sessionId, state);
   }
@@ -378,10 +393,11 @@ export function clearBridgeState(sessionId: string): void {
  * keeping the gap buffer until its normal timeout would let terminal cleanup
  * discard valid final chunks.
  */
-export function flushPendingBackendEvents(store: ChatStore): void {
+export function flushPendingBackendEvents(store: ChatStore): boolean {
   const state = bridgeStates.get(store.sessionId);
-  if (!state || state.pendingEvents.size === 0) return;
-  skipGapAndFlush(store, state);
+  if (!state) return false;
+  if (state.pendingEvents.size > 0) skipGapAndFlush(store, state);
+  return state.skippedGap;
 }
 
 /**
@@ -409,6 +425,7 @@ export function resetBridgeState(sessionId: string): void {
   state.gapDetectedAt = null;
   state.lastSequenceId = -1;
   state.initialBaselineSeqId = -1;
+  state.skippedGap = false;
   state.pendingEvents.clear();
   
   // 🔧 清理已处理事件 ID，开始新的去重周期
@@ -567,6 +584,15 @@ export function handleBackendEventWithSequence(
   store: ChatStore,
   event: BackendEvent
 ): void {
+  // Reject stale packets before they can consume a sequence number or
+  // replace the current event context. Chunks usually only carry a block id.
+  if (event.sessionId && event.sessionId !== store.sessionId) return;
+  const current = store.currentStreamingMessageId;
+  if (current) {
+    if (event.messageId && event.messageId !== current && store.messageMap?.has(event.messageId)) return;
+    const owner = event.blockId && store.blocks?.get(event.blockId)?.messageId;
+    if (owner && owner !== current) return;
+  }
   if (conflictsWithContinuation(store, event)) return;
   const { sequenceId, type, variantId, phase } = event;
 
@@ -612,9 +638,9 @@ export function handleBackendEventWithSequence(
   const bridgeState = getOrCreateBridgeState(store.sessionId);
   const expectedSeqId = bridgeState.lastSequenceId + 1;
 
-  // 🔧 修复：如果是第一个事件（lastSequenceId === -1），需要确保 start 优先
-  // 乱序情况下 chunk 先到会导致 start 被丢弃，从而无法创建 block
-  if (bridgeState.lastSequenceId === -1) {
+  // 起点可能先收到兄弟块。若更早的 start 迟到，从它开始补齐，
+  // 已经处理过的序号由 processBufferedEvents 直接跳过。
+  if (bridgeState.lastSequenceId === -1 || sequenceId < bridgeState.initialBaselineSeqId) {
     if (phase !== 'start' && !MESSAGE_LEVEL_EVENT_TYPES.has(type)) {
       logMultiVariant('adapter', 'sequenceHandler_first_non_start_buffered', {
         type,
@@ -636,8 +662,10 @@ export function handleBackendEventWithSequence(
       message: 'Accepting first start event regardless of sequence ID',
     }, 'info');
 
-    // 🔧 P1: 记录基线序号。首包 start 的 sequenceId > 0 时，比它更早的
-    // 序号事件（乱序迟到）后续不再被过期分支误弃
+    if (sequenceId < bridgeState.initialBaselineSeqId) {
+      const context = activeContexts.get(store.sessionId);
+      if (context?.blockStarts) context.startsReordered = true;
+    }
     bridgeState.initialBaselineSeqId = sequenceId;
     markEventProcessed(store.sessionId, sequenceId);
     processEventInternal(store, event);
@@ -648,20 +676,6 @@ export function handleBackendEventWithSequence(
 
   // 1. 如果是过期事件，直接忽略
   if (sequenceId <= bridgeState.lastSequenceId) {
-    // 🔧 P1: 基线前事件（早于首个被接受的 start 的序号）是迟到而非重复：
-    // 首包 start 直接跳 lastSequenceId 后，这些事件曾被无条件丢弃，
-    // 导致更早发射的检索块等凭空消失。这里去重后直接处理（不推进游标）。
-    if (sequenceId < bridgeState.initialBaselineSeqId) {
-      logMultiVariant('adapter', 'sequenceHandler_pre_baseline_late', {
-        type,
-        variantId,
-        sequenceId,
-        baseline: bridgeState.initialBaselineSeqId,
-      }, 'warning');
-      markEventProcessed(store.sessionId, sequenceId);
-      processEventInternal(store, event);
-      return;
-    }
     if (shouldLogThisEvent && (variantId || type === 'variant_start')) {
       logMultiVariant('adapter', 'sequenceHandler_expired', {
         type,
@@ -674,7 +688,7 @@ export function handleBackendEventWithSequence(
   }
 
   // 2. 如果是期望的下一个事件，直接处理
-  if (sequenceId === expectedSeqId) {
+  if (sequenceId === expectedSeqId && !awaitsEarlierTextStart(store, bridgeState, event)) {
     if (shouldLogThisEvent && (variantId || type === 'variant_start')) {
       logMultiVariant('adapter', 'sequenceHandler_process', {
         type,
@@ -719,17 +733,27 @@ export function handleBackendEventWithSequence(
   ensureGapRecoveryTimer(store, bridgeState);
 }
 
-/**
- * 处理缓冲区中的连续事件
- */
+// 兄弟块先到时，下一个序号即使连续，也可能属于尚未创建的正文块。
+// 已打开和从历史恢复的块可立即写入，不等待其余块。
+function awaitsEarlierTextStart(store: ChatStore, state: EventBridgeState, event: BackendEvent): boolean {
+  if (state.initialBaselineSeqId <= 0 || event.phase === 'start' || !event.blockId) return false;
+  if (event.type !== 'content' && event.type !== 'thinking' && event.type !== 'generative_ui') return false;
+  return !activeContexts.get(store.sessionId)?.openBlocks.has(event.blockId)
+    && !store.blocks?.has(event.blockId);
+}
+
+/** 处理缓冲区中的连续事件。 */
 function processBufferedEvents(
   store: ChatStore,
   bridgeState: EventBridgeState
 ): void {
-  let nextSeqId = bridgeState.lastSequenceId + 1;
-
-  while (bridgeState.pendingEvents.has(nextSeqId)) {
-    const bufferedEvent = bridgeState.pendingEvents.get(nextSeqId)!;
+  for (let nextSeqId = bridgeState.lastSequenceId + 1; Number.isSafeInteger(nextSeqId); nextSeqId++) {
+    if (isEventProcessed(store.sessionId, nextSeqId)) {
+      bridgeState.lastSequenceId = nextSeqId;
+      continue;
+    }
+    const bufferedEvent = bridgeState.pendingEvents.get(nextSeqId);
+    if (!bufferedEvent || awaitsEarlierTextStart(store, bridgeState, bufferedEvent)) break;
     bridgeState.pendingEvents.delete(nextSeqId);
 
     markEventProcessed(store.sessionId, nextSeqId);
@@ -742,7 +766,6 @@ function processBufferedEvents(
       );
     }
     bridgeState.lastSequenceId = nextSeqId;
-    nextSeqId++;
   }
 
   // 缓冲区清空后取消 gap timer
@@ -779,14 +802,12 @@ function skipGapAndFlush(
   bridgeState: EventBridgeState
 ): void {
   if (bridgeState.pendingEvents.size === 0) return;
+  bridgeState.skippedGap = true;
 
   const sortedSeqIds = Array.from(bridgeState.pendingEvents.keys()).sort((a, b) => a - b);
-  const skippedFrom = bridgeState.lastSequenceId + 1;
-  const skippedTo = sortedSeqIds[0] - 1;
-
   console.warn(
-    `[EventBridge] Skipping gap: seqId ${skippedFrom}-${skippedTo} (${skippedTo - skippedFrom + 1} events lost). ` +
-      `Flushing ${sortedSeqIds.length} buffered events.`
+    `[EventBridge] Skipping gap after seqId ${bridgeState.lastSequenceId}. ` +
+      `Flushing ${sortedSeqIds.length} buffered events starting at ${sortedSeqIds[0]}.`
   );
 
   if (bridgeState.gapTimer) {
@@ -810,7 +831,7 @@ function skipGapAndFlush(
         error
       );
     }
-    bridgeState.lastSequenceId = seqId;
+    bridgeState.lastSequenceId = Math.max(bridgeState.lastSequenceId, seqId);
   }
 }
 
@@ -1319,6 +1340,12 @@ function dispatchBlockEvent(store: ChatStore, event: BackendEvent): void {
             store.updateBlock?.(blockId, { error: undefined, endedAt: undefined });
             store.updateBlockStatus?.(blockId, 'running');
           }
+          // Only a nonzero starting sequence can be overtaken by an earlier
+          // start. Record ids before onStart inserts them in the store.
+          if (blockId && !existingBlock && event.sequenceId !== undefined
+            && (context.blockStarts || (bridgeStates.get(store.sessionId)?.initialBaselineSeqId ?? 0) > 0)) {
+            (context.blockStarts ??= new Map()).set(blockId, event.sequenceId);
+          }
           // 如果后端传了 blockId，直接使用（多工具并发场景）；否则由前端创建
           effectiveBlockId = blockId
             ? handler.onStart(store, effectiveMessageId, startPayload, blockId)
@@ -1395,8 +1422,13 @@ function dispatchBlockEvent(store: ChatStore, event: BackendEvent): void {
         // 对于流式内容块（content, thinking），使用缓冲器减少 Store 更新频率
         // ⚠️ 热路径：此分支每个 token 级 chunk 都会执行，禁止无条件日志。
         if ((type === 'content' || type === 'thinking' || type === 'generative_ui') && chunk) {
+          const block = context.openBlocks.get(effectiveBlockId);
+          const firstText = type !== 'generative_ui' && !!block && !block.receivedText;
+          if (firstText) block.receivedText = true;
+          // 首段也先入队，避免越过同一块中尚未刷新的内容。
           chunkBuffer.setStore(store);
           chunkBuffer.push(effectiveBlockId, chunk, store.sessionId);
+          if (firstText) chunkBuffer.flushBlock(store.sessionId, effectiveBlockId);
 
           // 🔧 防闪退：定期保存流式块内容到后端
           // 🔧 P2修复：传递 sessionId 支持多会话并发清理

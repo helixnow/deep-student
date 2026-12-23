@@ -22,7 +22,7 @@ import { htmlToText, xmlTokens } from './document-xml.ts';
 import { testOcrEngine } from './ocr-engine-test.ts';
 import { registerHandoutCommands } from './register-handout.ts';
 import { isPlainTextCodeExtension } from './document-extensions.ts';
-import { checkPdfEncryption } from './pdf-encryption.ts';
+import { checkPdfEncryption, pdfEncryptionError } from './pdf-encryption.ts';
 import { epubFindRootFile, epubParseOpf } from './epub-structure.ts';
 import { resolveFile, sanitizeId } from './document-processing.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
@@ -100,8 +100,9 @@ async function extractText(fileName: string, bytes: Uint8Array): Promise<string>
     case '.html': case '.htm': return htmlToText(officeText.extractPlainText(bytes));
     case '.json': case '.xml': return officeText.extractPlainText(bytes);
     case '.pdf':
-      checkPdfEncryption(bytes, fileName);
-      return webPdf.extractText(bytes);
+      return webPdf.extractText(bytes).catch(error => {
+        throw pdfEncryptionError(bytes, fileName, error) ?? error;
+      });
     case '.epub': return (await extractEpub(bytes)).join('\n\n');
     case '.docx': {
       if (bytes.length >= 8 && [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1].every((b, i) => bytes[i] === b)) {

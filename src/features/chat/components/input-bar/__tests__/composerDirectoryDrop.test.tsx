@@ -196,6 +196,72 @@ describe('composer directory drops', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each(['remove', 'clear', 'queued', 'retained', 'folder removed'] as const)(
+    'protects processing while another session still holds the folder on %s', async action => {
+      const sourceId = 'file_shared';
+      host = cmd => {
+        if (cmd === 'vfs_import_directory') return receipt([item(sourceId, 'imported', 'scan.pdf')]);
+        if (cmd === 'vfs_get_resource_refs') return {
+          refs: [{ sourceId, type: 'file', name: 'scan.pdf', resourceHash: 'hash' }], totalCount: 1, truncated: false,
+        };
+      };
+      await open();
+      await drop();
+      await waitFor(() => expect(state().pendingContextRefs).toHaveLength(1));
+      if (action === 'queued') act(() => state().enqueueMessage('pdf', [], state().pendingContextRefs));
+      if (action === 'retained') act(() => state().retainUnsentDraft('pdf', [], state().pendingContextRefs));
+      if (action === 'folder removed') act(() => state().clearContextRefs());
+      act(() => state(second).addAttachment({
+        id: 'loose', name: 'scan.pdf', type: 'document', mimeType: 'application/pdf',
+        size: 20, sourceId, resourceId: 'res_scan', status: 'processing',
+      }));
+      act(() => action === 'remove' ? state(second).removeAttachment('loose') : state(second).clearAttachments());
+      expect(calls('vfs_cancel_pdf_processing')).toEqual(action === 'folder removed' ? [{ fileId: sourceId }] : []);
+    },
+  );
+
+  it.each(['folder', 'loose'] as const)('retains a %s source while a queued draft is closed or being edited', async kind => {
+    const sourceId = 'file_queued_' + kind;
+    const file = {
+      id: 'loose', name: 'scan.pdf', type: 'document' as const, mimeType: 'application/pdf', size: 20,
+      sourceId, resourceId: 'res_1234567890', status: 'processing' as const,
+    };
+    host = cmd => {
+      if (cmd === 'vfs_import_directory') return receipt([item(sourceId, 'imported', file.name)]);
+      if (cmd === 'vfs_get_resource_refs') return {
+        refs: [{ sourceId, type: 'file', name: file.name, resourceHash: 'hash' }], totalCount: 1, truncated: false,
+      };
+      if (cmd === 'vfs_create_or_reuse') return { resourceId: file.resourceId, hash: 'a'.repeat(64) };
+    };
+    const view = await open();
+    if (kind === 'folder') {
+      await drop();
+      await waitFor(() => expect(state().pendingContextRefs).toHaveLength(1));
+    } else act(() => state().addAttachment(file));
+    const refs = state().pendingContextRefs;
+    act(() => state().enqueueMessage('pdf', state().attachments, refs));
+    view.unmount();
+    await sessionManager.destroy(first);
+    const removeFromSecond = () => {
+      state(second).addAttachment(file);
+      state(second).removeAttachment(file.id);
+    };
+    removeFromSecond();
+    expect(calls('vfs_cancel_pdf_processing')).toEqual([]);
+    sessionManager.getOrCreate(first);
+    const [draft] = state().unsentDrafts;
+    expect(draft.contextRefs).toEqual(refs);
+    state().recallToDraft(draft.id);
+    removeFromSecond();
+    state().enqueueMessage('edited', state().attachments, state().pendingContextRefs);
+    removeFromSecond();
+    expect(calls('vfs_cancel_pdf_processing')).toEqual([]);
+    state().removeQueued(state().queuedMessages[0].id);
+    await sessionManager.destroy(first);
+    removeFromSecond();
+    expect(calls('vfs_cancel_pdf_processing')).toEqual([{ fileId: sourceId }]);
+  });
+
   it('follows short pages, keeps same-named files, and never reads a merged folder or submits an item twice', async () => {
     host = (cmd, args) => {
       if (cmd !== 'vfs_import_directory') return;

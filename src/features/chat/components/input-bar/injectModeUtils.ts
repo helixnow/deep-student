@@ -86,7 +86,8 @@ export function buildDefaultInjectModes(
   if (mediaType === 'pdf') {
     if (context?.readyModes?.length) {
       const ready = context.readyModes;
-      if (ready.includes('text')) return { pdf: ['text'] };
+      // A native text layer can cover only some of the pages of a scanned book.
+      if (ready.includes('text')) return { pdf: ready.includes('ocr') ? ['text', 'ocr'] : ['text'] };
       if (context.multimodal && ready.includes('image')) return { pdf: ['image'] };
       if (ready.includes('ocr')) return { pdf: ['ocr'] };
     }

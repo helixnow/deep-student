@@ -1,6 +1,7 @@
 /**
  * PDF/教材文本格式化与多模态页面读取：移植 `chat_v2/vfs_resolver.rs`。
  */
+import { distinctOcrPages, storedPdfPageCount } from '../../../vfs-repos/api.ts';
 import { readPageBase64 } from './page-blob.ts';
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
 import { textbookFileRow } from '../../repository/vfs-resolver-repository.ts';
@@ -46,19 +47,20 @@ export function formatPdfPagesText(vfsRef: VfsResourceRef, pages: readonly (stri
 }
 
 export function splitPdfTextByPage(text: string): string[] {
-  const parts = text.split('\u000c').map(part => rustTrim(part)).filter(part => part !== '');
-  return parts.length === 0 ? [rustTrim(text)] : parts;
+  // Empty pages still occupy a physical page number.
+  return text.split('\f').map(rustTrim);
 }
 
-export function formatPdfTextWithPageMarkers(vfsRef: VfsResourceRef, text: string): string {
+export function formatPdfTextWithPageMarkers(
+  vfsRef: VfsResourceRef, text: string, ocrPagesJson?: string | null, pageCount?: number | null,
+): string {
   const pages = splitPdfTextByPage(text);
-  let result = '';
-  pages.forEach((pageText, index) => {
-    if (rustTrim(pageText) === '') return;
-    if (result !== '') result += '\n\n';
-    result += formatPdfPageText(vfsRef, index + 1, pageText);
-  });
-  return result;
+  if (vfsRef.injectModes?.pdf == null && ocrPagesJson && pages.length > 1
+    && (!pageCount || pages.length === pageCount) && pages.includes('')) {
+    const ocr = parseOcrPagesJson(ocrPagesJson);
+    pages.forEach((page, index) => { if (!page) pages[index] = ocr[index] ?? ''; });
+  }
+  return formatPdfPagesText(vfsRef, pages) ?? '';
 }
 
 export function buildPdfMetaBlock(vfsRef: VfsResourceRef, totalPages: number | null): ContentBlock {
@@ -141,7 +143,16 @@ export function resolveMultimodalPages(
   const blocks: ContentBlock[] = [];
   let totalBytes = 0;
   let truncated = false;
-  for (const page of preview.pages.slice(0, MULTIMODAL_BUDGET_MAX_PAGES)) {
+  let lastSent = -1;
+  let attempts = 0;
+  for (const page of [...preview.pages].sort((a, b) => a.pageIndex - b.pageIndex)) {
+    if (page.pageIndex === lastSent) continue;
+    // Missing blobs still cost a database lookup and a possible file read.
+    if (attempts >= MULTIMODAL_BUDGET_MAX_PAGES) {
+      truncated = true;
+      break;
+    }
+    attempts++;
     if (totalBytes >= MULTIMODAL_BUDGET_MAX_BYTES) {
       truncated = true;
       logger.info(`[VfsResolver] ${label} ${vfsRef.sourceId} truncated: byte budget exceeded at page ${blocks.length}`);
@@ -161,42 +172,66 @@ export function resolveMultimodalPages(
         break;
       }
       totalBytes += base64Content.length;
+      lastSent = page.pageIndex;
       blocks.push(buildPdfPageLabelBlock(vfsRef, page.pageIndex + 1));
       blocks.push({ type: 'image', mediaType: compressed !== null ? 'image/jpeg' : page.mimeType, base64: base64Content });
     }
   }
-  if (preview.pages.length > MULTIMODAL_BUDGET_MAX_PAGES) truncated = true;
   return [blocks, truncated];
 }
 
 // ------------------------------------------------------------------ 教材
 
-/** `get_textbook_text_blocks`：OCR 仅在显式选择时注入，native text 独立开关。 */
-export function getTextbookTextBlocks(
+/** Keep original text and OCR separate but in physical page order. */
+export function getPdfTextBlocks(
   ocrPagesJson: string | null | undefined,
   extractedText: string | null | undefined,
-  vfsRef: VfsResourceRef,
+  ref: VfsResourceRef,
   includeOcr: boolean,
-  includeExtractedText: boolean,
+  includeText: boolean,
+  pageCount?: number | null,
 ): ContentBlock[] {
-  const blocks: ContentBlock[] = [];
-  if (includeOcr && ocrPagesJson != null && rustTrim(ocrPagesJson) !== '') {
-    const pages = parseOcrPagesJson(ocrPagesJson);
-    const result = formatPdfPagesText(vfsRef, pages);
-    if (result !== null) {
-      blocks.push(textBlock(
-        `<textbook_ocr title="${escapeXmlAttr(vfsRef.name)}">${result}</textbook_ocr>`,
-      ));
+  const native = includeText && extractedText && rustTrim(extractedText) ? extractedText : null;
+  const defaultScan = includeText && ref.injectModes?.pdf == null && !native;
+  const pages = (includeOcr || defaultScan) && ocrPagesJson
+    ? distinctOcrPages(parseOcrPagesJson(ocrPagesJson), native, pageCount) : [];
+  const name = escapeXmlAttr(ref.name);
+  const textbook = ref.type === 'textbook';
+  const wrap = (body: string, ocr: boolean) => {
+    const tag = textbook ? (ocr ? 'textbook_ocr' : 'textbook') : (ocr ? 'pdf_ocr' : 'pdf_text');
+    return `<${tag} ${textbook ? 'title' : 'name'}="${name}">${body}</${tag}>`;
+  };
+
+  if (native && pages.some(Boolean) && native.includes('\f')) {
+    const parts = splitPdfTextByPage(native);
+    if ((!pageCount || parts.length === pageCount) && pages.length <= parts.length) {
+      // An OCR reading that differs from the text layer belongs beside that page.
+      const sections: string[] = [];
+      const text: string[] = [];
+      parts.forEach((part, index) => {
+        const scan = pages[index];
+        if (scan) {
+          if (text.length) sections.push(wrap(text.splice(0).join('\n\n'), false));
+          sections.push(wrap(formatPdfPageText(ref, index + 1, scan), true));
+        }
+        if (part) text.push(formatPdfPageText(ref, index + 1, part));
+      });
+      if (text.length) sections.push(wrap(text.join('\n\n'), false));
+      return [textBlock(sections.join('\n\n'))];
     }
   }
-  if (includeExtractedText && extractedText != null && rustTrim(extractedText) !== '') {
-    const formatted = formatPdfTextWithPageMarkers(vfsRef, extractedText);
-    blocks.push(textBlock(
-      `<textbook title="${escapeXmlAttr(vfsRef.name)}">${formatted}</textbook>`,
-    ));
+
+  const blocks: ContentBlock[] = [];
+  const ocr = formatPdfPagesText(ref, pages);
+  if (ocr) blocks.push(textBlock(wrap(ocr, true)));
+  if (native) {
+    const formatted = formatPdfTextWithPageMarkers(ref, native, includeOcr ? null : ocrPagesJson, pageCount);
+    blocks.push(textBlock(wrap(formatted, false)));
   }
   return blocks;
 }
+
+export { getPdfTextBlocks as getTextbookTextBlocks };
 
 /** `resolve_textbook`：优先多模态页面图，否则 native text / OCR / 文件名兜底。 */
 export function resolveTextbook(
@@ -213,14 +248,15 @@ export function resolveTextbook(
 
   const fileName = row.fileName ?? vfsRef.name;
   const preview = parsePreviewJson(row.previewJson, logger, 'textbook');
-  const metaBlock = buildPdfMetaBlock(vfsRef, preview === null ? null : preview.totalPages);
+  const pageCount = storedPdfPageCount(row.pageCount, preview ?? row.previewJson);
+  const metaBlock = buildPdfMetaBlock(vfsRef, pageCount);
 
   if (includeImage && preview !== null) {
     const [blocks, truncated] = resolveMultimodalPages(db, blobsDir, preview, vfsRef, logger, 'textbook');
     if (blocks.length > 0) {
       const result: ContentBlock[] = [metaBlock, ...blocks];
-      const textBlocks = getTextbookTextBlocks(
-        row.ocrPagesJson, row.extractedText, vfsRef, includeOcr, includeText,
+      const textBlocks = getPdfTextBlocks(
+        row.ocrPagesJson, row.extractedText, vfsRef, includeOcr, includeText, pageCount,
       );
       if (textBlocks.length > 0) result.push(...textBlocks);
       if (truncated) {
@@ -232,8 +268,8 @@ export function resolveTextbook(
     }
   }
 
-  const textBlocks = getTextbookTextBlocks(
-    row.ocrPagesJson, row.extractedText, vfsRef, includeOcr, includeText,
+  const textBlocks = getPdfTextBlocks(
+    row.ocrPagesJson, row.extractedText, vfsRef, includeOcr, includeText, pageCount,
   );
   if (textBlocks.length > 0) return [metaBlock, ...textBlocks];
 

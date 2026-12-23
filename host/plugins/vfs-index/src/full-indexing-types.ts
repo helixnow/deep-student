@@ -37,6 +37,7 @@ export interface OcrRecovery {
   recover(
     resource: VfsResourceRecord,
     emit: (event: Record<string, unknown>) => void,
+    nativePages?: readonly string[],
   ): Promise<string | null>;
 }
 

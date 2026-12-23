@@ -28,7 +28,6 @@ export function useAttachmentUploadScope(
     store: ownerStore,
     disposed: false,
     localUploads: new Map<string, LocalUpload>(),
-    retries: new Map<string, { sourceId: string }>(),
     directoryPaths: pendingDirectories(ownerStore),
   }), [sessionId, ownerStore]);
   const currentScopeRef = useRef(scope);
@@ -63,6 +62,8 @@ export function useAttachmentUploadScope(
     let ownedPreviewUrl = file && !customPreviewUrl ? URL.createObjectURL(file) : undefined;
     const previewUrl = customPreviewUrl ?? ownedPreviewUrl;
     let finished = false;
+    let abandoned = false;
+    let onFinish: ((abandoned: boolean) => void) | undefined;
     let unsubscribeStore: (() => void) | undefined;
     let unsubscribeSession: (() => void) | undefined;
 
@@ -72,9 +73,10 @@ export function useAttachmentUploadScope(
     const removeLocalTask = () => {
       if (scope.localUploads.get(id)?.cancel === cancel) scope.localUploads.delete(id);
     };
-    const finish = () => {
+    const finish = (abandon = false) => {
       if (finished) return;
       finished = true;
+      abandoned = abandon;
       scope.directoryPaths.delete(id);
       unsubscribeStore?.();
       unsubscribeSession?.();
@@ -82,20 +84,21 @@ export function useAttachmentUploadScope(
         if (ownedPreviewUrl) URL.revokeObjectURL(ownedPreviewUrl);
         removeLocalTask();
       }
+      onFinish?.(abandoned);
     };
-    const cancel = () => {
+    const cancel = (abandon = false) => {
       if (ownedPreviewUrl) {
         URL.revokeObjectURL(ownedPreviewUrl);
         ownedPreviewUrl = undefined;
       }
-      finish();
+      finish(abandon);
       removeLocalTask();
       controller.abort();
       if (reader.readyState === FileReader.LOADING) reader.abort();
     };
-    const observe = (attachment?: { previewUrl?: string }) => {
+    const observe = (attachment?: { previewUrl?: string }, handled = false) => {
       if (!attachment) {
-        cancel();
+        cancel(!handled);
         return;
       }
       syncPreviewOwner(attachment);
@@ -104,7 +107,18 @@ export function useAttachmentUploadScope(
 
     if (store) {
       unsubscribeStore = store.subscribe((current, previous) => {
-        if (current.attachments !== previous.attachments) observe(getAttachment());
+        if (current.attachments === previous.attachments) return;
+        const attachment = getAttachment();
+        if (!attachment && onFinish) {
+          // During a batch clear, the store already cancelled any linked
+          // copy of this source. Only an unlinked upload needs our fallback.
+          const sourceId = previous.attachments.find(a => a.id === id)?.sourceId;
+          if (sourceId && previous.attachments.some(a => a.sourceId === sourceId && a.uploadStage !== 'creating')) {
+            observe(undefined, true);
+            return;
+          }
+        }
+        observe(attachment);
       });
       unsubscribeSession = sessionManager.subscribe((event) => {
         if (event.sessionId === ownerSessionId && (event.type === 'session-destroyed' || event.type === 'session-evicted')) {
@@ -120,11 +134,17 @@ export function useAttachmentUploadScope(
       previewUrl,
       signal: controller.signal,
       getAttachment,
+      // Release the in-flight source even after a late IPC response. Teardown
+      // or eviction does not by itself request cancellation of the host job.
+      onFinish: (callback: (abandoned: boolean) => void) => {
+        if (finished) callback(abandoned);
+        else onFinish = callback;
+      },
       isActive: () => !finished && isOwnerAlive() && (!store || Boolean(getAttachment())),
       finish,
       cancel,
     };
   }, [isOwnerAlive, scope]);
 
-  return { beginUpload, isCurrent, isOwnerAlive, ownerStore, attachmentRetries: scope.retries, directoryPaths: scope.directoryPaths };
+  return { beginUpload, isCurrent, isOwnerAlive, ownerStore, directoryPaths: scope.directoryPaths };
 }

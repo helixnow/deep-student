@@ -2,6 +2,7 @@
  * `page_rasterizer.rs` has no Rust unit tests; these are production-entry contract
  * tests through the provided `pageRasterizer` service (`host.ctx.pageRasterizer`).
  */
+import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { CommandError } from '../../../kernel/api.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
@@ -118,6 +119,22 @@ it('rasterize_pdf_cancellable renders the real PDF through nativePdfium and stor
     }]);
     expect(encodes).toEqual([{ width: 2550, height: 3300, format: 'jpeg', quality: 75 }]);
     expect(stored.map(s => [s.mime, s.ext])).toEqual([['image/jpeg', 'jpg']]);
+  } finally { await host.dispose(); }
+});
+
+it('imports question pages with text hints when the encrypted PDF opens without a password', async () => {
+  const pdf = readFileSync(new URL('../../vfs-index/tests/support/empty-user-password-rc4.pdf', import.meta.url));
+  const stored: Stored[] = [];
+  const { host, service } = await hostWith({
+    nativePdfium: pdfium, nativeImage: imageWithRecordedEncode([]), vfsRepo: blobRepo(stored),
+  });
+  try {
+    const result = await service.rasterizePdfCancellable(pdf.toString('base64'));
+    expect(result.pages.map(page => page.text_hint)).toEqual([
+      expect.stringContaining('Page one of the encrypted reference.'),
+      expect.stringContaining('Page two of the encrypted reference.'),
+    ]);
+    expect(stored).toHaveLength(2);
   } finally { await host.dispose(); }
 });
 

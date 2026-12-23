@@ -6,9 +6,10 @@
  * preview pages missing from the OCR cache, and merges incremental OCR results
  * without discarding previously recognized pages.
  */
-import { rustTrim } from '../../../platform/util/portable.ts';
+import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
+import { MAX_OCR_PAGES, mixedPdfPages } from '../../vfs-repos/api.ts';
 import { hasValidText, OCR_FAILED_MARKER } from './indexing-content.ts';
-import { parsePreviewJson, type PreviewPage } from './pdf-preview.ts';
+import { parsePreviewJson, pdfPagesWithinLimit, type PreviewPage } from './pdf-preview.ts';
 
 export interface StoredOcrBlock {
   text: string;
@@ -102,13 +103,17 @@ export function parseStoredOcrPagesMap(
   if (rawPages === null) return result;
 
   const failed = new Set<string>();
+  let maxRecordedIndex = -1;
   rawPages.forEach((entry, index) => {
     if (entry === null || typeof entry !== 'object') return;
     const pageRecord = entry as Record<string, unknown>;
-    const rawIdx = pageRecord['page_index'] ?? pageRecord['pageIndex'];
-    const pageIndex = typeof rawIdx === 'number' && Number.isInteger(rawIdx) && rawIdx >= 0
-      ? rawIdx
-      : index;
+    const pageIndex = (Object.hasOwn(pageRecord, 'page_index') ? pageRecord['page_index'] : pageRecord['pageIndex']) ?? index;
+    if (typeof pageIndex !== 'number' || !Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= MAX_OCR_PAGES) {
+      // A damaged index cannot be used to infer a successful legacy blank either.
+      maxRecordedIndex = Infinity;
+      return;
+    }
+    maxRecordedIndex = Math.max(maxRecordedIndex, pageIndex);
 
     const rawBlocks = Array.isArray(pageRecord['blocks']) ? pageRecord['blocks'] : null;
     const blocks: StoredOcrBlock[] = [];
@@ -137,7 +142,7 @@ export function parseStoredOcrPagesMap(
     const blockJoined = blocks.map((block) => block.text).join('\n');
     let finalBlocks: StoredOcrBlock[] | null = null;
     if (textField !== null && textField !== '' && textField !== OCR_FAILED_MARKER) {
-      finalBlocks = blockJoined.length >= textField.length
+      finalBlocks = utf8ByteLength(blockJoined) >= utf8ByteLength(textField)
         ? blocks
         : [{ text: textField, bbox: { ...DEFAULT_BBOX } }];
     } else if (blocks.length > 0) {
@@ -148,7 +153,8 @@ export function parseStoredOcrPagesMap(
     }
 
     if (finalBlocks !== null) {
-      result.set(ocrPageKey(pageIndex), { pageIndex, blocks: finalBlocks });
+      const key = ocrPageKey(pageIndex);
+      if (finalBlocks.length || !result.has(key)) result.set(key, { pageIndex, blocks: finalBlocks });
     } else {
       failed.add(ocrPageKey(pageIndex));
     }
@@ -157,9 +163,13 @@ export function parseStoredOcrPagesMap(
   // Older recovery records omitted successful blank pages. New writers store
   // explicit [] blocks, but their historical coverage counters also included
   // failed pages. Only the old format can imply a blank from an absent index.
+  // The old count measured rendered pages, not the last page number. A
+  // sparse preview (or an index beyond the count) invalidates that inference.
   const legacyTotal = record['total_pages'];
   if (!Object.hasOwn(record, 'covered_pages') && !Object.hasOwn(record, 'coveredPages')
     && typeof legacyTotal === 'number' && Number.isSafeInteger(legacyTotal) && legacyTotal > 0
+    && maxRecordedIndex < legacyTotal && previewPages.length >= legacyTotal
+    && previewPages.slice(0, legacyTotal).every((page, index) => Number(page.pageIndex) === index)
     && hasAnyNonEmptyOcrPage(result.values())) {
     for (const { pageIndex } of previewPages) {
       const key = ocrPageKey(pageIndex);
@@ -174,8 +184,10 @@ export function parseStoredOcrPagesMap(
 export function findMissingOcrPages(
   previewPages: readonly PreviewPage[],
   existing: ReadonlyMap<string, StoredOcrPage>,
+  nativePages?: readonly string[],
 ): PreviewPage[] {
-  return previewPages.filter(page => !existing.has(ocrPageKey(page.pageIndex)));
+  return previewPages.filter(page => !existing.has(ocrPageKey(page.pageIndex))
+    && (!nativePages || nativePages[Number(page.pageIndex)]?.trim() === ''));
 }
 
 /** Count only the consecutive prefix of successful pages, including blank pages. */
@@ -193,10 +205,15 @@ export function hasUncoveredScannedOcrPages(
   ocrPagesJson: string | null | undefined,
   extractedText: string | null | undefined,
   pdfTextThreshold: number | bigint,
+  configuredMaxPages = 0,
 ): boolean {
-  if (hasValidText(extractedText, pdfTextThreshold)) return false;
+  if (pdfTextThreshold <= 0) return false;
+  const scanned = !hasValidText(extractedText, pdfTextThreshold);
+  if (!scanned && !extractedText?.includes('\f')) return false;
   const preview = parsePreviewJson(previewJson ?? null);
   if (preview === null || preview.pages.length === 0) return false;
+  const native = scanned ? undefined : mixedPdfPages(extractedText, preview.totalPages, configuredMaxPages);
+  if (!scanned && !native) return false;
   const existing = parseStoredOcrPagesMap(ocrPagesJson, preview.pages);
-  return findMissingOcrPages(preview.pages, existing).length > 0;
+  return findMissingOcrPages(pdfPagesWithinLimit(preview.pages, configuredMaxPages), existing, native).length > 0;
 }

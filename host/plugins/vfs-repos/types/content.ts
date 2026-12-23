@@ -171,7 +171,7 @@ export type VfsAttachmentContentSource =
 export type PdfRenderProgress = (currentPage: number, totalPages: number) => void;
 /** Native document/PDF processing used by attachment uploads. */
 export interface AttachmentProcessingAdapter {
-  checkPdfEncryption(bytes: Uint8Array, name: string): void;
+  checkPdfEncryption(bytes: Uint8Array, name: string): void | Promise<void>;
   /**
    * F7 pdfium/image rendering is async; same stage/order as Rust pdf_preview.
    * `config` omitted = Rust `PdfPreviewConfig::default()`. `progress` is Rust

@@ -180,15 +180,32 @@ it('keeps unpaged extracted text available only for whole-document reads', async
     content: '--- 第 2 页 ---\nsecond', availability: { hasExtractedText: true, hasOcrPages: false },
   });
 });
+it('keeps aligned native text and orders unique preview images even with a short stored count', async () => {
+  const db = host.ctx.vfsDatabase.getConnSafe();
+  const preview = { totalPages: 3, pages: [2, 0, 2].map(pageIndex => ({ pageIndex, blobHash: 'page-' + pageIndex })) };
+  const native = 'first\fsecond\fthird';
+  const file = host.ctx.vfsRepo.files.createFileWithDocDataInFolder(db, 'stale-count', 'pages.pdf', 100,
+    'document', 'application/pdf', null, null, null, JSON.stringify(preview), native, 1);
+  db.run('UPDATE files SET ocr_pages_json = ? WHERE id = ?', [JSON.stringify(['first page only'.repeat(10)]), file.id]);
+  expect(await host.invoke('dstu_get_content', { path: '/' + file.id })).toBe(native);
+  expect((await read({ resource_id: file.id, page_start: 1, page_end: 3 })).output).toMatchObject({
+    totalPages: 3, content: expect.stringContaining('--- 第 3 页 ---\nthird'),
+    previewImages: [{ pageIndex: 0 }, { pageIndex: 2 }],
+  });
+});
 it('preserves blank physical pages and fills only the corresponding gaps from sparse OCR', async () => {
   const db = host.ctx.vfsDatabase.getConnSafe();
   const file = host.ctx.vfsRepo.files.createFileWithDocDataInFolder(db, 'hybrid-pdf', 'hybrid.pdf', 100,
     'document', 'application/pdf', null, null, null, null, '\fNative second\f\f', 4);
   const sparse = { pages: [{ pageIndex: 3, text: 'OCR fourth' }] };
   db.run('UPDATE files SET ocr_pages_json = ? WHERE id = ?', [JSON.stringify(sparse), file.id]);
+  const content = '--- 第 2 页 ---\nNative second\n\n--- 第 4 页 ---\nOCR fourth';
   const result = await read({ resource_id: file.id, page_start: 1, page_end: 4 });
-  expect(result.output).toMatchObject({ totalPages: 4, content: '--- 第 2 页 ---\nNative second\n\n--- 第 4 页 ---\nOCR fourth',
+  expect(result.output).toMatchObject({ totalPages: 4, content,
     pageNotIndexed: true, missingPageRanges: [{ start: 1, end: 1 }, { start: 3, end: 3 }] });
+  const full = await read({ resource_id: file.resourceId });
+  expect(full.output).toMatchObject({ content });
+  expect(await host.invoke('dstu_get_content', { path: '/' + file.id })).toBe(content);
 });
 it('maps the real essay-session owner DTO into resource metadata without losing its snake-case fields', async () => {
   const session = await host.invoke('dstu_create', { path: '/', options: { type: 'essay', name: 'Essay read', metadata: { essayType: 'narrative' } } }) as { id: string };

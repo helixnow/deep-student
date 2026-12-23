@@ -495,6 +495,10 @@ describe('WP-222 D33 public by-source AttachmentPreview consumption', () => {
     try {
       h.setPreview(`{"pages":[{"page_index":0,"blob_hash":"${h.blob.hash}"}]}`);
       await h.index();
+      h.setPreview('{"pages":[{"page_index":7,"blob_hash":""}]}');
+      await expect(h.index()).rejects.toThrow('多模态页面缺少可读取的原图或 blob_hash: [7]');
+      expect(h.db.pluck('SELECT mm_index_state FROM files WHERE id = ?1', [h.file.id])).toBe('indexed');
+      expect(h.owner.indexStates.getMmIndexState(h.db, h.resourceId)?.state).toBe('indexed');
       h.setPreview('{"pages":[{"page_index":1},{"page_index":2,"blob_hash":null}]}');
       expect(await h.index()).toEqual({ indexed_pages: 0, dimension: 0, failed_pages: [] });
       expect(h.db.pluck('SELECT mm_index_state FROM files WHERE id = ?1', [h.file.id])).toBe('disabled');
@@ -504,6 +508,7 @@ describe('WP-222 D33 public by-source AttachmentPreview consumption', () => {
       h.setPreview('{"pages":[{"page_index":7,"blob_hash":""}]}');
       await expect(h.index()).rejects.toThrow('多模态页面缺少可读取的原图或 blob_hash: [7]');
       expect(h.db.pluck('SELECT mm_index_state FROM files WHERE id = ?1', [h.file.id])).toBe('failed');
+      expect(h.owner.indexStates.getMmIndexState(h.db, h.resourceId)).toMatchObject({ state: 'failed', retryCount: 1 });
       expect(h.inputsSeen).toHaveLength(1);
       expect([...h.connection.tables.values()].flatMap(table => table.rows)).toEqual([]);
     } finally { await h.host.dispose(); }

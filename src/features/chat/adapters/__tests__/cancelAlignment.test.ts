@@ -60,12 +60,36 @@ describe('alignCancelledMessageWithArchive', () => {
     expect(live.get('b1')!.content).toBe('hello world');
   });
 
+  it.each([
+    [false, true, 'ABC'],
+    [true, false, 'ABC'],
+    [true, true, 'ABX'],
+  ] as const)('preserves divergent text unless a stopped reply fills a known hole (%s, %s, %s)', async (skippedGap, stoppedByUser, content) => {
+    const { h, live } = host([{ id: 'b1', messageId: 'm2', type: 'content', status: 'success', content: 'AC' }]);
+    const page = archived([{ id: 'b1', content }]);
+    Object.assign(page.messages[1], { sessionId: 's1', _meta: { stoppedByUser } });
+    invoke.mockResolvedValueOnce(page);
+    await expect(alignCancelledMessageWithArchive(h, 'm2', { skippedGap })).resolves.toBe(0);
+    expect(live.get('b1')!.content).toBe('AC');
+  });
+
   it('never drops visible text the archive does not contain', async () => {
     const { h, live, state } = host([{ id: 'b1', messageId: 'm2', type: 'content', status: 'success', content: 'hello world' }]);
     invoke.mockResolvedValueOnce(archived([{ id: 'b1', content: 'hello' }]));
     await expect(alignCancelledMessageWithArchive(h, 'm2')).resolves.toBe(0);
     expect(live.get('b1')!.content).toBe('hello world');
     expect(state.updateBlock).not.toHaveBeenCalled();
+  });
+
+  it('rejects a different session even if the archived text starts with the visible prefix', async () => {
+    const { h, live, state } = host([{ id: 'b1', messageId: 'm2', type: 'content', status: 'success', content: 'A' }]);
+    const page = archived([{ id: 'b1', content: 'AB' }, { id: 'new', content: 'late' }]);
+    Object.assign(page.messages[1], { sessionId: 'other', _meta: { stoppedByUser: true } });
+    invoke.mockResolvedValueOnce(page);
+    await expect(alignCancelledMessageWithArchive(h, 'm2')).resolves.toBe(0);
+    expect(live.get('b1')!.content).toBe('A');
+    expect(state.updateMessageMeta).not.toHaveBeenCalled();
+    expect(state.createBlockWithId).not.toHaveBeenCalled();
   });
 
   it('leaves the message alone if it started streaming again before the archive arrived', async () => {

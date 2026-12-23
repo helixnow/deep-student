@@ -7,17 +7,15 @@
  * 补上界面缺失的块、补全被截断的块内容。只增不删：存档没有而界面有的内容保持原样。
  */
 import { invoke } from '@tauri-apps/api/core';
-import { restoreArchivedReply } from '../../core/store/restoreActions';
+import { mergeExistingMessageReferences, restoreArchivedReply } from '../../core/store/restoreActions';
 import { reportAdapterError } from '../errors/adapterErrorChannel';
-import type { BlockStatus, BlockType, LoadSessionResponseType } from '../../core/types';
+import type { LoadSessionResponseType } from '../../core/types';
 import type { LoadMessagesPageResponseType, TauriAdapterHost } from './adapterHost';
 
 export type CancelAlignmentHost = Pick<
   TauriAdapterHost,
-  'sessionId' | 'store' | 'getCurrentState' | 'setupGeneration' | 'historyWindowStartOffset' | 'isSessionRuntimeOwner'
+  'sessionId' | 'store' | 'storeApi' | 'getCurrentState' | 'setupGeneration' | 'historyWindowStartOffset' | 'isSessionRuntimeOwner'
 >;
-
-type ArchivedBlock = LoadSessionResponseType['blocks'][number];
 
 /** 目标消息前后各留一条余量，避免窗口起点与 store 顺序有细微偏差时漏取。 */
 const PAGE_MARGIN = 1;
@@ -113,77 +111,105 @@ export async function recoverDetachedStream(
   }
 }
 
+/** A skipped packet can leave disjoint visible spans. Require every visible
+ * character in order, so filling holes never replaces or drops live text. */
+function containsVisibleText(archived: string, visible: string): boolean {
+  let next = 0;
+  for (let i = 0; i < archived.length && next < visible.length; i++) {
+    if (archived[i] === visible[next]) next++;
+  }
+  return next === visible.length;
+}
+
 /** @returns 新增或补全的块数 */
-export async function alignCancelledMessageWithArchive(host: CancelAlignmentHost, messageId: string): Promise<number> {
+export async function alignCancelledMessageWithArchive(
+  host: CancelAlignmentHost, messageId: string, options?: { skippedGap: boolean; missingVariantEnds?: ReadonlySet<string> },
+): Promise<number> {
   const generation = host.setupGeneration;
   const original = host.getCurrentState().messageMap?.get(messageId);
   if (!original) return 0;
   const archived = await loadArchivedMessage(host, messageId);
   if (!archived || generation !== host.setupGeneration || !host.isSessionRuntimeOwner()) return 0;
-  // 多变体消息的块挂在变体上，按消息追加会放错位置；交给下次加载会话恢复。
-  if ((archived.message.variants?.length ?? 0) > 1) return 0;
+  const { message } = archived;
+  if (message.role !== 'assistant' || (message.sessionId && message.sessionId !== host.sessionId)) return 0;
 
   const state = host.getCurrentState();
   // A later continuation may already have finished by the time the page arrives.
   if (state.currentStreamingMessageId === messageId || state.messageMap?.get(messageId) !== original) return 0;
 
-  const order = new Map(archived.message.blockIds.map((id, i) => [id, i]));
-  const blocks = archived.blocks
-    .filter((b) => b.messageId === messageId && order.has(b.id))
-    .sort((a, b) => order.get(a.id)! - order.get(b.id)!);
+  const stopped = message._meta?.stoppedByUser === true;
+  const cancelled = message.variants?.filter(v => v.status === 'cancelled') ?? [];
+  const variantIds = new Set(message.variants?.flatMap(v => v.blockIds));
+  // Parallel replies persist the union of all block IDs on the message. In
+  // the live store only shared blocks belong there. Keep variant blocks local.
+  const row = variantIds.size ? { ...message, blockIds: message.blockIds.filter(id => !variantIds.has(id)) } : message;
+  const { blocks: saved, message: restored } = restoreArchivedReply(
+    cancelled.length && !stopped ? { ...row, _meta: { ...row._meta, stoppedByUser: true } } : row,
+    archived.blocks,
+  );
+  const ids = new Set([...row.blockIds, ...variantIds]);
+  // A successful session may include failed or cancelled peers. The session
+  // result only stood in for variants whose own end event never arrived.
+  const terminals = new Map(restored.variants?.filter(v =>
+    message.sessionId === host.sessionId && options?.missingVariantEnds?.has(v.id)
+    && v.status !== 'pending' && v.status !== 'streaming',
+  ).map(v => [v.id, v]));
+  const terminalBlocks = new Set([...terminals.values()].flatMap(v => v.blockIds));
+  let blocks = state.blocks;
+  let changed = 0;
+  for (const id of ids) {
+    const blk = saved.get(id);
+    if (!blk) continue;
+    const live = blocks.get(id);
+    if (live && (live.messageId !== messageId || live.type !== blk.type)) continue;
+    if (live) {
+      const visible = live.content ?? '';
+      const recoverGap = options?.skippedGap && message.sessionId === host.sessionId
+        && (stopped || variantIds.has(id))
+        && (blk.type === 'content' || blk.type === 'thinking');
+      const longer = blk.content && blk.content.length > visible.length
+        && (blk.content.startsWith(visible) || (recoverGap && containsVisibleText(blk.content, visible)));
+      const settle = terminalBlocks.has(id) && (blk.type === 'content' || blk.type === 'thinking')
+        && (longer || blk.content === live.content)
+        && (blk.status !== live.status || !!blk.aborted !== !!live.aborted || blk.error !== live.error);
+      if (!longer && !settle) continue;
+      const patch = {
+        content: blk.content,
+        ...(settle ? { status: blk.status, error: blk.error, aborted: blk.aborted } : blk.aborted ? { aborted: true } : {}),
+      };
+      if (blocks === state.blocks) blocks = new Map(state.blocks);
+      blocks.set(id, { ...live, ...patch });
+      if (!host.storeApi) host.store.updateBlock(id, patch);
+    } else {
+      // Adapters without a writable store cannot attach a missing variant.
+      if (!host.storeApi) {
+        if (variantIds.has(id)) continue;
+        host.store.createBlockWithId(messageId, blk.type, id);
+        host.store.updateBlockStatus?.(id, blk.status);
+        host.store.updateBlock(id, blk);
+      }
+      if (blocks === state.blocks) blocks = new Map(state.blocks);
+      blocks.set(id, blk);
+    }
+    changed++;
+  }
 
-  const stoppedByUser = (archived.message._meta as { stoppedByUser?: boolean } | undefined)?.stoppedByUser === true;
-  if (stoppedByUser && !state.messageMap.get(messageId)?._meta?.stoppedByUser) {
+  const markStopped = stopped && !original._meta?.stoppedByUser;
+  if (host.storeApi && (changed || markStopped || terminals.size)) {
+    // Publish the restored blocks and their anchored order together. Creating
+    // live blocks here would re-add finished work to activeBlockIds.
+    const next = mergeExistingMessageReferences(original, row, blocks);
+    const aligned = {
+      ...next,
+      ...(markStopped ? { _meta: { ...next._meta, stoppedByUser: true } } : {}),
+      ...(terminals.size ? { variants: next.variants?.map(v => {
+        const end = terminals.get(v.id);
+        return end ? { ...v, status: end.status, error: end.error, usage: end.usage ?? v.usage } : v;
+      }) } : {}),
+    };
+    host.storeApi.setState({ blocks, messageMap: new Map(state.messageMap).set(messageId, aligned) });
+  } else if (markStopped) {
     host.store.updateMessageMeta(messageId, { stoppedByUser: true });
   }
-  const lastContentId = [...blocks].reverse().find((b) => b.type === 'content')?.id ?? null;
-
-  let changed = 0;
-  for (let i = 0; i < blocks.length; i++) {
-    const blk = blocks[i]!;
-    const hasSubsequentContent = blocks.slice(i + 1).some(
-      (later) => later.type === 'content' && typeof later.content === 'string' && later.content.trim().length > 0,
-    );
-    const shouldMarkAborted =
-      stoppedByUser
-      && (
-        (blk.type === 'content' && blk.id === lastContentId)
-        || (blk.type === 'thinking' && (!hasSubsequentContent || !blk.endedAt || blk.status !== 'success'))
-      );
-    const live = state.blocks.get(blk.id);
-    if (live && live.messageId !== messageId) continue;
-    if (!live) {
-      host.store.createBlockWithId(messageId, blk.type as BlockType, blk.id);
-      host.store.updateBlock(blk.id, {
-        ...archivedFields(blk),
-        ...(shouldMarkAborted ? { aborted: true } : {}),
-      });
-      changed += 1;
-      continue;
-    }
-    const visible = live.content ?? '';
-    if (typeof blk.content === 'string' && blk.content.length > visible.length && blk.content.startsWith(visible)) {
-      host.store.updateBlock(blk.id, {
-        content: blk.content,
-        ...(shouldMarkAborted ? { aborted: true } : {}),
-      });
-      changed += 1;
-    }
-  }
   return changed;
-}
-
-function archivedFields(blk: ArchivedBlock) {
-  return {
-    status: blk.status as BlockStatus,
-    content: blk.content,
-    toolName: blk.toolName,
-    toolInput: blk.toolInput as Record<string, unknown> | undefined,
-    toolOutput: blk.toolOutput,
-    citations: blk.citations,
-    error: blk.error,
-    startedAt: blk.startedAt,
-    endedAt: blk.endedAt,
-    firstChunkAt: blk.firstChunkAt,
-  };
 }

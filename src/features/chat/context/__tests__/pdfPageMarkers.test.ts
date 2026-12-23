@@ -7,9 +7,65 @@ import {
   textbookDefinition,
   formatPdfTextWithPageMarkers as formatTextbookPdfPages,
 } from '../definitions/textbook';
-import type { Resource } from '../types';
+import type { Resource, ResolvedResource } from '../types';
+
+function mixedResource(content: string, type: 'file' | 'textbook' = 'file', multimodalBlocks?: ResolvedResource['multimodalBlocks']): Resource {
+  return {
+    id: 'res_pdf', type, sourceId: 'file_mixed', hash: 'test', data: content, refCount: 1, createdAt: 0,
+    _resolvedResources: [{
+      sourceId: 'file_mixed', found: true, name: 'mixed.pdf', type, path: '/mixed.pdf',
+      resourceHash: 'test', content, multimodalBlocks,
+    }],
+  };
+}
 
 describe('formatPdfTextWithPageMarkers blank-page numbering preservation', () => {
+  it.each([fileDefinition, textbookDefinition])('keeps scanned cover and native page order for $typeId', definition => {
+    const format = (content: string) => {
+      const resource = mixedResource(content, definition.typeId === 'textbook' ? 'textbook' : 'file');
+      return definition.formatToBlocks(resource, { injectModes: { pdf: ['text', 'ocr'] } })
+        .slice(1).map(block => block.type === 'text' ? block.text : '').join('');
+    };
+    const cover = '<pdf_ocr name="mixed.pdf">--- 第 1 页 ---\ncover</pdf_ocr>';
+    const middle = '<pdf_ocr name="mixed.pdf">--- 第 2 页 ---\nscan</pdf_ocr>';
+    expect(format(cover + '\n\n\fbody')).toContain('第2页\nbody');
+    for (const content of [middle + '\n\nfirst\f\flast', 'first\f' + middle + '\flast']) {
+      expect(format(content).match(/第\d页\n\S+(?=<\/pdf_page>)/g))
+        .toEqual(['第1页\nfirst', '第2页\nscan', '第3页\nlast']);
+    }
+    expect(format('first\fsecond')).not.toContain('<ocr_status');
+    const scan = '<pdf_ocr name="mixed.pdf">--- 第 2 页 ---\n5 &lt; 7 &amp; 9 &gt; 2 --- 第 1 页 --- inline</pdf_ocr>';
+    expect(format('first\f' + scan + '\fend')).toContain('第2页\n5 &lt; 7 &amp; 9 &gt; 2 --- 第 1 页 --- inline');
+    const literal = format('first\fliteral --- 第 42 页 --- second\fend');
+    expect(literal).toContain('第1页\nfirst');
+    expect(literal).toContain('第2页\nliteral --- 第 42 页 --- second');
+  });
+
+  it('keeps scans in page order when truncating a long file', () => {
+    const scan = '<pdf_ocr name="mixed.pdf">--- 第 2 页 ---\n5 &lt; 7</pdf_ocr>';
+    const content = 'start ' + 'x'.repeat(100 * 1024) + '\f' + scan + '\fomitted';
+    const blocks = fileDefinition.formatToBlocks(mixedResource(content), { injectModes: { pdf: ['text', 'ocr'] } });
+    const output = blocks.slice(1).map(block => block.type === 'text' ? block.text : '').join('');
+    expect(output.match(/第\d页\n/g)).toEqual(['第1页\n', '第2页\n']);
+    expect(output).toContain('5 &lt; 7');
+    expect(output).not.toContain('omitted');
+    expect(output).toContain('File content truncated');
+  });
+
+  it('avoids repeating matching native and image OCR text while retaining OCR-only output', () => {
+    const resource = mixedResource('a & b\fbody', 'file', [
+      { type: 'text', text: '<page number="1">a &amp; b</page>' },
+      { type: 'image', mediaType: 'image/png', base64: 'QQ==' },
+    ]);
+    const all = fileDefinition.formatToBlocks(resource, { injectModes: { pdf: ['text', 'ocr', 'image'] } });
+    const ocr = fileDefinition.formatToBlocks(resource, { injectModes: { pdf: ['ocr'] } });
+    expect(all.filter(block => block.type === 'image')).toHaveLength(1);
+    for (const blocks of [all, ocr]) {
+      const output = blocks.map(block => block.type === 'text' ? block.text : '').join('');
+      expect(output.match(/a &amp; b/g)).toHaveLength(1);
+    }
+  });
+
   it('preserves original 1-based page numbers when middle pages are blank (file.ts)', () => {
     const raw = 'Page 1 intro\u000C   \u000CPage 3 content\u000C\u000CPage 5 table';
     const output = formatFilePdfPages('paper.pdf', 'att_pdf1', raw);

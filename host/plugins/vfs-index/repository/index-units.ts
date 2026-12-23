@@ -5,7 +5,7 @@
  * does not publish them yet. These functions are the minimal subset required by
  * `vfs/indexing.rs`; callers receive plain records.
  */
-import { rustTrim } from '../../../platform/util/portable.ts';
+import { cleanOcrText } from '../../vfs-repos/api.ts';
 import { nanoid } from 'nanoid';
 import { defineQuery } from '../../../platform/storage/query.ts';
 import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
@@ -158,8 +158,7 @@ export function getFullResource(db: SqlExecutor, resourceId: string): VfsResourc
 export function getResourceOcrText(db: SqlExecutor, resourceId: string): string | null {
   try {
     const value = db.pluck<unknown>('SELECT ocr_text FROM resources WHERE id = ?1', [resourceId]);
-    const content = nullableText(value);
-    return content === null || rustTrim(content) === '' ? null : content;
+    return cleanOcrText(nullableText(value));
   } catch {
     // Rust `query_row(...).ok().flatten()`: a missing table/row reads as absent.
     return null;

@@ -6,13 +6,21 @@
  * 因此发送路径必须同步清草稿，恢复时也要避开非 idle 会话。
  */
 
+const DRAFT_PREFIX = 'dstu.chatv2.draft.';
+const QUEUE_SUFFIX = '.queue';
+
 export function composerDraftStorageKey(sessionId: string | null | undefined): string | null {
-  return sessionId ? `dstu.chatv2.draft.${sessionId}` : null;
+  return sessionId ? DRAFT_PREFIX + sessionId : null;
 }
 
 // A normal send clears only the editor. Unsent queue entries have their own key.
 export function queueDraftStorageKey(sessionId: string): string {
-  return composerDraftStorageKey(sessionId) + '.queue';
+  return composerDraftStorageKey(sessionId) + QUEUE_SUFFIX;
+}
+
+export function queueDraftSessionId(key: string | null): string | undefined {
+  return key?.startsWith(DRAFT_PREFIX) && key.endsWith(QUEUE_SUFFIX)
+    ? key.slice(DRAFT_PREFIX.length, -QUEUE_SUFFIX.length) : undefined;
 }
 
 export function readComposerDraft(sessionId: string | null | undefined): string | null {

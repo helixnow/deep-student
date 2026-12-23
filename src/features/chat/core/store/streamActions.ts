@@ -4,6 +4,7 @@ import type { Message } from '../types/message';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { blockRegistry } from '../../registry';
 import { chunkBuffer } from '../middleware/chunkBuffer';
+import { blockStartSequences } from '../middleware/eventBridge';
 import { displaysContinuation, continuationBlockIds, rejectContinuation, restorePrefix } from './continuation';
 import { resetTransientRuntimes } from './transientRuntimeRegistry';
 
@@ -350,11 +351,15 @@ export function createStreamActions(
             if (currentMessageId) {
               const msg = newMessageMap.get(currentMessageId);
               if (msg) {
+                const starts = blockStartSequences(s.sessionId, currentMessageId);
                 const keyOf = (id: string): number => {
                   const b = newBlocks.get(id);
                   return (b?.firstChunkAt ?? b?.startedAt ?? 0) || 0;
                 };
                 const normalize = (ids: string[]): string[] | null => {
+                  // A late start was already inserted by sequence; local receipt
+                  // timestamps would undo the wire order at settlement.
+                  if (starts && ids.some(id => starts.has(id))) return null;
                   let disordered = false;
                   for (let i = 1; i < ids.length; i++) {
                     if (keyOf(ids[i]) < keyOf(ids[i - 1])) {

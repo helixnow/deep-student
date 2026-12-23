@@ -255,6 +255,13 @@ describe('S1-01(a) docx / xlsx import fallback & visible notifications', () => {
     expect(notifyMock).toHaveBeenCalledWith('success', 'finder.dragDrop.importSuccess:3');
   });
 
+  it('recovers missing image types without replacing a specific browser type', () => {
+    expect(resolveUploadMimeType('page.PNG', 'application/octet-stream', true)).toBe('image/png');
+    expect(resolveUploadMimeType('page.jpg', ' Binary/Octet-Stream ', true)).toBe('image/jpeg');
+    expect(resolveUploadMimeType('page.webp', '', true)).toBe('image/webp');
+    expect(resolveUploadMimeType('page.png', 'text/plain', true)).toBe('text/plain');
+  });
+
   it('normalizes generic browser MIME types (octet-stream / zip / empty) to canonical Office & document MIMEs', () => {
     expect(resolveUploadMimeType('guide.doc', 'application/octet-stream')).toBe('application/msword');
     expect(resolveUploadMimeType('lecture.url', '')).toBe('application/internet-shortcut');

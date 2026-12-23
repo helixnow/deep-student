@@ -55,6 +55,24 @@ export interface PdfRuntimeFile {
   compressedBlobHash: string | null;
 }
 
+/** Upload and indexing-time OCR must read the same original, including small inline attachments. */
+export async function readOriginalMediaBytes(
+  db: SqlExecutor,
+  blobsDir: string,
+  repos: VfsReposService | undefined,
+  file: Pick<PdfRuntimeFile, 'id' | 'blobHash'>,
+  readBytes: (path: string) => Promise<Uint8Array>,
+): Promise<Uint8Array | null> {
+  if (repos === undefined) throw new Error('L11 vfsRepo service is not available');
+  if (file.blobHash === null) {
+    // The repository distinguishes original Base64 from extracted text and legacy paths.
+    const source = repos.attachments.getContentSource(db, blobsDir, file.id);
+    return source?.kind === 'base64' ? repos.attachments.decodeBase64(source.data) : null;
+  }
+  const filePath = repos.blobs.getBlobPath(db, blobsDir, file.blobHash);
+  return filePath === null ? null : readBytes(filePath);
+}
+
 export interface PdfNativeRuntimeDeps {
   readonly db: SqlExecutor;
   readonly blobsDir: string;

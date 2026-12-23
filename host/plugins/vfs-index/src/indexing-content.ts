@@ -22,9 +22,7 @@ import {
 } from '../repository/index-state.ts';
 import {
   clearTextIndexRowsForResource, contentHashChanged, getExamIdForResource,
-  getExamPreviewJson, getFileExtractedTextById, getFileExtractedTextByResource,
-  getFileExtractedTextForRecovery, getFileOcrPagesById, getFileOcrPagesByResource,
-  getResourceOcrValue, getTextbookFileColumns, getTextbookPageColumns, getUnitIdAt,
+  getExamPreviewJson, getIndexFileColumns, getResourceOcrValue, getUnitIdAt, type ResourceFileColumns,
   hasLegacyUnpagedPdf, hasMediaTranscript, incrementEmbeddingDimCountRow,
   insertIndexingUnitRow, insertPlaceholderSegmentRow, listOrphanQueueEntries,
   listPrepareCandidates, markUnitIndexedRow, recoverStuckIndexingRows,
@@ -43,7 +41,8 @@ import {
 import { deleteLanceOrphan } from '../repository/index-segment.ts';
 import { getResource, isSourceSoftDeleted, sourceDisplayTitle } from '../repository/retrieval.ts';
 import type { VfsEmbeddingPipeline } from './embedding.ts';
-import type { QuestionRepository } from '../../vfs-repos/api.ts';
+import { parseOcrPagesJson, type QuestionRepository } from '../../vfs-repos/api.ts';
+export { parseOcrPagesJson };
 export const PDF_TEXT_THRESHOLD = 100;
 export const OCR_FAILED_MARKER = '__OCR_FAILED__';
 export const TRANSCRIPT_TEXT_SOURCE = 'transcript';
@@ -96,6 +95,12 @@ export function getSearchConfig(db: SqlExecutor): SearchConfig {
 
 // ---------------------------------------------------------------- resources
 
+function indexOcrPages(file: ResourceFileColumns): (string | null)[] {
+  if (!file.ocrPagesJson) return [];
+  const pages = parseOcrPagesJson(file.ocrPagesJson);
+  return file.pageCount && pages.length > file.pageCount ? pages.slice(0, file.pageCount) : pages;
+}
+
 export function resolveIndexableContent(
   db: SqlExecutor,
   resource: VfsResourceRecord,
@@ -111,14 +116,10 @@ export function resolveIndexableContent(
 
   switch (resource.resourceType) {
     case 'textbook': {
-      const textbookId = resource.sourceId?.startsWith('tb_') || resource.sourceId?.startsWith('file_')
-        ? resource.sourceId
-        : resource.id;
-      const file = getTextbookFileColumns(db, resource.id, textbookId);
+      const file = getIndexFileColumns(db, resource.id, resource.sourceId);
       if (file === undefined) break;
-      const pagesJson = file.ocrPagesJson;
-      if (pagesJson !== null) {
-        const joined = joinOcrPagesText(parseOcrPagesJson(pagesJson));
+      if (file.ocrPagesJson !== null) {
+        const joined = joinOcrPagesText(indexOcrPages(file));
         if (joined !== null) return joined;
       }
       const extracted = file.extractedText;
@@ -143,14 +144,8 @@ export function resolveIndexableContent(
     }
     case 'file':
     case 'image': {
-      let extracted: string | null = null;
-      if (resource.sourceId !== null
-        && (resource.sourceId.startsWith('att_') || resource.sourceId.startsWith('file_'))) {
-        extracted = getFileExtractedTextById(db, resource.sourceId);
-      }
-      if (extracted === null) {
-        extracted = getFileExtractedTextByResource(db, resource.id);
-      }
+      const file = getIndexFileColumns(db, resource.id, resource.sourceId);
+      let extracted = file?.extractedText ?? null;
       if (extracted !== null && rustTrim(extracted) === '') extracted = null;
       const latestOcr = getResourceOcrText(db, resource.id);
       if (extracted !== null || latestOcr !== null) {
@@ -169,16 +164,8 @@ export function resolveIndexableContent(
         }
         return extracted;
       }
-      let pagesJson: string | null = null;
-      if (resource.sourceId !== null
-        && (resource.sourceId.startsWith('att_') || resource.sourceId.startsWith('file_'))) {
-        pagesJson = getFileOcrPagesById(db, resource.sourceId);
-      }
-      if (pagesJson === null) {
-        pagesJson = getFileOcrPagesByResource(db, resource.id);
-      }
-      if (pagesJson !== null) {
-        const joined = joinOcrPagesText(parseOcrPagesJson(pagesJson), '第', '页');
+      if (file?.ocrPagesJson) {
+        const joined = joinOcrPagesText(indexOcrPages(file), '第', '页');
         if (joined !== null) return joined;
       }
       break;
@@ -200,21 +187,20 @@ export function resolveIndexablePages(
   resource: VfsResourceRecord,
 ): PageText[] | null {
   switch (resource.resourceType) {
+    case 'file':
     case 'textbook': {
-      const textbookId = resource.sourceId?.startsWith('tb_') || resource.sourceId?.startsWith('file_')
-        ? resource.sourceId
-        : resource.id;
-      const file = getTextbookPageColumns(db, resource.id, textbookId);
+      // Single-unit and legacy file indexes must preserve the same native pages
+      // as the per-page builders, even if OCR only covers part of the file.
+      const file = getIndexFileColumns(db, resource.id, resource.sourceId);
       if (file === undefined) break;
       const sourceId = resource.sourceId ?? resource.id;
-      const pagesJson = file.ocrPagesJson;
-      if (pagesJson !== null) {
-        const pages = parseOcrPagesJsonForPages(pagesJson, sourceId);
-        if (pages.length > 0) return pages;
-      }
       const native = nativePdfPages(file.extractedText, file.pageCount);
-      const pages = native?.flatMap((text, page_index) => text ? [{ page_index, text, source_id: sourceId }] : []);
-      if (pages?.length) return pages;
+      const ocr = indexOcrPages(file);
+      const pages = (native ?? ocr).flatMap((text, page_index) => {
+        const content = text || ocr[page_index];
+        return content ? [{ page_index, text: content, source_id: sourceId }] : [];
+      });
+      if (pages.length) return pages;
       break;
     }
     case 'exam': {
@@ -228,12 +214,8 @@ export function resolveIndexablePages(
       }
       break;
     }
-    case 'file':
     case 'image': {
-      const attachmentId = resource.sourceId?.startsWith('att_') ? resource.sourceId : null;
-      const pagesJson = attachmentId !== null
-        ? getFileOcrPagesById(db, attachmentId)
-        : getFileOcrPagesByResource(db, resource.id);
+      const pagesJson = getIndexFileColumns(db, resource.id, resource.sourceId)?.ocrPagesJson ?? null;
       if (pagesJson !== null) {
         const sourceId = resource.sourceId ?? resource.id;
         const pages = parseOcrPagesJsonForPages(pagesJson, sourceId);
@@ -251,77 +233,6 @@ export function resolveIndexablePages(
     if (pages !== null && pages.length > 0) return pages;
   }
   return null;
-}
-
-export function parseOcrPagesJson(json: string): Array<string | null> {
-  const trimmed = rustTrim(json);
-  if (trimmed === '') return [];
-  let value: unknown;
-  try {
-    value = JSON.parse(trimmed);
-  } catch {
-    return [];
-  }
-  const normalize = (text: string): string | null => {
-    const trimmedText = rustTrim(text);
-    return trimmedText === '' || trimmedText === OCR_FAILED_MARKER ? null : text;
-  };
-  if (Array.isArray(value)) {
-    // `Vec<Option<String>>` fails on any other element; the Value fallback then finds no `pages`.
-    if (!value.every((item) => item === null || typeof item === 'string')) return [];
-    return value.map((item) => (item === null ? null : normalize(item as string)));
-  }
-  if (value === null || typeof value !== 'object') return [];
-  const record = value as Record<string, unknown>;
-  const rawPages = Array.isArray(record['pages']) ? record['pages'] : null;
-  if (rawPages === null) return [];
-  const totalPagesRaw = record['total_pages'] ?? record['totalPages'];
-  let totalPages = typeof totalPagesRaw === 'number' && Number.isInteger(totalPagesRaw)
-    ? totalPagesRaw
-    : 0;
-  if (totalPages <= 0) {
-    let maxIndex = -1;
-    for (const page of rawPages) {
-      if (page === null || typeof page !== 'object') continue;
-      const pageRecord = page as Record<string, unknown>;
-      const index = pageRecord['page_index'] ?? pageRecord['pageIndex'];
-      if (typeof index === 'number' && Number.isInteger(index)) maxIndex = Math.max(maxIndex, index);
-    }
-    totalPages = maxIndex + 1;
-  }
-  totalPages = Math.max(totalPages, rawPages.length);
-  const result: Array<string | null> = new Array(totalPages).fill(null);
-  rawPages.forEach((page, index) => {
-    if (page === null || typeof page !== 'object') return;
-    const pageRecord = page as Record<string, unknown>;
-    const pageIndexRaw = pageRecord['page_index'] ?? pageRecord['pageIndex'];
-    const pageIndex = typeof pageIndexRaw === 'number' && Number.isInteger(pageIndexRaw)
-      ? pageIndexRaw
-      : index;
-    const blocks = Array.isArray(pageRecord['blocks']) ? pageRecord['blocks'] : [];
-    const blockParts: string[] = [];
-    for (const block of blocks) {
-      if (block === null || typeof block !== 'object') continue;
-      const blockText = (block as Record<string, unknown>)['text'];
-      if (typeof blockText !== 'string') continue;
-      const trimmedBlock = rustTrim(blockText);
-      if (trimmedBlock !== '') blockParts.push(trimmedBlock);
-    }
-    const blockText = blockParts.length === 0 ? null : blockParts.join('\n');
-    const rawText = pageRecord['text'];
-    const textField = typeof rawText === 'string' && rustTrim(rawText) !== ''
-      ? rustTrim(rawText)
-      : null;
-    let pageText: string | null = null;
-    if (blockText !== null && textField !== null) {
-      pageText = blockText.length >= textField.length ? blockText : textField;
-    } else {
-      pageText = blockText ?? textField;
-    }
-    while (result.length <= pageIndex) result.push(null);
-    result[pageIndex] = pageText === null ? null : pageText;
-  });
-  return result.map((text) => (text === null ? null : normalize(text)));
 }
 
 function parseOcrPagesJsonForPages(json: string, sourceId: string): PageText[] {

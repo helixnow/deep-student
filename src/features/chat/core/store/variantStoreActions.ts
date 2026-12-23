@@ -13,6 +13,7 @@ import {
   debouncedSwitchVariantBackend,
 } from './variantActions';
 import { sharedBlockIds } from './sharedContext';
+import { insertBlockOrdered } from './slices/storeHelpers';
 import { restoreArchivedReply } from './restoreActions';
 import { chunkBuffer } from '../middleware/chunkBuffer';
 import { EVENT_BRIDGE_GAP_TIMEOUT_MS } from '../constants';
@@ -813,34 +814,7 @@ export function createVariantStoreActions(
               }
               const blockIndex = draft.blockIds.indexOf(blockId);
               if (blockIndex !== -1) draft.blockIds.splice(blockIndex, 1);
-              if (targetVariant.blockIds.includes(blockId)) return;
-
-              // 🔧 按 startedAt 有序插入（与 createBlockInternal 同策略）：
-              // 晚到/重放块插入正确位置，避免残留在 variant.blockIds 末尾
-              const variantBlockStartedAt = s.blocks.get(blockId)?.startedAt ?? Date.now();
-              const existingVariantIds = targetVariant.blockIds;
-              const lastVariantBlockId = existingVariantIds.length > 0
-                ? existingVariantIds[existingVariantIds.length - 1]
-                : undefined;
-              const lastVariantBlock = lastVariantBlockId
-                ? s.blocks.get(lastVariantBlockId)
-                : undefined;
-              if (
-                !lastVariantBlockId ||
-                (lastVariantBlock?.startedAt ?? 0) <= variantBlockStartedAt
-              ) {
-                targetVariant.blockIds.push(blockId);
-              } else {
-                let variantInsertAt = existingVariantIds.length;
-                for (let vi = 0; vi < existingVariantIds.length; vi++) {
-                  const b = s.blocks.get(existingVariantIds[vi]);
-                  if (b !== undefined && (b.startedAt ?? 0) > variantBlockStartedAt) {
-                    variantInsertAt = vi;
-                    break;
-                  }
-                }
-                targetVariant.blockIds.splice(variantInsertAt, 0, blockId);
-              }
+              insertBlockOrdered(s, messageId, targetVariant.blockIds, blockId, s.blocks.get(blockId)?.startedAt ?? Date.now());
 
               const updatedVariant = draft.variants?.find(v => v.id === variantId);
               logMultiVariant('store', 'addBlockToVariant_complete', {

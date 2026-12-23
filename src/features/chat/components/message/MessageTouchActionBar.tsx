@@ -89,25 +89,6 @@ export const MessageTouchActionBar: React.FC<MessageTouchActionBarProps> = ({
     }, BACK_PRIORITY.overlay);
   }, [open]);
 
-  // Keep the active row inside the message viewport when it expands or a
-  // larger font, keyboard or composer changes the space above the input.
-  useEffect(() => {
-    const row = rootRef.current;
-    const list = row?.closest('[data-slot="message-list"]');
-    if (!open || !row || !list) return;
-    const reveal = () => {
-      const bounds = list.getBoundingClientRect();
-      const rect = row.getBoundingClientRect();
-      if (bounds.height && rect.height && (rect.top < bounds.top || rect.bottom > bounds.bottom)) {
-        row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      }
-    };
-    const observer = new ResizeObserver(reveal);
-    observer.observe(list);
-    observer.observe(row);
-    return () => observer.disconnect();
-  }, [open]);
-
   // 外点关闭（pointerdown：触摸滚动/拖选不产生 mousedown）+ Escape 关闭
   const handleDocumentPointerDown = useCallback((e: Event) => {
     const target = (e as PointerEvent).target as Node | null;

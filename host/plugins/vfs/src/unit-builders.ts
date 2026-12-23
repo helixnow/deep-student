@@ -1,7 +1,6 @@
 /** vfs/unit_builder/{trait_def,builders,registry}.rs. Pure per-resource unit construction. */
 import { rustTrim } from '../../../platform/util/portable.ts';
-import type { CreateUnitInput } from '../../vfs-repos/api.ts';
-import { parseOcrPagesJson } from '../repository/resources.ts';
+import { parseOcrPagesJson, previewImagesByPage, storedPdfPageCount, type CreateUnitInput } from '../../vfs-repos/api.ts';
 import { parseSerdeJson } from '../repository/json.ts';
 
 export interface UnitBuildInput {
@@ -26,22 +25,10 @@ function parsed(value: string | null | undefined): unknown {
   try { return parseSerdeJson(value); }
   catch { return undefined; }
 }
-function firstField(row: Record<string, unknown>, keys: string[]): unknown {
-  for (const key of keys) if (Object.hasOwn(row, key)) return row[key];
-  return undefined;
-}
 export function parsePreviewPages(json: string | null | undefined, count: number): Array<[string, string] | null> {
-  const raw = object(parsed(json)).pages;
-  const result: Array<[string, string] | null> = Array.isArray(raw) ? raw.map(value => {
-    const row = object(value);
-    const hash = firstField(row, ['compressedBlobHash', 'compressed_blob_hash', 'blobHash', 'blob_hash', 'hash', 'image_hash']);
-    const mime = firstField(row, ['mimeType', 'mime_type']);
-    return typeof hash === 'string' && hash !== ''
-      ? [hash, typeof mime === 'string' && mime.startsWith('image/') ? mime : 'image/png'] : null;
-  }) : [];
-  while (result.length < count) result.push(null);
-  return result;
+  return previewImagesByPage(object(parsed(json))['pages'], count);
 }
+
 function unit(input: UnitBuildInput, text: string | null, source: string | null, index = 0,
   image: [string, string] | null = null): CreateUnitInput {
   return { resourceId: input.resourceId, unitIndex: index, textContent: text, textSource: source,
@@ -51,17 +38,26 @@ function ocrPages(input: UnitBuildInput): Array<string | null> {
   return input.ocrPagesJson == null ? [] : parseOcrPagesJson(input.ocrPagesJson);
 }
 function pageUnits(input: UnitBuildInput): CreateUnitInput[] | undefined {
-  const count = input.pageCount;
-  if (count == null || count <= 0) return undefined;
-  const preview = parsePreviewPages(input.previewJson, count);
+  const metadata = object(parsed(input.previewJson));
+  const scans = ocrPages(input);
+  const hasWhole = !!input.extractedText?.trim();
+  const count = storedPdfPageCount(input.pageCount, metadata)
+    ?? (!hasWhole && !input.ocrText?.trim() ? storedPdfPageCount(scans.length, null) : null);
+  if (count === null) return hasWhole || (input.resourceType === 'textbook' && input.ocrText?.trim())
+    ? fileUnits(input) : undefined;
+  const preview = previewImagesByPage(metadata['pages'], count);
   const hasPreview = preview.some(p => p !== null);
   const parts = input.extractedText?.split('\f').map(rustTrim);
   const native = parts?.length === count && (count === 1 || input.extractedText!.includes('\f')) ? parts : undefined;
-  const ocr = ocrPages(input).slice(0, count);
-  const hasOcr = ocr.some(p => p !== null);
-  const hasWhole = input.extractedText != null && rustTrim(input.extractedText) !== '';
-  if (native === undefined && ((hasWhole && !hasOcr) || (!hasOcr && !hasPreview))) return undefined;
-  if (count === 1 && !hasPreview) return undefined;
+  const ocr = scans.slice(0, count);
+  const hasOcr = ocr.some(Boolean);
+  // Out-of-range scans cannot replace unpaginated native text. Conversely,
+  // a scan with no preview can have its only text in the page cache.
+  if (count === 1 && !hasPreview) {
+    return fileUnits({ ...input, pageCount: 1, ocrText: ocr[0] || input.ocrText });
+  }
+  if (hasWhole && !hasOcr && !native) return fileUnits(input);
+  if (!native && !hasOcr && !hasPreview) return undefined;
   return Array.from({ length: count }, (_, index) => {
     const nativeText = native?.[index];
     const text = nativeText ? nativeText : ocr[index] ?? null;
@@ -74,12 +70,17 @@ function fileUnits(input: UnitBuildInput): CreateUnitInput[] {
   const duplicate = input.extractedText != null && input.ocrText != null
     && compact(input.extractedText) === compact(input.ocrText);
   const ocr = input.ocrText != null && rustTrim(input.ocrText) !== '' && !duplicate;
+  // Finder interprets unitIndex as a physical page number. Extra OCR is not another page.
+  if (native && ocr && (input.pageCount === 1 || input.resourceType === 'textbook')) {
+    return [unit(input, `${input.extractedText}\n${input.ocrText}`, 'native')];
+  }
   const units: CreateUnitInput[] = [];
   if (native) units.push(unit(input, input.extractedText!, 'native'));
   if (ocr) units.push(unit(input, input.ocrText!, 'ocr', units.length));
   return units.length === 0 ? [unit(input, null, null)] : units;
 }
 function legacyPages(input: UnitBuildInput, count: number, ocr: Array<string | null>): CreateUnitInput[] {
+  count = storedPdfPageCount(count, null) ?? (count === 0 ? 0 : ocr.length || 1);
   const preview = parsePreviewPages(input.previewJson, count);
   return Array.from({ length: count }, (_, index) => {
     const text = ocr[index] ?? null;

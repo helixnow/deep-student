@@ -628,8 +628,13 @@ async function runHeavy(
     if (fileBytes.length < 5 || !header.every((byte, i) => fileBytes[i] === byte)) {
       fail(AppError.validation(`文件 '${fileName}' 不是有效的 PDF 文档（缺少 PDF 文件头）`));
     }
-    try { deps.docs.checkPdfEncryptionBytes(fileBytes, fileName); }
-    catch (error) { fail(AppError.validation(errorText(error))); }
+    try {
+      if (repos.attachmentProcessing?.checkPdfEncryption) {
+        await repos.attachmentProcessing.checkPdfEncryption(fileBytes, fileName);
+      } else {
+        deps.docs.checkPdfEncryptionBytes(fileBytes, fileName);
+      }
+    } catch (error) { fail(AppError.validation(errorText(error))); }
   }
 
   let conn: SqlExecutor;

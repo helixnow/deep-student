@@ -6,7 +6,7 @@
  * indexing service so no SQL leaks into `src/`.
  */
 import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
-import type { VfsReposService } from '../../vfs-repos/api.ts';
+import { storedPdfPageCount, type VfsReposService } from '../../vfs-repos/api.ts';
 import { nowMs } from './index-state.ts';
 import {
   vfsRecoveryOwnerWrites, vfsTableOwners, requireVfsTableOwners, type PdfResourceOwnerWrites,
@@ -36,58 +36,25 @@ export interface ResourceFileColumns {
   pageCount: number | null;
 }
 
-function fileColumns(row: Row): ResourceFileColumns {
+// A source id is also used by legacy files without a resource_id. Never follow
+// it into a different resource after the file has been replaced or rebound.
+const indexFileFilter = `WHERE (resource_id = ?1 OR (id = ?2 AND resource_id IS NULL))
+  AND deleted_at IS NULL AND status = 'active'
+  ORDER BY resource_id IS NOT NULL DESC, id = ?2 DESC LIMIT 1`;
+
+export function getIndexFileColumns(
+  db: SqlExecutor, resourceId: string, sourceId: string | null,
+): ResourceFileColumns | undefined {
+  const row = db.get(
+    `SELECT ocr_pages_json, extracted_text, page_count, preview_json FROM files ${indexFileFilter}`,
+    [resourceId, sourceId],
+  );
+  if (!row) return undefined;
   return {
     ocrPagesJson: nullableText(row['ocr_pages_json']),
     extractedText: nullableText(row['extracted_text']),
-    pageCount: row['page_count'] === null || row['page_count'] === undefined
-      ? null
-      : integer(row['page_count']),
+    pageCount: storedPdfPageCount(integer(row['page_count']), row['preview_json']),
   };
-}
-
-/** Textbook extraction: `files WHERE resource_id = ?1`, then `files WHERE id = ?1`. */
-export function getTextbookFileColumns(
-  db: SqlExecutor,
-  resourceId: string,
-  textbookId: string,
-): ResourceFileColumns | undefined {
-  let row = db.get(
-    'SELECT ocr_pages_json, extracted_text FROM files WHERE resource_id = ?1',
-    [resourceId],
-  );
-  if (row === undefined && textbookId !== resourceId) {
-    row = db.get(
-      'SELECT ocr_pages_json, extracted_text FROM files WHERE id = ?1',
-      [textbookId],
-    );
-  }
-  return row === undefined
-    ? undefined
-    : {
-      ocrPagesJson: nullableText(row['ocr_pages_json']),
-      extractedText: nullableText(row['extracted_text']),
-      pageCount: null,
-    };
-}
-
-/** `resolve_indexable_pages` textbook branch (includes `page_count`). */
-export function getTextbookPageColumns(
-  db: SqlExecutor,
-  resourceId: string,
-  textbookId: string,
-): ResourceFileColumns | undefined {
-  let row = db.get(
-    'SELECT ocr_pages_json, extracted_text, page_count FROM files WHERE resource_id = ?1',
-    [resourceId],
-  );
-  if (row === undefined && textbookId !== resourceId) {
-    row = db.get(
-      'SELECT ocr_pages_json, extracted_text, page_count FROM files WHERE id = ?1',
-      [textbookId],
-    );
-  }
-  return row === undefined ? undefined : fileColumns(row);
 }
 
 export function getExamIdForResource(db: SqlExecutor, resourceId: string): string | null {
@@ -105,31 +72,12 @@ export function getExamPreviewJson(db: SqlExecutor, resourceId: string): string 
   ));
 }
 
-export function getFileExtractedTextById(db: SqlExecutor, fileId: string): string | null {
-  return nullableText(db.pluck<unknown>(
-    'SELECT extracted_text FROM files WHERE id = ?1',
-    [fileId],
-  ));
-}
-
-export function getFileExtractedTextByResource(
-  db: SqlExecutor,
-  resourceId: string,
-): string | null {
-  return nullableText(db.pluck<unknown>(
-    'SELECT extracted_text FROM files WHERE resource_id = ?1',
-    [resourceId],
-  ));
-}
-
-/** Auto-OCR recovery probe: `WHERE id = ?1 OR resource_id = ?1 LIMIT 1`. */
 export function getFileExtractedTextForRecovery(
-  db: SqlExecutor,
-  fileIdOrResourceId: string,
+  db: SqlExecutor, resourceId: string, sourceId: string | null,
 ): string | null {
   return nullableText(db.pluck<unknown>(
-    'SELECT extracted_text FROM files WHERE id = ?1 OR resource_id = ?1 LIMIT 1',
-    [fileIdOrResourceId],
+    `SELECT extracted_text FROM files ${indexFileFilter}`,
+    [resourceId, sourceId],
   ));
 }
 
@@ -247,16 +195,6 @@ export function getFileOcrPagesById(db: SqlExecutor, fileId: string): string | n
   ));
 }
 
-export function getFileOcrPagesByResource(
-  db: SqlExecutor,
-  resourceId: string,
-): string | null {
-  return nullableText(db.pluck<unknown>(
-    'SELECT ocr_pages_json FROM files WHERE resource_id = ?1',
-    [resourceId],
-  ));
-}
-
 // ---------------------------------------------------------------- unit / index SQL
 
 export function contentHashChanged(db: SqlExecutor, resourceId: string): boolean {
@@ -269,7 +207,8 @@ export function contentHashChanged(db: SqlExecutor, resourceId: string): boolean
 export function hasLegacyUnpagedPdf(db: SqlExecutor, resourceId: string): boolean {
   return Number(db.pluck<unknown>(
     `SELECT COUNT(*) > 0 FROM files
-     WHERE (resource_id = ?1 OR id = (SELECT source_id FROM resources WHERE id = ?1))
+     WHERE (resource_id = ?1 OR (resource_id IS NULL AND id = (SELECT source_id FROM resources WHERE id = ?1)))
+       AND status = 'active' AND deleted_at IS NULL
        AND COALESCE(page_count, 0) > 1
        AND extracted_text IS NOT NULL AND instr(extracted_text, char(12)) = 0`,
     [resourceId],

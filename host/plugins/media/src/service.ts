@@ -21,6 +21,7 @@ import {
 import { bindImportedSubtitle } from './media-commands.ts';
 import { exportSegments, parseSubtitle } from './subtitle.ts';
 import { DocumentParser, isPlainTextCodeExtension } from './document-parser.ts';
+import { checkPdfEncryption } from './pdf-encryption.ts';
 import type {
   NativeOffice, NativeOfficeText, NativeOfficeWriter,
 } from '../../../platform/native/office/api.ts';
@@ -176,7 +177,7 @@ export class DocsCordisService extends Service implements DocsService {
     this.parser.checkOfficeEncryption(bytes, fileName);
   }
   checkPdfEncryptionBytes(bytes: Uint8Array, fileName: string): void {
-    this.parser.checkPdfEncryption(bytes, fileName);
+    checkPdfEncryption(bytes, fileName);
   }
   async generateDocxFromSpec(spec: unknown): Promise<Uint8Array> {
     return this.parser.generateDocxFromSpec(spec);

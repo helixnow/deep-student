@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import * as pageBlob from '../src/vfs-resolver/page-blob.ts';
+import { MULTIMODAL_BUDGET_MAX_PAGES } from '../src/vfs-resolver/pdf.ts';
 import { inMemoryVfsDb, type VfsTestDb } from './vfs-support.ts';
 import { createVfsResolver, resolveContextRefDataToContent, extractMindmapOutline,
   type VfsResourceRef, type VfsResolverServices } from '../src/vfs-resolver.ts';
@@ -98,7 +100,33 @@ it('uses vfsRepo compressed image MIME and adds only OCR when the model cannot c
   const downgraded = await f.resolve(f.ref('image'), false);
   expect(downgraded).toHaveLength(2);
   expect(downgraded[1]).toEqual({ type: 'text', text: '<image_ocr name="A&quot;&amp;">ocr&lt;&amp;</image_ocr>' });
+  f.db.db.exec("UPDATE resources SET ocr_text = ' __OCR_FAILED__ '");
+  expect(JSON.stringify(await f.resolve(f.ref('image'), false))).not.toContain('__OCR_FAILED__');
   expect(f.getContent).not.toHaveBeenCalled();
+});
+
+it('uses the full page count and sends each readable PDF page once in physical order', async () => {
+  const f = fixture();
+  const pages = [2, 0, 2].map(pageIndex => ({ pageIndex, width: 20, height: 20, mimeType: 'image/png', blobHash: 'p' + pageIndex }));
+  const preview = JSON.stringify({ totalPages: 1, renderDpi: 72, renderedAt: 'now', pages });
+  f.db.db.exec('ALTER TABLE files ADD COLUMN file_name TEXT');
+  f.db.executor.run("INSERT INTO files VALUES ('id',NULL,?,?,3,?,'book.pdf')", ['first\f\fthird', preview, '[null,"middle",null]']);
+  const read = vi.spyOn(pageBlob, 'readPageBase64').mockImplementation((_db, _dir, hash) => hash);
+  try {
+    for (const type of ['file', 'textbook'] as const) {
+      const ref = f.ref(type, 'id', 'book.pdf');
+      const text = JSON.stringify(await f.resolve(ref));
+      expect(text).toContain('middle');
+      const images = await f.resolve({ ...ref, injectModes: { pdf: ['image'] } });
+      expect(images.flatMap(block => block.type === 'image' ? [block.base64] : [])).toEqual(['p0', 'p2']);
+    }
+    const totalPages = MULTIMODAL_BUDGET_MAX_PAGES + 5;
+    const missing = Array.from({ length: totalPages }, (_, pageIndex) => ({ ...pages[0], pageIndex }));
+    f.db.executor.run('UPDATE files SET preview_json=?', [JSON.stringify({ ...JSON.parse(preview), totalPages, pages: missing })]);
+    read.mockClear().mockReturnValue(null);
+    await f.resolve({ ...f.ref('file', 'id', 'book.pdf'), injectModes: { pdf: ['image'] } });
+    expect(read).toHaveBeenCalledTimes(MULTIMODAL_BUDGET_MAX_PAGES);
+  } finally { read.mockRestore(); }
 });
 
 it('awaits docs fallback and keeps explicit PDF selections authoritative', async () => {
