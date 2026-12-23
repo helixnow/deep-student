@@ -8,13 +8,39 @@ const { invoke, list, requestLearningHubQuickAccess } = vi.hoisted(() => ({
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@/dstu', () => ({ dstu: { list } }));
 vi.mock('@/features/learning-hub/navigation/quickAccessRequest', () => ({ requestLearningHubQuickAccess }));
-import { loadTodayLearning, openDueNotesReview } from '../todayLearning';
+import { requestFlashcardsDueRefresh } from '@/events/flashcards';
+import { notifyLearningSync } from '@/events/learningSync';
+import { loadTodayLearning, openDueNotesReview, type TodayLearning } from '../todayLearning';
+import { ensureTodayLearning, subscribeTodayLearning } from '../todayLearningStore';
 
 const note = (id: string, reviewDate?: string) => ({
   id, name: id, type: 'note', metadata: reviewDate ? { props: { study_review_date: reviewDate } } : {},
 });
 
 describe('loadTodayLearning', () => {
+  it('keeps untouched totals, alarms, notes and failures through selective recovery', async () => {
+    invoke.mockReset().mockResolvedValueOnce({ due: 4, total: 10 });
+    list.mockReset().mockResolvedValueOnce({ ok: true, value: [note('new', '2026-09-30')] });
+    const now = new Date('2026-10-01T12:00:00');
+    const previous: TodayLearning = {
+      cards: 5, cardsTotal: 12, mistakes: 3, plansTotal: 9, planRefreshAt: now.getTime() + 45_000,
+      notes: 1, notesTotal: 8, dueNotes: [{ id: 'old', name: 'old', reviewDate: '2026-09-29' }],
+      failed: ['notes', 'mistakes', 'cards'],
+    };
+    const cards = await loadTodayLearning(now, previous, ['cards', 'cards'] as const);
+    expect(cards).toEqual({ ...previous, cards: 4, cardsTotal: 10, failed: ['notes', 'mistakes'] });
+    expect(cards.dueNotes).toBe(previous.dueNotes);
+    expect(list).not.toHaveBeenCalled();
+
+    const notes = await loadTodayLearning(now, cards, ['notes']);
+    expect(notes).toEqual({
+      ...cards, notesTotal: 1, dueNotes: [{ id: 'new', name: 'new', reviewDate: '2026-09-30' }],
+      failed: ['mistakes'],
+    });
+    expect(invoke.mock.calls).toEqual([['fsrs_get_stats']]);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
   it('rechecks a timed question without scanning notes or losing unrelated failures', async () => {
     invoke.mockReset().mockResolvedValueOnce({ due_today: 1, total_plans: 2, next_refresh_in_ms: 45_000 });
     list.mockClear();
@@ -83,6 +109,49 @@ describe('loadTodayLearning', () => {
     invoke.mockImplementation(async (cmd: string) => { if (cmd === 'fsrs_get_stats') throw new Error('x'); return { due_today: 1 }; });
     list.mockResolvedValue({ ok: false });
     expect(await loadTodayLearning(new Date('2026-10-01T12:00:00'))).toMatchObject({ cards: 0, mistakes: 1, notes: 0 });
+  });
+});
+
+describe('today learning event reads', () => {
+  let unsubscribe: () => void;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 31, 23, 59, 59));
+    invoke.mockReset().mockImplementation(async (cmd: string) =>
+      cmd === 'fsrs_get_stats' ? { due: 2 } : { due_today: 1 });
+    list.mockReset().mockResolvedValue({ ok: true, value: [] });
+    unsubscribe = subscribeTodayLearning(() => {});
+    await ensureTodayLearning();
+    expectFullRead();
+  });
+
+  afterEach(() => {
+    unsubscribe();
+    vi.useRealTimers();
+  });
+
+  function expectFullRead() {
+    expect(invoke.mock.calls).toEqual([['fsrs_get_stats'], ['review_plan_get_stats', { examId: null }]]);
+    expect(list).toHaveBeenCalledTimes(1);
+    invoke.mockClear();
+    list.mockClear();
+  }
+
+  it('reads only cards on a rating and reconciles all sources on sync, midnight and polling', async () => {
+    requestFlashcardsDueRefresh();
+    await ensureTodayLearning();
+    expect(invoke.mock.calls).toEqual([['fsrs_get_stats']]);
+    expect(list).not.toHaveBeenCalled();
+    invoke.mockClear();
+
+    notifyLearningSync();
+    await ensureTodayLearning();
+    expectFullRead();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expectFullRead();
+    await vi.advanceTimersByTimeAsync(299_000);
+    expectFullRead();
   });
 });
 

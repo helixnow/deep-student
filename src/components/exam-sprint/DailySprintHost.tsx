@@ -31,7 +31,7 @@ export const DailySprintHost: React.FC = () => {
         onSettled={() => {
           requestFlashcardsDueRefresh();
           dispatchTypedEvent(FSRS_STATS_REFRESH_EVENT);
-          dispatchTypedEvent('learning-today:refresh');
+          dispatchTypedEvent('learning-today:refresh', { sources: ['cards', 'mistakes'] });
         }}
       />
     </Suspense>
