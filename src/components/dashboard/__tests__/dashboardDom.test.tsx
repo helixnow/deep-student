@@ -3,8 +3,8 @@
  * each card opens.
  *
  * `renderDashboard` is the assembly under test: the app's UI kernel (official plugins contribute the cards to
- * `dashboard.widgets` and `dashboard.stats`). Windows with and without the kernel share the same v2 DOM,
- * including the wrapping weekly-report controls. Charts and click targets retain the original FE-B8 goldens.
+ * `dashboard.widgets` and `dashboard.stats`). Windows with and without the kernel share the same v3 DOM,
+ * including the wrapping weekly-report controls. Charts retain the original FE-B8 golden. The click fixture uses the question bank review label.
  */
 import { readFileSync } from 'node:fs';
 import React from 'react';
@@ -94,7 +94,7 @@ async function renderDashboard(ui: React.ReactElement, withKernel = true) {
 }
 
 function expectDashboardDom(name: string, container: HTMLElement) {
-  expectGolden(`v2/${name}`, serializeDom(container));
+  expectGolden(`v3/${name}`, serializeDom(container));
 }
 
 const onNavigate = (view: string) => h.log.push(`onNavigate:${view}`);
@@ -214,7 +214,7 @@ describe('dashboard DOM (FE-B8)', () => {
       return { card: within(card).getAllByText(/./)[0]?.textContent ?? '', calls: [...h.log] };
     });
     const current = `${JSON.stringify(clicks, null, 2)}\n`;
-    expect(current).toBe(readFileSync(`${GOLDEN_DIR}/today-center.clicks.json`, 'utf8'));
+    expectGolden('v3/today-center.clicks.json', current);
   });
 
   it.each([

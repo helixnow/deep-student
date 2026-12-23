@@ -41,7 +41,8 @@ describe('weekly report', () => {
     expect(md).toContain('做题：20 道，答对过的占 40%（同题每天只计一次）（比上周 +100%）');
     expect(md).toContain('番茄专注：50 分钟（完成 2 个番茄）（上周无记录）');
     expect(md).toContain('洛必达法则：掌握度 42%');
-    expect(md).toContain('卡片 3 张、错题 2 道、笔记 1 篇');
+    // Whole question sets can be scheduled before any answer has been marked wrong.
+    expect(md).toContain('当前待复习：卡片 3 张、题目 2 道、笔记 1 篇');
     expect(md).toContain('正确率偏低');
     expect(md).toContain('学习天数偏少');
     // 同输入同输出
