@@ -8,6 +8,8 @@ import {
   readSprintCheckpoint,
   subscribeSprintCheckpoints,
 } from './sprintCheckpointStorage';
+import { decideTodayReview, type TodayReviewCounts } from './todayReviewDecision';
+import { getSprintLauncherSnapshot, openDailySprint, refreshSprintReadiness } from './sprintLauncherStore';
 
 const RESERVE_MINUTES = 5;
 
@@ -17,16 +19,18 @@ interface Preview {
   result: ExamReadinessSnapshot | null;
 }
 
-function useResume(spaceId: string | null, enabled: boolean, dateKey: string) {
-  const raw = useSyncExternalStore(
-    subscribeSprintCheckpoints,
-    () => enabled ? readSprintCheckpoint(spaceId) : null,
-    () => null,
-  );
-  const saved = useMemo(() => parseSprintCheckpoint(raw), [raw]);
-  if (!saved || saved.dateKey !== dateKey) return null;
+function resumeFor(raw: string | null, spaceId: string | null, dateKey: string) {
+  const saved = parseSprintCheckpoint(raw);
+  if (!saved || (!saved.settlementPending && saved.dateKey !== dateKey)) return null;
+  const config = saved.plan.config;
   return {
-    spaceId,
+    options: {
+      spaceId,
+      rootFolderId: config?.rootFolderId ?? null,
+      defaultDeckIdOverride: config?.defaultDeckId ?? null,
+      examDateOverride: config?.examDate ?? null,
+      sprintBudgetMinutesOverride: config?.sprintBudgetMinutes ?? null,
+    },
     position: saved.cursor + 1,
     total: saved.queue.length,
     answered: saved.completedRecords.length,
@@ -34,15 +38,55 @@ function useResume(spaceId: string | null, enabled: boolean, dateKey: string) {
   };
 }
 
+function selectResume(local: string | null, global: string | null, spaceId: string | null, dateKey: string) {
+  const scoped = resumeFor(local, spaceId, dateKey);
+  const fallback = resumeFor(global, null, dateKey);
+  return fallback?.pending && !scoped?.pending ? fallback : scoped ?? fallback;
+}
+
+function useCheckpoint(scope: string | null, enabled: boolean) {
+  return useSyncExternalStore(
+    subscribeSprintCheckpoints,
+    () => enabled ? readSprintCheckpoint(scope) : null,
+    () => null,
+  );
+}
+
+/** A workbench action can run with no mounted readiness or Today subscriber. */
+export async function startTodayReview(readCounts: () => Promise<TodayReviewCounts>) {
+  function snapshot() {
+    const launcher = getSprintLauncherSnapshot();
+    const scope = launcher.spaceId;
+    const resume = selectResume(readSprintCheckpoint(scope), scope ? readSprintCheckpoint(null) : null,
+      scope, getLocalSprintDateKey());
+    return { isOpen: launcher.isOpen, loadingReadiness: launcher.loadingReadiness, readiness: launcher.readiness, resume };
+  }
+  let state = snapshot();
+  if (!state.isOpen && !state.resume && !state.loadingReadiness) {
+    const refreshed = await refreshSprintReadiness();
+    state = snapshot();
+    // A failed refresh can leave the previous readiness in the store.
+    if (!refreshed && !state.resume) state.readiness = null;
+  }
+  let counts: TodayReviewCounts = { cards: 0, mistakes: 0, notes: 0 };
+  if (!state.isOpen && !state.resume && !state.loadingReadiness && state.readiness?.selectedSprintCount === 0) {
+    counts = await readCounts();
+    state = snapshot();
+  }
+  const decision = decideTodayReview(counts, state);
+  if ('options' in decision) openDailySprint({ source: 'programmatic', ...decision.options });
+  return decision;
+}
+
 /** Preview the same scope as the launcher. Never persist a one-round choice. */
 export function useSprintPreview(launcher: SprintLauncherSnapshot, enabled = true) {
   const { t } = useTranslation('review');
   const { readiness: base, config, rootFolderId, defaultDeckId, launchSeq, isOpen } = launcher;
   const dateKey = getLocalSprintDateKey();
-  const local = useResume(base?.spaceId ?? null, !isOpen && Boolean(base), dateKey);
-  // Empty spaces launch the global queue when it has work.
-  const global = useResume(null, !isOpen && !local && Boolean(base?.spaceId) && !base?.selectedSprintCount, dateKey);
-  const resume = local ?? global;
+  const spaceId = launcher.spaceId ?? base?.spaceId ?? null;
+  const local = useCheckpoint(spaceId, !isOpen);
+  const global = useCheckpoint(null, !isOpen && !!spaceId);
+  const resume = useMemo(() => selectResume(local, global, spaceId, dateKey), [local, global, spaceId, dateKey]);
   const budget = clampSprintBudgetMinutes(config?.sprintBudgetMinutes);
   const shorter = budget - RESERVE_MINUTES;
   const scope = JSON.stringify([base?.spaceId, rootFolderId, defaultDeckId, config?.rootFolderId,
@@ -95,11 +139,10 @@ export function useSprintPreview(launcher: SprintLauncherSnapshot, enabled = tru
   const resumeLabel = resume && (resume.pending
     ? t('examSprint.hud.settleProgress', { answered: resume.answered })
     : t('examSprint.hud.resumeProgress', { position: resume.position, total: resume.total }));
-  const launchOptions = resume && resume.spaceId !== base?.spaceId
-    ? { spaceId: null, rootFolderId: null, defaultDeckIdOverride: null }
-    : reserved ? { sprintBudgetMinutesOverride: shorter } : {};
+  const launchOptions = resume?.options ?? (reserved ? { sprintBudgetMinutesOverride: shorter } : {});
 
   return {
+    resume, isOpen, loadingReadiness: launcher.loadingReadiness,
     readiness: reserved ? current?.result ?? base : loading && preview?.scope === scope ? preview.result ?? base : base,
     canReserve, loading, reserved, budget, shorter, reserveMinutes: RESERVE_MINUTES,
     failed, choose, launchOptions, resumeLabel,

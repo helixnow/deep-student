@@ -9,7 +9,17 @@ const { activateDetailed, launch, openTodayReviewTarget, snapshot } = vi.hoisted
 
 vi.mock('@/features/workbench', () => ({ workbenchBus: { activateDetailed, launch } }));
 vi.mock('@/features/learning-today/openTodayReview', () => ({ openTodayReviewTarget }));
-vi.mock('@/features/learning-today/todayLearningStore', () => ({ getTodayLearningSnapshot: () => snapshot }));
+vi.mock('@/features/learning-today/todayLearningStore', () => ({
+  ensureTodayLearning: async () => {}, getTodayLearningSnapshot: () => snapshot,
+}));
+vi.mock('@/components/exam-sprint/sprintBridge', () => ({
+  fetchExamHorizonConfig: async () => null,
+  fetchExamReadiness: vi.fn(),
+}));
+
+import { fetchExamReadiness } from '@/components/exam-sprint/sprintBridge';
+import { getSprintLauncherSnapshot, resetSprintLauncherStoreForTest } from '@/components/exam-sprint/sprintLauncherStore';
+import type { ExamReadinessSnapshot } from '@/components/exam-sprint/sprintContracts';
 
 import { createWorkbenchLearningHandlers } from '../workbenchLearningHandlers';
 
@@ -18,21 +28,26 @@ describe('workbench learning handlers — today review routing', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetSprintLauncherStoreForTest();
+    vi.mocked(fetchExamReadiness).mockResolvedValue({ selectedSprintCount: 0 } as ExamReadinessSnapshot);
     Object.assign(snapshot, { cards: 0, mistakes: 0, notes: 0 });
   });
 
-  it('starts the flashcards session when cards are due', async () => {
-    Object.assign(snapshot, { cards: 3, mistakes: 2 });
+  it.each([{ cards: 3 }, { mistakes: 2 }])('starts a global sprint for %o with an empty active scope', async (counts) => {
+    Object.assign(snapshot, counts);
     await handlers['start-review'].handler({} as never);
-    expect(activateDetailed).toHaveBeenCalledWith(expect.objectContaining({ typeId: 'flashcards', action: 'startReview' }));
+    expect(getSprintLauncherSnapshot().launchOptions).toMatchObject({
+      spaceId: null, rootFolderId: null, defaultDeckIdOverride: null,
+    });
     expect(openTodayReviewTarget).not.toHaveBeenCalled();
+    expect(activateDetailed).not.toHaveBeenCalled();
   });
 
-  it('goes to the mistakes review instead of an empty flashcards queue', async () => {
-    Object.assign(snapshot, { mistakes: 2, notes: 1 });
+  it('reads active readiness without a mounted subscriber for a mindmap-only round', async () => {
+    vi.mocked(fetchExamReadiness).mockResolvedValue({ selectedSprintCount: 1 } as ExamReadinessSnapshot);
     await handlers['start-review'].handler({} as never);
-    expect(openTodayReviewTarget).toHaveBeenCalledWith('mistakes');
-    expect(activateDetailed).not.toHaveBeenCalled();
+    expect(fetchExamReadiness).toHaveBeenCalledOnce();
+    expect(getSprintLauncherSnapshot().isOpen).toBe(true);
   });
 
   it('falls through to notes when only notes are due', async () => {

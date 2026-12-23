@@ -14,7 +14,7 @@ import {
 } from '@/shared/pendingChatNavigation';
 import { UnifiedDailySprintPlayer } from '../UnifiedDailySprintPlayer';
 import { buildFallbackSettlement } from '../sprintBridge';
-import { loadSprintCheckpoint } from '../sprintCheckpointStorage';
+import { getSprintCheckpointStorageKey, loadSprintCheckpoint } from '../sprintCheckpointStorage';
 import type {
   DailySprintPlan,
   ExamReadinessSnapshot,
@@ -319,6 +319,138 @@ describe('UnifiedDailySprintPlayer resilience, mobile UX, rescue tools, images &
     await screen.findByTestId('sprint-settlement-screen');
     expect(screen.queryByTestId('sprint-mistake-stage')).toBeNull();
     expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual(requests[0]);
+    expect(loadSprintCheckpoint(null)).toBeNull();
+  });
+
+  function rejectCheckpointWrites() {
+    const write = localStorage.setItem;
+    return vi.spyOn(localStorage, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === getSprintCheckpointStorageKey(null)) throw new DOMException('Full', 'QuotaExceededError');
+      write.call(this, key, value);
+    });
+  }
+
+  it('retries an AI-only checkpoint without losing the help marker or changing the question', () => {
+    const plan = buildResiliencePlan();
+    renderHook(() => useCrossFeatureHandoffs(vi.fn(), vi.fn(), false));
+    render(<UnifiedDailySprintPlayer initialPlan={plan} usePortal={false} onClose={vi.fn()} />);
+    const failure = rejectCheckpointWrites();
+    fireEvent.click(screen.getByTestId('sprint-ask-ai'));
+    const request = takeNewSessionPrefill()!;
+    act(() => {
+      awaitChatPrefillRender('sprint-help', request);
+      confirmChatPrefillRender('sprint-help', request.content);
+    });
+    expect(screen.getByTestId('sprint-checkpoint-status')).toHaveTextContent('本机未能保存进度');
+    expect(loadSprintCheckpoint(null)).toBeNull();
+    failure.mockRestore();
+    fireEvent.click(screen.getByTestId('sprint-retry-save'));
+    expect(loadSprintCheckpoint(null)).toMatchObject({
+      cursor: 0, aiHelpItemIds: [plan.items[0].sprintItemId], completedRecords: [],
+    });
+    expect(screen.getByTestId('sprint-progress-ordinal')).toHaveTextContent('1 / 2');
+  });
+
+  it('keeps the receipt and retries only cleanup if removal fails after settlement', async () => {
+    const onSettled = vi.fn();
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method !== 'settleSprintSession') return null;
+      return buildFallbackSettlement((payload.args as SettleSprintSessionRequest[])[0]!);
+    } });
+    render(<UnifiedDailySprintPlayer initialPlan={buildResiliencePlan()} usePortal={false}
+      onSettled={onSettled} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+    fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    const failure = vi.spyOn(localStorage, 'removeItem').mockImplementation(() => { throw new Error('denied'); });
+    fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    await screen.findByTestId('sprint-settlement-screen');
+    expect(screen.getByTestId('sprint-checkpoint-status')).toHaveTextContent('未能清除旧进度');
+    expect(loadSprintCheckpoint(null)?.settlementPending).toBe(true);
+    failure.mockRestore();
+    fireEvent.click(screen.getByTestId('sprint-retry-save'));
+    expect(loadSprintCheckpoint(null)).toBeNull();
+    expect(onSettled).toHaveBeenCalledOnce();
+    expect(screen.getByTestId('sprint-settlement-screen')).toBeInTheDocument();
+  });
+
+  it('keeps the active question and focus through a pagehide failure, retry and undo cleanup', () => {
+    const plan = buildResiliencePlan();
+    render(<UnifiedDailySprintPlayer initialPlan={plan} usePortal={false} onClose={vi.fn()} />);
+    const click = (id: string) => fireEvent.click(screen.getByTestId(id));
+    click('sprint-reveal-button');
+    click('sprint-rate-3');
+    const option = screen.getByTestId('sprint-option-B');
+    option.focus();
+    const failure = rejectCheckpointWrites();
+    fireEvent(window, new Event('pagehide'));
+    const status = screen.getByTestId('sprint-checkpoint-status').querySelector('[aria-live="polite"]')!;
+    expect(status).toHaveTextContent('本机未能保存进度');
+    expect(option).toHaveFocus();
+    expect(screen.getByTestId('sprint-option-B')).toBe(option);
+    failure.mockRestore();
+    click('sprint-retry-save');
+    expect(status).toBeEmptyDOMElement();
+    expect(loadSprintCheckpoint(null)?.cursor).toBe(1);
+    vi.spyOn(localStorage, 'removeItem').mockImplementationOnce(() => { throw new Error('denied'); });
+    click('sprint-undo-last');
+    expect(status).toHaveTextContent('未能清除旧进度');
+    click('sprint-retry-save');
+    expect(loadSprintCheckpoint(null)).toBeNull();
+    expect(status).toBeEmptyDOMElement();
+  });
+
+  it('settles on exit even if both the ordinary save and pending marker hit quota', async () => {
+    const settled = vi.fn();
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method !== 'settleSprintSession') return null;
+      const req = (payload.args as SettleSprintSessionRequest[])[0]!;
+      settled(req);
+      return buildFallbackSettlement(req);
+    } });
+    rejectCheckpointWrites();
+    render(<UnifiedDailySprintPlayer initialPlan={buildResiliencePlan()} usePortal={false} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+    fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    expect(screen.getByTestId('sprint-retry-save')).toBeEnabled();
+    fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    await screen.findByTestId('sprint-settlement-screen');
+    expect(settled).toHaveBeenCalledOnce();
+    expect(settled.mock.calls[0][0].completedItems).toHaveLength(1);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(screen.getByTestId('sprint-checkpoint-status').querySelector('[aria-live]')).toBeEmptyDOMElement();
+    expect(loadSprintCheckpoint(null)).toBeNull();
+  });
+
+  it('invalidates an older editable copy before a failed final save and lost settlement reply', async () => {
+    const requests: SettleSprintSessionRequest[] = [];
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method !== 'settleSprintSession') return null;
+      const req = (payload.args as SettleSprintSessionRequest[])[0]!;
+      requests.push(req);
+      if (requests.length === 1) throw new Error('reply lost');
+      return buildFallbackSettlement(req);
+    } });
+    const onClose = vi.fn();
+    const initial = render(<UnifiedDailySprintPlayer initialPlan={buildResiliencePlan()} usePortal={false} onClose={onClose} />);
+    const click = (id: string) => fireEvent.click(screen.getByTestId(id));
+    click('sprint-reveal-button');
+    click('sprint-rate-3');
+    expect(loadSprintCheckpoint(null)?.cursor).toBe(1);
+    rejectCheckpointWrites();
+    click('sprint-option-B');
+    click('sprint-reveal-button');
+    click('sprint-rate-3');
+    await screen.findByText('reply lost');
+    expect(localStorage.getItem(getSprintCheckpointStorageKey(null))).toBeNull();
+    expect(loadSprintCheckpoint(null)?.settlementPending).toBe(true);
+    click('sprint-player-exit');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(await screen.findByText('仍然退出')).toBeInTheDocument();
+    initial.unmount();
+    render(<UnifiedDailySprintPlayer usePortal={false} onClose={onClose} />);
+    await screen.findByTestId('sprint-settlement-screen');
+    expect(requests[0].completedItems).toHaveLength(2);
     expect(requests[1]).toEqual(requests[0]);
     expect(loadSprintCheckpoint(null)).toBeNull();
   });

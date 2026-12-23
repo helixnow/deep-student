@@ -4,7 +4,8 @@
 
 import i18next from 'i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { getTodayLearningSnapshot } from '@/features/learning-today/todayLearningStore';
+import { startTodayReview } from '@/components/exam-sprint/useSprintPreview';
+import { ensureTodayLearning, getTodayLearningSnapshot } from '@/features/learning-today/todayLearningStore';
 import { openTodayReviewTarget } from '@/features/learning-today/openTodayReview';
 import { fileManager } from '@/utils/fileManager';
 import type { GenerativeActionDefinition } from '../types';
@@ -17,18 +18,6 @@ function fallbackLabel(key: string, defaultValue: string): string {
 
 // The public workbench entry includes app views. Load it only when an action opens one.
 const loadWorkbenchBus = async () => (await import('@/features/workbench')).workbenchBus;
-
-const FLASHCARDS_DUE_ACTIVATE = {
-  typeId: 'flashcards',
-  instanceKey: '',
-  action: 'startReview',
-  payload: { screen: 'session', mode: 'due' } as const,
-  fallbackLaunch: {
-    typeId: 'flashcards',
-    reason: 'api' as const,
-    payload: { screen: 'session', mode: 'due' } as const,
-  },
-};
 
 export interface WorkbenchLearningHandlerLabels {
   startReview?: string;
@@ -54,11 +43,14 @@ export function createWorkbenchLearningHandlers(
       get label() { return labels.startReview ?? fallbackLabel('workbench.briefing.start_review', '开始复习'); },
       riskLevel: 'low',
       handler: async () => {
-        // 没有到期卡片、只有错题 / 笔记到期时，「开始复习」进对应复习而不是空的闪卡队列
-        const today = getTodayLearningSnapshot();
-        if (today.cards === 0 && today.mistakes > 0) openTodayReviewTarget('mistakes');
-        else if (today.cards === 0 && today.notes > 0) openTodayReviewTarget('notes');
-        else await (await loadWorkbenchBus()).activateDetailed(FLASHCARDS_DUE_ACTIVATE);
+        const decision = await startTodayReview(async () => {
+          await ensureTodayLearning();
+          return getTodayLearningSnapshot();
+        });
+        if (decision.kind === 'review-notes') openTodayReviewTarget('notes');
+        if (decision.kind === 'none') {
+          showGlobalNotification('info', i18next.t(`review:examSprint.hud.reviewState.${decision.reason}`));
+        }
       },
     },
     'review-mistakes': {

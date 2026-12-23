@@ -1,6 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { aiDashboardAgentManifest } from '@/features/workbench/apps/ai-dashboard/agentManifest';
 
+import { getSprintLauncherSnapshot, resetSprintLauncherStoreForTest } from '@/components/exam-sprint/sprintLauncherStore';
+import { getLocalSprintDateKey, getSprintCheckpointStorageKey } from '@/components/exam-sprint/sprintCheckpointStorage';
+
+const { notes, readiness } = vi.hoisted(() => ({ notes: vi.fn(), readiness: vi.fn() }));
+vi.mock('@/features/learning-today/openTodayReview', () => ({ openTodayReviewTarget: notes }));
+vi.mock('@/components/exam-sprint/sprintBridge', () => ({
+  fetchExamReadiness: readiness, fetchExamHorizonConfig: async () => null,
+}));
+
 const launchSpy = vi.fn(() => 'win-task');
 const activateSpy = vi.fn(async () => ({
   delivered: true,
@@ -36,6 +45,7 @@ vi.mock('@/features/workbench/apps/system/todoAgendaSource', () => ({
 const today = { cards: 3, notes: 0, mistakes: 0, failed: [] as string[] };
 vi.mock('@/features/learning-today/todayLearningStore', () => ({
   getTodayLearningSnapshot: () => today,
+  ensureTodayLearning: vi.fn(async () => {}),
   refreshTodayLearning: vi.fn(async () => {}),
 }));
 
@@ -50,6 +60,10 @@ const ctx = { windowId: 'ai-dash', typeId: 'aiDashboard', instanceKey: null };
 describe('aiDashboardAgentManifest', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetSprintLauncherStoreForTest();
+    readiness.mockResolvedValue({ selectedSprintCount: 0 });
+    today.cards = 3;
+    today.notes = 0;
     today.failed = [];
     counters.cards = 3;
     counters.tasks = 1;
@@ -80,8 +94,39 @@ describe('aiDashboardAgentManifest', () => {
       name: 'startReview',
       args: {},
     });
-    expect(activateSpy).toHaveBeenCalled();
+    expect(activateSpy).not.toHaveBeenCalled();
+    expect(getSprintLauncherSnapshot().launchOptions).toMatchObject({
+      spaceId: null, rootFolderId: null, defaultDeckIdOverride: null,
+    });
     expect(result).toMatchObject({ handled: true, acknowledged: true });
+  });
+
+  function execute(name: string) {
+    return aiDashboardAgentManifest.execute!(ctx, { name, args: { actionId: 'start-review' } });
+  }
+
+  it('resumes the recorded global checkpoint before querying readiness', async () => {
+    const key = getSprintCheckpointStorageKey(null);
+    localStorage.setItem(key, JSON.stringify({
+      version: 1, dateKey: getLocalSprintDateKey(), planSessionId: 'saved', completedRecords: [{}],
+      queue: [{}, {}], cursor: 1, plan: { items: [], config: { rootFolderId: 'saved-folder', defaultDeckId: 'deck' } },
+    }));
+    try {
+      expect(await execute('startReview')).toMatchObject({ handled: true, details: { target: 'resume-sprint' } });
+      expect(getSprintLauncherSnapshot().launchOptions).toMatchObject({ rootFolderId: 'saved-folder', defaultDeckIdOverride: 'deck' });
+      expect(readiness).not.toHaveBeenCalled();
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
+  it('uses due notes for the action alias and never acknowledges an empty launch', async () => {
+    today.cards = 0;
+    expect(await execute('startReview')).toMatchObject({ handled: false, changed: false });
+    today.notes = 2;
+    expect(await execute('launchAction')).toMatchObject({ handled: true, details: { target: 'review-notes' } });
+    expect(notes).toHaveBeenCalledWith('notes');
+    expect(getSprintLauncherSnapshot().isOpen).toBe(false);
   });
 
   it('reports badge refresh failures even if previous counts are present', async () => {

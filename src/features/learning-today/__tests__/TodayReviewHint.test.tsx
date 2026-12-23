@@ -1,5 +1,6 @@
 import React from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { getLocalSprintDateKey, getSprintCheckpointStorageKey } from '@/components/exam-sprint/sprintCheckpointStorage';
+import { fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { snapshot, openTodayReviewTarget, openResourceLibrary, weakState, todoState, openDailySprint, sprintState } = vi.hoisted(() => ({
@@ -22,8 +23,9 @@ vi.mock('../todayLearningStore', () => ({
 }));
 vi.mock('../openTodayReview', () => ({ openTodayReviewTarget, openResourceLibrary }));
 vi.mock('../todayTodoCount', () => ({ useTodayTodoCount: () => todoState.count }));
-vi.mock('@/components/exam-sprint', () => ({
+vi.mock('@/components/exam-sprint/sprintLauncherStore', () => ({
   openDailySprint,
+  refreshSprintReadiness: vi.fn(),
   useSprintLauncherSnapshot: () => ({ readiness: sprintState.readiness }),
 }));
 vi.mock('@/components/dashboard/WeakConceptsStrip', () => ({
@@ -35,7 +37,7 @@ vi.mock('@/components/dashboard/WeeklyReportActions', () => ({
   WeeklyReportActions: ({ compact }: { compact?: boolean }) => <span data-testid="weekly-report" data-compact={String(compact)} />,
 }));
 
-import { TodayReviewHint } from '../TodayReviewHint';
+import { TodayReviewHint, useTodayReviewHintAvailability } from '../TodayReviewHint';
 
 describe('TodayReviewHint', () => {
   beforeEach(() => {
@@ -43,7 +45,7 @@ describe('TodayReviewHint', () => {
     Object.assign(snapshot, { cards: 0, mistakes: 0, notes: 0, cardsTotal: undefined, plansTotal: undefined, failed: undefined });
     weakState.value = [];
     todoState.count = 0;
-    sprintState.readiness = null;
+    sprintState.readiness = { selectedSprintCount: 0, estimatedSprintMinutes: 0 };
     localStorage.removeItem('learningToday.starterDismissed');
   });
 
@@ -141,5 +143,36 @@ describe('TodayReviewHint', () => {
     render(<TodayReviewHint />);
     fireEvent.click(screen.getByTestId('today-sprint-cta'));
     expect(openDailySprint).toHaveBeenCalledWith({ source: 'today-hint' });
+  });
+
+  it('shows a mindmap-only round ahead of the starter and notes', () => {
+    Object.assign(snapshot, { cardsTotal: 0, plansTotal: 0 });
+    sprintState.readiness = { selectedSprintCount: 2, estimatedSprintMinutes: 4 };
+    expect(renderHook(() => useTodayReviewHintAvailability()).result.current).toEqual({ hasContent: true, hasDueItems: true });
+    render(<TodayReviewHint />);
+    fireEvent.click(screen.getByTestId('today-sprint-cta'));
+    expect(openDailySprint).toHaveBeenCalledWith({ source: 'today-hint' });
+  });
+
+  it('keeps a pending round available even when readiness cannot load', () => {
+    sprintState.readiness = null;
+    const key = getSprintCheckpointStorageKey(null);
+    localStorage.setItem(key, JSON.stringify({
+      version: 1, dateKey: getLocalSprintDateKey(), planSessionId: 'saved',
+      plan: { planSessionId: 'saved', items: [], config: { rootFolderId: 'old', defaultDeckId: 'deck' } },
+      queue: [{}, {}], cursor: 1, completedRecords: [{}], settlementPending: true,
+    }));
+    try {
+      expect(renderHook(() => useTodayReviewHintAvailability()).result.current).toEqual({ hasContent: true, hasDueItems: true });
+      render(<TodayReviewHint />);
+      const cta = screen.getByTestId('today-sprint-cta');
+      expect(cta).toHaveTextContent('继续结算');
+      fireEvent.click(cta);
+      expect(openDailySprint).toHaveBeenCalledWith(expect.objectContaining({
+        spaceId: null, rootFolderId: 'old', defaultDeckIdOverride: 'deck',
+      }));
+    } finally {
+      localStorage.removeItem(key);
+    }
   });
 });

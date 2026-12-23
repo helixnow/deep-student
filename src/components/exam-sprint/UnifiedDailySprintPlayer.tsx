@@ -16,6 +16,7 @@ import {
 import { BACK_PRIORITY, registerBackHandler } from '@/app/navigation/androidBackCoordinator';
 import { UnifiedMobileHeader } from '@/components/layout/UnifiedMobileHeader';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { DsButton } from '@/components/ui/DsButton';
 import { Z_INDEX } from '@/config/zIndex';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
@@ -42,6 +43,7 @@ import {
 } from './sourceAnchorBridge';
 import {
   MINDMAP_RECITE_STATS_PREFIX,
+  collectClientMindmapSignals,
   fetchDailySprintPlan,
   fetchExamReadiness,
   recordMindmapClozeSprintOutcome,
@@ -54,6 +56,8 @@ import {
   loadSprintCheckpoint,
   saveSprintCheckpoint,
   type PersistedSprintCheckpoint,
+  type SprintCheckpointInput,
+  isSprintCheckpointVolatile,
 } from './sprintCheckpointStorage';
 import {
   formatElapsedTimerMmSs,
@@ -274,7 +278,15 @@ function settlePlan(
   aiHelpItemIds?: string[],
 ) {
   const { config, planSessionId, readinessBefore } = plan;
+  // Even the localStorage getter can throw in a restricted webview.
+  let clientMindmapSignalsAfter: ReturnType<typeof collectClientMindmapSignals> = [];
+  try {
+    clientMindmapSignalsAfter = collectClientMindmapSignals();
+  } catch {
+    // Optional local statistics must never prevent submission.
+  }
   return settleDailySprint({
+    clientMindmapSignalsAfter,
     planSessionId,
     spaceId: config.spaceId,
     rootFolderId: config.rootFolderId,
@@ -371,6 +383,22 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   const effectiveRootFolderId = isForcedGlobal ? null : rootFolderId;
   const effectiveDefaultDeckId = isForcedGlobal ? null : defaultDeckIdOverride;
   const checkpointScopeKey = effectiveSpaceId ?? null;
+
+  const [confirmExit, setConfirmExit] = useState(false);
+  const [checkpointFailure, setCheckpointFailure] = useState<
+    { kind: 'save'; input: SprintCheckpointInput } | { kind: 'clear'; planId: string } | null
+  >(null);
+
+  const persistCheckpoint = useCallback((input: SprintCheckpointInput) => {
+    const result = saveSprintCheckpoint(checkpointScopeKey, input);
+    setCheckpointFailure(result.ok ? null : { kind: 'save', input });
+  }, [checkpointScopeKey]);
+
+  const removeCheckpoint = useCallback((planId: string) => {
+    const result = clearSprintCheckpoint(checkpointScopeKey, planId);
+    setCheckpointFailure(result.ok ? null : { kind: 'clear', planId });
+    return result.ok;
+  }, [checkpointScopeKey]);
 
   const [phase, setPhase] = useState<PlayerPhase>(() => {
     if (initialPlan) {
@@ -505,7 +533,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       try {
         const settled = await settlePlan(plan, records, totalElapsed, aiHelpItemIdsRef.current);
         if (sessionSeq !== sessionSeqRef.current) return;
-        clearSprintCheckpoint(checkpointScopeKey, plan.planSessionId);
+        removeCheckpoint(plan.planSessionId);
         setSplitDocked(false);
         setPhase({ kind: 'settled', plan, settlement: settled });
         onSettled?.(settled);
@@ -517,7 +545,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         if (sessionSeq === sessionSeqRef.current) settlingRef.current = false;
       }
     },
-    [checkpointScopeKey, onSettled, stopReadingAloud],
+    [removeCheckpoint, onSettled, stopReadingAloud],
   );
 
   const runSettlementRef = useRef(runSettlement);
@@ -528,10 +556,12 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
     settlingRef.current = false;
     const savedCheckpoint = loadSprintCheckpoint(checkpointScopeKey);
 
+    setCheckpointFailure(savedCheckpoint && isSprintCheckpointVolatile(checkpointScopeKey)
+      ? { kind: 'save', input: savedCheckpoint } : null);
     const todayKey = getLocalSprintDateKey();
     if (savedCheckpoint && (initialPlan && reloadNonce === 0
       ? savedCheckpoint.planSessionId === initialPlan.planSessionId
-      : savedCheckpoint.dateKey === todayKey)) {
+      : savedCheckpoint.dateKey === todayKey || savedCheckpoint.settlementPending)) {
       // Early settlement has the same idempotent receipt as reaching the last card.
       // Never append answers to an ID that the host may already have settled.
       if (savedCheckpoint.settlementPending || savedCheckpoint.cursor >= savedCheckpoint.queue.length) {
@@ -554,7 +584,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       if (savedCheckpoint) {
         if (savedCheckpoint.completedRecords.length > 0) {
           if (!savedCheckpoint.settlementPending) {
-            saveSprintCheckpoint(checkpointScopeKey, { ...savedCheckpoint, settlementPending: true });
+            persistCheckpoint({ ...savedCheckpoint, settlementPending: true });
           }
           await settlePlan(
             savedCheckpoint.plan,
@@ -563,7 +593,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
             savedCheckpoint.aiHelpItemIds,
           );
         }
-        clearSprintCheckpoint(checkpointScopeKey, savedCheckpoint.planSessionId);
+        if (!cancelled) removeCheckpoint(savedCheckpoint.planSessionId);
       }
       if (initialPlan && reloadNonce === 0) return initialPlan;
       return fetchDailySprintPlan({
@@ -600,6 +630,8 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
     examDateOverride,
     initialPlan,
     initializePlanSession,
+    persistCheckpoint,
+    removeCheckpoint,
     reloadNonce,
     restoreCheckpointSession,
     retryNonce,
@@ -701,7 +733,8 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   const saveProgress = useCallback((entries: QueueEntry[], position: number, settlementPending = false) => {
     if (phase.kind !== 'active') return;
     const elapsed = Math.max(0, Math.floor((Date.now() - sessionStartedAtRef.current) / 1000));
-    saveSprintCheckpoint(checkpointScopeKey, {
+    persistCheckpoint({
+      dateKey: getLocalSprintDateKey(),
       plan: phase.plan,
       queue: entries,
       cursor: position,
@@ -711,12 +744,12 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       elapsedSeconds: elapsed,
     });
     return elapsed;
-  }, [checkpointScopeKey, phase]);
+  }, [persistCheckpoint, phase]);
 
   const flushActiveCheckpoint = useCallback(() => {
-    if (settlingRef.current || (!completedRecordsRef.current.length && !aiHelpItemIdsRef.current?.length)) return;
+    if (settlingRef.current || (!checkpointFailure && !completedRecordsRef.current.length && !aiHelpItemIdsRef.current?.length)) return;
     saveProgress(queue, cursor);
-  }, [cursor, queue, saveProgress]);
+  }, [checkpointFailure, cursor, queue, saveProgress]);
 
   useEventRegistry(
     phase.kind === 'active'
@@ -748,12 +781,22 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         void runSettlement(phase.plan, [...completed], elapsed);
         return;
       }
-      if (completed.length === 0) {
-        clearSprintCheckpoint(checkpointScopeKey, phase.plan.planSessionId);
+      if (completed.length === 0 && (aiHelpItemIdsRef.current?.length || checkpointFailure)) {
+        if (checkpointFailure?.kind === 'save' && aiHelpItemIdsRef.current?.length) {
+          setConfirmExit(true);
+          return;
+        }
+        if (!removeCheckpoint(phase.plan.planSessionId)) {
+          setConfirmExit(true);
+          return;
+        }
       }
+    } else if (phase.kind === 'error' && checkpointFailure?.kind === 'save') {
+      setConfirmExit(true);
+      return;
     }
     onClose();
-  }, [cancelPendingAi, checkpointScopeKey, cursor, onClose, phase, queue, runSettlement, saveProgress, stopReadingAloud]);
+  }, [cancelPendingAi, checkpointFailure, cursor, onClose, phase, queue, removeCheckpoint, runSettlement, saveProgress, stopReadingAloud]);
 
   // 接管 Android 物理返回键与浏览器后退：手机查看来源时先回到冲刺，否则走安全结算/退出
   const backActionRef = useRef<() => void>(() => {});
@@ -881,7 +924,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
     stopReadingAloud();
     const prev = undoStack[undoStack.length - 1]!;
     setUndoStack((stack) => stack.slice(0, -1));
-    if (prev.mindmapStorageKey && typeof globalThis.localStorage !== 'undefined') {
+    if (prev.mindmapStorageKey) {
       try {
         if (prev.mindmapStoragePrevValue === null || prev.mindmapStoragePrevValue === undefined) {
           globalThis.localStorage.removeItem(prev.mindmapStorageKey);
@@ -921,19 +964,18 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       let mindmapStoragePrevValue: string | null | undefined;
       if (currentItem.kind === 'mindmap_cloze') {
         mindmapStorageKey = `${MINDMAP_RECITE_STATS_PREFIX}${currentItem.mindmapId}`;
-        if (typeof globalThis.localStorage !== 'undefined') {
-          try {
-            mindmapStoragePrevValue = globalThis.localStorage.getItem(mindmapStorageKey);
-          } catch {
-            mindmapStoragePrevValue = null;
-          }
+        try {
+          mindmapStoragePrevValue = globalThis.localStorage.getItem(mindmapStorageKey);
+          recordMindmapClozeSprintOutcome(
+            currentItem.mindmapId,
+            currentItem.nodeId,
+            currentItem.blankedRanges.length,
+            rating,
+          );
+        } catch {
+          // No local statistics were recorded for undo.
+          mindmapStorageKey = undefined;
         }
-        recordMindmapClozeSprintOutcome(
-          currentItem.mindmapId,
-          currentItem.nodeId,
-          currentItem.blankedRanges.length,
-          rating,
-        );
       }
 
       const undoEntry: SprintUndoSnapshot = {
@@ -993,7 +1035,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       }
 
       const nextCursor = cursor + 1;
-      const elapsed = saveProgress(nextQueue, nextCursor);
+      const elapsed = saveProgress(nextQueue, nextCursor, nextCursor >= nextQueue.length);
 
       setUndoStack((prev) => [...prev.slice(-19), undoEntry]);
       setSubmittingRating(false);
@@ -1139,10 +1181,10 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   );
 
   useEventRegistry(
-    phase.kind !== 'settled'
+    phase.kind !== 'settled' && !confirmExit
       ? [{ target: 'window', type: 'keydown', listener: onWindowKeyDown }]
       : [],
-    [phase.kind, onWindowKeyDown],
+    [phase.kind, confirmExit, onWindowKeyDown],
   );
 
   const activePlan =
@@ -1210,6 +1252,49 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
     'ai-failed': t('examSprint.player.prefillFailed'),
     ai: t('examSprint.player.viewingAiReturn'),
   }[dockReason];
+  // Keep the live region mounted. Repeated failures update only the retry
+  // payload, leaving both the announcement and the answer controls in place.
+  const warning = checkpointFailure?.kind === 'clear'
+    || (checkpointFailure?.kind === 'save' && !checkpointFailure.input.completedRecords.length
+      && !checkpointFailure.input.aiHelpItemIds?.length)
+    ? t('examSprint.player.cleanupFailed') : t('examSprint.player.saveFailed');
+  const status = (
+    <div
+      key="checkpoint-status"
+      data-testid="sprint-checkpoint-status"
+      className="mx-auto flex h-12 w-full max-w-4xl shrink-0 items-center justify-center gap-2 px-3 text-xs leading-4 text-foreground lg:h-10"
+    >
+      <span role="status" aria-live="polite" aria-atomic="true" className="max-h-full min-w-0 overflow-y-auto">
+        {checkpointFailure ? warning : ''}
+      </span>
+      {checkpointFailure && (
+        <DsButton
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={phase.kind === 'settling'}
+          data-testid="sprint-retry-save"
+          className="min-h-9 shrink-0 text-xs text-primary"
+          onClick={() => {
+            if (checkpointFailure.kind === 'save') persistCheckpoint(checkpointFailure.input);
+            else removeCheckpoint(checkpointFailure.planId);
+          }}
+        >
+          {t('examSprint.player.retrySave')}
+        </DsButton>
+      )}
+    </div>
+  );
+  const exitDialog = confirmExit && (
+    <DsAlertDialog
+      open
+      onOpenChange={setConfirmExit}
+      title={t('examSprint.player.unsavedExit')}
+      description={warning}
+      confirmText={t('examSprint.player.exitAnyway')}
+      onConfirm={onClose}
+    />
+  );
   const content = mobileDocked ? (
     <div
       role="region"
@@ -1218,8 +1303,10 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       data-split-docked="true"
       data-mobile-docked="true"
       style={{ paddingBottom: 'var(--mobile-safe-area-bottom, env(safe-area-inset-bottom, 0px))' }}
-      className="flex min-w-0 shrink-0 items-center justify-between gap-2 border-t border-primary/35 bg-background px-3"
+      className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-x-2 border-t border-primary/35 bg-background px-3"
     >
+      {status}
+      {exitDialog}
       <DsButton
         type="button"
         variant="ghost"
@@ -1440,6 +1527,8 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         </header>
       )}
 
+      {status}
+      {exitDialog}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
         {phase.kind === 'loading' || phase.kind === 'settling' ? (
           <div className="flex h-full min-h-[260px] flex-col items-center justify-center gap-3 text-center">
@@ -1458,7 +1547,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
           <div className="mx-auto flex h-full min-h-[260px] max-w-md flex-col items-center justify-center gap-3 text-center">
             <WarningCircle size={26} className="text-warning" aria-hidden="true" />
             <p className="text-sm font-medium text-foreground">
-              {t('examSprint.player.loadFailed')}
+              {t(phase.settlementRetry ? 'examSprint.player.settlementFailed' : 'examSprint.player.loadFailed')}
             </p>
             <p className="break-words text-xs text-muted-foreground">{phase.message}</p>
             <div className="mt-1 flex items-center gap-2">
@@ -1482,7 +1571,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
               <DsButton
                 type="button"
                 variant="ghost"
-                onClick={onClose}
+                onClick={handleExitRequest}
                 className="!h-auto min-h-[44px] rounded-lg px-4 py-2 text-xs font-medium active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100"
               >
                 {t('examSprint.player.close')}

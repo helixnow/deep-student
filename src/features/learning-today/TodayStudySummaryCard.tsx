@@ -9,7 +9,9 @@ import { Brain, Cards, ListChecks, Notebook, Play, WarningDiamond } from '@phosp
 import { cn } from '@/utils/cn';
 import { TodayLoadFailure, useTodayFailures } from '@/features/learning-today/TodayLoadFailure';
 import { DsButton } from '@/components/ui/DsButton';
-import { openDailySprint, useSprintLauncherSnapshot } from '@/components/exam-sprint';
+import { useSprintPreview } from '@/components/exam-sprint/useSprintPreview';
+import { decideTodayReview } from '@/components/exam-sprint/todayReviewDecision';
+import { openDailySprint, refreshSprintReadiness, useSprintLauncherSnapshot } from '@/components/exam-sprint/sprintLauncherStore';
 import { getTodayLearningSnapshot, refreshTodayLearning, subscribeTodayLearning } from './todayLearningStore';
 import { openTodayReviewTarget } from './openTodayReview';
 import { useTodayTodoCount } from './todayTodoCount';
@@ -35,43 +37,20 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
 }) => {
   const { t } = useTranslation(['todo', 'review']);
   const today = useSyncExternalStore(subscribeTodayLearning, getTodayLearningSnapshot, getTodayLearningSnapshot);
-  const { readiness: sprintReadiness } = useSprintLauncherSnapshot();
+  const plan = useSprintPreview(useSprintLauncherSnapshot());
+  const decision = decideTodayReview(today, plan);
+  const sprintUnavailable = decision.kind === 'none' && decision.reason === 'unavailable' && !plan.readiness;
   const { failed, retry, reportTodoFailure } = useTodayFailures(today.failed, refreshTodayLearning);
   const resolvedTodoDue = useTodayTodoCount(todoDueCount, reportTodoFailure);
 
-  const hasSprintTargets = today.cards > 0 || today.mistakes > 0;
-  const onlyNotesDue = !hasSprintTargets && today.notes > 0;
   const reviewDueTotal = today.cards + today.mistakes + today.notes;
   const totalDue = reviewDueTotal + resolvedTodoDue;
 
   // 在非今日待办视图下（如收件箱），仅当存在待复习内容时提示跨模块汇总；在今日视图下，有任何待完成项即完整展示四路概览
-  if (!failed.length && (inTodayTodoView ? totalDue <= 0 : reviewDueTotal <= 0)) {
+  if (decision.kind === 'none' && !sprintUnavailable && !plan.loadingReadiness
+    && !failed.length && (inTodayTodoView ? totalDue <= 0 : reviewDueTotal <= 0)) {
     return null;
   }
-
-  const activeSpaceHasSprintItems = Boolean(
-    sprintReadiness && sprintReadiness.selectedSprintCount > 0,
-  );
-  const estimatedSprintMinutes =
-    activeSpaceHasSprintItems && sprintReadiness && sprintReadiness.estimatedSprintMinutes > 0
-      ? sprintReadiness.estimatedSprintMinutes
-      : Math.max(
-          1,
-          Math.min(15, Math.ceil((today.cards * 15 + today.mistakes * 40) / 60)),
-        );
-
-  const handleStartSprint = () => {
-    if (activeSpaceHasSprintItems) {
-      openDailySprint({ source: 'todo-today' });
-    } else {
-      openDailySprint({
-        source: 'todo-today',
-        spaceId: null,
-        rootFolderId: null,
-        defaultDeckIdOverride: null,
-      });
-    }
-  };
 
   const handleOpenTodos = () => {
     if (onOpenTodos) {
@@ -136,7 +115,7 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
           {t('todo:reviewLink.hubTitle', { defaultValue: '今日学习汇总' })}
         </span>
         <span className="font-mono tabular-nums text-muted-foreground">
-          {!failed.length && t('todo:reviewLink.hubTotal', { count: totalDue, defaultValue: '共 {{count}} 项待完成' })}
+          {!failed.length && totalDue > 0 && t('todo:reviewLink.hubTotal', { count: totalDue, defaultValue: '共 {{count}} 项待完成' })}
         </span>
       </div>
 
@@ -167,19 +146,26 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
       )}
 
       <div className="ml-auto flex shrink-0 items-center">
-        {hasSprintTargets ? (
+        {'options' in decision ? (
           <DsButton
             type="button"
             variant="ghost"
             size="sm"
             data-testid="today-summary-sprint"
-            onClick={handleStartSprint}
+            disabled={plan.loading}
+            onClick={() => openDailySprint({ source: 'todo-today', ...decision.options })}
             className="gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/15"
           >
             <Play size={11} weight="fill" aria-hidden="true" />
-            <span>{t('review:examSprint.hud.startCta', { minutes: estimatedSprintMinutes })}</span>
+            <span>{decision.kind === 'resume-sprint' ? plan.resumeLabel : t('review:examSprint.hud.startCta', { minutes: decision.minutes })}</span>
           </DsButton>
-        ) : onlyNotesDue ? (
+        ) : sprintUnavailable ? (
+          <DsButton type="button" variant="ghost" size="sm" onClick={() => void refreshSprintReadiness()}>
+            {t('review:examSprint.hud.retryReadiness')}
+          </DsButton>
+        ) : decision.kind === 'none' && decision.reason === 'loading' ? (
+          <span role="status" className="text-xs text-muted-foreground">{t('review:examSprint.hud.checking')}</span>
+        ) : decision.kind === 'review-notes' ? (
           <DsButton
             type="button"
             variant="ghost"
