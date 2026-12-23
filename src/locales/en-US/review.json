@@ -408,6 +408,7 @@
       "loading": "Building today's sprint queue...",
       "loadFailed": "Failed to build daily sprint",
       "saveFailed": "Local save failed. Closing may lose unsent answers.",
+      "settlementBlocked": "Answers paused. Retry saving to submit. Exiting may lose answers.",
       "cleanupFailed": "Couldn't clear old progress. It may appear again.",
       "retrySave": "Retry save",
       "unsavedExit": "Local progress is out of date. Exit anyway?",

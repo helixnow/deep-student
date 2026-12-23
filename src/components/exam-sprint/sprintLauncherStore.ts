@@ -34,7 +34,6 @@ function normalizeSpaceId(raw: unknown): string | null {
 }
 
 export function readStoredActiveStudySpaceId(): string | null {
-  if (typeof globalThis.localStorage === 'undefined') return null;
   try {
     const raw = globalThis.localStorage.getItem(ACTIVE_STUDY_SPACE_STORAGE_KEY);
     if (raw == null) return null;
@@ -62,7 +61,9 @@ export function readStoredActiveStudySpaceId(): string | null {
   }
 }
 
-let state: SprintLauncherSnapshot = {
+type LauncherState = SprintLauncherSnapshot & { readinessError: boolean };
+
+let state: LauncherState = {
   isOpen: false,
   launchSeq: 0,
   launchOptions: null,
@@ -71,6 +72,7 @@ let state: SprintLauncherSnapshot = {
   defaultDeckId: null,
   config: null,
   readiness: null,
+  readinessError: false,
   loadingReadiness: false,
 };
 
@@ -78,6 +80,12 @@ const listeners = new Set<() => void>();
 // The app shell always mounts the player, including when no readiness UI is visible.
 const playerListeners = new Set<() => void>();
 let requestCounter = 0;
+let inflightRefresh: { reqId: number; promise: Promise<ExamReadinessSnapshot | null> } | null = null;
+
+export function getInflightSprintRefresh() {
+  return inflightRefresh?.reqId === requestCounter ? inflightRefresh.promise : null;
+}
+
 let runtimeCleanup: (() => void) | null = null;
 let initialFetchTriggered = false;
 
@@ -86,12 +94,12 @@ function emitChange(): void {
   for (const listener of playerListeners) listener();
 }
 
-function setState(patch: Partial<SprintLauncherSnapshot>): void {
+function setState(patch: Partial<LauncherState>): void {
   state = { ...state, ...patch };
   emitChange();
 }
 
-export async function refreshSprintReadiness(override?: {
+export function refreshSprintReadiness(override?: {
   spaceId?: string | null;
   rootFolderId?: string | null;
   defaultDeckId?: string | null;
@@ -104,38 +112,46 @@ export async function refreshSprintReadiness(override?: {
   const targetDeckId =
     override && 'defaultDeckId' in override ? (override.defaultDeckId ?? null) : state.defaultDeckId;
 
+  async function refresh() {
+    try {
+      const [readiness, config] = await Promise.all([
+        fetchExamReadiness({
+          spaceId: targetSpaceId,
+          rootFolderId: targetRootFolderId,
+          defaultDeckIdOverride: targetDeckId,
+        }),
+        fetchExamHorizonConfig(targetSpaceId, true).catch(() => null),
+      ]);
+      if (reqId !== requestCounter) return readiness;
+      setState({
+        readiness,
+        readinessError: !readiness,
+        config,
+        configUnavailable: !config,
+        loadingReadiness: false,
+      });
+      return readiness;
+    } catch {
+      if (reqId === requestCounter) {
+        setState({ readiness: null, readinessError: true, loadingReadiness: false });
+      }
+      return null;
+    }
+  }
+
+  const promise = refresh().finally(() => {
+    if (inflightRefresh?.reqId === reqId) inflightRefresh = null;
+  });
+  inflightRefresh = { reqId, promise };
   setState({
     spaceId: targetSpaceId,
     rootFolderId: targetRootFolderId,
     defaultDeckId: targetDeckId,
     loadingReadiness: true,
     ...(targetSpaceId !== state.spaceId || targetRootFolderId !== state.rootFolderId || targetDeckId !== state.defaultDeckId
-      ? { readiness: null, config: null } : {}),
+      ? { readiness: null, readinessError: false, config: null } : {}),
   });
-
-  try {
-    const [readiness, config] = await Promise.all([
-      fetchExamReadiness({
-        spaceId: targetSpaceId,
-        rootFolderId: targetRootFolderId,
-        defaultDeckIdOverride: targetDeckId,
-      }),
-      fetchExamHorizonConfig(targetSpaceId, true).catch(() => null),
-    ]);
-    if (reqId !== requestCounter) return readiness;
-    setState({
-      readiness,
-      config,
-      configUnavailable: !config,
-      loadingReadiness: false,
-    });
-    return readiness;
-  } catch {
-    if (reqId === requestCounter) {
-      setState({ loadingReadiness: false });
-    }
-    return null;
-  }
+  return promise;
 }
 
 export async function updateSprintHorizonSettings(
@@ -226,7 +242,7 @@ function attachRuntimeSubscriptions(): () => void {
       void refreshSprintReadiness(scope);
     } else {
       requestCounter += 1;
-      setState({ ...scope, readiness: null, config: null, loadingReadiness: false });
+      setState({ ...scope, readiness: null, readinessError: false, config: null, loadingReadiness: false });
     }
   };
 
@@ -291,7 +307,7 @@ function attachRuntimeSubscriptions(): () => void {
   };
 }
 
-export function getSprintLauncherSnapshot(): SprintLauncherSnapshot {
+export function getSprintLauncherSnapshot(): LauncherState {
   return state;
 }
 
@@ -309,7 +325,7 @@ function subscribe(listener: () => void, group: Set<() => void>): () => void {
     if (group === listeners && listeners.size === 0) {
       requestCounter += 1;
       initialFetchTriggered = false;
-      setState({ loadingReadiness: false, readiness: null });
+      setState({ loadingReadiness: false, readiness: null, readinessError: false });
     }
     if (listeners.size === 0 && playerListeners.size === 0 && runtimeCleanup !== null) {
       runtimeCleanup();
@@ -326,7 +342,7 @@ function subscribeSprintPlayer(listener: () => void): () => void {
   return subscribe(listener, playerListeners);
 }
 
-export function useSprintLauncherSnapshot(options?: { readiness?: boolean }): SprintLauncherSnapshot {
+export function useSprintLauncherSnapshot(options?: { readiness?: boolean }): LauncherState {
   return useSyncExternalStore(
     options?.readiness === false ? subscribeSprintPlayer : subscribeSprintLauncher,
     getSprintLauncherSnapshot,
@@ -344,6 +360,7 @@ export function setSprintReadinessForTest(
     readiness,
     config,
     configUnavailable: false,
+    readinessError: !readiness,
     spaceId: readiness?.spaceId ?? config?.spaceId ?? state.spaceId,
     loadingReadiness: false,
   });
@@ -361,6 +378,7 @@ export function resetSprintLauncherStoreForTest(): void {
     defaultDeckId: null,
     config: null,
     readiness: null,
+    readinessError: false,
     loadingReadiness: false,
   };
   emitChange();

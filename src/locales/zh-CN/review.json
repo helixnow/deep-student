@@ -408,6 +408,7 @@
       "loading": "正在编排今日高收益冲刺队列…",
       "loadFailed": "无法加载今日冲刺队列",
       "saveFailed": "本机未能保存进度，关闭应用后可能无法继续。",
+      "settlementBlocked": "无法锁定本机进度，作答尚未提交。请重试保存，退出可能丢失作答。",
       "cleanupFailed": "本机未能清除旧进度，下次打开时可能仍会显示。",
       "retrySave": "重试保存",
       "unsavedExit": "本机进度未更新，仍要退出吗？",

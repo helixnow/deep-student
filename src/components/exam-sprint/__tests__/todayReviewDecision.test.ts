@@ -29,7 +29,9 @@ describe('Today review priority', () => {
       kind: 'start-global-sprint', options: { spaceId: null, rootFolderId: null, defaultDeckIdOverride: null },
     });
     expect(decideTodayReview({ ...due, failed: ['mistakes'] }, idle)).toEqual({ kind: 'none', reason: 'unavailable' });
-    expect(decideTodayReview(due, { ...idle, readiness: null })).toEqual({ kind: 'none', reason: 'unavailable' });
+    expect(decideTodayReview(due, { ...idle, readiness: null })).toEqual({ kind: 'none', reason: 'loading' });
+    expect(decideTodayReview(due, { ...idle, readiness: null, readinessError: true }))
+      .toEqual({ kind: 'none', reason: 'unavailable' });
     expect(decideTodayReview(due, { ...idle, loadingReadiness: true })).toEqual({ kind: 'none', reason: 'loading' });
     expect(decideTodayReview({ ...empty, notes: 1 }, idle)).toEqual({ kind: 'review-notes' });
     expect(decideTodayReview(empty, idle)).toEqual({ kind: 'none', reason: 'empty' });

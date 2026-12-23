@@ -30,10 +30,14 @@ export interface PersistedSprintCheckpoint {
 
 export type SprintCheckpointResult =
   | { ok: true }
-  | { ok: false; reason: 'quota' | 'storage-unavailable' };
+  | { ok: false; reason: 'quota' | 'storage-unavailable'; mayHaveEditableCopy: boolean };
 
-function storageFailure(error: unknown): SprintCheckpointResult {
-  return { ok: false, reason: isRecord(error) && error.name === 'QuotaExceededError' ? 'quota' : 'storage-unavailable' };
+function storageFailure(error: unknown, mayHaveEditableCopy = true): SprintCheckpointResult {
+  return {
+    ok: false,
+    reason: isRecord(error) && error.name === 'QuotaExceededError' ? 'quota' : 'storage-unavailable',
+    mayHaveEditableCopy,
+  };
 }
 
 // The host may commit even when the reply is lost. If storage refuses the
@@ -94,6 +98,14 @@ export function loadSprintCheckpoint(
 
 export function isSprintCheckpointVolatile(scopeId: string | null | undefined): boolean {
   return pendingInMemory.has(getSprintCheckpointStorageKey(scopeId));
+}
+
+export function discardVolatileCheckpoint(scopeId: string | null | undefined, planId: string) {
+  const key = getSprintCheckpointStorageKey(scopeId);
+  if (parseSprintCheckpoint(pendingInMemory.get(key) ?? null)?.planSessionId === planId) {
+    pendingInMemory.delete(key);
+    notifyCheckpoints();
+  }
 }
 
 export function readSprintCheckpoint(scopeId: string | null | undefined): string | null {
@@ -179,19 +191,25 @@ export function saveSprintCheckpoint(
     raw = JSON.stringify(payload);
     globalThis.localStorage.setItem(key, raw);
   } catch (error) {
-    if (payload.settlementPending) {
-      if (raw) pendingInMemory.set(key, raw);
-      // A quota error generally still permits removal. Invalidate the older
-      // copy before sending any request that could consume this session ID.
-      try {
-        const old = parseSprintCheckpoint(globalThis.localStorage.getItem(key));
-        if (old?.planSessionId === payload.planSessionId) globalThis.localStorage.removeItem(key);
-      } catch {
-        // With storage entirely inaccessible only the in-memory copy is safe.
+    // Inspect durable storage directly. A volatile marker says nothing about
+    // what a fresh window can restore. Unknown storage state blocks dispatch.
+    let mayHaveEditableCopy = true;
+    try {
+      const storage = globalThis.localStorage;
+      const old = parseSprintCheckpoint(storage.getItem(key));
+      mayHaveEditableCopy = old?.planSessionId === payload.planSessionId && !old.settlementPending;
+      if (payload.settlementPending && mayHaveEditableCopy) {
+        storage.removeItem(key);
+        mayHaveEditableCopy = false;
       }
+    } catch {
+      mayHaveEditableCopy = true;
+    }
+    if (payload.settlementPending && raw && !mayHaveEditableCopy) {
+      pendingInMemory.set(key, raw);
       notifyCheckpoints();
     }
-    return storageFailure(error);
+    return storageFailure(error, mayHaveEditableCopy);
   }
   pendingInMemory.delete(key);
   notifyCheckpoints();

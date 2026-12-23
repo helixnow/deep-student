@@ -12,7 +12,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { cn } from '@/lib/utils';
 import { SprintSelection } from '@/components/exam-sprint/SprintSelection';
 import { useSprintPreview } from '@/components/exam-sprint/useSprintPreview';
-import { decideTodayReview } from '@/components/exam-sprint/todayReviewDecision';
+import { presentTodayReview } from '@/components/exam-sprint/todayReviewDecision';
 import { openDailySprint, refreshSprintReadiness, useSprintLauncherSnapshot } from '@/components/exam-sprint/sprintLauncherStore';
 import { WeakConceptsStrip, useWeakConcepts } from '@/components/dashboard/WeakConceptsStrip';
 import { WeeklyReportActions } from '@/components/dashboard/WeeklyReportActions';
@@ -71,22 +71,23 @@ export function useTodayReviewHintAvailability(enabled = true): TodayReviewHintA
   const starterDismissed = useSyncExternalStore(subscribeStarterDismissed, readStarterDismissed, () => false);
 
   const plan = useSprintPreview(useSprintLauncherSnapshot({ readiness: enabled }), enabled);
-  const decision = decideTodayReview(today, plan);
+  const { decision } = presentTodayReview(today, plan);
   if (!enabled) {
     return { hasContent: false, hasDueItems: false };
   }
 
-  const hasSprint = 'options' in decision || (plan.loadingReadiness && !!plan.readiness?.selectedSprintCount);
+  const hasSprint = 'options' in decision;
   const unavailable = decision.kind === 'none' && decision.reason === 'unavailable';
   const dueCount = today.cards + today.mistakes + today.notes + todoDueCount;
   const hasWeak = Boolean(weak && weak.length > 0);
   const isNewLearner =
     today.cardsTotal === 0 && today.plansTotal === 0 && dueCount === 0 && weak !== null && !hasWeak;
-  const showStarter = !failed.length && isNewLearner && !starterDismissed;
+  const showStarter = !failed.length && isNewLearner && !starterDismissed
+    && decision.kind === 'none' && decision.reason === 'empty';
   const hasHistory = (today.cardsTotal ?? 0) > 0 || (today.plansTotal ?? 0) > 0;
 
   return {
-    hasContent: hasSprint || plan.loadingReadiness || unavailable || Boolean(failed.length) || showStarter || dueCount > 0 || hasWeak || hasHistory,
+    hasContent: hasSprint || unavailable || Boolean(failed.length) || showStarter || dueCount > 0 || hasWeak || hasHistory,
     hasDueItems: hasSprint || dueCount > 0,
   };
 }
@@ -103,7 +104,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
   const todoDueCount = useTodayTodoCount(undefined, reportTodoFailure);
   const plan = useSprintPreview(useSprintLauncherSnapshot());
   const { readiness: sprintReadiness } = plan;
-  const decision = decideTodayReview(today, plan);
+  const { decision, refreshing } = presentTodayReview(today, plan);
   const sprintUnavailable = decision.kind === 'none' && decision.reason === 'unavailable' && !sprintReadiness;
   const weak = useWeakConcepts(WEAK_CONCEPTS_ON_HOME);
   const starterDismissed = useSyncExternalStore(subscribeStarterDismissed, readStarterDismissed, () => false);
@@ -161,7 +162,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
 
   // 有卡片或复习计划（做过题）就留着周报入口：没到期、薄弱点又只有无标签题时也能看本周周报
   const hasHistory = (today.cardsTotal ?? 0) > 0 || (today.plansTotal ?? 0) > 0;
-  if (decision.kind === 'none' && !sprintUnavailable && !plan.loadingReadiness
+  if (decision.kind === 'none' && !sprintUnavailable
     && !failed.length && items.length === 0 && !hasWeak && !hasHistory) return null;
 
   // The card may live in a narrow desktop pane. Give long counters their
@@ -194,7 +195,7 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
               variant="ghost"
               size="sm"
               data-testid="today-sprint-cta"
-              disabled={plan.loading}
+              disabled={plan.loading || refreshing}
               onClick={() => openDailySprint({ source: 'today-hint', ...decision.options })}
               className="max-w-full lg:min-h-9 gap-1.5 rounded-lg border border-transparent bg-primary px-3 py-1.5 text-xs font-medium tabular-nums text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground active:opacity-80"
             >
@@ -202,17 +203,16 @@ export const TodayReviewHint: React.FC<TodayReviewHintProps> = ({ embedded = fal
               <span className="truncate">{decision.kind === 'resume-sprint' ? plan.resumeLabel : t('review:examSprint.hud.startCta', { minutes: decision.minutes })}</span>
             </DsButton>
           ) : sprintUnavailable ? (
-            <DsButton type="button" variant="ghost" size="sm" onClick={() => void refreshSprintReadiness()}>
+            <DsButton type="button" variant="ghost" size="sm" disabled={refreshing} onClick={() => void refreshSprintReadiness()}>
               {t('review:examSprint.hud.retryReadiness')}
             </DsButton>
-          ) : decision.kind === 'none' && decision.reason === 'loading' ? (
-            <span role="status" className="text-xs text-muted-foreground">{t('review:examSprint.hud.checking')}</span>
           ) : decision.kind === 'review-notes' ? (
             <DsButton
               type="button"
               variant="ghost"
               size="sm"
               data-testid="today-review-notes-cta"
+              disabled={refreshing}
               onClick={() => openTodayReviewTarget('notes')}
               className="max-w-full lg:min-h-9 gap-1.5 rounded-pill border border-primary/35 bg-primary/[0.12] px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/[0.18] hover:text-primary active:opacity-80"
             >

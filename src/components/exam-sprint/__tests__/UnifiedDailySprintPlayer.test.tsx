@@ -1,10 +1,11 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetCtInvokeHandlers, setCtInvokeHandlers } from '../../../../tests/ct/mocks/tauri-core-mock';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
 import { normalizeSprintAnchorInput, resolveItemSourceAnchors } from '../sourceAnchorBridge';
 import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { loadSprintCheckpoint, isSprintCheckpointVolatile, saveSprintCheckpoint } from '../sprintCheckpointStorage';
 import { UnifiedDailySprintPlayer } from '../UnifiedDailySprintPlayer';
 import { buildFallbackSettlement, MINDMAP_RECITE_STATS_PREFIX } from '../sprintBridge';
 import type { SettleSprintSessionRequest } from '../sprintContracts';
@@ -224,6 +225,113 @@ describe('UnifiedDailySprintPlayer', () => {
   beforeEach(() => {
     resetCtInvokeHandlers();
     localStorage.clear();
+  });
+
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  function startSavedRound() {
+    const plan = buildPlanFixture();
+    plan.items = plan.items.slice(0, 2);
+    const requests: SettleSprintSessionRequest[] = [];
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method !== 'settleSprintSession') return null;
+      const request = (payload.args as SettleSprintSessionRequest[])[0]!;
+      requests.push(request);
+      return buildFallbackSettlement(request);
+    } });
+    const onClose = vi.fn();
+    const view = render(<UnifiedDailySprintPlayer initialPlan={plan} usePortal={false} onClose={onClose} />);
+    fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+    fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    expect(loadSprintCheckpoint(null)?.cursor).toBe(1);
+    const deny = () => { throw new DOMException('Denied', 'SecurityError'); };
+    const write = vi.spyOn(localStorage, 'setItem').mockImplementation(deny);
+    const remove = vi.spyOn(localStorage, 'removeItem').mockImplementation(deny);
+    return { plan, requests, onClose, view, write, remove };
+  }
+
+  it.each(['exit', 'last card', 'replacement'])('freezes %s until retry protects the session across reload', async (path) => {
+    const { plan, requests, view, write, remove } = startSavedRound();
+    if (path === 'exit') {
+      fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    } else if (path === 'last card') {
+      fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+      fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    } else {
+      view.unmount();
+      const next = { ...plan, planSessionId: 'new', items: plan.items.slice(0, 1) };
+      render(<UnifiedDailySprintPlayer initialPlan={next} usePortal={false} onClose={vi.fn()} />);
+    }
+    const retry = await screen.findByTestId('sprint-retry-save');
+    expect(screen.getByTestId('sprint-checkpoint-status')).toHaveTextContent('作答尚未提交');
+    expect(screen.queryByTestId('sprint-reveal-button')).toBeNull();
+    fireEvent.keyDown(window, { key: '3' });
+    fireEvent.click(retry);
+    expect(requests).toHaveLength(0);
+    expect(isSprintCheckpointVolatile(null)).toBe(false);
+    write.mockRestore();
+    await act(async () => { retry.click(); retry.click(); });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].planSessionId).toBe(plan.planSessionId);
+    expect(requests[0].completedItems).toHaveLength(path === 'last card' ? 2 : 1);
+    if (path === 'replacement') {
+      expect(screen.getByTestId('sprint-progress-ordinal')).toHaveTextContent('1 / 1');
+    } else {
+      expect(screen.getByTestId('sprint-settlement-screen')).toBeInTheDocument();
+    }
+    // Cleanup still fails. Another window must see only the frozen receipt.
+    remove.mockRestore();
+    vi.resetModules();
+    const fresh = await import('../sprintCheckpointStorage');
+    expect(fresh.loadSprintCheckpoint(null)).toMatchObject({
+      settlementPending: true, completedRecords: requests[0].completedItems,
+    });
+  });
+
+  it('never silently submits a blocked exit on remount', async () => {
+    const { plan, view, requests, onClose } = startSavedRound();
+    fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    fireEvent.click(await screen.findByText('仍然退出'));
+    expect(onClose).toHaveBeenCalledOnce();
+    view.unmount();
+    vi.restoreAllMocks();
+    render(<UnifiedDailySprintPlayer initialPlan={plan} usePortal={false} onClose={onClose} />);
+    expect(screen.getByTestId('sprint-progress-ordinal')).toHaveTextContent('2 / 2');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('rechecks a volatile replay after read access is revoked, then discards it on forced exit', async () => {
+    const { view, requests, onClose, remove } = startSavedRound();
+    view.unmount();
+    const old = loadSprintCheckpoint(null)!;
+    remove.mockRestore();
+    expect(saveSprintCheckpoint(null, { ...old, settlementPending: true }))
+      .toMatchObject({ ok: false, mayHaveEditableCopy: false });
+    expect(isSprintCheckpointVolatile(null)).toBe(true);
+    vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new DOMException('Denied', 'SecurityError'); });
+    render(<UnifiedDailySprintPlayer usePortal={false} onClose={onClose} />);
+    await screen.findByTestId('sprint-retry-save');
+    expect(requests).toHaveLength(0);
+    fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    fireEvent.click(await screen.findByText('仍然退出'));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(isSprintCheckpointVolatile(null)).toBe(false);
+  });
+
+  it('traps Tab only while modal and leaves the healthy status out of the tab order', () => {
+    render(<UnifiedDailySprintPlayer initialPlan={buildPlanFixture()} usePortal={false} onClose={vi.fn()} />);
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveFocus();
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    const exit = screen.getByTestId('sprint-player-exit');
+    exit.focus();
+    fireEvent.keyDown(exit, { key: 'Tab', shiftKey: true });
+    expect(screen.getByTestId('sprint-reveal-button')).toHaveFocus();
+    fireEvent.click(screen.getByTestId('sprint-ask-ai'));
+    expect(dialog).not.toHaveAttribute('aria-modal');
+    exit.focus();
+    expect(fireEvent.keyDown(exit, { key: 'Tab', shiftKey: true })).toBe(true);
   });
 
   it('leaves scratchpad and nested contenteditable keystrokes alone, including IME and held keys', () => {

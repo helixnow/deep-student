@@ -201,7 +201,6 @@ export function sanitizeExamReadinessSnapshot(raw: unknown): ExamReadinessSnapsh
 }
 
 export function collectClientMindmapSignals(): ClientMindmapReciteSignal[] {
-  if (typeof globalThis.localStorage === 'undefined') return [];
   const signals: ClientMindmapReciteSignal[] = [];
   try {
     const storage = globalThis.localStorage;
@@ -269,7 +268,7 @@ export function recordMindmapClozeSprintOutcome(
   rating: SprintRating,
   nowMs: number = Date.now(),
 ): void {
-  if (!mindmapId || !nodeId || typeof globalThis.localStorage === 'undefined') return;
+  if (!mindmapId || !nodeId) return;
   const missed = rating === 1 || rating === 2;
   const effectiveBlankCount = Math.max(1, Math.trunc(blankCount || 1));
   const storageKey = `${MINDMAP_RECITE_STATS_PREFIX}${mindmapId}`;

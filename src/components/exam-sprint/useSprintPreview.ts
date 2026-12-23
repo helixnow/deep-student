@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { fetchExamReadiness } from './sprintBridge';
-import { clampSprintBudgetMinutes, type ExamReadinessSnapshot, type SprintLauncherSnapshot } from './sprintContracts';
+import { clampSprintBudgetMinutes, type ExamReadinessSnapshot } from './sprintContracts';
 import {
   getLocalSprintDateKey,
   parseSprintCheckpoint,
@@ -9,7 +9,7 @@ import {
   subscribeSprintCheckpoints,
 } from './sprintCheckpointStorage';
 import { decideTodayReview, type TodayReviewCounts } from './todayReviewDecision';
-import { getSprintLauncherSnapshot, openDailySprint, refreshSprintReadiness } from './sprintLauncherStore';
+import { getInflightSprintRefresh, getSprintLauncherSnapshot, openDailySprint, refreshSprintReadiness } from './sprintLauncherStore';
 
 const RESERVE_MINUTES = 5;
 
@@ -59,27 +59,35 @@ export async function startTodayReview(readCounts: () => Promise<TodayReviewCoun
     const scope = launcher.spaceId;
     const resume = selectResume(readSprintCheckpoint(scope), scope ? readSprintCheckpoint(null) : null,
       scope, getLocalSprintDateKey());
-    return { isOpen: launcher.isOpen, loadingReadiness: launcher.loadingReadiness, readiness: launcher.readiness, resume };
+    return { ...launcher, resume };
   }
+
   let state = snapshot();
-  if (!state.isOpen && !state.resume && !state.loadingReadiness) {
-    const refreshed = await refreshSprintReadiness();
+  let counts: TodayReviewCounts | undefined;
+  let needsRefresh = true;
+  while (!state.isOpen && !state.resume) {
+    if (needsRefresh || state.loadingReadiness) {
+      await (getInflightSprintRefresh() ?? refreshSprintReadiness());
+    } else if (state.readiness?.selectedSprintCount === 0 && !counts) {
+      counts = await readCounts();
+    } else {
+      break;
+    }
+    // A space change, checkpoint or competing launch can supersede either read.
+    const previous = state;
     state = snapshot();
-    // A failed refresh can leave the previous readiness in the store.
-    if (!refreshed && !state.resume) state.readiness = null;
+    const changedScope = previous.spaceId !== state.spaceId || previous.rootFolderId !== state.rootFolderId
+      || previous.defaultDeckId !== state.defaultDeckId;
+    if (changedScope) counts = undefined;
+    needsRefresh = !state.readiness && !state.readinessError;
   }
-  let counts: TodayReviewCounts = { cards: 0, mistakes: 0, notes: 0 };
-  if (!state.isOpen && !state.resume && !state.loadingReadiness && state.readiness?.selectedSprintCount === 0) {
-    counts = await readCounts();
-    state = snapshot();
-  }
-  const decision = decideTodayReview(counts, state);
+  const decision = decideTodayReview(counts ?? { cards: 0, mistakes: 0, notes: 0 }, state);
   if ('options' in decision) openDailySprint({ source: 'programmatic', ...decision.options });
   return decision;
 }
 
 /** Preview the same scope as the launcher. Never persist a one-round choice. */
-export function useSprintPreview(launcher: SprintLauncherSnapshot, enabled = true) {
+export function useSprintPreview(launcher: ReturnType<typeof getSprintLauncherSnapshot>, enabled = true) {
   const { t } = useTranslation('review');
   const { readiness: base, config, rootFolderId, defaultDeckId, launchSeq, isOpen } = launcher;
   const dateKey = getLocalSprintDateKey();
@@ -142,7 +150,7 @@ export function useSprintPreview(launcher: SprintLauncherSnapshot, enabled = tru
   const launchOptions = resume?.options ?? (reserved ? { sprintBudgetMinutesOverride: shorter } : {});
 
   return {
-    resume, isOpen, loadingReadiness: launcher.loadingReadiness,
+    resume, isOpen, loadingReadiness: launcher.loadingReadiness, readinessError: launcher.readinessError,
     readiness: reserved ? current?.result ?? base : loading && preview?.scope === scope ? preview.result ?? base : base,
     canReserve, loading, reserved, budget, shorter, reserveMinutes: RESERVE_MINUTES,
     failed, choose, launchOptions, resumeLabel,

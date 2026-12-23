@@ -10,6 +10,7 @@ export interface TodayReviewCounts {
 interface TodaySprintState {
   isOpen: boolean;
   loadingReadiness: boolean;
+  readinessError?: boolean;
   readiness: Pick<ExamReadinessSnapshot, 'selectedSprintCount' | 'estimatedSprintMinutes'> | null;
   resume: { options: OpenDailySprintOptions } | null;
   launchOptions?: OpenDailySprintOptions;
@@ -28,8 +29,8 @@ export function decideTodayReview(
 ): TodayReviewDecision {
   if (sprint.isOpen) return { kind: 'none', reason: 'open' };
   if (sprint.resume) return { kind: 'resume-sprint', options: sprint.resume.options };
+  if (!sprint.readiness) return { kind: 'none', reason: sprint.readinessError ? 'unavailable' : 'loading' };
   if (sprint.loadingReadiness) return { kind: 'none', reason: 'loading' };
-  if (!sprint.readiness) return { kind: 'none', reason: 'unavailable' };
   if (sprint.readiness.selectedSprintCount > 0) {
     return {
       kind: 'start-active-sprint',
@@ -49,4 +50,12 @@ export function decideTodayReview(
   if (counts.failed?.length) return { kind: 'none', reason: 'unavailable' };
   if (counts.notes > 0) return { kind: 'review-notes' };
   return { kind: 'none', reason: 'empty' };
+}
+
+// Keep the last known CTA and selection in place during a same-scope refresh.
+// Only a saved round can actually launch before the refresh finishes.
+export function presentTodayReview(counts: TodayReviewCounts, sprint: TodaySprintState) {
+  const decision = decideTodayReview(counts, { ...sprint, loadingReadiness: false });
+  const refreshing = sprint.loadingReadiness && !sprint.resume;
+  return { decision, refreshing };
 }

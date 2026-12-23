@@ -10,7 +10,7 @@ import { cn } from '@/utils/cn';
 import { TodayLoadFailure, useTodayFailures } from '@/features/learning-today/TodayLoadFailure';
 import { DsButton } from '@/components/ui/DsButton';
 import { useSprintPreview } from '@/components/exam-sprint/useSprintPreview';
-import { decideTodayReview } from '@/components/exam-sprint/todayReviewDecision';
+import { presentTodayReview } from '@/components/exam-sprint/todayReviewDecision';
 import { openDailySprint, refreshSprintReadiness, useSprintLauncherSnapshot } from '@/components/exam-sprint/sprintLauncherStore';
 import { getTodayLearningSnapshot, refreshTodayLearning, subscribeTodayLearning } from './todayLearningStore';
 import { openTodayReviewTarget } from './openTodayReview';
@@ -38,7 +38,7 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
   const { t } = useTranslation(['todo', 'review']);
   const today = useSyncExternalStore(subscribeTodayLearning, getTodayLearningSnapshot, getTodayLearningSnapshot);
   const plan = useSprintPreview(useSprintLauncherSnapshot());
-  const decision = decideTodayReview(today, plan);
+  const { decision, refreshing } = presentTodayReview(today, plan);
   const sprintUnavailable = decision.kind === 'none' && decision.reason === 'unavailable' && !plan.readiness;
   const { failed, retry, reportTodoFailure } = useTodayFailures(today.failed, refreshTodayLearning);
   const resolvedTodoDue = useTodayTodoCount(todoDueCount, reportTodoFailure);
@@ -47,7 +47,7 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
   const totalDue = reviewDueTotal + resolvedTodoDue;
 
   // 在非今日待办视图下（如收件箱），仅当存在待复习内容时提示跨模块汇总；在今日视图下，有任何待完成项即完整展示四路概览
-  if (decision.kind === 'none' && !sprintUnavailable && !plan.loadingReadiness
+  if (decision.kind === 'none' && !sprintUnavailable
     && !failed.length && (inTodayTodoView ? totalDue <= 0 : reviewDueTotal <= 0)) {
     return null;
   }
@@ -152,7 +152,7 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
             variant="ghost"
             size="sm"
             data-testid="today-summary-sprint"
-            disabled={plan.loading}
+            disabled={plan.loading || refreshing}
             onClick={() => openDailySprint({ source: 'todo-today', ...decision.options })}
             className="gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/15"
           >
@@ -160,17 +160,16 @@ export const TodayStudySummaryCard: React.FC<TodayStudySummaryCardProps> = ({
             <span>{decision.kind === 'resume-sprint' ? plan.resumeLabel : t('review:examSprint.hud.startCta', { minutes: decision.minutes })}</span>
           </DsButton>
         ) : sprintUnavailable ? (
-          <DsButton type="button" variant="ghost" size="sm" onClick={() => void refreshSprintReadiness()}>
+          <DsButton type="button" variant="ghost" size="sm" disabled={refreshing} onClick={() => void refreshSprintReadiness()}>
             {t('review:examSprint.hud.retryReadiness')}
           </DsButton>
-        ) : decision.kind === 'none' && decision.reason === 'loading' ? (
-          <span role="status" className="text-xs text-muted-foreground">{t('review:examSprint.hud.checking')}</span>
         ) : decision.kind === 'review-notes' ? (
           <DsButton
             type="button"
             variant="ghost"
             size="sm"
             data-testid="today-summary-review-notes"
+            disabled={refreshing}
             onClick={() => openTodayReviewTarget('notes')}
             className="gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 font-mono text-xs font-medium tabular-nums text-primary hover:bg-primary/15"
           >
