@@ -91,7 +91,7 @@ function launchAck(typeId: string): AgentActionResult {
 
 async function startReview(): Promise<AgentActionResult> {
   const decision = await startTodayReview(async () => {
-    await ensureTodayLearning();
+    await ensureTodayLearning(true);
     return getTodayLearningSnapshot();
   });
   if (decision.kind === 'none') {

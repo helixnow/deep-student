@@ -332,18 +332,23 @@ describe('todayLearningStore', () => {
     }
   });
 
-  it('promotes a same-turn queued partial batch to a full refresh when ensureTodayLearning is requested', async () => {
+  it('promotes a same-turn queued partial batch to a full refresh for full-count commands while keeping selective waits intact', async () => {
     loadTodayLearning.mockReset()
       .mockResolvedValueOnce({ cards: 1, mistakes: 0, notes: 1, dueNotes: [{ id: 'n1', name: 'N1', reviewDate: '2026-01-01' }] })
+      .mockResolvedValueOnce({ cards: 0, mistakes: 0, notes: 1, dueNotes: [{ id: 'n1', name: 'N1', reviewDate: '2026-01-01' }] })
       .mockResolvedValueOnce({ cards: 0, mistakes: 0, notes: 0, dueNotes: [] });
     const unsubscribe = subscribeTodayLearning(() => {});
     try {
       await ensureTodayLearning();
-      // Same-turn card notification queues a partial batch before the microtask drains.
+      // Default ensureTodayLearning joins a queued selective batch without scanning notes.
       void refreshTodayLearning(['cards']);
       await ensureTodayLearning();
-      expect(loadTodayLearning).toHaveBeenCalledTimes(2);
-      expect(loadTodayLearning.mock.calls[1]?.[2]).toBe(false);
+      expect(loadTodayLearning.mock.calls[1]?.[2]).toEqual(['cards']);
+      // Programmatic full-count commands pass forceFull=true to promote queued partial work.
+      void refreshTodayLearning(['cards']);
+      await ensureTodayLearning(true);
+      expect(loadTodayLearning).toHaveBeenCalledTimes(3);
+      expect(loadTodayLearning.mock.calls[2]?.[2]).toBe(false);
       expect(getTodayLearningSnapshot().notes).toBe(0);
     } finally {
       unsubscribe();

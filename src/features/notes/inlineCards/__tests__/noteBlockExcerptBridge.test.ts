@@ -161,7 +161,7 @@ describe('note reveal lifetime', () => {
     }, registry);
     try {
       expect((await registry.reveal(anchor)).outcome).toBe('opened-and-revealed');
-      expect(openAnchor).toHaveBeenCalledWith(anchor, { splitIfClosed: true });
+      expect(openAnchor).toHaveBeenCalledWith(anchor, { splitIfClosed: true, signal: expect.any(AbortSignal) });
       expect(openAnchor).toHaveBeenCalledBefore(activateHost);
       expect(activateHost).toHaveBeenCalledBefore(scrollToTop);
       expect(scrollToTop).toHaveBeenCalledTimes(1);

@@ -45,11 +45,16 @@ export function getTodayLearningSnapshot(): TodayLearning {
   return snapshot;
 }
 
-/** Share a full read only if it covers the latest subscription gap. */
-export function ensureTodayLearning(): Promise<void> {
+/** Share a full read if it covers the latest subscription gap; pass true for full-count commands. */
+export function ensureTodayLearning(forceFull = false): Promise<void> {
   if (inflight) {
     if (pending === 'all') return inflight;
-    if (!subscriptionGap && activeScope === 'all') return inflight;
+    if (!subscriptionGap) {
+      if (activeScope === 'all') return inflight;
+      // Before a queued selective batch starts, a continuously watched snapshot only
+      // needs this turn's invalidated sources unless a command requires all counts.
+      if (!forceFull && activeScope === null && listeners.size > 0) return inflight;
+    }
   }
   return refreshTodayLearning(false);
 }

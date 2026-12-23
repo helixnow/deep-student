@@ -44,7 +44,7 @@ export function createWorkbenchLearningHandlers(
       riskLevel: 'low',
       handler: async () => {
         const decision = await startTodayReview(async () => {
-          await ensureTodayLearning();
+          await ensureTodayLearning(true);
           return getTodayLearningSnapshot();
         });
         if (decision.kind === 'review-notes') openTodayReviewTarget('notes');

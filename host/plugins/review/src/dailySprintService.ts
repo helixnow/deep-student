@@ -242,6 +242,11 @@ function validResourceId(id: string): boolean {
 }
 
 const MAX_ANCHOR_URI_BYTES = 2048;
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).length;
+}
 
 function serializeValidatedQuery(params: URLSearchParams): string {
   const parts: string[] = [];
@@ -254,7 +259,7 @@ function serializeValidatedQuery(params: URLSearchParams): string {
 
 function fitAnchorUriBudget(head: string, params: URLSearchParams): string {
   let uri = `${head}${serializeValidatedQuery(params)}`;
-  if (Buffer.byteLength(uri, 'utf8') <= MAX_ANCHOR_URI_BYTES) return uri;
+  if (utf8ByteLength(uri) <= MAX_ANCHOR_URI_BYTES) return uri;
   const trimmed = new URLSearchParams(params);
   for (const key of ['label', 'quote'] as const) {
     const val = trimmed.get(key);
@@ -267,7 +272,7 @@ function fitAnchorUriBudget(head: string, params: URLSearchParams): string {
       const mid = (lo + hi) >> 1;
       if (mid > 0) trimmed.set(key, cps.slice(0, mid).join(''));
       else trimmed.delete(key);
-      if (Buffer.byteLength(`${head}${serializeValidatedQuery(trimmed)}`, 'utf8') <= MAX_ANCHOR_URI_BYTES) {
+      if (utf8ByteLength(`${head}${serializeValidatedQuery(trimmed)}`) <= MAX_ANCHOR_URI_BYTES) {
         best = mid;
         lo = mid + 1;
       } else {
@@ -277,7 +282,7 @@ function fitAnchorUriBudget(head: string, params: URLSearchParams): string {
     if (best > 0) trimmed.set(key, cps.slice(0, best).join(''));
     else trimmed.delete(key);
     uri = `${head}${serializeValidatedQuery(trimmed)}`;
-    if (Buffer.byteLength(uri, 'utf8') <= MAX_ANCHOR_URI_BYTES) return uri;
+    if (utf8ByteLength(uri) <= MAX_ANCHOR_URI_BYTES) return uri;
   }
   return uri;
 }
@@ -367,7 +372,7 @@ function createSprintSources(
     const head = `${prefix}${kind}/${encodeURIComponent(live.id)}`;
     let anchorUri = !strippedAlias && live.id === id && kind === segments[0]
       ? uri : strippedAlias ? fitAnchorUriBudget(head, params) : `${head}${suffix}`;
-    if (Buffer.byteLength(anchorUri, 'utf8') > MAX_ANCHOR_URI_BYTES) {
+    if (utf8ByteLength(anchorUri) > MAX_ANCHOR_URI_BYTES) {
       anchorUri = fitAnchorUriBudget(head, params);
     }
     return {
