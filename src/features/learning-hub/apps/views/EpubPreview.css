@@ -22,6 +22,14 @@
   background: hsl(var(--background));
 }
 
+/* Keep all of the reading surface scrollable while touch actions are open. */
+.epub-preview > .ds-pdf__selection-grid[data-selection-toolbar] {
+  position: static;
+  flex-shrink: 0;
+  align-self: center;
+  margin: 0;
+}
+
 .epub-preview-sepia {
   --epub-paper: #f4ecd8;
 }

@@ -59,6 +59,7 @@
       "duration": "Time"
     },
     "duration": {
+      "scope": "Study time covers all subjects combined. Each question bank shows the time for each completed round in practice history.",
       "label": "Study time",
       "total": "Total time",
       "noRecord": "No study time recorded",
@@ -115,10 +116,10 @@
   "trendChart": {
     "title": "Learning Trend",
     "today": "Today",
-    "week": "This Week",
-    "month": "This Month",
+    "week": "Last 7 Days",
+    "month": "Last 30 Days",
     "quarter": "Last 90 Days",
-    "all": "All",
+    "all": "Last 365 Days",
     "questionCount": "Attempts",
     "correctCount": "Correct",
     "correctRate": "Accuracy",
@@ -130,6 +131,7 @@
     "refreshData": "Refresh"
   },
   "knowledgeRadar": {
+    "countingRule": "Questions are counted once. Accuracy includes all submissions for the tag, including retries.",
     "title": "Knowledge Mastery",
     "mastery": "Mastery",
     "correctRate": "Accuracy",
@@ -147,6 +149,8 @@
     "topHint": "Radar shows the top {{shown}} topics; the other {{rest}} are listed below"
   },
   "overview": {
+    "submissions": "{{correct}} correct out of {{attempts}} submissions.",
+    "countingRule": "Accuracy counts every submission, including retries. Scheduled review ratings are tracked separately.",
     "total": "Total Questions",
     "masteryRate": "Mastery",
     "streak": "Day Streak",

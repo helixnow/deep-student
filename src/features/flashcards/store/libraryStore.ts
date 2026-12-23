@@ -6,6 +6,7 @@ import type {
   AnkiLibraryDeckCount,
   AnkiLibraryListResponse,
   AnkiLibraryStatusCounts,
+  ListAnkiCardsParams,
 } from '@/types';
 import {
   deleteAnkiCard,
@@ -41,6 +42,21 @@ export type LibraryStatusFilter =
 export type LibrarySortKey = 'default' | 'due' | 'created' | 'front';
 export type LibrarySortDir = 'asc' | 'desc';
 
+// The list and its export must use the same server-side filters on every page.
+export function libraryListParams(
+  { query, statusFilter, deckFilter, sortKey, sortDir }: Pick<
+    FlashcardsLibraryState, 'query' | 'statusFilter' | 'deckFilter' | 'sortKey' | 'sortDir'
+  >,
+): ListAnkiCardsParams {
+  return {
+    search: query.trim() || undefined,
+    status: statusFilter === 'all' ? undefined : statusFilter,
+    deck: deckFilter ?? undefined,
+    sort: sortKey === 'default' ? undefined : sortKey,
+    sort_desc: sortKey === 'default' ? undefined : sortDir === 'desc',
+  };
+}
+
 const DEFAULT_SORT_DIR: Record<Exclude<LibrarySortKey, 'default'>, LibrarySortDir> = {
   due: 'asc',
   created: 'desc',
@@ -51,6 +67,7 @@ const DEFAULT_SORT_DIR: Record<Exclude<LibrarySortKey, 'default'>, LibrarySortDi
 interface LibraryEditDraft {
   front?: { original: string; value: string };
   back?: { original: string; value: string };
+  templateFields?: Record<string, { original: string; value: string }>;
   tags?: { original: string[]; value: string };
   clozeMode?: boolean;
 }
@@ -144,6 +161,7 @@ export interface NewLibraryCardInput {
   /** 可选自定义模板 ID（S2-11） */
   templateId?: string | null;
   template?: ReviewEditTemplate;
+  templateFields?: Record<string, string>;
   /** 建完立刻进入复习队列（默认 true，否则新卡不会出现在到期队列里） */
   enqueue?: boolean;
 }
@@ -454,13 +472,9 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
         const { statusFilter, deckFilter, sortKey, sortDir, pageSize } = get();
         const effectivePageSize = pageSize > 0 ? pageSize : FLASHCARDS_LIBRARY_PAGE_SIZE;
         const response: AnkiLibraryListResponse = await listAnkiLibraryCards({
-          search: normalizedQuery || undefined,
+          ...libraryListParams({ query: normalizedQuery, statusFilter, deckFilter, sortKey, sortDir }),
           page: requestedPage,
           page_size: effectivePageSize,
-          status: statusFilter === 'all' ? undefined : statusFilter,
-          sort: sortKey === 'default' ? undefined : sortKey,
-          sort_desc: sortKey === 'default' ? undefined : sortDir === 'desc',
-          deck: deckFilter ?? undefined,
           include_decks: true,
         });
         if (currentRequest !== requestId) return false;
@@ -590,7 +604,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
       : Promise.resolve(false),
     bulkDelete: (cardIds) => runBulkMutation(cardIds, deleteCard),
 
-    createCard: async ({ front, back, tags = [], deckName, noteType, templateId, template, enqueue = true }) => {
+    createCard: async ({ front, back, tags = [], deckName, noteType, templateId, template, templateFields, enqueue = true }) => {
       if (get().creating) return false;
       const currentSession = session;
       const trimmedFront = front.trim();
@@ -610,6 +624,10 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
       try {
         const { ankiApiAdapter } = await import('@/services/ankiApiAdapter');
         if (currentSession !== session) return false;
+        const sides = { front: trimmedFront, back: trimmedBack };
+        const namedFields = template && trimmedTemplateId
+          ? applyReviewCardEdit(sides, sides, template, templateFields).extraFields
+          : {};
         const clozeIndices = isCloze ? extractClozeIndices(trimmedFront) : [];
         const cardsPayload = isCloze
           ? clozeIndices.length >= 2
@@ -622,6 +640,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
                     back: trimmedBack,
                     text: focused,
                     extra_fields: {
+                      ...namedFields,
                       Text: trimmedFront,
                       ...(trimmedBack ? { Extra: trimmedBack } : {}),
                       AnkiCardOrd: String(clozeIndex - 1),
@@ -641,6 +660,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
                   back: trimmedBack,
                   text: trimmedFront,
                   extra_fields: {
+                    ...namedFields,
                     Text: trimmedFront,
                     ...(trimmedBack ? { Extra: trimmedBack } : {}),
                     _source_origin: 'manual',
@@ -658,11 +678,7 @@ export const useFlashcardsLibraryStore = create<FlashcardsLibraryState>((set, ge
                 tags,
                 images: [] as string[],
                 extra_fields: {
-                  ...(template && trimmedTemplateId ? applyReviewCardEdit(
-                    { front: trimmedFront, back: trimmedBack },
-                    { front: trimmedFront, back: trimmedBack },
-                    template,
-                  ).extraFields : {}),
+                  ...namedFields,
                   _source_origin: 'manual',
                   ...(trimmedDeck ? { _deck: trimmedDeck } : {}),
                 },

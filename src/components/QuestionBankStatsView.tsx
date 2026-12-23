@@ -412,6 +412,14 @@ export const QuestionBankStatsView: React.FC<QuestionBankStatsViewProps> = ({
               </div>
             }
           />
+          <p className="mt-2 text-xs text-muted-foreground">
+            {stats.totalAttempts != null && stats.totalCorrect != null && (
+              <span className="mr-2 font-medium tabular-nums text-foreground">
+                {t('stats:overview.submissions', { attempts: stats.totalAttempts, correct: stats.totalCorrect })}
+              </span>
+            )}
+            {t('stats:overview.countingRule')}
+          </p>
         </div>
       </div>
 

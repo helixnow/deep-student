@@ -50,7 +50,7 @@ import {
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { emitExamSheetDebug } from '@/shared/debug/channels/examSheetProcessing';
-import { newPracticeId, type CreatePracticeRequest, type GradingMode } from '@/api/practiceApi';
+import { newPracticeId, type CreatePracticeRequest, type GradingMode, type ImmediatePractice, type PracticeDraft } from '@/api/practiceApi';
 
 import {
   LAUNCHER_REQUIRED_MODES,
@@ -89,6 +89,7 @@ const ReviewSession = lazy(() => import('@/components/ReviewSession'));
 const ReviewCalendarView = lazy(() => import('@/components/ReviewCalendarView'));
 const TagNavigationView = lazy(() => import('@/components/TagNavigationView'));
 const PracticeLauncher = lazy(() => import('@/components/practice/PracticeLauncher'));
+const PracticeRecords = lazy(() => import('@/components/practice/PracticeRecords'));
 const BatchPracticeWorkspace = lazy(() => import('@/components/practice/BatchPracticeWorkspace'));
 const PaperLibrary = lazy(() => import('@/components/practice/PaperLibrary'));
 const CsvImportPanel = lazy(() => import('@/components/CsvImportDialog').then((module) => ({ default: module.CsvImportPanel })));
@@ -124,6 +125,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   }, [sessionId, node.name]);
 
   // 2026-01 改造：使用 useQuestionBankSession Hook 管理题目状态
+  const [immediatePractice, setImmediatePractice] = useState<ImmediatePractice | null>(null);
   const {
     practiceSessionOwner,
     questionMap: reviewQuestionMap,
@@ -133,6 +135,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     isLoading,
     error,
     loadQuestions,
+    setDrillDraftDirty,
     submitAnswer,
     markCorrect,
     navigate,
@@ -141,7 +144,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     refreshStats,
     refreshQuestion,
     toggleFavorite: toggleFavoriteInSession,
-  } = useQuestionBankSession({ examId: sessionId });
+  } = useQuestionBankSession({ examId: sessionId, immediatePractice });
   const hasQuestions = questions.length > 0;
   const [gradingMode, setGradingMode] = useState<GradingMode>('on_submit');
   const [batchRequest, setBatchRequest] = useState<CreatePracticeRequest | null>(null);
@@ -309,6 +312,9 @@ const ExamContentView: React.FC<ContentViewProps> = ({
         .filter((question): question is Question => Boolean(question));
     };
 
+    if (gradingMode === 'immediate' && immediatePractice?.scope_id === sessionId) {
+      return orderQuestionsByIds(immediatePractice.question_ids);
+    }
     if (practiceMode === 'sequential' && groupPracticeIds) return orderQuestionsByIds(groupPracticeIds);
     switch (practiceMode) {
       case 'mock_exam': {
@@ -333,7 +339,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       default:
         return questions;
     }
-  }, [practiceMode, groupPracticeIds, questions, selectedTag, activeMockExamSession, activeTimedSession, activeDailyPractice, activeGeneratedPaper]);
+  }, [gradingMode, immediatePractice, sessionId, practiceMode, groupPracticeIds, questions, selectedTag, activeMockExamSession, activeTimedSession, activeDailyPractice, activeGeneratedPaper]);
 
   // 高级模式下 currentIndex 需要映射到过滤后的子集
   const practiceCurrentIndex = useMemo(() => {
@@ -346,6 +352,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
 
   const {
     draftStateRef,
+    isCurrentExamDraftDirty,
     pendingReviewExitView,
     pendingPracticeExitView,
     pendingDraftNavigation,
@@ -378,6 +385,11 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     onSetTimerRunning: setIsTimerRunning,
     onSaveStateChange,
   });
+
+  useEffect(() => {
+    if (immediatePractice) setDrillDraftDirty(isCurrentExamDraftDirty);
+    return () => { if (immediatePractice) setDrillDraftDirty(false); };
+  }, [immediatePractice, isCurrentExamDraftDirty, setDrillDraftDirty]);
 
   // 待开的练习设置：进入练习视图后统一兑现。settings 请求可能被「退出复习」
   // 或「丢弃草稿」两条确认路径拦下，此前只有复习路径在确认后会补开设置面板，
@@ -422,6 +434,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     setSessionDetail(null);
     setSessionDetailError(null);
     setViewMode('list');
+    setImmediatePractice(null);
     setSelectedTag('');
     setBatchRequest(null);
     setBatchRecord(null);
@@ -479,9 +492,9 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   }, [sessionId]);
 
   // 使用 Hook 的 submitAnswer（已改名避免冲突）
-  const handleSubmitAnswer = useCallback(async (questionId: string, answer: string, _questionType?: QuestionType) => {
+  const handleSubmitAnswer = useCallback(async (questionId: string, answer: string, _questionType?: QuestionType, displayed?: Question) => {
     if (!sessionId) throw new Error('No session');
-    const result = await submitAnswer(questionId, answer);
+    const result = await submitAnswer(questionId, answer, undefined, elapsedTime, displayed);
 
     // 限时/每日练习进度回写（2026-08 修复）：action 内部按会话题目成员资格 + 首答幂等自行门禁
     useQuestionBankStore.getState().recordPracticeAnswer(sessionId, questionId, result.isCorrect);
@@ -517,7 +530,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
 
     broadcastMistakesChanged();
     return result;
-  }, [sessionId, submitAnswer, practiceMode, setMockExamSession, broadcastMistakesChanged]);
+  }, [sessionId, submitAnswer, elapsedTime, practiceMode, setMockExamSession, broadcastMistakesChanged]);
 
   // 使用 Hook 的 markCorrect
   const handleMarkCorrect = useCallback(async (questionId: string, isCorrect: boolean) => {
@@ -581,6 +594,58 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     requestDraftNavigation(proceed)
   ), [requestDraftNavigation]);
 
+  const examTitle = sessionDetail?.summary?.exam_name?.trim() || node.name?.trim();
+  const startDrill = useCallback((mode: PracticeMode, tag?: string, saved?: PracticeDraft) => {
+    let ids = saved?.questions.map(q => q.id);
+    if (!ids) {
+      let selected = questions;
+      if (mode === 'by_tag') selected = selected.filter(q =>
+        tag === '__untagged__' ? !q.tags?.length : tag && q.tags?.includes(tag));
+      if (mode === 'review_only') selected = selected.filter(q => q.status === 'review');
+      if (mode === 'review_first') selected = [...selected].sort((a, b) => Number(b.status === 'review') - Number(a.status === 'review'));
+      ids = selected.map(q => q.id);
+      if (mode === 'random') {
+        for (let i = ids.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [ids[i], ids[j]] = [ids[j], ids[i]];
+        }
+      }
+    }
+    const available = new Set(questions.map(q => q.id));
+    const answered = new Set(saved?.immediate_results?.map(result => result.question_id));
+    const first = ids[saved?.current_index ?? 0];
+    const next = first && available.has(first) && !answered.has(first) ? first : ids.find(id => available.has(id) && !answered.has(id));
+    if (!next) {
+      showGlobalNotification('warning', t(saved ? 'practice:batch.drillUnavailable' : 'practice:batch.noQuestions'));
+      return;
+    }
+    const title = examTitle || t(MODE_LABEL_KEYS[mode]);
+    setImmediatePractice({
+      id: saved?.id ?? newPracticeId(), scope_id: sessionId, question_ids: ids.filter(id => available.has(id) || answered.has(id)),
+      title: saved?.title ?? (tag && tag !== '__untagged__' ? `${title} · ${tag}` : title),
+      revision: saved?.revision ?? 0, initialResults: saved?.immediate_results,
+    });
+    setGradingMode('immediate');
+    setBatchRequest(null);
+    setBatchRecord(null);
+    setStorePracticeMode(mode);
+    setSelectedTag(tag ?? '');
+    setElapsedTime(saved?.elapsed_seconds ?? 0);
+    setIsTimerRunning(true);
+    navigate(questions.findIndex(q => q.id === next));
+    setViewMode('practice');
+    return next;
+  }, [examTitle, navigate, questions, sessionId, setElapsedTime, setIsTimerRunning, setStorePracticeMode, t]);
+
+  const restartDrill = useCallback(() => {
+    const id = newPracticeId();
+    setImmediatePractice(previous => previous && {
+      ...previous, id, question_ids: practiceQuestions.map(q => q.id), revision: 0, initialResults: undefined,
+    });
+    setElapsedTime(0);
+    setIsTimerRunning(true);
+  }, [practiceQuestions, setElapsedTime, setIsTimerRunning]);
+
   // 更新 Store 练习模式（Store 是 SSOT，无本地 state）
   const handleModeChange = useCallback((mode: PracticeMode, tag?: string) => {
     if (LAUNCHER_REQUIRED_MODES.has(mode as LauncherRequestedMode)
@@ -588,15 +653,26 @@ const ExamContentView: React.FC<ContentViewProps> = ({
       requestViewMode('launcher', () => {
         setLauncherRequestedMode(mode as LauncherRequestedMode);
       });
-      return;
+      return false;
     }
-    requestViewMode('practice', () => {
+    const changesPractice = mode !== practiceMode || (mode === 'by_tag' && tag !== selectedTag);
+    const activeDrill = gradingMode === 'immediate' && immediatePractice?.scope_id === sessionId;
+    if (activeDrill && !changesPractice) return questions[currentIndex]?.id;
+    let firstId: string | undefined;
+    const accepted = requestViewMode('practice', () => {
+      if (activeDrill) {
+        firstId = startDrill(mode, tag);
+        return;
+      }
       setStorePracticeMode(mode);
-      if (tag) setSelectedTag(tag);
+      setSelectedTag(tag ?? '');
+      if (changesPractice) setElapsedTime(0);
       const nextIdx = getPracticeStartIndex(questions, currentIndex, mode, tag);
+      firstId = questions[nextIdx]?.id;
       navigate(nextIdx);
-    }, mode !== practiceMode || (mode === 'by_tag' && tag !== selectedTag));
-  }, [questions, currentIndex, navigate, requestViewMode, setStorePracticeMode, practiceMode, selectedTag]);
+    }, changesPractice);
+    return accepted ? firstId : false;
+  }, [questions, currentIndex, navigate, requestViewMode, setStorePracticeMode, practiceMode, selectedTag, gradingMode, immediatePractice, sessionId, setElapsedTime, startDrill]);
 
   // 模式下拉不带 tag：launcher 必配模式的分流已由 handleModeChange 统一处理
   const handleSelectMode = useCallback((value: string) => {
@@ -620,22 +696,29 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     });
   }, [currentIndex, navigate, questions, requestViewMode, setStorePracticeMode]);
 
-  /**
-   * issue 491：从题组头部进入练习。
-   * 题组成员按后端 group_position 连续排列，采用顺序模式从组内第一题开始；
-   * 当前题始终加载完整共享材料（单题随机练习同样如此）。
-   */
-  const handleStartGroupPractice = useCallback((groupQuestionIds: string[]) => {
-    if (groupQuestionIds.length === 0) return;
-    const firstIndex = questions.findIndex((question) => question.id === groupQuestionIds[0]);
-    if (firstIndex < 0) return;
+
+  // Freeze the displayed group and entry point together. A view transition may
+  // still be pending while the store switches away from the previous mode.
+  const handleStartGroupPractice = useCallback((groupQuestionIds: string[], startQuestionId = groupQuestionIds[0]) => {
+    if (!startQuestionId || !groupQuestionIds.includes(startQuestionId)) return;
+    const startIndex = questions.findIndex((question) => question.id === startQuestionId);
+    if (startIndex < 0) return;
     requestViewMode('practice', () => {
-      setGradingMode('on_submit'); setBatchRequest(null); setBatchRecord(null);
+      setGradingMode('on_submit');
+      setBatchRecord(null);
+      setBatchRequest({
+        id: newPracticeId(),
+        scope_id: sessionId,
+        title: examTitle || t(MODE_LABEL_KEYS.sequential),
+        mode: 'group',
+        question_ids: groupQuestionIds,
+        start_question_id: startQuestionId,
+      });
       setStorePracticeMode('sequential');
       setGroupPracticeIds(groupQuestionIds);
-      navigate(firstIndex);
+      navigate(startIndex);
     });
-  }, [navigate, questions, requestViewMode, setStorePracticeMode]);
+  }, [examTitle, navigate, questions, requestViewMode, sessionId, setStorePracticeMode, t]);
 
   // 点击题目进入做题模式（必须在条件返回之前定义）
   const handleQuestionClick = useCallback((index: number) => {
@@ -739,8 +822,6 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     });
   }, [questions, manageFilters]);
 
-  const examTitle = sessionDetail?.summary?.exam_name?.trim() || node.name?.trim();
-
   useEffect(() => {
     if (viewMode !== 'practice' || gradingMode !== 'on_submit' || batchRequest || batchRecord || !practiceQuestions.length) return;
     let selected = [...practiceQuestions];
@@ -770,6 +851,9 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   useEffect(() => {
     if (viewMode !== 'practice' || practiceMode !== 'sequential') setGroupPracticeIds(null);
   }, [viewMode, practiceMode, sessionId]);
+  useEffect(() => {
+    if (viewMode !== 'practice' || gradingMode !== 'immediate') setImmediatePractice(null);
+  }, [viewMode, gradingMode]);
 
   const handleRefreshQuestion = useCallback(async (questionId: string) => {
     await refreshQuestion(questionId);
@@ -834,7 +918,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     setManageFilters,
     setElapsedTime,
     setStorePracticeMode,
-    setSelectedTag,
+    onModeChange: handleModeChange,
     onResetToBatchImmediateDefaults: handleResetToBatchImmediateDefaults,
     navigate,
     requestViewMode,
@@ -864,8 +948,8 @@ const ExamContentView: React.FC<ContentViewProps> = ({
         if (idx >= 0) navigate(idx);
       }
     } else {
-      const nextIdx = getPracticeStartIndex(questions, currentIndex, mode, tag);
-      navigate(nextIdx);
+      // A new sequential paper starts at Q1. Only "Continue" opens a saved position by draft ID.
+      navigate(mode === 'sequential' ? 0 : getPracticeStartIndex(questions, currentIndex, mode, tag));
     }
     switchViewMode('practice');
   }, [questions, currentIndex, navigate, setElapsedTime, setStorePracticeMode, switchViewMode, activeMockExamSession, activeTimedSession, activeDailyPractice, activeGeneratedPaper]);
@@ -1497,6 +1581,13 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     );
   }
 
+  const openPractice = (id: string, submitted: boolean) => {
+    setGradingMode('on_submit');
+    setBatchRequest(null);
+    setBatchRecord({ id, submitted });
+    switchViewMode('practice');
+  };
+
   return (
     <div
       ref={agentFlashRootRef}
@@ -1567,6 +1658,16 @@ const ExamContentView: React.FC<ContentViewProps> = ({
         onFocusQuestionById={handleFocusQuestionById}
       />
 
+      {/* The practice tab is disabled in an empty bank. Saved answers still belong to the learner. */}
+      {viewMode === 'list' && !hasQuestions && !isLoading && !error && !isCurrentExamDraftDirty && (
+        <Suspense fallback={null}>
+          <div className="max-h-[40%] overflow-y-auto px-3">
+            <PracticeRecords scopeId={sessionId} readOnly={readOnly} onOpen={openPractice}
+              onResumeDrill={saved => startDrill('sequential', undefined, saved)} />
+          </div>
+        </Suspense>
+      )}
+
       {/* 内容区：viewMode 变化时以淡入 + 轻微上移过渡 */}
       <div className="flex-1 min-h-0 w-full min-w-0 max-w-full overflow-hidden">
         <Suspense fallback={<ViewSkeleton />}>
@@ -1575,12 +1676,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
               <PaperLibrary
                 examId={sessionId}
                 readOnly={readOnly}
-                onOpenPractice={(id, submitted) => {
-                  setGradingMode('on_submit');
-                  setBatchRequest(null);
-                  setBatchRecord({ id, submitted });
-                  switchViewMode('practice');
-                }}
+                onOpenPractice={openPractice}
                 onStartPaper={paper => {
                   setGradingMode('on_submit');
                   setBatchRecord(null);
@@ -1634,21 +1730,9 @@ const ExamContentView: React.FC<ContentViewProps> = ({
                 stats={stats}
                 questions={questions}
                 onStartPractice={handleStartPractice}
-                onStartDrill={(mode, tag) => {
-                  setGradingMode('immediate');
-                  setBatchRequest(null);
-                  setBatchRecord(null);
-                  setStorePracticeMode(mode);
-                  if (tag) setSelectedTag(tag);
-                  navigate(getPracticeStartIndex(questions, currentIndex, mode, tag));
-                  switchViewMode('practice');
-                }}
-                onOpenPractice={(id, submitted) => {
-                  setGradingMode('on_submit');
-                  setBatchRequest(null);
-                  setBatchRecord({ id, submitted });
-                  switchViewMode('practice');
-                }}
+                onStartDrill={startDrill}
+                onResumeDrill={(saved) => startDrill('sequential', undefined, saved)}
+                onOpenPractice={openPractice}
                 requestedMode={launcherRequestedMode}
                 onRequestedModeHandled={() => setLauncherRequestedMode(null)}
                 currentQuestionId={sessionCurrentQuestionId}
@@ -1755,9 +1839,11 @@ const ExamContentView: React.FC<ContentViewProps> = ({
               />
             ) : viewMode === 'practice' && hasQuestions && practiceSessionOwner ? (
               <QuestionBankEditor
+                key={immediatePractice?.id}
                 sessionId={sessionId}
                 practiceSessionOwner={practiceSessionOwner}
                 questions={practiceQuestions}
+                onRestartDrill={immediatePractice ? restartDrill : undefined}
                 stats={stats}
                 currentIndex={practiceCurrentIndex}
                 practiceMode={practiceMode}

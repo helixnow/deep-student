@@ -179,4 +179,36 @@ describe('SOTA04 PDF error surfacing, background isActive gating, and reload win
     expect(sanitized.find((w) => w.id === 'win_pdf_1')?.minimized).toBe(true);
     expect(sanitized.find((w) => w.id === 'win_tb_1')?.minimized).toBe(true);
   });
+
+  it('loads a visible comparison pane before focus and pauses only when it is hidden', () => {
+    const node = makePdfNode();
+    mocks.usePdfLoader.mockImplementation(({ enabled }) => ({ filePath: enabled ? '/tmp/lesson.pdf' : undefined }));
+    const { rerender } = render(<FileContentView node={node} isActive={false} isVisible />);
+    const reader = screen.getByTestId('mock-textbook-pdf-viewer');
+    expect(reader).toHaveAttribute('data-active', 'true');
+    rerender(<FileContentView node={node} isActive={false} isVisible={false} />);
+    expect(reader).toHaveAttribute('data-active', 'false');
+  });
+
+  it('preserves both halves of the restored comparison without reviving the previews behind them', () => {
+    const windows = [
+      makeWindow({ id: 'old', displayMode: 'tiled-left', zIndex: 10 }),
+      makeWindow({ id: 'sheet', displayMode: 'tiled-left', zIndex: 12 }),
+      makeWindow({ id: 'pdf', typeId: 'textbook', displayMode: 'tiled-right', zIndex: 11 }),
+    ];
+    expect(sanitizeHydratedWindowsForReload(windows).filter(w => !w.minimized).map(w => w.id))
+      .toEqual(['sheet', 'pdf']);
+  });
+
+  it.each([true, false])('restores both dual readers beside notes (upper reader on top: %s)', upperFirst => {
+    const windows = [
+      makeWindow({ id: 'covered', displayMode: 'tiled-tl', zIndex: 9 }),
+      makeWindow({ id: 'upper', instanceKey: 'a', displayMode: 'tiled-tl', zIndex: upperFirst ? 12 : 11 }),
+      makeWindow({ id: 'lower', instanceKey: 'b', displayMode: 'tiled-bl', zIndex: upperFirst ? 11 : 12 }),
+      makeWindow({ id: 'notes', typeId: 'notes', displayMode: 'tiled-right', zIndex: 13 }),
+      makeWindow({ id: 'minimized', displayMode: 'tiled-bl', zIndex: 14, minimized: true }),
+    ];
+    expect(sanitizeHydratedWindowsForReload(windows).filter(w => !w.minimized).map(w => w.id))
+      .toEqual(['upper', 'lower', 'notes']);
+  });
 });

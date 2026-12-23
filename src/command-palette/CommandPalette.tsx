@@ -54,7 +54,7 @@ import { CATEGORY_CONFIG, CATEGORY_LABELS } from './registry/types';
 import { commandRegistry } from './registry/commandRegistry';
 import { commandHistory } from './registry/commandHistory';
 import { commandFavorites } from './registry/commandFavorites';
-import { SearchFeedback } from '@/components/SearchFeedback';
+import { LibrarySearchHint, SearchFeedback } from '@/components/SearchFeedback';
 import { shortcutManager } from './registry/shortcutManager';
 import { formatShortcut } from './registry/shortcutUtils';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
@@ -965,6 +965,9 @@ export function CommandPalette() {
           loading={isResourceSearching}
           onRetry={() => { inputRef.current?.focus(); retry(); }}
         />}
+        {!drafting && resourceSearchEnabled && !sessionSearchOnly && searchTerm.length >= 2
+          && (effectiveScope === 'all' || effectiveScope === 'files')
+          && !isResourceSearching && !failures.includes('files') && <LibrarySearchHint />}
         {/* 命令列表 */}
         <CustomScrollArea
           className="command-palette-scroll-area"

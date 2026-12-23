@@ -635,7 +635,9 @@ export const PomodoroPanel: React.FC<PomodoroPanelProps> = ({
   const finishLabel = isShortFocusPreview
     ? t('pomodoro.controls.finishEarlyShort')
     : t('pomodoro.controls.finishEarly', { defaultValue: '提前完成并记录' });
-  const finishHint = isShortFocusPreview ? t('pomodoro.controls.finishEarlyShortHint') : finishLabel;
+  const finishHint = isShortFocusPreview
+    ? t('pomodoro.controls.finishEarlyShortHint')
+    : t('pomodoro.controls.eligibleHint', { time: formatTime(elapsedWorkSeconds) });
 
   const { pending, finishGuard, begin, cancel: cancelStopConfirm, confirm } = useFocusInterruption(elapsedWorkSeconds, () => {
     showGlobalNotification('info', t('pomodoro.notifications.stopped', { defaultValue: '已停止当前番茄钟' }));

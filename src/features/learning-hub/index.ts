@@ -132,6 +132,7 @@ export { finderUndoStack } from './utils/finderUndoStack';
 
 // Chat readers share the library's file handling, playback and tab lifecycle.
 export { resolveFilePreviewMode } from './apps/views/filePreviewResolver';
+export { wordSelectionText } from './apps/views/office/wordSelection';
 export { resolveAudioMimeType, resolveVideoMimeType } from './apps/views/mediaPreviewUtils';
 export { getMediaStreamUrl } from './apps/views/media/mediaStreamSource';
 export { claimPlayback, releasePlayback } from './apps/views/media/playbackFocus';

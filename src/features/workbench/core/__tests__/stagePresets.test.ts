@@ -185,6 +185,33 @@ describe('applyStudyFlowStagePreset', () => {
     expect(getStagePresetState().activeStagePreset).toBe('freeform-desktop');
   });
 
+  it('compares the two most recent open documents without creating empty notes or restoring chat', async () => {
+    const store = useWindowStore.getState;
+    const chat = store().openWindow({ typeId: 'chat' });
+    const slides = store().openWindow({ typeId: 'file-preview', instanceKey: 'slides' });
+    const old = store().openWindow({ typeId: 'textbook', instanceKey: 'old' });
+    store().minimizeWindow(old, true);
+    const sheet = store().openWindow({ typeId: 'file-preview', instanceKey: 'sheet' });
+    const result = await applyStudyFlowStagePreset('deep-reading-map');
+    expect(result).toMatchObject({ leftWindowId: sheet, rightWindowId: slides, sidecar: null });
+    expect(store().windows[chat].minimized).toBe(true);
+    expect(store().windows[old].minimized).toBe(true);
+    expect(Object.keys(store().windows)).toHaveLength(4);
+    store().setTilingRatio(tilingPairKey(sheet, slides), 0.53);
+    store().focusWindow(slides);
+    const reselected = await applyStudyFlowStagePreset('deep-reading-map');
+    expect(reselected).toMatchObject({ leftWindowId: sheet, rightWindowId: slides, splitRatio: 0.53 });
+  });
+
+  it('keeps a selected notes workspace when two other documents are open', async () => {
+    const store = useWindowStore.getState;
+    store().openWindow({ typeId: 'file-preview', instanceKey: 'slides' });
+    const sheet = store().openWindow({ typeId: 'file-preview', instanceKey: 'sheet' });
+    const notes = store().openWindow({ typeId: 'notes' });
+    const result = await applyStudyFlowStagePreset('deep-reading-map');
+    expect(result).toMatchObject({ leftWindowId: sheet, rightWindowId: notes });
+  });
+
   it('disables dual-reader without orphan tiles, tab loss, stale ratios or replacing Reader A after focusing Reader B', async () => {
     const readerA = useWindowStore.getState().openWindow({ typeId: 'file-preview', instanceKey: 'a' });
     const readerB = useWindowStore.getState().openWindow({ typeId: 'file-preview', instanceKey: 'b' });
@@ -322,6 +349,29 @@ describe('applyStudyFlowStagePreset', () => {
       activeStagePreset: 'deep-reading-map',
       sidecarMode: 'chat',
     });
+  });
+
+  it('keeps the active media lesson visible beside notes while toggling the sidecar', async () => {
+    const store = useWindowStore.getState;
+    const player = store().openWindow({ typeId: 'media', payload: { resourceId: 'lesson' } });
+    const pair = await applyStudyFlowStagePreset('note-cocreation');
+    expect(pair.rightWindowId).toBe(player);
+    expect(store().windows[player]).toMatchObject({ displayMode: 'tiled-right', minimized: false });
+    expect(store().windows[pair.leftWindowId!].typeId).toBe('notes');
+    expect(Object.keys(store().windows)).toHaveLength(2);
+    store().focusWindow(pair.leftWindowId!);
+    const triple = await applyStudyFlowStagePreset('note-cocreation', { sidecar: 'flashcards' });
+    expect(triple.rightWindowId).toBe(player);
+    expect(store().windows[player]).toMatchObject({ displayMode: 'tiled-tr', minimized: false });
+    store().focusWindow(triple.sidecarWindowId!);
+    const restored = await applyStudyFlowStagePreset('note-cocreation', { sidecar: null });
+    expect(restored.rightWindowId).toBe(player);
+    expect(store().launchPayloads[player]).toEqual({ resourceId: 'lesson' });
+
+    const chat = store().openWindow({ typeId: 'chat' });
+    const chatPair = await applyStudyFlowStagePreset('note-cocreation');
+    expect(chatPair.rightWindowId).toBe(chat);
+    expect(store().windows[player].minimized).toBe(true);
   });
 
   it('note-cocreation tiles notes (0.52) + chat (0.48) and practice-correction tiles flashcards/exam + companion', async () => {

@@ -340,6 +340,7 @@
   "untitled": "未命名",
   "comingSoon": "即将推出",
   "saveAs": "另存为",
+  "downloadRequested": "已请求下载“{{name}}”，请在浏览器下载列表中确认。",
   "downloadSuccess": "下载成功",
   "downloadFailed": "下载失败",
   "saveSuccess": "保存成功",

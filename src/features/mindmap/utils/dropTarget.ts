@@ -41,6 +41,7 @@ export interface DropCandidate {
 /** 二维空间网格索引：按 cellX -> cellY -> 桶内候选列表组织，避免字符串键分配与哈希冲突 */
 export interface DropSpatialGrid {
   readonly cellSize: number;
+  readonly maxHalfSize: number;
   readonly buckets: ReadonlyMap<number, ReadonlyMap<number, readonly DropCandidate[]>>;
   readonly byId: ReadonlyMap<string, DropCandidate>;
 }
@@ -53,9 +54,11 @@ export function buildDropSpatialGrid(
   const safeCellSize = cellSize > 0 ? cellSize : DROP_GRID_CELL_SIZE;
   const buckets = new Map<number, Map<number, DropCandidate[]>>();
   const byId = new Map<string, DropCandidate>();
+  let maxHalfSize = 0;
 
   for (let i = 0; i < candidates.length; i += 1) {
     const c = candidates[i]!;
+    maxHalfSize = Math.max(maxHalfSize, c.width / 2, c.height / 2);
     byId.set(c.id, c);
     const cx = c.x + c.width / 2;
     const cy = c.y + c.height / 2;
@@ -74,7 +77,25 @@ export function buildDropSpatialGrid(
     cell.push(c);
   }
 
-  return { cellSize: safeCellSize, buckets, byId };
+  return { cellSize: safeCellSize, maxHalfSize, buckets, byId };
+}
+
+/**
+ * 直接指向节点正文时，指针优先于拖动卡片的中心。否则保留原有边缘调序和邻近吸附。
+ * 例如从较高的备注卡片上沿起拖，指针到达短标题时，卡片中心可能仍在标题下方。
+ */
+export function findChildDropAtPointer(
+  grid: DropSpatialGrid,
+  x: number,
+  y: number,
+  orientation: DropOrientation,
+): DropCandidate | undefined {
+  return queryDropSpatialGrid(grid, x, y, grid.maxHalfSize).find((node) => {
+    const dx = Math.abs(x - node.x - node.width / 2);
+    const dy = Math.abs(y - node.y - node.height / 2);
+    return dx <= node.width * (orientation === 'horizontal' ? DROP_MODE_BAND_RATIO : 0.5) &&
+      dy <= node.height * (orientation === 'vertical' ? DROP_MODE_BAND_RATIO : 0.5);
+  });
 }
 
 /** 在空间网格中按半径做 O(1) 邻域查询，返回轴向包围盒落入半径内的候选列表 */

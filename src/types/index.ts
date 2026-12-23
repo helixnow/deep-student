@@ -813,6 +813,7 @@ export interface AnkiLibraryCardPatch {
   back?: string;
   text?: string;
   tags?: string[];
+  templateFields?: Record<string, string>;
 }
 
 /** 卡片库各状态计数（模板 / 搜索条件下的全集，不受状态筛选影响） */

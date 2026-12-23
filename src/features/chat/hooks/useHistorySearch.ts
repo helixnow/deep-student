@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { addTypedEventListener } from '@/events';
+import { useSearchInvalidation } from '@/hooks/useSearchInvalidation';
 
 interface SearchResponse<T> {
   query: string;
+  revision: number;
   results: T[];
   error: string | null;
 }
@@ -15,6 +16,7 @@ export function useHistorySearch<T>(
   fetchResults: (query: string, signal: AbortSignal) => Promise<T[]>,
   debounceMs: number,
 ) {
+  const { sessions: revision } = useSearchInvalidation({ sessions: Boolean(query) });
   const [response, setResponse] = useState<SearchResponse<T> | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const retry = useCallback(() => {
@@ -26,32 +28,22 @@ export function useHistorySearch<T>(
     setResponse(null);
     if (!query) return;
     const controller = new AbortController();
-    // Also invalidate results outside the loaded window after a rename,
-    // deletion, archive or restore. The query itself may not have changed.
-    const invalidate = () => {
-      controller.abort();
-      retry();
-    };
-    const stopSessions = addTypedEventListener('chat-v2:sessions-updated', invalidate);
-    const stopGroups = addTypedEventListener('chat-v2:groups-updated', invalidate);
     const timer = setTimeout(async () => {
       if (controller.signal.aborted) return;
       try {
         const results = await fetchResults(query, controller.signal);
-        if (!controller.signal.aborted) setResponse({ query, results: results ?? [], error: null });
+        if (!controller.signal.aborted) setResponse({ query, revision, results: results ?? [], error: null });
       } catch (error) {
-        if (!controller.signal.aborted) setResponse({ query, results: [], error: String(error) });
+        if (!controller.signal.aborted) setResponse({ query, revision, results: [], error: String(error) });
       }
     }, debounceMs);
     return () => {
       controller.abort();
       clearTimeout(timer);
-      stopSessions();
-      stopGroups();
     };
-  }, [query, fetchResults, debounceMs, retryCount, retry]);
+  }, [query, fetchResults, debounceMs, retryCount, revision]);
 
-  const current = response?.query === query ? response : null;
+  const current = response?.query === query && response.revision === revision ? response : null;
   return {
     results: current?.results ?? emptyResults,
     loading: Boolean(query) && !current,

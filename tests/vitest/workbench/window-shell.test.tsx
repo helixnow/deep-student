@@ -488,6 +488,19 @@ describe('WindowShell 指针契约（stub 驱动 WindowPointerCallbacks）', () 
     expect(content.style.pointerEvents).toBe('');
   });
 
+  it('keeps controls reachable after parking a window across the left edge', () => {
+    const id = openTestWindow();
+    renderShell(id);
+    const el = getWinEl(id);
+    const title = el.querySelector<HTMLElement>('[data-wb-titlebar]')!;
+    const store = useWindowStore.getState();
+    act(() => store.moveWindow(id, { x: -160, y: 40, w: 600, h: 400 }));
+    expect(el.style.left).toBe('-160px');
+    expect(title.style.marginLeft).toBe('160px');
+    act(() => store.setDisplayMode(id, 'tiled-right'));
+    expect(title.style.marginLeft).toBe('');
+  });
+
   it('snapZoneToDisplayMode 映射表完整', () => {
     expect(snapZoneToDisplayMode('left')).toBe('tiled-left');
     expect(snapZoneToDisplayMode('right')).toBe('tiled-right');

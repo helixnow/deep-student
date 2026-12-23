@@ -1,5 +1,9 @@
 # IPC 变更
 
+## 2026-12-23
+
+`qbank_submit_answer` 支持可选的 `request.immediate_practice`，将本次作答和本轮逐题练习进度一起保存。可传入 `expected_updated_at` 和 `expected_materials` 核对题目和共享材料版本。逐题练习草稿含可选的 `immediate_results`，全部答完后自动转为练习记录。`qbank_list_practices` 返回的练习记录可包含 `elapsed_seconds`，供列表展示每轮用时。
+
 ## 2026-12-22
 
 新增 `office_document`。本机宿主按连接隔离 Office 会话，接受内存文件、视口、绘制、输入、幻灯放映和原格式导出请求。快照由调用方另存，不接受文件系统路径。请求与返回值见 `contracts/office-document.ts`。

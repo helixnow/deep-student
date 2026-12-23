@@ -1162,6 +1162,7 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
     /** 代次 + 命令 + 参数：写入后同一命令必须重新发帧，不能挂到写入前的旧主帧上。 */
     genKey: string;
     cacheKey: string;
+    cacheOnSuccess: boolean;
     callback: number;
     error: number;
     waiters: ReadWaiter[];
@@ -1363,7 +1364,7 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
     inflightReadByCallback.delete(entry.error);
     inflightReads.delete(genKey);
     const ok = decoded.callbackId === entry.callback;
-    if (ok && entry.generation === readCacheGeneration) {
+    if (ok && entry.cacheOnSuccess && entry.generation === readCacheGeneration) {
       for (const [key, cached] of readCache) {
         if (cached.expiresAt <= Date.now()) readCache.delete(key);
       }
@@ -2138,9 +2139,14 @@ const PENDING_SAVE_TTL_MS = 30 * 60 * 1000;
       existing.waiters.push({ callback: msg.callback, error: msg.error });
       return { handled: true };
     }
+    // 另一台设备可以随时修改作文，重开时需要重新读取。已在途的相同读取仍合并。
+    const key = msg.cmd === 'get_setting' ? parseJsonArgs(msg).key : null;
+    const isEssayContent = typeof key === 'string' &&
+      (key.startsWith('essay.draft.') || key.startsWith('essay_grading.session_context.'));
     const entry: InFlightRead = {
       genKey,
       cacheKey,
+      cacheOnSuccess: !isEssayContent,
       callback: msg.callback,
       error: msg.error,
       waiters: [],

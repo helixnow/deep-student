@@ -234,7 +234,7 @@ describe('S5-14 export & permanent delete verifiable toast receipts', () => {
 
     const ok1 = await exportResourceById('note_abc', t);
     expect(ok1).toBe(true);
-    expect(mocks.notify).toHaveBeenCalledWith('success', '已导出到: Study-Note.md');
+    expect(mocks.notify).toHaveBeenCalledWith('success', '已导出到: Study-Note.md', undefined, { replaceKey: 'export:note_abc' });
 
     // WebUI saveFromSource returning internal /web-exports/<uuid>/ path strips to clean filename
     mocks.notify.mockClear();
@@ -254,7 +254,7 @@ describe('S5-14 export & permanent delete verifiable toast receipts', () => {
 
     const ok2 = await exportResourceById('file_doc1', t);
     expect(ok2).toBe(true);
-    expect(mocks.notify).toHaveBeenCalledWith('success', '已导出到: 01-study-guide.docx');
+    expect(mocks.notify).toHaveBeenCalledWith('success', '已导出到: 01-study-guide.docx', undefined, { replaceKey: 'export:file_doc1' });
   });
 
   it('emits explicit permanent delete and empty trash toast receipts even if trash view unmounts immediately', async () => {

@@ -36,6 +36,7 @@ vi.mock('@tauri-apps/plugin-process', () => ({
 vi.mock('@/utils/platform', () => ({
   isMobilePlatform: () => false,
   isAndroid: () => false,
+  isWebUiShell: () => false,
 }));
 
 vi.mock('@/utils/urlOpener', () => ({

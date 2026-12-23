@@ -2079,9 +2079,9 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
   }, [defaultPromptForDomain, domain, persistPromptSetting, scheduleSessionPersist]);
 
   // 复制翻译结果
-  const handleCopyResult = useCallback(async (): Promise<boolean> => {
+  const handleCopyResult = useCallback(async (text: string): Promise<boolean> => {
     try {
-      await copyTextToClipboard(translatedText);
+      await copyTextToClipboard(text);
       showGlobalNotification('success', t('translation:target_section.copied'));
       return true;
     } catch (error: unknown) {
@@ -2089,7 +2089,7 @@ export const TranslateWorkbench: React.FC<TranslateWorkbenchProps> = ({
       showGlobalNotification('error', t('translation:errors.copy_failed', { error: getErrorMessage(error) }));
       return false;
     }
-  }, [translatedText, t]);
+  }, [t]);
 
   // 交换源语言和目标语言（auto 模式下若已有检测结果，用检测语言交换 —— 对齐 DeepL）
   // 交换会改写并保存两栏，禁止把未确认的部分译文写成新原文。

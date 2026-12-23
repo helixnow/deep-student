@@ -342,6 +342,11 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
   const strictLocked = settings.strictMode && mode === 'work' && isRunning;
   const elapsedWorkSeconds = isCountUpWork ? timeLeft : Math.max(0, totalDuration - timeLeft);
   const isShortFocusPreview = mode === 'work' && elapsedWorkSeconds < MIN_FOCUS_SECONDS_FOR_CREDIT;
+  const finishHint = t('pomodoro.controls.eligibleHint', {
+    ns: 'todo',
+    time: formatClock(elapsedWorkSeconds),
+    defaultValue: '已专注 {{time}}，提前完成计 1 次',
+  });
 
   // ---- 控制行为（与 legacy PomodoroPanel 一致） ----
 
@@ -533,8 +538,8 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
               <span className="wb-sys-pomo-preview-note" aria-hidden={allowExtend || !isShortFocusPreview}>
                 {t('pomodoro.controls.previewNote', { defaultValue: '不足 1 分钟不计入番茄数' })}
               </span>
-              <span className="wb-sys-pomo-preview-note" aria-hidden={allowExtend || isShortFocusPreview}>
-                {t('pomodoro.controls.eligibleHint', { ns: 'todo', defaultValue: '已满 1 分钟，可提前完成' })}
+              <span className="wb-sys-pomo-preview-note tabular-nums" aria-hidden={allowExtend || isShortFocusPreview}>
+                {finishHint}
               </span>
               {!isCountUpWork && extensionButtons(allowExtend)}
             </div>
@@ -828,10 +833,7 @@ const PomodoroAppWindow: React.FC<AppWindowProps> = ({
                               ns: 'todo',
                               defaultValue: '专注不足 1 分钟，仅作为短时预览结束，不计入完整番茄数',
                             })
-                          : t('pomodoro.controls.finishEarly', {
-                              ns: 'todo',
-                              defaultValue: '提前完成并记录',
-                            })
+                          : finishHint
                       }
                       aria-label={
                         isShortFocusPreview

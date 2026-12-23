@@ -12,7 +12,7 @@ import { cn } from '@/utils/cn';
 import { ScrollArea } from '@/components/ui/shad/ScrollArea';
 import { DsButton } from '@/components/ui/DsButton';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
-import type { GradingMode } from '@/api/practiceApi';
+import type { GradingMode, PracticeDraft } from '@/api/practiceApi';
 import {
   ListNumbers,
   Shuffle,
@@ -49,6 +49,7 @@ export interface PracticeLauncherProps {
   questions: Array<{ tags?: string[] }>;
   onStartPractice: (mode: PracticeMode, tag?: string) => void;
   onStartDrill?: (mode: PracticeMode, tag?: string) => void;
+  onResumeDrill?: (draft: PracticeDraft) => void;
   onOpenPractice?: (id: string, submitted: boolean) => void;
   /** Opens configuration for a mode selected from the in-practice toolbar. */
   requestedMode?: 'by_tag' | 'timed' | 'mock_exam' | 'daily' | 'paper' | null;
@@ -83,6 +84,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
   questions,
   onStartPractice,
   onStartDrill,
+  onResumeDrill,
   onOpenPractice,
   requestedMode,
   onRequestedModeHandled,
@@ -496,7 +498,7 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
         </div>
       ) : (
         <>
-          {onOpenPractice && <PracticeRecords scopeId={examId} onOpen={onOpenPractice} />}
+          {onOpenPractice && <PracticeRecords scopeId={examId} onOpen={onOpenPractice} onResumeDrill={onResumeDrill} />}
           {stats && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border/35 px-0.5 pb-3 text-xs sm:text-sm">
               <span className="inline-flex items-center gap-1.5">
@@ -537,6 +539,9 @@ export const PracticeLauncher: React.FC<PracticeLauncherProps> = ({
                   />
                 )}
               </div>
+              {gradingMode === 'immediate' && onStartDrill && (
+                <p className="mb-2 text-xs text-muted-foreground">{t('batch.drillHint')}</p>
+              )}
               <div className="grid grid-cols-1 gap-2 @[440px]/practice-launcher:grid-cols-2 @[640px]/practice-launcher:grid-cols-3 @[840px]/practice-launcher:grid-cols-5">
                 {modes.filter((m) => !m.isAdvanced).map(({ key, icon: Icon, label, desc, isAdvanced }) => {
                   const isModeActive = key === 'by_tag' && isTagPickerOpen;

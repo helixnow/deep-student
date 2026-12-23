@@ -159,6 +159,7 @@ export async function updateAnkiLibraryCard(
       back: patch.back ?? current.back,
     },
     template,
+    patch.templateFields,
   );
   await invoke<void>('update_anki_card', {
     card: {

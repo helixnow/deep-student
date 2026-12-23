@@ -6,6 +6,7 @@ import { DsButton } from '@/components/ui/DsButton';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useQbankAiGrading } from '@/hooks/useQbankAiGrading';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { DsAlertDialog } from '@/components/ui/DsDialog';
 import { usePracticeShortcuts, type PracticeShortcutOptions } from './practice/usePracticeShortcuts';
@@ -99,7 +100,9 @@ export interface QuestionBankEditorProps {
   practiceMode?: PracticeMode;
   /** 当前标签（用于按标签练习的同步） */
   selectedTag?: string;
-  onSubmitAnswer?: (questionId: string, answer: string, questionType?: QuestionType) => Promise<SubmitResult>;
+  onSubmitAnswer?: (questionId: string, answer: string, questionType?: QuestionType, displayed?: Question) => Promise<SubmitResult>;
+  /** A persisted drill starts a new round only after this one has been archived. */
+  onRestartDrill?: () => void;
   onNavigate?: (index: number) => void;
   onModeChange?: (mode: PracticeMode, tag?: string) => void;
   onMarkCorrect?: (questionId: string, isCorrect: boolean) => Promise<void>;
@@ -149,6 +152,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   practiceMode = 'sequential',
   selectedTag: selectedTagProp,
   onSubmitAnswer,
+  onRestartDrill,
   onNavigate,
   onModeChange,
   onMarkCorrect,
@@ -284,11 +288,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   // 完成庆祝
   const [showCompletionCelebration, setShowCompletionCelebration] = useState(false);
   const [completionStats, setCompletionStats] = useState<QuestionCompletionStats | null>(null);
-  const completionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // 卸载时清理庆祝/笔记指示定时器，避免定时器泄漏与卸载后 setState
   useEffect(() => () => {
-    if (completionTimerRef.current) clearTimeout(completionTimerRef.current);
     if (noteSavedTimerRef.current) clearTimeout(noteSavedTimerRef.current);
   }, []);
 
@@ -538,7 +538,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     return () => {
       answerImageUploadRef.current = null;
     };
-  }, [sessionId, practiceSessionKey, currentIndex, currentQuestion?.id, qType, fillBlankCount, orderingItemsSignature, resetAiGrading]);
+  }, [sessionId, practiceSessionKey, currentQuestion?.id, qType, fillBlankCount, orderingItemsSignature, resetAiGrading]);
 
   // 答案配图仅在浏览模式或交卷且非流式判分中按需加载，防止客观题暗记揭示选项时或答题前提前预取剧透
   const canRevealAnswerImages =
@@ -718,7 +718,9 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       // 图片作答：仅在提交成功后更新只读回显。
       const pendingEnvelope = parseImageAnswerEnvelope(answer);
 
-      const result = await onSubmitAnswer(currentQuestion.id, answer, currentQuestion.questionType);
+      const result = onRestartDrill
+        ? await onSubmitAnswer(currentQuestion.id, answer, currentQuestion.questionType, currentQuestion)
+        : await onSubmitAnswer(currentQuestion.id, answer, currentQuestion.questionType);
       setSubmitResult(result);
       setSubmittedImageAnswer(pendingEnvelope);
 
@@ -751,6 +753,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
               // 练习进度（首答按 null 记的差量修正）与模拟考成绩，否则
               // 成绩单把 AI 已判对的主观题/填空题按错统计。
               onGradingResolved?.(questionId, isCorrect);
+              recordPracticeSessionAnswer(practiceSessionOwner, questionId, isCorrect, true);
               if (onRefreshQuestion) {
                 onRefreshQuestion(questionId).catch((err) => {
                   debugLog.error('[QuestionBankEditor] refresh after AI grading failed:', err);
@@ -797,7 +800,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
 
       // 检查是否完成所有题目：基于真实已作答题目数（快速翻题只"访问"不作答，不计入）
       const totalAnswered = progress.answeredIds.length;
-      if (totalAnswered >= totalQuestions && totalQuestions > 0) {
+      if (totalAnswered === (onRestartDrill ? progress.questionIds.length : totalQuestions) && totalQuestions > 0) {
         // 正确率用题目维度（correctQuestionCount），勿用尝试维度 totalCorrectCount（可超 100%）
         const correctCount = progress.correctQuestionCount
           ?? countCorrectQuestions(progress.answeredResults);
@@ -806,25 +809,26 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
           correctCount,
           totalTime: resolvedElapsedTime,
         });
-        if (completionTimerRef.current) clearTimeout(completionTimerRef.current);
-        completionTimerRef.current = setTimeout(() => {
-          setShowCompletionCelebration(true);
-          // 本轮完成：停掉宿主顶栏计时/倒计时，避免庆祝卡下仍继续走秒
-          setLocalTimerRunning(false);
-          onTimerRunningChange?.(false);
-        }, 500);
+        setShowCompletionCelebration(true);
+        setLocalTimerRunning(false);
+        onTimerRunningChange?.(false);
       }
     } catch (err) {
       debugLog.error('Submit answer failed:', err);
-      showGlobalNotification('error', t('exam_sheet:errors.submit_failed'));
+      showGlobalNotification('error', t(getErrorMessage(err).includes('QBANK_CONFLICT')
+        ? 'batch.drillConflict' : 'exam_sheet:errors.submit_failed'));
     } finally {
       submitInFlightRef.current = false;
       setIsSubmitting(false);
     }
-  }, [navigationBlocked, currentQuestion, canSubmit, qType, selectedAnswer, selectedOptions, fillBlankAnswers, matchingData, matchingPairs, orderingData, orderingOrder, answerImages, onSubmitAnswer, onRefreshQuestion, onGradingResolved, recordPracticeSessionAnswer, practiceSessionOwner, totalQuestions, resolvedElapsedTime, resetAiGrading, startAiGrading, onTimerRunningChange, t, isSubmitting]);
+  }, [navigationBlocked, currentQuestion, canSubmit, qType, selectedAnswer, selectedOptions, fillBlankAnswers, matchingData, matchingPairs, orderingData, orderingOrder, answerImages, onSubmitAnswer, onRefreshQuestion, onGradingResolved, recordPracticeSessionAnswer, practiceSessionOwner, totalQuestions, resolvedElapsedTime, resetAiGrading, startAiGrading, onTimerRunningChange, onRestartDrill, t, isSubmitting]);
 
   // 重做当前题目
   const handleRetry = useCallback(() => {
+    if (completionStats && onRestartDrill) {
+      onRestartDrill();
+      return;
+    }
     setSelectedAnswer('');
     setSelectedOptions(new Set());
     setSubmitResult(null);
@@ -837,7 +841,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     setAnswerImages([]);
     setSubmittedImageAnswer(null);
     resetAiGrading();
-  }, [fillBlankCount, orderingData, resetAiGrading]);
+  }, [completionStats, onRestartDrill, fillBlankCount, orderingData, resetAiGrading]);
 
   // 保存用户笔记（失焦自动保存 + 保存状态指示）
   // blur 与点击"完成"可能同帧触发，用 ref 记录进行中的保存内容避免重复请求
@@ -887,15 +891,16 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     setIsManualGrading(true);
     try {
       await onMarkCorrect(currentQuestion.id, isCorrect);
+      recordPracticeSessionAnswer(practiceSessionOwner, currentQuestion.id, isCorrect, true);
       setSubmitResult(prev => prev ? { ...prev, isCorrect, needsManualGrading: false } : null);
     } catch (err) {
       debugLog.error('Manual grade failed:', err);
-      showGlobalNotification('error', t('exam_sheet:errors.manual_grade_failed'));
+      showGlobalNotification('error', t(onRestartDrill ? 'batch.drillRegradeConflict' : 'exam_sheet:errors.manual_grade_failed'));
     } finally {
       manualGradeInFlightRef.current = false;
       setIsManualGrading(false);
     }
-  }, [currentQuestion, onMarkCorrect, t]);
+  }, [currentQuestion, onMarkCorrect, practiceSessionOwner, recordPracticeSessionAnswer, onRestartDrill, t]);
 
   const handleModeChange = useCallback((mode: PracticeMode) => {
     onModeChange?.(mode, mode === 'by_tag' ? selectedTag : undefined);
@@ -1012,23 +1017,40 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       if (currentQuestion && target) setPendingJump({ from: currentQuestion.id, to: target.id, index: targetIndex });
       return;
     }
+    if (completionStats) onRestartDrill?.();
     onNavigate(targetIndex);
-  }, [navigationBlocked, questions, currentQuestion, currentIndex, hasUnsavedDraft, onDraftNavigationRequested, onNavigate]);
+  }, [navigationBlocked, questions, currentQuestion, currentIndex, hasUnsavedDraft, onDraftNavigationRequested, onNavigate, completionStats, onRestartDrill]);
+
+  // A jump can put the learner on the last row before the round is finished.
+  // Both toolbars and the keyboard must lead back to the remaining questions.
+  const nextDrillIndex = useMemo(() => {
+    if (!onRestartDrill || completionStats || !practiceSession) return -1;
+    for (let offset = 1; offset < questions.length; offset++) {
+      const index = (currentIndex + offset) % questions.length;
+      if (!Object.hasOwn(practiceSession.answeredResults, questions[index].id)) return index;
+    }
+    return -1;
+  }, [onRestartDrill, completionStats, practiceSession, questions, currentIndex]);
+  const canGoNext = nextDrillIndex >= 0 || currentIndex < totalQuestions - 1;
 
   const handleNavigate = useCallback((direction: 'prev' | 'next') => {
+    if (direction === 'next' && nextDrillIndex >= 0) {
+      requestNavigate(nextDrillIndex);
+      return;
+    }
     const newIndex = direction === 'prev'
       ? Math.max(0, currentIndex - 1)
-      : browseMode
+      : browseMode || onRestartDrill
         // 浏览按题目顺序逐题看，不受练习模式（随机/错题优先等）影响
         ? Math.min(currentIndex + 1, Math.max(questions.length - 1, 0))
         : getNextQuestionIndex(questions, currentIndex, practiceMode, selectedTag);
     requestNavigate(newIndex);
-  }, [browseMode, currentIndex, practiceMode, questions, requestNavigate, selectedTag]);
+  }, [browseMode, currentIndex, practiceMode, questions, requestNavigate, selectedTag, onRestartDrill, nextDrillIndex]);
 
   const shortcutBusy = navigationBlocked || isSubmitting || isUploadingAnswerImage || isManualGrading || isDeleting;
   const shortcutActions: PracticeShortcutOptions['actions'] = {
     previous: onNavigate && currentIndex > 0 ? () => handleNavigate('prev') : undefined,
-    next: onNavigate && currentIndex < totalQuestions - 1 ? () => handleNavigate('next') : undefined,
+    next: onNavigate && canGoNext ? () => handleNavigate('next') : undefined,
     favorite: onToggleFavorite ? () => { void handleToggleFavorite(); } : undefined,
     ...(browseMode ? {
       primary: onNavigate && currentIndex < totalQuestions - 1 ? () => handleNavigate('next') : undefined,
@@ -1037,7 +1059,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       selectOption: !submitResult && ['single_choice', 'multiple_choice', 'indefinite_choice'].includes(qType) ? handleOptionClick : undefined,
       selectTrueFalse: !submitResult && qType === 'true_false' ? setSelectedAnswer : undefined,
       primary: canSubmit && onSubmitAnswer ? () => { void handleSubmit(); }
-        : submitResult && onNavigate && currentIndex < totalQuestions - 1 ? () => handleNavigate('next') : undefined,
+        : submitResult && onNavigate && canGoNext ? () => handleNavigate('next') : undefined,
       retry: submitResult?.isCorrect === false && !aiGrading.state.isGrading ? handleRetry : undefined,
       toggleTimer: showTimer && allowTimerControl ? toggleTimer : undefined,
       toggleHidden: () => {
@@ -1256,8 +1278,15 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
 
   const completionCelebrationNode = showCompletionCelebration && completionStats ? (
     <QuestionCompletionCard
-      stats={completionStats}
+      stats={{ ...completionStats, correctCount: practiceSession?.correctQuestionCount ?? completionStats.correctCount }}
+      recorded={Boolean(onRestartDrill)}
+      awaitingGrade={Object.values(practiceSession?.answeredResults ?? {}).some(value => value == null)}
       onRestart={() => {
+        if (onRestartDrill) {
+          onRestartDrill();
+          onNavigate?.(0);
+          return;
+        }
         setShowCompletionCelebration(false);
         setCompletionStats(null);
         resetPracticeSession(practiceSessionOwner);
@@ -1295,6 +1324,12 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   const renderSubmitResultCard = (extraClassName?: string) => {
     if (!submitResult || browseMode) return null;
     return (
+      <>
+      {onRestartDrill && !completionStats && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {t('batch.drillProgress', { answered: practiceSession?.answeredIds.length ?? 0, total: practiceSession?.questionIds.length ?? totalQuestions })}
+        </p>
+      )}
       <QuestionSubmitResultCard
         submitResult={submitResult}
         submittedImageAnswer={submittedImageAnswer}
@@ -1311,6 +1346,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
         selectedAnswer={formattedSubmittedAnswer}
         extraClassName={extraClassName}
       />
+      </>
     );
   };
 
@@ -1447,7 +1483,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
                   variant={submitResult ? 'default' : 'outline'}
                   size="sm"
                   onClick={() => handleNavigate('next')}
-                  disabled={currentIndex === totalQuestions - 1}
+                  disabled={!canGoNext}
                   className="flex-1 !h-11"
                 >
                   {t('editor.nextQuestion')}
@@ -1573,7 +1609,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
               variant={submitResult ? 'default' : 'ghost'}
               size="sm"
               onClick={() => handleNavigate('next')}
-              disabled={currentIndex === totalQuestions - 1}
+              disabled={!canGoNext}
               className="h-8 px-3"
             >
               {t('editor.nextQuestion')}

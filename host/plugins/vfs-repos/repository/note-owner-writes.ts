@@ -3,6 +3,11 @@ import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { NoteOwnerWrites } from '../api.ts';
 import { databaseResult } from './errors.ts';
 
+const repairKeys = {
+  identity: 'maintenance.note_link_identity_repair_done',
+  blocks: 'maintenance.note_block_links_backfill_done',
+} as const;
+
 export class NoteOwnerWritesRepo implements NoteOwnerWrites {
   bindNoteSourceIdWithConn(conn: SqlExecutor, resourceId: string, noteId: string): void {
     databaseResult(() => {
@@ -124,16 +129,17 @@ export class NoteOwnerWritesRepo implements NoteOwnerWrites {
     );
   }
 
-  isNoteLinkIdentityRepairDoneWithConn(conn: SqlExecutor): boolean {
+  isNoteLinkIdentityRepairDoneWithConn(conn: SqlExecutor, scope: keyof typeof repairKeys = 'identity'): boolean {
     return databaseResult(() => conn.get<{ value: string }>(
-      "SELECT value FROM vfs_indexing_config WHERE key = 'maintenance.note_link_identity_repair_done'",
+      'SELECT value FROM vfs_indexing_config WHERE key = ?1', [repairKeys[scope]],
     )?.value === 'true');
   }
 
-  markNoteLinkIdentityRepairDoneWithConn(conn: SqlExecutor, updatedAtMs: number): void {
+  markNoteLinkIdentityRepairDoneWithConn(conn: SqlExecutor, updatedAtMs: number,
+    scope: keyof typeof repairKeys = 'identity'): void {
     databaseResult(() => {
       conn.run(`INSERT OR REPLACE INTO vfs_indexing_config (key, value, updated_at)
-        VALUES ('maintenance.note_link_identity_repair_done', 'true', ?1)`, [updatedAtMs]);
+        VALUES (?1, 'true', ?2)`, [repairKeys[scope], updatedAtMs]);
     });
   }
 

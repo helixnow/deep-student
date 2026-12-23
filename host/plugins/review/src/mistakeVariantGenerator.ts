@@ -52,6 +52,7 @@ export interface MistakeQuestionRecord {
   materials?: ReadonlyArray<{ images: ReadonlyArray<{ id: string }> }>;
   parent_id: string | null;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface VariantEligibility {
@@ -176,6 +177,7 @@ function toResultFromQuestion(
 ): GenerateMistakeVariantResult {
   return {
     variantQuestionId: question.id,
+    variantUpdatedAt: question.updated_at,
     originalQuestionId,
     isVariant: params.isVariant,
     fromCache: params.fromCache,

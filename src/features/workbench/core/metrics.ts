@@ -14,6 +14,9 @@
 /** 窗口标题栏高度（px）。与 CSS token `--wb-titlebar-height` 同源对齐。 */
 export const TITLEBAR_HEIGHT = 38;
 
+/** 停靠在屏幕外时仍能点到三个触控按钮并抓回窗口（14 + 3 × 44 + 8 + 44）。 */
+export const MOVE_KEEP_VISIBLE_X = 200;
+
 /**
  * 浮动窗口底部为 Dock 预留的高度（px）：Dock 本体 ~53 + 距底 ~17 + 间隙。
  * 新窗默认尺寸收进「桌面 − 该值」；浮动窗底边伸进这一带时 Dock 自动收起（同最大化 / 平铺）。

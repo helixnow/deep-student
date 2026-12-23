@@ -131,7 +131,14 @@ export interface SprintMistakeMaterial {
   version: number;
 }
 
-export interface SprintMistakeItem {
+/** Older checkpoints predate the question and plan revisions. */
+interface SprintQuestionRevisions {
+  originalUpdatedAt?: string;
+  planUpdatedAt?: string | null;
+  variantUpdatedAt?: string;
+}
+
+export interface SprintMistakeItem extends SprintQuestionRevisions {
   kind: 'mistake_question';
   sprintItemId: string; // 'mistake:' + planId
   planId: string;
@@ -232,6 +239,7 @@ export interface GenerateMistakeVariantRequest {
 
 export interface GenerateMistakeVariantResult {
   variantQuestionId: string;
+  variantUpdatedAt?: string;
   originalQuestionId: string;
   isVariant: boolean;
   fromCache: boolean;
@@ -244,9 +252,11 @@ export interface GenerateMistakeVariantResult {
   fallbackReason: string | null;
 }
 
-export interface SprintCompletedItemRecord {
+export interface SprintCompletedItemRecord extends SprintQuestionRevisions {
   sprintItemId: string;
   kind: 'fsrs_card' | 'mistake_question' | 'mindmap_cloze';
+  /** Actual option keys for this question. Null for a rating without a choice, absent on old checkpoints. */
+  choiceAnswer?: string | null;
   /** Rating 1 (Again) | 2 (Hard) | 3 (Good) | 4 (Easy) */
   rating: 1 | 2 | 3 | 4;
   passed: boolean;

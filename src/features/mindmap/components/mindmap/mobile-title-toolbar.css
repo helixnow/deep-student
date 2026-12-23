@@ -15,6 +15,54 @@
   transform: translateZ(0);
 }
 
+.mm-note-editor {
+  max-height: min(100%, 55dvh);
+  padding-inline: max(12px, env(safe-area-inset-left, 0px)) max(12px, env(safe-area-inset-right, 0px));
+  color: var(--mm-text);
+}
+
+.mm-note-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex: none;
+  font-weight: 500;
+}
+
+.mm-note-heading button {
+  min-height: 44px;
+  min-width: 56px;
+  color: var(--mm-primary);
+}
+
+.mm-note-preview,
+.mm-note-editor .mm-note-input {
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  line-height: 1.5;
+  touch-action: pan-x pan-y;
+  margin-bottom: 8px;
+}
+
+.mm-note-preview {
+  max-height: 14dvh;
+  min-height: 0;
+  font-size: 15px;
+}
+
+.mm-note-editor .mm-note-input {
+  width: 100%;
+  min-height: 44px;
+  resize: none;
+  font-size: 16px;
+  background: var(--mm-bg);
+  border: 1px solid var(--mm-border);
+  border-radius: var(--mm-radius-row, 6px);
+  padding: 8px;
+}
+
 .mm-mobile-node-toolbar .mm-mobile-toolbar-row {
   padding-inline: max(6px, env(safe-area-inset-left, 0px)) max(6px, env(safe-area-inset-right, 0px));
 }

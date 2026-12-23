@@ -180,9 +180,9 @@ export function buildBacklinkCandidateQueries(note: WikiLinkNoteReference): stri
     queries.add('[[' + alias);
     queries.add('【【' + alias);
   }
-  // `@` mentions serialize to `[Title](note://id)`, so ID search is exact and
-  // avoids the title-collision ambiguity of wiki-link candidate discovery.
-  queries.add(`note://${note.id}`);
+  // One ID lookup discovers both note://id mentions and ds-block://note/id#...
+  // links. resolveNoteLink checks the actual destination in every candidate.
+  queries.add(note.id);
   return [...queries];
 }
 
@@ -402,7 +402,7 @@ export function createWikiLinkIndex(notes: Iterable<WikiLinkNoteReference>): Wik
 
 /** Explicit URI destinations must never fall back to a matching title. */
 export function isNoteReference(link: WikiLink): boolean {
-  return link.target.startsWith('note://') || (link.raw.startsWith('[') && !link.raw.startsWith('[['));
+  return link.raw.startsWith('<ds-block://') || link.target.startsWith('note://') || (link.raw.startsWith('[') && !link.raw.startsWith('[['));
 }
 
 export function resolveNoteLink(

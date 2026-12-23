@@ -127,6 +127,41 @@ describe('TodayScreen mobile one-handed review entry', () => {
     }
   });
 
+  it('distinguishes available early steps from deck due counts until the real deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const dueMs = Date.now() + 330_000;
+      invokeMock.mockImplementation(async (cmd) => {
+        if (cmd === 'fsrs_get_due') return [
+          { ...CARDS[0], state: 0, lastReviewMs: null, dueMs: 1 },
+          { ...CARDS[1], state: 1, lastReviewMs: 1, dueMs },
+        ];
+        if (cmd === 'fsrs_get_stats') return {
+          total: 2, due: 2, dueNew: 1, dueReview: 0, dueLearning: 1, learningWaiting: 0,
+          newCount: 1, learning: 1, review: 0, relearning: 0, suspended: 0, currentStreak: 1, reviewsToday: 1,
+        };
+        if (cmd === 'list_anki_library_cards') return { total: 2, decks: [
+          { name: 'Stats', all: 1, due: 0, new: 1, notEnqueued: 0 },
+          { name: 'English', all: 1, due: Number(Date.now() >= dueMs), new: 0, notEnqueued: 0 },
+        ] };
+        return null;
+      });
+      await act(async () => { render(<TodayScreen />); });
+      expect(screen.getByText(/本批含 1 张可提前复习的卡/)).toHaveTextContent(
+        new Date(dueMs).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      );
+      expect(screen.getByTestId('fc-today-upnext-card-state-b')).toHaveTextContent(/可提前练.*到期/);
+      expect(screen.getByText('当前没有到期卡')).toBeVisible();
+      expect(screen.getByRole('button', { name: '继续学习 2 张' })).toBeEnabled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(330_000); });
+      expect(screen.queryByText(/提前复习的卡/)).toBeNull();
+      expect(screen.getByTestId('fc-today-upnext-card-state-b')).not.toHaveTextContent('可提前练');
+      expect(screen.getByRole('button', { name: '复习「English」的 1 张到期卡' })).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('offers the first card directly once the library is confirmed empty', async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'fsrs_get_due') return [];
@@ -178,7 +213,7 @@ describe('TodayScreen mobile one-handed review entry', () => {
     });
     render(<TodayScreen />);
 
-    expect(await screen.findByText('1 rating today · 5 due now')).toBeVisible();
+    expect(await screen.findByText('1 rating today · 5 available')).toBeVisible();
     expect(screen.getByText('New').closest('.wb-fcx-count')).toHaveTextContent('New2');
     expect(screen.getByText('This round includes 1 card')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Continue with 1 card' })).toBeEnabled();
@@ -305,5 +340,17 @@ describe('TodayScreen mobile one-handed review entry', () => {
     expect(state.screen).toBe('session');
     expect(state.queue.map((c) => c.id)).toEqual(['state-b', 'state-a']);
     expect(state.queueIndex).toBe(0);
+  });
+
+  it('offers single-card practice separately from starting the whole Up Next queue', async () => {
+    render(<TodayScreen />);
+    await screen.findByRole('button', { name: '开始学习 2 张' });
+    expect(screen.getByText('点卡片，从该张开始练习本批 2 张')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '只练这张 · 卡片 B' }));
+    const state = useFsrsReviewStore.getState();
+    expect(state.screen).toBe('session');
+    expect(state.queue.map((c) => c.id)).toEqual(['state-b']);
+    expect(state.dueCards.map((c) => c.id)).toEqual(['state-a', 'state-b']);
+    expect(invokeMock).not.toHaveBeenCalledWith('fsrs_enqueue_cards', expect.anything());
   });
 });

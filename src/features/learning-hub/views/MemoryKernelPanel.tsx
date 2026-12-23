@@ -50,6 +50,7 @@ import { formatMemoryBindingLabel, localizeMemorySubjectLabel } from '../memoryF
 interface MemoryKernelPanelProps {
   /** External refresh counter bumped when `memory://changed` arrives. */
   refreshSignal?: number;
+  privacyMode?: boolean;
   /** Optional explicit initial expansion override. When omitted, auto-collapses if rules & goals are empty. */
   defaultExpanded?: boolean;
 }
@@ -160,6 +161,7 @@ function sanitizeKernelDisplayCopy(text: string | null | undefined, language?: s
 
 export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   refreshSignal = 0,
+  privacyMode,
   defaultExpanded,
 }) => {
   const { t, i18n } = useTranslation(['learningHub', 'settings', 'common', 'exam_sheet']);
@@ -327,7 +329,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
   useEffect(() => {
     void load();
     return () => { loadSequence.current += 1; };
-  }, [load, refreshSignal]);
+  }, [load, refreshSignal, privacyMode]);
 
   const handleToggleExpand = useCallback(() => {
     userToggledRef.current = true;
@@ -618,6 +620,9 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
 
   const rules = view?.hardRules.rules ?? [];
   const profile = view?.learnerProfile;
+  // Settings and the inspection can resolve in either order. A positive
+  // privacy flag on either read takes precedence over cached preview text.
+  const paused = privacyMode || view?.privacyMode;
   const historyCount = (view?.profileHistory.length ?? 0) + auditLogs.length;
   const isEmptyPreferences = rules.length === 0 && !profile?.goals.length;
   const rulesOverflowCount = view?.budgets.rulesOverflowCount ?? 0;
@@ -655,7 +660,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
               )}
             >
               {'· '}
-              {expanded
+              {expanded && !paused && !unavailable
                 ? t('learningHub:memory.kernelPanel.subtitle')
                 : isEmptyPreferences
                   ? t('learningHub:memory.kernelPanel.collapsedEmptyHint')
@@ -667,7 +672,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           )}
         </DsButton>
 
-        {view?.privacyMode && (
+        {paused && (
           <span className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-2xs bg-warning/15 text-warning">
             <WarningCircle size={11} aria-hidden="true" />
             {t('learningHub:memory.kernelPanel.privacyPaused')}
@@ -793,7 +798,7 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
 
       {view && profile && expanded && (
         <div className="space-y-3.5 pt-2">
-          {!view.privacyMode && <StudyRecords />}
+          {!paused && <StudyRecords />}
           {reflectionReport && (
             <div
               data-testid="memory-kernel-reflection-drawer"
@@ -1204,15 +1209,28 @@ export const MemoryKernelPanel: React.FC<MemoryKernelPanelProps> = ({
           </div>
 
           {/* 3. 注入内容预览 */}
-          {showPreview && (
+          {showPreview && !unavailable && (
             <div className="space-y-1.5 border-t border-border/40 px-1 pt-2.5">
-              <div className="text-xs font-medium text-muted-foreground">
-                {t('learningHub:memory.kernelPanel.previewHeading')}
-              </div>
-              <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded bg-muted/35 p-2 font-mono text-xs text-foreground/90">
-                {sanitizeKernelPreviewText(view.renderedKernelPreview, i18n.language)
-                  || t('learningHub:memory.kernelPanel.previewEmpty')}
-              </pre>
+              {paused ? (
+                <p role="status" className="text-xs text-muted-foreground">
+                  {t('learningHub:memory.kernelPanel.previewPaused')}
+                </p>
+              ) : (
+                <>
+                  <div className="text-xs font-medium text-muted-foreground">
+                    {t('learningHub:memory.kernelPanel.previewHeading', {
+                      scope: selectedSpace?.name ?? t('learningHub:memory.kernelPanel.scopeGlobal'),
+                    })}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {t('learningHub:memory.kernelPanel.previewScopeHint')}
+                  </p>
+                  <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded bg-muted/35 p-2 font-mono text-xs text-foreground/90">
+                    {sanitizeKernelPreviewText(view.renderedKernelPreview, i18n.language)
+                      || t('learningHub:memory.kernelPanel.previewEmpty')}
+                  </pre>
+                </>
+              )}
             </div>
           )}
 

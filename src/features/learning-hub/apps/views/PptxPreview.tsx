@@ -143,6 +143,33 @@ function containsOfficeMath(source: unknown): boolean {
 type PresentationModel = ReturnType<typeof initPptxPreview>['pptx'];
 type SlideModel = PresentationModel['slides'][number];
 
+function subtitleSize(shape: SlideModel['nodes'][number] | undefined, level: string) {
+  const levelSize = shape?.textBody?.lstStyle?.[level]?.defRPr?.size;
+  if (levelSize != null) return levelSize;
+  // The parser exposes level styles but leaves the default paragraph in DrawingML.
+  const raw = shape?.source?.['p:txBody']?.['a:lstStyle']?.['a:defPPr']?.['a:defRPr']?.attrs?.sz;
+  const points = Number(raw) / 100;
+  return Number.isFinite(points) && points > 0 ? points : undefined;
+}
+
+// pptx-preview applies titleStyle to subTitle too. A subtitle inherits the
+// body size unless the placeholder or paragraph defines its own size.
+function restoreSubtitleSize(slide: SlideModel, node: SlideModel['nodes'][number]) {
+  if (node.type !== 'subTitle' || !node.textBody) return;
+  const layout = slide.slideLayout;
+  const master = layout?.slideMaster;
+  if (!master) return;
+  const layoutSubtitle = layout.nodes.find(shape => shape.type === 'subTitle');
+  const masterSubtitle = master.nodes.find(shape => shape.type === 'subTitle');
+  for (const paragraph of node.textBody.paragraphs) {
+    const level = `lvl${Number(paragraph.props.level ?? 0) + 1}`;
+    const size = paragraph.props.defRPr?.size ?? subtitleSize(node, level) ??
+      subtitleSize(layoutSubtitle, level) ?? subtitleSize(masterSubtitle, level) ??
+      master.textStyles.bodyStyle[level]?.defRPr?.size;
+    if (size) paragraph.inheritRProps.size = size;
+  }
+}
+
 // pptx-preview only reads direct drawing nodes. PowerPoint can place an entire
 // text box (including its placeholder and surrounding prose) inside mc:Choice.
 // Choose the math-bearing version where supported, otherwise the fallback.
@@ -257,6 +284,7 @@ async function renderSlideModel(
     await restoreAlternateShapes(slide);
     for (const node of slide.nodes) {
       positionGroup(node);
+      restoreSubtitleSize(slide, node);
       if (node.options?.series?.length !== 0) continue;
       const id = node.source?.['a:graphic']?.['a:graphicData']?.['c:chart']?.attrs?.['r:id'];
       if (!id) continue;

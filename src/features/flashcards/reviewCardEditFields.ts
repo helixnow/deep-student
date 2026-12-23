@@ -1,8 +1,10 @@
 import type { AnkiCard, CustomAnkiTemplate } from '@/types';
+import { isInternalCardField } from '@/utils/isInternalCardField';
+import { BACK_FIELD_ALIASES, findFieldByAlias, namedCardSides, normalizeFieldName, resolveTemplateFieldKey } from '@/utils/templateFieldNames';
 import { focusClozeForIndex, hasValidCloze } from './cloze';
 
 export type ReviewEditTemplate = Pick<CustomAnkiTemplate, 'fields' | 'note_type'>
-  & Partial<Pick<CustomAnkiTemplate, 'front_template' | 'back_template'>>;
+  & Partial<Pick<CustomAnkiTemplate, 'front_template' | 'back_template' | 'field_extraction_rules' | 'is_built_in'>>;
 
 export interface EditableReviewCard {
   ankiCardId?: string;
@@ -27,80 +29,30 @@ export interface AppliedReviewCardEdit extends ReviewCardEditValues {
   extraFields: Record<string, string>;
 }
 
-const FRONT_FIELD_ALIASES = [
-  'front',
-  'question',
-  'word',
-  'term',
-  'name',
-  'quote',
-  'prompt',
-];
+// These names come from the renderer, e.g. Tags already has its own editor.
+const SPECIAL_FIELDS = new Set(['frontside', 'tags', 'deck', 'subdeck', 'card', 'type']);
 
-const BACK_FIELD_ALIASES = [
-  'back',
-  'backdetail',
-  'answer',
-  'explanation',
-  'definition',
-  'extra',
-  'desc',
-  'description',
-  'expl',
-  'detail',
-  'formula',
-  'author',
-  'source',
-];
-
-function normalizeFieldName(value: string): string {
-  return value
-    .trim()
-    .normalize('NFKC')
-    .toLocaleLowerCase()
-    .replace(/[^\p{L}\p{N}]/gu, '');
-}
-
-function findFieldByAlias(fields: readonly string[], aliases: readonly string[]): string | undefined {
-  for (const alias of aliases) {
-    const field = fields.find((candidate) => normalizeFieldName(candidate) === alias);
-    if (field) return field;
-  }
-  return undefined;
-}
-
-function uniqueFieldNames(names: readonly string[]): string[] {
-  const seen = new Set<string>();
+function editableTemplateNames(template?: ReviewEditTemplate | null): string[] {
+  const names = [...new Set(template?.fields ?? [])].filter((name) =>
+    !isInternalCardField(name) && !SPECIAL_FIELDS.has(name.trim().toLowerCase()));
+  if (names.length <= 2 || !template?.front_template || !template.back_template) return names;
+  // APKG can append generic mirrors even when the model only displays Question/Step1.
+  const markup = template.front_template + template.back_template;
   return names.filter((name) => {
-    const normalized = normalizeFieldName(name);
-    if (!normalized || seen.has(normalized)) return false;
-    seen.add(normalized);
+    if (name === 'Front') return /(?:\{\{[ #^/]*|:)\s*Front\s*\}\}/i.test(markup);
+    if (name === 'Back') return /(?:\{\{[ #^/]*|:)\s*Back\s*\}\}/i.test(markup);
     return true;
   });
-}
-
-function extraFieldValue(
-  extraFields: Record<string, string> | undefined,
-  fieldName: string,
-): string | undefined {
-  if (!extraFields) return undefined;
-  const exact = extraFields[fieldName];
-  if (typeof exact === 'string' && exact.trim()) return exact;
-  const normalized = normalizeFieldName(fieldName);
-  const match = Object.entries(extraFields).find(([key, value]) => (
-    normalizeFieldName(key) === normalized && typeof value === 'string' && value.trim().length > 0
-  ));
-  return match?.[1];
 }
 
 function definedExtraFieldValue(
   extraFields: Record<string, string> | undefined,
   fieldName: string,
+  declared?: readonly string[],
 ): string | undefined {
   if (!extraFields) return undefined;
-  if (typeof extraFields[fieldName] === 'string') return extraFields[fieldName];
-  const normalized = normalizeFieldName(fieldName);
-  return Object.entries(extraFields).find(([key]) => normalizeFieldName(key) === normalized)?.[1];
+  const key = resolveTemplateFieldKey(extraFields, fieldName, declared);
+  return key != null && typeof extraFields[key] === 'string' ? extraFields[key] : undefined;
 }
 
 // APKG stores Front/Back in the core columns on import. The field list
@@ -121,7 +73,7 @@ export function isClozeReviewCard(
 ): boolean {
   const noteType = template?.note_type?.trim().toLowerCase();
   if (noteType && noteType !== 'cloze') return false;
-  const extraText = extraFieldValue(card.extraFields, 'Text');
+  const extraText = definedExtraFieldValue(card.extraFields, 'Text', template?.fields);
   if (hasValidCloze(extraText) || hasValidCloze(card.text) || hasValidCloze(card.front)) return true;
   // Early versions allowed saving ordinary questions with a cloze template.
   return noteType === 'cloze' && card.extraFields?._source_origin !== 'manual'
@@ -132,18 +84,8 @@ function resolvePrimaryFields(
   card: EditableReviewCard,
   template?: ReviewEditTemplate | null,
 ): { front: string; back: string; cloze: boolean; importedBasic?: boolean } {
-  let templateFields = uniqueFieldNames(template?.fields ?? []);
-  if (templateFields.length > 2 && template?.front_template && template.back_template) {
-    // Our packages append generic mirrors. A model installed on first import
-    // contains these fields too, even when it only displays Question/Step1.
-    const markup = template.front_template + template.back_template;
-    templateFields = templateFields.filter((name) => {
-      if (name === 'Front') return /(?:\{\{[ #^/]*|:)\s*Front\s*\}\}/i.test(markup);
-      if (name === 'Back') return /(?:\{\{[ #^/]*|:)\s*Back\s*\}\}/i.test(markup);
-      return true;
-    });
-  }
-  const extraFields = uniqueFieldNames(Object.keys(card.extraFields ?? {}));
+  const templateFields = editableTemplateNames(template);
+  const extraFields = Object.keys(card.extraFields ?? {}).filter((key) => !isInternalCardField(key));
   // A loaded template is authoritative. Legacy edits may have injected Front/Back into
   // extraFields even when the template actually renders Question/explanation.
   const fields = templateFields.length > 0 ? templateFields : extraFields;
@@ -165,28 +107,59 @@ function resolvePrimaryFields(
     return { front: 'Front', back: 'Back', cloze: false };
   }
 
-  const front = findFieldByAlias(fields, FRONT_FIELD_ALIASES)
-    ?? template?.fields?.[0]
+  const { question, answer } = namedCardSides(fields);
+  const front = question
+    ?? templateFields.find((field) => field !== answer)
     ?? 'Front';
-  const back = findFieldByAlias(fields, BACK_FIELD_ALIASES)
-    ?? template?.fields?.find((field) => normalizeFieldName(field) !== normalizeFieldName(front))
+  const back = answer
+    ?? templateFields.find((field) => field !== front)
     ?? 'Back';
   return { front, back, cloze: false };
 }
 
-function assignExtraField(
+export interface TemplateEditField {
+  name: string;
+  value: string;
+  required: boolean;
+  description?: string;
+}
+
+/** Reuse the same primary mapping in all three editors and at write time. */
+export function getTemplateEditFields(
+  card: EditableReviewCard,
+  template?: ReviewEditTemplate | null,
+) {
+  const { front, back, cloze } = resolvePrimaryFields(card, template);
+  const additional: TemplateEditField[] = [];
+  if (template && (template.note_type?.toLowerCase() === 'cloze') === cloze) {
+    for (const name of editableTemplateNames(template)) {
+      if (name === front || name === back || (cloze && /^(front|back)$/i.test(name))) continue;
+      const rule = template.field_extraction_rules?.[name];
+      additional.push({
+        name,
+        value: definedExtraFieldValue(card.extraFields, name, template.fields) ?? '',
+        required: Boolean(rule?.is_required),
+        description: rule?.description,
+      });
+    }
+  }
+  return { front, back, additional };
+}
+
+function assignPrimaryField(
   extraFields: Record<string, string>,
   fieldName: string,
   value: string,
+  declared?: readonly string[],
 ): void {
-  const normalized = normalizeFieldName(fieldName);
-  let hasCanonicalKey = false;
-  for (const key of Object.keys(extraFields)) {
-    if (normalizeFieldName(key) !== normalized) continue;
-    extraFields[key] = value;
-    if (key === fieldName) hasCanonicalKey = true;
+  extraFields[fieldName] = value;
+  // Older cards duplicated the core content in lowercase mirrors. These
+  // are independent fields if the template explicitly declares both.
+  const mirror = fieldName.toLowerCase();
+  if (['Front', 'Back', 'Text', 'Extra'].includes(fieldName)
+    && !declared?.includes(mirror) && Object.hasOwn(extraFields, mirror)) {
+    extraFields[mirror] = value;
   }
-  if (!hasCanonicalKey) extraFields[fieldName] = value;
 }
 
 function firstNonBlank(...values: Array<string | undefined>): string {
@@ -199,17 +172,17 @@ export function getReviewCardEditValues(
 ): ReviewCardEditValues {
   const primary = resolvePrimaryFields(card, template);
   if (primary.importedBasic) return { front: card.front, back: card.back };
-  const primaryBackValue = definedExtraFieldValue(card.extraFields, primary.back);
+  const primaryBackValue = definedExtraFieldValue(card.extraFields, primary.back, template?.fields);
   return {
     front: firstNonBlank(
-      extraFieldValue(card.extraFields, primary.front),
+      definedExtraFieldValue(card.extraFields, primary.front, template?.fields),
       primary.cloze ? card.text : undefined,
       card.front,
     ),
     back: primary.cloze
       ? (primaryBackValue !== undefined
         ? primaryBackValue
-        : firstNonBlank(card.back, extraFieldValue(card.extraFields, 'Back')))
+        : firstNonBlank(card.back, definedExtraFieldValue(card.extraFields, 'Back', template?.fields)))
       : firstNonBlank(primaryBackValue, card.back),
   };
 }
@@ -228,6 +201,7 @@ export function applyReviewCardEdit(
   card: EditableReviewCard,
   values: ReviewCardEditValues,
   template?: ReviewEditTemplate | null,
+  fieldChanges?: Record<string, string>,
 ): AppliedReviewCardEdit {
   const primary = resolvePrimaryFields(card, template);
   const extraFields = { ...(card.extraFields ?? {}) };
@@ -237,15 +211,19 @@ export function applyReviewCardEdit(
     delete extraFields.Back;
     return { ...values, ...(card.text !== undefined ? { text: card.text } : {}), extraFields };
   }
-  assignExtraField(extraFields, primary.front, values.front);
-  assignExtraField(extraFields, primary.back, values.back);
+  assignPrimaryField(extraFields, primary.front, values.front, template?.fields);
+  assignPrimaryField(extraFields, primary.back, values.back, template?.fields);
+  if (fieldChanges) {
+    for (const { name } of getTemplateEditFields(card, template).additional) {
+      if (typeof fieldChanges[name] === 'string') extraFields[name] = fieldChanges[name];
+    }
+  }
 
   let resolvedFront = values.front;
   if (primary.cloze) {
     // 清理旧版保存路径误写入的 Front/Back 镜像字段，保证 Text/Extra 为 Cloze 唯一权威源。
     for (const key of Object.keys(extraFields)) {
-      const normalized = normalizeFieldName(key);
-      if (normalized === 'front' || normalized === 'back') {
+      if (/^(front|back)$/i.test(key)) {
         delete extraFields[key];
       }
     }
@@ -280,8 +258,8 @@ export function normalizeReviewBackPunctuation(text: string): string {
   return text.replace(/[。.][ \t]*(?=；)/g, '');
 }
 
-// Manual cards only have two text inputs. Do not offer a model that requires
-// multiple choices or other fields the student cannot fill in this editor.
+// Custom templates can ask for more required inputs. Keep the existing set
+// of built-in question formats in the manual composer.
 export function acceptsManualCard(template: CustomAnkiTemplate, mode: 'basic' | 'cloze' | 'occlusion'): boolean {
   if (mode === 'occlusion' || template.is_active === false || !template.fields?.length) return false;
   const cloze = template.note_type?.toLowerCase() === 'cloze';
@@ -290,8 +268,8 @@ export function acceptsManualCard(template: CustomAnkiTemplate, mode: 'basic' | 
   const primary = resolvePrimaryFields({ front: '', back: '' }, template);
   return template.fields.includes(primary.front) && template.fields.includes(primary.back)
     && primary.front !== primary.back
-    && !Object.entries(template.field_extraction_rules ?? {}).some(([name, rule]) =>
-      rule.is_required && name !== primary.front && name !== primary.back);
+    && (!template.is_built_in || !Object.entries(template.field_extraction_rules ?? {}).some(([name, rule]) =>
+      rule.is_required && name !== primary.front && name !== primary.back));
 }
 
 // Earlier manual notes (and packages exported from them) only stored Front/Back.
@@ -312,9 +290,9 @@ export function restoreLibraryTemplateFields<T extends AnkiCard>(
   if (primary.front === primary.back) return card;
   for (const side of ['front', 'back'] as const) {
     const field = primary[side];
-    if (!template.fields.includes(field) || extraFieldValue(fields, field) || !card[side]?.trim()) continue;
+    if (!template.fields.includes(field) || definedExtraFieldValue(fields, field, template.fields)?.trim() || !card[side]?.trim()) continue;
     if (!hasSides && fields[side === 'front' ? 'Front' : 'Back'] !== card[side]) continue;
-    assignExtraField(fields, field, card[side]);
+    assignPrimaryField(fields, field, card[side], template.fields);
   }
   return { ...card, fields, extra_fields: fields };
 }

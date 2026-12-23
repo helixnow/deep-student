@@ -57,7 +57,7 @@ function prefersReducedMotion(): boolean {
 }
 
 /** Markdown 序号可能因链接地址、标记和未保存编辑偏移。优先定位相同的段内上下文。 */
-function resolvePreviewMatch(doc: ProseNode, matches: SearchMatch[], preview: NotesFindMatch): number {
+function resolvePreviewMatch(doc: ProseNode, matches: SearchMatch[], preview: NotesFindMatch, query: string): number {
   if (!matches.length) return -1;
   const visible = preview.rendered ? preview : noteSearchContext(preview.before, preview.after);
   if (!visible) return -1;
@@ -69,10 +69,10 @@ function resolvePreviewMatch(doc: ProseNode, matches: SearchMatch[], preview: No
   let found = -1;
   for (const [index, { from, to }] of matches.entries()) {
     const $from = doc.resolve(from);
-    // A standalone heading has no adjacent text. Only another whole block
-    // can verify it, never the same word embedded in an unrelated sentence.
+    // A standalone heading or link must cover the whole visible block. Even a
+    // partial match inside [[Title#Heading]] spans the entire ProseMirror atom.
     if (!left.trim() && !right.trim()) {
-      if (from !== $from.start() || to !== $from.end()) continue;
+      if (from !== $from.start() || to !== $from.end() || !isCompleteSearchMatch(doc, matches[index], query)) continue;
       if (found !== -1) return -1;
       found = index;
       continue;
@@ -205,6 +205,10 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       onClose();
       return;
     }
+    // An inert field can keep keyboard focus until the next frame, swallowing
+    // a shortcut pressed immediately after Escape.
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && rootRef.current?.contains(active)) active.blur();
     setIsClosing(true);
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
@@ -357,7 +361,7 @@ export const FindReplacePanel: React.FC<FindReplacePanelProps> = ({
       const nearest = anchor === null ? 0 : matches.findIndex((m) => m.from >= anchor);
       const preview = pendingMatch.current;
       const usePreview = preview && findText === initialQuery && !useRegex && !wholeWord && !caseSensitive;
-      const resolved = usePreview ? resolvePreviewMatch(doc, matches, preview) : undefined;
+      const resolved = usePreview ? resolvePreviewMatch(doc, matches, preview, findText) : undefined;
       if (resolved !== undefined) setPreviewChanged(resolved < 0);
       else if (findText !== initialQuery) setPreviewChanged(false);
       const index = resolved !== undefined ? Math.max(0, resolved)

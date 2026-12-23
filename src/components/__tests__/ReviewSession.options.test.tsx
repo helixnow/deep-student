@@ -69,6 +69,70 @@ describe('ReviewSession — answer before revealing', () => {
     expect(submitReview).toHaveBeenCalledWith(0, 'A');
   });
 
+  it('shows the original mistake and correction after reveal, keeping recall ratings separate', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'qbank_get_history') return [];
+      if (cmd === 'qbank_get_submissions') return [
+        { id: 's3', question_id: 'q1', user_answer: '', grading_method: 'manual', is_correct: false, submitted_at: '2026-11-04T12:00:00Z' },
+        { id: 's2', question_id: 'q1', user_answer: 'B', grading_method: 'auto', is_correct: true, submitted_at: '2026-11-02T12:00:00Z' },
+        { id: 's1', question_id: 'q1', user_answer: 'A', grading_method: 'auto', is_correct: false, submitted_at: '2026-11-01T12:00:00Z' },
+      ];
+      if (cmd === 'review_plan_get_by_question') return plan;
+      if (cmd === 'review_plan_get_history') return [
+        { id: 'r1', question_id: 'q1', user_answer: 'C', quality: 0, passed: false, reviewed_at: '2026-11-03T12:00:00Z' },
+      ];
+    });
+    start(singleChoice);
+    render(<ReviewSession examId="e1" />);
+    expect(screen.queryByText('查看以往作答与评分')).toBeNull();
+    fireEvent.click(option('B\\.\\s*7'));
+    reveal();
+    fireEvent.click(screen.getByRole('button', { name: '查看以往作答与评分' }));
+    expect(await screen.findByText('A')).toBeInTheDocument();
+    expect(screen.getByText('B')).toBeInTheDocument();
+    expect(screen.getByText('只记录了评分，没有具体答案。')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /答题记录.*2/ }));
+    expect(screen.getByText('正确')).toBeInTheDocument();
+    expect(screen.getByText('错误')).toBeInTheDocument();
+    expect(screen.queryByText('间隔复习')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /仅错题.*1/ }));
+    expect(screen.getByText('A')).toBeInTheDocument();
+    expect(screen.queryByText('B')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /复习记录.*2/ }));
+    expect(screen.getByText('C')).toBeInTheDocument();
+    expect(screen.getByText('重来')).toBeInTheDocument();
+    expect(screen.queryByText('错误')).toBeNull();
+    fireEvent.keyDown(window, { key: '3' });
+    expect(submitReview).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByTestId('review-verdict')).toHaveTextContent('答对了');
+    fireEvent.click(screen.getByRole('button', { name: /良好/ }));
+    expect(submitReview).toHaveBeenCalledWith(4, 'B');
+  });
+
+  it('keeps submissions readable when interval history fails and retries the same question', async () => {
+    let offline = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'qbank_get_history') return [];
+      if (cmd === 'qbank_get_submissions') return [
+        { id: 's1', question_id: 'q1', user_answer: 'A', grading_method: 'auto', is_correct: false, submitted_at: '2026-11-01T12:00:00Z' },
+      ];
+      if (cmd === 'review_plan_get_by_question') return plan;
+      if (cmd === 'review_plan_get_history' && offline) throw new Error('offline');
+      return [];
+    });
+    start(singleChoice);
+    render(<ReviewSession examId="e1" />);
+    reveal();
+    fireEvent.click(screen.getByRole('button', { name: '查看以往作答与评分' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('部分记录加载失败');
+    expect(screen.getByText('A')).toBeInTheDocument();
+    offline = false;
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(screen.getByText('A')).toBeInTheDocument();
+  });
+
   it('accepts letter keys and multi-choice picks, and calls an exact match correct', async () => {
     start({ ...singleChoice, answer: 'A、C', question_type: 'multiple_choice' });
     render(<ReviewSession examId="e1" />);

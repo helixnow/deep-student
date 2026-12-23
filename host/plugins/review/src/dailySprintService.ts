@@ -2,12 +2,11 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { LlmRawPrompt } from '../../llm/api.ts';
-import type { QbankService } from '../../qbank/api.ts';
+import type { AnswerWriteOptions, QbankService } from '../../qbank/api.ts';
 import type { Question, StudySpaceProfile, VfsReposService } from '../../vfs-repos/api.ts';
 import type { MasteryService } from '../api.ts';
 import * as examSprintRepo from '../repository/exam-sprint.ts';
 import { loadSchedulerConfig } from '../repository/fsrs.ts';
-import { eventConcept, recomputeStateWithConn, tombstone } from '../repository/mastery.ts';
 import { utcNow } from './clock.ts';
 import { appError, errorText } from './errors.ts';
 import {
@@ -56,7 +55,7 @@ import {
   type MistakeQuestionRecord,
 } from './mistakeVariantGenerator.ts';
 import { FsrsReviewService } from './review.ts';
-import { ReviewPlanService, defaultReviewPlanConfig } from './review-plan.ts';
+import { ReviewPlanService, defaultReviewPlanConfig, questionStatusAfterReview } from './review-plan.ts';
 import type { ReviewPlan } from './review-plan-types.ts';
 import { studyTimeAdd } from './study-time.ts';
 
@@ -238,7 +237,12 @@ const legacyAnchorKeys = new Map([
 ]);
 
 function validResourceId(id: string): boolean {
-  return !!id && id === id.trim() && id !== '.' && !id.includes('..') && !/[\\/\x00-\x1f\x7f]/.test(id);
+  if (!id || id !== id.trim() || id === '.' || id.includes('..') || /[\\/]/.test(id)) return false;
+  for (let i = 0; i < id.length; i++) {
+    const code = id.charCodeAt(i);
+    if (code < 32 || code === 127) return false;
+  }
+  return true;
 }
 
 const MAX_ANCHOR_URI_BYTES = 2048;
@@ -360,7 +364,7 @@ function createSprintSources(
     // Strip any secondary alias that does not resolve to the exact same canonical entity,
     // reconstructing directly from validated URLSearchParams within the 2048-byte URI budget.
     let strippedAlias = false;
-    let suffix = separator < 0 ? '' : rest.slice(separator);
+    const suffix = separator < 0 ? '' : rest.slice(separator);
     const aliasParam = params.get('alias');
     if (aliasParam !== null) {
       const aliasLive = target(aliasParam, kind);
@@ -1762,6 +1766,7 @@ export class DailySprintService {
           const updatedItem: SprintMistakeItem = {
             ...currentItem,
             questionId: cachedVariant.id,
+            variantUpdatedAt: cachedVariant.updated_at,
             originalQuestionId: originalQuestion.id,
             isVariant: true,
             variantBadgeReason: eligibility.badgeReason,
@@ -1804,6 +1809,7 @@ export class DailySprintService {
           const updatedItem: SprintMistakeItem = {
             ...currentItem,
             questionId: resolved.variantQuestionId,
+            variantUpdatedAt: resolved.variantUpdatedAt,
             originalQuestionId: originalQuestion.id,
             isVariant: true,
             variantBadgeReason: eligibility.badgeReason,
@@ -1869,6 +1875,8 @@ export class DailySprintService {
       }
       const enriched: EnrichedSprintMistakeItem = {
         ...item,
+        originalUpdatedAt: originalQuestion.updated_at,
+        planUpdatedAt: evaluated.plansById.get(item.planId)?.updated_at ?? null,
         images,
         materials,
       };
@@ -2005,6 +2013,37 @@ export class DailySprintService {
     return signal === null ? null : signal > 0;
   }
 
+  /** Compare the displayed revisions before either service can write. A retry
+   * can see newer revisions from its own previously committed operation. */
+  private checkQuestionForSettlement(
+    item: SprintCompletedItemRecord, choice: string | null, operationId: string,
+    db: DatabaseHandle | null, repos: VfsReposService | null,
+  ): 'changed' | 'current' | { passed: boolean } {
+    const { originalQuestionId, questionId } = item;
+    if (!db || !repos || !originalQuestionId || !questionId) return 'changed';
+    const submitted = repos.questions.getSubmissionByClientRequest?.(db, questionId, operationId);
+    if (submitted) return { passed: item.passed && submitted.is_correct !== false };
+    const reviewed = examSprintRepo.readSprintQuestionVerdict(db, operationId, originalQuestionId);
+    if (reviewed !== null && !choice) return { passed: reviewed };
+
+    // Legacy checkpoints only retain a plan rating and have no option to grade.
+    const legacyRating = item.choiceAnswer === undefined && !choice && item.originalUpdatedAt === undefined;
+    const original = repos.questions.getQuestion(db, originalQuestionId);
+    if (!original || (!legacyRating && original.updated_at !== item.originalUpdatedAt)) return 'changed';
+    if (item.isVariant) {
+      const variant = repos.questions.getQuestion(db, questionId);
+      if (!variant || variant.parent_id !== originalQuestionId
+          || (!legacyRating && variant.updated_at !== item.variantUpdatedAt)) return 'changed';
+    } else if (questionId !== originalQuestionId) return 'changed';
+
+    const plan = repos.reviewPlans.getPlanByQuestion(db, originalQuestionId);
+    if (!plan) return !item.planId && item.planUpdatedAt === null ? 'current' : 'changed';
+    if (plan.id !== item.planId || plan.status === 'suspended') return 'changed';
+    // A plan receipt without a submission means an interrupted write. Its
+    // version already advanced, and processReview reuses the exact receipt.
+    return legacyRating || reviewed !== null || plan.updated_at === item.planUpdatedAt ? 'current' : 'changed';
+  }
+
   settleSprintSession(
     request: SettleSprintSessionRequest,
     _call?: RemoteCallMeta,
@@ -2074,13 +2113,18 @@ export class DailySprintService {
 
     const changedFsrsCards: Array<readonly [string, string]> = [];
     const changedFsrsLogIds: Array<string | null> = [];
+    const changedExamIds = new Set<string>();
 
     const rawCompletedItems = Array.isArray(request.completedItems) ? request.completedItems : [];
     const againByItem = new Map<string, number>();
+    const lastChoice = new Map<string, SprintCompletedItemRecord>();
     const dedupedMap = new Map<string, (typeof rawCompletedItems)[number]>();
     for (const rawItem of rawCompletedItems) {
       if (rawItem.rating === 1) {
         againByItem.set(rawItem.sprintItemId, (againByItem.get(rawItem.sprintItemId) ?? 0) + 1);
+      }
+      if (rawItem.kind === 'mistake_question' && nullableTrimmed(rawItem.choiceAnswer)) {
+        lastChoice.set(rawItem.sprintItemId, rawItem);
       }
       dedupedMap.set(rawItem.sprintItemId, rawItem);
     }
@@ -2093,8 +2137,20 @@ export class DailySprintService {
       let confirmedPass: boolean | null = null;
 
       const rawConceptTags = Array.isArray(item.conceptTags) ? item.conceptTags : [];
+      // A retry without a selection still has a final rating. Only a later
+      // selection of the same question and version may replace a real choice.
+      const selected = lastChoice.get(item.sprintItemId);
+      if (selected && (selected.questionId !== item.questionId || selected.variantUpdatedAt !== item.variantUpdatedAt
+          || selected.originalUpdatedAt !== item.originalUpdatedAt)) continue;
+      const choiceAnswer = nullableTrimmed(selected?.choiceAnswer);
+      const questionCheck = item.kind === 'mistake_question' && !item.alreadyCommittedInline
+        ? this.checkQuestionForSettlement(item, choiceAnswer, operationId, vfsDb, repos)
+        : 'current';
+      if (questionCheck === 'changed') continue;
 
-      if (item.alreadyCommittedInline) {
+      if (questionCheck !== 'current') {
+        confirmedPass = questionCheck.passed;
+      } else if (item.alreadyCommittedInline) {
         confirmedPass = this.inlineSprintVerdict(item, operationId, vfsDb, repos);
       } else if (item.kind === 'fsrs_card') {
         if (item.cardStateId) {
@@ -2191,7 +2247,8 @@ export class DailySprintService {
           (item.originalQuestionId !== null && reviewPlanSvc !== null
             ? (reviewPlanSvc.getPlanByQuestion(item.originalQuestionId)?.id ?? null)
             : null);
-        let planMasteryWritten = false;
+        const qbank = this.ctx.get('qbank') as QbankService | undefined;
+        let completedReview: AnswerWriteOptions | undefined;
         let rootQuestionId = item.originalQuestionId ?? item.questionId;
 
         if (resolvedPlanId !== null && reviewPlanSvc !== null) {
@@ -2209,19 +2266,25 @@ export class DailySprintService {
                   for (const tag of rootQ.tags) {
                     trackConceptBefore(tag, passed);
                   }
-                  if (mastery !== null) {
-                    planMasteryWritten = true;
-                  }
                 }
               }
             }
-            const reviewed = reviewPlanSvc.processReview(resolvedPlanId, quality, null, spentSecs, operationId);
-            if (!item.isVariant && (!item.questionId || reviewed.history.question_id === item.questionId)) {
+            // The plan belongs to the original. A variant's choices are meaningful only on the variant.
+            const planAnswer = !item.isVariant && item.questionId === rootQuestionId
+              ? nullableTrimmed(item.choiceAnswer) : null;
+            const questionSubmissionPending = choiceAnswer !== null && typeof qbank?.submitAnswer === 'function';
+            const reviewed = reviewPlanSvc.processReview(resolvedPlanId, quality, planAnswer, spentSecs, operationId,
+              { questionSubmissionPending });
+            completedReview = {
+              reviewedQuestionId: reviewed.plan.question_id,
+              reviewStatus: questionStatusAfterReview(reviewed.plan.status, reviewed.passed),
+            };
+            changedExamIds.add(reviewed.plan.exam_id);
+            if ((!item.isVariant && (!item.questionId || reviewed.history.question_id === item.questionId))
+                || (item.isVariant && !questionSubmissionPending && reviewed.history.question_id === item.originalQuestionId)) {
               confirmedPass = reviewed.passed;
             }
-            if (planMasteryWritten) {
-              masteryEventsWritten += 1;
-            }
+            masteryEventsWritten += 1;
           } catch (error) {
             log.warn(
               `[exam-sprint] Failed to advance ReviewPlan ${resolvedPlanId}: ${errorText(error)}`,
@@ -2230,35 +2293,19 @@ export class DailySprintService {
           }
         }
 
-        const qbank = this.ctx.get('qbank') as QbankService | undefined;
-        if (item.questionId !== null && typeof qbank?.submitAnswer === 'function') {
-          // The Sprint is self-rated; do not fabricate an option letter as a user answer.
-          // Advance the root plan first so qbank's practice hook cannot advance it twice.
-          const submitted = qbank.submitAnswer(item.questionId, '', passed, operationId);
+        if (item.questionId !== null && typeof qbank?.submitAnswer === 'function' && choiceAnswer) {
+          // Grade the choice independently of confidence. A correct answer rated Again
+          // remains correct in QBank but still needs another review.
+          const submitted = qbank.submitAnswer(item.questionId, choiceAnswer, null, operationId, completedReview);
+          changedExamIds.add(submitted.updated_question.exam_id);
           const submissionId = nullableTrimmed(submitted.submission_id);
-          if (submissionId !== null) confirmedPass = submitted.is_correct === true;
-          // On an original (not variant), the plan receipt already records this exact
-          // recall. Keep that durable receipt and discard the duplicate evidence only.
-          if (planMasteryWritten && item.questionId === rootQuestionId && submissionId !== null && vfsDb !== null) {
-            const state = vfsDb.transaction((tx) => {
-              const id = `me_qbank_${submissionId}`;
-              const concept = eventConcept(tx, id);
-              if (concept === null) return null;
-              tombstone(tx, id, utcNow().rfc);
-              return recomputeStateWithConn(tx, concept);
-            }, { behavior: 'immediate' });
-            if (state !== null) mastery?.syncLearnerProfile(state);
-          }
+          if (submissionId !== null) confirmedPass = passed && submitted.is_correct !== false;
         }
 
-        if (mastery !== null) {
+        if (mastery !== null && !completedReview && typeof qbank?.submitAnswer !== 'function') {
           const targetQid = nullableTrimmed(item.questionId) ?? nullableTrimmed(rootQuestionId);
-          const shouldWriteVariantOrFallbackMastery =
-            targetQid !== null &&
-            typeof qbank?.submitAnswer !== 'function' &&
-            (!planMasteryWritten || (item.isVariant && targetQid !== rootQuestionId)) &&
-            (vfsDb && repos ? repos.questions.getQuestion(vfsDb, targetQid) : qbank?.getQuestion(targetQid)) != null;
-          if (shouldWriteVariantOrFallbackMastery && targetQid !== null) {
+          if (targetQid !== null &&
+              (vfsDb && repos ? repos.questions.getQuestion(vfsDb, targetQid) : qbank?.getQuestion(targetQid)) != null) {
             try {
               const tags = rawConceptTags
                 .map(normalizeConceptTag)
@@ -2470,6 +2517,22 @@ export class DailySprintService {
       conceptDeltas,
     };
     this.mistakesDb().transaction((tx) => examSprintRepo.writeSprintSettlement(tx, settlement, utcNow().rfc), { behavior: 'immediate' });
+    // Notify open review queues and question banks only after the session commits.
+    // A recovered session may contain only receipts, with no new writes here.
+    if (byKind.mistakes > 0) {
+      try {
+        this.ctx.backendEvents.emit('review://changed', { action: 'submit', reason: 'sprint_settled' });
+      } catch (error) {
+        log.debug(`[exam-sprint] review://changed emit skipped: ${errorText(error)}`);
+      }
+      for (const examId of changedExamIds.size ? changedExamIds : [null]) {
+        try {
+          this.ctx.backendEvents.emit('qbank://changed', { exam_id: examId, reason: 'sprint_settled' });
+        } catch (error) {
+          log.debug(`[exam-sprint] qbank://changed emit skipped: ${errorText(error)}`);
+        }
+      }
+    }
     return settlement;
   }
 }

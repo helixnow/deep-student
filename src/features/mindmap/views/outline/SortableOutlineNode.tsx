@@ -666,12 +666,14 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
     return () => globalThis.document.removeEventListener('keydown', onKeyDown);
   }, [isEscaped, isFocused, reciteMode, node.id, node.text, setFocusedNodeId, onNavigate, requestEdit]);
 
-  useEffect(() => {
-    if (isEditingNote && noteRef.current) {
-      noteRef.current.focus();
-      noteRef.current.style.height = 'auto';
-      noteRef.current.style.height = noteRef.current.scrollHeight + 'px';
-    }
+  useLayoutEffect(() => {
+    const editor = noteRef.current;
+    if (!isEditingNote || !editor) return;
+    editor.style.height = 'auto';
+    editor.style.height = editor.scrollHeight + 'px';
+    // 预览可能含排版过的公式，无法把触点可靠地映射到源码。首次进入默认续写。
+    editor.setSelectionRange(editor.value.length, editor.value.length);
+    editor.focus();
   }, [isEditingNote]);
 
   useEffect(() => {
@@ -1873,6 +1875,7 @@ const SortableOutlineNodeImpl: React.FC<SortableOutlineNodeProps> = ({
             className="node-note-input"
             aria-label={t('placeholder.note')}
             value={localNote}
+            onClick={(e) => e.stopPropagation()}
             onChange={(e) => {
               localNoteRef.current = e.target.value;
               setLocalNote(e.target.value);

@@ -257,7 +257,8 @@ export function executePracticeRecords(env: QbankToolEnv): unknown {
         answered_count: Object.keys(attempt.answers).length,
         correct_count: attempt.results.filter(result => result.is_correct === true).length,
         wrong_count: attempt.results.filter(result => result.is_correct === false).length,
-        pending_count: attempt.results.filter(result => result.status === 'pending' || result.status === 'failed').length,
+        pending_count: attempt.results.filter(result => result.status === 'pending' ||
+          result.status === 'failed' || result.status === 'needs_review').length,
       };
     }
     return record;

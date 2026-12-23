@@ -15,7 +15,7 @@
     "new": "新建",
     "learning": "学习中",
     "reviewing": "复习中",
-    "graduated": "已掌握",
+    "graduated": "已毕业",
     "suspended": "已暂停",
     "overdue": "已逾期",
     "difficult": "困难"
@@ -24,11 +24,11 @@
   "stats": {
     "dueToday": "今日待复习",
     "totalDue": "全部待复习",
-    "mastered": "已掌握",
-    "accuracy": "平均正确率",
+    "mastered": "计划已毕业",
+    "accuracy": "复习通过率",
     "overdueHint": "含 {{count}} 个逾期",
     "difficultHint": "含 {{count}} 个困难",
-    "ofTotal": "掌握率",
+    "ofTotal": "毕业率",
     "totalReviews": "次复习"
   },
 
@@ -42,7 +42,8 @@
   },
 
   "progress": {
-    "label": "学习进度"
+    "label": "间隔复习毕业进度",
+    "explanation": "复习间隔达到毕业条件才计入。题库中的“已掌握”也可通过累计答对两次获得。"
   },
 
   "queue": {
@@ -65,7 +66,7 @@
   "empty": {
     "title": "当前没有到期题目",
     "description": "今天稍后还可能有题目到期。可在复习日历中查看安排。",
-    "masteredChip": "已掌握 {{count}} 题",
+    "masteredChip": "已毕业 {{count}} 题",
     "viewCalendar": "查看复习记录"
   },
 
@@ -76,6 +77,17 @@
     "weeks": "{{count}}周",
     "months": "{{count}}个月",
     "years": "{{count}}年"
+  },
+
+  "history": {
+    "open": "查看以往作答与评分",
+    "description": "作答按题库判分，复习按回忆表现计分。同一次学习可以同时留下两种记录。",
+    "rating": "复习记录",
+    "interval": "间隔复习",
+    "manual": "手动评分",
+    "noChoice": "只记录了评分，没有具体答案。",
+    "partial": "部分记录加载失败，当前只显示已读取的记录。",
+    "pending": "待批改"
   },
 
   "session": {
@@ -161,8 +173,8 @@
     "needsPractice": "需要更多练习",
     "needsPracticeMsg": "别担心，易混题多忘几次很正常，FSRS 已安排短间隔帮你小步快跑巩固。",
     "reviewed": "完成题数",
-    "correct": "正确",
-    "accuracy": "正确率",
+    "correct": "通过",
+    "accuracy": "通过率",
     "time": "用时",
     "scheduleNote": "本轮共复习 {{count}} 题 · FSRS 已按你的回忆表现排好下次最佳复习时间",
     "reviewAgain": "再复习一次",
@@ -171,11 +183,11 @@
 
   "calendar": {
     "title": "复习日历",
-    "subtitle": "日历按本机复习记录统计。换机时请用完整备份迁移。",
+    "subtitle": "按本机的复习次数统计，含练习带来的复习和冲刺评分。换机请用完整备份迁移。",
     "today": "今天",
     "totalReviews": "复习总数",
     "passed": "通过",
-    "accuracy": "正确率",
+    "accuracy": "通过率",
     "history": "本机复习记录",
     "noData": "本机没有这一天的复习记录",
     "emptyHint": "复习计划会同步。日历和每日明细随完整备份迁移。",
@@ -225,7 +237,7 @@
     "attemptCount": "{{count}}次",
     "emptyTitle": "太棒了！没有错题",
     "emptyDesc": "你已经掌握了所有题目，继续保持！<br/>可以尝试挑战更难的题目。",
-    "masteryTip": "连续答对 <highlight>2 次</highlight> 自动标记为已掌握",
+    "masteryTip": "累计答对 <highlight>2 次</highlight> 自动标记为已掌握",
     "allMistakes": "所有题目集的错题",
     "myAnswer": "我的答案",
     "correctAnswer": "正确答案",
@@ -319,12 +331,12 @@
     "wrong": "你选了 {{picked}}，正确是 {{answer}}，建议「{{rating}}」"
   },
   "dueAll": {
-    "title": "错题复习",
-    "subtitle": "所有题目集里今天到期的错题",
-    "loading": "正在准备到期错题…",
-    "empty": "今天没有到期的错题",
-    "emptyHint": "做题答错的题会自动加入复习计划，到期后出现在这里。",
-    "loadFailed": "加载到期错题失败",
+    "title": "题库复习",
+    "subtitle": "所有题目集里今天到期的题目",
+    "loading": "正在准备到期题目…",
+    "empty": "今天没有到期的题目",
+    "emptyHint": "这里显示各题目集里到期的复习计划，包括自动加入的错题。",
+    "loadFailed": "加载到期题目失败",
     "details": "查看错误详情",
     "occupied": "另一个题目集正在复习中。请先完成或退出那次复习。",
     "unavailable": "已跳过 {{count}} 道暂时无法读取的题",
@@ -377,11 +389,11 @@
       "settleProgress": "继续结算 · 已作答 {{answered}} 次",
       "newPool": "另有 {{count}} 张新卡，未加入的新卡不计入顺延。",
       "noNewSelected": "{{count}} 张新卡未加入本轮。",
-      "newSelection": "闪卡共计到期 {{due}} 张和入选新卡 {{added}} 张。另有 {{excluded}} 张新卡未加入。",
+      "newSelection": "可复习闪卡 {{due}} 张（计入可提前复习的卡）。新卡入选 {{added}} 张，未入选 {{excluded}} 张。",
       "configUnavailable": "暂时无法读取时长设置，按现有计划开始。",
       "roundOnly": "本轮时长",
       "cards": "闪卡",
-      "mistakes": "错题",
+      "mistakes": "题库",
       "mindmap": "导图节点",
       "selection": "本轮入选 {{selected}} 项，到期顺延 {{deferred}} 项",
       "selected": "本轮入选",
@@ -394,7 +406,7 @@
       "deferredHint": "已智能精选 {{selected}} 项，其余 {{count}} 项按优先级平滑顺延",
       "frozenIntake": "考前缓冲期 · 暂停普通新卡",
       "breakdownCards": "闪卡 {{count}}",
-      "breakdownMistakes": "错题 {{count}}",
+      "breakdownMistakes": "题库 {{count}}",
       "breakdownMindmap": "导图节点 {{count}}"
     },
     "player": {
@@ -416,7 +428,7 @@
       "settlementFailed": "未能确认结算结果，请重试",
       "retry": "重试",
       "emptyTitle": "当前没有待冲刺条目",
-      "emptyHint": "今天的高优先级闪卡、错题与导图节点均已完成巩固。",
+      "emptyHint": "今天的高优先级闪卡、题目与导图节点均已完成巩固。",
       "emptyScopedHint": "当前学习空间今天没有待冲刺条目，可以切换冲刺全部空间的待复习内容。",
       "sprintAllSpacesCta": "冲刺全部空间待复习",
       "close": "关闭",
@@ -424,11 +436,12 @@
       "remainingLessThanMinute": "剩余不足 1 分钟",
       "modality": {
         "fsrs_card": "闪卡",
-        "mistake_question": "错题",
+        "mistake_question": "题库",
         "ai_variant": "AI 变式",
         "mindmap_cloze": "导图挖空"
       },
       "requeuedBadge": "本轮重练",
+      "questionRetry": "本轮重练 · 保留最后一次选择，按本次评分复习",
       "revealAnswer": "显示答案",
       "revealAnalysis": "显示答案与解析",
       "checkAnswer": "核对答案",
@@ -436,7 +449,7 @@
       "revealSourceOpened": "已在对照区定位原文",
       "revealSourceFailed": "暂无法定位原文锚点",
       "variantBadge": "AI 变式 · 防背答案",
-      "compareOriginal": "对照原错题",
+      "compareOriginal": "对照原题",
       "originalAnswerLabel": "原题参考答案",
       "scratchpadLabel": "作答草稿（可选）",
       "scratchpadPlaceholder": "先写下关键推导或答案，再核对解析…",
@@ -453,7 +466,7 @@
         "mindmap": "思维导图",
         "pdf": "PDF 文献",
         "note": "精读笔记",
-        "qbank": "错题溯源",
+        "qbank": "题库溯源",
         "media": "音视频",
         "epub": "电子书",
         "custom": "关联来源"
@@ -464,7 +477,7 @@
         "mindmapNode": "导图节点",
         "pdf": "PDF",
         "noteBlock": "笔记段落",
-        "qbankQuestion": "原错题",
+        "qbankQuestion": "原题",
         "media": "音视频",
         "epub": "电子书",
         "source": "原文"
@@ -482,6 +495,8 @@
       "viewingSourceReturn": "正在查看来源 · 回到冲刺",
       "restoreFullscreen": "恢复全屏",
       "resumedBadge": "已续接进度",
+      "outdatedCheckpoint": "旧进度没有记录题目版本，无法核对剩余题目的答案。重新开始时会先结算已评分的内容，再加载最新题目。",
+      "restart": "重新开始冲刺",
       "undoLast": "撤销上一题",
       "stopReading": "停止朗读",
       "readAloud": "朗读",
@@ -500,7 +515,12 @@
     "settlement": {
       "eyebrow": "本轮冲刺已完成",
       "partial": "本轮冲刺结算",
-      "unconfirmed": "有 {{total}} 项评分未获确认，未计入本轮结果。",
+      "unconfirmed": "有 {{total}} 项评分未获确认，未计入本轮结果。题目或复习计划有变动时，请重新打开核对。",
+      "reviewAnswers": "回看本轮作答（{{total}} 题）",
+      "attempt": "第 {{number}} 次",
+      "yourChoice": "你的选择",
+      "noSelection": "未选择",
+      "selfRating": "自评 {{rating}}",
       "settling": "正在核算记忆增益…",
       "readinessExamLabel": "考前预测提取率",
       "readinessRollingLabel": "7 日记忆保持预测",
@@ -509,7 +529,7 @@
       "durationMinutes": "{{minutes}} 分钟",
       "durationUnderOneMinute": "< 1 分钟",
       "metricCompleted": "完成条目",
-      "completedBreakdown": "闪卡 {{cards}} · 错题 {{mistakes}} · 导图节点 {{mindmaps}}",
+      "completedBreakdown": "闪卡 {{cards}} · 题库 {{mistakes}} · 导图节点 {{mindmaps}}",
       "variantsSolvedNote": "含 {{count}} 道 AI 变式",
       "metricFirstPass": "首次评分通过率",
       "firstPassDetail": "一次通过 {{passed}} / {{total}}",

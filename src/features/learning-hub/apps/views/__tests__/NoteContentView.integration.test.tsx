@@ -323,6 +323,39 @@ describe('NoteContentView integration — barrel diet, IPC waterfall, backlinks 
     }
   });
 
+  it('keeps block IDs out of mobile snippets while routing incoming labels and outgoing blocks', async () => {
+    const { consumeNotesHeadingTarget } = await import('@/features/notes/headingTargetBridge');
+    const { consumeNotesFindRequest } = await import('@/events/notesFindQuery');
+    mocks.isMobile = true;
+    const prefix = '参考 [[课程#定义]]\n\n<br />\n\n<!-- ds:block-id=blk_origin -->\n\n';
+    const body = prefix + '[证据](ds-block://note/note_cur#blk_current) [[目标|别名]]';
+    mocks.getContent.mockImplementation(async (path: string) => ok(path === '/note_src'
+      ? body : '[出处](ds-block://note/note_course#blk_source)'));
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'notes_get_outgoing_links') return [{
+        targetId: 'note_course', targetTitle: '改名后的课程', heading: '^blk_source', alias: '出处', position: 0,
+        linkType: 'noteref', resolved: true,
+      }];
+      if (cmd === 'notes_get_backlinks') return [{
+        sourceId: 'note_src', sourceTitle: '引用文章', heading: '^blk_current', alias: '证据',
+        position: new TextEncoder().encode(prefix).length, sourceUpdatedAt: new Date(3000).toISOString(),
+      }];
+      throw new Error('unused');
+    });
+    render(<NoteContentView node={makeNode()} isActive />);
+    await screen.findByTestId('mock-crepe-editor');
+    const trigger = screen.getByTestId('note-content-backlinks-trigger');
+    fireEvent.click(trigger);
+    const source = await screen.findByRole('button', { name: /引用文章/ });
+    expect(source).toHaveTextContent('参考 课程#定义 证据 别名');
+    expect(screen.getByRole('dialog').textContent).not.toMatch(/\[\[|<br|ds-block|blk_|block-id/);
+    fireEvent.click(source);
+    expect(consumeNotesFindRequest('note_src')).toMatchObject({ query: '证据' });
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole('button', { name: /改名后的课程/ }));
+    expect(consumeNotesHeadingTarget('note_course')).toBe('^blk_source');
+  });
+
   it('locates the incoming URI in its source instead of publishing the destination heading', async () => {
     const { consumeNotesHeadingTarget } = await import('@/features/notes/headingTargetBridge');
     const { consumeNotesFindRequest } = await import('@/events/notesFindQuery');

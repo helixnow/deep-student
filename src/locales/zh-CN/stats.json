@@ -59,6 +59,7 @@
       "duration": "时长"
     },
     "duration": {
+      "scope": "统计所有学科的学习时长，未按学科拆分。可在各题目集的练习记录中查看每轮用时。",
       "label": "学习时长",
       "total": "累计时长",
       "noRecord": "无学习时长记录",
@@ -115,10 +116,10 @@
   "trendChart": {
     "title": "学习趋势",
     "today": "今日",
-    "week": "本周",
-    "month": "本月",
+    "week": "近7天",
+    "month": "近30天",
     "quarter": "近90天",
-    "all": "全部",
+    "all": "近365天",
     "questionCount": "提交次数",
     "correctCount": "正确数",
     "correctRate": "正确率",
@@ -130,6 +131,7 @@
     "refreshData": "刷新数据"
   },
   "knowledgeRadar": {
+    "countingRule": "题目数按题去重。正确率按该标签下的所有提交计算，包括重复作答。",
     "title": "知识点掌握度",
     "mastery": "掌握度",
     "correctRate": "正确率",
@@ -147,6 +149,8 @@
     "topHint": "雷达图展示前 {{shown}} 个知识点，其余 {{rest}} 个见下方列表"
   },
   "overview": {
+    "submissions": "共提交 {{attempts}} 次，答对 {{correct}} 次。",
+    "countingRule": "正确率按提交次数计算，重做同一题也计入。计划复习的评分单独统计。",
     "total": "总题数",
     "masteryRate": "掌握率",
     "streak": "连续天数",

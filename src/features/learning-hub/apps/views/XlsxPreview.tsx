@@ -22,6 +22,7 @@ import { CaretLeft, CaretRight, DownloadSimple, Warning, Table as TableIcon } fr
 import { DsButton } from '@/components/ui/DsButton';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
+import { MAX_SEARCH_MATCHES, PreviewSearchContext } from '@/components/shared/PreviewSearchContext';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import {
   normalizeBase64,
@@ -277,6 +278,26 @@ function isNumericLike(cell: ExcelJS.Cell): boolean {
 
 /** 渲染列数上限（异常宽表可能声明数千列，同样需要截断） */
 const MAX_RENDER_COLS = 256;
+
+/** Count matching cells across sheets, including rows outside the virtual viewport. */
+function findWorkbookCells(worksheets: ExcelJS.Worksheet[], query: string) {
+  const matches: Array<CellPos & { sheet: number }> = [];
+  if (!query) return matches;
+  const term = query.toLowerCase();
+  for (const [sheet, worksheet] of worksheets.entries()) {
+    worksheet.eachRow((row, index) => {
+      if (matches.length >= MAX_SEARCH_MATCHES) return;
+      row.eachCell((cell, col) => {
+        if (col <= MAX_RENDER_COLS && matches.length < MAX_SEARCH_MATCHES &&
+            cellToString(cell).toLowerCase().includes(term)) {
+          matches.push({ sheet, row: index, col });
+        }
+      });
+    });
+    if (matches.length >= MAX_SEARCH_MATCHES) break;
+  }
+  return matches;
+}
 
 import { inspectOfficeZipContainer } from './officeZipContainer';
 const CORRUPT_XLSX_ERROR_RE =
@@ -855,6 +876,29 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
   }, [base64Content]);
 
   const worksheets = useMemo(() => cachedEntry?.workbook.worksheets ?? [], [cachedEntry]);
+  const { query = '', setCells } = React.useContext(PreviewSearchContext) ?? {};
+  const matches = useMemo(() => findWorkbookCells(worksheets, query), [worksheets, query]);
+  const [cursor, setCursor] = useState({ matches, index: 0 });
+  const active = useMemo(() => cursor.matches === matches ? cursor : { matches, index: 0 }, [cursor, matches]);
+  const current = active.index;
+  const match = matches[current];
+  useLayoutEffect(() => {
+    if (query && setCells && !error && match) setCurrentSheetIndex(match.sheet);
+  }, [query, setCells, error, match, cursor]);
+  // The reader can switch tabs without moving the search cursor.
+  useLayoutEffect(() => {
+    if (!query || !setCells || !cachedEntry || error) return;
+    setCells({
+      count: matches.length, current, sheetName: match && worksheets[currentSheetIndex]?.name,
+      navigate: delta => {
+        if (!matches.length) return;
+        setCursor(prev => ({
+          matches, index: ((prev.matches === matches ? prev.index : 0) + delta + matches.length) % matches.length,
+        }));
+      },
+    });
+    return () => setCells(null);
+  }, [query, setCells, cachedEntry, error, match, matches, current, worksheets, currentSheetIndex]);
   const sheetCount = worksheets.length;
 
   const sheetTabs = useMemo(() => worksheets.map(worksheet => ({
@@ -1098,6 +1142,25 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
       grid.scrollToIndex(rowBlock(currentSheet, pos.row), { align: 'center' });
     }
   };
+
+  // Switch sheets before scrolling. Once the virtualizer mounts a distant row,
+  // align its column too; subsequent manual scrolling must remain free.
+  const revealed = useRef<typeof cursor>();
+  useEffect(() => {
+    if (!match || match.sheet !== currentSheetIndex || !currentSheet) return;
+    const td = cellElement(match);
+    if (td) {
+      td.dataset.xlsxSearchCurrent = '';
+      if (revealed.current !== active) {
+        td.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        revealed.current = active;
+      }
+      return () => { delete td.dataset.xlsxSearchCurrent; };
+    }
+    if (revealed.current !== active) {
+      grid.scrollToIndex(rowBlock(currentSheet, match.row), { align: 'center' });
+    }
+  }, [match, currentSheetIndex, currentSheet, active, grid, first?.index, last?.index]);
 
   // 页签焦点优先于表格选区。Ctrl+PageUp/PageDown 在两处都切换工作表。
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -1527,6 +1590,11 @@ export const XlsxPreview: React.FC<XlsxPreviewProps> = ({
            inset box-shadow 叠加在内联填充色之上，outline 不参与布局 */
         .xlsx-container td.xlsx-cell-in-range {
           box-shadow: inset 0 0 0 9999px hsl(var(--primary) / 0.08);
+        }
+        .xlsx-container td[data-xlsx-search-current] {
+          outline: 2px solid hsl(var(--warning));
+          outline-offset: -2px;
+          background-color: hsl(var(--warning) / 35%) !important;
         }
         .xlsx-container td.xlsx-cell-active {
           outline: 2px solid hsl(var(--primary));

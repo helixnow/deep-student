@@ -309,12 +309,17 @@ describe('C6 reveal stability: revealSeq + virtualized pages', () => {
     const root = document.createElement('div');
     const seq = createRevealSequencer();
     const token = seq.next();
+    let width = 0;
+    Object.defineProperties(root, { clientWidth: { get: () => width }, clientHeight: { value: 450 } });
     const pending = waitForPdfPageElement(root, 218, { isCurrent: () => seq.isCurrent(token), intervalMs: 40 });
     await vi.advanceTimersByTimeAsync(80);
     const page = document.createElement('div');
     page.setAttribute('data-page-number', '218');
     page.getBoundingClientRect = () => ({ height: 900, width: 600, top: 0, left: 0, right: 600, bottom: 900, x: 0, y: 0, toJSON: () => ({}) });
     root.appendChild(page);
+    await vi.advanceTimersByTimeAsync(40);
+    expect(vi.getTimerCount()).toBe(1);
+    width = 600;
     await vi.advanceTimersByTimeAsync(40);
     await expect(pending).resolves.toBe(page);
   });

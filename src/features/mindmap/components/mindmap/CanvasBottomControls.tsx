@@ -33,6 +33,7 @@ import type { IStyleTheme } from '../../registry/types';
 import type { LayoutDirection, MindMapNode, MindMapSummaryBrace } from '../../types';
 import type { MindMapStoreApi } from '../../store';
 import type { DropPreviewRect } from '../../utils/dragLayoutPreview';
+import type { DropMode } from '../../utils/dropTarget';
 import { getNodeScreenBounds, isNodeIntersectingViewport, type ExcerptCanvasDropTarget } from './hooks/useCanvasExcerptDrop';
 import { TOUCH_READING_MIN_ZOOM } from './hooks/touchReadingViewport';
 import { CanvasZoomIndicator } from './CanvasZoomIndicator';
@@ -378,6 +379,9 @@ export function useCanvasTouchToolbar({
       const visibleBottom = Math.min(bounds.bottom, vv ? vv.offsetTop + vv.height : window.innerHeight);
       const bar = canvas.querySelector<HTMLElement>('.mm-title-toolbar');
       if (bar) bar.style.bottom = `${Math.max(0, bounds.bottom - visibleBottom)}px`;
+      if (bar?.classList.contains('mm-note-editor')) {
+        bar.style.maxHeight = `${Math.max(0, visibleBottom - visibleTop)}px`;
+      }
 
       const input = canvas.querySelector<HTMLTextAreaElement>('.react-flow__node textarea:focus');
       if (!input) {
@@ -925,6 +929,8 @@ export function useCanvasContextMenuState(params: {
 }
 
 export interface CanvasTopBannersProps {
+  dropTarget?: MindMapNode;
+  dropMode: DropMode;
   breadcrumbPath: MindMapNode[];
   onSetViewRootId: (id: string | null) => void;
   associatingFromId: string | null;
@@ -932,8 +938,10 @@ export interface CanvasTopBannersProps {
   onClearAssociationMode: () => void;
 }
 
-/** 画布顶部浮层条：分支聚焦面包屑 + 关联线创建提示 */
+/** 画布顶部浮层条：拖动层级提示、分支聚焦面包屑、关联线创建提示 */
 export const CanvasTopBanners: React.FC<CanvasTopBannersProps> = ({
+  dropTarget,
+  dropMode,
   breadcrumbPath,
   onSetViewRootId,
   associatingFromId,
@@ -943,14 +951,24 @@ export const CanvasTopBanners: React.FC<CanvasTopBannersProps> = ({
   const { t } = useTranslation('mindmap');
   return (
     <>
-      {breadcrumbPath.length > 1 && (
+      {dropTarget ? (
+        <div className="mm-drop-announcement" role="status">
+          <strong>
+            {dropMode === 'child'
+              ? t('canvas.dropChild')
+              : dropMode === 'sibling-before' ? t('canvas.dropBefore') : t('canvas.dropAfter')}
+          </strong>
+          <span className="truncate">{dropTarget.text || t('outline.untitled')}</span>
+        </div>
+      ) : breadcrumbPath.length > 1 && (
         <div className="mm-canvas-breadcrumb">
           <Tooltip>
             <TooltipTrigger asChild>
               <DsButton
                 variant="ghost"
+                size="icon"
                 onClick={() => onSetViewRootId(null)}
-                className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
+                className="rounded hover:bg-[var(--mm-bg-hover)]"
                 aria-label={t('outline.exitFocusMode')}
               >
                 <House size={14} />
@@ -965,11 +983,11 @@ export const CanvasTopBanners: React.FC<CanvasTopBannersProps> = ({
                 variant="ghost"
                 onClick={() => onSetViewRootId(node.id)}
                 className={cn(
-                  'px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] truncate max-w-[100px] [@media(pointer:coarse)]:!min-h-11',
+                  'px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] max-w-[100px]',
                   index === breadcrumbPath.length - 1 ? 'text-[var(--mm-text)] font-medium' : '',
                 )}
               >
-                {node.text || t('outline.untitled')}
+                <span className="truncate">{node.text || t('outline.untitled')}</span>
               </DsButton>
             </React.Fragment>
           ))}

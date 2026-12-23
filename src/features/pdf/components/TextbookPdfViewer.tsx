@@ -66,6 +66,8 @@ interface TextbookPdfViewerProps {
 // 重新导出 Bookmark 类型供外部使用
 export type { Bookmark };
 
+type ViewerCommands = Parameters<NonNullable<React.ComponentProps<typeof EnhancedPdfViewer>['onRegisterCommands']>>[0];
+
 export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
   file,
   filePath,
@@ -102,7 +104,7 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
 
   const [pageNumber, setPageNumber] = useState<number>(1);
 
-  const viewerCommandsRef = useRef<{ jumpToPage: (pageIndex: number) => void } | null>(null);
+  const viewerCommandsRef = useRef<ViewerCommands | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusRef = useRef<{
     path?: string;
@@ -211,14 +213,15 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
       viewerCommandsRef.current.jumpToPage(targetPage - 1);
       setPageNumber(targetPage);
       clearPendingFocus(request.requestId);
-      if (request.quote && rootRef.current) {
+      if (request.quote && targetPage === request.pageNumber && rootRef.current) {
         const root = rootRef.current;
         const quote = request.quote;
         const controller = new AbortController();
         quoteControllerRef.current = controller;
-        void import('../quoteFlash').then(({ flashQuoteOnPage }) =>
-          flashQuoteOnPage(root, targetPage, quote, 3000, controller.signal),
-        );
+        void import('../quoteFlash').then(async ({ flashQuoteOnPage }) => {
+          const found = await flashQuoteOnPage(root, targetPage, quote, 3000, controller.signal);
+          if (found && !controller.signal.aborted) viewerCommandsRef.current?.markQuoteLocated?.(targetPage);
+        });
       }
     } catch (err: unknown) {
       console.error('[TextbookPdfViewer] jumpToPage 失败:', err);
@@ -273,7 +276,7 @@ export const TextbookPdfViewer: React.FC<TextbookPdfViewerProps> = ({
     setLoadedDocument({ source, pages });
   }, [source]);
 
-  const handleRegisterViewerCommands = useCallback((commands: { jumpToPage: (pageIndex: number) => void }) => {
+  const handleRegisterViewerCommands = useCallback((commands: ViewerCommands) => {
     viewerCommandsRef.current = commands;
     tryHandlePendingFocus();
   }, [tryHandlePendingFocus]);

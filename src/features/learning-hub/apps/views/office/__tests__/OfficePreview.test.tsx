@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import OfficePreview from '../OfficePreview';
 import { RichDocumentPreview } from '../../RichDocumentPreview';
@@ -10,7 +10,9 @@ vi.mock('@/i18n', () => ({ default: { t: (key: string) => key } }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock('../../DocxPreview', () => ({ default: () => <div>Word text</div> }));
 vi.mock('../../UnifiedPreviewToolbar', () => ({ UnifiedPreviewToolbar: () => null }));
-vi.mock('@/features/pdf/components/TextbookPdfViewer', () => ({ default: () => <div>PDF pages</div> }));
+vi.mock('@/features/pdf/components/TextbookPdfViewer', () => ({
+  default: ({ isActive }: { isActive?: boolean }) => <div data-active={isActive}>PDF pages</div>,
+}));
 vi.mock('../officeClient', () => ({
   OfficeClient: { open: vi.fn() }, convertOffice: vi.fn(), officeCapabilities: vi.fn(),
 }));
@@ -25,6 +27,15 @@ function preview(native: boolean, resourceId?: string) {
 afterEach(() => { cleanup(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
 describe('Office preview fallback', () => {
+  it('loads a visible unfocused document in a split pane', async () => {
+    vi.mocked(officeCapabilities).mockResolvedValue({ native: false, convert: true });
+    vi.mocked(convertOffice).mockResolvedValue({ base64: 'JVBERg==', pageCount: 1 });
+    render(<OfficePreview allowNative isActive={false} isVisible kind="docx" previewType="docx"
+      fileName="sample.docx" base64Content="AQID" showToolbar={false} zoomScale={1} fontScale={1}
+      onZoomChange={vi.fn()} onFontChange={vi.fn()} onZoomReset={vi.fn()} onFontReset={vi.fn()} lightweight={null} />);
+    expect(await screen.findByText('PDF pages')).toHaveAttribute('data-active', 'true');
+  });
+
   it('skips conversion when opening the original would drop its equations', async () => {
     vi.mocked(OfficeClient.open).mockRejectedValue(new Error('OFFICE_UNSUPPORTED_CONTENT'));
     preview(true, 'sample-slides');
@@ -66,6 +77,18 @@ describe('local WebUI Word preview', () => {
     expect(await screen.findByText('PDF pages')).toBeVisible();
     expect(convertOffice).toHaveBeenCalledWith('docx', 'AQID');
     expect(OfficeClient.open).not.toHaveBeenCalled();
+  });
+
+  it('warns about lost equations and opens the original Word view from the mobile PDF preview', async () => {
+    vi.mocked(convertOffice).mockResolvedValue({ base64: 'JVBERg==', pageCount: 1 });
+    openWord('mobile', true);
+    expect(await screen.findByText('PDF pages')).toBeVisible();
+    expect(screen.getByText('officeSelection.convertedHint')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'officeEditor.lightweight' }));
+    expect(await screen.findByText('Word text')).toBeVisible();
+    expect(screen.queryByText('PDF pages')).toBeNull();
+    expect(OfficeClient.open).not.toHaveBeenCalled();
+    expect(convertOffice).toHaveBeenCalledOnce();
   });
 
   it('uses the mobile reader when conversion is unavailable', async () => {

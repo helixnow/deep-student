@@ -19,7 +19,7 @@ type Phase =
   | { kind: 'occupied' }
   | { kind: 'error'; message: string };
 
-/** 跨题目集的到期错题复习：挂在应用根部，经典壳 / 学习桌面 / 手机端共用。 */
+/** 跨题目集的到期题库复习：挂在应用根部，经典壳 / 学习桌面 / 手机端共用。 */
 export const DueMistakesReviewOverlay: React.FC = () => {
   const { t } = useTranslation(['review', 'common']);
   const { isSmallScreen } = useBreakpoint();
@@ -121,8 +121,8 @@ export const DueMistakesReviewOverlay: React.FC = () => {
     [close, phase.kind],
   );
 
-  const title = t('review:dueAll.title', { defaultValue: '错题复习' });
-  const baseSubtitle = t('review:dueAll.subtitle', { defaultValue: '所有题目集里今天到期的错题' });
+  const title = t('review:dueAll.title', { defaultValue: '题库复习' });
+  const baseSubtitle = t('review:dueAll.subtitle', { defaultValue: '所有题目集里今天到期的题目' });
   const subtitle =
     phase.kind === 'ready' && phase.missing > 0
       ? phase.failed
@@ -225,7 +225,7 @@ export const DueMistakesReviewOverlay: React.FC = () => {
               <>
                 <CircleNotch size={24} className="motion-safe:animate-spin text-muted-foreground" aria-hidden="true" />
                 <p role="status" className="text-sm text-muted-foreground">
-                  {t('review:dueAll.loading', { defaultValue: '正在准备到期错题…' })}
+                  {t('review:dueAll.loading', { defaultValue: '正在准备到期题目…' })}
                 </p>
               </>
             )}
@@ -237,10 +237,10 @@ export const DueMistakesReviewOverlay: React.FC = () => {
               <>
                 <CheckCircle size={28} weight="duotone" className="text-success" aria-hidden="true" />
                 <p role="status" className="text-sm font-medium text-foreground">
-                  {t('review:dueAll.empty', { defaultValue: '今天没有到期的错题' })}
+                  {t('review:dueAll.empty', { defaultValue: '今天没有到期的题目' })}
                 </p>
                 <p className="max-w-sm text-xs text-muted-foreground">
-                  {t('review:dueAll.emptyHint', { defaultValue: '做题答错的题会自动加入复习计划，到期后出现在这里。' })}
+                  {t('review:dueAll.emptyHint', { defaultValue: '这里显示各题目集里到期的复习计划，包括自动加入的错题。' })}
                 </p>
               </>
             )}
@@ -248,7 +248,7 @@ export const DueMistakesReviewOverlay: React.FC = () => {
               <>
                 <WarningCircle size={28} className="text-warning" aria-hidden="true" />
                 <p role="alert" className="text-sm font-medium text-foreground">
-                  {t('review:dueAll.loadFailed', { defaultValue: '加载到期错题失败' })}
+                  {t('review:dueAll.loadFailed', { defaultValue: '加载到期题目失败' })}
                 </p>
                 <details className="w-full max-w-sm text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   <summary className="cursor-pointer py-2">{t('review:dueAll.details')}</summary>

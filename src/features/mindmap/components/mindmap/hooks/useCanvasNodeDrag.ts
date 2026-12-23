@@ -8,6 +8,7 @@ import {
   resolveDropTarget,
   dropOrientationForDirection,
   buildDropSpatialGrid,
+  findChildDropAtPointer,
   queryDropSpatialGrid,
   DROP_TARGET_RADIUS,
   DROP_GRID_CELL_SIZE,
@@ -358,7 +359,7 @@ export function resolveNodeDragClassName(params: {
     return { className, isSubtreeOfDragged };
   }
   if (isBeingDragged || isSubtreeOfDragged) {
-    return { className: 'mm-dragging', isSubtreeOfDragged };
+    return { className: isSubtreeOfDragged ? 'mm-dragging mm-drag-descendant' : 'mm-dragging', isSubtreeOfDragged };
   }
   return { className: undefined, isSubtreeOfDragged };
 }
@@ -519,6 +520,8 @@ export function enrichCanvasNodes({
     const selected = selectionSet ? selectionSet.has(node.id) : node.id === focusedNodeId;
     // 普通节点继承画布的 nodesDraggable，根和正跟随父级移动的子树始终锁定。
     const draggable = node.id === rootId || isSubtreeOfDragged ? false : undefined;
+    // React Flow 为选中节点的内联层级加 1000，放置目标须显示在拖动预览上方。
+    const zIndex = node.id === dropTargetId ? 1001 : node.zIndex;
     const className = classes.length > 0 ? classes.join(' ') : undefined;
 
     const rawMeasured = measuredById?.get(node.id) ?? node.measured;
@@ -559,6 +562,7 @@ export function enrichCanvasNodes({
       prevNode.data === data &&
       prevNode.selected === selected &&
       prevNode.draggable === draggable &&
+      prevNode.zIndex === zIndex &&
       prevNode.className === className &&
       prevNode.style === node.style &&
       prevNode.measured === resolvedMeasured &&
@@ -574,6 +578,7 @@ export function enrichCanvasNodes({
       data,
       selected,
       draggable,
+      zIndex,
       className,
     };
   });
@@ -681,7 +686,13 @@ export function useCanvasNodeDrag({
 
       let candidates: DropCandidate[];
       const grid = spatialGridRef.current;
-      if (grid) {
+      const grab = dragCorrectionRef.current;
+      const direct = grid && grab && findChildDropAtPointer(
+        grid, dragPos.x + grab.grabX, dragPos.y + grab.grabY, dropOrientationRef.current,
+      );
+      if (direct) {
+        candidates = [direct];
+      } else if (grid) {
         candidates = queryDropSpatialGrid(grid, dragCenterX, dragCenterY, DROP_TARGET_RADIUS);
       } else {
         const allNodes = getNodes();
@@ -703,7 +714,7 @@ export function useCanvasNodeDrag({
         }
       }
 
-      const resolved = resolveDropTarget({
+      const resolved = direct ? { targetId: direct.id, mode: 'child' as const } : resolveDropTarget({
         dragCenterX,
         dragCenterY,
         candidates,
@@ -1130,13 +1141,16 @@ export function useCanvasNodeDrag({
     [root, getNodes, moveNodes, resetDragState, evaluateDropForNode, applyPreferredSidePatch, screenToFlowPosition],
   );
 
-  // 邻近落点的吸附范围较大。仅当拖动中心确实进入目标卡片时，才暂停边缘平移。
+  // 邻近吸附时继续平移，指针或拖动中心进入目标卡片时才暂停。
   // 复用已提交的拖动位置和起拖时建立的网格，不新增指针监听或每帧状态更新。
   const position = dragNodeIdRef.current && dragPositionOverride[dragNodeIdRef.current];
   const target = dropTargetId && spatialGridRef.current?.byId.get(dropTargetId);
-  const isOverDropTarget = !!(position && target &&
-    Math.abs(position.x + dragNodeSizeRef.current.width / 2 - target.x - target.width / 2) <= target.width / 2 &&
-    Math.abs(position.y + dragNodeSizeRef.current.height / 2 - target.y - target.height / 2) <= target.height / 2);
+  const grab = dragCorrectionRef.current;
+  const overTarget = (dx: number, dy: number) => !!(position && target &&
+    Math.abs(position.x + dx - target.x - target.width / 2) <= target.width / 2 &&
+    Math.abs(position.y + dy - target.y - target.height / 2) <= target.height / 2);
+  const isOverDropTarget = overTarget(dragNodeSizeRef.current.width / 2, dragNodeSizeRef.current.height / 2) ||
+    !!(grab && overTarget(grab.grabX, grab.grabY));
   return {
     isDragging,
     dropTargetId,

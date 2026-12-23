@@ -40,6 +40,7 @@ import {
   useCanvasEditAutoZoom,
   useCanvasSpotlightCamera,
   CanvasBottomControls,
+  CanvasTopBanners,
 } from '../CanvasBottomControls';
 import { darkTheme, defaultTheme } from '../../../styles/themes';
 import { readFileSync } from 'node:fs';
@@ -196,6 +197,21 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
   });
 
   describe('2. Drag child drop appends to end (useCanvasNodeDrag)', () => {
+    it('announces the target and distinguishes reparenting from sibling reordering outside the zoom layer', () => {
+      const props = {
+        dropTarget: createSampleTree().children[0],
+        breadcrumbPath: [], associatingFromId: null, isCoarsePointer: false,
+        onSetViewRootId: vi.fn(), onClearAssociationMode: vi.fn(),
+      };
+      const { getByRole, rerender } = render(<CanvasTopBanners {...props} dropMode="child" />);
+      expect(getByRole('status')).toHaveTextContent('canvas.dropChild');
+      expect(getByRole('status')).toHaveTextContent('Branch 1');
+      rerender(<CanvasTopBanners {...props} dropMode="sibling-before" />);
+      expect(getByRole('status')).toHaveTextContent('canvas.dropBefore');
+      rerender(<CanvasTopBanners {...props} dropMode="sibling-after" />);
+      expect(getByRole('status')).toHaveTextContent('canvas.dropAfter');
+    });
+
     it('resolves child append index to target.children.length', () => {
       const root = createSampleTree();
       expect(resolveChildAppendIndex(root, 'b1')).toBe(2);
@@ -333,6 +349,27 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
       expect(lightMap.get('b1-1')).toBe(COLORFUL_LIGHT_PALETTE[0]);
       expect(darkMap.get('b1')).toBe(COLORFUL_DARK_PALETTE[0]);
       expect(darkMap.get('b1')).not.toBe(lightMap.get('b1'));
+    });
+
+    it('raises the drop target above a selected drag preview and restores its layout layer on leave', () => {
+      const { nodes } = createSampleFlowGraph();
+      const target = nodes.find(node => node.id === 'b2')!;
+      target.zIndex = 7;
+      const base: Parameters<typeof enrichCanvasNodes>[0] = {
+        layoutNodes: nodes, rootId: 'root', focusedNodeId: 'b1', selection: ['b1'],
+        agentEnteringIds: new Set(), agentExitingIds: new Set(), agentUpdatedIds: new Set(),
+        isDragging: true, dragNodeId: 'b1', dragSubtreeOffsets: {},
+        dropTargetId: target.id, dropMode: 'child', dropOrientation: 'vertical',
+        excerptNodeTargetId: null, excerptNodeTargetMerge: false, spotlightActiveIds: null,
+        branchIndexById: new Map(), showMasteryOverlay: false, openNodeContextMenu: vi.fn(),
+        dataCache: new WeakMap(),
+      };
+      const hovering = enrichCanvasNodes(base);
+      const prevNodesById = new Map(hovering.map(node => [node.id, node]));
+      expect(prevNodesById.get(target.id)?.zIndex).toBeGreaterThan(1000);
+      const leaving = enrichCanvasNodes({ ...base, dropTargetId: null, prevNodesById });
+      expect(leaving.find(node => node.id === target.id)?.zIndex).toBe(7);
+      expect(leaving[0]).toBe(hovering[0]);
     });
 
     it('injects branchIndex and FSRS masteryStatus into nodes while preserving React.memo cache stability', () => {

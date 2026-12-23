@@ -269,12 +269,13 @@ interface SettlementAttempt {
 
 type PlayerPhase =
   | { kind: 'blocked'; attempt: SettlementAttempt }
+  | { kind: 'outdated'; checkpoint: PersistedSprintCheckpoint }
   | { kind: 'loading' }
   | { kind: 'error'; message: string; settlementRetry?: SettlementAttempt }
   | { kind: 'empty'; plan: SprintCompoundPlan }
   | { kind: 'active'; plan: SprintCompoundPlan }
   | { kind: 'settling'; plan: SprintCompoundPlan }
-  | { kind: 'settled'; plan: SprintCompoundPlan; settlement: SprintSessionSettlement };
+  | { kind: 'settled'; plan: SprintCompoundPlan; completedRecords: SprintCompletedItemRecord[]; settlement: SprintSessionSettlement };
 
 // When replacing an interrupted plan, the new launcher's deck and date belong
 // to the next sprint. Keep both the first request and its retry on the old scope.
@@ -557,7 +558,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
           loadNext();
           return;
         }
-        setPhase({ kind: 'settled', plan, settlement: settled });
+        setPhase({ kind: 'settled', plan, completedRecords, settlement: settled });
         onSettled?.(settled);
       } catch (error) {
         if (sessionSeq === sessionSeqRef.current) {
@@ -608,7 +609,13 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
 
     if (savedCheckpoint && sameRound && !savedCheckpoint.settlementPending
       && savedCheckpoint.cursor < savedCheckpoint.queue.length) {
-      restoreCheckpointSession(savedCheckpoint);
+      // Never attach today's revision to a prompt saved before revisions existed.
+      // Finish the old ratings first, then fetch an independently graded round.
+      const missingRevisions = savedCheckpoint.queue.slice(savedCheckpoint.cursor).some(({ item }) =>
+        item.kind === 'mistake_question' && (!item.originalUpdatedAt || item.planUpdatedAt === undefined
+          || (item.isVariant && !item.variantUpdatedAt)));
+      if (missingRevisions) setPhase({ kind: 'outdated', checkpoint: savedCheckpoint });
+      else restoreCheckpointSession(savedCheckpoint);
     } else if (savedCheckpoint?.completedRecords.length) {
       setPhase({ kind: 'loading' });
       // Skip a discarded mount (including Strict Mode's first effect).
@@ -1003,6 +1010,14 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       const record: SprintCompletedItemRecord = {
         sprintItemId: currentItem.sprintItemId,
         kind: currentItem.kind,
+        ...(currentItem.kind === 'mistake_question'
+          ? {
+              choiceAnswer: [...selectedOptionKeys].sort().join('') || null,
+              originalUpdatedAt: currentItem.originalUpdatedAt,
+              variantUpdatedAt: currentItem.variantUpdatedAt,
+              planUpdatedAt: currentItem.planUpdatedAt,
+            }
+          : {}),
         rating,
         passed,
         elapsedMs,
@@ -1501,7 +1516,8 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                       data-testid="sprint-requeued-badge"
                       className="rounded bg-warning/10 px-1.5 py-0.5 text-2xs font-medium text-warning"
                     >
-                      {t('examSprint.player.requeuedBadge')}
+                      {t(currentItem.kind === 'mistake_question'
+                        ? 'examSprint.player.questionRetry' : 'examSprint.player.requeuedBadge')}
                     </span>
                   ) : null}
 
@@ -1577,6 +1593,25 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
                 : t('examSprint.player.loading')}
             </p>
           </div>
+        ) : phase.kind === 'outdated' ? (
+          <div className="mx-auto flex h-full min-h-[260px] max-w-md flex-col items-center justify-center gap-3 text-center">
+            <WarningCircle size={26} className="text-warning" aria-hidden="true" />
+            <p className="text-sm text-foreground">{t('examSprint.player.outdatedCheckpoint')}</p>
+            <DsButton
+              type="button"
+              variant="primary"
+              onClick={() => {
+                const loadNext = () => setReloadNonce((n) => n + 1);
+                if (phase.checkpoint.completedRecords.length) {
+                  void runSettlement({ input: phase.checkpoint, loadNext });
+                } else if (removeCheckpoint(phase.checkpoint.planSessionId)) {
+                  loadNext();
+                }
+              }}
+            >
+              {t('examSprint.player.restart')}
+            </DsButton>
+          </div>
         ) : phase.kind === 'error' ? (
           <div className="mx-auto flex h-full min-h-[260px] max-w-md flex-col items-center justify-center gap-3 text-center">
             <WarningCircle size={26} className="text-warning" aria-hidden="true" />
@@ -1647,6 +1682,7 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
         ) : phase.kind === 'settled' ? (
           <SprintSettlementScreen
             settlement={phase.settlement}
+            round={phase}
             deferredBacklogCount={phase.plan.deferredBacklogCount}
             onFinish={onClose}
             onExtraSprint={(minutes) => {

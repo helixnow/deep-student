@@ -608,6 +608,27 @@ describe('Outline View: touch reading and editing', () => {
     expect(store.getState().document.root.children).toHaveLength(3);
   });
 
+  it('appends to a touch note by default and keeps the note active when moving the caret', () => {
+    const doc = makeRichHierarchyDoc();
+    const original = '对角化要求 $P$ 可逆';
+    doc.root.children[0].note = original;
+    const store = mountStore(doc);
+    const { container } = renderTouchOutline(store);
+    const row = container.querySelector('[data-node-id="ch_1"]')!;
+    fireEvent.click(row.querySelector('.node-note')!);
+    const note = row.querySelector<HTMLTextAreaElement>('.node-note-input')!;
+    expect(note).toHaveFocus();
+    expect(note.selectionStart).toBe(original.length);
+    note.setSelectionRange(3, 3);
+    fireEvent.click(note);
+    expect(note).toHaveFocus();
+    expect(note.selectionStart).toBe(3);
+    expect(row.querySelector('textarea[data-mm-outline-input]')).toBeNull();
+    fireEvent.change(note, { target: { value: original + '。' } });
+    act(() => note.blur());
+    expect(store.getState().document.root.children[0].note).toBe(original + '。');
+  });
+
   it.each(['Escape', 'ArrowUp', 'Backspace'])('returns from a touch note to its title on %s', (key) => {
     const doc = makeRichHierarchyDoc();
     doc.root.children[0].note = '备注';

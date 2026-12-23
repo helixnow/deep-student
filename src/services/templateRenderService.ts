@@ -6,6 +6,7 @@ import {
   type AnkiSpecialFields,
   type TemplateRenderResult,
 } from './ankiTemplateEngine';
+import { namedCardSides, resolveTemplateFieldKey } from '@/utils/templateFieldNames';
 import { humanizeCitationMarkers } from '@/components/anki/utils/cardCitations';
 
 /** renderCard 可接受的宽松卡片形态（历史上大量调用方传入非标准卡片对象） */
@@ -80,8 +81,7 @@ export class TemplateRenderService {
     options: RenderCardOptions = {}
   ): DetailedCardRenderResult {
     // 构建渲染数据
-    const renderData = this.prepareRenderData(card);
-    const normalizedData = this.humanizeCitations(this.applyTemplateFieldAliases(renderData, template));
+    const normalizedData = this.humanizeCitations(this.prepareRenderData(card, template));
     this.emitTemplateMismatchDebug(card, template, normalizedData);
 
     const special: AnkiSpecialFields = {
@@ -148,156 +148,50 @@ export class TemplateRenderService {
    * 准备渲染数据
    * 将 extra_fields 中的 JSON 字符串解析为对象
    */
-  private static prepareRenderData(card: RenderableCard): Record<string, any> {
-    const source = card as Record<string, any>;
-    const renderData: Record<string, any> = {
-      ...source,
-      // 保留基础字段
-      Front: source.front || '',
-      Back: source.back || '',
-      Tags: source.tags || [],
-      Text: source.text || ''
-    };
-
-    // 字段名转换逻辑：确保所有蛇形命名(snake_case)都能正确转换为大驼峰(PascalCase)
-    const toPascalCase = (str: string) => {
-        const normalized = str.trim();
-        const optionMatch = normalized.match(/^option([a-z])$/i);
-        if (optionMatch) {
-          return `Option${optionMatch[1].toUpperCase()}`;
+  private static prepareRenderData(card: RenderableCard, template: CustomAnkiTemplate): Record<string, unknown> {
+    const source = card as Record<string, unknown>;
+    const fields: Record<string, unknown> = { ...card.fields, ...card.extra_fields };
+    for (const [key, value] of Object.entries(fields)) {
+      if (typeof value === 'string' && (value.startsWith('[') || value.startsWith('{'))) {
+        try {
+          fields[key] = JSON.parse(value);
+        } catch {
+          // Cloze syntax and other plain text can also start with a brace.
         }
-        return normalized.replace(/(^|_|\s)([a-z])/g, (_match, _separator, char) => char.toUpperCase());
-    };
-
-    // 处理 extra_fields（独立 Anki 模块使用）
-    if (source.extra_fields) {
-        Object.entries(source.extra_fields).forEach(([key, value]) => {
-            const pascalKey = toPascalCase(key);
-            try {
-                // 尝试解析 JSON
-                if (typeof value === 'string' && (value.startsWith('[') || value.startsWith('{'))) {
-                    const parsed = JSON.parse(value);
-                    // 保留原始键名（例如 optiona），兼容模板里的小写占位符
-                    renderData[key] = parsed;
-                    renderData[pascalKey] = parsed;
-                } else {
-                    // 保留原始键名（例如 optiona），兼容模板里的小写占位符
-                    renderData[key] = value;
-                    renderData[pascalKey] = value;
-                }
-            } catch {
-                // 解析失败，保持原值
-                renderData[key] = value;
-                renderData[pascalKey] = value;
-            }
-        });
-    }
-
-    // 🔧 处理 fields（chat-anki 管线使用）
-    if (source.fields && typeof source.fields === 'object') {
-        Object.entries(source.fields).forEach(([key, value]) => {
-            const pascalKey = toPascalCase(key);
-            // 先写入原始键名，保证模板 {{optiona}} / {{question}} 能命中
-            if (!(key in renderData) || !renderData[key]) {
-                renderData[key] = value;
-            }
-            // 只有当字段还未被设置时才添加（避免覆盖已有数据）
-            if (!(pascalKey in renderData) || !renderData[pascalKey]) {
-                try {
-                    // 尝试解析 JSON
-                    if (typeof value === 'string' && (value.startsWith('[') || value.startsWith('{'))) {
-                        const parsed = JSON.parse(value);
-                        renderData[pascalKey] = parsed;
-                    } else {
-                        renderData[pascalKey] = value;
-                    }
-                } catch {
-                    // 解析失败，保持原值
-                    renderData[pascalKey] = value;
-                }
-            }
-        });
-    }
-
-    // 处理其他可能的字段格式
-    Object.keys(source).forEach(key => {
-        if (!['id', 'created_at', 'updated_at', 'extra_fields'].includes(key)) {
-            const pascalKey = toPascalCase(key);
-            // 如果字段还没有被处理，添加到渲染数据中
-            if (!(pascalKey in renderData)) {
-                renderData[pascalKey] = source[key];
-            }
-        }
-    });
-
-    // 确保大写字段名存在（模板中使用的是大写）
-    if (!renderData.Tips && renderData.tips) {
-      renderData.Tips = renderData.tips;
-    }
-    if (!renderData.CommonMistakes && renderData.commonmistakes) {
-      renderData.CommonMistakes = renderData.commonmistakes;
-    }
-
-    return renderData;
-  }
-
-  private static applyTemplateFieldAliases(
-    renderData: Record<string, any>,
-    template: CustomAnkiTemplate,
-  ): Record<string, any> {
-    const next = { ...renderData };
-    const templateFields = Array.isArray(template.fields) ? template.fields : [];
-    const normalizedKeyMap = new Map<string, string>();
-    const normalizeKey = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, '');
-
-    Object.keys(next).forEach((key) => {
-      const normalized = normalizeKey(key);
-      if (!normalizedKeyMap.has(normalized)) {
-        normalizedKeyMap.set(normalized, key);
       }
-    });
+    }
 
-    const frontValue = next.front ?? next.Front;
-    const backValue = next.back ?? next.Back;
+    // Only note content is eligible for aliases. Record IDs and scheduling
+    // attributes must not populate a missing template field such as "ID".
+    const content: Record<string, unknown> = {
+      Front: source.front ?? source.Front ?? '',
+      Back: source.back ?? source.Back ?? '',
+      Tags: source.tags ?? source.Tags ?? [],
+      Text: source.text ?? source.Text ?? '',
+    };
+    const data: Record<string, unknown> = { ...content, ...fields };
 
-    for (const field of templateFields) {
+    const declared = Array.isArray(template.fields) ? template.fields : [];
+    // Old notes may only contain core front/back. Recover only a primary
+    // question/answer, never a supplemental hint such as Explanation.
+    const { question, answer } = namedCardSides(declared);
+    for (const field of declared) {
       if (!field) continue;
-      const lower = field.toLowerCase();
-      const normalizedField = normalizeKey(field);
-      const canonical = next[field];
-      const lowerValue = next[lower];
-      const hasCanonical =
-        canonical !== undefined && canonical !== null && String(canonical).trim() !== '';
-      const hasLower =
-        lowerValue !== undefined && lowerValue !== null && String(lowerValue).trim() !== '';
-      if (!hasCanonical && hasLower) {
-        // Mustache placeholders are case-sensitive; copy lowercase key to canonical field key.
-        next[field] = lowerValue;
+      // Resolve against original keys before creating aliases. Keep ambiguous
+      // and absent fields blank so Mustache cannot borrow a sibling or metadata.
+      const key = resolveTemplateFieldKey(fields, field, declared);
+      if (key !== undefined) {
+        data[field] = key === null ? '' : fields[key];
         continue;
       }
-      if (!hasCanonical) {
-        const sourceKey = normalizedKeyMap.get(normalizedField);
-        if (sourceKey && sourceKey in next) {
-          next[field] = next[sourceKey];
-          next[lower] = next[sourceKey];
-          continue;
-        }
-      }
-      if (hasCanonical) continue;
-
-      if ((lower === 'question' || lower === 'word' || lower === 'name') && frontValue) {
-        next[field] = frontValue;
-        next[lower] = frontValue;
-      } else if (
-        ['back', 'explanation', 'definition', 'desc', 'expl', 'backdetail', 'answer'].includes(lower) &&
-        backValue
-      ) {
-        next[field] = backValue;
-        next[lower] = backValue;
-      }
+      if (Object.hasOwn(data, field)) continue;
+      const direct = resolveTemplateFieldKey(content, field, declared);
+      if (direct !== undefined) data[field] = direct === null ? '' : content[direct];
+      else if (field === question) data[field] = data.Front;
+      else if (field === answer) data[field] = data.Back;
+      else data[field] = '';
     }
-
-    return next;
+    return data;
   }
 
   private static emitTemplateMismatchDebug(

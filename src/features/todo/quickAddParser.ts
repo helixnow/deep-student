@@ -254,6 +254,19 @@ interface Span {
   end: number;
 }
 
+/** 按解析结果的原文顺序剥离 token。仅整理切口空白，保留正文中用户输入的间距。 */
+export function stripQuickAddTokens(input: string, sortedTokens: readonly Span[]): string {
+  let cursor = 0;
+  const parts: string[] = [];
+  for (const { start, end } of sortedTokens) {
+    if (start > cursor) parts.push(input.slice(cursor, start).trim());
+    // 时间可能横跨已识别的标签（如「3点 #tag 半」），不能退回已剔除的区间。
+    cursor = Math.max(cursor, end);
+  }
+  parts.push(input.slice(cursor).trim());
+  return parts.filter(Boolean).join(' ');
+}
+
 /** 把 [start, end) 区间替换为等长空格（后续匹配不会再命中，位置不漂移） */
 function maskSpan(text: string, span: Span): string {
   return text.slice(0, span.start) + ' '.repeat(span.end - span.start) + text.slice(span.end);
@@ -1041,7 +1054,7 @@ function matchDuration(text: string): DurationMatch | null {
 // 主入口
 // ============================================================================
 
-export function parseQuickAddInput(input: string, now: Date = new Date()): QuickAddParseResult {
+export function parseQuickAddInput(input: string, now: Date = new Date(), literalDuration?: string): QuickAddParseResult {
   // 归一副本用于匹配；token 文本从原始输入按同一偏移切片（1:1 映射位置对齐）
   let work = normalizeFullWidth(input);
 
@@ -1055,12 +1068,10 @@ export function parseQuickAddInput(input: string, now: Date = new Date()): Quick
   let estimatedMinutes: number | undefined;
 
   const tokens: QuickAddToken[] = [];
-  const consumed: Span[] = [];
 
   const consume = (type: QuickAddTokenType, span: Span): string => {
     const text = input.slice(span.start, span.end);
     tokens.push({ type, text, start: span.start, end: span.end });
-    consumed.push(span);
     work = maskSpan(work, span);
     return text;
   };
@@ -1145,7 +1156,8 @@ export function parseQuickAddInput(input: string, now: Date = new Date()): Quick
   // 时长在时间之后匹配（「3点30分」已被时间吃掉，不会误认为 30 分钟时长）
   const durMatch = matchDuration(work);
   let durationToken: string | undefined;
-  if (durMatch) {
+  // 取消预估后，这段时长属于标题。仍让日期、重复和提醒走各自的解析流程。
+  if (durMatch && input.slice(durMatch.start, durMatch.end) !== literalDuration) {
     estimatedMinutes = durMatch.minutes;
     durationToken = consume('duration', durMatch);
   }
@@ -1168,29 +1180,9 @@ export function parseQuickAddInput(input: string, now: Date = new Date()): Quick
     reminder = reminderFromDue(dueDate ?? formatLocalDate(now), dueTime, remMatch?.minutes ?? 0);
   }
 
-  // 标题 = 原始输入剔除全部命中区间后清理空白。
-  // ★ 先合并重叠区间再裁剪：后匹配的 token 可经 \s* 跨过先前涂空的区域
-  // （如「3点 #tag 半」的时间区间包住已消费的标签区间）；重叠区间若按
-  // 原始偏移独立裁剪，后一次裁剪会错位吃掉标题字符
-  consumed.sort((a, b) => a.start - b.start);
-  const mergedSpans: Span[] = [];
-  for (const span of consumed) {
-    const last = mergedSpans[mergedSpans.length - 1];
-    if (last && span.start <= last.end) {
-      last.end = Math.max(last.end, span.end);
-    } else {
-      mergedSpans.push({ ...span });
-    }
-  }
-  let title = input;
-  for (let i = mergedSpans.length - 1; i >= 0; i--) {
-    const span = mergedSpans[i];
-    title = title.slice(0, span.start) + ' ' + title.slice(span.end);
-  }
-  title = title.replace(/\s{2,}/g, ' ').trim();
-  if (remMatch?.minutes !== undefined) title = title.replace(/[，,]$/, '').trimEnd();
-
   tokens.sort((a, b) => a.start - b.start);
+  let title = stripQuickAddTokens(input, tokens);
+  if (remMatch?.minutes !== undefined) title = title.replace(/[，,]$/, '').trimEnd();
 
   return {
     title,

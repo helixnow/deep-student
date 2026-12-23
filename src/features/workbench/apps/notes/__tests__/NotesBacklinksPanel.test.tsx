@@ -52,7 +52,7 @@ import {
   registerContentDirtyChecker,
 } from '../../content/contentDirtyRegistry';
 
-/** 每次完整加载的 search 次数：2 目标 × 9 变体 + 2 路径 + 扩展名 + note:// + 未链接提及标题查询 */
+/** 每次完整加载的 search 次数：2 目标 × 9 变体 + 2 路径 + 扩展名 + 笔记 ID + 未链接提及标题查询 */
 const SEARCHES_PER_LOAD = 23;
 
 const notes: DstuNode[] = [
@@ -741,6 +741,54 @@ describe('NotesBacklinksPanel', () => {
       noteId: 'note_beta',
       query: 'Alpha alias',
     }));
+  });
+
+  it('uses a single ID lookup for block and mention backlinks, and sends the block anchor on open', async () => {
+    search.mockImplementation(async (query: string) => ({
+      ok: true, value: query === 'note_alpha' ? [notes[1], notes[2]] : [],
+    }));
+    const content: Record<string, string> = {
+      [notes[0].path]: '[来源](ds-block://note/note_beta#blk_other)',
+      [notes[1].path]: '参考 [数据](ds-block://note/note_alpha#blk_here)',
+      [notes[2].path]: '[提及](note://note_alpha)',
+    };
+    getContent.mockImplementation(async (path: string) => ({ ok: true, value: content[path] }));
+    const { onOpenResource } = renderPanel();
+    const incoming = await screen.findByRole('region', { name: /反向链接/ });
+    expect(within(incoming).getByText('数据', { selector: 'mark' })).toBeVisible();
+    expect(within(incoming).getByText('提及', { selector: 'mark' })).toBeVisible();
+    fireEvent.click(within(incoming).getByText('数据', { selector: 'mark' }));
+    await waitFor(() => expect(onOpenResource).toHaveBeenCalledWith(notes[1]));
+    onOpenResource.mockClear();
+    const outgoing = screen.getByRole('region', { name: /出链/ });
+    expect(outgoing.textContent).not.toContain('blk_other');
+    fireEvent.click(within(outgoing).getByRole('button', { name: '打开 Beta' }));
+    await waitFor(() => expect(onOpenResource).toHaveBeenCalledWith(notes[1]));
+    expect(publishNotesHeadingTarget).toHaveBeenCalledWith({ noteId: 'note_beta', heading: '^blk_other' });
+  });
+
+  it('lets the live editor resolve a moved outbound block before opening its former note', async () => {
+    getContent.mockImplementation(async (path: string) => ({
+      ok: true, value: path === notes[0].path ? '[来源](ds-block://note/note_beta#blk_other)' : '',
+    }));
+    const { installBlockLinkBridge } = await import('@/components/crepe/plugins/blockIdentity/links');
+    const focusBlock = vi.fn(() => true);
+    const openNote = vi.fn(async () => ({ focusBlock }));
+    const dispose = installBlockLinkBridge({
+      resolveTarget: async target => ({ ...target, noteId: 'note_moved' }),
+      openNote, onMissing: vi.fn(), onError: vi.fn(),
+    });
+    try {
+      const { onOpenResource } = renderPanel();
+      const outgoing = await screen.findByRole('region', { name: /出链/ });
+      fireEvent.click(await within(outgoing).findByRole('button', { name: '打开 Beta' }));
+      await waitFor(() => expect(focusBlock).toHaveBeenCalledWith('blk_other'));
+      expect(openNote).toHaveBeenCalledWith('note_moved');
+      expect(onOpenResource).not.toHaveBeenCalled();
+      expect(publishNotesHeadingTarget).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
   });
 
   it('scrolls to the heading when opening an outgoing [[Note#Heading]] link', async () => {

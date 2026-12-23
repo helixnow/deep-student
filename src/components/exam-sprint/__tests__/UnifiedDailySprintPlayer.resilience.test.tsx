@@ -122,6 +122,8 @@ function buildResiliencePlan(): DailySprintPlan {
         examName: '电路分析期中卷',
         questionId: 'q_circuit_1',
         originalQuestionId: 'q_circuit_1',
+        originalUpdatedAt: 'circuit-v1',
+        planUpdatedAt: 'plan-circuit-v1',
         isVariant: false,
         variantBadgeReason: null,
         questionType: 'single_choice',
@@ -476,6 +478,10 @@ describe('UnifiedDailySprintPlayer resilience, mobile UX, rescue tools, images &
     expect(requests[0].completedItems.map(({ rating, passed }) => [rating, passed])).toEqual([[1, false], [3, true]]);
     expect(screen.getByTestId('settlement-first-pass-rate').textContent).toBe('0.0%');
     expect(screen.getByTestId('settlement-no-ai-pass')).toHaveTextContent('0 项');
+    fireEvent.click(screen.getByRole('button', { name: '回看本轮作答（1 题）' }));
+    expect(screen.getByText('未选择').closest('li')).toHaveTextContent(
+      /第 1 次.*未选择.*自评 重来.*第 2 次.*你的选择 B · 4V.*自评 良好.*参考答案 B · 4V/,
+    );
   });
 
   it('persists progress checkpoint to localStorage, auto-resumes after remount, and clears checkpoint after settlement', async () => {

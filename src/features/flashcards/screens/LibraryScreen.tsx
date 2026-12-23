@@ -36,7 +36,7 @@ import { AppMenu, AppMenuTrigger, AppMenuContent, AppMenuItem } from '@/componen
 import { AppSelect, type AppSelectOption } from '@/components/ui/app-menu';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
 import { useMobileLayoutSafe } from '@/components/layout/MobileLayoutContext';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry';
 import { cn } from '@/utils/cn';
 import { UiPresence } from '@/components/ui/UiPresence';
 import { ScrollArea } from '@/components/ui/shad/ScrollArea';
@@ -53,12 +53,14 @@ import { FSRS_LIBRARY_REFRESH_EVENT } from '../events';
 import {
   FLASHCARDS_LIBRARY_PAGE_SIZE,
   FLASHCARDS_LIBRARY_PAGE_SIZE_OPTIONS,
+  libraryListParams,
   useFlashcardsLibraryStore,
   type LibrarySortKey,
   type LibraryStatusFilter,
 } from '../store/libraryStore';
 import { useFsrsReviewStore } from '../store/fsrsReviewStore';
-import { acceptsManualCard, type ReviewEditTemplate } from '../reviewCardEditFields';
+import { acceptsManualCard, getTemplateEditFields, type ReviewEditTemplate } from '../reviewCardEditFields';
+import { hasMissingTemplateFields, TemplateFieldInputs } from '../components/TemplateFieldInputs';
 import { useLatestCardLookup } from '../hooks/useLatestCardLookup';
 import { LibraryCardRow } from '../library/LibraryCardRow';
 import { useFlashcardsMobileChrome } from '../useFlashcardsMobileChrome';
@@ -139,6 +141,7 @@ function importStudyLabel(t: Translate, count: number, starting: boolean): strin
 }
 
 export interface LibraryScreenProps {
+  isActive?: boolean;
   /** 从今日屏移动顶栏「+ 新建卡片」跳转过来时自动打开新建表单 */
   autoOpenComposer?: boolean;
   autoOpenComposerMode?: 'basic' | 'cloze' | 'occlusion';
@@ -152,6 +155,7 @@ interface LibrarySearchBarProps {
   searchLabel: string;
   searchButtonText: string;
   showSearchButton: boolean;
+  onPendingChange: (pending: boolean) => void;
   onSubmitSearch: (query: string, options?: { force?: boolean }) => Promise<boolean>;
 }
 
@@ -162,12 +166,17 @@ const LibrarySearchBar: React.FC<LibrarySearchBarProps> = React.memo(({
   searchLabel,
   searchButtonText,
   showSearchButton,
+  onPendingChange,
   onSubmitSearch,
 }) => {
   const [draftSearch, setDraftSearch] = useState(storeQuery);
   const [composing, setComposing] = useState(false);
   const prevStoreQueryRef = useRef(storeQuery);
   const userEditedRef = useRef(false);
+
+  useEffect(() => {
+    onPendingChange(composing || draftSearch.trim() !== storeQuery);
+  }, [composing, draftSearch, storeQuery, onPendingChange]);
 
   useEffect(() => {
     if (prevStoreQueryRef.current !== storeQuery) {
@@ -272,6 +281,7 @@ function countBatchMedia(cards: readonly AnkiLibraryCard[]): number {
 }
 
 export const LibraryScreen: React.FC<LibraryScreenProps> = ({
+  isActive = true,
   autoOpenComposer = false,
   autoOpenComposerMode,
   autoOpenOcclusionDetail,
@@ -344,6 +354,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
 
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [searchReset, setSearchReset] = useState(0);
+  const [searchPending, setSearchPending] = useState(false);
   const [lastAnchorId, setLastAnchorId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(
     () => peekPendingLibraryCardFocus()?.cardId ?? initialHydratedView?.expandedId ?? null,
@@ -381,6 +392,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   const [draftDeck, setDraftDeck] = useState<string | null>(null);
   const [draftTags, setDraftTags] = useState('');
   const [draftTemplateId, setDraftTemplateId] = useState<string | null>(null);
+  const [fieldsByTemplate, setFieldsByTemplate] = useState<Record<string, Record<string, string>>>({});
   const [composerSessionKey, setComposerSessionKey] = useState(0);
   const [customTemplates, setCustomTemplates] = useState<CustomAnkiTemplate[]>([]);
   const [preferredTemplateId, setPreferredTemplateId] = useState<string | null>(null);
@@ -631,6 +643,41 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   );
   const scheduledDueCount = useMemo(() => countDueCards(scheduledItems), [scheduledItems]);
 
+  // isDue 和筛选计数均来自同一次查询。在本页下一张卡到期时一起刷新，
+  // 隐藏期间保留原截止时间，回到前台时再补查。
+  const nextDueMs = useMemo(() => {
+    const now = Date.now();
+    let next = Infinity;
+    for (const card of scheduledItems) {
+      if (card.suspended || !card.state || card.isDue || card.dueMs == null) continue;
+      if (card.dueMs > now) next = Math.min(next, card.dueMs);
+    }
+    return next;
+  }, [scheduledItems]);
+  useEffect(() => {
+    if (!isActive || rowBusy || importing || searchPending || !Number.isFinite(nextDueMs)) return;
+    let timer: number | undefined;
+    const check = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
+      const remaining = nextDueMs - Date.now();
+      if (remaining > 0) {
+        // 浏览器单次定时上限约 24.8 天，远期卡到点前无需重新请求。
+        timer = window.setTimeout(check, Math.min(remaining, 0x7fffffff));
+      } else if (!useFlashcardsLibraryStore.getState().loading) {
+        void refresh();
+      }
+    };
+    check();
+    const unlisten = registerEventEntries([
+      { target: 'document', type: 'visibilitychange', listener: check },
+    ]);
+    return () => {
+      window.clearTimeout(timer);
+      unlisten();
+    };
+  }, [isActive, rowBusy, importing, searchPending, nextDueMs, refresh]);
+
   // 计数取服务端全集（statusCounts）；旧后端没有时退回本页计数
   const filterCounts = useMemo(() => {
     const counts = new Map<LibraryStatusFilter, number>();
@@ -677,6 +724,9 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     [customTemplates, draftMode],
   );
   const selectedTemplate = draftTemplates.find((tpl) => tpl.id === (draftTemplateId ?? preferredTemplateId));
+  const draftFields = selectedTemplate ? fieldsByTemplate[selectedTemplate.id] ?? {} : {};
+  const draftLayout = getTemplateEditFields({ front: '', back: '' }, selectedTemplate);
+  const missingFields = hasMissingTemplateFields(draftLayout.additional, draftFields);
   const templateSelectOptions = useMemo<AppSelectOption[]>(
     () => [
       {
@@ -968,6 +1018,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
   // ---------- 新建 / 导入 ----------
   const draftClozeInvalid = draftMode === 'cloze' && draftFront.trim().length > 0 && !hasValidCloze(draftFront);
   const draftValid = draftMode !== 'occlusion'
+    && !missingFields
     && draftFront.trim().length > 0
     && (draftMode === 'cloze' ? hasValidCloze(draftFront) : draftBack.trim().length > 0);
   const openComposerWithDefaultDeck = useCallback(() => {
@@ -1011,8 +1062,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     });
   }, [draftFront, translate]);
 
-  const handleSubmitDraft = useCallback(() => {
-    if (creating || submittingDraftRef.current || draftMode === 'occlusion') return;
+  const handleSubmitDraft = useCallback((addAnother = false) => {
+    if (creating || submittingDraftRef.current || draftMode === 'occlusion' || missingFields) return;
     const effectiveFront = draftFront || draftFrontRef.current?.value || '';
     const effectiveBack = draftBack || draftBackRef.current?.value || '';
     const effectiveValid = effectiveFront.trim().length > 0
@@ -1030,18 +1081,22 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       ...(selectedTemplate ? {
         templateId: selectedTemplate.id,
         template: selectedTemplate,
+        templateFields: fieldsByTemplate[selectedTemplate.id],
       } : {}),
     })
       .then((ok) => {
         if (!ok) return;
         setDraftFront('');
         setDraftBack('');
-        setDraftTags('');
-        setDraftDeck(null);
-        setDraftTemplateId(null);
-        setDraftMode('basic');
+        setFieldsByTemplate({});
+        if (!addAnother) {
+          setDraftTags('');
+          setDraftDeck(null);
+          setDraftTemplateId(null);
+          setDraftMode('basic');
+          setComposerOpen(false);
+        }
         setComposerSessionKey((seq) => seq + 1);
-        setComposerOpen(false);
         const partialError = useFlashcardsLibraryStore.getState().actionError;
         if (partialError) {
           showGlobalNotification('warning', partialError);
@@ -1052,7 +1107,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
       .finally(() => {
         submittingDraftRef.current = false;
       });
-  }, [creating, createCard, draftFront, draftBack, draftDeck, draftTags, selectedTemplate, draftMode, translate]);
+  }, [creating, createCard, draftFront, draftBack, draftDeck, draftTags, selectedTemplate, fieldsByTemplate, missingFields, draftMode, translate]);
 
   const preferDomApkgInput = !isTauriEnvironment() || isWebUiShell();
   const preferDomCsvInput = !isTauriEnvironment() || usesAndroidSaf() || isWebUiShell();
@@ -1401,13 +1456,18 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     }
   }, [importing, importPanelMode, runImportApkg, stageCsvPreviewFile]);
 
-  // 导出：有选中导出选中，否则导出整个卡片库
+  // Capture the applied filters and count together. A pending search still shows the old page.
+  const exportScope = useMemo(() => ({
+    params: libraryListParams({ query, statusFilter, deckFilter, sortKey, sortDir }),
+    total,
+  }), [query, statusFilter, deckFilter, sortKey, sortDir, total]);
   const [exporting, setExporting] = useState(false);
+  const exportDisabled = exporting || rowBusy || importing || searchPending || !!loadError || !visibleItems.length;
   const handleExportApkg = useCallback(async () => {
-    if (exporting) return;
+    if (exportDisabled) return;
     setExporting(true);
     try {
-      const outcome = await exportLibraryApkg(selectedCards, translate('library.export.deckName', { defaultValue: 'DeepStudent' }));
+      const outcome = await exportLibraryApkg(selectedCards, translate('library.export.deckName', { defaultValue: 'DeepStudent' }), exportScope);
       if (outcome.status === 'exported') {
         const count = translate('library.export.success', { count: outcome.count });
         if (outcome.missingMedia > 0) {
@@ -1432,17 +1492,19 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     } finally {
       setExporting(false);
     }
-  }, [exporting, selectedCards, translate]);
+  }, [exportDisabled, exportScope, selectedCards, translate]);
   const handleExportCsv = useCallback(async () => {
-    if (exporting) return;
+    if (exportDisabled) return;
     setExporting(true);
     try {
       const outcome = await exportLibraryCsv(selectedCards, {
         defaultDeck: translate('library.export.deckName'),
         fileName: 'flashcards.csv',
         title: translate('library.export.csvTitle'),
-      });
-      if (outcome.status === 'exported') {
+      }, exportScope);
+      if (outcome.status === 'download-requested') {
+        showGlobalNotification('info', translate('common:downloadRequested', { name: outcome.fileName }));
+      } else if (outcome.status === 'exported') {
         showGlobalNotification('success', translate('library.export.success', { count: outcome.count }));
       } else if (outcome.status === 'empty') {
         showGlobalNotification('info', translate('library.export.empty'));
@@ -1455,26 +1517,26 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
     } finally {
       setExporting(false);
     }
-  }, [exporting, selectedCards, translate]);
+  }, [exportDisabled, exportScope, selectedCards, translate]);
   const exportLabel = exporting
     ? translate('library.export.running', { defaultValue: 'Exporting…' })
     : selectedCards.length > 0
       ? translate('library.export.selected', { count: selectedCards.length, defaultValue: 'Export selected ({{count}})' })
-      : translate('library.export.apkg', { defaultValue: 'Export .apkg' });
+      : translate(isFiltered ? 'library.export.filtered' : 'library.export.apkg', { count: total });
   const exportCsvLabel = exporting
     ? translate('library.export.running')
     : selectedCards.length > 0
       ? translate('library.export.csvSelected', { count: selectedCards.length })
-      : translate('library.export.csv');
+      : translate(isFiltered ? 'library.export.csvFiltered' : 'library.export.csv', { count: total });
 
   const closeComposer = useCallback(() => {
     if (!creating && !occlusionSaveBridge.saving) {
-      if (!draftFront && !draftBack && !draftTags && draftDeck === (deckFilter ?? '')) {
+      if (!draftFront && !draftBack && !draftTags && !Object.keys(fieldsByTemplate).length && draftDeck === (deckFilter ?? '')) {
         setDraftDeck(null);
       }
       setComposerOpen(false);
     }
-  }, [creating, occlusionSaveBridge.saving, draftFront, draftBack, draftTags, draftDeck, deckFilter]);
+  }, [creating, occlusionSaveBridge.saving, draftFront, draftBack, draftTags, fieldsByTemplate, draftDeck, deckFilter]);
   const handleOpenOcclusionBuilder = useCallback(() => {
     const defaultDeckName = deckFilter && deckFilter !== DECK_FILTER_ALL ? deckFilter : undefined;
     setImportPanelMode(null);
@@ -1516,7 +1578,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             : 'library.create.save',
         )}
         disabled={isOcclusionDraft ? (!occlusionSaveBridge.canSave || occlusionSaveBridge.saving) : (!draftValid || creating)}
-        onClick={isOcclusionDraft ? occlusionSaveBridge.submit : handleSubmitDraft}
+        onClick={isOcclusionDraft ? occlusionSaveBridge.submit : () => handleSubmitDraft()}
       >
         <FloppyDisk size={20} />
       </DsButton>
@@ -1540,7 +1602,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         <AppMenuTrigger asChild>
           <DsButton variant="ghost" size="icon" className="!min-h-11 !min-w-11" aria-label={t('common:more')}><DotsThree size={22} /></DsButton>
         </AppMenuTrigger>
-        <AppMenuContent align="end" width={232}>
+        <AppMenuContent align="end" width={260}>
           {selecting ? <>
             <AppMenuItem icon={<Stack size={18} />} onClick={showMovePanel} disabled={rowBusy}>
               {t('library.moveToDeck')}
@@ -1565,8 +1627,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             <AppMenuItem icon={<UploadSimple size={18} />} disabled={importing} onClick={handleImportApkg} data-testid="fc-lib-import-apkg-mobile">{t(importing ? 'library.import.running' : 'library.import.apkg')}</AppMenuItem>
             <AppMenuItem icon={<UploadSimple size={18} />} disabled={importing} onClick={handleImportCsv} data-testid="fc-lib-import-csv-mobile">{t(importing ? 'library.import.running' : 'library.import.csv')}</AppMenuItem>
           </>}
-          <AppMenuItem icon={<DownloadSimple size={18} />} disabled={exporting} onClick={() => void handleExportApkg()} data-testid="fc-lib-export-apkg">{exportLabel}</AppMenuItem>
-          <AppMenuItem icon={<DownloadSimple size={18} />} disabled={exporting} onClick={() => void handleExportCsv()} data-testid="fc-lib-export-csv-mobile">{exportCsvLabel}</AppMenuItem>
+          <AppMenuItem icon={<DownloadSimple size={18} />} disabled={exportDisabled} onClick={() => void handleExportApkg()} data-testid="fc-lib-export-apkg">{exportLabel}</AppMenuItem>
+          <AppMenuItem icon={<DownloadSimple size={18} />} disabled={exportDisabled} onClick={() => void handleExportCsv()} data-testid="fc-lib-export-csv-mobile">{exportCsvLabel}</AppMenuItem>
           {selecting && <>
             <AppMenuItem icon={<X size={18} />} onClick={clearSelection}>
               {t('library.clearSelection')}
@@ -1584,7 +1646,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </AppMenuContent>
       </AppMenu>
     </>,
-  }, [t, composerOpen, isOcclusionDraft, listPending, totalLabel, closeComposer, backToToday, draftValid, creating, occlusionSaveBridge, handleSubmitDraft, openComposerWithDefaultDeck, handleOpenOcclusionBuilder, importing, handleImportApkg, handleImportCsv, exporting, handleExportApkg, handleExportCsv, exportLabel, exportCsvLabel, selectedCards, rowBusy, clearSelection, showMovePanel, bulkDeleteArmed, disarmBulkDelete]);
+  }, [t, composerOpen, isOcclusionDraft, listPending, totalLabel, closeComposer, backToToday, draftValid, creating, occlusionSaveBridge, handleSubmitDraft, openComposerWithDefaultDeck, handleOpenOcclusionBuilder, importing, handleImportApkg, handleImportCsv, exportDisabled, handleExportApkg, handleExportCsv, exportLabel, exportCsvLabel, selectedCards, rowBusy, clearSelection, showMovePanel, bulkDeleteArmed, disarmBulkDelete]);
 
   const actionErrorBanner = actionError ? (
     <div role="alert" className="wb-fc-banner flex items-center justify-between gap-3 text-destructive">
@@ -1713,10 +1775,27 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
         </div>
       ) : (
         <>
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium">
+            {t('library.create.templateLabel')}
+            <AppSelect
+              data-testid="fc-lib-create-template"
+              disabled={creating}
+              ariaLabel={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
+              value={selectedTemplate?.id ?? ''}
+              onValueChange={setDraftTemplateId}
+              options={templateSelectOptions}
+              size="default"
+              variant="outline"
+              width={240}
+              align="start"
+              rootClassName="min-w-0 max-w-full"
+              className="h-11 w-60 max-w-full border-border/60 text-sm font-normal"
+            />
+          </div>
           <label className="flex flex-col gap-2 text-sm font-medium">
             {draftMode === 'cloze'
               ? translate('library.create.clozeTextLabel', { defaultValue: 'Cloze text (with {{c1::...}})' })
-              : t('library.create.frontLabel')}
+              : draftLayout.front === 'Front' ? t('library.create.frontLabel') : draftLayout.front}
             <textarea
               ref={draftFrontRef}
               data-testid="fc-lib-create-front"
@@ -1740,7 +1819,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           <label className="flex flex-col gap-2 text-sm font-medium">
             {draftMode === 'cloze'
               ? translate('library.create.clozeExtraLabel', { defaultValue: 'Extra note (optional)' })
-              : t('library.create.backLabel')}
+              : draftLayout.back === 'Back' ? t('library.create.backLabel') : draftLayout.back}
             <textarea
               ref={draftBackRef}
               data-testid="fc-lib-create-back"
@@ -1754,6 +1833,18 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
               className="w-full resize-y rounded-md border border-border bg-background p-3 text-base font-normal"
             />
           </label>
+          {selectedTemplate && (
+            <TemplateFieldInputs
+              fields={draftLayout.additional}
+              changes={draftFields}
+              disabled={creating}
+              onChange={({ name }, value) => setFieldsByTemplate((prev) => ({
+                ...prev,
+                [selectedTemplate.id]: { ...prev[selectedTemplate.id], [name]: value },
+              }))}
+            />
+          )}
+          {missingFields && <p className="text-xs text-muted-foreground">{t('library.create.missingFields')}</p>}
           <div className="fc-lib-draft-fields">
             <label className="flex min-w-0 flex-col gap-2 text-sm font-medium">
               {translate('library.editTags', { defaultValue: 'Tags (comma separated)' })}
@@ -1783,40 +1874,36 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 ))}
               </datalist>
             </label>
-            <div className="flex min-w-0 flex-col gap-2 text-sm font-medium">
-              {t('library.create.templateLabel')}
-              <AppSelect
-                data-testid="fc-lib-create-template"
-                disabled={creating}
-                ariaLabel={translate('library.create.templateLabel', { defaultValue: 'Card template' })}
-                value={selectedTemplate?.id ?? ''}
-                onValueChange={setDraftTemplateId}
-                options={templateSelectOptions}
-                size="default"
-                variant="outline"
-                width={240}
-                align="start"
-                className="h-11 w-full border-border/60 text-sm font-normal"
-              />
-            </div>
           </div>
-          {mobileChrome ? (
-            <p className="text-xs text-muted-foreground">{t(creating ? 'library.create.saving' : 'library.create.hint')}</p>
-          ) : (
-            <div className="fc-lib-composer-actions">
+          <div className="fc-lib-composer-actions">
+            {mobileChrome ? (
+              <p className="text-xs text-muted-foreground">{t(creating ? 'library.create.saving' : 'library.create.hint')}</p>
+            ) : (
               <DsButton
                 type="button"
                 variant="primary"
                 disabled={!draftValid || creating}
                 aria-keyshortcuts="Control+Enter Meta+Enter"
                 data-testid="fc-lib-create-save"
-                onClick={handleSubmitDraft}
-                title={draftValid ? undefined : translate('library.create.incomplete')}
+                onClick={() => handleSubmitDraft()}
+                title={draftValid ? undefined : translate(missingFields ? 'library.create.missingFields' : 'library.create.incomplete')}
                 className="wb-fcx-cta-primary fc-lib-create-cta text-sm"
               >
                 {creating ? translate('library.create.saving') : translate('library.create.save')}
                 {!creating && <kbd className="wb-fc-keycap" aria-hidden="true">⌘/Ctrl+Enter</kbd>}
               </DsButton>
+            )}
+            <DsButton
+              type="button"
+              variant="default"
+              disabled={!draftValid || creating}
+              data-testid="fc-lib-create-another"
+              onClick={() => handleSubmitDraft(true)}
+              className="fc-lib-create-cta text-sm"
+            >
+              {t('library.create.saveAnother')}
+            </DsButton>
+            {!mobileChrome && <>
               <DsButton
                 type="button"
                 variant="ghost"
@@ -1827,8 +1914,8 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
                 {translate('common:cancel', { defaultValue: 'Cancel' })}
               </DsButton>
               <span className="fc-lib-composer-hint">{translate('library.create.hint')}</span>
-            </div>
-          )}
+            </>}
+          </div>
         </>
       )}
       {!mobileChrome && actionErrorBanner}
@@ -1917,7 +2004,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
             <DotsThree size={18} />
           </DsButton>
         </AppMenuTrigger>
-        <AppMenuContent align="end" width={220}>
+        <AppMenuContent align="end" width={260}>
           <AppMenuItem
             icon={<UploadSimple size={16} />}
             disabled={importing}
@@ -1938,16 +2025,16 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           </AppMenuItem>
           <AppMenuItem
             icon={<DownloadSimple size={16} />}
-            disabled={exporting}
+            disabled={exportDisabled}
             onClick={() => void handleExportApkg()}
-            title={translate('library.export.hint', { defaultValue: "Export as an Anki deck (.apkg) keeping each card's template and styling; exports the whole library when nothing is selected" })}
+            title={translate('library.export.hint')}
             data-testid="fc-lib-export-apkg"
           >
             {exportLabel}
           </AppMenuItem>
           <AppMenuItem
             icon={<DownloadSimple size={16} />}
-            disabled={exporting}
+            disabled={exportDisabled}
             onClick={() => void handleExportCsv()}
             title={translate('library.export.csvHint')}
             data-testid="fc-lib-export-csv"
@@ -2094,6 +2181,7 @@ export const LibraryScreen: React.FC<LibraryScreenProps> = ({
           searchLabel={t('library.searchLabel')}
           searchButtonText={t('library.search')}
           showSearchButton={!isSmallScreen}
+          onPendingChange={setSearchPending}
           onSubmitSearch={handleSubmitSearch}
         />
         {!mobileChrome && <div className="fc-lib-create">{creationActions}</div>}

@@ -140,6 +140,7 @@ const toToolbarPreviewType = (type: PreviewType): ToolbarPreviewType => {
 const FileContentViewInner: React.FC<ContentViewProps> = ({
   node,
   isActive = true,
+  isVisible = isActive,
   readOnly = false,
   onSaveStateChange,
   focusScopeId,
@@ -241,14 +242,14 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     : '';
   const isPdfProcessingError = isPdf && pdfProcessingStatus === 'error';
   const [activatedPdfNodeId, setActivatedPdfNodeId] = useState<string | null>(
-    isActive ? node.id : null,
+    isVisible ? node.id : null,
   );
   useEffect(() => {
-    if (isActive && activatedPdfNodeId !== node.id) {
+    if (isVisible && activatedPdfNodeId !== node.id) {
       setActivatedPdfNodeId(node.id);
     }
-  }, [isActive, activatedPdfNodeId, node.id]);
-  const isPdfActivated = isActive || activatedPdfNodeId === node.id;
+  }, [isVisible, activatedPdfNodeId, node.id]);
+  const isPdfActivated = isVisible || activatedPdfNodeId === node.id;
 
   // 使用统一的 PDF 加载 Hook（支持缓存、去重、大文件检测；后台未曾激活窗口与后端处理失败节点不提前拉起 PDF.js）
   const {
@@ -794,6 +795,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
     <RichDocumentPreview
       resourceType="file"
       isActive={isActive}
+      isVisible={isVisible}
       readOnly={readOnly}
       focusScopeId={focusScopeId}
       onSaveStateChange={onSaveStateChange}
@@ -962,7 +964,7 @@ const FileContentViewInner: React.FC<ContentViewProps> = ({
             onQuoteToChat={handleQuoteToChat}
             selectionSourceId={node.sourceId || node.id}
             toolbarVariant={pdfToolbarVariant}
-            isActive={isActive}
+            isActive={isVisible}
           />
         );
       }

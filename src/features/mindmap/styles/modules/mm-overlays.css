@@ -346,8 +346,35 @@
 }
 
 /* 查找时保留可用画布，避免两行搜索框遮挡浮动格式条。 */
-.mm-content-stage:has(.mm-search-popover) > .mm-format-dock {
+.mm-content-stage:has(.mm-search-popover, .mm-dragging) > .mm-format-dock {
   display: none;
+}
+
+/* 置于缩放层外，即使是密集图也能直接读出松手后的层级。 */
+.mm-drop-announcement {
+  position: absolute;
+  z-index: 45;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  padding: 6px 12px;
+  border: 1px solid var(--mm-primary);
+  border-radius: 10px;
+  color: var(--mm-text);
+  background: var(--mm-bg-elevated);
+  box-shadow: var(--mm-shadow-dock);
+  font-size: var(--font-size-ui, 13px);
+}
+
+.mm-drop-announcement > strong {
+  flex: none;
+  color: var(--mm-primary);
 }
 
 .mm-content-stage:has(.mm-association-hint) > .mm-format-dock {
@@ -449,6 +476,7 @@
 /* --- 画布面包屑（左上分区，工具栏已入文档流故紧贴画布 top: 12px） --- */
 .mm-canvas-breadcrumb {
   position: absolute;
+  overflow-x: auto;
   top: 12px;
   left: 12px;
   z-index: 20;
@@ -833,18 +861,30 @@
 }
 
 .mm-search-path {
+  display: flex;
+  align-items: center;
   flex: 0 0 100%;
   min-width: 0;
-  padding: 5px 4px 4px;
   border-top: 1px solid var(--mm-border);
   font-size: 12px;
   line-height: 1.5;
   color: var(--mm-text-secondary);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+
+.mm-search-path .ds-btn {
+  flex: none;
+  max-width: 75%;
+  padding-inline: 6px;
+  font-size: inherit;
+}
+
+.mm-search-path .ds-btn > span {
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  direction: rtl;
-  text-align: left;
 }
 
 @media (width <= 767px), (pointer: coarse) {

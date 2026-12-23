@@ -345,7 +345,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
               )}
               {summary.activeDays > 0 && (
                 <span>
-                  {t('pomodoro.statsPopover.dailyAvg')}{' '}
+                  {t('pomodoro.statsPopover.activeDailyAvg', { days: summary.activeDays })}{' '}
                   <strong
                     className="font-mono font-semibold tabular-nums text-foreground"
                     title={formatFocusTooltip(summary.avgSeconds, t, 'pomodoro.stats')}
@@ -610,7 +610,7 @@ export const PomodoroStatsContent: React.FC<{ showTitle?: boolean }> = ({ showTi
             </strong>
           </span>
           <span>
-            {t('pomodoro.statsPopover.dailyAvg')}{' '}
+            {t('pomodoro.statsPopover.weekDailyAvg', { days: weekCompare.elapsedDays })}{' '}
             <strong
               className="font-mono font-semibold tabular-nums text-foreground"
               title={formatFocusTooltip(

@@ -321,11 +321,23 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
     ctx.commands.register<Args<'chat_v2_list_groups'>>('chat_v2_list_groups', a =>
       commandResult(() => listGroupsAction(db(), vfs(), a.status ?? null, a.workspaceId ?? null, log)));
     ctx.commands.register<Args<'chat_v2_archive_group'>>('chat_v2_archive_group', a =>
-      commandResult(() => { archiveGroupAction(db(), a.groupId, vfs()); return null; }));
+      commandResult(() => {
+        archiveGroupAction(db(), a.groupId, vfs());
+        ctx.backendEvents.emit('chat-v2:groups-updated', a.groupId);
+        return null;
+      }));
     ctx.commands.register<Args<'chat_v2_restore_group'>>('chat_v2_restore_group', a =>
-      commandResult(() => restoreGroupAction(db(), vfs(), a.groupId)));
+      commandResult(() => {
+        const restored = restoreGroupAction(db(), vfs(), a.groupId);
+        ctx.backendEvents.emit('chat-v2:groups-updated', a.groupId);
+        return restored;
+      }));
     ctx.commands.register<Args<'chat_v2_delete_group'>>('chat_v2_delete_group', a =>
-      commandResult(() => { deleteGroupAction(db(), state, a.groupId, deps.staleAnkiReaper, log, vfs()); return null; }));
+      commandResult(() => {
+        deleteGroupAction(db(), state, a.groupId, deps.staleAnkiReaper, log, vfs());
+        ctx.backendEvents.emit('chat-v2:groups-updated', a.groupId);
+        return null;
+      }));
     ctx.commands.register('chat_v2_kill_switch_status', () =>
       killSwitchStatus(state, automation()));
     ctx.commands.register<Args<'chat_v2_emergency_stop'>>('chat_v2_emergency_stop', a => emergencyStopCommand({
@@ -505,6 +517,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
     ctx.commands.register<Args<'chat_v2_archive_session'>>('chat_v2_archive_session', a => commandResult(() => {
       validateSessionId(a.sessionId);
       archiveSessionAction(db(), a.sessionId);
+      ctx.backendEvents.emit('chat-v2:sessions-updated', a.sessionId);
       return null;
     }));
     ctx.commands.register<Args<'chat_v2_save_session'>>('chat_v2_save_session', a => commandResult(() => {
@@ -513,7 +526,9 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
     }));
     ctx.commands.register<Args<'chat_v2_restore_session'>>('chat_v2_restore_session', a => commandResult(() => {
       validateSessionId(a.sessionId);
-      return restoreSessionAction(db(), a.sessionId);
+      const restored = restoreSessionAction(db(), a.sessionId);
+      ctx.backendEvents.emit('chat-v2:sessions-updated', a.sessionId);
+      return restored;
     }));
     ctx.commands.register<Args<'chat_v2_list_agent_sessions'>>('chat_v2_list_agent_sessions', a => commandResult(() =>
       listAgentSessions(db(), a.workspaceId ?? null, a.limit ?? 50, log)));
@@ -551,6 +566,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
     ctx.commands.register<Args<'chat_v2_delete_session'>>('chat_v2_delete_session', a => asyncCommandResult(async () => {
       await deleteSessionAction(db(), state, a.sessionId, superSession(), log, deps.vfsRefs, deps.cleanupRuntimeRoots,
         deps.staleAnkiReaper);
+      ctx.backendEvents.emit('chat-v2:sessions-updated', a.sessionId);
       return null;
     }));
     ctx.commands.register('chat_v2_empty_deleted_sessions', () => asyncCommandResult(async () => {
@@ -597,6 +613,7 @@ export function registerChatCommands(deps: ChatCommandDeps): void {
     }));
     ctx.commands.register<Args<'chat_v2_soft_delete_session'>>('chat_v2_soft_delete_session', a => commandResult(() => {
       softDeleteSessionCommand(db(), state, a.sessionId, superSession(), log, deps.staleAnkiReaper);
+      ctx.backendEvents.emit('chat-v2:sessions-updated', a.sessionId);
       return null;
     }));
     // ============================================================

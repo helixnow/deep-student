@@ -336,6 +336,7 @@
   "untitled": "Untitled",
   "comingSoon": "Coming Soon",
   "saveAs": "Save As",
+  "downloadRequested": "Download requested for “{{name}}”. Check your browser’s downloads to confirm.",
   "downloadSuccess": "Download successful",
   "downloadFailed": "Download failed",
   "saveSuccess": "Saved successfully",

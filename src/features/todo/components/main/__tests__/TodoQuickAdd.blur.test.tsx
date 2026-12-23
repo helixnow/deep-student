@@ -41,6 +41,74 @@ describe('TodoQuickAdd deferred blur collapse (DEFECT-4)', () => {
   });
 
   it.each([
+    ['明天背单词10  分钟 #英语', '背单词10  分钟'],
+    ['明天背单词10 #英语 分钟', '背单词10 分钟'],
+  ])('keeps a dismissed duration literal when removing a tag in %s and recognizes a new duration', async (title, remaining) => {
+    const { createItem, updateItem } = useTodoStore.getState();
+    const create = vi.fn<typeof createItem>().mockImplementation(async input => ({
+      ...input, id: 'saved', priority: 'none', status: 'pending', tagsJson: '[]',
+      attachmentsJson: '[]', createdAt: '', updatedAt: '', sortOrder: 0,
+    }));
+    const update = vi.fn<typeof updateItem>();
+    useTodoStore.setState({ createItem: create, updateItem: update, inputDrafts: {} });
+    try {
+      render(<TodoQuickAdd />);
+      const input = screen.getByPlaceholderText('todo:actions.quickAddPlaceholder');
+      fireEvent.change(input, { target: { value: title } });
+      fireEvent.click(screen.getByRole('button', { name: /todo:quickAdd.keepDuration/ }));
+      fireEvent.click(screen.getByRole('button', { name: '移除 英语' }));
+      expect(input).toHaveValue('明天' + remaining);
+      expect(screen.queryByText('todo:stats.pomodoroLoad')).toBeNull();
+      await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ title: remaining }));
+      expect(update).not.toHaveBeenCalled();
+
+      fireEvent.change(input, { target: { value: '背单词10  分钟' } });
+      fireEvent.click(screen.getByRole('button', { name: /todo:quickAdd.keepDuration/ }));
+      fireEvent.change(input, { target: { value: '背单词50  分钟' } });
+      expect(screen.getByText('todo:stats.pomodoroLoad')).toBeInTheDocument();
+      await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+      expect(update).toHaveBeenCalledExactlyOnceWith({ id: 'saved', estimatedPomodoros: 2 });
+    } finally {
+      useTodoStore.setState({ createItem, updateItem, inputDrafts: {} });
+    }
+  });
+
+  it('keeps a dismissed duration in the title through edits and a failed save, scoped to this draft', async () => {
+    vi.setSystemTime(new Date(2026, 11, 23, 12));
+    const { createItem, updateItem } = useTodoStore.getState();
+    const create = vi.fn<typeof createItem>().mockRejectedValueOnce(new Error('offline'))
+      .mockImplementation(async input => ({
+        ...input, id: 'saved', priority: 'none', status: 'pending', tagsJson: '[]',
+        attachmentsJson: '[]', createdAt: '', updatedAt: '', sortOrder: 0,
+      }));
+    const update = vi.fn<typeof updateItem>();
+    useTodoStore.setState({ createItem: create, updateItem: update, inputDrafts: {} });
+    try {
+      render(<TodoQuickAdd />);
+      const input = screen.getByPlaceholderText('todo:actions.quickAddPlaceholder');
+      const text = '明天早上8点 每天背单词10分钟';
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.click(screen.getByRole('button', { name: /todo:quickAdd.keepDuration/ }));
+      expect(input).toHaveValue(text);
+      fireEvent.change(input, { target: { value: text + ' 提醒我' } });
+      await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+      expect(input).toHaveValue(text + ' 提醒我');
+      expect(screen.queryByText('todo:stats.pomodoroLoad')).toBeNull();
+      await act(async () => { fireEvent.keyDown(input, { key: 'Enter' }); });
+      expect(create).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        title: '背单词10分钟', dueDate: '2026-12-24', dueTime: '08:00',
+        reminder: '2026-12-24T08:00', repeatJson: '{"freq":"daily","interval":1}',
+      }));
+      expect(update).not.toHaveBeenCalled();
+      fireEvent.change(input, { target: { value: '复习10分钟' } });
+      expect(screen.getByText('todo:stats.pomodoroLoad')).toBeInTheDocument();
+    } finally {
+      useTodoStore.setState({ createItem, updateItem, inputDrafts: {} });
+    }
+  });
+
+  it.each([
     ['Review Bayes theorem', 'Review Bayes theorem', true],
     ['Study conditional ', 'Study conditional probability', true],
     ['', '单词复习', false],

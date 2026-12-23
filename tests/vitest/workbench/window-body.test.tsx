@@ -56,6 +56,17 @@ describe('WindowBody 生命周期壳', () => {
     expect(app).toHaveAttribute('data-visible', 'true');
   });
 
+  it('shows an unfocused pane on the desktop and suspends its rendering in compact mode', async () => {
+    const id = openTestWindow();
+    useWindowStore.getState().setLifecycles({ [id]: 'visible' });
+    const { rerender } = render(<WindowBody windowId={id} />);
+    const app = await screen.findByTestId('app-content');
+    expect(app).toHaveAttribute('data-active', 'false');
+    expect(app).toHaveAttribute('data-visible', 'true');
+    rerender(<WindowBody windowId={id} compact />);
+    expect(app).toHaveAttribute('data-visible', 'false');
+  });
+
   it('background：DOM 保留但 visibility/content-visibility hidden', async () => {
     const id = openTestWindow();
     const { container } = render(<WindowBody windowId={id} />);

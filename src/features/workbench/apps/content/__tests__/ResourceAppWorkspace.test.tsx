@@ -262,6 +262,27 @@ describe('ResourceAppWorkspace', () => {
     await expect(waitForResourceWorkspaceActive('exam', 'missing-exam', 5)).resolves.toBe(false);
   });
 
+  it('finds a translation by saved content and clears stale hits when the query changes', async () => {
+    const item = {
+      ...essay, id: 'tr_1', name: 'October notes', type: 'translation',
+      metadata: { sourceText: 'The "west courtyard" opened.', translatedText: '西院已开放。' },
+    };
+    mocks.list.mockResolvedValue({ ok: true, value: [item] });
+    render(<ResourceAppWorkspace type="translation" isActive onTitleChange={vi.fn()} />);
+    await screen.findByText('October notes');
+    const input = screen.getByRole('searchbox');
+    fireEvent.change(input, { target: { value: '西院' } });
+    await screen.findByText('October notes');
+    fireEvent.change(input, { target: { value: '"West Courtyard"' } });
+    expect(screen.getByText('October notes')).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: 'source' } });
+    expect(screen.queryByText('October notes')).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: '西侧庭院' } });
+    expect(screen.queryByText('October notes')).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: '' } });
+    expect(await screen.findByText('October notes')).toBeInTheDocument();
+  });
+
   it('keeps the standard wide sidebar visible and focuses search with the shortcut', async () => {
     render(
       <ResourceAppWorkspace

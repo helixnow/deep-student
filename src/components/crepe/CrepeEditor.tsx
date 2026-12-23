@@ -47,6 +47,7 @@ import {
   readLocalImageFile,
   validateImageFile,
 } from './features/imageUpload';
+import { bindBlockLinkTooltip } from './plugins/blockIdentity/links';
 import { bindInternalFileLinks } from './internalFileLinks';
 import { bindBrowserImageUploads, createUploadLifecycle, handleNativeImageDrop, type UploadLifecycle } from './uploadLifecycle';
 import { CrepeCommandPaletteContext } from './commandPaletteContext';
@@ -1289,6 +1290,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
           : undefined;
 
         const uploadView = crepe.editor.ctx.get(editorViewCtx);
+        const unbindBlockLinks = bindBlockLinkTooltip(container, uploadView);
         const unbindFileLinks = bindInternalFileLinks(container, uploadView);
         const unbindBrowserUploads = bindBrowserImageUploads({
           container,
@@ -1330,6 +1332,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         }
 
         crepeStash.__imageUploadCleanup = () => {
+          unbindBlockLinks();
           unbindFileLinks();
           unbindBrowserUploads();
           uploadLifecycle.dispose();

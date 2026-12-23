@@ -26,6 +26,9 @@ vi.mock('@/command-palette/CommandPaletteProvider', async (importOriginal) => ({
   useCommandPalette: () => ({ openSessionSearch: vi.fn() }),
 }));
 
+const exportFile = vi.hoisted(() => vi.fn());
+vi.mock('@/features/chat/components/session-browser/sessionExport', () => ({ exportSessionToFile: exportFile }));
+
 const stamp = '2026-12-20T10:00:00Z';
 const chat = (id: string, groupId?: string): ChatSession => ({
   id, groupId, title: id, mode: 'chat', createdAt: stamp, updatedAt: stamp,
@@ -338,6 +341,15 @@ describe('mounted sidebar session actions', () => {
     expect(select.mock.calls).toEqual([['draft_local_new']]);
     expect(screen.getByRole('button', { name: 'sess_b' })).toBeInTheDocument();
     expect(notify).toHaveBeenCalledWith('error', 'busy');
+  });
+
+  it('exports the right-clicked thread even when another thread is active', async () => {
+    renderSidebar();
+    const row = await screen.findByRole('button', { name: 'sess_b' });
+    fireEvent.contextMenu(row, { clientX: 25, clientY: 25 });
+    fireEvent.click(await screen.findByText('导出会话'));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Markdown' }));
+    expect(exportFile).toHaveBeenCalledWith({ sessionId: 'sess_b', title: 'sess_b', format: 'markdown' });
   });
 
   it('restores an archive with the draft intact, and releases the cache on settings deletion', async () => {

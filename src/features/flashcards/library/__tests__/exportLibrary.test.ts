@@ -46,6 +46,29 @@ describe('exportLibraryApkg', () => {
     expect(out.status).toBe('exported');
   });
 
+  it('keeps the same filters on every export page, including the empty deck name', async () => {
+    const params = { search: 'spelling', deck: '', status: 'learning', sort: 'front', sort_desc: false };
+    const page = Array.from({ length: 200 }, (_, i) => card(`match-${i}`));
+    listMock.mockResolvedValueOnce({ items: page, total: 201 })
+      .mockResolvedValueOnce({ items: [card('last')], total: 201 });
+    await expect(exportLibraryApkg([], 'Deck', { params, total: 201 }))
+      .resolves.toMatchObject({ status: 'exported', count: 201 });
+    expect(listMock.mock.calls).toEqual([
+      [{ ...params, page: 1, page_size: 200 }],
+      [{ ...params, page: 2, page_size: 200 }],
+    ]);
+    expect(exportMock.mock.calls[0][0].cards.at(-1).id).toBe('last');
+  });
+
+  it('fails closed when the filtered total changed or a row reappears on the next page', async () => {
+    const scope = { params: { search: 'spelling' }, total: 2 };
+    listMock.mockResolvedValueOnce({ items: [card('a')], total: 1 })
+      .mockResolvedValue({ items: [card('a')], total: 2 });
+    await expect(exportLibraryApkg([], 'Deck', scope)).resolves.toEqual({ status: 'failed', reason: 'incomplete' });
+    await expect(exportLibraryApkg([], 'Deck', scope)).resolves.toEqual({ status: 'failed', reason: 'incomplete' });
+    expect(exportMock).not.toHaveBeenCalled();
+  });
+
   it('exports the last page beyond 20,000 cards', async () => {
     listMock.mockImplementation(async ({ page, page_size }) => ({
       items: Array.from({ length: page === 101 ? 1 : page_size }, (_, i) => card(`${page}-${i}`)),

@@ -1,5 +1,7 @@
 // note_repo.rs: VFS note metadata CRUD, FTS search, tags, links, trash and folder placement.
 import { nanoid } from 'nanoid';
+import { markdownLinkContext } from '../../../../contracts/markdown-code.ts';
+import { blockIdFromHeading } from '../../../../contracts/note-block-link.ts';
 import type { VfsNote, ResourceLocation } from '../api.ts';
 import type { SqlExecutor, SqlParam } from '../../../platform/storage/api.ts';
 import {
@@ -258,84 +260,6 @@ function byteLengthPrefix(content: string, end: number): number {
   return utf8ByteLength(content.slice(0, end));
 }
 
-function markdownCodeRanges(content: string): Array<[number, number]> {
-  const bytes = new TextEncoder().encode(content);
-  const ranges: Array<[number, number]> = [];
-  let openFence: { char: number; length: number; start: number } | null = null;
-  let lineStart = 0;
-  let position = 0;
-  while (position < bytes.length) {
-    let lineEnd = bytes.indexOf(10, position);
-    if (lineEnd < 0) lineEnd = bytes.length; else lineEnd += 1;
-    const line = bytes.subarray(position, lineEnd);
-    let indent = 0;
-    while (indent < line.length && line[indent] === 32) indent += 1;
-    let trimmedEnd = line.length;
-    while (trimmedEnd > indent) {
-      const byte = line[trimmedEnd - 1];
-      if (byte === 10 || byte === 13 || byte === 32 || byte === 9) trimmedEnd -= 1;
-      else break;
-    }
-    const trimmed = line.subarray(indent, trimmedEnd);
-    if (openFence !== null) {
-      let close = trimmed.length > 0 && trimmed.length >= openFence.length;
-      if (close) {
-        for (const byte of trimmed) {
-          if (byte !== openFence.char) { close = false; break; }
-        }
-      }
-      if (indent <= 3 && close) {
-        ranges.push([openFence.start, lineEnd]);
-        openFence = null;
-      }
-      lineStart = lineEnd;
-      position = lineEnd;
-      continue;
-    }
-    if (indent <= 3 && trimmed.length > 0 && (trimmed[0] === 96 || trimmed[0] === 126)) {
-      const first = trimmed[0];
-      let run = 0;
-      while (run < trimmed.length && trimmed[run] === first) run += 1;
-      let infoOk = true;
-      if (first === 96) {
-        for (let index = run; index < trimmed.length; index += 1) {
-          if (trimmed[index] === 96) { infoOk = false; break; }
-        }
-      }
-      if (run >= 3 && infoOk) {
-        openFence = { char: first, length: run, start: lineStart };
-        lineStart = lineEnd;
-        position = lineEnd;
-        continue;
-      }
-    }
-    // Inline code: equal-length backtick runs pair with the nearest close.
-    let index = 0;
-    while (index < line.length) {
-      if (line[index] !== 96) { index += 1; continue; }
-      const runStart = index;
-      while (index < line.length && line[index] === 96) index += 1;
-      const runLength = index - runStart;
-      let scan = index;
-      let closeEnd: number | null = null;
-      while (scan < line.length) {
-        if (line[scan] !== 96) { scan += 1; continue; }
-        const closeStart = scan;
-        while (scan < line.length && line[scan] === 96) scan += 1;
-        if (scan - closeStart === runLength) { closeEnd = scan; break; }
-      }
-      if (closeEnd !== null) {
-        ranges.push([lineStart + runStart, lineStart + closeEnd]);
-        index = closeEnd;
-      }
-    }
-    lineStart = lineEnd;
-    position = lineEnd;
-  }
-  if (openFence !== null) ranges.push([openFence.start, bytes.length]);
-  return ranges;
-}
-
 const STATIC_EMBED_MEDIA_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|avif|bmp|ico|tiff?|heic|heif|pdf|mp3|wav|m4a|ogg|flac|aac|opus|mp4|webm|mov|mkv)$/i;
 
 function firstDelimIndex(text: string, ascii: string, fullwidth: string): number {
@@ -586,8 +510,9 @@ function collectNoteUnresolvedMatchNorms(conn: SqlExecutor, note: VfsNote): stri
 export function extractNoteLinks(content: string): ParsedNoteLink[] {
   const SCHEME = 'note://';
   const links: ParsedNoteLink[] = [];
-  const codeRanges = markdownCodeRanges(content);
-  const inCode = (position: number) => codeRanges.some(([start, end]) => position >= start && position < end);
+  if (!/\[\[|【【|note:\/\/|ds-block:\/\//.test(content)) return links;
+  const { codeRanges, blockLinks } = markdownLinkContext(content);
+  const inCode = (position: number) => codeRanges.some(({ start, end }) => position >= start && position < end);
   const wikiRanges: Array<[number, number]> = [];
 
   const scanBracketLinks = (openDelim: '[[' | '【【', closeDelim: ']]' | '】】'): void => {
@@ -607,12 +532,10 @@ export function extractNoteLinks(content: string): ParsedNoteLink[] {
       const prevChar = bracketStart > 0 ? content.charAt(bracketStart - 1) : '';
       const isEmbed = prevChar === '!' || prevChar === '！';
       const tokenStart = isEmbed ? bracketStart - 1 : bracketStart;
+      if (inCode(tokenStart) || inCode(bracketStart)) continue;
+      if (wikiRanges.some(([start, end]) => bracketStart >= start && bracketStart < end)) continue;
+      wikiRanges.push([tokenStart, close + closeDelim.length]);
       const startByte = byteLengthPrefix(content, tokenStart);
-      const bracketStartByte = isEmbed ? byteLengthPrefix(content, bracketStart) : startByte;
-      const endByte = byteLengthPrefix(content, close + closeDelim.length);
-      if (wikiRanges.some(([rStart, rEnd]) => bracketStartByte >= rStart && bracketStartByte < rEnd)) continue;
-      wikiRanges.push([startByte, endByte]);
-      if (inCode(startByte) || inCode(bracketStartByte)) continue;
 
       const pipe = firstDelimIndex(inner, '|', '｜');
       const targetPart = pipe < 0 ? inner : inner.slice(0, pipe);
@@ -646,6 +569,13 @@ export function extractNoteLinks(content: string): ParsedNoteLink[] {
   scanBracketLinks('[[', ']]');
   scanBracketLinks('【【', '】】');
 
+  // Block links are explicit ID references with the existing #^blockId anchor.
+  for (const link of blockLinks) {
+    if (wikiRanges.some(([start, end]) => link.start >= start && link.start < end)) continue;
+    const position = byteLengthPrefix(content, link.start);
+    links.push({ raw_target: link.target, heading: link.heading, alias: link.label, position, kind: 'noteref' });
+  }
+
   let cursor = 0;
   while (true) {
     const relative = content.indexOf(SCHEME, cursor);
@@ -655,9 +585,9 @@ export function extractNoteLinks(content: string): ParsedNoteLink[] {
     let idEnd = idStart;
     while (idEnd < content.length && /[A-Za-z0-9_-]/.test(content.charAt(idEnd))) idEnd += 1;
     cursor = Math.max(idEnd, idStart);
+    if (wikiRanges.some(([rangeStart, rangeEnd]) => start >= rangeStart && start < rangeEnd)) continue;
+    if (inCode(start)) continue;
     const startByte = byteLengthPrefix(content, start);
-    if (wikiRanges.some(([rangeStart, rangeEnd]) => startByte >= rangeStart && startByte < rangeEnd)) continue;
-    if (inCode(startByte)) continue;
     const id = content.slice(idStart, idEnd);
     if (id.length === 0) continue;
     // Keep the URI byte offset used by existing indexes, but carry the
@@ -698,16 +628,23 @@ function repairLegacyNoteRefs(conn: SqlExecutor, batchSize: number, rebuilt: boo
   // A legacy [[id|title]] and a title link have identical old graph rows. Read
   // their bodies in batches once, including sources still in the trash.
   const upgrade = !vfsRepoCall(() => owner.isNoteLinkIdentityRepairDoneWithConn(conn));
-  const candidates = upgrade
-    ? (rebuilt ? 'n.deleted_at IS NOT NULL' : '1')
-    : "l.link_type='noteref' AND l.target_title_norm != ('NOTE://' || l.target_title)";
+  const recoverBlocks = !vfsRepoCall(() => owner.isNoteLinkIdentityRepairDoneWithConn(conn, 'blocks'));
+  const candidates = upgrade ? '1' : "l.link_type='noteref' AND l.target_title_norm != ('NOTE://' || l.target_title)";
+  // Old libraries can have a block-only source with no graph rows. Check note
+  // bodies once, including trash. Subsequent launches only inspect the graph.
+  const sourcesSql = recoverBlocks
+    ? `SELECT n.id, n.resource_id FROM notes n JOIN resources r ON r.id=n.resource_id
+       WHERE n.id > ?1 ${rebuilt ? 'AND n.deleted_at IS NOT NULL' : ''}
+         AND (instr(r.data,'ds-block://note/') > 0 OR EXISTS (
+           SELECT 1 FROM note_links l WHERE l.source_id=n.id AND ${candidates}))
+       ORDER BY n.id LIMIT ?2`
+    : `SELECT l.source_id AS id, n.resource_id FROM note_links l JOIN notes n ON n.id=l.source_id
+       WHERE l.source_id > ?1 AND ${candidates} ${rebuilt ? 'AND n.deleted_at IS NOT NULL' : ''}
+       GROUP BY l.source_id ORDER BY l.source_id LIMIT ?2`;
   let after = '';
   const size = Math.min(2000, Math.max(1, batchSize));
   for (;;) {
-    const sources = conn.all<{ id: string; resource_id: string }>(
-      `SELECT l.source_id AS id, n.resource_id FROM note_links l JOIN notes n ON n.id=l.source_id
-       WHERE l.source_id > ?1 AND ${candidates}
-       GROUP BY l.source_id ORDER BY l.source_id LIMIT ?2`, [after, size]);
+    const sources = conn.all<{ id: string; resource_id: string }>(sourcesSql, [after, size]);
     if (sources.length === 0) break;
     noteTransaction(conn, () => {
       const bodies = vfsRepoCall(() => noteResourceRepos().noteOwnerWrites.readResourceDataMapWithConn(
@@ -727,6 +664,13 @@ function repairLegacyNoteRefs(conn: SqlExecutor, batchSize: number, rebuilt: boo
             }
             continue;
           }
+          if (recoverBlocks && link.kind === 'noteref' && blockIdFromHeading(link.heading)) {
+            conn.run(`INSERT OR REPLACE INTO note_links
+              (source_id, position, target_id, target_title, target_title_norm, heading, alias, link_type)
+              VALUES (?1,?2,(SELECT id FROM notes WHERE id=?3 AND deleted_at IS NULL),?3,?4,?5,?6,'noteref')`,
+            [source.id, link.position, id, NOTE_ID_PREFIX + id, link.heading, link.alias]);
+            continue;
+          }
           conn.run(`UPDATE note_links SET target_title=?1, target_title_norm=?2,
             target_id=(SELECT id FROM notes WHERE id=?1 AND deleted_at IS NULL), heading=?6, alias=?7
             WHERE source_id=?3 AND position=?4 AND link_type=?5`,
@@ -737,6 +681,7 @@ function repairLegacyNoteRefs(conn: SqlExecutor, batchSize: number, rebuilt: boo
     after = sources[sources.length - 1]!.id;
   }
   if (upgrade) vfsRepoCall(() => owner.markNoteLinkIdentityRepairDoneWithConn(conn, Date.now()));
+  if (recoverBlocks) vfsRepoCall(() => owner.markNoteLinkIdentityRepairDoneWithConn(conn, Date.now(), 'blocks'));
 }
 
 interface StoredLink {

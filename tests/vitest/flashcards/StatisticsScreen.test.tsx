@@ -1,6 +1,7 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import zh from '@/locales/zh-CN/flashcards.json';
 
 const mocks = vi.hoisted(() => ({
   getStats: vi.fn(),
@@ -10,7 +11,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string) => ({
       'statistics.dueReview': '到期复习（额度内）',
-      'statistics.dueLearning': '到点的学习步',
+      'statistics.dueLearning': zh.statistics.dueLearning,
       'statistics.dueNew': '今日可学新卡',
       'statistics.learning': '学习中',
       'statistics.loadFailed': '统计加载失败',
@@ -21,7 +22,7 @@ vi.mock('react-i18next', () => ({
       'statistics.relearning': '重新学习',
       'statistics.retry': '重试',
       'statistics.review': '复习中',
-      'statistics.reviewsToday': '今日已复习',
+      'statistics.reviewsToday': zh.statistics.reviewsToday,
       'statistics.subtitle': 'FSRS 队列与今日复习概览',
       'statistics.suspended': '已暂停',
       'statistics.title': '学习统计',
@@ -72,9 +73,9 @@ describe('StatisticsScreen', () => {
 
     render(<StatisticsScreen />);
     expect(await screen.findByTestId('fsrs-statistics')).toBeInTheDocument();
-    expect(screen.getByText('今日已复习')).toBeInTheDocument();
+    expect(screen.getByText('今日评分次数')).toBeInTheDocument();
     expect(screen.getByText('到期复习（额度内）')).toBeInTheDocument();
-    expect(screen.getByText('到点的学习步')).toBeInTheDocument();
+    expect(screen.getByText('可练学习步（含提前）')).toBeInTheDocument();
     expect(screen.getByText('今日可学新卡')).toBeInTheDocument();
     expect(screen.getByText('新卡')).toBeInTheDocument();
     expect(screen.getByText('学习中')).toBeInTheDocument();

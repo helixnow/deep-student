@@ -481,7 +481,7 @@ describe('windowStore — hydrate 与 desktopSize', () => {
   it('O11：hydrate 把屏外窗口钳回可视区（无快照桌面尺寸时的兜底）', () => {
     store().hydrate([makeWin({ id: 'far', frame: { x: 3000, y: 2000, w: 400, h: 300 } })], {});
     const f = store().windows['far'].frame;
-    expect(f.x).toBe(1600 - 48); // 至少露出 48px 边缘
+    expect(f.x).toBe(1600 - 200); // 三个触控按钮和抓取区
     expect(f.y).toBe(900 - 38); // 标题栏保持可见
   });
 
@@ -511,7 +511,7 @@ describe('windowStore — hydrate 与 desktopSize', () => {
     // 位置：x 200→100，y 100→50；尺寸 fit = min(1600/3200, 900/1200) = 0.5 → 1600×600
     expect(win.restoreFrame).toMatchObject({ w: 1600, h: 600 });
     expect(win.frame).toMatchObject({ w: 1600, h: 600 });
-    // 钳回可视区：x ∈ [min(0, 48-1600), 1552] → 100 保留
+    // 钳回可视区：x ∈ [min(0, 200-1600), 1400] → 100 保留
     expect(win.frame.x).toBe(100);
     expect(win.frame.y).toBe(50);
   });
@@ -538,7 +538,7 @@ describe('windowStore — hydrate 与 desktopSize', () => {
 
     store().setDesktopSize({ w: 800, h: 600 });
     const f = store().windows[floatId].frame;
-    expect(f.x).toBe(800 - 48); // 至少露出 48px 边缘
+    expect(f.x).toBe(800 - 200); // 三个触控按钮和抓取区
     expect(f.y).toBe(600 - 38); // 标题栏保持可见
     expect(store().windows[tiledId].frame).toEqual(tiledFrameBefore);
   });
@@ -652,8 +652,8 @@ describe('windowStore — hydrate 与 desktopSize', () => {
     expect(f.w).toBe(800);
     expect(f.h).toBeCloseTo(1000 * (800 / 1400), 5);
     // 尺寸收缩后仍钳在可视区内
-    expect(f.x).toBeGreaterThanOrEqual(Math.min(0, 48 - f.w));
-    expect(f.x).toBeLessThanOrEqual(Math.max(0, 800 - 48));
+    expect(f.x).toBeGreaterThanOrEqual(Math.min(0, 200 - f.w));
+    expect(f.x).toBeLessThanOrEqual(Math.max(0, 800 - 200));
     expect(f.y).toBeGreaterThanOrEqual(0);
     expect(f.y).toBeLessThanOrEqual(Math.max(0, 600 - 38));
     expect(f.x + f.w).toBeLessThanOrEqual(800);

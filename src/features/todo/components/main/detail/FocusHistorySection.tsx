@@ -35,12 +35,15 @@ function relativeDayLabel(t: TFunc, date: Date, todayKey: string, locale: string
 
 function formatDuration(t: TFunc, seconds: number): string {
   if (seconds < 60) return t('todo:pomodoro.stats.seconds', { value: Math.max(0, seconds) });
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return t('todo:focusHistory.minutes', { count: minutes });
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60 ? ` ${t('todo:pomodoro.stats.seconds', { value: seconds % 60 })}` : '';
+  if (minutes < 60) return t('todo:focusHistory.minutes', { count: minutes, seconds: remainder });
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
-  if (rest === 0) return t('todo:detail.durationHours', { count: hours });
-  return t('todo:detail.durationHoursMinutes', { hours, minutes: rest });
+  const whole = rest === 0
+    ? t('todo:detail.durationHours', { count: hours })
+    : t('todo:detail.durationHoursMinutes', { hours, minutes: rest });
+  return whole + remainder;
 }
 
 const RecordRow: React.FC<{ record: PomodoroRecord; t: TFunc; todayKey: string; locale: string }> = ({
@@ -48,6 +51,7 @@ const RecordRow: React.FC<{ record: PomodoroRecord; t: TFunc; todayKey: string; 
 }) => {
   const start = new Date(record.startTime);
   const completed = record.status === 'completed';
+  const finishedEarly = completed && record.actualDuration < record.duration;
   const ratio = Math.min(1, Math.max(0.06, record.actualDuration / BAR_FULL_SECONDS));
   return (
     <div className="flex items-center gap-2 rounded-[var(--radius-shell-control)] px-1 py-1 text-sm text-muted-foreground transition-colors duration-150 hover:bg-[color:var(--interactive-hover)]">
@@ -78,8 +82,13 @@ const RecordRow: React.FC<{ record: PomodoroRecord; t: TFunc; todayKey: string; 
           style={{ width: `${ratio * 100}%` }}
         />
       </span>
-      <span className="flex-shrink-0 text-xs tabular-nums">
+      <span className="min-w-0 text-right text-xs tabular-nums">
         {formatDuration(t, record.actualDuration)}
+        {finishedEarly && (
+          <span className="block text-muted-foreground">
+            {t('todo:focusHistory.finishedEarly', { planned: formatDuration(t, record.duration) })}
+          </span>
+        )}
       </span>
     </div>
   );

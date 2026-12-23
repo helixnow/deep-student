@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { TargetPanel } from '../TargetPanel';
 
 const card = vi.hoisted(() => ({ save: vi.fn(), queue: vi.fn(), notify: vi.fn() }));
@@ -51,6 +51,28 @@ function renderTargetPanel(overrides: Partial<React.ComponentProps<typeof Target
 }
 
 describe('TargetPanel 学习者交互体验', () => {
+  it('keeps delayed bilingual clipboard feedback out of the single-language view', async () => {
+    let resolve!: (value: boolean) => void;
+    const result = new Promise<boolean>(done => { resolve = done; });
+    renderTargetPanel({ sourceText: 'One.', translatedText: '一。', onCopyResult: () => result });
+    fireEvent.click(screen.getByTestId('translation-comparison-toggle'));
+    fireEvent.click(screen.getByTestId('translation-copy-btn'));
+    fireEvent.click(screen.getByTestId('translation-comparison-toggle'));
+    await act(async () => resolve(true));
+    expect(screen.getByTestId('translation-copy-btn')).toHaveAccessibleName('translation:target_section.copy');
+  });
+
+  it('copies aligned paragraphs in comparison view and only the translation in single view', () => {
+    const onCopyResult = vi.fn();
+    renderTargetPanel({ sourceText: 'One.\n\nTwo.', translatedText: '一。\n\n二。', onCopyResult });
+    fireEvent.click(screen.getByTestId('translation-comparison-toggle'));
+    fireEvent.click(screen.getByTestId('translation-copy-btn'));
+    expect(onCopyResult).toHaveBeenLastCalledWith('One.\n一。\n\nTwo.\n二。');
+    fireEvent.click(screen.getByTestId('translation-comparison-toggle'));
+    fireEvent.click(screen.getByTestId('translation-copy-btn'));
+    expect(onCopyResult).toHaveBeenLastCalledWith('一。\n\n二。');
+  });
+
   it('空态区分无原文引导与原文已就绪快捷键提示', () => {
     const { rerender } = renderTargetPanel({ sourceText: '', translatedText: '' });
     expect(screen.getByTestId('translation-empty-hint').textContent).toContain(

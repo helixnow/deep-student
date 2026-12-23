@@ -31,40 +31,12 @@ import {
   CARDS_PAGE_SIZE, type DocumentSession,
 } from '../types';
 import { PropRow, StatusTag, InlineProgress } from './bits';
+import { isInternalCardField } from '@/utils/isInternalCardField';
 import { FailedTasksPanel } from './FailedTasksPanel';
 
 type RowAction = 'pause' | 'resume' | 'cancel' | 'delete' | { retry: true; taskId?: string };
 
-const INTERNAL_CARD_BOOKKEEPING_KEYS = new Set([
-  'ankicardord',
-  'ankinoteid',
-  'ankicardid',
-  'ankimodelid',
-  'ankicardscope',
-  'ankiivl',
-  'ankireps',
-  'ankischedtype',
-  'ankilapses',
-  'ankifactor',
-  'ankidue',
-  'ankiqueue',
-  'ankileft',
-  'sourcenodeid',
-  'sourcemindmapid',
-  'sourcedocumentid',
-  'sourcesessionid',
-  'sourcemessageid',
-  'sourceanchor',
-  'sourceanchoruri',
-  'sourceblockid',
-]);
-
-/** 过滤内部元数据字段（`_qa_flags` / `_original_generation` / `_deck` 等下划线字段，以及大小写不敏感的 Anki 调度与内部溯源键）。 */
-export function isInternalCardField(key: string): boolean {
-  const trimmed = key.trim();
-  if (!trimmed || trimmed.startsWith('_')) return true;
-  return INTERNAL_CARD_BOOKKEEPING_KEYS.has(trimmed.toLowerCase());
-}
+export { isInternalCardField };
 
 export const SessionRow: React.FC<{
   session: DocumentSession;

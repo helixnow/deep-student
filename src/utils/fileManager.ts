@@ -7,7 +7,14 @@ import { isWebUiShell } from './platform';
 import { TauriAPI } from './tauriApi';
 import { getErrorMessage } from './errorUtils';
 
-function triggerWebBrowserDownload(data: Uint8Array, fileName: string, mimeType: string): { canceled: boolean; path: string } {
+interface SaveFileResult {
+  canceled: boolean;
+  path?: string;
+  /** Browser delivery cannot confirm the user accepted the download. */
+  downloadRequested?: boolean;
+}
+
+function triggerWebBrowserDownload(data: Uint8Array, fileName: string, mimeType: string): SaveFileResult {
   const safeName = fileName.trim() || 'deep-student-export';
   const copy = new Uint8Array(data.byteLength);
   copy.set(data);
@@ -18,10 +25,14 @@ function triggerWebBrowserDownload(data: Uint8Array, fileName: string, mimeType:
   anchor.download = safeName;
   anchor.style.display = 'none';
   document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-  return { canceled: false, path: safeName };
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+    // Allow time for the browser to take ownership of the blob while showing its save dialog.
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+  return { canceled: false, path: safeName, downloadRequested: true };
 }
 
 /**
@@ -173,6 +184,8 @@ const buildDefaultPath = (options: SaveDialogOptions): string | undefined => {
 };
 
 export function usesAndroidSaf(): boolean {
+  // Mobile WebUI also reports Android for layout, but has no native document picker.
+  if (isWebUiShell()) return false;
   const shell = readShellPlatform();
   return shell?.kind === 'mobile' && shell.os === 'android';
 }
@@ -220,7 +233,7 @@ export const fileManager = {
     return ensureArray(result);
   },
 
-  async saveFromSource(options: SaveSourceOptions): Promise<{ canceled: boolean; path?: string }> {
+  async saveFromSource(options: SaveSourceOptions): Promise<SaveFileResult> {
     if (usesAndroidSaf()) {
       const name = options.defaultFileName || options.sourcePath.split('/').pop() || 'export.bin';
       const saved = await invoke<{ path?: string } | null>('mobile_export_resource', { path: options.sourcePath, name });
@@ -238,6 +251,7 @@ export const fileManager = {
 
     try {
       await TauriAPI.copyFile(options.sourcePath, destPath);
+      if (isWebUiShell()) return { canceled: false, path: destPath, downloadRequested: true };
       return { canceled: false, path: destPath };
     } catch (error: unknown) {
       throw new Error(getErrorMessage(error));
@@ -253,7 +267,7 @@ export const fileManager = {
     return destPath ?? null;
   },
 
-  async saveTextFile(options: SaveTextOptions): Promise<{ canceled: boolean; path?: string }> {
+  async saveTextFile(options: SaveTextOptions): Promise<SaveFileResult> {
     if (usesAndroidSaf()) return fileManager.saveBinaryFile({
       ...options, data: new TextEncoder().encode(options.content), mimeType: 'text/plain',
     });
@@ -283,7 +297,7 @@ export const fileManager = {
     return TauriAPI.readFileAsText(path);
   },
 
-  async saveBinaryFile(options: SaveBinaryOptions): Promise<{ canceled: boolean; path?: string }> {
+  async saveBinaryFile(options: SaveBinaryOptions): Promise<SaveFileResult> {
     if (usesAndroidSaf()) {
       const fileName = options.defaultFileName || 'deep-student-export';
       const saved = await invoke<{ method: string; path?: string } | null>('mobile_save_document', options.data, {

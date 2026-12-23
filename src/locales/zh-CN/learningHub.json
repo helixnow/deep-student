@@ -1,6 +1,8 @@
 {
   "title": "资料库",
   "officeEditor": {
+    "findOriginal": "正在查找原文件。关闭查找可返回文档。",
+    "findOriginalEdits": "仅查找原文件，不含编辑内容。关闭查找可返回编辑。",
     "formulaPreview": "为避免编辑时丢失公式，此演示文稿以只读方式打开。",
     "loading": "正在排版…",
     "copyName": "{{name}}（编辑副本）.{{format}}",
@@ -29,6 +31,11 @@
     "retry": "重试"
   },
   "officeSelection": {
+    "section": "第 {{n}} 节",
+    "formulaUnavailable": "【该公式无法准确转写，请回到原文核对】",
+    "wordHint": "当前预览只能提取纯文字，可能遗漏公式。请切换到轻量预览，重新选取公式。",
+    "wordEmpty": "没有选到文字。若要摘录公式，请切换到轻量预览后重新选择。",
+    "convertedHint": "分页预览中的文字摘录可能遗漏公式。",
     "trigger": "选区",
     "actions": "选区操作",
     "reading": "正在读取选区",
@@ -124,6 +131,7 @@
     "deleteTitle": "确认删除",
     "export": "导出",
     "exportFolderZip": "导出为 ZIP",
+    "exportCanceled": "已取消导出",
     "exporting": "正在导出...",
     "exportNoFormats": "该资源不支持导出",
     "exportSaveTitle": "导出资源",
@@ -627,6 +635,9 @@
     "sortNone": "点击取消排序"
   },
   "epubPreview": {
+    "selectParagraph": "选段",
+    "tapParagraph": "点选正文",
+    "chooseText": "请点选一段正文，或再次点「点选正文」退出。",
     "loadFailed": "无法打开 EPUB",
     "loading": "正在打开电子书...",
     "readerToolbar": "电子书工具栏",
@@ -902,8 +913,8 @@
     "excerptKeys": "←→ 选片段　Enter 打开　Esc 关闭",
     "closeKey": "Esc 关闭",
     "previewKeys": "↑↓ 切换资料　Esc 关闭",
-    "searchCoverageMissing": "未配置嵌入模型，部分 PDF 正文可能尚未索引。可按文件名打开 PDF，再在文内查找。",
-    "searchCoverage": "搜索范围包括文件名、笔记正文和已有索引。可换个关键词，或打开 PDF 在文内查找。",
+    "searchCoverageMissing": "未配置嵌入模型。可搜文件名、笔记正文和已有索引。未索引的 PDF 请打开后查找。",
+    "searchCoverage": "可搜文件名、笔记正文和已索引内容。也可以打开 PDF，在文内查找。",
     "matchFromIndex": "[索引]",
     "memoryMeta": {
       "source": "记忆库",
@@ -1369,8 +1380,9 @@
     "no_content": "（无内容）",
     "open_editor": "编辑器",
     "no_profile": "暂无画像数据，系统会在积累足够记忆后生成。",
-    "profile_empty": "暂无画像数据。系统会在对话中自动积累你的偏好和背景。",
+    "profile_empty": "暂无记忆摘要。",
     "profile_title": "系统对我的了解",
+    "profile_source": "这里展示全局记忆摘要。学习记忆和经验笔记显示标题，分类摘要可能稍后更新。练习中的薄弱环节单独记录。",
     "purpose": "分类",
     "tree_empty": "暂无记忆树数据",
     "tree_load_error": "加载记忆树失败",
@@ -1486,11 +1498,11 @@
     },
     "kernelPanel": {
       "title": "学习偏好与目标",
-      "subtitle": "新对话自动按此偏好回答，对话中途保持稳定",
+      "subtitle": "新对话按适用范围带入偏好与目标",
       "collapsedEmptyHint": "设置回答方式、当前目标与薄弱环节",
       "collapsedSummary": "{{rules}} 条偏好 · {{goals}} 个目标",
       "addShort": "添加",
-      "privacyPaused": "隐私模式已暂停自动更新",
+      "privacyPaused": "隐私模式已开启",
       "reflectionButton": "梳理建议",
       "collapseSuggestions": "收起建议",
       "reflectionTitle": "检查重复或过期的偏好与薄弱环节",
@@ -1504,7 +1516,7 @@
       "noRulesHint": "还没有常驻要求，可添加你希望 AI 始终遵守的讲解方式",
       "pinnedLabel": "优先遵循",
       "pinnedBadge": "常驻",
-      "pinTitle": "勾选后每次新对话都会优先遵循这条要求",
+      "pinTitle": "新对话符合适用范围时，优先遵循这条要求",
       "addRulePlaceholder": "新增回答偏好，如：每次讲解后附 1 道同类练习题，先不给答案",
       "addRuleButton": "添加规则",
       "bindingScopeAria": "查看记忆范围",
@@ -1529,8 +1541,10 @@
       "addGoalPlaceholder": "添加目标，如：12 月前雅思达到 7.0",
       "addGoalButton": "添加",
       "removeGoalTitle": "移除目标",
-      "previewHeading": "新会话首轮自动读取的长期记忆注入内容",
-      "previewEmpty": "暂无常驻注入内容"
+      "previewHeading": "新对话首轮预览 · {{scope}}",
+      "previewScopeHint": "只预览当前范围。指定学科或任务的偏好仅在对话范围匹配时带入，设为常驻也不会扩大适用范围。",
+      "previewPaused": "记忆已停用，新对话不会自动带入这些偏好与目标。已保存的内容仍可查看和编辑。",
+      "previewEmpty": "当前范围暂无可自动带入的内容"
     }
   },
   "desktop": {
@@ -1875,7 +1889,7 @@
       "primaryNav": "题目集导航",
       "statsSummary": "学习进度摘要",
       "mastery": "掌握",
-      "correctRate": "正确率",
+      "correctRate": "作答正确率",
       "viewLoading": "视图加载中"
     },
     "library": {
@@ -2237,8 +2251,8 @@
     "ariaLabel": "今日学习汇总",
     "cardsShort": "闪卡",
     "cardsFull": "待复习闪卡",
-    "mistakesShort": "错题",
-    "mistakesFull": "待复习错题",
+    "mistakesShort": "题目",
+    "mistakesFull": "待复习题目",
     "notesShort": "笔记",
     "notesFull": "待复习笔记",
     "todosShort": "待办",

@@ -68,7 +68,7 @@ import {
   isLargeFormatPdfPage,
   type SavedColumnZoomBaseline,
 } from '../pdfViewportEnhance';
-import { PdfViewportPriorityContext, renderCancelablePdfCanvas } from './CancelablePdfCanvas';
+import { PdfViewportPriorityContext, PdfWindowActiveContext, renderCancelablePdfCanvas } from './CancelablePdfCanvas';
 import type { PinnedPdfRegion } from './PdfPinnedRegionsOverlay';
 import type { PinRegionPayload } from './PdfRegionCapture';
 import { receiveLibraryPdfSearch, type LibraryPdfTarget } from '@/events/libraryPdfSearch';
@@ -77,6 +77,7 @@ import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetS
 import { copyTextToClipboard } from '@/utils/clipboardUtils';
 import { openUrl } from '@/utils/urlOpener';
 import { isMobilePlatform } from '@/utils/platform';
+import { isBackHostActive } from '@/platform/navigation/backTarget';
 import { dstu } from '@/dstu';
 import { cancelPdfProcessing, retryPdfProcessing, startPdfProcessing } from '@/api/vfsPdfProcessingApi';
 import { refreshPdfProcessingStatus, usePdfProcessingProgress } from '@/hooks/usePdfProcessingProgress';
@@ -250,7 +251,10 @@ export interface EnhancedPdfViewerProps {
   onFileClear?: () => void;
   hasFile?: boolean;
   isDarkMode?: boolean;
-  onRegisterCommands?: (commands: { jumpToPage: (pageIndex: number) => void }) => void;
+  onRegisterCommands?: (commands: {
+    jumpToPage: (pageIndex: number) => void;
+    markQuoteLocated?: (pageNumber: number) => void;
+  }) => void;
   /** 是否启用文本选择（默认 true） */
   enableTextSelection?: boolean;
   /** 资源路径，用于持久化高亮批注（如 "/tb_xxx" 或 "/高考复习/tb_xxx"） */
@@ -449,7 +453,17 @@ const PdfPasswordPrompt: React.FC<{
  *  These are intentional fixed colors for annotation UX, not theme-dependent. */
 const HIGHLIGHT_COLORS = ACADEMIC_HIGHLIGHT_COLORS;
 
-const MemoPage = React.memo(Page);
+const MemoPage = React.memo(function PdfPage(props: React.ComponentProps<typeof Page>) {
+  const pageRef = useRef<HTMLDivElement>(null);
+  // PDF.js measures its transparent text with a canvas using the PDF's /Lang.
+  // Inheriting the UI locale here can select a different serif fallback and
+  // shift the browser's selection boundary by several glyphs at the end of a line.
+  const alignTextLanguage = useCallback(({ lang }: { lang: string | null }) => {
+    const layer = pageRef.current?.querySelector<HTMLElement>('.react-pdf__Page__textContent');
+    if (layer) layer.lang = lang ?? '';
+  }, []);
+  return <Page {...props} inputRef={pageRef} onGetTextSuccess={alignTextLanguage} />;
+});
 
 /**
  * 浮动菜单视口钳位：挂载后测量真实尺寸，经 resolveSelectionMenuFrame
@@ -559,17 +573,31 @@ export function observeDebouncedResize(
   }
   let timer: ReturnType<typeof setTimeout> | null = null;
   let latestEntries: ResizeObserverEntry[] = [];
+  let releaseObserver: MutationObserver | undefined;
+  const flush = () => {
+    timer = null;
+    // Leaving a tile changes the width once, often long before the drag ends.
+    // Rebuilding canvases and text layers then would block the remaining moves.
+    const shell = element.closest('.wb-shell-dragging, .wb-shell-resizing');
+    if (shell) {
+      releaseObserver = new MutationObserver(() => {
+        if (shell.matches('.wb-shell-dragging, .wb-shell-resizing')) return;
+        releaseObserver?.disconnect();
+        releaseObserver = undefined;
+        timer = setTimeout(flush, debounceMs);
+      });
+      releaseObserver.observe(shell, { attributes: true, attributeFilter: ['class'] });
+      return;
+    }
+    const settled = latestEntries;
+    latestEntries = [];
+    onResize(settled);
+  };
   const observer = new ResizeObserver((entries) => {
     latestEntries = entries;
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
-    timer = setTimeout(() => {
-      timer = null;
-      const settled = latestEntries;
-      latestEntries = [];
-      onResize(settled);
-    }, debounceMs);
+    if (releaseObserver) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(flush, debounceMs);
   });
   observer.observe(element);
   return () => {
@@ -578,6 +606,7 @@ export function observeDebouncedResize(
       timer = null;
     }
     latestEntries = [];
+    releaseObserver?.disconnect();
     observer.disconnect();
   };
 }
@@ -788,6 +817,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     pageIndex: number; matchIndex: number; ranges: Map<number, SearchItemRange[]>;
   } | null>(null);
   const pendingCenterRef = useRef(false);
+  const syncPendingMarkRef = useRef<(() => void) | null>(null);
   const cancelCueRef = useRef<(() => void) | undefined>(undefined);
   const startRectRef = useRef<DOMRect | undefined>(undefined);
   const interruptReadingJump = useCallback(() => {
@@ -1080,6 +1110,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     file, resourcePath, documentRetryKey, key: loadKeyRef.current + 1, active: true,
   }), [file, resourcePath, documentRetryKey]);
   const resizeAnchorRef = useRef<{ source: typeof fileSourceKey; index: number; fraction: number } | null>(null);
+  const hiddenPageRef = useRef<{ page: number; center: ReadingPosition['center'] } | null>(null);
   const prevFileSourceKeyRef = useRef(fileSourceKey);
   const replacedDocumentRef = useRef(false);
   const switchingDocument = prevFileSourceKeyRef.current !== fileSourceKey;
@@ -1103,6 +1134,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     setLibraryHit(null);
     pdfDocRef.current = null;
     resizeAnchorRef.current = null;
+    hiddenPageRef.current = null;
     docLoadSeqRef.current += 1;
     cancelOutlineResolution();
     releaseProgrammaticJumpLock();
@@ -1310,10 +1342,13 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       if (height > 0) {
         setContainerHeight(height);
       }
-      // 从复习页打开教材时，壳可能仍隐藏着阅读器。虚拟列表在零尺寸下无法跳页。
-      // 只重放仍有效的目标，用户触碰、换文档或收到新跳转都会释放或替换这把锁。
+      // 隐藏的阅读器首次恢复尺寸时才可跳页。若在防抖回调前已定位到引文或搜索结果，
+      // 该页已可用，不能再用页首覆盖更精确的位置。
+      if (width <= 0 || height <= 0) return;
+      // A kept-alive text layer may become visible without adding any new marks.
+      if (pendingCenterRef.current) syncPendingMarkRef.current?.();
       const pending = programmaticJumpRef.current;
-      if (pending?.waitingForViewport && width > 0 && height > 0) {
+      if (pending?.waitingForViewport && !pending.alignedToMatch) {
         releaseProgrammaticJumpLock();
         scrollToPageRef.current(pending.targetPage);
       }
@@ -1741,6 +1776,29 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     setSearchProgress(null);
   }, [abortSearchTask, interruptReadingJump]);
 
+  // 切课会卸载整个窗口。只在离开可见视图时测量并保存页内位置，
+  // 不在滚动热路径读布局。无资源路径的临时预览不能按同名文件共享位置。
+  const isWindowActive = React.useContext(PdfWindowActiveContext);
+  useLayoutEffect(() => {
+    if (!isWindowActive) return;
+    hiddenPageRef.current = null;
+    const rememberPosition = () => {
+      const viewport = pageContainerRef.current;
+      if (!viewport || !initialScrollDoneRef.current || !numPagesRef.current) return;
+      const page = currentPageRef.current;
+      const center = captureReadingCenter(viewport, page);
+      hiddenPageRef.current = { page, center };
+      if (resourcePath && center && !pendingRestoreRef.current) {
+        savePdfViewState(resourcePath, { ...loadPdfViewState(resourcePath), page, center });
+      }
+    };
+    window.addEventListener('pagehide', rememberPosition);
+    return () => {
+      window.removeEventListener('pagehide', rememberPosition);
+      rememberPosition();
+    };
+  }, [fileSourceKey, isWindowActive, resourcePath]);
+
   // 先同步读写 ref，保证按住快捷键时，后一次看到的是上一跳的目的地。
   const capturePosition = useCallback((): ReadingPosition => {
     const page = currentPageRef.current;
@@ -1748,10 +1806,14 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     if (pending?.page === page && pending.position) return pending.position;
     const viewport = pageContainerRef.current;
     const selected = selectedMatchRef.current;
+    const hidden = hiddenPageRef.current;
+    const center = viewport && !pendingCenterRef.current
+      ? captureReadingCenter(viewport, page) ?? (hidden?.page === page ? hidden.center : undefined)
+      : undefined;
     return {
       mode: zoomModeRef.current,
       scale: pendingScaleRef.current ?? scaleRef.current,
-      center: viewport && !pendingCenterRef.current ? captureReadingCenter(viewport, page) : undefined,
+      center,
       match: selected && searchResultsRef.current[selected.index]?.pageIndex === page ? selected : undefined,
     };
   }, []);
@@ -2026,10 +2088,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       return;
     }
 
-    const centerMark = (el: Element) => {
-      const elRect = el.getBoundingClientRect();
-      const vpRect = viewport.getBoundingClientRect();
-      if (vpRect.height <= 0) return;
+    const centerMark = (elRect: DOMRect, vpRect: DOMRect) => {
       // 虚拟列表先按页首对齐。文字层就绪后，页内命中才是滚动目标。
       // 留住页码锁，避免横屏短视口被后续测高拉回页首。
       const lock = programmaticJumpRef.current;
@@ -2058,22 +2117,28 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     const syncMark = () => {
       const activeEl = applyActiveSearchMarkInViewport(viewport, currentSearchMatch);
       if (!activeEl || !pendingCenterRef.current) return;
+      const vpRect = viewport.getBoundingClientRect();
+      const elRect = activeEl.getBoundingClientRect();
+      if (!vpRect.width || !vpRect.height || !elRect.width || !elRect.height) return;
       pendingCenterRef.current = false;
-      if (!searchPosition.exact) centerMark(activeEl);
+      if (!searchPosition.exact) centerMark(elRect, vpRect);
       cancelCueRef.current = animateReadingMark(viewport, startRectRef.current, activeEl);
       startRectRef.current = undefined;
     };
 
+    syncPendingMarkRef.current = syncMark;
     syncMark();
     // 缩放、滚出虚拟窗口再返回时 TextLayer 会重建。只补标色，不再抢滚动。
-    if (typeof MutationObserver === 'undefined') return;
-    const observer = new MutationObserver((changes) => {
+    const observer = typeof MutationObserver === 'undefined' ? null : new MutationObserver((changes) => {
       if (changes.some(change => Array.from(change.addedNodes).some(node =>
         node instanceof Element && (node.matches('mark.ds-search-mark') || node.querySelector('mark.ds-search-mark')),
       ))) syncMark();
     });
-    observer.observe(viewport, { childList: true, subtree: true });
-    return () => observer.disconnect();
+    observer?.observe(viewport, { childList: true, subtree: true });
+    return () => {
+      observer?.disconnect();
+      syncPendingMarkRef.current = null;
+    };
   }, [showSearch, currentSearchMatch, searchPosition, updateHistory]);
 
   // 打开侧栏抽屉时清除正文残余划词选区与浮层，避免气泡悬在抽屉上方
@@ -2548,19 +2613,21 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const goToPage = useCallback(
     (
       page: number,
-      jumpOptions?: { recordJump?: boolean; forceJump?: boolean; label?: string },
+      jumpOptions?: { recordJump?: boolean; forceJump?: boolean; withinPage?: boolean; label?: string },
     ) => {
       ++outlineRequestRef.current;
       const totalPages = numPages || numPagesRef.current;
       if (totalPages <= 0) return;
       const targetPage = Math.max(1, Math.min(page, totalPages));
       const fromPage = currentPageRef.current;
-      if (jumpOptions?.recordJump !== false && targetPage !== fromPage) {
+      if (jumpOptions?.recordJump !== false && (targetPage !== fromPage || jumpOptions?.withinPage)) {
+        const position = capturePosition();
         updateHistory(recordReadingJump(jumpHistoryRef.current, fromPage, targetPage, {
           force: jumpOptions?.forceJump,
+          withinPage: jumpOptions?.withinPage && !!position.center,
           label: jumpOptions?.label,
           minDelta: viewModeRef.current === 'dual' ? 3 : 2,
-          position: capturePosition(),
+          position,
         }));
       }
       interruptReadingJump();
@@ -3074,6 +3141,13 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   }, []);
   useEffect(() => clearHighlightFocusTimers, [clearHighlightFocusTimers, fileSourceKey]);
 
+  // Once the passage is in view, late page measurements must not pull it
+  // back to the top of the page.
+  const markQuoteLocated = useCallback((pageNumber: number) => {
+    const lock = programmaticJumpRef.current;
+    if (lock?.targetPage === pageNumber) lock.alignedToMatch = true;
+  }, []);
+
   const focusHighlight = useCallback((hl: Pick<Highlight, 'id' | 'pageIndex'>) => {
     clearHighlightFocusTimers();
     setFocusedHighlightId(null);
@@ -3091,6 +3165,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       const rect = layer?.querySelector('.ds-pdf__highlight-rect');
       if (rect) {
         // 跳页的虚拟列表平滑滚动已把目标页带近，这里再精确到矩形本身
+        markQuoteLocated(hl.pageIndex);
         rect.scrollIntoView({ block: 'center', behavior: 'smooth' });
         setFocusedHighlightId(hl.id);
         highlightFocusFadeTimerRef.current = window.setTimeout(() => {
@@ -3105,7 +3180,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       // 超时静默放弃：goToPage 已完成页级跳转，定位闪烁是增强不是承诺
     };
     tryLocate();
-  }, [clearHighlightFocusTimers, goToPage]);
+  }, [clearHighlightFocusTimers, goToPage, markQuoteLocated]);
   
   // 开始编辑书签
   const startEditBookmark = useCallback((bookmark: Bookmark) => {
@@ -4000,6 +4075,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     if (!container) return;
 
     const pdfHasFocus = (target: EventTarget | null) => {
+      if (!isBackHostActive(container)) return false;
       if (!(target instanceof Node)) {
         return container === document.activeElement || container.contains(document.activeElement);
       }
@@ -4273,12 +4349,11 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   }, [file]);
 
   // ========== 键盘焦点保障 ==========
-  // 快捷键监听挂在容器上，需要容器持有焦点。文档就绪后自动 focus 容器
-  // （仅当前焦点不在任何输入类元素时），保证 ←→/±/Ctrl+F 开箱即用。
+  // 分屏中的可见 PDF 也会加载。只有当前宿主可交互且页面上没有焦点时才接管键盘。
   useEffect(() => {
     if (numPages === 0) return;
     const container = containerRef.current;
-    if (!container) return;
+    if (!isBackHostActive(container)) return;
     const active = document.activeElement;
     if (!active || active === document.body) {
       container.focus({ preventScroll: true });
@@ -4597,7 +4672,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     // coverOffset / trimMargins 改变行配对或裁切高度，同样需要重排
   }, [pageRowCount, pageVirtualizer, pageWidth, containerWidth, viewMode, rotation, basePageSize, coverOffset, trimMargins, fileSourceKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const scheduleSettleStep = (lock: ProgrammaticJumpLock) => {
       if (jumpSettleRafRef.current !== null) {
         cancelAnimationFrame(jumpSettleRafRef.current);
@@ -4690,6 +4765,19 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   }, [pageRowCount, pageVirtualizer, getRowIndexForPage, fileSourceKey, releaseProgrammaticJumpLock]);
 
   useLayoutEffect(() => {
+    // Reuse the in-page history alignment once virtual rows are available.
+    // A newer page request or an explicit jump always owns navigation.
+    const saved = persistedViewStateRef.current;
+    if (!switchingDocument && !initialScrollDoneRef.current && !pendingRestoreRef.current
+      && pageRowCount > 0 && saved?.center && saved.page && saved.page <= numPages
+      && (initialPage === undefined || initialPage + 1 === saved.page)) {
+      initialScrollDoneRef.current = true;
+      replacedDocumentRef.current = false;
+      pendingRestoreRef.current = {
+        page: saved.page,
+        position: { mode: zoomModeRef.current, scale: scaleRef.current, center: saved.center },
+      };
+    }
     const target = pendingRestoreRef.current;
     const center = target?.position?.center;
     if (!target || !center) {
@@ -4718,12 +4806,13 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     };
     restore();
     return () => cancelAnimationFrame(frame);
-  }, [jumpHistory, fileSourceKey, pageWidth, zoomMode]);
+  }, [jumpHistory, fileSourceKey, pageWidth, zoomMode, pageRowCount, numPages, switchingDocument, initialPage]);
 
   // 在 scrollToPageRef 更新后注册命令。父组件可能在注册回调中立即请求定位。
   useEffect(() => {
     if (onRegisterCommands) {
       onRegisterCommands({
+        markQuoteLocated,
         jumpToPage: (pageIndex: number) => {
           if (!fileSourceKey.active || !numPagesRef.current) return;
           ++outlineRequestRef.current;
@@ -4735,7 +4824,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         }
       });
     }
-  }, [fileSourceKey, onRegisterCommands, flashAgentFocusPage]);
+  }, [fileSourceKey, onRegisterCommands, flashAgentFocusPage, markQuoteLocated]);
 
   // 用户手动滚动/触控立即解除程序化跳页锁，确保绝不与用户抢滚动权
   useEffect(() => {
@@ -4865,6 +4954,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     // 源变化的首帧仍可能留着旧 numPages，不能用它裁剪新文档的定位页码。
     numPages: switchingDocument ? 0 : numPages,
     onRevealFeedback: (feedback) => {
+      if (feedback.status === 'exact') markQuoteLocated(feedback.page);
       if (feedback.status !== 'degraded') return;
       const { reason, page, requestedPage } = feedback;
       const message = reason === 'out-of-range'
@@ -4878,7 +4968,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     },
     onNavigate: (targetPage) => {
       initialScrollDoneRef.current = true;
-      goToPage(targetPage, { forceJump: true });
+      goToPage(targetPage, { forceJump: true, withinPage: true });
     },
   });
   const displayedAnchorPulse = anchorPulseOverlay && rotateNormalizedRect(anchorPulseOverlay.rect, rotation);
@@ -5388,18 +5478,24 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   // onSelect：移动端内联子屏点击后需要额外关闭面板
   const renderThumbnail = useCallback((pageNum: number, onSelect?: () => void) => {
     const placeholderHeight = Math.ceil(effectiveThumbnailWidth * 1.414);
+    const selectPage = () => {
+      goToPage(pageNum);
+      onSelect?.();
+    };
     return (
       <div
         className={`ds-thumbnail-item ${currentPage === pageNum ? 'active' : ''}`}
-        onClick={() => {
-          goToPage(pageNum);
-          onSelect?.();
+        onClick={(event) => {
+          // The thumbnail link prevents its default action and calls onItemClick.
+          // Leave the caption, padding and loading placeholder clickable too.
+          if (!event.defaultPrevented) selectPage();
         }}
         style={{ minHeight: placeholderHeight + 30 }}
       >
         {pdfDocRef.current && thumbnailsCanvasReady ? (
           <Thumbnail
             pageNumber={pageNum}
+            onItemClick={selectPage}
             width={effectiveThumbnailWidth}
             pdf={pdfDocRef.current}
             devicePixelRatio={thumbnailDpr}

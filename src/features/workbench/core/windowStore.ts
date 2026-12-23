@@ -29,14 +29,12 @@ import type {
 } from './types';
 import { getTiledPeerWindow } from './tiling';
 import { appRegistry } from './appRegistry';
-import { FLOATING_DOCK_CLEARANCE, TITLEBAR_HEIGHT } from './metrics';
+import { FLOATING_DOCK_CLEARANCE, MOVE_KEEP_VISIBLE_X, TITLEBAR_HEIGHT } from './metrics';
 
 const Z_BASE = 10;
 const CASCADE_STEP = 24;
 const CASCADE_ORIGIN = 48;
 const SMALL_DESKTOP_WIDTH = 1280;
-/** desktopSize 收缩时保证 floating 窗口至少露出的边缘宽度 */
-const MIN_VISIBLE_EDGE = 48;
 
 /**
  * O11：zTop 达到该值时，在同一次 set 内把全部窗口 zIndex 紧凑重排回 Z_BASE 起点
@@ -230,8 +228,8 @@ function adaptFrameToDesktop(
     w = Math.max(minSize.w, w * fit);
     h = Math.max(minSize.h, h * fit);
   }
-  const maxX = Math.max(0, desktop.w - MIN_VISIBLE_EDGE);
-  const minX = Math.min(0, MIN_VISIBLE_EDGE - w);
+  const maxX = Math.max(0, desktop.w - MOVE_KEEP_VISIBLE_X);
+  const minX = Math.min(0, MOVE_KEEP_VISIBLE_X - w);
   x = clampNumber(x, minX, maxX);
   y = clampNumber(y, 0, Math.max(0, desktop.h - TITLEBAR_HEIGHT));
   // 原本可见的边不能因桌面缩小而消失。按轴判断，保留用户主动停放在屏外的位置。

@@ -417,7 +417,11 @@ export default definePlugin<MemoryPluginConfig | undefined>({
         return wire;
       }));
     ctx.commands.register<Commands['memory_set_privacy_mode']['args']>('memory_set_privacy_mode', ({ enabled }) =>
-      commandResult(() => { service.setPrivacyMode(enabled); return null; }));
+      commandResult(() => {
+        service.setPrivacyMode(enabled);
+        changed('privacy_mode', []);
+        return null;
+      }));
     ctx.commands.register<Commands['memory_set_auto_create_subfolders']['args']>('memory_set_auto_create_subfolders', ({ enabled }) =>
       commandResult(() => { service.setAutoCreateSubfolders(enabled); return null; }));
     ctx.commands.register<Commands['memory_set_default_category']['args']>('memory_set_default_category', ({ category }) =>

@@ -68,6 +68,25 @@ describe('src/cmd/anki_connect.rs::save_anki_cards_semantics_tests', () => {
     ) ?? 0;
   }
 
+  it.each(['例句', '', '{{c1::some}} / {{c2::school}}'])('keeps a manual Basic template with supplemental Text=%s as one question', async (text) => {
+    const request = saveRequest('manual-template', [{
+      ...cardPayload('dictation', '文具', 'stationery'),
+      template_id: 'dictation-template',
+      fields: { _source_origin: 'manual', Question: '文具', Answer: 'stationery', Text: text },
+    }]);
+    request.options = {
+      deck_name: '英语', note_type: 'Basic', enable_images: false, max_cards_per_mistake: 1,
+      template_id: 'dictation-template',
+    };
+    const { savedIds } = await save(request);
+    expect(savedIds).toEqual(['dictation']);
+    const stored = db.one<{ front: string; back: string; text: string | null; extra_fields_json: string }>(
+      'SELECT front, back, text, extra_fields_json FROM anki_cards WHERE id = ?1', ['dictation'],
+    );
+    expect(stored).toMatchObject({ front: '文具', back: 'stationery', text: null });
+    expect(JSON.parse(stored!.extra_fields_json)).toMatchObject({ Text: text, Question: '文具', Answer: 'stationery' });
+  });
+
   it('temporary_and_missing_ids_are_replaced_and_mapped_in_input_order', async () => {
     const response = await save(saveRequest('doc-durable-ids', [
       cardPayload(null, 'missing', 'a'),

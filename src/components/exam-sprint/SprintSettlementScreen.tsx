@@ -1,24 +1,140 @@
 import React, { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, ArrowsClockwise, Play } from '@phosphor-icons/react';
+import { ArrowRight, ArrowsClockwise, CaretDown, Play } from '@phosphor-icons/react';
+import { isAnswerQuestionImage, normalizeQuestionImageRole } from '@/api/questionBankApi';
+import { practiceAnswerText } from '@/components/practice/practiceAnswerText';
+import { AnswerImageStrip } from '@/components/question-types/AnswerImageStrip';
 import { DsButton } from '@/components/ui/DsButton';
 import { APP_EVENTS, dispatchAppEvent } from '@/events';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { cn } from '@/utils/cn';
+import { SprintMathOrPlainText } from './cards/SprintCompoundChrome';
+import type { SprintCheckpointInput } from './sprintCheckpointStorage';
 import {
   formatReadinessPercent,
   formatSignedDeltaPoints,
   formatWholePercent,
   type ConceptMasteryDelta,
+  type SprintCompletedItemRecord,
+  type SprintMistakeItem,
+  type SprintMistakeQuestionImage,
   type SprintSessionSettlement,
 } from './sprintContracts';
 
+type SprintRound = Pick<SprintCheckpointInput, 'plan' | 'completedRecords'>;
+
 export interface SprintSettlementScreenProps {
   settlement: SprintSessionSettlement;
+  round?: SprintRound;
   deferredBacklogCount?: number;
   onFinish: () => void;
   onExtraSprint?: (minutes: number) => void;
   onReinforceConcept?: (concept: string) => void;
+}
+
+const ratingLabels = { 1: 'again', 2: 'hard', 3: 'good', 4: 'easy' } as const;
+
+function RecapImages({ images }: { images: SprintMistakeQuestionImage[] }) {
+  // Preloaded plans may supply the image itself instead of a VFS attachment ID.
+  return (
+    <div className="flex flex-wrap gap-2">
+      {images.map((image, index) => /^(?:data:image\/|https?:\/\/|blob:)/i.test(image.id) ? (
+        <img key={index} src={image.id} alt={image.name} loading="lazy" className="max-h-56 max-w-full object-contain" />
+      ) : (
+        <AnswerImageStrip key={index} images={[image]} readOnly />
+      ))}
+    </div>
+  );
+}
+
+function QuestionRecap({ item, attempts }: { item: SprintMistakeItem; attempts: SprintCompletedItemRecord[] }) {
+  const { t } = useTranslation('review');
+  const hasChoices = !!item.options?.length || item.questionType === 'true_false';
+  const promptImages = item.images?.filter(image => !isAnswerQuestionImage(image) && normalizeQuestionImageRole(image.role) !== 'source');
+  const answerImages = item.images?.filter(isAnswerQuestionImage);
+  const describeAnswer = (value: string) => {
+    if (item.questionType === 'fill_blank') return practiceAnswerText({ questionType: 'fill_blank' }, value);
+    if (item.questionType === 'true_false' && !item.options?.length) {
+      if (value === 'T' || value === 'true') return `T · ${t('structured.trueLabel')}`;
+      if (value === 'F' || value === 'false') return `F · ${t('structured.falseLabel')}`;
+    }
+    if (!item.options?.length) return value;
+    const keys = item.options.every(option => option.key.length === 1) ? [...value] : [value];
+    const texts = keys.map(key => item.options?.find(option => option.key === key)?.content);
+    return texts.every(Boolean) ? `${value} · ${texts.join(' / ')}` : value;
+  };
+
+  return (
+    <li className="space-y-1.5 py-3 text-sm [overflow-wrap:anywhere] marker:text-muted-foreground">
+      <SprintMathOrPlainText text={item.content || item.examName || t('card.question')} className="overflow-x-auto font-medium" />
+      {promptImages?.length ? <RecapImages images={promptImages} /> : null}
+      {attempts.map(({ choiceAnswer, rating }, index) => (
+        <div key={index} className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          {attempts.length > 1 ? (
+            <span className="text-xs text-muted-foreground">{t('examSprint.settlement.attempt', { number: index + 1 })}</span>
+          ) : null}
+          {choiceAnswer ? (
+            <span className="min-w-0 overflow-x-auto">
+              <span className="text-muted-foreground">{t('examSprint.settlement.yourChoice')} </span>
+              <SprintMathOrPlainText text={describeAnswer(choiceAnswer)} inline />
+            </span>
+          ) : choiceAnswer === null && hasChoices ? (
+            <span>{t('examSprint.settlement.noSelection')}</span>
+          ) : null}
+          <span className="text-xs text-muted-foreground">
+            {t('examSprint.settlement.selfRating', { rating: t(`examSprint.player.rating.${ratingLabels[rating]}`) })}
+          </span>
+        </div>
+      ))}
+      {item.answer?.trim() || answerImages?.length ? (
+        <div className="overflow-x-auto">
+          <span className="text-muted-foreground">{t('examSprint.player.canonicalAnswer')} </span>
+          {item.answer ? <SprintMathOrPlainText text={describeAnswer(item.answer)} inline /> : null}
+          {answerImages?.length ? <RecapImages images={answerImages} /> : null}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+function SprintAnswerReview({ plan, completedRecords }: SprintRound) {
+  const { t } = useTranslation('review');
+  const [expanded, setExpanded] = React.useState(false);
+  const listId = React.useId();
+  const records = new Map<string, SprintCompletedItemRecord[]>();
+  for (const record of completedRecords) {
+    if (record.kind !== 'mistake_question') continue;
+    const attempts = records.get(record.sprintItemId) ?? [];
+    attempts.push(record);
+    records.set(record.sprintItemId, attempts);
+  }
+  const questions = plan.items.flatMap(item => {
+    if (item.kind !== 'mistake_question') return [];
+    const attempts = records.get(item.sprintItemId)?.filter(record => record.questionId === item.questionId);
+    return attempts?.length ? [{ item, attempts }] : [];
+  });
+  if (!questions.length) return null;
+
+  return (
+    <section className="min-w-0 rounded-xl border border-border/35 bg-card">
+      <DsButton
+        type="button"
+        variant="ghost"
+        aria-expanded={expanded}
+        aria-controls={listId}
+        onClick={() => setExpanded(open => !open)}
+        className="!h-auto w-full !justify-between gap-2 !whitespace-normal rounded-xl px-4 py-3 text-left text-sm leading-normal text-foreground"
+      >
+        {t('examSprint.settlement.reviewAnswers', { total: questions.length })}
+        <CaretDown aria-hidden="true" size={16} className={cn('shrink-0', expanded && 'rotate-180')} />
+      </DsButton>
+      <ol id={listId} hidden={!expanded} className="list-decimal divide-y divide-border/35 border-t border-border/35 pl-9 pr-4">
+        {expanded && questions.map(({ item, attempts }) => (
+          <QuestionRecap key={item.sprintItemId} item={item} attempts={attempts} />
+        ))}
+      </ol>
+    </section>
+  );
 }
 
 function getConceptOutcomeBarClass(outcome: ConceptMasteryDelta['outcome']): string {
@@ -35,6 +151,7 @@ function getConceptOutcomeBarClass(outcome: ConceptMasteryDelta['outcome']): str
 
 export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
   settlement,
+  round,
   deferredBacklogCount,
   onFinish,
   onExtraSprint,
@@ -333,6 +450,10 @@ export const SprintSettlementScreen: React.FC<SprintSettlementScreenProps> = ({
           </div>
         </div>
       </section>
+
+      {round?.plan.planSessionId === settlement.planSessionId ? (
+        <SprintAnswerReview plan={round.plan} completedRecords={round.completedRecords} />
+      ) : null}
 
       {visibleConcepts.length > 0 ? (
         <section

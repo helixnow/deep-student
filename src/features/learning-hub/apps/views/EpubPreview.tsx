@@ -18,6 +18,7 @@ import {
   TextAa,
 } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
+import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { PreviewEmbeddedToolbarActionsSlot } from '@/components/shared/PreviewToolbarSlotContext';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
@@ -25,6 +26,7 @@ import { getErrorMessage } from '@/utils/errorUtils';
 import { isImeComposing } from '@/utils/keyboard';
 import {
   EPUB_SEARCH_RESULT_LIMIT,
+  epubPassageAt,
   loadEpubBook,
   markEpubSearchHits,
   renderEpubChapter,
@@ -239,6 +241,32 @@ const EpubReader: React.FC<EpubPreviewProps> = ({
     setFrameElement(element);
   }, []);
   const iframeSelection = useIframeTextSelection(frameElement);
+  // A touch browser may reserve long press for its own callout. Let readers
+  // explicitly select one passage without intercepting ordinary reading taps.
+  const [selectParagraph, setSelectParagraph] = useState(false);
+  useEffect(() => { setSelectParagraph(false); }, [frameElement, isNarrow, isActive, sidebarOpen]);
+  useEffect(() => {
+    const doc = frameElement?.contentDocument;
+    if (!doc || !selectParagraph) return;
+    const pick = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const passage = epubPassageAt(event.target as Element | null);
+      const selection = doc.defaultView?.getSelection();
+      if (!passage || !selection) {
+        showGlobalNotification('info', t('learningHub:epubPreview.chooseText'));
+        return;
+      }
+      const range = doc.createRange();
+      range.selectNodeContents(passage);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      setSelectParagraph(false);
+    };
+    // eslint-disable-next-line no-restricted-syntax -- same-origin reader iframe
+    doc.addEventListener('click', pick, true);
+    return () => doc.removeEventListener('click', pick, true);
+  }, [frameElement, selectParagraph, t]);
   const chapterIndexRef = useRef(chapterIndex);
   chapterIndexRef.current = chapterIndex;
   const resolveChapterLocator = useCallback(() => `chapter:${chapterIndexRef.current + 1}`, []);
@@ -788,8 +816,23 @@ const EpubReader: React.FC<EpubPreviewProps> = ({
       if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 2) return;
       pageBy(dx < 0 ? 1 : -1);
     };
+    // The mobile toolbar takes up space below the iframe. Keep the selected
+    // passage in the reduced viewport, without fighting subsequent manual scrolls.
+    const onFrameResize = () => {
+      const selection = frameWindow.getSelection();
+      const height = frameWindow.innerHeight;
+      if (height && selection?.rangeCount && !selection.isCollapsed) {
+        const { top, bottom } = selection.getRangeAt(0).getBoundingClientRect();
+        const margin = 12;
+        const delta = top < margin || bottom - top > height - 2 * margin
+          ? top - margin
+          : Math.max(0, bottom + margin - height);
+        if (delta) frameWindow.scrollBy({ top: delta, behavior: 'instant' });
+      }
+      updateProgress();
+    };
     frameWindow.addEventListener('scroll', updateProgress, { passive: true });
-    frameWindow.addEventListener('resize', updateProgress);
+    frameWindow.addEventListener('resize', onFrameResize);
     // The EPUB document lives in an iframe and cannot use the app-level event registry.
     // eslint-disable-next-line no-restricted-syntax
     document.addEventListener('selectionchange', updateSelection);
@@ -803,7 +846,7 @@ const EpubReader: React.FC<EpubPreviewProps> = ({
     document.addEventListener('touchend', handleTouchEnd, { passive: true });
     iframeCleanupRef.current = () => {
       frameWindow.removeEventListener('scroll', updateProgress);
-      frameWindow.removeEventListener('resize', updateProgress);
+      frameWindow.removeEventListener('resize', onFrameResize);
       document.removeEventListener('selectionchange', updateSelection);
       document.removeEventListener('click', handleClick);
       document.removeEventListener('keydown', handleKeyDown);
@@ -1211,6 +1254,17 @@ const EpubReader: React.FC<EpubPreviewProps> = ({
             onLoad={handleFrameLoad}
           />}
           <footer className="epub-preview-footer">
+            {isNarrow && (
+              <DsButton
+                size="sm"
+                variant="ghost"
+                disabled={loading || !frameElement}
+                aria-pressed={selectParagraph}
+                onClick={() => setSelectParagraph((value) => !value)}
+              >
+                {t(selectParagraph ? 'learningHub:epubPreview.tapParagraph' : 'learningHub:epubPreview.selectParagraph')}
+              </DsButton>
+            )}
             <DsButton variant="ghost" size="icon" iconOnly disabled={chapterIndex === 0} onClick={() => navigateToChapter(chapterIndex - 1)} title={t('learningHub:epubPreview.previousChapter')} aria-label={t('learningHub:epubPreview.previousChapter')}>
               <CaretLeft size={16} />
             </DsButton>

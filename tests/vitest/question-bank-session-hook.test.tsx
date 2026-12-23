@@ -74,6 +74,133 @@ describe('useQuestionBankSession', () => {
     useQuestionBankStore.setState({ practiceSessions: {} });
   });
 
+  it('tracks the selected drill instead of the whole bank and restores a partial round independently', async () => {
+    const questions = ['q1', 'q2', 'q3'].map(id => ({ ...makeStoreQuestion(id, id), updated_at: 'v1' }));
+    mockInvoke.mockImplementation(async (cmd: string, args) => {
+      if (cmd === 'qbank_get_stats') return makeStats();
+      if (cmd === 'qbank_list_questions') return { questions, total: 3, page: 1, page_size: 50, has_more: false };
+      if (cmd === 'qbank_submit_answer') return {
+        updated_question: questions.find(q => q.id === args.request.question_id),
+        updated_stats: { ...makeStats(1), total_attempts: 1, total_correct: 1 },
+        is_correct: true, submission_id: 'answer',
+      };
+      throw new Error(cmd);
+    });
+    const first = { id: 'one', scope_id: 'exam', question_ids: ['q2'], revision: 0, title: 'Tag' };
+    const resumed = { ...first, id: 'next', question_ids: ['q1', 'q3'], revision: 4, initialResults: [{
+      question_id: 'q1', status: 'correct' as const, is_correct: true, score: 100, feedback: null,
+      submission_id: 'saved', source_available: true, error: null,
+    }] };
+    const { result, rerender } = renderHook(({ round }) => useQuestionBankSession({ examId: 'exam', immediatePractice: round }),
+      { initialProps: { round: first } });
+    await waitFor(() => expect(result.current.questions).toHaveLength(3));
+    const store = useQuestionBankStore.getState();
+    const progress = () => useQuestionBankStore.getState().practiceSessions[getPracticeSessionKey(result.current.practiceSessionOwner!)!];
+    expect(progress()?.questionIds).toEqual(['q2']);
+    await act(async () => {
+      const displayed = { ...result.current.questions[1]!, materials: [{ id: 'material', version: 3, content: 'Shown', images: [] }] };
+      const answer = await result.current.submitAnswer('q2', 'A', undefined, 64, displayed);
+      store.recordPracticeSessionAnswer(result.current.practiceSessionOwner!, 'q2', answer.isCorrect);
+    });
+    expect(progress()?.answeredIds).toEqual(progress()?.questionIds);
+    expect(mockInvoke).toHaveBeenCalledWith('qbank_submit_answer', { request: expect.objectContaining({
+      immediate_practice: { ...first, elapsed_seconds: 64, expected_updated_at: 'v1', expected_materials: [{ id: 'material', version: 3 }] },
+    }) });
+    expect(result.current.stats).toMatchObject({ totalAttempts: 1, totalCorrect: 1 });
+    rerender({ round: resumed });
+    expect(progress()).toMatchObject({ questionIds: ['q1', 'q3'], answeredIds: ['q1'], correctQuestionCount: 1 });
+    await act(async () => { await result.current.submitAnswer('q3', 'A', undefined, 45); });
+    expect(mockInvoke).toHaveBeenLastCalledWith('qbank_submit_answer', { request: expect.objectContaining({
+      immediate_practice: expect.objectContaining({ id: 'next', revision: 4, elapsed_seconds: 45 }),
+    }) });
+  });
+
+  it.each([true, false])('counts only live or answered drill questions when deletion arrives before submit = %s', async refreshed => {
+    const rows = ['q1', 'q2', 'q3', 'outside'].map(id => makeStoreQuestion(id, id));
+    let questions = rows;
+    const stats = () => ({ ...makeStats(), total_count: questions.length });
+    mockInvoke.mockImplementation(async (command, args) => {
+      if (command === 'qbank_get_stats') return stats();
+      if (command === 'qbank_list_questions') return { questions, total: questions.length, page: 1, page_size: 50, has_more: false };
+      if (command === 'qbank_submit_answer') return {
+        updated_question: rows.find(q => q.id === args.request.question_id), updated_stats: stats(),
+        is_correct: true, submission_id: args.request.question_id,
+      };
+      throw new Error(command);
+    });
+    const round = { id: 'deleted', scope_id: 'exam', question_ids: ['q1', 'q2', 'q3'], revision: 0, title: 'Drill' };
+    const { result } = renderHook(() => useQuestionBankSession({ examId: 'exam', immediatePractice: round }));
+    await waitFor(() => expect(result.current.questions).toHaveLength(4));
+    const owner = result.current.practiceSessionOwner!;
+    const answer = async (id: string) => {
+      const response = await result.current.submitAnswer(id, 'A', undefined, 12);
+      return useQuestionBankStore.getState().recordPracticeSessionAnswer(owner, id, response.isCorrect);
+    };
+    await act(async () => { await answer('q1'); });
+    act(() => result.current.navigate(1));
+    questions = rows.slice(2);
+    if (refreshed) {
+      await act(async () => { await result.current.loadQuestions(); });
+      expect(result.current.currentQuestion?.id).toBe('q3');
+    }
+    await act(async () => {
+      expect(await answer('q3')).toMatchObject({
+        questionIds: ['q1', 'q3'], answeredIds: ['q1', 'q3'], correctQuestionCount: 2,
+      });
+    });
+    expect(mockInvoke).toHaveBeenCalledWith('qbank_submit_answer', { request: expect.objectContaining({
+      question_id: 'q3', immediate_practice: expect.objectContaining({ revision: 1 }),
+    }) });
+  });
+
+  it('defers a synced deletion of the current drill question until its unsaved answer is clean', async () => {
+    let questions = [makeStoreQuestion('q1', 'First'), makeStoreQuestion('q2', 'Second')];
+    mockInvoke.mockImplementation(async command => {
+      if (command === 'qbank_get_stats') return { ...makeStats(), total_count: questions.length };
+      if (command === 'qbank_list_questions') return { questions, total: questions.length, page: 1, page_size: 50, has_more: false };
+      throw new Error(command);
+    });
+    const round = { id: 'dirty', scope_id: 'exam', question_ids: ['q1', 'q2'], revision: 0, title: 'Drill' };
+    const { result } = renderHook(() => useQuestionBankSession({ examId: 'exam', immediatePractice: round }));
+    await waitFor(() => expect(result.current.questions).toHaveLength(2));
+    act(() => {
+      result.current.navigate(0);
+      result.current.setDrillDraftDirty(true);
+    });
+    questions = questions.slice(1);
+    await act(async () => { notifyLearningSync('vfs'); });
+    expect(result.current.currentQuestion?.id).toBe('q1');
+    act(() => result.current.setDrillDraftDirty(false));
+    await waitFor(() => expect(result.current.currentQuestion?.id).toBe('q2'));
+  });
+
+  it('does not self-grade another window’s answer after refreshing an immediate round', async () => {
+    const question = { ...makeStoreQuestion('q1', 'Essay'), question_type: 'essay' };
+    const submitted = { ...question, user_answer: 'B', attempt_count: 1, last_attempt_at: '2026-01-02T10:00:00Z' };
+    const other = { ...submitted, user_answer: 'A', attempt_count: 2, last_attempt_at: '2026-01-02T10:00:05Z' };
+    let latest: typeof question | typeof submitted = question;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'qbank_get_stats') return makeStats();
+      if (cmd === 'qbank_list_questions') return { questions: [latest], total: 1, page: 1, page_size: 50, has_more: false };
+      if (cmd === 'qbank_submit_answer') return {
+        updated_question: submitted, updated_stats: makeStats(), submission_id: 'first', needs_manual_grading: true,
+      };
+      throw new Error(cmd);
+    });
+    const round = { id: 'one', scope_id: 'exam', question_ids: ['q1'], revision: 0, title: 'Essay' };
+    const { result } = renderHook(() => useQuestionBankSession({ examId: 'exam', immediatePractice: round }));
+    await waitFor(() => expect(result.current.questions).toHaveLength(1));
+    await act(async () => { await result.current.submitAnswer('q1', 'B', undefined, 10); });
+    latest = other;
+    await act(async () => { await result.current.loadQuestions(); });
+    expect(result.current.questionMap.get('q1')?.user_answer).toBe('A');
+    mockInvoke.mockClear();
+    await act(async () => {
+      await expect(result.current.markCorrect('q1', true)).rejects.toThrow('QBANK_CONFLICT');
+    });
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
   it('gives two kept-alive hook instances independent practice-session shards', async () => {
     mockInvoke.mockImplementation(async (command: string) => {
       if (command === 'qbank_get_stats') return makeStats();

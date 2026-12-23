@@ -3,7 +3,6 @@ import { useTranslation } from 'react-i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { getErrorMessage } from '@/utils/errorUtils';
 import {
-  getPracticeStartIndex,
   type PracticeMode,
   type Question,
 } from '@/api/questionBankApi';
@@ -44,7 +43,7 @@ export interface UseExamQbankControlBridgeOptions {
   setManageFilters: (filters: ManageFilters) => void;
   setElapsedTime: (elapsed: number) => void;
   setStorePracticeMode: (mode: PracticeMode) => void;
-  setSelectedTag: (tag: string) => void;
+  onModeChange: (mode: PracticeMode, tag?: string) => string | false | undefined;
   onResetToBatchImmediateDefaults: () => void;
   navigate: (index: number) => void;
   requestViewMode: (mode: ViewMode, afterViewChange?: () => void, changesPractice?: boolean) => boolean;
@@ -75,7 +74,7 @@ export function useExamQbankControlBridge({
   setManageFilters,
   setElapsedTime,
   setStorePracticeMode,
-  setSelectedTag,
+  onModeChange,
   onResetToBatchImmediateDefaults,
   navigate,
   requestViewMode,
@@ -370,14 +369,9 @@ export function useExamQbankControlBridge({
           });
           return;
         }
-        const nextIndex = getPracticeStartIndex(questions, currentIndex, mode, tag);
-        const target = questions[nextIndex];
-        if (!requestViewMode('practice', () => {
-          setElapsedTime(0);
-          setStorePracticeMode(mode);
-          if (tag) setSelectedTag(tag);
-          navigate(nextIndex);
-        })) {
+        // The view owns the question order, timer and saved round, including exit confirmation.
+        const firstId = onModeChange(mode, tag);
+        if (firstId === false) {
           acknowledge(detail, {
             handled: false,
             code: 'CONFIRMATION_REQUIRED',
@@ -385,10 +379,9 @@ export function useExamQbankControlBridge({
           });
           return;
         }
-        acknowledge(detail, {
-          handled: true,
-          currentQuestionId: target?.id ?? null,
-        });
+        acknowledge(detail, firstId
+          ? { handled: true, currentQuestionId: firstId }
+          : { handled: false, code: 'QUESTION_NOT_FOUND', hint: t('learningHub:exam.controlHints.noNavigableQuestions') });
         return;
       }
 
@@ -417,7 +410,7 @@ export function useExamQbankControlBridge({
     sessionId,
     setElapsedTime,
     setManageFilters,
-    setSelectedTag,
+    onModeChange,
     setStorePracticeMode,
     t,
     viewMode,

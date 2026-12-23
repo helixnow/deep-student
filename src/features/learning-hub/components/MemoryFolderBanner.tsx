@@ -421,6 +421,7 @@ export const MemoryFolderBanner: React.FC<MemoryFolderBannerProps> = React.memo(
               ) : (
                 <CustomScrollArea className="max-h-40 min-h-0" fullHeight={false}>
                   <div className="space-y-1.5">
+                    <p className="text-xs text-muted-foreground">{t('memory.profile_source')}</p>
                     {profileSections.map((section, i) => (
                       <div key={i}>
                         <div className="text-2xs font-medium text-muted-foreground">{section.category}</div>

@@ -33,10 +33,11 @@ vi.mock('@/features/chat/superSession/useSuperSessionEntry', () => ({
   useSuperSessionEntry: superEntryMock,
 }));
 
-vi.mock('@/components/ui/app-menu/AppMenu', () => {
+vi.mock('@/components/ui/app-menu/AppMenu', async (importOriginal) => {
   const React = require('react');
   const AppMenuContext = React.createContext(null);
   return {
+    ...await importOriginal<typeof import('@/components/ui/app-menu/AppMenu')>(),
     AppMenu: ({ children, open = false, onOpenChange }: any) => {
       const [internalOpen, setInternalOpen] = React.useState(open);
       const handleOpenChange = (nextOpen: boolean) => {

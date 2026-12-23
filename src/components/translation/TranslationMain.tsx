@@ -96,7 +96,7 @@ interface TranslationMainProps {
   onSaveEditedTranslation: () => void;
   onCancelEdit: () => void;
   onSpeak: () => void;
-  onCopyResult: () => void;
+  onCopyResult: (text: string) => boolean | void | Promise<boolean | void>;
   onExportTranslation: () => void;
   onRateTranslation: (rating: number) => void;
   isOutdated?: boolean;

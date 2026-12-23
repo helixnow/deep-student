@@ -553,6 +553,15 @@ function fitsUriBudget(uri: string): boolean {
   );
 }
 
+/** Keep parentheses in quotes, labels and IDs out of Markdown's link delimiters. */
+export function excerptMarkdownDestination(uri: string): string {
+  const encoded = uri.replace(/\(/g, '%28').replace(/\)/g, '%29');
+  // A long, already-budgeted anchor may not fit after percent encoding.
+  // CommonMark's angle form preserves the original URI in that case.
+  if (encoded !== uri && uri.startsWith(DS_ANCHOR_PREFIX) && !fitsUriBudget(encoded)) return `<${uri}>`;
+  return encoded;
+}
+
 /**
  * Serializes a `SemanticAnchor` into a canonical `ds-anchor://v1/...` URI.
  * Throws a `RangeError` if the anchor fails structural validation.

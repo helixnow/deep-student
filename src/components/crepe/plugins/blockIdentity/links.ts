@@ -1,28 +1,56 @@
 import type { EditorView } from '@milkdown/prose/view';
-import { NodeSelection, Selection } from '@milkdown/prose/state';
-import { BLOCK_ID_ATTR, BLOCK_ID_PATTERN, readBlockMarker } from './markdown';
+import { NodeSelection, Selection, TextSelection } from '@milkdown/prose/state';
+import { applyPasteUrlLink, shouldSkipPasteLinkContext } from '../pasteLink/applyPasteUrlLink';
+import { BLOCK_ID_ATTR, readBlockMarker } from './markdown';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { readCrepeLinkHref } from '../../crepeViewAccess';
+import { isBlockLinkTarget, parseBlockLink, type BlockLinkTarget } from '../../../../../contracts/note-block-link';
+export { buildBlockLink, parseBlockLink, type BlockLinkTarget } from '../../../../../contracts/note-block-link';
+import { BLOCK_LINK_OPEN_EVENT, requestBlockLinkOpen } from '@/events/notesBlockLink';
+export { BLOCK_LINK_OPEN_EVENT } from '@/events/notesBlockLink';
 
-export interface BlockLinkTarget { noteId: string; blockId: string }
-export const BLOCK_LINK_OPEN_EVENT = 'notes:block-link-open';
-export function buildBlockLink({ noteId, blockId }: BlockLinkTarget): string {
-  if (!noteId || !BLOCK_ID_PATTERN.test(blockId)) throw new Error('Invalid block link.');
-  return `ds-block://note/${encodeURIComponent(noteId)}#${blockId}`;
-}
-export function parseBlockLink(href: string): BlockLinkTarget | null {
-  const match = /^ds-block:\/\/note\/([^/#?]+)#([A-Za-z0-9][A-Za-z0-9_-]{0,127})$/.exec(href);
-  if (!match) return null;
-  try { return { noteId: decodeURIComponent(match[1]), blockId: match[2] }; }
-  catch { return null; }
-}
-export function handleBlockLinkClick(_view: EditorView, event: MouseEvent): boolean {
+export function handleBlockLinkClick(view: EditorView, event: MouseEvent): boolean {
   if (event.button !== 0 || !(event.target instanceof Element)) return false;
-  const target = parseBlockLink(event.target.closest('a[href]')?.getAttribute('href') ?? '');
+  const link = event.target.closest('a[href]');
+  if (!link) return false;
+  // The tooltip is a sibling of the document. Never navigate using text from the note.
+  const preview = link.matches('.milkdown-link-preview a.link-display[href=""]') && !view.dom.contains(link);
+  const target = parseBlockLink((preview ? link.textContent : readCrepeLinkHref(link, view))?.trim() ?? '');
   if (!target) return false;
   event.preventDefault();
   event.stopPropagation();
-  window.dispatchEvent(new CustomEvent<BlockLinkTarget>(BLOCK_LINK_OPEN_EVENT, { detail: target }));
+  requestBlockLinkOpen(target);
   return true;
 }
+
+/** Milkdown's link form accepts web protocols only. Apply a validated block
+ * mark to its active selection, then let the form perform its normal reset. */
+export function bindBlockLinkTooltip(container: HTMLElement, view: EditorView): () => void {
+  const confirm = (element: Element) => {
+    if (!view.editable || view.isDestroyed || view.dom.contains(element)) return;
+    const form = element.closest('.milkdown-link-edit[data-show="true"]');
+    const href = form?.querySelector('input')?.value.trim();
+    if (!href || !parseBlockLink(href) || !(view.state.selection instanceof TextSelection)
+      || shouldSkipPasteLinkContext(view.state)) return;
+    const tr = applyPasteUrlLink(view.state, href);
+    if (tr) view.dispatch(tr);
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'Enter' && !event.isComposing && event.target instanceof HTMLInputElement) confirm(event.target);
+  };
+  const onClick = (event: MouseEvent) => {
+    if (event.defaultPrevented || event.button !== 0 || !(event.target instanceof Element)) return;
+    if (event.target.closest('.milkdown-link-edit .confirm')) confirm(event.target);
+    else if (event.target.closest('.milkdown-link-preview a.link-display')) handleBlockLinkClick(view, event);
+  };
+  container.addEventListener('keydown', onKeyDown, true);
+  container.addEventListener('click', onClick, true);
+  return () => {
+    container.removeEventListener('keydown', onKeyDown, true);
+    container.removeEventListener('click', onClick, true);
+  };
+}
+
 export function focusBlockId(view: EditorView, id: string): boolean {
   let found: number | null = null;
   view.state.doc.forEach((node, pos) => { if (node.attrs[BLOCK_ID_ATTR] === id) found = pos; });
@@ -51,6 +79,8 @@ export function installBlockLinkBridge(host: {
   let ticket = 0;
   const listener = (event: Event) => {
     const target = (event as CustomEvent<BlockLinkTarget>).detail;
+    if (!isBlockLinkTarget(target)) return;
+    event.preventDefault();
     const current = ++ticket;
     void host.resolveTarget(target).then(async resolved => {
       if (current !== ticket) return;
@@ -61,8 +91,8 @@ export function installBlockLinkBridge(host: {
       if (current === ticket && !focused) host.onMissing(target);
     }).catch(error => { if (current === ticket) host.onError(error); });
   };
-  window.addEventListener(BLOCK_LINK_OPEN_EVENT, listener);
-  return () => { ticket++; window.removeEventListener(BLOCK_LINK_OPEN_EVENT, listener); };
+  const unlisten = registerEventEntries([{ target: 'window', type: BLOCK_LINK_OPEN_EVENT, listener }]);
+  return () => { ticket++; unlisten(); };
 }
 
 /** Markdown remains the authority. The original note is a routing hint; after a

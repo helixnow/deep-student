@@ -4,10 +4,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnkiLibraryCard } from '@/types';
 
 const { invoke, notify } = vi.hoisted(() => ({ invoke: vi.fn(), notify: vi.fn() }));
+const dictation = vi.hoisted(() => ({
+  id: 'dictation', name: '易混词听写', is_built_in: false, is_active: true, note_type: 'Basic',
+  fields: ['Front', 'Back', 'Notes', 'Tags', '例句', '读音'],
+  front_template: '{{Front}} {{例句}}',
+  back_template: '{{Back}} {{读音}} {{Notes}}',
+  field_extraction_rules: { 例句: { is_required: true, description: '填入带空格的例句' } },
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+vi.mock('@/data/ankiTemplates', () => ({
+  templateManager: {
+    subscribe: () => () => {},
+    getDefaultTemplateId: () => null,
+    getAllTemplates: () => [dictation],
+  },
+}));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: notify }));
 vi.mock('@/hooks/useAnkiTemplateLoader', () => ({
-  useAnkiTemplateLoader: () => ({ template: null, loading: false }),
+  useAnkiTemplateLoader: (id: string) => ({ template: id === dictation.id ? dictation : null, loading: false }),
 }));
 vi.mock('@/hooks/useBreakpoint', () => ({
   useBreakpoint: () => ({ isSmallScreen: false }),
@@ -271,6 +285,70 @@ describe('LibraryScreen management with the real library store and card rows', (
     expect(library.getState().page).toBe(1);
     expect(remove.mock.calls).toEqual([['20']]);
     expect(document.querySelector('[data-selected="true"].fc-lib-row')).toBeNull();
+  });
+
+  it('keeps drafts by template and starts the next card with an empty set of fields in the same deck', async () => {
+    render(<LibraryScreen />);
+    await screen.findByTestId('schedule-state-a');
+    fireEvent.click(button('新建卡片'));
+    const choose = async (name: string) => {
+      fireEvent.click(screen.getByTestId('fc-lib-create-template'));
+      fireEvent.click(await screen.findByText(name));
+    };
+    await choose('易混词听写');
+    fireEvent.change(screen.getByTestId('fc-lib-create-front'), { target: { value: '文具' } });
+    fireEvent.change(screen.getByTestId('fc-lib-create-back'), { target: { value: 'stationery' } });
+    fireEvent.change(screen.getByTestId('fc-lib-create-deck'), { target: { value: '听写' } });
+    expect(screen.getByTestId('fc-lib-create-save')).toBeDisabled();
+    expect(screen.queryByLabelText('Tags')).toBeNull();
+    fireEvent.change(screen.getByLabelText('例句'), { target: { value: 'Buy some ___.' } });
+    fireEvent.change(screen.getByLabelText('读音'), { target: { value: '重读首音节' } });
+    fireEvent.change(screen.getByLabelText('Notes'), { target: { value: '名词' } });
+    await choose('标准模板');
+    expect(screen.queryByLabelText('读音')).toBeNull();
+    await choose('易混词听写');
+    expect(screen.getByLabelText('例句')).toHaveValue('Buy some ___.');
+    fireEvent.click(screen.getByTestId('fc-lib-create-another'));
+    await waitFor(() => expect(screen.getByLabelText('例句')).toHaveValue(''));
+    expect(create.mock.calls[0][0].cards[0]).toMatchObject({
+      template_id: 'dictation',
+      fields: { Front: '文具', Back: 'stationery', Notes: '名词', 例句: 'Buy some ___.', 读音: '重读首音节', _deck: '听写' },
+    });
+    expect(screen.getByTestId('fc-lib-create-deck')).toHaveValue('听写');
+    expect(screen.getByTestId('fc-lib-create-front')).toHaveFocus();
+    expect(screen.getByTestId('fc-lib-create-back')).toHaveValue('');
+    expect(screen.getByLabelText('Notes')).toHaveValue('');
+    fireEvent.change(screen.getByTestId('fc-lib-create-front'), { target: { value: '静止的' } });
+    fireEvent.change(screen.getByTestId('fc-lib-create-back'), { target: { value: 'stationary' } });
+    fireEvent.change(screen.getByLabelText('例句'), { target: { value: 'A ___ bike.' } });
+    fireEvent.click(screen.getByTestId('fc-lib-create-save'));
+    await waitFor(() => expect(screen.queryByTestId('fc-lib-composer')).toBeNull());
+    expect(create.mock.calls[1][0].cards[0].fields).toEqual({
+      Front: '静止的', Back: 'stationary', 例句: 'A ___ bike.', _deck: '听写', _source_origin: 'manual',
+    });
+  });
+
+  it('edits only a named template field, preserving latest values and resolving per-field conflicts', async () => {
+    cards[0] = { ...cards[0], template_id: 'dictation', extra_fields: {
+      _deck: '英语', _note_key: 'keep', 例句: 'Buy some ___.', Notes: '名词', 读音: '初稿',
+    } };
+    render(<LibraryScreen />);
+    await screen.findByTestId('schedule-state-a');
+    edit('a');
+    expect(screen.queryByRole('button', { name: /插入挖空/ })).toBeNull();
+    expect(screen.getByLabelText('例句')).toHaveValue('Buy some ___.');
+    fireEvent.change(screen.getByLabelText('读音'), { target: { value: '修正' } });
+    cards[0] = { ...cards[0], extra_fields: { ...cards[0].extra_fields, 读音: '另一窗口', Notes: '新说明' } };
+    await act(async () => { await library.getState().refresh(); });
+    expect(screen.getByRole('alert')).toHaveTextContent('另一窗口');
+    expect(button('保存')).toBeDisabled();
+    fireEvent.click(button('确定'));
+    fireEvent.click(button('保存'));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(cards[0].extra_fields).toMatchObject({
+      _deck: '英语', _note_key: 'keep', 例句: 'Buy some ___.', Notes: '新说明', 读音: '修正',
+    });
+    expect(cards[0].fields).toEqual(cards[0].extra_fields);
   });
 
   it('starts a fresh composer in the current deck and locks the submitted draft during the write', async () => {

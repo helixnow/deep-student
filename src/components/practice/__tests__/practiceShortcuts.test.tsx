@@ -1,7 +1,7 @@
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import type { PracticeDraft, PracticeAttempt } from '@/api/practiceApi';
+import { newPracticeId, type PracticeDraft, type PracticeAttempt } from '@/api/practiceApi';
 import type { Question, SubmitResult } from '@/api/questionBankApi';
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), small: false }));
@@ -96,6 +96,56 @@ beforeEach(() => {
 });
 
 describe('drill shortcut regressions', () => {
+  it('can identify new rounds when a mobile HTTP origin lacks crypto.randomUUID', () => {
+    vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) });
+    try {
+      const first = newPracticeId();
+      expect(first).toMatch(/^practice_[0-9a-f-]{36}$/);
+      expect(newPracticeId()).not.toBe(first);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([true, false])('wraps from the last row to the skipped question (mobile=%s)', async small => {
+    mocks.small = small;
+    const questions = ['q1', 'q2', 'q3'].map(id => ({ ...choice, id }));
+    const store = useQuestionBankStore.getState();
+    store.ensurePracticeSession(owner, questions.map(q => q.id));
+    store.recordPracticeSessionAnswer(owner, 'q1', true);
+    const navigate = vi.fn();
+    render(drill(submitMock(), choice, true, { questions, currentIndex: 2, onRestartDrill: vi.fn(), onNavigate: navigate }));
+    fireEvent.click(screen.getByRole('radio', { name: /Alpha/ }));
+    fireEvent.click(screen.getByRole('button', { name: /提交答案/ }));
+    await screen.findByText(/本轮已答 2 \/ 3/);
+    if (small) fireEvent.click(screen.getByRole('button', { name: '下一题' }));
+    else key('Enter');
+    expect(navigate).toHaveBeenCalledWith(1);
+  });
+
+  it('keeps an in-progress answer when deletion moves the same question to a new index', () => {
+    const questions = ['q1', 'q2', 'q3'].map(id => ({ ...choice, id }));
+    const props = { onRestartDrill: vi.fn() };
+    const surface = render(drill(submitMock(), choice, true, { ...props, questions, currentIndex: 2 }));
+    fireEvent.click(screen.getByRole('radio', { name: /Alpha/ }));
+    surface.rerender(drill(submitMock(), choice, true, { ...props, questions: questions.slice(1), currentIndex: 1 }));
+    expect(screen.getByRole('radio', { name: /Alpha/ })).toBeChecked();
+  });
+
+  it('finishes the last answer once and stops the clock before retry starts another round', async () => {
+    const submit = submitMock();
+    const restart = vi.fn();
+    const setRunning = vi.fn();
+    render(drill(submit, choice, true, { onRestartDrill: restart, timerElapsedSeconds: 64, onTimerRunningChange: setRunning }));
+    key('1'); key('Enter'); key('Enter');
+    await screen.findByText(/本轮已结束/);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(setRunning).toHaveBeenCalledWith(false);
+    expect(screen.getByText('01:04')).toBeInTheDocument();
+    key('r');
+    expect(restart).toHaveBeenCalledTimes(1);
+  });
+
   it('suspends editing, submitting and navigation while the owner confirms a discard', async () => {
     const submit = submitMock();
     const navigate = vi.fn();

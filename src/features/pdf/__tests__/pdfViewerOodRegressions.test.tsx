@@ -16,8 +16,11 @@ import { cancelPdfProcessing, getPdfProcessingStatus, retryPdfProcessing, startP
 import { usePdfProcessingStore } from '../stores/pdfProcessingStore';
 import { loadPdfViewState, pdfViewStateKey, savePdfViewState } from '../pdfViewState';
 import { addTypedEventListener, dispatchTypedEvent } from '@/events';
+import { requestLibraryPdfSearch } from '@/events/libraryPdfSearch';
 import { usePdfPageRefs } from '@/features/chat/components/input-bar/usePdfPageRefs';
 import type { PdfPageRefTarget } from '@/features/chat/components/input-bar/pdfPageRefRouting';
+import type { PdfSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { PdfWindowActiveContext } from '../components/CancelablePdfCanvas';
 
 import enPdfLocale from '@/locales/en-US/pdf.json';
 import zhPdfLocale from '@/locales/zh-CN/pdf.json';
@@ -32,7 +35,7 @@ const mockState = vi.hoisted(() => ({
   eventHandlers: new Map<string, (event: { payload: unknown }) => void>(),
   locale: 'en-US',
   registerReveal: vi.fn((_kind: string, _handler: {
-    reveal: (anchor: { kind: 'pdf'; resourceId: string; page: number }, ctx: { pulse: boolean }) => Promise<boolean>;
+    reveal: (anchor: PdfSemanticAnchor, ctx: { pulse: boolean }) => Promise<boolean>;
   }) => () => {}),
   saveBinaryFile: vi.fn(async () => ({ canceled: false })),
   showGlobalNotification: vi.fn(),
@@ -154,7 +157,9 @@ vi.mock('@/components/custom-scroll-area', () => ({
 }));
 
 vi.mock('@tanstack/react-virtual', () => ({
-  useVirtualizer: ({ count }: { count: number }) => {
+  // The real virtualizer survives rerenders. Replacing it while a reveal is
+  // pending would run the viewer's cleanup and silently cancel its jump lock.
+  useVirtualizer: ({ count }: { count: number }) => React.useMemo(() => {
     const visibleCount = Math.min(count, Math.max(1, mockState.virtualItemCount));
     const items = Array.from({ length: visibleCount }, (_, index) => ({
       key: index,
@@ -173,7 +178,7 @@ vi.mock('@tanstack/react-virtual', () => ({
       measurementsCache: items,
       getVirtualItemForOffset: () => items[0],
     };
-  },
+  }, [count]),
 }));
 
 vi.mock('react-pdf', () => {
@@ -234,15 +239,18 @@ vi.mock('react-pdf', () => {
   const Page: React.FC<{
     pageNumber: number;
     rotate?: number;
+    inputRef?: React.Ref<HTMLDivElement>;
+    onGetTextSuccess?: (content: { lang: string | null }) => void;
     customTextRenderer?: (props: { pageNumber: number; itemIndex: number; str: string }) => string;
-  }> = ({ pageNumber, rotate, customTextRenderer }) => {
+  }> = ({ pageNumber, rotate, customTextRenderer, inputRef, onGetTextSuccess }) => {
+    React.useEffect(() => { onGetTextSuccess?.({ lang: 'en' }); }, [onGetTextSuccess]);
     mockState.pageRenderLog.push({ pageNumber, rotate, customTextRenderer });
     const text = mockState.documentBehavior.pageTexts.get(pageNumber) ?? `Body content on page ${pageNumber}`;
     const renderedHtml = customTextRenderer
       ? customTextRenderer({ pageNumber, itemIndex: 0, str: text })
       : text;
     return (
-      <div className="react-pdf__Page" data-mock-page={pageNumber} data-mock-rotate={String(rotate)}>
+      <div ref={inputRef} className="react-pdf__Page" data-mock-page={pageNumber} data-mock-rotate={String(rotate)}>
         <div
           className="react-pdf__Page__textContent"
           dangerouslySetInnerHTML={{ __html: renderedHtml }}
@@ -254,7 +262,14 @@ vi.mock('react-pdf', () => {
   return {
     Document,
     Page,
-    Thumbnail: () => <div data-testid="mock-thumbnail" />,
+    Thumbnail: ({ pageNumber, onItemClick }: { pageNumber: number; onItemClick?: () => void }) => (
+      <a href="#" data-testid={`mock-thumbnail-${pageNumber}`} onClick={event => {
+        event.preventDefault();
+        // A standalone react-pdf thumbnail has no Document link service.
+        if (!onItemClick) throw new Error('Thumbnail requires onItemClick');
+        onItemClick();
+      }}>{pageNumber}</a>
+    ),
     pdfjs: { GlobalWorkerOptions: { workerSrc: '' } },
     PasswordResponses: { INCORRECT_PASSWORD: 2 },
   };
@@ -262,6 +277,7 @@ vi.mock('react-pdf', () => {
 
 import {
   EnhancedPdfViewer,
+  PDF_RESIZE_DEBOUNCE_MS,
   type Highlight,
   createProgrammaticJumpLock,
   getPageSearchTextRenderer,
@@ -321,6 +337,12 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
     cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('matches the selectable text to PDF.js measurement language without relabeling surrounding UI', async () => {
+    const { container } = render(<div lang="zh-CN"><EnhancedPdfViewer url="english.pdf" enableTextSelection /></div>);
+    await waitFor(() => expect(container.querySelector('.react-pdf__Page__textContent')).toHaveAttribute('lang', 'en'));
+    expect(container.firstElementChild).toHaveAttribute('lang', 'zh-CN');
   });
 
   describe('Pure helpers: jump lock, stable search renderer, match stepping, and i18n parity', () => {
@@ -635,6 +657,37 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
   });
 
   describe('EnhancedPdfViewer interactive regressions', () => {
+    it('leaves focus and find with notes when a visible background PDF finishes loading', async () => {
+      render(
+        <>
+          <section data-wb-window><EnhancedPdfViewer url="left.pdf" /></section>
+          <section data-wb-window data-focused="true">Notes</section>
+        </>,
+      );
+      await screen.findByText('Body content on page 1');
+      expect(document.body).toHaveFocus();
+      expect(fireEvent.keyDown(document.body, { key: 'f', ctrlKey: true })).toBe(true);
+      expect(screen.queryByRole('searchbox')).toBeNull();
+    });
+
+    it('checks the active workbench window again when the PDF still holds DOM focus', async () => {
+      const view = (focused: boolean) => (
+        <section data-wb-window data-focused={focused || undefined}>
+          <EnhancedPdfViewer url="left.pdf" />
+        </section>
+      );
+      const { container, rerender } = render(view(true));
+      await screen.findByText('Body content on page 1');
+      const viewer = container.querySelector<HTMLElement>('[data-pdf-preview]')!;
+      expect(viewer).toHaveFocus();
+      rerender(view(false));
+      expect(fireEvent.keyDown(viewer, { key: 'f', metaKey: true })).toBe(true);
+      expect(screen.queryByRole('searchbox')).toBeNull();
+      rerender(view(true));
+      expect(fireEvent.keyDown(viewer, { key: 'f', metaKey: true })).toBe(false);
+      expect(screen.getByRole('searchbox')).toBeInTheDocument();
+    });
+
     it.each([
       [360, 740, true], [430, 932, true], [844, 390, true], [420, 720, false],
     ] as const)('preserves a dismissed note and supports keyboard save at %i×%i (touch %s)', async (width, height, touch) => {
@@ -760,6 +813,23 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
       expect(container.querySelector('input[inputmode="numeric"]')).toHaveValue('153');
     });
 
+    it('navigates once from a standalone thumbnail link and also accepts its page caption', async () => {
+      mockState.virtualItemCount = 3;
+      const onPageChange = vi.fn();
+      render(<EnhancedPdfViewer url="reading.pdf" onPageChange={onPageChange} />);
+      fireEvent.click(screen.getByRole('button', { name: enPdfLocale.toolbar.document_panel }));
+      const link = await screen.findByTestId('mock-thumbnail-3');
+      onPageChange.mockClear();
+      fireEvent.click(link);
+      expect(onPageChange).toHaveBeenCalledExactlyOnceWith(2);
+      const panel = screen.getByRole('button', { name: enPdfLocale.toolbar.document_panel });
+      if (panel.getAttribute('aria-expanded') !== 'true') fireEvent.click(panel);
+      const other = await screen.findByTestId('mock-thumbnail-2');
+      fireEvent.click(other.parentElement!.querySelector('.ds-thumbnail-number')!);
+      expect(onPageChange).toHaveBeenCalledTimes(2);
+      expect(onPageChange).toHaveBeenLastCalledWith(1);
+    });
+
     it('never resolves the old outline against the replacement PDF', async () => {
       vi.useFakeTimers();
       const onPageChange = vi.fn();
@@ -804,6 +874,44 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
         const first = open(0);
         await waitFor(() => expect(first.container.querySelector('input[inputmode="numeric"]')).toHaveValue('1'));
         expect(mockState.scrollToIndex).not.toHaveBeenCalled();
+      } finally {
+        localStorage.removeItem(pdfViewStateKey(resourcePath));
+      }
+    });
+
+    it.each([false, true])('restores the same passage across a space remount (hidden before unmount: %s)', async (hideFirst) => {
+      const resourcePath = '/tb_comparison';
+      mockState.virtualItemCount = 2;
+      const pane = (visible: boolean) => (
+        <PdfWindowActiveContext.Provider value={visible}>
+          <EnhancedPdfViewer url="/compare.pdf" resourcePath={resourcePath} initialPage={1} />
+        </PdfWindowActiveContext.Provider>
+      );
+      try {
+        const previous = render(pane(true));
+        await waitFor(() => expect(mockState.scrollToIndex).toHaveBeenCalledWith(1, { align: 'start' }));
+        const viewport = screen.getByTestId('pdf-scroll-viewport');
+        const page = previous.container.querySelector<HTMLElement>('[data-page-number="2"]')!;
+        viewport.getBoundingClientRect = () => new DOMRect(0, 0, 400, 600);
+        page.getBoundingClientRect = () => new DOMRect(-100, -450, 800, 1000);
+        if (hideFirst) previous.rerender(pane(false));
+        previous.unmount();
+        expect(loadPdfViewState(resourcePath)).toMatchObject({ page: 2, center: { x: 0.375, y: 0.75 } });
+
+        const current = render(pane(true));
+        const next = screen.getByTestId('pdf-scroll-viewport');
+        const sheet = current.container.querySelector<HTMLElement>('[data-page-number="2"]')!;
+        next.getBoundingClientRect = () => new DOMRect(0, 0, 300, 500);
+        let left = 0;
+        let top = 0;
+        sheet.getBoundingClientRect = () => new DOMRect(left, top, 600, 800);
+        next.scrollBy = (({ left: dx, top: dy }: ScrollToOptions) => {
+          left -= dx ?? 0;
+          top -= dy ?? 0;
+        }) as typeof next.scrollBy;
+        await waitFor(() => expect(top).toBeCloseTo(-350));
+        expect(left).toBeCloseTo(-75);
+        current.unmount();
       } finally {
         localStorage.removeItem(pdfViewStateKey(resourcePath));
       }
@@ -884,6 +992,138 @@ describe('PDF Viewer OOD Regressions (G13 + G14)', () => {
       fireEvent.blur(input);
       expect(input.value).toBe('5');
       expect(input).not.toHaveAttribute('aria-invalid');
+    });
+
+    function trackViewportResize() {
+      let resize!: () => void;
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private readonly onResize: (entries: ResizeObserverEntry[]) => void) {}
+        observe(node: Element) {
+          if (node.matches('[data-testid="pdf-scroll-viewport"]')) resize = () => this.onResize([]);
+        }
+        disconnect() {}
+      });
+      return () => resize();
+    }
+
+    it.each([false, true])('centers a retained library match once after layout unless interrupted (interrupted %s)', async interrupted => {
+      const resize = trackViewportResize();
+      const { container } = render(
+        <div data-library-search-host="learning-hub">
+          <EnhancedPdfViewer url="/reading.pdf" selectionSourceId="pdf_a" />
+        </div>,
+      );
+      const viewport = screen.getByTestId('pdf-scroll-viewport');
+      let width = 0;
+      Object.defineProperties(viewport, {
+        clientWidth: { get: () => width }, clientHeight: { value: 600 },
+      });
+      viewport.getBoundingClientRect = () => new DOMRect(0, 0, width, 600);
+      viewport.scrollBy = vi.fn();
+      vi.useFakeTimers();
+      await act(async () => {
+        requestLibraryPdfSearch('learning-hub', 'pdf_a', {
+          kind: 'pdf', page: 1, query: 'content', snippet: 'Body content on page 1',
+        });
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      const hit = container.querySelector('mark.ds-search-mark--current')!;
+      expect(hit).toHaveTextContent('content');
+      hit.getBoundingClientRect = () => new DOMRect(30, 800, 90, 20);
+      expect(viewport.scrollBy).not.toHaveBeenCalled();
+      if (interrupted) fireEvent.wheel(viewport);
+      mockState.scrollToIndex.mockClear();
+      width = 410;
+      for (let i = 0; i < 2; i++) {
+        resize();
+        await act(async () => { await vi.advanceTimersByTimeAsync(PDF_RESIZE_DEBOUNCE_MS); });
+      }
+      expect(mockState.scrollToIndex).not.toHaveBeenCalled();
+      if (interrupted) expect(viewport.scrollBy).not.toHaveBeenCalled();
+      else expect(viewport.scrollBy).toHaveBeenCalledExactlyOnceWith({ top: 510, left: 0, behavior: 'instant' });
+    });
+
+    it.each([true, false])('replays a hidden mobile reader jump only if the passage is still unlocated (exact %s)', async (exact) => {
+      const resize = trackViewportResize();
+      vi.stubGlobal('matchMedia', (media: string) => ({
+        media, matches: media === '(pointer: coarse)' || media === '(max-width: 767.98px)',
+        addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      }));
+      const { container } = render(
+        <EnhancedPdfViewer url="/reading.pdf" selectionSourceId="pdf_a" initialPage={1} />,
+      );
+      const viewport = screen.getByTestId('pdf-scroll-viewport');
+      const page = container.querySelector<HTMLElement>('[data-page-number="1"]')!;
+      let visible = false;
+      Object.defineProperties(viewport, {
+        clientWidth: { get: () => visible ? 410 : 0 },
+        clientHeight: { get: () => visible ? 630 : 0 },
+      });
+      page.getBoundingClientRect = () => visible ? new DOMRect(0, 0, 720, 1024) : new DOMRect();
+      vi.useFakeTimers();
+      await act(async () => {
+        await mockState.registerReveal.mock.lastCall![1].reveal(
+          { kind: 'pdf', resourceId: 'pdf_a', page: 1, rect: { x: 0.08, y: 0.78, w: 0.83, h: 0.02 } },
+          { pulse: exact },
+        );
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      // A hidden PDF opens before the tab switch. The pulse can commit after visibility
+      // changes but before the resize debounce flushes the deferred page jump.
+      visible = true;
+      resize();
+      const measure = HTMLElement.prototype.getBoundingClientRect;
+      const layout = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        return this.matches('.ds-pdf__anchor-pulse') ? new DOMRect(40, 790, 590, 20) : measure.call(this);
+      });
+      try {
+        await act(async () => { await vi.advanceTimersByTimeAsync(40); });
+      } finally {
+        layout.mockRestore();
+      }
+      expect(Boolean(viewport.querySelector('.ds-pdf__anchor-pulse'))).toBe(exact);
+      mockState.scrollToIndex.mockClear();
+      await act(async () => { await vi.advanceTimersByTimeAsync(PDF_RESIZE_DEBOUNCE_MS); });
+      if (exact) expect(mockState.scrollToIndex).not.toHaveBeenCalled();
+      else expect(mockState.scrollToIndex).toHaveBeenCalledWith(0, { align: 'start' });
+    });
+
+    it.each([1, 2])('restores both axes after following a note from page 2 to page %i in a hidden tab', async (targetPage) => {
+      mockState.virtualItemCount = 2;
+      const tab = (active: boolean) => (
+        <div data-testid="reader-tab" style={{ display: active ? 'flex' : 'none' }}>
+          <PdfWindowActiveContext.Provider value={active}>
+            <EnhancedPdfViewer url="/reading.pdf" selectionSourceId="pdf_a" initialPage={1} />
+          </PdfWindowActiveContext.Provider>
+        </div>
+      );
+      const { container, rerender } = render(tab(true));
+      await waitFor(() => expect(mockState.scrollToIndex).toHaveBeenCalledWith(1, { align: 'start' }));
+      const panel = screen.getByTestId('reader-tab');
+      const viewport = screen.getByTestId('pdf-scroll-viewport');
+      const page = container.querySelector<HTMLElement>('[data-page-number="2"]')!;
+      let pageLeft = -137;
+      let pageTop = -185;
+      viewport.getBoundingClientRect = () => panel.style.display === 'none'
+        ? new DOMRect() : new DOMRect(0, 0, 410, 630);
+      page.getBoundingClientRect = () => panel.style.display === 'none'
+        ? new DOMRect() : new DOMRect(pageLeft, pageTop, 720, 1024);
+      viewport.scrollBy = vi.fn(({ left, top }: ScrollToOptions) => {
+        pageLeft -= left ?? 0;
+        pageTop -= top ?? 0;
+      }) as typeof viewport.scrollBy;
+      rerender(tab(false));
+      await act(async () => {
+        await mockState.registerReveal.mock.lastCall![1].reveal(
+          { kind: 'pdf', resourceId: 'pdf_a', page: targetPage }, { pulse: false },
+        );
+      });
+      pageLeft = -61;
+      pageTop = 536;
+      rerender(tab(true));
+      fireEvent.click(screen.getByText('Back to page 2'));
+      expect(pageLeft).toBeCloseTo(-137);
+      expect(pageTop).toBeCloseTo(-185);
     });
 
     it('returns to the page read before opening a review card source, even after an earlier jump', async () => {

@@ -1,8 +1,9 @@
+import { BLOCK_ID_PATTERN } from '../../../../../contracts/note-block-link';
 import type { MarkdownNode } from '@milkdown/transformer';
 import type { Root } from 'mdast';
 
 export const BLOCK_ID_ATTR = 'dsBlockId';
-export const BLOCK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+export { BLOCK_ID_PATTERN };
 export const newBlockId = () => `blk_${crypto.randomUUID()}`;
 export const blockMarker = (id: string) => {
   if (!BLOCK_ID_PATTERN.test(id)) throw new Error('Invalid block ID.');

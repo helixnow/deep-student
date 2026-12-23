@@ -101,7 +101,7 @@ describe('exportResourceById platform handling', () => {
       }),
     );
     expect(clipboardMock).not.toHaveBeenCalled();
-    expect(notifyMock).toHaveBeenCalledWith('success', 'contextMenu.exportSuccess:My Folder.zip');
+    expect(notifyMock).toHaveBeenCalledWith('success', 'contextMenu.exportSuccess:My Folder.zip', undefined, { replaceKey: 'export:fld_1' });
   });
 
   it('exports binary resources (images) on Android via saveBinaryFile', async () => {

@@ -11,6 +11,12 @@ export type { dstu_vfs__vfs__repos__question_repo__QuestionType as QuestionType 
 /** qbank 服务版本描述（ARCHITECTURE.md §3）。 */
 export const qbankService = { name: 'qbank', version: '1.0.0' } as const;
 
+/** The original's sprint rating and mastery have committed. Its choice may belong to a variant. */
+export interface AnswerWriteOptions {
+  reviewedQuestionId: string;
+  reviewStatus: 'review' | 'mastered' | null;
+}
+
 /** qbank: business operations corresponding to QuestionBankService in dstu-qbank.
  * All writes, including verdict/mastery/sync updates, use the same VFS connection.
  * Service failures carry the AppError wire value (as CommandError).
@@ -25,7 +31,8 @@ export interface QbankService {
   batchUpdateQuestions(questionIds: string[], params: UpdateQuestionParams): BatchResult;
   deleteQuestion(questionId: string): void;
   batchDeleteQuestions(questionIds: string[]): BatchResult;
-  submitAnswer(questionId: string, userAnswer: string, isCorrectOverride: boolean | null, clientRequestId: string | null): SubmitAnswerResult;
+  submitAnswer(questionId: string, userAnswer: string, isCorrectOverride: boolean | null,
+    clientRequestId: string | null, options?: AnswerWriteOptions): SubmitAnswerResult;
   regradeSubmission(questionId: string, submissionId: string, isCorrect: boolean): SubmitAnswerResult;
   getStats(examId: string): QuestionBankStats | null;
   refreshStats(examId: string): QuestionBankStats;

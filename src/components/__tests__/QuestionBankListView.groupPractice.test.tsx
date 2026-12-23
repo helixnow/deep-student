@@ -39,6 +39,27 @@ function question(id: string, groupPosition: number): Question {
 }
 
 describe('QuestionBankListView group materials', () => {
+  it('practices the filtered set from the clicked row and preserves a separate full-group action', () => {
+    const onStartGroupPractice = vi.fn();
+    const onQuestionClick = vi.fn();
+    const questions = [question('q_1', 0), question('q_2', 1), question('q_3', 2)];
+    questions[0]!.difficulty = 'medium';
+    render(<QuestionBankListView
+      questions={questions}
+      stats={{ total: 3, newCount: 3, inProgress: 0, mastered: 0, correctRate: 0, review: 0 }}
+      onStartGroupPractice={onStartGroupPractice}
+      onQuestionClick={onQuestionClick}
+    />);
+    fireEvent.click(screen.getByRole('button', { name: '简' }));
+    fireEvent.click(screen.getByText('子题 3'));
+    expect(onStartGroupPractice).toHaveBeenLastCalledWith(['q_2', 'q_3'], 'q_3');
+    expect(onQuestionClick).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '练习筛选的 2 题' }));
+    expect(onStartGroupPractice).toHaveBeenLastCalledWith(['q_2', 'q_3'], 'q_2');
+    fireEvent.click(screen.getByRole('button', { name: /练习本组/ }));
+    expect(onStartGroupPractice).toHaveBeenLastCalledWith(['q_1', 'q_2', 'q_3']);
+  });
+
   it('shows the current partial verdict rather than an incorrect or historical correct badge', () => {
     render(<QuestionBankListView questions={[{
       ...question('q_partial', 0), attemptCount: 2, correctCount: 1, isCorrect: false, lastPracticeStatus: 'partial',

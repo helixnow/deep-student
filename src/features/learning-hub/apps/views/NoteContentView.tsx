@@ -85,6 +85,8 @@ import { loadInitialLineWindowSetting } from '@/features/notes/markdownWindowSet
 import { noteNeedsColumnsWriter } from '@/features/notes/noteEditorHost';
 import { useNotesChromeSlot } from '@/features/notes/notesChromeSlot';
 import { isAutocompleteNoteId } from '@/shared/notes/wikilinkPaths';
+import { blockIdFromHeading } from '../../../../../contracts/note-block-link';
+import { extractContextSnippet } from '@/shared/notes/backlinkSnippet';
 import { noteOccurrenceMatch, outgoingByStart, storedNoteLinkRange, type StoredOutgoingLink } from '@/shared/notes/wikilinkLocations';
 import type { DstuOpenNoteDetail } from '@/features/notes/openNoteEvent';
 import {
@@ -283,6 +285,7 @@ interface StandaloneOutgoingEntry {
   noteId: string;
   title: string;
   heading?: string;
+  blockLabel?: string;
 }
 
 interface StandaloneUnresolvedEntry {
@@ -294,14 +297,11 @@ interface StandaloneUnresolvedEntry {
 const STANDALONE_BACKLINK_SEARCH_LIMIT = 64;
 const STANDALONE_SNIPPET_SOURCE_LIMIT = 24;
 
-function buildCompactExcerpt(content: string, start: number, end: number, radius = 72): string | undefined {
-  if (!content || start < 0 || start >= content.length) return undefined;
-  const safeEnd = Math.min(Math.max(end, start + 2), content.length);
-  const from = Math.max(0, start - radius);
-  const to = Math.min(content.length, safeEnd + radius);
-  const raw = content.slice(from, to).replace(/\s+/g, ' ').trim();
-  if (!raw) return undefined;
-  return `${from > 0 ? '…' : ''}${raw}${to < content.length ? '…' : ''}`;
+function buildCompactExcerpt(content: string, start: number, end: number, label: string): string | undefined {
+  const snippet = extractContextSnippet(content, start, end, 72);
+  if (!snippet) return undefined;
+  const { before, after, truncatedStart, truncatedEnd } = snippet;
+  return `${truncatedStart ? '…' : ''}${before}${label}${after}${truncatedEnd ? '…' : ''}`.trim();
 }
 
 interface StandaloneBacklinksDialogProps {
@@ -399,6 +399,7 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
                 title: (row?.targetId === resolution.noteId && row.targetTitle)
                   || titleById.get(resolution.noteId) || link.label || link.target,
                 heading: link.heading,
+                blockLabel: blockIdFromHeading(link.heading) ? link.label : undefined,
               });
             }
           } else {
@@ -447,7 +448,7 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
                 title: row.sourceTitle || titleById.get(row.sourceId) || row.sourceId,
                 query,
                 match: range && noteOccurrenceMatch(body, range.start, range.end, query) || undefined,
-                snippet: range ? buildCompactExcerpt(body, range.start, range.end) : undefined,
+                snippet: range ? buildCompactExcerpt(body, range.start, range.end, query) : undefined,
               };
             });
           }
@@ -503,7 +504,7 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
                     title: candidate.name || titleById.get(candidate.id) || candidate.id,
                     query: link.label || link.target,
                     match: noteOccurrenceMatch(body, link.start, link.end, link.label || link.target),
-                    snippet: buildCompactExcerpt(body, link.start, link.end),
+                    snippet: buildCompactExcerpt(body, link.start, link.end, link.label || link.target),
                   });
                 }
               }
@@ -665,7 +666,9 @@ const StandaloneBacklinksDialog: React.FC<StandaloneBacklinksDialogProps> = ({
                       />
                       <span className="min-w-0 flex-1 truncate text-left text-xs">
                         {item.title}
-                        {item.heading ? ` #${item.heading}` : ''}
+                        {blockIdFromHeading(item.heading)
+                          ? ` · ${item.blockLabel || t('notes:origin.block')}`
+                          : item.heading ? ` #${item.heading}` : ''}
                       </span>
                       <ArrowUpRight size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
                     </DsButton>

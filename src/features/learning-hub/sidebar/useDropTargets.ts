@@ -35,7 +35,7 @@ export function useDropTargets({
     return targets;
   }, [canDragDropInCurrentView, mode, effectivePath.viewKind, effectivePath.folderId, effectivePath.breadcrumbs.length, displayBreadcrumbs, t]);
 
-  // 拖拽快捷目标：收藏 / 回收站（拖拽时出现在列表顶栏）
+  // 拖拽快捷目标：收藏 / 回收站（拖拽时覆盖列表底栏）
   const specialDropTargets = useMemo(() => {
     if (!canDragDropInCurrentView || mode === 'canvas') return undefined;
     return [

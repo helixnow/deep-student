@@ -8,7 +8,7 @@
  * - 柱状图显示做题数 + 折线/面积图显示正确率（自绘 SVG，无图表库）
  * - 折线路径描画动画、柱条渐入动画（尊重 prefers-reduced-motion）
  * - hover 十字准线 + 内联自绘 tooltip（不使用弹窗库）
- * - 时间范围切换（今日/本周/本月/全部）平滑过渡：已有数据时不整卡闪骨架屏
+ * - 时间范围切换（今日及近 7/30/90/365 天）平滑过渡：已有数据时不整卡闪骨架屏
  * - ResizeObserver 自适应宽度，卸载时清理
  * - 空数据友好占位
  */
@@ -602,10 +602,10 @@ export const LearningTrendChart: React.FC<LearningTrendChartProps> = ({
           <span className="font-medium text-foreground">{t('trendChart.title')}</span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex min-w-0 items-center gap-1.5">
           {/* 日期范围选择器（对齐管理页筛选按钮组样式） */}
           {showDateRangeSelector && (
-            <div className="flex items-center gap-0.5 rounded-md bg-muted/30 p-0.5">
+            <div className="flex flex-wrap items-center gap-0.5 rounded-md bg-muted/30 p-0.5">
               {DATE_RANGE_OPTIONS.map((value) => (
                 <DsButton
                   key={value}

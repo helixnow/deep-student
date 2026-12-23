@@ -89,10 +89,7 @@ export interface ReviewCard {
   deferredByLogId?: string;
   /** 评分 CAS：进入队列时的 last_review_ms（null=从未评过） */
   lastReviewMs?: number | null;
-  /**
-   * 学习步回插卡的真实 due（未来时间）。仅在本轮「稍后重现」队列内有值，
-   * 供 UI 展示「可提前复习」；到期或毕业出队后清空。
-   */
+  /** 学习步的真实到期时间，包括从「今日」重新载入的提前学习卡。 */
   learningDueMs?: number | null;
 }
 
@@ -273,7 +270,7 @@ interface FsrsReviewState {
   loadDue: (options?: { silent?: boolean }) => Promise<boolean>;
   /** 跨本地午夜或 FSRS 日切小时时自动刷新到期队列与计数，避免残留前一日桶。 */
   refreshIfDayRolledOver: (now?: Date) => Promise<boolean>;
-  startDueSession: (startCardId?: string) => void;
+  startDueSession: (startCardId?: string, scope?: 'queue' | 'single') => void;
   startBatchSession: (cardIds: string[], cards?: ReviewCard[]) => Promise<boolean>;
   /** 将本轮标记「重来」(Again) 的遗忘卡重新组成一轮巩固会话 */
   startAgainCardsSession: () => Promise<boolean>;
@@ -320,6 +317,7 @@ interface FsrsReviewState {
     options?: {
       cardStateId?: string;
       tags?: string[];
+      templateFields?: Record<string, string>;
       forceCloze?: boolean;
     },
   ) => Promise<boolean>;
@@ -419,6 +417,19 @@ function nextReviewableIndex(queue: ReviewCard[], start: number): number {
   return index;
 }
 
+/** Preserve the order of ready cards. Only early learning steps wait behind them, soonest first. */
+function readyBeforeEarly<T extends ReviewCard>(cards: T[]): T[] {
+  const now = Date.now();
+  const ready: T[] = [];
+  const early: T[] = [];
+  for (const card of cards) {
+    if (card.learningDueMs != null && card.learningDueMs > now) early.push(card);
+    else ready.push(card);
+  }
+  early.sort((a, b) => a.learningDueMs! - b.learningDueMs!);
+  return ready.concat(early);
+}
+
 function matchesReviewChange(card: ReviewCard, change: FsrsAgentReviewStateChange): boolean {
   return card.id === change.cardStateId || card.ankiCardId === change.ankiCardId;
 }
@@ -448,6 +459,8 @@ export function mapFsrsRow(row: Record<string, unknown>): ReviewCard | null {
       : undefined;
   const rawIsErrorCard = readAliasedValue(row, 'isErrorCard', 'is_error_card');
   const rawSuspended = row.suspended;
+  const state = readFiniteNumber(row, 'state', 'state');
+  const dueMs = readFiniteNumber(row, 'dueMs', 'due_ms');
   const rawLastReviewMs = readAliasedValue(row, 'lastReviewMs', 'last_review_ms');
   let lastReviewMs: number | null | undefined;
   if (rawLastReviewMs === null) lastReviewMs = null;
@@ -472,6 +485,7 @@ export function mapFsrsRow(row: Record<string, unknown>): ReviewCard | null {
     ...(typeof rawIsErrorCard === 'boolean' ? { isErrorCard: rawIsErrorCard } : {}),
     errorContent,
     ...(typeof rawSuspended === 'boolean' ? { suspended: rawSuspended } : {}),
+    ...((state === 1 || state === 3) && dueMs != null && dueMs > Date.now() ? { learningDueMs: dueMs } : {}),
     ...(lastReviewMs !== undefined ? { lastReviewMs } : {}),
   };
 }
@@ -762,6 +776,10 @@ async function enqueueBatchForReview(
     const lastReviewMs = scheduling && readAliasedValue(scheduling, 'lastReviewMs', 'last_review_ms');
     const mapped = mapFsrsRow({
       ...row,
+      ...(scheduling ? {
+        state: scheduling.state ?? row.state,
+        dueMs: readAliasedValue(scheduling, 'dueMs', 'due_ms') ?? row.dueMs,
+      } : {}),
       ...(typeof scheduling?.suspended === 'boolean' ? { suspended: scheduling.suspended } : {}),
       ...(lastReviewMs !== undefined ? { lastReviewMs } : {}),
     });
@@ -1144,9 +1162,12 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     return task;
   },
 
-  startDueSession: (startCardId) => {
+  startDueSession: (startCardId, scope = 'queue') => {
     const { dueCards, error } = get();
     if (error) return;
+    const targetId = typeof startCardId === 'string' ? startCardId.trim() : '';
+    const target = targetId ? dueCards.find((card) => card.id === targetId || card.ankiCardId === targetId) : undefined;
+    if (scope === 'single' && !target) return;
     set((state) => ({
       sessionGeneration: state.sessionGeneration + 1,
       statsFetchGen: state.statsFetchGen + 1,
@@ -1185,20 +1206,14 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
       });
       return;
     }
-    const targetId = typeof startCardId === 'string' ? startCardId.trim() : '';
-    const orderedDue = targetId
-      ? (() => {
-          const idx = dueCards.findIndex(
-            (card) => card.id === targetId || card.ankiCardId === targetId,
-          );
-          if (idx <= 0) return dueCards;
-          return [dueCards[idx], ...dueCards.slice(0, idx), ...dueCards.slice(idx + 1)];
-        })()
-      : dueCards;
+    const orderedDue = !target ? dueCards : scope === 'single'
+      ? [target]
+      : [target, ...dueCards.filter((card) => card !== target)];
     set({
       queue: orderedDue,
       queueIndex: nextReviewableIndex(orderedDue, 0),
-      sessionMode: 'due',
+      // A single-card batch must not replenish itself from the global due queue.
+      sessionMode: scope === 'single' ? 'batch' : 'due',
       flipped: false,
       flippedAtMs: null,
       lastRated: null,
@@ -1284,10 +1299,11 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
             )
           : undefined;
 
-      const enqueued = await enqueueBatchForReview(ankiIds, contentByAnkiId);
+      const cardsToReview = await enqueueBatchForReview(ankiIds, contentByAnkiId);
       if (get().sessionGeneration !== sessionGeneration) return false;
       const sessionConfig = await fetchSessionConfig();
       if (get().sessionGeneration !== sessionGeneration) return false;
+      const enqueued = readyBeforeEarly(cardsToReview);
       set({
         queue: enqueued,
         learnAheadMinutes: sessionConfig.learnAheadMinutes,
@@ -1931,14 +1947,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
         const dueCards = extraDue.filter((card) => !isHiddenInSession(card) && !activeIds.has(card.id));
         const replenishedIds = new Set(dueCards.map((card) => card.id));
         const completed = nextQueue.slice(0, nextIndex).filter((card) => !replenishedIds.has(card.id));
-        const early = (card: ReviewCard) => (card.learningDueMs ?? 0) > Date.now();
-        // Stable partition also handles cards appended during an active session.
-        nextQueue = [
-          ...completed,
-          ...remaining.filter((card) => !early(card)),
-          ...dueCards,
-          ...remaining.filter(early),
-        ];
+        nextQueue = [...completed, ...readyBeforeEarly([...remaining, ...dueCards])];
         nextIndex = allowEarly ? nextReviewableIndex(nextQueue, completed.length) : nextQueue.length;
 
         const sessionRatedCount = state.sessionRatedCount + 1;
@@ -2383,6 +2392,10 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
     }
     const baseIsCloze = isClozeReviewCard(target, template);
     const isCloze = options?.forceCloze !== undefined ? options.forceCloze : baseIsCloze;
+    if (target.templateId && isCloze !== baseIsCloze) {
+      set({ error: i18n.t('flashcards:session.templateModeLocked'), errorKind: 'edit' });
+      return false;
+    }
     if (!front.trim() || (!isCloze && !back.trim())) {
       set({
         error: i18n.t('flashcards:session.errors.emptyBasicFields'),
@@ -2405,7 +2418,7 @@ export const useFsrsReviewStore = create<FsrsReviewState>((set, get) => ({
           note_type: isCloze ? 'Cloze' : 'Basic',
         }
       : template;
-    const edit = applyReviewCardEdit(target, { front, back }, effectiveTemplate);
+    const edit = applyReviewCardEdit(target, { front, back }, effectiveTemplate, options?.templateFields);
     if (modeChanged && !isCloze) {
       // 切回 Basic 时清除残留的 Cloze 原文，避免重新打开又被判成挖空卡
       edit.text = undefined;

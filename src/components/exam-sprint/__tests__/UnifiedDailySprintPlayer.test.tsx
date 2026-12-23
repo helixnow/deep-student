@@ -111,6 +111,9 @@ function buildPlanFixture(): DailySprintPlan {
         examName: '第三章阶段测验',
         questionId: 'q_variant_2',
         originalQuestionId: 'q_root_2',
+        originalUpdatedAt: 'root-version',
+        variantUpdatedAt: 'variant-version',
+        planUpdatedAt: 'plan-version',
         isVariant: true,
         variantBadgeReason: 'high_lapses',
         questionType: 'single_choice',
@@ -228,6 +231,43 @@ describe('UnifiedDailySprintPlayer', () => {
   });
 
   afterEach(() => { vi.restoreAllMocks(); });
+
+  it('settles saved ratings and refreshes unversioned questions before accepting new choices', async () => {
+    const old = buildPlanFixture();
+    const fresh = buildPlanFixture();
+    fresh.planSessionId = 'refreshed-sprint';
+    fresh.items = [fresh.items[1]];
+    const requests: SettleSprintSessionRequest[] = [];
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method === 'buildDailySprintPlan') return fresh;
+      if (payload?.method !== 'settleSprintSession') return null;
+      const request = (payload.args as SettleSprintSessionRequest[])[0]!;
+      requests.push(request);
+      return buildFallbackSettlement(request);
+    } });
+    const first = render(<UnifiedDailySprintPlayer initialPlan={old} usePortal={false} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+    fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    first.unmount();
+    const checkpoint = loadSprintCheckpoint(null)!;
+    const pending = checkpoint.queue[checkpoint.cursor]?.item;
+    if (pending?.kind !== 'mistake_question') throw new Error('Expected a pending question');
+    pending.originalUpdatedAt = pending.variantUpdatedAt = pending.planUpdatedAt = undefined;
+    saveSprintCheckpoint(null, checkpoint);
+    render(<UnifiedDailySprintPlayer initialPlan={old} usePortal={false} onClose={vi.fn()} />);
+    expect(screen.getByText(/旧进度没有记录题目版本/)).toBeInTheDocument();
+    expect(screen.queryByTestId('sprint-option-B')).toBeNull();
+    expect(requests).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: '重新开始冲刺' }));
+    fireEvent.click(await screen.findByTestId('sprint-option-B'));
+    expect(requests).toMatchObject([{ planSessionId: old.planSessionId, completedItems: [{ kind: 'fsrs_card' }] }]);
+    fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+    fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    await screen.findByTestId('sprint-settlement-screen');
+    expect(requests[1]).toMatchObject({ planSessionId: fresh.planSessionId, completedItems: [{
+      choiceAnswer: 'B', originalUpdatedAt: 'root-version', variantUpdatedAt: 'variant-version', planUpdatedAt: 'plan-version',
+    }] });
+  });
 
   function startSavedRound() {
     const plan = buildPlanFixture();
@@ -608,10 +648,61 @@ describe('UnifiedDailySprintPlayer', () => {
       Record<string, unknown>
     >;
     expect(completedItemsPayload[0]?.alreadyCommittedInline).toBe(false);
+    expect(completedItemsPayload[1]).toMatchObject({ questionId: 'q_variant_2', choiceAnswer: 'B', passed: true,
+      originalUpdatedAt: 'root-version', variantUpdatedAt: 'variant-version', planUpdatedAt: 'plan-version' });
     expect(screen.getByTestId('settlement-readiness-before').textContent).toBe('86.4%');
     expect(screen.getByTestId('settlement-readiness-after').textContent).toBe('89.1%');
     expect(screen.getByTestId('settlement-readiness-delta').textContent).toBe('+2.7%');
     expect(EMOJI_RE.test(container.textContent ?? '')).toBe(false);
+  });
+
+  it('reviews each choice and rating in order, including retries and unconfirmed self-ratings', async () => {
+    const plan = buildPlanFixture();
+    const question = plan.items[1];
+    if (question.kind !== 'mistake_question') throw new Error('Missing question fixture');
+    plan.items = [{ ...question, questionType: 'multiple_choice' }, {
+      ...question, sprintItemId: 'mistake:free', planId: 'free', questionId: 'q_free',
+      originalQuestionId: 'q_free', isVariant: false, questionType: 'short_answer',
+      content: '说明驻点的几何意义', options: null, answer: null,
+      images: [{ role: 'question', name: '函数图像', mime: 'image/png', id: 'blob:graph', hash: '' }],
+    }];
+    const onClose = vi.fn();
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method !== 'settleSprintSession') return null;
+      const request = (payload.args as SettleSprintSessionRequest[])[0]!;
+      return { ...buildFallbackSettlement(request), unconfirmedCount: 1, totalCompleted: 1 };
+    } });
+    render(<UnifiedDailySprintPlayer initialPlan={plan} usePortal={false} onClose={onClose} />);
+    const click = (id: string) => fireEvent.click(screen.getByTestId(id));
+    click('sprint-option-C');
+    click('sprint-option-A');
+    click('sprint-reveal-button');
+    click('sprint-rate-1');
+    click('sprint-reveal-button');
+    click('sprint-rate-4');
+    click('sprint-option-B');
+    click('sprint-reveal-button');
+    click('sprint-rate-2');
+
+    const toggle = await screen.findByRole('button', { name: '回看本轮作答（2 题）' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText(question.content)).toBeNull();
+    expect(screen.queryByAltText('函数图像')).toBeNull();
+    fireEvent.keyDown(toggle, { key: 'Enter' });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(/1 项评分未获确认/)).toBeInTheDocument();
+    const variant = screen.getByText(question.content).closest('li')!;
+    expect(variant).toHaveTextContent(/第 1 次.*你的选择 AC · ξ = 1 \/ ξ = 2.5.*自评 重来.*第 2 次.*你的选择 B · ξ = 2.*自评 困难/);
+    expect(variant).toHaveTextContent('参考答案 B · ξ = 2');
+    expect(variant).not.toHaveTextContent(question.originalAnswerPreview!);
+    const free = screen.getByText('说明驻点的几何意义').closest('li')!;
+    expect(screen.getByAltText('函数图像')).toHaveAttribute('src', 'blob:graph');
+    expect(free).toHaveTextContent('自评 简单');
+    expect(free).not.toHaveTextContent(/你的选择|未选择|参考答案|已保存/);
+    fireEvent.click(toggle);
+    expect(screen.queryByText(question.content)).toBeNull();
   });
 
   it('settles completed progress cleanly when pressing Escape mid-session after >= 1 completed item', async () => {
@@ -656,6 +747,7 @@ describe('UnifiedDailySprintPlayer', () => {
       expect(screen.getByTestId('sprint-settlement-screen')).toBeTruthy();
     });
     expect(fallbackFsrsRateSpy).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /回看本轮作答/ })).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
   });
 

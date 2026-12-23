@@ -10,6 +10,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import type { ImmediatePractice } from '@/api/practiceApi';
 import { saveQuestionMetadata } from '@/services/practice/questionMetadata';
 import i18n from '@/i18n';
 import { onLearningSync } from '@/events/learningSync';
@@ -24,6 +25,7 @@ import {
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import { emitExamSheetDebug } from '@/shared/debug/channels/examSheetProcessing';
 import {
+  getPracticeSessionKey,
   useQuestionBankStore,
   type PracticeSessionOwner,
   type DailyProgressSnapshot,
@@ -75,6 +77,8 @@ interface StoreStats {
   in_progress_count: number;
   new_count: number;
   correct_rate: number;
+  total_attempts?: number;
+  total_correct?: number;
 }
 
 interface QuestionListResult {
@@ -168,11 +172,14 @@ function convertToApiStats(s: StoreStats | null): QuestionBankStats | null {
     inProgress: s.in_progress_count,
     newCount: s.new_count,
     correctRate: s.correct_rate,
+    totalAttempts: s.total_attempts,
+    totalCorrect: s.total_correct,
   };
 }
 
 interface UseQuestionBankSessionOptions {
   examId: string | null;
+  immediatePractice?: ImmediatePractice | null;
 }
 
 interface UseQuestionBankSessionReturn {
@@ -193,9 +200,10 @@ interface UseQuestionBankSessionReturn {
   isMigrated: boolean;
 
   loadQuestions: () => Promise<void>;
+  setDrillDraftDirty: (dirty: boolean) => void;
   loadMoreQuestions: () => Promise<void>;
   refreshQuestion: (questionId: string) => Promise<void>;
-  submitAnswer: (questionId: string, answer: string, isCorrectOverride?: boolean) => Promise<SessionSubmitResult>;
+  submitAnswer: (questionId: string, answer: string, isCorrectOverride?: boolean, elapsedSeconds?: number, displayed?: Question) => Promise<SessionSubmitResult>;
   /** 自评改判。返回本次改判的提交结果（含权威 daily 快照），供调用点回写进度。 */
   markCorrect: (questionId: string, isCorrect: boolean) => Promise<SessionSubmitResult>;
   navigate: (index: number) => void;
@@ -233,17 +241,24 @@ function writeLastQuestionId(examId: string, questionId: string | null): void {
 
 export function useQuestionBankSession({
   examId,
+  immediatePractice,
 }: UseQuestionBankSessionOptions): UseQuestionBankSessionReturn {
+  const round = immediatePractice?.scope_id === examId ? immediatePractice : null;
+  const activeRound = useRef(round);
+  activeRound.current = round;
+  const revision = useRef(0);
   const practiceViewInstanceIdRef = useRef<string | null>(null);
   if (practiceViewInstanceIdRef.current === null) {
     practiceViewInstanceIdRef.current = `qbank_view_${generateClientRequestId()}`;
   }
   const practiceSessionOwner = useMemo<PracticeSessionOwner | null>(
     () => examId
-      ? { examId, viewInstanceId: practiceViewInstanceIdRef.current! }
+      ? { examId, viewInstanceId: round ? `${practiceViewInstanceIdRef.current}:${round.id}` : practiceViewInstanceIdRef.current! }
       : null,
-    [examId],
+    [examId, round],
   );
+  const activeOwner = useRef(practiceSessionOwner);
+  activeOwner.current = practiceSessionOwner;
 
   // ========== ★ 完全本地化状态 ==========
   const [localQuestions, setLocalQuestions] = useState<Map<string, StoreQuestion>>(new Map());
@@ -258,12 +273,17 @@ export function useQuestionBankSession({
   const ensurePracticeSession = useQuestionBankStore((state) => state.ensurePracticeSession);
   const releasePracticeSession = useQuestionBankStore((state) => state.releasePracticeSession);
 
-  // 全局容器只负责跨「做题 / 错题本 / 统计」子视图保留即时进度。
-  // 归属由当前 hook 实例显式提供，题目白名单随本地题目集刷新。
+  // Initialize once per round. Refreshing the bank must not reset the revision or answers.
+  const practiceOrder = round?.question_ids ?? localOrder;
   useEffect(() => {
     if (!practiceSessionOwner) return;
-    ensurePracticeSession(practiceSessionOwner, localOrder);
-  }, [practiceSessionOwner, localOrder, ensurePracticeSession]);
+    ensurePracticeSession(practiceSessionOwner, practiceOrder);
+    if (round) {
+      revision.current = round.revision;
+      const store = useQuestionBankStore.getState();
+      store.resetPracticeSession(practiceSessionOwner, round.initialResults);
+    }
+  }, [practiceSessionOwner, practiceOrder, ensurePracticeSession, round]);
 
   // 整个题库视图卸载（关闭标签）后释放分片；切换内部子视图不会卸载本 hook。
   useEffect(() => {
@@ -282,6 +302,7 @@ export function useQuestionBankSession({
   // 每题最近一次提交 id（本会话内）：自评改判时传给后端定位要改判的提交
   const lastSubmissionIdsRef = useRef(new Map<string, { id: string; attemptedAt?: string }>());
   const syncRefreshPending = useRef(false);
+  const drillDraftDirty = useRef(false);
   examIdRef.current = examId;
   currentQuestionIdRef.current = currentQuestionId;
   localOrderRef.current = localOrder;
@@ -354,7 +375,7 @@ export function useQuestionBankSession({
     const epoch = sessionEpochRef.current;
 
     syncRefreshPending.current = background;
-    if (background && submitInFlightRef.current) return;
+    if (background && (submitInFlightRef.current || drillDraftDirty.current)) return;
     const requestId = ++loadRequestIdRef.current;
     if (!background) setIsLoading(true);
     setError(null);
@@ -389,10 +410,24 @@ export function useQuestionBankSession({
       setLocalQuestions(questionsMap);
       setLocalOrder(order);
       setLocalStats(stats);
+      const drill = activeRound.current;
+      const owner = activeOwner.current;
+      let nextDrillId: string | undefined;
+      if (drill && owner) {
+        const store = useQuestionBankStore.getState();
+        const progress = store.practiceSessions[getPracticeSessionKey(owner)!];
+        if (progress) {
+          const answered = new Set(progress.answeredIds);
+          const ids = drill.question_ids.filter(id => questionsMap.has(id) || answered.has(id));
+          store.ensurePracticeSession(owner, ids);
+          nextDrillId = ids.find(id => !answered.has(id));
+        }
+      }
       // ★ 位置恢复优先级：会话内已有位置 > 上次持久化位置 > 第一题
       const persistedQuestionId = readLastQuestionId(currentExamId);
       const nextCurrentQuestionId =
         (previousQuestionId && questionsMap.has(previousQuestionId) && previousQuestionId) ||
+        nextDrillId ||
         (persistedQuestionId && questionsMap.has(persistedQuestionId) && persistedQuestionId) ||
         (result.questions[0]?.id || null);
       setCurrentQuestionId(nextCurrentQuestionId);
@@ -422,6 +457,14 @@ export function useQuestionBankSession({
   const refreshSyncedQuestions = useCallback(() => {
     void loadQuestionsImpl(true).catch(() => { /* The view shows the load error. */ });
   }, [loadQuestionsImpl]);
+  const setDrillDraftDirty = useCallback((dirty: boolean) => {
+    if (drillDraftDirty.current === dirty) return;
+    drillDraftDirty.current = dirty;
+    // Deleting the open question remotely must not discard an unsubmitted answer.
+    if (!syncRefreshPending.current) return;
+    if (dirty) loadRequestIdRef.current += 1;
+    else refreshSyncedQuestions();
+  }, [refreshSyncedQuestions]);
   useEffect(() => examId ? onLearningSync(refreshSyncedQuestions) : undefined, [examId, refreshSyncedQuestions]);
 
   // 初始加载
@@ -430,6 +473,7 @@ export function useQuestionBankSession({
     const epoch = sessionEpochRef.current;
     lastSubmissionIdsRef.current.clear();
     syncRefreshPending.current = false;
+    drillDraftDirty.current = false;
     submitInFlightRef.current = false;
     setIsSubmitting(false);
     setIsLoading(false);
@@ -551,7 +595,7 @@ export function useQuestionBankSession({
   }, []);
 
   // ========== 提交答案 ==========
-  const submitAnswer = useCallback(async (questionId: string, answer: string, isCorrectOverride?: boolean): Promise<SessionSubmitResult> => {
+  const submitAnswer = useCallback(async (questionId: string, answer: string, isCorrectOverride?: boolean, elapsedSeconds?: number, displayed?: Question): Promise<SessionSubmitResult> => {
     if (submitInFlightRef.current) {
       throw new Error('Submission already in flight');
     }
@@ -568,6 +612,19 @@ export function useQuestionBankSession({
       const regradeSubmissionId = isCorrectOverride !== undefined
         ? lastSubmissionIdsRef.current.get(questionId)?.id ?? null
         : null;
+      // A sync refresh can retire the submission displayed by this editor.
+      // Never fall back to grading another window's latest answer.
+      if (round && isCorrectOverride !== undefined && !regradeSubmissionId) {
+        throw new Error('QBANK_CONFLICT: original submission changed');
+      }
+      const immediate = round && isCorrectOverride === undefined && elapsedSeconds !== undefined
+        ? { id: round.id, scope_id: round.scope_id, title: round.title,
+            question_ids: revision.current === 0 ? round.question_ids.filter(id => localQuestions.has(id)) : round.question_ids,
+            expected_updated_at: displayed?.updatedAt ?? localQuestions.get(questionId)?.updated_at,
+            expected_materials: (displayed?.materials ?? localQuestions.get(questionId)?.materials ?? [])
+              .map(({ id, version }) => ({ id, version })),
+            revision: revision.current, elapsed_seconds: elapsedSeconds }
+        : undefined;
       const result = await invoke<SubmitAnswerResult>('qbank_submit_answer', {
         request: {
           question_id: questionId,
@@ -575,11 +632,13 @@ export function useQuestionBankSession({
           is_correct_override: isCorrectOverride,
           client_request_id: generateClientRequestId(),
           regrade_submission_id: regradeSubmissionId,
+          ...(immediate && { immediate_practice: immediate }),
         },
       });
-      if (sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) {
+      if (sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId || activeRound.current !== round) {
         throw new Error('Session changed before answer submission completed');
       }
+      if (immediate) revision.current = immediate.revision + 1;
 
       // 本地更新 question + stats
       setLocalQuestions(prev => {
@@ -591,6 +650,14 @@ export function useQuestionBankSession({
       lastSubmissionIdsRef.current.set(questionId, {
         id: result.submission_id, attemptedAt: result.updated_question.last_attempt_at,
       });
+      // A deletion in another window can reach the answer transaction before
+      // its change event reaches us. Reconcile before the editor counts this answer.
+      if (immediate && localStats && localStats.total_count !== result.updated_stats.total_count) {
+        await loadQuestionsImpl().catch(() => { /* The answer is already committed. */ });
+        if (sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId || activeRound.current !== round) {
+          throw new Error('Session changed before answer submission completed');
+        }
+      }
 
       return {
         isCorrect: result.is_correct,
@@ -603,7 +670,7 @@ export function useQuestionBankSession({
       };
     } catch (err: unknown) {
       // 会话已切换时不把过期错误写进新会话的 error 状态
-      if (sessionEpochRef.current === epoch && examIdRef.current === currentExamId) {
+      if (sessionEpochRef.current === epoch && examIdRef.current === currentExamId && activeRound.current === round) {
         setError(String(err));
       }
       throw err;
@@ -614,7 +681,7 @@ export function useQuestionBankSession({
         if (syncRefreshPending.current) refreshSyncedQuestions();
       }
     }
-  }, [refreshSyncedQuestions]);
+  }, [refreshSyncedQuestions, round, localQuestions, localStats, loadQuestionsImpl]);
 
   // ========== 标记正确/错误 ==========
   const markCorrect = useCallback(async (questionId: string, isCorrect: boolean): Promise<SessionSubmitResult> => {
@@ -726,6 +793,7 @@ export function useQuestionBankSession({
     isMigrated,
 
     loadQuestions,
+    setDrillDraftDirty,
     loadMoreQuestions,
     refreshQuestion,
     submitAnswer,

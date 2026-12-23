@@ -51,6 +51,8 @@ export const TILE_MENU_LONGPRESS_DELAY = 400;
 
 export interface WindowTitleBarProps {
   windowId: string;
+  /** Keep the traffic lights reachable when a floating window is parked partially offscreen. */
+  clippedLeft?: number;
   previewOrigin?: ChatPreviewOrigin;
   /** App type enables app-specific chrome, such as Notes tabs in the title bar. */
   appTypeId?: string;
@@ -155,6 +157,7 @@ const GlyphPlus = () => (
 
 export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
   windowId,
+  clippedLeft,
   previewOrigin,
   appTypeId,
   title,
@@ -607,7 +610,7 @@ export const WindowTitleBar: React.FC<WindowTitleBarProps> = ({
       className={`wb-titlebar wb-title-bar relative flex shrink-0 select-none items-center${
         focused ? '' : ' wb-title-bar-idle'
       }`}
-      style={{ height: TITLEBAR_HEIGHT, touchAction: 'none' }}
+      style={{ height: TITLEBAR_HEIGHT, touchAction: 'none', marginLeft: clippedLeft || undefined }}
       data-wb-titlebar
       data-wb-title-seamless={seamlessChat ? '' : undefined}
       data-wb-title-draggable=""

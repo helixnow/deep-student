@@ -1,5 +1,6 @@
 /** dstu/handler_utils/search_helpers.rs and `dstu_search` / `dstu_search_in_folder`. */
 import { isFavoriteMetadata } from './dstu-list.ts';
+import { noteQueryForText, noteSearchSource } from '../../../../contracts/markdown-code.ts';
 import { CommandError } from '../../../kernel/api.ts';
 import { rustTrim, utf8ByteLength } from '../../../platform/util/portable.ts';
 import type { VfsDatabase } from '../api.ts';
@@ -152,10 +153,13 @@ function markMemoryNotes(conn: SqlExecutor, results: DstuNode[]): DstuNode[] {
 const LOCATION_LIMIT = 8;
 
 function attachNoteExcerpts(conn: SqlExecutor, node: DstuNode, query: string): boolean {
-  const needle = rustTrim(query);
-  if (!needle) return false;
-  const text = getNoteContentWithConn(conn, node.id);
-  if (!text) return false;
+  const trimmed = rustTrim(query);
+  if (!trimmed) return false;
+  const source = getNoteContentWithConn(conn, node.id);
+  if (!source) return false;
+  const text = noteSearchSource(source);
+  const needle = noteQueryForText(text, trimmed);
+  if (needle !== trimmed && !source.toLowerCase().includes(trimmed.toLowerCase())) return false;
   const snippet = buildSnippet(text, needle, 160);
   if (snippet === undefined) return false;
   const locations = [];
@@ -173,6 +177,8 @@ function attachNoteExcerpts(conn: SqlExecutor, node: DstuNode, query: string): b
   }
   node.metadata = {
     ...metadataOf(node), snippet,
+    // The client must leave any remaining literal link syntax in code intact.
+    ...(source.includes('](') && { noteLinksProjected: true }),
     ...(locations.length > 0 && { searchLocations: locations.slice(0, LOCATION_LIMIT) }),
     ...(locations.length > LOCATION_LIMIT && { moreLocations: true }),
   };
@@ -189,29 +195,19 @@ export function searchNotes(
   const requiredTags = (options.tags ?? [])
     .map(tag => rustTrim(tag).toLowerCase())
     .filter(tag => tag !== '');
-  const hasTagFilter = requiredTags.length > 0;
   const requiredProps = normalizePropFilters(options);
-  const hasPropFilter = requiredProps.length > 0;
   const folderId = options.folderId ?? undefined;
   const folderIds = folderId === undefined ? undefined : folderItemIds(deps, folderId);
-  const hasFolderFilter = folderIds !== undefined;
 
   const conn = deps.database.getConnSafe();
   const limit = options.getLimit();
   const offset = options.getOffset();
   const results: DstuNode[] = [];
+  if (limit === 0) return results;
 
-  const pushNote = (node: DstuNode): void => {
-    attachNoteExcerpts(conn, node, query);
-    results.push(node);
-  };
-
-  if (!hasTagFilter && !hasPropFilter && !hasFolderFilter) {
-    for (const note of listNotesWithConn(conn, query, limit, offset, deps.log)) {
-      pushNote(noteToDstuNode(note));
-    }
-    return results;
-  }
+  // FTS and LIKE include Markdown destinations. Verify visible matches before
+  // applying the result window, so a hidden URL cannot displace a real hit.
+  const queryLower = query.toLowerCase();
 
   const pageSize = Math.min(Math.max(limit, 50), 200);
   let skipped = 0;
@@ -225,14 +221,16 @@ export function searchNotes(
       const noteTags = new Set(note.tags.map(tag => rustTrim(tag).toLowerCase()));
       if (!requiredTags.every(tag => noteTags.has(tag))) continue;
       if (!propsMatchFilters(note.props, requiredProps)) continue;
+      const node = noteToDstuNode(note);
+      if (!attachNoteExcerpts(conn, node, query) && !titleMatches(note.title, queryLower)) continue;
       if (skipped < offset) {
         skipped += 1;
         continue;
       }
-      pushNote(noteToDstuNode(note));
+      results.push(node);
       if (results.length >= limit) break;
     }
-    if (results.length >= limit) break;
+    if (results.length >= limit || notes.length < pageSize) break;
     pageOffset += pageSize;
     rounds += 1;
     if (rounds > 10_000) break;
@@ -369,7 +367,10 @@ export function searchByIndex(
     const node = title ?? resolveSourceToNode(deps, resource.sourceId, resource.sourceTable);
     if (node === undefined || isHidden(node.name)) continue;
     const live = node.type === 'note' && attachNoteExcerpts(conn, node, query);
-    const snippet = live ? undefined : buildSnippet(hit.contentText, query, 160);
+    const snippet = live ? undefined : buildSnippet(
+      node.type === 'note' ? noteSearchSource(hit.contentText) : hit.contentText, query, 160,
+    );
+    if (node.type === 'note' && !live && snippet === undefined) continue;
     if (snippet !== undefined) {
       node.metadata = { ...metadataOf(node), snippet, matchSource: 'index' };
       // Limit extra work on unpaged results. A missing page location always

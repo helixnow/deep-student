@@ -448,12 +448,26 @@ function resizeNoteFallback(input: HTMLTextAreaElement) {
   input.style.height = input.scrollHeight + 'px';
 }
 
-const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
+// 触屏备注不能受节点的宽度和画布缩放限制。先确定宿主，再挂载唯一的输入框，
+// 避免移动 portal 时触发失焦提交或丢失软键盘。
+const NodeNoteEditor: React.FC<NodeNoteEditorProps> = (props) => {
+  const anchor = useRef<HTMLSpanElement>(null);
+  const [host, setHost] = useState<HTMLElement | null>();
+  useLayoutEffect(() => {
+    setHost(anchor.current?.closest<HTMLElement>('.mm-canvas-edit-host.mm-touch-editing') ?? null);
+  }, []);
+  if (host === undefined) return <span ref={anchor} hidden />;
+  if (!host) return <NoteInput {...props} />;
+  return createPortal(<NoteInput {...props} touch />, host);
+};
+
+const NoteInput: React.FC<NodeNoteEditorProps & { touch?: boolean }> = ({
   nodeId,
   note,
   isRoot,
   onNoteChange,
   onEndEditNote,
+  touch,
 }) => {
   const t = useMindMapTranslate();
   const [editNoteValue, setEditNoteValue] = useState(note || '');
@@ -462,13 +476,15 @@ const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
   const noteIme = useImeCompositionGuard();
   const noteSavingRef = useRef(false);
 
-  useEffect(() => {
-    if (noteRef.current) {
-      noteCanceledRef.current = false;
-      noteRef.current.focus();
-      resizeNoteFallback(noteRef.current);
-    }
-  }, []);
+  useLayoutEffect(() => {
+    const input = noteRef.current;
+    if (!input) return;
+    noteCanceledRef.current = false;
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(input.value.length, input.value.length);
+    if (!touch) resizeNoteFallback(input);
+    input.scrollTop = input.scrollHeight;
+  }, [touch]);
 
   const commitNote = useCallback(() => {
     if (noteCanceledRef.current || !noteRef.current) return;
@@ -513,16 +529,17 @@ const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
     }
   }, [noteIme, editNoteValue, handleNoteSave, note, onNoteChange, onEndEditNote]);
 
-  return (
+  const label = t(note ? 'contextMenu.editNote' : 'contextMenu.addNote');
+  const input = (
     <textarea
       ref={noteRef}
       value={editNoteValue}
-      aria-label={t('contextMenu.addNote')}
-      style={{ fieldSizing: 'content' }}
+      aria-label={label}
+      style={touch ? undefined : { fieldSizing: 'content' }}
       onChange={(e) => {
         noteCanceledRef.current = false;
         setEditNoteValue(e.target.value);
-        resizeNoteFallback(e.currentTarget);
+        if (!touch) resizeNoteFallback(e.currentTarget);
       }}
       onBlur={handleNoteSave}
       onCompositionStart={noteIme.onCompositionStart}
@@ -531,7 +548,7 @@ const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
       placeholder={t('contextMenu.addNote')}
-      className={cn(
+      className={touch ? 'mm-note-input nopan nodrag nowheel' : cn(
         'text-xs px-1 mt-0.5 leading-tight resize-none',
         'nopan nodrag',
         'bg-[var(--mm-bg-elevated)] shadow-[var(--mm-shadow-sm)] rounded-sm',
@@ -540,8 +557,36 @@ const NodeNoteEditor: React.FC<NodeNoteEditorProps> = ({
         'min-w-[80px] min-h-[1.5em] w-full',
         isRoot ? 'text-center' : 'text-left',
       )}
-      rows={1}
+      rows={touch ? 4 : 1}
     />
+  );
+  if (!touch) return input;
+
+  return (
+    <div
+      className="mm-mobile-node-toolbar mm-title-toolbar mm-note-editor nopan nodrag nowheel"
+      role="group"
+      aria-label={label}
+      onPointerDown={(event) => {
+        if (event.target !== noteRef.current) event.preventDefault();
+        event.stopPropagation();
+      }}
+      onMouseDown={(event) => {
+        if (event.target !== noteRef.current) event.preventDefault();
+        event.stopPropagation();
+      }}
+      onClick={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+    >
+      <div className="mm-note-heading">
+        <span>{label}</span>
+        <DsButton variant="ghost" onClick={handleNoteSave}>
+          {t('touchEdit.done', { defaultValue: '完成' })}
+        </DsButton>
+      </div>
+      {containsLatex(editNoteValue) && <InlineLatex className="mm-note-preview" text={editNoteValue} />}
+      {input}
+    </div>
   );
 };
 

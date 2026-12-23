@@ -267,7 +267,7 @@
     "stats": {
       "mastered": "Mastered",
       "toReview": "To review",
-      "correctRate": "Accuracy"
+      "correctRate": "Answer accuracy"
     },
     "statusShort": {
       "new": "New",
@@ -309,6 +309,7 @@
     "pendingReview": "{{count}} to review",
     "correctRate": "Accuracy",
     "startPractice": "Start practice",
+    "practiceFiltered": "Practice {{count}} matches",
     "newQuestions": "New",
     "needsReview": "To review",
     "masteredFilter": "Mastered",
@@ -659,6 +660,14 @@
     "readOnly": "Only submitted practice records are available in read-only mode",
     "gradingMode": "When to grade",
     "gradeImmediately": "After each question",
+    "drillHint": "Each submission is saved. Answer every question to finish automatically. The untimed practice clock stops when paused or in the background.",
+    "drillProgress": "Answer saved · {{answered}} of {{total}} answered. The round ends after the last answer.",
+    "drillComplete": "Round saved. See your answers and time in practice history.",
+    "drillUnavailable": "A question is missing or this practice has changed. Reopen the practice list.",
+    "drillFinishRemoved": "The remaining unanswered questions were removed. Finish this drill and keep the answers you submitted?",
+    "drillConflict": "The question or practice has changed. Refresh the question bank and check your practice history before continuing.",
+    "drillRegradeConflict": "Could not regrade this answer. Open the corresponding round in practice history to review it.",
+    "recordedTime": "Total time for these completed rounds is {{time}} (min:sec). Scheduled reviews are separate. Overall study time is not broken down by subject.",
     "gradeOnSubmit": "After submission",
     "specialModes": "Special practice and mock exams",
     "drill": "Drill",
@@ -672,6 +681,14 @@
     "viewResult": "View results",
     "restart": "Practice again",
     "restartShort": "Retry",
+    "restartAll": "Retry all",
+    "practiceUnanswered": "Practice unanswered ({{count}})",
+    "unansweredPracticeTitle": "Unanswered · {{title}}",
+    "showSolution": "Show answer and explanation",
+    "jumpToAnswer": "Jump to answer",
+    "backToPrompt": "Back to text",
+    "scoreScope": "All {{total}} questions count. Unanswered questions earn no points.",
+    "afterSubmitUnanswered": "Unanswered questions go into review. You can also practice them separately from history with answers hidden. To keep your current draft, cancel and go back.",
     "yourAnswer": "Your answer",
     "true": "True",
     "false": "False",
@@ -735,7 +752,7 @@
     "emptyFilteredResults": "No questions match the current filter",
     "showAllResults": "Show all questions",
     "save": { "saved": "Saved", "dirty": "Unsaved", "saving": "Saving", "error": "Save failed" },
-    "result": { "unanswered": "Unanswered", "pending": "Grading", "failed": "Grading failed", "correct": "Correct", "incorrect": "Incorrect", "partial": "Partially correct" },
+    "result": { "unanswered": "Unanswered", "pending": "Grading", "needs_review": "Ungraded", "failed": "Grading failed", "correct": "Correct", "incorrect": "Incorrect", "partial": "Partially correct" },
     "retryGrading": "Retry grading",
     "feedbackDraft": "Feedback draft (not a final grade)",
     "diagnostics": {
@@ -801,7 +818,7 @@
   },
   "session": {
     "exitTitle": "Leave this practice session?",
-    "exitDescription": "Practice is still in progress. Timed/mock exam sessions can be resumed from the launcher later; streak and completion progress for free practice are kept only in this session.",
+    "exitDescription": "Some questions are unanswered. Your submissions and time up to the last submission are saved. Resume from the practice page.",
     "exitConfirm": "Leave practice"
   }
 }

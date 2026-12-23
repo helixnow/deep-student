@@ -11,7 +11,12 @@ export function captureReadingCenter(viewport: HTMLElement, page: number) {
   const layout = measurePage(viewport, page);
   if (!layout) return;
   const { sheet, midX, midY } = layout;
-  return { x: (midX - sheet.left) / sheet.width, y: (midY - sheet.top) / sheet.height };
+  // In a spread the midpoint can fall in the gutter. Save the nearest edge
+  // of this page so an out-of-range x never discards the vertical position.
+  return {
+    x: Math.min(1, Math.max(0, (midX - sheet.left) / sheet.width)),
+    y: Math.min(1, Math.max(0, (midY - sheet.top) / sheet.height)),
+  };
 }
 
 /** Only a previously visible match may constrain toolbar zoom. Store page-relative bounds

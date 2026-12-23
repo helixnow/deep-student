@@ -131,6 +131,34 @@ export function buildFtsMatchQuery(keyword: string): string | undefined {
   return `"${trimmed.replaceAll('"', '""')}"`;
 }
 
+/** Underscores are literal in titles. In Markdown, parts of a filename may
+ * be escaped independently. Match the invariant trigrams in one FTS query,
+ * then verify the visible phrase before paging in searchNotes. */
+function noteFtsQuery(search: string): string | undefined {
+  const literal = buildFtsMatchQuery(search);
+  if (!literal || !search.includes('_')) return literal;
+  const parts = search.split(/(\\*_)/);
+  const phrases: string[] = [];
+  for (let i = 1; i < parts.length; i += 2) {
+    // Overlapping pairs keep even a short x_y searchable via FTS. Combining
+    // the pairs with AND avoids enumerating every possible escape sequence.
+    const before = (i > 1 ? '_' : '') + parts[i - 1];
+    const after = parts[i + 1];
+    const slashes = parts[i]!.length - 1;
+    const variants = new Set([slashes, slashes * 2, slashes * 2 + 1]);
+    const terms = [...variants].map(count => buildFtsMatchQuery(before + '\\'.repeat(count) + '_' + after));
+    if (terms.every(Boolean)) phrases.push(`(${terms.join(' OR ')})`);
+  }
+  if (!phrases.length) return undefined;
+  return `title : ${literal} OR body : (${phrases.join(' AND ')})`;
+}
+
+/** SQL only narrows candidates. Keep '%' and '_' in the user's text literal. */
+export function noteBodyLikePattern(search: string): string {
+  if (!search.includes('_')) return `%${escapeLikePattern(search)}%`;
+  return '%' + search.split(/\\*_/).map(escapeLikePattern).join('%\\_') + '%';
+}
+
 export interface NoteListLog {
   warn(message: string, ...args: unknown[]): void;
 }
@@ -145,19 +173,23 @@ export function listNotesWithConn(
 ): VfsNote[] {
   return database(() => {
     if (search !== undefined && search !== null && rustTrim(search) !== '') {
-      const matchQuery = buildFtsMatchQuery(search);
+      const matchQuery = noteFtsQuery(search);
       if (matchQuery !== undefined) {
-        let ftsRows: NoteRow[] = [];
-        try {
-          ftsRows = conn.all<NoteRow>(
-            `SELECT ${NOTE_COLUMNS.split(', ').map(column => `n.${column}`).join(', ')}
-             FROM notes_fts
+        const matches = `FROM notes_fts
              JOIN notes n ON n.rowid = notes_fts.rowid
-             WHERE notes_fts MATCH ?1 AND n.deleted_at IS NULL
+             WHERE notes_fts MATCH ?1 AND n.deleted_at IS NULL`;
+        try {
+          const ftsRows = conn.all<NoteRow>(
+            `SELECT ${NOTE_COLUMNS.split(', ').map(column => `n.${column}`).join(', ')}
+             ${matches}
              ORDER BY bm25(notes_fts, 5.0, 1.0), n.updated_at DESC, n.id ASC
              LIMIT ?2 OFFSET ?3`,
             [matchQuery, limit, offset],
           );
+          if (ftsRows.length > 0) return ftsRows.map(noteFromRow);
+          // An exhausted FTS page must not resume at the same offset in a
+          // differently ordered LIKE result. An empty index can still fall back.
+          if (offset > 0 && conn.pluck<number>(`SELECT 1 ${matches} LIMIT 1`, [matchQuery])) return [];
         } catch (error) {
           // note_repo.rs:1297-1303 warns and falls back to the LIKE path.
           log?.warn(
@@ -165,7 +197,6 @@ export function listNotesWithConn(
             error instanceof Error ? error.message : String(error),
           );
         }
-        if (ftsRows.length > 0) return ftsRows.map(noteFromRow);
       }
     }
 
@@ -178,15 +209,15 @@ export function listNotesWithConn(
            AND (n.title LIKE ?1 ESCAPE '\\' OR EXISTS (
              SELECT 1 FROM resources r WHERE r.id = n.resource_id AND r.data LIKE ?2 ESCAPE '\\'
            ))
-         ORDER BY n.updated_at DESC LIMIT ?3 OFFSET ?4`,
-        [pattern, pattern, limit, offset],
+         ORDER BY n.updated_at DESC, n.id ASC LIMIT ?3 OFFSET ?4`,
+        [pattern, noteBodyLikePattern(search), limit, offset],
       ).map(noteFromRow);
     }
 
     return conn.all<NoteRow>(
       `SELECT ${NOTE_COLUMNS} FROM notes
        WHERE deleted_at IS NULL
-       ORDER BY updated_at DESC LIMIT ?1 OFFSET ?2`,
+       ORDER BY updated_at DESC, id ASC LIMIT ?1 OFFSET ?2`,
       [limit, offset],
     ).map(noteFromRow);
   });

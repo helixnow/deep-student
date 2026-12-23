@@ -48,13 +48,13 @@ import {
 import { resyncProjections } from '../core/projection';
 import { registerSystemProjections } from '../apps/system/projections';
 import { setMaterialTier, useMaterialTier, type MaterialTierSetting } from '../core/materialTier';
-import { getActiveTilingPair } from '../core/tiling';
+import { getActiveTilingPair, getTiledPeerWindow } from '../core/tiling';
 import { FLOATING_DOCK_CLEARANCE } from '../core/metrics';
 import { useImmersiveWindowId } from '../core/immersiveMode';
 import { RESOURCE_APP_TYPE_IDS } from '../apps/content/typeMap';
 import { NOTES_APP_TYPE_ID } from '../apps/notes/register';
 import { normalizeSingletonAppWindows } from '../core/snapshotWindowPolicy';
-import type { SnapZone, WorkbenchSnapshotV1, WorkbenchWindow } from '../core/types';
+import type { DisplayMode, SnapZone, WorkbenchSnapshotV1, WorkbenchWindow } from '../core/types';
 import { setActiveSnapZone } from '../core/snapZoneStore';
 import { WallpaperLayer, DEFAULT_WALLPAPER, type WallpaperConfig } from './WallpaperLayer';
 import { DesktopContextMenu, useDesktopGestures } from './DesktopContextMenu';
@@ -139,25 +139,32 @@ const SESSION_ACTIVE_STORAGE_KEY = 'ds.workbench.activeSession';
 const SESSION_HYDRATING_STORAGE_KEY = 'ds.workbench.hydrating';
 const HYDRATION_SETTLE_GUARD_MS = 1_500;
 const HEAVY_PREVIEW_WINDOW_TYPES = new Set(['file-preview', 'textbook']);
+const VERTICAL_PREVIEW_PEERS: Partial<Record<DisplayMode, DisplayMode>> = {
+  'tiled-tl': 'tiled-bl',
+  'tiled-bl': 'tiled-tl',
+  'tiled-tr': 'tiled-br',
+  'tiled-br': 'tiled-tr',
+  'tiled-top': 'tiled-bottom',
+  'tiled-bottom': 'tiled-top',
+};
 
 /**
  * 刷新恢复保护：避免同一时刻并发挂载多个重型 PDF/文件预览窗把主线程与 pdf.js worker 拖死。
- * 仅保留最顶层（zIndex 最高 / 最近聚焦）的预览窗展开，其余重型预览窗折叠为 minimized，
+ * 保留最顶层预览及与它左右或上下平铺的阅读窗。堆叠的其余重型预览窗折叠为 minimized，
  * 仍在 Dock 中可随时点击唤醒，不丢失任何窗口状态。
  */
 export function sanitizeHydratedWindowsForReload(windows: WorkbenchWindow[]): WorkbenchWindow[] {
-  const openHeavy = windows.filter(
-    (win) => HEAVY_PREVIEW_WINDOW_TYPES.has(win.typeId) && !win.minimized,
-  );
-  if (openHeavy.length <= 1) return windows;
-  const keeper = openHeavy.reduce((top, candidate) => {
-    if (candidate.zIndex !== top.zIndex) {
-      return candidate.zIndex > top.zIndex ? candidate : top;
-    }
-    return candidate.lastFocusedAt > top.lastFocusedAt ? candidate : top;
-  });
+  const open = windows.filter(win => !win.minimized)
+    .sort((a, b) => b.zIndex - a.zIndex || b.lastFocusedAt - a.lastFocusedAt);
+  const [keeper, next] = open.filter(win => HEAVY_PREVIEW_WINDOW_TYPES.has(win.typeId));
+  if (!keeper || !next) return windows;
+  // dual_reader 的两份文档位于同一列。每个位置只保留最上层的窗口。
+  const verticalPeer = VERTICAL_PREVIEW_PEERS[keeper.displayMode];
+  const companion = verticalPeer
+    ? open.find(win => win.displayMode === verticalPeer)
+    : getTiledPeerWindow(windows, keeper.id);
   return windows.map((win) =>
-    HEAVY_PREVIEW_WINDOW_TYPES.has(win.typeId) && !win.minimized && win.id !== keeper.id
+    HEAVY_PREVIEW_WINDOW_TYPES.has(win.typeId) && !win.minimized && win.id !== keeper.id && win.id !== companion?.id
       ? { ...win, minimized: true }
       : win,
   );

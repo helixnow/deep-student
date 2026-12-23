@@ -2191,7 +2191,7 @@
     "openBrowser": "Open Browser View",
     "exportSession": "Export session",
     "exportSuccess": "Exported {{messageCount}} messages to {{path}}",
-    "exportDownload": "Download requested for {{path}}. Check your downloads to confirm.",
+    "exportDownload": "Download requested. Check your downloads for {{path}}.",
     "exportIncomplete": "The conversation changed or could not be read in full. Retry when it has finished saving.",
     "exportNoPath": "The save location could not be confirmed.",
     "snapshotTooLarge": "A conversation snapshot can contain up to 100,000 messages and 50 MiB of data.",

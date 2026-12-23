@@ -147,7 +147,7 @@ export const ComparisonView: React.FC<ComparisonViewProps> = ({
             <DsButton
               variant="ghost"
               size="icon"
-              onClick={() => void handleCopySegment(index, pair.tgt)}
+              onClick={() => void handleCopySegment(index, [pair.src, pair.tgt].filter(Boolean).join('\n'))}
               aria-label={t('translation:comparison_ux.copy_segment')}
               title={
                 copiedIndex === index
@@ -235,7 +235,7 @@ export const ComparisonView: React.FC<ComparisonViewProps> = ({
                 {tgtContent}
               </div>
 
-              {/* 逐段复制（复制该段译文；hover / 键盘聚焦 / 触屏可见） */}
+              {/* 逐段复制原文和译文，支持悬停、键盘聚焦和触屏 */}
               {copyButton}
             </div>
           );

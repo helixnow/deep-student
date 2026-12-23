@@ -58,6 +58,10 @@ const EXTRA_NEW_BATCH = 10;
 /** 今日进度区快捷调整每日新卡上限的常用档位 */
 const DAILY_NEW_LIMIT_PRESETS = [5, 10, 20, 30, 50, 100] as const;
 
+function stepTime(dueMs: number): string {
+  return new Date(dueMs).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
 const CountValue: React.FC<{ value: number | null }> = ({ value }) => {
   return <>{value ?? '—'}</>;
 };
@@ -114,6 +118,12 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   const backlogReview = hasBacklogSplit ? stats!.backlogReview! : backlog;
   const backlogNew = hasBacklogSplit ? stats!.backlogNew! : 0;
   const learningWaiting = stats?.learningWaiting ?? 0;
+  // The due queue also includes steps in the learn-ahead window. Deck
+  // counts only change once a step is actually due.
+  const earlySteps = useMemo(() => dueCards.flatMap((card) =>
+    card.learningDueMs != null ? [card.learningDueMs] : [],
+  ), [dueCards]);
+  const nextStep = earlySteps.length ? Math.min(...earlySteps) : null;
   // 卡片库的第一页也包含正常额度内的新卡，先用完额度再提供额外批次。
   const extraNewCount = stats && (stats.dueNew ?? stats.due) === 0
     ? Math.min(backlogNew, EXTRA_NEW_BATCH)
@@ -232,28 +242,33 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
   // A short learning step can mature within the same study day. The regular
   // rollover timer only covers day boundaries. Refresh only while steps wait.
   useEffect(() => {
-    if (!learningWaiting || !dueLoaded) return;
+    if (!dueLoaded || (!learningWaiting && nextStep == null)) return;
     const refreshWaiting = () => {
       const live = useFsrsReviewStore.getState();
       if (!document.hidden && live.screen === 'today' && !live.loading && !live.ratingBusy) {
         const snapshotId = libraryRequestRef.current;
         void loadDue({ silent: true }).then((loaded) => {
           const waiting = useFsrsReviewStore.getState().dueStats?.learningWaiting;
-          if (loaded && snapshotId === libraryRequestRef.current && waiting != null && waiting < learningWaiting) {
+          const matured = nextStep != null && nextStep <= Date.now();
+          if (loaded && snapshotId === libraryRequestRef.current && (matured || (waiting != null && waiting < learningWaiting))) {
             void loadLibrarySnapshot();
           }
         });
       }
     };
-    const timer = window.setInterval(refreshWaiting, 60_000);
+    const timer = learningWaiting ? window.setInterval(refreshWaiting, 60_000) : null;
+    const stepTimer = nextStep != null
+      ? window.setTimeout(refreshWaiting, Math.max(0, nextStep - Date.now()))
+      : null;
     const unlisten = registerEventEntries([
       { target: 'document', type: 'visibilitychange', listener: refreshWaiting },
     ]);
     return () => {
-      window.clearInterval(timer);
+      if (timer != null) window.clearInterval(timer);
+      if (stepTimer != null) window.clearTimeout(stepTimer);
       unlisten();
     };
-  }, [dueLoaded, learningWaiting, loadDue, loadLibrarySnapshot]);
+  }, [dueLoaded, learningWaiting, nextStep, loadDue, loadLibrarySnapshot]);
 
   const handleTodayUndo = useCallback(async () => {
     const { showGlobalNotification } = await import('@/components/UnifiedNotification');
@@ -592,6 +607,14 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                   {t('today.batchCapHint', { count: dueCards.length })}
                 </p>
               ) : null}
+              {!loading && nextStep != null ? (
+                <p className={cn('wb-fcx-panel-sub tabular-nums', isSmallScreen && 'col-span-full')}>
+                  {t('today.learningAheadHint', {
+                    count: earlySteps.length,
+                    time: stepTime(nextStep),
+                  })}
+                </p>
+              ) : null}
               {!loading && (backlogReview > 0 || backlogNew > 0 || (learningWaiting > 0 && dueCards.length > 0)) ? (
                 <p className={cn('wb-fcx-panel-sub', isSmallScreen && 'col-span-full')}>
                   {[
@@ -776,7 +799,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                     return (
                     <li
                       key={card.id}
-                      className="wb-fc-row group !p-0 transition-colors duration-150 hover:bg-foreground/[0.025] motion-reduce:transition-none"
+                      className="wb-fc-row flex items-center !p-0 transition-colors duration-150 hover:bg-foreground/[0.025] motion-reduce:transition-none"
                       data-agent-entity={`flashcards:${card.id}`}
                     >
                       <DsButton
@@ -784,7 +807,7 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                         variant="ghost"
                         onClick={() => { setLibraryReturnOrigin('today'); startDueSession(card.id); }}
                         data-testid={`fc-today-upnext-card-${card.id}`}
-                        className="!h-auto min-h-[44px] w-full justify-between gap-2 rounded-none border-0 px-3 py-2.5 text-left font-normal sm:px-3.5"
+                        className="!h-auto min-h-[44px] min-w-0 flex-1 rounded-none border-0 px-3 py-2.5 text-left font-normal sm:px-3.5"
                       >
                         <div className="min-w-0 flex-1">
                           <div className="wb-fc-row-front flex items-center gap-2">
@@ -794,8 +817,13 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                                 : t('card.untitled')}
                             </span>
                           </div>
-                          {(cardMedia.imageCount > 0 || cardMedia.audioCount > 0 || visibleTags.length > 0) ? (
+                          {(card.learningDueMs != null || cardMedia.imageCount > 0 || cardMedia.audioCount > 0 || visibleTags.length > 0) ? (
                             <div className="wb-fc-tags">
+                              {card.learningDueMs != null ? (
+                                <span className="wb-fc-tag tabular-nums">
+                                  {t('today.earlyAt', { time: stepTime(card.learningDueMs) })}
+                                </span>
+                              ) : null}
                               {cardMedia.imageCount > 0 ? (
                                 <span className="wb-fc-tag inline-flex items-center gap-0.5 tabular-nums">
                                   <ImageIcon size={11} aria-hidden="true" />
@@ -814,12 +842,16 @@ export const TodayScreen: React.FC<TodayScreenProps> = ({
                             </div>
                           ) : null}
                         </div>
-                        <Play
-                          size={13}
-                          weight="fill"
-                          aria-hidden="true"
-                          className="shrink-0 text-muted-foreground/55 transition-colors group-hover:text-primary motion-reduce:transition-none"
-                        />
+                      </DsButton>
+                      <DsButton
+                        type="button"
+                        variant="ghost"
+                        onClick={() => { setLibraryReturnOrigin('today'); startDueSession(card.id, 'single'); }}
+                        aria-label={t('today.onlyThisAria', { front: cardDisplayFront(card) || t('card.untitled') })}
+                        className="min-h-[44px] shrink-0 gap-1 px-2 text-xs font-normal text-muted-foreground hover:text-primary"
+                      >
+                        <Play size={13} weight="fill" aria-hidden="true" />
+                        {t('today.onlyThis')}
                       </DsButton>
                     </li>
                     );

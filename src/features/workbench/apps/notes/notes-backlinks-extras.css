@@ -119,6 +119,15 @@
   transition: max-height 200ms ease;
 }
 
+.notes-backlinks-panel-link-copy > .notes-backlinks-panel-context {
+  margin: 3px 0 0;
+}
+
+.notes-backlinks-panel-link:has(.notes-backlinks-panel-context) > svg {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
 .notes-backlinks-panel-section[data-more-context='true'] .notes-backlinks-panel-context {
   -webkit-line-clamp: 8;
   max-height: 12em;

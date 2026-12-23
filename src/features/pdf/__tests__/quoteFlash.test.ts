@@ -8,7 +8,29 @@ const spans = (...texts: string[]) => texts.map((text) => {
   return span;
 });
 
+function layoutPage(root: HTMLElement) {
+  Object.defineProperties(root, { clientWidth: { value: 600 }, clientHeight: { value: 450 } });
+  root.querySelector('.textLayer')!.parentElement!.getBoundingClientRect = () => new DOMRect(0, 0, 600, 900);
+}
+
 describe('quote flash cancellation', () => {
+  it('only matches the text runs inside a tagged PDF, even when a thumbnail precedes the page', async () => {
+    const root = document.createElement('div');
+    root.innerHTML = `<div data-page-number="1"></div>
+      <div class="ds-pdf__page-wrapper" data-page-number="1"><div class="textLayer">
+        <span class="markedContent"><span>linked parks</span><br><span>and cooling</span></span>
+      </div></div>`;
+    layoutPage(root);
+    const first = root.querySelector('span span')!;
+    first.scrollIntoView = vi.fn();
+    const controller = new AbortController();
+    expect(await flashQuoteOnPage(root, 1, 'linked parks and cooling', 3000, controller.signal)).toBe(true);
+    expect(first.scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(root.querySelectorAll('.ds-pdf-quote-flash')).toHaveLength(2);
+    expect(root.querySelector('.markedContent')).not.toHaveClass('ds-pdf-quote-flash');
+    controller.abort();
+  });
+
   it('cancels text-layer polling immediately without highlighting a superseded page', async () => {
     vi.useFakeTimers();
     const root = document.createElement('div');
@@ -24,6 +46,7 @@ describe('quote flash cancellation', () => {
     vi.useFakeTimers();
     const root = document.createElement('div');
     root.innerHTML = '<div data-page-number="1"><div class="textLayer"><span>original quote</span></div></div>';
+    layoutPage(root);
     const span = root.querySelector('span')!;
     span.scrollIntoView = vi.fn();
     const controller = new AbortController();

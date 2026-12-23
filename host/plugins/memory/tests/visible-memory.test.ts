@@ -22,6 +22,52 @@ async function setup() {
 }
 
 describe('user memory commands', () => {
+  it('preserves a legacy root profile even when tagged and formatted like a generated summary', async () => {
+    const { host, service, root, add } = await setup();
+    service.ensureFolder(root, '__system__');
+    const content = '## 偏好\n- 习惯图解';
+    add(root, '__user_profile__', content, ['_system']);
+    expect(await host.invoke('memory_get_profile', {})).toEqual([{ category: '画像', content }]);
+  });
+
+  it('keeps scoped profiles in their namespace when a generated global summary exists', async () => {
+    const { service, root, visible, add } = await setup();
+    add(visible, '全局课程', '全局笔记', ['_type:study']);
+    service.refreshProfileSummary();
+    expect(service.getProfileSummary()).toContain('全局课程');
+    expect(service.scoped({ spaceId: 'gone', memoryScope: 'space_isolated' }).getProfile()).toEqual([]);
+
+    const space = service.ensureFolder(root, 'Spaces/A');
+    add(space, '__user_profile__', '空间画像', ['_system']);
+    const scoped = service.scoped({ spaceId: 'A', memoryScope: 'space_isolated', namespaceFolderId: space });
+    expect(scoped.getProfile()).toEqual([{ category: '画像', content: '空间画像' }]);
+  });
+
+  it('displays free-form edits to a system profile', async () => {
+    const { host, db, service, root, visible, add } = await setup();
+    add(visible, '课程', '笔记', ['_type:study']);
+    const system = service.ensureFolder(root, '__system__');
+    const note = add(system, '__user_profile__', '## 课程\n- 课程', ['_system']);
+    current!.notes.repository.updateNote(note.id, { content: '我想先复习几何' }, db);
+    expect(await host.invoke('memory_get_profile', {})).toEqual([{ category: '画像', content: '我想先复习几何' }]);
+  });
+
+  it('reads the current study title after a Notes edit without rewriting saved profiles', async () => {
+    const { host, db, service, visible, add } = await setup();
+    const note = add(visible, '物理薄弱环节', '先画受力图', ['_type:study']);
+    service.refreshProfileSummary();
+    const saved = service.getProfileSummary();
+    expect(saved).toContain('[学习记忆] 物理薄弱环节');
+
+    current!.notes.repository.updateNote(note.id, { title: '物理已掌握', content: '可以独立作答' }, db);
+    expect(await host.invoke('memory_get_profile', {})).toEqual([
+      { category: '画像', content: '## 课程/数学\n- [学习记忆] 物理已掌握' },
+    ]);
+    expect(service.getProfileSummary()).toBe(saved);
+    db.run("UPDATE notes SET deleted_at='2026-01-01' WHERE id=?1", [note.id]);
+    expect(await host.invoke('memory_get_profile', {})).toEqual([]);
+  });
+
   it('normalizes C0, DEL, C1 and separators without stripping visible multilingual labels', () => {
     for (let code = 0; code <= 0x9f; code++) {
       if (code >= 0x20 && code < 0x7f) continue;

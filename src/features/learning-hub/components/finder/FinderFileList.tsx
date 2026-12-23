@@ -2,7 +2,7 @@ import React, { useRef, useCallback, useMemo, useState, useEffect, useLayoutEffe
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { CircleNotch, FolderOpen, Plus, ArrowClockwise, ArrowRight, WarningCircle, MagnifyingGlass, UploadSimple, X } from '@phosphor-icons/react';
-import { useEmbeddingReadiness, isVectorIndexUnavailable } from '../../embeddingReadiness';
+import { LibrarySearchHint } from '@/components/SearchFeedback';
 import { DsButton } from '@/components/ui/DsButton';
 import { touchTargetClassName } from '@/components/ui/TouchTarget';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -244,7 +244,7 @@ function SelectionBoxOverlay({ rect }: { rect: SelectionBoxRect }) {
 }
 
 
-/** 拖拽时顶部放置条：父级目录 / 收藏 / 回收站 */
+/** 拖拽时底部放置条：父级目录 / 收藏 / 回收站 */
 function FinderDropChip({
   droppableId,
   label,
@@ -303,45 +303,45 @@ function FinderDragDropBar({
   if (!hasParent && !hasSpecial) return null;
 
   return (
-    <CustomScrollArea
-      className="shrink-0 border-b bg-muted/30"
-      orientation="horizontal"
-      fullHeight={false}
-    >
-      <div
-        className="flex w-max min-w-full items-center gap-1.5 px-2 py-1.5"
-        data-finder-drag-drop-bar
-        role="toolbar"
-        aria-label={t('finder.dragDrop.overlayText')}
-      >
-        {hasParent && (
-          <>
-            <span className="text-2xs text-muted-foreground/80 shrink-0 whitespace-nowrap">→</span>
-            {parentTargets!.map((target) => (
+    // Overlay the existing batch toolbar. Growing the list at either end
+    // during a drag can replace the intended folder under the pointer.
+    <div className="absolute inset-x-0 bottom-0 z-20 h-10 bg-background max-md:h-[var(--touch-target-size)] [@media(pointer:coarse)]:h-[var(--touch-target-size)]">
+      <CustomScrollArea orientation="horizontal">
+        <div
+          className="flex h-10 w-max min-w-full items-center gap-1.5 border-t px-2 max-md:h-[var(--touch-target-size)] [@media(pointer:coarse)]:h-[var(--touch-target-size)]"
+          data-finder-drag-drop-bar
+          role="toolbar"
+          aria-label={t('finder.dragDrop.overlayText')}
+        >
+          {hasParent && (
+            <>
+              <span className="text-2xs text-muted-foreground/80 shrink-0 whitespace-nowrap">→</span>
+              {parentTargets!.map((target) => (
+                <FinderDropChip
+                  key={target.id ?? 'root'}
+                  droppableId={target.id == null ? 'parent:root' : `parent:${target.id}`}
+                  label={target.label}
+                  data={{ kind: 'parent-folder', folderId: target.id }}
+                />
+              ))}
+            </>
+          )}
+          {hasParent && hasSpecial && (
+            <span className="w-px h-3.5 bg-border shrink-0 mx-0.5" aria-hidden />
+          )}
+          {hasSpecial &&
+            specialTargets!.map((target) => (
               <FinderDropChip
-                key={target.id ?? 'root'}
-                droppableId={target.id == null ? 'parent:root' : `parent:${target.id}`}
+                key={target.id}
+                droppableId={`special:${target.id}`}
                 label={target.label}
-                data={{ kind: 'parent-folder', folderId: target.id }}
+                data={{ kind: 'special-target', targetId: target.id }}
+                tone={target.id === 'trash' ? 'danger' : 'favorite'}
               />
             ))}
-          </>
-        )}
-        {hasParent && hasSpecial && (
-          <span className="w-px h-3.5 bg-border shrink-0 mx-0.5" aria-hidden />
-        )}
-        {hasSpecial &&
-          specialTargets!.map((target) => (
-            <FinderDropChip
-              key={target.id}
-              droppableId={`special:${target.id}`}
-              label={target.label}
-              data={{ kind: 'special-target', targetId: target.id }}
-              tone={target.id === 'trash' ? 'danger' : 'favorite'}
-            />
-          ))}
-      </div>
-    </CustomScrollArea>
+        </div>
+      </CustomScrollArea>
+    </div>
   );
 }
 
@@ -353,7 +353,6 @@ interface FinderFileRowProps {
   isHighlighted?: boolean;
   isDragActive?: boolean;
   isDropTarget?: boolean;
-  isSpringLoading?: boolean;
   isEditing: boolean;
   enableDrag: boolean;
   compact: boolean;
@@ -385,7 +384,6 @@ const FinderFileRow = React.memo(function FinderFileRow({
   isHighlighted,
   isDragActive = false,
   isDropTarget = false,
-  isSpringLoading = false,
   isEditing,
   enableDrag,
   compact,
@@ -436,7 +434,6 @@ const FinderFileRow = React.memo(function FinderFileRow({
       isHighlighted={isHighlighted}
       isDragActive={isDragActive}
       isDropTarget={isDropTarget}
-      isSpringLoading={isSpringLoading}
       onSelect={handleSelect}
       onOpen={handleOpen}
       onContextMenu={handleContextMenu}
@@ -453,19 +450,6 @@ const FinderFileRow = React.memo(function FinderFileRow({
     />
   );
 });
-
-function FinderSearchHint() {
-  const { t } = useTranslation('learningHub');
-  const readiness = useEmbeddingReadiness();
-  // The backend exposes readiness, not per-query coverage. Do not assert
-  // that all PDFs are unindexed, or that configuring a model guarantees a hit.
-  const missing = readiness?.ready === false && !isVectorIndexUnavailable(readiness);
-  return (
-    <p className="max-w-[340px] text-center text-ui leading-relaxed text-muted-foreground">
-      {t(missing ? 'finder.searchCoverageMissing' : 'finder.searchCoverage')}
-    </p>
-  );
-}
 
 interface FinderFileListProps {
   items: DstuNode[];
@@ -826,39 +810,23 @@ export function FinderFileList({
     overscan: 2,
   });
 
-  // ★ 访达 spring-load：拖拽悬停文件夹约 800ms 后自动进入
-  const SPRING_LOAD_MS = 800;
-  const springLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const springLoadTargetRef = useRef<string | null>(null);
+  // 悬停只预览目标。切换目录会卸载拖动源，导致随后松手时文件仍留在原处。
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
-  const [springLoadFolderId, setSpringLoadFolderId] = useState<string | null>(null);
-
-  const clearSpringLoadTimer = useCallback(() => {
-    if (springLoadTimerRef.current) {
-      clearTimeout(springLoadTimerRef.current);
-      springLoadTimerRef.current = null;
-    }
-    springLoadTargetRef.current = null;
-  }, []);
-
-  useEffect(() => () => clearSpringLoadTimer(), [clearSpringLoadTimer]);
 
   // 本次拖拽实际移动的 ID 集（避免 dragStart 改选区后 end 仍读到旧 selectedIds）
   const dragIdsRef = useRef<string[]>([]);
 
-  // 统一重置所有拖拽高亮 / spring-load / 幽灵覆盖层状态
+  // 统一重置所有拖拽高亮 / 幽灵覆盖层状态
   const resetDragState = useCallback(() => {
     setActiveId(null);
     setDragOverFolderId(null);
-    setSpringLoadFolderId(null);
     dragIdsRef.current = [];
-    clearSpringLoadTimer();
-  }, [clearSpringLoadTimer]);
+  }, []);
 
   // 兜底监听：拖拽活跃或存在高亮目标时，Esc / 窗口失焦 / dragend / pointercancel / 切后台
   // 均立即复位所有拖拽状态，杜绝残留 drop-indicator 边框。
   const hasAnyDragState =
-    activeId !== null || dragOverFolderId !== null || springLoadFolderId !== null;
+    activeId !== null || dragOverFolderId !== null;
   useEventRegistry(
     hasAnyDragState
       ? [
@@ -898,19 +866,13 @@ export function FinderFileList({
     if (dragOverFolderId && !items.some((item) => item.id === dragOverFolderId && item.type === 'folder')) {
       setDragOverFolderId(null);
     }
-    if (springLoadFolderId && !items.some((item) => item.id === springLoadFolderId && item.type === 'folder')) {
-      clearSpringLoadTimer();
-      setSpringLoadFolderId(null);
-    }
-  }, [items, dragOverFolderId, springLoadFolderId, clearSpringLoadTimer]);
+  }, [items, dragOverFolderId]);
 
   // 拖拽开始：对齐访达 —— 拖未选中项时改为仅选中该项再拖；拖已选中项则拖整组
   const handleDragStart = useCallback((event: DragStartEvent) => {
     const id = String(event.active.id);
     setActiveId(event.active.id);
     setDragOverFolderId(null);
-    clearSpringLoadTimer();
-    setSpringLoadFolderId(null);
 
     if (selectedIds.has(id) && selectedIds.size > 1) {
       dragIdsRef.current = Array.from(selectedIds);
@@ -940,12 +902,12 @@ export function FinderFileList({
         }
       }));
     }
-  }, [selectedIds, onSelectionChange, onSelect, clearSpringLoadTimer]);
+  }, [selectedIds, onSelectionChange, onSelect]);
 
   // 拖拽结束
   const handleDragEnd = useCallback((event: DragEndEvent) => {
     const { active, over } = event;
-    // A context menu, system cancellation or spring-load already ended this drag.
+    // A context menu or system cancellation already ended this drag.
     const idsBeingDragged = dragIdsRef.current;
     if (!idsBeingDragged.length) return;
     resetDragState();
@@ -1063,56 +1025,13 @@ export function FinderFileList({
     }
   }, [resetDragState]);
 
-  // 拖拽悬停：文件夹 drop-target 高亮 + spring-load（悬停高亮 → 超时后进入文件夹）
-  // 进入会结束当前 dnd 会话；进入前把拖拽项写回选区，便于继续操作
-  const handleDragOver = useCallback((event: DragOverEvent) => {
-    const overId = event.over ? String(event.over.id) : null;
-    const overData = event.over?.data?.current as { kind?: string } | undefined;
-
-    if (overData?.kind === 'parent-folder' || overData?.kind === 'special-target') {
-      setDragOverFolderId(null);
-      if (springLoadTargetRef.current) {
-        clearSpringLoadTimer();
-        setSpringLoadFolderId(null);
-      }
-      return;
-    }
-
-    const overItem = overId ? items.find(item => item.id === overId) : null;
-    const isFolderTarget = Boolean(
-      overItem?.type === 'folder' && overId && !dragIdsRef.current.includes(overId)
+  const handleDragOver = useCallback(({ over }: DragOverEvent) => {
+    const id = over && String(over.id);
+    setDragOverFolderId(
+      id && !dragIdsRef.current.includes(id) && items.some(item => item.id === id && item.type === 'folder')
+        ? id : null,
     );
-
-    if (!isFolderTarget || !overId) {
-      setDragOverFolderId(null);
-      if (springLoadTargetRef.current) {
-        clearSpringLoadTimer();
-        setSpringLoadFolderId(null);
-      }
-      return;
-    }
-
-    setDragOverFolderId(overId);
-
-    if (springLoadTargetRef.current === overId) {
-      return;
-    }
-
-    clearSpringLoadTimer();
-    setSpringLoadFolderId(overId);
-    springLoadTargetRef.current = overId;
-    springLoadTimerRef.current = setTimeout(() => {
-      const folder = items.find(item => item.id === overId && item.type === 'folder');
-      if (!folder) return;
-      debugLog.info('[FinderFileList] Spring-load open folder', { id: overId });
-      const ids = dragIdsRef.current;
-      if (ids.length > 0 && onSelectionChange) {
-        onSelectionChange(new Set(ids));
-      }
-      resetDragState();
-      onOpen(folder);
-    }, SPRING_LOAD_MS);
-  }, [items, onOpen, onSelectionChange, clearSpringLoadTimer, resetDragState]);
+  }, [items]);
 
   // 获取激活的项
   const activeItem = useMemo(() => {
@@ -1467,7 +1386,7 @@ export function FinderFileList({
             {t('finder.empty.searchNoResults', { query: searchQuery.trim() })}
           </p>
           {isTrashView ? <p className="text-ui text-muted-foreground">{t('finder.empty.searchHint')}</p>
-            : <FinderSearchHint />}
+            : <LibrarySearchHint empty />}
           {onClearSearch && (
             <DsButton
               variant="outline"
@@ -1579,7 +1498,8 @@ export function FinderFileList({
     );
   }
 
-  // Finder-style virtualized list
+  const coverageHint = !isTrashView && searchQuery?.trim() ? <LibrarySearchHint /> : null;
+  // 快捷放置条覆盖现有底栏，不改变滚动区域。
   if (viewMode === 'list') {
     return (
       <DndContext
@@ -1591,12 +1511,7 @@ export function FinderFileList({
         onDragEnd={handleDragEnd}
         onDragCancel={handleDragCancel}
       >
-        {activeId && ((parentDropTargets && parentDropTargets.length > 0) || (specialDropTargets && specialDropTargets.length > 0)) && (
-          <FinderDragDropBar
-            parentTargets={parentDropTargets}
-            specialTargets={specialDropTargets}
-          />
-        )}
+        {coverageHint}
         <CustomScrollArea
           ref={scrollAreaRef}
           viewportRef={viewportRef}
@@ -1646,7 +1561,6 @@ export function FinderFileList({
                       displayName={getItemDisplayName?.(item)}
                       isDragActive={activeId !== null}
                       isDropTarget={activeId !== null && dragOverFolderId === item.id}
-                      isSpringLoading={activeId !== null && springLoadFolderId === item.id}
                       onSelect={handleRowSelect}
                       onOpen={onOpen}
                       onContextMenu={onContextMenu}
@@ -1665,6 +1579,13 @@ export function FinderFileList({
               })}
             </div>
         </CustomScrollArea>
+
+        {activeId && ((parentDropTargets && parentDropTargets.length > 0) || (specialDropTargets && specialDropTargets.length > 0)) && (
+          <FinderDragDropBar
+            parentTargets={parentDropTargets}
+            specialTargets={specialDropTargets}
+          />
+        )}
 
         {/* 访达风格拖拽覆盖层：多选时叠层 + 数量徽标 */}
         <DragOverlay dropAnimation={{
@@ -1733,12 +1654,7 @@ export function FinderFileList({
       onDragEnd={handleDragEnd}
       onDragCancel={handleDragCancel}
     >
-      {activeId && ((parentDropTargets && parentDropTargets.length > 0) || (specialDropTargets && specialDropTargets.length > 0)) && (
-        <FinderDragDropBar
-          parentTargets={parentDropTargets}
-          specialTargets={specialDropTargets}
-        />
-      )}
+      {coverageHint}
       <CustomScrollArea
         ref={scrollAreaRef}
         viewportRef={viewportRef}
@@ -1795,7 +1711,6 @@ export function FinderFileList({
                         displayName={getItemDisplayName?.(item)}
                         isDragActive={activeId !== null}
                         isDropTarget={activeId !== null && dragOverFolderId === item.id}
-                        isSpringLoading={activeId !== null && springLoadFolderId === item.id}
                         onSelect={handleRowSelect}
                         onOpen={onOpen}
                         onContextMenu={onContextMenu}
@@ -1816,6 +1731,13 @@ export function FinderFileList({
             </div>
           </div>
       </CustomScrollArea>
+
+      {activeId && ((parentDropTargets && parentDropTargets.length > 0) || (specialDropTargets && specialDropTargets.length > 0)) && (
+        <FinderDragDropBar
+          parentTargets={parentDropTargets}
+          specialTargets={specialDropTargets}
+        />
+      )}
 
       {/* 访达风格拖拽覆盖层：多选时叠层 + 数量徽标 */}
       <DragOverlay dropAnimation={{

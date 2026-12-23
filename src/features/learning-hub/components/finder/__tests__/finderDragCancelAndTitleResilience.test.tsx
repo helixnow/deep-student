@@ -288,8 +288,35 @@ describe('Finder drag-cancel ghost drop-indicator cleanup', () => {
     cleanup();
   });
 
+  it.each(['list', 'grid'] as const)('keeps the %s folder in place until release, including a long hover', (viewMode) => {
+    const onMoveItems = vi.fn();
+    const onOpen = vi.fn();
+    const extra = { ...sampleItems[1]!, id: 'other', sourceId: 'other' };
+    const { container } = render(
+      <FinderFileList items={[...sampleItems, extra]} viewMode={viewMode}
+        selectedIds={new Set(['file_dragged', extra.id])} onSelect={vi.fn()} onOpen={onOpen}
+        onContextMenu={vi.fn()} onMoveItems={onMoveItems}
+        specialDropTargets={[{ id: 'favorites', label: '收藏' }]} isLoading={false} error={null} />,
+    );
+    const active = { id: 'file_dragged' };
+    const over = { id: 'folder_target' };
+    const row = container.querySelector('[data-item-id="folder_target"]')!;
+    act(() => {
+      capturedDndProps.onDragStart?.({ active });
+      capturedDndProps.onDragOver?.({ active, over });
+    });
+    const bar = container.querySelector('[data-finder-drag-drop-bar]')!;
+    expect(bar.closest('.absolute.bottom-0')).not.toBeNull();
+    expect(row.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1500));
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(onMoveItems).not.toHaveBeenCalled();
+    act(() => capturedDndProps.onDragEnd?.({ active, over }));
+    expect(onMoveItems).toHaveBeenCalledExactlyOnceWith(['file_dragged', 'other'], 'folder_target');
+  });
+
   it.each(['list', 'grid'] as const)(
-    'resets all drop-target borders, spring-load pulse, drop bar and timers on Escape (even without code="Escape"), window blur, and dragend in %s view',
+    'resets all drop-target borders, drop bar and highlights on Escape (even without code="Escape"), window blur, and dragend in %s view',
     (viewMode) => {
       const onMoveItem = vi.fn();
       const onOpen = vi.fn();
@@ -334,7 +361,7 @@ describe('Finder drag-cancel ghost drop-indicator cleanup', () => {
       expect(getFolderRow()?.className).not.toContain('outline-primary');
       expect(container.querySelector('[data-finder-drag-drop-bar]')).toBeNull();
 
-      // Advance past SPRING_LOAD_MS (800ms): cancelled drag must NOT spring-open the folder
+      // No deferred navigation is allowed after cancellation.
       act(() => {
         vi.advanceTimersByTime(1000);
       });

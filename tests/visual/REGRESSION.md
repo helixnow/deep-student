@@ -131,15 +131,15 @@ node tests/visual/lib/boot-check.mjs --static --dist DIR        # 只扫环，�
 
 | 套件 | 版本化基准 | 验收内容 |
 |---|---|---|
-| `dashboardDom` | `v2/today-center.*.txt`、`v2/overview.*.txt` | 今日与总览页面结构、周报和 AI 复盘按钮的触控尺寸与换行样式 |
-| `dashboard.golden` | `v2/dashboard.*.dom.txt`、`v2/dashboard.actions.json` | 桌面和移动端的不同数据状态、周报弹窗结构及按钮行为 |
+| `dashboardDom` | `v3/today-center.*.txt`、`v3/today-center.clicks.json`、`v3/overview.*.txt` | 今日与总览页面结构、周报和 AI 复盘按钮的触控尺寸与换行样式 |
+| `dashboard.golden` | `v3/dashboard.*.dom.txt`、`v3/dashboard.actions.json` | 桌面和移动端的不同数据状态、周报弹窗结构及按钮行为 |
 | `editorExtensions.golden` | `v3/editor.*.assembly.json`、`v3/editor.*.slash-menu.dom.txt` | 笔记与纯文本模板编辑器的插件顺序、快捷键处理和斜杠菜单。表格粘贴先于通用剪贴板处理 |
 | `markdownPluginOrder.golden` | `v2/markdown-plugin-order.json` | 96 种组合的插件顺序、参数及重复渲染稳定性。参数摘要包含题目目标 ID 的正则表达式 |
 | `workbenchContextMenus.golden` | `v2/workbench-context-menus.json` | 程序坞菜单的可访问名称、桌面菜单的尺寸与键盘焦点。先验证名称引用，再替换每次挂载生成的 ID |
 
 以下断言仍读取原基准：
 
-- `dashboardDom` 从 `src/components/dashboard/__tests__/__golden__/` 读取 `overview.charts.txt` 和 `today-center.clicks.json`。
+- `dashboardDom` 从 `src/components/dashboard/__tests__/__golden__/` 读取 `overview.charts.txt`。
 - `dashboard.golden` 用 `dashboard.json` 核对 IPC 调用和样式表摘要。
 - `editorExtensions.golden` 用 `editor.*.toolbar.dom.txt` 核对选区工具栏收起后的 DOM。
 

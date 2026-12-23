@@ -180,7 +180,8 @@ function getCollator(locale: string): Intl.Collator {
 /**
  * 客户端排序（不改后端顺序，Array.sort 为稳定排序——比较键相同的条目
  * 保持后端返回的相对顺序）。manual 原样返回（后端已按 sort_order 排）。
- * dueDate：无到期日排最后，同日按优先级；priority：同级按到期日；title：本地化字典序。
+ * dueDate：无到期日排最后，同日按截止时刻（未指定排后）、优先级；
+ * priority：同级按到期日；title：本地化字典序。
  * `locale` 为兼容性新增参数：title 排序的 collator locale，
  * 缺省保持既有的中文拼音规则（en 用户可传 i18n.language）。
  */
@@ -194,10 +195,15 @@ export function sortTodoItems(
   switch (sortBy) {
     case 'dueDate':
       sorted.sort((a, b) => {
-        if (a.dueDate !== b.dueDate) {
+        if ((a.dueDate || '') !== (b.dueDate || '')) {
           if (!a.dueDate) return 1;
           if (!b.dueDate) return -1;
           return a.dueDate < b.dueDate ? -1 : 1;
+        }
+        if (a.dueDate && (a.dueTime || '') !== (b.dueTime || '')) {
+          if (!a.dueTime) return 1;
+          if (!b.dueTime) return -1;
+          return a.dueTime < b.dueTime ? -1 : 1;
         }
         return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
       });

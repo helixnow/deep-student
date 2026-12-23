@@ -48,6 +48,28 @@ afterEach(() => {
 });
 
 describe('待办详情中的计划日期', () => {
+  it('按截止日排序时先比同日时刻，再比优先级，仍能切回原手动顺序', () => {
+    const items: TodoItem[] = [
+      { ...pending, id: 'submit', dueTime: '20:00', priority: 'high' },
+      { ...pending, id: 'unscheduled', dueDate: undefined },
+      { ...pending, id: 'day', priority: 'urgent' },
+      { ...pending, id: 'practice', dueTime: '17:00' },
+      { ...pending, id: 'images', dueTime: '10:00' },
+      { ...pending, id: 'urgent', dueTime: '17:00', priority: 'urgent' },
+      { ...pending, id: 'tomorrow', dueDate: '2027-01-01', dueTime: '00:00' },
+    ];
+    useTodoStore.setState({
+      items, activeListId: pending.todoListId, refreshCounts: vi.fn(async () => {}),
+      filter: { ...useTodoStore.getState().filter, view: 'all', sortBy: 'dueDate' },
+    });
+    const { container } = render(<ContainerSizeProvider width={360}><TodoMainPanel /></ContainerSizeProvider>);
+    const order = () => Array.from(container.querySelectorAll('[data-agent-entity^="todo:"]'),
+      row => row.getAttribute('data-agent-entity')!.slice('todo:'.length));
+    expect(order()).toEqual(['images', 'urgent', 'practice', 'submit', 'day', 'tomorrow', 'unscheduled']);
+    act(() => useTodoStore.getState().setSortBy('manual'));
+    expect(order()).toEqual(items.map(item => item.id));
+  });
+
   it('午夜跳到 01:00 的月份仍从周一画到最后一个周日', () => {
     vi.stubEnv('TZ', 'America/Santiago');
     try {

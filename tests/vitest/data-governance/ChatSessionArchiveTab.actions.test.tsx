@@ -7,6 +7,14 @@ const { invoke, notify } = vi.hoisted(() => ({ invoke: vi.fn(), notify: vi.fn() 
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: notify }));
 
+const remote = vi.hoisted(() => new Map<string, () => void>());
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (event: string, callback: () => void) => {
+    remote.set(event, callback);
+    return () => remote.delete(event);
+  },
+}));
+
 const makeSession = (id: string) => ({
   id, mode: 'chat', title: id, persistStatus: 'archived', updatedAt: '2026-12-20T08:00:00Z',
 });
@@ -46,6 +54,42 @@ afterEach(() => {
 });
 
 describe('archived chat actions', () => {
+  it('keeps the other device’s restore when a local action completes during a refresh', async () => {
+    const pending = deferred<void>();
+    const read = deferred<unknown[]>();
+    list.mockResolvedValueOnce([first, second]).mockReturnValueOnce(read.promise).mockResolvedValue([]);
+    action.mockReturnValueOnce(pending.promise);
+    render(<ChatSessionArchiveTab />);
+    fireEvent.click((await screen.findAllByRole('button', { name: '恢复' }))[0]);
+    await act(async () => { remote.get('chat-v2:sessions-updated')!(); });
+    await act(async () => pending.resolve());
+    await act(async () => read.resolve([first]));
+    expect(await screen.findByText('暂无归档会话')).toBeInTheDocument();
+  });
+
+  it('clears a pending delete confirmation on reconnect and remote changes', async () => {
+    list.mockResolvedValue([first]);
+    render(<ChatSessionArchiveTab />);
+    const button = await screen.findByRole('button', { name: '永久删除' });
+    fireEvent.click(button);
+    expect(button).toHaveAccessibleName('确认删除');
+    await act(async () => { window.dispatchEvent(new Event('ds-webui-reconnected')); });
+    expect(button).toHaveAccessibleName('永久删除');
+    fireEvent.click(button);
+    await act(async () => { remote.get('chat-v2:sessions-updated')!(); });
+    expect(button).toHaveAccessibleName('永久删除');
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('updates an open archive after a restore on another device', async () => {
+    render(<ChatSessionArchiveTab />);
+    expect(await screen.findByText(first.title)).toBeInTheDocument();
+    list.mockResolvedValueOnce([second]);
+    await act(async () => { remote.get('chat-v2:sessions-updated')!(); });
+    expect(screen.queryByText(first.title)).not.toBeInTheDocument();
+    expect(screen.getByText(second.title)).toBeInTheDocument();
+  });
+
   it('ignores an older window refresh and its failure after a later return', async () => {
     const old = deferred<unknown[]>();
     list.mockReturnValueOnce(old.promise).mockResolvedValueOnce([second]);

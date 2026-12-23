@@ -5,7 +5,7 @@ import { parseRfc3339 } from '../../../platform/time/index.ts';
 import { dbJsonEquals } from '../../../platform/util/lossless-json.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
 import type {
-  CreatePracticeRequest, GeneratedPaper, PaperConfig, PaperConfig__De, PracticeAttempt, PracticeDraft,
+  CreatePracticeRequest, GeneratedPaper, ImmediatePractice, PaperConfig, PaperConfig__De, PracticeAttempt, PracticeDraft,
   PracticeGradingDraft, PracticeResult, PracticeSummary, Question, SavePracticeRequest,
 } from '../api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
@@ -14,7 +14,7 @@ import { chronoRfc3339Error } from './chrono-rfc3339.ts';
 import { practiceSource } from './question-source.ts';
 import { difficultyFrom } from './question-enums.ts';
 import {
-  QbankServiceError, requireMastery, submissionMasteryTags, type MasteryRecorder,
+  QbankServiceError, checkQuestionMaterials, requireMastery, submissionMasteryTags, submitAnswer, type MasteryRecorder,
 } from './question-service.ts';
 import type { QbankPorts } from './ports.ts';
 import type { QuestionRepository } from '../../vfs-repos/api.ts';
@@ -37,6 +37,7 @@ export interface PracticeServiceHost extends QbankPorts, ReviewPlanHost {
 
 export interface PracticeSyncOutcome {
   wrongQuestions: Array<{ questionId: string; examId: string }>;
+  unansweredQuestions: Array<{ questionId: string; examId: string }>;
   correctQuestionIds: string[];
   masteryStates: unknown[];
 }
@@ -76,10 +77,7 @@ function now(): string {
 function trim(value: string): string {
   return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
 }
-export function refreshStatus(attempt: PracticeAttempt): void {
-  attempt.status = attempt.results.some(result => result.status === 'pending') ? 'grading'
-    : attempt.results.some(result => result.status === 'failed') ? 'needs_review' : 'completed';
-}
+export const refreshStatus = repo.refreshStatus;
 function materialSnapshotJson(materials: Question['materials']): string {
   return JSON.stringify(materials);
 }
@@ -112,6 +110,107 @@ function loadAttemptOrThrow(db: SqlExecutor, id: string): PracticeAttempt {
   return attempt;
 }
 
+function selectQuestions(host: PracticeServiceHost, tx: SqlExecutor, scopeId: string, ids: string[]): Question[] {
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 10000) validation('Practice requires 1–10000 questions');
+  return Array.from(new Set(ids), id => {
+    const question = host.questions.getQuestion(tx, id);
+    if (question === null) notFound(`Question not found: ${id}`);
+    if (scopeId !== '__mistake_redo__' && question.exam_id !== scopeId) validation('Question scope mismatch');
+    return question;
+  });
+}
+
+/** A drill needs live sources for new answers. Keep the frozen question and
+ * verdict for every submitted answer, even when its source has disappeared.
+ * Reading a draft only projects this selection. Recheck it in the write transaction. */
+function resumeDrill(tx: SqlExecutor, draft: PracticeDraft): PracticeDraft {
+  if (draft.mode !== 'immediate' || !draft.immediate_results) return draft;
+  const removed = repo.removedDrillQuestions(tx, draft);
+  if (!removed.size) return draft;
+  const answers = new Set(draft.immediate_results.map(result => result.question_id));
+  const questions = draft.questions.filter(q => !removed.has(q.id) || answers.has(q.id));
+  for (const result of draft.immediate_results) {
+    if (removed.has(result.question_id)) result.source_available = false;
+  }
+  return { ...draft, questions, current_index: Math.max(0, questions.findIndex(q => !answers.has(q.id))) };
+}
+
+function archiveDrill(host: PracticeServiceHost, tx: SqlExecutor, draft: PracticeDraft, at: string): PracticeAttempt {
+  const results = new Map(draft.immediate_results?.map(result => [result.question_id, result]));
+  if (results.size === 0 || draft.questions.some(question => !results.has(question.id))) {
+    validation('Resume this practice in immediate grading mode');
+  }
+  const attempt: PracticeAttempt = {
+    id: draft.id, scope_id: draft.scope_id, paper_id: null, title: draft.title, mode: draft.mode,
+    questions: draft.questions, answers: draft.answers, marked_ids: [], created_at: draft.created_at,
+    elapsed_seconds: draft.elapsed_seconds, duration_seconds: null, results: draft.questions.map(q => results.get(q.id)!),
+    status: '', origin_device_id: host.deviceId, submitted_at: at,
+  };
+  // The inline editor owns AI grading. Do not regrade or count an answer twice.
+  refreshStatus(attempt);
+  repo.insertAttempt(tx, attempt, host.deviceId);
+  repo.deleteDraft(tx, draft.id);
+  return attempt;
+}
+
+/** Commit the round with the answer. Never run submitDraft over answers that
+ * already updated question counters, mastery, and review plans individually. */
+export function submitImmediateAnswer(host: PracticeServiceHost, questionId: string,
+  answer: string, round: ImmediatePractice) {
+  const { id, revision, elapsed_seconds: elapsed } = round;
+  if (!id || typeof id !== 'string' || id.includes(':') || utf8ByteLength(id) > 120 ||
+      !Number.isSafeInteger(revision) || revision < 0 || !Number.isInteger(elapsed) ||
+      elapsed < 0 || elapsed > 0xffffffff || !trim(answer) || utf8ByteLength(answer) > MAX_ANSWER_BYTES) {
+    validation('Invalid practice submission');
+  }
+  let completed = false;
+  // Only replay a submission with the same clock reading. Another window may
+  // have submitted the same answer from a much earlier point in the round.
+  const result = submitAnswer(host, questionId, answer, null, `drill:${id}:${revision}:${elapsed}`, undefined,
+    (tx, question, submissionId, correct) => {
+      checkQuestionMaterials(question, round.expected_materials);
+      const stored = repo.loadDraft(tx, id);
+      if ((round.expected_updated_at != null && round.expected_updated_at !== question.updated_at) ||
+          question.exam_id !== round.scope_id || (stored ? stored.mode !== 'immediate' ||
+          stored.scope_id !== round.scope_id || stored.revision !== revision || !stored.immediate_results ||
+          elapsed < stored.elapsed_seconds
+        : revision !== 0 || repo.loadAttempt(tx, id) !== null)) {
+        validation('QBANK_CONFLICT: question or practice changed; reopen the saved practice');
+      }
+      const at = now();
+      const questions = stored ? resumeDrill(tx, stored).questions : selectQuestions(host, tx, question.exam_id, round.question_ids);
+      const index = questions.findIndex(q => q.id === question.id);
+      if (index < 0) validation('Answer does not belong to this practice');
+      // Freeze what the learner actually answered, including any edits since the last visit.
+      questions[index] = question;
+      const answers = { ...stored?.answers, [question.id]: answer };
+      const byQuestion = new Map(stored?.immediate_results?.map(result => [result.question_id, result]));
+      byQuestion.set(question.id, {
+        question_id: question.id, submission_id: submissionId, is_correct: correct,
+        status: correct === null ? 'needs_review' : correct ? 'correct' : 'incorrect',
+        score: correct === null ? null : correct ? 100 : 0, feedback: null, error: null,
+        source_available: true, grading_diagnostics: null, grading_drafts: [],
+      });
+      const draft: PracticeDraft = {
+        id, mode: 'immediate', scope_id: question.exam_id, paper_id: null,
+        title: stored?.title ?? [...round.title].slice(0, 200).join(''),
+        created_at: stored?.created_at ?? at, elapsed_seconds: elapsed, duration_seconds: null,
+        questions, answers, marked_ids: [],
+        immediate_results: [...byQuestion.values()],
+        current_index: questions.findIndex(q => !byQuestion.has(q.id)), revision: revision + 1,
+        updated_at: at, deadline: null,
+      };
+      if (draft.current_index < 0) {
+        archiveDrill(host, tx, draft, at);
+        completed = true;
+        return;
+      }
+      if (!stored) repo.insertDraft(tx, draft);
+      else if (!repo.updateDraft(tx, draft, revision)) validation('Practice changed in another window');
+    });
+  return { result, completed };
+}
+
 export function createDraft(host: PracticeServiceHost, request: CreatePracticeRequest): PracticeDraft {
   return withDatabase(() => host.db.transaction(tx => {
     if (request.id.length === 0 || utf8ByteLength(request.id) > 120 || request.scope_id.length === 0) {
@@ -130,26 +229,20 @@ export function createDraft(host: PracticeServiceHost, request: CreatePracticeRe
       const source = loadAttemptOrThrow(tx, request.attempt_id);
       if (source.scope_id !== request.scope_id) validation('Practice scope mismatch');
       selected = source.questions;
+      // Re-practice a subset in its original order, including frozen content
+      // from a paper whose live questions may have changed or been removed.
+      if (request.question_ids?.length) {
+        const ids = new Set(request.question_ids);
+        selected = selected.filter(question => ids.has(question.id));
+        if (selected.length !== ids.size) validation('Question not found in practice attempt');
+      }
     } else if (request.paper_id != null) {
       const paper = repo.loadPaper(tx, request.paper_id);
       if (paper === null) notFound('Paper not found');
       if (paper.exam_id !== request.scope_id) validation('Paper scope mismatch');
       selected = paper.questions;
     } else {
-      const ids = request.question_ids ?? [];
-      if (ids.length === 0 || ids.length > 10000) validation('Practice requires 1–10000 questions');
-      const seen = new Set<string>();
-      selected = [];
-      for (const id of ids) {
-        if (seen.has(id)) continue;
-        seen.add(id);
-        const question = host.questions.getQuestion(tx, id);
-        if (question === null) notFound(`Question not found: ${id}`);
-        if (request.scope_id !== '__mistake_redo__' && question.exam_id !== request.scope_id) {
-          validation('Question scope mismatch');
-        }
-        selected.push(question);
-      }
+      selected = selectQuestions(host, tx, request.scope_id, request.question_ids ?? []);
     }
     if (selected.length === 0) validation('No questions available');
 
@@ -207,6 +300,7 @@ export function createDraft(host: PracticeServiceHost, request: CreatePracticeRe
 export function saveDraft(host: PracticeServiceHost, request: SavePracticeRequest): PracticeDraft {
   return withDatabase(() => host.db.transaction(tx => {
     const draft = loadDraftOrThrow(tx, request.id);
+    if (draft.mode === 'immediate') validation('Resume this practice in immediate grading mode');
     if (draft.revision !== request.revision) {
       validation('Practice changed in another window; reload before saving');
     }
@@ -233,7 +327,7 @@ export function saveDraft(host: PracticeServiceHost, request: SavePracticeReques
 }
 
 export function getPractice(host: PracticeServiceHost, id: string, submitted: boolean): PracticeDraft | PracticeAttempt {
-  return withDatabase(() => submitted ? loadAttemptOrThrow(host.db, id) : loadDraftOrThrow(host.db, id));
+  return withDatabase(() => submitted ? loadAttemptOrThrow(host.db, id) : resumeDrill(host.db, loadDraftOrThrow(host.db, id)));
 }
 
 export function listPractices(host: PracticeServiceHost, scopeId: string, submitted: boolean,
@@ -252,9 +346,16 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
         validation('Practice changed before submission; reload before submitting');
       }
       const submittedAt = now();
+      if (draft.mode === 'immediate') {
+        // Explicit finish when the last remaining questions have been removed.
+        if (revision === null) validation('Practice revision required');
+        const attempt = archiveDrill(host, tx, resumeDrill(tx, draft), submittedAt);
+        return { attempt, outcome: { wrongQuestions: [], unansweredQuestions: [], correctQuestionIds: [], masteryStates: [] } };
+      }
       const results: PracticeResult[] = [];
       const masteryStates: unknown[] = [];
       const wrongQuestions: Array<{ questionId: string; examId: string }> = [];
+      const unansweredQuestions: Array<{ questionId: string; examId: string }> = [];
       const correctQuestionIds: string[] = [];
       const affectedExamIds = new Set<string>();
       for (const question of draft.questions) {
@@ -281,8 +382,7 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
             else correctQuestionIds.push(question.id);
           }
         } else if (answer === null && live !== null) {
-          // 未答题保持 status='unanswered' / is_correct=null，但同样纳入复习计划，避免从错题/订正/复习闭环中静默消失
-          wrongQuestions.push({ questionId: question.id, examId: live.exam_id });
+          unansweredQuestions.push({ questionId: question.id, examId: live.exam_id });
         }
         results.push({
           question_id: question.id, status, is_correct: isCorrect,
@@ -315,7 +415,7 @@ export function submitDraft(host: PracticeServiceHost, id: string, revision: num
       repo.deleteDraft(tx, id);
       return {
         attempt,
-        outcome: { wrongQuestions, correctQuestionIds, masteryStates } as PracticeSyncOutcome,
+        outcome: { wrongQuestions, unansweredQuestions, correctQuestionIds, masteryStates } satisfies PracticeSyncOutcome,
       };
     });
     if (outcome.outcome !== null) {
@@ -345,6 +445,16 @@ function syncAfterSubmit(host: PracticeServiceHost, outcome: PracticeSyncOutcome
     ensureReviewPlan(host, wrong.questionId, wrong.examId, {
       logSuccess: false, failureLabel: 'Failed to auto-create review plan for',
     });
+  }
+  for (const { questionId, examId } of outcome.unansweredQuestions) {
+    // getOrCreatePlan also records a lapse for suspended, graduated or future
+    // plans. Skipping a question must never change an existing schedule.
+    try {
+      const review = host.reviewPlan;
+      if (review && review.getPlanByQuestion(questionId) === null) review.getOrCreatePlan(questionId, examId);
+    } catch (error) {
+      host.log?.warn(`[qbank] Failed to schedule unanswered question ${questionId}: ${errorText(error)}`);
+    }
   }
   for (const questionId of outcome.correctQuestionIds) advanceDueReviewPlan(host, questionId);
   const mastery = host.mastery();
@@ -497,7 +607,7 @@ function applyManualOverrideFeedbackTag(
     }
   }
 
-  if (!hadOverrideTag && prevStatus !== 'pending' && prevStatus !== 'failed') {
+  if (!hadOverrideTag && prevStatus !== 'pending' && prevStatus !== 'failed' && prevStatus !== 'needs_review') {
     preservedOriginalScore = prevScore;
     preservedOriginalStatus = prevStatus;
   }
@@ -662,7 +772,7 @@ export function retryPracticeGrading(host: PracticeServiceHost, id: string, ques
     if (attempt.origin_device_id !== host.deviceId) validation('请在发起练习的设备上重试 AI 批改');
     const target = attempt.results.find(item => item.question_id === questionId);
     if (target === undefined) notFound('Result not found');
-    if (target.status !== 'failed') validation('Only failed grading can be retried');
+    if (target.status !== 'failed' && target.status !== 'needs_review') validation('Only failed grading can be retried');
     target.status = 'pending';
     target.error = null;
     repo.queueJob(tx, id, questionId, now());

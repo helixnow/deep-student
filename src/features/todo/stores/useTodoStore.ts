@@ -363,6 +363,8 @@ export interface TodoSubmission {
 
 export interface TodoInputState {
   title: string;
+  /** 用户取消番茄预估后，保留在本条标题中的原始时长。 */
+  literalDuration?: string;
   priority: TodoPriority;
   dueDate: string;
   suppressDefaultDue: boolean;

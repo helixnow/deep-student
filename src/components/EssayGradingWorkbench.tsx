@@ -41,6 +41,8 @@ import {
 } from '../essay-grading/essayContentState';
 import { appendOcrPlaceholders, fillOcrPlaceholder } from '../essay-grading/ocrPlaceholders';
 import { ocrExtractText, TauriAPI } from '../utils/tauriApi';
+import { getSettingStrict } from '../utils/settingsApi';
+import { ensurePublicSettingKey } from '../../host/platform/settings/public-key-policy.ts';
 import { getErrorMessage } from '../utils/errorUtils';
 import { fileManager } from '../utils/fileManager';
 import { showGlobalNotification } from './UnifiedNotification';
@@ -72,11 +74,12 @@ const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'in
 
 const OCR_MAX_FILES = 5;
 
-// ===== S-012: 作文草稿持久化（localStorage 主源 + SQLite settings 兜底）=====
+// ===== S-012: 作文草稿持久化（共享草稿 + 本地应急副本）=====
 
 interface EssayDraftPayload {
   inputText: string;
-  topicText: string;
+  /** 旧稿缺字段时继承会话题目，空串则是主动清除。 */
+  topicText?: string;
   /** 修订稿所依据的批改轮次。旧版草稿缺失时沿用最近一次可读结果。 */
   baseRoundId?: string;
   appliedSuggestionKeys?: string[];
@@ -91,29 +94,63 @@ function essayDraftSettingKey(sessionId: string | null | undefined): string {
   return `essay.draft.${sessionId || 'new'}`;
 }
 
-/**
- * 写入草稿：localStorage（同步、权威）+ SQLite settings（镜像）。
- * localStorage 写入失败（配额等）向上抛出；SQLite 镜像失败只告警。
- * 返回 Promise 以便「保存并关闭」等显式保存路径等待 SQLite 落盘完成后再关闭或刷新。
- */
-function writeEssayDraft(
-  draftKey: string,
-  settingKey: string,
-  payload: EssayDraftPayload,
-): Promise<void> {
-  let serialized: string | null = null;
-  let mirrorPromise: Promise<void> = Promise.resolve();
+function imagesChanged(images: EssayContentState['uploadedImages'], baseline: EssayContentState['uploadedImages']) {
+  return images !== baseline && (images.length !== baseline.length || images.some((image, index) =>
+    image.id !== baseline[index].id || image.fileName !== baseline[index].fileName ||
+    image.base64 !== baseline[index].base64 || image.ocrText !== baseline[index].ocrText
+  ));
+}
+
+/** 旧版直接保存了纯文本；迁移时只更新本机格式，不能把它当作刚输入的正文。 */
+function parseEssayDraft(raw: string): EssayDraftPayload {
   try {
-    serialized = JSON.stringify(payload);
-    localStorage.setItem(draftKey, serialized);
-  } finally {
-    if (serialized !== null) {
-      mirrorPromise = TauriAPI.saveSetting(settingKey, serialized).catch((error: unknown) => {
-        console.warn('[EssayGrading] S-012: Failed to mirror draft to settings', error);
-      });
+    const record = JSON.parse(raw);
+    if (record && typeof record === 'object' &&
+      (typeof record.inputText === 'string' || typeof record.topicText === 'string')) {
+      return {
+        inputText: typeof record.inputText === 'string' ? record.inputText : '',
+        topicText: typeof record.topicText === 'string' ? record.topicText : undefined,
+        baseRoundId: typeof record.baseRoundId === 'string' ? record.baseRoundId : undefined,
+        appliedSuggestionKeys: Array.isArray(record.appliedSuggestionKeys)
+          ? record.appliedSuggestionKeys.filter((item: unknown): item is string => typeof item === 'string' && item.length > 0)
+          : undefined,
+      };
     }
+  } catch {
+    // 旧格式
   }
-  return mirrorPromise;
+  return { inputText: raw };
+}
+
+interface DraftWrite {
+  draftKey: string;
+  settingKey: string;
+  payload: EssayDraftPayload;
+  contextKey?: string;
+}
+
+// 卸载时的保存要先读共享稿。立即重开同一篇时，等这次保存结束再恢复。
+const closingDrafts = new Map<string, { saved: Promise<boolean>; local: string | null }>();
+
+/** 正文和其关联批改元数据一起移动。未改动的字段沿用刚刚读到的共享稿。 */
+function mergeEssayDraft(
+  base: EssayDraftPayload | null,
+  local: EssayDraftPayload,
+  remote: EssayDraftPayload | null,
+  editBody: boolean,
+  editTopic: boolean,
+): EssayDraftPayload | null {
+  const body = (draft: EssayDraftPayload | null) => draft?.inputText ?? '';
+  const topic = (draft: EssayDraftPayload | null) => draft?.topicText ?? '';
+  if (editBody && body(remote) !== body(base) && body(remote) !== body(local)) return null;
+  if (editTopic && topic(remote) !== topic(base) && topic(remote) !== topic(local)) return null;
+  const source = editBody ? local : remote;
+  return {
+    inputText: body(source),
+    baseRoundId: source?.baseRoundId,
+    appliedSuggestionKeys: source?.appliedSuggestionKeys,
+    topicText: editTopic ? local.topicText : remote?.topicText,
+  };
 }
 
 /** 清除草稿（localStorage 与 SQLite 副本同时删除） */
@@ -121,37 +158,34 @@ async function clearEssayDraft(
   draftKey: string,
   settingKey: string,
   requireSuccess = false,
+  clearContextKey?: string,
+  isCurrent: () => boolean = () => true,
 ): Promise<void> {
+  // 删除失败时保留本机副本。等待期间可能又有输入，不能移除刚写入的新稿。
   try {
-    localStorage.removeItem(draftKey);
-  } catch (error: unknown) {
-    console.warn('[EssayGrading] S-012: Failed to remove draft', error);
-    if (requireSuccess) throw error;
-  }
-  try {
+    ensurePublicSettingKey(settingKey);
+    if (clearContextKey) ensurePublicSettingKey(clearContextKey);
+    const previous = localStorage.getItem(draftKey);
     await TauriAPI.deleteSetting(settingKey);
+    if (clearContextKey && isCurrent()) await TauriAPI.deleteSetting(clearContextKey);
+    if (isCurrent() && localStorage.getItem(draftKey) === previous) localStorage.removeItem(draftKey);
   } catch (error: unknown) {
-    console.warn('[EssayGrading] S-012: Failed to delete draft setting', error);
+    console.warn('[EssayGrading] S-012: Failed to clear draft', error);
     if (requireSuccess) throw error;
   }
 }
 
-/** 把 1s debounce 里尚未落盘的草稿立即写入（卸载/切换会话时调用） */
-function flushPendingEssayDraft(
-  pending: { draftKey: string; settingKey: string; payload: EssayDraftPayload } | null,
-): void {
-  if (!pending) return;
-  try {
-    if (!pending.payload.inputText && !pending.payload.topicText) {
-      void clearEssayDraft(pending.draftKey, pending.settingKey);
-    } else {
-      void writeEssayDraft(pending.draftKey, pending.settingKey, pending.payload);
-    }
-  } catch (error: unknown) {
-    console.warn('[EssayGrading] S-012: Failed to flush draft', error);
+/** 删空正文和题目时不留草稿。清除会话里的旧题，同时保留图片。 */
+async function clearSavedTopic(contextKey: string, isCurrent: () => boolean) {
+  ensurePublicSettingKey(contextKey);
+  const stored = await getSettingStrict(contextKey);
+  if (!isCurrent()) return;
+  const context = parseSessionContext(stored);
+  if (stored && !context) throw new Error('[EssayGrading] invalid session context');
+  if (context?.topicText) {
+    await TauriAPI.saveSetting(contextKey, serializeSessionContext({ ...context, topicText: '' }));
   }
 }
-
 
 /** OCR 处理状态 */
 export type OcrStatus = 'pending' | 'processing' | 'retrying' | 'done' | 'error' | 'timeout';
@@ -242,7 +276,17 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   const [currentRoundIndex, setCurrentRoundIndex] = useState(0); // 当前显示的轮次索引
 
   // 输入状态（从 DSTU 初始化，确保默认值防止 undefined）
-  const [inputText, setInputText] = useState(initialSession?.inputText ?? '');
+  const [inputText, restoreInputText] = useState(initialSession?.inputText ?? '');
+  // 区分真实编辑（含 OCR、采纳及撤销）和从草稿/批改轮次回填。恢复不应触发保存。
+  const bodyEditedRef = useRef(false);
+  // 等待共享读写时，新编辑或新保存会使旧操作失去后续写入权。
+  const draftEditRef = useRef(0);
+  const sentDraftRef = useRef<EssayDraftPayload | null>(null);
+  const setInputText = useCallback((value: React.SetStateAction<string>) => {
+    draftEditRef.current++;
+    bodyEditedRef.current = true;
+    restoreInputText(value);
+  }, []);
   const [essayType, setEssayTypeRaw] = useState(initialSession?.essayType || 'other');
   const [gradeLevel, setGradeLevelRaw] = useState(initialSession?.gradeLevel || 'high_school');
   const [customPrompt, setCustomPrompt] = useState(initialSession?.customPrompt ?? '');
@@ -261,6 +305,8 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   const gradingInFlightRef = useRef(false);
   const completedRoundNumberRef = useRef(0);
   const draftRestoredRef = useRef(false);
+  const lastSharedDraftRef = useRef<EssayDraftPayload | null>(null);
+  const [alternateDraft, setAlternateDraft] = useState<EssayDraftPayload | null>(null);
   const [draftHydrationDone, setDraftHydrationDone] = useState(false);
   // ★ 挂载时从 localStorage / SQLite 恢复的草稿内容；DSTU 会话异步恢复完成后据此让草稿（如已采纳修改的保存正文）优先于轮次旧正文
   const restoredDraftRef = useRef<EssayDraftPayload | null>(null);
@@ -319,6 +365,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   const [topicText, setTopicText] = useState('');
   const topicEditedRef = useRef(false);
   const editTopicText = useCallback((text: string) => {
+    draftEditRef.current++;
     topicEditedRef.current = true;
     setTopicText(text);
   }, []);
@@ -353,7 +400,10 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     prevInitialSessionIdRef.current = initialSession?.id;
     if (prevId !== initialSession?.id) {
       initialSessionInputRef.current = initialSession?.inputText ?? '';
-      setInputText(initialSession?.inputText ?? '');
+      restoreInputText(initialSession?.inputText ?? '');
+      bodyEditedRef.current = false;
+      lastSharedDraftRef.current = null;
+      setAlternateDraft(null);
       topicEditedRef.current = false;
       setTopicText('');
       setUploadedImages([]);
@@ -373,13 +423,28 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialSession?.id, patchPersistedBaseline]);
 
+  // 未批改的草稿本身就是已保存的正文。修订稿仍与所选批改轮次比较。
+  const matchesSharedDraft = useCallback(() => {
+    const draft = lastSharedDraftRef.current;
+    return !sentDraftRef.current && draft !== null && !lastGradedInputRef.current && currentDirtySnapshotRef.current === essayDirtySnapshot({
+      ...persistedBaselineRef.current, inputText: draft.inputText, topicText: draft.topicText ?? persistedBaselineRef.current.topicText,
+    });
+  }, []);
+
   useEffect(() => {
     const resourceId = dstuMode.resourceId ?? initialSession?.id;
     if (!resourceId) return;
-    return registerContentDirtyChecker('essay', resourceId, () =>
-      currentDirtySnapshotRef.current !== persistedDirtySnapshotRef.current
-    );
-  }, [dstuMode.resourceId, initialSession?.id]);
+    return registerContentDirtyChecker('essay', resourceId, () => {
+      const baseline = persistedBaselineRef.current;
+      const current = gradingContextRef.current;
+      if (imagesChanged(current.uploadedImages, baseline.uploadedImages) ||
+          imagesChanged(current.topicImages, baseline.topicImages)) return true;
+      // 资料库卸载会主动提交 dirty 资源。本机备份、已自动保存的初稿都不能再次提交。
+      if (!bodyEditedRef.current && !topicEditedRef.current && !lastSharedDraftRef.current) return false;
+      if (sentDraftRef.current || pendingDraftRef.current || (!lastSharedDraftRef.current && (bodyEditedRef.current || topicEditedRef.current))) return true;
+      return currentDirtySnapshotRef.current !== persistedDirtySnapshotRef.current && !matchesSharedDraft();
+    });
+  }, [dstuMode.resourceId, initialSession?.id, matchesSharedDraft]);
 
   // 监听全局顶栏的设置按钮点击事件（移动端）- 切换模式
   // TODO: Migrate 'essay:openSettings' to a centralised event hook/registry
@@ -665,8 +730,8 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
             const restoredUploaded = fromPersistedImages(restoredContext?.uploadedImages);
             const restoredTopicImages = fromPersistedImages(restoredContext?.topicImages);
             // 草稿里的题目是更新的未保存编辑，优先于会话持久化值；两者均为空时显式清空，防止旧会话题目残留
-            const draftTopic = restoredDraftRef.current?.topicText ?? '';
-            if (!topicEditedRef.current) setTopicText(draftTopic || restoredTopic);
+            const draftTopic = restoredDraftRef.current?.topicText;
+            if (!topicEditedRef.current) setTopicText(draftTopic ?? restoredTopic);
             if (restoredUploaded.length > 0 && uploadedImagesRef.current.length === 0) {
               // 恢复的图片登记为活跃：数量上限判定与删除/重试回调依赖该集合
               restoredUploaded.forEach(img => activeImageIdsRef.current.add(img.id));
@@ -713,17 +778,89 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
 
   // ★ 尚未落盘的草稿快照（1s debounce 期间的最新编辑）：
   // 卸载 / 切换会话时立即 flush，保证"敲完 1 秒内关闭窗口"也不丢最后一笔。
-  const pendingDraftRef = useRef<{
-    draftKey: string;
-    settingKey: string;
-    payload: EssayDraftPayload;
-  } | null>(null);
+  const pendingDraftRef = useRef<DraftWrite | null>(null);
+
+  // 所有用户草稿保存路径共用同一套冲突判断。仅比较当前设备实际改写过的字段。
+  const persistDraft = useCallback(async (write: DraftWrite, clearAll = false): Promise<boolean> => {
+    const { draftKey, settingKey, payload, contextKey } = write;
+    const revision = ++draftEditRef.current;
+    const base = sentDraftRef.current ?? lastSharedDraftRef.current;
+    const editBody = clearAll || (bodyEditedRef.current && (
+      payload.inputText !== (base?.inputText ?? '') || payload.baseRoundId !== base?.baseRoundId ||
+      JSON.stringify(payload.appliedSuggestionKeys) !== JSON.stringify(base?.appliedSuggestionKeys)
+    ));
+    const editTopic = clearAll || (topicEditedRef.current && payload.topicText !== base?.topicText);
+    try {
+      // 在首次 await 前保住最后一笔。本机写入随新编辑同步更新，也可识别重新挂载后的新稿。
+      const local = localStorage.getItem(draftKey);
+      const staged = payload.inputText || payload.topicText ? JSON.stringify(payload) : local;
+      if (staged !== null && staged !== local) localStorage.setItem(draftKey, staged);
+      const isCurrent = () => revision === draftEditRef.current && localStorage.getItem(draftKey) === staged;
+      ensurePublicSettingKey(settingKey);
+      const raw = await getSettingStrict(settingKey);
+      if (!isCurrent()) return false;
+      const remote = raw ? parseEssayDraft(raw) : null;
+      const merged = mergeEssayDraft(base, payload, remote, editBody, editTopic);
+      if (!merged) {
+        showGlobalNotification('error', t('essay_grading:draft.conflict'));
+        return false;
+      }
+      const remove = !merged.inputText && !merged.topicText;
+      if (remove && !clearAll && contextKey && !payload.topicText && (editTopic || base?.topicText === '')) {
+        await clearSavedTopic(contextKey, isCurrent);
+        if (!isCurrent()) return false;
+        const latest = await getSettingStrict(settingKey);
+        if (!isCurrent()) return false;
+        if (latest !== raw) {
+          showGlobalNotification('error', t('essay_grading:draft.conflict'));
+          return false;
+        }
+      }
+      // 服务端可能已执行本次写入但尚未回执，后续撤销必须参照已发出的值。
+      sentDraftRef.current = payload;
+      if (remove) {
+        await clearEssayDraft(draftKey, settingKey, true, clearAll ? contextKey : undefined, isCurrent);
+      } else {
+        await TauriAPI.saveSetting(settingKey, JSON.stringify(merged));
+      }
+      if (sentDraftRef.current === payload) {
+        // 保留本机看到的基准，另一端改过的字段不能在下次保存时被当成用户主动改回。
+        lastSharedDraftRef.current = payload;
+      }
+      return revision === draftEditRef.current;
+    } catch (error: unknown) {
+      console.warn('[EssayGrading] Failed to persist draft', error);
+      if (revision === draftEditRef.current) {
+        showGlobalNotification('error', t(clearAll ? 'essay_grading:draft.clear_failed' : 'essay_grading:draft.write_failed'));
+      }
+      return false;
+    } finally {
+      if (sentDraftRef.current === payload) sentDraftRef.current = null;
+    }
+  }, [t]);
 
   const flushPendingDraftNow = useCallback(() => {
     const pending = pendingDraftRef.current;
     pendingDraftRef.current = null;
-    flushPendingEssayDraft(pending);
-  }, []);
+    if (!pending) return;
+    if (!draftRestoredRef.current) {
+      // 恢复尚未完成时不远程写入，保住页面关闭前最后送达的本机输入。
+      try {
+        localStorage.setItem(pending.draftKey, JSON.stringify(pending.payload));
+      } catch (error) {
+        console.warn('[EssayGrading] Failed to retain a pending edit', error);
+      }
+      return;
+    }
+    const closing = {
+      saved: persistDraft(pending),
+      local: pending.payload.inputText || pending.payload.topicText ? JSON.stringify(pending.payload) : null,
+    };
+    closingDrafts.set(pending.settingKey, closing);
+    void closing.saved.finally(() => {
+      if (closingDrafts.get(pending.settingKey) === closing) closingDrafts.delete(pending.settingKey);
+    });
+  }, [persistDraft]);
 
   // 自动保存、即时关闭和显式保存共用一份快照。提交中暂时没有 currentRound，
   // 仍保留发起本次修订时的轮次，避免中断后把草稿配给另一轮。
@@ -741,6 +878,15 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     };
   }, [inputText, topicText, appliedSuggestionKeys, draftBaseRoundId]);
 
+  const needsDraftWrite = useCallback((payload: EssayDraftPayload) => {
+    if (!bodyEditedRef.current && !topicEditedRef.current) return false;
+    // 已收到自动保存成功的同一份内容不可在关闭时重放，其他浏览器可能已经续写。
+    const saved = sentDraftRef.current ?? lastSharedDraftRef.current;
+    return !saved || saved.inputText !== payload.inputText || saved.topicText !== payload.topicText ||
+      saved.baseRoundId !== payload.baseRoundId ||
+      JSON.stringify(saved.appliedSuggestionKeys) !== JSON.stringify(payload.appliedSuggestionKeys);
+  }, []);
+
   // ★ S-012: debounce 保存草稿到 localStorage + SQLite settings（1s）
   // 图片 base64 体积过大，不进草稿。
   // 恢复完成前不定时写入/删除，避免挂载初期把待恢复的 SQLite 草稿冲掉。
@@ -748,35 +894,28 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   // ★ 回看轮次时正文等于已批改轮次文本，不属于未保存编辑：不把旧轮次正文写进
   // 草稿（否则下次打开会被当作「未保存修改」覆盖最新轮次正文）
   useEffect(() => {
-    if (!draftHydrationDone && currentDirtySnapshotRef.current === persistedDirtySnapshotRef.current) {
+    const payload = getDraftPayload();
+    if (!needsDraftWrite(payload)) {
       pendingDraftRef.current = null;
       return;
     }
-    const payload = getDraftPayload();
-    const pending = { draftKey, settingKey: draftSettingKey, payload };
+    const pending = {
+      draftKey, settingKey: draftSettingKey, payload,
+      contextKey: effectiveSessionId && (topicEditedRef.current || persistedBaselineRef.current.topicText)
+        ? essaySessionContextKey(effectiveSessionId) : undefined,
+    };
     pendingDraftRef.current = pending;
     if (!draftHydrationDone) return;
 
     const timer = setTimeout(() => {
       // 期间已被 flush / 清除（如批改完成后清草稿）时不再补写
       if (pendingDraftRef.current !== pending) return;
-      pendingDraftRef.current = null;
-      try {
-        if (!payload.inputText && !payload.topicText) {
-          // 无未保存内容（用户主动清空 / 正文与轮次一致）时移除草稿，
-          // 防止下次进入被"恢复"回已删除或已批改的内容
-          void clearEssayDraft(draftKey, draftSettingKey);
-        } else {
-          void writeEssayDraft(draftKey, draftSettingKey, payload);
-        }
-      } catch (e: unknown) {
-        console.warn('[EssayGrading] S-012: Failed to save draft', e);
-      }
+      flushPendingDraftNow();
     }, 1000);
     // 这里只清定时器：卸载 / draftKey 切换的"立即落盘"由下方仅依赖 draftKey 的
     // effect 负责（它的 cleanup 只在卸载或切换会话时执行，不会退化成每次击键都写盘）
     return () => clearTimeout(timer);
-  }, [getDraftPayload, currentRound, draftKey, draftSettingKey, draftHydrationDone]);
+  }, [getDraftPayload, currentRound, draftKey, draftSettingKey, draftHydrationDone, needsDraftWrite, flushPendingDraftNow, effectiveSessionId]);
 
   // ★ S-012: 卸载 / draftKey 变化（切换会话）时立即 flush 待写入草稿。
   // cleanup 只在 key 变化或卸载时执行；debounce 已落盘时 pendingDraftRef 为 null，不会重复写。
@@ -799,60 +938,43 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   );
 
   // ★ S-012: 组件初始化时恢复草稿（兼容旧版纯文本草稿）
-  // localStorage 为空时回退到 SQLite settings（origin 变更 / WebView 缓存清理后的兜底）。
-  // 注意：重新打开已有批改轮次的作文时，initialSession.inputText 会预填上一轮旧正文；
-  // 只要当前正文仍是初始/轮次旧正文（用户尚未手动新输入），已保存草稿（如采纳修改后保存的正文）必须优先覆盖。
+  // 应用启动时可能从旧 WebView 备份填充 localStorage。即使它非空也要读共享草稿。
+  // 两份旧稿没有可比较的版本号，默认展示共享稿，允许核对并复制本机内容。
   useEffect(() => {
-    if (draftRestoredRef.current) return;
+    const resuming = draftRestoredRef.current;
+    if (resuming) {
+      // 移动端返回资料库会保留工作台。仅重读已确认保存且未再编辑的初稿。
+      if (!isActive || pendingDraftRef.current || gradingInFlightRef.current || lastGradedInputRef.current) return;
+      if ((bodyEditedRef.current || topicEditedRef.current) && !matchesSharedDraft()) return;
+      bodyEditedRef.current = false;
+      topicEditedRef.current = false;
+      setDraftHydrationDone(false);
+    }
     const generation = historyGenerationRef.current;
     let cancelled = false;
 
-    const applyDraft = (raw: string) => {
-      let draftText = raw;
-      let draftTopic = '';
-      let draftAppliedKeys: string[] = [];
-      let baseRoundId: string | undefined;
-      try {
-        const parsed: unknown = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          const record = parsed as {
-            inputText?: unknown;
-            topicText?: unknown;
-            appliedSuggestionKeys?: unknown;
-            baseRoundId?: unknown;
-          };
-          draftText = typeof record.inputText === 'string' ? record.inputText : '';
-          draftTopic = typeof record.topicText === 'string' ? record.topicText : '';
-          if (typeof record.baseRoundId === 'string') baseRoundId = record.baseRoundId;
-          if (Array.isArray(record.appliedSuggestionKeys)) {
-            draftAppliedKeys = record.appliedSuggestionKeys.filter(
-              (item): item is string => typeof item === 'string' && item.length > 0
-            );
-          }
-        }
-      } catch {
-        // 旧格式：整个值即正文文本
-      }
+    const applyDraft = (draft: EssayDraftPayload) => {
+      const { inputText: draftText, baseRoundId, appliedSuggestionKeys: draftAppliedKeys = [] } = draft;
+      let draftTopic = draft.topicText;
       // 若草稿中正文已空且仅残留未修改的内置示例题目（如「坚持」），自动丢弃该幽灵示例题目，避免新作文被隐形跑题
       const sampleTopic = t('essay_grading:workbench.sample.topic');
-      if (!draftText.trim() && draftTopic.trim() === sampleTopic.trim()) {
+      if (!draftText.trim() && draftTopic?.trim() === sampleTopic.trim()) {
         draftTopic = '';
-        void clearEssayDraft(draftKey, draftSettingKey);
       }
       const currentBody = inputTextRef.current;
       const isUntouchedInitialOrRound =
-        currentBody === initialSessionInputRef.current ||
+        resuming || currentBody === initialSessionInputRef.current ||
         (Boolean(lastGradedSnapshotRef.current) && currentBody === lastGradedInputRef.current);
-      const applyText = Boolean(draftText && isUntouchedInitialOrRound);
+      const applyText = Boolean((resuming || draftText) && !bodyEditedRef.current && isUntouchedInitialOrRound);
       if (applyText) {
-        setInputText(draftText);
+        restoreInputText(draftText);
         if (draftAppliedKeys.length > 0) {
           setAppliedSuggestionKeys(new Set(draftAppliedKeys));
         }
       }
       // SQLite 草稿可能晚于已批改题目到达。只让手工编辑（包括删空）优先于草稿。
-      if (draftTopic && !topicEditedRef.current) setTopicText(draftTopic);
-      if (applyText || draftTopic) {
+      if (draftTopic !== undefined && !topicEditedRef.current) setTopicText(draftTopic);
+      if (applyText || draftTopic !== undefined) {
         restoredDraftRef.current = {
           inputText: applyText ? draftText : '',
           topicText: draftTopic,
@@ -868,26 +990,45 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     } catch {
       localRaw = null;
     }
-    if (localRaw) {
-      applyDraft(localRaw);
-      draftRestoredRef.current = true;
-      setDraftHydrationDone(true);
-      return;
-    }
-
-    // localStorage 缺失：从 SQLite settings 回填（恢复成功时顺带写回 localStorage）
-    void TauriAPI.getSetting(draftSettingKey)
-      .then((stored) => {
-        if (cancelled || !stored || generation !== historyGenerationRef.current) return;
-        try {
-          localStorage.setItem(draftKey, stored);
-        } catch {
-          // 回写失败不影响本次恢复
-        }
-        applyDraft(stored);
-      })
+    const local = localRaw ? parseEssayDraft(localRaw) : null;
+    const saving = closingDrafts.get(draftSettingKey);
+    const read = saving && (saving.local === null || saving.local === localRaw)
+      ? saving.saved.then(() => getSettingStrict(draftSettingKey))
+      : getSettingStrict(draftSettingKey);
+    void read
       .catch((error: unknown) => {
         console.warn('[EssayGrading] S-012: Failed to load draft setting', error);
+        return undefined;
+      })
+      .then((stored) => {
+        if (cancelled || generation !== historyGenerationRef.current) return;
+        if (resuming && (stored === undefined || bodyEditedRef.current || topicEditedRef.current)) return;
+        const shared = stored ? parseEssayDraft(stored) : null;
+        const previousShared = lastSharedDraftRef.current;
+        lastSharedDraftRef.current = shared;
+        const differentLocal = local && (!shared || local.inputText !== shared.inputText || local.topicText !== shared.topicText);
+        setAlternateDraft(differentLocal ? local : null);
+        if (!shared && resuming) {
+          // 共享稿已在别处清空。本地副本仅供核对，不复活到编辑区。
+          restoredDraftRef.current = null;
+          restoreInputText(initialSessionInputRef.current);
+          setTopicText(previousShared ? '' : persistedBaselineRef.current.topicText);
+          return;
+        }
+        // 离线仍可继续写本机稿。在线时未读到共享稿不能分辨旧备份与尚未同步的编辑。
+        const draft = shared ?? (navigator.onLine ? null : local);
+        if (!draft) return;
+        if ((!differentLocal || !shared) && !bodyEditedRef.current && !topicEditedRef.current) {
+          try {
+            const serialized = stored ?? JSON.stringify(draft);
+            if (serialized !== localRaw && localStorage.getItem(draftKey) === localRaw) {
+              localStorage.setItem(draftKey, serialized);
+            }
+          } catch {
+            // 回写失败不影响本次恢复
+          }
+        }
+        applyDraft(draft);
       })
       .finally(() => {
         if (!cancelled) {
@@ -901,7 +1042,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       cancelled = true;
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey, draftSettingKey]);
+  }, [draftKey, draftSettingKey, isActive]);
 
   // ★ S-012: 会话创建后迁移草稿 key（从 'new' 到真实 sessionId）
   // localStorage 与 SQLite 副本一起迁移，避免任一存储被清理后丢草稿。
@@ -941,10 +1082,19 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
   // 现有等价落盘路径：
   //  1) 题目/图片 → 会话上下文 KV（与批改收尾同一路径，restoreFromDstu 可恢复）
   //  2) 正文/题目 → S-012 草稿同步写入（跳过 debounce；重开时草稿优先于轮次正文恢复）
-  // 正文仅有草稿级持久化，基准只回写已真正落盘的题目/图片；正文继续如实呈 dirty。
+  // 修订正文仍与所选批改轮次比较；只读打开共享初稿时不需要重复保存。
   const saveCurrentContentRef = useRef<() => Promise<void>>(async () => undefined);
   saveCurrentContentRef.current = async () => {
     const savingSnapshot = currentDirtySnapshotRef.current;
+    const payload = getDraftPayload();
+    const writeDraft = needsDraftWrite(payload);
+    const baseline = persistedBaselineRef.current;
+    const saveImages = imagesChanged(uploadedImages, baseline.uploadedImages);
+    const saveTopicImages = imagesChanged(topicImages, baseline.topicImages);
+    const saveTopic = topicEditedRef.current && topicText !== baseline.topicText &&
+      lastSharedDraftRef.current?.topicText !== topicText;
+    if (!writeDraft && !saveTopic && !saveImages && !saveTopicImages) return;
+    if (!draftHydrationDone) throw new Error('[EssayGrading] draft still loading');
     const ensureUnchanged = () => {
       // saveContentNow 以 handler 成功作为关闭依据。期间若又有编辑，保留新草稿并阻止关窗。
       if (savingSnapshot !== currentDirtySnapshotRef.current) {
@@ -952,29 +1102,36 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       }
     };
     const sessionId = currentSession?.id || initialSession?.id;
-    if (sessionId) {
-      await TauriAPI.saveSetting(
-        essaySessionContextKey(sessionId),
-        serializeSessionContext({ topicText, uploadedImages, topicImages })
-      );
-      patchPersistedBaseline({ topicText, uploadedImages, topicImages });
+    if (writeDraft) {
+      pendingDraftRef.current = null;
+      const saved = await persistDraft({
+        draftKey, settingKey: draftSettingKey, payload,
+        contextKey: sessionId && !saveTopic && baseline.topicText ? essaySessionContextKey(sessionId) : undefined,
+      });
+      if (!saved) throw new Error('[EssayGrading] draft was not saved');
       ensureUnchanged();
-    } else if (uploadedImages.length > 0 || topicImages.length > 0) {
-      // 无会话 id 时图片没有任何落盘路径：抛错让 saveContentNow 报失败、窗口保持打开
+    }
+    if (sessionId && (saveTopic || saveImages || saveTopicImages)) {
+      // 图片和题目共用一个设置。只替换实际编辑过的字段，读失败时不能以空值覆盖。
+      const key = essaySessionContextKey(sessionId);
+      const stored = await getSettingStrict(key);
+      const context = parseSessionContext(stored);
+      if (stored && !context) throw new Error('[EssayGrading] invalid session context');
+      ensureUnchanged();
+      await TauriAPI.saveSetting(key, serializeSessionContext({
+        topicText: saveTopic ? topicText : context?.topicText ?? '',
+        uploadedImages: saveImages ? uploadedImages : context?.uploadedImages ?? [],
+        topicImages: saveTopicImages ? topicImages : context?.topicImages ?? [],
+      }));
+      patchPersistedBaseline({
+        ...(saveTopic && { topicText }),
+        ...(saveImages && { uploadedImages }),
+        ...(saveTopicImages && { topicImages }),
+      });
+      ensureUnchanged();
+    } else if (!sessionId && (saveImages || saveTopicImages)) {
       throw new Error('[EssayGrading] cannot persist images without a session id');
     }
-    // 与 S-012 debounce 写入同一格式/同一键；回看已批改轮次的正文不算未保存编辑。
-    // localStorage 写入失败（配额等）向上抛出：保存失败不放行关闭。
-    // 等待 SQLite 镜像落盘完成后再返回，确保「保存并关闭」后立即 F5 刷新也能可靠恢复修订正文。
-    const payload = getDraftPayload();
-    pendingDraftRef.current = null;
-    if (!payload.inputText && !payload.topicText) {
-      // localStorage 删除后，下次打开会直接读取 SQLite。确认旧副本已删除再关闭。
-      await clearEssayDraft(draftKey, draftSettingKey, true);
-    } else {
-      await writeEssayDraft(draftKey, draftSettingKey, payload);
-    }
-    ensureUnchanged();
   };
 
   useEffect(() => {
@@ -1013,8 +1170,8 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
         const restoredDraft = restoredDraftRef.current;
         // getSession 也可能很慢，必须以挂载时的正文为准。草稿已由 applyDraft
         // 连同采纳标记一起恢复，其后用户的新输入（包括删空）不能被历史覆盖。
-        if (!restoredDraft?.inputText) {
-          setInputText(prev => prev === initialSessionInputRef.current ? latestRound.input_text : prev);
+        if (!restoredDraft?.inputText && !bodyEditedRef.current) {
+          restoreInputText(prev => prev === initialSessionInputRef.current ? latestRound.input_text : prev);
         }
         setGradingResult(latestRound.grading_result);
         markInputAsGraded(latestRound.input_text);
@@ -1056,7 +1213,9 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     setSubmission(null);
     setCurrentRoundIndex(index);
     const round = rounds[index];
-    setInputText(round.input_text);
+    // 仅在确认丢弃草稿后同步移除旧正文。纯回看历史不会写入草稿。
+    if (inputTextRef.current !== lastGradedInputRef.current) bodyEditedRef.current = true;
+    restoreInputText(round.input_text);
     setGradingResult(round.grading_result);
     markInputAsGraded(round.input_text);
     // ★ 回看轮次不误报脏：正文基准跟随所选轮次的正文（题目/图片基准不动，
@@ -1337,7 +1496,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     };
 
     processNext();
-  }, [convertHeicImages, t]);
+  }, [convertHeicImages, t, setInputText]);
 
   // 删除单张上传图片
   const handleRemoveImage = useCallback((imageId: string) => {
@@ -1349,7 +1508,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       setInputText(prev => fillOcrPlaceholder(prev, placeholder, ''));
     }
     setUploadedImages(prev => prev.filter(img => img.id !== imageId));
-  }, []);
+  }, [setInputText]);
 
   // ★ OCR 失败图片的单图手动重试（点按失败缩略图触发；只针对 error/timeout 终态）
   const handleRetryImageOcr = useCallback((imageId: string) => {
@@ -1408,7 +1567,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
           showGlobalNotification('error', t('essay_grading:toast.ocr_failed', { error: msg }));
         }
       });
-  }, [t]);
+  }, [t, setInputText]);
 
   // ★ 题目参考材料图片上传处理
   const handleTopicFilesDropped = useCallback(async (droppedFiles: File[]) => {
@@ -1511,6 +1670,10 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
         topicImages: gradedContext.topicImages,
       });
       if (currentDirtySnapshotRef.current === persistedDirtySnapshotRef.current) {
+        lastSharedDraftRef.current = null;
+        setAlternateDraft(null);
+        bodyEditedRef.current = false;
+        topicEditedRef.current = false;
         pendingDraftRef.current = null;
         void clearEssayDraft(`essay_draft_${sessionId}`, essayDraftSettingKey(sessionId));
       }
@@ -1955,7 +2118,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
 
   // 清空输入与结果
   // ★ 语义为"直接执行清空"：两步确认（点击后变红色"确认清空？"态、3 秒自动还原）由 InputPanel 内联实现
-  const handleClear = useCallback(() => {
+  const handleClear = useCallback(async () => {
     if (isGrading) {
       // 批改中清空会中断流式监听且状态不一致，直接阻止
       showGlobalNotification('warning', t('essay_grading:toast.clear_blocked_grading'));
@@ -1969,24 +2132,35 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       topicImages.length > 0;
     if (!hasContent) return; // 没有内容，无需清空
 
-    // 同步失活所有图片，在途 OCR 回调据此丢弃结果；代数自增使读取中的批次一并作废
-    historyGenerationRef.current++;
+    const generation = ++historyGenerationRef.current;
+    const beforeClear = currentDirtySnapshotRef.current;
+    pendingDraftRef.current = null;
+    const cleared = await persistDraft({
+      draftKey, settingKey: draftSettingKey, payload: { inputText: '', topicText: '' },
+      contextKey: effectiveSessionId ? essaySessionContextKey(effectiveSessionId) : undefined,
+    }, true);
+    if (!cleared) return;
+    if (generation !== historyGenerationRef.current || beforeClear !== currentDirtySnapshotRef.current) return;
+    // 删除确认后才清空编辑区，等待期间的新输入仍归用户所有。
     activeImageIdsRef.current.clear();
     imageBatchGenerationRef.current++;
     ocrPlaceholdersRef.current.clear();
     setAppliedSuggestionKeys(new Set());
-    setInputText('');
+    bodyEditedRef.current = false;
+    topicEditedRef.current = false;
+    restoreInputText('');
     setUploadedImages([]);
     setTopicText('');
     setTopicImages([]);
     setSubmission(null);
     resetGradingState();
     // 清空后草稿一并移除，避免下次进入被"恢复"回来
+    lastSharedDraftRef.current = null;
+    setAlternateDraft(null);
     restoredDraftRef.current = null;
-    pendingDraftRef.current = null;
-    void clearEssayDraft(draftKey, draftSettingKey);
+    patchPersistedBaseline({ topicText: '', uploadedImages: [], topicImages: [] });
     showGlobalNotification('success', t('essay_grading:toast.cleared'));
-  }, [isGrading, inputText, gradingResult, topicText, uploadedImages.length, topicImages.length, resetGradingState, draftKey, draftSettingKey, t]);
+  }, [isGrading, inputText, gradingResult, topicText, uploadedImages.length, topicImages.length, resetGradingState, draftKey, draftSettingKey, effectiveSessionId, patchPersistedBaseline, persistDraft, t]);
 
   // 按提交快照和已采纳集合定位原句，拒绝有歧义的写回。
   const handleApplySuggestion = useCallback((change: SuggestionChange) => {
@@ -2006,7 +2180,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       setAppliedSuggestionKeys(prev => new Set(prev).add(change.key!));
     }
     showGlobalNotification('success', t('essay_grading:toast.suggestion_applied'));
-  }, [isGrading, inputText, originalText, appliedSuggestionKeys, t]);
+  }, [isGrading, inputText, originalText, appliedSuggestionKeys, t, setInputText]);
 
   // ★ 撤销已采纳的建议：反向锚定替换（replacement → original）；
   // del 类建议撤销时 replacement 为空，按前后文接缝重插被删除的原文
@@ -2031,19 +2205,21 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       });
     }
     showGlobalNotification('success', t('essay_grading:toast.suggestion_undone'));
-  }, [isGrading, inputText, originalText, appliedSuggestionKeys, t]);
+  }, [isGrading, inputText, originalText, appliedSuggestionKeys, t, setInputText]);
 
   // ★ 批改结果「存为笔记」：整理题目/正文/批改结果为 Markdown，改走共享
   // saveTextAsNote 流程（先选目录，成功 toast 带「打开笔记」动作），与聊天消息 /
   // PDF 划词的落点行为一致，不再 createNote 直落资源库根目录
   const saveAsNoteFlow = useSaveAsNoteFlow({ openSource: 'essay-grading' });
   const startSaveAsNote = saveAsNoteFlow.start;
+  // 资源库可在工作台保持挂载时重命名；挂载时加载的 currentSession 标题可能已过期。
+  const displayTitle = sessionTitle || initialSession?.title || currentSession?.title;
   const handleSaveAsNote = useCallback(async () => {
     const safeResult = gradingResult ?? '';
     if (!safeResult) return;
     try {
       const baseTitle =
-        currentSession?.title?.trim() ||
+        displayTitle?.trim() ||
         originalText.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 20) ||
         t('essay_grading:page_title');
       const title = t('essay_grading:notes.note_title', {
@@ -2061,7 +2237,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       console.error('[EssayGrading] Save as note failed:', error);
       showGlobalNotification('error', t('essay_grading:errors.save_note_failed'));
     }
-  }, [gradingResult, originalText, buildReport, topicText, currentSession?.title, currentRoundNumber, startSaveAsNote, t]);
+  }, [gradingResult, originalText, buildReport, topicText, displayTitle, currentRoundNumber, startSaveAsNote, t]);
 
   // ★ 生成卡片：把「原文 + 批改结果」交给既有制卡链路（CardForge 批次任务）
   const [isGeneratingCards, setIsGeneratingCards] = useState(false);
@@ -2159,8 +2335,28 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
     <div className="w-full h-full flex-1 min-h-0 bg-[hsl(var(--background))] flex flex-col overflow-hidden">
       <MacTopSafeDragZone className="essay-grading-top-safe-drag-zone" />
 
+      {alternateDraft && (
+        <details className="shrink-0 max-h-[35%] overflow-auto border-b bg-muted/40 px-4 py-2 text-sm">
+          <summary className="cursor-pointer">
+            {t(lastSharedDraftRef.current ? 'essay_grading:draft.compare_local' : 'essay_grading:draft.local_only')}
+          </summary>
+          <p className="my-2 text-muted-foreground">{t('essay_grading:draft.copy_hint')}</p>
+          <textarea
+            readOnly
+            className="w-full rounded border bg-background p-2"
+            aria-label={t('essay_grading:draft.local_copy')}
+            rows={5}
+            value={[alternateDraft.topicText, alternateDraft.inputText].filter(Boolean).join('\n\n')}
+          />
+        </details>
+      )}
+
       {/* Main Content - 始终显示批改界面 */}
-      <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
+      {!draftHydrationDone && <div role="status" className="px-4 py-2 text-sm">{t('common:loading')}</div>}
+      <div
+        className="flex-1 min-h-0 flex flex-col relative overflow-hidden"
+        {...(!draftHydrationDone ? { inert: '', 'aria-busy': true } : {})}
+      >
         <GradingMain
           inputText={inputText}
           setInputText={setInputText}
@@ -2223,7 +2419,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
           onDismissMistakesFeedback={() => setMistakesFeedback(null)}
           settingsAsPage={externalSettingsNavigation}
           isActive={isActive}
-          sessionTitle={currentSession?.title || initialSession?.title || sessionTitle}
+          sessionTitle={displayTitle}
           onInjectToChat={onInjectToChat}
           isInjectingToChat={isInjectingToChat}
           roundNavigation={totalRounds > 0 ? {

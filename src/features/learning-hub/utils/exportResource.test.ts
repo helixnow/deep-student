@@ -26,6 +26,12 @@ beforeEach(() => {
 });
 
 describe('note export full draft contract', () => {
+  it('announces a browser download request without claiming the file was saved', async () => {
+    mocks.saveTextFile.mockResolvedValue({ canceled: false, path: 'Note.md', downloadRequested: true });
+    expect(await exportResourceById('note_1', t)).toBe(true);
+    expect(mocks.notify).toHaveBeenLastCalledWith('info', 'common:downloadRequested', undefined, { replaceKey: 'export:note_1' });
+  });
+
   it('materializes before plain export and keeps layout Markdown on explicit layout export', async () => {
     let windowed = true;
     const materialize = vi.fn(async () => { windowed = false; });
@@ -40,6 +46,8 @@ describe('note export full draft contract', () => {
     expect(materialize).toHaveBeenCalledOnce();
     expect(await exportResourceById('note_1', t, undefined, 'layout')).toBe(true);
     expect(mocks.saveTextFile.mock.calls[1][0].content).toBe(header + layout);
+    expect(mocks.saveTextFile.mock.calls[0][0].defaultFileName).toBe('Note.md');
+    expect(mocks.saveTextFile.mock.calls[1][0].defaultFileName).toBe('Note-layout.md');
     expect(plain).toHaveBeenCalledOnce();
   });
   it('keeps export metadata and includes the latest unsaved prefix and hidden tail in the owning window', async () => {

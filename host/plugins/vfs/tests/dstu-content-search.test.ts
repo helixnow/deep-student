@@ -296,6 +296,125 @@ describe('dstu_get_content, dstu_search and dstu_search_in_folder', { timeout: 3
     expect(all.map(hit => hit.id).sort()).toEqual(['file_outside', 'file_v3']);
   });
 
+  it('builds excerpts from the visible PDF attribution before clipping long destinations', async () => {
+    const folder = await create('Readings');
+    const query = 'normal_reading_questions.pdf';
+    const label = `—— 摘自《${query}》第 1 页`;
+    const href = `ds-anchor://v1/pdf/file_book?page=1&rect=0.08,0.78,0.82,0.01&quote=${query.repeat(12)}`;
+    const content = `[${label}](${href})\n[第二处 **${query}**](${href}) 完`;
+    seedNote('note_pdf', 'Attributions', { content });
+    seedMembership(folder.id, 'note', 'note_pdf');
+    for (const results of [
+      await invoke<DstuNode[]>('dstu_search', { query }),
+      await invoke<DstuNode[]>('dstu_search_in_folder', { folderId: folder.id, query }),
+    ]) {
+      expect(results).toHaveLength(1);
+      expect(results[0]!.metadata).toMatchObject({
+        noteLinksProjected: true, snippet: `${label}\n第二处 ${query} 完`,
+        searchLocations: [
+          { snippet: label, offset: '—— 摘自《'.length, before: '—— 摘自《', after: '》第 1 页' },
+          { snippet: `第二处 ${query} 完`, offset: '第二处 '.length, before: '第二处 ', after: ' 完' },
+        ],
+      });
+      expect(results[0]!.metadata).not.toHaveProperty('moreLocations');
+    }
+    expect(await invoke('dstu_get_content', { path: '/note_pdf' })).toBe(content);
+  });
+
+  it('keeps literal links in code and excludes hidden-only hits before paging and index fallback', async () => {
+    const query = 'hiddenanchor';
+    const link = `[Alias](ds-anchor://v1/pdf/${query})`;
+    seedNote('note_hidden', 'Link', { content: link, updatedAt: iso(4) });
+    seedNote('note_code', 'Code', { content: '`' + link + '`\n\n~~~\n' + link + '\n~~~', updatedAt: iso(2) });
+    seedNote('note_stale', 'Old', { content: 'Other' });
+    seedResource('res_old', '', { sourceId: 'note_stale', sourceTable: 'notes' });
+    seedIndexSegment('res_old', link);
+    const hits = await invoke<DstuNode[]>('dstu_search', { query });
+    expect(hits.map(node => node.id)).toEqual(['note_code']);
+    expect(hits[0]!.metadata).toMatchObject({
+      noteLinksProjected: true, searchLocations: [{ snippet: '`' + link + '`' }, { snippet: link }],
+    });
+    const page = await invoke<DstuNode[]>('dstu_search', { query, options: { typeFilter: 'note', limit: 1 } });
+    expect(page.map(node => node.id)).toEqual(['note_code']);
+  });
+
+  it('finds rendered filenames with raw, escaped and mixed underscores before paging', async () => {
+    const folder = await create('Readings');
+    const query = 'normal_reading_answers.pdf';
+    const raw = String.raw`normal\_reading\_answers.pdf`;
+    seedFile('tb_answers', query, { mime: 'application/pdf' });
+    for (const [id, content] of [
+      ['note_plain', query],
+      ['note_mixed', String.raw`normal_reading\_answers.pdf`],
+      ['note_escaped', `📚 ${raw} here\n2. ${raw} again`],
+      ['note_unrelated', 'normal _reading _answers.pdf'],
+      ['note_code', '`' + raw + '`'],
+    ] as const) {
+      seedNote(id, 'Lecture', { content });
+      seedMembership(folder.id, 'note', id);
+    }
+    const all = await invoke<DstuNode[]>('dstu_search', { query });
+    expect(all.map(node => node.id).sort()).toEqual(['note_escaped', 'note_mixed', 'note_plain', 'tb_answers']);
+    const folderHits = await invoke<DstuNode[]>('dstu_search_in_folder', { folderId: folder.id, query });
+    expect(folderHits.map(node => node.id).sort()).toEqual(['note_escaped', 'note_mixed', 'note_plain']);
+    const escaped = await invoke<DstuNode[]>('dstu_search', { query: raw });
+    expect(escaped.map(node => node.id).sort()).toEqual(['note_code', 'note_escaped']);
+    for (const nodes of [all, folderHits, escaped]) {
+      expect(nodes.find(node => node.id === 'note_escaped')?.metadata).toMatchObject({
+        snippet: `📚 ${query} here\n2. ${query} again`,
+        searchLocations: [
+          { snippet: `📚 ${query} here`, offset: 3, before: '📚 ', after: ' here' },
+          { snippet: `2. ${query} again`, offset: 3, before: '2. ', after: ' again' },
+        ],
+      });
+    }
+    expect(escaped.find(node => node.id === 'note_code')?.metadata).toMatchObject({ snippet: '`' + raw + '`' });
+    const pages = await Promise.all([0, 1, 2].map(offset =>
+      invoke<DstuNode[]>('dstu_search', { query, options: { typeFilter: 'note', offset, limit: 1 } })));
+    expect(pages.flat().map(node => node.id).sort()).toEqual(['note_escaped', 'note_mixed', 'note_plain']);
+  });
+
+  it('keeps the same source across a full FTS page and across LIKE fallback pages', async () => {
+    const query = 'normal_reading_answers.pdf';
+    for (let i = 49; i >= 0; i--) {
+      seedNote(`note_${String(i).padStart(2, '0')}`, 'Notes', {
+        content: String.raw`normal\_reading\_answers.pdf`, updatedAt: iso(1),
+      });
+    }
+    for (let i = 0; i < 3; i++) {
+      seedNote(`note_decoy_${i}`, 'Notes', {
+        content: 'normalXYZ_readingXYZ_answers.pdf', updatedAt: iso(2),
+      });
+    }
+    const page = (offset: number) => invoke<DstuNode[]>('dstu_search', {
+      query, options: { typeFilter: 'note', limit: 1, offset },
+    });
+    const checkPages = async () => {
+      expect(await page(0)).toMatchObject([{ id: 'note_00' }]);
+      expect(await page(49)).toMatchObject([{ id: 'note_49' }]);
+      expect(await page(50)).toEqual([]);
+    };
+    await checkPages();
+    conn.exec('ALTER TABLE notes_fts RENAME TO offline_notes_fts');
+    await checkPages();
+    conn.exec("CREATE VIRTUAL TABLE notes_fts USING fts5(title, body, content='', tokenize='trigram')");
+    await checkPages();
+  });
+
+  it('preserves literal slashes in code, escaped paths, short queries and titles', async () => {
+    seedNote('note_short', 'Short', { content: String.raw`x\_y` });
+    seedNote('note_real', 'Path', { content: String.raw`C:\docs\a\\_file` });
+    seedNote('note_title', String.raw`C:\docs\a\_file`);
+    seedNote('note_code', 'Code', { content: '~~~\n' + String.raw`C:\docs\a\_file` + '\n~~~' });
+    seedNote('note_decoy', 'Other', { content: String.raw`xtra_y, C:\docs\a_file` });
+    const search = (query: string) => invoke<DstuNode[]>('dstu_search', { query, options: { typeFilter: 'note' } });
+    expect(await search('x_y')).toMatchObject([{ id: 'note_short', metadata: { snippet: 'x_y' } }]);
+    const hits = await search(String.raw`C:\docs\a\_file`);
+    expect(hits.map(node => node.id).sort()).toEqual(['note_code', 'note_real', 'note_title']);
+    expect(hits.find(node => node.id === 'note_real')?.metadata).toMatchObject({ snippet: String.raw`C:\docs\a\_file` });
+    expect((await search('a_file')).map(node => node.id)).toEqual(['note_decoy']);
+  });
+
   it('keeps a bounded set of literal note passages and marks truncation', async () => {
     seedNote('note_focus', 'Lesson', { content: 'x_%[x] y\n'.repeat(12) });
     const results = await invoke<DstuNode[]>('dstu_search', { query: '_%[x]' });

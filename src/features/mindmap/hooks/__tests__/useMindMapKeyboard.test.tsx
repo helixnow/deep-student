@@ -154,6 +154,39 @@ describe('useMindMapKeyboard flow upgrades', () => {
     expect(store.getState().document.root.children).toHaveLength(0);
   });
 
+  it.each(['Delete', 'Backspace'])('waits for a cross-branch search result to be visible before %s', (key) => {
+    const store = setupStore();
+    store.getState().setViewRootId('n2');
+    store.getState().setSearchFilterMode(false);
+    const mount = (nodeId: string) => (
+      <MindMapStoreContext.Provider value={store}>
+        <KeyboardCanvasHarness nodeId={nodeId} />
+      </MindMapStoreContext.Provider>
+    );
+    const { container, rerender } = render(mount('n2'));
+    const original = store.getState().document.root;
+    act(() => {
+      store.getState().search('原始标题');
+      store.getState().clearSearch({ keepLocation: true });
+    });
+    expect(store.getState()).toMatchObject({ viewRootId: null, focusedNodeId: 'n1', selection: [] });
+    const canvas = container.firstElementChild!;
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 400, 500));
+    fireEvent.keyDown(canvas, { key });
+    expect(store.getState().document.root).toBe(original);
+    rerender(mount('n1'));
+    const node = canvas.querySelector('.react-flow__node')!;
+    const bounds = vi.spyOn(node, 'getBoundingClientRect');
+    bounds.mockReturnValue(new DOMRect(700, 20, 100, 30));
+    fireEvent.keyDown(canvas, { key });
+    expect(store.getState().document.root).toBe(original);
+    bounds.mockReturnValue(new DOMRect(80, 20, 100, 30));
+    fireEvent.keyDown(canvas, { key });
+    expect(store.getState().document.root.children.map(c => c.id)).toEqual(['n2']);
+    act(() => store.getState().undo());
+    expect(store.getState().document.root).toEqual(original);
+  });
+
   it('routes only the save shortcut from a toolbar button to its own document', () => {
     const saveFirst = vi.fn().mockResolvedValue(true);
     const saveSecond = vi.fn().mockResolvedValue(true);

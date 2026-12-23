@@ -68,7 +68,11 @@ export function renderOfficeMath(source: Element, display = false): Element {
     case 'sPre': return math('mmultiscripts', part('e'), math('mprescripts'), part('sub'), part('sup'));
     case 'f': {
       const type = property('type');
-      if (type === 'lin') return math('mrow', part('num'), math('mo', '/'), part('den'));
+      if (type === 'lin') {
+        const row = math('mrow', part('num'), math('mo', '/'), part('den'));
+        row.setAttribute('data-office-fraction', 'linear');
+        return row;
+      }
       const fraction = math('mfrac', part('num'), part('den'));
       if (type === 'noBar') fraction.setAttribute('linethickness', '0');
       return fraction;
@@ -117,6 +121,14 @@ export function renderOfficeMath(source: Element, display = false): Element {
       }
       return math('mrow', operator, part('e'));
     }
-    default: return math('mrow', ...body());
+    case 'r': case 'e': case 'num': case 'den': case 'sub': case 'sup': case 'deg': case 'lim':
+      return math('mrow', ...body());
+    default: {
+      // The preview can still show the contents of an unfamiliar OMML structure.
+      // A text excerpt must not imply that its mathematical meaning survived.
+      const row = math('mrow', ...body());
+      row.setAttribute('data-office-unsupported', '');
+      return row;
+    }
   }
 }

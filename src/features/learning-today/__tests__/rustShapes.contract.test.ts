@@ -150,7 +150,7 @@ describe('weekly report against the Rust command shapes', () => {
     const report = await loadWeeklyReportData(NOW);
     const md = buildWeeklyReportMarkdown(report, translate);
     expect(md).toContain('做题：8 道');
-    expect(md).toContain('错题 4 道、笔记 2 篇');
+    expect(md).toContain('题目 4 道、笔记 2 篇');
     expect(md).toContain('暂时无法读取');
     expect(md).not.toMatch(/卡片复习：0|卡片 0 张|番茄专注：0|暂无足够|学习天数偏少|学习天数：\d/);
   });

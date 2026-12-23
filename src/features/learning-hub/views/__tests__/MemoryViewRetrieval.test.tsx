@@ -7,6 +7,7 @@ import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { setPendingMemoryLocate } from '@/utils/pendingMemoryLocate';
 import { MemoryView } from '../MemoryView';
 import * as domain from '../memoryDomainRefresh';
+import * as events from '@/features/workbench/agent/domainEvents';
 
 vi.mock('../MemoryKernelPanel', () => ({ MemoryKernelPanel: () => null }));
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
@@ -91,6 +92,26 @@ describe('MemoryView visible records', () => {
     await act(async () => reread.resolve({ ...detail('甲'), content: '甲改后' }));
     expect(card('乙').getByText('正文乙')).toBeInTheDocument();
     expect(card('乙').queryByText('甲改后')).toBeNull();
+  });
+
+  it('updates the open memory summary when the same note is renamed', async () => {
+    const user = userEvent.setup();
+    const listener = vi.spyOn(events, 'registerDomainListener').mockReturnValue(() => {});
+    vi.spyOn(api, 'getMemoryProfile')
+      .mockResolvedValueOnce([{ category: '画像', content: '- [学习记忆] 物理薄弱环节' }])
+      .mockResolvedValue([{ category: '画像', content: '- [学习记忆] 物理已掌握' }]);
+    render(<MemoryView />);
+    await user.click(await screen.findByTestId('memory-toolbar-more'));
+    await user.click(await screen.findByText('系统对我的了解'));
+    expect(await screen.findByText('[学习记忆] 物理薄弱环节')).toBeInTheDocument();
+    const onNote = listener.mock.calls.find(([name]) => name === 'dstu:change')![1];
+    await act(async () => { onNote({ source: 'user', action: 'updated', entityIds: ['无关笔记'] }); });
+    expect(api.getMemoryProfile).toHaveBeenCalledTimes(1);
+    vi.mocked(api.listMemory).mockResolvedValue([{ ...row('甲'), title: '物理已掌握' }, row('乙')]);
+    await act(async () => { onNote({ source: 'user', action: 'updated', entityIds: ['甲'] }); });
+    expect(await screen.findByText('[学习记忆] 物理已掌握')).toBeInTheDocument();
+    expect(screen.queryByText('[学习记忆] 物理薄弱环节')).toBeNull();
+    expect(screen.getByText('物理已掌握')).toBeInTheDocument();
   });
 
   it('does not disclose a note that became internal between listing and reading', async () => {

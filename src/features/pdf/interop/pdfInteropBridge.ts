@@ -429,12 +429,18 @@ export function clampRevealPage(page: number, numPages: number): number {
   return Math.max(1, Math.min(upper, target));
 }
 
-/**
- * 虚拟化页面在第 0 帧可能尚未挂载：先由调用方滚动，再在此等待目标页包裹层出现且有高度。
- * 令牌过期（被更新的定位取代）或超时返回 null。
- */
+/** Hidden tabs can retain full-sized virtual pages until the next resize callback. */
+export function getLaidOutPdfPage(viewport: HTMLElement | null | undefined, page: number) {
+  if (!viewport?.clientWidth || !viewport.clientHeight) return null;
+  const el = viewport.querySelector<HTMLElement>(`.ds-pdf__page-wrapper[data-page-number="${page}"]`)
+    ?? viewport.querySelector<HTMLElement>(`[data-page-number="${page}"]`);
+  const box = el?.getBoundingClientRect();
+  return box?.width && box.height ? el : null;
+}
+
+/** 先滚动到目标行，再等待视口与页面可用于定位。令牌过期或超时返回 null。 */
 export async function waitForPdfPageElement(
-  root: ParentNode | null | undefined,
+  root: HTMLElement | null | undefined,
   page: number,
   options: { isCurrent: () => boolean; signal?: AbortSignal; timeoutMs?: number; intervalMs?: number; now?: () => number },
 ): Promise<HTMLElement | null> {
@@ -444,8 +450,8 @@ export async function waitForPdfPageElement(
   const started = now();
   for (;;) {
     if (options.signal?.aborted || !options.isCurrent()) return null;
-    const el = root?.querySelector<HTMLElement>(`[data-page-number="${page}"]`) ?? null;
-    if (el && el.getBoundingClientRect().height > 0) return el;
+    const el = getLaidOutPdfPage(root, page);
+    if (el) return el;
     if (now() - started >= timeoutMs) return null;
     await waitForPdfTask(intervalMs, options.signal);
   }

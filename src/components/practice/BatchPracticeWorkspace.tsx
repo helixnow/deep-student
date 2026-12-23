@@ -3,8 +3,10 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   BookmarkSimple,
   Check,
   CircleNotch,
@@ -79,7 +81,7 @@ import { QuestionFollowUpBar } from './QuestionFollowUpBar';
 import { usePracticeShortcuts, type PracticeShortcutOptions } from './usePracticeShortcuts';
 import { PracticeShortcutHints } from './PracticeShortcutHints';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
-import { useEventRegistry } from '@/hooks/useEventRegistry';
+import { registerEventEntries, useEventRegistry } from '@/hooks/useEventRegistry';
 import { useMobileSubviewChrome } from '@/components/layout';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/shad/Popover';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/shad/Tooltip';
@@ -165,7 +167,7 @@ export function classifyAttemptResult(
   if (result.status === 'partial') return 'partial';
   if (result.status === 'unanswered') return 'unanswered';
   if (result.status === 'pending') return 'pending';
-  if (result.status === 'failed') return 'failed';
+  if (result.status === 'failed' || result.status === 'needs_review') return 'failed';
   if (result.status === 'correct' || result.is_correct === true) return 'correct';
   if (result.status === 'incorrect' || result.is_correct === false) return 'wrong';
   return 'pending';
@@ -236,6 +238,9 @@ export default function BatchPracticeWorkspace({
   const [sheetOpen, setSheetOpen] = useState(false);
   const stageRef = useRef<HTMLDivElement>(null);
   const questionRef = useRef<HTMLDivElement>(null);
+  const answerRef = useRef<HTMLFieldSetElement>(null);
+  const readingOffset = useRef(0);
+  const [jumpTarget, setJumpTarget] = useState<'answer' | 'prompt' | null>(null);
   const [sheetInline, setSheetInline] = useState(false);
   const drawerOpen = sheetOpen && !sheetInline;
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -284,6 +289,7 @@ export default function BatchPracticeWorkspace({
   const uploadingRef = useRef(false);
   const [index, setIndex] = useState(0);
   const [filter, setFilter] = useState('all');
+  const [revealed, setRevealed] = useState<{ attempt: string; question: string } | null>(null);
   const [tick, setTick] = useState(Date.now());
   const [sourceLookup, setSourceLookup] = useState<{
     questionId: string;
@@ -758,9 +764,82 @@ export default function BatchPracticeWorkspace({
 
   const questions = attempt?.questions ?? draft?.questions ?? [];
   const current = questions[index];
+  const currentQuestionId = current?.id;
+  const positionKey = draftId ? `qbank.practice.scroll.${draftId}` : null;
   React.useLayoutEffect(() => {
-    if (viewportRef.current) viewportRef.current.scrollTop = 0;
-  }, [current?.id, attempt?.id, draft?.id]);
+    const viewport = viewportRef.current;
+    if (!viewport || !currentQuestionId || loading) return;
+    viewport.scrollTop = 0;
+    if (!positionKey) return;
+    // Keep just the current reading position in this tab. The draft owns the
+    // answers and question index, so a different question always starts at top.
+    const remember = () => {
+      try {
+        sessionStorage.setItem(positionKey, JSON.stringify({ questionId: currentQuestionId, top: viewport.scrollTop }));
+      } catch { /* Never block saving answers on browser storage. */ }
+    };
+    const unsubscribe = registerEventEntries([{ target: 'window', type: 'pagehide', listener: remember }]);
+    return () => {
+      unsubscribe();
+      remember();
+    };
+  }, [currentQuestionId, attempt?.id, positionKey, loading]);
+  // The scroll area transfers the host offset into its viewport on mount.
+  // Restore after that transfer, but capture the offset before DOM removal.
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || !positionKey || !currentQuestionId || loading) return;
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(positionKey) ?? 'null');
+      if (saved?.questionId === currentQuestionId && Number.isFinite(saved.top)) viewport.scrollTop = saved.top;
+    } catch { /* Storage is optional. */ }
+  }, [currentQuestionId, positionKey, loading]);
+  // Use the rendered layout, including shared materials and images. A CSV
+  // prompt can contain an entire passage with the actual question at its end.
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    const answer = answerRef.current;
+    readingOffset.current = 0;
+    if (!viewport || !answer || !draftId || loading) {
+      setJumpTarget(null);
+      return;
+    }
+    let answerTop = 0;
+    const updateTarget = () => {
+      const height = viewport.clientHeight;
+      const answerVisible = viewport.scrollTop + height >= answerTop + Math.min(answer.clientHeight, height / 3);
+      setJumpTarget(!height || answerTop < height ? null : answerVisible ? 'prompt' : 'answer');
+    };
+    const measure = () => {
+      answerTop = viewport.scrollTop + answer.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+      updateTarget();
+    };
+    measure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    observer?.observe(viewport);
+    observer?.observe(answer);
+    if (answer.parentElement) observer?.observe(answer.parentElement);
+    viewport.addEventListener('scroll', updateTarget, { passive: true });
+    return () => {
+      observer?.disconnect();
+      viewport.removeEventListener('scroll', updateTarget);
+    };
+  }, [currentQuestionId, draftId, loading]);
+  const jumpWithinQuestion = () => {
+    const viewport = viewportRef.current;
+    const answer = answerRef.current;
+    if (!viewport || !answer) return;
+    if (jumpTarget === 'answer') {
+      readingOffset.current = viewport.scrollTop;
+      // Keep the final part of the prompt above the options.
+      viewport.scrollTop += answer.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+        - viewport.clientHeight / 3;
+      answer.focus({ preventScroll: true });
+    } else {
+      viewport.scrollTop = readingOffset.current;
+      questionRef.current?.focus({ preventScroll: true });
+    }
+  };
   // Android can resize the answer viewport after focus, or move to another blank
   // with the IME already open. Scroll only this pane, never the app shell.
   React.useLayoutEffect(() => {
@@ -821,20 +900,24 @@ export default function BatchPracticeWorkspace({
   }, [loadSource]);
   useEffect(() => {
     setOverrideOpen(false);
+    setRevealed(null);
   }, [current?.id, attempt?.id]);
-  const hasSubmittedAttempt = Boolean(attempt);
+  const hideSolution = result?.status === 'unanswered'
+    && !(revealed && revealed.attempt === attempt?.id && revealed.question === current?.id);
+  const canRevealAnswer = Boolean(attempt && !hideSolution);
+  const currentImages = current?.images;
   const lastLoadedImageQuestionIdRef = useRef<string | null>(null);
   useEffect(() => {
     let cancelled = false;
-    const currentId = current?.id ?? null;
+    const currentId = currentQuestionId ?? null;
     if (lastLoadedImageQuestionIdRef.current !== currentId) {
       lastLoadedImageQuestionIdRef.current = currentId;
       setImages({});
     }
-    if (!current) return;
-    const targetImages = (current.images ?? []).filter((image) => {
+    if (!currentImages) return;
+    const targetImages = currentImages.filter((image) => {
       const role = normalizeQuestionImageRole(image.role);
-      return role !== 'source' && (hasSubmittedAttempt || role !== 'answer');
+      return role !== 'source' && (canRevealAnswer || role !== 'answer');
     });
     if (targetImages.length === 0) return;
     void loadQuestionImageUrls(targetImages).then((next) => {
@@ -843,7 +926,7 @@ export default function BatchPracticeWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [current?.id, current?.images, hasSubmittedAttempt]);
+  }, [currentQuestionId, currentImages, canRevealAnswer]);
   const answers = attempt?.answers ?? draft?.answers ?? {};
   const marked = attempt?.marked_ids ?? draft?.marked_ids ?? [];
   const answeredCount = questions.filter((q) => hasAnswer(answers[q.id])).length;
@@ -1242,8 +1325,8 @@ export default function BatchPracticeWorkspace({
   const useShellMobileHeader = Boolean(mobileSubviewEnabled && hasMobileSubviewHost);
   const useDialogHeader = isSmallScreen && hideBackButton;
 
-  const pendingRestart = useRef<{ source: string; id: string } | null>(null);
-  const handleRestartPractice = useCallback(async () => {
+  const pendingRestart = useRef<{ source: string; all?: string; unanswered?: string } | null>(null);
+  const handleRestartPractice = useCallback(async (scope: 'all' | 'unanswered' = 'all') => {
     if (!attempt || busyRef.current || navigatingRef.current) return;
     // Claim the action before awaiting the unsaved-answer dialog.
     busyRef.current = true;
@@ -1253,18 +1336,23 @@ export default function BatchPracticeWorkspace({
       // Retry the same ID if both the create reply and recovery reads failed.
       // The host reopens this draft with its original deadline.
       if (pendingRestart.current?.source !== attempt.id) {
-        pendingRestart.current = { source: attempt.id, id: newPracticeId() };
+        pendingRestart.current = { source: attempt.id };
       }
-      const restartId = pendingRestart.current.id;
+      const restartId = pendingRestart.current[scope] ??= newPracticeId();
+      const onlyUnanswered = scope === 'unanswered';
+      const ids = onlyUnanswered
+        ? attempt.results.filter(r => r.status === 'unanswered').map(r => r.question_id)
+        : [];
+      if (onlyUnanswered && !ids.length) return;
       const next = await openPractice({
         id: restartId,
         scope_id: attempt.scope_id,
-        title: attempt.title,
-        mode: attempt.mode,
-        question_ids: [],
+        title: onlyUnanswered ? t('batch.unansweredPracticeTitle', { title: attempt.title }) : attempt.title,
+        mode: onlyUnanswered || attempt.mode === 'immediate' ? 'group' : attempt.mode,
+        question_ids: ids,
         attempt_id: attempt.id,
         paper_id: attempt.paper_id ?? undefined,
-        duration_seconds: attempt.duration_seconds ?? undefined,
+        duration_seconds: onlyUnanswered ? undefined : attempt.duration_seconds ?? undefined,
       });
       if (!mounted.current || surfaceId.current !== attempt.id) return;
       pendingRestart.current = null;
@@ -1276,7 +1364,7 @@ export default function BatchPracticeWorkspace({
       busyRef.current = false;
       setBusy(false);
     }
-  }, [attempt, flushForExit, installPaper]);
+  }, [attempt, flushForExit, installPaper, t]);
 
   if (loading)
     return (
@@ -1412,7 +1500,7 @@ export default function BatchPracticeWorkspace({
                   variant="ghost"
                   size="sm"
                   disabled={busy}
-                  aria-label={t('batch.restart')}
+                  aria-label={t(unansweredResultCount ? 'batch.restartAll' : 'batch.restart')}
                   onClick={() => void handleRestartPractice()}
                   className={cn(
                     '!h-7 !min-h-0 shrink-0 gap-1 rounded-md bg-foreground/[0.05] !px-2 text-xs font-medium text-foreground hover:bg-foreground/[0.09]',
@@ -1420,7 +1508,7 @@ export default function BatchPracticeWorkspace({
                   )}
                 >
                   <ArrowClockwise size={13} />
-                  <span>{t('batch.restartShort', { defaultValue: '重练' })}</span>
+                  <span>{unansweredResultCount ? t('batch.restartAll') : t('batch.restartShort', { defaultValue: '重练' })}</span>
                 </DsButton>
               )}
             </div>
@@ -1575,12 +1663,12 @@ export default function BatchPracticeWorkspace({
                 variant="ghost"
                 size="sm"
                 disabled={busy}
-                aria-label={t('batch.restart')}
+                aria-label={t(unansweredResultCount ? 'batch.restartAll' : 'batch.restart')}
                 onClick={() => void handleRestartPractice()}
                 className="!h-7 shrink-0 gap-1 rounded-md border border-border/50 bg-foreground/[0.03] !px-2 text-xs font-medium text-foreground hover:bg-foreground/[0.07]"
               >
                 <ArrowClockwise size={14} />
-                {t('batch.restart')}
+                {t(unansweredResultCount ? 'batch.restartAll' : 'batch.restart')}
               </DsButton>
             )}
           </div>
@@ -1664,6 +1752,22 @@ export default function BatchPracticeWorkspace({
             </DsButton>
           </div>
         )}
+      {attempt && unansweredResultCount > 0 && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/35 px-3 py-1 text-xs text-muted-foreground">
+          <span>{t('batch.scoreScope', { total: questions.length })}</span>
+          {!readOnly && (
+            <DsButton
+              variant="outline"
+              size="sm"
+              disabled={busy || navigating}
+              className="shrink-0 text-xs"
+              onClick={() => void handleRestartPractice('unanswered')}
+            >
+              {t('batch.practiceUnanswered', { count: unansweredResultCount })}
+            </DsButton>
+          )}
+        </div>
+      )}
       <div ref={stageRef} className="relative flex min-h-0 flex-1 overflow-hidden">
         <ScrollArea
           className="min-w-0 flex-1"
@@ -1697,6 +1801,11 @@ export default function BatchPracticeWorkspace({
               <span className="font-mono text-xs font-medium tabular-nums text-muted-foreground">
                 {t('batch.originalNumber', { index: index + 1 })}
               </span>
+              {current.question_label && (attempt ?? draft)?.mode === 'group' && (
+                <span className="max-w-[35%] truncate text-xs text-muted-foreground" title={current.question_label}>
+                  {current.question_label}
+                </span>
+              )}
               <span className="mr-auto text-xs text-muted-foreground">
                 {t(`questionType.${question.questionType}`)}
               </span>
@@ -1736,7 +1845,7 @@ export default function BatchPracticeWorkspace({
               )}
             </div>
             {!!question.materials?.length && (
-              <QuestionMaterialView materials={question.materials} canRevealAnswer={hasSubmittedAttempt} />
+              <QuestionMaterialView materials={question.materials} canRevealAnswer={canRevealAnswer} />
             )}
             <div ref={questionRef} data-practice-prompt tabIndex={-1} className="rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background w-full min-w-0 max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
               <MarkdownRenderer content={question.content} />
@@ -1752,8 +1861,8 @@ export default function BatchPracticeWorkspace({
           {choiceReview && (
             <div className="space-y-2.5">
               {question.options?.map((option) => {
-                const userSelected = (answers[question.id] ?? '').includes(option.key);
-                const isOptionCorrect = (question.answer ?? '').toUpperCase().includes(option.key.toUpperCase());
+                const userSelected = !hideSolution && (answers[question.id] ?? '').includes(option.key);
+                const isOptionCorrect = !hideSolution && (question.answer ?? '').toUpperCase().includes(option.key.toUpperCase());
                 const isMulti = question.questionType === 'multiple_choice' || question.questionType === 'indefinite_choice';
                 return (
                   <div
@@ -1810,6 +1919,9 @@ export default function BatchPracticeWorkspace({
           {!attempt ? (
               <>
                 <fieldset
+                  ref={answerRef}
+                  tabIndex={-1}
+                  aria-label={t('batch.yourAnswer')}
                   className="w-full min-w-0"
                   disabled={busy || uploading || navigating || Boolean(draft?.deadline && Date.parse(draft.deadline) <= tick)}
                 >
@@ -1906,6 +2018,15 @@ export default function BatchPracticeWorkspace({
                     </DsButton>
                   </div>
                 )}
+                {hideSolution ? (
+                  <DsButton
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setRevealed({ attempt: attempt.id, question: question.id })}
+                  >
+                    {t('batch.showSolution')}
+                  </DsButton>
+                ) : <>
                 {compactAnswer ? (
                   <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
                     <span className="text-muted-foreground">
@@ -2090,7 +2211,7 @@ export default function BatchPracticeWorkspace({
                     {result.error}
                   </p>
                 )}
-                {result?.status === 'failed' && !readOnly && (
+                {(result?.status === 'failed' || result?.status === 'needs_review') && !readOnly && (
                   <DsButton
                     variant="outline"
                     disabled={busy}
@@ -2115,7 +2236,7 @@ export default function BatchPracticeWorkspace({
                     {t('batch.retryGrading')}
                   </DsButton>
                 )}
-                {(result?.status === 'pending' || result?.status === 'failed') && !readOnly && (
+                {(result?.status === 'pending' || result?.status === 'failed' || result?.status === 'needs_review') && !readOnly && (
                   <div className="flex flex-wrap gap-2">
                     {[true, false].map((correct) => (
                       <DsButton
@@ -2323,6 +2444,7 @@ export default function BatchPracticeWorkspace({
                     setSourceLookup(previous => previous?.value === live ? { questionId: question.id, value: source } : previous);
                   }}
                 />
+                </>}
               </div>
             )}
           </div>
@@ -2346,10 +2468,20 @@ export default function BatchPracticeWorkspace({
             <ArrowLeft size={15} />
             {t('editor.prevQuestion')}
           </DsButton>
-          <div className="flex flex-col items-center gap-0.5">
-            <span aria-live="polite" aria-atomic="true" className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
-              {position + 1} / {filteredIndices.length}
-            </span>
+          <div className="flex min-w-0 flex-col items-center gap-0.5">
+            <div className="flex flex-wrap items-center justify-center gap-x-1.5">
+              <span aria-live="polite" aria-atomic="true" className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
+                {position + 1} / {filteredIndices.length}
+              </span>
+              {draft && jumpTarget && (
+                <DsButton variant="ghost" size="sm" disabled={busy || uploading || navigating}
+                  onClick={jumpWithinQuestion}
+                  className="!px-1.5 text-xs text-primary lg:!h-7 lg:!min-h-7">
+                  {jumpTarget === 'answer' ? <ArrowDown size={14} /> : <ArrowUp size={14} />}
+                  {t(jumpTarget === 'answer' ? 'batch.jumpToAnswer' : 'batch.backToPrompt')}
+                </DsButton>
+              )}
+            </div>
             {!isSmallScreen && (
               <span className="hidden text-center text-xs text-muted-foreground md:inline">
                 {shortcutOptions.actions.selectOption || shortcutOptions.actions.selectTrueFalse
@@ -2516,6 +2648,11 @@ export default function BatchPracticeWorkspace({
           <p className={cn('mt-2 text-sm', firstUnansweredIndex >= 0 ? 'text-warning' : 'text-muted-foreground')}>
             {t('batch.unansweredCount', { count: unansweredCount })}
           </p>
+          {unansweredCount > 0 && (
+            <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+              {t('batch.scoreScope', { total: questions.length })} {t('batch.afterSubmitUnanswered')}
+            </p>
+          )}
           {marked.length > 0 && (
             <div className="mt-4 space-y-2">
               <p className="flex items-center gap-1.5 text-sm text-foreground">

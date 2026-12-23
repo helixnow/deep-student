@@ -18,7 +18,7 @@ import { cn } from '@/lib/utils';
 import { parseImageAnswerEnvelope } from '@/api/questionBankApi';
 import { ImageAnswerDisplay } from '@/components/question-types/AnswerImageStrip';
 import { DsButton } from '@/components/ui/DsButton';
-import { Badge } from '@/components/ui/shad/Badge';
+import type { ReviewHistory, ReviewPlan } from '@/stores/reviewPlanStore';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Skeleton } from '@/components/ui/shad/Skeleton';
 import {
@@ -44,9 +44,18 @@ import {
   type QbankFocusEventDetail,
 } from '@/features/workbench/agent/drivers/qbankDriver';
 
-type ChangeType = 'create' | 'update' | 'answer' | 'status_change';
+type ChangeType = 'create' | 'update' | 'answer' | 'status_change' | 'review';
 
-type HistoryFilter = 'all' | 'answer' | 'wrong';
+type HistoryFilter = 'all' | 'answer' | 'wrong' | 'review';
+
+interface Submission {
+  id: string;
+  question_id: string;
+  submitted_at: string;
+  user_answer: string;
+  is_correct: boolean | null;
+  grading_method: string;
+}
 
 interface RawQuestionHistory {
   id: string;
@@ -60,6 +69,9 @@ interface RawQuestionHistory {
 
 interface QuestionHistory extends RawQuestionHistory {
   change_type: ChangeType;
+  verdict?: boolean | null;
+  passed?: boolean | null;
+  quality?: number;
 }
 
 interface QuestionHistoryViewProps {
@@ -80,6 +92,8 @@ interface QuestionHistoryViewProps {
   onJumpToQuestion?: (questionId: string) => void;
   /** ★ 标签页：宿主标签页是否活跃（保活 display:none 实例不得接管统一顶栏） */
   isActive?: boolean;
+  /** A live review must return to the revealed card without starting a practice session. */
+  showJumpToQuestion?: boolean;
 }
 
 const PAGE_SIZE = 50;
@@ -88,6 +102,7 @@ const changeTypeLabelKeys: Record<string, string> = {
   create: 'practice:questionBank.changeType.create',
   update: 'practice:questionBank.changeType.update',
   answer: 'practice:questionBank.changeType.answer',
+  review: 'review:history.rating',
   status_change: 'practice:questionBank.changeType.statusChange',
 };
 
@@ -96,6 +111,8 @@ const fieldNameLabelKeys: Record<string, string> = {
   answer: 'practice:questionBank.fieldName.answer',
   explanation: 'practice:questionBank.fieldName.explanation',
   user_answer: 'practice:questionBank.fieldName.userAnswer',
+  manual_rating: 'review:history.manual',
+  interval_review: 'review:history.interval',
   is_correct: 'practice:questionBank.fieldName.isCorrect',
   status: 'practice:questionBank.fieldName.status',
   difficulty: 'practice:questionBank.fieldName.difficulty',
@@ -120,12 +137,43 @@ function toLocalDateStr(d: Date): string {
 
 /** 是否为「答错」记录 */
 function isWrongRecord(item: QuestionHistory): boolean {
-  return item.field_name === 'is_correct' && item.new_value === 'false';
+  return item.verdict === false || (item.field_name === 'is_correct' && item.new_value === 'false');
 }
 
 /** 是否为「答对」记录 */
 function isCorrectRecord(item: QuestionHistory): boolean {
-  return item.field_name === 'is_correct' && item.new_value === 'true';
+  return item.verdict === true || (item.field_name === 'is_correct' && item.new_value === 'true');
+}
+
+function submissionRecord(row: Submission): QuestionHistory {
+  // Older sprints wrote a manual verdict with no option. It cannot be
+  // reconstructed as a right or wrong answer, even when the key is known.
+  const ratingOnly = row.grading_method === 'manual' && !row.user_answer.trim();
+  return {
+    id: row.id,
+    question_id: row.question_id,
+    created_at: row.submitted_at,
+    new_value: row.user_answer,
+    ...(ratingOnly
+      ? { field_name: 'manual_rating', change_type: 'review', passed: row.is_correct }
+      : { field_name: 'user_answer', change_type: 'answer', verdict: row.is_correct }),
+  };
+}
+
+async function reviewRecords(questionId: string, limit: number): Promise<QuestionHistory[]> {
+  const plan = await invoke<ReviewPlan | null>('review_plan_get_by_question', { questionId });
+  if (!plan) return [];
+  const rows = await invoke<ReviewHistory[]>('review_plan_get_history', { planId: plan.id, limit });
+  return rows.map((row) => ({
+    id: row.id,
+    question_id: row.question_id,
+    field_name: 'interval_review',
+    change_type: 'review',
+    created_at: row.reviewed_at,
+    new_value: row.user_answer ?? undefined,
+    passed: row.passed,
+    quality: row.quality,
+  }));
 }
 
 /** 值较长时才需要展开/收起 */
@@ -163,8 +211,10 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
   inline = false,
   onJumpToQuestion,
   isActive,
+  showJumpToQuestion = true,
 }) => {
-  const { t } = useTranslation(['exam_sheet', 'common', 'practice', 'stats', 'learningHub']);
+  const { t } = useTranslation(['exam_sheet', 'common', 'practice', 'stats', 'learningHub', 'review']);
+  const requestId = useRef(0);
   const [history, setHistory] = useState<QuestionHistory[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
@@ -190,6 +240,7 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
   // "加载更多" = 以更大的 limit 重新拉取并整体替换。
   const loadHistory = useCallback(async (requestLimit: number, isMore: boolean) => {
     if (!questionId) return;
+    const request = ++requestId.current;
 
     if (isMore) {
       setIsLoadingMore(true);
@@ -199,21 +250,34 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
     setError(null);
 
     try {
-      const result = await invoke<RawQuestionHistory[]>('qbank_get_history', {
-        questionId,
-        limit: requestLimit,
-      });
-      setHistory(result.map((item) => ({
+      // Editing, submitting and rating are independent events, even when one
+      // answer advances a due plan. Only submissions have grading verdicts.
+      const args = { questionId, limit: requestLimit };
+      const [edits, submissions, reviews] = await Promise.allSettled([
+        invoke<RawQuestionHistory[]>('qbank_get_history', args),
+        invoke<Submission[]>('qbank_get_submissions', args),
+        reviewRecords(questionId, requestLimit),
+      ]);
+      if (requestId.current !== request) return;
+      const changes = (edits.status === 'fulfilled' ? edits.value : []).map((item) => ({
         ...item,
         change_type: item.change_type ?? inferChangeType(item.field_name),
-      })));
-      setHasMore(result.length >= requestLimit);
+      }));
+      const answers = submissions.status === 'fulfilled' ? (submissions.value ?? []).map(submissionRecord) : [];
+      const ratings = reviews.status === 'fulfilled' ? reviews.value : [];
+      setHistory([...changes, ...answers, ...ratings]);
+      setHasMore([changes, answers, ratings].some((rows) => rows.length >= requestLimit));
+      const failed = [edits, submissions, reviews].find((result) => result.status === 'rejected');
+      if (failed) setError(String(failed.reason));
     } catch (err: unknown) {
+      if (requestId.current !== request) return;
       console.error('[QuestionHistoryView] Failed to load history:', err);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setIsLoading(false);
-      setIsLoadingMore(false);
+      if (requestId.current === request) {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+      }
     }
   }, [questionId, inferChangeType]);
 
@@ -221,11 +285,13 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
   useEffect(() => {
     if (open && questionId) {
       setHistory([]);
+      setFilter('all');
       setExpandedIds(new Set());
       setLimit(PAGE_SIZE);
       setHasMore(false);
       void loadHistory(PAGE_SIZE, false);
     }
+    return () => { requestId.current += 1; };
   }, [open, questionId, loadHistory]);
 
   const handleLoadMore = useCallback(() => {
@@ -259,7 +325,7 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
 
   // 桌面 / 通用：Esc 关闭
   useEffect(() => {
-    if (!open) return;
+    if (!open || isActive === false) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onOpenChange(false);
@@ -267,7 +333,7 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onOpenChange]);
+  }, [open, isActive, onOpenChange]);
 
   // 从历史直接跳回题目：优先走宿主回调，否则复用 QBANK_FOCUS_EVENT 事件机制
   const handleJumpToQuestion = useCallback(() => {
@@ -294,7 +360,7 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
   }, [questionId, onJumpToQuestion, onOpenChange]);
 
   const viewQuestionLabel = t('learningHub:exam.library.viewQuestion');
-  const chromeActions = useMemo(() => questionId ? (
+  const chromeActions = useMemo(() => questionId && showJumpToQuestion ? (
     <DsButton
       variant="ghost"
       size="icon"
@@ -305,7 +371,7 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
     >
       <ArrowSquareOut size={20} />
     </DsButton>
-  ) : undefined, [questionId, handleJumpToQuestion, viewQuestionLabel]);
+  ) : undefined, [questionId, showJumpToQuestion, handleJumpToQuestion, viewQuestionLabel]);
 
   // 📱 小屏 learning-hub 承载：标题/返回/「查看题目」上移 App 级统一顶栏，
   // 页内不再自绘第二条顶栏；返回箭头与系统返回键同语义（关闭子屏）。
@@ -333,6 +399,8 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
     switch (filter) {
       case 'answer':
         return history.filter(item => item.change_type === 'answer');
+      case 'review':
+        return history.filter(item => item.change_type === 'review');
       case 'wrong':
         return history.filter(isWrongRecord);
       default:
@@ -343,12 +411,13 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
   const filterCounts = useMemo(() => ({
     all: history.length,
     answer: history.filter(item => item.change_type === 'answer').length,
+    review: history.filter(item => item.change_type === 'review').length,
     wrong: history.filter(isWrongRecord).length,
   }), [history]);
 
   // 按日分组（本地时区；后端已按 created_at DESC 排序，此处防御性再排一次）
   const groupedHistory = useMemo(() => {
-    const sorted = [...filteredHistory].sort((a, b) => b.created_at.localeCompare(a.created_at));
+    const sorted = [...filteredHistory].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
     const groups: Array<{ dateKey: string; items: QuestionHistory[] }> = [];
     for (const item of sorted) {
       const date = new Date(item.created_at);
@@ -548,6 +617,29 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
             </div>
           )}
 
+          {item.change_type === 'review' && (
+            <div className="space-y-1 text-sm">
+              <p>
+                {item.passed == null ? t('review:history.pending') : item.passed
+                  ? t('review:calendar.passed') : t('review:calendar.failed')}
+                {item.quality != null && (
+                  <span className="ml-2 text-xs text-muted-foreground">
+                    {item.quality <= 2 ? t('review:rating.again') : item.quality === 3
+                      ? t('review:rating.hard') : item.quality === 4 ? t('review:rating.good') : t('review:rating.easy')}
+                  </span>
+                )}
+              </p>
+              {item.new_value && (
+                <div className="text-muted-foreground">
+                  {t('review:answerFirst.yourAnswer')} · {renderValue(item.new_value, item.field_name, expanded)}
+                </div>
+              )}
+              {item.field_name === 'manual_rating' && (
+                <p className="text-xs text-muted-foreground">{t('review:history.noChoice')}</p>
+              )}
+            </div>
+          )}
+
           {item.change_type === 'answer' && (
             <div className="text-sm">
               <div className="flex items-start gap-2">
@@ -555,6 +647,9 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
                 <div className="flex-1 min-w-0">
                   {renderValue(item.new_value, item.field_name, expanded)}
                 </div>
+                {item.verdict !== undefined && (item.verdict === null
+                  ? <span className="text-xs text-muted-foreground">{t('review:history.pending')}</span>
+                  : renderValue(String(item.verdict), 'is_correct', false))}
               </div>
               {/* 展开时补充展示上一次作答（如有） */}
               {expanded && item.old_value && (
@@ -591,7 +686,7 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
     if (isLoading) {
       return <HistorySkeleton />;
     }
-    if (error) {
+    if (error && history.length === 0) {
       return (
         <div className="flex flex-col items-center justify-center py-12 text-center">
           <XCircle size={32} className="text-destructive mb-2" />
@@ -619,6 +714,12 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
     return (
       <CustomScrollArea className={scrollAreaClassName}>
         <div className="pr-4 ui-rise-in">
+          {error && (
+            <div role="alert" className="mb-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              {t('review:history.partial')}
+              <DsButton variant="ghost" size="sm" onClick={handleRetry}>{t('common:retry')}</DsButton>
+            </div>
+          )}
           {filteredHistory.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <ClockCounterClockwise size={28} className="text-muted-foreground mb-2" />
@@ -705,7 +806,7 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
             </span>
           </div>
           {/* 从历史直接跳回题目 */}
-          {questionId && (
+          {questionId && showJumpToQuestion && (
             <DsButton
               variant="ghost"
               size="sm"
@@ -722,12 +823,13 @@ export const QuestionHistoryView: React.FC<QuestionHistoryViewProps> = ({
       {/* 描述 + 筛选 chip */}
       <div className="flex-shrink-0 border-b border-border/40 px-4 py-2 space-y-2">
         <p className="text-xs text-muted-foreground">
-          {t('exam_sheet:questionBank.history.description')}
+          {t('review:history.description')}
         </p>
         <div className="flex items-center gap-2 flex-wrap">
           {filterChip('all', t('stats:historyView.filterAll'), filterCounts.all)}
           {filterChip('answer', t('stats:historyView.filterAnswers'), filterCounts.answer)}
           {filterChip('wrong', t('stats:historyView.filterWrongOnly'), filterCounts.wrong, 'text-destructive')}
+          {filterChip('review', t('review:history.rating'), filterCounts.review)}
         </div>
       </div>
 

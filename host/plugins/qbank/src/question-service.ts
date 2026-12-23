@@ -1,7 +1,7 @@
 /** QuestionBankService behavior, mirroring dstu-qbank/src/question_bank_service.rs. */
 import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
 import type {
-  AnswerSubmission, BatchResult, CreateQuestionParams, Question, QuestionFilters, QuestionHistory,
+  AnswerSubmission, AnswerWriteOptions, BatchResult, CreateQuestionParams, Question, QuestionFilters, QuestionHistory,
   QuestionListResult, SubmitAnswerResult, UpdateQuestionParams, QuestionSearchFilters, QuestionSearchListResult,
   dstu_vfs__vfs__repos__question_repo__QuestionBankStats as QuestionBankStats,
 } from '../api.ts';
@@ -12,6 +12,7 @@ import { matchesSubmissionSource } from './question-source.ts';
 import { checkAnswerCorrectness } from './answer-correctness.ts';
 import { toStatus } from './question-enums.ts';
 import { attachPracticeVerdicts, localDate, utcNow, type MistakeListFilters, type MistakeListResult } from '../repository/questions.ts';
+import { updateImmediateVerdict } from '../repository/practice.ts';
 import { advanceDueReviewPlan, ensureReviewPlan, type ReviewPlanHost } from './review-plan-effects.ts';
 import { vfsCreateParams, vfsFilters, vfsSearchFilters, vfsUpdateParams } from './question-repository-adapter.ts';
 
@@ -188,12 +189,24 @@ function recordChanges(host: QuestionServiceHost, db: SqlExecutor, old: Question
   }
 }
 
-// A shared passage can change without changing the question row. Only the
-// question editor supplies this ordered snapshot. Metadata-only callers keep
+// A shared passage can change without changing the question row. The editor
+// and inline drills supply this ordered snapshot. Metadata-only callers keep
 // their existing row-level guard. Older snapshots may have no local_version.
 export type QuestionEditParams = UpdateQuestionParams & {
   expected_materials?: Array<{ id: string; version?: number; content?: string; images?: unknown[] }>;
 };
+
+export function checkQuestionMaterials(old: Question | null, expected: QuestionEditParams['expected_materials']): void {
+  if (expected !== undefined && (!Array.isArray(expected) || !old || old.materials.length !== expected.length
+      || old.materials.some((material, i) => {
+        const base = expected[i];
+        if (base?.id !== material.id) return true;
+        if (base.version != null) return base.version !== material.version;
+        return base.content !== material.content || !structurallyEqual(base.images, material.images);
+      }))) {
+    validation('QBANK_CONFLICT: shared materials changed');
+  }
+}
 
 export function updateQuestion(host: QuestionServiceHost, questionId: string, params: QuestionEditParams,
   recordHistory: boolean): Question {
@@ -202,15 +215,7 @@ export function updateQuestion(host: QuestionServiceHost, questionId: string, pa
   return withDatabase(() => host.db.transaction(tx => {
     const { expected_materials: expected, ...fields } = params;
     const old = recordHistory || expected !== undefined ? host.questions.getQuestion(tx, questionId) : null;
-    if (expected !== undefined && (!Array.isArray(expected) || !old || old.materials.length !== expected.length
-        || old.materials.some((material, i) => {
-          const base = expected[i];
-          if (base?.id !== material.id) return true;
-          if (base.version != null) return base.version !== material.version;
-          return base.content !== material.content || !structurallyEqual(base.images, material.images);
-        }))) {
-      validation('QBANK_CONFLICT: shared materials changed');
-    }
+    checkQuestionMaterials(old, expected);
     const updated = host.questions.updateQuestion(tx, questionId, vfsUpdateParams(fields));
     if (recordHistory && old !== null) recordChanges(host, tx, old, updated);
     if (params.status != null) {
@@ -431,7 +436,8 @@ export function submissionMasteryTags(questions: QuestionRepository, conn: SqlEx
 
 /** question_bank_service.rs:820-957 */
 export function applySubmissionVerdict(host: QuestionServiceHost, conn: SqlExecutor, question: Question,
-  submission: AnswerSubmission, newIsCorrect: boolean, gradingMethod: string, now: string): VerdictOutcome {
+  submission: AnswerSubmission, newIsCorrect: boolean, gradingMethod: string, now: string,
+  ai?: { score: number | null; feedback: string; partial: boolean }): VerdictOutcome {
   const questionId = question.id;
   if (gradingMethod === 'manual' &&
       !matchesSubmissionSource(question, host.questions.getSubmissionSnapshot(conn, submission.id))) {
@@ -441,6 +447,7 @@ export function applySubmissionVerdict(host: QuestionServiceHost, conn: SqlExecu
   // The caller already bound `submission` to this question in the same executor.
   const outcome = host.questions.applySubmissionVerdict(conn, questionId, submission.id,
     newIsCorrect, gradingMethod, now);
+  if (outcome.changed || ai) updateImmediateVerdict(conn, submission.id, newIsCorrect, now, ai);
   if (!outcome.changed) {
     return { changed: false, updated_question: outcome.updated_question,
       updated_stats: host.questions.refreshStats(conn, question.exam_id),
@@ -478,19 +485,28 @@ function syncProfile(host: QuestionServiceHost, questionId: string, state: unkno
 }
 
 export function submitAnswer(host: QuestionServiceHost, questionId: string, userAnswer: string,
-  isCorrectOverride: boolean | null, clientRequestId: string | null): SubmitAnswerResult {
+  isCorrectOverride: boolean | null, clientRequestId: string | null, options?: AnswerWriteOptions,
+  recordImmediate?: (tx: SqlExecutor, question: Question, submissionId: string, correct: boolean | null) => void,
+): SubmitAnswerResult {
   return withDatabase(() => {
+    const isReviewVariant = options !== undefined && options.reviewedQuestionId !== questionId;
     if (isCorrectOverride !== null) {
       host.log?.warn(`[QuestionBankService] submit_answer called with is_correct_override for question_id=${questionId}`);
     }
     const outcome = host.db.transaction(tx => {
       const question = host.questions.getQuestion(tx, questionId);
       if (question === null) notFound(`Question not found: ${questionId}`);
+      if (isReviewVariant && question.parent_id !== options.reviewedQuestionId) {
+        validation('QBANK_CONFLICT: variant no longer belongs to the reviewed question');
+      }
 
       const requestId = clientRequestId?.trim() ? clientRequestId.trim() : null;
       if (requestId !== null) {
         const existing = host.questions.getSubmissionByClientRequest(tx, questionId, requestId);
         if (existing !== null) {
+          if (recordImmediate && existing.user_answer !== userAnswer) {
+            validation('QBANK_CONFLICT: practice changed in another window; reopen the saved practice');
+          }
           const updatedQuestion = host.questions.getQuestion(tx, questionId);
           if (updatedQuestion === null) notFound(`Question not found: ${questionId}`);
           const updatedStats = host.questions.refreshStats(tx, question.exam_id);
@@ -512,11 +528,28 @@ export function submitAnswer(host: QuestionServiceHost, questionId: string, user
         ? [isCorrectOverride, false] as const
         : checkAnswerCorrectness(userAnswer, question.answer, question.question_type, question.structured_data);
       const isCorrect = needsManualGrading ? null : rawIsCorrect;
-      const updatedQuestion = host.questions.submitAnswer(tx, questionId, userAnswer, isCorrect, needsManualGrading);
+      let updatedQuestion = host.questions.submitAnswer(tx, questionId, userAnswer, isCorrect, needsManualGrading);
+      // The choice and counters belong to the variant. Reviewing its parent
+      // must neither add nor clear a mistake from independent practice.
+      if (isReviewVariant && (question.status === 'review') !== (updatedQuestion.status === 'review')) {
+        updatedQuestion = host.questions.updateQuestion(tx, questionId, {
+          status: question.status === 'review' ? 'review' : 'in_progress',
+        });
+      }
+      if (options?.reviewStatus) {
+        const original = isReviewVariant ? host.questions.getQuestion(tx, options.reviewedQuestionId) : updatedQuestion;
+        if (!original) notFound(`Question not found: ${options.reviewedQuestionId}`);
+        if (original.status !== options.reviewStatus) {
+          const synced = host.questions.updateQuestion(tx, original.id, { status: options.reviewStatus });
+          if (!isReviewVariant) updatedQuestion = synced;
+          else if (original.exam_id !== question.exam_id) host.questions.refreshStats(tx, original.exam_id);
+        }
+      }
       const gradingMethod = needsManualGrading ? 'ai' : isCorrectOverride !== null ? 'manual' : 'auto';
       const submissionId = host.questions.insertSubmission(tx, questionId, userAnswer, isCorrect, gradingMethod, clientRequestId);
+      recordImmediate?.(tx, question, submissionId, isCorrect);
       const updatedStats = host.questions.refreshStats(tx, question.exam_id);
-      const masteryState = isCorrect === null ? null
+      const masteryState = isCorrect === null || options !== undefined ? null
         : requireMastery(host).recordQbankAnswerWithConn(
           tx, submissionId, questionId, question.tags, isCorrect);
       return { kind: 'submitted' as const, question, updatedQuestion, updatedStats, submissionId,
@@ -555,12 +588,16 @@ export function submitAnswer(host: QuestionServiceHost, questionId: string, user
         submission_id: outcome.submission.id, daily_progress: buildDailyProgress(host, outcome.question.exam_id),
       };
     }
-    if (outcome.isCorrect === false) {
-      ensureReviewPlan(host, questionId, outcome.question.exam_id, {
-        logSuccess: true, failureLabel: 'Failed to auto-create review plan for',
-      });
-    } else if (outcome.isCorrect === true) {
-      advanceDueReviewPlan(host, questionId);
+    // The last concrete choice may precede a later self-rating in the same sprint.
+    // Its objective grade should not trigger another lapse or schedule change.
+    if (options === undefined) {
+      if (outcome.isCorrect === false) {
+        ensureReviewPlan(host, questionId, outcome.question.exam_id, {
+          logSuccess: true, failureLabel: 'Failed to auto-create review plan for',
+        });
+      } else if (outcome.isCorrect === true) {
+        advanceDueReviewPlan(host, questionId);
+      }
     }
     syncProfile(host, questionId, outcome.masteryState);
     host.log?.info?.(

@@ -504,6 +504,27 @@ export function useNoteSaveEngine({
     [readOnly, editorNoteIdRef, lifecycleApiRef, sourceModeRef],
   );
 
+  const isPureReserialization = useCallback((targetNoteId: string, raw: string, markdown: string): boolean => {
+    // An undo can look exactly like a clean reserialization. It must still
+    // replace a write already in the queue or an unconfirmed restore.
+    if (unconfirmedRestoreRef.current === targetNoteId ||
+        activeSavePayloadRef.current?.noteId === targetNoteId ||
+        pendingSaveQueueRef.current.some(payload => payload.noteId === targetNoteId)) return false;
+    // Crepe appends a terminal paragraph on focus, even before the normalizer
+    // is ready. Match the dirty/close checks, but never normalize source edits.
+    if (raw && normalizeComparableNoteMarkdown(raw) === normalizeComparableNoteMarkdown(markdown)) return true;
+    const api = lifecycleApiRef.current;
+    if (!api?.normalizeMarkdown || !raw) return false;
+    let cached = normalizedBaselineRef.current;
+    if (!cached || cached.noteId !== targetNoteId || cached.raw !== raw) {
+      let normalized: string | null = null;
+      try { normalized = api.normalizeMarkdown(raw); } catch { normalized = null; }
+      cached = { noteId: targetNoteId, raw, normalized };
+      normalizedBaselineRef.current = cached;
+    }
+    return cached.normalized !== null && cached.normalized === markdown;
+  }, [lifecycleApiRef]);
+
   const flushNoteDraft = useCallback(
     (targetNoteId?: string | null) => {
       const resolvedNoteId = targetNoteId ?? noteIdRef.current;
@@ -535,6 +556,13 @@ export function useNoteSaveEngine({
           return Promise.reject(readError);
         }
         draft = readResult.markdown;
+        // Closing a tab can read the mounted editor before its first onChange.
+        // Keep a legacy note byte-for-byte when the editor only normalized it.
+        const saved = lastSavedMapRef.current.get(resolvedNoteId) ?? '';
+        if (draft !== saved && isPureReserialization(resolvedNoteId, saved, draft)) {
+          draft = saved;
+          if (noteIdRef.current === resolvedNoteId) contentRef.current = saved;
+        }
       } else {
         draft = draftByNoteRef.current.get(resolvedNoteId);
       }
@@ -572,7 +600,7 @@ export function useNoteSaveEngine({
         },
       );
     },
-    [cancelDebounce, queueSave, flushInlineCardSync, lifecycleApiRef, editorNoteIdRef, sourceModeRef],
+    [cancelDebounce, queueSave, flushInlineCardSync, isPureReserialization, lifecycleApiRef, editorNoteIdRef, sourceModeRef],
   );
 
   const flushNoteDraftRef = useRef(flushNoteDraft);
@@ -676,22 +704,6 @@ export function useNoteSaveEngine({
           ? 'unsaved'
           : 'saved';
 
-  const isPureReserialization = useCallback((targetNoteId: string, raw: string, markdown: string): boolean => {
-    // Crepe appends a terminal paragraph on focus, even before the normalizer
-    // is ready. Match the dirty/close checks, but never normalize source edits.
-    if (raw && normalizeComparableNoteMarkdown(raw) === normalizeComparableNoteMarkdown(markdown)) return true;
-    const api = lifecycleApiRef.current;
-    if (!api?.normalizeMarkdown || !raw) return false;
-    let cached = normalizedBaselineRef.current;
-    if (!cached || cached.noteId !== targetNoteId || cached.raw !== raw) {
-      let normalized: string | null = null;
-      try { normalized = api.normalizeMarkdown(raw); } catch { normalized = null; }
-      cached = { noteId: targetNoteId, raw, normalized };
-      normalizedBaselineRef.current = cached;
-    }
-    return cached.normalized !== null && cached.normalized === markdown;
-  }, [lifecycleApiRef]);
-
   const handleChange = useCallback(
     (markdown: string) => {
       if (isUnmountedRef.current || (noteId ?? null) !== currentRenderedNoteRef.current) return;
@@ -699,11 +711,22 @@ export function useNoteSaveEngine({
       projectedMarkdownRef.current = null;
       if (effectiveReadOnly) return;
       unsavedDocChangeRef.current = false;
+      const lastSavedSnapshot = noteId ? lastSavedMapRef.current.get(noteId) ?? '' : '';
+      if (noteId && !sourceModeRef?.current && markdown !== lastSavedSnapshot &&
+          isPureReserialization(noteId, lastSavedSnapshot, markdown)) {
+        // Source mode reads the stored spelling, including legacy trailing breaks.
+        cancelDebounce();
+        clearCheckpoint(noteId);
+        contentRef.current = lastSavedSnapshot;
+        draftByNoteRef.current.set(noteId, lastSavedSnapshot);
+        setIsDirty(false);
+        return;
+      }
       if (programmaticUpdateRef.current) {
         contentRef.current = markdown;
         if (noteId) {
           draftByNoteRef.current.set(noteId, markdown);
-          setIsDirty(markdown !== (lastSavedMapRef.current.get(noteId) ?? ''));
+          setIsDirty(markdown !== lastSavedSnapshot);
         }
         const full = fullMarkdownForReporting(lifecycleApiRef.current, markdown, Boolean(sourceModeRef?.current));
         onCharCountChange(full === undefined ? undefined : countNoteChars(full));
@@ -712,20 +735,6 @@ export function useNoteSaveEngine({
       contentRef.current = markdown;
       if (noteId) {
         draftByNoteRef.current.set(noteId, markdown);
-        const lastSavedSnapshot = lastSavedMapRef.current.get(noteId) ?? '';
-        // 打开即改写防护：编辑器把磁盘原文重新序列化不算用户修改（源码模式下为字面编辑，不适用）。
-        // An undo can look exactly like a clean reserialization. Cancel the
-        // superseded debounce, but let it undo a write already in the queue.
-        if (!sourceModeRef?.current && markdown !== lastSavedSnapshot && unconfirmedRestoreRef.current !== noteId &&
-            activeSavePayloadRef.current?.noteId !== noteId &&
-            !pendingSaveQueueRef.current.some(payload => payload.noteId === noteId) &&
-            isPureReserialization(noteId, lastSavedSnapshot, markdown)) {
-          cancelDebounce();
-          clearCheckpoint(noteId);
-          lastSavedMapRef.current.set(noteId, markdown);
-          setIsDirty(false);
-          return;
-        }
         setIsDirty(markdown !== lastSavedSnapshot);
       }
       if (sourceModeRef?.current) {
@@ -1008,7 +1017,9 @@ export function useNoteSaveEngine({
           const liveNoteId = editorNoteIdRef.current;
           if (!hasPending && !sourceModeRef?.current && liveNoteId && liveApi?.getCrepe()) {
             const readResult = readCrepeMarkdownSafe(liveApi);
-            hasPending = !readResult.ok || readResult.markdown !== (lastSavedMapRef.current.get(liveNoteId) ?? '');
+            const saved = lastSavedMapRef.current.get(liveNoteId) ?? '';
+            hasPending = !readResult.ok || (readResult.markdown !== saved &&
+              !isPureReserialization(liveNoteId, saved, readResult.markdown));
           }
           if (!hasPending) {
             for (const [id, draft] of draftByNoteRef.current) {
@@ -1024,7 +1035,7 @@ export function useNoteSaveEngine({
         },
       },
     ],
-    [lifecycleApiRef, editorNoteIdRef, sourceModeRef],
+    [lifecycleApiRef, editorNoteIdRef, sourceModeRef, isPureReserialization],
   );
 
   const isCurrentNoteDirty = useCallback(() => {

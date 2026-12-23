@@ -127,6 +127,17 @@ describe('shared session list', () => {
     });
   });
 
+  it('refetches when another device archived a session while nobody was listening', async () => {
+    respond([session('archived-elsewhere')]);
+    const release = retain();
+    await api.useSessionListStore.getState().ensureLoaded();
+    release();
+    respond([]);
+    retain();
+    await api.useSessionListStore.getState().ensureLoaded();
+    expect(api.useSessionListStore.getState().sessions).toEqual([]);
+  });
+
   it('refreshes a pending mutation on a quick unmount and remount', async () => {
     respond([session('archived-later')]);
     const release = retain();

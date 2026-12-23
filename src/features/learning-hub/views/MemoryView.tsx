@@ -116,6 +116,7 @@ import { folderApi } from '@/dstu';
 import type { FolderTreeNode as DstuFolderTreeNode } from '@/dstu/types/folder';
 import type { ResourceListItem } from '../types';
 import { registerMemoryDomainRefresh } from './memoryDomainRefresh';
+import { registerDomainListener } from '@/features/workbench';
 import { isComposingKeyEvent } from '@/utils/isComposingKeyEvent';
 import {
   isInternalMemoryVfsName,
@@ -238,6 +239,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
 
   // ========== 状态 ==========
   const [config, setConfig] = useState<MemoryConfig | null>(null);
+  const [memoryRevision, setMemoryRevision] = useState(0);
   const [memories, setMemories] = useState<MemoryListItem[]>([]);
   const [nextMemoryOffset, setNextMemoryOffset] = useState<number | null>(null);
   const [searchResults, setSearchResults] = useState<MemorySearchResult[]>([]);
@@ -509,6 +511,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   useEffect(() => () => {
     rootEpochRef.current++;
     configReqIdRef.current++;
+    profileReqIdRef.current++;
     listReqIdRef.current++;
     treeReqIdRef.current++;
     searchReqIdRef.current++;
@@ -556,6 +559,9 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     treeReqIdRef.current++;
     expandReqIdRef.current++;
     loadedPages.current = 1;
+    profileReqIdRef.current++;
+    setProfileSections([]);
+    setProfileError(null);
     setLoadError(null);
     setLoadMoreFailed(false);
     setIsListLoading(Boolean(nextRootId));
@@ -737,13 +743,29 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     }
   }, [t]);
 
-  useEffect(() => registerMemoryDomainRefresh(() => {
+  const refreshMemory = useCallback(() => {
+    setMemoryRevision(revision => revision + 1);
     void loadMemories();
     if (isMutating) return;
     refreshSearch();
     const id = expandedIdRef.current;
     if (id && id !== editingMemoryId) void loadDetails(id);
-  }, refreshTreeIfVisible), [loadMemories, refreshTreeIfVisible, refreshSearch, isMutating, editingMemoryId, loadDetails]);
+  }, [loadMemories, refreshSearch, isMutating, editingMemoryId, loadDetails]);
+
+  useEffect(() => registerMemoryDomainRefresh(refreshMemory, refreshTreeIfVisible, loadConfig),
+    [refreshMemory, refreshTreeIfVisible, loadConfig]);
+
+  // The Notes editor saves titles and bodies through DSTU, bypassing memory writes.
+  useEffect(() => {
+    const ids = new Set(memories.map(memory => memory.id));
+    for (const hit of searchResults) ids.add(hit.noteId);
+    if (!ids.size) return;
+    return registerDomainListener('dstu:change', ({ entityIds }) => {
+      if (!entityIds?.some(id => ids.has(id))) return;
+      refreshMemory();
+      refreshTreeIfVisible();
+    });
+  }, [memories, searchResults, refreshMemory, refreshTreeIfVisible]);
 
   const handleToggleExpand = useCallback((noteId: string) => {
     setLocateId(null);
@@ -1266,8 +1288,6 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
   const loadProfile = useCallback(async () => {
     const reqId = ++profileReqIdRef.current;
     setIsLoadingProfile(true);
-    setShowProfile(true);
-    setShowAuditLog(false);
     setProfileError(null);
     try {
       const sections = await getMemoryProfile();
@@ -1285,13 +1305,14 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     }
   }, [t]);
 
-  const handleToggleProfile = useCallback(async () => {
-    if (showProfile) {
-      setShowProfile(false);
-      return;
-    }
-    await loadProfile();
-  }, [showProfile, loadProfile]);
+  useEffect(() => {
+    if (showProfile && config?.memoryRootFolderId) void loadProfile();
+  }, [showProfile, config?.memoryRootFolderId, memoryRevision, loadProfile]);
+
+  const handleToggleProfile = useCallback(() => {
+    setShowAuditLog(false);
+    setShowProfile(previous => !previous);
+  }, []);
 
   // ========== 审计日志 ==========
   // ★ 显式传 offset + 请求序号，消除“offset effect 链”带来的重复追加与筛选竞态
@@ -1343,7 +1364,11 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     loadAuditLogs(auditLogs.length);
   }, [loadAuditLogs, auditLogs.length]);
 
-  useRefreshOnReturn(() => { if (showAuditLog && !isLoadingAuditLog) void loadAuditLogs(0); });
+  useRefreshOnReturn(() => {
+    void loadConfig();
+    setMemoryRevision(revision => revision + 1);
+    if (showAuditLog && !isLoadingAuditLog) void loadAuditLogs(0);
+  });
 
   // 筛选变更时重新加载第一页（面板打开时）
   const isFirstAuditFilterRender = useRef(true);
@@ -1549,7 +1574,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
     return (
       <div className={cn('flex h-full flex-col overflow-y-auto', className)}>
         <div className="mx-auto w-full max-w-[54rem] px-3 pt-2">
-          <MemoryKernelPanel refreshSignal={0} />
+          <MemoryKernelPanel refreshSignal={memoryRevision} privacyMode={config.privacyMode} />
         </div>
         <div className="flex flex-1 flex-col items-center justify-center p-6">
         <Brain size={28} className="text-muted-foreground/50 mb-3" aria-hidden="true" />
@@ -2303,7 +2328,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
           </AnimatePresence>
 
           {/* 学习偏好与目标折叠栏（空态自动收起为单行摘要，有自定义规则或目标时平铺展示） */}
-          <MemoryKernelPanel refreshSignal={memories.length} />
+          <MemoryKernelPanel key={config.memoryRootFolderId} refreshSignal={memoryRevision} privacyMode={config.privacyMode} />
 
           {/* 画像汇总 */}
           <AnimatePresence initial={false}>
@@ -2331,6 +2356,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ className, onOpenApp }) 
                     </div>
                   ) : (
                     <div className="px-3 py-2.5 space-y-2.5">
+                      <p className="text-xs text-muted-foreground">{t('memory.profile_source')}</p>
                       {profileSections.map((section) => (
                         <div key={section.category}>
                           <div className="text-xs font-medium text-foreground/75 mb-1">

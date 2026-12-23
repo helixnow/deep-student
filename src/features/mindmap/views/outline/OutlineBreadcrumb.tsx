@@ -22,20 +22,26 @@ export interface OutlineBreadcrumbProps {
 const OutlineBreadcrumbImpl: React.FC<OutlineBreadcrumbProps> = ({ path, onNavigate }) => {
   const { t } = useTranslation('mindmap');
   const prefersReducedMotion = useReducedMotion();
+  const trail = React.useRef<HTMLDivElement>(null);
+  const currentId = path.at(-1)?.id;
+  React.useLayoutEffect(() => {
+    if (trail.current) trail.current.scrollLeft = trail.current.scrollWidth;
+  }, [currentId]);
   if (path.length <= 1) return null;
 
   const transition = prefersReducedMotion ? transitionInstant : tweenFast;
 
   return (
     <div
-      className="outline-breadcrumb scrollbar-none flex items-center gap-0.5 px-4 py-2 text-sm text-[var(--mm-text-secondary)] select-none sticky top-0 bg-[var(--mm-bg)] z-10 overflow-x-auto overscroll-x-contain"
+      className="outline-breadcrumb flex min-w-0 items-center gap-0.5 px-4 py-2 text-sm text-[var(--mm-text-secondary)] select-none sticky top-0 bg-[var(--mm-bg)] z-10"
     >
       <Tooltip>
         <TooltipTrigger asChild>
           <DsButton
             variant="ghost"
+            size="icon"
             onClick={() => onNavigate(null)}
-            className="flex items-center gap-1 px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] transition-colors"
+            className="rounded hover:bg-[var(--mm-bg-hover)] transition-colors"
             aria-label={t('outline.exitFocusMode')}
           >
             <House size={14} />
@@ -45,42 +51,44 @@ const OutlineBreadcrumbImpl: React.FC<OutlineBreadcrumbProps> = ({ path, onNavig
           {t('outlineV2.breadcrumbHome', { defaultValue: '返回完整大纲' })}
         </TooltipContent>
       </Tooltip>
-      <AnimatePresence initial={false}>
-        {path.map((node, index) => {
-          const isCurrent = index === path.length - 1;
-          return (
-            <motion.span
-              key={node.id}
-              className="flex items-center gap-0.5 min-w-0"
-              initial={prefersReducedMotion ? false : { opacity: 0, x: -6 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={prefersReducedMotion ? undefined : { opacity: 0, x: 6 }}
-              transition={transition}
-            >
-              <CaretRight
-                size={11}
-                weight="bold"
-                className="text-[var(--mm-text-muted)] flex-shrink-0 opacity-70"
-                aria-hidden="true"
-              />
-              <DsButton
-                variant="ghost"
-                onClick={() => {
-                  if (!isCurrent) onNavigate(node.id);
-                }}
-                aria-current={isCurrent ? 'page' : undefined}
-                className={cn(
-                  'px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] transition-colors truncate max-w-[120px]',
-                  isCurrent ? 'text-[var(--mm-text)] font-medium' : '',
-                )}
-                title={node.text || t('outline.untitled')}
+      <div ref={trail} className="scrollbar-none flex min-w-0 items-center gap-0.5 overflow-x-auto overscroll-x-contain">
+        <AnimatePresence initial={false}>
+          {path.map((node, index) => {
+            const isCurrent = index === path.length - 1;
+            return (
+              <motion.span
+                key={node.id}
+                className="flex shrink-0 items-center gap-0.5"
+                initial={prefersReducedMotion ? false : { opacity: 0, x: -6 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={prefersReducedMotion ? undefined : { opacity: 0, x: 6 }}
+                transition={transition}
               >
-                {node.text || t('outline.untitled')}
-              </DsButton>
-            </motion.span>
-          );
-        })}
-      </AnimatePresence>
+                <CaretRight
+                  size={11}
+                  weight="bold"
+                  className="text-[var(--mm-text-muted)] flex-shrink-0 opacity-70"
+                  aria-hidden="true"
+                />
+                <DsButton
+                  variant="ghost"
+                  onClick={() => {
+                    if (!isCurrent) onNavigate(node.id);
+                  }}
+                  aria-current={isCurrent ? 'page' : undefined}
+                  className={cn(
+                    'px-1 py-0.5 rounded hover:bg-[var(--mm-bg-hover)] transition-colors max-w-[120px]',
+                    isCurrent ? 'text-[var(--mm-text)] font-medium' : '',
+                  )}
+                  title={node.text || t('outline.untitled')}
+                >
+                  <span className="truncate">{node.text || t('outline.untitled')}</span>
+                </DsButton>
+              </motion.span>
+            );
+          })}
+        </AnimatePresence>
+      </div>
     </div>
   );
 };
