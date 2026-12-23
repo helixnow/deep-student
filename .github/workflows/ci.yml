@@ -82,8 +82,27 @@ jobs:
       - name: Typecheck host when the reusable host suite is skipped
         if: matrix.task == 'typecheck' && needs.changes.outputs.mode == 'release-only'
         run: npm run typecheck:host
-      - if: matrix.task == 'lint'
-        run: npm run lint && npm run licenses:check && npm run check:frontend-layers && npm run check:lint-ratchet
+      - name: Check license compliance
+        if: matrix.task == 'lint'
+        run: npm run licenses:check
+      - name: Check frontend layers
+        if: matrix.task == 'lint'
+        run: npm run check:frontend-layers
+      - name: Run ESLint and check warning baseline
+        if: matrix.task == 'lint'
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/eslint-report.json"
+          lint_status=0
+          npm run lint -- --format json --output-file "$report" || lint_status=$?
+          if (( lint_status > 1 )); then exit "$lint_status"; fi
+          if [[ ! -s "$report" ]]; then
+            echo "::error::ESLint did not produce a report at $report"
+            exit 2
+          fi
+          # The ratchet also prints file, line, rule and message for ESLint errors.
+          npm run check:lint-ratchet -- "$report" || exit $?
+          exit "$lint_status"
       - name: Build production bundle
         if: matrix.task == 'build'
         env:
