@@ -13,6 +13,7 @@ describe('Sprint source links', () => {
     'note/', 'note//n', 'note/n/extra', 'note/n/', 'note/n#fragment', 'note/%20n', 'note/n%20',
     'note/.', 'note/%2E%2e', 'note/..%2Fn', 'note/n%2Fother', 'note/n%5Cother', 'note/n\\other',
     'note/%E0%A4', 'note/n?block=%zz', 'note/n?heading=%E0%A4', 'note/n?label=a&label=b',
+    'note/n??alias=other&blockId=b', 'note/n?alias=other&?alias=other', 'pdf/book??page=2', 'note/n??',
   ])('rejects malformed links even inside a usable envelope (%s)', path => {
     const anchorUri = 'ds-anchor://v1/' + path;
     expect(normalizeSprintAnchorInput(anchorUri)).toBeNull();
@@ -64,5 +65,15 @@ describe('Sprint source links', () => {
       { kind: 'pdf', resourceId: 'book', page: 2 },
       { kind: 'media', resourceId: 'm', startMs: 8 },
     ]);
+  });
+
+  it('rejects reversed structured media ranges and invalid structured pages before sanitization', () => {
+    expect(normalizeSprintAnchorInput({ kind: 'media', resourceId: 'm1', startMs: 2200, endMs: 1000 })).toBeNull();
+    expect(normalizeSprintAnchorInput({ kind: 'media', resourceId: 'm1', startMs: -1, endMs: 500 })).toBeNull();
+    expect(normalizeSprintAnchorInput({ kind: 'pdf', resourceId: 'book', page: 0 })).toBeNull();
+    expect(normalizeSprintAnchorInput({
+      kind: 'media', resourceId: 'm1', startMs: 2200, endMs: 1000,
+      anchorUri: 'ds-anchor://v1/media/m1?t=2200',
+    })?.semanticAnchor).toEqual({ kind: 'media', resourceId: 'm1', startMs: 2200 });
   });
 });

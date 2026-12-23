@@ -1060,4 +1060,92 @@ describe('UnifiedDailySprintPlayer', () => {
       defaultDeckIdOverride: null,
     });
   });
+
+  it('discards volatile pending settlement on forced exit after a lost host reply', async () => {
+    const plan = buildPlanFixture();
+    let settleCalls = 0;
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        if (payload?.method === 'rateFsrsCard') return { ok: true };
+        if (payload?.method === 'settleSprintSession') {
+          settleCalls += 1;
+          throw new Error('network lost');
+        }
+        return null;
+      },
+    });
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    const onClose = vi.fn();
+    const { unmount } = render(
+      <UnifiedDailySprintPlayer
+        spaceId="space_calc"
+        initialPlan={plan}
+        usePortal={false}
+        onClose={onClose}
+      />,
+    );
+    try {
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-reveal-button')); });
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-rate-3')); });
+      // Exit early -> quota fails, removal succeeds -> submits settlement, host reply lost -> error phase
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-player-exit')); });
+      await screen.findByText(/网络|失败|network lost/i);
+      expect(settleCalls).toBe(1);
+      expect(isSprintCheckpointVolatile('space_calc')).toBe(true);
+
+      // Click close on error screen -> confirm "仍然退出" -> clears volatile marker
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-player-exit')); });
+      const confirmBtn = await screen.findByRole('button', { name: /仍然退出|Exit anyway/i });
+      await act(async () => { fireEvent.click(confirmBtn); });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(isSprintCheckpointVolatile('space_calc')).toBe(false);
+    } finally {
+      unmount();
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it('restores modal focus inside the dialog when successful retry removes the focused retry button', async () => {
+    const plan = buildPlanFixture();
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        if (payload?.method === 'rateFsrsCard') return { ok: true };
+        return null;
+      },
+    });
+    let failWrites = true;
+    const origSetItem = localStorage.setItem.bind(localStorage);
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation((k: string, v: string) => {
+      if (failWrites) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      return origSetItem(k, v);
+    });
+    render(
+      <div>
+        <button type="button" data-testid="outside-bg-btn">Outside</button>
+        <UnifiedDailySprintPlayer
+          spaceId="space_calc"
+          initialPlan={plan}
+          usePortal={false}
+          onClose={vi.fn()}
+        />
+      </div>,
+    );
+    try {
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-reveal-button')); });
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-rate-3')); });
+      const retryBtn = await screen.findByTestId('sprint-retry-save');
+      retryBtn.focus();
+      expect(document.activeElement).toBe(retryBtn);
+
+      failWrites = false;
+      await act(async () => { fireEvent.click(retryBtn); });
+      await waitFor(() => expect(screen.queryByTestId('sprint-retry-save')).toBeNull());
+      const dialog = screen.getByTestId('unified-daily-sprint-player');
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
 });

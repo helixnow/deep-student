@@ -78,10 +78,12 @@ const legacyAnchorKeys = new Map([
 ]);
 
 function validResourceId(id: string): boolean {
-  return !!id && id === id.trim() && id !== '.' && !id.includes('..') && !/[\\/\x00-\x1f\x7f]/.test(id);
+  return !!id && id === id.trim() && id !== '.' && !id.includes('..') && !/[\\/]|\p{Cc}/u.test(id);
 }
 
 function anchorParams(query: string): URLSearchParams | null {
+  // Reject leading `?` (`??...`) so URLSearchParams cannot silently strip it.
+  if (query.startsWith('?')) return null;
   // URLSearchParams silently replaces malformed UTF-8 and keeps duplicate keys.
   try {
     decodeURIComponent(query);
@@ -90,6 +92,7 @@ function anchorParams(query: string): URLSearchParams | null {
   }
   const params = new URLSearchParams();
   for (const [key, value] of new URLSearchParams(query)) {
+    if (key.startsWith('?')) return null;
     const name = legacyAnchorKeys.get(key) ?? key;
     if (params.has(name) && params.get(name) !== value) return null;
     params.set(name, value);
@@ -155,11 +158,31 @@ export function normalizeSprintAnchorInput(
     // The envelope may omit exact locations (PDF crops, media ranges, note blocks).
     // Keep its title and excerpt, but use the link as the authoritative destination.
     if (resolved.kind !== kind || resolved.resourceId !== resourceId) return resolved;
-    const target = sanitizeSemanticAnchor({ ...raw, ...resolved.semanticAnchor }) ?? resolved.semanticAnchor;
+    const mergedLabel = resolved.semanticAnchor.label ?? nullableTrimmed(raw.label) ?? undefined;
+    const mergedQuote = ('quote' in resolved.semanticAnchor ? resolved.semanticAnchor.quote : undefined)
+      ?? nullableTrimmed(raw.quote) ?? undefined;
+    const target = sanitizeSemanticAnchor({
+      ...resolved.semanticAnchor,
+      ...(mergedLabel ? { label: mergedLabel } : {}),
+      ...(mergedQuote ? { quote: mergedQuote } : {}),
+    }) ?? resolved.semanticAnchor;
     return {
       ...resolvedFromSemanticAnchor(target, resolved.canonicalUri),
       quote: resolved.quote ?? nullableTrimmed(raw.quote),
     };
+  }
+
+  if (kind === 'media') {
+    const startMs = raw.startMs == null ? 0 : raw.startMs;
+    if (typeof startMs !== 'number' || !Number.isSafeInteger(startMs) || startMs < 0) {
+      return null;
+    }
+    if (raw.endMs != null && (typeof raw.endMs !== 'number' || !Number.isSafeInteger(raw.endMs) || raw.endMs < startMs)) {
+      return null;
+    }
+  }
+  if (kind === 'pdf' && raw.page != null && (typeof raw.page !== 'number' || !Number.isSafeInteger(raw.page) || raw.page < 1)) {
+    return null;
   }
 
   const semantic = sanitizeSemanticAnchor({

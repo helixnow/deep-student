@@ -447,4 +447,75 @@ describe('Sprint SQL against migration schemas', () => {
       SELECT 'state_' || id, id, 0, '2026-01-01', '2026-01-01' FROM anki_cards WHERE id != 'base';`);
     expect([...repo.iterateActiveFsrsSprintRows(db)]).toHaveLength(2502);
   });
+
+  it('strips unverified secondary alias query params and structured aliasResourceId while keeping valid VFS aliases', async () => {
+    const { db, vfs, storage } = setup();
+    seedSources(vfs);
+    vfs.exec(`INSERT INTO resources (id, hash, type, created_at, updated_at) VALUES
+        ('r_note_b', 'note_b', 'note', 0, 0),
+        ('r_dead_pdf', 'dead_pdf', 'file', 0, 0);
+      UPDATE resources SET deleted_at = 1 WHERE id = 'r_dead_pdf';
+      INSERT INTO notes (id, resource_id, title, created_at, updated_at) VALUES ('note_b', 'r_note_b', 'Secret B', 0, 0);
+      INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, status, deleted_at, created_at, updated_at) VALUES
+        ('dead_pdf', 'r_dead_pdf', 'dead_pdf', 'Dead.pdf', 1, 'pdf', 'application/pdf', 'deleted', 1, 0, 0);`);
+    seedCard(db, 'c_cross', 'note_1');
+    db.run(`UPDATE anki_cards SET extra_fields_json = ?1 WHERE id = 'c_cross'`, [JSON.stringify({
+      _source_anchor: 'ds-anchor://v1/note/note_1?block=b1&alias=note_b',
+      SourceAnchors: JSON.stringify([
+        { kind: 'note', resourceId: 'note_1', aliasResourceId: 'note_b' },
+        { kind: 'note', resourceId: 'note_1', aliasResourceId: 'r_note' },
+        'ds-anchor://v1/note/note_1??alias=note_b&blockId=b',
+        'ds-anchor://v1/note/note_1?alias=note_b&?alias=note_b',
+        'ds-anchor://v1/pdf/book??alias=dead_pdf&page=2',
+        'ds-anchor://v1/pdf/book?page=3&alias=dead_pdf',
+        'ds-anchor://v1/pdf/book?page=4&alias=r_book',
+      ]),
+    })]);
+    const host = await createTestHost({ plugins: [review], provide: { storage } });
+    hosts.push(host);
+    const service = new DailySprintService(host.ctx);
+    const plan = await service.buildDailySprintPlan({ spaceId: null, sprintBudgetMinutesOverride: 5, enableAiVariants: false });
+    const card = plan.items.find(item => item.kind === 'fsrs_card' && item.ankiCardId === 'c_cross');
+    expect(card?.kind).toBe('fsrs_card');
+    if (card?.kind === 'fsrs_card') {
+      expect(card.sourceAnchor?.anchorUri).toBe('ds-anchor://v1/note/note_1?block=b1');
+      expect(card.fields._source_anchor).toBe('ds-anchor://v1/note/note_1?block=b1');
+      const extras = JSON.parse(card.fields.SourceAnchors!) as unknown[];
+      expect(extras).toEqual([
+        { kind: 'note', resourceId: 'note_1' },
+        { kind: 'note', resourceId: 'note_1', aliasResourceId: 'r_note' },
+        'ds-anchor://v1/pdf/book?page=3',
+        'ds-anchor://v1/pdf/book?page=4&alias=r_book',
+      ]);
+    }
+  });
+
+  it('keeps rebuilt URIs within the 2048-byte limit when stripping an invalid alias from a near-limit PDF link', async () => {
+    const { db, vfs, storage } = setup();
+    seedSources(vfs);
+    vfs.exec(`INSERT INTO resources (id, hash, type, deleted_at, created_at, updated_at) VALUES ('r_dead2', 'd2', 'file', 1, 0, 0);
+      INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, status, deleted_at, created_at, updated_at)
+        VALUES ('dead_pdf', 'r_dead2', 'd2', 'Dead.pdf', 1, 'pdf', 'application/pdf', 'deleted', 1, 0, 0);`);
+    // Build a near-2048-byte URI matching serializeSemanticAnchor (raw rect commas + encodeURIComponent Chinese quote + punctuation).
+    const longQuote = encodeURIComponent("定理(1)!'*:" + '中'.repeat(210));
+    const nearLimitUri = `ds-anchor://v1/pdf/book?page=4&rect=0.1,0.2,0.3,0.4&quote=${longQuote}&alias=dead_pdf`;
+    expect(Buffer.byteLength(nearLimitUri, 'utf8')).toBeLessThanOrEqual(2048);
+    expect(Buffer.byteLength(nearLimitUri, 'utf8')).toBeGreaterThan(1950);
+    seedCard(db, 'c_budget', 'book');
+    db.run(`UPDATE anki_cards SET extra_fields_json = ?1 WHERE id = 'c_budget'`, [JSON.stringify({
+      _source_anchor: nearLimitUri,
+    })]);
+    const host = await createTestHost({ plugins: [review], provide: { storage } });
+    hosts.push(host);
+    const service = new DailySprintService(host.ctx);
+    const plan = await service.buildDailySprintPlan({ spaceId: null, sprintBudgetMinutesOverride: 5, enableAiVariants: false });
+    const card = plan.items.find(item => item.kind === 'fsrs_card' && item.ankiCardId === 'c_budget');
+    expect(card?.kind).toBe('fsrs_card');
+    if (card?.kind === 'fsrs_card') {
+      const rebuilt = card.sourceAnchor?.anchorUri ?? '';
+      expect(rebuilt).toContain('ds-anchor://v1/pdf/book?page=4&rect=0.1,0.2,0.3,0.4&quote=');
+      expect(rebuilt).not.toContain('alias=');
+      expect(Buffer.byteLength(rebuilt, 'utf8')).toBeLessThanOrEqual(2048);
+    }
+  });
 });

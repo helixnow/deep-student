@@ -278,14 +278,14 @@ export class AnchorRegistry implements UiAnchorsHandle {
       try {
         let entry: RegisteredHandlerEntry | null;
         while (!waiter.signal?.aborted && (entry = this.findBestHandler(waiter.anchor, attempted, waiter.targetScopeId))) {
-          // A scan alone is not a claim. Stop the cold open only once a viewer matches.
-          waiter.openAbort?.abort();
           attempted.add(entry.seq);
           try {
             const ok = await this.revealWithHandler(
               entry, waiter.anchor, waiter.pulse, waiter.signal, waiter.targetScopeId, waiter.callerSignal,
             );
             if (ok && entry.active && !waiter.signal?.aborted) {
+              // Abort in-flight cold open only once a viewer has actually succeeded;
+              // a declined claim must leave fallback navigation intact.
               waiter.settle({ claimed: true, revealed: true });
               return;
             }

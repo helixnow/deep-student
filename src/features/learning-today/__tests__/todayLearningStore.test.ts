@@ -331,4 +331,22 @@ describe('todayLearningStore', () => {
       unsubscribe();
     }
   });
+
+  it('promotes a same-turn queued partial batch to a full refresh when ensureTodayLearning is requested', async () => {
+    loadTodayLearning.mockReset()
+      .mockResolvedValueOnce({ cards: 1, mistakes: 0, notes: 1, dueNotes: [{ id: 'n1', name: 'N1', reviewDate: '2026-01-01' }] })
+      .mockResolvedValueOnce({ cards: 0, mistakes: 0, notes: 0, dueNotes: [] });
+    const unsubscribe = subscribeTodayLearning(() => {});
+    try {
+      await ensureTodayLearning();
+      // Same-turn card notification queues a partial batch before the microtask drains.
+      void refreshTodayLearning(['cards']);
+      await ensureTodayLearning();
+      expect(loadTodayLearning).toHaveBeenCalledTimes(2);
+      expect(loadTodayLearning.mock.calls[1]?.[2]).toBe(false);
+      expect(getTodayLearningSnapshot().notes).toBe(0);
+    } finally {
+      unsubscribe();
+    }
+  });
 });

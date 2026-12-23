@@ -324,10 +324,12 @@ describe('AnchorRegistry routing, Cordis fiber disposal, and backlink edges', ()
       },
     });
     await Promise.resolve();
-    expect(opener.aborted).toBe(true);
+    // Keep the opener alive while reveal() is still pending so a declined claim can fall back.
+    expect(opener.aborted).toBe(false);
     expect(viewer.aborted).toBe(false);
     finish(true);
     expect(await result).toMatchObject({ ok: true, outcome: 'opened-and-revealed' });
+    expect(opener.aborted).toBe(true);
     expect(viewer.aborted).toBe(false);
     caller.abort();
     expect(viewer.aborted).toBe(true);

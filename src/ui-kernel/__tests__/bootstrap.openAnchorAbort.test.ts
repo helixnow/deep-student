@@ -101,3 +101,44 @@ it('lets an independently mounted viewer finish without duplicate navigation aft
   expect(reveal).toHaveBeenCalledTimes(1);
   await host.finish();
 });
+
+it('keeps fallback cold-open alive when an early matching handler declines and unregisters', async () => {
+  const started = gate();
+  const resume = gate();
+  vi.doMock('../../shared/workbenchHost', async () => {
+    started.release();
+    await resume.promise;
+    return { isWorkbenchHostEnabled: () => true, launchWorkbenchApp: vi.fn() };
+  });
+  const { getAppKernel } = await import('../bootstrap');
+  const kernel = getAppKernel();
+  const windowEvents = vi.spyOn(window, 'dispatchEvent');
+  try {
+    const resultPromise = kernel.anchors.reveal(note);
+    await started.promise;
+    const disposeDeclining = kernel.anchors.registerAnchorRevealHandler('note', {
+      canHandle: () => 'exact-mounted',
+      reveal: () => {
+        disposeDeclining();
+        return false;
+      },
+    });
+    // Let the declining handler attempt and fail before releasing the cold-open import.
+    await new Promise(resolve => setTimeout(resolve, 40));
+    resume.release();
+    await vi.dynamicImportSettled();
+    // Once fallback opens, a newly mounted viewer should claim and reveal.
+    kernel.anchors.registerAnchorRevealHandler('note', {
+      canHandle: () => 'exact-focused',
+      reveal: () => true,
+    });
+    expect(await resultPromise).toMatchObject({ ok: true, outcome: 'opened-and-revealed' });
+    const opened = windowEvents.mock.calls
+      .map(([event]) => event)
+      .filter((event): event is CustomEvent<{ noteId?: string }> => event.type === 'DSTU_OPEN_NOTE')
+      .map(event => event.detail?.noteId ?? '');
+    expect(opened).toEqual(['note']);
+  } finally {
+    await kernel.dispose();
+  }
+});

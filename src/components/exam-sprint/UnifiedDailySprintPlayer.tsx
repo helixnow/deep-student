@@ -428,11 +428,12 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
   const modalActive = !splitDocked && !confirmExit;
   // Focus the dialog itself so Space reveals the card instead of activating Exit.
   const dialogRef = useFocusTrap(modalActive, { initialFocus: false });
+  const hasCheckpointWarning = checkpointFailure !== null;
   useEffect(() => {
     if (modalActive && !dialogRef.current?.contains(document.activeElement)) {
       dialogRef.current?.focus({ preventScroll: true });
     }
-  }, [dialogRef, modalActive, phase.kind]);
+  }, [dialogRef, modalActive, phase.kind, hasCheckpointWarning]);
   const [dockReason, setDockReason] = useState<'source' | 'ai-pending' | 'ai-failed' | 'ai'>('source');
   const pendingAiRef = useRef<AbortController | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -1313,8 +1314,14 @@ export const UnifiedDailySprintPlayer: React.FC<UnifiedDailySprintPlayerProps> =
       description={warning}
       confirmText={t('examSprint.player.exitAnyway')}
       onConfirm={() => {
-        if (phase.kind === 'blocked') {
-          discardVolatileCheckpoint(checkpointScopeKey, phase.attempt.input.plan.planSessionId);
+        const planId =
+          phase.kind === 'blocked' ? phase.attempt.input.plan.planSessionId
+          : phase.kind === 'error' ? phase.settlementRetry?.input.plan.planSessionId
+          : phase.kind === 'active' ? phase.plan.planSessionId
+          : checkpointFailure?.kind === 'save' ? checkpointFailure.input.plan.planSessionId
+          : undefined;
+        if (planId) {
+          discardVolatileCheckpoint(checkpointScopeKey, planId);
         }
         onClose();
       }}

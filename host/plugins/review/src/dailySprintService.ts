@@ -241,7 +241,51 @@ function validResourceId(id: string): boolean {
   return !!id && id === id.trim() && id !== '.' && !id.includes('..') && !/[\\/\x00-\x1f\x7f]/.test(id);
 }
 
+const MAX_ANCHOR_URI_BYTES = 2048;
+
+function serializeValidatedQuery(params: URLSearchParams): string {
+  const parts: string[] = [];
+  for (const [k, v] of params) {
+    // Match interop.ts serializeSemanticAnchor: keep rect commas raw and encode others via encodeURIComponent.
+    parts.push(`${encodeURIComponent(k)}=${k === 'rect' ? v : encodeURIComponent(v)}`);
+  }
+  return parts.length > 0 ? `?${parts.join('&')}` : '';
+}
+
+function fitAnchorUriBudget(head: string, params: URLSearchParams): string {
+  let uri = `${head}${serializeValidatedQuery(params)}`;
+  if (Buffer.byteLength(uri, 'utf8') <= MAX_ANCHOR_URI_BYTES) return uri;
+  const trimmed = new URLSearchParams(params);
+  for (const key of ['label', 'quote'] as const) {
+    const val = trimmed.get(key);
+    if (!val) continue;
+    const cps = Array.from(val);
+    let lo = 0;
+    let hi = cps.length;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (mid > 0) trimmed.set(key, cps.slice(0, mid).join(''));
+      else trimmed.delete(key);
+      if (Buffer.byteLength(`${head}${serializeValidatedQuery(trimmed)}`, 'utf8') <= MAX_ANCHOR_URI_BYTES) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best > 0) trimmed.set(key, cps.slice(0, best).join(''));
+    else trimmed.delete(key);
+    uri = `${head}${serializeValidatedQuery(trimmed)}`;
+    if (Buffer.byteLength(uri, 'utf8') <= MAX_ANCHOR_URI_BYTES) return uri;
+  }
+  return uri;
+}
+
 function anchorParams(query: string): URLSearchParams | null {
+  // Reject double-question-mark queries (`??...`): URLSearchParams strips one leading `?`
+  // while raw query splitters do not, creating a parser differential.
+  if (query.startsWith('?')) return null;
   // URLSearchParams silently replaces malformed UTF-8 and keeps duplicate keys.
   try {
     decodeURIComponent(query);
@@ -250,6 +294,7 @@ function anchorParams(query: string): URLSearchParams | null {
   }
   const params = new URLSearchParams();
   for (const [key, value] of new URLSearchParams(query)) {
+    if (key.startsWith('?')) return null;
     const name = legacyAnchorKeys.get(key) ?? key;
     if (params.has(name) && params.get(name) !== value) return null;
     params.set(name, value);
@@ -307,12 +352,26 @@ function createSprintSources(
     if (!params) return null;
     const live = target(id, kind);
     if (!live) return null;
-    // Replace just the path. Rectangles, ranges, headings and other precise
-    // locators have no separate fields in the Sprint wire contract.
-    const suffix = separator < 0 ? '' : rest.slice(separator);
+    // Strip any secondary alias that does not resolve to the exact same canonical entity,
+    // reconstructing directly from validated URLSearchParams within the 2048-byte URI budget.
+    let strippedAlias = false;
+    let suffix = separator < 0 ? '' : rest.slice(separator);
+    const aliasParam = params.get('alias');
+    if (aliasParam !== null) {
+      const aliasLive = target(aliasParam, kind);
+      if (!aliasLive || aliasLive.id !== live.id) {
+        strippedAlias = true;
+        params.delete('alias');
+      }
+    }
+    const head = `${prefix}${kind}/${encodeURIComponent(live.id)}`;
+    let anchorUri = !strippedAlias && live.id === id && kind === segments[0]
+      ? uri : strippedAlias ? fitAnchorUriBudget(head, params) : `${head}${suffix}`;
+    if (Buffer.byteLength(anchorUri, 'utf8') > MAX_ANCHOR_URI_BYTES) {
+      anchorUri = fitAnchorUriBudget(head, params);
+    }
     return {
-      anchorUri: live.id === id && kind === segments[0]
-        ? uri : `${prefix}${kind}/${encodeURIComponent(live.id)}${suffix}`,
+      anchorUri,
       kind, resourceId: live.id,
       label: nullableTrimmed(params.get('label')) ?? fallbackLabel,
       page: params.has('page') ? Number(params.get('page')) : null,
@@ -357,7 +416,20 @@ function createSprintSources(
     const id = entry.resourceId ?? parsed?.resourceId;
     const live = typeof id === 'string' && target(id, kind ?? parsed?.kind ?? null);
     if (!live || (parsed && (parsed.resourceId !== live.id || parsed.kind !== live.kind))) return null;
-    return { ...entry, kind: live.kind, resourceId: live.id, ...(parsed && { anchorUri: parsed.anchorUri }) };
+    const next: Record<string, unknown> = {
+      ...entry,
+      kind: live.kind,
+      resourceId: live.id,
+      ...(parsed && { anchorUri: parsed.anchorUri }),
+    };
+    for (const aliasKey of ['aliasResourceId', 'alias'] as const) {
+      if (aliasKey in next) {
+        const aliasVal = next[aliasKey];
+        const aliasLive = typeof aliasVal === 'string' ? target(aliasVal, live.kind) : null;
+        if (!aliasLive || aliasLive.id !== live.id) delete next[aliasKey];
+      }
+    }
+    return next;
   }
 
   function projectQuestionData(data: unknown): unknown {

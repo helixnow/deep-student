@@ -49,12 +49,7 @@ export function getTodayLearningSnapshot(): TodayLearning {
 export function ensureTodayLearning(): Promise<void> {
   if (inflight) {
     if (pending === 'all') return inflight;
-    if (!subscriptionGap) {
-      if (activeScope === 'all') return inflight;
-      // Before the batch starts, a continuously watched snapshot only needs
-      // the sources invalidated by this turn's notifications.
-      if (activeScope === null && listeners.size > 0) return inflight;
-    }
+    if (!subscriptionGap && activeScope === 'all') return inflight;
   }
   return refreshTodayLearning(false);
 }
