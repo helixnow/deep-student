@@ -306,9 +306,6 @@
 .mindmap-container .react-flow__node.mm-drop-target {
   /* 保留 React Flow 的绝对定位。改为相对定位会占位并推开后续节点。 */
   overflow: visible;
-
-  /* React Flow 为选中项写入内联 z-index，命中的目标仍须显示在拖动预览上方。 */
-  z-index: 1001 !important; /* stylelint-disable-line declaration-no-important */
 }
 
 .mm-drop-target.mm-drop-child .mm-root-node,

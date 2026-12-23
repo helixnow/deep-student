@@ -42,6 +42,7 @@ import {
 import { appendOcrPlaceholders, fillOcrPlaceholder } from '../essay-grading/ocrPlaceholders';
 import { ocrExtractText, TauriAPI } from '../utils/tauriApi';
 import { getSettingStrict } from '../utils/settingsApi';
+import { ensurePublicSettingKey } from '../../host/platform/settings/public-key-policy.ts';
 import { getErrorMessage } from '../utils/errorUtils';
 import { fileManager } from '../utils/fileManager';
 import { showGlobalNotification } from './UnifiedNotification';
@@ -162,6 +163,8 @@ async function clearEssayDraft(
 ): Promise<void> {
   // 删除失败时保留本机副本。等待期间可能又有输入，不能移除刚写入的新稿。
   try {
+    ensurePublicSettingKey(settingKey);
+    if (clearContextKey) ensurePublicSettingKey(clearContextKey);
     const previous = localStorage.getItem(draftKey);
     await TauriAPI.deleteSetting(settingKey);
     if (clearContextKey && isCurrent()) await TauriAPI.deleteSetting(clearContextKey);
@@ -174,6 +177,7 @@ async function clearEssayDraft(
 
 /** 删空正文和题目时不留草稿。清除会话里的旧题，同时保留图片。 */
 async function clearSavedTopic(contextKey: string, isCurrent: () => boolean) {
+  ensurePublicSettingKey(contextKey);
   const stored = await getSettingStrict(contextKey);
   if (!isCurrent()) return;
   const context = parseSessionContext(stored);
@@ -792,6 +796,7 @@ export const EssayGradingWorkbench: React.FC<EssayGradingWorkbenchProps> = ({
       const staged = payload.inputText || payload.topicText ? JSON.stringify(payload) : local;
       if (staged !== null && staged !== local) localStorage.setItem(draftKey, staged);
       const isCurrent = () => revision === draftEditRef.current && localStorage.getItem(draftKey) === staged;
+      ensurePublicSettingKey(settingKey);
       const raw = await getSettingStrict(settingKey);
       if (!isCurrent()) return false;
       const remote = raw ? parseEssayDraft(raw) : null;

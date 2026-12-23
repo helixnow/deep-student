@@ -351,6 +351,27 @@ describe('MindMapCanvas M6 modular features & P0 fixes', () => {
       expect(darkMap.get('b1')).not.toBe(lightMap.get('b1'));
     });
 
+    it('raises the drop target above a selected drag preview and restores its layout layer on leave', () => {
+      const { nodes } = createSampleFlowGraph();
+      const target = nodes.find(node => node.id === 'b2')!;
+      target.zIndex = 7;
+      const base: Parameters<typeof enrichCanvasNodes>[0] = {
+        layoutNodes: nodes, rootId: 'root', focusedNodeId: 'b1', selection: ['b1'],
+        agentEnteringIds: new Set(), agentExitingIds: new Set(), agentUpdatedIds: new Set(),
+        isDragging: true, dragNodeId: 'b1', dragSubtreeOffsets: {},
+        dropTargetId: target.id, dropMode: 'child', dropOrientation: 'vertical',
+        excerptNodeTargetId: null, excerptNodeTargetMerge: false, spotlightActiveIds: null,
+        branchIndexById: new Map(), showMasteryOverlay: false, openNodeContextMenu: vi.fn(),
+        dataCache: new WeakMap(),
+      };
+      const hovering = enrichCanvasNodes(base);
+      const prevNodesById = new Map(hovering.map(node => [node.id, node]));
+      expect(prevNodesById.get(target.id)?.zIndex).toBeGreaterThan(1000);
+      const leaving = enrichCanvasNodes({ ...base, dropTargetId: null, prevNodesById });
+      expect(leaving.find(node => node.id === target.id)?.zIndex).toBe(7);
+      expect(leaving[0]).toBe(hovering[0]);
+    });
+
     it('injects branchIndex and FSRS masteryStatus into nodes while preserving React.memo cache stability', () => {
       const root = createSampleTree();
       const { nodes } = createSampleFlowGraph();

@@ -57,7 +57,7 @@ export interface UseWindowPointerOptions {
   onMoveArmed?: (point: { x: number; y: number }) => void;
   /** move 未过阈值就结束（纯点击）——撤掉 pointerdown 壳层抬升 */
   onMoveDismissed?: () => void;
-  /** tear-out 后取消（Esc / blur / capture 丢失）——恢复受管状态，不写 floating */
+  /** 已启动的移动取消时由调用方还原窗口模式。缺省时引擎提交起始位置。 */
   onMoveCancelled?: () => void;
 }
 
@@ -103,7 +103,9 @@ export function useWindowPointer(options: UseWindowPointerOptions): UseWindowPoi
       },
       onMoveArmed: (point) => optionsRef.current.onMoveArmed?.(point),
       onMoveDismissed: () => optionsRef.current.onMoveDismissed?.(),
-      onMoveCancelled: () => optionsRef.current.onMoveCancelled?.(),
+      get onMoveCancelled() {
+        return optionsRef.current.onMoveCancelled;
+      },
     });
   }
 

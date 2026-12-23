@@ -520,6 +520,8 @@ export function enrichCanvasNodes({
     const selected = selectionSet ? selectionSet.has(node.id) : node.id === focusedNodeId;
     // 普通节点继承画布的 nodesDraggable，根和正跟随父级移动的子树始终锁定。
     const draggable = node.id === rootId || isSubtreeOfDragged ? false : undefined;
+    // React Flow 为选中节点的内联层级加 1000，放置目标须显示在拖动预览上方。
+    const zIndex = node.id === dropTargetId ? 1001 : node.zIndex;
     const className = classes.length > 0 ? classes.join(' ') : undefined;
 
     const rawMeasured = measuredById?.get(node.id) ?? node.measured;
@@ -560,6 +562,7 @@ export function enrichCanvasNodes({
       prevNode.data === data &&
       prevNode.selected === selected &&
       prevNode.draggable === draggable &&
+      prevNode.zIndex === zIndex &&
       prevNode.className === className &&
       prevNode.style === node.style &&
       prevNode.measured === resolvedMeasured &&
@@ -575,6 +578,7 @@ export function enrichCanvasNodes({
       data,
       selected,
       draggable,
+      zIndex,
       className,
     };
   });

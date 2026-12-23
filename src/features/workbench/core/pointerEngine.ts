@@ -29,7 +29,7 @@
  * - 普通松手：默认同步 onCommit(finalFrame, null)——松手即停，无放下动画；
  *   仅 enableInertia 时才短距 settle 后再 commit；
  * - 取消（Esc/捕获丢失）：先 onFrameChange(startFrame) 回原位，
- *   再 onCommit(startFrame, null)；
+ *   移动且提供 onMoveCancelled 时由其还原窗口模式，否则 onCommit(startFrame, null)；
  *   未过启动阈值时取消 / 松手：onMoveDismissed（纯点击）。
  */
 import { MOVE_KEEP_VISIBLE_X } from './metrics';

@@ -1018,11 +1018,16 @@ describe('MindMapContentView shell modules', () => {
     it('renders math in the search path and locates a tapped ancestor outside the focused branch', async () => {
       useMobileScreenMock.mockReturnValue(true);
       const id = 'mm-search-ancestor';
+      // Load the formula from the document so this read-only navigation does
+      // not schedule an unrelated autosave after the view has unmounted.
+      const { getMindMapContent } = await import('../api/mindmapApi');
+      const doc = createSampleDocument();
+      doc.root.children[0].text = '树高 $h=2$';
+      vi.mocked(getMindMapContent).mockResolvedValueOnce(JSON.stringify(doc));
       const { container } = render(<MindMapContentView resourceId={id} isActive />);
       await screen.findByTestId('mock-mindmap-view');
       const store = getMindMapStoreForResource(id)!;
       act(() => {
-        store.getState().updateNode('b1', { text: '树高 $h=2$' });
         store.getState().setViewRootId('b1-1');
       });
       fireEvent.keyDown(window, { key: 'f', metaKey: true });

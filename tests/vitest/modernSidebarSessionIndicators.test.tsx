@@ -23,12 +23,13 @@ const { getSessionStoreMock } = vi.hoisted(() => ({
   getSessionStoreMock: vi.fn(),
 }));
 
-vi.mock('@/components/ui/app-menu/AppMenu', () => {
+vi.mock('@/components/ui/app-menu/AppMenu', async (importOriginal) => {
   const React = require('react');
 
   const AppMenuContext = React.createContext(null);
 
   return {
+    ...await importOriginal<typeof import('@/components/ui/app-menu/AppMenu')>(),
     AppMenu: ({ children, open = false, onOpenChange }) => {
       const [internalOpen, setInternalOpen] = React.useState(open);
       const handleOpenChange = (nextOpen) => {
