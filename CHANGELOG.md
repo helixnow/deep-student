@@ -10,6 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.20.31](https://github.com/helixnow/deep-student/compare/v0.20.30...v0.20.31) (2026-12-23)
+
+
+### Features
+
+* **study-loop:** unify CardForge-Sprint provenance, Today launches, StudyRecords previews, and selective refreshes ([#656](https://github.com/helixnow/deep-student/issues/656)) ([d4ad78c](https://github.com/helixnow/deep-student/commit/d4ad78c1749d146cd4e6b12e1ed84d2f18f9643b))
+
+
+### Bug Fixes
+
+* **chat:** preserve attachments, document pages and stream ownership during recovery ([#657](https://github.com/helixnow/deep-student/issues/657)) ([0a37e1f](https://github.com/helixnow/deep-student/commit/0a37e1f985210e24075f729601609f2af70d2000))
+* **study:** keep practice, reading and review progress consistent across workspaces ([#658](https://github.com/helixnow/deep-student/issues/658)) ([bdcc9b9](https://github.com/helixnow/deep-student/commit/bdcc9b9f874cdad574f0eb6b76d8cd8e1b7553f7))
+
+
+### Performance Improvements
+
+* **ci,electron:** optimize CI & sync sharding, update safe deps, and trim desktop closure ([#653](https://github.com/helixnow/deep-student/issues/653)) ([a3ecef7](https://github.com/helixnow/deep-student/commit/a3ecef73cd500febe30b6aa1efdd754d1f2bfb35))
+
 ## [0.20.30](https://github.com/helixnow/deep-student/compare/v0.20.29...v0.20.30) (2026-12-22)
 
 
