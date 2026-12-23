@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-all-platforms-${{ github.ref }}
-  # 不取消进行中的构建：五个平台的产物都不可互相替代。
+  group: build-all-platforms-${{ github.sha }}
+  # 按提交 SHA 隔离并发组：不取消进行中的构建，也不让后续文档或发版推送顶掉排队中的代码构建。
   cancel-in-progress: false
 
 env:

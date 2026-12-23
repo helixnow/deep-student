@@ -203,6 +203,8 @@ test('code, scripts, dependency and nested lock version changes cannot use relea
 test('all five platforms build on dispatch and skip only verified docs or release pushes', () => {
   const builds = workflow('build-all-platforms');
   assert.match(builds, /workflow_dispatch:\s+push:\s+branches: \[main\]/);
+  assert.match(builds, /group: build-all-platforms-\$\{\{ github\.sha \}\}/);
+  assert.doesNotMatch(builds, /group: build-all-platforms-\$\{\{ github\.ref \}\}/);
   assert.match(builds, /cancel-in-progress: false/);
   const [changes, ...platforms] = builds.split('\n  build-');
   assert.ok(changes.includes("changes:\n    if: github.event_name == 'push'"));
