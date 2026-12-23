@@ -15,6 +15,7 @@ import {
   ChatV2Emitter,
   createGroupWithConn,
   createSessionWithConn,
+  updateSessionGroupWithConn,
   type ExecutionContext,
   type ToolExecutor,
 } from '../../chat/api.ts';
@@ -166,6 +167,14 @@ async function setup(
     };
   };
   session(sid);
+  const panel = (args: object = { action: 'list' }) => {
+    const result = provider.manageStudy(sid, args);
+    if (!result.items) throw new Error('Expected a study page');
+    return { items: result.items };
+  };
+  const jump = (claim: Claim, sourceIndex = 0) => provider.manageStudy(sid, {
+    action: 'open-source', id: claim.id, revision: claim.revision, sourceIndex,
+  });
   const tools = ctx.agentTools.toolExecutors() as readonly ToolExecutor[];
   const add = (title: string, content: string, folder = 'A') =>
     ctx.notes.repository.createNoteInFolder({ title, content, tags: [] }, 'fld_' + folder, db);
@@ -218,6 +227,8 @@ async function setup(
   const open = (id: string, override?: Override) => read<Source>({ action: 'open', id }, override);
   const material = (id: string) => read<Source>({ action: 'material', id });
   return {
+    panel,
+    jump,
     op,
     read,
     write,
@@ -334,7 +345,7 @@ it('forgery, edited output, cross-turn handles, cycles, privacy and memory disab
   expect((await op('study_publish', args)).success).toBe(false);
 });
 it('VFS exam to actual answer to study plan to regrade', async () => {
-  const { host, provider, ctx, db, op, read, create, open } = await setup([review, qbank]);
+  const { host, provider, ctx, db, op, read, create, open, panel, jump } = await setup([review, qbank]);
   const exam = (folder: string) =>
     ctx.vfsRepo.exams.createExamSheet(db, {
       examName: '期末',
@@ -390,6 +401,11 @@ it('VFS exam to actual answer to study plan to regrade', async () => {
   const eng = await create('英语复核', e.handle),
     prog = await create('Python 进度', p.handle);
   const plan = await create('本周计划', (await open(eng.id)).handle, (await open(prog.id)).handle);
+  expect(panel().items.find(i => i.id === eng.id)?.sources).toEqual([{
+    kind: 'event', id: expect.any(String), title: '语法', sourceType: 'wrong',
+    page: null, offset: null, canOpen: true,
+  }]);
+  expect(jump(eng)).toEqual({ ok: true, target: { kind: 'qbank', resourceId: a.id, questionId: en.id } });
   await host.invoke('qbank_submit_answer', {
     request: {
       question_id: en.id,
@@ -398,6 +414,8 @@ it('VFS exam to actual answer to study plan to regrade', async () => {
       regrade_submission_id: e.event.submissionId,
     },
   });
+  expect(jump(eng)).toEqual({ ok: false, reason: 'stale' });
+  expect(panel().items.find(i => i.id === eng.id)).toMatchObject({ content: null, sources: [] });
   expect(provider.verifyStudyDelivery(sid, page)).toBe(false);
   expect((await open(eng.id)).content).toBeUndefined();
   expect((await open(plan.id)).status).toBe('review_required');
@@ -406,7 +424,7 @@ it('VFS exam to actual answer to study plan to regrade', async () => {
   expect(live.items.every((r) => r.event.outcome === 'correct')).toBe(true);
 });
 it('ordinary memory usage and correction do not conflate access statistics with revisions', async () => {
-  const { op, ctx, read, open, create, m, db, provider } = await setup();
+  const { op, ctx, read, open, create, m, db, provider, panel, jump } = await setup();
   const s = m.scoped({
     sessionId: sid,
     spaceId: 'grp_A',
@@ -419,9 +437,16 @@ it('ordinary memory usage and correction do not conflate access statistics with 
   expect(provider.verifyMemoryReadDelivery(sid, raw.output)).toBe(true);
   const item = await read<Source>({ action: 'memory', id: n.noteId });
   const goal = await create('每天十分钟', item.handle);
+  expect(panel().items[0]?.sources).toEqual([{
+    kind: 'memory', id: n.noteId, title: '英语', sourceType: 'memory',
+    page: null, offset: null, canOpen: false,
+  }]);
+  expect(jump(goal)).toEqual({ ok: false, reason: 'unavailable' });
   await op('memory_read', { note_id: n.noteId });
   expect((await open(goal.id)).content).toBe('每天十分钟');
   ctx.notes.repository.updateNote(n.noteId, { content: '以后只在周末练习。' }, db);
+  expect(panel().items[0]).toMatchObject({ content: null, sources: [] });
+  expect(jump(goal)).toEqual({ ok: false, reason: 'stale' });
   expect(provider.verifyMemoryReadDelivery(sid, raw.output)).toBe(false);
   expect((await open(goal.id)).status).toBe('review_required');
 });
@@ -511,16 +536,22 @@ it.each([
   if (mode === 'skip') expect(row.state).toBe('withdrawn');
 });
 it('memory panel edits are revision checked, invalidate downstream records and respect access', async () => {
-  const { provider, m, create, material, add, open, mount, remove } = await setup();
+  const { panel: ui, jump, m, create, material, add, open, mount, remove } = await setup();
   const n = add('物理', '公式集合', 'B'),
     grant = mount(n);
   const section = await create('每天看十题', (await material(n.id)).handle);
   const parent = await create('物理和数学', (await open(section.id)).handle);
-  const ui = (args: object) => provider.manageStudy(sid, args);
   const before = ui({ action: 'list' });
   expect(before.items.find((i) => i.id === section.id)!.sources[0]!.id).toBe(n.id);
+  expect(before.items.find(i => i.id === parent.id)?.sources).toEqual([{
+    kind: 'claim', id: section.id, title: '每天看十题', sourceType: 'plan',
+    page: null, offset: null, canOpen: false,
+  }]);
+  expect(jump(parent)).toEqual({ ok: false, reason: 'unavailable' });
   const edit = { action: 'edit', id: section.id, revision: 1, content: '每天看三题' };
   const after = ui(edit);
+  expect(jump(section)).toEqual({ ok: false, reason: 'stale' });
+  expect(jump(parent)).toEqual({ ok: false, reason: 'stale' });
   expect(() => ui(edit)).toThrow();
   expect(after.items.find((i) => i.id === parent.id)!.content).toBeNull();
   remove(grant);
@@ -550,4 +581,52 @@ it('same-turn replay uses the same item, revalidates evidence and respects withd
   ctx.notes.repository.updateNote(doc.id, { content: '今天背诵第四章' }, db);
   expect((await op('study_publish', { ...request, content: '上午背诵安排' })).success).toBe(false);
   expect(db.pluck('SELECT COUNT(*) FROM study_claims')).toBe(2);
+});
+
+it('authorizes the entire current record again before revealing even a still-readable source', async () => {
+  const { panel, jump, create, add, read, mount, remove, ctx, m } = await setup();
+  const first = add('讲义', '甲乙丙丁');
+  const shared = add('跨空间资料', '不可泄露的原文', 'B');
+  const grant = mount(shared);
+  const local = await read<Source>({ action: 'material', id: first.id, offset: 4, page_start: 42 });
+  const remote = await read<Source>({ action: 'material', id: shared.id, offset: 0 });
+  const plan = await create('复习', local.handle, remote.handle);
+  expect(panel().items[0]?.sources).toEqual([
+    { kind: 'vfs', id: first.id, title: '讲义', sourceType: 'notes', page: null, offset: 3, canOpen: true },
+    { kind: 'vfs', id: shared.id, title: '跨空间资料', sourceType: 'notes', page: null, offset: 0, canOpen: true },
+  ]);
+  expect(jump(plan)).toEqual({ ok: true, target: { kind: 'note', resourceId: first.id } });
+  expect(jump(plan, 1)).toEqual({ ok: true, target: { kind: 'note', resourceId: shared.id } });
+  expect(jump(plan, 2)).toEqual({ ok: false, reason: 'unavailable' });
+  const chat = ctx.chatSession.database.getConnSafe();
+  updateSessionGroupWithConn(chat, sid, 'grp_B');
+  expect(jump(plan, 1)).toEqual({ ok: false, reason: 'stale' });
+  updateSessionGroupWithConn(chat, sid, 'grp_A');
+  remove(grant);
+  expect(jump(plan)).toEqual({ ok: false, reason: 'stale' });
+  expect(jump(plan, 1)).toEqual({ ok: false, reason: 'stale' });
+  expect(panel().items).toEqual([{
+    id: plan.id, kind: 'plan', revision: 1, expiresAt: null, content: null, sources: [],
+  }]);
+  m.setPrivacyMode(true);
+  expect(jump(plan)).toEqual({ ok: false, reason: 'unauthorized' });
+});
+
+it('uses only a verified PDF page for navigation and excludes paths, links and raw metadata', async () => {
+  const { ctx, db, panel, jump, read, create, material, add } = await setup();
+  const pdf = ctx.vfsRepo.files.createFileWithDocDataInFolder(db, 'study-pdf', '课程.pdf', 450,
+    'document', 'application/pdf', null, null, 'fld_A', null, '全文', 2);
+  db.run('UPDATE files SET ocr_pages_json = ? WHERE id = ?', ['["第一页","第二页"]', pdf.id]);
+  const paged = await read<Source>({ action: 'material', id: pdf.id, page_start: 2, offset: 1 });
+  const whole = await read<Source>({ action: 'material', id: pdf.id, offset: 1 });
+  const unsafe = await material(add('https://example.org/private', '不可显示').id);
+  const plan = await create('复习', paged.handle, whole.handle, unsafe.handle);
+  const sources = panel().items[0]?.sources;
+  expect(sources?.[0]).toEqual({
+    kind: 'vfs', id: pdf.id, title: '课程.pdf', sourceType: 'files', page: 2, offset: 1, canOpen: true,
+  });
+  expect(sources?.[1]).toMatchObject({ page: null, canOpen: false });
+  expect(sources?.[2]?.title).toBeNull();
+  expect(jump(plan)).toEqual({ ok: true, target: { kind: 'pdf', resourceId: pdf.id, page: 2 } });
+  expect(jump(plan, 1)).toEqual({ ok: false, reason: 'unavailable' });
 });

@@ -606,7 +606,16 @@ export type StudyRecord = {
   revision: number;
   expiresAt: number | null;
   content: string | null;
-  sources: Array<{ id: string; kind: 'vfs' | 'event' | 'memory' | 'claim'; page: number | null; offset: number | null }>;
+  sources: Array<{
+    id: string;
+    kind: 'vfs' | 'event' | 'memory' | 'claim';
+    title?: string | null;
+    sourceType?: string | null;
+    canOpen?: boolean;
+    page: number | null;
+    /** UTF-8 byte position within the verified read, never a viewer locator. */
+    offset: number | null;
+  }>;
 };
 export type StudyPage = { items: StudyRecord[]; more: boolean; scope: string | null };
 export type StudyChange =
@@ -614,9 +623,25 @@ export type StudyChange =
   | { action: 'edit'; id: string; revision: number; content: string }
   | { action: 'withdraw'; id: string; revision: number };
 
-export function manageStudyRecords(sessionId: string, offset: number, change: StudyChange) {
-  return invoke<StudyPage>('plugin:host|call', {
+export type StudyOpenResult =
+  | { ok: false; reason: 'stale' | 'unauthorized' | 'unavailable' }
+  | { ok: true; target:
+      | { kind: 'note' | 'mindmap'; resourceId: string }
+      | { kind: 'qbank'; resourceId: string; questionId?: string }
+      | { kind: 'pdf'; resourceId: string; page: number }
+    };
+
+function studyRequest<T>(sessionId: string, request: object) {
+  return invoke<T>('plugin:host|call', {
     caller: 'dstu.memory', service: 'memoryProvider', method: 'manageStudy',
-    args: [sessionId, { ...change, offset }],
+    args: [sessionId, request],
   });
+}
+
+export function manageStudyRecords(sessionId: string, offset: number, change: StudyChange) {
+  return studyRequest<StudyPage>(sessionId, { ...change, offset });
+}
+
+export function openStudySource(sessionId: string, id: string, revision: number, sourceIndex: number) {
+  return studyRequest<StudyOpenResult>(sessionId, { action: 'open-source', id, revision, sourceIndex });
 }

@@ -62,6 +62,25 @@ const selector = (args: Args) => ({
   max_bytes: 8192,include_metadata:false,
 });
 
+type StudyTarget =
+  | { kind: 'note' | 'mindmap' | 'qbank'; resourceId: string }
+  | { kind: 'pdf'; resourceId: string; page: number }
+  | { kind: 'qbank'; resourceId: string; questionId: string };
+
+type VerifiedSource = {
+  id: string; kind: StudyRef['source_kind']; title: string | null; sourceType: string;
+  page: number | null; offset: number | null; target: StudyTarget | null;
+};
+
+// Only project plain labels. Even a title can contain a pasted URL or a local path.
+function previewLabel(value: unknown, limit = 256): string | null {
+  if (typeof value !== 'string') return null;
+  const text = value.trim().replace(/\s+/gu, ' ');
+  if (!text || /[\/\\<>]|\b(?:www\.|data:|mailto:|javascript:)|\p{Cc}/iu.test(text)) return null;
+  const chars = Array.from(text);
+  return chars.length > limit ? chars.slice(0,limit).join('') + '…' : text;
+}
+
 export class StudyEvidence implements ToolExecutor {
   private readonly receipts = new Map<string, Receipt>();
   private readonly deliveries = new Map<string, OutputGuard>();
@@ -129,7 +148,12 @@ export class StudyEvidence implements ToolExecutor {
       locator:JSON.stringify({...locator,sha256:read.sha256}) };
     return {ref,read};
   }
-  private verify(a: Access,db: SqlExecutor,refs: StudyRef[], exclude?: string) {
+  private verify(a: Access,db: SqlExecutor,refs: StudyRef[],
+    {exclude,preview}: {exclude?: string; preview?: boolean} = {}) {
+    // Only the panel requests projections, and only for the root's direct edges.
+    // Reuse verified results even if a direct edge is first visited transitively.
+    let direct: StudyRef[] = [];
+    const sources = new Map<string,VerifiedSource>();
     const seen = new Map<string,number>();
     let examined = 0;
     const check = (r: StudyRef, path: Set<string>): number => {
@@ -138,6 +162,7 @@ export class StudyEvidence implements ToolExecutor {
       if (prior !== undefined) return prior;
       requireValue(++examined <= 256 && path.size <= 12, 'Split the plan into smaller sections.');
       let depth = 1;
+      const source = sources.get(key);
       switch (r.source_kind) {
         case 'claim': {
           requireValue(r.entity_id !== exclude && !path.has(r.entity_id));
@@ -146,17 +171,40 @@ export class StudyEvidence implements ToolExecutor {
             && (c.expires_at === null || c.expires_at > Date.now()));
           const parents = getRefs(db,c.id);
           requireValue(parents.length > 0 && parents.length <= 24);
+          if (preview && !path.size) {
+            direct = parents;
+            for (const p of parents) sources.set(JSON.stringify(p), {
+              id:p.entity_id,kind:p.source_kind,title:null,sourceType:p.source_kind,
+              page:null,offset:null,target:null,
+            });
+          }
           const next = new Set(path).add(c.id);
           depth += Math.max(...parents.map(p=>check(p,next)));
+          if (source) {
+            source.sourceType = c.kind;
+            source.title = previewLabel(c.body,80);
+          }
           break;
         }
-        case 'memory': requireValue(this.note(a,r.entity_id).version === r.revision); break;
+        case 'memory': {
+          const note = this.note(a,r.entity_id);
+          requireValue(note.version === r.revision);
+          if (source) source.title = previewLabel(note.n.title);
+          break;
+        }
         case 'event': {
           const exam = str(obj(JSON.parse(r.locator)).exam_id);
           const m = this.material(a,exam);
           requireValue(m.sourceId === exam && m.resourceType === 'exams');
           const event = this.host.get('mastery')?.getExamEvidence(exam,r.entity_id);
-          requireValue(event && digestFields([event]) === r.revision);
+          requireValue(event && event.examId === exam && event.id === r.entity_id && digestFields([event]) === r.revision);
+          if (source) {
+            source.title = event.conceptLabel === 'item:' + event.itemId ? null : previewLabel(event.conceptLabel);
+            source.sourceType = event.outcome;
+            if (/^[\w-]{1,128}$/.test(event.itemId)) {
+              source.target = {kind:'qbank',resourceId:exam,questionId:event.itemId};
+            }
+          }
           break;
         }
         case 'vfs': {
@@ -164,8 +212,30 @@ export class StudyEvidence implements ToolExecutor {
           requireValue(m.sourceId === r.entity_id && m.resourceId === r.resource_id && m.revision === r.revision);
           // An OCR or transcript revision can change while the original blob stays constant.
           const loc = obj(JSON.parse(r.locator));
-          const read = this.host.get('vfs')?.evidence?.read(a.session,r.entity_id,a.initial,{...selector(loc),expected_hash:loc.sha256});
-          requireValue(read && read.sha256 === loc.sha256);
+          const read = this.host.get('vfs')?.evidence?.read(a.session,r.entity_id,a.initial,{
+            ...selector(loc),include_metadata:!!source,expected_hash:loc.sha256,
+          });
+          requireValue(read && typeof loc.sha256 === 'string' && read.sha256 === loc.sha256);
+          if (source) {
+            const meta = obj(read.metadata);
+            source.title = previewLabel(meta.title) ?? previewLabel(meta.fileName);
+            source.sourceType = m.resourceType;
+            // The reader can align a requested UTF-8 offset to a code point boundary.
+            // It is never a locator in the destination viewer.
+            if (loc.offset !== undefined && read.offset !== undefined) source.offset = number(read.offset,0);
+            if (read.pageStart !== undefined) source.page = number(read.pageStart,0) || null;
+            const resourceId = m.sourceId;
+            switch (m.resourceType) {
+              case 'notes': source.target = {kind:'note',resourceId}; break;
+              case 'mindmaps': source.target = {kind:'mindmap',resourceId}; break;
+              case 'exams': source.target = {kind:'qbank',resourceId}; break;
+              case 'files':
+                if (meta.mimeType === 'application/pdf' && source.page && source.page <= 100_000 && !read.pageNotIndexed) {
+                  source.target = {kind:'pdf',resourceId,page:source.page};
+                }
+                break;
+            }
+          }
           break;
         }
         default: throw new Error(stale);
@@ -174,6 +244,7 @@ export class StudyEvidence implements ToolExecutor {
       return depth;
     };
     for (const r of refs) requireValue(check(r,new Set()) <= (exclude ? 11 : 12));
+    return direct.map(r=>sources.get(JSON.stringify(r))!);
   }
   verifyStudyDelivery(session: string,output: unknown): boolean {
     try {
@@ -205,7 +276,7 @@ export class StudyEvidence implements ToolExecutor {
   private save(a: Access,message: string,next: StudyClaim,parents: StudyRef[]) {
     const chat = this.host.get('chatSession')!.database.getConnSafe();
     const before = changeStamp(this.root.db), context = changeStamp(chat);
-    this.verify(a,this.root.db,parents,next.id);
+    this.verify(a,this.root.db,parents,{exclude:next.id});
     commitClaim(this.root.db,next,parents,a.session,message,tx=>{
       const live = this.access(a.session,a.initial,a.allowedVfs);
       requireValue(live.key === a.key && live.epoch === a.epoch);
@@ -298,7 +369,7 @@ export class StudyEvidence implements ToolExecutor {
       if (prior) {
         requireValue(prior.revision === 1 && prior.state === next.state && prior.body === body
           && prior.kind === kind && prior.expires_at === expires, 'Stale revision. Inspect the current item before editing.');
-        this.verify(a,this.root.db,parents,id);
+        this.verify(a,this.root.db,parents,{exclude:id});
         if (!organize) refs.push(refFor(prior));
         return { id,kind,revision:prior.revision,status:prior.state,replayed:true };
       }
@@ -385,7 +456,20 @@ export class StudyEvidence implements ToolExecutor {
   // Local Memory panel. It cannot mint model handles, move conclusions
   // across scopes or promote a stale conclusion with its old sources.
   manageStudy(session: string, request: unknown) {
-    const a = this.access(str(session)), args = obj(request), db = this.root.db;
+    const args = obj(request), db = this.root.db;
+    if (args.action === 'open-source') {
+      let a: Access;
+      try { a = this.access(str(session)); }
+      catch { return {ok:false,reason:'unauthorized'} as const; }
+      try {
+        const current = getClaim(db,a.key,str(args.id));
+        if (!current || current.revision !== args.revision) return {ok:false,reason:'stale'} as const;
+        const sources = this.verify(a,db,[refFor(current)],{preview:true});
+        const target = sources[number(args.sourceIndex,-1,23)]?.target;
+        return target ? {ok:true,target} as const : {ok:false,reason:'unavailable'} as const;
+      } catch { return {ok:false,reason:'stale'} as const; }
+    }
+    const a = this.access(str(session));
     const offset = number(args.offset,0);
     if (args.action === 'edit' || args.action === 'withdraw') {
       const current = getClaim(db,a.key,str(args.id));
@@ -400,11 +484,10 @@ export class StudyEvidence implements ToolExecutor {
     const items = rows.slice(0,8).map(c=>{
       const base = {id:c.id,kind:c.kind,revision:c.revision,expiresAt:c.expires_at};
       try {
-        this.verify(a,db,[refFor(c)]);
-        return {...base,content:c.body,sources:getRefs(db,c.id).map(ref=>{
-          const loc = obj(JSON.parse(ref.locator));
-          return {id:ref.entity_id,kind:ref.source_kind,page:loc.page_start ?? null,offset:loc.offset ?? null};
-        })};
+        const sources = this.verify(a,db,[refFor(c)],{preview:true});
+        return {...base,content:c.body,sources:sources.map(({target,...source})=>({
+          ...source,canOpen:target !== null,
+        }))};
       } catch { return {...base,content:null,sources:[]}; }
     });
     return {items,more:rows.length>8,scope:a.initial.kind==='resolved'?a.initial.value.contextLabel:null};
