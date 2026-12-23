@@ -827,7 +827,7 @@ export function useAppUpdater(): AppUpdaterController {
   return useMemo(() => ({
     ...state,
     isMobile: mobile,
-    canInstallInApp: !isWebUiShell() && readShellPlatform()?.kind !== 'mobile' && mobile && android,
+    canInstallInApp: readShellPlatform()?.kind !== 'mobile' && mobile && android && !isWebUiShell(),
     checkForUpdate,
     downloadAndInstall,
     relaunchApp,

@@ -60,6 +60,19 @@ describe('app updates by runtime', () => {
     expect(localStorage.getItem('ds-update-last-check')).toBeNull();
   });
 
+  it.each([
+    { webUi: false, canInstall: true },
+    { webUi: true, canInstall: false },
+  ])('distinguishes Android APK support without a shell descriptor (WebUI: $webUi)', ({ webUi, canInstall }) => {
+    vi.stubGlobal('__DS_PLATFORM__', undefined);
+    vi.stubGlobal('__DS_WEBUI__', webUi);
+    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Linux; Android 14)', platform: 'Linux armv8l' });
+    const { result } = renderHook(() => useAppUpdater());
+
+    expect(result.current.isMobile).toBe(true);
+    expect(result.current.canInstallInApp).toBe(canInstall);
+  });
+
   it.each(shells)('keeps startup checks in the native $os shell', async (shell) => {
     vi.stubGlobal('__DS_PLATFORM__', shell);
     const { result } = renderHook(() => useAppUpdater());
@@ -70,6 +83,7 @@ describe('app updates by runtime', () => {
     });
 
     expect(result.current.isStartupCheck).toBe(true);
+    expect(result.current.canInstallInApp).toBe(false);
     expect(fetchRelease).toHaveBeenCalledTimes(1);
     expect(check).toHaveBeenCalledTimes(shell.kind === 'desktop' ? 1 : 0);
     expect(localStorage.getItem('ds-update-last-check')).not.toBeNull();
