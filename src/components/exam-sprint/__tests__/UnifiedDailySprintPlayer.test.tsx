@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetCtInvokeHandlers, setCtInvokeHandlers } from '../../../../tests/ct/mocks/tauri-core-mock';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
-import { resolveItemSourceAnchors } from '../sourceAnchorBridge';
+import { normalizeSprintAnchorInput, resolveItemSourceAnchors } from '../sourceAnchorBridge';
 import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { UnifiedDailySprintPlayer } from '../UnifiedDailySprintPlayer';
 import { buildFallbackSettlement, MINDMAP_RECITE_STATS_PREFIX } from '../sprintBridge';
@@ -179,6 +179,19 @@ function buildPlanFixture(): DailySprintPlan {
 }
 
 describe('UnifiedDailySprintPlayer', () => {
+  it('keeps the wire URI and exact location without promoting generic files to PDF', () => {
+    const anchorUri = 'ds-anchor://v1/pdf/book?page=7&rect=0.1,0.2,0.3,0.4&crop=fig%202';
+    expect(normalizeSprintAnchorInput({ kind: 'pdf', resourceId: 'book', page: 7, anchorUri })).toMatchObject({
+      canonicalUri: anchorUri,
+      semanticAnchor: { page: 7, rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 } },
+    });
+    expect(normalizeSprintAnchorInput('ds-anchor://v1/media/lecture?t=12000&end=15000')).toMatchObject({
+      startMs: 12000, endMs: 15000,
+    });
+    expect(normalizeSprintAnchorInput({ kind: 'file', resourceId: 'tb_doc', page: 7 })).toBeNull();
+    expect(normalizeSprintAnchorInput('ds-anchor://v1/textbook/tb_doc?page=7')).toBeNull();
+  });
+
   it('retains exact rectangles from all source fields while deduplicating repeated anchors', () => {
     const card = buildPlanFixture().items[0];
     if (card.kind !== 'fsrs_card') throw new Error('Missing FSRS fixture');

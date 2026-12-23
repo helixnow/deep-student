@@ -91,6 +91,15 @@ describe('sendSelectionToQuestionGeneration', () => {
 });
 
 describe('makeCardsFromSelection', () => {
+  it('keeps a Workbench excerpt linked to the precise page without using the title as an ID', async () => {
+    const anchorUri = 'ds-anchor://v1/pdf/file_1?page=9&rect=0.1,0.2,0.3,0.4';
+    const sourceRef = { kind: 'resource' as const, id: 'file_1', title: 'Book', page: 9, quote: 'excerpt', anchorUri };
+    for (const input of [{ sourceRef }, { sourceId: 'file_1', sourceName: 'Book', anchorUri, quote: 'excerpt' }]) {
+      await makeCardsFromSelection({ text: 'explanation of the excerpt', ...input });
+      expect(mocks.generateCardsFromSelection).toHaveBeenLastCalledWith(expect.objectContaining({ sourceRef }));
+    }
+  });
+
   it('delegates to the chat selection card service with a chatV2-scoped t', async () => {
     await makeCardsFromSelection({
       text: '需要制卡的内容片段',

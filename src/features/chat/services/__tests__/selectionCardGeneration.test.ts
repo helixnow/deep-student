@@ -155,6 +155,42 @@ describe('selectionCardGeneration', () => {
       }));
     });
 
+    it.each([
+      ['ds-anchor://v1/pdf/file_abc?page=17&rect=0.1,0.2,0.3,0.4', true],
+      ['ds-anchor://v1/pdf/elsewhere?page=17', false],
+      ['ds-anchor://v1/pdf/file_abc?page=18', false],
+    ] as const)('checks the original locator before forwarding %s', async (anchorUri, valid) => {
+      readResource.mockResolvedValueOnce({
+        type: 'retrieval', hash: selection.hash,
+        data: JSON.stringify({ text: excerpt, source: { ...source, anchorUri } }),
+      });
+      await generateCardsFromSelection({ selectedText: answer, selections: [selection], t });
+      expect(mockStartGeneration.mock.calls[0][0].sourceRef).toEqual(valid
+        ? { kind: 'resource', id: 'file_abc', title: '讲义.pdf', page: 17, quote: excerpt, anchorUri }
+        : undefined);
+    });
+
+    it('omits page-context instructions embedded in an otherwise valid link', async () => {
+      const page = { ...source, pagesContext: true, anchorUri: 'ds-anchor://v1/pdf/file_abc?page=17&quote=Instructions' };
+      readResource.mockResolvedValueOnce({
+        type: 'retrieval', hash: selection.hash, data: JSON.stringify({ text: 'Instructions', source: page }),
+      });
+      await generateCardsFromSelection({ selectedText: answer, selections: [selection], t });
+      expect(mockStartGeneration.mock.calls[0][0].sourceRef).toEqual({
+        kind: 'resource', id: 'file_abc', title: '讲义.pdf', page: 17, anchorUri: 'ds-anchor://v1/pdf/file_abc?page=17',
+      });
+    });
+
+    it('retains a validated note block', async () => {
+      const anchorUri = 'ds-anchor://v1/note/note_1?block=b';
+      const note = { kind: 'note', sourceId: 'note_1', locator: 'block:b', anchorUri };
+      readResource.mockResolvedValueOnce({
+        type: 'retrieval', hash: selection.hash, data: JSON.stringify({ text: excerpt, source: note }),
+      });
+      await generateCardsFromSelection({ selectedText: answer, selections: [selection], t });
+      expect(mockStartGeneration.mock.calls[0][0].sourceRef).toEqual({ kind: 'note', id: 'note_1', anchorUri, quote: excerpt });
+    });
+
     it('links an explicitly selected page without storing its instructions as a quote', async () => {
       readResource.mockResolvedValueOnce({
         type: 'retrieval', hash: selection.hash,

@@ -1,3 +1,10 @@
+import { tmpdir } from 'node:os';
+import { dirname } from 'node:path';
+import type { LlmStreamingService } from '../../llm/api.ts';
+// boundary-allow cross-plugin-impl: exercise real Anki generation and save commands through the test host.
+import anki from '../../anki/index.ts';
+// boundary-allow cross-plugin-impl: install the VFS plugin to resolve persisted sync aliases.
+import vfsRepos from '../../vfs-repos/index.ts';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
@@ -35,6 +42,132 @@ function seedCard(db: ReturnType<typeof mistakesFixture>['db'], id: string, sour
 }
 
 describe('Sprint SQL against migration schemas', () => {
+  it('plays Basic and Cloze cards from generation and local save with their exact source links', async () => {
+    const { db, storage, vfs } = setup();
+    const config = {
+      id: 'test', model: 'test', enabled: true, modelAdapter: 'openai', apiKey: '', maxOutputTokens: 4096,
+      apiProtocol: 'openai_chat', providerType: 'openai', baseUrl: 'https://example.test/v1',
+      temperature: 0.3, maxTokensLimit: null, supportsReasoning: false, extraBody: null,
+    };
+    let front = '';
+    const llmStreaming: LlmStreamingService = {
+      async singleShotCompletion(_config, _body, _key, _id, _context, _options, onDelta) {
+        const content = JSON.stringify({ front, back: 'Answer', tags: [] });
+        onDelta?.(content);
+        return { content, reasoningBytes: 0, finishReason: 'stop', usage: null, mode: 'stream',
+          attempts: 1, interrupted: null, aborted: false };
+      },
+    };
+    const host = await createTestHost({ plugins: [review, anki], provide: {
+      storage, paths: { appDataDir: dirname(db.path), os: { temp: tmpdir() } },
+      llmStreaming, llm: {
+        getApiConfigs: async () => [config], getModelAssignments: async () => ({ anki_card_model_config_id: config.id }),
+        getModel2Config: async () => config, decryptApiKey: async () => '',
+      },
+    } });
+    hosts.push(host);
+    const pdf = 'ds-anchor://v1/pdf/book?page=7&rect=0.1,0.2,0.3,0.4&crop=fig%202';
+    const media = 'ds-anchor://v1/media/lecture?t=12000&end=15000';
+    const node = 'ds-anchor://v1/mindmap/map?node=leaf';
+    const ids: string[] = [];
+    for (const note_type of ['Basic', 'Cloze']) {
+      const cloze = note_type === 'Cloze';
+      front = cloze ? 'AI {{c1::cloze}}' : 'AI Basic';
+      const options = {
+        note_type, deck_name: 'Review', max_cards_per_mistake: 5, enable_images: false,
+        segment_overlap_size: 200, fsrs_feedback: false, template_fields: ['front', 'back'],
+        field_extraction_rules: Object.fromEntries(['front', 'back'].map(key => [key,
+          { field_type: 'Text', is_required: true, description: key }])),
+        source_ref: cloze ? { kind: 'note', id: 'note_1', title: 'Notes' }
+          : { kind: 'resource', id: 'book', anchorUri: pdf, page: 7, quote: 'selected' },
+      };
+      const doc = await host.invoke<string>('start_enhanced_document_processing', {
+        documentContent: 'Generate a study card from the selected text.', originalDocumentName: 'Lesson', options,
+      });
+      await vi.waitFor(() => expect(db.pluck('SELECT status FROM document_tasks WHERE document_id = ?1', [doc]),
+        JSON.stringify(host.eventsNamed('anki_generation_event')))
+        .toBe('Completed'), { timeout: 5000 });
+      ids.push(db.one<{ id: string }>(`SELECT ac.id FROM anki_cards ac JOIN document_tasks dt ON ac.task_id = dt.id
+        WHERE dt.document_id = ?1 AND ac.is_error_card = 0`, [doc]).id);
+
+      const saved = await host.invoke<{ savedIds: string[] }>('save_anki_cards', { request: {
+        document_id: 'local-' + note_type, options,
+        cards: [{ id: null, front: cloze ? 'Local {{c1::cloze}}' : 'Local Basic', back: 'Answer',
+          text: cloze ? 'Local {{c1::cloze}}' : null, tags: [], images: [], template_id: null,
+          fields: { _source_anchor: cloze ? node : media, SourceAnchorUri: pdf } }],
+      } });
+      expect(saved.savedIds).toHaveLength(1);
+      ids.push(saved.savedIds[0]!);
+    }
+    vfs.run(`INSERT INTO vfs_anchor_edges (edge_id, source_kind, source_resource_id, source_sub_id, source_anchor_uri,
+      target_kind, target_resource_id, target_anchor_uri, created_at, updated_at)
+      VALUES ('edge', 'flashcard', ?1, '', 'ds-anchor://v1/flashcard/card', 'note', 'other', 'ds-anchor://v1/note/other', 0, 0)`, [ids[1]!]);
+    new FsrsReviewService(db).enqueueCards(ids);
+    const plan = await new DailySprintService(host.ctx).buildDailySprintPlan({ spaceId: null, enableAiVariants: false });
+    const cards = plan.items.filter(item => item.kind === 'fsrs_card');
+    const card = (index: number) => cards.find(item => item.ankiCardId === ids[index]);
+    expect(card(0)).toMatchObject({ cardFormat: 'qa', sourceAnchor: { anchorUri: pdf, page: 7, quote: 'selected' } });
+    expect(card(1)).toMatchObject({ cardFormat: 'qa', sourceAnchor: { anchorUri: media, startMs: 12000 } });
+    expect(card(2)).toMatchObject({ cardFormat: 'cloze', sourceAnchor: { kind: 'note', resourceId: 'note_1' } });
+    expect(card(3)).toMatchObject({ cardFormat: 'cloze', sourceAnchor: { anchorUri: node, nodeId: 'leaf' } });
+  });
+
+  it('uses only unambiguous live VFS entities for untyped references and preserves legacy URI strings', async () => {
+    const { db, storage, vfs } = setup();
+    vfs.exec(`CREATE TABLE __sync_id_aliases(table_name TEXT, remote_id TEXT, canonical_id TEXT);
+      INSERT INTO __sync_id_aliases VALUES ('resources','remote','res_book'), ('files','old_book','book');
+      INSERT INTO resources (id, hash, type, source_id, created_at, updated_at)
+        VALUES ('res_book', 'hash1', 'file', 'old_book', 0, 0), ('res_note', 'hash2', 'note', 'note', 0, 0),
+          ('ambiguous', 'hash3', 'file', NULL, 0, 0);
+      INSERT INTO notes (id, resource_id, title, created_at, updated_at) VALUES ('note', 'res_note', 'Note', 0, 0);
+      INSERT INTO files (id, resource_id, sha256, file_name, size, type, mime_type, created_at, updated_at, deleted_at) VALUES
+        ('book', NULL, '1', 'book', 1, 'document', 'application/pdf', 0, 0, NULL),
+        ('tb_office', NULL, '2', 'book.pdf', 1, 'document', 'application/msword', 0, 0, NULL),
+        ('att_epub', NULL, '3', 'book.pdf', 1, 'document', 'application/epub+zip', 0, 0, NULL),
+        ('deleted', NULL, '4', 'book.pdf', 1, 'document', 'application/pdf', 0, 0, 1),
+        ('audio', NULL, '5', 'sound', 1, 'audio', 'audio/mpeg', 0, 0, NULL),
+        ('generic', NULL, '6', 'book.pdf', 1, 'document', NULL, 0, 0, NULL),
+        ('a', 'ambiguous', '7', 'a', 1, 'document', 'application/pdf', 0, 0, NULL),
+        ('b', 'ambiguous', '8', 'b', 1, 'document', 'application/pdf', 0, 0, NULL);`);
+    const legacy = 'ds-anchor://v1/pdf/old?page=11&rect=0,0,0.5,0.5';
+    const missing = ['tb_office', 'att_epub', 'deleted', 'generic', 'tb_missing', 'att_missing', 'ambiguous'];
+    const refs: Record<string, unknown> = {
+      legacy, remote: { kind: 'resource', id: 'remote', page: 9, quote: 'excerpt' },
+      note: { kind: 'resource', source_id: 'res_note' }, audio: { kind: 'resource', resourceId: 'audio', startMs: 521 },
+      conflict: { kind: 'resource', id: 'book', anchorUri: 'ds-anchor://v1/pdf/other?page=2' },
+      mixed: { kind: 'resource', id: 'book', resourceId: 'audio' },
+      alias: { kind: 'resource', id: 'remote', anchorUri: 'ds-anchor://v1/pdf/book?page=7' },
+      cue: { kind: 'resource', id: 'audio', startMs: 0 },
+      upper: null, lower: null,
+      ...Object.fromEntries(missing.map(id => [id, { kind: 'resource', id, title: 'book.pdf', page: 4 }])),
+    };
+    for (const [id, source_ref] of Object.entries(refs)) {
+      seedCard(db, id, 'tb_unknown');
+      db.run('UPDATE anki_cards SET source_type = ?1 WHERE id = ?2', ['document', id]);
+      db.run('UPDATE document_tasks SET anki_generation_options_json = ?1 WHERE id = ?2',
+        [JSON.stringify({ source_ref }), 'task_' + id]);
+    }
+    db.exec(`UPDATE anki_cards SET back = '[媒体@other:00:01] [媒体@audio:00:19]' WHERE id = 'cue';
+      UPDATE anki_cards SET extra_fields_json = '{"SourceAnchorUri":"ds-anchor://v1/note/n?block=b"}' WHERE id = 'upper';
+      UPDATE anki_cards SET extra_fields_json = '{"_source_anchor":"invalid","source_anchor_uri":"ds-anchor://v1/pdf/f?page=2"}'
+        WHERE id = 'lower';`);
+    const host = await createTestHost({ plugins: [review, vfsRepos], provide: {
+      storage, paths: { appDataDir: dirname(db.path), os: { temp: tmpdir() }, dataSpaceDeviceId: async () => 'device' },
+    } });
+    hosts.push(host);
+    const plan = await new DailySprintService(host.ctx).buildDailySprintPlan({ spaceId: null, enableAiVariants: false, sprintBudgetMinutesOverride: 60 });
+    const anchors = new Map(plan.items.filter(item => item.kind === 'fsrs_card').map(item => [item.ankiCardId, item.sourceAnchor]));
+    expect(anchors.get('legacy')).toMatchObject({ anchorUri: legacy, resourceId: 'old', page: 11 });
+    expect(anchors.get('remote')).toMatchObject({ resourceId: 'book', kind: 'pdf', page: 9, quote: 'excerpt' });
+    expect(anchors.get('note')).toMatchObject({ resourceId: 'note', kind: 'note' });
+    expect(anchors.get('audio')).toMatchObject({ resourceId: 'audio', kind: 'media', startMs: 521, page: null });
+    expect(anchors.get('alias')).toMatchObject({ resourceId: 'book', anchorUri: 'ds-anchor://v1/pdf/book?page=7' });
+    expect(anchors.get('cue')).toMatchObject({ resourceId: 'audio', startMs: 19000 });
+    expect(anchors.get('upper')).toMatchObject({ kind: 'note', blockId: 'b' });
+    expect(anchors.get('lower')).toMatchObject({ kind: 'pdf', page: 2 });
+    for (const id of [...missing, 'conflict', 'mixed']) expect(anchors.get(id), id).toBeNull();
+  });
+
   it('expands canonical subfolders, nested/cyclic mounts and resource aliases without leaking a missing scope', () => {
     const { vfs } = setup();
     for (const [id, parent] of [['root', null], ['child', 'root'], ['shared', null], ['nested', null]] as const) {

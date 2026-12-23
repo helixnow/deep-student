@@ -7,6 +7,7 @@
  *   sibling migration tables are absent in standalone plugin tests.
  * - Hydrates active FSRS card states and `anki_cards` content for Smart Triage and Sprint playback.
  */
+import type { IdAliasRepository } from '../../vfs-repos/api.ts';
 import type { Row, SqlExecutor } from '../../../platform/storage/api.ts';
 import { readConfigObjectExact } from '../src/config-json.ts';
 import { appError, errorText } from '../src/errors.ts';
@@ -392,6 +393,55 @@ export function readFolderResourceIds(
   }
 }
 
+interface SprintEntity {
+  id: string;
+  kind: 'note' | 'mindmap' | 'qbank' | 'pdf' | 'media';
+}
+
+/** Resolve a resource handle to exactly one live entity, including synced IDs. */
+export function readSprintEntity(
+  db: SqlExecutor | null,
+  id: string,
+  aliases: IdAliasRepository | undefined,
+  debug: (message: string) => void,
+): SprintEntity | null {
+  if (!db) return null;
+  try {
+    const canonical = (table: string, key: string) => aliases?.resolvePersistedIdAlias(db, table, key) ?? key;
+    const resourceId = canonical('resources', id);
+    const resource = db.get<Row>('SELECT source_id, deleted_at FROM resources WHERE id = ?1', [resourceId]);
+    if (resource?.deleted_at != null) return null;
+    const sourceId = nullableTrimmedString(resource?.source_id) ?? id;
+    const rows = db.all<{ id: string; kind: 'note' | 'mindmap' | 'qbank' | 'file'; type: string | null; mime: string | null }>(
+      `SELECT id, 'file' AS kind, type, mime_type AS mime FROM files
+         WHERE (id = ?2 OR resource_id = ?1) AND deleted_at IS NULL AND status = 'active'
+       UNION ALL SELECT id, 'note', NULL, NULL FROM notes
+         WHERE (id = ?3 OR resource_id = ?1) AND deleted_at IS NULL
+       UNION ALL SELECT id, 'mindmap', NULL, NULL FROM mindmaps
+         WHERE (id = ?4 OR resource_id = ?1) AND deleted_at IS NULL
+       UNION ALL SELECT id, 'qbank', NULL, NULL FROM exam_sheets
+         WHERE (id = ?5 OR resource_id = ?1) AND deleted_at IS NULL`,
+      [resource ? resourceId : null, canonical('files', sourceId), canonical('notes', sourceId),
+        canonical('mindmaps', sourceId), canonical('exam_sheets', sourceId)],
+    );
+    if (rows.length !== 1) return null;
+    const row = rows[0]!;
+    if (row.kind !== 'file') return { id: row.id, kind: row.kind };
+    const type = row.type?.toLowerCase();
+    const mime = row.mime?.split(';')[0]?.trim().toLowerCase();
+    const generic = !mime || mime === 'application/octet-stream';
+    if ((mime === 'application/pdf' && ['document', 'file', 'pdf'].includes(type ?? ''))
+      || (generic && type === 'pdf')) return { id: row.id, kind: 'pdf' };
+    const media = type === 'audio' || type === 'video' || type === 'media';
+    if ((generic && media) || ((media || type === 'document' || type === 'file')
+      && (mime?.startsWith('audio/') || mime?.startsWith('video/')))) return { id: row.id, kind: 'media' };
+    return null;
+  } catch (error) {
+    debug(`[exam-sprint] VFS source unavailable: ${errorText(error)}`);
+    return null;
+  }
+}
+
 export function readOutboundAnchorForSource(
   vfsDb: SqlExecutor | null,
   sourceKind: string,
@@ -410,7 +460,7 @@ export function readOutboundAnchorForSource(
        WHERE source_kind = ?1
          AND source_resource_id = ?2
          AND (source_sub_id = ?3 OR ?3 = '')
-       ORDER BY CASE WHEN source_sub_id = ?3 THEN 0 ELSE 1 END, updated_at DESC
+       ORDER BY CASE WHEN source_sub_id = ?3 THEN 0 ELSE 1 END, updated_at DESC, edge_id ASC
        LIMIT 1`,
       [sourceKind, resourceId, subId],
     );
@@ -442,8 +492,10 @@ const ANKI_DECK_NAME_EXPR = `CASE WHEN json_valid(dt.anki_generation_options_jso
   THEN TRIM(CAST(json_extract(dt.anki_generation_options_json, '$.deck_name') AS TEXT))
   END`;
 
+// SQLite returns a bare string for scalar json_extract results. Keep the wire
+// value valid JSON for both historical URI strings and structured source refs.
 const ANKI_SOURCE_REF_EXPR = `CASE WHEN json_valid(dt.anki_generation_options_json)
-  THEN json_extract(dt.anki_generation_options_json, '$.source_ref')
+  THEN NULLIF(json_quote(json_extract(dt.anki_generation_options_json, '$.source_ref')), 'null')
   END`;
 
 function mapSprintCard(row: Row): ActiveFsrsSprintRow['card'] {

@@ -49,6 +49,7 @@ import { buildFsrsChangedPayloadAfterWrite } from './fsrs-events.ts';
 import { logicalDayBoundsMs } from './fsrs-scheduler.ts';
 import { DEFAULT_DECK_ID, MS_PER_DAY } from './fsrs-types.ts';
 import { localDateKey } from './local-date.ts';
+import { mediaCitationSecondsFor } from './media-source.ts';
 import {
   MistakeVariantGenerator,
   resolveVariantEligibility,
@@ -221,7 +222,7 @@ function sanitizeWireJsonValue(value: unknown): unknown {
 
 function normalizeAnchorKind(rawKind: string): SprintSourceAnchor['kind'] | null {
   const lower = rawKind.trim().toLowerCase();
-  if (lower === 'pdf' || lower === 'epub' || lower === 'textbook' || lower === 'file') return 'pdf';
+  if (lower === 'pdf') return 'pdf';
   if (lower === 'media' || lower === 'video' || lower === 'audio' || lower === 'bilibili') {
     return 'media';
   }
@@ -241,8 +242,8 @@ function parseDsAnchorUri(
   const qIndex = rest.indexOf('?');
   const pathPart = qIndex >= 0 ? rest.slice(0, qIndex) : rest;
   const queryPart = qIndex >= 0 ? rest.slice(qIndex + 1) : '';
-  const segments = pathPart.split('/').filter((seg) => seg.length > 0);
-  if (segments.length < 2) return null;
+  const segments = pathPart.split('/');
+  if (segments.length !== 2 || rest.includes('#')) return null;
 
   const kind = normalizeAnchorKind(segments[0]!);
   if (kind === null) return null;
@@ -250,9 +251,9 @@ function parseDsAnchorUri(
   try {
     resourceId = decodeURIComponent(segments[1]!);
   } catch {
-    resourceId = segments[1]!;
+    return null;
   }
-  if (resourceId.trim().length === 0) return null;
+  if (!resourceId.trim() || resourceId !== resourceId.trim() || resourceId.split('/').includes('..')) return null;
 
   let page: number | null = null;
   let startMs: number | null = null;
@@ -265,16 +266,27 @@ function parseDsAnchorUri(
   if (queryPart.length > 0) {
     const params = new URLSearchParams(queryPart);
     const pRaw = params.get('page') ?? params.get('p');
-    if (pRaw !== null && Number.isFinite(Number(pRaw))) {
-      page = Math.max(1, Math.trunc(Number(pRaw)));
+    if (pRaw !== null) {
+      page = Number(pRaw);
+      if (!/^\d+$/.test(pRaw) || !Number.isSafeInteger(page) || page < 1) return null;
     }
-    const msRaw = params.get('startMs') ?? params.get('t') ?? params.get('ms');
-    if (msRaw !== null && Number.isFinite(Number(msRaw))) {
-      startMs = Math.max(0, Math.trunc(Number(msRaw)));
+    const msRaw = params.get('t') ?? params.get('startMs') ?? params.get('ms');
+    if (msRaw !== null) {
+      startMs = Number(msRaw);
+      if (!/^\d+$/.test(msRaw) || !Number.isSafeInteger(startMs)) return null;
+    }
+    const end = params.get('end') ?? params.get('endMs');
+    if (kind === 'media' && end !== null &&
+      (!/^\d+$/.test(end) || !Number.isSafeInteger(Number(end)) || Number(end) < (startMs ?? 0))) return null;
+    if (kind === 'pdf' && params.has('rect')) {
+      const parts = params.get('rect')!.split(',');
+      const [x, y, w, h] = parts.map(Number) as [number, number, number, number];
+      if (parts.length !== 4 || parts.some(part => !part.trim() || !Number.isFinite(Number(part)))
+        || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1.000001 || y + h > 1.000001) return null;
     }
     blockId = nullableTrimmed(params.get('block') ?? params.get('blockId'));
     nodeId = nullableTrimmed(params.get('node') ?? params.get('nodeId'));
-    questionId = nullableTrimmed(params.get('question') ?? params.get('questionId'));
+    questionId = nullableTrimmed(params.get('q') ?? params.get('question') ?? params.get('questionId'));
     quote = nullableTrimmed(params.get('quote'));
     label = nullableTrimmed(params.get('label')) ?? label;
   }
@@ -299,6 +311,7 @@ function anchorFromOutboundEdge(
   if (edge.targetAnchorUri !== null) {
     const parsed = parseDsAnchorUri(edge.targetAnchorUri, edge.sourceLabel);
     if (parsed !== null) {
+      if (parsed.resourceId !== edge.targetResourceId) return null;
       return {
         ...parsed,
         page: parsed.page ?? edge.targetPage,
@@ -310,7 +323,7 @@ function anchorFromOutboundEdge(
   const kind = normalizeAnchorKind(edge.targetKind);
   if (kind === null) return null;
   return {
-    anchorUri: edge.targetAnchorUri,
+    anchorUri: null,
     kind,
     resourceId: edge.targetResourceId,
     label: edge.sourceLabel,
@@ -353,152 +366,85 @@ function resolveFsrsCardSourceAnchor(
   vfsDb: SqlExecutor | null,
   card: examSprintRepo.HydratedAnkiSprintCard,
   debug: (message: string) => void,
+  aliases: VfsReposService['idAlias'] | undefined,
 ): SprintSourceAnchor | null {
-  const edge = examSprintRepo.readOutboundAnchorForSource(
-    vfsDb,
-    'flashcard',
-    card.ankiCardId,
-    '',
-    debug,
-  );
-  if (edge !== null) {
+  // A task can span multiple nodes, time ranges or pages. Prefer the card's
+  // own projection, then legacy card fields, its edge, task and finally origin.
+  const fields = card.extraFields;
+  for (const uri of [fields._source_anchor, fields.SourceAnchorUri, fields.source_anchor_uri]) {
+    if (typeof uri !== 'string') continue;
+    const parsed = parseDsAnchorUri(uri, card.originalDocumentName);
+    if (parsed) return parsed;
+  }
+  const edge = examSprintRepo.readOutboundAnchorForSource(vfsDb, 'flashcard', card.ankiCardId, '', debug);
+  if (edge) {
     const resolved = anchorFromOutboundEdge(edge);
-    if (resolved !== null) return resolved;
+    if (resolved) return resolved;
   }
 
-  const fieldUri =
-    nullableTrimmed(card.extraFields.SourceAnchorUri) ??
-    nullableTrimmed(card.extraFields.source_anchor_uri);
-  if (fieldUri !== null) {
-    const parsed = parseDsAnchorUri(fieldUri, card.originalDocumentName);
-    if (parsed !== null) return parsed;
-  }
-
-  if (card.sourceRefJson !== null) {
+  let ref: unknown = null;
+  if (card.sourceRefJson) {
     try {
-      const parsedRef: unknown = JSON.parse(card.sourceRefJson);
-      if (typeof parsedRef === 'string') {
-        const fromUri = parseDsAnchorUri(parsedRef, card.originalDocumentName);
-        if (fromUri !== null) return fromUri;
-      } else if (isPlainRecord(parsedRef)) {
-        const uriCandidate = nullableTrimmed(
-          typeof parsedRef.anchorUri === 'string'
-            ? parsedRef.anchorUri
-            : typeof parsedRef.anchor_uri === 'string'
-              ? parsedRef.anchor_uri
-              : null,
-        );
-        if (uriCandidate !== null) {
-          const fromUri = parseDsAnchorUri(uriCandidate, card.originalDocumentName);
-          if (fromUri !== null) return fromUri;
-        }
-        const rawResId = nullableTrimmed(
-          typeof parsedRef.resourceId === 'string'
-            ? parsedRef.resourceId
-            : typeof parsedRef.source_id === 'string'
-              ? parsedRef.source_id
-              : null,
-        );
-        const rawKind = nullableTrimmed(
-          typeof parsedRef.kind === 'string'
-            ? parsedRef.kind
-            : typeof parsedRef.type === 'string'
-              ? parsedRef.type
-              : null,
-        );
-        if (rawResId !== null && rawKind !== null) {
-          const normalizedKind = normalizeAnchorKind(rawKind);
-          if (normalizedKind !== null) {
-            const pageVal =
-              typeof parsedRef.page === 'number' && Number.isFinite(parsedRef.page)
-                ? Math.max(1, Math.trunc(parsedRef.page))
-                : null;
-            const startMsVal =
-              typeof parsedRef.startMs === 'number' && Number.isFinite(parsedRef.startMs)
-                ? Math.max(0, Math.trunc(parsedRef.startMs))
-                : null;
-            return {
-              anchorUri: null,
-              kind: normalizedKind,
-              resourceId: rawResId,
-              label: card.originalDocumentName,
-              page: pageVal,
-              startMs: startMsVal,
-              blockId: nullableTrimmed(
-                typeof parsedRef.blockId === 'string' ? parsedRef.blockId : null,
-              ),
-              nodeId: null,
-              questionId: null,
-              quote: nullableTrimmed(typeof parsedRef.quote === 'string' ? parsedRef.quote : null),
-            };
-          }
-        }
-      }
+      ref = JSON.parse(card.sourceRefJson);
     } catch (error) {
       debug(`[exam-sprint] card source_ref parse skipped for ${card.ankiCardId}: ${errorText(error)}`);
     }
   }
+  if (typeof ref === 'string') return parseDsAnchorUri(ref, card.originalDocumentName);
 
-  const candidateId = card.sourceId ?? card.documentId;
-  const sourceType = card.sourceType?.toLowerCase() ?? '';
-  if (sourceType === 'note' || candidateId.startsWith('note_')) {
-    return {
-      anchorUri: `ds-anchor://v1/note/${encodeURIComponent(candidateId)}`,
-      kind: 'note',
-      resourceId: candidateId,
-      label: card.originalDocumentName,
-      page: null,
-      startMs: null,
-      blockId: null,
-      nodeId: null,
-      questionId: null,
-      quote: null,
+  const entity = (id: string) => examSprintRepo.readSprintEntity(vfsDb, id, aliases, debug);
+  if (isPlainRecord(ref)) {
+    const str = (value: unknown) => typeof value === 'string' ? nullableTrimmed(value) : null;
+    const ids = [str(ref.id), str(ref.resourceId), str(ref.source_id)].filter((id): id is string => !!id);
+    const id = ids[0];
+    const rawKind = (str(ref.kind) ?? str(ref.type) ?? '').toLowerCase();
+    const label = str(ref.title) ?? card.originalDocumentName;
+    const quote = str(ref.quote);
+    const uri = str(ref.anchorUri) ?? str(ref.anchor_uri);
+    const anchor = uri && parseDsAnchorUri(uri, label);
+    // Never combine a locator with another entity's id, title or excerpt.
+    const sameTarget = (other: string) => {
+      if (!id || other === id) return true;
+      const source = entity(id);
+      return source && source.id === entity(other)?.id;
     };
-  }
-  if (sourceType === 'pdf' || sourceType === 'textbook' || candidateId.startsWith('tb_')) {
+    if (ids.some(other => !sameTarget(other))) return null;
+    if (anchor) {
+      if (!sameTarget(anchor.resourceId)) return null;
+      const declared = normalizeAnchorKind(rawKind);
+      if (declared && declared !== anchor.kind) return null;
+      if (anchor.kind !== 'pdf' || anchor.page !== null) {
+        return { ...anchor, quote: anchor.quote ?? quote };
+      }
+    }
+    if (!id) return null;
+    const target = ['resource', 'textbook', 'file'].includes(rawKind) ? entity(id) : null;
+    const kind = target?.kind ?? normalizeAnchorKind(rawKind);
+    if (!kind) return null;
+    const resourceId = target?.id ?? id;
+    const cue = kind === 'media'
+      ? mediaCitationSecondsFor([card.front, card.back, card.text].join('\n'), resourceId) : null;
+    const startMs = cue !== null ? cue * 1000 : ref.startMs;
     return {
-      anchorUri: `ds-anchor://v1/pdf/${encodeURIComponent(candidateId)}`,
-      kind: 'pdf',
-      resourceId: candidateId,
-      label: card.originalDocumentName,
-      page: null,
-      startMs: null,
-      blockId: null,
-      nodeId: null,
-      questionId: null,
-      quote: null,
-    };
-  }
-  if (sourceType === 'mindmap' || candidateId.startsWith('mm_')) {
-    return {
-      anchorUri: `ds-anchor://v1/mindmap/${encodeURIComponent(candidateId)}`,
-      kind: 'mindmap',
-      resourceId: candidateId,
-      label: card.originalDocumentName,
-      page: null,
-      startMs: null,
-      blockId: null,
-      nodeId: null,
-      questionId: null,
-      quote: null,
-    };
-  }
-  if (sourceType === 'media' || candidateId.startsWith('att_')) {
-    return {
-      anchorUri: `ds-anchor://v1/media/${encodeURIComponent(candidateId)}`,
-      kind: 'media',
-      resourceId: candidateId,
-      label: card.originalDocumentName,
-      page: null,
-      startMs: null,
-      blockId: null,
-      nodeId: null,
-      questionId: null,
-      quote: null,
+      anchorUri: null, kind, resourceId, label, quote,
+      page: kind === 'pdf' && typeof ref.page === 'number' && Number.isSafeInteger(ref.page) && ref.page > 0
+        ? ref.page : null,
+      startMs: kind === 'media' && typeof startMs === 'number' && Number.isSafeInteger(startMs) && startMs >= 0
+        ? startMs : null,
+      blockId: kind === 'note' ? str(ref.blockId) : null,
+      nodeId: kind === 'mindmap' ? str(ref.nodeId) : null,
+      questionId: kind === 'qbank' ? str(ref.questionId) : null,
     };
   }
 
-  return null;
+  const id = card.sourceId ?? card.documentId;
+  const type = card.sourceType?.toLowerCase() ?? '';
+  const declared = normalizeAnchorKind(type);
+  const target = !declared && ['resource', 'file', 'textbook', 'document', ''].includes(type) ? entity(id) : null;
+  const kind = declared ?? target?.kind;
+  return kind
+    ? parseDsAnchorUri(`ds-anchor://v1/${kind}/${encodeURIComponent(target?.id ?? id)}`, card.originalDocumentName)
+    : null;
 }
 
 function resolveQuestionSourceAnchor(
@@ -1684,6 +1630,7 @@ export class DailySprintService {
     );
     const vfsDb = this.tryVfsDb();
     const debugLog = (msg: string) => this.logger().debug(msg);
+    const aliases = this.tryVfsRepos()?.idAlias;
     const queue: SprintQueueItem[] = [];
     for (const entry of evaluated.selected) {
       const signal = entry.input;
@@ -1701,7 +1648,7 @@ export class DailySprintService {
         ...entry,
         input: {
           ...signal, front: card.front, back: card.back, templateId: card.templateId, fields,
-          sourceAnchor: resolveFsrsCardSourceAnchor(vfsDb, card, debugLog),
+          sourceAnchor: resolveFsrsCardSourceAnchor(vfsDb, card, debugLog, aliases),
         },
       }));
     }

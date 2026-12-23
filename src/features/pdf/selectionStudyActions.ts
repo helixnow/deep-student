@@ -16,10 +16,11 @@
  * 为避免把 cardforge 打进 PDF chunk，调用方应通过本模块的懒加载包装进入。
  */
 
+import type { CardSourceRef } from '@/components/anki/cardforge/types';
 import type { TFunction } from 'i18next';
 import { APP_EVENTS, dispatchAppEvent, type PrefillChatInputDetail } from '@/events';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { serializeSemanticAnchor, type NormalizedRect } from '@/ui-kernel/contracts/interop';
+import { parseSemanticAnchor, serializeSemanticAnchor, type NormalizedRect } from '@/ui-kernel/contracts/interop';
 import {
   buildPdfQuoteHref,
   buildSelectionNoteContent,
@@ -136,6 +137,10 @@ export function sendSelectionToQuestionGeneration(
 }
 
 export interface SelectionCardInput extends SelectionSourceInfo {
+  sourceRef?: CardSourceRef;
+  sourceId?: string;
+  anchorUri?: string;
+  quote?: string;
   /** 选区前文（消歧用，可空） */
   contextBefore?: string;
   /** 选区后文（消歧用，可空） */
@@ -148,12 +153,26 @@ export interface SelectionCardInput extends SelectionSourceInfo {
  * 文案通过 getFixedT 固定到 chatV2 namespace——服务内部用裸 key 取词。
  */
 export async function makeCardsFromSelection(input: SelectionCardInput): Promise<void> {
+  const uri = input.sourceRef?.anchorUri ?? input.anchorUri;
+  const parsed = uri ? parseSemanticAnchor(uri) : null;
+  const id = input.sourceRef?.id ?? input.sourceId ?? parsed?.resourceId;
+  const anchor = parsed?.resourceId === id ? parsed : null;
+  const page = input.sourceRef?.page ?? input.page ?? (anchor?.kind === 'pdf' ? anchor.page : undefined);
+  const sourceRef: CardSourceRef | undefined = id ? {
+    kind: input.sourceRef?.kind ?? (anchor?.kind === 'note' ? 'note' : 'resource'),
+    id,
+    title: input.sourceRef?.title ?? input.sourceName,
+    page,
+    quote: input.sourceRef?.quote ?? input.quote ?? input.text.trim().slice(0, 200),
+    ...(anchor && (anchor.kind !== 'pdf' || anchor.page === page) ? { anchorUri: uri } : {}),
+  } : undefined;
   const [{ generateCardsFromSelection }, { default: i18n }] = await Promise.all([
     import('@/features/chat/services/selectionCardGeneration'),
     import('@/i18n'),
   ]);
   await generateCardsFromSelection({
     selectedText: input.text,
+    sourceRef,
     contextBefore: input.contextBefore,
     contextAfter: input.contextAfter,
     t: i18n.getFixedT(null, 'chatV2'),

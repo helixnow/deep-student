@@ -39,6 +39,15 @@ describe('CardAgent template selection', () => {
     });
   });
 
+  it('passes the precise source through the task options', async () => {
+    const sourceRef = {
+      kind: 'resource' as const, id: 'book', page: 2, quote: 'excerpt',
+      anchorUri: 'ds-anchor://v1/pdf/book?page=2&rect=0.1,0.2,0.3,0.4',
+    };
+    await new CardAgent().startGeneration({ content: 'a passage from a textbook', sourceRef });
+    expect(sentOptions().source_ref).toEqual(sourceRef);
+  });
+
   it('lets the model choose among all active templates when no default is set', async () => {
     defaultTemplateId = null;
     await new CardAgent().startGeneration({ content: '拉格朗日中值定理的条件与结论' });

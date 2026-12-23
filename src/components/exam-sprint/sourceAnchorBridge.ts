@@ -32,7 +32,7 @@ function nullableTrimmed(value: unknown): string | null {
 function normalizeAnchorKind(raw: unknown): SemanticAnchorKind | null {
   if (typeof raw !== 'string') return null;
   const lower = raw.trim().toLowerCase();
-  if (lower === 'pdf' || lower === 'textbook' || lower === 'file') return 'pdf';
+  if (lower === 'pdf') return 'pdf';
   if (lower === 'epub') return 'epub';
   if (lower === 'media' || lower === 'video' || lower === 'audio' || lower === 'bilibili') {
     return 'media';
