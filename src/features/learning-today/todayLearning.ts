@@ -15,6 +15,9 @@ import { requestLearningHubQuickAccess } from '@/features/learning-hub/navigatio
 
 export type LearningSource = 'cards' | 'mistakes' | 'notes';
 
+/** false refreshes all sources, true retries failures. Keep 'mistakes' for existing alarm callers. */
+export type TodayLearningRefresh = boolean | 'mistakes' | readonly LearningSource[];
+
 export interface TodayLearning {
   /** Affected counts are last known values, or unavailable on first load. */
   failed?: LearningSource[];
@@ -55,11 +58,12 @@ async function countNotesStatus(now: Date): Promise<{
 export async function loadTodayLearning(
   now = new Date(),
   previous?: TodayLearning,
-  retryOnly: boolean | 'mistakes' = false,
+  request: TodayLearningRefresh = false,
 ): Promise<TodayLearning> {
   const next: TodayLearning = previous ? { ...previous } : { cards: 0, mistakes: 0, notes: 0, dueNotes: [] };
-  const sources: LearningSource[] = retryOnly === 'mistakes' ? ['mistakes']
-    : retryOnly && previous ? previous.failed ?? [] : ['cards', 'mistakes', 'notes'];
+  const sources: readonly LearningSource[] = request === 'mistakes' ? ['mistakes']
+    : typeof request !== 'boolean' ? [...new Set(request)]
+    : request && previous ? previous.failed ?? [] : ['cards', 'mistakes', 'notes'];
   const results = await Promise.allSettled(sources.map(async (source) => {
     if (source === 'cards') {
       const stats = await invoke<{ due?: number; total?: number }>('fsrs_get_stats');
@@ -76,7 +80,7 @@ export async function loadTodayLearning(
       next.plansTotal = stats.total_plans;
       const delay = stats.next_refresh_in_ms;
       if (delay && delay > 0 && Number.isFinite(delay)) next.planRefreshAt = Date.now() + delay;
-    } else {
+    } else if (source === 'notes') {
       const notes = await countNotesStatus(now);
       next.notes = notes.dueNotes.length;
       next.dueNotes = notes.dueNotes;

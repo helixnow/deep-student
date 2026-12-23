@@ -114,8 +114,12 @@ export const ankiApiAdapter = {
         text: card.text ?? null,
         tags: card.tags ?? [],
         images: card.images ?? [],
-        // [AnkiApiAdapter] 关键：将 fields 传递给后端
-        fields: card.fields ?? card.extra_fields ?? {},
+        // Edited template values win, but the original source belongs to the card.
+        fields: {
+          ...card.extra_fields,
+          ...card.fields,
+          ...(card.extra_fields?._source_anchor ? { _source_anchor: card.extra_fields._source_anchor } : {}),
+        },
         template_id: card.template_id ?? params.templateId ?? null,
       }));
 

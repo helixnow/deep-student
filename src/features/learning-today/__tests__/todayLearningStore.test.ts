@@ -13,6 +13,7 @@ import { requestFlashcardsDueRefresh } from '@/events/flashcards';
 import {
   FSRS_DUE_REFRESH_EVENT,
   TODAY_LEARNING_REFRESH_EVENT,
+  ensureTodayLearning,
   getTodayLearningSnapshot,
   refreshTodayLearning,
   subscribeTodayLearning,
@@ -103,7 +104,7 @@ describe('todayLearningStore', () => {
     try {
       await Promise.resolve();
       expect(removeOld).toHaveBeenCalledTimes(1);
-      expect(removeNew).toHaveBeenCalledTimes(2);
+      expect(removeNew).toHaveBeenCalledTimes(3);
     } finally {
       unsubscribe();
     }
@@ -136,6 +137,7 @@ describe('todayLearningStore', () => {
       });
 
       expect(onChange).toHaveBeenCalledTimes(3);
+      expect(loadTodayLearning.mock.calls.map(call => call[2])).toEqual([false, ['cards'], ['cards']]);
     } finally {
       unsub();
     }
@@ -158,7 +160,7 @@ describe('todayLearningStore', () => {
       expect(getTodayLearningSnapshot().mistakes).toBe(0);
       await vi.advanceTimersByTimeAsync(1);
       expect(loadTodayLearning).toHaveBeenCalledTimes(3);
-      expect(loadTodayLearning.mock.calls[2]?.[2]).toBe('mistakes');
+      expect(loadTodayLearning.mock.calls[2]?.[2]).toEqual(['mistakes']);
       expect(getTodayLearningSnapshot().mistakes).toBe(1);
     } finally {
       unsubscribe();
@@ -190,42 +192,166 @@ describe('todayLearningStore', () => {
     expect(getTodayLearningSnapshot()).toMatchObject({ cards: 1, mistakes: 0, notes: 0 });
   });
 
-  it('refreshes on TODAY_LEARNING_REFRESH_EVENT, DSTU_FOLDER_CHANGE_EVENT, and review-changed Tauri events (BUG-18)', async () => {
-    const tauriHandlers = new Map<string, () => void>();
-    listen.mockImplementation(async (eventName: string, handler: () => void) => {
-      tauriHandlers.set(eventName, handler);
-      return () => {
-        if (tauriHandlers.get(eventName) === handler) tauriHandlers.delete(eventName);
-      };
-    });
-
-    let call = 0;
-    loadTodayLearning.mockImplementation(async () => {
-      call += 1;
-      return { cards: 0, mistakes: call, notes: call, dueNotes: [] };
-    });
-
-    const unsub = subscribeTodayLearning(() => {});
+  it('waits for fresh mistakes and due notes when a card read is already running', async () => {
+    const initial = { cards: 2, mistakes: 0, notes: 0, dueNotes: [] };
+    const dueNotes = [{ id: 'n1', name: 'Review', reviewDate: '2026-01-01' }];
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    loadTodayLearning.mockReset()
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce(async () => {
+        await blocked;
+        return { ...initial, cards: 1 };
+      })
+      .mockResolvedValueOnce({ cards: 1, mistakes: 3, notes: 1, dueNotes });
+    const unsubscribe = subscribeTodayLearning(() => {});
     try {
-      await vi.waitFor(() => expect(getTodayLearningSnapshot().mistakes).toBe(1));
-
-      window.dispatchEvent(new CustomEvent(TODAY_LEARNING_REFRESH_EVENT));
-      await vi.waitFor(() => expect(getTodayLearningSnapshot().mistakes).toBe(2));
-
-      window.dispatchEvent(new CustomEvent(DSTU_FOLDER_CHANGE_EVENT));
-      await vi.waitFor(() => expect(getTodayLearningSnapshot().mistakes).toBe(3));
-
-      await vi.waitFor(() => expect(tauriHandlers.has('review-changed')).toBe(true));
-      expect(tauriHandlers.has('review://changed')).toBe(true);
-      expect(tauriHandlers.has('fsrs://changed')).toBe(true);
-
-      tauriHandlers.get('review-changed')!();
-      await vi.waitFor(() => expect(getTodayLearningSnapshot().mistakes).toBe(4));
-
-      tauriHandlers.get('review://changed')!();
-      await vi.waitFor(() => expect(getTodayLearningSnapshot().mistakes).toBe(5));
+      await ensureTodayLearning();
+      requestFlashcardsDueRefresh();
+      await Promise.resolve();
+      expect(loadTodayLearning).toHaveBeenLastCalledWith(expect.any(Date), initial, ['cards']);
+      const fresh = ensureTodayLearning();
+      expect(ensureTodayLearning()).toBe(fresh);
+      release();
+      await fresh;
+      expect(loadTodayLearning.mock.calls.map(call => call[2])).toEqual([false, ['cards'], false]);
+      expect(getTodayLearningSnapshot()).toMatchObject({ mistakes: 3, notes: 1, dueNotes });
     } finally {
-      unsub();
+      release();
+      unsubscribe();
+    }
+  });
+
+  it.each(['before unmount', 'while unsubscribed'] as const)(
+    'replaces a full read started %s with one full read on remount',
+    async timing => {
+      const stale = { cards: 0, mistakes: 0, notes: 0, dueNotes: [] };
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      loadTodayLearning.mockReset()
+        .mockImplementationOnce(async () => {
+          await blocked;
+          return stale;
+        })
+        .mockResolvedValueOnce({ ...stale, mistakes: 2, notes: 4 });
+      if (timing === 'before unmount') subscribeTodayLearning(() => {})();
+      else void refreshTodayLearning();
+      const unsubscribe = subscribeTodayLearning(() => {});
+      try {
+        const fresh = ensureTodayLearning();
+        release();
+        await fresh;
+        expect(loadTodayLearning.mock.calls.map(call => call[2])).toEqual([false, false]);
+        expect(getTodayLearningSnapshot()).toMatchObject({ mistakes: 2, notes: 4 });
+      } finally {
+        release();
+        unsubscribe();
+      }
+    },
+  );
+
+  it.each([
+    { extra: [] as const, expected: ['mistakes'] },
+    { extra: ['notes', 'mistakes'] as const, expected: ['mistakes', 'notes'] },
+    { extra: ['notes', false, 'cards'] as const, expected: false },
+  ])('drains invalidations arriving during a card read (extra: $extra)', async ({ extra, expected }) => {
+    const initial = { cards: 3, mistakes: 2, notes: 1, dueNotes: [] };
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    loadTodayLearning.mockReset()
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce(async () => {
+        await blocked;
+        return { ...initial, cards: 1 };
+      })
+      .mockResolvedValueOnce({ ...initial, cards: 1, mistakes: 0 });
+    const unsubscribe = subscribeTodayLearning(() => {});
+    try {
+      await ensureTodayLearning();
+      const draining = refreshTodayLearning(['cards']);
+      await Promise.resolve();
+      expect(loadTodayLearning).toHaveBeenLastCalledWith(expect.any(Date), initial, ['cards']);
+      window.dispatchEvent(new CustomEvent(TODAY_LEARNING_REFRESH_EVENT, { detail: { sources: ['mistakes'] } }));
+      for (const source of extra) void refreshTodayLearning(source === false ? false : [source]);
+      release();
+      await draining;
+      expect(loadTodayLearning).toHaveBeenCalledTimes(3);
+      expect(loadTodayLearning).toHaveBeenLastCalledWith(expect.any(Date), { ...initial, cards: 1 }, expected);
+      expect(getTodayLearningSnapshot().mistakes).toBe(0);
+    } finally {
+      release();
+      unsubscribe();
+    }
+  });
+
+  it('refreshes notes for null and undefined DSTU payloads but skips typed files', async () => {
+    vi.useFakeTimers();
+    listen.mockReset().mockResolvedValue(() => {});
+    loadTodayLearning.mockReset().mockResolvedValue({ cards: 0, mistakes: 0, notes: 0, dueNotes: [] });
+    const unsubscribe = subscribeTodayLearning(() => {});
+    try {
+      await ensureTodayLearning();
+      const onChange = listen.mock.calls.find(([name]) => name === 'dstu:change')![1];
+      for (const payload of [null, undefined, { node: { type: 'file' } }]) {
+        expect(() => onChange({ payload })).not.toThrow();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(loadTodayLearning.mock.calls.map(call => call[2])).toEqual([false, ['notes'], ['notes']]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('routes generic, folder, metadata, FSRS and review notifications by source (BUG-18)', async () => {
+    vi.useFakeTimers();
+    const tauriHandlers = new Map<string, (event: { payload: unknown }) => void>();
+    listen.mockImplementation(async (eventName, handler) => {
+      tauriHandlers.set(eventName, handler);
+      return () => tauriHandlers.delete(eventName);
+    });
+    loadTodayLearning.mockReset().mockResolvedValue({ cards: 0, mistakes: 0, notes: 0, dueNotes: [] });
+    const unsubscribe = subscribeTodayLearning(() => {});
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      window.dispatchEvent(new CustomEvent(TODAY_LEARNING_REFRESH_EVENT));
+      await vi.advanceTimersByTimeAsync(0);
+      window.dispatchEvent(new CustomEvent(DSTU_FOLDER_CHANGE_EVENT));
+      await vi.advanceTimersByTimeAsync(0);
+      tauriHandlers.get('dstu:change')!({ payload: { type: 'updated', node: { type: 'note' } } });
+      await vi.advanceTimersByTimeAsync(0);
+      tauriHandlers.get('dstu:change')!({ payload: { type: 'updated', node: { type: 'file' } } });
+      for (const name of ['fsrs://changed', 'review-changed', 'review://changed']) {
+        tauriHandlers.get(name)!({ payload: {} });
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(loadTodayLearning.mock.calls.map(call => call[2])).toEqual([
+        false, false, ['notes'], ['notes'], ['cards'], ['mistakes'], ['mistakes'],
+      ]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('promotes a same-turn queued partial batch to a full refresh for full-count commands while keeping selective waits intact', async () => {
+    loadTodayLearning.mockReset()
+      .mockResolvedValueOnce({ cards: 1, mistakes: 0, notes: 1, dueNotes: [{ id: 'n1', name: 'N1', reviewDate: '2026-01-01' }] })
+      .mockResolvedValueOnce({ cards: 0, mistakes: 0, notes: 1, dueNotes: [{ id: 'n1', name: 'N1', reviewDate: '2026-01-01' }] })
+      .mockResolvedValueOnce({ cards: 0, mistakes: 0, notes: 0, dueNotes: [] });
+    const unsubscribe = subscribeTodayLearning(() => {});
+    try {
+      await ensureTodayLearning();
+      // Default ensureTodayLearning joins a queued selective batch without scanning notes.
+      void refreshTodayLearning(['cards']);
+      await ensureTodayLearning();
+      expect(loadTodayLearning.mock.calls[1]?.[2]).toEqual(['cards']);
+      // Programmatic full-count commands pass forceFull=true to promote queued partial work.
+      void refreshTodayLearning(['cards']);
+      await ensureTodayLearning(true);
+      expect(loadTodayLearning).toHaveBeenCalledTimes(3);
+      expect(loadTodayLearning.mock.calls[2]?.[2]).toBe(false);
+      expect(getTodayLearningSnapshot().notes).toBe(0);
+    } finally {
+      unsubscribe();
     }
   });
 });

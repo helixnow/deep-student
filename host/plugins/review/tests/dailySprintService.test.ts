@@ -147,7 +147,9 @@ async function mistakeSprintHarness(count: number) {
 
 describe('DailySprintService & dstu.review remote integration', () => {
   it('keeps cloze offsets relative to untrimmed text and caps decoding before traversing a large mindmap', async () => {
-    const { sprint, host } = await mistakeSprintHarness(0);
+    const { sprint, host, db } = await mistakeSprintHarness(0);
+    db.exec(`INSERT INTO resources (id, hash, type, created_at, updated_at) VALUES ('res_mm_1', 'map', 'mindmap', 0, 0);
+      INSERT INTO mindmaps (id, resource_id, title, created_at, updated_at) VALUES ('mm_1', 'res_mm_1', 'Map', 0, 0);`);
     const repos = host.ctx.get('vfsRepo') as VfsReposService;
     const hugeRoot = { id: 'root', text: 'Root', children: [
       { id: 'a_spaced', text: '  alpha beta  ', priority: 1, blankedRanges: [{ start: 8, end: 12 }] },
@@ -162,6 +164,19 @@ describe('DailySprintService & dstu.review remote integration', () => {
     expect(spaced?.kind === 'mindmap_cloze' && spaced.fullText).toBe('  alpha beta  ');
     expect(spaced?.kind === 'mindmap_cloze' && spaced.maskedText).toBe('  alpha ［ ？ ］  ');
     expect(plan.readinessBefore.totalActiveItems).toBe(499);
+  });
+
+  it('filters stale question links while keeping live secondary targets and the exam fallback', async () => {
+    const { sprint, questions } = await mistakeSprintHarness(1);
+    const question = questions.get('question_0')!;
+    question.source_refs = [{ source_id: 'missing', page: 1, bbox: null }];
+    const live = 'ds-anchor://v1/qbank/exam?q=other';
+    question.structured_data = { sourceAnchors: ['ds-anchor://v1/note/exam', live, 'ds-anchor://v1/pdf/missing?page=1'] };
+    const plan = await sprint.buildDailySprintPlan({ spaceId: null, enableAiVariants: false });
+    expect(plan.items[0]).toMatchObject({
+      structuredData: { sourceAnchors: [live] },
+      sourceAnchor: { kind: 'qbank', resourceId: 'exam', questionId: question.id },
+    });
   });
 
   it('recomputes budget and deferrals after cached variants lengthen choice mistakes', async () => {
@@ -216,6 +231,13 @@ describe('DailySprintService & dstu.review remote integration', () => {
     const mistakesDb = fixture.db;
     const vfsDb = fixture.storage.database('vfs');
     installVfsReviewAndMasterySchema(vfsDb);
+
+    vfsDb.exec(`INSERT INTO resources (id, hash, type, created_at, updated_at) VALUES
+        ('res_calc', 'calc', 'note', 0, 0), ('res_mm_calc_1', 'map', 'mindmap', 0, 0);
+      INSERT INTO notes (id, resource_id, title, created_at, updated_at) VALUES ('note_calc_1', 'res_calc', 'Notes', 0, 0);
+      INSERT INTO mindmaps (id, resource_id, title, created_at, updated_at) VALUES ('mm_calc_1', 'res_mm_calc_1', 'Map', 0, 0);
+      INSERT INTO files (id, sha256, file_name, size, mime_type, created_at, updated_at)
+        VALUES ('tb_stewart_1', 'stewart', 'Stewart', 1, 'application/pdf', 0, 0);`);
 
     // 1. Seed due FSRS card in mistakes DB (Cloze card with concept tag)
     mistakesDb.run(

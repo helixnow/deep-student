@@ -4,8 +4,9 @@
  * 观察闪卡到期 / 待办 / 制卡任务指标；execute 映射 workbenchBus 快捷动作。
  */
 import { workbenchBus } from '../../core/workbenchBus';
-import { getTodayLearningSnapshot, refreshTodayLearning } from '@/features/learning-today/todayLearningStore';
-import type { ActivationDispatchResult } from '../../core/workbenchBus';
+import { startTodayReview } from '@/components/exam-sprint/useSprintPreview';
+import { openTodayReviewTarget } from '@/features/learning-today/openTodayReview';
+import { ensureTodayLearning, getTodayLearningSnapshot, refreshTodayLearning } from '@/features/learning-today/todayLearningStore';
 import type {
   AgentActionResult,
   AppAgentManifest,
@@ -31,18 +32,6 @@ import {
 import { formatLocalDateKey } from '../../components/DesktopAgendaWidget';
 
 export const AI_DASHBOARD_TYPE_ID = 'aiDashboard';
-
-const FLASHCARDS_DUE_ACTIVATE = {
-  typeId: 'flashcards',
-  instanceKey: '',
-  action: 'startReview',
-  payload: { screen: 'session', mode: 'due' } as const,
-  fallbackLaunch: {
-    typeId: 'flashcards',
-    reason: 'api' as const,
-    payload: { screen: 'session', mode: 'due' } as const,
-  },
-};
 
 function dashboardRef(): string {
   return stableAgentRef(AI_DASHBOARD_TYPE_ID, 'briefing');
@@ -100,21 +89,22 @@ function launchAck(typeId: string): AgentActionResult {
   };
 }
 
-function activationActionResult(
-  activation: ActivationDispatchResult,
-  failureHint: string,
-): AgentActionResult {
-  const activationResult = activation.result ?? { handled: false };
-  const handled = activation.delivered && activationResult.handled;
-  return {
-    handled,
-    changed: handled,
-    acknowledged: activationResult.acknowledged ?? handled,
-    ...(handled ? {} : {
-      code: activationResult.code ?? 'ACTIVATION_FAILED',
-      hint: activationResult.hint ?? failureHint,
-    }),
-  };
+async function startReview(): Promise<AgentActionResult> {
+  const decision = await startTodayReview(async () => {
+    await ensureTodayLearning(true);
+    return getTodayLearningSnapshot();
+  });
+  if (decision.kind === 'none') {
+    const hints = {
+      loading: '复习计划正在加载，请稍后重试',
+      unavailable: '暂时无法读取复习计划，请重试',
+      empty: '今天没有待复习内容',
+      open: '已有进行中的冲刺',
+    };
+    return { handled: false, changed: false, code: 'REVIEW_UNAVAILABLE', hint: hints[decision.reason] };
+  }
+  if (decision.kind === 'review-notes') openTodayReviewTarget('notes');
+  return { handled: true, changed: true, acknowledged: true, details: { target: decision.kind } };
 }
 
 export const aiDashboardAgentManifest: AppAgentManifest = {
@@ -124,7 +114,7 @@ export const aiDashboardAgentManifest: AppAgentManifest = {
   capabilities: [
     {
       name: 'startReview',
-      description: '开始到期闪卡复习会话。',
+      description: '继续或开始今日冲刺，仅有笔记到期时打开笔记复习。',
       inputSchema: NO_ARGS_SCHEMA,
       risk: 'low',
       mutates: true,
@@ -205,8 +195,7 @@ export const aiDashboardAgentManifest: AppAgentManifest = {
   async execute(_ctx, action) {
     switch (action.name) {
       case 'startReview': {
-        const result = await workbenchBus.activateDetailed(FLASHCARDS_DUE_ACTIVATE);
-        return activationActionResult(result, '无法启动到期闪卡复习');
+        return startReview();
       }
       case 'openQbank':
         return launchAck('exam');
@@ -241,8 +230,7 @@ export const aiDashboardAgentManifest: AppAgentManifest = {
           ? (action.args as { actionId?: unknown }).actionId
           : undefined;
         if (actionId === 'start-review') {
-          const result = await workbenchBus.activateDetailed(FLASHCARDS_DUE_ACTIVATE);
-          return activationActionResult(result, '无法启动到期闪卡复习');
+          return startReview();
         }
         if (actionId === 'open-qbank') {
           return launchAck('exam');

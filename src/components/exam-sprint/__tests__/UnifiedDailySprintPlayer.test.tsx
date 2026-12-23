@@ -1,10 +1,11 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetCtInvokeHandlers, setCtInvokeHandlers } from '../../../../tests/ct/mocks/tauri-core-mock';
 import { getAppKernel } from '@/ui-kernel/bootstrap';
-import { resolveItemSourceAnchors } from '../sourceAnchorBridge';
+import { normalizeSprintAnchorInput, resolveItemSourceAnchors } from '../sourceAnchorBridge';
 import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
+import { loadSprintCheckpoint, isSprintCheckpointVolatile, saveSprintCheckpoint } from '../sprintCheckpointStorage';
 import { UnifiedDailySprintPlayer } from '../UnifiedDailySprintPlayer';
 import { buildFallbackSettlement, MINDMAP_RECITE_STATS_PREFIX } from '../sprintBridge';
 import type { SettleSprintSessionRequest } from '../sprintContracts';
@@ -179,6 +180,19 @@ function buildPlanFixture(): DailySprintPlan {
 }
 
 describe('UnifiedDailySprintPlayer', () => {
+  it('keeps the wire URI and exact location without promoting generic files to PDF', () => {
+    const anchorUri = 'ds-anchor://v1/pdf/book?page=7&rect=0.1,0.2,0.3,0.4&crop=fig%202';
+    expect(normalizeSprintAnchorInput({ kind: 'pdf', resourceId: 'book', page: 7, anchorUri })).toMatchObject({
+      canonicalUri: anchorUri,
+      semanticAnchor: { page: 7, rect: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 } },
+    });
+    expect(normalizeSprintAnchorInput('ds-anchor://v1/media/lecture?t=12000&end=15000')).toMatchObject({
+      startMs: 12000, endMs: 15000,
+    });
+    expect(normalizeSprintAnchorInput({ kind: 'file', resourceId: 'tb_doc', page: 7 })).toBeNull();
+    expect(normalizeSprintAnchorInput('ds-anchor://v1/textbook/tb_doc?page=7')).toBeNull();
+  });
+
   it('retains exact rectangles from all source fields while deduplicating repeated anchors', () => {
     const card = buildPlanFixture().items[0];
     if (card.kind !== 'fsrs_card') throw new Error('Missing FSRS fixture');
@@ -211,6 +225,113 @@ describe('UnifiedDailySprintPlayer', () => {
   beforeEach(() => {
     resetCtInvokeHandlers();
     localStorage.clear();
+  });
+
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  function startSavedRound() {
+    const plan = buildPlanFixture();
+    plan.items = plan.items.slice(0, 2);
+    const requests: SettleSprintSessionRequest[] = [];
+    setCtInvokeHandlers({ 'plugin:host|call': async (_cmd, payload) => {
+      if (payload?.method !== 'settleSprintSession') return null;
+      const request = (payload.args as SettleSprintSessionRequest[])[0]!;
+      requests.push(request);
+      return buildFallbackSettlement(request);
+    } });
+    const onClose = vi.fn();
+    const view = render(<UnifiedDailySprintPlayer initialPlan={plan} usePortal={false} onClose={onClose} />);
+    fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+    fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    expect(loadSprintCheckpoint(null)?.cursor).toBe(1);
+    const deny = () => { throw new DOMException('Denied', 'SecurityError'); };
+    const write = vi.spyOn(localStorage, 'setItem').mockImplementation(deny);
+    const remove = vi.spyOn(localStorage, 'removeItem').mockImplementation(deny);
+    return { plan, requests, onClose, view, write, remove };
+  }
+
+  it.each(['exit', 'last card', 'replacement'])('freezes %s until retry protects the session across reload', async (path) => {
+    const { plan, requests, view, write, remove } = startSavedRound();
+    if (path === 'exit') {
+      fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    } else if (path === 'last card') {
+      fireEvent.click(screen.getByTestId('sprint-reveal-button'));
+      fireEvent.click(screen.getByTestId('sprint-rate-3'));
+    } else {
+      view.unmount();
+      const next = { ...plan, planSessionId: 'new', items: plan.items.slice(0, 1) };
+      render(<UnifiedDailySprintPlayer initialPlan={next} usePortal={false} onClose={vi.fn()} />);
+    }
+    const retry = await screen.findByTestId('sprint-retry-save');
+    expect(screen.getByTestId('sprint-checkpoint-status')).toHaveTextContent('作答尚未提交');
+    expect(screen.queryByTestId('sprint-reveal-button')).toBeNull();
+    fireEvent.keyDown(window, { key: '3' });
+    fireEvent.click(retry);
+    expect(requests).toHaveLength(0);
+    expect(isSprintCheckpointVolatile(null)).toBe(false);
+    write.mockRestore();
+    await act(async () => { retry.click(); retry.click(); });
+    expect(requests).toHaveLength(1);
+    expect(requests[0].planSessionId).toBe(plan.planSessionId);
+    expect(requests[0].completedItems).toHaveLength(path === 'last card' ? 2 : 1);
+    if (path === 'replacement') {
+      expect(screen.getByTestId('sprint-progress-ordinal')).toHaveTextContent('1 / 1');
+    } else {
+      expect(screen.getByTestId('sprint-settlement-screen')).toBeInTheDocument();
+    }
+    // Cleanup still fails. Another window must see only the frozen receipt.
+    remove.mockRestore();
+    vi.resetModules();
+    const fresh = await import('../sprintCheckpointStorage');
+    expect(fresh.loadSprintCheckpoint(null)).toMatchObject({
+      settlementPending: true, completedRecords: requests[0].completedItems,
+    });
+  });
+
+  it('never silently submits a blocked exit on remount', async () => {
+    const { plan, view, requests, onClose } = startSavedRound();
+    fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    fireEvent.click(await screen.findByText('仍然退出'));
+    expect(onClose).toHaveBeenCalledOnce();
+    view.unmount();
+    vi.restoreAllMocks();
+    render(<UnifiedDailySprintPlayer initialPlan={plan} usePortal={false} onClose={onClose} />);
+    expect(screen.getByTestId('sprint-progress-ordinal')).toHaveTextContent('2 / 2');
+    expect(requests).toHaveLength(0);
+  });
+
+  it('rechecks a volatile replay after read access is revoked, then discards it on forced exit', async () => {
+    const { view, requests, onClose, remove } = startSavedRound();
+    view.unmount();
+    const old = loadSprintCheckpoint(null)!;
+    remove.mockRestore();
+    expect(saveSprintCheckpoint(null, { ...old, settlementPending: true }))
+      .toMatchObject({ ok: false, mayHaveEditableCopy: false });
+    expect(isSprintCheckpointVolatile(null)).toBe(true);
+    vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new DOMException('Denied', 'SecurityError'); });
+    render(<UnifiedDailySprintPlayer usePortal={false} onClose={onClose} />);
+    await screen.findByTestId('sprint-retry-save');
+    expect(requests).toHaveLength(0);
+    fireEvent.click(screen.getByTestId('sprint-player-exit'));
+    fireEvent.click(await screen.findByText('仍然退出'));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(isSprintCheckpointVolatile(null)).toBe(false);
+  });
+
+  it('traps Tab only while modal and leaves the healthy status out of the tab order', () => {
+    render(<UnifiedDailySprintPlayer initialPlan={buildPlanFixture()} usePortal={false} onClose={vi.fn()} />);
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveFocus();
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    const exit = screen.getByTestId('sprint-player-exit');
+    exit.focus();
+    fireEvent.keyDown(exit, { key: 'Tab', shiftKey: true });
+    expect(screen.getByTestId('sprint-reveal-button')).toHaveFocus();
+    fireEvent.click(screen.getByTestId('sprint-ask-ai'));
+    expect(dialog).not.toHaveAttribute('aria-modal');
+    exit.focus();
+    expect(fireEvent.keyDown(exit, { key: 'Tab', shiftKey: true })).toBe(true);
   });
 
   it('leaves scratchpad and nested contenteditable keystrokes alone, including IME and held keys', () => {
@@ -938,5 +1059,93 @@ describe('UnifiedDailySprintPlayer', () => {
       rootFolderId: null,
       defaultDeckIdOverride: null,
     });
+  });
+
+  it('discards volatile pending settlement on forced exit after a lost host reply', async () => {
+    const plan = buildPlanFixture();
+    let settleCalls = 0;
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        if (payload?.method === 'rateFsrsCard') return { ok: true };
+        if (payload?.method === 'settleSprintSession') {
+          settleCalls += 1;
+          throw new Error('network lost');
+        }
+        return null;
+      },
+    });
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    const onClose = vi.fn();
+    const { unmount } = render(
+      <UnifiedDailySprintPlayer
+        spaceId="space_calc"
+        initialPlan={plan}
+        usePortal={false}
+        onClose={onClose}
+      />,
+    );
+    try {
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-reveal-button')); });
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-rate-3')); });
+      // Exit early -> quota fails, removal succeeds -> submits settlement, host reply lost -> error phase
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-player-exit')); });
+      await screen.findByText(/网络|失败|network lost/i);
+      expect(settleCalls).toBe(1);
+      expect(isSprintCheckpointVolatile('space_calc')).toBe(true);
+
+      // Click close on error screen -> confirm "仍然退出" -> clears volatile marker
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-player-exit')); });
+      const confirmBtn = await screen.findByRole('button', { name: /仍然退出|Exit anyway/i });
+      await act(async () => { fireEvent.click(confirmBtn); });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(isSprintCheckpointVolatile('space_calc')).toBe(false);
+    } finally {
+      unmount();
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it('restores modal focus inside the dialog when successful retry removes the focused retry button', async () => {
+    const plan = buildPlanFixture();
+    setCtInvokeHandlers({
+      'plugin:host|call': async (_cmd, payload) => {
+        if (payload?.method === 'rateFsrsCard') return { ok: true };
+        return null;
+      },
+    });
+    let failWrites = true;
+    const origSetItem = localStorage.setItem.bind(localStorage);
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation((k: string, v: string) => {
+      if (failWrites) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      return origSetItem(k, v);
+    });
+    render(
+      <div>
+        <button type="button" data-testid="outside-bg-btn">Outside</button>
+        <UnifiedDailySprintPlayer
+          spaceId="space_calc"
+          initialPlan={plan}
+          usePortal={false}
+          onClose={vi.fn()}
+        />
+      </div>,
+    );
+    try {
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-reveal-button')); });
+      await act(async () => { fireEvent.click(screen.getByTestId('sprint-rate-3')); });
+      const retryBtn = await screen.findByTestId('sprint-retry-save');
+      retryBtn.focus();
+      expect(document.activeElement).toBe(retryBtn);
+
+      failWrites = false;
+      await act(async () => { fireEvent.click(retryBtn); });
+      await waitFor(() => expect(screen.queryByTestId('sprint-retry-save')).toBeNull());
+      const dialog = screen.getByTestId('unified-daily-sprint-player');
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    } finally {
+      setItemSpy.mockRestore();
+    }
   });
 });

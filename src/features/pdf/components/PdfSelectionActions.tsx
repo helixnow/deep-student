@@ -424,12 +424,12 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
   }, [containerRef, normalizeText]);
 
   const resolveExcerpt = useCallback((text: string) => {
-    const live = interopEnabled ? captureSelectionSnapshot() : null;
+    const live = selectionKind === 'pdf' && !selectionOverride ? captureSelectionSnapshot() : null;
     const snapshot = live ?? snapshotRef.current;
     return snapshot?.text === text
       ? { page: snapshot.page, rect: snapshot.rect }
       : { page: resolveSelectionPage(), rect: undefined };
-  }, [captureSelectionSnapshot, interopEnabled, resolveSelectionPage]);
+  }, [captureSelectionSnapshot, selectionKind, selectionOverride, resolveSelectionPage]);
 
   const handleSaveAsNote = useCallback((rawText: string, captured?: ReturnType<typeof resolveExcerpt>) => {
     const text = normalizeText(rawText);
@@ -497,20 +497,26 @@ export const PdfSelectionActions: React.FC<PdfSelectionActionsProps> = ({
     const text = normalizeText(rawText);
     // 动态 import：selectionCardGeneration 顶层静态依赖 cardforge 的 cardAgent，
     // 只在用户真点「制卡」时才载入，避免 cardforge 打进 PDF 侧 chunk
-    const page = resolveSelectionPage();
+    const { page, rect } = resolveExcerpt(text);
+    const anchorUri = pdfExcerptAnchorUri({
+      text, page, rect, sourceId: selectionSourceId, aliasResourceId: interopAliasResourceId, documentTitle,
+    });
     const input = {
       selectedText: text,
       contextBefore: selection.contextBefore,
       contextAfter: selection.contextAfter,
       sourceRef: selectionSourceId
-        ? { kind: 'resource' as const, id: selectionSourceId, title: documentTitle || undefined, page: typeof page === 'number' ? page : undefined, quote: text.slice(0, 120) }
+        ? {
+            kind: 'resource' as const, id: selectionSourceId, title: documentTitle || undefined,
+            page, quote: text.slice(0, 120), ...(anchorUri ? { anchorUri } : {}),
+          }
         : undefined,
       t,
     };
     void import('@/features/chat/services/selectionCardGeneration').then(
       ({ generateCardsFromSelection }) => generateCardsFromSelection(input)
     );
-  }, [normalizeText, selection.contextBefore, selection.contextAfter, t, resolveSelectionPage, selectionSourceId, documentTitle]);
+  }, [normalizeText, selection.contextBefore, selection.contextAfter, t, resolveExcerpt, selectionSourceId, interopAliasResourceId, documentTitle]);
 
   // Gap S2-A：1-Click 追加到当前活跃笔记（> quote + pdfref:// 回链 + View/Undo），无打开笔记时回退目录选择器
   const handleAppendToActiveNote = useCallback(

@@ -87,7 +87,7 @@ export interface AnchorEdgesAdapter {
 
 export type OpenAnchorAdapter = (
   anchor: SemanticAnchor,
-  options: { splitIfClosed: boolean },
+  options: { splitIfClosed: boolean; signal?: AbortSignal },
 ) => Promise<boolean> | boolean;
 
 export interface UiAnchorsHandle {
@@ -131,6 +131,7 @@ interface PendingRevealWaiter {
   readonly pulse: boolean;
   readonly signal?: AbortSignal;
   readonly callerSignal?: AbortSignal;
+  openAbort?: AbortController;
   claimed: boolean;
   readonly failedHandlers: Set<number>;
   promise: Promise<PendingWaiterOutcome>;
@@ -283,6 +284,8 @@ export class AnchorRegistry implements UiAnchorsHandle {
               entry, waiter.anchor, waiter.pulse, waiter.signal, waiter.targetScopeId, waiter.callerSignal,
             );
             if (ok && entry.active && !waiter.signal?.aborted) {
+              // Abort in-flight cold open only once a viewer has actually succeeded;
+              // a declined claim must leave fallback navigation intact.
               waiter.settle({ claimed: true, revealed: true });
               return;
             }
@@ -352,6 +355,7 @@ export class AnchorRegistry implements UiAnchorsHandle {
       if (handles.retry !== undefined) clearInterval(handles.retry);
       cleanupAbort();
       this.pendingWaiters.delete(waiter);
+      waiter.openAbort?.abort();
       if (!outcome.revealed) lifetime.abort();
       settleFn(outcome);
     };
@@ -461,16 +465,24 @@ export class AnchorRegistry implements UiAnchorsHandle {
     }
 
     const waiter = this.createPendingWaiter(anchor, pulse, options?.signal);
+    // The viewer can outlive the import that would have opened a second pane.
+    const openAbort = new AbortController();
+    waiter.openAbort = openAbort;
 
     let hostOpened = false;
-    void Promise.resolve().then(() => waiter.signal?.aborted || this.disposed
-      ? false : this.openAnchor!(anchor, { splitIfClosed: true })).then(
+    void Promise.resolve().then(() => openAbort.signal.aborted || this.disposed
+      ? false : this.openAnchor!(anchor, { splitIfClosed: true, signal: openAbort.signal })).then(
       opened => {
+        if (openAbort.signal.aborted) return;
         hostOpened = Boolean(opened);
         this.tryPendingReveal(waiter);
         if (!hostOpened && !waiter.claimed) waiter.cancel();
       },
-      error => { this.onError?.(error); waiter.cancel(); },
+      error => {
+        if (openAbort.signal.aborted) return;
+        this.onError?.(error);
+        waiter.cancel();
+      },
     );
 
     const pendingOutcome = await waiter.promise;

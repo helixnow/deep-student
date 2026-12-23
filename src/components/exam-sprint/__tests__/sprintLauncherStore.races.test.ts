@@ -1,3 +1,4 @@
+import { startTodayReview } from '../useSprintPreview';
 import { act, renderHook } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -33,6 +34,63 @@ describe('sprint readiness races', () => {
     resetSprintLauncherStoreForTest();
     vi.clearAllMocks();
     vi.mocked(fetchExamHorizonConfig).mockImplementation(async (id) => config(id!));
+  });
+
+  it('awaits the current request even after its predecessor rejects', async () => {
+    const ready = { ...createEmptyExamReadiness('new'), selectedSprintCount: 1 };
+    let rejectOld!: (error: Error) => void;
+    let finish!: (result: typeof ready) => void;
+    vi.mocked(fetchExamReadiness)
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const old = refreshSprintReadiness({ spaceId: 'old' });
+    const counts = vi.fn();
+    const launch = startTodayReview(counts);
+    const current = refreshSprintReadiness({ spaceId: 'new' });
+    rejectOld(new Error('old request'));
+    await old;
+    expect(getSprintLauncherSnapshot()).toMatchObject({ loadingReadiness: true, readinessError: false });
+    finish(ready);
+    await current;
+    expect(await launch).toMatchObject({ kind: 'start-active-sprint' });
+    expect(getSprintLauncherSnapshot().launchOptions?.spaceId).toBe('new');
+    expect(fetchExamReadiness).toHaveBeenCalledTimes(2);
+    expect(counts).not.toHaveBeenCalled();
+  });
+
+  it('uses a newer success when the refresh it awaited fails late', async () => {
+    let reject!: (error: Error) => void;
+    vi.mocked(fetchExamReadiness)
+      .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+      .mockResolvedValueOnce({ ...createEmptyExamReadiness('new'), selectedSprintCount: 1 });
+    const launch = startTodayReview(vi.fn());
+    await refreshSprintReadiness({ spaceId: 'new' });
+    reject(new Error('superseded'));
+    expect(await launch).toMatchObject({ kind: 'start-active-sprint' });
+    expect(getSprintLauncherSnapshot().launchOptions?.spaceId).toBe('new');
+  });
+
+  it('does not launch from stale readiness or fall through to counts on a same-space failure', async () => {
+    const ready = { ...createEmptyExamReadiness('space'), selectedSprintCount: 1 };
+    vi.mocked(fetchExamReadiness).mockResolvedValueOnce(ready)
+      .mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(ready);
+    await refreshSprintReadiness({ spaceId: 'space' });
+    const readCounts = vi.fn();
+    expect(await startTodayReview(readCounts)).toEqual({ kind: 'none', reason: 'unavailable' });
+    expect(getSprintLauncherSnapshot()).toMatchObject({ readinessError: true, readiness: null, isOpen: false });
+    expect(readCounts).not.toHaveBeenCalled();
+    expect(await startTodayReview(readCounts)).toMatchObject({ kind: 'start-active-sprint' });
+    expect(getSprintLauncherSnapshot()).toMatchObject({ readinessError: false, isOpen: true });
+  });
+
+  it('rechecks launch ownership after reading global counts', async () => {
+    vi.mocked(fetchExamReadiness).mockResolvedValueOnce(createEmptyExamReadiness(null));
+    const decision = await startTodayReview(async () => {
+      openDailySprint({ spaceId: 'other' });
+      return { cards: 2, mistakes: 0, notes: 0 };
+    });
+    expect(decision).toEqual({ kind: 'none', reason: 'open' });
+    expect(getSprintLauncherSnapshot().launchOptions?.spaceId).toBe('other');
   });
 
   it('tracks launches and scope without polling the library when only the player is mounted', async () => {

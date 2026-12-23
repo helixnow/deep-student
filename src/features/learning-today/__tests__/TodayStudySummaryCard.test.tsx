@@ -1,4 +1,5 @@
 import React from 'react';
+import { getLocalSprintDateKey, getSprintCheckpointStorageKey } from '@/components/exam-sprint/sprintCheckpointStorage';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -21,8 +22,9 @@ vi.mock('../openTodayReview', () => ({ openTodayReviewTarget }));
 vi.mock('../todayTodoCount', () => ({
   useTodayTodoCount: (externalCount?: number) => (typeof externalCount === 'number' ? externalCount : todoState.count),
 }));
-vi.mock('@/components/exam-sprint', () => ({
+vi.mock('@/components/exam-sprint/sprintLauncherStore', () => ({
   openDailySprint,
+  refreshSprintReadiness: vi.fn(),
   useSprintLauncherSnapshot: () => ({ readiness: sprintState.readiness }),
 }));
 
@@ -33,7 +35,7 @@ describe('TodayStudySummaryCard', () => {
     vi.clearAllMocks();
     Object.assign(snapshot, { cards: 0, mistakes: 0, notes: 0, dueNotes: [] });
     todoState.count = 0;
-    sprintState.readiness = null;
+    sprintState.readiness = { selectedSprintCount: 0, estimatedSprintMinutes: 0 };
   });
 
   it('returns null when nothing is due', () => {
@@ -111,5 +113,35 @@ describe('TodayStudySummaryCard', () => {
     // Zero-count categories are omitted to avoid visual clutter
     expect(screen.queryByTestId('today-summary-mistakes')).toBeNull();
     expect(screen.queryByTestId('today-summary-notes')).toBeNull();
+  });
+
+  it('shows a mindmap-only round without any category tiles', () => {
+    Object.assign(snapshot, { cardsTotal: 0, plansTotal: 0 });
+    sprintState.readiness = { selectedSprintCount: 2, estimatedSprintMinutes: 4 };
+
+    render(<TodayStudySummaryCard />);
+    fireEvent.click(screen.getByTestId('today-summary-sprint'));
+    expect(openDailySprint).toHaveBeenCalledWith({ source: 'todo-today' });
+  });
+
+  it('keeps a pending round available even when readiness cannot load', () => {
+    sprintState.readiness = null;
+    const key = getSprintCheckpointStorageKey(null);
+    localStorage.setItem(key, JSON.stringify({
+      version: 1, dateKey: getLocalSprintDateKey(), planSessionId: 'saved',
+      plan: { planSessionId: 'saved', items: [], config: { rootFolderId: 'old', defaultDeckId: 'deck' } },
+      queue: [{}, {}], cursor: 1, completedRecords: [{}], settlementPending: true,
+    }));
+    try {
+      render(<TodayStudySummaryCard />);
+      const cta = screen.getByTestId('today-summary-sprint');
+      expect(cta).toHaveTextContent('继续结算');
+      fireEvent.click(cta);
+      expect(openDailySprint).toHaveBeenCalledWith(expect.objectContaining({
+        spaceId: null, rootFolderId: 'old', defaultDeckIdOverride: 'deck',
+      }));
+    } finally {
+      localStorage.removeItem(key);
+    }
   });
 });

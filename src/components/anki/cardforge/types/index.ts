@@ -34,6 +34,7 @@ export type TaskAction = 'pause' | 'resume' | 'retry' | 'cancel';
 export interface CardSourceRef {
   kind: 'note' | 'resource';
   id: string;
+  anchorUri?: string;
   title?: string;
   page?: number;
   quote?: string;

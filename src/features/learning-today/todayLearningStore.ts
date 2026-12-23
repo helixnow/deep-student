@@ -3,7 +3,8 @@
  * 有订阅者才轮询（笔记复习需列出笔记，间隔放宽到 5 分钟），窗口回到前台或 FSRS / 冲刺写回事件到达时立即刷新。
  */
 import { listen } from '@tauri-apps/api/event';
-import { DSTU_FOLDER_CHANGE_EVENT } from '@/dstu/folderEvents';
+import type { DstuWatchEvent } from '@/dstu/types';
+import { watchNoteFolderChanges } from '@/dstu/watchNoteFolderChanges';
 import { addTypedEventListener } from '@/events';
 import {
   FLASHCARDS_CHANGED_EVENT,
@@ -11,34 +12,27 @@ import {
   FSRS_STATS_REFRESH_EVENT,
   subscribeFlashcardsDueRefresh,
 } from '@/events/flashcards';
-import { loadTodayLearning, type TodayLearning } from './todayLearning';
+import { loadTodayLearning, type LearningSource, type TodayLearning, type TodayLearningRefresh } from './todayLearning';
 
 const POLL_INTERVAL_MS = 5 * 60_000;
-const FSRS_CHANGED_TAURI_EVENT = 'fsrs://changed';
-const REVIEW_CHANGED_TAURI_EVENT = 'review://changed';
-const LEGACY_REVIEW_CHANGED_TAURI_EVENT = 'review-changed';
-const TAURI_REFRESH_EVENTS = [
-  FSRS_CHANGED_TAURI_EVENT,
-  REVIEW_CHANGED_TAURI_EVENT,
-  LEGACY_REVIEW_CHANGED_TAURI_EVENT,
-] as const;
 export const FSRS_DUE_REFRESH_EVENT = 'fsrs:due-refresh';
 export const TODAY_LEARNING_REFRESH_EVENT = 'learning-today:refresh';
-const WINDOW_REFRESH_EVENTS = [
+const CARD_REFRESH_EVENTS = [
   FSRS_DUE_REFRESH_EVENT,
   FSRS_STATS_REFRESH_EVENT,
   FSRS_LIBRARY_REFRESH_EVENT,
   FLASHCARDS_CHANGED_EVENT,
-  TODAY_LEARNING_REFRESH_EVENT,
-  DSTU_FOLDER_CHANGE_EVENT,
 ] as const;
 
 const EMPTY: TodayLearning = { cards: 0, mistakes: 0, notes: 0, dueNotes: [] };
+type RefreshScope = 'all' | Set<LearningSource>;
 
 let snapshot: TodayLearning = EMPTY;
 let inflight: Promise<void> | null = null;
 let planTimer: ReturnType<typeof setTimeout> | undefined;
-let refreshAgain = false;
+let activeScope: RefreshScope | null = null;
+let pending: RefreshScope | undefined;
+let subscriptionGap = true;
 let timer: ReturnType<typeof setInterval> | null = null;
 let disposeVisible: (() => void) | null = null;
 let disposeRefreshEvents: Array<() => void> = [];
@@ -51,9 +45,18 @@ export function getTodayLearningSnapshot(): TodayLearning {
   return snapshot;
 }
 
-/** A newly mounted view can join the shared first read without invalidating it. */
-export function ensureTodayLearning(): Promise<void> {
-  return inflight ?? refreshTodayLearning();
+/** Share a full read if it covers the latest subscription gap; pass true for full-count commands. */
+export function ensureTodayLearning(forceFull = false): Promise<void> {
+  if (inflight) {
+    if (pending === 'all') return inflight;
+    if (!subscriptionGap) {
+      if (activeScope === 'all') return inflight;
+      // Before a queued selective batch starts, a continuously watched snapshot only
+      // needs this turn's invalidated sources unless a command requires all counts.
+      if (!forceFull && activeScope === null && listeners.size > 0) return inflight;
+    }
+  }
+  return refreshTodayLearning(false);
 }
 
 function scheduleDueRefresh(midnight: number, at?: number): void {
@@ -67,35 +70,47 @@ function scheduleDueRefresh(midnight: number, at?: number): void {
   }, Math.max(0, Math.min(midnight, at ?? midnight) - Date.now()));
 }
 
-export function refreshTodayLearning(retryOnly: boolean | 'mistakes' = false): Promise<void> {
-  if (inflight) {
-    // A running read schedules its own deadline. A sync event must always
-    // invalidate that read, even if it arrived during the first render.
-    if (retryOnly !== 'mistakes') refreshAgain = true;
-    return inflight;
+export function refreshTodayLearning(request: TodayLearningRefresh = false): Promise<void> {
+  if (request === false) {
+    pending = 'all';
+  } else if (pending !== 'all') {
+    const sources = request === true ? snapshot.failed ?? [] : request === 'mistakes' ? ['mistakes'] as const : request;
+    pending ??= new Set();
+    for (const source of sources) pending.add(source);
   }
-  inflight = (async () => {
-    do {
-      refreshAgain = false;
+  return inflight ??= drainRefreshes();
+}
+
+async function drainRefreshes(): Promise<void> {
+  // A sprint or library mutation can emit several signals in the same turn.
+  // Start full reads immediately so a sync during startup still invalidates them.
+  if (pending !== 'all') await Promise.resolve();
+  try {
+    while (pending) {
+      activeScope = pending;
+      pending = undefined;
+      if (activeScope === 'all') subscriptionGap = false;
+      const sources = activeScope === 'all' ? false : [...activeScope];
       try {
         const now = new Date();
         const midnight = new Date(now).setHours(24, 0, 0, 0);
-        const next = await loadTodayLearning(now, snapshot, retryOnly);
-        retryOnly = false;
+        const next = await loadTodayLearning(now, snapshot, sources);
         // Reading a large note library can itself span the day boundary.
         if (Date.now() >= midnight) {
-          refreshAgain = true;
+          pending = 'all';
           continue;
         }
         scheduleDueRefresh(midnight, next.planRefreshAt);
         if (
           next.cards === snapshot.cards && next.mistakes === snapshot.mistakes && next.notes === snapshot.notes
           && next.failed?.join() === snapshot.failed?.join()
-          && next.dueNotes.length === snapshot.dueNotes.length
-          && next.dueNotes.every((note, index) => {
-            const old = snapshot.dueNotes[index];
-            return note.id === old.id && note.name === old.name && note.reviewDate === old.reviewDate;
-          })
+          && (next.dueNotes === snapshot.dueNotes || (
+            next.dueNotes.length === snapshot.dueNotes.length
+            && next.dueNotes.every((note, index) => {
+              const old = snapshot.dueNotes[index];
+              return note.id === old.id && note.name === old.name && note.reviewDate === old.reviewDate;
+            })
+          ))
           && next.planRefreshAt === snapshot.planRefreshAt
           && next.notesTotal === snapshot.notesTotal
           && next.cardsTotal === snapshot.cardsTotal && next.plansTotal === snapshot.plansTotal
@@ -105,11 +120,11 @@ export function refreshTodayLearning(retryOnly: boolean | 'mistakes' = false): P
       } catch {
         /* 保持上次快照 */
       }
-    } while (refreshAgain);
-  })().finally(() => {
+    }
+  } finally {
+    activeScope = null;
     inflight = null;
-  });
-  return inflight;
+  }
 }
 
 function start(): void {
@@ -129,18 +144,21 @@ function start(): void {
     undefined,
     'document',
   );
-  const triggerRefresh = () => {
-    void refreshTodayLearning();
-  };
-  unsubDueRefresh = subscribeFlashcardsDueRefresh(triggerRefresh);
-  disposeRefreshEvents = WINDOW_REFRESH_EVENTS.map((eventName) =>
-    addTypedEventListener(eventName, triggerRefresh),
-  );
+  const refreshCards = () => { void refreshTodayLearning(['cards']); };
+  const refreshNotes = () => { void refreshTodayLearning(['notes']); };
+  unsubDueRefresh = subscribeFlashcardsDueRefresh(refreshCards);
+  disposeRefreshEvents = [
+    ...CARD_REFRESH_EVENTS.map(eventName => addTypedEventListener(eventName, refreshCards)),
+    watchNoteFolderChanges(refreshNotes),
+    addTypedEventListener<{ sources?: LearningSource[] }>(TODAY_LEARNING_REFRESH_EVENT, detail => {
+      void refreshTodayLearning(detail?.sources);
+    }),
+  ];
   unlistenTauriEvents = [];
-  for (const eventName of TAURI_REFRESH_EVENTS) {
+  function subscribeHost<T>(eventName: string, refresh: (payload: T) => void) {
     try {
-      void listen(eventName, () => {
-        if (watcherId === id) void refreshTodayLearning();
+      void listen<T>(eventName, event => {
+        if (watcherId === id) refresh(event?.payload);
       })
         .then((unlisten) => {
           if (watcherId !== id) unlisten();
@@ -151,6 +169,15 @@ function start(): void {
       /* 非 Tauri / 测试环境 */
     }
   }
+  subscribeHost('fsrs://changed', refreshCards);
+  for (const name of ['review://changed', 'review-changed']) {
+    subscribeHost(name, () => { void refreshTodayLearning(['mistakes']); });
+  }
+  subscribeHost<DstuWatchEvent | null | undefined>('dstu:change', change => {
+    // Metadata changes arrive as updates. Deletions can omit the node.
+    const type = change?.node?.type;
+    if (!type || type === 'note' || type === 'folder') refreshNotes();
+  });
   void ensureTodayLearning();
 }
 
@@ -170,10 +197,15 @@ function stop(): void {
 }
 
 export function subscribeTodayLearning(listener: () => void): () => void {
+  // A read begun without watchers can miss changes up to this mount.
+  if (listeners.size === 0) subscriptionGap = true;
   listeners.add(listener);
   start();
   return () => {
     listeners.delete(listener);
-    if (listeners.size === 0) stop();
+    if (listeners.size === 0) {
+      subscriptionGap = true;
+      stop();
+    }
   };
 }

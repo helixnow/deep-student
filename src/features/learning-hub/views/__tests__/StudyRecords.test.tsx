@@ -2,7 +2,7 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { StudyRecords } from '../StudyRecords';
-import { manageStudyRecords, type StudyPage, type StudyRecord } from '@/api/memoryApi';
+import { manageStudyRecords, openStudySource, type StudyOpenResult, type StudyPage, type StudyRecord } from '@/api/memoryApi';
 
 const active = vi.hoisted(() => ({ id: 'current', listeners: new Set<() => void>() }));
 vi.mock('@/features/chat/core/session/sessionManager', () => ({
@@ -20,7 +20,10 @@ vi.mock('react-i18next', () => ({
       [key.split('.').pop(), options?.count].join(' ').trim(),
   }),
 }));
-vi.mock('@/api/memoryApi', () => ({ manageStudyRecords: vi.fn() }));
+const reveal = vi.hoisted(() => vi.fn());
+vi.mock('@/ui-kernel/bootstrap', () => ({ getAppKernel: () => ({ anchors: { reveal } }) }));
+vi.mock('@/api/memoryApi', () => ({ manageStudyRecords: vi.fn(), openStudySource: vi.fn() }));
+const authorize = vi.mocked(openStudySource);
 
 const manage = vi.mocked(manageStudyRecords);
 const item: StudyRecord = {
@@ -30,9 +33,9 @@ const item: StudyRecord = {
 const page: StudyPage = { items: [item], more: false, scope: '数学' };
 const restricted = { ...page, items: [{ ...item, content: null, sources: [] }] };
 
-function pendingPage() {
-  let resolve!: (value: StudyPage) => void;
-  const promise = new Promise<StudyPage>(done => { resolve = done; });
+function pendingPage<T = StudyPage>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
 
@@ -45,6 +48,8 @@ function openRecords() {
 
 beforeEach(() => {
   manage.mockReset();
+  authorize.mockReset();
+  reveal.mockReset();
   active.id = 'current';
 });
 afterEach(() => {
@@ -66,7 +71,9 @@ it('keeps mixed text and full IDs readable, including byte zero, without fetchin
   const details = summary.closest('details')!;
   expect(details.open).toBe(false);
   fireEvent.click(summary);
-  await waitFor(() => expect(screen.getByText(sourceId)).toBeVisible());
+  expect(screen.getByText(sourceId)).not.toBeVisible();
+  fireEvent.click(screen.getByText('sourceId'));
+  expect(screen.getByText(sourceId)).toBeVisible();
   expect(details).toHaveClass('min-w-0');
   for (const value of [id, sourceId]) expect(screen.getByText(value)).toHaveClass('break-all');
   for (const value of ['page 12', 'byte 0']) {
@@ -266,4 +273,191 @@ it('delays feedback until 300 ms and clears the timer on fast completion and unm
   expect(vi.getTimerCount()).toBe(1);
   view.unmount();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+async function showSources(sources: StudyRecord['sources']) {
+  manage.mockResolvedValueOnce({ ...page, items: [{ ...item, sources }] });
+  openRecords();
+  fireEvent.click(await screen.findByText('why'));
+  return screen.getAllByRole('listitem').map(row => within(row));
+}
+
+it('identifies untitled notes in the row and button while keeping full IDs collapsed', async () => {
+  const ids = ['note_1234567890abcdef111111', 'note_1234567890abcdef222222'];
+  const rows = await showSources(ids.map(id => ({
+    id, kind: 'vfs', title: null, sourceType: 'notes', canOpen: true, page: null, offset: null,
+  })));
+  rows.forEach((row, i) => {
+    const shortId = i === 0 ? 'note_123…111111' : 'note_123…222222';
+    expect(row.getByText(shortId)).toBeVisible();
+    expect(row.getByRole('button', { name: 'openSource notes ' + shortId })).toBeVisible();
+    expect(row.getByText(ids[i])).not.toBeVisible();
+    fireEvent.click(row.getByText('sourceId'));
+    expect(row.getByText(ids[i])).toBeVisible();
+  });
+});
+
+it('distinguishes pages and byte offsets of one PDF, falling back to ordinals for identical locations', async () => {
+  const pdf = { id: 'file_1234567890abcdef111111', kind: 'vfs', title: '讲义', sourceType: 'files', canOpen: true } as const;
+  const rows = await showSources([
+    { ...pdf, page: 2, offset: 0 }, { ...pdf, page: 3, offset: 0 },
+    { ...pdf, page: 3, offset: 9 }, { ...pdf, page: 3, offset: 9 },
+  ]);
+  const locations = ['page 2 byte 0', 'page 3 byte 0', 'page 3 byte 9 #3', 'page 3 byte 9 #4'];
+  rows.forEach((row, i) => {
+    expect(row.getByText('file_123…111111')).toBeVisible();
+    expect(row.getByText(i === 0 ? 'page 2' : 'page 3')).toBeVisible();
+    expect(row.getByText(i < 2 ? 'byte 0' : 'byte 9')).toBeVisible();
+    if (i >= 2) expect(row.getByText('#' + (i + 1))).toBeVisible();
+    expect(row.getByRole('button', { name: 'openSource 讲义 file_123…111111 ' + locations[i] })).toBeVisible();
+    expect(row.getByText(pdf.id)).not.toBeVisible();
+  });
+});
+
+it('distinguishes different IDs with the same compact form and title', async () => {
+  const rows = await showSources(['note_123aaaaaa111111', 'note_123bbbbbb111111'].map(id => ({
+    id, kind: 'vfs', title: '物理实验', canOpen: true, page: null, offset: null,
+  })));
+  rows.forEach((row, i) => {
+    expect(row.getByText('#' + (i + 1))).toBeVisible();
+    expect(row.getByRole('button', { name: 'openSource 物理实验 note_123…111111 #' + (i + 1) })).toBeVisible();
+  });
+});
+
+it('keeps a literal title distinct from another source’s generated name', async () => {
+  const note = { kind: 'vfs', sourceType: 'notes', canOpen: true, page: null, offset: null } as const;
+  const rows = await showSources([
+    { ...note, id: 'note_1234567890abcdef111111', title: null },
+    { ...note, id: 'note_other', title: 'notes note_123…111111' },
+  ]);
+  rows.forEach((row, i) => {
+    expect(row.getByText('#' + (i + 1))).toBeVisible();
+    expect(row.getByRole('button', { name: 'openSource notes note_123…111111 #' + (i + 1) })).toBeVisible();
+  });
+});
+
+it('renders STEM titles as visible plain text without extra IDs on unique labels', async () => {
+  const titles = ['微积分 dy/dx', '速度 (m/s)', '不等式 x < y', 'a<b>c', 'Array<T>', 'TCP/IP 协议', 'std::vector'];
+  const rows = await showSources(titles.map((title, i) => ({
+    id: 'note_' + i, kind: 'vfs', title, canOpen: true, page: null, offset: null,
+  })));
+  rows.forEach((row, i) => {
+    expect(row.getByText(titles[i])).toBeVisible();
+    expect(row.getByText(titles[i]).childElementCount).toBe(0);
+    expect(row.getByRole('button', { name: 'openSource ' + titles[i] })).toBeVisible();
+  });
+});
+
+const titled: StudyPage = {
+  ...page, items: [{ ...item, sources: [
+    { ...item.sources[0], title: '高等数学讲义', sourceType: 'files', canOpen: true },
+    { id: 'event_1', kind: 'event', title: '导数', sourceType: 'wrong', canOpen: true, page: null, offset: null },
+    { id: 'memo_1', kind: 'memory', title: '个人目标', canOpen: false, page: null, offset: null },
+  ] }],
+};
+const question = { kind: 'qbank', resourceId: 'exam_1', questionId: 'q_2' } as const;
+
+async function expandSources() {
+  manage.mockResolvedValueOnce(titled);
+  openRecords();
+  fireEvent.click(await screen.findByText('why'));
+  return screen.findByRole('button', { name: 'openSource 导数' });
+}
+
+it('keeps details expanded and checks only the selected button before revealing the authorized question', async () => {
+  const pending = pendingPage<StudyOpenResult>();
+  authorize.mockReturnValueOnce(pending.promise);
+  reveal.mockResolvedValueOnce({ ok: true, outcome: 'opened-and-revealed' });
+  const button = await expandSources();
+  expect(screen.getByText('高等数学讲义')).toBeVisible();
+  expect(screen.getByText('event · wrong')).toBeVisible();
+  expect(screen.getByText('个人目标')).toBeVisible();
+  expect(screen.queryByRole('button', { name: /个人目标/ })).toBeNull();
+  expect(screen.getByText('event_1')).not.toBeVisible();
+  fireEvent.click(within(button.closest('li')!).getByText('sourceId'));
+  expect(screen.getByText('event_1')).toBeVisible();
+  fireEvent.click(button);
+  fireEvent.click(button);
+  expect(authorize).toHaveBeenCalledTimes(1);
+  expect(authorize).toHaveBeenCalledWith('current', item.id, 2, 1);
+  expect(reveal).not.toHaveBeenCalled();
+  expect(button).toHaveAttribute('aria-busy', 'true');
+  expect(screen.getByText('opening')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'openSource 高等数学讲义' })).toBeEnabled();
+  expect(screen.getByText('event_1')).toBeVisible();
+  await act(async () => pending.resolve({ ok: true, target: question }));
+  expect(reveal).toHaveBeenCalledWith(question, expect.objectContaining({ splitIfClosed: true, pulse: true }));
+  expect(button).toHaveAttribute('aria-busy', 'false');
+  expect(screen.queryByRole('status')).toBeNull();
+});
+
+it.each(['stale', 'unauthorized'] as const)('clears a %s preview before rereading the current page', async reason => {
+  const next = pendingPage();
+  manage.mockResolvedValueOnce({ ...page, more: true }).mockResolvedValueOnce(titled).mockReturnValueOnce(next.promise);
+  authorize.mockResolvedValueOnce({ ok: false, reason });
+  openRecords();
+  fireEvent.click(await screen.findByText('next'));
+  await screen.findByText('sourceCount 3');
+  fireEvent.click(screen.getByText('why'));
+  fireEvent.click(screen.getByRole('button', { name: 'openSource 导数' }));
+  expect(await screen.findByText('sourceChanged')).toBeVisible();
+  expect(screen.queryByText('导数')).toBeNull();
+  expect(screen.queryByText('复习讲义')).toBeNull();
+  expect(manage).toHaveBeenLastCalledWith('current', 8, { action: 'list' });
+  await act(async () => next.resolve(restricted));
+  expect(screen.getByText('review')).toBeVisible();
+  expect(reveal).not.toHaveBeenCalled();
+});
+
+it.each(['session', 'scope', 'refresh'])('ignores a late authorization after a %s change', async change => {
+  const pending = pendingPage<StudyOpenResult>();
+  authorize.mockReturnValueOnce(pending.promise);
+  fireEvent.click(await expandSources());
+  manage.mockResolvedValueOnce(restricted);
+  if (change === 'session') {
+    act(() => {
+      active.id = 'other';
+      active.listeners.forEach(fn => fn());
+    });
+  } else {
+    if (change === 'scope') act(() => { window.dispatchEvent(new CustomEvent('study-space:changed')); });
+    else fireEvent.click(screen.getByText('refresh'));
+    expect(await screen.findByText('review')).toBeVisible();
+  }
+  await act(async () => pending.resolve({ ok: true, target: question }));
+  expect(screen.queryByText('导数')).toBeNull();
+  expect(reveal).not.toHaveBeenCalled();
+});
+
+it.each([
+  [false, 'unhandled', 'openError'],
+  [false, 'opened-and-revealed', 'openError'],
+  [true, 'invalid-anchor', 'openError'],
+  [true, 'opened-via-host', 'openedOnly'],
+] as const)('reports kernel result %s / %s without claiming exact focus', async (ok, outcome, message) => {
+  const target = { kind: 'pdf', resourceId: 'file_a', page: 3 } as const;
+  authorize.mockResolvedValueOnce({ ok: true, target });
+  reveal.mockResolvedValueOnce({ ok, outcome });
+  await expandSources();
+  fireEvent.click(screen.getByRole('button', { name: 'openSource 高等数学讲义' }));
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(reveal).toHaveBeenCalledWith(target, expect.anything());
+  expect(screen.getByText('byte 0')).toBeVisible();
+});
+
+it('keeps raw errors private and cancels pending viewer work on scope changes', async () => {
+  authorize.mockRejectedValueOnce(new Error('/private/path')).mockResolvedValueOnce({ ok: true, target: question });
+  const button = await expandSources();
+  fireEvent.click(button);
+  expect(await screen.findByText('openError')).toBeVisible();
+  expect(screen.queryByText(/private/)).toBeNull();
+  const pending = pendingPage<{ ok: boolean; outcome: string }>();
+  reveal.mockReturnValueOnce(pending.promise);
+  fireEvent.click(button);
+  await waitFor(() => expect(reveal).toHaveBeenCalledTimes(1));
+  manage.mockResolvedValueOnce(restricted);
+  act(() => { window.dispatchEvent(new CustomEvent('study-space:changed')); });
+  expect(reveal.mock.calls[0][1].signal.aborted).toBe(true);
+  await act(async () => pending.resolve({ ok: true, outcome: 'opened-via-host' }));
+  expect(screen.queryByText('openedOnly')).toBeNull();
 });

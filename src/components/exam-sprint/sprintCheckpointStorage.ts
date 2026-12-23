@@ -28,6 +28,23 @@ export interface PersistedSprintCheckpoint {
   elapsedSeconds: number;
 }
 
+export type SprintCheckpointResult =
+  | { ok: true }
+  | { ok: false; reason: 'quota' | 'storage-unavailable'; mayHaveEditableCopy: boolean };
+
+function storageFailure(error: unknown, mayHaveEditableCopy = true): SprintCheckpointResult {
+  return {
+    ok: false,
+    reason: isRecord(error) && error.name === 'QuotaExceededError' ? 'quota' : 'storage-unavailable',
+    mayHaveEditableCopy,
+  };
+}
+
+// The host may commit even when the reply is lost. If storage refuses the
+// pending marker, a remount must replay exactly those answers, never resume
+// the older editable queue. Release the copy on successful persistence/cleanup.
+const pendingInMemory = new Map<string, string>();
+
 // Storage events only reach other documents. Notify launchers in this window as well.
 const subscribers = new Set<() => void>();
 let stopListening: (() => void) | undefined;
@@ -79,9 +96,24 @@ export function loadSprintCheckpoint(
   return parseSprintCheckpoint(readSprintCheckpoint(scopeId));
 }
 
+export function isSprintCheckpointVolatile(scopeId: string | null | undefined): boolean {
+  return pendingInMemory.has(getSprintCheckpointStorageKey(scopeId));
+}
+
+export function discardVolatileCheckpoint(scopeId: string | null | undefined, planId: string) {
+  const key = getSprintCheckpointStorageKey(scopeId);
+  if (parseSprintCheckpoint(pendingInMemory.get(key) ?? null)?.planSessionId === planId) {
+    pendingInMemory.delete(key);
+    notifyCheckpoints();
+  }
+}
+
 export function readSprintCheckpoint(scopeId: string | null | undefined): string | null {
+  const key = getSprintCheckpointStorageKey(scopeId);
+  const pending = pendingInMemory.get(key);
+  if (pending) return pending;
   try {
-    return globalThis.localStorage?.getItem(getSprintCheckpointStorageKey(scopeId)) ?? null;
+    return globalThis.localStorage?.getItem(key) ?? null;
   } catch {
     return null;
   }
@@ -95,6 +127,7 @@ export function parseSprintCheckpoint(raw: string | null): PersistedSprintCheckp
     if (typeof parsed.planSessionId !== 'string' || !parsed.planSessionId.trim()) return null;
     if (typeof parsed.dateKey !== 'string' || !parsed.dateKey.trim()) return null;
     if (!isRecord(parsed.plan) || !Array.isArray(parsed.plan.items)) return null;
+    if (parsed.plan.planSessionId != null && parsed.plan.planSessionId !== parsed.planSessionId) return null;
     if (!Array.isArray(parsed.queue) || !Array.isArray(parsed.completedRecords)) return null;
     const aiHelpItemIds = Array.isArray(parsed.aiHelpItemIds)
       ? parsed.aiHelpItemIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
@@ -127,22 +160,18 @@ export function parseSprintCheckpoint(raw: string | null): PersistedSprintCheckp
   }
 }
 
+export type SprintCheckpointInput = Omit<PersistedSprintCheckpoint, 'version' | 'savedAtMs' | 'dateKey' | 'planSessionId'> & {
+  dateKey?: string;
+  savedAtMs?: number;
+};
+
 export function saveSprintCheckpoint(
   scopeId: string | null | undefined,
-  checkpoint: Omit<PersistedSprintCheckpoint, 'version' | 'savedAtMs' | 'dateKey' | 'planSessionId'> & {
-    dateKey?: string;
-    savedAtMs?: number;
-  },
-): void {
+  checkpoint: SprintCheckpointInput,
+): SprintCheckpointResult {
   const key = getSprintCheckpointStorageKey(scopeId);
   if (checkpoint.completedRecords.length === 0 && !checkpoint.aiHelpItemIds?.length) {
-    try {
-      globalThis.localStorage.removeItem(key);
-      notifyCheckpoints();
-    } catch {
-      // Ignore storage removal errors.
-    }
-    return;
+    return clearSprintCheckpoint(scopeId, checkpoint.plan.planSessionId);
   }
   const payload: PersistedSprintCheckpoint = {
     version: 1,
@@ -157,29 +186,51 @@ export function saveSprintCheckpoint(
     settlementPending: checkpoint.settlementPending,
     elapsedSeconds: Math.max(0, Math.trunc(checkpoint.elapsedSeconds)),
   };
+  let raw: string | undefined;
   try {
-    globalThis.localStorage.setItem(key, JSON.stringify(payload));
-    notifyCheckpoints();
-  } catch {
-    // Ignore storage quota / private mode failures.
+    raw = JSON.stringify(payload);
+    globalThis.localStorage.setItem(key, raw);
+  } catch (error) {
+    // Inspect durable storage directly. A volatile marker says nothing about
+    // what a fresh window can restore. Unknown storage state blocks dispatch.
+    let mayHaveEditableCopy = true;
+    try {
+      const storage = globalThis.localStorage;
+      const old = parseSprintCheckpoint(storage.getItem(key));
+      mayHaveEditableCopy = old?.planSessionId === payload.planSessionId && !old.settlementPending;
+      if (payload.settlementPending && mayHaveEditableCopy) {
+        storage.removeItem(key);
+        mayHaveEditableCopy = false;
+      }
+    } catch {
+      mayHaveEditableCopy = true;
+    }
+    if (payload.settlementPending && raw && !mayHaveEditableCopy) {
+      pendingInMemory.set(key, raw);
+      notifyCheckpoints();
+    }
+    return storageFailure(error, mayHaveEditableCopy);
   }
+  pendingInMemory.delete(key);
+  notifyCheckpoints();
+  return { ok: true };
 }
 
 export function clearSprintCheckpoint(
   scopeId: string | null | undefined,
   expectedPlanSessionId?: string | null,
-): void {
+): SprintCheckpointResult {
   const key = getSprintCheckpointStorageKey(scopeId);
   try {
-    if (expectedPlanSessionId) {
-      const existing = loadSprintCheckpoint(scopeId);
-      if (existing && existing.planSessionId !== expectedPlanSessionId) {
-        return;
-      }
+    const existing = parseSprintCheckpoint(globalThis.localStorage.getItem(key));
+    if (!expectedPlanSessionId || !existing || existing.planSessionId === expectedPlanSessionId) {
+      globalThis.localStorage.removeItem(key);
     }
-    globalThis.localStorage.removeItem(key);
-    notifyCheckpoints();
-  } catch {
-    // Ignore storage removal errors.
+  } catch (error) {
+    return storageFailure(error);
   }
+  const pending = parseSprintCheckpoint(pendingInMemory.get(key) ?? null);
+  if (!expectedPlanSessionId || pending?.planSessionId === expectedPlanSessionId) pendingInMemory.delete(key);
+  notifyCheckpoints();
+  return { ok: true };
 }

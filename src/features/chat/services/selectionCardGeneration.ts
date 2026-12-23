@@ -14,6 +14,8 @@
 import type { CardSourceRef } from '@/components/anki/cardforge/types';
 import type { TFunction } from 'i18next';
 import type { ContextRef } from '../context/types';
+import { selectionAnchor } from '@/dstu/selectionAnchor';
+import { serializeSemanticAnchor } from '@/ui-kernel/contracts/interop';
 import { loadSelection } from '../context/messageSelections';
 import { invoke } from '@tauri-apps/api/core';
 import { cardAgent } from '@/components/anki/cardforge';
@@ -93,17 +95,26 @@ export function buildSelectionDeckName(base: string, sourceRef?: CardSourceRef):
 async function selectionCardSource(selections?: ContextRef[]): Promise<CardSourceRef | undefined> {
   if (selections?.length !== 1) return undefined;
   const snapshot = await loadSelection(selections[0]);
-  if (!snapshot || snapshot.source.kind !== 'pdf') return undefined;
+  if (!snapshot) return undefined;
   const { source, text } = snapshot;
+  const anchor = selectionAnchor(source);
+  if (source.anchorUri && !anchor) return undefined;
+  const excerpt = {
+    ...(typeof source.title === 'string' ? { title: source.title } : {}),
+    // Page contexts may include reading instructions or an entire page.
+    ...(!source.pagesContext ? { quote: text.trim().slice(0, 200) } : {}),
+  };
+  if (anchor?.kind === 'note') {
+    return { kind: 'note', id: anchor.resourceId, anchorUri: source.anchorUri, ...excerpt };
+  }
+  if (source.kind !== 'pdf') return undefined;
   const id = typeof source.sourceId === 'string' ? source.sourceId.trim() : '';
   const page = Number(/^page:([1-9]\d*)$/.exec(source.locator ?? '')?.[1]);
   if (!id || !Number.isSafeInteger(page)) return undefined;
-  return {
-    kind: 'resource', id, page,
-    ...(typeof source.title === 'string' ? { title: source.title } : {}),
-    // Page contexts include reading instructions and may contain the entire page.
-    ...(!source.pagesContext ? { quote: text.trim().slice(0, 200) } : {}),
-  };
+  const anchorUri = source.pagesContext && anchor?.kind === 'pdf' && anchor.quote
+    ? serializeSemanticAnchor({ ...anchor, quote: undefined })
+    : source.anchorUri;
+  return { kind: 'resource', id, page, ...excerpt, ...(anchorUri ? { anchorUri } : {}) };
 }
 
 function navigateToTaskDashboard(): void {

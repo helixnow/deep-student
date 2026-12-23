@@ -1,16 +1,49 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { LockSimple, Notebook, SpinnerGap, WarningCircle } from '@phosphor-icons/react';
+import { ArrowSquareOut, LockSimple, Notebook, SpinnerGap, WarningCircle } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { sessionManager } from '@/features/chat/core/session/sessionManager';
 import { DsButton } from '@/components/ui/DsButton';
-import { manageStudyRecords, type StudyChange, type StudyPage } from '@/api/memoryApi';
+import { addTypedEventListener } from '@/events';
+import { STUDY_SPACE_CHANGED_EVENT } from '@/shared/study-space/types';
+import { getAppKernel } from '@/ui-kernel/bootstrap';
+import { manageStudyRecords, openStudySource, type StudyChange, type StudyPage, type StudyRecord } from '@/api/memoryApi';
 
 const current = () => sessionManager.getCurrentSessionId();
 const subscribe = (onChange: () => void) => sessionManager.subscribe(onChange);
 
+function compact(value: string) {
+  return value.length > 15 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value;
+}
+
+function sourceRows(sources: StudyRecord['sources'], label: (key: string) => string) {
+  const rows = sources.map(source => {
+    const type = label(source.sourceType || source.kind);
+    const primary = source.title || type;
+    const shortId = source.id.length > 15 ? compact(source.id) : '…' + source.id.slice(1).slice(-6);
+    return { source, type, primary, shortId };
+  });
+  const named = rows.map(({ source, type, primary, shortId }) => {
+    const peers = rows.filter(row => row.primary === primary);
+    if (source.title && peers.length === 1) return { source, type, name: primary };
+    // Multiple verified excerpts may share a document ID.
+    const useLocation = peers.some(row => row.source !== source && row.shortId === shortId);
+    const name = [
+      primary, shortId,
+      useLocation && source.page != null && `${label('page')} ${source.page}`,
+      useLocation && source.offset != null && `${label('byte')} ${source.offset}`,
+    ].filter(Boolean).join(' ');
+    return { source, type, name, shortId };
+  });
+  // Compare the final names too. A literal title can equal another row's generated name.
+  return named.map((row, index) => {
+    const ambiguous = named.some((other, i) => i !== index &&
+      (row.name === other.name || row.name === `${other.name} #${i + 1}`));
+    const ordinal = ambiguous ? '#' + (index + 1) : undefined;
+    return { ...row, ordinal, name: ordinal ? row.name + ' ' + ordinal : row.name };
+  });
+}
+
 function RestrictedRecordId({ id, items }: { id: string; items: StudyPage['items'] }) {
-  const compact = (value: string) =>
-    value.length > 15 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value;
   const shortId = compact(id);
   const ambiguous = items.some(other =>
     other.content === null && other.id !== id && compact(other.id) === shortId
@@ -38,8 +71,33 @@ function RecordsForSession({ session }: { session: string }) {
   const [error, setError] = useState<'loadError' | 'error' | null>(null);
   const [edit, setEdit] = useState<{ id: string; text: string; remove: boolean } | null>(null);
   const sequence = useRef(0);
+  const navigation = useRef<AbortController | null>(null);
+  const panel = useRef<HTMLDetailsElement>(null);
+  const [opening, setOpening] = useState<{ id: string; index: number } | null>(null);
+  const [feedback, setFeedback] = useState<'sourceChanged' | {
+    id: string; index: number; message: 'openError' | 'openedOnly';
+  } | null>(null);
 
-  useEffect(() => () => { sequence.current++; }, []);
+  function cancelNavigation() {
+    navigation.current?.abort();
+    navigation.current = null;
+    setOpening(null);
+  }
+
+  useEffect(() => {
+    const off = addTypedEventListener(STUDY_SPACE_CHANGED_EVENT, () => {
+      if (!panel.current?.open) return;
+      setPage(null);
+      setEdit(null);
+      void load(0);
+    });
+    return () => {
+      off();
+      sequence.current++;
+      navigation.current?.abort();
+    };
+  }, [session]);
+
   useEffect(() => {
     if (!busy) {
       setShowBusy(false);
@@ -50,6 +108,8 @@ function RecordsForSession({ session }: { session: string }) {
   }, [busy]);
 
   async function load(next = offset, change: StudyChange = { action: 'list' }) {
+    cancelNavigation();
+    setFeedback(null);
     const seq = ++sequence.current;
     setBusy(true);
     try {
@@ -71,15 +131,61 @@ function RecordsForSession({ session }: { session: string }) {
     }
   }
 
+  async function openSource(item: StudyRecord, index: number) {
+    if (busy || current() !== session || (opening?.id === item.id && opening.index === index)) return;
+    navigation.current?.abort();
+    const controller = new AbortController();
+    navigation.current = controller;
+    const { signal } = controller;
+    const isCurrent = () => !signal.aborted && current() === session && panel.current?.open;
+    const row = { id: item.id, index };
+    setOpening(row);
+    setFeedback(null);
+    try {
+      const result = await openStudySource(session, item.id, item.revision, index);
+      if (!isCurrent()) return;
+      if (result.ok === false) {
+        if (result.reason === 'unavailable') {
+          setFeedback({ ...row, message: 'openError' });
+        } else {
+          // Clear revoked content immediately, even if the next page read fails.
+          setPage(null);
+          setEdit(null);
+          void load();
+          setFeedback('sourceChanged');
+        }
+        return;
+      }
+      const reveal = await getAppKernel().anchors.reveal(result.target, {
+        splitIfClosed: true, pulse: true, signal,
+      });
+      if (!isCurrent()) return;
+      if (reveal.ok && reveal.outcome === 'opened-via-host') setFeedback({ ...row, message: 'openedOnly' });
+      else if (!reveal.ok || !['revealed-in-open-pane', 'opened-and-revealed'].includes(reveal.outcome)) {
+        setFeedback({ ...row, message: 'openError' });
+      }
+    } catch {
+      if (isCurrent()) setFeedback({ ...row, message: 'openError' });
+    } finally {
+      if (navigation.current === controller) {
+        navigation.current = null;
+        setOpening(null);
+      }
+    }
+  }
+
   return (
     <details
-      className="min-w-0 text-xs [overflow-wrap:anywhere] [@media(pointer:coarse)]:[&_button]:min-w-11"
+      ref={panel}
+      className="min-w-0 text-xs [overflow-wrap:anywhere] [@media(pointer:coarse)]:[&_button]:min-w-11 [@media(pointer:coarse)]:[&_summary]:min-w-11 [@media(pointer:coarse)]:[&_summary]:min-h-11"
       onToggle={e => {
         if (e.target !== e.currentTarget) return;
         if (e.currentTarget.open) {
           void load(0);
         } else {
           sequence.current++;
+          cancelNavigation();
+          setFeedback(null);
           setPage(null);
           setOffset(0);
           setEdit(null);
@@ -88,7 +194,7 @@ function RecordsForSession({ session }: { session: string }) {
         }
       }}
     >
-      <summary className="cursor-pointer py-1 font-medium [@media(pointer:coarse)]:min-h-11">
+      <summary className="cursor-pointer py-1 font-medium">
         {label('title')}
       </summary>
       <div className="flex items-center gap-2 text-muted-foreground">
@@ -105,6 +211,9 @@ function RecordsForSession({ session }: { session: string }) {
           {label('refresh')}
         </DsButton>
       </div>
+      {feedback === 'sourceChanged' && (
+        <p role="status" className="py-2 text-muted-foreground">{label(feedback)}</p>
+      )}
       {error && (
         <div role="alert" className="flex flex-wrap items-center gap-2 py-3">
           <WarningCircle size={20} weight="duotone" className="text-destructive" aria-hidden="true" />
@@ -148,26 +257,69 @@ function RecordsForSession({ session }: { session: string }) {
             </div>
             {item.content !== null && (
               <details className="min-w-0 text-muted-foreground">
-                <summary className="w-fit max-w-full cursor-pointer py-1 hover:text-foreground [@media(pointer:coarse)]:min-h-11">
+                <summary className="w-fit max-w-full cursor-pointer py-1 [@media(hover:hover)]:hover:text-foreground">
                   {label('why')}
                 </summary>
-                <p>{label('recordId')} <code className="break-all">{item.id}</code></p>
-                <ul className="space-y-2">
-                  {item.sources.map((s, i) => (
-                    <li key={i} className="min-w-0">
-                      <div className="flex flex-wrap gap-x-3">
-                        <span>{label(s.kind)}</span>
-                        {s.page !== null && s.page !== undefined && (
-                          <span className="whitespace-nowrap tabular-nums">{label('page')} {s.page}</span>
+                <ul className="divide-y divide-border/60">
+                  {sourceRows(item.sources, label).map(({ source: s, type, name, shortId, ordinal }, i) => {
+                    const checking = opening?.id === item.id && opening.index === i;
+                    const showKind = s.sourceType && (s.kind === 'event' || s.kind === 'claim');
+                    const action = label(checking ? 'opening' : 'openSource');
+                    return (
+                      <li key={i} className="min-w-0 py-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="min-w-0 flex-1 basis-40">
+                            {s.title && <p dir="auto" className="text-sm font-medium text-foreground">{s.title}</p>}
+                            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                              <span>{showKind ? label(s.kind) + ' · ' : ''}{type}</span>
+                              {shortId && <code className="min-w-0 break-all">{shortId}</code>}
+                              {s.page != null && (
+                                <span className="whitespace-nowrap tabular-nums">{label('page')} {s.page}</span>
+                              )}
+                              {s.offset != null && (
+                                <span className="whitespace-nowrap tabular-nums">{label('byte')} {s.offset}</span>
+                              )}
+                              {ordinal && <span className="tabular-nums">{ordinal}</span>}
+                            </div>
+                          </div>
+                          {s.canOpen && (
+                            <DsButton variant="outline" size="sm" disabled={busy} aria-disabled={checking}
+                              aria-busy={checking}
+                              aria-label={[action, name].join(' ')}
+                              onClick={() => void openSource(item, i)}>
+                              {checking
+                                ? <SpinnerGap size={16} className="motion-safe:animate-spin" aria-hidden="true" />
+                                : <ArrowSquareOut size={16} aria-hidden="true" />}
+                              <span aria-live="polite" className="grid">
+                                {checking && (
+                                  <span aria-hidden="true" className="invisible col-start-1 row-start-1">
+                                    {label('openSource')}
+                                  </span>
+                                )}
+                                <span className="col-start-1 row-start-1">{action}</span>
+                              </span>
+                            </DsButton>
+                          )}
+                        </div>
+                        {feedback && feedback !== 'sourceChanged' && feedback.id === item.id && feedback.index === i && (
+                          <p role="status" className="mt-1">{label(feedback.message)}</p>
                         )}
-                        {s.offset !== null && s.offset !== undefined && (
-                          <span className="whitespace-nowrap tabular-nums">{label('byte')} {s.offset}</span>
-                        )}
-                      </div>
-                      <code className="break-all">{s.id}</code>
-                    </li>
-                  ))}
+                        <details>
+                          <summary className="w-fit cursor-pointer py-1">
+                            {label('sourceId')}
+                          </summary>
+                          <code className="break-all">{s.id}</code>
+                        </details>
+                      </li>
+                    );
+                  })}
                 </ul>
+                <details>
+                  <summary className="w-fit cursor-pointer py-1">
+                    {label('recordId')}
+                  </summary>
+                  <code className="break-all">{item.id}</code>
+                </details>
               </details>
             )}
             {edit?.id === item.id ? (
