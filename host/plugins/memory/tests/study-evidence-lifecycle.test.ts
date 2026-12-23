@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { win32 } from 'node:path';
 import { it, expect, afterEach } from 'vitest';
 import { createTestHost, type TestPluginEntry } from '../../../kernel/testing.ts';
 import { createNodeFiles } from '../../../platform/files/index.ts';
@@ -29,7 +30,7 @@ import qbank from '../../qbank/index.ts';
 import review from '../../review/index.ts';
 import memory from '../index.ts';
 import type { MemoryServiceImpl } from '../src/service.ts';
-import type { StudyEvidence } from '../src/study-evidence.ts';
+import { previewLabel, type StudyEvidence } from '../src/study-evidence.ts';
 import { createLogDouble, createMemoryDecisionDouble } from './support.ts';
 import { createMigratedMemoryStorage } from './fixtures/migrated-schema.ts';
 
@@ -610,6 +611,40 @@ it('authorizes the entire current record again before revealing even a still-rea
   }]);
   m.setPrivacyMode(true);
   expect(jump(plan)).toEqual({ ok: false, reason: 'unauthorized' });
+});
+
+// The notes writer rejects control characters before a title reaches the projection.
+it('checks raw controls before folding ordinary whitespace in source metadata', () => {
+  expect(previewLabel('first\tline\r\nsecond')).toBe('first line second');
+  for (const title of ['foo\u0000bar', 'foo\u000bbar', 'foo\u000cbar', 'foo\u0085bar']) {
+    expect(previewLabel(title)).toBeNull();
+  }
+});
+
+it('keeps STEM notation in verified source titles', async () => {
+  const { panel, create, material, add } = await setup();
+  const titles = [
+    '微积分 dy/dx', '速度 (m/s)', '不等式 x < y', 'a<b>c', 'Array<T>', 'TCP/IP', 'TCP/IP 协议',
+    'std::vector', '12:30', '物理实验', 'Section 2.1', 'a.b',
+  ];
+  const handles = [];
+  for (const title of titles) handles.push((await material(add(title, '讲义').id)).handle);
+  await create('复习', ...handles);
+  expect(panel().items[0]?.sources.map(s => s.title)).toEqual(titles);
+});
+
+it('withholds links and local paths from verified source titles', async () => {
+  const { panel, create, material, add } = await setup();
+  const titles = [
+    'https://example.com', 'file:private.pdf', 'example.org?token=dummy', 'custom://host',
+    'www.example', 'example.school/path', 'host.local', 'data:text/plain,secret', 'mailto:a@b',
+    '/Users/alice/secret.pdf', 'notes ~/private', './private', 'see ../private', win32.join('C:\\', 'Users', 'secret'),
+    '\\\\server\\share',
+  ];
+  const handles = [];
+  for (const title of titles) handles.push((await material(add(title, '讲义').id)).handle);
+  await create('复习', ...handles);
+  expect(panel().items[0]?.sources.map(s => s.title)).toEqual(titles.map(() => null));
 });
 
 it('uses only a verified PDF page for navigation and excludes paths, links and raw metadata', async () => {

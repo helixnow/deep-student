@@ -299,6 +299,40 @@ describe('AnchorRegistry routing, Cordis fiber disposal, and backlink edges', ()
     expect(invalid).toEqual({ ok: false, outcome: 'invalid-anchor', elapsedMs: 0 });
   });
 
+  it('cancels only the opener on a matching claim, even when the opener rejects on abort', async () => {
+    let opener!: AbortSignal;
+    let viewer!: AbortSignal;
+    let finish!: (ok: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { finish = resolve; });
+    kernel = new UiKernel({
+      openAnchor: (_, { signal }) => new Promise<boolean>((_, reject) => {
+        opener = signal!;
+        opener.addEventListener('abort', () => reject(opener.reason), { once: true });
+      }),
+    });
+    const caller = new AbortController();
+    const result = kernel.anchors.reveal({ kind: 'note', resourceId: 'one' }, { signal: caller.signal });
+    await Promise.resolve();
+    kernel.anchors.registerAnchorRevealHandler('note', { canHandle: () => false, reveal: () => false });
+    await Promise.resolve();
+    expect(opener.aborted).toBe(false);
+    kernel.anchors.registerAnchorRevealHandler('note', {
+      canHandle: () => 'exact-mounted',
+      reveal: (_, ctx) => {
+        viewer = ctx.signal!;
+        return pending;
+      },
+    });
+    await Promise.resolve();
+    expect(opener.aborted).toBe(true);
+    expect(viewer.aborted).toBe(false);
+    finish(true);
+    expect(await result).toMatchObject({ ok: true, outcome: 'opened-and-revealed' });
+    expect(viewer.aborted).toBe(false);
+    caller.abort();
+    expect(viewer.aborted).toBe(true);
+  });
+
   it('resolves opened-via-host when openAnchor handles focus without a new handler before timeout', async () => {
     const openAnchor = vi.fn(async () => true);
     kernel = new UiKernel({ openAnchor }, { pendingRevealTimeoutMs: 25 });
@@ -306,7 +340,7 @@ describe('AnchorRegistry routing, Cordis fiber disposal, and backlink edges', ()
     const res = await kernel.anchors.reveal('ds-anchor://v1/note/note_legacy?block=blk_1');
     expect(openAnchor).toHaveBeenCalledWith(
       { kind: 'note', resourceId: 'note_legacy', blockId: 'blk_1' },
-      { splitIfClosed: true },
+      { splitIfClosed: true, signal: expect.any(AbortSignal) },
     );
     expect(res.ok).toBe(true);
     expect(res.outcome).toBe('opened-via-host');

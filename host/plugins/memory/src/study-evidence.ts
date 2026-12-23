@@ -73,10 +73,15 @@ type VerifiedSource = {
 };
 
 // Only project plain labels. Even a title can contain a pasted URL or a local path.
-function previewLabel(value: unknown, limit = 256): string | null {
-  if (typeof value !== 'string') return null;
+export function previewLabel(value: unknown, limit = 256): string | null {
+  if (typeof value !== 'string' || /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u.test(value)) return null;
   const text = value.trim().replace(/\s+/gu, ' ');
-  if (!text || /[\/\\<>]|\b(?:www\.|data:|mailto:|javascript:)|\p{Cc}/iu.test(text)) return null;
+  if (!text || /\b[a-z][a-z0-9+.-]*:\/\//i.test(text)
+    || /\b(?:https?|file|ftp|ftps|data|mailto|javascript|vbscript|blob|tel|ssh|smb|ws|wss):(?=\S)/i.test(text)
+    || /\bwww\.[a-z0-9-]+/i.test(text)
+    || /\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.(?:com|org|net|edu|gov|io|cn|co|ai|dev|app|me|info|biz|xyz|local|internal|lan|home|arpa|ts\.net)\b/i.test(text)
+    || /\b[a-z0-9-]+\.[a-z]{2,}[/?#]\S+/i.test(text)
+    || /(?:^|\s)(?:~|\.{1,2})?\/|\b[a-z]:[\\/]|\\\\/i.test(text)) return null;
   const chars = Array.from(text);
   return chars.length > limit ? chars.slice(0,limit).join('') + '…' : text;
 }

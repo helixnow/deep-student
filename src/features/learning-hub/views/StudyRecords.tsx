@@ -11,9 +11,39 @@ import { manageStudyRecords, openStudySource, type StudyChange, type StudyPage, 
 const current = () => sessionManager.getCurrentSessionId();
 const subscribe = (onChange: () => void) => sessionManager.subscribe(onChange);
 
+function compact(value: string) {
+  return value.length > 15 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value;
+}
+
+function sourceRows(sources: StudyRecord['sources'], label: (key: string) => string) {
+  const rows = sources.map(source => {
+    const type = label(source.sourceType || source.kind);
+    const primary = source.title || type;
+    const shortId = source.id.length > 15 ? compact(source.id) : '…' + source.id.slice(1).slice(-6);
+    return { source, type, primary, shortId };
+  });
+  const named = rows.map(({ source, type, primary, shortId }) => {
+    const peers = rows.filter(row => row.primary === primary);
+    if (source.title && peers.length === 1) return { source, type, name: primary };
+    // Multiple verified excerpts may share a document ID.
+    const useLocation = peers.some(row => row.source !== source && row.shortId === shortId);
+    const name = [
+      primary, shortId,
+      useLocation && source.page != null && `${label('page')} ${source.page}`,
+      useLocation && source.offset != null && `${label('byte')} ${source.offset}`,
+    ].filter(Boolean).join(' ');
+    return { source, type, name, shortId };
+  });
+  // Compare the final names too. A literal title can equal another row's generated name.
+  return named.map((row, index) => {
+    const ambiguous = named.some((other, i) => i !== index &&
+      (row.name === other.name || row.name === `${other.name} #${i + 1}`));
+    const ordinal = ambiguous ? '#' + (index + 1) : undefined;
+    return { ...row, ordinal, name: ordinal ? row.name + ' ' + ordinal : row.name };
+  });
+}
+
 function RestrictedRecordId({ id, items }: { id: string; items: StudyPage['items'] }) {
-  const compact = (value: string) =>
-    value.length > 15 ? `${value.slice(0, 8)}…${value.slice(-6)}` : value;
   const shortId = compact(id);
   const ambiguous = items.some(other =>
     other.content === null && other.id !== id && compact(other.id) === shortId
@@ -231,9 +261,8 @@ function RecordsForSession({ session }: { session: string }) {
                   {label('why')}
                 </summary>
                 <ul className="divide-y divide-border/60">
-                  {item.sources.map((s, i) => {
+                  {sourceRows(item.sources, label).map(({ source: s, type, name, shortId, ordinal }, i) => {
                     const checking = opening?.id === item.id && opening.index === i;
-                    const type = label(s.sourceType || s.kind);
                     const showKind = s.sourceType && (s.kind === 'event' || s.kind === 'claim');
                     const action = label(checking ? 'opening' : 'openSource');
                     return (
@@ -241,20 +270,22 @@ function RecordsForSession({ session }: { session: string }) {
                         <div className="flex flex-wrap items-center gap-2">
                           <div className="min-w-0 flex-1 basis-40">
                             {s.title && <p dir="auto" className="text-sm font-medium text-foreground">{s.title}</p>}
-                            <div className="flex flex-wrap gap-x-3 gap-y-1">
+                            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                               <span>{showKind ? label(s.kind) + ' · ' : ''}{type}</span>
+                              {shortId && <code className="min-w-0 break-all">{shortId}</code>}
                               {s.page != null && (
                                 <span className="whitespace-nowrap tabular-nums">{label('page')} {s.page}</span>
                               )}
                               {s.offset != null && (
                                 <span className="whitespace-nowrap tabular-nums">{label('byte')} {s.offset}</span>
                               )}
+                              {ordinal && <span className="tabular-nums">{ordinal}</span>}
                             </div>
                           </div>
                           {s.canOpen && (
                             <DsButton variant="outline" size="sm" disabled={busy} aria-disabled={checking}
                               aria-busy={checking}
-                              aria-label={[action, s.title || type].join(' ')}
+                              aria-label={[action, name].join(' ')}
                               onClick={() => void openSource(item, i)}>
                               {checking
                                 ? <SpinnerGap size={16} className="motion-safe:animate-spin" aria-hidden="true" />
@@ -273,14 +304,12 @@ function RecordsForSession({ session }: { session: string }) {
                         {feedback && feedback !== 'sourceChanged' && feedback.id === item.id && feedback.index === i && (
                           <p role="status" className="mt-1">{label(feedback.message)}</p>
                         )}
-                        {s.title !== undefined ? (
-                          <details>
-                            <summary className="w-fit cursor-pointer py-1">
-                              {label('sourceId')}
-                            </summary>
-                            <code className="break-all">{s.id}</code>
-                          </details>
-                        ) : <code className="break-all">{s.id}</code>}
+                        <details>
+                          <summary className="w-fit cursor-pointer py-1">
+                            {label('sourceId')}
+                          </summary>
+                          <code className="break-all">{s.id}</code>
+                        </details>
                       </li>
                     );
                   })}

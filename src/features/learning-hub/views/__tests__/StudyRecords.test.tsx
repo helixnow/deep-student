@@ -71,7 +71,9 @@ it('keeps mixed text and full IDs readable, including byte zero, without fetchin
   const details = summary.closest('details')!;
   expect(details.open).toBe(false);
   fireEvent.click(summary);
-  await waitFor(() => expect(screen.getByText(sourceId)).toBeVisible());
+  expect(screen.getByText(sourceId)).not.toBeVisible();
+  fireEvent.click(screen.getByText('sourceId'));
+  expect(screen.getByText(sourceId)).toBeVisible();
   expect(details).toHaveClass('min-w-0');
   for (const value of [id, sourceId]) expect(screen.getByText(value)).toHaveClass('break-all');
   for (const value of ['page 12', 'byte 0']) {
@@ -271,6 +273,79 @@ it('delays feedback until 300 ms and clears the timer on fast completion and unm
   expect(vi.getTimerCount()).toBe(1);
   view.unmount();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+async function showSources(sources: StudyRecord['sources']) {
+  manage.mockResolvedValueOnce({ ...page, items: [{ ...item, sources }] });
+  openRecords();
+  fireEvent.click(await screen.findByText('why'));
+  return screen.getAllByRole('listitem').map(row => within(row));
+}
+
+it('identifies untitled notes in the row and button while keeping full IDs collapsed', async () => {
+  const ids = ['note_1234567890abcdef111111', 'note_1234567890abcdef222222'];
+  const rows = await showSources(ids.map(id => ({
+    id, kind: 'vfs', title: null, sourceType: 'notes', canOpen: true, page: null, offset: null,
+  })));
+  rows.forEach((row, i) => {
+    const shortId = i === 0 ? 'note_123…111111' : 'note_123…222222';
+    expect(row.getByText(shortId)).toBeVisible();
+    expect(row.getByRole('button', { name: 'openSource notes ' + shortId })).toBeVisible();
+    expect(row.getByText(ids[i])).not.toBeVisible();
+    fireEvent.click(row.getByText('sourceId'));
+    expect(row.getByText(ids[i])).toBeVisible();
+  });
+});
+
+it('distinguishes pages and byte offsets of one PDF, falling back to ordinals for identical locations', async () => {
+  const pdf = { id: 'file_1234567890abcdef111111', kind: 'vfs', title: '讲义', sourceType: 'files', canOpen: true } as const;
+  const rows = await showSources([
+    { ...pdf, page: 2, offset: 0 }, { ...pdf, page: 3, offset: 0 },
+    { ...pdf, page: 3, offset: 9 }, { ...pdf, page: 3, offset: 9 },
+  ]);
+  const locations = ['page 2 byte 0', 'page 3 byte 0', 'page 3 byte 9 #3', 'page 3 byte 9 #4'];
+  rows.forEach((row, i) => {
+    expect(row.getByText('file_123…111111')).toBeVisible();
+    expect(row.getByText(i === 0 ? 'page 2' : 'page 3')).toBeVisible();
+    expect(row.getByText(i < 2 ? 'byte 0' : 'byte 9')).toBeVisible();
+    if (i >= 2) expect(row.getByText('#' + (i + 1))).toBeVisible();
+    expect(row.getByRole('button', { name: 'openSource 讲义 file_123…111111 ' + locations[i] })).toBeVisible();
+    expect(row.getByText(pdf.id)).not.toBeVisible();
+  });
+});
+
+it('distinguishes different IDs with the same compact form and title', async () => {
+  const rows = await showSources(['note_123aaaaaa111111', 'note_123bbbbbb111111'].map(id => ({
+    id, kind: 'vfs', title: '物理实验', canOpen: true, page: null, offset: null,
+  })));
+  rows.forEach((row, i) => {
+    expect(row.getByText('#' + (i + 1))).toBeVisible();
+    expect(row.getByRole('button', { name: 'openSource 物理实验 note_123…111111 #' + (i + 1) })).toBeVisible();
+  });
+});
+
+it('keeps a literal title distinct from another source’s generated name', async () => {
+  const note = { kind: 'vfs', sourceType: 'notes', canOpen: true, page: null, offset: null } as const;
+  const rows = await showSources([
+    { ...note, id: 'note_1234567890abcdef111111', title: null },
+    { ...note, id: 'note_other', title: 'notes note_123…111111' },
+  ]);
+  rows.forEach((row, i) => {
+    expect(row.getByText('#' + (i + 1))).toBeVisible();
+    expect(row.getByRole('button', { name: 'openSource notes note_123…111111 #' + (i + 1) })).toBeVisible();
+  });
+});
+
+it('renders STEM titles as visible plain text without extra IDs on unique labels', async () => {
+  const titles = ['微积分 dy/dx', '速度 (m/s)', '不等式 x < y', 'a<b>c', 'Array<T>', 'TCP/IP 协议', 'std::vector'];
+  const rows = await showSources(titles.map((title, i) => ({
+    id: 'note_' + i, kind: 'vfs', title, canOpen: true, page: null, offset: null,
+  })));
+  rows.forEach((row, i) => {
+    expect(row.getByText(titles[i])).toBeVisible();
+    expect(row.getByText(titles[i]).childElementCount).toBe(0);
+    expect(row.getByRole('button', { name: 'openSource ' + titles[i] })).toBeVisible();
+  });
 });
 
 const titled: StudyPage = {

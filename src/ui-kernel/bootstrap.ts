@@ -27,14 +27,17 @@ function toDstuPath(resourceId: string): string {
 
 async function openAnchorViaHost(
   anchor: SemanticAnchor,
-  options: { splitIfClosed: boolean },
+  options: { splitIfClosed: boolean; signal?: AbortSignal },
 ): Promise<boolean> {
+  if (options.signal?.aborted) return false;
   if (anchor.kind === 'custom' && anchor.namespace !== 'table' && anchor.namespace !== 'office') {
     if (anchor.namespace === 'browser' && /^https?:/i.test(anchor.locator.trim())) {
       const targetUrl = anchor.locator.trim();
       try {
         const wbHost = await import('../shared/workbenchHost');
+        if (options.signal?.aborted) return false;
         if (wbHost.isWorkbenchHostEnabled()) {
+          if (options.signal?.aborted) return false;
           wbHost.launchWorkbenchApp({
             typeId: 'browser',
             payload: { url: targetUrl, showContent: true, fromAgent: false },
@@ -46,6 +49,7 @@ async function openAnchorViaHost(
         // Fallback to external URL opener when workbench host is unavailable.
       }
       if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        if (options.signal?.aborted) return false;
         window.open(targetUrl, '_blank', 'noopener,noreferrer');
         return true;
       }
@@ -59,6 +63,7 @@ async function openAnchorViaHost(
   let workbenchEnabled = false;
   try {
     const wbHost = await import('../shared/workbenchHost');
+    if (options.signal?.aborted) return false;
     workbenchEnabled = wbHost.isWorkbenchHostEnabled();
   } catch {
     workbenchEnabled = false;
@@ -67,9 +72,11 @@ async function openAnchorViaHost(
   const navigateAppEvent = async (
     eventName: 'NAVIGATE_TO_VIEW' | 'navigateToExamSheet',
     detail: Record<string, unknown>,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
+    if (options.signal?.aborted) return false;
     try {
       const { APP_EVENTS, dispatchAppEvent } = await import('../events/app');
+      if (options.signal?.aborted) return false;
       if (eventName === 'NAVIGATE_TO_VIEW') {
         dispatchAppEvent(APP_EVENTS.NAVIGATE_TO_VIEW, detail);
       } else {
@@ -77,9 +84,11 @@ async function openAnchorViaHost(
       }
     } catch {
       if (hasWindow) {
+        if (options.signal?.aborted) return false;
         dispatchTypedEvent(eventName, detail);
       }
     }
+    return !options.signal?.aborted;
   };
 
   switch (anchor.kind) {
@@ -87,6 +96,7 @@ async function openAnchorViaHost(
       // In the classic shell the global chat preview would compete with the
       // library for a cold reveal. Only the workbench needs this launch event.
       if (hasDocument && workbenchEnabled) {
+        if (options.signal?.aborted) return false;
         dispatchTypedEvent('pdf-ref:open', {
           sourceId: anchor.resourceId,
           pageNumber: anchor.page,
@@ -94,6 +104,7 @@ async function openAnchorViaHost(
         }, 'document');
       }
       if (hasWindow) {
+        if (options.signal?.aborted) return false;
         dispatchTypedEvent('DSTU_FOCUS_PDF', {
           sourceId: anchor.resourceId,
           page: anchor.page,
@@ -103,7 +114,7 @@ async function openAnchorViaHost(
         });
       }
       if (!workbenchEnabled) {
-        await navigateAppEvent('NAVIGATE_TO_VIEW', {
+        return navigateAppEvent('NAVIGATE_TO_VIEW', {
           view: 'learning-hub',
           openResource: toDstuPath(anchor.resourceId),
         });
@@ -113,12 +124,14 @@ async function openAnchorViaHost(
     case 'media': {
       const seconds = anchor.startMs / 1000;
       if (hasDocument && workbenchEnabled) {
+        if (options.signal?.aborted) return false;
         dispatchTypedEvent('media-ref:open', {
           resourceId: anchor.resourceId,
           seconds,
         }, 'document');
       }
       if (hasWindow) {
+        if (options.signal?.aborted) return false;
         dispatchTypedEvent('DSTU_FOCUS_MEDIA', {
           resourceId: anchor.resourceId,
           seconds,
@@ -129,7 +142,7 @@ async function openAnchorViaHost(
         });
       }
       if (!workbenchEnabled) {
-        await navigateAppEvent('NAVIGATE_TO_VIEW', {
+        return navigateAppEvent('NAVIGATE_TO_VIEW', {
           view: 'learning-hub',
           openResource: toDstuPath(anchor.resourceId),
         });
@@ -138,6 +151,7 @@ async function openAnchorViaHost(
     }
     case 'note': {
       if (hasWindow) {
+        if (options.signal?.aborted) return false;
         dispatchTypedEvent('DSTU_OPEN_NOTE', {
           noteId: anchor.resourceId,
           blockId: anchor.blockId,
@@ -149,11 +163,12 @@ async function openAnchorViaHost(
     }
     case 'mindmap': {
       // The workbench bridge owns NAVIGATE_TO_VIEW. Launching here too opens a second Notes window.
-      await navigateAppEvent('NAVIGATE_TO_VIEW', {
+      if (!await navigateAppEvent('NAVIGATE_TO_VIEW', {
         view: 'learning-hub',
         openResource: toDstuPath(anchor.resourceId),
-      });
+      })) return false;
       if (hasWindow) {
+        if (options.signal?.aborted) return false;
         dispatchTypedEvent('DSTU_FOCUS_MINDMAP', {
           mindmapId: anchor.resourceId,
           nodeId: anchor.nodeId,
@@ -163,10 +178,11 @@ async function openAnchorViaHost(
       return true;
     }
     case 'qbank': {
-      await navigateAppEvent('navigateToExamSheet', {
+      if (!await navigateAppEvent('navigateToExamSheet', {
         sessionId: anchor.resourceId,
-      });
+      })) return false;
       if (hasWindow) {
+        if (options.signal?.aborted) return false;
         dispatchTypedEvent('DSTU_FOCUS_QBANK', {
           bankId: anchor.resourceId,
           questionId: anchor.questionId,
@@ -179,11 +195,10 @@ async function openAnchorViaHost(
     // mounted reader claims the pending reveal after checking its own locator.
     case 'custom':
     case 'epub': {
-      await navigateAppEvent('NAVIGATE_TO_VIEW', {
+      return navigateAppEvent('NAVIGATE_TO_VIEW', {
         view: 'learning-hub',
         openResource: toDstuPath(anchor.resourceId),
       });
-      return true;
     }
   }
 }
