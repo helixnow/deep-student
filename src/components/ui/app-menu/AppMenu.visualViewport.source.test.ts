@@ -14,10 +14,23 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const appMenuSource = readFileSync(
-  resolve(process.cwd(), 'src/components/ui/app-menu/AppMenu.tsx'),
-  'utf-8'
-);
+const readAppMenuModule = (file: string) =>
+  readFileSync(resolve(process.cwd(), 'src/components/ui/app-menu', file), 'utf-8');
+
+const appMenuSource = [
+  'AppMenu.tsx',
+  'AppMenuContentParts.tsx',
+  'AppMenuTrigger.tsx',
+  'AppMenuSub.tsx',
+  'AppMenuItems.tsx',
+  'appMenuContext.tsx',
+  'appMenuFocus.ts',
+  'useAppMenuLifecycle.ts',
+  'useAppMenuPositioning.ts',
+  'useAppMenuSubmenu.ts',
+]
+  .map(readAppMenuModule)
+  .join('\n');
 const utilSource = readFileSync(
   resolve(process.cwd(), 'src/components/ui/visualViewport.ts'),
   'utf-8'
