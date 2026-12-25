@@ -17,15 +17,34 @@ export type CdpExtractContentMode =
 
 export type CdpVideoControlAction = 'inspect' | 'seek' | 'set_rate' | 'toggle_play' | 'play' | 'pause';
 
+export type CdpSomCoordSpace = 'page' | 'viewport';
+
+export interface BuildSomOverlayOptions {
+  fullPage?: boolean;
+  coordSpace?: CdpSomCoordSpace;
+}
+
 /**
  * Scroll-aware Set-of-Marks (SoM) bounding-box + `[eN]` badge overlay script.
+ *
+ * - `coordSpace: 'page'` (default): `marks[].box` are document/page-relative coordinates
+ *   (e.g., from `DOMSnapshot.captureSnapshot`). Viewport overlays (`fullPage=false`) subtract
+ *   scroll offsets; full-page overlays (`fullPage=true`) place boxes directly at `m.box.x/y`.
+ * - `coordSpace: 'viewport'`: `marks[].box` are viewport/client-relative coordinates
+ *   (e.g., from `DOM.getBoxModel`). Viewport overlays (`fullPage=false`) place boxes directly at
+ *   `m.box.x/y`; full-page overlays (`fullPage=true`) add scroll offsets (`m.box.x + sx`).
  */
 export function buildSomOverlayScript(
   marks: readonly { ref: string; box: CdpRefBox }[],
-  fullPage = false,
+  fullPageOrOptions: boolean | BuildSomOverlayOptions = false,
 ): string {
+  const fullPage = typeof fullPageOrOptions === 'boolean' ? fullPageOrOptions : fullPageOrOptions.fullPage === true;
+  const coordSpace: CdpSomCoordSpace =
+    typeof fullPageOrOptions === 'object' && fullPageOrOptions !== null && fullPageOrOptions.coordSpace === 'viewport'
+      ? 'viewport'
+      : 'page';
   const payload = JSON.stringify(marks.slice(0, 200));
-  return `(function(marks, fullPage){
+  return `(function(marks, fullPage, isViewportCoords){
   var ID = 'data-ds-som-overlay';
   var DOM_ID = '__dstu_som_overlay';
   var existing = document.querySelector('[' + ID + '], #' + DOM_ID);
@@ -46,8 +65,10 @@ export function buildSomOverlayScript(
     var box = document.createElement('div');
     var pos = fullPage ? 'absolute' : 'fixed';
     box.style.cssText = 'position:' + pos + ';box-sizing:border-box;border:1.5px solid #d946ef;background:rgba(217,70,239,0.08);pointer-events:none;';
-    box.style.left = (fullPage ? m.box.x : (m.box.x - sx)) + 'px';
-    box.style.top = (fullPage ? m.box.y : (m.box.y - sy)) + 'px';
+    var left = isViewportCoords ? (fullPage ? (m.box.x + sx) : m.box.x) : (fullPage ? m.box.x : (m.box.x - sx));
+    var top = isViewportCoords ? (fullPage ? (m.box.y + sy) : m.box.y) : (fullPage ? m.box.y : (m.box.y - sy));
+    box.style.left = left + 'px';
+    box.style.top = top + 'px';
     box.style.width = m.box.w + 'px';
     box.style.height = m.box.h + 'px';
     var badge = document.createElement('span');
@@ -58,7 +79,7 @@ export function buildSomOverlayScript(
   }
   (document.documentElement || document.body).appendChild(root);
   return marks.length;
-})(${payload}, ${fullPage ? 'true' : 'false'})`;
+})(${payload}, ${fullPage ? 'true' : 'false'}, ${coordSpace === 'viewport' ? 'true' : 'false'})`;
 }
 
 export function buildSomRemoveScript(): string {

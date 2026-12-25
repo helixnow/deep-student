@@ -479,7 +479,10 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
         evalOptions?: { sessionId?: string; awaitPromise?: boolean; contextId?: number },
       ): Promise<T | undefined> => {
         const sid = evalOptions?.sessionId !== undefined ? evalOptions.sessionId : (this.activeSessionId ?? undefined);
-        const res = await this.sendCdp<{ result?: { value?: T } }>(
+        const res = await this.sendCdp<{
+          result?: { value?: T };
+          exceptionDetails?: { text?: string; exception?: { description?: string } };
+        }>(
           'Runtime.evaluate',
           {
             expression,
@@ -489,6 +492,13 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
           },
           sid,
         );
+        if (res.exceptionDetails) {
+          const msg =
+            res.exceptionDetails.exception?.description ??
+            res.exceptionDetails.text ??
+            'Runtime evaluation failed';
+          throw new Error(msg);
+        }
         return res.result?.value;
       },
       log: (level, message) => {
@@ -1121,9 +1131,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
 
   private async videoControlInternal(options: BrowserVideoControlOptions = {}): Promise<CdpVideoControlResultData> {
     this.ensureSessionReady();
-    const childIframeSessions = Array.from(this.attachedChildSessions.entries())
-      .filter(([, info]) => info.type === 'iframe')
-      .map(([sessionId]) => ({ sessionId }));
+    const childIframeSessions = this.getActiveTabIframeSessions().map((sessionId) => ({ sessionId }));
     return controlHtml5Video(this.transport, {
       action: options.action,
       timeSec: options.timeSec,
@@ -1156,9 +1164,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     this.ensureSessionReady();
     const styleTargetSessions: Array<string | undefined> = [
       this.activeSessionId ?? undefined,
-      ...Array.from(this.attachedChildSessions.entries())
-        .filter(([, info]) => info.type === 'iframe')
-        .map(([sid]) => sid),
+      ...this.getActiveTabIframeSessions(),
     ];
     const moment = await captureHtml5VideoMoment<string | null>(this.transport, {
       inspect: () => this.videoControlInternal({ action: 'inspect' }),
@@ -1327,8 +1333,9 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     } else {
       const chars = [...rawMarkdown];
       totalChars = chars.length;
-      slice = startIndex >= totalChars ? '' : chars.slice(startIndex, startIndex + maxChars).join('');
-      truncated = startIndex + slice.length < totalChars;
+      const sliceChars = startIndex >= totalChars ? [] : chars.slice(startIndex, startIndex + maxChars);
+      slice = sliceChars.join('');
+      truncated = startIndex + sliceChars.length < totalChars;
     }
 
     return {
@@ -3469,10 +3476,40 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
   }
 
+  private getActiveTabIframeSessions(includeUnparentedInMultiTab = false): string[] {
+    const activeSid = this.activeSessionId;
+    const result: string[] = [];
+    for (const [sid, info] of this.attachedChildSessions.entries()) {
+      if (info.type !== 'iframe') continue;
+      if (this.isSessionOwnedByActiveTab(sid, activeSid, includeUnparentedInMultiTab)) {
+        result.push(sid);
+      }
+    }
+    return result;
+  }
+
+  private isSessionOwnedByActiveTab(
+    sessionId: string,
+    activeSid: string | null,
+    includeUnparentedInMultiTab: boolean,
+  ): boolean {
+    const visited = new Set<string>([sessionId]);
+    let parentSid = this.attachedChildSessions.get(sessionId)?.parentSessionId;
+    while (parentSid !== undefined && parentSid !== '') {
+      if (activeSid !== null && parentSid === activeSid) return true;
+      if (visited.has(parentSid)) return false;
+      visited.add(parentSid);
+      const parentInfo = this.attachedChildSessions.get(parentSid);
+      if (parentInfo === undefined || parentInfo.type === 'page') {
+        return false;
+      }
+      parentSid = parentInfo.parentSessionId;
+    }
+    return includeUnparentedInMultiTab || activeSid === null || this.targetSessions.size <= 1;
+  }
+
   private async assertActiveElementSafe(context: Record<string, JsonValue>): Promise<void> {
-    const iframeSessions = Array.from(this.attachedChildSessions.entries())
-      .filter(([, info]) => info.type === 'iframe' && (!info.parentSessionId || info.parentSessionId === this.activeSessionId))
-      .map(([sid]) => sid);
+    const iframeSessions = this.getActiveTabIframeSessions(true);
     await assertActiveElementNotPasswordOrOtp(this.opCtx(), {
       sessionIds: [this.activeSessionId ?? undefined, ...iframeSessions],
       checkAxFocusedNode: true,
@@ -3544,7 +3581,7 @@ export class RemoteCdpBrowserSurface implements BrowserSurfaceHost {
     }
     if (marks.length === 0) return false;
     try {
-      await this.evalValue(buildSomOverlayScript(marks, fullPage));
+      await this.evalValue(buildSomOverlayScript(marks, { fullPage, coordSpace: 'viewport' }));
       return true;
     } catch (error) {
       this.log('debug', `[remote-cdp] SoM overlay injection skipped: ${String(error)}`);

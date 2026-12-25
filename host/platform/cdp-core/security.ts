@@ -206,10 +206,25 @@ export async function assertActiveElementNotPasswordOrOtp(
       const rec = focused !== null && typeof focused === 'object' ? (focused as Record<string, unknown>) : null;
       const focusedTag = (typeof rec?.nodeName === 'string' ? rec.nodeName : typeof rec?.tagName === 'string' ? rec.tagName : '').trim().toUpperCase();
       if (focusedTag !== '' && focusedTag !== 'BODY' && focusedTag !== 'HTML') {
-        const activeObj = await ctx.transport.send<{ result?: { objectId?: string } }>('Runtime.evaluate', { expression: 'document.activeElement', returnByValue: false }, sessionId);
-        if (typeof activeObj?.result?.objectId === 'string') {
-          const pierced = await ctx.transport.send<{ node?: CdpDescribedNode }>('DOM.describeNode', { objectId: activeObj.result.objectId, depth: -1, pierce: true }, sessionId);
-          if (isPasswordOrOtpNode(pierced?.node)) throwBlocked();
+        const activeObj = await ctx.transport.send<{
+          result?: { objectId?: string };
+          exceptionDetails?: { text?: string; exception?: { description?: string } };
+        }>('Runtime.evaluate', { expression: 'document.activeElement', returnByValue: false }, sessionId);
+        if (activeObj?.exceptionDetails) {
+          throw new Error(activeObj.exceptionDetails.exception?.description ?? activeObj.exceptionDetails.text ?? 'Runtime evaluation failed');
+        }
+        const activeObjectId = activeObj?.result?.objectId;
+        if (typeof activeObjectId === 'string') {
+          try {
+            const pierced = await ctx.transport.send<{ node?: CdpDescribedNode }>('DOM.describeNode', { objectId: activeObjectId, depth: -1, pierce: true }, sessionId);
+            if (isPasswordOrOtpNode(pierced?.node)) throwBlocked();
+          } finally {
+            try {
+              await ctx.transport.send('Runtime.releaseObject', { objectId: activeObjectId }, sessionId);
+            } catch (releaseErr) {
+              ctx.transport.log?.('debug', `[cdp-core] Runtime.releaseObject skipped: ${errorMessageOf(releaseErr)}`);
+            }
+          }
         }
       }
     } catch (error) {

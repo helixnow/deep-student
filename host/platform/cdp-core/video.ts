@@ -271,7 +271,10 @@ export async function captureHtml5VideoMoment<TCaption extends string | null = s
     };
   } finally {
     if (hideChrome) {
-      if (releaseMainHide) await releaseMainHide();
+      if (releaseMainHide) {
+        try { await releaseMainHide(); }
+        catch (error) { transport.log?.('debug', `[cdp-core] release main video chrome hide skipped: ${errorMessageOf(error)}`); }
+      }
       for (const sid of options.styleTargetSessions) {
         try { await transport.evaluate<boolean>(removeExpr, { sessionId: sid }); }
         catch (error) { transport.log?.('debug', `[cdp-core] restore video overlay style skipped: ${errorMessageOf(error)}`); }

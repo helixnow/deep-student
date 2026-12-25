@@ -187,7 +187,7 @@ export function extractDomSnapshotDetails(
       const isContentEditable = ceAttr !== undefined && ceAttr.trim().toLowerCase() !== 'false';
       const layoutIdx = layoutByNodeIndex.get(nodeIdx);
       let box: CdpRefBox = { x: 0, y: 0, w: 0, h: 0 };
-      let visible = false;
+      let visible = !docHasLayout;
       let cursorPointer = false;
       let scrollable = false;
       let text = '';

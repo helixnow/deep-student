@@ -860,16 +860,23 @@ export async function waitForPageStability(
       let layoutQuietMs = now - startedAt;
       let readyState = 'complete';
 
-      if (probeInstalled) {
-        try {
-          const s = await transport.evaluate<{ domQuietMs?: number; layoutQuietMs?: number; readyState?: string }>(buildStabilityProbeReadScript(probeKey), { sessionId: sid });
-          if (typeof s?.domQuietMs === 'number' && Number.isFinite(s.domQuietMs)) domQuietMs = s.domQuietMs;
-          if (typeof s?.layoutQuietMs === 'number' && Number.isFinite(s.layoutQuietMs)) layoutQuietMs = s.layoutQuietMs;
-          if (typeof s?.readyState === 'string') readyState = s.readyState;
-        } catch (error) { transport.log?.('debug', `[cdp-core] waitForStability probe read skipped: ${errorMessageOf(error)}`); }
+      if (useProbe) {
+        if (probeInstalled) {
+          try {
+            const s = await transport.evaluate<{ domQuietMs?: number; layoutQuietMs?: number; readyState?: string }>(buildStabilityProbeReadScript(probeKey), { sessionId: sid });
+            if (typeof s?.domQuietMs === 'number' && Number.isFinite(s.domQuietMs)) domQuietMs = s.domQuietMs;
+            if (typeof s?.layoutQuietMs === 'number' && Number.isFinite(s.layoutQuietMs)) layoutQuietMs = s.layoutQuietMs;
+            if (typeof s?.readyState === 'string') readyState = s.readyState;
+          } catch (error) { transport.log?.('debug', `[cdp-core] waitForStability probe read skipped: ${errorMessageOf(error)}`); }
+        }
       } else {
-        const rs = await transport.evaluate<string>('document.readyState', { sessionId: sid });
-        readyState = typeof rs === 'string' ? rs : 'loading';
+        try {
+          const rs = await transport.evaluate<string>('document.readyState', { sessionId: sid });
+          readyState = typeof rs === 'string' ? rs : 'loading';
+        } catch (error) {
+          transport.log?.('debug', `[cdp-core] waitForStability readyState read skipped: ${errorMessageOf(error)}`);
+          readyState = 'loading';
+        }
       }
 
       lastReadyState = readyState;

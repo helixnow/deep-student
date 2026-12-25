@@ -10,6 +10,7 @@ import {
   buildCdpKeyEventParams,
   buildCompactAxSnapshot,
   buildCanonicalVideoTimestampUrl,
+  buildSomOverlayScript,
   captureHtml5VideoMoment,
   CDP_MODIFIER_ALT,
   CDP_MODIFIER_CONTROL,
@@ -48,6 +49,7 @@ import {
   stripRefPrefix,
   stripSnapshotRefTokens,
   verifyRefSemantics,
+  waitForPageStability,
   type CdpAXNode,
   type CdpDOMSnapshotResult,
   type CdpErrorFactory,
@@ -325,6 +327,30 @@ describe('cdp-core::security password/OTP/contenteditable/Shadow-DOM guards', ()
         contextDetails: { key: '1' },
       }),
     ).rejects.toThrow('blocked password');
+    expect(
+      activeHarness.sent.some((c) => c.method === 'Runtime.releaseObject' && c.params?.objectId === 'obj-closed-host'),
+    ).toBe(true);
+
+    // 1b. Runtime.evaluate(returnByValue:false) returning exceptionDetails fails closed
+    const objExceptionHarness = createTestContext(
+      (method, params) => {
+        if (method === 'Runtime.evaluate' && params?.returnByValue === false) {
+          return {
+            result: { type: 'object', subtype: 'error' },
+            exceptionDetails: { text: 'Uncaught', exception: { description: 'ReferenceError: poisoned' } },
+          };
+        }
+        return {};
+      },
+      () => ({ nodeName: 'DIV', attributes: ['id', 'host'], splitOtpGroup: false }),
+    );
+    await expect(
+      assertActiveElementNotPasswordOrOtp(objExceptionHarness.ctx, {
+        blockedMessage: 'blocked password',
+        checkFailedMessage: 'object eval failed closed',
+        contextDetails: { key: 'x' },
+      }),
+    ).rejects.toThrow('object eval failed closed');
 
     // 2. Active element check fails closed if evaluation throws
     const failClosedHarness = createTestContext(
@@ -456,6 +482,167 @@ describe('cdp-core::keys & modifier resolution', () => {
       params: { type: 'keyUp', key: 'k', code: 'KeyK', modifiers: CDP_MODIFIER_CONTROL },
     });
   });
+
+  it('applies numeric modifierMask before resolving key casing, text, and Shift bit', async () => {
+    // 1. Control + 'A' via numeric modifierMask must NOT inject Shift bit (must be modifiers=2, key='a', no text)
+    const ctrlADown = buildCdpKeyEventParams('keyDown', 'A', { modifierMask: CDP_MODIFIER_CONTROL });
+    expect(ctrlADown).toMatchObject({
+      type: 'keyDown',
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      modifiers: CDP_MODIFIER_CONTROL,
+    });
+    expect(ctrlADown.text).toBeUndefined();
+    expect(ctrlADown.unmodifiedText).toBeUndefined();
+
+    // 2. Shift + 'a' via numeric modifierMask must produce uppercase 'A' with text='A'
+    const shiftLowerA = buildCdpKeyEventParams('keyDown', 'a', { modifierMask: CDP_MODIFIER_SHIFT });
+    expect(shiftLowerA).toMatchObject({
+      type: 'keyDown',
+      key: 'A',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      modifiers: CDP_MODIFIER_SHIFT,
+      text: 'A',
+      unmodifiedText: 'A',
+    });
+
+    // 3. Shift + 'Enter' via numeric modifierMask preserves Enter text and Shift bit
+    const shiftEnter = buildCdpKeyEventParams('keyDown', 'Enter', { modifierMask: CDP_MODIFIER_SHIFT });
+    expect(shiftEnter).toMatchObject({
+      type: 'keyDown',
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      modifiers: CDP_MODIFIER_SHIFT,
+      text: '\r',
+      unmodifiedText: '\r',
+    });
+
+    // 4. dispatchCdpKeyPress returns accurate spec and dispatches clean keyDown/keyUp with modifierMask
+    const { ctx, sent } = createTestContext(() => ({}));
+    const ctrlASpec = await dispatchCdpKeyPress(ctx.transport, 'A', {
+      modifierMask: CDP_MODIFIER_CONTROL,
+      sessionId: 'sess-mod',
+    });
+    expect(ctrlASpec).toEqual({
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      modifiers: CDP_MODIFIER_CONTROL,
+    });
+    expect(sent[0]).toMatchObject({
+      method: 'Input.dispatchKeyEvent',
+      sessionId: 'sess-mod',
+      params: { type: 'rawKeyDown', key: 'a', code: 'KeyA', modifiers: CDP_MODIFIER_CONTROL },
+    });
+    expect(sent[0]?.params?.text).toBeUndefined();
+    expect(sent[1]).toMatchObject({
+      method: 'Input.dispatchKeyEvent',
+      sessionId: 'sess-mod',
+      params: { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: CDP_MODIFIER_CONTROL },
+    });
+
+    const shiftASpec = await dispatchCdpKeyPress(ctx.transport, 'a', { modifierMask: CDP_MODIFIER_SHIFT });
+    expect(shiftASpec).toEqual({
+      key: 'A',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      text: 'A',
+      modifiers: CDP_MODIFIER_SHIFT,
+    });
+  });
+});
+
+describe('cdp-core::scripts SoM overlay coordinate spaces', () => {
+  function runSomScriptInDom(script: string, scrollX: number, scrollY: number) {
+    interface MiniEl {
+      tag: string;
+      id: string;
+      attrs: Record<string, string>;
+      style: Record<string, string>;
+      textContent: string;
+      children: MiniEl[];
+      parentNode: MiniEl | null;
+      setAttribute(name: string, val: string): void;
+      appendChild(child: MiniEl): MiniEl;
+      removeChild(child: MiniEl): MiniEl;
+    }
+    const makeEl = (tag: string): MiniEl => ({
+      tag,
+      id: '',
+      attrs: {},
+      style: {},
+      textContent: '',
+      children: [],
+      parentNode: null,
+      setAttribute(name, val) {
+        this.attrs[name] = val;
+      },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+    });
+    const docEl = makeEl('html');
+    const doc = {
+      documentElement: docEl,
+      body: makeEl('body'),
+      querySelector: () => null,
+      createElement: (tag: string) => makeEl(tag),
+    };
+    const win = { scrollX, scrollY };
+    const fn = new Function('window', 'document', `return ${script};`) as (w: unknown, d: unknown) => number;
+    const count = fn(win, doc);
+    const root = docEl.children[0]!;
+    return { count, root, boxes: root.children };
+  }
+
+  it('positions page-space and viewport-space marks accurately on scrolled pages for viewport and fullPage modes', () => {
+    const marks = [{ ref: 'e1', box: { x: 120, y: 500, w: 80, h: 30 } }];
+
+    // 1. Default coordSpace='page', fullPage=false: subtracts scroll offset once for position:fixed
+    const pageViewport = runSomScriptInDom(buildSomOverlayScript(marks, false), 40, 300);
+    expect(pageViewport.count).toBe(1);
+    expect(pageViewport.boxes[0]?.style.cssText).toContain('position:fixed;');
+    expect(pageViewport.boxes[0]?.style.left).toBe('80px');
+    expect(pageViewport.boxes[0]?.style.top).toBe('200px');
+
+    // 2. coordSpace='page', fullPage=true: uses document coords directly for position:absolute
+    const pageFull = runSomScriptInDom(buildSomOverlayScript(marks, true), 40, 300);
+    expect(pageFull.boxes[0]?.style.cssText).toContain('position:absolute;');
+    expect(pageFull.boxes[0]?.style.left).toBe('120px');
+    expect(pageFull.boxes[0]?.style.top).toBe('500px');
+
+    // 3. coordSpace='viewport' (e.g. DOM.getBoxModel), fullPage=false: uses viewport coords directly (no double subtraction)
+    const vpMarks = [{ ref: 'e1', box: { x: 80, y: 200, w: 80, h: 30 } }];
+    const viewportMode = runSomScriptInDom(
+      buildSomOverlayScript(vpMarks, { fullPage: false, coordSpace: 'viewport' }),
+      40,
+      300,
+    );
+    expect(viewportMode.boxes[0]?.style.cssText).toContain('position:fixed;');
+    expect(viewportMode.boxes[0]?.style.left).toBe('80px');
+    expect(viewportMode.boxes[0]?.style.top).toBe('200px');
+
+    // 4. coordSpace='viewport', fullPage=true: adds scroll offset to map viewport boxes to document coords
+    const viewportFull = runSomScriptInDom(
+      buildSomOverlayScript(vpMarks, { fullPage: true, coordSpace: 'viewport' }),
+      40,
+      300,
+    );
+    expect(viewportFull.boxes[0]?.style.cssText).toContain('position:absolute;');
+    expect(viewportFull.boxes[0]?.style.left).toBe('120px');
+    expect(viewportFull.boxes[0]?.style.top).toBe('500px');
+  });
 });
 
 describe('cdp-core::snapshot AXTree & line-level diff', () => {
@@ -553,6 +740,61 @@ describe('cdp-core::snapshot AXTree & line-level diff', () => {
     expect(compactDiff).toContain('1 unchanged lines');
     expect(compactDiff).toContain('- link "Old" [ref=e2]');
     expect(compactDiff).toContain('+ link "New" [ref=e10]');
+  });
+
+  it('treats nodes in layout-less DOMSnapshot documents as visible so contenteditable nodes become textbox refs', () => {
+    const layoutLessSnapshot: CdpDOMSnapshotResult = {
+      strings: ['', 'div', 'contenteditable', 'true', 'p'],
+      documents: [
+        {
+          nodes: {
+            backendNodeId: [301, 302, 303],
+            nodeName: [1, 1, 4],
+            attributes: [[2, 3], [2, 3], []],
+          },
+          layout: { nodeIndex: [], bounds: [], styles: [], text: [] },
+        },
+      ],
+    };
+
+    const { metrics } = extractDomSnapshotDetails(layoutLessSnapshot);
+    expect(metrics.get(301)).toMatchObject({
+      visible: true,
+      hasLayout: false,
+      isContentEditable: true,
+      cursorPointer: false,
+      scrollable: false,
+    });
+    expect(metrics.get(302)).toMatchObject({ visible: true, hasLayout: false, isContentEditable: true });
+    expect(metrics.get(303)).toMatchObject({ visible: true, hasLayout: false, isContentEditable: false });
+
+    const axNodes: CdpAXNode[] = [
+      { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['rich1', 'para'] },
+      { nodeId: 'rich1', parentId: 'root', role: { value: 'generic' }, name: { value: 'Notes Editor' }, backendDOMNodeId: 301 },
+      { nodeId: 'para', parentId: 'root', role: { value: 'paragraph' }, name: { value: 'Intro' }, backendDOMNodeId: 303 },
+    ];
+
+    const compact = buildCompactAxSnapshot({
+      nodes: axNodes,
+      domSnapshot: layoutLessSnapshot,
+      interactiveOnly: true,
+      viewportWidth: 1280,
+      telemetry: computeScrollMetrics(0, 800, 800),
+    });
+    // Both 301 (present in AXTree as generic) and 302 (supplemented from DOMSnapshot) become textbox refs
+    const refsList = Array.from(compact.refs.values());
+    expect(refsList).toContainEqual({ backendDOMNodeId: 301, role: 'textbox', name: 'Notes Editor', isPassword: false });
+    expect(refsList).toContainEqual({ backendDOMNodeId: 302, role: 'textbox', name: '', isPassword: false });
+    expect(compact.text).toContain('textbox "Notes Editor" [ref=e1]');
+    expect(compact.text).toContain('textbox [ref=e2]');
+
+    // buildAxSnapshotTree also does not erroneously hide nodes in a layout-less document
+    const desktop = buildAxSnapshotTree({
+      axFrames: [{ nodes: [{ nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['btn'] }, { nodeId: 'btn', parentId: 'root', role: { value: 'button' }, name: { value: 'Publish' }, backendDOMNodeId: 303 }] }],
+      domSnapshot: layoutLessSnapshot,
+      interactiveOnly: true,
+    });
+    expect(desktop.tree).toContain('button "Publish"');
   });
 });
 
@@ -655,6 +897,20 @@ describe('cdp-core::video canonical URL, geometry & clean-shot workflow', () => 
     expect(released.count).toBe(1);
     expect(evals.some((e) => e.expression.includes('appendChild') && e.sessionId === 'iframe-1')).toBe(true);
     expect(evals.some((e) => e.expression.includes('st.remove()') && e.sessionId === 'iframe-1')).toBe(true);
+
+    // Even if releaseMainHide throws in finally, iframe clean-shot style cleanup must still execute
+    const { ctx: cleanupCtx, evals: cleanupEvals } = createTestContext(() => ({}), () => true);
+    const shotWithReleaseFailure = await captureHtml5VideoMoment<string>(cleanupCtx.transport, {
+      inspect: async () => controlled,
+      captureClip: async () => ({ available: true, dataBase64: 'AAAA', mimeType: 'image/png', width: 800, height: 450 }),
+      styleTargetSessions: ['iframe-1'],
+      acquireMainChromeHide: async () => () => {
+        throw new Error('main hide release failed');
+      },
+      emptyCaption: '',
+    });
+    expect(shotWithReleaseFailure.ok).toBe(true);
+    expect(cleanupEvals.some((e) => e.expression.includes('st.remove()') && e.sessionId === 'iframe-1')).toBe(true);
   });
 });
 
@@ -741,5 +997,82 @@ describe('cdp-core::operations occlusion, scroll, dialog retry & semantic check'
         expectedName: 'Save Draft',
       }),
     ).rejects.toMatchObject({ code: 'STALE_SEMANTIC_TARGET' });
+  });
+
+  it('degrades gracefully on probe-install failure and transient readyState errors in waitForPageStability', async () => {
+    // 1. useDomMutationProbe=true: probe install throws -> falls back to elapsed settle timers without evaluating document.readyState
+    let probeEvalCalls = 0;
+    const probeFallbackHarness = createTestContext(
+      () => ({}),
+      (expr) => {
+        probeEvalCalls += 1;
+        if (expr === 'document.readyState') {
+          throw new Error('must not evaluate document.readyState when useDomMutationProbe=true fell back');
+        }
+        throw new Error('Runtime.evaluate blocked by CSP');
+      },
+    );
+    const probeFallback = await waitForPageStability(probeFallbackHarness.ctx.transport, {
+      timeoutMs: 600,
+      domSettleMs: 30,
+      layoutSettleMs: 30,
+      networkQuietMs: 30,
+      pollIntervalMs: 15,
+      useDomMutationProbe: true,
+      getActiveInflightCount: () => 0,
+      getLastNetworkActivityAt: () => 0,
+    });
+    expect(probeFallback.stable).toBe(true);
+    expect(probeFallback.timedOut).toBe(false);
+    expect(probeEvalCalls).toBe(1);
+
+    // 2. useDomMutationProbe=false: transient navigation error during document.readyState retries and settles once complete
+    let readyChecks = 0;
+    const transientHarness = createTestContext(
+      () => ({}),
+      (expr) => {
+        if (expr === 'document.readyState') {
+          readyChecks += 1;
+          if (readyChecks <= 2) throw new Error('Execution context was destroyed');
+          return 'complete';
+        }
+        return undefined;
+      },
+    );
+    const recovered = await waitForPageStability(transientHarness.ctx.transport, {
+      timeoutMs: 800,
+      domSettleMs: 25,
+      layoutSettleMs: 25,
+      networkQuietMs: 25,
+      pollIntervalMs: 15,
+      useDomMutationProbe: false,
+      getActiveInflightCount: () => 0,
+      getLastNetworkActivityAt: () => 0,
+    });
+    expect(recovered.stable).toBe(true);
+    expect(recovered.timedOut).toBe(false);
+    expect(recovered.readyState).toBe('complete');
+    expect(readyChecks).toBeGreaterThanOrEqual(3);
+
+    // 3. useDomMutationProbe=false: persistent document.readyState errors time out cleanly instead of rejecting
+    const persistentErrHarness = createTestContext(
+      () => ({}),
+      () => {
+        throw new Error('Execution context was destroyed');
+      },
+    );
+    const timedOut = await waitForPageStability(persistentErrHarness.ctx.transport, {
+      timeoutMs: 100,
+      domSettleMs: 25,
+      layoutSettleMs: 25,
+      networkQuietMs: 25,
+      pollIntervalMs: 15,
+      useDomMutationProbe: false,
+      getActiveInflightCount: () => 0,
+      getLastNetworkActivityAt: () => 0,
+    });
+    expect(timedOut.stable).toBe(false);
+    expect(timedOut.timedOut).toBe(true);
+    expect(timedOut.readyState).toBe('loading');
   });
 });

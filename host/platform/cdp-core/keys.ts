@@ -59,8 +59,13 @@ export function modifiersToBitmask(modifiers?: readonly string[]): number {
   return mask;
 }
 
-export function resolveCdpKeySpec(rawKey: string, extraModifiers?: readonly string[]): CdpKeySpec {
-  let modifiers = modifiersToBitmask(extraModifiers);
+export function resolveCdpKeySpec(
+  rawKey: string,
+  extraModifiers?: readonly string[],
+  extraModifierMask = 0,
+): CdpKeySpec {
+  const safeExtraMask = Number.isFinite(extraModifierMask) ? (extraModifierMask | 0) : 0;
+  let modifiers = modifiersToBitmask(extraModifiers) | safeExtraMask;
   let baseKey = rawKey;
   if (rawKey.includes('+') && rawKey.length > 1) {
     const parts = rawKey.split('+');
@@ -120,12 +125,14 @@ export interface BuildKeyEventOptions {
   includeNativeVirtualKeyCode?: boolean;
 }
 
-export function buildCdpKeyEventParams(type: 'keyDown' | 'keyUp', rawKey: string, options: BuildKeyEventOptions = {}): Record<string, unknown> {
-  const spec = resolveCdpKeySpec(rawKey, options.modifiers);
-  const modifiers = options.modifierMask !== undefined ? (spec.modifiers | options.modifierMask) : spec.modifiers;
+function formatCdpKeyEventParams(
+  type: 'keyDown' | 'keyUp',
+  spec: CdpKeySpec,
+  options: BuildKeyEventOptions,
+): Record<string, unknown> {
   const code = options.explicitCode !== undefined && options.explicitCode !== '' ? options.explicitCode : spec.code;
   const text = type === 'keyDown'
-    ? (options.explicitText !== undefined ? options.explicitText : ((modifiers & NON_SHIFT_MODS) === 0 ? spec.text : undefined))
+    ? (options.explicitText !== undefined ? options.explicitText : spec.text)
     : undefined;
   const eventType = type === 'keyDown' && options.rawKeyDownWhenNoText === true && text === undefined ? 'rawKeyDown' : type;
   return {
@@ -134,9 +141,14 @@ export function buildCdpKeyEventParams(type: 'keyDown' | 'keyUp', rawKey: string
     code,
     windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
     ...(options.includeNativeVirtualKeyCode === true ? { nativeVirtualKeyCode: spec.windowsVirtualKeyCode } : {}),
-    modifiers,
+    modifiers: spec.modifiers,
     ...(text !== undefined ? { text, unmodifiedText: text } : {}),
   };
+}
+
+export function buildCdpKeyEventParams(type: 'keyDown' | 'keyUp', rawKey: string, options: BuildKeyEventOptions = {}): Record<string, unknown> {
+  const spec = resolveCdpKeySpec(rawKey, options.modifiers, options.modifierMask ?? 0);
+  return formatCdpKeyEventParams(type, spec, options);
 }
 
 export async function dispatchCdpKeyPress(
@@ -144,9 +156,16 @@ export async function dispatchCdpKeyPress(
   rawKey: string,
   options: BuildKeyEventOptions & { sessionId?: string } = {},
 ): Promise<CdpKeySpec> {
-  const spec = resolveCdpKeySpec(rawKey, options.modifiers);
-  const effectiveMask = options.modifierMask !== undefined ? (spec.modifiers | options.modifierMask) : spec.modifiers;
-  await transport.send('Input.dispatchKeyEvent', buildCdpKeyEventParams('keyDown', rawKey, { ...options, modifierMask: effectiveMask, rawKeyDownWhenNoText: options.rawKeyDownWhenNoText ?? true }), options.sessionId);
-  await transport.send('Input.dispatchKeyEvent', buildCdpKeyEventParams('keyUp', rawKey, { ...options, modifierMask: effectiveMask }), options.sessionId);
-  return { ...spec, modifiers: effectiveMask };
+  const spec = resolveCdpKeySpec(rawKey, options.modifiers, options.modifierMask ?? 0);
+  await transport.send(
+    'Input.dispatchKeyEvent',
+    formatCdpKeyEventParams('keyDown', spec, { ...options, rawKeyDownWhenNoText: options.rawKeyDownWhenNoText ?? true }),
+    options.sessionId,
+  );
+  await transport.send(
+    'Input.dispatchKeyEvent',
+    formatCdpKeyEventParams('keyUp', spec, options),
+    options.sessionId,
+  );
+  return spec;
 }
