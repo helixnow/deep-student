@@ -49,10 +49,10 @@ import { serializeAnkiGenerationOptions } from './generation-options.ts';
 import { nowRfc3339 } from './time.ts';
 import {
   DEFAULT_SEGMENT_OVERLAP_SIZE,
-  debugLog,
   debugOption,
   errorText,
   utf8Length,
+  type DocumentDebugLogger,
 } from './document-processing-text.ts';
 import {
   calculateMaxTokensPerSegment,
@@ -78,9 +78,11 @@ import {
  */
 export class DocumentProcessingService {
   private readonly db: DatabaseHandle;
+  private readonly logger: DocumentDebugLogger | undefined;
 
-  constructor(db: DatabaseHandle) {
+  constructor(db: DatabaseHandle, logger?: DocumentDebugLogger) {
     this.db = db;
+    this.logger = logger;
   }
 
   /** 处理文档并创建分段任务（生成新的 document_id）。 */
@@ -106,7 +108,7 @@ export class DocumentProcessingService {
     options: AnkiGenerationOptions,
   ): Promise<[string, DocumentTask[]]> {
     // 分段文档（纯函数，便于单测）
-    const segments = segmentDocument(documentContent, options);
+    const segments = segmentDocument(documentContent, options, this.logger);
 
     const tasks: DocumentTask[] = [];
     // 按各段文本量加权分配总卡数：平均分时 15 词的段和 2 词的段同拿 11 张，
@@ -217,7 +219,12 @@ export class DocumentProcessingService {
  * 5. 兜底：过滤空白分段，保证至少返回一个分段。
  */
 
-export function segmentDocument(content: string, options: AnkiGenerationOptions): string[] {
+export function segmentDocument(
+  content: string,
+  options: AnkiGenerationOptions,
+  logger?: DocumentDebugLogger,
+): string[] {
+  const debugLog = (message: string): void => { logger?.debug(message); };
   const maxTokensPerSegment = calculateMaxTokensPerSegment(options);
   const estimatedContentTokens = estimateTokens(content);
 
@@ -247,7 +254,7 @@ export function segmentDocument(content: string, options: AnkiGenerationOptions)
   // 使用重叠分段策略
   let segments =
     overlapSize > 0
-      ? segmentWithOverlap(content, maxTokensPerSegment, overlapSize, snapBoundaries)
+      ? segmentWithOverlap(content, maxTokensPerSegment, overlapSize, snapBoundaries, logger)
       : segmentWithoutOverlap(content, maxTokensPerSegment, snapBoundaries);
 
   // 兜底修复：绝不返回空/纯空白分段（旧实现在 trim 后可能残留空段）

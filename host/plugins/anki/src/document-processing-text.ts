@@ -19,17 +19,8 @@ export const SENTENCE_ENDS: readonly string[] = ['.', '!', '?', '。', '！', '�
 
 export const SENTENCE_END_SET = new Set(SENTENCE_ENDS);
 
-/** 插件入口注入的日志端口（Rust `println!("[DOCUMENT_DEBUG] …")`）。 */
-let configuredLogger: AnkiLogger = { debug() {}, info() {}, warn() {}, error() {} };
-
-/** 插件入口在加载时调用：把文档分段调试日志接到宿主日志。 */
-export function configureDocumentProcessingLogger(logger: AnkiLogger): void {
-  configuredLogger = logger;
-}
-
-export function debugLog(message: string): void {
-  configuredLogger.debug(message);
-}
+/** 文档分段调试日志端口（Rust `println!("[DOCUMENT_DEBUG] …")`）；调用方按实例显式传入。 */
+export type DocumentDebugLogger = Pick<AnkiLogger, 'debug'>;
 
 /** `AnkiGenerationOptions.segment_overlap_size` 的 serde 默认值。 */
 export const DEFAULT_SEGMENT_OVERLAP_SIZE = 200;

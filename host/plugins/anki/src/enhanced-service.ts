@@ -271,7 +271,7 @@ export async function deleteDocumentSessionLifecycle(
     entry.epoch += 1;
   }
 
-  const processor = new DocumentProcessingService(deps.db);
+  const processor = new DocumentProcessingService(deps.db, deps.logger);
   let tasks: DocumentTask[] = [];
   try {
     tasks = processor.getDocumentTasks(documentId);
@@ -390,7 +390,7 @@ export async function resumeDocumentProcessing(
     myEpoch = entry.epoch;
   }
 
-  const processor = new DocumentProcessingService(deps.db);
+  const processor = new DocumentProcessingService(deps.db, deps.logger);
   let remaining: DocumentTask[];
   try {
     remaining = processor.getDocumentTasks(documentId).filter(
@@ -557,6 +557,7 @@ export async function startDocumentProcessing(
           deps.db,
           request.document_content,
           defaultFsrsFeedbackConfig(),
+          deps.logger,
         );
     if (injected !== null) {
       options.user_review_profile = injected;
@@ -571,7 +572,7 @@ export async function startDocumentProcessing(
     ? rustTrim(originalName)
     : `文档_${utcDocumentStamp(Date.now())}`;
 
-  const processor = new DocumentProcessingService(deps.db);
+  const processor = new DocumentProcessingService(deps.db, deps.logger);
   const [documentId, tasks] = preAllocatedId === null
     ? await processor.processDocumentAndCreateTasks(request.document_content, documentName, options)
     : await processor.processDocumentAndCreateTasksWithId(preAllocatedId, request.document_content, documentName, options);
@@ -732,7 +733,7 @@ export function buildRetryTaskForDocument(
   deps: EnhancedServiceDeps,
   documentId: string,
 ): DocumentTask | null {
-  const processor = new DocumentProcessingService(deps.db);
+  const processor = new DocumentProcessingService(deps.db, deps.logger);
   let tasks: DocumentTask[];
   try {
     tasks = processor.getDocumentTasks(documentId);
@@ -907,7 +908,7 @@ export async function triggerTaskProcessing(
   taskId: string,
   window: AnkiEventWindow,
 ): Promise<void> {
-  const processor = new DocumentProcessingService(deps.db);
+  const processor = new DocumentProcessingService(deps.db, deps.logger);
   const task = processor.getTask(taskId);
 
   // Rust `enhanced_anki_service.rs:704-719`：先按任务状态拒绝，再判运行句柄/取消通道。
@@ -1002,7 +1003,7 @@ export function testPauseNoEmit(
   documentId: string,
 ): void {
   deps.registry.entry(documentId).paused = true;
-  const processor = new DocumentProcessingService(deps.db);
+  const processor = new DocumentProcessingService(deps.db, deps.logger);
   let tasks: DocumentTask[];
   try {
     tasks = processor.getDocumentTasks(documentId);
@@ -1020,7 +1021,7 @@ export function testPauseNoEmit(
 /** 测试镜像：清除暂停并恢复全部 Paused 任务为 Pending（Rust `__test_resume_no_emit`）。 */
 export function testResumeNoEmit(deps: EnhancedServiceDeps, documentId: string): void {
   deps.registry.entry(documentId).paused = false;
-  const processor = new DocumentProcessingService(deps.db);
+  const processor = new DocumentProcessingService(deps.db, deps.logger);
   let tasks: DocumentTask[];
   try {
     tasks = processor.getDocumentTasks(documentId);

@@ -22,9 +22,6 @@ import { AnkiHostService } from './service.ts';
 import { requireFsrsTransactionOwner } from './fsrs-owner.ts';
 import { decodeTemplateRow, type TemplateRow } from './templates.ts';
 import { defaultApkgPath } from './files.ts';
-import { configureCriticLogger } from './anki-critic.ts';
-import { configureDocumentProcessingLogger } from './document-processing.ts';
-import { configureFsrsFeedbackLogger } from './anki-fsrs-feedback.ts';
 import { nowRfc3339 } from './time.ts';
 import { ankiExportImageResolver, ankiMediaDirectory, messages, validationFailure, type AnkiPluginRuntime } from './plugin-runtime.ts';
 import { ankiLocalRuntime, setAnkiLocalRuntime, type AnkiLocalRuntime } from './local-runtime.ts';
@@ -170,12 +167,6 @@ export function applyAnkiPlugin(ctx: Context): void {
     ctx.provide('pendingMemoryCandidates', {
       replacePendingCandidates: (conversationId, rows) => replacePendingMemoryCandidates(db(), conversationId, rows),
     } satisfies PendingMemoryCandidateWriter);
-    configureCriticLogger({
-      info: (message) => ctx.logger.info(message),
-      warn: (message) => ctx.logger.warn(message),
-    });
-    configureDocumentProcessingLogger(ctx.logger);
-    configureFsrsFeedbackLogger(ctx.logger);
 
     const exportRuntime = (): ApkgExportRuntime => ({
       mediaRoot: ankiMediaDirectory(ctx),
@@ -235,8 +226,8 @@ export function applyAnkiPlugin(ctx: Context): void {
             const deck = byTask.get(card.task_id.trim());
             if (deck !== undefined) card.deckName = deck;
           }
-        } catch {
-          // 查库失败时退回导出参数的默认牌组名，不中断导出。
+        } catch (error) {
+          ctx.logger.debug(`[apkg export] lookup deck names by task failed, falling back to default deck: ${messages(error)}`);
         }
       }
 
@@ -254,8 +245,8 @@ export function applyAnkiPlugin(ctx: Context): void {
             const deck = byCard.get(card.id.trim());
             if (deck !== undefined) card.deckName = deck;
           }
-        } catch {
-          // 查库失败时退回导出参数的默认牌组名，不中断导出。
+        } catch (error) {
+          ctx.logger.debug(`[apkg export] lookup deck names by task failed, falling back to default deck: ${messages(error)}`);
         }
       }
     };

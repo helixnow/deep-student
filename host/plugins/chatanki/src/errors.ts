@@ -264,3 +264,23 @@ export function humanizeChatAnkiError(error: string): string {
   const message = CHATANKI_ERROR_MESSAGES[rest] ?? 'unrecognized chatanki error code';
   return `${CHATANKI_ERROR_PREFIX}${rest}: ${message}`;
 }
+
+export type ChatAnkiApkgErrorType =
+  | 'NotFound' | 'Validation' | 'Database' | 'FileSystem' | 'Unknown';
+
+/** `AppError` shape used by APKG resolution; `errorCode` mirrors `details.errorCode`. */
+export class ChatAnkiApkgError extends Error {
+  readonly type: ChatAnkiApkgErrorType;
+  readonly errorCode: string;
+
+  constructor(
+    type: ChatAnkiApkgErrorType,
+    errorCode: string,
+    message: string,
+  ) {
+    super(message);
+    this.type = type;
+    this.errorCode = errorCode;
+    this.name = 'ChatAnkiApkgError';
+  }
+}
