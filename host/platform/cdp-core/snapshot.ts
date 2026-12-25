@@ -2,7 +2,7 @@
  * Unified Accessibility Tree (AXTree) + DOMSnapshot distillation, scroll telemetry
  * formatting, and line-level snapshot diffing.
  */
-import { isPasswordOrOtpAttributes, PASSWORD_OR_OTP_FIELD_RE } from './security.ts';
+import { isPasswordOrOtpAttributes, matchesPasswordOrOtpFieldHint } from './security.ts';
 import { DEFAULT_MAX_SNAPSHOT_CHARS, type CdpRefBox, type CdpRefEntry } from './transport.ts';
 
 /** Unified interactive ARIA/AX role set (single SSOT across desktop and remote CDP). */
@@ -348,7 +348,8 @@ export function buildAxSnapshotTree(params: {
 
       let nextDepth = depth;
       if (shouldEmit) {
-        const isPassword = metric?.isPassword === true || axNodeProperty(node, 'inputType') === 'password' || role === 'password';
+        const isPassword = metric?.isPassword === true || axNodeProperty(node, 'inputType') === 'password' || role === 'password'
+          || ((role === 'textbox' || role === 'searchbox' || role === 'spinbutton') && matchesPasswordOrOtpFieldHint(axValueString(node.name)));
         const rawValue = axValueString(node.value);
         const disabled = axNodeProperty(node, 'disabled') === true;
         const focused = axNodeProperty(node, 'focused') === true;
@@ -528,7 +529,7 @@ export function buildCompactAxSnapshot(params: {
     const isStructural = COMPACT_STRUCTURAL_ROLES.has(role);
     const isText = role === 'StaticText' || role === 'InlineTextBox';
     const isPassword = metric?.isPassword === true || axNodeProperty(node, 'inputType') === 'password' || role === 'password'
-      || ((role === 'textbox' || role === 'searchbox') && PASSWORD_OR_OTP_FIELD_RE.test(name));
+      || ((role === 'textbox' || role === 'searchbox' || role === 'spinbutton') && matchesPasswordOrOtpFieldHint(name));
 
     const shouldEmit = !confirmedHidden && (!node.ignored || isClickableNonAria || isRichEditable) && (
       isInteractive || (!params.interactiveOnly && (isStructural || (isText && name !== ''))) || (params.interactiveOnly && isStructural && name !== '')

@@ -8,11 +8,32 @@ export const PASSWORD_AUTOCOMPLETE_TOKENS: ReadonlySet<string> = new Set([
   'current-password', 'new-password', 'one-time-code',
 ]);
 
-export const PASSWORD_OR_OTP_FIELD_RE =
-  /(?:(?:^|[^a-z0-9])(otp|one[-_ ]?time|2fa|mfa|totp|passcode|passwd|pin[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|password)(?:$|[^a-z0-9])|(密码|验证码|口令|动态码))/i;
+export const PASSWORD_OR_OTP_UNBOUNDED_RE =
+  /(password|passwd|passcode|totp|one[-_ ]?time|pin[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|密码|验证码|口令|动态码)/i;
+
+export const PASSWORD_OR_OTP_SHORT_TOKEN_RE =
+  /(?:^|[^a-z0-9])(otp|2fa|mfa)(?:$|[^a-z0-9])/i;
 
 const SPLIT_OTP_HINT_RE =
   /(?:(?:^|[^a-z0-9])(digit|char(?:acter)?|pin|code|verify|verification|sms|auth)(?:\s*[-_#]?\s*\d+)?(?:$|[^a-z0-9])|第\s*\d+\s*[位格]|验证码|校验码|动态码)/i;
+
+export function normalizeIdentifierBoundaries(text: string): string {
+  return text
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-zA-Z])(\d)/g, '$1 $2');
+}
+
+export function matchesPasswordOrOtpFieldHint(text: string): boolean {
+  if (text === '') return false;
+  if (PASSWORD_OR_OTP_UNBOUNDED_RE.test(text)) return true;
+  return PASSWORD_OR_OTP_SHORT_TOKEN_RE.test(normalizeIdentifierBoundaries(text));
+}
+
+export function matchesSplitOtpHint(text: string): boolean {
+  if (text === '') return false;
+  return SPLIT_OTP_HINT_RE.test(normalizeIdentifierBoundaries(text));
+}
 
 const NON_WRAPPER_CONTAINER_TAGS: ReadonlySet<string> = new Set([
   'HTML', 'BODY', 'MAIN', 'ARTICLE', 'SECTION', 'NAV', 'HEADER', 'FOOTER', 'ASIDE', 'TABLE', 'TBODY', 'UL', 'OL', '#DOCUMENT',
@@ -57,13 +78,13 @@ export function isPasswordOrOtpAttributes(attrs: ReadonlyMap<string, string>, ta
     attrs.get('name') ?? '', attrs.get('id') ?? '', attrs.get('aria-label') ?? '',
     attrs.get('placeholder') ?? '', attrs.get('class') ?? '', attrs.get('data-testid') ?? '',
   ].join(' ');
-  if (PASSWORD_OR_OTP_FIELD_RE.test(hintText)) return true;
+  if (matchesPasswordOrOtpFieldHint(hintText)) return true;
 
   if (normalizedTag === 'INPUT' && (typeAttr === '' || typeAttr === 'text' || typeAttr === 'tel' || typeAttr === 'number')) {
     if ((attrs.get('maxlength') ?? '').trim() === '1') {
       const inputMode = (attrs.get('inputmode') ?? '').trim().toLowerCase();
       const pattern = (attrs.get('pattern') ?? '').trim();
-      if (inputMode === 'numeric' || inputMode === 'decimal' || typeAttr === 'tel' || typeAttr === 'number' || /\[0-9\]|\\d/.test(pattern) || SPLIT_OTP_HINT_RE.test(hintText)) {
+      if (inputMode === 'numeric' || inputMode === 'decimal' || typeAttr === 'tel' || typeAttr === 'number' || /\[0-9\]|\\d/.test(pattern) || matchesSplitOtpHint(hintText)) {
         return true;
       }
     }
@@ -76,6 +97,7 @@ export function isPasswordOrOtpNode(node: CdpDescribedNode | null | undefined): 
   if (isPasswordOrOtpAttributes(parseFlatAttributes(node.attributes), node.nodeName)) return true;
   const stack: CdpDescribedNode[] = [];
   if (Array.isArray(node.shadowRoots)) stack.push(...node.shadowRoots);
+  if (node.contentDocument && typeof node.contentDocument === 'object') stack.push(node.contentDocument);
   const rootTag = (node.nodeName ?? '').trim().toUpperCase();
   if (
     Array.isArray(node.children) && node.children.length > 0 &&
@@ -89,6 +111,7 @@ export function isPasswordOrOtpNode(node: CdpDescribedNode | null | undefined): 
     visited += 1;
     if (isPasswordOrOtpAttributes(parseFlatAttributes(current.attributes), current.nodeName)) return true;
     if (Array.isArray(current.shadowRoots)) stack.push(...current.shadowRoots);
+    if (current.contentDocument && typeof current.contentDocument === 'object') stack.push(current.contentDocument);
     if (Array.isArray(current.children)) stack.push(...current.children);
   }
   return false;
@@ -101,7 +124,12 @@ export function isSensitiveEvaluatedHit(value: unknown): boolean {
   const obj = value as Record<string, unknown>;
   if (obj.sensitive === true || obj.splitOtpGroup === true) return true;
   if (Array.isArray(obj.nodes) && obj.nodes.some((item) => isSensitiveEvaluatedHit(item))) return true;
-  if (typeof obj.nodeName === 'string' || Array.isArray(obj.attributes) || Array.isArray(obj.shadowRoots)) {
+  if (
+    typeof obj.nodeName === 'string'
+    || Array.isArray(obj.attributes)
+    || Array.isArray(obj.shadowRoots)
+    || (obj.contentDocument !== null && typeof obj.contentDocument === 'object')
+  ) {
     return isPasswordOrOtpNode(obj as CdpDescribedNode);
   }
   return false;
