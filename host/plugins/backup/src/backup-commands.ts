@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import type { DataSpaceService } from '../../../platform/storage/api.ts';
 import { getAvailableDiskSpace } from '../../../platform/storage/backup-common.ts';
 import { dirname, join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
@@ -76,6 +77,9 @@ export class BackupCommands {
     const id = validateBackupId(backupId);
     const guard = await this.operations.acquire('backup');
     try {
+      // Recheck after acquiring the lock: a queued deletion can outlive a restore.
+      const dataSpace = this.ctx.reflect.get('dataSpace') as DataSpaceService | undefined;
+      if (dataSpace?.restoreCutoverPending()) throw new Error('恢复尚未激活，请重启应用完成恢复后再删除备份');
       const root = backupDir(this.ctx.app.dataDir);
       if (!existsSync(root)) throw new Error(backupDirMissingError());
       const target = join(root, id);

@@ -311,6 +311,14 @@ describe('backup/mod.rs', () => {
     expect(dbQuery(restored, 'SELECT COUNT(*) FROM probe')).toBe(2);
   });
 
+  it('records the actual version of a SQLite history table with an uppercase name', async () => {
+    const env = await setupEnv();
+    createDatabaseFile(join(env.activeDir, 'chat_v2.db'), `
+      CREATE TABLE REFINERY_SCHEMA_HISTORY(version INTEGER PRIMARY KEY);
+      INSERT INTO refinery_schema_history VALUES (20260528), (29990101)`);
+    expect((await backup(env)).schema_versions.chat_v2).toBe(29990101);
+  });
+
   it('test_current_chat_v2_schema_self_backup_and_restore', async () => {
     const env = await setupEnv(true);
     const manifest = await backup(env);

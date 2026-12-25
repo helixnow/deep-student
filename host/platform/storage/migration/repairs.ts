@@ -61,7 +61,7 @@ function pluck<T>(h: RepairHelpers, sql: string, params?: SqlParams): T | undefi
 export function getCurrentVersion(h: RepairHelpers): number {
   const exists = pluck<number>(
     h,
-    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')",
+    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)",
   );
   if (exists !== 1) return 0;
   const version = pluck<number | null>(h, 'SELECT MAX(version) FROM refinery_schema_history');

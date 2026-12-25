@@ -577,3 +577,21 @@ it('blocks a pending credential change and validates the recipient secret copy b
   expect(dbs.get('vfs')).not.toEqual(before);
   expect(await createMobileSecrets(store, ctx.crypto, root).openFallbackStore().getCloudCredentials()).toMatchObject({ webdavPassword: 'target' });
 });
+
+it('keeps the activation marker readable if local plugin schedules exceed its size limit', async () => {
+  const { backup, root, store, ctx, localSettings } = await mobileBackupFixture();
+  Object.assign(ctx.settings, {
+    listByPrefix: (prefix: string) => [...localSettings]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([key, value]) => ({ key, value })),
+  });
+  const nightly = 'plugin.schedule.workshop.plugin-00000000-0000-4000-8000-000000000001.nightly-summary';
+  const completed = JSON.stringify({ last: 200, since: 100 });
+  const exported = await backup.exportBackup('schedule-limit');
+  const stage = await backup.importArchive(exported.zipPath, 'schedule-limit', undefined, true);
+  localSettings.set('plugin.ilinkbot.enabled', 'true');
+  for (let id = 0; id < 1000; id++) localSettings.set(`${nightly}-${id}`, completed);
+  await backup.restoreArchive(stage.backupId);
+  const marker = JSON.parse(await store.readText(join(root, 'recovery', 'mobile-restore-activation.json')));
+  expect(marker.destinationPlugins).toEqual({ ilinkbotEnabled: true, schedules: {} });
+});

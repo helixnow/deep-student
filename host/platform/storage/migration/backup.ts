@@ -253,7 +253,7 @@ export function forgetStartupBackupGuard(key: string): void {
 export function currentVersionOf(conn: Connection): number {
   try {
     const exists = conn.pluck<number>(
-      "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')",
+      "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)",
     );
     if (exists !== 1) return 0;
     const version = conn.pluck<number | null>('SELECT MAX(version) FROM refinery_schema_history');

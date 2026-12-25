@@ -76,6 +76,14 @@ function resolveProfile(profile: OpenFileOptions['profile']): ConnectionProfile 
   return typeof profile === 'string' ? PROFILES[profile] : profile;
 }
 
+/** SQLite 在 prepare 时就解析表名，先大小写无关检查历史表是否存在再取最大版本。 */
+function readSchemaVersion(conn: Pick<MobileConnection, 'pluck'>): number {
+  const exists = conn.pluck<number>(
+    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)",
+  ) === 1;
+  return exists ? (conn.pluck<number | null>('SELECT MAX(version) FROM refinery_schema_history') ?? 0) : 0;
+}
+
 export class MobileStorageService implements StorageService {
   readonly locations: StorageLocations;
   readonly migrations: MigrationService;
@@ -114,8 +122,7 @@ export class MobileStorageService implements StorageService {
       currentVersion: (name) => {
         // 桌面经 `openFile(…, { label: '<库>#version' })` 读版本，卸载后的错误带这个标签。
         this.assertOpen(`${name}#version`);
-        const conn = this.database(name).rawConnection();
-        return conn.pluck<number | null>("SELECT CASE WHEN EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history') THEN (SELECT MAX(version) FROM refinery_schema_history) ELSE 0 END") ?? 0;
+        return readSchemaVersion(this.database(name).rawConnection());
       },
       needsMigration: (name) => {
         this.assertOpen();
@@ -215,7 +222,23 @@ export class MobileStorageService implements StorageService {
    */
   private migrateOne(id: CoordinatedDatabaseName): DatabaseMigrationReport {
     this.registered.get(id)?.detachConnection();
-    const path = this.pathOf(id);
+    return this.migrateFile(id, this.pathOf(id));
+  }
+
+  /** Use the startup runner on the disposable pool copy, without detaching the live handle. */
+  rehearseRestoreMigration(id: CoordinatedDatabaseName, scratch: string): void {
+    this.assertOpen(id);
+    const prefix = `${this.locations.baseDir}/backup-validation-`;
+    if (!scratch.startsWith(prefix) || !/^[\da-f-]+\.db$/i.test(scratch.slice(prefix.length)) || !this.runtime.exists(scratch)) {
+      throw new StorageError('SQLITE', 'Invalid restore validation database', { database: id });
+    }
+    const report = this.migrateFile(id, scratch);
+    if (!report.success) {
+      throw new StorageError('SQLITE', `备份数据库 ${id} 迁移预检失败：${report.error ?? 'unknown error'}`, { database: id });
+    }
+  }
+
+  private migrateFile(id: CoordinatedDatabaseName, path: string): DatabaseMigrationReport {
     let conn: MobileConnection;
     try {
       conn = this.connect(path, `${id}#migration`, PROFILES.plain);
@@ -239,7 +262,7 @@ export class MobileStorageService implements StorageService {
     let conn: MobileConnection | undefined;
     try {
       conn = this.connect(path, id, { ...PROFILES.plain, readonly: true });
-      return conn.pluck<number | null>("SELECT CASE WHEN EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history') THEN (SELECT MAX(version) FROM refinery_schema_history) ELSE 0 END") ?? 0;
+      return readSchemaVersion(conn);
     } catch {
       return 0;
     } finally {

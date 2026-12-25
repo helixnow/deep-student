@@ -37,7 +37,7 @@ import { integrityCheck } from '../repository/backup-verify.ts';
 import { assertLocalManagedRestoreSafe, assertManagedRecoveryCopy, ManagedRestoreReviewRequired, type ManagedRestoreReview } from '../repository/managed-restore.ts';
 import { assertCloudRestoreTarget, localCloudBindingForRestore, type DeviceCloudBinding } from './cloud-config.ts';
 import { deviceSyncSettingsForRestore, isCloudCredentialFile } from './portable-settings.ts';
-import { sanitizeSnapshotSettings } from '../repository/backup-settings.ts';
+import { capturePluginRestoreState, type PluginRestoreState, sanitizeSnapshotSettings } from '../repository/backup-settings.ts';
 import { parseBackupConfig, serializeBackupConfig } from '../../../platform/settings/backup-config-core.ts';
 import {
   completeAuditLog, failAuditLog, newAuditLog, withAuditDetails,
@@ -718,6 +718,11 @@ export class RestoreCommands {
       } catch (error) {
         this.ctx.logger('backup').warn(`无法读取本机备份配置，恢复后默认停用自动备份: ${ioMessage(error)}`);
       }
+      let localPluginState: PluginRestoreState | undefined;
+      try { localPluginState = capturePluginRestoreState(this.ctx.settings); }
+      catch {
+        this.ctx.logger('backup').warn('无法读取本机插件状态，恢复后将重置调度基线并停用 iLink 自启');
+      }
       // Migrations, local preferences and sync reset change the archive bytes. Bind each
       // closed candidate to the lease before taking the (potentially slow) safety snapshot.
       const coreHashes: Record<string, string> = {};
@@ -736,6 +741,7 @@ export class RestoreCommands {
             if (dbId === 'mistakes') {
               const hadCloudConfig = sanitizeSnapshotSettings(conn, {
                 portable: false, pausedBackupConfig, localCloudConfig: localCloud?.config ?? null, syncPreferences,
+                localPluginState,
               });
               if (!localCloud && hadCloudConfig) cloudSetupRequired = true;
             }

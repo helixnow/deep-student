@@ -93,7 +93,7 @@ export class SchemaRegistry {
     const registry = new SchemaRegistry();
     const now = chronoRfc3339Now();
     for (const [id, conn] of connections) {
-      const exists = regDb(() => conn.get("SELECT name FROM sqlite_master WHERE type='table' AND name = ?1", ['refinery_schema_history']));
+      const exists = regDb(() => conn.get("SELECT name FROM sqlite_master WHERE type='table' AND name = ?1 COLLATE NOCASE", ['refinery_schema_history']));
       if (exists === undefined) {
         registry.databases.set(id, {
           id,
@@ -206,7 +206,7 @@ export class SchemaRegistry {
 /** `read_migration_history`（坏行跳过并告警，同 Rust `log_and_skip_err`）。 */
 function readMigrationHistory(conn: Connection, warn: (m: string) => void): MigrationRecord[] {
   const exists = coordDb(
-    () => conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')") === 1,
+    () => conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)") === 1,
   );
   if (!exists) return [];
   const rows = coordDb(() =>

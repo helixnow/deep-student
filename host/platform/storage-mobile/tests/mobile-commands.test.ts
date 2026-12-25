@@ -1,9 +1,9 @@
 import Database from 'better-sqlite3';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createCloudConfigService } from '../../../plugins/backup/src/cloud-config.ts';
 import cryptoMobile from '../../crypto/mobile.ts';
@@ -16,7 +16,10 @@ import { createSettingsService } from '../../settings/index.ts';
 import type { CoordinatedDatabaseName, SqlParam } from '../../storage/api.ts';
 import { bindArgs, planParams } from '../../storage/params.ts';
 import { saveMobileAuditEntry } from '../audit.ts';
+import { MobileBackupService } from '../backup.ts';
 import storageMobile from '../index.ts';
+import { mobileRestoreActivationPath, mobileRestoreIntentPath } from '../restore-intent.ts';
+import { MobileStorageService } from '../service.ts';
 import type { SqliteDatabase, SqliteModule, SqliteRuntime, SqliteStatement } from '../sqlite-wasm.ts';
 
 const REPO = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -155,9 +158,67 @@ function createBetterSqliteRuntime(tempDir: string): SqliteRuntime {
       }
     },
     exportFile: (path: string) => new Uint8Array(readFileSync(toReal(path))),
+    importDb: async (path, bytes) => {
+      writeFileSync(toReal(path), bytes);
+      return bytes.byteLength;
+    },
     migrations: loadCoreMigrations(),
   };
 }
+
+describe('mobile restore', () => {
+  it.for([true, false])('checks an older VFS before activation (missing sprint_operations: %s)', async (missing, { onTestFinished }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dstu-mobile-restore-'));
+    const baseDir = '/deep-student';
+    const host = await createTestHost({ app: { dataDir: baseDir } });
+    const files = createOpfsFiles({ root: createFakeOpfs(), roots: mobileRoots(baseDir) });
+    const runtime = createBetterSqliteRuntime(dir);
+    const storage = new MobileStorageService({ runtime, baseDir });
+    const vfs = Object.fromEntries(Object.entries(runtime.migrations.vfs)
+      .filter(([file]) => Number(/^[UV](\d+)/.exec(file)?.[1]) <= 20261227));
+    const older = { ...runtime, migrations: { ...runtime.migrations, vfs } };
+    const source = new MobileStorageService({ runtime: older, baseDir: `${baseDir}/source` });
+    onTestFinished(async () => {
+      source.shutdown();
+      storage.shutdown();
+      await host.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    await host.install(cryptoMobile);
+    expect((await source.migrations.runAll()).success).toBe(true);
+    const original = source.database('vfs');
+    original.exec(`INSERT INTO sprint_operations VALUES ('source', 'time', '{}')`);
+    if (missing) original.exec('DROP TABLE sprint_operations');
+    expect(original.pluck('PRAGMA quick_check')).toBe('ok');
+    expect(source.migrations.currentVersion('vfs')).toBe(20261227);
+    const sender = new MobileBackupService({ ctx: host.ctx, storage: source, runtime: older, files });
+    const archive = await sender.exportBackup('older');
+
+    expect((await storage.migrations.runAll()).success).toBe(true);
+    storage.database('vfs').exec(`INSERT INTO sprint_operations VALUES ('recipient', 'time', '{}')`);
+    const backup = new MobileBackupService({ ctx: host.ctx, storage, runtime, files });
+    expect((await backup.verifyBackup('older')).base.is_valid).toBe(true);
+    const stage = await backup.importArchive(archive.zipPath, 'older', undefined, true);
+    expect(stage.restorable).toBe(true);
+    if (missing) {
+      const maintenance = vi.spyOn(storage, 'enterMaintenance');
+      await expect(backup.restoreArchive(stage.backupId)).rejects.toThrow(/sprint_operations/);
+      expect(maintenance).not.toHaveBeenCalled();
+      expect(storage.database('vfs').pluck('SELECT operation_id FROM sprint_operations')).toBe('recipient');
+      expect(await files.exists(mobileRestoreActivationPath(baseDir))).toBe(false);
+    } else {
+      await expect(backup.restoreArchive(stage.backupId)).resolves.toMatchObject({ preRestoreRestorable: true });
+      expect(await files.exists(mobileRestoreActivationPath(baseDir))).toBe(true);
+      storage.shutdown();
+      const restarted = new MobileStorageService({ runtime, baseDir });
+      onTestFinished(() => restarted.shutdown());
+      expect(restarted.migrations.currentVersion('vfs')).toBe(20261227);
+      expect((await restarted.migrations.runAll()).success).toBe(true);
+      expect(restarted.database('vfs').pluck('SELECT operation_id FROM sprint_operations')).toBe('source');
+    }
+    expect(await files.exists(mobileRestoreIntentPath(baseDir))).toBe(false);
+  });
+});
 
 describe('storage-mobile commands', () => {
   it('registers all declared commands and implements audit query/cleanup, unified export, and OPFS file ops', async () => {

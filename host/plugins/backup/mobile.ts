@@ -5,6 +5,7 @@ import { MOBILE_MIGRATION_ORDER } from '../../platform/storage-mobile/migrations
 import type { SyncService } from '../sync/api.ts';
 import type { SyncSupportService } from '../sync-support/api.ts';
 import { CommandError, definePlugin } from '../../kernel/api.ts';
+import { isFileNotFound } from '../../platform/files/api.ts';
 import { mobileLocalRuntime } from '../../platform/files/mobile-local-runtime.ts';
 import { mobileOperations } from '../../platform/storage-mobile/operation-guard.ts';
 import type { MobileStorageService } from '../../platform/storage-mobile/service.ts';
@@ -15,14 +16,22 @@ import type { SyncGovernance } from './api.ts';
 import { createCloudConfigService, hydratePublishedCloudCommand, testConnectionDraft, type CloudConfigDraftArgs } from './src/cloud-config.ts';
 import { createSyncCommandPorts } from './src/sync-ports.ts';
 import { deviceSyncSettingsForRestore } from './src/portable-settings.ts';
-import { sanitizeSnapshotSettings } from './repository/backup-settings.ts';
+import { parsePluginRestoreState, sanitizeSnapshotSettings } from './repository/backup-settings.ts';
 
 /** Runs only after the reloaded worker has successfully migrated the newly installed slot.
  * An interrupted finalizer repeats the same rotation before any sync command is accepted. */
 export async function finalizeMobileRestore(ctx: Context): Promise<void> {
   const marker = mobileRestoreActivationPath(ctx.storage.locations.baseDir);
-  if (!await ctx.files.exists(marker) || !ctx.storage.startupMigrationReport()?.success) return;
-  const intent = JSON.parse(await ctx.files.readText(marker, { maxBytes: 64 * 1024 }));
+  if (!ctx.storage.startupMigrationReport()?.success) return;
+  // OPFS existence checks also return false for access errors. Only a missing
+  // marker permits a normal startup without resetting the restored sync state.
+  let raw: string;
+  try { raw = await ctx.files.readText(marker, { maxBytes: 64 * 1024, invalidUtf8: 'error' }); }
+  catch (error) {
+    if (isFileNotFound(error)) return;
+    throw error;
+  }
+  const intent = JSON.parse(raw);
   if (typeof intent?.id !== 'string' || !intent.id.trim()) throw new CommandError('恢复激活标记无效');
   const sync = ctx.get('sync') as SyncService | undefined;
   const support = ctx.get('syncSupport') as SyncSupportService | undefined;
@@ -44,6 +53,7 @@ export async function finalizeMobileRestore(ctx: Context): Promise<void> {
           portable: false, pausedBackupConfig: null,
           localCloudConfig: typeof intent.destinationCloud === 'string' ? intent.destinationCloud : null,
           syncPreferences: deviceSyncSettingsForRestore(key => intent.destinationSync?.[key] ?? null),
+          localPluginState: parsePluginRestoreState(intent.destinationPlugins),
         });
       }
       sync.resetSyncBaselineAfterRestore(tx);

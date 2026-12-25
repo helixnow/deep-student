@@ -32,30 +32,31 @@ function digest(value: unknown): string {
 // when an edit does not change the number of keys in the database.
 function inspect(file: string): LocalState | null {
   try {
-    const stat = lstatSync(file, { bigint: true });
+    const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (stat === undefined) return { count: 0, records: '', target: '' };
     if (!stat.isFile() || !stat.size) return null;
     const db = new Connection(file, {
       label: 'restore-local-review', profile: { readonly: true }, mustExist: true, createParentDirs: false,
     });
     try {
       db.exec('BEGIN');
-      // The local application database has a settings table even before
-      // managed records are introduced. An unrelated table is not evidence
-      // that a database with no records is safe to replace.
+      // When a local settings table is present, it must support ON CONFLICT(key)
+      // (a single-column non-partial unique index on `key`). A broken settings table
+      // fails closed rather than assuming the slot is safe to replace.
       const settings = db.pluck<string>("SELECT type FROM sqlite_master WHERE name = 'settings' COLLATE NOCASE");
-      if (settings !== 'table') return null;
-      db.all('SELECT key, value FROM settings LIMIT 0');
-      // A usable settings store must support ON CONFLICT(key). A partial
-      // or composite index cannot prevent conflicting values for one key.
-      const uniqueKey = db.pluck<number>(`
-        SELECT 1 FROM pragma_index_list('settings') AS idx
-        JOIN pragma_index_info(idx.name) AS col
-        WHERE idx."unique" = 1 AND idx.partial = 0
-        GROUP BY idx.name
-        HAVING COUNT(*) = 1 AND MAX(col.name) = 'key' COLLATE NOCASE
-        LIMIT 1
-      `);
-      if (uniqueKey !== 1) return null;
+      if (settings !== undefined) {
+        if (settings !== 'table') return null;
+        db.all('SELECT key, value FROM settings LIMIT 0');
+        const uniqueKey = db.pluck<number>(`
+          SELECT 1 FROM pragma_index_list('settings') AS idx
+          JOIN pragma_index_info(idx.name) AS col
+          WHERE idx."unique" = 1 AND idx.partial = 0
+          GROUP BY idx.name
+          HAVING COUNT(*) = 1 AND MAX(col.name) = 'key' COLLATE NOCASE
+          LIMIT 1
+        `);
+        if (uniqueKey !== 1) return null;
+      }
       const kind = db.pluck<string>(
         "SELECT type FROM sqlite_master WHERE name = '__managed_data' COLLATE NOCASE LIMIT 1",
       );
@@ -68,6 +69,7 @@ function inspect(file: string): LocalState | null {
         'SELECT plugin, namespace, key, branches, count, size, retired FROM __managed_data ORDER BY plugin, namespace, key',
       )) records.update(JSON.stringify(row));
       if (!count) return { count, records: '', target: '' };
+      if (settings !== 'table') return null;
       // These local settings only invalidate a previous selection. They never
       // prove cloud delivery or authorize a restore.
       const binding = db.all(
