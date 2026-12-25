@@ -4,6 +4,7 @@
  * and stream acknowledgement stay unmigrated (they need the Electron transport
  * and the bridge server socket).
  */
+import { AsyncSemaphore, TimeoutError, type Lease } from '../../../platform/concurrency/index.ts';
 import { BiliRequestError } from './bilibili-policy.ts';
 import { responseHeader, validateRequest, validateUrl } from './bilibili-policy.ts';
 import type { RequestKind } from '../api.ts';
@@ -43,34 +44,6 @@ export type BridgeReply =
   | { type: 'chunk'; sequence: number; bytes: Uint8Array }
   | { type: 'end' }
   | { type: 'error'; code: string };
-
-class BridgeSemaphore {
-  private readonly permits: boolean[];
-  private readonly waiters: Array<() => void> = [];
-  constructor(size: number) {
-    this.permits = Array.from({ length: size }, () => true);
-  }
-  available(): number {
-    return this.permits.filter(Boolean).length;
-  }
-  acquire(): Promise<void> {
-    const free = this.permits.indexOf(true);
-    if (free >= 0) {
-      this.permits[free] = false;
-      return Promise.resolve();
-    }
-    return new Promise(resolve => this.waiters.push(resolve));
-  }
-  release(): void {
-    const waiter = this.waiters.shift();
-    if (waiter !== undefined) {
-      waiter();
-      return;
-    }
-    const free = this.permits.indexOf(false);
-    if (free >= 0) this.permits[free] = true;
-  }
-}
 
 interface ReplyQueue {
   push(reply: BridgeReply): boolean;
@@ -171,8 +144,8 @@ export class BridgeHub {
   private connection: Connection | null = null;
   private resume: { token: string; expires: number; account: BridgeAccount | null } | null = null;
   private readonly pending = new Map<number, { connection: string; queue: ReplyQueue }>();
-  readonly slots = new BridgeSemaphore(4);
-  readonly mediaSlots = new BridgeSemaphore(2);
+  readonly slots = new AsyncSemaphore(4);
+  readonly mediaSlots = new AsyncSemaphore(2);
 
   status(): BridgeStatus {
     return {
@@ -341,12 +314,31 @@ export class BridgeHub {
     request: BridgeRequest,
     probe: boolean,
   ): Promise<BridgeHttpResponse> {
-    await this.slots.acquire();
-    let mediaAcquired = false;
+    let cancelledFlag = request.cancel.isCancelled;
+    if (cancelledFlag) throw new BiliRequestError('cancelled', '请求已取消');
+    const cancelled = request.cancel.whenCancelled();
+    const waitAbort = new AbortController();
+    void cancelled.then(() => {
+      cancelledFlag = true;
+      waitAbort.abort();
+    });
+    const acquireSlot = async (semaphore: AsyncSemaphore): Promise<Lease> => {
+      const immediate = semaphore.tryAcquire();
+      if (immediate !== null) return immediate;
+      const timeoutMs = Math.max(request.deadlineMs - Date.now(), 0);
+      try {
+        return await semaphore.acquire({ signal: waitAbort.signal, timeoutMs });
+      } catch (error) {
+        if (cancelledFlag) throw new BiliRequestError('cancelled', '请求已取消');
+        if (error instanceof TimeoutError) throw new BiliRequestError('timeout', '浏览器桥请求超时');
+        throw error;
+      }
+    };
+    const slot = await acquireSlot(this.slots);
+    let mediaSlot: Lease | null = null;
     try {
       if (request.kind === 'media') {
-        await this.mediaSlots.acquire();
-        mediaAcquired = true;
+        mediaSlot = await acquireSlot(this.mediaSlots);
       }
       const channel = this.connection;
       if (channel === null || channel.id !== connection || !channel.approved) {
@@ -378,7 +370,6 @@ export class BridgeHub {
         const bytes: Uint8Array[] = [];
         let total = 0;
         let sequence = 0;
-        const cancelled = request.cancel.whenCancelled();
         let timer: ReturnType<typeof setTimeout> | undefined;
         const timeout = new Promise<'timeout'>((resolve) => {
           timer = setTimeout(() => resolve('timeout'),
@@ -465,8 +456,8 @@ export class BridgeHub {
         }
       }
     } finally {
-      if (mediaAcquired) this.mediaSlots.release();
-      this.slots.release();
+      mediaSlot?.release();
+      slot.release();
     }
   }
 

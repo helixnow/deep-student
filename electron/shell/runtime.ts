@@ -308,9 +308,14 @@ export class ShellRuntime {
         Promise.resolve(resource.close()).catch((error: unknown) => this.log(`[resources] close failed: ${String(error)}`));
       }
     }
-    if (reason === 'window-closed') {
-      this.listeners.removeWebview(label);
-      for (const key of [...this.channelIndex.keys()]) if (key.startsWith(`${label}:`)) this.channelIndex.delete(key);
+    // Both window close and main-frame reload tear down the old JS realm, so its
+    // listeners and channel sequence counters must be reclaimed to prevent leaks.
+    this.listeners.removeWebview(label);
+    const prefix = `${label}:`;
+    for (const key of [...this.channelIndex.keys()]) {
+      if (key.startsWith(prefix) && key.indexOf(':', prefix.length) === -1) {
+        this.channelIndex.delete(key);
+      }
     }
   }
 

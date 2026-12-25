@@ -8,6 +8,9 @@ import { lookup as dnsLookup } from 'node:dns';
 import type { LookupFunction } from 'node:net';
 import { Agent, ProxyAgent } from 'undici';
 import type { BiliError, RequestKind, Route, RouteMode } from '../api.ts';
+import {
+  AsyncMutex, AsyncSemaphore, TimeoutError, type Lease,
+} from '../../../platform/concurrency/index.ts';
 import { isInternalIp } from '../../../platform/net-policy/index.ts';
 import type {
   BridgeCancellation, BridgeHub, BridgeHttpResponse,
@@ -90,28 +93,8 @@ function childToken(parent: CancellationToken): CancellationToken {
   return child;
 }
 
-class Semaphore {
-  private free: number;
-  private readonly waiters: Array<() => void> = [];
-  constructor(size: number) {
-    this.free = size;
-  }
-  async acquire(): Promise<void> {
-    if (this.free > 0) {
-      this.free -= 1;
-      return;
-    }
-    await new Promise<void>(resolve => this.waiters.push(resolve));
-  }
-  release(): void {
-    const waiter = this.waiters.shift();
-    if (waiter !== undefined) waiter();
-    else this.free += 1;
-  }
-}
-
-const SLOTS = new Semaphore(4);
-const MEDIA_SLOTS = new Semaphore(2);
+const SLOTS = new AsyncSemaphore(4);
+const MEDIA_SLOTS = new AsyncSemaphore(2);
 
 const publicLookup: LookupFunction = (hostname, options, callback) => {
   dnsLookup(hostname, { ...options, all: true }, (error, addresses) => {
@@ -209,12 +192,11 @@ class NativeTransport implements BiliTransport {
   }
 
   private async send(request: TransportRequest, signal: AbortSignal): Promise<BiliResponse> {
-    await SLOTS.acquire();
-    let mediaSlot = false;
+    const slot = await SLOTS.acquire({ signal });
+    let mediaSlot: Lease | null = null;
     try {
       if (request.kind === 'media') {
-        await MEDIA_SLOTS.acquire();
-        mediaSlot = true;
+        mediaSlot = await MEDIA_SLOTS.acquire({ signal });
       }
       const url = request.url;
       if (this.strict) validateUrl(url, request.kind);
@@ -267,8 +249,8 @@ class NativeTransport implements BiliTransport {
       const body = await this.readBounded(response, request.maxBytes);
       return responseOf(status, headers, body, url, setCookies);
     } finally {
-      if (mediaSlot) MEDIA_SLOTS.release();
-      SLOTS.release();
+      mediaSlot?.release();
+      slot.release();
     }
   }
 
@@ -642,57 +624,30 @@ function asTransportError(
 
 /** `tokio::sync::Mutex` for the single-create gate. */
 export class AttemptLock {
-  private locked = false;
-  private readonly waiters: Array<{
-    resolve: (release: () => void) => void;
-    reject: (error: BiliRequestError) => void;
-    timer: NodeJS.Timeout;
-  }> = [];
+  private readonly mutex = new AsyncMutex();
 
   async acquire(deadlineMs: number, cancel: CancellationToken): Promise<() => void> {
-    if (!this.locked) {
-      this.locked = true;
-      return this.releaser();
+    const immediate = this.mutex.tryAcquire();
+    if (immediate !== null) {
+      return immediate.release;
     }
-    return new Promise<() => void>((resolve, reject) => {
-      const waiter = {
-        resolve,
-        reject,
-        timer: setTimeout(() => {
-          this.drop(waiter);
-          reject(new BiliRequestError('timeout', '导入排队超时'));
-        }, Math.max(deadlineMs - Date.now(), 0)),
-      };
-      this.waiters.push(waiter);
-      void cancel.cancelled().then(() => {
-        this.drop(waiter);
-        reject(new BiliRequestError('cancelled', '任务已取消'));
-      });
+    if (cancel.isCancelled()) {
+      throw new BiliRequestError('cancelled', '任务已取消');
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    void cancel.cancelled().then(() => {
+      cancelled = true;
+      controller.abort();
     });
-  }
-
-  private drop(waiter: {
-    resolve: (release: () => void) => void;
-    reject: (error: BiliRequestError) => void;
-    timer: NodeJS.Timeout;
-  }): void {
-    clearTimeout(waiter.timer);
-    const index = this.waiters.indexOf(waiter);
-    if (index >= 0) this.waiters.splice(index, 1);
-  }
-
-  private releaser(): () => void {
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const next = this.waiters.shift();
-      if (next === undefined) {
-        this.locked = false;
-        return;
-      }
-      clearTimeout(next.timer);
-      next.resolve(this.releaser());
-    };
+    const timeoutMs = Math.max(deadlineMs - Date.now(), 0);
+    try {
+      const lease = await this.mutex.acquire({ signal: controller.signal, timeoutMs });
+      return lease.release;
+    } catch (error) {
+      if (cancelled) throw new BiliRequestError('cancelled', '任务已取消');
+      if (error instanceof TimeoutError) throw new BiliRequestError('timeout', '导入排队超时');
+      throw error;
+    }
   }
 }

@@ -194,3 +194,41 @@ it('fetch_cancel and fetch_cancel_body are idempotent no-ops on already-consumed
   expect(() => plugin.fetch_cancel!(input('fetch_cancel', { rid: 'not-a-number' }), ctx)).toThrow();
   await expect(plugin.fetch_cancel_body!(input('fetch_cancel_body', { rid: 'not-a-number' }), ctx)).rejects.toThrow();
 });
+
+it('reload clears stale JS listeners and channel sequence indices without affecting other webviews', () => {
+  const { runtime } = harness();
+  const sent: Array<{ label: string; message: unknown }> = [];
+  vi.spyOn(runtime, 'sendToWebview').mockImplementation((label, message) => {
+    sent.push({ label, message });
+  });
+
+  const mainListenerId = runtime.listeners.listen('main', 'stream:chunk', { kind: 'Window', label: 'main' });
+  const otherListenerId = runtime.listeners.listen('other', 'stream:chunk', { kind: 'Window', label: 'other' });
+  expect(mainListenerId).toBeGreaterThanOrEqual(0);
+  expect(otherListenerId).toBeGreaterThanOrEqual(0);
+
+  runtime.sendChannel('main', 7, 'first');
+  runtime.sendChannel('main', 7, 'second');
+  runtime.sendChannel('other', 7, 'other-first');
+  expect(sent.map((entry) => [entry.label, (entry.message as { index: number }).index])).toEqual([
+    ['main', 0],
+    ['main', 1],
+    ['other', 0],
+  ]);
+
+  runtime.webviewGone('main', 'reloaded');
+
+  // Stale listeners for the reloaded webview are removed while other webviews stay registered.
+  const remaining = runtime.listeners.collect('stream:chunk', null);
+  expect(remaining.has('main')).toBe(false);
+  expect(remaining.get('other')).toEqual([otherListenerId]);
+
+  // Channel index for the reloaded webview restarts cleanly at 0; other webview continues at 1.
+  sent.length = 0;
+  runtime.sendChannel('main', 7, 'after-reload');
+  runtime.sendChannel('other', 7, 'other-second');
+  expect(sent.map((entry) => [entry.label, (entry.message as { index: number }).index])).toEqual([
+    ['main', 0],
+    ['other', 1],
+  ]);
+});

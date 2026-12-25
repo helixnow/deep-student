@@ -165,6 +165,33 @@ it('cancelled_requests_release_slots_and_send_abort', async () => {
   await until(() => channel.sent.some(text => text.includes('"type":"cancel"')));
 });
 
+it('cancelled_queued_media_request_rejects_without_leaking_slots', async () => {
+  const [hub, id, channel] = paired();
+  hub.approve(id);
+  const req1 = mediaRequest(201);
+  const req2 = mediaRequest(202);
+  const req3 = mediaRequest(203);
+
+  const exec1 = hub.executeOn(id, req1, false);
+  const exec2 = hub.executeOn(id, req2, false);
+  await until(() => channel.sent.filter(text => text.includes('"type":"request"')).length === 2);
+  expect(hub.mediaSlots.available()).toBe(0);
+
+  // 3rd media request queues on mediaSlots; aborting it while queued must reject promptly.
+  const exec3 = hub.executeOn(id, req3, false);
+  await until(() => hub.mediaSlots.pending() === 1);
+  (req3.cancel as Cancellation).cancel();
+  await expect(exec3).rejects.toMatchObject({ payload: { code: 'bilibili-cancelled' } });
+  expect(hub.mediaSlots.pending()).toBe(0);
+
+  (req1.cancel as Cancellation).cancel();
+  (req2.cancel as Cancellation).cancel();
+  await expect(exec1).rejects.toMatchObject({ payload: { code: 'bilibili-cancelled' } });
+  await expect(exec2).rejects.toMatchObject({ payload: { code: 'bilibili-cancelled' } });
+  expect(hub.mediaSlots.available()).toBe(2);
+  expect(hub.slots.available()).toBe(4);
+});
+
 it('parse_control only accepts the three browser control frame shapes', () => {
   expect(parseBridgeControl({ type: 'response_end', id: 7 }))
     .toEqual({ id: 7, reply: { type: 'end' } satisfies BridgeReply });

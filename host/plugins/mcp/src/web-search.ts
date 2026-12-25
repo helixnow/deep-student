@@ -1,4 +1,7 @@
 // web_search orchestration: runtime controls, retries, caching and result shaping.
+import {
+  AsyncSemaphore, RateLimiter, sleep, throwIfAborted, type Lease,
+} from '../../../platform/concurrency/index.ts';
 import type { RagSourceInfo, SearchInput, SearchResult } from '../api.ts';
 import {
   TOOL_NAME, ToolError, buildInjectText, citationOf, normalizeCustomDateRange,
@@ -39,67 +42,6 @@ function sameFingerprint(a: StrategyFingerprint, b: StrategyFingerprint): boolea
     && a.cache_enabled === b.cache_enabled && a.cache_ttl_secs === b.cache_ttl_secs
     && a.cache_max_entries === b.cache_max_entries;
 }
-class Semaphore {
-  private available: number;
-  private readonly waiters: (() => void)[] = [];
-  constructor(limit: number) { this.available = limit; }
-  async acquire(signal?: AbortSignal): Promise<() => void> {
-    throwIfAborted(signal);
-    if (this.available > 0) this.available -= 1;
-    else {
-      await new Promise<void>((resolve, reject) => {
-        const waiter = (): void => { signal?.removeEventListener('abort', onAbort); resolve(); };
-        const onAbort = (): void => {
-          const index = this.waiters.indexOf(waiter);
-          if (index >= 0) this.waiters.splice(index, 1);
-          reject(abortReasonOf(signal!));
-        };
-        this.waiters.push(waiter);
-        signal?.addEventListener('abort', onAbort, { once: true });
-      });
-    }
-    let released = false;
-    return () => { if (!released) { released = true; this.release(); } };
-  }
-  private release(): void {
-    const next = this.waiters.shift();
-    if (next) next(); else this.available += 1;
-  }
-}
-class RateLimiter {
-  private readonly window: number[] = [];
-  private chain: Promise<void> = Promise.resolve();
-  private readonly limit: number;
-
-  constructor(limit: number) {
-    this.limit = limit;
-  }
-  acquire(signal?: AbortSignal): Promise<void> {
-    throwIfAborted(signal);
-    const next = this.chain.then(() => { throwIfAborted(signal); return this.waitForSlot(signal); });
-    this.chain = next.catch(() => undefined);
-    if (signal === undefined) return next;
-    return new Promise<void>((resolve, reject) => {
-      const onAbort = (): void => reject(abortReasonOf(signal));
-      signal.addEventListener('abort', onAbort, { once: true });
-      next.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
-    });
-  }
-  private async waitForSlot(signal?: AbortSignal): Promise<void> {
-    if (this.limit === 0) return;
-    const windowMs = 60000;
-    let now = performance.now();
-    while (this.window.length > 0 && now - this.window[0]! >= windowMs) this.window.shift();
-    if (this.window.length >= this.limit) {
-      const oldest = this.window[0]!;
-      const wait = windowMs - (now - oldest);
-      if (wait > 0) await sleep(wait, signal);
-      now = performance.now();
-      while (this.window.length > 0 && now - this.window[0]! >= windowMs) this.window.shift();
-    }
-    this.window.push(performance.now());
-  }
-}
 class CacheState {
   private readonly entries = new Map<string, { inserted_at: number; result: SearchResult }>();
   private readonly maxEntries: number;
@@ -130,21 +72,25 @@ class CacheState {
   }
 }
 class ProviderRuntimeState {
-  private readonly semaphore: Semaphore | null;
+  private readonly semaphore: AsyncSemaphore | null;
   private readonly rateLimiter: RateLimiter | null;
   private readonly cache: CacheState | null;
   readonly fingerprint: StrategyFingerprint;
 
   constructor(fingerprint: StrategyFingerprint) {
     this.fingerprint = fingerprint;
-    this.semaphore = fingerprint.max_concurrent_requests !== null && fingerprint.max_concurrent_requests !== 0
-      ? new Semaphore(fingerprint.max_concurrent_requests) : null;
-    this.rateLimiter = fingerprint.rate_limit_per_minute !== null && fingerprint.rate_limit_per_minute !== 0
+    this.semaphore = fingerprint.max_concurrent_requests !== null && fingerprint.max_concurrent_requests > 0
+      ? new AsyncSemaphore(fingerprint.max_concurrent_requests) : null;
+    this.rateLimiter = fingerprint.rate_limit_per_minute !== null && fingerprint.rate_limit_per_minute > 0
       ? new RateLimiter(fingerprint.rate_limit_per_minute) : null;
     this.cache = fingerprint.cache_enabled ? new CacheState(fingerprint.cache_max_entries, fingerprint.cache_ttl_secs * 1000) : null;
   }
-  async acquirePermit(signal?: AbortSignal): Promise<(() => void) | null> { return this.semaphore === null ? null : this.semaphore.acquire(signal); }
-  async acquireRateSlot(signal?: AbortSignal): Promise<void> { if (this.rateLimiter !== null) await this.rateLimiter.acquire(signal); }
+  async acquirePermit(signal?: AbortSignal): Promise<Lease | null> {
+    return this.semaphore === null ? null : this.semaphore.acquire(signal === undefined ? undefined : { signal });
+  }
+  async acquireRateSlot(signal?: AbortSignal): Promise<void> {
+    if (this.rateLimiter !== null) await this.rateLimiter.acquire(signal === undefined ? undefined : { signal });
+  }
   getCached(key: string): SearchResult | null { return this.cache?.get(key) ?? null; }
   storeCache(key: string, value: SearchResult): void { this.cache?.insert(key, value); }
 }
@@ -207,22 +153,6 @@ export function buildCacheKey(input: SearchInput, engine: string, config: ToolCo
 // Orchestration
 // =============================
 
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal === undefined) return new Promise(resolve => setTimeout(resolve, ms));
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) { reject(abortReasonOf(signal)); return; }
-    const onAbort = (): void => { clearTimeout(timer); reject(abortReasonOf(signal)); };
-    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-function abortReasonOf(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException('This operation was aborted', 'AbortError');
-}
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal !== undefined && signal.aborted) throw abortReasonOf(signal);
-}
-
 export async function doSearch(
   config: ToolConfig, input: SearchInput,
   log: (message: string) => void = () => undefined,
@@ -281,7 +211,7 @@ export async function doSearch(
   const cached = runtimeState.getCached(cacheKey);
   if (cached !== null) return cached;
 
-  const release = await runtimeState.acquirePermit(signal);
+  const permit = await runtimeState.acquirePermit(signal);
   try {
     await runtimeState.acquireRateSlot(signal);
     let provider: Provider;
@@ -503,7 +433,7 @@ export async function doSearch(
     };
     runtimeState.storeCache(cacheKey, searchResult);
     return searchResult;
-  } finally { release?.(); }
+  } finally { permit?.release(); }
 }
 
 export function standardize(items: SearchItem[], topK: number): SearchItem[] {
