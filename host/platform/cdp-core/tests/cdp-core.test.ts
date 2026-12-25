@@ -1,0 +1,745 @@
+import { describe, expect, it } from 'vitest';
+import {
+  ALLOWED_CDP_DOMAINS,
+  assertActiveElementNotPasswordOrOtp,
+  assertAllowedCdpMethod,
+  assertCoordinateNotPasswordOrOtp,
+  assertNodeNotPasswordOrOtp,
+  assertRefNotOccluded,
+  buildAxSnapshotTree,
+  buildCdpKeyEventParams,
+  buildCompactAxSnapshot,
+  buildCanonicalVideoTimestampUrl,
+  captureHtml5VideoMoment,
+  CDP_MODIFIER_ALT,
+  CDP_MODIFIER_CONTROL,
+  CDP_MODIFIER_META,
+  CDP_MODIFIER_SHIFT,
+  clampDialogText,
+  computeScreenshotClip,
+  computeScrollMetrics,
+  computeVideoContentRect,
+  controlHtml5Video,
+  CORE_ALLOWED_CDP_DOMAINS,
+  diffCompactSnapshotLines,
+  diffSnapshotTrees,
+  dispatchCdpKeyPress,
+  extractCdpDomain,
+  extractDomSnapshotDetails,
+  formatConsoleArg,
+  formatPageScrollHeader,
+  handleJavaScriptDialogWithRetry,
+  isAllowedCdpMethod,
+  isPasswordOrOtpAttributes,
+  isPasswordOrOtpNode,
+  isSensitiveEvaluatedHit,
+  MAX_JS_DIALOG_TEXT_CHARS,
+  modifierBitOf,
+  modifiersToBitmask,
+  mouseButtonsBitmask,
+  parseFlatAttributes,
+  performScroll,
+  quadBoundingBox,
+  quadCenter,
+  readImageDimensionsBytes,
+  REMOTE_ALLOWED_CDP_DOMAINS,
+  resolveCdpKeySpec,
+  RingBuffer,
+  stripRefPrefix,
+  stripSnapshotRefTokens,
+  verifyRefSemantics,
+  type CdpAXNode,
+  type CdpDOMSnapshotResult,
+  type CdpErrorFactory,
+  type CdpOperationContext,
+  type CdpSessionTransport,
+} from '../index.ts';
+
+interface TestBridgeError {
+  kind: 'Bridge';
+  code: string;
+  message: string;
+  details: Record<string, unknown> | null;
+}
+
+const TEST_ERRORS: CdpErrorFactory = {
+  createBridgeError(code, message, details) {
+    const err = new Error(message) as Error & TestBridgeError;
+    err.kind = 'Bridge';
+    err.code = code;
+    err.details = details ?? null;
+    return err;
+  },
+  isBridgeError(error) {
+    return error !== null && typeof error === 'object' && (error as { kind?: unknown }).kind === 'Bridge';
+  },
+};
+
+function createTestContext(
+  sendHandler: (method: string, params?: Record<string, unknown>, sessionId?: string) => unknown,
+  evalHandler?: (expression: string, options?: { sessionId?: string; awaitPromise?: boolean }) => unknown,
+): {
+  ctx: CdpOperationContext;
+  sent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }>;
+  evals: Array<{ expression: string; sessionId?: string }>;
+} {
+  const sent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  const evals: Array<{ expression: string; sessionId?: string }> = [];
+  const transport: CdpSessionTransport = {
+    async send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T> {
+      sent.push({ method, params, sessionId });
+      return (await sendHandler(method, params, sessionId)) as T;
+    },
+    async evaluate<T = unknown>(
+      expression: string,
+      options?: { sessionId?: string; awaitPromise?: boolean; contextId?: number },
+    ): Promise<T | undefined> {
+      evals.push({ expression, sessionId: options?.sessionId });
+      if (evalHandler) return (await evalHandler(expression, options)) as T | undefined;
+      return undefined;
+    },
+  };
+  return {
+    ctx: { transport, errors: TEST_ERRORS, platform: 'darwin' },
+    sent,
+    evals,
+  };
+}
+
+describe('cdp-core::transport & domain allowlist', () => {
+  it('enforces CORE_ALLOWED_CDP_DOMAINS and REMOTE_ALLOWED_CDP_DOMAINS strictly', () => {
+    expect(ALLOWED_CDP_DOMAINS).toBe(CORE_ALLOWED_CDP_DOMAINS);
+    for (const domain of CORE_ALLOWED_CDP_DOMAINS) {
+      expect(REMOTE_ALLOWED_CDP_DOMAINS.has(domain)).toBe(true);
+      expect(extractCdpDomain(`${domain}.enable`)).toBe(domain);
+      expect(isAllowedCdpMethod(`${domain}.enable`)).toBe(true);
+      expect(() => assertAllowedCdpMethod(`${domain}.enable`)).not.toThrow();
+    }
+
+    for (const remoteOnly of ['Browser', 'Emulation', 'Fetch', 'Log', 'ServiceWorker']) {
+      expect(isAllowedCdpMethod(`${remoteOnly}.enable`, CORE_ALLOWED_CDP_DOMAINS)).toBe(false);
+      expect(() => assertAllowedCdpMethod(`${remoteOnly}.enable`, CORE_ALLOWED_CDP_DOMAINS)).toThrow(/not whitelisted/);
+      expect(isAllowedCdpMethod(`${remoteOnly}.enable`, REMOTE_ALLOWED_CDP_DOMAINS)).toBe(true);
+      expect(() => assertAllowedCdpMethod(`${remoteOnly}.enable`, REMOTE_ALLOWED_CDP_DOMAINS)).not.toThrow();
+    }
+
+    const forbidden = [
+      'Storage.getCookies',
+      'SystemInfo.getInfo',
+      'FileSystem.getDirectory',
+      'Debugger.enable',
+      'Profiler.start',
+      'Memory.getDOMCounters',
+      'IO.read',
+      'Inspector.enable',
+      'Security.setIgnoreCertificateErrors',
+      'IndexedDB.requestDatabaseNames',
+      'CacheStorage.requestCacheNames',
+      'HeapProfiler.takeHeapSnapshot',
+      'NoDotMethod',
+      '.leadingDot',
+      '',
+    ];
+    for (const method of forbidden) {
+      expect(isAllowedCdpMethod(method, CORE_ALLOWED_CDP_DOMAINS), method).toBe(false);
+      expect(isAllowedCdpMethod(method, REMOTE_ALLOWED_CDP_DOMAINS), method).toBe(false);
+      expect(() => assertAllowedCdpMethod(method, CORE_ALLOWED_CDP_DOMAINS), method).toThrow(/not whitelisted/);
+      expect(() => assertAllowedCdpMethod(method, REMOTE_ALLOWED_CDP_DOMAINS), method).toThrow(/not whitelisted/);
+    }
+  });
+
+  it('provides bounded RingBuffer, geometry, clip, dialog clamping, console formatting, and PNG/JPEG header dimensions', () => {
+    const ring = new RingBuffer<number>(3);
+    ring.push(1);
+    ring.push(2);
+    ring.push(3);
+    ring.push(4);
+    expect(ring.size).toBe(3);
+    expect(ring.toArray()).toEqual([2, 3, 4]);
+    expect(ring.toArray(2)).toEqual([3, 4]);
+    expect(ring.toArray(0)).toEqual([]);
+    expect(ring.find((x) => x === 3)).toBe(3);
+    ring.clear();
+    expect(ring.size).toBe(0);
+
+    expect(quadCenter([10, 20, 110, 20, 110, 60, 10, 60])).toEqual({ x: 60, y: 40 });
+    expect(quadCenter([10, 20, 10.1, 20, 10.1, 60, 10, 60])).toBeNull();
+    expect(quadBoundingBox([10.4, 20.6, 110.4, 20.6, 110.4, 60.6, 10.4, 60.6])).toEqual({
+      x: 10,
+      y: 21,
+      w: 100,
+      h: 40,
+    });
+
+    expect(mouseButtonsBitmask('left')).toBe(1);
+    expect(mouseButtonsBitmask('right')).toBe(2);
+    expect(mouseButtonsBitmask('middle')).toBe(4);
+    expect(clampDialogText('x'.repeat(MAX_JS_DIALOG_TEXT_CHARS + 50))).toHaveLength(MAX_JS_DIALOG_TEXT_CHARS);
+    expect(formatConsoleArg({ value: 'hello' })).toBe('hello');
+    expect(formatConsoleArg({ value: { a: 1 } })).toBe('{"a":1}');
+    expect(formatConsoleArg({ description: 'Error: boom' })).toBe('Error: boom');
+    expect(formatConsoleArg({ type: 'symbol' })).toBe('[symbol]');
+
+    const pngHeader = new Uint8Array(24);
+    pngHeader[0] = 0x89;
+    pngHeader[1] = 0x50;
+    // width = 640 (0x00000280), height = 480 (0x000001e0)
+    pngHeader[18] = 0x02;
+    pngHeader[19] = 0x80;
+    pngHeader[22] = 0x01;
+    pngHeader[23] = 0xe0;
+    expect(readImageDimensionsBytes(pngHeader, 'image/png')).toEqual({ width: 640, height: 480 });
+
+    // Minimal JPEG SOI + SOF0 marker with height=360 (0x0168), width=720 (0x02d0)
+    const jpegHeader = new Uint8Array([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x01, 0x68, 0x02, 0xd0, 0x00]);
+    expect(readImageDimensionsBytes(jpegHeader, 'image/jpeg')).toEqual({ width: 720, height: 360 });
+    expect(readImageDimensionsBytes(new Uint8Array([1, 2, 3]), 'image/png')).toEqual({ width: 0, height: 0 });
+
+    const scaledClip = computeScreenshotClip({
+      region: [10, 20, 810, 420],
+      viewportWidth: 1280,
+      viewportHeight: 720,
+      maxWidth: 400,
+      applyScaleToClip: true,
+    });
+    expect(scaledClip).toEqual({
+      clip: { x: 10, y: 20, width: 800, height: 400, scale: 0.5 },
+      baseWidth: 800,
+      baseHeight: 400,
+      hasRegion: true,
+    });
+  });
+});
+
+describe('cdp-core::security password/OTP/contenteditable/Shadow-DOM guards', () => {
+  it('detects password, OTP, split-OTP, contenteditable, ARIA, and Chinese-hinted inputs without false positives', () => {
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'password']), 'INPUT')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['autocomplete', 'section-auth one-time-code']), 'INPUT')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['autocomplete', 'new-password']), 'INPUT')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['data-input-otp', '']), 'DIV')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['data-pin-input', '1']), 'DIV')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['contenteditable', 'true', 'aria-label', '短信验证码']), 'DIV')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['role', 'textbox', 'data-testid', 'totp-code']), 'DIV')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['role', 'spinbutton', 'aria-label', '2FA PIN code']), 'DIV')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'maxlength', '1', 'inputmode', 'numeric']), 'INPUT')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'tel', 'maxlength', '1']), 'INPUT')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'maxlength', '1', 'pattern', '[0-9]*']), 'INPUT')).toBe(true);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'maxlength', '1', 'aria-label', '第 2 位']), 'INPUT')).toBe(true);
+
+    // Non-sensitive fields should NOT be falsely blocked
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'name', 'search', 'placeholder', 'Search notes']), 'INPUT')).toBe(false);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['contenteditable', 'false', 'aria-label', 'password help']), 'DIV')).toBe(false);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['aria-label', 'Reset password']), 'BUTTON')).toBe(false);
+    expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'maxlength', '1', 'aria-label', 'Middle initial']), 'INPUT')).toBe(false);
+  });
+
+  it('pierces Shadow DOM hosts and small field wrappers while avoiding false positives on large containers', () => {
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'DIV',
+        shadowRoots: [
+          {
+            nodeName: '#document-fragment',
+            children: [
+              {
+                nodeName: 'DIV',
+                shadowRoots: [
+                  {
+                    nodeName: '#document-fragment',
+                    children: [{ nodeName: 'INPUT', attributes: ['data-otp-input', 'true'] }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    ).toBe(true);
+
+    // Wrapper DIV around a password input (previously missed in Remote CDP)
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'DIV',
+        attributes: ['class', 'field-box'],
+        children: [{ nodeName: 'INPUT', attributes: ['type', 'password'] }],
+      }),
+    ).toBe(true);
+
+    // LABEL wrapping an OTP field
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'LABEL',
+        children: [{ nodeName: 'INPUT', attributes: ['autocomplete', 'one-time-code'] }],
+      }),
+    ).toBe(true);
+
+    // Large page containers or FORM should not trigger merely because a descendant is a password field
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'FORM',
+        children: [{ nodeName: 'INPUT', attributes: ['type', 'password'] }],
+      }),
+    ).toBe(false);
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'MAIN',
+        children: [{ nodeName: 'INPUT', attributes: ['type', 'password'] }],
+      }),
+    ).toBe(false);
+
+    expect(isSensitiveEvaluatedHit({ splitOtpGroup: true })).toBe(true);
+    expect(isSensitiveEvaluatedHit({ nodes: [{ nodeName: 'INPUT', attributes: ['type', 'password'] }] })).toBe(true);
+    expect(isSensitiveEvaluatedHit([{ nodeName: 'DIV', attributes: ['id', 'ok'] }])).toBe(false);
+  });
+
+  it('blocks closed Shadow DOM activeElement, split-OTP coordinate hits, and fails closed on CDP errors', async () => {
+    // 1. Closed Shadow DOM activeElement caught via Runtime.evaluate(objectId) + DOM.describeNode(depth:-1, pierce:true)
+    const activeHarness = createTestContext(
+      (method, params) => {
+        if (method === 'Runtime.evaluate' && params?.returnByValue === false) {
+          return { result: { objectId: 'obj-closed-host' } };
+        }
+        if (method === 'DOM.describeNode' && params?.objectId === 'obj-closed-host') {
+          expect(params.depth).toBe(-1);
+          expect(params.pierce).toBe(true);
+          return {
+            node: {
+              nodeName: 'LOGIN-BOX',
+              shadowRoots: [
+                {
+                  nodeName: '#document-fragment',
+                  children: [{ nodeName: 'INPUT', attributes: ['type', 'password'] }],
+                },
+              ],
+            },
+          };
+        }
+        return {};
+      },
+      () => ({ nodeName: 'LOGIN-BOX', attributes: ['id', 'login-host'], splitOtpGroup: false }),
+    );
+    await expect(
+      assertActiveElementNotPasswordOrOtp(activeHarness.ctx, {
+        blockedMessage: 'blocked password',
+        checkFailedMessage: 'check failed',
+        contextDetails: { key: '1' },
+      }),
+    ).rejects.toThrow('blocked password');
+
+    // 2. Active element check fails closed if evaluation throws
+    const failClosedHarness = createTestContext(
+      () => ({}),
+      () => {
+        throw new Error('Execution context destroyed');
+      },
+    );
+    await expect(
+      assertActiveElementNotPasswordOrOtp(failClosedHarness.ctx, {
+        blockedMessage: 'blocked password',
+        checkFailedMessage: 'fail-closed triggered',
+        contextDetails: { key: 'a' },
+      }),
+    ).rejects.toThrow('fail-closed triggered');
+
+    // 3. Coordinate check catches label[for] pointing to an OTP input
+    const labelHarness = createTestContext(
+      (method) => {
+        if (method === 'DOM.getNodeForLocation') return { backendNodeId: 50 };
+        if (method === 'DOM.describeNode') return { node: { nodeName: 'LABEL', attributes: ['for', 'otp-1'] } };
+        return {};
+      },
+      (expr) => {
+        if (expr.includes('getElementById')) {
+          return { nodeName: 'INPUT', attributes: ['id', 'otp-1', 'autocomplete', 'one-time-code'] };
+        }
+        return [];
+      },
+    );
+    await expect(
+      assertCoordinateNotPasswordOrOtp(labelHarness.ctx, 100, 120, {
+        blockedMessage: 'coord blocked',
+        checkFailedMessage: 'coord check failed',
+        makeDetails: (reason) => ({ reason }),
+      }),
+    ).rejects.toThrow('coord blocked');
+
+    // 4. Node check returns contenteditable metadata for benign rich editor
+    const richHarness = createTestContext((method) => {
+      if (method === 'DOM.describeNode') {
+        return { node: { nodeName: 'DIV', attributes: ['contenteditable', 'true', 'class', 'editor'] } };
+      }
+      return {};
+    });
+    const inspected = await assertNodeNotPasswordOrOtp(richHarness.ctx, {
+      backendNodeId: 77,
+      blockedMessage: 'blocked',
+      blockedDetails: {},
+    });
+    expect(inspected.isContentEditable).toBe(true);
+    expect(inspected.tagName).toBe('DIV');
+  });
+});
+
+describe('cdp-core::keys & modifier resolution', () => {
+  it('resolves named keys, function keys, combos, and dispatches keyDown/keyUp sequences', async () => {
+    expect(modifierBitOf('Alt')).toBe(CDP_MODIFIER_ALT);
+    expect(modifierBitOf('Ctrl')).toBe(CDP_MODIFIER_CONTROL);
+    expect(modifierBitOf('Cmd')).toBe(CDP_MODIFIER_META);
+    expect(modifierBitOf('Shift')).toBe(CDP_MODIFIER_SHIFT);
+    expect(modifiersToBitmask(['Control', 'Shift', 'Alt'])).toBe(
+      CDP_MODIFIER_CONTROL | CDP_MODIFIER_SHIFT | CDP_MODIFIER_ALT,
+    );
+
+    expect(resolveCdpKeySpec('Enter')).toEqual({
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      text: '\r',
+      modifiers: 0,
+    });
+    expect(resolveCdpKeySpec('Control+Shift+A')).toEqual({
+      key: 'A',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      modifiers: CDP_MODIFIER_CONTROL | CDP_MODIFIER_SHIFT,
+    });
+    expect(resolveCdpKeySpec('Control+A')).toEqual({
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      modifiers: CDP_MODIFIER_CONTROL,
+    });
+    expect(resolveCdpKeySpec('A')).toEqual({
+      key: 'A',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      text: 'A',
+      modifiers: CDP_MODIFIER_SHIFT,
+    });
+    expect(resolveCdpKeySpec('F12')).toEqual({
+      key: 'F12',
+      code: 'F12',
+      windowsVirtualKeyCode: 123,
+      modifiers: 0,
+    });
+    expect(resolveCdpKeySpec('7')).toEqual({
+      key: '7',
+      code: 'Digit7',
+      windowsVirtualKeyCode: 55,
+      text: '7',
+      modifiers: 0,
+    });
+
+    const rawDown = buildCdpKeyEventParams('keyDown', 'Escape', {
+      rawKeyDownWhenNoText: true,
+      includeNativeVirtualKeyCode: true,
+    });
+    expect(rawDown).toMatchObject({
+      type: 'rawKeyDown',
+      key: 'Escape',
+      code: 'Escape',
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    });
+
+    const { ctx, sent } = createTestContext(() => ({}));
+    await dispatchCdpKeyPress(ctx.transport, 'Control+k', { sessionId: 'sess-1' });
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toMatchObject({
+      method: 'Input.dispatchKeyEvent',
+      sessionId: 'sess-1',
+      params: { type: 'rawKeyDown', key: 'k', code: 'KeyK', modifiers: CDP_MODIFIER_CONTROL },
+    });
+    expect(sent[1]).toMatchObject({
+      method: 'Input.dispatchKeyEvent',
+      sessionId: 'sess-1',
+      params: { type: 'keyUp', key: 'k', code: 'KeyK', modifiers: CDP_MODIFIER_CONTROL },
+    });
+  });
+});
+
+describe('cdp-core::snapshot AXTree & line-level diff', () => {
+  it('builds desktop & compact AX snapshots, masks passwords/OTPs, and diffs ref-independently', () => {
+    const telemetry = computeScrollMetrics(500, 2000, 1000);
+    expect(telemetry).toEqual({
+      scrollTop: 500,
+      scrollHeight: 2000,
+      clientHeight: 1000,
+      scrollPercent: 50,
+      atTop: false,
+      atBottom: false,
+    });
+    expect(formatPageScrollHeader({ vw: 1280, vh: 800, scrollY: 400, scrollHeight: 2400 })).toBe(
+      '[page: viewport=1280x800 scrollY=400/2400 (25%, 0.5p above, 1.5p below)]',
+    );
+
+    const domSnapshot: CdpDOMSnapshotResult = {
+      strings: ['', 'input', 'div', 'type', 'password', 'contenteditable', 'true', 'block', 'visible', '1', 'pointer', 'auto', 'scroll', 'Open Card', ''],
+      documents: [
+        {
+          nodes: {
+            backendNodeId: [10, 11, 12],
+            nodeName: [1, 2, 2],
+            attributes: [[3, 4], [5, 6], []],
+          },
+          layout: {
+            nodeIndex: [0, 1, 2],
+            bounds: [[10, 10, 180, 32], [10, 60, 300, 120], [10, 200, 140, 40]],
+            styles: [
+              [7, 8, 9, 11, 11, 14],
+              [7, 8, 9, 11, 11, 12],
+              [7, 8, 9, 10, 11, 14],
+            ],
+            text: [14, 14, 13],
+          },
+        },
+        { nodes: { backendNodeId: [], attributes: [] } },
+      ],
+    };
+
+    const { metrics, extraDocuments } = extractDomSnapshotDetails(domSnapshot);
+    expect(extraDocuments).toBe(1);
+    expect(metrics.get(10)?.isPassword).toBe(true);
+    expect(metrics.get(11)?.isContentEditable).toBe(true);
+    expect(metrics.get(11)?.scrollable).toBe(true);
+    expect(metrics.get(12)?.cursorPointer).toBe(true);
+
+    const axNodes: CdpAXNode[] = [
+      { nodeId: 'root', role: { value: 'RootWebArea' }, childIds: ['pwd', 'btn1', 'btn2'] },
+      { nodeId: 'pwd', parentId: 'root', role: { value: 'textbox' }, name: { value: 'Secret' }, value: { value: 'top-secret' }, backendDOMNodeId: 10 },
+      { nodeId: 'btn1', parentId: 'root', role: { value: 'button' }, name: { value: 'Save' }, backendDOMNodeId: 20 },
+      { nodeId: 'btn2', parentId: 'root', role: { value: 'button' }, name: { value: 'Save' }, backendDOMNodeId: 21 },
+    ];
+
+    const built = buildAxSnapshotTree({
+      axFrames: [{ nodes: axNodes }],
+      domSnapshot,
+      interactiveOnly: true,
+      pageScroll: { vw: 1280, vh: 800, scrollY: 0, scrollHeight: 1600 },
+    });
+    expect(built.tree).toContain('(password)');
+    expect(built.tree).not.toContain('top-secret');
+    expect(built.tree).toContain('(#1)');
+    expect(built.tree).toContain('(#2)');
+    expect(built.tree).toContain('clickable "Open Card"');
+
+    const compact = buildCompactAxSnapshot({
+      nodes: axNodes,
+      domSnapshot,
+      interactiveOnly: false,
+      viewportWidth: 1280,
+      telemetry,
+    });
+    expect(compact.text).toContain('value="[REDACTED]"');
+    expect(compact.text).not.toContain('top-secret');
+    expect(compact.text).toContain('[frames/shadow_documents=1]');
+    expect(compact.refs.get('e1')?.isPassword).toBe(true);
+
+    expect(stripRefPrefix('  [e12] button "Go"')).toBe('  button "Go"');
+    expect(stripSnapshotRefTokens('  button "Go" [ref=e12]')).toBe('  button "Go"');
+
+    // Renumbered refs with identical semantic content produce no diff changes
+    const prevTree = '[e1] button "A"\n[e2] link "B"';
+    const currTree = '[e5] button "A"\n[e6] link "B"';
+    const noChangeDiff = diffSnapshotTrees(prevTree, currTree);
+    expect(noChangeDiff.added).toBe(0);
+    expect(noChangeDiff.removed).toBe(0);
+    expect(noChangeDiff.tree).toContain('(no changes)');
+
+    const compactDiff = diffCompactSnapshotLines(
+      'button "A" [ref=e1]\nlink "Old" [ref=e2]',
+      'button "A" [ref=e9]\nlink "New" [ref=e10]',
+    );
+    expect(compactDiff).toContain('1 unchanged lines');
+    expect(compactDiff).toContain('- link "Old" [ref=e2]');
+    expect(compactDiff).toContain('+ link "New" [ref=e10]');
+  });
+});
+
+describe('cdp-core::video canonical URL, geometry & clean-shot workflow', () => {
+  it('normalizes YouTube, Bilibili, Coursera, direct media, and preserves SPA hash routers', () => {
+    expect(buildCanonicalVideoTimestampUrl('https://www.youtube.com/watch?v=abc123', 125.9)).toBe(
+      'https://www.youtube.com/watch?v=abc123&t=125s',
+    );
+    expect(buildCanonicalVideoTimestampUrl('https://youtu.be/abc123', 60)).toBe('https://youtu.be/abc123?t=60s');
+    expect(buildCanonicalVideoTimestampUrl('https://www.bilibili.com/video/BV1xx411c7mD?p=2', 90.4)).toBe(
+      'https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=90',
+    );
+    expect(buildCanonicalVideoTimestampUrl('https://cdn.example.com/lecture.mp4', 42)).toBe(
+      'https://cdn.example.com/lecture.mp4#t=42',
+    );
+    expect(buildCanonicalVideoTimestampUrl('https://www.coursera.org/learn/ml/lecture/x', 33)).toBe(
+      'https://www.coursera.org/learn/ml/lecture/x#t=33',
+    );
+    expect(buildCanonicalVideoTimestampUrl('https://www.coursera.org/learn/ml/lecture/x#syllabus', 33)).toBe(
+      'https://www.coursera.org/learn/ml/lecture/x#syllabus',
+    );
+
+    // SPA hash routers must remain untouched
+    const mooc = 'https://www.icourse163.org/learn/PKU-1001#/learn/content?type=detail&id=42';
+    expect(buildCanonicalVideoTimestampUrl(mooc, 120)).toBe(mooc);
+    const canvas = 'https://school.edu/courses/101/modules#item-5';
+    expect(buildCanonicalVideoTimestampUrl(canvas, 120)).toBe(canvas);
+
+    // Zero/invalid times and blank/invalid URLs returned unchanged
+    expect(buildCanonicalVideoTimestampUrl('https://www.youtube.com/watch?v=abc', 0)).toBe(
+      'https://www.youtube.com/watch?v=abc',
+    );
+    expect(buildCanonicalVideoTimestampUrl('about:blank', 45)).toBe('about:blank');
+    expect(buildCanonicalVideoTimestampUrl('not a url', 45)).toBe('not a url');
+
+    expect(computeVideoContentRect({ x: 0, y: 0, width: 800, height: 600 }, 1920, 1080)).toEqual({
+      x: 0,
+      y: 75,
+      width: 800,
+      height: 450,
+    });
+    expect(computeVideoContentRect({ x: 10, y: 20, width: 1000, height: 500 }, 500, 500)).toEqual({
+      x: 260,
+      y: 20,
+      width: 500,
+      height: 500,
+    });
+  });
+
+  it('controls HTML5 video across iframes and restores chrome in finally on captureHtml5VideoMoment', async () => {
+    const released = { count: 0 };
+    const { ctx, evals } = createTestContext(
+      () => ({}),
+      (expr, opts) => {
+        if (expr.includes("querySelectorAll('video')")) {
+          if (opts?.sessionId === 'iframe-1') {
+            return {
+              hasVideo: true,
+              score: 500000,
+              currentTime: 75,
+              duration: 300,
+              paused: false,
+              playbackRate: 1.5,
+              videoWidth: 1920,
+              videoHeight: 1080,
+              rect: { x: 0, y: 0, width: 800, height: 600 },
+              activeCaptionText: 'Key lemma',
+            };
+          }
+          return { hasVideo: false };
+        }
+        return true;
+      },
+    );
+
+    const controlled = await controlHtml5Video(ctx.transport, {
+      action: 'inspect',
+      childIframeSessions: [{ sessionId: 'iframe-1', frameId: 'f-1' }],
+      resolveFrameOffset: async () => ({ offsetX: 20, offsetY: 30 }),
+      fallbackUrl: 'https://www.youtube.com/watch?v=demo',
+      fallbackTitle: 'Demo Lecture',
+      preferFallbackUrl: true,
+    });
+    expect(controlled.found).toBe(true);
+    expect(controlled.contentRect).toEqual({ x: 20, y: 105, width: 800, height: 450 });
+    expect(controlled.canonicalTimestampUrl).toBe('https://www.youtube.com/watch?v=demo&t=75s');
+
+    const failedShot = await captureHtml5VideoMoment<string>(ctx.transport, {
+      inspect: async () => controlled,
+      captureClip: async () => ({ available: false, reasonCode: 'PLATFORM_API_UNAVAILABLE', reason: 'capture failed' }),
+      styleTargetSessions: ['iframe-1'],
+      acquireMainChromeHide: async () => () => {
+        released.count += 1;
+      },
+      emptyCaption: '',
+      preferReasonCodeOnShotFail: true,
+    });
+    expect(failedShot.ok).toBe(false);
+    expect(failedShot.reason).toBe('PLATFORM_API_UNAVAILABLE');
+    expect(released.count).toBe(1);
+    expect(evals.some((e) => e.expression.includes('appendChild') && e.sessionId === 'iframe-1')).toBe(true);
+    expect(evals.some((e) => e.expression.includes('st.remove()') && e.sessionId === 'iframe-1')).toBe(true);
+  });
+});
+
+describe('cdp-core::operations occlusion, scroll, dialog retry & semantic check', () => {
+  it('blocks occluded refs and password hit-test targets using ignorePointerEventsNone=true', async () => {
+    // 1. Password hit at target coordinate -> BLOCKED
+    const pwdHit = createTestContext((method, params) => {
+      if (method === 'DOM.getNodeForLocation') {
+        expect(params?.ignorePointerEventsNone).toBe(true);
+        return { backendNodeId: 999 };
+      }
+      if (method === 'DOM.describeNode') {
+        return { node: { nodeName: 'INPUT', attributes: ['type', 'password'] } };
+      }
+      return {};
+    });
+    await expect(
+      assertRefNotOccluded(pwdHit.ctx, { ref: 'e1', targetBackendNodeId: 10, x: 50, y: 60 }),
+    ).rejects.toMatchObject({ code: 'BLOCKED' });
+
+    // 2. Modal dialog covering target -> ELEMENT_OCCLUDED
+    const modalHit = createTestContext((method) => {
+      if (method === 'DOM.getNodeForLocation') return { backendNodeId: 888 };
+      if (method === 'DOM.describeNode') return { node: { nodeName: 'DIV', attributes: ['role', 'dialog', 'aria-label', 'Cookie Notice'] } };
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-' + String(Math.random()) } };
+      if (method === 'Runtime.callFunctionOn') {
+        return { result: { value: { occluded: true, blockerTag: 'div', blockerRole: 'dialog', blockerLabel: 'Cookie Notice' } } };
+      }
+      return {};
+    });
+    await expect(
+      assertRefNotOccluded(modalHit.ctx, { ref: 'e2', role: 'button', name: 'Submit', targetBackendNodeId: 20, x: 100, y: 120 }),
+    ).rejects.toMatchObject({ code: 'ELEMENT_OCCLUDED' });
+  });
+
+  it('performs directional and jump scrolls, retries dialog race once, and detects semantic drift', async () => {
+    let scrollReads = 0;
+    const scrollHarness = createTestContext(
+      () => ({}),
+      (expr) => {
+        if (expr.includes('scrollTop')) {
+          scrollReads += 1;
+          return scrollReads === 1
+            ? { scrollTop: 0, scrollHeight: 2000, clientHeight: 1000 }
+            : { scrollTop: 500, scrollHeight: 2000, clientHeight: 1000 };
+        }
+        return true;
+      },
+    );
+    const scrolled = await performScroll(scrollHarness.ctx, {
+      direction: 'down',
+      amount: 500,
+      resolveDefaultCenter: async () => ({ x: 640, y: 400 }),
+    });
+    expect(scrolled).toMatchObject({ direction: 'down', deltaY: 500, movedPx: 500, scrollPercent: 50 });
+
+    let dialogAttempts = 0;
+    const dialogHarness = createTestContext((method) => {
+      if (method === 'Page.handleJavaScriptDialog') {
+        dialogAttempts += 1;
+        if (dialogAttempts === 1) throw new Error('No dialog is showing');
+        return {};
+      }
+      return {};
+    });
+    const dialogRes = await handleJavaScriptDialogWithRetry(dialogHarness.ctx, {
+      accept: true,
+      retryDelayMs: 5,
+      retryOnlyOnNoDialogError: true,
+    });
+    expect(dialogRes).toEqual({ retried: true });
+
+    const semanticHarness = createTestContext((method) => {
+      if (method === 'Accessibility.getPartialAXTree') {
+        return { nodes: [{ nodeId: '1', backendDOMNodeId: 42, role: { value: 'button' }, name: { value: 'Delete Account' } }] };
+      }
+      return {};
+    });
+    await expect(
+      verifyRefSemantics(semanticHarness.ctx, {
+        ref: 'e3',
+        backendNodeId: 42,
+        expectedRole: 'button',
+        expectedName: 'Save Draft',
+      }),
+    ).rejects.toMatchObject({ code: 'STALE_SEMANTIC_TARGET' });
+  });
+});

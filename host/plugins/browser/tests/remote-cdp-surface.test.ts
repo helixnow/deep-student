@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  REMOTE_ALLOWED_CDP_DOMAINS,
   RemoteCdpBrowserSurface,
   type BrowserScreencastFrame,
   type RemoteCdpSurfaceOptions,
@@ -1530,5 +1531,74 @@ describe('RemoteCdpBrowserSurface', () => {
     currentUrl = 'https://www.icourse163.org/learn/PKU-1001#/learn/content?type=detail&id=2002';
     const moocInspect = (await surface.videoControl({ action: 'inspect' })) as Record<string, unknown>;
     expect(moocInspect.canonicalTimestampUrl).toBe(currentUrl);
+  });
+
+  it('enforces REMOTE_ALLOWED_CDP_DOMAINS in sendCdp and unified OTP/contenteditable/Shadow-DOM/occlusion guards', async () => {
+    const describedByBackendId = new Map<number, Record<string, unknown>>([
+      // Wrapper <div> containing a password input (must be blocked by unified depth=-1 wrapper recursion)
+      [201, { nodeName: 'DIV', attributes: ['class', 'pwd-wrap'], children: [{ nodeName: 'INPUT', attributes: ['type', 'password'] }] }],
+      // contenteditable OTP element
+      [202, { nodeName: 'DIV', attributes: ['contenteditable', 'true', 'aria-label', '短信验证码'] }],
+      // Closed Shadow DOM host containing single-char split-OTP input
+      [203, { nodeName: 'DIV', attributes: ['id', 'otp-shadow'], shadowRoots: [{ nodeName: '#document-fragment', children: [{ nodeName: 'INPUT', attributes: ['type', 'text', 'maxlength', '1', 'inputmode', 'numeric'] }] }] }],
+      // Benign button covered at hit-test coordinate by a password input
+      [204, { nodeName: 'BUTTON', attributes: ['type', 'button'] }],
+      [999, { nodeName: 'INPUT', attributes: ['type', 'password'] }],
+    ]);
+    let hitBackendId = 204;
+    let lastIgnorePointerEventsNone: unknown;
+
+    const { surface, sockets } = createHarness((method, params) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['n1', 'n2', 'n3', 'n4'] },
+            { nodeId: 'n1', parentId: 'r', role: { value: 'textbox' }, name: { value: 'Field 1' }, backendDOMNodeId: 201 },
+            { nodeId: 'n2', parentId: 'r', role: { value: 'textbox' }, name: { value: 'Field 2' }, backendDOMNodeId: 202 },
+            { nodeId: 'n3', parentId: 'r', role: { value: 'textbox' }, name: { value: 'Field 3' }, backendDOMNodeId: 203 },
+            { nodeId: 'n4', parentId: 'r', role: { value: 'button' }, name: { value: 'Continue' }, backendDOMNodeId: 204 },
+          ],
+        };
+      }
+      if (method === 'DOMSnapshot.captureSnapshot') {
+        return { strings: [], documents: [] };
+      }
+      if (method === 'DOM.describeNode') {
+        const bid = Number(params.backendNodeId);
+        return { node: describedByBackendId.get(bid) ?? { nodeName: 'DIV', attributes: [] } };
+      }
+      if (method === 'DOM.getNodeForLocation') {
+        lastIgnorePointerEventsNone = params.ignorePointerEventsNone;
+        return { backendNodeId: hitBackendId };
+      }
+      return undefined;
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    const sock = sockets[0]!;
+
+    // 1. Unified CDP domain allowlist blocks dangerous domains before sending any WS frame
+    expect(REMOTE_ALLOWED_CDP_DOMAINS.has('Storage')).toBe(false);
+    expect(REMOTE_ALLOWED_CDP_DOMAINS.has('Debugger')).toBe(false);
+    expect(REMOTE_ALLOWED_CDP_DOMAINS.has('FileSystem')).toBe(false);
+    expect(REMOTE_ALLOWED_CDP_DOMAINS.has('SystemInfo')).toBe(false);
+
+    const sentBefore = sock.sent.length;
+    const rawSend = (surface as unknown as { sendCdp: (method: string) => Promise<unknown> }).sendCdp.bind(surface);
+    for (const forbidden of ['Storage.getCookies', 'SystemInfo.getInfo', 'FileSystem.getDirectory', 'Debugger.enable', 'Inspector.enable']) {
+      await expect(rawSend(forbidden)).rejects.toThrow(/not whitelisted/);
+    }
+    expect(sock.sent).toHaveLength(sentBefore);
+
+    // 2. Unified password/OTP/contenteditable/Shadow-DOM guards block all three wrapped/shadow/OTP targets
+    await surface.snapshot({ interactiveOnly: true });
+    await expect(surface.typeText('e1', 'secret')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED' });
+    await expect(surface.typeText('e2', '123456')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED' });
+    await expect(surface.click('e3')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED' });
+
+    // 3. Unified occlusion check uses ignorePointerEventsNone=true and blocks if a password field sits at the click coordinate
+    hitBackendId = 999;
+    await expect(surface.click('e4')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED' });
+    expect(lastIgnorePointerEventsNone).toBe(true);
   });
 });
