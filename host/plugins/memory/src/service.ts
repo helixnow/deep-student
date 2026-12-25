@@ -179,7 +179,7 @@ export class MemoryServiceImpl implements MemoryService {
     scope: MemoryOperationScope | null | undefined,
     opts?: { namespaceKey?: string; revalidateToolScope?: () => void },
   ): MemoryServiceImpl {
-    if (scope === undefined && opts === undefined && this.activeScope === undefined && this.txExecutor === null) {
+    if (scope === undefined && opts === undefined && this.activeScope === undefined && !this.isScopedView) {
       return this;
     }
     return new MemoryServiceImpl(this.engine, {

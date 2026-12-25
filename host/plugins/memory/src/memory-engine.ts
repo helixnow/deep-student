@@ -82,6 +82,9 @@ export class MemoryEngine {
    * until the providing lanes rename their `ctx.provide` calls.
    */
   get deps(): MemoryVfsDependencies {
+    if (this.disposed) {
+      throw new Error('Memory service has been disposed');
+    }
     if (this.depsCache !== null) return this.depsCache;
     const notes = ctxGet(this.hostCtx, 'notes') as NotesService | undefined;
     const repos = ctxGet(this.hostCtx, 'vfsRepo') as VfsReposService | undefined;

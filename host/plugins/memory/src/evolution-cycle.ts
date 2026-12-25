@@ -42,6 +42,7 @@ export interface EvolutionCycleHost {
   readonly db: DatabaseHandle;
   readonly deps: MemoryVfsDependencies;
   readonly tuning: EvolutionTuning;
+  readonly signal?: AbortSignal;
   list(folderPath: string | null | undefined, limit: number, offset: number): MemoryListItem[];
   listShallow(folderPath: string | null | undefined, limit: number, offset: number): MemoryListItem[];
   getTree(): Record<string, unknown> | null;
@@ -73,6 +74,7 @@ export class EvolutionThrottle {
 /** Rust `MemoryEvolution::run_throttled`. */
 export async function runThrottledEvolution(host: EvolutionCycleHost,
   intervalMs: number, throttle: EvolutionThrottle): Promise<EvolutionReport | null> {
+  if (host.signal?.aborted) return null;
   const nowMs = host.nowMs();
   const last = throttle.lastEvolutionMs;
   if (nowMs - last < intervalMs) return null;
@@ -80,6 +82,10 @@ export async function runThrottledEvolution(host: EvolutionCycleHost,
 
   try {
     const report = await runEvolutionCycle(host);
+    if (host.signal?.aborted) {
+      throttle.lastEvolutionMs = last;
+      return null;
+    }
     if (hasChanges(report)) {
       host.log.info(`[Evolution] Throttled cycle: demoted=${report.stale_demoted}, `
         + `promoted=${report.high_freq_promoted}, merged=${report.duplicates_merged}, `
@@ -89,6 +95,7 @@ export async function runThrottledEvolution(host: EvolutionCycleHost,
   } catch (error) {
     // Rust rolls the throttle timestamp back so a failed cycle is retried next time.
     throttle.lastEvolutionMs = last;
+    if (host.signal?.aborted) return null;
     host.log.warn(`[Evolution] Throttled cycle failed (non-fatal): ${errorText(error)}`);
     return null;
   }
@@ -97,23 +104,30 @@ export async function runThrottledEvolution(host: EvolutionCycleHost,
 /** Rust `MemoryEvolution::run_evolution_cycle`. */
 export async function runEvolutionCycle(host: EvolutionCycleHost): Promise<EvolutionReport> {
   const report = emptyReport();
+  if (host.signal?.aborted) return report;
 
   const allMemories: MemoryListItem[] = [];
   let offset = 0;
   for (;;) {
+    if (host.signal?.aborted) return report;
     const page = host.list(null, EVOLUTION_SCAN_BATCH_SIZE, offset);
     if (page.length === 0) break;
     allMemories.push(...page);
     if (page.length < EVOLUTION_SCAN_BATCH_SIZE) break;
     offset = saturatingAdd(offset, EVOLUTION_SCAN_BATCH_SIZE);
   }
-  if (allMemories.length === 0) return report;
+  if (allMemories.length === 0 || host.signal?.aborted) return report;
 
   report.stale_demoted = demoteStaleMemories(host, allMemories);
+  if (host.signal?.aborted) return report;
   report.high_freq_promoted = promoteHighFreqMemories(host, allMemories);
+  if (host.signal?.aborted) return report;
   report.duplicates_merged = await checkFolderOverflow(host);
+  if (host.signal?.aborted) return report;
   report.archived_dormant = await archiveDormantMemories(host, allMemories);
+  if (host.signal?.aborted) return report;
   report.archived_quota = await enforceCategoryQuota(host);
+  if (host.signal?.aborted) return report;
 
   host.log.info(`[Evolution] Cycle complete: demoted=${report.stale_demoted}, `
     + `promoted=${report.high_freq_promoted}, merged=${report.duplicates_merged}, `
@@ -258,11 +272,14 @@ function splitMergeFragments(content: string): string[] {
 
 /** Rust `check_folder_overflow` (Phase 3). */
 async function checkFolderOverflow(host: EvolutionCycleHost): Promise<number> {
+  if (host.signal?.aborted) return 0;
   const folders = allFolderPaths(host);
   let mergedCount = 0;
 
   for (const folder of folders) {
+    if (host.signal?.aborted) break;
     const items = listAllShallow(host, folder);
+    if (host.signal?.aborted) break;
     const active = items.filter(item => !item.title.startsWith('__') && !item.isArchived);
     if (active.length <= FOLDER_OVERFLOW_THRESHOLD) continue;
 
@@ -276,17 +293,20 @@ async function checkFolderOverflow(host: EvolutionCycleHost): Promise<number> {
 
     let folderMerged = 0;
     for (const group of groups.values()) {
+      if (host.signal?.aborted) break;
       if (group.length < 2) continue;
       const keep = group[0]!;
       const combined: string[] = [];
       const seen = new Set<string>();
       let contentReadFailed = false;
       for (const memory of group) {
+        if (host.signal?.aborted) break;
         // Rust evolution.rs:457-486 matches Ok(Some)/Ok(None)/Err of get_note_content.
         let content: string | null;
         try {
           content = readNoteContent(host.deps, host.db, memory.id);
         } catch (error) {
+          if (host.signal?.aborted) break;
           host.log.warn(`[Evolution] Failed to read content for duplicate merge ${memory.id}: `
             + errorText(error));
           contentReadFailed = true;
@@ -303,6 +323,7 @@ async function checkFolderOverflow(host: EvolutionCycleHost): Promise<number> {
           combined.push(fragment);
         }
       }
+      if (host.signal?.aborted) break;
       if (contentReadFailed) continue;
       const combinedContent = combined.join('\n\n');
       if (combinedContent.trim() === '') {
@@ -315,21 +336,25 @@ async function checkFolderOverflow(host: EvolutionCycleHost): Promise<number> {
       try {
         updated = updateNote(host.deps, host.db, keep.id, { content: combinedContent });
       } catch (error) {
+        if (host.signal?.aborted) break;
         host.log.warn(`[Evolution] Failed to update merged memory ${keep.id}: ${errorText(error)}`);
         continue;
       }
       host.markPending(updated.resourceId);
 
       for (const duplicate of group.slice(1)) {
+        if (host.signal?.aborted) break;
         const resourceId = getNote(host.deps, host.db, duplicate.id)?.resourceId ?? null;
         try {
           deleteNoteWithFolderItem(host.deps, host.db, duplicate.id);
         } catch (error) {
+          if (host.signal?.aborted) break;
           host.log.warn(`[Evolution] Failed to delete duplicate ${duplicate.id}: ${errorText(error)}`);
           continue;
         }
         if (resourceId !== null) {
           await host.disableIndex(resourceId, 'evolution merged duplicate');
+          if (host.signal?.aborted) break;
         }
         folderMerged += 1;
         host.log.debug(`[Evolution] Merged duplicate '${keep.title}' (${duplicate.id} → ${keep.id})`);
@@ -337,10 +362,13 @@ async function checkFolderOverflow(host: EvolutionCycleHost): Promise<number> {
     }
 
     if (folderMerged > 0) {
-      host.log.info(`[Evolution] Folder '${folder}': merged ${folderMerged} duplicate memories `
-        + `(was ${active.length} active)`);
+      if (!host.signal?.aborted) {
+        host.log.info(`[Evolution] Folder '${folder}': merged ${folderMerged} duplicate memories `
+          + `(was ${active.length} active)`);
+      }
       mergedCount += folderMerged;
     }
+    if (host.signal?.aborted) break;
   }
   return mergedCount;
 }
@@ -348,12 +376,14 @@ async function checkFolderOverflow(host: EvolutionCycleHost): Promise<number> {
 /** Rust `archive_memory_note`. */
 async function archiveMemoryNote(host: EvolutionCycleHost, noteId: string, title: string,
   eventReason: string): Promise<boolean> {
+  if (host.signal?.aborted) return false;
   const note = getNote(host.deps, host.db, noteId);
   if (note === undefined) return false;
   if (note.tags.includes(TAG_ARCHIVED)) return false;
 
   writeTags(host.deps, host.db, noteId, [...note.tags, TAG_ARCHIVED]);
   await host.disableIndex(note.resourceId, 'memory archived');
+  if (host.signal?.aborted) return true;
 
   host.audit({
     source: 'evolution', operation: 'update_tags', success: true,
@@ -367,12 +397,14 @@ async function archiveMemoryNote(host: EvolutionCycleHost, noteId: string, title
 /** Rust `archive_dormant_memories` (Phase 4). */
 async function archiveDormantMemories(host: EvolutionCycleHost,
   memories: readonly MemoryListItem[]): Promise<number> {
+  if (host.signal?.aborted) return 0;
   const nowMs = host.nowMs();
   let archived = 0;
   const archiveHorizonDays = saturatingAdd(host.tuning.stale_hit_days,
     host.tuning.archive_after_stale_days);
 
   for (const memory of memories) {
+    if (host.signal?.aborted) break;
     if (memory.title.startsWith('__') || !memory.isStale || memory.isArchived) continue;
     if (memory.memoryType === 'note' || memory.memoryType === 'study' || memory.isImportant) continue;
 
@@ -395,17 +427,21 @@ async function archiveDormantMemories(host: EvolutionCycleHost,
       + `${archiveHorizonDays} 天），自动归档并移出检索索引`)) {
       archived += 1;
     }
+    if (host.signal?.aborted) break;
   }
   return archived;
 }
 
 /** Rust `enforce_category_quota` (Phase 5). */
 async function enforceCategoryQuota(host: EvolutionCycleHost): Promise<number> {
+  if (host.signal?.aborted) return 0;
   const folders = allFolderPaths(host);
   let archivedTotal = 0;
 
   for (const folder of folders) {
+    if (host.signal?.aborted) break;
     const items = listAllShallow(host, folder);
+    if (host.signal?.aborted) break;
     const active = items.filter(item => !item.title.startsWith('__')
       && !item.isStale && !item.isArchived);
     if (active.length <= host.tuning.category_quota) continue;
@@ -427,17 +463,22 @@ async function enforceCategoryQuota(host: EvolutionCycleHost): Promise<number> {
 
     let folderArchived = 0;
     for (const memory of candidates.slice(0, excess)) {
+      if (host.signal?.aborted) break;
       if (await archiveMemoryNote(host, memory.id, memory.title,
         `分类 '${folder === '' ? '（根目录）' : folder}' 活跃记忆 ${active.length} 条超出预算 `
         + `${host.tuning.category_quota}，按最弱优先归档（命中 ${memory.hits} 次）`)) {
         folderArchived += 1;
       }
+      if (host.signal?.aborted) break;
     }
     if (folderArchived > 0) {
-      host.log.info(`[Evolution] Folder '${folder}': archived ${folderArchived} memories over `
-        + `quota ${host.tuning.category_quota} (was ${active.length} active)`);
+      if (!host.signal?.aborted) {
+        host.log.info(`[Evolution] Folder '${folder}': archived ${folderArchived} memories over `
+          + `quota ${host.tuning.category_quota} (was ${active.length} active)`);
+      }
       archivedTotal += folderArchived;
     }
+    if (host.signal?.aborted) break;
   }
   return archivedTotal;
 }

@@ -93,30 +93,33 @@ function maintenanceAbortError(): Error {
   return error;
 }
 
-function withLifecycleCompletion(
+export function withLifecycleCompletion(
   getCompletion: () => MemoryDecisionCompletion,
   lifecycleSignal: AbortSignal,
 ): () => MemoryDecisionCompletion {
-  return () => {
-    const inner = getCompletion();
-    return {
-      callMemoryDecisionRawPrompt: (
-        prompt: string,
-        callerSignal?: AbortSignal,
-        opts?: MemoryDecisionCallOptions,
-      ) => {
-        if (lifecycleSignal.aborted) {
-          return Promise.reject(maintenanceAbortError());
-        }
-        const effectiveSignal = callerSignal === undefined
-          ? lifecycleSignal
-          : AbortSignal.any([lifecycleSignal, callerSignal]);
-        return opts === undefined
-          ? inner.callMemoryDecisionRawPrompt(prompt, effectiveSignal)
-          : inner.callMemoryDecisionRawPrompt(prompt, effectiveSignal, opts);
-      },
-    };
-  };
+  return () => ({
+    callMemoryDecisionRawPrompt: (
+      prompt: string,
+      callerSignal?: AbortSignal,
+      opts?: MemoryDecisionCallOptions,
+    ) => {
+      if (lifecycleSignal.aborted) {
+        return Promise.reject(maintenanceAbortError());
+      }
+      let inner: MemoryDecisionCompletion;
+      try {
+        inner = getCompletion();
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+      const effectiveSignal = callerSignal === undefined || callerSignal === lifecycleSignal
+        ? lifecycleSignal
+        : AbortSignal.any([lifecycleSignal, callerSignal]);
+      return opts === undefined
+        ? inner.callMemoryDecisionRawPrompt(prompt, effectiveSignal)
+        : inner.callMemoryDecisionRawPrompt(prompt, effectiveSignal, opts);
+    },
+  });
 }
 
 export class MemoryMaintenanceCoordinator {
@@ -187,6 +190,15 @@ export class MemoryMaintenanceCoordinator {
     return this.pending;
   }
 
+  private safeWarn(message: string): boolean {
+    try {
+      this.warn(message);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private startWorker(initialTarget: MaintenanceTarget): Promise<void> {
     if (this.isDisposed) return Promise.resolve();
     let resolveFirst!: () => void;
@@ -195,34 +207,44 @@ export class MemoryMaintenanceCoordinator {
 
     const drive = async (): Promise<void> => {
       let target: MaintenanceTarget | null = initialTarget;
-      let resolveBatch: () => void = resolveFirst;
-      while (target !== null && !this.isDisposed) {
-        try {
-          await this.executePass(target);
-        } catch (error) {
-          if (!this.isDisposed) {
-            this.warn(`[Memory] Post-write maintenance chain failed: ${errorText(error)}`);
+      let resolveBatch: (() => void) | null = resolveFirst;
+      try {
+        while (target !== null && !this.isDisposed) {
+          try {
+            await this.executePass(target);
+          } catch (error) {
+            if (!this.isDisposed) {
+              this.safeWarn(`[Memory] Post-write maintenance chain failed: ${errorText(error)}`);
+            }
+          }
+          const finishCurrent = resolveBatch;
+          resolveBatch = null;
+          finishCurrent?.();
+          if (this.pendingTarget !== null && !this.isDisposed) {
+            target = this.pendingTarget;
+            resolveBatch = this.pendingResolve;
+            this.inFlight = this.pending;
+            this.pending = null;
+            this.pendingTarget = null;
+            this.pendingResolve = null;
+          } else {
+            target = null;
           }
         }
-        resolveBatch();
-        if (this.pendingTarget !== null && !this.isDisposed) {
-          target = this.pendingTarget;
-          resolveBatch = this.pendingResolve!;
-          this.inFlight = this.pending;
+      } catch (error) {
+        if (!this.isDisposed) {
+          this.safeWarn(`[Memory] Post-write maintenance worker failed unexpectedly: ${errorText(error)}`);
+        }
+      } finally {
+        resolveBatch?.();
+        this.inFlight = null;
+        if (this.pendingResolve !== null) {
+          const resolve = this.pendingResolve;
           this.pending = null;
           this.pendingTarget = null;
           this.pendingResolve = null;
-        } else {
-          target = null;
+          resolve();
         }
-      }
-      this.inFlight = null;
-      if (this.pendingResolve !== null) {
-        const resolve = this.pendingResolve;
-        this.pending = null;
-        this.pendingTarget = null;
-        this.pendingResolve = null;
-        resolve();
       }
     };
 
@@ -346,17 +368,18 @@ export class MemoryMaintenanceCoordinator {
 
   private maintenanceLog(target: MaintenanceTarget) {
     return {
-      info: (message: string) => target.info(message),
-      warn: (message: string) => target.warn(message),
-      debug: (message: string) => target.debug(message),
+      info: (message: string) => { if (!this.isDisposed) target.info(message); },
+      warn: (message: string) => { if (!this.isDisposed) target.warn(message); },
+      debug: (message: string) => { if (!this.isDisposed) target.debug(message); },
     };
   }
 
   private buildCategoryRefreshHost(target: MaintenanceTarget): CategoryRefreshHost {
     return {
-      db: target.db,
-      deps: target.deps,
+      get db() { return target.db; },
+      get deps() { return target.deps; },
       namespaceKey: target.namespaceKey,
+      signal: this.lifecycleSignal,
       getTree: () => target.getTree(),
       listShallow: (folderPath, limit, offset) => target.listShallow(folderPath, limit, offset),
       findSystemFolderId: () => {
@@ -372,6 +395,7 @@ export class MemoryMaintenanceCoordinator {
   private buildPromotionPassHost(target: MaintenanceTarget): PromotionPassHost {
     return {
       namespaceKey: target.namespaceKey,
+      signal: this.lifecycleSignal,
       listRecentDailyLogs: days => target.listRecentDailyLogs(days),
       getConfig: key => target.config.get(key),
       setConfig: (key, value) => target.config.set(key, value),
@@ -386,27 +410,31 @@ export class MemoryMaintenanceCoordinator {
 
   private buildEvolutionCycleHost(target: MaintenanceTarget): EvolutionCycleHost {
     return {
-      db: target.vfsDatabase,
-      deps: target.deps,
+      get db() { return target.vfsDatabase; },
+      get deps() { return target.deps; },
       tuning: target.config.getEvolutionTuning(),
+      signal: this.lifecycleSignal,
       list: (folderPath, limit, offset) => target.list(folderPath ?? null, limit, offset),
       listShallow: (folderPath, limit, offset) => target.listShallow(folderPath, limit, offset),
       getTree: () => target.getTree(),
-      markPending: resourceId => target.markPendingBestEffort(resourceId),
+      markPending: resourceId => {
+        if (!this.isDisposed) target.markPendingBestEffort(resourceId);
+      },
       disableIndex: (resourceId, reason) => this.disableIndexForEvolution(target, resourceId, reason),
-      audit: entry => insertAuditLog(target.db, entry, message => target.warn(message)),
+      audit: entry => {
+        if (!this.isDisposed) insertAuditLog(target.db, entry, message => target.warn(message));
+      },
       log: this.maintenanceLog(target),
       nowMs: () => Date.now(),
     };
   }
 
   private buildSemanticDedupHost(target: MaintenanceTarget) {
-    const lifecycleCompletion = withLifecycleCompletion(() => target.memoryDecisionCompletion(), this.lifecycleSignal);
-    const dedupHost = createSemanticDedupHost(target);
-    return {
-      ...dedupHost,
-      completion: lifecycleCompletion,
-    };
+    return createSemanticDedupHost(target, {
+      signal: this.lifecycleSignal,
+      completion: withLifecycleCompletion(() => target.memoryDecisionCompletion(), this.lifecycleSignal),
+      log: this.maintenanceLog(target),
+    });
   }
 
   /** Rust `MemoryEvolution::remove_resource_from_index`. */
