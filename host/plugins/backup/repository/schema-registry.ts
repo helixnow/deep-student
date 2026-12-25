@@ -49,7 +49,7 @@ interface HistoryRow {
 
 function readMigrationHistory(db: SqlExecutor): MigrationRecord[] {
   const exists = db.pluck<number>(
-    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')",
+    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)",
   );
   if (Number(exists) !== 1) return [];
   const rows = db.all<HistoryRow>(

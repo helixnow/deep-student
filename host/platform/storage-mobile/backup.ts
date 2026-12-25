@@ -49,6 +49,8 @@ import {
   type DeviceSyncSettings,
 } from '../../plugins/backup/src/portable-settings.ts';
 import { purgePortablePrivateSettings, purgePortableTrash } from '../../plugins/backup/repository/portable-trash.ts';
+import { capturePluginRestoreState, parsePluginRestoreState, type PluginRestoreState } from '../../plugins/backup/repository/backup-settings.ts';
+import { utf8ByteLength } from '../util/portable.ts';
 import { portableReferences, type PortableReferences } from '../../plugins/backup/repository/portable-chat-trash.ts';
 import { localCloudBindingForRestore } from '../../plugins/backup/src/cloud-config.ts';
 import { ANDROID_CAPABILITIES } from '../../plugins/sync-providers/portable.ts';
@@ -129,6 +131,7 @@ interface MobileRestoreIntent {
   /** Destination's non-secret SSOT, paired only with credentials from this device. */
   destinationCloud?: string;
   destinationSync?: DeviceSyncSettings;
+  destinationPlugins?: PluginRestoreState;
 }
 
 export interface MobileRestoreStartup {
@@ -320,7 +323,7 @@ function assertSqliteDatabase(bytes: Uint8Array, label: string): void {
 }
 
 /** 还原归档条目到移动端注册库名；同时接受桌面扁平布局与旧包的 `databases/` 前缀。 */
-function databaseForArchive(name: string): DatabaseName | null {
+function databaseForArchive(name: string): CoreDatabase | 'audit' | null {
   const base = name.toLowerCase().replace(/^databases\//, '');
   switch (base) {
     case 'vfs.db': return 'vfs';
@@ -456,8 +459,8 @@ export class MobileBackupService {
 
   async removeBackup(id: string): Promise<boolean> {
     const stage = this.stageDirectory(id);
-    if (this.jobs.busy || await this.files.exists(this.restoreIntent)
-      || await this.files.exists(mobileRestoreActivationPath(this.storage.locations.baseDir))) throw new CommandError('备份或恢复正在进行');
+    if (this.jobs.busy || await this.markerStat(this.restoreIntent) !== null
+      || await this.markerStat(this.restoreActivation) !== null) throw new CommandError('备份或恢复正在进行');
     const path = await this.existingZip(id);
     const hasStage = await this.files.exists(`${stage}/${MANIFEST_ENTRY}`);
     if (!path && !hasStage) return false;
@@ -916,34 +919,52 @@ export class MobileBackupService {
   /** SHA-256 protects against changed bytes, but an archive can faithfully include a
    * corrupt or newer SQLite database. Validate inside an isolated pool file before cutover. */
   private async inspectSnapshot(
-    bytes: Uint8Array, archive: string, ownedWorkspaces: Set<string>, check?: CheckBackup, full = true,
+    bytes: Uint8Array, archive: string, ownedWorkspaces: Set<string>, check?: CheckBackup,
+    mode: 'partial' | 'full' | 'restore' = 'full',
   ): Promise<DatabaseAssetReference[]> {
     const scratch = `${this.storage.locations.baseDir}/backup-validation-${this.ctx.crypto.randomUUID()}.db`;
-    if (this.runtime.exists(scratch)) throw new CommandError('备份校验临时数据库已占用');
+    const files = [`${scratch}-wal`, `${scratch}-shm`, `${scratch}-journal`, scratch];
+    if (files.some(path => this.runtime.exists(path))) throw new CommandError('备份校验临时数据库已占用');
     try {
       await this.importChecked(scratch, bytes, archive);
       check?.();
+      const full = mode !== 'partial';
+      const name = databaseForArchive(archive);
+      let references: DatabaseAssetReference[];
       const db = this.runtime.open(scratch);
       try {
         db.exec('PRAGMA locking_mode = EXCLUSIVE; PRAGMA trusted_schema = OFF; PRAGMA query_only = ON');
         let ok = false;
         readRows(db, 'PRAGMA quick_check(1)', 1, ([value]) => { ok = value === 'ok'; });
         if (!ok) throw new CommandError(`备份数据库完整性校验失败：${archive}`);
-        const name = databaseForArchive(archive);
         if (full && isWorkspaceDatabase(archive) &&
             workspaceDatabaseMatches(archive, (sql, columns, visit) => readRows(db, sql, columns, visit))) {
           ownedWorkspaces.add(archive);
         }
         if (name && name !== 'audit') assertSupportedSchema(name, snapshotSchemaVersion(db));
-        return full && (name === 'vfs' || name === 'chat_v2' || name === 'mistakes')
+        references = full && (name === 'vfs' || name === 'chat_v2' || name === 'mistakes')
           ? databaseAssetReferences(name, (sql, columns, visit) => readRows(db, sql, columns, visit), check)
           : [];
       } finally { db.close(); }
-    } finally { this.runtime.unlink(scratch); }
+      // A valid archive may still fail startup. Reopen only the disposable copy
+      // for writes, after closing the SAH pool's single read-only connection.
+      if (mode === 'restore' && name && name !== 'audit') {
+        check?.();
+        if (typeof this.storage.rehearseRestoreMigration === 'function') {
+          this.storage.rehearseRestoreMigration(name, scratch);
+        } else if (this.runtime.migrations) {
+          throw new CommandError(`当前运行时缺少数据库 ${name} 迁移预检能力`);
+        }
+      }
+      return references;
+    } finally {
+      for (const path of files) if (this.runtime.exists(path)) this.runtime.unlink(path);
+    }
   }
 
   private async inspectStagedDatabases(
     stage: string, manifest: BackupManifest, evidence: readonly BackupFile[], check?: CheckBackup,
+    mode: 'full' | 'restore' = 'full',
   ): Promise<void> {
     const ownedWorkspaces = new Set<string>();
     let attachments: DatabaseAssetReference[] = [];
@@ -953,7 +974,7 @@ export class MobileBackupService {
       if (!db && !isWorkspaceDatabase(file.path)) continue;
       if (file.size > MAX_DATABASE_BYTES) throw new CommandError(`备份数据库过大：${file.path}`);
       const bytes = await this.files.readBytes(`${stage}/${stagedArchiveTarget(file.path)}`, { maxBytes: MAX_DATABASE_BYTES });
-      const references = await this.inspectSnapshot(bytes, file.path, ownedWorkspaces, check);
+      const references = await this.inspectSnapshot(bytes, file.path, ownedWorkspaces, check, mode);
       if (references.length) attachments = attachments.concat(references);
     }
     assertDatabaseAssetEvidence(attachments, evidence, path => ownedWorkspaces.has(path), check);
@@ -1060,7 +1081,8 @@ export class MobileBackupService {
           if (entry.size > MAX_DATABASE_BYTES || entry.size !== evidence.size) throw new CommandError(`备份数据库大小无效: ${path}`);
           const bytes = await zip.reader.readEntry(entry);
           if (await this.ctx.crypto.sha256Hex(bytes) !== evidence.sha256.toLowerCase()) throw new CommandError(`备份 SHA-256 校验失败: ${path}`);
-          const references = await this.inspectSnapshot(bytes, path, ownedWorkspaces, check, manifest.snapshot_kind === 'full');
+          const references = await this.inspectSnapshot(bytes, path, ownedWorkspaces, check,
+            manifest.snapshot_kind === 'full' ? 'full' : 'partial');
           if (references.length) attachments = attachments.concat(references);
         } else await this.verifyEntry(zip.reader, entry, evidence, undefined, false, check);
         verified.push(restoredEvidence(paths.get(path)!));
@@ -1363,6 +1385,22 @@ export class MobileBackupService {
     return mobileRestoreIntentPath(this.storage.locations.baseDir);
   }
 
+  private get restoreActivation(): string {
+    return mobileRestoreActivationPath(this.storage.locations.baseDir);
+  }
+
+  private async markerStat(path: string) {
+    try { return await this.files.stat(path); }
+    catch (error) {
+      if (isFileNotFound(error)) return null;
+      throw error;
+    }
+  }
+
+  private async assertMarkerAbsent(path: string): Promise<void> {
+    if (await this.markerStat(path) !== null) throw new CommandError('已有未完成的备份恢复，请重启应用');
+  }
+
   private stageDirectory(id: string): string {
     if (sanitizeBackupId(id) !== id) throw new CommandError('备份 ID 无效');
     return `${this.backupRoot}/imports/${id}`;
@@ -1494,7 +1532,24 @@ export class MobileBackupService {
     }
     const previous = 'previousBackupId' in raw && typeof raw.previousBackupId === 'string' ? raw.previousBackupId : null;
     const destinationCloud = 'destinationCloud' in raw && typeof raw.destinationCloud === 'string' ? raw.destinationCloud : undefined;
-    return { id: raw.id, destinationCloud, ...(previous && sanitizeBackupId(previous) === previous ? { previousBackupId: previous } : {}) };
+    const sync = 'destinationSync' in raw && raw.destinationSync && typeof raw.destinationSync === 'object'
+      ? raw.destinationSync as Record<string, unknown> : undefined;
+    const destinationSync = deviceSyncSettingsForRestore(key => typeof sync?.[key] === 'string' ? sync[key] : null);
+    const destinationPlugins = 'destinationPlugins' in raw ? parsePluginRestoreState(raw.destinationPlugins) : undefined;
+    return { id: raw.id, destinationCloud, destinationSync, destinationPlugins,
+      ...(previous && sanitizeBackupId(previous) === previous ? { previousBackupId: previous } : {}) };
+  }
+
+  private async writeRestoreIntent(intent: MobileRestoreIntent): Promise<void> {
+    // Both readers limit the marker to 64 KiB. Reserve room for the device rotation on restart.
+    const limit = 60 * 1024;
+    let json = JSON.stringify(intent);
+    if (intent.destinationPlugins && utf8ByteLength(json) > limit) {
+      this.ctx.logger('storage').warn('本机插件任务记录过多，恢复后将从当前时间重新开始调度');
+      json = JSON.stringify({ ...intent, destinationPlugins: { ...intent.destinationPlugins, schedules: {} } });
+    }
+    if (utf8ByteLength(json) > limit) throw new CommandError('恢复标记过大，无法安全保存');
+    await this.files.writeAtomic(this.restoreIntent, json, { createParents: true });
   }
 
   /** Replay an interrupted activation before any migrations or business connections can open a database. */
@@ -1529,10 +1584,16 @@ export class MobileBackupService {
       target = imported.backupId;
     }
     const stage = await this.validatePendingStage(target, check);
+    const prior = await this.readRestoreIntent().catch(() => undefined);
+    const intent: MobileRestoreIntent = {
+      id: target,
+      ...(prior?.destinationSync ? { destinationSync: prior.destinationSync } : {}),
+      ...(prior?.destinationPlugins ? { destinationPlugins: prior.destinationPlugins } : {}),
+      ...(previousBackupId ? { previousBackupId } : {}),
+    };
     check();
-    const intent: MobileRestoreIntent = { id: target, ...(previousBackupId ? { previousBackupId } : {}) };
     // Switch only after validation. If killed during activation the next startup can safely replay this new stage.
-    await this.files.writeAtomic(this.restoreIntent, JSON.stringify(intent), { createParents: true });
+    await this.writeRestoreIntent(intent);
     await this.activatePendingStage(stage);
   }
 
@@ -1577,7 +1638,7 @@ export class MobileBackupService {
         if (entry.kind === 'file' && !targets.has(`${kind}/${entry.relativePath}`)) throw new CommandError('恢复暂存包含未声明的数据文件');
       }
     }
-    await this.inspectStagedDatabases(stage, manifest, evidence.map(restoredEvidence), check);
+    await this.inspectStagedDatabases(stage, manifest, evidence.map(restoredEvidence), check, 'restore');
     await this.verifyStagedKeys(stage);
     const isolatedDomains = ISOLATED_DOMAINS.map(([domain]) => domain)
       .filter(domain => [...targets].some(target => target.startsWith(`live/${ISOLATED_ROOT}/${domain}/`)));
@@ -1625,11 +1686,18 @@ export class MobileBackupService {
 
   /** Close active connections and replace the validated snapshot, leaving an intent before the first write. */
   async restoreArchive(id: string) {
-    if (await this.files.exists(this.restoreIntent)) throw new CommandError('已有未完成的备份恢复，请重启应用');
+    await this.assertMarkerAbsent(this.restoreIntent);
     const { stage: stageDir, present, isolatedDomains, isolatedCount, hasCloud } = await this.validatePendingStage(id);
     const settings = this.ctx.get('settings') as Context['settings'] | undefined;
     const destinationSync = deviceSyncSettingsForRestore(key => settings?.get(key) ?? null);
     const destinationCloud = await this.prepareDestinationCloud(stageDir, settings);
+    let destinationPlugins: PluginRestoreState | undefined;
+    try {
+      const local = capturePluginRestoreState(settings);
+      if (local.ilinkbotEnabled || Object.keys(local.schedules).length) destinationPlugins = local;
+    } catch {
+      this.ctx.logger('storage').warn('无法读取本机插件状态，恢复后将重置调度基线并停用 iLink 自启');
+    }
 
     // Keep readers out until every replaced file is durable or fully rolled back.
     let lease: MaintenanceLease;
@@ -1668,8 +1736,10 @@ export class MobileBackupService {
       }
       // A partial copy is useful for manual extraction only. Never offer it as a rollback target.
       await this.assertCloudCredentialsSettled();
-      const intent: MobileRestoreIntent = { id, destinationCloud, destinationSync, ...(previous.restorable ? { previousBackupId: previous.backupId } : {}) };
-      await this.files.writeAtomic(this.restoreIntent, JSON.stringify(intent), { createParents: true });
+      const intent: MobileRestoreIntent = {
+        id, destinationCloud, destinationSync, destinationPlugins, ...(previous.restorable ? { previousBackupId: previous.backupId } : {}),
+      };
+      await this.writeRestoreIntent(intent);
       intentWritten = true;
       for (const database of present) {
         const archive = archiveForDatabase(database);

@@ -514,7 +514,7 @@ class CoordinatorMigrationService implements MigrationService {
     if (!fs.existsSync(file)) return 0;
     const handle = this.storage.openFile(file, { label: `${name}#version`, profile: 'plain', mustExist: true });
     try {
-      const exists = handle.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')");
+      const exists = handle.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)");
       if (exists !== 1) return 0;
       return handle.pluck<number | null>('SELECT MAX(version) FROM refinery_schema_history') ?? 0;
     } finally {

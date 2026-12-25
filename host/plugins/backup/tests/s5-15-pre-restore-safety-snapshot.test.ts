@@ -11,13 +11,14 @@ import { DataSpaceManager } from '../../../platform/storage/data-space.ts';
 import * as backupCommon from '../../../platform/storage/backup-common.ts';
 import { createStorageService, type StorageServiceImpl } from '../../../platform/storage/service.ts';
 import type { CryptoPublication, CryptoPublicationJournal } from '../../../platform/secrets/api.ts';
+import { createSessionWithConn, listSessionsWithConn } from '../../chat/api.ts';
 import {
   markFull, newManifest, persistentDomainRegistry, saveManifest, sha256File, updateCoverage, type BackupManifest,
 } from '../src/manifest.ts';
 import {
   createBackupHost, hostBackupRoot, installSyncService, waitForJob, writeBackup,
 } from './helpers.ts';
-import { findBackup, verifyWithAssets } from '../src/backup-manager.ts';
+import { createBackup, findBackup, verifyWithAssets } from '../src/backup-manager.ts';
 import { AUTO_BACKUP_INITIAL_DELAY_MS, createAutoBackupScheduler } from '../src/auto-backup-scheduler.ts';
 import { Operations } from '../src/operations.ts';
 import { initAuditTable, newAuditLog, saveAuditLog } from '../repository/audit.ts';
@@ -279,6 +280,52 @@ describe('S5-15 pre-restore safety snapshot creation, visibility, and rollback',
     expect(dataSpace.restoreCutoverPending()).toBeNull();
   });
 
+  it.for(['current history', 'uppercase history', 'uppercase future history'] as const)(
+    'checks session compatibility before switching slots with %s', async (variant, { signal }) => {
+      const { host, dataSpace, storage, publication } = await createRestoreHost();
+      expect((await storage.migrations.runAll()).success).toBe(true);
+      const live = storage.database('chat_v2');
+      const now = '2026-01-01T00:00:00Z';
+      createSessionWithConn(live, { id: 'session', title: 'BACKUP', mode: 'chat', persistStatus: 'active',
+        titleLocked: false, createdAt: now, updatedAt: now });
+      const backupRoot = hostBackupRoot(host);
+      const manifest = await createBackup({ ctx: host.ctx, backupRoot, baseDir: host.app.dataDir, activeDir: dataSpace.activeDir() },
+        { includeAssets: true, requireFull: true });
+      live.exec("UPDATE chat_v2_sessions SET title='LOCAL' WHERE id='session'");
+      const dir = join(backupRoot, manifest.backup_id);
+      const file = manifest.files.find(item => item.database_id === 'chat_v2')!;
+      const path = join(dir, file.path);
+      const archived = storage.openFile(path, { mustExist: true });
+      try {
+        // An older backup may have complete migration history but no prior schema fingerprint.
+        archived.exec('DELETE FROM __governance_schema_fingerprints');
+        if (variant !== 'current history') {
+          archived.exec(`ALTER TABLE refinery_schema_history RENAME TO history_tmp;
+            ALTER TABLE history_tmp RENAME TO REFINERY_SCHEMA_HISTORY`);
+          if (variant === 'uppercase future history') archived.exec(`INSERT INTO refinery_schema_history
+            (version, name, applied_on, checksum) VALUES (29990101, 'future', '2026-01-01T00:00:00Z', '1')`);
+        }
+      } finally { storage.close(archived); }
+      file.size = readFileSync(path).length;
+      file.sha256 = sha256File(path, file.size);
+      updateCoverage(manifest, 'database:chat_v2', 'complete', [file.path]);
+      saveManifest(join(dir, 'manifest.json'), manifest);
+      const previous = join(dataSpace.inactiveDir(), 'previous.txt');
+      writeFileSync(previous, 'keep');
+      const valid = variant === 'current history' || variant === 'uppercase history';
+      const { job_id } = await host.invoke<{ job_id: string }>('data_governance_restore_backup', { backupId: manifest.backup_id });
+      const job = await waitForJob(host, job_id, signal);
+      expect.soft(job.status, String(job.error ?? job.message)).toBe(valid ? 'completed' : 'failed');
+      if (!valid) expect.soft(dataSpace.restoreCutoverPending()).toBeNull();
+      if (variant === 'uppercase future history') expect.soft(existsSync(previous)).toBe(true);
+      const restarted = new DataSpaceManager(host.app.dataDir, publication);
+      await restarted.initializeOnStart();
+      expect.soft(restarted.activeSlot()).toBe(valid ? 'slotB' : 'slotA');
+      const active = storage.openFile(join(restarted.activeDir(), 'chat_v2.db'), { mustExist: true });
+      try { expect(listSessionsWithConn(active, null, null, 10, 0)).toMatchObject([{ title: valid ? 'BACKUP' : 'LOCAL' }]); }
+      finally { storage.close(active); }
+    });
+
   it('restores files carried in the historical manifest file list into the live asset roots', async ({ signal }) => {
     const { host, dataSpace } = await createRestoreHost({ legacyAuditScope: true });
     const root = hostBackupRoot(host);
@@ -442,6 +489,27 @@ describe('S5-15 pre-restore safety snapshot creation, visibility, and rollback',
     expect(safety.coverage!.domains['asset-root:vfs_blobs']).toMatchObject({ status: 'failed', detail: expect.stringContaining('lost.pdf') });
     expect(readSentinelMarker(join(root, safetyId, 'vfs.db'))).toBe('vfs:DAMAGED');
     expect(readSentinelMarker(join(dataSpace.inactiveDir(), 'databases', 'vfs.db'))).toBe('vfs:RESTORED_TARGET');
+  });
+
+  it('keeps the pre-restore snapshot while the target slot awaits activation', async ({ signal }) => {
+    const { host, dataSpace } = await createRestoreHost();
+    seedCoreDbsInSlot(dataSpace.activeDir(), 'CURRENT');
+    const { job_id } = await host.invoke<{ job_id: string }>('data_governance_restore_backup', { backupId: 'target-snapshot' });
+    const job = await waitForJob(host, job_id, signal);
+    expect(job.status, String(job.message ?? job.error ?? '')).toBe('completed');
+    const backupId = (job.result as { stats: { pre_restore_backup_id: string } }).stats.pre_restore_backup_id;
+    expect(backupId).toMatch(/_pre_restore$/);
+    const pending = dataSpace.restoreCutoverPending();
+    expect(pending).not.toBeNull();
+    expect(await host.invoke('data_governance_get_maintenance_status')).toMatchObject({
+      is_in_maintenance_mode: true, current_operation: null,
+    });
+    const marker = join(dataSpace.inactiveDir(), '.restore_activation_pending.json');
+    const bytes = readFileSync(marker);
+    await expect(host.invoke('data_governance_delete_backup', { backupId })).rejects.toThrow('恢复尚未激活');
+    expect(readSentinelMarker(join(hostBackupRoot(host), backupId, 'vfs.db'))).toBe('vfs:CURRENT');
+    expect(readFileSync(marker)).toEqual(bytes);
+    expect(dataSpace.restoreCutoverPending()).toEqual(pending);
   });
 
   it('cancellation at the safety snapshot preserves the active databases and releases maintenance', async ({ signal }) => {

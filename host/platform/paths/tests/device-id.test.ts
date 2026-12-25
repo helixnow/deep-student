@@ -4,7 +4,7 @@
  *
  * 同时验证生产 paths 插件把设备身份日志接到注入的 `ctx.log`，而不是 console。
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -130,6 +130,35 @@ describe('data_space/device_id.rs::get_device_id', () => {
   });
 });
 
+describe('restore device identity', () => {
+  it.skipIf(process.platform === 'win32')('does not treat a failed legacy-root stat as a missing file', async () => {
+    const dir = tempDir();
+    const paths = createPaths({ dataDir: dir, platform: 'linux', env: envFor(dir), log: () => {} });
+    symlinkSync('device_id', join(dir, 'device_id'));
+    await expect(paths.persistDeviceIdAfterRestore('after')).rejects.toMatchObject({ code: 'ELOOP' });
+  });
+
+  it('keeps OS copies best-effort and never creates a missing legacy root', async () => {
+    const dir = tempDir();
+    const dataDir = join(dir, 'home');
+    const warnings: string[] = [];
+    const paths = createPaths({
+      dataDir, platform: process.platform === 'win32' ? 'win32' : 'linux',
+      env: { ...envFor(dir), USERPROFILE: dataDir },
+      log: (level, message) => { if (level === 'warn') warnings.push(message); },
+    });
+    const blocked = join(paths.os.dataLocal, 'deep-student', '.device_id');
+    const writable = join(paths.os.config, 'deep-student', '.device_id');
+    mkdirSync(blocked, { recursive: true });
+    write(writable, 'before');
+    await paths.persistDeviceIdAfterRestore('after');
+    expect(warnings).toContainEqual(expect.stringContaining(blocked));
+    expect(readFileSync(writable, 'utf8')).toBe('after');
+    expect(readFileSync(paths.deviceIdFile, 'utf8')).toBe('after');
+    expect(existsSync(join(dataDir, 'device_id'))).toBe(false);
+  });
+});
+
 describe('paths plugin device identity logging', () => {
   it('V01-06: log injects paths, so profile ordering always installs paths before log', () => {
     const ordered = orderForProfile([{ plugin: logPlugin }, { plugin: pathsPlugin }]);
@@ -165,6 +194,7 @@ describe('paths plugin device identity logging', () => {
       await host.unload('fixture.log-after-paths');
       calls.length = 0;
       await expect(host.ctx.paths.rotateDeviceIdAfterRestore()).resolves.toHaveLength(2);
+      expect(existsSync(join(appDir, 'device_id'))).toBe(false);
       expect(calls).toEqual([]);
     } finally {
       if (saved === undefined) delete process.env.DEVICE_ID;

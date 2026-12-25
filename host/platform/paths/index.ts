@@ -13,7 +13,7 @@ import { isWithin, parseAbsolute } from '../files/path.ts';
 import type { Logger, LogService } from '../log/api.ts';
 import { decodeUtf8Strict, rustTrim, utf8ErrorMessage } from '../util/portable.ts';
 import { atomicWriteFile, createDirAll } from '../util/durable-fs.ts';
-import { ioMessage, rustJoin } from './compat.ts';
+import { errnoCode, ioMessage, rustJoin } from './compat.ts';
 import { deviceIdShortHash, normalizeDeviceId } from './device-id-core.ts';
 import { APP_IDENTIFIER_ENV, SHELL_OS_DIRS_ENV, parseShellOsDirs, resolveAppIdentifier, resolveOsDirs, resolveOsHome, type Env, type Platform } from './os-dirs.ts';
 
@@ -124,12 +124,16 @@ export async function resolveOrCreateDeviceId(
   }
 }
 
-async function exists(path: string): Promise<boolean> {
+async function exists(path: string, strict = false): Promise<boolean> {
   try {
     await stat(path);
     return true;
-  } catch {
-    // Rust `Path::exists()`：任何 metadata 错误都视为不存在。
+  } catch (error) {
+    // 默认沿用 Rust Path::exists()；恢复时不能把旧根文件暂时不可访问误判为缺失。
+    if (strict) {
+      const code = errnoCode(error);
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+    }
     return false;
   }
 }
@@ -140,21 +144,24 @@ export async function persistDeviceIdToPaths(
   legacy: readonly string[],
   newId: string,
   log: DeviceLog,
+  restore?: { legacyRoot: string; onPrimaryWritten: () => void },
 ): Promise<void> {
   if (rustTrim(newId) === '') throw new Error('new device id must not be empty');
   let primaryWritten = false;
   if (primary !== null) {
     await writeDeviceIdAtomic(primary, newId);
     primaryWritten = true;
+    restore?.onPrimaryWritten();
   }
   let wroteAny = primaryWritten;
   for (const path of legacy) {
-    if (!(await exists(path))) continue;
+    const required = path === restore?.legacyRoot;
+    if (!(await exists(path, required))) continue;
     try {
       await writeDeviceIdAtomic(path, newId);
       wroteAny = true;
     } catch (error) {
-      if (!primaryWritten) throw error;
+      if (!primaryWritten || required) throw error;
       log('warn', `更新旧设备 ID 副本 ${path} 失败（主路径已更新，读取仍以主路径为准）: ${ioMessage(error)}`);
     }
   }
@@ -327,6 +334,8 @@ export function createPaths(options: PathsOptions): PathsService {
   const debugLogRoots = [...new Set([appLogDir, base, j(slotsDir, 'slotA'), j(slotsDir, 'slotB')])]
     .sort((a, b) => compareRustPaths(a, b, platform));
   let unpersistedDeviceId: string | null = null;
+  // 维护期间仍能查询同步状态。主文件已轮换而旧根尚未更新时，不能再让旧值写回 DEVICE_ID。
+  let pendingRestoreId: string | null = null;
 
   /**
    * `dstu-storage/src/data_space/device_id.rs::get_device_id()` 的权威语义：
@@ -384,6 +393,7 @@ export function createPaths(options: PathsOptions): PathsService {
     slot,
 
     async deviceId() {
+      if (pendingRestoreId !== null) return pendingRestoreId;
       // `data_governance/commands_sync.rs:1197-1213`：先兼容读取旧位置 `app_data_dir/device_id`。
       // 命中时把原值写回 `DEVICE_ID`（Rust `std::env::set_var`）并直接返回，优先于主路径与 env。
       const legacyRootId = await readLegacyRootDeviceId(legacyRootDeviceIdFile);
@@ -404,14 +414,18 @@ export function createPaths(options: PathsOptions): PathsService {
       return resolveAuthoritativeDeviceId();
     },
     async dataSpaceDeviceId() {
-      return resolveAuthoritativeDeviceId();
+      return pendingRestoreId ?? resolveAuthoritativeDeviceId();
     },
     normalizeDeviceId,
     deviceIdShortHash,
     generateDeviceIdAfterRestore: () => normalizeDeviceId(`${deviceHostname(env)}-${randomUUID().slice(0, 8)}`),
     async persistDeviceIdAfterRestore(newId) {
-      await persistDeviceIdToPaths(deviceIdFile, legacyDeviceIdFiles, newId, log);
+      await persistDeviceIdToPaths(deviceIdFile, legacyDeviceIdFiles, newId, log, {
+        legacyRoot: legacyRootDeviceIdFile,
+        onPrimaryWritten: () => { pendingRestoreId = newId; },
+      });
       env.DEVICE_ID = newId;
+      pendingRestoreId = null;
     },
     async rotateDeviceIdAfterRestore() {
       const oldId = await service.deviceId();

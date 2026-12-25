@@ -188,7 +188,12 @@ function unpackManagedRow(row: ManagedDataRow): ManagedDataEnvelope[] {
 /** Validate every `__managed_data` row synchronously without pagination caps or optional plugin-services imports. */
 export function verifyManagedDataSnapshot(db: SqlExecutor): void {
   try {
-    if (!db.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__managed_data'")) return;
+    let hasTable = false;
+    for (const _ of db.iterate("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__managed_data' COLLATE NOCASE")) {
+      hasTable = true;
+      break;
+    }
+    if (!hasTable) return;
     const allRecords: ManagedDataEnvelope[] = [];
     for (const row of db.iterate<ManagedDataRow>('SELECT * FROM __managed_data ORDER BY plugin, namespace, key')) {
       for (const record of unpackManagedRow(row)) allRecords.push(record);
@@ -202,7 +207,7 @@ export function verifyManagedDataSnapshot(db: SqlExecutor): void {
 /** `refinery_schema_history` 是否存在（备份时记录 schema_versions）。 */
 export function hasRefineryHistory(db: SqlExecutor): boolean {
   return Number(db.pluck<number>(
-    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')",
+    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)",
   )) === 1;
 }
 
