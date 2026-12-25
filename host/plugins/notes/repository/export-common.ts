@@ -1,28 +1,11 @@
-// notes_exporter.rs: unified ZIP schema 3 (Markdown + lossless documents),
-// schema 2 legacy Markdown ZIPs, and the zip-slip safe import helpers.
-const randomUUID = () => globalThis.crypto.randomUUID();
-import { notesLog } from './log.ts';
-import { dirname, join, resolve, sep } from '../../../platform/util/path.ts';
-import { fromMarkdown } from 'mdast-util-from-markdown';
-import type {
-  NoteFormat, NoteRevision,
-} from '../../../../contracts/ipc/generated/L10-notes.ts';
-import type { VfsNote } from '../api.ts';
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
-import type { SettingsStore } from '../../../platform/settings/api.ts';
-import { noteRepository } from './notes.ts';
+// notes_exporter.rs: shared archive constants, error types, domain contracts,
+// path-safety guards, and asset text/props remappers (zero `../src/` imports).
+import { join, resolve, sep } from '../../../platform/util/path.ts';
+import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
+import { isRustWhitespace, rustTrim, truncateUtf8 } from '../../../platform/util/index.ts';
 import { noteFormatRepository } from './format.ts';
-import { noteRevisionRepository, extractAssetRefs } from './revisions.ts';
-import { noteRelationRepository } from './relations.ts';
-import { decodeJson } from './json.ts';
-import { vfsErrorDisplay } from './errors.ts';
-import { blocks, marker, roots } from '../src/structure.ts';
 
 export const SCHEMA_VERSION = 3;
-import {
-  civilTime, nowEpochNanos, toRfc3339, ymd,
-} from '../../../platform/time/index.ts';
-import { isRustWhitespace, rustTrim, truncateUtf8 } from '../../../platform/util/index.ts';
 export const MAX_IMPORT_TEXT_BYTES = 64 * 1024 * 1024;
 export const MAX_TOTAL_ARCHIVE_TEXT_BYTES = 256 * 1024 * 1024;
 export const MAX_IMPORT_ARCHIVE_FILE_BYTES = 512 * 1024 * 1024;
@@ -222,6 +205,18 @@ export function resolveImportAttachmentDiskPath(
   return disk;
 }
 
+function collectStringsFromProps(props: unknown, visit: (value: string) => void): void {
+  if (typeof props === 'string') {
+    visit(props);
+  } else if (Array.isArray(props)) {
+    for (const value of props) collectStringsFromProps(value, visit);
+  } else if (props !== null && typeof props === 'object') {
+    for (const value of Object.values(props as Record<string, unknown>)) {
+      collectStringsFromProps(value, visit);
+    }
+  }
+}
+
 export function extractNoteAssetPaths(content: string): Set<string> {
   const result = new Set<string>();
   for (const matched of content.matchAll(/notes_assets[/\\][^\s\)\]\[\}"'<>]+/g)) {
@@ -235,13 +230,9 @@ export function extractNoteAssetPaths(content: string): Set<string> {
 }
 
 export function collectPropsAssets(props: unknown, paths: Set<string>): void {
-  if (typeof props === 'string') {
-    for (const path of extractNoteAssetPaths(props)) paths.add(path);
-  } else if (Array.isArray(props)) {
-    for (const value of props) collectPropsAssets(value, paths);
-  } else if (props !== null && typeof props === 'object') {
-    for (const value of Object.values(props as Record<string, unknown>)) collectPropsAssets(value, paths);
-  }
+  collectStringsFromProps(props, (text) => {
+    for (const path of extractNoteAssetPaths(text)) paths.add(path);
+  });
 }
 
 export function extractVfsImageUris(content: string): Set<string> {
@@ -256,13 +247,9 @@ export function extractVfsImageUris(content: string): Set<string> {
 }
 
 export function collectPropsVfsImageUris(props: unknown, uris: Set<string>): void {
-  if (typeof props === 'string') {
-    for (const uri of extractVfsImageUris(props)) uris.add(uri);
-  } else if (Array.isArray(props)) {
-    for (const value of props) collectPropsVfsImageUris(value, uris);
-  } else if (props !== null && typeof props === 'object') {
-    for (const value of Object.values(props as Record<string, unknown>)) collectPropsVfsImageUris(value, uris);
-  }
+  collectStringsFromProps(props, (text) => {
+    for (const uri of extractVfsImageUris(text)) uris.add(uri);
+  });
 }
 
 export function remapAssetText(text: string, paths: ReadonlyMap<string, string>): string {
@@ -304,38 +291,6 @@ export function remapProps(props: unknown, paths: ReadonlyMap<string, string>): 
       .map(([key, value]) => [key, remapProps(value, paths)]));
   }
   return props;
-}
-
-/** Remove layout wrappers only from validated root containers. */
-export function plainMarkdown(content: string): string {
-  const removals: Array<[number, number]> = [];
-  for (const root of roots(content)) {
-    const text = content.slice(root.start, root.end);
-    if (marker(text) !== null) {
-      removals.push([root.start, root.end]);
-      continue;
-    }
-    if (!root.columns) continue;
-    const tree = fromMarkdown(text) as unknown as {
-      children: Array<{ type: string; position?: { start: { offset?: number }; end: { offset?: number } } }>;
-    };
-    for (const node of tree.children) {
-      if (node.type !== 'paragraph' || node.position === undefined) continue;
-      const start = node.position.start.offset;
-      const end = node.position.end.offset;
-      if (start === undefined || end === undefined) continue;
-      const line = text.slice(start, end).replace(/[\n\r]+$/, '');
-      if (line.startsWith(':::ds-columns{')
-        || line === ':::column' || line === ':::end-column' || line === ':::end-ds-columns') {
-        removals.push([root.start + start, root.start + end]);
-      }
-    }
-  }
-  let result = content;
-  for (const [start, end] of removals.sort((a, b) => b[0] - a[0])) {
-    result = result.slice(0, start) + result.slice(end);
-  }
-  return result;
 }
 
 export function validateDocumentFormat(noteId: string, content: string, format: NoteFormat | null): void {

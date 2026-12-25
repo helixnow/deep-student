@@ -1,45 +1,64 @@
-// notes_exporter.rs: export path (schema 3 ZIP: Markdown + lossless documents).
-const randomUUID = () => globalThis.crypto.randomUUID();
-import { utf8Encode } from '../../../platform/crypto/encoding.ts';
-import { decodeBase64Standard } from '../../../platform/util/base64-core.ts';
-import { compareUtf8 } from '../../../platform/util/portable.ts';
-import { dirname, join, resolve, sep } from '../../../platform/util/path.ts';
+// notes_exporter.rs: SQL snapshot & export orchestration for schema 3 ZIPs
+// (Markdown + lossless documents). Pure Markdown rendering, folder tree math,
+// and local-runtime ZIP I/O live in `../src/archive/`.
 import type JSZip from 'jszip';
-import { fromMarkdown } from 'mdast-util-from-markdown';
 import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
-import type { VfsNote } from '../api.ts';
-import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { utf8Encode } from '../../../platform/crypto/encoding.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
-import { noteRepository } from './notes.ts';
-import { notesLog } from './log.ts';
-import { notesLocalRuntime } from '../src/local-runtime.ts';
-import { noteFormatRepository } from './format.ts';
-import { noteRevisionRepository, extractAssetRefs } from './revisions.ts';
-import { noteResourceRepos } from './resource-deps.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { toRfc3339 } from '../../../platform/time/index.ts';
+import { decodeBase64Standard } from '../../../platform/util/base64-core.ts';
+import { rustTrim } from '../../../platform/util/index.ts';
+import { sep } from '../../../platform/util/path.ts';
+import { compareUtf8 } from '../../../platform/util/portable.ts';
 import { lookupVfsImageAsset } from '../../vfs-repos/api.ts';
-import { decodeJson } from './json.ts';
+import type { VfsNote } from '../api.ts';
+import {
+  buildExportReadme,
+  buildFolderPathsFlat,
+  buildMarkdownPath,
+  canonicalizeVfsBlobsRoot,
+  collectArchiveReferencedAssets,
+  inferWhitelistedVfsImageExt,
+  MAX_VFS_EXPORT_IMAGE_BYTES,
+  plainMarkdown,
+  readExportAttachmentBytes,
+  renderMarkdownNote,
+  resolveExportOutputPath,
+  resolveVfsBlobOnDisk,
+  verifyExportAttachmentsExist,
+  writeExportZipFile,
+} from '../src/archive/index.ts';
 import { vfsErrorDisplay } from './errors.ts';
-import { blocks, marker, roots } from '../src/structure.ts';
 import {
-  civilTime, nowEpochNanos, toRfc3339, ymd,
-} from '../../../platform/time/index.ts';
-import { isRustWhitespace, rustTrim, truncateUtf8 } from '../../../platform/util/index.ts';
-import {
-  MAX_IMPORT_TEXT_BYTES, SCHEMA_VERSION, NotesExporterError,
-  collectPropsAssets, collectPropsVfsImageUris, database, extractNoteAssetPaths,
-  extractVfsImageUris, filesystem, isPathTraversal,
-  isUnsafeArchiveRelative, message, plainMarkdown, remapAssetText, remapProps,
-  resolveSafePathUnder, sanitizeFilename, sanitizePrefKey, slugifySubject,
-  stripNotesAssetsPrefix, stripYamlQuotes, validateDocumentFormat, validation, yamlQuote,
-  type AttachmentInternal, type DocumentArchive, type ExportNote, type ExportRelation,
-  type Manifest, type ManifestPreference, type SubjectBundle,
+  database,
+  filesystem,
+  MAX_IMPORT_TEXT_BYTES,
+  message,
+  remapAssetText,
+  remapProps,
+  sanitizeFilename,
+  sanitizePrefKey,
+  SCHEMA_VERSION,
+  validation,
+  type AttachmentInternal,
+  type DocumentArchive,
+  type ExportNote,
+  type ExportRelation,
+  type Manifest,
+  type ManifestPreference,
+  type SubjectBundle,
 } from './export-common.ts';
+import { noteFormatRepository } from './format.ts';
+import { decodeJson } from './json.ts';
+import { notesLog } from './log.ts';
+import { noteRepository } from './notes.ts';
+import { noteResourceRepos } from './resource-deps.ts';
+import { extractAssetRefs, noteRevisionRepository } from './revisions.ts';
 
-
-interface FolderEntry {
-  title: string;
-  children: string[];
-}
+// Re-export so `repository/exporter.ts` preserves its full public surface while
+// keeping `repository/export-common.ts` free of `../src/` reverse imports.
+export { plainMarkdown };
 
 interface VfsFolderSnapshot {
   noteFolderPaths: Map<string, string>;
@@ -57,6 +76,24 @@ interface ExportNoteWithFolder extends ExportNote {
 
 interface ManifestWithFolders extends Manifest {
   folders: string[];
+}
+
+export interface ExportOptions {
+  conn: SqlExecutor;
+  settings: SettingsStore;
+  /** Writable app-data dir used for `notes_assets/` (active slot). */
+  baseDir: string;
+  /** Tauri `app_data_dir()`, used for the default `exports/` directory. */
+  appDataDir?: string;
+  appVersion: string;
+  includeVersions: boolean;
+  outputPath: string | null;
+}
+
+export interface ExportSummary {
+  output_path: string;
+  note_count: number;
+  attachment_count: number;
 }
 
 function collectVfsFolderSnapshot(conn: SqlExecutor): VfsFolderSnapshot {
@@ -130,92 +167,6 @@ function collectVfsFolderSnapshot(conn: SqlExecutor): VfsFolderSnapshot {
   };
 }
 
-function parsePreferenceFolders(preferences: Map<string, unknown>): {
-  folders: Map<string, FolderEntry>;
-  rootChildren: string[];
-} {
-  const entry = [...preferences.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .find(([key]) => key.includes('notes_folders') || key.includes('notes.pref'));
-  const value = entry?.[1];
-  const folders = new Map<string, FolderEntry>();
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return { folders, rootChildren: [] };
-  }
-  const obj = value as Record<string, unknown>;
-  const rawFolders = obj.folders;
-  const rootChildren = Array.isArray(obj.rootChildren)
-    ? obj.rootChildren.filter((item): item is string => typeof item === 'string') : [];
-  if (rawFolders !== null && typeof rawFolders === 'object' && !Array.isArray(rawFolders)) {
-    for (const [folderId, raw] of Object.entries(rawFolders as Record<string, unknown>)) {
-      if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue;
-      const folder = raw as Record<string, unknown>;
-      folders.set(folderId, {
-        title: typeof folder.title === 'string' ? folder.title : '未命名文件夹',
-        children: Array.isArray(folder.children)
-          ? folder.children.filter((item): item is string => typeof item === 'string') : [],
-      });
-    }
-  }
-  return { folders, rootChildren };
-}
-
-function buildFolderPathsFlat(
-  noteIds: ReadonlySet<string>,
-  preferences: Map<string, unknown>,
-): { notePaths: Map<string, string>; allFolderPaths: string[] } {
-  const { folders, rootChildren } = parsePreferenceFolders(preferences);
-  const notePaths = new Map<string, string>();
-  const folderSet = new Set<string>();
-  const visited = new Set<string>();
-  const visit = (current: string, prefix: string[]) => {
-    if (visited.has(current)) return;
-    visited.add(current);
-    const folder = folders.get(current);
-    if (folder !== undefined) {
-      const next = [...prefix];
-      const safe = sanitizeFilename(folder.title);
-      if (safe.length > 0) next.push(safe);
-      if (next.length > 0) folderSet.add(next.join('/'));
-      for (const child of folder.children) visit(child, next);
-    } else if (noteIds.has(current)) {
-      const path = prefix.join('/');
-      if (path.length > 0) notePaths.set(current, path);
-    }
-  };
-  for (const child of rootChildren) visit(child, []);
-  return { notePaths, allFolderPaths: [...folderSet].sort(compareUtf8) };
-}
-
-function buildMarkdownPath(folderPath: string | undefined, safeTitle: string, id: string): string {
-  const segments = ['notes'];
-  if (folderPath !== undefined && folderPath.length > 0) {
-    for (const segment of folderPath.split('/')) {
-      const safe = sanitizeFilename(segment);
-      if (safe.length > 0) segments.push(safe);
-    }
-  }
-  segments.push(safeTitle.length === 0 ? `${id}.md` : `${safeTitle}_${id}.md`);
-  return segments.join('/');
-}
-
-function renderMarkdownNote(note: ExportNote, folderPath: string | undefined): string {
-  let out = '---\n';
-  out += `id: ${note.id}\n`;
-  out += `title: ${yamlQuote(note.title)}\n`;
-  out += `created: ${note.created_at}\n`;
-  out += `updated: ${note.updated_at}\n`;
-  if (note.is_favorite) out += 'favorite: true\n';
-  if (folderPath !== undefined) out += `folder: ${yamlQuote(folderPath)}\n`;
-  if (note.tags.length > 0) {
-    out += 'tags:\n';
-    for (const tag of note.tags) out += `  - ${yamlQuote(tag)}\n`;
-  }
-  out += '---\n\n';
-  out += plainMarkdown(note.content_md);
-  return out;
-}
-
 function collectRelations(conn: SqlExecutor, noteId: string): ExportRelation[] {
   return conn.all<{
     id: string; block_id: string | null; relation_type: string; resource_id: string;
@@ -238,18 +189,6 @@ function collectRelations(conn: SqlExecutor, noteId: string): ExportRelation[] {
     created_at: row.created_at,
     updated_at: row.updated_at,
   }));
-}
-
-export interface ExportOptions {
-  conn: SqlExecutor;
-  settings: SettingsStore;
-  /** Writable app-data dir used for `notes_assets/` (active slot). */
-  baseDir: string;
-  /** Tauri `app_data_dir()`, used for the default `exports/` directory. */
-  appDataDir?: string;
-  appVersion: string;
-  includeVersions: boolean;
-  outputPath: string | null;
 }
 
 function collectAllPreferences(settings: SettingsStore): Map<string, unknown> {
@@ -349,23 +288,8 @@ function collectBundleSnapshot(
     }
   }
 
-  const referenced = new Set<string>();
-  const referencedVfsUris = new Set<string>();
-  for (const note of notes) {
-    for (const path of extractNoteAssetPaths(note.content_md)) referenced.add(path);
-    collectPropsAssets(note.props, referenced);
-    for (const uri of extractVfsImageUris(note.content_md)) referencedVfsUris.add(uri);
-    collectPropsVfsImageUris(note.props, referencedVfsUris);
-  }
-  for (const revision of revisions) {
-    for (const path of extractNoteAssetPaths(revision.content_md)) referenced.add(path);
-    collectPropsAssets(revision.props, referenced);
-    for (const uri of extractVfsImageUris(revision.content_md)) referencedVfsUris.add(uri);
-    collectPropsVfsImageUris(revision.props, referencedVfsUris);
-    for (const ref of revision.asset_refs) {
-      if (ref.kind === 'notes_asset') referenced.add(ref.value.replaceAll('\\', '/'));
-    }
-  }
+  const { noteAssetPaths: referenced, vfsImageUris: referencedVfsUris } =
+    collectArchiveReferencedAssets(notes, revisions);
 
   const attachments: AttachmentInternal[] = [];
   if (referencedVfsUris.size > 0) {
@@ -384,43 +308,9 @@ function collectBundleSnapshot(
     }
   }
 
-  for (const storedPath of [...referenced].sort()) {
-    if (isPathTraversal(storedPath)) validation('Unsafe note attachment reference');
-    const normalized = stripNotesAssetsPrefix(storedPath);
-    if (normalized === null) validation('Unsafe note attachment reference');
-    const absolute = join(options.baseDir, storedPath);
-    if (!notesLocalRuntime().exists(absolute) || notesLocalRuntime().stat(absolute).kind !== 'file') {
-      filesystem('A referenced note/history attachment is missing');
-    }
-    attachments.push({ relative_path: normalized, absolute_path: absolute });
-  }
+  attachments.push(...verifyExportAttachmentsExist(options.baseDir, referenced));
   attachments.sort((a, b) => (a.relative_path < b.relative_path ? -1 : a.relative_path > b.relative_path ? 1 : 0));
   return { notes, attachments, preferences: collectAllPreferences(options.settings), revisions, vfsFolders };
-}
-
-const EXPORTABLE_VFS_IMAGE_EXT_BY_MIME: Readonly<Record<string, string>> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/jpg': 'jpg',
-  'image/gif': 'gif',
-  'image/webp': 'webp',
-  'image/bmp': 'bmp',
-  'image/heic': 'heic',
-  'image/heif': 'heif',
-};
-const EXPORTABLE_VFS_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'heic', 'heif']);
-const MAX_VFS_EXPORT_IMAGE_BYTES = 50 * 1024 * 1024;
-
-function inferWhitelistedVfsImageExt(fileNameOrRel: string, mimeType: string | null): string | null {
-  const normalizedMime = typeof mimeType === 'string' ? rustTrim(mimeType).toLowerCase() : '';
-  if (EXPORTABLE_VFS_IMAGE_EXT_BY_MIME[normalizedMime] !== undefined) {
-    return EXPORTABLE_VFS_IMAGE_EXT_BY_MIME[normalizedMime]!;
-  }
-  const clean = fileNameOrRel.replaceAll('\\', '/');
-  const dot = clean.lastIndexOf('.');
-  if (dot <= 0 || dot === clean.length - 1) return null;
-  const ext = clean.slice(dot + 1).toLowerCase();
-  return EXPORTABLE_VFS_IMAGE_EXTS.has(ext) ? ext : null;
 }
 
 function resolveExportableVfsImages(
@@ -442,16 +332,7 @@ function resolveExportableVfsImages(
     lookupAsset = lookupVfsImageAsset;
   }
 
-  const blobsRoot = join(baseDir, 'vfs_blobs');
-  let blobsCanonical: string | null = null;
-  try {
-    if (notesLocalRuntime().exists(blobsRoot)) {
-      blobsCanonical = notesLocalRuntime().realpath(blobsRoot);
-    }
-  } catch {
-    blobsCanonical = null;
-  }
-
+  const { blobsRoot, blobsCanonical } = canonicalizeVfsBlobsRoot(baseDir);
   const seenRelativePaths = new Set<string>();
   for (const uri of [...uris].sort()) {
     const fileId = uri.replace(/^vfs:\/\//i, '');
@@ -465,35 +346,20 @@ function resolveExportableVfsImages(
     if (resolved === null) continue;
 
     const blobRel = resolved.blobRelativePath;
-    const blobMime = resolved.blobMimeType;
-    const ext = inferWhitelistedVfsImageExt(blobRel ?? resolved.fileName, resolved.mimeType ?? blobMime);
+    const ext = inferWhitelistedVfsImageExt(blobRel ?? resolved.fileName, resolved.mimeType ?? resolved.blobMimeType);
     if (ext === null) continue;
     const safeId = fileId.replace(/[^A-Za-z0-9_-]/g, '_');
     const archiveRel = `_global/vfs_export/${safeId}.${ext}`;
     const noteAssetRef = `notes_assets/${archiveRel}`;
 
-    if (blobRel !== null && blobsCanonical !== null) {
-      const candidatePath = resolveSafePathUnder(blobsRoot, blobRel);
-      if (candidatePath !== null && notesLocalRuntime().exists(candidatePath)) {
-        try {
-          const realCandidate = notesLocalRuntime().realpath(candidatePath);
-          const stat = notesLocalRuntime().stat(realCandidate);
-          if (
-            realCandidate.startsWith(`${blobsCanonical}${sep}`)
-            && stat.kind === 'file'
-            && stat.size <= MAX_VFS_EXPORT_IMAGE_BYTES
-          ) {
-            remap.set(uri, noteAssetRef);
-            if (!seenRelativePaths.has(archiveRel)) {
-              seenRelativePaths.add(archiveRel);
-              attachments.push({ relative_path: archiveRel, absolute_path: realCandidate });
-            }
-            continue;
-          }
-        } catch (error) {
-          notesLog.debugError('[notes] skipping inaccessible VFS blob during archive export', error);
-        }
+    const realCandidate = resolveVfsBlobOnDisk(blobsRoot, blobsCanonical, blobRel, MAX_VFS_EXPORT_IMAGE_BYTES);
+    if (realCandidate !== null) {
+      remap.set(uri, noteAssetRef);
+      if (!seenRelativePaths.has(archiveRel)) {
+        seenRelativePaths.add(archiveRel);
+        attachments.push({ relative_path: archiveRel, absolute_path: realCandidate });
       }
+      continue;
     }
 
     if (typeof resolved.inlineData === 'string' && resolved.inlineData.length > 0) {
@@ -517,29 +383,6 @@ function resolveExportableVfsImages(
     }
   }
   return { remap, attachments };
-}
-
-function defaultExportName(): string {
-  const now = new Date();
-  const pad = (value: number) => String(value).padStart(2, '0');
-  return `notes_export_${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}`
-    + `_${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}.zip`;
-}
-
-function resolveOutputPath(requested: string | null, options: ExportOptions, single: ExportNote | null): string {
-  if (requested !== null) {
-    if (requested.length === 0) validation('导出路径不能为空');
-    if (notesLocalRuntime().exists(requested) && notesLocalRuntime().stat(requested).kind === 'directory') {
-      const filename = single === null
-        ? defaultExportName()
-        : `note_export_${sanitizeFilename(single.title)}_${single.id}.zip`;
-      return join(requested, filename);
-    }
-    return requested;
-  }
-  const exportsDir = join(options.appDataDir ?? options.baseDir, 'exports');
-  if (single === null) return join(exportsDir, defaultExportName());
-  return join(exportsDir, `note_export_${sanitizeFilename(single.title)}_${single.id}.zip`);
 }
 
 function buildManifest(
@@ -581,12 +424,6 @@ function writeJsonEntry(zip: JSZip, path: string, value: unknown): void {
   zip.file(path, bytes);
 }
 
-export interface ExportSummary {
-  output_path: string;
-  note_count: number;
-  attachment_count: number;
-}
-
 export async function exportNotes(options: ExportOptions): Promise<ExportSummary> {
   const bundle = collectBundle(options, null);
   if (bundle.notes.length === 0) validation('没有可导出的笔记');
@@ -604,126 +441,80 @@ async function writeArchive(
   bundle: ExportBundle,
   single: ExportNote | null,
 ): Promise<ExportSummary> {
-  const outputPath = resolveOutputPath(options.outputPath, options, single);
-  const parent = dirname(outputPath);
-  try {
-    notesLocalRuntime().mkdirp(parent);
-  } catch (error) {
-    filesystem(`创建导出目录失败: ${message(error)} (${parent})`);
-  }
-  // JSZip installs global polyfills. Load it only for archive I/O, never at mobile worker startup.
-  const { default: Zip } = await import('jszip');
-  const zip = new Zip();
-  const noteIds = new Set(bundle.notes.map((note) => note.id));
-  const hasVfsHierarchy = bundle.vfsFolders.mountedNoteIds.size > 0 || bundle.vfsFolders.allFolderPaths.length > 0;
-  const legacyFolders = hasVfsHierarchy ? null : buildFolderPathsFlat(noteIds, bundle.preferences);
-  const folderPaths = new Map<string, string>();
-  if (hasVfsHierarchy) {
-    for (const noteId of noteIds) {
-      const vfsPath = bundle.vfsFolders.noteFolderPaths.get(noteId);
-      if (vfsPath !== undefined) folderPaths.set(noteId, vfsPath);
+  const outputPath = resolveExportOutputPath(options.outputPath, options.baseDir, options.appDataDir, single);
+  await writeExportZipFile(outputPath, (zip) => {
+    const noteIds = new Set(bundle.notes.map((note) => note.id));
+    const hasVfsHierarchy = bundle.vfsFolders.mountedNoteIds.size > 0 || bundle.vfsFolders.allFolderPaths.length > 0;
+    const legacyFolders = hasVfsHierarchy ? null : buildFolderPathsFlat(noteIds, bundle.preferences);
+    const folderPaths = new Map<string, string>();
+    if (hasVfsHierarchy) {
+      for (const noteId of noteIds) {
+        const vfsPath = bundle.vfsFolders.noteFolderPaths.get(noteId);
+        if (vfsPath !== undefined) folderPaths.set(noteId, vfsPath);
+      }
+    } else if (legacyFolders !== null) {
+      for (const [noteId, path] of legacyFolders.notePaths) {
+        folderPaths.set(noteId, path);
+      }
     }
-  } else if (legacyFolders !== null) {
-    for (const [noteId, path] of legacyFolders.notePaths) {
-      folderPaths.set(noteId, path);
+
+    const manifestFolderSet = new Set<string>(folderPaths.values());
+    if (single === null) {
+      const sourceFolderList = hasVfsHierarchy
+        ? bundle.vfsFolders.allFolderPaths
+        : (legacyFolders?.allFolderPaths ?? []);
+      for (const folderPath of sourceFolderList) {
+        if (folderPath.length > 0) manifestFolderSet.add(folderPath);
+      }
     }
-  }
+    const manifestFolders = [...manifestFolderSet].sort(compareUtf8);
 
-  const manifestFolderSet = new Set<string>(folderPaths.values());
-  if (single === null) {
-    const sourceFolderList = hasVfsHierarchy
-      ? bundle.vfsFolders.allFolderPaths
-      : (legacyFolders?.allFolderPaths ?? []);
-    for (const folderPath of sourceFolderList) {
-      if (folderPath.length > 0) manifestFolderSet.add(folderPath);
+    for (const note of bundle.notes) {
+      const path = buildMarkdownPath(folderPaths.get(note.id), sanitizeFilename(note.title), note.id);
+      zip.file(path, renderMarkdownNote(note, folderPaths.get(note.id)));
     }
-  }
-  const manifestFolders = [...manifestFolderSet].sort(compareUtf8);
 
-  for (const note of bundle.notes) {
-    const path = buildMarkdownPath(folderPaths.get(note.id), sanitizeFilename(note.title), note.id);
-    zip.file(path, renderMarkdownNote(note, folderPaths.get(note.id)));
-  }
-
-  const index = documentsIndex(bundle);
-  for (const [i, note] of bundle.notes.entries()) {
-    const folderPath = folderPaths.get(note.id);
-    const serializedNote: ExportNoteWithFolder = folderPath !== undefined
-      ? { ...note, folder_path: folderPath }
-      : note;
-    writeJsonEntry(zip, `_versions/notes/${i}.json`, serializedNote);
-  }
-  for (const [i, revision] of bundle.revisions.entries()) {
-    writeJsonEntry(zip, `_versions/history/${i}.json`, revision);
-  }
-  writeJsonEntry(zip, '_versions/documents.json', index);
-
-  const preferenceEntries: ManifestPreference[] = [];
-  for (const [key, value] of bundle.preferences) {
-    const file = `_preferences/${sanitizePrefKey(key)}.json`;
-    const bytes = utf8Encode(JSON.stringify(value, null, 2));
-    zip.file(file, bytes);
-    preferenceEntries.push({ key, file, bytes: bytes.length });
-  }
-
-  for (const attachment of bundle.attachments) {
-    if (attachment.relative_path.length === 0) continue;
-    try {
-      const payload = attachment.inline_bytes ?? notesLocalRuntime().readBytes(attachment.absolute_path);
-      zip.file(`assets/${attachment.relative_path.replaceAll(sep, '/')}`, payload);
-    } catch (error) {
-      filesystem(`读取附件失败: ${message(error)}`);
+    const index = documentsIndex(bundle);
+    for (const [i, note] of bundle.notes.entries()) {
+      const folderPath = folderPaths.get(note.id);
+      const serializedNote: ExportNoteWithFolder = folderPath !== undefined
+        ? { ...note, folder_path: folderPath }
+        : note;
+      writeJsonEntry(zip, `_versions/notes/${i}.json`, serializedNote);
     }
-  }
+    for (const [i, revision] of bundle.revisions.entries()) {
+      writeJsonEntry(zip, `_versions/history/${i}.json`, revision);
+    }
+    writeJsonEntry(zip, '_versions/documents.json', index);
 
-  const manifest = buildManifest(
-    options, bundle.notes, bundle.attachments, bundle.revisions, preferenceEntries, manifestFolders,
-  );
-  zip.file('manifest.json', JSON.stringify(manifest, null, 2));
+    const preferenceEntries: ManifestPreference[] = [];
+    for (const [key, value] of bundle.preferences) {
+      const file = `_preferences/${sanitizePrefKey(key)}.json`;
+      const bytes = utf8Encode(JSON.stringify(value, null, 2));
+      zip.file(file, bytes);
+      preferenceEntries.push({ key, file, bytes: bytes.length });
+    }
 
-  const exportedAt = civilTime(nowEpochNanos(), false);
-  const two = (value: number): string => String(value).padStart(2, '0');
-  const exportedAtText = `${ymd(exportedAt)} ${two(exportedAt.hour)}:${two(exportedAt.minute)}:${two(exportedAt.second)}`;
-  const readme = single === null
-    ? `# 笔记导出\n\n导出时间：${exportedAtText}\n导出格式：统一 ZIP 格式（Markdown + 元数据）\n`
-      + `笔记数量：${bundle.notes.length}\n附件数量：${bundle.attachments.length}\n\n`
-      + '## 目录结构\n\n- `notes/` 目录：`.md` 笔记文件（YAML frontmatter + 正文）\n'
-      + '- `_preferences/` 目录：偏好设置（可选）\n'
-      + '- `_versions/documents.json`：完整文档与所选版本历史\n'
-      + '- `assets/` 目录：附件文件（笔记正文中的 `notes_assets/<x>` 对应归档内 `assets/<x>`）\n\n'
-      + '## 跨软件兼容性\n\n本备份格式兼容常见 Markdown 编辑器。\n'
-      + '解压后即可查看笔记内容。\n以下划线 `_` 开头的目录为应用专用元数据，可安全忽略。\n'
-    : `# 笔记导出\n\n导出时间：${exportedAtText}\n导出格式：统一 ZIP 格式（单条笔记）\n`
-      + `笔记标题：${single.title}\n附件数量：${bundle.attachments.length}\n\n`
-      + '## 目录结构\n\n- `notes/` 目录：笔记文件\n'
-      + '- `_versions/documents.json`：完整文档与所选版本历史\n'
-      + '- `assets/` 目录：附件文件（笔记正文中的 `notes_assets/<x>` 对应归档内 `assets/<x>`）\n\n'
-      + '## 跨软件兼容性\n\n本备份格式兼容常见 Markdown 编辑器。\n';
-  zip.file('README.md', readme);
+    for (const attachment of bundle.attachments) {
+      if (attachment.relative_path.length === 0) continue;
+      try {
+        const payload = readExportAttachmentBytes(attachment);
+        zip.file(`assets/${attachment.relative_path.replaceAll(sep, '/')}`, payload);
+      } catch (error) {
+        filesystem(`读取附件失败: ${message(error)}`);
+      }
+    }
 
-  let bytes: Uint8Array;
-  try {
-    bytes = await zip.generateAsync({
-      type: 'uint8array',
-      compression: 'DEFLATE',
-      compressionOptions: { level: 6 },
-      platform: 'UNIX',
-    });
-  } catch (error) {
-    filesystem(`完成导出文件失败: ${message(error)}`);
-  }
-  try {
-    const runtime = notesLocalRuntime();
-    if (runtime.writeDurableFile) await runtime.writeDurableFile(outputPath, bytes);
-    else runtime.writeBytes(outputPath, bytes);
-  } catch (error) {
-    filesystem(`创建导出文件失败: ${message(error)} (${outputPath})`);
-  }
+    const manifest = buildManifest(
+      options, bundle.notes, bundle.attachments, bundle.revisions, preferenceEntries, manifestFolders,
+    );
+    zip.file('manifest.json', JSON.stringify(manifest, null, 2));
+    zip.file('README.md', buildExportReadme(bundle.notes.length, bundle.attachments.length, single?.title ?? null));
+  });
+
   return {
     output_path: outputPath,
     note_count: bundle.notes.length,
     attachment_count: bundle.attachments.length,
   };
 }
-
-// ------------------------------------------------------------------ import
