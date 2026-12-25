@@ -36,13 +36,13 @@ function stripAtxClosing(text: string): string {
   return trimmed;
 }
 
-function updateFenceState(rawLine: string, fence: string | null): { fence: string | null; toggled: boolean } {
+function updateFenceState(rawLine: string, fence: string | null): { fence: string | null; isFenceLine: boolean } {
   const trimmedStart = rawLine.replace(/^[\t ]+/, '');
   const marker = trimmedStart.startsWith('```') ? '```' : trimmedStart.startsWith('~~~') ? '~~~' : null;
-  if (marker === null) return { fence, toggled: false };
-  if (fence === marker) return { fence: null, toggled: true };
-  if (fence === null) return { fence: marker, toggled: true };
-  return { fence, toggled: true };
+  if (marker === null) return { fence, isFenceLine: false };
+  if (fence === marker) return { fence: null, isFenceLine: true };
+  if (fence === null) return { fence: marker, isFenceLine: true };
+  return { fence, isFenceLine: true };
 }
 
 export function extractMarkdownHeadings(content: string): MarkdownHeadingSummary[] {
@@ -61,7 +61,7 @@ export function extractMarkdownHeadings(content: string): MarkdownHeadingSummary
       : (lineSlice.endsWith('\r\n') ? lineSlice.slice(0, -2) : lineSlice.slice(0, -1));
     const fenceState = updateFenceState(rawLine, fence);
     fence = fenceState.fence;
-    if (!fenceState.toggled && fence === null) {
+    if (!fenceState.isFenceLine && fence === null) {
       const trimmed = rustTrim(rawLine);
       const level = markdownHeadingLevel(trimmed);
       if (level !== null) {
@@ -95,7 +95,7 @@ function markdownSectionBounds(content: string, sectionTitle: string): [number, 
     const rawLine = lines[index] as string;
     const fenceState = updateFenceState(rawLine, fence);
     fence = fenceState.fence;
-    if (fenceState.toggled || fence !== null) continue;
+    if (fenceState.isFenceLine || fence !== null) continue;
     const trimmed = rustTrim(rawLine);
     const current = markdownHeadingLevel(trimmed);
     if (current === null) continue;

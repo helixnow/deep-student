@@ -37,7 +37,7 @@ export const PREVIEW_CHARS = 200;
 export const ADDED_CONTENT_CHARS = 300;
 export const DEFAULT_PAGE_SIZE = 20;
 export const DEFAULT_SEARCH_PAGE_SIZE = 10;
-export const MAX_CANVAS_PAGE_SIZE = 20;
+const MAX_CANVAS_PAGE_SIZE = 20;
 export const MAX_SEARCH_FANOUT = 201;
 export const BACKEND_FALLBACK_MESSAGE = '笔记未打开/桌面未就绪，已直接写入数据';
 export const FRONTEND_DELEGATE_MESSAGE = '已在前端实时应用';
@@ -175,7 +175,8 @@ export function firstStringArg(args: Args, ...keys: readonly string[]): string |
 
 export function booleanFlagArg(args: Args, ...keys: readonly string[]): boolean {
   for (const key of keys) {
-    if (args[key] !== undefined) return args[key] === true;
+    const raw = args[key];
+    if (raw !== undefined && raw !== null) return raw === true;
   }
   return false;
 }
@@ -189,7 +190,7 @@ export function optionalFolderId(args: Args, preferCamel = false): string | unde
   const keys = preferCamel ? ['folderId', 'folder_id'] : ['folder_id', 'folderId'];
   for (const key of keys) {
     const raw = args[key];
-    if (raw !== undefined) {
+    if (raw !== undefined && raw !== null) {
       return typeof raw === 'string' && rustTrim(raw).length > 0 ? rustTrim(raw) : undefined;
     }
   }

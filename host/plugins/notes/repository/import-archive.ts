@@ -12,36 +12,44 @@ import { join } from '../../../platform/util/path.ts';
 import { decodeUtf8Lossy } from '../../../platform/util/utf8.ts';
 import type { FolderRepository, VfsFolder } from '../../vfs-repos/api.ts';
 import {
-  AttachmentBudget,
-  buildExternalAssetIndex,
   cleanupRolledBackImportFiles,
-  collectArchiveReferencedAssets,
-  DEFAULT_ATTACHMENT_LIMITS,
-  deriveArchiveEntryFolderPath,
-  entriesOf,
-  extractLegacyPreferenceFolderHints,
-  extractMarkdownFolderHints,
   fileExistsOnDisk,
-  isImportableMarkdownEntry,
-  isIncomingNotNewer,
-  mergeFolderPref,
   openImportZip,
-  parseMarkdownExport,
+  writeEntryToDisk,
+} from '../src/archive/archive-io.ts';
+import {
+  buildExternalAssetIndex,
+  extractMarkdownFolderHints,
   planDocumentArchiveAssets,
   planUnifiedZipAssets,
-  readArchiveJson,
-  remapPreferenceIds,
-  resolveImportedMarkdownTitleAndBody,
   rewriteExternalMarkdownAssets,
   shouldReportProgress,
-  TextInflationBudget,
   validateDocumentArchivePayload,
-  writeEntryToDisk,
+} from '../src/archive/asset-rewrite.ts';
+import {
+  extractLegacyPreferenceFolderHints,
+  mergeFolderPref,
+  remapPreferenceIds,
+} from '../src/archive/folder-preferences.ts';
+import {
+  deriveArchiveEntryFolderPath,
+  isImportableMarkdownEntry,
+  isIncomingNotNewer,
+  parseMarkdownExport,
+  resolveImportedMarkdownTitleAndBody,
+  type ParsedMarkdown,
+} from '../src/archive/markdown-import.ts';
+import {
+  AttachmentBudget,
+  DEFAULT_ATTACHMENT_LIMITS,
+  entriesOf,
+  readArchiveJson,
+  TextInflationBudget,
   type ArchiveEntry,
   type AttachmentLimits,
-  type ParsedMarkdown,
-} from '../src/archive/index.ts';
+} from '../src/archive/zip-security.ts';
 import {
+  collectArchiveReferencedAssets,
   filesystem,
   MAX_ARCHIVE_ENTRIES,
   MAX_IMPORT_ARCHIVE_FILE_BYTES,
@@ -53,7 +61,6 @@ import {
   remapProps,
   resolveImportAttachmentDiskPath,
   SCHEMA_VERSION,
-  validateDocumentFormat,
   validation,
   type DocumentArchive,
   type ExportNote,
@@ -68,6 +75,28 @@ import { noteRevisionRepository } from './revisions.ts';
 
 // Re-export so `repository/exporter.ts` preserves its exact public surface.
 export { AttachmentBudget, DEFAULT_ATTACHMENT_LIMITS, parseMarkdownExport, type AttachmentLimits };
+
+export function validateDocumentFormat(noteId: string, content: string, format: NoteFormat | null): void {
+  let detected: NoteFormat;
+  try {
+    detected = noteFormatRepository.detect(noteId, content);
+  } catch (error) {
+    validation(message(error));
+  }
+  if (format === null) return;
+  try {
+    noteFormatRepository.ensureSupported(format);
+  } catch (error) {
+    validation(message(error));
+  }
+  if (format.content_format !== detected.content_format) {
+    validation('Document envelope does not match declared format');
+  }
+  if (noteFormatRepository.requiredCapabilities(detected).length > 0
+    && noteFormatRepository.requiredCapabilities(format).length === 0) {
+    validation('Document envelope lacks required columns capability');
+  }
+}
 
 export type ImportConflictStrategy = 'skip' | 'overwrite' | 'merge_keep_newer';
 
@@ -545,7 +574,11 @@ async function importDocumentArchive(
   const assetNamespace = `_global/import_${randomUUID().replaceAll('-', '')}`;
   const namespace = `notes_assets/${assetNamespace}/`;
   const { assets, pathMap } = planDocumentArchiveAssets(entries, namespace);
-  const { noteAssetPaths: required } = collectArchiveReferencedAssets(documents.notes, documents.revisions);
+  const { noteAssetPaths: required } = collectArchiveReferencedAssets(
+    documents.notes,
+    documents.revisions,
+    { includeVfsUris: false },
+  );
   for (const path of required) {
     if (!pathMap.has(path)) validation('Archive is missing a referenced current/history attachment');
   }

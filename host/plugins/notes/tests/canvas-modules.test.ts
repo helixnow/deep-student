@@ -46,8 +46,17 @@ describe('canvas/args helpers', () => {
     expect(firstStringArg({ quotedText: '  keep spaces  ' }, 'quoted_text', 'quotedText')).toBe('  keep spaces  ');
     expect(booleanFlagArg({ include_links: false, includeLinks: true }, 'include_links', 'includeLinks')).toBe(false);
     expect(booleanFlagArg({ includeLinks: true }, 'include_links', 'includeLinks')).toBe(true);
+    expect(booleanFlagArg({ isRegex: null, is_regex: true }, 'isRegex', 'is_regex')).toBe(true);
+    expect(booleanFlagArg({ include_unresolved: null, includeUnresolved: true }, 'include_unresolved', 'includeUnresolved')).toBe(true);
+    expect(booleanFlagArg({ include_links: null, includeLinks: true }, 'include_links', 'includeLinks')).toBe(true);
+    expect(booleanFlagArg({ favoritesOnly: null, favorites_only: true }, 'favoritesOnly', 'favorites_only')).toBe(true);
+    expect(booleanFlagArg({ isRegex: null, is_regex: null }, 'isRegex', 'is_regex')).toBe(false);
     expect(optionalFolderId({ folder_id: '  fld_1  ' }, false)).toBe('fld_1');
     expect(optionalFolderId({ folderId: '  fld_2  ', folder_id: 'fld_1' }, true)).toBe('fld_2');
+    expect(optionalFolderId({ folder_id: null, folderId: 'fld_1' }, false)).toBe('fld_1');
+    expect(optionalFolderId({ folderId: null, folder_id: 'fld_2' }, true)).toBe('fld_2');
+    expect(optionalFolderId({ folder_id: null, folderId: null }, false)).toBeUndefined();
+    expect(optionalFolderId({ folder_id: '   ', folderId: 'fld_1' }, false)).toBeUndefined();
 
     expect(canvasPageSize({ page_size: 0 }, 10)).toBe(1);
     expect(canvasPageSize({ page_size: 999 }, 10)).toBe(20);

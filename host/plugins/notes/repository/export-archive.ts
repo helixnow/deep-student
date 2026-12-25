@@ -14,23 +14,25 @@ import { compareUtf8 } from '../../../platform/util/portable.ts';
 import { lookupVfsImageAsset } from '../../vfs-repos/api.ts';
 import type { VfsNote } from '../api.ts';
 import {
-  buildExportReadme,
-  buildFolderPathsFlat,
-  buildMarkdownPath,
   canonicalizeVfsBlobsRoot,
-  collectArchiveReferencedAssets,
-  inferWhitelistedVfsImageExt,
-  MAX_VFS_EXPORT_IMAGE_BYTES,
-  plainMarkdown,
   readExportAttachmentBytes,
-  renderMarkdownNote,
   resolveExportOutputPath,
   resolveVfsBlobOnDisk,
   verifyExportAttachmentsExist,
   writeExportZipFile,
-} from '../src/archive/index.ts';
+} from '../src/archive/archive-io.ts';
+import { buildFolderPathsFlat } from '../src/archive/folder-preferences.ts';
+import {
+  buildExportReadme,
+  buildMarkdownPath,
+  inferWhitelistedVfsImageExt,
+  MAX_VFS_EXPORT_IMAGE_BYTES,
+  plainMarkdown,
+  renderMarkdownNote,
+} from '../src/archive/markdown-export.ts';
 import { vfsErrorDisplay } from './errors.ts';
 import {
+  collectArchiveReferencedAssets,
   database,
   filesystem,
   MAX_IMPORT_TEXT_BYTES,

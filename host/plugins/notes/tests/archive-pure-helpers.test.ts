@@ -1,34 +1,50 @@
 // Focused unit tests for the pure modules extracted under `src/archive/`.
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, sep } from 'node:path';
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
-import { NotesExporterError } from '../repository/export-common.ts';
 import {
-  ATTACHMENT_RATIO_FLOOR_BYTES,
-  AttachmentBudget,
+  collectArchiveReferencedAssets,
+  NotesExporterError,
+  type ExportNote,
+} from '../repository/export-common.ts';
+import { cleanupRolledBackImportFiles } from '../src/archive/archive-io.ts';
+import {
   buildExternalAssetIndex,
-  buildFolderPathsFlat,
   computeMarkdownCodeSpans,
-  crc32Of,
-  deriveArchiveEntryFolderPath,
-  entriesOf,
+  normalizeArchiveRelativeTarget,
+  planUnifiedZipAssets,
+  rewriteExternalMarkdownAssets,
+  shouldReportProgress,
+} from '../src/archive/asset-rewrite.ts';
+import {
+  buildFolderPathsFlat,
   extractLegacyPreferenceFolderHints,
-  inferWhitelistedVfsImageExt,
+  mergeFolderPref,
+  remapPreferenceIds,
+} from '../src/archive/folder-preferences.ts';
+import { inferWhitelistedVfsImageExt } from '../src/archive/markdown-export.ts';
+import {
+  deriveArchiveEntryFolderPath,
   isImportableMarkdownEntry,
   isIncomingNotNewer,
   isSkippedArchiveSystemEntry,
+  parseMarkdownExport,
+  resolveImportedMarkdownTitleAndBody,
+} from '../src/archive/markdown-import.ts';
+import {
+  ATTACHMENT_RATIO_FLOOR_BYTES,
+  AttachmentBudget,
+  crc32Of,
+  entriesOf,
   isZipSymlinkEntry,
   MAX_ATTACHMENT_COMPRESSION_RATIO,
-  mergeFolderPref,
-  normalizeArchiveRelativeTarget,
-  parseMarkdownExport,
-  planUnifiedZipAssets,
-  remapPreferenceIds,
-  resolveImportedMarkdownTitleAndBody,
-  rewriteExternalMarkdownAssets,
-  shouldReportProgress,
   TextInflationBudget,
   type ArchiveEntry,
-} from '../src/archive/index.ts';
+} from '../src/archive/zip-security.ts';
+import { setNotesLocalRuntime } from '../src/local-runtime.ts';
+import { nodeNotesLocalRuntime } from '../src/local-runtime.node.ts';
 
 function memoryEntry(name: string, payload: Uint8Array, compressedSize = payload.byteLength): ArchiveEntry {
   return {
@@ -239,5 +255,73 @@ describe('archive/asset-rewrite pure helpers', () => {
     expect(shouldReportProgress(1, 500)).toBe(true);
     expect(shouldReportProgress(500, 500)).toBe(true);
     expect(shouldReportProgress(2, 500)).toBe(false);
+  });
+
+  it('supports optional skipping of vfs:// URI scans in collectArchiveReferencedAssets', () => {
+    const sampleNote: ExportNote = {
+      id: 'n1',
+      title: 'Note',
+      content_md: '![a](notes_assets/n1/a.png) ![v](vfs://file_123)',
+      tags: [],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+      is_favorite: false,
+      attachments: [],
+      props: { cover: 'vfs://file_456', thumb: 'notes_assets/n1/b.png' },
+      format: null,
+      resource_id: null,
+      relations: [],
+    };
+    const full = collectArchiveReferencedAssets([sampleNote], []);
+    expect([...full.noteAssetPaths].sort()).toEqual(['notes_assets/n1/a.png', 'notes_assets/n1/b.png']);
+    expect([...full.vfsImageUris].sort()).toEqual(['vfs://file_123', 'vfs://file_456']);
+
+    const notesOnly = collectArchiveReferencedAssets([sampleNote], [], { includeVfsUris: false });
+    expect([...notesOnly.noteAssetPaths].sort()).toEqual(['notes_assets/n1/a.png', 'notes_assets/n1/b.png']);
+    expect(notesOnly.vfsImageUris.size).toBe(0);
+  });
+});
+
+describe('archive/archive-io rollback cleanup boundary guard', () => {
+  it('prunes empty directories inside namespaceRoot without pruning sibling prefix directories', () => {
+    const tempBase = mkdtempSync(join(tmpdir(), 'notes-archive-io-'));
+    setNotesLocalRuntime(nodeNotesLocalRuntime);
+    try {
+      const targetRoot = join(tempBase, 'import_1');
+      const targetNested = join(targetRoot, 'nested');
+      const siblingRoot = join(tempBase, 'import_10');
+      const siblingSub = join(siblingRoot, 'sub');
+
+      mkdirSync(targetNested, { recursive: true });
+      mkdirSync(siblingSub, { recursive: true });
+
+      const targetFile = join(targetNested, 'a.png');
+      const siblingFile = join(siblingRoot, 'b.png');
+      const siblingNestedFile = join(siblingSub, 'c.png');
+      const traversalFile = `${targetRoot}${sep}..${sep}import_10${sep}d.png`;
+
+      writeFileSync(targetFile, 'a');
+      writeFileSync(siblingFile, 'b');
+      writeFileSync(siblingNestedFile, 'c');
+      writeFileSync(join(siblingRoot, 'd.png'), 'd');
+
+      cleanupRolledBackImportFiles(
+        [targetFile, siblingFile, siblingNestedFile, traversalFile],
+        `${targetRoot}${sep}`,
+      );
+
+      // Inside targetRoot: file unlinked and empty directories pruned cleanly.
+      expect(existsSync(targetFile)).toBe(false);
+      expect(existsSync(targetNested)).toBe(false);
+      expect(existsSync(targetRoot)).toBe(false);
+
+      // Outside targetRoot (sibling prefix `import_10`): directories must NEVER be pruned,
+      // even when they become empty after unlink.
+      expect(existsSync(siblingSub)).toBe(true);
+      expect(existsSync(siblingRoot)).toBe(true);
+    } finally {
+      setNotesLocalRuntime(null);
+      rmSync(tempBase, { recursive: true, force: true });
+    }
   });
 });

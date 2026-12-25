@@ -93,7 +93,7 @@ interface InflateStream {
 }
 
 /** JSZip `internalStream` (runtime API, missing from its typings) with a running byte count. */
-export function inflateBounded(file: JSZip.JSZipObject, limit: number, overflow: string): Promise<Uint8Array> {
+function inflateBounded(file: JSZip.JSZipObject, limit: number, overflow: string): Promise<Uint8Array> {
   const stream = (file as unknown as { internalStream(type: 'uint8array'): InflateStream }).internalStream('uint8array');
   return new Promise((resolve, reject) => {
     const chunks: Uint8Array[] = [];

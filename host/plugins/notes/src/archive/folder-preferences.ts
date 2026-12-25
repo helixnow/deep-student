@@ -6,12 +6,12 @@ import { sanitizeFilename } from '../../repository/export-common.ts';
 import { decodeJson } from '../../repository/json.ts';
 import { notesLog } from '../../repository/log.ts';
 
-export interface FolderEntry {
+interface FolderEntry {
   title: string;
   children: string[];
 }
 
-export function parsePreferenceFolders(
+function parsePreferenceFolders(
   preferences: Iterable<readonly [string, unknown]>,
 ): { folders: Map<string, FolderEntry>; rootChildren: string[] } {
   const entry = [...preferences]

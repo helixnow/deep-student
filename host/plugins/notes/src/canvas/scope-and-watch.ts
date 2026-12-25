@@ -16,7 +16,7 @@ import {
 } from '../../repository/scope-guard.ts';
 import { noteRevisionConflict, toolErrorText } from './args.ts';
 
-export interface CanvasStudyContextLike {
+interface CanvasStudyContextLike {
   readonly spaceId: string | null;
   readonly rootFolderId: string | null;
   readonly folderIds: readonly string[];
@@ -24,11 +24,11 @@ export interface CanvasStudyContextLike {
   readonly mountedResourceIds?: readonly string[];
 }
 
-export type CanvasStudyContextResolutionLike =
+type CanvasStudyContextResolutionLike =
   | { readonly kind: 'resolved'; readonly value: CanvasStudyContextLike }
   | { readonly kind: 'unavailable'; readonly reason: string };
 
-export interface CanvasExecutionContextCompat {
+interface CanvasExecutionContextCompat {
   readonly session_id?: string;
   readonly message_id?: string;
   readonly canvas_note_id?: string | null;
@@ -137,7 +137,7 @@ export function resolveCanvasTurnScope(conn: SqlExecutor, ctx: ExecutionContext)
   };
 }
 
-export function isNoteExcludedFromCanvas(
+function isNoteExcludedFromCanvas(
   scope: ResolvedCanvasTurnScope,
   placement: ScopedEntityPlacement,
 ): boolean {
@@ -146,7 +146,7 @@ export function isNoteExcludedFromCanvas(
   return false;
 }
 
-export function isNoteAllowedInCanvasScope(
+function isNoteAllowedInCanvasScope(
   scope: ResolvedCanvasTurnScope,
   noteId: string,
   placement: ScopedEntityPlacement,
@@ -290,7 +290,7 @@ function noteWatchNode(note: VfsNote): Record<string, unknown> {
   };
 }
 
-export function emitDstuWatch(ctx: ExecutionContext, event: Record<string, unknown>): void {
+function emitDstuWatch(ctx: ExecutionContext, event: Record<string, unknown>): void {
   const path = typeof event.path === 'string' ? event.path : '';
   try {
     if (ctx.host && typeof ctx.host.emit === 'function') {

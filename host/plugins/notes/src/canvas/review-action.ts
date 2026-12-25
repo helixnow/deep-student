@@ -23,7 +23,7 @@ import {
   type ResolvedCanvasTurnScope,
 } from './scope-and-watch.ts';
 
-export interface NormalizedReviewFindingInput {
+interface NormalizedReviewFindingInput {
   readonly id: string;
   readonly severity: 'error' | 'warning' | 'suggestion';
   readonly blockId: string | null;
@@ -34,7 +34,7 @@ export interface NormalizedReviewFindingInput {
   readonly suggestedReplacement: string | null;
 }
 
-export interface IndexedMindmapNode {
+interface IndexedMindmapNode {
   readonly id: string;
   readonly text: string;
   readonly ancestry: readonly { readonly id: string; readonly text: string }[];
@@ -123,22 +123,13 @@ export function indexMindmapNodesForReview(rawContent: string): Map<string, Inde
   return index;
 }
 
-/**
- * Locates `quotedText` within `markdown`, optionally scoped to `section`.
- * When `quotedText` starts with `#`, falls back from section body to the full section slice
- * (including its heading line).
- */
-export function locateQuoteRangeInMarkdown(
+type MarkdownSectionOffsets = NonNullable<ReturnType<typeof resolveMarkdownSectionOffsets>>;
+
+function locateQuoteWithinSectionOffsets(
   markdown: string,
-  section: string | null,
+  offsets: MarkdownSectionOffsets,
   quotedText: string,
 ): { start: number; end: number } | null {
-  if (section === null) {
-    const idx = markdown.indexOf(quotedText);
-    return idx >= 0 ? { start: idx, end: idx + quotedText.length } : null;
-  }
-  const offsets = resolveMarkdownSectionOffsets(markdown, section);
-  if (offsets === null) return null;
   const bodySlice = markdown.slice(offsets.bodyStart, offsets.end);
   const bodyLocalIdx = bodySlice.indexOf(quotedText);
   if (bodyLocalIdx >= 0) {
@@ -156,6 +147,25 @@ export function locateQuoteRangeInMarkdown(
   return null;
 }
 
+/**
+ * Locates `quotedText` within `markdown`, optionally scoped to `section`.
+ * When `quotedText` starts with `#`, falls back from section body to the full section slice
+ * (including its heading line).
+ */
+export function locateQuoteRangeInMarkdown(
+  markdown: string,
+  section: string | null,
+  quotedText: string,
+): { start: number; end: number } | null {
+  if (section === null) {
+    const idx = markdown.indexOf(quotedText);
+    return idx >= 0 ? { start: idx, end: idx + quotedText.length } : null;
+  }
+  const offsets = resolveMarkdownSectionOffsets(markdown, section);
+  if (offsets === null) return null;
+  return locateQuoteWithinSectionOffsets(markdown, offsets, quotedText);
+}
+
 function reviewNote(
   conn: SqlExecutor,
   targetId: string,
@@ -170,10 +180,16 @@ function reviewNote(
   let appliedSuggestionCount = 0;
 
   const resolvedFindings = parsedFindings.map((finding) => {
-    const sectionMatched = finding.section === null
-      || resolveMarkdownSectionOffsets(body, finding.section) !== null;
+    const sectionOffsets = finding.section !== null
+      ? resolveMarkdownSectionOffsets(body, finding.section)
+      : null;
+    const sectionMatched = finding.section === null || sectionOffsets !== null;
     const matchRange = finding.quotedText !== null
-      ? locateQuoteRangeInMarkdown(body, finding.section, finding.quotedText)
+      ? (finding.section === null
+        ? locateQuoteRangeInMarkdown(body, null, finding.quotedText)
+        : (sectionOffsets !== null
+          ? locateQuoteWithinSectionOffsets(body, sectionOffsets, finding.quotedText)
+          : null))
       : null;
     const quoteOffset = matchRange !== null ? matchRange.start : -1;
     const anchorMatched = finding.quotedText !== null ? quoteOffset >= 0 : sectionMatched;
@@ -184,11 +200,9 @@ function reviewNote(
       && finding.quotedText !== null
       && finding.suggestedReplacement !== null
     ) {
-      const candidateRange = locateQuoteRangeInMarkdown(
-        candidateMarkdown,
-        finding.section,
-        finding.quotedText,
-      );
+      const candidateRange = appliedSuggestionCount === 0
+        ? matchRange
+        : locateQuoteRangeInMarkdown(candidateMarkdown, finding.section, finding.quotedText);
       if (candidateRange !== null) {
         candidateMarkdown = candidateMarkdown.slice(0, candidateRange.start)
           + finding.suggestedReplacement

@@ -3,7 +3,6 @@
 import { join, resolve, sep } from '../../../platform/util/path.ts';
 import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
 import { isRustWhitespace, rustTrim, truncateUtf8 } from '../../../platform/util/index.ts';
-import { noteFormatRepository } from './format.ts';
 
 export const SCHEMA_VERSION = 3;
 export const MAX_IMPORT_TEXT_BYTES = 64 * 1024 * 1024;
@@ -252,6 +251,37 @@ export function collectPropsVfsImageUris(props: unknown, uris: Set<string>): voi
   });
 }
 
+/** Collects referenced `notes_assets/...` paths (and optionally `vfs://` image URIs) across notes and revisions. */
+export function collectArchiveReferencedAssets(
+  notes: readonly ExportNote[],
+  revisions: readonly NoteRevision[],
+  options?: { readonly includeVfsUris?: boolean },
+): { noteAssetPaths: Set<string>; vfsImageUris: Set<string> } {
+  const includeVfsUris = options?.includeVfsUris ?? true;
+  const noteAssetPaths = new Set<string>();
+  const vfsImageUris = new Set<string>();
+  for (const note of notes) {
+    for (const path of extractNoteAssetPaths(note.content_md)) noteAssetPaths.add(path);
+    collectPropsAssets(note.props, noteAssetPaths);
+    if (includeVfsUris) {
+      for (const uri of extractVfsImageUris(note.content_md)) vfsImageUris.add(uri);
+      collectPropsVfsImageUris(note.props, vfsImageUris);
+    }
+  }
+  for (const revision of revisions) {
+    for (const path of extractNoteAssetPaths(revision.content_md)) noteAssetPaths.add(path);
+    collectPropsAssets(revision.props, noteAssetPaths);
+    if (includeVfsUris) {
+      for (const uri of extractVfsImageUris(revision.content_md)) vfsImageUris.add(uri);
+      collectPropsVfsImageUris(revision.props, vfsImageUris);
+    }
+    for (const ref of revision.asset_refs) {
+      if (ref.kind === 'notes_asset') noteAssetPaths.add(ref.value.replaceAll('\\', '/'));
+    }
+  }
+  return { noteAssetPaths, vfsImageUris };
+}
+
 export function remapAssetText(text: string, paths: ReadonlyMap<string, string>): string {
   const keys = [...paths.keys()].sort((a, b) => b.length - a.length);
   let result = '';
@@ -291,26 +321,4 @@ export function remapProps(props: unknown, paths: ReadonlyMap<string, string>): 
       .map(([key, value]) => [key, remapProps(value, paths)]));
   }
   return props;
-}
-
-export function validateDocumentFormat(noteId: string, content: string, format: NoteFormat | null): void {
-  let detected: NoteFormat;
-  try {
-    detected = noteFormatRepository.detect(noteId, content);
-  } catch (error) {
-    validation(message(error));
-  }
-  if (format === null) return;
-  try {
-    noteFormatRepository.ensureSupported(format);
-  } catch (error) {
-    validation(message(error));
-  }
-  if (format.content_format !== detected.content_format) {
-    validation('Document envelope does not match declared format');
-  }
-  if (noteFormatRepository.requiredCapabilities(detected).length > 0
-    && noteFormatRepository.requiredCapabilities(format).length === 0) {
-    validation('Document envelope lacks required columns capability');
-  }
 }

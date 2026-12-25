@@ -1,24 +1,19 @@
 // Pure archive asset path rewriting (Obsidian wikilink embeds, Markdown images,
 // HTML <img> tags outside code spans), ZIP asset planning, and document-archive
 // structural validation.
-import type { NoteFormat, NoteRevision } from '../../../../../contracts/ipc/generated/L10-notes.ts';
+import type { NoteFormat } from '../../../../../contracts/ipc/generated/L10-notes.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
 import {
-  collectPropsAssets,
-  collectPropsVfsImageUris,
-  extractNoteAssetPaths,
-  extractVfsImageUris,
   isUnsafeArchiveRelative,
   MAX_IMPORT_TEXT_BYTES,
   validation,
   type DocumentArchive,
-  type ExportNote,
   type Manifest,
 } from '../../repository/export-common.ts';
-import { deriveArchiveEntryFolderPath, isSkippedArchiveSystemEntry } from './markdown-archive.ts';
+import { deriveArchiveEntryFolderPath, isSkippedArchiveSystemEntry } from './markdown-import.ts';
 import type { ArchiveEntry } from './zip-security.ts';
 
-export const EXTERNAL_ASSET_EXTENSIONS = new Set([
+const EXTERNAL_ASSET_EXTENSIONS = new Set([
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'ico', 'tif', 'tiff',
   'pdf', 'mp3', 'wav', 'ogg', 'm4a', 'mp4', 'webm',
 ]);
@@ -32,7 +27,7 @@ function safeDecodeUri(raw: string): string {
   }
 }
 
-export function hasExternalAssetExtension(entryName: string): boolean {
+function hasExternalAssetExtension(entryName: string): boolean {
   const normalized = entryName.replaceAll('\\', '/');
   const slash = normalized.lastIndexOf('/');
   const base = slash >= 0 ? normalized.slice(slash + 1) : normalized;
@@ -41,7 +36,7 @@ export function hasExternalAssetExtension(entryName: string): boolean {
   return EXTERNAL_ASSET_EXTENSIONS.has(base.slice(dot + 1).toLowerCase());
 }
 
-export function sanitizeAssetPathSegment(segment: string): string {
+function sanitizeAssetPathSegment(segment: string): string {
   const cleaned = segment
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
     .replace(/[\\/:*?"<>|\s]+/g, '_')
@@ -109,7 +104,7 @@ export function buildExternalAssetIndex(entries: readonly ArchiveEntry[]): Exter
   return { byPath, byLowerPath, byBasenameLower };
 }
 
-export function resolveObsidianOrRelativeAsset(
+function resolveObsidianOrRelativeAsset(
   mdEntryName: string,
   rawTarget: string,
   index: ExternalAssetIndex,
@@ -212,7 +207,7 @@ export function computeMarkdownCodeSpans(markdown: string): Array<[number, numbe
   return [...spans, ...inlineSpans].sort((a, b) => a[0] - b[0]);
 }
 
-export function rewriteNonCodeSegments(markdown: string, transform: (segment: string) => string): string {
+function rewriteNonCodeSegments(markdown: string, transform: (segment: string) => string): string {
   const codeSpans = computeMarkdownCodeSpans(markdown);
   if (codeSpans.length === 0) return transform(markdown);
   let out = '';
@@ -385,31 +380,6 @@ export function planDocumentArchiveAssets(
   const pathMap = new Map<string, string>();
   for (const [key, value] of assets) pathMap.set(key, value.relative);
   return { assets, pathMap };
-}
-
-/** Collects referenced `notes_assets/...` paths (and optional `vfs://` image URIs) across notes and revisions. */
-export function collectArchiveReferencedAssets(
-  notes: readonly ExportNote[],
-  revisions: readonly NoteRevision[],
-): { noteAssetPaths: Set<string>; vfsImageUris: Set<string> } {
-  const noteAssetPaths = new Set<string>();
-  const vfsImageUris = new Set<string>();
-  for (const note of notes) {
-    for (const path of extractNoteAssetPaths(note.content_md)) noteAssetPaths.add(path);
-    collectPropsAssets(note.props, noteAssetPaths);
-    for (const uri of extractVfsImageUris(note.content_md)) vfsImageUris.add(uri);
-    collectPropsVfsImageUris(note.props, vfsImageUris);
-  }
-  for (const revision of revisions) {
-    for (const path of extractNoteAssetPaths(revision.content_md)) noteAssetPaths.add(path);
-    collectPropsAssets(revision.props, noteAssetPaths);
-    for (const uri of extractVfsImageUris(revision.content_md)) vfsImageUris.add(uri);
-    collectPropsVfsImageUris(revision.props, vfsImageUris);
-    for (const ref of revision.asset_refs) {
-      if (ref.kind === 'notes_asset') noteAssetPaths.add(ref.value.replaceAll('\\', '/'));
-    }
-  }
-  return { noteAssetPaths, vfsImageUris };
 }
 
 export function extractMarkdownFolderHints(entries: readonly ArchiveEntry[]): Map<string, string> {

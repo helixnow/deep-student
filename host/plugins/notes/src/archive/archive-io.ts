@@ -2,7 +2,7 @@
 // Keeping filesystem & ZIP I/O under `src/archive/` eliminates direct
 // `repository/ -> src/local-runtime.ts` reverse imports in archive repositories.
 import type JSZip from 'jszip';
-import { dirname, join, sep } from '../../../../platform/util/path.ts';
+import { dirname, join, resolve, sep } from '../../../../platform/util/path.ts';
 import {
   filesystem,
   isPathTraversal,
@@ -67,21 +67,28 @@ export async function writeEntryToDisk(diskPath: string, bytes: Uint8Array): Pro
   }
 }
 
+function isPathWithinRoot(candidate: string, normalizedRoot: string): boolean {
+  if (candidate === normalizedRoot) return true;
+  const rootPrefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`;
+  return candidate.startsWith(rootPrefix);
+}
+
 export function cleanupRolledBackImportFiles(
   writtenDiskPaths: readonly string[],
   namespaceRoot?: string,
 ): void {
   const runtime = notesLocalRuntime();
-  const pruneDirs = new Set<string>(namespaceRoot !== undefined ? [namespaceRoot] : []);
+  const normalizedRoot = namespaceRoot !== undefined ? resolve(namespaceRoot) : undefined;
+  const pruneDirs = new Set<string>(normalizedRoot !== undefined ? [normalizedRoot] : []);
   for (const diskPath of writtenDiskPaths) {
     try {
       runtime.unlink(diskPath);
     } catch (cleanupError) {
       notesLog.debugError('[notes] failed to remove rolled-back import attachment', cleanupError);
     }
-    if (namespaceRoot !== undefined) {
-      let cursor = dirname(diskPath);
-      while (cursor.startsWith(namespaceRoot) && cursor.length >= namespaceRoot.length) {
+    if (normalizedRoot !== undefined) {
+      let cursor = dirname(resolve(diskPath));
+      while (isPathWithinRoot(cursor, normalizedRoot)) {
         pruneDirs.add(cursor);
         const parent = dirname(cursor);
         if (parent === cursor) break;
