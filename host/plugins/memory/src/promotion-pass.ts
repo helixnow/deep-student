@@ -23,6 +23,7 @@ export interface PromotionReport {
 
 export interface PromotionPassHost {
   readonly namespaceKey?: string;
+  readonly signal?: AbortSignal;
   listRecentDailyLogs(days: number): DailyLogRecord[];
   getConfig(key: string): string | null;
   setConfig(key: string, value: string): void;
@@ -73,6 +74,7 @@ function writePersistedPromotionMs(host: PromotionPassHost, ms: number): void {
 /** Rust `run_promotion_throttled`: a failed pass rolls the timer back so the next write retries. */
 export async function runPromotionThrottled(host: PromotionPassHost, intervalMs: number,
   throttle: PromotionThrottle): Promise<PromotionReport | null> {
+  if (host.signal?.aborted) return null;
   const nowMs = host.nowMs();
   if (!throttle.hydrated && throttle.lastPromotionMs === 0) {
     throttle.lastPromotionMs = readPersistedPromotionMs(host);
@@ -84,6 +86,10 @@ export async function runPromotionThrottled(host: PromotionPassHost, intervalMs:
 
   try {
     const report = await runPromotionPass(host);
+    if (host.signal?.aborted) {
+      if (throttle.lastPromotionMs === nowMs) throttle.lastPromotionMs = last;
+      return null;
+    }
     writePersistedPromotionMs(host, nowMs);
     if (report.applied) {
       host.log.info(`[Evolution] Promotion pass applied: logs=${report.logs_scanned}, `
@@ -92,36 +98,54 @@ export async function runPromotionThrottled(host: PromotionPassHost, intervalMs:
     return report;
   } catch (error) {
     if (throttle.lastPromotionMs === nowMs) throttle.lastPromotionMs = last;
+    if (host.signal?.aborted) return null;
     host.log.warn(`[Evolution] Promotion pass failed (non-fatal): ${errorText(error)}`);
     return null;
   }
 }
 
-function promotionOptions(reason: string): ProfileUpdateOptions {
-  return { source: 'evolution', sessionId: null, reason, limitPolicy: 'enforce', isCancelled: () => false };
+function promotionOptions(reason: string, signal?: AbortSignal): ProfileUpdateOptions {
+  return {
+    source: 'evolution',
+    sessionId: null,
+    reason,
+    limitPolicy: 'enforce',
+    isCancelled: () => Boolean(signal?.aborted),
+  };
 }
 
 /** Rust `run_promotion_pass`. */
 export async function runPromotionPass(host: PromotionPassHost): Promise<PromotionReport> {
   const report: PromotionReport = { logs_scanned: 0, applied: false, new_version: null };
+  if (host.signal?.aborted) return report;
   const logs = host.listRecentDailyLogs(PROMOTION_SCAN_DAYS);
   report.logs_scanned = logs.length;
   if (logs.length === 0) {
     host.log.debug('[Evolution] Promotion: no recent daily logs; skip');
     return report;
   }
+  if (host.signal?.aborted) return report;
 
   const fpConfigKey = lastPromotionFingerprintKey(host);
   const fingerprint = promotionFingerprint(logs);
   const cachedFingerprint = host.getConfig(fpConfigKey);
   const currentProfile = host.loadProfile() ?? emptyProfile();
+  if (host.signal?.aborted) return report;
   if (currentProfile.last_promotion_fingerprint === fingerprint || cachedFingerprint === fingerprint) {
     // The profile marker commits with the profile CAS; replaying it upgrades a config-only marker
     // and repairs history interrupted after the profile commit.
-    host.applyProfilePromotionUpdate(emptyProfileUpdate(), fingerprint, promotionOptions('日志→画像晋升指纹恢复'));
+    host.applyProfilePromotionUpdate(
+      emptyProfileUpdate(),
+      fingerprint,
+      promotionOptions('日志→画像晋升指纹恢复', host.signal),
+    );
+    if (host.signal?.aborted) return report;
     if (cachedFingerprint !== fingerprint) {
       try { host.setConfig(fpConfigKey, fingerprint); }
-      catch (error) { host.log.warn(`[Evolution] Failed to repair promotion fingerprint cache: ${errorText(error)}`); }
+      catch (error) {
+        if (host.signal?.aborted) return report;
+        host.log.warn(`[Evolution] Failed to repair promotion fingerprint cache: ${errorText(error)}`);
+      }
     }
     host.log.debug('[Evolution] Promotion: logs unchanged since last pass; skip');
     return report;
@@ -130,19 +154,32 @@ export async function runPromotionPass(host: PromotionPassHost): Promise<Promoti
   const prompt = buildPromotionPrompt(logs, currentProfile);
   let assistantMessage: string;
   try {
-    assistantMessage = (await host.completion().callMemoryDecisionRawPrompt(prompt)).assistant_message;
+    const response = host.signal === undefined
+      ? await host.completion().callMemoryDecisionRawPrompt(prompt)
+      : await host.completion().callMemoryDecisionRawPrompt(prompt, host.signal);
+    assistantMessage = response.assistant_message;
   } catch (error) {
+    if (host.signal?.aborted) return report;
     throw new Error(`Promotion LLM call failed: ${errorText(error)}`, { cause: error });
   }
+  if (host.signal?.aborted) return report;
   const update = parsePromotionResponse(assistantMessage);
   if (isProfileUpdateEmpty(update)) host.log.debug('[Evolution] Promotion: LLM proposed no profile update');
 
+  if (host.signal?.aborted) return report;
   // Merged into the latest profile (CAS replay), not the snapshot used for the prompt.
-  const outcome = host.applyProfilePromotionUpdate(update, fingerprint,
-    promotionOptions(`日志→画像晋升：扫描近 ${PROMOTION_SCAN_DAYS} 天共 ${report.logs_scanned} 条日志`));
+  const outcome = host.applyProfilePromotionUpdate(
+    update,
+    fingerprint,
+    promotionOptions(`日志→画像晋升：扫描近 ${PROMOTION_SCAN_DAYS} 天共 ${report.logs_scanned} 条日志`, host.signal),
+  );
+  if (host.signal?.aborted) return report;
   // Persisted only after the profile commit so a failed write leaves the logs eligible for retry.
   try { host.setConfig(fpConfigKey, fingerprint); }
-  catch (error) { host.log.warn(`[Evolution] Failed to persist promotion fingerprint: ${errorText(error)}`); }
+  catch (error) {
+    if (host.signal?.aborted) return report;
+    host.log.warn(`[Evolution] Failed to persist promotion fingerprint: ${errorText(error)}`);
+  }
 
   report.applied = outcome.changed;
   report.new_version = outcome.changed ? outcome.profile.version : null;

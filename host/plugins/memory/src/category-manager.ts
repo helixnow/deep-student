@@ -127,6 +127,7 @@ export interface CategoryRefreshHost {
   readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
   readonly namespaceKey?: string;
+  readonly signal?: AbortSignal;
   getTree(): Record<string, unknown> | null;
   listShallow(folderPath: string, limit: number, offset: number): MemoryListItem[];
   findSystemFolderId?(): string | null;
@@ -143,24 +144,30 @@ interface FolderTreeNode {
 
 /** Rust `MemoryCategoryManager::refresh_all_categories`: seed categories plus every non-system folder path. */
 export async function refreshAllCategories(host: CategoryRefreshHost): Promise<void> {
+  if (host.signal?.aborted) return;
   const categories: Array<[string, string]> = SEED_CATEGORIES.map(([name, path]) => [name, path]);
   let tree: Record<string, unknown> | null = null;
   try {
     tree = host.getTree();
   } catch (error) {
+    if (host.signal?.aborted) return;
     host.log.debug(`[CategoryManager] Folder tree read failed, falling back to seed categories: ${errorText(error)}`);
   }
+  if (host.signal?.aborted) return;
   if (tree !== null) collectFolderCategories((tree as unknown as FolderTreeNode).children, '', categories);
 
   const seenPaths = new Set<string>();
   for (const [name, folderPath] of categories) {
+    if (host.signal?.aborted) return;
     if (seenPaths.has(folderPath)) continue;
     seenPaths.add(folderPath);
     try {
       await refreshCategory(host, name, folderPath);
     } catch (error) {
+      if (host.signal?.aborted) return;
       host.log.warn(`[CategoryManager] Failed to refresh category '${name}': ${errorText(error)}`);
     }
+    if (host.signal?.aborted) return;
   }
 }
 
@@ -178,8 +185,10 @@ function collectFolderCategories(children: readonly FolderTreeNode[], parentPath
 
 /** Rust `refresh_category`: summarize up to 50 live members, or delete the summary of an empty category. */
 async function refreshCategory(host: CategoryRefreshHost, categoryName: string, folderPath: string): Promise<void> {
+  if (host.signal?.aborted) return;
   const memories = host.listShallow(folderPath, 50, 0)
     .filter(memory => !memory.title.startsWith('__') && !memory.isStale && !memory.isArchived);
+  if (host.signal?.aborted) return;
   const categoryKey = encodeCategoryKey(categoryName, folderPath);
   const title = categoryNoteTitle(categoryKey);
   const fpPrefix = host.namespaceKey
@@ -217,13 +226,16 @@ async function refreshCategory(host: CategoryRefreshHost, categoryName: string, 
 
   const contents: string[] = [];
   for (const memory of memories) {
+    if (host.signal?.aborted) return;
     if (memory.memoryType === 'note') { contents.push(`[经验笔记] ${memory.title}`); continue; }
     if (memory.memoryType === 'study') { contents.push(`[学习记忆] ${memory.title}`); continue; }
     const content = getNoteContent(host.deps, host.db, memory.id);
     contents.push(content === '' ? memory.title : content);
   }
 
+  if (host.signal?.aborted) return;
   const summary = await generateCategorySummary(host, categoryName, contents);
+  if (host.signal?.aborted) return;
   if (summary.trim() === '') {
     host.log.warn(`[CategoryManager] LLM returned empty summary for category '${categoryName}'; skipping write`);
     return;
@@ -233,6 +245,7 @@ async function refreshCategory(host: CategoryRefreshHost, categoryName: string, 
     const updated = updateNote(host.deps, host.db, existing.id, { content: summary, tags });
     try { markDisabled(host.deps, host.db, updated.resourceId, 'system category note'); }
     catch (error) {
+      if (host.signal?.aborted) return;
       host.log.warn(`[CategoryManager] Failed to disable indexing for category note update: ${errorText(error)}`);
     }
     host.log.debug(`[CategoryManager] Updated category note: ${title}`);
@@ -240,6 +253,7 @@ async function refreshCategory(host: CategoryRefreshHost, categoryName: string, 
     const note = createNote(host.deps, host.db, { title, content: summary, tags }, systemFolderId);
     try { markDisabled(host.deps, host.db, note.resourceId, 'system category note'); }
     catch (error) {
+      if (host.signal?.aborted) return;
       host.log.warn(`[CategoryManager] Failed to disable indexing for category note: ${errorText(error)}`);
     }
     host.log.debug(`[CategoryManager] Created category note: ${title}`);
@@ -272,10 +286,11 @@ ${factsList}
     return (await callMemoryDecisionRawPromptWithOpts(
       host.completion(),
       prompt,
-      undefined,
+      host.signal,
       { forceJson: false, disableThinking: true },
     )).assistant_message;
   } catch (error) {
+    if (host.signal?.aborted) throw error;
     throw new Error(`Category summary LLM call failed: ${errorText(error)}`, { cause: error });
   }
 }

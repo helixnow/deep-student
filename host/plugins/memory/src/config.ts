@@ -46,11 +46,14 @@ export class MemoryConfig {
   readonly _database: () => SqlExecutor;
   readonly _deps: () => MemoryVfsDependencies;
   readonly _warn: (message: string) => void;
+  private readonly repairedRoots: Set<string>;
   constructor(database: () => SqlExecutor, dependencies: () => MemoryVfsDependencies,
-    warn: (message: string) => void = () => undefined) {
+    warn: (message: string) => void = () => undefined,
+    repairedRoots: Set<string> = new Set()) {
     this._database = database;
     this._deps = dependencies;
     this._warn = warn;
+    this.repairedRoots = repairedRoots;
   }
   get(key: string): string | null { return getConfigValue(this._database(), key); }
   set(key: string, value: string): void { setConfigValue(this._database(), key, value); }
@@ -71,11 +74,11 @@ export class MemoryConfig {
   }
   setRootFolderId(folderId: string): void { this.set(CONFIG_KEYS.rootFolderId, folderId); }
   /** Rust `MemoryConfig::get_or_create_root_folder` (J8a synced-root claim included). */
-  getOrCreateRootFolder(): string {
-    const db = this._database();
-    const configured = this.getRootFolderId();
+  getOrCreateRootFolder(conn?: SqlExecutor): string {
+    const db = conn ?? this._database();
+    const configured = getConfigValue(db, CONFIG_KEYS.rootFolderId);
     if (configured !== null && folderExists(db, configured)) {
-      this.repairNestedRootDuplicatesOnce(configured);
+      this.repairNestedRootDuplicatesOnce(configured, db);
       return configured;
     }
     if (configured !== null) {
@@ -83,23 +86,21 @@ export class MemoryConfig {
     }
     const synced = findSyncedMemoryRoot(db, this._warn);
     if (synced !== null) {
-      this.setRootFolderId(synced);
-      this.repairNestedRootDuplicatesOnce(synced);
+      setConfigValue(db, CONFIG_KEYS.rootFolderId, synced);
+      this.repairNestedRootDuplicatesOnce(synced, db);
       return synced;
     }
     const folder = createFolder(this._deps(), db, DEFAULT_FOLDER_TITLE, null);
-    this.setRootFolderId(folder.id);
+    setConfigValue(db, CONFIG_KEYS.rootFolderId, folder.id);
     return folder.id;
   }
 
-  private readonly repairedRoots = new Set<string>();
-
   /** Rust `repair_nested_root_duplicates_once`: process-wide once per root. */
-  private repairNestedRootDuplicatesOnce(rootId: string): void {
+  private repairNestedRootDuplicatesOnce(rootId: string, conn?: SqlExecutor): void {
     if (this.repairedRoots.has(rootId)) return;
     this.repairedRoots.add(rootId);
     try {
-      this.repairNestedRootDuplicates(rootId);
+      this.repairNestedRootDuplicates(rootId, conn);
     } catch (error) {
       // Rust logs a warning and retries on the next process start.
       this._warn(`[Memory] Nested root repair failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -107,8 +108,8 @@ export class MemoryConfig {
   }
 
   /** Rust `repair_nested_root_duplicates`: merge `记忆/记忆/...` back into the root. */
-  repairNestedRootDuplicates(rootId: string): number {
-    const db = this._database();
+  repairNestedRootDuplicates(rootId: string, conn?: SqlExecutor): number {
+    const db = conn ?? this._database();
     const root = getFolder(db, rootId);
     if (root === undefined) return 0;
     const rootTitle = root.title.trim();
@@ -119,19 +120,19 @@ export class MemoryConfig {
       const duplicate = listFoldersByParent(db, rootId)
         .find(folder => folder.title.trim() === rootTitle);
       if (duplicate === undefined) break;
-      this.mergeFolderInto(duplicate.id, rootId);
+      this.mergeFolderInto(duplicate.id, rootId, db);
       merged += 1;
     }
     return merged;
   }
 
   /** Rust `merge_folder_into_with_conn`. */
-  private mergeFolderInto(srcId: string, dstId: string): void {
-    const db = this._database();
+  private mergeFolderInto(srcId: string, dstId: string, conn?: SqlExecutor): void {
+    const db = conn ?? this._database();
     for (const child of listFoldersByParent(db, srcId)) {
       const existing = listFoldersByParent(db, dstId)
         .find(folder => folder.id !== srcId && folder.title === child.title);
-      if (existing !== undefined) this.mergeFolderInto(child.id, existing.id);
+      if (existing !== undefined) this.mergeFolderInto(child.id, existing.id, db);
       else moveFolder(this._deps(), db, child.id, dstId);
     }
     for (const item of listItemsByFolder(db, srcId)) {
