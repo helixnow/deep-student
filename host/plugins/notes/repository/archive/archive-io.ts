@@ -54,11 +54,20 @@ export async function openImportZip(
 
 export async function writeEntryToDisk(diskPath: string, bytes: Uint8Array): Promise<void> {
   const runtime = notesLocalRuntime();
+  let created = false;
   try {
     runtime.mkdirp(dirname(diskPath));
     runtime.writeBytes(diskPath, bytes, { exclusive: true });
+    created = true;
     await runtime.ensureAssetPersisted?.(diskPath);
   } catch (error) {
+    if (created) {
+      try {
+        runtime.unlink(diskPath);
+      } catch (cleanupError) {
+        notesLog.debugError('[notes] failed to unlink unpersisted import attachment', cleanupError);
+      }
+    }
     // The exclusive writer owns partial-file cleanup. A failed create may refer to an older file.
     filesystem(message(error));
   }

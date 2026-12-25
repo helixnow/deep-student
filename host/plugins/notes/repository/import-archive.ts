@@ -38,6 +38,7 @@ import {
 } from './archive/asset-rewrite.ts';
 import {
   extractLegacyPreferenceFolderHints,
+  hasNonEmptyFolderPref,
   mergeFolderPref,
   remapPreferenceIds,
 } from './archive/folder-preferences.ts';
@@ -339,6 +340,14 @@ async function importUnifiedZip(
     current_item: `准备导入 ${total} 条笔记（VFS 模式）...`, processed: 0, total,
   });
 
+  interface PreparedUnifiedNote {
+    parsed: ParsedMarkdown;
+    effectiveTitle: string;
+    content: string;
+    effectiveFolderPath: string | null;
+    parsedProps: ParsedMarkdown['props'] | undefined;
+  }
+
   let noteCount = 0;
   let skipped = 0;
   let overwritten = 0;
@@ -346,61 +355,147 @@ async function importUnifiedZip(
   let attachmentCount = 0;
   const folderPaths = new Map<string, string | null>();
   const writtenDiskPaths: string[] = [];
+  const namespaceRoot = join(options.baseDir, 'notes_assets', ...assetNamespace.split('/'));
 
-  options.conn.exec('SAVEPOINT import_unified_zip');
-  try {
-    const folderEnsurer = createVfsFolderEnsurer(options.conn);
-    ensureManifestFolders(folderEnsurer, manifest);
+  // Phase 1: Complete all async archive reads, rewrites, attachment budget validation,
+  // and durable file writes BEFORE opening a SQLite transaction so no transaction is
+  // ever held open across `await`.
+  const preparedNotes: PreparedUnifiedNote[] = [];
+  for (const entry of markdown) {
+    let parsed = preParsedMarkdown.get(entry);
+    if (parsed === undefined) {
+      if (entry.size > MAX_IMPORT_TEXT_BYTES) {
+        notesLog.warn(`[notes] 跳过异常大笔记条目 ${entry.name}（声明 ${entry.size} 字节）`);
+        skipped += 1;
+        continue;
+      }
+      let text: string;
+      try {
+        text = decodeUtf8Lossy(await textBudget.read(entry, MAX_IMPORT_TEXT_BYTES, 'Markdown entry exceeds size limit'));
+      } catch (error) {
+        if (error instanceof NotesExporterError && error.kind === 'validation') throw error;
+        notesLog.warn(`[notes] 读取文件 ${entry.name} 失败: ${message(error)}`);
+        continue;
+      }
+      try {
+        parsed = parseMarkdownExport(text);
+      } catch (error) {
+        validation(message(error));
+      }
+    }
 
-    for (const entry of markdown) {
-      let parsed = preParsedMarkdown.get(entry);
-      if (parsed === undefined) {
-        if (entry.size > MAX_IMPORT_TEXT_BYTES) {
-          notesLog.warn(`[notes] 跳过异常大笔记条目 ${entry.name}（声明 ${entry.size} 字节）`);
-          skipped += 1;
-          continue;
-        }
-        let text: string;
+    const { title: effectiveTitle, body: bodyToMap } =
+      resolveImportedMarkdownTitleAndBody(entry.name, parsed, hasManifest);
+    const rewrittenExternal = rewriteExternalMarkdownAssets(
+      bodyToMap,
+      entry.name,
+      assetNamespace,
+      assetPaths,
+      externalAssetIndex,
+      mappedExternalEntries,
+      destByEntryName,
+    );
+    const content = remapAssetText(rewrittenExternal, assetPaths);
+    const effectiveFolderPath = parsed.folder_path
+      ?? deriveArchiveEntryFolderPath(entry.name, hasManifest);
+    const parsedProps = parsed.props !== undefined && Object.keys(parsed.props).length > 0
+      ? parsed.props
+      : undefined;
+    preparedNotes.push({
+      parsed,
+      effectiveTitle,
+      content,
+      effectiveFolderPath,
+      parsedProps,
+    });
+  }
+
+  const shouldStageAttachments = preparedNotes.some((item) => {
+    const existing = noteRepository.getNote(item.parsed.id, options.conn);
+    if (existing === null) return true;
+    if (options.conflictStrategy === 'skip') return false;
+    if (options.conflictStrategy === 'merge_keep_newer'
+      && isIncomingNotNewer(item.parsed.updated_at, existing.updatedAt)) {
+      return false;
+    }
+    return true;
+  });
+
+  if (shouldStageAttachments) {
+    const assetJobs: Array<{ entry: ArchiveEntry; destination: string; label: string; external: boolean }> = [];
+    for (const [entry, planned] of plannedAssets) {
+      assetJobs.push({ entry, destination: planned.destination, label: planned.label, external: false });
+    }
+    for (const [destRel, entry] of mappedExternalEntries) {
+      if (!plannedAssets.has(entry)) {
+        assetJobs.push({ entry, destination: destRel, label: entry.name, external: true });
+      }
+    }
+    const totalAssetOps = assetJobs.length;
+    report(options, {
+      stage: 'importing_attachments', progress: 0,
+      current_item: `准备导入 ${totalAssetOps} 个附件...`, processed: 0, total: totalAssetOps,
+    });
+    let processedAttachments = 0;
+    const writtenEntries = new Set<ArchiveEntry>();
+    const attachmentBudget = new AttachmentBudget(options.attachmentLimits);
+
+    try {
+      for (const job of assetJobs) {
+        if (job.external && writtenEntries.has(job.entry)) continue;
+        const diskPath = resolveImportAttachmentDiskPath(options.baseDir, job.destination);
+        if (diskPath === null) continue;
         try {
-          text = decodeUtf8Lossy(await textBudget.read(entry, MAX_IMPORT_TEXT_BYTES, 'Markdown entry exceeds size limit'));
+          await writeEntryToDisk(diskPath, await attachmentBudget.read(job.entry));
+          writtenDiskPaths.push(diskPath);
+          writtenEntries.add(job.entry);
+          attachmentCount += 1;
         } catch (error) {
-          if (error instanceof NotesExporterError && error.kind === 'validation') throw error;
-          notesLog.warn(`[notes] 读取文件 ${entry.name} 失败: ${message(error)}`);
-          continue;
+          if (error instanceof NotesExporterError && error.kind === 'filesystem') {
+            notesLog.warn(job.external
+              ? `[notes] failed to write external vault attachment: ${message(error)}`
+              : `[notes] failed to write import attachment: ${message(error)}`);
+            skipped += 1;
+          } else {
+            throw error;
+          }
         }
-        try {
-          parsed = parseMarkdownExport(text);
-        } catch (error) {
-          validation(message(error));
+        processedAttachments += 1;
+        if (shouldReportProgress(processedAttachments, totalAssetOps)) {
+          report(options, {
+            stage: 'importing_attachments',
+            progress: Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 50),
+            current_item: job.label, processed: processedAttachments, total: totalAssetOps,
+          });
         }
       }
+    } catch (error) {
+      cleanupRolledBackImportFiles(writtenDiskPaths, namespaceRoot);
+      throw error;
+    }
+  }
 
-      const { title: effectiveTitle, body: bodyToMap } =
-        resolveImportedMarkdownTitleAndBody(entry.name, parsed, hasManifest);
-      const rewrittenExternal = rewriteExternalMarkdownAssets(
-        bodyToMap,
-        entry.name,
-        assetNamespace,
-        assetPaths,
-        externalAssetIndex,
-        mappedExternalEntries,
-        destByEntryName,
-      );
-      const content = remapAssetText(rewrittenExternal, assetPaths);
-      const effectiveFolderPath = parsed.folder_path
-        ?? deriveArchiveEntryFolderPath(entry.name, hasManifest);
+  // Phase 2: Synchronous SQLite SAVEPOINT commit — zero `await` inside the transaction.
+  const noteProgressBase = shouldStageAttachments ? 50 : 0;
+  const noteProgressSpan = 95 - noteProgressBase;
+  let savepointOpened = false;
+  try {
+    options.conn.exec('SAVEPOINT import_unified_zip');
+    savepointOpened = true;
+    const folderEnsurer = createVfsFolderEnsurer(options.conn);
+
+    for (const item of preparedNotes) {
+      const { parsed, effectiveTitle, content, effectiveFolderPath, parsedProps } = item;
 
       processed += 1;
       if (shouldReportProgress(processed, total)) {
         report(options, {
-          stage: 'importing_notes', progress: Math.floor((processed / Math.max(total, 1)) * 50),
+          stage: 'importing_notes',
+          progress: noteProgressBase + Math.floor((processed / Math.max(total, 1)) * noteProgressSpan),
           current_item: effectiveTitle, processed, total,
         });
       }
       const existing = noteRepository.getNote(parsed.id, options.conn);
-      const parsedProps = parsed.props !== undefined && Object.keys(parsed.props).length > 0
-        ? parsed.props
-        : undefined;
       let finalId: string;
       let favoriteSync: boolean | null = null;
       if (existing !== null) {
@@ -469,64 +564,26 @@ async function importUnifiedZip(
     }
 
     if (noteCount > 0) {
-      const assetJobs: Array<{ entry: ArchiveEntry; destination: string; label: string; external: boolean }> = [];
-      for (const [entry, planned] of plannedAssets) {
-        assetJobs.push({ entry, destination: planned.destination, label: planned.label, external: false });
-      }
-      for (const [destRel, entry] of mappedExternalEntries) {
-        if (!plannedAssets.has(entry)) {
-          assetJobs.push({ entry, destination: destRel, label: entry.name, external: true });
-        }
-      }
-      const totalAssetOps = assetJobs.length;
-      report(options, {
-        stage: 'importing_attachments', progress: 50,
-        current_item: `准备导入 ${totalAssetOps} 个附件...`, processed: 0, total: totalAssetOps,
-      });
-      let processedAttachments = 0;
-      const writtenEntries = new Set<ArchiveEntry>();
-      const attachmentBudget = new AttachmentBudget(options.attachmentLimits);
-
-      for (const job of assetJobs) {
-        if (job.external && writtenEntries.has(job.entry)) continue;
-        const diskPath = resolveImportAttachmentDiskPath(options.baseDir, job.destination);
-        if (diskPath === null) continue;
-        try {
-          await writeEntryToDisk(diskPath, await attachmentBudget.read(job.entry));
-          writtenDiskPaths.push(diskPath);
-          writtenEntries.add(job.entry);
-          attachmentCount += 1;
-        } catch (error) {
-          if (error instanceof NotesExporterError && error.kind === 'filesystem') {
-            notesLog.warn(job.external
-              ? `[notes] failed to write external vault attachment: ${message(error)}`
-              : `[notes] failed to write import attachment: ${message(error)}`);
-            skipped += 1;
-          } else {
-            throw error;
-          }
-        }
-        processedAttachments += 1;
-        if (shouldReportProgress(processedAttachments, totalAssetOps)) {
-          report(options, {
-            stage: 'importing_attachments',
-            progress: 50 + Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 40),
-            current_item: job.label, processed: processedAttachments, total: totalAssetOps,
-          });
-        }
-      }
+      ensureManifestFolders(folderEnsurer, manifest);
     }
 
     options.conn.exec('RELEASE import_unified_zip');
+    savepointOpened = false;
   } catch (error) {
-    try {
-      options.conn.exec('ROLLBACK TO import_unified_zip; RELEASE import_unified_zip');
-    } catch (rollbackError) {
-      notesLog.warnError('[notes] import_unified_zip rollback failed', rollbackError);
+    if (savepointOpened) {
+      try {
+        options.conn.exec('ROLLBACK TO import_unified_zip; RELEASE import_unified_zip');
+      } catch (rollbackError) {
+        notesLog.warnError('[notes] import_unified_zip rollback failed', rollbackError);
+      }
     }
-    const namespaceRoot = join(options.baseDir, 'notes_assets', ...assetNamespace.split('/'));
     cleanupRolledBackImportFiles(writtenDiskPaths, namespaceRoot);
     throw error;
+  }
+
+  if (noteCount === 0 && writtenDiskPaths.length > 0) {
+    cleanupRolledBackImportFiles(writtenDiskPaths, namespaceRoot);
+    attachmentCount = 0;
   }
 
   if (noteCount > 0) {
@@ -786,8 +843,9 @@ async function importDocumentArchive(
   const folderEnsurer = createVfsFolderEnsurer(conn);
   const shouldCopyAssets = plan.some(item => item.position < noteCount && !item.skipped
     && (item.target_id || options.conflictStrategy !== 'skip' || !noteRepository.getNote(item.source_id, conn)));
-  if (shouldCopyAssets) await prepareDocumentAssets(options.baseDir, namespace, assets, options.attachmentLimits);
-  ensureManifestFolders(folderEnsurer, manifest);
+  if (shouldCopyAssets) {
+    await prepareDocumentAssets(options.baseDir, namespace, assets, options.attachmentLimits);
+  }
 
   function writeNote(note: ExportNote, position: number): void {
     const existing = noteRepository.getNote(note.id, conn);
@@ -941,12 +999,45 @@ async function importDocumentArchive(
     ...(issues.length ? { diagnostics: issues } : {}),
   };
   for (const issue of issues) notesLog.warn(`[notes] Archive item isolated: ${JSON.stringify(issue)}`);
-  for (const [key, value] of preferences) {
-    const fullKey = key.startsWith('notes.pref.') ? key : `notes.pref.${key}`;
-    try {
-      options.settings.save(fullKey, JSON.stringify(remapPreferenceIds(value, imported)));
-    } catch (error) {
-      notesLog.warn(`[notes] Document import committed; preferences could not be restored: ${message(error)}`);
+  if (imported.size === 0 && shouldCopyAssets && assets.size > 0) {
+    const stagedDiskPaths: string[] = [];
+    for (const { relative } of assets.values()) {
+      const diskPath = resolveImportAttachmentDiskPath(options.baseDir, relative);
+      if (diskPath !== null) stagedDiskPaths.push(diskPath);
+    }
+    cleanupRolledBackImportFiles(stagedDiskPaths, join(options.baseDir, namespace));
+  }
+  if (imported.size > 0) {
+    noteRevisionRepository.transaction(conn, () => {
+      ensureManifestFolders(createVfsFolderEnsurer(conn), manifest);
+    });
+    for (const [key, value] of preferences) {
+      const fullKey = key.startsWith('notes.pref.') ? key : `notes.pref.${key}`;
+      try {
+        if (fullKey === 'notes.pref.notes_folders') {
+          const existingFoldersRaw = options.settings.get(fullKey);
+          if (!hasNonEmptyFolderPref(existingFoldersRaw) && summary.skipped_count === 0) {
+            options.settings.save(fullKey, JSON.stringify(remapPreferenceIds(value, imported)));
+          } else {
+            const valueHints = extractLegacyPreferenceFolderHints([[key, value]]);
+            const importedFolderPaths = new Map<string, string | null>();
+            for (const [sourceId, targetId] of imported) {
+              importedFolderPaths.set(
+                targetId,
+                valueHints.get(sourceId) ?? mdFolderHints.get(sourceId) ?? null,
+              );
+            }
+            options.settings.save(
+              fullKey,
+              JSON.stringify(mergeFolderPref(existingFoldersRaw, importedFolderPaths)),
+            );
+          }
+        } else {
+          options.settings.save(fullKey, JSON.stringify(remapPreferenceIds(value, imported)));
+        }
+      } catch (error) {
+        notesLog.warn(`[notes] Document import committed; preferences could not be restored: ${message(error)}`);
+      }
     }
   }
   report(options, {

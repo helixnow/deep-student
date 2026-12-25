@@ -80,6 +80,24 @@ export function extractLegacyPreferenceFolderHints(
   return walkPreferenceFolders(preferences, null).notePaths;
 }
 
+export function hasNonEmptyFolderPref(existingRaw: string | null | undefined): boolean {
+  if (typeof existingRaw !== 'string' || rustTrim(existingRaw).length === 0) return false;
+  try {
+    const parsed = decodeJson(existingRaw);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const obj = parsed as Record<string, unknown>;
+    const rawFolders = obj.folders;
+    if (rawFolders !== null && typeof rawFolders === 'object' && !Array.isArray(rawFolders)
+      && Object.keys(rawFolders as Record<string, unknown>).length > 0) {
+      return true;
+    }
+    return Array.isArray(obj.rootChildren) && obj.rootChildren.length > 0;
+  } catch (error) {
+    notesLog.debugError('[notes] ignoring malformed existing notes_folders preference during check', error);
+    return false;
+  }
+}
+
 export function mergeFolderPref(
   existingRaw: string | null | undefined,
   noteFolderMap: ReadonlyMap<string, string | null>,
