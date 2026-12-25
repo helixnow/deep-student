@@ -4,6 +4,7 @@ import { delay } from './delay.ts';
 const randomInt = (min: number, max: number): number => createWebCrypto().randomInt(min, max);
 import type { ApiConfig, LLMManager, LlmProviderRequests, Model2EventCollector, UnifiedModel2StreamInput } from '../api.ts';
 import type { LlmCodexAuthService, StreamEvent } from '../../llm-providers/api.ts';
+import { getProviderSpec, type TransportHeaderPolicy } from '../../llm-providers/portable.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import { SseEventBuffer } from '../../../platform/util/portable.ts';
 import { utf8ByteLength } from '../../../platform/util/portable.ts';
@@ -31,18 +32,37 @@ function retryProgress(input: UnifiedModel2StreamInput, count: number, maximum: 
     messageId: input.messageId, retryAttempt: count, retryMax: maximum, timestamp: Date.now(),
     ...(scope[1] === null ? {} : { streamGeneration: scope[1] }) }, null);
 }
+interface TransportHeaderProfile {
+  readonly acceptHeaders: boolean;
+  readonly browserIdentityHeaders: boolean;
+  readonly syntheticOriginReferer: boolean;
+}
+
+const TRANSPORT_HEADER_PROFILES: Readonly<Record<TransportHeaderPolicy, TransportHeaderProfile>> = {
+  minimal: { acceptHeaders: false, browserIdentityHeaders: false, syntheticOriginReferer: false },
+  api_client: { acceptHeaders: true, browserIdentityHeaders: false, syntheticOriginReferer: false },
+  browser_compat: { acceptHeaders: true, browserIdentityHeaders: true, syntheticOriginReferer: true },
+};
+
+function resolveTransportHeaderPolicy(prepared: Model2Prepared): TransportHeaderPolicy {
+  if (prepared.request.codex) return getProviderSpec('openai_codex')?.transportHeaderPolicy ?? 'minimal';
+  if (prepared.request.opencodeGo) return getProviderSpec('opencode_go')?.transportHeaderPolicy ?? 'api_client';
+  return 'browser_compat';
+}
+
 function headers(prepared: Model2Prepared, config: ApiConfig): Headers {
+  const profile = TRANSPORT_HEADER_PROFILES[resolveTransportHeaderPolicy(prepared)];
   const result = new Headers();
-  if (!prepared.request.codex) {
+  if (profile.acceptHeaders) {
     result.set('Accept', 'text/event-stream, application/json, text/plain, */*');
     result.set('Accept-Encoding', 'identity');
-    if (!prepared.request.opencodeGo) {
-      result.set('Accept-Language', 'zh-CN,zh;q=0.9,en;q=0.8');
-      result.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36');
-    }
+  }
+  if (profile.browserIdentityHeaders) {
+    result.set('Accept-Language', 'zh-CN,zh;q=0.9,en;q=0.8');
+    result.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36');
   }
   for (const [name, value] of prepared.request.headers) result.set(name, value);
-  if (!prepared.request.codex && !prepared.request.opencodeGo) {
+  if (profile.syntheticOriginReferer) {
     let url: URL | null;
     try { url = new URL(config.baseUrl); } catch { url = null; }
     if (url && ['http:', 'https:'].includes(url.protocol) && url.hostname) {

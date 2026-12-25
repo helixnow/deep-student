@@ -5,9 +5,36 @@
  * Rust 侧注册表缺失或解析失败时整体回退为空表（所有查询按"未登记"处理）；
  * 这里的数据模块编译期就固定，行为与解析成功一致。
  */
-import { safeParseUrl } from '../../llm-providers/api.ts';
+import {
+  PROVIDER_SPECS,
+  deepseekModelSupportsOpenaiResponses,
+  doubaoModelSupportsOpenaiResponses,
+  isArkHost as isOfficialArkHost,
+  isDashScopeHost as isOfficialDashScopeHost,
+  isMimoHost as isOfficialMimoHost,
+  isMoonshotHost as isOfficialMoonshotHost,
+  matchProviderSpecByHost,
+  matchesProviderOfficialHost,
+  mistralModelSupportsOpenaiResponses,
+  qwenModelSupportsOpenaiResponses,
+  rewriteOfficialBaseUrlForProtocol,
+  safeParseUrl,
+  type ProviderSpec,
+  type ProviderVendorId,
+} from '../../llm-providers/portable.ts';
 import { PROVIDER_PROTOCOL_REGISTRY_DOCUMENT } from './data/provider_protocol_registry.ts';
 import type { ModelProfile, VendorConfig } from '../api.ts';
+
+export {
+  deepseekModelSupportsOpenaiResponses,
+  doubaoModelSupportsOpenaiResponses,
+  isOfficialArkHost,
+  isOfficialDashScopeHost,
+  isOfficialMimoHost,
+  isOfficialMoonshotHost,
+  mistralModelSupportsOpenaiResponses,
+  qwenModelSupportsOpenaiResponses,
+};
 
 export const AUTH_MODE_NONE = 'none';
 export const AUTH_MODE_OPENAI_CODEX_OAUTH = 'openai_codex_oauth';
@@ -64,32 +91,6 @@ export function baseUrlHost(baseUrl: string): string {
   return parsed !== null ? parsed.hostname.toLowerCase() : '';
 }
 
-function modelLeafSegment(model: string): string {
-  const normalized = model.trim().toLowerCase();
-  return normalized.split('/').pop() ?? '';
-}
-
-export function isOfficialArkHost(host: string): boolean {
-  return host.startsWith('ark.') && (host.endsWith('.volces.com') || host.endsWith('.bytepluses.com'));
-}
-
-export function isOfficialDashScopeHost(host: string): boolean {
-  return host === 'dashscope.aliyuncs.com'
-    || host === 'dashscope-intl.aliyuncs.com'
-    || host === 'dashscope-us.aliyuncs.com'
-    || host.endsWith('.maas.aliyuncs.com')
-    || host === 'qianwenaiapi.com'
-    || host.endsWith('.qianwenaiapi.com');
-}
-
-export function isOfficialMimoHost(host: string): boolean {
-  return host === 'api.xiaomimimo.com' || host.endsWith('.xiaomimimo.com');
-}
-
-export function isOfficialMoonshotHost(host: string): boolean {
-  return host === 'api.moonshot.cn' || host === 'api.moonshot.ai' || host === 'api.kimi.com';
-}
-
 /** Whether `baseUrl` points at an official host registered for `providerType`. */
 export function isOfficialHostForProvider(
   providerType: string | null | undefined,
@@ -104,11 +105,7 @@ export function isOfficialHostForProvider(
   const host = baseUrlHost(baseUrl);
   if (host === '') return false;
   if (record?.official_hosts?.includes(host)) return true;
-  if (normalizedProvider === 'doubao' && isOfficialArkHost(host)) return true;
-  if (normalizedProvider === 'qwen' && isOfficialDashScopeHost(host)) return true;
-  if (normalizedProvider === 'mimo' && isOfficialMimoHost(host)) return true;
-  if (normalizedProvider === 'moonshot' && isOfficialMoonshotHost(host)) return true;
-  return false;
+  return record !== null && matchesProviderOfficialHost(record.provider_type, host);
 }
 
 export function isAnyOfficialProviderHost(baseUrl: string): boolean {
@@ -122,7 +119,7 @@ export function resolvesToOfficialOpenai(providerType: string | null | undefined
   const normalizedProvider = normalizeProviderValue(providerType);
   const normalizedBaseUrl = normalizeBaseUrlForRegistry(baseUrl);
   if (normalizedProvider === 'openai' && normalizedBaseUrl === '') return true;
-  return baseUrlHost(baseUrl) === 'api.openai.com';
+  return matchesProviderOfficialHost('openai', baseUrlHost(baseUrl));
 }
 
 export function providerSupportsOpenaiResponses(
@@ -176,11 +173,9 @@ export function resolvePreferredProtocolForProvider(
   if (resolvesToOfficialOpenai(providerType, baseUrl) && allowed.includes('openai_responses')) {
     return 'openai_responses';
   }
-  if (host === 'api.anthropic.com' && allowed.includes('anthropic_messages')) {
-    return 'anthropic_messages';
-  }
-  if (host === 'generativelanguage.googleapis.com' && allowed.includes('google_generate_content')) {
-    return 'google_generate_content';
+  const hostNativeProtocol = matchProviderSpecByHost(host)?.nativeProtocol;
+  if (hostNativeProtocol !== undefined && allowed.includes(hostNativeProtocol)) {
+    return hostNativeProtocol;
   }
 
   if (record !== null) {
@@ -205,63 +200,6 @@ export function resolvePreferredProtocolForProvider(
   return allowed.find((protocol) => protocol === 'openai_chat_completions') ?? allowed[0] ?? 'openai_chat_completions';
 }
 
-export function deepseekModelSupportsOpenaiResponses(model: string): boolean {
-  const normalized = model.trim().toLowerCase();
-  if (normalized === '') return true;
-  return (
-    normalized.includes('deepseek-v4-flash') ||
-    normalized.includes('deepseek-flash') ||
-    normalized.includes('deepseek-v4-pro') ||
-    normalized === 'deepseek-chat' ||
-    normalized === 'deepseek-reasoner'
-  );
-}
-
-/**
- * Volcengine Ark / Doubao Responses model gate:
- * true for Seed 1.6+, 1.8, 2.x, rolling evolving, ep-* endpoints, and date suffix >= 250615;
- * false for legacy doubao-1-5*, doubao-pro*, doubao-lite*, and dates < 250615.
- */
-export function doubaoModelSupportsOpenaiResponses(model: string): boolean {
-  const seg = modelLeafSegment(model);
-  if (seg === '') return true;
-  if (/^doubao-(?:1[.-]5|pro|lite)(?:$|[._-])/.test(seg)) return false;
-  if (seg.startsWith('ep-')) return true;
-  if (/^doubao-seed-(?:1[.-][6-9]|[2-9]|evolving)(?:$|[._-])/.test(seg)) return true;
-  const dateMatches = [...seg.matchAll(/(?:^|[-_.])(\d{6})(?=$|[-_.])/g)];
-  if (dateMatches.length > 0) {
-    const lastDate = Number(dateMatches[dateMatches.length - 1]![1]);
-    return lastDate >= 250615;
-  }
-  return false;
-}
-
-/**
- * Alibaba DashScope / Qwen Responses model gate:
- * true for qwen3.5–3.9 / qwen4+ / qwen-plus / qwen-max / qwen-turbo / qwen3-max / qwen3-coder;
- * false for audio, ASR, TTS, QwQ, VL, Omni, embed, rerank, CosyVoice, and Wanx models.
- */
-export function qwenModelSupportsOpenaiResponses(model: string): boolean {
-  const seg = modelLeafSegment(model);
-  if (seg === '') return true;
-  if (
-    seg.startsWith('qwq')
-    || seg.startsWith('cosyvoice')
-    || seg.startsWith('wanx')
-    || /(?:^|[-_.])(?:qwq|audio|asr|tts|vl|omni|embed(?:ding)?|rerank(?:er)?|cosyvoice|wanx)(?:$|[-_.0-9])/.test(seg)
-  ) {
-    return false;
-  }
-  return /^qwen(?:3[.-][5-9]|-?[4-9]|3-max|3-coder|-plus|-max|-turbo)(?:$|[._-])/.test(seg);
-}
-
-/** Mistral Responses model gate: route legacy Magistral reasoning models to Chat Completions. */
-export function mistralModelSupportsOpenaiResponses(model: string): boolean {
-  const seg = modelLeafSegment(model);
-  if (seg === '') return true;
-  return !seg.startsWith('magistral');
-}
-
 export function configClaimsDeepseekProvider(config: { providerType: string | null; providerScope?: string | null }): boolean {
   return (
     normalizeProviderValue(config.providerType) === 'deepseek' ||
@@ -269,37 +207,32 @@ export function configClaimsDeepseekProvider(config: { providerType: string | nu
   );
 }
 
-export function isOfficialDeepseekConfig(config: { baseUrl: string; providerType: string | null; providerScope?: string | null }): boolean {
+export function isOfficialProviderConfig(
+  providerId: ProviderVendorId,
+  config: { baseUrl: string; providerType: string | null; providerScope?: string | null },
+): boolean {
   const normalizedBaseUrl = normalizeBaseUrlForRegistry(config.baseUrl);
-  if (normalizedBaseUrl === '') return configClaimsDeepseekProvider(config);
-  return baseUrlHost(config.baseUrl) === 'api.deepseek.com';
+  if (normalizedBaseUrl === '') {
+    return normalizeProviderValue(config.providerType) === providerId
+      || normalizeProviderValue(config.providerScope) === providerId;
+  }
+  return matchesProviderOfficialHost(providerId, baseUrlHost(config.baseUrl));
+}
+
+export function isOfficialDeepseekConfig(config: { baseUrl: string; providerType: string | null; providerScope?: string | null }): boolean {
+  return isOfficialProviderConfig('deepseek', config);
 }
 
 export function isOfficialDoubaoConfig(config: { baseUrl: string; providerType: string | null; providerScope?: string | null }): boolean {
-  const normalizedBaseUrl = normalizeBaseUrlForRegistry(config.baseUrl);
-  if (normalizedBaseUrl === '') {
-    return normalizeProviderValue(config.providerType) === 'doubao'
-      || normalizeProviderValue(config.providerScope) === 'doubao';
-  }
-  return isOfficialArkHost(baseUrlHost(config.baseUrl));
+  return isOfficialProviderConfig('doubao', config);
 }
 
 export function isOfficialQwenConfig(config: { baseUrl: string; providerType: string | null; providerScope?: string | null }): boolean {
-  const normalizedBaseUrl = normalizeBaseUrlForRegistry(config.baseUrl);
-  if (normalizedBaseUrl === '') {
-    return normalizeProviderValue(config.providerType) === 'qwen'
-      || normalizeProviderValue(config.providerScope) === 'qwen';
-  }
-  return isOfficialDashScopeHost(baseUrlHost(config.baseUrl));
+  return isOfficialProviderConfig('qwen', config);
 }
 
 export function isOfficialMistralConfig(config: { baseUrl: string; providerType: string | null; providerScope?: string | null }): boolean {
-  const normalizedBaseUrl = normalizeBaseUrlForRegistry(config.baseUrl);
-  if (normalizedBaseUrl === '') {
-    return normalizeProviderValue(config.providerType) === 'mistral'
-      || normalizeProviderValue(config.providerScope) === 'mistral';
-  }
-  return baseUrlHost(config.baseUrl) === 'api.mistral.ai';
+  return isOfficialProviderConfig('mistral', config);
 }
 
 /**
@@ -311,79 +244,7 @@ export function rewriteVendorBaseUrlForProtocol(
   baseUrl: string,
   protocol: string,
 ): string {
-  const parsed = safeParseUrl(baseUrl);
-  if (parsed === null) return baseUrl;
-  const host = parsed.hostname.toLowerCase();
-  const provider = normalizeProviderValue(providerType);
-  const proto = normalizeProviderValue(protocol);
-  const path = parsed.pathname.replace(/\/+$/, '');
-  const lowerPath = path.toLowerCase();
-
-  // OpenCode Go official gateway
-  if (host === 'opencode.ai' && (lowerPath.startsWith('/inference/go') || lowerPath.startsWith('/zen/go'))) {
-    if (proto === 'anthropic_messages') return 'https://opencode.ai/inference/go/anthropic/v1';
-    if (proto === 'google_generate_content') return 'https://opencode.ai/inference/go/google/v1beta';
-    return 'https://opencode.ai/inference/go/openai/v1';
-  }
-
-  // Zhipu / Z.AI official endpoints
-  if ((provider === '' || provider === 'zhipu' || provider === 'zai') && (host === 'open.bigmodel.cn' || host === 'api.z.ai')) {
-    if (proto === 'openai_responses') {
-      parsed.pathname = '/api/v1';
-      return parsed.href.replace(/\/+$/, '');
-    }
-    if (proto === 'anthropic_messages') {
-      parsed.pathname = '/api/anthropic';
-      return parsed.href.replace(/\/+$/, '');
-    }
-    if (proto === 'openai_chat_completions') {
-      if (lowerPath === '/api/coding/paas/v4') return baseUrl.trim().replace(/\/+$/, '');
-      parsed.pathname = '/api/paas/v4';
-      return parsed.href.replace(/\/+$/, '');
-    }
-    return baseUrl;
-  }
-
-  // Moonshot / Kimi official endpoints (preserve api.kimi.com/coding untouched)
-  if ((provider === '' || provider === 'moonshot' || provider === 'kimi') && (host === 'api.moonshot.cn' || host === 'api.moonshot.ai')) {
-    if (proto === 'anthropic_messages') {
-      parsed.pathname = '/anthropic';
-      return parsed.href.replace(/\/+$/, '');
-    }
-    if (proto === 'openai_chat_completions' || proto === 'openai_responses') {
-      parsed.pathname = '/v1';
-      return parsed.href.replace(/\/+$/, '');
-    }
-    return baseUrl;
-  }
-
-  // MiniMax official endpoints
-  if ((provider === '' || provider === 'minimax') && (host === 'api.minimax.io' || host === 'api.minimaxi.com')) {
-    if (proto === 'anthropic_messages') {
-      parsed.pathname = '/anthropic';
-      return parsed.href.replace(/\/+$/, '');
-    }
-    if (proto === 'openai_chat_completions' || proto === 'openai_responses') {
-      parsed.pathname = '/v1';
-      return parsed.href.replace(/\/+$/, '');
-    }
-    return baseUrl;
-  }
-
-  // Xiaomi MiMo official endpoints (standard + token-plan regional endpoints)
-  if ((provider === '' || provider === 'mimo') && isOfficialMimoHost(host)) {
-    if (proto === 'anthropic_messages') {
-      parsed.pathname = '/anthropic';
-      return parsed.href.replace(/\/+$/, '');
-    }
-    if (proto === 'openai_chat_completions' || proto === 'openai_responses') {
-      parsed.pathname = '/v1';
-      return parsed.href.replace(/\/+$/, '');
-    }
-    return baseUrl;
-  }
-
-  return baseUrl;
+  return rewriteOfficialBaseUrlForProtocol(providerType, baseUrl, protocol);
 }
 
 export interface ProtocolConfigLike {
@@ -396,18 +257,17 @@ export interface ProtocolConfigLike {
   model: string;
 }
 
+const RESPONSES_GATED_SPECS: readonly (ProviderSpec & { readonly supportsOpenaiResponsesModel: (model: string) => boolean })[] =
+  PROVIDER_SPECS.filter(
+    (spec): spec is ProviderSpec & { readonly supportsOpenaiResponsesModel: (model: string) => boolean } =>
+      spec.supportsOpenaiResponsesModel !== undefined,
+  );
+
 function applyResponsesModelGates(config: ProtocolConfigLike): string {
-  if (isOfficialDeepseekConfig(config) && !deepseekModelSupportsOpenaiResponses(config.model)) {
-    return 'openai_chat_completions';
-  }
-  if (isOfficialDoubaoConfig(config) && !doubaoModelSupportsOpenaiResponses(config.model)) {
-    return 'openai_chat_completions';
-  }
-  if (isOfficialQwenConfig(config) && !qwenModelSupportsOpenaiResponses(config.model)) {
-    return 'openai_chat_completions';
-  }
-  if (isOfficialMistralConfig(config) && !mistralModelSupportsOpenaiResponses(config.model)) {
-    return 'openai_chat_completions';
+  for (const spec of RESPONSES_GATED_SPECS) {
+    if (isOfficialProviderConfig(spec.id, config) && !spec.supportsOpenaiResponsesModel(config.model)) {
+      return 'openai_chat_completions';
+    }
   }
   return 'openai_responses';
 }

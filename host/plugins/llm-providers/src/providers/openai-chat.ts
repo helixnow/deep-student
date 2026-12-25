@@ -5,10 +5,9 @@ import { array, asciiLowercase, object, string, field, i64At, parseJson } from '
 import { cloneProviderToolCall } from '../tool-call-values.ts';
 import { removeKey } from '../json_map.ts';
 import {
-  clampPromptCacheKey, isArkHost, isDashScopeHost, isGpt56OrNewerModel,
-  isMimoHost, isMiniMaxHost, isMoonshotHost, isMoonshotK3OrNewerModel, isOllamaUrl,
-  isQwenCacheWhitelistedModel, normalizeCacheRetention, safeParseUrl,
-} from './provider-utils.ts';
+  isGpt56OrNewerModel, matchProviderSpecByUrl, resolveChatCacheControlMode, safeParseUrl,
+} from './provider-specs.ts';
+import { clampPromptCacheKey, normalizeCacheRetention } from './provider-utils.ts';
 
 export interface SanitizeOpenaiRequestOptions {
   /** Preserve the automatic breakpoint on OpenRouter Anthropic requests. */
@@ -60,39 +59,12 @@ export function isOfficialEndpoint(baseUrl: string, host: string): boolean {
   return url !== null && asciiLowercase(url.hostname) === host;
 }
 
-function urlSupportsStreamIncludeUsage(url: URL, host: string): boolean {
-  if (host === 'api.openai.com') return true;
-  if (isDashScopeHost(host)) return true;
-  if (isArkHost(host)) return true;
-  if (host === 'qianfan.baidubce.com') return true;
-  if (isMoonshotHost(host)) return true;
-  if (isMiniMaxHost(host)) return true;
-  if (isMimoHost(host)) return true;
-  if (isOllamaUrl(url)) return true;
-  return false;
-}
-
 /**
  * Verified allowlist of Chat Completions endpoints where `stream_options: { include_usage: true }`
- * is both supported and safe. Explicitly excludes Zhipu (HTTP 400 / Error 1210), Mistral
- * (HTTP 422 extra_forbidden), xAI Grok, OpenRouter, SiliconFlow, DeepSeek, and NVIDIA NIM.
+ * is both supported and safe. Driven by declarative `ProviderSpec.chat.supportsStreamIncludeUsage`.
  */
 export function endpointSupportsStreamIncludeUsage(baseUrl: string): boolean {
-  const url = safeParseUrl(baseUrl);
-  if (!url) return false;
-  return urlSupportsStreamIncludeUsage(url, asciiLowercase(url.hostname));
-}
-
-function hostAllowsBlockCacheControl(host: string, model: string): boolean {
-  const lowerModel = asciiLowercase(rustTrim(model));
-  if (host === 'openrouter.ai') {
-    return lowerModel.startsWith('anthropic/')
-      || (lowerModel.startsWith('qwen/') && isQwenCacheWhitelistedModel(model));
-  }
-  if (isDashScopeHost(host)) {
-    return isQwenCacheWhitelistedModel(model);
-  }
-  return false;
+  return matchProviderSpecByUrl(safeParseUrl(baseUrl))?.chat.supportsStreamIncludeUsage === true;
 }
 
 export function isMeaningfulOpenaiToolDelta(value: JsonValue): boolean {
@@ -244,37 +216,36 @@ export class OpenAIAdapter implements ProviderAdapter {
   buildRequest(baseUrl: string, apiKey: string, model: string, body: JsonValue): ProviderRequest {
     const parsedUrl = safeParseUrl(baseUrl);
     const host = parsedUrl ? asciiLowercase(parsedUrl.hostname) : '';
-    const isOllama = parsedUrl !== null && isOllamaUrl(parsedUrl);
+    const spec = matchProviderSpecByUrl(parsedUrl);
     const url = formatOpenaiEndpointUrl(baseUrl, 'chat/completions', parsedUrl);
     const key = rustTrim(apiKey);
     const cacheRetention = normalizeCacheRetention(field(body, 'cache_retention') ?? field(body, 'cacheRetention'));
-    const preserveBlockCacheControl = cacheRetention !== 'none' && hostAllowsBlockCacheControl(host, model);
+    const preserveBlockCacheControl = cacheRetention !== 'none'
+      && resolveChatCacheControlMode(host, model) !== 'none';
     const preserveTopLevelCacheControl = cacheRetention !== 'none'
-      && host === 'openrouter.ai'
-      && asciiLowercase(rustTrim(model)).startsWith('anthropic/');
+      && spec?.chat.preserveTopLevelCacheControl?.(model) === true;
     const preservePromptCacheOptions = cacheRetention !== 'none'
-      && isMoonshotHost(host)
-      && isMoonshotK3OrNewerModel(model);
+      && spec?.chat.preservePromptCacheOptions?.(model) === true;
     const sanitized = sanitizeOpenaiRequestBody(body, {
       preserveTopLevelCacheControl,
       preserveBlockCacheControl,
       preservePromptCacheOptions,
     });
     this._sawFinishReason = false;
-    this._deepseekOfficial = host === 'api.deepseek.com';
+    this._deepseekOfficial = spec?.id === 'deepseek';
     this._pendingDeepseekFailure = undefined;
     const obj = object(sanitized);
     if (obj) {
-      if (isOllama) {
+      if (spec?.chat.normalizeDeveloperToSystem) {
         for (const message of array(obj.messages) ?? []) {
           const msgObj = object(message);
           if (msgObj && msgObj.role === 'developer') msgObj.role = 'system';
         }
       }
-      if (obj.stream === true && parsedUrl !== null && urlSupportsStreamIncludeUsage(parsedUrl, host) && !Object.hasOwn(obj, 'stream_options')) {
+      if (obj.stream === true && spec?.chat.supportsStreamIncludeUsage === true && !Object.hasOwn(obj, 'stream_options')) {
         obj.stream_options = { include_usage: true };
       }
-      const isOpenAiOfficial = host === 'api.openai.com';
+      const isOpenAiOfficial = spec?.id === 'openai';
       const isPost55 = isGpt56OrNewerModel(model);
       if (isOpenAiOfficial && !isPost55) {
         if (cacheRetention === 'long') {
