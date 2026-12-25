@@ -11,9 +11,10 @@ import { Connection } from '../../storage/connection.ts';
 import { setStorageLogger } from '../../storage/logging.ts';
 import { MigrationCoordinator } from '../../storage/migration/coordinator.ts';
 import { DEFAULT_MIGRATIONS_DIR } from '../../storage/migration/definitions/index.ts';
+import { Runner } from '../../storage/migration/refinery-core.ts';
 import { PROFILES } from '../../storage/profiles.ts';
 import type { MobileConnection } from '../connection.ts';
-import { migrateMobileDatabase } from '../migrations.ts';
+import { migrateMobileDatabase, migrationsFromSources } from '../migrations.ts';
 
 const temps: string[] = [];
 const open: Connection[] = [];
@@ -113,5 +114,55 @@ describe('mobile migration failures read like the desktop coordinator', () => {
     const report = migrateMobileDatabase('llm_usage', failingVersionReads(conn, 2), files);
     expect(report).toMatchObject({ success: false, fromVersion, toVersion: fromVersion, appliedCount: 0 });
     expect(report.error).toMatch(/^Refinery error: .*history write failed/);
+  });
+
+  it('retains the committed prefix when both the next history write and the progress read fail', () => {
+    const conn = new Connection(':memory:', { label: 'llm_usage', profile: PROFILES.plain });
+    open.push(conn);
+    const files = sources('llm_usage');
+    new Runner(migrationsFromSources(files), { target: { kind: 'Version', version: 20260525 } }).run(conn);
+    conn.exec(`CREATE TRIGGER reject_last BEFORE INSERT ON refinery_schema_history
+      WHEN NEW.version = 20260826 BEGIN SELECT RAISE(ABORT, 'rejected final insert'); END;`);
+    const report = migrateMobileDatabase('llm_usage', failingVersionReads(conn, 2), files);
+    expect(report).toMatchObject({ success: false, fromVersion: 20260525, toVersion: 20260824, appliedCount: 1 });
+    expect(report.error).toMatch(/^Refinery error: .*rejected final insert/);
+    expect(conn.pluck('SELECT MAX(version) FROM refinery_schema_history')).toBe(20260824);
+    expect(conn.pluck("SELECT COUNT(*) FROM pragma_table_info('llm_usage_logs') WHERE name = 'variant_id'")).toBe(0);
+  });
+
+  it('reports committed DDL after verification fails and rechecks without replaying on retry', () => {
+    const conn = new Connection(':memory:', { label: 'llm_usage', profile: PROFILES.plain });
+    open.push(conn);
+    const files = sources('llm_usage');
+    new Runner(migrationsFromSources(files), { target: { kind: 'Version', version: 20260824 } }).run(conn);
+    conn.exec('DROP INDEX idx_llm_usage_logs_session_id');
+    const migrate = () => migrateMobileDatabase('llm_usage', conn as unknown as MobileConnection, files);
+    expect(migrate()).toMatchObject({
+      success: false,
+      fromVersion: 20260824,
+      toVersion: LATEST,
+      appliedCount: 1,
+      error: expect.stringContaining('idx_llm_usage_logs_session_id'),
+    });
+    conn.exec('CREATE INDEX idx_llm_usage_logs_session_id ON llm_usage_logs(session_id)');
+    expect(migrate()).toMatchObject({ success: true, fromVersion: LATEST, toVersion: LATEST, appliedCount: 0 });
+  });
+
+  it('does not advance past missing migration SQL or a silently ignored history insert', () => {
+    const conn = new Connection(':memory:', { label: 'llm_usage', profile: PROFILES.plain });
+    open.push(conn);
+    const files = sources('llm_usage');
+    new Runner(migrationsFromSources(files), { target: { kind: 'Version', version: 20260525 } }).run(conn);
+    const migrate = (bundle = files) => migrateMobileDatabase('llm_usage', conn as unknown as MobileConnection, bundle);
+    const incomplete = { ...files };
+    delete incomplete['V20260824__add_cache_write_tokens.sql'];
+    const stopped = { success: false, fromVersion: 20260525, toVersion: 20260525, appliedCount: 0 };
+    expect(migrate(incomplete)).toMatchObject({ ...stopped, error: expect.stringContaining('V20260824') });
+    conn.exec(`CREATE TRIGGER skip_history BEFORE INSERT ON refinery_schema_history
+      WHEN NEW.version = 20260824 BEGIN SELECT RAISE(IGNORE); END;`);
+    expect(migrate()).toMatchObject({ ...stopped, error: expect.stringContaining('未写入迁移历史') });
+    expect(conn.pluck("SELECT COUNT(*) FROM pragma_table_info('llm_usage_logs') WHERE name = 'cache_write_tokens'")).toBe(0);
+    conn.exec('DROP TRIGGER skip_history');
+    expect(migrate()).toMatchObject({ success: true, fromVersion: 20260525, toVersion: LATEST, appliedCount: 2 });
   });
 });
