@@ -16,7 +16,6 @@ import type { AnkiLibraryCardRow } from './library.ts';
 import type { AnkiLogger } from './logger.ts';
 import { buildCriticSummaryEvent, type StreamStats } from './streaming-anki.ts';
 import {
-  defaultCriticLogger,
   collectGoldReferences,
   runCriticPass,
   type AnkiCriticLlm,
@@ -82,13 +81,13 @@ export async function runGenerationCritic(
   const config = criticConfigFromOptions(criticOptions);
   const goldSet = defaultGoldSetMining();
   const store = criticCardStore(deps);
-  const references = collectGoldReferences(store, task, config, goldSet, defaultCriticLogger);
+  const references = collectGoldReferences(store, task, config, goldSet, deps.logger);
   const summary = await runCriticPass(
     {
       db: store,
       llm: criticLlm(deps),
       goldSet,
-      logger: defaultCriticLogger,
+      logger: deps.logger,
     },
     task,
     references,

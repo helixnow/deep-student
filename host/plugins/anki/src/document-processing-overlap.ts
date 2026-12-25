@@ -3,12 +3,12 @@
  */
 import {
   byteIndexAtCharIndex,
-  debugLog,
   firstParagraphStartByteIndex,
   firstSentenceEndByteIndex,
   lastParagraphStartByteIndex,
   lastSentenceEndByteIndex,
   utf8Length,
+  type DocumentDebugLogger,
 } from './document-processing-text.ts';
 import { charCount, rustTrim, rustTrimEnd, rustTrimStart } from '../../../platform/util/index.ts';
 import { estimateTokens } from './document-processing-segment.ts';
@@ -19,7 +19,9 @@ export function segmentWithOverlap(
   maxTokensPerSegment: number,
   overlapSize: number,
   snapBoundaries: boolean,
+  logger?: DocumentDebugLogger,
 ): string[] {
+  const debugLog = (message: string): void => { logger?.debug(message); };
   // 首先进行无重叠分段
   const baseSegments = segmentWithoutOverlap(content, maxTokensPerSegment, snapBoundaries);
 

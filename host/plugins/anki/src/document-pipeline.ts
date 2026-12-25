@@ -99,8 +99,8 @@ export function createAnkiDocumentPipeline(ctx: Context, db: () => DatabaseHandl
       cancelDocumentProcessing(enhancedServiceDepsFor(ctx, db()), documentId, events),
     buildRetryTaskForDocument: (documentId): DocumentTask | null =>
       buildRetryTaskForDocument(enhancedServiceDepsFor(ctx, db()), documentId),
-    getTask: (taskId): DocumentTask => new DocumentProcessingService(db()).getTask(taskId),
+    getTask: (taskId): DocumentTask => new DocumentProcessingService(db(), ctx.logger).getTask(taskId),
     updateTaskStatus: (taskId, status: TaskStatus, errorMessage): void =>
-      new DocumentProcessingService(db()).updateTaskStatus(taskId, status, errorMessage),
+      new DocumentProcessingService(db(), ctx.logger).updateTaskStatus(taskId, status, errorMessage),
   };
 }

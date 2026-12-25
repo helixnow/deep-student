@@ -768,20 +768,16 @@ function splitSentences(text: string): string[] {
 // ============================================================
 
 /** 从 FSRS 库构建用户复习画像；任何查询失败降级为空画像（绝不报错）。 */
-/** 插件入口注入的日志端口（Rust `tracing::warn`）。 */
-let configuredLogger: AnkiLogger = { debug() {}, info() {}, warn() {}, error() {} };
-
-/** 插件入口在加载时调用：把反馈降级告警接到宿主日志。 */
-export function configureFsrsFeedbackLogger(logger: AnkiLogger): void {
-  configuredLogger = logger;
-}
-
-export function buildUserReviewProfile(db: SqlExecutor, cfg: FsrsFeedbackConfig): UserReviewProfile {
+export function buildUserReviewProfile(
+  db: SqlExecutor,
+  cfg: FsrsFeedbackConfig,
+  logger?: Pick<AnkiLogger, 'warn'>,
+): UserReviewProfile {
   const nowMs = Date.now();
   try {
     return buildProfile(listFeedbackRows(db, cfg.scanLimit), nowMs, cfg);
   } catch (error) {
-    configuredLogger.warn(`FSRS 反馈回流查询失败，降级为空画像: ${(error as Error).message}`);
+    logger?.warn(`FSRS 反馈回流查询失败，降级为空画像: ${(error as Error).message}`);
     return emptyUserReviewProfile(nowMs);
   }
 }
@@ -795,12 +791,13 @@ export function buildFeedbackInjection(
   db: SqlExecutor,
   documentContent: string,
   cfg: FsrsFeedbackConfig,
+  logger?: Pick<AnkiLogger, 'warn'>,
 ): string | null {
   let rows: FsrsFeedbackRow[];
   try {
     rows = listFeedbackRows(db, cfg.scanLimit);
   } catch (error) {
-    configuredLogger.warn(`FSRS 反馈回流查询失败，本次制卡不注入复习画像: ${(error as Error).message}`);
+    logger?.warn(`FSRS 反馈回流查询失败，本次制卡不注入复习画像: ${(error as Error).message}`);
     return null;
   }
   if (rows.length === 0) return null;

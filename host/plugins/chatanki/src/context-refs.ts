@@ -93,15 +93,4 @@ export function decodeVfsContextRefData(text: string): VfsContextRefData | null 
   return { refs, truncated: data.truncated === true, totalCount: typeof data.totalCount === 'number' ? data.totalCount : 0 };
 }
 
-export function unsupportedChatankiResourceMessage(rawId: string): string | null {
-  const trimmed = rustTrim(rawId);
-  const kind = trimmed.startsWith('mm_') ? 'mindmap'
-    : trimmed.startsWith('note_') ? 'note'
-      : trimmed.startsWith('exam_') ? 'exam'
-        : trimmed.startsWith('essay_') ? 'essay'
-          : trimmed.startsWith('tr_') ? 'translation'
-            : trimmed.startsWith('fld_') ? 'folder'
-              : null;
-  if (kind === null) return null;
-  return `Resource '${trimmed}' is a ${kind} resource. chatanki_run currently supports direct file/image/textbook attachments only; please pass a file_/att_/tb_/res_ resource instead.`;
-}
+export { unsupportedChatankiResourceMessage } from '../../anki/api.ts';

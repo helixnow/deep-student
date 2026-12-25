@@ -460,6 +460,7 @@ async function runTransformScriptMode(
       cards: selected,
       script,
       warn: ctx.warn,
+      fs: ctx.transformFs,
     });
   } catch (caught) {
     if (caught instanceof TransformScriptRunError) {

@@ -1,11 +1,12 @@
 // Rust: chatanki_executor.rs:10162–10390 (APKG resource ownership + byte resolution)
 // and 20700–20760 (import result projection). VFS/L16 own file rows and blob storage;
 // this module owns the bounded read order and the AppError shaped failures.
+import { serializeApkgImportResult } from '../../anki/api.ts';
 import { sha256HexSync } from '../../../platform/crypto/sync.ts';
-import type { ChatAnkiSessionResourceLookup } from '../api.ts';
-import {
-  ChatAnkiApkgError, type ChatAnkiApkgImportResult, type ChatAnkiApkgVfs, type ChatAnkiVfsFile,
-} from './apkg-port.ts';
+import type {
+  ChatAnkiApkgImportResult, ChatAnkiApkgVfs, ChatAnkiSessionResourceLookup, ChatAnkiVfsFile,
+} from '../api.ts';
+import { ChatAnkiApkgError } from './errors.ts';
 import { errorText } from './execution.ts';
 import { rustTrim } from '../../../platform/util/text.ts';
 
@@ -129,41 +130,9 @@ export function resolveApkgResourceBytes(
   return { bytes: loadApkgVfsFileBytes(vfs, resolved.file), sourceName };
 }
 
-/** L16 `ApkgImportResult` serde projection: empty optional sections are omitted. */
+/** L16 `ApkgImportResult` serde projection: delegates to `anki/api.ts`'s `serializeApkgImportResult`. */
 export function apkgImportResultForTool(
   result: ChatAnkiApkgImportResult,
 ): Record<string, unknown> {
-  const output: Record<string, unknown> = {
-    documentId: result.documentId,
-    importedCards: result.importedCards,
-    importedTemplates: result.importedTemplates,
-    mediaSkipped: result.mediaSkipped,
-    mediaImported: result.mediaImported,
-  };
-  const report = result.mediaReport;
-  const reportEmpty = report.declared === 0 && report.imported === 0
-    && report.skipped === 0 && report.skips.length === 0;
-  if (!reportEmpty) {
-    const skips = report.skips.map((skip) => ({
-      reason: skip.reason,
-      count: skip.count,
-      ...(skip.filenames.length === 0 ? {} : { filenames: [...skip.filenames] }),
-    }));
-    output.mediaReport = {
-      declared: report.declared,
-      imported: report.imported,
-      skipped: report.skipped,
-      ...(skips.length === 0 ? {} : { skips }),
-      ...(report.mediaDir === null ? {} : { mediaDir: report.mediaDir }),
-    };
-  }
-  if (result.warnings.length > 0) output.warnings = [...result.warnings];
-  if (result.reviewEnqueue !== null) {
-    output.reviewEnqueue = {
-      enqueued: result.reviewEnqueue.enqueued,
-      withHistory: result.reviewEnqueue.withHistory,
-      suspended: result.reviewEnqueue.suspended,
-    };
-  }
-  return output;
+  return serializeApkgImportResult(result) as unknown as Record<string, unknown>;
 }

@@ -1,20 +1,15 @@
 // Rust: src/chat_v2/tools/chatanki_executor.rs 的偏好观察提取纯函数。
 // 持久化（settings + anki_preference_memory consolidate）不在本模块。
-import type { AnkiCard } from '../api.ts';
+import type {
+  AnkiCard,
+  ChatAnkiCardDeleteObservation as CardDeleteObservation,
+  ChatAnkiCardEditObservation as CardEditObservation,
+} from '../api.ts';
 import { normalizeTemplateCardFieldKey, templateAliases } from './executor-args.ts';
 import { rustTrim } from '../../../platform/util/text.ts';
 import { compareUtf8 } from '../../../platform/util/utf8.ts';
 
-export interface CardEditObservation {
-  field: string;
-  before: string;
-  after: string;
-}
-
-export interface CardDeleteObservation {
-  front: string;
-  back: string;
-}
+export type { CardDeleteObservation, CardEditObservation };
 
 export interface PreferenceDeletionObservation {
   deletions: CardDeleteObservation[];

@@ -16,7 +16,8 @@ export { ANKI_MEDIA_MAX_BYTES, distinctAnkiMediaName, syncedAnkiMediaPath } from
 export { replaceApkgMedia } from './src/apkg-import-media.ts';
 export { isUntrustedImportProtocolField } from './src/apkg-import-mapping.ts';
 export type {
-  PreferenceStore, PreferenceEntry, PreferenceTimestamp, SessionObservation, ConsolidateOutcome,
+  CardDeleteObservation, CardEditObservation, ConsolidateOutcome, PreferenceEntry, PreferenceKind,
+  PreferenceStore, PreferenceTimestamp, SessionObservation,
 } from './src/preference-memory.ts';
 import type {
   PreferenceStore, PreferenceTimestamp, SessionObservation, ConsolidateOutcome,
@@ -28,6 +29,26 @@ import type {
   AnkiLibraryStatusCounts,
 } from './src/library.ts';
 import type { ApkgImportResult } from './src/apkg-types.ts';
+export type {
+  ApkgImportResult as AnkiApkgImportResult,
+  ApkgMediaReport as AnkiApkgMediaReport,
+  ApkgMediaSkip as AnkiApkgMediaSkip,
+  ApkgReviewEnqueueReport as AnkiApkgReviewEnqueueReport,
+} from './src/apkg-types.ts';
+export { serializeApkgImportResult } from './src/apkg-types.ts';
+export {
+  adaptAnkiPreferenceMemory,
+  adaptChatSessionBlocks,
+  adaptSettingsStore,
+  orphanSessionIdForMessage,
+  toSessionObservation,
+} from './src/shared-host-adapters.ts';
+export type { ChatSessionBlockSource, SettingsStoreLike } from './src/shared-host-adapters.ts';
+export {
+  resolveVfsDirectFile,
+  unsupportedChatankiResourceMessage,
+} from './repository/chatanki-vfs.ts';
+export type { ResolvedVfsDirectFile } from './repository/chatanki-vfs.ts';
 import type { AnkiConnectSyncOptions } from './src/anki-connect.ts';
 import type { DetailedSyncInput } from './src/anki-sync.ts';
 import type { SqlExecutor } from '../../platform/storage/api.ts';
@@ -606,7 +627,7 @@ export type {
   OcclusionConfig, OcclusionBox, OcclusionSpec, ValidatedOcclusionSpec, OcclusionIssue, PixelBox, OcclusionCardFields,
 } from './src/image-occlusion.ts';
 
-export type { AgentReviewStateSnapshot } from './src/library.ts';
+export type { AgentReviewStateSnapshot, AnkiLibraryCard } from './src/library.ts';
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
