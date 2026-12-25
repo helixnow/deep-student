@@ -1,4 +1,5 @@
 /** Collect pending row changes before either upload entry point can publish them. */
+import { hasUploadReceiptsInDatabase } from '../../../platform/storage/upload-receipts.ts';
 import { fs } from '../src/local-runtime.ts';
 import type { CoordinatedDatabaseName, StorageService } from '../../../platform/storage/api.ts';
 import { logicalSyncRecordKey as uploadKey, tableExists, tableHasColumn, quoteIdentifier } from '../repository/sqlite-values.ts';
@@ -17,7 +18,13 @@ import type { SyncProgressEmitter } from './emitter.ts';
 
 const names: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
-export async function collectSyncChanges(local: StorageService, emitter: SyncProgressEmitter | null): Promise<EngineChange[]> {
+export async function collectSyncChanges(
+  local: StorageService, emitter: SyncProgressEmitter | null,
+  options: { retirements?: PendingRetirement[]; heldKeys?: Set<string> } = {},
+): Promise<EngineChange[]> {
+  // A second collection after media separation supersedes the first plan.
+  if (options.retirements) options.retirements.length = 0;
+  options.heldKeys?.clear();
   const changes: EngineChange[] = []; let found = false;
   for (const [index, name] of names.entries()) {
     const path = local.pathOf(name); if (!fs.existsSync(path)) continue;
@@ -50,8 +57,15 @@ export async function collectSyncChanges(local: StorageService, emitter: SyncPro
       const pending = filterPendingChangesForDatabase(rawPending, name);
       if (!pendingHasChanges(pending)) continue;
       const unresolvedKeys = unresolvedUploadKeys(db);
+      // Count only journal-backed records excluded from this pass. Multiple
+      // edits and conflict sides can all refer to the same logical record.
+      const held = (table: string, id: string, logged: boolean) => {
+        if (!unresolvedUploadKeyMatches(unresolvedKeys, table, id)) return false;
+        if (logged) options.heldKeys?.add(`${name}/${uploadKey(table, id)}`);
+        return true;
+      };
       const activeEntries = pending.entries.filter(entry => !localOnly?.ids.has(String(entry.id))
-        && !unresolvedUploadKeyMatches(unresolvedKeys, entry.table_name, entry.record_id));
+        && !held(entry.table_name, entry.record_id, true));
       if (activeEntries.length === 0) continue;
       const idColumnMap = buildIdColumnMap();
       let enriched: EngineChange[];
@@ -65,10 +79,11 @@ export async function collectSyncChanges(local: StorageService, emitter: SyncPro
         }
       }
       const obsoleteIds: (number | bigint)[] = [];
+      const coveredWrites = new Map<number | bigint, bigint>();
       for (const change of enriched) {
         const key = uploadKey(change.table_name, change.record_id);
         // Note dependencies can be added by enrichment after the first filter.
-        if (unresolvedUploadKeyMatches(unresolvedKeys, change.table_name, change.record_id)) continue;
+        if (held(change.table_name, change.record_id, change.change_log_id != null)) continue;
         if ((change.operation === 'Insert' || change.operation === 'Update') && change.data === null) {
           if (pendingDeletes.has(key) || change.table_name === 'note_document_revisions') {
             if (change.change_log_id != null) obsoleteIds.push(change.change_log_id);
@@ -81,6 +96,29 @@ export async function collectSyncChanges(local: StorageService, emitter: SyncPro
             ),
           );
           if (everSynced) {
+            // A receipt may keep earlier writes pending after the explicit DELETE
+            // has settled. Do not replay them as fresh deletes of the same key.
+            if (options.retirements && change.change_log_id != null) {
+              const laterDelete = db.pluck<string>(
+                `SELECT CASE WHEN upper(operation)='DELETE' THEN CAST(id AS TEXT) END
+                 FROM __change_log WHERE table_name=?1 AND record_id=?2 AND id>?3 AND sync_version>0
+                 ORDER BY id DESC LIMIT 1`,
+                [change.table_name, change.record_id, change.change_log_id],
+              );
+              if (laterDelete != null) {
+                coveredWrites.set(change.change_log_id, BigInt(laterDelete));
+                obsoleteIds.push(change.change_log_id);
+                continue;
+              }
+              // A subsequent repair can still be logged as UPDATE. An older write
+              // predating an explicit delete cannot justify another purge. Keep
+              // the receipt and its source pending, outside the retirement plan.
+              if (name === 'vfs' && change.table_name === 'resources' && db.pluck(
+                `SELECT 1 FROM __change_log WHERE table_name=?1 AND record_id=?2 AND id>?3
+                 AND sync_version>0 AND upper(operation)='DELETE' LIMIT 1`,
+                [change.table_name, change.record_id, change.change_log_id],
+              ) && hasUploadReceiptsInDatabase(local.database('sync_state'))) continue;
+            }
             pendingDeletes.add(key);
             const hardDelete = tableHasColumn(db, change.table_name, 'deleted_at');
             changes.push({
@@ -107,7 +145,24 @@ export async function collectSyncChanges(local: StorageService, emitter: SyncPro
         }
         changes.push({ ...change, database_name: name });
       }
-      if (obsoleteIds.length > 0) {
+      if (obsoleteIds.length && options.retirements) {
+        // Collection precedes file transfer. Missing data does not acknowledge an upload.
+        const obsolete = new Set(obsoleteIds);
+        const deletes = new Map<string, EngineChange>();
+        for (const row of changes) {
+          if (row.database_name !== name) continue;
+          if (row.change_log_id != null) obsolete.delete(row.change_log_id);
+          if (row.operation === 'Delete') deletes.set(uploadKey(row.table_name, row.record_id), row);
+        }
+        for (const entry of activeEntries) {
+          if (!obsolete.has(entry.id) || entry.operation === 'Delete') continue;
+          const key = uploadKey(entry.table_name, entry.record_id);
+          const deletion = deletes.get(key);
+          if (pendingDeletes.has(key) && deletion?.change_log_id == null) continue;
+          const deletionId = coveredWrites.get(entry.id) ?? deletion?.change_log_id ?? null;
+          options.retirements.push({ name, entry, deletionId });
+        }
+      } else if (obsoleteIds.length > 0) {
         try { markSyncedWithTimestamp(db, [...new Set(obsoleteIds)]); }
         catch { /* non-fatal cleanup of superseded local log rows */ }
       }
@@ -115,6 +170,36 @@ export async function collectSyncChanges(local: StorageService, emitter: SyncPro
   }
   if (!found) throw new Error('未找到可用的数据库。请先初始化数据库。');
   return changes;
+}
+
+export interface PendingRetirement {
+  name: CoordinatedDatabaseName;
+  entry: ChangeLogEntry;
+  deletionId: number | bigint | null;
+}
+
+/** Retire only missing local writes, never a DELETE or a receipt's source row. */
+export function retireObsoleteWrites(local: StorageService, plan: readonly PendingRetirement[]) {
+  if (!plan.length || hasUploadReceiptsInDatabase(local.database('sync_state'))) return;
+  for (const name of names) {
+    const rows = plan.filter(row => row.name === name);
+    if (!rows.length) continue;
+    local.database(name).transaction(tx => {
+      const unresolved = unresolvedUploadKeys(tx);
+      for (const { entry, deletionId } of rows) {
+        if (unresolvedUploadKeyMatches(unresolved, entry.table_name, entry.record_id)) continue;
+        // A covering delete (including a synthesized one) must itself be acknowledged.
+        // With no delete, only a local orphan or a pruned revision is disposable.
+        tx.run(`DELETE FROM __change_log WHERE id=?1 AND table_name=?2 AND record_id=?3
+          AND sync_version=0 AND upper(operation) IN ('INSERT','UPDATE')
+          AND ((?4 IS NOT NULL AND EXISTS (SELECT 1 FROM __change_log
+            WHERE id=?4 AND table_name=?2 AND record_id=?3 AND sync_version>0))
+          OR (?4 IS NULL AND (table_name='note_document_revisions' OR NOT EXISTS (
+            SELECT 1 FROM __change_log WHERE table_name=?2 AND record_id=?3 AND sync_version>0))))`,
+        [entry.id, entry.table_name, entry.record_id, deletionId]);
+      }
+    });
+  }
 }
 
 /** Enumerate active rows for explicit initialization, completeness checks or a read-only repair preview. */

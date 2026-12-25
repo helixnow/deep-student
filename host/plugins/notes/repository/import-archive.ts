@@ -1,30 +1,40 @@
-// notes_exporter.rs: SQL persistence and SAVEPOINT orchestration for schema 3
+// notes_exporter.rs: Resumable document batches and legacy SAVEPOINT handling for schema 3
 // document archives and schema 2 / external Markdown ZIP imports. Pure ZIP bomb
 // validation, Markdown frontmatter/wikilink/asset rewriting, and disk I/O live
 // in `./archive/`.
 const randomUUID = () => globalThis.crypto.randomUUID();
-import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
+import { nanoid } from 'nanoid';
+import type { NoteFormat, NoteLocator__De, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
+import { createHasherSync } from '../../../platform/crypto/sync.ts';
+import {
+  BatchItemError, batchDiagnostics, forgetBatch, recordBatchDiagnostic, runKeyedBatch, type BatchDiagnostic,
+} from '../../../platform/storage-mobile/batch-cursor.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
-import { rustTrim } from '../../../platform/util/index.ts';
+import { rustTrim, utf8ByteLength } from '../../../platform/util/index.ts';
 import { join } from '../../../platform/util/path.ts';
 import { decodeUtf8Lossy } from '../../../platform/util/utf8.ts';
 import type { FolderRepository, VfsFolder } from '../../vfs-repos/api.ts';
+import { blocks } from '../src/structure.ts';
 import {
   cleanupRolledBackImportFiles,
-  fileExistsOnDisk,
   openImportZip,
+  prepareDocumentAssets,
   writeEntryToDisk,
 } from './archive/archive-io.ts';
 import {
   buildExternalAssetIndex,
   extractMarkdownFolderHints,
+  needsStructureParse,
+  nonempty,
+  optionalString,
   planDocumentArchiveAssets,
   planUnifiedZipAssets,
+  remapDocumentText,
   rewriteExternalMarkdownAssets,
   shouldReportProgress,
-  validateDocumentArchivePayload,
+  validateDocumentArchiveItem,
 } from './archive/asset-rewrite.ts';
 import {
   extractLegacyPreferenceFolderHints,
@@ -49,8 +59,6 @@ import {
   type AttachmentLimits,
 } from './archive/zip-security.ts';
 import {
-  collectArchiveReferencedAssets,
-  filesystem,
   MAX_ARCHIVE_ENTRIES,
   MAX_IMPORT_ARCHIVE_FILE_BYTES,
   MAX_IMPORT_TEXT_BYTES,
@@ -64,11 +72,14 @@ import {
   validation,
   type DocumentArchive,
   type ExportNote,
+  type ExportRelation,
   type Manifest,
 } from './export-common.ts';
+import { NoteDocumentError } from './errors.ts';
 import { noteFormatRepository } from './format.ts';
+import { decodeJson, NoteSerializationError } from './json.ts';
 import { notesLog } from './log.ts';
-import { noteRepository } from './notes.ts';
+import { MAX_NOTE_CONTENT_BYTES, noteRepository } from './notes.ts';
 import { noteRelationRepository } from './relations.ts';
 import { noteResourceRepos, vfsRepoCall } from './resource-deps.ts';
 import { noteRevisionRepository } from './revisions.ts';
@@ -117,6 +128,8 @@ export interface ImportOptions {
   onProgress?: (progress: ImportProgress) => void;
   /** Defaults to {@link DEFAULT_ATTACHMENT_LIMITS}. */
   attachmentLimits?: AttachmentLimits;
+  /** Reuse an operation ID to deduplicate even after the caller has received the final result. */
+  resumeId?: string;
   /** Physical archive byte cap before loading into memory (defaults to 512 MiB). */
   maxArchiveFileBytes?: number;
   /** Maximum ZIP central directory entry count (defaults to 20,000). */
@@ -131,6 +144,7 @@ export interface ImportSummary {
   attachment_count: number;
   skipped_count: number;
   overwritten_count: number;
+  diagnostics?: BatchDiagnostic[];
 }
 
 interface VfsFolderEnsurer {
@@ -219,7 +233,7 @@ function ensureManifestFolders(folderEnsurer: VfsFolderEnsurer, manifest: Manife
   const manifestFolders = (manifest as Manifest & { folders?: unknown }).folders;
   if (!Array.isArray(manifestFolders)) return;
   for (const folderPath of manifestFolders) {
-    if (typeof folderPath === 'string' && folderPath.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(folderPath)) {
+    if (typeof folderPath === 'string' && folderPath.length > 0 && !/\p{Cc}/u.test(folderPath)) {
       folderEnsurer.ensurePath(folderPath);
     }
   }
@@ -246,8 +260,10 @@ function report(options: ImportOptions, progress: ImportProgress): void {
   options.onProgress?.(progress);
 }
 
+const activeImports = new WeakSet<SqlExecutor>();
+
 export async function importNotes(options: ImportOptions): Promise<ImportSummary> {
-  const zip = await openImportZip(
+  const { zip, bytes } = await openImportZip(
     options.filePath,
     options.maxArchiveFileBytes ?? MAX_IMPORT_ARCHIVE_FILE_BYTES,
     () => report(options, {
@@ -264,7 +280,15 @@ export async function importNotes(options: ImportOptions): Promise<ImportSummary
     manifest = parsed as Manifest;
   }
   if (manifest !== null && manifest.schema_version === SCHEMA_VERSION) {
-    return importDocumentArchive(options, entries, manifest, textBudget);
+    const digest = createHasherSync('SHA-256').update(bytes)
+      .update(JSON.stringify([options.baseDir, options.conflictStrategy, options.resumeId ?? null])).digestHex();
+    if (activeImports.has(options.conn)) validation('Document import already running');
+    activeImports.add(options.conn);
+    try {
+      return await importDocumentArchive(options, entries, manifest, textBudget, `notes:${digest}`);
+    } finally {
+      activeImports.delete(options.conn);
+    }
   }
   if (manifest !== null && manifest.schema_version !== 2) {
     validation(`不支持的备份格式版本: ${manifest.schema_version}，请使用新版本导出后重新导入`);
@@ -539,173 +563,384 @@ async function importUnifiedZip(
   };
 }
 
+type DocumentSlot = { kind: 'note' | 'revision'; index: number; load: () => Promise<ExportNote | NoteRevision> };
+
+interface ImportItem {
+  position: number;
+  source_id: string;
+  resource_id: string | null;
+  target_id: string | null;
+  has_relations: number;
+  overwritten: number;
+  skipped: number;
+}
+
+function documentSlots(
+  documents: DocumentArchive,
+  entries: ReadonlyMap<string, ArchiveEntry>,
+  budget: TextInflationBudget,
+): DocumentSlot[] {
+  const slots: DocumentSlot[] = [];
+  function add(kind: DocumentSlot['kind'], inline: (ExportNote | NoteRevision)[], files: string[]) {
+    if (!Array.isArray(inline) || !Array.isArray(files)) validation('Invalid document index');
+    let index = 0;
+    for (const item of inline) slots.push({ kind, index: index++, load: async () => item });
+    for (const path of files) {
+      const entry = entries.get(path);
+      if (entry === undefined) validation(`Missing document archive: ${path}`);
+      budget.reserve(entry);
+      slots.push({
+        kind, index: index++,
+        async load() {
+          // The directory size was charged once above. Every inflation still verifies actual size and CRC.
+          const bytes = await entry.bytes(entry.size, 'Archive JSON exceeds declared size');
+          try {
+            return decodeJson(decodeUtf8Lossy(bytes)) as ExportNote | NoteRevision;
+          } catch (error) {
+            if (error instanceof NoteSerializationError || error instanceof SyntaxError) throw new BatchItemError('invalid_json');
+            throw error;
+          }
+        },
+      });
+    }
+  }
+  add('note', documents.notes ?? [], documents.note_files ?? []);
+  add('revision', documents.revisions ?? [], documents.revision_files ?? []);
+  return slots;
+}
+
+/** Avoid building a full Markdown tree and a throwaway history copy for a plain document.
+ * Keep resource ownership, link resolution, format and indexing on their normal write paths. */
+function createPlainDocument(conn: SqlExecutor, note: ExportNote): string {
+  if (utf8ByteLength(note.content_md) > MAX_NOTE_CONTENT_BYTES) throw new BatchItemError('invalid_metadata');
+  const id = `note_${nanoid(10)}`;
+  const { resources, noteOwnerWrites } = noteResourceRepos();
+  const hash = vfsRepoCall(() => resources.computeHashWithSalt(note.content_md, id));
+  const { resourceId } = vfsRepoCall(() => resources.createOrReuseWithHash(
+    conn, 'note', note.content_md, hash, id, 'notes', null));
+  conn.run(`INSERT INTO notes(id,resource_id,title,tags,is_favorite,created_at,updated_at,props)
+    VALUES(?1,?2,?3,?4,?5,?6,?7,?8)`, [
+    id, resourceId, note.title, JSON.stringify(note.tags), note.is_favorite ? 1 : 0, note.created_at,
+    new Date().toISOString(), note.props == null ? null : JSON.stringify(note.props),
+  ]);
+  vfsRepoCall(() => noteOwnerWrites.bindNoteSourceIdWithConn(conn, resourceId, id));
+  noteRepository.replaceNoteLinksFromContent(id, note.content_md, conn);
+  if (!note.format) noteFormatRepository.insert(conn, noteFormatRepository.detect(id, ''));
+  return id;
+}
+
+function archiveLocator(relation: ExportRelation & { locator_json?: unknown }): NoteLocator__De | null {
+  let locator = relation.locator;
+  if (relation.locator_json !== undefined) {
+    if (typeof relation.locator_json !== 'string') return null;
+    try {
+      locator = decodeJson(relation.locator_json);
+    } catch (error) {
+      if (error instanceof NoteSerializationError || error instanceof SyntaxError) return null;
+      throw error;
+    }
+  }
+  if (locator === null || typeof locator !== 'object' || Array.isArray(locator)) return null;
+  const { type, value } = locator as { type?: unknown; value?: unknown };
+  if (relation.relation_type === 'card' && type !== 'card') return null;
+  if (relation.relation_type === 'mistake' && type !== 'question') return null;
+  if (type === 'whole'
+    || (type === 'page' && typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff)
+    || ((type === 'card' || type === 'block' || type === 'question') && typeof value === 'string')) {
+    return locator as NoteLocator__De;
+  }
+  return null;
+}
+
+function importRelations(
+  conn: SqlExecutor, job: string, index: number, target: string, note: ExportNote, resources: ReadonlyMap<string, string>,
+): void {
+  const seen = new Set<string>();
+  const relations = Array.isArray(note.relations) ? note.relations : [null];
+  for (const [i, relation] of relations.entries()) {
+    const key = `relation:${index}:${i}`;
+    if (!relation || !nonempty(relation.id) || seen.has(relation.id) || !nonempty(relation.resource_id)
+      || !['source', 'card', 'mistake'].includes(relation.relation_type)
+      || !nonempty(relation.created_at) || !nonempty(relation.updated_at)
+      || !optionalString(relation.block_id) || !optionalString(relation.invalidated_at)) {
+      recordBatchDiagnostic(conn, job, { key, code: 'invalid_relation', attempts: 1 });
+      continue;
+    }
+    const locator = archiveLocator(relation);
+    if (!locator) {
+      recordBatchDiagnostic(conn, job, { key, code: 'invalid_locator', attempts: 1 });
+      continue;
+    }
+    seen.add(relation.id);
+    const card = locator.type === 'card';
+    const resource = card ? relation.resource_id : resources.get(relation.resource_id) ?? relation.resource_id;
+    let valid = false;
+    if (!card) {
+      const status = noteRelationRepository.referenceStatus(conn, null, resource, locator);
+      valid = status.resource_exists && status.locator_exists;
+    }
+    if (valid && relation.block_id != null) {
+      const content = noteRepository.getNoteContent(target, conn) ?? '';
+      try {
+        valid = blocks(content).some(block => block.id === relation.block_id);
+      } catch {
+        valid = false;
+      }
+    }
+    conn.run(`INSERT INTO note_learning_relations
+      (id,note_id,block_id,relation_type,resource_id,locator_json,revision,invalidated_at,created_at,updated_at)
+      VALUES(?1,?2,?3,?4,?5,?6,1,?7,?8,?9)`, [
+      `nrel_${randomUUID().replaceAll('-', '')}`, target, relation.block_id ?? null,
+      relation.relation_type, resource, JSON.stringify(locator), relation.invalidated_at ?? (valid ? null : toRfc3339()),
+      relation.created_at, relation.updated_at,
+    ]);
+  }
+}
+
 async function importDocumentArchive(
-  options: ImportOptions,
-  entries: ArchiveEntry[],
-  manifest: Manifest,
-  textBudget: TextInflationBudget,
+  options: ImportOptions, entries: ArchiveEntry[], manifest: Manifest, textBudget: TextInflationBudget, job: string,
 ): Promise<ImportSummary> {
-  const documentsEntry = entries.find((entry) => entry.name === '_versions/documents.json');
+  const { conn } = options;
+  const byName = new Map(entries.map(entry => [entry.name, entry]));
+  const documentsEntry = byName.get('_versions/documents.json');
   if (documentsEntry === undefined) validation('Missing document archive: file not found');
   const documents = await readArchiveJson(documentsEntry, textBudget) as DocumentArchive;
-  documents.notes = documents.notes ?? [];
-  documents.revisions = documents.revisions ?? [];
-  documents.note_files = documents.note_files ?? [];
-  documents.revision_files = documents.revision_files ?? [];
-  for (const path of documents.note_files) {
-    const entry = entries.find((item) => item.name === path);
-    if (entry === undefined) validation(`Missing document archive: ${path}`);
-    documents.notes.push(await readArchiveJson(entry, textBudget) as ExportNote);
+  if (!documents || typeof documents !== 'object') validation('Invalid document index');
+  const slots = documentSlots(documents, byName, textBudget);
+  const noteCount = slots.filter(slot => slot.kind === 'note').length;
+  if (noteCount !== manifest.note_count || slots.length - noteCount !== manifest.version_count) {
+    validation('Document/history count mismatch');
   }
-  for (const path of documents.revision_files) {
-    const entry = entries.find((item) => item.name === path);
-    if (entry === undefined) validation(`Missing document archive: ${path}`);
-    documents.revisions.push(await readArchiveJson(entry, textBudget) as NoteRevision);
-  }
-  validateDocumentArchivePayload(documents, manifest, validateDocumentFormat);
-
   const preferences: Array<[string, unknown]> = [];
-  for (const preference of manifest.preferences ?? []) {
-    const entry = entries.find((item) => item.name === preference.file);
-    if (entry === undefined) validation(`Missing document archive: ${preference.file}`);
-    preferences.push([preference.key, await readArchiveJson(entry, textBudget)]);
-  }
-
-  const assetNamespace = `_global/import_${randomUUID().replaceAll('-', '')}`;
-  const namespace = `notes_assets/${assetNamespace}/`;
-  const { assets, pathMap } = planDocumentArchiveAssets(entries, namespace);
-  const { noteAssetPaths: required } = collectArchiveReferencedAssets(
-    documents.notes,
-    documents.revisions,
-    { includeVfsUris: false },
-  );
-  for (const path of required) {
-    if (!pathMap.has(path)) validation('Archive is missing a referenced current/history attachment');
-  }
-
-  const lineage = new Map<string, string>();
-  for (const revision of documents.revisions) {
-    for (const id of [revision.version_id, revision.parent_version_id, revision.restored_from_version_id]) {
-      if (id !== null && !lineage.has(id)) lineage.set(id, `nrev_${randomUUID().replaceAll('-', '')}`);
+  const issues: BatchDiagnostic[] = [];
+  for (const [i, preference] of (manifest.preferences ?? []).entries()) {
+    const entry = byName.get(preference?.file);
+    if (!entry || !nonempty(preference?.key)) {
+      issues.push({ key: `preference:${i}`, code: 'invalid_preference', attempts: 1 });
+      continue;
     }
+    const bytes = await textBudget.read(entry, MAX_IMPORT_TEXT_BYTES, 'Archive JSON exceeds size limit');
+    try {
+      preferences.push([preference.key, decodeJson(decodeUtf8Lossy(bytes))]);
+    } catch (error) {
+      if (!(error instanceof NoteSerializationError || error instanceof SyntaxError)) throw error;
+      issues.push({ key: `preference:${i}`, code: 'invalid_json', attempts: 1 });
+    }
+  }
+
+  if (conn.inTransaction) throw new Error('Document import requires an idle connection');
+  conn.exec(`CREATE TABLE IF NOT EXISTS __note_imports(job TEXT PRIMARY KEY, seed TEXT NOT NULL, receipt TEXT);
+    CREATE TABLE IF NOT EXISTS __note_import_items(
+      job TEXT NOT NULL, position INTEGER NOT NULL, kind TEXT NOT NULL, source_id TEXT NOT NULL,
+      resource_id TEXT, has_relations INTEGER NOT NULL, target_id TEXT,
+      skipped INTEGER NOT NULL DEFAULT 0, overwritten INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(job,position), UNIQUE(job,kind,source_id)
+    )`);
+  conn.run('INSERT OR IGNORE INTO __note_imports(job,seed) VALUES(?1,?2)', [job, randomUUID().replaceAll('-', '')]);
+  const { seed, receipt } = conn.one<{ seed: string; receipt: string | null }>(
+    'SELECT seed,receipt FROM __note_imports WHERE job=?1', [job]);
+  if (receipt !== null && options.resumeId !== undefined) return JSON.parse(receipt) as ImportSummary;
+  const namespace = `notes_assets/_global/import_${seed}/`;
+  const { assets, pathMap } = planDocumentArchiveAssets(entries, namespace);
+
+  const check = `${job}:check`;
+  const write = `${job}:write`;
+  const finish = `${job}:finish`;
+  // The preflight persists only small identifiers. Split documents are inflated individually,
+  // and resuming either pass never needs to replay a completed prefix to reconstruct its maps.
+  await runKeyedBatch({
+    conn, job: check,
+    next(after) {
+      const position = after === null ? 0 : Number(after) + 1;
+      return position < slots.length ? String(position) : undefined;
+    },
+    read: key => slots[Number(key)]!.load(),
+    apply(item, key) {
+      const slot = slots[Number(key)]!;
+      validateDocumentArchiveItem(slot.kind, item, pathMap, validateDocumentFormat);
+      const note = slot.kind === 'note' ? item as ExportNote : null;
+      const revision = item as NoteRevision;
+      const source = note?.id ?? revision.version_id;
+      if (!note && !conn.pluck("SELECT 1 FROM __note_import_items WHERE job=?1 AND kind='note' AND source_id=?2",
+        [job, revision.note_id])) throw new BatchItemError('invalid_owner');
+      const inserted = conn.run(`INSERT INTO __note_import_items(job,position,kind,source_id,resource_id,has_relations)
+        VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(job,kind,source_id) DO NOTHING`,
+      [job, Number(key), slot.kind, source, note?.resource_id ?? null,
+        note?.relations != null && (!Array.isArray(note.relations) || note.relations.length > 0) ? 1 : 0]);
+      if (!inserted.changes) throw new BatchItemError('duplicate_id');
+    },
+  });
+
+  const items = () => conn.all<ImportItem>(`SELECT position,source_id,resource_id,target_id,has_relations,overwritten,skipped
+    FROM __note_import_items WHERE job=?1 ORDER BY position`, [job]);
+  const plan = items();
+  const lineage = new Map<string, string>();
+  for (const row of plan) {
+    if (row.position >= noteCount) lineage.set(row.source_id,
+      `nrev_${createHasherSync('SHA-256').update(seed).update(row.source_id).digestHex().slice(0, 32)}`);
   }
 
   const mdFolderHints = extractMarkdownFolderHints(entries);
   const prefFolderHints = extractLegacyPreferenceFolderHints(preferences);
 
-  const written: string[] = [];
-  let summary: ImportSummary;
-  const imported = new Map<string, string>();
-  options.conn.exec('SAVEPOINT import_documents');
-  try {
-    const folderEnsurer = createVfsFolderEnsurer(options.conn);
-    ensureManifestFolders(folderEnsurer, manifest);
+  const folderEnsurer = createVfsFolderEnsurer(conn);
+  const shouldCopyAssets = plan.some(item => item.position < noteCount && !item.skipped
+    && (item.target_id || options.conflictStrategy !== 'skip' || !noteRepository.getNote(item.source_id, conn)));
+  if (shouldCopyAssets) await prepareDocumentAssets(options.baseDir, namespace, assets, options.attachmentLimits);
+  ensureManifestFolders(folderEnsurer, manifest);
 
-    let overwritten = 0;
-    let skipped = 0;
-    for (const note of documents.notes) {
-      const existing = noteRepository.getNote(note.id, options.conn);
-      if (existing !== null) {
-        if (options.conflictStrategy === 'skip'
-          || (options.conflictStrategy === 'merge_keep_newer' && isIncomingNotNewer(note.updated_at, existing.updatedAt))) {
-          skipped += 1;
-          continue;
-        }
-      }
-      note.content_md = remapAssetText(note.content_md, pathMap);
-      note.props = remapProps(note.props, pathMap);
-      let id: string;
-      if (existing !== null) {
-        const currentFormat = noteFormatRepository.get(options.conn, existing.id);
-        try {
-          noteFormatRepository.ensureSupported(currentFormat);
-        } catch (error) {
-          validation(message(error));
-        }
-        const incoming: NoteFormat = note.format ?? noteFormatRepository.detect(existing.id, note.content_md);
-        incoming.note_id = existing.id;
-        incoming.baseline_version_id = incoming.baseline_version_id === null
-          ? null : lineage.get(incoming.baseline_version_id) ?? null;
-        const before = noteRevisionRepository.snapshot(options.conn, existing.id, 'before_import');
-        options.conn.run('UPDATE note_document_revisions SET pinned=1 WHERE version_id=?1', [before]);
-        const updated = noteRepository.updateNoteWithFormat(options.conn, existing.id, {
-          title: note.title, content: note.content_md, tags: note.tags,
-          expectedUpdatedAt: existing.updatedAt,
-        }, incoming);
-        overwritten += 1;
-        id = updated.id;
-      } else {
-        const created = noteRepository.createNoteWithConn(options.conn, {
-          title: note.title, content: note.content_md, tags: note.tags,
-        });
-        options.conn.run('DELETE FROM note_document_revisions WHERE note_id=?1', [created.id]);
-        noteRevisionRepository.discardUnpublishedHistoryLogs(options.conn);
-        id = created.id;
-      }
-      options.conn.run('UPDATE notes SET props=?2, is_favorite=?3, created_at=?4 WHERE id=?1',
-        [id, note.props === null || note.props === undefined ? null : JSON.stringify(note.props),
-          note.is_favorite ? 1 : 0, note.created_at]);
-      if (note.format !== null && note.format !== undefined) {
-        const format = { ...note.format, note_id: id };
-        format.baseline_version_id = format.baseline_version_id === null
-          ? null : lineage.get(format.baseline_version_id) ?? null;
-        noteFormatRepository.insert(options.conn, format);
-      }
-      const explicitFolderPath = typeof (note as ExportNote & { folder_path?: unknown }).folder_path === 'string'
-        ? (note as ExportNote & { folder_path: string }).folder_path
-        : null;
-      const resolvedFolderPath = (explicitFolderPath !== null && explicitFolderPath.length > 0
-        ? explicitFolderPath
-        : null) ?? mdFolderHints.get(note.id) ?? prefFolderHints.get(note.id) ?? null;
-      folderEnsurer.mountNote(id, resolvedFolderPath);
-      imported.set(note.id, id);
+  function writeNote(note: ExportNote, position: number): void {
+    const existing = noteRepository.getNote(note.id, conn);
+    if (existing && (options.conflictStrategy === 'skip'
+      || (options.conflictStrategy === 'merge_keep_newer' && isIncomingNotNewer(note.updated_at, existing.updatedAt)))) {
+      conn.run('UPDATE __note_import_items SET skipped=1 WHERE job=?1 AND position=?2', [job, position]);
+      return;
     }
-    for (const revision of documents.revisions) {
-      const id = imported.get(revision.note_id);
-      if (id === undefined) continue;
-      revision.note_id = id;
-      revision.version_id = lineage.get(revision.version_id) as string;
-      revision.parent_version_id = revision.parent_version_id === null
-        ? null : lineage.get(revision.parent_version_id) ?? null;
-      revision.restored_from_version_id = revision.restored_from_version_id === null
-        ? null : lineage.get(revision.restored_from_version_id) ?? null;
-      revision.content_md = remapAssetText(revision.content_md, pathMap);
-      revision.props = remapProps(revision.props, pathMap);
-      for (const asset of revision.asset_refs) asset.value = remapAssetText(asset.value, pathMap);
-      insertArchiveRevision(options.conn, revision);
-    }
-    for (const id of imported.values()) noteRevisionRepository.snapshot(options.conn, id, 'import');
-    importRelations(options.conn, documents.notes, imported);
-    if (imported.size > 0) {
-      const attachmentBudget = new AttachmentBudget(options.attachmentLimits);
-      for (const value of assets.values()) {
-        const diskPath = resolveImportAttachmentDiskPath(options.baseDir, value.relative);
-        if (diskPath === null) validation('Unsafe attachment destination');
-        if (fileExistsOnDisk(diskPath)) filesystem(`File exists: ${diskPath}`);
-        const bytes = await attachmentBudget.read(value.entry);
-        await writeEntryToDisk(diskPath, bytes);
-        written.push(diskPath);
+    note.content_md = remapDocumentText(note.content_md, pathMap);
+    if (pathMap.size) note.props = remapProps(note.props, pathMap);
+    let id: string;
+    if (existing !== null) {
+      const currentFormat = noteFormatRepository.get(conn, existing.id);
+      try {
+        noteFormatRepository.ensureSupported(currentFormat);
+      } catch (error) {
+        validation(message(error));
       }
+      const incoming: NoteFormat = note.format ? { ...note.format }
+        : noteFormatRepository.detect(existing.id, needsStructureParse(note.content_md) ? note.content_md : '');
+      incoming.note_id = existing.id;
+      incoming.baseline_version_id = incoming.baseline_version_id === null
+        ? null : lineage.get(incoming.baseline_version_id) ?? null;
+      const before = noteRevisionRepository.snapshot(conn, existing.id, 'before_import');
+      conn.run('UPDATE note_document_revisions SET pinned=1 WHERE version_id=?1', [before]);
+      const updated = noteRepository.updateNoteWithFormat(conn, existing.id, {
+        title: note.title, content: note.content_md, tags: note.tags,
+        expectedUpdatedAt: existing.updatedAt,
+      }, incoming);
+      id = updated.id;
+    } else if (!needsStructureParse(note.content_md)) {
+      id = createPlainDocument(conn, note);
+    } else {
+      const created = noteRepository.createNoteWithConn(conn, {
+        title: note.title, content: note.content_md, tags: note.tags,
+      });
+      conn.run('DELETE FROM note_document_revisions WHERE note_id=?1', [created.id]);
+      noteRevisionRepository.discardUnpublishedHistoryLogs(conn);
+      id = created.id;
     }
-    options.conn.exec('RELEASE import_documents');
-    summary = {
-      subject_count: 0,
-      note_count: imported.size,
-      attachment_count: written.length,
-      skipped_count: skipped,
-      overwritten_count: overwritten,
-    };
-  } catch (error) {
-    try {
-      options.conn.exec('ROLLBACK TO import_documents; RELEASE import_documents');
-    } catch (rollbackError) {
-      notesLog.warnError('[notes] import_documents rollback failed', rollbackError);
+    if (existing || needsStructureParse(note.content_md)) {
+      conn.run('UPDATE notes SET props=?2, is_favorite=?3, created_at=?4 WHERE id=?1',
+        [id, note.props == null ? null : JSON.stringify(note.props), note.is_favorite ? 1 : 0, note.created_at]);
     }
-    const namespaceRoot = join(options.baseDir, 'notes_assets', ...assetNamespace.split('/'));
-    cleanupRolledBackImportFiles(written, namespaceRoot);
-    throw error;
+    if (note.format !== null && note.format !== undefined) {
+      const format = { ...note.format, note_id: id };
+      format.baseline_version_id = format.baseline_version_id === null
+        ? null : lineage.get(format.baseline_version_id) ?? null;
+      noteFormatRepository.insert(conn, format);
+    }
+    const explicitFolderPath = typeof (note as ExportNote & { folder_path?: unknown }).folder_path === 'string'
+      ? (note as ExportNote & { folder_path: string }).folder_path
+      : null;
+    const resolvedFolderPath = (explicitFolderPath !== null && explicitFolderPath.length > 0
+      ? explicitFolderPath
+      : null) ?? mdFolderHints.get(note.id) ?? prefFolderHints.get(note.id) ?? null;
+    folderEnsurer.mountNote(id, resolvedFolderPath);
+    conn.run('UPDATE __note_import_items SET target_id=?3,overwritten=?4 WHERE job=?1 AND position=?2',
+      [job, position, id, existing ? 1 : 0]);
   }
 
+  const nextItem = (after: string | null) => {
+    const pos = conn.pluck<number>(`SELECT position FROM __note_import_items WHERE job=?1 AND position>?2
+      ORDER BY position LIMIT 1`, [job, after === null ? -1 : Number(after)]);
+    return pos === undefined ? undefined : String(pos);
+  };
+  await runKeyedBatch({
+    conn, job: write, next: nextItem,
+    read: key => slots[Number(key)]!.load(),
+    apply(item, key) {
+      const position = Number(key);
+      if (position < noteCount) {
+        try {
+          writeNote(item as ExportNote, position);
+        } catch (error) {
+          if (error instanceof NoteSerializationError || (error instanceof NoteDocumentError && error.kind === 'invalid')) {
+            throw new BatchItemError('invalid_metadata');
+          }
+          throw error;
+        }
+        return;
+      }
+      const revision = item as NoteRevision;
+      const owner = conn.get<ImportItem>(
+        "SELECT target_id,skipped FROM __note_import_items WHERE job=?1 AND kind='note' AND source_id=?2",
+        [job, revision.note_id]);
+      if (owner?.skipped) return;
+      if (!owner?.target_id) throw new BatchItemError('invalid_owner');
+      insertArchiveRevision(conn, {
+        ...revision, note_id: owner.target_id, version_id: lineage.get(revision.version_id)!,
+        parent_version_id: revision.parent_version_id ? lineage.get(revision.parent_version_id) ?? null : null,
+        restored_from_version_id: revision.restored_from_version_id
+          ? lineage.get(revision.restored_from_version_id) ?? null : null,
+        content_md: remapDocumentText(revision.content_md, pathMap),
+        props: pathMap.size ? remapProps(revision.props, pathMap) : revision.props,
+        asset_refs: revision.asset_refs.map(asset => ({ ...asset, value: remapDocumentText(asset.value, pathMap) })),
+      });
+    },
+    onCommitted(key) {
+      const position = Number(key);
+      if (position < noteCount) report(options, {
+        stage: 'importing_notes', progress: Math.floor(90 * (position + 1) / noteCount),
+        current_item: null, processed: position + 1, total: noteCount,
+      });
+    },
+  });
+
+  const notes = items().filter(row => row.position < noteCount);
+  const imported = new Map<string, string>();
+  const resources = new Map<string, string>();
+  for (const row of notes) {
+    if (!row.target_id) continue;
+    imported.set(row.source_id, row.target_id);
+    if (row.resource_id) resources.set(row.resource_id,
+      conn.one<{ resource_id: string }>('SELECT resource_id FROM notes WHERE id=?1', [row.target_id]).resource_id);
+  }
+  // Forward references require the complete old-to-new resource map.
+  await runKeyedBatch({
+    conn, job: finish,
+    next(after) {
+      const i = after === null ? 0 : Number(after) + 1;
+      return i < notes.length ? String(i) : undefined;
+    },
+    async read(key) {
+      const row = notes[Number(key)]!;
+      return row.target_id && row.has_relations ? await slots[row.position]!.load() as ExportNote : null;
+    },
+    apply(note, key) {
+      const row = notes[Number(key)]!;
+      if (!row.target_id) return;
+      noteRevisionRepository.snapshot(conn, row.target_id, 'import');
+      if (note) importRelations(conn, finish, row.position, row.target_id, note, resources);
+    },
+  });
+
+  for (const phase of [check, write, finish]) {
+    for (const issue of batchDiagnostics(conn, phase)) {
+      if (issue.key.startsWith('relation:')) issues.push(issue);
+      else {
+        const position = phase === finish ? notes[Number(issue.key)]!.position : Number(issue.key);
+        const slot = slots[position]!;
+        issues.push({ ...issue, key: `${slot.kind}:${slot.index}` });
+      }
+    }
+  }
+  const summary: ImportSummary = {
+    subject_count: 0, note_count: imported.size,
+    attachment_count: imported.size > 0 ? assets.size : 0,
+    skipped_count: noteCount - imported.size,
+    overwritten_count: notes.filter(row => row.overwritten).length,
+    ...(issues.length ? { diagnostics: issues } : {}),
+  };
+  for (const issue of issues) notesLog.warn(`[notes] Archive item isolated: ${JSON.stringify(issue)}`);
   for (const [key, value] of preferences) {
     const fullKey = key.startsWith('notes.pref.') ? key : `notes.pref.${key}`;
     try {
@@ -717,6 +952,19 @@ async function importDocumentArchive(
   report(options, {
     stage: 'done', progress: 100, current_item: null,
     processed: summary.note_count, total: summary.note_count,
+  });
+  // Keep a compact receipt for explicitly idempotent operations. An ordinary subsequent
+  // import is a new user action. A failure in the final progress callback is still resumable.
+  noteRevisionRepository.transaction(conn, () => {
+    for (const phase of [check, write, finish]) forgetBatch(conn, phase);
+    forgetBatch(conn, job);
+    for (const issue of issues) recordBatchDiagnostic(conn, job, issue);
+    conn.run('DELETE FROM __note_import_items WHERE job=?1', [job]);
+    if (options.resumeId !== undefined) {
+      conn.run('UPDATE __note_imports SET receipt=?2 WHERE job=?1', [job, JSON.stringify(summary)]);
+    } else {
+      conn.run('DELETE FROM __note_imports WHERE job=?1', [job]);
+    }
   });
   return summary;
 }
@@ -734,53 +982,4 @@ function insertArchiveRevision(conn: SqlExecutor, revision: NoteRevision): void 
     JSON.stringify(revision.asset_refs), revision.content_format, revision.format_version,
     revision.serializer_version, revision.source, revision.created_at, bucket, revision.pinned ? 1 : 0,
   ]);
-}
-
-function importRelations(
-  conn: SqlExecutor,
-  notes: readonly ExportNote[],
-  imported: ReadonlyMap<string, string>,
-): void {
-  const resources = new Map<string, string>();
-  for (const note of notes) {
-    if (note.resource_id === null || !imported.has(note.id)) continue;
-    const target = imported.get(note.id) as string;
-    const row = conn.get<{ resource_id: string }>(
-      'SELECT resource_id FROM notes WHERE id=?1', [target]);
-    if (row !== undefined) resources.set(note.resource_id, row.resource_id);
-  }
-  for (const note of notes) {
-    const target = imported.get(note.id);
-    if (target === undefined) continue;
-    for (const relation of note.relations ?? []) {
-      const locator = relation.locator as { type: string; value?: unknown };
-      const card = locator.type === 'card';
-      const resource = card ? relation.resource_id : resources.get(relation.resource_id) ?? relation.resource_id;
-      let valid = false;
-      if (!card) {
-        const status = noteRelationRepository.referenceStatus(
-          conn, null, resource, locator as never);
-        valid = status.resource_exists && status.locator_exists;
-      }
-      let ownerValid = true;
-      if (relation.block_id !== null && relation.block_id !== undefined) {
-        const content = noteRepository.getNoteContent(target, conn) ?? '';
-        try {
-          ownerValid = noteFormatRepository.blocks(content).some((block) => block.id === relation.block_id);
-        } catch {
-          ownerValid = false;
-        }
-      }
-      const invalidated = relation.invalidated_at !== null
-        ? relation.invalidated_at
-        : (!valid || !ownerValid ? toRfc3339() : null);
-      conn.run(`INSERT INTO note_learning_relations
-        (id,note_id,block_id,relation_type,resource_id,locator_json,revision,invalidated_at,created_at,updated_at)
-        VALUES(?1,?2,?3,?4,?5,?6,1,?7,?8,?9)`, [
-        `nrel_${randomUUID().replaceAll('-', '')}`, target, relation.block_id,
-        relation.relation_type, resource, JSON.stringify(locator), invalidated,
-        relation.created_at, relation.updated_at,
-      ]);
-    }
-  }
 }

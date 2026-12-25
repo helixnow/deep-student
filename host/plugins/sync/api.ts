@@ -229,6 +229,8 @@ export interface SyncService {
   recordsSemanticallyEqualForSync(local: DbJson, cloud: DbJson): boolean;
   /** `get_database_sync_state`：变更日志版本/校验和/最后更新时间。 */
   getDatabaseSyncState(db: DatabaseHandle, databaseName: string): DatabaseSyncStateSnapshot;
+  /** Device rotation clears the local upload journal outside the data slots. */
+  assertNoUnconfirmedUpload(): Promise<void>;
   /**
    * `reset_sync_baseline_after_restore`：备份恢复后重建待上传基线。
    * 返回值按 Rust 顺序 `[cleaned_change_log_rows, touched_business_records]`。

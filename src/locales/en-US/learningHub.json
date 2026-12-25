@@ -1898,7 +1898,7 @@
       "invertSelection": "Invert",
       "shiftRangeHint": "Shift-click to select a range",
       "confirmDeleteInline": "Delete {{count}} question(s)? This cannot be undone",
-      "confirmResetInline": "Reset progress for {{count}} question(s)?",
+      "confirmResetInline": "Reset {{count}} question(s) to New? This clears answers, accuracy and grading results here and on other devices when they sync. Notes, tags, review plans and topic mastery are kept.",
       "confirmDeleteSingleInline": "Delete this question? This cannot be undone",
       "confirmResetSingleInline": "Reset progress for this question?",
       "confirm": "Confirm",

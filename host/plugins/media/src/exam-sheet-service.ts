@@ -1,5 +1,5 @@
 /** Desktop image archive adapter for the shared exam-sheet session implementation. */
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import type { Context } from '@deepseek-ai/cordis';
 import { hostPath as path } from '../../../platform/util/path.ts';
@@ -19,48 +19,31 @@ export function resolveImagePath(imagesDir: string, relativePath: string, log?: 
   // Rust receives raw archive paths; accept both separators, but never let a `\..\` component
   // bypass the traversal check or leak a mixed-separator path into `existsSync` / `path.join`.
   const normalized = relativePath.replaceAll('\\', '/');
-  if (path.isAbsolute(normalized)) return normalized;
-
-  const stripped = normalized.startsWith('images/') ? normalized.slice('images/'.length) : normalized;
-  const trimmed = stripped.replace(/^\/+/, '');
-  if (trimmed.split('/').some(part => part === '..')) {
-    log?.warn(`路径遍历拦截: ${relativePath} 包含 ..`);
-    return imagesDir;
-  }
-  const candidate = path.join(imagesDir, trimmed);
-
-  try {
-    const canonical = path.resolve(candidate);
-    const base = path.resolve(imagesDir);
-    if (existsSync(candidate) && existsSync(imagesDir)) {
-      const realCandidate = realPathOrNull(candidate);
-      const realBase = realPathOrNull(imagesDir);
-      if (realCandidate !== null && realBase !== null) {
-        if (realCandidate === realBase || realCandidate.startsWith(realBase + path.sep)) {
-          return realCandidate;
-        }
-        log?.warn(`路径遍历拦截: ${canonical} 不在 ${base} 内`);
-        return imagesDir;
-      }
+  const outside = (value: string) => path.isAbsolute(value) || value.split('/').includes('..');
+  let stripped = normalized.replace(/^images\//, '');
+  if (path.isAbsolute(normalized)) {
+    const relativeTo = (root: string) => path.relative(root, normalized).replaceAll('\\', '/');
+    stripped = relativeTo(imagesDir);
+    // A parent may be an alias (e.g. /var on macOS). Accept our own realpath result,
+    // but never dereference the supplied path before checking its components below.
+    if (outside(stripped) && lstatSync(imagesDir, { throwIfNoEntry: false })?.isDirectory()) {
+      stripped = relativeTo(realpathSync(imagesDir));
     }
-  } catch (error) {
-    // canonicalize 失败时退回组件级检查；仅记录，不改变解析结果。
-    log?.warn(`路径规范化失败，回退到组件检查: ${error instanceof Error ? error.message : String(error)}`);
   }
-
-  if (candidate.replaceAll('\\', '/').split('/').some(part => part === '..')) {
-    log?.warn(`路径遍历拦截: ${candidate} 包含 ..`);
+  if (outside(stripped)) {
+    log?.warn(`路径遍历拦截: ${relativePath} 超出图片目录或包含 ..`);
     return imagesDir;
   }
-  return candidate;
-}
 
-function realPathOrNull(value: string): string | null {
-  try {
-    return realpathSync(value);
-  } catch {
-    return null;
+  // Check parents even when a new crop or archive file does not exist yet.
+  let candidate = imagesDir;
+  for (const part of stripped.split('/')) {
+    candidate = path.join(candidate, part);
+    if (lstatSync(candidate, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error('整卷图片路径不能包含符号链接');
+    }
   }
+  return existsSync(candidate) ? realpathSync(candidate) : candidate;
 }
 
 const files: ReturnType<SessionDeps['files']> = {

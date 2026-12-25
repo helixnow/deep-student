@@ -8,7 +8,7 @@ import type { VfsDatabase } from '../api.ts';
 import { emitDstuWatchEvent, type LocationDeps } from './locations.ts';
 import { extractResourceInfo } from './path-utils.ts';
 import { moveCommand } from './dstu-move.ts';
-import { deleteResourceByTypeWithConn, type DstuTrashDeps } from './dstu-trash.ts';
+import { deleteResourceByTypeWithConn, emitExamChange, type DstuTrashDeps } from './dstu-trash.ts';
 import { collectDeleteManyResourceIdsWithConn } from '../repository/trash.ts';
 
 const MAX_BATCH_SIZE = 100;
@@ -77,6 +77,9 @@ export function deleteManyCommand(deps: DstuBatchDeps, paths: readonly string[])
       throw error;
     }
     for (const path of paths) emitDstuWatchEvent(deps, { type: 'deleted', path });
+    const exams = new Set(parsed.filter(item => item.resourceType === 'exams' || item.resourceType === 'exam')
+      .map(item => item.id));
+    for (const id of exams) emitExamChange(deps, 'exam', id, 'exam_deleted');
     if (resourceIdsToCleanup.length > 0) {
       void deps.index.cleanupVectors(resourceIdsToCleanup).then(() => deps.log.info(
         '[DSTU::handlers] dstu_delete_many: cleaned up vectors for %s resources', resourceIdsToCleanup.length));

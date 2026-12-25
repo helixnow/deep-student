@@ -3659,6 +3659,8 @@
   "maintenance": {
     "banner_title": "维护模式",
     "banner_description": "系统正在进行维护操作，部分功能暂时受限。",
+    "workspace_notice": "有工作区文件待核对。其他工作区仍可使用。",
+    "workspace_review": "进入恢复中心",
     "partial_degradation_title": "部分数据功能需要处理",
     "partial_degradation_description": "受影响组件：{{components}}。其他数据和功能仍可正常使用。",
     "component_unavailable": "暂不可用",

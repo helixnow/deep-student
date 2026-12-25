@@ -368,19 +368,74 @@ export function rustIsAbsolute(value: string, api: PlatformPath = nodePath): boo
   return /^[A-Za-z]:[\\/]/.test(value) || /^[\\/]{2}[^\\/]+[\\/]+[^\\/]+/.test(value);
 }
 
+function jsonTreeContainsAssetRef(root: unknown, target: string): boolean {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === null || typeof current !== 'object') continue;
+    if (Array.isArray(current)) {
+      for (let i = 0; i < current.length; i += 1) {
+        const item = current[i];
+        if (item !== null && typeof item === 'object') stack.push(item);
+      }
+      continue;
+    }
+    const record = current as Record<string, unknown>;
+    for (const [key, val] of Object.entries(record)) {
+      if ((key === 'id' || key === 'hash') && val === target) return true;
+      if (val !== null && typeof val === 'object') stack.push(val);
+    }
+  }
+  return false;
+}
+
+function documentJsonRetainsAsset(raw: string, target: string, contextLabel: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    logWarn(`[VFS::AttachmentRepo] Skipping malformed document_json (${contextLabel}): ${errorMessage(error)}`);
+    return false;
+  }
+  if (jsonTreeContainsAssetRef(parsed, target)) return true;
+  if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const answers = (parsed as Record<string, unknown>).answers;
+    if (answers !== null && typeof answers === 'object') {
+      const values = Array.isArray(answers) ? answers : Object.values(answers as Record<string, unknown>);
+      for (const entry of values) {
+        if (typeof entry !== 'string') continue;
+        let inner: unknown;
+        try {
+          inner = JSON.parse(entry);
+        } catch {
+          continue;
+        }
+        if (jsonTreeContainsAssetRef(inner, target)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function retainsAsset(conn: SqlExecutor, value: string): boolean {
   for (const table of ['qbank_papers', 'qbank_practice_drafts', 'qbank_practice_attempts']) {
     const exists = Number(conn.pluck<number>(
       "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table]) ?? 0) !== 0;
     if (!exists) continue;
-    const retained = Number(conn.pluck<number>(
-      `SELECT EXISTS(SELECT 1 FROM ${table},json_tree(document_json) j WHERE j.key IN ('id','hash') AND j.value=?1)`,
-      [value]) ?? 0) !== 0;
-    if (retained) return true;
-    const answers = Number(conn.pluck<number>(
-      `SELECT EXISTS(SELECT 1 FROM ${table},json_each(document_json,'$.answers') a,json_tree(CASE WHEN json_valid(a.value) THEN a.value ELSE '{}' END) j WHERE j.key IN ('id','hash') AND j.value=?1)`,
-      [value]) ?? 0) !== 0;
-    if (answers) return true;
+    const keys = conn.all<{ rowid: SqlValue }>(
+      `SELECT rowid FROM ${table} WHERE document_json IS NOT NULL ORDER BY rowid ASC`,
+    );
+    for (const { rowid } of keys) {
+      let raw: SqlValue | undefined;
+      try {
+        raw = conn.pluck<SqlValue>(`SELECT document_json FROM ${table} WHERE rowid = ?1`, [rowid]);
+      } catch (error) {
+        logWarn(`[VFS::AttachmentRepo] Skipping unreadable document_json (${table} rowid=${String(rowid)}): ${errorMessage(error)}`);
+        continue;
+      }
+      if (typeof raw !== 'string' || raw.length === 0) continue;
+      if (documentJsonRetainsAsset(raw, value, `${table} rowid=${String(rowid)}`)) return true;
+    }
   }
   return false;
 }

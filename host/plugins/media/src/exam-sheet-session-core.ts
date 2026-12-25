@@ -177,7 +177,7 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
   }
 
   private async copyAssetToArchive(sourceRel: string, archiveRootRel: string): Promise<string | undefined> {
-    const normalizedSource = sourceRel.trim();
+    const normalizedSource = sourceRel.trim().replaceAll('\\', '/');
     if (normalizedSource === '') return undefined;
     if (normalizedSource.startsWith(archiveRootRel)) return ensureImagesPrefix(normalizedSource);
 
@@ -196,7 +196,8 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
     const destDirAbs = this.resolveImagePath(normalizedRoot);
     try { await this.deps.files().mkdir(destDirAbs, { recursive: true }); }
     catch (error) { return failure(AppError.file_system(`创建整卷归档目录失败: ${ioText(error)}`)); }
-    try { await this.deps.files().copyFile(sourceAbs, path.join(destDirAbs, fileName)); }
+    const destAbs = this.resolveImagePath(`${normalizedRoot}/${fileName}`);
+    try { await this.deps.files().copyFile(sourceAbs, destAbs); }
     catch (error) { return failure(AppError.file_system(`复制整卷图片失败: ${ioText(error)}`)); }
     return ensureImagesPrefix(`${normalizedRoot}/${fileName}`);
   }
@@ -249,20 +250,36 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
     }
   }
 
-  private async enrichSessionDetail(detail: ExamSheetSessionDetail): Promise<void> {
-    if (detail.preview.session_id == null) {
-      detail.preview.session_id = detail.summary.id;
-      this.saveToVfsBestEffort(detail, '⚠️ 回写缺失 session_id 失败');
+  private async enrichSessionDetail(detail: ExamSheetSessionDetail, mode: 'read' | 'migrate' = 'migrate'): Promise<void> {
+    const sessionId = detail.summary.id;
+    // A preview can arrive via sync. Never adopt or edit a different exam's archive.
+    if (!sessionId || /[\\/]/.test(sessionId) || sessionId === '.' || sessionId === '..') {
+      return validationFailure('整卷会话 ID 无效');
     }
+    for (const page of detail.preview.pages) {
+      for (const ref of [page.original_image_path, ...page.cards.map(card => card.cropped_image_path)]) {
+        if (!ref) continue;
+        const parts = ref.trim().split(/[\\/]+/).filter(part => part !== '.');
+        const archive = parts.findIndex(part => part.toLowerCase() === 'exam_sheet_archive');
+        if (parts.includes('..') || (archive !== -1 && parts[archive + 1] !== sessionId)) {
+          return validationFailure('整卷图片不属于当前会话');
+        }
+      }
+    }
+
+    // Fill the projected preview only. Explicit edits already persist it via saveToVfs.
+    detail.preview.session_id ??= sessionId;
     delete detail.summary.linked_mistake_ids;
-    await this.archivePreviewAssetsIfNeeded(detail);
+    if (mode === 'migrate') await this.archivePreviewAssetsIfNeeded(detail);
     await this.hydrateMissingResolvedBboxes(detail);
   }
 
-  async getExamSheetSessionDetail(sessionId: string): Promise<ExamSheetSessionDetail> {
+  async getExamSheetSessionDetail(
+    sessionId: string, mode: 'read' | 'migrate' = 'migrate',
+  ): Promise<ExamSheetSessionDetail> {
     const detail = this.getFromVfs(sessionId);
     if (detail === null) return notFoundFailure('未找到指定的整卷会话');
-    await this.enrichSessionDetail(detail);
+    await this.enrichSessionDetail(detail, mode);
     return detail;
   }
 
@@ -500,7 +517,11 @@ export class ExamSheetSessionCordisService extends Service {
     this.core = new ExamSheetSessionCore(deps);
   }
 
-  getExamSheetSessionDetail(sessionId: string): Promise<ExamSheetSessionDetail> { return this.core.getExamSheetSessionDetail(sessionId); }
+  getExamSheetSessionDetail(sessionId: string): Promise<ExamSheetSessionDetail> {
+    // A lookup must not archive images or publish edits to the sheet and its resource.
+    return this.core.getExamSheetSessionDetail(sessionId, 'read');
+  }
+
   updateExamSheetCards(request: UpdateExamSheetCardsRequest): Promise<ExamSheetUpdateOutcome> { return this.core.updateExamSheetCards(request); }
   renameExamSheetSession(request: RenameExamSheetSessionRequest): Promise<ExamSheetSessionSummary> { return this.core.renameExamSheetSession(request); }
   decodePreview(value: unknown): ExamSheetPreviewResult { return this.core.decodePreview(value); }

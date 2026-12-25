@@ -165,6 +165,10 @@ export class DeliveryWorker {
   private readonly deps: DeliveryWorkerDeps;
   constructor(deps: DeliveryWorkerDeps) { this.deps = deps; }
 
+  isPaused(): boolean {
+    return this.deps.state.workspaceWorkers.isPaused || this.deps.coordinator.isInMaintenanceMode();
+  }
+
   /** `process_one`. */
   processOne(delivery: CompletionDelivery): ProcessOutcome {
     const { outbox, owner, log } = this.deps;
@@ -229,7 +233,7 @@ export class DeliveryWorker {
     let conn;
     try {
       conn = this.deps.storage.openFile(this.workspaceDbPath(delivery.workspaceId), {
-        label: `ws_${delivery.workspaceId} dedup`, profile: { busyTimeoutMs: 5000 }, createParentDirs: false,
+        label: `ws_${delivery.workspaceId} dedup`, profile: { readonly: true, busyTimeoutMs: 5000 }, mustExist: true, createParentDirs: false,
       });
     } catch (error) { throw new Error(`open workspace db for dedup check: ${errorText(error)}`); }
     try { return completionMessageExists(conn, delivery.workspaceId, delivery.runId); }
@@ -332,6 +336,9 @@ export class CompletionDispatcher {
   /** `tick`. */
   tick(): DispatcherTickStats {
     const stats: DispatcherTickStats = { reclaimed: 0, claimed: 0, delivered: 0, released: 0, expired: 0, failed: 0 };
+    // File sync can close workspace databases while the outbox is still writable.
+    // Do not consume attempts or interpret a file being replaced as a deletion.
+    if (this.worker.isPaused()) return stats;
     stats.reclaimed = this.outbox.reclaimExpiredClaims();
     const leaseExpiry = timestampAfterSeconds(LEASE_SECS);
     const notBefore = timestampAfterSeconds(-SELF_DELIVERY_GRACE_SECS);

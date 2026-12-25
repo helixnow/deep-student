@@ -258,7 +258,7 @@ export function registerMobileDocuments(ctx: Context) {
     files,
     async canonicalize(path) { await files().stat(path); return posix.normalize(path); },
     appDataDir: () => ctx.paths.appDataDir,
-    imagesDir: () => posix.join(ctx.paths.appDataDir, 'images'),
+    imagesDir: () => posix.join(ctx.storage.locations.activeDir, 'images'),
     ocrModels: () => ctx.get('llmOcrModels') as PdfOcrModelsPort | undefined,
     ocrPages: () => ctx.get('llmOcrPages') as LlmOcrPages | undefined,
     pdfium: () => webPdf,

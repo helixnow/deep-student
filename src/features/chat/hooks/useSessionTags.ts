@@ -4,6 +4,9 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { onChatV2Sync, onLearningSync } from '@/events/learningSync';
+import { SYNC_PROGRESS_EVENT } from '@/types/dataGovernance';
 
 interface TagInfo {
   tag: string;
@@ -40,8 +43,13 @@ export function useSessionTags(): UseSessionTagsReturn {
   const [selectedFilterTags, setSelectedFilterTags] = useState<Set<string>>(new Set());
   // 同步镜像：会话列表每次变化（新建/删除/改序）都会重跑 loadTagsForSessions，
   // 已取过的会话不应再走一次 IPC——公网 RTT 150–250ms 下这是纯等待。
-  // 标签只经本 hook 的 addTag/removeTag 改动，镜像同时在这些函数里更新。
+  // 跨端同步或冲突裁决修改标签时，通过同步/治理事件清空镜像并对当前关注会话重拉。
   const tagsBySessionRef = useRef<Map<string, string[]>>(tagsBySession);
+  const trackedSessionIdsRef = useRef<string[]>([]);
+  const refreshEpochRef = useRef(0);
+  const refreshScheduledRef = useRef(false);
+  const mountedRef = useRef(true);
+
   const applyTagsBySession = useCallback((updater: (prev: Map<string, string[]>) => Map<string, string[]>) => {
     setTagsBySession((prev) => {
       const next = updater(prev);
@@ -51,40 +59,70 @@ export function useSessionTags(): UseSessionTagsReturn {
   }, []);
 
   const loadAllTags = useCallback(async () => {
+    const epoch = refreshEpochRef.current;
     try {
       const data = await invoke<[string, number][]>('chat_v2_list_all_tags');
+      if (!mountedRef.current || epoch !== refreshEpochRef.current) return;
       setAllTags((data || []).map(([tag, count]) => ({ tag, count })));
     } catch (err) {
       console.error('[useSessionTags] Failed to load all tags:', err);
     }
   }, []);
 
-  const loadTagsForSessions = useCallback(async (sessionIds: string[]) => {
-    const known = tagsBySessionRef.current;
-    const missing = sessionIds.filter((id) => !known.has(id));
-    if (missing.length === 0) return;
+  const fetchTagsBatch = useCallback(async (sessionIds: string[], replace: boolean) => {
+    if (sessionIds.length === 0) return;
+    const epoch = refreshEpochRef.current;
     try {
       setLoading(true);
       const data = await invoke<Record<string, string[]>>('chat_v2_get_tags_batch', {
-        sessionIds: missing,
+        sessionIds,
       });
+      if (!mountedRef.current || epoch !== refreshEpochRef.current) return;
       applyTagsBySession((prev) => {
-        const next = new Map(prev);
+        const next = replace ? new Map(tagsBySessionRef.current) : new Map(prev);
+        for (const sid of sessionIds) {
+          next.set(sid, data?.[sid] ?? []);
+        }
         for (const [sid, tags] of Object.entries(data || {})) {
           next.set(sid, tags);
-        }
-        // 后端未返回的会话按「无标签」落位，避免每次列表变化都重问一遍
-        for (const sid of missing) {
-          if (!next.has(sid)) next.set(sid, []);
         }
         return next;
       });
     } catch (err) {
       console.error('[useSessionTags] Failed to load tags batch:', err);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && epoch === refreshEpochRef.current) {
+        setLoading(false);
+      }
     }
   }, [applyTagsBySession]);
+
+  const loadTagsForSessions = useCallback(async (sessionIds: string[]) => {
+    const uniqueIds = Array.from(new Set(sessionIds));
+    trackedSessionIdsRef.current = uniqueIds;
+    const known = tagsBySessionRef.current;
+    const missing = uniqueIds.filter((id) => !known.has(id));
+    if (missing.length === 0) return;
+    await fetchTagsBatch(missing, false);
+  }, [fetchTagsBatch]);
+
+  const invalidateAndReload = useCallback(() => {
+    refreshEpochRef.current += 1;
+    tagsBySessionRef.current = new Map();
+    if (refreshScheduledRef.current) return;
+    refreshScheduledRef.current = true;
+    queueMicrotask(() => {
+      refreshScheduledRef.current = false;
+      if (!mountedRef.current) return;
+      void loadAllTags();
+      const tracked = trackedSessionIdsRef.current;
+      if (tracked.length === 0) {
+        applyTagsBySession(() => new Map());
+        return;
+      }
+      void fetchTagsBatch(tracked, true);
+    });
+  }, [applyTagsBySession, fetchTagsBatch, loadAllTags]);
 
   const addTag = useCallback(async (sessionId: string, tag: string) => {
     const trimmed = tag.trim();
@@ -137,8 +175,45 @@ export function useSessionTags(): UseSessionTagsReturn {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadAllTags();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [loadAllTags]);
+
+  useEffect(() => {
+    let disposed = false;
+    const stopLearningSync = onLearningSync(invalidateAndReload);
+    const stopChatV2Sync = onChatV2Sync(invalidateAndReload);
+    const onConflictOrLocalGovernanceChange = () => {
+      invalidateAndReload();
+    };
+    const handleSyncProgress = (payload?: { phase?: string; outcome?: string } | null) => {
+      if (payload?.phase === 'completed' || payload?.outcome === 'partial') {
+        invalidateAndReload();
+      }
+    };
+    const onWindowSyncProgress = (event: Event) => {
+      handleSyncProgress((event as CustomEvent<{ phase?: string; outcome?: string } | null>).detail);
+    };
+    window.addEventListener('data-governance:local-change', onConflictOrLocalGovernanceChange);
+    window.addEventListener(SYNC_PROGRESS_EVENT, onWindowSyncProgress);
+    const unlistenSyncProgress = listen<{ phase?: string; outcome?: string }>(
+      SYNC_PROGRESS_EVENT,
+      (event) => {
+        if (!disposed) handleSyncProgress(event.payload);
+      },
+    ).catch(() => undefined);
+    return () => {
+      disposed = true;
+      stopLearningSync();
+      stopChatV2Sync();
+      window.removeEventListener('data-governance:local-change', onConflictOrLocalGovernanceChange);
+      window.removeEventListener(SYNC_PROGRESS_EVENT, onWindowSyncProgress);
+      void unlistenSyncProgress.then((unlisten) => unlisten?.());
+    };
+  }, [invalidateAndReload]);
 
   return {
     allTags,

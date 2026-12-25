@@ -3,6 +3,26 @@ import type { TableClassification } from '../classification.ts';
 export const entries: TableClassification[] = [
   {
         database: "vfs",
+        table_name: "qbank_answer_receipts",
+        primary_key: "scope_id,request_id",
+        category: "LocalRuntime",
+        conflict_policy: "NoConflict",
+        business_unique_keys: "",
+        has_json_blobs: false,
+        merge_notes: "Local answer replay receipts. Submitted answers sync independently.",
+      },
+  {
+        database: "vfs",
+        table_name: "sprint_operations",
+        primary_key: "operation_id,kind",
+        category: "LocalRuntime",
+        conflict_policy: "NoConflict",
+        business_unique_keys: "",
+        has_json_blobs: true,
+        merge_notes: "Local replay markers for VFS commits. The session receipt syncs separately.",
+      },
+  {
+        database: "vfs",
         table_name: "resources",
         primary_key: "id",
         category: "RowSync",

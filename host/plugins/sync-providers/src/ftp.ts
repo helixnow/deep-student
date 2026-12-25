@@ -30,13 +30,16 @@ import {
   CloudStorageBase,
   MEMORY_GET_BUDGET_EXCEEDED,
   MEMORY_GET_DEFAULT_BUDGET_BYTES,
+  assertSyncNotCancelled,
   ensureDeclaredLenWithinBudget,
   ensureMemoryGetMatchesDeclaredLen,
+  isSyncCancelled,
+  syncCancelSignal,
 } from './traits.ts';
 import { randomHex } from './random.ts';
 import {
   absolutePath, isBudgetExceededError, isMissingDirectoryError, isNotFoundError, joinPaths, splitParentFilename,
-  transferTimeoutMs, withRetry,
+  transferTimeoutMs, UnconfirmedRenameError, withRetry,
 } from './ftp-rules.ts';
 
 export {
@@ -410,10 +413,18 @@ class FtpSession {
   }
 
   async rename(from: string, to: string): Promise<void> {
+    assertSyncNotCancelled();
     await this.expect(`RNFR ${from}`, [350], reply =>
       new CloudStorageError('FileSystem', `FTP RENAME 失败：Invalid response: [${reply.code}] ${reply.text}`));
-    await this.expect(`RNTO ${to}`, [250], reply =>
-      new CloudStorageError('FileSystem', `FTP RENAME 失败：Invalid response: [${reply.code}] ${reply.text}`));
+    // RNFR only selects a source. Ownership can expire while waiting for 350.
+    assertSyncNotCancelled();
+    // Only an explicit negative reply establishes that RNTO failed.
+    const reply = await this.commandWithTimeout(`RNTO ${to}`, 'FTP RNTO 响应超时').catch(() => {
+      throw new UnconfirmedRenameError();
+    });
+    if (reply.code === 250) return;
+    if (reply.code < 400 || reply.code >= 600) throw new UnconfirmedRenameError();
+    throw new CloudStorageError('FileSystem', `FTP RENAME 失败：Invalid response: [${reply.code}] ${reply.text}`);
   }
 
   async sizeOrMissing(path: string): Promise<number | null> {
@@ -483,6 +494,7 @@ class FtpSession {
     });
     try {
       if (data.error) throw data.error;
+      assertSyncNotCancelled();
       awaitingReply = true;
       const verb = command.split(' ')[0];
       const reply = await this.commandWithTimeout(
@@ -574,8 +586,13 @@ class FtpSession {
     const copy = async (): Promise<void> => {
       let sent = 0;
       for await (const chunk of source) {
+        // Finish STOR and consume its reply so DELE can safely remove our partial upload.
+        if (isSyncCancelled()) break;
         sent += chunk.byteLength;
-        if (!socket.write(chunk)) await once(socket, 'drain');
+        if (!socket.write(chunk)) {
+          await once(socket, 'drain');
+          if (isSyncCancelled()) break;
+        }
         progress?.(sent, totalSize);
       }
       await new Promise<void>(resolve => { socket.end(resolve); });
@@ -602,6 +619,7 @@ export class FtpStorage extends CloudStorageBase {
   private readonly password: string;
   private readonly useTls: boolean;
   private readonly root: string;
+  private readonly unconfirmedRenames = new WeakMap<AbortSignal, Set<string>>();
 
   constructor(config: FtpConfig, root: string) {
     super();
@@ -625,6 +643,7 @@ export class FtpStorage extends CloudStorageBase {
 
   /** ftp.rs:127: connect + login share one 45 s budget. */
   private async createClient(): Promise<FtpSession> {
+    assertSyncNotCancelled();
     return withTimeout(
       this.createClientInner(),
       FTP_CONNECT_TIMEOUT_MS,
@@ -652,6 +671,7 @@ export class FtpStorage extends CloudStorageBase {
     const parts = path.replace(/^\/+|\/+$/g, '').split('/').filter(part => part !== '');
     let current = '';
     for (const part of parts) {
+      assertSyncNotCancelled();
       current = current ? `${current}/${part}` : part;
       try {
         await client.mkdir(`/${current}`);
@@ -678,8 +698,10 @@ export class FtpStorage extends CloudStorageBase {
     beforeRename?: () => Promise<void>,
   ): Promise<void> {
     const tempName = `${finalName}.tmp-${randomHex(16)}`;
+    assertSyncNotCancelled();
     try {
       await client.stor(tempName, source, fileSize, progress);
+      assertSyncNotCancelled();
       // SIZE before RNTO. A server can return 226 for a short STOR. Checking
       // only after RNTO would already have destroyed the previous version.
       const stored = await client.sizeOrMissing(tempName);
@@ -691,7 +713,8 @@ export class FtpStorage extends CloudStorageBase {
       await beforeRename?.();
       await client.rename(tempName, finalName);
     } catch (error) {
-      await client.rm(tempName).catch(() => undefined);
+      if (error instanceof UnconfirmedRenameError) client.close();
+      else await client.rm(tempName).catch(() => undefined);
       throw error;
     }
   }
@@ -712,7 +735,7 @@ export class FtpStorage extends CloudStorageBase {
   }
 
   override async put(key: string, data: Uint8Array): Promise<void> {
-    await this.withRetry(() => this.putBytes(key, data));
+    await this.withRetry(() => this.upload(key, bufferSource(data), data.byteLength));
   }
 
   /** Recheck the target after STOR and SIZE, immediately before RNFR/RNTO.
@@ -721,14 +744,19 @@ export class FtpStorage extends CloudStorageBase {
   async putWithFinalCheck(
     key: string, data: Uint8Array, maxBytes: number, check: (current: Uint8Array | null) => Promise<void>,
   ): Promise<void> {
-    await this.putBytes(key, data, async (client, filename) => {
+    await this.upload(key, bufferSource(data), data.byteLength, null, async (client, filename) => {
       await check(await this.readBoundedHere(client, filename, key, maxBytes));
     });
   }
 
-  private async putBytes(
-    key: string, data: Uint8Array, beforeRename?: (client: FtpSession, filename: string) => Promise<void>,
+  private async upload(
+    key: string, source: AsyncIterable<Uint8Array>, size: number, progress?: UploadProgressCallback | null,
+    beforeRename?: (client: FtpSession, filename: string) => Promise<void>,
   ): Promise<void> {
+    // The sync command can retry a put or fall back from putFile to put.
+    // Block that key for this run only. A new sync gets a fresh signal.
+    const run = syncCancelSignal();
+    if (run && this.unconfirmedRenames.get(run)?.has(key)) throw new UnconfirmedRenameError();
     const client = await this.createClient();
     try {
       await client.cwd('/');
@@ -742,10 +770,18 @@ export class FtpStorage extends CloudStorageBase {
         await client.cwd(absolutePath(fullParent));
       }
 
-      await this.uploadReaderAtomic(client, filename, bufferSource(data), data.byteLength, null,
+      await this.uploadReaderAtomic(client, filename, source, size, progress,
         beforeRename && (() => beforeRename(client, filename)));
+    } catch (error) {
+      if (run && error instanceof UnconfirmedRenameError) {
+        const keys = this.unconfirmedRenames.get(run) ?? new Set<string>();
+        keys.add(key);
+        this.unconfirmedRenames.set(run, keys);
+      }
+      throw error;
     } finally {
-      await client.quit();
+      // QUIT cannot undo a confirmed rename or change the outcome of a failed upload.
+      await client.quit().catch(() => defaultLogSink().warn('[FtpStorage] 上传后关闭 FTP 会话失败'));
     }
   }
 
@@ -926,6 +962,8 @@ export class FtpStorage extends CloudStorageBase {
           }
         }
 
+        // Only live deletes are guarded. A cancelled upload can still discard its own temporary file.
+        assertSyncNotCancelled();
         try {
           await client.rm(filename);
         } catch (error) {
@@ -976,25 +1014,7 @@ export class FtpStorage extends CloudStorageBase {
     return this.withRetry(async () => {
       const hasher = sha256Hasher();
       progress?.(0, fileSize);
-
-      const client = await this.createClient();
-      try {
-        await client.cwd('/');
-        await this.ensureDirectory(client, this.root);
-        await client.cwd(absolutePath(this.root));
-
-        const [parentPath, filename] = splitParentFilename(key);
-        if (parentPath) {
-          const fullParent = this.remotePath(parentPath);
-          await this.ensureDirectory(client, fullParent);
-          await client.cwd(absolutePath(fullParent));
-        }
-
-        const source = this.fileSource(localPath, hasher);
-        await this.uploadReaderAtomic(client, filename, source, fileSize, progress);
-      } finally {
-        await client.quit();
-      }
+      await this.upload(key, this.fileSource(localPath, hasher), fileSize, progress);
       return hasher.digestHex();
     });
   }

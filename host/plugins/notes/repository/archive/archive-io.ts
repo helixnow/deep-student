@@ -7,6 +7,7 @@ import {
   filesystem,
   isPathTraversal,
   message,
+  resolveImportAttachmentDiskPath,
   resolveSafePathUnder,
   sanitizeFilename,
   stripNotesAssetsPrefix,
@@ -15,17 +16,14 @@ import {
   type ExportNote,
 } from '../export-common.ts';
 import { notesLog } from '../log.ts';
-
-export function fileExistsOnDisk(path: string): boolean {
-  return notesLocalRuntime().exists(path);
-}
+import { AttachmentBudget, type ArchiveEntry, type AttachmentLimits } from './zip-security.ts';
 
 /** Validates file existence/type/size before loading into memory and parsing with JSZip. */
 export async function openImportZip(
   filePath: string,
   maxArchiveFileBytes: number,
   onParsingStart?: () => void,
-): Promise<JSZip> {
+): Promise<{ zip: JSZip; bytes: Uint8Array }> {
   const runtime = notesLocalRuntime();
   if (!runtime.exists(filePath)) validation('导入文件不存在');
   let archiveStat;
@@ -48,7 +46,7 @@ export async function openImportZip(
   try {
     // JSZip installs global polyfills; load lazily only during archive I/O.
     const { default: Zip } = await import('jszip');
-    return await Zip.loadAsync(bytes);
+    return { zip: await Zip.loadAsync(bytes), bytes };
   } catch (error) {
     filesystem(`读取归档文件失败: ${message(error)}`);
   }
@@ -106,6 +104,37 @@ export function cleanupRolledBackImportFiles(
   }
 }
 
+export async function prepareDocumentAssets(
+  baseDir: string,
+  namespace: string,
+  assets: ReadonlyMap<string, { entry: ArchiveEntry; relative: string }>,
+  limits?: AttachmentLimits,
+): Promise<void> {
+  const budget = new AttachmentBudget(limits);
+  const runtime = notesLocalRuntime();
+  const written: string[] = [];
+  try {
+    for (const { entry, relative } of assets.values()) {
+      const path = resolveImportAttachmentDiskPath(baseDir, relative);
+      if (path === null) validation('Unsafe attachment destination');
+      const bytes = await budget.read(entry);
+      if (runtime.exists(path)) {
+        // On resume the per-import namespace may already hold durable attachments.
+        const existing = runtime.readBytes(path);
+        if (existing.length !== bytes.length || !bytes.every((byte, i) => byte === existing[i])) {
+          filesystem(`File exists: ${path}`);
+        }
+        continue;
+      }
+      await writeEntryToDisk(path, bytes);
+      written.push(path);
+    }
+  } catch (error) {
+    cleanupRolledBackImportFiles(written, join(baseDir, namespace));
+    throw error;
+  }
+}
+
 function defaultExportName(): string {
   const now = new Date();
   const pad = (value: number) => String(value).padStart(2, '0');
@@ -117,7 +146,7 @@ export function resolveExportOutputPath(
   requested: string | null,
   baseDir: string,
   appDataDir: string | undefined,
-  single: ExportNote | null,
+  single: Pick<ExportNote, 'id' | 'title'> | null,
 ): string {
   const runtime = notesLocalRuntime();
   if (requested !== null) {
@@ -135,10 +164,13 @@ export function resolveExportOutputPath(
   return join(exportsDir, `note_export_${sanitizeFilename(single.title)}_${single.id}.zip`);
 }
 
-export async function writeExportZipFile(
-  outputPath: string,
-  populateZip: (zip: JSZip) => void,
-): Promise<void> {
+export async function createExportZip(): Promise<JSZip> {
+  // Load JSZip only during archive I/O to avoid global polyfills at worker startup.
+  const { default: Zip } = await import('jszip');
+  return new Zip();
+}
+
+export async function writeExportZipFile(outputPath: string, zip: JSZip): Promise<void> {
   const runtime = notesLocalRuntime();
   const parent = dirname(outputPath);
   try {
@@ -146,10 +178,6 @@ export async function writeExportZipFile(
   } catch (error) {
     filesystem(`创建导出目录失败: ${message(error)} (${parent})`);
   }
-  // JSZip installs global polyfills. Load it only for archive I/O, never at mobile worker startup.
-  const { default: Zip } = await import('jszip');
-  const zip = new Zip();
-  populateZip(zip);
 
   let bytes: Uint8Array;
   try {

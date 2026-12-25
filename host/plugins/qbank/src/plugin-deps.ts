@@ -3,7 +3,7 @@
  * per-call host builders and the shared command error mapping.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { CommandError } from '../../../kernel/api.ts';
+import { CommandError, type CallContext } from '../../../kernel/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import { ExamSheetSessionError, type ExamSheetSessionService } from '../../media/api.ts';
 import type {
@@ -47,7 +47,7 @@ export interface QbankPluginDeps {
   readonly paperExports: PaperExportBridge;
   paperExportHost(): PaperExportHost;
   blobsDir(): string;
-  questionHost(): QuestionServiceHost;
+  questionHost(call?: CallContext): QuestionServiceHost;
   gradingHost(): GradingHost;
   generationHost(): GenerationCommandHost;
   gradingEmitter(): GradingEmitter;

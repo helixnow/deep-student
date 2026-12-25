@@ -103,6 +103,8 @@ export interface QuestionBankEditorProps {
   onSubmitAnswer?: (questionId: string, answer: string, questionType?: QuestionType, displayed?: Question) => Promise<SubmitResult>;
   /** A persisted drill starts a new round only after this one has been archived. */
   onRestartDrill?: () => void;
+  /** Read-only answers restored from a persisted immediate-practice draft (never auto-submitted). */
+  initialRoundAnswers?: Record<string, string>;
   onNavigate?: (index: number) => void;
   onModeChange?: (mode: PracticeMode, tag?: string) => void;
   onMarkCorrect?: (questionId: string, isCorrect: boolean) => Promise<void>;
@@ -153,6 +155,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   selectedTag: selectedTagProp,
   onSubmitAnswer,
   onRestartDrill,
+  initialRoundAnswers,
   onNavigate,
   onModeChange,
   onMarkCorrect,
@@ -1241,8 +1244,58 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
     />
   ) : null;
 
+  const resetInRoundIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!onRestartDrill || !practiceSession) return ids;
+    const answered = new Set(practiceSession.answeredIds);
+    for (const q of questions) {
+      if (answered.has(q.id) && q.attemptCount === 0) {
+        ids.add(q.id);
+      }
+    }
+    return ids;
+  }, [onRestartDrill, practiceSession, questions]);
+
+  const isCurrentPreviouslyAnsweredInRound = Boolean(
+    onRestartDrill &&
+      !browseMode &&
+      currentQuestion &&
+      !submitResult &&
+      practiceSession?.answeredIds.includes(currentQuestion.id),
+  );
+  const isCurrentResetInRound = Boolean(
+    currentQuestion && resetInRoundIds.has(currentQuestion.id),
+  );
+  const currentInitialRoundAnswer = currentQuestion
+    ? initialRoundAnswers?.[currentQuestion.id]?.trim()
+    : undefined;
+
+  const previousRoundAnswerBannerNode = isCurrentPreviouslyAnsweredInRound ? (
+    <div
+      role="status"
+      data-testid="practice-round-previous-answer-banner"
+      className="mb-3 flex items-start gap-2 rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+    >
+      <WarningCircle
+        size={15}
+        className={cn('mt-0.5 shrink-0', isCurrentResetInRound ? 'text-warning' : 'text-primary')}
+        aria-hidden="true"
+      />
+      <div className="min-w-0 space-y-1">
+        <p>{t(isCurrentResetInRound ? 'batch.drillPreviousAnswerReset' : 'batch.drillPreviousAnswerKept')}</p>
+        {currentInitialRoundAnswer && (
+          <p className="text-foreground/80">
+            {t('batch.drillPreviousAnswerValue', { answer: currentInitialRoundAnswer })}
+          </p>
+        )}
+      </div>
+    </div>
+  ) : null;
+
   const answerInputNode = (
-    <QuestionAnswerInputSection
+    <>
+      {previousRoundAnswerBannerNode}
+      <QuestionAnswerInputSection
       currentQuestion={currentQuestion}
       qType={qType}
       isChoiceQuestion={isChoiceQuestion}
@@ -1274,6 +1327,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       onAnswerImageSelect={(files) => { void handleAnswerImageSelect(files); }}
       onRemoveAnswerImage={removeAnswerImage}
     />
+    </>
   );
 
   const completionCelebrationNode = showCompletionCelebration && completionStats ? (
@@ -1281,6 +1335,7 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       stats={{ ...completionStats, correctCount: practiceSession?.correctQuestionCount ?? completionStats.correctCount }}
       recorded={Boolean(onRestartDrill)}
       awaitingGrade={Object.values(practiceSession?.answeredResults ?? {}).some(value => value == null)}
+      resetInRoundCount={resetInRoundIds.size}
       onRestart={() => {
         if (onRestartDrill) {
           onRestartDrill();

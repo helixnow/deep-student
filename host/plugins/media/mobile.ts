@@ -105,8 +105,8 @@ export default definePlugin({
       if (repo === undefined) throw new CommandError(AppError.configuration('VFS repository service not configured'));
       return repo;
     };
-    // 与桌面共享题目投影、改名和裁剪，文件操作限制在应用的 images 目录内。
-    const imagesDir = () => posix.join(ctx.paths.appDataDir, 'images');
+    // 与桌面共享题目投影、改名和裁剪，文件操作限制在活动槽的 images 目录内。
+    const imagesDir = () => posix.join(ctx.storage.locations.activeDir, 'images');
     new ExamSheetSessionCordisService(ctx, {
       db: () => vfsDatabase().getConnSafe(),
       exams: () => vfsRepo().exams,

@@ -113,6 +113,16 @@ export interface AssetTombstones {
   updated_at: string;
 }
 
+/** Local read result only. Merging by path discards other writers' sequences. */
+export interface TombstoneDeltaSources {
+  readonly events?: readonly TombstoneEvent[];
+  /** A device can have both a legacy and a hashed manifest. Keep both lists. */
+  readonly manifestSources?: readonly (readonly [source: string, keys: readonly string[]])[];
+}
+
+export type AssetTombstoneDelta = AssetTombstones & TombstoneDeltaSources;
+export type BlobTombstoneDelta = BlobTombstones & TombstoneDeltaSources;
+
 /** `tombstone.rs:135-139`。 */
 export interface WorkspaceTombstoneEntry {
   deleted_at: string;
@@ -276,14 +286,14 @@ export interface TombstoneSupport {
     storage: TombstoneStorage,
     codec: PayloadCodec,
     watermarkFor: TombstoneWatermarkLookup,
-  ): Promise<[BlobTombstones, TombstoneWatermarkAdvance[]]>;
+  ): Promise<[BlobTombstoneDelta, TombstoneWatermarkAdvance[]]>;
   downloadBlobTombstonesForDevice(storage: TombstoneStorage, codec: PayloadCodec, deviceId: string): Promise<BlobTombstones>;
   downloadAssetTombstones(storage: TombstoneStorage, codec: PayloadCodec): Promise<AssetTombstones>;
   downloadAssetTombstonesAfter(
     storage: TombstoneStorage,
     codec: PayloadCodec,
     watermarkFor: TombstoneWatermarkLookup,
-  ): Promise<[AssetTombstones, TombstoneWatermarkAdvance[]]>;
+  ): Promise<[AssetTombstoneDelta, TombstoneWatermarkAdvance[]]>;
   downloadAssetTombstonesForDevice(storage: TombstoneStorage, codec: PayloadCodec, deviceId: string): Promise<AssetTombstones>;
   downloadWorkspaceTombstones(storage: TombstoneStorage, codec: PayloadCodec): Promise<WorkspaceTombstones>;
   downloadWorkspaceTombstonesAfter(

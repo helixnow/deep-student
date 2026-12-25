@@ -7,7 +7,7 @@ import { compareLwwTimestamps, compareTimestamps } from './lww.ts';
 import type { UnsyncedItemKind } from '../../../../contracts/ipc/generated/L20-sync.ts';
 import { sanitizeAssetKey, casefoldKey, decodeAssetKey, isSyncedAssetKey } from './asset-filenames.ts';
 import { assetLocalPath } from './asset-paths.ts';
-import { isPortableAssetEnabled, type PortableAssetOptions } from './portable-assets.ts';
+import { assetReferenceMatches, isPortableAssetEnabled, type PortableAssetOptions } from './portable-assets.ts';
 import { blobRelativePathProblem } from './file-manifest.ts';
 import { calculateFileHash } from '../../sync-providers/api.ts';
 import { compareUtf8 } from '../../../platform/util/portable.ts';
@@ -107,6 +107,8 @@ export function assetDeletionsByPath(...sources: Deletions[]): Record<string, { 
   for (const entries of sources) {
     for (const [raw, value] of Object.entries(entries)) {
       const key = sanitizeAssetKey(raw) ?? raw;
+      // A legacy deletion cannot hide a managed package marker during a later merge.
+      if (!isPortableAssetEnabled(key)) continue;
       if (!result[key] || unsyncedTimestampAfter(value.deleted_at, result[key]!.deleted_at)) result[key] = value;
     }
   }
@@ -186,7 +188,7 @@ export async function classifyBlobs(manifest: FileManifest<BlobEntry>, blobsDir:
 
 export async function classifyAssets(
   manifest: FileManifest<AssetEntry>, active: string, app: string, encrypted: boolean, options: PortableAssetOptions = {},
-  filterMobileKeys?: (index: Map<string, string>) => Promise<void>,
+  filterPluginKeys?: (index: Map<string, string>) => Promise<void>,
 ): Promise<UnsyncedItem[]> {
   const items: UnsyncedItem[] = [];
   const canonicalToCloud = new Map<string, string>();
@@ -204,7 +206,7 @@ export async function classifyAssets(
         detail: '云端 key 不在同步的资产目录内，已拒绝落地' });
       continue;
     }
-    if (!isPortableAssetEnabled(canonical, options)) continue;
+    if (!isPortableAssetEnabled(canonical, options) || !assetReferenceMatches(canonical, manifest.entries.get(key)!.object_key)) continue;
     const current = canonicalToCloud.get(canonical);
     if (current === undefined) { canonicalToCloud.set(canonical, key); continue; }
     const replace = key === canonical && current !== canonical;
@@ -215,7 +217,7 @@ export async function classifyAssets(
         size: manifest.entries.get(shadowed)!.size, detail: '与另一云端条目在文件名净化后重名且内容不同，本地无法同时物化' }]);
     }
   }
-  if (options.mobile) await filterMobileKeys?.(canonicalToCloud);
+  await filterPluginKeys?.(canonicalToCloud);
   for (const [canonical, item] of shadowedItems) if (canonicalToCloud.has(canonical)) items.push(item);
   const dirs = new Map<string, Set<string>>();
   const localPaths = new Map<string, string>();

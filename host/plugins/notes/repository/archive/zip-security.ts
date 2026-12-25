@@ -70,6 +70,13 @@ export class TextInflationBudget {
     this.maxTotalBytes = maxTotalBytes;
   }
 
+  // Reserve each indexed member once, including members already verified on a prior run.
+  reserve(entry: ArchiveEntry): void {
+    if (entry.size > MAX_IMPORT_TEXT_BYTES) validation('Archive JSON exceeds size limit');
+    this.used += entry.size;
+    if (this.used > this.maxTotalBytes) validation('Archive text entries exceed total size limit');
+  }
+
   async read(entry: ArchiveEntry, perEntryMaxBytes: number, perEntryOverflow: string): Promise<Uint8Array> {
     if (entry.size > perEntryMaxBytes) validation(perEntryOverflow);
     const ratioLimit = Math.max(entry.compressedSize * MAX_ATTACHMENT_COMPRESSION_RATIO, ATTACHMENT_RATIO_FLOOR_BYTES);
@@ -93,9 +100,12 @@ interface InflateStream {
 }
 
 /** JSZip `internalStream` (runtime API, missing from its typings) with a running byte count. */
-function inflateBounded(file: JSZip.JSZipObject, limit: number, overflow: string): Promise<Uint8Array> {
+function inflateBounded(file: JSZip.JSZipObject, limit: number, overflow: string, declared: number): Promise<Uint8Array> {
   const stream = (file as unknown as { internalStream(type: 'uint8array'): InflateStream }).internalStream('uint8array');
   return new Promise((resolve, reject) => {
+    // Indexed JSON entries supply an exact, budgeted size. Fill a single buffer as chunks arrive.
+    const output = limit > 0 && limit <= MAX_IMPORT_TEXT_BYTES && limit === declared
+      ? new Uint8Array(limit) : null;
     const chunks: Uint8Array[] = [];
     let total = 0;
     let settled = false;
@@ -108,7 +118,8 @@ function inflateBounded(file: JSZip.JSZipObject, limit: number, overflow: string
         try { validation(overflow); } catch (error) { reject(error); }
         return;
       }
-      chunks.push(chunk);
+      if (output) output.set(chunk, total - chunk.length);
+      else chunks.push(chunk);
     });
     stream.on('error', (error) => {
       if (settled) return;
@@ -118,6 +129,7 @@ function inflateBounded(file: JSZip.JSZipObject, limit: number, overflow: string
     stream.on('end', () => {
       if (settled) return;
       settled = true;
+      if (output) { resolve(output.subarray(0, total)); return; }
       const out = new Uint8Array(total);
       let offset = 0;
       for (const chunk of chunks) {
@@ -189,11 +201,11 @@ export function entriesOf(zip: JSZip, maxEntries: number = MAX_ARCHIVE_ENTRIES):
         compressedSize: data?.compressedSize ?? 0,
         crc32: expected,
         bytes: async (limit: number, overflow: string) => {
-          const bytes = await inflateBounded(file, limit, overflow);
+          const bytes = await inflateBounded(file, limit, overflow, size);
           if (expected !== null && crc32Of(bytes) !== expected >>> 0) {
             filesystem(`Zip read error: invalid checksum for ${file.name}`);
           }
-          if (size > 0 && bytes.length !== size) {
+          if (bytes.length !== size) {
             filesystem(`Zip read error: size mismatch for ${file.name}`);
           }
           return bytes;

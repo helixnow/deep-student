@@ -3307,6 +3307,56 @@
             "type": "string"
           },
           "optional": false
+        },
+        {
+          "key": "strategySelection",
+          "rustName": "strategy_selection",
+          "schema": {
+            "type": "object",
+            "description": "Required for sync.merge_strategy. Use the exact displayed row, or null only after observing its absence.",
+            "required": [
+              "intent",
+              "expected"
+            ],
+            "properties": {
+              "intent": {
+                "type": "string",
+                "const": "select"
+              },
+              "expected": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "value",
+                      "updatedAt"
+                    ],
+                    "properties": {
+                      "value": {
+                        "type": "string",
+                        "enum": [
+                          "keep_latest",
+                          "keep_local",
+                          "use_cloud",
+                          "manual"
+                        ]
+                      },
+                      "updatedAt": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false
+          },
+          "optional": true
         }
       ],
       "injected": [

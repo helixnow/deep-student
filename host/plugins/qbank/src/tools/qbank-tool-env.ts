@@ -110,7 +110,8 @@ export class QbankToolEnv {
 
   /** `ctx.services.get::<QuestionBankService>()`. */
   service(): QuestionServiceHost | null {
-    return this.deps.repos() === null ? null : this.deps.questionHost();
+    // Tools publish their own action and runId, and stay silent without a window.
+    return this.deps.repos() === null ? null : { ...this.deps.questionHost(), onLearningChange: undefined };
   }
 
   /** qbank_executor.rs:1505 `require_service`. */

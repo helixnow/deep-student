@@ -49,6 +49,7 @@ import {
 } from "@/components/ui/shad/Table";
 import { AppSelect } from "@/components/ui/app-menu";
 import { CloudStorageSection } from "../CloudStorageSection";
+import { SyncStrategyNotice } from "../cloud-sync/SyncStrategyNotice";
 import { getFailedSyncRequest, readSyncDestination, runWithSyncRequest } from "../cloud-sync/syncRetry";
 import { DevicePairingSection } from "../DevicePairingSection";
 import {
@@ -179,6 +180,7 @@ export interface SyncTabProps {
   syncStatus: SyncStatusResponse | null;
   conflicts: ConflictDetectionResponse | null;
   loading: boolean;
+  statusLoading?: boolean;
   onRefresh: () => void;
   onDetectConflicts: () => void;
   /** @deprecated 批量清单级覆盖接口已停用；冲突处理统一走记录级面板 */
@@ -190,7 +192,7 @@ export interface SyncTabProps {
   /** 外部请求聚焦到记录级冲突面板的信号计数 */
   externalConflictFocusSignal?: number;
   cloudSyncConfigured: boolean;
-  cloudSyncSummary: { provider: StorageProvider; root?: string } | null;
+  cloudSyncSummary: { provider: StorageProvider; root?: string; destination?: SafeCloudStorageConfig } | null;
   syncRunning: boolean;
   syncProgress: SyncProgress | null;
   /** 已发出取消请求、等待后端停止 */
@@ -198,7 +200,7 @@ export interface SyncTabProps {
   /** 请求取消当前同步；未提供时不显示取消按钮 */
   onCancelSync?: () => void;
   syncStrategy: MergeStrategy;
-  onSyncStrategyChange: (strategy: MergeStrategy) => void;
+  onSyncStrategyChange: (strategy: MergeStrategy) => void | Promise<boolean>;
   showCloudSettingsEditor: boolean;
   onToggleCloudSettingsEditor: () => void;
   onSetCloudSettingsEditorOpen: (open: boolean) => void;
@@ -246,6 +248,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   syncStatus,
   conflicts,
   loading,
+  statusLoading = loading,
   onRefresh,
   onDetectConflicts,
   unresolvedConflictCount = 0,
@@ -269,6 +272,13 @@ export const SyncTab: React.FC<SyncTabProps> = ({
 }) => {
   const { t, i18n } = useTranslation(["data", "common", "sync", "cloudStorage"]);
   const [cloudEditorMounted, setCloudEditorMounted] = React.useState(showCloudSettingsEditor);
+  const strategySave = React.useSyncExternalStore(
+    subscribeGlobalSyncStore,
+    () => getGlobalSyncStoreSafe()?.getState?.().strategySave ?? null,
+    () => null,
+  );
+  const strategyBlocked = Boolean(strategySave);
+  const mergeDisabled = loading || syncRunning || strategyBlocked;
   const [quarantineCount, setQuarantineCount] = React.useState(0);
   const quarantineRequest = React.useRef(0);
   const [recordRoot, setRecordRoot] = React.useState<VerifiedRecordRoot | null>(null);
@@ -313,6 +323,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   const handleRunSyncGuarded = React.useCallback(
     (direction: SyncProgressDirection, confirmedTarget?: SafeCloudStorageConfig, previewId?: string) => {
       if (syncRunning || getGlobalSyncStoreSafe()?.getState?.().isSyncing) return false;
+      if (strategyBlocked) return false;
       if (hasUnsavedCloudDraft || readHasUnsavedCloudDraft()) {
         showGlobalNotification(
           "warning",
@@ -330,7 +341,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
         showGlobalNotification("warning", t("data:governance.initialize_target_changed"));
         return false;
       }
-      const target = confirmedTarget ?? readSyncDestination();
+      const target = confirmedTarget ?? cloudSyncSummary?.destination ?? readSyncDestination();
       return runWithSyncRequest({ direction, target }, () => {
         if (previewId) return onRunSync(direction, syncStrategy, target, previewId);
         if (target) return onRunSync(direction, syncStrategy, target);
@@ -338,10 +349,12 @@ export const SyncTab: React.FC<SyncTabProps> = ({
       });
     },
     [
+      cloudSyncSummary?.destination,
       hasUnsavedCloudDraft,
       onRunSync,
       onSetCloudSettingsEditorOpen,
       showCloudSettingsEditor,
+      strategyBlocked,
       syncRunning,
       syncStrategy,
       t,
@@ -352,7 +365,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   const canRetry = !failedRequest || (failedRequest.target &&
     failedRequest.direction !== "initialize_empty" && failedRequest.direction !== "upload_missing");
   const retrySync = () => {
-    if (syncRunning || loading || hasUnsavedCloudDraft || readHasUnsavedCloudDraft()) return;
+    if (mergeDisabled || hasUnsavedCloudDraft || readHasUnsavedCloudDraft()) return;
     const request = getFailedSyncRequest(syncProgress);
     if (!request) return onRetrySync?.();
     if (!request.target || request.direction === "initialize_empty" || request.direction === "upload_missing") {
@@ -456,7 +469,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   const statusKnown = syncStatus !== null && hasCompleteSyncStatus(syncStatus);
   const statusNotice = syncStatus && syncDatabases.length > 0
     ? t("data:governance.presync_partial")
-    : loading ? t("common:status.loading") : t("data:governance.presync_unknown");
+    : statusLoading ? t("common:status.loading") : t("data:governance.presync_unknown");
   const latestSyncAt = React.useMemo(
     () => resolveLatestSyncTimestamp(syncStatus),
     [syncStatus]
@@ -607,6 +620,9 @@ export const SyncTab: React.FC<SyncTabProps> = ({
           <div className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
             <Cloud size={16} />
             {t("data:governance.pending_changes")}
+            <span role="status" aria-live="polite" aria-atomic="true" className="text-xs text-foreground">
+              {statusLoading && syncStatus ? t("common:refreshing") : null}
+            </span>
           </div>
           <div className="flex items-center gap-2">
             <div className="text-2xl font-semibold tabular-nums text-foreground">
@@ -802,6 +818,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
       <div>
         <div
           data-testid="sync-presync-summary"
+          aria-busy={statusLoading && statusKnown}
           className="rounded-xl border border-border/50 bg-muted/30 px-4 py-3 text-xs leading-relaxed text-muted-foreground space-y-2"
         >
           <div className="font-medium text-foreground">
@@ -1101,9 +1118,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   ariaLabel={t("data:governance.merge_strategy")}
                   disabled={syncRunning}
                   value={syncStrategy}
-                  onValueChange={(v) =>
-                    onSyncStrategyChange(v as MergeStrategy)
-                  }
+                  onValueChange={(v) => void onSyncStrategyChange(v as MergeStrategy)}
                   options={[
                     {
                       value: "keep_latest",
@@ -1122,6 +1137,9 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   size="sm"
                   variant="outline"
                 />
+                {getGlobalSyncStoreSafe()?.subscribe && (
+                  <SyncStrategyNotice status={strategySave} strategy={syncStrategy} />
+                )}
               </div>
             </div>
 
@@ -1182,7 +1200,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 <DsButton
                   variant="outline"
                   size="sm"
-                  disabled={loading || syncRunning || hasUnsavedCloudDraft}
+                  disabled={mergeDisabled || hasUnsavedCloudDraft}
                   onClick={() => setConfirmRoot(emptyRoot)}
                 >
                   {t("data:governance.initialize_empty_action")}
@@ -1198,9 +1216,9 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   confirmText={t("data:governance.initialize_empty_submit")}
                   cancelText={t("common:actions.cancel")}
                   confirmVariant="warning"
-                  disabled={loading || syncRunning || hasUnsavedCloudDraft}
+                  disabled={mergeDisabled || hasUnsavedCloudDraft}
                   onConfirm={() => {
-                    if (confirmRoot !== emptyRoot || hasUnsavedCloudDraft || loading || syncRunning) return;
+                    if (confirmRoot !== emptyRoot || hasUnsavedCloudDraft || mergeDisabled) return;
                     setConfirmRoot(null);
                     void handleRunSyncGuarded("initialize_empty", emptyRoot);
                   }}
@@ -1213,7 +1231,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 variant="primary"
                 size="sm"
                 onClick={() => handleRunSyncGuarded("bidirectional")}
-                disabled={loading || syncRunning}
+                disabled={mergeDisabled}
                 className="rounded-xl border-primary/40 bg-primary/15 px-3.5 font-medium text-primary hover:bg-primary/25"
               >
                 <ArrowsLeftRight size={14} className="mr-1.5" />
@@ -1224,7 +1242,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   variant="ghost"
                   size="sm"
                   onClick={() => handleRunSyncGuarded("bidirectional")}
-                  disabled={loading || syncRunning}
+                  disabled={mergeDisabled}
                   className="text-muted-foreground hover:text-foreground"
                 >
                   {t("data:governance.sync_bidirectional")}
@@ -1233,7 +1251,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   variant="ghost"
                   size="sm"
                   onClick={() => handleRunSyncGuarded("upload")}
-                  disabled={loading || syncRunning}
+                  disabled={mergeDisabled}
                   className="text-muted-foreground hover:text-foreground"
                 >
                   <Upload size={13} className="mr-1" />
@@ -1243,7 +1261,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   variant="ghost"
                   size="sm"
                   onClick={() => handleRunSyncGuarded("download")}
-                  disabled={loading || syncRunning}
+                  disabled={mergeDisabled}
                   className="text-muted-foreground hover:text-foreground"
                 >
                   <Download size={13} className="mr-1" />
@@ -1365,7 +1383,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                           variant={leaseCountdown?.expired ? "primary" : "outline"}
                           size="sm"
                           onClick={retrySync}
-                          disabled={loading || syncRunning || hasUnsavedCloudDraft}
+                          disabled={mergeDisabled || hasUnsavedCloudDraft}
                           data-testid="sync-terminal-retry-btn"
                         >
                           <ArrowClockwise size={12} className="mr-1" />
@@ -1438,7 +1456,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
             {recordRoot?.state === "populated" && syncStatus?.has_local_sync_data && (
               <MissingRecordsRecovery
                 target={recordRoot.target}
-                disabled={loading || syncRunning || hasUnsavedCloudDraft}
+                disabled={mergeDisabled || hasUnsavedCloudDraft}
                 onConfirm={(previewId) =>
                   handleRunSyncGuarded("upload_missing", recordRoot.target, previewId)}
               />
@@ -1528,7 +1546,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                   size="sm"
                   data-testid="sync-conflict-run-bidirectional-btn"
                   onClick={() => handleRunSyncGuarded("bidirectional")}
-                  disabled={loading || syncRunning}
+                  disabled={mergeDisabled}
                 >
                   <ArrowsLeftRight size={14} className="mr-1.5" />
                   {t("sync:manifestDivergence.runBidirectionalNow", {
@@ -1564,6 +1582,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
         <UnsyncedItemsPanel
           refreshSignal={`${conflictRefreshSignal}:${cloudSyncConfigured ? "1" : "0"}:${syncStatus?.last_sync_at ?? ""}`}
           onRecordRootChange={setRecordRoot}
+          syncDisabled={mergeDisabled || hasUnsavedCloudDraft}
           onRunSync={
             cloudSyncConfigured
               ? () => handleRunSyncGuarded("bidirectional")

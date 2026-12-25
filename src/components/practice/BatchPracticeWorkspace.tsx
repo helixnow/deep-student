@@ -39,6 +39,7 @@ import {
 } from '@/api/questionBankApi';
 import { isMobileHost, offerSavedPractice } from './practiceViewportHandoff';
 import { PracticeAnswerInput } from './PracticeAnswerInput';
+import { onLearningSync } from '@/events/learningSync';
 import { matchesPracticeSource } from '@/services/practice/practiceSource';
 import { saveQuestionMetadata } from '@/services/practice/questionMetadata';
 import { DsButton } from '@/components/ui/DsButton';
@@ -893,6 +894,45 @@ export default function BatchPracticeWorkspace({
     if (sourceId) void loadSource(sourceId).catch(() => {});
     return () => { sourceRead.current += 1; };
   }, [sourceId, draft?.id, attempt?.id, loadSource]);
+  const currentExamId = current?.exam_id ?? attempt?.scope_id;
+  useEffect(() => {
+    if (!attemptId || !sourceId) return;
+    let disposed = false;
+    let scheduled = false;
+    const refreshLiveSource = () => {
+      if (disposed || scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (!disposed) void loadSource(sourceId).catch(() => {});
+      });
+    };
+    const matchesExamScope = (eventExamId?: string | null) =>
+      !eventExamId || !currentExamId || eventExamId === currentExamId;
+
+    const stopLearningSync = onLearningSync(refreshLiveSource);
+    const onLocalMistakesChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ examId?: string | null; exam_id?: string | null } | null>).detail;
+      if (matchesExamScope(detail?.examId ?? detail?.exam_id)) refreshLiveSource();
+    };
+    window.addEventListener('qbank:mistakes-changed', onLocalMistakesChanged);
+
+    const unlistenQbankChanged = listen<{ exam_id?: string | null; examId?: string | null; reason?: string } | null>(
+      'qbank://changed',
+      (event) => {
+        if (disposed) return;
+        const payload = event.payload;
+        if (matchesExamScope(payload?.exam_id ?? payload?.examId)) refreshLiveSource();
+      },
+    ).catch(() => undefined);
+
+    return () => {
+      disposed = true;
+      stopLearningSync();
+      window.removeEventListener('qbank:mistakes-changed', onLocalMistakesChanged);
+      void unlistenQbankChanged.then((unlisten) => unlisten?.());
+    };
+  }, [attemptId, sourceId, currentExamId, loadSource]);
   const refreshExplanation = useCallback(async (questionId: string) => {
     if (activeSource.current !== questionId || !mounted.current) return;
     await loadSource(questionId);
@@ -928,6 +968,12 @@ export default function BatchPracticeWorkspace({
     };
   }, [currentQuestionId, currentImages, canRevealAnswer]);
   const answers = attempt?.answers ?? draft?.answers ?? {};
+  const hasAttemptAnswer = Boolean(
+    attempt && current && (hasAnswer(answers[current.id]) || (result && result.status !== 'unanswered')),
+  );
+  const liveProgressReset = Boolean(
+    attempt && hasAttemptAnswer && live && typeof live.attempt_count === 'number' && live.attempt_count === 0,
+  );
   const marked = attempt?.marked_ids ?? draft?.marked_ids ?? [];
   const answeredCount = questions.filter((q) => hasAnswer(answers[q.id])).length;
   const unansweredCount = questions.length - answeredCount;
@@ -2002,6 +2048,16 @@ export default function BatchPracticeWorkspace({
                 })()}
                 {result && (!result.source_available || live === null) && (
                   <p className="text-xs text-muted-foreground">{t('batch.sourceUnavailable')}</p>
+                )}
+                {liveProgressReset && (
+                  <p
+                    role="status"
+                    data-testid="practice-live-progress-reset-notice"
+                    className="flex items-center gap-1.5 rounded-md border border-border/60 bg-muted/30 px-2.5 py-1.5 text-xs text-muted-foreground"
+                  >
+                    <WarningCircle size={14} className="shrink-0 text-warning" aria-hidden="true" />
+                    <span>{t('batch.liveProgressReset')}</span>
+                  </p>
                 )}
                 {result?.source_available && liveSource === 'failed' && (
                   <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">

@@ -58,7 +58,8 @@ import {
 import { resolveLatestSyncTimestamp } from './data-governance/SyncTab';
 import { hasCompleteSyncStatus, hasKnownSyncCounts } from '@/types/dataGovernance';
 import { probeStoredCloudConfigured } from './QuickSyncNowButton';
-import { readSyncDestination } from './cloud-sync/syncRetry';
+import { SyncStrategyNotice } from './cloud-sync/SyncStrategyNotice';
+import { useManualSyncPreflight, confirmManualSync, readSyncDestination } from './cloud-sync/syncRetry';
 import { isSyncCancellation, readQuarantineCount } from './cloud-sync/syncOutcome';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
@@ -174,6 +175,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
 
   // 合并策略（持久化在全局 syncStatusStore 中，与 SyncTab / CloudStorageSection 共享）
   const syncStrategy = useGlobalSyncStore((s) => s.syncStrategy ?? 'keep_latest');
+  const strategySave = useGlobalSyncStore((s) => s.strategySave);
   const setSyncStrategy = useGlobalSyncStore((s) => s.setSyncStrategy);
   useEffect(() => {
     void useGlobalSyncStore?.getState?.()?.hydrateSyncStrategy?.();
@@ -228,12 +230,18 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
   }, []);
 
   // 执行同步（带进度跟踪）
+  const beginManualSync = useManualSyncPreflight('sync-settings');
   const handleSync = useCallback(
     async (
       direction: 'upload' | 'download' | 'bidirectional' | 'initialize_empty',
       confirmedTarget?: SafeCloudStorageConfig
     ): Promise<boolean> => {
-      if (useGlobalSyncStore.getState().hasUnsavedCloudDraft) {
+      const state = useGlobalSyncStore.getState();
+      if (state.strategySave === 'saving' || state.refreshStrategyReview()) {
+        showGlobalNotification('warning', t(state.strategySave === 'saving' ? 'common:saving' : 'data:governance.sync_strategy_review'));
+        return false;
+      }
+      if (state.hasUnsavedCloudDraft) {
         showGlobalNotification('warning', t('data:governance.unsaved_cloud_draft_sync_warning'));
         return false;
       }
@@ -243,7 +251,8 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
       }
 
       // 全局占用：任何入口已有同步进行中则直接拒绝本次触发
-      if (!useGlobalSyncStore.getState().beginSync('sync-settings')) {
+      const preflight = beginManualSync();
+      if (!preflight) {
         showGlobalNotification(
           'warning',
           t('data:governance.sync_already_running')
@@ -256,7 +265,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
       try {
         const target = confirmedTarget ?? readSyncDestination();
         const request = ++configRequest.current;
-        const cloudConfig = await loadStoredCloudStorageConfigWithCredentials();
+        const cloudConfig = await preflight.wait(loadStoredCloudStorageConfigWithCredentials());
         if (request !== configRequest.current) {
           showGlobalNotification('warning', t('data:governance.initialize_target_changed'));
           return false;
@@ -272,7 +281,8 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
           return false;
         }
         if (direction === 'download' || direction === 'bidirectional') {
-          const gap = await DataGovernanceApi.detectPruneGap(cloudConfig);
+          const gap = await preflight.wait(DataGovernanceApi.detectPruneGap(cloudConfig));
+          if (typeof gap?.has_gap !== 'boolean') throw new Error(t('data:governance.sync_failed'));
           if (gap.has_gap) {
             throw new Error(gap.gap_details ?? t('data:governance.sync_prune_gap_warning', {
               since: gap.since_version,
@@ -289,7 +299,10 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
           showGlobalNotification('warning', t('common:maintenance.banner_description'));
           return false;
         }
-        const result = await runSyncWithProgress(direction, cloudConfig, syncStrategy);
+        const strategy = await preflight.wait(useGlobalSyncStore.getState().hydrateSyncStrategy());
+        const result = await runSyncWithProgress(direction, cloudConfig, strategy, undefined,
+          confirmManualSync(cloudConfig, t('data:governance.sync_settings_changed'),
+            () => request === configRequest.current && !useSystemStatusStore.getState().maintenanceMode, preflight));
         if (!result.success && isSyncCancellation(result.error_message)) {
           showGlobalNotification('info', t('data:governance.sync_cancelled'));
           return false;
@@ -362,7 +375,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
           return false;
         }
       } catch (err: unknown) {
-        if (isSyncCancellation(getErrorMessage(err))) {
+        if (preflight.signal.aborted || isSyncCancellation(getErrorMessage(err))) {
           showGlobalNotification('info', t('data:governance.sync_cancelled'));
           return false;
         }
@@ -375,7 +388,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
         useGlobalSyncStore.getState().endSync();
       }
     },
-    [getSyncStatus, i18n?.language, syncStrategy, t]
+    [beginManualSync, getSyncStatus, i18n?.language, t]
   );
 
   // 计算同步状态摘要
@@ -636,6 +649,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
               size="sm"
               variant="outline"
             />
+            <SyncStrategyNotice status={strategySave} strategy={syncStrategy} />
           </div>
 
           {/* 同步按钮组 */}
@@ -643,7 +657,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
             <DsButton
               variant="primary"
               onClick={() => { void handleSync('bidirectional'); }}
-              disabled={isSyncing}
+              disabled={isSyncing || Boolean(strategySave)}
               className="flex-1 [@media(pointer:coarse)]:!min-h-11"
             >
               <ArrowsLeftRight className="h-4 w-4 mr-2" />
@@ -652,7 +666,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
             <DsButton
               variant="outline"
               onClick={() => { void handleSync('upload'); }}
-              disabled={isSyncing}
+              disabled={isSyncing || Boolean(strategySave)}
               className="flex-1 [@media(pointer:coarse)]:!min-h-11"
             >
               <Upload className="h-4 w-4 mr-2" />
@@ -661,7 +675,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
             <DsButton
               variant="outline"
               onClick={() => { void handleSync('download'); }}
-              disabled={isSyncing}
+              disabled={isSyncing || Boolean(strategySave)}
               className="flex-1 [@media(pointer:coarse)]:!min-h-11"
             >
               <Download className="h-4 w-4 mr-2" />
@@ -670,7 +684,7 @@ export const SyncSettingsSection: React.FC<SyncSettingsSectionProps> = ({
             <DsButton
               variant="outline"
               onClick={() => { void handleSync('bidirectional'); }}
-              disabled={isSyncing}
+              disabled={isSyncing || Boolean(strategySave)}
               className="flex-1 [@media(pointer:coarse)]:!min-h-11"
             >
               <ArrowsLeftRight className="h-4 w-4 mr-2" />

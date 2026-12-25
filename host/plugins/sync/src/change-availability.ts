@@ -99,6 +99,7 @@ export async function detectChangeLogGaps(
 ): Promise<ChangeLogAvailability> {
   const format = await validateRemoteFormat(storage, false, options);
   const instanceId = await readRemoteInstanceId(storage);
+  options.assertUploadTarget?.(instanceId);
   let cursors: ReadonlyMap<string, bigint> = new Map();
   if (instanceId !== null) {
     const store = openState();

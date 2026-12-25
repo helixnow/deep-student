@@ -7,6 +7,7 @@ import { join } from '../../../../platform/util/path.ts';
 import { syncGovernance } from '../../../backup/api.ts';
 import {
   acquireSyncTargetLease,
+  deviceIdShortHash,
   providerKey,
   type AcquireLeaseOptions,
   type CloudStorage,
@@ -27,7 +28,7 @@ import { inferDatabaseFromTable } from '../../repository/apply-databases.ts';
 import { validateSyncRegistryDrift } from '../../repository/registry-preflight.ts';
 import { clearSyncCancelSlot, installSyncCancelSlot } from '../cancellation.ts';
 import { assertNotInMaintenance } from '../cloud-runtime.ts';
-import { collectFullSnapshotChanges, collectSyncChanges, retireExcludedPending } from '../collect-sync-changes.ts';
+import { collectFullSnapshotChanges, collectSyncChanges, retireExcludedPending, retireObsoleteWrites, type PendingRetirement } from '../collect-sync-changes.ts';
 import { separatePendingApkgMedia } from '../anki-media.ts';
 import type { SyncContext } from '../dependencies.ts';
 import type { EngineChange } from '../change-payload.ts';
@@ -45,10 +46,12 @@ import {
 import type { SyncExecutionResult } from '../execute-download.ts';
 import { fs } from '../local-runtime.ts';
 import { checkedUploadManifests } from '../manifest-upload.ts';
+import { deviceManifestKey } from '../remote-manifest.ts';
+import { hasUploadReceipts, resumeRecordUpload } from '../upload-recovery.ts';
 import type { MergeStrategy, SyncManifest } from '../merge.ts';
 import { assertSupplementTarget, confirmedMissingRecords, takeSupplementPreview } from '../missing-records.ts';
 import { inspectRecordRoot, requireEmptyRecordRoot } from '../record-root.ts';
-import { checkPendingTarget } from './pending-target.ts';
+import { checkPendingTarget, checkUnconfirmedUpload } from './pending-target.ts';
 import { createPayloadCodec, type FilePayloadCodec } from '../payload.ts';
 import { executePlainSync } from '../record-plain.ts';
 import {
@@ -112,6 +115,14 @@ function appendQuarantineVisibilityWarning(result: SyncExecutionResult, quaranti
   }
 }
 
+// A successful transfer may still leave local records awaiting a decision.
+function reportHeldUploads(result: SyncExecutionResult, count: number): boolean {
+  if (!count) return result.success;
+  const warning = `有 ${count} 条本地记录因同步冲突尚未上传。请处理冲突后再次同步。`;
+  result.error_message = result.error_message ? `${result.error_message}；${warning}` : warning;
+  return false;
+}
+
 function reportChatRestoration(result: SyncExecutionResult, mode: SyncPassOptions['chatRestoration']) {
   if (!mode || mode === 'grouped') return;
   const warning = mode === 'pending'
@@ -162,6 +173,7 @@ async function applyWithReviewConflicts(
   changes: readonly EngineChange[], selected: MergeStrategy, deferred: Set<string>,
   requested?: ReadonlySet<string>,
 ) {
+  await checkUnconfirmedUpload(storage, options);
   const defer = selected === 'KeepLatest' || selected === 'Manual';
   let conflicts = 0;
   changes = withoutRestoredTrash(changes);
@@ -241,21 +253,61 @@ async function applyWithReviewConflicts(
   return { ...applied, total_conflicts: applied.total_conflicts + conflicts };
 }
 
+/** A peer can consume a verified shard before its writer publishes a
+ * manifest. The cursor only permits recovery to recheck the original
+ * shard and local receipt. It never acknowledges a journal entry itself. */
+function observedUploadSequence(manifests: ReadonlyMap<string, SyncManifest>, deviceId: string): bigint | null {
+  const own = manifests.get(deviceManifestKey(deviceId));
+  if (own && (own.device_id !== deviceId || own.status !== 'Complete' || own.superseded_by != null)) return null;
+  let observed = BigInt(own?.published_max_seq ?? 0);
+  const ids = [deviceId, deviceIdShortHash(deviceId)];
+  for (const [key, peer] of manifests) {
+    if (!peer.device_id || peer.device_id === deviceId || peer.status !== 'Complete'
+        || peer.superseded_by != null || key !== deviceManifestKey(peer.device_id)) continue;
+    for (const id of ids) {
+      if (!Object.hasOwn(peer.cursors, id)) continue;
+      const seq = BigInt(peer.cursors[id]!);
+      if (seq > observed) observed = seq;
+    }
+  }
+  return observed;
+}
+
 /** Called only while the target lease is held. Initializing an empty record
  * repository is a distinct foreground action, never inferred from a reset
  * baseline or the absence of locally pending changes. */
 async function collectOutgoing(
   ctx: SyncContext, storage: CloudStorage, local: SyncManifest, options: SyncPassOptions, emitter: SyncProgressEmitter | null,
   direction: FileSyncDirection, initialize: boolean, checkTarget: () => void,
+  retirements: PendingRetirement[], heldKeys: Set<string>,
 ) {
   let manifests;
   try { manifests = await checkedUploadManifests(storage, local, options); }
   catch (error) { throw new Error(`同步 schema 预检失败: ${message(error)}`); }
-  let pending = await collectSyncChanges(options.localStorage, emitter);
+  const plan = direction === 'Download' ? { retirements } : { retirements, heldKeys };
+  let pending = await collectSyncChanges(options.localStorage, emitter, plan);
   if (await separatePendingApkgMedia(storage, options, pending, checkTarget)) {
-    pending = await collectSyncChanges(options.localStorage, null);
+    pending = await collectSyncChanges(options.localStorage, null, plan);
   }
-  if (direction === 'Download') return pending;
+  if (direction === 'Download') {
+    if (!pending.length || !hasUploadReceipts(options.localStorage, options.deviceId)) return pending;
+    // LIST can briefly omit the peer that consumed this shard. Recheck
+    // once if the first inventory did not cover all outstanding receipts.
+    let checked = 0n;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) manifests = await checkedUploadManifests(storage, local, options);
+      const observed = observedUploadSequence(manifests, options.deviceId);
+      if (observed === null) return pending;
+      if (observed <= checked) continue;
+      checked = observed;
+      checkTarget();
+      const resumed = await resumeRecordUpload(storage, pending, options, observed);
+      if (!resumed.recovery.instanceId) continue;
+      resumed.recovery.receipts.finish();
+      return resumed.rows;
+    }
+    return pending;
+  }
   if (initialize || await inspectRecordRoot(storage, options, manifests) === 'empty') {
     const excludedPending: EngineChange[] = [];
     const rows = await collectFullSnapshotChanges(options.localStorage, emitter,
@@ -779,22 +831,25 @@ export async function runSync(
       });
     }
     validateSyncRegistryDrift(ctx.storage);
+    const retirements: PendingRetirement[] = [];
+    const heldKeys = new Set<string>();
     const local = collectLocalManifest(ctx.storage, deviceId, false).manifest;
-    const enriched = await collectOutgoing(ctx, storage, local, options, null, parsed, initialize, target.check);
+    const enriched = await collectOutgoing(ctx, storage, local, options, null, parsed, initialize, target.check, retirements, heldKeys);
     target.check();
     if (parsed !== 'Download') await prepareUploadFormat(storage, options);
     assertLeaseHeartbeatHealthy(lease);
-    const [result, skipped] = await executePlainSync(storage, enriched, local, parsed, merge, options, ports.workspaceCoordinator, start, initialize);
+    const [result, skippedIncoming] = await executePlainSync(storage, enriched, local, parsed, merge, options, ports.workspaceCoordinator, start, initialize);
     assertHealthy();
     await reconcileEmptyPull(ctx, storage, options, local, merge, result);
     const unresolvedQuarantine = parsed !== 'Upload' ? countUnresolvedQuarantine(ctx.storage) : { count: 0, waiting: 0 };
     appendQuarantineVisibilityWarning(result, unresolvedQuarantine.count - unresolvedQuarantine.waiting);
-    if (result.success) {
-      await target.remember();
-      if (parsed === 'Upload') clearLegacyPairingRequest(ctx);
-    }
+    if (result.success) await target.remember();
     reportChatRestoration(result, options.chatRestoration);
-    if (result.success) persistLastSyncAt(ctx);
+    const complete = reportHeldUploads(result, heldKeys.size);
+    const skipped = skippedIncoming + heldKeys.size;
+    if (complete && parsed === 'Upload') clearLegacyPairingRequest(ctx);
+    if (result.success && parsed !== 'Download') retireObsoleteWrites(ctx.storage, retirements);
+    if (complete) persistLastSyncAt(ctx);
     logger.info(
       `[data_governance] 同步完成: direction=${result.direction.toLowerCase()}, uploaded=${result.changes_uploaded}, downloaded=${result.changes_downloaded}, conflicts=${result.conflicts_detected}, skipped=${skipped}, duration=${result.duration_ms}ms`,
     );
@@ -802,7 +857,7 @@ export async function runSync(
       direction: result.direction,
       recordsAffected: result.changes_uploaded + result.changes_downloaded,
       target: `cloud_sync/${result.direction.toLowerCase()}`,
-      outcome: result.success
+      outcome: complete
         ? { kind: 'complete', durationMs: result.duration_ms }
         : { kind: 'failed', error: result.error_message ?? 'sync failed', durationMs: result.duration_ms },
       details: {
@@ -812,6 +867,7 @@ export async function runSync(
         changes_uploaded: result.changes_uploaded,
         changes_downloaded: result.changes_downloaded,
         conflicts_detected: result.conflicts_detected,
+        skipped_changes: skipped,
         quarantined: unresolvedQuarantine.count - unresolvedQuarantine.waiting,
       },
     });
@@ -998,10 +1054,12 @@ export async function runSyncWithProgress(
       });
     }
     validateSyncRegistryDrift(ctx.storage);
+    const retirements: PendingRetirement[] = [];
+    const heldKeys = new Set<string>();
     const local = collectLocalManifest(ctx.storage, deviceId, false).manifest;
     const enriched = supplement
       ? await confirmedMissingRecords(ctx, storage, local, options, supplement)
-      : await collectOutgoing(ctx, storage, local, options, emitter, parsed, initialize, target.check);
+      : await collectOutgoing(ctx, storage, local, options, emitter, parsed, initialize, target.check, retirements, heldKeys);
     target.check();
     if (parsed !== 'Download') await prepareUploadFormat(storage, options);
     assertLeaseHeartbeatHealthy(lease);
@@ -1061,12 +1119,14 @@ export async function runSyncWithProgress(
     appendQuarantineVisibilityWarning(result, unresolvedQuarantine.count - unresolvedQuarantine.waiting);
     if (result.success) await target.remember();
     reportChatRestoration(result, options.chatRestoration);
-    if (result.success && parsed === 'Upload') clearLegacyPairingRequest(ctx);
-    if (result.success && result.error_message === null) {
-      persistLastSyncAt(ctx);
+    if (result.success && parsed !== 'Download') retireObsoleteWrites(ctx.storage, retirements);
+    const complete = reportHeldUploads(result, heldKeys.size);
+    skipped += heldKeys.size;
+    if (complete && parsed === 'Upload') clearLegacyPairingRequest(ctx);
+    if (complete) persistLastSyncAt(ctx);
+    if (complete && result.error_message === null) {
       await emitter.emitCompleted();
     } else {
-      if (result.success) persistLastSyncAt(ctx);
       await emitter.emitPartial(result.error_message ?? '同步未完全成功：部分步骤失败或有变更被跳过，请检查同步详情。');
     }
     logger.info(
@@ -1077,7 +1137,7 @@ export async function runSyncWithProgress(
       direction: result.direction,
       recordsAffected: result.changes_uploaded + result.changes_downloaded,
       target: `cloud_sync/${result.direction.toLowerCase()}`,
-      outcome: result.success
+      outcome: complete
         ? { kind: 'complete', durationMs: result.duration_ms }
         : { kind: 'failed', error: result.error_message ?? 'sync failed', durationMs: result.duration_ms },
       details: {

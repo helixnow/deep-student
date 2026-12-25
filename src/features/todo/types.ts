@@ -32,6 +32,7 @@ export interface TodoItem {
   dueDate?: string;
   dueTime?: string;
   reminder?: string;
+  reminderOffsetMinutes?: number | null;
   tagsJson: string;
   sortOrder: number;
   parentId?: string;

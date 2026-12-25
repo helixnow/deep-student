@@ -482,15 +482,15 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
     return { agent_session_id: agentSessionId, message_id: '', status: agent.status.toLowerCase() };
   }
 
-  coordinator.updateAgentStatus(workspaceId, agentSessionId, 'queued');
-  const workerDepth = workerDepthForScheduling(db, agentSessionId);
-  const releasePermit = await workerSemaphoreForDepth(workerDepth).acquire();
-
+  const releaseWorker = state.workspaceWorkers.acquire();
   let streamGuard: StreamGuard | null = null;
+  let releasePermit: (() => void) | undefined;
   let spawned = false;
   try {
-    let current: WorkspaceAgent | null;
-    current = coordinator.getAgent(workspaceId, agentSessionId);
+    coordinator.updateAgentStatus(workspaceId, agentSessionId, 'queued');
+    const workerDepth = workerDepthForScheduling(db, agentSessionId);
+    releasePermit = await workerSemaphoreForDepth(workerDepth).acquire();
+    const current = coordinator.getAgent(workspaceId, agentSessionId);
     if (current !== null && (current.status === 'cancelled' || current.status === 'closed')) {
       log.info(`[Workspace::handlers] [RUN_AGENT] Agent ${agentSessionId} was ${titleCase(current.status)} while queued, skipping run`);
       return { agent_session_id: agentSessionId, message_id: '', status: 'cancelled' };
@@ -686,13 +686,14 @@ export async function runWorkspaceAgentBackend(deps: WorkerRuntimeDeps, request:
       parentSessionId, taskId: childTaskId === agentSessionId ? null : childTaskId,
       originalMessageIds, skillId: agent.skillId, sharedArtifactRoot,
       releasePermit, cardReadScope, streamGuard: guard, grantRegistration, budgetAttachment,
-    }));
+    }).finally(releaseWorker));
 
     return { agent_session_id: agentSessionId, message_id: assistantMessageId, status: 'running' };
   } finally {
     if (!spawned) {
+      releaseWorker();
       streamGuard?.dispose();
-      releasePermit();
+      releasePermit?.();
     }
   }
 }
@@ -884,6 +885,7 @@ export async function workspaceCreateAgentAction(deps: WorkerRuntimeDeps, reques
   window: WindowRef): Promise<CreateAgentResponse> {
   const { coordinator, db, log } = deps;
   coordinator.ensureMemberOrCreator(request.workspace_id, request.requester_session_id);
+  deps.state.workspaceWorkers.assertAvailable();
   const role = request.role === 'coordinator' ? 'coordinator' : 'worker';
   const isWorker = role === 'worker';
   const skillId = request.skill_id ?? null;
@@ -972,6 +974,7 @@ export async function workspaceRestoreExecutionsAction(deps: WorkerRuntimeDeps, 
   sessionId: string, workspaceId: string, window: WindowRef): Promise<RestoreExecutionsResponse> {
   const { coordinator, state, log } = deps;
   coordinator.ensureMemberOrCreator(workspaceId, sessionId);
+  state.workspaceWorkers.assertAvailable();
   log.info(`[Workspace::handlers] workspace_restore_executions: workspace_id=${workspaceId}`);
   const restoredAgentIds: string[] = [];
   dispatcher.ensureStarted();

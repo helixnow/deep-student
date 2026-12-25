@@ -58,7 +58,13 @@ export function createWorkerRuntimeService(deps: WorkerRuntimeServiceDeps): Chat
       requireCoordinator(deps.coordinator()), deps.state, workspaceId, agentSessionId, deps.log),
     sessionStore: {
       sessionMetadata: sessionId => (getSession(deps.db.getConn(), sessionId)?.metadata ?? null) as JsonValue | null,
-      createSession: record => createSession(deps.db.getConn(), chatSessionFromRecord(record)),
+      createSession: record => {
+        // Tool calls can yield to file sync during model lookup. Even a successful
+        // compensating delete would leave an INSERT/DELETE pair in the sync log.
+        deps.state.workspaceWorkers.assertAvailable();
+        if (deps.coordinator()?.isInMaintenanceMode()) throw new Error('Workspace databases are in maintenance mode');
+        createSession(deps.db.getConn(), chatSessionFromRecord(record));
+      },
     },
   };
 }

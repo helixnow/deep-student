@@ -8,7 +8,7 @@ import { SyncError } from './errors.ts';
 import { stringifyJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import type { SyncManifest, ConflictDetectionResult } from './merge.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
-import { readDeviceManifests, deviceManifestKey, deviceManifestLegacyKey, parseSyncManifest } from './remote-manifest.ts';
+import { readDeviceManifests, deviceManifestKey, deviceManifestLegacyKey, parseSyncManifest, pathIdMatchesDevice } from './remote-manifest.ts';
 import { INSTANCE_KEY, readRemoteInstanceId } from './change-availability.ts';
 import { compareUtf8, encodeUtf8 } from '../../../platform/util/portable.ts';
 import { timingSafeEqual } from '../../../platform/crypto/encoding.ts';
@@ -94,6 +94,7 @@ export async function ensureRemoteInstanceId(
 ): Promise<string> {
   await validateRemoteFormat(storage, expected === undefined, options);
   let instanceId = await readRemoteInstanceId(storage);
+  options.assertUploadTarget?.(instanceId);
   if (expected !== undefined && instanceId !== expected) {
     throw new SyncError('Network error: 下载期间云端实例已更换或丢失，已停止同步。请核对云端目录后重新同步。');
   }
@@ -158,6 +159,34 @@ async function markSuperseded(storage: CloudStorage, oldId: string, options: Val
   await deleteLegacy(storage, oldId, options);
 }
 
+function publicationConflict(remote: SyncManifest, device: string, published: bigint): SyncError | undefined {
+  if (!pathIdMatchesDevice(remote.device_id, device) || remote.superseded_by != null) {
+    return new SyncError('[E_SYNC_MANIFEST_CONFLICT] 云端清单不再属于当前设备，已停止上传。请保留各端数据并核对设备身份。');
+  }
+  if (BigInt(remote.published_max_seq) > published) {
+    return new SyncError('[E_SYNC_MANIFEST_CONFLICT] 同一设备在云端的发布序号高于本机，已停止上传。请保留各端数据并核对原设备和同步目录。');
+  }
+}
+
+// LIST can omit the destination or the alias scheduled for migration. Check
+// both on every attempt, finishing with the key we are about to replace.
+export async function checkManifestPublication(
+  storage: CloudStorage, options: ValidateRemoteFormatOptions, published: bigint,
+): Promise<SyncError | undefined> {
+  const { deviceId } = options;
+  for (const key of new Set([deviceManifestLegacyKey(deviceId), deviceManifestKey(deviceId)])) {
+    const bytes = await storage.get(key);
+    if (bytes === null) continue;
+    try {
+      const remote = parseSyncManifest(decodeUtf8Strict(await options.codec.decode(bytes)));
+      const conflict = publicationConflict(remote, deviceId, published);
+      if (conflict) return conflict;
+    } catch (error) {
+      return new SyncError(`[E_SYNC_MANIFEST_CONFLICT] 无法读取已有设备清单，已停止上传：${message(error)}`);
+    }
+  }
+}
+
 /** mod.rs:1944: exactly two outer attempts; rate limits return immediately. */
 export async function uploadManifest(
   storage: CloudStorage, input: SyncManifest, options: ValidateRemoteFormatOptions, openState: () => SyncStateStore,
@@ -165,15 +194,23 @@ export async function uploadManifest(
 ): Promise<void> {
   options.assertLeaseHealthy?.();
   const manifest = { ...input, cursors: { ...input.cursors } };
-  await validateUploadSchemaCompatibility(storage, manifest, options);
+  const manifests = await checkedUploadManifests(storage, manifest, options);
   const instanceId = await ensureRemoteInstanceId(storage, options, openState, expectedInstance);
   manifest.format_version = 4;
   manifest.device_id = options.deviceId;
   // A read failure cannot justify advertising an empty history or zero
   // cursors. Leave the last verified manifest intact until a retry succeeds.
   const state = openState();
-  manifest.published_max_seq = state.publishedMaxSeq(instanceId, options.deviceId);
+  const published = state.publishedMaxSeq(instanceId, options.deviceId);
+  manifest.published_max_seq = published;
   manifest.cursors = Object.fromEntries(state.cursors(instanceId));
+  const key = deviceManifestKey(options.deviceId);
+  const legacy = deviceManifestLegacyKey(options.deviceId);
+  for (const [path, remote] of manifests) {
+    if (path !== key && path !== legacy) continue;
+    const conflict = publicationConflict(remote, options.deviceId, published);
+    if (conflict) throw conflict;
+  }
   let rotations: [string, string][] = [];
   try { rotations = state.deviceRotationsForNew(options.deviceId); }
   catch { // boundary-allow empty-catch: mod.rs:1958 uses if let Ok(rotations) without warning.
@@ -186,12 +223,25 @@ export async function uploadManifest(
     }
   }
   const payload = await options.codec.encode(encodeManifest(manifest, '序列化清单失败'));
-  const key = deviceManifestKey(options.deviceId);
-  await retryRemote('上传清单', 2, () => {
+  let previousFailure: string | undefined;
+  const conflict = await retryRemote('上传清单', 2, async () => {
     options.assertLeaseHealthy?.();
-    return putAndReread(storage, key, payload, '记录级设备清单');
+    const blocked = await checkManifestPublication(storage, options, published);
+    if (blocked) return previousFailure ? new SyncError(`${previousFailure}。${blocked.message}`) : blocked;
+    options.assertLeaseHealthy?.();
+    try { await putAndReread(storage, key, payload, '记录级设备清单'); }
+    catch (error) {
+      previousFailure = message(error);
+      // A lost rename reply is not a rejected write. Preserve the provider's
+      // diagnostic even on older clients that only return the RNTO message.
+      if (previousFailure.includes('[E_VERIFIED_PUBLISH_UNCONFIRMED]') || previousFailure.includes('FTP RNTO 结果未确认')) {
+        return new SyncError(`${previousFailure}。已停止本次清单发布，请保留各端数据并核对云端原件。`);
+      }
+      throw error;
+    }
   }, options.logger);
-  await deleteLegacy(storage, options.deviceId, options);
+  if (conflict) throw conflict;
+  if (manifests.has(legacy)) await deleteLegacy(storage, options.deviceId, options);
   options.assertLeaseHealthy?.();
   options.logger?.info(`[sync] 清单已上传到云端: device=${manifest.device_id}, tx=${manifest.sync_transaction_id}, databases=${Object.keys(manifest.databases).length}, key=${key}, encrypted=${options.codec.encrypted}`);
 }

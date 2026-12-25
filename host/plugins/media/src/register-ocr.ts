@@ -2,7 +2,7 @@
  * `register-ocr-settings.ts` (portable, shared with the mobile entry). */
 import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { performSystemOcr } from '../../llm-providers/api.ts';
-import { dirname, join } from '../../../platform/util/path.ts';
+import { dirname } from '../../../platform/util/path.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { FilesService } from '../../../platform/files/api.ts';
 import { CommandError } from '../../../kernel/api.ts';
@@ -16,6 +16,7 @@ import { testOcrEngine } from './ocr-engine-test.ts';
 import {
   LLM_OCR_PAGES_SERVICE, PdfOcrService, type PdfOcrModelsPort, type PdfOcrSession,
 } from './pdf-ocr-service.ts';
+import { resolveActiveImagesDir } from './image-base64.ts';
 import { getPdfOcrTempDir, savePdfToTemp } from './pdf-ocr-sessions.ts';
 import type { MediaPluginDeps } from './plugin-deps.ts';
 import { registerOcrSettingsCommands } from './register-ocr-settings.ts';
@@ -54,7 +55,7 @@ export function registerPdfOcrCommands(ctx: Context, { ocr }: OcrCommandDeps): v
     },
     canonicalize: realpath,
     appDataDir: () => ctx.paths.appDataDir,
-    imagesDir: () => join(ctx.paths.appDataDir, 'images'),
+    imagesDir: () => resolveActiveImagesDir(ctx),
     ocrModels: () => ctx.get('llmOcrModels') as PdfOcrModelsPort | undefined,
     ocrPages: () => ctx.get(LLM_OCR_PAGES_SERVICE) as LlmOcrPages | undefined,
     pdfium: () => ctx.get('nativePdfium') as NativePdfium | undefined,

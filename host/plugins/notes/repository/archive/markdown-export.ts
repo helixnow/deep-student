@@ -58,6 +58,95 @@ export function buildMarkdownPath(
   return segments.join('/');
 }
 
+export const LARGE_MARKDOWN_AST_THRESHOLD_CHARS = 256 * 1024;
+
+export function hasNoteStructureTokens(content: string): boolean {
+  return content.includes('<!-- ds:')
+    || content.includes(':::ds-columns')
+    || content.includes(':::column')
+    || content.includes(':::end-column')
+    || content.includes(':::end-ds-columns');
+}
+
+function isColumnWrapperLine(trimmed: string): boolean {
+  return trimmed.startsWith(':::ds-columns{')
+    || trimmed === ':::column'
+    || trimmed === ':::end-column'
+    || trimmed === ':::end-ds-columns';
+}
+
+function updateFenceState(trimmedStart: string, fenceChar: string | null, fenceLen: number): {
+  fenceChar: string | null;
+  fenceLen: number;
+  toggled: boolean;
+} {
+  const ch = trimmedStart[0];
+  if (ch !== '`' && ch !== '~') return { fenceChar, fenceLen, toggled: false };
+  let count = 0;
+  while (count < trimmedStart.length && trimmedStart[count] === ch) count += 1;
+  if (count < 3) return { fenceChar, fenceLen, toggled: false };
+  if (fenceChar === null) {
+    if (ch === '`' && trimmedStart.slice(count).includes('`')) return { fenceChar, fenceLen, toggled: false };
+    return { fenceChar: ch, fenceLen: count, toggled: true };
+  }
+  if (fenceChar === ch && count >= fenceLen && trimmedStart.slice(count).trim().length === 0) {
+    return { fenceChar: null, fenceLen: 0, toggled: true };
+  }
+  return { fenceChar, fenceLen, toggled: false };
+}
+
+export function scanLargeMarkdownFormat(content: string): { stable: boolean; columns: boolean } {
+  let stable = false;
+  let columns = false;
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  let offset = 0;
+  while (offset < content.length) {
+    const nl = content.indexOf('\n', offset);
+    const end = nl === -1 ? content.length : nl;
+    const rawLine = content.slice(offset, end).replace(/\r$/, '');
+    offset = nl === -1 ? content.length : nl + 1;
+    const trimmedStart = rawLine.trimStart();
+    const fence = updateFenceState(trimmedStart, fenceChar, fenceLen);
+    fenceChar = fence.fenceChar;
+    fenceLen = fence.fenceLen;
+    if (fence.toggled || fenceChar !== null) continue;
+    if (trimmedStart.startsWith('>')) continue;
+    const trimmed = trimmedStart.trimEnd();
+    if (marker(trimmed) !== null) stable = true;
+    else if (trimmed === ':::ds-columns{version=1 layout=equal}' || trimmed === ':::ds-columns{version=1 layout=cornell}') {
+      columns = true;
+    }
+  }
+  return { stable, columns };
+}
+
+function plainMarkdownForExport(content: string): string {
+  if (!hasNoteStructureTokens(content)) return content;
+  if (content.length <= LARGE_MARKDOWN_AST_THRESHOLD_CHARS) return plainMarkdown(content);
+  const kept: string[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  let offset = 0;
+  while (offset < content.length) {
+    const nl = content.indexOf('\n', offset);
+    const nextOffset = nl === -1 ? content.length : nl + 1;
+    const rawSegment = content.slice(offset, nextOffset);
+    offset = nextOffset;
+    const lineNoEol = rawSegment.replace(/[\r\n]+$/, '');
+    const trimmedStart = lineNoEol.trimStart();
+    const fence = updateFenceState(trimmedStart, fenceChar, fenceLen);
+    fenceChar = fence.fenceChar;
+    fenceLen = fence.fenceLen;
+    if (!fence.toggled && fenceChar === null && !trimmedStart.startsWith('>')) {
+      const trimmed = trimmedStart.trimEnd();
+      if (marker(trimmed) !== null || isColumnWrapperLine(trimmed)) continue;
+    }
+    kept.push(rawSegment);
+  }
+  return kept.join('');
+}
+
 export function renderMarkdownNote(note: ExportNote, folderPath: string | undefined): string {
   let out = '---\n';
   out += `id: ${note.id}\n`;
@@ -71,7 +160,7 @@ export function renderMarkdownNote(note: ExportNote, folderPath: string | undefi
     for (const tag of note.tags) out += `  - ${yamlQuote(tag)}\n`;
   }
   out += '---\n\n';
-  out += plainMarkdown(note.content_md);
+  out += plainMarkdownForExport(note.content_md);
   return out;
 }
 

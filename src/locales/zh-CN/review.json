@@ -54,7 +54,11 @@
     "otherSessionNotice": "另一个题目集的复习会话正在进行，在此开始复习将结束该会话（已提交的评分会保留）。",
     "overdueDays": "逾期 {{count}} 天",
     "overdueGroup": "已逾期（{{count}}）",
-    "todayGroup": "今日到期"
+    "todayGroup": "今日到期",
+    "dueTab": "待复习（{{count}}）",
+    "suspendedTab": "已暂停（{{count}}）",
+    "suspendedEmpty": "当前没有已暂停的复习计划",
+    "suspendedHint": "暂停的题目不会进入到期队列，恢复后会重新安排今日复习。"
   },
 
   "setup": {

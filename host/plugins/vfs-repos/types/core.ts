@@ -33,6 +33,7 @@ export interface TodoList {
 export interface TodoItem {
   id: string; todoListId: string; title: string; description?: string;
   status: string; priority: string; dueDate?: string; dueTime?: string; reminder?: string;
+  reminderOffsetMinutes?: number | null;
   tagsJson: string; sortOrder: number; parentId?: string; completedAt?: string;
   repeatJson?: string; attachmentsJson: string; estimatedPomodoros?: number;
   completedPomodoros?: number; createdAt: string; updatedAt: string; deletedAt?: string;

@@ -1,3 +1,7 @@
+import {
+  reminderAt, reminderIntent, rescheduledReminder as rescheduleReminderIntent, wallClockReminderOffset,
+} from '../../../../contracts/todo-reminder.ts';
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { logWarn } from './logger.ts';
 import { nanoid } from 'nanoid';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
@@ -13,7 +17,6 @@ import { databaseResult } from './errors.ts';
 import { listAllTags, listItemsWithChildStats, statsOverview } from './todo-queries.ts';
 import {
   DOMAIN_NOUN,
-  TODO_ITEM_COLUMNS,
   TODO_LIST_COLUMNS,
   compact,
   conflict,
@@ -29,20 +32,53 @@ import {
   readText,
   rowToSummaryItem,
   rowToTodoItem,
+  rowToTodoItemWithMeta,
   rowToTodoList,
   sanitizeBatchIds,
   todoConflict,
+  todoItemColumns,
+  todoItemSchemaFlags,
+  todoReminderColumn,
   validateRecurrence,
   validateTodoPriority,
   validateTodoStatus,
   withSavepoint,
+  type TodoItemRowMeta,
 } from './todo-utils.ts';
 import {
   addDays, computeNextDueDate, diffDays, formatDate, freshUpdatedAt, fromUtcMidnight, localDate,
   localDateStartUtcString, localDateString, localTodayUtcBounds, normalizeOptionalStr, nowUtcString,
-  parseDate, parseRepeatRule, parseTimestampMillis, publicRepeatJson, rescheduledReminder, shiftReminder, toUtcMidnight, validateDueDate, validateDueTime,
+  parseDate, parseRepeatRule, parseTimestampMillis, publicRepeatJson, shiftReminder, toUtcMidnight, validateDueDate, validateDueTime,
   validateReminder, validateRepeatJson, type LocalDate, type TodoRepeatRule,
 } from './todos-helpers.ts';
+
+const LEGACY_CLOCK_PRESETS = [0, 15, 60] as const;
+
+function legacyPresetOffset(
+  dueDate: string | null | undefined,
+  dueTime: string | null | undefined,
+  reminder: string | null | undefined,
+): number | undefined {
+  if (!dueDate || !reminder) return undefined;
+  const wall = wallClockReminderOffset({ dueDate, dueTime, reminder });
+  if (wall !== undefined) return wall;
+  const dueMs = reminderAt({ dueDate, dueTime, reminderOffsetMinutes: 0 });
+  const remMs = reminderAt({ reminder, reminderOffsetMinutes: null });
+  if (!Number.isFinite(dueMs) || !Number.isFinite(remMs)) return undefined;
+  const elapsed = (dueMs - remMs) / 60_000;
+  return (LEGACY_CLOCK_PRESETS as readonly number[]).includes(elapsed) ? elapsed : undefined;
+}
+
+function resolveClockOnlyOffset(
+  dueDate: string | null,
+  dueTime: string | null,
+  reminder: string | null,
+  existingOffset?: number | null,
+): number | null | undefined {
+  if (!reminder) return undefined;
+  if (existingOffset !== undefined) return null;
+  return legacyPresetOffset(dueDate, dueTime, reminder) ?? null;
+}
 
 /** (今天, 第 N 天] 按本地自然日计算，跨夏令时的一天可能只有 23 小时或长达 25 小时。 */
 function upcomingDateRange(days: number): [string, string] {
@@ -355,14 +391,26 @@ export class TodoRepo implements TodoRepository {
         maxSort = -1;
       }
       const normalizedReminder = validateReminder(normalizeOptionalStr(params.reminder));
+      const { hasReminderIntent } = todoItemSchemaFlags(conn);
+      const createdOffset = resolveClockOnlyOffset(normalizedDueDate, normalizedDueTime, normalizedReminder);
       withSavepoint(conn, 'create_todo_item', () => {
-        conn.run(`INSERT INTO todo_items (id, todo_list_id, title, description, status, priority, due_date, due_time, reminder,
-          tags_json, sort_order, parent_id, repeat_json, attachments_json, created_at, updated_at)
-          VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`, [
-          itemId, params.todoListId, finalTitle, normalizeOptionalStr(params.description), priority,
-          normalizedDueDate, normalizedDueTime, normalizedReminder, tagsJson, maxSort + 1, parentId,
-          normalizedRepeatJson, attachmentsJson, now, now,
-        ]);
+        if (hasReminderIntent) {
+          conn.run(`INSERT INTO todo_items (id, todo_list_id, title, description, status, priority, due_date, due_time, reminder,
+            tags_json, sort_order, parent_id, repeat_json, attachments_json, created_at, updated_at, reminder_intent)
+            VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`, [
+            itemId, params.todoListId, finalTitle, normalizeOptionalStr(params.description), priority,
+            normalizedDueDate, normalizedDueTime, normalizedReminder, tagsJson, maxSort + 1, parentId,
+            normalizedRepeatJson, attachmentsJson, now, now, reminderIntent(normalizedReminder, createdOffset),
+          ]);
+        } else {
+          conn.run(`INSERT INTO todo_items (id, todo_list_id, title, description, status, priority, due_date, due_time, reminder,
+            tags_json, sort_order, parent_id, repeat_json, attachments_json, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`, [
+            itemId, params.todoListId, finalTitle, normalizeOptionalStr(params.description), priority,
+            normalizedDueDate, normalizedDueTime, normalizedReminder, tagsJson, maxSort + 1, parentId,
+            normalizedRepeatJson, attachmentsJson, now, now,
+          ]);
+        }
         conn.run(`UPDATE todo_lists SET updated_at = ?1,
           local_version = COALESCE(local_version, 0) + 1 WHERE id = ?2`, [now, params.todoListId]);
       });
@@ -371,7 +419,9 @@ export class TodoRepo implements TodoRepository {
         description: normalizeOptionalStr(params.description) ?? undefined,
         status: 'pending', priority,
         dueDate: normalizedDueDate ?? undefined, dueTime: normalizedDueTime ?? undefined,
-        reminder: normalizedReminder ?? undefined, tagsJson, sortOrder: maxSort + 1,
+        reminder: normalizedReminder ?? undefined,
+        reminderOffsetMinutes: hasReminderIntent ? createdOffset : undefined,
+        tagsJson, sortOrder: maxSort + 1,
         parentId: parentId ?? undefined, repeatJson: normalizedRepeatJson ?? undefined,
         attachmentsJson, estimatedPomodoros: 0, completedPomodoros: 0,
         createdAt: now, updatedAt: now,
@@ -379,20 +429,23 @@ export class TodoRepo implements TodoRepository {
     });
   }
 
+  private getTodoItemWithMeta(conn: SqlExecutor, id: string): TodoItemRowMeta | null {
+    const row = conn.get(`SELECT ${todoItemColumns(conn)} FROM todo_items WHERE id = ?1 AND deleted_at IS NULL`, [id]);
+    return row === undefined ? null : rowToTodoItemWithMeta(row);
+  }
+
   getTodoItem(conn: SqlExecutor, id: string): TodoItem | null {
-    return databaseResult(() => {
-      const row = conn.get(`SELECT ${TODO_ITEM_COLUMNS} FROM todo_items WHERE id = ?1 AND deleted_at IS NULL`, [id]);
-      return row === undefined ? null : rowToTodoItem(row);
-    });
+    return databaseResult(() => this.getTodoItemWithMeta(conn, id)?.item ?? null);
   }
 
   listItemsByList(conn: SqlExecutor, listId: string, includeCompleted: boolean, limit?: number | null, offset?: number | null): TodoItem[] {
     return databaseResult(() => {
+      const cols = todoItemColumns(conn);
       const sql = includeCompleted
-        ? `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items WHERE todo_list_id = ?1 AND deleted_at IS NULL
+        ? `SELECT ${cols} FROM todo_items WHERE todo_list_id = ?1 AND deleted_at IS NULL
            ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'completed' THEN 1 WHEN 'cancelled' THEN 2 END,
              sort_order ASC, created_at ASC LIMIT ?2 OFFSET ?3`
-        : `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items WHERE todo_list_id = ?1 AND deleted_at IS NULL AND status = 'pending'
+        : `SELECT ${cols} FROM todo_items WHERE todo_list_id = ?1 AND deleted_at IS NULL AND status = 'pending'
            ORDER BY sort_order ASC, created_at ASC LIMIT ?2 OFFSET ?3`;
       return mapSkippingErrors(conn.all(sql, [listId, limit == null ? -1 : limit, offset ?? 0]), rowToTodoItem);
     });
@@ -402,9 +455,11 @@ export class TodoRepo implements TodoRepository {
     return databaseResult(() => this.updateTodoItemEx(conn, id, params)[0]);
   }
 
-  private updateTodoItemEx(conn: SqlExecutor, id: string, params: UpdateTodoItemParams): [TodoItem, string | null] {
-    const current = this.getTodoItem(conn, id);
-    if (current === null) throw notFound('TodoItem', id);
+  private updateTodoItemEx(
+    conn: SqlExecutor, id: string, params: UpdateTodoItemParams, currentMeta = this.getTodoItemWithMeta(conn, id),
+  ): [TodoItem, string | null] {
+    if (currentMeta === null) throw notFound('TodoItem', id);
+    const { item: current, reminderOffsetMinutes: currentOffset, legacyReminderOverride } = currentMeta;
     const expectedRevision = params.expectedUpdatedAt ?? null;
     if (expectedRevision !== null && expectedRevision !== '' && expectedRevision !== current.updatedAt) {
       throw todoConflict(expectedRevision, current.updatedAt, 'todo_items.conflict');
@@ -423,9 +478,29 @@ export class TodoRepo implements TodoRepository {
     let finalDueTime = params.dueTime != null
       ? validateDueTime(normalizeOptionalStr(params.dueTime)) : (current.dueTime ?? null);
     if (finalDueDate === null) finalDueTime = null;
-    const finalReminder = params.reminder != null
+    const reminderEdited = params.reminder != null;
+    const dueChanged = finalDueDate !== (current.dueDate ?? null) || finalDueTime !== (current.dueTime ?? null);
+    const finalReminder = reminderEdited
       ? validateReminder(normalizeOptionalStr(params.reminder))
-      : rescheduledReminder(current, finalDueDate, finalDueTime);
+      : rescheduleReminderIntent({ ...current, reminderOffsetMinutes: currentOffset }, finalDueDate, finalDueTime);
+    const { hasReminderIntent } = todoItemSchemaFlags(conn);
+    // When rescheduling an upgraded pre-intent legacy row whose reminder was
+    // NOT a [0, 15, 60] preset onto a deadline that collides with one of those
+    // presets (e.g. 16:00/13:17 -> 14:17), lock fixed:<clock> so a subsequent
+    // reschedule never hijacks the custom clock.
+    const lockLegacyFixed = !reminderEdited
+      && hasReminderIntent
+      && currentOffset === undefined
+      && current.reminder != null
+      && finalReminder != null
+      && dueChanged
+      && (current.dueDate == null || legacyPresetOffset(current.dueDate, current.dueTime, current.reminder) === undefined)
+      && legacyPresetOffset(finalDueDate, finalDueTime, finalReminder) !== undefined;
+    const finalOffset = reminderEdited
+      ? resolveClockOnlyOffset(finalDueDate, finalDueTime, finalReminder, currentOffset)
+      : lockLegacyFixed
+        ? null
+        : finalReminder ? currentOffset : undefined;
     const finalTagsJson = params.tags != null ? jsonArray(params.tags) : current.tagsJson;
     let finalParentId: string | null;
     if (params.parentId != null) {
@@ -477,16 +552,35 @@ export class TodoRepo implements TodoRepository {
       ? JSON.stringify({ ...JSON.parse(finalRepeatJson), _next: link }) : finalRepeatJson;
 
     const updated = withSavepoint(conn, 'update_todo_item', () => {
-      const affected = conn.run(`UPDATE todo_items
-        SET title = ?1, description = ?2, status = ?3, priority = ?4, due_date = ?5, due_time = ?6,
-            reminder = ?7, tags_json = ?8, parent_id = ?9, completed_at = ?10, repeat_json = ?11,
-            attachments_json = ?12, updated_at = ?13, estimated_pomodoros = ?15,
-            local_version = COALESCE(local_version, 0) + 1
-        WHERE id = ?14 AND deleted_at IS NULL AND (?16 IS NULL OR ?16 = '' OR updated_at = ?16)`, [
-        finalTitle, finalDescription, finalStatus, finalPriority, finalDueDate, finalDueTime,
-        finalReminder, finalTagsJson, finalParentId, finalCompletedAt, storedRepeatJson,
-        finalAttachmentsJson, now, id, finalEstimatedPomodoros, expectedRevision,
-      ]).changes;
+      const writeIntent = reminderEdited
+        || legacyReminderOverride
+        || lockLegacyFixed
+        || (currentOffset != null && !finalDueDate);
+      const writeClock = writeIntent || dueChanged;
+      const affected = hasReminderIntent
+        ? conn.run(`UPDATE todo_items
+          SET title = ?1, description = ?2, status = ?3, priority = ?4, due_date = ?5, due_time = ?6,
+              reminder = CASE WHEN ?19 THEN ?7 ELSE reminder END,
+              tags_json = ?8, parent_id = ?9, completed_at = ?10, repeat_json = ?11,
+              attachments_json = ?12, updated_at = ?13, estimated_pomodoros = ?15,
+              reminder_intent = CASE WHEN ?18 THEN ?17 ELSE reminder_intent END,
+              local_version = COALESCE(local_version, 0) + 1
+          WHERE id = ?14 AND deleted_at IS NULL AND (?16 IS NULL OR ?16 = '' OR updated_at = ?16)`, [
+          finalTitle, finalDescription, finalStatus, finalPriority, finalDueDate, finalDueTime,
+          finalReminder, finalTagsJson, finalParentId, finalCompletedAt, storedRepeatJson,
+          finalAttachmentsJson, now, id, finalEstimatedPomodoros, expectedRevision,
+          reminderIntent(finalReminder, finalOffset), writeIntent ? 1 : 0, writeClock ? 1 : 0,
+        ]).changes
+        : conn.run(`UPDATE todo_items
+          SET title = ?1, description = ?2, status = ?3, priority = ?4, due_date = ?5, due_time = ?6,
+              reminder = ?7, tags_json = ?8, parent_id = ?9, completed_at = ?10, repeat_json = ?11,
+              attachments_json = ?12, updated_at = ?13, estimated_pomodoros = ?15,
+              local_version = COALESCE(local_version, 0) + 1
+          WHERE id = ?14 AND deleted_at IS NULL AND (?16 IS NULL OR ?16 = '' OR updated_at = ?16)`, [
+          finalTitle, finalDescription, finalStatus, finalPriority, finalDueDate, finalDueTime,
+          finalReminder, finalTagsJson, finalParentId, finalCompletedAt, storedRepeatJson,
+          finalAttachmentsJson, now, id, finalEstimatedPomodoros, expectedRevision,
+        ]).changes;
       if (affected === 0) {
         const actual = conn.pluck<string | null>('SELECT updated_at FROM todo_items WHERE id = ?1 AND deleted_at IS NULL', [id]);
         if (actual != null) throw todoConflict(expectedRevision ?? '', actual, 'todo_items.conflict');
@@ -498,7 +592,9 @@ export class TodoRepo implements TodoRepository {
         id, todoListId: current.todoListId, title: finalTitle,
         description: finalDescription ?? undefined, status: finalStatus, priority: finalPriority,
         dueDate: finalDueDate ?? undefined, dueTime: finalDueTime ?? undefined,
-        reminder: finalReminder ?? undefined, tagsJson: finalTagsJson, sortOrder: current.sortOrder,
+        reminder: finalReminder ?? undefined,
+        reminderOffsetMinutes: hasReminderIntent ? finalOffset : undefined,
+        tagsJson: finalTagsJson, sortOrder: current.sortOrder,
         parentId: finalParentId ?? undefined, completedAt: finalCompletedAt ?? undefined,
         repeatJson: finalRepeatJson ?? undefined, attachmentsJson: finalAttachmentsJson,
         estimatedPomodoros: finalEstimatedPomodoros ?? undefined,
@@ -509,7 +605,7 @@ export class TodoRepo implements TodoRepository {
       let spawnedId: string | null = null;
       if (wasCompletedNow && finalRepeatJson) {
         // 与本次完成同一事务，生成下一期失败时不能悄悄丢失计划。
-        spawnedId = this.spawnNextRecurrence(conn, item, link);
+        spawnedId = this.spawnNextRecurrence(conn, item, link, finalOffset, hasReminderIntent);
         if (spawnedId) {
           const successor = conn.pluck<string>('SELECT updated_at FROM todo_items WHERE id = ?1', [spawnedId]);
           const tagged = { ...JSON.parse(finalRepeatJson), _next: { id: spawnedId, revision: successor } };
@@ -522,13 +618,17 @@ export class TodoRepo implements TodoRepository {
   }
 
   private spawnNextRecurrence(
-    conn: SqlExecutor, completed: TodoItem, link?: { id: string; revision: string },
+    conn: SqlExecutor,
+    completed: TodoItem,
+    link?: { id: string; revision: string },
+    reminderOffsetMinutes?: number | null,
+    hasReminderIntent = todoItemSchemaFlags(conn).hasReminderIntent,
   ): string | null {
     const recurrence = validateRecurrence(completed);
     if (recurrence === null) return null;
     const nextString = formatDate(recurrence.next);
-    const nextReminder = completed.reminder === undefined ? null : rescheduledReminder(
-      completed, nextString, completed.dueTime ?? null,
+    const nextReminder = completed.reminder === undefined ? null : rescheduleReminderIntent(
+      { ...completed, reminderOffsetMinutes }, nextString, completed.dueTime ?? null,
       shiftReminder(completed.reminder, recurrence.due, recurrence.next),
     );
     const nextRule = recurrence.rule.freq === 'monthly' && recurrence.rule.byMonthDay
@@ -537,19 +637,36 @@ export class TodoRepo implements TodoRepository {
     // 保留使用者后续手工修改、移动、删除或已完成的任务。仅校正本项生成且未再编辑的那一条。
     if (link) {
       if (typeof link.id !== 'string' || typeof link.revision !== 'string' || link.id === completed.id) return null;
-      const changes = conn.run(`UPDATE todo_items SET title = ?1, description = ?2, priority = ?3,
-        due_date = ?4, due_time = ?5, reminder = ?6, repeat_json = ?7, tags_json = ?8,
-        attachments_json = ?9, estimated_pomodoros = ?10, updated_at = ?11,
-        local_version = COALESCE(local_version, 0) + 1
-        WHERE id = ?12 AND updated_at = ?13 AND todo_list_id = ?14 AND parent_id IS ?15
-          AND status = 'pending' AND deleted_at IS NULL`, [
-        completed.title, completed.description ?? null, completed.priority, nextString, completed.dueTime ?? null,
-        nextReminder, nextRule, completed.tagsJson, completed.attachmentsJson, completed.estimatedPomodoros ?? null,
-        freshUpdatedAt(link.revision), link.id, link.revision, completed.todoListId, completed.parentId ?? null,
-      ]).changes;
+      const changes = hasReminderIntent
+        ? conn.run(`UPDATE todo_items SET title = ?1, description = ?2, priority = ?3,
+          due_date = ?4, due_time = ?5, reminder = ?6, repeat_json = ?7, tags_json = ?8,
+          attachments_json = ?9, estimated_pomodoros = ?10, updated_at = ?11, reminder_intent = ?16,
+          local_version = COALESCE(local_version, 0) + 1
+          WHERE id = ?12 AND updated_at = ?13 AND todo_list_id = ?14 AND parent_id IS ?15
+            AND status = 'pending' AND deleted_at IS NULL`, [
+          completed.title, completed.description ?? null, completed.priority, nextString, completed.dueTime ?? null,
+          nextReminder, nextRule, completed.tagsJson, completed.attachmentsJson, completed.estimatedPomodoros ?? null,
+          freshUpdatedAt(link.revision), link.id, link.revision, completed.todoListId, completed.parentId ?? null,
+          reminderIntent(nextReminder, reminderOffsetMinutes),
+        ]).changes
+        : conn.run(`UPDATE todo_items SET title = ?1, description = ?2, priority = ?3,
+          due_date = ?4, due_time = ?5, reminder = ?6, repeat_json = ?7, tags_json = ?8,
+          attachments_json = ?9, estimated_pomodoros = ?10, updated_at = ?11,
+          local_version = COALESCE(local_version, 0) + 1
+          WHERE id = ?12 AND updated_at = ?13 AND todo_list_id = ?14 AND parent_id IS ?15
+            AND status = 'pending' AND deleted_at IS NULL`, [
+          completed.title, completed.description ?? null, completed.priority, nextString, completed.dueTime ?? null,
+          nextReminder, nextRule, completed.tagsJson, completed.attachmentsJson, completed.estimatedPomodoros ?? null,
+          freshUpdatedAt(link.revision), link.id, link.revision, completed.todoListId, completed.parentId ?? null,
+        ]).changes;
       return changes ? link.id : null;
     }
-    const itemId = `ti_${nanoid10()}`;
+    // A single occurrence can be completed offline by several replicas.
+    // Derive the same successor id on each without conflating unrelated series.
+    const itemId = 'ti_' + sha256HexSync(JSON.stringify([completed.id, nextString])).slice(0, 24);
+    // Removing and later restoring the rule can discard the revision link.
+    // Never overwrite or resurrect an existing occurrence without that link.
+    if (conn.get('SELECT 1 FROM todo_items WHERE id = ?1', [itemId])) return null;
     const now = nowUtcString();
     let maxSort = -1;
     try {
@@ -560,14 +677,25 @@ export class TodoRepo implements TodoRepository {
       logWarn('[VFS::TodoRepo] recurrence sort_order lookup failed:', error);
       maxSort = -1;
     }
-    conn.run(`INSERT INTO todo_items (id, todo_list_id, title, description, status, priority, due_date, due_time,
-        reminder, tags_json, sort_order, parent_id, repeat_json, attachments_json, estimated_pomodoros, created_at, updated_at)
-      VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`, [
-      itemId, completed.todoListId, completed.title, completed.description ?? null, completed.priority,
-      nextString, completed.dueTime ?? null, nextReminder, completed.tagsJson, maxSort + 1,
-      completed.parentId ?? null, nextRule, completed.attachmentsJson,
-      completed.estimatedPomodoros ?? null, now, now,
-    ]);
+    if (hasReminderIntent) {
+      conn.run(`INSERT INTO todo_items (id, todo_list_id, title, description, status, priority, due_date, due_time,
+          reminder, tags_json, sort_order, parent_id, repeat_json, attachments_json, estimated_pomodoros, created_at, updated_at, reminder_intent)
+        VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`, [
+        itemId, completed.todoListId, completed.title, completed.description ?? null, completed.priority,
+        nextString, completed.dueTime ?? null, nextReminder, completed.tagsJson, maxSort + 1,
+        completed.parentId ?? null, nextRule, completed.attachmentsJson,
+        completed.estimatedPomodoros ?? null, now, now, reminderIntent(nextReminder, reminderOffsetMinutes),
+      ]);
+    } else {
+      conn.run(`INSERT INTO todo_items (id, todo_list_id, title, description, status, priority, due_date, due_time,
+          reminder, tags_json, sort_order, parent_id, repeat_json, attachments_json, estimated_pomodoros, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`, [
+        itemId, completed.todoListId, completed.title, completed.description ?? null, completed.priority,
+        nextString, completed.dueTime ?? null, nextReminder, completed.tagsJson, maxSort + 1,
+        completed.parentId ?? null, nextRule, completed.attachmentsJson,
+        completed.estimatedPomodoros ?? null, now, now,
+      ]);
+    }
     conn.run(`UPDATE todo_lists SET updated_at = ?1,
       local_version = COALESCE(local_version, 0) + 1 WHERE id = ?2`, [now, completed.todoListId]);
     return itemId;
@@ -777,15 +905,16 @@ export class TodoRepo implements TodoRepository {
   listTodayItems(conn: SqlExecutor, includeCompleted: boolean, limit?: number | null, offset?: number | null): TodoItem[] {
     return databaseResult(() => {
       const today = localDateString();
+      const cols = todoItemColumns(conn);
       const sql = includeCompleted
-        ? `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
+        ? `SELECT ${cols} FROM todo_items
            WHERE ((status = 'pending' AND due_date <= ?1) OR (status = 'completed' AND due_date = ?1))
              AND deleted_at IS NULL
            ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END,
              due_date ASC,
              CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
              due_time ASC NULLS LAST, sort_order ASC LIMIT ?2 OFFSET ?3`
-        : `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
+        : `SELECT ${cols} FROM todo_items
            WHERE status = 'pending' AND due_date <= ?1 AND deleted_at IS NULL
            ORDER BY due_date ASC,
              CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
@@ -797,14 +926,15 @@ export class TodoRepo implements TodoRepository {
   listOverdueItems(conn: SqlExecutor, includeCompleted: boolean, limit?: number | null, offset?: number | null): TodoItem[] {
     return databaseResult(() => {
       const today = localDateString();
+      const cols = todoItemColumns(conn);
       const sql = includeCompleted
-        ? `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
+        ? `SELECT ${cols} FROM todo_items
            WHERE due_date < ?1 AND status IN ('pending', 'completed') AND deleted_at IS NULL
            ORDER BY due_date ASC,
              CASE status WHEN 'pending' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END,
              CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END
            LIMIT ?2 OFFSET ?3`
-        : `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
+        : `SELECT ${cols} FROM todo_items
            WHERE due_date < ?1 AND status = 'pending' AND deleted_at IS NULL
            ORDER BY due_date ASC,
              CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END
@@ -814,7 +944,7 @@ export class TodoRepo implements TodoRepository {
   }
 
   listAllPendingItems(conn: SqlExecutor): TodoItem[] {
-    return databaseResult(() => mapSkippingErrors(conn.all(`SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
+    return databaseResult(() => mapSkippingErrors(conn.all(`SELECT ${todoItemColumns(conn)} FROM todo_items
       WHERE status = 'pending' AND deleted_at IS NULL
       ORDER BY CASE WHEN due_date IS NULL THEN 1 ELSE 0 END, due_date ASC,
         CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`),
@@ -822,21 +952,33 @@ export class TodoRepo implements TodoRepository {
   }
 
   listReminderItems(conn: SqlExecutor): TodoItem[] {
-    return databaseResult(() => mapSkippingErrors(conn.all(`SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
-      WHERE reminder IS NOT NULL AND reminder != '' AND status = 'pending' AND deleted_at IS NULL
-      ORDER BY reminder ASC`), rowToTodoItem));
+    return databaseResult(() => {
+      const { hasReminderIntent } = todoItemSchemaFlags(conn);
+      if (hasReminderIntent) {
+        return mapSkippingErrors(conn.all(`SELECT * FROM (
+            SELECT ${todoItemColumns(conn)} FROM todo_items
+            WHERE status = 'pending' AND deleted_at IS NULL AND (reminder_intent IS NOT 'off' OR reminder IS NOT NULL) LIMIT -1
+          ) WHERE reminder IS NOT NULL OR reminder_intent IS NOT NULL`), rowToTodoItem)
+          .filter(item => item.reminder)
+          .sort((a, b) => a.reminder!.localeCompare(b.reminder!));
+      }
+      return mapSkippingErrors(conn.all(`SELECT ${todoItemColumns(conn)} FROM todo_items
+        WHERE reminder IS NOT NULL AND reminder != '' AND status = 'pending' AND deleted_at IS NULL
+        ORDER BY reminder ASC`), rowToTodoItem);
+    });
   }
 
   listUpcomingItems(conn: SqlExecutor, days: number, includeCompleted: boolean): TodoItem[] {
     return databaseResult(() => {
       const [today, endDate] = upcomingDateRange(days);
+      const cols = todoItemColumns(conn);
       const sql = includeCompleted
-        ? `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
+        ? `SELECT ${cols} FROM todo_items
            WHERE due_date > ?1 AND due_date <= ?2 AND status IN ('pending', 'completed') AND deleted_at IS NULL
            ORDER BY due_date ASC,
              CASE status WHEN 'pending' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END,
              CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`
-        : `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
+        : `SELECT ${cols} FROM todo_items
            WHERE due_date > ?1 AND due_date <= ?2 AND status = 'pending' AND deleted_at IS NULL
            ORDER BY due_date ASC,
              CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
@@ -846,10 +988,11 @@ export class TodoRepo implements TodoRepository {
 
   listCompletedItems(conn: SqlExecutor, listId?: string | null): TodoItem[] {
     return databaseResult(() => {
+      const cols = todoItemColumns(conn);
       const sql = listId != null
-        ? `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items WHERE todo_list_id = ?1 AND status = 'completed' AND deleted_at IS NULL
+        ? `SELECT ${cols} FROM todo_items WHERE todo_list_id = ?1 AND status = 'completed' AND deleted_at IS NULL
            ORDER BY completed_at DESC NULLS LAST, updated_at DESC`
-        : `SELECT ${TODO_ITEM_COLUMNS} FROM todo_items WHERE status = 'completed' AND deleted_at IS NULL
+        : `SELECT ${cols} FROM todo_items WHERE status = 'completed' AND deleted_at IS NULL
            ORDER BY completed_at DESC NULLS LAST, updated_at DESC`;
       return mapSkippingErrors(conn.all(sql, listId != null ? [listId] : []), rowToTodoItem);
     });
@@ -858,7 +1001,7 @@ export class TodoRepo implements TodoRepository {
   searchItems(conn: SqlExecutor, query: string): TodoItem[] {
     return databaseResult(() => {
       const likePattern = `%${escapeLikePattern(query.trim())}%`;
-      return mapSkippingErrors(conn.all(`SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
+      return mapSkippingErrors(conn.all(`SELECT ${todoItemColumns(conn)} FROM todo_items
         WHERE (title LIKE ?1 ESCAPE '\\' OR description LIKE ?1 ESCAPE '\\') AND deleted_at IS NULL
         ORDER BY updated_at DESC LIMIT 50`, [likePattern]), rowToTodoItem);
     });
@@ -869,7 +1012,7 @@ export class TodoRepo implements TodoRepository {
       const likePattern = `%${escapeLikePattern(query.trim())}%`;
       const total = conn.pluck<number>(`SELECT COUNT(*) FROM todo_items
         WHERE (title LIKE ?1 ESCAPE '\\' OR description LIKE ?1 ESCAPE '\\') AND deleted_at IS NULL`, [likePattern]) ?? 0;
-      const items = mapSkippingErrors(conn.all(`SELECT ${TODO_ITEM_COLUMNS} FROM todo_items
+      const items = mapSkippingErrors(conn.all(`SELECT ${todoItemColumns(conn)} FROM todo_items
         WHERE (title LIKE ?1 ESCAPE '\\' OR description LIKE ?1 ESCAPE '\\') AND deleted_at IS NULL
         ORDER BY updated_at DESC LIMIT ?2 OFFSET ?3`, [likePattern, limit, offset]), rowToTodoItem);
       return [items, Math.max(0, total)];
@@ -973,7 +1116,7 @@ export class TodoRepo implements TodoRepository {
   listDeletedTodoItems(conn: SqlExecutor, limit: number, offset: number): TodoItem[] {
     return databaseResult(() => conn.all(`SELECT ti.id, ti.todo_list_id, ti.title, ti.description, ti.status, ti.priority,
       ti.due_date, ti.due_time, ti.reminder, ti.tags_json, ti.sort_order, ti.parent_id, ti.completed_at, ti.repeat_json,
-      ti.attachments_json, ti.estimated_pomodoros, ti.completed_pomodoros, ti.created_at, ti.updated_at, ti.deleted_at
+      ti.attachments_json, ti.estimated_pomodoros, ti.completed_pomodoros, ti.created_at, ti.updated_at, ti.deleted_at, ${todoReminderColumn(conn, 'ti')}
       FROM todo_items ti
       WHERE ti.deleted_at IS NOT NULL
         AND (ti.parent_id IS NULL OR EXISTS(SELECT 1 FROM todo_items p WHERE p.id = ti.parent_id AND p.deleted_at IS NULL))

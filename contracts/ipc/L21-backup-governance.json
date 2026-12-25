@@ -1296,6 +1296,14 @@
             "x-option": "null"
           },
           "optional": true
+        },
+        {
+          "key": "confirmedManagedReviewId",
+          "rustName": "confirmed_managed_review_id",
+          "schema": {
+            "type": "string"
+          },
+          "optional": true
         }
       ],
       "injected": [
@@ -2558,6 +2566,16 @@
           "type": "integer",
           "x-int": "u64",
           "minimum": 0
+        },
+        "managed_record_count": {
+          "type": "integer",
+          "x-int": "u64",
+          "minimum": 0,
+          "x-option": "omit"
+        },
+        "managed_review_id": {
+          "type": "string",
+          "x-option": "omit"
         }
       },
       "required": [

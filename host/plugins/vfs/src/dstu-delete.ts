@@ -18,7 +18,7 @@ import {
 } from '../repository/delete.ts';
 import { deleteFolderWithConn } from '../repository/folders.ts';
 import { lookupDeleteResourceIdWithConn } from '../repository/trash.ts';
-import type { DstuTrashDeps } from './dstu-trash.ts';
+import { emitExamChange, type DstuTrashDeps } from './dstu-trash.ts';
 import {
   getEssayWithConn,
   getExamWithConn,
@@ -177,6 +177,7 @@ export function deleteCommand(deps: DstuDeleteDeps, path: string): null {
 
     deleteResourceByType(deps, resourceType, id);
     emitDstuWatchEvent(deps, deletedEvent(path));
+    emitExamChange(deps, resourceType, id, 'exam_deleted');
 
     if (resourceId !== undefined) {
       const rid = resourceId;

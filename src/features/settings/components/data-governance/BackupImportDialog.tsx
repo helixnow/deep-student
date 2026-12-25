@@ -16,9 +16,11 @@ import { Label } from '@/components/ui/shad/Label';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { isImeComposing } from '@/utils/keyboard';
 import { isWebUiShell } from '@/utils/platform';
+import type { DiskSpaceCheckResponse } from '@/api/dataGovernance';
 import {
   formatTimestamp,
   type BackupInfoResponse,
+  type SyncStatusResponse,
 } from '@/types/dataGovernance';
 import {
   isEnglishUiLanguage,
@@ -251,6 +253,444 @@ export function sameBackup(target: BackupInfoResponse, current?: BackupInfoRespo
     && current.databases.length === target.databases.length
     && current.databases.every((database, index) => database === target.databases[index]);
 }
+
+const IMPORTED_BACKUP_NAMES_STORAGE_KEY = 'dataGovernance.importedBackupNames.v1';
+const PENDING_RESTORE_RESTART_STORAGE_KEY = 'dataGovernance.pendingRestoreRestart.v1';
+const MAX_IMPORTED_SOURCE_NAME_CHARS = 160;
+
+export function extractSnapshotName(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed) return '-';
+  return trimmed.split(/[/\\]/).filter(Boolean).pop() ?? trimmed;
+}
+
+/**
+ * Normalize a selected backup ZIP path into a display-only filename basename.
+ * Never retains parent directory segments or sentinel mobile picker paths.
+ */
+export function sanitizeImportedSourceName(pathOrName: string | null | undefined): string | null {
+  if (typeof pathOrName !== 'string') return null;
+  const trimmed = pathOrName.trim();
+  if (!trimmed || trimmed.startsWith('mobile-picker:')) return null;
+  const base = trimmed.split(/[/\\]/).filter(Boolean).pop()?.trim() ?? '';
+  if (!base) return null;
+  // Strip ASCII control characters while preserving ordinary multilingual filenames.
+  let cleaned = '';
+  for (const ch of base) {
+    const code = ch.charCodeAt(0);
+    if (code >= 0x20 && code !== 0x7f) cleaned += ch;
+  }
+  const normalized = cleaned.trim().slice(0, MAX_IMPORTED_SOURCE_NAME_CHARS);
+  return normalized || null;
+}
+
+export function formatSnapshotDisplayName(backupId: string, sourceName?: string | null): string {
+  const snapshotName = extractSnapshotName(backupId);
+  const safeSource = sanitizeImportedSourceName(sourceName);
+  if (!safeSource || safeSource === snapshotName) return snapshotName;
+  return `${safeSource} · ${snapshotName}`;
+}
+
+export function readImportedBackupNames(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(IMPORTED_BACKUP_NAMES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [id, name] of Object.entries(parsed as Record<string, unknown>)) {
+      const safe = sanitizeImportedSourceName(typeof name === 'string' ? name : null);
+      if (id && safe) out[id] = safe;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function writeImportedBackupNames(map: Record<string, string>): void {
+  try {
+    localStorage.setItem(IMPORTED_BACKUP_NAMES_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota / restricted environment errors
+  }
+}
+
+export function pruneImportedBackupNames(
+  map: Record<string, string>,
+  liveBackupIds: readonly string[],
+): Record<string, string> {
+  const live = new Set(liveBackupIds);
+  const next: Record<string, string> = {};
+  for (const [id, name] of Object.entries(map)) {
+    if (live.has(id)) next[id] = name;
+  }
+  return next;
+}
+
+export type PreRestoreSafetyState = 'ready' | 'incomplete' | 'unconfirmed';
+
+/**
+ * Strictly classify pre-restore safety snapshot status from restore job stats.
+ * - 'ready': host explicitly confirmed both non-empty pre_restore_backup_id and pre_restore_restorable === true.
+ * - 'incomplete': host explicitly reported pre_restore_restorable === false.
+ * - 'unconfirmed': host omitted or did not confirm a restorable whole-DB pre-restore copy.
+ * Never promise recoverability unless 'ready'; always inform the user when reliable rollback is missing/unconfirmed.
+ */
+export interface RestoreRestartNotices {
+  safetyState: PreRestoreSafetyState;
+  preRestoreSnapshotName: string | null;
+  cloudSetupRequired: boolean;
+  autoBackupPaused: boolean;
+}
+
+export const EMPTY_RESTORE_RESTART_NOTICES: RestoreRestartNotices = {
+  safetyState: 'unconfirmed',
+  preRestoreSnapshotName: null,
+  cloudSetupRequired: false,
+  autoBackupPaused: false,
+};
+
+export function classifyPreRestoreSafetyState(
+  stats: Record<string, unknown> | null | undefined,
+): PreRestoreSafetyState {
+  if (!stats || typeof stats !== 'object') return 'unconfirmed';
+  if (stats.pre_restore_restorable === false) return 'incomplete';
+  const preRestoreId = typeof stats.pre_restore_backup_id === 'string'
+    ? stats.pre_restore_backup_id.trim()
+    : '';
+  if (preRestoreId && stats.pre_restore_restorable === true) return 'ready';
+  return 'unconfirmed';
+}
+
+export function extractRestoreRestartNotices(
+  stats: Record<string, unknown> | null | undefined,
+): RestoreRestartNotices {
+  if (!stats || typeof stats !== 'object') return EMPTY_RESTORE_RESTART_NOTICES;
+  const safetyState = classifyPreRestoreSafetyState(stats);
+  const rawId = typeof stats.pre_restore_backup_id === 'string'
+    ? stats.pre_restore_backup_id.trim()
+    : '';
+  return {
+    safetyState,
+    preRestoreSnapshotName: (safetyState === 'ready' || safetyState === 'incomplete') && rawId
+      ? extractSnapshotName(rawId)
+      : null,
+    cloudSetupRequired: stats.cloud_setup_required === true,
+    autoBackupPaused: stats.auto_backup_paused === true,
+  };
+}
+
+/**
+ * Persist completed-restore restart notices in window sessionStorage so reopening
+ * Settings after the host evicts completed job summaries from memory
+ * still restores the mandatory Restart Dialog and pre-restore / cloud / auto-backup notices.
+ * Session-scoped and cleared when maintenance ends or app restarts.
+ */
+export function writePendingRestoreRestart(notices: RestoreRestartNotices): void {
+  try {
+    sessionStorage.setItem(PENDING_RESTORE_RESTART_STORAGE_KEY, JSON.stringify(notices));
+  } catch {
+    // ignore restricted storage environments
+  }
+}
+
+export function readPendingRestoreRestart(): RestoreRestartNotices | null {
+  try {
+    const raw = sessionStorage.getItem(PENDING_RESTORE_RESTART_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const safetyState: PreRestoreSafetyState =
+      parsed.safetyState === 'ready' || parsed.safetyState === 'incomplete' || parsed.safetyState === 'unconfirmed'
+        ? parsed.safetyState
+        : 'unconfirmed';
+    const rawName = typeof parsed.preRestoreSnapshotName === 'string' ? parsed.preRestoreSnapshotName.trim() : '';
+    const preRestoreSnapshotName = (safetyState === 'ready' || safetyState === 'incomplete') && rawName
+      ? extractSnapshotName(rawName)
+      : null;
+    // Never claim 'ready' without a valid snapshot name
+    const safeState: PreRestoreSafetyState = safetyState === 'ready' && !preRestoreSnapshotName ? 'unconfirmed' : safetyState;
+    return {
+      safetyState: safeState,
+      preRestoreSnapshotName,
+      cloudSetupRequired: parsed.cloudSetupRequired === true,
+      autoBackupPaused: parsed.autoBackupPaused === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingRestoreRestart(): void {
+  try {
+    sessionStorage.removeItem(PENDING_RESTORE_RESTART_STORAGE_KEY);
+  } catch {
+    // ignore restricted storage environments
+  }
+}
+
+/**
+ * Return true only when global sync progress currently reports a failed sync
+ * caused by pending managed-data edits. Never guesses when sync state is idle or unknown.
+ */
+export function hasLiveManagedSyncPending(
+  syncProgress: { phase?: string | null; error?: string | null } | null | undefined,
+): boolean {
+  if (!syncProgress || syncProgress.phase !== 'failed' || typeof syncProgress.error !== 'string') {
+    return false;
+  }
+  return (
+    syncProgress.error.includes('E_MANAGED_SYNC_PENDING') ||
+    /上传期间受管数据已有新修改|受管同步期间产生了尚待再次同步的新修改|New edits were made during managed sync/i.test(
+      syncProgress.error,
+    )
+  );
+}
+
+export function isManagedRestoreReviewRequiredError(message: string | null | undefined): boolean {
+  return typeof message === 'string' && message.includes('E_MANAGED_RESTORE_REVIEW_REQUIRED');
+}
+
+/**
+ * Safely check whether a sync store state snapshot reports `strategySave === 'unavailable'`
+ * using runtime narrowing, compatible with stores where the property is omitted or narrower.
+ * Never treats `'failed'`, `'saving'`, `'unconfirmed'`, or absent fields as unavailable.
+ */
+export function isSyncStrategyUnavailable(state: unknown): boolean {
+  if (typeof state !== 'object' || state === null || !('strategySave' in state)) {
+    return false;
+  }
+  return state.strategySave === 'unavailable';
+}
+
+export type RestoreManagedReviewDecision =
+  | { kind: 'proceed_normal' }
+  | { kind: 'reject_unknown_or_legacy' }
+  | { kind: 'reject_missing_review_id'; count: number }
+  | { kind: 'require_review'; count: number; reviewId: string };
+
+/**
+ * Classify host disk-space preflight managed-record review fields on desktop.
+ * - Mobile (!isDesktop): unchanged ('proceed_normal').
+ * - Desktop missing/non-integer/negative managed_record_count: reject (legacy host or unknown).
+ * - Desktop managed_record_count === 0: normal restore flow ('proceed_normal').
+ * - Desktop managed_record_count > 0: requires a non-empty managed_review_id string.
+ */
+export function classifyRestoreManagedReview(
+  spaceCheck: Partial<DiskSpaceCheckResponse> | null | undefined,
+  isDesktop: boolean,
+): RestoreManagedReviewDecision {
+  if (!isDesktop) {
+    return { kind: 'proceed_normal' };
+  }
+  const rawCount = spaceCheck?.managed_record_count;
+  if (typeof rawCount !== 'number' || !Number.isSafeInteger(rawCount) || rawCount < 0) {
+    return { kind: 'reject_unknown_or_legacy' };
+  }
+  if (rawCount === 0) {
+    return { kind: 'proceed_normal' };
+  }
+  const rawReviewId = spaceCheck?.managed_review_id;
+  if (typeof rawReviewId !== 'string' || rawReviewId.trim().length === 0) {
+    return { kind: 'reject_missing_review_id', count: rawCount };
+  }
+  return { kind: 'require_review', count: rawCount, reviewId: rawReviewId };
+}
+
+export type RestoreSyncGuardState =
+  | { kind: 'checking' }
+  | { kind: 'syncing' }
+  | { kind: 'managed_pending' }
+  | { kind: 'status_unknown' }
+  | { kind: 'pending_changes'; pendingCount: number }
+  | { kind: 'clear' };
+
+/**
+ * Evaluate whether a Settings restore confirm dialog may proceed directly or must
+ * pause to prevent accidental overwrite of unconfirmed/unsynced data.
+ * Never claims managed-plugin state is known when the host does not report it.
+ */
+/**
+ * Return true when sync status was read completely without partial/database errors.
+ * Healthy empty devices (databases: []) and unconfigured-cloud devices whose databases
+ * are explicitly reported as knowledge === 'known' with has_change_log === false are
+ * readable and must not be permanently locked out of normal restore.
+ * Never infers that managed plugin records are absent or confirmed synced.
+ */
+export function hasReadableRestoreSyncStatus(status: SyncStatusResponse | null | undefined): boolean {
+  if (!status || typeof status !== 'object') return false;
+  if (status.partial === true) return false;
+  if (Array.isArray(status.errors) && status.errors.length > 0) return false;
+  if (!Array.isArray(status.databases)) return false;
+  return status.databases.every((db) => {
+    if (!db || db.knowledge === 'unknown' || Boolean(db.error)) return false;
+    return db.knowledge === 'known' || db.has_change_log === true;
+  });
+}
+
+export function evaluateRestoreSyncGuard(input: {
+  checking?: boolean;
+  isSyncing?: boolean;
+  strategyUnavailable?: boolean;
+  syncProgress?: { phase?: string | null; error?: string | null } | null;
+  syncStatus: SyncStatusResponse | null | undefined;
+  syncStatusLoaded: boolean;
+  syncStatusError?: boolean;
+}): RestoreSyncGuardState {
+  if (input.isSyncing) {
+    return { kind: 'syncing' };
+  }
+  if (hasLiveManagedSyncPending(input.syncProgress)) {
+    return { kind: 'managed_pending' };
+  }
+  if (input.checking || !input.syncStatusLoaded) {
+    return { kind: 'checking' };
+  }
+  if (
+    input.strategyUnavailable ||
+    input.syncStatusError ||
+    !hasReadableRestoreSyncStatus(input.syncStatus)
+  ) {
+    return { kind: 'status_unknown' };
+  }
+  const pendingCount = Math.max(
+    0,
+    Number.isFinite(input.syncStatus.total_pending_changes) ? input.syncStatus.total_pending_changes : 0,
+  );
+  if (input.syncStatus.has_pending_changes || pendingCount > 0) {
+    return { kind: 'pending_changes', pendingCount };
+  }
+  return { kind: 'clear' };
+}
+
+export function canConfirmRestoreWithGuard(
+  guard: RestoreSyncGuardState | undefined,
+  explicitPendingOverwriteChecked: boolean,
+): boolean {
+  if (!guard) return true;
+  if (guard.kind === 'clear') return true;
+  if (guard.kind === 'pending_changes') return explicitPendingOverwriteChecked;
+  return false;
+}
+
+export interface RestoreSyncGuardNoticeProps {
+  guard?: RestoreSyncGuardState;
+  pendingAckChecked: boolean;
+  onPendingAckChange: (checked: boolean) => void;
+  onRecheck?: () => void;
+}
+
+export const RestoreSyncGuardNotice: React.FC<RestoreSyncGuardNoticeProps> = ({
+  guard,
+  pendingAckChecked,
+  onPendingAckChange,
+  onRecheck,
+}) => {
+  const { t } = useTranslation(['data', 'common']);
+  if (!guard || guard.kind === 'clear') return null;
+
+  if (guard.kind === 'checking') {
+    return (
+      <p role="status" data-testid="restore-sync-guard-checking" className="text-muted-foreground">
+        {t('data:governance.restore_guard_checking_status')}
+      </p>
+    );
+  }
+
+  if (guard.kind === 'syncing') {
+    return (
+      <div className="space-y-1.5 rounded-lg border border-warning/40 bg-warning/10 p-2.5">
+        <p role="alert" data-testid="restore-sync-guard-syncing" className="font-medium text-warning">
+          {t('data:governance.restore_guard_syncing')}
+        </p>
+        {onRecheck && (
+          <DsButton type="button" variant="outline" size="sm" disabled data-testid="restore-guard-recheck-btn">
+            {t('data:governance.restore_guard_recheck')}
+          </DsButton>
+        )}
+      </div>
+    );
+  }
+
+  if (guard.kind === 'managed_pending') {
+    return (
+      <div className="space-y-1.5 rounded-lg border border-warning/40 bg-warning/10 p-2.5">
+        <p role="alert" data-testid="restore-dialog-managed-sync-pending-alert" className="font-medium text-warning">
+          {t('data:governance.restore_blocked_managed_sync_pending')}
+        </p>
+        {onRecheck && (
+          <DsButton
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="restore-guard-recheck-btn"
+            onClick={onRecheck}
+          >
+            {t('data:governance.restore_guard_recheck')}
+          </DsButton>
+        )}
+      </div>
+    );
+  }
+
+  if (guard.kind === 'status_unknown') {
+    return (
+      <div className="space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/10 p-2.5">
+        <p role="alert" data-testid="restore-dialog-sync-status-unknown-alert" className="font-medium text-destructive">
+          {t('data:governance.restore_guard_status_unknown')}
+        </p>
+        {onRecheck && (
+          <DsButton
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="restore-guard-recheck-btn"
+            onClick={onRecheck}
+          >
+            {t('data:governance.restore_guard_recheck')}
+          </DsButton>
+        )}
+      </div>
+    );
+  }
+
+  const hasCount = guard.pendingCount > 0;
+  return (
+    <div className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 p-2.5">
+      <p role="alert" data-testid="restore-dialog-pending-changes-alert" className="font-medium text-warning">
+        {hasCount
+          ? t('data:governance.restore_guard_pending_changes', { count: guard.pendingCount })
+          : t('data:governance.restore_guard_pending_changes_unknown_count')}
+      </p>
+      <label className="flex cursor-pointer items-start gap-2 text-xs text-foreground">
+        <input
+          type="checkbox"
+          data-testid="restore-pending-overwrite-ack"
+          className="mt-0.5"
+          checked={pendingAckChecked}
+          onChange={(e) => onPendingAckChange(e.target.checked)}
+        />
+        <span>
+          {hasCount
+            ? t('data:governance.restore_guard_pending_ack_label', { count: guard.pendingCount })
+            : t('data:governance.restore_guard_pending_ack_label_unknown_count')}
+        </span>
+      </label>
+      {onRecheck && (
+        <DsButton
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid="restore-guard-recheck-btn"
+          onClick={onRecheck}
+        >
+          {t('data:governance.restore_guard_recheck')}
+        </DsButton>
+      )}
+    </div>
+  );
+};
 
 export function isPreRestoreSafetySnapshot(
   backup: Pick<BackupInfoResponse, 'path'>

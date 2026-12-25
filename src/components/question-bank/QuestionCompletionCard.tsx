@@ -1,6 +1,6 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Trophy, Confetti, ArrowClockwise } from '@phosphor-icons/react';
+import { Trophy, Confetti, ArrowClockwise, WarningCircle } from '@phosphor-icons/react';
 import { DsButton } from '@/components/ui/DsButton';
 import { formatTime } from '@/utils/formatUtils';
 import { practiceAccuracyPercent } from '@/stores/questionBankStore';
@@ -15,6 +15,7 @@ export interface QuestionCompletionCardProps {
   stats: QuestionCompletionStats;
   recorded?: boolean;
   awaitingGrade?: boolean;
+  resetInRoundCount?: number;
   onRestart: () => void;
   onDismiss: () => void;
 }
@@ -24,6 +25,7 @@ export const QuestionCompletionCard: React.FC<QuestionCompletionCardProps> = ({
   stats,
   recorded,
   awaitingGrade,
+  resetInRoundCount,
   onRestart,
   onDismiss,
 }) => {
@@ -59,6 +61,16 @@ export const QuestionCompletionCard: React.FC<QuestionCompletionCardProps> = ({
           <div className="text-xs text-primary">{t('editor.timeSpent')}</div>
         </div>
       </div>
+      {recorded && (resetInRoundCount ?? 0) > 0 && (
+        <p
+          role="status"
+          data-testid="practice-completion-reset-disclosure"
+          className="flex items-start gap-1.5 rounded-md border border-border/60 bg-muted/30 px-2.5 py-2 text-left text-xs text-muted-foreground"
+        >
+          <WarningCircle size={14} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+          <span>{t('batch.drillCompleteWithReset', { count: resetInRoundCount })}</span>
+        </p>
+      )}
       <div className="flex gap-2">
         <DsButton
           variant="outline"

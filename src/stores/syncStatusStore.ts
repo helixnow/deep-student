@@ -9,6 +9,7 @@
  * - 重复触发在前端即被拦截，无需等后端报错。
  */
 import { create } from 'zustand';
+import { generateId } from '@/utils/common';
 import { notifyLearningSync } from '@/events/learningSync';
 import { useSystemStatusStore } from './systemStatusStore';
 import {
@@ -38,13 +39,13 @@ function isValidMergeStrategy(value: unknown): value is MergeStrategy {
   return typeof value === 'string' && VALID_MERGE_STRATEGIES.has(value as MergeStrategy);
 }
 
-function readPersistedMergeStrategy(): MergeStrategy {
+function readPersistedMergeStrategy(): MergeStrategy | undefined {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return 'keep_latest';
+    if (typeof window === 'undefined' || !window.localStorage) return;
     const raw = window.localStorage.getItem(SYNC_MERGE_STRATEGY_STORAGE_KEY);
-    return isValidMergeStrategy(raw) ? raw : 'keep_latest';
+    return isValidMergeStrategy(raw) ? raw : undefined;
   } catch {
-    return 'keep_latest';
+    return undefined;
   }
 }
 
@@ -57,15 +58,118 @@ function writePersistedMergeStrategy(strategy: MergeStrategy): void {
   }
 }
 
-let mergeStrategyWriteSeq = 0;
+// This marker is a request for user review, never a policy to submit. It
+// also pauses an already-open peer's timer and survives reopening settings.
+export const SYNC_STRATEGY_REVIEW_KEY = 'ds.sync.mergeStrategyReview.v1';
+// Only the review marker accepts the compact fallback. The host policy and
+// its cache always use the original strategy names.
+const REVIEW_CODES: Record<MergeStrategy, string> = {
+  keep_latest: 'n', keep_local: 'l', use_cloud: 'c', manual: 'm',
+};
+let unsavedReview: { requested: MergeStrategy; previous: MergeStrategy | null | undefined } | null = null;
+
+function sharedReviewMarker(): string | null | undefined {
+  try {
+    return window.localStorage.getItem(SYNC_STRATEGY_REVIEW_KEY);
+  } catch {
+    return undefined;
+  }
+}
+
+function storedReview(): MergeStrategy | null | undefined {
+  const failed = sharedReviewMarker();
+  if (failed === undefined) return undefined;
+  if (isValidMergeStrategy(failed)) return failed;
+  return [...VALID_MERGE_STRATEGIES].find(strategy => REVIEW_CODES[strategy] === failed) ?? null;
+}
+
+function readStrategyReview(fallback: MergeStrategy | null = null): MergeStrategy | null {
+  const shared = storedReview();
+  if (unsavedReview) {
+    if (!shared || shared === unsavedReview.previous) return unsavedReview.requested;
+    // A peer published a different pending choice while this page was open.
+    unsavedReview = null;
+  }
+  return shared === undefined ? fallback : shared;
+}
+
+function writeStrategyReview(failed: MergeStrategy | null): void {
+  unsavedReview = null;
+  if (!failed) {
+    try { window.localStorage.removeItem(SYNC_STRATEGY_REVIEW_KEY); } catch { /* unavailable */ }
+    return;
+  }
+  const publish = (value: string) => {
+    try {
+      window.localStorage.setItem(SYNC_STRATEGY_REVIEW_KEY, value);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (publish(failed)) return;
+
+  // Reclaim the binding's space and revoke locally too. Do not let the
+  // persist middleware refill the freed space with a disabled snapshot.
+  try { window.localStorage.removeItem(AUTO_SYNC_STORAGE_KEY); } catch { /* unavailable */ }
+  applyingAutoSyncSnapshot = true;
+  try {
+    useAutoSyncStore.getState().setEnabled(false);
+  } finally {
+    applyingAutoSyncSnapshot = false;
+  }
+  if (publish(failed) || readStrategyReview() === failed) return;
+  // A host-backed cache can be rebuilt. Prefer a marker older clients read.
+  if (readPersistedMergeStrategy()) {
+    try { window.localStorage.removeItem(SYNC_MERGE_STRATEGY_STORAGE_KEY); } catch { /* unavailable */ }
+    if (publish(failed)) return;
+  }
+  // Replace even the shortest old value in place. Removing it first would
+  // briefly let a peer submit without reviewing a failed save.
+  if (!publish(REVIEW_CODES[failed])) unsavedReview = { requested: failed, previous: storedReview() };
+}
+
+type StrategySnapshot = Readonly<{ value: MergeStrategy; updatedAt: string }> | null;
+
+function sameStrategySnapshot(displayed: StrategySnapshot | undefined, current: StrategySnapshot): boolean {
+  return displayed !== undefined && displayed?.value === current?.value && displayed?.updatedAt === current?.updatedAt;
+}
+
+async function readStrategySnapshot(): Promise<StrategySnapshot> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const rows = await invoke<unknown>('get_settings_by_prefix', { prefix: SYNC_MERGE_STRATEGY_SETTING_KEY });
+  if (!Array.isArray(rows)) throw new Error('Invalid settings response');
+  let snapshot: StrategySnapshot = null;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== 3 || typeof row[0] !== 'string') {
+      throw new Error('Invalid settings row');
+    }
+    if (row[0] !== SYNC_MERGE_STRATEGY_SETTING_KEY) continue;
+    const [, value, updatedAt] = row;
+    if (snapshot || !isValidMergeStrategy(value) || typeof updatedAt !== 'string' || !updatedAt.trim()) {
+      throw new Error('Invalid sync strategy snapshot');
+    }
+    snapshot = Object.freeze({ value, updatedAt });
+  }
+  return snapshot;
+}
+
+let mergeStrategyWrite: Promise<{ value: MergeStrategy; saved: boolean }> | null = null;
+// A confirmation dismisses this page's review only for the row it showed.
+// Keep that link through the first submission without publishing it to peers.
+let confirmedReview: { snapshot: StrategySnapshot; requested: MergeStrategy } | null = null;
+const invalidatedPreflights = new WeakSet<AbortSignal>();
 let mergeStrategyHydrated = false;
 let mergeStrategyHydratePromise: Promise<MergeStrategy> | null = null;
 
 /** 仅供测试：复位合并策略回水状态 */
 export function __resetSyncStrategyHydrationForTests(): void {
-  mergeStrategyWriteSeq = 0;
+  mergeStrategyWrite = null;
+  confirmedReview = null;
+  unsavedReview = null;
   mergeStrategyHydrated = false;
   mergeStrategyHydratePromise = null;
+  useGlobalSyncStore.setState({ setSyncStrategy: selectionForView(undefined) });
 }
 
 function readPersistedUnresolvedConflictCount(): number {
@@ -125,6 +229,11 @@ interface GlobalSyncState {
   conflictJumpRequestSeq: number;
   /** 合并策略（持久化到 sync.merge_strategy 并同步镜像到 localStorage） */
   syncStrategy: MergeStrategy;
+  /** Remains visible when the settings panel is unmounted and reopened. */
+  strategySave: 'saving' | 'failed' | null;
+  failedStrategy: MergeStrategy | null;
+  strategyReviewCheck: 'pending' | 'checked' | 'unavailable' | null;
+  refreshStrategyReview: () => boolean;
   /**
    * 尝试开始一次同步。成功占用时把进度置为「准备中」并复位取消标记。
    * @returns true 表示成功占用；false 表示已有同步在进行，调用方应放弃本次触发
@@ -153,10 +262,10 @@ interface GlobalSyncState {
   requestJumpToConflicts: () => void;
   /** 消费并清空待跳转记录级冲突面板请求 */
   clearJumpToConflicts: () => void;
-  /** 更新并持久化同步合并策略 */
-  setSyncStrategy: (strategy: MergeStrategy) => void;
+  /** 新选择才写入。核对只读并返回 false，确认当前值也不改写策略。 */
+  setSyncStrategy: (strategy: MergeStrategy, mode?: 'save' | 'check' | 'confirm', expectedReview?: MergeStrategy) => Promise<boolean>;
   /** 从后端 settings（sync.merge_strategy）回水合并策略 */
-  hydrateSyncStrategy: () => Promise<MergeStrategy>;
+  hydrateSyncStrategy: (refresh?: boolean) => Promise<MergeStrategy>;
 }
 
 /** 同步开始时的初始进度 */
@@ -188,6 +297,7 @@ export function createFailedSyncProgress(
 // A delayed background read must not overwrite a newer conflict decision.
 let conflictRevision = 0;
 
+const initialReview = readStrategyReview();
 export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
   isSyncing: false,
   source: null,
@@ -198,7 +308,20 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
   unresolvedConflictPerDb: {},
   hasUnsavedCloudDraft: false,
   conflictJumpRequestSeq: 0,
-  syncStrategy: readPersistedMergeStrategy(),
+  syncStrategy: readPersistedMergeStrategy() ?? 'keep_latest',
+  strategySave: initialReview ? 'failed' : null,
+  failedStrategy: initialReview,
+  strategyReviewCheck: null,
+  refreshStrategyReview: () => {
+    const state = get();
+    if (state.strategySave === 'saving') return false;
+    const failedStrategy = readStrategyReview(state.failedStrategy);
+    if (failedStrategy) confirmedReview = null;
+    if (failedStrategy !== state.failedStrategy) {
+      set({ failedStrategy, strategySave: failedStrategy ? 'failed' : null, strategyReviewCheck: null });
+    }
+    return failedStrategy !== null || get().strategySave === 'failed';
+  },
   beginSync: (source, preflight) => {
     if (get().isSyncing) {
       return false;
@@ -224,6 +347,11 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
     }),
   applyProgress: (progress) => {
     if (!get().isSyncing) return;
+    // The host also reports cancellation as a failed progress sample. Only
+    // the command reply owns that outcome. A late sample may belong to the
+    // previous transfer, even before the next transfer's first progress.
+    if (progress.phase === 'failed' &&
+      /^(?:同步已取消|(?:sync\s+)?cancel(?:led|ed))$/i.test(progress.error?.trim() ?? '')) return;
     set({ progress });
   },
   requestCancel: async () => {
@@ -272,57 +400,253 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
       set({ conflictJumpRequestSeq: 0 });
     }
   },
-  setSyncStrategy: (strategy) => {
-    const normalized: MergeStrategy = isValidMergeStrategy(strategy) ? strategy : 'keep_latest';
-    mergeStrategyWriteSeq += 1;
-    mergeStrategyHydrated = true;
-    writePersistedMergeStrategy(normalized);
-    set({ syncStrategy: normalized });
-    void import('@tauri-apps/api/core')
-      .then(({ invoke }) =>
-        invoke('save_setting', {
-          key: SYNC_MERGE_STRATEGY_SETTING_KEY,
-          value: normalized,
-        }),
-      )
-      .catch(() => {
-        // Best-effort backend persistence; localStorage mirror already saved
-      });
-  },
-  hydrateSyncStrategy: async () => {
-    if (mergeStrategyHydrated) {
-      return get().syncStrategy;
-    }
+  setSyncStrategy: selectionForView(undefined),
+  hydrateSyncStrategy: async (refresh = false) => {
+    while (mergeStrategyWrite) await mergeStrategyWrite;
+    get().refreshStrategyReview();
+    if (mergeStrategyHydrated && !refresh) return get().syncStrategy;
     if (!mergeStrategyHydratePromise) {
-      const seqAtStart = mergeStrategyWriteSeq;
+      mergeStrategyHydrated = false;
       mergeStrategyHydratePromise = (async () => {
-        try {
-          const { invoke } = await import('@tauri-apps/api/core');
-          const stored = await invoke<string | null>('get_setting', {
-            key: SYNC_MERGE_STRATEGY_SETTING_KEY,
-          });
-          if (seqAtStart !== mergeStrategyWriteSeq) {
-            return get().syncStrategy;
+        const beforeRead = readPersistedMergeStrategy();
+        const view = get().setSyncStrategy;
+        const review = confirmedReview;
+        const snapshot = await readStrategySnapshot().catch(() => undefined);
+        // An older read must not replace the snapshot issued by a later choice.
+        while (mergeStrategyWrite) await mergeStrategyWrite;
+        if (get().setSyncStrategy === view && review === confirmedReview) {
+          const stable = readPersistedMergeStrategy() === beforeRead;
+          if (!checkConfirmedReview(stable ? snapshot : undefined) || !stable) return get().syncStrategy;
+          if (snapshot === undefined) {
+            set({ setSyncStrategy: selectionForView(undefined) });
+          } else {
+            mergeStrategyHydrated = true;
+            const syncStrategy = snapshot?.value ?? 'keep_latest';
+            if (snapshot) writePersistedMergeStrategy(syncStrategy);
+            set({ syncStrategy, setSyncStrategy: selectionForView(snapshot) });
           }
-          mergeStrategyHydrated = true;
-          if (isValidMergeStrategy(stored)) {
-            writePersistedMergeStrategy(stored);
-            if (get().syncStrategy !== stored) {
-              set({ syncStrategy: stored });
-            }
-            return stored;
-          }
-        } catch {
-          // Fallback to localStorage mirror when IPC is unavailable
-        } finally {
-          mergeStrategyHydratePromise = null;
         }
         return get().syncStrategy;
-      })();
+      })().finally(() => { mergeStrategyHydratePromise = null; });
     }
     return mergeStrategyHydratePromise;
   },
 }));
+
+function checkConfirmedReview(snapshot: StrategySnapshot | undefined): boolean {
+  const review = confirmedReview;
+  if (!review || (snapshot !== undefined && sameStrategySnapshot(review.snapshot, snapshot))) return true;
+  confirmedReview = null;
+  const state = useGlobalSyncStore.getState();
+  const signal = state.cancelTarget?.preflight?.signal;
+  if (signal) invalidatedPreflights.add(signal);
+  // Reinstate only in this page. A newer shared failure takes precedence.
+  const newer = readStrategyReview();
+  if (!newer) unsavedReview = { requested: review.requested, previous: null };
+  mergeStrategyHydrated = snapshot !== undefined;
+  useGlobalSyncStore.setState({
+    syncStrategy: snapshot === undefined ? state.syncStrategy : snapshot?.value ?? 'keep_latest',
+    setSyncStrategy: selectionForView(snapshot),
+    failedStrategy: newer ?? review.requested,
+    strategySave: 'failed',
+    strategyReviewCheck: snapshot === undefined ? 'unavailable' : 'checked',
+  });
+  return false;
+}
+
+// The menu subscribes to this callback alongside its displayed value. Keep
+// the original row through both queues, even if another view later refreshes.
+function selectionForView(expected: StrategySnapshot | undefined): GlobalSyncState['setSyncStrategy'] {
+  return (strategy, mode = 'save', expectedReview) => {
+    const { getState: get, setState: set } = useGlobalSyncStore;
+    if (!isValidMergeStrategy(strategy)) return Promise.resolve(false);
+    // A display refresh can fail even after a peer resolved the shared review.
+    // Until checked, a menu click without a snapshot can only request a read.
+    let verifyDisplay = get().strategyReviewCheck === 'unavailable' && !get().failedStrategy;
+    const reviewing = mode !== 'save' || expectedReview !== undefined || (verifyDisplay && expected === undefined);
+    const displayedMirror = mode === 'confirm' ? readPersistedMergeStrategy() : undefined;
+    // A memory-only failure and a newly published peer failure may have
+    // the same label. Capture presence and the raw marker before queueing.
+    const marker = sharedReviewMarker();
+    const previous = mergeStrategyWrite ?? Promise.resolve({ value: get().syncStrategy, saved: true });
+    let observed: StrategySnapshot | undefined;
+    const write: Promise<{ value: MergeStrategy; saved: boolean; check?: 'checked' | 'unavailable'; superseded?: boolean }> = previous.then(async ({ value }) => {
+      const superseded = () =>
+        mergeStrategyWrite !== write || marker !== sharedReviewMarker() ||
+        (expectedReview !== undefined && readStrategyReview(get().failedStrategy) !== expectedReview);
+      const stale = () => ({ value, saved: false, superseded: true });
+      // Cache changes can invalidate a display read, but never supply its value.
+      // Sample after our own failure marker has been published, if applicable.
+      const readMenuDisplay = async () => {
+        const mirror = readPersistedMergeStrategy();
+        const review = sharedReviewMarker();
+        const first = await readStrategySnapshot().catch(() => undefined);
+        const nextMirror = readPersistedMergeStrategy();
+        const nextReview = sharedReviewMarker();
+        if (mirror === nextMirror && review === nextReview) return { snapshot: first, changed: false };
+        if (mergeStrategyWrite !== write) return { snapshot: undefined, changed: true };
+        verifyDisplay = true;
+        // Refresh once without retrying the save or publishing over another view.
+        const latest = await readStrategySnapshot().catch(() => undefined);
+        const stable = nextMirror === readPersistedMergeStrategy() && nextReview === sharedReviewMarker();
+        return { snapshot: stable ? latest : undefined, changed: true };
+      };
+      const displayOnly = (snapshot: StrategySnapshot | undefined) => snapshot === undefined
+        ? { value, saved: false, check: 'unavailable' as const }
+        : { value: snapshot?.value ?? 'keep_latest', saved: false, check: 'checked' as const };
+      const failure = async () => {
+        if (superseded()) return stale();
+        if (!reviewing) {
+          // Pause peers before releasing the lock. The read is only for a
+          // subsequent explicit choice and never retries the rejected write.
+          writeStrategyReview(strategy);
+          observed = (await readMenuDisplay()).snapshot;
+        }
+        return displayOnly(observed);
+      };
+      try {
+        const { withSyncSettingsLock } = await import('@/utils/cloudStorageApi');
+        const { invoke } = await import('@tauri-apps/api/core');
+        return await withSyncSettingsLock(async () => {
+          try {
+            if (superseded()) return stale();
+            if (reviewing) {
+              if (mode === 'confirm' && marker === undefined) return failure();
+              const first = await readStrategySnapshot();
+              if (superseded()) return stale();
+              // A writer outside this lock may commit while the first reply
+              // is in flight. Only confirmation needs a second, independent read.
+              const beforeFinal = mode === 'confirm' ? readPersistedMergeStrategy() : undefined;
+              observed = mode === 'confirm' ? await readStrategySnapshot() : first;
+              if (superseded()) return stale();
+              if (mode === 'confirm' && beforeFinal !== readPersistedMergeStrategy()) {
+                // The second reply may already be stale. Wait for an explicit
+                // check rather than trusting the mirror or chasing more reads.
+                observed = undefined;
+                return displayOnly(undefined);
+              }
+              const actual = observed?.value ?? 'keep_latest';
+              if (mode !== 'confirm' || displayedMirror !== beforeFinal || actual !== strategy ||
+                  !sameStrategySnapshot(expected, first) || !sameStrategySnapshot(first, observed)) {
+                return { value: actual, saved: false, check: 'checked' as const };
+              }
+            } else {
+              // No read yet, or an unavailable read, cannot assert an empty row.
+              if (expected === undefined) return failure();
+              const saved = await invoke<boolean>('save_setting', {
+                key: SYNC_MERGE_STRATEGY_SETTING_KEY,
+                value: strategy,
+                strategySelection: { intent: 'select', expected },
+              });
+              if (saved !== true) return failure();
+              // The boolean receipt confirms the save but carries no revision.
+              const display = await readMenuDisplay();
+              observed = display.snapshot;
+              if (display.changed || superseded()) return displayOnly(observed);
+              if (observed === undefined) {
+                // A receipt alone cannot dismiss an outstanding review or
+                // supply a revision for another choice.
+                if (readStrategyReview(get().failedStrategy)) {
+                  return { value, saved: false, check: 'unavailable' as const };
+                }
+                return { value: strategy, saved: true };
+              }
+              if (observed?.value !== strategy || observed.updatedAt === expected?.updatedAt) {
+                return displayOnly(observed);
+              }
+            }
+            writePersistedMergeStrategy(strategy);
+            writeStrategyReview(null);
+            return { value: strategy, saved: true };
+          } catch {
+            return failure();
+          }
+        });
+      } catch {
+        return failure();
+      }
+    });
+    mergeStrategyWrite = write;
+    set({
+      syncStrategy: reviewing ? get().syncStrategy : strategy,
+      setSyncStrategy: selectionForView(undefined),
+      strategySave: 'saving', strategyReviewCheck: reviewing ? 'pending' : null,
+    });
+    return write.then(result => {
+      if (mergeStrategyWrite === write) {
+        mergeStrategyWrite = null;
+        mergeStrategyHydrated = observed !== undefined && !('superseded' in result);
+        const fallback = reviewing ? expectedReview ?? get().failedStrategy : strategy;
+        const failedStrategy = readStrategyReview(result.saved ? null : fallback);
+        if (result.saved || failedStrategy) {
+          confirmedReview = mode === 'confirm' && result.saved && !failedStrategy && fallback && observed !== undefined
+            ? { snapshot: observed, requested: fallback } : null;
+        }
+        set({
+          syncStrategy: result.value,
+          strategySave: failedStrategy || (verifyDisplay && result.check === 'unavailable') ? 'failed' : null,
+          failedStrategy,
+          setSyncStrategy: selectionForView(mergeStrategyHydrated ? observed : undefined),
+          strategyReviewCheck: 'check' in result ? result.check ?? null : null,
+        });
+        if ('superseded' in result) void get().hydrateSyncStrategy(true);
+      }
+      return result.saved;
+    });
+  };
+}
+
+// The host owns the saved value. A stale or unwritable localStorage mirror
+// must neither authorize a submission nor permanently prevent a fresh retry.
+export async function submitWithSyncStrategy<T>(
+  preflight: NonNullable<ReturnType<typeof beginSyncPreflight>>,
+  strategy: MergeStrategy,
+  target: import('@/utils/cloudStorageApi').SafeCloudStorageConfig,
+  stillCurrent: () => boolean,
+  changed: Error,
+  command: (confirmed: MergeStrategy) => Promise<T>,
+  onTargetChanged?: (next: import('@/utils/cloudStorageApi').SafeCloudStorageConfig | null) => void,
+): Promise<T> {
+  const { signal, wait, submit } = preflight;
+  const { invoke } = await wait(import('@tauri-apps/api/core'));
+  const cloud = await wait(import('@/utils/cloudStorageApi'));
+  const { result } = await wait(cloud.withSyncSettingsLock(async () => {
+    signal.throwIfAborted();
+    if (invalidatedPreflights.has(signal)) throw changed;
+    const mirror = readPersistedMergeStrategy();
+    const review = confirmedReview;
+    if (review) {
+      // Reuse this check for the revision too, including a change back to the same value.
+      const snapshot = await wait(readStrategySnapshot().catch(() => undefined));
+      signal.throwIfAborted();
+      if (mergeStrategyWrite || review !== confirmedReview ||
+          !checkConfirmedReview(readPersistedMergeStrategy() === mirror ? snapshot : undefined) ||
+          (review.snapshot?.value ?? 'keep_latest') !== strategy) throw changed;
+    } else {
+      const stored = await wait(invoke<string | null>('get_setting', { key: SYNC_MERGE_STRATEGY_SETTING_KEY }));
+      if ((stored === null ? 'keep_latest' : stored) !== strategy) throw changed;
+    }
+    // null disables migration and cache writes. A migration here could wait
+    // for its own lock, or recreate a destination another window just cleared.
+    const destination = await wait(cloud.resolveCloudStorageConfig(null));
+    const current = useGlobalSyncStore.getState();
+    signal.throwIfAborted();
+    if (!cloud.matchesCloudDestination(destination, target)) {
+      if (stillCurrent()) onTargetChanged?.(destination && cloud.toSafeCloudStorageConfig(destination));
+      throw changed;
+    }
+    if (mergeStrategyWrite || invalidatedPreflights.has(signal) || review !== confirmedReview || current.refreshStrategyReview()
+      || current.syncStrategy !== strategy || current.hasUnsavedCloudDraft
+      || readPersistedMergeStrategy() !== mirror || !stillCurrent()) throw changed;
+    // submit invokes the command synchronously. Box its promise so other
+    // windows can save again as soon as the host has received the request.
+    return { result: submit(() => {
+      confirmedReview = null;
+      return command(strategy);
+    }) };
+  }, signal));
+  return result;
+}
 
 /** Race read-only IPC with local cancellation. Only a submitted sync owns the host cancel slot. */
 export function beginSyncPreflight(source: string) {
@@ -334,6 +658,10 @@ export function beginSyncPreflight(source: string) {
   });
   return {
     signal,
+    cancelIfPending: () => {
+      // An unmounted view never owns a transfer that has reached the host.
+      if (useGlobalSyncStore.getState().cancelTarget?.preflight === controller) controller.abort();
+    },
     wait: <T>(read: Promise<T>) => Promise.race([read, cancelled]),
     submit: async <T>(command: () => Promise<T>) => {
       if (signal.aborted) throw signal.reason;
@@ -399,6 +727,20 @@ export function ensureSyncProgressListener(): Promise<void> {
     });
   }
   return progressListenerPromise;
+}
+
+// This host has one application-wide progress listener. A slow registration
+// must neither block sync indefinitely nor skip the final authorization check.
+export async function waitForSyncProgressRegistration(): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      ensureSyncProgressListener(),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, 2_000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** 仅供测试：复位监听注册状态 */
@@ -657,6 +999,13 @@ export function createAutoSyncScheduler(
   };
 }
 
+// A disable, restore or rehydration invalidates pending device lookups.
+let autoSyncRevision = 0;
+
+function isAutoSyncDevice(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 /**
  * 默认的单轮自动同步实现。
  *
@@ -667,28 +1016,34 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
   // Capture the switch before any await. Turning it off during a slow
   // preflight must prevent the pending write, even on a cold start.
   const auto = useAutoSyncStore.getState();
-  const shouldSkip = () => (auto.enabled && !useAutoSyncStore.getState().enabled)
-    || useGlobalSyncStore.getState().hasUnsavedCloudDraft;
+  const revision = autoSyncRevision;
+  const shouldSkip = () => {
+    const current = useAutoSyncStore.getState();
+    const global = useGlobalSyncStore.getState();
+    return global.hasUnsavedCloudDraft || global.refreshStrategyReview()
+      || (auto.enabled && (revision !== autoSyncRevision
+        || current.enabledForDevice !== auto.enabledForDevice || !reconcileAutoSyncBinding()));
+  };
   if (shouldSkip()) return 'skipped_unconfigured';
   const busy = () => useSystemStatusStore.getState().maintenanceMode;
   if (busy()) return 'skipped_busy';
   const previous = useGlobalSyncStore.getState().progress;
   const preflight = beginSyncPreflight('auto-sync');
   if (!preflight) return 'skipped_busy';
+  const invalidated = new Error('Automatic sync preflight invalidated');
   let submitted = false;
   try {
     const cloudApi = await preflight.wait(import('@/utils/cloudStorageApi'));
     // A browser may have been offline while another client restored the server.
     // Never authorize a new device using a previous device's local switch.
     const sameDevice = async () => {
-      const device = await preflight.wait(cloudApi.getDeviceId().catch(() => null));
-      if (!device || shouldSkip()) return false;
-      const { enabledForDevice } = useAutoSyncStore.getState();
-      if (enabledForDevice && enabledForDevice !== device) {
+      const device = isAutoSyncDevice(auto.enabledForDevice)
+        ? await preflight.wait(cloudApi.getDeviceId().catch(() => null)) : null;
+      if (shouldSkip()) return false;
+      if (!device || device !== auto.enabledForDevice) {
         pauseAutoSyncAfterRestore();
         return false;
       }
-      if (!enabledForDevice) useAutoSyncStore.setState({ enabledForDevice: device });
       return true;
     };
     if (auto.enabled && !await sameDevice()) return 'skipped_unconfigured';
@@ -707,21 +1062,33 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
     const api = await preflight.wait(import('@/api/dataGovernance'));
     const gap = await preflight.wait(api.DataGovernanceApi.detectPruneGap(config));
     if (gap?.has_gap !== false) return 'failure';
-    // The scheduler can run before the settings page has ever mounted.
-    await preflight.wait(useGlobalSyncStore.getState().hydrateSyncStrategy());
     if (shouldSkip()) return 'skipped_unconfigured';
-    if (auto.enabled && !await sameDevice()) return 'skipped_unconfigured';
     const target = cloudApi.toSafeCloudStorageConfig(config);
     const sameTarget = async () => cloudApi.matchesCloudDestination(
       await cloudApi.loadStoredCloudStorageConfigWithCredentials(), target,
     );
-    if (!await preflight.wait(sameTarget()) || shouldSkip()) return 'skipped_unconfigured';
     if (busy()) return 'skipped_busy';
-    submitted = true;
-    const result = await preflight.submit(() => api.runSyncWithProgress(
+    const result = await preflight.wait(api.runSyncWithProgress(
       'bidirectional',
       config,
-      useGlobalSyncStore.getState().syncStrategy,
+      undefined,
+      undefined,
+      async command => {
+        await preflight.wait(waitForSyncProgressRegistration());
+        if (shouldSkip() || busy()) throw invalidated;
+        if (auto.enabled && !await sameDevice()) throw invalidated;
+        // Listener registration and device lookup can both outlive a policy or account change.
+        const strategy = await preflight.wait(useGlobalSyncStore.getState().hydrateSyncStrategy(true));
+        if (shouldSkip() || !await preflight.wait(sameTarget())) throw invalidated;
+        // Either the device or destination may change while checking the other.
+        if (auto.enabled && !await sameDevice()) throw invalidated;
+        if (shouldSkip()) throw invalidated;
+        return submitWithSyncStrategy(preflight, strategy, target, () => !shouldSkip() && !busy(),
+          invalidated, confirmed => {
+            submitted = true;
+            return command(confirmed);
+          });
+      },
     ));
     const conflicts = await refreshSyncConflictCount(result.conflicts_detected);
     if (result.success !== true) {
@@ -738,6 +1105,7 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
     return await sameTarget() ? 'success' : 'skipped_unconfigured';
   } catch (err) {
     if (preflight.signal.aborted) return shouldSkip() ? 'skipped_unconfigured' : 'skipped_busy';
+    if (err === invalidated) return busy() ? 'skipped_busy' : 'skipped_unconfigured';
     // 后端以 reject 报错（Tauri 命令层拒绝、租约被占、全局互斥忙等）：
     // 可识别的「不该跑」错误静默跳过，其余计为失败进入退避。
     const message = isRecord(err)
@@ -788,6 +1156,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function migrateAutoSyncPersisted(persisted: unknown): AutoSyncPersisted {
   const p = isRecord(persisted) ? persisted : {};
+  // Both v1 and early v2 can contain a switch with no proof of the original device.
+  const enabledForDevice = p.enabled === true && isAutoSyncDevice(p.enabledForDevice)
+    ? p.enabledForDevice : undefined;
   const intervalPreset =
     p.intervalPreset === '15m' || p.intervalPreset === '1h' || p.intervalPreset === '6h'
       ? p.intervalPreset
@@ -797,9 +1168,8 @@ function migrateAutoSyncPersisted(persisted: unknown): AutoSyncPersisted {
       ? p.lastOutcome as AutoSyncOutcome | null
       : null;
   return {
-    enabled: p.enabled === true,
-    enabledForDevice: p.enabled === true && typeof p.enabledForDevice === 'string'
-      ? p.enabledForDevice : undefined,
+    enabled: enabledForDevice !== undefined,
+    enabledForDevice,
     intervalPreset,
     lastOutcome,
     lastRunAtMs:
@@ -809,6 +1179,24 @@ function migrateAutoSyncPersisted(persisted: unknown): AutoSyncPersisted {
         ? p.lastRunAtMs
         : null,
   };
+}
+
+const AUTO_SYNC_STORAGE_KEY = 'dstu-auto-sync';
+let hasAutoSyncSnapshot = false;
+let applyingAutoSyncSnapshot = false;
+let pendingOptIn: { snapshot?: string } | undefined;
+
+function stillOwnsOptIn(snapshot?: string): boolean {
+  try {
+    const raw = window.localStorage.getItem(AUTO_SYNC_STORAGE_KEY);
+    if (raw !== null) {
+      hasAutoSyncSnapshot = true;
+      return raw === snapshot;
+    }
+  } catch {
+    // Only an entirely unavailable store permits a memory-only opt-in.
+  }
+  return !hasAutoSyncSnapshot;
 }
 
 /**
@@ -834,6 +1222,28 @@ function createAutoSyncPersistStorage(): PersistStorage<AutoSyncPersisted> | und
     }
   };
 
+  const save = (name: string, value: StorageValue<AutoSyncPersisted>) => {
+    if (applyingAutoSyncSnapshot) return;
+    // A memory-only opt-in must not overwrite a revocation in write-only storage.
+    if (value.state.enabled && !hasAutoSyncSnapshot) return;
+    try {
+      const raw = JSON.stringify(pendingOptIn ? { ...value, pendingOptIn: generateId() } : value);
+      try {
+        storage.setItem(name, raw);
+      } catch {
+        // Revocation must also reach peers when quota prevents replacing an
+        // enabled record. A missing binding invalidates pending and future runs.
+        if (!value.state.enabled && !pendingOptIn) discard(name);
+        return;
+      }
+      if (pendingOptIn) pendingOptIn.snapshot = raw;
+      // Some storage implementations accept writes but never allow reads.
+      hasAutoSyncSnapshot ||= storage.getItem(name) !== null;
+    } catch {
+      // Persistence is best effort; runtime auto-sync state remains usable.
+    }
+  };
+
   return {
     getItem: (name) => {
       let raw: string | null;
@@ -850,49 +1260,71 @@ function createAutoSyncPersistStorage(): PersistStorage<AutoSyncPersisted> | und
           discard(name);
           return null;
         }
-        return parsed as StorageValue<AutoSyncPersisted>;
+        const snapshot = parsed as StorageValue<AutoSyncPersisted>;
+        hasAutoSyncSnapshot = true;
+        // Zustand only writes migrated values back on a version change.
+        if (snapshot.state?.enabled === true && !isAutoSyncDevice(snapshot.state.enabledForDevice)) {
+          snapshot.state = migrateAutoSyncPersisted(snapshot.state);
+          save(name, snapshot);
+        }
+        return snapshot;
       } catch {
         discard(name);
         return null;
       }
     },
-    setItem: (name, value) => {
-      try {
-        storage.setItem(name, JSON.stringify(value));
-      } catch {
-        // Persistence is best effort; runtime auto-sync state remains usable.
-      }
-    },
+    setItem: save,
     removeItem: discard,
   };
 }
 
 export const useAutoSyncStore = create<AutoSyncState>()(
   persist<AutoSyncState, [], [], AutoSyncPersisted>(
-    (set) => ({
+    (set, get) => ({
       enabled: false,
       intervalPreset: AUTO_SYNC_DEFAULT_INTERVAL_PRESET,
       lastOutcome: null,
       lastRunAtMs: null,
       consecutiveFailures: 0,
       setEnabled: (enabled) => {
-        set(enabled ? { enabled } : { enabled, enabledForDevice: undefined });
-        if (enabled) {
+        if (enabled && get().enabled && isAutoSyncDevice(get().enabledForDevice)) {
           getAutoSyncScheduler().start();
-        } else {
-          getAutoSyncScheduler().stop();
-          const { source, cancelTarget } = useGlobalSyncStore.getState();
-          if (source === 'auto-sync') cancelTarget?.preflight?.abort();
+          return;
         }
+        const revision = ++autoSyncRevision;
+        if (!enabled) {
+          set({ enabled: false, enabledForDevice: undefined });
+          stopAutoSync();
+          return;
+        }
+        // Tag only this disabled write. A later disable can otherwise be byte-for-byte
+        // identical, even if another tab enabled and then revoked consent in between.
+        const request: { snapshot?: string } = {};
+        pendingOptIn = request;
+        try {
+          set({ enabled: false, enabledForDevice: undefined });
+        } finally {
+          pendingOptIn = undefined;
+        }
+        void import('@/utils/cloudStorageApi')
+          .then(({ getDeviceId }) => revision === autoSyncRevision ? getDeviceId() : null)
+          .catch(() => null)
+          .then(device => {
+            if (revision !== autoSyncRevision || !isAutoSyncDevice(device) || !stillOwnsOptIn(request.snapshot)) return;
+            set({ enabled: true, enabledForDevice: device });
+            getAutoSyncScheduler().start();
+          });
       },
       setIntervalPreset: (preset) => {
+        // Do not let a stale page recreate another page's removed authorization.
+        if (get().enabled) reconcileAutoSyncBinding();
         set({ intervalPreset: preset });
         // 已排程的下一轮立刻按新档位重排（未开启/执行中为 no-op）
         getAutoSyncScheduler().reschedule();
       },
     }),
     {
-      name: 'dstu-auto-sync',
+      name: AUTO_SYNC_STORAGE_KEY,
       version: 2,
       storage: createAutoSyncPersistStorage(),
       partialize: (state): AutoSyncPersisted => ({
@@ -903,15 +1335,54 @@ export const useAutoSyncStore = create<AutoSyncState>()(
         lastRunAtMs: state.lastRunAtMs,
       }),
       migrate: migrateAutoSyncPersisted,
-      merge: (persistedState, currentState) => ({
-        ...currentState,
-        ...migrateAutoSyncPersisted(persistedState),
-      }),
+      merge: (persistedState, currentState) => {
+        autoSyncRevision += 1;
+        return { ...currentState, ...migrateAutoSyncPersisted(persistedState) };
+      },
     },
   ),
 );
 
 let schedulerSingleton: AutoSyncScheduler | null = null;
+
+function stopAutoSync(): void {
+  schedulerSingleton?.stop();
+  const { source, cancelTarget } = useGlobalSyncStore.getState();
+  if (source === 'auto-sync') cancelTarget?.preflight?.abort();
+}
+
+function reconcileAutoSyncBinding(): boolean {
+  const { enabled, enabledForDevice } = useAutoSyncStore.getState();
+  if (!enabled) return false;
+
+  let state: unknown;
+  try {
+    const raw = window.localStorage.getItem(AUTO_SYNC_STORAGE_KEY);
+    if (raw !== null) {
+      hasAutoSyncSnapshot = true;
+      state = JSON.parse(raw)?.state;
+    }
+  } catch {
+    // Once persisted, an unreadable binding cannot authorize a background write.
+  }
+  // Keep the in-memory opt-in only while storage has never provided a snapshot.
+  if (!hasAutoSyncSnapshot) return true;
+  const saved = migrateAutoSyncPersisted(state);
+  if (saved.enabled && saved.enabledForDevice === enabledForDevice) return true;
+
+  // Another tab revoked or replaced the binding. Mirror it without writing
+  // our stale settings back, even when the key was removed altogether.
+  autoSyncRevision += 1;
+  stopAutoSync();
+  schedulerSingleton = null;
+  applyingAutoSyncSnapshot = true;
+  try {
+    useAutoSyncStore.setState({ ...saved, consecutiveFailures: 0 });
+  } finally {
+    applyingAutoSyncSnapshot = false;
+  }
+  return false;
+}
 
 /** Called only once the restore has succeeded and a restart is required. */
 export function pauseAutoSyncAfterRestore(): void {
@@ -922,15 +1393,16 @@ export function pauseAutoSyncAfterRestore(): void {
 
 function getAutoSyncScheduler(): AutoSyncScheduler {
   if (!schedulerSingleton) {
-    schedulerSingleton = createAutoSyncScheduler({
-      isEnabled: () => useAutoSyncStore.getState().enabled,
+    const scheduler: AutoSyncScheduler = createAutoSyncScheduler({
+      // A discarded scheduler must not reschedule itself under a replacement binding.
+      isEnabled: () => schedulerSingleton === scheduler && reconcileAutoSyncBinding(),
       // 每次排程都按当前档位求值；未知/损坏的持久化值回退默认档位
       intervalMs: () =>
         AUTO_SYNC_INTERVAL_PRESETS[useAutoSyncStore.getState().intervalPreset]
         ?? AUTO_SYNC_INTERVAL_MS,
       runAutoSync: performAutoSyncOnce,
       onOutcome: (outcome, consecutiveFailures) => {
-        if (!useAutoSyncStore.getState().enabled) return;
+        if (!reconcileAutoSyncBinding()) return;
         useAutoSyncStore.setState({
           lastOutcome: outcome,
           lastRunAtMs: Date.now(),
@@ -938,6 +1410,7 @@ function getAutoSyncScheduler(): AutoSyncScheduler {
         });
       },
     });
+    schedulerSingleton = scheduler;
   }
   return schedulerSingleton;
 }

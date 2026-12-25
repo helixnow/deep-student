@@ -146,8 +146,20 @@ export function isSyncTemporaryFile(name: string): boolean {
     || /^(?:\.download-|ftp-download-)[a-f0-9]{16}$/iu.test(name);
 }
 
+/** saveConflictCopy appends a device ID and a UTC timestamp in milliseconds. */
+export function isLocalConflictCopy(name: string): boolean {
+  // Only hexadecimal encoding hides the ASCII suffix. A previous transfer
+  // may already have materialized the portable name on disk.
+  if (name.startsWith(PREFIX + 'h') && !name.includes('.')) {
+    try { name = decodeSegment(name); }
+    catch (error) { if (!(error instanceof FilenameCodecError)) throw error; }
+  }
+  return /\.conflict-.+-\d{17}$/u.test(name);
+}
+
 export function isSyncedAssetKey(key: string): boolean {
-  if (isSyncTemporaryFile(key.slice(key.lastIndexOf('/') + 1))) return false;
+  const name = key.slice(key.lastIndexOf('/') + 1);
+  if (isSyncTemporaryFile(name) || isLocalConflictCopy(name)) return false;
   const first = key.indexOf('/'), second = key.indexOf('/', first + 1);
   if (first < 0 || second < 0) return false;
   return SYNCED_ASSET_DIRS.get(key.slice(0, first))?.includes(key.slice(first + 1, second)) ?? false;

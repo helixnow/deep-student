@@ -77,9 +77,8 @@ import { GroupTitle } from './settingsTabPrimitives';
 import { useShallow } from 'zustand/react/shallow';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { readQuarantineCount } from './cloud-sync/syncOutcome';
-import { getFailedSyncRequest, readSyncDestination } from './cloud-sync/syncRetry';
+import { useManualSyncPreflight, confirmManualSync, getFailedSyncRequest, readSyncDestination } from './cloud-sync/syncRetry';
 import {
-  beginSyncPreflight,
   createFailedSyncProgress,
   pauseAutoSyncAfterRestore,
   refreshSyncConflictCount,
@@ -117,10 +116,29 @@ import {
   backupStorageError,
   buildSnapshotAriaLabelMap,
   classifyBackupImportError,
+  clearPendingRestoreRestart,
+  EMPTY_RESTORE_RESTART_NOTICES,
+  extractRestoreRestartNotices,
+  extractSnapshotName,
+  type RestoreRestartNotices,
+  RestoreSyncGuardNotice,
+  canConfirmRestoreWithGuard,
+  classifyRestoreManagedReview,
+  evaluateRestoreSyncGuard,
   formatBackupImportError,
+  formatSnapshotDisplayName,
+  hasLiveManagedSyncPending,
+  isManagedRestoreReviewRequiredError,
   isPreRestoreSafetySnapshot,
+  isSyncStrategyUnavailable,
   isRestorableBackup,
+  pruneImportedBackupNames,
+  readImportedBackupNames,
+  readPendingRestoreRestart,
   sameBackup,
+  sanitizeImportedSourceName,
+  writeImportedBackupNames,
+  writePendingRestoreRestart,
 } from './data-governance/BackupImportDialog';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { TauriAPI } from '@/utils/tauriApi';
@@ -666,6 +684,28 @@ function localizeBackupJobError(
   if (message === INCREMENTAL_RESTORE_NOT_SUPPORTED_MESSAGE) {
     return t('data:governance.restore_incremental_not_supported');
   }
+  if (isManagedRestoreReviewRequiredError(message)) {
+    return t('data:governance.restore_blocked_managed_review_required');
+  }
+  if (
+    message.includes('E_MANAGED_SYNC_PENDING') ||
+    /上传期间受管数据已有新修改/.test(message)
+  ) {
+    return t('data:governance.restore_blocked_managed_sync_pending');
+  }
+  if (
+    message.includes('E_SYNC_UPLOAD_UNCONFIRMED') ||
+    /本机仍有未确认的上传分片|无法核实本机上传回执/.test(message)
+  ) {
+    return message.includes('无法核实本机上传回执')
+      ? t('data:governance.restore_blocked_upload_receipt_unverifiable')
+      : t('data:governance.restore_blocked_unconfirmed_upload');
+  }
+  if (message.includes('工作区缺少主数据库文件')) {
+    return /恢复前快照|中止恢复/.test(message)
+      ? t('data:governance.restore_workspace_main_db_missing')
+      : t('data:governance.backup_workspace_main_db_missing');
+  }
   if (
     message.includes('E_BACKUP_PARTIAL_ARCHIVE_NOT_SLOTABLE') ||
     /备份不能用于完整恢复|不是可替换数据槽的完整快照|partial archive 不能替换数据槽/.test(
@@ -829,7 +869,10 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
   const overviewLoading = loadingState.overview > 0;
   const backupLoading = loadingState.backup > 0;
-  const syncLoading = loadingState.sync > 0;
+  // A newer status read supersedes the previous one. Transfers and conflict
+  // checks keep their own loading count until they actually finish.
+  const [syncStatusLoading, setSyncStatusLoading] = useState(false);
+  const syncLoading = loadingState.sync > 0 || syncStatusLoading;
   const auditLoading = loadingState.audit > 0;
 
   // 数据状态
@@ -858,6 +901,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   // 渲染的设置栏目，切栏目会被卸载；进度由应用级事件监听写入，重挂载后
   // 立即恢复显示。其他入口（设置页同步区块、自动同步）同步时本面板同样可见。
   const syncProgress: DashboardSyncProgress | null = useGlobalSyncStore((s) => s.progress);
+  const managedSyncPendingNotice = hasLiveManagedSyncPending(syncProgress)
+    ? t('data:governance.restore_blocked_managed_sync_pending')
+    : null;
   const [isSyncRunning, setIsSyncRunning] = useState(false);
   const globalSyncing = useGlobalSyncStore((s) => s.isSyncing);
   const syncCancelRequested = useGlobalSyncStore((s) => s.cancelRequested);
@@ -941,13 +987,232 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
   // 恢复完成后重启对话框状态
   const [showRestartDialog, setShowRestartDialog] = useState(false);
+  const [restoreRestartNotices, setRestoreRestartNotices] = useState<RestoreRestartNotices>(EMPTY_RESTORE_RESTART_NOTICES);
+  const [restoreBlockedNotice, setRestoreBlockedNotice] = useState<string | null>(null);
+  const [restoreBlockedSeq, setRestoreBlockedSeq] = useState(0);
+  const recoveryBlockedAlertRef = useRef<HTMLDivElement | null>(null);
+  const showRestoreBlockedNotice = useCallback((message: string) => {
+    setRestoreBlockedNotice(message);
+    setRestoreBlockedSeq((n) => n + 1);
+  }, []);
+  const [restoreSyncStatus, setRestoreSyncStatus] = useState<SyncStatusResponse | null>(null);
+  const [restoreSyncStatusLoaded, setRestoreSyncStatusLoaded] = useState(false);
+  const [restoreSyncStatusError, setRestoreSyncStatusError] = useState(false);
+  const [restoreSyncChecking, setRestoreSyncChecking] = useState(false);
+  const restoreSyncCheckGen = useRef(0);
+  const [recoveryPendingOverwriteAck, setRecoveryPendingOverwriteAck] = useState(false);
+  const [importPendingOverwriteAck, setImportPendingOverwriteAck] = useState(false);
+  const [pendingManagedReview, setPendingManagedReview] = useState<{
+    backup: BackupInfoResponse;
+    backupId: string;
+    snapshotName: string;
+    snapshotTime: string;
+    managedRecordCount: number;
+    managedReviewId: string;
+    allowPendingOverwrite: boolean;
+    generation: number;
+    returnFocusBackupId?: string;
+    returnFocusElement?: HTMLElement | null;
+  } | null>(null);
+  const [managedReviewAckChecked, setManagedReviewAckChecked] = useState(false);
+  const managedReviewGenRef = useRef(0);
+  const managedReviewTitleRef = useRef<HTMLSpanElement | null>(null);
+  const backupListRestoreOpenerRef = useRef<{ backupId: string; element: HTMLElement | null } | null>(null);
+  const pendingManagedReviewReturnFocusRef = useRef<{ backupId: string; element: HTMLElement | null } | null>(null);
+  const pendingManagedReviewRef = useRef<typeof pendingManagedReview>(null);
+  pendingManagedReviewRef.current = pendingManagedReview;
+
+  const isUsableRestoreFocusTarget = useCallback((el: HTMLElement | null | undefined): el is HTMLElement => {
+    if (!el || !el.isConnected) return false;
+    if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.closest('[inert], [aria-hidden="true"], [hidden]')) return false;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      let node: HTMLElement | null = el;
+      while (node) {
+        const style = window.getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+        node = node.parentElement;
+      }
+    }
+    return true;
+  }, []);
+
+  const restoreManagedReviewFocus = useCallback(() => {
+    const pending = pendingManagedReviewReturnFocusRef.current;
+    if (!pending) return;
+    pendingManagedReviewReturnFocusRef.current = null;
+    if (pendingManagedReviewRef.current || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    const exitingDialog = managedReviewTitleRef.current?.closest('[role="alertdialog"]') ?? null;
+    const focusLostOrInsideExitingDialog =
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      !active.isConnected ||
+      Boolean(exitingDialog?.contains(active));
+    if (!focusLostOrInsideExitingDialog) return;
+
+    let target: HTMLElement | null = isUsableRestoreFocusTarget(pending.element) ? pending.element : null;
+    if (!target) {
+      const candidates = document.querySelectorAll<HTMLButtonElement>('button[data-backup-restore-id]');
+      for (const candidate of candidates) {
+        if (
+          candidate.getAttribute('data-backup-restore-id') === pending.backupId &&
+          isUsableRestoreFocusTarget(candidate)
+        ) {
+          target = candidate;
+          break;
+        }
+      }
+    }
+    target?.focus({ preventScroll: true });
+  }, [isUsableRestoreFocusTarget]);
+
+  const cancelManagedReview = useCallback((options?: { restoreFocus?: boolean }) => {
+    const current = pendingManagedReviewRef.current;
+    if (options?.restoreFocus) {
+      if (current?.returnFocusBackupId) {
+        pendingManagedReviewReturnFocusRef.current = {
+          backupId: current.returnFocusBackupId,
+          element: current.returnFocusElement ?? null,
+        };
+      }
+    } else {
+      pendingManagedReviewReturnFocusRef.current = null;
+      backupListRestoreOpenerRef.current = null;
+    }
+    managedReviewGenRef.current += 1;
+    pendingManagedReviewRef.current = null;
+    setPendingManagedReview(null);
+    setManagedReviewAckChecked(false);
+  }, []);
+
+  useEffect(() => {
+    if (pendingManagedReview || !pendingManagedReviewReturnFocusRef.current) return;
+    const exitingDialog = managedReviewTitleRef.current?.closest('[role="alertdialog"]') ?? null;
+    if (!exitingDialog || !exitingDialog.isConnected) {
+      restoreManagedReviewFocus();
+    }
+  }, [pendingManagedReview, restoreManagedReviewFocus]);
+
+  useEffect(() => () => {
+    managedReviewGenRef.current += 1;
+    backupListRestoreOpenerRef.current = null;
+    pendingManagedReviewReturnFocusRef.current = null;
+  }, []);
+
+  const recheckRestoreSyncGuard = useCallback(async () => {
+    const gen = ++restoreSyncCheckGen.current;
+    setRestoreSyncChecking(true);
+    try {
+      const status = await DataGovernanceApi.getSyncStatus();
+      if (gen === restoreSyncCheckGen.current) {
+        setRestoreSyncStatus(status ?? null);
+        setRestoreSyncStatusLoaded(true);
+        setRestoreSyncStatusError(false);
+        setRestoreSyncChecking(false);
+      }
+      return { status: status ?? null, error: false };
+    } catch {
+      if (gen === restoreSyncCheckGen.current) {
+        setRestoreSyncStatus(null);
+        setRestoreSyncStatusLoaded(true);
+        setRestoreSyncStatusError(true);
+        setRestoreSyncChecking(false);
+      }
+      return { status: null, error: true };
+    }
+  }, []);
+
+  const syncStrategyUnavailable = useGlobalSyncStore(isSyncStrategyUnavailable);
+  const restoreSyncGuard = React.useMemo(
+    () => evaluateRestoreSyncGuard({
+      checking: restoreSyncChecking,
+      isSyncing: globalSyncing || isSyncRunning,
+      strategyUnavailable: syncStrategyUnavailable,
+      syncProgress,
+      syncStatus: restoreSyncStatus,
+      syncStatusLoaded: restoreSyncStatusLoaded,
+      syncStatusError: restoreSyncStatusError,
+    }),
+    [
+      restoreSyncChecking,
+      globalSyncing,
+      isSyncRunning,
+      syncStrategyUnavailable,
+      syncProgress,
+      restoreSyncStatus,
+      restoreSyncStatusLoaded,
+      restoreSyncStatusError,
+    ],
+  );
+
+  useEffect(() => {
+    if (restoreSyncGuard.kind !== 'pending_changes') {
+      setRecoveryPendingOverwriteAck(false);
+      setImportPendingOverwriteAck(false);
+    }
+    if (
+      restoreSyncGuard.kind === 'managed_pending' ||
+      restoreSyncGuard.kind === 'status_unknown' ||
+      restoreSyncGuard.kind === 'syncing'
+    ) {
+      setManagedReviewAckChecked(false);
+    }
+  }, [restoreSyncGuard.kind]);
   const [isRestarting, setIsRestarting] = useState(false);
   const restartingRef = useRef(false);
 
-  // 导入完成后提示恢复对话框状态
+  // 导入完成后提示恢复对话框状态与导入文件名映射（仅保留安全 basename，不含目录路径）
   const [restorePrompt, setRestorePrompt] = useState<{ id: string; legacyPartialEncryption: boolean } | null>(null);
+  const [importedBackupNames, setImportedBackupNames] = useState<Record<string, string>>(readImportedBackupNames);
+  const pendingImportSourcesRef = useRef<Map<string, string>>(new Map());
+  const recordImportedBackupName = useCallback((backupId: string, sourceName: string | null | undefined) => {
+    const safe = sanitizeImportedSourceName(sourceName);
+    if (!backupId || !safe) return;
+    setImportedBackupNames((prev) => {
+      if (prev[backupId] === safe) return prev;
+      const next = { ...prev, [backupId]: safe };
+      writeImportedBackupNames(next);
+      return next;
+    });
+  }, []);
+  const removeImportedBackupName = useCallback((backupId: string) => {
+    if (!backupId) return;
+    setImportedBackupNames((prev) => {
+      if (!(backupId in prev)) return prev;
+      const next = { ...prev };
+      delete next[backupId];
+      writeImportedBackupNames(next);
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    if (!hasLoadedBackups) return;
+    const liveIds = backups.map((item) => item.path);
+    setImportedBackupNames((prev) => {
+      const next = pruneImportedBackupNames(prev, liveIds);
+      if (Object.keys(next).length === Object.keys(prev).length) return prev;
+      writeImportedBackupNames(next);
+      return next;
+    });
+  }, [backups, hasLoadedBackups]);
   const [showRecoveryImportDialog, setShowRecoveryImportDialog] = useState(false);
   const [pendingRecoveryRestore, setPendingRecoveryRestore] = useState<BackupInfoResponse | null>(null);
+  useEffect(() => {
+    setRecoveryPendingOverwriteAck(false);
+    if (pendingRecoveryRestore) {
+      cancelManagedReview();
+      void recheckRestoreSyncGuard();
+    }
+  }, [pendingRecoveryRestore, cancelManagedReview, recheckRestoreSyncGuard]);
+  useEffect(() => {
+    setImportPendingOverwriteAck(false);
+    if (restorePrompt) {
+      cancelManagedReview();
+      void recheckRestoreSyncGuard();
+    }
+  }, [restorePrompt, cancelManagedReview, recheckRestoreSyncGuard]);
   const pendingRecoveryRestoreId = pendingRecoveryRestore?.path;
   const recoverySnapshotAriaLabels = React.useMemo(
     () => buildSnapshotAriaLabelMap(backups, t('data:governance.imported_copy')),
@@ -984,10 +1249,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
   const [cloudSyncSummary, setCloudSyncSummary] = useState(readCloudSyncSummary);
   const [cloudSyncConfigured, setCloudSyncConfigured] = useState(Boolean(cloudSyncSummary));
+  const beginManualSync = useManualSyncPreflight('data-governance');
   const cloudConfigRequest = useRef(0);
   // The only safe retry is the request attached to this exact failed progress
   // object. A newly mounted dashboard has no direction of its own to replay.
-  const failedRequest = syncProgress?.dashboardRequest ?? getFailedSyncRequest(syncProgress);
+  const failedRequest = getFailedSyncRequest(syncProgress);
   const otherDestination = failedRequest?.target && cloudSyncSummary?.destination &&
     JSON.stringify(failedRequest.target) !== JSON.stringify(cloudSyncSummary.destination);
   const [showCloudSettingsEditor, setShowCloudSettingsEditor] = useState(false);
@@ -1079,7 +1345,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     const request = ++backupListGeneration.current;
     startTabLoading('backup');
     try {
-      const list = await DataGovernanceApi.getBackupList();
+      const entries = await DataGovernanceApi.getBackupList();
+      // An old host may omit the scope. Keep the entry for inspection without
+      // offering to replace data whose coverage the user cannot review.
+      const list = entries.map(entry => Array.isArray(entry.databases)
+        ? entry : { ...entry, databases: [], restorable: false });
       if (request !== backupListGeneration.current) return;
       latestBackups.current = list;
       setBackups(list);
@@ -1183,10 +1453,16 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   // storage, archive and restore diagnostics on both sides of that boundary.
   const describeBackupError = useCallback((error: unknown, importing = false) => {
     const raw = getErrorMessage(error);
+    const isPendingSyncGuard = isManagedRestoreReviewRequiredError(raw)
+      || raw.includes('E_MANAGED_SYNC_PENDING')
+      || raw.includes('E_SYNC_UPLOAD_UNCONFIRMED')
+      || /上传期间受管数据已有新修改|本机仍有未确认的上传分片|无法核实本机上传回执/.test(raw);
     return backupStorageError(raw, t) ?? (
       importing && classifyBackupImportError(raw) !== 'generic'
         ? formatBackupImportError(raw, t, i18n?.language).message
-        : localizeBackupJobError(localizeCloudStorageError(error, t, i18n?.language), t)
+        : isPendingSyncGuard
+          ? localizeBackupJobError(raw, t)
+          : localizeBackupJobError(localizeCloudStorageError(error, t, i18n?.language), t)
     );
   }, [t, i18n?.language]);
 
@@ -1201,7 +1477,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       setBackupJobId(null);
       // Only restore requests restart. It can finish while the dashboard is
       // reattaching, after the active operation has already been released.
-      const op = event.result?.requires_restart ? 'restore' : currentJobOperationRef.current;
+      const op = event.result?.requires_restart === true ? 'restore' : currentJobOperationRef.current;
       setJobOperation(null);
 
       const stats = event.result?.stats;
@@ -1217,6 +1493,17 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       const checkedBackupId = stats?.backup_id ?? event.result?.output_path;
       if (typeof autoVerifyValid === 'boolean' && typeof checkedBackupId === 'string' && checkedBackupId) {
         setBackupVerification(checkedBackupId, autoVerifyValid ? 'verified' : 'failed');
+      }
+      if (op === 'restore') {
+        if (resultSuccess) {
+          const notices = extractRestoreRestartNotices(stats as Record<string, unknown> | undefined);
+          setRestoreRestartNotices(notices);
+          if (event.result?.requires_restart === true) {
+            writePendingRestoreRestart(notices);
+          }
+        } else {
+          setRestoreRestartNotices(EMPTY_RESTORE_RESTART_NOTICES);
+        }
       }
       if (autoVerifyFailed) {
         showGlobalNotification(
@@ -1251,6 +1538,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       } else if (op === 'zip_import') {
         const legacyPartialEncryption = resultSuccess && stats?.legacy_partial_encryption === true;
         const backupId = typeof stats?.backup_id === 'string' ? stats.backup_id.trim() : '';
+        const importedSourceName = pendingImportSourcesRef.current.get(event.job_id);
+        pendingImportSourcesRef.current.delete(event.job_id);
+        if (backupId && resultSuccess && importedSourceName) {
+          recordImportedBackupName(backupId, importedSourceName);
+        }
         const missingMedia = stats?.legacy_anki_media_missing === true;
         const partial = !cloudApi.isImportedArchiveSlotRestorable(stats);
         const caveats = [
@@ -1282,13 +1574,17 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         if (resultSuccess) pauseAutoSyncAfterRestore();
         const incompleteSafetyCopy = resultSuccess
           && (stats as Record<string, unknown> | undefined)?.pre_restore_restorable === false;
+        const restartUnknown = typeof event.result?.requires_restart !== 'boolean';
+        const message = !resultSuccess ? t('data:governance.backup_completed_with_issues')
+          : restartUnknown ? t('data:governance.restore_restart_unknown')
+          : event.result?.requires_restart ? t('data:governance.restore_success_restart')
+          : t('data:governance.restore_success_simple');
         showGlobalNotification(
-          resultSuccess && !incompleteSafetyCopy ? 'success' : 'warning',
-          incompleteSafetyCopy
-            ? t('data:governance.pre_restore_incomplete')
-            : !resultSuccess ? t('data:governance.backup_completed_with_issues')
-            : event.result?.requires_restart ? t('data:governance.restore_success_restart')
-            : t('data:governance.restore_success_simple'),
+          resultSuccess && !restartUnknown && !incompleteSafetyCopy ? 'success' : 'warning',
+          [
+            (!incompleteSafetyCopy || restartUnknown) && message,
+            incompleteSafetyCopy && t('data:governance.pre_restore_incomplete'),
+          ].filter(Boolean).join(' '),
           undefined,
           { replaceKey: BACKUP_JOB_NOTIFICATION_KEY },
         );
@@ -1314,7 +1610,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       }
 
       // 检查是否需要重启（恢复操作特有）—— 显示模态对话框而非通知
-      if (event.result?.requires_restart) {
+      if (event.result?.requires_restart === true) {
         // 恢复切槽在重启前有意保持后端屏障；横幅与不可关闭对话框必须一致。
         requireMaintenanceRestart(t('common:maintenance.recovery_required'));
         setShowRestartDialog(true);
@@ -1327,13 +1623,14 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         error: resultSuccess
           ? undefined
           : localizeBackupJobError(event.result?.error || event.message, t),
-        requiresRestart: Boolean(event.result?.requires_restart),
+        requiresRestart: event.result?.requires_restart,
       });
 
       // 刷新可恢复任务列表
       void loadResumableJobs();
     },
     onError: (event) => {
+      pendingImportSourcesRef.current.delete(event.job_id);
       setIsBackupRunning(false);
       stopTabLoading('backup');
       setBackupJobId(null);
@@ -1357,6 +1654,15 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       const localizedError = autoCheck?.is_valid === false
         ? t('data:governance.auto_verify_failed_action')
         : describeBackupError(rawErr, isImportOp);
+      if (
+        !isImportOp &&
+        typeof rawErr === 'string' &&
+        (isManagedRestoreReviewRequiredError(rawErr)
+          || rawErr.includes('E_SYNC_UPLOAD_UNCONFIRMED')
+          || rawErr.includes('E_MANAGED_SYNC_PENDING'))
+      ) {
+        showRestoreBlockedNotice(localizedError);
+      }
       notifyBackupJobError(savedLocal
         ? t('data:governance.backup_saved_export_failed', { error: localizedError })
         : localizedError);
@@ -1366,6 +1672,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       });
     },
     onCancelled: (event?: BackupJobEvent) => {
+      if (event?.job_id) pendingImportSourcesRef.current.delete(event.job_id);
       setIsBackupRunning(false);
       stopTabLoading('backup');
       setBackupJobId(null);
@@ -1437,9 +1744,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   const loadSyncStatus = useCallback(async (options?: { silent?: boolean }) => {
     const generation = ++syncStatusGeneration.current;
     const silent = options?.silent === true;
-    if (!silent) {
-      startTabLoading('sync');
-    }
+    if (!silent) setSyncStatusLoading(true);
     // 每次加载同步状态时重新读取云存储配置，保证配置变更后及时反映
     const cachedSummary = readCloudSyncSummary();
     if (cachedSummary) {
@@ -1459,11 +1764,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         notifyErrorDeduped('error', formatGovernanceError(error, tRef.current, i18n?.language));
       }
     } finally {
-      if (!silent) {
-        stopTabLoading('sync');
-      }
+      if (generation === syncStatusGeneration.current) setSyncStatusLoading(false);
     }
-  }, [startTabLoading, stopTabLoading, readCloudSyncSummary, refreshCloudSyncConfigured, i18n?.language]);
+  }, [readCloudSyncSummary, refreshCloudSyncConfigured, i18n?.language]);
 
   // A manual sync performs its own final status read. Its local-change
   // event still refreshes other mounted panels, including a reopened dashboard.
@@ -1831,6 +2134,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
       // 启动后台 ZIP 导入任务（password 非空时用于解封加密全保真包）
       const response = await DataGovernanceApi.importZip(zipPath, undefined, password);
+      const safeSourceName = sanitizeImportedSourceName(zipPath);
+      if (safeSourceName) pendingImportSourcesRef.current.set(response.job_id, safeSourceName);
       setBackupJobId(response.job_id);
 
       showGlobalNotification('info', t('data:governance.import_started'), undefined, {
@@ -1860,6 +2165,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       const deleted = await DataGovernanceApi.deleteBackup(backupId);
       if (deleted === true) {
         setBackupVerification(backupId, 'unverified');
+        removeImportedBackupName(backupId);
         showGlobalNotification('success', t('data:governance.backup_deleted'));
       } else {
         showGlobalNotification('warning', t('data:backup_import.error_file_not_found'));
@@ -1871,7 +2177,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     } finally {
       stopTabLoading('backup');
     }
-  }, [loadBackups, setBackupVerification, t, startTabLoading, stopTabLoading]);
+  }, [loadBackups, removeImportedBackupName, setBackupVerification, t, startTabLoading, stopTabLoading]);
 
   // 验证备份（展示详细结果）
   const verifyBackup = useCallback(async (backupId: string) => {
@@ -1894,18 +2200,83 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     }
   }, [backupLoading, isBackupRunning, isAutoVerifying, verificationStatusMap, startTabLoading, stopTabLoading, setBackupVerification, loadBackups]);
 
-  // 恢复备份（异步，含磁盘空间预检查）
-  const restoreBackup = useCallback(async (backupId: string) => {
+  const dispatchRestoreBackupJob = useCallback(async (
+    backupId: string,
+    managedReviewId?: string,
+  ): Promise<boolean> => {
+    setIsBackupRunning(true);
+    setBackupProgress(null);
+    setJobOperation('restore');
+    enterMaintenanceMode(t('data:governance.maintenance_restore'));
+
+    try {
+      // 启动后台恢复任务；仅在桌面明确二次同意时通过第四参数传递当次 managed_review_id
+      const response = managedReviewId
+        ? await DataGovernanceApi.restoreBackup(backupId, undefined, undefined, managedReviewId)
+        : await DataGovernanceApi.restoreBackup(backupId);
+      setBackupJobId(response.job_id);
+
+      showGlobalNotification('info', t('data:governance.restore_started'), undefined, {
+        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
+      });
+
+      // 使用统一的监听 Hook
+      await startListening(response.job_id);
+      return true;
+    } catch (error: unknown) {
+      console.error('恢复备份失败:', error);
+      const rawMsg = getErrorMessage(error);
+      const localized = describeBackupError(error);
+      if (
+        isManagedRestoreReviewRequiredError(rawMsg)
+        || rawMsg.includes('E_SYNC_UPLOAD_UNCONFIRMED')
+        || rawMsg.includes('E_MANAGED_SYNC_PENDING')
+      ) {
+        showRestoreBlockedNotice(localized);
+      }
+      showGlobalNotification('error', localized, undefined, {
+        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
+      });
+      setIsBackupRunning(false);
+      void reconcileMaintenanceMode();
+      setJobOperation(null);
+      stopTabLoading('backup');
+      return false;
+    }
+  }, [setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, describeBackupError, t, stopTabLoading]);
+
+  // 恢复备份（异步，含同步状态防误覆盖预检、磁盘空间预检查与桌面受管记录二次核对）
+  const restoreBackup = useCallback(async (
+    backupId: string,
+    options?: { allowPendingOverwrite?: boolean },
+  ): Promise<boolean | 'blocked_closed'> => {
+    // 每次发起新的恢复流程都会使任何旧的受管覆盖核对失效（禁止沿用上次确认）
+    const reviewGen = ++managedReviewGenRef.current;
+    setPendingManagedReview(null);
+    setManagedReviewAckChecked(false);
+
     // 如果已有任务在运行，不允许再次启动
     if (isBackupRunning) {
       showGlobalNotification('warning', t('data:governance.backup_already_running'));
-      return;
+      return false;
     }
+    const preStore = useGlobalSyncStore.getState();
+    if (preStore.isSyncing || isSyncRunning) {
+      showGlobalNotification('warning', t('data:governance.restore_guard_syncing'));
+      return false;
+    }
+    if (hasLiveManagedSyncPending(preStore.progress)) {
+      const msg = t('data:governance.restore_blocked_managed_sync_pending');
+      setRestoreBlockedNotice(msg);
+      showGlobalNotification('warning', msg);
+      return false;
+    }
+
     const selectedBackup = backups.find((backup) => backup.path === backupId);
     const verification = verificationStatusMap[backupId];
     if (!selectedBackup || backupListError) {
       showGlobalNotification('warning', t('data:backup_import.error_get_backup_info'));
-      return;
+      return false;
     }
     if (!isRestorableBackup(selectedBackup, verification)) {
       const reason = selectedBackup.anki_media_missing ? 'data:governance.anki_media_missing'
@@ -1914,22 +2285,74 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         : verification === 'verifying' ? 'data:governance.verification_verifying'
         : 'data:governance.restore_non_full_not_supported';
       showGlobalNotification('warning', t(reason));
-      return;
+      return false;
     }
 
-    // Task 1: 恢复前磁盘空间检查
+    const freshSync = await recheckRestoreSyncGuard();
+    if (reviewGen !== managedReviewGenRef.current) return false;
+    const afterSyncStore = useGlobalSyncStore.getState();
+    const liveGuard = evaluateRestoreSyncGuard({
+      checking: false,
+      isSyncing: afterSyncStore.isSyncing || isSyncRunning,
+      strategyUnavailable: isSyncStrategyUnavailable(afterSyncStore),
+      syncProgress: afterSyncStore.progress,
+      syncStatus: freshSync.status,
+      syncStatusLoaded: true,
+      syncStatusError: freshSync.error,
+    });
+    if (!canConfirmRestoreWithGuard(liveGuard, options?.allowPendingOverwrite === true)) {
+      setRecoveryPendingOverwriteAck(false);
+      setImportPendingOverwriteAck(false);
+      const warnText = liveGuard.kind === 'managed_pending'
+        ? t('data:governance.restore_blocked_managed_sync_pending')
+        : liveGuard.kind === 'syncing'
+          ? t('data:governance.restore_guard_syncing')
+          : liveGuard.kind === 'status_unknown'
+            ? t('data:governance.restore_guard_status_unknown')
+            : liveGuard.kind === 'pending_changes' && liveGuard.pendingCount > 0
+              ? t('data:governance.restore_guard_pending_changes', { count: liveGuard.pendingCount })
+              : t('data:governance.restore_guard_pending_changes_unknown_count');
+      showGlobalNotification('warning', warnText);
+      return false;
+    }
+
+    // Task 1: 恢复前磁盘空间与桌面受管记录检查
+    setRestoreBlockedNotice(null);
     startTabLoading('backup');
+    let closeShortcutDialogs = true;
+    let verifiedCurrent: BackupInfoResponse | undefined;
+    let reviewDecision: ReturnType<typeof classifyRestoreManagedReview> = { kind: 'proceed_normal' };
     try {
       const spaceCheck = await runBackupPreflight(() => DataGovernanceApi.checkDiskSpaceForRestore(backupId));
-      if (!spaceCheck) {
+      if (!spaceCheck || reviewGen !== managedReviewGenRef.current) {
         stopTabLoading('backup');
-        return;
+        return false;
+      }
+      const postDiskStore = useGlobalSyncStore.getState();
+      const postDiskStrategyUnavailable = isSyncStrategyUnavailable(postDiskStore);
+      if (
+        postDiskStore.isSyncing
+        || hasLiveManagedSyncPending(postDiskStore.progress)
+        || postDiskStrategyUnavailable
+      ) {
+        closeShortcutDialogs = false;
+        const msg = hasLiveManagedSyncPending(postDiskStore.progress)
+          ? t('data:governance.restore_blocked_managed_sync_pending')
+          : postDiskStrategyUnavailable
+            ? t('data:governance.restore_guard_status_unknown')
+            : t('data:governance.restore_guard_syncing');
+        if (hasLiveManagedSyncPending(postDiskStore.progress)) {
+          setRestoreBlockedNotice(msg);
+        }
+        showGlobalNotification('warning', msg);
+        stopTabLoading('backup');
+        return false;
       }
       const current = latestBackups.current?.find(item => item.path === backupId);
       if (!current || !sameBackup(selectedBackup, current) || !isRestorableBackup(current)) {
         showGlobalNotification('warning', t('data:backup_import.error_get_backup_info'));
         stopTabLoading('backup');
-        return;
+        return false;
       }
       if (spaceCheck.has_enough_space !== true) {
         const { available_bytes: available, required_bytes: required } = spaceCheck;
@@ -1939,48 +2362,224 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           available: exact ? String(available) + ' B' : formatBytes(available),
         }));
         stopTabLoading('backup');
-        return;
+        return false;
       }
+      verifiedCurrent = current;
+      reviewDecision = classifyRestoreManagedReview(spaceCheck, !isNativeMobile);
     } catch (error: unknown) {
       // 只有 API 层确认是旧后端 CommandNotFound 时才会返回兼容结果。
       // 权限、I/O、清单损坏、目标卷不明等错误必须 fail-close。
       console.error('磁盘空间检查失败，已阻止恢复:', error);
       showGlobalNotification('error', describeBackupError(error));
       stopTabLoading('backup');
-      return;
+      return false;
     } finally {
       // Keep both shortcuts cancellable until the read-only preflight ends.
-      setPendingRecoveryRestore(null);
-      setRestorePrompt(null);
+      if (closeShortcutDialogs) {
+        setPendingRecoveryRestore(null);
+        setRestorePrompt(null);
+      }
     }
 
-    setIsBackupRunning(true);
-    setBackupProgress(null);
-    setJobOperation('restore');
-    enterMaintenanceMode(t('data:governance.maintenance_restore'));
-
-    try {
-      // 启动后台恢复任务
-      const response = await DataGovernanceApi.restoreBackup(backupId);
-      setBackupJobId(response.job_id);
-
-      showGlobalNotification('info', t('data:governance.restore_started'), undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-      });
-
-      // 使用统一的监听 Hook
-      await startListening(response.job_id);
-    } catch (error: unknown) {
-      console.error('恢复备份失败:', error);
-      showGlobalNotification('error', describeBackupError(error), undefined, {
-        replaceKey: BACKUP_JOB_NOTIFICATION_KEY,
-      });
-      setIsBackupRunning(false);
-      void reconcileMaintenanceMode();
-      setJobOperation(null);
+    if (reviewGen !== managedReviewGenRef.current || !verifiedCurrent) {
       stopTabLoading('backup');
+      return false;
     }
-  }, [backups, backupListError, verificationStatusMap, runBackupPreflight, setJobOperation, enterMaintenanceMode, reconcileMaintenanceMode, startListening, describeBackupError, t, isBackupRunning, startTabLoading, stopTabLoading]);
+
+    if (reviewDecision.kind === 'reject_unknown_or_legacy') {
+      backupListRestoreOpenerRef.current = null;
+      const msg = t('data:governance.restore_blocked_managed_review_unknown_host');
+      showRestoreBlockedNotice(msg);
+      showGlobalNotification('error', msg, undefined, { replaceKey: BACKUP_JOB_NOTIFICATION_KEY });
+      stopTabLoading('backup');
+      return 'blocked_closed';
+    }
+
+    if (reviewDecision.kind === 'reject_missing_review_id') {
+      backupListRestoreOpenerRef.current = null;
+      const msg = t('data:governance.restore_blocked_managed_review_missing_id', {
+        count: reviewDecision.count,
+      });
+      showRestoreBlockedNotice(msg);
+      showGlobalNotification('error', msg, undefined, { replaceKey: BACKUP_JOB_NOTIFICATION_KEY });
+      stopTabLoading('backup');
+      return 'blocked_closed';
+    }
+
+    if (reviewDecision.kind === 'require_review') {
+      const opener = backupListRestoreOpenerRef.current?.backupId === backupId
+        ? backupListRestoreOpenerRef.current
+        : null;
+      backupListRestoreOpenerRef.current = null;
+      pendingManagedReviewReturnFocusRef.current = null;
+      stopTabLoading('backup');
+      setManagedReviewAckChecked(false);
+      setPendingManagedReview({
+        backup: verifiedCurrent,
+        backupId,
+        snapshotName: formatSnapshotDisplayName(backupId, importedBackupNames[backupId]),
+        snapshotTime: recoverySnapshotAriaLabels.get(backupId) ?? formatTimestamp(verifiedCurrent.created_at),
+        managedRecordCount: reviewDecision.count,
+        managedReviewId: reviewDecision.reviewId,
+        allowPendingOverwrite: options?.allowPendingOverwrite === true,
+        generation: reviewGen,
+        returnFocusBackupId: opener?.backupId,
+        returnFocusElement: opener?.element ?? null,
+      });
+      return true;
+    }
+
+    backupListRestoreOpenerRef.current = null;
+    return dispatchRestoreBackupJob(backupId);
+  }, [
+    backups,
+    backupListError,
+    verificationStatusMap,
+    runBackupPreflight,
+    recheckRestoreSyncGuard,
+    importedBackupNames,
+    recoverySnapshotAriaLabels,
+    isNativeMobile,
+    showRestoreBlockedNotice,
+    dispatchRestoreBackupJob,
+    describeBackupError,
+    t,
+    isBackupRunning,
+    isSyncRunning,
+    startTabLoading,
+    stopTabLoading,
+  ]);
+
+  const confirmManagedRestoreReview = useCallback(async () => {
+    const review = pendingManagedReview;
+    if (
+      !review ||
+      !managedReviewAckChecked ||
+      review.generation !== managedReviewGenRef.current ||
+      isBackupRunning
+    ) {
+      return;
+    }
+    // Single-use review token: consume immediately and capture confirmGen so any
+    // cancel, entry switch, target change, or unmount during the async recheck aborts.
+    const confirmGen = ++managedReviewGenRef.current;
+    pendingManagedReviewReturnFocusRef.current = null;
+    backupListRestoreOpenerRef.current = null;
+    pendingManagedReviewRef.current = null;
+    setPendingManagedReview(null);
+    setManagedReviewAckChecked(false);
+
+    const preStore = useGlobalSyncStore.getState();
+    if (preStore.isSyncing || isSyncRunning) {
+      showGlobalNotification('warning', t('data:governance.restore_guard_syncing'));
+      return;
+    }
+    if (hasLiveManagedSyncPending(preStore.progress)) {
+      const msg = t('data:governance.restore_blocked_managed_sync_pending');
+      setRestoreBlockedNotice(msg);
+      showGlobalNotification('warning', msg);
+      return;
+    }
+    if (isSyncStrategyUnavailable(preStore)) {
+      showGlobalNotification('warning', t('data:governance.restore_guard_status_unknown'));
+      return;
+    }
+
+    const freshSync = await recheckRestoreSyncGuard();
+    if (confirmGen !== managedReviewGenRef.current) {
+      return;
+    }
+    const afterSyncStore = useGlobalSyncStore.getState();
+    const liveGuard = evaluateRestoreSyncGuard({
+      checking: false,
+      isSyncing: afterSyncStore.isSyncing || isSyncRunning,
+      strategyUnavailable: isSyncStrategyUnavailable(afterSyncStore),
+      syncProgress: afterSyncStore.progress,
+      syncStatus: freshSync.status,
+      syncStatusLoaded: true,
+      syncStatusError: freshSync.error,
+    });
+    if (!canConfirmRestoreWithGuard(liveGuard, review.allowPendingOverwrite)) {
+      const warnText = liveGuard.kind === 'managed_pending'
+        ? t('data:governance.restore_blocked_managed_sync_pending')
+        : liveGuard.kind === 'syncing'
+          ? t('data:governance.restore_guard_syncing')
+          : liveGuard.kind === 'status_unknown'
+            ? t('data:governance.restore_guard_status_unknown')
+            : liveGuard.kind === 'pending_changes' && liveGuard.pendingCount > 0
+              ? t('data:governance.restore_guard_pending_changes', { count: liveGuard.pendingCount })
+              : t('data:governance.restore_guard_pending_changes_unknown_count');
+      if (liveGuard.kind === 'managed_pending') {
+        setRestoreBlockedNotice(warnText);
+      }
+      showGlobalNotification('warning', warnText);
+      return;
+    }
+
+    const current = latestBackups.current?.find((item) => item.path === review.backupId);
+    const verification = verificationStatusMap[review.backupId];
+    if (
+      backupListError ||
+      !current ||
+      !sameBackup(review.backup, current) ||
+      !isRestorableBackup(current, verification)
+    ) {
+      showGlobalNotification('warning', t('data:backup_import.error_get_backup_info'));
+      return;
+    }
+    if (!review.managedReviewId || review.managedReviewId.trim().length === 0) {
+      const msg = t('data:governance.restore_blocked_managed_review_missing_id', {
+        count: review.managedRecordCount,
+      });
+      showRestoreBlockedNotice(msg);
+      showGlobalNotification('error', msg);
+      return;
+    }
+
+    startTabLoading('backup');
+    await dispatchRestoreBackupJob(review.backupId, review.managedReviewId);
+  }, [
+    pendingManagedReview,
+    managedReviewAckChecked,
+    isBackupRunning,
+    isSyncRunning,
+    recheckRestoreSyncGuard,
+    verificationStatusMap,
+    backupListError,
+    startTabLoading,
+    showRestoreBlockedNotice,
+    dispatchRestoreBackupJob,
+    t,
+  ]);
+
+  useEffect(() => {
+    if (
+      restoreBlockedNotice &&
+      activeTab === 'recovery' &&
+      !pendingRecoveryRestore &&
+      !restorePrompt &&
+      !pendingManagedReview
+    ) {
+      recoveryBlockedAlertRef.current?.focus();
+    }
+  }, [restoreBlockedNotice, restoreBlockedSeq, activeTab, pendingRecoveryRestore, restorePrompt, pendingManagedReview]);
+
+  // Invalidate any pending managed-data overwrite review immediately if the target
+  // backup disappears, changes, or becomes non-restorable while the dialog is open.
+  useEffect(() => {
+    if (!pendingManagedReview) return;
+    const current = backups.find((item) => item.path === pendingManagedReview.backupId);
+    const verification = verificationStatusMap[pendingManagedReview.backupId];
+    if (
+      backupListError ||
+      !current ||
+      !sameBackup(pendingManagedReview.backup, current) ||
+      !isRestorableBackup(current, verification)
+    ) {
+      cancelManagedReview();
+      showGlobalNotification('warning', t('data:backup_import.error_get_backup_info'));
+    }
+  }, [pendingManagedReview, backups, backupListError, verificationStatusMap, cancelManagedReview, t]);
 
   const verifySyncCompletion = useCallback(async (detected = 0) => {
     const quarantine = await readQuarantineCount();
@@ -2018,7 +2617,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
   // 执行云端同步（带进度事件）
   const runCloudSync = useCallback(async (
     direction: SyncProgressDirection,
-    strategy: MergeStrategy,
+    _strategy: MergeStrategy,
     confirmedTarget?: cloudApi.SafeCloudStorageConfig,
     previewId?: string
   ): Promise<boolean> => {
@@ -2034,7 +2633,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       showGlobalNotification('warning', t('common:maintenance.banner_description'));
       return false;
     }
-    const preflight = beginSyncPreflight('data-governance');
+    const preflight = beginManualSync();
     if (!preflight) {
       showGlobalNotification(
         'warning',
@@ -2047,7 +2646,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     startTabLoading('sync');
     setIsSyncRunning(true);
     // 结束时保留展示的进度：失败时带 error，供面板继续显示错误结论
-    const target = confirmedTarget ?? readSyncDestination();
+    let target = confirmedTarget ?? readSyncDestination();
     let finalProgress: DashboardSyncProgress | null = null;
     const failWith = (errorMessage: string) => {
       finalProgress = {
@@ -2059,6 +2658,8 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
     let syncMaintenanceGeneration: number | null = null;
 
     try {
+      // Header and retry actions can capture a choice that is still being saved.
+      const strategy = await preflight.wait(useGlobalSyncStore.getState().hydrateSyncStrategy());
       const cloudConfig = await preflight.wait(loadCloudSyncConfig());
       if (!cloudConfig) {
         setCloudSyncConfigured(false);
@@ -2069,7 +2670,17 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         );
         return false;
       }
-      setCloudSyncConfigured(true);
+      const showDestination = (destination: cloudApi.SafeCloudStorageConfig | null) => {
+        // Publish only the public fields to this view. An older background
+        // refresh must not overwrite the destination the user is reviewing.
+        cloudConfigRequest.current += 1;
+        setCloudSyncConfigured(Boolean(destination));
+        setCloudSyncSummary(destination && { provider: destination.provider, root: destination.root, destination });
+      };
+      showDestination(cloudApi.toSafeCloudStorageConfig(cloudConfig));
+      // A cold cache has no target at click time. Bind retry to this read,
+      // without ever replacing the user's original confirmed destination.
+      target ??= cloudApi.toSafeCloudStorageConfig(cloudConfig);
 
       // The account or root may have changed in another window since confirmation.
       if (((direction === 'initialize_empty' || direction === 'upload_missing') && !confirmedTarget)
@@ -2094,13 +2705,6 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
             minAvail,
           }));
         }
-        // History describes only the original account. A save in another
-        // window or an unsaved draft can invalidate it while the query runs.
-        const current = await preflight.wait(loadCloudSyncConfig());
-        if (useGlobalSyncStore.getState().hasUnsavedCloudDraft ||
-          !cloudApi.matchesCloudDestination(current, cloudApi.toSafeCloudStorageConfig(cloudConfig))) {
-          throw new Error(t('data:governance.initialize_target_changed'));
-        }
       }
 
       if (useSystemStatusStore.getState().maintenanceMode) {
@@ -2112,9 +2716,13 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
 
       // 进度由应用级监听写入全局 store（不绑定本组件实例）；成功与否以命令
       // 返回结果为准
-      const result = await preflight.submit(() => direction === 'upload_missing'
-        ? DataGovernanceApi.runSyncWithProgress(direction, cloudConfig, strategy, previewId)
-        : DataGovernanceApi.runSyncWithProgress(direction, cloudConfig, strategy));
+      // Keep cancellation local until listener setup and the final checks finish.
+      const result = await preflight.wait(DataGovernanceApi.runSyncWithProgress(
+        direction, cloudConfig, strategy, direction === 'upload_missing' ? previewId : undefined,
+        confirmManualSync(cloudConfig, t('data:governance.sync_settings_changed'),
+          () => syncMaintenanceGeneration === useSystemStatusStore.getState().maintenanceGeneration,
+          preflight, showDestination),
+      ));
 
       if (result.success === true) {
         const { quarantine: unresolvedQuarantine, conflicts: effectiveConflictCount, issue, destination } =
@@ -2153,8 +2761,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       } else {
         const errorMessage = result.error_message ?? t('data:governance.sync_failed');
         if (isSyncCancelledMessage(errorMessage)) {
-          finalProgress = null;
+          // The command has stopped. A background status read must not
+          // retain the cancel slot, maintenance mode or the running UI.
+          void loadSyncStatus({ silent: true });
           showGlobalNotification('info', t('data:governance.sync_cancelled'));
+          return false;
         } else {
           const sanitized = sanitizeAclErrorMessage(errorMessage, t, i18n?.language);
           failWith(sanitized);
@@ -2190,6 +2801,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
       }
     }
   }, [
+    beginManualSync,
     isSyncRunning,
     loadCloudSyncConfig,
     loadSyncStatus,
@@ -2460,14 +3072,30 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           const hasComponentIssues = (maintenance.component_issues?.length ?? 0) > 0;
           if (operation?.kind === 'restore' || hasBlockedWithoutOp || hasComponentIssues) {
             requireMaintenanceRestart(t('common:maintenance.recovery_required'));
-            if (allJobs.some(j => j.status === 'completed' && j.result?.success && j.result.requires_restart)) {
+            const completedRestoreJob = [...allJobs]
+              .reverse()
+              .find(j => j.status === 'completed' && j.result?.success === true && j.result.requires_restart === true);
+            if (completedRestoreJob) {
+              const notices = extractRestoreRestartNotices(completedRestoreJob.result?.stats as Record<string, unknown> | undefined);
+              writePendingRestoreRestart(notices);
               pauseAutoSyncAfterRestore();
+              setRestoreRestartNotices(notices);
               setShowRestartDialog(true);
+            } else if (operation?.kind === 'restore' || hasBlockedWithoutOp) {
+              const cachedNotices = readPendingRestoreRestart();
+              if (cachedNotices) {
+                pauseAutoSyncAfterRestore();
+                setRestoreRestartNotices(cachedNotices);
+                setShowRestartDialog(true);
+              }
             }
           }
-        } else if (!useGlobalSyncStore.getState().isSyncing) {
-          // No backup job does not mean a still-running sync has released its barrier.
-          exitMaintenanceMode();
+        } else {
+          clearPendingRestoreRestart();
+          if (!useGlobalSyncStore.getState().isSyncing) {
+            // No backup job does not mean a still-running sync has released its barrier.
+            exitMaintenanceMode();
+          }
         }
       } catch (error: unknown) {
         console.error('检查运行中的备份任务失败:', error);
@@ -2834,6 +3462,31 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                 </DsButton>
               </div>
 
+              {restoreBlockedNotice && (
+                <div
+                  ref={recoveryBlockedAlertRef}
+                  tabIndex={-1}
+                  role="alert"
+                  aria-live="assertive"
+                  aria-atomic="true"
+                  data-testid="restore-blocked-not-replaced-alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive focus:outline-none focus:ring-2 focus:ring-destructive/40"
+                >
+                  <span>{restoreBlockedNotice}</span>
+                  <DsButton type="button" variant="outline" size="sm" onClick={() => setRestoreBlockedNotice(null)}>
+                    {t('common:actions.close')}
+                  </DsButton>
+                </div>
+              )}
+              {managedSyncPendingNotice && (
+                <p
+                  role="alert"
+                  data-testid="managed-sync-pending-restore-alert"
+                  className="rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-xs font-medium text-warning"
+                >
+                  {managedSyncPendingNotice}
+                </p>
+              )}
               <div className="space-y-2">
                 <div className="text-sm font-medium text-foreground">
                   {t('data:governance.recovery_restore_local_snapshot', {
@@ -2866,9 +3519,27 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/40 bg-background/60 px-3 py-2.5"
                         >
                           <div className="min-w-0 flex flex-wrap items-center gap-2">
-                            <span className="min-w-0 break-words text-sm font-medium text-foreground">
-                              {ariaTime}
-                            </span>
+                            <div className="min-w-0 space-y-0.5">
+                              {importedBackupNames[backup.path] ? (
+                                <>
+                                  <span className="block min-w-0 break-all text-sm font-medium text-foreground">
+                                    {importedBackupNames[backup.path]}
+                                  </span>
+                                  <span className="block text-xs text-muted-foreground">
+                                    {ariaTime}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="block min-w-0 break-words text-sm font-medium text-foreground">
+                                    {ariaTime}
+                                  </span>
+                                  <span className="block font-mono text-2xs text-muted-foreground break-all">
+                                    {extractSnapshotName(backup.path)}
+                                  </span>
+                                </>
+                              )}
+                            </div>
                             <Badge
                               variant={
                                 damaged || verification === 'failed' ? 'destructive'
@@ -2884,7 +3555,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                                 : verification === 'verifying' ? t('data:governance.verification_verifying')
                                 : preRestoreSafety && !restorable ? t('data:governance.backup_type_pre_restore_partial')
                                 : preRestoreSafety ? t('data:governance.backup_type_pre_restore', {
-                                    defaultValue: '[恢复前安全快照]',
+                                    defaultValue: '[Pre-restore safety snapshot]',
                                   })
                                 : backup.recovery_kind === 'partial_archive'
                                   ? t('data:governance.partial_archive', {
@@ -2900,7 +3571,11 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                           </div>
                           {!restorable && !damaged && verification !== 'failed' && verification !== 'verifying' && (
                             <p className="basis-full text-xs text-muted-foreground">
-                              {t(backup.anki_media_missing ? 'data:governance.anki_media_missing' : 'data:governance.partial_archive_not_restorable')}
+                              {t(backup.anki_media_missing
+                                ? 'data:governance.anki_media_missing'
+                                : preRestoreSafety
+                                  ? 'data:governance.pre_restore_partial_entry_notice'
+                                  : 'data:governance.recovery_partial_archive_notice')}
                             </p>
                           )}
                           {(damaged || verification === 'failed') && (
@@ -2944,8 +3619,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           const current = pendingBackup && backups.find(item => sameBackup(pendingBackup, item));
           const unavailable = backupListError || !current || !isRestorableBackup(current, verificationStatusMap[current.path]);
           const snapshotName = pendingRecoveryRestoreId
-            ? pendingRecoveryRestoreId.split(/[/\\]/).filter(Boolean).pop() ||
-              pendingRecoveryRestoreId
+            ? formatSnapshotDisplayName(pendingRecoveryRestoreId, importedBackupNames[pendingRecoveryRestoreId])
             : '-';
           const snapshotTime = pendingBackup
             ? recoverySnapshotAriaLabels.get(pendingBackup.path) ?? formatTimestamp(pendingBackup.created_at)
@@ -2960,7 +3634,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           return (
             <DsAlertDialog
               open={Boolean(pendingBackup)}
-              disabled={backupLoading || isBackupRunning || isAutoVerifying || unavailable}
+              disabled={backupLoading || isBackupRunning || isAutoVerifying || unavailable || !canConfirmRestoreWithGuard(restoreSyncGuard, recoveryPendingOverwriteAck)}
               onOpenChange={(open) => {
                 if (open) return;
                 if (checkingRestore) pendingPreflight.current?.abort();
@@ -2973,7 +3647,9 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
               confirmVariant="warning"
               onConfirm={() => {
                 const targetId = pendingRecoveryRestoreId;
-                if (targetId && !unavailable) void restoreBackup(targetId);
+                if (targetId && !unavailable && canConfirmRestoreWithGuard(restoreSyncGuard, recoveryPendingOverwriteAck)) {
+                  void restoreBackup(targetId, { allowPendingOverwrite: recoveryPendingOverwriteAck });
+                }
               }}
             >
               <div
@@ -2993,6 +3669,16 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
                 </p>
                 {unavailable && <p role="alert" className="text-destructive">{t('data:backup_import.error_get_backup_info')}</p>}
                 {checkingRestore && <p role="status">{t('data:governance.backup_stage_prepare')}</p>}
+                <RestoreSyncGuardNotice
+                  guard={restoreSyncGuard}
+                  pendingAckChecked={recoveryPendingOverwriteAck}
+                  onPendingAckChange={setRecoveryPendingOverwriteAck}
+                  onRecheck={() => void recheckRestoreSyncGuard()}
+                />
+                <p data-testid="restore-unconfirmed-and-managed-notice" className="text-warning font-medium">
+                  {t('data:governance.restore_dialog_unconfirmed_edits_and_managed_notice')}
+                </p>
+                <p>{t('data:governance.restore_plugin_scope')} {t('data:governance.restore_plugin_guidance')}</p>
                 <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
                 <p>{t('data:governance.restore_dialog_reload_notice')}</p>
                 <p className="text-warning font-medium">
@@ -3019,6 +3705,27 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           onDeleteBackup={deleteBackup}
           onVerifyBackup={verifyBackup}
           verificationStatusMap={verificationStatusMap}
+          snapshotDisplayNames={importedBackupNames}
+          managedSyncPendingNotice={managedSyncPendingNotice}
+          restoreSyncGuard={restoreSyncGuard}
+          onRecheckRestoreSyncGuard={() => void recheckRestoreSyncGuard()}
+          onOpenRestoreDialog={(backupId, triggerEl) => {
+            cancelManagedReview();
+            backupListRestoreOpenerRef.current = backupId
+              ? {
+                  backupId,
+                  element: triggerEl ?? (
+                    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+                      ? document.activeElement
+                      : null
+                  ),
+                }
+              : null;
+            void recheckRestoreSyncGuard();
+          }}
+          restoreBlockedNotice={restoreBlockedNotice}
+          restoreBlockedNoticeSeq={restoreBlockedSeq}
+          onDismissRestoreBlockedNotice={() => setRestoreBlockedNotice(null)}
           onRestoreBackup={restoreBackup}
           onExportZip={exportZip}
           onImportZip={importZip}
@@ -3065,6 +3772,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
             syncStatus={syncStatus}
             conflicts={conflicts}
             loading={syncLoading}
+            statusLoading={syncStatusLoading}
             onRefresh={refreshSyncTab}
             onDetectConflicts={detectConflicts}
             unresolvedConflictCount={unresolvedConflictCount}
@@ -3130,29 +3838,47 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         confirmText={t('data:governance.restore_now')}
         cancelText={t('data:governance.restore_later')}
         confirmVariant="warning"
-        disabled={backupLoading || isBackupRunning || isAutoVerifying || !importReady}
+        disabled={backupLoading || isBackupRunning || isAutoVerifying || !importReady || !canConfirmRestoreWithGuard(restoreSyncGuard, importPendingOverwriteAck)}
         onConfirm={() => {
-          if (!importReady || !restorePrompt) return;
-          void restoreBackup(restorePrompt.id);
+          if (!importReady || !restorePrompt || !canConfirmRestoreWithGuard(restoreSyncGuard, importPendingOverwriteAck)) return;
+          void restoreBackup(restorePrompt.id, { allowPendingOverwrite: importPendingOverwriteAck });
         }}
       >
         <div className="space-y-2 text-sm text-foreground">
           {checkingRestore && <p role="status">{t('data:governance.backup_stage_prepare')}</p>}
           {backupLoading && !checkingRestore ? <p role="status">{t('data:loading_backups')}</p>
             : !importReady || !importedSnapshot ? (
-              <p role="alert">{t(importedSnapshot && !isRestorableBackup(importedSnapshot)
-                ? 'data:governance.partial_archive_not_restorable'
-                : 'data:backup_import.error_get_backup_info')}</p>
+              <>
+                {importedSnapshot && (
+                  <p className="font-medium">{t('data:governance.restore_dialog_snapshot_info', {
+                    name: formatSnapshotDisplayName(importedSnapshot.path, importedBackupNames[importedSnapshot.path]),
+                    time: recoverySnapshotAriaLabels.get(importedSnapshot.path) ?? formatTimestamp(importedSnapshot.created_at),
+                  })}</p>
+                )}
+                <p role="alert">{t(importedSnapshot && !isRestorableBackup(importedSnapshot)
+                  ? 'data:governance.recovery_partial_archive_notice'
+                  : 'data:backup_import.error_get_backup_info')}</p>
+              </>
             ) : (
               <>
                 <p className="font-medium">{t('data:governance.restore_dialog_snapshot_info', {
-                  name: importedSnapshot.path,
+                  name: formatSnapshotDisplayName(importedSnapshot.path, importedBackupNames[importedSnapshot.path]),
                   time: recoverySnapshotAriaLabels.get(importedSnapshot.path),
                 })}</p>
                 <p>{t('data:governance.restore_dialog_covered_dbs', {
                   databases: importedSnapshot.databases.map(db => getDatabaseDisplayName(db, t))
                     .join(i18n?.language?.startsWith('zh') ? '、' : ', ') || t('data:governance.legacy_unknown'),
                 })}</p>
+                <RestoreSyncGuardNotice
+                  guard={restoreSyncGuard}
+                  pendingAckChecked={importPendingOverwriteAck}
+                  onPendingAckChange={setImportPendingOverwriteAck}
+                  onRecheck={() => void recheckRestoreSyncGuard()}
+                />
+                <p data-testid="restore-unconfirmed-and-managed-notice" className="text-warning font-medium">
+                  {t('data:governance.restore_dialog_unconfirmed_edits_and_managed_notice')}
+                </p>
+                <p>{t('data:governance.restore_plugin_scope')} {t('data:governance.restore_plugin_guidance')}</p>
                 <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
                 <p>{t('data:governance.restore_dialog_reload_notice')}</p>
               </>
@@ -3162,6 +3888,76 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
           )}
           <p className="font-medium">{t('data:governance.restore_save_work_warning')}</p>
         </div>
+      </DsAlertDialog>
+      <DsAlertDialog
+        open={Boolean(pendingManagedReview)}
+        onExitComplete={restoreManagedReviewFocus}
+        onOpenChange={(open) => {
+          if (!open) cancelManagedReview({ restoreFocus: true });
+        }}
+        onCancel={() => cancelManagedReview({ restoreFocus: true })}
+        title={<span ref={managedReviewTitleRef}>{t('data:governance.managed_restore_review_title')}</span>}
+        description={t('data:governance.managed_restore_review_desc')}
+        cancelText={t('data:governance.managed_restore_review_cancel')}
+        confirmText={t('data:governance.managed_restore_review_confirm')}
+        confirmVariant="danger"
+        disabled={
+          !pendingManagedReview
+          || !managedReviewAckChecked
+          || backupLoading
+          || isBackupRunning
+          || isAutoVerifying
+          || !canConfirmRestoreWithGuard(restoreSyncGuard, pendingManagedReview.allowPendingOverwrite)
+        }
+        onConfirm={() => void confirmManagedRestoreReview()}
+      >
+        {pendingManagedReview && (
+          <div data-testid="managed-restore-review-dialog-body" className="space-y-2 text-xs text-foreground">
+            <p className="font-medium">
+              {t('data:governance.restore_dialog_snapshot_info', {
+                name: pendingManagedReview.snapshotName,
+                time: pendingManagedReview.snapshotTime,
+              })}
+            </p>
+            <p role="alert" data-testid="managed-restore-review-count-warning" className="font-medium text-destructive">
+              {t('data:governance.managed_restore_review_replace_warning', {
+                count: pendingManagedReview.managedRecordCount,
+              })}
+            </p>
+            <p data-testid="managed-restore-review-safety-requirement">
+              {t('data:governance.managed_restore_review_safety_requirement')}
+            </p>
+            {(restoreSyncGuard.kind === 'managed_pending'
+              || restoreSyncGuard.kind === 'status_unknown'
+              || restoreSyncGuard.kind === 'syncing') && (
+              <RestoreSyncGuardNotice
+                guard={restoreSyncGuard}
+                pendingAckChecked={false}
+                onPendingAckChange={() => undefined}
+                onRecheck={() => void recheckRestoreSyncGuard()}
+              />
+            )}
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/5 p-2.5 text-xs text-foreground">
+              <input
+                type="checkbox"
+                data-testid="managed-restore-review-ack"
+                className="mt-0.5"
+                disabled={
+                  restoreSyncGuard.kind === 'managed_pending'
+                  || restoreSyncGuard.kind === 'status_unknown'
+                  || restoreSyncGuard.kind === 'syncing'
+                }
+                checked={managedReviewAckChecked}
+                onChange={(e) => setManagedReviewAckChecked(e.target.checked)}
+              />
+              <span>
+                {t('data:governance.managed_restore_review_ack_label', {
+                  count: pendingManagedReview.managedRecordCount,
+                })}
+              </span>
+            </label>
+          </div>
+        )}
       </DsAlertDialog>
       <DsDialog
         open={showRestartDialog}
@@ -3173,6 +3969,38 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
         <DsDialogHeader>
           <DsDialogTitle>{t('data:governance.restore_complete_title')}</DsDialogTitle>
           <DsDialogDescription>{t('data:governance.restore_complete_desc')}</DsDialogDescription>
+          {restoreRestartNotices.safetyState === 'incomplete' && (
+            <div role="alert" className="space-y-1 text-sm font-medium text-warning">
+              <p>
+                {t('data:governance.pre_restore_incomplete')}
+                {restoreRestartNotices.preRestoreSnapshotName ? ` (${restoreRestartNotices.preRestoreSnapshotName})` : ''}
+              </p>
+              <p className="font-normal text-foreground">
+                {t('data:governance.restore_complete_safety_snapshot_incomplete_guidance')}
+              </p>
+            </div>
+          )}
+          {restoreRestartNotices.safetyState === 'ready' && (
+            <p className="text-sm text-foreground">
+              {t('data:governance.restore_complete_safety_snapshot_notice')}
+              {restoreRestartNotices.preRestoreSnapshotName ? ` (${restoreRestartNotices.preRestoreSnapshotName})` : ''}
+            </p>
+          )}
+          {restoreRestartNotices.safetyState === 'unconfirmed' && (
+            <p role="alert" className="text-sm font-medium text-warning">
+              {t('data:governance.restore_complete_safety_snapshot_unconfirmed')}
+            </p>
+          )}
+          {restoreRestartNotices.cloudSetupRequired && (
+            <p role="alert" className="text-sm font-medium text-warning">
+              {t('data:governance.restore_complete_cloud_setup_required')}
+            </p>
+          )}
+          {restoreRestartNotices.autoBackupPaused && (
+            <p className="text-sm text-foreground">
+              {t('data:governance.restore_complete_auto_backup_paused')}
+            </p>
+          )}
           <p className="text-sm font-medium text-warning">{t('data:governance.restore_save_work_warning')}</p>
         </DsDialogHeader>
         <DsDialogFooter>
@@ -3186,6 +4014,7 @@ export const DataGovernanceDashboard: React.FC<DataGovernanceDashboardProps> = (
               setIsRestarting(true);
               try {
                 await TauriAPI.restartApp();
+                clearPendingRestoreRestart();
                 setShowRestartDialog(false);
                 if (import.meta.env.DEV || isWebUiShell()) {
                   window.location.reload();

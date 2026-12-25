@@ -67,7 +67,7 @@ export interface DataSpaceService {
   activeDir(): string;
   inactiveDir(): string;
   markPendingSwitch(target: DataSpaceSlot): void;
-  markRestoreCutoverPending(target: DataSpaceSlot, backupId: string): void;
+  markRestoreCutoverPending(target: DataSpaceSlot, backupId: string, coreHashes?: Readonly<Record<string, string>>): void;
   restoreCutoverPending(): DataSpaceRestoreLease | null;
   markRestoreActivationCommitted(activeDir: string, backupId: string): void;
   completeRestoreCutover(activeDir: string): boolean;
@@ -81,6 +81,7 @@ export interface DataSpaceRestoreLease {
   backup_id: string;
   created_at: string;
   activation_committed: boolean;
+  core_sha256?: Readonly<Record<string, string>>;
 }
 
 /**

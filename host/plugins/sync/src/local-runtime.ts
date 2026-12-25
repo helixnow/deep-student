@@ -21,6 +21,10 @@ export interface LocalStats {
 export interface LocalBigStats {
   readonly size: bigint;
   readonly mtimeNs: bigint;
+  /** Desktop file identity. OPFS has no inode or metadata-change timestamp. */
+  readonly dev?: number | bigint;
+  readonly ino?: number | bigint;
+  readonly ctimeNs?: bigint;
   isFile(): boolean;
   isDirectory(): boolean;
   isSymbolicLink(): boolean;
@@ -42,13 +46,19 @@ export interface LocalRuntime {
   readdirSync(path: LocalPath): string[];
   /** `readdirSync(path, { encoding: 'buffer' })`：原始字节名，用于按字节保留文件名。 */
   readdirSyncRaw(path: LocalPath): Uint8Array[];
-  mkdirSync(path: string, options?: { recursive?: boolean }): string | undefined;
+  mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): string | undefined;
   rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   copyFileSync(from: string, to: string): void;
   readFileSync(path: string): Uint8Array;
+  /** Keep the previous workspace inode reachable across rename or unlink. */
+  linkSync?(from: string, to: string): void;
+  /** Move a late SQLite sidecar off the live database name without yielding. */
+  renameSync?(from: string, to: string): void;
+  withWorkspaceProbe?(path: string, label: string, inspect: (file: string, mode: 'standalone' | 'live' | 'copy') => void): void;
   /** Ordinary OPFS files are outside SQLite's synchronous-access pool. */
   inspectSqliteSnapshot?(path: string, inspect: (poolPath: string) => void): void;
   openSync(path: string, flags: string): number;
+  readSync?(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number;
   writeSync(fd: number, buffer: Uint8Array, offset: number, length: number): number;
   closeSync(fd: number): void;
 
@@ -59,7 +69,8 @@ export interface LocalRuntime {
   mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>;
   stat(path: string): Promise<LocalStats>;
   statBig(path: string): Promise<LocalBigStats>;
-  setModifiedTime?(path: string, epochNanos: bigint, contentSha256?: string): Promise<void>;
+  /** Workspace recovery supplies the exact file version whose timestamp may be restored. */
+  setModifiedTime?(path: string, epochNanos: bigint, contentSha256?: string, expected?: LocalBigStats): Promise<void>;
   /** Some legacy assets have a verified digest but no source timestamp. */
   markUntimedDownload?(path: string, contentSha256: string): void;
   /** A synchronous in-memory copy is insufficient when publication is backed by OPFS. */
@@ -139,7 +150,7 @@ export const fs: LocalRuntime = {
   mkdir: (path, options) => active.mkdir(path, options),
   stat: (path) => active.stat(path),
   statBig: (path) => active.statBig(path),
-  setModifiedTime: async (path, epochNanos, contentSha256) => active.setModifiedTime?.(path, epochNanos, contentSha256),
+  setModifiedTime: async (...args) => active.setModifiedTime?.(...args),
   markUntimedDownload: (path, contentSha256) => active.markUntimedDownload?.(path, contentSha256),
   rename: (from, to) => active.rename(from, to),
   rm: (path, options) => active.rm(path, options),

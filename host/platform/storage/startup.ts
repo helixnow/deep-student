@@ -129,7 +129,9 @@ export class DataSpaceStartup implements DataSpaceService {
   activeDir() { return this.manager.activeDir(); }
   inactiveDir() { return this.manager.inactiveDir(); }
   markPendingSwitch(target: DataSpaceSlot) { this.manager.markPendingSwitch(target); }
-  markRestoreCutoverPending(target: DataSpaceSlot, backupId: string) { this.manager.markRestoreCutoverPending(target, backupId); }
+  markRestoreCutoverPending(target: DataSpaceSlot, backupId: string, coreHashes?: Readonly<Record<string, string>>) {
+    this.manager.markRestoreCutoverPending(target, backupId, coreHashes);
+  }
   restoreCutoverPending() { return this.manager.restoreCutoverPending(); }
   markRestoreActivationCommitted(activeDir: string, backupId: string) { this.manager.markRestoreActivationCommitted(activeDir, backupId); }
   completeRestoreCutover(activeDir: string) { return this.manager.completeRestoreCutover(activeDir); }

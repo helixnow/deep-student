@@ -6,6 +6,7 @@ import { readRemoteInstanceId } from '../change-availability.ts';
 import { fs } from '../local-runtime.ts';
 import type { SyncPassOptions } from '../record-progress.ts';
 import { pendingRowCount } from '../status.ts';
+import { assertUploadReceiptTarget, cannotResume, hasUploadReceipts } from '../upload-recovery.ts';
 
 const LAST_INSTANCE = 'internal.sync.last_instance';
 
@@ -25,6 +26,11 @@ function hasPendingWork(local: StorageService): boolean {
   return false;
 }
 
+/** A pull can retire pending edits. Check again after fetching its shards. */
+export async function checkUnconfirmedUpload(cloud: CloudStorage, options: SyncPassOptions) {
+  if (options.assertUploadTarget) options.assertUploadTarget(await readRemoteInstanceId(cloud));
+}
+
 /** Called only by a real sync under its target lease. Old installations can
  * prove a single prior instance from actual progress, never from clock order
  * or a settings preview. Multiple candidates remain ambiguous. */
@@ -32,7 +38,16 @@ export async function checkPendingTarget(cloud: CloudStorage, options: SyncPassO
   const { settings, localStorage } = options;
   const saved = settings?.get(LAST_INSTANCE);
   const previous = saved ? [saved] : options.openState().usedInstanceIds();
-  const instance = previous.length ? await readRemoteInstanceId(cloud) : null;
+  // A first PUT can reach the server before the first progress marker.
+  // Pin its verified instance for the entire pass, even after confirmation.
+  const unconfirmed = hasUploadReceipts(localStorage, options.deviceId);
+  const instance = previous.length || unconfirmed ? await readRemoteInstanceId(cloud) : null;
+  if (unconfirmed) {
+    assertUploadReceiptTarget(localStorage, options.deviceId, instance);
+    options.assertUploadTarget = current => {
+      if (current !== instance) cannotResume('待确认分片的云端实例已更换或丢失');
+    };
+  }
   const switching = previous.length > 1 || (previous.length === 1 && previous[0] !== instance);
   // An explicit snapshot cannot safely bypass this check. Pending entries
   // reread current bodies, so an edit after initialization could later be

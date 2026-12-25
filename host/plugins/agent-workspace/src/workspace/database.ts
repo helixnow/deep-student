@@ -306,8 +306,15 @@ export class WorkspaceDatabaseManager {
     this.logger = logger;
   }
 
-  getOrCreate(workspaceId: string, mustExist = false): WorkspaceDatabase {
+  assertAvailable(workspaceId: string): void {
     if (this.maintenance) throw new Error('Workspace databases are in maintenance mode (backup/restore in progress)');
+    if (this.databases.get(workspaceId)?.isInMaintenanceMode()) {
+      throw new Error(`Workspace database is in maintenance mode: ${workspaceId}`);
+    }
+  }
+
+  getOrCreate(workspaceId: string, mustExist = false): WorkspaceDatabase {
+    this.assertAvailable(workspaceId);
     const existing = this.databases.get(workspaceId);
     if (existing) return existing;
     const db = WorkspaceDatabase.create(this.io, this.workspacesDir, workspaceId, this.logger, mustExist);
@@ -317,6 +324,9 @@ export class WorkspaceDatabaseManager {
 
   enterMaintenanceMode(): void {
     if (this.maintenance) throw new Error('工作区数据库已经处于维护模式');
+    // An earlier reopen failure must be retried explicitly. Do not close
+    // healthy databases or reacquire the global barrier in the meantime.
+    for (const db of this.databases.values()) this.assertAvailable(db.workspaceId);
     this.maintenance = true;
     const entered: WorkspaceDatabase[] = [];
     try {
@@ -329,7 +339,7 @@ export class WorkspaceDatabaseManager {
       for (const db of entered) {
         try { db.exitMaintenanceMode(); } catch (rollbackError) { failures.push(rollbackError); }
       }
-      this.maintenance = [...this.databases.values()].some(db => db.isInMaintenanceMode());
+      this.maintenance = false;
       throw new Error(`工作区无法进入维护模式: ${failures.map(errorMessage).join('; ')}`);
     }
   }
@@ -339,18 +349,21 @@ export class WorkspaceDatabaseManager {
     for (const db of this.databases.values()) {
       if (!db.isInMaintenanceMode()) continue;
       try {
-        if (!fs.lstatSync(db.dbPath, { throwIfNoEntry: false })) {
-          this.remove(db.workspaceId);
+        // Only the original maintenance pass can intentionally remove a
+        // workspace. A missing file on retry still belongs to the failed DB.
+        if (this.maintenance && !fs.lstatSync(db.dbPath, { throwIfNoEntry: false })) {
+          this.databases.delete(db.workspaceId);
           onRemoved?.(db.workspaceId);
           continue;
         }
         db.exitMaintenanceMode();
       } catch (error) { failures.push(`${db.workspaceId}: ${errorMessage(error)}`); }
     }
+    // Failed handles remain closed and individually locked in the map.
+    this.maintenance = false;
     if (failures.length > 0) {
       throw new Error(`工作区无法退出维护模式（失败工作区保持 fail-close）: ${failures.join('; ')}`);
     }
-    this.maintenance = false;
   }
 
   isInMaintenanceMode(): boolean {
@@ -359,6 +372,7 @@ export class WorkspaceDatabaseManager {
 
   /** Rust drops the manager's `Arc` and the pool closes with it; an open handle here would block the file delete on Windows. */
   remove(workspaceId: string): WorkspaceDatabase | undefined {
+    this.assertAvailable(workspaceId);
     const db = this.databases.get(workspaceId);
     if (db) {
       this.databases.delete(workspaceId);

@@ -27,7 +27,7 @@ import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { Textarea } from '@/components/ui/shad/Textarea';
 import { GroupTitle } from '../settingsTabPrimitives';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { notifyLearningSync } from '@/events/learningSync';
+import { notifyLearningSync, onLearningSync } from '@/events/learningSync';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
 import { isWebUiShell } from '@/utils/platform';
 import { getErrorDetails, getErrorMessage } from '@/utils/errorUtils';
@@ -1007,10 +1007,37 @@ export const RecordConflictsPanel: React.FC<{
 
   // Do not keep a write locked behind superseded reads. Each query owns
   // its loading state and accepts only its latest response.
+  const selfSyncDispatchRef = useRef(false);
+  const emitSelfLearningSync = useCallback((database?: string) => {
+    selfSyncDispatchRef.current = true;
+    try {
+      notifyLearningSync(database);
+    } finally {
+      selfSyncDispatchRef.current = false;
+    }
+  }, []);
+
   const refreshAll = useCallback(() => {
     void refresh();
     void refreshSnapshots();
   }, [refresh, refreshSnapshots]);
+
+  useEffect(() => {
+    let disposed = false;
+    let scheduled = false;
+    const stop = onLearningSync(() => {
+      if (disposed || selfSyncDispatchRef.current || scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (!disposed) refreshAll();
+      });
+    });
+    return () => {
+      disposed = true;
+      stop();
+    };
+  }, [refreshAll]);
 
   const retire = useCallback((groups: ConflictPair[]) => {
     ++requestGeneration.current;
@@ -1092,7 +1119,7 @@ export const RecordConflictsPanel: React.FC<{
             record: conflictPreviews[key]?.title ?? p.recordId,
           }));
         }
-        notifyLearningSync(p.databaseName);
+        emitSelfLearningSync(p.databaseName);
         window.dispatchEvent(new CustomEvent('data-governance:local-change'));
         refreshAll();
         // Neither retaining a trashed note nor purging it publishes a new
@@ -1136,7 +1163,7 @@ export const RecordConflictsPanel: React.FC<{
         if (profileRefreshFailed(e)) {
           retire([p]);
           if (mergeEditing === key) closeMerge();
-          notifyLearningSync(p.databaseName);
+          emitSelfLearningSync(p.databaseName);
           window.dispatchEvent(new CustomEvent('data-governance:local-change'));
           showGlobalNotification('warning', formatConflictError(e, t));
           refreshAll();
@@ -1271,7 +1298,7 @@ export const RecordConflictsPanel: React.FC<{
         }));
       }
       if (resolved) {
-        notifyLearningSync();
+        emitSelfLearningSync();
         window.dispatchEvent(new CustomEvent('data-governance:local-change'));
       }
       refreshAll();
@@ -1307,7 +1334,7 @@ export const RecordConflictsPanel: React.FC<{
         showGlobalNotification('error', t('data:governance.snapshot_rollback_failed', { error: formatConflictError(error, t) }));
         return;
       }
-      notifyLearningSync(batch.database_name);
+      emitSelfLearningSync(batch.database_name);
       showGlobalNotification('warning', formatConflictError(error, t));
     } finally {
       operationInFlight.current = null;

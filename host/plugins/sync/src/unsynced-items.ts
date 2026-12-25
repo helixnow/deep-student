@@ -8,7 +8,7 @@ import type { UnsyncedItemKind } from '../../../../contracts/ipc/generated/L20-s
 import type { AsyncTombstoneReader } from './tombstone-needs.ts';
 import type { FilePayloadCodec, PayloadCodec } from './payload.ts';
 import type { PortableAssetOptions } from './portable-assets.ts';
-import { filterMobileAssetKeys } from './asset-sync.ts';
+import { filterPluginAssetKeys } from './asset-sync.ts';
 import { assetLocalPath } from './asset-paths.ts';
 import { decodeAssetKey, sanitizeAssetKey } from './asset-filenames.ts';
 import { downloadWorkspacesManifest, type WorkspaceManifestOptions } from './workspace-manifest.ts';
@@ -121,10 +121,14 @@ export async function collectUnsyncedItems(storage: CloudStorage, options: Unsyn
   try { deletedAssets = await tombstones.downloadAssetTombstones(adaptTombstoneStorage(storage), codec); }
   catch (error) { throw new CommandError(`获取资产 tombstone 失败: ${message(error)}`); }
   const assets = mergeAssetManifests(assetsManifests, deletedAssets.entries);
+  const unavailablePlugins: UnsyncedItem[] = [];
   const items = [
     ...await classifyBlobs(blobs, join(options.activeDir, 'vfs_blobs'), options.encryptionEnabled),
     ...await classifyAssets(assets, options.activeDir, options.appDataDir, options.encryptionEnabled, options,
-      index => filterMobileAssetKeys(storage, codec, assets, index)),
+      index => filterPluginAssetKeys(storage, codec, assets, index, !!options.mobile, (key, detail) => {
+        unavailablePlugins.push({ scope: 'asset', key, kind: 'downloadPending', counterpart: null, size: null, detail });
+      })),
+    ...unavailablePlugins,
     ...options.workspace ? await inspectWorkspaces(storage, options.activeDir, options.workspace) : [],
   ];
   // A tombstone may hide the only cloud entry while a local or imported

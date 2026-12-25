@@ -95,6 +95,8 @@ function canReadRowSchema(database: string, local: number, remote: number): bool
   // compaction state (chat) or a nullable, omitted-on-legacy folder ID (VFS).
   return (database === 'mistakes' && local === 20261219 && remote === 20261201)
     || (database === 'chat_v2' && local === 20261202 && remote === 20261201)
+    || (database === 'vfs' && local === 20261228
+      && [20261227, 20261226, 20261225, 20261224, 20261223, 20261222, 20261221, 20261202, 20261129].includes(remote))
     || (database === 'vfs' && local === 20261224 && [20261223, 20261222, 20261221, 20261202, 20261129].includes(remote))
     || (database === 'vfs' && local === 20261223 && [20261222, 20261221, 20261202, 20261129].includes(remote))
     || (database === 'vfs' && local === 20261222 && (remote === 20261221 || remote === 20261202 || remote === 20261129))

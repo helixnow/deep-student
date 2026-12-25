@@ -1,5 +1,4 @@
-import { getNoteExportImageAsBase64, resolveActiveAppDataDir } from './src/image-base64.ts';
-import { join } from '../../platform/util/path.ts';
+import { getNoteExportImageAsBase64, resolveActiveAppDataDir, resolveActiveImagesDir } from './src/image-base64.ts';
 import { definePlugin } from '../../kernel/api.ts';
 import type {} from '../../platform/settings/api.ts';
 import type { VfsDatabase } from '../vfs/api.ts';
@@ -76,7 +75,7 @@ export default definePlugin({
       questions: () => plugin.vfsRepo().questions,
       nativeImage: plugin.nativeImage,
       encodePng: plugin.encodePng,
-      imagesDir: () => join(ctx.paths.appDataDir, 'images'),
+      imagesDir: () => resolveActiveImagesDir(ctx),
       log: ctx.logger('media.exam_sheet'),
     });
     new MediaTranscriberCordisService(ctx, {

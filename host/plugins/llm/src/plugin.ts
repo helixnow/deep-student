@@ -284,7 +284,9 @@ export function createLlmPlugin(options: LlmPluginOptions = {}): HostPlugin {
         },
         resolveImagePath: path => {
           const paths = ctx.reflect.get('fileManagerPaths', false) as LlmFileManagerPaths | undefined;
-          return paths ? paths.resolveImagePath(path) : resolveImagePath(join(ctx.app.dataDir, 'images'), path);
+          if (paths) return paths.resolveImagePath(path);
+          // Mobile supplies storage but has no desktop file manager.
+          return resolveImagePath(join(storage?.locations?.activeDir ?? ctx.app.dataDir, 'images'), path);
         },
         platform: ctx.app.platform,
         emit: (name, payload) => ctx.backendEvents.emit(name, payload),

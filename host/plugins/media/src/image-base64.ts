@@ -4,10 +4,10 @@
  * confines the resolved file to the app data directory before building a data URL.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { hostPath as path } from '../../../platform/util/path.ts';
-import { AppError } from '../../../platform/errors/api.ts';
+import { AppError, CommandError } from '../../../platform/errors/api.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
 import { containedBlobPath } from '../../vfs-index/api.ts';
 import { resolveVfsImageLookup } from '../repository/textbook-files.ts';
@@ -29,33 +29,31 @@ const NOTE_EXPORT_IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
 const ALLOWED_VFS_IMAGE_MIMES = new Set(Object.values(NOTE_EXPORT_IMAGE_MIME_BY_EXT));
 const VFS_IMAGE_SCHEME_RE = /^vfs:\/\/([A-Za-z0-9._-]{1,128})$/i;
 
-/**
- * Resolve the active data-space slot directory (`notes_assets/` & `images/` live here on desktop),
- * preferring `fileManagerPaths.getPersistentAppDataDir()` and `storage.locations.activeDir`
- * while safely falling back to `ctx.paths.appDataDir` when unit tests inject throwing storage proxies.
- */
+// A host without slot services can use its single app directory. A slot lookup
+// refused during startup or recovery must never expose unowned root images.
 export function resolveActiveAppDataDir(ctx: Context): string {
   const fm = ctx.get('fileManagerPaths') as { getPersistentAppDataDir?: () => string } | undefined;
-  let resolved: string | null = null;
   if (typeof fm?.getPersistentAppDataDir === 'function') {
     try {
       const dir = fm.getPersistentAppDataDir();
-      if (typeof dir === 'string' && dir.length > 0) resolved = dir;
-    } catch {
-      resolved = null;
+      if (dir) return dir;
+    } catch (error) {
+      // The write probe can fail on a read-only slot whose images remain readable.
+      const active = ctx.storage?.locations?.activeDir;
+      if (active) return active;
+      throw error;
     }
   }
-  if (resolved !== null) return resolved;
-  try {
-    const locations = (ctx.storage as { locations?: unknown } | undefined)?.locations;
-    if (locations !== null && typeof locations === 'object') {
-      const activeDir = (locations as { activeDir?: unknown }).activeDir;
-      if (typeof activeDir === 'string' && activeDir.length > 0) resolved = activeDir;
-    }
-  } catch {
-    resolved = null;
+  return ctx.storage?.locations?.activeDir || ctx.paths.appDataDir;
+}
+
+// OCR and exam archives must share the image tree read by the current slot and asset sync.
+export function resolveActiveImagesDir(ctx: Context): string {
+  const images = path.join(resolveActiveAppDataDir(ctx), 'images');
+  if (lstatSync(images, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new CommandError(AppError.validation('活动槽图片目录不能是符号链接'));
   }
-  return resolved ?? ctx.paths.appDataDir;
+  return images;
 }
 
 export class ImageBase64Error extends Error {

@@ -49,6 +49,12 @@ async function sendSystemNotification(title: string, body: string): Promise<void
   await send(title, body, { force: true });
 }
 
+function isTodoConflictError(e: unknown): boolean {
+  if (e instanceof api.TodoApiError) return e.code === 'conflict';
+  const raw = e instanceof Error ? e.message : String(e);
+  return api.classifyTodoError(raw) === 'conflict';
+}
+
 /** 操作失败时统一弹全局错误通知（store 不在 React 上下文，直接用 i18n 实例） */
 function notifyError(e: unknown): string {
   const rawMessage = e instanceof Error ? e.message : String(e);
@@ -110,6 +116,13 @@ const VALID_SORT_BY: TodoSortBy[] = ['manual', 'dueDate', 'priority', 'title'];
 // 保持乐观更新与宿主改期一致。手选的独立提醒在改期时不强制移动。
 function moveQuickReminder(previous: TodoItem, next: TodoItem): void {
   if (!previous.dueDate || !previous.reminder) return;
+  if (previous.reminderOffsetMinutes === null) return;
+  if (typeof previous.reminderOffsetMinutes === 'number') {
+    next.reminder = next.dueDate
+      ? reminderFromDue(next.dueDate, next.dueTime, previous.reminderOffsetMinutes)
+      : undefined;
+    return;
+  }
   const wallOffset = wallClockReminderOffset(previous);
   for (const { minutes } of REMINDER_QUICK_OFFSETS) {
     if (minutes !== wallOffset && previous.reminder !== reminderFromDue(previous.dueDate, previous.dueTime, minutes)) continue;
@@ -119,7 +132,11 @@ function moveQuickReminder(previous: TodoItem, next: TodoItem): void {
 }
 
 /** 把 UpdateTodoItemInput 的字段乐观合并到本地 item（tags/attachments 序列化为 *Json） */
-function mergeItemInput(item: TodoItem, input: UpdateTodoItemInput): TodoItem {
+function mergeItemInput(
+  item: TodoItem,
+  input: UpdateTodoItemInput,
+  options?: { moveReminder?: boolean },
+): TodoItem {
   const merged: TodoItem = { ...item };
   if (input.title !== undefined) merged.title = input.title;
   if (input.description !== undefined) merged.description = input.description;
@@ -135,7 +152,7 @@ function mergeItemInput(item: TodoItem, input: UpdateTodoItemInput): TodoItem {
     merged.dueTime = input.dueTime.trim() ? input.dueTime : undefined;
   }
   if (input.reminder !== undefined) merged.reminder = input.reminder || undefined;
-  else if (input.dueDate !== undefined || input.dueTime !== undefined) moveQuickReminder(item, merged);
+  else if (options?.moveReminder && (input.dueDate !== undefined || input.dueTime !== undefined)) moveQuickReminder(item, merged);
   if (input.tags !== undefined) merged.tagsJson = JSON.stringify(input.tags);
   if (input.parentId !== undefined) merged.parentId = input.parentId.trim() ? input.parentId : undefined;
   if (input.attachments !== undefined) merged.attachmentsJson = JSON.stringify(input.attachments);
@@ -372,7 +389,12 @@ export interface TodoInputState {
   isSubmitting: boolean;
 }
 
-type TextEdit = Pick<UpdateTodoItemInput, 'title' | 'description'>;
+type TextEdit = Pick<UpdateTodoItemInput, 'title' | 'description'> & {
+  /** 写回命中 TODO_CONFLICT 并发冲突时为 true，保留未保存草稿并阻止后续自动保存静默覆盖 */
+  conflict?: boolean;
+  /** 触发失败/冲突时的基准版本（updatedAt），用于重开详情面板后继续锚定冲突态 */
+  baseUpdatedAt?: string;
+};
 
 interface TodoState {
   workspaceView: 'todos' | 'automations';
@@ -389,6 +411,10 @@ interface TodoState {
   /** A failed blur/unmount save must remain recoverable when the detail is reopened. */
   failedTextEdits: Record<string, TextEdit>;
   discardTextEdit: (id: string, fields?: TextEdit) => void;
+  /** 冲突期间同步更新本机暂存草稿（不写宿主、不推进冻结基准版本），避免卸载/切项重开丢字 */
+  updateFailedTextEdit: (id: string, patch: Pick<UpdateTodoItemInput, 'title' | 'description'>) => void;
+  /** 从后端回读单条权威待办并原地刷新 store.items（冲突提示与显式刷新/重采使用） */
+  refreshItem: (itemId: string) => Promise<TodoItem | null>;
 
   // 逾期未完成数（侧栏角标）
   overdueCount: number;
@@ -555,6 +581,24 @@ export const useTodoStore = create<TodoState>((set, get) => {
     saved?: TodoItem;
     promise: Promise<boolean>;
   }>();
+  // 按 item.id 严格串行排队执行带 expectedUpdatedAt 的乐观锁写入，并追踪本端连续成功写入的
+  // 版本演进链（ancestors -> current）：仅续接本端已确认的连续版本，绝不跳过任何外部/远端写入。
+  const itemOccQueue = new Map<string, Promise<void>>();
+  const ownVersionChain = new Map<string, { ancestors: Set<string>; current: string }>();
+  const recordOwnVersionTransition = (
+    id: string,
+    fromVersion: string | undefined,
+    toVersion: string | undefined,
+  ) => {
+    if (!fromVersion || !toVersion) return;
+    const existing = ownVersionChain.get(id);
+    if (existing && (existing.current === fromVersion || existing.ancestors.has(fromVersion))) {
+      existing.ancestors.add(fromVersion);
+      existing.current = toVersion;
+    } else {
+      ownVersionChain.set(id, { ancestors: new Set([fromVersion]), current: toVersion });
+    }
+  };
 
   const buildCreateItemSignature = (input: CreateTodoItemInput): string =>
     JSON.stringify({
@@ -630,7 +674,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
     reloadDeferred = true;
     return items.map((item) => {
       const patch = inFlightUpdateItems.get(item.id)?.input;
-      return patch ? mergeItemInput(item, patch) : item;
+      return patch ? mergeItemInput(item, patch, { moveReminder: false }) : item;
     });
   };
   const beginWrite = (): void => {
@@ -888,6 +932,38 @@ export const useTodoStore = create<TodoState>((set, get) => {
     else failedTextEdits[id] = remaining;
     return { failedTextEdits };
   }),
+  updateFailedTextEdit: (id, patch) => set((s) => {
+    const current = s.failedTextEdits[id];
+    if (!current) return s;
+    return {
+      failedTextEdits: {
+        ...s.failedTextEdits,
+        [id]: {
+          ...current,
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+          ...(patch.description !== undefined ? { description: patch.description } : {}),
+        },
+      },
+    };
+  }),
+  refreshItem: async (itemId) => {
+    try {
+      const latest = await api.getTodoItem(itemId);
+      if (!latest) return null;
+      const chain = ownVersionChain.get(latest.id);
+      if (chain && chain.current !== latest.updatedAt) {
+        ownVersionChain.delete(latest.id);
+      }
+      set((s) => ({
+        items: s.items.some((i) => i.id === latest.id)
+          ? s.items.map((i) => (i.id === latest.id ? latest : i))
+          : s.items,
+      }));
+      return latest;
+    } catch {
+      return null;
+    }
+  },
 
   overdueCount: 0,
   todayCompletedCount: 0,
@@ -1140,6 +1216,10 @@ export const useTodoStore = create<TodoState>((set, get) => {
     const effectiveInput: UpdateTodoItemInput = existingPatch
       ? { ...existingPatch, ...input }
       : { ...input };
+    const mergedExpectedUpdatedAt = input.expectedUpdatedAt ?? existingPatch?.expectedUpdatedAt;
+    if (mergedExpectedUpdatedAt !== undefined) {
+      effectiveInput.expectedUpdatedAt = mergedExpectedUpdatedAt;
+    }
     if (input.dueDate !== undefined && !input.dueDate.trim() && input.dueTime === undefined) {
       effectiveInput.dueTime = '';
     }
@@ -1155,7 +1235,7 @@ export const useTodoStore = create<TodoState>((set, get) => {
     // 在途提醒或跨夏令时改期时显式提交新时刻，其余改期仍让宿主随动。
     if (prevItem && (prevItem.reminder || existingPatch?.reminder) && input.reminder === undefined &&
         (input.dueDate !== undefined || input.dueTime !== undefined)) {
-      const next = mergeItemInput(prevItem, input);
+      const next = mergeItemInput(prevItem, input, { moveReminder: true });
       if (existingPatch?.reminder || (prevItem.reminder !== next.reminder &&
           wallClockReminderOffset(prevItem) !== wallClockReminderOffset(next))) {
         effectiveInput.reminder = next.reminder ?? '';
@@ -1174,20 +1254,61 @@ export const useTodoStore = create<TodoState>((set, get) => {
     const opSeq = acquireItemOp(effectiveInput.id);
     if (prevItem) {
       set((s) => ({
-        items: s.items.map((i) => (i.id === effectiveInput.id ? mergeItemInput(i, effectiveInput) : i)),
+        items: s.items.map((i) => (i.id === effectiveInput.id ? mergeItemInput(i, effectiveInput, { moveReminder: false }) : i)),
         error: null,
       }));
     }
     beginWrite();
+    const entry: {
+      sig: string;
+      input: UpdateTodoItemInput;
+      confirmedText?: Pick<TodoItem, 'title' | 'description'>;
+      saved?: TodoItem;
+      promise: Promise<boolean>;
+    } = {
+      sig: updateSig,
+      input: effectiveInput,
+      confirmedText,
+      promise: Promise.resolve(false),
+    };
+    const prevOccQueue = effectiveInput.expectedUpdatedAt
+      ? itemOccQueue.get(effectiveInput.id)
+      : undefined;
+    let releaseOccQueue: (() => void) | null = null;
+    let occTailPromise: Promise<void> | undefined;
+    if (effectiveInput.expectedUpdatedAt) {
+      occTailPromise = new Promise<void>((resolve) => {
+        releaseOccQueue = resolve;
+      });
+      itemOccQueue.set(effectiveInput.id, occTailPromise);
+    }
     const runUpdate = (async () => {
       // 单纯文本保存失败时保持编辑器和重试草稿，避免一次无关的回读让编辑器消失。
       let reconcile = effectiveInput.dueDate !== undefined || effectiveInput.dueTime !== undefined ||
         effectiveInput.reminder !== undefined || effectiveInput.repeatJson !== undefined || effectiveInput.status !== undefined;
       try {
-        const updated = await api.updateTodoItem(effectiveInput);
+        // 按 item.id 严格串行排队执行带 expectedUpdatedAt 的写入：
+        // 连续 3+ 笔同时在途（如标题→正文→优先级→时间）依次落库并自动续接本端最近确认版本，
+        // 彻底消除误报冲突与乱序旧写回滚；真实外部更新因不在 ownVersionChain 中仍必触发 TODO_CONFLICT。
+        if (prevOccQueue) {
+          await prevOccQueue;
+        }
+        const chain = ownVersionChain.get(effectiveInput.id);
+        const resolvedExpectedUpdatedAt =
+          effectiveInput.expectedUpdatedAt &&
+          chain &&
+          chain.ancestors.has(effectiveInput.expectedUpdatedAt)
+            ? chain.current
+            : effectiveInput.expectedUpdatedAt;
+        const requestInput: UpdateTodoItemInput =
+          resolvedExpectedUpdatedAt !== undefined
+            ? { ...effectiveInput, expectedUpdatedAt: resolvedExpectedUpdatedAt }
+            : effectiveInput;
+        const updated = await api.updateTodoItem(requestInput);
         reconcile = true;
+        entry.saved = updated;
+        recordOwnVersionTransition(effectiveInput.id, resolvedExpectedUpdatedAt, updated.updatedAt);
         const pending = inFlightUpdateItems.get(input.id);
-        if (pending?.promise === runUpdate) pending.saved = updated;
         if (confirmedText) {
           if (effectiveInput.title !== undefined) confirmedText.title = updated.title;
           if (effectiveInput.description !== undefined) confirmedText.description = updated.description;
@@ -1221,32 +1342,52 @@ export const useTodoStore = create<TodoState>((set, get) => {
         }
         return true;
       } catch (e) {
+        const conflict = isTodoConflictError(e);
+        if (conflict) {
+          ownVersionChain.delete(effectiveInput.id);
+        }
+        const isLatest = isLatestItemOp(effectiveInput.id, opSeq);
+        if (!isLatest) {
+          // 已被同条目的后发写入接管（如乱序晚归旧写）：不弹误导性错误 toast，也不覆盖更新态
+          return false;
+        }
         const title = effectiveInput.title !== confirmedText?.title ? effectiveInput.title : undefined;
         const description = !confirmedText || effectiveInput.description !== (confirmedText.description ?? '')
           ? effectiveInput.description
           : undefined;
+        const retainedTitle = conflict && effectiveInput.title !== undefined ? effectiveInput.title : title;
+        const retainedDescription =
+          conflict && effectiveInput.description !== undefined ? effectiveInput.description : description;
         const keepText = inFlightUpdateItems.get(input.id)?.promise === runUpdate &&
-          (title !== undefined || description !== undefined);
+          (retainedTitle !== undefined || retainedDescription !== undefined);
         set((s) => ({
           ...(keepText ? {
             failedTextEdits: {
               ...s.failedTextEdits,
               [input.id]: {
                 ...s.failedTextEdits[input.id],
-                ...(title !== undefined ? { title } : {}),
-                ...(description !== undefined ? { description } : {}),
+                ...(retainedTitle !== undefined ? { title: retainedTitle } : {}),
+                ...(retainedDescription !== undefined ? { description: retainedDescription } : {}),
+                ...(conflict ? { conflict: true } : {}),
+                ...(effectiveInput.expectedUpdatedAt ? { baseUpdatedAt: effectiveInput.expectedUpdatedAt } : {}),
               },
             },
           } : {}),
-          // 旧请求失败但已有更新的写在途时不回滚（新写的乐观状态优先）；
-          // item 已被其他并发操作移除时也不强行塞回
-          items: prevItem && isLatestItemOp(effectiveInput.id, opSeq)
+          // item 已被其他并发操作移除时不强行塞回
+          items: prevItem
             ? s.items.map((i) => (i.id === effectiveInput.id ? { ...prevItem, ...confirmedText } : i))
             : s.items,
           error: notifyError(e),
         }));
+        if (conflict) {
+          void get().refreshItem(effectiveInput.id);
+        }
         return false;
       } finally {
+        if (occTailPromise && itemOccQueue.get(effectiveInput.id) === occTailPromise) {
+          itemOccQueue.delete(effectiveInput.id);
+        }
+        releaseOccQueue?.();
         // 即使 toggle 已接管条目的写序号，保存结束也必须释放自己的字段补丁。
         if (inFlightUpdateItems.get(effectiveInput.id)?.promise === runUpdate) {
           inFlightUpdateItems.delete(effectiveInput.id);
@@ -1256,7 +1397,8 @@ export const useTodoStore = create<TodoState>((set, get) => {
         else endWrite();
       }
     })();
-    inFlightUpdateItems.set(effectiveInput.id, { sig: updateSig, input: effectiveInput, confirmedText, promise: runUpdate });
+    entry.promise = runUpdate;
+    inFlightUpdateItems.set(effectiveInput.id, entry);
     return runUpdate;
   },
 

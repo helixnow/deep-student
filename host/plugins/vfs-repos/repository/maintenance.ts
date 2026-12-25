@@ -33,6 +33,22 @@ import { utcTimestamp } from './timestamps.ts';
 import { withSavepoint } from './todo-utils.ts';
 
 const MAX_PATH_BYTES = 1000;
+const DEFAULT_CRASH_RECOVERY_MAX_RETRIES = 3;
+const RECOVERED_CRASH_ERROR = 'recovered: interrupted by crash';
+const QUARANTINED_CRASH_ERROR = 'quarantined: interrupted by repeated crashes';
+
+function readCrashRecoveryMaxRetries(conn: SqlExecutor): number {
+  try {
+    const raw = conn.pluck<string | number>(
+      "SELECT value FROM vfs_indexing_config WHERE key = 'indexing.max_retries'",
+    );
+    const parsed = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number.parseInt(raw, 10) : Number.NaN;
+    if (Number.isInteger(parsed) && parsed >= 1) return parsed;
+  } catch (error) {
+    logDebug(`[VfsFullIndexingService] Falling back to default crash-recovery retry limit: ${message(error)}`);
+  }
+  return DEFAULT_CRASH_RECOVERY_MAX_RETRIES;
+}
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -125,38 +141,113 @@ export class MaintenanceRepo implements MaintenanceRepository {
 
   /** indexing.rs:1978-2053; no self-owned transaction, each UPDATE is best-effort. */
   recoverStuckIndexingWithConn(conn: SqlExecutor, at: number): number {
+    const maxRetries = readCrashRecoveryMaxRetries(conn);
+
+    let resources = 0;
+    let resourcesTableAvailable = false;
+    try {
+      resources = runWithoutChangeLogEcho(conn, 'resources', () => conn.run(`UPDATE resources
+        SET index_state = CASE
+              WHEN index_state = 'indexing' AND COALESCE(index_retry_count, 0) + 1 >= ?1 THEN 'failed'
+              WHEN index_state = 'indexing' THEN 'pending'
+              ELSE index_state
+            END,
+            index_error = CASE
+              WHEN index_state = 'indexing' AND COALESCE(index_retry_count, 0) + 1 >= ?1
+                THEN ?3
+              WHEN index_state = 'indexing'
+                THEN ?2
+              ELSE index_error
+            END,
+            index_retry_count = CASE
+              WHEN index_state = 'indexing' THEN COALESCE(index_retry_count, 0) + 1
+              ELSE index_retry_count
+            END,
+            index_next_retry_at = CASE WHEN index_state = 'indexing' THEN 0 ELSE index_next_retry_at END,
+            mm_index_state = CASE
+              WHEN mm_index_state = 'indexing' AND COALESCE(mm_index_retry_count, 0) + 1 >= ?1 THEN 'failed'
+              WHEN mm_index_state = 'indexing' THEN 'pending'
+              ELSE mm_index_state
+            END,
+            mm_index_error = CASE
+              WHEN mm_index_state = 'indexing' AND COALESCE(mm_index_retry_count, 0) + 1 >= ?1
+                THEN ?3
+              WHEN mm_index_state = 'indexing'
+                THEN ?2
+              ELSE mm_index_error
+            END,
+            mm_index_retry_count = CASE
+              WHEN mm_index_state = 'indexing' THEN COALESCE(mm_index_retry_count, 0) + 1
+              ELSE mm_index_retry_count
+            END,
+            mm_index_next_retry_at = CASE WHEN mm_index_state = 'indexing' THEN 0 ELSE mm_index_next_retry_at END
+        WHERE index_state = 'indexing' OR mm_index_state = 'indexing'`,
+      [maxRetries, RECOVERED_CRASH_ERROR, QUARANTINED_CRASH_ERROR]).changes);
+      resourcesTableAvailable = true;
+    } catch (error) {
+      logWarn(`[VfsFullIndexingService] Failed to recover stuck state: ${message(error)}`);
+    }
+
     let textUnits = 0;
     try {
-      textUnits = conn.run(`UPDATE vfs_index_units
-        SET text_state = 'pending', text_error = 'recovered: interrupted by crash', updated_at = ?1
-        WHERE text_state = 'indexing'`, [at]).changes;
+      textUnits = resourcesTableAvailable
+        ? conn.run(`UPDATE vfs_index_units
+          SET text_state = CASE
+                WHEN EXISTS (
+                  SELECT 1 FROM resources r
+                  WHERE r.id = vfs_index_units.resource_id
+                    AND r.index_state = 'failed'
+                    AND COALESCE(r.index_retry_count, 0) >= ?2
+                ) THEN 'failed'
+                ELSE 'pending'
+              END,
+              text_error = CASE
+                WHEN EXISTS (
+                  SELECT 1 FROM resources r
+                  WHERE r.id = vfs_index_units.resource_id
+                    AND r.index_state = 'failed'
+                    AND COALESCE(r.index_retry_count, 0) >= ?2
+                ) THEN ?4
+                ELSE ?3
+              END,
+              updated_at = ?1
+          WHERE text_state = 'indexing'`,
+        [at, maxRetries, RECOVERED_CRASH_ERROR, QUARANTINED_CRASH_ERROR]).changes
+        : conn.run(`UPDATE vfs_index_units
+          SET text_state = 'pending', text_error = ?2, updated_at = ?1
+          WHERE text_state = 'indexing'`, [at, RECOVERED_CRASH_ERROR]).changes;
     } catch (error) {
       logWarn(`[VfsFullIndexingService] Failed to recover stuck state: ${message(error)}`);
     }
 
     let mmUnits = 0;
     try {
-      mmUnits = conn.run(`UPDATE vfs_index_units
-        SET mm_state = 'pending', mm_error = 'recovered: interrupted by crash', updated_at = ?1
-        WHERE mm_state = 'indexing'`, [at]).changes;
-    } catch (error) {
-      logWarn(`[VfsFullIndexingService] Failed to recover stuck state: ${message(error)}`);
-    }
-
-    let resources = 0;
-    try {
-      resources = runWithoutChangeLogEcho(conn, 'resources', () => conn.run(`UPDATE resources
-        SET index_state = CASE WHEN index_state = 'indexing' THEN 'pending' ELSE index_state END,
-            index_error = CASE WHEN index_state = 'indexing'
-              THEN 'recovered: interrupted by crash' ELSE index_error END,
-            index_retry_count = CASE WHEN index_state = 'indexing' THEN 0 ELSE index_retry_count END,
-            index_next_retry_at = CASE WHEN index_state = 'indexing' THEN 0 ELSE index_next_retry_at END,
-            mm_index_state = CASE WHEN mm_index_state = 'indexing' THEN 'pending' ELSE mm_index_state END,
-            mm_index_error = CASE WHEN mm_index_state = 'indexing'
-              THEN 'recovered: interrupted by crash' ELSE mm_index_error END,
-            mm_index_retry_count = CASE WHEN mm_index_state = 'indexing' THEN 0 ELSE mm_index_retry_count END,
-            mm_index_next_retry_at = CASE WHEN mm_index_state = 'indexing' THEN 0 ELSE mm_index_next_retry_at END
-        WHERE index_state = 'indexing' OR mm_index_state = 'indexing'`).changes);
+      mmUnits = resourcesTableAvailable
+        ? conn.run(`UPDATE vfs_index_units
+          SET mm_state = CASE
+                WHEN EXISTS (
+                  SELECT 1 FROM resources r
+                  WHERE r.id = vfs_index_units.resource_id
+                    AND r.mm_index_state = 'failed'
+                    AND COALESCE(r.mm_index_retry_count, 0) >= ?2
+                ) THEN 'failed'
+                ELSE 'pending'
+              END,
+              mm_error = CASE
+                WHEN EXISTS (
+                  SELECT 1 FROM resources r
+                  WHERE r.id = vfs_index_units.resource_id
+                    AND r.mm_index_state = 'failed'
+                    AND COALESCE(r.mm_index_retry_count, 0) >= ?2
+                ) THEN ?4
+                ELSE ?3
+              END,
+              updated_at = ?1
+          WHERE mm_state = 'indexing'`,
+        [at, maxRetries, RECOVERED_CRASH_ERROR, QUARANTINED_CRASH_ERROR]).changes
+        : conn.run(`UPDATE vfs_index_units
+          SET mm_state = 'pending', mm_error = ?2, updated_at = ?1
+          WHERE mm_state = 'indexing'`, [at, RECOVERED_CRASH_ERROR]).changes;
     } catch (error) {
       logWarn(`[VfsFullIndexingService] Failed to recover stuck state: ${message(error)}`);
     }
@@ -164,7 +255,7 @@ export class MaintenanceRepo implements MaintenanceRepository {
     const total = textUnits + mmUnits + resources;
     if (total > 0) {
       logWarn(`[VfsFullIndexingService] Recovered ${total} stuck indexing records at startup `
-        + `(text_units=${textUnits}, mm_units=${mmUnits}, resources=${resources})`);
+        + `(text_units=${textUnits}, mm_units=${mmUnits}, resources=${resources}, max_retries=${maxRetries})`);
     } else {
       logDebug('[VfsFullIndexingService] No stuck indexing records found at startup');
     }

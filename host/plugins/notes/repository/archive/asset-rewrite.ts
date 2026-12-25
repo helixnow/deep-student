@@ -1,14 +1,16 @@
 // Pure archive asset path rewriting (Obsidian wikilink embeds, Markdown images,
 // HTML <img> tags outside code spans), ZIP asset planning, and document-archive
 // structural validation.
-import type { NoteFormat } from '../../../../../contracts/ipc/generated/L10-notes.ts';
-import { rustTrim } from '../../../../platform/util/index.ts';
+import type { NoteFormat, NoteRevision } from '../../../../../contracts/ipc/generated/L10-notes.ts';
+import { BatchItemError } from '../../../../platform/storage-mobile/batch-cursor.ts';
+import { charCount, rustTrim } from '../../../../platform/util/index.ts';
 import {
+  collectPropsAssets,
+  extractNoteAssetPaths,
   isUnsafeArchiveRelative,
   MAX_IMPORT_TEXT_BYTES,
   validation,
-  type DocumentArchive,
-  type Manifest,
+  type ExportNote,
 } from '../export-common.ts';
 import { deriveArchiveEntryFolderPath, isSkippedArchiveSystemEntry } from './markdown-import.ts';
 import type { ArchiveEntry } from './zip-security.ts';
@@ -38,7 +40,7 @@ function hasExternalAssetExtension(entryName: string): boolean {
 
 function sanitizeAssetPathSegment(segment: string): string {
   const cleaned = segment
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/\p{Cc}/gu, '')
     .replace(/[\\/:*?"<>|\s]+/g, '_')
     .replace(/^_+|_+$/g, '');
   return cleaned.length > 0 ? cleaned : 'asset';
@@ -262,7 +264,7 @@ export function rewriteExternalMarkdownAssets(
   const encodeMdDest = (dest: string): string => dest.replaceAll(' ', '%20');
 
   return rewriteNonCodeSegments(body, (segment) => {
-    let updated = segment.replace(/!\[\[([^\[\]\r\n]+?)\]\]/g, (full, inner: string) => {
+    let updated = segment.replace(/!\[\[([^[\]\r\n]+?)\]\]/g, (full, inner: string) => {
       const pipe = inner.indexOf('|');
       const targetRaw = pipe >= 0 ? inner.slice(0, pipe) : inner;
       const labelRaw = pipe >= 0 ? rustTrim(inner.slice(pipe + 1)) : '';
@@ -277,7 +279,7 @@ export function rewriteExternalMarkdownAssets(
     });
 
     updated = updated.replace(
-      /!\[([^\[\]\r\n]*)\]\((<[^>\r\n]+>|[^)\s]+)((?:[ \t]+["'][^"'\r\n]*["'])?)\)/g,
+      /!\[([^[\]\r\n]*)\]\((<[^>\r\n]+>|[^)\s]+)((?:[ \t]+["'][^"'\r\n]*["'])?)\)/g,
       (full, alt: string, rawUrlToken: string, titleSuffix: string) => {
         const unwrapped = rawUrlToken.startsWith('<') && rawUrlToken.endsWith('>')
           ? rawUrlToken.slice(1, -1)
@@ -400,49 +402,85 @@ export function extractMarkdownFolderHints(entries: readonly ArchiveEntry[]): Ma
   return mdFolderHints;
 }
 
-export function validateDocumentArchivePayload(
-  documents: DocumentArchive,
-  manifest: Manifest,
+export function nonempty(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+export function optionalString(value: unknown): boolean {
+  return value == null || typeof value === 'string';
+}
+
+/** Only block markers and column directives can change the document envelope. */
+export function needsStructureParse(body: string): boolean {
+  return body.includes('<!-- ds:') || body.includes(':::');
+}
+
+export function validateDocumentArchiveItem(
+  kind: 'note' | 'revision',
+  item: ExportNote | NoteRevision,
+  paths: ReadonlyMap<string, string>,
   validateFormat: (noteId: string, content: string, format: NoteFormat | null) => void,
 ): void {
-  const notes = documents.notes ?? [];
-  const revisions = documents.revisions ?? [];
-  if (notes.length !== manifest.note_count || revisions.length !== manifest.version_count) {
-    validation('Document/history count mismatch');
+  if (item === null || typeof item !== 'object' || typeof item.content_md !== 'string'
+    || !nonempty(item.title) || !nonempty(item.created_at)
+    || !Array.isArray(item.tags) || item.tags.some(tag => typeof tag !== 'string')) {
+    throw new BatchItemError('invalid_metadata');
   }
-  const noteIds = new Set<string>();
-  const versionIds = new Set<string>();
-  for (const note of notes) {
-    if (noteIds.has(note.id)) validation('Duplicate note ID');
-    noteIds.add(note.id);
-    validateFormat(note.id, note.content_md, note.format ?? null);
-    const relationIds = new Set<string>();
-    for (const relation of note.relations ?? []) {
-      const locatorType = relation.locator !== null && typeof relation.locator === 'object'
-        ? (relation.locator as { type?: string }).type : undefined;
-      if (relation.id.length === 0
-        || relationIds.has(relation.id)
-        || !['source', 'card', 'mistake'].includes(relation.relation_type)
-        || (relation.relation_type === 'card' && locatorType !== 'card')
-        || (relation.relation_type === 'mistake' && locatorType !== 'question')) {
-        validation('Invalid archive learning relation');
-      }
-      relationIds.add(relation.id);
+  const required = extractNoteAssetPaths(item.content_md);
+  collectPropsAssets(item.props, required);
+  let format: NoteFormat | null;
+  let noteId: string;
+  if (kind === 'note') {
+    const note = item as ExportNote;
+    if (!nonempty(note.id) || !nonempty(note.updated_at) || !optionalString(note.resource_id)
+      || !rustTrim(note.title) || charCount(note.title) > 500 || /(?!\t)\p{Cc}/u.test(note.title)
+      || note.tags.length > 100 || note.tags.some(tag => charCount(tag) > 100 || /\p{Cc}/u.test(tag))
+      || (note.is_favorite != null && typeof note.is_favorite !== 'boolean')) {
+      throw new BatchItemError('invalid_metadata');
     }
-  }
-  for (const revision of revisions) {
-    if (!noteIds.has(revision.note_id) || versionIds.has(revision.version_id)) {
-      validation('Invalid history ownership/duplicate version');
+    noteId = note.id;
+    format = note.format ?? null;
+  } else {
+    const revision = item as NoteRevision;
+    if (!nonempty(revision.note_id) || !nonempty(revision.version_id) || !nonempty(revision.source)
+      || !optionalString(revision.parent_version_id) || !optionalString(revision.restored_from_version_id)
+      || !Array.isArray(revision.asset_refs)) throw new BatchItemError('invalid_metadata');
+    for (const ref of revision.asset_refs) {
+      if (!nonempty(ref?.kind) || !nonempty(ref.value)) throw new BatchItemError('invalid_metadata');
+      if (ref.kind === 'notes_asset') required.add(ref.value.replaceAll('\\', '/'));
     }
-    versionIds.add(revision.version_id);
-    validateFormat(revision.note_id, revision.content_md, {
-      note_id: revision.note_id,
-      content_format: revision.content_format,
-      format_version: revision.format_version,
-      serializer_version: revision.serializer_version,
-      baseline_version_id: null,
-    });
+    noteId = revision.note_id;
+    format = {
+      note_id: noteId, content_format: revision.content_format, format_version: revision.format_version,
+      serializer_version: revision.serializer_version, baseline_version_id: null,
+    };
   }
+  if (format !== null && (!nonempty(format.content_format) || !Number.isSafeInteger(format.format_version)
+    || !nonempty(format.serializer_version) || !optionalString(format.baseline_version_id))) {
+    throw new BatchItemError('invalid_metadata');
+  }
+  // Unsupported formats and incomplete archives must still fail before any note is published.
+  validateFormat(noteId, needsStructureParse(item.content_md) ? item.content_md : '', format);
+  for (const path of required) {
+    if (!paths.has(path)) validation('Archive is missing a referenced current/history attachment');
+  }
+}
+
+/** Only pass actual asset references through the path remapper, never a character at a time across the body. */
+export function remapDocumentText(text: string, paths: ReadonlyMap<string, string>): string {
+  if (!paths.size || !text.includes('notes_assets')) return text;
+  const variants = [...paths.keys()].sort((a, b) => b.length - a.length).flatMap(path =>
+    [...new Set([path, path.replaceAll('/', '\\'), path.replaceAll(' ', '%20')])].map(from => ({ from, to: paths.get(path)! })));
+  let offset = 0;
+  let result = '';
+  for (let i = text.indexOf('notes_assets'); i >= 0; i = text.indexOf('notes_assets', Math.max(i + 1, offset))) {
+    const match = variants.find(({ from }) => text.startsWith(from, i)
+      && (i + from.length === text.length || /[\s)\]}"'<>?,#]/.test(text[i + from.length]!)));
+    if (!match) continue;
+    result += text.slice(offset, i) + match.to;
+    offset = i + match.from.length;
+  }
+  return result + text.slice(offset);
 }
 
 export function shouldReportProgress(processed: number, total: number): boolean {

@@ -311,17 +311,20 @@ export async function autoVerifyLatestBackup(): Promise<AutoVerifyResponse> {
  *
  * @param backupId 要恢复的备份 ID
  * @param restoreAssets 是否恢复资产文件（可选：默认根据备份清单自动决定）
+ * @param confirmedManagedReviewId 用户明确确认后传入的受管记录核对标识
  */
 export async function restoreBackup(
   backupId: string,
   restoreAssets?: boolean,
   cloudConfig?: CloudStorageConfig,
+  confirmedManagedReviewId?: string,
 ): Promise<BackupJobStartResponse> {
   await checkpointStudyTime('snapshot');
   return invoke<BackupJobStartResponse>("data_governance_restore_backup", {
     backupId,
     restoreAssets,
     ...(cloudConfig ? { cloudConfig } : {}),
+    ...(confirmedManagedReviewId !== undefined ? { confirmedManagedReviewId } : {}),
   });
 }
 
@@ -371,7 +374,8 @@ export interface BackupJobResultPayload {
   error?: string;
   duration_ms?: number;
   stats?: Record<string, unknown>;
-  requires_restart: boolean;
+  /** Older hosts may omit this. Absence does not confirm an in-place restore. */
+  requires_restart?: boolean;
   /** 断点续传：检查点文件路径（可选） */
   checkpoint_path?: string;
   /** 断点续传：可恢复任务 ID（可选） */
@@ -456,7 +460,7 @@ export async function listenBackupProgress(
     const resumableJobId = p.resumable_job_id ?? p.resumableJobId;
 
     return {
-      success: Boolean(p.success),
+      success: p.success === true,
       output_path: typeof outputPath === "string" ? outputPath : undefined,
       resolved_path:
         typeof resolvedPath === "string" ? resolvedPath : undefined,
@@ -467,7 +471,7 @@ export async function listenBackupProgress(
         p.stats && typeof p.stats === "object"
           ? (p.stats as Record<string, unknown>)
           : undefined,
-      requires_restart: Boolean(requiresRestart),
+      requires_restart: typeof requiresRestart === 'boolean' ? requiresRestart : undefined,
       checkpoint_path:
         typeof checkpointPath === "string" ? checkpointPath : undefined,
       resumable_job_id:
@@ -1032,16 +1036,18 @@ export async function runSyncWithProgress(
   cloudConfig?: CloudStorageConfig,
   strategy?: MergeStrategy,
   previewId?: string,
+  submit: (command: (confirmedStrategy?: MergeStrategy) => Promise<SyncExecutionResponse>) => Promise<SyncExecutionResponse> = command => command(),
 ): Promise<SyncExecutionResponse> {
-  return invoke<SyncExecutionResponse>(
+  const command = (confirmedStrategy = strategy) => invoke<SyncExecutionResponse>(
     "data_governance_run_sync_with_progress",
     {
       direction,
       cloudConfig,
-      strategy,
+      strategy: confirmedStrategy,
       ...(previewId ? { previewId } : {}),
     },
   );
+  return submit(command);
 }
 
 /**
@@ -1332,6 +1338,10 @@ export interface DiskSpaceCheckResponse {
   required_bytes: number;
   /** 备份大小（字节） */
   backup_size: number;
+  /** 已核实的受管记录数。无法确定时省略。 */
+  managed_record_count?: number;
+  /** 需要用户另行确认时返回的核对标识。 */
+  managed_review_id?: string;
 }
 
 function isTauriCommandNotFound(error: unknown): boolean {

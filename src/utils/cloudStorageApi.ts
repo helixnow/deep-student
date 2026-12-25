@@ -555,14 +555,36 @@ function expectedPublication(expected: ExpectedCloudPublication) {
   };
 }
 
+// Serialize the application's same-origin settings writers with the short
+// read-only confirmation and dispatch. No migration or transfer runs under
+// this lock. Older WebViews without Web Locks can only coordinate this page.
+let localCommit: Promise<void> | undefined;
+export async function withSyncSettingsLock<T>(commit: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  if (locks) return locks.request('deepstudent:sync-settings', { signal }, commit);
+  const run = () => {
+    signal?.throwIfAborted();
+    return commit();
+  };
+  const result = localCommit ? localCommit.then(run) : run();
+  const settled = result.then(() => {}, () => {});
+  localCommit = settled;
+  try {
+    return await result;
+  } finally {
+    if (localCommit === settled) localCommit = undefined;
+  }
+}
+
 export async function saveCloudConfigSsot(
   config: CloudStorageConfig,
   options?: { expected?: ExpectedCloudPublication },
 ): Promise<CloudConfigSsotResponse> {
-  return invoke<CloudConfigSsotResponse>('cloud_config_ssot_save', {
+  const args = {
     config: toSafeCloudStorageConfig(config),
     ...(options?.expected ? expectedPublication(options.expected) : {}),
-  });
+  };
+  return withSyncSettingsLock(() => invoke<CloudConfigSsotResponse>('cloud_config_ssot_save', args));
 }
 
 export async function getCloudConfigSsot(): Promise<CloudConfigSsotResponse> {
@@ -570,8 +592,10 @@ export async function getCloudConfigSsot(): Promise<CloudConfigSsotResponse> {
 }
 
 export async function clearCloudConfigSsot(expected?: ExpectedCloudPublication): Promise<CloudConfigSsotResponse> {
-  if (expected) return invoke<CloudConfigSsotResponse>('cloud_config_ssot_clear', expectedPublication(expected));
-  return invoke<CloudConfigSsotResponse>('cloud_config_ssot_clear');
+  const args = expected && expectedPublication(expected);
+  return withSyncSettingsLock(() => args
+    ? invoke<CloudConfigSsotResponse>('cloud_config_ssot_clear', args)
+    : invoke<CloudConfigSsotResponse>('cloud_config_ssot_clear'));
 }
 
 // ============== 草稿测试 / 发布（配置事务边界） ==============
@@ -642,12 +666,13 @@ export async function publishCloudConfig(
     expected?: ExpectedCloudPublication;
   },
 ): Promise<CloudConfigPublishResponse> {
-  return invoke<CloudConfigPublishResponse>('cloud_config_publish', {
+  const args = {
     config: toSafeCloudStorageConfig(config),
     credentials,
     ...(options?.expected ? expectedPublication(options.expected) : {}),
     encryptionPasswordIsPreexisting: options?.encryptionPasswordIsPreexisting ?? false,
-  });
+  };
+  return withSyncSettingsLock(() => invoke<CloudConfigPublishResponse>('cloud_config_publish', args));
 }
 
 function credentialsFromLegacyConfig(config: CloudStorageConfig): CloudStorageCredentials {

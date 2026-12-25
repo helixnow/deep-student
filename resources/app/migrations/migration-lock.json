@@ -1248,6 +1248,38 @@
       "path": "vfs/V20261224__memory_guard_upserts.sql",
       "sha256": "f2d8ac3604f18a46b06b60329fca48c63a75f27798cc0fed3656d9d036fe71be",
       "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261225,
+      "name": "todo_reminder_offset",
+      "path": "vfs/V20261225__todo_reminder_offset.sql",
+      "sha256": "c47c350dda08e437dd8e89c670fb455731ed23915cbcd8cd17b5454c408bee83",
+      "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261226,
+      "name": "sprint_operations",
+      "path": "vfs/V20261226__sprint_operations.sql",
+      "sha256": "de748097dfbe64123542ab8eba5444c926edbce585b7aa1b2f511607873b749c",
+      "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261227,
+      "name": "todo_reminder_intent",
+      "path": "vfs/V20261227__todo_reminder_intent.sql",
+      "sha256": "0057669ff98a7a89ae46a0b1ff8138ce05a6c31c74b0bff969e6d14a17ea6c8f",
+      "dangers": []
+    },
+    {
+      "database": "vfs",
+      "version": 20261228,
+      "name": "qbank_answer_receipts",
+      "path": "vfs/V20261228__qbank_answer_receipts.sql",
+      "sha256": "ef1dd2c498adb9b2cc4abf1bc0019a6d0b7e13abd6837d5be03d7847d3950ca1",
+      "dangers": []
     }
   ]
 }

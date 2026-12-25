@@ -62,6 +62,7 @@ import type {} from '../../vfs-repos/api.ts';
 import { importSyncDataCommand, resolveRecordConflictCommand, rollbackSyncSnapshotCommand, type ResolveConflictArgs } from './mutation-commands.ts';
 import { executeDownload, executeBidirectional } from './execute-download.ts';
 import { uploadEnrichedChanges } from './upload-changes.ts';
+import { assertNoUnconfirmedUpload } from '../repository/upload-receipts.ts';
 import { validateRemoteFormat } from './remote-format.ts';
 import { detectChangeLogGaps } from './change-availability.ts';
 import { detectSyncConflicts } from './detect-conflicts.ts';
@@ -377,7 +378,7 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       runSyncWithProgress: (direction, config, strategy, signal, previewId) => runUntilCallerOrPluginStops(signal, disposed.signal,
         run => runSyncWithProgress(ctx, localSyncPorts(), direction, config ?? null, strategy ?? null, run, options.platforms?.includes('mobile'), previewId)),
       markBlobDeleted: (config, hash, path, size) => markBlobDeletedCommand(ctx, syncGovernance(ctx).syncCommandPorts().limiter, ctx.syncSupport.tombstones, config, hash, path, size),
-      markAssetDeleted: (config, key, size) => markAssetDeletedCommand(ctx, syncGovernance(ctx).syncCommandPorts().limiter, ctx.syncSupport.tombstones, config, key, size),
+      markAssetDeleted: (config, key, size) => markAssetDeletedCommand(ctx, syncGovernance(ctx).syncCommandPorts().limiter, ctx.syncSupport.tombstones, config, key, size, options.platforms?.includes('mobile')),
       listUnsyncedItems: config => {
         const mobile = options.platforms?.includes('mobile') ?? false;
         const { tombstones, workspaceCoordinator } = localSyncPorts();
@@ -491,6 +492,9 @@ export function createSyncPlugin(options: SyncPluginOptions = {}): HostPlugin {
       recordsSemanticallyEqualForSync: (local, cloud) =>
         recordsSemanticallyEqualForSync(local as never, cloud as never),
       getDatabaseSyncState: (db, databaseName) => getDatabaseSyncState(db, databaseName),
+      async assertNoUnconfirmedUpload() {
+        assertNoUnconfirmedUpload(ctx.storage);
+      },
       resetSyncBaselineAfterRestore: db => resetSyncBaselineAfterRestore(db),
       markSyncedWithTimestamp: (db, changeIds) => markSyncedWithTimestamp(db, changeIds),
       cleanupSyncedChanges: (db, olderThan) => cleanupSyncedChanges(db, olderThan),
