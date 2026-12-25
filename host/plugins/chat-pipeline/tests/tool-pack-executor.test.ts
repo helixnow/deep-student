@@ -1,6 +1,16 @@
-import { describe, expect, it } from 'vitest';
-import type { ExecutionContext, ToolCall, ToolResultInfo } from '../../chat/api.ts';
-import { ToolPackExecutor, createToolPackSubContext, type ToolPackRegistry } from '../src/tool-pack-executor.ts';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  BackendEventsSink, ChatV2Emitter, type ChatExecutionContext, type ExecutionContext,
+  type ToolCall, type ToolExecutor, type ToolResultInfo,
+} from '../../chat/api.ts';
+import { createWebSearchToolRegistry } from '../../mcp/api.ts';
+import {
+  ToolPackExecutor, createToolPackSubContext, getSubToolFence, type ToolPackRegistry,
+} from '../src/tool-pack-executor.ts';
+import { ToolRounds, type ToolContextInit } from '../src/tool-round.ts';
+import { bindToolExecutorRegistry } from '../src/tool-executor-binding.ts';
+import { PlanGateManager } from '../src/authority-mode.ts';
+import { createPipelineHost } from './chat-host.ts';
 
 type Event = [string, string, unknown];
 
@@ -192,9 +202,9 @@ describe('tool_pack_executor.rs ToolPackExecutor', () => {
       toolCallId: 'blk-tp-0', blockId: orphanCtx.block_id, toolName: 'builtin-note_read',
       input: {}, output: { stale: true }, success: true, durationMs: 9999,
     });
-    expect(() => orphanCtx.check_tool_block?.(
-      {} as never, 'sess_parent', { id: orphanCtx.block_id } as never,
-    )).toThrow(/already finalized/);
+    // Fresh-send parent has no check_tool_block; child preserves undefined while fence is active.
+    expect(orphanCtx.check_tool_block).toBeUndefined();
+    expect(getSubToolFence(orphanCtx)?.revoked).toBe(true);
     releaseOrphan({
       toolCallId: 'blk-tp-0', blockId: orphanCtx.block_id, toolName: 'builtin-note_read',
       input: {}, output: null, success: false, error: 'late failure', durationMs: 9999,
@@ -204,6 +214,29 @@ describe('tool_pack_executor.rs ToolPackExecutor', () => {
     expect(h.events).toHaveLength(eventsAfterFinalize);
     expect(h.saved).toHaveLength(savedAfterFinalize);
     expect(emitterEvents).toHaveLength(emitterAfterFinalize);
+
+    // Retry-mode parent with check_tool_block: child wraps parent check and throws once fenced.
+    let parentCheckCalls = 0;
+    let retryOrphanCtx!: ExecutionContext;
+    const r = harness({
+      graceMs: 20,
+      dispatch: async (call, subCtx) => {
+        if (call.name === 'builtin-note_read') {
+          retryOrphanCtx = subCtx;
+          subCtx.check_tool_block?.({} as never, 'sess_parent', { id: subCtx.block_id } as never);
+          return new Promise<ToolResultInfo>(() => {});
+        }
+        return { toolCallId: call.id, blockId: subCtx.block_id, toolName: call.name, input: call.arguments,
+          output: { ok: true }, success: true, durationMs: 1 };
+      },
+    });
+    r.ctx.check_tool_block = () => { parentCheckCalls += 1; };
+    await r.run({ tools: [sub('note_read'), sub('qbank_list')], timeout: 1 });
+    expect(parentCheckCalls).toBe(1);
+    expect(() => retryOrphanCtx.check_tool_block?.(
+      {} as never, 'sess_parent', { id: retryOrphanCtx.block_id } as never,
+    )).toThrow(/already finalized/);
+    expect(parentCheckCalls).toBe(1);
 
     // Cancellation path: orphaned sub-tool rejects late after synthetic cancellation block is saved.
     const parent = new AbortController();
@@ -229,4 +262,256 @@ describe('tool_pack_executor.rs ToolPackExecutor', () => {
     expect(c.events).toHaveLength(cancelEventsAfterFinalize);
     expect(c.saved).toHaveLength(cancelSavedAfterFinalize);
   }, 10_000);
+});
+
+describe('ToolPackExecutor real SQLite binding (fresh send & retry fence)', () => {
+  let host: Awaited<ReturnType<typeof createPipelineHost>>;
+  const unreachable = (): never => { throw new Error('unused owner port in tool_pack SQLite test'); };
+
+  beforeAll(async () => {
+    host = await createPipelineHost({
+      vfs: true,
+      provide: { mcp: { registry: createWebSearchToolRegistry({ doSearch: unreachable }) } },
+    });
+  }, 60_000);
+
+  afterAll(async () => { await host?.dispose(); });
+
+  function makeRounds(extraExecutors: ToolExecutor[]) {
+    let registry!: ReturnType<typeof host.ctx.chatSession.createExecutorRegistry>;
+    const packExecutor = new ToolPackExecutor({
+      registry: () => registry,
+      log: host.ctx.logger,
+      cancelGraceMs: 20,
+    });
+    registry = host.ctx.chatSession.createExecutorRegistry(
+      [...extraExecutors, packExecutor],
+      { ignoresBroadApprovalBypassForArgs: () => false, neverRememberApprovalForArgs: () => false },
+    );
+    const binding = bindToolExecutorRegistry(
+      host.ctx,
+      registry,
+      createWebSearchToolRegistry({ doSearch: unreachable }),
+    );
+    const rounds = new ToolRounds({
+      ...binding,
+      gate: {
+        killSwitchError: () => null, executionPolicyAllows: () => true,
+        trustedAutomationError: () => null, trustedAutomationPreauthorized: () => false,
+        isLocalShell: () => false, isExternalMcp: () => false, immutableGuard: () => null,
+        shellCommandDecision: () => null,
+        resolveLocalShellApprovalArguments: () => ({ ok: true, value: null }),
+        runtimeRootBinding: () => null, runtimeScopeKey: name => name,
+        baseSensitivity: () => 'low', effectiveSensitivity: base => base,
+        authorityState: () => ({ authorityMode: 'craft', permissionPreset: 'full_access', plan: null }),
+        consumePlanBinding: () => true,
+        newPendingPlan: () => ({ planId: 'plan_tp', markApproved() {} }),
+        setPlanState: () => {}, isPrivilegeEscalation: () => false,
+        neverRememberApproval: () => false, redactForDisplay: (_name, args) => args,
+        runtimeApprovalScope: () => null, approvalManager: null, planGates: new PlanGateManager(),
+      },
+      vfsFileExists: () => null,
+      persistTodoList: () => {},
+      log: host.ctx.logger,
+      resolveToolAuthoringConfig: async () => null,
+      finalizeTaskCompletion: () => {},
+      onTaskFinalized: () => {},
+      saveIntermediateResultsWithRetry: async () => true,
+      buildRetrievalPageImageInjection: () => null,
+      resolveActiveApiConfig: async () => null,
+    });
+    return { rounds };
+  }
+
+  function makeInit(rounds: ToolRounds, sessionId: string, messageId: string, blockId: string,
+    checkToolBlock?: ExecutionContext['check_tool_block']): { init: ToolContextInit; emitter: ChatV2Emitter } {
+    const emitter = ChatV2Emitter.withSinkAndBatching(
+      Object.assign(new BackendEventsSink(host.ctx.backendEvents), { window: () => null }),
+      sessionId,
+      false,
+    );
+    const init: ToolContextInit = {
+      sessionId, messageId, blockId, emitter, toolCallId: 'call-pack',
+      ...(checkToolBlock === undefined ? {} : { checkToolBlock }),
+      canvasNoteId: null, ragTopK: null, ragEnableReranking: null, variantId: null,
+      skillStateVersion: null, roundId: 'tool-round-0', executionAllowedTools: null,
+      skillPackageRoots: null, questionAuthoringConfig: null, shellGuardApproved: false,
+      shellAuthorityAdmission: null, memoryEnabled: false, ragEnabled: false, webSearchEnabled: false,
+      skillContents: null, skillEmbeddedTools: null, skillAdmissionErrors: null,
+      cancellation: new AbortController().signal,
+      dispatcher: (call, child) => rounds.executeSingleTool(call, child),
+      admittedDispatcher: rounds.admittedDispatcher,
+    };
+    return { init, emitter };
+  }
+
+  it('keeps check_tool_block undefined on tool-first fresh sends while fencing orphaned SQLite writes', async () => {
+    const sessionId = 'tp-sqlite-fresh';
+    const messageId = 'msg-tp-tool-first';
+    host.ctx.chatSession.createSession({
+      id: sessionId, mode: 'chat', titleLocked: true, persistStatus: 'active',
+      createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z',
+    });
+    // Deliberately do NOT pre-create `msg-tp-tool-first` (tool-first fresh send).
+    expect(host.ctx.chatSession.getMessage(messageId)).toBeNull();
+
+    const observedChecks: Array<ExecutionContext['check_tool_block']> = [];
+    let orphanTimeoutScopedCtx!: ChatExecutionContext;
+    let orphanCancelRaceScopedCtx!: ChatExecutionContext;
+    const probeExecutor: ToolExecutor = {
+      name: () => 'TpFreshProbe',
+      canHandle: name =>
+        name === 'builtin-tp_probe_ok'
+        || name === 'builtin-tp_probe_hang'
+        || name === 'builtin-tp_probe_hang_raced',
+      sensitivityLevel: () => 'low',
+      concurrencyClass: () => 'read_only',
+      managesCancellation: name => name === 'builtin-tp_probe_hang',
+      execute: async (call, context) => {
+        observedChecks.push(context.check_tool_block);
+        if (call.name === 'builtin-tp_probe_hang') {
+          orphanTimeoutScopedCtx = context as ChatExecutionContext;
+          return new Promise<ToolResultInfo>(() => {});
+        }
+        if (call.name === 'builtin-tp_probe_hang_raced') {
+          orphanCancelRaceScopedCtx = context as ChatExecutionContext;
+          return new Promise<ToolResultInfo>(() => {});
+        }
+        const res: ToolResultInfo = {
+          toolCallId: call.id, blockId: context.block_id, toolName: call.name,
+          input: call.arguments, output: { fresh: true }, success: true, durationMs: 2,
+        };
+        context.emitToolCallStart(call.name, call.arguments, call.id);
+        context.saveToolBlock(res);
+        context.emitToolCallEnd(res.output);
+        return res;
+      },
+    };
+
+    const { rounds } = makeRounds([probeExecutor]);
+    const { init, emitter } = makeInit(rounds, sessionId, messageId, 'blk-pack');
+    try {
+      const packResult = await rounds.executeSingleTool({
+        id: 'call-pack',
+        name: 'builtin-tool_pack',
+        arguments: {
+          tools: [{ name: 'tp_probe_ok' }, { name: 'tp_probe_hang' }, { name: 'tp_probe_hang_raced' }],
+          timeout: 1,
+        },
+      }, init);
+
+      expect(packResult.success).toBe(true);
+      expect(observedChecks).toEqual([undefined, undefined, undefined]);
+      expect(orphanTimeoutScopedCtx.check_tool_block).toBeUndefined();
+      expect(orphanCancelRaceScopedCtx.check_tool_block).toBeUndefined();
+
+      // Sub-tool 0 persisted via fresh-send INSERT OR IGNORE path even though message row did not pre-exist.
+      const okBlock = host.ctx.chatSession.getBlock('blk-pack-tool_pack-0');
+      expect(okBlock).toMatchObject({ status: 'success', toolName: 'builtin-tp_probe_ok', toolOutput: { fresh: true } });
+
+      // Sub-tool 1 (managesCancellation) has the synthetic timeout block persisted.
+      const syntheticBlock = host.ctx.chatSession.getBlock('blk-pack-tool_pack-1');
+      expect(syntheticBlock).toMatchObject({
+        status: 'error',
+        toolName: 'builtin-tp_probe_hang',
+        error: 'tool_pack timeout: sub-tool did not complete within grace period',
+      });
+
+      // Sub-tool 2 (cancel-raced by registry) has its synthetic cancellation block persisted.
+      const racedBlock = host.ctx.chatSession.getBlock('blk-pack-tool_pack-2');
+      expect(racedBlock).toMatchObject({ status: 'error', toolName: 'builtin-tp_probe_hang_raced' });
+
+      // Late orphaned sub-tool writes on real scoped ChatExecutionContexts must be fenced (no overwrite!).
+      orphanTimeoutScopedCtx.saveToolBlock({
+        toolCallId: 'blk-pack-tp-1', blockId: orphanTimeoutScopedCtx.block_id, toolName: 'builtin-tp_probe_hang',
+        input: {}, output: { staleOverwrite: true }, success: true, durationMs: 9999,
+      });
+      orphanCancelRaceScopedCtx.saveToolBlock({
+        toolCallId: 'blk-pack-tp-2', blockId: orphanCancelRaceScopedCtx.block_id, toolName: 'builtin-tp_probe_hang_raced',
+        input: {}, output: { staleOverwrite: true }, success: true, durationMs: 9999,
+      });
+      expect(host.ctx.chatSession.getBlock('blk-pack-tool_pack-1')).toMatchObject({
+        status: 'error',
+        error: 'tool_pack timeout: sub-tool did not complete within grace period',
+      });
+      expect(host.ctx.chatSession.getBlock('blk-pack-tool_pack-2')).toMatchObject({
+        status: 'error',
+        toolName: 'builtin-tp_probe_hang_raced',
+      });
+      expect(host.ctx.chatSession.getMessage(messageId)?.blockIds).toEqual(
+        expect.arrayContaining(['blk-pack-tool_pack-0', 'blk-pack-tool_pack-1', 'blk-pack-tool_pack-2']),
+      );
+    } finally {
+      emitter.dispose();
+    }
+  }, 15_000);
+
+  it('preserves retry-mode check_tool_block delegation before fence and blocks orphaned writes after timeout', async () => {
+    const sessionId = 'tp-sqlite-retry';
+    const messageId = 'msg-tp-retry';
+    host.ctx.chatSession.createSession({
+      id: sessionId, mode: 'chat', titleLocked: true, persistStatus: 'active',
+      createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z',
+    });
+    host.ctx.chatSession.createMessage({
+      id: messageId, sessionId, role: 'assistant', blockIds: [], timestamp: Date.parse('2026-11-06T00:00:00Z'),
+    });
+
+    const parentCheckBlockIds: string[] = [];
+    const parentCheck: NonNullable<ExecutionContext['check_tool_block']> = (_tx, _sid, block) => {
+      parentCheckBlockIds.push(block.id);
+    };
+    let orphanScopedCtx!: ChatExecutionContext;
+    const probeExecutor: ToolExecutor = {
+      name: () => 'TpRetryProbe',
+      canHandle: name => name === 'builtin-tp_retry_ok' || name === 'builtin-tp_retry_hang',
+      sensitivityLevel: () => 'low',
+      concurrencyClass: () => 'read_only',
+      managesCancellation: name => name === 'builtin-tp_retry_hang',
+      execute: async (call, context) => {
+        if (call.name === 'builtin-tp_retry_hang') {
+          orphanScopedCtx = context as ChatExecutionContext;
+          return new Promise<ToolResultInfo>(() => {});
+        }
+        const res: ToolResultInfo = {
+          toolCallId: call.id, blockId: context.block_id, toolName: call.name,
+          input: call.arguments, output: { retried: true }, success: true, durationMs: 2,
+        };
+        context.saveToolBlock(res);
+        return res;
+      },
+    };
+
+    const { rounds } = makeRounds([probeExecutor]);
+    const { init, emitter } = makeInit(rounds, sessionId, messageId, 'blk-retry-pack', parentCheck);
+    try {
+      const packResult = await rounds.executeSingleTool({
+        id: 'call-retry-pack',
+        name: 'builtin-tool_pack',
+        arguments: { tools: [{ name: 'tp_retry_ok' }, { name: 'tp_retry_hang' }], timeout: 1 },
+      }, init);
+
+      expect(packResult.success).toBe(true);
+      expect(parentCheckBlockIds).toEqual(
+        expect.arrayContaining(['blk-retry-pack-tool_pack-0', 'blk-retry-pack-tool_pack-1']),
+      );
+      expect(orphanScopedCtx.check_tool_block).toBeTypeOf('function');
+      expect(() => orphanScopedCtx.check_tool_block!(
+        {} as never, sessionId, { id: orphanScopedCtx.block_id } as never,
+      )).toThrow(/already finalized/);
+
+      const checksBeforeLateSave = parentCheckBlockIds.length;
+      orphanScopedCtx.saveToolBlock({
+        toolCallId: 'blk-retry-pack-tp-1', blockId: orphanScopedCtx.block_id, toolName: 'builtin-tp_retry_hang',
+        input: {}, output: { staleOverwrite: true }, success: true, durationMs: 9999,
+      });
+      expect(parentCheckBlockIds).toHaveLength(checksBeforeLateSave);
+      expect(host.ctx.chatSession.getBlock('blk-retry-pack-tool_pack-1')).toMatchObject({
+        status: 'error',
+        error: 'tool_pack timeout: sub-tool did not complete within grace period',
+      });
+    } finally {
+      emitter.dispose();
+    }
+  }, 15_000);
 });

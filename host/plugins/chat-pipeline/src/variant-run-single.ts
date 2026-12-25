@@ -449,12 +449,13 @@ async function handleVariantError(
 ): Promise<TurnTransition> {
   const { deps, ctx, compile, options, sessionId, hasSourceUser, adapter, messages } = state;
   const { log } = deps;
-  if (ctx.isCancelled()) {
+  const cancelVariant = (): TurnTransition => {
     adapter.discardPreparingBlocks();
     adapter.finalizeAll();
     ctx.cancel();
     return { kind: 'stop' };
-  }
+  };
+  if (ctx.isCancelled()) return cancelVariant();
 
   const hasOutput = ctx.getAccumulatedContent() !== '' || (ctx.getAccumulatedReasoning() ?? '') !== ''
     || adapter.hasPreparingBlocks() || adapter.hasToolCalls();
@@ -467,21 +468,31 @@ async function handleVariantError(
     messages.splice(0, state.historyPrefixLen, ...reloaded);
     state.historyPrefixLen = reloaded.length;
   };
-  const recovered = await tryCompactionOrOverflowRecovery({
-    error: outcome.error,
-    hasOutput,
-    overflowRecoveryAttempted: state.overflowRecoveryAttempted,
-    markOverflowAttempted: () => { state.overflowRecoveryAttempted = true; },
-    markCompactionChecked: () => { state.compactionCheckedRound = round; },
-    emitter: ctx.emitter(),
-    log,
-    compactForRequest: error => deps.compactForRequest(sessionId, options, excludes(), ctx.emitter(), ctx.cancelToken(), error),
-    runOverflowCompaction: deps.runOverflowCompaction === undefined ? undefined : () =>
-      deps.runOverflowCompaction!(sessionId, options.modelId ?? null, excludes(),
-        options.contextLimit ?? null, options.memoryEnabled ?? null, ctx.emitter(), ctx.cancelToken()),
-    onCompacted: reloadVariantHistory,
-    resetAdapter: () => adapter.resetForNewRound(`variant-tool-round-${round}`),
-  });
+  let recovered: boolean;
+  try {
+    recovered = await tryCompactionOrOverflowRecovery({
+      error: outcome.error,
+      hasOutput,
+      overflowRecoveryAttempted: state.overflowRecoveryAttempted,
+      markOverflowAttempted: () => { state.overflowRecoveryAttempted = true; },
+      markCompactionChecked: () => { state.compactionCheckedRound = round; },
+      emitter: ctx.emitter(),
+      log,
+      checkActive: () => { if (ctx.isCancelled()) throw new ChatV2Error('Cancelled'); },
+      compactForRequest: error => deps.compactForRequest(sessionId, options, excludes(), ctx.emitter(), ctx.cancelToken(), error),
+      runOverflowCompaction: deps.runOverflowCompaction === undefined ? undefined : () =>
+        deps.runOverflowCompaction!(sessionId, options.modelId ?? null, excludes(),
+          options.contextLimit ?? null, options.memoryEnabled ?? null, ctx.emitter(), ctx.cancelToken()),
+      onCompacted: reloadVariantHistory,
+      resetAdapter: () => adapter.resetForNewRound(`variant-tool-round-${round}`),
+    });
+  } catch (recoveryError) {
+    if (ctx.isCancelled() || (recoveryError instanceof ChatV2Error && recoveryError.kind === 'Cancelled')) {
+      return cancelVariant();
+    }
+    throw recoveryError;
+  }
+  if (ctx.isCancelled()) return cancelVariant();
   if (recovered) return { kind: 'retry_round' };
 
   adapter.finalizeAll();
@@ -519,8 +530,8 @@ async function handleVariantSuccess(
   }
   const webItems = adapter.takeWebSearchItems();
   if (webItems.length > 0) {
+    // Drain adapter buffer; VariantMeta persistence does not carry Responses web_search replay items.
     log.debug(`[ChatV2::VariantPipeline] Collected ${webItems.length} server-side web_search_call item(s) (session=${sessionId}, variant=${ctx.variantId()})`);
-    compile.mergeResponseWebSearchItems(webItems);
   }
 
   const toolCalls = adapter.takeToolCalls();
@@ -586,6 +597,7 @@ async function handleVariantSuccess(
     cumulativeAudit: state.audit,
     log,
     logTag: 'ChatV2::VariantPipeline',
+    syncAuditSkillStateVersion: true,
     advanceSkillStateVersion: loaded => {
       state.skillState = withAddedBranchLocalSkills(state.skillState, loaded);
       options.skillStateVersion = state.skillState.version;

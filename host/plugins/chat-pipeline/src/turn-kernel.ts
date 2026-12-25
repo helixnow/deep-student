@@ -7,7 +7,7 @@ import { preBudgetOutput } from '../../../kernel/agent-api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { McpToolSchema, TokenUsage, ToolResultInfo } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import type { SendContextRef } from '../../../../contracts/ipc/generated/_shared.ts';
-import type { ChatV2Emitter, MessageSources, SharedContext } from '../../chat/api.ts';
+import { ChatV2Error, type ChatV2Emitter, type MessageSources, type SharedContext } from '../../chat/api.ts';
 import {
   LLM_ERROR_CODE_COMPACTION_REQUIRED, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, llmErrorCode,
   type LLMManager, type LlmStreamEvents, type LlmStreamHooks, type StandardModel2Output,
@@ -265,6 +265,7 @@ export function applyProgressiveSkillDisclosure(params: {
   results: readonly ToolResultInfo[]; options: PipelineContext['options']; tailProxy: boolean;
   toolContracts: SkillToolContractOptions | undefined; injectedSkillIds: Set<string>;
   cumulativeAudit: SkillInjectionAudit; log: TurnLog; logTag: string; recordAnchors?: boolean;
+  syncAuditSkillStateVersion?: boolean;
   advanceSkillStateVersion(loadedIds: readonly string[]): number;
   onEmbeddedToolsExpanded?(schemas: McpToolSchema[], loadedIds: readonly string[], addedCount: number): void;
 }): [string, string | null, LegacyChatMessage[]][] {
@@ -312,7 +313,7 @@ export function applyProgressiveSkillDisclosure(params: {
     for (const id of batch.audit.injectedSkillIds) injectedSkillIds.add(id);
     cumulativeAudit.injectedSkillIds.push(...batch.audit.injectedSkillIds);
     cumulativeAudit.estimatedTokens += batch.audit.estimatedTokens;
-    cumulativeAudit.skillStateVersion = version;
+    if (params.syncAuditSkillStateVersion) cumulativeAudit.skillStateVersion = version;
 
     if (params.recordAnchors) {
       const anchors = options.skillInjectionAnchors ??= { beforeTurnUser: false };
@@ -439,12 +440,20 @@ export async function executeStreamWithRetry<T = StandardModel2Output>(
         params.onOutputSuppressedRetry?.();
       } else if (llmErrorCodeOf(attemptResult.error) !== LLM_ERROR_CODE_COMPACTION_REQUIRED) {
         for (let retry = 1; retry <= maxRetries; retry += 1) {
-          if (cancellation?.aborted
-            || llmErrorCodeOf(attemptResult.error) === LLM_ERROR_CODE_COMPACTION_REQUIRED
+          if (cancellation?.aborted) {
+            params.checkOuterCancelled?.();
+            attemptResult = { kind: 'cancelled' };
+            break;
+          }
+          if (llmErrorCodeOf(attemptResult.error) === LLM_ERROR_CODE_COMPACTION_REQUIRED
             || !isRetryableLlmError(attemptResult.error)) break;
           const delay = retryDelayMs * (1 << (retry - 1));
           params.onTransientRetry?.(retry, maxRetries, delay, attemptResult.error);
-          if (await sleepCancellable(delay, cancellation)) break;
+          if (await sleepCancellable(delay, cancellation)) {
+            params.checkOuterCancelled?.();
+            attemptResult = { kind: 'cancelled' };
+            break;
+          }
           streamEvents.unregisterStreamHooksIfOwner(streamEvent, hooks);
           params.resetForRetry();
           streamEvents.registerStreamHooks(streamEvent, hooks);
@@ -503,6 +512,7 @@ export async function tryCompactionOrOverflowRecovery(params: {
       }
     } catch (recoveryError) {
       params.checkActive?.();
+      if (recoveryError instanceof ChatV2Error && recoveryError.kind === 'Cancelled') throw recoveryError;
       params.log.warn(`[compaction] overflow recovery failed: ${errorMessage(recoveryError)}`);
       params.emitter.emitCompactionFailed('internalError');
     }

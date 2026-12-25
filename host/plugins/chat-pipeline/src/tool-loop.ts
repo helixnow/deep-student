@@ -49,8 +49,8 @@ import {
   applyFrozenToolFace, bindAdapterStreamHooks, errorDetails, errorMessage, executeStreamWithRetry,
   filterAndPrepareMcpSchemas, getOrEstimateUsage, llmErrorCodeOf, loadMcpToolPolicy,
   resolveVisionQualityForRefs, runTurnExecutionLoop, seedBaseLlmContext,
-  tryCompactionOrOverflowRecovery, type McpToolRoute, type StreamRoundOutcome, type TurnLog,
-  type TurnPrepareResult, type TurnTransition,
+  tryCompactionOrOverflowRecovery, type McpToolRoute, type StreamRoundOutcome,
+  type StreamRoundTiming, type TurnLog, type TurnPrepareResult, type TurnTransition,
 } from './turn-kernel.ts';
 
 export { errorMessage, loadMcpToolPolicy };
@@ -254,7 +254,7 @@ export class ToolLoop {
     await runTurnExecutionLoop<PreparedSingleRound>(initialDepth, {
       prepareRound: depth => this.prepareRound(turn, depth),
       executeStream: prepared => this.executeRoundStream(turn, prepared),
-      onStreamCancelled: prepared => this.handleStreamCancelled(turn, prepared),
+      onStreamCancelled: (prepared, outcome, depth) => this.handleStreamCancelled(turn, prepared, outcome, depth),
       onStreamError: (prepared, outcome, depth) => this.handleStreamError(turn, prepared, outcome, depth),
       onStreamSuccess: (prepared, outcome, depth) => this.handleStreamSuccess(turn, prepared, outcome, depth),
     });
@@ -656,10 +656,71 @@ export class ToolLoop {
     return true;
   }
 
-  private async handleStreamCancelled(turn: SingleTurnState, prepared: PreparedSingleRound): Promise<TurnTransition> {
+  private async recordFailedRoundUsage(
+    turn: SingleTurnState,
+    prepared: PreparedSingleRound,
+    timing: StreamRoundTiming,
+    depth: number,
+    errorText: string,
+    alreadyExternallyCancelled: boolean,
+  ): Promise<boolean> {
+    const { ctx, ensureActive } = turn;
+    const { log } = this.deps;
+    const failed = retainFailedRoundUsage(ctx.tokenUsage, prepared.adapter.getApiUsage());
+    if (failed !== null) {
+      log.info(`[ChatV2::pipeline] Retained partial usage from failed LLM round ${depth}: prompt=${failed.promptTokens}, completion=${failed.completionTokens}, total=${failed.totalTokens}; accumulated_total=${ctx.tokenUsage.totalTokens}`);
+    }
+    const protocol = protocolOf(await this.resolveActiveApiConfig(ctx));
+    ensureActive();
+    const externallyCancelled = alreadyExternallyCancelled || (prepared.requestSignal?.aborted ?? false);
+    const model = ctx.modelDisplayName ?? ctx.options.modelId ?? 'unknown';
+    this.deps.recordUsage({
+      ...timing, model,
+      promptTokens: failed?.promptTokens ?? 0, completionTokens: failed?.completionTokens ?? 0,
+      reasoningTokens: failed?.reasoningTokens ?? null, cachedTokens: failed?.cachedTokens ?? null,
+      cacheWriteTokens: failed?.cacheWriteTokens ?? null, sessionId: ctx.sessionId, success: false,
+      errorMessage: externallyCancelled ? `cancelled by user (original error: ${errorText})` : errorText,
+      protocol, tokenSource: failed?.source ?? null,
+    });
+    return externallyCancelled;
+  }
+
+  private finalizeExternallyCancelledRound(
+    turn: SingleTurnState,
+    prepared: PreparedSingleRound,
+    originalErrorText: string,
+  ): never {
+    const { ctx } = turn;
+    const { adapter } = prepared;
+    this.deps.log.info(`[ChatV2::pipeline] LLM round ended after external cancellation, mapping to Cancelled (original error: ${originalErrorText})`);
+    adapter.discardPreparingBlocks();
+    adapter.finalizeAll();
+    const content = adapter.getAccumulatedContent();
+    const reasoning = adapter.getAccumulatedReasoning();
+    if (content !== '' || (reasoning ?? '') !== '') {
+      ctx.finalContent = content;
+      ctx.finalReasoning = reasoning;
+      ctx.streamingThinkingBlockId = adapter.getThinkingBlockId();
+      ctx.streamingContentBlockId = adapter.getContentBlockId();
+      ctx.collectStreamedTextSegments(adapter.getTextSegments(), ctx.assistantMessageId);
+    }
+    ctx.pendingReasoningForApi = null;
+    throw new ChatV2Error('Cancelled');
+  }
+
+  private async handleStreamCancelled(
+    turn: SingleTurnState,
+    prepared: PreparedSingleRound,
+    outcome: Extract<StreamRoundOutcome, { kind: 'cancelled' }>,
+    depth: number,
+  ): Promise<TurnTransition> {
     turn.ensureActive();
     if (this.handleDesktopInterrupt(turn, prepared)) return { kind: 'retry_round' };
-    throw new ChatV2Error('Cancelled');
+    const reason = prepared.desktop?.signal?.reason;
+    const originalError = typeof reason === 'string' && reason !== ''
+      ? reason : errorMessage(new ChatV2Error('Cancelled'));
+    await this.recordFailedRoundUsage(turn, prepared, outcome.timing, depth, originalError, true);
+    this.finalizeExternallyCancelledRound(turn, prepared, originalError);
   }
 
   private async handleStreamError(
@@ -695,36 +756,10 @@ export class ToolLoop {
     });
     if (recovered) return { kind: 'retry_round' };
 
-    const failed = retainFailedRoundUsage(ctx.tokenUsage, adapter.getApiUsage());
-    if (failed !== null) {
-      log.info(`[ChatV2::pipeline] Retained partial usage from failed LLM round ${depth}: prompt=${failed.promptTokens}, completion=${failed.completionTokens}, total=${failed.totalTokens}; accumulated_total=${ctx.tokenUsage.totalTokens}`);
-    }
     const text = errorMessage(outcome.error);
-    const protocol = protocolOf(await this.resolveActiveApiConfig(ctx));
-    ensureActive();
-    const externallyCancelled = prepared.requestSignal?.aborted ?? false;
-    const model = ctx.modelDisplayName ?? ctx.options.modelId ?? 'unknown';
-    this.deps.recordUsage({
-      ...outcome.timing, model,
-      promptTokens: failed?.promptTokens ?? 0, completionTokens: failed?.completionTokens ?? 0,
-      reasoningTokens: failed?.reasoningTokens ?? null, cachedTokens: failed?.cachedTokens ?? null,
-      cacheWriteTokens: failed?.cacheWriteTokens ?? null, sessionId: ctx.sessionId, success: false,
-      errorMessage: externallyCancelled ? `cancelled by user (original error: ${text})` : text,
-      protocol, tokenSource: failed?.source ?? null,
-    });
+    const externallyCancelled = await this.recordFailedRoundUsage(turn, prepared, outcome.timing, depth, text, false);
     if (externallyCancelled) {
-      log.info(`[ChatV2::pipeline] LLM round ended after external cancellation, mapping to Cancelled (original error: ${text})`);
-      const content = adapter.getAccumulatedContent();
-      const reasoning = adapter.getAccumulatedReasoning();
-      if (content !== '' || (reasoning ?? '') !== '') {
-        ctx.finalContent = content; ctx.finalReasoning = reasoning;
-        ctx.streamingThinkingBlockId = adapter.getThinkingBlockId();
-        ctx.streamingContentBlockId = adapter.getContentBlockId();
-        ctx.collectStreamedTextSegments(adapter.getTextSegments(), ctx.assistantMessageId);
-      }
-      adapter.finalizeAll();
-      ctx.pendingReasoningForApi = null;
-      throw new ChatV2Error('Cancelled');
+      this.finalizeExternallyCancelledRound(turn, prepared, text);
     }
     adapter.onError(text);
     log.error(`[ChatV2::pipeline] LLM call failed: ${text}`);

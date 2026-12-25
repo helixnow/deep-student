@@ -12,15 +12,12 @@ import type { PipelineHistoryLoader } from './history-loader.ts';
 import type { LegacyChatMessage } from './microcompact.ts';
 import { ChatV2StreamingAdapter } from './llm-adapter.ts';
 import { bindStreamingSink } from './stream-sink.ts';
-import { StreamHooksGuard } from './stream-hooks-guard.ts';
-import { buildRunScopedStreamEvent, isRetryableLlmError } from './parallel-exec.ts';
+import { buildRunScopedStreamEvent } from './parallel-exec.ts';
 import { accumulate, toWireTokenUsage } from './token-usage.ts';
 import { utf8ByteLength } from '../../../platform/util/index.ts';
-import { LLM_STREAM_MAX_TOTAL_SECS } from './constants.ts';
-import { loadStreamIdleConfig, needsExtendedFirstTokenWindow, runStreamWithWatchdog,
-  StreamActivity, StreamTimeoutError } from './stream-watchdog.ts';
+import { loadStreamIdleConfig, needsExtendedFirstTokenWindow, StreamActivity, StreamTimeoutError } from './stream-watchdog.ts';
 import {
-  bindAdapterStreamHooks, collectPartialAdapterContent, getOrEstimateUsage, sleepCancellable,
+  bindAdapterStreamHooks, collectPartialAdapterContent, errorMessage, executeStreamWithRetry, getOrEstimateUsage,
 } from './turn-kernel.ts';
 
 /** L02 unified stream adapter port. Production binding uses llmModel2Streaming, never singleShot. */
@@ -49,9 +46,6 @@ export interface TextExecutionDependencies {
   effects: TextExecutionEffects;
 }
 type Log = Pick<Context['logger'], 'info' | 'warn' | 'error' | 'debug'>;
-const message = (error: unknown) => error instanceof Error ? error.message
-  : error !== null && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
-    ? error.message : String(error);
 
 export class TextTurnExecution {
   private readonly deps: TextExecutionDependencies;
@@ -79,14 +73,14 @@ export class TextTurnExecution {
           this.log.info(`[ChatV2::pipeline] User message saved immediately: id=${ctx.userMessageId}`);
         } catch (error) {
           if (ctx.options.streamGeneration != null) throw error;
-          this.log.error(`[ChatV2::pipeline] Failed to save user message immediately (will rely on save_results as fallback): ${message(error)}`);
+          this.log.error(`[ChatV2::pipeline] Failed to save user message immediately (will rely on save_results as fallback): ${errorMessage(error)}`);
         }
       }
       if (signal.aborted) throw new ChatV2Error('Cancelled');
       await this.deps.history.loadChatHistory(ctx);
       if (signal.aborted) throw new ChatV2Error('Cancelled');
       try { this.deps.persistence.persistUserLlmContentEarly(ctx); }
-      catch (error) { this.log.warn(`[ChatV2::pipeline] persist_user_llm_content_early failed (non-fatal, later save points may retry when the target block exists): session=${ctx.sessionId}, err=${message(error)}`); }
+      catch (error) { this.log.warn(`[ChatV2::pipeline] persist_user_llm_content_early failed (non-fatal, later save points may retry when the target block exists): session=${ctx.sessionId}, err=${errorMessage(error)}`); }
       await this.streamRound(turn, emitter, signal);
       await this.deps.finalPersistence.saveResults(ctx);
     } catch (error) {
@@ -96,7 +90,7 @@ export class TextTurnExecution {
         this.log.info(`[ChatV2::pipeline] Pipeline cancelled for session=${ctx.sessionId}, attempting to save partial results...`);
       } else {
         ctx.failed = true;
-        ctx.terminalError = message(error);
+        ctx.terminalError = errorMessage(error);
         this.log.error(`[ChatV2::pipeline] Pipeline error for session=${ctx.sessionId}: ${ctx.terminalError}, attempting to save partial results...`);
       }
       collectPartialAdapterContent(ctx);
@@ -105,14 +99,14 @@ export class TextTurnExecution {
       try {
         await this.deps.finalPersistence.saveResults(ctx, { skipAutoMemoryExtraction: true });
         this.log.info(`[ChatV2::pipeline] Partial results saved on ${reason}: content_len=${utf8ByteLength(ctx.finalContent)}, reasoning_len=${ctx.finalReasoning === null ? 'None' : `Some(${utf8ByteLength(ctx.finalReasoning)})`}`);
-      } catch (saveError) { this.log.warn(`[ChatV2::pipeline] Failed to save partial results on ${reason}: ${message(saveError)}`); }
+      } catch (saveError) { this.log.warn(`[ChatV2::pipeline] Failed to save partial results on ${reason}: ${errorMessage(saveError)}`); }
       if (cancelled) emitter.emitStreamCancelled(assistantId);
       else if (error instanceof StreamTimeoutError) {
         emitter.emitStreamErrorWithDetails(assistantId, error.message, error.code(), error.details);
       } else if (error instanceof ChatV2Error && error.kind === 'ContextWindowExceeded') {
         const data = error.data as { message: string; details: unknown };
-        emitter.emitStreamErrorWithDetails(assistantId, message(error), error.code(), data.details);
-      } else emitter.emitStreamError(assistantId, message(error));
+        emitter.emitStreamErrorWithDetails(assistantId, errorMessage(error), error.code(), data.details);
+      } else emitter.emitStreamError(assistantId, errorMessage(error));
       throw error;
     }
     emitter.emitStreamCompleteWithUsage(assistantId, ctx.elapsedMs(), ctx.tokenUsage.totalTokens > 0 ? toWireTokenUsage(ctx.tokenUsage) : null);
@@ -132,73 +126,82 @@ export class TextTurnExecution {
     const streamEvent = buildRunScopedStreamEvent(ctx.sessionId, ctx.assistantMessageId, globalThis.crypto.randomUUID(), ctx.options.streamGeneration ?? null);
     const activity = new StreamActivity();
     const hooks = bindAdapterStreamHooks(activity, adapter, { includeTools: false });
-    this.events.registerStreamHooks(streamEvent, hooks);
-    const guard = new StreamHooksGuard(this.events, this.manager, streamEvent, hooks);
     const messages = [...ctx.chatHistory, ...(ctx.compiledCurrentUserMessage === null ? [] : [ctx.compiledCurrentUserMessage])];
     const idle = loadStreamIdleConfig(this.readSetting,
       needsExtendedFirstTokenWindow(ctx.options.enableThinking ?? false, messages, turn.config));
     const hasPartial = () => adapter.getAccumulatedContent() !== '' || (adapter.getAccumulatedReasoning() ?? '') !== '';
-    try {
-      let result: { cancelled: boolean; assistantMessage: string } | undefined;
-      for (let retry = 0; ; retry++) {
-        if (signal.aborted) throw new ChatV2Error('Cancelled');
+    const checkOuterCancelled = () => { if (signal.aborted) throw new ChatV2Error('Cancelled'); };
+
+    const outcome = await executeStreamWithRetry<{ cancelled: boolean; assistantMessage: string }>({
+      streamEvents: this.events,
+      llm: this.manager,
+      streamEvent,
+      hooks,
+      activity,
+      cancellation: signal,
+      idleConfig: idle,
+      hasOutput: hasPartial,
+      hasPartialText: hasPartial,
+      checkOuterCancelled,
+      beforeAttempt: () => {
+        checkOuterCancelled();
         ctx.checkHistory?.();
         this.deps.persistence.checkRequestTarget(ctx);
-        try {
-          // The stream port turns the abandoned signal into requestCancelStream; hooks are revoked here first.
-          const delivery = projectToolDelivery(messages, { sessionId: ctx.sessionId, authority: this.deps.history.evidence,
-            initial: ctx.studyContextResolution, memoryEnabled: ctx.options.memoryEnabled });
-          const outcome = await runStreamWithWatchdog({ cancellation: signal,
-            start: abandoned => this.deps.stream.call({ config: turn.config, messages: delivery.messages,
-              ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}),
-              systemPrompt: turn.systemPrompt, streamEvent, messageId: ctx.assistantMessageId, options: ctx.options,
-              signal: abandoned, hooks, disableTools: true, sources: ctx.retrievedSources }),
-            cancelUpstream: () => { this.events.unregisterStreamHooksIfOwner(streamEvent, hooks); },
-            activity, idleLimitMs: idle.idleMs, firstTokenLimitMs: idle.firstTokenMs,
-            totalLimitMs: LLM_STREAM_MAX_TOTAL_SECS * 1000, cancelOnIdle: idle.cancelOnIdle });
-          if (outcome.kind === 'cancelled') throw new ChatV2Error('Cancelled');
-          if (outcome.kind !== 'completed') {
-            adapter.flushBuffersSilently();
-            throw new StreamTimeoutError(outcome, hasPartial());
-          }
-          if (outcome.outcome.ok === false) throw outcome.outcome.error;
-          result = outcome.outcome.value;
-          if (retry > 0) this.log.info(`[ChatV2::pipeline] LLM retry ${retry} succeeded`);
-          break;
-        } catch (error) {
-          if (signal.aborted || (error instanceof ChatV2Error && error.kind === 'Cancelled')) throw new ChatV2Error('Cancelled');
-          if (!(error instanceof StreamTimeoutError)) adapter.flushBuffersSilently();
-          if (hasPartial()) this.log.warn(`[ChatV2::pipeline] Stream failed after output; suppressing automatic retry/failover for session=${ctx.sessionId}`);
-          if (hasPartial() || retry === 2 || !isRetryableLlmError(error)) {
-            await guard.cleanup();
-            const failedUsage = adapter.getApiUsage();
-            if (failedUsage !== null) accumulate(ctx.tokenUsage, failedUsage);
-            this.deps.effects.recordUsage(ctx, failedUsage === null ? null : toWireTokenUsage(failedUsage), false, message(error));
-            adapter.onError(message(error)); this.log.error(`[ChatV2::pipeline] LLM call failed: ${message(error)}`);
-            if (error instanceof ChatV2Error) throw error;
-            throw new ChatV2Error(message(error).toLowerCase().includes('timed out') ? 'Timeout' : 'Llm', message(error));
-          }
-          const delay = 1000 * 2 ** retry;
-          this.log.warn(`[ChatV2::pipeline] Transient LLM error, retry ${retry + 1}/2 after ${delay}ms: ${message(error)}`);
-          emitter.emitStreamReconnect(ctx.assistantMessageId, retry + 1, 2);
-          if (await sleepCancellable(delay, signal)) throw new ChatV2Error('Cancelled');
-          this.events.unregisterStreamHooksIfOwner(streamEvent, hooks); adapter.resetStreamState();
-          this.events.registerStreamHooks(streamEvent, hooks);
-        }
-      }
-      await guard.cleanup();
-      this.log.info(`[ChatV2::pipeline] LLM call succeeded, cancelled=${result.cancelled}, content_len=${utf8ByteLength(result.assistantMessage)}`);
-      collectPartialAdapterContent(ctx);
-      if (ctx.finalContent === '' && result.assistantMessage !== '') ctx.finalContent = result.assistantMessage;
-      const usage = getOrEstimateUsage(adapter, messages, adapter.getAccumulatedContent(), turn.systemPrompt, turn.config.model, this.log);
-      accumulate(ctx.tokenUsage, usage);
-      this.log.info(`[ChatV2::pipeline] Token usage for round 0: prompt=${usage.promptTokens}, completion=${usage.completionTokens}, total=${usage.totalTokens}, source=${usage.source}; Accumulated: prompt=${ctx.tokenUsage.promptTokens}, completion=${ctx.tokenUsage.completionTokens}, total=${ctx.tokenUsage.totalTokens}, source=${ctx.tokenUsage.source}`);
-      this.deps.effects.recordUsage(ctx, toWireTokenUsage(usage), true, null);
-      if (result.cancelled) { adapter.finalizeAll(); throw new ChatV2Error('Cancelled'); }
-      const webSources = adapter.takeWebSearchSources();
-      if (webSources?.length) ctx.retrievedSources.webSearch = webSources as never;
-      ctx.mergeResponseWebSearchItems(adapter.takeWebSearchItems());
-      for (const [id, item] of adapter.getResponseReasoningItems()) ctx.responseReasoningByToolCallId.set(id ?? '__final_assistant__', item);
-    } finally { await guard.cleanup(); }
+      },
+      startStream: abandoned => {
+        const delivery = projectToolDelivery(messages, {
+          sessionId: ctx.sessionId, authority: this.deps.history.evidence,
+          initial: ctx.studyContextResolution, memoryEnabled: ctx.options.memoryEnabled,
+        });
+        return this.deps.stream.call({
+          config: turn.config, messages: delivery.messages,
+          ...(delivery.isCurrent ? { isDeliveryCurrent: delivery.isCurrent } : {}),
+          systemPrompt: turn.systemPrompt, streamEvent, messageId: ctx.assistantMessageId, options: ctx.options,
+          signal: abandoned, hooks, disableTools: true, sources: ctx.retrievedSources,
+        });
+      },
+      // The stream port turns the abandoned signal into requestCancelStream; hooks are revoked here first.
+      cancelUpstream: () => { this.events.unregisterStreamHooksIfOwner(streamEvent, hooks); },
+      flushOnFailure: () => adapter.flushBuffersSilently(),
+      resetForRetry: () => adapter.resetStreamState(),
+      onTransientRetry: (retry, maxRetries, delayMs, error) => {
+        this.log.warn(`[ChatV2::pipeline] Transient LLM error, retry ${retry}/${maxRetries} after ${delayMs}ms: ${errorMessage(error)}`);
+        emitter.emitStreamReconnect(ctx.assistantMessageId, retry, maxRetries);
+      },
+      onOutputSuppressedRetry: () => {
+        this.log.warn(`[ChatV2::pipeline] Stream failed after output; suppressing automatic retry/failover for session=${ctx.sessionId}`);
+      },
+      onRetrySucceeded: retry => {
+        this.log.info(`[ChatV2::pipeline] LLM retry ${retry} succeeded`);
+      },
+    });
+
+    if (outcome.kind === 'cancelled') throw new ChatV2Error('Cancelled');
+    if (outcome.kind === 'error') {
+      const error = outcome.error;
+      if (signal.aborted || (error instanceof ChatV2Error && error.kind === 'Cancelled')) throw new ChatV2Error('Cancelled');
+      const errText = errorMessage(error);
+      const failedUsage = adapter.getApiUsage();
+      if (failedUsage !== null) accumulate(ctx.tokenUsage, failedUsage);
+      this.deps.effects.recordUsage(ctx, failedUsage === null ? null : toWireTokenUsage(failedUsage), false, errText);
+      adapter.onError(errText);
+      this.log.error(`[ChatV2::pipeline] LLM call failed: ${errText}`);
+      if (error instanceof ChatV2Error) throw error;
+      throw new ChatV2Error(errText.toLowerCase().includes('timed out') ? 'Timeout' : 'Llm', errText);
+    }
+
+    const result = outcome.value;
+    this.log.info(`[ChatV2::pipeline] LLM call succeeded, cancelled=${result.cancelled}, content_len=${utf8ByteLength(result.assistantMessage)}`);
+    collectPartialAdapterContent(ctx);
+    if (ctx.finalContent === '' && result.assistantMessage !== '') ctx.finalContent = result.assistantMessage;
+    const usage = getOrEstimateUsage(adapter, messages, adapter.getAccumulatedContent(), turn.systemPrompt, turn.config.model, this.log);
+    accumulate(ctx.tokenUsage, usage);
+    this.log.info(`[ChatV2::pipeline] Token usage for round 0: prompt=${usage.promptTokens}, completion=${usage.completionTokens}, total=${usage.totalTokens}, source=${usage.source}; Accumulated: prompt=${ctx.tokenUsage.promptTokens}, completion=${ctx.tokenUsage.completionTokens}, total=${ctx.tokenUsage.totalTokens}, source=${ctx.tokenUsage.source}`);
+    this.deps.effects.recordUsage(ctx, toWireTokenUsage(usage), true, null);
+    if (result.cancelled) { adapter.finalizeAll(); throw new ChatV2Error('Cancelled'); }
+    const webSources = adapter.takeWebSearchSources();
+    if (webSources?.length) ctx.retrievedSources.webSearch = webSources as never;
+    ctx.mergeResponseWebSearchItems(adapter.takeWebSearchItems());
+    for (const [id, item] of adapter.getResponseReasoningItems()) ctx.responseReasoningByToolCallId.set(id ?? '__final_assistant__', item);
   }
 }

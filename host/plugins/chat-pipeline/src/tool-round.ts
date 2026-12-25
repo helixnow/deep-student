@@ -29,6 +29,7 @@ import { pushToolLimitBlock, type ToolRoundInput, type ToolRoundOutcome, type To
 import {
   applyProgressiveSkillDisclosure, resolveBrowserScreenshotForRound, sleepCancellable,
 } from './turn-kernel.ts';
+import { getSubToolFence } from './tool-pack-executor.ts';
 
 type Log = Pick<Context['logger'], 'info' | 'warn' | 'error' | 'debug'>;
 export function hasInvokeToolInSchemas(schemas: readonly McpToolSchema[] | null | undefined): boolean {
@@ -51,6 +52,8 @@ export interface DispatchToolCall { id: string; name: string; arguments: JsonVal
 export interface ToolContextInit {
   sessionId: string; messageId: string; blockId: string; emitter: ChatV2Emitter; toolCallId: string;
   checkToolBlock?: ExecutionContext['check_tool_block'];
+  /** Revocable write-fence predicate propagated from `ToolPackExecutor` sub-contexts. */
+  isFenced?: () => boolean;
   canvasNoteId: string | null; ragTopK: number | null; ragEnableReranking: boolean | null; variantId: string | null;
   skillStateVersion: number | null; roundId: string | null; executionAllowedTools: string[] | null;
   skillPackageRoots: Record<string, string> | null; questionAuthoringConfig: ApiConfig | null;
@@ -238,8 +241,10 @@ export class ToolRounds implements ToolRoundRunner {
 
   /** tool_loop.rs:79–109: read the CHILD context, never capture the parent's admission or cancellation. */
   private initFromExecutionContext(context: ExecutionContext): ToolContextInit {
+    const fence = getSubToolFence(context);
     return { sessionId: context.session_id, messageId: context.message_id, blockId: context.block_id,
       checkToolBlock: context.check_tool_block,
+      ...(fence === undefined ? {} : { isFenced: () => fence.revoked }),
       emitter: context.emitter as ChatV2Emitter, toolCallId: context.tool_call_id ?? '',
       canvasNoteId: context.canvas_note_id, ragTopK: context.rag_top_k, ragEnableReranking: context.rag_enable_reranking,
       variantId: context.variant_id, skillStateVersion: context.skill_state_version, roundId: context.round_id,

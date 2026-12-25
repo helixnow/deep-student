@@ -34,7 +34,14 @@ export interface ToolPackExecutorOptions {
 
 interface SubTool { name: string; args: unknown; index: number }
 
-interface SubToolFence { revoked: boolean }
+export interface SubToolFence { revoked: boolean }
+
+const subToolFences = new WeakMap<ExecutionContext, SubToolFence>();
+
+/** Returns the revocable fence attached to a `ToolPackExecutor` sub-context, if any. */
+export function getSubToolFence(context: ExecutionContext): SubToolFence | undefined {
+  return subToolFences.get(context);
+}
 
 type ScopedContext = ExecutionContext & { scopedWithCancellationToken?(token: AbortSignal): ExecutionContext };
 
@@ -98,10 +105,13 @@ function createFencedSubContext(parent: ExecutionContext, blockId: string, token
   child.saveToolBlock = function (result, phase) {
     if (!fence.revoked && typeof origSave === 'function') origSave.call(this, result, phase);
   };
-  child.check_tool_block = (db, sessionId, block) => {
-    if (fence.revoked) throw new Error(`ToolPack sub-tool block ${blockId} already finalized`);
-    parentCheck?.(db, sessionId, block);
-  };
+  if (parentCheck !== undefined) {
+    child.check_tool_block = (db, sessionId, block) => {
+      if (fence.revoked) throw new Error(`ToolPack sub-tool block ${blockId} already finalized`);
+      parentCheck(db, sessionId, block);
+    };
+  }
+  subToolFences.set(child, fence);
   return child;
 }
 
@@ -252,6 +262,7 @@ export class ToolPackExecutor implements ToolExecutor {
     const callIdFor = (index: number) => `${ctx.block_id}-tp-${index}`;
     const completed = new Map<number, ToolResultInfo>();
     const fences = new Map<number, SubToolFence>();
+    const finalizedByParent = new Set<number>();
     let notify: () => void = () => {};
     const progress = () => new Promise<void>(resolve => { notify = resolve; });
     let next = progress();
@@ -282,7 +293,10 @@ export class ToolPackExecutor implements ToolExecutor {
         return result;
       } catch (error) {
         const result = failure(callId, blockId, sub.name, sub.args, errorText(error), Date.now() - subStart);
-        if (!fence.revoked) finalizeSynthetic(subCtx, result, false, this.log);
+        if (!fence.revoked) {
+          fence.revoked = true;
+          finalizeSynthetic(createToolPackSubContext(ctx, blockId, token), result, false, this.log);
+        }
         return result;
       } finally {
         semaphore.release();
@@ -291,7 +305,7 @@ export class ToolPackExecutor implements ToolExecutor {
 
     for (const sub of subTools) {
       void runSub(sub).then(result => {
-        if (fences.get(sub.index)?.revoked) return;
+        if (finalizedByParent.has(sub.index)) return;
         completed.set(sub.index, result);
         const wake = notify;
         next = progress();
@@ -335,6 +349,7 @@ export class ToolPackExecutor implements ToolExecutor {
         if (results.has(sub.index)) continue;
         // Synchronously fence the orphaned sub-tool before writing the synthetic block so a
         // late resolution/rejection can neither emit events nor overwrite the persisted block.
+        finalizedByParent.add(sub.index);
         const fence = fences.get(sub.index);
         if (fence !== undefined) fence.revoked = true;
         const result = buildResult(sub);

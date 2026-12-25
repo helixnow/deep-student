@@ -3,11 +3,14 @@
  * + `streaming-adapter-core.ts`), verifying multi-variant drift closure and shared helpers.
  */
 import { describe, expect, it, vi } from 'vitest';
-import type { ChatV2Emitter, SharedContext, TokenUsage, ToolResultInfo, Variant, VariantMeta } from '../../chat/api.ts';
 import {
-  LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, LLM_ERROR_CODE_KEY, type ApiConfig, type LLMManager,
-  type LlmModel2Streaming, type LlmOcrModels, type LlmStreamEvents, type LlmStreamHooks,
-  type StandardModel2Output,
+  ChatV2Error, type ChatV2Emitter, type SharedContext, type TokenUsage, type ToolResultInfo,
+  type Variant, type VariantMeta,
+} from '../../chat/api.ts';
+import {
+  LLM_ERROR_CODE_COMPACTION_REQUIRED, LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, LLM_ERROR_CODE_KEY,
+  type ApiConfig, type LLMManager, type LlmModel2Streaming, type LlmOcrModels,
+  type LlmStreamEvents, type LlmStreamHooks, type StandardModel2Output,
 } from '../../llm/api.ts';
 import type { SendContextRef } from '../../../../contracts/ipc/generated/_shared.ts';
 import { ChatV2StreamingAdapter, type StreamEventSink } from '../src/llm-adapter.ts';
@@ -16,8 +19,14 @@ import { runVariant } from '../src/variant-run-single.ts';
 import type { VariantDependencies, VariantExecution } from '../src/variant-run-ports.ts';
 import type { PersistenceBlock } from '../src/persistence-port.ts';
 import type { LegacyChatMessage } from '../src/microcompact.ts';
-import { resolveVisionQualityForRefs } from '../src/turn-kernel.ts';
-import { resolveVisionQuality } from '../src/tool-loop.ts';
+import {
+  applyProgressiveSkillDisclosure, executeStreamWithRetry, resolveVisionQualityForRefs,
+} from '../src/turn-kernel.ts';
+import { resolveVisionQuality, ToolLoop, type RoundUsageRecord, type ToolLoopDependencies } from '../src/tool-loop.ts';
+import { ToolRounds, type ToolExecutionPorts } from '../src/tool-round.ts';
+import { PlanGateManager } from '../src/authority-mode.ts';
+import { bindStreamingSink } from '../src/stream-sink.ts';
+import { StreamActivity } from '../src/stream-watchdog.ts';
 import { PipelineContext } from '../src/pipeline-context.ts';
 import type { CompactionOutcome } from '../src/compaction-outcome.ts';
 import { zero } from '../src/token-usage.ts';
@@ -36,10 +45,12 @@ function createVariantExecution(variantId = 'var_1', messageId = 'msg_1'): {
   exec: VariantExecution;
   emitted: Array<{ kind: string; type?: string; blockId?: string; payload?: unknown; result?: unknown; variantId?: string | null }>;
   compactionCompleted: Array<[number, number]>;
+  compactionFailed: string[];
 } {
   const controller = new AbortController();
   const emitted: Array<{ kind: string; type?: string; blockId?: string; payload?: unknown; result?: unknown; variantId?: string | null }> = [];
   const compactionCompleted: Array<[number, number]> = [];
+  const compactionFailed: string[] = [];
   let configId: string | null = 'cfg-test';
   let meta: VariantMeta | null = null;
   let status = 'pending';
@@ -89,7 +100,7 @@ function createVariantExecution(variantId = 'var_1', messageId = 'msg_1'): {
     },
     emitSkillInjectionAudit: vi.fn(),
     emitCompactionCompleted: (before: number, after: number) => { compactionCompleted.push([before, after]); },
-    emitCompactionFailed: vi.fn(),
+    emitCompactionFailed: (reason: string) => { compactionFailed.push(reason); },
     registerBlockEventMeta: vi.fn(),
   } as unknown as ChatV2Emitter;
 
@@ -148,7 +159,7 @@ function createVariantExecution(variantId = 'var_1', messageId = 'msg_1'): {
     cancel: () => { status = 'cancelled'; },
     toVariant: (): Variant => ({ id: variantId, modelId: 'model-test', configId: configId ?? '', blockIds: blocks.map(b => b.id), status, error: errorText, createdAt: 0 }),
   };
-  return { exec, emitted, compactionCompleted };
+  return { exec, emitted, compactionCompleted, compactionFailed };
 }
 
 function createVariantHarness(options: {
@@ -158,8 +169,10 @@ function createVariantHarness(options: {
     hooks: LlmStreamHooks,
   ) => Promise<StandardModel2Output>;
   executeToolCalls?: (calls: readonly { id: string; name: string; arguments: unknown }[]) => Promise<ToolResultInfo[]>;
+  compactForRequest?: VariantDependencies['compactForRequest'];
   runOverflowCompaction?: VariantDependencies['runOverflowCompaction'];
   historyRef?: { history: LegacyChatMessage[] };
+  log?: VariantDependencies['log'];
 }) {
   const config = makeConfig();
   const activeHooks = new Map<string, LlmStreamHooks>();
@@ -200,7 +213,7 @@ function createVariantHarness(options: {
     ocr,
     streamEvents,
     model2,
-    log: quietLog,
+    log: options.log ?? quietLog,
     readSetting: () => null,
     owner: {
       getSessionMessageIdsWithConn: () => [],
@@ -235,7 +248,7 @@ function createVariantHarness(options: {
     loadEffectiveSkillState: () => ({
       manualPinnedSkillIds: [], modeRequiredBundleIds: [], agenticSessionSkillIds: [], branchLocalSkillIds: [], version: 0,
     }),
-    compactForRequest: async () => false,
+    compactForRequest: options.compactForRequest ?? (async () => false),
     ...(options.runOverflowCompaction === undefined ? {} : { runOverflowCompaction: options.runOverflowCompaction }),
     buildRetrievalPageImageInjection: async () => null,
     incrementResourceRefsWithinSave: () => {},
@@ -466,5 +479,364 @@ describe('unified streaming core & turn-kernel parity', () => {
     expect(repeatOverflow).toHaveBeenCalledTimes(1);
     expect(onceHarness.requests).toHaveLength(2);
     expect(second.exec.status()).toBe('error');
+  });
+
+  it('preserves cumulativeAudit.skillStateVersion on single-variant load_skills when options.skillStateVersion is null/undefined', async () => {
+    // Direct kernel contract: syncAuditSkillStateVersion defaults to false (single-variant) and opts in when true (multi-variant).
+    const singleAudit = { injectedSkillIds: [] as string[], droppedSkillIds: [] as string[], missingSkillIds: [] as string[], estimatedTokens: 0, skillStateVersion: 7 };
+    const singleInjected = new Set<string>();
+    const loadResult: ToolResultInfo = {
+      toolCallId: 'call_load_1', blockId: 'blk_load_1', toolName: 'builtin-load_skills',
+      input: { skill_ids: ['skill.alpha'] },
+      output: { result: { loaded_skill_ids: ['skill.alpha'] } },
+      success: true, durationMs: 5,
+    };
+    const singleBatches = applyProgressiveSkillDisclosure({
+      results: [loadResult],
+      options: { skillStateVersion: null, skillContents: { 'skill.alpha': '# Alpha\nInstructions' } },
+      tailProxy: false, toolContracts: undefined, injectedSkillIds: singleInjected,
+      cumulativeAudit: singleAudit, log: quietLog, logTag: 'ChatV2::pipeline',
+      advanceSkillStateVersion: () => 0,
+      recordAnchors: true,
+    });
+    expect(singleBatches).toHaveLength(1);
+    expect(singleAudit.injectedSkillIds).toEqual(['skill.alpha']);
+    expect(singleAudit.skillStateVersion).toBe(7);
+
+    // Multi-variant opt-in updates skillStateVersion when branch state advances.
+    const variantAudit = { injectedSkillIds: [] as string[], droppedSkillIds: [] as string[], missingSkillIds: [] as string[], estimatedTokens: 0, skillStateVersion: 7 };
+    applyProgressiveSkillDisclosure({
+      results: [loadResult],
+      options: { skillStateVersion: 8, skillContents: { 'skill.alpha': '# Alpha\nInstructions' } },
+      tailProxy: false, toolContracts: undefined, injectedSkillIds: new Set<string>(),
+      cumulativeAudit: variantAudit, log: quietLog, logTag: 'ChatV2::VariantPipeline',
+      syncAuditSkillStateVersion: true,
+      advanceSkillStateVersion: () => 8,
+    });
+    expect(variantAudit.skillStateVersion).toBe(8);
+
+    // Full ToolRounds.run single-variant integration with undefined options.skillStateVersion.
+    const ports: ToolExecutionPorts = {
+      concurrencyClass: () => 'read_only',
+      execute: async (call, init) => ({
+        toolCallId: call.id, blockId: init.blockId, toolName: call.name, input: call.arguments,
+        output: { result: { loaded_skill_ids: ['skill.beta'] } }, success: true, durationMs: 3,
+      }),
+      vfsFileExists: () => null,
+      persistTodoList: () => {},
+      gate: {
+        killSwitchError: () => null, executionPolicyAllows: () => true,
+        trustedAutomationError: () => null, trustedAutomationPreauthorized: () => false,
+        isLocalShell: () => false, isExternalMcp: () => false, immutableGuard: () => null,
+        shellCommandDecision: () => null,
+        resolveLocalShellApprovalArguments: () => ({ ok: true, value: null }),
+        runtimeRootBinding: () => null, runtimeScopeKey: name => name,
+        baseSensitivity: () => 'low', effectiveSensitivity: base => base,
+        authorityState: () => ({ authorityMode: 'craft', permissionPreset: 'full_access', plan: null }),
+        consumePlanBinding: () => true,
+        newPendingPlan: () => ({ planId: 'p', markApproved() {} }), setPlanState: () => {},
+        isPrivilegeEscalation: () => false, neverRememberApproval: () => false,
+        redactForDisplay: (_name, args) => args, runtimeApprovalScope: () => null,
+        approvalManager: null, planGates: new PlanGateManager(),
+      },
+      resolveToolAuthoringConfig: async () => null,
+      finalizeTaskCompletion: () => {},
+      onTaskFinalized: () => {},
+      saveIntermediateResultsWithRetry: async () => false,
+      buildRetrievalPageImageInjection: () => null,
+      resolveActiveApiConfig: async () => null,
+      log: quietLog,
+    };
+    const rounds = new ToolRounds(ports);
+    const ctx = new PipelineContext({
+      sessionId: 'sess_skill_ver',
+      content: 'use skill',
+      options: { skillContents: { 'skill.beta': '# Beta\nBody' } },
+    });
+    const emitter = {
+      emitStart: () => {}, emitStartWithMeta: () => {}, emitChunk: () => {}, emitChunkWithMeta: () => {},
+      emitEnd: () => {}, emitEndWithMeta: () => {}, emitError: () => {}, emitErrorWithMeta: () => {},
+      emitToolCallPreparingStart: () => {}, emitToolCallPreparingWithMeta: () => {},
+      registerBlockEventMeta: () => {},
+    } as unknown as ChatV2Emitter;
+    const adapter = new ChatV2StreamingAdapter(bindStreamingSink(emitter), ctx.assistantMessageId, { enableThinking: false });
+    const roundState = {
+      injectedSkillIds: new Set<string>(),
+      inLoopSkillBatches: [] as [string, string | null, LegacyChatMessage[]][],
+      retrievalPageImageBatches: [] as [string, LegacyChatMessage][],
+      retrievalPageImageBudget: null,
+      cumulativeSkillAudit: {
+        injectedSkillIds: [] as string[], droppedSkillIds: [] as string[], missingSkillIds: [] as string[],
+        estimatedTokens: 0, skillStateVersion: 9,
+      },
+      previousEmptyRequiredTools: new Set<string>(),
+    };
+    const outcome = await rounds.run({
+      ctx, emitter, adapter,
+      toolCalls: [{ id: 'call_load_beta', name: 'builtin-load_skills', arguments: { skill_ids: ['skill.beta'] } }],
+      recursionDepth: 0, frozenToolSchemas: new Map(), mcpToolNameMapping: new Map(),
+      state: roundState, injectWorkspaceMessages: () => {},
+    });
+    expect(outcome).toBe('continue');
+    expect(roundState.cumulativeSkillAudit.injectedSkillIds).toEqual(['skill.beta']);
+    expect(roundState.cumulativeSkillAudit.skillStateVersion).toBe(9);
+  });
+
+  it.each(['desktop_stopped', 'desktop_revoked'] as const)(
+    'retains usage, records cancelled round, and closes blocks on non-takeover desktop.signal (%s)',
+    async reason => {
+      const desktopController = new AbortController();
+      const outerController = new AbortController();
+      const activeHooks = new Map<string, LlmStreamHooks>();
+      const usageRecords: RoundUsageRecord[] = [];
+      const emitted: Array<{ kind: string; type: string; blockId: string }> = [];
+
+      const emitter = {
+        sessionId: () => 'sess_desktop',
+        tryWindow: () => ({ window: 'main', webview: 'main' }),
+        emitStart: (type: string, _msgId: string, blockId: string) => { emitted.push({ kind: 'start', type, blockId }); },
+        emitStartWithMeta: (type: string, _msgId: string, blockId: string) => { emitted.push({ kind: 'start', type, blockId }); },
+        emitChunk: () => {},
+        emitChunkWithMeta: () => {},
+        emitEnd: (type: string, blockId: string) => { emitted.push({ kind: 'end', type, blockId }); },
+        emitEndWithMeta: (type: string, blockId: string) => { emitted.push({ kind: 'end', type, blockId }); },
+        emitError: (type: string, blockId: string) => { emitted.push({ kind: 'error', type, blockId }); },
+        emitErrorWithMeta: (type: string, blockId: string) => { emitted.push({ kind: 'error', type, blockId }); },
+        emitToolCallPreparingStart: (_msgId: string, _callId: string, _name: string, blockId: string) => {
+          emitted.push({ kind: 'start', type: 'tool_call_preparing', blockId });
+        },
+        emitToolCallPreparingWithMeta: (_msgId: string, _callId: string, _name: string, blockId: string) => {
+          emitted.push({ kind: 'start', type: 'tool_call_preparing', blockId });
+        },
+        emitSkillInjectionAudit: () => {},
+        emitStreamReconnect: () => {},
+        emitCompactionCompleted: () => {},
+        emitCompactionFailed: () => {},
+        registerBlockEventMeta: () => {},
+      } as unknown as ChatV2Emitter;
+
+      const desktopConfig = {
+        ...makeConfig('cfg-desktop', 'vision-model'),
+        isMultimodal: true,
+        supportsTools: true,
+      } as ApiConfig;
+
+      const streamEvents: LlmStreamEvents = {
+        registerStreamHooks: (event: string, hooks: LlmStreamHooks) => { activeHooks.set(event, hooks); },
+        unregisterStreamHooksIfOwner: (event: string, hooks: LlmStreamHooks) => {
+          if (activeHooks.get(event) === hooks) activeHooks.delete(event);
+        },
+      } as unknown as LlmStreamEvents;
+
+      let settleStream: (() => void) | null = null;
+      const llm = {
+        selectModelFor: async () => [desktopConfig, null],
+        requestCancelStream: async () => { settleStream?.(); },
+        clearCancelArtifacts: async () => {},
+      } as unknown as LLMManager;
+
+      const model2: LlmModel2Streaming = {
+        callUnifiedModel2Stream: async req => {
+          const hooks = activeHooks.get(req.streamEvent)!;
+          hooks.onContentChunk?.('partial desktop text');
+          hooks.onToolCallStart?.('call_prep_1', 'builtin-note_read');
+          hooks.onUsage?.({ prompt_tokens: 120, completion_tokens: 30 });
+          return new Promise<StandardModel2Output>(resolve => {
+            settleStream = () => resolve({ cancelled: true, assistant_message: '' } as StandardModel2Output);
+            desktopController.abort(reason);
+          });
+        },
+        callUnifiedModel2StreamWithConfig: async (_cfg, _retries, req) => model2.callUnifiedModel2Stream(req),
+      };
+
+      const deps: ToolLoopDependencies = {
+        llm,
+        streamEvents,
+        model2,
+        log: quietLog,
+        readSetting: () => null,
+        toolFace: { load: () => ({ generation: 0, order: [], schemaDigest: null }), storeOrder: () => {} },
+        loadEffectiveSkillState: () => ({
+          manualPinnedSkillIds: [], modeRequiredBundleIds: [], agenticSessionSkillIds: [], branchLocalSkillIds: [], version: 0,
+        }),
+        recordUsage: record => { usageRecords.push(record); },
+        streamSinkFor: () => ({ emit: () => {} }),
+        window: { window: 'main', webview: 'main' },
+        reloadHistoryAndRecompile: async () => {},
+        runCompaction: async () => ({ kind: 'skipped', reason: 'notTriggered' }),
+        compactForRequest: async () => false,
+        runOverflowCompaction: async () => ({ kind: 'skipped', reason: 'notTriggered' }),
+        toolRounds: {
+          run: async () => 'return',
+          advertisement: {
+            injectSchemaTools: () => 0,
+            advertises: () => true,
+            desktop: {
+              waitForReturn: () => null,
+              offer: () => ({ signal: desktopController.signal, schemas: [], observations: [], handoff: null }),
+              endTurn: vi.fn(),
+            } as unknown as NonNullable<NonNullable<ToolLoopDependencies['toolRounds']>['advertisement']>['desktop'],
+          },
+        },
+        workspace: null,
+      };
+
+      const ctx = new PipelineContext({
+        sessionId: 'sess_desktop',
+        content: 'help me with desktop',
+        options: { modelId: 'cfg-desktop', enableThinking: false, memoryEnabled: false },
+      });
+      ctx.setCancellationToken(outerController.signal);
+      ctx.compiledCurrentUserMessage = {
+        role: 'user', content: 'help me with desktop', timestamp: '2026-01-01T00:00:00Z',
+        thinking_content: null, thought_signature: null, rag_sources: null, memory_sources: null,
+        graph_sources: null, web_search_sources: null, image_paths: null, image_base64: null,
+        doc_attachments: null, multimodal_content: null, tool_call: null, tool_result: null,
+        overrides: null, relations: null, persistent_stable_id: null, metadata: null,
+      };
+      ctx.pendingReasoningForApi = 'previous reasoning';
+
+      const loop = new ToolLoop(deps);
+      let caught: unknown;
+      try {
+        await loop.executeWithTools(ctx, emitter, 'system prompt', 0);
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(ChatV2Error);
+      expect((caught as ChatV2Error).kind).toBe('Cancelled');
+      expect(ctx.tokenUsage).toMatchObject({ promptTokens: 120, completionTokens: 30, totalTokens: 150 });
+      expect(usageRecords).toHaveLength(1);
+      expect(usageRecords[0]).toMatchObject({
+        success: false, promptTokens: 120, completionTokens: 30,
+        errorMessage: `cancelled by user (original error: ${reason})`,
+      });
+      expect(ctx.finalContent).toBe('partial desktop text');
+      expect(ctx.interleavedBlocks.some(b => b.type === 'content' && b.content === 'partial desktop text')).toBe(true);
+      expect(ctx.pendingReasoningForApi).toBeNull();
+
+      // Both the open content block and open tool_call_preparing block must be closed cleanly.
+      expect(emitted.some(e => e.kind === 'end' && e.type === 'content')).toBe(true);
+      expect(emitted.some(e => e.kind === 'end' && e.type === 'tool_call_preparing')).toBe(true);
+    },
+  );
+
+  it('cancels cleanly when a variant is aborted during runOverflowCompaction or compactForRequest', async () => {
+    const makeOverflowError = () => Object.assign(new Error('Context window exceeded'), {
+      details: { [LLM_ERROR_CODE_KEY]: LLM_ERROR_CODE_CONTEXT_WINDOW_EXCEEDED, budget: { stage: 'input_guard' } },
+    });
+    const makeCompactionRequiredError = () => Object.assign(new Error('Compaction required'), {
+      details: { [LLM_ERROR_CODE_KEY]: LLM_ERROR_CODE_COMPACTION_REQUIRED },
+    });
+
+    // Case 1: variant cancelled while runOverflowCompaction awaits and rejects.
+    const warnCalls: string[] = [];
+    const trackedLog = { ...quietLog, warn: (msg: string) => { warnCalls.push(msg); } };
+    const rejectedCase = createVariantExecution('var_cancel_overflow_reject');
+    const rejectedHarness = createVariantHarness({
+      log: trackedLog,
+      runOverflowCompaction: async () => {
+        rejectedCase.exec.cancelController().abort();
+        throw new Error('compaction interrupted');
+      },
+      onStream: async () => { throw makeOverflowError(); },
+    });
+    await runVariant(
+      rejectedHarness.deps, rejectedCase.exec, 'cfg-test', null, { enableThinking: false, memoryEnabled: false },
+      'Current prompt', 'sess_1', {} as SharedContext, [], { generation: 0, order: [], schemaDigest: null }, null, false,
+    );
+    expect(rejectedCase.exec.status()).toBe('cancelled');
+    expect(rejectedCase.exec.error()).toBeNull();
+    expect(rejectedCase.compactionFailed).toEqual([]);
+    expect(rejectedCase.compactionCompleted).toEqual([]);
+    expect(warnCalls.some(m => m.includes('overflow recovery failed'))).toBe(false);
+
+    // Case 2: variant cancelled while runOverflowCompaction awaits and resolves with compacted outcome.
+    const resolvedCase = createVariantExecution('var_cancel_overflow_resolve');
+    const resolvedHarness = createVariantHarness({
+      runOverflowCompaction: async () => {
+        resolvedCase.exec.cancelController().abort();
+        return { kind: 'compacted', tokensBefore: 80_000, tokensAfter: 10_000 };
+      },
+      onStream: async () => { throw makeOverflowError(); },
+    });
+    await runVariant(
+      resolvedHarness.deps, resolvedCase.exec, 'cfg-test', null, { enableThinking: false, memoryEnabled: false },
+      'Current prompt', 'sess_1', {} as SharedContext, [], { generation: 0, order: [], schemaDigest: null }, null, false,
+    );
+    expect(resolvedCase.exec.status()).toBe('cancelled');
+    expect(resolvedCase.exec.error()).toBeNull();
+    expect(resolvedCase.compactionFailed).toEqual([]);
+    expect(resolvedCase.compactionCompleted).toEqual([]);
+    expect(resolvedHarness.requests).toHaveLength(1);
+
+    // Case 3: variant cancelled while compactForRequest awaits.
+    const compactCase = createVariantExecution('var_cancel_compact_req');
+    const compactHarness = createVariantHarness({
+      compactForRequest: async () => {
+        compactCase.exec.cancelController().abort();
+        return false;
+      },
+      onStream: async () => { throw makeCompactionRequiredError(); },
+    });
+    await runVariant(
+      compactHarness.deps, compactCase.exec, 'cfg-test', null, { enableThinking: false, memoryEnabled: false },
+      'Current prompt', 'sess_1', {} as SharedContext, [], { generation: 0, order: [], schemaDigest: null }, null, false,
+    );
+    expect(compactCase.exec.status()).toBe('cancelled');
+    expect(compactCase.exec.error()).toBeNull();
+    expect(compactHarness.requests).toHaveLength(1);
+  });
+
+  it('returns cancelled from executeStreamWithRetry when aborted during retry backoff sleep or before retry check', async () => {
+    vi.useFakeTimers();
+    try {
+      const streamEvents: LlmStreamEvents = {
+        registerStreamHooks: () => {},
+        unregisterStreamHooksIfOwner: () => {},
+      } as unknown as LlmStreamEvents;
+      const llm = {
+        requestCancelStream: async () => {},
+        clearCancelArtifacts: async () => {},
+      } as unknown as LLMManager;
+
+      // Case 1: aborted while sleeping before retry 1.
+      const cancelDuringBackoff = new AbortController();
+      const startDuringBackoff = vi.fn(async () => { throw new Error('upstream failed with status: 503'); });
+      const checkOuter = vi.fn();
+      const promise = executeStreamWithRetry({
+        streamEvents, llm, streamEvent: 'evt_backoff', hooks: {}, activity: new StreamActivity(),
+        cancellation: cancelDuringBackoff.signal,
+        idleConfig: { idleMs: 60_000, firstTokenMs: 60_000, cancelOnIdle: true },
+        hasOutput: () => false, hasPartialText: () => false,
+        beforeAttempt: () => {}, startStream: startDuringBackoff, resetForRetry: () => {},
+        checkOuterCancelled: checkOuter,
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      cancelDuringBackoff.abort();
+      const outcome = await promise;
+      expect(outcome.kind).toBe('cancelled');
+      expect(startDuringBackoff).toHaveBeenCalledTimes(1);
+      expect(checkOuter).toHaveBeenCalled();
+
+      // Case 2: cancellation already aborted before entering retry check.
+      const cancelBeforeRetry = new AbortController();
+      const startBeforeRetry = vi.fn(async () => {
+        cancelBeforeRetry.abort();
+        throw new Error('upstream failed with status: 503');
+      });
+      const preOutcome = await executeStreamWithRetry({
+        streamEvents, llm, streamEvent: 'evt_pre', hooks: {}, activity: new StreamActivity(),
+        cancellation: cancelBeforeRetry.signal,
+        idleConfig: { idleMs: 60_000, firstTokenMs: 60_000, cancelOnIdle: true },
+        hasOutput: () => false, hasPartialText: () => false,
+        beforeAttempt: () => {}, startStream: startBeforeRetry, resetForRetry: () => {},
+      });
+      expect(preOutcome.kind).toBe('cancelled');
+      expect(startBeforeRetry).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
