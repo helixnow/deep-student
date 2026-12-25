@@ -99,6 +99,7 @@ export default definePlugin({
       workspacesDir: path.join(ctx.storage.locations.activeDir, 'workspaces'),
       io: {
         open: (dbPath, mustExist) => ctx.storage.openFile(dbPath, { profile: 'workspace', mustExist }),
+        openReadOnly: dbPath => ctx.storage.openFile(dbPath, { profile: { readonly: true }, mustExist: true }),
         close: db => ctx.storage.close(db as DatabaseHandle),
       },
       chatV2Db: ctx.storage.database('chat_v2'),
