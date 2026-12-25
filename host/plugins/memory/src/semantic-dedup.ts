@@ -3,7 +3,7 @@
  * (LLM response parsing, merge guards, tag counters, prompt builder) and the throttled pass
  * `spawn_post_write_maintenance` runs (backlog review, routine sample, merge, audit).
  */
-import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type {
   AutoExtractFrequency, EvolutionTuning, MemoryConfigOutput, MemoryDecisionCompletion, MemoryListItem,
@@ -177,7 +177,7 @@ export interface SemanticDedupHost {
 
 /** The `MemoryServiceImpl` surface the pass runs on. */
 export interface SemanticDedupService {
-  readonly db: DatabaseHandle;
+  readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
   readonly config?: { get(key: string): string | null; set(key: string, value: string): void };
   readonly namespaceKey?: string;

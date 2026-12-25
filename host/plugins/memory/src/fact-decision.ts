@@ -1,4 +1,5 @@
 /** R5-M1: Rust MemoryService::write_smart_with_source, service.rs:1968-2175. */
+import type { TransactionScope } from '../../../platform/storage/api.ts';
 import type { MemoryDecisionCompletion, MemorySearchResult, SmartWriteOutput } from '../api.ts';
 import { countActiveMemories, countIndexedMemoryUnits } from '../repository/dedup-readiness.ts';
 import { editFactLine } from './fact-revision.ts';
@@ -11,6 +12,7 @@ import { f32 } from './f32.ts';
 export type SmartWriteSource = 'handler' | 'tool_call' | 'auto_extract';
 export interface FactDecisionHost extends WriteStoreHost {
   readonly decisionBreaker: FactDecisionBreaker;
+  withTransaction(tx: TransactionScope): FactDecisionHost;
   searchForDedup(content: string): Promise<MemorySearchResult[]>;
   memoryDecisionCompletion(): MemoryDecisionCompletion;
   debug(message: string): void;

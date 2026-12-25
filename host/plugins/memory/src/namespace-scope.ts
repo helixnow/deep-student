@@ -330,7 +330,7 @@ export function resolveMemoryNamespaceReadOnly(params: {
  */
 export function provisionWriteNamespaceRoot(params: {
   deps: MemoryVfsDependencies;
-  db: DatabaseHandle;
+  db: SqlExecutor;
   vfsDatabase: DatabaseHandle;
   inOuterTransaction: boolean;
   getOrCreateGlobalRoot: (conn?: SqlExecutor) => string;

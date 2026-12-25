@@ -282,7 +282,7 @@ export class StudyEvidence implements ToolExecutor {
     const chat = this.host.get('chatSession')!.database.getConnSafe();
     const before = changeStamp(this.root.db), context = changeStamp(chat);
     this.verify(a,this.root.db,parents,{exclude:next.id});
-    commitClaim(this.root.db,next,parents,a.session,message,tx=>{
+    commitClaim(this.root.vfsDatabase,next,parents,a.session,message,tx=>{
       const live = this.access(a.session,a.initial,a.allowedVfs);
       requireValue(live.key === a.key && live.epoch === a.epoch);
       requireValue(changeStamp(tx) === before && changeStamp(chat) === context);

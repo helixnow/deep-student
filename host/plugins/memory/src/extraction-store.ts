@@ -3,7 +3,7 @@
  * The service keeps the public facade; this store owns the prompt → parse → store pipelines.
  */
 import { bm25Scores, tokenize } from '../../vfs-index/api.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor, TransactionScope } from '../../../platform/storage/api.ts';
 import type {
   ExtractionResult, FlushApplyOptions, FlushApplyResult, FlushExtraction, FlushFactOutcome,
   FlushReport, MemoryDecisionCompletion, MemoryExtractionProvenance, MemoryOperationScope,
@@ -35,9 +35,11 @@ import { containsSensitivePattern } from './json.ts';
 import { CONTENT_LIMITS, codepointLength, errorText, isReservedSystemName } from './memory-utils.ts';
 
 export interface ExtractionStoreHost {
-  readonly db: DatabaseHandle;
+  readonly db: SqlExecutor;
+  readonly vfsDatabase: DatabaseHandle;
   readonly activeScope?: MemoryOperationScope | null;
   scoped(scope: MemoryOperationScope | null | undefined): ExtractionStoreHost;
+  withTransaction?(tx: TransactionScope): ExtractionStoreHost;
   provenanceTags(): string[];
   activeWriteRootId(): string | null;
   rootId?(): string;
@@ -49,7 +51,6 @@ export interface ExtractionStoreHost {
   extractionTargets?(): Array<{ title: string; folder: string | null; sameSession?: boolean; read?: () => string }>;
   captureExtractionEpoch?(): (folder: string | null, title: string) => boolean;
   captureFactFence?(folder: string | null, title: string): string;
-  withDbOverride?<T>(db: DatabaseHandle, fn: () => T): T;
   memoryDecisionCompletion(): MemoryDecisionCompletion;
   writeSmart(folderPath: string | null | undefined, title: string, content: string,
     memoryType: MemoryType, purpose: MemoryPurpose | null, idempotencyKey: string | null | undefined,
@@ -196,14 +197,34 @@ type ExtractionLane = {
   current(): boolean;
 };
 
+export interface ExtractionQueueState {
+  readonly writeRoots: Map<string, ExtractionLane>;
+  readonly pending: Set<ExtractionLane>;
+}
+
+export function createExtractionQueueState(): ExtractionQueueState {
+  return {
+    writeRoots: new Map(),
+    pending: new Set(),
+  };
+}
+
 export class MemoryExtractionStore {
   private readonly host: ExtractionStoreHost;
   private readonly writeRoots: Map<string, ExtractionLane>;
   private readonly pending: Set<ExtractionLane>;
-  constructor(host: ExtractionStoreHost, owner?: MemoryExtractionStore) {
+  constructor(host: ExtractionStoreHost, ownerOrState?: MemoryExtractionStore | ExtractionQueueState) {
     this.host = host;
-    this.writeRoots = owner?.writeRoots ?? new Map();
-    this.pending = owner?.pending ?? new Set();
+    if (ownerOrState instanceof MemoryExtractionStore) {
+      this.writeRoots = ownerOrState.writeRoots;
+      this.pending = ownerOrState.pending;
+    } else if (ownerOrState !== undefined) {
+      this.writeRoots = ownerOrState.writeRoots;
+      this.pending = ownerOrState.pending;
+    } else {
+      this.writeRoots = new Map();
+      this.pending = new Set();
+    }
   }
 
   // Snapshot individual writes, not just the latest write-root tail: a queued
@@ -525,7 +546,7 @@ export class MemoryExtractionStore {
     // Fail closed if the receipt store is unavailable. Unkeyed callers preserve
     // their previous best-effort contract and never share a synthetic key.
     const allowed = () => !signal?.aborted && !host.isPrivacyMode?.() && host.getAutoExtractFrequency?.() !== 'off';
-    const turn = acquireExtractionTurn(host.db, provenance, userContent, assistantContent, !source || !allowed());
+    const turn = acquireExtractionTurn(host.vfsDatabase, provenance, userContent, assistantContent, !source || !allowed());
     if (!source || turn === undefined) return 0;
     const referenceDate = turn ? localDate(new Date(turn.createdAt)) : localDate();
     // Bind the receipt before waiting so concurrent redelivery/withdrawal
@@ -535,7 +556,7 @@ export class MemoryExtractionStore {
     let release!: () => void;
     const authority = () => host.captureAuthority?.() ?? '';
     const checkpoint = (plan: ExtractionPlan) => {
-      if (turn) host.db.transaction(tx => checkpointTurn(tx, turn, plan), { behavior: 'immediate' });
+      if (turn) host.vfsDatabase.transaction(tx => checkpointTurn(tx, turn, plan), { behavior: 'immediate' });
     };
     try {
       if (!allowed()) return 0;
@@ -545,7 +566,7 @@ export class MemoryExtractionStore {
       root = turn ? host.activeWriteRootId() : null;
       const previous = root ? this.writeRoots.get(root) : undefined;
       const queuedAuthority = turn?.authority ?? authority();
-      if (turn && !turn.plan) bindExtractionAuthority(host.db, turn, queuedAuthority);
+      if (turn && !turn.plan) bindExtractionAuthority(host.vfsDatabase, turn, queuedAuthority);
       if (root && turn) {
         lane = {
           tail: new Promise<void>(resolve => { release = resolve; }),
@@ -619,14 +640,13 @@ export class MemoryExtractionStore {
         if (!current()) { cancel(); checkpoint(plan); break; }
         const remaining = plan.activities.slice();
         remaining.splice(remaining.indexOf(entry), 1);
-        const append = () => host.appendDailyLog(plan.date, entry, undefined, provTags);
         try {
-          const outcome = turn ? host.db.transaction(tx => {
-            const result = host.withDbOverride
-              ? host.withDbOverride(tx as unknown as DatabaseHandle, append) : append();
+          const outcome = turn ? host.vfsDatabase.transaction(tx => {
+            const txHost = host.withTransaction ? host.withTransaction(tx) : host;
+            const result = txHost.appendDailyLog(plan.date, entry, undefined, provTags);
             checkpointTurn(tx, turn, { ...plan, activities: remaining });
             return result;
-          }, { behavior: 'immediate' }) : append();
+          }, { behavior: 'immediate' }) : host.appendDailyLog(plan.date, entry, undefined, provTags);
           plan.activities = remaining;
           if (outcome.appended) appended++;
         } catch (error) {
