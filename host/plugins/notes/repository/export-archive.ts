@@ -1,6 +1,6 @@
 // notes_exporter.rs: SQL snapshot & export orchestration for schema 3 ZIPs
 // (Markdown + lossless documents). Pure Markdown rendering, folder tree math,
-// and local-runtime ZIP I/O live in `../src/archive/`.
+// and local-runtime ZIP I/O live in `./archive/`.
 import type JSZip from 'jszip';
 import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
 import { utf8Encode } from '../../../platform/crypto/encoding.ts';
@@ -20,8 +20,8 @@ import {
   resolveVfsBlobOnDisk,
   verifyExportAttachmentsExist,
   writeExportZipFile,
-} from '../src/archive/archive-io.ts';
-import { buildFolderPathsFlat } from '../src/archive/folder-preferences.ts';
+} from './archive/archive-io.ts';
+import { buildFolderPathsFlat } from './archive/folder-preferences.ts';
 import {
   buildExportReadme,
   buildMarkdownPath,
@@ -29,7 +29,7 @@ import {
   MAX_VFS_EXPORT_IMAGE_BYTES,
   plainMarkdown,
   renderMarkdownNote,
-} from '../src/archive/markdown-export.ts';
+} from './archive/markdown-export.ts';
 import { vfsErrorDisplay } from './errors.ts';
 import {
   collectArchiveReferencedAssets,
@@ -59,7 +59,7 @@ import { noteResourceRepos } from './resource-deps.ts';
 import { extractAssetRefs, noteRevisionRepository } from './revisions.ts';
 
 // Re-export so `repository/exporter.ts` preserves its full public surface while
-// keeping `repository/export-common.ts` free of `../src/` reverse imports.
+// keeping `repository/export-common.ts` free of Markdown parser dependencies.
 export { plainMarkdown };
 
 interface VfsFolderSnapshot {

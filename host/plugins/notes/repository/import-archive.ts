@@ -1,7 +1,7 @@
 // notes_exporter.rs: SQL persistence and SAVEPOINT orchestration for schema 3
 // document archives and schema 2 / external Markdown ZIP imports. Pure ZIP bomb
 // validation, Markdown frontmatter/wikilink/asset rewriting, and disk I/O live
-// in `../src/archive/`.
+// in `./archive/`.
 const randomUUID = () => globalThis.crypto.randomUUID();
 import type { NoteFormat, NoteRevision } from '../../../../contracts/ipc/generated/L10-notes.ts';
 import type { SettingsStore } from '../../../platform/settings/api.ts';
@@ -16,7 +16,7 @@ import {
   fileExistsOnDisk,
   openImportZip,
   writeEntryToDisk,
-} from '../src/archive/archive-io.ts';
+} from './archive/archive-io.ts';
 import {
   buildExternalAssetIndex,
   extractMarkdownFolderHints,
@@ -25,12 +25,12 @@ import {
   rewriteExternalMarkdownAssets,
   shouldReportProgress,
   validateDocumentArchivePayload,
-} from '../src/archive/asset-rewrite.ts';
+} from './archive/asset-rewrite.ts';
 import {
   extractLegacyPreferenceFolderHints,
   mergeFolderPref,
   remapPreferenceIds,
-} from '../src/archive/folder-preferences.ts';
+} from './archive/folder-preferences.ts';
 import {
   deriveArchiveEntryFolderPath,
   isImportableMarkdownEntry,
@@ -38,7 +38,7 @@ import {
   parseMarkdownExport,
   resolveImportedMarkdownTitleAndBody,
   type ParsedMarkdown,
-} from '../src/archive/markdown-import.ts';
+} from './archive/markdown-import.ts';
 import {
   AttachmentBudget,
   DEFAULT_ATTACHMENT_LIMITS,
@@ -47,7 +47,7 @@ import {
   TextInflationBudget,
   type ArchiveEntry,
   type AttachmentLimits,
-} from '../src/archive/zip-security.ts';
+} from './archive/zip-security.ts';
 import {
   collectArchiveReferencedAssets,
   filesystem,
