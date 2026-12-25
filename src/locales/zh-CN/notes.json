@@ -417,6 +417,7 @@
     "pinned": "已保留",
     "loading": "正在读取历史…",
     "load_more": "加载更早版本",
+    "refresh_first_page": "从第一页刷新",
     "loading_version": "正在读取版本…",
     "tags": "标签：{{tags}}",
     "tag_separator": "、",

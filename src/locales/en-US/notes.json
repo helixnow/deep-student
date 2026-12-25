@@ -417,6 +417,7 @@
     "pinned": "Retained",
     "loading": "Loading history…",
     "load_more": "Load earlier versions",
+    "refresh_first_page": "Refresh from first page",
     "loading_version": "Loading version…",
     "tags": "Tags: {{tags}}",
     "tag_separator": ", ",

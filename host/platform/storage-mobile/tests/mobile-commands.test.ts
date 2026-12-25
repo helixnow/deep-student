@@ -36,7 +36,7 @@ function loadCoreMigrations(): Record<CoordinatedDatabaseName, Record<string, st
   return out;
 }
 
-function createBetterSqliteRuntime(tempDir: string): SqliteRuntime {
+function createBetterSqliteRuntime(tempDir: string): SqliteRuntime & Required<Pick<SqliteRuntime, 'importDb'>> {
   const pathMap = new Map<string, string>();
   let nextPtr = 1;
   const dbMap = new Map<number, { raw: Database.Database; lastRowId: number }>();
@@ -382,6 +382,7 @@ describe('storage-mobile commands', () => {
 
       // 1. MobileStorageService.rehearseRestoreMigration passes on all 4 valid Desktop-originated DBs
       //    and rejects a drifted schema with a clear schema mismatch error.
+      const openMemorySpy = vi.spyOn(runtime, 'openMemory');
       for (const id of coreIds) {
         const scratchPath = `/deep-student/backup-validation-${id === 'vfs' ? '1111' : id === 'llm_usage' ? '2222' : id === 'chat_v2' ? '3333' : '4444'}.db`;
         await runtime.importDb(scratchPath, new Uint8Array(readFileSync(desktopPaths[id])));
@@ -389,26 +390,52 @@ describe('storage-mobile commands', () => {
         runtime.unlink(scratchPath);
       }
 
-      // Drifted Desktop DB: drop an expected column/table while leaving __governance_schema_fingerprints intact
+      // Drifted Desktop DB: drop an expected table while leaving __governance_schema_fingerprints intact
+      const driftedVfsBytes = (() => {
+        const driftedFile = join(tmpDir, 'vfs-drifted.db');
+        writeFileSync(driftedFile, readFileSync(desktopPaths.vfs));
+        const driftedConn = new Database(driftedFile);
+        try {
+          driftedConn.exec('DROP TABLE sprint_operations');
+        } finally {
+          driftedConn.close();
+        }
+        return new Uint8Array(readFileSync(driftedFile));
+      })();
       const driftedScratch = '/deep-student/backup-validation-deadbeef.db';
-      await runtime.importDb(driftedScratch, new Uint8Array(readFileSync(desktopPaths.vfs)));
-      const driftedConn = new Database(join(mobileDir, readdirSync(mobileDir).find(f => f.includes('deadbeef'))!));
-      try {
-        driftedConn.exec('DROP TABLE sprint_operations');
-      } finally {
-        driftedConn.close();
-      }
-      expect(() => mobile.rehearseRestoreMigration('vfs', driftedScratch)).toThrow(/迁移预检失败/);
+      await runtime.importDb(driftedScratch, driftedVfsBytes);
+      expect(() => mobile.rehearseRestoreMigration('vfs', driftedScratch)).toThrow(/Schema fingerprint drift/);
       runtime.unlink(driftedScratch);
 
-      // 2. MobileStorageService.migrations.runAll passes on all 4 Desktop-originated DBs installed in active dir.
+      // 2. MobileStorageService.migrations.runAll passes on all 4 Desktop-originated DBs at mobile.pathOf(id)
+      //    (validating recorded Desktop fingerprints without recreating fresh empty DBs).
       for (const id of coreIds) {
-        const target = `/deep-student/${id}.db`;
-        await runtime.importDb(target, new Uint8Array(readFileSync(desktopPaths[id])));
+        await runtime.importDb(mobile.pathOf(id), new Uint8Array(readFileSync(desktopPaths[id])));
       }
       const mobileReport = await mobile.migrations.runAll();
       expect(mobileReport.success).toBe(true);
-      expect(mobileReport.databases.every(d => d.success)).toBe(true);
+      expect(mobileReport.databases).toHaveLength(coreIds.length);
+      for (const dbReport of mobileReport.databases) {
+        expect(dbReport.success).toBe(true);
+        expect(dbReport.fromVersion).toBeGreaterThan(0);
+        expect(dbReport.fromVersion).toBe(dbReport.toVersion);
+        expect(dbReport.appliedCount).toBe(0);
+      }
+      expect(openMemorySpy.mock.calls.length).toBeGreaterThanOrEqual(coreIds.length);
+
+      // 3. A drifted Desktop-originated DB installed at mobile.pathOf('vfs') is rejected by migrations.runAll().
+      mobile.shutdown();
+      await runtime.importDb(mobile.pathOf('vfs'), driftedVfsBytes);
+      const mobileDrifted = new MobileStorageService({ runtime, baseDir: '/deep-student' });
+      try {
+        const driftedReport = await mobileDrifted.migrations.runAll();
+        expect(driftedReport.success).toBe(false);
+        const vfsReport = driftedReport.databases.find(d => d.id === 'vfs');
+        expect(vfsReport?.success).toBe(false);
+        expect(vfsReport?.error).toMatch(/Schema fingerprint drift/);
+      } finally {
+        mobileDrifted.shutdown();
+      }
     } finally {
       mobile.shutdown();
       try { desktop.dispose(); } catch { /* already disposed */ }
