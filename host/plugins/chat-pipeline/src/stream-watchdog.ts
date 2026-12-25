@@ -22,6 +22,12 @@ export const STREAM_WATCHDOG_STALL_GAP_MS = 30_000;
 const STREAM_CANCEL_DRAIN_MS = 5_000;
 const HEAVY_TURN_FIRST_TOKEN_MS = 120_000;
 
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+    timer.unref();
+  }
+}
+
 export function needsExtendedFirstTokenWindow(enableThinking: boolean, messages: readonly LegacyChatMessage[], config: ApiConfig | null): boolean {
   return enableThinking || (config !== null && resolveQuirks(config).runtime_reasoning.force_enabled)
     || countRequestImages(messages) > 0;
@@ -170,6 +176,7 @@ export async function waitLlmStreamWithIdleTimeout<T>(
 
     const schedule = (): void => {
       timer = setTimeout(onTick, STREAM_WATCHDOG_TICK_MS);
+      unrefTimer(timer);
     };
 
     const onTick = (): void => {
@@ -296,7 +303,10 @@ export async function runStreamWithWatchdog<T>(run: StreamWatchdogRun<T>): Promi
     let timer: ReturnType<typeof setTimeout> | undefined;
     const drained = await Promise.race([
       Promise.all([future.then(() => undefined, () => undefined), upstream]).then(() => true),
-      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), STREAM_CANCEL_DRAIN_MS); }),
+      new Promise<false>(resolve => {
+        timer = setTimeout(() => resolve(false), STREAM_CANCEL_DRAIN_MS);
+        unrefTimer(timer);
+      }),
     ]);
     if (timer !== undefined) clearTimeout(timer);
     if (!drained) watchdogLogger.warn('[ChatV2::pipeline] LLM stream cancellation did not finish before the drain deadline');

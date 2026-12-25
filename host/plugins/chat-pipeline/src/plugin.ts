@@ -234,9 +234,13 @@ class PipelineService extends Service implements ChatPipelineService, SinglePipe
           model, 'overflow', [execution.retrySourceUserId ?? execution.userMessageId, execution.assistantMessageId], execution.options.contextLimit ?? null,
           execution.options.memoryEnabled ?? null, execution.cancellationToken(), emitter),
       } });
-    const variants = () => new VariantPipeline(composeVariants(this.ctx, owner, deps, this.toolFaceBaselines, missing,
+    const variants = () => new VariantPipeline(composeVariants(
+      this.ctx, owner, deps, this.toolFaceBaselines, missing,
       (sessionId, options, excludes, emitter, signal, error) =>
-        runner.compactForRequestWith(sessionId, options, excludes, emitter, signal, error)));
+        runner.compactForRequestWith(sessionId, options, excludes, emitter, signal, error),
+      (sessionId, model, excludes, contextLimit, memoryEnabled, emitter, signal) =>
+        runner.runWithFeedback(sessionId, model, 'overflow', excludes, contextLimit, memoryEnabled, signal, emitter),
+    ));
     deps.multiVariant = (window, request, modelIds, signal, state) =>
       variants().executeMultiVariant(window, request, modelIds, signal, state);
     return { deps, variants };
