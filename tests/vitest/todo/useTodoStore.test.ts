@@ -8,35 +8,39 @@ import * as api from '@/features/todo/api';
 
 vi.mock('@/components/UnifiedNotification', () => ({ showGlobalNotification: vi.fn() }));
 vi.mock('@/features/todo/reminderScheduler', () => ({ notifyReminderDataChanged: vi.fn() }));
-vi.mock('@/features/todo/api', () => ({
-  TodoApiError: class extends Error {},
-  batchDeleteTodoItems: vi.fn(),
-  batchCompleteTodoItems: vi.fn(),
-  batchRescheduleTodoItems: vi.fn(),
-  listTodoLists: vi.fn(),
-  ensureInbox: vi.fn(),
-  createTodoList: vi.fn(),
-  updateTodoList: vi.fn(),
-  deleteTodoList: vi.fn(),
-  restoreTodoList: vi.fn(),
-  restoreTodoItem: vi.fn(),
-  toggleTodoListFavorite: vi.fn(),
-  reorderTodoLists: vi.fn(),
-  createTodoItem: vi.fn(),
-  getTodoItem: vi.fn(),
-  listTodoItems: vi.fn(),
-  updateTodoItem: vi.fn(),
-  toggleTodoItem: vi.fn(),
-  deleteTodoItem: vi.fn(),
-  reorderTodoItems: vi.fn(),
-  moveTodoItem: vi.fn(),
-  listTodayItems: vi.fn(),
-  listOverdueItems: vi.fn(),
-  listUpcomingItems: vi.fn(),
-  listCompletedItems: vi.fn(),
-  searchTodoItems: vi.fn(),
-  getActiveTodoSummary: vi.fn(),
-}));
+vi.mock('@/features/todo/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/features/todo/api')>();
+  return {
+    TodoApiError: class extends Error {},
+    classifyTodoError: actual.classifyTodoError,
+    batchDeleteTodoItems: vi.fn(),
+    batchCompleteTodoItems: vi.fn(),
+    batchRescheduleTodoItems: vi.fn(),
+    listTodoLists: vi.fn(),
+    ensureInbox: vi.fn(),
+    createTodoList: vi.fn(),
+    updateTodoList: vi.fn(),
+    deleteTodoList: vi.fn(),
+    restoreTodoList: vi.fn(),
+    restoreTodoItem: vi.fn(),
+    toggleTodoListFavorite: vi.fn(),
+    reorderTodoLists: vi.fn(),
+    createTodoItem: vi.fn(),
+    getTodoItem: vi.fn(),
+    listTodoItems: vi.fn(),
+    updateTodoItem: vi.fn(),
+    toggleTodoItem: vi.fn(),
+    deleteTodoItem: vi.fn(),
+    reorderTodoItems: vi.fn(),
+    moveTodoItem: vi.fn(),
+    listTodayItems: vi.fn(),
+    listOverdueItems: vi.fn(),
+    listUpcomingItems: vi.fn(),
+    listCompletedItems: vi.fn(),
+    searchTodoItems: vi.fn(),
+    getActiveTodoSummary: vi.fn(),
+  };
+});
 
 function makeItem(overrides: Partial<TodoItem> = {}): TodoItem {
   return {

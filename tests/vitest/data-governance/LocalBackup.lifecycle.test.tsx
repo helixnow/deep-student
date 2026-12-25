@@ -56,7 +56,13 @@ beforeEach(async () => {
   });
   list = [snapshot];
   listBackups.mockImplementation(() => list);
-  space.mockResolvedValue({ has_enough_space: true, required_bytes: 8192, available_bytes: 16384, backup_size: 4096 });
+  space.mockResolvedValue({
+    has_enough_space: true,
+    required_bytes: 8192,
+    available_bytes: 16384,
+    backup_size: 4096,
+    managed_record_count: 0,
+  });
   host.open.mockResolvedValue('/stage/input.zip');
   host.save.mockResolvedValue('/stage/output.zip');
   host.listen.mockImplementation(async (name, callback) => {
@@ -66,6 +72,15 @@ beforeEach(async () => {
   host.invoke.mockImplementation(async (command) => {
     switch (command) {
       case 'get_backup_config': return { autoBackupEnabled: false, maxBackupCount: 10, autoBackupIntervalHours: 24 };
+      case 'get_settings_by_prefix': return [];
+      case 'data_governance_get_sync_status': return {
+        is_configured: false,
+        is_syncing: false,
+        last_sync_time: null,
+        total_pending_changes: 0,
+        has_pending_changes: false,
+        databases: [],
+      };
       case 'data_governance_get_maintenance_status': return { is_in_maintenance_mode: false };
       case 'data_governance_get_backup_list': return listBackups();
       case 'data_governance_check_disk_space_for_restore': return space();
@@ -140,11 +155,12 @@ it('stops when the same id changes to a partial archive during the disk check', 
   space.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
   await openTab('recovery');
   fireEvent.click(restoreActions()[0]);
+  await waitFor(() => expect(confirm()).toBeEnabled());
   fireEvent.click(confirm());
-  expect(space).toHaveBeenCalledOnce();
+  await waitFor(() => expect(space).toHaveBeenCalledOnce());
   list = [{ ...snapshot, backup_type: 'partial_overlay', recovery_kind: 'partial_archive', restorable: false }];
   await act(async () => fireEvent.focus(window));
-  await act(async () => finish({ has_enough_space: true, required_bytes: 8192, available_bytes: 16384 }));
+  await act(async () => finish({ has_enough_space: true, required_bytes: 8192, available_bytes: 16384, managed_record_count: 0 }));
   expect(host.invoke).not.toHaveBeenCalledWith('data_governance_restore_backup', expect.anything());
 });
 
@@ -251,7 +267,7 @@ it.each([
   await waitFor(() => expect(prompt.getByText(ui.legacy_zip_partial_encryption)).toBeVisible());
   list = [snapshot, imported];
   await act(async () => finish(list));
-  expect(restore).toBeEnabled();
+  await waitFor(() => expect(restore).toBeEnabled());
   expect(screen.getByRole('alertdialog')).toHaveTextContent(imported.path);
   expect(screen.getByRole('alertdialog')).toHaveTextContent(ui.database_name.mistakes);
   fireEvent.click(restore);
@@ -278,9 +294,10 @@ it('does not report a late cancellation request after a completed job', async ()
 });
 
 it('keeps small disk shortfalls distinguishable and makes no restore request', async () => {
-  space.mockResolvedValueOnce({ has_enough_space: false, required_bytes: 8192, available_bytes: 1, backup_size: 4096 });
+  space.mockResolvedValueOnce({ has_enough_space: false, required_bytes: 8192, available_bytes: 1, backup_size: 4096, managed_record_count: 0 });
   await openTab();
   fireEvent.click(restoreActions()[0]);
+  await waitFor(() => expect(confirm()).toBeEnabled());
   await act(async () => fireEvent.click(confirm()));
   const message = host.notify.mock.calls.at(-1)?.[1];
   expect(message).toMatch(/Insufficient disk space/);
@@ -293,10 +310,11 @@ it.each(['backup', 'recovery'] as const)('cancels a pending disk check when Esca
   space.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
   await openTab(tab);
   fireEvent.click(restoreActions()[0]);
+  await waitFor(() => expect(confirm()).toBeEnabled());
   fireEvent.click(confirm());
-  expect(space).toHaveBeenCalledOnce();
+  await waitFor(() => expect(space).toHaveBeenCalledOnce());
   fireEvent.keyDown(document, { key: 'Escape' });
-  await act(async () => finish({ has_enough_space: true, required_bytes: 8192, available_bytes: 16384 }));
+  await act(async () => finish({ has_enough_space: true, required_bytes: 8192, available_bytes: 16384, managed_record_count: 0 }));
   expect(host.invoke).not.toHaveBeenCalledWith('data_governance_restore_backup', expect.anything());
   expect(restoreActions()[0]).toBeEnabled();
 });
@@ -396,10 +414,12 @@ it('honours Restore Later while a newly imported copy is still being checked', a
     result: { success: true, stats: { backup_id: snapshot.path, restorable: true } },
   } }));
   const prompt = within(screen.getByRole('alertdialog'));
-  fireEvent.click(prompt.getByRole('button', { name: labels.restore_now }));
-  expect(space).toHaveBeenCalledOnce();
+  const restoreNow = prompt.getByRole('button', { name: labels.restore_now });
+  await waitFor(() => expect(restoreNow).toBeEnabled());
+  fireEvent.click(restoreNow);
+  await waitFor(() => expect(space).toHaveBeenCalledOnce());
   fireEvent.click(prompt.getByRole('button', { name: labels.restore_later }));
-  await act(async () => finish({ has_enough_space: true, required_bytes: 8192, available_bytes: 16384 }));
+  await act(async () => finish({ has_enough_space: true, required_bytes: 8192, available_bytes: 16384, managed_record_count: 0 }));
   expect(host.invoke).not.toHaveBeenCalledWith('data_governance_restore_backup', expect.anything());
   expect(restoreActions()[0]).toBeEnabled();
 });

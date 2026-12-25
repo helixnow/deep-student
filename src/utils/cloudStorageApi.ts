@@ -566,7 +566,7 @@ export async function withSyncSettingsLock<T>(commit: () => Promise<T>, signal?:
     signal?.throwIfAborted();
     return commit();
   };
-  const result = localCommit ? localCommit.then(run) : run();
+  const result = localCommit ? localCommit.then(run) : Promise.resolve().then(run);
   const settled = result.then(() => {}, () => {});
   localCommit = settled;
   try {

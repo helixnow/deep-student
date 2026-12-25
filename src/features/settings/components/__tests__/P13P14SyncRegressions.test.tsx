@@ -411,9 +411,19 @@ describe('P13 / P14 Sync & Pairing Regressions', () => {
       root: 'deep-student-sync',
       allowInsecure: false,
     });
+    let storedStrategy = 'use_cloud';
+    let storedUpdatedAt = '2026-12-25T00:00:00Z';
     mockInvoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_setting' && args?.key === SYNC_MERGE_STRATEGY_SETTING_KEY) {
-        return 'use_cloud';
+        return storedStrategy;
+      }
+      if (cmd === 'get_settings_by_prefix' && args?.prefix === SYNC_MERGE_STRATEGY_SETTING_KEY) {
+        return [[SYNC_MERGE_STRATEGY_SETTING_KEY, storedStrategy, storedUpdatedAt]];
+      }
+      if (cmd === 'save_setting' && args?.key === SYNC_MERGE_STRATEGY_SETTING_KEY && typeof args.value === 'string') {
+        storedStrategy = args.value;
+        storedUpdatedAt = '2026-12-25T00:00:01Z';
+        return true;
       }
       if (cmd === 'data_governance_apply_pairing_code') {
         return {
@@ -424,19 +434,22 @@ describe('P13 / P14 Sync & Pairing Regressions', () => {
     });
 
     // Hydrate from backend setting
-    const hydrated = await useGlobalSyncStore.getState().hydrateSyncStrategy();
+    const hydrated = await useGlobalSyncStore.getState().hydrateSyncStrategy(true);
     expect(hydrated).toBe('use_cloud');
     expect(localStorage.getItem(SYNC_MERGE_STRATEGY_STORAGE_KEY)).toBe('use_cloud');
 
     // Update strategy -> updates store, localStorage mirror, and save_setting
-    useGlobalSyncStore.getState().setSyncStrategy('keep_local');
+    await useGlobalSyncStore.getState().setSyncStrategy('keep_local');
     expect(useGlobalSyncStore.getState().syncStrategy).toBe('keep_local');
     expect(localStorage.getItem(SYNC_MERGE_STRATEGY_STORAGE_KEY)).toBe('keep_local');
     await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith('save_setting', {
-        key: SYNC_MERGE_STRATEGY_SETTING_KEY,
-        value: 'keep_local',
-      });
+      expect(mockInvoke).toHaveBeenCalledWith(
+        'save_setting',
+        expect.objectContaining({
+          key: SYNC_MERGE_STRATEGY_SETTING_KEY,
+          value: 'keep_local',
+        }),
+      );
     });
 
     // CloudStorageSection handlePairingRunSync uses persisted syncStrategy ('keep_local')
@@ -458,6 +471,8 @@ describe('P13 / P14 Sync & Pairing Regressions', () => {
         'bidirectional',
         expect.objectContaining({ provider: 'webdav' }),
         'keep_local',
+        undefined,
+        expect.any(Function),
       );
     });
   });

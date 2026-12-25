@@ -425,6 +425,8 @@ describe('W3B-1 regressions (BUG-2, BUG-5, BUG-6)', () => {
         'bidirectional',
         expect.objectContaining({ provider: 'webdav' }),
         'keep_latest',
+        undefined,
+        expect.any(Function),
       );
     });
     await waitFor(() => {

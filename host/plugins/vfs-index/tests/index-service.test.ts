@@ -651,25 +651,26 @@ describe('Rust vfs/indexing.rs VfsFullIndexingService', () => {
   it('recover_stuck_indexing resets only indexing rows through the real L11 owner (indexing.rs:1978-2046)', () => {
     const { db } = freshDb();
     const recovered = 'recovered: interrupted by crash';
-    const resource = (id: string, text: string, mm: string) => {
+    const quarantined = 'quarantined: interrupted by repeated crashes';
+    const resource = (id: string, text: string, mm: string, textRetries = 4, mmRetries = 5) => {
       insertResource(db, id, 'content', { state: text });
-      db.run(`UPDATE resources SET index_error = 'old', index_retry_count = 4, index_next_retry_at = 99,
-        mm_index_state = ?2, mm_index_error = 'old mm', mm_index_retry_count = 5, mm_index_next_retry_at = 88
-        WHERE id = ?1`, [id, mm]);
+      db.run(`UPDATE resources SET index_error = 'old', index_retry_count = ?3, index_next_retry_at = 99,
+        mm_index_state = ?2, mm_index_error = 'old mm', mm_index_retry_count = ?4, mm_index_next_retry_at = 88
+        WHERE id = ?1`, [id, mm, textRetries, mmRetries]);
     };
-    resource('res_both', 'indexing', 'indexing');
-    resource('res_mm_only', 'indexed', 'indexing');
-    resource('res_settled', 'failed', 'pending');
-    const unit = (id: string, index: number, text: string, mm: string) => db.run(
+    resource('res_both', 'indexing', 'indexing', 4, 5);
+    resource('res_mm_only', 'indexed', 'indexing', 4, 0);
+    resource('res_settled', 'failed', 'pending', 4, 5);
+    const unit = (id: string, resourceId: string, index: number, text: string, mm: string) => db.run(
       `INSERT INTO vfs_index_units
          (id, resource_id, unit_index, text_content, text_required, text_state, text_error,
           mm_required, mm_state, mm_error, created_at, updated_at)
-       VALUES (?1, 'res_both', ?2, 'x', 1, ?3, 'old', 1, ?4, 'old mm', 0, 7)`,
-      [id, index, text, mm],
+       VALUES (?1, ?2, ?3, 'x', 1, ?4, 'old', 1, ?5, 'old mm', 0, 7)`,
+      [id, resourceId, index, text, mm],
     );
-    unit('unit_both', 0, 'indexing', 'indexing');
-    unit('unit_text', 1, 'indexing', 'indexed');
-    unit('unit_settled', 2, 'failed', 'disabled');
+    unit('unit_both', 'res_both', 0, 'indexing', 'indexing');
+    unit('unit_text', 'res_mm_only', 1, 'indexing', 'indexed');
+    unit('unit_settled', 'res_both', 2, 'failed', 'disabled');
 
     const before = Date.now();
     // text_units=2 (unit_both, unit_text), mm_units=1 (unit_both), resources=2 (res_both, res_mm_only).
@@ -682,7 +683,7 @@ describe('Rust vfs/indexing.rs VfsFullIndexingService', () => {
       expect(Number(row.updated_at)).toBeLessThanOrEqual(after);
     }
     expect(units.map(({ updated_at: _ignored, ...rest }) => rest)).toEqual([
-      { id: 'unit_both', text_state: 'pending', text_error: recovered, mm_state: 'pending', mm_error: recovered },
+      { id: 'unit_both', text_state: 'failed', text_error: quarantined, mm_state: 'failed', mm_error: quarantined },
       { id: 'unit_settled', text_state: 'failed', text_error: 'old', mm_state: 'disabled', mm_error: 'old mm' },
       { id: 'unit_text', text_state: 'pending', text_error: recovered, mm_state: 'indexed', mm_error: 'old mm' },
     ]);
@@ -690,10 +691,10 @@ describe('Rust vfs/indexing.rs VfsFullIndexingService', () => {
     expect(db.all(`SELECT id, index_state, index_error, index_retry_count, index_next_retry_at,
         mm_index_state, mm_index_error, mm_index_retry_count, mm_index_next_retry_at, updated_at
       FROM resources ORDER BY id`)).toEqual([
-      { id: 'res_both', index_state: 'pending', index_error: recovered, index_retry_count: 0, index_next_retry_at: 0,
-        mm_index_state: 'pending', mm_index_error: recovered, mm_index_retry_count: 0, mm_index_next_retry_at: 0, updated_at: 1 },
+      { id: 'res_both', index_state: 'failed', index_error: quarantined, index_retry_count: 5, index_next_retry_at: 0,
+        mm_index_state: 'failed', mm_index_error: quarantined, mm_index_retry_count: 6, mm_index_next_retry_at: 0, updated_at: 1 },
       { id: 'res_mm_only', index_state: 'indexed', index_error: 'old', index_retry_count: 4, index_next_retry_at: 99,
-        mm_index_state: 'pending', mm_index_error: recovered, mm_index_retry_count: 0, mm_index_next_retry_at: 0, updated_at: 1 },
+        mm_index_state: 'pending', mm_index_error: recovered, mm_index_retry_count: 1, mm_index_next_retry_at: 0, updated_at: 1 },
       { id: 'res_settled', index_state: 'failed', index_error: 'old', index_retry_count: 4, index_next_retry_at: 99,
         mm_index_state: 'pending', mm_index_error: 'old mm', mm_index_retry_count: 5, mm_index_next_retry_at: 88, updated_at: 1 },
     ]);

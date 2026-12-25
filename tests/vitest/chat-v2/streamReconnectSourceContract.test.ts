@@ -10,8 +10,10 @@ const repoRoot = process.cwd();
 describe('stream reconnect source contract', () => {
   it('keeps the backend default LLM reconnect attempts at two', () => {
     const toolLoop = readFileSync(join(repoRoot, 'host/plugins/chat-pipeline/src/tool-loop.ts'), 'utf8');
+    const turnKernel = readFileSync(join(repoRoot, 'host/plugins/chat-pipeline/src/turn-kernel.ts'), 'utf8');
 
-    expect(toolLoop).toMatch(/const LLM_MAX_RETRIES\s*=\s*2;/);
+    expect(toolLoop).toContain('turn-kernel');
+    expect(turnKernel).toMatch(/export const LLM_MAX_RETRIES\s*=\s*2;/);
   });
 
   it('retries drained idle timeouts and provider timeouts while respecting the total deadline', () => {

@@ -23,6 +23,6 @@ describe('DataGovernance restore safety & DataImportExport consolidation contrac
       "requireMaintenanceRestart(t('common:maintenance.recovery_required'))",
     );
     expect(governanceSource).toContain('cloudApi.isImportedArchiveSlotRestorable(stats)');
-    expect(governanceSource).toContain('if (event.result?.requires_restart) {');
+    expect(governanceSource).toContain('if (event.result?.requires_restart === true) {');
   });
 });
