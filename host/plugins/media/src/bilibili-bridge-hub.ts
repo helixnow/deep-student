@@ -323,13 +323,16 @@ export class BridgeHub {
       waitAbort.abort();
     });
     const acquireSlot = async (semaphore: AsyncSemaphore): Promise<Lease> => {
-      const immediate = semaphore.tryAcquire();
-      if (immediate !== null) return immediate;
+      if (cancelledFlag || request.cancel.isCancelled) {
+        throw new BiliRequestError('cancelled', '请求已取消');
+      }
       const timeoutMs = Math.max(request.deadlineMs - Date.now(), 0);
       try {
         return await semaphore.acquire({ signal: waitAbort.signal, timeoutMs });
       } catch (error) {
-        if (cancelledFlag) throw new BiliRequestError('cancelled', '请求已取消');
+        if (cancelledFlag || request.cancel.isCancelled) {
+          throw new BiliRequestError('cancelled', '请求已取消');
+        }
         if (error instanceof TimeoutError) throw new BiliRequestError('timeout', '浏览器桥请求超时');
         throw error;
       }
@@ -339,6 +342,9 @@ export class BridgeHub {
     try {
       if (request.kind === 'media') {
         mediaSlot = await acquireSlot(this.mediaSlots);
+      }
+      if (cancelledFlag || request.cancel.isCancelled) {
+        throw new BiliRequestError('cancelled', '请求已取消');
       }
       const channel = this.connection;
       if (channel === null || channel.id !== connection || !channel.approved) {

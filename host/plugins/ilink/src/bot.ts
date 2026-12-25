@@ -46,7 +46,7 @@ import {
   type PluginState,
   type PluginStatusSnapshot,
 } from '../../../kernel/plugin-types.ts';
-import { TimeoutError, withTimeout } from '../../../platform/concurrency/index.ts';
+import { TimeoutError, validateTimeoutMs, withTimeout } from '../../../platform/concurrency/index.ts';
 import { qrcodePngBase64 } from '../../../platform/util/qr.ts';
 import { decodeIlink } from './decode.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
@@ -230,6 +230,7 @@ export class IlinkBotPlugin implements ChannelPlugin {
   private lastActivity: string | null = null;
   private loginCancel: AbortController | null = null;
   private runCancel: AbortController | null = null;
+  private activePoll: Promise<void> | null = null;
   private loginRunning = false;
 
   constructor(options: IlinkBotOptions) {
@@ -262,9 +263,36 @@ export class IlinkBotPlugin implements ChannelPlugin {
 
   /** Stop active login/polling loops and await bounded graceful drain of in-flight tasks. */
   async stop(timeoutMs = this.drainTimeoutMs): Promise<void> {
+    validateTimeoutMs(timeoutMs);
     this.loginCancel?.abort();
     this.runCancel?.abort();
-    await this.drainInFlightTasks(timeoutMs);
+    if (timeoutMs === 0) return;
+
+    const deadline = this.now() + timeoutMs;
+    const activePoll = this.activePoll;
+    if (activePoll !== null) {
+      try {
+        await withTimeout(activePoll, timeoutMs);
+      } catch (error) {
+        if (error instanceof TimeoutError) {
+          this.log(
+            `[ilinkbot] graceful stop timed out after ${timeoutMs}ms while waiting for poll loop to exit`,
+          );
+          return;
+        }
+        throw error;
+      }
+    }
+
+    if (this.inFlightTasks.size === 0) return;
+    const remainingMs = Math.max(deadline - this.now(), 0);
+    if (remainingMs === 0) {
+      this.log(
+        `[ilinkbot] graceful drain timed out after ${timeoutMs}ms with ${this.inFlightTasks.size} in-flight task(s)`,
+      );
+      return;
+    }
+    await this.drainInFlightTasks(remainingMs, timeoutMs);
   }
 
   /** Dispose the plugin cleanly by stopping polling and draining in-flight tasks. */
@@ -272,7 +300,10 @@ export class IlinkBotPlugin implements ChannelPlugin {
     await this.stop();
   }
 
-  private async drainInFlightTasks(timeoutMs = this.drainTimeoutMs): Promise<void> {
+  private async drainInFlightTasks(
+    timeoutMs = this.drainTimeoutMs,
+    reportedTimeoutMs = timeoutMs,
+  ): Promise<void> {
     if (this.inFlightTasks.size === 0) return;
     if (timeoutMs === 0) return;
     const drainAll = (async () => {
@@ -285,7 +316,7 @@ export class IlinkBotPlugin implements ChannelPlugin {
     } catch (error) {
       if (error instanceof TimeoutError) {
         this.log(
-          `[ilinkbot] graceful drain timed out after ${timeoutMs}ms with ${this.inFlightTasks.size} in-flight task(s)`,
+          `[ilinkbot] graceful drain timed out after ${reportedTimeoutMs}ms with ${this.inFlightTasks.size} in-flight task(s)`,
         );
         return;
       }
@@ -506,181 +537,205 @@ export class IlinkBotPlugin implements ChannelPlugin {
     this.runCancel = pollController;
     const pollSignal = pollController.signal;
 
-    try {
-      while (!pollSignal.aborted) {
-        let response;
-        try {
-          response = await this.client.getUpdates(credentials, timeoutMs, pollSignal);
-        } catch (error) {
+    const runBody = async (): Promise<void> => {
+      try {
+        while (!pollSignal.aborted) {
+          let response;
+          try {
+            response = await this.client.getUpdates(credentials, timeoutMs, pollSignal);
+          } catch (error) {
+            if (pollSignal.aborted) return;
+            failures += 1;
+            const delay = failures >= 3 ? 30 : 2;
+            if (failures >= 3) failures = 0;
+            this.log(`[ilinkbot] getupdates error: ${errorMessage(error)}`);
+            await abortableSleep(delay * 1000, pollSignal);
+            continue;
+          }
           if (pollSignal.aborted) return;
-          failures += 1;
-          const delay = failures >= 3 ? 30 : 2;
-          if (failures >= 3) failures = 0;
-          this.log(`[ilinkbot] getupdates error: ${errorMessage(error)}`);
-          await abortableSleep(delay * 1000, pollSignal);
-          continue;
-        }
 
-        const longPoll = response.longpolling_timeout_ms;
-        if (longPoll !== null && longPoll !== undefined && longPoll > 0) timeoutMs = longPoll;
-        if (isSessionExpired(response.ret, response.errcode)) {
-          await this.clearCredentials(ctx.settings);
-          this.events.emitActivity(PLUGIN_ID, 'warn', '登录已失效，请重新扫码');
-          this.onState('waiting_login', 'session expired');
-          throw AppError.configuration('session expired (-14)');
-        }
-        if (isApiError(response.ret, response.errcode)) {
-          failures += 1;
-          const delay = failures >= 3 ? 30 : 2;
-          if (failures >= 3) failures = 0;
-          this.log(`[ilinkbot] getupdates api error ret=${String(response.ret)} err=${String(response.errcode)}`);
-          await abortableSleep(delay * 1000, pollSignal);
-          continue;
-        }
-        failures = 0;
+          const longPoll = response.longpolling_timeout_ms;
+          if (longPoll !== null && longPoll !== undefined && longPoll > 0) timeoutMs = longPoll;
+          if (isSessionExpired(response.ret, response.errcode)) {
+            await this.clearCredentials(ctx.settings);
+            this.events.emitActivity(PLUGIN_ID, 'warn', '登录已失效，请重新扫码');
+            this.onState('waiting_login', 'session expired');
+            throw AppError.configuration('session expired (-14)');
+          }
+          if (isApiError(response.ret, response.errcode)) {
+            failures += 1;
+            const delay = failures >= 3 ? 30 : 2;
+            if (failures >= 3) failures = 0;
+            this.log(`[ilinkbot] getupdates api error ret=${String(response.ret)} err=${String(response.errcode)}`);
+            await abortableSleep(delay * 1000, pollSignal);
+            continue;
+          }
+          failures = 0;
 
-        for (const message of response.msgs) {
-          if (message.message_type === 2) continue;
-          const peer = message.from_user_id ?? '';
-          if (peer.length === 0) continue;
-          const contextToken = message.context_token;
-          if (contextToken !== null && contextToken !== undefined) {
-            const changed = touchBoundedContextToken(contextTokens, peer, contextToken, this.maxContextTokens);
-            credentials = snapshotCredentials(credentials, contextTokens);
-            if (changed) {
-              try {
-                await this.saveCredentials(ctx.settings, credentials);
-              } catch (error) {
-                this.log(`[ilinkbot] persist context token failed: ${errorMessage(error)}`);
+          for (const message of response.msgs) {
+            if (pollSignal.aborted) return;
+            if (message.message_type === 2) continue;
+            const peer = message.from_user_id ?? '';
+            if (peer.length === 0) continue;
+            const contextToken = message.context_token;
+            if (contextToken !== null && contextToken !== undefined) {
+              const changed = touchBoundedContextToken(contextTokens, peer, contextToken, this.maxContextTokens);
+              credentials = snapshotCredentials(credentials, contextTokens);
+              if (changed) {
+                try {
+                  await this.saveCredentials(ctx.settings, credentials);
+                } catch (error) {
+                  this.log(`[ilinkbot] persist context token failed: ${errorMessage(error)}`);
+                }
+                if (pollSignal.aborted) return;
               }
             }
-          }
-          const text = extractText(message);
-          if (!this.photoBatch && rustTrim(text).length === 0) continue;
-          if (this.pairingGuard && !this.pairingGuard.boundUserId(credentials.accountId)) {
-            if (normalizeIlinkPairingCode(text) !== null || /^\/pair(?:\s|$)/i.test(text.trim())) {
-              const result = this.pairingGuard.verify(credentials.accountId, text, peer);
-              if (result.ok) {
-                credentials = snapshotCredentials({ ...credentials, userId: peer }, contextTokens);
-                await this.saveCredentials(ctx.settings, credentials);
-                const token = contextTokens.get(peer) ?? '';
-                if (token) await this.sendReply(ctx.settings, credentials, peer, token, '绑定成功，可以开始使用。');
+            const text = extractText(message);
+            if (!this.photoBatch && rustTrim(text).length === 0) continue;
+            if (this.pairingGuard && !this.pairingGuard.boundUserId(credentials.accountId)) {
+              if (normalizeIlinkPairingCode(text) !== null || /^\/pair(?:\s|$)/i.test(text.trim())) {
+                const result = this.pairingGuard.verify(credentials.accountId, text, peer);
+                if (result.ok) {
+                  credentials = snapshotCredentials({ ...credentials, userId: peer }, contextTokens);
+                  await this.saveCredentials(ctx.settings, credentials);
+                  if (pollSignal.aborted) return;
+                  const token = contextTokens.get(peer) ?? '';
+                  if (token) await this.sendReply(ctx.settings, credentials, peer, token, '绑定成功，可以开始使用。');
+                  if (pollSignal.aborted) return;
+                }
               }
-            }
-            continue;
-          }
-          const boundUserId = this.pairingGuard?.boundUserId(credentials.accountId) ?? credentials.userId;
-          if (!isBoundUser(boundUserId, peer)) {
-            this.setActivity('已忽略非绑定用户消息');
-            this.events.emitActivity(PLUGIN_ID, 'warn', '非绑定用户消息已忽略');
-            continue;
-          }
-          if (this.photoBatch) {
-            const scope = { accountId: credentials.accountId, peer, sessionId: message.session_id ?? null };
-            const attachments = this.photoBatch.attachments(message);
-            const batchControl = isRemoteControlSlashCommand(text.trim());
-            if (attachments.length || this.photoBatch.aggregator.isCollecting(scope) || batchControl) {
-              if (message.message_id === null || message.message_id === undefined) {
-                this.log('[ilinkbot] photo batching requires message_id');
-                if (!batchControl) continue;
-                if (isRemoteStopSlashCommand(text.trim())) this.photoBatch.aggregator.cancel(scope);
-                else this.photoBatch.aggregator.flush(scope);
-              } else {
-                const result = this.photoBatch.aggregator.push({ ...scope, messageId: message.message_id, text, attachments });
-                if (!batchControl || result.kind === 'duplicate') continue;
-              }
-            }
-          }
-          if (rustTrim(text).length === 0) continue;
-          // Rust parses control commands through task_command; Stop/Inspect/Approve/Help never
-          // take a task slot, so a stop can never be queued behind running turns.
-          const parsedControl = parseRemoteSlashCommand(text);
-          const isControlMessage = (this.tasks?.isControlMessage(text) ?? false) || parsedControl !== null;
-          if (!isControlMessage && !rate.checkAndRecord(peer)) {
-            const token = contextTokens.get(peer) ?? '';
-            if (token.length > 0) {
-              try {
-                await this.client.sendText(credentials, peer, token, '你发送得太快了，请稍后再试。');
-              } catch (error) {
-                this.log(`[ilinkbot] rate-limit notice failed: ${errorMessage(error)}`);
-              }
-            }
-            continue;
-          }
-
-          const summary = `收到消息: ${Array.from(text).slice(0, 40).join('')}`;
-          this.setActivity(summary);
-          this.events.emitActivity(PLUGIN_ID, 'msg_in', summary);
-          const token = contextTokens.get(peer) ?? contextToken ?? '';
-          if (token.length === 0) {
-            this.log(`[ilinkbot] missing context_token for ${peer}`);
-            continue;
-          }
-          if (!this.tasks) {
-            if (parsedControl?.kind === 'help') {
-              await this.sendReply(ctx.settings, credentials, peer, token, formatRemoteSlashHelp());
               continue;
             }
-            this.log('[ilinkbot] remote task bridge is not installed (L06 task_command/headless)');
-            this.events.emitActivity(PLUGIN_ID, 'warn', '远程任务通路未就绪');
-            continue;
-          }
-          const occupiesSlot = !isControlMessage;
-          if (occupiesSlot && runningTasks >= MAX_CONCURRENT_TASKS) {
-            try {
-              await this.client.sendText(credentials, peer, token, '同时运行的任务已达上限，请稍后再试');
-            } catch (error) {
-              this.log(`[ilinkbot] task-limit notice failed: ${errorMessage(error)}`);
+            const boundUserId = this.pairingGuard?.boundUserId(credentials.accountId) ?? credentials.userId;
+            if (!isBoundUser(boundUserId, peer)) {
+              this.setActivity('已忽略非绑定用户消息');
+              this.events.emitActivity(PLUGIN_ID, 'warn', '非绑定用户消息已忽略');
+              continue;
             }
-            continue;
+            if (this.photoBatch) {
+              const scope = { accountId: credentials.accountId, peer, sessionId: message.session_id ?? null };
+              const attachments = this.photoBatch.attachments(message);
+              const batchControl = isRemoteControlSlashCommand(text.trim());
+              if (attachments.length || this.photoBatch.aggregator.isCollecting(scope) || batchControl) {
+                if (message.message_id === null || message.message_id === undefined) {
+                  this.log('[ilinkbot] photo batching requires message_id');
+                  if (!batchControl) continue;
+                  if (isRemoteStopSlashCommand(text.trim())) this.photoBatch.aggregator.cancel(scope);
+                  else this.photoBatch.aggregator.flush(scope);
+                } else {
+                  const result = this.photoBatch.aggregator.push({ ...scope, messageId: message.message_id, text, attachments });
+                  if (!batchControl || result.kind === 'duplicate') continue;
+                }
+              }
+            }
+            if (rustTrim(text).length === 0) continue;
+            // Rust parses control commands through task_command; Stop/Inspect/Approve/Help never
+            // take a task slot, so a stop can never be queued behind running turns.
+            const parsedControl = parseRemoteSlashCommand(text);
+            const isControlMessage = (this.tasks?.isControlMessage(text) ?? false) || parsedControl !== null;
+            if (!isControlMessage && !rate.checkAndRecord(peer)) {
+              const token = contextTokens.get(peer) ?? '';
+              if (token.length > 0) {
+                try {
+                  await this.client.sendText(credentials, peer, token, '你发送得太快了，请稍后再试。');
+                } catch (error) {
+                  this.log(`[ilinkbot] rate-limit notice failed: ${errorMessage(error)}`);
+                }
+                if (pollSignal.aborted) return;
+              }
+              continue;
+            }
+
+            const summary = `收到消息: ${Array.from(text).slice(0, 40).join('')}`;
+            this.setActivity(summary);
+            this.events.emitActivity(PLUGIN_ID, 'msg_in', summary);
+            const token = contextTokens.get(peer) ?? contextToken ?? '';
+            if (token.length === 0) {
+              this.log(`[ilinkbot] missing context_token for ${peer}`);
+              continue;
+            }
+            if (!this.tasks) {
+              if (parsedControl?.kind === 'help') {
+                await this.sendReply(ctx.settings, credentials, peer, token, formatRemoteSlashHelp());
+                if (pollSignal.aborted) return;
+                continue;
+              }
+              this.log('[ilinkbot] remote task bridge is not installed (L06 task_command/headless)');
+              this.events.emitActivity(PLUGIN_ID, 'warn', '远程任务通路未就绪');
+              continue;
+            }
+            const occupiesSlot = !isControlMessage;
+            if (occupiesSlot && runningTasks >= MAX_CONCURRENT_TASKS) {
+              try {
+                await this.client.sendText(credentials, peer, token, '同时运行的任务已达上限，请稍后再试');
+              } catch (error) {
+                this.log(`[ilinkbot] task-limit notice failed: ${errorMessage(error)}`);
+              }
+              if (pollSignal.aborted) return;
+              continue;
+            }
+
+            if (pollSignal.aborted) return;
+            if (occupiesSlot) runningTasks += 1;
+            const peers = { peer, token };
+            // Pass an isolated credential snapshot so later contextToken/cursor updates never mutate in-flight tasks.
+            const taskCredentials = snapshotCredentials(credentials, contextTokens);
+            let trackedTask!: Promise<void>;
+            trackedTask = (async () => {
+              try {
+                const outcome = await this.tasks!.dispatch({
+                  credentials: taskCredentials,
+                  peer: peers.peer,
+                  text,
+                  contextToken: peers.token,
+                  sessionId: message.session_id ?? null,
+                  messageId: message.message_id ?? null,
+                  seq: message.seq ?? null,
+                  clientId: message.client_id ?? null,
+                });
+                if (outcome.kind === 'ignored') return;
+                if (outcome.kind === 'stop' && outcome.sessionId !== null) await this.tasks!.cancelSession(outcome.sessionId);
+                await this.sendReply(ctx.settings, taskCredentials, peers.peer, peers.token, outcome.text);
+              } catch (error) {
+                this.log(`[ilinkbot] remote task failed: ${errorMessage(error)}`);
+              } finally {
+                if (occupiesSlot) runningTasks -= 1;
+              }
+            })().finally(() => {
+              this.inFlightTasks.delete(trackedTask);
+            });
+            this.inFlightTasks.add(trackedTask);
           }
 
-          if (occupiesSlot) runningTasks += 1;
-          const peers = { peer, token };
-          // Pass an isolated credential snapshot so later contextToken/cursor updates never mutate in-flight tasks.
-          const taskCredentials = snapshotCredentials(credentials, contextTokens);
-          let trackedTask!: Promise<void>;
-          trackedTask = (async () => {
+          if (pollSignal.aborted) return;
+          // 游标必须在本批消息全部派发之后再落盘：先存游标会让崩溃/重启丢掉这一批
+          // `msgs`（服务端已认为它们被消费），而重新拉取时不会再返回。
+          const cursor = response.get_updates_buf;
+          if (typeof cursor === 'string' && cursor.length > 0 && cursor !== credentials.getUpdatesBuf) {
+            credentials = snapshotCredentials({ ...credentials, getUpdatesBuf: cursor }, contextTokens);
             try {
-              const outcome = await this.tasks!.dispatch({
-                credentials: taskCredentials,
-                peer: peers.peer,
-                text,
-                contextToken: peers.token,
-                sessionId: message.session_id ?? null,
-                messageId: message.message_id ?? null,
-                seq: message.seq ?? null,
-                clientId: message.client_id ?? null,
-              });
-              if (outcome.kind === 'ignored') return;
-              if (outcome.kind === 'stop' && outcome.sessionId !== null) await this.tasks!.cancelSession(outcome.sessionId);
-              await this.sendReply(ctx.settings, taskCredentials, peers.peer, peers.token, outcome.text);
+              await this.saveCredentials(ctx.settings, credentials);
             } catch (error) {
-              this.log(`[ilinkbot] remote task failed: ${errorMessage(error)}`);
-            } finally {
-              if (occupiesSlot) runningTasks -= 1;
+              this.log(`[ilinkbot] persist cursor failed: ${errorMessage(error)}`);
             }
-          })().finally(() => {
-            this.inFlightTasks.delete(trackedTask);
-          });
-          this.inFlightTasks.add(trackedTask);
-        }
-
-        // 游标必须在本批消息全部派发之后再落盘：先存游标会让崩溃/重启丢掉这一批
-        // `msgs`（服务端已认为它们被消费），而重新拉取时不会再返回。
-        const cursor = response.get_updates_buf;
-        if (typeof cursor === 'string' && cursor.length > 0 && cursor !== credentials.getUpdatesBuf) {
-          credentials = snapshotCredentials({ ...credentials, getUpdatesBuf: cursor }, contextTokens);
-          try {
-            await this.saveCredentials(ctx.settings, credentials);
-          } catch (error) {
-            this.log(`[ilinkbot] persist cursor failed: ${errorMessage(error)}`);
           }
         }
+      } finally {
+        ctx.signal.removeEventListener('abort', forwardAbort);
+        if (this.runCancel === pollController) this.runCancel = null;
       }
+    };
+
+    const bodyPromise = runBody();
+    const trackedPoll = bodyPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.activePoll = trackedPoll;
+    try {
+      await bodyPromise;
     } finally {
-      ctx.signal.removeEventListener('abort', forwardAbort);
-      if (this.runCancel === pollController) this.runCancel = null;
+      if (this.activePoll === trackedPoll) this.activePoll = null;
       await this.drainInFlightTasks();
     }
   }

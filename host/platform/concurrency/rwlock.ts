@@ -131,9 +131,13 @@ export class AsyncRwLock {
     if (this.activeWriter) return;
 
     while (this.writerQueue.length > 0) {
+      const nextWriter = this.writerQueue[0]!;
+      if (nextWriter.settled || nextWriter.abortIfSignaled()) {
+        this.writerQueue.shift();
+        continue;
+      }
       if (this.activeReaders > 0) return;
-      const nextWriter = this.writerQueue.shift()!;
-      if (nextWriter.settled) continue;
+      this.writerQueue.shift();
       this.activeWriter = true;
       nextWriter.grant(this.issueWriterLease());
       return;
@@ -141,7 +145,7 @@ export class AsyncRwLock {
 
     while (this.readerQueue.length > 0) {
       const nextReader = this.readerQueue.shift()!;
-      if (nextReader.settled) continue;
+      if (nextReader.settled || nextReader.abortIfSignaled()) continue;
       this.activeReaders += 1;
       nextReader.grant(this.issueReaderLease());
     }

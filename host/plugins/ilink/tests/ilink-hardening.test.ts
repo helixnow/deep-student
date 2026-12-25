@@ -328,4 +328,145 @@ describe('IlinkBotPlugin lifecycle and credential hardening (F07)', () => {
       poll.mockRestore();
     }
   });
+
+  it('waits for an in-flight saveCredentials inside pollLoop before stop() resolves and dispatches zero post-stop tasks', async () => {
+    const base = createMemorySettings({
+      ...emptyCredentials(),
+      accountId: 'acc',
+      token: 'tok',
+      userId: 'owner',
+    });
+    const saveStarted = deferred<void>();
+    const saveRelease = deferred<void>();
+    const settings = {
+      ...base.settings,
+      saveSecret: async (key: string, value: string) => {
+        saveStarted.resolve();
+        await saveRelease.promise;
+        await base.settings.saveSecret(key, value);
+      },
+    };
+
+    const client = new IlinkClient();
+    let polls = 0;
+    const poll = vi.spyOn(client, 'getUpdates').mockImplementation(async () => {
+      if (polls++ === 0) {
+        return {
+          msgs: [{
+            message_id: 1,
+            from_user_id: 'owner',
+            session_id: 's1',
+            context_token: 'ctx-new',
+            item_list: [{ text_item: { text: '不应派发' } }],
+          }],
+          get_updates_buf: 'cursor-should-not-commit',
+        };
+      }
+      return { msgs: [] };
+    });
+
+    const dispatch = vi.fn(async () => ({ kind: 'ignored' as const }));
+    const plugin = new IlinkBotPlugin({
+      client,
+      events: { emit: () => undefined },
+      log: () => undefined,
+      drainTimeoutMs: 2_000,
+      tasks: {
+        isControlMessage: () => false,
+        dispatch,
+        cancelSession: async () => true,
+      },
+    });
+
+    const controller = new AbortController();
+    try {
+      const runPromise = plugin.run({ settings, signal: controller.signal, config: null, desktop: true });
+      await saveStarted.promise;
+
+      let stopResolved = false;
+      const stopPromise = plugin.stop(2_000).then(() => { stopResolved = true; });
+      // stop() must wait for activePoll to unwind rather than resolving while saveCredentials is pending.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(stopResolved).toBe(false);
+
+      saveRelease.resolve();
+      await Promise.all([stopPromise, runPromise]);
+      expect(stopResolved).toBe(true);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(plugin.pendingTaskCount()).toBe(0);
+      // Cursor must not advance past a batch aborted before dispatch.
+      expect(base.readCredentials().getUpdatesBuf).toBe('');
+    } finally {
+      poll.mockRestore();
+    }
+  });
+
+  it('validates timeoutMs up front in stop() and bounds hung poll unwinding within timeoutMs', async () => {
+    const base = createMemorySettings({
+      ...emptyCredentials(),
+      accountId: 'acc',
+      token: 'tok',
+      userId: 'owner',
+    });
+    const saveStarted = deferred<void>();
+    const saveRelease = deferred<void>();
+    const logs: string[] = [];
+    const settings = {
+      ...base.settings,
+      saveSecret: async (key: string, value: string) => {
+        saveStarted.resolve();
+        await saveRelease.promise;
+        await base.settings.saveSecret(key, value);
+      },
+    };
+
+    const client = new IlinkClient();
+    const poll = vi.spyOn(client, 'getUpdates').mockResolvedValueOnce({
+      msgs: [{
+        message_id: 1,
+        from_user_id: 'owner',
+        session_id: 's1',
+        context_token: 'ctx-hung',
+        item_list: [{ text_item: { text: '挂起保存后不应派发' } }],
+      }],
+      get_updates_buf: 'cursor-hung',
+    });
+
+    const dispatch = vi.fn(async () => ({ kind: 'ignored' as const }));
+    const plugin = new IlinkBotPlugin({
+      client,
+      events: { emit: () => undefined },
+      log: (msg) => logs.push(msg),
+      tasks: {
+        isControlMessage: () => false,
+        dispatch,
+        cancelSession: async () => true,
+      },
+    });
+
+    try {
+      // Invalid timeoutMs must reject even with zero in-flight tasks and no active poll.
+      await expect(plugin.stop(-1)).rejects.toThrow(RangeError);
+      await expect(plugin.stop(Number.NaN)).rejects.toThrow(RangeError);
+      await expect(plugin.stop(Number.POSITIVE_INFINITY)).rejects.toThrow(RangeError);
+
+      const controller = new AbortController();
+      const runPromise = plugin.run({ settings, signal: controller.signal, config: null, desktop: true });
+      await saveStarted.promise;
+
+      const startedAt = performance.now();
+      await plugin.stop(40);
+      expect(performance.now() - startedAt).toBeLessThan(1_000);
+      expect(logs.some((line) => line.includes('graceful stop timed out'))).toBe(true);
+
+      // Even after the hung saveCredentials eventually resolves, pollLoop must exit without dispatching.
+      saveRelease.resolve();
+      await runPromise;
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(base.readCredentials().getUpdatesBuf).toBe('');
+    } finally {
+      poll.mockRestore();
+    }
+  });
 });

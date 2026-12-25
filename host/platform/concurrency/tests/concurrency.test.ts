@@ -164,6 +164,37 @@ describe('AsyncSemaphore', () => {
     expect(sem.available()).toBe(1);
   });
 
+  it('does not grant a permit to a waiter whose shared AbortSignal aborted before its listener ran', async () => {
+    // Subcase A: earlier abort listener releases held lease while waiter sharing signal is queued.
+    const sem = new AsyncSemaphore(1);
+    const holder = await sem.acquire();
+    const ac = new AbortController();
+    ac.signal.addEventListener('abort', () => holder.release(), { once: true });
+
+    const abortedWaiter = sem.acquire({ signal: ac.signal });
+    ac.abort(new Error('shared-sem-abort'));
+
+    await expect(abortedWaiter).rejects.toThrow('shared-sem-abort');
+    expect(sem.available()).toBe(1);
+    expect(sem.pending()).toBe(0);
+
+    // Subcase B: permit skips the aborted waiter and transfers cleanly to the next live waiter.
+    const holder2 = await sem.acquire();
+    const ac2 = new AbortController();
+    ac2.signal.addEventListener('abort', () => holder2.release(), { once: true });
+
+    const skipped = sem.acquire({ signal: ac2.signal });
+    const live = sem.acquire();
+    ac2.abort(new Error('shared-sem-abort-2'));
+
+    await expect(skipped).rejects.toThrow('shared-sem-abort-2');
+    const liveLease = await live;
+    expect(sem.available()).toBe(0);
+    liveLease.release();
+    expect(sem.available()).toBe(1);
+    expect(sem.pending()).toBe(0);
+  });
+
   it('enforces timeoutMs cleanly without leaking permits or timers', async () => {
     vi.useFakeTimers();
     const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
@@ -235,6 +266,25 @@ describe('AsyncMutex', () => {
 
     expect(mutex.isLocked()).toBe(false);
     expect(await mutex.runExclusive(() => 'ok')).toBe('ok');
+  });
+
+  it('skips queued mutex waiter when an earlier shared-signal abort listener releases the holder', async () => {
+    const mutex = new AsyncMutex();
+    const holder = await mutex.acquire();
+    const ac = new AbortController();
+    ac.signal.addEventListener('abort', () => holder.release(), { once: true });
+
+    let ran = false;
+    const aborted = mutex.runExclusive(() => {
+      ran = true;
+      return 'should-not-run';
+    }, { signal: ac.signal });
+
+    ac.abort(new Error('shared-mutex-abort'));
+    await expect(aborted).rejects.toThrow('shared-mutex-abort');
+    expect(ran).toBe(false);
+    expect(mutex.isLocked()).toBe(false);
+    expect(mutex.pending()).toBe(0);
   });
 });
 
@@ -378,6 +428,59 @@ describe('AsyncRwLock', () => {
     expect(lock.readerCount()).toBe(2);
     r1.release();
     r2.release();
+    expect(lock.readerCount()).toBe(0);
+  });
+
+  it('does not grant a queued reader sharing an AbortSignal with an aborting queued writer', async () => {
+    const lock = new AsyncRwLock();
+    const r1 = await lock.acquireRead();
+    const ac = new AbortController();
+
+    const w1 = lock.acquireWrite({ signal: ac.signal });
+    const r2 = lock.acquireRead({ signal: ac.signal });
+    expect(lock.pendingWriters()).toBe(1);
+    expect(lock.pendingReaders()).toBe(1);
+
+    ac.abort(new Error('shared-rw-abort'));
+    await expect(w1).rejects.toThrow('shared-rw-abort');
+    await expect(r2).rejects.toThrow('shared-rw-abort');
+    // Reader count must stay 1 (only r1) with no leaked read lease blocking future writers.
+    expect(lock.readerCount()).toBe(1);
+    expect(lock.pendingWriters()).toBe(0);
+    expect(lock.pendingReaders()).toBe(0);
+
+    // A subsequent non-aborted reader still wakes while r1 holds read access, and writers work once released.
+    const ac2 = new AbortController();
+    const w2 = lock.acquireWrite({ signal: ac2.signal });
+    const r3Aborted = lock.acquireRead({ signal: ac2.signal });
+    const r4Live = lock.acquireRead();
+
+    ac2.abort(new Error('shared-rw-abort-2'));
+    await expect(w2).rejects.toThrow('shared-rw-abort-2');
+    await expect(r3Aborted).rejects.toThrow('shared-rw-abort-2');
+
+    const r4 = await r4Live;
+    expect(lock.readerCount()).toBe(2);
+    r1.release();
+    r4.release();
+    expect(lock.readerCount()).toBe(0);
+
+    // An earlier abort listener releasing the sole reader must also skip shared-signal writer & reader.
+    const r5 = await lock.acquireRead();
+    const ac3 = new AbortController();
+    ac3.signal.addEventListener('abort', () => r5.release(), { once: true });
+    const w3 = lock.acquireWrite({ signal: ac3.signal });
+    const r6Aborted = lock.acquireRead({ signal: ac3.signal });
+    const r7Live = lock.acquireRead();
+
+    ac3.abort(new Error('shared-rw-abort-3'));
+    await expect(w3).rejects.toThrow('shared-rw-abort-3');
+    await expect(r6Aborted).rejects.toThrow('shared-rw-abort-3');
+    expect(lock.hasWriter()).toBe(false);
+
+    const r7 = await r7Live;
+    expect(lock.readerCount()).toBe(1);
+    r7.release();
     expect(lock.readerCount()).toBe(0);
   });
 

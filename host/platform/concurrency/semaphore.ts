@@ -78,7 +78,7 @@ export class AsyncSemaphore {
   private drain(): void {
     while (this.availablePermits > 0 && this.waiters.length > 0) {
       const next = this.waiters.shift()!;
-      if (next.settled) continue;
+      if (next.settled || next.abortIfSignaled()) continue;
       this.availablePermits -= 1;
       next.grant(this.issueLease());
     }

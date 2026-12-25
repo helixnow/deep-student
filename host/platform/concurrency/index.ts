@@ -13,6 +13,7 @@ export {
   sleep,
   throwIfAborted,
   unrefTimer,
+  validateTimeoutMs,
   withTimeout,
   type AcquireOptions,
   type Lease,

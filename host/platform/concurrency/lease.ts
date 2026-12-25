@@ -43,6 +43,12 @@ export function createLease(onRelease: () => void): Lease {
 /** Internal queued waiter handle with synchronous grant and leak-free cancellation. */
 export interface QueuedWaiter {
   readonly settled: boolean;
+  /**
+   * Synchronously reject the waiter if its AbortSignal is already aborted
+   * (e.g. when an earlier listener on a shared AbortSignal triggered `drain()`
+   * before this waiter's own `abort` listener ran). Does not invoke `onRemoved`.
+   */
+  abortIfSignaled(): boolean;
   grant(lease: Lease): void;
 }
 
@@ -99,6 +105,15 @@ export function enqueueWaiter(
     const waiter: QueuedWaiter = {
       get settled(): boolean {
         return settled;
+      },
+      abortIfSignaled(): boolean {
+        if (settled || signal === undefined || !signal.aborted) {
+          return false;
+        }
+        settled = true;
+        cleanup();
+        reject(abortReasonOf(signal));
+        return true;
       },
       grant(lease: Lease): void {
         if (settled) {

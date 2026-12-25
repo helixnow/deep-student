@@ -627,12 +627,12 @@ export class AttemptLock {
   private readonly mutex = new AsyncMutex();
 
   async acquire(deadlineMs: number, cancel: CancellationToken): Promise<() => void> {
+    if (cancel.isCancelled()) {
+      throw new BiliRequestError('cancelled', '任务已取消');
+    }
     const immediate = this.mutex.tryAcquire();
     if (immediate !== null) {
       return immediate.release;
-    }
-    if (cancel.isCancelled()) {
-      throw new BiliRequestError('cancelled', '任务已取消');
     }
     const controller = new AbortController();
     let cancelled = false;
@@ -643,9 +643,15 @@ export class AttemptLock {
     const timeoutMs = Math.max(deadlineMs - Date.now(), 0);
     try {
       const lease = await this.mutex.acquire({ signal: controller.signal, timeoutMs });
+      if (cancelled || cancel.isCancelled()) {
+        lease.release();
+        throw new BiliRequestError('cancelled', '任务已取消');
+      }
       return lease.release;
     } catch (error) {
-      if (cancelled) throw new BiliRequestError('cancelled', '任务已取消');
+      if (cancelled || cancel.isCancelled()) {
+        throw new BiliRequestError('cancelled', '任务已取消');
+      }
       if (error instanceof TimeoutError) throw new BiliRequestError('timeout', '导入排队超时');
       throw error;
     }

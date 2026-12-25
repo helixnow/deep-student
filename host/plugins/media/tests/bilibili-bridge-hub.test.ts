@@ -192,6 +192,58 @@ it('cancelled_queued_media_request_rejects_without_leaking_slots', async () => {
   expect(hub.slots.available()).toBe(4);
 });
 
+it('same_tick_slot_grant_and_cancellation_sends_no_request_frame_and_leaks_zero_slots', async () => {
+  const [hub, id, channel] = paired();
+  hub.approve(id);
+
+  // Fill all 4 global slots while mediaSlots stays free (2 available).
+  const heldSlots = [
+    await hub.slots.acquire(),
+    await hub.slots.acquire(),
+    await hub.slots.acquire(),
+    await hub.slots.acquire(),
+  ];
+  expect(hub.slots.available()).toBe(0);
+  expect(hub.mediaSlots.available()).toBe(2);
+
+  // Media request queues on `slots`; release one slot and cancel on the exact same tick.
+  const mediaReq = mediaRequest(888);
+  const mediaExec = hub.executeOn(id, mediaReq, false);
+  await until(() => hub.slots.pending() === 1);
+  heldSlots[0]!.release();
+  (mediaReq.cancel as Cancellation).cancel();
+  await expect(mediaExec).rejects.toMatchObject({ payload: { code: 'bilibili-cancelled' } });
+  expect(channel.sent.some(text => text.includes('"id":888'))).toBe(false);
+  expect(hub.slots.available()).toBe(1);
+  expect(hub.mediaSlots.available()).toBe(2);
+
+  // Re-saturate `slots` and test the same-tick grant + cancel guard for a non-media `api` request too.
+  heldSlots[0] = await hub.slots.acquire();
+  const apiReq: BridgeRequest = {
+    id: 889,
+    attemptId: 'attempt-1',
+    kind: 'api',
+    method: 'GET',
+    url: new URL('https://api.bilibili.com/x/web-interface/nav'),
+    headers: {},
+    body: new Uint8Array(0),
+    maxBytes: 1024,
+    deadlineMs: Date.now() + 24_000,
+    cancel: new Cancellation(),
+  };
+  const apiExec = hub.executeOn(id, apiReq, false);
+  await until(() => hub.slots.pending() === 1);
+  heldSlots[0]!.release();
+  (apiReq.cancel as Cancellation).cancel();
+  await expect(apiExec).rejects.toMatchObject({ payload: { code: 'bilibili-cancelled' } });
+  expect(channel.sent.some(text => text.includes('"id":889'))).toBe(false);
+
+  for (let i = 1; i < heldSlots.length; i += 1) heldSlots[i]!.release();
+  expect(hub.slots.available()).toBe(4);
+  expect(hub.mediaSlots.available()).toBe(2);
+  expect(hub.pendingCount()).toBe(0);
+});
+
 it('parse_control only accepts the three browser control frame shapes', () => {
   expect(parseBridgeControl({ type: 'response_end', id: 7 }))
     .toEqual({ id: 7, reply: { type: 'end' } satisfies BridgeReply });
