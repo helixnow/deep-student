@@ -1,59 +1,87 @@
 /**
  * 自动同步（R07-autosync）单测
  *
- * 覆盖三层：
+ * 覆盖四层：
  * 1. createAutoSyncScheduler 的时序：启动延迟、固定间隔、失败指数退避与封顶、
  *    skipped 不影响退避计数、关闭开关后停止调度；
  * 2. performAutoSyncOnce 的安全防线：无配置 / 缺凭据 / 凭据状态查询失败时
  *    绝不执行同步（fail-close），与全局同步锁互斥，断层预检 fail-close；
- * 3. useAutoSyncStore：默认关闭、持久化白名单，以及损坏 localStorage 的恢复。
+ * 3. 跨标签页设备绑定、持久化撤回屏障（D9/D10）、storage 事件与冷重启防护；
+ * 4. useAutoSyncStore：默认关闭、持久化白名单，以及损坏 localStorage 的恢复。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MergeStrategy } from '@/types/dataGovernance';
 
-const invoke = vi.hoisted(() => vi.fn());
-vi.mock('@tauri-apps/api/core', () => ({ invoke }));
+const { invoke, listen, mockRunSync } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listen: vi.fn(async () => () => {}),
+  mockRunSync: vi.fn(),
+}));
+
+// Count the host command, including its arguments, only after listener setup and preflight.
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (command: string, args?: Record<string, unknown>) => {
+    if (command !== 'data_governance_run_sync_with_progress') return invoke(command, args);
+    const { direction, cloudConfig, strategy, ...extra } = args ?? {};
+    return mockRunSync(direction, cloudConfig, strategy, ...Object.values(extra));
+  },
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 vi.mock('@/utils/cloudStorageApi', async original => ({
   ...await original<typeof import('@/utils/cloudStorageApi')>(),
   getDeviceId: vi.fn(async () => 'current-device'),
   loadStoredCloudStorageConfigWithCredentials: vi.fn(),
   getCredentialStatus: vi.fn(),
+  resolveCloudStorageConfig: vi.fn(),
 }));
 
-vi.mock('@/api/dataGovernance', () => ({
+vi.mock('@/api/dataGovernance', async original => ({
+  runSyncWithProgress: (await original<typeof import('@/api/dataGovernance')>()).runSyncWithProgress,
   DataGovernanceApi: {
     detectPruneGap: vi.fn(),
     countRecordConflicts: vi.fn(async () => ({ total_groups: 0, per_database: {} })),
     listQuarantine: vi.fn(async () => []),
   },
-  runSyncWithProgress: vi.fn(),
 }));
 
 import {
+  __resetSyncProgressListenerForTests,
   __resetSyncStrategyHydrationForTests,
-  AUTO_SYNC_STARTUP_DELAY_MS,
   AUTO_SYNC_INTERVAL_MS,
-  pauseAutoSyncAfterRestore,
+  AUTO_SYNC_REVOCATION_BARRIER_KEY,
+  AUTO_SYNC_STARTUP_DELAY_MS,
+  AUTO_SYNC_STORAGE_KEY,
+  SYNC_MERGE_STRATEGY_SETTING_KEY,
+  SYNC_MERGE_STRATEGY_STORAGE_KEY,
+  SYNC_STRATEGY_REVIEW_KEY,
+  beginPendingAutoSyncRevocation,
   classifyAutoSyncSkip,
+  completePendingAutoSyncRevocation,
   createAutoSyncScheduler,
+  ensureAutoSyncSchedulerStarted,
+  getAutoSyncRevocationBarrier,
+  pauseAutoSyncAfterRestore,
   performAutoSyncOnce,
   useAutoSyncStore,
   useGlobalSyncStore,
   type AutoSyncOutcome,
 } from '../syncStatusStore';
 import {
-  loadStoredCloudStorageConfigWithCredentials,
   getCredentialStatus,
   getDeviceId,
+  loadStoredCloudStorageConfigWithCredentials,
+  resolveCloudStorageConfig,
   type CloudStorageConfig,
 } from '@/utils/cloudStorageApi';
-import { DataGovernanceApi, runSyncWithProgress } from '@/api/dataGovernance';
+import { DataGovernanceApi } from '@/api/dataGovernance';
 import { useSystemStatusStore } from '../systemStatusStore';
 
 const mockLoadConfig = vi.mocked(loadStoredCloudStorageConfigWithCredentials);
+const mockResolveConfig = vi.mocked(resolveCloudStorageConfig);
 const mockCredentialStatus = vi.mocked(getCredentialStatus);
 const mockDetectPruneGap = vi.mocked(DataGovernanceApi.detectPruneGap);
-const mockRunSync = vi.mocked(runSyncWithProgress);
 
 const webdavConfig: CloudStorageConfig = {
   provider: 'webdav',
@@ -73,6 +101,30 @@ const noCredentialsConfigured = {
   ftpPasswordConfigured: false,
   encryptionPasswordConfigured: false,
 };
+
+let storedStrategy: MergeStrategy | null = null;
+let strategyRev = 1;
+
+function resetStrategyHost(initial: MergeStrategy | null = null) {
+  storedStrategy = initial;
+  strategyRev = 1;
+  invoke.mockReset().mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === 'get_settings_by_prefix' && args?.prefix === SYNC_MERGE_STRATEGY_SETTING_KEY) {
+      return storedStrategy
+        ? [[SYNC_MERGE_STRATEGY_SETTING_KEY, storedStrategy, `2026-12-25T00:00:0${strategyRev}Z`]]
+        : [];
+    }
+    if (command === 'get_setting' && args?.key === SYNC_MERGE_STRATEGY_SETTING_KEY) {
+      return storedStrategy;
+    }
+    if (command === 'save_setting' && args?.key === SYNC_MERGE_STRATEGY_SETTING_KEY) {
+      storedStrategy = args.value as MergeStrategy;
+      strategyRev += 1;
+      return true;
+    }
+    return null;
+  });
+}
 
 describe('createAutoSyncScheduler', () => {
   const timings = {
@@ -150,19 +202,16 @@ describe('createAutoSyncScheduler', () => {
     await vi.advanceTimersByTimeAsync(timings.startupDelayMs);
     expect(run).toHaveBeenCalledTimes(1);
     expect(scheduler.getConsecutiveFailures()).toBe(1);
-    // 第 1 次失败后：10s * 2^1 = 20s
     expect(scheduler.computeNextDelayMs()).toBe(20_000);
 
     await vi.advanceTimersByTimeAsync(19_999);
     expect(run).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(run).toHaveBeenCalledTimes(2);
-    // 第 2 次失败后：10s * 2^2 = 40s（正好到上限）
     expect(scheduler.computeNextDelayMs()).toBe(40_000);
 
     await vi.advanceTimersByTimeAsync(40_000);
     expect(run).toHaveBeenCalledTimes(3);
-    // 第 3 次失败后：10s * 2^3 = 80s → 封顶 40s
     expect(scheduler.getConsecutiveFailures()).toBe(3);
     expect(scheduler.computeNextDelayMs()).toBe(40_000);
   });
@@ -220,13 +269,11 @@ describe('createAutoSyncScheduler', () => {
     await vi.advanceTimersByTimeAsync(timings.startupDelayMs);
     expect(scheduler.getConsecutiveFailures()).toBe(1);
 
-    // skipped_unconfigured：计数保持 1，退避间隔不变
     await vi.advanceTimersByTimeAsync(20_000);
     expect(run).toHaveBeenCalledTimes(2);
     expect(scheduler.getConsecutiveFailures()).toBe(1);
     expect(scheduler.computeNextDelayMs()).toBe(20_000);
 
-    // skipped_busy：同样不影响计数
     await vi.advanceTimersByTimeAsync(20_000);
     expect(run).toHaveBeenCalledTimes(3);
     expect(scheduler.getConsecutiveFailures()).toBe(1);
@@ -263,7 +310,6 @@ describe('createAutoSyncScheduler', () => {
 
     enabled = false;
     await vi.advanceTimersByTimeAsync(timings.intervalMs);
-    // 定时器触发但 tick 因开关关闭直接返回，也不再排下一轮
     expect(run).toHaveBeenCalledTimes(1);
     expect(scheduler.isScheduled()).toBe(false);
   });
@@ -272,30 +318,52 @@ describe('createAutoSyncScheduler', () => {
 describe('performAutoSyncOnce', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
+    __resetSyncProgressListenerForTests();
     __resetSyncStrategyHydrationForTests();
-    invoke.mockResolvedValue(null);
-    useGlobalSyncStore.setState({ isSyncing: false, source: null, syncStrategy: 'keep_latest', hasUnsavedCloudDraft: false });
+    resetStrategyHost(null);
+    listen.mockResolvedValue(() => {});
+    vi.mocked(getDeviceId).mockReset().mockResolvedValue('current-device');
+    mockResolveConfig.mockReset().mockResolvedValue(webdavConfig);
+    useGlobalSyncStore.setState({
+      isSyncing: false,
+      source: null,
+      syncStrategy: 'keep_latest',
+      hasUnsavedCloudDraft: false,
+      strategySave: null,
+      failedStrategy: null,
+      strategyReviewCheck: null,
+    });
+    useAutoSyncStore.setState({
+      enabled: false,
+      enabledForDevice: undefined,
+      revocationBarrier: null,
+      revocationPending: false,
+    });
   });
 
   it('loads the saved manual resolution policy before the first background run', async () => {
+    resetStrategyHost('manual');
     mockLoadConfig.mockResolvedValue(webdavConfig);
     mockCredentialStatus.mockResolvedValue(allCredentialsConfigured);
     mockDetectPruneGap.mockResolvedValue({ has_gap: false } as never);
     mockRunSync.mockResolvedValue({ success: true } as never);
-    invoke.mockResolvedValueOnce('manual');
+
     await expect(performAutoSyncOnce()).resolves.toBe('success');
-    expect(invoke).toHaveBeenCalledWith('get_setting', { key: 'sync.merge_strategy' });
+    expect(invoke).toHaveBeenCalledWith('get_settings_by_prefix', { prefix: 'sync.merge_strategy' });
     expect(mockRunSync).toHaveBeenCalledWith('bidirectional', webdavConfig, 'manual');
   });
 
   it('honors an explicit strategy change during the cloud preflight', async () => {
+    await useGlobalSyncStore.getState().hydrateSyncStrategy();
     mockLoadConfig.mockResolvedValue(webdavConfig);
     mockCredentialStatus.mockResolvedValue(allCredentialsConfigured);
     mockDetectPruneGap.mockImplementationOnce(async () => {
-      useGlobalSyncStore.getState().setSyncStrategy('keep_local');
+      void useGlobalSyncStore.getState().setSyncStrategy('keep_local');
       return { has_gap: false } as never;
     });
     mockRunSync.mockResolvedValue({ success: true } as never);
+
     await expect(performAutoSyncOnce()).resolves.toBe('success');
     expect(mockRunSync).toHaveBeenCalledWith('bidirectional', webdavConfig, 'keep_local');
   });
@@ -337,21 +405,23 @@ describe('performAutoSyncOnce', () => {
       expect(mockLoadConfig).not.toHaveBeenCalled();
       expect(mockRunSync).not.toHaveBeenCalled();
       expect(useAutoSyncStore.getState().enabled).toBe(false);
-      expect(JSON.parse(localStorage.getItem('dstu-auto-sync')!).state.enabled).toBe(false);
+      expect(JSON.parse(localStorage.getItem(AUTO_SYNC_STORAGE_KEY)!).state.enabled).toBe(false);
     } finally {
       useAutoSyncStore.setState(previous);
     }
   });
 
-  it('binds already enabled schedules on upgrade without changing the interval', async () => {
+  it('pauses an unbound schedule before reading cloud credentials, even without hydration', async () => {
     const previous = useAutoSyncStore.getState();
     try {
       useAutoSyncStore.setState({ enabled: true, enabledForDevice: undefined, intervalPreset: '6h' });
-      mockLoadConfig.mockResolvedValue(null);
-      await performAutoSyncOnce();
+      await expect(performAutoSyncOnce()).resolves.toBe('skipped_unconfigured');
+      expect(mockLoadConfig).not.toHaveBeenCalled();
       await useAutoSyncStore.persist.rehydrate();
       expect(useAutoSyncStore.getState()).toMatchObject({
-        enabled: true, enabledForDevice: 'current-device', intervalPreset: '6h',
+        enabled: false,
+        enabledForDevice: undefined,
+        intervalPreset: '6h',
       });
     } finally {
       useAutoSyncStore.setState(previous);
@@ -383,7 +453,6 @@ describe('performAutoSyncOnce', () => {
 
     await expect(performAutoSyncOnce()).resolves.toBe('skipped_busy');
     expect(mockRunSync).not.toHaveBeenCalled();
-    // 手动入口的占用不能被自动同步释放
     expect(useGlobalSyncStore.getState()).toMatchObject({
       isSyncing: true,
       source: 'manual',
@@ -433,7 +502,6 @@ describe('performAutoSyncOnce', () => {
     mockLoadConfig.mockResolvedValue(webdavConfig);
     mockCredentialStatus.mockResolvedValue(allCredentialsConfigured);
     mockDetectPruneGap.mockResolvedValue({ has_gap: false } as never);
-    // backup-common 的跨进程锁（acquireProcessOperationLockAt）拒绝文案
     mockRunSync.mockRejectedValue(
       new Error(
         '另一个客户端进程正在执行数据治理操作（holder={"operation_id":"sync-1","kind":"sync"}）: 锁文件已存在',
@@ -441,7 +509,6 @@ describe('performAutoSyncOnce', () => {
     );
 
     await expect(performAutoSyncOnce()).resolves.toBe('skipped_busy');
-    // 跳过也要释放全局锁，不能把本进程的同步入口锁死
     expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
   });
 
@@ -462,19 +529,71 @@ describe('performAutoSyncOnce', () => {
 describe('automatic sync session boundaries', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
+    __resetSyncProgressListenerForTests();
+    __resetSyncStrategyHydrationForTests();
+    resetStrategyHost(null);
+    listen.mockResolvedValue(() => {});
+    vi.mocked(getDeviceId).mockReset().mockResolvedValue('current-device');
     vi.useFakeTimers();
     useGlobalSyncStore.setState(useGlobalSyncStore.getInitialState());
     useAutoSyncStore.setState(useAutoSyncStore.getInitialState());
     useSystemStatusStore.setState(useSystemStatusStore.getInitialState());
     mockCredentialStatus.mockResolvedValue(allCredentialsConfigured);
     mockLoadConfig.mockResolvedValue(webdavConfig);
+    mockResolveConfig.mockResolvedValue(webdavConfig);
     mockDetectPruneGap.mockResolvedValue({ has_gap: false } as never);
     mockRunSync.mockResolvedValue({ success: true } as never);
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     pauseAutoSyncAfterRestore();
+    localStorage.clear();
     vi.useRealTimers();
+  });
+
+  it.each([
+    { version: 1, state: { enabled: true }, preset: '15m' },
+    { version: 2, state: { enabled: true, intervalPreset: '6h' }, preset: '6h' },
+    { version: 2, state: { enabled: true, enabledForDevice: '  ', intervalPreset: '1h' }, preset: '1h' },
+  ])('requires explicit consent after hydrating an unbound v$version schedule ($preset)', async ({ version, state, preset }) => {
+    localStorage.setItem(AUTO_SYNC_STORAGE_KEY, JSON.stringify({ version, state }));
+    await useAutoSyncStore.persist.rehydrate();
+    ensureAutoSyncSchedulerStarted();
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    expect(getDeviceId).not.toHaveBeenCalled();
+    expect(mockLoadConfig).not.toHaveBeenCalled();
+    expect(mockRunSync).not.toHaveBeenCalled();
+    expect(useAutoSyncStore.getState()).toMatchObject({ enabled: false, enabledForDevice: undefined, intervalPreset: preset });
+    expect(JSON.parse(localStorage.getItem(AUTO_SYNC_STORAGE_KEY)!).state.enabled).toBe(false);
+    useAutoSyncStore.getState().setEnabled(true);
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    expect(mockRunSync).toHaveBeenCalledOnce();
+    expect(useAutoSyncStore.getState().intervalPreset).toBe(preset);
+  });
+
+  it.each([false, true])('refuses a replayed device after restarting before the first tick (offline: %s)', async offline => {
+    vi.mocked(getDeviceId).mockResolvedValue('original');
+    useAutoSyncStore.getState().setEnabled(true);
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS - 1);
+    const snapshot = localStorage.getItem(AUTO_SYNC_STORAGE_KEY)!;
+    pauseAutoSyncAfterRestore();
+    localStorage.setItem(AUTO_SYNC_STORAGE_KEY, snapshot);
+    vi.mocked(getDeviceId).mockResolvedValue('restored');
+    await useAutoSyncStore.persist.rehydrate();
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(!offline);
+    ensureAutoSyncSchedulerStarted();
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+    if (offline) {
+      online.mockReturnValue(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(mockRunSync).not.toHaveBeenCalled();
+    expect(mockLoadConfig).not.toHaveBeenCalled();
+    expect(JSON.parse(snapshot).state).toMatchObject({ enabled: true, enabledForDevice: 'original' });
+    expect(useAutoSyncStore.getState()).toMatchObject({ enabled: false, enabledForDevice: undefined });
+    expect(JSON.parse(localStorage.getItem(AUTO_SYNC_STORAGE_KEY)!).state.enabled).toBe(false);
   });
 
   it('preserves the session result and backoff for an incomplete transfer until a verified success', async () => {
@@ -539,6 +658,17 @@ describe('automatic sync session boundaries', () => {
     expect(useAutoSyncStore.getState()).toMatchObject({ enabled: false, lastOutcome: null });
   });
 
+  it('does not submit an old preflight or revoke a replacement binding', async () => {
+    useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+    mockDetectPruneGap.mockImplementationOnce(async () => {
+      useAutoSyncStore.setState({ enabledForDevice: 'replacement' });
+      return { has_gap: false } as never;
+    });
+    await expect(performAutoSyncOnce()).resolves.toBe('skipped_unconfigured');
+    expect(mockRunSync).not.toHaveBeenCalled();
+    expect(useAutoSyncStore.getState()).toMatchObject({ enabled: true, enabledForDevice: 'replacement' });
+  });
+
   it.each(['before', 'during'])('leaves local backup maintenance intact when it starts %s preflight', async when => {
     const enter = () => useSystemStatusStore.getState().enterMaintenanceMode('local backup');
     if (when === 'before') enter();
@@ -554,27 +684,486 @@ describe('automatic sync session boundaries', () => {
     mockRunSync.mockRejectedValueOnce({ code: 'E_SYNC_LEASE_HELD', message: 'lease held' });
     await expect(performAutoSyncOnce()).resolves.toBe('skipped_lease_held');
   });
+
+  describe('tabs sharing automatic sync settings', () => {
+    const key = AUTO_SYNC_STORAGE_KEY;
+
+    async function startPendingOptIn() {
+      vi.resetModules();
+      const peer = await import('../syncStatusStore');
+      let finish!: (device: string) => void;
+      vi.mocked(getDeviceId).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      peer.useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getDeviceId).toHaveBeenCalledOnce();
+      expect(peer.useAutoSyncStore.getState().enabled).toBe(false);
+      return { peer, finish };
+    }
+
+    it.each(['disable', 'restore', 'remove', 'replace', 'change interval'])(
+      'does not publish a pending opt-in after another tab chooses to %s',
+      async action => {
+        const { peer, finish } = await startPendingOptIn();
+
+        if (action === 'disable') {
+          useAutoSyncStore.getState().setEnabled(true);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(useAutoSyncStore.getState().enabled).toBe(true);
+          useAutoSyncStore.getState().setEnabled(false);
+        } else if (action === 'restore') pauseAutoSyncAfterRestore();
+        else if (action === 'remove') localStorage.removeItem(key);
+        else if (action === 'replace') {
+          useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'replacement', intervalPreset: '6h' });
+        } else useAutoSyncStore.getState().setIntervalPreset('1h');
+
+        const saved = localStorage.getItem(key);
+        const write = vi.spyOn(localStorage, 'setItem');
+        finish('current-device');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(write).not.toHaveBeenCalledWith(key, expect.anything());
+        expect(localStorage.getItem(key)).toBe(saved);
+        expect(peer.useAutoSyncStore.getState().enabled).toBe(false);
+        await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+        expect(mockLoadConfig).not.toHaveBeenCalled();
+        expect(mockRunSync).not.toHaveBeenCalled();
+      },
+    );
+
+    it('remains off after reopening before the first tick if a peer revoked a pending opt-in', async () => {
+      const { finish } = await startPendingOptIn();
+      useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(0);
+      useAutoSyncStore.getState().setEnabled(false);
+      finish('current-device');
+      await vi.advanceTimersByTimeAsync(0);
+
+      vi.clearAllTimers();
+      vi.resetModules();
+      const reopened = await import('../syncStatusStore');
+      reopened.ensureAutoSyncSchedulerStarted();
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+      expect(reopened.useAutoSyncStore.getState().enabled).toBe(false);
+    });
+
+    it('lets only the latest of two pending opt-ins bind the device', async () => {
+      const { peer, finish } = await startPendingOptIn();
+      let confirm!: (device: string) => void;
+      vi.mocked(getDeviceId).mockReturnValueOnce(new Promise(resolve => { confirm = resolve; }));
+      useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(0);
+      const pending = localStorage.getItem(key);
+      finish('old-device');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(localStorage.getItem(key)).toBe(pending);
+      expect(peer.useAutoSyncStore.getState().enabled).toBe(false);
+      confirm('current-device');
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).toHaveBeenCalledOnce();
+      expect(useAutoSyncStore.getState().enabledForDevice).toBe('current-device');
+    });
+
+    it('rejects a pending opt-in if a previously readable snapshot becomes unavailable', async () => {
+      const { peer, finish } = await startPendingOptIn();
+      const saved = localStorage.getItem(key);
+      const read = vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new Error('unavailable'); });
+      finish('current-device');
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      read.mockRestore();
+      expect(localStorage.getItem(key)).toBe(saved);
+      expect(peer.useAutoSyncStore.getState().enabled).toBe(false);
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('does not persist a memory-only opt-in over a peer disable while reads are unavailable', async () => {
+      localStorage.removeItem(key);
+      const read = vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new Error('unavailable'); });
+      const { peer, finish } = await startPendingOptIn();
+      useAutoSyncStore.getState().setEnabled(false);
+      const write = vi.spyOn(localStorage, 'setItem');
+      finish('current-device');
+      await vi.advanceTimersByTimeAsync(0);
+      read.mockRestore();
+      expect(write).not.toHaveBeenCalledWith(key, expect.anything());
+      expect(JSON.parse(localStorage.getItem(key)!).state.enabled).toBe(false);
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+      expect(peer.useAutoSyncStore.getState().enabled).toBe(false);
+    });
+
+    async function startPeer() {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+      vi.resetModules();
+      const peer = await import('../syncStatusStore');
+      expect(peer.useAutoSyncStore).not.toBe(useAutoSyncStore);
+      expect(peer.useAutoSyncStore.getState().enabled).toBe(true);
+      peer.ensureAutoSyncSchedulerStarted();
+      return peer;
+    }
+
+    it.each(['disable', 'restore', 'remove'])('stops a stale timer after %s in another tab', async action => {
+      const peer = await startPeer();
+      if (action === 'disable') useAutoSyncStore.getState().setEnabled(false);
+      else if (action === 'restore') pauseAutoSyncAfterRestore();
+      else localStorage.removeItem(key);
+      const saved = localStorage.getItem(key);
+      const write = vi.spyOn(localStorage, 'setItem');
+
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS + AUTO_SYNC_INTERVAL_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+      expect(getDeviceId).not.toHaveBeenCalled();
+      expect(mockLoadConfig).not.toHaveBeenCalled();
+      expect(peer.useAutoSyncStore.getState()).toMatchObject({ enabled: false, enabledForDevice: undefined });
+      expect(write).not.toHaveBeenCalledWith(key, expect.anything());
+      expect(localStorage.getItem(key)).toBe(saved);
+    });
+
+    it('checks for a remote disable during the final device lookup', async () => {
+      const peer = await startPeer();
+      vi.mocked(getDeviceId).mockResolvedValueOnce('current-device').mockImplementationOnce(async () => {
+        useAutoSyncStore.getState().setEnabled(false);
+        return 'current-device';
+      });
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+      expect(peer.useAutoSyncStore.getState().enabled).toBe(false);
+    });
+
+    it('does not persist a skipped outcome over a restore pause', async () => {
+      await startPeer();
+      mockLoadConfig.mockImplementationOnce(async () => {
+        pauseAutoSyncAfterRestore();
+        return null;
+      });
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockLoadConfig).toHaveBeenCalledOnce();
+      expect(mockRunSync).not.toHaveBeenCalled();
+      expect(JSON.parse(localStorage.getItem(key)!).state).toMatchObject({ enabled: false, lastOutcome: null });
+    });
+
+    it.each(['disable', 'replace'])('drops a late result after another tab chooses to %s', async action => {
+      const peer = await startPeer();
+      let reject!: (error: Error) => void;
+      mockRunSync.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).toHaveBeenCalledOnce();
+      if (action === 'disable') useAutoSyncStore.getState().setEnabled(false);
+      else useAutoSyncStore.setState({ enabledForDevice: 'replacement' });
+      const saved = localStorage.getItem(key);
+
+      reject(new Error('late failure'));
+      await vi.advanceTimersByTimeAsync(2 * AUTO_SYNC_INTERVAL_MS);
+      expect(localStorage.getItem(key)).toBe(saved);
+      expect(peer.useAutoSyncStore.getState().lastOutcome).toBeNull();
+      expect(mockRunSync).toHaveBeenCalledOnce();
+    });
+
+    it('keeps an unchanged binding while offline and syncs after reconnecting', async () => {
+      const peer = await startPeer();
+      const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(getDeviceId).not.toHaveBeenCalled();
+      online.mockReturnValue(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(mockRunSync).toHaveBeenCalledOnce();
+      expect(peer.useAutoSyncStore.getState()).toMatchObject({
+        enabled: true, enabledForDevice: 'current-device', lastOutcome: 'success',
+      });
+    });
+
+    it.each(['getItem', 'setItem'] as const)('keeps an in-memory opt-in if %s has always failed', async method => {
+      localStorage.removeItem(key);
+      vi.spyOn(localStorage, method).mockImplementation(() => { throw new Error('unavailable'); });
+      vi.resetModules();
+      const peer = await import('../syncStatusStore');
+      peer.useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).toHaveBeenCalledOnce();
+      expect(peer.useAutoSyncStore.getState().lastOutcome).toBe('success');
+    });
+
+    it('honors another tab’s disable when storage becomes available before the first tick', async () => {
+      localStorage.removeItem(key);
+      const write = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('unavailable'); });
+      vi.resetModules();
+      const peer = await import('../syncStatusStore');
+      peer.useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(peer.useAutoSyncStore.getState().enabled).toBe(true);
+      write.mockRestore();
+      useAutoSyncStore.getState().setEnabled(false);
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+      expect(JSON.parse(localStorage.getItem(key)!).state.enabled).toBe(false);
+    });
+  });
+
+  describe('durable pending-revocation & cross-window consent barriers (D9 / D10)', () => {
+    const bindingKey = AUTO_SYNC_STORAGE_KEY;
+    const barrierKey = AUTO_SYNC_REVOCATION_BARRIER_KEY;
+
+    function blockBindingWrites() {
+      const originalSetItem = localStorage.setItem.bind(localStorage);
+      const originalRemoveItem = localStorage.removeItem.bind(localStorage);
+      const setSpy = vi.spyOn(localStorage, 'setItem').mockImplementation((k: string, v: string) => {
+        if (k === bindingKey) throw new Error('transient binding write failure');
+        originalSetItem(k, v);
+      });
+      const removeSpy = vi.spyOn(localStorage, 'removeItem').mockImplementation((k: string) => {
+        if (k === bindingKey) throw new Error('transient binding remove failure');
+        originalRemoveItem(k);
+      });
+      return () => {
+        setSpy.mockRestore();
+        removeSpy.mockRestore();
+      };
+    }
+
+    it('D9: Window A fails revocation save -> freshly initialized Window B sees durable barrier and dispatches 0 auto-syncs', async () => {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+      expect(JSON.parse(localStorage.getItem(bindingKey)!).state.enabled).toBe(true);
+
+      const restoreStorage = blockBindingWrites();
+      try {
+        useAutoSyncStore.getState().setEnabled(false);
+      } finally {
+        restoreStorage();
+      }
+
+      // Window A surfaces warning and retains durable barrier while stale binding remains.
+      expect(useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+      expect(getAutoSyncRevocationBarrier()).toMatchObject({
+        reason: 'revoke',
+        deviceId: 'current-device',
+      });
+      expect(JSON.parse(localStorage.getItem(bindingKey)!).state.enabled).toBe(true);
+      expect(localStorage.getItem(barrierKey)).toBeTruthy();
+
+      // Newly opened Window B (independent module/store reading same localStorage).
+      vi.resetModules();
+      const windowB = await import('../syncStatusStore');
+      expect(windowB.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+      windowB.ensureAutoSyncSchedulerStarted();
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS + AUTO_SYNC_INTERVAL_MS);
+      await expect(windowB.performAutoSyncOnce()).resolves.toBe('skipped_unconfigured');
+      expect(mockLoadConfig).not.toHaveBeenCalled();
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('D9: already-open Window B reacts immediately to cross-window storage event for revocation barrier', async () => {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+      vi.resetModules();
+      const windowB = await import('../syncStatusStore');
+      expect(windowB.useAutoSyncStore.getState().enabled).toBe(true);
+      windowB.ensureAutoSyncSchedulerStarted();
+
+      // Window A fails revocation save -> persists barrier while stale binding remains.
+      const restoreStorage = blockBindingWrites();
+      try {
+        useAutoSyncStore.getState().setEnabled(false);
+      } finally {
+        restoreStorage();
+      }
+
+      // Simulate browser cross-window storage notification arriving in Window B.
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: barrierKey,
+        newValue: localStorage.getItem(barrierKey),
+      }));
+
+      expect(windowB.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS + AUTO_SYNC_INTERVAL_MS);
+      expect(mockLoadConfig).not.toHaveBeenCalled();
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('D10: revocation fails -> cold restart before retry dispatches 0 -> retry succeeds -> marker clears & cold restart still dispatches 0', async () => {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+
+      // Transient revocation persistence failure (e.g. before retry succeeds).
+      const restoreStorage = blockBindingWrites();
+      try {
+        useAutoSyncStore.getState().setEnabled(false);
+      } finally {
+        restoreStorage();
+      }
+      expect(useAutoSyncStore.getState().revocationPending).toBe(true);
+      expect(JSON.parse(localStorage.getItem(bindingKey)!).state.enabled).toBe(true);
+
+      // Simulate full cold restart BEFORE retry: reset all in-memory stores & timers,
+      // keeping localStorage (including stale enabled:true binding + durable barrier).
+      vi.clearAllTimers();
+      vi.resetModules();
+      const coldBeforeRetry = await import('../syncStatusStore');
+      expect(coldBeforeRetry.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+      coldBeforeRetry.ensureAutoSyncSchedulerStarted();
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS + AUTO_SYNC_INTERVAL_MS);
+      expect(mockLoadConfig).not.toHaveBeenCalled();
+      expect(mockRunSync).not.toHaveBeenCalled();
+
+      // Now user explicitly retries revocation after storage recovers.
+      expect(coldBeforeRetry.useAutoSyncStore.getState().retryPendingRevocation()).toBe(true);
+      expect(coldBeforeRetry.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: false,
+        revocationBarrier: null,
+      });
+      expect(localStorage.getItem(barrierKey)).toBeNull();
+      expect(JSON.parse(localStorage.getItem(bindingKey)!).state.enabled).toBe(false);
+
+      // Second cold restart AFTER retry succeeded: barrier cleared and still 0 dispatches.
+      vi.clearAllTimers();
+      vi.resetModules();
+      const coldAfterRetry = await import('../syncStatusStore');
+      expect(coldAfterRetry.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: false,
+        revocationBarrier: null,
+      });
+      coldAfterRetry.ensureAutoSyncSchedulerStarted();
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS + AUTO_SYNC_INTERVAL_MS);
+      expect(mockLoadConfig).not.toHaveBeenCalled();
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('D10: beginPendingAutoSyncRevocation blocks cold restarts until completePendingAutoSyncRevocation succeeds', async () => {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+      beginPendingAutoSyncRevocation('restore', 'current-device');
+
+      expect(useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        revocationPending: true,
+      });
+      expect(localStorage.getItem(barrierKey)).toBeTruthy();
+
+      vi.clearAllTimers();
+      vi.resetModules();
+      const restarted = await import('../syncStatusStore');
+      restarted.ensureAutoSyncSchedulerStarted();
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+
+      expect(restarted.completePendingAutoSyncRevocation()).toBe(true);
+      expect(localStorage.getItem(barrierKey)).toBeNull();
+      expect(JSON.parse(localStorage.getItem(bindingKey)!).state.enabled).toBe(false);
+    });
+
+    it('explicit user re-authorization after recovery cleanly clears the barrier and resumes normal auto-sync', async () => {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'before-restore' });
+      const restoreStorage = blockBindingWrites();
+      try {
+        pauseAutoSyncAfterRestore();
+      } finally {
+        restoreStorage();
+      }
+      expect(localStorage.getItem(barrierKey)).toBeTruthy();
+
+      // Simulate restart into the recovered device with stale binding + restore barrier.
+      vi.clearAllTimers();
+      vi.resetModules();
+      vi.mocked(getDeviceId).mockResolvedValue('restored-device');
+      const recovered = await import('../syncStatusStore');
+      expect(recovered.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        revocationPending: true,
+      });
+      recovered.ensureAutoSyncSchedulerStarted();
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+
+      // User explicitly re-authorizes auto-sync on the recovered device.
+      recovered.useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(localStorage.getItem(barrierKey)).toBeNull();
+      expect(recovered.useAutoSyncStore.getState()).toMatchObject({
+        enabled: true,
+        enabledForDevice: 'restored-device',
+        revocationPending: false,
+        revocationBarrier: null,
+        lastOutcome: 'success',
+      });
+      expect(mockRunSync).toHaveBeenCalledOnce();
+    });
+
+    it('fails closed when the durable revocation barrier payload is corrupted', async () => {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+      localStorage.setItem(barrierKey, '{corrupted');
+
+      vi.clearAllTimers();
+      vi.resetModules();
+      const restarted = await import('../syncStatusStore');
+      expect(restarted.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        revocationPending: true,
+      });
+      restarted.ensureAutoSyncSchedulerStarted();
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('blocks an already-open window immediately when a peer writes a strategy review marker', async () => {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+      vi.resetModules();
+      const peer = await import('../syncStatusStore');
+      peer.ensureAutoSyncSchedulerStarted();
+
+      localStorage.setItem(SYNC_STRATEGY_REVIEW_KEY, 'manual');
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: SYNC_STRATEGY_REVIEW_KEY,
+        newValue: 'manual',
+      }));
+
+      expect(peer.useGlobalSyncStore.getState()).toMatchObject({
+        strategySave: 'failed',
+        failedStrategy: 'manual',
+      });
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe('classifyAutoSyncSkip', () => {
   it('maps the cross-process data-governance lock text to skipped_busy', () => {
     expect(classifyAutoSyncSkip('另一个客户端进程正在执行数据治理操作: 锁文件已存在')).toBe('skipped_busy');
-    // 已有两类互斥文案保持原分类
     expect(classifyAutoSyncSkip('另一个数据治理任务（同步/备份/恢复）正在进行中，请稍后再试。')).toBe('skipped_busy');
     expect(classifyAutoSyncSkip('已有数据治理操作正在运行')).toBe('skipped_busy');
-    // 无法识别的一律返回 null（照旧计失败）
     expect(classifyAutoSyncSkip('WebDAV 401 Unauthorized')).toBeNull();
   });
 });
 
 describe('useAutoSyncStore', () => {
   beforeEach(() => {
+    localStorage.clear();
+    localStorage.removeItem(SYNC_MERGE_STRATEGY_STORAGE_KEY);
+    vi.mocked(getDeviceId).mockReset().mockResolvedValue('current-device');
     useAutoSyncStore.setState({
       enabled: false,
+      enabledForDevice: undefined,
       intervalPreset: '15m',
       lastOutcome: null,
       lastRunAtMs: null,
       consecutiveFailures: 0,
+      revocationBarrier: null,
+      revocationPending: false,
     });
   });
 
@@ -582,29 +1171,27 @@ describe('useAutoSyncStore', () => {
     expect(useAutoSyncStore.getState().enabled).toBe(false);
   });
 
-  it('persists enabled, intervalPreset and last-run status (not consecutiveFailures)', () => {
-    // [R11-autosync2] 持久化面扩展：档位与上次结果随 enabled 一起落盘，
-    // 重启后 UI 仍能回答「上次自动同步是什么时候、结果如何」；
-    // consecutiveFailures 是调度器运行时状态，仍不持久化。
+  it('persists enabled with its device, intervalPreset and last-run status (not consecutiveFailures)', async () => {
     useAutoSyncStore.getState().setEnabled(true);
     try {
-      const raw = localStorage.getItem('dstu-auto-sync');
+      await vi.dynamicImportSettled();
+      const raw = localStorage.getItem(AUTO_SYNC_STORAGE_KEY);
       expect(raw).toBeTruthy();
       const parsed = JSON.parse(raw ?? '{}') as { state?: unknown };
       expect(parsed.state).toEqual({
         enabled: true,
+        enabledForDevice: 'current-device',
         intervalPreset: '15m',
         lastOutcome: null,
         lastRunAtMs: null,
       });
     } finally {
-      // 关闭以停掉 setEnabled(true) 启动的单例调度器，避免测试残留定时器
       useAutoSyncStore.getState().setEnabled(false);
     }
   });
 
   it('discards malformed persisted JSON and completes hydration with defaults', async () => {
-    localStorage.setItem('dstu-auto-sync', '{"state":');
+    localStorage.setItem(AUTO_SYNC_STORAGE_KEY, '{"state":');
 
     await useAutoSyncStore.persist.rehydrate();
 
@@ -616,11 +1203,11 @@ describe('useAutoSyncStore', () => {
       lastRunAtMs: null,
       consecutiveFailures: 0,
     });
-    expect(localStorage.getItem('dstu-auto-sync')).toBeNull();
+    expect(localStorage.getItem(AUTO_SYNC_STORAGE_KEY)).toBeNull();
   });
 
   it('sanitizes invalid fields from a current-version persisted envelope', async () => {
-    localStorage.setItem('dstu-auto-sync', JSON.stringify({
+    localStorage.setItem(AUTO_SYNC_STORAGE_KEY, JSON.stringify({
       version: 2,
       state: {
         enabled: 'true',
