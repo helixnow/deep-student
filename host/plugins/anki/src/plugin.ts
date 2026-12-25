@@ -246,7 +246,7 @@ export function applyAnkiPlugin(ctx: Context): void {
             if (deck !== undefined) card.deckName = deck;
           }
         } catch (error) {
-          ctx.logger.debug(`[apkg export] lookup deck names by task failed, falling back to default deck: ${messages(error)}`);
+          ctx.logger.debug(`[apkg export] lookup deck names by card failed, falling back to default deck: ${messages(error)}`);
         }
       }
     };

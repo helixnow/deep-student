@@ -318,7 +318,7 @@ async function stopDocumentTasks(
   status: 'Paused' | 'Cancelled',
 ): Promise<void> {
   const { registry, logger } = deps;
-  const docTasks = new DocumentProcessingService(deps.db).getDocumentTasks(documentId);
+  const docTasks = new DocumentProcessingService(deps.db, logger).getDocumentTasks(documentId);
   const tasks = docTasks.filter(task =>
     task.status === 'Processing' || task.status === 'Streaming'
     || (task.status === 'Pending' && (status === 'Cancelled' || hasRunningTask(task.id)))

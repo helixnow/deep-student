@@ -46,6 +46,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  setTransformFs(null);
   await host?.dispose();
   storage?.dispose();
   if (dir !== '') rmSync(dir, { recursive: true, force: true });

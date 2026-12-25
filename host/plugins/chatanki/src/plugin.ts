@@ -31,7 +31,7 @@ import { createChatAnkiRoutePlanner } from './route-planner.ts';
 import { createChatAnkiRunInputSources, type ChatAnkiRunInputHost } from './run-input-sources.ts';
 import { generationPipelineOf } from './run-pipeline.ts';
 import type { ChatAnkiRunInputSources } from './run-vfs-input.ts';
-import type { TransformFsPort } from './transform-script-fs.ts';
+import { unavailableTransformFs, type TransformFsPort } from './transform-script-fs.ts';
 
 const ANKI_CONNECT_SYNC_METHODS = [
   'checkAnkiConnectAvailability',
@@ -50,6 +50,9 @@ const CHAT_BLOCK_METHODS = [
   'createBlock',
   'updateBlock',
 ] as const;
+
+const F4_SETTINGS_METHODS = ['get', 'save'] as const;
+const LEGACY_SETTINGS_METHODS = ['getSetting', 'saveSetting'] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object';
@@ -121,9 +124,9 @@ class ChatAnkiToolsService extends Service implements ChatAnkiTools {
   /** Background card pipelines alive in this Host; run/start register here before persisting their block. */
   readonly pipelines = new ChatAnkiPipelineRegistry();
   private readonly background = new Set<Promise<void>>();
-  private readonly transformFsPort: TransformFsPort | null;
+  private readonly transformFsPort: TransformFsPort;
 
-  constructor(ctx: Context, transformFsPort: TransformFsPort | null) {
+  constructor(ctx: Context, transformFsPort: TransformFsPort) {
     super(ctx, 'chatankiTools');
     this.transformFsPort = transformFsPort;
     this.executors = createChatAnkiExecutors({
@@ -295,7 +298,12 @@ class ChatAnkiToolsService extends Service implements ChatAnkiTools {
     )
       ? adaptChatSessionBlocks(chatSession, debug)
       : anki?.chatBlocks ?? null;
-    hydrated.settings ??= settings !== undefined ? adaptSettingsStore(settings) : anki?.settings ?? null;
+    hydrated.settings ??= (
+      hasMethods<SettingsStoreLike, typeof F4_SETTINGS_METHODS[number]>(settings, F4_SETTINGS_METHODS)
+      || hasMethods<SettingsStoreLike, typeof LEGACY_SETTINGS_METHODS[number]>(settings, LEGACY_SETTINGS_METHODS)
+    )
+      ? adaptSettingsStore(settings)
+      : anki?.settings ?? null;
     hydrated.messageLinks ??= chatSession !== undefined ? adaptMessageLinks(chatSession) : null;
 
     // Review (L15) surfaces
@@ -397,7 +405,7 @@ export function createChatAnkiPlugin(options: ChatAnkiPluginOptions = {}): HostP
     },
     inject: ['settings', 'review', 'llm', 'anki'],
     apply(ctx) {
-      const service = new ChatAnkiToolsService(ctx, options.transformFs?.() ?? null);
+      const service = new ChatAnkiToolsService(ctx, options.transformFs?.() ?? unavailableTransformFs);
       // Unload cancels live pipelines through their non-destructive path (generated cards stay) (V09).
       ctx.effect(() => () => {
         service.pipelines.cancelAll('chatanki plugin unloaded', (message) => ctx.logger.warn(message));

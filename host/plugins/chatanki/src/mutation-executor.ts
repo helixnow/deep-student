@@ -1,6 +1,10 @@
 // Rust: chatanki_executor.rs:2448–2737 (update_card / delete_card).
 // These two tools own the preference-learning side effects and the optimistic
 // CAS write path; batch/retemplate live in their own executors.
+import {
+  adaptSettingsStore,
+  type SettingsStoreLike,
+} from '../../anki/api.ts';
 import type {
   AnkiCard, ChatAnkiCardRepository, ChatAnkiPreferenceMemory, ChatAnkiSettingsStore,
   ChatAnkiToolExecutor, ToolCall, ToolConcurrency, ToolExecutionContext,
@@ -36,28 +40,7 @@ function cardRepository(ctx: ToolExecutionContext): ChatAnkiCardRepository | nul
 }
 
 function settingsStore(ctx: ToolExecutionContext): ChatAnkiSettingsStore | null {
-  if (ctx.settings === undefined || ctx.settings === null) return null;
-  const settings = ctx.settings;
-  // F4 `SettingsService` exposes get/save; the chatanki boundary uses the Rust
-  // `get_setting`/`save_setting` names.
-  const candidate = settings as unknown as {
-    getSetting?: (key: string) => string | null;
-    get?: (key: string) => string | null;
-    saveSetting?: (key: string, value: string) => void;
-    save?: (key: string, value: string) => void;
-  };
-  return {
-    getSetting: (key) => {
-      if (candidate.getSetting !== undefined) return candidate.getSetting(key);
-      if (candidate.get !== undefined) return candidate.get(key);
-      throw new Error('settings store does not expose get/getSetting');
-    },
-    saveSetting: (key, value) => {
-      if (candidate.saveSetting !== undefined) candidate.saveSetting(key, value);
-      else if (candidate.save !== undefined) candidate.save(key, value);
-      else throw new Error('settings store does not expose save/saveSetting');
-    },
-  };
+  return ctx.settings == null ? null : adaptSettingsStore(ctx.settings as SettingsStoreLike);
 }
 
 function preferenceMemory(ctx: ToolExecutionContext): ChatAnkiPreferenceMemory | null {

@@ -340,7 +340,7 @@ export class AnkiGenerationService {
     // 保证 trigger 命令返回前不会把任务状态改掉，防重入仍由运行句柄命中。
     await Promise.resolve();
     if (signalAborted(runSignal)) return;
-    const processor = new DocumentProcessingService(this.db);
+    const processor = new DocumentProcessingService(this.db, this.logger);
     updateTaskStatus(this.logger, processor, taskId, 'Processing', null, task.segment_index, task.document_id, window);
 
     let apiConfig: ApiConfig;

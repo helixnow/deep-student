@@ -77,13 +77,15 @@ describe('shared host adapters (single source of truth for anki & chatanki)', ()
     expect(store.listSessionBlocks('sess_1')).toHaveLength(1);
     expect(store.getBlock('missing')).toBeNull();
 
-    // updateBlock preserves content / toolInput / citations
+    // updateBlock preserves content / toolInput / citations (and keeps existing messageId if updated with '')
     store.updateBlock({
       ...store.getBlock('blk_1')!,
+      messageId: '',
       status: 'completed',
       toolOutput: { cards: [{ id: 'c1' }] },
     });
     expect(blocks.get('blk_1')).toMatchObject({
+      messageId: 'msg_1',
       status: 'completed',
       content: 'keep-me',
       toolInput: { goal: 'g' },

@@ -70,7 +70,7 @@ function toChatBlock(block: MessageBlock, sessionId: string): AnkiChatBlock {
 }
 
 function toMessageBlock(block: AnkiChatBlock, existing: MessageBlock | null): MessageBlock {
-  const messageId = block.messageId ?? existing?.messageId;
+  const messageId = block.messageId || existing?.messageId;
   if (messageId === undefined || messageId === '') {
     throw new Error(`chat block ${block.id} is missing messageId`);
   }
