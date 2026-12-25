@@ -4,7 +4,14 @@ import { fs } from '../src/local-runtime.ts';
 import type { CoordinatedDatabaseName, StorageService } from '../../../platform/storage/api.ts';
 import { logicalSyncRecordKey as uploadKey, tableExists, tableHasColumn, quoteIdentifier } from '../repository/sqlite-values.ts';
 import { brokenSnapshotReference, hasInstallationDeck, localOnlyPendingRows, retiredProjectionJobs, snapshotExclusions, snapshotInsightSources, snapshotRecordId, snapshotTables } from '../repository/snapshot-scope.ts';
-import { deletePendingChangeLogEntries, getPendingChanges, markSyncedWithTimestamp } from '../repository/change-log.ts';
+import {
+  deletePendingChangeLogEntries,
+  getPendingChanges,
+  hasLaterSyncedDelete,
+  latestSyncedCoveringDeleteId,
+  markSyncedWithTimestamp,
+  retireObsoleteWriteEntry,
+} from '../repository/change-log.ts';
 import { unresolvedUploadKeyMatches, unresolvedUploadKeys } from '../repository/conflicts.ts';
 import { enrichChangesWithData, getRecordData } from '../repository/record-data.ts';
 import { hasStoredUnknownFields } from '../repository/unknown-fields.ts';
@@ -20,7 +27,7 @@ const names: readonly CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2'
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 export async function collectSyncChanges(
   local: StorageService, emitter: SyncProgressEmitter | null,
-  options: { retirements?: PendingRetirement[]; heldKeys?: Set<string> } = {},
+  options: { retirements?: PendingRetirement[]; heldKeys?: Set<string>; protocol?: 'row' | 'v5' } = {},
 ): Promise<EngineChange[]> {
   // A second collection after media separation supersedes the first plan.
   if (options.retirements) options.retirements.length = 0;
@@ -47,8 +54,12 @@ export async function collectSyncChanges(
           .map(entry => entry.table_name),
       );
       const localOnly = rawPending.entries.length ? localOnlyPendingRows(db, name) : null;
+      const protocol = options.protocol ?? 'row';
+      // V5 captures its own journal, including unregistered provider tables.
+      // The row collector cannot decide that an entry outside its scope is obsolete.
       const staleIds = rawPending.entries
-        .filter(entry => localOnly?.ids.has(String(entry.id)) || (!allowedTables.has(entry.table_name) && entry.table_name !== '__plugin_sync_records'))
+        .filter(entry => localOnly?.ids.has(String(entry.id)) || (protocol === 'row'
+          && !allowedTables.has(entry.table_name) && entry.table_name !== '__plugin_sync_records'))
         .map(entry => entry.id);
       if (staleIds.length > 0) {
         try { deletePendingChangeLogEntries(db, staleIds); }
@@ -99,25 +110,18 @@ export async function collectSyncChanges(
             // A receipt may keep earlier writes pending after the explicit DELETE
             // has settled. Do not replay them as fresh deletes of the same key.
             if (options.retirements && change.change_log_id != null) {
-              const laterDelete = db.pluck<string>(
-                `SELECT CASE WHEN upper(operation)='DELETE' THEN CAST(id AS TEXT) END
-                 FROM __change_log WHERE table_name=?1 AND record_id=?2 AND id>?3 AND sync_version>0
-                 ORDER BY id DESC LIMIT 1`,
-                [change.table_name, change.record_id, change.change_log_id],
-              );
+              const laterDelete = latestSyncedCoveringDeleteId(db, change.table_name, change.record_id, change.change_log_id);
               if (laterDelete != null) {
-                coveredWrites.set(change.change_log_id, BigInt(laterDelete));
+                coveredWrites.set(change.change_log_id, laterDelete);
                 obsoleteIds.push(change.change_log_id);
                 continue;
               }
               // A subsequent repair can still be logged as UPDATE. An older write
               // predating an explicit delete cannot justify another purge. Keep
               // the receipt and its source pending, outside the retirement plan.
-              if (name === 'vfs' && change.table_name === 'resources' && db.pluck(
-                `SELECT 1 FROM __change_log WHERE table_name=?1 AND record_id=?2 AND id>?3
-                 AND sync_version>0 AND upper(operation)='DELETE' LIMIT 1`,
-                [change.table_name, change.record_id, change.change_log_id],
-              ) && hasUploadReceiptsInDatabase(local.database('sync_state'))) continue;
+              if (name === 'vfs' && change.table_name === 'resources'
+                && hasLaterSyncedDelete(db, change.table_name, change.record_id, change.change_log_id)
+                && hasUploadReceiptsInDatabase(local.database('sync_state'))) continue;
             }
             pendingDeletes.add(key);
             const hardDelete = tableHasColumn(db, change.table_name, 'deleted_at');
@@ -190,13 +194,7 @@ export function retireObsoleteWrites(local: StorageService, plan: readonly Pendi
         if (unresolvedUploadKeyMatches(unresolved, entry.table_name, entry.record_id)) continue;
         // A covering delete (including a synthesized one) must itself be acknowledged.
         // With no delete, only a local orphan or a pruned revision is disposable.
-        tx.run(`DELETE FROM __change_log WHERE id=?1 AND table_name=?2 AND record_id=?3
-          AND sync_version=0 AND upper(operation) IN ('INSERT','UPDATE')
-          AND ((?4 IS NOT NULL AND EXISTS (SELECT 1 FROM __change_log
-            WHERE id=?4 AND table_name=?2 AND record_id=?3 AND sync_version>0))
-          OR (?4 IS NULL AND (table_name='note_document_revisions' OR NOT EXISTS (
-            SELECT 1 FROM __change_log WHERE table_name=?2 AND record_id=?3 AND sync_version>0))))`,
-        [entry.id, entry.table_name, entry.record_id, deletionId]);
+        retireObsoleteWriteEntry(tx, entry, deletionId);
       }
     });
   }

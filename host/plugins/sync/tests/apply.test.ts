@@ -2031,4 +2031,49 @@ suite('apply downloaded changes', () => {
       { space_id: 'grp_space_c', memory_folder_id: null },
     ]);
   });
+
+  it('auto-resolves live-sync KeepCloud overwrite snapshots without clearing prior unresolved conflicts', () => {
+    const db = createTestDb();
+    db.run("INSERT INTO test_records(id, content, updated_at) VALUES ('rec-1', 'local-v1', '2026-01-01T00:00:00Z')");
+    db.run("INSERT INTO test_records(id, content, updated_at) VALUES ('rec-prior', 'local-prior', '2026-01-01T00:00:00Z')");
+    insertPendingLog(db, 'test_records', 'rec-1');
+    insertPendingLog(db, 'test_records', 'rec-prior');
+    // Seed a pre-existing unresolved conflict on another record to verify isolation.
+    applyDownloadedChangesWithConflictGuard(db, [change({
+      record_id: 'rec-prior',
+      operation: 'Update',
+      data: { id: 'rec-prior', content: 'cloud-prior', updated_at: '2026-01-02T00:00:00Z' },
+      source_device_id: 'peer',
+    })], { deviceId: 'local', allowSyncTestFixtureTables: true }, {
+      policy: 'KeepLatest',
+      deferConflictingOverwrite: true,
+      localDeviceId: 'local',
+      cloudDeviceId: 'peer',
+    });
+
+    const adopted = applyDownloadedChangesWithConflictGuard(db, [change({
+      record_id: 'rec-1',
+      operation: 'Update',
+      data: { id: 'rec-1', content: 'cloud-v2', updated_at: '2026-01-02T00:00:00Z' },
+      source_device_id: 'peer',
+    })], { deviceId: 'local', allowSyncTestFixtureTables: true }, {
+      policy: 'KeepCloud',
+      deferConflictingOverwrite: false,
+      localDeviceId: 'local',
+      cloudDeviceId: 'peer',
+    });
+
+    expect(adopted.apply.success_count).toBe(1);
+    expect(adopted.conflict.applied).toBe(1);
+    expect(adopted.conflict.conflicts_saved).toBe(0);
+    expect(db.pluck<string>("SELECT content FROM test_records WHERE id='rec-1'")).toBe('cloud-v2');
+    expect(db.all<{ side: string; resolution: string | null }>(
+      "SELECT side, resolution FROM __sync_conflicts WHERE record_id='rec-1' AND resolved_at IS NOT NULL ORDER BY side",
+    )).toEqual([
+      { side: 'cloud', resolution: 'use_cloud' },
+      { side: 'local', resolution: 'use_cloud' },
+    ]);
+    expect(db.pluck<number>("SELECT COUNT(*) FROM __sync_conflicts WHERE record_id='rec-1' AND resolved_at IS NULL")).toBe(0);
+    expect(db.pluck<number>("SELECT COUNT(*) FROM __sync_conflicts WHERE record_id='rec-prior' AND resolved_at IS NULL")).toBe(2);
+  });
 });

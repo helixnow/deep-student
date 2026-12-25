@@ -15,6 +15,7 @@ import {
 } from '../../../sync-providers/api.ts';
 import { getRecordData, normalizeSqliteSecondDeleteTimestamp, recordIdsForPendingChange, recordsSemanticallyEqualForSync, SYNC_FIELD_DELTAS_KEY } from '../../repository/record-data.ts';
 import { unresolvedUploadKeyMatches, unresolvedUploadKeys } from '../../repository/conflicts.ts';
+import { localOnlyPendingRows } from '../../repository/snapshot-scope.ts';
 import { discardUnknownFieldsThrough } from '../../repository/unknown-fields.ts';
 import { InvalidCompositeRecordIdError, ambiguousLegacyEditId, isAmbiguousLegacyCompositeRecordId, logicalRecordId, primaryKeyColumns, resolveLegacyCompositeUpsertId, syncCompositeKeyColumns, tableColumnNames, tableExists, usesLegacyColonRecordKey, v5CompositeRecordId } from '../../repository/sqlite-values.ts';
 import {
@@ -43,6 +44,7 @@ import {
   markV5OpHeadAttempted,
   markV5OpLocalCaptured,
   markV5OpPublished,
+  pendingV5Payloads,
   readV5ColumnVersion,
   readV5RuntimeSeq,
   recordV5OversizeQuarantine,
@@ -59,6 +61,7 @@ import {
 import { guardV5HeadCommit, syncV5HeadCommitRecords } from '../../repository/v5-head-commit.ts';
 import { hasV5AppliedOp, recordReceivedOp } from '../../repository/v5-vaults.ts';
 import { parseSyncChange, serializeSyncChange, type EngineChange } from '../change-payload.ts';
+import { isProtectedSyncTable } from '../classification.ts';
 import { Hlc, type HlcClock } from '../hlc.ts';
 import { compareLwwTimestamps, compareTimestamps, lwwTimestampMillis, timestampValueToLwwString } from '../lww.ts';
 import { readUnknownFieldsForRoundTrip, type UnknownFieldVersion } from '../unknown-fields.ts';
@@ -257,6 +260,22 @@ function captureLocalRegisters(
     }
   }
   upsertV5RowMeta(tx, change.table_name, recordId, floor, floorDev, encodeV5Json(versions));
+}
+
+function localTable(database: string, table: string): boolean {
+  // SQLite folds ASCII identifiers. Keep the original spelling on the wire.
+  return isProtectedSyncTable(database, table.replace(/[A-Z]/g, letter => letter.toLowerCase()));
+}
+
+/** A private operation that already has a sequence cannot be skipped or renumbered.
+ * Check every writer before either publishing or confirming a previously attempted HEAD. */
+export function assertV5OutboxScope(stateDb: DatabaseHandle, repoId: string): void {
+  for (const { payload } of pendingV5Payloads(stateDb, repoId)) {
+    const change = parseSyncChange(decodeV5Json<V5RuntimeOperation>(payload).change);
+    if (localTable(change.database_name ?? 'vfs', change.table_name)) {
+      throw new Error('[E_SYNC_V5_LOCAL_OUTBOX] V5 发件箱中存在仅限本机的记录，已暂停同步并保留原队列。');
+    }
+  }
 }
 
 function uploadHoldCheck(env: V5PushEnv): (change: EngineChange) => boolean {
@@ -535,8 +554,13 @@ export function captureUnboundLocalChangeLogsV5(env: V5PushEnv, table?: string):
   const changes: EngineChange[] = [];
   for (const [databaseName, db] of env.databases) {
     if (!tableExists(db, '__change_log') || !tableExists(db, '__sync_row_meta')) continue;
+    const pending = listV5PendingChangeLogRows(db, table);
+    if (!pending.length) continue;
     const unresolved = unresolvedUploadKeys(db);
-    for (const row of listV5PendingChangeLogRows(db, table)) {
+    const localOnly = databaseName === 'vfs' || databaseName === 'mistakes' || databaseName === 'chat_v2'
+      ? localOnlyPendingRows(db, databaseName) : null;
+    for (const row of pending) {
+      if (localOnly?.ids.has(String(row.id)) || localTable(databaseName, row.table_name)) continue;
       const operation = row.operation.toUpperCase() === 'DELETE'
         ? 'Delete'
         : row.operation.toUpperCase() === 'INSERT'
@@ -961,6 +985,9 @@ export async function publishChangesToV5CloudImpl(
   options?: { isolateOversize?: boolean },
 ): Promise<{ published: number; quarantinedOversize?: number }> {
   const { stateDb, repoId, deviceId, incarnationId } = env;
+  if (changes.some(change => localTable(change.database_name ?? 'vfs', change.table_name))) {
+    throw new Error('[E_SYNC_V5_LOCAL_INPUT] 提交中包含仅限本机的记录，未发布本批变更。');
+  }
   refreshV5HeadCommitRecords(env, true);
   const isolateOversize = options?.isolateOversize ?? false;
   const quarantined = new Set<string>();

@@ -8,7 +8,7 @@ import { decodeUtf8Strict } from '../../../platform/util/index.ts';
 import { parseFlexibleTimestampSqlite } from '../../../platform/time/index.ts';
 import { parseJsonLossless, type DbJson } from '../../../platform/util/lossless-json.ts';
 import type { EngineChange } from './change-payload.ts';
-import { parseChangesPayload, parseLegacyPendingChanges } from './download-payload.ts';
+import { parseChangesPayload, parseLegacyPendingChanges, type ChangesPayload } from './download-payload.ts';
 import { dedupeDownloadedChanges } from '../repository/record-data.ts';
 import { ensureRemoteInstanceId, schemaMismatchError } from './manifest-upload.ts';
 import { detectConflicts, type SyncManifest } from './merge.ts';
@@ -19,10 +19,10 @@ import { assertNoUploadDeleteConflict } from './upload-policy.ts';
 import { SyncError } from './errors.ts';
 import {
   parseChangeKey, listAllChangeKeys, sequenceGaps, changeSequenceInventory,
-  changeLogGapDiagnostic, normalizeVersionToSeconds, pathDeviceAliases, resolvePathDeviceId, pathIdMatchesDevice,
-  missingSequenceIsProven,
+  changeLogGapDiagnostic, normalizeVersionToSeconds, manifestWriters, resolvePathDeviceId, pathIdMatchesDevice,
+  missingSequenceIsProven, sequenceCursor,
 } from './change-keys.ts';
-import { compareUtf8 } from '../../../platform/util/portable.ts';
+import { compareUtf8, rustTrim } from '../../../platform/util/portable.ts';
 
 export interface DownloadChangesResult {
   /** The remote namespace from which the candidate cursors were read. */
@@ -130,16 +130,36 @@ export async function checkUploadAgainstUnseenChanges(
 ): Promise<void> {
   const instance = await readRemoteInstanceId(storage);
   const { checkpoint } = await validateRemoteFormat(storage, false, options);
-  const incoming = await readUnappliedChanges(storage, 0n, null, options, store, compression, instance ?? '', canonicalDeviceManifests(manifests));
+  const canonical = canonicalDeviceManifests(manifests);
+  const writers = manifestWriters(canonical);
+  const incoming = await readUnappliedChanges(storage, 0n, null, options, store, compression, instance ?? '', canonical);
   for (const [device, high] of Object.entries(checkpoint?.shard_cursors ?? {})) {
     if (pathIdMatchesDevice(device, options.deviceId)) continue;
     const cursor = (id: string) => incoming.cursor_advancements.get(id) ?? (instance ? store.getCursor(instance, id) : 0n);
-    const read = max(cursor(device), cursor(deviceIdShortHash(device)));
+    const read = sequenceCursor(device, writers, { get: cursor });
     if (read < BigInt(high)) throw new SyncError(changeLogGapDiagnostic({
       device_id: device, expected_seq: read + 1n, next_available_seq: null, published_max_seq: BigInt(high),
     }));
   }
   assertNoUploadDeleteConflict(pending, incoming.changes, localStorage);
+}
+
+/** Old shards can use the raw ID as their directory. Without a manifest,
+ * require an explicit matching source and sequence before hashing that ID.
+ * An ID inferred from the path alone might already be the writer's alias. */
+function shardWriter(path: string, owner: string | undefined, payload: ChangesPayload): string | undefined {
+  const writer = rustTrim(payload.device_id) ? payload.device_id : payload.source_device_id;
+  const source = payload.source_device_id;
+  if (owner) {
+    if ([writer, source].some(id => id && id !== owner && id !== path)) {
+      throw new SyncError(`Network error: 变更分片 device 与设备归属不一致: ${path}`);
+    }
+    return owner;
+  }
+  if (!writer || (source && source !== writer && source !== path)) return undefined;
+  if (deviceIdShortHash(writer) === path) return writer;
+  if (payload.device_id === path && source === path && payload.source_seq > 0n) return writer;
+  return undefined;
 }
 
 async function readUnappliedChanges(
@@ -149,11 +169,11 @@ async function readUnappliedChanges(
 ): Promise<DownloadChangesResult> {
   const keys = await listAllChangeKeys(storage);
   const cursors = instanceId ? store.cursors(instanceId) : new Map<string, bigint>();
-  const gaps = sequenceGaps(changeSequenceInventory(keys, manifests, options.deviceId), manifests, cursors, options.deviceId);
+  const inventory = changeSequenceInventory(keys, manifests, options.deviceId);
+  const gaps = sequenceGaps(inventory, manifests, cursors, options.deviceId);
   if (gaps.length > 0) throw new SyncError(`Network error: ${gaps.map(changeLogGapDiagnostic).join('；')}`);
-  const pathIds = new Set(keys.map(parseChangeKey).filter(item => item !== null).map(item => item.deviceId));
-  const aliases = pathDeviceAliases(pathIds);
-  const groups = new Map<string, { seq: bigint; version: bigint; key: string }[]>();
+  const { writers, aliases } = inventory;
+  const groups = new Map<string, { seq: bigint; version: bigint; key: string; path: string }[]>();
   const legacy: { device: string; version: bigint; key: string }[] = [];
   for (const key of keys) {
     const parsed = parseChangeKey(key);
@@ -163,7 +183,7 @@ async function readUnappliedChanges(
     if (parsed.kind === 'legacy') legacy.push({ device, version, key });
     else {
       const group = groups.get(device) ?? [];
-      group.push({ seq: parsed.seq, version, key }); groups.set(device, group);
+      group.push({ seq: parsed.seq, version, key, path: parsed.deviceId }); groups.set(device, group);
     }
   }
   const all: OrderedChange[] = [];
@@ -176,11 +196,11 @@ async function readUnappliedChanges(
         `Network error: 设备 ${uploader} 的不可变变更分片序号 ${files[i]!.seq} 对应多个对象（${files[i - 1]!.key} / ${files[i]!.key}），拒绝选择性覆盖`,
       );
     }
-    let expected = increment(max(cursors.get(uploader) ?? 0n, cursors.get(deviceIdShortHash(uploader)) ?? 0n));
+    let expected = increment(sequenceCursor(uploader, writers, cursors));
     const manifest = manifests.get(uploader) ?? [...manifests.values()].find(m => pathIdMatchesDevice(uploader, m.device_id));
     const published = max(BigInt(manifest?.published_max_seq ?? 0), files.at(-1)?.seq ?? 0n);
     for (const file of files) {
-      const { seq, version, key } = file;
+      const { seq, version, key, path } = file;
       if (seq < expected) continue;
       if (seq > expected) {
         if (missingSequenceIsProven(expected, seq, published)) throw new SyncError(`Network error: 云端文件缺失/无法解密，已停在安全点：设备 ${uploader} 缺少序号 ${expected}（已发布到 ${published}）`);
@@ -191,7 +211,12 @@ async function readUnappliedChanges(
       const sourceSeq = payload.source_seq === 0n ? seq : payload.source_seq;
       for (const change of payload.changes) all.push({ device: source, seq: sourceSeq, version,
         change: { ...change, source_device_id: source, source_seq: sourceSeq } });
-      for (const id of [uploader, deviceIdShortHash(uploader), ...(source === '' ? [] : [source, deviceIdShortHash(source)])]) advancements.set(id, seq);
+      const writer = shardWriter(path, writers.has(uploader) ? uploader : undefined, payload);
+      advancements.set(path, seq);
+      if (writer) {
+        advancements.set(writer, seq);
+        advancements.set(deviceIdShortHash(writer), seq);
+      }
       expected = increment(expected);
     }
   }

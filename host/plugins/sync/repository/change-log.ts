@@ -191,6 +191,42 @@ export function deletePendingChangeLogEntries(db: DatabaseHandle, changeIds: rea
   }
 }
 
+export function latestSyncedCoveringDeleteId(
+  db: SqlExecutor, tableName: string, recordId: string, afterId: number | bigint,
+): bigint | null {
+  const id = db.pluck<string | null>(
+    `SELECT CASE WHEN upper(operation)='DELETE' THEN CAST(id AS TEXT) END
+     FROM __change_log WHERE table_name=?1 AND record_id=?2 AND id>?3 AND sync_version>0
+     ORDER BY id DESC LIMIT 1`,
+    [tableName, recordId, afterId],
+  );
+  return id != null ? BigInt(id) : null;
+}
+
+export function hasLaterSyncedDelete(
+  db: SqlExecutor, tableName: string, recordId: string, afterId: number | bigint,
+): boolean {
+  return Boolean(db.pluck(
+    `SELECT 1 FROM __change_log WHERE table_name=?1 AND record_id=?2 AND id>?3
+     AND sync_version>0 AND upper(operation)='DELETE' LIMIT 1`,
+    [tableName, recordId, afterId],
+  ));
+}
+
+export function retireObsoleteWriteEntry(
+  tx: SqlExecutor,
+  entry: Pick<ChangeLogEntry, 'id' | 'table_name' | 'record_id'>,
+  deletionId: number | bigint | null,
+): void {
+  tx.run(`DELETE FROM __change_log WHERE id=?1 AND table_name=?2 AND record_id=?3
+    AND sync_version=0 AND upper(operation) IN ('INSERT','UPDATE')
+    AND ((?4 IS NOT NULL AND EXISTS (SELECT 1 FROM __change_log
+      WHERE id=?4 AND table_name=?2 AND record_id=?3 AND sync_version>0))
+    OR (?4 IS NULL AND (table_name='note_document_revisions' OR NOT EXISTS (
+      SELECT 1 FROM __change_log WHERE table_name=?2 AND record_id=?3 AND sync_version>0))))`,
+  [entry.id, entry.table_name, entry.record_id, deletionId]);
+}
+
 class UpdateSyncVersionFailure extends Error {
   readonly detail: string;
 
