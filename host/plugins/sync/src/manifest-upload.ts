@@ -76,16 +76,29 @@ export async function checkedUploadManifests(
   return manifests;
 }
 
-export async function putAndReread(storage: CloudStorage, key: string, payload: Uint8Array, context: string): Promise<void> {
+async function putAndVerifyObject(
+  storage: CloudStorage, key: string, payload: Uint8Array, context: string,
+  onReadbackUnconfirmed?: () => void,
+): Promise<void> {
   try { await storage.put(key, payload); }
   catch (error) { throw new SyncError(`Network error: ${context} 上传失败: ${message(error)}`); }
   let bytes;
   try { bytes = await storage.get(key); }
-  catch (error) { throw new SyncError(`Network error: ${context} 上传后回读失败: ${message(error)}`); }
-  if (bytes === null) throw new SyncError(`Network error: ${context} 上传后对象不存在，已停止并不得报成功`);
+  catch (error) {
+    onReadbackUnconfirmed?.();
+    throw new SyncError(`Network error: ${context} 上传后回读失败: ${message(error)}`);
+  }
+  if (bytes === null) {
+    onReadbackUnconfirmed?.();
+    throw new SyncError(`Network error: ${context} 上传后对象不存在，已停止并不得报成功`);
+  }
   if (!timingSafeEqual(bytes, payload)) {
     throw new SyncError(`Network error: ${context} 上传后回读不一致，已停止并不得报成功`);
   }
+}
+
+export async function putAndReread(storage: CloudStorage, key: string, payload: Uint8Array, context: string): Promise<void> {
+  return putAndVerifyObject(storage, key, payload, context);
 }
 
 export async function ensureRemoteInstanceId(
@@ -224,13 +237,23 @@ export async function uploadManifest(
   }
   const payload = await options.codec.encode(encodeManifest(manifest, '序列化清单失败'));
   let previousFailure: string | undefined;
+  let skipPrecheckOnRetry = false;
   const conflict = await retryRemote('上传清单', 2, async () => {
     options.assertLeaseHealthy?.();
-    const blocked = await checkManifestPublication(storage, options, published);
-    if (blocked) return previousFailure ? new SyncError(`${previousFailure}。${blocked.message}`) : blocked;
-    options.assertLeaseHealthy?.();
-    try { await putAndReread(storage, key, payload, '记录级设备清单'); }
-    catch (error) {
+    if (!skipPrecheckOnRetry) {
+      const blocked = await checkManifestPublication(storage, options, published);
+      if (blocked) return previousFailure ? new SyncError(`${previousFailure}。${blocked.message}`) : blocked;
+      options.assertLeaseHealthy?.();
+    }
+    skipPrecheckOnRetry = false;
+    try {
+      await putAndVerifyObject(storage, key, payload, '记录级设备清单', () => {
+        // PUT already landed and only the readback GET missed or errored. Skip
+        // the extra pre-PUT GET on the immediate retry so read-after-write lag
+        // or GET failures do not suppress or consume the retry's PUT+readback.
+        skipPrecheckOnRetry = true;
+      });
+    } catch (error) {
       previousFailure = message(error);
       // A lost rename reply is not a rejected write. Preserve the provider's
       // diagnostic even on older clients that only return the RNTO message.

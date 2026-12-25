@@ -173,29 +173,40 @@ export function resolvePathDeviceId(
   return aliases.get(pathId) ?? pathId;
 }
 
-/** `SyncManager::change_sequence_inventory`：device_id -> 已观察到的 seq。 */
+export function manifestWriters(manifests: ReadonlyMap<string, SyncManifest>): Set<string> {
+  const writers = new Set<string>();
+  for (const [id, manifest] of manifests) {
+    if (manifest.device_id === id && rustTrim(id)) writers.add(id);
+  }
+  return writers;
+}
+
+/** Share one identity mapping between gap checks, file cleanup and downloads.
+ * Unordered legacy objects have receipts and cannot identify a sequenced path. */
 export function changeSequenceInventory(
   keys: readonly string[],
   manifests: ReadonlyMap<string, SyncManifest>,
   selfDeviceId: string,
-): Map<string, bigint[]> {
+) {
   const pathIds = new Set<string>();
   for (const key of keys) {
     const parsed = parseChangeKey(key);
     if (parsed !== null && parsed.kind !== 'legacy') pathIds.add(parsed.deviceId);
   }
   const aliases = pathDeviceAliases(pathIds);
+  const writers = manifestWriters(manifests);
   const sequences = new Map<string, bigint[]>();
   for (const key of keys) {
     const parsed = parseChangeKey(key);
     if (parsed === null || parsed.kind === 'legacy') continue;
     if (pathIdMatchesDevice(parsed.deviceId, selfDeviceId)) continue;
     const canonical = resolvePathDeviceId(parsed.deviceId, selfDeviceId, manifests, aliases);
+    if (canonical !== parsed.deviceId) writers.add(canonical);
     const bucket = sequences.get(canonical);
     if (bucket === undefined) sequences.set(canonical, [parsed.seq]);
     else bucket.push(parsed.seq);
   }
-  return sequences;
+  return { sequences, writers, aliases };
 }
 
 export interface ChangeLogGap {
@@ -213,9 +224,20 @@ function maxBigInt(left: bigint, right: bigint): bigint {
   return left > right ? left : right;
 }
 
+/** Until the listing identifies the writer, the inventory key can itself be
+ * a hashed path. Hashing it again would borrow a different device's cursor. */
+export function sequenceCursor(
+  device: string, writers: ReadonlySet<string>, cursors: Pick<ReadonlyMap<string, bigint>, 'get'>,
+): bigint {
+  const direct = cursors.get(device) ?? 0n;
+  return writers.has(device)
+    ? maxBigInt(direct, cursors.get(deviceIdShortHash(device)) ?? 0n)
+    : direct;
+}
+
 /** `SyncManager::sequence_gaps`（sync/mod.rs:1518）。 */
 export function sequenceGaps(
-  sequences: Map<string, bigint[]>,
+  { sequences, writers }: ReturnType<typeof changeSequenceInventory>,
   manifests: ReadonlyMap<string, SyncManifest>,
   cursors: ReadonlyMap<string, bigint>,
   selfDeviceId: string,
@@ -229,10 +251,7 @@ export function sequenceGaps(
   const gaps: ChangeLogGap[] = [];
   for (const [device, rawSeqs] of sequences) {
     const seqs = [...new Set(rawSeqs)].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
-    const cursor = maxBigInt(
-      cursors.get(device) ?? 0n,
-      cursors.get(deviceIdShortHash(device)) ?? 0n,
-    );
+    const cursor = sequenceCursor(device, writers, cursors);
     const last = seqs.length === 0 ? 0n : seqs[seqs.length - 1]!;
     const manifest = manifests.get(device);
     const published = maxBigInt(manifest === undefined ? 0n : BigInt(manifest.published_max_seq), last);

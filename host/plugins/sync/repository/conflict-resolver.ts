@@ -37,6 +37,8 @@ export interface ConflictRecordToSave {
   data: DbJson;
   winning_device_id?: string | null;
   losing_device_id?: string | null;
+  resolved_at?: string | null;
+  resolution?: string | null;
 }
 
 /** 本地未同步变更查询（`local_has_unsynced_change`）。 */
@@ -302,11 +304,13 @@ export function saveConflictRecord(db: SqlExecutor, record: ConflictRecordToSave
   ensureConflictTable(db);
   const dataJson = stringifyJsonLossless(record.data);
   const dataHash = computeConflictDataHash(record.data);
+  const resolvedAt = record.resolved_at ?? null;
+  const resolution = record.resolution ?? null;
   try {
     const result = db.run(
       `INSERT INTO __sync_conflicts
-       (table_name, record_id, side, data_json, data_hash, winning_device_id, losing_device_id)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+       (table_name, record_id, side, data_json, data_hash, winning_device_id, losing_device_id, resolved_at, resolution)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
        ON CONFLICT(table_name, record_id, side, data_hash) WHERE resolved_at IS NULL
        DO NOTHING`,
       [
@@ -317,6 +321,8 @@ export function saveConflictRecord(db: SqlExecutor, record: ConflictRecordToSave
         dataHash,
         record.winning_device_id ?? null,
         record.losing_device_id ?? null,
+        resolvedAt,
+        resolution,
       ],
     );
     return result.changes > 0;

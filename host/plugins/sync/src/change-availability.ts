@@ -1,6 +1,5 @@
 /** `SyncManager::detect_change_log_gaps` (mod.rs:1572): remote read-only preflight. */
 import type { CloudStorage } from '../../sync-providers/api.ts';
-import { deviceIdShortHash } from '../../sync-providers/api.ts';
 import type { SyncStateStore } from '../../sync-support/api.ts';
 import { rustTrim, decodeUtf8Strict } from '../../../platform/util/index.ts';
 import { isJsonObject, parseJsonLossless } from '../../../platform/util/lossless-json.ts';
@@ -9,7 +8,7 @@ import { CURRENT_FORMAT_VERSION, MIN_COMPATIBLE_FORMAT_VERSION, validateRemoteFo
 import { readDeviceManifests } from './remote-manifest.ts';
 import {
   changeSequenceInventory, listAllChangeKeys, normalizeVersionToSeconds,
-  parseChangeKey, parseVersionFromKey, pathIdMatchesDevice, sequenceGaps, type ChangeLogGap,
+  parseChangeKey, parseVersionFromKey, pathIdMatchesDevice, sequenceCursor, sequenceGaps, type ChangeLogGap,
 } from './change-keys.ts';
 
 export const INSTANCE_KEY = 'data_governance/instance.json';
@@ -23,12 +22,12 @@ export async function hasUnappliedRemoteChanges(
   if (!instance) return true;
   const cursors = state.cursors(instance);
   const manifests = await readDeviceManifests(storage, options);
-  const unseen = (device: string, seq: bigint) =>
-    seq > (cursors.get(device) ?? 0n) && seq > (cursors.get(deviceIdShortHash(device)) ?? 0n);
+  const keys = await listAllChangeKeys(storage);
+  const { sequences, writers } = changeSequenceInventory(keys, manifests, options.deviceId);
+  const unseen = (device: string, seq: bigint) => seq > sequenceCursor(device, writers, cursors);
   for (const [device, manifest] of manifests) {
     if (!pathIdMatchesDevice(device, options.deviceId) && unseen(device, BigInt(manifest.published_max_seq))) return true;
   }
-  const keys = await listAllChangeKeys(storage);
   for (const key of keys) {
     const entry = parseChangeKey(key);
     if (!entry) {
@@ -40,10 +39,10 @@ export async function hasUnappliedRemoteChanges(
     if (entry.kind === 'legacy' && !pathIdMatchesDevice(entry.deviceId, options.deviceId)
         && !state.isLegacyProcessed(instance, key)) return true;
   }
-  for (const [device, sequences] of changeSequenceInventory(keys, manifests, options.deviceId)) {
+  for (const [device, seqs] of sequences) {
     // The downloader rejects a fork even below its current cursor: it cannot
     // tell which of two objects at the same sequence was acknowledged.
-    if (new Set(sequences).size !== sequences.length || sequences.some(seq => unseen(device, seq))) return true;
+    if (new Set(seqs).size !== seqs.length || seqs.some(seq => unseen(device, seq))) return true;
   }
   return false;
 }

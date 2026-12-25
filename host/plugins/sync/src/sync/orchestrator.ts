@@ -630,7 +630,7 @@ export async function runSyncV5(
     let skipped = 0;
     let conflicts = 0;
     if (parsed !== 'Download') {
-      const changes = await collectSyncChanges(ctx.storage, null);
+      const changes = await collectSyncChanges(ctx.storage, null, { protocol: 'v5' });
       checkCancelled();
       assertLeaseHeartbeatHealthy(lease);
       const publication = await runtime.publishChangesToV5Cloud(changes, { isolateOversize: true });

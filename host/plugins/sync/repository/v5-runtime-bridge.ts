@@ -484,6 +484,11 @@ export interface V5UnpublishedOp extends V5HeadOp {
   head_attempted: number;
 }
 
+export function pendingV5Payloads(db: SqlExecutor, repo: string) {
+  return db.iterate<{ payload: string }>(
+    'SELECT payload FROM __sync_v5_runtime_ops WHERE repo=? AND published=0', [repo]);
+}
+
 export function listV5UnpublishedOps(db: SqlExecutor, repo: string, device?: string, attemptedOnly = false): V5UnpublishedOp[] {
   return db.all(`SELECT device AS deviceId,incarnation AS incarnationId,seq,payload,head_attempted FROM __sync_v5_runtime_ops
     WHERE repo=? AND published=0 AND (? IS NULL OR device=?) AND (?=0 OR head_attempted=1)
