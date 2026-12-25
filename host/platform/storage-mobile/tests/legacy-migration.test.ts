@@ -52,7 +52,19 @@ it('upgrades a legacy __sync_conflicts table missing data_hash and containing du
         ('notes', 'n1', 'local', '{"v":2}', NULL, NULL),
         ('notes', 'n1', 'local', '{"v":0}', '2026-01-01T00:00:00Z', 'keep_local'),
         ('notes', 'n1', 'cloud', '{"v":3}', NULL, NULL);
+      CREATE TRIGGER stop_upgrade BEFORE INSERT ON refinery_schema_history
+        WHEN NEW.version = 20261129 BEGIN SELECT RAISE(ABORT, 'interrupted conflict upgrade'); END;
     `);
+    const failed = migrateMobileDatabase('vfs', conn as unknown as MobileConnection, sources);
+    expect(failed).toMatchObject({
+      success: false,
+      toVersion: 20261125,
+      appliedCount: 0,
+      error: expect.stringContaining('interrupted conflict upgrade'),
+    });
+    expect(conn.pluck('SELECT COUNT(*) FROM __sync_conflicts')).toBe(4);
+    expect(conn.pluck("SELECT COUNT(*) FROM pragma_table_info('__sync_conflicts') WHERE name='data_hash'")).toBe(0);
+    conn.exec('DROP TRIGGER stop_upgrade');
     const result = migrateMobileDatabase('vfs', conn as unknown as MobileConnection, sources);
     expect(result.success, result.error ?? '').toBe(true);
     expect(conn.pluck("SELECT COUNT(*) FROM pragma_table_info('__sync_conflicts') WHERE name='data_hash'")).toBe(1);
@@ -65,5 +77,32 @@ it('upgrades a legacy __sync_conflicts table missing data_hash and containing du
       { id: 4, side: 'cloud', data_json: '{"v":3}' },
     ]);
     expect(conn.pluck('SELECT COUNT(*) FROM __sync_conflicts WHERE resolved_at IS NOT NULL')).toBe(1);
+  } finally { conn.close(); }
+});
+
+it('does not rewrite a future or unrelated history, or repair an unmanaged legacy table', () => {
+  const dir = join(import.meta.dirname, '../../../../resources/app/migrations/llm_usage');
+  const files = Object.fromEntries(readdirSync(dir).filter(name => name.endsWith('.sql')).map(name => [name, readFileSync(join(dir, name), 'utf8')]));
+  const conn = new Connection(':memory:', { label: 'legacy-history', profile: PROFILES.plain });
+  try {
+    new Runner(migrationsFromSources(files), { target: { kind: 'Version', version: 20260525 } }).run(conn);
+    conn.exec(`CREATE TABLE __sync_conflicts (legacy_value TEXT);
+      INSERT INTO __sync_conflicts VALUES ('preserve me');
+      INSERT INTO refinery_schema_history VALUES (20991231, 'newer_schema', '2026-12-24T00:00:00Z', '1')`);
+    const migrate = () => migrateMobileDatabase('llm_usage', conn as unknown as MobileConnection, files);
+    expect(migrate()).toMatchObject({
+      success: false,
+      fromVersion: 20991231,
+      toVersion: 20991231,
+      appliedCount: 0,
+      error: expect.stringContaining('20991231'),
+    });
+    conn.exec(`DELETE FROM refinery_schema_history WHERE version = 20991231;
+      UPDATE refinery_schema_history SET name = 'other_schema' WHERE version = 20260525`);
+    expect(migrate()).toMatchObject({ success: false, toVersion: 20260525, appliedCount: 0, error: expect.stringContaining('20260525') });
+    expect(conn.pluck('SELECT name FROM refinery_schema_history WHERE version = 20260525')).toBe('other_schema');
+    conn.exec(`UPDATE refinery_schema_history SET name = 'baseline', checksum = '0' WHERE version = 20260525`);
+    expect(migrate().success).toBe(true);
+    expect(conn.pluck('SELECT legacy_value FROM __sync_conflicts')).toBe('preserve me');
   } finally { conn.close(); }
 });
