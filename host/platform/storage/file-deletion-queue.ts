@@ -24,6 +24,7 @@ import { storageLog } from './logging.ts';
 import { rfc3339Now } from './time.ts';
 import { rustTrim } from '../util/portable.ts';
 import { deleteWorkspaceIndexWithOwner } from './workspace-deletion-owner.ts';
+import { assertWorkspaceHeaderCompatible, WorkspaceSchemaVersionError } from './workspace-schema-version.ts';
 
 const LOG_TARGET = 'dstu_storage::file_deletion_queue';
 
@@ -49,6 +50,9 @@ export class DeletionJournalError extends Error {
     this.details = details;
   }
 }
+
+/** Explicit deletes report the refusal. Batch recovery can retry this row later. */
+class DeferredWorkspaceDeletion extends DeletionJournalError {}
 
 export interface PreparedDeletionIntent {
   operation_id: string;
@@ -387,16 +391,11 @@ export function prepareWorkspaceDeletion(
   ensureAutocommit(ctx);
   ctx.executor.exec('PRAGMA synchronous = FULL');
 
-  const localPath = `ws_${workspaceId}.db`;
-  validateRelativePath(localPath);
+  const localPath = workspaceLocalPath(workspaceId);
   const absolutePath = resolveLocalPath(workspacesDir, localPath);
-  let expectedHash: string | null = null;
-  let size: number | null = null;
-  if (fs.existsSync(absolutePath)) {
-    ensureRegularFile(workspacesDir, absolutePath);
-    expectedHash = hashFile(absolutePath);
-    size = fs.statSync(absolutePath).size;
-  }
+  const file = checkWorkspaceDeletionTarget(workspacesDir, absolutePath);
+  const expectedHash = file ? hashFile(absolutePath) : null;
+  const size = file?.size ?? null;
   const operationId = randomUUID();
   const storedPath = pathToStorage(localPath);
 
@@ -556,8 +555,12 @@ function recoverPreparedIntents(
 
   let recovered = 0;
   for (const intent of intents) {
-    finishPreparedIntent(ctx, targetKind, root, intent);
-    recovered += 1;
+    try {
+      finishPreparedIntent(ctx, targetKind, root, intent);
+      recovered += 1;
+    } catch (error) {
+      if (!(error instanceof DeferredWorkspaceDeletion)) throw error;
+    }
   }
   return recovered;
 }
@@ -658,6 +661,14 @@ function finishPreparedIntentUncommitted(
   const absolutePath = resolveLocalPath(root, intent.local_path);
   const quarantinePath = deletionQuarantinePath(absolutePath, intent.operation_id);
 
+  if (targetKind === 'workspace') {
+    const quarantine = regularFile(root, quarantinePath);
+    checkWorkspaceDeletionTarget(root, absolutePath, quarantine ? quarantinePath : absolutePath);
+    if (quarantine && regularFile(root, absolutePath)) {
+      checkWorkspaceDeletionTarget(root, absolutePath, absolutePath);
+    }
+  }
+
   let deletionPath: string | null = null;
   if (fs.existsSync(quarantinePath)) {
     deletionPath = quarantinePath;
@@ -669,7 +680,11 @@ function finishPreparedIntentUncommitted(
     deletionPath = quarantinePath;
   }
 
-  if (targetKind === 'workspace') removeWorkspaceSidecars(root, absolutePath);
+  if (targetKind === 'workspace') {
+    // The journal database's writer lock does not cover the workspace file.
+    checkWorkspaceDeletionTarget(root, absolutePath, deletionPath ?? absolutePath);
+    removeWorkspaceSidecars(root, absolutePath);
+  }
 
   if (deletionPath !== null && fs.existsSync(deletionPath)) {
     ensureRegularFile(root, deletionPath);
@@ -681,12 +696,36 @@ function finishPreparedIntentUncommitted(
   markReady(ctx, targetKind, intent);
 }
 
+/** Prepared hashes cover only the main file. A WAL can contain a newer committed
+ * schema and a rollback journal can still be needed for recovery. Neither may be
+ * discarded or treated as evidence of a completed unlink, even after a rename. */
+function checkWorkspaceDeletionTarget(root: string, databasePath: string, main = databasePath): fs.Stats | undefined {
+  const file = regularFile(root, main);
+  const wal = regularFile(root, `${databasePath}-wal`);
+  // Keep legacy cleanup of corrupt files when neither file can contain its header.
+  const truncatedPair = file && file.size > 0 && file.size < 64 && wal && wal.size < 32;
+  if ((wal?.size && !truncatedPair) || regularFile(root, `${databasePath}-journal`)?.size) {
+    throw new DeferredWorkspaceDeletion('InvalidState', `工作区存在未确认的 SQLite 日志，暂缓删除: ${path.basename(databasePath)}`);
+  }
+  if (!file || file.size < 64) return file;
+  const header = new Uint8Array(64);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(main, 'r');
+    if (fs.readSync(fd, header, 0, header.length, 0) !== header.length) throw new Error('读取工作区文件头失败');
+    assertWorkspaceHeaderCompatible(header, path.basename(databasePath));
+  } catch (error) {
+    if (error instanceof WorkspaceSchemaVersionError) throw new DeferredWorkspaceDeletion('InvalidState', error.message);
+    throw ioError(error);
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
+  return file;
+}
+
 /** file_deletion_queue.rs:569. */
 function removeWorkspaceSidecars(root: string, databasePath: string): void {
   for (const extension of ['-wal', '-shm']) {
     const sidecar = `${databasePath}${extension}`;
-    if (!fs.existsSync(sidecar)) continue;
-    ensureRegularFile(root, sidecar);
+    if (!regularFile(root, sidecar)) continue;
     try { fs.unlinkSync(sidecar); }
     catch (error) { throw ioError(error); }
   }
@@ -787,6 +826,26 @@ function cancelConflict(
     expected,
     actual,
   });
+}
+
+/** Only absence is replayable as an already-unlinked file. Reject aliases,
+ * dangling symlinks and access errors instead of publishing a deletion. */
+function regularFile(root: string, file: string): fs.Stats | undefined {
+  try {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return undefined;
+    const expected = path.join(fs.realpathSync.native(root), path.relative(root, file));
+    if (!stat.isFile() || fs.realpathSync.native(file) !== expected) throw invalidPath(file);
+    return stat;
+  } catch (error) {
+    if (error instanceof DeletionJournalError) throw error;
+    throw ioError(error);
+  }
+}
+
+function workspaceLocalPath(id: string): string {
+  if (!id || /[/\\\0]/.test(id)) throw invalidPath(id);
+  return `ws_${id}.db`;
 }
 
 /** file_deletion_queue.rs:704. */

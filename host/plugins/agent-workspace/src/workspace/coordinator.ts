@@ -6,6 +6,7 @@ import type {
 } from '../../api.ts';
 import path from 'node:path';
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
+import { WorkspaceSchemaVersionError } from '../../../../platform/storage/workspace-schema-version.ts';
 import {
   deleteWorkspaceIndex, updateWorkspaceIndexStatus, upsertWorkspaceIndex,
 } from '../../repository/chat-v2-repository.ts';
@@ -145,13 +146,19 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
   }
 
   getWorkspace(workspaceId: string): Workspace | null {
+    if (this.dbManager.isInMaintenanceMode()) return null;
     const instance = this.instances.get(workspaceId);
-    if (instance) return instance.db.isInMaintenanceMode() ? null : { ...instance.workspace };
+    if (instance) {
+      if (instance.db.isInMaintenanceMode()) return null;
+      this.dbManager.assertAvailable(workspaceId);
+      return { ...instance.workspace };
+    }
 
     let db: WorkspaceDatabase;
     try {
       db = this.dbManager.getOrCreate(workspaceId, true);
-    } catch {
+    } catch (error) {
+      if (error instanceof WorkspaceSchemaVersionError) throw error;
       return null;
     }
     return new WorkspaceRepo(liveExecutor(db), this.logger).getWorkspace();
@@ -167,7 +174,8 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
       let instance: WorkspaceInstance | null = null;
       try {
         instance = this.getInstance(workspaceId);
-      } catch {
+      } catch (error) {
+        if (error instanceof WorkspaceSchemaVersionError) throw error;
         instance = null;
       }
       if (instance) {
@@ -196,7 +204,8 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
         workerSessionIds = this.listAgents(workspaceId)
           .filter(agent => agent.role === 'worker')
           .map(agent => agent.sessionId);
-      } catch {
+      } catch (error) {
+        if (error instanceof WorkspaceSchemaVersionError) throw error;
         workerSessionIds = [];
       }
 
@@ -363,7 +372,7 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
 
   hasPendingMessages(workspaceId: string, sessionId: string): boolean {
     const instance = this.instances.get(workspaceId);
-    if (!instance || instance.db.isInMaintenanceMode()) return false;
+    if (!instance || this.dbManager.isInMaintenanceMode() || instance.db.isInMaintenanceMode()) return false;
     return !instance.inboxManager.isEmpty(sessionId);
   }
 
