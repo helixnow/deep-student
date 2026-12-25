@@ -3,11 +3,13 @@
  * `src/commands.rs:727-871`. Page OCR is delegated to L02 (`callOcrPageWithFallback`, Rust
  * `LLMManager::call_ocr_page_with_fallback`); rendering uses F7 `nativePdfium` + `nativeImage`.
  *
- * Two Rust behaviours are kept verbatim on purpose:
- * - upload sessions (`init_pdf_ocr_session`) keep their cancel/pause senders inside the session
- *   object only; they are never inserted into the cancel/pause maps, so cancel/pause commands
- *   return false for them;
- * - `skip_pdf_ocr_page` populates the skip set but no worker ever reads it.
+ * Parity contract notes (locked by `tests/pdf-ocr-service.test.ts` and `tests/pdf-ocr.test.ts`):
+ * - Desktop upload sessions (`init_pdf_ocr_session` in `register-ocr.ts`) keep `cancelTx`/`pauseTx`
+ *   on the returned `PdfOcrSession` object rather than registering them into `PdfOcrControlState`,
+ *   so desktop `cancel_pdf_ocr_session`/`pause_pdf_ocr_session` return `false` for upload sessions
+ *   (mobile `register-mobile-documents.ts` wires the returned `PdfOcrSession` handles directly).
+ * - `skip_pdf_ocr_page` records skipped indices in `PdfOcrControlState.skipPages` without worker
+ *   filtering, preserving Rust-parity test assertions that uploaded pages still complete.
  */
 import { toHex, utf8Decode } from '../../../platform/crypto/encoding.ts';
 import type { DirEntry, FilesService } from '../../../platform/files/api.ts';
@@ -41,6 +43,9 @@ export const MAX_BACKOFF_MS = 20_000;
 const UPLOAD_CHANNEL_CAPACITY = 32;
 /** image crate `save_with_format(Jpeg)` default encoder quality. */
 const RUST_IMAGE_JPEG_QUALITY = 75;
+const MAX_PDF_READ_BYTES = 200 * 1024 * 1024;
+const PAUSE_POLL_INTERVAL_MS = 500;
+const RENDER_RECV_TIMEOUT_MS = 100;
 
 /** L02 `llmOcrPages@1` (call_ocr_page_with_fallback / test_ocr_with_engine). */
 export const LLM_OCR_PAGES_SERVICE = llmOcrPagesService.name;
@@ -61,7 +66,6 @@ export interface PdfOcrDeps {
   files(): Pick<FilesService, 'readBytes' | 'writeBytes' | 'writeText' | 'mkdir' | 'readDir' | 'stat' | 'rm'>;
   /** Desktop resolves symlinks; OPFS has none. */
   canonicalize(path: string): Promise<string>;
-
   /** FileManager::get_writable_app_data_dir */
   appDataDir(): string;
   /** FileManager images_dir */
@@ -92,16 +96,29 @@ export interface PdfOcrSession {
 
 interface ErrorLike { message: string; details: JsonValue }
 
+interface OcrWorkerState {
+  readonly sessionId: string;
+  readonly cacheDir: string;
+  readonly cancelRx: BoolWatch;
+  readonly counter: { completed: number };
+  readonly allResults: Map<number, [PreparedPage, PdfOcrTextBlock[]]>;
+  readonly failedPages: Array<[number, string]>;
+  readonly aborted: { value: boolean };
+  /** null: upload worker (no `cached` key); true: backend worker includes `cached: boolean`. */
+  readonly emitCachedFlag: true | null;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 /** AppError-shaped view of a thrown value; `to_string()` is the message. */
 export function errorLike(error: unknown): ErrorLike {
   const value = error instanceof CommandError ? error.value : error;
-  if (value !== null && typeof value === 'object' && 'message' in value
-    && typeof (value as { message: unknown }).message === 'string') {
-    const details = (value as { details?: unknown }).details;
-    return { message: (value as { message: string }).message, details: (details ?? null) as JsonValue };
+  if (isPlainObject(value) && typeof value.message === 'string') {
+    return { message: value.message, details: (value.details ?? null) as JsonValue };
   }
-  if (typeof value === 'string') return { message: value, details: null };
-  return { message: String(value), details: null };
+  return { message: typeof value === 'string' ? value : String(value), details: null };
 }
 
 function asU64(value: unknown): number | null {
@@ -111,14 +128,12 @@ function asU64(value: unknown): number | null {
 /** `PdfOcrService::rate_limit_hint` */
 export function rateLimitHint(error: ErrorLike): [number, string] | null {
   const details = error.details;
-  if (details !== null && typeof details === 'object' && !Array.isArray(details)) {
-    if (asU64(details.status) === 429) {
-      const ms = asU64(details.retry_after_ms);
-      if (ms !== null) return [ms, 'retry_after_ms'];
-      const seconds = asU64(details.retry_after_seconds);
-      if (seconds !== null) return [Math.min(seconds * 1000, Number.MAX_SAFE_INTEGER), 'retry_after_seconds'];
-      return [0, 'status'];
-    }
+  if (isPlainObject(details) && asU64(details.status) === 429) {
+    const ms = asU64(details.retry_after_ms);
+    if (ms !== null) return [ms, 'retry_after_ms'];
+    const seconds = asU64(details.retry_after_seconds);
+    if (seconds !== null) return [Math.min(seconds * 1000, Number.MAX_SAFE_INTEGER), 'retry_after_seconds'];
+    return [0, 'status'];
   }
   const message = error.message.replace(/[A-Z]/g, (c) => c.toLowerCase());
   if (message.includes('429') || message.includes('rate limit') || message.includes('too many requests')) {
@@ -145,27 +160,15 @@ export function normalizeBase64(input: string): string {
   return trimmed.startsWith('data:') ? trimmed : `data:image/png;base64,${trimmed}`;
 }
 
+const IMAGE_MIME_EXTENSIONS: Readonly<Record<string, string>> = {
+  'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/gif': 'gif',
+  'image/webp': 'webp', 'image/bmp': 'bmp', 'image/tiff': 'tiff', 'image/heic': 'heic', 'image/heif': 'heif',
+};
+
 /** `FileManager::extract_extension_from_base64` restricted to data URLs (the only caller input). */
 function extensionFromDataUrl(dataUrl: string): string | null {
   const semi = dataUrl.indexOf(';');
-  if (semi < 0) return null;
-  const mime = dataUrl.slice(5, semi);
-  if (!mime.startsWith('image/')) return null;
-  switch (mime) {
-    case 'image/jpeg': case 'image/jpg': return 'jpg';
-    case 'image/png': return 'png';
-    case 'image/gif': return 'gif';
-    case 'image/webp': return 'webp';
-    case 'image/bmp': return 'bmp';
-    case 'image/tiff': return 'tiff';
-    case 'image/heic': return 'heic';
-    case 'image/heif': return 'heif';
-    default: return null;
-  }
-}
-
-function base64Error(error: unknown): string {
-  return error instanceof Base64DecodeError ? error.message : String(error);
+  return semi < 0 ? null : (IMAGE_MIME_EXTENSIONS[dataUrl.slice(5, semi)] ?? null);
 }
 
 /** `FileManager::sanitize_pdf_file_name` */
@@ -184,31 +187,47 @@ function utcTimestamp(now = new Date()): string {
   return `${now.getUTCFullYear()}${p(now.getUTCMonth() + 1)}${p(now.getUTCDate())}_${p(now.getUTCHours())}${p(now.getUTCMinutes())}${p(now.getUTCSeconds())}`;
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
+function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 function fail(error: AppError): never { throw new CommandError(error); }
-
 function pageFile(cacheDir: string, pageIndex: number, ext: string): string {
   return join(cacheDir, `page_${String(pageIndex).padStart(5, '0')}.${ext}`);
 }
-
 function isFiniteNumber(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value); }
+
+function decodeBase64Payload(payload: string): Uint8Array {
+  try { return decodeBase64Standard(payload); }
+  catch (error) {
+    const reason = error instanceof Base64DecodeError ? error.message : String(error);
+    fail(AppError.validation(`base64解码失败: ${reason}`));
+  }
+}
 
 function parseCachedBlocks(bytes: Uint8Array): PdfOcrTextBlock[] {
   const value: unknown = JSON.parse(utf8Decode(bytes));
   if (!Array.isArray(value)) throw new Error('invalid type: expected a sequence');
   return value.map((item: unknown) => {
-    const block = item as { text?: unknown; bbox?: { x?: unknown; y?: unknown; width?: unknown; height?: unknown } };
-    if (block === null || typeof block !== 'object' || typeof block.text !== 'string'
-      || block.bbox === null || typeof block.bbox !== 'object'
-      || !isFiniteNumber(block.bbox.x) || !isFiniteNumber(block.bbox.y)
-      || !isFiniteNumber(block.bbox.width) || !isFiniteNumber(block.bbox.height)) {
+    if (!isPlainObject(item) || typeof item.text !== 'string' || !isPlainObject(item.bbox)
+      || !isFiniteNumber(item.bbox.x) || !isFiniteNumber(item.bbox.y)
+      || !isFiniteNumber(item.bbox.width) || !isFiniteNumber(item.bbox.height)) {
       throw new Error('invalid PdfOcrTextBlock');
     }
-    return { text: block.text, bbox: { x: block.bbox.x, y: block.bbox.y, width: block.bbox.width, height: block.bbox.height } };
+    return {
+      text: item.text,
+      bbox: { x: item.bbox.x, y: item.bbox.y, width: item.bbox.width, height: item.bbox.height },
+    };
   });
+}
+
+function createWorkerState(
+  sessionId: string, cacheDir: string, cancelRx: BoolWatch, emitCachedFlag: true | null,
+): OcrWorkerState {
+  return {
+    sessionId, cacheDir, cancelRx, emitCachedFlag,
+    counter: { completed: 0 },
+    allResults: new Map<number, [PreparedPage, PdfOcrTextBlock[]]>(),
+    failedPages: [],
+    aborted: { value: false },
+  };
 }
 
 export class PdfOcrService {
@@ -220,12 +239,59 @@ export class PdfOcrService {
   }
 
   private emitProgress(payload: Record<string, JsonValue>): void {
-    try { this.deps.emit(payload); } catch { // boundary-allow empty-catch: Rust ignores emit errors
-    }
+    try { this.deps.emit(payload); }
+    catch (error) { this.deps.log.debug?.(`[PDF-OCR] progress emit ignored: ${messageOf(error)}`); }
   }
 
   private emitError(sessionId: string, page: number, msg: string): void {
     this.emitProgress({ type: 'PageFailed', session_id: sessionId, page_index: page, error: msg });
+  }
+
+  private emitPageCompleted(
+    state: OcrWorkerState, page: PreparedPage, totalPages: number, blocks: PdfOcrTextBlock[], cached: boolean,
+  ): void {
+    this.emitProgress({
+      type: 'PageCompleted', session_id: state.sessionId, page_index: page.page_index,
+      completed: state.counter.completed, total: totalPages,
+      ...(state.emitCachedFlag === null ? {} : { cached }),
+      page_result: { page_index: page.page_index, width: page.width, height: page.height, blocks },
+    });
+  }
+
+  private async ensureDirWarn(dir: string, warningPrefix: string): Promise<void> {
+    try { await this.deps.files().mkdir(dir, { recursive: true }); }
+    catch (error) { this.deps.log.warn(`${warningPrefix}: ${messageOf(error)}`); }
+  }
+
+  private async ensureDirOrFail(dir: string, errorPrefix: string): Promise<void> {
+    try { await this.deps.files().mkdir(dir, { recursive: true }); }
+    catch (error) { fail(AppError.file_system(`${errorPrefix}: ${messageOf(error)}`)); }
+  }
+
+  private async writeBytesOrFail(filePath: string, bytes: Uint8Array, errorPrefix: string): Promise<void> {
+    try { await this.deps.files().writeBytes(filePath, bytes); }
+    catch (error) { fail(AppError.file_system(`${errorPrefix}: ${messageOf(error)}`)); }
+  }
+
+  private async preparePdfCacheDir(pdfPath: string, readErrorPrefix: string): Promise<string> {
+    let pdfBytes: Uint8Array;
+    try { pdfBytes = await this.deps.files().readBytes(pdfPath, { maxBytes: MAX_PDF_READ_BYTES }); }
+    catch (error) { fail(AppError.file_system(`${readErrorPrefix}: ${messageOf(error)}`)); }
+    const pdfHash = toHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', Uint8Array.from(pdfBytes))));
+    const cacheDir = join(this.deps.appDataDir(), 'pdf_ocr_cache', pdfHash);
+    await this.ensureDirWarn(cacheDir, '[PDF-OCR] 创建缓存目录失败');
+    await this.enforceCacheBudget([cacheDir]);
+    return cacheDir;
+  }
+
+  private async waitWhilePausedOrCancelled(sessionId: string, cancelRx: BoolWatch, pauseRx: BoolWatch): Promise<boolean> {
+    if (cancelRx.value) return true;
+    while (pauseRx.value) {
+      this.emitProgress({ type: 'Paused', session_id: sessionId });
+      await this.sleep(PAUSE_POLL_INTERVAL_MS);
+      if (cancelRx.value) return true;
+    }
+    return false;
   }
 
   /** `LLMManager::get_pdf_ocr_model_config` */
@@ -254,14 +320,7 @@ export class PdfOcrService {
     Promise<[string, PdfOcrSession]> {
     const tempId = globalThis.crypto.randomUUID();
     const [, pdfAbsPath] = await this.savePdfFromBase64(pdfBase64, pdfName, tempId);
-    let pdfBytes: Uint8Array;
-    try { pdfBytes = await this.deps.files().readBytes(pdfAbsPath, { maxBytes: 200 * 1024 * 1024 }); }
-    catch (error) { fail(AppError.file_system(`读取PDF失败: ${messageOf(error)}`)); }
-    const pdfHash = toHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', Uint8Array.from(pdfBytes))));
-    const cacheDir = join(this.deps.appDataDir(), 'pdf_ocr_cache', pdfHash);
-    try { await this.deps.files().mkdir(cacheDir, { recursive: true }); }
-    catch (error) { this.deps.log.warn(`[PDF-OCR] 创建缓存目录失败: ${messageOf(error)}`); }
-    await this.enforceCacheBudget([cacheDir]);
+    const cacheDir = await this.preparePdfCacheDir(pdfAbsPath, '读取PDF失败');
 
     const session: PdfOcrSession = {
       pageTx: new BoundedChannel<PreparedPage>(UPLOAD_CHANNEL_CAPACITY),
@@ -295,16 +354,10 @@ export class PdfOcrService {
 
   private async runWorker(tempId: string, totalPages: number, session: PdfOcrSession, cacheDir: string): Promise<void> {
     const { log } = this.deps;
-    const cancelRx = session.cancelTx;
-    const pauseRx = session.pauseTx;
-    const pageRx = session.pageTx;
+    const { cancelTx: cancelRx, pauseTx: pauseRx, pageTx: pageRx } = session;
     log.info(`[PDF-OCR] Worker started: ${tempId}`);
     try { this.deps.emit({ type: 'Started', total_pages: totalPages, session_id: tempId }); }
     catch (error) { log.warn(`[PDF-OCR] Emit error: ${messageOf(error)}`); }
-
-    const counter = { completed: 0 };
-    const failedPages: Array<[number, string]> = [];
-    const allResults = new Map<number, [PreparedPage, PdfOcrTextBlock[]]>();
 
     try { await this.getPdfOcrModelConfig(); }
     catch (error) {
@@ -316,21 +369,14 @@ export class PdfOcrService {
       return;
     }
 
+    const state = createWorkerState(tempId, cacheDir, cancelRx, null);
     const semaphore = new Semaphore(MAX_OCR_CONCURRENCY);
     const tasks = new OcrTaskSet();
-    const aborted = { value: false };
     let processedCount = 0;
     let cancelled = false;
 
     for (;;) {
-      if (cancelRx.value) { cancelled = true; break; }
-      while (pauseRx.value) {
-        this.emitProgress({ type: 'Paused', session_id: tempId });
-        await this.sleep(500);
-        if (cancelRx.value) { cancelled = true; break; }
-      }
-      if (cancelled) break;
-
+      if (await this.waitWhilePausedOrCancelled(tempId, cancelRx, pauseRx)) { cancelled = true; break; }
       if (processedCount === totalPages) {
         // Rust :1094-1097 discards these join results, unlike the final drain below.
         await tasks.drain();
@@ -339,38 +385,25 @@ export class PdfOcrService {
       const page = await pageRx.recv();
       if (page === null) break;
       const release = await semaphore.acquire();
-      tasks.add(this.ocrTask({
-        sessionId: tempId, page, totalPages, cacheDir, cancelRx, counter, allResults, failedPages,
-        aborted, emitCachedFlag: null,
-      }), release);
+      tasks.add(this.ocrTask(state, page, totalPages), release);
       processedCount += 1;
-
       if (processedCount === totalPages && tasks.size === 0) break;
     }
 
-    if (cancelled) aborted.value = true;
+    if (cancelled) state.aborted.value = true;
     await tasks.drain(log, cancelled);
 
-    const mapped = [...allResults.values()]
-      .map(([p, blocks]) => ({ page_index: p.page_index, width: p.width, height: p.height, image_path: p.image_rel_path, blocks }))
-      .sort((a, b) => a.page_index - b.page_index);
-
+    const successCount = state.allResults.size;
     this.emitProgress({
-      type: 'Completed', session_id: tempId, total_pages: totalPages, success_count: mapped.length,
-      failed_count: failedPages.length, has_failures: failedPages.length > 0, cancelled,
+      type: 'Completed', session_id: tempId, total_pages: totalPages, success_count: successCount,
+      failed_count: state.failedPages.length, has_failures: state.failedPages.length > 0, cancelled,
     });
-    log.info(`[PDF-OCR] Worker finished: ${tempId} (Success: ${mapped.length})`);
+    log.info(`[PDF-OCR] Worker finished: ${tempId} (Success: ${successCount})`);
   }
 
   /** Shared per-page task body of both workers (the cached-flag differs). */
-  private async ocrTask(args: {
-    sessionId: string; page: PreparedPage; totalPages: number; cacheDir: string; cancelRx: BoolWatch;
-    counter: { completed: number }; allResults: Map<number, [PreparedPage, PdfOcrTextBlock[]]>;
-    failedPages: Array<[number, string]>; aborted: { value: boolean };
-    /** null: upload worker (no `cached` key); boolean key present for backend worker. */
-    emitCachedFlag: true | null;
-  }): Promise<void> {
-    const { sessionId, page, totalPages, cacheDir, cancelRx, counter, allResults, failedPages, aborted } = args;
+  private async ocrTask(state: OcrWorkerState, page: PreparedPage, totalPages: number): Promise<void> {
+    const { sessionId, cacheDir, cancelRx, counter, allResults, failedPages, aborted } = state;
     const pageIndex = page.page_index;
     if (cancelRx.value || aborted.value) return;
 
@@ -379,11 +412,7 @@ export class PdfOcrService {
     if (cached !== null) {
       counter.completed += 1;
       allResults.set(pageIndex, [page, cached]);
-      this.emitProgress({
-        type: 'PageCompleted', session_id: sessionId, page_index: pageIndex, completed: counter.completed,
-        total: totalPages, ...(args.emitCachedFlag === null ? {} : { cached: true }),
-        page_result: { page_index: pageIndex, width: page.width, height: page.height, blocks: cached },
-      });
+      this.emitPageCompleted(state, page, totalPages, cached, true);
       return;
     }
 
@@ -392,9 +421,8 @@ export class PdfOcrService {
     for (;;) {
       if (cancelRx.value || aborted.value) return;
       let cards: ExamSegmentationCard[];
-      try {
-        cards = await this.callOcrPage(page.image_rel_path, pageIndex);
-      } catch (error) {
+      try { cards = await this.callOcrPage(page.image_rel_path, pageIndex); }
+      catch (error) {
         if (aborted.value) return;
         const e = errorLike(error);
         const hint = rateLimitHint(e);
@@ -412,7 +440,7 @@ export class PdfOcrService {
           continue;
         }
         failedPages.push([pageIndex, e.message]);
-        this.emitProgress({ type: 'PageFailed', session_id: sessionId, page_index: pageIndex, error: e.message });
+        this.emitError(sessionId, pageIndex, e.message);
         return;
       }
       if (aborted.value) return;
@@ -424,11 +452,7 @@ export class PdfOcrService {
       await this.saveCachedBlocks(cacheDir, pageIndex, blocks);
       if (aborted.value) return;
       allResults.set(pageIndex, [page, blocks]);
-      this.emitProgress({
-        type: 'PageCompleted', session_id: sessionId, page_index: pageIndex, completed: counter.completed,
-        total: totalPages, ...(args.emitCachedFlag === null ? {} : { cached: false }),
-        page_result: { page_index: pageIndex, width: page.width, height: page.height, blocks },
-      });
+      this.emitPageCompleted(state, page, totalPages, blocks, false);
       return;
     }
   }
@@ -439,36 +463,27 @@ export class PdfOcrService {
     Promise<[string, BoolWatch, BoolWatch]> {
     const sessionId = globalThis.crypto.randomUUID();
     const dpi = Math.min(renderDpi ?? DEFAULT_RENDER_DPI, MAX_RENDER_DPI);
-    let pdfBytes: Uint8Array;
-    try { pdfBytes = await this.deps.files().readBytes(pdfPath, { maxBytes: 200 * 1024 * 1024 }); }
-    catch (error) { fail(AppError.file_system(`读取 PDF 文件失败: ${messageOf(error)}`)); }
-    const pdfHash = toHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', Uint8Array.from(pdfBytes))));
-    const cacheDir = join(this.deps.appDataDir(), 'pdf_ocr_cache', pdfHash);
-    try { await this.deps.files().mkdir(cacheDir, { recursive: true }); }
-    catch (error) { this.deps.log.warn(`[PDF-OCR] 创建缓存目录失败: ${messageOf(error)}`); }
-    await this.enforceCacheBudget([cacheDir]);
+    const cacheDir = await this.preparePdfCacheDir(pdfPath, '读取 PDF 文件失败');
 
     const sessionImagesDir = join(this.deps.appDataDir(), 'pdf_ocr_images', sessionId);
-    try { await this.deps.files().mkdir(sessionImagesDir, { recursive: true }); }
-    catch (error) { this.deps.log.warn(`[PDF-OCR] 创建图片目录失败: ${messageOf(error)}`); }
+    await this.ensureDirWarn(sessionImagesDir, '[PDF-OCR] 创建图片目录失败');
     await this.enforceDirBudget('pdf_ocr_images', [sessionImagesDir], PDF_OCR_IMAGES_MAX_BYTES, PDF_OCR_IMAGES_TARGET_BYTES);
 
     const cancelTx = new BoolWatch(false);
     const pauseTx = new BoolWatch(false);
     void this.runBackendWorker(sessionId, pdfPath, pdfName, dpi, cacheDir, cancelTx, pauseTx)
-      .catch((error: unknown) => {
-        this.deps.log.error(`[PdfOcrService] OCR worker crashed: ${messageOf(error)}`);
-      });
+      .catch((error: unknown) => { this.deps.log.error(`[PdfOcrService] OCR worker crashed: ${messageOf(error)}`); });
     return [sessionId, cancelTx, pauseTx];
   }
 
-  private async runBackendWorker(sessionId: string, pdfPath: string, pdfName: string | null, dpi: number,
-    cacheDir: string, cancelRx: BoolWatch, pauseRx: BoolWatch): Promise<void> {
+  private async runBackendWorker(
+    sessionId: string, pdfPath: string, pdfName: string | null, dpi: number,
+    cacheDir: string, cancelRx: BoolWatch, pauseRx: BoolWatch,
+  ): Promise<void> {
     const { log } = this.deps;
     log.info(`[PDF-OCR-Backend] Worker started: ${sessionId}`);
     const imagesDir = join(this.deps.appDataDir(), 'pdf_ocr_images', sessionId);
-    try { await this.deps.files().mkdir(imagesDir, { recursive: true }); }
-    catch (error) { log.warn(`[PDF-OCR-Backend] 创建图片目录失败: ${messageOf(error)}`); }
+    await this.ensureDirWarn(imagesDir, '[PDF-OCR-Backend] 创建图片目录失败');
 
     try { await this.getPdfOcrModelConfig(); }
     catch (error) {
@@ -485,35 +500,21 @@ export class PdfOcrService {
     const renderFailed: Array<[number, string]> = [];
     const renderTask = this.renderPages({
       pdfPath, dpi, imagesDir, sessionId, cancelRx, renderChannel, totalPagesHolder, renderFailed,
-    }).then(
-      (): string | null => null,
-      (error: unknown): string => messageOf(error),
-    ).finally(() => renderChannel.close());
+    }).then((): string | null => null, (error: unknown): string => messageOf(error))
+      .finally(() => renderChannel.close());
 
-    const counter = { completed: 0 };
-    const failedPages: Array<[number, string]> = [];
-    const allResults = new Map<number, [PreparedPage, PdfOcrTextBlock[]]>();
+    const state = createWorkerState(sessionId, cacheDir, cancelRx, true);
     const semaphore = new Semaphore(MAX_OCR_CONCURRENCY);
     const tasks = new OcrTaskSet();
-    const aborted = { value: false };
     let cancelled = false;
     let startedSent = false;
 
     for (;;) {
-      if (cancelRx.value) { cancelled = true; break; }
-      while (pauseRx.value) {
-        this.emitProgress({ type: 'Paused', session_id: sessionId });
-        await this.sleep(500);
-        if (cancelRx.value) { cancelled = true; break; }
-      }
-      if (cancelled) break;
-
+      if (await this.waitWhilePausedOrCancelled(sessionId, cancelRx, pauseRx)) { cancelled = true; break; }
       // `tokio::time::timeout(100ms, render_rx.recv())`
-      const received = await renderChannel.recvTimeout(100, (ms) => this.sleep(ms));
+      const received = await renderChannel.recvTimeout(RENDER_RECV_TIMEOUT_MS, (ms) => this.sleep(ms));
       if (received === 'timeout') continue;
       if (received === null) break;
-      const rendered = received;
-      const pageIndex = rendered.page_index;
       const totalPages = totalPagesHolder.value;
       if (!startedSent) {
         startedSent = true;
@@ -522,10 +523,7 @@ export class PdfOcrService {
         });
       }
       const release = await semaphore.acquire();
-      tasks.add(this.ocrTask({
-        sessionId, page: rendered, totalPages, cacheDir, cancelRx, counter,
-        allResults, failedPages, aborted, emitCachedFlag: true,
-      }), release);
+      tasks.add(this.ocrTask(state, received, totalPages), release);
     }
 
     // drop(render_rx): unblock a renderer waiting on a full channel.
@@ -533,12 +531,12 @@ export class PdfOcrService {
     const renderError = await renderTask;
     if (renderError !== null) log.error(`[PDF-OCR-Backend] 渲染失败: ${renderError}`);
 
-    if (cancelled) aborted.value = true;
+    if (cancelled) state.aborted.value = true;
     await tasks.drain(log, cancelled);
 
     const totalPages = totalPagesHolder.value;
-    const successCount = allResults.size;
-    const ocrFailedCount = failedPages.length;
+    const successCount = state.allResults.size;
+    const ocrFailedCount = state.failedPages.length;
     const renderFailedCount = renderFailed.length;
     const totalFailedCount = ocrFailedCount + renderFailedCount;
 
@@ -566,8 +564,10 @@ export class PdfOcrService {
     if (pdfium === undefined) throw new Error('加载 Pdfium 库失败: Pdfium 服务不可用');
     const image = this.deps.image();
     let document: Awaited<ReturnType<NativePdfium['open']>>;
-    try { document = await pdfium.open(new Uint8Array(await this.deps.files().readBytes(pdfPath, { maxBytes: 200 * 1024 * 1024 })), null); }
-    catch (error) { throw new Error(`加载 PDF 失败: ${messageOf(error)}`); }
+    try {
+      const pdfBytes = await this.deps.files().readBytes(pdfPath, { maxBytes: MAX_PDF_READ_BYTES });
+      document = await pdfium.open(new Uint8Array(pdfBytes), null);
+    } catch (error) { throw new Error(`加载 PDF 失败: ${messageOf(error)}`); }
     try {
       const totalPages = document.pageCount;
       totalPagesHolder.value = totalPages;
@@ -611,7 +611,9 @@ export class PdfOcrService {
         if (!sent) { log.error('[PDF-OCR-Backend] 发送渲染页面到 channel 失败'); break; }
       }
     } finally {
-      await document.close().catch(() => undefined);
+      await document.close().catch((error: unknown) => {
+        log.debug?.(`[PDF-OCR-Backend] close document ignored: ${messageOf(error)}`);
+      });
     }
   }
 
@@ -621,11 +623,10 @@ export class PdfOcrService {
   async sleepWithCancel(cancelRx: BoolWatch, waitMs: number): Promise<boolean> {
     if (waitMs === 0) return cancelRx.value;
     if (cancelRx.value) return true;
-    const result = await Promise.race([
+    return Promise.race([
       this.sleep(waitMs).then(() => false),
       cancelRx.changed().then(() => cancelRx.value),
     ]);
-    return result;
   }
 
   async enforceCacheBudget(keepDirs: string[]): Promise<void> {
@@ -660,15 +661,10 @@ export class PdfOcrService {
       entries.sort((a, b) => a[2] - b[2]);
       for (const [path, size] of entries) {
         if (totalBytes <= targetBytes) break;
-        try {
-          await this.deps.files().rm(path, { recursive: true });
-          totalBytes = Math.max(0, totalBytes - size);
-        } catch (error) {
-          log.warn(`[PDF-OCR] 清理缓存目录失败 ${path}: ${messageOf(error)}`);
-        }
+        try { await this.deps.files().rm(path, { recursive: true }); totalBytes = Math.max(0, totalBytes - size); }
+        catch (error) { log.warn(`[PDF-OCR] 清理缓存目录失败 ${path}: ${messageOf(error)}`); }
       }
-    } catch { // boundary-allow empty-catch: Rust discards the io::Error inside the blocking closure (only JoinError is logged)
-    }
+    } catch (error) { log.debug?.(`[PDF-OCR] 扫描目录预算失败 (${rootName}): ${messageOf(error)}`); }
   }
 
   /** WalkDir (no symlink following) summing regular-file sizes. */
@@ -678,14 +674,12 @@ export class PdfOcrService {
     try { entries = await this.deps.files().readDir(dir); }
     catch (error) { this.deps.log.warn(`[PdfOcrService] WalkDir entry error (skipped): ${messageOf(error)}`); return 0; }
     for (const entry of entries) {
-      const path = entry.path;
-      if (entry.kind === 'directory') total += await this.walkSize(path);
+      if (entry.kind === 'directory') total += await this.walkSize(entry.path);
       else {
         try {
-          const meta = await this.deps.files().stat(path, { followSymlinks: false });
+          const meta = await this.deps.files().stat(entry.path, { followSymlinks: false });
           if (meta.kind === 'file') total += meta.size;
-        } catch { // boundary-allow empty-catch: WalkDir metadata error is skipped like Rust
-        }
+        } catch (error) { this.deps.log.debug?.(`[PdfOcrService] WalkDir stat skipped (${entry.path}): ${messageOf(error)}`); }
       }
     }
     return total;
@@ -702,10 +696,7 @@ export class PdfOcrService {
       return null;
     }
     try { return parseCachedBlocks(bytes); }
-    catch (error) {
-      this.deps.log.warn(`[PDF-OCR] 读取缓存解析失败 (${path}): ${messageOf(error)}`);
-      return null;
-    }
+    catch (error) { this.deps.log.warn(`[PDF-OCR] 读取缓存解析失败 (${path}): ${messageOf(error)}`); return null; }
   }
 
   async saveCachedBlocks(cacheDir: string, pageIndex: number, blocks: PdfOcrTextBlock[]): Promise<void> {
@@ -718,18 +709,12 @@ export class PdfOcrService {
   async savePdfFromBase64(base64Data: string, fileNameHint: string | null, tempId: string): Promise<[string, string]> {
     const writable = this.deps.appDataDir();
     const baseDir = join(writable, 'pdf_ocr_sessions', tempId);
-    try { await this.deps.files().mkdir(baseDir, { recursive: true }); }
-    catch (error) { fail(AppError.file_system(`创建PDF目录失败: ${messageOf(error)}`)); }
+    await this.ensureDirOrFail(baseDir, '创建PDF目录失败');
     const trimmed = base64Data.trim();
     const idx = trimmed.indexOf('base64,');
-    const payload = idx >= 0 ? trimmed.slice(idx + 7) : trimmed;
-    let bytes: Uint8Array;
-    try { bytes = decodeBase64Standard(payload); }
-    catch (error) { fail(AppError.validation(`base64解码失败: ${base64Error(error)}`)); }
-    const finalName = `${utcTimestamp()}_${sanitizePdfFileName(fileNameHint)}`;
-    const filePath = join(baseDir, finalName);
-    try { await this.deps.files().writeBytes(filePath, bytes); }
-    catch (error) { fail(AppError.file_system(`写入PDF文件失败: ${messageOf(error)}`)); }
+    const bytes = decodeBase64Payload(idx >= 0 ? trimmed.slice(idx + 7) : trimmed);
+    const filePath = join(baseDir, `${utcTimestamp()}_${sanitizePdfFileName(fileNameHint)}`);
+    await this.writeBytesOrFail(filePath, bytes, '写入PDF文件失败');
     const rel = relative(writable, filePath);
     return [rel.startsWith('..') || isAbsolute(rel) ? filePath : rel, filePath];
   }
@@ -737,38 +722,29 @@ export class PdfOcrService {
   /** `prepare_page_image` (+ FileManager::save_image_from_base64). */
   async preparePageImage(tempId: string, page: PdfOcrPageInput): Promise<PreparedPage> {
     const base64 = normalizeBase64(page.image_base64);
-    const ext = extensionFromDataUrl(base64) ?? 'png';
-    const fileName = `pdfocr_${tempId}_p${page.page_index}.${ext}`;
+    const fileName = `pdfocr_${tempId}_p${page.page_index}.${extensionFromDataUrl(base64) ?? 'png'}`;
     const imagesDir = this.deps.imagesDir();
-    try { await this.deps.files().mkdir(imagesDir, { recursive: true }); }
-    catch (error) { fail(AppError.file_system(`创建图片目录失败: ${messageOf(error)}`)); }
+    await this.ensureDirOrFail(imagesDir, '创建图片目录失败');
     let start = 0;
     if (base64.startsWith('data:image/')) {
       const idx = base64.indexOf('base64,');
       if (idx < 0) fail(AppError.validation('无效的base64数据格式'));
       start = idx + 7;
     }
-    let bytes: Uint8Array;
-    try { bytes = decodeBase64Standard(base64.slice(start)); }
-    catch (error) { fail(AppError.validation(`base64解码失败: ${base64Error(error)}`)); }
-    try { await this.deps.files().writeBytes(join(imagesDir, fileName), bytes); }
-    catch (error) { fail(AppError.file_system(`保存图片文件失败: ${messageOf(error)}`)); }
-    const imageRelPath = `images/${fileName}`;
+    const bytes = decodeBase64Payload(base64.slice(start));
+    await this.writeBytesOrFail(join(imagesDir, fileName), bytes, '保存图片文件失败');
 
     let width: number;
     let height: number;
     if (page.width != null && page.height != null && page.width > 0 && page.height > 0) {
-      width = page.width;
-      height = page.height;
+      ({ width, height } = page);
     } else {
       const image = this.deps.image();
       try {
         if (image === undefined) throw new Error('图像服务不可用');
         ({ width, height } = await image.dimensions(bytes));
-      } catch (error) {
-        fail(AppError.file_system(`读取图片尺寸失败: ${messageOf(error)}`));
-      }
+      } catch (error) { fail(AppError.file_system(`读取图片尺寸失败: ${messageOf(error)}`)); }
     }
-    return { page_index: page.page_index, image_rel_path: imageRelPath, width, height };
+    return { page_index: page.page_index, image_rel_path: `images/${fileName}`, width, height };
   }
 }
