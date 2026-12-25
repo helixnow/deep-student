@@ -263,7 +263,7 @@ export class SubagentExecutor {
     if (ctx.isCancelled()) throw new Error('Subagent call cancelled before start');
     // Both paths persist the task and inbox message before dispatching to chat.
     // Refuse new work before either write while chat_v2 is draining.
-    ctx.services.chatState?.workspaceWorkers.assertAvailable();
+    ctx.services.get('chatState')?.workspaceWorkers?.assertAvailable();
     if (args.resumeAgentSessionId !== null) {
       const unsupported = [args.profile !== null && 'profile', args.skillId !== null && 'skill_id', args.model !== null && 'model']
         .filter((field): field is string => field !== false);

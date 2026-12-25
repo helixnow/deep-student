@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,7 @@ import pathsMobile from '../../paths/mobile.ts';
 import secretsMobile from '../../secrets/mobile.ts';
 import { createSettingsService } from '../../settings/index.ts';
 import type { CoordinatedDatabaseName, SqlParam } from '../../storage/api.ts';
+import { createStorageService } from '../../storage/service.ts';
 import { bindArgs, planParams } from '../../storage/params.ts';
 import { saveMobileAuditEntry } from '../audit.ts';
 import { MobileBackupService } from '../backup.ts';
@@ -351,6 +352,66 @@ describe('storage-mobile commands', () => {
       expect((await store.getStagedCloudCredentialsRecord())?.generation).toBe(generation);
     } finally {
       await host.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rehearseRestoreMigration and migrations.runAll succeed on Desktop-migrated databases with __governance_schema_fingerprints and reject drifted schemas', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dstu-mobile-desktop-fp-'));
+    const desktopDir = join(tmpDir, 'desktop');
+    const mobileDir = join(tmpDir, 'mobile');
+    mkdirSync(mobileDir, { recursive: true });
+    const desktop = createStorageService({ baseDir: desktopDir, dataLocalDir: desktopDir });
+    const runtime = createBetterSqliteRuntime(mobileDir);
+    const mobile = new MobileStorageService({ runtime, baseDir: '/deep-student' });
+    try {
+      const desktopReport = await desktop.migrations.runAll();
+      expect(desktopReport.success).toBe(true);
+      const coreIds: CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
+      const desktopPaths = Object.fromEntries(
+        coreIds.map(id => [id, desktop.database(id).path]),
+      ) as Record<CoordinatedDatabaseName, string>;
+      // Verify Desktop populated __governance_schema_fingerprints on all 4 core databases.
+      for (const id of coreIds) {
+        const count = desktop.database(id).pluck<number>(
+          'SELECT COUNT(*) FROM __governance_schema_fingerprints WHERE canonical_schema IS NOT NULL',
+        );
+        expect(Number(count ?? 0)).toBeGreaterThan(0);
+      }
+      desktop.dispose();
+
+      // 1. MobileStorageService.rehearseRestoreMigration passes on all 4 valid Desktop-originated DBs
+      //    and rejects a drifted schema with a clear schema mismatch error.
+      for (const id of coreIds) {
+        const scratchPath = `/deep-student/backup-validation-${id === 'vfs' ? '1111' : id === 'llm_usage' ? '2222' : id === 'chat_v2' ? '3333' : '4444'}.db`;
+        await runtime.importDb(scratchPath, new Uint8Array(readFileSync(desktopPaths[id])));
+        expect(() => mobile.rehearseRestoreMigration(id, scratchPath)).not.toThrow();
+        runtime.unlink(scratchPath);
+      }
+
+      // Drifted Desktop DB: drop an expected column/table while leaving __governance_schema_fingerprints intact
+      const driftedScratch = '/deep-student/backup-validation-deadbeef.db';
+      await runtime.importDb(driftedScratch, new Uint8Array(readFileSync(desktopPaths.vfs)));
+      const driftedConn = new Database(join(mobileDir, readdirSync(mobileDir).find(f => f.includes('deadbeef'))!));
+      try {
+        driftedConn.exec('DROP TABLE sprint_operations');
+      } finally {
+        driftedConn.close();
+      }
+      expect(() => mobile.rehearseRestoreMigration('vfs', driftedScratch)).toThrow(/迁移预检失败/);
+      runtime.unlink(driftedScratch);
+
+      // 2. MobileStorageService.migrations.runAll passes on all 4 Desktop-originated DBs installed in active dir.
+      for (const id of coreIds) {
+        const target = `/deep-student/${id}.db`;
+        await runtime.importDb(target, new Uint8Array(readFileSync(desktopPaths[id])));
+      }
+      const mobileReport = await mobile.migrations.runAll();
+      expect(mobileReport.success).toBe(true);
+      expect(mobileReport.databases.every(d => d.success)).toBe(true);
+    } finally {
+      mobile.shutdown();
+      try { desktop.dispose(); } catch { /* already disposed */ }
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

@@ -74,7 +74,7 @@ describe('brokenImageRetry (B8/18 §2②b & B12/34 unsaved note broken-image rel
   });
 
   it('recovers broken image on sync completed while dirty note keeps same DOM, focus, selection, scrollTop, and saveState', async () => {
-    let saveState: 'saved' | 'dirty' = 'dirty';
+    const saveState: 'saved' | 'dirty' = 'dirty';
     const textarea = document.createElement('textarea');
     textarea.value = 'LOCAL unsaved ![](notes_assets/b12.png)';
     textarea.scrollTop = 14;

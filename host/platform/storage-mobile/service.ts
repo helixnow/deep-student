@@ -247,7 +247,7 @@ export class MobileStorageService implements StorageService {
       throw new StorageError('SQLITE', `Database error: ${errorText(error)}`, { database: id, cause: error });
     }
     try {
-      const report = migrateMobileDatabase(id, conn, this.runtime.migrations[id], (level, message) => this.log(level, message));
+      const report = migrateMobileDatabase(id, conn, this.runtime.migrations[id], (level, message) => this.log(level, message), () => this.openScratch());
       this.log(report.success ? 'info' : 'error', `migration ${id}: ${report.fromVersion} -> ${report.toVersion} (${report.appliedCount} applied, ${report.durationMs}ms)${report.error ? `: ${report.error}` : ''}`);
       return report;
     } finally {

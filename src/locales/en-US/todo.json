@@ -566,7 +566,8 @@
     "pomodoroProgress": "{{done}}/{{total}} pomodoros done",
     "textSaveFailed": "Couldn’t save changes. Your draft is still here.",
     "saved": "Saved",
-    "deleteConfirm": "Delete? Undo available"
+    "deleteConfirm": "Delete? Undo available",
+    "overwriteWithDraft": "Overwrite with draft"
   },
   "fields": {
     "status": "Status",

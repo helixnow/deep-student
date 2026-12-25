@@ -6,6 +6,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { onChatV2Sync, onLearningSync } from '@/events/learningSync';
+import { addTypedEventListener } from '@/events/registry';
 import { SYNC_PROGRESS_EVENT } from '@/types/dataGovernance';
 
 interface TagInfo {
@@ -194,11 +195,11 @@ export function useSessionTags(): UseSessionTagsReturn {
         invalidateAndReload();
       }
     };
-    const onWindowSyncProgress = (event: Event) => {
-      handleSyncProgress((event as CustomEvent<{ phase?: string; outcome?: string } | null>).detail);
-    };
-    window.addEventListener('data-governance:local-change', onConflictOrLocalGovernanceChange);
-    window.addEventListener(SYNC_PROGRESS_EVENT, onWindowSyncProgress);
+    const offLocalGovernanceChange = addTypedEventListener('data-governance:local-change', onConflictOrLocalGovernanceChange);
+    const offWindowSyncProgress = addTypedEventListener<{ phase?: string; outcome?: string } | null>(
+      SYNC_PROGRESS_EVENT,
+      handleSyncProgress,
+    );
     const unlistenSyncProgress = listen<{ phase?: string; outcome?: string }>(
       SYNC_PROGRESS_EVENT,
       (event) => {
@@ -209,8 +210,8 @@ export function useSessionTags(): UseSessionTagsReturn {
       disposed = true;
       stopLearningSync();
       stopChatV2Sync();
-      window.removeEventListener('data-governance:local-change', onConflictOrLocalGovernanceChange);
-      window.removeEventListener(SYNC_PROGRESS_EVENT, onWindowSyncProgress);
+      offLocalGovernanceChange();
+      offWindowSyncProgress();
       void unlistenSyncProgress.then((unlisten) => unlisten?.());
     };
   }, [invalidateAndReload]);

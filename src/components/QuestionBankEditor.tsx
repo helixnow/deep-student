@@ -1080,6 +1080,18 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
   };
   const onAnswerPrimaryAction = usePracticeShortcuts(shortcutOptions);
 
+  const resetInRoundIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!onRestartDrill || !practiceSession) return ids;
+    const answered = new Set(practiceSession.answeredIds);
+    for (const q of questions) {
+      if (answered.has(q.id) && q.attemptCount === 0) {
+        ids.add(q.id);
+      }
+    }
+    return ids;
+  }, [onRestartDrill, practiceSession, questions]);
+
   if (isLoading) {
     return (
       <div className={cn('flex items-center justify-center min-h-[400px]', className)}>
@@ -1243,18 +1255,6 @@ export const QuestionBankEditor: React.FC<QuestionBankEditorProps> = ({
       }}
     />
   ) : null;
-
-  const resetInRoundIds = useMemo(() => {
-    const ids = new Set<string>();
-    if (!onRestartDrill || !practiceSession) return ids;
-    const answered = new Set(practiceSession.answeredIds);
-    for (const q of questions) {
-      if (answered.has(q.id) && q.attemptCount === 0) {
-        ids.add(q.id);
-      }
-    }
-    return ids;
-  }, [onRestartDrill, practiceSession, questions]);
 
   const isCurrentPreviouslyAnsweredInRound = Boolean(
     onRestartDrill &&

@@ -1415,7 +1415,7 @@ export const TodoItemDetail: React.FC<{
           {(item.title !== title || (item.description || '') !== description) && (
             <div
               data-testid="todo-conflict-remote-preview"
-              className="rounded border border-border/50 bg-background/60 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground space-y-0.5"
+              className="rounded border border-border/50 bg-background/60 px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground space-y-0.5"
             >
               {item.title !== title && (
                 <div className="truncate">
