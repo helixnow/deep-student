@@ -19,6 +19,7 @@ import {
 } from './scripts.ts';
 import {
   assertNodeNotPasswordOrOtp,
+  isPasswordOrOtpAttributes,
   isPasswordOrOtpNode,
   parseFlatAttributes,
   resolveNodeAtViewportPoint,
@@ -297,6 +298,14 @@ export async function performTypeTextOnRef(
       }
     } catch (error) {
       ctx.transport.log?.('debug', `[cdp-core] contenteditable probe skipped: ${errorMessageOf(error)}`);
+    }
+    if (isContentEditable) {
+      const editableAttrs = new Map(inspected.attrs);
+      editableAttrs.set('contenteditable', 'true');
+      if (isPasswordOrOtpAttributes(editableAttrs, inspected.tagName)) {
+        options.onDetectedPassword?.();
+        throw ctx.errors.createBridgeError('BLOCKED', options.blockedMessage, { reason: 'password_field', ref: options.ref });
+      }
     }
   }
 

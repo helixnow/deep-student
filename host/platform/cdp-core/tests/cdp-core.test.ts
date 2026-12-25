@@ -34,12 +34,16 @@ import {
   isPasswordOrOtpAttributes,
   isPasswordOrOtpNode,
   isSensitiveEvaluatedHit,
+  matchesPasswordOrOtpFieldHint,
+  matchesSplitOtpHint,
   MAX_JS_DIALOG_TEXT_CHARS,
   modifierBitOf,
   modifiersToBitmask,
   mouseButtonsBitmask,
+  normalizeIdentifierBoundaries,
   parseFlatAttributes,
   performScroll,
+  performTypeTextOnRef,
   quadBoundingBox,
   quadCenter,
   readImageDimensionsBytes,
@@ -233,6 +237,58 @@ describe('cdp-core::security password/OTP/contenteditable/Shadow-DOM guards', ()
     expect(isPasswordOrOtpAttributes(parseFlatAttributes(['contenteditable', 'false', 'aria-label', 'password help']), 'DIV')).toBe(false);
     expect(isPasswordOrOtpAttributes(parseFlatAttributes(['aria-label', 'Reset password']), 'BUTTON')).toBe(false);
     expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'maxlength', '1', 'aria-label', 'Middle initial']), 'INPUT')).toBe(false);
+
+    // CamelCase, compound, and digit-suffixed password/OTP fields MUST be detected
+    const sensitiveIdentifiers = [
+      'userPassword',
+      'loginPassword',
+      'confirmPassword',
+      'password1',
+      'otpCode',
+      'OTPCode',
+      'otp1',
+      'smsOtp',
+      'mfaCode',
+      '2faCode',
+      '2FACode',
+      'login2fa',
+      'totpCode',
+      'passcode1',
+      'passwd1',
+      'oneTimeCode',
+      'pinCode',
+      'verificationCode',
+      'securityCode',
+    ];
+    for (const ident of sensitiveIdentifiers) {
+      expect(matchesPasswordOrOtpFieldHint(ident), ident).toBe(true);
+      expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'name', ident]), 'INPUT'), `name=${ident}`).toBe(true);
+      expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'id', ident]), 'INPUT'), `id=${ident}`).toBe(true);
+    }
+
+    // False-positive avoidance for short tokens embedded inside benign words
+    expect(normalizeIdentifierBoundaries('smsOtp1')).toBe('sms Otp 1');
+    expect(normalizeIdentifierBoundaries('2FACode')).toBe('2FA Code');
+    for (const benign of ['footpath', 'hotspot', 'hotSpot', '2fast', '2fast4u', 'potpie', 'middleInitial', 'authorInitial']) {
+      expect(matchesPasswordOrOtpFieldHint(benign), benign).toBe(false);
+      expect(isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'name', benign]), 'INPUT'), benign).toBe(false);
+    }
+
+    // Split-OTP camelCase & digit-suffixed hints (maxlength="1")
+    for (const splitHint of ['otpDigit1', 'codeDigit1', 'pinBox1', 'verifyChar2', 'smsCell3', 'authInput4']) {
+      expect(matchesSplitOtpHint(splitHint), splitHint).toBe(true);
+      expect(
+        isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'maxlength', '1', 'name', splitHint]), 'INPUT'),
+        `split:${splitHint}`,
+      ).toBe(true);
+    }
+    for (const benignSplit of ['middleInitial', 'authorInitial', 'firstLetter']) {
+      expect(matchesSplitOtpHint(benignSplit), benignSplit).toBe(false);
+      expect(
+        isPasswordOrOtpAttributes(parseFlatAttributes(['type', 'text', 'maxlength', '1', 'name', benignSplit]), 'INPUT'),
+        `benignSplit:${benignSplit}`,
+      ).toBe(false);
+    }
   });
 
   it('pierces Shadow DOM hosts and small field wrappers while avoiding false positives on large containers', () => {
@@ -286,6 +342,55 @@ describe('cdp-core::security password/OTP/contenteditable/Shadow-DOM guards', ()
       isPasswordOrOtpNode({
         nodeName: 'MAIN',
         children: [{ nodeName: 'INPUT', attributes: ['type', 'password'] }],
+      }),
+    ).toBe(false);
+
+    // Same-origin iframe contentDocument traversal (direct and nested inside shadowRoots)
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'IFRAME',
+        contentDocument: {
+          nodeName: '#document',
+          children: [
+            {
+              nodeName: 'HTML',
+              children: [
+                {
+                  nodeName: 'BODY',
+                  children: [{ nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'userPassword'] }],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'DIV',
+        shadowRoots: [
+          {
+            nodeName: '#document-fragment',
+            children: [
+              {
+                nodeName: 'IFRAME',
+                contentDocument: {
+                  nodeName: '#document',
+                  children: [{ nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'otpCode'] }],
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      isPasswordOrOtpNode({
+        nodeName: 'IFRAME',
+        contentDocument: {
+          nodeName: '#document',
+          children: [{ nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'footpath'] }],
+        },
       }),
     ).toBe(false);
 
@@ -796,6 +901,82 @@ describe('cdp-core::snapshot AXTree & line-level diff', () => {
     });
     expect(desktop.tree).toContain('button "Publish"');
   });
+
+  it('redacts camelCase and digit-suffixed password/OTP snapshot values while leaving benign words unredacted', () => {
+    const domSnapshot: CdpDOMSnapshotResult = {
+      strings: [
+        '', 'input', 'type', 'text', 'name', 'id',
+        'userPassword', 'otpCode', 'otp1', '2faCode', 'mfaCode', 'footpath', '2fast',
+      ],
+      documents: [
+        {
+          nodes: {
+            backendNodeId: [401, 402, 403, 404, 405, 406, 407],
+            nodeName: [1, 1, 1, 1, 1, 1, 1],
+            attributes: [
+              [2, 3, 4, 6],   // name="userPassword"
+              [2, 3, 4, 7],   // name="otpCode"
+              [2, 3, 5, 8],   // id="otp1"
+              [2, 3, 4, 9],   // name="2faCode"
+              [2, 3, 4, 10],  // name="mfaCode"
+              [2, 3, 4, 11],  // name="footpath"
+              [2, 3, 4, 12],  // name="2fast"
+            ],
+          },
+          layout: { nodeIndex: [], bounds: [], styles: [], text: [] },
+        },
+      ],
+    };
+
+    const axNodes: CdpAXNode[] = [
+      {
+        nodeId: 'root',
+        role: { value: 'RootWebArea' },
+        childIds: ['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8'],
+      },
+      { nodeId: 'n1', parentId: 'root', role: { value: 'textbox' }, name: { value: 'userPassword' }, value: { value: 'Hunter2!' }, backendDOMNodeId: 401 },
+      { nodeId: 'n2', parentId: 'root', role: { value: 'textbox' }, name: { value: 'otpCode' }, value: { value: '987654' }, backendDOMNodeId: 402 },
+      { nodeId: 'n3', parentId: 'root', role: { value: 'textbox' }, name: { value: 'otp1' }, value: { value: '112233' }, backendDOMNodeId: 403 },
+      { nodeId: 'n4', parentId: 'root', role: { value: 'textbox' }, name: { value: '2faCode' }, value: { value: '445566' }, backendDOMNodeId: 404 },
+      { nodeId: 'n5', parentId: 'root', role: { value: 'textbox' }, name: { value: 'mfaCode' }, value: { value: '778899' }, backendDOMNodeId: 405 },
+      { nodeId: 'n6', parentId: 'root', role: { value: 'textbox' }, name: { value: 'footpath' }, value: { value: 'North Trail' }, backendDOMNodeId: 406 },
+      { nodeId: 'n7', parentId: 'root', role: { value: 'textbox' }, name: { value: '2fast' }, value: { value: 'Car Club' }, backendDOMNodeId: 407 },
+      // AX-only textbox (not present in DOMSnapshot) whose accessible name uses camelCase OTP token
+      { nodeId: 'n8', parentId: 'root', role: { value: 'textbox' }, name: { value: 'smsOtp' }, value: { value: '654321' }, backendDOMNodeId: 408 },
+    ];
+
+    const compact = buildCompactAxSnapshot({
+      nodes: axNodes,
+      domSnapshot,
+      interactiveOnly: true,
+      viewportWidth: 1280,
+      telemetry: computeScrollMetrics(0, 800, 800),
+    });
+
+    for (const secret of ['Hunter2!', '987654', '112233', '445566', '778899', '654321']) {
+      expect(compact.text).not.toContain(secret);
+    }
+    expect(compact.text).toContain('textbox "footpath" value="North Trail"');
+    expect(compact.text).toContain('textbox "2fast" value="Car Club"');
+
+    const byName = new Map(Array.from(compact.refs.values()).map((r) => [r.name, r]));
+    for (const sensitiveName of ['userPassword', 'otpCode', 'otp1', '2faCode', 'mfaCode', 'smsOtp']) {
+      expect(byName.get(sensitiveName)?.isPassword, sensitiveName).toBe(true);
+    }
+    expect(byName.get('footpath')?.isPassword).toBe(false);
+    expect(byName.get('2fast')?.isPassword).toBe(false);
+
+    const desktop = buildAxSnapshotTree({
+      axFrames: [{ nodes: axNodes }],
+      domSnapshot,
+      interactiveOnly: true,
+    });
+    for (const secret of ['Hunter2!', '987654', '112233', '445566', '778899', '654321']) {
+      expect(desktop.tree).not.toContain(secret);
+    }
+    expect(desktop.tree).toContain('textbox "footpath" value="North Trail"');
+    expect(desktop.tree).toContain('textbox "2fast" value="Car Club"');
+  });
 });
 
 describe('cdp-core::video canonical URL, geometry & clean-shot workflow', () => {
@@ -1074,5 +1255,104 @@ describe('cdp-core::operations occlusion, scroll, dialog retry & semantic check'
     expect(timedOut.stable).toBe(false);
     expect(timedOut.timedOut).toBe(true);
     expect(timedOut.readyState).toBe('loading');
+  });
+
+  it('re-evaluates password/OTP guards when performTypeTextOnRef detects inherited contenteditable=true', async () => {
+    // 1. <div id="otp-input"> inherits contenteditable from an ancestor (no contenteditable attr on node itself)
+    let detectedCount = 0;
+    const otpInheritedHarness = createTestContext((method) => {
+      if (method === 'DOM.describeNode') {
+        return { node: { nodeName: 'DIV', attributes: ['id', 'otp-input'] } };
+      }
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: 'obj-inherited-otp' } };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        return { result: { value: true } };
+      }
+      return {};
+    });
+
+    await expect(
+      performTypeTextOnRef(otpInheritedHarness.ctx, {
+        ref: 'e7',
+        backendNodeId: 701,
+        text: '987654',
+        blockedMessage: 'password/OTP blocked',
+        onDetectedPassword: () => {
+          detectedCount += 1;
+        },
+      }),
+    ).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: { reason: 'password_field', ref: 'e7' },
+    });
+    expect(detectedCount).toBe(1);
+    const otpMethods = otpInheritedHarness.sent.map((c) => c.method);
+    expect(otpMethods).not.toContain('DOM.scrollIntoViewIfNeeded');
+    expect(otpMethods).not.toContain('DOM.getBoxModel');
+    expect(otpMethods).not.toContain('Input.dispatchMouseEvent');
+    expect(otpMethods).not.toContain('DOM.focus');
+    expect(otpMethods).not.toContain('Input.insertText');
+
+    // 2. <span aria-label="userPassword"> with inherited contenteditable=true is also blocked
+    let spanDetectedCount = 0;
+    const spanInheritedHarness = createTestContext((method) => {
+      if (method === 'DOM.describeNode') {
+        return { node: { nodeName: 'SPAN', attributes: ['aria-label', 'userPassword'] } };
+      }
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: 'obj-inherited-pwd' } };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        return { result: { value: true } };
+      }
+      return {};
+    });
+
+    await expect(
+      performTypeTextOnRef(spanInheritedHarness.ctx, {
+        ref: 'e8',
+        backendNodeId: 702,
+        text: 'Hunter2!',
+        blockedMessage: 'password/OTP blocked',
+        onDetectedPassword: () => {
+          spanDetectedCount += 1;
+        },
+      }),
+    ).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: { reason: 'password_field', ref: 'e8' },
+    });
+    expect(spanDetectedCount).toBe(1);
+    expect(spanInheritedHarness.sent.some((c) => c.method === 'Input.insertText')).toBe(false);
+
+    // 3. Benign inherited contenteditable target (<div id="note-editor">) continues typing normally
+    const benignHarness = createTestContext((method) => {
+      if (method === 'DOM.describeNode') {
+        return { node: { nodeName: 'DIV', attributes: ['id', 'note-editor'] } };
+      }
+      if (method === 'DOM.resolveNode') {
+        return { object: { objectId: 'obj-benign-editor' } };
+      }
+      if (method === 'Runtime.callFunctionOn') {
+        return { result: { value: true } };
+      }
+      if (method === 'DOM.getBoxModel') {
+        return { model: { content: [10, 20, 210, 20, 210, 60, 10, 60] } };
+      }
+      return {};
+    });
+
+    const typed = await performTypeTextOnRef(benignHarness.ctx, {
+      ref: 'e9',
+      backendNodeId: 703,
+      text: 'Hello notes',
+      blockedMessage: 'password/OTP blocked',
+    });
+    expect(typed).toEqual({ isContentEditable: true, cleared: false, submitted: false });
+    expect(benignHarness.sent.some((c) => c.method === 'Input.insertText' && c.params?.text === 'Hello notes')).toBe(true);
   });
 });
