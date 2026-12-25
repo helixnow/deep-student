@@ -1,8 +1,8 @@
-// Local runtime I/O and lazy JSZip loading for notes archive import/export.
-// Keeping filesystem & ZIP I/O under `src/archive/` eliminates direct
-// `repository/ -> src/local-runtime.ts` reverse imports in archive repositories.
+// Local runtime filesystem and lazy JSZip I/O helpers co-located under
+// `repository/archive/` for notes archive import/export.
 import type JSZip from 'jszip';
 import { dirname, join, resolve, sep } from '../../../../platform/util/path.ts';
+import { notesLocalRuntime } from '../../src/local-runtime.ts';
 import {
   filesystem,
   isPathTraversal,
@@ -13,9 +13,8 @@ import {
   validation,
   type AttachmentInternal,
   type ExportNote,
-} from '../../repository/export-common.ts';
-import { notesLog } from '../../repository/log.ts';
-import { notesLocalRuntime } from '../local-runtime.ts';
+} from '../export-common.ts';
+import { notesLog } from '../log.ts';
 
 export function fileExistsOnDisk(path: string): boolean {
   return notesLocalRuntime().exists(path);

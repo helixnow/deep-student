@@ -1,15 +1,10 @@
-// Focused unit tests for the pure modules extracted under `src/archive/`.
+// Focused unit tests for the archive helper modules under `repository/archive/`.
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
-import {
-  collectArchiveReferencedAssets,
-  NotesExporterError,
-  type ExportNote,
-} from '../repository/export-common.ts';
-import { cleanupRolledBackImportFiles } from '../src/archive/archive-io.ts';
+import { cleanupRolledBackImportFiles } from '../repository/archive/archive-io.ts';
 import {
   buildExternalAssetIndex,
   computeMarkdownCodeSpans,
@@ -17,14 +12,14 @@ import {
   planUnifiedZipAssets,
   rewriteExternalMarkdownAssets,
   shouldReportProgress,
-} from '../src/archive/asset-rewrite.ts';
+} from '../repository/archive/asset-rewrite.ts';
 import {
   buildFolderPathsFlat,
   extractLegacyPreferenceFolderHints,
   mergeFolderPref,
   remapPreferenceIds,
-} from '../src/archive/folder-preferences.ts';
-import { inferWhitelistedVfsImageExt } from '../src/archive/markdown-export.ts';
+} from '../repository/archive/folder-preferences.ts';
+import { inferWhitelistedVfsImageExt } from '../repository/archive/markdown-export.ts';
 import {
   deriveArchiveEntryFolderPath,
   isImportableMarkdownEntry,
@@ -32,7 +27,7 @@ import {
   isSkippedArchiveSystemEntry,
   parseMarkdownExport,
   resolveImportedMarkdownTitleAndBody,
-} from '../src/archive/markdown-import.ts';
+} from '../repository/archive/markdown-import.ts';
 import {
   ATTACHMENT_RATIO_FLOOR_BYTES,
   AttachmentBudget,
@@ -42,7 +37,12 @@ import {
   MAX_ATTACHMENT_COMPRESSION_RATIO,
   TextInflationBudget,
   type ArchiveEntry,
-} from '../src/archive/zip-security.ts';
+} from '../repository/archive/zip-security.ts';
+import {
+  collectArchiveReferencedAssets,
+  NotesExporterError,
+  type ExportNote,
+} from '../repository/export-common.ts';
 import { setNotesLocalRuntime } from '../src/local-runtime.ts';
 import { nodeNotesLocalRuntime } from '../src/local-runtime.node.ts';
 

@@ -9,7 +9,7 @@ import {
   validation,
   type DocumentArchive,
   type Manifest,
-} from '../../repository/export-common.ts';
+} from '../export-common.ts';
 import { deriveArchiveEntryFolderPath, isSkippedArchiveSystemEntry } from './markdown-import.ts';
 import type { ArchiveEntry } from './zip-security.ts';
 

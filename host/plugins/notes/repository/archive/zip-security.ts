@@ -2,7 +2,6 @@
 // CRC32 checksum verification, and bounded inflation budgets.
 import type JSZip from 'jszip';
 import { decodeUtf8Lossy } from '../../../../platform/util/utf8.ts';
-import { decodeJson } from '../../repository/json.ts';
 import {
   filesystem,
   MAX_ARCHIVE_ENTRIES,
@@ -10,7 +9,8 @@ import {
   MAX_TOTAL_ARCHIVE_TEXT_BYTES,
   message,
   validation,
-} from '../../repository/export-common.ts';
+} from '../export-common.ts';
+import { decodeJson } from '../json.ts';
 
 export interface ArchiveEntry {
   name: string;

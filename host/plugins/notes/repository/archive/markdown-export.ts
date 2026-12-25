@@ -3,12 +3,12 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { civilTime, nowEpochNanos, ymd } from '../../../../platform/time/index.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
+import { marker, roots } from '../../src/structure.ts';
 import {
   sanitizeFilename,
   yamlQuote,
   type ExportNote,
-} from '../../repository/export-common.ts';
-import { marker, roots } from '../structure.ts';
+} from '../export-common.ts';
 
 /** Remove layout wrappers only from validated root containers. */
 export function plainMarkdown(content: string): string {

@@ -3,14 +3,14 @@
 const randomUUID = () => globalThis.crypto.randomUUID();
 import { parseRfc3339, toRfc3339 } from '../../../../platform/time/index.ts';
 import { rustTrim } from '../../../../platform/util/index.ts';
-import { isUnsafeArchiveRelative } from '../../repository/export-common.ts';
 import {
   deriveMarkdownNoteTitle,
   isValidFrontmatterNoteId,
   parseMarkdownFrontmatter,
   splitLeadingHeading,
   type FrontmatterPropValue,
-} from '../import-markdown.ts';
+} from '../../src/import-markdown.ts';
+import { isUnsafeArchiveRelative } from '../export-common.ts';
 
 export interface ParsedMarkdown {
   id: string;

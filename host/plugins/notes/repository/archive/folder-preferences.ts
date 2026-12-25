@@ -2,9 +2,9 @@
 // extraction, preference merging, and note-ID remapping shared by export & import.
 import { rustTrim } from '../../../../platform/util/index.ts';
 import { compareUtf8 } from '../../../../platform/util/portable.ts';
-import { sanitizeFilename } from '../../repository/export-common.ts';
-import { decodeJson } from '../../repository/json.ts';
-import { notesLog } from '../../repository/log.ts';
+import { sanitizeFilename } from '../export-common.ts';
+import { decodeJson } from '../json.ts';
+import { notesLog } from '../log.ts';
 
 interface FolderEntry {
   title: string;
