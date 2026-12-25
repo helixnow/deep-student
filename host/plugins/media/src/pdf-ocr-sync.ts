@@ -1,4 +1,5 @@
 /** `tokio::sync` analogues used by the PDF OCR session pipeline: watch, bounded mpsc, Semaphore, JoinSet. */
+import { AsyncSemaphore, type AcquireOptions } from '../../../platform/concurrency/index.ts';
 
 /** Minimal `tokio::sync::watch` channel of booleans. */
 export class BoolWatch {
@@ -70,20 +71,13 @@ export class BoundedChannel<T> {
 }
 
 export class Semaphore {
-  private permits: number;
-  private waiters: Array<() => void> = [];
-  constructor(permits: number) { this.permits = permits; }
-  async acquire(): Promise<() => void> {
-    if (this.permits > 0) this.permits -= 1;
-    else await new Promise<void>((resolve) => { this.waiters.push(resolve); });
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const next = this.waiters.shift();
-      if (next !== undefined) next();
-      else this.permits += 1;
-    };
+  private readonly inner: AsyncSemaphore;
+  constructor(permits: number) { this.inner = new AsyncSemaphore(permits); }
+  available(): number { return this.inner.available(); }
+  pending(): number { return this.inner.pending(); }
+  async acquire(options?: AcquireOptions): Promise<() => void> {
+    const lease = await this.inner.acquire(options);
+    return lease.release;
   }
 }
 

@@ -45,7 +45,7 @@ export function registerBilibiliCommands(ctx: Context, deps: MediaPluginDeps): v
       (cookie) => BiliAttempt.native({ state: biliTransport, hub: bridgeHub, nativeCookie: cookie }));
   const bridgeHub = new BridgeHub();
   const bridgeServer = new BridgeServer(bridgeHub);
-  ctx.effect(() => () => { void bridgeServer.close(); });
+  ctx.effect(() => async () => { await bridgeServer.close(); });
   const biliTasks = new BiliTaskRegistry();
   const biliCreateLock = new AttemptLock();
   const biliTransport = new BiliTransportState(ctx.settings);

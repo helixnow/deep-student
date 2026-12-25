@@ -1,6 +1,7 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import media from '../index.ts';
+import { BridgeServer } from '../src/bilibili-bridge-server.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
 
 function settings() {
@@ -76,4 +77,35 @@ it('media_bilibili_bridge_disconnect revokes the hub and bumps the generation', 
     };
     expect(again.bridge.generation).toBe(2);
   } finally { await host.dispose(); }
+});
+
+it('host.dispose awaits async BridgeServer.close() completion instead of fire-and-forget', async () => {
+  let releaseClose!: () => void;
+  const closeStarted = new Promise<void>(resolve => {
+    const originalClose = BridgeServer.prototype.close;
+    vi.spyOn(BridgeServer.prototype, 'close').mockImplementation(async function (this: BridgeServer) {
+      resolve();
+      await new Promise<void>(done => { releaseClose = done; });
+      await originalClose.call(this);
+    });
+  });
+
+  const host = await createTestHost({
+    plugins: [media],
+    provide: { storage: unusedStorage(), settings: settings(), paths: { appDataDir: process.cwd() } },
+  });
+  try {
+    let disposed = false;
+    const disposing = host.dispose().then(() => { disposed = true; });
+    await closeStarted;
+    // BridgeServer.close() is still pending, so host.dispose() must not have settled yet.
+    await Promise.resolve();
+    expect(disposed).toBe(false);
+
+    releaseClose();
+    await disposing;
+    expect(disposed).toBe(true);
+  } finally {
+    vi.restoreAllMocks();
+  }
 });
