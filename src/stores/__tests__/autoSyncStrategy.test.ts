@@ -203,6 +203,155 @@ describe('automatic sync strategy at the IPC boundary', () => {
     expect(transfers()).toEqual([]);
   });
 
+  it('does not publish SYNC_STRATEGY_REVIEW_KEY when Window B saves a newer strategy during Window A hydrate verification', async () => {
+    const windowA = await openPage();
+    expect(await windowA.useGlobalSyncStore.getState().hydrateSyncStrategy()).toBe('manual');
+    save.mockResolvedValueOnce(false);
+    expect(await windowA.useGlobalSyncStore.getState().setSyncStrategy('use_cloud')).toBe(false);
+    expect(await windowA.useGlobalSyncStore.getState().setSyncStrategy('manual', 'confirm', 'use_cloud')).toBe(true);
+    expect(localStorage.getItem(windowA.SYNC_STRATEGY_REVIEW_KEY)).toBeNull();
+
+    // Pause Window A's confirmed-review verification read while Window B saves a newer strategy.
+    const defaultInvoke = bridge.invoke.getMockImplementation()!;
+    let releaseRead!: () => void;
+    let intercepted = false;
+    bridge.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'get_settings_by_prefix' && args?.prefix === 'sync.merge_strategy' && !intercepted) {
+        intercepted = true;
+        const snapshot = await defaultInvoke(command, args);
+        await new Promise<void>(resolve => { releaseRead = resolve; });
+        return snapshot;
+      }
+      return defaultInvoke(command, args);
+    });
+
+    const verifying = windowA.useGlobalSyncStore.getState().hydrateSyncStrategy(true);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(intercepted).toBe(true);
+
+    // Window B saves a newer confirmed strategy while Window A's read is in flight.
+    const windowB = await openPage();
+    expect(await windowB.useGlobalSyncStore.getState().hydrateSyncStrategy()).toBe('manual');
+    expect(await windowB.useGlobalSyncStore.getState().setSyncStrategy('keep_local')).toBe(true);
+    expect(localStorage.getItem(windowA.SYNC_MERGE_STRATEGY_STORAGE_KEY)).toBe('keep_local');
+
+    releaseRead();
+    await verifying;
+
+    // Window A reinstates locally only; shared review key must NOT be written.
+    expect(windowA.useGlobalSyncStore.getState()).toMatchObject({
+      strategySave: 'failed',
+      failedStrategy: 'use_cloud',
+    });
+    expect(localStorage.getItem(windowA.SYNC_STRATEGY_REVIEW_KEY)).toBeNull();
+
+    // Window B and cold restarts remain completely unblocked and dispatch Window B's strategy.
+    expect(windowB.useGlobalSyncStore.getState().refreshStrategyReview()).toBe(false);
+    await startTimer(windowB);
+    expect(transfers()).toEqual(['keep_local']);
+
+    vi.clearAllTimers();
+    const restarted = await openPage();
+    expect(restarted.useGlobalSyncStore.getState()).toMatchObject({
+      strategySave: null,
+      failedStrategy: null,
+    });
+    await startTimer(restarted);
+    expect(transfers()).toEqual(['keep_local', 'keep_local']);
+  });
+
+  it('does not publish SYNC_STRATEGY_REVIEW_KEY when Window B saves a newer strategy during Window A submission preflight', async () => {
+    const windowA = await openPage();
+    expect(await windowA.useGlobalSyncStore.getState().hydrateSyncStrategy()).toBe('manual');
+    save.mockResolvedValueOnce(false);
+    expect(await windowA.useGlobalSyncStore.getState().setSyncStrategy('use_cloud')).toBe(false);
+    expect(await windowA.useGlobalSyncStore.getState().setSyncStrategy('manual', 'confirm', 'use_cloud')).toBe(true);
+
+    // Let hydrateSyncStrategy(true) complete, then hold submitWithSyncStrategy's readStrategySnapshot().
+    const defaultInvoke = bridge.invoke.getMockImplementation()!;
+    let prefixCalls = 0;
+    let releaseSubmitRead!: () => void;
+    bridge.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'get_settings_by_prefix' && args?.prefix === 'sync.merge_strategy') {
+        prefixCalls += 1;
+        if (prefixCalls === 2) {
+          const snapshot = await defaultInvoke(command, args);
+          await new Promise<void>(resolve => { releaseSubmitRead = resolve; });
+          return snapshot;
+        }
+      }
+      return defaultInvoke(command, args);
+    });
+
+    windowA.useAutoSyncStore.getState().setEnabled(true);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(windowA.AUTO_SYNC_STARTUP_DELAY_MS);
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(prefixCalls).toBe(2);
+    expect(transfers()).toEqual([]);
+
+    // Window B saves a newer strategy while Window A is inside submitWithSyncStrategy verification.
+    const windowB = await openPage();
+    expect(await windowB.useGlobalSyncStore.getState().hydrateSyncStrategy()).toBe('manual');
+    expect(await windowB.useGlobalSyncStore.getState().setSyncStrategy('keep_local')).toBe(true);
+
+    releaseSubmitRead();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(transfers()).toEqual([]);
+    expect(windowA.useGlobalSyncStore.getState()).toMatchObject({
+      strategySave: 'failed',
+      failedStrategy: 'use_cloud',
+    });
+    expect(localStorage.getItem(windowA.SYNC_STRATEGY_REVIEW_KEY)).toBeNull();
+
+    // Window B and cold restarts remain unblocked.
+    vi.clearAllTimers();
+    const restarted = await openPage();
+    expect(restarted.useGlobalSyncStore.getState()).toMatchObject({
+      strategySave: null,
+      failedStrategy: null,
+    });
+    await startTimer(restarted);
+    expect(transfers()).toEqual(['keep_local']);
+  });
+
+  it('does not publish SYNC_STRATEGY_REVIEW_KEY when Window B already updated the mirror before Window A host read fails', async () => {
+    const windowA = await openPage();
+    expect(await windowA.useGlobalSyncStore.getState().hydrateSyncStrategy()).toBe('manual');
+    save.mockResolvedValueOnce(false);
+    expect(await windowA.useGlobalSyncStore.getState().setSyncStrategy('use_cloud')).toBe(false);
+    expect(await windowA.useGlobalSyncStore.getState().setSyncStrategy('manual', 'confirm', 'use_cloud')).toBe(true);
+
+    // Window B saves a newer strategy BEFORE Window A starts its verification read.
+    const windowB = await openPage();
+    expect(await windowB.useGlobalSyncStore.getState().hydrateSyncStrategy()).toBe('manual');
+    expect(await windowB.useGlobalSyncStore.getState().setSyncStrategy('keep_local')).toBe(true);
+    expect(localStorage.getItem(windowA.SYNC_MERGE_STRATEGY_STORAGE_KEY)).toBe('keep_local');
+
+    // Window A's host read now transiently fails.
+    failPrefixRead = true;
+    await windowA.useGlobalSyncStore.getState().hydrateSyncStrategy(true);
+    expect(windowA.useGlobalSyncStore.getState()).toMatchObject({
+      strategySave: 'failed',
+      failedStrategy: 'use_cloud',
+      strategyReviewCheck: 'unavailable',
+    });
+    expect(localStorage.getItem(windowA.SYNC_STRATEGY_REVIEW_KEY)).toBeNull();
+
+    // Window B and cold restarts remain unblocked once host read recovers.
+    failPrefixRead = false;
+    const restarted = await openPage();
+    expect(restarted.useGlobalSyncStore.getState()).toMatchObject({
+      strategySave: null,
+      failedStrategy: null,
+    });
+    await startTimer(restarted);
+    expect(transfers()).toEqual(['keep_local']);
+  });
+
   it('uses the policy confirmed on another page after this timer hydrated', async () => {
     stored = 'use_cloud';
     const peer = await openPage();

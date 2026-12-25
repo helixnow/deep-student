@@ -1138,6 +1138,370 @@ describe('automatic sync session boundaries', () => {
       await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
       expect(mockRunSync).not.toHaveBeenCalled();
     });
+
+    it('D9: aborts in-flight setEnabled(true) without deleting a peer barrier from beginPendingAutoSyncRevocation', async () => {
+      vi.resetModules();
+      const windowA = await import('../syncStatusStore');
+      let finishDeviceId!: (device: string) => void;
+      vi.mocked(getDeviceId).mockReturnValueOnce(new Promise(resolve => { finishDeviceId = resolve; }));
+
+      windowA.useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getDeviceId).toHaveBeenCalledOnce();
+      expect(localStorage.getItem(barrierKey)).toBeNull();
+
+      // Window B publishes a durable barrier while Window A's getDeviceId() is in flight,
+      // intentionally leaving AUTO_SYNC_STORAGE_KEY untouched and without firing a storage event.
+      beginPendingAutoSyncRevocation('revoke', 'current-device');
+      const peerBarrierRaw = localStorage.getItem(barrierKey);
+      expect(peerBarrierRaw).toBeTruthy();
+
+      finishDeviceId('current-device');
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(localStorage.getItem(barrierKey)).toBe(peerBarrierRaw);
+      expect(windowA.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS + AUTO_SYNC_INTERVAL_MS);
+      expect(mockLoadConfig).not.toHaveBeenCalled();
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('D9: aborts in-flight setEnabled(true) when a peer pauseAutoSyncAfterRestore fails to overwrite dstu-auto-sync', async () => {
+      vi.resetModules();
+      const windowA = await import('../syncStatusStore');
+      let finishDeviceId!: (device: string) => void;
+      vi.mocked(getDeviceId).mockReturnValueOnce(new Promise(resolve => { finishDeviceId = resolve; }));
+
+      windowA.useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const restoreStorage = blockBindingWrites();
+      try {
+        pauseAutoSyncAfterRestore();
+      } finally {
+        restoreStorage();
+      }
+      const restoreBarrierRaw = localStorage.getItem(barrierKey);
+      expect(restoreBarrierRaw).toBeTruthy();
+
+      finishDeviceId('current-device');
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(localStorage.getItem(barrierKey)).toBe(restoreBarrierRaw);
+      expect(windowA.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+      expect(windowA.getAutoSyncRevocationBarrier()).toMatchObject({
+        reason: 'restore',
+        deviceId: '*',
+      });
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS + AUTO_SYNC_INTERVAL_MS);
+      expect(mockLoadConfig).not.toHaveBeenCalled();
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('D9: aborts in-flight re-authorization when a peer publishes a newer barrier in the same millisecond', async () => {
+      beginPendingAutoSyncRevocation('revoke', 'current-device');
+      vi.resetModules();
+      const windowA = await import('../syncStatusStore');
+      let finishDeviceId!: (device: string) => void;
+      vi.mocked(getDeviceId).mockReturnValueOnce(new Promise(resolve => { finishDeviceId = resolve; }));
+
+      windowA.useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Under fake timers, Date.now() is unchanged; unique barrier id still distinguishes the peer write.
+      beginPendingAutoSyncRevocation('revoke', 'current-device');
+      const newerBarrierRaw = localStorage.getItem(barrierKey);
+      expect(newerBarrierRaw).toBeTruthy();
+
+      finishDeviceId('current-device');
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(localStorage.getItem(barrierKey)).toBe(newerBarrierRaw);
+      expect(windowA.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('fails closed when revocation barrier reads become unavailable during in-flight setEnabled(true)', async () => {
+      vi.resetModules();
+      const windowA = await import('../syncStatusStore');
+      let finishDeviceId!: (device: string) => void;
+      vi.mocked(getDeviceId).mockReturnValueOnce(new Promise(resolve => { finishDeviceId = resolve; }));
+
+      windowA.useAutoSyncStore.getState().setEnabled(true);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const originalGetItem = localStorage.getItem.bind(localStorage);
+      const readSpy = vi.spyOn(localStorage, 'getItem').mockImplementation((k: string) => {
+        if (k === barrierKey) throw new Error('barrier read unavailable');
+        return originalGetItem(k);
+      });
+      try {
+        finishDeviceId('current-device');
+        await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      } finally {
+        readSpy.mockRestore();
+      }
+
+      expect(windowA.useAutoSyncStore.getState().enabled).toBe(false);
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('scopes barrier to wildcard on stale deviceId mismatch and never hydrates enabled:true with revocationPending:true', async () => {
+      // Window A holds stale enabledForDevice 'old-device' while Window B updated localStorage to 'new-device'.
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'old-device' });
+      localStorage.setItem(bindingKey, JSON.stringify({
+        version: 2,
+        state: {
+          enabled: true,
+          enabledForDevice: 'new-device',
+          intervalPreset: '15m',
+          lastOutcome: null,
+          lastRunAtMs: null,
+        },
+      }));
+
+      const restoreStorage = blockBindingWrites();
+      try {
+        useAutoSyncStore.getState().setEnabled(false);
+      } finally {
+        restoreStorage();
+      }
+
+      expect(getAutoSyncRevocationBarrier()).toMatchObject({
+        reason: 'revoke',
+        deviceId: '*',
+      });
+      expect(useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+
+      // Cold restart / Window B with 'new-device' must remain blocked.
+      vi.clearAllTimers();
+      vi.resetModules();
+      vi.mocked(getDeviceId).mockResolvedValue('new-device');
+      const windowB = await import('../syncStatusStore');
+      expect(windowB.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+      windowB.ensureAutoSyncSchedulerStarted();
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS + AUTO_SYNC_INTERVAL_MS);
+      await expect(windowB.performAutoSyncOnce()).resolves.toBe('skipped_unconfigured');
+      expect(mockRunSync).not.toHaveBeenCalled();
+
+      // Even a legacy device-specific barrier for 'old-device' must still block 'new-device' on merge/reconcile.
+      localStorage.setItem(
+        barrierKey,
+        JSON.stringify({ reason: 'revoke', deviceId: 'old-device', createdAtMs: Date.now() }),
+      );
+      vi.clearAllTimers();
+      vi.resetModules();
+      const restartedLegacy = await import('../syncStatusStore');
+      expect(restartedLegacy.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: true,
+      });
+      restartedLegacy.ensureAutoSyncSchedulerStarted();
+      await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+      expect(mockRunSync).not.toHaveBeenCalled();
+    });
+
+    it('does not downgrade an active restore barrier to revoke when setEnabled(false) runs before retry', async () => {
+      useAutoSyncStore.setState({
+        enabled: true,
+        enabledForDevice: 'before-restore',
+        lastOutcome: 'success',
+        lastRunAtMs: 12345,
+      });
+
+      const restoreStorage = blockBindingWrites();
+      try {
+        pauseAutoSyncAfterRestore();
+        expect(getAutoSyncRevocationBarrier()).toMatchObject({
+          reason: 'restore',
+          deviceId: '*',
+        });
+
+        // Calling setEnabled(false) while restore barrier is active must preserve reason='restore' and scope='*'.
+        useAutoSyncStore.getState().setEnabled(false);
+        expect(getAutoSyncRevocationBarrier()).toMatchObject({
+          reason: 'restore',
+          deviceId: '*',
+        });
+      } finally {
+        restoreStorage();
+      }
+
+      // Cold restart sees stale binding (with old lastOutcome/lastRunAtMs) + preserved restore barrier.
+      vi.clearAllTimers();
+      vi.resetModules();
+      const restarted = await import('../syncStatusStore');
+      expect(restarted.getAutoSyncRevocationBarrier()).toMatchObject({
+        reason: 'restore',
+        deviceId: '*',
+      });
+
+      expect(restarted.useAutoSyncStore.getState().retryPendingRevocation()).toBe(true);
+      expect(localStorage.getItem(barrierKey)).toBeNull();
+      expect(restarted.useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        enabledForDevice: undefined,
+        revocationPending: false,
+        revocationBarrier: null,
+        lastOutcome: null,
+        lastRunAtMs: null,
+        consecutiveFailures: 0,
+      });
+      expect(JSON.parse(localStorage.getItem(bindingKey)!).state).toMatchObject({
+        enabled: false,
+        lastOutcome: null,
+        lastRunAtMs: null,
+      });
+    });
+
+    it('does not spuriously confirm revocation or delete the barrier when storage is unreadable and persist is skipped', async () => {
+      const ownDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+      const protoDescriptor = Object.getOwnPropertyDescriptor(Window.prototype, 'localStorage');
+      Object.defineProperty(window, 'localStorage', {
+        configurable: true,
+        get() {
+          throw new Error('storage unreadable');
+        },
+      });
+      try {
+        vi.resetModules();
+        const isolated = await import('../syncStatusStore');
+        isolated.pauseAutoSyncAfterRestore();
+
+        expect(isolated.useAutoSyncStore.getState()).toMatchObject({
+          enabled: false,
+          enabledForDevice: undefined,
+          revocationPending: true,
+        });
+        expect(isolated.getAutoSyncRevocationBarrier()).toMatchObject({
+          reason: 'restore',
+          deviceId: '*',
+        });
+
+        // Retrying while storage remains unreadable must still return false and retain the barrier.
+        expect(isolated.useAutoSyncStore.getState().retryPendingRevocation()).toBe(false);
+        expect(isolated.useAutoSyncStore.getState().revocationPending).toBe(true);
+        expect(isolated.getAutoSyncRevocationBarrier()).toMatchObject({
+          reason: 'restore',
+          deviceId: '*',
+        });
+      } finally {
+        if (ownDescriptor) {
+          Object.defineProperty(window, 'localStorage', ownDescriptor);
+        } else if (protoDescriptor) {
+          delete (window as unknown as Record<string, unknown>).localStorage;
+        }
+      }
+    });
+
+    it('retains in-memory unsaved barrier when removeItem throws during setEnabled(true)', async () => {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+
+      const originalSetItem = localStorage.setItem.bind(localStorage);
+      const originalRemoveItem = localStorage.removeItem.bind(localStorage);
+      const setSpy = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+        throw new Error('quota exhausted');
+      });
+      const removeSpy = vi.spyOn(localStorage, 'removeItem').mockImplementation(() => {
+        throw new Error('remove blocked');
+      });
+
+      // Both binding and barrier writes fail -> barrier lives only in unsavedRevocationBarrier.
+      useAutoSyncStore.getState().setEnabled(false);
+      expect(localStorage.getItem(barrierKey)).toBeNull();
+      expect(getAutoSyncRevocationBarrier()).toMatchObject({
+        reason: 'revoke',
+        deviceId: 'current-device',
+      });
+      expect(useAutoSyncStore.getState().revocationPending).toBe(true);
+
+      // Allow setItem again, but keep removeItem(barrierKey) throwing.
+      setSpy.mockImplementation(originalSetItem);
+      removeSpy.mockImplementation((k: string) => {
+        if (k === barrierKey) throw new Error('barrier remove failed');
+        originalRemoveItem(k);
+      });
+      try {
+        useAutoSyncStore.getState().setEnabled(true);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(useAutoSyncStore.getState()).toMatchObject({
+          enabled: false,
+          enabledForDevice: undefined,
+          revocationPending: true,
+        });
+        expect(getAutoSyncRevocationBarrier()).toMatchObject({
+          reason: 'revoke',
+          deviceId: 'current-device',
+        });
+        await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS);
+        expect(mockRunSync).not.toHaveBeenCalled();
+      } finally {
+        setSpy.mockRestore();
+        removeSpy.mockRestore();
+      }
+    });
+
+    it('keeps revocationPending and returns false when removing barrier throws after binding persistence succeeds', async () => {
+      useAutoSyncStore.setState({ enabled: true, enabledForDevice: 'current-device' });
+
+      const restoreStorage = blockBindingWrites();
+      try {
+        useAutoSyncStore.getState().setEnabled(false);
+      } finally {
+        restoreStorage();
+      }
+      expect(localStorage.getItem(barrierKey)).toBeTruthy();
+
+      const originalRemoveItem = localStorage.removeItem.bind(localStorage);
+      const removeSpy = vi.spyOn(localStorage, 'removeItem').mockImplementation((k: string) => {
+        if (k === barrierKey) throw new Error('barrier remove failed');
+        originalRemoveItem(k);
+      });
+      try {
+        expect(useAutoSyncStore.getState().retryPendingRevocation()).toBe(false);
+        expect(JSON.parse(localStorage.getItem(bindingKey)!).state.enabled).toBe(false);
+        expect(localStorage.getItem(barrierKey)).toBeTruthy();
+        expect(useAutoSyncStore.getState()).toMatchObject({
+          enabled: false,
+          revocationPending: true,
+        });
+        expect(useAutoSyncStore.getState().revocationBarrier).not.toBeNull();
+      } finally {
+        removeSpy.mockRestore();
+      }
+
+      // Once removeItem recovers, retry succeeds and clears the barrier cleanly.
+      expect(useAutoSyncStore.getState().retryPendingRevocation()).toBe(true);
+      expect(localStorage.getItem(barrierKey)).toBeNull();
+      expect(useAutoSyncStore.getState()).toMatchObject({
+        enabled: false,
+        revocationPending: false,
+        revocationBarrier: null,
+      });
+    });
   });
 });
 
