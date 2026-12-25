@@ -4,7 +4,7 @@
  * controlled seek retry loop for bidirectional study-note/flashcard jumps.
  */
 import type React from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
 import { browserApi, useBrowserSessionStore } from '@/features/browser';
@@ -57,6 +57,15 @@ export function useBrowserVideoCompanion({
   const [capturingVideoMoment, setCapturingVideoMoment] = useState(false);
   const capturingVideoLockRef = useRef(false);
   const courseNoteByLessonRef = useRef<Map<string, string>>(new Map());
+
+  const videoPageKey = `${sessionId ?? ''}\0${activeTabId ?? ''}\0${currentUrl}`;
+  const prevVideoPageKeyRef = useRef(videoPageKey);
+  useLayoutEffect(() => {
+    if (prevVideoPageKeyRef.current !== videoPageKey) {
+      prevVideoPageKeyRef.current = videoPageKey;
+      setActiveVideo(null);
+    }
+  }, [setActiveVideo, videoPageKey]);
 
   // 探测当前页 HTML5 <video> 状态（无视频页最多探测 8 次即静默，有视频页轻量同步当前秒数）
   useEffect(() => {
@@ -248,7 +257,6 @@ export function useBrowserVideoCompanion({
         }
       } catch {
         // SPA 播放器异步初始化期允许继续在超时预算内重试
-        inFlight = false;
       } finally {
         inFlight = false;
       }

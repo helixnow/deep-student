@@ -13,6 +13,7 @@ import {
   browserApi,
   browserSurfaceBoundsFromRect,
   shouldShowBrowserSurface,
+  useBrowserSessionStore,
   type BrowserSurfaceHostMode,
 } from '@/features/browser';
 import { hubListenKeyed } from '../../core/eventHub';
@@ -35,6 +36,10 @@ export interface NativeBrowserSurfaceOptions {
   windowId: string;
   slotRef: React.RefObject<HTMLDivElement | null>;
   sessionId: string | null;
+  activeTabId?: string | null;
+  currentUrl?: string;
+  loading?: boolean;
+  gatesDisabled?: boolean;
   isVisible: boolean;
   overlayOpen: boolean;
 }
@@ -97,9 +102,16 @@ export function useNativeBrowserSurface({
   windowId,
   slotRef,
   sessionId,
+  activeTabId = null,
+  currentUrl = '',
+  loading = false,
+  gatesDisabled = false,
   isVisible,
   overlayOpen,
 }: NativeBrowserSurfaceOptions): NativeBrowserSurfaceHandle {
+  const setCachedSurfaceSnapshotUrl = useBrowserSessionStore(
+    (s) => s.setCachedSurfaceSnapshotUrl,
+  );
   const [suspended, setSuspended] = useState(false);
   const [domOccluded, setDomOccluded] = useState(false);
   const [shellMotionSuspended, setShellMotionSuspended] = useState(() =>
@@ -307,10 +319,12 @@ export function useNativeBrowserSurface({
     if (dock) resizeObserver?.observe(dock);
     const dockObserver =
       dock && typeof MutationObserver === 'function' ? new MutationObserver(scheduleMeasure) : null;
-    dockObserver?.observe(dock!, {
-      attributes: true,
-      attributeFilter: ['class', 'data-autohide', 'data-hidden'],
-    });
+    if (dock && dockObserver) {
+      dockObserver.observe(dock, {
+        attributes: true,
+        attributeFilter: ['class', 'data-autohide', 'data-hidden'],
+      });
+    }
 
     // Single unified body observer covers overlay/dialog/snap/menu DOM changes.
     const bodyObserver =
@@ -536,6 +550,64 @@ export function useNativeBrowserSurface({
     };
   }, [requestVisibility]);
 
+  const snapshotPageKey = `${sessionId ?? ''}\0${activeTabId ?? ''}\0${currentUrl}`;
+  const prevSnapshotPageKeyRef = useRef(snapshotPageKey);
+  useLayoutEffect(() => {
+    if (prevSnapshotPageKeyRef.current !== snapshotPageKey) {
+      prevSnapshotPageKeyRef.current = snapshotPageKey;
+      setCachedSurfaceSnapshotUrl(null);
+    }
+  }, [setCachedSurfaceSnapshotUrl, snapshotPageKey]);
+
+  const effectiveHostMode = previousSessionRef.current === sessionId ? hostMode : null;
+
+  // 页面稳定后在浏览器空闲期缓存视口静帧，供模态框/浮层遮挡时零闪烁替身显示
+  useEffect(() => {
+    if (
+      gatesDisabled ||
+      !sessionId ||
+      loading ||
+      effectiveHostMode !== 'embedded' ||
+      overlayOpen ||
+      domOccluded ||
+      typeof window === 'undefined' ||
+      typeof window.requestIdleCallback !== 'function'
+    ) {
+      return undefined;
+    }
+    const targetSessionId = sessionId;
+    let cancelled = false;
+    const idleId = window.requestIdleCallback(
+      () => {
+        void browserApi
+          .captureViewportSnapshot(targetSessionId)
+          .then((shot) => {
+            if (!cancelled && shot.ok && shot.dataUrl) {
+              setCachedSurfaceSnapshotUrl(shot.dataUrl);
+            }
+          })
+          .catch(() => undefined);
+      },
+      { timeout: 800 },
+    );
+    return () => {
+      cancelled = true;
+      if (typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleId);
+      }
+    };
+  }, [
+    activeTabId,
+    currentUrl,
+    domOccluded,
+    effectiveHostMode,
+    gatesDisabled,
+    loading,
+    overlayOpen,
+    sessionId,
+    setCachedSurfaceSnapshotUrl,
+  ]);
+
   const recordHostMode = useCallback(
     (mode: BrowserSurfaceHostMode) => {
       if (stateRef.current.sessionId === sessionId) recordMode(mode);
@@ -555,7 +627,7 @@ export function useNativeBrowserSurface({
   }, [recordHostMode, sessionId]);
 
   return {
-    hostMode: previousSessionRef.current === sessionId ? hostMode : null,
+    hostMode: effectiveHostMode,
     domOccluded,
     recordHostMode,
     refreshHostMode,

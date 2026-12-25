@@ -2,11 +2,11 @@
  * 内置浏览器 chrome 窗（BROWSER · B2b）
  *
  * Slim top-level orchestrator composing:
- * - `useNativeBrowserSurface` / `domSurfaceOcclusion` (native WebView geometry & occlusion)
- * - `useBrowserWindowControls` (launchability gate, navigation, tabs, share-tab, handback)
- * - `useBrowserStudyController` (region picker, VFS save/download, context menu, video companion)
- * - `RemoteScreencastViewport` / `useRemoteScreencastBridge` (remote CDP screencast canvas)
- * - `BrowserTabStrip`, `BrowserToolbar`, `BrowserStatusBanners`, `BrowserPageStateOverlay`
+ * - `useNativeBrowserSurface` / `domSurfaceOcclusion` (native WebView geometry, occlusion & idle standin cache)
+ * - `useBrowserWindowControls` & `useLocalOriginAccessGrant` (gates, navigation, tabs, share-tab, handback, local origin grant)
+ * - `useBrowserStudyController` & `useBrowserRegionPicker` (VFS save/download, context menu, video companion, region picker)
+ * - `RemoteScreencastViewport` / `useRemoteScreencastBridge` (remote CDP screencast canvas & bridge)
+ * - `BrowserTabStrip`, slot-composed `BrowserToolbar`, `BrowserStatusBanners`, `BrowserPageStateOverlay`
  */
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -23,27 +23,46 @@ import {
   type BrowserFocusAddressEventDetail,
 } from './browserChromeEvents';
 import { BrowserRegionPickerOverlay } from './BrowserRegionPickerOverlay';
-import { BrowserStatusBanners } from './BrowserStatusBanners';
+import { sourcePage } from './browserSource';
+import {
+  BrowserPriorityBanner,
+  BrowserSourceHintBanner,
+  BrowserVideoCompanionBar,
+  resolvePriorityBanner,
+} from './BrowserStatusBanners';
 import { ensureBrowserFallbackAnchorHandler } from './browserStudyActions';
 import { BrowserPageStateOverlay } from './BrowserSurfacePlaceholders';
 import { BrowserTabStrip } from './BrowserTabStrip';
-import { BrowserToolbar } from './BrowserToolbar';
-import { LocalhostOriginGrantDialog } from './LocalhostOriginGrantDialog';
 import {
-  RemoteScreencastViewport,
-  useRemoteScreencastBridge,
-} from './RemoteScreencastViewport';
+  BrowserAddressBar,
+  BrowserControlStatus,
+  BrowserMoreMenu,
+  BrowserNavControls,
+  BrowserShareTabButton,
+  BrowserStudyActionButtons,
+  BrowserToolbar,
+  BrowserToolbarActions,
+  browserConnectionSecurity,
+} from './BrowserToolbar';
+import { LocalhostOriginGrantDialog } from './LocalhostOriginGrantDialog';
+import { RemoteExcerptMenu } from './RemoteExcerptMenu';
+import { RemoteScreencastViewport } from './RemoteScreencastViewport';
+import {
+  INITIAL_REGION_PICKER_STATE,
+  useBrowserRegionPicker,
+  type RegionPickerState,
+} from './useBrowserRegionPicker';
 import {
   BROWSER_LEARNING_ASK_AI_EVENT,
-  INITIAL_REGION_PICKER_STATE,
   useBrowserStudyController,
-  type RegionPickerState,
 } from './useBrowserStudyController';
 import {
   useBrowserLaunchabilityGate,
   useBrowserWindowControls,
 } from './useBrowserWindowControls';
+import { useLocalOriginAccessGrant } from './useLocalOriginAccessGrant';
 import { useNativeBrowserSurface } from './useNativeBrowserSurface';
+import { useRemoteScreencastBridge } from './useRemoteScreencastBridge';
 import './BrowserAppWindow.css';
 
 ensureBrowserFallbackAnchorHandler();
@@ -61,15 +80,21 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   // 窗口内容区尺寸分级（data-wb-sys-size），供 CSS 收紧窄窗 chrome 留白
   const { ref: sizeRef } = useWbSysSize();
   const session = useBrowserSession({ launchPayload, hydrateOnMount: true });
-  const pendingLocalOriginPrompt = useBrowserSessionStore((s) => s.pendingLocalOriginPrompt);
-  const dismissLocalOriginPrompt = useBrowserSessionStore((s) => s.dismissLocalOriginPrompt);
   const documentRevision = useBrowserSessionStore((s) => s.documentRevision);
   const cachedSurfaceSnapshotUrl = useBrowserSessionStore((s) => s.cachedSurfaceSnapshotUrl);
+  const pendingDownloadNotice = useBrowserSessionStore((s) => s.pendingDownloadNotice);
+  const dismissDownloadNotice = useBrowserSessionStore((s) => s.dismissDownloadNotice);
   const closeSession = session.closeSession;
 
   const { gatesDisabled, refreshLaunchability } = useBrowserLaunchabilityGate(
     session.hydrateFromRust,
   );
+
+  const localOriginGrant = useLocalOriginAccessGrant({
+    navigate: session.navigate,
+    reload: session.reload,
+    clearError: session.clearError,
+  });
 
   const [titlebarTarget, setTitlebarTarget] = useState<HTMLElement | null>(null);
   const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
@@ -83,6 +108,12 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
   const pageGenerationRef = useRef(0);
   const activeWindowRef = useRef(isActive && isVisible);
   activeWindowRef.current = isActive && isVisible;
+
+  useLayoutEffect(() => {
+    return () => {
+      pageGenerationRef.current += 1;
+    };
+  }, [session.sessionId, session.activeTabId, session.currentUrl]);
 
   useLayoutEffect(() => {
     const escapedWindowId =
@@ -142,12 +173,16 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     appsPanelOpen ||
     transientPhase != null ||
     regionPickerState.open ||
-    pendingLocalOriginPrompt !== null;
+    localOriginGrant.pendingLocalOriginPrompt !== null;
 
   const { hostMode, domOccluded, recordHostMode, refreshHostMode } = useNativeBrowserSurface({
     windowId,
     slotRef: pageSlotRef,
     sessionId: session.sessionId,
+    activeTabId: session.activeTabId,
+    currentUrl: session.currentUrl,
+    loading: session.loading,
+    gatesDisabled,
     isVisible: isVisible && session.contentVisible,
     overlayOpen: browserOverlayOpen,
   });
@@ -168,21 +203,38 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
 
   const study = useBrowserStudyController({
     windowId,
-    session,
-    hostMode,
-    domOccluded,
-    browserOverlayOpen,
+    sessionId: session.sessionId,
+    activeTabId: session.activeTabId,
+    currentUrl: session.currentUrl,
+    title: session.title,
+    loading: session.loading,
+    navigate: session.navigate,
     gatesDisabled,
-    isActive,
     isVisible,
     activeWindowRef,
+    pageGenerationRef,
+  });
+
+  const regionPicker = useBrowserRegionPicker({
+    sessionId: session.sessionId,
+    activeTabId: session.activeTabId,
+    currentUrl: session.currentUrl,
+    title: session.title,
+    screencastFrame: session.screencastFrame,
+    hostMode,
+    gatesDisabled,
+    isActive,
     pageGenerationRef,
     regionPickerState,
     setRegionPickerState,
   });
 
   const remote = useRemoteScreencastBridge({
-    session,
+    sessionId: session.sessionId,
+    activeTabId: session.activeTabId,
+    currentUrl: session.currentUrl,
+    sendRemoteInput: session.sendRemoteInput,
+    reconnectRemote: session.reconnectRemote,
     hostMode,
     documentRevision,
     pageGenerationRef,
@@ -244,8 +296,25 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
     return undefined;
   }, [launchPayload]);
 
+  const hasSession = Boolean(session.sessionId);
   const visibleTabs = !gatesDisabled && session.sessionId ? session.tabs : [];
   const sharedTabId = session.sharedTab?.kind === 'user_tab' ? session.sharedTab.tabId : null;
+  const priorityBanner = gatesDisabled
+    ? null
+    : resolvePriorityBanner({
+        hostMode,
+        sessionId: session.sessionId,
+        lastError: session.lastError,
+        remoteDisconnected: session.remoteDisconnected,
+        remoteDisconnectReason: session.remoteDisconnectReason,
+        pendingHandoff: session.pendingHandoff,
+        takeoverReason: session.takeoverReason,
+        handbackBusy: session.handbackBusy,
+        endedHandoffNotice: session.endedHandoffNotice,
+        pendingDownloadNotice,
+        reconnectingRemote: remote.reconnectingRemote,
+        importingDownload: study.importingDownload,
+      });
 
   return (
     <>
@@ -282,76 +351,97 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             onNewTab={controls.handleNewTab}
           />
         ) : null}
-        <BrowserToolbar
-          gatesDisabled={gatesDisabled}
-          isWideToolbar={isWideToolbar}
-          hasVisibleTabs={visibleTabs.length > 0}
-          hostMode={hostMode}
-          session={{
-            sessionId: session.sessionId,
-            activeTabId: session.activeTabId,
-            currentUrl: session.currentUrl,
-            loading: session.loading,
-            controlMode: session.controlMode,
-            sharedTab: session.sharedTab,
-          }}
-          nav={{
-            canGoBack: session.canGoBack,
-            canGoForward: session.canGoForward,
-            onBack: controls.handleBack,
-            onForward: controls.handleForward,
-            onReload: controls.handleReload,
-            onStop: controls.handleStop,
-          }}
-          address={{
-            draft: session.addressDraft,
-            inputRef: addressRef,
-            onDraftChange: session.setAddressDraft,
-            onSubmit: controls.handleNavigate,
-          }}
-          actions={{
-            sharingBusy: controls.sharingBusy,
-            savingPage: study.savingPage,
-            capturingRegion: study.capturingRegion,
-            extracting: study.extracting,
-            onToggleShareTab: controls.handleToggleShareTab,
-            onSavePage: study.handleSavePage,
-            onStartRegionPicker: study.handleStartRegionPicker,
-            onExtractContent: study.handleExtractContent,
-            onNewTab: controls.handleNewTab,
-            onTakeOver: controls.handleTakeOver,
-          }}
-        />
-        <BrowserStatusBanners
-          gatesDisabled={gatesDisabled}
-          hostMode={hostMode}
-          session={{
-            sessionId: session.sessionId,
-            currentUrl: session.currentUrl,
-            lastError: session.lastError,
-            remoteDisconnected: session.remoteDisconnected,
-            remoteDisconnectReason: session.remoteDisconnectReason,
-            pendingHandoff: session.pendingHandoff,
-            takeoverReason: session.takeoverReason,
-            handbackBusy: session.handbackBusy,
-            endedHandoffNotice: session.endedHandoffNotice,
-          }}
-          videoActions={{
-            capturing: study.capturingVideoMoment,
-            onCaptureMoment: study.handleCaptureVideoMoment,
-            onSetPlaybackRate: study.handleSetVideoPlaybackRate,
-          }}
-          bannerActions={{
-            reconnectingRemote: remote.reconnectingRemote,
-            importingDownload: study.importingDownload,
-            onClearError: session.clearError,
-            onReconnectRemote: remote.handleReconnectRemote,
-            onResumeAgentControl: controls.handleResumeAgentControl,
-            onCancelHandback: controls.handleCancelHandback,
-            onDismissEndedHandoff: session.dismissEndedHandoffNotice,
-            onImportDownload: study.handleImportDownload,
-          }}
-        />
+        <BrowserToolbar>
+          <BrowserNavControls
+            canGoBack={!gatesDisabled && session.canGoBack}
+            canGoForward={!gatesDisabled && session.canGoForward}
+            canReload={isWideToolbar && !gatesDisabled && hasSession}
+            loading={session.loading}
+            onBack={controls.handleBack}
+            onForward={controls.handleForward}
+            onReload={controls.handleReload}
+            onStop={controls.handleStop}
+          />
+          <BrowserAddressBar
+            draft={session.addressDraft}
+            loading={session.loading}
+            disabled={gatesDisabled}
+            security={browserConnectionSecurity(session.currentUrl, hasSession)}
+            inputRef={addressRef}
+            onDraftChange={session.setAddressDraft}
+            onSubmit={controls.handleNavigate}
+          />
+          <BrowserToolbarActions>
+            {!gatesDisabled ? (
+              <>
+                {hostMode === 'remote' &&
+                  session.sessionId &&
+                  session.controlMode === 'user' &&
+                  !session.loading &&
+                  Boolean(sourcePage(session.currentUrl)) && (
+                    <RemoteExcerptMenu
+                      key={`${session.sessionId}:${session.activeTabId}:${session.currentUrl}:${documentRevision}`}
+                      sessionId={session.sessionId}
+                      pageUrl={session.currentUrl}
+                    />
+                  )}
+                <BrowserShareTabButton
+                  hasSession={hasSession}
+                  sharedTab={session.sharedTab}
+                  sharingBusy={controls.sharingBusy}
+                  isWideToolbar={isWideToolbar}
+                  onToggleShareTab={controls.handleToggleShareTab}
+                />
+                <BrowserStudyActionButtons
+                  hasSession={hasSession}
+                  loading={session.loading}
+                  savingPage={study.savingPage}
+                  capturingRegion={regionPicker.capturingRegion}
+                  isWideToolbar={isWideToolbar}
+                  onSavePage={study.handleSavePage}
+                  onStartRegionPicker={regionPicker.handleStartRegionPicker}
+                />
+                <BrowserMoreMenu
+                  hasSession={hasSession}
+                  loading={session.loading}
+                  isWideToolbar={isWideToolbar}
+                  hasVisibleTabs={visibleTabs.length > 0}
+                  capturingRegion={regionPicker.capturingRegion}
+                  extracting={study.extracting}
+                  onReload={controls.handleReload}
+                  onStartRegionPicker={regionPicker.handleStartRegionPicker}
+                  onExtractContent={study.handleExtractContent}
+                  onNewTab={controls.handleNewTab}
+                />
+              </>
+            ) : null}
+            <BrowserControlStatus
+              controlMode={session.controlMode}
+              onTakeOver={controls.handleTakeOver}
+            />
+          </BrowserToolbarActions>
+        </BrowserToolbar>
+        {!gatesDisabled ? (
+          <>
+            <BrowserSourceHintBanner currentUrl={session.currentUrl} />
+            <BrowserVideoCompanionBar
+              sessionId={session.sessionId}
+              capturing={study.capturingVideoMoment}
+              onCaptureMoment={study.handleCaptureVideoMoment}
+              onSetPlaybackRate={study.handleSetVideoPlaybackRate}
+            />
+            <BrowserPriorityBanner
+              banner={priorityBanner}
+              onClearError={session.clearError}
+              onReconnectRemote={remote.handleReconnectRemote}
+              onResumeAgentControl={controls.handleResumeAgentControl}
+              onCancelHandback={controls.handleCancelHandback}
+              onDismissEndedHandoff={session.dismissEndedHandoffNotice}
+              onImportDownload={study.handleImportDownload}
+              onDismissDownload={dismissDownloadNotice}
+            />
+          </>
+        ) : null}
         <div
           className="wb-browser-page-frame"
           data-wb-browser-page-frame
@@ -390,11 +480,11 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
             viewportHeight={regionPickerState.height}
             pageUrl={session.currentUrl}
             pageTitle={session.title}
-            onCancel={study.handleCancelRegionPicker}
-            onConfirm={study.handleConfirmRegionPicker}
-            onSaveToNote={study.handleRegionSaveToNote}
-            onCreateFlashcard={study.handleRegionCreateFlashcard}
-            onResolveRegionCapture={study.handleResolveRegionCapture}
+            onCancel={regionPicker.handleCancelRegionPicker}
+            onConfirm={regionPicker.handleConfirmRegionPicker}
+            onSaveToNote={regionPicker.handleRegionSaveToNote}
+            onCreateFlashcard={regionPicker.handleRegionCreateFlashcard}
+            onResolveRegionCapture={regionPicker.handleResolveRegionCapture}
           />
           <BrowserPageStateOverlay
             sessionId={session.sessionId}
@@ -408,13 +498,13 @@ const BrowserAppWindow: React.FC<AppWindowProps> = ({
         </div>
       </div>
       <LocalhostOriginGrantDialog
-        open={!gatesDisabled && pendingLocalOriginPrompt !== null}
-        origin={pendingLocalOriginPrompt?.origin ?? ''}
-        url={pendingLocalOriginPrompt?.url ?? ''}
-        reason={pendingLocalOriginPrompt?.reason ?? null}
-        submitting={study.grantingLocalAccess}
-        onGrant={study.handleGrantLocalOrigin}
-        onCancel={dismissLocalOriginPrompt}
+        open={!gatesDisabled && localOriginGrant.pendingLocalOriginPrompt !== null}
+        origin={localOriginGrant.pendingLocalOriginPrompt?.origin ?? ''}
+        url={localOriginGrant.pendingLocalOriginPrompt?.url ?? ''}
+        reason={localOriginGrant.pendingLocalOriginPrompt?.reason ?? null}
+        submitting={localOriginGrant.grantingLocalAccess}
+        onGrant={localOriginGrant.handleGrantLocalOrigin}
+        onCancel={localOriginGrant.dismissLocalOriginPrompt}
       />
     </>
   );

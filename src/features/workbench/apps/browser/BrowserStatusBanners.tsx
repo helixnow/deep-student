@@ -1,7 +1,9 @@
 /**
- * BrowserStatusBanners — webpage anchor hint, course video companion bar, and
- * single-slot priority status banner arbitration (error > reconnect > handback >
- * ended-session notice > download notice).
+ * BrowserStatusBanners — cohesive flat-prop banner components:
+ * - `BrowserSourceHintBanner`: webpage anchor reveal hint
+ * - `BrowserVideoCompanionBar`: course video timestamp capture & speed bar
+ * - `resolvePriorityBanner` + `BrowserPriorityBanner`: single-slot priority
+ *   arbitration (`error` > `remote_disconnected` > `handback` > `session_ended` > `download`)
  */
 import React from 'react';
 import { useTranslation } from 'react-i18next';
@@ -19,9 +21,123 @@ import { formatVideoTimestamp } from './browserStudyActions';
 
 const VIDEO_PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const;
 
-export interface BrowserBannerSessionSlice {
-  sessionId: string | null;
+export interface BrowserSourceHintBannerProps {
   currentUrl: string;
+}
+
+export const BrowserSourceHintBanner: React.FC<BrowserSourceHintBannerProps> = ({
+  currentUrl,
+}) => {
+  const { t } = useTranslation('workbench');
+  const pendingAnchorReveal = useBrowserSessionStore((s) => s.pendingAnchorReveal);
+  const setPendingAnchorReveal = useBrowserSessionStore((s) => s.setPendingAnchorReveal);
+
+  const sourceHint = pendingAnchorReveal?.mode === 'webpage' ? pendingAnchorReveal : null;
+  const onSourcePage =
+    sourceHint !== null && sourcePage(currentUrl) === sourcePage(sourceHint.url);
+
+  if (!sourceHint || !onSourcePage) return null;
+
+  return (
+    <div className="wb-browser-source-hint" role="status" data-testid="wb-browser-source-hint">
+      <div className="min-w-0">
+        <strong>
+          {sourceHint.highlightUrl ? t('browser.locateHint') : t('browser.pageOnlyHint')}
+        </strong>
+        {sourceHint.quote ? <div title={sourceHint.quote}>{sourceHint.quote}</div> : null}
+      </div>
+      <DsButton
+        size="sm"
+        variant="ghost"
+        iconOnly
+        aria-label={t('browser.dismissError')}
+        onClick={() => setPendingAnchorReveal(null)}
+      >
+        <X size={14} aria-hidden />
+      </DsButton>
+    </div>
+  );
+};
+
+export interface BrowserVideoCompanionBarProps {
+  sessionId: string | null;
+  capturing: boolean;
+  onCaptureMoment: () => void;
+  onSetPlaybackRate: (rate: number) => void;
+}
+
+export const BrowserVideoCompanionBar: React.FC<BrowserVideoCompanionBarProps> = ({
+  sessionId,
+  capturing,
+  onCaptureMoment,
+  onSetPlaybackRate,
+}) => {
+  const { t } = useTranslation('workbench');
+  const activeVideo = useBrowserSessionStore((s) => s.activeVideo);
+
+  if (!sessionId || !activeVideo?.hasVideo) return null;
+
+  return (
+    <div
+      className="wb-browser-video-bar"
+      role="toolbar"
+      aria-label={t('browser.videoCompanion.ariaLabel', { defaultValue: '网课时间轴伴读栏' })}
+      data-testid="wb-browser-video-bar"
+    >
+      <div className="wb-browser-video-bar-left">
+        <DsButton
+          variant="ghost"
+          size="sm"
+          disabled={capturing}
+          onClick={onCaptureMoment}
+          className="wb-browser-handback-resume"
+          data-testid="wb-browser-video-capture-btn"
+        >
+          <Camera size={14} weight="bold" aria-hidden />
+          {capturing
+            ? t('browser.videoCompanion.capturingMoment', { defaultValue: '正在截帧…' })
+            : t('browser.videoCompanion.captureMoment', {
+                time: formatVideoTimestamp(activeVideo.currentTime),
+                defaultValue: '截帧记笔记 {{time}}',
+              })}
+        </DsButton>
+      </div>
+      <div className="wb-browser-video-bar-rates">
+        {VIDEO_PLAYBACK_RATES.map((rate) => {
+          const isRateActive = Math.abs(activeVideo.playbackRate - rate) < 0.05;
+          return (
+            <DsButton
+              key={rate}
+              variant="ghost"
+              size="sm"
+              aria-pressed={isRateActive}
+              className={cn(isRateActive && 'wb-browser-video-rate-active')}
+              onClick={() => onSetPlaybackRate(rate)}
+              aria-label={t('browser.videoCompanion.rateLabel', {
+                rate: String(rate),
+                defaultValue: '倍速 {{rate}}x',
+              })}
+              data-testid={`wb-browser-video-rate-${rate}`}
+            >
+              {`${rate}x`}
+            </DsButton>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+export type BrowserPriorityBannerModel =
+  | { kind: 'error'; message: string }
+  | { kind: 'remote_disconnected'; reason: string | null; reconnecting: boolean }
+  | { kind: 'handback'; takeoverReason: string | null; busy: boolean }
+  | { kind: 'session_ended' }
+  | { kind: 'download'; filename: string; importing: boolean };
+
+export interface ResolvePriorityBannerInput {
+  hostMode: BrowserSurfaceHostMode | null;
+  sessionId: string | null;
   lastError: string | null;
   remoteDisconnected: boolean;
   remoteDisconnectReason: string | null;
@@ -29,153 +145,109 @@ export interface BrowserBannerSessionSlice {
   takeoverReason: string | null;
   handbackBusy: boolean;
   endedHandoffNotice: boolean;
+  pendingDownloadNotice: { filename: string } | null;
+  reconnectingRemote?: boolean;
+  importingDownload?: boolean;
 }
 
-export interface BrowserVideoBarActions {
-  capturing: boolean;
-  onCaptureMoment: () => void;
-  onSetPlaybackRate: (rate: number) => void;
+/**
+ * Pure single-slot priority arbitration for browser status banners.
+ * Priority order: error > remote_disconnected > handback > session_ended > download.
+ */
+export function resolvePriorityBanner(
+  input: ResolvePriorityBannerInput,
+): BrowserPriorityBannerModel | null {
+  if (input.lastError) {
+    return { kind: 'error', message: input.lastError };
+  }
+
+  if (input.hostMode === 'remote' && input.sessionId && input.remoteDisconnected) {
+    return {
+      kind: 'remote_disconnected',
+      reason: input.remoteDisconnectReason,
+      reconnecting: Boolean(input.reconnectingRemote),
+    };
+  }
+
+  const showHandbackBanner =
+    Boolean(input.sessionId) &&
+    input.pendingHandoff !== null &&
+    Boolean(
+      input.pendingHandoff.chatSessionId ||
+        input.pendingHandoff.toolCallId ||
+        input.pendingHandoff.reason === 'password_blocked',
+    );
+  if (showHandbackBanner) {
+    return {
+      kind: 'handback',
+      takeoverReason: input.takeoverReason,
+      busy: input.handbackBusy,
+    };
+  }
+
+  if (!input.sessionId && input.endedHandoffNotice) {
+    return { kind: 'session_ended' };
+  }
+
+  if (input.pendingDownloadNotice) {
+    return {
+      kind: 'download',
+      filename: input.pendingDownloadNotice.filename,
+      importing: Boolean(input.importingDownload),
+    };
+  }
+
+  return null;
 }
 
-export interface BrowserPriorityBannerActions {
-  reconnectingRemote: boolean;
-  importingDownload: boolean;
+export interface BrowserPriorityBannerProps {
+  banner: BrowserPriorityBannerModel | null;
   onClearError: () => void;
   onReconnectRemote: () => void;
   onResumeAgentControl: () => void;
   onCancelHandback: () => void;
   onDismissEndedHandoff: () => void;
   onImportDownload: () => void;
+  onDismissDownload: () => void;
 }
 
-export interface BrowserStatusBannersProps {
-  gatesDisabled: boolean;
-  hostMode: BrowserSurfaceHostMode | null;
-  session: BrowserBannerSessionSlice;
-  videoActions: BrowserVideoBarActions;
-  bannerActions: BrowserPriorityBannerActions;
-}
-
-export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
-  gatesDisabled,
-  hostMode,
-  session,
-  videoActions,
-  bannerActions,
+export const BrowserPriorityBanner: React.FC<BrowserPriorityBannerProps> = ({
+  banner,
+  onClearError,
+  onReconnectRemote,
+  onResumeAgentControl,
+  onCancelHandback,
+  onDismissEndedHandoff,
+  onImportDownload,
+  onDismissDownload,
 }) => {
   const { t } = useTranslation('workbench');
-  const pendingDownloadNotice = useBrowserSessionStore((s) => s.pendingDownloadNotice);
-  const dismissDownloadNotice = useBrowserSessionStore((s) => s.dismissDownloadNotice);
-  const activeVideo = useBrowserSessionStore((s) => s.activeVideo);
-  const pendingAnchorReveal = useBrowserSessionStore((s) => s.pendingAnchorReveal);
-  const setPendingAnchorReveal = useBrowserSessionStore((s) => s.setPendingAnchorReveal);
+  if (!banner) return null;
 
-  if (gatesDisabled) return null;
-
-  const sourceHint = pendingAnchorReveal?.mode === 'webpage' ? pendingAnchorReveal : null;
-  const onSourcePage =
-    sourceHint !== null && sourcePage(session.currentUrl) === sourcePage(sourceHint.url);
-
-  const showHandbackBanner =
-    Boolean(session.sessionId) &&
-    session.pendingHandoff !== null &&
-    Boolean(
-      session.pendingHandoff.chatSessionId ||
-        session.pendingHandoff.toolCallId ||
-        session.pendingHandoff.reason === 'password_blocked',
-    );
-
-  return (
-    <>
-      {sourceHint && onSourcePage ? (
-        <div className="wb-browser-source-hint" role="status" data-testid="wb-browser-source-hint">
-          <div className="min-w-0">
-            <strong>
-              {sourceHint.highlightUrl ? t('browser.locateHint') : t('browser.pageOnlyHint')}
-            </strong>
-            {sourceHint.quote ? <div title={sourceHint.quote}>{sourceHint.quote}</div> : null}
-          </div>
-          <DsButton
-            size="sm"
-            variant="ghost"
-            iconOnly
-            aria-label={t('browser.dismissError')}
-            onClick={() => setPendingAnchorReveal(null)}
-          >
-            <X size={14} aria-hidden />
-          </DsButton>
-        </div>
-      ) : null}
-
-      {session.sessionId && activeVideo?.hasVideo ? (
-        <div
-          className="wb-browser-video-bar"
-          role="toolbar"
-          aria-label={t('browser.videoCompanion.ariaLabel', { defaultValue: '网课时间轴伴读栏' })}
-          data-testid="wb-browser-video-bar"
-        >
-          <div className="wb-browser-video-bar-left">
-            <DsButton
-              variant="ghost"
-              size="sm"
-              disabled={videoActions.capturing}
-              onClick={videoActions.onCaptureMoment}
-              className="wb-browser-handback-resume"
-              data-testid="wb-browser-video-capture-btn"
-            >
-              <Camera size={14} weight="bold" aria-hidden />
-              {videoActions.capturing
-                ? t('browser.videoCompanion.capturingMoment', { defaultValue: '正在截帧…' })
-                : t('browser.videoCompanion.captureMoment', {
-                    time: formatVideoTimestamp(activeVideo.currentTime),
-                    defaultValue: '截帧记笔记 {{time}}',
-                  })}
-            </DsButton>
-          </div>
-          <div className="wb-browser-video-bar-rates">
-            {VIDEO_PLAYBACK_RATES.map((rate) => {
-              const isRateActive = Math.abs(activeVideo.playbackRate - rate) < 0.05;
-              return (
-                <DsButton
-                  key={rate}
-                  variant="ghost"
-                  size="sm"
-                  aria-pressed={isRateActive}
-                  className={cn(isRateActive && 'wb-browser-video-rate-active')}
-                  onClick={() => videoActions.onSetPlaybackRate(rate)}
-                  aria-label={t('browser.videoCompanion.rateLabel', {
-                    rate: String(rate),
-                    defaultValue: '倍速 {{rate}}x',
-                  })}
-                  data-testid={`wb-browser-video-rate-${rate}`}
-                >
-                  {`${rate}x`}
-                </DsButton>
-              );
-            })}
-          </div>
-        </div>
-      ) : null}
-
-      {session.lastError ? (
+  switch (banner.kind) {
+    case 'error':
+      return (
         <div className="wb-browser-error" role="alert" data-testid="wb-browser-error">
           <WarningCircle size={14} weight="fill" aria-hidden />
           <span className="wb-browser-error-text">
-            {localizeBrowserGateMessage(session.lastError)}
+            {localizeBrowserGateMessage(banner.message)}
           </span>
           <DsButton
             variant="ghost"
             size="sm"
             iconOnly
             className="wb-browser-error-dismiss"
-            onClick={bannerActions.onClearError}
+            onClick={onClearError}
             aria-label={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
             title={t('browser.dismissError', { defaultValue: '关闭错误提示' })}
           >
             <X size={12} weight="bold" aria-hidden />
           </DsButton>
         </div>
-      ) : hostMode === 'remote' && session.sessionId && session.remoteDisconnected ? (
+      );
+
+    case 'remote_disconnected':
+      return (
         <div
           className="wb-browser-reconnect"
           role="status"
@@ -184,7 +256,7 @@ export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
           <span className="wb-browser-reconnect-copy">
             <WifiSlash size={14} weight="bold" aria-hidden />
             <span className="min-w-0 truncate">
-              {session.remoteDisconnectReason ??
+              {banner.reason ??
                 t('browser.remoteDisconnected', {
                   defaultValue: '远程浏览器连接已断开，请重新连接以继续浏览',
                 })}
@@ -193,14 +265,17 @@ export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
           <DsButton
             variant="ghost"
             size="sm"
-            disabled={bannerActions.reconnectingRemote}
-            onClick={bannerActions.onReconnectRemote}
+            disabled={banner.reconnecting}
+            onClick={onReconnectRemote}
             className="wb-browser-handback-resume"
           >
             {t('browser.remoteReconnectAction', { defaultValue: '重新连接' })}
           </DsButton>
         </div>
-      ) : showHandbackBanner ? (
+      );
+
+    case 'handback':
+      return (
         <div
           className="wb-browser-handback"
           role="region"
@@ -209,7 +284,7 @@ export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
         >
           <div className="wb-browser-handback-copy">
             <p className="wb-browser-handback-text">{t('browser.takeoverPendingBanner')}</p>
-            {session.takeoverReason === 'password_blocked' ? (
+            {banner.takeoverReason === 'password_blocked' ? (
               <p className="wb-browser-handback-sub">{t('browser.takeoverPasswordHint')}</p>
             ) : null}
           </div>
@@ -218,22 +293,25 @@ export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
               variant="ghost"
               size="sm"
               className="wb-browser-handback-resume"
-              disabled={session.handbackBusy}
-              onClick={bannerActions.onResumeAgentControl}
+              disabled={banner.busy}
+              onClick={onResumeAgentControl}
             >
               {t('browser.resumeAgentControl')}
             </DsButton>
             <DsButton
               variant="ghost"
               size="sm"
-              disabled={session.handbackBusy}
-              onClick={bannerActions.onCancelHandback}
+              disabled={banner.busy}
+              onClick={onCancelHandback}
             >
               {t('browser.cancelHandback')}
             </DsButton>
           </div>
         </div>
-      ) : !session.sessionId && session.endedHandoffNotice ? (
+      );
+
+    case 'session_ended':
+      return (
         <div
           className="wb-browser-handback"
           role="status"
@@ -243,12 +321,15 @@ export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
             <p className="wb-browser-handback-text">{t('browser.sessionEndedBanner')}</p>
           </div>
           <div className="wb-browser-handback-actions">
-            <DsButton variant="ghost" size="sm" onClick={bannerActions.onDismissEndedHandoff}>
+            <DsButton variant="ghost" size="sm" onClick={onDismissEndedHandoff}>
               {t('browser.dismissEndedBanner')}
             </DsButton>
           </div>
         </div>
-      ) : pendingDownloadNotice ? (
+      );
+
+    case 'download':
+      return (
         <div
           className="wb-browser-reconnect"
           role="status"
@@ -258,7 +339,7 @@ export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
             <DownloadSimple size={14} weight="bold" aria-hidden />
             <span className="min-w-0 truncate">
               {t('browser.downloadCompletedNotice', {
-                filename: pendingDownloadNotice.filename,
+                filename: banner.filename,
                 defaultValue: '已下载 {{filename}}',
               })}
             </span>
@@ -267,12 +348,12 @@ export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
             <DsButton
               variant="ghost"
               size="sm"
-              disabled={bannerActions.importingDownload}
-              onClick={bannerActions.onImportDownload}
+              disabled={banner.importing}
+              onClick={onImportDownload}
               className="wb-browser-handback-resume"
               data-testid="wb-browser-import-download-btn"
             >
-              {bannerActions.importingDownload
+              {banner.importing
                 ? t('browser.importingDownload', { defaultValue: '正在存入…' })
                 : t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
             </DsButton>
@@ -280,8 +361,8 @@ export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
               variant="ghost"
               size="sm"
               iconOnly
-              disabled={bannerActions.importingDownload}
-              onClick={dismissDownloadNotice}
+              disabled={banner.importing}
+              onClick={onDismissDownload}
               aria-label={t('browser.dismissDownloadNotice', { defaultValue: '关闭下载提示' })}
               title={t('browser.dismissDownloadNotice', { defaultValue: '关闭下载提示' })}
               data-testid="wb-browser-dismiss-download-btn"
@@ -290,7 +371,6 @@ export const BrowserStatusBanners: React.FC<BrowserStatusBannersProps> = ({
             </DsButton>
           </div>
         </div>
-      ) : null}
-    </>
-  );
+      );
+  }
 };

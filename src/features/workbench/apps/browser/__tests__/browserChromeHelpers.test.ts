@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { BrowserTabInfo } from '@/features/browser';
+import type { BrowserPendingHandoffInfo, BrowserTabInfo } from '@/features/browser';
+import {
+  resolvePriorityBanner,
+  type ResolvePriorityBannerInput,
+} from '../BrowserStatusBanners';
 import { computeTabCaptions } from '../BrowserTabStrip';
 import { browserConnectionSecurity } from '../BrowserToolbar';
 import {
@@ -138,5 +142,168 @@ describe('parseContextMenuLearningPayload', () => {
     expect(parseContextMenuLearningPayload(null)).toBeNull();
     expect(parseContextMenuLearningPayload('explain')).toBeNull();
     expect(parseContextMenuLearningPayload({ action: 'delete_everything' })).toBeNull();
+  });
+});
+
+describe('resolvePriorityBanner', () => {
+  const baseInput: ResolvePriorityBannerInput = {
+    hostMode: 'remote',
+    sessionId: 'bs_1',
+    lastError: null,
+    remoteDisconnected: false,
+    remoteDisconnectReason: null,
+    pendingHandoff: null,
+    takeoverReason: null,
+    handbackBusy: false,
+    endedHandoffNotice: false,
+    pendingDownloadNotice: null,
+    reconnectingRemote: false,
+    importingDownload: false,
+  };
+
+  const activeHandoff: BrowserPendingHandoffInfo = {
+    handoffId: 'h_1',
+    chatSessionId: 'chat_1',
+    messageId: 'm_1',
+    variantId: null,
+    blockId: 'b_1',
+    toolCallId: 'tc_1',
+    tabId: 't_1',
+    origin: 'https://example.com',
+    reason: 'user_takeover',
+    createdAt: '2026-12-25T00:00:00.000Z',
+  };
+
+  it('arbitrates strict priority order: error > remote_disconnected > handback > session_ended > download > null', () => {
+    // 1. error beats everything else
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        lastError: 'Navigation failed',
+        remoteDisconnected: true,
+        remoteDisconnectReason: 'Socket dropped',
+        pendingHandoff: activeHandoff,
+        endedHandoffNotice: true,
+        pendingDownloadNotice: { filename: 'paper.pdf' },
+      }),
+    ).toEqual({ kind: 'error', message: 'Navigation failed' });
+
+    // 2. remote_disconnected beats handback and download
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        remoteDisconnected: true,
+        remoteDisconnectReason: 'Socket dropped',
+        reconnectingRemote: true,
+        pendingHandoff: activeHandoff,
+        pendingDownloadNotice: { filename: 'paper.pdf' },
+      }),
+    ).toEqual({
+      kind: 'remote_disconnected',
+      reason: 'Socket dropped',
+      reconnecting: true,
+    });
+
+    // 3. handback beats download (when session is active)
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        pendingHandoff: activeHandoff,
+        takeoverReason: 'password_blocked',
+        handbackBusy: true,
+        pendingDownloadNotice: { filename: 'paper.pdf' },
+      }),
+    ).toEqual({
+      kind: 'handback',
+      takeoverReason: 'password_blocked',
+      busy: true,
+    });
+
+    // 4. session_ended beats download when no session is active
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        sessionId: null,
+        endedHandoffNotice: true,
+        pendingDownloadNotice: { filename: 'paper.pdf' },
+      }),
+    ).toEqual({ kind: 'session_ended' });
+
+    // 5. download shows when no higher-priority banner applies
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        pendingDownloadNotice: { filename: 'paper.pdf' },
+        importingDownload: true,
+      }),
+    ).toEqual({
+      kind: 'download',
+      filename: 'paper.pdf',
+      importing: true,
+    });
+
+    // 6. null when nothing is active
+    expect(resolvePriorityBanner(baseInput)).toBeNull();
+  });
+
+  it('respects variant gating conditions (hostMode, sessionId, handoff provenance)', () => {
+    // remote_disconnected requires hostMode === 'remote' and active sessionId
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        hostMode: 'embedded',
+        remoteDisconnected: true,
+        pendingDownloadNotice: { filename: 'notes.pdf' },
+      }),
+    ).toEqual({ kind: 'download', filename: 'notes.pdf', importing: false });
+
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        hostMode: 'remote',
+        sessionId: null,
+        remoteDisconnected: true,
+      }),
+    ).toBeNull();
+
+    // handback ignores pendingHandoff lacking chatSessionId, toolCallId, and password_blocked reason
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        pendingHandoff: {
+          ...activeHandoff,
+          chatSessionId: null,
+          toolCallId: null,
+          reason: 'user_takeover',
+        },
+      }),
+    ).toBeNull();
+
+    // handback triggers for password_blocked even without chatSessionId/toolCallId
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        pendingHandoff: {
+          ...activeHandoff,
+          chatSessionId: null,
+          toolCallId: null,
+          reason: 'password_blocked',
+        },
+        takeoverReason: 'password_blocked',
+      }),
+    ).toEqual({
+      kind: 'handback',
+      takeoverReason: 'password_blocked',
+      busy: false,
+    });
+
+    // session_ended does not appear while sessionId is still active
+    expect(
+      resolvePriorityBanner({
+        ...baseInput,
+        sessionId: 'bs_1',
+        endedHandoffNotice: true,
+      }),
+    ).toBeNull();
   });
 });

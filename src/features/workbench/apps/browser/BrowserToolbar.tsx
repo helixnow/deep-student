@@ -1,6 +1,7 @@
 /**
- * BrowserToolbar — navigation buttons, IME-safe address bar, study/share actions,
- * overflow menu, and inline agent control indicator.
+ * BrowserToolbar — slot-composed toolbar container and flat-prop chrome
+ * subcomponents (navigation controls, IME-safe address bar, share-tab control,
+ * study capture triggers, overflow menu, and inline agent control indicator).
  */
 import React, { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -23,16 +24,9 @@ import {
 } from '@phosphor-icons/react';
 import { AppMenu, AppMenuContent, AppMenuItem, AppMenuTrigger } from '@/components/ui/app-menu';
 import { DsButton } from '@/components/ui/DsButton';
-import {
-  useBrowserSessionStore,
-  type BrowserControlMode,
-  type BrowserSharedTabInfo,
-  type BrowserSurfaceHostMode,
-} from '@/features/browser';
+import type { BrowserControlMode, BrowserSharedTabInfo } from '@/features/browser';
 import { cn } from '@/utils/cn';
-import { sourcePage } from './browserSource';
-import { RemoteExcerptMenu } from './RemoteExcerptMenu';
-import { IME_TRAILING_ENTER_GUARD_MS } from './RemoteScreencastViewport';
+import { IME_TRAILING_ENTER_GUARD_MS } from './browserChromeEvents';
 
 export type BrowserConnectionSecurity = 'secure' | 'insecure' | 'neutral';
 
@@ -51,7 +45,15 @@ export function browserConnectionSecurity(
   return 'neutral';
 }
 
-const NavControls: React.FC<{
+export interface BrowserToolbarProps {
+  children: React.ReactNode;
+}
+
+export const BrowserToolbar: React.FC<BrowserToolbarProps> = ({ children }) => (
+  <div className="wb-browser-toolbar">{children}</div>
+);
+
+export interface BrowserNavControlsProps {
   canGoBack: boolean;
   canGoForward: boolean;
   canReload: boolean;
@@ -60,7 +62,9 @@ const NavControls: React.FC<{
   onForward: () => void;
   onReload: () => void;
   onStop: () => void;
-}> = ({
+}
+
+export const BrowserNavControls: React.FC<BrowserNavControlsProps> = ({
   canGoBack,
   canGoForward,
   canReload,
@@ -123,7 +127,7 @@ const NavControls: React.FC<{
   );
 };
 
-const AddressBar: React.FC<{
+export interface BrowserAddressBarProps {
   draft: string;
   loading: boolean;
   disabled?: boolean;
@@ -131,7 +135,17 @@ const AddressBar: React.FC<{
   inputRef: React.RefObject<HTMLInputElement | null>;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
-}> = ({ draft, loading, disabled = false, security, inputRef, onDraftChange, onSubmit }) => {
+}
+
+export const BrowserAddressBar: React.FC<BrowserAddressBarProps> = ({
+  draft,
+  loading,
+  disabled = false,
+  security,
+  inputRef,
+  onDraftChange,
+  onSubmit,
+}) => {
   const { t } = useTranslation('workbench');
   const isComposingRef = useRef(false);
   const compositionEndAtRef = useRef(0);
@@ -178,7 +192,9 @@ const AddressBar: React.FC<{
         type="text"
         value={draft}
         disabled={disabled}
-        onChange={(e) => onDraftChange(e.target.value)}
+        onChange={(e) => {
+          if (!disabled) onDraftChange(e.target.value);
+        }}
         onCompositionStart={() => {
           isComposingRef.current = true;
         }}
@@ -218,10 +234,219 @@ const AddressBar: React.FC<{
   );
 };
 
-const ToolbarControlStatus: React.FC<{
+export interface BrowserToolbarActionsProps {
+  children: React.ReactNode;
+}
+
+export const BrowserToolbarActions: React.FC<BrowserToolbarActionsProps> = ({ children }) => (
+  <div className="wb-browser-toolbar-actions">{children}</div>
+);
+
+export interface BrowserShareTabButtonProps {
+  hasSession: boolean;
+  sharedTab: BrowserSharedTabInfo | null;
+  sharingBusy: boolean;
+  isWideToolbar: boolean;
+  onToggleShareTab: () => void;
+}
+
+export const BrowserShareTabButton: React.FC<BrowserShareTabButtonProps> = ({
+  hasSession,
+  sharedTab,
+  sharingBusy,
+  isWideToolbar,
+  onToggleShareTab,
+}) => {
+  const { t } = useTranslation('workbench');
+  const isUserSharedTab = sharedTab?.kind === 'user_tab';
+
+  return (
+    <DsButton
+      variant="ghost"
+      size="sm"
+      iconOnly={!isWideToolbar || !isUserSharedTab}
+      disabled={!hasSession || sharingBusy}
+      aria-pressed={isUserSharedTab}
+      className={cn(
+        isUserSharedTab && 'wb-browser-share-active',
+        isWideToolbar && isUserSharedTab && 'wb-browser-share-pill',
+      )}
+      onClick={onToggleShareTab}
+      aria-label={isUserSharedTab ? t('browser.stopSharingTab') : t('browser.shareCurrentTab')}
+      title={
+        isUserSharedTab && sharedTab
+          ? t('browser.sharedWithAssistant', { origin: sharedTab.origin })
+          : t('browser.shareCurrentTab')
+      }
+    >
+      {isUserSharedTab ? (
+        <LinkBreak size={16} weight="bold" aria-hidden />
+      ) : (
+        <ShareNetwork size={16} weight="bold" aria-hidden />
+      )}
+      {isWideToolbar && isUserSharedTab && sharedTab ? (
+        <span className="wb-browser-share-pill-text min-w-0 truncate">{sharedTab.origin}</span>
+      ) : null}
+    </DsButton>
+  );
+};
+
+export interface BrowserStudyActionButtonsProps {
+  hasSession: boolean;
+  loading: boolean;
+  savingPage: boolean;
+  capturingRegion: boolean;
+  isWideToolbar: boolean;
+  onSavePage: () => void;
+  onStartRegionPicker: () => void;
+}
+
+export const BrowserStudyActionButtons: React.FC<BrowserStudyActionButtonsProps> = ({
+  hasSession,
+  loading,
+  savingPage,
+  capturingRegion,
+  isWideToolbar,
+  onSavePage,
+  onStartRegionPicker,
+}) => {
+  const { t } = useTranslation('workbench');
+
+  return (
+    <>
+      <DsButton
+        variant="ghost"
+        size="sm"
+        iconOnly
+        disabled={!hasSession || loading || savingPage}
+        aria-busy={savingPage || undefined}
+        onClick={onSavePage}
+        aria-label={t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
+        title={t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
+      >
+        <BookmarkSimple size={16} weight="bold" aria-hidden />
+      </DsButton>
+      {isWideToolbar ? (
+        <DsButton
+          variant="ghost"
+          size="sm"
+          iconOnly
+          disabled={!hasSession || capturingRegion}
+          onClick={onStartRegionPicker}
+          aria-label={t('browser.regionPicker.trigger', { defaultValue: '框选提问' })}
+          title={t('browser.regionPicker.trigger', { defaultValue: '框选提问' })}
+        >
+          <Crosshair size={16} weight="bold" aria-hidden />
+        </DsButton>
+      ) : null}
+    </>
+  );
+};
+
+export interface BrowserMoreMenuProps {
+  hasSession: boolean;
+  loading: boolean;
+  isWideToolbar: boolean;
+  hasVisibleTabs: boolean;
+  capturingRegion: boolean;
+  extracting: boolean;
+  onReload: () => void;
+  onStartRegionPicker: () => void;
+  onExtractContent: () => void;
+  onNewTab: () => void;
+}
+
+export const BrowserMoreMenu: React.FC<BrowserMoreMenuProps> = ({
+  hasSession,
+  loading,
+  isWideToolbar,
+  hasVisibleTabs,
+  capturingRegion,
+  extracting,
+  onReload,
+  onStartRegionPicker,
+  onExtractContent,
+  onNewTab,
+}) => {
+  const { t } = useTranslation('workbench');
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+
+  return (
+    <AppMenu open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
+      <AppMenuTrigger asChild>
+        <DsButton
+          variant="ghost"
+          size="sm"
+          iconOnly
+          aria-label={t('browser.moreActions', { defaultValue: '更多浏览器操作' })}
+          title={t('browser.moreActions', { defaultValue: '更多浏览器操作' })}
+          data-testid="wb-browser-more-menu"
+        >
+          <DotsThree size={16} weight="bold" aria-hidden />
+        </DsButton>
+      </AppMenuTrigger>
+      <AppMenuContent align="end">
+        {!isWideToolbar && hasSession ? (
+          <>
+            <AppMenuItem
+              icon={<ArrowClockwise size={14} />}
+              disabled={loading}
+              onClick={() => {
+                setMoreMenuOpen(false);
+                onReload();
+              }}
+            >
+              {t('browser.reload')}
+            </AppMenuItem>
+            <AppMenuItem
+              icon={<Crosshair size={14} />}
+              disabled={capturingRegion}
+              onClick={() => {
+                setMoreMenuOpen(false);
+                onStartRegionPicker();
+              }}
+            >
+              {t('browser.regionPicker.trigger', { defaultValue: '框选提问' })}
+            </AppMenuItem>
+          </>
+        ) : null}
+        {hasSession ? (
+          <AppMenuItem
+            icon={<FileText size={14} />}
+            disabled={extracting || loading}
+            onClick={() => {
+              setMoreMenuOpen(false);
+              onExtractContent();
+            }}
+          >
+            {t('browser.copyMarkdown', { defaultValue: '复制网页正文' })}
+          </AppMenuItem>
+        ) : null}
+        {!hasVisibleTabs ? (
+          <AppMenuItem
+            icon={<Plus size={14} />}
+            onClick={() => {
+              setMoreMenuOpen(false);
+              onNewTab();
+            }}
+          >
+            {t('browser.newTab')}
+          </AppMenuItem>
+        ) : null}
+      </AppMenuContent>
+    </AppMenu>
+  );
+};
+
+export interface BrowserControlStatusProps {
   controlMode: BrowserControlMode;
   onTakeOver: () => void;
-}> = ({ controlMode, onTakeOver }) => {
+}
+
+export const BrowserControlStatus: React.FC<BrowserControlStatusProps> = ({
+  controlMode,
+  onTakeOver,
+}) => {
   const { t } = useTranslation('workbench');
   if (controlMode !== 'agent') {
     return (
@@ -240,232 +465,6 @@ const ToolbarControlStatus: React.FC<{
       <DsButton variant="ghost" size="sm" className="wb-browser-takeover" onClick={onTakeOver}>
         {t('browser.takeOver')}
       </DsButton>
-    </div>
-  );
-};
-
-export interface BrowserToolbarSessionSlice {
-  sessionId: string | null;
-  activeTabId: string | null;
-  currentUrl: string;
-  loading: boolean;
-  controlMode: BrowserControlMode;
-  sharedTab: BrowserSharedTabInfo | null;
-}
-
-export interface BrowserToolbarNavSlice {
-  canGoBack: boolean;
-  canGoForward: boolean;
-  onBack: () => void;
-  onForward: () => void;
-  onReload: () => void;
-  onStop: () => void;
-}
-
-export interface BrowserToolbarAddressSlice {
-  draft: string;
-  inputRef: React.RefObject<HTMLInputElement | null>;
-  onDraftChange: (value: string) => void;
-  onSubmit: (value: string) => void;
-}
-
-export interface BrowserToolbarActionsSlice {
-  sharingBusy: boolean;
-  savingPage: boolean;
-  capturingRegion: boolean;
-  extracting: boolean;
-  onToggleShareTab: () => void;
-  onSavePage: () => void;
-  onStartRegionPicker: () => void;
-  onExtractContent: () => void;
-  onNewTab: () => void;
-  onTakeOver: () => void;
-}
-
-export interface BrowserToolbarProps {
-  gatesDisabled: boolean;
-  isWideToolbar: boolean;
-  hasVisibleTabs: boolean;
-  hostMode: BrowserSurfaceHostMode | null;
-  session: BrowserToolbarSessionSlice;
-  nav: BrowserToolbarNavSlice;
-  address: BrowserToolbarAddressSlice;
-  actions: BrowserToolbarActionsSlice;
-}
-
-export const BrowserToolbar: React.FC<BrowserToolbarProps> = ({
-  gatesDisabled,
-  isWideToolbar,
-  hasVisibleTabs,
-  hostMode,
-  session,
-  nav,
-  address,
-  actions,
-}) => {
-  const { t } = useTranslation('workbench');
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const documentRevision = useBrowserSessionStore((s) => s.documentRevision);
-  const isUserSharedTab = session.sharedTab?.kind === 'user_tab';
-
-  return (
-    <div className="wb-browser-toolbar">
-      <NavControls
-        canGoBack={!gatesDisabled && nav.canGoBack}
-        canGoForward={!gatesDisabled && nav.canGoForward}
-        canReload={isWideToolbar && !gatesDisabled && Boolean(session.sessionId)}
-        loading={session.loading}
-        onBack={nav.onBack}
-        onForward={nav.onForward}
-        onReload={nav.onReload}
-        onStop={nav.onStop}
-      />
-      <AddressBar
-        draft={address.draft}
-        loading={session.loading}
-        disabled={gatesDisabled}
-        security={browserConnectionSecurity(session.currentUrl, Boolean(session.sessionId))}
-        inputRef={address.inputRef}
-        onDraftChange={gatesDisabled ? () => undefined : address.onDraftChange}
-        onSubmit={address.onSubmit}
-      />
-      <div className="wb-browser-toolbar-actions">
-        {!gatesDisabled ? (
-          <>
-            {hostMode === 'remote' &&
-              session.sessionId &&
-              session.controlMode === 'user' &&
-              !session.loading &&
-              Boolean(sourcePage(session.currentUrl)) && (
-                <RemoteExcerptMenu
-                  key={`${session.sessionId}:${session.activeTabId}:${session.currentUrl}:${documentRevision}`}
-                  sessionId={session.sessionId}
-                  pageUrl={session.currentUrl}
-                />
-              )}
-            <DsButton
-              variant="ghost"
-              size="sm"
-              iconOnly={!isWideToolbar || !isUserSharedTab}
-              disabled={!session.sessionId || actions.sharingBusy}
-              aria-pressed={isUserSharedTab}
-              className={cn(
-                isUserSharedTab && 'wb-browser-share-active',
-                isWideToolbar && isUserSharedTab && 'wb-browser-share-pill',
-              )}
-              onClick={actions.onToggleShareTab}
-              aria-label={
-                isUserSharedTab ? t('browser.stopSharingTab') : t('browser.shareCurrentTab')
-              }
-              title={
-                isUserSharedTab && session.sharedTab
-                  ? t('browser.sharedWithAssistant', { origin: session.sharedTab.origin })
-                  : t('browser.shareCurrentTab')
-              }
-            >
-              {isUserSharedTab ? (
-                <LinkBreak size={16} weight="bold" aria-hidden />
-              ) : (
-                <ShareNetwork size={16} weight="bold" aria-hidden />
-              )}
-              {isWideToolbar && isUserSharedTab && session.sharedTab ? (
-                <span className="wb-browser-share-pill-text min-w-0 truncate">
-                  {session.sharedTab.origin}
-                </span>
-              ) : null}
-            </DsButton>
-            <DsButton
-              variant="ghost"
-              size="sm"
-              iconOnly
-              disabled={!session.sessionId || session.loading || actions.savingPage}
-              aria-busy={actions.savingPage || undefined}
-              onClick={actions.onSavePage}
-              aria-label={t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
-              title={t('browser.saveToLearningSpace', { defaultValue: '存入学习空间' })}
-            >
-              <BookmarkSimple size={16} weight="bold" aria-hidden />
-            </DsButton>
-            {isWideToolbar ? (
-              <DsButton
-                variant="ghost"
-                size="sm"
-                iconOnly
-                disabled={!session.sessionId || actions.capturingRegion}
-                onClick={actions.onStartRegionPicker}
-                aria-label={t('browser.regionPicker.trigger', { defaultValue: '框选提问' })}
-                title={t('browser.regionPicker.trigger', { defaultValue: '框选提问' })}
-              >
-                <Crosshair size={16} weight="bold" aria-hidden />
-              </DsButton>
-            ) : null}
-            <AppMenu open={moreMenuOpen} onOpenChange={setMoreMenuOpen}>
-              <AppMenuTrigger asChild>
-                <DsButton
-                  variant="ghost"
-                  size="sm"
-                  iconOnly
-                  aria-label={t('browser.moreActions', { defaultValue: '更多浏览器操作' })}
-                  title={t('browser.moreActions', { defaultValue: '更多浏览器操作' })}
-                  data-testid="wb-browser-more-menu"
-                >
-                  <DotsThree size={16} weight="bold" aria-hidden />
-                </DsButton>
-              </AppMenuTrigger>
-              <AppMenuContent align="end">
-                {!isWideToolbar && session.sessionId ? (
-                  <>
-                    <AppMenuItem
-                      icon={<ArrowClockwise size={14} />}
-                      disabled={session.loading}
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        nav.onReload();
-                      }}
-                    >
-                      {t('browser.reload')}
-                    </AppMenuItem>
-                    <AppMenuItem
-                      icon={<Crosshair size={14} />}
-                      disabled={actions.capturingRegion}
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        actions.onStartRegionPicker();
-                      }}
-                    >
-                      {t('browser.regionPicker.trigger', { defaultValue: '框选提问' })}
-                    </AppMenuItem>
-                  </>
-                ) : null}
-                {session.sessionId ? (
-                  <AppMenuItem
-                    icon={<FileText size={14} />}
-                    disabled={actions.extracting || session.loading}
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      actions.onExtractContent();
-                    }}
-                  >
-                    {t('browser.copyMarkdown', { defaultValue: '复制网页正文' })}
-                  </AppMenuItem>
-                ) : null}
-                {!hasVisibleTabs ? (
-                  <AppMenuItem
-                    icon={<Plus size={14} />}
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      actions.onNewTab();
-                    }}
-                  >
-                    {t('browser.newTab')}
-                  </AppMenuItem>
-                ) : null}
-              </AppMenuContent>
-            </AppMenu>
-          </>
-        ) : null}
-        <ToolbarControlStatus controlMode={session.controlMode} onTakeOver={actions.onTakeOver} />
-      </div>
     </div>
   );
 };

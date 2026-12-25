@@ -1,23 +1,17 @@
 /**
- * RemoteScreencastViewport — remote CDP screencast canvas, input forwarding,
- * IME composition bridge, and gesture-verified remote session bridge hook.
+ * RemoteScreencastViewport — purely presentational remote CDP screencast canvas,
+ * pointer/wheel/keyboard input forwarding, and IME composition bridge.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Globe } from '@phosphor-icons/react';
-import { showGlobalNotification } from '@/components/UnifiedNotification';
-import { getErrorMessage } from '@/utils/errorUtils';
-import {
-  browserApi,
-  useBrowserSessionStore,
-  type BrowserControlMode,
-  type BrowserRemoteInputEvent,
-  type BrowserScreencastFrame,
-  type BrowserSurfaceHostMode,
+import type {
+  BrowserControlMode,
+  BrowserRemoteInputEvent,
+  BrowserScreencastFrame,
 } from '@/features/browser';
-import { nextSurfaceSequence } from './domSurfaceOcclusion';
+import { IME_TRAILING_ENTER_GUARD_MS } from './browserChromeEvents';
 
-export const IME_TRAILING_ENTER_GUARD_MS = 80;
 export const REMOTE_POINTER_MOVE_THROTTLE_MS = 60;
 
 export function pointerButtonName(button: number): 'left' | 'middle' | 'right' {
@@ -469,134 +463,3 @@ export const RemoteScreencastViewport: React.FC<RemoteScreencastViewportProps> =
     </div>
   );
 };
-
-export interface RemoteScreencastBridgeOptions {
-  session: {
-    sessionId: string | null;
-    activeTabId: string | null;
-    currentUrl: string;
-    sendRemoteInput: (event: BrowserRemoteInputEvent) => Promise<void>;
-    reconnectRemote: () => Promise<void>;
-  };
-  hostMode: BrowserSurfaceHostMode | null;
-  documentRevision: number;
-  pageGenerationRef: React.MutableRefObject<number>;
-}
-
-export function useRemoteScreencastBridge({
-  session,
-  hostMode,
-  documentRevision,
-  pageGenerationRef,
-}: RemoteScreencastBridgeOptions) {
-  const { t } = useTranslation('workbench');
-  const [reconnectingRemote, setReconnectingRemote] = useState(false);
-
-  // The host verifies a press before dispatch. Keep drag moves and release
-  // behind that check, discard rejected gestures and never replay on a new tab.
-  const pointerSequenceRef = useRef<{
-    pending: Promise<boolean>;
-    isCurrent: () => boolean;
-  } | null>(null);
-
-  const handleRemoteInput = useCallback(
-    (event: BrowserRemoteInputEvent) => {
-      if (event.type === 'mousePressed') {
-        const { sessionId, activeTabId, currentUrl } = session;
-        const generation = pageGenerationRef.current;
-        pointerSequenceRef.current = {
-          pending: session.sendRemoteInput(event).then(
-            () => true,
-            () => false,
-          ),
-          isCurrent: () => {
-            const live = useBrowserSessionStore.getState();
-            return (
-              generation === pageGenerationRef.current &&
-              live.sessionId === sessionId &&
-              live.activeTabId === activeTabId &&
-              live.currentUrl === currentUrl &&
-              live.documentRevision === documentRevision
-            );
-          },
-        };
-        return;
-      }
-      const gesture = pointerSequenceRef.current;
-      if (gesture && (event.type === 'mouseMoved' || event.type === 'mouseReleased')) {
-        gesture.pending = gesture.pending.then(async (allowed) => {
-          if (!allowed || !gesture.isCurrent()) return false;
-          return session.sendRemoteInput(event).then(
-            () => true,
-            () => false,
-          );
-        });
-        if (event.type === 'mouseReleased') pointerSequenceRef.current = null;
-        return;
-      }
-      void session.sendRemoteInput(event).catch(() => undefined);
-    },
-    [documentRevision, pageGenerationRef, session],
-  );
-
-  const handleRemoteFrameAck = useCallback(
-    (frame: BrowserScreencastFrame) => {
-      if (!session.sessionId) return;
-      void browserApi.ackScreencastFrame(
-        session.sessionId,
-        frame.timestamp,
-        frame.sessionId,
-        frame.frameSeq,
-      );
-    },
-    [session.sessionId],
-  );
-
-  const handleRemoteViewportResize = useCallback(
-    (width: number, height: number) => {
-      if (!session.sessionId || hostMode !== 'remote') return;
-      void browserApi
-        .setSurfaceBounds(
-          session.sessionId,
-          {
-            x: 0,
-            y: 0,
-            width,
-            height,
-            viewportWidth: width,
-            viewportHeight: height,
-          },
-          nextSurfaceSequence(),
-        )
-        .catch(() => undefined);
-    },
-    [hostMode, session.sessionId],
-  );
-
-  const handleReconnectRemote = useCallback(() => {
-    if (reconnectingRemote || !session.sessionId) return;
-    setReconnectingRemote(true);
-    void session
-      .reconnectRemote()
-      .then(() => {
-        showGlobalNotification(
-          'success',
-          t('browser.remoteReconnected', { defaultValue: '已重新连接远程浏览器' }),
-        );
-      })
-      .catch((err: unknown) => {
-        showGlobalNotification('error', getErrorMessage(err));
-      })
-      .finally(() => {
-        setReconnectingRemote(false);
-      });
-  }, [reconnectingRemote, session, t]);
-
-  return {
-    reconnectingRemote,
-    handleRemoteInput,
-    handleRemoteFrameAck,
-    handleRemoteViewportResize,
-    handleReconnectRemote,
-  };
-}
