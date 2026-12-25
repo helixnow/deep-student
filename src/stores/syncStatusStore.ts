@@ -10,6 +10,7 @@
  */
 import { create } from 'zustand';
 import { generateId } from '@/utils/common';
+import { addTypedEventListener } from '@/events/registry';
 import { notifyLearningSync } from '@/events/learningSync';
 import { useSystemStatusStore } from './systemStatusStore';
 import {
@@ -169,7 +170,13 @@ export function __resetSyncStrategyHydrationForTests(): void {
   unsavedReview = null;
   mergeStrategyHydrated = false;
   mergeStrategyHydratePromise = null;
-  useGlobalSyncStore.setState({ setSyncStrategy: selectionForView(undefined) });
+  const failedStrategy = readStrategyReview();
+  useGlobalSyncStore.setState({
+    setSyncStrategy: selectionForView(undefined),
+    failedStrategy,
+    strategySave: failedStrategy ? 'failed' : null,
+    strategyReviewCheck: null,
+  });
 }
 
 function readPersistedUnresolvedConflictCount(): number {
@@ -416,7 +423,10 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
         while (mergeStrategyWrite) await mergeStrategyWrite;
         if (get().setSyncStrategy === view && review === confirmedReview) {
           const stable = readPersistedMergeStrategy() === beforeRead;
-          if (!checkConfirmedReview(stable ? snapshot : undefined) || !stable) return get().syncStrategy;
+          const hostReadFailed = stable && snapshot === undefined;
+          if (!checkConfirmedReview(stable ? snapshot : undefined, hostReadFailed) || !stable) {
+            return get().syncStrategy;
+          }
           if (snapshot === undefined) {
             set({ setSyncStrategy: selectionForView(undefined) });
           } else {
@@ -433,16 +443,30 @@ export const useGlobalSyncStore = create<GlobalSyncState>((set, get) => ({
   },
 }));
 
-function checkConfirmedReview(snapshot: StrategySnapshot | undefined): boolean {
+function checkConfirmedReview(
+  snapshot: StrategySnapshot | undefined,
+  hostReadFailed: boolean,
+): boolean {
   const review = confirmedReview;
   if (!review || (snapshot !== undefined && sameStrategySnapshot(review.snapshot, snapshot))) return true;
   confirmedReview = null;
   const state = useGlobalSyncStore.getState();
   const signal = state.cancelTarget?.preflight?.signal;
   if (signal) invalidatedPreflights.add(signal);
-  // Reinstate only in this page. A newer shared failure takes precedence.
   const newer = readStrategyReview();
-  if (!newer) unsavedReview = { requested: review.requested, previous: null };
+  if (!newer) {
+    const currentMirror = readPersistedMergeStrategy();
+    const expectedMirror = review.snapshot?.value ?? 'keep_latest';
+    if (hostReadFailed && snapshot === undefined && currentMirror === expectedMirror) {
+      // Verification truly failed to read the host while no peer updated the strategy mirror;
+      // persist the review barrier so peers and cold restarts also block auto-sync until checked again.
+      writeStrategyReview(review.requested);
+    } else {
+      // Reinstate only in this page. Another window saved a newer confirmed strategy
+      // or updated the strategy mirror concurrently.
+      unsavedReview = { requested: review.requested, previous: null };
+    }
+  }
   mergeStrategyHydrated = snapshot !== undefined;
   useGlobalSyncStore.setState({
     syncStrategy: snapshot === undefined ? state.syncStrategy : snapshot?.value ?? 'keep_latest',
@@ -619,8 +643,10 @@ export async function submitWithSyncStrategy<T>(
       // Reuse this check for the revision too, including a change back to the same value.
       const snapshot = await wait(readStrategySnapshot().catch(() => undefined));
       signal.throwIfAborted();
+      const stable = readPersistedMergeStrategy() === mirror;
+      const hostReadFailed = stable && snapshot === undefined;
       if (mergeStrategyWrite || review !== confirmedReview ||
-          !checkConfirmedReview(readPersistedMergeStrategy() === mirror ? snapshot : undefined) ||
+          !checkConfirmedReview(stable ? snapshot : undefined, hostReadFailed) ||
           (review.snapshot?.value ?? 'keep_latest') !== strategy) throw changed;
     } else {
       const stored = await wait(invoke<string | null>('get_setting', { key: SYNC_MERGE_STRATEGY_SETTING_KEY }));
@@ -1020,6 +1046,9 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
   const shouldSkip = () => {
     const current = useAutoSyncStore.getState();
     const global = useGlobalSyncStore.getState();
+    if (hasBlockingRevocationBarrier()) {
+      return true;
+    }
     return global.hasUnsavedCloudDraft || global.refreshStrategyReview()
       || (auto.enabled && (revision !== autoSyncRevision
         || current.enabledForDevice !== auto.enabledForDevice || !reconcileAutoSyncBinding()));
@@ -1040,6 +1069,9 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
       const device = isAutoSyncDevice(auto.enabledForDevice)
         ? await preflight.wait(cloudApi.getDeviceId().catch(() => null)) : null;
       if (shouldSkip()) return false;
+      if (hasBlockingRevocationBarrier()) {
+        return false;
+      }
       if (!device || device !== auto.enabledForDevice) {
         pauseAutoSyncAfterRestore();
         return false;
@@ -1118,6 +1150,15 @@ export async function performAutoSyncOnce(): Promise<AutoSyncOutcome> {
   }
 }
 
+export type AutoSyncRevocationReason = 'revoke' | 'restore';
+
+export interface AutoSyncRevocationBarrier {
+  reason: AutoSyncRevocationReason;
+  deviceId: string;
+  createdAtMs: number;
+  id?: string;
+}
+
 interface AutoSyncState {
   /** 自动同步开关（默认关闭；持久化） */
   enabled: boolean;
@@ -1132,8 +1173,16 @@ interface AutoSyncState {
   lastRunAtMs: number | null;
   /** 连续失败次数（运行时状态，不持久化） */
   consecutiveFailures: number;
+  /** Durable pending-revocation / unconfirmed-restore barrier blocking dispatch. */
+  revocationBarrier: AutoSyncRevocationBarrier | null;
+  /** True while a revocation or restore pause has not yet been durably persisted/cleared. */
+  revocationPending: boolean;
   setEnabled: (enabled: boolean) => void;
   setIntervalPreset: (preset: AutoSyncIntervalPreset) => void;
+  /** Re-read durable revocation barrier and binding state from localStorage. */
+  refreshRevocationBarrier: () => boolean;
+  /** Retry persisting a pending revocation and clear the durable barrier once confirmed. */
+  retryPendingRevocation: () => boolean;
 }
 
 /** persist 切片：v1 只有 enabled；缺字段必须补默认值，禁止把 Partial 当完整快照。 */
@@ -1181,10 +1230,220 @@ function migrateAutoSyncPersisted(persisted: unknown): AutoSyncPersisted {
   };
 }
 
-const AUTO_SYNC_STORAGE_KEY = 'dstu-auto-sync';
+export const AUTO_SYNC_STORAGE_KEY = 'dstu-auto-sync';
+export const AUTO_SYNC_REVOCATION_BARRIER_KEY = 'ds.sync.autoSyncRevocationBarrier.v1';
+
+const REVOCATION_BARRIER_CODES: Record<AutoSyncRevocationReason, string> = {
+  revoke: 'r',
+  restore: 'p',
+};
+
 let hasAutoSyncSnapshot = false;
 let applyingAutoSyncSnapshot = false;
 let pendingOptIn: { snapshot?: string } | undefined;
+type AutoSyncPersistResult = 'ok' | 'removed' | 'failed' | 'skipped';
+let lastAutoSyncPersistResult: AutoSyncPersistResult = 'skipped';
+const getLastAutoSyncPersistResult = (): AutoSyncPersistResult => lastAutoSyncPersistResult;
+let unsavedRevocationBarrier: {
+  barrier: AutoSyncRevocationBarrier;
+  previousRaw: string | null | undefined;
+} | null = null;
+
+function sameRevocationBarrier(
+  a: AutoSyncRevocationBarrier | null,
+  b: AutoSyncRevocationBarrier | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.reason === b.reason
+    && a.deviceId === b.deviceId
+    && a.createdAtMs === b.createdAtMs
+    && a.id === b.id
+  );
+}
+
+function resolveBarrierDeviceId(
+  candidates: ReadonlyArray<string | undefined | null>,
+): string {
+  let resolved: string | null = null;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    if (trimmed === '*') return '*';
+    if (resolved === null) {
+      resolved = trimmed;
+    } else if (resolved !== trimmed) {
+      return '*';
+    }
+  }
+  return resolved ?? '*';
+}
+
+function sharedRevocationBarrierRaw(): string | null | undefined {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return undefined;
+    return window.localStorage.getItem(AUTO_SYNC_REVOCATION_BARRIER_KEY);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseRevocationBarrier(raw: string | null | undefined): AutoSyncRevocationBarrier | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (raw === REVOCATION_BARRIER_CODES.revoke) {
+    return { reason: 'revoke', deviceId: '*', createdAtMs: 0 };
+  }
+  if (raw === REVOCATION_BARRIER_CODES.restore) {
+    return { reason: 'restore', deviceId: '*', createdAtMs: 0 };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      isRecord(parsed)
+      && (parsed.reason === 'revoke' || parsed.reason === 'restore')
+      && typeof parsed.deviceId === 'string'
+      && parsed.deviceId.trim().length > 0
+    ) {
+      const id = typeof parsed.id === 'string' && parsed.id.trim().length > 0
+        ? parsed.id.trim()
+        : undefined;
+      return {
+        reason: parsed.reason,
+        deviceId: parsed.deviceId.trim(),
+        createdAtMs: typeof parsed.createdAtMs === 'number' && Number.isFinite(parsed.createdAtMs)
+          ? parsed.createdAtMs
+          : 0,
+        ...(id ? { id } : {}),
+      };
+    }
+  } catch {
+    // Corrupted barrier marker must fail closed instead of re-enabling auto-sync.
+  }
+  return { reason: 'revoke', deviceId: '*', createdAtMs: 0 };
+}
+
+function readAutoSyncRevocationBarrier(
+  fallback: AutoSyncRevocationBarrier | null = null,
+): AutoSyncRevocationBarrier | null {
+  const sharedRaw = sharedRevocationBarrierRaw();
+  const shared = parseRevocationBarrier(sharedRaw);
+  if (unsavedRevocationBarrier) {
+    if (
+      sharedRaw === undefined
+      || sharedRaw === unsavedRevocationBarrier.previousRaw
+      || (sharedRaw === null && unsavedRevocationBarrier.previousRaw === undefined)
+    ) {
+      return unsavedRevocationBarrier.barrier;
+    }
+    // Another window updated the durable barrier while this page was open.
+    unsavedRevocationBarrier = null;
+  }
+  return shared === undefined ? fallback : shared;
+}
+
+function writeAutoSyncRevocationBarrier(barrier: AutoSyncRevocationBarrier | null): boolean {
+  if (!barrier) {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) {
+        unsavedRevocationBarrier = null;
+        return true;
+      }
+      window.localStorage.removeItem(AUTO_SYNC_REVOCATION_BARRIER_KEY);
+      unsavedRevocationBarrier = null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  const publish = (value: string): boolean => {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return false;
+      window.localStorage.setItem(AUTO_SYNC_REVOCATION_BARRIER_KEY, value);
+      unsavedRevocationBarrier = null;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const serialized = JSON.stringify(barrier);
+  if (publish(serialized)) return true;
+
+  // Under quota pressure, reclaim the stale binding first so the barrier can persist.
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(AUTO_SYNC_STORAGE_KEY);
+    }
+  } catch {
+    // Best effort: fall through to compact marker and in-memory fallback.
+  }
+  if (publish(serialized)) return true;
+  if (publish(REVOCATION_BARRIER_CODES[barrier.reason])) return true;
+  unsavedRevocationBarrier = { barrier, previousRaw: sharedRevocationBarrierRaw() };
+  return false;
+}
+
+function isRevocationBarrierActive(barrier: AutoSyncRevocationBarrier | null): boolean {
+  return barrier !== null;
+}
+
+function readPersistedAutoSyncState(): {
+  readable: boolean;
+  enabled: boolean;
+  enabledForDevice?: string;
+} {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return { readable: false, enabled: false };
+    }
+    const raw = window.localStorage.getItem(AUTO_SYNC_STORAGE_KEY);
+    if (raw === null) return { readable: true, enabled: false };
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || !Object.prototype.hasOwnProperty.call(parsed, 'state')) {
+      return { readable: true, enabled: false };
+    }
+    const migrated = migrateAutoSyncPersisted(parsed.state);
+    return {
+      readable: true,
+      enabled: migrated.enabled,
+      enabledForDevice: migrated.enabledForDevice,
+    };
+  } catch {
+    return { readable: false, enabled: false };
+  }
+}
+
+function syncRevocationBarrierState(barrier: AutoSyncRevocationBarrier | null): void {
+  const current = useAutoSyncStore.getState();
+  const pending = barrier !== null;
+  if (sameRevocationBarrier(barrier, current.revocationBarrier) && pending === current.revocationPending) {
+    return;
+  }
+  applyingAutoSyncSnapshot = true;
+  try {
+    useAutoSyncStore.setState({ revocationBarrier: barrier, revocationPending: pending });
+  } finally {
+    applyingAutoSyncSnapshot = false;
+  }
+}
+
+function hasBlockingRevocationBarrier(): boolean {
+  const current = useAutoSyncStore.getState();
+  const barrier = readAutoSyncRevocationBarrier(current.revocationBarrier);
+  if (isRevocationBarrierActive(barrier)) {
+    reconcileAutoSyncBinding();
+    return true;
+  }
+  syncRevocationBarrierState(null);
+  return false;
+}
+
+/** Read the currently active durable revocation/restore barrier (if any). */
+export function getAutoSyncRevocationBarrier(): AutoSyncRevocationBarrier | null {
+  return readAutoSyncRevocationBarrier(useAutoSyncStore.getState().revocationBarrier);
+}
 
 function stillOwnsOptIn(snapshot?: string): boolean {
   try {
@@ -1214,11 +1473,13 @@ function createAutoSyncPersistStorage(): PersistStorage<AutoSyncPersisted> | und
     return undefined;
   }
 
-  const discard = (name: string) => {
+  const discard = (name: string): boolean => {
     try {
       storage.removeItem(name);
+      return true;
     } catch {
-      // Best effort: an unavailable storage backend is equivalent to no state.
+      // Best effort: caller verifies persistence and retains the barrier on failure.
+      return false;
     }
   };
 
@@ -1230,10 +1491,15 @@ function createAutoSyncPersistStorage(): PersistStorage<AutoSyncPersisted> | und
       const raw = JSON.stringify(pendingOptIn ? { ...value, pendingOptIn: generateId() } : value);
       try {
         storage.setItem(name, raw);
+        lastAutoSyncPersistResult = 'ok';
       } catch {
         // Revocation must also reach peers when quota prevents replacing an
         // enabled record. A missing binding invalidates pending and future runs.
-        if (!value.state.enabled && !pendingOptIn) discard(name);
+        if (!value.state.enabled && !pendingOptIn) {
+          lastAutoSyncPersistResult = discard(name) ? 'removed' : 'failed';
+        } else {
+          lastAutoSyncPersistResult = 'failed';
+        }
         return;
       }
       if (pendingOptIn) pendingOptIn.snapshot = raw;
@@ -1241,6 +1507,9 @@ function createAutoSyncPersistStorage(): PersistStorage<AutoSyncPersisted> | und
       hasAutoSyncSnapshot ||= storage.getItem(name) !== null;
     } catch {
       // Persistence is best effort; runtime auto-sync state remains usable.
+      if (lastAutoSyncPersistResult === 'skipped') {
+        lastAutoSyncPersistResult = 'failed';
+      }
     }
   };
 
@@ -1274,9 +1543,171 @@ function createAutoSyncPersistStorage(): PersistStorage<AutoSyncPersisted> | und
       }
     },
     setItem: save,
-    removeItem: discard,
+    removeItem: (name) => {
+      discard(name);
+    },
   };
 }
+
+function revokeAutoSync(
+  reason: AutoSyncRevocationReason,
+  options?: { clearHistory?: boolean; deviceId?: string },
+): boolean {
+  if (applyingAutoSyncSnapshot) {
+    autoSyncRevision += 1;
+    useAutoSyncStore.setState({
+      enabled: false,
+      enabledForDevice: undefined,
+      ...(options?.clearHistory
+        ? { lastOutcome: null, lastRunAtMs: null, consecutiveFailures: 0 }
+        : {}),
+    });
+    stopAutoSync();
+    if (options?.clearHistory) schedulerSingleton = null;
+    return true;
+  }
+
+  autoSyncRevision += 1;
+  stopAutoSync();
+
+  const beforeState = useAutoSyncStore.getState();
+  const beforePersisted = readPersistedAutoSyncState();
+  const existingBarrier = readAutoSyncRevocationBarrier(beforeState.revocationBarrier);
+  const effectiveReason: AutoSyncRevocationReason =
+    existingBarrier?.reason === 'restore' ? 'restore' : reason;
+  const clearHistory = Boolean(options?.clearHistory) || effectiveReason === 'restore';
+  if (clearHistory) schedulerSingleton = null;
+
+  const hadAuthorization =
+    beforeState.enabled
+    || beforePersisted.enabled
+    || (!beforePersisted.readable && hasAutoSyncSnapshot)
+    || existingBarrier !== null;
+  const deviceId =
+    effectiveReason === 'restore' || !beforePersisted.readable
+      ? '*'
+      : resolveBarrierDeviceId([
+          options?.deviceId,
+          beforeState.enabledForDevice,
+          beforePersisted.enabledForDevice,
+          existingBarrier?.deviceId,
+        ]);
+  const needsBarrier = hadAuthorization || effectiveReason === 'restore';
+  const barrier: AutoSyncRevocationBarrier = {
+    reason: effectiveReason,
+    deviceId,
+    createdAtMs: Date.now(),
+    id: generateId(),
+  };
+
+  // Persist the durable barrier BEFORE attempting to overwrite/clear the binding so
+  // a transient failure, peer window, or cold restart before retry can never dispatch.
+  if (needsBarrier) {
+    writeAutoSyncRevocationBarrier(barrier);
+  }
+
+  lastAutoSyncPersistResult = 'skipped';
+  useAutoSyncStore.setState({
+    enabled: false,
+    enabledForDevice: undefined,
+    ...(clearHistory
+      ? { lastOutcome: null, lastRunAtMs: null, consecutiveFailures: 0 }
+      : {}),
+  });
+  stopAutoSync();
+
+  const afterPersisted = readPersistedAutoSyncState();
+  const persistResult = getLastAutoSyncPersistResult();
+  const staleStillPersisted = afterPersisted.readable && afterPersisted.enabled;
+  const persistConfirmed =
+    !staleStillPersisted && (
+      persistResult === 'ok'
+      || (afterPersisted.readable && !afterPersisted.enabled && persistResult !== 'failed')
+    );
+
+  if (persistConfirmed) {
+    const barrierCleared = !needsBarrier || writeAutoSyncRevocationBarrier(null);
+    if (barrierCleared) {
+      applyingAutoSyncSnapshot = true;
+      try {
+        useAutoSyncStore.setState({ revocationBarrier: null, revocationPending: false });
+      } finally {
+        applyingAutoSyncSnapshot = false;
+      }
+      return true;
+    }
+  }
+
+  let retainedBarrier = readAutoSyncRevocationBarrier();
+  if (!retainedBarrier) {
+    writeAutoSyncRevocationBarrier(barrier);
+    retainedBarrier = readAutoSyncRevocationBarrier(barrier) ?? barrier;
+  }
+  applyingAutoSyncSnapshot = true;
+  try {
+    useAutoSyncStore.setState({ revocationBarrier: retainedBarrier, revocationPending: true });
+  } finally {
+    applyingAutoSyncSnapshot = false;
+  }
+  return false;
+}
+
+/**
+ * Persist a durable pending-revocation / unconfirmed-restore barrier immediately
+ * without clearing it until `completePendingAutoSyncRevocation()` succeeds or the
+ * user explicitly re-authorizes auto-sync via `setEnabled(true)`.
+ */
+export function beginPendingAutoSyncRevocation(
+  reason: AutoSyncRevocationReason = 'revoke',
+  deviceId?: string,
+): AutoSyncRevocationBarrier {
+  autoSyncRevision += 1;
+  stopAutoSync();
+  schedulerSingleton = null;
+
+  const current = useAutoSyncStore.getState();
+  const persisted = readPersistedAutoSyncState();
+  const existingBarrier = readAutoSyncRevocationBarrier(current.revocationBarrier);
+  const effectiveReason: AutoSyncRevocationReason =
+    existingBarrier?.reason === 'restore' ? 'restore' : reason;
+  const resolvedDevice =
+    effectiveReason === 'restore' || !persisted.readable
+      ? '*'
+      : resolveBarrierDeviceId([
+          deviceId,
+          current.enabledForDevice,
+          persisted.enabledForDevice,
+          existingBarrier?.deviceId,
+        ]);
+  const barrier: AutoSyncRevocationBarrier = {
+    reason: effectiveReason,
+    deviceId: resolvedDevice,
+    createdAtMs: Date.now(),
+    id: generateId(),
+  };
+  writeAutoSyncRevocationBarrier(barrier);
+
+  applyingAutoSyncSnapshot = true;
+  try {
+    useAutoSyncStore.setState({
+      enabled: false,
+      enabledForDevice: undefined,
+      revocationBarrier: barrier,
+      revocationPending: true,
+      consecutiveFailures: 0,
+    });
+  } finally {
+    applyingAutoSyncSnapshot = false;
+  }
+  return barrier;
+}
+
+/** Retry persisting a pending auto-sync revocation and clear the barrier if confirmed. */
+export function completePendingAutoSyncRevocation(): boolean {
+  return useAutoSyncStore.getState().retryPendingRevocation();
+}
+
+const initialRevocationBarrier = readAutoSyncRevocationBarrier();
 
 export const useAutoSyncStore = create<AutoSyncState>()(
   persist<AutoSyncState, [], [], AutoSyncPersisted>(
@@ -1286,17 +1717,26 @@ export const useAutoSyncStore = create<AutoSyncState>()(
       lastOutcome: null,
       lastRunAtMs: null,
       consecutiveFailures: 0,
+      revocationBarrier: initialRevocationBarrier,
+      revocationPending: initialRevocationBarrier !== null,
       setEnabled: (enabled) => {
-        if (enabled && get().enabled && isAutoSyncDevice(get().enabledForDevice)) {
+        if (!enabled) {
+          revokeAutoSync('revoke');
+          return;
+        }
+        if (
+          get().enabled
+          && isAutoSyncDevice(get().enabledForDevice)
+          && !(sharedRevocationBarrierRaw() === undefined && hasAutoSyncSnapshot)
+          && !hasBlockingRevocationBarrier()
+          && reconcileAutoSyncBinding()
+        ) {
           getAutoSyncScheduler().start();
           return;
         }
         const revision = ++autoSyncRevision;
-        if (!enabled) {
-          set({ enabled: false, enabledForDevice: undefined });
-          stopAutoSync();
-          return;
-        }
+        const barrierBeforeOptInRaw = sharedRevocationBarrierRaw();
+        const barrierBeforeOptIn = readAutoSyncRevocationBarrier(get().revocationBarrier);
         // Tag only this disabled write. A later disable can otherwise be byte-for-byte
         // identical, even if another tab enabled and then revoked consent in between.
         const request: { snapshot?: string } = {};
@@ -1311,7 +1751,29 @@ export const useAutoSyncStore = create<AutoSyncState>()(
           .catch(() => null)
           .then(device => {
             if (revision !== autoSyncRevision || !isAutoSyncDevice(device) || !stillOwnsOptIn(request.snapshot)) return;
-            set({ enabled: true, enabledForDevice: device });
+            const currentBarrierRaw = sharedRevocationBarrierRaw();
+            const barrierUnavailable = currentBarrierRaw === undefined
+              && (hasAutoSyncSnapshot || barrierBeforeOptInRaw !== undefined);
+            const activeBarrier = readAutoSyncRevocationBarrier(get().revocationBarrier);
+            const barrierChanged = currentBarrierRaw !== barrierBeforeOptInRaw
+              || !sameRevocationBarrier(activeBarrier, barrierBeforeOptIn);
+            if (barrierUnavailable || barrierChanged) {
+              // Fail closed if barrier reads became unavailable or a peer published/changed
+              // a barrier while opt-in was in flight; never clear a peer's barrier.
+              reconcileAutoSyncBinding();
+              return;
+            }
+            if (activeBarrier !== null && !writeAutoSyncRevocationBarrier(null)) {
+              // Fail closed if the durable revocation barrier could not be cleared.
+              reconcileAutoSyncBinding();
+              return;
+            }
+            set({
+              enabled: true,
+              enabledForDevice: device,
+              revocationBarrier: null,
+              revocationPending: false,
+            });
             getAutoSyncScheduler().start();
           });
       },
@@ -1321,6 +1783,24 @@ export const useAutoSyncStore = create<AutoSyncState>()(
         set({ intervalPreset: preset });
         // 已排程的下一轮立刻按新档位重排（未开启/执行中为 no-op）
         getAutoSyncScheduler().reschedule();
+      },
+      refreshRevocationBarrier: () => {
+        const current = get();
+        const barrier = readAutoSyncRevocationBarrier(current.revocationBarrier);
+        if (isRevocationBarrierActive(barrier)) {
+          reconcileAutoSyncBinding();
+          return true;
+        }
+        syncRevocationBarrierState(null);
+        return false;
+      },
+      retryPendingRevocation: () => {
+        const current = get();
+        const barrier = readAutoSyncRevocationBarrier(current.revocationBarrier);
+        return revokeAutoSync(barrier?.reason ?? 'revoke', {
+          clearHistory: barrier?.reason === 'restore',
+          deviceId: barrier?.deviceId,
+        });
       },
     }),
     {
@@ -1337,7 +1817,17 @@ export const useAutoSyncStore = create<AutoSyncState>()(
       migrate: migrateAutoSyncPersisted,
       merge: (persistedState, currentState) => {
         autoSyncRevision += 1;
-        return { ...currentState, ...migrateAutoSyncPersisted(persistedState) };
+        const migrated = migrateAutoSyncPersisted(persistedState);
+        const barrier = readAutoSyncRevocationBarrier(currentState.revocationBarrier);
+        const blocked = isRevocationBarrierActive(barrier);
+        return {
+          ...currentState,
+          ...migrated,
+          enabled: blocked ? false : migrated.enabled,
+          enabledForDevice: blocked ? undefined : migrated.enabledForDevice,
+          revocationBarrier: barrier,
+          revocationPending: blocked,
+        };
       },
     },
   ),
@@ -1352,7 +1842,48 @@ function stopAutoSync(): void {
 }
 
 function reconcileAutoSyncBinding(): boolean {
-  const { enabled, enabledForDevice } = useAutoSyncStore.getState();
+  const { enabled, enabledForDevice, revocationBarrier, revocationPending } = useAutoSyncStore.getState();
+  const sharedBarrierRaw = sharedRevocationBarrierRaw();
+  const barrier = readAutoSyncRevocationBarrier(revocationBarrier);
+  if (isRevocationBarrierActive(barrier)) {
+    if (enabled || !sameRevocationBarrier(barrier, revocationBarrier) || !revocationPending) {
+      autoSyncRevision += 1;
+      stopAutoSync();
+      schedulerSingleton = null;
+      applyingAutoSyncSnapshot = true;
+      try {
+        useAutoSyncStore.setState({
+          enabled: false,
+          enabledForDevice: undefined,
+          revocationBarrier: barrier,
+          revocationPending: true,
+          consecutiveFailures: 0,
+        });
+      } finally {
+        applyingAutoSyncSnapshot = false;
+      }
+    }
+    return false;
+  }
+  if (sharedBarrierRaw === undefined && hasAutoSyncSnapshot) {
+    if (enabled) {
+      autoSyncRevision += 1;
+      stopAutoSync();
+      schedulerSingleton = null;
+      applyingAutoSyncSnapshot = true;
+      try {
+        useAutoSyncStore.setState({
+          enabled: false,
+          enabledForDevice: undefined,
+          consecutiveFailures: 0,
+        });
+      } finally {
+        applyingAutoSyncSnapshot = false;
+      }
+    }
+    return false;
+  }
+  syncRevocationBarrierState(null);
   if (!enabled) return false;
 
   let state: unknown;
@@ -1384,11 +1915,48 @@ function reconcileAutoSyncBinding(): boolean {
   return false;
 }
 
+function syncConsentFromStorageEvent(key: string | null | undefined): void {
+  const touchesAutoSync =
+    key === undefined
+    || key === null
+    || key === AUTO_SYNC_REVOCATION_BARRIER_KEY
+    || key === AUTO_SYNC_STORAGE_KEY;
+  if (touchesAutoSync) {
+    const state = useAutoSyncStore.getState();
+    const barrier = readAutoSyncRevocationBarrier(state.revocationBarrier);
+    if (isRevocationBarrierActive(barrier) || state.enabled) {
+      reconcileAutoSyncBinding();
+    } else {
+      syncRevocationBarrierState(null);
+    }
+  }
+
+  const touchesStrategy =
+    key === undefined
+    || key === null
+    || key === SYNC_STRATEGY_REVIEW_KEY;
+  if (touchesStrategy) {
+    const blocked = useGlobalSyncStore.getState().refreshStrategyReview();
+    if (blocked) {
+      const { source, cancelTarget } = useGlobalSyncStore.getState();
+      if (source === 'auto-sync') cancelTarget?.preflight?.abort();
+    }
+  }
+}
+
+addTypedEventListener<unknown>('storage', (_detail, event) => {
+  const rawKey: unknown = 'key' in event ? event.key : undefined;
+  const key: string | null | undefined = typeof rawKey === 'string'
+    ? rawKey
+    : rawKey === null
+      ? null
+      : undefined;
+  syncConsentFromStorageEvent(key);
+});
+
 /** Called only once the restore has succeeded and a restart is required. */
 export function pauseAutoSyncAfterRestore(): void {
-  useAutoSyncStore.getState().setEnabled(false);
-  schedulerSingleton = null; // Backoff belongs to the old device as well.
-  useAutoSyncStore.setState({ lastOutcome: null, lastRunAtMs: null, consecutiveFailures: 0 });
+  revokeAutoSync('restore', { clearHistory: true });
 }
 
 function getAutoSyncScheduler(): AutoSyncScheduler {

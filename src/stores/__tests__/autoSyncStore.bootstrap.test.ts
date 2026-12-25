@@ -36,6 +36,7 @@ vi.mock('@/api/dataGovernance', () => ({
 }));
 
 import {
+  AUTO_SYNC_REVOCATION_BARRIER_KEY,
   AUTO_SYNC_STARTUP_DELAY_MS,
   ensureAutoSyncSchedulerStarted,
   useAutoSyncStore,
@@ -51,6 +52,7 @@ function seedPersistedAutoSync(enabled: boolean): void {
       version: 2,
       state: {
         enabled,
+        enabledForDevice: enabled ? 'current-device' : undefined,
         intervalPreset: '15m',
         lastOutcome: null,
         lastRunAtMs: null,
@@ -133,6 +135,27 @@ describe('auto-sync bootstrap after restart (settings pages never mounted)', () 
     seedPersistedAutoSync(false);
     await useAutoSyncStore.persist.rehydrate();
     expect(useAutoSyncStore.getState().enabled).toBe(false);
+
+    const timersBefore = vi.getTimerCount();
+    ensureAutoSyncSchedulerStarted();
+    expect(vi.getTimerCount()).toBe(timersBefore);
+
+    await vi.advanceTimersByTimeAsync(AUTO_SYNC_STARTUP_DELAY_MS * 10);
+    expect(useAutoSyncStore.getState().lastOutcome).toBeNull();
+  });
+
+  it('keeps startup auto-sync blocked on cold restart when a pending revocation barrier is present', async () => {
+    seedPersistedAutoSync(true);
+    localStorage.setItem(
+      AUTO_SYNC_REVOCATION_BARRIER_KEY,
+      JSON.stringify({ reason: 'revoke', deviceId: 'current-device', createdAtMs: Date.now() }),
+    );
+    await useAutoSyncStore.persist.rehydrate();
+    expect(useAutoSyncStore.getState()).toMatchObject({
+      enabled: false,
+      enabledForDevice: undefined,
+      revocationPending: true,
+    });
 
     const timersBefore = vi.getTimerCount();
     ensureAutoSyncSchedulerStarted();

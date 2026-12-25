@@ -28,6 +28,7 @@ import {
   Check,
 } from "@phosphor-icons/react";
 import { copyTextToClipboard } from "@/utils/clipboardUtils";
+import { addTypedEventListener } from "@/events";
 import { showGlobalNotification } from "@/components/UnifiedNotification";
 
 import { DsButton } from "@/components/ui/DsButton";
@@ -394,13 +395,9 @@ export const SyncTab: React.FC<SyncTabProps> = ({
 
   React.useEffect(() => {
     void refreshQuarantineCount();
-    const onLocalChange = () => {
+    return addTypedEventListener("data-governance:local-change", () => {
       void refreshQuarantineCount();
-    };
-    window.addEventListener("data-governance:local-change", onLocalChange);
-    return () => {
-      window.removeEventListener("data-governance:local-change", onLocalChange);
-    };
+    });
   }, [refreshQuarantineCount, quarantineRefreshKey]);
 
   React.useEffect(() => {
@@ -448,21 +445,19 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   }, [showPendingBreakdown, syncStatus]);
   // 自动同步开关（默认关闭；调度与安全防线在 syncStatusStore 内实现）
   const autoSyncEnabled = useAutoSyncStore((s) => s.enabled);
+  const autoSyncRevocationPending = useAutoSyncStore((s) => Boolean(s.revocationPending));
   const setAutoSyncEnabled = useAutoSyncStore((s) => s.setEnabled);
   React.useEffect(() => {
     // 兼容性双保险：主启动点已上移到 App.tsx（hydration 完成后启动），
     // 此处调用仍幂等，仅兜底 App 挂载链路之外的极端渲染场景
+    useAutoSyncStore.getState?.()?.refreshRevocationBarrier?.();
     ensureAutoSyncSchedulerStarted();
   }, []);
 
   React.useEffect(() => {
-    const refreshFromLocalChange = () => {
+    return addTypedEventListener("data-governance:local-change", () => {
       onRefresh();
-    };
-    window.addEventListener("data-governance:local-change", refreshFromLocalChange);
-    return () => {
-      window.removeEventListener("data-governance:local-change", refreshFromLocalChange);
-    };
+    });
   }, [onRefresh]);
 
   const syncDatabases = syncStatus?.databases ?? [];
@@ -1151,6 +1146,25 @@ export const SyncTab: React.FC<SyncTabProps> = ({
                 checked={autoSyncEnabled}
                 onCheckedChange={setAutoSyncEnabled}
               />
+              {autoSyncRevocationPending && (
+                <div
+                  role="alert"
+                  data-testid="auto-sync-revocation-warning"
+                  className="mt-2 flex flex-wrap items-center gap-2 text-xs text-destructive"
+                >
+                  <span>{t("common:messages.error.save_failed_retry")}</span>
+                  <DsButton
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      useAutoSyncStore.getState?.()?.retryPendingRevocation?.();
+                    }}
+                  >
+                    {t("common:actions.retry")}
+                  </DsButton>
+                </div>
+              )}
             </div>
 
             {hasUnsavedCloudDraft && (

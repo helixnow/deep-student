@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { getBackupJob, importZip, restoreBackup, type BackupJobResultPayload } from '@/api/dataGovernance';
-import type { StartupRecoveryIncident } from './dataRecoveryApi';
+import { pauseAutoSyncAfterRestore } from '@/stores/syncStatusStore';
+import { getStartupRecoveryStatus, type StartupRecoveryIncident } from './dataRecoveryApi';
 
 async function waitForRecoveryJob(jobId: string, update: (message: string | null) => void): Promise<BackupJobResultPayload | null> {
   for (;;) {
@@ -10,7 +11,7 @@ async function waitForRecoveryJob(jobId: string, update: (message: string | null
     if (!job) throw new Error('Backup job unavailable');
     update(job.message ?? null);
     if (job.status === 'cancelled') return null;
-    if (job.status === 'completed' && job.result?.success) return job.result;
+    if (job.status === 'completed' && job.result?.success === true) return job.result;
     if (job.status === 'failed' || job.status === 'completed') throw new Error(job.result?.error ?? job.message ?? 'Backup job failed');
     await new Promise(resolve => window.setTimeout(resolve, 500));
   }
@@ -18,28 +19,60 @@ async function waitForRecoveryJob(jobId: string, update: (message: string | null
 
 export function MobileRestoreRecovery({ incident }: { incident: StartupRecoveryIncident }) {
   const { t } = useTranslation('data', { keyPrefix: 'recovery.mobile_restore' });
+  const { t: tData } = useTranslation('data');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [ready, setReady] = useState(incident.status === 'resolved');
+  const [restoreResult, setRestoreResult] = useState<BackupJobResultPayload | null>(null);
+  const [confirmed, setConfirmed] = useState<StartupRecoveryIncident | null>(null);
+  const ready = incident.status === 'resolved' || confirmed !== null || restoreResult !== null;
+
+  useEffect(() => {
+    if (incident.status === 'resolved') pauseAutoSyncAfterRestore();
+  }, [incident.status]);
+
+  const confirmRecovery = async () => {
+    const status = await getStartupRecoveryStatus().catch(() => null);
+    const current = status?.incident;
+    if (
+      current?.failed_operation !== 'mobile_pending_restore'
+      || current.id !== incident.id
+      || current.status !== 'resolved'
+    ) {
+      return false;
+    }
+    pauseAutoSyncAfterRestore();
+    setConfirmed(current);
+    return true;
+  };
 
   const repair = async (priorId?: string) => {
     setBusy(true);
     setMessage(null);
     setError(null);
+    let submitted = false;
     try {
       let id = priorId;
       if (id === undefined) {
         const imported = await importZip('mobile-picker:', undefined, password || undefined);
         const result = await waitForRecoveryJob(imported.job_id, setMessage);
         if (!result) return;
-        if (result.stats?.restorable !== true || typeof result.stats.backup_id !== 'string') throw new Error(t('complete_backup_required'));
+        if (result.stats?.restorable !== true || typeof result.stats.backup_id !== 'string' || !result.stats.backup_id.trim()) {
+          throw new Error(t('complete_backup_required'));
+        }
         id = result.stats.backup_id;
+        setPassword('');
       }
+      submitted = true;
       const job = await restoreBackup(id);
-      if (await waitForRecoveryJob(job.job_id, setMessage)) setReady(true);
+      const result = await waitForRecoveryJob(job.job_id, setMessage);
+      if (!result) return;
+      pauseAutoSyncAfterRestore();
+      setRestoreResult(result);
     } catch (cause) {
+      // A lost job receipt does not mean the host rolled back the replacement.
+      if (submitted && await confirmRecovery()) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(false);
@@ -47,10 +80,15 @@ export function MobileRestoreRecovery({ incident }: { incident: StartupRecoveryI
     }
   };
 
+  const cloudSetupRequired = restoreResult?.stats?.cloud_setup_required === true;
+
   return (
     <section className="max-w-xl space-y-5">
       <h1 className="text-2xl font-semibold tracking-tight">{t(ready ? 'completed_title' : 'title')}</h1>
       <p className="text-sm leading-6 text-muted-foreground">{t(ready ? 'completed_description' : 'description')}</p>
+      {cloudSetupRequired && (
+        <p role="alert" className="text-sm leading-6">{tData('governance.restore_complete_cloud_setup_required')}</p>
+      )}
       {ready ? (
         <DsButton className="min-h-11" onClick={() => window.location.reload()}>{t('restart')}</DsButton>
       ) : (
