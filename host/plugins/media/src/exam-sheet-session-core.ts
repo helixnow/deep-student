@@ -219,34 +219,46 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
     return refs;
   }
 
-  private collectLiveReferencedAbsPaths(sessionId: string): Set<string> {
-    const protectedAbs = new Set<string>();
-    let liveExam: VfsExamSheet | null;
-    try { liveExam = this.deps.exams().getExamSheet(this.deps.db(), sessionId); }
-    catch (error) {
-      this.deps.log.info(`⚠️ [exam-sheet] 清理前查询会话失败 ${sessionId}: ${messageOf(error)}`);
-      return protectedAbs;
-    }
-    if (liveExam === null) return protectedAbs;
-    let livePreview: ExamSheetPreviewResult;
-    try { livePreview = decodePreview(liveExam.previewJson); }
-    catch (error) {
-      this.deps.log.info(`⚠️ [exam-sheet] 清理前解析预览失败 ${sessionId}: ${messageOf(error)}`);
-      return protectedAbs;
-    }
-    for (const ref of this.collectPreviewImageRefs(livePreview)) {
-      try { protectedAbs.add(this.resolveImagePath(ref)); }
+  private collectPreviewAbsPaths(preview: ExamSheetPreviewResult): Set<string> {
+    const absPaths = new Set<string>();
+    for (const ref of this.collectPreviewImageRefs(preview)) {
+      try { absPaths.add(this.resolveImagePath(ref)); }
       catch (error) {
         this.deps.log.info(`⚠️ [exam-sheet] 解析存活路径失败 ${ref}: ${messageOf(error)}`);
       }
     }
-    return protectedAbs;
+    return absPaths;
   }
 
-  private async cleanupFilesBestEffort(
-    absPaths: readonly string[],
+  private collectLiveReferencedAbsPaths(sessionId: string): Set<string> {
+    let liveExam: VfsExamSheet | null;
+    try { liveExam = this.deps.exams().getExamSheet(this.deps.db(), sessionId); }
+    catch (error) {
+      this.deps.log.info(`⚠️ [exam-sheet] 清理前查询会话失败 ${sessionId}: ${messageOf(error)}`);
+      return new Set<string>();
+    }
+    if (liveExam === null) return new Set<string>();
+    let livePreview: ExamSheetPreviewResult;
+    try { livePreview = decodePreview(liveExam.previewJson); }
+    catch (error) {
+      this.deps.log.info(`⚠️ [exam-sheet] 清理前解析预览失败 ${sessionId}: ${messageOf(error)}`);
+      return new Set<string>();
+    }
+    return this.collectPreviewAbsPaths(livePreview);
+  }
+
+  private async cleanupRelativeFilesBestEffort(
+    relPaths: readonly string[],
     protectedAbsPaths?: ReadonlySet<string>,
   ): Promise<void> {
+    const absPaths: string[] = [];
+    for (const rel of new Set(relPaths)) {
+      if (rel.trim() === '') continue;
+      try { absPaths.push(this.resolveImagePath(rel)); }
+      catch (error) {
+        this.deps.log.info(`⚠️ [exam-sheet] 解析待清理图片路径失败 ${rel}: ${messageOf(error)}`);
+      }
+    }
     for (const abs of new Set(absPaths)) {
       if (protectedAbsPaths?.has(abs)) continue;
       let exists = false;
@@ -264,7 +276,7 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
   private async copyAssetToArchive(
     sourceRel: string,
     archiveRootRel: string,
-    copiedAbsPaths?: string[],
+    copiedRelPaths?: string[],
   ): Promise<string | undefined> {
     const normalizedSource = sourceRel.trim().replaceAll('\\', '/');
     if (normalizedSource === '') return undefined;
@@ -290,7 +302,7 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
     const existedBefore = await this.deps.files().exists(destAbs);
     try { await this.deps.files().copyFile(sourceAbs, destAbs); }
     catch (error) { return failure(AppError.file_system(`复制整卷图片失败: ${ioText(error)}`)); }
-    if (!existedBefore) copiedAbsPaths?.push(destAbs);
+    if (!existedBefore) copiedRelPaths?.push(destRel);
     return destRel;
   }
 
@@ -304,29 +316,25 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
   private async archivePreviewAssets(
     preview: ExamSheetPreviewResult,
     sessionId: string,
-    copiedAbsPaths?: string[],
+    copiedRelPaths?: string[],
   ): Promise<ArchiveMigrationResult> {
     const archiveRoot = examArchiveRoot(sessionId);
     const originalPaths = new Map<number, string>();
     const cardPaths = new Map<string, string>();
     let migrated = false;
     for (const page of preview.pages) {
-      const original = await this.copyAssetToArchive(page.original_image_path ?? '', archiveRoot, copiedAbsPaths);
-      if (original !== undefined) {
-        if (original !== page.original_image_path) {
-          page.original_image_path = original;
+      if (page.blob_hash == null) {
+        const original = await this.copyAssetToArchive(page.original_image_path ?? '', archiveRoot, copiedRelPaths);
+        if (original !== undefined && original !== page.original_image_path) {
           originalPaths.set(page.page_index, original);
           migrated = true;
         }
       }
       for (const card of page.cards) {
-        const cropped = await this.copyAssetToArchive(card.cropped_image_path ?? '', archiveRoot, copiedAbsPaths);
-        if (cropped !== undefined) {
-          if (cropped !== card.cropped_image_path) {
-            card.cropped_image_path = cropped;
-            cardPaths.set(card.card_id, cropped);
-            migrated = true;
-          }
+        const cropped = await this.copyAssetToArchive(card.cropped_image_path ?? '', archiveRoot, copiedRelPaths);
+        if (cropped !== undefined && cropped !== card.cropped_image_path) {
+          cardPaths.set(card.card_id, cropped);
+          migrated = true;
         }
       }
     }
@@ -364,12 +372,12 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
   private async archivePreviewAssetsIfNeeded(detail: ExamSheetSessionDetail): Promise<void> {
     const sessionId = detail.summary.id;
     if (!this.previewNeedsArchive(detail.preview, sessionId)) return;
-    const copiedAbsPaths: string[] = [];
+    const copiedRelPaths: string[] = [];
     let migration: ArchiveMigrationResult;
     try {
-      migration = await this.archivePreviewAssets(detail.preview, sessionId, copiedAbsPaths);
+      migration = await this.archivePreviewAssets(detail.preview, sessionId, copiedRelPaths);
     } catch (error) {
-      await this.cleanupFilesBestEffort(copiedAbsPaths, this.collectLiveReferencedAbsPaths(sessionId));
+      await this.cleanupRelativeFilesBestEffort(copiedRelPaths, this.collectLiveReferencedAbsPaths(sessionId));
       this.deps.log.info(`⚠️ [exam-sheet] enrich时归档资源失败: ${messageOf(error)}，将继续使用原路径显示`);
       return;
     }
@@ -378,8 +386,11 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
     const db = this.deps.db();
     const savepoint = 'exam_sheet_archive_migrate';
     let committed = false;
+    let savepointOpened = false;
+    let committedLiveDetail: ExamSheetSessionDetail | null = null;
     try {
       db.exec(`SAVEPOINT ${savepoint}`);
+      savepointOpened = true;
       const liveDetail = this.getFromVfs(sessionId);
       if (liveDetail !== null) {
         const hadSessionId = liveDetail.preview.session_id != null;
@@ -389,20 +400,28 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
         if (applied || !hadSessionId) {
           this.saveToVfs(liveDetail);
         }
-        detail.summary = liveDetail.summary;
-        detail.preview = liveDetail.preview;
-        committed = true;
+        committedLiveDetail = liveDetail;
       }
       db.exec(`RELEASE ${savepoint}`);
+      savepointOpened = false;
+      if (committedLiveDetail !== null) {
+        detail.summary = committedLiveDetail.summary;
+        detail.preview = committedLiveDetail.preview;
+        committed = true;
+      }
     } catch (error) {
-      try { db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`); }
-      catch (rollbackError) {
-        this.deps.log.info(`⚠️ [exam-sheet] 回滚归档回写事务失败: ${messageOf(rollbackError)}`);
+      if (savepointOpened) {
+        try { db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`); }
+        catch (rollbackError) {
+          this.deps.log.info(`⚠️ [exam-sheet] 回滚归档回写事务失败: ${messageOf(rollbackError)}`);
+        }
       }
       this.deps.log.warn(`⚠️ enrich时回写归档后的会话失败: ${messageOf(error)}`);
     }
     if (!committed) {
-      await this.cleanupFilesBestEffort(copiedAbsPaths, this.collectLiveReferencedAbsPaths(sessionId));
+      await this.cleanupRelativeFilesBestEffort(copiedRelPaths, this.collectLiveReferencedAbsPaths(sessionId));
+    } else if (committedLiveDetail !== null && copiedRelPaths.length > 0) {
+      await this.cleanupRelativeFilesBestEffort(copiedRelPaths, this.collectPreviewAbsPaths(committedLiveDetail.preview));
     }
   }
 
@@ -569,7 +588,7 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
   private async executeCardCreations(
     detail: ExamSheetSessionDetail,
     preparedCreates: readonly PreparedCardCreation[],
-    createdCropFiles: string[],
+    createdCropRels: string[],
   ): Promise<boolean> {
     if (preparedCreates.length === 0) return false;
     const archiveRootRel = examArchiveRoot(detail.summary.id);
@@ -581,13 +600,13 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
       const cropRel = `${archiveRootRel}/${utcTimestampPrefix()}_p${item.pageIndex}_${sanitizeLabel(item.label)}_${suffix}.png`;
       const cropAbs = this.resolveImagePath(cropRel);
       await this.mkdirBestEffort(path.dirname(cropAbs), '创建裁剪目录失败');
+      createdCropRels.push(cropRel);
       await this.cropAndSaveAsync(
         this.resolveImagePath(item.page.original_image_path ?? ''),
         cropAbs,
         item.candidate,
         '新增题目的分割框无效',
       );
-      createdCropFiles.push(cropAbs);
 
       const newCard: ExamCardPreview = {
         card_id: newCardId, page_index: item.pageIndex, question_label: item.label,
@@ -602,10 +621,15 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
   }
 
   private async applyCardUpdates(
-    detail: ExamSheetSessionDetail, pendingUpdates: readonly CardUpdateInput[], pageDimsCache: Map<number, PageDims>,
+    detail: ExamSheetSessionDetail,
+    pendingUpdates: readonly CardUpdateInput[],
+    pageDimsCache: Map<number, PageDims>,
+    createdCropRels: string[],
+    cropPathsToRemove: string[],
   ): Promise<boolean> {
     const cardLookup = this.validateCardUpdatesExist(detail, pendingUpdates);
     const updateMap = new Map(pendingUpdates.map(u => [u.card_id, u] as const));
+    const archiveRootRel = examArchiveRoot(detail.summary.id);
 
     let modified = false;
     for (const [cardId, update] of updateMap) {
@@ -638,10 +662,19 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
           if (pixels.width > 0 && pixels.height > 0) {
             const { normalized, resolved } = pixelsToBboxPair(pixels, dims.width, dims.height);
             if (!approxEqBbox(normalized, card.bbox) || !approxEqBbox(resolved, card.resolved_bbox ?? ZERO_BBOX)) {
+              // Write to a fresh unique archive path so the live crop file stays untouched on any abort.
+              const uniqueSuffix = globalThis.crypto.randomUUID().replaceAll('-', '').slice(0, 12);
+              const cropRel = `${archiveRootRel}/${utcTimestampPrefix()}_p${pageIndex}_${sanitizeLabel(card.question_label)}_${uniqueSuffix}.png`;
+              const cropAbs = this.resolveImagePath(cropRel);
+              await this.mkdirBestEffort(path.dirname(cropAbs), '创建裁剪目录失败');
+              createdCropRels.push(cropRel);
               await this.cropAndSaveAsync(
                 this.resolveImagePath(page.original_image_path ?? ''),
-                this.resolveImagePath(card.cropped_image_path ?? ''),
+                cropAbs,
                 pixels, '调整后的分割框无效 (0 宽或高)');
+              const previousCropPath = (card.cropped_image_path ?? '').trim();
+              if (previousCropPath !== '') cropPathsToRemove.push(previousCropPath);
+              card.cropped_image_path = cropRel;
               card.bbox = normalized;
               card.resolved_bbox = resolved;
               hasChange = true;
@@ -682,7 +715,9 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
     catch (error) { databaseFailure('开启整卷更新事务失败', error); }
 
     try {
-      const liveExam = this.deps.exams().getExamSheet(db, sessionId);
+      let liveExam: VfsExamSheet | null;
+      try { liveExam = this.deps.exams().getExamSheet(db, sessionId); }
+      catch (error) { return databaseFailure('VFS 查询整卷失败', error); }
       if (liveExam === null) {
         return notFoundFailure('未找到指定的整卷会话');
       }
@@ -743,10 +778,14 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
 
       if (shouldWrite) {
         try { this.saveToVfs({ summary: targetDetail.summary, preview: targetDetail.preview }); }
-        catch (error) { return databaseFailure('更新整卷会话失败', error); }
+        catch (error) {
+          if (error instanceof ExamSheetSessionError) throw error;
+          return databaseFailure('更新整卷会话失败', error);
+        }
       }
 
-      db.exec(`RELEASE ${savepoint}`);
+      try { db.exec(`RELEASE ${savepoint}`); }
+      catch (error) { return databaseFailure('提交整卷更新事务失败', error); }
       return targetDetail;
     } catch (error) {
       try { db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`); }
@@ -784,8 +823,8 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
       detail.preview.session_id ??= sessionId;
       delete detail.summary.linked_mistake_ids;
 
-      const copiedArchiveFiles: string[] = [];
-      const createdCropFiles: string[] = [];
+      const copiedArchiveRels: string[] = [];
+      const createdCropRels: string[] = [];
       let migration: ArchiveMigrationResult = {
         migrated: false,
         originalPaths: new Map<number, string>(),
@@ -799,9 +838,12 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
           const attemptCopied: string[] = [];
           try {
             migration = await this.archivePreviewAssets(detail.preview, sessionId, attemptCopied);
-            copiedArchiveFiles.push(...attemptCopied);
+            if (migration.migrated) {
+              this.applyArchivedPathsToPreview(detail.preview, sessionId, migration);
+            }
+            copiedArchiveRels.push(...attemptCopied);
           } catch (error) {
-            await this.cleanupFilesBestEffort(attemptCopied, this.collectLiveReferencedAbsPaths(sessionId));
+            await this.cleanupRelativeFilesBestEffort(attemptCopied, this.collectLiveReferencedAbsPaths(sessionId));
             this.deps.log.info(`⚠️ [exam-sheet] enrich时归档资源失败: ${messageOf(error)}，将继续使用原路径显示`);
           }
         }
@@ -817,8 +859,9 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
           detail, request.create_cards ?? [], pageDimsCache);
         this.validateCardUpdatesExist(detail, deletion.remainingUpdates);
 
-        const createdAny = await this.executeCardCreations(detail, preparedCreates, createdCropFiles);
-        const updatedAny = await this.applyCardUpdates(detail, deletion.remainingUpdates, pageDimsCache);
+        const createdAny = await this.executeCardCreations(detail, preparedCreates, createdCropRels);
+        const updatedAny = await this.applyCardUpdates(
+          detail, deletion.remainingUpdates, pageDimsCache, createdCropRels, cropPathsToRemove);
         const hasCardMutations = deletion.modified || createdAny || updatedAny;
 
         if (!hasCardMutations && !renameRequested && !migration.migrated) {
@@ -834,22 +877,18 @@ export class ExamSheetSessionCore implements ExamSheetSessionService {
           migration,
         });
       } catch (error) {
-        const cleanupTargets = [...createdCropFiles, ...copiedArchiveFiles];
+        const cleanupTargets = [...createdCropRels, ...copiedArchiveRels];
         if (cleanupTargets.length > 0) {
-          await this.cleanupFilesBestEffort(cleanupTargets, this.collectLiveReferencedAbsPaths(sessionId));
+          await this.cleanupRelativeFilesBestEffort(cleanupTargets, this.collectLiveReferencedAbsPaths(sessionId));
         }
         throw error;
       }
 
-      // Delete orphaned cropped image files ONLY after the DB update commits.
-      if (cropPathsToRemove.length > 0) {
-        const stillReferenced = this.collectPreviewImageRefs(committedDetail.preview);
-        const orphanAbs: string[] = [];
-        for (const rel of cropPathsToRemove) {
-          if (stillReferenced.has(rel.trim())) continue;
-          orphanAbs.push(this.resolveImagePath(rel));
-        }
-        await this.cleanupFilesBestEffort(orphanAbs);
+      // Delete orphaned cropped image files and unreferenced archive copies ONLY after the DB update commits.
+      const postCommitCleanupTargets = [...cropPathsToRemove, ...copiedArchiveRels];
+      if (postCommitCleanupTargets.length > 0) {
+        const stillReferencedAbs = this.collectPreviewAbsPaths(committedDetail.preview);
+        await this.cleanupRelativeFilesBestEffort(postCommitCleanupTargets, stillReferencedAbs);
       }
 
       await this.enrichSessionDetail(committedDetail, 'read');

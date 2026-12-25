@@ -433,7 +433,7 @@ async function importUnifiedZip(
     }
     const totalAssetOps = assetJobs.length;
     report(options, {
-      stage: 'importing_attachments', progress: 50,
+      stage: 'importing_attachments', progress: 0,
       current_item: `准备导入 ${totalAssetOps} 个附件...`, processed: 0, total: totalAssetOps,
     });
     let processedAttachments = 0;
@@ -464,7 +464,7 @@ async function importUnifiedZip(
         if (shouldReportProgress(processedAttachments, totalAssetOps)) {
           report(options, {
             stage: 'importing_attachments',
-            progress: 50 + Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 40),
+            progress: Math.floor((processedAttachments / Math.max(totalAssetOps, 1)) * 50),
             current_item: job.label, processed: processedAttachments, total: totalAssetOps,
           });
         }
@@ -476,10 +476,13 @@ async function importUnifiedZip(
   }
 
   // Phase 2: Synchronous SQLite SAVEPOINT commit — zero `await` inside the transaction.
-  options.conn.exec('SAVEPOINT import_unified_zip');
+  const noteProgressBase = shouldStageAttachments ? 50 : 0;
+  const noteProgressSpan = 95 - noteProgressBase;
+  let savepointOpened = false;
   try {
+    options.conn.exec('SAVEPOINT import_unified_zip');
+    savepointOpened = true;
     const folderEnsurer = createVfsFolderEnsurer(options.conn);
-    ensureManifestFolders(folderEnsurer, manifest);
 
     for (const item of preparedNotes) {
       const { parsed, effectiveTitle, content, effectiveFolderPath, parsedProps } = item;
@@ -487,7 +490,8 @@ async function importUnifiedZip(
       processed += 1;
       if (shouldReportProgress(processed, total)) {
         report(options, {
-          stage: 'importing_notes', progress: Math.floor((processed / Math.max(total, 1)) * 50),
+          stage: 'importing_notes',
+          progress: noteProgressBase + Math.floor((processed / Math.max(total, 1)) * noteProgressSpan),
           current_item: effectiveTitle, processed, total,
         });
       }
@@ -559,12 +563,19 @@ async function importUnifiedZip(
       folderPaths.set(finalId, effectiveFolderPath);
     }
 
+    if (noteCount > 0) {
+      ensureManifestFolders(folderEnsurer, manifest);
+    }
+
     options.conn.exec('RELEASE import_unified_zip');
+    savepointOpened = false;
   } catch (error) {
-    try {
-      options.conn.exec('ROLLBACK TO import_unified_zip; RELEASE import_unified_zip');
-    } catch (rollbackError) {
-      notesLog.warnError('[notes] import_unified_zip rollback failed', rollbackError);
+    if (savepointOpened) {
+      try {
+        options.conn.exec('ROLLBACK TO import_unified_zip; RELEASE import_unified_zip');
+      } catch (rollbackError) {
+        notesLog.warnError('[notes] import_unified_zip rollback failed', rollbackError);
+      }
     }
     cleanupRolledBackImportFiles(writtenDiskPaths, namespaceRoot);
     throw error;
@@ -834,7 +845,6 @@ async function importDocumentArchive(
     && (item.target_id || options.conflictStrategy !== 'skip' || !noteRepository.getNote(item.source_id, conn)));
   if (shouldCopyAssets) {
     await prepareDocumentAssets(options.baseDir, namespace, assets, options.attachmentLimits);
-    ensureManifestFolders(folderEnsurer, manifest);
   }
 
   function writeNote(note: ExportNote, position: number): void {
@@ -989,7 +999,18 @@ async function importDocumentArchive(
     ...(issues.length ? { diagnostics: issues } : {}),
   };
   for (const issue of issues) notesLog.warn(`[notes] Archive item isolated: ${JSON.stringify(issue)}`);
+  if (imported.size === 0 && shouldCopyAssets && assets.size > 0) {
+    const stagedDiskPaths: string[] = [];
+    for (const { relative } of assets.values()) {
+      const diskPath = resolveImportAttachmentDiskPath(options.baseDir, relative);
+      if (diskPath !== null) stagedDiskPaths.push(diskPath);
+    }
+    cleanupRolledBackImportFiles(stagedDiskPaths, join(options.baseDir, namespace));
+  }
   if (imported.size > 0) {
+    noteRevisionRepository.transaction(conn, () => {
+      ensureManifestFolders(createVfsFolderEnsurer(conn), manifest);
+    });
     for (const [key, value] of preferences) {
       const fullKey = key.startsWith('notes.pref.') ? key : `notes.pref.${key}`;
       try {

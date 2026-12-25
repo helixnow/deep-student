@@ -8,7 +8,7 @@ import type { SettingsStore } from '../../../platform/settings/api.ts';
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import vfsRepos from '../../vfs-repos/index.ts';
-import { importNotes } from '../repository/import-archive.ts';
+import { importNotes, type ImportProgress } from '../repository/import-archive.ts';
 import { noteRepository } from '../repository/notes.ts';
 import { configureNoteResourceRepos } from '../repository/resource-deps.ts';
 import { setNotesLocalRuntime, type NotesLocalRuntime } from '../src/local-runtime.ts';
@@ -58,6 +58,7 @@ interface SyntheticFixture {
   conn: SqlExecutor;
   settings: SettingsStore;
   files: Map<string, Uint8Array>;
+  dirs: Set<string>;
   filePath: string;
   baseDir: string;
   setArchive(bytes: Uint8Array): void;
@@ -84,16 +85,18 @@ async function createSyntheticFixture(): Promise<SyntheticFixture> {
   const baseDir = '/synthetic';
   const filePath = '/synthetic/archive.zip';
   const files = new Map<string, Uint8Array>();
+  const dirs = new Set<string>();
   let archiveBytes = new Uint8Array(0);
   let persistGate: PersistGate | null = null;
 
   const syntheticRuntime: NotesLocalRuntime = {
     ...nodeNotesLocalRuntime,
-    exists: (p) => p === filePath || files.has(p),
+    exists: (p) => p === filePath || files.has(p) || dirs.has(p),
     stat: (p) => {
       if (p === filePath) return { kind: 'file', size: archiveBytes.length };
       const data = files.get(p);
       if (data !== undefined) return { kind: 'file', size: data.length };
+      if (dirs.has(p)) return { kind: 'directory', size: 0 };
       throw new Error(`ENOENT: ${p}`);
     },
     readBytes: (p) => {
@@ -102,7 +105,15 @@ async function createSyntheticFixture(): Promise<SyntheticFixture> {
       if (data !== undefined) return data;
       throw new Error(`ENOENT: ${p}`);
     },
-    mkdirp() {},
+    mkdirp(p) {
+      const normalized = p.replace(/\/+$/, '');
+      const segments = normalized.split('/').filter(Boolean);
+      let cursor = '';
+      for (const seg of segments) {
+        cursor = `${cursor}/${seg}`;
+        dirs.add(cursor);
+      }
+    },
     writeBytes(p, data, opts) {
       if (opts?.exclusive && files.has(p)) throw new Error(`EEXIST: ${p}`);
       files.set(p, new Uint8Array(data));
@@ -110,8 +121,20 @@ async function createSyntheticFixture(): Promise<SyntheticFixture> {
     unlink(p) {
       files.delete(p);
     },
-    readDirNames: () => [],
-    rmdir() {},
+    readDirNames: (dir) => {
+      const prefix = `${dir.replace(/\/+$/, '')}/`;
+      const children = new Set<string>();
+      for (const file of files.keys()) {
+        if (file.startsWith(prefix)) children.add(file.slice(prefix.length).split('/')[0]!);
+      }
+      for (const sub of dirs) {
+        if (sub.startsWith(prefix)) children.add(sub.slice(prefix.length).split('/')[0]!);
+      }
+      return [...children];
+    },
+    rmdir(p) {
+      dirs.delete(p.replace(/\/+$/, ''));
+    },
     realpath: (p) => p,
     async ensureAssetPersisted() {
       if (persistGate !== null) {
@@ -127,6 +150,7 @@ async function createSyntheticFixture(): Promise<SyntheticFixture> {
     conn,
     settings,
     files,
+    dirs,
     filePath,
     baseDir,
     setArchive(bytes: Uint8Array) {
@@ -474,5 +498,214 @@ describe('notes archive import transaction boundary and preference integrity', (
       },
       rootChildren: ['archive_folder', 'empty_folder'],
     });
+  });
+
+  it('legacy: cleans up staged attachments without issuing ROLLBACK if SAVEPOINT creation throws', async () => {
+    const f = activeFixture!;
+    f.setArchive(buildZip([
+      zipEntry('new.md', '---\nid: note_sp_fail\ntitle: Incoming\n---\n![a](assets/a.png)'),
+      zipEntry('assets/a.png', 'payload'),
+    ]));
+
+    const executedSql: string[] = [];
+    const guardedConn: SqlExecutor = new Proxy(f.conn, {
+      get(target, prop, receiver) {
+        if (prop === 'exec') {
+          return (sql: string) => {
+            executedSql.push(sql);
+            if (sql.startsWith('SAVEPOINT import_unified_zip')) {
+              throw new Error('SQLITE_BUSY: database is locked');
+            }
+            return target.exec(sql);
+          };
+        }
+        const value: unknown = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    await expect(importNotes({
+      conn: guardedConn,
+      settings: f.settings,
+      baseDir: f.baseDir,
+      filePath: f.filePath,
+      conflictStrategy: 'skip',
+    })).rejects.toThrow('SQLITE_BUSY: database is locked');
+
+    expect(executedSql).toContain('SAVEPOINT import_unified_zip');
+    expect(executedSql.some((sql) => sql.includes('ROLLBACK TO import_unified_zip'))).toBe(false);
+    expect(f.files.size).toBe(0);
+    expect([...f.dirs].filter((dir) => dir.includes('/import_'))).toEqual([]);
+    expect(noteRepository.getNote('note_sp_fail', f.conn)).toBeNull();
+  });
+
+  it('legacy: schema-2 zero-note import creates zero ghost VFS folders and reports monotonic progress on real import', async () => {
+    const f = activeFixture!;
+    noteRepository.createNoteWithConn(f.conn, { title: 'Existing', content: 'local body' }, 'note_match');
+
+    f.setArchive(buildZip([
+      zipEntry('manifest.json', {
+        schema_version: 2,
+        exported_at: '2025-01-01T00:00:00Z',
+        app_version: '1.0.0',
+        note_count: 1,
+        attachment_count: 1,
+        version_count: 0,
+        preferences: [],
+        subjects: [],
+        folders: ['GhostLegacyFolder', 'GhostLegacyFolder/Nested'],
+      }),
+      zipEntry('notes/note_match.md', '---\nid: note_match\ntitle: Archived\nupdated_at: 2020-01-01T00:00:00Z\n---\n![a](assets/a.png)'),
+      zipEntry('assets/a.png', 'bytes'),
+    ]));
+
+    for (const strategy of ['skip', 'merge_keep_newer'] as const) {
+      const summary = await importNotes({
+        conn: f.conn,
+        settings: f.settings,
+        baseDir: f.baseDir,
+        filePath: f.filePath,
+        conflictStrategy: strategy,
+      });
+      expect(summary.note_count).toBe(0);
+      expect(summary.skipped_count).toBe(1);
+      expect(summary.attachment_count).toBe(0);
+      const liveFolders = f.conn.all<{ title: string }>('SELECT title FROM folders WHERE deleted_at IS NULL');
+      expect(liveFolders).toEqual([]);
+      expect(f.files.size).toBe(0);
+    }
+
+    // Real import with attachments must report monotonic progress percentages and create manifest folders.
+    f.setArchive(buildZip([
+      zipEntry('manifest.json', {
+        schema_version: 2,
+        exported_at: '2025-01-01T00:00:00Z',
+        app_version: '1.0.0',
+        note_count: 2,
+        attachment_count: 2,
+        version_count: 0,
+        preferences: [],
+        subjects: [],
+        folders: ['ImportedLegacyFolder'],
+      }),
+      zipEntry('notes/n1.md', '---\nid: note_new_1\ntitle: One\n---\n![a](assets/a.png)'),
+      zipEntry('notes/n2.md', '---\nid: note_new_2\ntitle: Two\n---\n![b](assets/b.png)'),
+      zipEntry('assets/a.png', 'a'),
+      zipEntry('assets/b.png', 'b'),
+    ]));
+    const events: ImportProgress[] = [];
+    const imported = await importNotes({
+      conn: f.conn,
+      settings: f.settings,
+      baseDir: f.baseDir,
+      filePath: f.filePath,
+      conflictStrategy: 'skip',
+      onProgress: (ev) => events.push(ev),
+    });
+    expect(imported.note_count).toBe(2);
+    expect(imported.attachment_count).toBe(2);
+    for (let i = 1; i < events.length; i += 1) {
+      expect(events[i]!.progress).toBeGreaterThanOrEqual(events[i - 1]!.progress);
+    }
+    expect(events.at(-1)?.stage).toBe('done');
+    expect(events.at(-1)?.progress).toBe(100);
+    const liveFolders = f.conn.all<{ title: string }>('SELECT title FROM folders WHERE deleted_at IS NULL');
+    expect(liveFolders.map((row) => row.title)).toContain('ImportedLegacyFolder');
+  });
+
+  it('schema3: merge_keep_newer all-older and concurrent-skip zero-note imports leave zero ghost folders and zero orphan attachments', async () => {
+    const f = activeFixture!;
+    noteRepository.createNoteWithConn(f.conn, { title: 'Newer Local', content: 'local newer' }, 'note_older');
+
+    // Case 1: merge_keep_newer where archive note is older than local note.
+    f.setArchive(buildZip([
+      zipEntry('manifest.json', {
+        schema_version: 3,
+        note_count: 1,
+        version_count: 0,
+        attachment_count: 1,
+        preferences: [],
+        folders: ['GhostS3Folder', 'GhostS3Folder/Child'],
+      }),
+      zipEntry('_versions/documents.json', {
+        notes: [{
+          id: 'note_older',
+          title: 'Archive Older',
+          content_md: '![pic](notes_assets/orphan.png)',
+          created_at: '2020-01-01T00:00:00Z',
+          updated_at: '2020-01-01T00:00:00Z',
+          tags: [],
+          format: null,
+        }],
+        revisions: [],
+        note_files: [],
+        revision_files: [],
+      }),
+      zipEntry('assets/orphan.png', 'orphan-bytes'),
+    ]));
+
+    const olderResult = await importNotes({
+      conn: f.conn,
+      settings: f.settings,
+      baseDir: f.baseDir,
+      filePath: f.filePath,
+      conflictStrategy: 'merge_keep_newer',
+    });
+    expect(olderResult.note_count).toBe(0);
+    expect(olderResult.skipped_count).toBe(1);
+    expect(olderResult.attachment_count).toBe(0);
+    expect(f.conn.all<{ title: string }>('SELECT title FROM folders WHERE deleted_at IS NULL')).toEqual([]);
+    expect(f.files.size).toBe(0);
+    expect([...f.dirs].filter((dir) => dir.includes('/import_'))).toEqual([]);
+
+    // Case 2: conflictStrategy='skip' where note is concurrently created while assets are being persisted.
+    f.setArchive(buildZip([
+      zipEntry('manifest.json', {
+        schema_version: 3,
+        note_count: 1,
+        version_count: 0,
+        attachment_count: 1,
+        preferences: [],
+        folders: ['GhostConcurrentS3Folder'],
+      }),
+      zipEntry('_versions/documents.json', {
+        notes: [{
+          id: 'note_s3_race',
+          title: 'Archive Race',
+          content_md: '![pic](notes_assets/race.png)',
+          created_at: '2025-01-01T00:00:00Z',
+          updated_at: '2025-01-01T00:00:00Z',
+          tags: [],
+          format: null,
+        }],
+        revisions: [],
+        note_files: [],
+        revision_files: [],
+      }),
+      zipEntry('assets/race.png', 'race-bytes'),
+    ]));
+
+    const gate: PersistGate = { enter: createDeferred(), release: createDeferred() };
+    f.setPersistGate(gate);
+
+    const raceOp = importNotes({
+      conn: f.conn,
+      settings: f.settings,
+      baseDir: f.baseDir,
+      filePath: f.filePath,
+      conflictStrategy: 'skip',
+    });
+    await gate.enter.promise;
+
+    noteRepository.createNoteWithConn(f.conn, { title: 'Concurrent Winner', content: 'local wins' }, 'note_s3_race');
+    gate.release.resolve();
+
+    const raceResult = await raceOp;
+    expect(raceResult.note_count).toBe(0);
+    expect(raceResult.skipped_count).toBe(1);
+    expect(raceResult.attachment_count).toBe(0);
+    expect(f.conn.all<{ title: string }>('SELECT title FROM folders WHERE deleted_at IS NULL')).toEqual([]);
+    expect(f.files.size).toBe(0);
+    expect([...f.dirs].filter((dir) => dir.includes('/import_'))).toEqual([]);
   });
 });
