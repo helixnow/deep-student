@@ -16,6 +16,7 @@ import { freezeExecutionContext } from './freeze-execution.ts';
 import { buildCanonicalCurrentContent, isMultiVariantEnabled } from './execute.ts';
 import { isConfigIdFormat } from './constants.ts';
 import { errorMessage } from './tool-loop.ts';
+import { resolveVisionQualityForRefs } from './turn-kernel.ts';
 import type { ToolFacePrefixSnapshot } from './tool-face.ts';
 import { buildReplaySkillPayloadSnapshot } from './persistence.ts';
 import { accumulate, hasTokens, toWireTokenUsage, zero } from './token-usage.ts';
@@ -112,18 +113,9 @@ export class VariantPipeline {
     const sessionId = request.sessionId;
     const userContent = request.content;
     const options = structuredClone(request.options ?? {});
-    const quality = options.visionQuality;
-    if (quality == null || quality === '' || quality === 'auto') {
-      let images = 0; let pdf = false;
-      for (const ref of request.userContextRefs ?? []) {
-        for (const block of ref.formattedBlocks) if (block.type === 'image') images++;
-        const type = ref.typeId.toLowerCase();
-        if (type.includes('pdf') || type.includes('textbook') || type.includes('file') || ref.resourceId.startsWith('tb_')) pdf = true;
-      }
-      const auto = pdf || images >= 6 ? 'low' : images >= 2 ? 'medium' : 'high';
-      log.info(`[ChatV2::pipeline] Multi-variant vision_quality: auto -> '${auto}' (images=${images}, has_pdf_or_textbook=${pdf})`);
-      options.visionQuality = auto;
-    }
+    options.visionQuality = resolveVisionQualityForRefs(
+      options.visionQuality, request.userContextRefs ?? [], log, 'Multi-variant vision_quality',
+    );
     const maxVariants = options.maxVariantsPerMessage ?? DEFAULT_MAX_VARIANTS;
     const userMessageId = request.userMessageId ?? `msg_${globalThis.crypto.randomUUID()}`;
     const assistantMessageId = request.assistantMessageId ?? `msg_${globalThis.crypto.randomUUID()}`;

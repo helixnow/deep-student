@@ -20,14 +20,15 @@ import {
 } from './parallel-exec.ts';
 import { orderToolCallsForExecution } from './tool-order.ts';
 import { assignToolRoundReasoningItems, requiredFieldsForEmptyToolCall } from './tool-face.ts';
-import { buildInLoopSkillMessages, effectiveSkillBody, skillBodyDigest, type SkillToolContractOptions } from './skill-injection.ts';
+import type { SkillToolContractOptions } from './skill-injection.ts';
 import { unwrapInvokeToolCall, type WireToolReplayEnvelope } from './deferred-tool-contracts.ts';
-import { BUILTIN_NAMESPACE, EXTERNAL_MCP_TOOL_PREFIX, isInvokeToolName, isLoadSkillsToolName } from './canonical-tools.ts';
-import {
-  countRequestImages, planBrowserScreenshotBudget, RetrievalPageImageBudget,
-} from './retrieval-images.ts';
+import { BUILTIN_NAMESPACE, EXTERNAL_MCP_TOOL_PREFIX, isInvokeToolName } from './canonical-tools.ts';
+import { countRequestImages, RetrievalPageImageBudget } from './retrieval-images.ts';
 import { estimateJsonTokens, shouldCompactAfterTool } from './compaction-budget.ts';
 import { pushToolLimitBlock, type ToolRoundInput, type ToolRoundOutcome, type ToolRoundRunner } from './tool-loop.ts';
+import {
+  applyProgressiveSkillDisclosure, resolveBrowserScreenshotForRound, sleepCancellable,
+} from './turn-kernel.ts';
 
 type Log = Pick<Context['logger'], 'info' | 'warn' | 'error' | 'debug'>;
 export function hasInvokeToolInSchemas(schemas: readonly McpToolSchema[] | null | undefined): boolean {
@@ -291,55 +292,19 @@ export class ToolRounds implements ToolRoundRunner {
     const results = mergeRoundResultsInCallOrder(calls, executed, synthetic);
     log.info(`[ChatV2::pipeline] Tool execution completed: ${results.filter(r => r.success).length}/${results.length} succeeded`);
 
-    for (const result of results) {
-      if (!isLoadSkillsToolName(result.toolName) || !result.success) continue;
-      // RUST-FIX(RF-W02-loaded-skill-ids-truncation): read ids from the pre-budget output; tool_loop.rs:2016
-      // reads the budgeted one and loses them once the result degrades to a JSON preview.
-      const inner = field(preBudgetOutput(result), 'result');
-      const ids = field(inner, 'loaded_skill_ids') ?? field(inner, 'skill_ids');
-      if (!Array.isArray(ids)) continue;
-      const loaded = ids.filter((id): id is string => typeof id === 'string');
-      if (loaded.length === 0) continue;
-      const embedded = ctx.options.skillEmbeddedTools;
-      const tailProxy = hasInvokeToolInSchemas(ctx.options.mcpToolSchemas);
-      const toolContracts = buildSkillToolContractOptions(ctx.options);
-      if (tailProxy) {
-        log.debug('[ChatV2::pipeline] Deferred tools stay out of frozen tools[] and are delivered via <skill_tools>.');
-      } else if (embedded != null) {
-        const fresh = loaded.flatMap(id => embedded[id] ?? []);
-        if (fresh.length > 0) {
-          const schemas = (ctx.options.mcpToolSchemas ??= []) as McpToolSchema[];
-          const before = schemas.length;
-          const existing = new Set(schemas.map(tool => tool.name));
-          let added = 0;
-          for (const tool of fresh) if (!existing.has(tool.name)) { schemas.push(tool); added++; }
-          if (added > 0) log.info(`[ChatV2::pipeline] 🆕 Progressive disclosure: added ${added} tools from skills ${JSON.stringify(loaded)}, total tools: ${before} -> ${schemas.length}`);
-        }
-      }
-      const anchor = result.toolCallId;
-      if (anchor == null || anchor === '') continue;
-      const contents = new Map(Object.entries(ctx.options.replaySkillContents ?? ctx.options.skillContents ?? {}));
-      const dependencies = ctx.options.skillDependencies == null ? null : new Map(Object.entries(ctx.options.skillDependencies));
-      const batch = buildInLoopSkillMessages(loaded, contents, dependencies, ctx.options.contextLimit ?? null,
-        state.injectedSkillIds, ctx.options.skillStateVersion ?? 0, toolContracts);
-      state.cumulativeSkillAudit.missingSkillIds.push(...batch.audit.missingSkillIds);
-      state.cumulativeSkillAudit.droppedSkillIds.push(...batch.audit.droppedSkillIds);
-      if (batch.audit.injectedSkillIds.length === 0) continue;
-      for (const id of batch.audit.injectedSkillIds) state.injectedSkillIds.add(id);
-      state.cumulativeSkillAudit.injectedSkillIds.push(...batch.audit.injectedSkillIds);
-      state.cumulativeSkillAudit.estimatedTokens += batch.audit.estimatedTokens;
-      const anchors = ctx.options.skillInjectionAnchors ??= { beforeTurnUser: false };
-      const roundLast = results.at(-1)?.toolCallId;
-      const roundLastId = roundLast == null || roundLast === '' ? null : roundLast;
-      (anchors.toolAnchored ??= []).push({ toolCallId: anchor, skillIds: [...batch.audit.injectedSkillIds],
-        roundLastToolCallId: roundLastId });
-      for (const id of batch.audit.injectedSkillIds) {
-        const body = contents.get(id);
-        if (body !== undefined) (anchors.skillContentDigests ??= {})[id] = skillBodyDigest(id, effectiveSkillBody(id, body, toolContracts));
-      }
-      log.info(`[ChatV2::pipeline] P1-8: anchored ${batch.audit.injectedSkillIds.length} in-loop skill(s) after load_skills tool_call_id=${anchor}`);
-      state.inLoopSkillBatches.push([anchor, roundLastId, batch.messages]);
-    }
+    const disclosedBatches = applyProgressiveSkillDisclosure({
+      results,
+      options: ctx.options,
+      tailProxy: hasInvokeToolInSchemas(ctx.options.mcpToolSchemas),
+      toolContracts: buildSkillToolContractOptions(ctx.options),
+      injectedSkillIds: state.injectedSkillIds,
+      cumulativeAudit: state.cumulativeSkillAudit,
+      log,
+      logTag: 'ChatV2::pipeline',
+      advanceSkillStateVersion: () => ctx.options.skillStateVersion ?? 0,
+      recordAnchors: true,
+    });
+    state.inLoopSkillBatches.push(...disclosedBatches);
     for (const result of results) ctx.addToolBlock(result, ctx.assistantMessageId);
     log.debug(`[ChatV2::pipeline] Interleaved: added ${results.length} tool blocks, total blocks=${ctx.interleavedBlockIds.length}`);
     const taskCompleted = results.some(r => field(r.output, 'task_completed') === true);
@@ -378,18 +343,14 @@ export class ToolRounds implements ToolRoundRunner {
         );
         const existingBatches = state.browserScreenshotBatches
           ?? (state.browserScreenshotBatch ? [state.browserScreenshotBatch] : []);
-        const plan = planBrowserScreenshotBudget(
-          snapshot.generationPlan.imageBudget,
-          baseImages + retrievalImages,
-          existingBatches.map(([, message]) => message),
-        );
+        const { plan, screenshot } = await resolveBrowserScreenshotForRound({
+          results: withReasoning,
+          imageBudget: snapshot.generationPlan.imageBudget,
+          nonScreenshotImages: baseImages + retrievalImages,
+          existingScreenshots: existingBatches.map(([, message]) => message),
+          inject: this.ports.buildBrowserScreenshotImageInjection,
+        });
         state.browserScreenshotMaxBeforeEvict = plan.maxBeforeEvict;
-        const screenshot = plan.maxBeforeEvict <= 0
-          ? null
-          : await this.ports.buildBrowserScreenshotImageInjection(withReasoning, {
-            imageBudget: snapshot.generationPlan.imageBudget,
-            imagesInRequest: plan.imagesInRequest,
-          });
         if (screenshot !== null) {
           state.browserScreenshotBatch = [lastId, screenshot];
           (state.browserScreenshotBatches ??= []).push([lastId, screenshot]);
@@ -573,12 +534,7 @@ export class ToolRounds implements ToolRoundRunner {
       const backoff = TOOL_TRANSIENT_RETRY_BACKOFF_MS[retries]!;
       retries += 1;
       log.info(`[ChatV2::pipeline] 🔁 Read-only tool ${call.name} hit transient failure, auto-retrying (${retries}/${effectiveMaxRetries}) after ${backoff}ms: ${errorText}`);
-      const cancelled = await new Promise<boolean>(resolve => {
-        const abort = () => { clearTimeout(timer); resolve(true); };
-        const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); resolve(false); }, backoff);
-        signal?.addEventListener('abort', abort, { once: true });
-      });
-      if (cancelled) throw new ChatV2Error('Cancelled');
+      if (await sleepCancellable(backoff, signal)) throw new ChatV2Error('Cancelled');
     }
   }
 

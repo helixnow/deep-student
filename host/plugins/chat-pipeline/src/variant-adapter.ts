@@ -1,20 +1,18 @@
 /**
  * pipeline/variant_adapter.rs — streaming adapter for one parallel variant.
  *
- * Same reasoning/content alternation semantics as the single-variant adapter,
- * but every finished segment is synchronised into the variant's interleaved
- * block list immediately, so cancellation or a dropped stream before
- * `onComplete` still leaves the full incremental text in the context.
+ * Thin facade over `StreamingAdapterCore` that synchronises every text segment
+ * into the variant's interleaved block list immediately, so cancellation or a
+ * dropped stream before `onComplete` retains the full incremental text.
  */
-import { utf8ByteLength } from '../../../platform/util/index.ts';
-import {
-  ChatV2StreamingAdapter, modelWrapTokenFilter, type WrapTokenModelConfig, type StreamedTextSegment,
-  type StreamingToolCall, type WrapTokenFilter, type StreamEventSink, type StreamEventMeta,
-} from './llm-adapter.ts';
 import type { TokenUsage } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import { parseApiUsage, toWireTokenUsage } from './token-usage.ts';
 import type { LegacyChatMessage } from './microcompact.ts';
-import { cloneAgentJson } from '../../../kernel/agent-api.ts';
+import {
+  BLOCK_TYPE_THINKING, StreamingAdapterCore,
+  type StreamEventMeta, type StreamEventSink, type StreamedTextSegment,
+  type StreamingToolCall, type WebSearchSource, type WrapTokenFilter, type WrapTokenModelConfig,
+} from './streaming-adapter-core.ts';
 
 export const VARIANT_BLOCK_STATUS_SUCCESS = 'success';
 
@@ -130,68 +128,26 @@ export class VariantStreamContext implements VariantStreamHost {
     return false;
   }
 
-  getInterleavedBlocks(): VariantMessageBlock[] {
-    return this.blocks.map(block => ({ ...block }));
-  }
-
-  getInterleavedBlockIds(): string[] {
-    return [...this.interleavedBlockIds];
-  }
-
+  getInterleavedBlocks(): VariantMessageBlock[] { return this.blocks.map(block => ({ ...block })); }
+  getInterleavedBlockIds(): string[] { return [...this.interleavedBlockIds]; }
   /** The variant's owned block ids; interleaved blocks are the streaming subset. */
-  blockIds(): string[] {
-    return [...this.interleavedBlockIds];
-  }
-
-  getThinkingBlockId(): string | null {
-    return this.thinkingBlockId;
-  }
-
-  getContentBlockId(): string | null {
-    return this.contentBlockId;
-  }
-
-  setThinkingBlockId(blockId: string): void {
-    this.thinkingBlockId = blockId;
-  }
-
-  setContentBlockId(blockId: string): void {
-    this.contentBlockId = blockId;
-  }
-
-  appendContent(text: string): void {
-    this.accumulatedContent += text;
-  }
-
-  appendReasoning(text: string): void {
-    this.accumulatedReasoning += text;
-  }
-
-  getAccumulatedContent(): string {
-    return this.accumulatedContent;
-  }
-
-  getAccumulatedReasoning(): string {
-    return this.accumulatedReasoning;
-  }
-
-  addToolCall(call: StreamingToolCall): void {
-    this.collectedToolCalls.push(call);
-  }
-
+  blockIds(): string[] { return [...this.interleavedBlockIds]; }
+  getThinkingBlockId(): string | null { return this.thinkingBlockId; }
+  getContentBlockId(): string | null { return this.contentBlockId; }
+  setThinkingBlockId(blockId: string): void { this.thinkingBlockId = blockId; }
+  setContentBlockId(blockId: string): void { this.contentBlockId = blockId; }
+  appendContent(text: string): void { this.accumulatedContent += text; }
+  appendReasoning(text: string): void { this.accumulatedReasoning += text; }
+  getAccumulatedContent(): string { return this.accumulatedContent; }
+  getAccumulatedReasoning(): string { return this.accumulatedReasoning; }
+  addToolCall(call: StreamingToolCall): void { this.collectedToolCalls.push(call); }
   takeToolCalls(): StreamingToolCall[] {
     const calls = this.collectedToolCalls;
     this.collectedToolCalls = [];
     return calls;
   }
-
-  setUsage(usage: TokenUsage): void {
-    this.usage = usage;
-  }
-
-  getUsage(): TokenUsage | null {
-    return this.usage;
-  }
+  setUsage(usage: TokenUsage): void { this.usage = usage; }
+  getUsage(): TokenUsage | null { return this.usage; }
 
   /** variant_context.rs `reset_for_new_round`: accumulated text/ids only. */
   resetForNewRound(): void {
@@ -253,149 +209,112 @@ export function authoritativeContentResult(content: string): { content: string }
 
 export class VariantStreamingAdapter {
   private readonly ctx: VariantStreamHost;
-  private readonly enableThinking: boolean;
   private readonly now: () => number;
-  private readonly generateBlockId: () => string;
-  private readonly contentWrapFilter: WrapTokenFilter;
-  private readonly reasoningWrapFilter: WrapTokenFilter;
-  private readonly skillStateVersion: number | null;
-  private readonly roundId: string | null;
-
-  private contentBlockInitialized = false;
-  private thinkingBlockInitialized = false;
-  private textSegments: StreamedTextSegment[] = [];
-  private inThinkTag = false;
-  private thinkTagBuffer = '';
-  private readonly preparingBlockIds = new Map<string, string>();
-  private readonly unpromotedPreparingBlockIds = new Map<string, string>();
-  private readonly argsDeltaBuffer = new Map<string, string>();
+  private readonly core: StreamingAdapterCore;
+  private collectedToolCallCount = 0;
 
   constructor(ctx: VariantStreamHost, options: VariantAdapterOptions) {
     this.ctx = ctx;
-    this.enableThinking = options.enableThinking;
     this.now = options.now ?? Date.now;
-    this.generateBlockId = options.generateBlockId ?? (() => `blk_${globalThis.crypto.randomUUID()}`);
-    this.contentWrapFilter = options.contentWrapTokenFilter ?? modelWrapTokenFilter(options.modelConfig);
-    this.reasoningWrapFilter = options.reasoningWrapTokenFilter ?? modelWrapTokenFilter(options.modelConfig);
-    this.skillStateVersion = options.skillStateVersion ?? null;
-    this.roundId = options.roundId ?? null;
+    const syncSegment = (segment: StreamedTextSegment): void => {
+      if (segment.content === '') return;
+      ctx.addInterleavedBlock({
+        id: segment.blockId,
+        messageId: ctx.messageId,
+        blockType: segment.blockType,
+        status: VARIANT_BLOCK_STATUS_SUCCESS,
+        content: segment.content,
+        startedAt: segment.startedAt,
+        endedAt: segment.endedAt ?? this.now(),
+        firstChunkAt: segment.startedAt,
+        blockIndex: 0,
+      });
+    };
+    this.core = new StreamingAdapterCore({
+      emitStart: (type, blockId, payload) => ctx.emitStart(type, blockId, payload),
+      emitChunk: (type, blockId, chunk) => ctx.emitChunk(type, blockId, chunk),
+      emitEnd: (type, blockId, result) => ctx.emitEnd(type, blockId, result),
+      emitError: (type, blockId, error) => {
+        if (ctx.emitError) ctx.emitError(type, blockId, error);
+        else ctx.emitEnd(type, blockId, null);
+      },
+      emitToolCallPreparingStart: (toolCallId, toolName, blockId, meta) =>
+        ctx.emitToolCallPreparingStart(toolCallId, toolName, blockId, meta),
+      onBlockOpened: (blockType, blockId) => {
+        if (blockType === BLOCK_TYPE_THINKING) ctx.setThinkingBlockId(blockId);
+        else ctx.setContentBlockId(blockId);
+      },
+      onTextAccumulated: (blockType, text) => {
+        if (blockType === BLOCK_TYPE_THINKING) ctx.appendReasoning(text);
+        else ctx.appendContent(text);
+      },
+      onSegmentAppended: (segment, delta) => {
+        // Sync incrementally so a cancelled or dropped stream retains every chunk.
+        if (!ctx.appendInterleavedBlockContent(segment.blockId, delta)) {
+          syncSegment(segment);
+        }
+      },
+      onSegmentFinished: segment => syncSegment(segment),
+      onToolCallCollected: call => {
+        this.collectedToolCallCount += 1;
+        ctx.addToolCall(call);
+      },
+    }, { ...options, retainPreparingOnCollect: true });
   }
 
   takeToolCalls(): StreamingToolCall[] {
+    this.collectedToolCallCount = 0;
     return this.ctx.takeToolCalls();
   }
 
-  hasPreparingBlocks(): boolean {
-    return this.unpromotedPreparingBlockIds.size > 0;
-  }
-
-  markPreparingPromoted(toolCallIds?: Iterable<string>): void {
-    if (toolCallIds === undefined) {
-      this.unpromotedPreparingBlockIds.clear();
-      return;
-    }
-    for (const id of toolCallIds) {
-      this.unpromotedPreparingBlockIds.delete(id);
-    }
-  }
-
-  discardPreparingBlocks(): number {
-    if (this.unpromotedPreparingBlockIds.size === 0) return 0;
-    const count = this.unpromotedPreparingBlockIds.size;
-    for (const [toolCallId, blockId] of this.unpromotedPreparingBlockIds) {
-      this.ctx.emitEnd('tool_call_preparing', blockId, null);
-      this.preparingBlockIds.delete(toolCallId);
-      this.argsDeltaBuffer.delete(toolCallId);
-    }
-    this.unpromotedPreparingBlockIds.clear();
-    return count;
-  }
-
-  failPreparingBlocks(error: string): number {
-    if (this.unpromotedPreparingBlockIds.size === 0) return 0;
-    const count = this.unpromotedPreparingBlockIds.size;
-    for (const [toolCallId, blockId] of this.unpromotedPreparingBlockIds) {
-      if (this.ctx.emitError) {
-        this.ctx.emitError('tool_call_preparing', blockId, error);
-      } else {
-        this.ctx.emitEnd('tool_call_preparing', blockId, null);
-      }
-      this.preparingBlockIds.delete(toolCallId);
-      this.argsDeltaBuffer.delete(toolCallId);
-    }
-    this.unpromotedPreparingBlockIds.clear();
-    return count;
-  }
+  hasToolCalls(): boolean { return this.collectedToolCallCount > 0; }
+  hasPreparingBlocks(): boolean { return this.core.hasPreparingBlocks(); }
+  hasPartialText(): boolean { return this.core.hasPartialText(); }
+  markPreparingPromoted(toolCallIds?: Iterable<string>): void { this.core.markPreparingPromoted(toolCallIds); }
+  discardPreparingBlocks(): number { return this.core.discardPreparingBlocks(); }
+  failPreparingBlocks(error: string): number { return this.core.failPreparingBlocks(error); }
+  flushBuffersSilently(): void { this.core.flushBuffersSilently(); }
+  getThoughtSignature(): string | null { return this.core.getThoughtSignature(); }
+  getResponseReasoningItems(): Array<[string | null, unknown]> { return this.core.getResponseReasoningItems(); }
+  takeWebSearchSources(): WebSearchSource[] | null { return this.core.takeWebSearchSources(); }
+  takeWebSearchItems(): unknown[] { return this.core.takeWebSearchItems(); }
 
   /** variant_adapter.rs `reset_for_new_round`. */
-  resetForNewRound(): void {
-    this.discardPreparingBlocks();
-    this.contentBlockInitialized = false;
-    this.thinkingBlockInitialized = false;
-    this.textSegments = [];
-    this.inThinkTag = false;
-    this.thinkTagBuffer = '';
-    this.preparingBlockIds.clear();
-    this.argsDeltaBuffer.clear();
-    this.unpromotedPreparingBlockIds.clear();
-    this.contentWrapFilter.reset();
-    this.reasoningWrapFilter.reset();
+  resetForNewRound(nextRoundId?: string | null): void {
+    this.collectedToolCallCount = 0;
+    this.core.reset(nextRoundId);
     this.ctx.resetForNewRound();
   }
 
   onToolCallStart(toolCallId: string, toolName: string): void {
-    variantLogger.info(`[ChatV2::VariantAdapter] Tool call start: variant=`
-      + `${this.ctx.variantId}, id=${toolCallId}, name=${toolName}`);
-    if (ChatV2StreamingAdapter.isBuiltinRetrievalTool(toolName)) return;
-    if (this.preparingBlockIds.has(toolCallId)) return;
-    const blockId = this.generateBlockId();
-    this.preparingBlockIds.set(toolCallId, blockId);
-    this.unpromotedPreparingBlockIds.set(toolCallId, blockId);
-    this.ctx.emitToolCallPreparingStart(toolCallId, toolName, blockId,
-      { skillStateVersion: this.skillStateVersion, roundId: this.roundId });
+    variantLogger.info(`[ChatV2::VariantAdapter] Tool call start: variant=${this.ctx.variantId}, id=${toolCallId}, name=${toolName}`);
+    this.core.onToolCallStart(toolCallId, toolName);
   }
 
-  onToolCallArgsDelta(toolCallId: string, delta: string): void {
-    const blockId = this.preparingBlockIds.get(toolCallId);
-    if (blockId === undefined) return;
-    const buffered = (this.argsDeltaBuffer.get(toolCallId) ?? '') + delta;
-    this.argsDeltaBuffer.set(toolCallId, buffered);
-    if (utf8ByteLength(buffered) < 500) return;
-    this.argsDeltaBuffer.delete(toolCallId);
-    if (buffered !== '') this.ctx.emitChunk('tool_call_preparing', blockId, buffered);
-  }
+  onToolCallArgsDelta(toolCallId: string, delta: string): void { this.core.onToolCallArgsDelta(toolCallId, delta); }
 
   onToolCall(message: LegacyChatMessage): void {
-    const toolCall = message.tool_call;
-    if (toolCall === undefined || toolCall === null) return;
-    // Rust reads the mapping without removing it: a later delta still flushes.
-    const blockId = this.preparingBlockIds.get(toolCall.id);
-    if (blockId !== undefined) {
-      const chunk = this.argsDeltaBuffer.get(toolCall.id) ?? '';
-      this.argsDeltaBuffer.delete(toolCall.id);
-      if (chunk !== '') this.ctx.emitChunk('tool_call_preparing', blockId, chunk);
+    const collected = this.core.onToolCall(message);
+    if (collected !== null) {
+      variantLogger.info(`[ChatV2::VariantAdapter] Collected tool call: variant=${this.ctx.variantId}, id=${collected.id}, name=${collected.name}`);
     }
-    this.ctx.addToolCall({
-      id: toolCall.id,
-      name: toolCall.tool_name,
-      arguments: cloneAgentJson(toolCall.args_json),
-    });
-    variantLogger.info(`[ChatV2::VariantAdapter] Collected tool call: variant=`
-      + `${this.ctx.variantId}, id=${toolCall.id}, name=${toolCall.tool_name}`);
   }
 
   onToolResult(message: LegacyChatMessage): void {
     const result = message.tool_result;
     if (result === undefined || result === null) return;
-    variantLogger.debug(`[ChatV2::VariantAdapter] on_tool_result: variant=`
-      + `${this.ctx.variantId}, call_id=${result.call_id}`);
+    variantLogger.debug(`[ChatV2::VariantAdapter] on_tool_result: variant=${this.ctx.variantId}, call_id=${result.call_id}`);
   }
 
+  onThoughtSignature(signature: string): void { this.core.onThoughtSignature(signature); }
+  onResponseReasoningItem(item: unknown): void { this.core.onResponseReasoningItem(item); }
+  onWebSearch(payload: unknown): void { this.core.onWebSearch(payload); }
+
   onUsage(usage: unknown): void {
+    this.core.touchActivity();
     const parsed = parseApiUsage(usage);
     if (parsed === null) {
-      variantLogger.warn(`[ChatV2::VariantAdapter] variant=${this.ctx.variantId}`
-        + ` failed to parse usage`);
+      variantLogger.warn(`[ChatV2::VariantAdapter] variant=${this.ctx.variantId} failed to parse usage`);
       return;
     }
     this.ctx.setUsage(toWireTokenUsage(parsed));
@@ -404,283 +323,8 @@ export class VariantStreamingAdapter {
       + `total=${parsed.totalTokens}, source=${parsed.source}`);
   }
 
-  onContentChunk(text: string): void {
-    if (text === '') return;
-    const filtered = this.contentWrapFilter.process(text);
-    if (filtered === '') return;
-    this.thinkTagBuffer += filtered;
-    this.processThinkTagBuffer();
-  }
-
-  onReasoningChunk(text: string): void {
-    if (!this.enableThinking || text === '') return;
-    const filtered = this.reasoningWrapFilter.process(text);
-    if (filtered === '') return;
-
-    this.ctx.appendReasoning(filtered);
-    const blockId = this.ensureThinkingStarted();
-    if (blockId !== null) {
-      this.appendTextSegment(blockId, filtered);
-      this.ctx.emitChunk('thinking', blockId, filtered);
-    }
-  }
-
-  onComplete(): void {
-    this.finalizeAllWithAuthoritativeContent();
-  }
-
-  finalizeAll(): void {
-    this.finalizeAllInner(false);
-  }
-
-  private finalizeThinking(): void {
-    if (!this.thinkingBlockInitialized) return;
-    const blockId = this.ctx.getThinkingBlockId();
-    if (blockId !== null) {
-      this.finishTextSegment(blockId);
-      this.ctx.emitEnd('thinking', blockId, null);
-    }
-    this.thinkingBlockInitialized = false;
-  }
-
-  private finalizeContent(includeAuthoritativeContent: boolean): void {
-    if (!this.contentBlockInitialized) return;
-    const blockId = this.ctx.getContentBlockId();
-    if (blockId !== null) {
-      this.finishTextSegment(blockId);
-      const result = includeAuthoritativeContent
-        ? authoritativeContentResult(this.textSegmentContent(blockId))
-        : null;
-      this.ctx.emitEnd('content', blockId, result);
-    }
-    this.contentBlockInitialized = false;
-  }
-
-  private startTextSegment(blockId: string, blockType: string): void {
-    this.textSegments.push({
-      blockId,
-      blockType,
-      content: '',
-      startedAt: this.now(),
-      endedAt: null,
-    });
-  }
-
-  private syncTextSegment(segment: StreamedTextSegment): void {
-    if (segment.content === '') return;
-    const endedAt = segment.endedAt ?? this.now();
-    this.ctx.addInterleavedBlock({
-      id: segment.blockId,
-      messageId: this.ctx.messageId,
-      blockType: segment.blockType,
-      status: VARIANT_BLOCK_STATUS_SUCCESS,
-      content: segment.content,
-      startedAt: segment.startedAt,
-      endedAt,
-      firstChunkAt: segment.startedAt,
-      blockIndex: 0,
-    });
-  }
-
-  private appendTextSegment(blockId: string, text: string): void {
-    for (let index = this.textSegments.length - 1; index >= 0; index--) {
-      const segment = this.textSegments[index]!;
-      if (segment.blockId !== blockId) continue;
-      segment.content += text;
-      // Sync incrementally so a cancelled stream still keeps the tail.
-      if (!this.ctx.appendInterleavedBlockContent(blockId, text)) {
-        this.syncTextSegment({ ...segment });
-      }
-      return;
-    }
-  }
-
-  private finishTextSegment(blockId: string): void {
-    for (let index = this.textSegments.length - 1; index >= 0; index--) {
-      const segment = this.textSegments[index]!;
-      if (segment.blockId !== blockId) continue;
-      segment.endedAt = this.now();
-      this.syncTextSegment({ ...segment });
-      return;
-    }
-  }
-
-  private textSegmentContent(blockId: string): string {
-    return this.textSegments.find(segment => segment.blockId === blockId)?.content ?? '';
-  }
-
-  private finalizeAllWithAuthoritativeContent(): void {
-    this.finalizeAllInner(true);
-  }
-
-  private finalizeAllInner(includeAuthoritativeContent: boolean): void {
-    const contentTail = this.contentWrapFilter.flush();
-    if (contentTail !== '') this.thinkTagBuffer += contentTail;
-
-    const reasoningTail = this.reasoningWrapFilter.flush();
-    if (reasoningTail !== '' && this.enableThinking) {
-      this.ctx.appendReasoning(reasoningTail);
-      const blockId = this.ensureThinkingStarted();
-      if (blockId !== null) {
-        this.appendTextSegment(blockId, reasoningTail);
-        this.ctx.emitChunk('thinking', blockId, reasoningTail);
-      }
-    }
-
-    this.flushThinkTagBuffer();
-    this.finalizeThinking();
-    this.finalizeContent(includeAuthoritativeContent);
-  }
-
-  private flushThinkTagBuffer(): void {
-    if (this.thinkTagBuffer === '') return;
-    const remaining = this.thinkTagBuffer;
-    this.thinkTagBuffer = '';
-
-    if (this.inThinkTag && this.enableThinking) {
-      this.ctx.appendReasoning(remaining);
-      const blockId = this.ensureThinkingStarted();
-      if (blockId !== null) {
-        this.appendTextSegment(blockId, remaining);
-        this.ctx.emitChunk('thinking', blockId, remaining);
-      }
-    } else if (remaining !== '') {
-      this.ctx.appendContent(remaining);
-      const blockId = this.ensureContentStarted();
-      if (blockId !== null) {
-        this.appendTextSegment(blockId, remaining);
-        this.ctx.emitChunk('content', blockId, remaining);
-      }
-    }
-  }
-
-  private ensureThinkingStarted(): string | null {
-    if (!this.enableThinking) return null;
-    this.finalizeContent(true);
-
-    if (!this.thinkingBlockInitialized) {
-      const blockId = this.generateBlockId();
-      this.ctx.setThinkingBlockId(blockId);
-      this.startTextSegment(blockId, 'thinking');
-      this.ctx.emitStart('thinking', blockId, null);
-      this.thinkingBlockInitialized = true;
-    }
-    return this.ctx.getThinkingBlockId();
-  }
-
-  private ensureContentStarted(): string | null {
-    this.finalizeThinking();
-    if (!this.contentBlockInitialized) {
-      const blockId = this.generateBlockId();
-      this.ctx.setContentBlockId(blockId);
-      this.startTextSegment(blockId, 'content');
-      this.ctx.emitStart('content', blockId, null);
-      this.contentBlockInitialized = true;
-    }
-    return this.ctx.getContentBlockId();
-  }
-
-  private processThinkTagBuffer(): void {
-    const START_TAGS = ['<thinking>', '<think>'];
-    const END_TAGS = ['</thinking>', '</think>'];
-
-    for (;;) {
-      if (this.thinkTagBuffer === '') return;
-
-      if (this.inThinkTag) {
-        let endPos = -1;
-        let tagLength = 0;
-        for (const endTag of END_TAGS) {
-          const position = this.thinkTagBuffer.indexOf(endTag);
-          if (position >= 0 && (endPos < 0 || position < endPos)) {
-            endPos = position;
-            tagLength = endTag.length;
-          }
-        }
-
-        if (endPos >= 0) {
-          const thinkingContent = this.thinkTagBuffer.slice(0, endPos);
-          this.thinkTagBuffer = this.thinkTagBuffer.slice(endPos + tagLength);
-          if (thinkingContent !== '' && this.enableThinking) {
-            this.ctx.appendReasoning(thinkingContent);
-            const blockId = this.ensureThinkingStarted();
-            if (blockId !== null) {
-              this.appendTextSegment(blockId, thinkingContent);
-              this.ctx.emitChunk('thinking', blockId, thinkingContent);
-            }
-          }
-          this.inThinkTag = false;
-          continue;
-        }
-
-        if (ChatV2StreamingAdapter.endsWithPotentialThinkEnd(this.thinkTagBuffer)) return;
-
-        const thinkingContent = this.thinkTagBuffer;
-        this.thinkTagBuffer = '';
-        if (thinkingContent !== '' && this.enableThinking) {
-          this.ctx.appendReasoning(thinkingContent);
-          const blockId = this.ensureThinkingStarted();
-          if (blockId !== null) {
-            this.appendTextSegment(blockId, thinkingContent);
-            this.ctx.emitChunk('thinking', blockId, thinkingContent);
-          }
-        }
-        return;
-      }
-
-      let startPos = -1;
-      let tagLength = 0;
-      for (const startTag of START_TAGS) {
-        const position = this.thinkTagBuffer.indexOf(startTag);
-        if (position >= 0 && (startPos < 0 || position < startPos)) {
-          startPos = position;
-          tagLength = startTag.length;
-        }
-      }
-
-      if (startPos >= 0) {
-        const contentBefore = this.thinkTagBuffer.slice(0, startPos);
-        this.thinkTagBuffer = this.thinkTagBuffer.slice(startPos + tagLength);
-        if (contentBefore !== '') {
-          this.ctx.appendContent(contentBefore);
-          const blockId = this.ensureContentStarted();
-          if (blockId !== null) {
-            this.appendTextSegment(blockId, contentBefore);
-            this.ctx.emitChunk('content', blockId, contentBefore);
-          }
-        }
-        this.inThinkTag = true;
-        continue;
-      }
-
-      if (ChatV2StreamingAdapter.endsWithPotentialThinkStart(this.thinkTagBuffer)) {
-        const ltPosition = this.thinkTagBuffer.lastIndexOf('<');
-        if (ltPosition >= 0) {
-          const contentBefore = this.thinkTagBuffer.slice(0, ltPosition);
-          this.thinkTagBuffer = this.thinkTagBuffer.slice(ltPosition);
-          if (contentBefore !== '') {
-            this.ctx.appendContent(contentBefore);
-            const blockId = this.ensureContentStarted();
-            if (blockId !== null) {
-              this.appendTextSegment(blockId, contentBefore);
-              this.ctx.emitChunk('content', blockId, contentBefore);
-            }
-          }
-        }
-        return;
-      }
-
-      const content = this.thinkTagBuffer;
-      this.thinkTagBuffer = '';
-      if (content !== '') {
-        this.ctx.appendContent(content);
-        const blockId = this.ensureContentStarted();
-        if (blockId !== null) {
-          this.appendTextSegment(blockId, content);
-          this.ctx.emitChunk('content', blockId, content);
-        }
-      }
-      return;
-    }
-  }
+  onContentChunk(text: string): void { this.core.onContentChunk(text); }
+  onReasoningChunk(text: string): void { this.core.onReasoningChunk(text); }
+  onComplete(): void { this.core.onComplete(); }
+  finalizeAll(): void { this.core.finalizeAll(); }
 }

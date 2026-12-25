@@ -146,4 +146,87 @@ describe('tool_pack_executor.rs ToolPackExecutor', () => {
     expect([executor.name(), executor.canHandle('tool_pack'), executor.canHandle('builtin-tool_pack'), executor.canHandle('builtin-note_read'),
       executor.sensitivityLevel(), executor.managesCancellation()]).toEqual(['ToolPackExecutor', true, true, false, 'low', true]);
   });
+
+  it('isolates orphaned sub-tool writes and events after timeout or cancel synthesis', async () => {
+    // Timeout path: orphaned sub-tool settles late and tries to emit events and overwrite the synthetic block.
+    const emitterEvents: string[] = [];
+    let orphanCtx!: ExecutionContext;
+    let releaseOrphan!: (result: ToolResultInfo) => void;
+    const h = harness({
+      graceMs: 20,
+      dispatch: async (call, subCtx) => {
+        if (call.name === 'builtin-note_read') {
+          orphanCtx = subCtx;
+          return new Promise<ToolResultInfo>(resolve => { releaseOrphan = resolve; });
+        }
+        return { toolCallId: call.id, blockId: subCtx.block_id, toolName: call.name, input: call.arguments,
+          output: { ok: true }, success: true, durationMs: 1 };
+      },
+    });
+    h.ctx.emitter = {
+      emitStart: () => { emitterEvents.push('start'); },
+      emitEnd: () => { emitterEvents.push('end'); },
+      emitError: () => { emitterEvents.push('error'); },
+      emitChunk: () => { emitterEvents.push('chunk'); },
+    } as unknown as ExecutionContext['emitter'];
+    h.ctx.emitToolProgress = () => { emitterEvents.push('progress'); };
+
+    const timed = await h.run({ tools: [sub('note_read'), sub('qbank_list')], timeout: 1 });
+    expect(timed.output).toMatchObject({
+      status: 'partial',
+      results: [
+        { index: 0, success: false, error: 'tool_pack timeout: sub-tool did not complete within grace period' },
+        { index: 1, success: true },
+      ],
+    });
+    const eventsAfterFinalize = h.events.length;
+    const savedAfterFinalize = h.saved.length;
+    const emitterAfterFinalize = emitterEvents.length;
+
+    // Late orphan attempts every write/emit channel after synthetic finalization.
+    orphanCtx.emitToolCallEnd({ result: { stale: true }, durationMs: 9999 });
+    orphanCtx.emitToolCallError('late error');
+    orphanCtx.emitToolProgress('running', 99, 'stale');
+    orphanCtx.emitter.emitEnd('tool_call', orphanCtx.block_id, { stale: true }, null);
+    orphanCtx.saveToolBlock({
+      toolCallId: 'blk-tp-0', blockId: orphanCtx.block_id, toolName: 'builtin-note_read',
+      input: {}, output: { stale: true }, success: true, durationMs: 9999,
+    });
+    expect(() => orphanCtx.check_tool_block?.(
+      {} as never, 'sess_parent', { id: orphanCtx.block_id } as never,
+    )).toThrow(/already finalized/);
+    releaseOrphan({
+      toolCallId: 'blk-tp-0', blockId: orphanCtx.block_id, toolName: 'builtin-note_read',
+      input: {}, output: null, success: false, error: 'late failure', durationMs: 9999,
+    });
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    expect(h.events).toHaveLength(eventsAfterFinalize);
+    expect(h.saved).toHaveLength(savedAfterFinalize);
+    expect(emitterEvents).toHaveLength(emitterAfterFinalize);
+
+    // Cancellation path: orphaned sub-tool rejects late after synthetic cancellation block is saved.
+    const parent = new AbortController();
+    let rejectOrphan!: (error: Error) => void;
+    const c = harness({
+      graceMs: 20,
+      parent: parent.signal,
+      dispatch: () => new Promise<ToolResultInfo>((_resolve, reject) => { rejectOrphan = reject; }),
+    });
+    const running = c.run({ tools: [sub('note_read')] });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    parent.abort();
+    const cancelledResult = await running;
+    expect(cancelledResult).toMatchObject({
+      success: false,
+      output: { status: 'all_failed', results: [{ error: 'Tool execution was cancelled' }] },
+    });
+    const cancelEventsAfterFinalize = c.events.length;
+    const cancelSavedAfterFinalize = c.saved.length;
+
+    rejectOrphan(new Error('late orphan crash'));
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(c.events).toHaveLength(cancelEventsAfterFinalize);
+    expect(c.saved).toHaveLength(cancelSavedAfterFinalize);
+  }, 10_000);
 });

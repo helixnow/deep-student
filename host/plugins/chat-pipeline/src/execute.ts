@@ -14,11 +14,12 @@ import type { PipelineHistoryLoader } from './history-loader.ts';
 import { compileFrozenContext, type ContextCompilationPorts } from './context-compiler.ts';
 import { freezeExecutionContext } from './freeze-execution.ts';
 import type { LlmOcrModels } from '../../llm/api.ts';
-import { buildSystemPromptWithProfileAndAgents, type CanvasNoteInfo, type RendererCapabilities } from './prompt-builder.ts';
+import type { CanvasNoteInfo, RendererCapabilities } from './prompt-builder.ts';
 import { normalizeSendCompanionOptions } from './companion-context.ts';
 import { usableTokens } from './compaction-budget.ts';
 import { isConfigIdFormat } from './constants.ts';
 import { ToolLoop, errorMessage, type ToolLoopDependencies } from './tool-loop.ts';
+import { buildPromptPartsFromSources, collectPartialAdapterContent } from './turn-kernel.ts';
 import { StreamTimeoutError } from './stream-watchdog.ts';
 import type { CompactionOutcome } from './compaction-outcome.ts';
 import { compactionDidCompact, compactionIsFailed, compactionReasonCode, compactionTokenEstimates } from './compaction-outcome.ts';
@@ -250,14 +251,7 @@ export class PipelineExecution {
         ctx.terminalError = errorMessage(error);
         log.error(`[ChatV2::pipeline] Pipeline error for session=${sessionId}: ${ctx.terminalError}, attempting to save partial results...`);
       }
-      const adapter = ctx.currentAdapter;
-      if (adapter !== null) {
-        adapter.flushBuffersSilently();
-        if (ctx.finalContent === '') ctx.finalContent = adapter.getAccumulatedContent();
-        if (ctx.finalReasoning === null || ctx.finalReasoning === '') ctx.finalReasoning = adapter.getAccumulatedReasoning();
-        ctx.streamingThinkingBlockId ??= adapter.getThinkingBlockId();
-        ctx.streamingContentBlockId ??= adapter.getContentBlockId();
-        ctx.collectStreamedTextSegments(adapter.getTextSegments(), assistantId);
+      if (collectPartialAdapterContent(ctx)) {
         log.info(`[ChatV2::pipeline] Retrieved partial content from adapter on ${reason}: content_len=${utf8ByteLength(ctx.finalContent)}, reasoning_len=${ctx.finalReasoning === null ? 'None' : `Some(${utf8ByteLength(ctx.finalReasoning)})`}`);
       }
       try {
@@ -335,21 +329,7 @@ export class PipelineExecution {
 
   /** prompt.rs:58–94 */
   private async buildSystemPrompt(ctx: PipelineContext): Promise<string> {
-    const sources = this.deps.prompt;
-    const canvasNote = await sources.canvasNote(ctx);
-    const kernelResult = sources.memoryKernel ? await sources.memoryKernel(ctx) : { kernel: null, delta: null, handled: false };
-    // When MemoryProvider handled the session via frozen `<memory_kernel>`, skip legacy per-turn
-    // `<user_profile>` + `<learner_profile>` duplication inside `turnVolatile` (eliminating N× bloat).
-    const userProfile = kernelResult.handled ? null : await sources.userProfile(ctx);
-    const learnerProfile = kernelResult.handled ? null : sources.learnerProfile(ctx);
-    const pluginExtensions = sources.pluginExtensions ? await sources.pluginExtensions(ctx) : null;
-    const agents = sources.agentsInstructions(ctx);
-    const activeGoal = sources.activeGoal(ctx.sessionId);
-    const insightHints = sources.insightHints(ctx);
-    const rendererCapabilities = sources.rendererCapabilities();
-    const parts = buildSystemPromptWithProfileAndAgents({ options: ctx.options, sources: ctx.retrievedSources,
-      canvasNote, userProfile, learnerProfile, memoryKernel: kernelResult.kernel, memoryDelta: kernelResult.delta,
-      pluginExtensions, projectAgentsInstructions: agents, activeGoal, insightHints, rendererCapabilities });
+    const parts = await buildPromptPartsFromSources(this.deps.prompt, ctx, ctx.options, { sources: ctx.retrievedSources });
     ctx.turnVolatileContext = parts.turnVolatile;
     return parts.stableSystem;
   }
