@@ -16,8 +16,11 @@ export const CLOUD_CREDENTIAL_KEYS = [
 ] as const;
 
 export const SYNC_PREFERENCES = ['sync.include_plugins', 'sync.include_skills', 'sync.merge_strategy'] as const;
+export const PLUGIN_SCHEDULE_PREFIX = 'plugin.schedule.';
+export const ILINKBOT_ENABLED_KEY = 'plugin.ilinkbot.enabled';
 const DEVICE_STATE = new Set([
   ...SYNC_PREFERENCES,
+  ILINKBOT_ENABLED_KEY,
   'ds.sync.mergeStrategy.v1',
   CLOUD_CONFIG_SSOT_SETTING_KEY,
   ...CLOUD_CREDENTIAL_KEYS,
@@ -43,9 +46,9 @@ const DEVICE_STATE = new Set([
 
 export const WEBVIEW_MIRROR_KEY = 'webview.localstorage.backup';
 
-/** No restore can inherit consent to upload or trust executable skills from the originating device. */
+/** Execution history and grants belong to the destination, including in the WebView mirror. */
 export function isRestoreLocalSetting(key: string): boolean {
-  return DEVICE_STATE.has(key);
+  return DEVICE_STATE.has(key) || key.startsWith(PLUGIN_SCHEDULE_PREFIX);
 }
 
 /** Legacy snapshots can still contain plaintext settings from before SecureStore migration. */
@@ -141,7 +144,7 @@ function portablePreference(key: string, raw: unknown): string | null {
   // Only migrate the intended essay content as-is, even if it contains JSON examples.
   if (key.startsWith('essay.draft.') || key.startsWith('essay_draft_')) return raw;
   if (!PORTABLE_PREFERENCES.has(key) && (!isBackupEligibleKey(key) || key.startsWith('skill.builtin.'))) return null;
-  if (!/^\s*[\[{]/.test(raw)) return raw;
+  if (!/^\s*[{[]/.test(raw)) return raw;
   try {
     const clean = JSON.parse(raw, (field, value: unknown) => {
       const name = field.replace(/[_-]/g, '').toLowerCase();

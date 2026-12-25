@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QuickSyncNowButton } from '../QuickSyncNowButton';
 import { SyncSettingsSection } from '../SyncSettingsSection';
 import { SyncTab, type SyncTabProps } from '../data-governance/SyncTab';
-import { performAutoSyncOnce, useGlobalSyncStore } from '@/stores/syncStatusStore';
+import {
+  __resetSyncStrategyHydrationForTests,
+  performAutoSyncOnce,
+  useGlobalSyncStore,
+} from '@/stores/syncStatusStore';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 
 const fixture = vi.hoisted(() => ({
@@ -17,6 +21,19 @@ const fixture = vi.hoisted(() => ({
   sync: vi.fn(),
   getSyncStatus: vi.fn(async () => null),
   paired: vi.fn(),
+  strategy: 'manual',
+}));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === 'get_settings_by_prefix' && args?.prefix === 'sync.merge_strategy') {
+      return [['sync.merge_strategy', fixture.strategy, '2026-12-25T00:00:00Z']];
+    }
+    if (cmd === 'save_setting' && args?.key === 'sync.merge_strategy' && typeof args.value === 'string') {
+      fixture.strategy = args.value;
+      return null;
+    }
+    return null;
+  }),
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: fixture.t, i18n: { language: 'en-US' } }),
@@ -50,13 +67,15 @@ vi.mock('../data-governance/UnsyncedItemsPanel', () => ({ UnsyncedItemsPanel: ()
 vi.mock('../data-governance/SyncQuarantinePanel', () => ({ SyncQuarantinePanel: () => null }));
 
 describe('cloud sync entry guards with the application sync store', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    fixture.strategy = 'manual';
+    __resetSyncStrategyHydrationForTests();
     fixture.load.mockResolvedValue(fixture.config);
     fixture.gap.mockResolvedValue({ has_gap: false });
     fixture.list.mockResolvedValue([]);
     fixture.sync.mockResolvedValue({ success: true, skipped_changes: 0 });
-    useGlobalSyncStore.getState().setSyncStrategy('manual');
+    await useGlobalSyncStore.getState().hydrateSyncStrategy(true);
   });
 
   afterEach(() => {
@@ -80,7 +99,7 @@ describe('cloud sync entry guards with the application sync store', () => {
     expect(button).toBeDisabled();
     expect(await performAutoSyncOnce()).toBe('skipped_busy');
     await act(async () => release());
-    expect(fixture.sync).toHaveBeenCalledExactlyOnceWith('bidirectional', fixture.config, 'manual');
+    expect(fixture.sync).toHaveBeenCalledExactlyOnceWith('bidirectional', fixture.config, 'manual', undefined, expect.any(Function));
     expect(button).toBeEnabled();
     expect(useSystemStatusStore.getState().maintenanceMode).toBe(false);
   });
@@ -106,7 +125,7 @@ describe('cloud sync entry guards with the application sync store', () => {
     render(<SyncSettingsSection embedded />);
     await act(async () => { fireEvent.click(screen.getByText('pair-download')); });
     expect(fixture.paired).toHaveBeenCalledExactlyOnceWith(false);
-    expect(fixture.sync).toHaveBeenCalledExactlyOnceWith('download', fixture.config, 'manual');
+    expect(fixture.sync).toHaveBeenCalledExactlyOnceWith('download', fixture.config, 'manual', undefined, expect.any(Function));
   });
 
   it('does not sync the stored target when the form changes during preflight', async () => {

@@ -6,6 +6,8 @@
 import * as fs from 'node:fs';
 import path from 'node:path';
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
+import { WorkspaceSchemaVersionError } from '../../../../platform/storage/workspace-schema-version.ts';
+import { withWorkspaceProbe } from '../../../../platform/storage/workspace-probe.node.ts';
 import { silentWorkspaceLogger, type WorkspaceLogger } from './logger.ts';
 import {
   cancelReadyWorkspaceDeletion,
@@ -13,7 +15,7 @@ import {
 } from '../../../../platform/storage/file-deletion-queue.ts';
 import { readyOrPublishedDeletionExists, workspaceIndexExists } from '../../repository/chat-v2-repository.ts';
 import {
-  applyWorkspaceSchema, checkpointTruncate, errorMessage, migrateWorkspaceSchema, quickCheck,
+  applyWorkspaceSchema, checkpointTruncate, errorMessage, migrateWorkspaceSchema, quickCheck, readUserVersion,
   configureDeletionJournal, enableDeletionJournalForeignKeys, workspaceOwner,
 } from '../../repository/schema.ts';
 import { chronoStamp, civilTime, nowEpochNanos } from '../../../../platform/time/index.ts';
@@ -24,6 +26,7 @@ export const WORKSPACE_ID_MAX_LEN = 128;
 /** 打开数据库文件的注入点（产线 = ctx.storage.openFile，测试 = node:sqlite 适配器）。 */
 export interface WorkspaceStoreIo {
   open(dbPath: string, mustExist?: boolean): SqlExecutor;
+  openReadOnly?(dbPath: string): SqlExecutor;
   close?(db: SqlExecutor): void;
 }
 
@@ -38,6 +41,55 @@ export function validateWorkspaceId(workspaceId: string): void {
   }
   if (!/^[A-Za-z0-9_-]+$/.test(workspaceId)) {
     throw new Error(`Invalid workspace_id ${JSON.stringify(workspaceId)}: only [A-Za-z0-9_-] characters are allowed`);
+  }
+}
+
+/** Only a positive corruption diagnosis permits removal without a version. */
+function isCorruptDatabase(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const detail = error.cause instanceof Error ? error.cause : error;
+  const { sqliteCode, code, errcode } = detail as Error & { sqliteCode?: string; code?: string; errcode?: number };
+  return sqliteCode === 'SQLITE_NOTADB' || sqliteCode === 'SQLITE_CORRUPT'
+    || code === 'SQLITE_NOTADB' || code === 'SQLITE_CORRUPT'
+    || (code === 'ERR_SQLITE_ERROR' && (errcode === 26 || errcode === 11));
+}
+
+function probeWorkspace(io: WorkspaceStoreIo, dbPath: string, checkIntegrity = false): string | null {
+  const label = path.basename(dbPath);
+  try {
+    return withWorkspaceProbe(dbPath, label, (file, mode) => {
+      const probe = io.openReadOnly && mode !== 'copy' ? io.openReadOnly(file) : io.open(file, true);
+      try {
+        readUserVersion(probe, label);
+        if (!checkIntegrity) return null;
+        // 只有 quick_check 明确报告损坏时才隔离旧库。
+        try { return quickCheck(probe); } catch { return null; }
+      } finally { io.close?.(probe); }
+    });
+  } catch (error) {
+    if (error instanceof WorkspaceSchemaVersionError || isCorruptDatabase(error)) throw error;
+    // A locked or temporarily unreadable database must not look like a missing workspace.
+    throw new WorkspaceSchemaVersionError(`无法检查工作区数据库 ${label} 的 user_version: ${errorMessage(error)}`, { cause: error });
+  }
+}
+
+function checkBorrowedVersion(db: SqlExecutor, dbPath: string): void {
+  try { readUserVersion(db, path.basename(dbPath)); }
+  catch (error) {
+    if (error instanceof WorkspaceSchemaVersionError) throw error;
+    throw new WorkspaceSchemaVersionError(errorMessage(error), { cause: error });
+  }
+}
+
+/** 实际连接再次校验，防止探测后文件被替换。 */
+function openWorkspace(io: WorkspaceStoreIo, dbPath: string, mustExist: boolean): SqlExecutor {
+  const db = io.open(dbPath, mustExist);
+  try {
+    checkBorrowedVersion(db, dbPath);
+    return db;
+  } catch (error) {
+    io.close?.(db);
+    throw error;
   }
 }
 
@@ -112,57 +164,48 @@ export class WorkspaceDatabase {
 
     // 在打开/新建同名数据库前先收敛崩溃遗留的 prepared intent；恢复完成后再
     // 创建同 ID 工作区属于显式重建，应取消尚未发布的旧 tombstone。
+    let checkResult: string | null = null;
     const journal = openDeletionJournal(io, workspacesDir);
-    if (journal) {
-      try {
+    try {
+      if (journal) {
         try {
           recoverWorkspaceDeletions(journal, workspacesDir);
         } catch (error) {
           throw new Error(`Failed to recover workspace deletion intent: ${errorMessage(error)}`);
         }
+      }
+      if (fs.existsSync(dbPath)) checkResult = probeWorkspace(io, dbPath, !mustExist);
+      if (journal && !mustExist) {
         try {
-          if (!mustExist) cancelReadyWorkspaceDeletion(journal, workspaceId);
+          cancelReadyWorkspaceDeletion(journal, workspaceId);
         } catch (error) {
           throw new Error(`Failed to cancel recreated workspace deletion: ${errorMessage(error)}`);
         }
-      } finally {
-        io.close?.(journal);
       }
+    } finally {
+      if (journal) io.close?.(journal);
     }
 
-    if (!mustExist && fs.existsSync(dbPath)) {
-      let checkResult: string | null = null;
+    if (checkResult !== null && checkResult !== 'ok') {
+      const timestamp = chronoStamp(civilTime(nowEpochNanos(), false), '', false).replaceAll('-', '').replace('T', '');
+      const corruptPath = path.join(workspacesDir, `ws_${workspaceId}.db.corrupt-${timestamp}`);
       try {
-        const probe = io.open(dbPath);
-        try {
-          checkResult = quickCheck(probe);
-        } finally {
-          io.close?.(probe);
-        }
-      } catch {
-        checkResult = null;
+        fs.renameSync(dbPath, corruptPath);
+      } catch (error) {
+        throw new Error(`Failed to move corrupt workspace database: ${errorMessage(error)}`);
       }
-      if (checkResult !== null && checkResult !== 'ok') {
-        const timestamp = chronoStamp(civilTime(nowEpochNanos(), false), '', false).replaceAll('-', '').replace('T', '');
-        const corruptPath = path.join(workspacesDir, `ws_${workspaceId}.db.corrupt-${timestamp}`);
+      for (const [suffix, target] of [['-wal', `${corruptPath}.wal`], ['-shm', `${corruptPath}.shm`]] as const) {
+        const sidecar = path.join(workspacesDir, `ws_${workspaceId}.db${suffix}`);
+        if (!fs.existsSync(sidecar)) continue;
         try {
-          fs.renameSync(dbPath, corruptPath);
-        } catch (error) {
-          throw new Error(`Failed to move corrupt workspace database: ${errorMessage(error)}`);
-        }
-        for (const [suffix, target] of [['-wal', `${corruptPath}.wal`], ['-shm', `${corruptPath}.shm`]] as const) {
-          const sidecar = path.join(workspacesDir, `ws_${workspaceId}.db${suffix}`);
-          if (!fs.existsSync(sidecar)) continue;
-          try {
-            fs.renameSync(sidecar, target);
-          } catch (error) { // boundary-allow empty-catch: 损坏库 sidecar 重命名失败忽略，主库已隔离（Rust 同样忽略）
-            void error;
-          }
+          fs.renameSync(sidecar, target);
+        } catch (error) { // boundary-allow empty-catch: 损坏库 sidecar 重命名失败忽略，主库已隔离（Rust 同样忽略）
+          void error;
         }
       }
     }
 
-    const db = io.open(dbPath, mustExist);
+    const db = openWorkspace(io, dbPath, mustExist);
     try {
       // Reading an index entry must not initialize a missing, empty or
       // unrelated database. It also cannot cancel a pending deletion.
@@ -187,6 +230,13 @@ export class WorkspaceDatabase {
   }
 
   getConnection(): SqlExecutor {
+    const db = this.openHandle();
+    // 任务和睡眠管理器会跨越同步或原地升级，借用时也要检查实际版本。
+    checkBorrowedVersion(db, this.dbPathValue);
+    return db;
+  }
+
+  private openHandle(): SqlExecutor {
     if (this.maintenance) {
       throw new Error('Workspace database is in maintenance mode (backup/restore in progress)');
     }
@@ -198,13 +248,17 @@ export class WorkspaceDatabase {
 
   enterMaintenanceMode(): void {
     if (this.maintenance) throw new Error('工作区数据库已经处于维护模式');
-    const db = this.getConnection();
+    const db = this.openHandle();
     this.maintenance = true;
     try {
       try {
+        readUserVersion(db, path.basename(this.dbPathValue));
         checkpointTruncate(db);
       } catch (error) {
-        throw new Error(`工作区 WAL checkpoint 失败: ${errorMessage(error)}`);
+        // An upgraded workspace can be released for rescue, but must not be checkpointed here.
+        if (!(error instanceof WorkspaceSchemaVersionError)) {
+          throw new Error(`工作区 WAL checkpoint 失败: ${errorMessage(error)}`);
+        }
       }
       if (this.io.close) this.io.close(db);
       this.db = null;
@@ -222,8 +276,10 @@ export class WorkspaceDatabase {
   exitMaintenanceMode(): void {
     let db: SqlExecutor;
     try {
-      db = this.io.open(this.dbPathValue, true);
+      probeWorkspace(this.io, this.dbPathValue);
+      db = openWorkspace(this.io, this.dbPathValue, true);
     } catch (error) {
+      if (error instanceof WorkspaceSchemaVersionError) throw error;
       throw new Error(`重建工作区连接池失败: ${errorMessage(error)}`);
     }
     this.db = db;
@@ -241,6 +297,13 @@ export class WorkspaceDatabase {
   static deleteDatabase(io: WorkspaceStoreIo, workspacesDir: string, workspaceId: string): void {
     validateWorkspaceId(workspaceId);
     const dbPath = path.join(workspacesDir, `ws_${workspaceId}.db`);
+    if (fs.lstatSync(dbPath, { throwIfNoEntry: false })?.isFile()) {
+      try {
+        probeWorkspace(io, dbPath);
+      } catch (error) {
+        if (!isCorruptDatabase(error)) throw error;
+      }
+    }
     const journal = openDeletionJournal(io, workspacesDir);
     if (!journal) {
       throw new Error('chat_v2.db 不存在，无法持久化工作区删除意图；已拒绝物理删除');
@@ -306,8 +369,18 @@ export class WorkspaceDatabaseManager {
     this.logger = logger;
   }
 
-  getOrCreate(workspaceId: string, mustExist = false): WorkspaceDatabase {
+  assertAvailable(workspaceId: string): void {
     if (this.maintenance) throw new Error('Workspace databases are in maintenance mode (backup/restore in progress)');
+    const db = this.databases.get(workspaceId);
+    if (db?.isInMaintenanceMode()) {
+      throw new Error(`Workspace database is in maintenance mode: ${workspaceId}`);
+    }
+    // 其他连接可原地升级。复用当前句柄检查，无需重新打开或迁移工作区。
+    db?.getConnection();
+  }
+
+  getOrCreate(workspaceId: string, mustExist = false): WorkspaceDatabase {
+    this.assertAvailable(workspaceId);
     const existing = this.databases.get(workspaceId);
     if (existing) return existing;
     const db = WorkspaceDatabase.create(this.io, this.workspacesDir, workspaceId, this.logger, mustExist);
@@ -317,6 +390,13 @@ export class WorkspaceDatabaseManager {
 
   enterMaintenanceMode(): void {
     if (this.maintenance) throw new Error('工作区数据库已经处于维护模式');
+    // An earlier reopen failure must be retried explicitly. Do not close
+    // healthy databases or reacquire the global barrier in the meantime.
+    for (const db of this.databases.values()) {
+      if (db.isInMaintenanceMode()) {
+        throw new Error(`Workspace database is in maintenance mode: ${db.workspaceId}`);
+      }
+    }
     this.maintenance = true;
     const entered: WorkspaceDatabase[] = [];
     try {
@@ -329,28 +409,41 @@ export class WorkspaceDatabaseManager {
       for (const db of entered) {
         try { db.exitMaintenanceMode(); } catch (rollbackError) { failures.push(rollbackError); }
       }
-      this.maintenance = [...this.databases.values()].some(db => db.isInMaintenanceMode());
-      throw new Error(`工作区无法进入维护模式: ${failures.map(errorMessage).join('; ')}`);
+      this.maintenance = false;
+      const message = `工作区无法进入维护模式: ${failures.map(errorMessage).join('; ')}`;
+      if (failures.some(failure => failure instanceof WorkspaceSchemaVersionError)) {
+        throw new WorkspaceSchemaVersionError(message);
+      }
+      throw new Error(message);
     }
   }
 
   exitMaintenanceMode(onRemoved?: (workspaceId: string) => void): void {
     const failures: string[] = [];
+    let incompatible = false;
     for (const db of this.databases.values()) {
       if (!db.isInMaintenanceMode()) continue;
       try {
-        if (!fs.lstatSync(db.dbPath, { throwIfNoEntry: false })) {
-          this.remove(db.workspaceId);
+        // Only the original maintenance pass can intentionally remove a
+        // workspace. A missing file on retry still belongs to the failed DB.
+        if (this.maintenance && !fs.lstatSync(db.dbPath, { throwIfNoEntry: false })) {
+          this.databases.delete(db.workspaceId);
           onRemoved?.(db.workspaceId);
           continue;
         }
         db.exitMaintenanceMode();
-      } catch (error) { failures.push(`${db.workspaceId}: ${errorMessage(error)}`); }
+      } catch (error) {
+        if (error instanceof WorkspaceSchemaVersionError) incompatible = true;
+        failures.push(`${db.workspaceId}: ${errorMessage(error)}`);
+      }
     }
-    if (failures.length > 0) {
-      throw new Error(`工作区无法退出维护模式（失败工作区保持 fail-close）: ${failures.join('; ')}`);
-    }
+    // Failed handles remain closed and individually locked in the map.
     this.maintenance = false;
+    if (failures.length > 0) {
+      const message = `工作区无法退出维护模式（失败工作区保持 fail-close）: ${failures.join('; ')}`;
+      if (incompatible) throw new WorkspaceSchemaVersionError(message);
+      throw new Error(message);
+    }
   }
 
   isInMaintenanceMode(): boolean {
@@ -359,6 +452,7 @@ export class WorkspaceDatabaseManager {
 
   /** Rust drops the manager's `Arc` and the pool closes with it; an open handle here would block the file delete on Windows. */
   remove(workspaceId: string): WorkspaceDatabase | undefined {
+    this.assertAvailable(workspaceId);
     const db = this.databases.get(workspaceId);
     if (db) {
       this.databases.delete(workspaceId);

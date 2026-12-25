@@ -4,14 +4,16 @@ import { isRecordHeldByV5HeadCommit } from './v5-head-commit.ts';
 import { parseSyncChange, type EngineChange } from '../src/change-payload.ts';
 import { isProtectedSyncTable } from '../src/classification.ts';
 import { SyncError } from '../src/errors.ts';
-import type { DbJson } from '../../../platform/util/lossless-json.ts';
+import { isJsonObject, type DbJson } from '../../../platform/util/lossless-json.ts';
 import { applyDownloadedChangesWithConflictGuard } from './apply.ts';
 import { ensureConflictTable, saveConflictRecord, type ConflictPolicy } from './conflict-resolver.ts';
 import { keyOf } from './apply-shared.ts';
-import { logicalRecordId } from './sqlite-values.ts';
+import { lwwTimestampMillis } from '../src/lww.ts';
+import { readUpsertVersion, rowClock } from './upsert-versions.ts';
+import { logicalRecordId, tableExists } from './sqlite-values.ts';
 import { checkPendingFilePurges } from './file-purge-conflict.ts';
 import { touchesPendingRecordDecision } from './conflicts.ts';
-import { ensureQuarantineTable, pendingOwnerDecisions, quarantineBaseline, syncPayloadHash } from './apply-quarantine.ts';
+import { ensureQuarantineTable, pendingOwnerDecisions, quarantineBaseline, stableSyncValueHash, syncPayloadHash } from './apply-quarantine.ts';
 
 export { ensureQuarantineTable, quarantineChange, stableSyncValueHash, syncPayloadHash } from './apply-quarantine.ts';
 
@@ -88,6 +90,62 @@ function markQuarantineAttempt(db: SqlExecutor, quarantineId: number | bigint, e
   }
 }
 
+// Both shards can be quarantined against an absent note. After retrying the
+// first, the database has changed. Accept only the exact previous publication
+// and its replacement body. The normal apply guard still checks drift and FKs.
+function continuesNotePublication(db: SqlExecutor, change: EngineChange, candidate: QuarantineCandidate): boolean {
+  const { table_name: table, record_id: id, source_device_id: source, source_seq: seq, data } = change;
+  if (change.database_name !== 'vfs' || !source || !seq || BigInt(seq) <= 1n || !change.suppress_change_log
+      || candidate.deferred_with_local_edit || candidate.replay_policy !== null
+      || candidate.baseline_hash !== stableSyncValueHash(null) || !tableExists(db, '__change_log')) return false;
+  const update = table === 'notes' && change.operation === 'Update';
+  const remove = table === 'resources' && change.operation === 'Delete' && change.hard_delete && data === null;
+  if (!update && !remove) return false;
+
+  if (!db.get(`SELECT 1 FROM __sync_quarantine WHERE id=? AND source_device_id=? AND source_seq=?
+      AND table_name=? AND record_id=? AND operation=? AND payload_hash=? AND baseline_json='null'`,
+      [candidate.id, source, seq, table, id, change.operation.toUpperCase(), candidate.payload_hash])) return false;
+
+  const current = BigInt(seq);
+  const previous = current - 1n;
+  function published(name: string, key: string, index: bigint) {
+    if (db.get('SELECT 1 FROM __change_log WHERE table_name=? AND record_id=? AND sync_version=0', [name, key])) return;
+    const target = { ...change, table_name: name, record_id: key };
+    if (isRecordHeldByV5HeadCommit(db, target)) return;
+    const live = getRecordData(db, name, key, 'id');
+    if (!isJsonObject(live) || live.deleted_at != null) return;
+    const clock = rowClock(name, live);
+    const version = clock && readUpsertVersion(db, target, live, clock);
+    if (version && version.sourceDeviceId === source && version.sourceSeq === index) return live;
+  }
+
+  function noteBody(key: string, noteId: string, index: bigint) {
+    const body = published('resources', key, index);
+    return body?.source_table === 'notes' && body.source_id === noteId && body.type === 'note';
+  }
+
+  const old = published(table, id, previous);
+  if (!old) return false;
+  const clock = rowClock(table, old);
+  if (clock === null) return false;
+  const before = lwwTimestampMillis(clock);
+  const after = lwwTimestampMillis(change.changed_at);
+  if (before === null || after === null || after <= before) return false;
+  if (update) {
+    if (!isJsonObject(data) || data.id !== id || data.deleted_at != null || data.created_at !== old.created_at
+        || rowClock(table, data) !== change.changed_at || typeof old.resource_id !== 'string'
+        || typeof data.resource_id !== 'string' || data.resource_id === old.resource_id) return false;
+    return noteBody(old.resource_id, id, previous) && noteBody(data.resource_id, id, current);
+  }
+  // An explicit removal can follow only the same shard's verified switch to
+  // a different body. A referenced or locally edited resource stays protected.
+  if (old.type !== 'note' || old.source_table !== 'notes' || typeof old.source_id !== 'string'
+      || (old.ref_count !== 0 && old.ref_count !== 0n) || db.get('SELECT 1 FROM notes WHERE resource_id=?', [id])) return false;
+  const note = published('notes', old.source_id, current);
+  return typeof note?.resource_id === 'string' && note.resource_id !== id
+    && noteBody(note.resource_id, old.source_id, current);
+}
+
 function replayQuarantineCandidate(
   db: DatabaseHandle,
   idColumnMap: ReadonlyMap<string, string> | null,
@@ -114,7 +172,8 @@ function replayQuarantineCandidate(
   checkPendingFilePurges(db, [change]);
   if (touchesPendingRecordDecision(db, [change])) return false;
   const [, currentBaselineHash] = quarantineBaseline(db, change);
-  if (baselineHash === '' || currentBaselineHash !== baselineHash) {
+  if (baselineHash === '' || (currentBaselineHash !== baselineHash
+      && !continuesNotePublication(db, change, candidate))) {
     return resolveChangedBaseline(db, quarantineId, change, idColumnMap, hooks);
   }
   const legacyHeadDeferral = candidate.replay_policy === null && candidate.error?.includes('V5 head');

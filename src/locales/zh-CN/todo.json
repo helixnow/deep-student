@@ -566,7 +566,8 @@
     "pomodoroProgress": "已完成 {{done}}/{{total}} 个番茄",
     "textSaveFailed": "未能保存修改，已保留输入内容。",
     "saved": "已保存",
-    "deleteConfirm": "确认删除？可撤销"
+    "deleteConfirm": "确认删除？可撤销",
+    "overwriteWithDraft": "用草稿覆盖"
   },
   "fields": {
     "status": "状态",

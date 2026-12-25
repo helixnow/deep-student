@@ -1063,7 +1063,8 @@ export function composeExecution(input: ExecutionCompositionInput): ExecutionDep
 /** multi_variant.rs runtime: requires the L04 variant owner (createParallelExecutionManager). */
 export function composeVariants(ctx: Context, owner: ExecutionOwnerStore, execution: ExecutionDependencies,
   toolFace: SessionToolFaceBaselines, missing: MissingCapabilityLog,
-  compactForRequest: VariantDependencies['compactForRequest']): VariantDependencies {
+  compactForRequest: VariantDependencies['compactForRequest'],
+  runOverflowCompaction?: VariantDependencies['runOverflowCompaction']): VariantDependencies {
   const service = ctx.chatSession as unknown as Record<string, unknown>;
   const create = service.createParallelExecutionManager;
   if (typeof create !== 'function') {
@@ -1084,6 +1085,7 @@ export function composeVariants(ctx: Context, owner: ExecutionOwnerStore, execut
     prompt: execution.prompt,
     loadEffectiveSkillState: execution.loadEffectiveSkillState,
     compactForRequest,
+    ...(runOverflowCompaction === undefined ? {} : { runOverflowCompaction }),
     buildRetrievalPageImageInjection: (results, budget) => buildRetrievalPageImageInjection(results, budget, ctx),
     buildBrowserScreenshotImageInjection: createBrowserScreenshotInjector(ctx, log),
     incrementResourceRefsWithinSave: ids => {

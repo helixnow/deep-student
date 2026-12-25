@@ -21,7 +21,8 @@ import { executeDownload, executeBidirectional, type SyncExecutionResult, type P
 import { commitDownloadProgress, type DownloadChangesResult } from './download-changes.ts';
 import { uploadManifest } from './manifest-upload.ts';
 import { uploadEnrichedChanges } from './upload-changes.ts';
-import { publishFileDeletions, runFileLevelSync, FileLevelProgress, type FileLevelSyncOptions } from './file-level-sync.ts';
+import { resumeRecordUpload } from './upload-recovery.ts';
+import { publishFileDeletionsWithOutcome, runFileLevelSync, FileLevelProgress, type FileLevelSyncOptions } from './file-level-sync.ts';
 import { OptionalEmitter } from './emitter.ts';
 
 /** Shared orchestration boundary; the production caller uses ctx.sync's public multi-DB apply. */
@@ -258,13 +259,13 @@ export async function commitBidirectionalDownload(
   const partition = partitionUploadCandidatesAfterDownload(enriched, appliedKeys, deferred, downloaded.changes, options.localStorage);
   if (partition.supersededByDownload.length === 0) {
     await commitDownloadProgressIfNeeded(storage, downloaded, options);
-    return { ...partition, markedSuperseded: new Map() as MarkedChanges };
+    return partition;
   }
   const outgoing = new Set(partition.toUpload.map(logKey));
   const superseded = partition.supersededByDownload.filter(change => !outgoing.has(logKey(change)));
   const markedSuperseded = markUploadedChanges(options.localStorage, superseded, false, options.logger);
   await commitDownloadProgressIfNeeded(storage, downloaded, options, markedSuperseded);
-  return { ...partition, markedSuperseded, toMark: partition.toMark.filter(change => outgoing.has(logKey(change))) };
+  return { ...partition, toMark: partition.toMark.filter(change => outgoing.has(logKey(change))) };
 }
 
 export async function executeDownloadWithProgress(
@@ -296,11 +297,29 @@ export async function executeDownloadWithProgress(
   if (report.failed) { result.success = false; if (report.warning !== null) append(result, report.warning); }
   return [result, skipped];
 }
+export async function finishBidirectionalFileSync(
+  storage: CloudStorage, options: SyncPassOptions, coordinator: Maintenance | null,
+  result: SyncExecutionResult, skipped: number, progress?: FileLevelProgress,
+): Promise<void> {
+  const { status, warning } = await publishFileDeletionsWithOutcome(storage, options, coordinator, 'Bidirectional', skipped);
+  if (options.isCancelled?.()) throw new Error('同步已取消');
+  if (status !== 'completed' || warning !== null) {
+    result.success = false;
+    if (warning !== null) append(result, warning);
+    if (status !== 'deferred_before_write') return;
+  }
+  const download = await runFileLevelSync(storage, options.localStorage.locations.activeDir, 'Download', options, coordinator, progress);
+  if (download.failed) { result.success = false; if (download.warning !== null) append(result, download.warning); }
+}
+
 export async function executeBidirectionalWithProgress(
   storage: CloudStorage, enriched: readonly EngineChange[], pending: PendingChangeSummary, local: SyncManifest, strategy: MergeStrategy,
   options: SyncPassOptions, coordinator: Maintenance | null, emitter: OptionalEmitter,
 ): Promise<[SyncExecutionResult, number]> {
   await enforcePruneGapCheck(storage, options);
+  const resumed = await resumeRecordUpload(storage, enriched, options);
+  enriched = resumed.rows;
+  const { recovery } = resumed;
   let result: SyncExecutionResult, ids: (number | bigint)[], downloaded: DownloadChangesResult;
   try { [result, ids, downloaded] = await executeBidirectional(storage, pending, local, strategy, options, options.openState, options.compression); }
   catch (error) { throw new Error(`双向同步失败: ${message(error)}`); }
@@ -314,17 +333,18 @@ export async function executeBidirectionalWithProgress(
     markApplyFailuresVisible(result, applied); ensureDownloadApplyIsDurable(applied); appliedKeys = applied.applied_keys; skippedWarning(result, skipped);
     await emitter.emitApplying(total, total, null);
   }
-  const { toUpload: filtered, supersededByDownload, toMark, markedSuperseded } =
+  const { toUpload: filtered, supersededByDownload, toMark } =
     await commitBidirectionalDownload(storage, downloaded, options, enriched, appliedKeys);
   if (!result.success) return [result, skipped];
   if (filtered.length < enriched.length) options.logger.info(`[data_governance] 双向同步: 已从上传列表中剔除 ${enriched.length - filtered.length} 条被下载覆盖或存在未决冲突的记录`);
   result.changes_uploaded = 0;
   const active = options.localStorage.locations.activeDir;
+  options = { ...options, deferredPluginManifests: new Set() };
   const upload = await runFileLevelSync(storage, active, 'Upload',
     { ...options, recoverWorkspacePlaceholders: true }, coordinator, new FileLevelProgress(emitter, 60, 70), filtered);
   if (upload.failed) { result.success = false; if (upload.warning !== null) append(result, upload.warning); return [result, skipped]; }
-  if (filtered.length > 0) {
-    await emitter.emitUploading(0, filtered.length, null);
+  if (filtered.length > 0 || recovery.retry) {
+    if (filtered.length) await emitter.emitUploading(0, filtered.length, null);
     let last = 0;
     const progress = (done: number, bytes: number) => {
       if (!(bytes > 0 && done >= bytes)) { const now = Math.max(0, Date.now()); if (Math.max(0, now - last) < 100) return; last = now; }
@@ -332,9 +352,9 @@ export async function executeBidirectionalWithProgress(
       emitter.emitForceSync({ operation_id: null, outcome: null, phase: 'uploading', percent, current: done, total: bytes,
         current_item: null, speed_bytes_per_sec: null, eta_seconds: null, error: null });
     };
-    try { await uploadEnrichedChanges(storage, filtered, options, options.openState, options.compression, progress); }
+    try { await uploadEnrichedChanges(storage, filtered, { ...options, recovery }, options.openState, options.compression, progress); }
     catch (error) { throw new Error(`上传变更失败: ${message(error)}`); }
-    await emitter.emitUploading(filtered.length, filtered.length, null);
+    if (filtered.length) await emitter.emitUploading(filtered.length, filtered.length, null);
     result.changes_uploaded = filtered.length;
   }
   const marked = markUploadedChanges(options.localStorage, toMark, false, options.logger);
@@ -344,23 +364,17 @@ export async function executeBidirectionalWithProgress(
   if (ids.length > 0) options.logger.debug(`[data_governance] 双向同步标记变更完成: ${ids.length} 条`);
   try {
     const refreshed = collectLocalManifest(options.localStorage, options.deviceId, false).manifest;
-    await uploadManifest(storage, refreshed, options, options.openState);
+    await uploadManifest(storage, refreshed, options, options.openState, recovery.instanceId);
   }
   catch (error) {
     rollbackMarkedChanges(options.localStorage, marked, options.logger);
-    rollbackMarkedChanges(options.localStorage, markedSuperseded, options.logger);
     throw new Error(`上传刷新清单失败: ${message(error)}`);
   }
   // mod.rs:3510,3893: authoritative replacement is disabled in the Rust build.
+  recovery.receipts.finish();
   options.logger.info('[sync] 跳过 v1 UPSERT-only 快照发布：权威 replace/delete-set 协议尚未启用');
-  const deletionWarning = await publishFileDeletions(storage, options, coordinator, 'Bidirectional', skipped);
-  if (deletionWarning) {
-    result.success = false;
-    append(result, deletionWarning);
-    return [result, skipped];
-  }
-  const download = await runFileLevelSync(storage, active, 'Download', options, coordinator, new FileLevelProgress(emitter, 85, 100));
-  if (download.failed) { result.success = false; if (download.warning !== null) append(result, download.warning); }
+  await finishBidirectionalFileSync(storage, options, coordinator, result, skipped, new FileLevelProgress(emitter, 85, 100));
+  if (!result.success) return [result, skipped];
   options.logger.info('[sync] 自动 prune 已禁用：当前快照不具备权威 replace/delete-set 语义');
   archiveSyncedChangeLogs(options.localStorage, 30, options.deviceId, options.logger);
   return [result, skipped];

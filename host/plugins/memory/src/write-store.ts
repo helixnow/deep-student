@@ -7,7 +7,9 @@
  * The facade remains on `MemoryServiceImpl`; this store owns the write logic.
  */
 import { reviseFactLines } from './fact-revision.ts';
-import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
+import type {
+  DatabaseHandle, SqlExecutor, TransactionBehavior, TransactionScope,
+} from '../../../platform/storage/api.ts';
 import type {
   BatchOperationResult, MemoryPurpose, MemoryReadOutput, MemoryType, MemoryWriteOutput,
   SmartWriteOutput,
@@ -71,7 +73,7 @@ export function resolveFactHardRejectReason(title: string, content: string): str
 }
 
 export interface WriteStoreHost {
-  readonly db: DatabaseHandle;
+  readonly db: SqlExecutor;
   readonly hostContext: import('@deepseek-ai/cordis').Context;
   readonly deps: MemoryVfsDependencies;
   readonly config: MemoryConfig;
@@ -103,7 +105,8 @@ export interface WriteStoreHost {
   isNoteInMemoryRoot(noteId: string, rootId: string): boolean;
   ensureFolder(rootId: string, path: string): string;
   assertWriteFolder?(rootId: string, folderId: string): void;
-  withDbOverride<T>(db: DatabaseHandle, fn: () => T): T;
+  withTransaction(tx: TransactionScope): WriteStoreHost;
+  runInTransaction<T>(fn: (txHost: WriteStoreHost) => T, behavior?: TransactionBehavior): T;
 }
 
 export class MemoryWriteStore {
@@ -189,32 +192,25 @@ export class MemoryWriteStore {
   }
 
   private updateWithPending(note: VfsNote, title: string | null, content: string | null, append = false): VfsNote {
-    const mutate = () => {
-      this.host.ensureNoteWritable(note.id);
+    return this.host.runInTransaction(txHost => {
+      txHost.ensureNoteWritable(note.id);
       const finalContent = append
-        ? `${getNoteContent(this.host.deps, this.host.db, note.id)}\n\n${content}` : content;
-      const updated = updateNote(this.host.deps, this.host.db, note.id, {
+        ? `${getNoteContent(txHost.deps, txHost.db, note.id)}\n\n${content}` : content;
+      const updated = updateNote(txHost.deps, txHost.db, note.id, {
         ...(title === null ? {} : { title }),
         ...(finalContent === null ? {} : { content: finalContent }),
         expectedUpdatedAt: note.updatedAt,
       });
-      markPending(this.host.deps, this.host.db, updated.resourceId);
+      markPending(txHost.deps, txHost.db, updated.resourceId);
       return updated;
-    };
-    return this.host.inOuterTransaction()
-      ? mutate()
-      : this.host.vfsDatabase.transaction(
-          tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, mutate),
-          { behavior: 'immediate' },
-        );
+    }, 'immediate');
   }
 
   /** Only the last live owner may retire the resource. Queue insertion is
    * mandatory: if it fails, the surrounding transaction restores the note. */
-  private deleteInTransaction(note: VfsNote): boolean {
-    const { db, deps } = this.host;
-    deleteNoteWithFolderItem(deps, db, note.id);
-    return this.retireUnreferencedResource(db, note.resourceId);
+  private deleteInTransaction(host: WriteStoreHost, note: VfsNote): boolean {
+    deleteNoteWithFolderItem(host.deps, host.db, note.id);
+    return this.retireUnreferencedResource(host.db, note.resourceId);
   }
 
   retireUnreferencedResource(db: SqlExecutor, resourceId: string): boolean {
@@ -242,16 +238,10 @@ export class MemoryWriteStore {
   async delete(noteId: string, source: SmartWriteSource | 'semantic_dedup' = 'handler',
     sessionId: string | null = null): Promise<void> {
     const startedAt = performance.now();
-    const performDelete = () => {
-      const note = this.host.ensureNoteWritable(noteId);
-      return { note, retired: this.deleteInTransaction(note) };
-    };
-    const { note, retired } = this.host.inOuterTransaction()
-      ? performDelete()
-      : this.host.vfsDatabase.transaction(
-          tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, performDelete),
-          { behavior: 'immediate' },
-        );
+    const { note, retired } = this.host.runInTransaction(txHost => {
+      const current = txHost.ensureNoteWritable(noteId);
+      return { note: current, retired: this.deleteInTransaction(txHost, current) };
+    }, 'immediate');
     // Keep reference cleanup and audit synchronous while the caller owns the transaction.
     if (retired && !this.host.inOuterTransaction()) await this.drainRetiredRows();
     try { removeIncomingRefs(this.host.deps, this.host.db, noteId, message => this.host.info(message)); }
@@ -283,19 +273,13 @@ export class MemoryWriteStore {
         ...userTags.filter(tag => !tag.startsWith('_')),
       ]),
     ];
-    const mutate = () => {
-      this.host.ensureNoteWritable(noteId);
-      return updateNote(this.host.deps, this.host.db, noteId, {
+    const updated = this.host.runInTransaction(txHost => {
+      txHost.ensureNoteWritable(noteId);
+      return updateNote(txHost.deps, txHost.db, noteId, {
         tags: merged,
         expectedUpdatedAt: expectedUpdatedAt.trim(),
       });
-    };
-    const updated = this.host.inOuterTransaction()
-      ? mutate()
-      : this.host.vfsDatabase.transaction(
-          tx => this.host.withDbOverride(tx as unknown as DatabaseHandle, mutate),
-          { behavior: 'immediate' },
-        );
+    }, 'immediate');
     this.host.audit({ source, operation: 'update_tags', success: true, noteId, sessionId });
     return [note, updated];
   }
@@ -354,17 +338,15 @@ export class MemoryWriteStore {
     const ownerRootId = owningNamespaceRootForNote(this.host.db, noteId, ns) ?? this.host.rootId();
     const previousFolderPath = this.host.noteRelativeFolderPath(noteId, ownerRootId);
     const targetId = targetFolderPath === '' ? ownerRootId : this.host.ensureFolder(ownerRootId, targetFolderPath);
-    const updated = this.host.vfsDatabase.transaction(scope => (
-      this.host.withDbOverride(scope as unknown as DatabaseHandle, () => {
-        this.host.assertWriteFolder?.(ownerRootId, targetId);
-        this.host.ensureNoteWritable(noteId);
-        const current = getNote(this.host.deps, scope, noteId);
-        if (current === undefined) throw new Error(`MemoryNote not found: ${noteId}`);
-        const result = updateNote(this.host.deps, scope, noteId, { expectedUpdatedAt: expectedUpdatedAt.trim() });
-        moveItemToFolder(this.host.deps, scope, 'note', noteId, targetId);
-        return result;
-      })
-    ), { behavior: 'immediate' });
+    const updated = this.host.runInTransaction(txHost => {
+      txHost.assertWriteFolder?.(ownerRootId, targetId);
+      txHost.ensureNoteWritable(noteId);
+      const current = getNote(txHost.deps, txHost.db, noteId);
+      if (current === undefined) throw new Error(`MemoryNote not found: ${noteId}`);
+      const result = updateNote(txHost.deps, txHost.db, noteId, { expectedUpdatedAt: expectedUpdatedAt.trim() });
+      moveItemToFolder(txHost.deps, txHost.db, 'note', noteId, targetId);
+      return result;
+    }, 'immediate');
     this.host.audit({ source, operation: 'move', success: true, noteId, folder: targetFolderPath, sessionId });
     return [updated, previousFolderPath];
   }
@@ -466,13 +448,11 @@ export class MemoryWriteStore {
       return this.host.vfsDatabase.transaction(tx => {
         // Rust `commit_idempotent_smart_mutation` renews the lease first (service.rs:1151).
         renewReservation(tx, reservation);
-        const run = () => {
-          const output = this.writeSmartInner(folderPath, title, content, memoryType, purpose, source, sessionId,
+        const txStore = new MemoryWriteStore(this.host.withTransaction(tx));
+        const output = txStore.writeSmartInner(folderPath, title, content, memoryType, purpose, source, sessionId,
           startedAt);
-          cacheResult(tx, reservation, output);
-          return output;
-        };
-        return this.host.withDbOverride(tx as unknown as DatabaseHandle, run);
+        cacheResult(tx, reservation, output);
+        return output;
       }, { behavior: 'immediate' });
     } catch (error) {
       if (reservation !== undefined) clearReservation(this.host.vfsDatabase, reservation);
@@ -603,15 +583,18 @@ export class MemoryWriteStore {
   }
 
   /** Rust commit_idempotent_smart_mutation (1140-1181): sync mutation and receipt, one conn. */
-  private commitFact(reservation: Reservation | undefined, mutation: () => SmartWriteOutput): SmartWriteOutput {
-    if (this.host.inOuterTransaction() && !reservation) return mutation();
+  private commitFact(
+    reservation: Reservation | undefined,
+    mutation: (txHost: FactDecisionHost, txStore: MemoryWriteStore) => SmartWriteOutput,
+  ): SmartWriteOutput {
+    if (this.host.inOuterTransaction() && !reservation) return mutation(this.host, this);
     return this.host.vfsDatabase.transaction(tx => {
       if (reservation) renewReservation(tx, reservation);
-      return this.host.withDbOverride(tx as unknown as DatabaseHandle, () => {
-        const output = mutation();
-        if (reservation) cacheResult(tx, reservation, output);
-        return output;
-      });
+      const txHost = this.host.withTransaction(tx);
+      const txStore = new MemoryWriteStore(txHost);
+      const output = mutation(txHost, txStore);
+      if (reservation) cacheResult(tx, reservation, output);
+      return output;
     }, { behavior: 'immediate' });
   }
 
@@ -644,28 +627,28 @@ export class MemoryWriteStore {
       return decline('自动修改需要唯一同目录同名目标，删除替换需用户确认');
     }
     let retired = false;
-    const output = this.commitFact(reservation, () => {
-      verifyFact(this.host, before, title);
-      const folderId = this.host.resolveWriteTargetFolderId(folderPath, true);
+    const output = this.commitFact(reservation, (txHost, txStore) => {
+      verifyFact(txHost, before, title);
+      const folderId = txHost.resolveWriteTargetFolderId(folderPath, true);
       if (before.folderId !== null && folderId !== before.folderId) {
         throw new Error('CONFLICT(memory.fact.folder): 写入目录已变更');
       }
       const create = (reason: string): SmartWriteOutput => {
-        const note = createNote(this.host.deps, this.host.db,
+        const note = createNote(txHost.deps, txHost.db,
           { title, content, tags: [...new Set([...memoryTags('fact', purpose), ...provTags])] }, folderId);
-        markPending(this.host.deps, this.host.db, note.resourceId);
+        markPending(txHost.deps, txHost.db, note.resourceId);
         return { noteId: note.id, resourceId: note.resourceId, isNew: true, event: decision.event,
           confidence: decision.confidence, reason, downgraded: false };
       };
       if (add) return create(decision.reason);
-      const note = verifyCandidate(this.host, target!, version!);
+      const note = verifyCandidate(txHost, target!, version!);
       if (decision.event === 'DELETE') {
         // Make a reused resource visible to the last-owner check before removing its old note.
         const replacement = create(decision.reason);
-        retired = this.deleteInTransaction(note);
+        retired = txStore.deleteInTransaction(txHost, note);
         return replacement;
       }
-      const prior = getNoteContent(this.host.deps, this.host.db, note.id);
+      const prior = getNoteContent(txHost.deps, txHost.db, note.id);
       // Only the legacy verbatim replace_line protocol supplies its replacement via the candidate.
       const replacement = decision.replace_line_number == null ? content : decision.merged_line;
       const finalContent = decision.event === 'APPEND' ? `${prior}\n\n${content}`
@@ -676,14 +659,14 @@ export class MemoryWriteStore {
       // Authorize by the old key. Rename in the same transaction only if the new key is free.
       const renamed = source === 'auto_extract' ? decision.updated_title : undefined;
       const finalTitle = renamed && !isReservedSystemName(renamed) && !containsSensitivePattern(renamed)
-        && !titleMatches(this.host.db, folderId, renamed).length ? renamed : title;
-      const updated = updateNote(this.host.deps, this.host.db, note.id, {
+        && !titleMatches(txHost.db, folderId, renamed).length ? renamed : title;
+      const updated = updateNote(txHost.deps, txHost.db, note.id, {
         ...(decision.event === 'UPDATE' ? { title: finalTitle } : {}), content: finalContent,
         tags: [...new Set([...note.tags.filter(tag => !tag.startsWith(TAG_TYPE_PREFIX)
           && !tag.startsWith(TAG_PURPOSE_PREFIX)), ...memoryTags('fact', purpose), ...provTags])],
         expectedUpdatedAt: note.updatedAt,
       });
-      markPending(this.host.deps, this.host.db, updated.resourceId);
+      markPending(txHost.deps, txHost.db, updated.resourceId);
       return { noteId: updated.id, resourceId: updated.resourceId, isNew: false, event: decision.event,
         confidence: decision.confidence, reason: decision.reason, downgraded: false };
     });

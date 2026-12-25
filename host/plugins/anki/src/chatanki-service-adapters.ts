@@ -1,9 +1,6 @@
 /**
- * `anki` 服务面向 L24 chatanki 的嵌套仓储适配。
- *
- * 卡片/文档 SQL 在 `repository/chatanki-surface.ts`；本文件只做服务形状映射。
- * L04 `chatSession`、F4 `settings`、L11 `vfsDatabase` + `vfsRepo` 都是按需查找：
- * 缺少对应服务时显式抛错，不做静默降级。
+ * `anki` 服务的子门面构造（卡片/文档仓储、APKG 导入导出、偏好记忆）与
+ * 兼容旧测试面的主机服务薄委托（具体适配实现单一收口在 `shared-host-adapters.ts`）。
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
@@ -12,16 +9,14 @@ import type { SettingsStore } from '../../../platform/settings/api.ts';
 import type { ChatSessionService } from '../../chat/api.ts';
 import type { VfsDatabase } from '../../vfs/api.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
-import type { MessageBlock } from '../../../../contracts/ipc/generated/L04-chat-session.ts';
 import type {
   AnkiApkgExporter,
-  AnkiApkgImporter, AnkiApkgImportOptions,
+  AnkiApkgImporter,
+  AnkiApkgImportOptions,
   AnkiApkgVfs,
   AnkiCardRepository,
-  AnkiChatBlock,
   AnkiChatBlockStore,
   AnkiDocumentTaskRepository,
-  AnkiPreferenceObservation,
   AnkiPreferenceMemory,
   AnkiSettingsStore,
 } from '../api.ts';
@@ -29,12 +24,7 @@ import { exportMultiTemplateApkgReport, FSRS_EXPORT_METADATA_KEY } from './apkg-
 import { ApkgImporterService } from './apkg-importer.ts';
 import { sanitizeFilenameWithExtension } from './files.ts';
 import type { ApkgImportResult } from './apkg-types.ts';
-import {
-  consolidateObservation,
-  createPreferenceStore,
-  type ConsolidateOutcome,
-  type PreferenceStore,
-} from './preference-memory.ts';
+import { consolidateObservation } from './preference-memory.ts';
 import { decodeAnkiCardRow, decodeDocumentTaskRow } from './anki-cards.ts';
 import {
   getCardsForDocumentForSession as getCardRowsForDocumentForSession,
@@ -63,8 +53,13 @@ import { ankiLocalRuntime } from './local-runtime.ts';
 import type { AnkiLogger } from './logger.ts';
 import type { FsrsTransactionOwner } from './fsrs-owner.ts';
 import type { NativeCompression } from '../../../platform/native/api.ts';
+import {
+  adaptAnkiPreferenceMemory,
+  adaptChatSessionBlocks,
+  adaptSettingsStore,
+} from './shared-host-adapters.ts';
 
-/** L16 service construction values shared by the nested adapters. */
+/** L16 service construction values shared by the nested domain adapters. */
 export interface AnkiHostAdaptersOptions {
   db(): DatabaseHandle;
   logger: AnkiLogger;
@@ -79,7 +74,13 @@ export interface AnkiHostAdaptersOptions {
   now?: () => Date;
 }
 
-/** Live mistakes-DB card repository consumed by L24 chatanki. */
+function requireHostService<T>(ctx: Context, name: string): T {
+  const service = ctx.get(name as never) as T | undefined;
+  if (service === undefined) throw new Error(`${name} service is not available`);
+  return service;
+}
+
+/** Live mistakes-DB card repository owned by L16. */
 export function createAnkiCards(options: AnkiHostAdaptersOptions): AnkiCardRepository {
   const db = (): DatabaseHandle => options.db();
   return {
@@ -93,7 +94,7 @@ export function createAnkiCards(options: AnkiHostAdaptersOptions): AnkiCardRepos
       const result = pageCardsForDocumentForSession(db(), documentId, sessionId, filter, page, pageSize);
       return result === null ? null : {
         total: result.total,
-        items: result.rows.map(row => ({ card: decodeAnkiCardRow(row), index: row.card_index })),
+        items: result.rows.map((row) => ({ card: decodeAnkiCardRow(row), index: row.card_index })),
       };
     },
     getCardsForDocument: (documentId) =>
@@ -121,7 +122,7 @@ export function createAnkiCards(options: AnkiHostAdaptersOptions): AnkiCardRepos
   };
 }
 
-/** Live mistakes-DB document/task repository consumed by L24 chatanki. */
+/** Live mistakes-DB document/task repository owned by L16. */
 export function createAnkiDocuments(
   options: AnkiHostAdaptersOptions,
 ): AnkiDocumentTaskRepository {
@@ -136,137 +137,34 @@ export function createAnkiDocuments(
   };
 }
 
-function requireSettings(ctx: Context): SettingsStore {
-  const service = ctx.get('settings') as SettingsStore | undefined;
-  if (service === undefined) throw new Error('settings service is not available');
-  return service;
-}
-
-/** F4 settings adapter using the published `get`/`save` names. */
+/** Compatibility lazy delegate to F4 `settings` via canonical `adaptSettingsStore`. */
 export function createAnkiSettings(ctx: Context): AnkiSettingsStore {
+  const resolve = (): AnkiSettingsStore =>
+    adaptSettingsStore(requireHostService<SettingsStore>(ctx, 'settings'));
   return {
-    getSetting: (key) => requireSettings(ctx).get(key),
-    saveSetting: (key, value) => requireSettings(ctx).save(key, value),
+    getSetting: (key) => resolve().getSetting(key),
+    saveSetting: (key, value) => resolve().saveSetting(key, value),
   };
 }
 
-/** L16 preference-memory pure functions with the chatanki camelCase observation. */
+/** L16 preference-memory pure functions via canonical `adaptAnkiPreferenceMemory`. */
 export function createAnkiPreferenceMemory(): AnkiPreferenceMemory {
-  return {
-    emptyStore: () => createPreferenceStore(),
-    consolidateObservation: (
-      store: PreferenceStore,
-      observation: AnkiPreferenceObservation,
-      nowMs: number | bigint,
-    ): ConsolidateOutcome => consolidateObservation(store, {
-      extra_requirements: observation.extraRequirements,
-      edits: observation.edits.map((edit) => ({ ...edit })),
-      deletions: observation.deletions.map((deletion) => ({ ...deletion })),
-      generated_count: observation.generatedCount,
-      template_used: observation.templateUsed,
-    }, nowMs),
-  };
+  return adaptAnkiPreferenceMemory(consolidateObservation);
 }
 
-function requireChatSession(ctx: Context): ChatSessionService {
-  const service = ctx.get('chatSession') as ChatSessionService | undefined;
-  if (service === undefined) throw new Error('chatSession service is not available');
-  return service;
-}
-
-function chatBlock(
-  block: MessageBlock,
-  sessionId: string,
-): AnkiChatBlock {
-  return {
-    id: block.id,
-    sessionId,
-    type: block.type,
-    status: block.status,
-    toolOutput: block.toolOutput ?? null,
-    error: block.error ?? null,
-    messageId: block.messageId,
-    toolName: block.toolName ?? null,
-    startedAt: block.startedAt ?? null,
-    firstChunkAt: block.firstChunkAt ?? null,
-    endedAt: block.endedAt ?? null,
-  };
-}
-
-function toMessageBlock(block: AnkiChatBlock, existing: MessageBlock | null): MessageBlock {
-  const messageId = block.messageId ?? existing?.messageId;
-  if (messageId === undefined || messageId === '') {
-    throw new Error(`chat block ${block.id} is missing messageId`);
-  }
-  return {
-    id: block.id,
-    messageId,
-    type: block.type !== '' ? block.type : existing?.type ?? 'anki_cards',
-    status: block.status ?? existing?.status ?? 'running',
-    content: existing?.content ?? null,
-    toolName: block.toolName !== undefined ? block.toolName : existing?.toolName ?? null,
-    toolInput: existing?.toolInput ?? null,
-    toolOutput: block.toolOutput,
-    citations: existing?.citations ?? null,
-    error: block.error !== undefined ? block.error : existing?.error ?? null,
-    startedAt: block.startedAt !== undefined ? block.startedAt : existing?.startedAt ?? null,
-    endedAt: block.endedAt !== undefined ? block.endedAt : existing?.endedAt ?? null,
-    firstChunkAt: block.firstChunkAt !== undefined ? block.firstChunkAt : existing?.firstChunkAt ?? null,
-  };
-}
-
-/** L04 chatSession-backed block store used by chatanki mutation UI sync. */
+/** Compatibility lazy delegate to L04 `chatSession` via canonical `adaptChatSessionBlocks`. */
 export function createAnkiChatBlocks(ctx: Context): AnkiChatBlockStore {
+  const resolve = (): AnkiChatBlockStore =>
+    adaptChatSessionBlocks(
+      requireHostService<ChatSessionService>(ctx, 'chatSession'),
+      (message) => ctx.logger.debug(message),
+    );
   return {
-    listSessionBlocks: (sessionId) => {
-      const session = requireChatSession(ctx);
-      return session.getSessionMessages(sessionId).flatMap((message) =>
-        session.getMessageBlocks(message.id).map((block) => chatBlock(block, message.sessionId)));
-    },
-    getBlock: (blockId) => {
-      const session = requireChatSession(ctx);
-      const block = session.getBlock(blockId);
-      if (block === null) return null;
-      const message = session.getMessage(block.messageId);
-      if (message === null) {
-        throw new Error(`chat block ${blockId} has no parent message`);
-      }
-      return chatBlock(block, message.sessionId);
-    },
-    updateBlock: (block) => {
-      const session = requireChatSession(ctx);
-      const existing = session.getBlock(block.id);
-      if (existing === null) throw new Error(`chat block not found: ${block.id}`);
-      session.updateBlock(toMessageBlock(block, existing));
-    },
-    /** `chatanki_executor.rs:14592-14691` upsert_block_allow_orphan. */
-    upsertBlock: (block) => {
-      const session = requireChatSession(ctx);
-      const existing = session.getBlock(block.id);
-      // AnkiChatBlock has no content/toolInput/citations; every Rust caller passes None and the ON CONFLICT update writes excluded.* (14651-14664).
-      const input: MessageBlock = { ...toMessageBlock(block, existing), content: null, toolInput: null, citations: null };
-      if (session.getMessage(input.messageId) === null) {
-        try {
-          session.createMessage({
-            id: input.messageId, sessionId: orphanSessionId(input.messageId), role: 'assistant', blockIds: [], timestamp: Date.now(),
-          });
-        } catch { // boundary-allow empty-catch: chatanki_executor.rs:14619 `let _ = conn.execute(INSERT OR IGNORE …)` drops the placeholder error; the block write below reports the FK failure
-        }
-      }
-      if (existing === null) session.createBlock({ ...input, blockIndex: block.blockIndex ?? 0 } as MessageBlock);
-      else session.updateBlock(input);
-      try {
-        session.appendBlockIdToMessageWithConn(session.database.getConn(), input.messageId, block.id);
-      } catch { // boundary-allow empty-catch: chatanki_executor.rs:14689 `let _ = append_block_id_to_message(...)` is best-effort
-      }
-    },
+    listSessionBlocks: (sessionId) => resolve().listSessionBlocks(sessionId),
+    getBlock: (blockId) => resolve().getBlock(blockId),
+    updateBlock: (block) => resolve().updateBlock(block),
+    upsertBlock: (block) => resolve().upsertBlock(block),
   };
-}
-
-/** `chatanki_executor.rs:14611-14618`: `msg_<rest>` → `sess_<rest>`, else `orphan_sess_<id>`, first 40 chars. */
-function orphanSessionId(messageId: string): string {
-  const sessionId = messageId.startsWith('msg_') ? `sess_${messageId.slice('msg_'.length)}` : `orphan_sess_${messageId}`;
-  return Array.from(sessionId).slice(0, 40).join('');
 }
 
 /** L16 `ApkgImporterService` bound to the real mistakes DB and `anki_media/`. */
@@ -342,29 +240,22 @@ export function createAnkiApkgExporter(options: AnkiHostAdaptersOptions): AnkiAp
   };
 }
 
-function requireVfsDatabase(ctx: Context): VfsDatabase {
-  const service = ctx.get('vfsDatabase') as VfsDatabase | undefined;
-  if (service === undefined) throw new Error('vfsDatabase service is not available');
-  return service;
-}
-
-function requireVfsRepositories(ctx: Context): VfsReposService {
-  const service = ctx.get('vfsRepo') as VfsReposService | undefined;
-  if (service === undefined) throw new Error('vfsRepo service is not available');
-  return service;
-}
-
-/** L11 `vfsDatabase` (connection/blob dir) + `vfsRepo` public read APIs. */
+/** L11 `vfsDatabase` + `vfsRepo` APKG lookup bound to `ankiLocalRuntime()`. */
 export function createAnkiApkgVfs(ctx: Context): AnkiApkgVfs {
+  const readBytes = (filePath: string): Uint8Array => ankiLocalRuntime().readBytes(filePath);
   return {
     resolveApkgFile: (rawResourceId) => {
-      const database = requireVfsDatabase(ctx);
-      return resolveApkgFile(requireVfsRepositories(ctx), database.getConn(), rawResourceId);
+      const database = requireHostService<VfsDatabase>(ctx, 'vfsDatabase');
+      return resolveApkgFile(requireHostService<VfsReposService>(ctx, 'vfsRepo'), database.getConn(), rawResourceId);
     },
     readBlob: (hash) => {
-      const database = requireVfsDatabase(ctx);
+      const database = requireHostService<VfsDatabase>(ctx, 'vfsDatabase');
       return readVfsBlob(
-        requireVfsRepositories(ctx), database.getConn(), database.blobsDir(), hash,
+        requireHostService<VfsReposService>(ctx, 'vfsRepo'),
+        database.getConn(),
+        database.blobsDir(),
+        hash,
+        readBytes,
       );
     },
     statFile: (filePath) => {
@@ -383,6 +274,6 @@ export function createAnkiApkgVfs(ctx: Context): AnkiApkgVfs {
       }
     },
     isVirtualUri: (filePath) => isVirtualUri(filePath),
-    readFile: (filePath) => ankiLocalRuntime().readBytes(filePath),
+    readFile: readBytes,
   };
 }

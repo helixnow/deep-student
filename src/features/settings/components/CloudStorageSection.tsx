@@ -20,6 +20,9 @@ import {
   localizeCloudStorageError,
   notifyErrorDeduped,
 } from './data-governance/localizeCloudError';
+import { isSyncCancellation } from './cloud-sync/syncOutcome';
+import { useManualSyncPreflight, confirmManualSync } from './cloud-sync/syncRetry';
+import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import { DevicePairingSection } from './DevicePairingSection';
 import { CloudConfirmDialogs } from './cloud-sync/CloudConfirmDialogs';
 import { CloudRepoCheckCard } from './cloud-sync/CloudRepoCheckCard';
@@ -64,15 +67,25 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
     [],
   );
 
+  const beginManualSync = useManualSyncPreflight('cloud-pairing');
   const handlePairingRunSync = useCallback(
     async (
       direction: 'initialize_empty' | 'download' | 'bidirectional',
       confirmedTarget?: cloudApi.SafeCloudStorageConfig,
     ): Promise<boolean> => {
-      let acquiredSyncLock = false;
+      const { strategySave } = useGlobalSyncStore.getState();
+      if (strategySave === 'saving' || useGlobalSyncStore.getState().refreshStrategyReview()) {
+        showGlobalNotification('warning', t(strategySave === 'saving' ? 'common:saving' : 'data:governance.sync_strategy_review'));
+        return false;
+      }
+      const preflight = beginManualSync();
+      if (!preflight) {
+        showGlobalNotification('warning', t('data:governance.sync_already_running'));
+        return false;
+      }
       let finalProgress: ReturnType<typeof createFailedSyncProgress> | null = null;
       try {
-        const resolved = await cloudApi.resolveCloudStorageConfig();
+        const resolved = await preflight.wait(cloudApi.resolveCloudStorageConfig());
         if (!resolved) {
           showGlobalNotification('warning', t('cloudStorage:errors.saveBeforeUpload'));
           return false;
@@ -81,17 +94,10 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
           !confirmedTarget || useGlobalSyncStore.getState().hasUnsavedCloudDraft ||
           !cloudApi.matchesCloudDestination(resolved, confirmedTarget)
         )) throw new Error(t('data:governance.initialize_target_changed'));
-        if (!useGlobalSyncStore.getState().beginSync('cloud-pairing')) {
-          showGlobalNotification(
-            'warning',
-            t('data:governance.sync_already_running', { defaultValue: '已有同步任务正在运行' }),
-          );
-          return false;
-        }
-        acquiredSyncLock = true;
-        if (direction !== 'initialize_empty' && typeof DataGovernanceApi?.detectPruneGap === 'function') {
-          const gap = await DataGovernanceApi.detectPruneGap(resolved);
-          if (gap?.has_gap) {
+        if (direction !== 'initialize_empty') {
+          const gap = await preflight.wait(DataGovernanceApi.detectPruneGap(resolved));
+          if (typeof gap?.has_gap !== 'boolean') throw new Error(t('data:governance.sync_failed'));
+          if (gap.has_gap) {
             throw new Error(
               gap.gap_details
                 ?? t('data:governance.sync_prune_gap_warning', {
@@ -101,8 +107,14 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
             );
           }
         }
-        const strategy = useGlobalSyncStore?.getState?.()?.syncStrategy ?? 'keep_latest';
-        const result = await DataGovernanceApi.runSyncWithProgress(direction, resolved, strategy);
+        const strategy = await preflight.wait(useGlobalSyncStore.getState().hydrateSyncStrategy());
+        const result = await DataGovernanceApi.runSyncWithProgress(direction, resolved, strategy, undefined,
+          confirmManualSync(resolved, t('data:governance.sync_settings_changed'),
+            () => !useSystemStatusStore.getState().maintenanceMode, preflight));
+        if (!result.success && isSyncCancellation(result.error_message)) {
+          showGlobalNotification('info', t('data:governance.sync_cancelled'));
+          return false;
+        }
         if (!result.success || result.error_message || (result.skipped_changes ?? 0) > 0 || (result.conflicts_detected ?? 0) > 0) {
           const rawErr =
             result.error_message || t('sync:messages.syncFailed', { defaultValue: '同步失败' });
@@ -117,22 +129,19 @@ export const CloudStorageSection: React.FC<CloudStorageSectionProps> = ({
         window.dispatchEvent(new CustomEvent('data-governance:local-change'));
         return true;
       } catch (e: unknown) {
-        const localized = localizeCloudStorageError(e, t, i18n?.language);
-        if (acquiredSyncLock) {
-          finalProgress = createFailedSyncProgress(
-            useGlobalSyncStore.getState().progress,
-            localized,
-          );
+        if (preflight.signal.aborted || isSyncCancellation(e instanceof Error ? e.message : String(e))) {
+          showGlobalNotification('info', t('data:governance.sync_cancelled'));
+          return false;
         }
+        const localized = localizeCloudStorageError(e, t, i18n?.language);
+        finalProgress = createFailedSyncProgress(useGlobalSyncStore.getState().progress, localized);
         notifyErrorDeduped('error', localized);
         return false;
       } finally {
-        if (acquiredSyncLock) {
-          useGlobalSyncStore.getState().endSync(finalProgress);
-        }
+        useGlobalSyncStore.getState().endSync(finalProgress);
       }
     },
-    [i18n?.language, t],
+    [beginManualSync, i18n?.language, t],
   );
 
   const cfg = useCloudConfigController({

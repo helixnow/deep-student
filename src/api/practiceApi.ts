@@ -15,6 +15,7 @@ export interface ImmediatePractice {
   question_ids: string[];
   revision: number;
   initialResults?: PracticeResult[];
+  initialAnswers?: Record<string, string>;
 }
 export interface GradingDiagnostics {
   status: 'completed' | 'cancelled' | 'truncated' | 'provider_error' | 'transport_error' | 'incomplete' | 'invalid_result' | 'configuration_error' | 'persistence_error';

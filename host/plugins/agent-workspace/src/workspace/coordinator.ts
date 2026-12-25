@@ -6,6 +6,7 @@ import type {
 } from '../../api.ts';
 import path from 'node:path';
 import type { SqlExecutor } from '../../../../platform/storage/api.ts';
+import { WorkspaceSchemaVersionError } from '../../../../platform/storage/workspace-schema-version.ts';
 import {
   deleteWorkspaceIndex, updateWorkspaceIndexStatus, upsertWorkspaceIndex,
 } from '../../repository/chat-v2-repository.ts';
@@ -44,6 +45,8 @@ export interface WorkspaceCoordinatorOptions {
   emitter?: WorkspaceEventSink | null;
   /** 取得删除传播操作权；未接入治理服务时拒绝删除，不能伪造成功的 guard。 */
   operationGuard?: () => DataGovernanceOperationGuard;
+  /** File sync can enter workspace maintenance without a chat_v2 lease. */
+  assertWorkersIdle?: () => void;
   /** 永久删除 worker 会话前清理 runtime root（生产 = cleanup_session_runtime_roots）。 */
   runtimeRootCleanup?: (sessionId: string) => void;
   /** 永久删除 worker ChatSession（生产 = ChatV2Repo::delete_session_v2）。 */
@@ -96,6 +99,7 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
   private readonly instances = new Map<string, WorkspaceInstance>();
   private readonly chatV2Db: SqlExecutor | null;
   private readonly emitter: WorkspaceEmitter;
+  private readonly assertWorkersIdle?: () => void;
   private readonly acquireOperationGuard: () => DataGovernanceOperationGuard;
   private readonly runtimeRootCleanup: ((sessionId: string) => void) | null;
   private readonly deleteChatSession: ((sessionId: string) => void) | null;
@@ -103,6 +107,7 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
 
   constructor(options: WorkspaceCoordinatorOptions) {
     this.workspacesDir = options.workspacesDir;
+    this.assertWorkersIdle = options.assertWorkersIdle;
     this.dbManager = new WorkspaceDatabaseManager(options.io, options.workspacesDir, options.logger);
     this.chatV2Db = options.chatV2Db ?? null;
     this.emitter = new WorkspaceEmitter(options.emitter ?? null, options.logger ?? silentWorkspaceLogger);
@@ -141,19 +146,26 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
   }
 
   getWorkspace(workspaceId: string): Workspace | null {
+    if (this.dbManager.isInMaintenanceMode()) return null;
     const instance = this.instances.get(workspaceId);
-    if (instance) return { ...instance.workspace };
+    if (instance) {
+      if (instance.db.isInMaintenanceMode()) return null;
+      this.dbManager.assertAvailable(workspaceId);
+      return { ...instance.workspace };
+    }
 
     let db: WorkspaceDatabase;
     try {
       db = this.dbManager.getOrCreate(workspaceId, true);
-    } catch {
+    } catch (error) {
+      if (error instanceof WorkspaceSchemaVersionError) throw error;
       return null;
     }
     return new WorkspaceRepo(liveExecutor(db), this.logger).getWorkspace();
   }
 
   closeWorkspace(workspaceId: string): void {
+    this.dbManager.assertAvailable(workspaceId);
     const removed = this.removeInstance(workspaceId);
     if (removed) {
       removed.sleepManager.cancelAllActive('workspace_closed');
@@ -162,7 +174,8 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
       let instance: WorkspaceInstance | null = null;
       try {
         instance = this.getInstance(workspaceId);
-      } catch {
+      } catch (error) {
+        if (error instanceof WorkspaceSchemaVersionError) throw error;
         instance = null;
       }
       if (instance) {
@@ -191,7 +204,8 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
         workerSessionIds = this.listAgents(workspaceId)
           .filter(agent => agent.role === 'worker')
           .map(agent => agent.sessionId);
-      } catch {
+      } catch (error) {
+        if (error instanceof WorkspaceSchemaVersionError) throw error;
         workerSessionIds = [];
       }
 
@@ -358,7 +372,7 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
 
   hasPendingMessages(workspaceId: string, sessionId: string): boolean {
     const instance = this.instances.get(workspaceId);
-    if (instance === undefined) return false;
+    if (!instance || this.dbManager.isInMaintenanceMode() || instance.db.isInMaintenanceMode()) return false;
     return !instance.inboxManager.isEmpty(sessionId);
   }
 
@@ -491,6 +505,7 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
 
   /** 进入维护模式：暂停所有活跃工作区的数据库连接（全部成功或回滚）。 */
   async enterMaintenanceMode(): Promise<void> {
+    this.assertWorkersIdle?.();
     this.dbManager.enterMaintenanceMode();
   }
 
@@ -501,7 +516,7 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
     });
   }
 
-  /** 是否仍有已加载工作区处于排空/维护状态。 */
+  /** 全局维护屏障的状态。重开失败的单个工作区仍由自己的连接锁保护。 */
   isInMaintenanceMode(): boolean {
     return this.dbManager.isInMaintenanceMode();
   }
@@ -527,7 +542,10 @@ export class WorkspaceCoordinator implements WorkspaceCoordinatorContract {
 
   private getInstance(workspaceId: string): WorkspaceInstance {
     const cached = this.instances.get(workspaceId);
-    if (cached) return cached;
+    if (cached) {
+      this.dbManager.assertAvailable(workspaceId);
+      return cached;
+    }
 
     const instance = this.loadInstance(workspaceId);
     this.instances.set(workspaceId, instance);

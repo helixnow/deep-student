@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import BetterSqlite3 from 'better-sqlite3';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { registerWorkspaceIndexDeletionOwner } from '../api.ts';
 import { SqliteDatabase } from '../database.ts';
 import { PROFILES } from '../profiles.ts';
 import { registerNoteAssetRetention } from '../node.ts';
@@ -11,10 +12,13 @@ import {
   DeletionJournalError,
   deleteAssetWithJournal,
   finishAssetDeletionWithConn,
+  finishWorkspaceDeletion,
   hashFile,
   insertPreparedIntent,
   prepareAssetDeletionWithConn,
+  prepareWorkspaceDeletion,
   recoverAssetDeletions,
+  recoverWorkspaceDeletions,
 } from '../file-deletion-queue.ts';
 
 const dirs: string[] = [];
@@ -286,4 +290,119 @@ it('register_note_asset_retention holds the first owner until its disposer relea
     expect(journalState(activeDir, intent.operation_id)).toBe('prepared');
     expect(fs.readFileSync(path.join(activeDir, 'notes_assets/a.bin'), 'utf8')).toBe('retained');
   } finally { first.dispose(); db.close(); }
+});
+
+function openWorkspaceJournal(dir: string): SqliteDatabase {
+  const db = new SqliteDatabase({ name: 'chat_v2', path: path.join(dir, 'chat_v2.db'), profile: PROFILES.plain });
+  for (const migration of ['V20260527__add_workspace_deletion_queue', 'V20260721__workspace_deletion_intent_journal']) {
+    db.exec(fs.readFileSync(`resources/app/migrations/chat_v2/${migration}.sql`, 'utf8'));
+  }
+  return db;
+}
+
+it('defers a prepared workspace upgraded only in the WAL while recovering another workspace', () => {
+  const dir = setupVfsJournal();
+  const db = openWorkspaceJournal(dir);
+  const file = path.join(dir, 'ws_1.db');
+  const other = path.join(dir, 'ws_2.db');
+  const seed = new BetterSqlite3(file);
+  try { seed.exec('PRAGMA journal_mode = WAL; PRAGMA user_version = 2'); }
+  finally { seed.close(); }
+  fs.copyFileSync(file, other);
+  const intent = insertPreparedIntent(db, 'workspace', '1', 'ws_1.db', hashFile(file), fs.statSync(file).size, 'w1');
+  insertPreparedIntent(db, 'workspace', '2', 'ws_2.db', hashFile(other), fs.statSync(other).size, 'w2');
+
+  const writer = new BetterSqlite3(file);
+  try {
+    writer.exec('PRAGMA wal_autocheckpoint = 0; PRAGMA user_version = 3');
+    expect(writer.pragma('user_version', { simple: true })).toBe(3);
+    expect(hashFile(file)).toBe(intent.expected_hash);
+    const wal = fs.readFileSync(`${file}-wal`);
+    expect(wal.length).toBeGreaterThan(0);
+
+    expect(recoverWorkspaceDeletions(db, dir)).toBe(1);
+    expect(recoverWorkspaceDeletions(db, dir)).toBe(0);
+    expect(db.pluck("SELECT state FROM __file_deletion_journal WHERE operation_id = 'w1'")).toBe('prepared');
+    expect(db.all('SELECT workspace_id FROM __workspace_deletion_queue')).toEqual([{ workspace_id: '2' }]);
+    expect(fs.existsSync(other)).toBe(false);
+    expect(hashFile(file)).toBe(intent.expected_hash);
+    expect(fs.readFileSync(`${file}-wal`)).toEqual(wal);
+    expect(fs.existsSync(`${file}-shm`)).toBe(true);
+    expect(() => finishWorkspaceDeletion(db, dir, intent)).toThrow(expect.objectContaining({ code: 'InvalidState' }));
+  } finally { writer.close(); db.close(); }
+});
+
+it('preserves metadata during a rollback journal and retries the prepared deletion after rollback', () => {
+  const dir = setupVfsJournal();
+  const db = openWorkspaceJournal(dir);
+  const file = path.join(dir, 'ws_1.db');
+  const writer = new BetterSqlite3(file);
+  const removeIndex = vi.fn();
+  const owner = registerWorkspaceIndexDeletionOwner(removeIndex);
+  try {
+    writer.exec('PRAGMA journal_mode = DELETE; PRAGMA user_version = 2');
+    const intent = prepareWorkspaceDeletion(db, dir, '1');
+    writer.exec('BEGIN IMMEDIATE; PRAGMA user_version = 3');
+    const journal = fs.readFileSync(`${file}-journal`);
+    expect(journal.length).toBeGreaterThan(0);
+    expect(() => prepareWorkspaceDeletion(db, dir, '1')).toThrow(expect.objectContaining({ code: 'InvalidState' }));
+    expect(removeIndex).toHaveBeenCalledTimes(1);
+    expect(recoverWorkspaceDeletions(db, dir)).toBe(0);
+    expect(hashFile(file)).toBe(intent.expected_hash);
+    expect(fs.readFileSync(`${file}-journal`)).toEqual(journal);
+    expect(db.pluck('SELECT COUNT(*) FROM __workspace_deletion_queue')).toBe(0);
+    writer.exec('ROLLBACK');
+    writer.close();
+
+    expect(recoverWorkspaceDeletions(db, dir)).toBe(1);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(db.pluck('SELECT state FROM __file_deletion_journal')).toBe('ready');
+  } finally { owner.dispose(); if (writer.open) writer.close(); db.close(); }
+});
+
+it.each(['quarantine', 'missing'])('defers a workspace with a leftover WAL after a crash (%s)', state => {
+  const dir = setupVfsJournal();
+  const db = openWorkspaceJournal(dir);
+  const file = path.join(dir, 'ws_1.db');
+  const quarantine = `${file}.deleting-w1`;
+  try {
+    const seed = new BetterSqlite3(file);
+    try { seed.exec('PRAGMA user_version = 2'); } finally { seed.close(); }
+    const intent = insertPreparedIntent(db, 'workspace', '1', 'ws_1.db', hashFile(file), fs.statSync(file).size, 'w1');
+    if (state === 'quarantine') fs.renameSync(file, quarantine);
+    else fs.unlinkSync(file);
+    fs.writeFileSync(`${file}-wal`, 'unverified');
+    expect(recoverWorkspaceDeletions(db, dir)).toBe(0);
+    expect(db.pluck('SELECT state FROM __file_deletion_journal')).toBe('prepared');
+    expect(db.pluck('SELECT COUNT(*) FROM __workspace_deletion_queue')).toBe(0);
+    if (state === 'quarantine') expect(hashFile(quarantine)).toBe(intent.expected_hash);
+    expect(fs.readFileSync(`${file}-wal`, 'utf8')).toBe('unverified');
+
+    fs.unlinkSync(`${file}-wal`);
+    expect(recoverWorkspaceDeletions(db, dir)).toBe(1);
+    expect(fs.existsSync(quarantine)).toBe(false);
+    expect(db.pluck('SELECT state FROM __file_deletion_journal')).toBe('ready');
+  } finally { db.close(); }
+});
+
+it.each([3, -1])('defers an old intent and rejects prepare for a standalone user_version=%i', version => {
+  const dir = setupVfsJournal();
+  const db = openWorkspaceJournal(dir);
+  const file = path.join(dir, 'ws_1.db');
+  const removeIndex = vi.fn();
+  const owner = registerWorkspaceIndexDeletionOwner(removeIndex);
+  try {
+    const seed = new BetterSqlite3(file);
+    try { seed.pragma(`user_version = ${version}`); } finally { seed.close(); }
+    expect(() => prepareWorkspaceDeletion(db, dir, '1')).toThrow(/user_version/);
+    expect(removeIndex).not.toHaveBeenCalled();
+    expect(db.pluck('SELECT COUNT(*) FROM __file_deletion_journal')).toBe(0);
+
+    const intent = insertPreparedIntent(db, 'workspace', '1', 'ws_1.db', hashFile(file), fs.statSync(file).size, 'w1');
+    expect(recoverWorkspaceDeletions(db, dir)).toBe(0);
+    expect(() => finishWorkspaceDeletion(db, dir, intent)).toThrow(/user_version/);
+    expect(hashFile(file)).toBe(intent.expected_hash);
+    expect(db.pluck('SELECT state FROM __file_deletion_journal')).toBe('prepared');
+    expect(db.pluck('SELECT COUNT(*) FROM __workspace_deletion_queue')).toBe(0);
+  } finally { owner.dispose(); db.close(); }
 });

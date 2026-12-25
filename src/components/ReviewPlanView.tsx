@@ -139,6 +139,9 @@ interface ReviewQueueItemProps {
   /** 暂停该计划（可选；提供时行尾显示暂停按钮） */
   onSuspend?: () => void;
   suspendDisabled?: boolean;
+  /** 恢复已暂停计划（可选；提供时行尾显示恢复复习按钮） */
+  onResume?: () => void;
+  resumeDisabled?: boolean;
   /** 列表入场 stagger 索引 */
   index?: number;
 }
@@ -151,6 +154,8 @@ const ReviewQueueItem: React.FC<ReviewQueueItemProps> = ({
   onClick,
   onSuspend,
   suspendDisabled,
+  onResume,
+  resumeDisabled,
   index = 0,
 }) => {
   const { t } = useTranslation(['review']);
@@ -158,6 +163,7 @@ const ReviewQueueItem: React.FC<ReviewQueueItemProps> = ({
   const TypeIcon = typeMeta.Icon;
 
   const statusTone = useMemo(() => {
+    if (plan.status === 'suspended') return { text: 'text-muted-foreground', bar: 'bg-muted-foreground/50' };
     if (isOverdue) return { text: 'text-destructive', bar: 'bg-destructive' };
     if (plan.is_difficult) return { text: 'text-warning', bar: 'bg-warning' };
     switch (plan.status) {
@@ -174,6 +180,7 @@ const ReviewQueueItem: React.FC<ReviewQueueItemProps> = ({
   }, [plan.status, plan.is_difficult, isOverdue]);
 
   const statusLabel = useMemo(() => {
+    if (plan.status === 'suspended') return t('review:status.suspended');
     if (isOverdue) return t('review:status.overdue');
     if (plan.is_difficult) return t('review:status.difficult');
     switch (plan.status) {
@@ -250,11 +257,13 @@ const ReviewQueueItem: React.FC<ReviewQueueItemProps> = ({
           </div>
         </div>
 
-        {/* 箭头 */}
-        <CaretRight
-          size={14}
-          className="flex-shrink-0 text-muted-foreground/50 transition-[color,transform] duration-200 ease-standard group-hover:translate-x-0.5 group-hover:text-foreground motion-reduce:transition-none"
-        />
+        {/* 箭头（可点击复习时显示） */}
+        {onClick && (
+          <CaretRight
+            size={14}
+            className="flex-shrink-0 text-muted-foreground/50 transition-[color,transform] duration-200 ease-standard group-hover:translate-x-0.5 group-hover:text-foreground motion-reduce:transition-none"
+          />
+        )}
       </button>
 
       {/* 暂停计划（内联操作，暂停可随时恢复，无需二次确认） */}
@@ -270,6 +279,20 @@ const ReviewQueueItem: React.FC<ReviewQueueItemProps> = ({
           className="mr-1.5 h-9 w-9 shrink-0 text-muted-foreground opacity-60 hover:bg-[var(--interactive-hover)] hover:text-foreground hover:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-60 [@media(pointer:coarse)]:!min-h-11 [@media(pointer:coarse)]:!min-w-11"
         >
           <Pause size={14} />
+        </DsButton>
+      )}
+
+      {/* 恢复已暂停计划 */}
+      {onResume && (
+        <DsButton
+          variant="outline"
+          size="sm"
+          onClick={onResume}
+          disabled={resumeDisabled}
+          className="mr-1.5 shrink-0 gap-1 text-xs"
+        >
+          <Play size={12} weight="fill" />
+          {t('review:actions.resume')}
         </DsButton>
       )}
     </div>
@@ -327,14 +350,17 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
   );
   const {
     dueReviews: rawDueReviews,
+    allPlans: rawAllPlans = [],
     stats: rawStats,
     isLoading,
     error,
     isProcessing,
     loadDueReviews,
+    loadAllPlans,
     loadStats,
     refreshStats,
     suspendPlan,
+    resumePlan,
     createPlansForExam,
   } = useReviewViewStore(examId);
 
@@ -343,8 +369,22 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
     [rawDueReviews, examId]
   );
 
+  const suspendedPlans = useMemo(
+    () => rawAllPlans.filter((p) => p.status === 'suspended' && (!examId || p.exam_id === examId)),
+    [rawAllPlans, examId]
+  );
+
   const stats =
     examId && rawStats?.exam_id && rawStats.exam_id !== examId ? null : rawStats;
+  const [queueFilter, setQueueFilter] = useState<'due' | 'suspended'>('due');
+  const [allPlansLoaded, setAllPlansLoaded] = useState(false);
+  const suspendedCount = queueFilter === 'suspended' && allPlansLoaded
+    ? suspendedPlans.length
+    : (stats?.suspended_count ?? suspendedPlans.length);
+  useEffect(() => {
+    setQueueFilter('due');
+    setAllPlansLoaded(false);
+  }, [examId]);
 
   // ★ 多窗口隔离：另一题目集的复习会话进行中，在此开始复习会替换并结束该会话，
   // 用内联提示告知（不阻断操作：已提交的评分已持久化，仅丢失其本地队列进度）。
@@ -370,6 +410,43 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
   }, [examId, loadDueReviews, refreshStats]);
   useEffect(() => registerDomainListener('review://changed', refreshPlan), [refreshPlan]);
   useEffect(() => onLearningSync(refreshPlan), [refreshPlan]);
+
+  useEffect(() => {
+    if (queueFilter !== 'suspended' || !examId || !loadAllPlans) return;
+    let active = true;
+    const reloadSuspended = () => {
+      setAllPlansLoaded(false);
+      void Promise.resolve(loadAllPlans(examId)).then(() => {
+        if (active) setAllPlansLoaded(true);
+      });
+    };
+    reloadSuspended();
+    const offReview = registerDomainListener('review://changed', reloadSuspended);
+    const offSync = onLearningSync(reloadSuspended);
+    return () => {
+      active = false;
+      offReview();
+      offSync();
+    };
+  }, [queueFilter, examId, loadAllPlans]);
+
+  useEffect(() => {
+    if (queueFilter === 'suspended' && allPlansLoaded && !isLoading && !error && suspendedCount === 0) {
+      setQueueFilter('due');
+    }
+  }, [queueFilter, allPlansLoaded, isLoading, error, suspendedCount]);
+
+  const handleRetryLoad = useCallback(() => {
+    if (queueFilter === 'suspended' && examId && loadAllPlans) {
+      setAllPlansLoaded(false);
+    }
+    loadPlan();
+    if (queueFilter === 'suspended' && examId && loadAllPlans) {
+      void Promise.resolve(loadAllPlans(examId)).then(() => {
+        setAllPlansLoaded(true);
+      });
+    }
+  }, [loadPlan, queueFilter, examId, loadAllPlans]);
 
   // 计算统计数据
   const today = formatLocalDate(new Date());
@@ -437,6 +514,17 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
     }
   }, [suspendPlan, t]);
 
+  // 恢复已暂停计划
+  const handleResumePlan = useCallback(async (planId: string) => {
+    if (!resumePlan) return;
+    try {
+      await resumePlan(planId);
+      showGlobalNotification('success', t('review:toast.resumeSuccess'));
+    } catch (err: unknown) {
+      showGlobalNotification('error', getErrorMessage(err));
+    }
+  }, [resumePlan, t]);
+
   // 一键为本题目集创建复习计划（无计划时的内联引导入口）
   const [isCreatingPlans, setIsCreatingPlans] = useState(false);
   const handleCreatePlansForExam = useCallback(async () => {
@@ -490,11 +578,11 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
     return (
       <div role="alert" className="flex flex-wrap items-center gap-2 p-4 text-sm">
         {t('review:loadFailed')}
-        <DsButton size="sm" variant="outline" onClick={loadPlan}>{t('common:retry')}</DsButton>
+        <DsButton size="sm" variant="outline" onClick={handleRetryLoad}>{t('common:retry')}</DsButton>
       </div>
     );
   }
-  if (!stats || (isLoading && dueReviews.length === 0)) {
+  if (!stats || (isLoading && dueReviews.length === 0 && queueFilter !== 'suspended')) {
     return (
       <div className={cn('space-y-5 p-4', className)} role="status" aria-busy>
         <div className="flex items-center justify-between">
@@ -704,6 +792,12 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
                   {t('review:status.reviewing')}
                   <span className="font-mono tabular-nums text-foreground/80">{stats.reviewing_count}</span>
                 </span>
+                {suspendedCount > 0 && (
+                  <span className="flex items-center gap-1">
+                    {t('review:status.suspended')}
+                    <span className="font-mono tabular-nums text-foreground/80">{suspendedCount}</span>
+                  </span>
+                )}
               </div>
               <span className="flex items-center gap-1">
                 {t('review:status.graduated')}
@@ -714,8 +808,74 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
         )}
       </div>
 
+      {/* 队列视图筛选（有已暂停计划时提供切换入口，形成暂停/恢复闭环） */}
+      {(suspendedCount > 0 || queueFilter === 'suspended') && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+          <div role="group" aria-label={t('review:queue.title')} className="inline-flex items-center gap-1 rounded-md border border-border/50 bg-muted/20 p-0.5">
+            <DsButton
+              variant={queueFilter === 'due' ? 'default' : 'ghost'}
+              size="sm"
+              aria-pressed={queueFilter === 'due'}
+              onClick={() => setQueueFilter('due')}
+              className="!h-7 !px-2.5 text-xs"
+            >
+              {t('review:queue.dueTab', { count: dueReviews.length })}
+            </DsButton>
+            <DsButton
+              variant={queueFilter === 'suspended' ? 'default' : 'ghost'}
+              size="sm"
+              aria-pressed={queueFilter === 'suspended'}
+              onClick={() => setQueueFilter('suspended')}
+              className="!h-7 !px-2.5 text-xs"
+            >
+              {t('review:queue.suspendedTab', { count: suspendedCount })}
+            </DsButton>
+          </div>
+          {queueFilter === 'suspended' && (
+            <span className="text-2xs text-muted-foreground/80">
+              {t('review:queue.suspendedHint')}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* 已暂停复习计划列表 */}
+      {queueFilter === 'suspended' && (
+        <div className="space-y-2.5">
+          {!allPlansLoaded && isLoading ? (
+            <div className="space-y-2" role="status" aria-busy>
+              {[...Array(Math.min(Math.max(suspendedCount, 1), 3))].map((_, i) => (
+                <Skeleton key={i} className="h-[60px] rounded-lg" />
+              ))}
+            </div>
+          ) : suspendedPlans.length === 0 ? (
+            <div className="rounded-lg border border-border/50 bg-muted/10 px-4 py-8 text-center text-xs text-muted-foreground">
+              {t('review:queue.suspendedEmpty')}
+            </div>
+          ) : (
+            <CustomScrollArea
+              className="max-h-[400px]"
+              viewportClassName="space-y-2 pr-1"
+              fullHeight={false}
+            >
+              {suspendedPlans.map((plan, index) => (
+                <ReviewQueueItem
+                  key={plan.id}
+                  plan={plan}
+                  question={questionMap.get(plan.question_id)}
+                  isOverdue={false}
+                  onResume={resumePlan ? () => void handleResumePlan(plan.id) : undefined}
+                  resumeDisabled={isProcessing}
+                  index={index}
+                />
+              ))}
+            </CustomScrollArea>
+          )}
+        </div>
+      )}
+
       {/* 复习队列 */}
-      {hasDue && (
+      {queueFilter === 'due' && hasDue && (
         <div className="space-y-2.5">
           <div className="flex items-center justify-between px-0.5">
             <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
@@ -780,7 +940,7 @@ export const ReviewPlanView: React.FC<ReviewPlanViewProps> = ({
 
       {/* 空状态：无任何计划时显示内联创建引导（而非误导性的"全部完成"），
           否则显示今日无复习的完成态 */}
-      {!hasDue && !isLoading && (
+      {queueFilter === 'due' && !hasDue && !isLoading && (
         examId && stats && stats.total_plans === 0 ? (
           <div className="ui-rise-in flex flex-col items-center gap-3 rounded-lg border border-dashed border-border/60 bg-muted/10 p-8 text-center">
             <ListPlus size={22} className="text-muted-foreground" aria-hidden="true" />

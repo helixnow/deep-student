@@ -616,7 +616,6 @@ export function createStudyDataService(ctx: Context): StudyDataService {
           question_label: label ?? null,
           source_type: 'manual',
         });
-        emit('qbank://changed', { source: 'user', action: 'create_question', entityIds: [question.id], examId: setId });
         return questionDto(question);
       }),
     },

@@ -52,7 +52,7 @@ async function fixture() {
   const events: unknown[] = [];
   host.ctx.backendEvents.listen('mistake_status_update', payload => events.push(payload));
   return {
-    host, db, events,
+    host, db, events, base,
     async dispose() {
       await host.dispose();
       storage.dispose();
@@ -86,6 +86,50 @@ describe('src/commands.rs exam sheet session commands', () => {
       }) as RenameExamSheetSessionResponse;
       expect(renamed.summary.exam_name).toBeUndefined();
       expect(f.events).toEqual([]);
+    } finally { await f.dispose(); }
+  });
+
+  it('projects legacy previews without writing to VFS, the sync queue, or the image archive', async () => {
+    const f = await fixture();
+    try {
+      const dir = path.join(f.base, 'images');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'page.png'), 'legacy');
+      for (const fields of [{}, { session_id: null }, { session_id: 'exam_1' }]) {
+        const preview = JSON.stringify({ ...fields, temp_id: 'tmp_1', pages: [{
+          page_index: 0, original_image_path: 'images/page.png', width: 10, height: 10, cards: [],
+        }] });
+        f.db.run("UPDATE exam_sheets SET preview_json=?1 WHERE id='exam_1'", [preview]);
+        const changes = f.db.pluck('SELECT total_changes()');
+        const log = f.db.all('SELECT * FROM __change_log ORDER BY id');
+        for (let i = 0; i < 2; i++) {
+          const result = await f.host.invoke('get_exam_sheet_session_detail', {
+            request: { session_id: 'exam_1' },
+          }) as ExamSheetSessionDetailResponse;
+          expect(result.detail.preview.session_id).toBe('exam_1');
+          expect(result.detail.preview.pages[0]?.original_image_path).toBe('images/page.png');
+        }
+        expect(f.db.pluck('SELECT total_changes()')).toBe(changes);
+        expect(f.db.all('SELECT * FROM __change_log ORDER BY id')).toEqual(log);
+        expect(fs.existsSync(path.join(dir, 'exam_sheet_archive', 'exam_1'))).toBe(false);
+      }
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it('rejects another exam’s archive before projecting a read-only detail', async () => {
+    const f = await fixture();
+    try {
+      const preview = JSON.stringify({ temp_id: 'tmp_1', pages: [{
+        page_index: 0, original_image_path: 'images/exam_sheet_archive/exam_2/page.png', cards: [],
+      }] });
+      f.db.run("UPDATE exam_sheets SET preview_json=?1 WHERE id='exam_1'", [preview]);
+      const changes = f.db.pluck('SELECT total_changes()');
+      await expect(f.host.invoke('get_exam_sheet_session_detail', {
+        request: { session_id: 'exam_1' },
+      })).rejects.toMatchObject({ error_type: 'Validation', message: '整卷图片不属于当前会话' });
+      expect(f.db.pluck('SELECT total_changes()')).toBe(changes);
     } finally { await f.dispose(); }
   });
 

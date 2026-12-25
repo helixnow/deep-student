@@ -122,6 +122,7 @@ describe('SyncTab 未同步清单面板挂载', () => {
     expect(unsyncedPanelProps[0]).toStrictEqual({
       refreshSignal: '0:0:0:',
       onRecordRootChange: expect.any(Function),
+      syncDisabled: false,
       onRunSync: undefined,
     });
   });

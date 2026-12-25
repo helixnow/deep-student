@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
+import { initSyncStateSchema } from '../../../plugins/sync-support/repository/state.ts';
 import { createStorageService } from '../service.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../../../..');
@@ -55,6 +56,7 @@ it('every static SQL literal in storage, secrets and attachment repositories pre
       const report = await storage.migrations.runAll();
       expect(report.success).toBe(true);
       storage.database('audit').pluck('SELECT 1');
+      initSyncStateSchema(storage.database('sync_state'));
       storage.database('sync_state').pluck('SELECT 1');
     } finally {
       storage.dispose();

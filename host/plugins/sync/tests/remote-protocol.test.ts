@@ -5,7 +5,7 @@ import { deviceIdShortHash } from '../../sync-providers/api.ts';
 import sync from '../index.ts';
 import { createPayloadCodec, type SyncService, type SyncCursorStore } from '../api.ts';
 import { FORMAT_KEY, parseFormatDescriptor, descriptorToJson } from '../src/remote-format.ts';
-import { INSTANCE_KEY } from '../src/change-availability.ts';
+import { hasUnappliedRemoteChanges, INSTANCE_KEY } from '../src/change-availability.ts';
 import { deviceManifestKey, readDeviceManifests } from '../src/remote-manifest.ts';
 import { createManifest, detectConflicts } from '../src/merge.ts';
 import { schemaMismatchError } from '../src/manifest-upload.ts';
@@ -234,7 +234,7 @@ describe('sequence availability via sync', () => {
     const manifests = await readDeviceManifests(cloud.storage(), options);
     expect(manifests.get('writer')!.published_max_seq).toBe(2);
     const inventory = changeSequenceInventory(await listAllChangeKeys(cloud.storage()), manifests, 'reader');
-    expect(inventory.get('writer')!.sort()).toEqual([1n, 2n]);
+    expect(inventory.sequences.get('writer')!.sort()).toEqual([1n, 2n]);
     expect((await service.detectChangeLogGaps(cloud.storage(), options, () => state)).gaps).toEqual([]);
   });
 
@@ -441,6 +441,163 @@ it.each([false, true])('sequence_gap_download_allows_publication_after_listing: 
   // The injected state rejects all setCursor calls; raw state remains zero across both reads.
 });
 
+describe('shards visible before the writer manifest', () => {
+  const path = deviceIdShortHash('writer');
+  const other = deviceIdShortHash(path);
+
+  function unpublished(instance: string, seq: number, v4: boolean) {
+    const cloud = new Cloud();
+    cloud.seed(FORMAT_KEY, { format_version: 4, min_client: 4 });
+    cloud.seed(INSTANCE_KEY, { instance_id: instance, format_version: 4 });
+    const key = shard(cloud, seq, v4);
+    const payload = {
+      device_id: 'writer', source_device_id: 'writer', source_seq: seq,
+      format_version: v4 ? 4 : 3, operation_id: v4 ? 'operation-id' : null,
+      total_count: 1, changes: [{ table_name: 'todo_lists', record_id: 'x',
+        operation: 'Insert', data: { id: 'x' }, changed_at: '2026-01-01T00:00:00Z' }],
+    };
+    cloud.seed(key, payload);
+    return { cloud, key, payload };
+  }
+
+  it.each([false, true])('acknowledges only the writer and its path across retries (v4=%s)', async v4 => {
+    const instance = 'unpublished-' + v4;
+    const { cloud } = unpublished(instance, 1, v4);
+    const first = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(first.changes[0]?.source_device_id).toBe('writer');
+    expect(first.cursor_advancements).toEqual(new Map([['writer', 1n], [path, 1n]]));
+    instanceCursors.set(instance, first.cursor_advancements);
+    peer(cloud, 'writer', 4, 1);
+    expect((await service.downloadChanges(cloud.storage(), 0n, null, options)).changes).toEqual([]);
+    expect(await hasUnappliedRemoteChanges(cloud.storage(), options, host.ctx.syncSupport.state)).toBe(false);
+  });
+
+  it('does not borrow an unrelated device cursor for an unresolved path', async () => {
+    const instance = 'unpublished-separate';
+    const { cloud, key } = unpublished(instance, 1, false);
+    const previous = new Map([[other, 1n]]);
+    instanceCursors.set(instance, previous);
+    expect(await hasUnappliedRemoteChanges(cloud.storage(), options, host.ctx.syncSupport.state)).toBe(true);
+    const first = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(cloud.reads).toContain(key);
+    expect(first.changes).toHaveLength(1);
+    expect(first.cursor_advancements.has(other)).toBe(false);
+    expect(previous).toEqual(new Map([[other, 1n]]));
+  });
+
+  it('reports a missing prefix even when a second hash matches another cursor', async () => {
+    const instance = 'unpublished-gap';
+    const { cloud } = unpublished(instance, 2, true);
+    instanceCursors.set(instance, new Map([[other, 1n]]));
+    const report = await service.detectChangeLogGaps(cloud.storage(), options, () => host.ctx.syncSupport.state);
+    expect(report.gaps).toMatchObject([{ device_id: path, expected_seq: 1n }]);
+    await expect(service.downloadChanges(cloud.storage(), 0n, null, options)).rejects.toThrow('缺少序号 1');
+  });
+
+  it('accepts older payloads without treating their path as a new device', async () => {
+    const { cloud, key, payload } = unpublished('unpublished-old', 1, false);
+    cloud.seed(key, { ...payload, source_device_id: undefined, source_seq: undefined });
+    const old = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(old.cursor_advancements).toEqual(new Map([['writer', 1n], [path, 1n]]));
+    cloud.seed(key, { ...payload, device_id: path, source_device_id: undefined, source_seq: undefined });
+    const unresolved = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(unresolved.cursor_advancements).toEqual(new Map([[path, 1n]]));
+  });
+
+  it.each(['writer', path])('keeps a verified raw writer %s across a switch to hashed paths', async writer => {
+    const instance = 'unpublished-raw-' + writer;
+    const { cloud, key, payload } = unpublished(instance, 1, false);
+    cloud.files.delete(key);
+    const raw = key.replace('/' + path + '/', '/' + writer + '/');
+    cloud.seed(raw, { ...payload, device_id: writer, source_device_id: writer });
+    const first = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    const hashed = deviceIdShortHash(writer);
+    expect(first.cursor_advancements).toEqual(new Map([[writer, 1n], [hashed, 1n]]));
+    instanceCursors.set(instance, first.cursor_advancements);
+    cloud.files.delete(raw);
+    const next = shard(cloud, 2, true);
+    cloud.files.delete(next);
+    cloud.seed(next.replace('/' + path + '/', '/' + hashed + '/'), {
+      ...payload, device_id: writer, source_device_id: writer, source_seq: 2, format_version: 4, operation_id: 'operation-id',
+    });
+    const second = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(second.changes.map(c => c.source_seq)).toEqual([2n]);
+    expect(second.cursor_advancements).toEqual(new Map([[writer, 2n], [hashed, 2n]]));
+  });
+
+  it('never derives a second alias from a path repeated only as the source', async () => {
+    const { cloud, key, payload } = unpublished('unpublished-path-source', 1, true);
+    cloud.seed(key, { ...payload, source_device_id: path });
+    const result = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(result.cursor_advancements).toEqual(new Map([['writer', 1n], [path, 1n]]));
+  });
+
+  it.each(['v3', 'v4', 'old'])('rejects a %s shard when the path belongs to a different declared writer', async kind => {
+    const { cloud, key, payload } = unpublished('conflicting-owner-' + kind, 1, kind === 'v4');
+    peer(cloud, path, 4, 0);
+    if (kind === 'old') cloud.seed(key, { ...payload, source_device_id: undefined, source_seq: undefined });
+    await expect(service.downloadChanges(cloud.storage(), 0n, null, options)).rejects.toThrow('device');
+    expect(cloud.writes).toEqual([]);
+    cloud.files.delete(key);
+    peer(cloud, path, 4, 1);
+    cloud.seed(key.replace('/' + path + '/', '/' + other + '/'), { ...payload, device_id: path, source_device_id: path });
+    const actual = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(actual.changes).toHaveLength(1);
+    expect(actual.cursor_advancements).toEqual(new Map([[path, 1n], [other, 1n]]));
+  });
+
+  it('recognizes a prior path cursor in a mixed listing with no manifest', async () => {
+    const instance = 'mixed-paths';
+    const { cloud, key, payload } = unpublished(instance, 2, false);
+    cloud.seed(key.replace('/' + path + '/', '/writer/').replace('000000000002-', '000000000003-'),
+      { ...payload, source_seq: 3, changes: [{ ...payload.changes[0], record_id: 'y', data: { id: 'y' } }] });
+    instanceCursors.set(instance, new Map([[path, 1n]]));
+    const result = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(result.changes.map(c => c.source_seq)).toEqual([2n, 3n]);
+    expect(result.cursor_advancements).toEqual(new Map([['writer', 3n], [path, 3n]]));
+  });
+
+  it.each(['', '  '])('uses the raw manifest filename with a blank writer (%j)', async empty => {
+    const instance = 'blank-writer-' + empty.length;
+    const { cloud, key, payload } = unpublished(instance, 1, false);
+    cloud.seed('data_governance/manifests/writer.json', { ...createManifest(empty, {}), published_max_seq: 1 });
+    cloud.seed(key, { ...payload, device_id: '', source_device_id: undefined, source_seq: undefined });
+    const result = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(result.cursor_advancements).toEqual(new Map([['writer', 1n], [path, 1n]]));
+    instanceCursors.set(instance, result.cursor_advancements);
+    expect((await service.downloadChanges(cloud.storage(), 0n, null, options)).changes).toEqual([]);
+    expect(await hasUnappliedRemoteChanges(cloud.storage(), options, host.ctx.syncSupport.state)).toBe(false);
+  });
+
+  it('uses an explicit verified source when the device field is empty', async () => {
+    const { cloud, key, payload } = unpublished('source-only', 1, false);
+    cloud.seed(key, { ...payload, device_id: '' });
+    const result = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(result.cursor_advancements).toEqual(new Map([['writer', 1n], [path, 1n]]));
+  });
+
+  it('keeps an unordered legacy path out of another writer’s sequence group', async () => {
+    const instance = 'legacy-directory';
+    const { cloud, key, payload } = unpublished(instance, 1, false);
+    cloud.seed(key, { ...payload, device_id: path, source_device_id: path });
+    const legacy = 'data_governance/changes/writer/1707500000.json';
+    cloud.seed(legacy, { device_id: 'writer', changes: [], total_count: 0 });
+    const first = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(first.legacy_processed_keys).toEqual([legacy]);
+    expect(first.cursor_advancements).toEqual(new Map([[path, 1n], [other, 1n]]));
+    instanceCursors.set(instance, first.cursor_advancements);
+    expect((await service.downloadChanges(cloud.storage(), 0n, null, options)).changes).toEqual([]);
+  });
+
+  it('preserves the alias of a short device ID confirmed by its manifest', async () => {
+    const { cloud, key, payload } = unpublished('short-raw-device', 1, false);
+    peer(cloud, path, 4, 1);
+    cloud.seed(key, { ...payload, device_id: path, source_device_id: path });
+    const result = await service.downloadChanges(cloud.storage(), 0n, null, options);
+    expect(result.cursor_advancements).toEqual(new Map([[path, 1n], [other, 1n]]));
+  });
+});
+
 it('decodes real zstd and verifies v4 operation identity without acknowledging', async () => {
   const cloud = new Cloud(); peer(cloud, 'writer', 4, 1); const key = shard(cloud, 1, true);
   const payload = { changes: [], total_count: 0, device_id: 'writer', source_device_id: 'writer',
@@ -493,7 +650,7 @@ it('path_aliases_merge_raw_and_hashed_prefixes', () => {
 it('is_own_change_file_accepts_hashed_and_legacy_raw_prefix', () => {
   const key = (id: string) => `data_governance/changes/${id}/000000000001-1707500000-nonce.json.zst`;
   const hashed = deviceIdShortHash('device-1'); const other = deviceIdShortHash('device-2');
-  expect(changeSequenceInventory([key(hashed)], new Map(), 'device-1').size).toBe(0);
-  expect(changeSequenceInventory([key('device-1')], new Map(), 'device-1').size).toBe(0);
-  expect(changeSequenceInventory([key(other)], new Map(), 'device-1').get(other)).toEqual([1n]);
+  expect(changeSequenceInventory([key(hashed)], new Map(), 'device-1').sequences.size).toBe(0);
+  expect(changeSequenceInventory([key('device-1')], new Map(), 'device-1').sequences.size).toBe(0);
+  expect(changeSequenceInventory([key(other)], new Map(), 'device-1').sequences.get(other)).toEqual([1n]);
 });

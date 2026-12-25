@@ -24,12 +24,12 @@ export interface AsyncWorkspaceTombstones extends Pick<TombstoneSupport, 'valida
 export interface AsyncBlobTombstones extends Pick<AsyncTombstoneReader, 'downloadBlobTombstones'>,
   Pick<TombstoneSupport, 'validateTombstoneTimestamp' | 'applyBlobTombstones'> {
   downloadBlobTombstonesAfter(storage: TombstoneStorage, codec: PayloadCodec, watermark: (device: string) => bigint):
-    Promise<[BlobTombstones, TombstoneWatermarkAdvance[]]>;
+    ReturnType<TombstoneSupport['downloadBlobTombstonesAfter']>;
 }
 export interface AsyncAssetTombstones extends Pick<AsyncTombstoneReader, 'downloadAssetTombstones'>,
   Pick<TombstoneSupport, 'validateTombstoneTimestamp'>, LocalPathModifiedAfter {
   downloadAssetTombstonesAfter(storage: TombstoneStorage, codec: PayloadCodec, watermark: (device: string) => bigint):
-    Promise<[AssetTombstones, TombstoneWatermarkAdvance[]]>;
+    ReturnType<TombstoneSupport['downloadAssetTombstonesAfter']>;
 }
 export interface AsyncTombstoneWriter extends Pick<TombstoneSupport, 'pruneTombstones' | 'DEFAULT_TOMBSTONE_RETENTION_DAYS'> {
   downloadBlobTombstonesForDevice(storage: TombstoneStorage, codec: PayloadCodec, device: string): Promise<BlobTombstones>;

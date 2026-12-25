@@ -14445,6 +14445,20 @@
           ],
           "x-option": "omit"
         },
+        "reminderOffsetMinutes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "i32",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
         "tagsJson": {
           "type": "string"
         },
@@ -17979,6 +17993,20 @@
           "anyOf": [
             {
               "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-option": "omit"
+        },
+        "reminderOffsetMinutes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "x-int": "i32",
+              "minimum": 0,
+              "maximum": 2147483647
             },
             {
               "type": "null"

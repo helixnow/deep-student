@@ -1,14 +1,13 @@
 /**
- * ftp.rs 的纯辅助规则：远端路径拼接、`550` 等回复码的“不存在”判定、重试策略与传输超时。
+ * ftp.rs 的辅助规则：远端路径拼接、`550` 等回复码的“不存在”判定、重试策略与传输超时。
  * 不碰套接字与文件，`ftp.ts` 的会话与存储实现共用。
  */
 
-import { MEMORY_GET_BUDGET_EXCEEDED } from './traits.ts';
+import { assertSyncNotCancelled, cancellableSleep, MEMORY_GET_BUDGET_EXCEEDED } from './traits.ts';
 import { CloudStorageError } from './errors.ts';
+import { VERIFIED_PUBLISH_UNCONFIRMED_CODE } from './verified_publish.ts';
 
 const RETRY_ATTEMPTS = 3;
-
-const sleep = (ms: number): Promise<void> => new Promise(resolve => { setTimeout(resolve, ms).unref?.(); });
 
 /** ftp.rs:224 `join_paths`. */
 export function joinPaths(base: string, child: string): string {
@@ -95,15 +94,27 @@ export function isBudgetExceededError(error: unknown): boolean {
   return message.includes(MEMORY_GET_BUDGET_EXCEEDED);
 }
 
-/** ftp.rs:444: three attempts with 1 s / 2 s backoff; budget rejections never retry. */
+/** The server may already have published the file before the connection closed. */
+export class UnconfirmedRenameError extends CloudStorageError {
+  constructor() {
+    // Sync wraps transport errors as text, so keep the recovery code in both forms.
+    super('Network', `[${VERIFIED_PUBLISH_UNCONFIRMED_CODE}] FTP RNTO 结果未确认，文件可能已发布，请保留本地数据并先核对远端内容`,
+      { code: VERIFIED_PUBLISH_UNCONFIRMED_CODE });
+  }
+}
+
+/** ftp.rs:444: three attempts with 1 s / 2 s backoff. */
 export async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
   let lastError: unknown = null;
   for (let attempt = 0; attempt < RETRY_ATTEMPTS; attempt++) {
-    if (attempt > 0) await sleep(500 * (1 << attempt));
+    if (attempt > 0) await cancellableSleep(500 * (1 << attempt));
+    assertSyncNotCancelled();
     try {
       return await operation();
     } catch (error) {
-      if (isBudgetExceededError(error) || (error instanceof CloudStorageError && error.value.error_type === 'Validation')) throw error;
+      assertSyncNotCancelled();
+      if (error instanceof UnconfirmedRenameError || isBudgetExceededError(error)
+          || (error instanceof CloudStorageError && error.value.error_type === 'Validation')) throw error;
       lastError = error;
       if (attempt === RETRY_ATTEMPTS - 1) break;
     }

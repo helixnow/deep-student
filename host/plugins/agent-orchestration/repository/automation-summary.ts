@@ -1,5 +1,6 @@
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
+import { parseStoredJson } from './session-tools.ts';
 import { isAppError } from './automation-model.ts';
 import { chronoRfc3339 } from '../../../platform/time/index.ts';
 import { automationCommandError, errorMessage } from '../src/automation-errors.ts';
@@ -25,9 +26,14 @@ export function automationSummary(db: SqlExecutor) {
       WHERE r.status = 'retrying' AND (a.enabled = 1 OR r.retry_requested = 1)
       AND r.next_attempt_at IS NOT NULL
     )`)!;
-    const onceCompleted = db.pluck<number>(`SELECT COUNT(*) FROM automation_definitions
-      WHERE enabled = 0 AND next_run_at IS NULL AND last_run_at IS NOT NULL
-      AND json_extract(schedule_json, '$.kind') = 'once'`)!;
+    const completed = db.all<{ id: string }>(`SELECT id FROM automation_definitions
+      WHERE enabled = 0 AND next_run_at IS NULL AND last_run_at IS NOT NULL`);
+    let onceCompleted = 0;
+    for (const { id } of completed) {
+      const raw = db.pluck<string>('SELECT schedule_json FROM automation_definitions WHERE id = ?1', [id]);
+      const schedule = parseStoredJson(raw ?? null, 'automation_definitions.schedule_json', id);
+      if (schedule && typeof schedule === 'object' && 'kind' in schedule && schedule.kind === 'once') onceCompleted++;
+    }
     const lastFailedRunAt = db.pluck<string | null>(`SELECT MAX(finished_at) FROM automation_runs
       WHERE status IN ('error', 'timeout', 'spawn_error') AND finished_at >= ?1`,
     [chronoRfc3339(BigInt(Date.now() - 86_400_000) * 1_000_000n)])!;

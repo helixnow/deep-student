@@ -44,6 +44,106 @@ function formatPayload(payload?: string | null): string {
   }
 }
 
+// 与宿主 host/plugins/sync/repository/apply-order.ts#applyDependencyRank 对齐：
+// Insert/Update 按父表优先（10..100），Delete 按子表优先（1000 - insertRank）。
+const QUARANTINE_INSERT_DEPENDENCY_RANK: Readonly<Record<string, number>> = {
+  resources: 10,
+  blobs: 20,
+  chat_v2_session_groups: 30,
+  folders: 30,
+  todo_lists: 30,
+  mistakes: 30,
+  chat_v2_sessions: 35,
+  chat_v2_messages: 38,
+  document_tasks: 38,
+  review_sessions: 38,
+  review_analyses: 38,
+  anki_decks: 40,
+  notes: 40,
+  files: 40,
+  exam_sheets: 40,
+  translations: 40,
+  essays: 40,
+  insights: 40,
+  mindmaps: 40,
+  todo_items: 40,
+  chat_v2_blocks: 42,
+  note_document_formats: 43,
+  qbank_sources: 44,
+  note_document_revisions: 45,
+  insight_revisions: 45,
+  qbank_materials: 45,
+  chat_v2_compactions: 45,
+  qbank_groups: 46,
+  qbank_group_materials: 47,
+  qbank_papers: 48,
+  insight_evidence: 50,
+  insight_relations: 50,
+  insight_events: 50,
+  questions: 50,
+  essay_sessions: 50,
+  pomodoro_records: 50,
+  chat_messages: 55,
+  review_chat_messages: 55,
+  anki_cards: 55,
+  review_session_mistakes: 55,
+  chat_v2_attachments: 55,
+  fsrs_card_states: 60,
+  chat_v2_session_mistakes: 60,
+  answer_submissions: 60,
+  review_plans: 60,
+  folder_items: 60,
+  fsrs_review_logs: 65,
+  qbank_practice_attempts: 65,
+  fsrs7_log_memory: 70,
+  note_learning_relations: 70,
+};
+
+function parseNumericQuarantineId(id: number | string | undefined): bigint | null {
+  if (typeof id === "number" && Number.isSafeInteger(id)) return BigInt(id);
+  if (typeof id === "string" && /^-?\d+$/.test(id.trim())) {
+    try {
+      return BigInt(id.trim());
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function compareQuarantineIdAsc(left: number | string | undefined, right: number | string | undefined): number {
+  const leftNum = parseNumericQuarantineId(left);
+  const rightNum = parseNumericQuarantineId(right);
+  if (leftNum !== null && rightNum !== null) {
+    return leftNum < rightNum ? -1 : leftNum > rightNum ? 1 : 0;
+  }
+  return String(left ?? "").localeCompare(String(right ?? ""));
+}
+
+export function quarantineRetryDependencyRank(
+  row: Pick<SyncQuarantineRow, "table_name" | "operation">,
+): number {
+  const insertRank = QUARANTINE_INSERT_DEPENDENCY_RANK[row.table_name] ?? 100;
+  const isDelete = typeof row.operation === "string" && row.operation.toLowerCase() === "delete";
+  return isDelete ? 1000 - insertRank : insertRank;
+}
+
+/**
+ * 将已确认的隔离重试列表由 listQuarantine 的展示倒序（last_attempt DESC, id DESC）
+ * 重排为外键依赖安全顺序（子表先删、父表先插，同级按 id ASC、source_seq ASC）。
+ */
+export function sortQuarantineRetryTargets(targets: readonly SyncQuarantineRow[]): SyncQuarantineRow[] {
+  return [...targets].sort((left, right) => {
+    const rankDiff = quarantineRetryDependencyRank(left) - quarantineRetryDependencyRank(right);
+    if (rankDiff !== 0) return rankDiff;
+    const idDiff = compareQuarantineIdAsc(left.id, right.id);
+    if (idDiff !== 0) return idDiff;
+    const leftSeq = typeof left.source_seq === "number" && Number.isFinite(left.source_seq) ? left.source_seq : 0;
+    const rightSeq = typeof right.source_seq === "number" && Number.isFinite(right.source_seq) ? right.source_seq : 0;
+    return leftSeq - rightSeq;
+  });
+}
+
 type BatchAction = "retry" | "discard";
 type Batch =
   | { action: BatchAction; scope: "page" | "all"; targets: SyncQuarantineRow[] }
@@ -179,7 +279,13 @@ export const SyncQuarantinePanel: React.FC<{
     let success = 0;
     try {
       // The unscoped host commands would include records added after confirmation.
-      for (const row of batch.targets) {
+      // listQuarantine returns rows in display order (last_attempt DESC, id DESC);
+      // retry in dependency-safe order (apply-order rank, then id ASC) so FK-linked
+      // deletes/upserts clear in a single pass.
+      const orderedTargets = batch.action === "retry"
+        ? sortQuarantineRetryTargets(batch.targets)
+        : batch.targets;
+      for (const row of orderedTargets) {
         if (await apply(row.database_name, row.id)) success++;
         useQuarantineActivity.setState(state => ({ processed: state.processed + 1 }));
       }

@@ -50,7 +50,7 @@ export interface TransformFsPort {
 }
 
 /** 缺省端口：没有文件系统（移动端 / 单元测试未注入时）。 */
-const unavailablePort: TransformFsPort = {
+export const unavailableTransformFs: TransformFsPort = Object.freeze<TransformFsPort>({
   platform: (globalThis as { process?: { platform?: string } }).process?.platform ?? 'linux',
   stat: () => null,
   realpath: () => null,
@@ -58,13 +58,13 @@ const unavailablePort: TransformFsPort = {
   writeFile: (path) => { throw new TransformFsError('io', `filesystem unavailable: ${path}`); },
   chmod: () => undefined,
   readBounded: (path) => { throw new TransformFsError('missing', `filesystem unavailable: ${path}`); },
-};
+});
 
-let active: TransformFsPort = unavailablePort;
+let active: TransformFsPort = unavailableTransformFs;
 
 /** 入口注入平台实现；`null` 恢复缺省（无文件系统）。 */
 export function setTransformFs(port: TransformFsPort | null): void {
-  active = port ?? unavailablePort;
+  active = port ?? unavailableTransformFs;
 }
 
 /** 当前端口；沙箱模块的所有文件访问都经它。 */

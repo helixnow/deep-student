@@ -107,6 +107,117 @@ const HISTORY_MAX_SEQUENCE = defineQuery<readonly [string], { seq: bigint }>(
   { name: 'notes.history.max-sequence', options: { safeIntegers: true } },
 );
 
+type HistoryLink = Pick<RevisionRow, 'version_id' | 'parent_version_id' | 'pinned'> & { seq: bigint };
+const HISTORY_LINKS = defineQuery<readonly [string], HistoryLink>(
+  'SELECT seq, version_id, parent_version_id, pinned FROM note_document_revisions WHERE note_id=?1 ORDER BY seq ASC',
+  { name: 'notes.history.links', options: { safeIntegers: true } },
+);
+
+// A physical sequence alone cannot describe which ancestors were already shown.
+// Keep IDs only for histories with missing or late parents. Never reuse a
+// continuation across database connections, notes or pin filters.
+type HistoryPosition = { ceiling: bigint; shown: Set<string>; replay?: Set<string> };
+const historyPositions = new WeakMap<SqlExecutor, Map<string, HistoryPosition>>();
+function historyChanged(): never {
+  throw new NoteDatabaseError('笔记历史分页已失效，请刷新后从第一页重新查看。');
+}
+
+function orderedHistory(conn: SqlExecutor, noteId: string, ceiling?: bigint) {
+  if (ceiling === undefined && !conn.pluck(`SELECT 1 FROM note_document_revisions child
+    LEFT JOIN note_document_revisions parent ON parent.version_id=child.parent_version_id AND parent.note_id=child.note_id
+    WHERE child.note_id=?1 AND child.parent_version_id IS NOT NULL
+      AND (parent.seq IS NULL OR parent.seq>child.seq) LIMIT 1`, [noteId])) return;
+  const links = conn.all(HISTORY_LINKS, [noteId]);
+  // Walk arrivals oldest first, inserting missing ancestors just before
+  // their first child. A late parent must not promote an old branch past
+  // unrelated recent edits. Removing each ID once also bounds cycles.
+  const remaining = new Map(links.map(row => [row.version_id, row]));
+  const ordered: HistoryLink[] = [];
+  for (const row of links) {
+    // Follow newly arrived parents of existing revisions, but leave unrelated
+    // new edits for a fresh first page.
+    if (ceiling !== undefined && row.seq > ceiling) break;
+    const chain: HistoryLink[] = [];
+    let current: HistoryLink | undefined = row;
+    while (current && remaining.delete(current.version_id)) {
+      chain.push(current);
+      current = current.parent_version_id === null ? undefined : remaining.get(current.parent_version_id);
+    }
+    while (chain.length) ordered.push(chain.pop()!);
+  }
+  ordered.reverse();
+  return { ordered, links };
+}
+
+function historyPage(conn: SqlExecutor, noteId: string, cursor: NoteHistorySequence | null, limit: number, pinnedOnly: boolean) {
+  const key = (seq: NoteHistorySequence) => JSON.stringify([noteId, pinnedOnly, String(seq)]);
+  const positions = historyPositions.get(conn);
+  const position = cursor === null ? undefined : positions?.get(key(cursor));
+  const history = orderedHistory(conn, noteId, position?.ceiling);
+  if (!history) {
+    if (cursor !== null && !conn.pluck('SELECT 1 FROM note_document_revisions WHERE note_id=?1 AND seq=?2', [noteId, cursor])) {
+      historyChanged();
+    }
+    return conn.all(HISTORY_PAGE, [noteId, cursor, limit, pinnedOnly ? 1 : 0]);
+  }
+  if (cursor !== null && !position) historyChanged();
+  const { ordered, links } = history;
+  const page: HistoryLink[] = [];
+  // A retry must start with the same IDs even if a previously missing
+  // parent has arrived. The following cursor can still deliver that parent.
+  if (position?.replay) {
+    const byId = new Map(ordered.map(row => [row.version_id, row]));
+    for (const id of position.replay) {
+      const row = byId.get(id);
+      if (!row || (pinnedOnly && !row.pinned)) historyChanged();
+      page.push(row);
+      if (page.length === limit) break;
+    }
+  }
+  for (const row of ordered) {
+    if (page.length === limit) break;
+    if (position?.shown.has(row.version_id) || position?.replay?.has(row.version_id) || (pinnedOnly && !row.pinned)) continue;
+    page.push(row);
+  }
+  const rows = conn.all<RevisionRow>(`SELECT ${SUMMARY_COLUMNS} FROM json_each(?2) page
+    JOIN note_document_revisions ON version_id=page.value WHERE note_id=?1 ORDER BY page.key`,
+  [noteId, JSON.stringify(page.map(row => row.version_id))]).map((row, i) => ({ ...row, seq: page[i]!.seq }));
+  if (rows.length !== page.length) historyChanged();
+  const displayed = page.slice(0, limit - 1).map(row => row.version_id);
+  if (page.length === limit) {
+    const next = key(page[limit - 2]!.seq);
+    const shown = new Set(position?.shown);
+    for (const id of displayed) shown.add(id);
+    const cache = positions ?? new Map<string, HistoryPosition>();
+    const previous = cache.get(next);
+    const ceiling = position?.ceiling ?? links[links.length - 1]!.seq;
+    // Two readers can reach the same physical row after unrelated new
+    // edits. Share it only if both have exactly the same remaining rows.
+    if (previous && !previous.replay
+      && (previous.shown.size !== shown.size || [...shown].some(id => !previous.shown.has(id)))) {
+      const tail = (list: HistoryLink[], seen: Set<string>) =>
+        list.filter(row => !seen.has(row.version_id) && (!pinnedOnly || row.pinned));
+      const a = tail(orderedHistory(conn, noteId, previous.ceiling)!.ordered, previous.shown);
+      const b = tail(ordered, shown);
+      if (a.length !== b.length || a.some((row, i) => row.version_id !== b[i]!.version_id)) historyChanged();
+    }
+    cache.delete(next);
+    // Prefer spent positions. Many short, active histories can share
+    // the same ID budget as 32 full pages without evicting each other.
+    if (cache.size >= 32) {
+      const spent = [...cache].find(([, p]) => p.replay || p === position);
+      if (spent) cache.delete(spent[0]);
+      else if ([...cache.values()].reduce((n, p) => n + p.shown.size, 0) >= 32 * 100) {
+        cache.delete(cache.keys().next().value!);
+      }
+    }
+    cache.set(next, { ceiling, shown });
+    historyPositions.set(conn, cache);
+  }
+  if (position && (!position.replay || position.replay.size < displayed.length)) position.replay = new Set(displayed);
+  return rows;
+}
+
 /** serde_json's type description used by its `invalid type:` messages. */
 function jsonType(value: unknown): string {
   if (value === null) return 'null';
@@ -166,12 +277,19 @@ function missing(versionId: string): never {
   throw new NoteDatabaseError(`Note revision (missing or pruned) not found: ${versionId}`);
 }
 
+function appliesRetention(source: string): boolean {
+  return source === 'edit' || source === 'mastery' || source === 'metadata';
+}
+
 export const noteRevisionRepository = {
   transaction<T>(conn: SqlExecutor, work: () => T): T {
     return noteTransaction(conn, work);
   },
 
   snapshot(conn: SqlExecutor, noteId: string, source: string): string {
+    if (appliesRetention(source) && !conn.inTransaction) {
+      return this.transaction(conn, () => this.snapshotRestored(conn, noteId, source, null));
+    }
     return this.snapshotRestored(conn, noteId, source, null);
   },
 
@@ -185,8 +303,12 @@ export const noteRevisionRepository = {
     if (resource === null) throw new NoteDatabaseError(`Resource not found: ${note.resourceId}`);
     const content = resource.data;
     const format = noteFormatRepository.get(conn, noteId);
-    const latest = conn.get<{ version_id: string; edit_bucket: number; created_at: string }>(
-      'SELECT version_id, edit_bucket, created_at FROM note_document_revisions WHERE note_id=?1 ORDER BY seq DESC LIMIT 1', [noteId]);
+    // The displayed head can have a smaller local seq than a late ancestor.
+    const history = orderedHistory(conn, noteId);
+    const latest = conn.get<{ version_id: string; parent_version_id: string | null; edit_bucket: number; created_at: string }>(
+      `SELECT version_id, parent_version_id, edit_bucket, created_at FROM note_document_revisions
+       WHERE note_id=?1 AND (?2 IS NULL OR version_id=?2) ORDER BY seq DESC LIMIT 1`,
+      [noteId, history?.ordered[0]?.version_id ?? null]);
     if (latest !== undefined) {
       const previous = this.read(conn, noteId, latest.version_id, true);
       if (previous.content_md === content
@@ -215,7 +337,8 @@ export const noteRevisionRepository = {
       JSON.stringify(documentAssetRefs(content, props)), source, toRfc3339Opts(instant.epochNanos, 'Nanos', true), bucket,
       format.content_format, format.format_version, format.serializer_version, restoredFrom,
     ]);
-    if (source === 'edit' || source === 'mastery' || source === 'metadata') {
+    if (appliesRetention(source)) {
+      let coalescedParent: string | null = null;
       if (source !== 'metadata' && latest !== undefined) {
         const policyUpdated = conn.one<{ updated_at: string }>('SELECT updated_at FROM note_history_retention WHERE id=1').updated_at;
         const previousCreated = parseRfc3339(latest.created_at);
@@ -225,22 +348,40 @@ export const noteRevisionRepository = {
             && previousCreated.epochNanos >= policyChangedAt.epochNanos);
         if (policy.edit_bucket_seconds > 0 && latest.edit_bucket === bucket && samePolicy) {
           // Coalescing an automatic refresh must never erase a manual edit.
-          conn.run("DELETE FROM note_document_revisions WHERE version_id=?1 AND source=?2 AND pinned=0 AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)", [latest.version_id, source]);
+          const removed = conn.run("DELETE FROM note_document_revisions WHERE version_id=?1 AND source=?2 AND pinned=0 AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)", [latest.version_id, source]);
+          // Reparent only coalesced manual edits. A shared mastery parent
+          // is evidence of independent refreshes during conflict resolution.
+          if (source === 'edit' && removed.changes === 1) coalescedParent = latest.parent_version_id;
         }
       }
       if (policy.max_edit_versions !== null) {
-        conn.run(`DELETE FROM note_document_revisions WHERE note_id=?1 AND source IN ('edit','mastery') AND pinned=0
-           AND seq NOT IN (SELECT seq FROM note_document_revisions WHERE note_id=?1 AND source IN ('edit','mastery') AND pinned=0
-             AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)
-             ORDER BY seq DESC LIMIT ?2)
-           AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)`,
-        [noteId, policy.max_edit_versions]);
-        conn.run(`DELETE FROM note_document_revisions WHERE note_id=?1 AND source='metadata' AND pinned=0
-           AND seq NOT IN (SELECT seq FROM note_document_revisions WHERE note_id=?1 AND source='metadata' AND pinned=0
-             AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)
-             ORDER BY seq DESC LIMIT ?2)
-           AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)`,
-        [noteId, policy.max_edit_versions]);
+        // Rank the whole graph before filtering by budget, including paths
+        // through protected versions. A coalesced parent no longer joins.
+        const from = history
+          ? 'json_each(?3) AS ranked JOIN note_document_revisions ON version_id=ranked.value'
+          : 'note_document_revisions';
+        const order = history ? 'ranked.key' : 'seq DESC';
+        const params = [noteId, policy.max_edit_versions];
+        if (history) params.push(JSON.stringify([id, ...history.ordered.map(row => row.version_id)]));
+        for (const group of ["source IN ('edit','mastery')", "source='metadata'"]) {
+          conn.run(`DELETE FROM note_document_revisions WHERE note_id=?1 AND ${group} AND pinned=0
+             AND seq NOT IN (SELECT seq FROM ${from} WHERE note_id=?1 AND ${group} AND pinned=0
+               AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)
+               ORDER BY ${order} LIMIT ?2)
+             AND version_id NOT IN (SELECT baseline_version_id FROM note_document_formats WHERE baseline_version_id IS NOT NULL)`,
+          params);
+        }
+      }
+      if (latest !== undefined) {
+        // Recheck after both quotas. A pruned or foreign ancestor cannot
+        // become the new parent, and no existing revision is rewritten.
+        conn.run(`UPDATE note_document_revisions SET parent_version_id=(
+            SELECT version_id FROM note_document_revisions
+            WHERE note_id=?3 AND version_id=?4 AND version_id<>?1
+              AND parent_version_id IS NOT ?2 AND parent_version_id IS NOT version_id)
+          WHERE version_id=?1 AND parent_version_id=?2
+            AND NOT EXISTS (SELECT 1 FROM note_document_revisions WHERE version_id=?2)`,
+        [id, latest.version_id, noteId, coalescedParent]);
       }
       this.discardUnpublishedHistoryLogs(conn);
     }
@@ -257,7 +398,7 @@ export const noteRevisionRepository = {
 
   listFiltered(conn: SqlExecutor, noteId: string, cursor: NoteHistorySequence | null, requestedLimit: number, pinnedOnly: boolean): ExactNoteHistoryPage {
     const limit = Math.min(100, Math.max(1, requestedLimit));
-    const rows = conn.all(HISTORY_PAGE, [noteId, cursor, limit + 1, pinnedOnly ? 1 : 0]);
+    const rows = historyPage(conn, noteId, cursor, limit + 1, pinnedOnly);
     const seq = rows.length > limit ? rows[limit - 1]!.seq : null;
     const nextCursor = seq !== null && seq >= BigInt(Number.MIN_SAFE_INTEGER) && seq <= BigInt(Number.MAX_SAFE_INTEGER)
       ? Number(seq) : seq;

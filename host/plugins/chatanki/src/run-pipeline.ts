@@ -1,6 +1,7 @@
 // Rust: chatanki_executor.rs:6901–7213 (start_background_pipeline), :7378–7421 (cancelled before
 // generation), :7462–8352 (run_chatanki_pipeline_background up to the poll loop; the VfsRef input is
 // `run-vfs-input.ts`, the poll loop and terminal block are `run-pipeline-poll.ts`).
+import { orphanSessionIdForMessage } from '../../anki/api.ts';
 import type {
   AnkiGenerationOptions, ChatAnkiCardRepository, ChatAnkiChatBlockStore,
   ChatAnkiDocumentTaskRepository, ChatAnkiGenerationPipeline, ChatAnkiMessageLinks,
@@ -37,7 +38,7 @@ import {
 } from './template-selection.ts';
 import { BLOCK_STATUS, nextChatankiStateRevision } from './workflow-status.ts';
 import { now } from '../../../platform/time/index.ts';
-import { charCount, rustTrim, takeChars } from '../../../platform/util/text.ts';
+import { rustTrim } from '../../../platform/util/text.ts';
 
 const ANKI_CARDS = 'anki_cards';
 
@@ -84,18 +85,12 @@ export function generationPipelineOf(value: unknown): ChatAnkiGenerationPipeline
     ? value as ChatAnkiGenerationPipeline : null;
 }
 
-/** `upsert_block_allow_orphan` (:14592–14693): the message row fallback id is derived from the message id. */
-function orphanFallbackSessionId(messageId: string): string {
-  const derived = messageId.startsWith('msg_') ? `sess_${messageId.slice(4)}` : `orphan_sess_${messageId}`;
-  return charCount(derived) > 40 ? takeChars(derived, 40) : derived;
-}
-
 function upsertBlockAllowOrphan(
   blocks: ChatAnkiChatBlockStore, links: ChatAnkiMessageLinks | null,
   block: Parameters<ChatAnkiChatBlockStore['upsertBlock']>[0] & { messageId: string },
 ): void {
   if (links !== null) {
-    try { links.ensurePlaceholderMessage(block.messageId, orphanFallbackSessionId(block.messageId), Date.now()); }
+    try { links.ensurePlaceholderMessage(block.messageId, orphanSessionIdForMessage(block.messageId), Date.now()); }
     catch { /* boundary-allow empty-catch: chatanki_executor.rs:14619 `let _ = conn.execute(INSERT OR IGNORE …)` */ }
   }
   blocks.upsertBlock(block);

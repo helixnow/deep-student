@@ -4,7 +4,7 @@ import { join, delimiter, isAbsolute, dirname, basename, resolve } from '../../.
 import { utf8Encode } from '../../../platform/crypto/encoding.ts';
 import type { TransformSandboxPolicy } from '../api.ts';
 import { errorText } from './execution.ts';
-import { transformFs } from './transform-script-fs.ts';
+import { transformFs, type TransformFsPort } from './transform-script-fs.ts';
 
 /** 桌面运行时的环境变量（移动端没有 `process`，按空环境处理）。 */
 function runtimeEnvironment(): Record<string, string | undefined> {
@@ -50,29 +50,29 @@ export function interpreterSearchDirs(
   return dirs;
 }
 
-function isExecutableFile(path: string): boolean {
-  const metadata = transformFs().stat(path, true);
+function isExecutableFile(path: string, fs: TransformFsPort): boolean {
+  const metadata = fs.stat(path, true);
   if (metadata === null || metadata.kind !== 'file') return false;
-  if (transformFs().platform === 'win32') return true;
+  if (fs.platform === 'win32') return true;
   return (metadata.mode & 0o111) !== 0;
 }
 
-function isRegularFile(path: string): boolean {
-  return transformFs().stat(path, true)?.kind === 'file';
+function isRegularFile(path: string, fs: TransformFsPort): boolean {
+  return fs.stat(path, true)?.kind === 'file';
 }
 
 /** 按候选名顺序解析目录集中第一个可执行文件（Rust 的 candidate 外层循环）。 */
 export function resolveInterpreterInDirs(
-  candidates: readonly string[], dirs: readonly string[],
+  candidates: readonly string[], dirs: readonly string[], fs: TransformFsPort = transformFs(),
 ): string | null {
   for (const candidate of candidates) {
     for (const dir of dirs) {
       const path = join(dir, candidate);
-      if (isExecutableFile(path)) return path;
-      if (transformFs().platform === 'win32') {
+      if (isExecutableFile(path, fs)) return path;
+      if (fs.platform === 'win32') {
         for (const extension of ['exe', 'cmd', 'bat']) {
           const withExtension = join(dir, `${candidate}.${extension}`);
-          if (isRegularFile(withExtension)) return withExtension;
+          if (isRegularFile(withExtension, fs)) return withExtension;
         }
       }
     }
@@ -80,8 +80,14 @@ export function resolveInterpreterInDirs(
   return null;
 }
 
-export function resolveInterpreter(language: ScriptLanguage): string | null {
-  return resolveInterpreterInDirs(interpreterCandidates(language), interpreterSearchDirs());
+export function resolveInterpreter(
+  language: ScriptLanguage, fs: TransformFsPort = transformFs(),
+): string | null {
+  return resolveInterpreterInDirs(
+    interpreterCandidates(language),
+    interpreterSearchDirs(runtimeEnvironment(), fs.platform),
+    fs,
+  );
 }
 
 // ============================================================================
@@ -92,15 +98,17 @@ export function resolveInterpreter(language: ScriptLanguage): string | null {
  * 对 `/opt/<x>/...` 下的解释器额外放行其顶层前缀目录；`<prefix>/bin` 的解释器
  * 额外放行 `<prefix>/lib`（标准库/原生模块），但绝不放行整个 prefix。
  */
-export function extraReadableRootsForInterpreter(interpreter: string): string[] {
-  const canonical = transformFs().realpath(interpreter) ?? resolve(interpreter);
+export function extraReadableRootsForInterpreter(
+  interpreter: string, fs: TransformFsPort = transformFs(),
+): string[] {
+  const canonical = fs.realpath(interpreter) ?? resolve(interpreter);
   const roots: string[] = [];
   const parent = dirname(canonical);
   if (parent !== canonical) {
     roots.push(parent);
     if (basename(parent) === 'bin') {
       const lib = join(dirname(parent), 'lib');
-      if (isDirectory(lib)) roots.push(lib);
+      if (isDirectory(lib, fs)) roots.push(lib);
     }
   }
   const segments = canonical.split('/').filter((segment) => segment.length > 0);
@@ -110,14 +118,16 @@ export function extraReadableRootsForInterpreter(interpreter: string): string[] 
   return roots;
 }
 
-function isDirectory(path: string): boolean {
-  return transformFs().stat(path, true)?.kind === 'directory';
+function isDirectory(path: string, fs: TransformFsPort): boolean {
+  return fs.stat(path, true)?.kind === 'directory';
 }
 
 /** 沙箱策略：只有 job 目录可写；网络**恒禁**（无豁免参数）。 */
-export function transformSandboxPolicy(jobDir: string, interpreter: string): TransformSandboxPolicy {
+export function transformSandboxPolicy(
+  jobDir: string, interpreter: string, fs: TransformFsPort = transformFs(),
+): TransformSandboxPolicy {
   return {
-    readableRoots: [jobDir, ...extraReadableRootsForInterpreter(interpreter)],
+    readableRoots: [jobDir, ...extraReadableRootsForInterpreter(interpreter, fs)],
     writableRoots: [jobDir],
     protectedReadRoots: [],
     protectedWriteRoots: [],
@@ -161,10 +171,10 @@ export interface PreparedTransformJob {
   jobRef: string;
 }
 
-function setPrivateJobPermissions(path: string, mode: number): void {
-  if (transformFs().platform === 'win32') return;
+function setPrivateJobPermissions(path: string, mode: number, fs: TransformFsPort): void {
+  if (fs.platform === 'win32') return;
   try {
-    transformFs().chmod(path, mode);
+    fs.chmod(path, mode);
   } catch (error) {
     throw new Error(`Failed to restrict permissions for ${path}: ${errorText(error)}`);
   }
@@ -172,7 +182,10 @@ function setPrivateJobPermissions(path: string, mode: number): void {
 
 /** 在会话 temp root 下创建一次性 job 目录并写入输入快照与脚本正文。 */
 export function prepareTransformJob(
-  tempRoot: string, script: NormalizedTransformScript, input: unknown,
+  tempRoot: string,
+  script: NormalizedTransformScript,
+  input: unknown,
+  fs: TransformFsPort = transformFs(),
 ): PreparedTransformJob {
   const millis = Date.now();
   const seq = jobSeq;
@@ -180,15 +193,15 @@ export function prepareTransformJob(
   const relative = `chatanki_transform/job-${millis}-${String(seq).padStart(4, '0')}`;
   const created = join(tempRoot, relative);
   try {
-    transformFs().mkdir(created, 0o700);
+    fs.mkdir(created, 0o700);
   } catch (error) {
     throw new Error(`Failed to create transform job directory: ${errorText(error)}`);
   }
   // temp root 可能位于符号链接路径下（macOS /var → /private/var）；沙箱策略按
   // 字面路径匹配，必须先用真实 vnode 路径。
-  const jobDir = transformFs().realpath(created) ?? created;
+  const jobDir = fs.realpath(created) ?? created;
   // 快照含未截断全文，且 job 会保留用于审计：目录先收紧到 owner-only 再建文件。
-  setPrivateJobPermissions(jobDir, 0o700);
+  setPrivateJobPermissions(jobDir, 0o700, fs);
 
   const inputPath = join(jobDir, CHATANKI_INPUT_FILE);
   const outputPath = join(jobDir, CHATANKI_OUTPUT_FILE);
@@ -196,17 +209,17 @@ export function prepareTransformJob(
 
   const inputBytes = utf8Encode(JSON.stringify(input));
   try {
-    transformFs().writeFile(inputPath, inputBytes, 0o600);
+    fs.writeFile(inputPath, inputBytes, 0o600);
   } catch (error) {
     throw new Error(`Failed to write ${CHATANKI_INPUT_FILE}: ${errorText(error)}`);
   }
   try {
-    transformFs().writeFile(scriptPath, utf8Encode(script.code), 0o600);
+    fs.writeFile(scriptPath, utf8Encode(script.code), 0o600);
   } catch (error) {
     throw new Error(`Failed to write transform script file: ${errorText(error)}`);
   }
-  setPrivateJobPermissions(inputPath, 0o600);
-  setPrivateJobPermissions(scriptPath, 0o600);
+  setPrivateJobPermissions(inputPath, 0o600, fs);
+  setPrivateJobPermissions(scriptPath, 0o600, fs);
 
   return { jobDir, inputPath, outputPath, scriptPath, jobRef: `runtime-root://temp/${relative}` };
 }

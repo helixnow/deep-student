@@ -5,7 +5,8 @@ import { array, cloneExact, field, fieldI64, i32At, i64At, losslessJsonField, ob
 import { parseJsonLossless, stringifyJsonLossless, type DbJson } from '../../../../platform/util/lossless-json.ts';
 import { remoteImageBase64Payload } from '../media/remote-image.ts';
 import { removeKey } from '../json_map.ts';
-import { extractHost, isMoonshotHost, normalizeCacheRetention, type CacheRetention } from './provider-utils.ts';
+import { matchProviderSpecByHost } from './provider-specs.ts';
+import { extractHost, normalizeCacheRetention, type CacheRetention } from './provider-utils.ts';
 
 /** providers/mod.rs:3042. Anthropic hard limit: 4 cache_control breakpoints per request. */
 export const ANTHROPIC_CACHE_BREAKPOINT_BUDGET = 4;
@@ -86,12 +87,8 @@ function ephemeral(ttl?: '1h'): JsonObject {
   return ttl === '1h' ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' };
 }
 
-function isOfficialAnthropicHost(host: string): boolean {
-  return host === 'api.anthropic.com';
-}
-
 function endpointSupportsLongTtl(host: string): boolean {
-  return host === '' || isOfficialAnthropicHost(host) || host === 'openrouter.ai';
+  return host === '' || matchProviderSpecByHost(host)?.anthropic?.supportsLongCacheTtl === true;
 }
 
 function sanitizeCacheControlForHost(marker: JsonValue, allowLongTtl: boolean): JsonObject | undefined {
@@ -701,9 +698,11 @@ export class AnthropicAdapter implements ProviderAdapter {
       field(bodyObject, 'cache_retention') ?? field(bodyObject, 'cacheRetention'),
     ) ?? 'short';
     const host = extractHost(baseUrl);
-    const isMoonshot = isMoonshotHost(host);
+    const hostSpec = matchProviderSpecByHost(host);
+    const stripBlockCacheControl = hostSpec?.anthropic?.stripBlockCacheControl === true;
     const allowLongTtl = endpointSupportsLongTtl(host);
     const allowCacheControl = cacheRetention !== 'none';
+    const allowBlockCacheControl = allowCacheControl && !stripBlockCacheControl;
     const autoMarker = ephemeral(cacheRetention === 'long' && allowLongTtl ? '1h' : undefined);
 
     let thinking: JsonValue | undefined = bodyObject.thinking === undefined ? undefined : structuredClone(bodyObject.thinking);
@@ -743,9 +742,9 @@ export class AnthropicAdapter implements ProviderAdapter {
     for (const item of array(bodyObject.messages) ?? []) {
       const role = string(field(item, 'role')) ?? '';
       if (role === 'system' || role === 'developer') {
-        systemBlocks.push(...extractSystemTextBlocks(item, allowCacheControl && !isMoonshot, allowLongTtl));
+        systemBlocks.push(...extractSystemTextBlocks(item, allowBlockCacheControl, allowLongTtl));
       } else if (role === 'user') {
-        const converted = convertUserMessage(item, allowCacheControl && !isMoonshot, allowLongTtl);
+        const converted = convertUserMessage(item, allowBlockCacheControl, allowLongTtl);
         if (!converted) continue;
         const last = messages[messages.length - 1];
         if (last && last.role === 'user') { mergeTextContent(last.content, converted.content); continue; }
@@ -757,7 +756,7 @@ export class AnthropicAdapter implements ProviderAdapter {
         if (last && last.role === 'assistant') { mergeTextContent(last.content, converted.content); continue; }
         messages.push(converted);
       } else if (role === 'tool' || role === 'function') {
-        const converted = convertToolResultMessage(item, allowCacheControl && !isMoonshot, allowLongTtl);
+        const converted = convertToolResultMessage(item, allowBlockCacheControl, allowLongTtl);
         if (!converted) continue;
         const last = messages[messages.length - 1];
         if (last && last.role === 'user') {
@@ -774,7 +773,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     const rawTools = array(bodyObject.tools);
     if (rawTools) {
       const converted = rawTools
-        .map(tool => convertToolDefinition(tool, allowCacheControl && !isMoonshot, allowLongTtl))
+        .map(tool => convertToolDefinition(tool, allowBlockCacheControl, allowLongTtl))
         .filter((tool): tool is AnthropicTool => tool !== undefined);
       if (converted.length) tools = converted;
     }
@@ -782,8 +781,8 @@ export class AnthropicAdapter implements ProviderAdapter {
     let topLevelCacheControl: JsonObject | undefined;
     if (cacheRetention === 'none') {
       stripAllBlockCacheControls(tools, systemBlocks, messages);
-    } else if (isMoonshot) {
-      // Moonshot /anthropic ignores block-level markers and only honors top-level cache_control.
+    } else if (stripBlockCacheControl) {
+      // Hosts such as Moonshot /anthropic ignore block-level markers and only honor top-level cache_control.
       stripAllBlockCacheControls(tools, systemBlocks, messages);
       topLevelCacheControl = ephemeral();
     } else {
@@ -865,8 +864,8 @@ export class AnthropicAdapter implements ProviderAdapter {
     const generation = claudeGeneration(model);
     const manualThinkingEnabled = string(field(field(bodyObject, 'thinking'), 'type')) === 'enabled';
     const betaFeatures: string[] = [];
-    // Only attach Anthropic-specific beta headers on official api.anthropic.com.
-    if (isOfficialAnthropicHost(extractHost(baseUrl))) {
+    // Only attach Anthropic-specific beta headers on hosts declaring beta header support.
+    if (matchProviderSpecByHost(extractHost(baseUrl))?.anthropic?.supportsBetaHeaders === true) {
       if (manualThinkingEnabled && hasTools && generation === 'manual') {
         if (model.includes('claude-4') || model.includes('claude-opus-4') || model.includes('claude-sonnet-4')) {
           betaFeatures.push('interleaved-thinking-2025-05-14');

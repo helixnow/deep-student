@@ -2,7 +2,7 @@
  * Daily-log append store — TS mirror of `dstu-memory/src/memory/daily_log.rs`.
  * The service keeps the public facade; this store owns the CAS replay loop.
  */
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { MemoryVfsDependencies } from '../repository/vfs.ts';
 import {
   createFolder, createNote, findSystemNoteSnapshot, getNoteContent, listDailyLogNotesSince, listFoldersByParent,
@@ -24,7 +24,7 @@ export interface DailyLogAppendOutcome {
 }
 
 export interface DailyLogStoreHost {
-  readonly db: DatabaseHandle;
+  readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
   /** Lazily provisions the active namespace root on write. */
   rootId(): string;

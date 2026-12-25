@@ -57,30 +57,57 @@ export function isIncompleteUpsert(change: EngineChange): boolean {
  * a multi-shard snapshot while its writer is offline. */
 export function orderedByDependencies(changes: readonly EngineChange[]): EngineChange[] {
   const hasParent = (row: EngineChange) =>
-    (row.table_name === 'todo_items' || row.table_name === 'folders' || row.table_name === 'questions')
+    (row.table_name === 'todo_items' || row.table_name === 'folders' || row.table_name === 'questions'
+      || row.table_name === 'note_document_revisions')
     && row.operation !== 'Delete' && isJsonObject(row.data);
   const indexById = new Map<string, number>();
   changes.forEach((change, index) => {
     if (!hasParent(change)) return;
     const key = keyOf(change.table_name, change.record_id);
-    if (!indexById.has(key)) indexById.set(key, index);
+    const first = indexById.get(key);
+    if (first === undefined) {
+      indexById.set(key, index);
+    } else if (change.table_name === 'note_document_revisions' && change.operation === 'Insert') {
+      // A pin update may be received before the initial publication from a different writer.
+      const previous = changes[first]!;
+      if (previous.operation === 'Update' && isJsonObject(previous.data) && isJsonObject(change.data)
+        && previous.data.note_id === change.data.note_id) indexById.set(key, index);
+    }
   });
 
   const emitted = new Set<number>();
   const ordered: EngineChange[] = [];
-  // Iterative traversal also terminates for cycles and very deep trees.
+  // Visit indexes once. A row on the stack is ready after its dependencies.
+  const stack: (number | EngineChange)[] = [];
   for (let start = 0; start < changes.length; start++) {
     if (emitted.has(start)) continue;
-    const chain: EngineChange[] = [];
-    let index: number | undefined = start;
-    while (index !== undefined && !emitted.has(index)) {
-      emitted.add(index);
-      const row: EngineChange = changes[index]!;
-      chain.push(row);
-      if (!hasParent(row) || !isJsonObject(row.data) || typeof row.data.parent_id !== 'string' || !row.data.parent_id) break;
-      index = indexById.get(keyOf(row.table_name, row.data.parent_id));
+    stack.push(start);
+    while (stack.length) {
+      const item = stack.pop()!;
+      if (typeof item !== 'number') {
+        ordered.push(item);
+        continue;
+      }
+      if (emitted.has(item)) continue;
+      emitted.add(item);
+      const row = changes[item]!;
+      stack.push(row);
+      if (!hasParent(row) || !isJsonObject(row.data)) continue;
+      // Restoring another branch has two predecessors. A copy from a different
+      // note carries provenance only and must not reorder that note's history.
+      const revision = row.table_name === 'note_document_revisions';
+      const ids = revision ? [row.data.restored_from_version_id, row.data.parent_version_id] : [row.data.parent_id];
+      for (const id of ids) {
+        if (typeof id !== 'string' || !id) continue;
+        const index = indexById.get(keyOf(row.table_name, id));
+        if (index === undefined || emitted.has(index)) continue;
+        if (revision) {
+          const parent = changes[index]!.data;
+          if (!isJsonObject(parent) || typeof row.data.note_id !== 'string' || parent.note_id !== row.data.note_id) continue;
+        }
+        stack.push(index);
+      }
     }
-    while (chain.length) ordered.push(chain.pop()!);
   }
   return ordered.sort((left, right) => applyDependencyRank(left) - applyDependencyRank(right));
 }

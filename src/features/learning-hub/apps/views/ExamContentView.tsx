@@ -623,7 +623,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
     setImmediatePractice({
       id: saved?.id ?? newPracticeId(), scope_id: sessionId, question_ids: ids.filter(id => available.has(id) || answered.has(id)),
       title: saved?.title ?? (tag && tag !== '__untagged__' ? `${title} · ${tag}` : title),
-      revision: saved?.revision ?? 0, initialResults: saved?.immediate_results,
+      revision: saved?.revision ?? 0, initialResults: saved?.immediate_results, initialAnswers: saved?.answers,
     });
     setGradingMode('immediate');
     setBatchRequest(null);
@@ -640,7 +640,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
   const restartDrill = useCallback(() => {
     const id = newPracticeId();
     setImmediatePractice(previous => previous && {
-      ...previous, id, question_ids: practiceQuestions.map(q => q.id), revision: 0, initialResults: undefined,
+      ...previous, id, question_ids: practiceQuestions.map(q => q.id), revision: 0, initialResults: undefined, initialAnswers: undefined,
     });
     setElapsedTime(0);
     setIsTimerRunning(true);
@@ -1844,6 +1844,7 @@ const ExamContentView: React.FC<ContentViewProps> = ({
                 practiceSessionOwner={practiceSessionOwner}
                 questions={practiceQuestions}
                 onRestartDrill={immediatePractice ? restartDrill : undefined}
+                initialRoundAnswers={immediatePractice?.initialAnswers}
                 stats={stats}
                 currentIndex={practiceCurrentIndex}
                 practiceMode={practiceMode}

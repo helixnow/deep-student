@@ -12,7 +12,8 @@ import { putAndReread } from './manifest-upload.ts';
 import { validateRemoteObjectKey } from './workspace-sync.ts';
 import { SyncError } from './errors.ts';
 import { encodeUtf8 } from '../../../platform/util/portable.ts';
-import type { PortableAssetOptions } from './portable-assets.ts';
+import { ASSET_LEGACY_PREFIX, assetObjectIdentity, assetReferenceMatches, isPortableAssetEnabled, pluginPrefix, type PortableAssetOptions } from './portable-assets.ts';
+import { isSyncedAssetKey } from './asset-filenames.ts';
 
 export interface AssetSyncOptions extends ValidateRemoteFormatOptions, PortableAssetOptions {
   codec: FilePayloadCodec;
@@ -22,7 +23,7 @@ export interface AssetSyncOptions extends ValidateRemoteFormatOptions, PortableA
 }
 export const ASSET_MANIFEST_PREFIX = 'data_governance/file_manifests/assets';
 export const ASSET_OBJECT_PREFIX = 'data_governance/asset_objects';
-export const ASSET_LEGACY_PREFIX = 'data_governance/assets';
+export { ASSET_LEGACY_PREFIX };
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 export function isContentAddressedAssetObject(key: string): boolean {
   try { validateRemoteObjectKey(key, ASSET_OBJECT_PREFIX); return true; }
@@ -47,6 +48,7 @@ export async function publishAssetManifest(storage: CloudStorage, manifest: File
 export async function downloadAssetsManifest(
   storage: CloudStorage, options: AssetSyncOptions, previous?: Map<string, AssetEntry>,
   deletions?: Readonly<Record<string, { deleted_at: string }>>,
+  reclamation?: { live: Set<string>; local: ReadonlyMap<string, unknown> },
 ): Promise<FileManifest<AssetEntry>> {
   const manifests: FileManifest<AssetEntry>[] = [];
   let bytes;
@@ -75,5 +77,25 @@ export async function downloadAssetsManifest(
     catch (error) { throw new SyncError(`Database error: 资产清单 ${file.key} 损坏: ${message(error)}`); }
   }
   const deleted = deletions ?? (await options.tombstones.downloadAssetTombstones(adaptTombstoneStorage(storage), options.codec)).entries;
-  return mergeAssetManifests(manifests, deleted, previous);
+  // A private file may have shared bytes with a public file in an older
+  // revision. The merged view loses that reference when a newer one wins.
+  const merged = mergeAssetManifests(manifests, deleted, previous);
+  if (reclamation) {
+    for (const manifest of manifests) {
+      for (const [key, entry] of manifest.entries) {
+        const prefix = pluginPrefix(key);
+        // The deletion pass checks the retired winner separately, including
+        // whether an uninstalled package is eligible for remote-only cleanup.
+        // Other versions of an excluded package must still pin their objects.
+        const retired = previous?.get(key);
+        const excluded = prefix && !reclamation.local.has(prefix + 'manifest.json')
+          && (!retired || retired.object_key !== entry.object_key);
+        if (!isSyncedAssetKey(key) || !isPortableAssetEnabled(key, options) || !assetReferenceMatches(key, entry.object_key)
+          || excluded || (prefix && (options.mobile || merged.entries.has(prefix + 'package.json')))) {
+          reclamation.live.add(assetObjectIdentity(entry.object_key ?? `${ASSET_LEGACY_PREFIX}/${key}`));
+        }
+      }
+    }
+  }
+  return merged;
 }

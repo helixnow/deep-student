@@ -246,7 +246,14 @@ export function createChatPlugin(options: ChatPluginOptions = {}): HostPlugin {
     let workspace: WorkspaceRuntimeCoordinator | undefined;
     ctx.inject(['agentWorkspace'], linked => {
       workspace = linked.agentWorkspace;
-      return () => { workspace = undefined; };
+      // Storage freezes chat_v2 before the workspace coordinator. Drain here
+      // while both the task row and the completion outbox are still writable.
+      const unregister = linked.storage.registerMaintenanceParticipant?.('chat-workspace-workers', {
+        databases: ['chat_v2'],
+        enterMaintenance: (deadline?: number) => state.workspaceWorkers.enterMaintenance(deadline),
+        exitMaintenance: () => state.workspaceWorkers.exitMaintenance(),
+      });
+      return () => { unregister?.(); workspace = undefined; };
     });
     const workspaceCoordinator = (): WorkspaceRuntimeCoordinator | undefined => workspace;
     let resources: ResourceRepository | undefined;

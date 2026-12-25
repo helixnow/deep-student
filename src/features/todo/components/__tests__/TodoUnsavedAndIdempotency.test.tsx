@@ -195,7 +195,11 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
       await act(async () => { fireEvent.click(retry); });
       expect(input).toHaveFocus();
       expect(updateTodoItemApiMock).toHaveBeenCalledTimes(2);
-      expect(updateTodoItemApiMock).toHaveBeenLastCalledWith({ id: item.id, description: draft });
+      expect(updateTodoItemApiMock).toHaveBeenLastCalledWith({
+        id: item.id,
+        description: draft,
+        expectedUpdatedAt: item.updatedAt,
+      });
       expect(screen.getByLabelText('todo:detail.saved')).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'common:retry' })).toBeNull();
       expect(useTodoStore.getState().items[0].description).toBe(draft);
@@ -243,7 +247,12 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
       expect(description).toHaveValue(saved.description);
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'common:retry' })); });
       expect(updateTodoItemApiMock).toHaveBeenCalledTimes(3);
-      expect(updateTodoItemApiMock).toHaveBeenLastCalledWith({ id: item.id, title: saved.title, description: saved.description });
+      expect(updateTodoItemApiMock).toHaveBeenLastCalledWith({
+        id: item.id,
+        title: saved.title,
+        description: saved.description,
+        expectedUpdatedAt: item.updatedAt,
+      });
       expect(screen.queryByText('todo:detail.textSaveFailed')).toBeNull();
     });
 
@@ -276,7 +285,11 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
       render(<ConnectedDetail id={item.id} />);
       fireEvent.change(screen.getByLabelText('todo:fields.description'), { target: { value: '' } });
       await act(async () => { useTodoStore.setState({ activeListId: 'another-list', items: [] }); });
-      expect(updateTodoItemApiMock).toHaveBeenCalledWith({ id: item.id, description: '' });
+      expect(updateTodoItemApiMock).toHaveBeenCalledWith({
+        id: item.id,
+        description: '',
+        expectedUpdatedAt: item.updatedAt,
+      });
       act(() => { useTodoStore.setState({ activeListId: item.todoListId, items: [item] }); });
       expect(screen.getByLabelText('todo:fields.description')).toHaveValue('');
       expect(screen.getByText('todo:detail.textSaveFailed')).toBeInTheDocument();
@@ -364,6 +377,7 @@ describe('U03 Todo dirty-form protection & rapid double-click idempotency', () =
         expect(updateTodoItemApiMock).toHaveBeenCalledWith({
           id: item.id,
           title: '已保存新标题',
+          expectedUpdatedAt: item.updatedAt,
         });
       });
 

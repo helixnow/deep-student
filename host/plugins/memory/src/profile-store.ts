@@ -12,7 +12,7 @@ import type { MemoryVfsDependencies } from '../repository/vfs.ts';
 import {
   createFolder, createNote, findSyncedMemoryRoot, findSystemNoteSnapshot, hasProfileConflict, listFoldersByParent, updateNote,
 } from '../repository/vfs.ts';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { chronoRfc3339 } from '../../../platform/time/index.ts';
 import {
   LEARNER_PROFILE_HISTORY_NOTE_TITLE, LEARNER_PROFILE_MAX_CHARS, LEARNER_PROFILE_NOTE_TITLE,
@@ -79,7 +79,7 @@ function profileHistoryRows(content: string) {
 
 /** The subset of `MemoryServiceImpl` this store depends on. */
 export interface ProfileStoreHost {
-  readonly db: DatabaseHandle;
+  readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
   readonly config: MemoryConfig;
   readonly activeScope?: MemoryOperationScope | null;

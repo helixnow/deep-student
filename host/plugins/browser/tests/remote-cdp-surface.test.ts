@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  REMOTE_ALLOWED_CDP_DOMAINS,
   RemoteCdpBrowserSurface,
   type BrowserScreencastFrame,
   type RemoteCdpSurfaceOptions,
@@ -1530,5 +1531,476 @@ describe('RemoteCdpBrowserSurface', () => {
     currentUrl = 'https://www.icourse163.org/learn/PKU-1001#/learn/content?type=detail&id=2002';
     const moocInspect = (await surface.videoControl({ action: 'inspect' })) as Record<string, unknown>;
     expect(moocInspect.canonicalTimestampUrl).toBe(currentUrl);
+  });
+
+  it('enforces REMOTE_ALLOWED_CDP_DOMAINS in sendCdp and unified OTP/contenteditable/Shadow-DOM/occlusion guards', async () => {
+    const describedByBackendId = new Map<number, Record<string, unknown>>([
+      // Wrapper <div> containing a password input (must be blocked by unified depth=-1 wrapper recursion)
+      [201, { nodeName: 'DIV', attributes: ['class', 'pwd-wrap'], children: [{ nodeName: 'INPUT', attributes: ['type', 'password'] }] }],
+      // contenteditable OTP element
+      [202, { nodeName: 'DIV', attributes: ['contenteditable', 'true', 'aria-label', '短信验证码'] }],
+      // Closed Shadow DOM host containing single-char split-OTP input
+      [203, { nodeName: 'DIV', attributes: ['id', 'otp-shadow'], shadowRoots: [{ nodeName: '#document-fragment', children: [{ nodeName: 'INPUT', attributes: ['type', 'text', 'maxlength', '1', 'inputmode', 'numeric'] }] }] }],
+      // Benign button covered at hit-test coordinate by a password input
+      [204, { nodeName: 'BUTTON', attributes: ['type', 'button'] }],
+      [999, { nodeName: 'INPUT', attributes: ['type', 'password'] }],
+    ]);
+    let hitBackendId = 204;
+    let lastIgnorePointerEventsNone: unknown;
+
+    const { surface, sockets } = createHarness((method, params) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: 'r', role: { value: 'RootWebArea' }, childIds: ['n1', 'n2', 'n3', 'n4'] },
+            { nodeId: 'n1', parentId: 'r', role: { value: 'textbox' }, name: { value: 'Field 1' }, backendDOMNodeId: 201 },
+            { nodeId: 'n2', parentId: 'r', role: { value: 'textbox' }, name: { value: 'Field 2' }, backendDOMNodeId: 202 },
+            { nodeId: 'n3', parentId: 'r', role: { value: 'textbox' }, name: { value: 'Field 3' }, backendDOMNodeId: 203 },
+            { nodeId: 'n4', parentId: 'r', role: { value: 'button' }, name: { value: 'Continue' }, backendDOMNodeId: 204 },
+          ],
+        };
+      }
+      if (method === 'DOMSnapshot.captureSnapshot') {
+        return { strings: [], documents: [] };
+      }
+      if (method === 'DOM.describeNode') {
+        const bid = Number(params.backendNodeId);
+        return { node: describedByBackendId.get(bid) ?? { nodeName: 'DIV', attributes: [] } };
+      }
+      if (method === 'DOM.getNodeForLocation') {
+        lastIgnorePointerEventsNone = params.ignorePointerEventsNone;
+        return { backendNodeId: hitBackendId };
+      }
+      return undefined;
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    const sock = sockets[0]!;
+
+    // 1. Unified CDP domain allowlist blocks dangerous domains before sending any WS frame
+    expect(REMOTE_ALLOWED_CDP_DOMAINS.has('Storage')).toBe(false);
+    expect(REMOTE_ALLOWED_CDP_DOMAINS.has('Debugger')).toBe(false);
+    expect(REMOTE_ALLOWED_CDP_DOMAINS.has('FileSystem')).toBe(false);
+    expect(REMOTE_ALLOWED_CDP_DOMAINS.has('SystemInfo')).toBe(false);
+
+    const sentBefore = sock.sent.length;
+    const rawSend = (surface as unknown as { sendCdp: (method: string) => Promise<unknown> }).sendCdp.bind(surface);
+    for (const forbidden of ['Storage.getCookies', 'SystemInfo.getInfo', 'FileSystem.getDirectory', 'Debugger.enable', 'Inspector.enable']) {
+      await expect(rawSend(forbidden)).rejects.toThrow(/not whitelisted/);
+    }
+    expect(sock.sent).toHaveLength(sentBefore);
+
+    // 2. Unified password/OTP/contenteditable/Shadow-DOM guards block all three wrapped/shadow/OTP targets
+    await surface.snapshot({ interactiveOnly: true });
+    await expect(surface.typeText('e1', 'secret')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED' });
+    await expect(surface.typeText('e2', '123456')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED' });
+    await expect(surface.click('e3')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED' });
+
+    // 3. Unified occlusion check uses ignorePointerEventsNone=true and blocks if a password field sits at the click coordinate
+    hitBackendId = 999;
+    await expect(surface.click('e4')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED' });
+    expect(lastIgnorePointerEventsNone).toBe(true);
+  });
+
+  it('positions SoM overlays accurately on scrolled pages in both viewport and fullPage modes', async () => {
+    const somScripts: string[] = [];
+    const { surface } = createHarness((method, params) => {
+      if (method === 'DOM.getBoxModel') {
+        // DOM.getBoxModel returns viewport-relative quad [100, 200, 220, 200, 220, 240, 100, 240]
+        return { model: { content: [100, 200, 220, 200, 220, 240, 100, 240] } };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params.expression ?? '');
+        if (expr.includes('data-ds-som-overlay') && expr.includes('appendChild')) {
+          somScripts.push(expr);
+          return { result: { value: 1 } };
+        }
+      }
+      return undefined;
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    await surface.snapshot({ interactiveOnly: true });
+
+    await surface.screenshot({ annotate: true, fullPage: false });
+    await surface.screenshot({ annotate: true, fullPage: true });
+    expect(somScripts).toHaveLength(2);
+
+    const evalBoxInScrolledDom = (script: string, scrollX: number, scrollY: number) => {
+      interface MiniEl {
+        id: string;
+        style: Record<string, string>;
+        textContent: string;
+        children: MiniEl[];
+        parentNode: MiniEl | null;
+        setAttribute(k: string, v: string): void;
+        appendChild(c: MiniEl): MiniEl;
+        removeChild(c: MiniEl): MiniEl;
+      }
+      const makeEl = (): MiniEl => ({
+        id: '',
+        style: {},
+        textContent: '',
+        children: [],
+        parentNode: null,
+        setAttribute() { /* noop */ },
+        appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+        removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c; },
+      });
+      const docEl = makeEl();
+      const doc = { documentElement: docEl, body: makeEl(), querySelector: () => null, createElement: () => makeEl() };
+      const fn = new Function('window', 'document', `return ${script};`) as (w: unknown, d: unknown) => number;
+      fn({ scrollX, scrollY }, doc);
+      return docEl.children[0]!.children[0]!;
+    };
+
+    // Viewport screenshot on scrolled page (scrollX=40, scrollY=300): fixed at raw viewport (100, 200)
+    const vpBox = evalBoxInScrolledDom(somScripts[0]!, 40, 300);
+    expect(vpBox.style.cssText).toContain('position:fixed;');
+    expect(vpBox.style.left).toBe('100px');
+    expect(vpBox.style.top).toBe('200px');
+
+    // Full-page screenshot on scrolled page (scrollX=40, scrollY=300): absolute at document (140, 500)
+    const fullBox = evalBoxInScrolledDom(somScripts[1]!, 40, 300);
+    expect(fullBox.style.cssText).toContain('position:absolute;');
+    expect(fullBox.style.left).toBe('140px');
+    expect(fullBox.style.top).toBe('500px');
+  });
+
+  it('preserves numeric modifierMask in remoteInput key press without injecting spurious Shift', async () => {
+    const { surface, sockets } = createHarness();
+    await surface.createContentWindow(CREATE_OPTS);
+    const sock = sockets[0]!;
+
+    await surface.remoteInput({ kind: 'key', action: 'press', key: 'A', modifiers: 2 });
+    const keyEvents = sock.sent.filter((m) => m.method === 'Input.dispatchKeyEvent');
+    expect(keyEvents).toHaveLength(2);
+    expect(keyEvents[0]?.params).toMatchObject({
+      type: 'rawKeyDown',
+      key: 'a',
+      code: 'KeyA',
+      modifiers: 2,
+    });
+    expect(keyEvents[0]?.params?.text).toBeUndefined();
+    expect(keyEvents[1]?.params).toMatchObject({
+      type: 'keyUp',
+      key: 'a',
+      code: 'KeyA',
+      modifiers: 2,
+    });
+  });
+
+  it('fails closed on Runtime.evaluate exceptionDetails and blocks password inputs inside nested OOPIFs while isolating background tab video probes', async () => {
+    let throwEvalException = false;
+    let nestedIframePasswordFocused = false;
+    const videoProbeSessions: Array<string | undefined> = [];
+    const styleSessions: Array<string | undefined> = [];
+
+    const { surface, sockets } = createHarness((method, params, sessionId) => {
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params.expression ?? '');
+        if (throwEvalException) {
+          return {
+            result: { type: 'object', subtype: 'error', description: 'TypeError: poisoned getter' },
+            exceptionDetails: {
+              text: 'Uncaught',
+              exception: { description: 'TypeError: poisoned getter' },
+            },
+          };
+        }
+        if (expr.includes('activeElement')) {
+          if (nestedIframePasswordFocused && sessionId === 'oopif-nested-b') {
+            return {
+              result: {
+                value: { nodeName: 'INPUT', attributes: ['type', 'password', 'name', 'mfa_pin'], splitOtpGroup: false },
+              },
+            };
+          }
+          return { result: { value: { nodeName: 'BODY', attributes: [], splitOtpGroup: false } } };
+        }
+        if (expr.includes("querySelectorAll('video')")) {
+          videoProbeSessions.push(sessionId);
+          if (sessionId === 'tab2-nested-video') {
+            return {
+              result: {
+                value: {
+                  hasVideo: true,
+                  score: 900000,
+                  currentTime: 30,
+                  duration: 120,
+                  paused: false,
+                  playbackRate: 1,
+                  videoWidth: 1280,
+                  videoHeight: 720,
+                  rect: { x: 0, y: 0, width: 640, height: 360 },
+                  contentRect: { x: 0, y: 0, width: 640, height: 360 },
+                  activeCaptionText: '',
+                  pageUrl: 'https://example.com/lecture',
+                  pageTitle: 'Lecture',
+                },
+              },
+            };
+          }
+          return { result: { value: { hasVideo: false } } };
+        }
+        if (expr.includes('__dstu_video_clean_shot_style')) {
+          styleSessions.push(sessionId);
+          return { result: { value: true } };
+        }
+      }
+      if (method === 'DOM.getNodeForLocation') {
+        return { backendNodeId: 500 };
+      }
+      if (method === 'DOM.describeNode') {
+        return { node: { nodeName: 'DIV', attributes: [] } };
+      }
+      if (method === 'Page.getLayoutMetrics') {
+        return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1280, clientHeight: 720, scale: 1 } };
+      }
+      return undefined;
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    const sock = sockets[0]!;
+
+    // 1. Runtime.evaluate exceptionDetails must fail closed on pressKey and clickAt
+    throwEvalException = true;
+    const sentBeforeException = sock.sent.length;
+    await expect(surface.pressKey('a')).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: expect.objectContaining({ reason: 'password_check_failed' }),
+    });
+    await expect(surface.clickAt(100, 120)).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: expect.objectContaining({ reason: 'password_check_failed' }),
+    });
+    const dispatchedDuringException = sock.sent
+      .slice(sentBeforeException)
+      .filter((m) => m.method === 'Input.dispatchKeyEvent' || m.method === 'Input.dispatchMouseEvent');
+    expect(dispatchedDuringException).toHaveLength(0);
+    throwEvalException = false;
+
+    // 2. Nested OOPIF (cdp-sess-target-1 -> oopif-outer-a -> oopif-nested-b): focused password input blocks pressKey & remoteInput
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'oopif-outer-a',
+      waitingForDebugger: false,
+      targetInfo: { targetId: 'iframe-a', type: 'iframe', url: 'https://auth.example.org/outer' },
+    }, 'cdp-sess-target-1');
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 15); });
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'oopif-nested-b',
+      waitingForDebugger: false,
+      targetInfo: { targetId: 'iframe-b', type: 'iframe', url: 'https://mfa.example.org/inner' },
+    }, 'oopif-outer-a');
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 15); });
+
+    nestedIframePasswordFocused = true;
+    const sentBeforeNested = sock.sent.length;
+    await expect(surface.pressKey('5')).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: expect.objectContaining({ reason: 'password_field' }),
+    });
+    await expect(surface.remoteInput({ kind: 'key', action: 'text', text: '5' })).rejects.toMatchObject({
+      kind: 'Bridge',
+      code: 'BLOCKED',
+      details: expect.objectContaining({ reason: 'password_field' }),
+    });
+    const dispatchedDuringNested = sock.sent
+      .slice(sentBeforeNested)
+      .filter((m) => m.method === 'Input.dispatchKeyEvent' || m.method === 'Input.insertText');
+    expect(dispatchedDuringNested).toHaveLength(0);
+    nestedIframePasswordFocused = false;
+
+    // 3. Background tab iframe isolation for videoControl & captureVideoMoment
+    await surface.newTab('https://example.com/lecture');
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'tab2-outer',
+      waitingForDebugger: false,
+      targetInfo: { targetId: 't2-if-a', type: 'iframe', url: 'https://player.example.com/outer' },
+    }, 'cdp-sess-target-2');
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 15); });
+    sock.pushServerEvent('Target.attachedToTarget', {
+      sessionId: 'tab2-nested-video',
+      waitingForDebugger: false,
+      targetInfo: { targetId: 't2-if-b', type: 'iframe', url: 'https://player.example.com/inner' },
+    }, 'tab2-outer');
+    await new Promise<void>((resolve) => { globalThis.setTimeout(resolve, 15); });
+
+    const moment = (await surface.captureVideoMoment()) as Record<string, unknown>;
+    expect(moment.ok).toBe(true);
+    expect(videoProbeSessions).toContain('tab2-nested-video');
+    expect(videoProbeSessions).not.toContain('oopif-outer-a');
+    expect(videoProbeSessions).not.toContain('oopif-nested-b');
+    expect(styleSessions).toContain('tab2-nested-video');
+    expect(styleSessions).not.toContain('oopif-outer-a');
+    expect(styleSessions).not.toContain('oopif-nested-b');
+  });
+
+  it('redacts and blocks camelCase and digit-suffixed password/OTP fields across snapshot, click, clickAt, typeText, pressKey, setInputFiles, and remoteInput while allowing benign fields', async () => {
+    const describedNodes = new Map<number, { nodeName: string; attributes: string[] }>([
+      [201, { nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'userPassword'] }],
+      [202, { nodeName: 'INPUT', attributes: ['type', 'text', 'id', 'confirmPassword'] }],
+      [203, { nodeName: 'INPUT', attributes: ['type', 'text', 'id', 'password1'] }],
+      [204, { nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'otpCode'] }],
+      [205, { nodeName: 'INPUT', attributes: ['type', 'text', 'id', 'otp1'] }],
+      [206, { nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'totpCode'] }],
+      [207, { nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'mfaCode'] }],
+      [208, { nodeName: 'INPUT', attributes: ['type', 'text', 'name', '2faCode'] }],
+      [209, { nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'passcode1'] }],
+      [210, { nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'passwd1'] }],
+      [211, { nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'footpath'] }],
+      [212, { nodeName: 'INPUT', attributes: ['type', 'text', 'name', '2fast'] }],
+    ]);
+
+    let hitNodeId = 201;
+    let activeNode: { nodeName: string; attributes: string[]; splitOtpGroup: boolean } = {
+      nodeName: 'INPUT',
+      attributes: ['type', 'text', 'name', 'otpCode'],
+      splitOtpGroup: false,
+    };
+
+    const { surface, sockets } = createHarness((method, params) => {
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            {
+              nodeId: 'root',
+              role: { value: 'RootWebArea' },
+              childIds: ['f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12'],
+            },
+            { nodeId: 'f1', parentId: 'root', role: { value: 'textbox' }, name: { value: 'userPassword' }, value: { value: 'Hunter2!' }, backendDOMNodeId: 201 },
+            { nodeId: 'f2', parentId: 'root', role: { value: 'textbox' }, name: { value: 'confirmPassword' }, value: { value: 'Hunter2!' }, backendDOMNodeId: 202 },
+            { nodeId: 'f3', parentId: 'root', role: { value: 'textbox' }, name: { value: 'password1' }, value: { value: 'PassOne!' }, backendDOMNodeId: 203 },
+            { nodeId: 'f4', parentId: 'root', role: { value: 'textbox' }, name: { value: 'otpCode' }, value: { value: '987654' }, backendDOMNodeId: 204 },
+            { nodeId: 'f5', parentId: 'root', role: { value: 'textbox' }, name: { value: 'otp1' }, value: { value: '123456' }, backendDOMNodeId: 205 },
+            { nodeId: 'f6', parentId: 'root', role: { value: 'textbox' }, name: { value: 'totpCode' }, value: { value: '654321' }, backendDOMNodeId: 206 },
+            { nodeId: 'f7', parentId: 'root', role: { value: 'textbox' }, name: { value: 'mfaCode' }, value: { value: '246810' }, backendDOMNodeId: 207 },
+            { nodeId: 'f8', parentId: 'root', role: { value: 'textbox' }, name: { value: '2faCode' }, value: { value: '135790' }, backendDOMNodeId: 208 },
+            { nodeId: 'f9', parentId: 'root', role: { value: 'textbox' }, name: { value: 'passcode1' }, value: { value: '864209' }, backendDOMNodeId: 209 },
+            { nodeId: 'f10', parentId: 'root', role: { value: 'textbox' }, name: { value: 'passwd1' }, value: { value: 'Secret99' }, backendDOMNodeId: 210 },
+            { nodeId: 'f11', parentId: 'root', role: { value: 'textbox' }, name: { value: 'footpath' }, value: { value: 'River Walk' }, backendDOMNodeId: 211 },
+            { nodeId: 'f12', parentId: 'root', role: { value: 'textbox' }, name: { value: '2fast' }, value: { value: 'Race Team' }, backendDOMNodeId: 212 },
+          ],
+        };
+      }
+      if (method === 'DOMSnapshot.captureSnapshot') {
+        const strings = [
+          '', 'input', 'type', 'text', 'name', 'id',
+          'userPassword', 'confirmPassword', 'password1', 'otpCode', 'otp1',
+          'totpCode', 'mfaCode', '2faCode', 'passcode1', 'passwd1', 'footpath', '2fast',
+        ];
+        return {
+          strings,
+          documents: [
+            {
+              nodes: {
+                backendNodeId: [201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212],
+                nodeName: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+                attributes: [
+                  [2, 3, 4, 6],
+                  [2, 3, 5, 7],
+                  [2, 3, 5, 8],
+                  [2, 3, 4, 9],
+                  [2, 3, 5, 10],
+                  [2, 3, 4, 11],
+                  [2, 3, 4, 12],
+                  [2, 3, 4, 13],
+                  [2, 3, 4, 14],
+                  [2, 3, 4, 15],
+                  [2, 3, 4, 16],
+                  [2, 3, 4, 17],
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (method === 'DOM.describeNode') {
+        const id = Number(params.backendNodeId);
+        return { node: describedNodes.get(id) ?? { nodeName: 'DIV', attributes: [] } };
+      }
+      if (method === 'DOM.getNodeForLocation') {
+        return { backendNodeId: hitNodeId };
+      }
+      if (method === 'Page.getLayoutMetrics') {
+        return { cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 1280, clientHeight: 720, scale: 1 } };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params.expression ?? '');
+        if (expr.includes('activeElement')) return { result: { value: activeNode } };
+        if (expr.includes('elementFromPoint')) return { result: { value: [describedNodes.get(hitNodeId)] } };
+      }
+      return undefined;
+    });
+
+    await surface.createContentWindow(CREATE_OPTS);
+    const sock = sockets[0]!;
+
+    // 1. Snapshot redacts every camelCase & digit-suffixed secret while leaving benign words intact
+    const snap = (await surface.snapshot({ interactiveOnly: true })) as Record<string, unknown>;
+    const snapText = String(snap.text);
+    for (const secret of ['Hunter2!', 'PassOne!', '987654', '123456', '654321', '246810', '135790', '864209', 'Secret99']) {
+      expect(snapText).not.toContain(secret);
+    }
+    expect(snapText).toContain('textbox "userPassword" value="[REDACTED]" [ref=e1]');
+    expect(snapText).toContain('textbox "otpCode" value="[REDACTED]" [ref=e4]');
+    expect(snapText).toContain('textbox "2faCode" value="[REDACTED]" [ref=e8]');
+    expect(snapText).toContain('textbox "footpath" value="River Walk" [ref=e11]');
+    expect(snapText).toContain('textbox "2fast" value="Race Team" [ref=e12]');
+
+    // 2. click, typeText, and setInputFiles block camelCase/digit-suffixed refs without dispatching input
+    const beforeBlocked = sock.sent.length;
+    for (const ref of ['e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8', 'e9', 'e10']) {
+      await expect(surface.click(ref)).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED', details: { reason: 'password_field' } });
+      await expect(surface.typeText(ref, 'secret')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED', details: { reason: 'password_field' } });
+      await expect(surface.setInputFiles(ref, [{ path: '/tmp/doc.pdf' }])).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED', details: { reason: 'password_field' } });
+    }
+
+    // 3. clickAt and remoteInput mouse block camelCase/digit-suffixed coordinate targets
+    for (const nodeId of [201, 204, 205, 208]) {
+      hitNodeId = nodeId;
+      await expect(surface.clickAt(150, 220)).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED', details: { reason: 'password_field' } });
+      await expect(surface.remoteInput({ kind: 'mouse', action: 'click', x: 150, y: 220, button: 'left' })).rejects.toMatchObject({
+        kind: 'Bridge',
+        code: 'BLOCKED',
+        details: { reason: 'password_field' },
+      });
+    }
+
+    // 4. pressKey and remoteInput key block when activeElement is a camelCase/digit-suffixed OTP/password input
+    for (const attrs of [
+      ['type', 'text', 'name', 'userPassword'],
+      ['type', 'text', 'name', 'otpCode'],
+      ['type', 'text', 'id', 'otp1'],
+      ['type', 'text', 'name', '2faCode'],
+    ]) {
+      activeNode = { nodeName: 'INPUT', attributes: attrs, splitOtpGroup: false };
+      await expect(surface.pressKey('1')).rejects.toMatchObject({ kind: 'Bridge', code: 'BLOCKED', details: { reason: 'password_field' } });
+      await expect(surface.remoteInput({ kind: 'key', action: 'text', text: '1' })).rejects.toMatchObject({
+        kind: 'Bridge',
+        code: 'BLOCKED',
+        details: { reason: 'password_field' },
+      });
+    }
+
+    const dispatchedWhileBlocked = sock.sent
+      .slice(beforeBlocked)
+      .filter((m) =>
+        m.method === 'Input.insertText'
+        || m.method === 'Input.dispatchMouseEvent'
+        || m.method === 'Input.dispatchKeyEvent'
+        || m.method === 'DOM.setFileInputFiles',
+      );
+    expect(dispatchedWhileBlocked).toHaveLength(0);
+
+    // 5. Benign fields (footpath, 2fast) remain fully interactive
+    hitNodeId = 211;
+    activeNode = { nodeName: 'INPUT', attributes: ['type', 'text', 'name', 'footpath'], splitOtpGroup: false };
+    await expect(surface.typeText('e11', 'Trail')).resolves.toMatchObject({ ok: true, ref: 'e11' });
+    await expect(surface.typeText('e12', 'Speed')).resolves.toMatchObject({ ok: true, ref: 'e12' });
+    await expect(surface.pressKey('a')).resolves.toMatchObject({ ok: true, key: 'a' });
   });
 });

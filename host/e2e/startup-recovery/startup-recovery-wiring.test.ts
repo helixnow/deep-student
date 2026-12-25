@@ -134,9 +134,9 @@ it('registers all five V04 startup items and runs them on the desktop profile in
     .toEqual({ processing_status: 'pending', processing_error: 'recovered: interrupted by app restart' });
   expect(vfs.get(`SELECT index_state, index_retry_count, mm_index_state, mm_index_retry_count
                   FROM resources WHERE id = 'res_indexing'`))
-    .toEqual({ index_state: 'pending', index_retry_count: 0, mm_index_state: 'pending', mm_index_retry_count: 0 });
+    .toEqual({ index_state: 'failed', index_retry_count: 4, mm_index_state: 'failed', mm_index_retry_count: 3 });
   expect(vfs.get("SELECT text_state, mm_state FROM vfs_index_units WHERE id = 'unit_indexing'"))
-    .toEqual({ text_state: 'pending', mm_state: 'pending' });
+    .toEqual({ text_state: 'failed', mm_state: 'failed' });
   expect(mistakes.all('SELECT id, status, error_message FROM document_tasks ORDER BY id')).toEqual([
     { id: 'anki_recent', status: 'Processing', error_message: null },
     { id: 'anki_stuck', status: 'Paused', error_message: '任务被中断（应用重启），可点击恢复继续' },

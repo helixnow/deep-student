@@ -1,4 +1,8 @@
 /** Shared constants and row/validation helpers for todo_repo.rs. */
+import {
+  matchesRelativeInAnyDstZone, readReminder, reminderClockMatches, reminderIntent,
+} from '../../../../contracts/todo-reminder.ts';
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { logWarn } from './logger.ts';
 import type { Row, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
 import {
@@ -19,6 +23,39 @@ export const TODO_LIST_COLUMNS = 'id, title, description, icon, color, sort_orde
 export const TODO_ITEM_COLUMNS = `id, todo_list_id, title, description, status, priority, due_date, due_time, reminder,
   tags_json, sort_order, parent_id, completed_at, repeat_json, attachments_json, estimated_pomodoros,
   completed_pomodoros, created_at, updated_at, deleted_at`;
+
+export function todoItemSchemaFlags(conn: SqlExecutor): {
+  hasReminderIntent: boolean;
+  hasReminderOffset: boolean;
+  hasV5ColVersions: boolean;
+} {
+  const cols = new Set(conn.all<{ name: string }>('PRAGMA table_info(todo_items)').map(row => row.name));
+  const hasReminderIntent = cols.has('reminder_intent');
+  const hasReminderOffset = cols.has('reminder_offset_minutes');
+  const hasV5ColVersions = hasReminderIntent && conn.pluck<number>(
+    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__sync_v5_column_versions' LIMIT 1",
+  ) === 1;
+  return { hasReminderIntent, hasReminderOffset, hasV5ColVersions };
+}
+
+export function todoReminderColumn(conn: SqlExecutor, alias: 'todo_items' | 'ti' = 'todo_items'): string {
+  const { hasReminderIntent, hasReminderOffset, hasV5ColVersions } = todoItemSchemaFlags(conn);
+  const intentExpr = hasReminderIntent ? `${alias}.reminder_intent` : 'NULL AS reminder_intent';
+  const offsetExpr = hasReminderOffset ? `${alias}.reminder_offset_minutes` : 'NULL AS reminder_offset_minutes';
+  const syncedMetaExpr = hasV5ColVersions
+    ? `CASE WHEN ${alias}.reminder_intent IS NOT NULL THEN (
+        SELECT json_group_object(col_name, json_object('hlc', col_hlc, 'dev', col_dev, 'hash', value_hash))
+        FROM __sync_v5_column_versions
+        WHERE database_name='vfs' AND table_name='todo_items' AND record_id=${alias}.id
+          AND col_name IN ('reminder','reminder_intent','due_date','due_time')
+      ) END AS reminder_synced_meta`
+    : 'NULL AS reminder_synced_meta';
+  return `${intentExpr}, ${offsetExpr}, ${alias}.local_version, ${syncedMetaExpr}`;
+}
+
+export function todoItemColumns(conn: SqlExecutor): string {
+  return `${TODO_ITEM_COLUMNS}, ${todoReminderColumn(conn, 'todo_items')}`;
+}
 
 export function notFound(resourceType: string, id: string): VfsRepositoryError {
   return new VfsRepositoryError('VFS_NOT_FOUND', `${resourceType} not found: ${id}`, { resourceType, id });
@@ -149,17 +186,93 @@ export function rowToTodoList(row: Row): TodoList {
   });
 }
 
-export function rowToTodoItem(row: Row): TodoItem {
-  return compact<TodoItem>({
+interface SyncedColVersion {
+  hlc?: unknown;
+  dev?: unknown;
+  hash?: unknown;
+}
+
+function compareHlcVersion(a: { hlc: string; dev: string }, b: { hlc: string; dev: string }): number {
+  if (a.hlc !== b.hlc) return a.hlc < b.hlc ? -1 : 1;
+  if (a.dev !== b.dev) return a.dev < b.dev ? -1 : 1;
+  return 0;
+}
+
+function validColVersion(entry: SyncedColVersion | undefined): { hlc: string; dev: string; hash: string } | null {
+  if (!entry || typeof entry.hlc !== 'string' || typeof entry.dev !== 'string' || typeof entry.hash !== 'string') {
+    return null;
+  }
+  return { hlc: entry.hlc, dev: entry.dev, hash: entry.hash };
+}
+
+function isSyncedReminderProjection(row: Row, clock: string | null): boolean {
+  const raw = row.reminder_synced_meta;
+  if (typeof raw !== 'string' || raw === '' || raw === '{}') return false;
+  let parsed: Record<string, SyncedColVersion>;
+  try { parsed = JSON.parse(raw) as Record<string, SyncedColVersion>; }
+  catch { return false; }
+  const rem = validColVersion(parsed.reminder);
+  if (!rem || rem.hash !== sha256HexSync(JSON.stringify(clock))) return false;
+  // A V5 compatibility projection is never strictly newer than all of
+  // reminder_intent, due_date, and due_time. Only an intent-unaware legacy
+  // writer publishes a standalone reminder clock above those columns.
+  for (const col of ['reminder_intent', 'due_date', 'due_time'] as const) {
+    const companion = validColVersion(parsed[col]);
+    if (companion && compareHlcVersion(rem, companion) <= 0) return true;
+  }
+  return false;
+}
+
+function hasLegacyReminderClockOverride(
+  row: Row,
+  clock: string | null,
+  dueDate: string | undefined,
+  dueTime: string | undefined,
+  createdAt: string,
+  updatedAt: string,
+): boolean {
+  if (row.reminder_intent == null) return false;
+  const fromIntent = readReminder(row.reminder_intent, clock, dueDate, dueTime);
+  if (reminderClockMatches(clock, fromIntent.reminder)) return false;
+  if (fromIntent.reminderOffsetMinutes != null
+      && matchesRelativeInAnyDstZone(dueDate, dueTime, fromIntent.reminderOffsetMinutes, clock)) {
+    return false;
+  }
+  if (isSyncedReminderProjection(row, clock)) return false;
+  const localVersion = lenientOptionalI32(row, 'local_version') ?? 0;
+  if (localVersion <= 0 && updatedAt === createdAt) return false;
+  return true;
+}
+
+export interface TodoItemRowMeta {
+  item: TodoItem;
+  reminderOffsetMinutes?: number | null;
+  legacyReminderOverride: boolean;
+}
+
+export function rowToTodoItemWithMeta(row: Row): TodoItemRowMeta {
+  const dueDate = readText(row, 'due_date', 6, true) ?? undefined;
+  const dueTime = readText(row, 'due_time', 7, true) ?? undefined;
+  const createdAt = readText(row, 'created_at', 17, false);
+  const updatedAt = readText(row, 'updated_at', 18, false);
+  const clock = readText(row, 'reminder', 8, true);
+  const oldOffset = lenientOptionalI32(row, 'reminder_offset_minutes');
+  const legacyReminderOverride = hasLegacyReminderClockOverride(row, clock, dueDate, dueTime, createdAt, updatedAt);
+  const intent = legacyReminderOverride
+    ? reminderIntent(clock, null)
+    : (row.reminder_intent ?? reminderIntent(clock, oldOffset === -1 ? null : oldOffset));
+  const { reminder, reminderOffsetMinutes } = readReminder(intent, clock, dueDate, dueTime);
+  const item = compact<TodoItem>({
     id: readText(row, 'id', 0, false),
     todoListId: readText(row, 'todo_list_id', 1, false),
     title: readText(row, 'title', 2, false),
     description: readText(row, 'description', 3, true) ?? undefined,
     status: readText(row, 'status', 4, false),
     priority: readText(row, 'priority', 5, false),
-    dueDate: readText(row, 'due_date', 6, true) ?? undefined,
-    dueTime: readText(row, 'due_time', 7, true) ?? undefined,
-    reminder: readText(row, 'reminder', 8, true) ?? undefined,
+    dueDate,
+    dueTime,
+    reminder,
+    reminderOffsetMinutes,
     tagsJson: readText(row, 'tags_json', 9, false),
     sortOrder: readI32(row, 'sort_order', 10),
     parentId: readText(row, 'parent_id', 11, true) ?? undefined,
@@ -168,10 +281,15 @@ export function rowToTodoItem(row: Row): TodoItem {
     attachmentsJson: readText(row, 'attachments_json', 14, false),
     estimatedPomodoros: lenientOptionalI32(row, 'estimated_pomodoros'),
     completedPomodoros: lenientOptionalI32(row, 'completed_pomodoros'),
-    createdAt: readText(row, 'created_at', 17, false),
-    updatedAt: readText(row, 'updated_at', 18, false),
+    createdAt,
+    updatedAt,
     deletedAt: readText(row, 'deleted_at', 19, true) ?? undefined,
   });
+  return { item, reminderOffsetMinutes, legacyReminderOverride };
+}
+
+export function rowToTodoItem(row: Row): TodoItem {
+  return rowToTodoItemWithMeta(row).item;
 }
 
 /** types.rs `TodoSummaryItem` has no `skip_serializing_if`: absent dates stay `null`. */

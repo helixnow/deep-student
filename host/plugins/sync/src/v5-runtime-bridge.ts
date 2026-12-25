@@ -39,6 +39,7 @@ import {
   type V5PullEnv,
 } from './sync/pull-pipeline.ts';
 import {
+  assertV5OutboxScope,
   captureUnboundLocalChangeLogsV5,
   mergeKnownRowWithUnknownVault,
   publishChangesToV5CloudImpl,
@@ -159,6 +160,7 @@ export class SyncV5RuntimeCoordinator {
   }
 
   private pipelineEnv(): V5PullEnv {
+    assertV5OutboxScope(this.options.stateDb, this.options.repoId);
     return {
       repoId: this.options.repoId,
       deviceId: this.options.deviceId,

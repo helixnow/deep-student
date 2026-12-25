@@ -176,6 +176,8 @@ export const TodoItemDetail: React.FC<{
 
   const failedText = useTodoStore((s) => s.failedTextEdits?.[item.id]);
   const discardTextEdit = useTodoStore((s) => s.discardTextEdit);
+  const updateFailedTextEdit = useTodoStore((s) => s.updateFailedTextEdit);
+  const refreshItem = useTodoStore((s) => s.refreshItem);
   const [title, setTitle] = useState(failedText?.title ?? item.title);
   const [description, setDescription] = useState(failedText?.description ?? item.description ?? '');
   const [priority, setPriority] = useState<TodoPriority>(item.priority as TodoPriority);
@@ -220,6 +222,61 @@ export const TodoItemDetail: React.FC<{
     committedRef.current = { ...committedRef.current, ...patch };
     setCommittedSnapshot((prev) => ({ ...prev, ...patch }));
   }, []);
+  // 脏编辑态冻结基准版本（updatedAt）：干净态跟随 item.updatedAt；进入脏态或冲突态后冻结，
+  // 后台同步更新 props/store 时绝不静默推进，保证全保存出口携带编辑起点 expectedUpdatedAt。
+  const latestItemRef = useRef<TodoItem>(item);
+  latestItemRef.current = item;
+  const cleanUpdatedAtRef = useRef<string>(item.updatedAt || '');
+  const dirtyBaseUpdatedAtRef = useRef<string | null>(
+    failedText?.baseUpdatedAt ?? (failedText ? (item.updatedAt || null) : null),
+  );
+  const [conflictActive, setConflictActive] = useState<boolean>(() => Boolean(failedText?.conflict));
+  const conflictActiveRef = useRef(conflictActive);
+  conflictActiveRef.current = conflictActive;
+  const [resolvingConflict, setResolvingConflict] = useState(false);
+
+  const freezeDirtyBaseline = useCallback(() => {
+    if (dirtyBaseUpdatedAtRef.current === null && cleanUpdatedAtRef.current) {
+      dirtyBaseUpdatedAtRef.current = cleanUpdatedAtRef.current;
+    }
+  }, []);
+
+  const getExpectedUpdatedAt = useCallback((overrideUpdatedAt?: string): string | undefined => {
+    const candidate =
+      overrideUpdatedAt ??
+      dirtyBaseUpdatedAtRef.current ??
+      cleanUpdatedAtRef.current ??
+      latestItemRef.current.updatedAt;
+    return candidate && candidate.trim() ? candidate : undefined;
+  }, []);
+
+  const withExpectedUpdatedAt = useCallback(
+    <T extends UpdateTodoItemInput>(payload: T, overrideUpdatedAt?: string): T & { expectedUpdatedAt?: string } => {
+      const expectedUpdatedAt = getExpectedUpdatedAt(overrideUpdatedAt);
+      return expectedUpdatedAt ? { ...payload, expectedUpdatedAt } : payload;
+    },
+    [getExpectedUpdatedAt],
+  );
+
+  const advanceBaselineAfterOwnWrite = useCallback((usedExpectedUpdatedAt?: string) => {
+    const latestFromStore =
+      typeof useTodoStore.getState === 'function'
+        ? useTodoStore.getState().items.find((candidate) => candidate.id === latestItemRef.current.id)
+        : undefined;
+    const nextUpdatedAt = latestFromStore?.updatedAt || latestItemRef.current.updatedAt || '';
+    if (!nextUpdatedAt) return;
+    cleanUpdatedAtRef.current = nextUpdatedAt;
+    if (
+      dirtyBaseUpdatedAtRef.current !== null &&
+      (!usedExpectedUpdatedAt || dirtyBaseUpdatedAtRef.current === usedExpectedUpdatedAt)
+    ) {
+      const stillDirty =
+        draftRef.current.title !== committedRef.current.title ||
+        draftRef.current.description !== committedRef.current.description;
+      dirtyBaseUpdatedAtRef.current = stillDirty ? nextUpdatedAt : null;
+    }
+  }, []);
+
   const confirmingUnsavedRef = useRef(false);
   const lastFocusedFieldRef = useRef<HTMLElement | null>(null);
   const continueEditingBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -272,27 +329,63 @@ export const TodoItemDetail: React.FC<{
     [],
   );
 
-  // 外部更新（行内改期/改名、拖拽换象限等）跟随 prop 刷新本地编辑态。
+  useEffect(() => {
+    if (failedText?.conflict) {
+      conflictActiveRef.current = true;
+      setConflictActive(true);
+      if (failedText.baseUpdatedAt) {
+        dirtyBaseUpdatedAtRef.current = failedText.baseUpdatedAt;
+      }
+    }
+  }, [failedText?.conflict, failedText?.baseUpdatedAt]);
+
+  useEffect(() => {
+    const nextUpdatedAt = item.updatedAt || '';
+    if (!nextUpdatedAt) return;
+    const textDirty =
+      draftRef.current.title !== committedRef.current.title ||
+      draftRef.current.description !== committedRef.current.description;
+    const textFocused =
+      document.activeElement === titleRef.current ||
+      document.activeElement === descriptionRef.current;
+    if (!textDirty && !textFocused && !failedText && !conflictActiveRef.current && dirtyBaseUpdatedAtRef.current === null) {
+      cleanUpdatedAtRef.current = nextUpdatedAt;
+    }
+  }, [item.updatedAt, failedText]);
+
+  // 外部更新（行内改期/改名、拖拽换象限、后台同步等）跟随 prop 刷新本地编辑态。
   // 面板按 item.id 挂 key，重挂载覆盖新任务；这里处理同一任务字段被外部改写的情况。
-  // 若本地存在尚未提交的草稿差异（draft !== committed）、当前字段正聚焦，或该字段仍有在途写请求，
-  // 不以旧快照覆盖用户输入；写请求收敛后经 fieldSyncVersion 再按权威 prop 校准（含失败回滚）。
+  // 仅保护真实脏改、正聚焦或已入 failedText 的特定字段，不阻断未编辑兄弟字段同步远端新版，
+  // 确保单字段冲突后显式覆盖绝不会把未编辑的旧标题/旧描述回写覆盖远端。
   useEffect(() => {
     const prevCommitted = committedRef.current.title;
+    const isTitleDirty = draftRef.current.title !== prevCommitted && draftRef.current.title !== item.title;
+    if (
+      failedText?.title !== undefined ||
+      document.activeElement === titleRef.current ||
+      isTitleDirty
+    ) {
+      return;
+    }
     syncCommitted({ title: item.title });
-    if (failedText?.title !== undefined || document.activeElement === titleRef.current) return;
-    if (draftRef.current.title !== prevCommitted && draftRef.current.title !== item.title) return;
     draftRef.current.title = item.title;
     setTitle(item.title);
-  }, [item.title, failedText, syncCommitted]);
+  }, [item.title, failedText?.title, syncCommitted]);
   useEffect(() => {
     const nextDesc = item.description || '';
     const prevCommitted = committedRef.current.description;
+    const isDescDirty = draftRef.current.description !== prevCommitted && draftRef.current.description !== nextDesc;
+    if (
+      failedText?.description !== undefined ||
+      document.activeElement === descriptionRef.current ||
+      isDescDirty
+    ) {
+      return;
+    }
     syncCommitted({ description: nextDesc });
-    if (failedText?.description !== undefined || document.activeElement === descriptionRef.current) return;
-    if (draftRef.current.description !== prevCommitted && draftRef.current.description !== nextDesc) return;
     draftRef.current.description = nextDesc;
     setDescription(nextDesc);
-  }, [item.description, failedText, syncCommitted]);
+  }, [item.description, failedText?.description, syncCommitted]);
   useEffect(() => {
     const nextPriority = item.priority as TodoPriority;
     if ((inFlightFieldCountsRef.current.priority ?? 0) > 0 && nextPriority !== draftRef.current.priority) {
@@ -459,9 +552,13 @@ export const TodoItemDetail: React.FC<{
 
   const handleTagsChange = useCallback(
     (next: string[]) => {
-      void updateItem({ id: item.id, tags: next }).then(markSaved);
+      const payload = withExpectedUpdatedAt({ id: item.id, tags: next });
+      void updateItem(payload).then((saved) => {
+        if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+        markSaved(saved);
+      });
     },
-    [item.id, updateItem, markSaved],
+    [item.id, updateItem, markSaved, withExpectedUpdatedAt, advanceBaselineAfterOwnWrite],
   );
 
   // 子任务（顶层任务才显示子任务区；不支持多级嵌套）
@@ -576,13 +673,30 @@ export const TodoItemDetail: React.FC<{
           setDueDate(anchor);
         }
       }
-      if (changes.dueDate !== undefined) {
-        void trackFieldWrite(['dueDate'], updateItem(changes)).then(markSaved);
+      const payload = withExpectedUpdatedAt(changes);
+      if (payload.dueDate !== undefined) {
+        void trackFieldWrite(['dueDate'], updateItem(payload)).then((saved) => {
+          if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+          markSaved(saved);
+        });
       } else {
-        void updateItem(changes).then(markSaved);
+        void updateItem(payload).then((saved) => {
+          if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+          markSaved(saved);
+        });
       }
     },
-    [item.id, repeatRule, dueDate, updateItem, markSaved, syncCommitted, trackFieldWrite],
+    [
+      item.id,
+      repeatRule,
+      dueDate,
+      updateItem,
+      markSaved,
+      syncCommitted,
+      trackFieldWrite,
+      withExpectedUpdatedAt,
+      advanceBaselineAfterOwnWrite,
+    ],
   );
 
   /** 自定义间隔（如「每 2 周」）；weekdays 语义固定不支持间隔 */
@@ -591,11 +705,15 @@ export const TodoItemDetail: React.FC<{
     const interval = Math.min(999, Math.max(1, Math.round(Number(intervalDraft)) || 1));
     setIntervalDraft(String(interval));
     if (interval === repeatRule.interval) return;
-    void updateItem({
+    const payload = withExpectedUpdatedAt({
       id: item.id,
       repeatJson: serializeRepeatRule({ ...repeatRule, interval }),
-    }).then(markSaved);
-  }, [item.id, repeatRule, intervalDraft, updateItem, markSaved]);
+    });
+    void updateItem(payload).then((saved) => {
+      if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+      markSaved(saved);
+    });
+  }, [item.id, repeatRule, intervalDraft, updateItem, markSaved, withExpectedUpdatedAt, advanceBaselineAfterOwnWrite]);
 
   /** weekly 多选星期切换（全部取消则回到普通每周） */
   const handleToggleWeekday = useCallback(
@@ -605,15 +723,19 @@ export const TodoItemDetail: React.FC<{
       const next = current.includes(day)
         ? current.filter((d) => d !== day)
         : [...current, day].sort((a, b) => a - b);
-      void updateItem({
+      const payload = withExpectedUpdatedAt({
         id: item.id,
         repeatJson: serializeRepeatRule({
           ...repeatRule,
           byWeekday: next.length > 0 ? next : undefined,
         }),
-      }).then(markSaved);
+      });
+      void updateItem(payload).then((saved) => {
+        if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+        markSaved(saved);
+      });
     },
-    [item.id, repeatRule, updateItem, markSaved],
+    [item.id, repeatRule, updateItem, markSaved, withExpectedUpdatedAt, advanceBaselineAfterOwnWrite],
   );
 
   // ===== 日期/提醒快捷 chip =====
@@ -628,9 +750,13 @@ export const TodoItemDetail: React.FC<{
       draftRef.current.dueDate = date;
       syncCommitted({ dueDate: date });
       setDueDate(date);
-      void trackFieldWrite(['dueDate'], updateItem({ id: item.id, dueDate: date })).then(markSaved);
+      const payload = withExpectedUpdatedAt({ id: item.id, dueDate: date });
+      void trackFieldWrite(['dueDate'], updateItem(payload)).then((saved) => {
+        if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+        markSaved(saved);
+      });
     },
-    [item.id, updateItem, markSaved, syncCommitted, trackFieldWrite],
+    [item.id, updateItem, markSaved, syncCommitted, trackFieldWrite, withExpectedUpdatedAt, advanceBaselineAfterOwnWrite],
   );
 
   /** 编辑时间时始终保留原有截止日期（含逾期日期），仅在尚未设置日期且填入非空时间时默认今天 */
@@ -651,14 +777,26 @@ export const TodoItemDetail: React.FC<{
       } else {
         syncCommitted({ dueTime: nextTime });
       }
-      const payload: UpdateTodoItemInput = {
+      const payload = withExpectedUpdatedAt({
         id: item.id,
         dueTime: nextTime,
         ...(resolvedDueDate ? { dueDate: resolvedDueDate } : {}),
-      };
-      void trackFieldWrite(trackedFields, updateItem(payload)).then(markSaved);
+      });
+      void trackFieldWrite(trackedFields, updateItem(payload)).then((saved) => {
+        if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+        markSaved(saved);
+      });
     },
-    [item.id, item.dueDate, updateItem, markSaved, syncCommitted, trackFieldWrite],
+    [
+      item.id,
+      item.dueDate,
+      updateItem,
+      markSaved,
+      syncCommitted,
+      trackFieldWrite,
+      withExpectedUpdatedAt,
+      advanceBaselineAfterOwnWrite,
+    ],
   );
 
   const clearDueDate = useCallback(() => {
@@ -667,28 +805,39 @@ export const TodoItemDetail: React.FC<{
     syncCommitted({ dueDate: '', dueTime: '' });
     setDueDate('');
     setDueTime('');
-    void trackFieldWrite(
-      ['dueDate', 'dueTime'],
-      updateItem({ id: item.id, dueDate: '', dueTime: '' }),
-    ).then(markSaved);
-  }, [item.id, updateItem, markSaved, syncCommitted, trackFieldWrite]);
+    const payload = withExpectedUpdatedAt({ id: item.id, dueDate: '', dueTime: '' });
+    void trackFieldWrite(['dueDate', 'dueTime'], updateItem(payload)).then((saved) => {
+      if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+      markSaved(saved);
+    });
+  }, [item.id, updateItem, markSaved, syncCommitted, trackFieldWrite, withExpectedUpdatedAt, advanceBaselineAfterOwnWrite]);
 
   const applyReminder = useCallback(
     (value: string) => {
       draftRef.current.reminder = value;
       syncCommitted({ reminder: value });
       setReminder(value);
-      void trackFieldWrite(['reminder'], updateItem({ id: item.id, reminder: value })).then(markSaved);
+      const payload = withExpectedUpdatedAt({ id: item.id, reminder: value });
+      void trackFieldWrite(['reminder'], updateItem(payload)).then((saved) => {
+        if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+        markSaved(saved);
+      });
     },
-    [item.id, updateItem, markSaved, syncCommitted, trackFieldWrite],
+    [item.id, updateItem, markSaved, syncCommitted, trackFieldWrite, withExpectedUpdatedAt, advanceBaselineAfterOwnWrite],
   );
 
   /** 汇总本地草稿（draftRef）与已提交基准（committedRef）的差异并立即发起持久化 */
-  const handleSave = useCallback(async (): Promise<boolean> => {
+  const handleSave = useCallback(async (options?: {
+    forceExpectedUpdatedAt?: string;
+    allowDuringConflict?: boolean;
+  }): Promise<boolean> => {
+    if (conflictActiveRef.current && !options?.allowDuringConflict) {
+      return false;
+    }
     const draft = draftRef.current;
     const base = committedRef.current;
     // 用户把失败的字段改回原值时无需再次写入，也不可在重开时复活旧草稿。
-    if (failedText) {
+    if (failedText && !failedText.conflict) {
       const pending = inFlightFieldCountsRef.current;
       const titleRestored = failedText.title !== undefined && draft.title === base.title && !pending.title;
       const descriptionRestored = failedText.description !== undefined &&
@@ -702,11 +851,16 @@ export const TodoItemDetail: React.FC<{
     }
     const changes: UpdateTodoItemInput = { id: item.id };
     let hasChanges = false;
-    if (draft.title !== base.title) {
+    // 仅提交用户真实修改过的脏字段（含冲突草稿中明确记录的脏字段），
+    // 绝不把未编辑的兄弟字段旧值混入覆盖载荷误盖远端新版。
+    if (draft.title !== base.title || (options?.allowDuringConflict && failedText?.title !== undefined)) {
       changes.title = draft.title;
       hasChanges = true;
     }
-    if (draft.description !== base.description) {
+    if (
+      draft.description !== base.description ||
+      (options?.allowDuringConflict && failedText?.description !== undefined)
+    ) {
       changes.description = draft.description;
       hasChanges = true;
     }
@@ -754,22 +908,49 @@ export const TodoItemDetail: React.FC<{
     }
 
     if (hasChanges) {
+      const payload = withExpectedUpdatedAt(changes, options?.forceExpectedUpdatedAt);
       const changedFields: Array<keyof DetailDraft> = [];
-      if (changes.title !== undefined) changedFields.push('title');
-      if (changes.description !== undefined) changedFields.push('description');
-      if (changes.priority !== undefined) changedFields.push('priority');
-      if (changes.dueDate !== undefined) changedFields.push('dueDate');
-      if (changes.dueTime !== undefined) changedFields.push('dueTime');
-      if (changes.reminder !== undefined) changedFields.push('reminder');
-      if (changes.estimatedPomodoros !== undefined) changedFields.push('estimatedPomodoros');
-      const nextCommitted = { ...draft };
+      if (payload.title !== undefined) changedFields.push('title');
+      if (payload.description !== undefined) changedFields.push('description');
+      if (payload.priority !== undefined) changedFields.push('priority');
+      if (payload.dueDate !== undefined) changedFields.push('dueDate');
+      if (payload.dueTime !== undefined) changedFields.push('dueTime');
+      if (payload.reminder !== undefined) changedFields.push('reminder');
+      if (payload.estimatedPomodoros !== undefined) changedFields.push('estimatedPomodoros');
+      const prevCommitted = { ...committedRef.current };
+      const nextCommitted: DetailDraft = { ...prevCommitted };
+      for (const field of changedFields) {
+        (nextCommitted as Record<keyof DetailDraft, DetailDraft[keyof DetailDraft]>)[field] = draft[field];
+      }
       committedRef.current = nextCommitted;
       setCommittedSnapshot(nextCommitted);
-      const saved = await trackFieldWrite(changedFields, updateItem(changes));
+      const saved = await trackFieldWrite(changedFields, updateItem(payload));
       if (saved === false) {
+        const rollbackPatch: Partial<DetailDraft> = {};
+        for (const field of changedFields) {
+          if (committedRef.current[field] === nextCommitted[field]) {
+            (rollbackPatch as Record<keyof DetailDraft, DetailDraft[keyof DetailDraft]>)[field] = prevCommitted[field];
+          }
+        }
+        if (Object.keys(rollbackPatch).length > 0) {
+          syncCommitted(rollbackPatch);
+        }
+        const latestFailed =
+          typeof useTodoStore.getState === 'function'
+            ? useTodoStore.getState().failedTextEdits?.[item.id]
+            : undefined;
+        if (latestFailed?.conflict) {
+          conflictActiveRef.current = true;
+          setConflictActive(true);
+        }
         markSaved(false);
         return false;
       }
+      conflictActiveRef.current = false;
+      setConflictActive(false);
+      advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+    } else if (!failedText && !conflictActiveRef.current && dirtyBaseUpdatedAtRef.current !== null) {
+      dirtyBaseUpdatedAtRef.current = null;
     }
     return hasChanges;
   }, [
@@ -780,8 +961,11 @@ export const TodoItemDetail: React.FC<{
     repeatRule,
     triggerRepeatAnchorHint,
     markSaved,
+    syncCommitted,
     trackFieldWrite,
     updateItem,
+    withExpectedUpdatedAt,
+    advanceBaselineAfterOwnWrite,
   ]);
 
   // blur 保存 300ms 防抖（针对 time / number 等输入控件）；
@@ -817,9 +1001,24 @@ export const TodoItemDetail: React.FC<{
     onDiscard: () => {
       confirmingUnsavedRef.current = false;
       clearPendingSaveTimers();
-      if (failedText) discardTextEdit(item.id);
-      const base = { ...committedRef.current };
-      draftRef.current = base;
+      if (failedText) discardTextEdit?.(item.id);
+      conflictActiveRef.current = false;
+      setConflictActive(false);
+      dirtyBaseUpdatedAtRef.current = null;
+      const latest = latestItemRef.current;
+      cleanUpdatedAtRef.current = latest.updatedAt || '';
+      const base: DetailDraft = {
+        title: latest.title,
+        description: latest.description || '',
+        priority: latest.priority as TodoPriority,
+        dueDate: latest.dueDate || '',
+        dueTime: latest.dueTime || '',
+        reminder: normalizeReminderValue(latest.reminder),
+        estimatedPomodoros: latest.estimatedPomodoros || 0,
+      };
+      committedRef.current = base;
+      setCommittedSnapshot(base);
+      draftRef.current = { ...base };
       setTitle(base.title);
       setDescription(base.description);
       setPriority(base.priority);
@@ -881,11 +1080,65 @@ export const TodoItemDetail: React.FC<{
     }, BACK_PRIORITY.overlay);
   }, [isConfirming, continueEditing]);
 
+  const handleAdoptLatestAfterConflict = useCallback(async () => {
+    if (resolvingConflict) return;
+    setResolvingConflict(true);
+    clearPendingSaveTimers();
+    try {
+      const latest = (typeof refreshItem === 'function' ? await refreshItem(item.id) : null) ?? latestItemRef.current;
+      discardTextEdit?.(item.id);
+      conflictActiveRef.current = false;
+      setConflictActive(false);
+      dirtyBaseUpdatedAtRef.current = null;
+      cleanUpdatedAtRef.current = latest.updatedAt || '';
+      const nextBase: DetailDraft = {
+        title: latest.title,
+        description: latest.description || '',
+        priority: latest.priority as TodoPriority,
+        dueDate: latest.dueDate || '',
+        dueTime: latest.dueTime || '',
+        reminder: normalizeReminderValue(latest.reminder),
+        estimatedPomodoros: latest.estimatedPomodoros || 0,
+      };
+      committedRef.current = nextBase;
+      setCommittedSnapshot(nextBase);
+      draftRef.current = { ...nextBase };
+      setTitle(nextBase.title);
+      setDescription(nextBase.description);
+      setPriority(nextBase.priority);
+      setDueDate(nextBase.dueDate);
+      setDueTime(nextBase.dueTime);
+      setReminder(nextBase.reminder);
+      setEstimatedPomodoros(nextBase.estimatedPomodoros);
+    } finally {
+      setResolvingConflict(false);
+    }
+  }, [resolvingConflict, clearPendingSaveTimers, refreshItem, item.id, discardTextEdit]);
+
+  const handleOverwriteAfterConflict = useCallback(async () => {
+    if (resolvingConflict) return;
+    setResolvingConflict(true);
+    clearPendingSaveTimers();
+    try {
+      // 严禁写前静默 refreshItem 再盲取最新 updatedAt：必须以冲突条当前已向用户展示的
+      // observedRemoteUpdatedAt 发起条件写；若远端在阅读期间已推进至用户未见过的 T3，
+      // 宿主将再次返回 TODO_CONFLICT，前端顺势刷新预览至 T3 并保持冲突条，绝不盲覆。
+      const observedRemoteUpdatedAt = latestItemRef.current.updatedAt || undefined;
+      const saved = await saveRef.current({
+        forceExpectedUpdatedAt: observedRemoteUpdatedAt,
+        allowDuringConflict: true,
+      });
+      if (saved) markSaved(true);
+    } finally {
+      setResolvingConflict(false);
+    }
+  }, [resolvingConflict, clearPendingSaveTimers, markSaved]);
+
   const handleBlur = useCallback(
     (e?: React.FocusEvent<HTMLElement>) => {
       if (confirmingUnsavedRef.current) return;
       const nextTarget = e?.relatedTarget as HTMLElement | null;
-      if (nextTarget?.closest('[data-testid="unsaved-changes-guard-bar"], [data-todo-detail-close]')) {
+      if (nextTarget?.closest('[data-testid="unsaved-changes-guard-bar"], [data-testid="todo-conflict-banner"], [data-todo-detail-close]')) {
         return;
       }
       if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current);
@@ -912,20 +1165,41 @@ export const TodoItemDetail: React.FC<{
     (e: React.FocusEvent<HTMLTextAreaElement>) => {
       if (confirmingUnsavedRef.current) return;
       const nextTarget = e.relatedTarget as HTMLElement | null;
-      if (nextTarget?.closest('[data-testid="unsaved-changes-guard-bar"], [data-todo-detail-close]')) {
+      if (nextTarget?.closest('[data-testid="unsaved-changes-guard-bar"], [data-testid="todo-conflict-banner"], [data-todo-detail-close]')) {
+        return;
+      }
+      if (conflictActiveRef.current) {
+        clearPendingSaveTimers();
+        return;
+      }
+      if (!isDetailDraftDirty(draftRef.current, committedRef.current) && !failedText && dirtyBaseUpdatedAtRef.current === null) {
+        const latest = latestItemRef.current;
+        const nextDesc = latest.description || '';
+        cleanUpdatedAtRef.current = latest.updatedAt || cleanUpdatedAtRef.current;
+        if (committedRef.current.title !== latest.title) {
+          syncCommitted({ title: latest.title });
+          draftRef.current.title = latest.title;
+          setTitle(latest.title);
+        }
+        if (committedRef.current.description !== nextDesc) {
+          syncCommitted({ description: nextDesc });
+          draftRef.current.description = nextDesc;
+          setDescription(nextDesc);
+        }
         return;
       }
       flushSaveNow();
     },
-    [flushSaveNow],
+    [clearPendingSaveTimers, failedText, flushSaveNow, syncCommitted],
   );
 
   /** 文本输入过程中短防抖自动落库：用户未失焦直接 F5 重载也不会丢失已输入的描述 */
   const scheduleTextAutoSave = useCallback(() => {
+    if (conflictActiveRef.current) return;
     if (textSaveTimerRef.current !== null) window.clearTimeout(textSaveTimerRef.current);
     textSaveTimerRef.current = window.setTimeout(() => {
       textSaveTimerRef.current = null;
-      if (confirmingUnsavedRef.current) return;
+      if (confirmingUnsavedRef.current || conflictActiveRef.current) return;
       void saveRef.current().then((changed) => {
         if (changed) markSaved();
       });
@@ -1097,7 +1371,69 @@ export const TodoItemDetail: React.FC<{
         </div>
       </div>
 
-      {failedText && !unsavedGuard.isConfirming && (
+      {(conflictActive || failedText?.conflict) && !unsavedGuard.isConfirming && (
+        <div
+          data-testid="todo-conflict-banner"
+          role="alert"
+          className="mx-4 mb-2 flex flex-col gap-2 rounded-[var(--radius-shell-control)] border border-[color:hsl(var(--warning))]/40 bg-[color:hsl(var(--warning))]/[0.08] px-3 py-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 flex-1 font-medium text-foreground">
+              {t('todo:apiErrors.conflict', {
+                defaultValue: '这条待办已在其他位置更新。已保留你的未保存草稿，请刷新加载最新或显式覆盖。',
+              })}
+            </span>
+            <div className="ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+              <DsButton
+                type="button"
+                variant="utility"
+                size="sm"
+                data-testid="todo-conflict-refresh"
+                disabled={resolvingConflict}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  void handleAdoptLatestAfterConflict();
+                }}
+              >
+                {t('common:refresh', { defaultValue: '刷新' })}
+              </DsButton>
+              <DsButton
+                type="button"
+                variant="danger"
+                size="sm"
+                data-testid="todo-conflict-overwrite"
+                disabled={resolvingConflict}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  void handleOverwriteAfterConflict();
+                }}
+              >
+                {t('todo:detail.overwriteWithDraft', { defaultValue: '用草稿覆盖' })}
+              </DsButton>
+            </div>
+          </div>
+          {(item.title !== title || (item.description || '') !== description) && (
+            <div
+              data-testid="todo-conflict-remote-preview"
+              className="rounded border border-border/50 bg-background/60 px-2.5 py-1.5 text-xs leading-relaxed text-muted-foreground space-y-0.5"
+            >
+              {item.title !== title && (
+                <div className="truncate">
+                  <span className="font-medium text-foreground">{t('todo:placeholders.title')}：</span>
+                  {item.title}
+                </div>
+              )}
+              {(item.description || '') !== description && (
+                <div className="line-clamp-2 break-words">
+                  <span className="font-medium text-foreground">{t('todo:fields.description')}：</span>
+                  {item.description || '—'}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {failedText && !failedText.conflict && !conflictActive && !unsavedGuard.isConfirming && (
         <div role="status" className="flex shrink-0 items-center gap-2 px-5 py-1 text-xs">
           <span className="min-w-0 flex-1 text-destructive">{t('todo:detail.textSaveFailed')}</span>
           <DsButton variant="ghost" size="sm" className="shrink-0"
@@ -1160,9 +1496,14 @@ export const TodoItemDetail: React.FC<{
           ref={titleRef}
           value={title}
           onChange={(e) => {
+            freezeDirtyBaseline();
             const next = e.target.value;
             draftRef.current.title = next;
             setTitle(next);
+            if (conflictActiveRef.current) {
+              updateFailedTextEdit?.(item.id, { title: next });
+              return;
+            }
             scheduleTextAutoSave();
           }}
           onBlur={handleTextBlur}
@@ -1207,9 +1548,14 @@ export const TodoItemDetail: React.FC<{
             aria-label={t('todo:fields.description')}
             value={description}
             onChange={(e) => {
+              freezeDirtyBaseline();
               const next = e.target.value;
               draftRef.current.description = next;
               setDescription(next);
+              if (conflictActiveRef.current) {
+                updateFailedTextEdit?.(item.id, { description: next });
+                return;
+              }
               scheduleTextAutoSave();
             }}
             onBlur={handleTextBlur}
@@ -1262,7 +1608,11 @@ export const TodoItemDetail: React.FC<{
                 draftRef.current.priority = p;
                 syncCommitted({ priority: p });
                 setPriority(p);
-                void trackFieldWrite(['priority'], updateItem({ id: item.id, priority: p })).then(markSaved);
+                const payload = withExpectedUpdatedAt({ id: item.id, priority: p });
+                void trackFieldWrite(['priority'], updateItem(payload)).then((saved) => {
+                  if (saved !== false) advanceBaselineAfterOwnWrite(payload.expectedUpdatedAt);
+                  markSaved(saved);
+                });
               }}
               size="compact"
               className="flex-wrap max-md:w-full [@media(pointer:coarse)]:w-full"
@@ -1458,7 +1808,7 @@ export const TodoItemDetail: React.FC<{
                   return (
                     <QuickChip
                       key={key}
-                      active={Boolean(value) && reminder === value}
+                      active={Boolean(value) && reminder === value && item.reminderOffsetMinutes !== null && (item.reminderOffsetMinutes === undefined || item.reminderOffsetMinutes === minutes)}
                       onClick={() => value && applyReminder(value)}
                       title={value.replace('T', ' ')}
                     >

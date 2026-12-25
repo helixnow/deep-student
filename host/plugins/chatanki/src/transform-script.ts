@@ -15,7 +15,7 @@ import {
   buildShellCommand, interpreterSearchDirs, prepareTransformJob, resolveInterpreter,
   transformSandboxPolicy, type PreparedTransformJob,
 } from './transform-script-sandbox.ts';
-import { TransformFsError, transformFs } from './transform-script-fs.ts';
+import { TransformFsError, transformFs, type TransformFsPort } from './transform-script-fs.ts';
 export * from './transform-script-spec.ts';
 export * from './transform-script-output.ts';
 export * from './transform-script-sandbox.ts';
@@ -224,9 +224,11 @@ export class BoundedOutputReadError extends Error {
  * 输出文件的双重有界读取：先用 lstat 快速拒绝，再只读取 `limit + 1` 字节。
  * 符号链接与非常规文件一律拒绝（不跟随链接目标）。
  */
-export function readOutputFileBounded(path: string, limit: number): Uint8Array {
+export function readOutputFileBounded(
+  path: string, limit: number, fs: TransformFsPort = transformFs(),
+): Uint8Array {
   try {
-    return transformFs().readBounded(path, limit);
+    return fs.readBounded(path, limit);
   } catch (error) {
     if (!(error instanceof TransformFsError)) throw new BoundedOutputReadError('io', errorText(error));
     switch (error.kind) {
@@ -239,7 +241,9 @@ export function readOutputFileBounded(path: string, limit: number): Uint8Array {
 }
 
 /** 环境变量白名单：从零构建，不继承父进程任何变量。 */
-export function scriptEnvironment(job: PreparedTransformJob, interpreter: string): Record<string, string> {
+export function scriptEnvironment(
+  job: PreparedTransformJob, interpreter: string, fs: TransformFsPort = transformFs(),
+): Record<string, string> {
   const pathDirs: string[] = [];
   const seen = new Set<string>();
   const push = (dir: string): void => {
@@ -248,7 +252,7 @@ export function scriptEnvironment(job: PreparedTransformJob, interpreter: string
     pathDirs.push(dir);
   };
   push(dirname(interpreter));
-  for (const dir of interpreterSearchDirs()) push(dir);
+  for (const dir of interpreterSearchDirs(undefined, fs.platform)) push(dir);
   return {
     PATH: pathDirs.join(delimiter),
     CHATANKI_INPUT: job.inputPath,
@@ -273,6 +277,8 @@ export interface RunTransformScriptOptions {
   warn?: (message: string) => void;
   /** Forwarded unchanged to the L05 spawn capability (timeout/cancel). */
   signal?: AbortSignal;
+  /** Context-scoped filesystem port; defaults to the module port for standalone tests. */
+  fs?: TransformFsPort | null;
 }
 
 export interface RunTransformScriptResult {
@@ -319,7 +325,8 @@ export async function runTransformScript(
   }
   const contract = sandbox.contract();
   const { script } = options;
-  const interpreter = resolveInterpreter(script.language);
+  const fs = options.fs ?? transformFs();
+  const interpreter = resolveInterpreter(script.language, fs);
   if (interpreter === null) {
     throw new TransformScriptRunError(
       'interpreter_unavailable',
@@ -335,9 +342,9 @@ export async function runTransformScript(
   let resourceLimits: ScriptResourceLimits;
   let child: TransformSandboxProcess;
   try {
-    job = prepareTransformJob(options.tempRoot, script, input);
+    job = prepareTransformJob(options.tempRoot, script, input, fs);
     shellCommand = buildShellCommand(contract.shellKind, script.language, interpreter, job.scriptPath);
-    policy = transformSandboxPolicy(job.jobDir, interpreter);
+    policy = transformSandboxPolicy(job.jobDir, interpreter, fs);
     resourceLimits = transformResourceLimits(sandbox.effectReport(policy));
   } catch (error) {
     if (error instanceof TransformScriptRunError) throw error;
@@ -349,7 +356,7 @@ export async function runTransformScript(
     // streams; a rejection here is Rust's Setup spawn failure (after L05's own
     // command-resource cleanup).
     child = await sandbox.spawn({
-      command: shellCommand, cwd: job.jobDir, policy, env: scriptEnvironment(job, interpreter),
+      command: shellCommand, cwd: job.jobDir, policy, env: scriptEnvironment(job, interpreter, fs),
       signal: options.signal,
     });
   } catch (error) {
@@ -440,7 +447,7 @@ export async function runTransformScript(
 
   let output: Uint8Array;
   try {
-    output = readOutputFileBounded(job.outputPath, CHATANKI_TRANSFORM_SCRIPT_OUTPUT_MAX_BYTES);
+    output = readOutputFileBounded(job.outputPath, CHATANKI_TRANSFORM_SCRIPT_OUTPUT_MAX_BYTES, fs);
   } catch (error) {
     if (!(error instanceof BoundedOutputReadError)) throw error;
     if (error.kind === 'missing') {

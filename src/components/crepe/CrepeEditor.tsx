@@ -47,6 +47,11 @@ import {
   readLocalImageFile,
   validateImageFile,
 } from './features/imageUpload';
+import {
+  createBrokenImageRetryController,
+  handleCrepeImageLoadError,
+  type BrokenImageRetryController,
+} from './features/brokenImageRetry';
 import { bindBlockLinkTooltip } from './plugins/blockIdentity/links';
 import { bindInternalFileLinks } from './internalFileLinks';
 import { bindBrowserImageUploads, createUploadLifecycle, handleNativeImageDrop, type UploadLifecycle } from './uploadLifecycle';
@@ -692,6 +697,7 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
     }
 
     let destroyed = false;
+    let brokenImageRetry: BrokenImageRetryController | null = null;
     const releaseWikilinkPreviewHost = retainWikilinkPreviewHost();
     const container = containerRef.current;
     clearExposeTimeouts();
@@ -765,6 +771,10 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
           cleanupIme();
           slashInput.destroy();
         };
+        brokenImageRetry = createBrokenImageRetryController({
+          container,
+          isDestroyed: () => destroyed,
+        });
         const crepe = new Crepe({
           root: container,
           defaultValue: processedDefaultValue,
@@ -806,18 +816,9 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
             [CrepeFeature.ImageBlock]: {
               ...createImageBlockConfig(noteId, blobUrlRegistry),
               onImageLoadError: (event: Event) => {
-                const img = event.target;
-                if (!(img instanceof HTMLImageElement) || img.classList.contains('crepe-image--broken')) return;
-                // 本地相对路径可能在异步代理返回图片之前触发 error。
-                // 代理加载成功后恢复预览与灯箱，保留原始说明。
-                const fallback = i18next.t('notes:crepe.image.load_failed');
-                const hadAlt = Boolean(img.alt);
-                img.classList.add('crepe-image--broken');
-                if (!hadAlt) img.alt = fallback;
-                img.addEventListener('load', () => {
-                  img.classList.remove('crepe-image--broken');
-                  if (!hadAlt && img.alt === fallback) img.alt = '';
-                }, { once: true });
+                handleCrepeImageLoadError(event, (img) => {
+                  brokenImageRetry?.registerBrokenImage(img);
+                });
               },
             },
             [CrepeFeature.Placeholder]: {
@@ -1332,6 +1333,8 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         }
 
         crepeStash.__imageUploadCleanup = () => {
+          brokenImageRetry?.dispose();
+          brokenImageRetry = null;
           unbindBlockLinks();
           unbindFileLinks();
           unbindBrowserUploads();
@@ -1350,6 +1353,8 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
         }
         debugLog.log('[CrepeEditor] Editor initialized successfully');
       } catch (error) {
+        brokenImageRetry?.dispose();
+        brokenImageRetry = null;
         debugLog.error('[CrepeEditor] Failed to initialize editor:', error);
         emitCrepeDebug('error', 'error', `编辑器初始化失败: ${error}`, {
           errorMessage: String(error), errorStack: (error as Error)?.stack, noteId,
@@ -1362,6 +1367,8 @@ export const CrepeEditor = forwardRef<CrepeEditorApi, CrepeEditorProps>((props, 
     return () => {
       emitCrepeDebug('lifecycle', 'info', '开始清理编辑器', { noteId });
       destroyed = true;
+      brokenImageRetry?.dispose();
+      brokenImageRetry = null;
       releaseWikilinkPreviewHost();
       closeBlockMenu();
       clearExposeTimeouts();

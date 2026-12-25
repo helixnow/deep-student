@@ -5,9 +5,28 @@ import { expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
 import { finalizeMobileRestore } from '../../../plugins/backup/mobile.ts';
 import { createNodeFiles } from '../../files/index.ts';
+import { createOpfsFiles } from '../../files/opfs.ts';
+import { createFakeOpfs } from '../../files/tests/__fixtures__/fake-opfs.ts';
 import { createStorageService } from '../../storage/service.ts';
 import { MOBILE_MIGRATION_ORDER } from '../migrations.ts';
 import { mobileRestoreActivationPath } from '../restore-intent.ts';
+
+it('blocks normal startup if OPFS cannot distinguish an unreadable activation from a missing one', async () => {
+  const baseDir = '/deep-student';
+  const root = createFakeOpfs();
+  const files = createOpfsFiles({ root, roots: [{ name: 'appData', path: baseDir }] });
+  const marker = mobileRestoreActivationPath(baseDir);
+  const ctx = {
+    files, storage: { locations: { baseDir }, startupMigrationReport: () => ({ success: true }) },
+  } as unknown as Context;
+  await expect(finalizeMobileRestore(ctx)).resolves.toBeUndefined();
+  await files.writeAtomic(marker, '{"id":"pending"}', { createParents: true });
+  const lookup = vi.spyOn(root, 'getDirectoryHandle').mockRejectedValue(new DOMException('unreadable', 'UnknownError'));
+  try {
+    await expect(finalizeMobileRestore(ctx)).rejects.toMatchObject({ osCode: 'UnknownError' });
+  } finally { lookup.mockRestore(); }
+  expect(await files.readText(marker)).toBe('{"id":"pending"}');
+});
 
 it('retains the activation marker through migration failure and retries with the same device identity after an interrupted write', async ({ onTestFinished }) => {
   const root = await mkdtemp(join(tmpdir(), 'dstu-mobile-activation-'));
@@ -67,6 +86,7 @@ it('retains the activation marker through migration failure and retries with the
   expect(Object.fromEntries(db.all<{ key: string; value: string }>('SELECT key, value FROM settings').map(row => [row.key, row.value]))).toEqual({
     'skill.ui.favorites': 'keep', 'skill.ui.bundles': 'keep',
     'sync.include_plugins': 'false', 'sync.include_skills': 'false', 'sync.merge_strategy': 'keep_latest',
+    'plugin.ilinkbot.enabled': 'false',
     'webview.localstorage.backup': JSON.stringify({ essay_draft_imported: 'draft' }),
   });
   const rotation = ['device-old', 'device-new', 'backup_restore_activation'];

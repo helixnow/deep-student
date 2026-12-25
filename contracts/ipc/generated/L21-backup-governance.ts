@@ -170,6 +170,8 @@ export type DiskSpaceCheckResponse = {
   available_bytes: number;
   required_bytes: number;
   backup_size: number;
+  managed_record_count?: number;
+  managed_review_id?: string;
 };
 /** deep_student_lib::data_governance::commands_types::HealthCheckResponse */
 export type HealthCheckResponse = {
@@ -496,6 +498,7 @@ export interface Commands {
       backupId: string;
       restoreAssets?: boolean | null;
       cloudConfig?: Shared.CloudStorageConfig | null;
+      confirmedManagedReviewId?: string;
     };
     result: BackupJobStartResponse;
     error: string;

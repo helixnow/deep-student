@@ -721,7 +721,7 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
     }
   }, [allVisibleSelected, filteredReviewQuestions, hasActiveFilters, disarm]);
 
-  // 重置选中题目进度
+  // 重置选中题目进度（成功提示由宿主 onResetProgress 统一发出，避免重复弹出）
   const handleResetProgress = useCallback(async () => {
     const questionIds = selectedQuestions.map((q) => q.id);
     if (questionIds.length === 0 || !onResetProgress) return;
@@ -730,9 +730,12 @@ export const ReviewQuestionsView: React.FC<ReviewQuestionsViewProps> = ({
     try {
       await onResetProgress(questionIds);
       setSelectedIds(new Set());
-      showGlobalNotification('success', t('practice:questionBank.resetSuccess', { count: questionIds.length }));
     } catch (err: unknown) {
-      showGlobalNotification('error', `${t('practice:questionBank.resetFailed')}: ${getErrorMessage(err)}`);
+      const alreadyNotified =
+        err instanceof Error && (err as Error & { __notified?: boolean }).__notified === true;
+      if (!alreadyNotified) {
+        showGlobalNotification('error', `${t('practice:questionBank.resetFailed')}: ${getErrorMessage(err)}`);
+      }
     } finally {
       setIsOperating(false);
     }

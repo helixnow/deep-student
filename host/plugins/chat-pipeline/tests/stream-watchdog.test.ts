@@ -217,4 +217,36 @@ describe('runStreamWithWatchdog (shared provider-call race)', () => {
     sink.emit('stream_cancelled', {});
     expect(seen).toEqual(['stream_start']);
   });
+
+  it('unrefs watchdog tick timers and cancel drain deadline timers so idle handles never pin process exit', async () => {
+    const originalSetTimeout = globalThis.setTimeout;
+    const unrefCalls: number[] = [];
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      const handle = originalSetTimeout(fn, delay, ...args);
+      const origUnref = handle.unref?.bind(handle);
+      handle.unref = () => {
+        unrefCalls.push(delay ?? 0);
+        return origUnref ? origUnref() : handle;
+      };
+      return handle;
+    }) as typeof setTimeout);
+    try {
+      const p = cancellableProvider();
+      const cancel = new AbortController();
+      const task = runStreamWithWatchdog({
+        ...p.run,
+        cancellation: cancel.signal,
+        idleLimitMs: 600_000,
+        totalLimitMs: 7_200_000,
+        cancelOnIdle: true,
+      });
+      cancel.abort();
+      p.settle();
+      expect(await task).toEqual({ kind: 'cancelled' });
+      expect(unrefCalls).toContain(STREAM_WATCHDOG_TICK_MS);
+      expect(unrefCalls).toContain(5_000);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });

@@ -40,16 +40,13 @@ export interface ProviderAdapter {
 }
 
 export type ProviderKind = 'openai' | 'openai_responses' | 'anthropic' | 'gemini';
-export type { CacheRetention } from './src/providers/provider-utils.ts';
-export { clampPromptCacheKey, isGpt56OrNewerModel, isQwenCacheWhitelistedModel, safeParseUrl } from './src/providers/provider-utils.ts';
+export * from './portable.ts';
 export {
-  OpenAIAdapter, endpointSupportsStreamIncludeUsage, openaiEndpointUrl,
-  normalizeOllamaRootBaseUrl, normalizeOpenaiNonstreamResponse, sanitizeOpenaiRequestBody,
+  OpenAIAdapter, normalizeOpenaiNonstreamResponse, sanitizeOpenaiRequestBody,
   type SanitizeOpenaiRequestOptions,
 } from './src/providers/openai-chat.ts';
 export {
-  OpenAIResponsesAdapter, detectResponsesDialect, normalizeResponsesNonstreamToOpenai,
-  type ResponsesDialect,
+  OpenAIResponsesAdapter, normalizeResponsesNonstreamToOpenai,
 } from './src/providers/openai-responses.ts';
 export { GeminiAdapter } from './src/providers/gemini.ts';
 export {

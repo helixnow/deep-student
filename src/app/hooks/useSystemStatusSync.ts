@@ -4,6 +4,8 @@ import type { TFunction } from 'i18next';
 import { useSystemStatusStore } from '@/stores/systemStatusStore';
 import type { MaintenanceStatus } from '@/api/dataGovernance';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { openDataGovernanceSettings } from '@/utils/pendingSettingsTab';
+import { useGlobalSyncStore } from '@/stores/syncStatusStore';
 import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 
@@ -21,6 +23,7 @@ export function useSystemStatusSync(t: TFunction) {
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastNotice = '';
     const ownsSession = () => observedGeneration.current === useSystemStatusStore.getState().maintenanceGeneration;
     const recheck = () => {
       timer = setTimeout(() => {
@@ -32,12 +35,13 @@ export function useSystemStatusSync(t: TFunction) {
       try {
         const status = await invoke<MaintenanceStatus>('data_governance_get_maintenance_status');
         if (disposed) return;
-        const componentHealth =
-          status.component_health?.components
-          ?? status.component_issues
-          ?? [];
+        const isWorkspace = (entry: { component: string }) =>
+          entry.component === 'workspace_conflicts' || entry.component === 'workspace_recovery';
+        const workspace = status.component_issues?.filter(isWorkspace) ?? [];
+        const componentHealth = (status.component_health?.components ?? status.component_issues ?? [])
+          .filter(entry => !isWorkspace(entry));
         const store = useSystemStatusStore.getState();
-        store.setComponentHealth(componentHealth);
+        store.setComponentHealth([...componentHealth, ...workspace]);
         if (generation !== store.maintenanceGeneration || store.maintenanceRequiresRestart) return;
         if (status.is_in_maintenance_mode) {
           // A running backup/restore also blocks writes. It may still fail
@@ -61,6 +65,17 @@ export function useSystemStatusSync(t: TFunction) {
           observedGeneration.current = null;
           store.exitMaintenanceMode();
         }
+        const signature = JSON.stringify(workspace);
+        if (workspace.length && lastNotice !== signature) {
+          showGlobalNotification('warning', t('common:maintenance.workspace_notice'), undefined, {
+            replaceKey: 'workspace-recovery',
+            action: {
+              label: t('common:maintenance.workspace_review'),
+              onClick: () => openDataGovernanceSettings('recovery'),
+            },
+          });
+        }
+        lastNotice = signature;
         if (componentHealth.some((entry) => entry.status !== 'healthy')) {
           const affected = componentHealth
             .filter((entry) => entry.status !== 'healthy')
@@ -80,7 +95,11 @@ export function useSystemStatusSync(t: TFunction) {
       }
     };
     void syncMaintenanceStatus();
+    const unsubscribe = useGlobalSyncStore.subscribe((next, previous) => {
+      if (previous.isSyncing && !next.isSyncing) void syncMaintenanceStatus();
+    });
     return () => {
+      unsubscribe();
       disposed = true;
       clearTimeout(timer);
     };

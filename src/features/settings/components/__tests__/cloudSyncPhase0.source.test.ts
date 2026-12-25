@@ -239,10 +239,13 @@ describe("cloud sync Phase 0 frontend guarantees", () => {
       "useGlobalSyncStore((s) => s.syncStrategy ?? 'keep_latest')",
     );
     expect(syncSettingsSection).toContain(
-      "runSyncWithProgress(direction, cloudConfig, syncStrategy)",
+      "useGlobalSyncStore.getState().hydrateSyncStrategy()",
+    );
+    expect(syncSettingsSection).toContain(
+      "runSyncWithProgress(direction, cloudConfig, strategy,",
     );
     expect(syncSettingsSection).not.toContain(
-      "runSyncWithProgress(direction, cloudConfig, 'keep_latest')",
+      "runSyncWithProgress(direction, cloudConfig, 'keep_latest'",
     );
     // 策略选择器必须暴露全部 4 种策略
     for (const strategy of [

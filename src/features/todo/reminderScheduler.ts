@@ -214,8 +214,31 @@ function parseLocalReminder(value: string): number {
   return new Date(year, month - 1, day, hour, minute, second).getTime();
 }
 
+/**
+ * 解析待办提醒的本地触发时间戳（ms）：
+ * - reminderOffsetMinutes === null：显式固定时刻，严格按 parseLocalReminder(item.reminder) 解析，绝不按墙钟反推预设；
+ * - 合法非负整数 reminderOffsetMinutes（含 0 与全天 09:00 锚点）：按 dueAt - offset * 60_000 计算；
+ * - reminderOffsetMinutes === undefined：无列/旧行兼容路径，沿用 wallClockReminderOffset 推断预设；
+ * - 负数/非整数等异常偏移：安全回退至 parseLocalReminder(item.reminder)。
+ */
+export function resolveReminderInstant(
+  item: Pick<TodoItem, 'dueDate' | 'dueTime' | 'reminder' | 'reminderOffsetMinutes'>,
+): number {
+  if (!item.reminder) return NaN;
+  const offset = item.reminderOffsetMinutes === undefined
+    ? wallClockReminderOffset(item)
+    : item.reminderOffsetMinutes;
+  if (typeof offset === 'number' && Number.isInteger(offset) && offset >= 0 && item.dueDate) {
+    const dueAt = parseLocalReminder(item.dueDate + 'T' + (item.dueTime || '09:00'));
+    if (Number.isFinite(dueAt)) return dueAt - offset * 60_000;
+  }
+  return parseLocalReminder(item.reminder);
+}
+
 function androidSchedule(item: TodoItem): string {
-  return [item.reminder, item.dueDate, item.dueTime].join('|');
+  const at = resolveReminderInstant(item);
+  const offset = item.reminderOffsetMinutes === undefined ? '' : String(item.reminderOffsetMinutes);
+  return [item.reminder, item.dueDate, item.dueTime, offset, Number.isFinite(at) ? String(at) : ''].join('|');
 }
 
 // 空 ID 是 Android 多条摘要专用标签，点击只打开应用，不导航到某条任务。
@@ -390,24 +413,21 @@ async function checkReminders(): Promise<void> {
 
     for (const item of items) {
       if (!item.reminder) continue;
-      const key = `${item.id}@${item.reminder}`;
 
-      // 改期后的墙钟提醒可能落入夏令时跳过或重复的小时。用截止时间消除快捷提醒的歧义。
-      const offset = wallClockReminderOffset(item);
-      const dueAt = offset && item.dueDate && item.dueTime
-        ? parseLocalReminder(item.dueDate + 'T' + item.dueTime)
-        : NaN;
-      const at = offset && Number.isFinite(dueAt) ? dueAt - offset * 60_000 : parseLocalReminder(item.reminder);
+      // 优先消费后端透传的三态提醒意图：null=固定时刻（绝不反推偏移）、number=相对分钟、undefined=兼容旧行反推。
+      const legacyKey = `${item.id}@${item.reminder}`;
+      const at = resolveReminderInstant(item);
+      const key = item.reminderOffsetMinutes === undefined ? legacyKey : `${legacyKey}@${at}`;
       if (Number.isNaN(at)) {
         // 非法 reminder 值：跳过并 warn 一次（不写入 fired，修复后可正常触发）
-        if (!warnedInvalidReminders.has(key)) {
-          warnedInvalidReminders.add(key);
+        if (!warnedInvalidReminders.has(legacyKey)) {
+          warnedInvalidReminders.add(legacyKey);
           console.warn('[TodoReminder] Invalid reminder value, skipped:', item.id, item.reminder);
         }
         continue;
       }
 
-      if (fired.has(key)) continue;
+      if (fired.has(key) || (item.reminderOffsetMinutes === undefined && fired.has(legacyKey))) continue;
 
       if (at > now) {
         // 未到点：参与「下一条最近提醒」的精确定时

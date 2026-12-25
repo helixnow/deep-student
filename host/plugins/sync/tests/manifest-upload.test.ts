@@ -158,3 +158,37 @@ it.each(['instance', 'manifest'] as const)('regression_c8_upload_path_verifies_s
   await expect(service.uploadManifest(storage.cloud(), manifest('current', 1), options)).rejects.toThrow('上传后回读不一致');
   expect(storage.puts).toContain(key);
 });
+
+it('rejects a conflicting remote manifest hidden from LIST and rechecks after a failed PUT', async () => {
+  const storage = new Storage();
+  storage.seed('data_governance/format.json', { format_version: 4, min_client: 4 });
+  storage.seed('data_governance/instance.json', { instance_id: 'existing' });
+  const key = deviceManifestKey('current');
+  storage.files.set(
+    key,
+    Buffer.from(JSON.stringify({ ...manifest('current', 1), published_max_seq: 0 })
+      .replace('"published_max_seq":0', '"published_max_seq":9007199254740994')),
+  );
+  storage.listOutcome = async () => ({ files: [], truncated: false });
+  await expect(service.uploadManifest(storage.cloud(), manifest('current', 1), options))
+    .rejects.toThrow('[E_SYNC_MANIFEST_CONFLICT]');
+  expect(storage.puts).toEqual([]);
+
+  // If PUT #1 fails and another writer supersedes the manifest before PUT #2,
+  // the retry precheck must still abort before writing.
+  storage.files.delete(key);
+  const put = storage.put;
+  let failedOnce = false;
+  storage.put = async (target, bytes) => {
+    if (target === key && !failedOnce) {
+      failedOnce = true;
+      storage.puts.push(target);
+      storage.seed(key, { ...manifest('current', 1), superseded_by: 'other-device' });
+      throw new Error('connection reset during write');
+    }
+    return put(target, bytes);
+  };
+  await expect(service.uploadManifest(storage.cloud(), manifest('current', 1), options))
+    .rejects.toThrow(/connection reset during write.*E_SYNC_MANIFEST_CONFLICT/);
+  expect(storage.puts.filter(path => path === key)).toHaveLength(1);
+});

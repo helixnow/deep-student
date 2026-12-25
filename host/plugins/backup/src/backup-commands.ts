@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import type { DataSpaceService } from '../../../platform/storage/api.ts';
 import { getAvailableDiskSpace } from '../../../platform/storage/backup-common.ts';
 import { dirname, join } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
@@ -19,7 +20,7 @@ import {
   type BackupManifest,
 } from './manifest.ts';
 import {
-  BACKUP_DIR_MISSING_CODE, backupDir, backupDirMissingError, checkedRestoreDiskBudget,
+  BACKUP_DIR_MISSING_CODE, databasePath, backupDir, backupDirMissingError, checkedRestoreDiskBudget,
   ensureExistingPathWithinBackupDir, sanitizePathForUser, userHomeDir, validateBackupId,
 } from './paths.ts';
 import { completeAuditLog, failAuditLog, newAuditLog, withAuditDetails } from '../repository/audit.ts';
@@ -27,6 +28,7 @@ import { toRfc3339 } from '../../../platform/time/index.ts';
 import { ioMessage } from './io.ts';
 import type { BackupJobContext, BackupJobResultPayload, PersistedJob } from '../api.ts';
 import { DATABASE_IDS } from './migrations.ts';
+import { ManagedRestoreReviews } from '../repository/managed-restore.ts';
 import { requestsAllAssetTypes } from './asset-catalog.ts';
 
 export interface BackupCommandsOptions {
@@ -37,6 +39,7 @@ export interface BackupCommandsOptions {
 }
 
 export class BackupCommands {
+  readonly restoreReviews = new ManagedRestoreReviews();
   readonly ctx: Context;
   readonly jobs: Jobs;
   readonly operations: Operations;
@@ -74,6 +77,9 @@ export class BackupCommands {
     const id = validateBackupId(backupId);
     const guard = await this.operations.acquire('backup');
     try {
+      // Recheck after acquiring the lock: a queued deletion can outlive a restore.
+      const dataSpace = this.ctx.reflect.get('dataSpace') as DataSpaceService | undefined;
+      if (dataSpace?.restoreCutoverPending()) throw new Error('恢复尚未激活，请重启应用完成恢复后再删除备份');
       const root = backupDir(this.ctx.app.dataDir);
       if (!existsSync(root)) throw new Error(backupDirMissingError());
       const target = join(root, id);
@@ -90,6 +96,7 @@ export class BackupCommands {
   }
 
   checkDiskSpace(backupId: string): DiskSpaceCheckResponse {
+    this.restoreReviews.invalidate();
     const id = validateBackupId(backupId);
     const root = backupDir(this.ctx.app.dataDir);
     if (!existsSync(root)) throw new Error(backupDirMissingError());
@@ -123,6 +130,7 @@ export class BackupCommands {
       `[data_governance] 磁盘空间检查: backup_size=${backupSize}, required=${requiredBytes}, available=${available}, enough=${hasEnoughSpace}`,
     );
     return {
+      ...this.restoreReviews.preview(databasePath(this.ctx.storage.locations.activeDir, 'mistakes'), manifest),
       has_enough_space: hasEnoughSpace,
       available_bytes: available,
       required_bytes: Number(requiredBytes),

@@ -3,10 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
+import { createStorageService } from '../../../platform/storage/service.ts';
 import media from '../index.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
 import {
-  getImageAsBase64, inferImageMime, urlDecodeLossy, ImageBase64Error,
+  getImageAsBase64, inferImageMime, urlDecodeLossy, ImageBase64Error, resolveActiveAppDataDir, resolveActiveImagesDir,
 } from '../src/image-base64.ts';
 
 let root: string;
@@ -109,4 +110,19 @@ it('inferImageMime is case-insensitive and defaults to jpeg', () => {
   expect(inferImageMime('/a/b.bmp')).toBe('image/bmp');
   expect(inferImageMime('/a/b.heif')).toBe('image/heif');
   expect(inferImageMime('/a/b.svg')).toBe('image/jpeg');
+});
+
+it('does not select orphan images for reads or writes when startup denies access to the slot', async () => {
+  const blocked = new Error('storage not ready');
+  const storage = createStorageService({ baseDir: root, assertReady: () => { throw blocked; } });
+  const guarded = await createTestHost({
+    plugins: [media],
+    provide: { storage, settings: settings(), paths: { appDataDir: root },
+      fileManagerPaths: { getPersistentAppDataDir: () => storage.locations.activeDir } },
+  });
+  try {
+    expect(() => resolveActiveAppDataDir(guarded.ctx)).toThrow(blocked);
+    expect(() => resolveActiveImagesDir(guarded.ctx)).toThrow(blocked);
+    await expect(guarded.invoke('get_image_as_base64', { relativePath: 'images/a.png' })).rejects.toBeDefined();
+  } finally { await guarded.dispose(); storage.dispose(); }
 });

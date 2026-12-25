@@ -1,10 +1,12 @@
 /** 稳定 prompt_cache_key、粘性请求头与缓存能力策略。 */
-import { clampPromptCacheKey, safeParseUrl } from '../../llm-providers/api.ts';
+import {
+  clampPromptCacheKey, getProviderSpec, matchProviderSpecByHost, safeParseUrl,
+  type KnownApiProtocol,
+} from '../../llm-providers/portable.ts';
 import type { ApiConfig } from '../api.ts';
 import {
   baseUrlHost, effectiveApiProtocolForConfig, getProviderProtocolRecord,
-  isOfficialArkHost, isOfficialDashScopeHost, isOfficialHostForProvider, isOfficialMoonshotHost,
-  normalizeProviderValue, resolvesToOfficialOpenai,
+  isOfficialHostForProvider, normalizeProviderValue,
 } from './protocol.ts';
 import { reasoningScopeHash } from './reasoning_state_scope.ts';
 
@@ -37,35 +39,21 @@ function acceptsPromptCacheKeyInternal(
     return false;
   }
   if (opts?.enablePromptCacheKey === false) return false;
-
-  const provider = normalizeProviderValue(providerType);
-  const host = baseUrlHost(baseUrl);
-
   if (opts?.enablePromptCacheKey === true) {
     // Explicit user opt-in enables channel affinity on custom/relay endpoints
     // (and any OpenAI-compatible provider unless explicitly disabled).
     return true;
   }
 
-  // Auto allowlist — strictly excludes Ark/Doubao (HTTP 400!), DeepSeek, Zhipu,
-  // MiniMax, MiMo, Ernie, Qwen, Grok, SiliconFlow, NVIDIA, Ollama, and unknown relays.
-  if (resolvesToOfficialOpenai(providerType, baseUrl)) return true;
-  if (provider === 'openai_codex' || host === 'chatgpt.com') {
-    return normalizedProto === 'openai_responses';
+  // Declarative allowlist from ProviderSpec — strictly excludes Ark/Doubao (HTTP 400!),
+  // DeepSeek, Zhipu, MiniMax, MiMo, Ernie, Qwen, Grok, SiliconFlow, NVIDIA, Ollama, and unknown relays.
+  const host = baseUrlHost(baseUrl);
+  const providerSpec = getProviderSpec(providerType);
+  if (providerSpec?.promptCache.promptCacheKeyMatchesProviderWithoutHost) {
+    return providerSpec.promptCache.promptCacheKeyProtocols.includes(normalizedProto);
   }
-  if (provider === 'moonshot' || provider === 'kimi' || isOfficialMoonshotHost(host)) {
-    return isOfficialHostForProvider('moonshot', baseUrl);
-  }
-  if (provider === 'mistral' || host === 'api.mistral.ai') {
-    return isOfficialHostForProvider('mistral', baseUrl);
-  }
-  if (provider === 'openrouter' || host === 'openrouter.ai') {
-    return host === '' || host === 'openrouter.ai';
-  }
-  if (provider === 'opencode_go' || host === 'opencode.ai') {
-    return normalizedProto === 'openai_responses' && (host === '' || host === 'opencode.ai');
-  }
-  return false;
+  const effectiveSpec = baseUrl.trim() !== '' ? matchProviderSpecByHost(host) : providerSpec;
+  return effectiveSpec?.promptCache.promptCacheKeyProtocols.includes(normalizedProto) === true;
 }
 
 function isApiConfig(value: ApiConfig | string | null | undefined): value is ApiConfig {
@@ -121,22 +109,12 @@ export function providerCacheAffinityHeader(
   const trimmed = (sessionKey ?? '').trim();
   if (trimmed === '') return null;
   const normalizedKey = normalizePromptCacheKey(trimmed);
-  const provider = normalizeProviderValue(providerType);
   const host = baseUrlHost(baseUrl);
-
-  if (host === 'api.x.ai' || ((provider === 'grok' || provider === 'xai') && isOfficialHostForProvider('grok', baseUrl))) {
-    return { 'x-grok-conv-id': normalizedKey };
-  }
-  if (host === 'api.mistral.ai' || (provider === 'mistral' && isOfficialHostForProvider('mistral', baseUrl))) {
-    return { 'x-affinity': normalizedKey };
-  }
-  if (host === 'openrouter.ai' || (provider === 'openrouter' && (host === '' || host === 'openrouter.ai'))) {
-    return { 'x-session-id': normalizedKey };
-  }
-  if (host === 'opencode.ai' || (provider === 'opencode_go' && (host === '' || host === 'opencode.ai'))) {
-    return { 'x-opencode-session': normalizedKey };
-  }
-  return null;
+  const spec = baseUrl.trim() !== ''
+    ? matchProviderSpecByHost(host)
+    : getProviderSpec(providerType);
+  const headerName = spec?.promptCache.affinityHeader;
+  return headerName ? { [headerName]: normalizedKey } : null;
 }
 
 /** Whether the provider supports extended/long cache TTL retention (e.g. OpenAI, Anthropic, Moonshot). */
@@ -165,20 +143,9 @@ export function providerSupportsToolChoiceNone(
 
   let effectiveProvider = normalizeProviderValue(provider);
   if (effectiveProvider === '' || effectiveProvider === 'custom' || effectiveProvider === 'general') {
-    if (host === 'api.openai.com') effectiveProvider = 'openai';
-    else if (host === 'api.anthropic.com') effectiveProvider = 'anthropic';
-    else if (host === 'api.deepseek.com') effectiveProvider = 'deepseek';
-    else if (host === 'api.x.ai') effectiveProvider = 'grok';
-    else if (host === 'api.mistral.ai') effectiveProvider = 'mistral';
-    else if (host === 'generativelanguage.googleapis.com') effectiveProvider = 'google';
-    else if (host === 'qianfan.baidubce.com') effectiveProvider = 'ernie';
-    else if (isOfficialMoonshotHost(host)) effectiveProvider = 'moonshot';
-    else if (isOfficialDashScopeHost(host)) effectiveProvider = 'qwen';
-    else if (isOfficialArkHost(host)) {
-      effectiveProvider = 'doubao';
-    } else {
-      return false;
-    }
+    const matched = matchProviderSpecByHost(host);
+    if (!matched || !matched.promptCache.auditedCacheProtocols?.length) return false;
+    effectiveProvider = matched.id;
   }
 
   const record = getProviderProtocolRecord(effectiveProvider);
@@ -190,38 +157,21 @@ export function providerSupportsToolChoiceNone(
 function auditedCacheEndpoint(config: ApiConfig): boolean {
   const url = safeParseUrl(config.baseUrl);
   if (url === null || url.protocol !== 'https:') return false;
-  const host = url.hostname.toLowerCase();
-  const protocol = effectiveApiProtocolForConfig(config);
-  const model = config.model.trim().toLowerCase();
-  const modelLeaf = model.split('/').pop() ?? '';
+  const spec = matchProviderSpecByHost(url.hostname.toLowerCase());
+  const allowedProtocols = spec?.promptCache.auditedCacheProtocols;
+  if (!spec || !allowedProtocols?.length) return false;
 
-  if (host === 'api.anthropic.com' && protocol === 'anthropic_messages') {
-    return /^claude-(?:3[.-]|(?:sonnet|opus|haiku)-[45](?:[.-]|$)|(?:fable|mythos)-)/.test(model);
+  const protocol = effectiveApiProtocolForConfig(config);
+  if (!allowedProtocols.includes(protocol as KnownApiProtocol)) return false;
+  if (!spec.promptCache.auditedCacheSkipsToolChoiceCheck && !providerSupportsToolChoiceNone(config)) {
+    return false;
   }
-  if (host === 'api.openai.com') {
-    return ['openai_chat_completions', 'openai_responses'].includes(protocol)
-      && /^(?:gpt-(?:4o|4\.1|5(?:\.\d+)*|6(?:\.\d+)*)(?:-|$)|o[134](?:-|$))/.test(modelLeaf);
+  if (spec.promptCache.auditedCacheModelFilter) {
+    const model = config.model.trim().toLowerCase();
+    const modelLeaf = model.split('/').pop() ?? '';
+    return spec.promptCache.auditedCacheModelFilter(model, modelLeaf);
   }
-  if (!providerSupportsToolChoiceNone(config)) return false;
-  if (host === 'api.deepseek.com') {
-    return ['openai_chat_completions', 'openai_responses'].includes(protocol);
-  }
-  if (isOfficialDashScopeHost(host)) {
-    return ['openai_chat_completions', 'openai_responses'].includes(protocol);
-  }
-  if (isOfficialMoonshotHost(host)) {
-    return ['openai_chat_completions', 'openai_responses', 'anthropic_messages'].includes(protocol);
-  }
-  if (isOfficialArkHost(host)) {
-    return ['openai_chat_completions', 'openai_responses'].includes(protocol);
-  }
-  if (host === 'api.x.ai' || host === 'api.mistral.ai' || host === 'qianfan.baidubce.com') {
-    return ['openai_chat_completions', 'openai_responses'].includes(protocol);
-  }
-  if (host === 'generativelanguage.googleapis.com') {
-    return protocol === 'google_generate_content';
-  }
-  return false;
+  return true;
 }
 
 /** Keep an audited tool prefix stable on the final no-tool round when `tool_choice: 'none'` is supported. */

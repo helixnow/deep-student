@@ -4,6 +4,7 @@
  * qbank 只写自己的表；`exam_sheets` 属于 L11 vfs-repos、`resources.index_state` 属于
  * L13 vfs-index。这里保存对方 api.ts 的方法形状，接线时从 Cordis 服务取得实现。
  */
+import type { LearningChange } from './learning-changes.ts';
 import type { Logger } from '../../../platform/log/api.ts';
 import type { ExamRepository, QuestionRepository } from '../../vfs-repos/api.ts';
 import type { VfsIndexingApi } from '../../vfs-index/api.ts';
@@ -18,6 +19,7 @@ export type ExamSheetsPort = Pick<ExamRepository,
   | 'clearImportState' | 'updateStatus' | 'upsertExamSheet' | 'markQuestionDocumentCompleted'>;
 
 export interface QbankPorts {
+  readonly onLearningChange?: (change: LearningChange) => void;
   readonly exams?: ExamSheetsPort;
   /** L11 的题目/历史/作答/统计唯一写入方；生产组合由 `vfsRepo.questions` 提供。 */
   readonly questions?: QuestionRepository;

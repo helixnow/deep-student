@@ -3,7 +3,7 @@
  * (LLM response parsing, merge guards, tag counters, prompt builder) and the throttled pass
  * `spawn_post_write_maintenance` runs (backlog review, routine sample, merge, audit).
  */
-import type { DatabaseHandle, SqlExecutor } from '../../../platform/storage/api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type {
   AutoExtractFrequency, EvolutionTuning, MemoryConfigOutput, MemoryDecisionCompletion, MemoryListItem,
@@ -156,6 +156,7 @@ export interface SemanticDedupHost {
   readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
   readonly namespaceKey?: string;
+  readonly signal?: AbortSignal;
   captureAuthority?(): string;
   isCandidateInNamespace?(noteId: string): boolean;
   getConfig(): Pick<MemoryConfigOutput, 'privacyMode'>;
@@ -164,7 +165,12 @@ export interface SemanticDedupHost {
   getEvolutionTuning(): EvolutionTuning;
   /** Rust `MemoryService::read`: the note with its tags, `null` when missing or outside the memory root. */
   read(noteId: string): { note: VfsNote; content: string } | null;
-  searchForPurpose(query: string, topK: number, purpose: 'internal_dedup'): Promise<MemorySearchResult[]>;
+  searchForPurpose(
+    query: string,
+    topK: number,
+    purpose: 'internal_dedup',
+    signal?: AbortSignal | null,
+  ): Promise<MemorySearchResult[]>;
   list(folderPath: string | null, limit: number, offset: number): MemoryListItem[];
   updateById(noteId: string, title: string | null, content: string | null, source: 'semantic_dedup'): unknown;
   delete(noteId: string, source: 'semantic_dedup'): Promise<void>;
@@ -177,7 +183,7 @@ export interface SemanticDedupHost {
 
 /** The `MemoryServiceImpl` surface the pass runs on. */
 export interface SemanticDedupService {
-  readonly db: DatabaseHandle;
+  readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
   readonly config?: { get(key: string): string | null; set(key: string, value: string): void };
   readonly namespaceKey?: string;
@@ -187,7 +193,12 @@ export interface SemanticDedupService {
   isNoteWritableInActiveScope?(noteId: string): boolean;
   getConfig(): MemoryConfigOutput;
   getEvolutionTuning(): EvolutionTuning;
-  searchForPurpose(query: string, topK: number, purpose: 'internal_dedup'): Promise<MemorySearchResult[]>;
+  searchForPurpose(
+    query: string,
+    topK: number,
+    purpose: 'internal_dedup',
+    signal?: AbortSignal | null,
+  ): Promise<MemorySearchResult[]>;
   list(folderPath: string | null, limit: number, offset: number): MemoryListItem[];
   updateById(noteId: string, title: string | null, content: string | null, source: 'semantic_dedup'): unknown;
   delete(noteId: string, source: 'semantic_dedup'): Promise<void>;
@@ -198,11 +209,21 @@ export interface SemanticDedupService {
   debug(message: string): void;
 }
 
-export function createSemanticDedupHost(service: SemanticDedupService): SemanticDedupHost {
+export interface CreateSemanticDedupHostOptions {
+  readonly signal?: AbortSignal;
+  readonly completion?: () => MemoryDecisionCompletion;
+  readonly log?: EvolutionLogger;
+}
+
+export function createSemanticDedupHost(
+  service: SemanticDedupService,
+  options?: CreateSemanticDedupHostOptions,
+): SemanticDedupHost {
   return {
     get db() { return service.db; },
     get deps() { return service.deps; },
     namespaceKey: service.namespaceKey,
+    ...(options?.signal === undefined ? {} : { signal: options.signal }),
     captureAuthority: service.captureAuthority?.bind(service),
     isCandidateInNamespace: noteId => (
       service.isNoteWritableInActiveScope
@@ -225,13 +246,17 @@ export function createSemanticDedupHost(service: SemanticDedupService): Semantic
       if (!writable) return null;
       return { note, content: getNoteContent(service.deps, service.db, noteId) };
     },
-    searchForPurpose: (query, topK, purpose) => service.searchForPurpose(query, topK, purpose),
+    searchForPurpose: (query, topK, purpose, signal) => (
+      signal === undefined
+        ? service.searchForPurpose(query, topK, purpose)
+        : service.searchForPurpose(query, topK, purpose, signal)
+    ),
     list: (folderPath, limit, offset) => service.list(folderPath, limit, offset),
     updateById: (noteId, title, content, source) => service.updateById(noteId, title, content, source),
     delete: (noteId, source) => service.delete(noteId, source),
     audit: entry => service.audit(entry),
-    completion: () => service.memoryDecisionCompletion(),
-    log: {
+    completion: options?.completion ?? (() => service.memoryDecisionCompletion()),
+    log: options?.log ?? {
       info: message => service.info(message),
       warn: message => service.warn(message),
       debug: message => service.debug(message),
@@ -287,6 +312,7 @@ function writePersistedSemanticDedupMs(host: SemanticDedupHost, ms: number): voi
 /** Rust `SemanticDedup::run_throttled`: a failed pass rolls the timer back so the next write retries. */
 export async function runSemanticDedupThrottled(host: SemanticDedupHost, frequency: AutoExtractFrequency,
   throttle: SemanticDedupThrottle): Promise<SemanticDedupReport | null> {
+  if (host.signal?.aborted) return null;
   const baseIntervalMs = host.getEvolutionTuning().semantic_dedup_interval_minutes * 60_000;
   const intervalMs = frequency === 'aggressive'
     ? Math.max(Math.trunc(baseIntervalMs / 3), DEDUP_INTERVAL_AGGRESSIVE_FLOOR_MS)
@@ -302,6 +328,10 @@ export async function runSemanticDedupThrottled(host: SemanticDedupHost, frequen
 
   try {
     const report = await runSemanticDedupPass(host);
+    if (host.signal?.aborted) {
+      if (throttle.lastSemanticDedupMs === nowMs) throttle.lastSemanticDedupMs = last;
+      return null;
+    }
     if (report.llm_calls > 0 && report.reviewed === 0) {
       if (throttle.lastSemanticDedupMs === nowMs) throttle.lastSemanticDedupMs = last;
       host.log.warn(`[SemanticDedup] Throttled pass had all LLM calls fail (llm_calls=${report.llm_calls}, reviewed=0); rolling back throttle`);
@@ -315,6 +345,7 @@ export async function runSemanticDedupThrottled(host: SemanticDedupHost, frequen
     return report;
   } catch (error) {
     if (throttle.lastSemanticDedupMs === nowMs) throttle.lastSemanticDedupMs = last;
+    if (host.signal?.aborted) return null;
     host.log.warn(`[SemanticDedup] Throttled pass failed (non-fatal): ${errorText(error)}`);
     return null;
   }
@@ -323,6 +354,7 @@ export async function runSemanticDedupThrottled(host: SemanticDedupHost, frequen
 /** Rust `SemanticDedup::run_dedup_pass`. */
 export async function runSemanticDedupPass(host: SemanticDedupHost): Promise<SemanticDedupReport> {
   const report: SemanticDedupReport = { reviewed: 0, merged: 0, llm_calls: 0 };
+  if (host.signal?.aborted) return report;
   if (host.getConfig().privacyMode) {
     host.log.debug('[SemanticDedup] Privacy mode enabled, skipping pass');
     return report;
@@ -350,11 +382,13 @@ export async function runSemanticDedupPass(host: SemanticDedupHost): Promise<Sem
 
   let consecutiveLlmFailures = 0;
   for (const noteId of candidates) {
+    if (host.signal?.aborted) break;
     if (report.llm_calls >= llmBudget) {
       host.log.debug('[SemanticDedup] LLM call budget exhausted, ending round');
       break;
     }
     const [outcome, llmCalled] = await processCandidate(host, noteId, minScore);
+    if (host.signal?.aborted) break;
     if (llmCalled) report.llm_calls += 1;
     if (outcome === 'merged') {
       report.reviewed += 1;
@@ -378,18 +412,43 @@ const TIMED_OUT = Symbol('timed out');
 
 /** `tokio::time::timeout(60s, call)`: on expiry the request is aborted, as dropping the future does. */
 async function callWithTimeout(host: SemanticDedupHost, prompt: string): Promise<{ assistant_message: string } | typeof TIMED_OUT> {
+  if (host.signal?.aborted) {
+    const err = new Error('Semantic dedup aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
   const controller = new AbortController();
+  const effectiveSignal = host.signal === undefined
+    ? controller.signal
+    : AbortSignal.any([host.signal, controller.signal]);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<typeof TIMED_OUT>(resolve => {
-    timer = setTimeout(() => resolve(TIMED_OUT), LLM_CALL_TIMEOUT_SECS * 1000);
-  });
+  let onAbort: (() => void) | undefined;
   try {
-    const call = host.completion().callMemoryDecisionRawPrompt(prompt, controller.signal);
-    const result = await Promise.race([call, deadline]);
+    const call = host.completion().callMemoryDecisionRawPrompt(prompt, effectiveSignal);
+    const deadline = new Promise<typeof TIMED_OUT>(resolve => {
+      timer = setTimeout(() => resolve(TIMED_OUT), LLM_CALL_TIMEOUT_SECS * 1000);
+    });
+    const contenders: Array<Promise<{ assistant_message: string } | typeof TIMED_OUT>> = [call, deadline];
+    if (host.signal !== undefined) {
+      contenders.push(new Promise<never>((_resolve, reject) => {
+        const fail = () => {
+          const err = new Error('Semantic dedup aborted');
+          err.name = 'AbortError';
+          reject(err);
+        };
+        if (host.signal!.aborted) fail();
+        else {
+          onAbort = fail;
+          host.signal!.addEventListener('abort', fail, { once: true });
+        }
+      }));
+    }
+    const result = await Promise.race(contenders);
     if (result === TIMED_OUT) controller.abort();
     return result;
   } finally {
     clearTimeout(timer);
+    if (onAbort !== undefined) host.signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -412,13 +471,16 @@ function stillCurrent(host: SemanticDedupHost, id: string, stamp: string): boole
 /** Rust `SemanticDedup::process_candidate`: `[outcome, whether an LLM call was spent]`. */
 export async function processCandidate(host: SemanticDedupHost, noteId: string,
   minScore: number): Promise<[CandidateOutcome, boolean]> {
+  if (host.signal?.aborted) return ['skipped', false];
   let read: { note: VfsNote; content: string } | null;
   try {
     read = host.read(noteId);
   } catch (error) {
+    if (host.signal?.aborted) return ['skipped', false];
     host.log.warn(`[SemanticDedup] Failed to read candidate ${noteId}: ${errorText(error)}`);
     return ['skipped', false];
   }
+  if (host.signal?.aborted) return ['skipped', false];
   if (read === null || host.getConfig().privacyMode) return ['skipped', false];
   const { note, content } = read;
   if (note.title.startsWith('__')) return ['skipped', false];
@@ -431,20 +493,26 @@ export async function processCandidate(host: SemanticDedupHost, noteId: string,
 
   let similar: MemorySearchResult[];
   try {
-    similar = await host.searchForPurpose(content, 5, 'internal_dedup');
+    similar = host.signal === undefined
+      ? await host.searchForPurpose(content, 5, 'internal_dedup')
+      : await host.searchForPurpose(content, 5, 'internal_dedup', host.signal);
+    if (host.signal?.aborted) return ['skipped', false];
     if (!stillCurrent(host, note.id, firstStamp)) return ['skipped', false];
   } catch (error) {
+    if (host.signal?.aborted) return ['skipped', false];
     host.log.warn(`[SemanticDedup] Similar search failed for ${note.id}: ${errorText(error)}`);
     return ['skipped', false];
   }
 
   let pair: { note: VfsNote; content: string } | null = null;
   for (const hit of similar) {
+    if (host.signal?.aborted) return ['skipped', false];
     if (hit.noteId === note.id || hit.score < minScore) continue;
     let other: { note: VfsNote; content: string } | null;
     try {
       other = host.read(hit.noteId);
     } catch (error) {
+      if (host.signal?.aborted) return ['skipped', false];
       host.log.warn(`[SemanticDedup] Failed to read similar note ${hit.noteId}: ${errorText(error)}`);
       continue;
     }
@@ -454,6 +522,7 @@ export async function processCandidate(host: SemanticDedupHost, noteId: string,
     pair = other;
     break;
   }
+  if (host.signal?.aborted) return ['skipped', false];
   if (pair === null) {
     removeReviewTag(host, note.id);
     return ['kept', false];
@@ -466,15 +535,18 @@ export async function processCandidate(host: SemanticDedupHost, noteId: string,
   let response: string;
   try {
     const output = await callWithTimeout(host, prompt);
+    if (host.signal?.aborted) return ['skipped', true];
     if (output === TIMED_OUT) {
       host.log.warn(`[SemanticDedup] LLM call timed out (${LLM_CALL_TIMEOUT_SECS}s) for ${note.id}`);
       return ['llm_failed', true];
     }
     response = output.assistant_message;
   } catch (error) {
+    if (host.signal?.aborted) return ['skipped', true];
     host.log.warn(`[SemanticDedup] LLM call failed for ${note.id}: ${errorText(error)}`);
     return ['llm_failed', true];
   }
+  if (host.signal?.aborted) return ['skipped', true];
   const decision = parseDedupResponse(response);
   if (decision === null) {
     host.log.warn(`[SemanticDedup] Failed to parse LLM response for ${note.id}`);
@@ -482,11 +554,14 @@ export async function processCandidate(host: SemanticDedupHost, noteId: string,
   }
 
   try {
+    if (host.signal?.aborted) return ['skipped', true];
     if (!stillCurrent(host, note.id, firstStamp) || !stillCurrent(host, other.id, otherStamp)) return ['skipped', true];
   } catch (error) {
+    if (host.signal?.aborted) return ['skipped', true];
     host.log.warn(`[SemanticDedup] Failed to re-read merge pair: ${errorText(error)}`);
     return ['skipped', true];
   }
+  if (host.signal?.aborted) return ['skipped', true];
   const merge = validateMergeDecision(decision, note, other, maxChars);
   if (merge === null) {
     removeReviewTag(host, note.id);
@@ -502,19 +577,23 @@ export async function processCandidate(host: SemanticDedupHost, noteId: string,
     || (loser.tags.includes(TAG_IMPORTANT) && !loser.tags.includes(TAG_AUTO_IMPORTANT));
   const mergedAutoImportant = mergedImportant && !explicitImportant;
 
+  if (host.signal?.aborted) return ['skipped', true];
   try {
     host.updateById(keeper.id, null, mergedContent, 'semantic_dedup');
   } catch (error) {
+    if (host.signal?.aborted) return ['skipped', true];
     host.log.warn(`[SemanticDedup] Failed to update keeper ${keeper.id} with merged content: ${errorText(error)}`);
     return ['skipped', true];
   }
   try {
     await host.delete(loser.id, 'semantic_dedup');
   } catch (error) {
+    if (host.signal?.aborted) return ['skipped', true];
     host.log.warn(`[SemanticDedup] Merged content written but failed to delete duplicate ${loser.id}: ${errorText(error)}`);
     logMergeAudit(host, keeper, loser, mergedContent, false, errorText(error));
     return ['skipped', true];
   }
+  if (host.signal?.aborted) return ['skipped', true];
 
   mergeKeeperTags(host, keeper.id, mergedHits, mergedUsed, mergedImportant, mergedAutoImportant);
   logMergeAudit(host, keeper, loser, mergedContent, true, null);

@@ -286,11 +286,12 @@ describe('Rust service.rs:3416 delete_with_source index cleanup (D1-L17-M02/M03)
     const before = counts(fx.db, target.resourceId, 'rollback-row');
     let deletion: Promise<void> | undefined;
     connect.mockClear();
-    expect(() => fx.db.transaction(tx => svc.withDbOverride(tx as unknown as DatabaseHandle, () => {
-      deletion = svc.delete(target.noteId);
+    expect(() => fx.db.transaction(tx => {
+      const txSvc = svc.withTransaction(tx);
+      deletion = txSvc.delete(target.noteId);
       expect(counts(fx.db, target.resourceId, 'rollback-row').queued).toBeDefined();
       throw new Error('outer rollback');
-    }))).toThrow('outer rollback');
+    })).toThrow('outer rollback');
     await deletion;
     expect(connect).not.toHaveBeenCalled();
     expect(counts(fx.db, target.resourceId, 'rollback-row')).toEqual(before);

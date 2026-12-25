@@ -594,21 +594,10 @@ export interface CriticLogger {
   warn(message: string): void;
 }
 
-/** 默认日志端口：插件入口通过 {@link configureCriticLogger} 注入 `ctx.logger`。 */
-let configuredCriticLogger: CriticLogger = { info() {}, warn() {} };
-
-/** 插件入口在加载时调用：把 critic 的 `tracing` 日志接到宿主日志。 */
-export function configureCriticLogger(logger: CriticLogger): void {
-  configuredCriticLogger = logger;
-}
-
+/** 默认无操作日志端口；生产路径由调用方经 `CriticDeps.logger` 显式注入 `ctx.logger`。 */
 export const defaultCriticLogger: CriticLogger = {
-  info(message) {
-    configuredCriticLogger.info(message);
-  },
-  warn(message) {
-    configuredCriticLogger.warn(message);
-  },
+  info() {},
+  warn() {},
 };
 
 /** `AnkiLibraryScope`：库 CAS 写入的调用方作用域（Rust 侧只有 `agent()`）。 */

@@ -8,7 +8,7 @@
  */
 import { CommandError, definePlugin } from '../../../host/kernel/api.ts';
 import { pluginEventName } from '../../../host/kernel/plugin-id.ts';
-import type { DatabaseHandle } from '../../../host/platform/storage/api.ts';
+import type { DatabaseHandle, SqlExecutor } from '../../../host/platform/storage/api.ts';
 import { TODAY_EVENT, type StudyDay } from './day.ts';
 
 const ID = 'example.study-goal';
@@ -40,10 +40,20 @@ function checkDate(date: unknown): string {
   return date;
 }
 
+function schemaVersion(db: SqlExecutor): number {
+  const version = Number(db.pluck('PRAGMA user_version'));
+  if (version !== 0 && version !== SCHEMA_VERSION) {
+    throw invalid(`Unsupported study-goal database version ${version}. Update the plugin before writing.`);
+  }
+  return version;
+}
+
 function migrate(db: DatabaseHandle): void {
-  if (db.pluck<number>('PRAGMA user_version') === SCHEMA_VERSION) return;
-  db.exec(`CREATE TABLE IF NOT EXISTS study_minutes (date TEXT PRIMARY KEY, minutes INTEGER NOT NULL CHECK (minutes > 0));
-    PRAGMA user_version = ${SCHEMA_VERSION};`);
+  db.transaction(tx => {
+    if (schemaVersion(tx) === SCHEMA_VERSION) return;
+    tx.exec(`CREATE TABLE IF NOT EXISTS study_minutes (date TEXT PRIMARY KEY, minutes INTEGER NOT NULL CHECK (minutes > 0));
+      PRAGMA user_version = ${SCHEMA_VERSION};`);
+  }, { behavior: 'immediate' });
 }
 
 export default definePlugin({
@@ -69,6 +79,7 @@ export default definePlugin({
         if (!Number.isInteger(minutes) || minutes <= 0) throw invalid(`minutes must be a positive integer, got ${JSON.stringify(minutes)}`);
         // 异步代码写库用 write（等写者槽 + BEGIN IMMEDIATE）；回调同步执行，抛错即回滚并原样抛出。
         const total = await db.write((tx) => {
+          if (schemaVersion(tx) !== SCHEMA_VERSION) throw invalid('Study-goal database must be initialized before writing.');
           const next = (tx.pluck<number>('SELECT minutes FROM study_minutes WHERE date = ?', [key]) ?? 0) + minutes;
           if (next > MAX_MINUTES_PER_DAY) throw invalid(`${key} would exceed ${MAX_MINUTES_PER_DAY} minutes`);
           tx.run('INSERT INTO study_minutes (date, minutes) VALUES (?, ?) ON CONFLICT (date) DO UPDATE SET minutes = excluded.minutes', [key, next]);
@@ -81,6 +92,7 @@ export default definePlugin({
       },
       day(date) {
         const key = checkDate(date);
+        schemaVersion(db);
         return { date: key, minutes: minutesOn(key) };
       },
     });

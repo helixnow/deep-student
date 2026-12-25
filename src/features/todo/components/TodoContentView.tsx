@@ -16,6 +16,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { useTranslation } from 'react-i18next';
 import { CheckCircle, DotsThree, ListChecks, MagnifyingGlass, Plus } from '@phosphor-icons/react';
 import { APP_EVENTS, addAppEventListener } from '@/events';
+import { onLearningSync } from '@/events/learningSync';
 import { cn } from '@/utils/cn';
 import { ShellViewSwitch } from '@/components/ui/ShellViewSwitch';
 import { useBreakpoint } from '@/hooks/useBreakpoint';
@@ -201,12 +202,13 @@ export const TodoContentView: React.FC<TodoContentViewProps> = ({
   useEffect(() => {
     reloadGuardRef.current = { cancelled: false };
     const signal = reloadGuardRef.current;
-    const unlisten = registerDomainListener('todo://changed', () => {
-      scheduleTodoReload(signal);
-    });
+    const reload = () => scheduleTodoReload(signal);
+    const unlisten = registerDomainListener('todo://changed', reload);
+    const stopSync = onLearningSync(reload);
     return () => {
       signal.cancelled = true;
       unlisten();
+      stopSync();
     };
   }, []);
 

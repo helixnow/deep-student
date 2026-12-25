@@ -69,11 +69,6 @@ const SESSION_COLUMNS = 'id, mode, title, description, summary_hash, persist_sta
 const MESSAGE_COLUMNS = 'id, session_id, role, block_ids_json, timestamp, persistent_stable_id, parent_id, supersedes, meta_json, attachments_json, active_variant_id, variants_json, shared_context_json';
 const QUALIFIED_BLOCK_COLUMNS = 'b.id, b.message_id, b.block_type, b.status, b.block_index, b.content, b.tool_name, b.tool_input_json, b.tool_output_json, b.citations_json, b.error, b.started_at, b.ended_at, b.first_chunk_at';
 
-/** Rust `ChatV2Repo::append_visible_session_filter`（repo.rs:220–228）。 */
-const VISIBLE_SESSION_FILTER = ` AND COALESCE(json_extract(metadata_json, '$.chatV2Draft.hidden'), 0) != 1
-  AND json_extract(metadata_json, '$.superagent') IS NULL
-  AND COALESCE(json_extract(metadata_json, '$.super_agent.hidden'), 0) != 1`;
-
 let sessionToolsWarn: (message: string) => void = () => {};
 
 /** 装配层注入 `ctx.logger.warn`（对应 Rust 仓储的 `log::warn!`）。 */
@@ -118,19 +113,13 @@ function normalizeTimestamp(value: string | null): string {
   return chronoRfc3339(parsed.epochNanos);
 }
 
-function parseJson(value: string | null): unknown {
-  if (value === null) return undefined;
-  try { return JSON.parse(value) as unknown; } catch { return undefined; }
-}
-
-function parseJsonField(value: string | null, field: string, messageId: string): unknown {
-  if (value === null) return undefined;
+/** Keep parse errors local to the record. Engine error messages may include user content. */
+export function parseStoredJson(raw: string | null, field: string, id: string): unknown {
+  if (raw === null) return undefined;
   try {
-    return JSON.parse(value) as unknown;
-  } catch (error) {
-    sessionToolsWarn(
-      `[ChatV2Repo] Failed to parse ${field} for message ${messageId}: ${String(error)}`,
-    );
+    return JSON.parse(raw) as unknown;
+  } catch {
+    sessionToolsWarn(`Skipping invalid JSON in ${field} (id=${id})`);
     return undefined;
   }
 }
@@ -145,11 +134,15 @@ function optionalText(row: Row, column: string): string | null {
 }
 
 function stringArray(value: string | null, messageId: string): string[] {
-  const parsed = parseJsonField(value, 'block_ids_json', messageId);
+  const parsed = parseStoredJson(value, 'block_ids_json', messageId);
   return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : [];
 }
 
 export function rowToSession(row: Row): ChatSessionRecord {
+  return sessionRecord(row, parseStoredJson(optionalText(row, 'metadata_json'), 'metadata_json', requiredText(row, 'id')));
+}
+
+function sessionRecord(row: Row, metadata: unknown): ChatSessionRecord {
   const persist = requiredText(row, 'persist_status');
   return {
     id: requiredText(row, 'id'),
@@ -160,7 +153,7 @@ export function rowToSession(row: Row): ChatSessionRecord {
     persistStatus: persist === 'archived' || persist === 'deleted' ? persist : 'active',
     createdAt: normalizeTimestamp(requiredText(row, 'created_at')),
     updatedAt: normalizeTimestamp(requiredText(row, 'updated_at')),
-    metadata: parseJson(optionalText(row, 'metadata_json')),
+    metadata,
     groupId: optionalText(row, 'group_id'),
     tagsHash: optionalText(row, 'tags_hash'),
     titleLocked: (num(row.title_locked) ?? 0) !== 0,
@@ -178,26 +171,27 @@ export function rowToMessage(row: Row): ChatMessageRecord {
     persistentStableId: optionalText(row, 'persistent_stable_id'),
     parentId: optionalText(row, 'parent_id'),
     supersedes: optionalText(row, 'supersedes'),
-    meta: parseJsonField(optionalText(row, 'meta_json'), 'meta_json', id),
-    attachments: parseJsonField(optionalText(row, 'attachments_json'), 'attachments_json', id),
+    meta: parseStoredJson(optionalText(row, 'meta_json'), 'meta_json', id),
+    attachments: parseStoredJson(optionalText(row, 'attachments_json'), 'attachments_json', id),
     activeVariantId: optionalText(row, 'active_variant_id'),
-    variants: parseJsonField(optionalText(row, 'variants_json'), 'variants_json', id),
-    sharedContext: parseJsonField(optionalText(row, 'shared_context_json'), 'shared_context_json', id),
+    variants: parseStoredJson(optionalText(row, 'variants_json'), 'variants_json', id),
+    sharedContext: parseStoredJson(optionalText(row, 'shared_context_json'), 'shared_context_json', id),
   };
 }
 
 export function rowToBlock(row: Row): ChatBlockRecord {
+  const id = requiredText(row, 'id');
   return {
-    id: requiredText(row, 'id'),
+    id,
     messageId: requiredText(row, 'message_id'),
     blockType: requiredText(row, 'block_type'),
     status: requiredText(row, 'status'),
     blockIndex: requiredInteger(row, 'block_index'),
     content: optionalText(row, 'content'),
     toolName: optionalText(row, 'tool_name'),
-    toolInput: parseJson(optionalText(row, 'tool_input_json')),
-    toolOutput: parseJson(optionalText(row, 'tool_output_json')),
-    citations: parseJson(optionalText(row, 'citations_json')),
+    toolInput: parseStoredJson(optionalText(row, 'tool_input_json'), 'tool_input_json', id),
+    toolOutput: parseStoredJson(optionalText(row, 'tool_output_json'), 'tool_output_json', id),
+    citations: parseStoredJson(optionalText(row, 'citations_json'), 'citations_json', id),
     error: optionalText(row, 'error'),
     startedAt: num(row.started_at),
     endedAt: num(row.ended_at),
@@ -206,7 +200,7 @@ export function rowToBlock(row: Row): ChatBlockRecord {
 }
 
 function filters(status: string | null, groupId: string | null): { sql: string; params: SqlValue[] } {
-  let sql = VISIBLE_SESSION_FILTER;
+  let sql = '';
   const params: SqlValue[] = [];
   if (status !== null) { sql += ' AND persist_status = ?'; params.push(status); }
   if (groupId !== null) {
@@ -217,25 +211,50 @@ function filters(status: string | null, groupId: string | null): { sql: string; 
   return { sql, params };
 }
 
-/** repo.rs:583–637。 */
+function visible(metadata: unknown): boolean {
+  // JSON true and the number 1 both hid a session. The string "1" did not.
+  const hidden = (value: unknown) => value === true || value === 1;
+  const flags = metadata as {
+    chatV2Draft?: { hidden?: unknown }; superagent?: unknown; super_agent?: { hidden?: unknown };
+  } | null;
+  return !hidden(flags?.chatV2Draft?.hidden) && flags?.superagent == null && !hidden(flags?.super_agent?.hidden);
+}
+
+function* visibleSessions(db: SqlExecutor, status: string | null, groupId: string | null, countOnly: boolean) {
+  const { sql, params } = filters(status, groupId);
+  const scope = `FROM chat_v2_sessions WHERE mode != 'agent' ${sql}`;
+  const keys = db.all<{ id: string }>(`SELECT id ${scope}
+    ${countOnly ? '' : 'ORDER BY updated_at DESC'}`, params);
+  const columns = countOnly ? 'metadata_json' : SESSION_COLUMNS;
+  for (const { id } of keys) {
+    const row = db.get<Row>(`SELECT ${columns} ${scope} AND id = ?`, [...params, id]);
+    if (!row) continue;
+    const raw = row.metadata_json;
+    const metadata = parseStoredJson(text(raw), 'chat_v2_sessions.metadata_json', id);
+    if (raw != null && metadata === undefined) continue;
+    if (visible(metadata)) yield { row, metadata };
+  }
+}
+
 export function listSessions(
   db: SqlExecutor, status: string | null, groupId: string | null, limit: number, offset: number,
 ): ChatSessionRecord[] {
-  const { sql, params } = filters(status, groupId);
-  const rows = db.all<Row>(`SELECT ${SESSION_COLUMNS} FROM chat_v2_sessions
-    WHERE mode != 'agent' ${sql} ORDER BY updated_at DESC LIMIT ? OFFSET ?`, [...params, limit, offset]);
-  return rows.flatMap((row) => {
-    try { return [rowToSession(row)]; } catch (error) {
+  const sessions: ChatSessionRecord[] = [];
+  if (limit === 0) return sessions;
+  for (const { row, metadata } of visibleSessions(db, status, groupId, false)) {
+    if (offset > 0) { offset--; continue; }
+    try { sessions.push(sessionRecord(row, metadata)); } catch (error) {
       sessionToolsWarn(`[ChatV2Repo] Skipping malformed row: ${String(error)}`);
-      return [];
     }
-  });
+    if (--limit === 0) break;
+  }
+  return sessions;
 }
 
-/** repo.rs:646–675。 */
 export function countSessions(db: SqlExecutor, status: string | null, groupId: string | null): number {
-  const { sql, params } = filters(status, groupId);
-  return Number(db.pluck<number>(`SELECT COUNT(*) FROM chat_v2_sessions WHERE mode != 'agent' ${sql}`, params) ?? 0);
+  let count = 0;
+  for (const _ of visibleSessions(db, status, groupId, true)) count++;
+  return count;
 }
 
 /** repo.rs:397–414。 */
@@ -244,61 +263,51 @@ export function getSessionById(db: SqlExecutor, sessionId: string): ChatSessionR
   return row === undefined ? null : rowToSession(row);
 }
 
-function messagesFromRows(rows: Row[]): ChatMessageRecord[] {
-  return rows.flatMap((row) => {
-    try { return [rowToMessage(row)]; } catch (error) {
+/** Sort only keys so SQLite never has to buffer a page of message or tool payloads. */
+function readById<T>(db: SqlExecutor, sessionId: string, keys: { id: string }[], query: string, decode: (row: Row) => T): T[] {
+  const records: T[] = [];
+  for (const { id } of keys) {
+    const row = db.get<Row>(query, [id, sessionId]);
+    if (!row) continue;
+    try { records.push(decode(row)); } catch (error) {
       sessionToolsWarn(`[ChatV2Repo] Skipping malformed row: ${String(error)}`);
-      return [];
     }
-  });
+  }
+  return records;
 }
 
-function blocksFromRows(rows: Row[]): ChatBlockRecord[] {
-  return rows.flatMap((row) => {
-    try { return [rowToBlock(row)]; } catch (error) {
-      sessionToolsWarn(`[ChatV2Repo] Skipping malformed block row: ${String(error)}`);
-      return [];
-    }
-  });
-}
+const MESSAGE_BY_ID = `SELECT ${MESSAGE_COLUMNS} FROM chat_v2_messages WHERE id = ?1 AND session_id = ?2`;
+const BLOCK_BY_ID = `SELECT ${QUALIFIED_BLOCK_COLUMNS} FROM chat_v2_blocks b
+  JOIN chat_v2_messages m ON m.id = b.message_id WHERE b.id = ?1 AND m.session_id = ?2`;
 
-/** repo.rs:1387–1411。 */
 export function getMessages(db: SqlExecutor, sessionId: string): ChatMessageRecord[] {
-  return messagesFromRows(db.all<Row>(`SELECT ${MESSAGE_COLUMNS} FROM chat_v2_messages
-    WHERE session_id = ?1 ORDER BY timestamp ASC, rowid ASC`, [sessionId]));
+  return readById(db, sessionId, db.all<{ id: string }>(`SELECT id FROM chat_v2_messages
+    WHERE session_id = ?1 ORDER BY timestamp ASC, rowid ASC`, [sessionId]), MESSAGE_BY_ID, rowToMessage);
 }
 
-/** repo.rs:2374–2401。 */
 export function getBlocks(db: SqlExecutor, sessionId: string): ChatBlockRecord[] {
-  return blocksFromRows(db.all<Row>(`SELECT ${QUALIFIED_BLOCK_COLUMNS}
-    FROM chat_v2_blocks b
+  return readById(db, sessionId, db.all<{ id: string }>(`SELECT b.id FROM chat_v2_blocks b
     INNER JOIN chat_v2_messages m ON b.message_id = m.id
     WHERE m.session_id = ?1
-    ORDER BY m.timestamp ASC, COALESCE(b.first_chunk_at, b.started_at) ASC, b.block_index ASC`, [sessionId]));
+    ORDER BY m.timestamp ASC, COALESCE(b.first_chunk_at, b.started_at) ASC, b.block_index ASC`, [sessionId]),
+  BLOCK_BY_ID, rowToBlock);
 }
 
-/** repo.rs:1477–1577：分页消息 + 该页消息的块（窗口 SQL 与 Rust 完全一致）。 */
 export function loadMessagesPage(
   db: SqlExecutor, sessionId: string, page: number, pageSize: number, roleFilter: string | null,
 ): { messages: ChatMessageRecord[]; blocks: ChatBlockRecord[]; total: number } {
   const offset = (Math.max(1, page) - 1) * pageSize;
   const total = Number(db.pluck<number>(`SELECT COUNT(*) FROM chat_v2_messages
     WHERE session_id = ?1 AND (?2 IS NULL OR role = ?2)`, [sessionId, roleFilter]) ?? 0);
-  const messages = messagesFromRows(db.all<Row>(`SELECT ${MESSAGE_COLUMNS} FROM chat_v2_messages
+  const params = [sessionId, roleFilter, pageSize, offset];
+  const pageSql = `SELECT id, timestamp, rowid AS message_rowid FROM chat_v2_messages
     WHERE session_id = ?1 AND (?2 IS NULL OR role = ?2)
-    ORDER BY timestamp ASC, rowid ASC LIMIT ?3 OFFSET ?4`,
-  [sessionId, roleFilter, pageSize, offset]));
-  const blocks = blocksFromRows(db.all<Row>(`SELECT ${QUALIFIED_BLOCK_COLUMNS}
-    FROM chat_v2_blocks b
-    INNER JOIN (
-      SELECT id, timestamp, rowid AS message_rowid
-      FROM chat_v2_messages
-      WHERE session_id = ?1 AND (?2 IS NULL OR role = ?2)
-      ORDER BY timestamp ASC, rowid ASC
-      LIMIT ?3 OFFSET ?4
-    ) page_messages ON b.message_id = page_messages.id
-    ORDER BY page_messages.timestamp ASC, page_messages.message_rowid ASC, b.block_index ASC`,
-  [sessionId, roleFilter, pageSize, offset]));
+    ORDER BY timestamp ASC, rowid ASC LIMIT ?3 OFFSET ?4`;
+  const messages = readById(db, sessionId, db.all<{ id: string }>(pageSql, params), MESSAGE_BY_ID, rowToMessage);
+  const blocks = readById(db, sessionId, db.all<{ id: string }>(`SELECT b.id FROM chat_v2_blocks b
+    INNER JOIN (${pageSql}) page_messages ON b.message_id = page_messages.id
+    ORDER BY page_messages.timestamp ASC, page_messages.message_rowid ASC, b.block_index ASC`, params),
+  BLOCK_BY_ID, rowToBlock);
   return { messages, blocks, total };
 }
 

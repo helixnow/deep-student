@@ -817,23 +817,13 @@ export function applyDownloadedChangesWithConflictGuard(
           const rawWinnerData = remapped.table_name === 'notes'
             ? enrichNoteSnapshotWithBody(tx, outcome.winner_data, writerResources, outcome.winner === 'Cloud')
             : outcome.winner_data;
-          saveConflictRecord(tx, {
-            table_name: remapped.table_name,
-            record_id: remapped.record_id,
-            side: outcome.loser,
-            data: rawLoserData,
-            winning_device_id: winningDevice,
-            losing_device_id: losingDevice,
-          });
-          saveConflictRecord(tx, {
-            table_name: remapped.table_name,
-            record_id: remapped.record_id,
-            side: outcome.winner,
-            data: rawWinnerData,
-            winning_device_id: winningDevice,
-            losing_device_id: losingDevice,
-          });
 
+          const autoResolveCloudOverwrite = outcome.winner === 'Cloud'
+            && options.policy === 'KeepCloud'
+            && options.deferConflictingOverwrite === false
+            && !options.offlineImport;
+
+          let appliedCloudConflict = false;
           if (outcome.winner === 'Cloud' && options.deferConflictingOverwrite) {
             conflictResult.rejected += 1;
             applyResult.skipped_count += 1;
@@ -844,6 +834,7 @@ export function applyDownloadedChangesWithConflictGuard(
             const applied = applySingleChange(tx, cloudChange, idColumn, true, true, batchContext);
             if (applied) split?.finish();
             if (applied) {
+              appliedCloudConflict = true;
               applyResult.success_count += 1;
               applyResult.applied_keys.add(keyOf(cloudChange.table_name, cloudChange.record_id));
               conflictResult.applied += 1;
@@ -861,6 +852,36 @@ export function applyDownloadedChangesWithConflictGuard(
             if (options.deferConflictingOverwrite) {
               defer(remapped);
             }
+          }
+
+          // When live sync explicitly adopts cloud via UseCloud and applies the
+          // overwrite, record both snapshots as resolved so subsequent local edits
+          // to the adopted record are not held behind a stale conflict row.
+          const resolvedFields = autoResolveCloudOverwrite && appliedCloudConflict
+            ? { resolved_at: new Date().toISOString(), resolution: 'use_cloud' }
+            : {};
+          saveConflictRecord(tx, {
+            table_name: remapped.table_name,
+            record_id: remapped.record_id,
+            side: outcome.loser,
+            data: rawLoserData,
+            winning_device_id: winningDevice,
+            losing_device_id: losingDevice,
+            ...resolvedFields,
+          });
+          saveConflictRecord(tx, {
+            table_name: remapped.table_name,
+            record_id: remapped.record_id,
+            side: outcome.winner,
+            data: rawWinnerData,
+            winning_device_id: winningDevice,
+            losing_device_id: losingDevice,
+            ...resolvedFields,
+          });
+
+          if (restored && autoResolveCloudOverwrite && appliedCloudConflict && !isIncompleteUpsert(remapped)
+              && !hasUnresolvedConflictForRecord(tx, remapped.table_name, remapped.record_id)) {
+            forgetRestoredKey(tx, remapped.table_name, remapped.record_id);
           }
         }
 

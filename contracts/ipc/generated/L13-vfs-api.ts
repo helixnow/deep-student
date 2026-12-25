@@ -762,6 +762,7 @@ export type TodoItemWithChildStats = {
   dueDate?: string | null;
   dueTime?: string | null;
   reminder?: string | null;
+  reminderOffsetMinutes?: number | null;
   tagsJson: string;
   sortOrder: number;
   parentId?: string | null;
@@ -1318,6 +1319,7 @@ export type VfsTodoItem = {
   dueDate?: string | null;
   dueTime?: string | null;
   reminder?: string | null;
+  reminderOffsetMinutes?: number | null;
   tagsJson: string;
   sortOrder: number;
   parentId?: string | null;

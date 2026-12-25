@@ -128,23 +128,31 @@ describe('encrypted device pairing', () => {
 });
 
 describe('portable asset and preference classification', () => {
-  it('maps canonical skill keys to .skills and plugin lock to the root, without allowing database paths', () => {
+  it('maps skills and legacy manifests but never maps remote keys onto device locks or databases', () => {
     expect(isSyncedAssetKey('app_data/skills/example/SKILL.md')).toBe(true);
     expect(assetLocalPath('/active', '/app', 'app_data/skills/example/SKILL.md')).toBe('/app/.skills/example/SKILL.md');
     expect(assetLocalPath('/active', '/app', 'app_data/plugins/demo/manifest.json')).toBe('/app/plugins/demo/manifest.json');
-    expect(assetLocalPath('/active', '/app', 'app_data/plugins/plugins-lock.json')).toBe('/app/plugins-lock.json');
+    expect(assetLocalPath('/active', '/app', 'app_data/plugins/plugins-lock.json')).toBeNull();
+    expect(assetLocalPath('/active', '/app', 'app_data/plugins/plugins.lock.json')).toBeNull();
     expect(assetLocalPath('/active', '/app', 'app_data/databases/vfs.db')).toBeNull();
     expect(assetLocalPath('/active', '/app', 'app_data/skills/../../settings')).toBeNull();
   });
   it('scans skill packages and plugins, respects opt-outs, excludes native binaries and local trust', async () => {
     const root = mkdtempSync(join(tmpdir(), 'sync-portable-'));
     try {
-      for (const file of ['.skills/demo/SKILL.md', '.skills/demo/package.json', 'plugins/demo/manifest.json', 'plugins/demo/index.js', 'plugins/demo/native.node', 'plugins/community-consent.json', 'plugins-lock.json']) {
+      for (const file of [
+        '.skills/demo/SKILL.md', '.skills/demo/package.json', 'plugins/demo/manifest.json', 'plugins/demo/index.js',
+        'plugins/demo/native.node', 'plugins/community-consent.json', 'plugins-lock.json', 'plugins/plugins.lock.json',
+        'plugins/example.reader/manifest.json', 'plugins/example.reader/index.js', 'plugins/orphan/index.js',
+        'plugins/demo/state.json', 'plugins/releases/manifest.json', 'plugins/demo/study.db-wal',
+      ]) {
         mkdirSync(join(root, file, '..'), { recursive: true }); writeFileSync(join(root, file), '{}');
       }
       const [files] = await scanAssets(root, root);
-      expect([...files.keys()]).toEqual(expect.arrayContaining(['app_data/skills/demo/SKILL.md', 'app_data/skills/demo/package.json', 'app_data/plugins/demo/index.js', 'app_data/plugins/plugins-lock.json']));
-      expect([...files.keys()].some(key => key.endsWith('.node') || key.includes('community-consent'))).toBe(false);
+      expect([...files.keys()].sort()).toEqual([
+        'app_data/plugins/demo/index.js', 'app_data/plugins/demo/manifest.json',
+        'app_data/skills/demo/SKILL.md', 'app_data/skills/demo/package.json',
+      ]);
       expect((await scanAssets(root, root, { includeSkills: false, includePlugins: false }))[0].size).toBe(0);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });

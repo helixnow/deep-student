@@ -316,7 +316,7 @@ export class MigrationCoordinator {
   /** `get_current_version`：history 最大版本；无表为 0。 */
   getCurrentVersion(conn: Connection): number {
     const exists = db(
-      () => conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')") === 1,
+      () => conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)") === 1,
     );
     if (!exists) return 0;
     const version = db(() => conn.pluck<number | null>('SELECT MAX(version) FROM refinery_schema_history'));
@@ -326,7 +326,7 @@ export class MigrationCoordinator {
   /** `get_migration_count`。 */
   private getMigrationCount(conn: Connection): number {
     const exists = db(
-      () => conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')") === 1,
+      () => conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)") === 1,
     );
     if (!exists) return 0;
     return db(() => conn.pluck<number>('SELECT COUNT(*) FROM refinery_schema_history') ?? 0);
@@ -378,7 +378,7 @@ export class MigrationCoordinator {
   private fixMalformedMigrationRecords(conn: Connection): void {
     let exists = false;
     try {
-      exists = conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')") === 1;
+      exists = conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)") === 1;
     } catch (error) {
       this.log('debug', 'fix_malformed_migration_records: history probe failed', { error: errorText(error) });
     }
@@ -443,7 +443,7 @@ export class MigrationCoordinator {
   private repairRefineryChecksums(conn: Connection, id: CoordinatedDatabaseName, runner: Runner): void {
     let exists = false;
     try {
-      exists = conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history')") === 1;
+      exists = conn.pluck<number>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refinery_schema_history' COLLATE NOCASE)") === 1;
     } catch (error) {
       this.log('debug', 'repair_refinery_checksums: history probe failed', { error: errorText(error) });
     }

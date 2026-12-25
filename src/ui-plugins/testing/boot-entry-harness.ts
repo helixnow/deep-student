@@ -16,6 +16,12 @@ export interface BootCase {
   production?: boolean;
   strict?: boolean;
   nativeMobile?: boolean;
+  webUi?: boolean;
+  timing?: {
+    maintenance: Promise<void>;
+    preflight: Promise<void>;
+    advance: () => Promise<unknown>;
+  };
   width?: number;
 }
 
@@ -37,6 +43,7 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
   };
   window.parent = window;
   const named = (name: string) => Object.assign(function () {}, { displayName: name });
+  const recoveryShell = named('ComponentRecoveryShell');
   const react = {
     createElement(type: any, props: any, ...children: any[]) { return { type, props, children }; },
     lazy, StrictMode: 'StrictMode', Suspense: 'Suspense',
@@ -55,6 +62,7 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
       type: typeof value.type === 'string' ? value.type : value.type?.displayName ?? value.type?.name,
       ...(value.props?.name ? { name: value.props.name } : {}),
       ...(value.props?.debugPreview ? { debugPreview: true } : {}),
+      ...(input.timing && value.type === recoveryShell ? { components: value.props?.components } : {}),
       ...(value.props?.className ? { className: value.props.className } : {}),
       children: value.children.map(tree),
     };
@@ -92,7 +100,12 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
       arrangeDemoDesktop: async () => { trace.push(['desktop.arrange']); },
     },
     './reactRoot': { getOrCreateReactRoot: () => root },
-    './utils/platform': { initPlatformClasses() {}, isNativeMobileShell: () => Boolean(input.nativeMobile) },
+    './utils/errorUtils': { getErrorMessage: (error: Error) => error.message },
+    './utils/platform': {
+      initPlatformClasses() {},
+      isNativeMobileShell: () => Boolean(input.nativeMobile),
+      isWebUiShell: () => Boolean(input.webUi),
+    },
     './features/workbench/core/materialTier': { getMaterialTier() {} },
     './utils/chatV2DomainEventBridge': { installChatV2DomainEventBridge() {} },
     './logging/errorReporter': { installGlobalErrorReporter: () => () => {}, reportFrontendError: async () => {}, serializeUnknown: (v: any) => v },
@@ -101,11 +114,26 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
     './debug-panel/debugMasterSwitch': { debugMasterSwitch: { isEnabled: () => false, addListener: () => () => {} }, debugLog: { warn() {} } },
     './mcp/mcpService': { McpService: { dispose() {} }, bootstrapMcpFromSettings: async () => { trace.push(['runtime.mcp']); } },
     './hooks/useAppInitialization': { initializeFontSetting: async () => { trace.push(['font']); }, installCrossTabSettingsSync: () => () => {} },
+    './features/data-recovery/ComponentRecoveryShell': { ComponentRecoveryShell: recoveryShell },
     './features/data-recovery/dataRecoveryApi': {
-      getStartupRecoveryStatus: async () => { trace.push(['preflight']); return status; },
+      getStartupRecoveryStatus: async () => {
+        trace.push(['preflight']);
+        if (input.timing) await input.timing.preflight;
+        return status;
+      },
     },
-    './api/dataGovernance': { getMaintenanceStatus: async () => { trace.push(['maintenance']); return { component_health: { components: health } }; } },
-    './stores/systemStatusStore': { useSystemStatusStore: { getState: () => ({ setComponentHealth() {} }) } },
+    './api/dataGovernance': {
+      getMaintenanceStatus: async () => {
+        trace.push(['maintenance']);
+        if (input.timing) await input.timing.maintenance;
+        return { component_health: { components: health } };
+      },
+    },
+    './stores/systemStatusStore': { useSystemStatusStore: { getState: () => ({
+      setComponentHealth(components: unknown[]) {
+        if (input.timing) trace.push(['health', components, Date.now()]);
+      },
+    }) } },
     './features/data-recovery/debugRecoveryScenarios': {
       getRecoveryDebugScenario: () => input.scenario?.startsWith('debug:') ? input.scenario.slice(6) : null,
       clearRecoveryDebugScenario() {},
@@ -146,7 +174,12 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
         '../features/plugin-manager/production': {},
       };
       vm.runInNewContext(bootstrap, { exports, require: (key: string) => dependencies[key] ?? {} });
-      return { createAppUiKernel: async () => { const kernel = await exports.createAppUiKernel(); onKernel?.(kernel); return kernel; } };
+      return { createAppUiKernel: async () => {
+        if (input.timing) trace.push(['kernel.start']);
+        const kernel = await exports.createAppUiKernel();
+        onKernel?.(kernel);
+        return kernel;
+      } };
     }
     if (/\/ui-kernel\/react$/.test(id)) return { UiKernelProvider: named('UiKernelProvider') };
     if (/\/ui-kernel\/community$/.test(id)) return { startCommunityUiPlugins: async () => async () => {} };
@@ -172,10 +205,12 @@ export async function observeBoot(input: BootCase, onKernel?: (kernel: UiKernel)
       removeItem: (k: string) => storage.delete(k),
     },
     URLSearchParams, console: { log() {}, warn() {}, error: (...args: any[]) => trace.push(['error', String(args[0])]) },
-    setTimeout: (fn: () => void) => { pendingTimers.push(fn); return pendingTimers.length; },
-    clearTimeout() {}, Date: input.scenario === 'preflight-error' ? class extends Date { static now() { return (this as any).clock = ((this as any).clock ?? 0) + 140000; } } : Date,
+    setTimeout: input.timing ? setTimeout : (fn: () => void) => { pendingTimers.push(fn); return pendingTimers.length; },
+    clearTimeout: input.timing ? clearTimeout : () => {},
+    Date: input.scenario === 'preflight-error' ? class extends Date { static now() { return (this as any).clock = ((this as any).clock ?? 0) + 140000; } } : Date,
   });
   vm.runInContext(compiled, context, { filename: entry });
+  await input.timing?.advance();
   for (let i = 0; i < 12; i++) await new Promise<void>((resolve) => setImmediate(resolve));
   return JSON.parse(JSON.stringify({ trace, demo: Boolean(window.__DS_DEMO_SHELL__) }));
 }

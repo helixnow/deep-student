@@ -539,6 +539,8 @@ describe('useQuestionBankSession', () => {
     mockInvoke.mockImplementation((command: string, payload?: {
       request?: { exam_id?: string; question_id?: string };
     }) => {
+      if (command === 'dstu_watch') return Promise.resolve('watch-1');
+      if (command === 'dstu_unwatch') return Promise.resolve(undefined);
       if (command === 'qbank_get_stats') return Promise.resolve(makeStats());
       if (command === 'qbank_list_questions') {
         const id = payload?.request?.exam_id === 'exam-old' ? 'q-old' : 'q-new';
@@ -624,6 +626,8 @@ describe('useQuestionBankSession', () => {
     mockInvoke.mockImplementation((command: string, payload?: {
       request?: { exam_id?: string };
     }) => {
+      if (command === 'dstu_watch') return Promise.resolve('watch-2');
+      if (command === 'dstu_unwatch') return Promise.resolve(undefined);
       if (command === 'qbank_get_stats') return Promise.resolve(makeStats());
       if (command === 'qbank_list_questions') {
         const id = payload?.request?.exam_id === 'exam-old' ? 'q-old' : 'q-new';

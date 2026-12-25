@@ -2,6 +2,8 @@ import {
   closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { assertNoUnconfirmedUploadInDatabase } from '../../../platform/storage/upload-receipts.ts';
+import { databasePath as registeredDatabasePath } from '../../../platform/storage/locations.ts';
 import { getAvailableDiskSpace } from '../../../platform/storage/backup-common.ts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { BackupJobStartResponse, DataGovernanceRestoreBackupCommandArgs } from '../../../../contracts/ipc/generated/L21-backup-governance.ts';
@@ -32,9 +34,10 @@ import {
   validateBackupId,
 } from './paths.ts';
 import { integrityCheck } from '../repository/backup-verify.ts';
+import { assertLocalManagedRestoreSafe, assertManagedRecoveryCopy, ManagedRestoreReviewRequired, type ManagedRestoreReview } from '../repository/managed-restore.ts';
 import { assertCloudRestoreTarget, localCloudBindingForRestore, type DeviceCloudBinding } from './cloud-config.ts';
 import { deviceSyncSettingsForRestore, isCloudCredentialFile } from './portable-settings.ts';
-import { sanitizeSnapshotSettings } from '../repository/backup-settings.ts';
+import { capturePluginRestoreState, type PluginRestoreState, sanitizeSnapshotSettings } from '../repository/backup-settings.ts';
 import { parseBackupConfig, serializeBackupConfig } from '../../../platform/settings/backup-config-core.ts';
 import {
   completeAuditLog, failAuditLog, newAuditLog, withAuditDetails,
@@ -244,6 +247,8 @@ export async function finalizeRestoreActivation(ctx: Context, activeDir: string)
   // A restart between the durable commit and marker removal only needs cleanup.
   if (lease.activation_committed) return finishActivation();
 
+  // Device rotation resets the receipt store. Recheck after the restart gap.
+  await assertRestoreUploadsConfirmed(ctx);
   const paths = pathsOf(ctx);
   if (paths === null) throw new Error('应用路径服务尚未初始化，无法提交恢复激活');
   const oldDeviceId = marker.old_device_id ?? await paths.deviceId();
@@ -289,7 +294,24 @@ async function initializeCandidateSlot(governance: Governance, inactiveDir: stri
 
 /** L20 `sync@1.resetSyncBaselineAfterRestore`（D7：跨库表写入归 L20，不硬 inject）。 */
 interface RestoreSyncPort {
+  assertNoUnconfirmedUpload(): Promise<void>;
   resetSyncBaselineAfterRestore(db: DatabaseHandle): [cleaned: number, touched: number];
+}
+
+async function assertRestoreUploadsConfirmed(ctx: Context): Promise<void> {
+  const sync = ctx.get('sync') as RestoreSyncPort | undefined;
+  if (sync) return sync.assertNoUnconfirmedUpload();
+
+  // Recovery may run without the sync plugin. Check every local identity, without
+  // provisioning a device ID or creating a sync database on a never-synced device.
+  const storage = ctx.storage;
+  const file = registeredDatabasePath(storage.locations, 'sync_state');
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isFile() || stat.size === 0) throw new Error('同步状态库异常，无法核实本机上传回执');
+  const reader = storage.openFile(file, { profile: { readonly: true }, mustExist: true, createParentDirs: false });
+  try { assertNoUnconfirmedUploadInDatabase(reader); }
+  finally { storage.close(reader); }
 }
 
 function resetBaselineViaSync(ctx: Context, db: DatabaseHandle): { truncated: number; reset: number } {
@@ -408,13 +430,14 @@ export class RestoreCommands {
 
   restoreBackup(args: DataGovernanceRestoreBackupCommandArgs): BackupJobStartResponse {
     const backupId = validateBackupId(args.backupId);
+    const review = this.backupCommands.restoreReviews.take(args.confirmedManagedReviewId, resolveBackupLocale(this.ctx));
     const job = this.jobs.createJob('import');
     this.governance.trySaveAuditLog(withAuditDetails(newAuditLog({
       type: 'Restore', backup_path: backupId,
     }, backupId), {
       job_id: job.job_id, restore_assets: args.restoreAssets ?? null,
     }), { createIfMissing: false });
-    void this.executeRestore(job, backupId, args.restoreAssets ?? null, args.cloudConfig)
+    void this.executeRestore(job, backupId, args.restoreAssets ?? null, args.cloudConfig, review)
       .catch(error => job.fail(`恢复失败: ${ioMessage(error)}`));
     const locale = resolveBackupLocale(this.ctx);
     return {
@@ -428,6 +451,7 @@ export class RestoreCommands {
     backupId: string,
     restoreAssets: boolean | null,
     cloudConfig: DataGovernanceRestoreBackupCommandArgs['cloudConfig'],
+    review: ManagedRestoreReview | undefined,
   ): Promise<void> {
     const start = performance.now();
     const locale = resolveBackupLocale(this.ctx);
@@ -561,7 +585,12 @@ export class RestoreCommands {
         return;
       }
 
+      // A safety snapshot cannot recover upload receipts in the device's sync_state.
+      // Hold the same operation lock as upload until cutover or failure.
+      await assertRestoreUploadsConfirmed(this.ctx);
       job.checkContinue();
+      const localDatabase = databasePath(this.ctx.storage.locations.activeDir, 'mistakes');
+      assertLocalManagedRestoreSafe(localDatabase, manifest, review, locale);
       try { dataSpace.clearSlotForRestore(inactiveSlot); }
       catch (error) {
         failJob(`清空恢复目标插槽 ${inactiveSlot} 失败，已中止恢复（避免脏插槽混入）: ${ioMessage(error)}`);
@@ -689,6 +718,14 @@ export class RestoreCommands {
       } catch (error) {
         this.ctx.logger('backup').warn(`无法读取本机备份配置，恢复后默认停用自动备份: ${ioMessage(error)}`);
       }
+      let localPluginState: PluginRestoreState | undefined;
+      try { localPluginState = capturePluginRestoreState(this.ctx.settings); }
+      catch {
+        this.ctx.logger('backup').warn('无法读取本机插件状态，恢复后将重置调度基线并停用 iLink 自启');
+      }
+      // Migrations, local preferences and sync reset change the archive bytes. Bind each
+      // closed candidate to the lease before taking the (potentially slow) safety snapshot.
+      const coreHashes: Record<string, string> = {};
       for (const dbIdText of databasesRestored) {
         const dbId = asDatabaseId(dbIdText);
         if (dbId === null) continue;
@@ -704,6 +741,7 @@ export class RestoreCommands {
             if (dbId === 'mistakes') {
               const hadCloudConfig = sanitizeSnapshotSettings(conn, {
                 portable: false, pausedBackupConfig, localCloudConfig: localCloud?.config ?? null, syncPreferences,
+                localPluginState,
               });
               if (!localCloud && hadCloudConfig) cloudSetupRequired = true;
             }
@@ -726,6 +764,8 @@ export class RestoreCommands {
         } finally {
           conn.close();
         }
+        job.checkContinue();
+        coreHashes[dbId] = await sha256FileAsync(dbPath, lstatSync(dbPath).size);
       }
 
       const auditStagingDir = join(inactiveDir, RESTORE_AUDIT_STAGING_DIR_NAME);
@@ -866,6 +906,19 @@ export class RestoreCommands {
             this.ctx.logger('backup').warn(`[data_governance] 活动槽数据库或附件不完整，已归档现存数据: backup_id=${preRestoreBackupId}`);
           }
         }
+        if (review) {
+          // Only the complete recovery point created for this job can cover the user's decision.
+          if (!preRestoreBackupId || !preRestoreRestorable) throw new ManagedRestoreReviewRequired(locale);
+          const copy = findBackup(root, preRestoreBackupId);
+          validateForSlotRestore(copy);
+          if (!(await verifyWithAssets(this.ctx, root, copy)).isValid) throw new ManagedRestoreReviewRequired(locale);
+          assertManagedRecoveryCopy(join(root, preRestoreBackupId, 'mistakes.db'), review, locale);
+        }
+        // A receipt may have appeared while the candidate and safety copy were built.
+        await assertRestoreUploadsConfirmed(this.ctx);
+        // A plugin may have written while the candidate was being prepared.
+        const selected = review ? findBackup(root, backupId) : manifest;
+        assertLocalManagedRestoreSafe(localDatabase, selected, review, locale);
         if (!this.jobs.beginCommit(job.job_id)) throw new Error('任务已被取消');
       } catch (error) {
         try { maintenance.release(); }
@@ -873,6 +926,10 @@ export class RestoreCommands {
         }
         cleanupPreCutoverArtifacts();
         if (job.isCancelled()) { cancelJob(formatBackupProgressMessage(locale, 'restore.cancelled')); return; }
+        if (error instanceof ManagedRestoreReviewRequired) {
+          failJob(error.message, { cutover_committed: false });
+          return;
+        }
         failJob(`创建恢复前安全快照失败，已中止恢复（当前数据未改动）: ${ioMessage(error)}`);
         return;
       }
@@ -885,7 +942,7 @@ export class RestoreCommands {
           manifest,
           backupSubdir,
           inactiveSlot,
-          () => dataSpace.markRestoreCutoverPending(inactiveSlot, backupId),
+          () => dataSpace.markRestoreCutoverPending(inactiveSlot, backupId, coreHashes),
           localCloud,
         );
       } catch (error) {

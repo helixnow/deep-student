@@ -200,3 +200,10 @@ it('test_create_manifest_defaults', () => {
   expect(manifest.sync_transaction_id).toMatch(/^[0-9a-f-]{36}$/u);
   expect(manifest.databases.chat_v2!.checksum).toBe('abc123');
 });
+
+it('accepts old VFS manifests on receipt-aware readers only', () => {
+  const manifest = (version: number) => createTestManifest('peer', [['vfs', version, 1, 'sum']]);
+  expect(detectConflicts(manifest(20261228), manifest(20261224)).needs_migration).toBe(false);
+  expect(detectConflicts(manifest(20261224), manifest(20261228)).needs_migration).toBe(true);
+  expect(detectConflicts(manifest(20261228), manifest(20261229)).needs_migration).toBe(true);
+});

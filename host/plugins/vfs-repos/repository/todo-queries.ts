@@ -7,7 +7,7 @@ import {
   type TodoTagDistributionStat,
 } from '../api.ts';
 import { databaseResult } from './errors.ts';
-import { mapSkippingErrors, readI64, readText, rowToTodoItem } from './todo-utils.ts';
+import { mapSkippingErrors, readI64, readText, rowToTodoItem, todoReminderColumn } from './todo-utils.ts';
 import {
   diffDays, formatDate, fromUtcMidnight, localDate, localDateStartUtcString,
   localTodayUtcBounds, parseTimestampMillis, toUtcMidnight,
@@ -137,7 +137,7 @@ export function listItemsWithChildStats(conn: SqlExecutor, listId: string, inclu
     const select = `SELECT ti.id, ti.todo_list_id, ti.title, ti.description, ti.status, ti.priority, ti.due_date,
       ti.due_time, ti.reminder, ti.tags_json, ti.sort_order, ti.parent_id, ti.completed_at, ti.repeat_json,
       ti.attachments_json, ti.estimated_pomodoros, ti.completed_pomodoros, ti.created_at, ti.updated_at, ti.deleted_at,
-      COALESCE(cs.total, 0) AS subtask_count, COALESCE(cs.done, 0) AS completed_subtask_count
+      COALESCE(cs.total, 0) AS subtask_count, COALESCE(cs.done, 0) AS completed_subtask_count, ${todoReminderColumn(conn, 'ti')}
       FROM todo_items ti
       LEFT JOIN (SELECT parent_id, COUNT(*) AS total,
           SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS done

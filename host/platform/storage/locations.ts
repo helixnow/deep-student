@@ -13,7 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { resolveOsDirs } from '../paths/os-dirs.ts';
 import { renameSyncWithRetry } from './data-space-files.ts';
 import { decodeUtf8Strict, utf8ErrorMessage } from '../util/portable.ts';
-import type { CoordinatedDatabaseName, DatabaseName, StorageLocations } from './api.ts';
+import type { CoordinatedDatabaseName, DatabaseName, DataSpaceRestoreLease, StorageLocations } from './api.ts';
 import { databaseLocation } from './database-layout.ts';
 import { storageLog } from './logging.ts';
 
@@ -40,13 +40,14 @@ export function isLegacyRootEntry(name: string): boolean {
     && !PLATFORM_SECURITY_ENTRIES.has(name);
 }
 
+export const CORE_DATABASES = ['mistakes', 'chat_v2', 'llm_usage', 'vfs'] as const;
+
 /** Use the same registered paths as the databases that migrations actually open. */
 export function existingCoreFiles(dir: string): string[] {
   if (fs.lstatSync(path.join(dir, 'databases'), { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw new Error('核心数据库目录是符号链接，请检查数据目录后重试');
   }
-  const names = ['mistakes', 'chat_v2', 'llm_usage', 'vfs'] as const;
-  return names.map(name => coreDatabasePath(dir, name))
+  return CORE_DATABASES.map(name => coreDatabasePath(dir, name))
     .filter(file => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined);
 }
 
@@ -84,12 +85,7 @@ export function legacyRootEntryNames(base: string): string[] {
   return names.sort();
 }
 
-export interface RestoreCutoverLease {
-  target_slot: string;
-  backup_id: string;
-  created_at: string;
-  activation_committed: boolean;
-}
+export type RestoreCutoverLease = DataSpaceRestoreLease;
 
 /** 与 Rust `SlotState` 的 serde 形状一致（字段顺序即序列化顺序）。 */
 export interface SlotState {
@@ -241,6 +237,7 @@ export function serializeSlotState(state: SlotState): string {
       backup_id: lease.backup_id,
       created_at: lease.created_at,
       activation_committed: lease.activation_committed,
+      core_sha256: lease.core_sha256,
     };
   }
   return JSON.stringify(out, null, 2);
@@ -312,11 +309,19 @@ function parseSlotState(value: unknown, source: string): SlotState | undefined {
       storageLog(LOG_TARGET, 'warn', `[DataSpace] ${source} activation_committed 字段类型错误`);
       return undefined;
     }
+    // Never fall back to guessing the active slot when a known cutover has damaged evidence.
+    const hashes = l.core_sha256;
+    if (hashes !== undefined && (!hashes || typeof hashes !== 'object' || Array.isArray(hashes)
+      || !CORE_DATABASES.every(name => {
+        const hash = (hashes as Record<string, unknown>)[name];
+        return typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash);
+      }))) throw new Error('恢复槽核心数据库校验记录不完整，请保留原文件并检查数据目录后重试');
     state.restore_cutover_pending = {
       target_slot: l.target_slot,
       backup_id: l.backup_id,
       created_at: l.created_at,
       activation_committed: committed === true,
+      ...(hashes !== undefined ? { core_sha256: hashes as Record<string, string> } : {}),
     };
   }
   return state;

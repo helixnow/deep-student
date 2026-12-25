@@ -8,7 +8,12 @@ const readSource = (relativePath: string) =>
 describe('portal overlay workbench drag follower contract', () => {
   const busSource = readSource('src/features/workbench/core/workbenchGestureFollowers.ts');
   const shellSource = readSource('src/features/workbench/components/WindowShell.tsx');
-  const appMenuSource = readSource('src/components/ui/app-menu/AppMenu.tsx');
+  const appMenuSource = [
+    'src/components/ui/app-menu/AppMenu.tsx',
+    'src/components/ui/app-menu/useAppMenuPositioning.ts',
+  ]
+    .map(readSource)
+    .join('\n');
   const composerSource = readSource(
     'src/features/chat/components/input-bar/ComposerPanelOverlay.tsx',
   );

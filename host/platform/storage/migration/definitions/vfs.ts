@@ -130,6 +130,8 @@ export const VFS_ALL_TABLE_NAMES: readonly string[] = [
   'memory_config',
   'memory_audit_log',
   'memory_write_guards',
+  'sprint_operations',
+  'qbank_answer_receipts',
   'study_claims',
   'study_claim_edges',
   'memory_write_idempotency',
@@ -844,6 +846,37 @@ export const V20261224_MEMORY_GUARD_UPSERTS: MigrationDefSpec = {
   idempotent: true,
 };
 
+export const V20261225_TODO_REMINDER_OFFSET: MigrationDefSpec = {
+  refineryVersion: 20261225,
+  name: 'todo_reminder_offset',
+  file: 'vfs/V20261225__todo_reminder_offset.sql',
+  expectedColumns: [['todo_items', 'reminder_offset_minutes']],
+};
+
+export const V20261226_SPRINT_OPERATIONS: MigrationDefSpec = {
+  refineryVersion: 20261226,
+  name: 'sprint_operations',
+  file: 'vfs/V20261226__sprint_operations.sql',
+  expectedTables: ['sprint_operations'],
+  idempotent: true,
+};
+
+export const V20261227_TODO_REMINDER_INTENT: MigrationDefSpec = {
+  refineryVersion: 20261227,
+  name: 'todo_reminder_intent',
+  file: 'vfs/V20261227__todo_reminder_intent.sql',
+  expectedColumns: [['todo_items', 'reminder_intent']],
+};
+
+export const V20261228_QBANK_ANSWER_RECEIPTS: MigrationDefSpec = {
+  refineryVersion: 20261228,
+  name: 'qbank_answer_receipts',
+  file: 'vfs/V20261228__qbank_answer_receipts.sql',
+  expectedTables: ['qbank_answer_receipts'],
+  expectedIndexes: ['idx_qbank_answer_receipts_submission'],
+  idempotent: true,
+};
+
 export const VFS_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20260130_INIT,
   V20260131_CHANGE_LOG,
@@ -926,11 +959,15 @@ export const VFS_MIGRATIONS: readonly MigrationDefSpec[] = [
   V20261222_MEMORY_FLUSH_REVOCATION,
   V20261223_STUDY_CLAIMS,
   V20261224_MEMORY_GUARD_UPSERTS,
+  V20261225_TODO_REMINDER_OFFSET,
+  V20261226_SPRINT_OPERATIONS,
+  V20261227_TODO_REMINDER_INTENT,
+  V20261228_QBANK_ANSWER_RECEIPTS,
 ];
 
 export const VFS_SCHEMA_VERSION: number = VFS_MIGRATIONS[VFS_MIGRATIONS.length - 1]!.refineryVersion;
 
-export const VFS_TABLE_COUNT = 74;
+export const VFS_TABLE_COUNT = 76;
 
 export const VFS_VIEW_COUNT = 1;
 

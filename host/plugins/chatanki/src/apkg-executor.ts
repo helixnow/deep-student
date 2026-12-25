@@ -2,9 +2,10 @@
 // Ownership/byte resolution lives in `apkg-import.ts`; L16 owns the importer and
 // L11 owns VFS rows, so this executor only orchestrates the published boundaries.
 import type {
-  ChatAnkiToolExecutor, ToolCall, ToolConcurrency, ToolExecutionContext, ToolResultInfo, ToolSensitivity,
+  ChatAnkiApkgImporter, ChatAnkiToolExecutor, ToolCall, ToolConcurrency, ToolExecutionContext,
+  ToolResultInfo, ToolSensitivity,
 } from '../api.ts';
-import { ChatAnkiApkgError, type ChatAnkiApkgImporter } from './apkg-port.ts';
+import { ChatAnkiApkgError } from './errors.ts';
 import { decodeChatAnkiImportApkgArgs, normalizeChatAnkiImportApkgArgs } from './executor-args.ts';
 import {
   apkgImportResultForTool, resolveApkgResourceBytes, verifyApkgResourceInSessionContext,

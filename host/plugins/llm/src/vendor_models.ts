@@ -8,10 +8,11 @@ import { AppError } from '../../../platform/errors/api.ts';
 import { rustTrim } from '../../../platform/util/portable.ts';
 import type { VendorConfig } from '../api.ts';
 import type { FetchedVendorModel } from '../../../../contracts/ipc/generated/L02-llm-manager.ts';
-import {
-  AUTH_MODE_NONE, isOfficialMimoHost, isOfficialMoonshotHost, rewriteVendorBaseUrlForProtocol,
-} from './protocol.ts';
+import { matchProviderSpecByHost, normalizeOllamaRootBaseUrl } from '../../llm-providers/portable.ts';
+import { AUTH_MODE_NONE, rewriteVendorBaseUrlForProtocol } from './protocol.ts';
 import { BUILTIN_MODELS, PROVIDER_TYPE, VENDOR_ID } from './opencode_go.ts';
+
+export { normalizeOllamaRootBaseUrl };
 
 export const PROBE_CONTEXT_WINDOW_KEYS = [
   'context_length',
@@ -68,21 +69,6 @@ export function probeU32Field(item: unknown, keys: readonly string[]): number | 
   return null;
 }
 
-/** providers/openai-chat.rs `normalize_ollama_root_base_url`。 */
-export function normalizeOllamaRootBaseUrl(baseUrl: string): string {
-  let url: URL;
-  try {
-    url = new URL(rustTrim(baseUrl));
-  } catch {
-    return baseUrl;
-  }
-  if (url.port === '11434' && (url.pathname === '' || url.pathname === '/') && !url.href.includes('?')) {
-    url.pathname = '/v1';
-    return url.href.replace(/\/+$/, '');
-  }
-  return baseUrl;
-}
-
 /** `vendor_models_endpoint`（commands.rs:2952–3026）。 */
 export function vendorModelsEndpoint(
   baseUrl: string, providerType: string, apiProtocol: string | null,
@@ -99,22 +85,16 @@ export function vendorModelsEndpoint(
   const provider = rustTrim(providerType).toLowerCase();
   const protocol = rustTrim(apiProtocol ?? '').toLowerCase();
   const host = url.hostname.toLowerCase();
-  const isOfficialOpenaiModelsVendor =
-    host === 'api.minimax.io'
-    || host === 'api.minimaxi.com'
-    || host === 'open.bigmodel.cn'
-    || host === 'api.z.ai'
-    || isOfficialMoonshotHost(host)
-    || isOfficialMimoHost(host)
-    || host === 'openrouter.ai';
+  const hostSpec = matchProviderSpecByHost(host);
 
-  if (isOfficialOpenaiModelsVendor) {
-    if (host === 'open.bigmodel.cn' || host === 'api.z.ai') {
-      url.pathname = '/api/paas/v4/models';
-      url.search = '';
-      url.hash = '';
-      return { url, kind: 'openai' };
-    }
+  if (hostSpec?.modelsEndpointStyle === 'zhipu_paas_v4') {
+    url.pathname = '/api/paas/v4/models';
+    url.search = '';
+    url.hash = '';
+    return { url, kind: 'openai' };
+  }
+
+  if (hostSpec?.modelsEndpointStyle === 'openai_official') {
     const rewritten = rewriteVendorBaseUrlForProtocol('', url.href, 'openai_chat_completions');
     url = new URL(rewritten);
     let path = url.pathname.replace(/\/+$/, '');

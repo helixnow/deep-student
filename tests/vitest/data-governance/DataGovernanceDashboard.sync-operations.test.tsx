@@ -340,7 +340,7 @@ describe('DataGovernanceDashboard SyncTab basic rendering', () => {
         expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
       } else {
         await waitFor(() => expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledWith(
-          'initialize_empty', sampleCloudConfig, expect.any(String)
+          'initialize_empty', sampleCloudConfig, expect.any(String), undefined, expect.any(Function)
         ));
         expect(mockDataGovernanceApi.detectPruneGap).not.toHaveBeenCalled();
       }
@@ -411,7 +411,7 @@ describe('DataGovernanceDashboard SyncTab basic rendering', () => {
           expect(mockDataGovernanceApi.runSyncWithProgress).not.toHaveBeenCalled();
         } else {
           await waitFor(() => expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledWith(
-            'upload_missing', sampleCloudConfig, expect.any(String), 'current-preview'
+            'upload_missing', sampleCloudConfig, expect.any(String), 'current-preview', expect.any(Function)
           ));
           expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalledTimes(1);
         }
@@ -1368,80 +1368,102 @@ describe('DataGovernanceDashboard sync progress survives remount (#447)', () => 
 
   it('shows in-progress state, latest progress and cancel after unmount + remount', async () => {
     let resolveSyncFn: ((value: unknown) => void) | undefined;
+    let commandStarted = false;
+    const configSpy = vi.spyOn(cloudApi, 'resolveCloudStorageConfig').mockResolvedValue(sampleCloudConfig);
+    const invokeSpy = vi.spyOn(tauri, 'invoke').mockImplementation(async (command, args) => {
+      if (command === 'get_settings_by_prefix' && (args as { prefix?: string } | undefined)?.prefix === 'sync.merge_strategy') {
+        return [['sync.merge_strategy', 'keep_latest', '2026-12-25T00:00:00Z']];
+      }
+      return null;
+    });
     mockDataGovernanceApi.runSyncWithProgress.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveSyncFn = resolve;
-        }),
+      (_direction: unknown, _config: unknown, _strategy: unknown, _previewId: unknown, confirm?: (cmd: (s: unknown) => Promise<unknown>) => Promise<unknown>) => {
+        const startCommand = () => {
+          commandStarted = true;
+          return new Promise((resolve) => {
+            resolveSyncFn = resolve;
+          });
+        };
+        if (typeof confirm === 'function') {
+          return confirm(startCommand);
+        }
+        return startCommand();
+      },
     );
 
-    const first = render(<DataGovernanceDashboard embedded />);
-    await navigateToSyncTab();
-    await act(async () => {
-      fireEvent.click(
+    try {
+      const first = render(<DataGovernanceDashboard embedded />);
+      await navigateToSyncTab();
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole('button', {
+            name: /双向同步|data:governance\.sync_bidirectional/i,
+          }),
+        );
+      });
+      await waitFor(() => {
+        expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalled();
+        expect(commandStarted).toBe(true);
+      });
+
+      // 用户切到其他设置栏目：面板被卸载
+      first.unmount();
+
+      // 卸载期间后端继续推送进度（应用级监听仍在接收）
+      act(() => {
+        emitSyncProgress({
+          phase: 'uploading',
+          percent: 62,
+          current: 7,
+          total: 12,
+          current_item: 'vfs.db',
+          speed_bytes_per_sec: 2048,
+          eta_seconds: 40,
+          error: null,
+        });
+      });
+
+      // 切回来：新实例立即显示「同步进行中」+ 当前进度 + 取消入口
+      render(<DataGovernanceDashboard embedded />);
+      await navigateToSyncTab();
+
+      expect(
+        await screen.findByText(/同步进行中|data:governance\.sync_in_progress/i),
+      ).toBeInTheDocument();
+      expect(screen.getByText('62%')).toBeInTheDocument();
+      expect(screen.getByText(/7 \/ 12/)).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: /data:sync_settings\.cancel_sync/ }),
+      ).toBeEnabled();
+      expect(
         screen.getByRole('button', {
           name: /双向同步|data:governance\.sync_bidirectional/i,
         }),
-      );
-    });
-    await waitFor(() => {
-      expect(mockDataGovernanceApi.runSyncWithProgress).toHaveBeenCalled();
-    });
+      ).toBeDisabled();
 
-    // 用户切到其他设置栏目：面板被卸载
-    first.unmount();
-
-    // 卸载期间后端继续推送进度（应用级监听仍在接收）
-    act(() => {
-      emitSyncProgress({
-        phase: 'uploading',
-        percent: 62,
-        current: 7,
-        total: 12,
-        current_item: 'vfs.db',
-        speed_bytes_per_sec: 2048,
-        eta_seconds: 40,
-        error: null,
+      // 原实例的命令结束后释放全局占用并清空进度
+      await act(async () => {
+        resolveSyncFn?.({
+          success: true,
+          direction: 'bidirectional',
+          changes_uploaded: 7,
+          changes_downloaded: 0,
+          conflicts_detected: 0,
+          duration_ms: 1000,
+          device_id: 'device-abc12345',
+          error_message: null,
+        });
       });
-    });
-
-    // 切回来：新实例立即显示「同步进行中」+ 当前进度 + 取消入口
-    render(<DataGovernanceDashboard embedded />);
-    await navigateToSyncTab();
-
-    expect(
-      await screen.findByText(/同步进行中|data:governance\.sync_in_progress/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText('62%')).toBeInTheDocument();
-    expect(screen.getByText(/7 \/ 12/)).toBeInTheDocument();
-    expect(
-      screen.getByRole('button', { name: /data:sync_settings\.cancel_sync/ }),
-    ).toBeEnabled();
-    expect(
-      screen.getByRole('button', {
-        name: /双向同步|data:governance\.sync_bidirectional/i,
-      }),
-    ).toBeDisabled();
-
-    // 原实例的命令结束后释放全局占用并清空进度
-    await act(async () => {
-      resolveSyncFn?.({
-        success: true,
-        direction: 'bidirectional',
-        changes_uploaded: 7,
-        changes_downloaded: 0,
-        conflicts_detected: 0,
-        duration_ms: 1000,
-        device_id: 'device-abc12345',
-        error_message: null,
+      await waitFor(() => {
+        expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
       });
-    });
-    await waitFor(() => {
-      expect(useGlobalSyncStore.getState().isSyncing).toBe(false);
-    });
-    expect(useGlobalSyncStore.getState().progress).toBeNull();
-    expect(
-      screen.queryByText(/同步进行中|data:governance\.sync_in_progress/i),
-    ).not.toBeInTheDocument();
+      expect(useGlobalSyncStore.getState().progress).toBeNull();
+      expect(
+        screen.queryByText(/同步进行中|data:governance\.sync_in_progress/i),
+      ).not.toBeInTheDocument();
+    } finally {
+      configSpy.mockRestore();
+      invokeSpy.mockRestore();
+    }
   });
 });

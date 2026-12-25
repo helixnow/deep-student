@@ -58,6 +58,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
   const selectLinesId = useId();
 
   const [items, setItems] = useState<NoteHistorySummary[]>([]);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [cursor, setCursor] = useState<number | null>(null);
   const [selected, setSelected] = useState<NoteHistoryRevision | null>(null);
   const [loading, setLoading] = useState(true);
@@ -96,13 +97,13 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
     active.current = true;
     listEpoch.current++;
     let cancelled = false;
-    setLoading(true); setItems([]); setCursor(null); setSelected(null);
+    setLoading(true); setItems([]); setCursor(null); setPageError(null); setSelected(null);
     setReading(false); setError(null); setConfirmRelease(false); setRetentionNotice(null);
     setRestoredCurrent(false); setCreated(null);
     setConfirmOverwrite(false); setCurrent(null); setShowDiff(false); setSelection(undefined);
     NotesAPI.historyList(noteId, null, 30, pinnedOnly).then(page => {
       if (cancelled) return;
-      setItems(page.items); setCursor(page.next_cursor);
+      setItems(page.items); setCursor(page.next_cursor); setPageError(null);
     }).catch(e => { if (!cancelled) setError(message(e)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; active.current = false; request.current++; };
@@ -111,12 +112,16 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
   async function loadMore() {
     if (loading || cursor === null || mutationLock.current) return;
     const epoch = listEpoch.current;
-    setLoading(true); setError(null);
+    const refresh = pageError !== null;
+    setLoading(true);
     try {
-      const page = await NotesAPI.historyList(noteId, cursor, 30, pinnedOnly);
+      // Keep the last readable page and its preview until refresh succeeds.
+      const page = await NotesAPI.historyList(noteId, refresh ? null : cursor, 30, pinnedOnly);
       if (!active.current || epoch !== listEpoch.current) return;
-      setItems(previous => [...previous, ...page.items]); setCursor(page.next_cursor);
-    } catch (e) { if (active.current && epoch === listEpoch.current) setError(message(e)); }
+      setItems(previous => refresh ? page.items : [...previous, ...page.items]);
+      setCursor(page.next_cursor);
+      setPageError(null);
+    } catch (e) { if (active.current && epoch === listEpoch.current) setPageError(message(e)); }
     finally { if (active.current && epoch === listEpoch.current) setLoading(false); }
   }
 
@@ -151,7 +156,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
       setRetentionNotice(pinned ? 'history.retention_saved' : 'history.retention_released');
       try {
         const page = await NotesAPI.historyList(noteId, null, 30, pinnedOnly);
-        if (active.current) { setItems(page.items); setCursor(page.next_cursor); }
+        if (active.current) { setItems(page.items); setCursor(page.next_cursor); setPageError(null); }
       } catch { if (active.current) setError(t('history.retention_refresh_failed')); }
     } catch (e) { if (active.current) setError(message(e)); }
     finally { mutationLock.current = false; if (active.current) setSavingRetention(false); }
@@ -168,7 +173,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
       onRestoredCopy?.(node);
       try {
         const page = await NotesAPI.historyList(noteId, null, 30, pinnedOnly);
-        if (active.current) { setItems(page.items); setCursor(page.next_cursor); }
+        if (active.current) { setItems(page.items); setCursor(page.next_cursor); setPageError(null); }
       } catch { if (active.current) setError(t('history.refresh_failed')); }
     } catch (e) { if (active.current) setError(message(e)); }
     finally { mutationLock.current = false; if (active.current) setRestoreTarget(null); }
@@ -222,7 +227,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
         await onRestoredCurrent?.(node);
         if (!active.current) return;
         const page = await NotesAPI.historyList(noteId, null, 30, pinnedOnly);
-        if (active.current) { setItems(page.items); setCursor(page.next_cursor); }
+        if (active.current) { setItems(page.items); setCursor(page.next_cursor); setPageError(null); }
       };
       if (withOverwrite) await withOverwrite(overwrite);
       else await overwrite();
@@ -387,6 +392,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
             ))}
           </ul>
           {loading && <p role="status" className="p-2.5 text-xs text-muted-foreground">{t('history.loading')}</p>}
+          {pageError && <p role="alert" className="p-2 text-xs text-destructive">{pageError}</p>}
           {cursor !== null && (
             <DsButton
               variant="ghost"
@@ -395,7 +401,7 @@ function HistoryContent({ noteId, onRestoredCopy, beforeOverwrite, withOverwrite
               disabled={loading || restoring || savingRetention}
               onClick={() => void loadMore()}
             >
-              {t('history.load_more')}
+              {pageError !== null ? t('history.refresh_first_page', '从第一页刷新') : t('history.load_more')}
             </DsButton>
           )}
         </nav>

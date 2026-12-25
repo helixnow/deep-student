@@ -24,7 +24,9 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 export const compareFileText = (a: string, b: string) => compareUtf8(a, b);
 export { timestampAfter };
 
-export async function publishWorkspaceManifest(storage: CloudStorage, manifest: WorkspaceManifest, options: ValidateRemoteFormatOptions): Promise<void> {
+export async function publishWorkspaceManifest(
+  storage: CloudStorage, manifest: WorkspaceManifest, options: ValidateRemoteFormatOptions, checkSources?: () => Promise<void>,
+): Promise<void> {
   await validateRemoteFormat(storage, true, options);
   let json;
   try {
@@ -34,7 +36,12 @@ export async function publishWorkspaceManifest(storage: CloudStorage, manifest: 
     json = encodeUtf8(stringifyJsonLossless({ entries, updated_at: manifest.updated_at }));
   } catch (error) { throw new SyncError(`Database error: 序列化工作区清单失败: ${message(error)}`); }
   const bytes = await options.codec.encode(json);
+  if (checkSources) await checkSources();
   await putAndReread(storage, `${WORKSPACE_MANIFEST_PREFIX}/${globalThis.crypto.randomUUID()}.json`, bytes, '文件级工作区清单');
+  // A completed PUT is durable. Leave new local writes pending for the next
+  // pass, without acknowledging the deletion cursor for this one.
+  try { if (checkSources) await checkSources(); }
+  catch (error) { throw new SyncError(`工作区清单已写入，但无法确认本地文件，请重新同步: ${message(error)}`); }
 }
 
 export async function downloadWorkspacesManifest(

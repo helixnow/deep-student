@@ -15,14 +15,20 @@ import { lwwTimestampMillis, timestampValueToLwwString } from './lww.ts';
 import { persistHlcFloorAcrossDatabases, readMaxPersistedHlcFloorMs } from '../repository/apply-record.ts';
 import { mayBeSqliteDeleteCeiling } from '../repository/record-data.ts';
 import { projectFilePlacementsForUpload } from '../repository/apply-id-aliases.ts';
+import { prepareUpsertPublication } from '../repository/sync-pass.ts';
 import { validateRemoteFormat, type ValidateRemoteFormatOptions } from './remote-format.ts';
-import { ensureRemoteInstanceId } from './manifest-upload.ts';
+import { checkManifestPublication, ensureRemoteInstanceId } from './manifest-upload.ts';
 import { fs } from './local-runtime.ts';
 import { maxCloudSeqForDevice, buildChangeKeyV3, buildChangeKeyV4, parseChangeKey } from './change-keys.ts';
 import { retryRemote } from './remote-retry.ts';
 import { SyncError } from './errors.ts';
 import { encodeUtf8 } from '../../../platform/util/portable.ts';
 import { timingSafeEqual } from '../../../platform/crypto/encoding.ts';
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
+import {
+  cannotResume, payloadDigest, planUploadBatches, rememberNextInserts,
+  retryOriginalShard, sourceDigest, takePendingInserts, type UploadIntent, type UploadRecovery,
+} from './upload-recovery.ts';
 
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
 function network(detail: string): never { throw new SyncError(`Network error: ${detail}`); }
@@ -78,6 +84,7 @@ export interface UploadChangesOptions extends ValidateRemoteFormatOptions {
   hlcFloorMs?: number;
   /** Shared by the chunks of one upload, never across different sync runs. */
   reviewUpdatedAt?: Map<string, DbJson>;
+  recovery?: UploadRecovery;
 }
 
 /**
@@ -90,6 +97,7 @@ export function applyMonotonicHlcFloorToChanges(
   initialFloorMs: number,
   wallClockMs: number = Date.now(),
   reviewUpdatedAt = new Map<string, DbJson>(),
+  insertFloors: readonly number[] = [],
 ): { changes: EngineChange[]; nextFloorMs: number; advanced: boolean } {
   const baseFloorMs = Number.isFinite(initialFloorMs) && initialFloorMs > 0 ? Math.trunc(initialFloorMs) : 0;
   // Even a writer that has never pulled anything must remember its first
@@ -98,7 +106,7 @@ export function applyMonotonicHlcFloorToChanges(
   let maxObservedMs = baseFloorMs;
   let advanced = false;
   const output: EngineChange[] = [];
-  for (const change of changes) {
+  for (const [index, change] of changes.entries()) {
     // Synthetic snapshot rows are historical observations, not new edits.
     if (change.change_log_id === null && change.operation === 'Insert') {
       output.push(change);
@@ -121,7 +129,11 @@ export function applyMonotonicHlcFloorToChanges(
     // Avoid false-lifting normal-clock upserts merely because SQLite trigger `changed_at` is truncated to whole seconds,
     // and strip synthetic `.999Z` second-ceiling padding on Deletes when advancing the persisted HLC floor.
     const lwwEffectiveMs = updatedAtMs !== null ? Number(updatedAtMs) : (changedAtMs !== null ? Number(changedAtMs) : null);
-    const needsLift = baseFloorMs > 0 && lwwEffectiveMs !== null && lwwEffectiveMs <= baseFloorMs;
+    // An earlier chunk is not an observation that preceded these inserts.
+    // Still mint genuinely slow revisions above the latest published floor.
+    const threshold = change.operation === 'Insert' && updatedAtMs !== null
+      ? insertFloors[index] ?? baseFloorMs : baseFloorMs;
+    const needsLift = threshold > 0 && lwwEffectiveMs !== null && lwwEffectiveMs <= threshold;
     const floorCandidateMs = (
       lwwEffectiveMs !== null
       && updatedAtMs === null
@@ -170,19 +182,50 @@ export async function uploadEnrichedChanges(
   openState: () => SyncStateStore, compression: NativeCompression, progress?: UploadProgressCallback | null,
 ): Promise<void> {
   options.assertLeaseHealthy?.();
-  if (changes.length === 0) { options.logger?.debug('[sync] 没有变更需要上传'); return; }
+  for (const batch of await planUploadBatches(changes, options.recovery)) {
+    await uploadShard(storage, batch, options, openState, compression, progress);
+  }
+}
+
+export async function uploadShard(
+  storage: CloudStorage, changes: readonly EngineChange[], options: UploadChangesOptions,
+  openState: () => SyncStateStore, compression: NativeCompression, progress?: UploadProgressCallback | null,
+): Promise<void> {
+  options.assertLeaseHealthy?.();
+  const { recovery } = options;
+  const retry = recovery?.retry?.intent;
+  if (recovery?.pendingInserts) for (const row of changes) recovery.pendingInserts.delete(row);
   const negotiated = await validateRemoteFormat(storage, true, options);
-  const instanceId = await ensureRemoteInstanceId(storage, options, openState);
+  const instanceId = await ensureRemoteInstanceId(storage, options, openState, recovery?.instanceId);
+  if (recovery) recovery.instanceId = instanceId;
   const state = openState();
+  // Allocating a fresh sequence must not hide an already visible gap between
+  // this writer's verified progress and its manifest on the server.
+  if (recovery && !retry) {
+    const blocked = await checkManifestPublication(storage, options, state.publishedMaxSeq(instanceId, options.deviceId));
+    if (blocked) throw blocked;
+  }
   const maxSeq = await maxCloudSeqForDevice(storage, options.deviceId);
   const seq = state.nextUploadSeq(instanceId, options.deviceId, maxSeq);
   const version = nowEpochNanos() / 1_000_000_000n;
-  const useV4 = negotiated.min_reader_version >= 4;
-  const key = (useV4 ? buildChangeKeyV4 : buildChangeKeyV3)(options.deviceId, seq, version);
+  const negotiatedV4 = negotiated.min_reader_version >= 4;
+  const key = retry?.key ?? (negotiatedV4 ? buildChangeKeyV4 : buildChangeKeyV3)(options.deviceId, seq, version);
   const parsed = parseChangeKey(key);
+  if (retry && (!parsed || parsed.kind === 'legacy' || parsed.seq !== seq)) cannotResume('上次上传的序号已被占用');
+  // Completing an interrupted v3 PUT after a reader upgrade must reproduce
+  // its v3 bytes. A downgraded reader cannot safely consume a v4 sequence.
+  const useV4 = retry ? parsed?.kind === 'v4Shard' : negotiatedV4;
+  if (useV4 && !negotiatedV4) cannotResume('原云目录不再要求 v4 读取器');
   const operation = parsed?.kind === 'v4Shard' ? parsed.operationId : null;
   const persistedFloorMs = options.localStorage ? readMaxPersistedHlcFloorMs(options.localStorage) : 0;
-  const initialFloorMs = Math.max(options.hlcFloorMs ?? 0, persistedFloorMs);
+  const initialFloorMs = retry?.initialFloorMs ?? Math.max(options.hlcFloorMs ?? 0, persistedFloorMs);
+  const wallClockMs = retry?.wallClockMs ?? (options.now ?? Date.now)();
+  const source = recovery && changes.some(row => row.change_log_id != null) ? changes.map(sourceDigest) : undefined;
+  let insertFloors = retry?.insertFloors;
+  if (!retry && source && recovery?.insertFloors.size) {
+    const floors = source.map(id => recovery.insertFloors.get(id) ?? initialFloorMs);
+    if (floors.some(floor => floor < initialFloorMs)) insertFloors = floors;
+  }
   let projected = changes;
   if (options.localStorage && changes.some(c => c.table_name === 'folder_items' || c.table_name === 'vfs_space_mounts')) {
     const local = options.localStorage;
@@ -196,18 +239,51 @@ export async function uploadEnrichedChanges(
   const { changes: outgoingChanges, nextFloorMs, advanced } = applyMonotonicHlcFloorToChanges(
     projected,
     initialFloorMs,
-    (options.now ?? Date.now)(),
-    options.reviewUpdatedAt,
+    wallClockMs,
+    recovery?.reviewUpdatedAt ?? options.reviewUpdatedAt,
+    insertFloors,
   );
   let json: Uint8Array;
   try {
     json = encodeUtf8(`{"changes":[${outgoingChanges.map(serializeSyncChange).join(',')}],"total_count":${outgoingChanges.length},"device_id":${JSON.stringify(options.deviceId)},"format_version":${useV4 ? 4 : 3},"source_seq":${seq},"source_device_id":${JSON.stringify(options.deviceId)},"operation_id":${JSON.stringify(operation)}}`);
   } catch (error) { throw new SyncError(`Database error: 序列化变更数据失败: ${message(error)}`); }
+  const rememberPublication = options.localStorage
+    && prepareUpsertPublication(options.localStorage, outgoingChanges, options.deviceId, seq);
   let compressed;
   try { compressed = await compression.zstdEncode(json, 0); }
   catch (error) { throw new SyncError(`Database error: 压缩变更数据失败: ${message(error)}`); }
   const bytes = await options.codec.encode(compressed);
-  if (progress != null) {
+  let intent: UploadIntent | undefined;
+  let receipt: string | undefined;
+  if (recovery && source) {
+    const digest = await payloadDigest(compressed);
+    if (retry && digest !== retry.digest) cannotResume('无法按原时间重建未确认的分片');
+    // Bind each upcoming insert independently. A new edit between attempts
+    // must still be lifted without advancing its unchanged neighbours.
+    intent = retry ?? {
+      key, instance: sha256HexSync(instanceId), source,
+      digest, size: bytes.byteLength, initialFloorMs, wallClockMs, nextFloorMs,
+      insertFloors,
+      nextInserts: takePendingInserts(recovery, initialFloorMs),
+    };
+    receipt = recovery.retry?.raw ?? JSON.stringify(intent);
+  }
+  const beforePut = () => {
+    options.assertLeaseHealthy?.();
+    if (!recovery || !receipt) return;
+    if (!retry) state.markLegacyProcessed(recovery.receipts.scope, receipt);
+    if (!state.isLegacyProcessed(recovery.receipts.scope, receipt)) cannotResume('本机无法保存待上传的分片记录');
+  };
+  // The receipt hashes compressed bytes. Re-encryption generates
+  // new bytes, so a backend without conditional creation can only replay
+  // the original unencrypted shard after matching its digest and size.
+  if (retry) {
+    if (!receipt || bytes.byteLength !== retry.size) cannotResume('无法安全重建原分片的上传内容');
+    const identical = !options.codec.encrypted && timingSafeEqual(bytes, compressed);
+    options.assertLeaseHealthy?.();
+    await retryOriginalShard(storage, instanceId, key, bytes, identical, beforePut);
+    progress?.(bytes.byteLength, bytes.byteLength);
+  } else if (progress != null) {
     let dir: string;
     try { dir = await fs.mkdtemp(join(fs.tmpDir(), 'sync-upload-')); }
     catch (error) { throw new SyncError(`Database error: 创建临时上传文件失败: ${ioMessage(error)}`); }
@@ -215,6 +291,7 @@ export async function uploadEnrichedChanges(
       const path = join(dir, 'payload');
       try { await fs.writeFile(path, bytes); }
       catch (error) { throw new SyncError(`Database error: 写入临时上传文件失败: ${ioMessage(error)}`); }
+      beforePut();
       let uploaded = false;
       try { await storage.putFile(key, path, progress); uploaded = true; }
       catch (error) {
@@ -227,7 +304,10 @@ export async function uploadEnrichedChanges(
       catch { // boundary-allow empty-catch: Rust NamedTempFile Drop ignores temporary-file removal failures.
       }
     }
-  } else await putVerified(storage, key, bytes, options);
+  } else {
+    beforePut();
+    await putVerified(storage, key, bytes, options);
+  }
   options.assertLeaseHealthy?.();
   state.markPublishedSeq(instanceId, options.deviceId, seq);
   if (advanced && options.localStorage && nextFloorMs > persistedFloorMs) {
@@ -235,6 +315,12 @@ export async function uploadEnrichedChanges(
       .map(change => change.database_name)
       .filter((name): name is string => typeof name === 'string' && name !== ''))];
     persistHlcFloorAcrossDatabases(options.localStorage, nextFloorMs, affectedDbs);
+  }
+  await rememberPublication?.();
+  if (recovery && receipt && intent) {
+    rememberNextInserts(recovery, intent);
+    recovery.receipts.verified(receipt, changes);
+    recovery.retry = undefined;
   }
   options.logger?.info(`[sync] 带完整数据的变更已上传: device=${options.deviceId}, count=${outgoingChanges.length}, key=${key}, compressed_size=${compressed.length}, uploaded_size=${bytes.length}, encrypted=${options.codec.encrypted}`);
 }

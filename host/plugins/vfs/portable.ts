@@ -151,7 +151,7 @@ import type { DstuParsedPath } from '../../../contracts/ipc/generated/L13-vfs-ap
 export type VfsResult<T> = T;
 export type VfsPooledConnection = DatabaseHandle;
 /** dstu-storage/src/migration/vfs.rs; verified against the shipped migration set. */
-export const CURRENT_SCHEMA_VERSION = 20261224;
+export const CURRENT_SCHEMA_VERSION = 20261228;
 
 export interface VfsDatabaseStats {
   resource_count: number;

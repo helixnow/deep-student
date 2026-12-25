@@ -51,6 +51,19 @@ export interface DstuTrashDeps extends LocationDeps {
   };
 }
 
+// Notify only after the operation commits. Listener failures must not turn a
+// successful delete into a retry or prevent notifications for other exams.
+export function emitExamChange(
+  deps: LocationDeps, resourceType: string, id: string, reason: 'exam_deleted' | 'exam_purged',
+): void {
+  if (resourceType !== 'exam' && resourceType !== 'exams') return;
+  try {
+    deps.emit?.('qbank://changed', { exam_id: id, reason });
+  } catch (error) {
+    deps.log.warn('[DSTU::trash] Failed to emit qbank://changed: %s', failureMessage(error));
+  }
+}
+
 function command<T>(operation: () => T): T {
   try {
     return operation();
@@ -386,6 +399,7 @@ function purgeResourceByTypeIfTrashed(deps: DstuTrashDeps, resourceType: string,
     }
   });
 
+  emitExamChange(deps, resourceType, id, 'exam_purged');
   if (['textbooks', 'textbook', 'exams', 'exam', 'folders', 'folder',
     'images', 'image', 'files', 'file', 'attachments', 'attachment'].includes(resourceType)) {
     try {
@@ -628,6 +642,7 @@ export function softDeleteCommand(deps: DstuTrashDeps, id: string, itemType: str
       throw new DstuFailure('VfsError', failureMessage(error));
     }
 
+    emitExamChange(deps, itemType, id, 'exam_deleted');
     const resourceId = lookupResourceId(deps, itemType, id);
     if (resourceId !== undefined) cleanupVectorIndex(deps, resourceId);
     emitDstuWatchEvent(deps, { type: 'deleted', path: `/${itemType}s/${id}` });
@@ -791,6 +806,7 @@ export function emptyTrashCommand(deps: DstuTrashDeps, itemTypes: readonly strin
     const resourceIdsToCleanup = collectTrashResourceIdsWithConn(conn);
     const noteIdsToCleanup = collectDeletedNoteIdsWithConn(conn);
 
+    let purgedExamIds: string[] = [];
     const totalDeleted = beginImmediate(deps, (tx) => {
       let total = 0;
       const sep = (operation: () => number): void => {
@@ -811,12 +827,9 @@ export function emptyTrashCommand(deps: DstuTrashDeps, itemTypes: readonly strin
       }
       if (wantsTrashType(filter, 'exam')) {
         sep(() => {
-          let count = 0;
-          for (const id of listDeletedIdsWithConn(tx, 'exam_sheets')) {
-            vfsRepositories().exams.purgeExamSheetWithConn(tx, id);
-            count += 1;
-          }
-          return count;
+          purgedExamIds = listDeletedIdsWithConn(tx, 'exam_sheets');
+          for (const id of purgedExamIds) vfsRepositories().exams.purgeExamSheetWithConn(tx, id);
+          return purgedExamIds.length;
         });
       }
       if (wantsTrashType(filter, 'translation')) {
@@ -851,6 +864,7 @@ export function emptyTrashCommand(deps: DstuTrashDeps, itemTypes: readonly strin
       return total;
     });
 
+    for (const id of purgedExamIds) emitExamChange(deps, 'exam', id, 'exam_purged');
     try {
       vfsRepositories().blobs.cleanupUnreferenced(conn, blobsDir);
     } catch (error) {

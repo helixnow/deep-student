@@ -37,6 +37,13 @@ export function rememberUpsertVersion(db: SqlExecutor, change: EngineChange, idC
       || lwwWriterId(live, null) !== lwwWriterId(data, null) || !recordsSemanticallyEqualForSync(live, data, table)) {
     return forgetUpsertVersion(db, table, id);
   }
+  storeUpsertVersion(db, { table, id, clock: actual, hash: computeConflictDataHash(live) }, source, seq);
+}
+
+export function storeUpsertVersion(
+  db: SqlExecutor, row: { table: string; id: string; clock: string; hash: string }, source: string, seq: number | bigint,
+): void {
+  const { table, id, clock, hash } = row;
   // Decimal text preserves the entire unsigned shard range on SQLite.
   db.exec(`CREATE TABLE IF NOT EXISTS __sync_upsert_versions (
     table_name TEXT NOT NULL, record_id TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -46,7 +53,7 @@ export function rememberUpsertVersion(db: SqlExecutor, change: EngineChange, idC
     VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(table_name, record_id) DO UPDATE SET
     updated_at=excluded.updated_at, source_device_id=excluded.source_device_id,
     source_seq=excluded.source_seq, data_hash=excluded.data_hash`,
-  [table, logicalRecordId(table, id), actual, source, String(seq), computeConflictDataHash(live)]);
+  [table, logicalRecordId(table, id), clock, source, String(seq), hash]);
 }
 
 export function readUpsertVersion(db: SqlExecutor, change: EngineChange, live: DbJson, incomingTime: string) {

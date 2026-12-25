@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createTestHost, type TestHost } from '../../../kernel/testing.ts';
 import media from '../index.ts';
+import { resolveActiveImagesDir } from '../src/image-base64.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
 import {
   PdfOcrService, rateLimitHint, renderSize, sanitizePdfFileName,
@@ -671,4 +672,39 @@ it('rate_limit_hint, render size, file name sanitizing and LRU budget follow Rus
   // 300 bytes outside the keep set > 250: remove oldest-first until <= 150.
   expect(fs.readdirSync(cacheRoot).sort()).toEqual(['keep', 'new']);
   expect(logs.some((m) => m.startsWith('[PdfOcrService] canonicalize error for'))).toBe(true);
+});
+
+it('stores uploaded page bytes under the persistent slot while retaining app-level PDF sessions', async () => {
+  const active = path.join(root, 'slots', 'slotB');
+  const fakes: Fakes = { calls: [], ocr: async (_p, idx) => [card('page', idx)] };
+  const h = await start(fakes, { fileManagerPaths: { getPersistentAppDataDir: () => active } });
+  const { temp_id } = await h.invoke<{ temp_id: string }>('process_pdf_ocr', { request: {
+    pdf_base64: PDF_B64, pages: [{ page_index: 0, image_base64: PNG_1x1, width: 1, height: 1 }],
+  } });
+  await completed(h, temp_id);
+  const relativePath = `images/pdfocr_${temp_id}_p0.png`;
+  expect(fakes.calls[0]?.[0]).toBe(relativePath);
+  expect(fs.readFileSync(path.join(active, relativePath))).toEqual(Buffer.from(PNG_1x1, 'base64'));
+  expect(await h.invoke('get_image_as_base64', { relativePath })).toBe(`data:image/png;base64,${PNG_1x1}`);
+  expect(fs.existsSync(path.join(root, relativePath))).toBe(false);
+  expect(fs.existsSync(path.join(root, 'pdf_ocr_sessions', temp_id))).toBe(true);
+});
+
+it('reports a linked images root as an internal Error and preserves the OCR validation payload', async () => {
+  const active = path.join(root, 'slots', 'slotA');
+  const other = path.join(root, 'slots', 'slotB', 'images');
+  fs.mkdirSync(active, { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  fs.symlinkSync(other, path.join(active, 'images'), 'junction');
+  const fakes: Fakes = { calls: [], ocr: async () => [] };
+  const h = await start(fakes, { fileManagerPaths: { getPersistentAppDataDir: () => active } });
+  const message = '活动槽图片目录不能是符号链接';
+  await expect(h.invoke('process_pdf_ocr', { request: {
+    pdf_base64: PDF_B64, pages: [{ page_index: 0, image_base64: PNG_1x1, width: 1, height: 1 }],
+  } })).rejects.toEqual({ error_type: 'Validation', message, details: null });
+  expect(fakes.calls).toEqual([]);
+  expect(fs.readdirSync(other)).toEqual([]);
+  expect(fs.existsSync(path.join(root, 'images'))).toBe(false);
+  expect(() => resolveActiveImagesDir(h.ctx)).toThrow(Error);
+  expect(() => resolveActiveImagesDir(h.ctx)).toThrow(message);
 });

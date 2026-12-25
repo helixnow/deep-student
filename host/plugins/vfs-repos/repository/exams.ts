@@ -788,6 +788,7 @@ export class ExamRepo implements ExamRepository {
         conn.run('DELETE FROM question_history WHERE question_id IN (SELECT id FROM questions WHERE exam_id = ?1)',
           [examId]);
         conn.run('DELETE FROM question_bank_stats WHERE exam_id = ?1', [examId]);
+        conn.run('DELETE FROM review_stats WHERE exam_id = ?1', [examId]);
         conn.run('DELETE FROM questions WHERE exam_id = ?1', [examId]);
         const deleted = conn.run('DELETE FROM exam_sheets WHERE id = ?1', [examId]).changes;
         if (deleted === 0) throw notFound('ExamSheet', examId);

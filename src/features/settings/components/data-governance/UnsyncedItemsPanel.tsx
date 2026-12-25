@@ -130,9 +130,10 @@ const KIND_SUGGESTION_KEYS = {
 export const UnsyncedItemsPanel: React.FC<{
   refreshSignal?: string | number;
   onRunSync?: () => void | boolean | Promise<void | boolean>;
+  syncDisabled?: boolean;
   onRecordRootChange?: (root: VerifiedRecordRoot | null) => void;
   showPendingUploads?: boolean;
-}> = ({ refreshSignal, onRunSync, onRecordRootChange, showPendingUploads }) => {
+}> = ({ refreshSignal, onRunSync, syncDisabled = false, onRecordRootChange, showPendingUploads }) => {
   const { t } = useTranslation(["sync", "common", "data"]);
   const contextShowPendingUploads = React.useContext(UnsyncedPendingUploadsContext);
   const enablePendingUploads = showPendingUploads ?? contextShowPendingUploads;
@@ -246,7 +247,7 @@ export const UnsyncedItemsPanel: React.FC<{
   }, [refreshCloud, refreshPending]);
 
   const runSync = async () => {
-    if (!onRunSync || syncInFlight.current) return;
+    if (!onRunSync || syncDisabled || syncInFlight.current) return;
     syncInFlight.current = true;
     setRunningSync(true);
     setSyncError(null);
@@ -480,7 +481,7 @@ export const UnsyncedItemsPanel: React.FC<{
                                     size="sm"
                                     data-testid={`pending-table-sync-now-${db.id}-${tbl.table_name}`}
                                     onClick={() => void runSync()}
-                                    disabled={runningSync}
+                                    disabled={runningSync || syncDisabled}
                                     aria-busy={runningSync}
                                     aria-label={`${t("sync:syncNow")} · ${getSyncTableDisplayName(tbl.table_name, t)} · ${dbDisplayName}`}
                                     className="px-2.5 text-xs"

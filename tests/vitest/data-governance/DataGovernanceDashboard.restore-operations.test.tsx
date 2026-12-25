@@ -148,6 +148,15 @@ const healthyHealthCheck = {
   audit_log_error_at: null,
 };
 
+const healthySyncStatus = {
+  is_configured: false,
+  is_syncing: false,
+  last_sync_time: null,
+  total_pending_changes: 0,
+  has_pending_changes: false,
+  databases: [],
+};
+
 const sampleBackupList = [
   {
     path: '20260207_120000',
@@ -226,13 +235,14 @@ describe('DataGovernanceDashboard restore confirmation flow', () => {
     mockDataGovernanceApi.runHealthCheck.mockResolvedValue(healthyHealthCheck);
     mockDataGovernanceApi.getBackupList.mockResolvedValue(sampleBackupList);
     mockDataGovernanceApi.listResumableJobs.mockResolvedValue([]);
-    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(null);
+    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(healthySyncStatus);
     mockDataGovernanceApi.getAuditLogs.mockResolvedValue({ logs: [], total: 0 });
     mockDataGovernanceApi.checkDiskSpaceForRestore.mockResolvedValue({
       has_enough_space: true,
       available_bytes: 10 * 1024 * 1024 * 1024,
       required_bytes: 2 * 1024 * 1024 * 1024,
       backup_size: 1536000,
+      managed_record_count: 0,
     });
   });
 
@@ -336,16 +346,18 @@ describe('DataGovernanceDashboard restore confirmation flow', () => {
   });
 
   it('does not begin a restore after the dashboard closes during disk-space preflight', async () => {
-    let finish!: (result: { has_enough_space: boolean }) => void;
+    let finish!: (result: { has_enough_space: boolean; managed_record_count: number }) => void;
     mockDataGovernanceApi.checkDiskSpaceForRestore.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     const { unmount } = render(<DataGovernanceDashboard embedded />);
     await navigateToBackupTab();
     fireEvent.click((await screen.findAllByTitle(/恢复|data:governance\.restore/i))[0]);
     const dialog = await screen.findByRole('alertdialog');
-    fireEvent.click(within(dialog).getByRole('button', { name: /^恢复$|^data:governance\.restore$/i }));
-    expect(mockDataGovernanceApi.checkDiskSpaceForRestore).toHaveBeenCalledTimes(1);
+    const confirmBtn = within(dialog).getByRole('button', { name: /^恢复$|^data:governance\.restore$/i });
+    await waitFor(() => expect(confirmBtn).toBeEnabled());
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(mockDataGovernanceApi.checkDiskSpaceForRestore).toHaveBeenCalledTimes(1));
     unmount();
-    await act(async () => { finish({ has_enough_space: true }); });
+    await act(async () => { finish({ has_enough_space: true, managed_record_count: 0 }); });
     expect(mockDataGovernanceApi.restoreBackup).not.toHaveBeenCalled();
   });
 
@@ -404,13 +416,14 @@ describe('DataGovernanceDashboard restore maintenance mode', () => {
     mockDataGovernanceApi.runHealthCheck.mockResolvedValue(healthyHealthCheck);
     mockDataGovernanceApi.getBackupList.mockResolvedValue(sampleBackupList);
     mockDataGovernanceApi.listResumableJobs.mockResolvedValue([]);
-    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(null);
+    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(healthySyncStatus);
     mockDataGovernanceApi.getAuditLogs.mockResolvedValue({ logs: [], total: 0 });
     mockDataGovernanceApi.checkDiskSpaceForRestore.mockResolvedValue({
       has_enough_space: true,
       available_bytes: 10 * 1024 * 1024 * 1024,
       required_bytes: 2 * 1024 * 1024 * 1024,
       backup_size: 1536000,
+      managed_record_count: 0,
     });
   });
 
@@ -629,13 +642,14 @@ describe('DataGovernanceDashboard import ZIP flow', () => {
     mockDataGovernanceApi.runHealthCheck.mockResolvedValue(healthyHealthCheck);
     mockDataGovernanceApi.getBackupList.mockResolvedValue(sampleBackupList);
     mockDataGovernanceApi.listResumableJobs.mockResolvedValue([]);
-    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(null);
+    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(healthySyncStatus);
     mockDataGovernanceApi.getAuditLogs.mockResolvedValue({ logs: [], total: 0 });
     mockDataGovernanceApi.checkDiskSpaceForRestore.mockResolvedValue({
       has_enough_space: true,
       available_bytes: 10 * 1024 * 1024 * 1024,
       required_bytes: 2 * 1024 * 1024 * 1024,
       backup_size: 1536000,
+      managed_record_count: 0,
     });
   });
 
@@ -983,13 +997,14 @@ describe('DataGovernanceDashboard export ZIP flow', () => {
     mockDataGovernanceApi.runHealthCheck.mockResolvedValue(healthyHealthCheck);
     mockDataGovernanceApi.getBackupList.mockResolvedValue(sampleBackupList);
     mockDataGovernanceApi.listResumableJobs.mockResolvedValue([]);
-    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(null);
+    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(healthySyncStatus);
     mockDataGovernanceApi.getAuditLogs.mockResolvedValue({ logs: [], total: 0 });
     mockDataGovernanceApi.checkDiskSpaceForRestore.mockResolvedValue({
       has_enough_space: true,
       available_bytes: 10 * 1024 * 1024 * 1024,
       required_bytes: 2 * 1024 * 1024 * 1024,
       backup_size: 1536000,
+      managed_record_count: 0,
     });
   });
 
@@ -1151,7 +1166,7 @@ describe('DataGovernanceDashboard disk space check for restore', () => {
     mockDataGovernanceApi.runHealthCheck.mockResolvedValue(healthyHealthCheck);
     mockDataGovernanceApi.getBackupList.mockResolvedValue(sampleBackupList);
     mockDataGovernanceApi.listResumableJobs.mockResolvedValue([]);
-    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(null);
+    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(healthySyncStatus);
     mockDataGovernanceApi.getAuditLogs.mockResolvedValue({ logs: [], total: 0 });
   });
 
@@ -1265,13 +1280,14 @@ describe('DataGovernanceDashboard restart dialog after restore', () => {
     mockDataGovernanceApi.runHealthCheck.mockResolvedValue(healthyHealthCheck);
     mockDataGovernanceApi.getBackupList.mockResolvedValue(sampleBackupList);
     mockDataGovernanceApi.listResumableJobs.mockResolvedValue([]);
-    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(null);
+    mockDataGovernanceApi.getSyncStatus.mockResolvedValue(healthySyncStatus);
     mockDataGovernanceApi.getAuditLogs.mockResolvedValue({ logs: [], total: 0 });
     mockDataGovernanceApi.checkDiskSpaceForRestore.mockResolvedValue({
       has_enough_space: true,
       available_bytes: 10 * 1024 * 1024 * 1024,
       required_bytes: 2 * 1024 * 1024 * 1024,
       backup_size: 1536000,
+      managed_record_count: 0,
     });
   });
 

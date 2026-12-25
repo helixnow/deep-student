@@ -1,6 +1,10 @@
 /** Centralized provider/model dialect decisions (provider_quirks.rs). */
+import {
+  DEFAULT_PROVIDER_QUIRKS, getProviderSpec, isMimoHost, type ProviderQuirkSpec,
+} from '../../llm-providers/portable.ts';
 import type { ApiConfig } from '../api.ts';
 import { isMistralChatDialectConfig } from './adapters/mistral.ts';
+import { baseUrlHost } from './protocol.ts';
 import { findReasoningLevelProfile } from './reasoning_level_map.ts';
 import { getPassbackPolicy, type ReasoningPassbackPolicy } from './reasoning_policy.ts';
 
@@ -26,11 +30,15 @@ export interface EndpointQuirks {
   use_mimo_test_payload: boolean;
 }
 
-const FORCED_REASONING_MODEL_PATTERNS = ['codex', 'gpt-oss', '-pro'];
-const OPENAI_O_FAMILIES = ['o1', 'o3', 'o4'];
+const FORCED_REASONING_MODEL_PATTERNS = ['codex', 'gpt-oss', '-pro'] as const;
+const OPENAI_O_FAMILIES = ['o1', 'o3', 'o4'] as const;
 const MODERN_GPT5_NONE_PATTERN = /gpt-5\.[1-9]\d*(?:$|[^0-9])/;
-const INITIAL_GPT5_VARIANTS = ['gpt-5-mini', 'gpt-5-nano'];
+const INITIAL_GPT5_VARIANTS = ['gpt-5-mini', 'gpt-5-nano'] as const;
 const GPT6_SLUG_PATTERN = /^gpt-6\b/i;
+
+const MIMO_QUIRKS: ProviderQuirkSpec = getProviderSpec('mimo')?.quirks ?? DEFAULT_PROVIDER_QUIRKS;
+const MISTRAL_QUIRKS: ProviderQuirkSpec = getProviderSpec('mistral')?.quirks ?? DEFAULT_PROVIDER_QUIRKS;
+const QWEN_QUIRKS: ProviderQuirkSpec = getProviderSpec('qwen')?.quirks ?? DEFAULT_PROVIDER_QUIRKS;
 
 function isGpt6Model(model: string): boolean {
   const slug = model.split('/').at(-1) ?? model;
@@ -38,7 +46,7 @@ function isGpt6Model(model: string): boolean {
 }
 
 function providerFieldMatches(value: string | null | undefined, expected: string): boolean {
-  return value !== null && value !== undefined && value.toLowerCase() === expected;
+  return value !== null && value !== undefined && value.trim().toLowerCase() === expected;
 }
 
 function modelMatchesFamily(model: string, family: string): boolean {
@@ -46,6 +54,21 @@ function modelMatchesFamily(model: string, family: string): boolean {
     || model.startsWith(`${family}-`)
     || model.endsWith(`/${family}`)
     || model.includes(`/${family}-`);
+}
+
+export function isMimoEndpoint(model: string, baseUrl: string): boolean {
+  return model.trim().toLowerCase().startsWith('mimo-v')
+    || isMimoHost(baseUrlHost(baseUrl));
+}
+
+export function isMimoConfig(
+  config: Pick<ApiConfig, 'providerScope' | 'providerType' | 'modelAdapter' | 'model' | 'baseUrl'>,
+  effectiveBaseUrl = config.baseUrl,
+): boolean {
+  return providerFieldMatches(config.providerScope, 'mimo')
+    || providerFieldMatches(config.providerType, 'mimo')
+    || providerFieldMatches(config.modelAdapter, 'mimo')
+    || isMimoEndpoint(config.model, effectiveBaseUrl);
 }
 
 function runtimeReasoningOverride(config: ApiConfig): RuntimeReasoningOverride {
@@ -80,7 +103,7 @@ function runtimeReasoningOverride(config: ApiConfig): RuntimeReasoningOverride {
     && !model.includes('gpt-5.');
   const forcedByPattern = FORCED_REASONING_MODEL_PATTERNS.some((pattern) => model.includes(pattern));
   const forcedOpenaiReasoning = (isCodex || isOpenaiReasoningModel)
-    && (isCodex || forcedGpt6 || forcedByPattern || initialGpt5 || isOpenaiOFamilies(model));
+    && (isCodex || forcedGpt6 || forcedByPattern || initialGpt5 || isOpenaiOFamily);
 
   return {
     force_enabled: isOpenaiProtocol && forcedOpenaiReasoning,
@@ -88,34 +111,27 @@ function runtimeReasoningOverride(config: ApiConfig): RuntimeReasoningOverride {
   };
 }
 
-function isOpenaiOFamilies(model: string): boolean {
-  return OPENAI_O_FAMILIES.some((family) => modelMatchesFamily(model, family));
+function resolvePrimaryQuirkSpec(config: ApiConfig): ProviderQuirkSpec {
+  if (isMimoConfig(config)) return MIMO_QUIRKS;
+  if (isMistralChatDialectConfig(config, config.baseUrl)) return MISTRAL_QUIRKS;
+  return DEFAULT_PROVIDER_QUIRKS;
 }
 
 export function resolveQuirks(config: ApiConfig): ProviderQuirks {
-  const model = config.model.toLowerCase();
-  const modelSlug = model.split('/').at(-1) ?? model;
+  const spec = resolvePrimaryQuirkSpec(config);
   const isQwen = providerFieldMatches(config.providerType, 'qwen')
-    || config.modelAdapter.toLowerCase() === 'qwen';
-  const isMimo = providerFieldMatches(config.providerScope, 'mimo')
-    || providerFieldMatches(config.providerType, 'mimo')
-    || config.modelAdapter.toLowerCase() === 'mimo'
-    || config.baseUrl.toLowerCase().includes('xiaomimimo.com')
-    || model.startsWith('mimo-v');
-  const isMistral = isMistralChatDialectConfig(config, config.baseUrl);
+    || providerFieldMatches(config.modelAdapter, 'qwen');
 
-  const maxTokensField: MaxTokensField = isMimo
-    ? 'max_completion_tokens'
-    : isMistral
-      ? 'max_tokens'
-      : config.isReasoning ? 'max_completion_tokens' : 'max_tokens';
+  const maxTokensField: MaxTokensField = spec.maxTokensField === 'auto'
+    ? (config.isReasoning ? 'max_completion_tokens' : 'max_tokens')
+    : spec.maxTokensField;
 
   return {
     max_tokens_field: maxTokensField,
-    preserve_existing_max_tokens: config.isReasoning && !isMimo && !isMistral,
-    legacy_max_tokens_field: isMimo ? 'max_completion_tokens' : 'max_tokens',
-    sampling_params_allowed: !config.isReasoning || isMimo,
-    strip_tool_choice_on_tool_result: isQwen,
+    preserve_existing_max_tokens: config.isReasoning && spec.preserveExistingMaxTokensOnReasoning,
+    legacy_max_tokens_field: spec.legacyMaxTokensField,
+    sampling_params_allowed: !config.isReasoning || spec.samplingParamPolicy === 'always',
+    strip_tool_choice_on_tool_result: isQwen && QWEN_QUIRKS.stripToolChoiceOnToolResult,
     force_json_response_format: config.model.startsWith('gpt-'),
     reasoning_passback: getPassbackPolicy(config),
     runtime_reasoning: runtimeReasoningOverride(config),
@@ -124,7 +140,6 @@ export function resolveQuirks(config: ApiConfig): ProviderQuirks {
 
 export function resolveEndpointQuirks(model: string, baseUrl: string): EndpointQuirks {
   return {
-    use_mimo_test_payload: model.toLowerCase().startsWith('mimo-v')
-      || baseUrl.toLowerCase().includes('xiaomimimo.com'),
+    use_mimo_test_payload: Boolean(MIMO_QUIRKS.useMimoTestPayload) && isMimoEndpoint(model, baseUrl),
   };
 }

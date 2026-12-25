@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { CryptoPublication } from '../secrets/api.ts';
-import { assertDataSpaceRoot, DataSpace, dirHasData, existingCoreFiles, legacyRootEntryNames, slotFromName, type SlotName, type RestoreCutoverLease } from './locations.ts';
+import { assertDataSpaceRoot, CORE_DATABASES, coreDatabasePath, DataSpace, dirHasData, existingCoreFiles, legacyRootEntryNames, slotFromName, type SlotName, type RestoreCutoverLease } from './locations.ts';
 import { atomicWriteBytes, atomicWriteJson, copyPathDurable, errorText, isDirectory, isFile, movePathPreserving, pathsEqual, readJson, removeFileIfExists, removePath, renameSyncWithRetry, syncDirectory, timestampCompact, utcNow } from './data-space-files.ts';
 import { storageLog } from './logging.ts';
 import { isValidSqliteDatabase } from './repository/data-space.ts';
+import { calculateFileHash } from './backup-common.ts';
 import { shouldPurgeOnStart } from './startup-cleanup.ts';
 import { rustTrim } from '../util/portable.ts';
 
@@ -129,6 +130,7 @@ export class DataSpaceManager extends DataSpace {
       if (switching && !existingCoreFiles(this.slotDir(active)).length && existingCoreFiles(this.slotDir(current)).length) {
         throw new Error(`目标数据槽 ${active} 未找到核心数据库，请检查数据目录后重启`);
       }
+      if (lease) this.checkRestoreSelection(active, current, lease, switching);
       this.checkCoreFiles(active, switching || Boolean(lease));
     }
     if (state.pending !== null) {
@@ -139,6 +141,32 @@ export class DataSpaceManager extends DataSpace {
     await this.publication.recover(this.baseDir, lease ? [lease.backup_id, lease.target_slot] : null);
     // Finalizers run after migrations. Retain the previous slot until activation has completed.
     if (!lease) this.cleanupRestoreTrash(active);
+  }
+  private checkRestoreSelection(slot: SlotName, previous: SlotName, lease: RestoreCutoverLease, switching: boolean): void {
+    const dir = this.slotDir(slot);
+    const files = new Set(existingCoreFiles(dir));
+    const hashes = lease.core_sha256;
+    // Older leases have no hashes. At least prevent losing a database present in the prior slot.
+    const prior = hashes ? null : new Set(existingCoreFiles(this.slotDir(previous)));
+    for (const name of CORE_DATABASES) {
+      const file = coreDatabasePath(dir, name);
+      if (prior && !prior.has(coreDatabasePath(this.slotDir(previous), name))) continue;
+      if (!files.has(file) || !fs.lstatSync(file).isFile()) {
+        throw new Error(`恢复槽缺少核心数据库 ${name}，请保留原文件并检查数据目录后重试`);
+      }
+      // Once pending is consumed, normal startup migrations can change bytes before
+      // the activation acknowledgement. Retrying cleanup must not demand the old hash.
+      if (!switching || !hashes) continue;
+      for (const suffix of ['-wal', '-journal']) {
+        const sidecar = fs.lstatSync(file + suffix, { throwIfNoEntry: false });
+        if (sidecar && (!sidecar.isFile() || sidecar.size > 0)) {
+          throw new Error(`恢复槽核心数据库 ${name} 存在未验证的日志，请保留原文件并检查数据目录后重试`);
+        }
+      }
+      if (calculateFileHash(file) !== hashes[name]) {
+        throw new Error(`恢复槽核心数据库 ${name} 与已验证的备份不一致，请保留原文件并检查数据目录后重试`);
+      }
+    }
   }
   private checkCoreFiles(slot: SlotName, verify: boolean): void {
     for (const file of existingCoreFiles(this.slotDir(slot))) {
@@ -209,14 +237,18 @@ export class DataSpaceManager extends DataSpace {
     this.checkCoreFiles(target, true);
     state.pending = target; this.writeState(state);
   }
-  markRestoreCutoverPending(target: SlotName, backupId: string): void {
+  markRestoreCutoverPending(target: SlotName, backupId: string, coreHashes?: Readonly<Record<string, string>>): void {
     if (!dirHasData(this.slotDir(target))) throw new Error(`恢复目标插槽 ${target} 不存在或为空`);
     if (!rustTrim(backupId)) throw new Error('恢复维护租约缺少 backup_id');
     const state = this.readState(), lease = state.restore_cutover_pending;
     if (lease && (lease.target_slot !== target || lease.backup_id !== backupId)) throw new Error(`已有恢复维护租约: backup=${lease.backup_id}, target=${lease.target_slot}`);
     if (lease) return;
     this.checkCoreFiles(target, false);
-    state.pending = target; state.restore_cutover_pending = { target_slot: target, backup_id: backupId, created_at: utcNow(), activation_committed: false }; this.writeState(state);
+    state.pending = target;
+    state.restore_cutover_pending = {
+      target_slot: target, backup_id: backupId, created_at: utcNow(), activation_committed: false, core_sha256: coreHashes,
+    };
+    this.writeState(state);
   }
   restoreCutoverPending(): RestoreCutoverLease | null { return this.readState().restore_cutover_pending ?? null; }
   markRestoreActivationCommitted(activeDir: string, backupId: string): void {

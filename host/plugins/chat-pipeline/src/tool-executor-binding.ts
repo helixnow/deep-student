@@ -47,6 +47,14 @@ export function bindToolExecutorRegistry(services: Context, registry: ToolExecut
       context.llm_manager = services.get('llm') ?? null;
       context.chat_v2_db = services.chatSession.database;
       context.check_tool_block = init.checkToolBlock;
+      if (init.isFenced !== undefined) {
+        const isFenced = init.isFenced;
+        const origSave = context.saveToolBlock;
+        context.saveToolBlock = function (this: typeof context, result, phase) {
+          if (isFenced()) return;
+          origSave.call(this, result, phase);
+        };
+      }
       context.rag_top_k = init.ragTopK;
       context.rag_enable_reranking = init.ragEnableReranking;
       context.variant_id = init.variantId;

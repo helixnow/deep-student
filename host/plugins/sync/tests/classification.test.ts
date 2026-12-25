@@ -52,3 +52,11 @@ it('[P2-4] chat_v2_compaction_memory_flushes is registered as LocalRuntime / NoC
   expect(isExcludedFromChecksum('chat_v2', 'chat_v2_compaction_memory_flushes')).toBe(true);
   expect(checksumTables('chat_v2').some(candidate => candidate.table_name === 'chat_v2_compaction_memory_flushes')).toBe(false);
 });
+
+it('keeps local operation receipts out of VFS row sync and checksums', () => {
+  for (const table of ['sprint_operations', 'qbank_answer_receipts']) {
+    expect(find('vfs', table).category).toBe('LocalRuntime');
+    expect(isExcludedFromChecksum('vfs', table)).toBe(true);
+    expect(checksumTables('vfs').some(entry => entry.table_name === table)).toBe(false);
+  }
+});

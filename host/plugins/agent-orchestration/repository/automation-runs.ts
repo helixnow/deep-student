@@ -3,6 +3,7 @@
  * 取消/once 收尾与启动回收）。定义 CRUD 在 `automation-definitions.ts`。
  */
 import type { DatabaseHandle, SqlExecutor, SqlValue } from '../../../platform/storage/api.ts';
+import { parseStoredJson } from './session-tools.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import {
   MAX_RUN_HISTORY, MAX_STORED_RUNS_PER_AUTOMATION,
@@ -17,14 +18,17 @@ import {
   automationVersionConflictError, loadAutomation, rowToAutomation,
 } from './automation-definitions.ts';
 
-/** automations.rs:2935–2949（调用方 Rust 全用 `unwrap_or_default()`）。 */
+function deliveryList(parsed: unknown): string[] {
+  return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : [];
+}
+
+function parseDeliveries(raw: string | null, id: string): unknown {
+  return parseStoredJson(raw, 'automation_runs.delivered_json', id);
+}
+
 export function loadRunDeliveries(db: SqlExecutor, runId: string): string[] {
   const raw = db.pluck<string>('SELECT delivered_json FROM automation_runs WHERE id = ?1', [runId]);
-  if (raw === undefined || raw === null) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : [];
-  } catch { return []; }
+  return deliveryList(parseDeliveries(raw ?? null, runId));
 }
 
 export interface PendingNotificationRun {
@@ -43,34 +47,35 @@ export function listPendingNotificationRuns(
   db: SqlExecutor, nowMs: number = Date.now(), limit: number = 8,
 ): PendingNotificationRun[] {
   try {
-    return db.all<Record<string, SqlValue>>(`SELECT r.id, r.attempt, r.status, r.session_id,
-        r.summary, r.error, r.delivered_json, a.name
-      FROM automation_runs r
-      JOIN automation_definitions a ON a.id = r.automation_id
+    const pending: PendingNotificationRun[] = [];
+    if (limit === 0) return pending;
+    const eligible = `FROM automation_runs r JOIN automation_definitions a ON a.id = r.automation_id
       WHERE r.status IN ('success', 'error', 'timeout', 'spawn_error')
-        AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= ?1)
-        AND EXISTS (
-          SELECT 1 FROM json_each(r.delivered_json)
-          WHERE json_each.value = 'notification_pending'
-        )
-      ORDER BY r.updated_at ASC
-      LIMIT ?2`, [formatTimestampMillis(nowMs), limit]).map((row) => {
-      let delivered: string[] = [];
-      try {
-        const parsed: unknown = JSON.parse(text(row.delivered_json) ?? '[]');
-        delivered = Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : [];
-      } catch { delivered = []; }
-      return {
-        run_id: text(row.id) ?? '',
+        AND (r.next_attempt_at IS NULL OR r.next_attempt_at <= ?1)`;
+    const now = formatTimestampMillis(nowMs);
+    const candidates = db.all<{ id: string }>(`SELECT r.id ${eligible} ORDER BY r.updated_at ASC`, [now]);
+    for (const { id } of candidates) {
+      const row = db.get(`SELECT r.attempt, r.status, r.session_id, r.summary, r.error, r.delivered_json, a.name
+        ${eligible} AND r.id = ?2`, [now, id]);
+      if (!row) continue;
+      const parsed = parseDeliveries(text(row.delivered_json), id);
+      // Older rows can contain a single marker or a map of channel markers.
+      const markers = Array.isArray(parsed) ? parsed
+        : parsed && typeof parsed === 'object' ? Object.values(parsed) : [parsed];
+      if (!markers.includes('notification_pending')) continue;
+      pending.push({
+        run_id: id,
         attempt: num(row.attempt),
         status: text(row.status) ?? '',
         session_id: text(row.session_id),
         summary: text(row.summary),
         error: text(row.error),
-        delivered,
+        delivered: deliveryList(parsed),
         automation_name: text(row.name) ?? '',
-      };
-    });
+      });
+      if (pending.length === limit) break;
+    }
+    return pending;
   } catch (error) {
     throw dbError('Failed to query pending notifications', error);
   }
@@ -122,11 +127,9 @@ export function setRunDeliveryMarker(
       }
       if (row === undefined) return false;
       if (row.attempt !== expectedAttempt || row.status !== expectedStatus) return false;
-      let delivered: string[];
-      try {
-        const parsed: unknown = JSON.parse(row.delivered_json);
-        delivered = Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : [];
-      } catch { delivered = []; }
+      const parsed = parseDeliveries(row.delivered_json, runId);
+      if (parsed === undefined) return false;
+      let delivered = deliveryList(parsed);
       const alreadyPresent = delivered.includes(channel);
       if (present === alreadyPresent) return true;
       if (present) delivered.push(channel);
@@ -159,12 +162,7 @@ function runDurationMs(startedAt: string | null, finishedAt: string | null): num
 }
 
 export function rowToRun(row: Record<string, SqlValue>): AutomationRunRecord {
-  const deliveredRaw = text(row.delivered_json) ?? '[]';
-  let delivered: string[] = [];
-  try {
-    const parsed: unknown = JSON.parse(deliveredRaw);
-    if (Array.isArray(parsed)) delivered = parsed.filter((value): value is string => typeof value === 'string');
-  } catch { delivered = []; }
+  const delivered = deliveryList(parseDeliveries(text(row.delivered_json), text(row.id) ?? ''));
   const scheduledFor = text(row.scheduled_for) ?? '';
   const startedAt = text(row.started_at);
   const finishedAt = text(row.finished_at);
@@ -181,16 +179,23 @@ export function rowToRun(row: Record<string, SqlValue>): AutomationRunRecord {
 
 const RUN_COLUMNS = 'id, automation_id, trigger_type, scheduled_for, status, attempt, max_attempts, started_at, finished_at, next_attempt_at, session_id, delivered_json, summary, error, created_at';
 
+function runHistory(db: SqlExecutor, automationId: string | null, limit: number, offset: number): AutomationRunRecord[] {
+  const filter = automationId === null ? '' : 'WHERE automation_id = ?';
+  const scope = automationId === null ? [] : [automationId];
+  const keys = db.all<{ id: string }>(`SELECT id FROM automation_runs ${filter}
+    ORDER BY created_at DESC LIMIT ? OFFSET ?`, [...scope, limit, offset]);
+  return keys.flatMap(({ id }) => {
+    const row = db.get(`SELECT ${RUN_COLUMNS} FROM automation_runs WHERE id = ?1`, [id]);
+    return row ? [rowToRun(row)] : [];
+  });
+}
+
 export function listAutomationRuns(
   db: SqlExecutor, automationId: string | null, limit: number,
 ): AutomationRunRecord[] {
   const bounded = Math.min(200, Math.max(1, Math.trunc(limit)));
   try {
-    const rows = automationId === null
-      ? db.all(`SELECT ${RUN_COLUMNS} FROM automation_runs ORDER BY created_at DESC LIMIT ?1`, [bounded])
-      : db.all(`SELECT ${RUN_COLUMNS} FROM automation_runs WHERE automation_id = ?1 ORDER BY created_at DESC LIMIT ?2`,
-        [automationId, bounded]);
-    return rows.map(rowToRun);
+    return runHistory(db, automationId, bounded, 0);
   } catch (error) {
     throw dbError('Failed to query run history', error);
   }
@@ -203,11 +208,9 @@ export function listAutomationRunsPage(
   const bounded = Math.min(20, Math.max(1, Math.trunc(limit)));
   const filter = automationId === null ? '' : 'WHERE automation_id = ?1 ';
   const scope: SqlValue[] = automationId === null ? [] : [automationId];
-  const page = automationId === null ? 'LIMIT ?1 OFFSET ?2' : 'LIMIT ?2 OFFSET ?3';
   let runs: AutomationRunRecord[];
   try {
-    runs = db.all(`SELECT ${RUN_COLUMNS} FROM automation_runs ${filter}ORDER BY created_at DESC ${page}`,
-      [...scope, bounded, offset]).map(rowToRun);
+    runs = runHistory(db, automationId, bounded, offset);
   } catch (error) {
     throw dbError('Failed to query paged run history', error);
   }
@@ -550,11 +553,9 @@ export function retryOrFinishRun(
     [runId, error, sessionId, nextAttempt, nowString(), expectedAttempt]).changes;
     return changed === 1 ? 'retry_scheduled' : 'superseded';
   }
-  let delivered: string[] = [];
-  try {
-    const parsed: unknown = JSON.parse(text(row.delivered_json) ?? '[]');
-    if (Array.isArray(parsed)) delivered = parsed.filter((value): value is string => typeof value === 'string');
-  } catch { delivered = []; }
+  const parsed = parseDeliveries(text(row.delivered_json) ?? '[]', runId);
+  if (parsed === undefined) return 'superseded';
+  const delivered = deliveryList(parsed);
   if (notifyOnTerminal && !delivered.includes('notification') && !delivered.includes('notification_pending')) {
     delivered.push('notification_pending');
   }

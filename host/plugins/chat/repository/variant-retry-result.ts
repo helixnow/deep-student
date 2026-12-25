@@ -8,7 +8,7 @@ import { incrementSkillVersion, parseSkillState } from '../src/session-skill-sta
 import { databaseNow } from '../src/types.ts';
 import { checkpointBlocks, saveToolBlockRaw, toolReceipt, type ToolReceipt } from './blocks.ts';
 import { databaseOperation } from './errors.ts';
-import { normalizeMessageMeta, normalizeVariant } from './messages.ts';
+import { normalizeMessageMeta, normalizeVariant, type MessageRow } from './messages.ts';
 import { liveRowSql, readableSessionSql } from './sessions.ts';
 import { setVariantSkills, updateVariantColumns } from './variant-mutations.ts';
 import { readRetryQuestion, readRetryReply } from './variant-retry.ts';
@@ -30,6 +30,14 @@ function changed(): never {
   throw new ChatV2Error('Validation', 'The reply changed. Reopen the conversation and retry the current version.');
 }
 
+/** A retry targets one exact turn. Never substitute a different question or
+ * overwrite an unreadable value with a default. Surface a safe diagnostic. */
+function storedJson(raw: string | null, field: string): DbJson {
+  if (raw === null) return null;
+  try { return parseJsonLossless(raw); }
+  catch { throw new ChatV2Error('Validation', `Invalid ${field} in this turn. Reopen the conversation and try again.`); }
+}
+
 /** Reuse admission's exact question (including its canonical inputs and
  * identity) even on older replies without parent_id. A standalone pipeline
  * run can have no user row, and a fresh send can have only attachments. */
@@ -41,15 +49,20 @@ function question(db: SqlExecutor, reply: ChatMessage, freshUserId?: string): st
     [reply.sessionId, reply.id])) return null;
     return JSON.stringify(readRetryQuestion(db, reply));
   }
-  const user = db.get(`SELECT m.id, m.timestamp, m.persistent_stable_id, m.parent_id, m.supersedes,
-      m.block_ids_json, m.attachments_json,
-      json_extract(m.meta_json, '$.canonicalContent', '$.contextSnapshot') AS input_snapshot FROM chat_v2_messages m
+  const row = db.get<Pick<MessageRow, 'id' | 'timestamp' | 'persistent_stable_id' | 'parent_id' | 'supersedes'
+    | 'block_ids_json' | 'attachments_json' | 'meta_json'>>(`SELECT m.id, m.timestamp, m.persistent_stable_id, m.parent_id, m.supersedes,
+      m.block_ids_json, m.attachments_json, m.meta_json FROM chat_v2_messages m
     WHERE m.session_id = ?1 AND m.id = ?2 AND m.role = 'user' AND ${liveRowSql(db, 'm')}`, [reply.sessionId, freshUserId]);
-  if (!user) changed();
-  const content = db.all(`SELECT b.id, b.content FROM chat_v2_blocks b
+  if (!row) changed();
+  const { meta_json, ...user } = row;
+  const meta = storedJson(meta_json, 'meta_json');
+  const input_snapshot = meta_json === null ? null : isJsonObject(meta)
+    ? stringifyJsonLossless([meta.canonicalContent ?? null, meta.contextSnapshot ?? null]) : '[null,null]';
+  const keys = db.all<{ id: string }>(`SELECT b.id FROM chat_v2_blocks b
     WHERE b.message_id = ?1 AND b.block_type = 'content' AND ${liveRowSql(db, 'b')}
     ORDER BY b.block_index, b.rowid`, [freshUserId]);
-  return JSON.stringify([user, content]);
+  const content = keys.map(({ id }) => db.one('SELECT id, content FROM chat_v2_blocks WHERE id = ?1', [id]));
+  return JSON.stringify([{ ...user, input_snapshot }, content]);
 }
 
 function identity(message: ChatMessage, value: Version): string {
@@ -58,19 +71,49 @@ function identity(message: ChatMessage, value: Version): string {
     value.id ?? null, value.createdAt ?? null, value.modelId ?? null, value.configId ?? null, value.status ?? null, value.blockIds ?? null]);
 }
 
+/** readRetryReply has already validated an array of objects in this transaction.
+ * Split only at the outer object boundaries. Copy unselected siblings verbatim,
+ * including unknown fields, escape sequences and exact number spellings. */
+function versionSlices(raw: string): string[] {
+  const slices: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let quoted = false;
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i];
+    if (quoted && char === '\\') { i++; continue; }
+    if (char === '"') quoted = !quoted;
+    if (quoted) continue;
+    if (char === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (char === '}') {
+      depth--;
+      if (depth === 0) slices.push(raw.slice(start, i + 1));
+    }
+  }
+  return slices;
+}
+
+function encodeVersions(slices: string[]): string {
+  return `[${slices.join(',')}]`;
+}
+
 function load(db: SqlExecutor, sessionId: string, messageId: string, ids: readonly string[]) {
   const { stored, message } = readRetryReply(db, sessionId, messageId, ids.length > 1);
   const entries = new Map<string, Entry>();
-  const rows = db.all<{ idx: number; value: string }>(`SELECT j.key AS idx, j.value
-    FROM chat_v2_messages m, json_each(m.variants_json) j
-    WHERE m.id = ?1 AND json_extract(j.value, '$.id') IN (SELECT value FROM json_each(?2))`,
-  [messageId, JSON.stringify(ids)]);
-  for (const row of rows) {
-    const value = parseJsonLossless(row.value);
-    if (!isJsonObject(value) || typeof value.id !== 'string') changed();
-    entries.set(value.id, { index: row.idx, value, identity: identity(message, value) });
+  const raw = db.pluck<string | null>('SELECT variants_json FROM chat_v2_messages WHERE id = ?1', [messageId]);
+  if (raw === undefined) changed();
+  const versions = versionSlices(raw ?? '[]');
+  if (versions.length !== stored.variants.length) changed();
+  const requested = new Set(ids);
+  for (const [index, { id }] of stored.variants.entries()) {
+    if (!requested.has(id)) continue;
+    const value = storedJson(versions[index]!, 'variants_json');
+    if (!isJsonObject(value) || value.id !== id) changed();
+    entries.set(id, { index, value, identity: identity(message, value) });
   }
-  return { ...stored, entries, message };
+  return { ...stored, entries, message, versions };
 }
 
 function unfinished(v: Version): boolean {
@@ -148,9 +191,10 @@ export function toolRound(reserved: Reservation, variantId: string, textCount: n
       const ids = current.variants[entry.index]!.blockIds;
       if (ids.includes(block.id) || current.blockIds.includes(block.id)) changed();
       checkNewBlocks(db, [block.id]);
-      updateVariantColumns(db, messageId, 'variants_json = json_insert(variants_json, ?, ?)',
-        [`$[${entry.index}].blockIds[#]`, block.id]);
-      next = identity(current.message, { ...entry.value, blockIds: [...ids, block.id] });
+      entry.value.blockIds = [...ids, block.id];
+      current.versions[entry.index] = stringifyJsonLossless(entry.value);
+      updateVariantColumns(db, messageId, 'variants_json = ?', [encodeVersions(current.versions)]);
+      next = identity(current.message, entry.value);
     }
     db.afterCommit(() => {
       reserved.versions.set(variantId, next);
@@ -192,9 +236,8 @@ export function append(db: SqlExecutor, reserved: Reservation, siblings: readonl
   const current = load(db, sessionId, messageId, ids);
   if (question(db, current.message) !== reserved.question || ids.some(id => !matches(reserved, id, current.entries.get(id)))) changed();
   if (siblings.length) {
-    const paths = siblings.map(() => "'$[#]', json(?)").join(', ');
-    updateVariantColumns(db, messageId, `variants_json = json_insert(variants_json, ${paths})`,
-      siblings.map(v => JSON.stringify(normalizeVariant(v))));
+    for (const sibling of siblings) current.versions.push(JSON.stringify(normalizeVariant(sibling)));
+    updateVariantColumns(db, messageId, 'variants_json = ?', [encodeVersions(current.versions)]);
   }
   const result = capture(db, sessionId, messageId, [...ids, ...siblings.map(v => v.id)]);
   // The retry command chose its first reservation. A prior version may
@@ -211,13 +254,21 @@ export function checkNewMessage(db: SqlExecutor, sessionId: string, messageId: s
 }
 
 export function checkNewBlocks(db: SqlExecutor, ids: readonly string[]): void {
-  if (new Set(ids).size !== ids.length || db.pluck(
-    'SELECT 1 FROM chat_v2_blocks WHERE id IN (SELECT value FROM json_each(?1)) LIMIT 1', [JSON.stringify(ids)])) changed();
+  if (new Set(ids).size !== ids.length) changed();
+  for (let start = 0; start < ids.length; start += 500) {
+    const batch = ids.slice(start, start + 500);
+    if (db.pluck(`SELECT 1 FROM chat_v2_blocks WHERE id IN (${batch.map(() => '?').join(',')}) LIMIT 1`, batch)) changed();
+  }
 }
 
 export function checkSavedBlocks(db: SqlExecutor, messageId: string, ids: readonly string[]): void {
-  const count = db.pluck<number>(`SELECT COUNT(*) FROM chat_v2_blocks b WHERE b.message_id = ?1
-    AND ${liveRowSql(db, 'b')} AND b.id IN (SELECT value FROM json_each(?2))`, [messageId, JSON.stringify(ids)]);
+  const unique = [...new Set(ids)];
+  let count = 0;
+  for (let start = 0; start < unique.length; start += 500) {
+    const batch = unique.slice(start, start + 500);
+    count += db.pluck<number>(`SELECT COUNT(*) FROM chat_v2_blocks b WHERE b.message_id = ?
+      AND ${liveRowSql(db, 'b')} AND b.id IN (${batch.map(() => '?').join(',')})`, [messageId, ...batch])!;
+  }
   if (count !== ids.length) throw new ChatV2Error('Database', 'Could not save the reply content. Please try again.');
 }
 
@@ -254,6 +305,23 @@ function restoreSkills(db: SqlExecutor, sessionId: string, value: Version): void
   setVariantSkills(db, sessionId, { ...state, branchLocalSkillIds: [], legacyMigrated: false });
 }
 
+/** JSON Merge Patch removes null-valued fields and replaces arrays atomically. */
+function mergePatch(target: DbJson | undefined, patch: DbJson): DbJson {
+  if (!isJsonObject(patch)) return patch;
+  const fields = new Map(Object.entries(isJsonObject(target) ? target : {}));
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) fields.delete(key);
+    else fields.set(key, mergePatch(fields.get(key), value));
+  }
+  return Object.fromEntries(fields);
+}
+
+function patchedColumn(db: SqlExecutor, messageId: string, column: 'meta_json' | 'shared_context_json', patch: unknown): string {
+  const raw = db.pluck<string | null>(`SELECT ${column} FROM chat_v2_messages WHERE id = ?1`, [messageId]);
+  if (raw === undefined) changed();
+  return stringifyJsonLossless(mergePatch(storedJson(raw, column), parseJsonLossless(JSON.stringify(patch))));
+}
+
 /** Recheck ownership under BEGIN IMMEDIATE. Only an unchanged selection can
  * follow the successful result. Return whether this run made the selection. */
 export function commit(db: SqlExecutor, reserved: Reservation, results: Variant[], ids: string[],
@@ -261,8 +329,6 @@ export function commit(db: SqlExecutor, reserved: Reservation, results: Variant[
   const { sessionId, messageId } = reserved;
   const current = load(db, sessionId, messageId, results.map(v => v.id));
   if (question(db, current.message, reserved.freshUserId) !== reserved.question) changed();
-  const paths: string[] = [];
-  const values: string[] = [];
   const receipts = new Set<string>();
   const versionIds: string[] = [];
   for (const result of results) {
@@ -289,8 +355,7 @@ export function commit(db: SqlExecutor, reserved: Reservation, results: Variant[
     }
     versionIds.push(...blockIds);
     patchVersion(entry.value, { ...result, blockIds }, !!parallel);
-    paths.push('?, json(?)');
-    values.push(`$[${entry.index}]`, stringifyJsonLossless(entry.value));
+    current.versions[entry.index] = stringifyJsonLossless(entry.value);
   }
   const referenced = new Set([...current.sharedIds, ...current.blockIds, ...current.variants.flatMap(v => v.blockIds)]);
   if (ids.some(id => referenced.has(id))) changed();
@@ -299,17 +364,19 @@ export function commit(db: SqlExecutor, reserved: Reservation, results: Variant[
   // already exist at message level, but their surrounding text arrives now.
   const owned = new Set(versionIds);
   const blockIds = [...current.blockIds.filter(id => !receipts.has(id)), ...ids.filter(id => !owned.has(id)), ...versionIds];
-  const fields = [`variants_json = json_set(variants_json, ${paths.join(', ')})`];
+  const fields = ['variants_json = ?'];
+  const values = [encodeVersions(current.versions)];
   if (select && parallel?._meta) {
-    fields.push("meta_json = json_patch(COALESCE(meta_json, '{}'), ?)");
-    values.push(JSON.stringify(normalizeMessageMeta(parallel._meta)));
+    fields.push('meta_json = ?');
+    values.push(patchedColumn(db, messageId, 'meta_json', normalizeMessageMeta(parallel._meta)));
   } else if (select && results.some(v => v.id === active && v.status === 'success')
     && (current.message._meta?.terminalError || current.message._meta?.stoppedByUser)) {
-    fields.push("meta_json = json_remove(meta_json, '$.stoppedByUser', '$.terminalError', '$.usage')");
+    fields.push('meta_json = ?');
+    values.push(patchedColumn(db, messageId, 'meta_json', { stoppedByUser: null, terminalError: null, usage: null }));
   }
   if (parallel?.sharedContext && Object.keys(parallel.sharedContext).length) {
-    fields.push("shared_context_json = json_patch(COALESCE(shared_context_json, '{}'), ?)");
-    values.push(JSON.stringify(parallel.sharedContext));
+    fields.push('shared_context_json = ?');
+    values.push(patchedColumn(db, messageId, 'shared_context_json', parallel.sharedContext));
   }
   updateVariantColumns(db, messageId, `${fields.join(', ')}, block_ids_json = ?, active_variant_id = ?`,
     [...values, JSON.stringify(blockIds), select ? active : current.activeVariantId]);
@@ -321,16 +388,14 @@ export function commit(db: SqlExecutor, reserved: Reservation, results: Variant[
  * somebody else. Release only our own still-busy versions. */
 export function settle(db: SqlExecutor, reserved: Reservation, error: string | null): void {
   const { sessionId, messageId, versions } = reserved;
-  const { entries } = load(db, sessionId, messageId, [...versions.keys()]);
-  const patches: string[] = [];
-  const values: string[] = [];
+  const { entries, versions: stored } = load(db, sessionId, messageId, [...versions.keys()]);
+  let updated = false;
   for (const [id, entry] of entries) {
     if (!matches(reserved, id, entry) || !unfinished(entry.value)) continue;
     entry.value.status = error === null ? 'cancelled' : 'error';
     if (error === null) delete entry.value.error; else entry.value.error = error;
-    patches.push('?, json(?)');
-    values.push(`$[${entry.index}]`, stringifyJsonLossless(entry.value));
+    stored[entry.index] = stringifyJsonLossless(entry.value);
+    updated = true;
   }
-  if (patches.length) updateVariantColumns(db, messageId,
-    `variants_json = json_set(variants_json, ${patches.join(', ')})`, values);
+  if (updated) updateVariantColumns(db, messageId, 'variants_json = ?', [encodeVersions(stored)]);
 }

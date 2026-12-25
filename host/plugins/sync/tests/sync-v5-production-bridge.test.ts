@@ -13,6 +13,7 @@ import { importSyncData, writeSyncExportData } from '../src/transfer-commands.ts
 import type { SyncContext } from '../src/dependencies.ts';
 import type { LocalSyncCommandPorts } from '../src/sync-command-needs.ts';
 import { parseSyncChange, serializeSyncChange, type EngineChange } from '../src/change-payload.ts';
+import * as registry from '../src/classification-registry.ts';
 import { Hlc } from '../src/hlc.ts';
 import { readUnknownFieldsForRoundTrip } from '../src/unknown-fields.ts';
 import { ensureConflictTable, saveConflictRecord } from '../repository/conflict-resolver.ts';
@@ -1905,12 +1906,109 @@ describe('Sync V5 production SQLite/Host bridge', () => {
     expect(b.db.one<{ col_hlc: string }>("SELECT col_hlc FROM __sync_v5_column_versions WHERE col_name='future'")).toEqual(original);
   });
 
+  it('excludes local drafts, installation seeds and unreferenced version bodies when capturing a journal', async () => {
+    const f = setup(), { options, db } = f.device('A');
+    const chat = database(), mistakes = database();
+    const sync = new SyncV5RuntimeCoordinator({ ...options, databases: new Map([['vfs', db], ['chat_v2', chat], ['mistakes', mistakes]]) });
+    for (const target of [db, chat, mistakes]) localLogs(target);
+    chat.exec(`ALTER TABLE chat_v2_sessions ADD COLUMN metadata_json TEXT;
+      INSERT INTO chat_v2_sessions(id,title,metadata_json) VALUES ('draft',null,'{"chatV2Draft":{"hidden":true}}'),('visible','kept',null);
+      INSERT INTO __change_log VALUES(1,'chat_v2_sessions','draft','INSERT','2026-01-01',0),
+        (2,'chat_v2_sessions','visible','INSERT','2026-01-01',0)`);
+    mistakes.exec(`CREATE TABLE anki_decks(id TEXT PRIMARY KEY,name TEXT,description TEXT,config_json TEXT,deleted_at TEXT,
+        created_at TEXT,device_id TEXT,local_version INTEGER);
+      INSERT INTO anki_decks VALUES ('deck_default','Default','Default flashcard deck for FSRS reviews',
+        '{"desired_retention":0.9}',NULL,'2026-07-09T00:00:00Z',NULL,0);
+      INSERT INTO __change_log VALUES(1,'anki_decks','deck_default','INSERT','2026-01-01',0)`);
+    db.exec(`CREATE TABLE resources(id TEXT PRIMARY KEY,data TEXT);
+      CREATE TABLE mindmap_versions(resource_id TEXT);
+      INSERT INTO mindmap_versions VALUES ('archived');
+      INSERT INTO resources VALUES ('archived','private-text');
+      INSERT INTO __change_log VALUES(1,'resources','archived','UPDATE','2026-01-01',0)`);
+    sync.captureUnboundLocalChangeLogs();
+    const ids = () => db.all<{ payload: string }>('SELECT payload FROM __sync_v5_runtime_ops ORDER BY seq')
+      .map(row => parseSyncChange(decodeV5Json<V5RuntimeOperation>(row.payload).change).record_id);
+    expect(ids()).toEqual(['visible']);
+    chat.run("UPDATE chat_v2_sessions SET title='now visible' WHERE id='draft'");
+    sync.captureUnboundLocalChangeLogs();
+    expect(ids()).toEqual(['visible', 'draft']);
+  });
+
+  it('rejects direct local-only inputs before assigning sequences and allows an ordinary retry', async () => {
+    const f = setup(), a = f.device('A'), b = f.device('B');
+    const remove = (table: string) => change('private-key', null, 'vfs', table, 'Delete');
+    for (const blocked of [
+      remove('__plugin_sync_records'), remove('study_time_daily'),
+      { ...remove('__plugin_sync_records'), change_log_id: 13 },
+      remove('SQLITE_SEQUENCE'), remove('Study_Time_Daily'),
+    ]) {
+      await expect(a.sync.publishChangesToV5Cloud([change('one'), blocked]))
+        .rejects.toThrow(/^\[E_SYNC_V5_LOCAL_INPUT\] (?!.*private-key)/);
+    }
+    expect(a.db.pluck('SELECT seq FROM __sync_v5_runtime_state')).toBe('0');
+    const result = await a.sync.publishChangesToV5Cloud([
+      change('one'), change('two', { title: 'ok' }, 'vfs', 'plugin_cards'),
+    ]);
+    expect(result).toEqual({ published: 2 });
+    expect(a.db.all('SELECT seq FROM __sync_v5_runtime_ops ORDER BY seq')).toEqual([{ seq: '1' }, { seq: '2' }]);
+    expect(a.db.pluck('SELECT count(*) FROM __sync_v5_change_log_bindings_v2')).toBe(0);
+    expect(await b.sync.pullAndApplyFromV5Cloud()).toEqual({ applied: 2, downloadedEntries: 2 });
+    expect(b.db.pluck('SELECT title FROM plugin_cards')).toBe('ok');
+    expect(b.db.pluck('SELECT count(*) FROM __sync_quarantine_records')).toBe(0);
+  });
+
+  it.each([
+    { writer: 'A', attempted: 0, captured: 0 },
+    { writer: 'A', attempted: 1, captured: 1 },
+    { writer: 'old', attempted: 0, captured: 1 },
+    { writer: 'old', attempted: 1, captured: 1 },
+  ])('stops before changing an outbox with a private operation from $writer (attempted=$attempted)', async ({ writer, attempted, captured }) => {
+    const f = setup(), { db, options, sync } = f.device('A');
+    localLogs(db);
+    db.exec(`INSERT INTO __change_log VALUES(1,'__plugin_sync_records','private-key','DELETE','2026-01-01',0);
+      INSERT INTO notes(id,title) VALUES ('next','ordinary')`);
+    // The plugin table itself no longer exists. Only the old outbound payload identifies it.
+    const incarnation = writer === 'A' ? sync.incarnationId : 'retired';
+    const hlc = new Hlc(1000n, 0).toString();
+    const input = { ...change('private-key', null, 'vfs', '__plugin_sync_records', 'Delete'),
+      change_log_id: 1, changed_at: hlc, source_device_id: writer, source_seq: 1n };
+    const payload = encodeV5Json({ deviceId: writer, incarnationId: incarnation, seq: 1n,
+      change: serializeSyncChange(input), versions: {} });
+    insertV5RuntimeOp(db, 'repo', writer, incarnation, '1', payload);
+    if (writer === 'A') updateV5RuntimeSeqAndHlc(db, '1', hlc, 'repo', writer);
+    db.run('UPDATE __sync_v5_runtime_ops SET head_attempted=?,local_captured=?', [attempted, captured]);
+    const writes = vi.spyOn(f.storage, 'put');
+    const snapshot = () => ['__sync_v5_runtime_ops', '__sync_v5_runtime_state', '__sync_v5_change_log_bindings_v2',
+      '__sync_v5_runtime_receipts', '__change_log', '__sync_applied_ops'].map(table => db.all(`SELECT * FROM ${table}`));
+    const before = snapshot();
+    const blocked = /^\[E_SYNC_V5_LOCAL_OUTBOX\] (?!.*private-key)/;
+    await expect(sync.publishChangesToV5Cloud([change('new')])).rejects.toThrow(blocked);
+    const restarted = new SyncV5RuntimeCoordinator(options);
+    await expect(restarted.pullAndApplyFromV5Cloud()).rejects.toThrow(blocked);
+    expect(() => restarted.captureUnboundLocalChangeLogs()).toThrow(blocked);
+    expect(writes).not.toHaveBeenCalled();
+    expect(db.pluck("SELECT count(*) FROM sqlite_master WHERE name='__sync_v5_unconfirmed_head_records'")).toBe(0);
+    expect(snapshot()).toEqual(before);
+    // A different repository on the same device must remain usable.
+    const other = new SyncV5RuntimeCoordinator({ ...options, repoId: 'other' });
+    expect(await other.publishChangesToV5Cloud([change('safe')])).toEqual({ published: 1 });
+  });
+
   it('quarantines a remote delete of a backup-only table and keeps local study time intact', async () => {
     const f = setup(), a = f.device('A'), b = f.device('B');
     for (const db of [a.db, b.db]) db.exec('CREATE TABLE study_time_daily(date TEXT PRIMARY KEY,seconds INTEGER,updated_at INTEGER)');
     b.db.run("INSERT INTO study_time_daily VALUES('2026-01-01',2400,1)");
-    await a.sync.publishChangesToV5Cloud([change('2026-01-01', null, 'vfs', 'study_time_daily', 'Delete')]);
-    expect(await b.sync.pullAndApplyFromV5Cloud()).toMatchObject({ applied: 0 });
+    // Only the legacy sender sees a registry that predates the backup-only classification.
+    const legacy = registry.syncClassificationRegistry().filter(row => row.table_name !== 'study_time_daily');
+    const senderRegistry = vi.spyOn(registry, 'syncClassificationRegistry').mockReturnValue(legacy);
+    try {
+      expect(await a.sync.publishChangesToV5Cloud([change('2026-01-01', null, 'vfs', 'study_time_daily', 'Delete')]))
+        .toEqual({ published: 1 });
+    } finally {
+      senderRegistry.mockRestore();
+    }
+    expect(await b.sync.pullAndApplyFromV5Cloud()).toEqual({ applied: 0, downloadedEntries: 1 });
+    expect(await b.sync.pullAndApplyFromV5Cloud()).toEqual({ applied: 0, downloadedEntries: 0 });
     expect(b.db.pluck('SELECT count(*) FROM __sync_quarantine_records')).toBe(1);
     expect(b.db.pluck('SELECT seconds FROM study_time_daily')).toBe(2400);
   });

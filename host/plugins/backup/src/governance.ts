@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { getAvailableDiskSpace } from '../../../platform/storage/backup-common.ts';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type {
   AuditLogPagedResponse, DatabaseDetailResponse, DatabaseHealthStatus, DatabaseStatusResponse,
@@ -36,7 +36,7 @@ import {
   newAuditLog, queryAuditLogsPaged, saveAuditLog, toAuditLogResponse, withAuditDetails,
   type AuditQueryResult,
 } from '../repository/audit.ts';
-import { foreignKeyCheckIterator, quickCheck, recentFailedMigrations } from '../repository/diagnostics.ts';
+import { foreignKeyCheckIterator, quickCheck, recentFailedMigrations, workspaceName } from '../repository/diagnostics.ts';
 import { toRfc3339 } from '../../../platform/time/index.ts';
 import { ioMessage } from './io.ts';
 import type { Operations } from './operations.ts';
@@ -66,6 +66,65 @@ interface AuditHealth {
 }
 
 type SandboxSlot = 'slotC' | 'slotD';
+
+// Only inspect directory entries and the existing chat index. Opening a retained
+// database can replay a journal and change the very files being investigated.
+function workspaceRecoveryIssues(ctx: Context, activeDir: string): StartupComponentIssue[] {
+  const issues: StartupComponentIssue[] = [];
+  const workspaces = join(activeDir, 'workspaces');
+  const names = new Map<string, string | null>();
+  const nameOf = (id: string) => {
+    if (!names.has(id)) {
+      try { names.set(id, workspaceName(ctx.storage.database('chat_v2'), id)); }
+      catch { names.set(id, null); } // The index may itself be unavailable.
+    }
+    return names.get(id) ?? null;
+  };
+  for (const [component, dir, pattern] of [
+    ['workspace_conflicts', workspaces, /^ws_([\w-]+)\.db\.conflict-(?:([\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})|[^/\\]+-\d{17})$/iu],
+    ['workspace_recovery', join(activeDir, '.workspace-recovery'), /^ws_([\w-]+)\.db(?:-wal|-shm|-journal)?$/u],
+  ] as const) {
+    try {
+      const directory = lstatSync(dir, { throwIfNoEntry: false });
+      if (!directory) continue;
+      if (!directory.isDirectory()) throw new Error('Expected a workspace directory');
+      const files: Array<{
+        workspaceId: string; name: string | null; path: string; mtime: number; size: number;
+        source: 'original' | 'late_commit' | 'snapshot'; main: 'missing' | 'present' | 'unknown';
+      }> = [];
+      const canCheckMain = dir === workspaces || lstatSync(workspaces, { throwIfNoEntry: false })?.isDirectory();
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const match = pattern.exec(entry.name);
+        if (!match || !entry.isFile()) continue;
+        const file = join(dir, entry.name);
+        const stat = lstatSync(file, { throwIfNoEntry: false });
+        if (!stat?.isFile()) continue;
+        const id = match[1]!;
+        const main = canCheckMain ? lstatSync(join(workspaces, `ws_${id}.db`), { throwIfNoEntry: false }) : null;
+        files.push({
+          workspaceId: id, name: nameOf(id), path: relative(ctx.app.dataDir, file),
+          mtime: stat.mtimeMs, size: stat.size,
+          source: component === 'workspace_recovery' ? 'original' : match[2] ? 'late_commit' : 'snapshot',
+          main: main === null ? 'unknown' : !main ? 'missing' : main.isFile() ? 'present' : 'unknown',
+        });
+      }
+      // Slot restore can rewrite mtimes in copy order. Prioritize rescued commits,
+      // then compare the 17-digit snapshot timestamps as strings to keep every digit.
+      const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+      files.sort((a, b) => Number(b.source === 'late_commit') - Number(a.source === 'late_commit')
+        || (a.source === 'snapshot' && b.source === 'snapshot' ? compare(b.path.slice(-17), a.path.slice(-17)) : 0)
+        || b.mtime - a.mtime
+        || compare(a.path, b.path));
+      // One JSON record per line keeps names with newlines unambiguous in the string reason.
+      if (files.length) issues.push({
+        component, status: 'degraded', reason: files.map(file => JSON.stringify(file)).join('\n'), dependency: null,
+      });
+    } catch {
+      issues.push({ component, status: 'degraded', reason: null, dependency: null });
+    }
+  }
+  return issues;
+}
 
 export class Governance {
   readonly ctx: Context;
@@ -534,12 +593,18 @@ export class Governance {
   getMaintenanceStatus(): MaintenanceStatusResponse {
     const blocked = this.operations.blockedComponents();
     const health = startupComponentHealth(this.ctx.storage);
+    const operation = this.operations.current();
+    const issues = [...(health?.issues ?? [])];
+    // During maintenance, clients interpret component issues as a restart requirement.
+    if (blocked.length === 0 && !operation) {
+      issues.push(...workspaceRecoveryIssues(this.ctx, this.activeDir));
+    }
     return {
       is_in_maintenance_mode: blocked.length > 0,
       blocked_components: blocked,
-      current_operation: this.operations.current(),
+      current_operation: operation,
       component_health: health?.snapshot ?? null,
-      component_issues: health?.issues ?? [],
+      component_issues: issues,
     };
   }
 

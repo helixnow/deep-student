@@ -269,6 +269,20 @@ export function attachPracticeVerdicts(db: SqlExecutor, questions: Question[]): 
   }
 }
 
+// Sync holds the question update while a conflict is open, but submission
+// deletes are independent records. Check the whole reset scope before writing.
+export function pendingResetQuestion(
+  db: SqlExecutor, scope: { examId: string } | { questionIds: readonly string[] },
+): string | undefined {
+  const byExam = 'examId' in scope;
+  const target = byExam ? 'q.exam_id = ?1' : 'q.id IN (SELECT value FROM json_each(?1))';
+  return db.pluck<string>(`SELECT q.id FROM questions q
+    JOIN __sync_conflicts c ON c.table_name = 'questions' AND c.record_id = q.id
+    WHERE c.resolved_at IS NULL AND q.deleted_at IS NULL AND ${target}
+      AND NOT EXISTS (SELECT 1 FROM exam_sheets e WHERE e.id = q.exam_id AND e.deleted_at IS NOT NULL)
+    LIMIT 1`, [byExam ? scope.examId : JSON.stringify(scope.questionIds)]);
+}
+
 export function getQuestion(db: SqlExecutor, questionId: string): Question | null {
   const row = db.get<QuestionRow>(`SELECT ${COLUMNS} FROM questions WHERE id = ?1 AND deleted_at IS NULL`, [questionId]);
   if (!row) return null;

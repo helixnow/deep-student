@@ -17,7 +17,7 @@ import {
   notifyErrorDeduped,
 } from './data-governance/localizeCloudError';
 import { cn } from '@/lib/utils';
-import { readSyncDestination, runWithSyncRequest } from './cloud-sync/syncRetry';
+import { useManualSyncPreflight, confirmManualSync, readSyncDestination, runWithSyncRequest } from './cloud-sync/syncRetry';
 import { isSyncCancellation, readQuarantineCount } from './cloud-sync/syncOutcome';
 
 export async function probeStoredCloudConfigured(options?: {
@@ -160,6 +160,7 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
       ? Boolean(cloudConfiguredOverride || storedConfigured)
       : storedConfigured;
 
+  const beginManualSync = useManualSyncPreflight('settings-quick-sync');
   const handleQuickSync = useCallback(async () => {
     if (isSyncing || localRunning || useGlobalSyncStore.getState().isSyncing) return;
     if (useGlobalSyncStore.getState().hasUnsavedCloudDraft) {
@@ -167,6 +168,11 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
       return;
     }
 
+    const { strategySave } = useGlobalSyncStore.getState();
+    if (strategySave === 'saving' || useGlobalSyncStore.getState().refreshStrategyReview()) {
+      showGlobalNotification('warning', t(strategySave === 'saving' ? 'common:saving' : 'data:governance.sync_strategy_review'));
+      return;
+    }
     setLocalRunning(true);
     try {
       const target = readSyncDestination();
@@ -174,14 +180,15 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
         await runWithSyncRequest({ direction: 'bidirectional', target }, onSyncTrigger);
         return;
       }
-      if (!useGlobalSyncStore.getState().beginSync('settings-quick-sync')) {
+      const preflight = beginManualSync();
+      if (!preflight) {
         showGlobalNotification('warning', t('data:governance.sync_already_running'));
         return;
       }
 
       let syncGeneration: number | null = null;
       try {
-        const cloudConfig = await cloudApi.loadStoredCloudStorageConfigWithCredentials();
+        const cloudConfig = await preflight.wait(cloudApi.loadStoredCloudStorageConfigWithCredentials());
         if (!cloudConfig) {
           setStoredConfigured(false);
           showGlobalNotification('warning', t('data:governance.cloud_sync_not_configured'));
@@ -198,11 +205,12 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
         }
         enterMaintenanceMode(t('data:governance.maintenance_sync'));
         syncGeneration = useSystemStatusStore.getState().maintenanceGeneration;
-        const gap = await DataGovernanceApi.detectPruneGap(cloudConfig);
+        const gap = await preflight.wait(DataGovernanceApi.detectPruneGap(cloudConfig));
         if (syncGeneration !== useSystemStatusStore.getState().maintenanceGeneration) {
           showGlobalNotification('warning', t('common:maintenance.banner_description'));
           return;
         }
+        if (typeof gap?.has_gap !== 'boolean') throw new Error(t('data:governance.sync_failed'));
         if (gap.has_gap) {
           throw new Error(
             gap.gap_details ??
@@ -213,13 +221,15 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
           );
         }
 
-        const strategy = await useGlobalSyncStore.getState().hydrateSyncStrategy();
+        const strategy = await preflight.wait(useGlobalSyncStore.getState().hydrateSyncStrategy());
         if (syncGeneration !== useSystemStatusStore.getState().maintenanceGeneration) return;
         if (useGlobalSyncStore.getState().hasUnsavedCloudDraft) {
           showGlobalNotification('warning', t('data:governance.unsaved_cloud_draft_sync_warning'));
           return;
         }
-        const result = await runSyncWithProgress('bidirectional', cloudConfig, strategy);
+        const result = await runSyncWithProgress('bidirectional', cloudConfig, strategy, undefined,
+          confirmManualSync(cloudConfig, t('data:governance.sync_settings_changed'),
+            () => syncGeneration === useSystemStatusStore.getState().maintenanceGeneration, preflight));
         if (!result.success && isSyncCancellation(result.error_message)) {
           showGlobalNotification('info', t('data:governance.sync_cancelled'));
           return;
@@ -285,6 +295,9 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
             ),
           );
         }
+      } catch (error) {
+        if (!preflight.signal.aborted) throw error;
+        showGlobalNotification('info', t('data:governance.sync_cancelled'));
       } finally {
         useGlobalSyncStore.getState().endSync();
         if (syncGeneration === useSystemStatusStore.getState().maintenanceGeneration) {
@@ -308,7 +321,7 @@ export const QuickSyncNowButton: React.FC<QuickSyncNowButtonProps> = ({
     } finally {
       setLocalRunning(false);
     }
-  }, [enterMaintenanceMode, exitMaintenanceMode, i18n?.language, isSyncing, localRunning, onSyncTrigger, t]);
+  }, [beginManualSync, enterMaintenanceMode, exitMaintenanceMode, i18n?.language, isSyncing, localRunning, onSyncTrigger, t]);
 
   if (!effectiveConfigured && (hideConflictBadge || unresolvedConflictCount === 0)) {
     return null;

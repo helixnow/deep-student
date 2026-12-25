@@ -221,7 +221,9 @@ describe('BackupTab 恢复备份确认', () => {
       within(dialog).getByRole('button', { name: 'data:governance.restore' }),
     );
     expect(props.onRestoreBackup).toHaveBeenCalledTimes(1);
-    expect(props.onRestoreBackup).toHaveBeenCalledWith(fullBackup.path);
+    expect(props.onRestoreBackup).toHaveBeenCalledWith(fullBackup.path, {
+      allowPendingOverwrite: false,
+    });
   });
 
   it('当前缺文件优先于曾经的验证通过，宽表和窄卡片均不允许恢复', () => {

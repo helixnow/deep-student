@@ -54,7 +54,11 @@
     "otherSessionNotice": "A review session for another question bank is in progress. Starting a review here will end it (submitted ratings are kept).",
     "overdueDays": "{{count}}d overdue",
     "overdueGroup": "Overdue ({{count}})",
-    "todayGroup": "Due today"
+    "todayGroup": "Due today",
+    "dueTab": "Due ({{count}})",
+    "suspendedTab": "Suspended ({{count}})",
+    "suspendedEmpty": "No suspended review plans",
+    "suspendedHint": "Suspended questions stay out of your due queue until you resume them."
   },
 
   "setup": {

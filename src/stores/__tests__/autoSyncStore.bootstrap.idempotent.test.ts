@@ -45,6 +45,7 @@ function seedPersistedAutoSync(enabled: boolean): void {
       version: 2,
       state: {
         enabled,
+        enabledForDevice: enabled ? 'current-device' : undefined,
         intervalPreset: '15m',
         lastOutcome: null,
         lastRunAtMs: null,

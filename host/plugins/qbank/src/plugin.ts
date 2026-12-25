@@ -1,5 +1,5 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
-import { definePlugin, type PluginPlatform, type HostPlugin } from '../../../kernel/api.ts';
+import { definePlugin, type CallContext, type PluginPlatform, type HostPlugin } from '../../../kernel/api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import * as path from '../../../platform/util/path.ts';
 import type {} from '../../../platform/storage/api.ts';
@@ -24,6 +24,7 @@ import type * as management from './management-service.ts';
 import type * as authoring from './authoring-service.ts';
 import * as qbankExport from './export-service.ts';
 import type * as legacy from './legacy-service.ts';
+import { learningPublisher } from './learning-changes.ts';
 import type { QbankPorts } from './ports.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
 import type { VfsIndexService } from '../../vfs-index/api.ts';
@@ -65,13 +66,14 @@ function vfsReposOf(ctx: Context): VfsReposService {
   return repos;
 }
 
-function portsOf(ctx: Context): QbankPorts {
+function portsOf(ctx: Context, call?: CallContext): QbankPorts {
   const repos = ctx.get('vfsRepo') as VfsReposService | undefined;
   return {
     // 索引失效 / exam_sheets 读写是尽力而为副作用；题目仓储是 D1 的唯一写入方。
     exams: repos?.exams,
     questions: repos?.questions,
     indexing: (ctx.get('vfsIndex') as VfsIndexService | undefined)?.indexing,
+    onLearningChange: learningPublisher(ctx, call),
     log: ctx.logger('qbank'),
   };
 }
@@ -81,9 +83,9 @@ function reviewPlanOf(ctx: Context): ReviewPlanPort | undefined {
   return ctx.get('reviewPlan') as ReviewPlanPort | undefined;
 }
 
-function hostOf(ctx: Context): QuestionServiceHost {
+function hostOf(ctx: Context, call?: CallContext): QuestionServiceHost {
   return {
-    ...portsOf(ctx),
+    ...portsOf(ctx, call),
     db: ctx.storage.database('vfs'),
     questions: vfsReposOf(ctx).questions,
     mastery: () => ctx.get('mastery') as unknown as MasteryRecorder | undefined,
@@ -343,7 +345,7 @@ export function createQbankPlugin(options: QbankPluginOptions = {}): HostPlugin 
         log,
       }),
       blobsDir: () => path.join(ctx.storage.locations.activeDir, 'vfs_blobs'),
-      questionHost: () => hostOf(ctx),
+      questionHost: call => hostOf(ctx, call),
       gradingHost: () => gradingHostOf(ctx),
       generationHost: () => generationHostOf(ctx, qbank.generationSessions),
       gradingEmitter: () => gradingEmitterOf(ctx),

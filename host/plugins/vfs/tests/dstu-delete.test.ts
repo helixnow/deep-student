@@ -65,6 +65,36 @@ describe('dstu_delete', { timeout: 30_000 }, () => {
     )!.deleted_at === null ? 0 : 1;
   }
 
+  it('notifies the question bank once per exam after successful deletes and purges', async () => {
+    const exam = async (name: string) => (await create({ type: 'exam', name })).id;
+    const a = await exam('A'), b = await exam('B'), c = await exam('C'), d = await exam('D');
+    const events = () => host.eventsNamed('qbank://changed');
+    const deleted = (exam_id: string) => ({ exam_id, reason: 'exam_deleted' });
+    const purged = (exam_id: string) => ({ exam_id, reason: 'exam_purged' });
+    const empty = () => invoke('dstu_empty_trash', { itemTypes: ['exam'] });
+    await expect(invoke('dstu_purge', { path: a })).rejects.toBeDefined();
+    await expect(invoke('dstu_delete_many', { paths: [a, 'exam_missing'] })).rejects.toBeDefined();
+    expect(events()).toEqual([]);
+
+    await remove(a);
+    await invoke('dstu_purge', { path: a });
+    await invoke('dstu_soft_delete', { id: b, itemType: 'exam' });
+    await invoke('dstu_permanently_delete', { id: b, itemType: 'exam' });
+    await invoke('dstu_delete_many', { paths: [c, d, c] });
+    expect(events()).toEqual([deleted(a), purged(a), deleted(b), purged(b), deleted(c), deleted(d)]);
+
+    conn.exec(`CREATE TEMP TRIGGER stop_last BEFORE DELETE ON exam_sheets
+      WHEN (SELECT COUNT(*) FROM exam_sheets WHERE deleted_at IS NOT NULL) = 1
+      BEGIN SELECT RAISE(ABORT, 'last exam failed'); END`);
+    await expect(empty()).rejects.toBeDefined();
+    conn.exec('DROP TRIGGER stop_last');
+    expect(events()).toHaveLength(6);
+    await expect(empty()).resolves.toBe(2);
+    await expect(empty()).resolves.toBe(0);
+    expect(events()).toHaveLength(8);
+    expect(events().slice(6)).toEqual(expect.arrayContaining([purged(c), purged(d)]));
+  });
+
   it('soft deletes notes, their memberships and index units and emits a deleted event', async () => {
     const folder = await createFolder('数学');
     const note = await create({

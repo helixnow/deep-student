@@ -59,6 +59,63 @@ function formatDate(value: string | null, locale?: string) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString(locale);
 }
 
+interface WorkspaceRecoveryFile {
+  workspaceId: string;
+  name: string | null;
+  path: string;
+  size: number;
+  mtime: number;
+  source: 'snapshot' | 'late_commit' | 'original';
+  main: 'missing' | 'present' | 'unknown';
+}
+
+function recoveryFile(line: string): WorkspaceRecoveryFile | null {
+  try {
+    const file = JSON.parse(line);
+    if (typeof file?.workspaceId === 'string' && typeof file.path === 'string'
+      && (file.name === null || typeof file.name === 'string')
+      && Number.isFinite(file.size) && Number.isFinite(file.mtime) && Math.abs(file.mtime) <= 8.64e15
+      && ['snapshot', 'late_commit', 'original'].includes(file.source)
+      && ['missing', 'present', 'unknown'].includes(file.main)) return file;
+  } catch {
+    // Earlier hosts return plain paths. Keep these visible without guessing the source.
+  }
+  return null;
+}
+
+function WorkspaceRecoveryNotice({ issue }: { issue: StartupComponentIssue }) {
+  const { t, i18n } = useTranslation('data');
+  const copies = issue.component === 'workspace_conflicts';
+  return (
+    <section className="space-y-2 rounded-[var(--radius-shell-panel)] border border-warning/30 bg-warning/5 p-5">
+      <h3 className="font-semibold text-foreground">
+        {copies ? t('recovery.workspace_conflicts') : t('recovery.workspace_recovery')}
+      </h3>
+      <p className="text-sm leading-6 text-muted-foreground">
+        {!issue.reason ? t('recovery.workspace_scan_failed')
+          : copies ? t('recovery.workspace_copy_hint') : t('recovery.workspace_group_hint')}
+      </p>
+      <ul className="max-h-80 space-y-3 overflow-auto text-sm">
+        {issue.reason?.split('\n').map(line => {
+          const file = recoveryFile(line);
+          if (!file) return <li key={line} className="select-text break-all">{line}</li>;
+          return (
+            <li key={file.path} className="space-y-1">
+              <strong>{file.name || file.workspaceId}</strong>
+              <div>
+                {t(`recovery.workspace_${file.source}`)} · {new Date(file.mtime).toISOString()}
+                {' · '}{t('recovery.workspace_bytes', { size: file.size.toLocaleString(i18n.language) })}
+              </div>
+              <code className="block select-text break-all text-xs">{file.path}</code>
+              <p>{t(`recovery.workspace_main_${file.main}`)}</p>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 const CandidateCard: React.FC<{
   candidate: RecoveryCandidateSummary;
   selected: boolean;
@@ -402,7 +459,13 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
   }
 
   if (!status?.recovery_required || !status.incident) {
-    if (componentIssues.length > 0) {
+    const isWorkspaceIssue = (issue: StartupComponentIssue) =>
+      issue.component === 'workspace_conflicts' || issue.component === 'workspace_recovery';
+    const databaseIssues = componentIssues.filter(issue => !isWorkspaceIssue(issue));
+    const workspaceNotices = componentIssues.filter(isWorkspaceIssue).map(issue => (
+      <WorkspaceRecoveryNotice key={issue.component} issue={issue} />
+    ));
+    if (databaseIssues.length > 0) {
       return (
         <div className="space-y-4">
           <div className="rounded-[var(--radius-shell-panel)] border border-warning/30 bg-warning/5 p-5">
@@ -419,7 +482,7 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
             </div>
           </div>
           <div className="space-y-2">
-            {componentIssues.map((issue) => (
+            {databaseIssues.map((issue) => (
               <div
                 key={issue.component}
                 className="rounded-[var(--radius-shell-panel)] border border-[color:var(--shell-workspace-border)] bg-[color:var(--surface-panel)] p-4"
@@ -436,27 +499,30 @@ export const RecoveryCenter: React.FC<RecoveryCenterProps> = ({
               </div>
             ))}
           </div>
+          {workspaceNotices}
         </div>
       );
     }
 
     return (
       <div className="space-y-5">
-        <div className="rounded-[var(--radius-shell-panel)] border border-success/25 bg-success/5 p-6">
-          <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-success/10 text-success">
-              <ShieldCheck size={21} weight="fill" />
-            </div>
-            <div>
-              <h3 className="text-base font-semibold text-foreground">
-                {t('data:recovery.healthy_title')}
-              </h3>
-              <p className="mt-1 text-sm leading-6 text-muted-foreground">
-                {t('data:recovery.healthy_description')}
-              </p>
+        {workspaceNotices.length > 0 ? workspaceNotices : (
+          <div className="rounded-[var(--radius-shell-panel)] border border-success/25 bg-success/5 p-6">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-success/10 text-success">
+                <ShieldCheck size={21} weight="fill" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-foreground">
+                  {t('data:recovery.healthy_title')}
+                </h3>
+                <p className="mt-1 text-sm leading-6 text-muted-foreground">
+                  {t('data:recovery.healthy_description')}
+                </p>
+              </div>
             </div>
           </div>
-        </div>
+        )}
 
         {history.length > 0 && (
           <section className="min-w-0">

@@ -1120,6 +1120,13 @@ export interface Commands {
     args: {
       key: string;
       value: string;
+      strategySelection?: {
+        intent: "select";
+        expected: {
+          value: "keep_latest" | "keep_local" | "use_cloud" | "manual";
+          updatedAt: string;
+        } | null;
+      };
     };
     result: boolean;
     error: Shared.AppError;

@@ -7,10 +7,14 @@ import { CommandError } from '../../kernel/core.ts';
 import {
   AppError,
   assertNonEmptyString,
+  assertPlainObject,
   assertString,
+  invalidArgumentError,
   validateCommandArgs,
 } from '../errors/api.ts';
 import type { FeatureFlagsService } from '../storage/api.ts';
+import { nowEpochNanos, parseFlexibleTimestamp, toRfc3339Opts } from '../time/index.ts';
+import { listSettingRowsByPrefix, saveSettingRow } from './repository/settings.ts';
 import type { SettingsStore } from './api.ts';
 import { createFeatureFlagCommands } from './feature-flag-commands.ts';
 import { ensurePublicSettingKey, ensurePublicSettingPrefix, isAllowedPublicSettingKey } from './public-key-policy.ts';
@@ -69,6 +73,49 @@ export function toolsNamespaceConfig(settings: Pick<SettingsStore, 'get'>) {
   };
 }
 
+const STRATEGY_KEY = 'sync.merge_strategy';
+const STRATEGIES = new Set(['keep_latest', 'keep_local', 'use_cloud', 'manual']);
+
+function readSelection(value: string, raw: unknown) {
+  if (!STRATEGIES.has(value)) throw invalidArgumentError('save_setting', '无效的同步策略');
+  const selection = assertPlainObject('save_setting', raw, 'strategySelection');
+  if (selection.intent !== 'select') throw invalidArgumentError('save_setting', '请重新选择同步策略');
+  // Only an explicit null denotes a snapshot taken before the first save.
+  if (selection.expected === null) return null;
+  const expected = assertPlainObject('save_setting', selection.expected, 'strategySelection.expected');
+  const previous = assertString('save_setting', expected.value, 'strategySelection.expected.value');
+  const updatedAt = assertNonEmptyString('save_setting', expected.updatedAt, 'strategySelection.expected.updatedAt');
+  const parsed = parseFlexibleTimestamp(updatedAt);
+  if (!STRATEGIES.has(previous) || !parsed) throw invalidArgumentError('save_setting', '无效的同步策略版本');
+  return { value: previous, updatedAt, epochNanos: parsed.epochNanos };
+}
+
+function saveStrategySelection(ctx: Context, value: string, raw: unknown): void {
+  const expected = readSelection(value, raw);
+  ctx.storage.database('mistakes').transaction((tx) => {
+    const read = () => listSettingRowsByPrefix(tx, STRATEGY_KEY).find(row => row.key === STRATEGY_KEY);
+    const current = read();
+    if (expected === null ? current !== undefined
+      : current?.value !== expected.value || current.updatedAt !== expected.updatedAt) {
+      throw new CommandError(AppError.conflict('同步策略已更改，请核对后重新选择'));
+    }
+
+    // Even reselecting the same value supersedes requests from older views.
+    // Advance from the persisted instant across restarts and clock changes.
+    const now = nowEpochNanos();
+    const next = expected && expected.epochNanos >= now ? expected.epochNanos + 1n : now;
+    const stamp = toRfc3339Opts(next, 'Nanos');
+    if (parseFlexibleTimestamp(stamp)?.epochNanos !== next) {
+      throw new CommandError(AppError.database('无法生成新的同步策略版本'));
+    }
+    saveSettingRow(tx, STRATEGY_KEY, value, stamp, true);
+    const saved = read();
+    if (saved?.value !== value || saved.updatedAt !== stamp) {
+      throw new CommandError(AppError.database('同步策略保存未生效'));
+    }
+  }, { behavior: 'immediate' });
+}
+
 export interface RegisterPublicSettingsCommandsOptions {
   ctx: Context;
   settings: SettingsStore;
@@ -79,15 +126,18 @@ export interface RegisterPublicSettingsCommandsOptions {
 export function registerPublicSettingsCommands(options: RegisterPublicSettingsCommandsOptions): void {
   const { ctx, settings, getSecurityStatus, onSettingSaved } = options;
 
-  ctx.commands.register<{ key: string; value: string }>('save_setting', async (rawArgs) => {
-    const { key, value } = validateCommandArgs('save_setting', rawArgs, (a) => ({
+  ctx.commands.register<{ key: string; value: string; strategySelection?: unknown }>('save_setting', async (rawArgs) => {
+    const { key, value, strategySelection } = validateCommandArgs('save_setting', rawArgs, (a) => ({
       key: assertNonEmptyString('save_setting', a.key, 'key'),
       value: assertString('save_setting', a.value, 'value'),
+      strategySelection: a.strategySelection,
     }));
     ensurePublicSettingKey(key);
     try {
-      await settings.saveSecret(key, value);
+      if (key === STRATEGY_KEY) saveStrategySelection(ctx, value, strategySelection);
+      else await settings.saveSecret(key, value);
     } catch (e) {
+      if (key === STRATEGY_KEY && e instanceof CommandError) throw e;
       throw new CommandError(AppError.database(`保存设置失败: ${errorMessage(e)}`));
     }
     onSettingSaved?.(key, value);
@@ -111,6 +161,9 @@ export function registerPublicSettingsCommands(options: RegisterPublicSettingsCo
       key: assertNonEmptyString('delete_setting', a.key, 'key'),
     }));
     ensurePublicSettingKey(key);
+    if (key === STRATEGY_KEY) {
+      throw new CommandError(AppError.validation('无法删除同步策略。要恢复默认值，请重新选择“保留最新”。'));
+    }
     try {
       return await settings.deleteSecret(key);
     } catch (e) {
@@ -142,6 +195,8 @@ export function registerPublicSettingsCommands(options: RegisterPublicSettingsCo
       const allowedRows = settings.listByPrefix(prefix).filter((row) => isAllowedPublicSettingKey(row.key));
       let deleted = 0;
       for (const row of allowedRows) {
+        // Deleting this row would make old first-save requests valid again.
+        if (row.key === STRATEGY_KEY) continue;
         if (await settings.deleteSecret(row.key)) {
           deleted += 1;
         }

@@ -1898,7 +1898,7 @@
       "invertSelection": "反选",
       "shiftRangeHint": "按住 Shift 点击可范围选择",
       "confirmDeleteInline": "确认删除 {{count}} 道题？该操作不可撤销",
-      "confirmResetInline": "确认重置 {{count}} 道题的做题记录？",
+      "confirmResetInline": "将选中的 {{count}} 道题重置为新题？作答记录、正确率和批改结果会清除，下次同步会影响其他设备。笔记、标签、已有复习计划和知识点掌握度会保留。",
       "confirmDeleteSingleInline": "确认删除这道题？该操作不可撤销",
       "confirmResetSingleInline": "确认重置这道题的做题记录？",
       "confirm": "确认",

@@ -4,7 +4,7 @@
  * trigger_immediate_index}`.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import type { SqlExecutor } from '../../../platform/storage/api.ts';
 import type { MemoryOperationScope, MemorySearchResult } from '../api.ts';
 import type { MemoryVfsDependencies, VfsNote } from '../repository/vfs.ts';
 import { readGuard, spaceGuard, watchNote } from '../repository/write-guards.ts';
@@ -80,7 +80,7 @@ function abortable<T>(operation: Promise<T>, signal: AbortSignal | null): Promis
 
 export interface SearchStoreHost {
   readonly hostContext: Context;
-  readonly db: DatabaseHandle;
+  readonly db: SqlExecutor;
   readonly deps: MemoryVfsDependencies;
   readonly config: MemoryConfig;
   readonly activeScope?: MemoryOperationScope | null;

@@ -2,7 +2,7 @@
 
 import { decodeUtf8Strict } from '../../../platform/util/portable.ts';
 
-import type { AssetTombstones, BlobTombstones, PayloadCodec, SyncPayloadCodec, AsyncPayloadCodec, TombstoneStorage, TombstoneWatermarkAdvance, TombstoneWatermarkLookup, WorkspaceTombstones } from '../api.ts';
+import type { AssetTombstoneDelta, AssetTombstones, BlobTombstoneDelta, BlobTombstones, PayloadCodec, SyncPayloadCodec, AsyncPayloadCodec, TombstoneStorage, TombstoneWatermarkAdvance, TombstoneWatermarkLookup, WorkspaceTombstones } from '../api.ts';
 
 import { SyncSupportError, databaseError, networkError } from './errors.ts';
 
@@ -276,9 +276,10 @@ export async function downloadBlobTombstonesAfter(
   codec: PayloadCodec,
   watermarkFor: TombstoneWatermarkLookup,
   logger: TombstoneLogger,
-): Promise<[BlobTombstones, TombstoneWatermarkAdvance[]]> {
+): Promise<[BlobTombstoneDelta, TombstoneWatermarkAdvance[]]> {
   const merged = emptyBlobTombstones();
   const advances: TombstoneWatermarkAdvance[] = [];
+  const manifestSources: [string, string[]][] = [];
 
   let legacyBytes: Uint8Array | null;
   try {
@@ -293,6 +294,7 @@ export async function downloadBlobTombstonesAfter(
       const watermark = watermarkFor(source);
       const [filtered, maxOffset] = filterBlobTombstonesAfter(manifest, watermark, logger);
       if (maxOffset > watermark) advances.push({ source_device_id: source, last_applied_offset: maxOffset });
+      manifestSources.push([source, Object.keys(filtered.entries)]);
       mergeBlobTombstones(merged, filtered);
     }
   }
@@ -313,6 +315,7 @@ export async function downloadBlobTombstonesAfter(
     const watermark = watermarkFor(source);
     const [filtered, maxOffset] = filterBlobTombstonesAfter(manifest, watermark, logger);
     if (maxOffset > watermark) advances.push({ source_device_id: source, last_applied_offset: maxOffset });
+    manifestSources.push([source, Object.keys(filtered.entries)]);
     mergeBlobTombstones(merged, filtered);
   }
 
@@ -331,7 +334,7 @@ export async function downloadBlobTombstonesAfter(
       updated_at: '',
     });
   }
-  return [merged, advances];
+  return [{ ...merged, events, manifestSources }, advances];
 }
 
 export async function downloadBlobTombstonesForDevice(
@@ -392,9 +395,10 @@ export async function downloadAssetTombstonesAfter(
   codec: PayloadCodec,
   watermarkFor: TombstoneWatermarkLookup,
   logger: TombstoneLogger,
-): Promise<[AssetTombstones, TombstoneWatermarkAdvance[]]> {
+): Promise<[AssetTombstoneDelta, TombstoneWatermarkAdvance[]]> {
   const merged = emptyAssetTombstones();
   const advances: TombstoneWatermarkAdvance[] = [];
+  const manifestSources: [string, string[]][] = [];
 
   let legacyBytes: Uint8Array | null;
   try {
@@ -409,6 +413,7 @@ export async function downloadAssetTombstonesAfter(
       const watermark = watermarkFor(source);
       const [filtered, maxOffset] = filterAssetTombstonesAfter(manifest, watermark, logger);
       if (maxOffset > watermark) advances.push({ source_device_id: source, last_applied_offset: maxOffset });
+      manifestSources.push([source, Object.keys(filtered.entries)]);
       mergeAssetTombstones(merged, filtered);
     }
   }
@@ -429,6 +434,7 @@ export async function downloadAssetTombstonesAfter(
     const watermark = watermarkFor(source);
     const [filtered, maxOffset] = filterAssetTombstonesAfter(manifest, watermark, logger);
     if (maxOffset > watermark) advances.push({ source_device_id: source, last_applied_offset: maxOffset });
+    manifestSources.push([source, Object.keys(filtered.entries)]);
     mergeAssetTombstones(merged, filtered);
   }
 
@@ -446,7 +452,7 @@ export async function downloadAssetTombstonesAfter(
       updated_at: '',
     });
   }
-  return [merged, advances];
+  return [{ ...merged, events, manifestSources }, advances];
 }
 
 export async function downloadAssetTombstonesForDevice(

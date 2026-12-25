@@ -1,9 +1,9 @@
 import Database from 'better-sqlite3';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { createCloudConfigService } from '../../../plugins/backup/src/cloud-config.ts';
 import cryptoMobile from '../../crypto/mobile.ts';
@@ -14,9 +14,13 @@ import pathsMobile from '../../paths/mobile.ts';
 import secretsMobile from '../../secrets/mobile.ts';
 import { createSettingsService } from '../../settings/index.ts';
 import type { CoordinatedDatabaseName, SqlParam } from '../../storage/api.ts';
+import { createStorageService } from '../../storage/service.ts';
 import { bindArgs, planParams } from '../../storage/params.ts';
 import { saveMobileAuditEntry } from '../audit.ts';
+import { MobileBackupService } from '../backup.ts';
 import storageMobile from '../index.ts';
+import { mobileRestoreActivationPath, mobileRestoreIntentPath } from '../restore-intent.ts';
+import { MobileStorageService } from '../service.ts';
 import type { SqliteDatabase, SqliteModule, SqliteRuntime, SqliteStatement } from '../sqlite-wasm.ts';
 
 const REPO = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -32,7 +36,7 @@ function loadCoreMigrations(): Record<CoordinatedDatabaseName, Record<string, st
   return out;
 }
 
-function createBetterSqliteRuntime(tempDir: string): SqliteRuntime {
+function createBetterSqliteRuntime(tempDir: string): SqliteRuntime & Required<Pick<SqliteRuntime, 'importDb'>> {
   const pathMap = new Map<string, string>();
   let nextPtr = 1;
   const dbMap = new Map<number, { raw: Database.Database; lastRowId: number }>();
@@ -155,9 +159,67 @@ function createBetterSqliteRuntime(tempDir: string): SqliteRuntime {
       }
     },
     exportFile: (path: string) => new Uint8Array(readFileSync(toReal(path))),
+    importDb: async (path, bytes) => {
+      writeFileSync(toReal(path), bytes);
+      return bytes.byteLength;
+    },
     migrations: loadCoreMigrations(),
   };
 }
+
+describe('mobile restore', () => {
+  it.for([true, false])('checks an older VFS before activation (missing sprint_operations: %s)', async (missing, { onTestFinished }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dstu-mobile-restore-'));
+    const baseDir = '/deep-student';
+    const host = await createTestHost({ app: { dataDir: baseDir } });
+    const files = createOpfsFiles({ root: createFakeOpfs(), roots: mobileRoots(baseDir) });
+    const runtime = createBetterSqliteRuntime(dir);
+    const storage = new MobileStorageService({ runtime, baseDir });
+    const vfs = Object.fromEntries(Object.entries(runtime.migrations.vfs)
+      .filter(([file]) => Number(/^[UV](\d+)/.exec(file)?.[1]) <= 20261227));
+    const older = { ...runtime, migrations: { ...runtime.migrations, vfs } };
+    const source = new MobileStorageService({ runtime: older, baseDir: `${baseDir}/source` });
+    onTestFinished(async () => {
+      source.shutdown();
+      storage.shutdown();
+      await host.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    await host.install(cryptoMobile);
+    expect((await source.migrations.runAll()).success).toBe(true);
+    const original = source.database('vfs');
+    original.exec(`INSERT INTO sprint_operations VALUES ('source', 'time', '{}')`);
+    if (missing) original.exec('DROP TABLE sprint_operations');
+    expect(original.pluck('PRAGMA quick_check')).toBe('ok');
+    expect(source.migrations.currentVersion('vfs')).toBe(20261227);
+    const sender = new MobileBackupService({ ctx: host.ctx, storage: source, runtime: older, files });
+    const archive = await sender.exportBackup('older');
+
+    expect((await storage.migrations.runAll()).success).toBe(true);
+    storage.database('vfs').exec(`INSERT INTO sprint_operations VALUES ('recipient', 'time', '{}')`);
+    const backup = new MobileBackupService({ ctx: host.ctx, storage, runtime, files });
+    expect((await backup.verifyBackup('older')).base.is_valid).toBe(true);
+    const stage = await backup.importArchive(archive.zipPath, 'older', undefined, true);
+    expect(stage.restorable).toBe(true);
+    if (missing) {
+      const maintenance = vi.spyOn(storage, 'enterMaintenance');
+      await expect(backup.restoreArchive(stage.backupId)).rejects.toThrow(/sprint_operations/);
+      expect(maintenance).not.toHaveBeenCalled();
+      expect(storage.database('vfs').pluck('SELECT operation_id FROM sprint_operations')).toBe('recipient');
+      expect(await files.exists(mobileRestoreActivationPath(baseDir))).toBe(false);
+    } else {
+      await expect(backup.restoreArchive(stage.backupId)).resolves.toMatchObject({ preRestoreRestorable: true });
+      expect(await files.exists(mobileRestoreActivationPath(baseDir))).toBe(true);
+      storage.shutdown();
+      const restarted = new MobileStorageService({ runtime, baseDir });
+      onTestFinished(() => restarted.shutdown());
+      expect(restarted.migrations.currentVersion('vfs')).toBe(20261227);
+      expect((await restarted.migrations.runAll()).success).toBe(true);
+      expect(restarted.database('vfs').pluck('SELECT operation_id FROM sprint_operations')).toBe('source');
+    }
+    expect(await files.exists(mobileRestoreIntentPath(baseDir))).toBe(false);
+  });
+});
 
 describe('storage-mobile commands', () => {
   it('registers all declared commands and implements audit query/cleanup, unified export, and OPFS file ops', async () => {
@@ -290,6 +352,93 @@ describe('storage-mobile commands', () => {
       expect((await store.getStagedCloudCredentialsRecord())?.generation).toBe(generation);
     } finally {
       await host.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rehearseRestoreMigration and migrations.runAll succeed on Desktop-migrated databases with __governance_schema_fingerprints and reject drifted schemas', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dstu-mobile-desktop-fp-'));
+    const desktopDir = join(tmpDir, 'desktop');
+    const mobileDir = join(tmpDir, 'mobile');
+    mkdirSync(mobileDir, { recursive: true });
+    const desktop = createStorageService({ baseDir: desktopDir, dataLocalDir: desktopDir });
+    const runtime = createBetterSqliteRuntime(mobileDir);
+    const mobile = new MobileStorageService({ runtime, baseDir: '/deep-student' });
+    try {
+      const desktopReport = await desktop.migrations.runAll();
+      expect(desktopReport.success).toBe(true);
+      const coreIds: CoordinatedDatabaseName[] = ['vfs', 'llm_usage', 'chat_v2', 'mistakes'];
+      const desktopPaths = Object.fromEntries(
+        coreIds.map(id => [id, desktop.database(id).path]),
+      ) as Record<CoordinatedDatabaseName, string>;
+      // Verify Desktop populated __governance_schema_fingerprints on all 4 core databases.
+      for (const id of coreIds) {
+        const count = desktop.database(id).pluck<number>(
+          'SELECT COUNT(*) FROM __governance_schema_fingerprints WHERE canonical_schema IS NOT NULL',
+        );
+        expect(Number(count ?? 0)).toBeGreaterThan(0);
+      }
+      desktop.dispose();
+
+      // 1. MobileStorageService.rehearseRestoreMigration passes on all 4 valid Desktop-originated DBs
+      //    and rejects a drifted schema with a clear schema mismatch error.
+      const openMemorySpy = vi.spyOn(runtime, 'openMemory');
+      for (const id of coreIds) {
+        const scratchPath = `/deep-student/backup-validation-${id === 'vfs' ? '1111' : id === 'llm_usage' ? '2222' : id === 'chat_v2' ? '3333' : '4444'}.db`;
+        await runtime.importDb(scratchPath, new Uint8Array(readFileSync(desktopPaths[id])));
+        expect(() => mobile.rehearseRestoreMigration(id, scratchPath)).not.toThrow();
+        runtime.unlink(scratchPath);
+      }
+
+      // Drifted Desktop DB: drop an expected table while leaving __governance_schema_fingerprints intact
+      const driftedVfsBytes = (() => {
+        const driftedFile = join(tmpDir, 'vfs-drifted.db');
+        writeFileSync(driftedFile, readFileSync(desktopPaths.vfs));
+        const driftedConn = new Database(driftedFile);
+        try {
+          driftedConn.exec('DROP TABLE sprint_operations');
+        } finally {
+          driftedConn.close();
+        }
+        return new Uint8Array(readFileSync(driftedFile));
+      })();
+      const driftedScratch = '/deep-student/backup-validation-deadbeef.db';
+      await runtime.importDb(driftedScratch, driftedVfsBytes);
+      expect(() => mobile.rehearseRestoreMigration('vfs', driftedScratch)).toThrow(/Schema fingerprint drift/);
+      runtime.unlink(driftedScratch);
+
+      // 2. MobileStorageService.migrations.runAll passes on all 4 Desktop-originated DBs at mobile.pathOf(id)
+      //    (validating recorded Desktop fingerprints without recreating fresh empty DBs).
+      for (const id of coreIds) {
+        await runtime.importDb(mobile.pathOf(id), new Uint8Array(readFileSync(desktopPaths[id])));
+      }
+      const mobileReport = await mobile.migrations.runAll();
+      expect(mobileReport.success).toBe(true);
+      expect(mobileReport.databases).toHaveLength(coreIds.length);
+      for (const dbReport of mobileReport.databases) {
+        expect(dbReport.success).toBe(true);
+        expect(dbReport.fromVersion).toBeGreaterThan(0);
+        expect(dbReport.fromVersion).toBe(dbReport.toVersion);
+        expect(dbReport.appliedCount).toBe(0);
+      }
+      expect(openMemorySpy.mock.calls.length).toBeGreaterThanOrEqual(coreIds.length);
+
+      // 3. A drifted Desktop-originated DB installed at mobile.pathOf('vfs') is rejected by migrations.runAll().
+      mobile.shutdown();
+      await runtime.importDb(mobile.pathOf('vfs'), driftedVfsBytes);
+      const mobileDrifted = new MobileStorageService({ runtime, baseDir: '/deep-student' });
+      try {
+        const driftedReport = await mobileDrifted.migrations.runAll();
+        expect(driftedReport.success).toBe(false);
+        const vfsReport = driftedReport.databases.find(d => d.id === 'vfs');
+        expect(vfsReport?.success).toBe(false);
+        expect(vfsReport?.error).toMatch(/Schema fingerprint drift/);
+      } finally {
+        mobileDrifted.shutdown();
+      }
+    } finally {
+      mobile.shutdown();
+      try { desktop.dispose(); } catch { /* already disposed */ }
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

@@ -47,12 +47,17 @@ import { MobileIsolatedFiles } from './MobileIsolatedFiles';
 import { localizeCloudStorageError, notifyErrorDeduped } from './localizeCloudError';
 import {
   BackupImportDialog,
+  RestoreSyncGuardNotice,
   buildSnapshotAriaLabelMap,
+  canConfirmRestoreWithGuard,
+  extractSnapshotName,
+  formatSnapshotDisplayName,
   isPreRestoreSafetySnapshot,
   isRestorableBackup,
   sameBackup,
   type BackupVerificationStatus,
   type BackupImportOutcome,
+  type RestoreSyncGuardState,
 } from './BackupImportDialog';
 import type {
   BackupInfoResponse,
@@ -102,7 +107,7 @@ export interface BackupTabProps {
   }) => void;
   onDeleteBackup: (backupId: string) => void;
   onVerifyBackup: (backupId: string) => void;
-  onRestoreBackup: (backupId: string) => void;
+  onRestoreBackup: (backupId: string, options?: { allowPendingOverwrite?: boolean }) => void | boolean | 'blocked_closed' | Promise<void | boolean | 'blocked_closed'>;
   onExportZip: (
     backupId: string,
     compressionLevel: number,
@@ -134,6 +139,18 @@ export interface BackupTabProps {
   onCloseVerifyDialog?: () => void;
   // 备份验证状态映射（backup_id -> status）
   verificationStatusMap?: Record<string, BackupVerificationStatus>;
+  // 导入副本来源文件名映射（backup_id -> sanitized basename，不含目录路径）
+  snapshotDisplayNames?: Record<string, string>;
+  // 来自全局同步态的受管同步待再次同步提醒（仅在最近一次同步明确失败时显示）
+  managedSyncPendingNotice?: string | null;
+  // 恢复前防误覆盖状态守卫与重查回调
+  restoreSyncGuard?: RestoreSyncGuardState;
+  onRecheckRestoreSyncGuard?: () => void;
+  onOpenRestoreDialog?: (backupId?: string, triggerEl?: HTMLElement | null) => void;
+  // 预检或宿主拒绝覆盖时的明确未替换提示
+  restoreBlockedNotice?: string | null;
+  restoreBlockedNoticeSeq?: number;
+  onDismissRestoreBlockedNotice?: () => void;
   // 最新自动验证结果
   lastAutoVerifyResult?: AutoVerifyResponse | null;
 }
@@ -517,6 +534,14 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   showVerifyDialog,
   onCloseVerifyDialog,
   verificationStatusMap,
+  snapshotDisplayNames,
+  managedSyncPendingNotice,
+  restoreSyncGuard,
+  onRecheckRestoreSyncGuard,
+  onOpenRestoreDialog,
+  restoreBlockedNotice,
+  restoreBlockedNoticeSeq,
+  onDismissRestoreBlockedNotice,
   lastAutoVerifyResult,
 }) => {
   const { t, i18n } = useTranslation(['data', 'common', 'settings', 'cloudStorage']);
@@ -703,6 +728,20 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   const [selectedAssetTypes, setSelectedAssetTypes] = useState<BackupAssetType[]>(() => ASSET_TYPES.map(a => a.value));
   const [compressionLevel, setCompressionLevel] = useState(6);
   const [isActionRunning, setIsActionRunning] = useState(false);
+  const [pendingOverwriteAck, setPendingOverwriteAck] = useState(false);
+  const restoreBlockedAlertRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (restoreBlockedNotice && !actionType) {
+      restoreBlockedAlertRef.current?.focus();
+    }
+  }, [restoreBlockedNotice, restoreBlockedNoticeSeq, actionType]);
+  const effectiveRestoreGuard: RestoreSyncGuardState | undefined =
+    restoreSyncGuard ?? (managedSyncPendingNotice ? { kind: 'managed_pending' } : undefined);
+  useEffect(() => {
+    if (actionType !== 'restore' || effectiveRestoreGuard?.kind !== 'pending_changes') {
+      setPendingOverwriteAck(false);
+    }
+  }, [actionType, selectedSnapshot?.path, effectiveRestoreGuard?.kind]);
   const checkingRestore = isActionRunning && actionType === 'restore' && !currentJobOperation;
   // 密码会影响 ZIP 中的敏感项，能否整槽恢复以宿主结果为准。
   const [encryptionPassword, setEncryptionPassword] = useState('');
@@ -734,16 +773,20 @@ export const BackupTab: React.FC<BackupTabProps> = ({
 
   const handleAction = async () => {
     if (!selectedBackup || !actionType || isActionRunning || listBusy || !currentSnapshot) return;
-    if (actionType === 'restore' && !canRestore(currentSnapshot)) return;
+    if (actionType === 'restore' && (!canRestore(currentSnapshot) || !canConfirmRestoreWithGuard(effectiveRestoreGuard, pendingOverwriteAck))) return;
     if (actionType === 'export' && !validateOptionalPassword(encryptionPassword)) {
       return;
     }
     setIsActionRunning(true);
+    let closeDialog = true;
     try {
       if (actionType === 'delete') {
         await onDeleteBackup(selectedBackup);
       } else if (actionType === 'restore') {
-        await onRestoreBackup(selectedBackup);
+        const started = await onRestoreBackup(selectedBackup, { allowPendingOverwrite: pendingOverwriteAck });
+        if (started === false) {
+          closeDialog = false;
+        }
       } else if (actionType === 'export') {
         if (!encryptionPassword && !excludeTrash) {
           await onExportZip(selectedBackup, compressionLevel, undefined, false);
@@ -759,8 +802,11 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       );
     } finally {
       setIsActionRunning(false);
-      setSelectedSnapshot(null);
-      setActionType(null);
+      if (closeDialog) {
+        setSelectedSnapshot(null);
+        setActionType(null);
+        setPendingOverwriteAck(false);
+      }
     }
   };
 
@@ -850,17 +896,27 @@ export const BackupTab: React.FC<BackupTabProps> = ({
   };
 
   // 恢复入口的前置校验：桌面表格行与移动卡片共用
-  const handleRestoreClick = (backup: BackupInfoResponse) => {
+  const handleRestoreClick = (backup: BackupInfoResponse, triggerEl?: HTMLElement | null) => {
     if (!canRestore(backup)) return;
+    setPendingOverwriteAck(false);
     setSelectedSnapshot(backup);
     setActionType('restore');
+    const opener = triggerEl ?? (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null);
+    void onOpenRestoreDialog?.(backup.path, opener);
   };
 
-  const archiveNotice = (backup: BackupInfoResponse) => (
-    !backup.anki_media_missing && backup.recovery_kind !== 'damaged' && !isRestorableBackup(backup)
-      ? <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{restoreHint(backup)}</p>
-      : null
-  );
+  const archiveNotice = (backup: BackupInfoResponse) => {
+    if (backup.anki_media_missing || backup.recovery_kind === 'damaged') return null;
+    if (!isRestorableBackup(backup)) {
+      const text = isPreRestoreSafetySnapshot(backup)
+        ? t('data:governance.pre_restore_partial_entry_notice')
+        : restoreHint(backup);
+      return <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{text}</p>;
+    }
+    return null;
+  };
 
   // 备份类型徽标：桌面表格与移动卡片共用（仅展示层）
   const renderBackupTypeBadge = (backup: BackupInfoResponse) => {
@@ -1459,6 +1515,33 @@ export const BackupTab: React.FC<BackupTabProps> = ({
           description={t('data:governance.backup_list_desc')}
         />
 
+        {restoreBlockedNotice && (
+          <div
+            ref={restoreBlockedAlertRef}
+            tabIndex={-1}
+            role="alert"
+            aria-live="assertive"
+            aria-atomic="true"
+            data-testid="restore-blocked-not-replaced-alert"
+            className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs font-medium text-destructive focus:outline-none focus:ring-2 focus:ring-destructive/40"
+          >
+            <span>{restoreBlockedNotice}</span>
+            {onDismissRestoreBlockedNotice && (
+              <DsButton type="button" variant="outline" size="sm" onClick={onDismissRestoreBlockedNotice}>
+                {t('common:actions.close')}
+              </DsButton>
+            )}
+          </div>
+        )}
+        {managedSyncPendingNotice && (
+          <p
+            role="alert"
+            data-testid="managed-sync-pending-restore-alert"
+            className="mb-3 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-xs font-medium text-warning"
+          >
+            {managedSyncPendingNotice}
+          </p>
+        )}
         {listError}
         {backups.some(backup => verificationOf(backup) === 'failed' && !backup.anki_media_missing) && (
           <p role="status" className="flex items-start gap-2 rounded-lg bg-destructive/10 p-3 text-xs text-destructive">
@@ -1490,10 +1573,30 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             <TableBody>
               {backups.map((backup) => {
                 const ariaTime = snapshotAriaLabels.get(backup.path) ?? formatTimestamp(backup.created_at);
+                const sourceName = snapshotDisplayNames?.[backup.path];
+                const rawName = extractSnapshotName(backup.path);
                 return (
                 <TableRow key={backup.path} className={settingsQuietTableRowClassName}>
-                  <TableCell className="font-medium py-3 whitespace-nowrap">
-                    {ariaTime}
+                  <TableCell className="font-medium py-3">
+                    <div className="min-w-0 space-y-0.5">
+                      {sourceName ? (
+                        <>
+                          <div data-testid="backup-row-source-name" className="text-sm font-medium text-foreground break-all">
+                            {sourceName}
+                          </div>
+                          <div className="text-xs font-normal text-muted-foreground whitespace-nowrap">
+                            {ariaTime}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="whitespace-nowrap">{ariaTime}</div>
+                          <div data-testid="backup-row-snapshot-id" className="font-mono text-2xs font-normal text-muted-foreground break-all">
+                            {rawName}
+                          </div>
+                        </>
+                      )}
+                    </div>
                   </TableCell>
                   <TableCell className="py-3">
                     {renderBackupTypeBadge(backup)}
@@ -1553,7 +1656,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                         variant="ghost"
                         size="sm"
                         className="lg:h-7 gap-1 px-2 whitespace-nowrap shrink-0"
-                        onClick={() => handleRestoreClick(backup)}
+                        data-backup-restore-id={backup.path}
+                        onClick={(e) => handleRestoreClick(backup, e.currentTarget)}
                         disabled={listBusy || !canRestore(backup)}
                         title={restoreHint(backup)}
                         aria-label={resolveSnapshotActionAriaLabel(
@@ -1616,7 +1720,23 @@ export const BackupTab: React.FC<BackupTabProps> = ({
               className="rounded-md border border-border/40 bg-background/50 p-3 space-y-2"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-medium">{snapshotAriaLabels.get(backup.path)}</span>
+                <div className="min-w-0 space-y-0.5">
+                  {snapshotDisplayNames?.[backup.path] ? (
+                    <>
+                      <div className="text-sm font-medium text-foreground break-all">
+                        {snapshotDisplayNames[backup.path]}
+                      </div>
+                      <span className="block text-xs text-muted-foreground">{snapshotAriaLabels.get(backup.path)}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="block text-sm font-medium">{snapshotAriaLabels.get(backup.path)}</span>
+                      <span className="block font-mono text-2xs text-muted-foreground break-all">
+                        {extractSnapshotName(backup.path)}
+                      </span>
+                    </>
+                  )}
+                </div>
                 {renderBackupTypeBadge(backup)}
               </div>
               {archiveNotice(backup)}
@@ -1668,7 +1788,8 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                   variant="ghost"
                   size="sm"
                   className="gap-1 px-2 whitespace-nowrap shrink-0"
-                  onClick={() => handleRestoreClick(backup)}
+                  data-backup-restore-id={backup.path}
+                  onClick={(e) => handleRestoreClick(backup, e.currentTarget)}
                   disabled={listBusy || !canRestore(backup)}
                   title={restoreHint(backup)}
                   aria-label={resolveSnapshotActionAriaLabel(
@@ -1723,7 +1844,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
       {(() => {
         const selectedBackupInfo = selectedSnapshot;
         const snapshotName = selectedBackup
-          ? selectedBackup.split(/[/\\]/).filter(Boolean).pop() || selectedBackup
+          ? formatSnapshotDisplayName(selectedBackup, snapshotDisplayNames?.[selectedBackup])
           : '-';
         const snapshotTime = selectedBackupInfo
           ? snapshotAriaLabels.get(selectedBackupInfo.path) ?? formatTimestamp(selectedBackupInfo.created_at)
@@ -1756,7 +1877,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 ? t('data:governance.delete_warning')
                 : actionType === 'export'
                 ? encryptionPassword
-                  ? t('data:governance.export_warning_encrypted', { level: compressionLevel })
+                  ? currentSnapshot && !isRestorableBackup(currentSnapshot)
+                    ? t('data:governance.export_incomplete_snapshot_encrypted_warning', { level: compressionLevel })
+                    : t('data:governance.export_warning_encrypted', { level: compressionLevel })
                   : t('data:governance.export_warning', { level: compressionLevel })
                 : t('data:governance.restore_warning')
             }
@@ -1781,7 +1904,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             onConfirm={handleAction}
             loading={isActionRunning && !checkingRestore}
             disabled={isActionRunning || listBusy || !currentSnapshot
-              || (actionType === 'restore' && !canRestore(currentSnapshot))}
+              || (actionType === 'restore' && (!canRestore(currentSnapshot) || !canConfirmRestoreWithGuard(effectiveRestoreGuard, pendingOverwriteAck)))}
           >
             {selectedBackup && (
               <div
@@ -1803,6 +1926,11 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                 {(!currentSnapshot || listError) && (
                   <p role="alert" className="text-destructive">{t('data:backup_import.error_get_backup_info')}</p>
                 )}
+                {actionType === 'export' && currentSnapshot && !isRestorableBackup(currentSnapshot) && (
+                  <p role="alert" className="text-warning font-medium">
+                    {t('data:governance.export_incomplete_snapshot_warning')}
+                  </p>
+                )}
                 {actionType === 'restore' && (
                   <>
                     <p>
@@ -1810,6 +1938,16 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                         databases: coveredDbsText,
                       })}
                     </p>
+                    <RestoreSyncGuardNotice
+                      guard={effectiveRestoreGuard}
+                      pendingAckChecked={pendingOverwriteAck}
+                      onPendingAckChange={setPendingOverwriteAck}
+                      onRecheck={onRecheckRestoreSyncGuard}
+                    />
+                    <p data-testid="restore-unconfirmed-and-managed-notice" className="text-warning font-medium">
+                      {t('data:governance.restore_dialog_unconfirmed_edits_and_managed_notice')}
+                    </p>
+                    <p>{t('data:governance.restore_plugin_scope')} {t('data:governance.restore_plugin_guidance')}</p>
                     <p>{t('data:governance.restore_dialog_safety_backup_notice')}</p>
                     <p>{t('data:governance.restore_dialog_reload_notice')}</p>
                     <p className="text-warning font-medium">
@@ -1862,6 +2000,7 @@ export const BackupTab: React.FC<BackupTabProps> = ({
             {t('data:governance.import_complete_title')}
           </DsDialogTitle>
           <DsDialogDescription>{t('data:governance.import_complete_desc')}</DsDialogDescription>
+          <p>{t('data:governance.restore_plugin_scope')} {t('data:governance.restore_plugin_guidance')}</p>
           <p className="text-sm font-medium text-warning">{t('data:governance.restore_save_work_warning')}</p>
         </DsDialogHeader>
         <DsDialogFooter>
@@ -1909,6 +2048,16 @@ export const BackupTab: React.FC<BackupTabProps> = ({
                     : t('data:governance.verify_overall_fail')}
                 </span>
               </div>
+              {verifyResult.is_valid && (() => {
+                const verifiedBackup = verifyResult.snapshotId
+                  ? backups.find((item) => item.path === verifyResult.snapshotId)
+                  : undefined;
+                return verifiedBackup && !isRestorableBackup(verifiedBackup) ? (
+                  <p role="alert" className="text-xs font-medium text-warning">
+                    {t('data:governance.verify_incomplete_not_restorable_notice')}
+                  </p>
+                ) : null;
+              })()}
 
               {/* 数据库验证列表 */}
               {verifyResult.databases_verified && verifyResult.databases_verified.length > 0 && (

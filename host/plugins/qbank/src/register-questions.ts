@@ -43,11 +43,11 @@ export function registerQuestions(deps: QbankPluginDeps): void {
     serviceCall(() => qbank.getQuestion(questionId)));
   ctx.commands.register<{ examId: string; cardId: string }>('qbank_get_question_by_card_id', ({ examId, cardId }) =>
     serviceCall(() => qbank.getQuestionByCardId(examId, cardId)));
-  ctx.commands.register<{ params: CreateQuestionParams }>('qbank_create_question', (rawArgs) => {
+  ctx.commands.register<{ params: CreateQuestionParams }>('qbank_create_question', (rawArgs, call) => {
     validateCommandArgs('qbank_create_question', rawArgs, (a) => {
       assertPlainObject('qbank_create_question', a.params, 'params');
     });
-    return serviceCall(() => qbank.createQuestion(rawArgs.params));
+    return serviceCall(() => questions.createQuestion(deps.questionHost(call), rawArgs.params));
   });
   ctx.commands.register<{ paramsList: CreateQuestionParams[] }>('qbank_batch_create_questions', (rawArgs) => {
     validateCommandArgs('qbank_batch_create_questions', rawArgs, (a) => {
@@ -109,6 +109,16 @@ export function registerQuestions(deps: QbankPluginDeps): void {
       const req = assertPlainObject('qbank_submit_answer', a.request, 'request');
       assertNonEmptyString('qbank_submit_answer', req.question_id, 'request.question_id');
       assertString('qbank_submit_answer', req.user_answer, 'request.user_answer');
+      if (req.client_request_id != null) assertString('qbank_submit_answer', req.client_request_id, 'request.client_request_id');
+      if (req.regrade_submission_id != null) {
+        assertNonEmptyString('qbank_submit_answer', req.regrade_submission_id, 'request.regrade_submission_id');
+        if (req.is_correct_override == null) {
+          throw invalidArgumentError('qbank_submit_answer', 'regrading requires a verdict');
+        }
+      }
+      if (req.is_correct_override != null && typeof req.is_correct_override !== 'boolean') {
+        throw invalidArgumentError('qbank_submit_answer', 'request.is_correct_override must be a boolean');
+      }
     });
     const { request } = rawArgs;
     const round = request.immediate_practice;
@@ -121,6 +131,10 @@ export function registerQuestions(deps: QbankPluginDeps): void {
     return serviceCall(() => {
       const submissionId = request.regrade_submission_id?.trim();
       if (submissionId && request.is_correct_override != null) {
+        if (request.client_request_id?.trim()) {
+          return questions.submitAnswer(deps.questionHost(), request.question_id, request.user_answer,
+            request.is_correct_override, request.client_request_id, undefined, undefined, submissionId);
+        }
         return qbank.regradeSubmission(request.question_id, submissionId, request.is_correct_override);
       }
       if (request.is_correct_override != null) {

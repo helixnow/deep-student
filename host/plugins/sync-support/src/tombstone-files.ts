@@ -149,7 +149,8 @@ export async function applyBlobTombstones(
 
 async function deleteCloudBlob(storage: TombstoneStorage, key: string): Promise<void> {
   try {
-    await storage.delete(key);
+    // Replayed events and timestamp manifests can refer to an already removed object.
+    if (await storage.stat(key) !== null) await storage.delete(key);
   } catch (error) {
     networkError(`删除云端 blob 失败 ${key}: ${errorMessage(error)}`);
   }

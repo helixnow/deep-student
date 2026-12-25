@@ -7,6 +7,7 @@ import { parseIp } from '../../../platform/net-policy/ip.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { networkProbe } from '../src/network-probe.ts';
 import {
+  REMOTE_ALLOWED_CDP_DOMAINS,
   RemoteCdpBrowserSurface,
   type RemoteCdpSurfaceOptions,
   type RemoteCdpWebSocketLike,
@@ -610,6 +611,28 @@ describe('browser security regressions', () => {
       await expect(
         surface.remoteInput({ type: 'insertText', text: 'secret' }),
       ).rejects.toThrow(/password or OTP/i);
+    });
+
+    it('rejects non-whitelisted CDP domains in RemoteCdpBrowserSurface.sendCdp without touching the WebSocket', async () => {
+      const { surface, getSocket } = createCdpHarness();
+      await surface.createContentWindow({
+        url: 'https://example.com/security',
+        title: 'Security',
+        width: 1280,
+        height: 720,
+        focused: true,
+        profileDir: '/tmp/profile',
+        initializationScript: '',
+      });
+      const sock = getSocket();
+      const countBefore = sock.sent.length;
+      const sendCdp = (surface as unknown as { sendCdp: (method: string) => Promise<unknown> }).sendCdp.bind(surface);
+
+      for (const dangerous of ['Storage.clearDataForOrigin', 'SystemInfo.getInfo', 'FileSystem.getDirectory', 'Security.disable']) {
+        expect(REMOTE_ALLOWED_CDP_DOMAINS.has(dangerous.split('.')[0]!)).toBe(false);
+        await expect(sendCdp(dangerous)).rejects.toThrow(/not whitelisted/);
+      }
+      expect(sock.sent).toHaveLength(countBefore);
     });
   });
 

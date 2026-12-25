@@ -34,9 +34,57 @@ export interface StreamRegistration {
   readonly continuation?: { streamRequestId?: string; messageId: string; variantId?: string };
 }
 
+/**
+ * The stream token can disappear before cancellation is persisted. Hold admission
+ * from before the semaphore wait until the worker has settled both databases.
+ */
+class WorkspaceWorkers {
+  private runs = 0;
+  private paused = false;
+  private drained?: () => void;
+
+  get isPaused(): boolean { return this.paused; }
+
+  assertAvailable(): void {
+    if (this.paused) throw new Error('Workspace worker admission is paused for maintenance');
+  }
+
+  assertIdle(): void {
+    if (this.runs > 0) throw new Error('Workspace workers are still running. Retry maintenance after they finish.');
+  }
+
+  acquire(): () => void {
+    this.assertAvailable();
+    this.runs++;
+    return () => {
+      if (--this.runs === 0) this.drained?.();
+    };
+  }
+
+  async enterMaintenance(deadline = Date.now() + 30_000): Promise<void> {
+    this.paused = true;
+    if (!this.runs) return;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Timed out draining workspace workers for maintenance')),
+          Math.max(0, deadline - Date.now()));
+        this.drained = () => { clearTimeout(timer); resolve(); };
+      });
+    } catch (error) {
+      this.paused = false;
+      throw error;
+    } finally {
+      this.drained = undefined;
+    }
+  }
+
+  exitMaintenance(): void { this.paused = false; }
+}
+
 /** Rust state.rs: each mutation runs synchronously, matching the Mutex critical section. */
 export class ChatV2State {
   readonly killSwitch = new AgentKillSwitch();
+  readonly workspaceWorkers = new WorkspaceWorkers();
   private _active = new Map<string, StreamRegistration>();
   private _nextGeneration = 1n;
   private _tasks = new Set<Promise<unknown>>();

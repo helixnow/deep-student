@@ -10,9 +10,12 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { ImmediatePractice } from '@/api/practiceApi';
 import { saveQuestionMetadata } from '@/services/practice/questionMetadata';
 import i18n from '@/i18n';
+import { dstu, type DstuWatchEvent } from '@/dstu';
+import { VfsErrorCode } from '@/shared/result';
 import { onLearningSync } from '@/events/learningSync';
 import {
   type Question,
@@ -239,6 +242,42 @@ function writeLastQuestionId(examId: string, questionId: string | null): void {
   }
 }
 
+function extractWatchTargetId(path?: string): string | null {
+  if (!path) return null;
+  const segment = path.split('/').filter(Boolean).pop();
+  return segment || null;
+}
+
+function matchesExamWatchEvent(event: DstuWatchEvent, examId: string): boolean {
+  if (event.node?.id === examId) return true;
+  if (extractWatchTargetId(event.path) === examId) return true;
+  if (extractWatchTargetId(event.oldPath) === examId) return true;
+  return false;
+}
+
+function isMissingExamGetResult(result: unknown): boolean {
+  if (result === null) return true;
+  if (!result || typeof result !== 'object') return false;
+  if ('ok' in result) {
+    const res = result as { ok: boolean; value?: unknown; error?: { code?: unknown } };
+    if (res.ok) return res.value == null;
+    return res.error?.code === VfsErrorCode.NOT_FOUND;
+  }
+  return false;
+}
+
+function releaseExamPracticeSessions(targetExamId: string): void {
+  const store = useQuestionBankStore.getState();
+  for (const session of Object.values(store.practiceSessions)) {
+    if (session.examId === targetExamId) {
+      store.releasePracticeSession({
+        examId: session.examId,
+        viewInstanceId: session.viewInstanceId,
+      });
+    }
+  }
+}
+
 export function useQuestionBankSession({
   examId,
   immediatePractice,
@@ -274,16 +313,38 @@ export function useQuestionBankSession({
   const releasePracticeSession = useQuestionBankStore((state) => state.releasePracticeSession);
 
   // Initialize once per round. Refreshing the bank must not reset the revision or answers.
+  // 按卷 ID 记录已移除状态（避免切卷首帧残留上一卷标记），并借助响应式 sessionRestoreTick
+  // 在同卷 restored 后即使 round.question_ids 引用不变也能可靠重建 practiceSession；
+  // 软删前对当前轮次的最新 revision 与已答快照暂存至 removedRoundProgressRef，避免恢复时退回旧 revision 报 QBANK_CONFLICT。
+  const removedExamIdRef = useRef<string | null>(null);
+  const removedRoundProgressRef = useRef<{
+    examId: string;
+    roundId: string;
+    revision: number;
+    results: Array<{ question_id: string; is_correct: boolean | null }>;
+  } | null>(null);
+  const [sessionRestoreTick, setSessionRestoreTick] = useState(0);
   const practiceOrder = round?.question_ids ?? localOrder;
   useEffect(() => {
-    if (!practiceSessionOwner) return;
+    if (!practiceSessionOwner || removedExamIdRef.current === practiceSessionOwner.examId) return;
     ensurePracticeSession(practiceSessionOwner, practiceOrder);
     if (round) {
-      revision.current = round.revision;
       const store = useQuestionBankStore.getState();
-      store.resetPracticeSession(practiceSessionOwner, round.initialResults);
+      const saved = removedRoundProgressRef.current;
+      const matchesSaved =
+        saved !== null
+        && saved.examId === practiceSessionOwner.examId
+        && saved.roundId === round.id;
+      if (matchesSaved && saved.revision >= round.revision) {
+        revision.current = saved.revision;
+        store.resetPracticeSession(practiceSessionOwner, saved.results);
+      } else {
+        revision.current = round.revision;
+        store.resetPracticeSession(practiceSessionOwner, round.initialResults);
+      }
+      removedRoundProgressRef.current = null;
     }
-  }, [practiceSessionOwner, practiceOrder, ensurePracticeSession, round]);
+  }, [practiceSessionOwner, practiceOrder, ensurePracticeSession, round, sessionRestoreTick]);
 
   // 整个题库视图卸载（关闭标签）后释放分片；切换内部子视图不会卸载本 hook。
   useEffect(() => {
@@ -297,6 +358,7 @@ export function useQuestionBankSession({
   const sessionEpochRef = useRef(0);
   const currentQuestionIdRef = useRef<string | null>(null);
   const localOrderRef = useRef<string[]>([]);
+  const localStatsRef = useRef<StoreStats | null>(null);
   // 提交防重入：isSubmitting state 在同一帧内读到的是旧值，连点会触发双提交
   const submitInFlightRef = useRef(false);
   // 每题最近一次提交 id（本会话内）：自评改判时传给后端定位要改判的提交
@@ -306,6 +368,7 @@ export function useQuestionBankSession({
   examIdRef.current = examId;
   currentQuestionIdRef.current = currentQuestionId;
   localOrderRef.current = localOrder;
+  localStatsRef.current = localStats;
 
   const fetchAllQuestions = useCallback(async (
     currentExamId: string,
@@ -368,11 +431,64 @@ export function useQuestionBankSession({
     };
   }, []);
 
-  // ========== 加载题目 ==========
-  const loadQuestionsImpl = useCallback(async (background = false) => {
+  const clearRemovedExamSession = useCallback(() => {
     const currentExamId = examIdRef.current;
-    if (!currentExamId) return;
+    const owner = activeOwner.current;
+    const currentRound = activeRound.current;
+    if (currentExamId && owner && currentRound && owner.examId === currentExamId) {
+      const key = getPracticeSessionKey(owner);
+      const liveSession = key ? useQuestionBankStore.getState().practiceSessions[key] : undefined;
+      const prevSaved = removedRoundProgressRef.current;
+      const alreadySavedSameRound =
+        prevSaved !== null
+        && prevSaved.examId === currentExamId
+        && prevSaved.roundId === currentRound.id;
+      if (liveSession) {
+        const results = liveSession.answeredIds.map((qid) => ({
+          question_id: qid,
+          is_correct: liveSession.answeredResults?.[qid] ?? null,
+        }));
+        removedRoundProgressRef.current = {
+          examId: currentExamId,
+          roundId: currentRound.id,
+          revision: Math.max(revision.current, currentRound.revision),
+          results,
+        };
+      } else if (!alreadySavedSameRound) {
+        removedRoundProgressRef.current = {
+          examId: currentExamId,
+          roundId: currentRound.id,
+          revision: Math.max(revision.current, currentRound.revision),
+          results: currentRound.initialResults ?? [],
+        };
+      }
+    }
+    removedExamIdRef.current = currentExamId;
+    loadRequestIdRef.current += 1;
+    syncRefreshPending.current = false;
+    drillDraftDirty.current = false;
+    lastSubmissionIdsRef.current.clear();
+    setIsLoading(false);
+    setError(null);
+    setLocalQuestions(new Map());
+    setLocalOrder([]);
+    setLocalStats(null);
+    setCurrentQuestionId(null);
+    setPagination({ page: 1, pageSize: PAGE_SIZE, total: 0, hasMore: false });
+    if (currentExamId) {
+      releaseExamPracticeSessions(currentExamId);
+    }
+  }, []);
+
+  // ========== 加载题目 ==========
+  const loadQuestionsImpl = useCallback(async (
+    background = false,
+    options?: { clearIfLostContent?: boolean },
+  ) => {
+    const currentExamId = examIdRef.current;
+    if (!currentExamId || removedExamIdRef.current === currentExamId) return;
     const epoch = sessionEpochRef.current;
+    const hadContentBefore = localOrderRef.current.length > 0 || localStatsRef.current !== null;
 
     syncRefreshPending.current = background;
     if (background && (submitInFlightRef.current || drillDraftDirty.current)) return;
@@ -389,7 +505,19 @@ export function useQuestionBankSession({
       ]);
 
       // Concurrent guard
-      if (loadRequestIdRef.current !== requestId || sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
+      if (
+        removedExamIdRef.current === currentExamId
+        || loadRequestIdRef.current !== requestId
+        || sessionEpochRef.current !== epoch
+        || examIdRef.current !== currentExamId
+      ) return;
+
+      // 仅在 /_trash 降级探测且原卷原本有题/有统计如今全部消失时认定已清库；
+      // 绝不把正常初载或同步下 0 题空活卷（questions=[] 且 stats=null）误判为已删卷。
+      if (options?.clearIfLostContent && hadContentBefore && result.questions.length === 0 && stats === null) {
+        clearRemovedExamSession();
+        return;
+      }
 
       const questionsMap = new Map<string, StoreQuestion>();
       const order: string[] = [];
@@ -438,7 +566,12 @@ export function useQuestionBankSession({
         { sessionId: currentExamId },
       );
     } catch (err: unknown) {
-      if (loadRequestIdRef.current !== requestId || sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
+      if (
+        removedExamIdRef.current === currentExamId
+        || loadRequestIdRef.current !== requestId
+        || sessionEpochRef.current !== epoch
+        || examIdRef.current !== currentExamId
+      ) return;
       debugLog.error('[useQuestionBankSession] loadQuestions failed:', err);
       setError(String(err));
       throw err instanceof Error ? err : new Error(String(err));
@@ -448,15 +581,47 @@ export function useQuestionBankSession({
         setIsLoading(false);
       }
     }
-  }, [fetchAllQuestions]);
+  }, [fetchAllQuestions, clearRemovedExamSession]);
 
   const loadQuestions = useCallback(async () => {
+    const currentExamId = examIdRef.current;
+    if (!currentExamId || removedExamIdRef.current === currentExamId) return;
     await loadQuestionsImpl();
   }, [loadQuestionsImpl]);
 
   const refreshSyncedQuestions = useCallback(() => {
+    const currentExamId = examIdRef.current;
+    if (!currentExamId || removedExamIdRef.current === currentExamId) return;
     void loadQuestionsImpl(true).catch(() => { /* The view shows the load error. */ });
   }, [loadQuestionsImpl]);
+
+  const verifyExamAfterEmptyTrash = useCallback((isDisposed?: () => boolean) => {
+    const currentExamId = examIdRef.current;
+    if (!currentExamId || removedExamIdRef.current === currentExamId || isDisposed?.()) return;
+    const epoch = sessionEpochRef.current;
+    if (typeof dstu?.get === 'function') {
+      void Promise.resolve(dstu.get(`/${currentExamId}`))
+        .then((res) => {
+          if (
+            isDisposed?.()
+            || sessionEpochRef.current !== epoch
+            || examIdRef.current !== currentExamId
+            || removedExamIdRef.current === currentExamId
+          ) return;
+          if (isMissingExamGetResult(res)) {
+            clearRemovedExamSession();
+          }
+          // 活卷（含 0 题空活卷）以及非 NOT_FOUND 的瞬态 I/O 错误均保守返回，
+          // 不误清活卷题面/会话，也不额外触发 qbank_list_questions。
+        })
+        .catch(() => {
+          // 瞬态 IPC 异常时保守返回，绝不误清活卷或产生额外错误提示
+        });
+      return;
+    }
+    void loadQuestionsImpl(true, { clearIfLostContent: true }).catch(() => { /* The view shows the load error. */ });
+  }, [clearRemovedExamSession, loadQuestionsImpl]);
+
   const setDrillDraftDirty = useCallback((dirty: boolean) => {
     if (drillDraftDirty.current === dirty) return;
     drillDraftDirty.current = dirty;
@@ -467,10 +632,67 @@ export function useQuestionBankSession({
   }, [refreshSyncedQuestions]);
   useEffect(() => examId ? onLearningSync(refreshSyncedQuestions) : undefined, [examId, refreshSyncedQuestions]);
 
+  // 订阅 DSTU 删除/清库/恢复事件与题库清库广播，避免常驻旧卷页继续残显已删题面或触发无效写统计
+  useEffect(() => {
+    if (!examId) return;
+    let disposed = false;
+    const unwatch = typeof dstu?.watch === 'function'
+      ? dstu.watch('*', (event) => {
+          if (disposed) return;
+          if (event.type === 'purged' && event.path === '/_trash') {
+            verifyExamAfterEmptyTrash(() => disposed);
+            return;
+          }
+          if ((event.type === 'deleted' || event.type === 'purged') && matchesExamWatchEvent(event, examId)) {
+            clearRemovedExamSession();
+            return;
+          }
+          if (event.type === 'restored' && matchesExamWatchEvent(event, examId)) {
+            const wasRemoved = removedExamIdRef.current === examId;
+            const owner = activeOwner.current;
+            const key = owner ? getPracticeSessionKey(owner) : null;
+            const sessionMissing = !key || !useQuestionBankStore.getState().practiceSessions[key];
+            if (wasRemoved || sessionMissing) {
+              removedExamIdRef.current = null;
+              setSessionRestoreTick((tick) => tick + 1);
+            }
+            refreshSyncedQuestions();
+          }
+        })
+      : undefined;
+
+    let unlistenQbankChanged: UnlistenFn | null = null;
+    if (typeof listen === 'function') {
+      void Promise.resolve(
+        listen<{ exam_id?: string; reason?: string }>('qbank://changed', ({ payload }) => {
+          if (disposed || !payload || payload.exam_id !== examId) return;
+          if (payload.reason === 'exam_deleted' || payload.reason === 'exam_purged') {
+            clearRemovedExamSession();
+          }
+        }),
+      ).then((fn) => {
+        if (typeof fn !== 'function') return;
+        if (disposed) fn();
+        else unlistenQbankChanged = fn;
+      }).catch(() => {
+        // 非 Tauri 环境或事件通道不可用时静默降级
+      });
+    }
+
+    return () => {
+      disposed = true;
+      unwatch?.();
+      unlistenQbankChanged?.();
+      unlistenQbankChanged = null;
+    };
+  }, [examId, clearRemovedExamSession, refreshSyncedQuestions, verifyExamAfterEmptyTrash]);
+
   // 初始加载
   useEffect(() => {
     sessionEpochRef.current += 1;
     const epoch = sessionEpochRef.current;
+    removedExamIdRef.current = null;
+    removedRoundProgressRef.current = null;
     lastSubmissionIdsRef.current.clear();
     syncRefreshPending.current = false;
     drillDraftDirty.current = false;
@@ -498,12 +720,17 @@ export function useQuestionBankSession({
       setCurrentQuestionId(null);
       setPagination({ page: 1, pageSize: PAGE_SIZE, total: 0, hasMore: false });
     }
+    return () => {
+      // 卸载或切卷时推进 epoch，阻断旧实例滞留异步回调（如 /_trash 晚到 dstu.get）误清同卷新实例活会话
+      sessionEpochRef.current += 1;
+      removedRoundProgressRef.current = null;
+    };
   }, [examId, loadQuestionsImpl]);
 
   // ========== 加载更多（分页） ==========
   const loadMoreQuestions = useCallback(async () => {
     const currentExamId = examIdRef.current;
-    if (!currentExamId || isLoading || !pagination.hasMore) return;
+    if (!currentExamId || removedExamIdRef.current === currentExamId || isLoading || !pagination.hasMore) return;
     const epoch = sessionEpochRef.current;
     // ★ 竞态守卫：loadMore 期间若有全量 reload 启动（loadRequestId 变化），
     //   丢弃本次追加，否则过期分页会拼进刚刷新的新列表
@@ -516,7 +743,8 @@ export function useQuestionBankSession({
         request: { exam_id: currentExamId, filters: {}, page: nextPage, page_size: PAGE_SIZE },
       });
       if (
-        sessionEpochRef.current !== epoch
+        removedExamIdRef.current === currentExamId
+        || sessionEpochRef.current !== epoch
         || examIdRef.current !== currentExamId
         || loadRequestIdRef.current !== loadRequestIdAtStart
       ) return;
@@ -534,7 +762,8 @@ export function useQuestionBankSession({
       setPagination(prev => ({ ...prev, page: result.page, total: result.total, hasMore: result.has_more }));
     } catch (err: unknown) {
       if (
-        sessionEpochRef.current !== epoch
+        removedExamIdRef.current === currentExamId
+        || sessionEpochRef.current !== epoch
         || examIdRef.current !== currentExamId
         || loadRequestIdRef.current !== loadRequestIdAtStart
       ) return;
@@ -551,7 +780,7 @@ export function useQuestionBankSession({
   // ========== 刷新单题并同步统计 ==========
   const refreshQuestion = useCallback(async (questionId: string) => {
     const currentExamId = examIdRef.current;
-    if (!currentExamId || !questionId) return;
+    if (!currentExamId || removedExamIdRef.current === currentExamId || !questionId) return;
     const epoch = sessionEpochRef.current;
 
     try {
@@ -560,7 +789,7 @@ export function useQuestionBankSession({
         invoke<StoreStats>('qbank_refresh_stats', { examId: currentExamId }),
       ]);
 
-      if (sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
+      if (removedExamIdRef.current === currentExamId || sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
 
       setLocalStats(stats);
       if (!question) {
@@ -586,6 +815,7 @@ export function useQuestionBankSession({
       });
       setLocalOrder(prev => (prev.includes(question.id) ? prev : [...prev, question.id]));
     } catch (err: unknown) {
+      if (removedExamIdRef.current === currentExamId || sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
       debugLog.error('[useQuestionBankSession] refreshQuestion failed:', err);
       if (sessionEpochRef.current === epoch) {
         setError(String(err));
@@ -737,13 +967,14 @@ export function useQuestionBankSession({
   // ========== 刷新统计 ==========
   const refreshStats = useCallback(async () => {
     const currentExamId = examIdRef.current;
-    if (!currentExamId) return;
+    if (!currentExamId || removedExamIdRef.current === currentExamId) return;
     const epoch = sessionEpochRef.current;
     try {
       const stats = await invoke<StoreStats>('qbank_refresh_stats', { examId: currentExamId });
-      if (sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
+      if (removedExamIdRef.current === currentExamId || sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
       setLocalStats(stats);
     } catch (err: unknown) {
+      if (removedExamIdRef.current === currentExamId || sessionEpochRef.current !== epoch || examIdRef.current !== currentExamId) return;
       debugLog.error('[useQuestionBankSession] refreshStats failed:', err);
       if (sessionEpochRef.current === epoch) {
         setError(String(err));

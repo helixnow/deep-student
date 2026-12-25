@@ -1,5 +1,6 @@
 // workspace/database.rs 的 schema 与迁移（SQL 只允许出现在 repository/）。
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
+import { assertWorkspaceSchemaVersion, WORKSPACE_SCHEMA_VERSION } from '../../../platform/storage/workspace-schema-version.ts';
 
 /** workspace/database.rs:495–498: connection-local setup, before journal operations. */
 export function configureDeletionJournal(db: SqlExecutor): void {
@@ -121,7 +122,7 @@ CREATE TABLE IF NOT EXISTS subagent_task (
 CREATE INDEX IF NOT EXISTS idx_subagent_task_workspace ON subagent_task(workspace_id, status);
 `;
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = WORKSPACE_SCHEMA_VERSION;
 
 export function applyWorkspaceSchema(db: SqlExecutor): void {
   try {
@@ -135,13 +136,16 @@ export function workspaceOwner(db: SqlExecutor): string | undefined {
   return db.pluck<string>('SELECT id FROM workspace LIMIT 1');
 }
 
-export function readUserVersion(db: SqlExecutor): number {
+export function readUserVersion(db: SqlExecutor, label = 'workspace'): number {
+  let version: number | undefined;
   try {
-    const value = db.pluck<number>('PRAGMA user_version');
-    return value === undefined ? 0 : Number(value);
+    version = db.pluck<number>('PRAGMA user_version');
   } catch (error) {
-    throw new Error(`Failed to read user_version: ${errorMessage(error)}`);
+    throw new Error(`Failed to read user_version: ${errorMessage(error)}`, { cause: error });
   }
+  if (version === undefined) throw new Error('Failed to read user_version: no result');
+  assertWorkspaceSchemaVersion(version, label);
+  return version;
 }
 
 export function writeUserVersion(db: SqlExecutor, version: number): void {

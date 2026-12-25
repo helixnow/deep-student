@@ -5,13 +5,16 @@ import type {
   QuestionListResult, SubmitAnswerResult, UpdateQuestionParams, QuestionSearchFilters, QuestionSearchListResult,
   dstu_vfs__vfs__repos__question_repo__QuestionBankStats as QuestionBankStats,
 } from '../api.ts';
+import { rustTrim } from '../../../platform/util/portable.ts';
+import { clearExamReceipts, clearReceipts, getReceipt, inputHash, saveReceipt } from '../repository/answer-receipts.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import type { QuestionRepository } from '../../vfs-repos/api.ts';
+import { publishLearningChange } from './learning-changes.ts';
 import type { QbankPorts } from './ports.ts';
 import { matchesSubmissionSource } from './question-source.ts';
 import { checkAnswerCorrectness } from './answer-correctness.ts';
 import { toStatus } from './question-enums.ts';
-import { attachPracticeVerdicts, localDate, utcNow, type MistakeListFilters, type MistakeListResult } from '../repository/questions.ts';
+import { attachPracticeVerdicts, localDate, pendingResetQuestion, utcNow, type MistakeListFilters, type MistakeListResult } from '../repository/questions.ts';
 import { updateImmediateVerdict } from '../repository/practice.ts';
 import { advanceDueReviewPlan, ensureReviewPlan, type ReviewPlanHost } from './review-plan-effects.ts';
 import { vfsCreateParams, vfsFilters, vfsSearchFilters, vfsUpdateParams } from './question-repository-adapter.ts';
@@ -131,6 +134,7 @@ export function createQuestion(host: QuestionServiceHost, params: CreateQuestion
     } catch (error) {
       warnStats(host, params.exam_id, error);
     }
+    publishLearningChange(host, { reason: 'questions_created', exam_id: question.exam_id, entityIds: [question.id] });
     return question;
   });
 }
@@ -362,22 +366,36 @@ export function getSubmissions(host: QuestionServiceHost, questionId: string, li
   return withDatabase(() => host.questions.getSubmissions(host.db, questionId, limit));
 }
 
+function requireResolvedProgress(questionId: string | undefined): void {
+  if (questionId !== undefined) {
+    validation(`QBANK_CONFLICT: 题目 ${questionId} 有未解决的同步冲突，请先处理冲突再重置学习进度。`);
+  }
+}
+
 export function resetProgress(host: QuestionServiceHost, examId: string): QuestionBankStats {
-  return withDatabase(() => host.db.transaction(tx =>
-    host.questions.resetExamProgress(tx, examId, utcNow())));
+  return withDatabase(() => host.db.transaction(tx => {
+    requireResolvedProgress(pendingResetQuestion(tx, { examId }));
+    clearExamReceipts(tx, examId);
+    return host.questions.resetExamProgress(tx, examId, utcNow());
+  }));
 }
 
 export function resetQuestionsProgress(host: QuestionServiceHost, questionIds: string[]): BatchResult {
   return withDatabase(() => {
     if (questionIds.length === 0) return { success_count: 0, failed_count: 0, errors: [] };
     return host.db.transaction(tx => {
+      // Reject the command before any per-question savepoint can succeed.
+      requireResolvedProgress(pendingResetQuestion(tx, { questionIds }));
       const now = utcNow();
       let successCount = 0;
       const errors: string[] = [];
       const examIds = new Set<string>();
       for (const questionId of questionIds) {
         try {
-          const examId = tx.savepoint(sp => host.questions.resetQuestionProgress(sp, questionId, now));
+          const examId = tx.savepoint(sp => {
+            clearReceipts(sp, questionId);
+            return host.questions.resetQuestionProgress(sp, questionId, now);
+          });
           successCount += 1;
           examIds.add(examId);
         } catch (error) {
@@ -487,6 +505,7 @@ function syncProfile(host: QuestionServiceHost, questionId: string, state: unkno
 export function submitAnswer(host: QuestionServiceHost, questionId: string, userAnswer: string,
   isCorrectOverride: boolean | null, clientRequestId: string | null, options?: AnswerWriteOptions,
   recordImmediate?: (tx: SqlExecutor, question: Question, submissionId: string, correct: boolean | null) => void,
+  regradeId?: string,
 ): SubmitAnswerResult {
   return withDatabase(() => {
     const isReviewVariant = options !== undefined && options.reviewedQuestionId !== questionId;
@@ -500,26 +519,49 @@ export function submitAnswer(host: QuestionServiceHost, questionId: string, user
         validation('QBANK_CONFLICT: variant no longer belongs to the reviewed question');
       }
 
-      const requestId = clientRequestId?.trim() ? clientRequestId.trim() : null;
+      // Practice and sprint writes already have their own operation IDs.
+      const clientId = clientRequestId == null ? null : rustTrim(clientRequestId) || null;
+      const internal = options !== undefined || recordImmediate !== undefined;
+      const requestId = !internal && clientId && /^(?:drill|practice|tool|external):/.test(clientId)
+        ? 'external:' + clientId : clientId;
+      // Keep the receipt format stable. Revision, round and review fields are absent here.
+      const hash = requestId && !internal
+        ? inputHash([regradeId ?? null, userAnswer, isCorrectOverride, null, null, null, null, null]) : null;
       if (requestId !== null) {
-        const existing = host.questions.getSubmissionByClientRequest(tx, questionId, requestId);
+        const receipt = hash ? getReceipt(tx, questionId, requestId) : undefined;
+        if (receipt && receipt.input_hash !== hash) {
+          validation('QBANK_CONFLICT: this request already submitted a different answer or revision');
+        }
+        const existing = receipt?.submission_id
+          ? host.questions.getSubmissionById(tx, receipt.submission_id)
+          : host.questions.getSubmissionByClientRequest(tx, questionId, requestId);
+        if (receipt && !existing) validation('QBANK_CONFLICT: submitted answer is no longer available');
         if (existing !== null) {
           if (recordImmediate && existing.user_answer !== userAnswer) {
             validation('QBANK_CONFLICT: practice changed in another window; reopen the saved practice');
           }
-          const updatedQuestion = host.questions.getQuestion(tx, questionId);
-          if (updatedQuestion === null) notFound(`Question not found: ${questionId}`);
-          const updatedStats = host.questions.refreshStats(tx, question.exam_id);
+          if (!internal && (existing.question_id !== questionId || existing.user_answer !== userAnswer ||
+              (!receipt && (regradeId || (isCorrectOverride !== null && isCorrectOverride !== existing.is_correct))) ||
+              !matchesSubmissionSource(question, host.questions.getSubmissionSnapshot(tx, existing.id)))) {
+            validation('QBANK_CONFLICT: the saved answer no longer matches this question or self-assessment');
+          }
+          const updatedStats = host.questions.getStats(tx, question.exam_id) ?? host.questions.refreshStats(tx, question.exam_id);
           const masteryState = host.mastery()?.getQbankSubmissionStateWithConn?.(tx, existing.id) ?? null;
-          return { kind: 'idempotent' as const, question, existing, updatedQuestion, updatedStats, masteryState };
+          const correct = receipt ? receipt.is_correct === null ? null : Boolean(receipt.is_correct) : existing.is_correct;
+          return { kind: 'idempotent' as const, question, existing, correct, updatedStats, masteryState };
         }
       }
 
       if (isCorrectOverride !== null) {
         const latest = host.questions.getSubmissions(tx, questionId, 1)[0];
-        if (latest !== undefined && latest.is_correct === null && latest.user_answer === userAnswer) {
-          const now = utcNow();
-          const verdict = applySubmissionVerdict(host, tx, question, latest, isCorrectOverride, 'manual', now);
+        if (regradeId) {
+          if (!latest) validation('该题还没有作答记录，无法改判');
+          if (latest.id !== regradeId) validation('要改判的作答已不是最近一次提交，请刷新后重试');
+          if (latest.user_answer !== userAnswer) validation('QBANK_CONFLICT: answer changed before regrading');
+        }
+        if (latest && (regradeId || (latest.is_correct === null && latest.user_answer === userAnswer))) {
+          const verdict = applySubmissionVerdict(host, tx, question, latest, isCorrectOverride, 'manual', utcNow());
+          if (requestId && hash) saveReceipt(tx, questionId, requestId, hash, latest.id, isCorrectOverride);
           return { kind: 'regraded' as const, question, submission: latest, verdict };
         }
       }
@@ -546,7 +588,8 @@ export function submitAnswer(host: QuestionServiceHost, questionId: string, user
         }
       }
       const gradingMethod = needsManualGrading ? 'ai' : isCorrectOverride !== null ? 'manual' : 'auto';
-      const submissionId = host.questions.insertSubmission(tx, questionId, userAnswer, isCorrect, gradingMethod, clientRequestId);
+      const submissionId = host.questions.insertSubmission(tx, questionId, userAnswer, isCorrect, gradingMethod, requestId);
+      if (requestId && hash) saveReceipt(tx, questionId, requestId, hash, submissionId, isCorrect);
       recordImmediate?.(tx, question, submissionId, isCorrect);
       const updatedStats = host.questions.refreshStats(tx, question.exam_id);
       const masteryState = isCorrect === null || options !== undefined ? null
@@ -558,12 +601,12 @@ export function submitAnswer(host: QuestionServiceHost, questionId: string, user
 
     if (outcome.kind === 'idempotent') {
       syncProfile(host, questionId, outcome.masteryState);
-      const isCorrect = outcome.existing.is_correct;
+      const isCorrect = outcome.correct;
       return {
         is_correct: isCorrect, correct_answer: outcome.question.answer,
         needs_manual_grading: isCorrect === null,
         message: isCorrect === null ? '需要手动批改' : isCorrect ? '回答正确！' : '回答错误',
-        updated_question: outcome.updatedQuestion, updated_stats: outcome.updatedStats,
+        updated_question: outcome.question, updated_stats: outcome.updatedStats,
         submission_id: outcome.existing.id, daily_progress: buildDailyProgress(host, outcome.question.exam_id),
       };
     }

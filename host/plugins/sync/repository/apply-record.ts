@@ -1273,7 +1273,30 @@ export function applySingleChange(
         }
       }
       try {
-        db.run(`DELETE FROM ${tableIdent} WHERE ${pkPredicate}`, pkValues);
+        // These device-local rows have no delete change of their own. Keep
+        // them in the parent's savepoint so a live child still blocks the purge.
+        if (isHardPurge && change.database_name === 'vfs') {
+          if (change.table_name === 'questions') {
+            if (tableExists(db, 'question_history')) db.run('DELETE FROM question_history WHERE question_id = ?1', pkValues);
+            if (tableExists(db, 'question_sync_conflicts')) {
+              db.run('DELETE FROM question_sync_conflicts WHERE question_id = ?1', pkValues);
+            }
+          } else if (change.table_name === 'exam_sheets') {
+            if (tableExists(db, 'question_bank_stats')) db.run('DELETE FROM question_bank_stats WHERE exam_id = ?1', pkValues);
+            if (tableExists(db, 'review_stats')) db.run('DELETE FROM review_stats WHERE exam_id = ?1', pkValues);
+            if (tableExists(db, 'question_sync_logs')) db.run('DELETE FROM question_sync_logs WHERE exam_id = ?1', pkValues);
+            if (tableExists(db, 'question_sync_conflicts')) {
+              db.run('DELETE FROM question_sync_conflicts WHERE exam_id = ?1', pkValues);
+            }
+          }
+        }
+        const result = db.run(`DELETE FROM ${tableIdent} WHERE ${pkPredicate}`, pkValues);
+        // Progress resets free request IDs locally. A synced reset must do the
+        // same in this savepoint, without invalidating a newer answer's receipt.
+        if (isHardPurge && result.changes > 0 && change.table_name === 'answer_submissions'
+            && tableExists(db, 'qbank_answer_receipts')) {
+          db.run('DELETE FROM qbank_answer_receipts WHERE submission_id=?1', [change.record_id]);
+        }
       } catch (error) {
         databaseError(`删除记录失败: ${message(error)}`);
       }

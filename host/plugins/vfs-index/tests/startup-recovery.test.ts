@@ -101,11 +101,14 @@ describe('V04-03/04 vfs-index startup recovery (lib.rs:3606-3644)', () => {
                index_state, index_error, index_retry_count, index_next_retry_at,
                mm_index_state, mm_index_error, mm_index_retry_count, mm_index_next_retry_at)
              VALUES ('res_stuck', 'h_stuck', 'note', 'inline', 'x', 1, 1,
-               'indexing', NULL, 3, 999, 'indexing', NULL, 2, 888)`);
+               'indexing', NULL, 3, 999, 'indexing', NULL, 2, 888),
+                    ('res_retryable', 'h_retryable', 'note', 'inline', 'y', 1, 1,
+               'indexing', NULL, 0, 999, 'indexing', NULL, 1, 888)`);
     vfs.run(`INSERT INTO vfs_index_units
                (id, resource_id, unit_index, text_content, text_required, text_state,
                 mm_required, mm_state, created_at, updated_at)
-             VALUES ('unit_stuck', 'res_stuck', 0, 'x', 1, 'indexing', 1, 'indexing', 0, 0)`);
+             VALUES ('unit_stuck', 'res_stuck', 0, 'x', 1, 'indexing', 1, 'indexing', 0, 0),
+                    ('unit_retryable', 'res_retryable', 0, 'y', 1, 'indexing', 1, 'indexing', 0, 0)`);
     const backfill = vi.spyOn(pdf, 'backfillMissingPreviews');
     const started: Array<[string, unknown]> = [];
     vi.spyOn(pdf, 'startPipeline').mockImplementation(async (fileId, stage) => { started.push([fileId, stage]); });
@@ -124,11 +127,21 @@ describe('V04-03/04 vfs-index startup recovery (lib.rs:3606-3644)', () => {
     expect(vfs.get(`SELECT index_state, index_error, index_retry_count, index_next_retry_at,
                       mm_index_state, mm_index_error, mm_index_retry_count, mm_index_next_retry_at
                     FROM resources WHERE id = 'res_stuck'`)).toEqual({
-      index_state: 'pending', index_error: 'recovered: interrupted by crash', index_retry_count: 0, index_next_retry_at: 0,
-      mm_index_state: 'pending', mm_index_error: 'recovered: interrupted by crash', mm_index_retry_count: 0,
+      index_state: 'failed', index_error: 'quarantined: interrupted by repeated crashes', index_retry_count: 4, index_next_retry_at: 0,
+      mm_index_state: 'failed', mm_index_error: 'quarantined: interrupted by repeated crashes', mm_index_retry_count: 3,
+      mm_index_next_retry_at: 0,
+    });
+    expect(vfs.get(`SELECT index_state, index_error, index_retry_count, index_next_retry_at,
+                      mm_index_state, mm_index_error, mm_index_retry_count, mm_index_next_retry_at
+                    FROM resources WHERE id = 'res_retryable'`)).toEqual({
+      index_state: 'pending', index_error: 'recovered: interrupted by crash', index_retry_count: 1, index_next_retry_at: 0,
+      mm_index_state: 'pending', mm_index_error: 'recovered: interrupted by crash', mm_index_retry_count: 2,
       mm_index_next_retry_at: 0,
     });
     expect(vfs.get("SELECT text_state, text_error, mm_state, mm_error FROM vfs_index_units WHERE id = 'unit_stuck'"))
+      .toEqual({ text_state: 'failed', text_error: 'quarantined: interrupted by repeated crashes',
+        mm_state: 'failed', mm_error: 'quarantined: interrupted by repeated crashes' });
+    expect(vfs.get("SELECT text_state, text_error, mm_state, mm_error FROM vfs_index_units WHERE id = 'unit_retryable'"))
       .toEqual({ text_state: 'pending', text_error: 'recovered: interrupted by crash',
         mm_state: 'pending', mm_error: 'recovered: interrupted by crash' });
 

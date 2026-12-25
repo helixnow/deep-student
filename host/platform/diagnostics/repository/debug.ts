@@ -35,18 +35,41 @@ function sqlInteger(value: SqlValue, index: number, name: string, min: bigint, m
 
 type TextbookRow = Record<'id' | 'resource_id' | 'file_name' | 'page_count' | 'ocr_pages_json' | 'extracted_text', SqlValue>;
 type HistoryRow = Record<'version' | 'name' | 'applied_on' | 'success', SqlValue>;
-export function databaseStats(db: SqlExecutor): DebugDatabaseStats {
+function isNonEmptyJsonArray(raw: string): boolean {
+  const parsed: unknown = JSON.parse(raw);
+  return Array.isArray(parsed) && parsed.length > 0;
+}
+
+export function databaseStats(db: SqlExecutor, warn?: (message: string) => void): DebugDatabaseStats {
   const stats: DebugDatabaseStats = {
     total_mistakes: count(db, 'SELECT COUNT(*) FROM mistakes'), // boundary-allow sql-outside-repository: 平台诊断只读统计（repository/）
-    mistakes_with_chat: count(db, 'SELECT COUNT(*) FROM mistakes WHERE json_array_length(chat_history) > 0'), // boundary-allow sql-outside-repository: 平台诊断只读统计（repository/）
+    mistakes_with_chat: 0,
     total_messages: 0, messages_with_images: 0, messages_with_thinking: 0, messages_with_rag_sources: 0,
     messages_with_memory_sources: 0, messages_with_web_sources: 0, messages_with_persistent_id: 0,
   };
-  const rows = query<{ chat_history: unknown }>(db, 'SELECT chat_history FROM mistakes WHERE json_array_length(chat_history) > 0'); // boundary-allow sql-outside-repository: 平台诊断只读统计（repository/）
-  for (const row of rows) {
-    if (typeof row.chat_history !== 'string') continue;
+  const keys = query<{ rowid: SqlValue }>(db, 'SELECT rowid FROM mistakes WHERE chat_history IS NOT NULL ORDER BY rowid ASC'); // boundary-allow sql-outside-repository: 平台诊断只读统计（repository/）
+  const readRow = defineQuery<[SqlValue], { chat_history: unknown }>('SELECT chat_history FROM mistakes WHERE rowid = ?1', { options: { safeIntegers: true } }); // boundary-allow sql-outside-repository: 平台诊断只读统计（repository/）
+  for (const { rowid } of keys) {
+    let row: { chat_history: unknown } | undefined;
+    try {
+      row = db.get(readRow, [rowid]);
+    } catch (error) {
+      warn?.(`[debug_commands] Row read error (skipped rowid=${String(rowid)}): ${message(error)}`);
+      continue;
+    }
+    if (row === undefined || typeof row.chat_history !== 'string') continue;
+    const raw = row.chat_history;
+    let hasChat = false;
+    try {
+      hasChat = isNonEmptyJsonArray(raw);
+    } catch (error) {
+      warn?.(`[debug_commands] Malformed chat_history JSON (skipped rowid=${String(rowid)}): ${message(error)}`);
+      continue;
+    }
+    if (!hasChat) continue;
+    stats.mistakes_with_chat++;
     let messages: DebugMessagePresence[];
-    try { messages = parseDebugChatHistory(row.chat_history); } catch { continue; }
+    try { messages = parseDebugChatHistory(raw); } catch { continue; }
     stats.total_messages += messages.length;
     for (const msg of messages) {
       if (msg.images) stats.messages_with_images++;

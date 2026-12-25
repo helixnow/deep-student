@@ -34,7 +34,86 @@ export interface ToolPackExecutorOptions {
 
 interface SubTool { name: string; args: unknown; index: number }
 
+export interface SubToolFence { revoked: boolean }
+
+const subToolFences = new WeakMap<ExecutionContext, SubToolFence>();
+
+/** Returns the revocable fence attached to a `ToolPackExecutor` sub-context, if any. */
+export function getSubToolFence(context: ExecutionContext): SubToolFence | undefined {
+  return subToolFences.get(context);
+}
+
 type ScopedContext = ExecutionContext & { scopedWithCancellationToken?(token: AbortSignal): ExecutionContext };
+
+function unrefTimer(timer: ReturnType<typeof setTimeout> | undefined): void {
+  if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+    timer.unref();
+  }
+}
+
+/** Suppresses late event emission on an orphaned sub-tool emitter once its synthetic block is finalized. */
+function fenceEmitter<T extends object>(emitter: T, fence: SubToolFence): T {
+  return new Proxy(emitter, {
+    get(target, prop, receiver) {
+      const value: unknown = Reflect.get(target, prop, receiver);
+      if (typeof value !== 'function') return value;
+      if (typeof prop === 'string' && prop.startsWith('emit')) {
+        return (...args: unknown[]) => {
+          if (fence.revoked) return;
+          return (value as (...fnArgs: unknown[]) => unknown).apply(target, args);
+        };
+      }
+      return (value as (...fnArgs: unknown[]) => unknown).bind(target);
+    },
+  });
+}
+
+/**
+ * Wraps a sub-tool ExecutionContext with a revocable fence so an orphaned sub-tool
+ * settling after pack timeout/cancellation cannot emit post-finalization events or
+ * overwrite the finalized synthetic tool block.
+ */
+function createFencedSubContext(parent: ExecutionContext, blockId: string, token: AbortSignal,
+  fence: SubToolFence): ExecutionContext {
+  const child = createToolPackSubContext(parent, blockId, token);
+  if (child.emitter !== null && typeof child.emitter === 'object') {
+    child.emitter = fenceEmitter(child.emitter, fence);
+  }
+  const origStart = child.emitToolCallStart;
+  const origEnd = child.emitToolCallEnd;
+  const origError = child.emitToolCallError;
+  const origProgress = child.emitToolProgress;
+  const origProgressPayload = child.emitToolProgressPayload;
+  const origSave = child.saveToolBlock;
+  const parentCheck = child.check_tool_block;
+
+  child.emitToolCallStart = function (toolName, input, toolCallId) {
+    if (!fence.revoked && typeof origStart === 'function') origStart.call(this, toolName, input, toolCallId);
+  };
+  child.emitToolCallEnd = function (result) {
+    if (!fence.revoked && typeof origEnd === 'function') origEnd.call(this, result);
+  };
+  child.emitToolCallError = function (error) {
+    if (!fence.revoked && typeof origError === 'function') origError.call(this, error);
+  };
+  child.emitToolProgress = function (phase, percent, message) {
+    if (!fence.revoked && typeof origProgress === 'function') origProgress.call(this, phase, percent, message);
+  };
+  child.emitToolProgressPayload = function (payload) {
+    if (!fence.revoked && typeof origProgressPayload === 'function') origProgressPayload.call(this, payload);
+  };
+  child.saveToolBlock = function (result, phase) {
+    if (!fence.revoked && typeof origSave === 'function') origSave.call(this, result, phase);
+  };
+  if (parentCheck !== undefined) {
+    child.check_tool_block = (db, sessionId, block) => {
+      if (fence.revoked) throw new Error(`ToolPack sub-tool block ${blockId} already finalized`);
+      parentCheck(db, sessionId, block);
+    };
+  }
+  subToolFences.set(child, fence);
+  return child;
+}
 
 /** tool_pack_executor.rs:66 `create_sub_context`. */
 export function createToolPackSubContext(parent: ExecutionContext, blockId: string, token: AbortSignal): ExecutionContext {
@@ -182,6 +261,8 @@ export class ToolPackExecutor implements ToolExecutor {
     const blockIdFor = (index: number) => `${ctx.block_id}-tool_pack-${index}`;
     const callIdFor = (index: number) => `${ctx.block_id}-tp-${index}`;
     const completed = new Map<number, ToolResultInfo>();
+    const fences = new Map<number, SubToolFence>();
+    const finalizedByParent = new Set<number>();
     let notify: () => void = () => {};
     const progress = () => new Promise<void>(resolve => { notify = resolve; });
     let next = progress();
@@ -189,19 +270,22 @@ export class ToolPackExecutor implements ToolExecutor {
     const runSub = async (sub: SubTool): Promise<ToolResultInfo> => {
       const subStart = Date.now();
       const callId = callIdFor(sub.index), blockId = blockIdFor(sub.index);
-      const subCtx = createToolPackSubContext(ctx, blockId, token);
+      const fence: SubToolFence = { revoked: false };
+      fences.set(sub.index, fence);
+      const subCtx = createFencedSubContext(ctx, blockId, token, fence);
       if (token.aborted) {
         const result = cancelled(callId, blockId, sub.name, sub.args, 0);
-        finalizeSynthetic(subCtx, result, true, this.log);
+        if (!fence.revoked) finalizeSynthetic(subCtx, result, true, this.log);
         return result;
       }
       if (!await semaphore.acquire(token)) {
         const result = cancelled(callId, blockId, sub.name, sub.args, 0);
-        finalizeSynthetic(subCtx, result, true, this.log);
+        if (!fence.revoked) finalizeSynthetic(subCtx, result, true, this.log);
         return result;
       }
       try {
         const result = await dispatcher!.dispatchWithAdmission({ id: callId, name: sub.name, arguments: sub.args }, subCtx);
+        if (fence.revoked) return result;
         if (!result.success) {
           try { subCtx.saveToolBlock(result); }
           catch (error) { this.log.warn(`[ToolPack] Failed to save admitted sub-tool result: ${errorText(error)}`); }
@@ -209,7 +293,10 @@ export class ToolPackExecutor implements ToolExecutor {
         return result;
       } catch (error) {
         const result = failure(callId, blockId, sub.name, sub.args, errorText(error), Date.now() - subStart);
-        finalizeSynthetic(subCtx, result, false, this.log);
+        if (!fence.revoked) {
+          fence.revoked = true;
+          finalizeSynthetic(createToolPackSubContext(ctx, blockId, token), result, false, this.log);
+        }
         return result;
       } finally {
         semaphore.release();
@@ -218,6 +305,7 @@ export class ToolPackExecutor implements ToolExecutor {
 
     for (const sub of subTools) {
       void runSub(sub).then(result => {
+        if (finalizedByParent.has(sub.index)) return;
         completed.set(sub.index, result);
         const wake = notify;
         next = progress();
@@ -226,7 +314,10 @@ export class ToolPackExecutor implements ToolExecutor {
     }
 
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<'timeout'>(resolve => { deadlineTimer = setTimeout(() => resolve('timeout'), packTimeoutSecs * 1000); });
+    const deadline = new Promise<'timeout'>(resolve => {
+      deadlineTimer = setTimeout(() => resolve('timeout'), packTimeoutSecs * 1000);
+      unrefTimer(deadlineTimer);
+    });
     const cancelledSignal = new Promise<'cancelled'>(resolve => {
       if (token.aborted) resolve('cancelled');
       else token.addEventListener('abort', () => resolve('cancelled'), { once: true });
@@ -239,7 +330,10 @@ export class ToolPackExecutor implements ToolExecutor {
       while (completed.size < total) {
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
         const outcome = await Promise.race([next.then(() => 'progress' as const),
-          new Promise<'grace'>(resolve => { graceTimer = setTimeout(() => resolve('grace'), this.graceMs); })]);
+          new Promise<'grace'>(resolve => {
+            graceTimer = setTimeout(() => resolve('grace'), this.graceMs);
+            unrefTimer(graceTimer);
+          })]);
         clearTimeout(graceTimer);
         if (outcome === 'grace') break;
       }
@@ -249,28 +343,30 @@ export class ToolPackExecutor implements ToolExecutor {
     clearTimeout(deadlineTimer);
     parentToken?.removeEventListener('abort', linkParent);
     const results = new Map(completed);
+    const finalizeRemaining = (buildResult: (sub: SubTool) => ToolResultInfo) => {
+      for (const [index, result] of completed) results.set(index, result);
+      for (const sub of subTools) {
+        if (results.has(sub.index)) continue;
+        // Synchronously fence the orphaned sub-tool before writing the synthetic block so a
+        // late resolution/rejection can neither emit events nor overwrite the persisted block.
+        finalizedByParent.add(sub.index);
+        const fence = fences.get(sub.index);
+        if (fence !== undefined) fence.revoked = true;
+        const result = buildResult(sub);
+        finalizeSynthetic(createToolPackSubContext(ctx, blockIdFor(sub.index), token), result, true, this.log);
+        results.set(sub.index, result);
+      }
+    };
     if (outcome === 'timeout') {
       this.log.warn(`[ToolPack] Pack timeout after ${packTimeoutSecs}s, cancelling ${total - completed.size} remaining sub-tools`);
       child.abort();
       await drain();
-      for (const [index, result] of completed) results.set(index, result);
-      for (const sub of subTools) {
-        if (results.has(sub.index)) continue;
-        const result = failure(callIdFor(sub.index), blockIdFor(sub.index), sub.name, sub.args,
-          'tool_pack timeout: sub-tool did not complete within grace period', packTimeoutSecs * 1000);
-        finalizeSynthetic(createToolPackSubContext(ctx, blockIdFor(sub.index), token), result, true, this.log);
-        results.set(sub.index, result);
-      }
+      finalizeRemaining(sub => failure(callIdFor(sub.index), blockIdFor(sub.index), sub.name, sub.args,
+        'tool_pack timeout: sub-tool did not complete within grace period', packTimeoutSecs * 1000));
     } else if (outcome === 'cancelled') {
       this.log.info('[ToolPack] Pack cancelled, draining completed sub-tools');
       await drain();
-      for (const [index, result] of completed) results.set(index, result);
-      for (const sub of subTools) {
-        if (results.has(sub.index)) continue;
-        const result = cancelled(callIdFor(sub.index), blockIdFor(sub.index), sub.name, sub.args, Date.now() - start);
-        finalizeSynthetic(createToolPackSubContext(ctx, blockIdFor(sub.index), token), result, true, this.log);
-        results.set(sub.index, result);
-      }
+      finalizeRemaining(sub => cancelled(callIdFor(sub.index), blockIdFor(sub.index), sub.name, sub.args, Date.now() - start));
     }
 
     const ordered = [...results.entries()].sort(([a], [b]) => a - b);

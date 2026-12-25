@@ -103,6 +103,7 @@ export default definePlugin<MemoryPluginConfig | undefined>({
   inject: ['storage', 'settings', 'notes', 'vfsRepo', 'log'],
   apply(ctx, config) {
     const service = new MemoryServiceImpl(ctx);
+    ctx.provide('memory', service);
     const memoryLog = ctx.log.logger('dstu_memory::memory');
     const toProviderHost = (svc: MemoryServiceImpl): LocalMemoryProviderHost => ({
       isPrivacyMode: () => svc.isPrivacyMode(),
@@ -130,6 +131,7 @@ export default definePlugin<MemoryPluginConfig | undefined>({
     const study = new StudyEvidence(ctx, service);
     ctx.effect(() => () => study.dispose());
     const rawMemoryProvider = new LocalMemoryProvider(toProviderHost(service));
+    ctx.effect(() => () => rawMemoryProvider.dispose());
     const memoryProvider: typeof rawMemoryProvider = Object.assign(rawMemoryProvider, {
       manageStudy: study.manageStudy.bind(study),
       verifyStudyDelivery: study.verifyStudyDelivery.bind(study),

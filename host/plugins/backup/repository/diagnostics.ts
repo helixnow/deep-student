@@ -1,5 +1,10 @@
 import type { SqlExecutor } from '../../../platform/storage/api.ts';
 
+export function workspaceName(db: SqlExecutor, id: string): string | null {
+  const name = db.pluck('SELECT name FROM workspace_index WHERE workspace_id = ?1', [id]);
+  return typeof name === 'string' && name.trim() ? name : null;
+}
+
 /** `PRAGMA quick_check(1)`：返回首列字符串。 */
 export function quickCheck(db: SqlExecutor): unknown {
   return db.pluck('PRAGMA quick_check(1)');

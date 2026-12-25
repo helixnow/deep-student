@@ -4,6 +4,7 @@ import type { JsonValue } from '../../../../platform/errors/api.ts';
 import {
   BaseAdapter, getTrimmedEffort, mergeExtraBody, resolveEnableThinking, type JsonObject,
 } from './base.ts';
+import { matchesProviderOfficialHost } from '../../../llm-providers/portable.ts';
 import { removeKey } from '../json_map.ts';
 import { baseUrlHost, effectiveApiProtocolForConfig } from '../protocol.ts';
 
@@ -43,7 +44,7 @@ export function isMistralChatDialectConfig(
   const scope = (config.providerScope ?? '').trim().toLowerCase();
   const adapter = config.modelAdapter.trim().toLowerCase();
   if (provider === 'mistral' || scope === 'mistral' || adapter === 'mistral') return true;
-  if (baseUrlHost(effectiveBaseUrl) === 'api.mistral.ai') return true;
+  if (matchesProviderOfficialHost('mistral', baseUrlHost(effectiveBaseUrl))) return true;
   if (NON_MISTRAL_AGGREGATORS.has(provider) || NON_MISTRAL_AGGREGATORS.has(scope)) return false;
   return isMistralHostedModelSlug(config.model);
 }
@@ -110,7 +111,7 @@ export class MistralAdapter extends BaseAdapter {
   }
 
   override applyCommonParams(body: JsonObject, config: ApiConfig): void {
-    const officialMistralChat = baseUrlHost(config.baseUrl) === 'api.mistral.ai'
+    const officialMistralChat = matchesProviderOfficialHost('mistral', baseUrlHost(config.baseUrl))
       && effectiveApiProtocolForConfig(config) === 'openai_chat_completions';
     if (officialMistralChat) {
       removeKey(body, 'min_p');

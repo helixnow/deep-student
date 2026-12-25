@@ -3,9 +3,11 @@ import { join } from '../../../platform/util/path.ts';
 import type { WorkspaceCoordinator } from '../../agent-workspace/api.ts';
 import { isCloudRateLimited, type CloudStorage } from '../../sync-providers/api.ts';
 import type { AsyncAssetTombstones, AsyncBlobTombstones, AsyncTombstoneWriter, AsyncWorkspaceTombstones } from './tombstone-needs.ts';
-import { applyWorkspaceDeletions, syncWorkspaceDatabases, type WorkspaceSyncOptions, type FileSyncDirection, type FileTransferProgress } from './workspace-sync.ts';
+import { applyWorkspaceDeletions, checkWorkspaceDeletions, syncWorkspaceDatabases, type WorkspaceSyncOptions, type FileSyncDirection, type FileTransferProgress } from './workspace-sync.ts';
+import type { QueuedDeletion } from '../repository/deletion-queues.ts';
 import { applyAssetDeletions, applyBlobDeletions, syncBlobsWithTombstones, syncAssetsWithTombstones } from './file-tombstone-sync.ts';
 import { drainDeletionQueue } from './deletion-queues.ts';
+import { assetSettings } from './file-deletions.ts';
 import { hasUnappliedRemoteChanges } from './change-availability.ts';
 import { pendingRowCount } from './status.ts';
 import { unresolvedUploadKeys } from '../repository/conflicts.ts';
@@ -64,70 +66,115 @@ export class FileLevelProgress {
   }
 }
 
-async function exitWorkspace(coordinator: Maintenance, { logger }: FileLevelSyncOptions): Promise<void> {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try { coordinator.exitMaintenanceMode(); break; }
+function checkCancellation(options: FileLevelSyncOptions): void {
+  if (options.isCancelled?.()) throw new Error('同步已取消');
+}
+
+async function exitWorkspace(coordinator: Maintenance, { logger }: FileLevelSyncOptions): Promise<string | null> {
+  for (let attempt = 1; ; attempt++) {
+    try { coordinator.exitMaintenanceMode(); return null; }
     catch (error) {
       if (attempt < 3) await sleep(50 * attempt);
-      else logger.error(`[data_governance] 退出工作区维护模式连续失败，工作区保持只读以避免写入内存池丢失: ${message(error)}`);
+      else {
+        logger.error(`[data_governance] 退出工作区维护模式连续失败，工作区保持只读以避免写入内存池丢失: ${message(error)}`);
+        return message(error);
+      }
     }
   }
 }
 
-function assetSettings(options: FileLevelSyncOptions) {
-  return {
-    ...options,
-    includeSkills: options.settings ? options.settings.get('sync.include_skills') !== 'false' : options.includeSkills,
-    includePlugins: options.settings ? options.settings.get('sync.include_plugins') !== 'false' : options.includePlugins,
-  };
+export type PublishFileDeletionsStatus = 'completed' | 'deferred_before_write' | 'failed';
+export interface PublishFileDeletionsOutcome {
+  readonly status: PublishFileDeletionsStatus;
+  readonly warning: string | null;
 }
 
-/** New file contents go first. Retire old contents only after BOTH record shards and
- * their manifest were published. Failed or interrupted passes leave the queue intact. */
+class DeletionPreflightDeferred extends Error {}
+
 export async function publishFileDeletions(
   cloud: CloudStorage, options: FileLevelSyncOptions, coordinator: Maintenance | null,
   direction: 'Upload' | 'Bidirectional', skipped: number,
 ): Promise<string | null> {
+  return (await publishFileDeletionsWithOutcome(cloud, options, coordinator, direction, skipped)).warning;
+}
+
+/** Retire old contents only after publishing the record shards and manifest.
+ * A failure can follow a committed batch. Only a clean deferral allows downloads. */
+export async function publishFileDeletionsWithOutcome(
+  cloud: CloudStorage, options: FileLevelSyncOptions, coordinator: Maintenance | null,
+  direction: 'Upload' | 'Bidirectional', skipped: number,
+): Promise<PublishFileDeletionsOutcome> {
   const { localStorage: local, logger } = options;
   const active = local.locations.activeDir;
   let checkedRemote = direction === 'Bidirectional';
-  const beforePublish = async (db: SqlExecutor, name: 'vfs' | 'chat_v2') => {
+  const beforePublish = async (db: SqlExecutor, name: 'vfs' | 'chat_v2', queued: readonly QueuedDeletion[]) => {
     if (!checkedRemote) {
       if (await hasUnappliedRemoteChanges(cloud, options, options.openState())) {
-        throw new Error('云端仍有未接收的变更，请先双向同步');
+        throw new DeletionPreflightDeferred('云端仍有未接收的变更，请先双向同步');
       }
       checkedRemote = true;
     }
+    if (name === 'chat_v2') await checkWorkspaceDeletions(cloud, queued, options);
     // The user can keep editing while files transfer. Check the live database,
     // including conflicts retained from an earlier session, after network I/O.
     if (skipped || unresolvedUploadKeys(db).size || countQuarantineRows(db) || pendingRowCount(db, name)) {
-      throw new Error('请处理待上传、冲突或隔离中的记录后再次同步');
+      throw new DeletionPreflightDeferred('请处理待上传、冲突或隔离中的记录后再次同步');
     }
+    checkCancellation(options);
   };
-  const guarded = { ...options, beforePublish };
+  // Local cancellations also remove queue rows and change the journal.
+  let enteredDeleteWrite = false;
+  const enterDeleteWrite = () => { enteredDeleteWrite = true; };
+  const guarded = { ...options, beforePublish, enterDeleteWrite };
   try {
-    if (await drainDeletionQueue(local, cloud, 'blob', guarded)) {
+    checkCancellation(options);
+    const assetOptions = assetSettings(guarded);
+    const drain = async (kind: 'blob' | 'asset' | 'workspace', preflightOnly = false) => {
+      checkCancellation(options);
+      const count = await drainDeletionQueue(local, cloud, kind, {
+        ...(kind === 'asset' ? assetOptions : guarded), preflightOnly,
+      });
+      checkCancellation(options);
+      return count;
+    };
+    // Check all participating queues before changing even the local journal.
+    // Read and guard each batch again when draining it, after any network I/O.
+    await drain('blob', true);
+    await drain('asset', true);
+    if (coordinator) await drain('workspace', true);
+    if (await drain('blob')) {
       const applied = await applyBlobDeletions(cloud, join(active, 'vfs_blobs'), 'Upload', options);
       applied.acknowledge();
     }
-    if (await drainDeletionQueue(local, cloud, 'asset', guarded)) {
-      const applied = await applyAssetDeletions(cloud, active, options.appDataDir ?? active, 'Upload', assetSettings(options));
+    if (await drain('asset')) {
+      const applied = await applyAssetDeletions(cloud, active, options.appDataDir ?? active, 'Upload', assetOptions);
       if (applied.missingReferences.length) throw new Error(applied.missingReferences.join('；'));
       applied.acknowledge();
     }
-    if (coordinator && await drainDeletionQueue(local, cloud, 'workspace', guarded)) {
+    if (coordinator && await drain('workspace')) {
+      enterDeleteWrite();
       await coordinator.enterMaintenanceMode();
+      let failure: string | null = null;
       try {
+        checkCancellation(options);
         const applied = await applyWorkspaceDeletions(cloud, active, 'Upload', options);
         applied.acknowledge();
-      } finally { await exitWorkspace(coordinator, options); }
+      } catch (error) { failure = message(error); }
+      finally {
+        const exit = await exitWorkspace(coordinator, options);
+        if (exit !== null) failure = failure === null ? exit : `${failure}；${exit}`;
+      }
+      if (failure !== null) throw new Error(failure);
     }
-    return null;
+    checkCancellation(options);
+    return { status: 'completed', warning: null };
   } catch (error) {
-    if (options.isCancelled?.()) throw new Error('同步已取消');
+    if (options.isCancelled?.() || /同步已取消/.test(message(error))) throw new Error('同步已取消');
     const detail = `记录已上传，文件删除尚未完成：${message(error)}`;
     logger.warn(`[data_governance] ${detail}`);
-    return detail;
+    checkCancellation(options);
+    const deferred = !enteredDeleteWrite && error instanceof DeletionPreflightDeferred;
+    return { status: deferred ? 'deferred_before_write' : 'failed', warning: detail };
   }
 }
 
@@ -135,6 +182,7 @@ export async function runFileLevelSync(
   cloud: CloudStorage, active: string, direction: FileSyncDirection, options: FileLevelSyncOptions,
   coordinator: Maintenance | null, progress?: FileLevelProgress | null, publishing: readonly EngineChange[] = [],
 ): Promise<FileLevelSyncReport> {
+  checkCancellation(options);
   const report: FileLevelSyncReport = { failed: false, warning: null }, { logger } = options;
   const isCancelError = (error: unknown) => Boolean(options.isCancelled?.()) || /同步已取消/.test(message(error));
   const append = (text: string) => { report.failed = true; report.warning = report.warning ? `${report.warning}；${text}` : text; };
@@ -154,14 +202,19 @@ export async function runFileLevelSync(
       logger.warn(`[data_governance] ${detail}`); append(detail);
     }
     if (entered) {
+      let exit: string | null;
       try {
-        try { await syncWorkspaceDatabases(cloud, active, direction, options, transfer(0)); }
+        checkCancellation(options);
+        try { await syncWorkspaceDatabases(cloud, active, direction, options, transfer(0), publishing); }
         catch (error) { if (isCancelError(error)) throw new Error('同步已取消'); const detail = `工作区数据库同步失败: ${message(error)}`; logger.warn(`[data_governance] ${detail}`); append(detail); }
       } finally {
-        await exitWorkspace(coordinator!, options);
+        exit = await exitWorkspace(coordinator!, options);
       }
+      checkCancellation(options);
+      if (exit !== null) { append(exit); if (direction !== 'Download') return report; }
     }
   }
+  checkCancellation(options);
   if (rateLimited()) return report;
   progress?.emit(direction, 1, 3, 'sync:fileSync.blob');
   try {
@@ -171,11 +224,13 @@ export async function runFileLevelSync(
       logger.warn(`[data_governance] VFS blob 部分失败: ${detail}`); append(detail);
     }
   } catch (error) { if (isCancelError(error)) throw new Error('同步已取消'); const detail = `附件同步失败: ${message(error)}`; logger.error(`[data_governance] ${detail}`); append(detail); }
+  checkCancellation(options);
   if (rateLimited()) return report;
   progress?.emit(direction, 2, 3, 'sync:fileSync.assets');
   try {
     // Rust intentionally maps legacy app_data asset keys to the active slot.
     if (options.settings) await syncPreferences(cloud, options.settings, options.deviceId, direction, options.codec);
+    checkCancellation(options);
     const assetOptions = assetSettings(options);
     const result = await syncAssetsWithTombstones(cloud, active, options.appDataDir ?? active, direction, assetOptions, transfer(2));
     if (result.upload_failures.length || result.download_failures.length) {
@@ -186,5 +241,6 @@ export async function runFileLevelSync(
     }
   } catch (error) { if (isCancelError(error)) throw new Error('同步已取消'); const detail = `资产目录同步失败: ${message(error)}`; logger.error(`[data_governance] ${detail}`); append(detail); }
   progress?.emit(direction, 3, 3, 'sync:fileSync.complete');
+  checkCancellation(options);
   return report;
 }

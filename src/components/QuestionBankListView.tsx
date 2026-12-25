@@ -1406,11 +1406,14 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
     setIsOperating(true);
     try {
       await onResetProgress(Array.from(selectedIds));
-      showGlobalNotification('success', t('practice:questionBank.resetSuccess', { count: selectedIds.size }));
       setSelectedIds(new Set());
     } catch (err: unknown) {
       console.error('[QuestionBankListView] handleBatchReset failed:', err);
-      showGlobalNotification('error', `${t('practice:questionBank.resetFailed')}: ${err instanceof Error ? err.message : String(err)}`);
+      const alreadyNotified =
+        err instanceof Error && (err as Error & { __notified?: boolean }).__notified === true;
+      if (!alreadyNotified) {
+        showGlobalNotification('error', `${t('practice:questionBank.resetFailed')}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
       setIsOperating(false);
     }
@@ -2633,7 +2636,7 @@ export const QuestionBankListView: React.FC<QuestionBankListViewProps> = ({
               <span className="min-w-0 flex-1 text-xs text-foreground">
                 {confirmingBatch === 'delete'
                   ? t('learningHub:exam.library.confirmDeleteInline', { count: selectedIds.size })
-                  : t('learningHub:exam.library.confirmResetInline', { count: selectedIds.size })}
+                  : t('practice:questionBank.confirmResetDesc', { count: selectedIds.size })}
               </span>
               <div className="flex items-center gap-1.5">
                 <DsButton
