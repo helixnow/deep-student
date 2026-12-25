@@ -25,7 +25,9 @@ import {
   transferTimeoutMs,
   withRetry,
 } from '../src/ftp.ts';
-import { ensureDeclaredLenWithinBudget, MEMORY_GET_DEFAULT_BUDGET_BYTES } from '../src/traits.ts';
+import { clearCancelToken, ensureDeclaredLenWithinBudget, MEMORY_GET_DEFAULT_BUDGET_BYTES, setCancelToken } from '../src/traits.ts';
+import { acquireSyncTargetLeaseWithTtl } from '../src/sync_lease.ts';
+import { MemoryStorage } from './memory_storage.ts';
 import { spawnFakeFtp, type FakeFtp } from './fake_ftp.ts';
 
 const storage = (root = 'deep-student-sync'): FtpStorage => new FtpStorage(
@@ -36,6 +38,8 @@ const storage = (root = 'deep-student-sync'): FtpStorage => new FtpStorage(
 const tempDirs: string[] = [];
 const ftpServers: FakeFtp[] = [];
 afterEach(async () => {
+  clearCancelToken();
+  vi.useRealTimers();
   while (ftpServers.length > 0) await ftpServers.pop()!.close();
   while (tempDirs.length > 0) await rm(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -263,6 +267,150 @@ describe('ftp.rs', () => {
     expect(server.commands[storIndex + 3]).toBe('RNTO a.txt');
     expect(server.files.get('/deep-student-sync/dir/a.txt')?.toString()).toBe('hello');
     expect([...server.files.keys()].some(path => path.includes('.tmp-'))).toBe(false);
+  });
+
+  it.each(['SIZE', 'RNFR'])('does not publish after the sync lease expires during %s', async step => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const lease = await acquireSyncTargetLeaseWithTtl(new MemoryStorage(), 'device', 60_000);
+    setCancelToken(lease.lossSignal, () => { lease.heartbeatFailure(); });
+    const key = 'data_governance/format.json';
+    const path = '/deep-student-sync/' + key;
+    try {
+      const ftp = await spawnFakeFtp({
+        intercept(command, server) {
+          if (command.startsWith(step + ' format.json.tmp-')) {
+            vi.setSystemTime(Date.now() + 60_001);
+            server.addFile(path, 'peer');
+          }
+          return null;
+        },
+      });
+      ftpServers.push(ftp.server);
+      await expect(fakeStorage(ftp).put(key, Buffer.from('mine'))).rejects.toMatchObject({ message: '云同步已取消' });
+      expect(ftp.server.commands).not.toContain('RNTO format.json');
+      expect(ftp.server.commands.some(command => command.startsWith('RNFR '))).toBe(step === 'RNFR');
+      expect(ftp.server.commands.filter(command => command.startsWith('STOR '))).toHaveLength(1);
+      expect([...ftp.server.files.keys()]).toEqual([path]);
+      clearCancelToken();
+      expect(await fakeStorage(ftp).get(key)).toEqual(new TextEncoder().encode('peer'));
+      expect(lease.lossSignal.reason).toMatchObject({ message: '租约已过期' });
+    } finally { await lease.release(); }
+  });
+
+  it.each([7, 256 * 1024])('stops after cancellation at the first data progress callback (%i bytes)', async size => {
+    const cancel = new AbortController();
+    setCancelToken(cancel.signal);
+    const local = join(await tempDir(), 'payload');
+    await writeFile(local, Buffer.alloc(size, 42));
+    const path = '/deep-student-sync/payload';
+    let stagedBytes: number | undefined;
+    const ftp = await spawnFakeFtp({
+      files: { [path]: 'prior' },
+      intercept(command, server) {
+        if (command.startsWith('DELE payload.tmp-')) {
+          stagedBytes = server.files.get('/deep-student-sync/' + command.slice(5))?.length;
+        }
+        return null;
+      },
+    });
+    ftpServers.push(ftp.server);
+    const progress: number[] = [];
+    const upload = fakeStorage(ftp).putFile('payload', local, done => {
+      progress.push(done);
+      if (done > 0) cancel.abort();
+    });
+    await expect(upload).rejects.toThrow('云同步已取消');
+    expect(progress).toEqual([0, Math.min(size, 64 * 1024)]);
+    expect(stagedBytes).toBe(progress[1]);
+    expect(ftp.server.commands).not.toContain('RNTO payload');
+    expect(ftp.server.commands.filter(command => command.startsWith('STOR '))).toHaveLength(1);
+    expect([...ftp.server.files.keys()]).toEqual([path]);
+    expect(ftp.server.files.get(path)?.toString()).toBe('prior');
+  });
+
+  it('does not delete a live object when cancelled during CWD', async () => {
+    const cancel = new AbortController();
+    setCancelToken(cancel.signal);
+    const path = '/deep-student-sync/dir/file';
+    const ftp = await spawnFakeFtp({
+      files: { [path]: 'prior' },
+      intercept(command) {
+        if (command === 'CWD /deep-student-sync/dir') cancel.abort();
+        return null;
+      },
+    });
+    ftpServers.push(ftp.server);
+    await expect(fakeStorage(ftp).delete('dir/file')).rejects.toThrow('云同步已取消');
+    expect(ftp.server.commands).not.toContain('DELE file');
+    expect(ftp.server.files.get(path)?.toString()).toBe('prior');
+  });
+
+  it.each(['CWD /', 'EPSV'])('does not start another FTP write after cancellation during %s', async step => {
+    const cancel = new AbortController();
+    setCancelToken(cancel.signal);
+    const ftp = await spawnFakeFtp({
+      intercept(command) {
+        if (command === step) cancel.abort();
+        return null;
+      },
+    });
+    ftpServers.push(ftp.server);
+    await expect(fakeStorage(ftp).put('dir/file', Buffer.from('new'))).rejects.toThrow('云同步已取消');
+    const commands = ftp.server.commands;
+    expect(commands).toContain(step);
+    expect(commands.slice(commands.indexOf(step) + 1).filter(c => /^(MKD|STOR|RNFR|RNTO) /.test(c))).toEqual([]);
+  });
+
+  it('interrupts FTP backoff and never replays the failed attempt after cancellation', async () => {
+    vi.useFakeTimers();
+    const cancel = new AbortController();
+    setCancelToken(cancel.signal);
+    const attempt = vi.fn(async () => { throw new CloudStorageError('Network', 'connection closed'); });
+    const result = withRetry(attempt).catch(error => error);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(attempt).toHaveBeenCalledTimes(1);
+    cancel.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect.soft(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await result).toMatchObject({ message: '云同步已取消' });
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks lease expiry before replaying a write after FTP backoff', async () => {
+    vi.useFakeTimers();
+    const lease = await acquireSyncTargetLeaseWithTtl(new MemoryStorage(), 'device', 60_000);
+    setCancelToken(lease.lossSignal, () => { lease.heartbeatFailure(); });
+    try {
+      const attempt = vi.fn(async () => 'published').mockRejectedValueOnce(new CloudStorageError('Network', 'connection closed'));
+      const result = withRetry(attempt).catch(error => error);
+      await vi.advanceTimersByTimeAsync(500);
+      // Wall time jumps while the expiry timer is still queued, as after a system suspend.
+      vi.setSystemTime(Date.now() + 60_001);
+      expect(lease.lossSignal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(attempt).toHaveBeenCalledTimes(1);
+      expect(await result).toMatchObject({ message: '云同步已取消' });
+      expect(lease.lossSignal.reason).toMatchObject({ message: '租约已过期' });
+    } finally { await lease.release(); }
+  });
+
+  it('does not retry a rejected RNTO after cancellation', async () => {
+    const cancel = new AbortController();
+    setCancelToken(cancel.signal);
+    const ftp = await spawnFakeFtp({
+      intercept(command) {
+        if (command === 'RNTO index') {
+          cancel.abort();
+          return { code: 451, text: 'Transient rename failure' };
+        }
+        return null;
+      },
+    });
+    ftpServers.push(ftp.server);
+    await expect(fakeStorage(ftp).put('index', Buffer.from('value'))).rejects.toThrow('云同步已取消');
+    expect(ftp.server.commands.filter(line => line === 'RNTO index')).toHaveLength(1);
+    expect(ftp.server.files.size).toBe(0);
   });
 
   it('ftp_contract_source_guards', async () => {

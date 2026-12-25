@@ -162,9 +162,8 @@ describe('Todo due-date atomic save & reminder input (G12)', () => {
     });
     for (const dueDate of ['2026-03-08', '2026-03-09']) {
       const deadline = new Date(dueDate + 'T03:10').getTime();
-      const writing = useTodoStore.getState().updateItem({ id: initial.id, dueDate });
+      await useTodoStore.getState().updateItem({ id: initial.id, dueDate });
       expect(new Date(useTodoStore.getState().items[0].reminder!).getTime()).toBe(deadline - 900_000);
-      await writing;
       expect(new Date(persisted.reminder!).getTime()).toBe(deadline - 900_000);
     }
     persisted = { ...persisted, reminder: '2026-03-07T18:30' };
@@ -172,6 +171,49 @@ describe('Todo due-date atomic save & reminder input (G12)', () => {
     await useTodoStore.getState().updateItem({ id: initial.id, dueDate: '2026-03-08' });
     expect(updateTodoItemApiMock).toHaveBeenLastCalledWith({ id: initial.id, dueDate: '2026-03-08' });
     expect(persisted.reminder).toBe('2026-03-07T18:30');
+  });
+
+
+  it('keeps an existing reminder unchanged while a dueTime reschedule is in flight (no 17:00 flash for fixed 13:17)', async () => {
+    const initial = makeItem({
+      dueDate: '2026-12-25',
+      dueTime: '14:17',
+      reminder: '2026-12-25T13:17',
+    });
+    let persisted: TodoItem = { ...initial };
+    useTodoStore.setState({ items: [initial] });
+
+    const pendingUpdate = deferred<TodoItem>();
+    updateTodoItemApiMock.mockReturnValueOnce(pendingUpdate.promise);
+    listTodoItemsApiMock.mockImplementation(async () => [persisted]);
+
+    // Reschedule dueTime from 14:17 -> 18:00 without explicit reminder change.
+    const writing = useTodoStore.getState().updateItem({ id: initial.id, dueTime: '18:00' });
+
+    // During in-flight save, optimistic display MUST keep 13:17 and NEVER flash 17:00.
+    expect(useTodoStore.getState().items[0].dueTime).toBe('18:00');
+    expect(useTodoStore.getState().items[0].reminder).toBe('2026-12-25T13:17');
+
+    // Concurrent view reload applying in-flight patches must also keep 13:17 (no 17:00 flash).
+    await useTodoStore.getState().loadItems();
+    expect(useTodoStore.getState().items[0].dueTime).toBe('18:00');
+    expect(useTodoStore.getState().items[0].reminder).toBe('2026-12-25T13:17');
+
+    // Host resolves confirming fixed reminder 13:17.
+    persisted = { ...initial, dueTime: '18:00', reminder: '2026-12-25T13:17' };
+    pendingUpdate.resolve(persisted);
+    await writing;
+    expect(useTodoStore.getState().items[0].reminder).toBe('2026-12-25T13:17');
+
+    // Explicit reminder clear still takes effect optimistically and persists across deferred reload.
+    const pendingClear = deferred<TodoItem>();
+    updateTodoItemApiMock.mockReturnValueOnce(pendingClear.promise);
+    const clearing = useTodoStore.getState().updateItem({ id: initial.id, reminder: '' });
+    expect(useTodoStore.getState().items[0].reminder).toBeUndefined();
+    persisted = { ...initial, dueTime: '18:00', reminder: undefined };
+    pendingClear.resolve(persisted);
+    await clearing;
+    expect(useTodoStore.getState().items[0].reminder).toBeUndefined();
   });
 
   it('merges concurrent in-flight dueDate and dueTime updates so dueDate never reverts to 11/26', async () => {
@@ -239,6 +281,7 @@ describe('Todo due-date atomic save & reminder input (G12)', () => {
       expect(updateTodoItemApiMock).toHaveBeenCalledWith({
         id: initial.id,
         reminder: '2026-11-24T09:00',
+        expectedUpdatedAt: initial.updatedAt,
       });
     });
 

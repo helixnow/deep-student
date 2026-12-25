@@ -1,3 +1,4 @@
+import './local-runtime-fixture.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -107,11 +108,11 @@ it('a missing workspace barrier reports failure while blob and asset stages cont
     expect(events.emit.mock.calls.at(-1)?.[1].percent).toBe(80);
   } finally { f.options.codec.dispose(); f.localStorage.dispose(); }
 });
-it('workspace barrier exit retries three times and reports a persistent failure without overwriting the sync result', async () => {
+it('workspace barrier exit retries three times and reports a persistent failure', async () => {
   const f = await setup();
   const coordinator = { enterMaintenanceMode: vi.fn(async () => undefined), exitMaintenanceMode: vi.fn(() => { throw new Error('still read-only'); }) };
   try {
-    expect(await runFileLevelSync(f.cloud, f.root, 'Download', f.options, coordinator)).toEqual({ failed: false, warning: null });
+    expect(await runFileLevelSync(f.cloud, f.root, 'Download', f.options, coordinator)).toEqual({ failed: true, warning: 'still read-only' });
     expect(coordinator.enterMaintenanceMode).toHaveBeenCalledTimes(1); expect(coordinator.exitMaintenanceMode).toHaveBeenCalledTimes(3);
     expect(f.options.logger.error).toHaveBeenCalledWith('[data_governance] 退出工作区维护模式连续失败，工作区保持只读以避免写入内存池丢失: still read-only');
   } finally { f.options.codec.dispose(); f.localStorage.dispose(); }

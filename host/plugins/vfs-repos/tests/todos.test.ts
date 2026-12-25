@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { sha256HexSync } from '../../../platform/crypto/sync.ts';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { notesServiceDouble } from './support/notes-service.ts';
 import { pathsServiceDouble } from './support/paths-service.ts';
@@ -490,5 +491,338 @@ describe('独立的复习计划', { timeout: 120_000 }, () => {
     repo().batchRescheduleItems(db, [a.id, b.id], '', '');
     expect(repo().getTodoItem(db, a.id)?.reminder).toBeUndefined();
     expect(repo().getTodoItem(db, b.id)?.reminder).toBe(today() + 'T07:00');
+  });
+
+  it('确定性周期待办下一期 ID 稳定且不覆盖已手工修改/完成的后继，也不复活已软删后继', () => {
+    const list = createList('周期确定性').id;
+    const editedSeries = study(list, '08:00', today() + 'T07:45');
+    repo().toggleTodoItem(db, editedSeries.id);
+    const expectedEditedNextId = 'ti_' + sha256HexSync(JSON.stringify([editedSeries.id, tomorrow()])).slice(0, 24);
+    expect(repo().getTodoItem(db, expectedEditedNextId)).toMatchObject({
+      id: expectedEditedNextId, dueDate: tomorrow(), dueTime: '08:00', reminder: tomorrow() + 'T07:45',
+    });
+    repo().updateTodoItem(db, expectedEditedNextId, { title: '用户手工修改过的下一期', status: 'completed' });
+    repo().updateTodoItem(db, editedSeries.id, { status: 'pending', repeatJson: '' });
+    repo().updateTodoItem(db, editedSeries.id, { status: 'completed', repeatJson: '{"freq":"daily","interval":1}' });
+    expect(repo().getTodoItem(db, expectedEditedNextId)).toMatchObject({
+      title: '用户手工修改过的下一期', status: 'completed',
+    });
+    expect(repo().listItemsByList(db, list, true).filter(row => row.dueDate === tomorrow()).map(row => row.id))
+      .toEqual([expectedEditedNextId]);
+
+    // 软删除的后继在清空并重设重复规则后也绝不能被复活或覆盖
+    const deletedSeries = study(list, '20:00', today() + 'T19:45');
+    repo().toggleTodoItem(db, deletedSeries.id);
+    const expectedDeletedNextId = 'ti_' + sha256HexSync(JSON.stringify([deletedSeries.id, tomorrow()])).slice(0, 24);
+    repo().deleteTodoItem(db, expectedDeletedNextId);
+    repo().updateTodoItem(db, deletedSeries.id, { status: 'pending', repeatJson: '' });
+    repo().updateTodoItem(db, deletedSeries.id, { status: 'completed', repeatJson: '{"freq":"daily","interval":1}' });
+    expect(repo().getTodoItem(db, expectedDeletedNextId)).toBeNull();
+    expect(repo().listDeletedTodoItems(db, 10, 0).map(row => row.id)).toContain(expectedDeletedNextId);
+    expect(repo().listItemsByList(db, list, true).filter(row => row.dueDate === tomorrow()).map(row => row.id))
+      .toEqual([expectedEditedNextId]);
+  });
+
+  it('不含 reminder_intent 列时创建/更新/全部列表与详情接口一致工作', () => {
+    const cols = new Set(db.all<{ name: string }>('PRAGMA table_info(todo_items)').map(row => row.name));
+    if (cols.has('reminder_intent')) return;
+    const list = createList('无意图列').id;
+    const day = today();
+    const item = repo().createTodoItem(db, {
+      todoListId: list, title: '普通待办', description: null, priority: 'high',
+      dueDate: day, dueTime: '14:00', reminder: day + 'T13:00', tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    expect(repo().getTodoItem(db, item.id)?.reminder).toBe(day + 'T13:00');
+    expect(repo().listItemsByList(db, list, false).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:00');
+    expect(repo().listItemsWithChildStats(db, list, false).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:00');
+    expect(repo().listTodayItems(db, false).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:00');
+    expect(repo().listAllPendingItems(db).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:00');
+    expect(repo().listReminderItems(db).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:00');
+    expect(repo().searchItems(db, '普通待办').find(r => r.id === item.id)?.reminder).toBe(day + 'T13:00');
+    repo().updateTodoItem(db, item.id, { reminder: day + 'T13:17' });
+    repo().updateTodoItem(db, item.id, { dueTime: '16:00' });
+    expect(repo().getTodoItem(db, item.id)?.reminder).toBe(day + 'T13:17');
+    expect(repo().listItemsWithChildStats(db, list, false).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:17');
+    expect(repo().listReminderItems(db).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:17');
+  });
+
+  it('带 reminder_intent 列时旧端明改提醒收敛为固定时刻，仅改标题与 V5 合并保留相对提醒', () => {
+    const cols = new Set(db.all<{ name: string }>('PRAGMA table_info(todo_items)').map(row => row.name));
+    if (!cols.has('reminder_intent')) db.exec('ALTER TABLE todo_items ADD COLUMN reminder_intent TEXT');
+    db.exec(`CREATE TABLE IF NOT EXISTS __sync_v5_column_versions(
+      database_name TEXT NOT NULL, table_name TEXT NOT NULL, record_id TEXT NOT NULL,
+      col_name TEXT NOT NULL, col_hlc TEXT NOT NULL, value_hash TEXT NOT NULL, col_dev TEXT NOT NULL,
+      PRIMARY KEY(database_name,table_name,record_id,col_name))`);
+    const list = createList('提醒意图').id;
+    const day = '2030-05-01';
+    const edited = repo().createTodoItem(db, {
+      todoListId: list, title: '复习圆周率', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: day + 'T13:00', tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    const titleOnly = repo().createTodoItem(db, {
+      todoListId: list, title: '仅改标题', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: day + 'T13:00', tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    const v5Merged = repo().createTodoItem(db, {
+      todoListId: list, title: 'V5合并', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: day + 'T13:30', tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    const v5LegacyStandalone = repo().createTodoItem(db, {
+      todoListId: list, title: 'V5旧端独改13:17', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: day + 'T13:17', tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    const v5LegacyCleared = repo().createTodoItem(db, {
+      todoListId: list, title: 'V5旧端清空', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: null, tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    const v5LegacyOffTo1317 = repo().createTodoItem(db, {
+      todoListId: list, title: 'V5旧端off改13:17', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: day + 'T13:17', tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    db.run(
+      "UPDATE todo_items SET reminder_intent = 'relative:60' WHERE id IN (?1, ?2, ?3, ?4, ?5)",
+      [edited.id, titleOnly.id, v5Merged.id, v5LegacyStandalone.id, v5LegacyCleared.id],
+    );
+    db.run("UPDATE todo_items SET reminder_intent = 'off' WHERE id = ?1", [v5LegacyOffTo1317.id]);
+    const insertColVer = (id: string, col: string, hlc: string, dev: string, val: string | null) => {
+      db.run(
+        `INSERT OR REPLACE INTO __sync_v5_column_versions
+           (database_name, table_name, record_id, col_name, col_hlc, value_hash, col_dev)
+         VALUES ('vfs', 'todo_items', ?1, ?2, ?3, ?4, ?5)`,
+        [id, col, hlc, sha256HexSync(JSON.stringify(val)), dev],
+      );
+    };
+    // V5 合法合并：due_time 与 reminder 同版本 (T2, dev-b)，reminder_intent 为 (T1, dev-a)
+    insertColVer(v5Merged.id, 'reminder', '001798178405000-00000', 'dev-b', day + 'T13:30');
+    insertColVer(v5Merged.id, 'due_time', '001798178405000-00000', 'dev-b', '14:00');
+    insertColVer(v5Merged.id, 'reminder_intent', '001798178401000-00000', 'dev-a', 'relative:60');
+    // V5 旧端独改：reminder 版本 (T3, dev-old) 严格晚于 reminder_intent/due_date/due_time (T1, dev-a)
+    for (const [id, val, intentVal] of [
+      [v5LegacyStandalone.id, day + 'T13:17', 'relative:60'],
+      [v5LegacyCleared.id, null, 'relative:60'],
+      [v5LegacyOffTo1317.id, day + 'T13:17', 'off'],
+    ] as const) {
+      insertColVer(id, 'reminder', '001798178409000-00000', 'dev-old', val);
+      insertColVer(id, 'due_date', '001798178401000-00000', 'dev-a', day);
+      insertColVer(id, 'due_time', '001798178401000-00000', 'dev-a', '14:00');
+      insertColVer(id, 'reminder_intent', '001798178401000-00000', 'dev-a', intentVal);
+    }
+    // 模拟旧端同库明改 reminder 为 13:17（不改 reminder_intent）与仅改标题
+    db.run(
+      `UPDATE todo_items SET title = '圆周率 · 改为 13:17', reminder = ?1, updated_at = '2030-05-01T00:00:01.000Z',
+         local_version = COALESCE(local_version, 0) + 1 WHERE id = ?2`,
+      [day + 'T13:17', edited.id],
+    );
+    db.run(
+      `UPDATE todo_items SET title = '仅改标题 · 旧端', updated_at = '2030-05-01T00:00:01.000Z',
+         local_version = COALESCE(local_version, 0) + 1 WHERE id = ?1`,
+      [titleOnly.id],
+    );
+    for (const id of [v5Merged.id, v5LegacyStandalone.id, v5LegacyCleared.id, v5LegacyOffTo1317.id]) {
+      db.run(
+        `UPDATE todo_items SET updated_at = '2030-05-01T00:00:01.000Z', local_version = 2 WHERE id = ?1`,
+        [id],
+      );
+    }
+
+    const expectFourApis = (id: string, expectedReminder: string | undefined) => {
+      expect(repo().getTodoItem(db, id)?.reminder).toBe(expectedReminder);
+      expect(repo().listItemsByList(db, list, false).find(r => r.id === id)?.reminder).toBe(expectedReminder);
+      expect(repo().listItemsWithChildStats(db, list, false).find(r => r.id === id)?.reminder).toBe(expectedReminder);
+      const remRow = repo().listReminderItems(db).find(r => r.id === id);
+      expect(remRow?.reminder).toBe(expectedReminder);
+    };
+    expectFourApis(edited.id, day + 'T13:17');
+    expectFourApis(titleOnly.id, day + 'T13:00');
+    expectFourApis(v5Merged.id, day + 'T13:00');
+    expectFourApis(v5LegacyStandalone.id, day + 'T13:17');
+    expectFourApis(v5LegacyCleared.id, undefined);
+    expectFourApis(v5LegacyOffTo1317.id, day + 'T13:17');
+
+    for (const id of [edited.id, titleOnly.id, v5Merged.id, v5LegacyStandalone.id, v5LegacyCleared.id, v5LegacyOffTo1317.id]) {
+      repo().updateTodoItem(db, id, { dueTime: '16:00' });
+    }
+    expectFourApis(edited.id, day + 'T13:17');
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [edited.id])).toBe(`fixed:${day}T13:17`);
+    expectFourApis(titleOnly.id, day + 'T15:00');
+    expectFourApis(v5Merged.id, day + 'T15:00');
+    expectFourApis(v5LegacyStandalone.id, day + 'T13:17');
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [v5LegacyStandalone.id])).toBe(`fixed:${day}T13:17`);
+    expectFourApis(v5LegacyCleared.id, undefined);
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [v5LegacyCleared.id])).toBe('off');
+    expectFourApis(v5LegacyOffTo1317.id, day + 'T13:17');
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [v5LegacyOffTo1317.id])).toBe(`fixed:${day}T13:17`);
+  });
+
+  it('含 reminder_intent 列时 createTodoItem 与 updateTodoItem 对纯时钟入参完全对称，新建 13:17 经 14:17->18:00 不误拖移', () => {
+    const cols = new Set(db.all<{ name: string }>('PRAGMA table_info(todo_items)').map(row => row.name));
+    if (!cols.has('reminder_intent')) db.exec('ALTER TABLE todo_items ADD COLUMN reminder_intent TEXT');
+    const list = createList('写入口对称').id;
+    const day = '2030-05-01';
+
+    // 1. 预设 13:00 (dueTime 14:00)：create 与 update 后补同值 -> 改 16:00 均移动至 15:00
+    const presetCreate = repo().createTodoItem(db, {
+      todoListId: list, title: '预设create', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: day + 'T13:00', tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    const presetUpdate = repo().createTodoItem(db, {
+      todoListId: list, title: '预设update', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: null, tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    repo().updateTodoItem(db, presetUpdate.id, { reminder: day + 'T13:00' });
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [presetCreate.id])).toBe('relative:60');
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [presetUpdate.id])).toBe('relative:60');
+    repo().updateTodoItem(db, presetCreate.id, { dueTime: '16:00' });
+    repo().updateTodoItem(db, presetUpdate.id, { dueTime: '16:00' });
+    expect(repo().getTodoItem(db, presetCreate.id)?.reminder).toBe(day + 'T15:00');
+    expect(repo().getTodoItem(db, presetUpdate.id)?.reminder).toBe(day + 'T15:00');
+
+    // 2. 自定义 13:17 (dueTime 14:00)：create 与 update 均显式落 fixed:13:17，途经 14:17 再改 18:00 严守 13:17
+    const customCreate = repo().createTodoItem(db, {
+      todoListId: list, title: '自定义create', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: day + 'T13:17', tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    const customUpdate = repo().createTodoItem(db, {
+      todoListId: list, title: '自定义update', description: null, priority: 'none',
+      dueDate: day, dueTime: '14:00', reminder: null, tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    repo().updateTodoItem(db, customUpdate.id, { reminder: day + 'T13:17' });
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [customCreate.id])).toBe(`fixed:${day}T13:17`);
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [customUpdate.id])).toBe(`fixed:${day}T13:17`);
+    for (const id of [customCreate.id, customUpdate.id]) {
+      repo().updateTodoItem(db, id, { dueTime: '14:17' });
+      repo().updateTodoItem(db, id, { dueTime: '18:00' });
+      expect(repo().getTodoItem(db, id)?.reminder).toBe(day + 'T13:17');
+      expect(repo().listItemsByList(db, list, false).find(r => r.id === id)?.reminder).toBe(day + 'T13:17');
+      expect(repo().listItemsWithChildStats(db, list, false).find(r => r.id === id)?.reminder).toBe(day + 'T13:17');
+      expect(repo().listReminderItems(db).find(r => r.id === id)?.reminder).toBe(day + 'T13:17');
+    }
+  });
+
+  it('带 reminder_intent 列时所有读写入口一致透出三态 reminderOffsetMinutes（固定为 null、相对为数字、无提醒省略）', () => {
+    const cols = new Set(db.all<{ name: string }>('PRAGMA table_info(todo_items)').map(row => row.name));
+    if (!cols.has('reminder_intent')) db.exec('ALTER TABLE todo_items ADD COLUMN reminder_intent TEXT');
+    const offsetOf = (item: unknown) => (item as { reminderOffsetMinutes?: number | null } | null | undefined)?.reminderOffsetMinutes;
+    const hasOffset = (item: unknown) => Boolean(item && Object.hasOwn(item as object, 'reminderOffsetMinutes'));
+    const list = createList('三态偏移透传').id;
+    const day = '2030-11-03';
+
+    // 固定 01:55（先设 due 04:00 创建再改期至 02:10，模拟夏令时回拨日固定提醒）
+    const fixed = repo().createTodoItem(db, {
+      todoListId: list, title: '固定01:55', description: null, priority: 'none',
+      dueDate: day, dueTime: '04:00', reminder: `${day}T01:55`, tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    expect(offsetOf(fixed)).toBeNull();
+    const fixedMoved = repo().updateTodoItem(db, fixed.id, { dueTime: '02:10' });
+    expect(offsetOf(fixedMoved)).toBeNull();
+
+    // 相对 15m（due 02:10, reminder 01:55）
+    const relative = repo().createTodoItem(db, {
+      todoListId: list, title: '相对15m', description: null, priority: 'none',
+      dueDate: day, dueTime: '02:10', reminder: `${day}T01:55`, tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    expect(offsetOf(relative)).toBe(15);
+
+    // 无提醒（省略 reminderOffsetMinutes 键）
+    const none = repo().createTodoItem(db, {
+      todoListId: list, title: '无提醒', description: null, priority: 'none',
+      dueDate: day, dueTime: '02:10', reminder: null, tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    expect(hasOffset(none)).toBe(false);
+
+    for (const reader of [
+      (id: string) => repo().getTodoItem(db, id),
+      (id: string) => repo().listItemsByList(db, list, false).find(r => r.id === id),
+      (id: string) => repo().listItemsWithChildStats(db, list, false).find(r => r.id === id),
+    ]) {
+      expect(offsetOf(reader(fixed.id))).toBeNull();
+      expect(offsetOf(reader(relative.id))).toBe(15);
+      expect(hasOffset(reader(none.id))).toBe(false);
+    }
+    const reminders = repo().listReminderItems(db);
+    expect(offsetOf(reminders.find(r => r.id === fixed.id))).toBeNull();
+    expect(offsetOf(reminders.find(r => r.id === relative.id))).toBe(15);
+
+    // 清空提醒后所有读写入口均省略 reminderOffsetMinutes
+    const cleared = repo().updateTodoItem(db, relative.id, { reminder: '' });
+    expect(hasOffset(cleared)).toBe(false);
+    expect(hasOffset(repo().getTodoItem(db, relative.id))).toBe(false);
+  });
+
+  it('升级前既有旧行（reminder_intent=NULL）非预设固定提醒经 0/15/16/60 分钟撞预设改期再改 18:00 严守原时刻', () => {
+    const cols = new Set(db.all<{ name: string }>('PRAGMA table_info(todo_items)').map(row => row.name));
+    if (!cols.has('reminder_intent')) db.exec('ALTER TABLE todo_items ADD COLUMN reminder_intent TEXT');
+    const list = createList('升级旧行撞预设保护').id;
+    const day = '2031-04-16';
+    for (const middle of ['13:17', '13:32', '13:33', '14:17']) {
+      const item = repo().createTodoItem(db, {
+        todoListId: list, title: '旧课-' + middle, description: null, priority: 'none',
+        dueDate: day, dueTime: '16:00', reminder: day + 'T13:17',
+        tags: null, parentId: null, attachments: null, repeatJson: null,
+      });
+      // 模拟 0.20.25 升级后既有旧行：reminder_intent 与 reminder_offset_minutes 均为 NULL
+      db.run('UPDATE todo_items SET reminder_intent = NULL WHERE id = ?1', [item.id]);
+      const step1 = repo().updateTodoItem(db, item.id, { dueTime: middle });
+      expect(step1.reminder).toBe(day + 'T13:17');
+      const step2 = repo().updateTodoItem(db, item.id, { dueTime: '18:00' });
+      expect(step2.reminder).toBe(day + 'T13:17');
+      expect(repo().getTodoItem(db, item.id)?.reminder).toBe(day + 'T13:17');
+      expect(repo().listItemsByList(db, list, false).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:17');
+      expect(repo().listItemsWithChildStats(db, list, false).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:17');
+      expect(repo().listReminderItems(db).find(r => r.id === item.id)?.reminder).toBe(day + 'T13:17');
+    }
+  });
+
+  it('无截止日旧行与清空截止日后重设撞预设均锁固定提醒，且原预设旧行 0 误锁（B8 #1A/#1B）', () => {
+    const cols = new Set(db.all<{ name: string }>('PRAGMA table_info(todo_items)').map(row => row.name));
+    if (!cols.has('reminder_intent')) db.exec('ALTER TABLE todo_items ADD COLUMN reminder_intent TEXT');
+    const list = createList('无截止日旧行撞预设保护').id;
+    const day = '2031-04-16';
+
+    // #1A: 无截止日旧行 (due_date=NULL, reminder=13:17, intent=NULL) -> 补设 14:17 -> 改 18:00 严守 13:17
+    const undated = repo().createTodoItem(db, {
+      todoListId: list, title: '无截止日旧行', description: null, priority: 'none',
+      dueDate: null, dueTime: null, reminder: day + 'T13:17',
+      tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    db.run('UPDATE todo_items SET reminder_intent = NULL WHERE id = ?1', [undated.id]);
+    expect(repo().updateTodoItem(db, undated.id, { dueDate: day, dueTime: '14:17' }).reminder).toBe(day + 'T13:17');
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [undated.id])).toBe('fixed:' + day + 'T13:17');
+    expect(repo().updateTodoItem(db, undated.id, { dueTime: '18:00' }).reminder).toBe(day + 'T13:17');
+
+    // #1B: 16:00/13:17 旧行 -> 先清 dueDate='' -> 重设 14:17 -> 改 18:00 严守 13:17
+    const cleared = repo().createTodoItem(db, {
+      todoListId: list, title: '清截止再重设', description: null, priority: 'none',
+      dueDate: day, dueTime: '16:00', reminder: day + 'T13:17',
+      tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    db.run('UPDATE todo_items SET reminder_intent = NULL WHERE id = ?1', [cleared.id]);
+    expect(repo().updateTodoItem(db, cleared.id, { dueDate: '' }).reminder).toBe(day + 'T13:17');
+    expect(repo().updateTodoItem(db, cleared.id, { dueDate: day, dueTime: '14:17' }).reminder).toBe(day + 'T13:17');
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [cleared.id])).toBe('fixed:' + day + 'T13:17');
+    expect(repo().updateTodoItem(db, cleared.id, { dueTime: '18:00' }).reminder).toBe(day + 'T13:17');
+
+    // 全天 09:00 锚点变体: 无截止日旧行 08:00 -> 仅设 dueDate -> 改次日严守 04-16T08:00
+    const allDay = repo().createTodoItem(db, {
+      todoListId: list, title: '无截止全天锚点', description: null, priority: 'none',
+      dueDate: null, dueTime: null, reminder: day + 'T08:00',
+      tags: null, parentId: null, attachments: null, repeatJson: null,
+    });
+    db.run('UPDATE todo_items SET reminder_intent = NULL WHERE id = ?1', [allDay.id]);
+    expect(repo().updateTodoItem(db, allDay.id, { dueDate: day }).reminder).toBe(day + 'T08:00');
+    expect(db.pluck<string>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [allDay.id])).toBe('fixed:' + day + 'T08:00');
+    expect(repo().updateTodoItem(db, allDay.id, { dueDate: '2031-04-17' }).reminder).toBe(day + 'T08:00');
+
+    // 原预设负对照 (15:00/15:45/16:00, intent=NULL) -> 改 18:00 顺移且 intent 仍 NULL (0 误锁)
+    for (const [rem, moved] of [['15:00', '17:00'], ['15:45', '17:45'], ['16:00', '18:00']] as const) {
+      const preset = repo().createTodoItem(db, {
+        todoListId: list, title: '原预设-' + rem, description: null, priority: 'none',
+        dueDate: day, dueTime: '16:00', reminder: day + 'T' + rem,
+        tags: null, parentId: null, attachments: null, repeatJson: null,
+      });
+      db.run('UPDATE todo_items SET reminder_intent = NULL WHERE id = ?1', [preset.id]);
+      expect(repo().updateTodoItem(db, preset.id, { dueTime: '18:00' }).reminder).toBe(day + 'T' + moved);
+      expect(db.pluck<string | null>('SELECT reminder_intent FROM todo_items WHERE id = ?1', [preset.id])).toBeNull();
+    }
   });
 });

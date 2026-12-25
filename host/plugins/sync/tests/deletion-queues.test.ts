@@ -82,6 +82,40 @@ it.each(['acknowledged', 'lost reply', 'retained revision'])('only acknowledges 
     }
   } finally { codec.dispose(); storage.dispose(); }
 });
+it.each(['disabled', 'obsolete'])('can publish the 501st deletion past a full batch of %s plugin files', async scenario => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-queue-disabled-')); roots.push(root);
+  const storage = createStorageService({ baseDir: root, dataLocalDir: root });
+  const db = storage.database('vfs');
+  const codec = await createPayloadCodec(undefined, null);
+  const cloud = { get: async () => Buffer.from('{"format_version":4,"min_client":4}'),
+    listOutcome: async () => ({ files: [], truncated: false }) } as unknown as CloudStorage;
+  const publish = vi.fn();
+  const options = {
+    deviceId: 'a', codec, includePlugins: false, logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    tombstones: {
+      downloadAssetTombstonesForDevice: async () => ({ entries: {}, updated_at: '' }),
+      uploadAssetTombstones: publish, pruneTombstones: () => 0,
+    } as unknown as AsyncTombstoneWriter,
+  };
+  try {
+    db.exec(`CREATE TABLE __asset_deletion_queue (key TEXT PRIMARY KEY, size INTEGER, deleted_at TEXT, retry_count INTEGER);
+      WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<500)
+      INSERT INTO __asset_deletion_queue SELECT 'app_data/plugins/${scenario === 'disabled' ? 'demo' : 'example.reader'}/lesson' || n || '.md', 12, '2026-01-01T00:00:00Z', 0 FROM ids;
+      INSERT INTO __asset_deletion_queue VALUES ('active/images/gone.png', 42, '2026-01-02T00:00:00Z', 0);`);
+    expect(await drainDeletionQueue(storage, cloud, 'asset', options)).toBe(1);
+    expect(Object.keys(publish.mock.calls[0]![3].entries)).toEqual(['active/images/gone.png']);
+    expect(await drainDeletionQueue(storage, cloud, 'asset', options)).toBe(0);
+    expect(publish).toHaveBeenCalledTimes(1);
+    if (scenario === 'obsolete') {
+      expect(db.pluck('SELECT count(*) FROM __asset_deletion_queue')).toBe(0);
+      return;
+    }
+    expect(db.pluck('SELECT count(*) FROM __asset_deletion_queue WHERE retry_count=0')).toBe(500);
+    expect(await drainDeletionQueue(storage, cloud, 'asset', { ...options, includePlugins: true })).toBe(500);
+    const keys = Object.keys(publish.mock.calls[1]![3].entries);
+    expect(keys).toEqual([...keys].sort());
+  } finally { codec.dispose(); storage.dispose(); }
+});
 it.each(['blob', 'asset', 'workspace'] as const)('deletion_queues_never_permanently_abandon_failed_entries: %s', async kind => {
   const root = mkdtempSync(join(tmpdir(), 'sync-queue-')); roots.push(root);
   const storage = createStorageService({ baseDir: root, dataLocalDir: root });
@@ -90,7 +124,7 @@ it.each(['blob', 'asset', 'workspace'] as const)('deletion_queues_never_permanen
   const table = `__${kind}_deletion_queue`;
   if (kind === 'blob') db.exec('CREATE TABLE blobs(hash TEXT PRIMARY KEY, ref_count INTEGER)');
   db.exec(`CREATE TABLE ${table} (${idColumn} TEXT PRIMARY KEY, relative_path TEXT, size INTEGER, deleted_at TEXT, retry_count INTEGER)`);
-  db.run(`INSERT INTO ${table} VALUES ('item', NULL, -1, '2026-01-01T00:00:00Z', 999)`);
+  db.run(`INSERT INTO ${table} VALUES (?, NULL, -1, '2026-01-01T00:00:00Z', 999)`, [kind === 'asset' ? 'active/images/item' : 'item']);
   const publish = vi.fn(async () => { throw new Error('offline'); });
   const writer = {
     DEFAULT_TOMBSTONE_RETENTION_DAYS: 90, pruneTombstones: () => 0,

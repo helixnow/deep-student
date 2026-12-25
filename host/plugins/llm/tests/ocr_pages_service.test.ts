@@ -1,6 +1,6 @@
 /** llmOcrPages production entry: exam_engine.rs:685–843 / :876–1067 and mod.rs:7394. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTestHost } from './host.ts';
@@ -26,10 +26,11 @@ function engineModel(id: string, engineType: string, priority: number) {
   return { configId: id, model: id, engineType, name: id, priority };
 }
 
-async function ocrHost(configs: ApiConfig[], models: object[], extra: Record<string, string> = {}) {
+async function ocrHost(configs: ApiConfig[], models: object[], extra: Record<string, string> = {}, locations?: { activeDir: string }) {
   const values = new Map<string, string>([['ocr.available_models', JSON.stringify(models)], ...Object.entries(extra)]);
   const usage: UsageRecord[] = [];
   const host = await createTestHost({ plugins: [plugin], provide: {
+    ...(locations ? { storage: { locations } } : {}),
     settings: { get: (key: string) => values.get(key) ?? null, save: (key: string, value: string) => values.set(key, value) },
     secrets: { isEncryptedFormat: () => false },
     llmUsage: { cacheDebugEnabled: () => false, recordLlmUsageCacheExtWithIdentity: (record: UsageRecord) => { usage.push(record); } },
@@ -74,6 +75,20 @@ describe('llmOcrPages.callOcrPageWithFallback (call_ocr_page_with_fallback)', ()
     const { host } = await ocrHost([], []);
     await expect(host.ctx.llmOcrPages.callOcrPageWithFallback(pageImage(), 0, 'FreeText'))
       .rejects.toMatchObject({ error_type: 'Configuration', message: '没有已启用的 OCR 引擎，请在设置中配置' });
+  });
+
+  it('reads relative OCR images from storage when the desktop file manager is absent', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ocr-storage-'));
+    const activeDir = join(root, 'slots', 'slotA');
+    try {
+      const { host } = await ocrHost([vision('vlm-a')], [engineModel('vlm-a', 'generic_vlm', 0)], {}, { activeDir });
+      mkdirSync(join(activeDir, 'images'), { recursive: true });
+      writeFileSync(join(activeDir, 'images', 'page.png'), makePng(40, 20));
+      const seen = captureFetch(() => sse(TEXT));
+      const cards = await host.ctx.llmOcrPages.callOcrPageWithFallback('images/page.png', 1, 'FreeText');
+      expect(seen).toHaveLength(1);
+      expect(cards[0]?.ocr_text).toBe(TEXT);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('sends the grounding page request through the real adapter and records exam_sheet usage', async () => {

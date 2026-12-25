@@ -3,13 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import type { DatabaseHandle } from '../../../platform/storage/api.ts';
+import { DataSpaceManager } from '../../../platform/storage/data-space.ts';
 import { createStorageService } from '../../../platform/storage/service.ts';
 import { image as nativeImage } from '../../../platform/native/image/index.ts';
 // boundary-allow cross-plugin-impl: 用 L11 真实仓储验证整卷会话的 VFS 读写
 import { ExamRepo } from '../../vfs-repos/repository/exams.ts';
 // boundary-allow cross-plugin-impl: 同上；正式题目投影走真实 questions 仓储
 import { QuestionRepo } from '../../vfs-repos/repository/questions.ts';
-import { ExamSheetSessionCore, ExamSheetSessionError } from '../src/exam-sheet-service.ts';
+import { ExamSheetSessionCore, ExamSheetSessionError, resolveImagePath } from '../src/exam-sheet-service.ts';
 import { encodePngRgba } from './helpers/png.ts';
 import type { VfsReposService } from '../../vfs-repos/api.ts';
 import media from '../index.ts';
@@ -489,4 +490,131 @@ it('service_errors_carry_app_error_values', async () => {
     session_id: 'exam_missing',
     cards: [{ card_id: 'card_1', question_label: 'x' }],
   })).rejects.toBeInstanceOf(ExamSheetSessionError);
+});
+
+it('migrates an owned legacy page once, then keeps same-name pages and archives isolated across a slot switch', async () => {
+  const id = createExam(previewOf('legacy', []));
+  const base = path.join(root, 'legacy');
+  const old = storage.locations.activeDir;
+  storage.dispose();
+  fs.cpSync(old, base, { recursive: true });
+  const original = 'images/page.png';
+  const archive = `images/exam_sheet_archive/${id}/page.png`;
+  const write = (dir: string, bytes: Uint8Array) => {
+    fs.mkdirSync(path.join(dir, 'images'), { recursive: true });
+    fs.writeFileSync(path.join(dir, original), bytes);
+  };
+  const a = pageImage(3, 2), b = pageImage(2, 3), orphan = pageImage(1, 1);
+  write(base, a);
+  const manager = new DataSpaceManager(base, { recover: async () => 'Clean' });
+  await manager.initializeOnStart();
+  const slotA = manager.slotDir('slotA'), slotB = manager.slotDir('slotB');
+  expect(fs.existsSync(path.join(base, original))).toBe(false);
+  expect(fs.readFileSync(path.join(slotA, original))).toEqual(Buffer.from(a));
+
+  async function reopen(slot: string, expected?: Uint8Array, alreadyArchived = false) {
+    storage = createStorageService({ baseDir: base, dataLocalDir: base });
+    expect(storage.locations.activeDir).toBe(slot);
+    const host = await createTestHost({
+      plugins: [media], app: { dataDir: base },
+      provide: {
+        storage, paths: { appDataDir: base }, settings: { get: () => null, save: () => {} },
+        vfsDatabase: { getConnSafe: () => storage.database('vfs') },
+        vfsRepo: { exams, questions }, nativeImage,
+      },
+    });
+    try {
+      const sessions = host.ctx.examSheetSession;
+      const db = storage.database('vfs');
+      const changes = db.pluck('SELECT total_changes()');
+      expect(fs.existsSync(path.join(slot, archive))).toBe(alreadyArchived);
+      const detail = await sessions.getExamSheetSessionDetail(id);
+      expect(db.pluck('SELECT total_changes()')).toBe(changes);
+      expect(fs.existsSync(path.join(slot, archive))).toBe(alreadyArchived);
+      expect(detail.preview.pages[0]?.original_image_path).toBe(alreadyArchived ? archive : original);
+      if (expected && !alreadyArchived) {
+        await sessions.renameExamSheetSession({ session_id: id, exam_name: '迁移旧卷' });
+      }
+      const reopened = await sessions.getExamSheetSessionDetail(id);
+      expect(reopened.preview.pages[0]?.original_image_path).toBe(expected ? archive : original);
+      if (expected) {
+        expect(fs.readFileSync(path.join(slot, archive))).toEqual(Buffer.from(expected));
+        expect(await host.invoke('get_image_as_base64', { relativePath: archive }))
+          .toBe(`data:image/png;base64,${Buffer.from(expected).toString('base64')}`);
+      } else {
+        expect(fs.existsSync(path.join(slot, archive))).toBe(false);
+        for (const relativePath of [original, path.join(slotA, original), path.join(base, original)]) {
+          await expect(host.invoke('get_image_as_base64', { relativePath })).rejects.toBeDefined();
+        }
+      }
+    } finally { await host.dispose(); storage.dispose(); }
+  }
+  await reopen(slotA, a);
+  await reopen(slotA, a, true);
+  // Same database reference, no image in B. Neither the residual root nor A belongs to B.
+  fs.cpSync(old, slotB, { recursive: true });
+  write(base, orphan);
+  manager.markPendingSwitch('slotB');
+  await manager.initializeOnStart();
+  await reopen(slotB);
+  write(slotB, b);
+  await reopen(slotB, b);
+  expect(fs.readFileSync(path.join(slotA, archive))).toEqual(Buffer.from(a));
+  expect(fs.readFileSync(path.join(base, original))).toEqual(Buffer.from(orphan));
+  expect(fs.existsSync(path.join(base, archive))).toBe(false);
+});
+
+it('does not adopt a different course’s exam archive as an original page or a crop', async () => {
+  const other = createExam(previewOf('geometry', []));
+  const foreign = `images/exam_sheet_archive/${other}/page.png`;
+  fs.mkdirSync(path.dirname(path.join(root, foreign)), { recursive: true });
+  fs.writeFileSync(path.join(root, foreign), pageImage());
+  for (const preview of [previewOf('algebra', [], foreign), previewOf('algebra', [card({ cropped_image_path: foreign })])]) {
+    const id = createExam(preview);
+    await expect(service.getExamSheetSessionDetail(id)).rejects.toBeInstanceOf(ExamSheetSessionError);
+    expect(fs.existsSync(path.join(imagesDir, 'exam_sheet_archive', id))).toBe(false);
+  }
+  expect(fs.readFileSync(path.join(root, foreign))).toEqual(Buffer.from(pageImage()));
+});
+
+it('does not archive an absolute page outside images or write into a linked archive parent', async () => {
+  const other = path.join(root, 'slots', 'slotB', 'images');
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(other, 'page.png'), pageImage());
+  const id = createExam(previewOf('other-slot', [], path.join(other, 'page.png')));
+  await service.getExamSheetSessionDetail(id);
+  expect(fs.existsSync(path.join(imagesDir, 'exam_sheet_archive', id, 'page.png'))).toBe(false);
+
+  fs.rmSync(path.join(imagesDir, 'exam_sheet_archive'), { force: true, recursive: true });
+  fs.symlinkSync(other, path.join(imagesDir, 'exam_sheet_archive'), 'junction');
+  const page = writePage();
+  const local = createExam(previewOf('local', [], page));
+  const detail = await service.getExamSheetSessionDetail(local);
+  expect(detail.preview.pages[0]?.original_image_path).toBe(page);
+  expect(fs.readdirSync(other)).toEqual(['page.png']);
+});
+
+it('round-trips a canonical exam page through an aliased slot parent without following links inside images', async () => {
+  const slots = path.join(root, 'real', 'slots');
+  const alias = path.join(root, 'alias');
+  const other = path.join(slots, 'slotB', 'images');
+  fs.mkdirSync(path.join(slots, 'slotA', 'images'), { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  fs.symlinkSync(path.dirname(slots), alias, 'junction');
+  imagesDir = path.join(alias, 'slots', 'slotA', 'images');
+  const canonical = resolveImagePath(imagesDir, writePage());
+  expect(canonical).toBe(fs.realpathSync(path.join(imagesDir, 'page.png')));
+  expect(resolveImagePath(imagesDir, path.join(imagesDir, 'page.png'))).toBe(canonical);
+  expect(resolveImagePath(imagesDir, canonical)).toBe(canonical);
+
+  const id = createExam(previewOf('aliased', [], canonical));
+  const detail = await service.getExamSheetSessionDetail(id);
+  const archive = `images/exam_sheet_archive/${id}/page.png`;
+  expect(detail.preview.pages[0]?.original_image_path).toBe(archive);
+  expect(fs.readFileSync(path.join(alias, 'slots', 'slotA', archive))).toEqual(Buffer.from(pageImage()));
+
+  fs.symlinkSync(other, path.join(imagesDir, 'linked'), 'junction');
+  expect(() => resolveImagePath(imagesDir, path.join(path.dirname(canonical), 'linked', 'new.png')))
+    .toThrow('整卷图片路径不能包含符号链接');
+  expect(resolveImagePath(imagesDir, path.join(fs.realpathSync(other), 'page.png'))).toBe(imagesDir);
 });

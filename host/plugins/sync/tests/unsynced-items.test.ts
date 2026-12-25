@@ -171,7 +171,11 @@ it('uses the same skill, plugin lock and mobile plugin eligibility as file sync,
     expect(f.calls).not.toContain('data_governance/assets/' + desktop);
     expect((await inspect(true)).items.map(item => item.key)).toEqual(['app_data/plugins/mobile/entry.js', mobile]);
     f.seed('data_governance/assets/' + mobile, { platforms: ['mobile', 'desktop'] });
-    await expect(inspect(true)).rejects.toThrow('云端插件清单内容与同步记录不符');
+    f.seed('data_governance/file_manifests/assets/peer/notes.json', { entries: { 'active/documents/notes.md': entry } });
+    const report = await inspect(true);
+    expect(report.items).toHaveLength(2);
+    expect(report.items).toContainEqual(expect.objectContaining({ key: 'active/documents/notes.md', kind: 'downloadPending' }));
+    expect(report.items).toContainEqual(expect.objectContaining({ key: mobile, detail: expect.stringContaining('云端插件清单内容与同步记录不符') }));
     expect(f.cloud.put).not.toHaveBeenCalled();
     expect(f.cloud.delete).not.toHaveBeenCalled();
   } finally { f.codec.dispose(); }

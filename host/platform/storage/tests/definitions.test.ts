@@ -79,10 +79,14 @@ describe('migration/vfs.rs', () => {
     expect(m.expectedQueries.length).toBe(2);
   });
   it('registers mastery_states lifecycle columns and memory write guards at the VFS schema head', () => {
-    expect(vfs.VFS_SCHEMA_VERSION).toBe(20261224);
+    expect(vfs.VFS_SCHEMA_VERSION).toBe(20261228);
     expect(vfs.V20260912_QBANK_GENERATION_TASKS.expectedTables).toEqual(['qbank_generation_tasks']);
-    expect(vfs.VFS_MIGRATIONS[vfs.VFS_MIGRATIONS.length - 2]!.name).toBe('study_claims');
-    expect(vfs.VFS_MIGRATIONS.at(-1)!.name).toBe('memory_guard_upserts');
+    expect(vfs.V20261223_STUDY_CLAIMS.name).toBe('study_claims');
+    expect(vfs.V20261224_MEMORY_GUARD_UPSERTS.name).toBe('memory_guard_upserts');
+    expect(vfs.V20261225_TODO_REMINDER_OFFSET.expectedColumns).toEqual([['todo_items', 'reminder_offset_minutes']]);
+    expect(vfs.V20261226_SPRINT_OPERATIONS.expectedTables).toEqual(['sprint_operations']);
+    expect(vfs.V20261227_TODO_REMINDER_INTENT.expectedColumns).toEqual([['todo_items', 'reminder_intent']]);
+    expect(vfs.VFS_MIGRATIONS.at(-1)!.expectedTables).toEqual(['qbank_answer_receipts']);
     expect(vfs.V20261129_SYNC_CONFLICTS.expectedTables).toEqual(['__sync_conflicts']);
     expect(vfs.V20261202_STUDY_SPACE_MEMORY_FOLDER.expectedColumns).toEqual([
       ['vfs_study_space_profiles', 'memory_folder_id'],

@@ -205,6 +205,7 @@ describe('TodoItemDetail description immediate blur persistence (S4-09)', () => 
       expect(updateItemMock).toHaveBeenCalledWith({
         id: 'ti_desc_1',
         description: '补充微积分第三章例题',
+        expectedUpdatedAt: '2026-11-24T00:00:00Z',
       });
     } finally {
       vi.useRealTimers();
@@ -230,6 +231,7 @@ describe('TodoItemDetail description immediate blur persistence (S4-09)', () => 
     expect(updateItemMock).toHaveBeenCalledWith({
       id: 'ti_a',
       description: note,
+      expectedUpdatedAt: '2026-11-24T00:00:00Z',
     });
 
     // Simulate reload + re-selecting taskA with persisted description from SQLite
@@ -264,6 +266,7 @@ describe('TodoItemDetail description immediate blur persistence (S4-09)', () => 
       expect(updateItemMock).toHaveBeenCalledWith({
         id: 'ti_desc_1',
         description: note,
+        expectedUpdatedAt: '2026-11-24T00:00:00Z',
       });
 
       // Subsequent unmount must NOT send a duplicate write when already committed

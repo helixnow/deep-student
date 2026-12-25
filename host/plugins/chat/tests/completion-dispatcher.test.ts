@@ -5,15 +5,16 @@
  * the real chat_v2 DB, with the window/emit/wake seams injected like the Rust
  * `no_window_skips_headless_wake_for_active_super_session` test.
  */
+import { renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import plugin from '../index.ts';
 import workspace from '../../agent-workspace/index.ts';
 import { databaseFixture, vfsStub } from './database-fixture.ts';
 import { newSession } from '../src/types.ts';
 import {
-  DeliveryWorker, HeadlessWakeScheduler, envelopeSummary, envelopeTerminalStatus, type WakeTurnRequest,
+  CompletionDispatcher, DeliveryWorker, HeadlessWakeScheduler, envelopeSummary, envelopeTerminalStatus, type WakeTurnRequest,
 } from '../src/completion-dispatcher.ts';
 import { completionMessageExists, nowCompletionTimestamp, type CompletionDelivery } from '../../agent-workspace/api.ts';
 import type { ChatLogger } from '../src/logger.ts';
@@ -162,4 +163,32 @@ describe('completion_dispatcher.rs tests', () => {
     expect(envelopeTerminalStatus(delivery)).toBe('failed');
     expect(envelopeSummary(delivery)).toBe('boom');
   });
+});
+
+it.each(['absent', 'present', 'dedup'])('defers completion during workspace-only maintenance (%s)', async mode => {
+  const t = await setup();
+  t.insertParent('parent_1');
+  const dispatcher = new CompletionDispatcher(t.outbox, t.worker, log, 'test-owner');
+  const row = t.claimOne('switch');
+  expect(t.outbox.releaseClaim(row.deliveryId, 'test-owner')).toBe(true);
+  if (mode === 'dedup') t.coordinator.sendMessage(t.ws, 'agent_1', 'parent_1', 'result', row.payloadJson);
+  const before = t.outbox.get(row.deliveryId)!;
+  const path = join(dirname(t.db.dbPath()), 'workspaces', `ws_${t.ws}.db`);
+  await t.coordinator.enterMaintenanceMode();
+  const open = vi.spyOn(t.f.storage, 'openFile');
+  if (mode === 'absent') renameSync(path, path + '.staged');
+  try {
+    expect.soft(dispatcher.tick()).toEqual({ reclaimed: 0, claimed: 0, delivered: 0, released: 0, expired: 0, failed: 0 });
+    expect.soft(t.outbox.get(row.deliveryId)).toEqual(before);
+    expect.soft(open).not.toHaveBeenCalled();
+    expect.soft(t.emitted).toEqual([]);
+  } finally {
+    if (mode === 'absent') renameSync(path + '.staged', path);
+    t.coordinator.exitMaintenanceMode();
+  }
+  expect.soft(dispatcher.tick()).toMatchObject({ claimed: 1, delivered: 1, expired: 0, failed: 0 });
+  expect.soft(t.outbox.get(row.deliveryId)?.state).toBe('delivered');
+  expect(dispatcher.tick().claimed).toBe(0);
+  expect.soft(t.emitted).toEqual([JSON.parse(row.payloadJson)]);
+  expect.soft(t.resultMessages().map(m => m.content)).toEqual([row.payloadJson]);
 });

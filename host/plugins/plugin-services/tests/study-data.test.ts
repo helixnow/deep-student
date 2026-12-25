@@ -149,13 +149,20 @@ describe('studyData.questions', () => {
     expect((await study.questions.sets({ search: '期中' }))[0]).toMatchObject({ id: sheet.id, title: '期中复习' });
 
     host!.events.length = 0;
+    const answered = vi.fn();
+    const off = host!.ctx.on('study/question-answered', answered);
     const question = await study.questions.create({
       setId: sheet.id, content: '下列哪项属于 mitochondrionxyz 的功能？', type: 'single_choice',
       options: [{ key: 'A', content: '有氧呼吸' }, { key: 'B', content: '光合作用' }], answer: 'A', tags: ['生物'],
     });
     expect(question).toMatchObject({ setId: sheet.id, type: 'single_choice', answer: 'A', status: 'new', attemptCount: 0 });
     expect(question.options).toHaveLength(2);
-    expect(eventsNamed('qbank://changed')).toEqual([expect.objectContaining({ entityIds: [question.id] })]);
+    off();
+    expect(answered).not.toHaveBeenCalled();
+    expect(eventsNamed('qbank://changed')).toEqual([{
+      origin: 'automation', reason: 'questions_created', exam_id: sheet.id, entityIds: [question.id],
+      source: 'user', action: 'create_question', examId: sheet.id,
+    }]);
 
     expect(await study.questions.get(question.id)).toEqual(question);
     expect(await study.questions.get('missing-question')).toBeNull();
@@ -164,8 +171,19 @@ describe('studyData.questions', () => {
     expect((await study.questions.search('mitochondrionxyz')).map((item) => item.id)).toEqual([question.id]);
     expect((await study.questions.list({ search: 'mitochondrionxyz' })).map((item) => item.id)).toEqual([question.id]);
 
+    host!.events.length = 0;
     await expect(study.questions.create({ setId: 'exam_missing', content: 'x' })).rejects.toThrow(/STUDY_DATA_NOT_FOUND/);
     await expect(study.questions.create({ setId: sheet.id, content: 'x', type: 'bogus' as never })).rejects.toThrow(/STUDY_DATA_INVALID: type/);
+    expect(eventsNamed('qbank://changed')).toEqual([]);
+
+    const command = host!.startInvoke<{ id: string }>('qbank_create_question', {
+      params: { exam_id: sheet.id, content: '直接调用', question_type: 'short_answer' },
+    });
+    const direct = await command.result;
+    expect(eventsNamed('qbank://changed')).toEqual([expect.objectContaining({
+      origin: 'user', originWindow: 'main', correlationId: command.id,
+      reason: 'questions_created', exam_id: sheet.id, entityIds: [direct.id],
+    })]);
   });
 });
 
@@ -213,6 +231,7 @@ describe('studyData without the official services', () => {
       const facade = createStudyDataService(bare.ctx);
       await expect(facade.notes.list()).rejects.toThrow('STUDY_DATA_UNAVAILABLE: notes service is not running');
       await expect(facade.cards.get('x')).rejects.toThrow('STUDY_DATA_UNAVAILABLE: anki service is not running');
+      await expect(facade.questions.get('x')).rejects.toThrow('STUDY_DATA_UNAVAILABLE: qbank service is not running');
       await expect(facade.review.stats()).rejects.toThrow('STUDY_DATA_UNAVAILABLE: review service is not running');
       await expect(facade.todos.lists()).rejects.toThrow('STUDY_DATA_UNAVAILABLE: vfsRepo service is not running');
       await expect(facade.resources.readText('note_x')).rejects.toThrow('STUDY_DATA_UNAVAILABLE: vfsDatabase service is not running');

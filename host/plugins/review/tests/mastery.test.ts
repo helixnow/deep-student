@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestHost } from '../../../kernel/testing.ts';
 import { Connection } from '../../../platform/storage/connection.ts';
+import { VFS_SCHEMA_VERSION } from '../../../platform/storage/migration/definitions/vfs.ts';
 import { MigrationCoordinator } from '../../../platform/storage/migration/coordinator.ts';
 import { DEFAULT_MIGRATIONS_DIR } from '../../../platform/storage/migration/definitions/index.ts';
 import { loadSqlMigrations, Runner } from '../../../platform/storage/migration/refinery.ts';
@@ -272,7 +273,7 @@ it('restart_after_mastery_recompute_has_zero_fingerprint_drift', async () => {
   const boot1 = await new MigrationCoordinator({ appDataDir: dir, auditDbPath: null, log }).runAll();
   expect(boot1.error, logs.join('\n')).toBeNull();
   expect(boot1.success).toBe(true);
-  expect(boot1.databases.find(d => d.id === 'vfs')?.toVersion).toBe(20261224);
+  expect(boot1.databases.find(d => d.id === 'vfs')?.toVersion).toBe(VFS_SCHEMA_VERSION);
 
   // Simulate user activity: flashcard / qbank mastery event + recomputeStateWithConn touching all lifecycle columns.
   const storage = createStorageService({ baseDir: dir, dataLocalDir: dir });
@@ -339,7 +340,7 @@ it('upgrade_from_legacy_runtime_ddl_v20261116_heals_cleanly_across_restart', asy
   const boot1 = await new MigrationCoordinator({ appDataDir: dir, auditDbPath: null }).runAll();
   expect(boot1.error).toBeNull();
   expect(boot1.success).toBe(true);
-  expect(boot1.databases.find(d => d.id === 'vfs')?.toVersion).toBe(20261224);
+  expect(boot1.databases.find(d => d.id === 'vfs')?.toVersion).toBe(VFS_SCHEMA_VERSION);
 
   // Subsequent mastery recompute + restart must pass with zero drift.
   const storage = createStorageService({ baseDir: dir, dataLocalDir: dir });

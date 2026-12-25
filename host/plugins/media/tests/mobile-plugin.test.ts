@@ -267,3 +267,34 @@ it('opens and renames a local exam through the mobile examSheetSession provider'
   expect(renamed.detail.summary.exam_name).toBe('原卷练习');
   expect(repos.exams.getExamSheet(conn, sheet.id)?.examName).toBe('原卷练习');
 });
+
+it('keeps the mobile OCR page, its exam archive and the image command in the same active slot', async () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  host.ctx.provide('llmOcrModels', {
+    getOcrEngineType: async () => 'paddle_ocr_vl',
+    getOcrModelConfig: async () => ({ id: 'test', model: 'test' }),
+  });
+  host.ctx.provide('llmOcrPages', { callOcrPageWithFallback: async () => [] });
+  const { temp_id } = await host.invoke<{ temp_id: string }>('process_pdf_ocr', { request: {
+    pdf_base64: btoa('%PDF-1.4'), pages: [{ page_index: 0, image_base64: png, width: 1, height: 1 }],
+  } });
+  const original = `images/pdfocr_${temp_id}_p0.png`;
+  const sheet = repos.exams.createExamSheet(conn, {
+    examName: '移动试卷', tempId: temp_id, status: 'completed', metadataJson: {},
+    previewJson: { temp_id, pages: [{ page_index: 0, original_image_path: original, width: 1, height: 1, cards: [] }] },
+  });
+  const archive = `images/exam_sheet_archive/${sheet.id}/pdfocr_${temp_id}_p0.png`;
+  const sessions = host.ctx.examSheetSession;
+  const changes = conn.pluck('SELECT total_changes()');
+  const detail = await sessions.getExamSheetSessionDetail(sheet.id);
+  expect(detail.preview.pages[0]?.original_image_path).toBe(original);
+  expect(conn.pluck('SELECT total_changes()')).toBe(changes);
+  expect(fs.existsSync(path.join(storage.locations.activeDir, archive))).toBe(false);
+  const edited = await sessions.updateExamSheetCards({ session_id: sheet.id, exam_name: '移动试卷修订' });
+  expect(edited.detail.preview.pages[0]?.original_image_path).toBe(archive);
+  for (const relativePath of [original, archive]) {
+    expect(fs.readFileSync(path.join(storage.locations.activeDir, relativePath))).toEqual(Buffer.from(png, 'base64'));
+    expect(await host.invoke('get_image_as_base64', { relativePath })).toBe(`data:image/png;base64,${png}`);
+    expect(fs.existsSync(path.join(root, relativePath))).toBe(false);
+  }
+});

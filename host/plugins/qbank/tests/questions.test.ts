@@ -659,6 +659,35 @@ describe('question_repo.rs / question_bank_service.rs', () => {
     } finally { await f.dispose(); }
   });
 
+  it('blocks a reset before any writes while a selected question has a sync conflict', async () => {
+    const f = await fixture();
+    try {
+      const first = await f.host.invoke<Question>('qbank_create_question', { params: questionParams() });
+      const second = await f.host.invoke<Question>('qbank_create_question', { params: questionParams('exam_1', '4+4=?') });
+      for (const q of [first, second]) {
+        await f.host.invoke('qbank_submit_answer', {
+          request: { question_id: q.id, user_answer: 'A', client_request_id: q.id },
+        });
+      }
+      f.db.run(`INSERT INTO __sync_conflicts(table_name,record_id,side,data_json)
+        VALUES('questions',?1,'cloud','{}')`, [second.id]);
+      const before = f.db.pluck('SELECT total_changes()');
+      const events = f.host.eventsNamed('qbank://changed').length;
+      const reset = (questionIds: string[]) => f.host.invoke('qbank_reset_questions_progress', { questionIds });
+      const whole = () => f.host.invoke('qbank_reset_progress', { examId: first.exam_id });
+      const conflict = { error_type: 'Validation', message: expect.stringContaining('QBANK_CONFLICT') };
+      await expect(reset([second.id])).rejects.toMatchObject(conflict);
+      await expect(reset([first.id, second.id])).rejects.toMatchObject(conflict);
+      await expect(whole()).rejects.toMatchObject(conflict);
+      expect(f.db.pluck('SELECT total_changes()')).toBe(before);
+      expect(f.host.eventsNamed('qbank://changed')).toHaveLength(events);
+
+      await expect(reset([first.id])).resolves.toMatchObject({ success_count: 1 });
+      f.db.run("UPDATE __sync_conflicts SET resolved_at=datetime('now') WHERE record_id=?1", [second.id]);
+      await expect(whole()).resolves.toMatchObject({ total_attempts: 0 });
+    } finally { await f.dispose(); }
+  });
+
   it('reset_progress and reset_questions_progress clear submissions and counters', async () => {
     const f = await fixture();
     try {
@@ -705,3 +734,55 @@ describe('question_repo.rs / question_bank_service.rs', () => {
 });
 
 export type { DatabaseHandle };
+
+it('replays the original verdict after correction and frees both request IDs on reset', async () => {
+  const f = await fixtureWithMastery();
+  try {
+    const q = await f.host.invoke<Question>('qbank_create_question', { params: questionParams() });
+    const submit = (id: string, extra: Record<string, unknown> = {}) =>
+      f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', {
+        request: { question_id: q.id, user_answer: 'B', client_request_id: id, ...extra },
+      });
+    const first = await submit('answer');
+    const correction = { regrade_submission_id: first.submission_id, is_correct_override: true };
+    expect(first.is_correct).toBe(false);
+    expect((await submit('correct', correction)).is_correct).toBe(true);
+    expect((await submit('correct', correction)).submission_id).toBe(first.submission_id);
+    await expect(submit('correct', { ...correction, is_correct_override: false }))
+      .rejects.toMatchObject({ message: expect.stringContaining('QBANK_CONFLICT') });
+    await expect(submit('answer', { user_answer: 'A' }))
+      .rejects.toMatchObject({ message: expect.stringContaining('QBANK_CONFLICT') });
+    expect(await submit('answer')).toMatchObject({
+      is_correct: false, submission_id: first.submission_id,
+      updated_question: { attempt_count: 1, correct_count: 1, is_correct: true },
+    });
+    const count = () => f.db.pluck('SELECT COUNT(*) FROM qbank_answer_receipts WHERE scope_id=?1', [q.id]);
+    expect(count()).toBe(2);
+    await f.host.invoke('qbank_reset_questions_progress', { questionIds: [q.id] });
+    expect(count()).toBe(0);
+    const redo = await submit('answer', { user_answer: 'A' });
+    expect(redo.submission_id).not.toBe(first.submission_id);
+    expect(redo.is_correct).toBe(true);
+    expect(count()).toBe(1);
+    await f.host.invoke('qbank_reset_progress', { examId: q.exam_id });
+    expect(count()).toBe(0);
+    expect((await submit('answer')).submission_id).not.toBe(redo.submission_id);
+  } finally { await f.dispose(); }
+});
+
+it('rolls back both the answer and the counters if the receipt cannot be stored', async () => {
+  const f = await fixture();
+  try {
+    const q = await f.host.invoke<Question>('qbank_create_question', { params: questionParams() });
+    f.db.exec(`CREATE TRIGGER fail_receipt BEFORE INSERT ON qbank_answer_receipts
+      BEGIN SELECT RAISE(ABORT, 'simulated failure'); END`);
+    const submit = () => f.host.invoke<SubmitAnswerResult>('qbank_submit_answer', {
+      request: { question_id: q.id, user_answer: 'A', client_request_id: 'retry' },
+    });
+    await expect(submit()).rejects.toMatchObject({ message: expect.stringContaining('simulated failure') });
+    expect(f.db.pluck('SELECT COUNT(*) FROM answer_submissions')).toBe(0);
+    expect(f.db.pluck('SELECT attempt_count FROM questions WHERE id=?1', [q.id])).toBe(0);
+    f.db.exec('DROP TRIGGER fail_receipt');
+    expect((await submit()).updated_question.attempt_count).toBe(1);
+  } finally { await f.dispose(); }
+});
