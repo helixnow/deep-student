@@ -16,6 +16,7 @@ import {
 import {
   buildFolderPathsFlat,
   extractLegacyPreferenceFolderHints,
+  hasNonEmptyFolderPref,
   mergeFolderPref,
   remapPreferenceIds,
 } from '../repository/archive/folder-preferences.ts';
@@ -252,6 +253,12 @@ describe('archive/asset-rewrite pure helpers', () => {
 
     expect(remapPreferenceIds({ a: 'old_1', nested: ['old_1', 'keep'] }, new Map([['old_1', 'new_1']])))
       .toEqual({ a: 'new_1', nested: ['new_1', 'keep'] });
+    expect(hasNonEmptyFolderPref(null)).toBe(false);
+    expect(hasNonEmptyFolderPref('')).toBe(false);
+    expect(hasNonEmptyFolderPref('{invalid')).toBe(false);
+    expect(hasNonEmptyFolderPref(JSON.stringify({ folders: {}, rootChildren: [] }))).toBe(false);
+    expect(hasNonEmptyFolderPref(JSON.stringify({ folders: { f1: { title: 'A', children: [] } }, rootChildren: [] }))).toBe(true);
+    expect(hasNonEmptyFolderPref(JSON.stringify({ folders: {}, rootChildren: ['note_1'] }))).toBe(true);
     expect(shouldReportProgress(1, 500)).toBe(true);
     expect(shouldReportProgress(500, 500)).toBe(true);
     expect(shouldReportProgress(2, 500)).toBe(false);
