@@ -294,6 +294,34 @@ describe('llm-replay provider', () => {
     await expect(createTestHost({ plugins: [[llmReplayPlugin, { scripts: { x: { description: 'd', rounds: [] } } }]] }))
       .rejects.toThrow('x needs rounds');
   });
+
+  it('llm-replay: awaits async replay.stop() cleanly during host.dispose()', async () => {
+    const host = await createTestHost({ plugins: [[llmReplayPlugin, { scripts: SCRIPTS }]] });
+    const replay = host.ctx.llmReplay;
+    const originalStop = replay.stop.bind(replay);
+    let stopEntered!: () => void;
+    const entered = new Promise<void>(resolve => { stopEntered = resolve; });
+    let releaseStop!: () => void;
+    let stopFinished = false;
+    replay.stop = async () => {
+      stopEntered();
+      await new Promise<void>(resolve => { releaseStop = resolve; });
+      await originalStop();
+      stopFinished = true;
+    };
+
+    let disposed = false;
+    const disposing = host.dispose().then(() => { disposed = true; });
+    await entered;
+    await Promise.resolve();
+    expect(disposed).toBe(false);
+    expect(stopFinished).toBe(false);
+
+    releaseStop();
+    await disposing;
+    expect(stopFinished).toBe(true);
+    expect(disposed).toBe(true);
+  });
 });
 
 /** 16 kHz 单声道 16 位 PCM，6400 字节数据 = 200 ms。 */

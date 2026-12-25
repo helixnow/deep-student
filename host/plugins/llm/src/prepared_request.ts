@@ -3,11 +3,15 @@
  * merge_configured_provider_headers / prepare_plain_provider_request_scoped）。
  */
 import {
-  clampPromptCacheKey, isQwenCacheWhitelistedModel, prepareRemoteImages,
-  type CacheRetention, type LlmAdapterService, type LlmCodexAuthService,
+  prepareRemoteImages,
+  type LlmAdapterService, type LlmCodexAuthService,
   type ProviderAdapter, type ProviderRequest,
   type PreparedProviderRequest as CodexPreparedRequest,
 } from '../../llm-providers/api.ts';
+import {
+  clampPromptCacheKey, getProviderSpec, isMoonshotHost, resolveChatCacheControlMode,
+  type CacheRetention,
+} from '../../llm-providers/portable.ts';
 import type { ApiConfig } from '../api.ts';
 import { AppError } from '../../../platform/errors/api.ts';
 import type { JsonValue } from '../../../platform/errors/api.ts';
@@ -23,10 +27,10 @@ import {
   providerAcceptsPromptCacheKey, providerCacheAffinityHeader, stablePromptCacheKey,
 } from './prompt_cache.ts';
 import {
-  baseUrlHost, effectiveApiProtocolForConfig, isOfficialDashScopeHost,
-  isOfficialHostForProvider, isOfficialMimoHost, isOfficialMoonshotHost,
-  isOpenaiCodexOAuth, normalizeProviderValue, rewriteVendorBaseUrlForProtocol,
+  baseUrlHost, effectiveApiProtocolForConfig,
+  isOfficialHostForProvider, isOpenaiCodexOAuth, rewriteVendorBaseUrlForProtocol,
 } from './protocol.ts';
+import { isMimoConfig } from './provider_quirks.ts';
 import { removeKey } from './json_map.ts';
 
 type JsonObject = { [key: string]: JsonValue };
@@ -124,18 +128,7 @@ function applyChatCacheControlPolicy(
   if (cacheRetention === 'none') return false;
 
   const host = baseUrlHost(effectiveBaseUrl);
-  const provider = normalizeProviderValue(config.providerType);
-  const modelLower = config.model.trim().toLowerCase();
-  const isDashScope = isOfficialDashScopeHost(host) || (provider === 'qwen' && host === '');
-  const isOpenRouter = host === 'openrouter.ai' || (provider === 'openrouter' && host === '');
-
-  let mode: 'none' | 'qwen_2' | 'anthropic_3' = 'none';
-  if (isDashScope && isQwenCacheWhitelistedModel(config.model)) {
-    mode = 'qwen_2';
-  } else if (isOpenRouter) {
-    if (modelLower.startsWith('anthropic/')) mode = 'anthropic_3';
-    else if (modelLower.startsWith('qwen/') && isQwenCacheWhitelistedModel(config.model)) mode = 'qwen_2';
-  }
+  const mode = resolveChatCacheControlMode(host, config.model, config.providerType);
   if (mode === 'none') return false;
 
   const marker: JsonObject = mode === 'anthropic_3' && cacheRetention === 'long'
@@ -266,8 +259,7 @@ export function preparePlainProviderRequest(
       || (shapedObj.prompt_cache_options !== undefined && shapedObj.prompt_cache_options !== null);
     // Moonshot K3/K3.1 prompt_cache_options (Chat + Responses) whenever caching is active on official hosts.
     const host = baseUrlHost(effectiveBaseUrl);
-    const provider = normalizeProviderValue(effectiveConfig.providerType);
-    const isOfficialMoonshot = (provider === 'moonshot' || provider === 'kimi' || isOfficialMoonshotHost(host))
+    const isOfficialMoonshot = (getProviderSpec(effectiveConfig.providerType)?.id === 'moonshot' || isMoonshotHost(host))
       && isOfficialHostForProvider('moonshot', effectiveBaseUrl);
     if (
       isOfficialMoonshot
@@ -279,13 +271,8 @@ export function preparePlainProviderRequest(
       if (moonshotCacheOpts !== null) shapedObj.prompt_cache_options = moonshotCacheOpts as JsonValue;
     }
 
-    const isMimo = provider === 'mimo'
-      || normalizeProviderValue(effectiveConfig.providerScope) === 'mimo'
-      || normalizeProviderValue(effectiveConfig.modelAdapter) === 'mimo'
-      || isOfficialMimoHost(host)
-      || effectiveConfig.model.trim().toLowerCase().startsWith('mimo-v');
     if (
-      isMimo
+      isMimoConfig(effectiveConfig, effectiveBaseUrl)
       && Object.prototype.hasOwnProperty.call(shapedObj, 'tool_choice')
       && shapedObj.tool_choice !== undefined
       && shapedObj.tool_choice !== 'auto'

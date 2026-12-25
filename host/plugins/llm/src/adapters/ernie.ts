@@ -5,15 +5,16 @@ import {
   type JsonObject, type PassbackPolicy,
 } from './base.ts';
 import { GenericOpenAIAdapter } from './generic_openai.ts';
+import { matchesProviderOfficialHost } from '../../../llm-providers/portable.ts';
 import { removeKey } from '../json_map.ts';
-import { effectiveApiProtocolForConfig } from '../protocol.ts';
+import { baseUrlHost, effectiveApiProtocolForConfig } from '../protocol.ts';
 
 function isErnieConfig(config: ApiConfig): boolean {
   const adapter = config.modelAdapter.toLowerCase();
   if (adapter === 'ernie' || adapter === 'baidu') return true;
   const provider = config.providerType?.toLowerCase();
   if (provider === 'ernie' || provider === 'baidu') return true;
-  return config.baseUrl.toLowerCase().includes('qianfan.baidubce.com');
+  return matchesProviderOfficialHost('ernie', baseUrlHost(config.baseUrl));
 }
 
 /** 千帆 v2 Chat Completions 规范化：剥离不兼容字段与 cache_control，压平 system 文本块。 */

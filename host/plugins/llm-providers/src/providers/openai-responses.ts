@@ -2,114 +2,17 @@ import type { JsonObject, JsonValue, PluginLogger, ProviderAdapter, ProviderRequ
 import { rustTrim } from '../../../../platform/util/portable.ts';
 import { extractStreamDataPayload } from '../../../../platform/util/portable.ts';
 import { array, asciiLowercase, field, i64At, object, parseJson, string } from '../json.ts';
-import { isOfficialEndpoint, openaiEndpointUrl, sanitizeOpenaiRequestBody } from './openai-chat.ts';
+import { openaiEndpointUrl, sanitizeOpenaiRequestBody } from './openai-chat.ts';
 import {
-  clampPromptCacheKey, extractHost, isArkHost, isDashScopeHost, isGpt56OrNewerModel,
-  isMimoHost, isMiniMaxHost, isMoonshotHost, isMoonshotK3OrNewerModel, isOllamaUrl,
-  isOpenCodeHost, isQwenCacheWhitelistedModel, modelSegment, normalizeCacheRetention, safeParseUrl,
-} from './provider-utils.ts';
+  detectResponsesDialect, getDialectCapabilities, isGpt56OrNewerModel,
+  isMoonshotK3OrNewerModel, isOpenCodeHost, matchesProviderOfficialHost,
+  matchProviderSpecByBaseUrl, modelSegment, safeParseUrl, type ResponsesDialect,
+} from './provider-specs.ts';
+import { clampPromptCacheKey, extractHost, normalizeCacheRetention } from './provider-utils.ts';
 
-export type ResponsesDialect =
-  | 'openai'
-  | 'codex'
-  | 'deepseek'
-  | 'xai'
-  | 'mistral'
-  | 'dashscope'
-  | 'ark'
-  | 'qianfan'
-  | 'zhipu'
-  | 'moonshot'
-  | 'minimax'
-  | 'mimo'
-  | 'ollama'
-  | 'generic';
+export { detectResponsesDialect, type ResponsesDialect } from './provider-specs.ts';
 
 interface PendingFunctionCall { callId: string; name: string; outputIndex: number; arguments: string }
-
-const PROVIDER_HINT_DIALECT: Record<string, ResponsesDialect> = {
-  openai: 'openai',
-  openai_codex: 'codex',
-  codex: 'codex',
-  deepseek: 'deepseek',
-  xai: 'xai',
-  grok: 'xai',
-  mistral: 'mistral',
-  dashscope: 'dashscope',
-  qwen: 'dashscope',
-  ark: 'ark',
-  doubao: 'ark',
-  volcengine: 'ark',
-  qianfan: 'qianfan',
-  ernie: 'qianfan',
-  zhipu: 'zhipu',
-  bigmodel: 'zhipu',
-  moonshot: 'moonshot',
-  kimi: 'moonshot',
-  minimax: 'minimax',
-  mimo: 'mimo',
-  ollama: 'ollama',
-};
-
-function isGpt5Or6Model(model: string): boolean {
-  const seg = modelSegment(model);
-  if (seg.includes('-chat')) return false;
-  return /^gpt-[56](?:$|[._-])/.test(seg) || /^gpt-[1-9]\d+(?:$|[._-])/.test(seg);
-}
-
-function isOpenAiReasoningModel(model: string): boolean {
-  const seg = modelSegment(model);
-  return isGpt5Or6Model(model)
-    || /^o[134](?:$|[._-])/.test(seg)
-    || seg.includes('codex');
-}
-
-function isXaiReasoningModel(model: string): boolean {
-  const seg = modelSegment(model);
-  if (seg.includes('non-reasoning')) return false;
-  return /^grok-4(?:$|[._-])/.test(seg) || /^grok-3-mini(?:$|[._-])/.test(seg);
-}
-
-function isMistralReasoningContentModel(model: string): boolean {
-  const seg = modelSegment(model);
-  return seg === 'deepseek-v4-1-flash-1017'
-    || seg === 'zai-glm-5-3'
-    || seg.startsWith('deepseek-')
-    || seg.startsWith('zai-glm-');
-}
-
-/** Detect the target Responses API dialect from endpoint URL, optional model, and optional provider hint. */
-export function detectResponsesDialect(
-  baseUrl: string,
-  model?: string,
-  providerHint?: string,
-): ResponsesDialect {
-  if (providerHint) {
-    const mapped = PROVIDER_HINT_DIALECT[asciiLowercase(rustTrim(providerHint))];
-    if (mapped) return mapped;
-  }
-  const url = safeParseUrl(baseUrl);
-  if (!url) return 'generic';
-  const host = asciiLowercase(url.hostname);
-  if (host === 'api.openai.com') return 'openai';
-  if (host === 'chatgpt.com') return 'codex';
-  if (host === 'api.deepseek.com') return 'deepseek';
-  if (host === 'api.x.ai') return 'xai';
-  if (host === 'api.mistral.ai') return 'mistral';
-  if (isDashScopeHost(host)) return 'dashscope';
-  if (isArkHost(host)) return 'ark';
-  if (host === 'qianfan.baidubce.com') return 'qianfan';
-  if (host === 'open.bigmodel.cn' || host === 'api.z.ai') return 'zhipu';
-  if (isMoonshotHost(host)) return 'moonshot';
-  if (isMiniMaxHost(host)) return 'minimax';
-  if (isMimoHost(host)) return 'mimo';
-  if (isOllamaUrl(url)) return 'ollama';
-  if (isOpenCodeHost(host) && model) {
-    if (isOpenAiReasoningModel(model)) return 'openai';
-    if (isXaiReasoningModel(model)) return 'xai';
-  }
-  return 'generic';
-}
 
 function isReasoningItem(item: JsonValue): boolean { return field(item, 'type') === 'reasoning'; }
 function outputTextItem(role: string, text: string): JsonValue {
@@ -619,9 +522,8 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
   }
 
   static preservesProviderReasoningExtensions(baseUrl: string): boolean {
-    const host = extractHost(baseUrl);
-    if (host === '') return false;
-    return isDashScopeHost(host) || host === 'qianfan.baidubce.com' || isArkHost(host);
+    const spec = matchProviderSpecByBaseUrl(baseUrl);
+    return spec !== null && getDialectCapabilities(spec.responsesDialect).reasoningExtensionFields.length > 0;
   }
 
   static modelSupportsPromptCacheBreakpoint(model: string): boolean {
@@ -629,7 +531,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
   }
 
   static endpointSupportsPromptCacheBreakpoint(baseUrl: string): boolean {
-    return isOfficialEndpoint(baseUrl, 'api.openai.com');
+    return matchesProviderOfficialHost('openai', extractHost(baseUrl));
   }
 
   /** providers/mod.rs:1515 `convert_to_responses_format` (endpointless gate is always false). */
@@ -646,17 +548,11 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
   ): JsonObject {
     const host = extractHost(baseUrl);
     const dialect = detectResponsesDialect(baseUrl, model, providerHint);
-    const isOpenAiOfficial = host === 'api.openai.com';
+    const caps = getDialectCapabilities(dialect);
+    const hostSpec = matchProviderSpecByBaseUrl(baseUrl);
+    const isOpenAiOfficial = matchesProviderOfficialHost('openai', host);
     const isOpenCode = isOpenCodeHost(host);
-    const deepseekOfficial = dialect === 'deepseek';
-    const mistralOfficial = dialect === 'mistral';
-    const arkDialect = dialect === 'ark';
-    const dashscopeDialect = dialect === 'dashscope';
-    const qianfanDialect = dialect === 'qianfan';
-    const moonshotDialect = dialect === 'moonshot';
-    const mimoDialect = dialect === 'mimo';
-    const xaiDialect = dialect === 'xai';
-    const ollamaDialect = dialect === 'ollama';
+    const normalizedModel = asciiLowercase(rustTrim(model));
 
     const explicitCacheRetention = normalizeCacheRetention(field(body, 'cache_retention') ?? field(body, 'cacheRetention'));
     const cacheRetention = explicitCacheRetention ?? 'short';
@@ -664,10 +560,10 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     const rawPromptCacheRetention = field(body, 'prompt_cache_retention');
     const rawPromptCacheOptions = field(body, 'prompt_cache_options');
     const rawCaching = field(body, 'caching');
-    const arkStatefulCaching = arkDialect && string(field(rawCaching, 'type')) === 'enabled';
-    const allowQwenBreakpoints = dashscopeDialect
-      && cacheRetention !== 'none'
-      && isQwenCacheWhitelistedModel(model);
+    const statefulCachingActive = caps.storePolicy === 'stateful_caching_toggle'
+      && string(field(rawCaching, 'type')) === 'enabled';
+    const allowMessageBreakpoints = cacheRetention !== 'none'
+      && caps.supportsMessagePromptCacheBreakpoint?.(model) === true;
     const isPost55 = isGpt56OrNewerModel(model);
 
     const bodyObj = object(body);
@@ -677,24 +573,23 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         { ...bodyObj, messages: [] },
         {
           preservePromptCacheOptions: true,
-          preservePromptCacheBreakpoint: allowQwenBreakpoints,
+          preservePromptCacheBreakpoint: allowMessageBreakpoints,
           allowFlatFunctionTools: true,
         },
       )
       : body;
     const inputBlocks: JsonValue[] = [];
     const instructions: string[] = [];
-    const deepseekInHistorySystem = deepseekOfficial
-      && ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'].includes(asciiLowercase(rustTrim(model)));
-    const allowDeveloperRole = dialect === 'openai' || dialect === 'codex';
-    const replayReasoningContent = deepseekOfficial || (mistralOfficial && isMistralReasoningContentModel(model));
+    const inHistorySystem = caps.inHistorySystemModels?.includes(normalizedModel) === true;
+    const replayReasoningContent = caps.replayReasoningContent === 'always'
+      || (caps.replayReasoningContent === 'model_filtered' && caps.shouldReplayReasoningContent?.(model) === true);
 
     for (const message of messages) {
       const rawRole = string(field(message, 'role')) ?? 'user';
-      const role = rawRole === 'developer' && !allowDeveloperRole ? 'system' : rawRole;
+      const role = rawRole === 'developer' && !caps.supportsDeveloperRole ? 'system' : rawRole;
       if (role === 'system') {
         const content = field(message, 'content');
-        if (deepseekInHistorySystem && (instructions.length > 0 || inputBlocks.length > 0)) {
+        if (inHistorySystem && (instructions.length > 0 || inputBlocks.length > 0)) {
           const parts: JsonValue[] = [];
           if (content !== undefined) pushMessageParts(parts, role, content, false);
           inputBlocks.push({ role: 'system', content: parts });
@@ -727,19 +622,21 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         }
         for (const item of array(field(message, 'response_web_search_items')) ?? []) {
           if (field(item, 'type') === 'web_search_call'
-            && (deepseekInHistorySystem || field(item, 'kind') === undefined)) inputBlocks.push(structuredClone(item));
+            && (inHistorySystem || field(item, 'kind') === undefined)) inputBlocks.push(structuredClone(item));
         }
       }
       const parts: JsonValue[] = [];
       const content = field(message, 'content');
-      if (content !== undefined) pushMessageParts(parts, role, content, allowQwenBreakpoints);
-      if (parts.length) inputBlocks.push(mistralOfficial ? { type: 'message', role, content: parts } : { role, content: parts });
+      if (content !== undefined) pushMessageParts(parts, role, content, allowMessageBreakpoints);
+      if (parts.length) {
+        inputBlocks.push(caps.explicitMessageItemType ? { type: 'message', role, content: parts } : { role, content: parts });
+      }
       if (role === 'assistant') for (const item of assistantToolCallItems(message)) inputBlocks.push(item);
     }
 
     if (!inputBlocks.length) {
       inputBlocks.push({
-        ...(mistralOfficial ? { type: 'message' } : {}),
+        ...(caps.explicitMessageItemType ? { type: 'message' } : {}),
         role: 'user',
         content: [{ type: 'input_text', text: '' }],
       });
@@ -747,12 +644,12 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
 
     // GPT-5.6+ / GPT-6* (including gpt-6.2*, gpt-6-luna, gpt-5.6-luna) on api.openai.com or opencode.ai:
     // place system instructions as leading developer message inside input (GPT-6.2+ never caches top-level instructions).
-    // Never emit developer role on Ollama or non-OpenAI dialects.
+    // Strictly gated by DialectCapabilities.supportsPost55DeveloperInstructions (never emitted on Ollama or non-OpenAI dialects).
     const instructionsAsDeveloper = instructions.length > 0
       && isPost55
-      && (isOpenAiOfficial || isOpenCode)
-      && !ollamaDialect;
-    const instructionsInArkInput = instructions.length > 0 && arkStatefulCaching;
+      && caps.supportsPost55DeveloperInstructions
+      && (isOpenAiOfficial || isOpenCode);
+    const instructionsInInputAsSystem = instructions.length > 0 && statefulCachingActive;
     if (instructionsAsDeveloper) {
       const part: JsonObject = { type: 'input_text', text: instructions.join('\n\n') };
       // When cacheRetention === 'none', emit 0 breakpoints so explicit mode avoids 1.25x cache-write tax.
@@ -760,33 +657,25 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         part.prompt_cache_breakpoint = { mode: 'explicit' };
       }
       inputBlocks.unshift({ role: 'developer', content: [part] });
-    } else if (instructionsInArkInput) {
+    } else if (instructionsInInputAsSystem) {
       inputBlocks.unshift({ role: 'system', content: [{ type: 'input_text', text: instructions.join('\n\n') }] });
     }
 
     const streamEnabled = typeof field(source, 'stream') === 'boolean' ? field(source, 'stream') as boolean : true;
     const payload: JsonObject = { model, input: inputBlocks, stream: streamEnabled };
 
-    // store policy per dialect:
-    // - deepseek: omit store
-    // - ark: store: true when opt-in caching enabled, otherwise store: false
-    // - qianfan: explicit store: false by default (server otherwise stores for 3 days)
-    // - others: default store: false (or caller-provided store)
-    if (!deepseekOfficial) {
-      if (arkDialect) {
-        payload.store = arkStatefulCaching;
-      } else {
-        const store = field(source, 'store');
-        payload.store = store === undefined ? false : structuredClone(store);
-      }
+    if (caps.storePolicy === 'stateful_caching_toggle') {
+      payload.store = statefulCachingActive;
+    } else if (caps.storePolicy === 'default_false') {
+      const store = field(source, 'store');
+      payload.store = store === undefined ? false : structuredClone(store);
     }
 
-    if (instructions.length && !instructionsAsDeveloper && !instructionsInArkInput) {
+    if (instructions.length && !instructionsAsDeveloper && !instructionsInInputAsSystem) {
       payload.instructions = instructions.join('\n\n');
     }
 
-    // Reasoning configuration: reasoning.summary: 'auto' ONLY for openai / codex.
-    const allowReasoningSummary = dialect === 'openai' || dialect === 'codex';
+    // Reasoning configuration driven by DialectCapabilities.
     const reasoning = field(source, 'reasoning');
     if (reasoning !== undefined && reasoning !== null) {
       const reasoningConfig = structuredClone(reasoning);
@@ -796,7 +685,7 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
           const effort = field(source, 'reasoning_effort');
           if (effort !== undefined) reasoningObject.effort = structuredClone(effort);
         }
-        if (allowReasoningSummary) {
+        if (caps.supportsReasoningSummary) {
           if (!Object.hasOwn(reasoningObject, 'summary')) reasoningObject.summary = 'auto';
         } else {
           delete reasoningObject.summary;
@@ -807,15 +696,15 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
       }
     } else {
       const effort = field(source, 'reasoning_effort');
-      const autoOpenAiReasoning = allowReasoningSummary && isOpenAiReasoningModel(model);
-      if (autoOpenAiReasoning || effort !== undefined) {
-        const reasoningConfig: JsonObject = allowReasoningSummary ? { summary: 'auto' } : {};
+      const autoReasoning = caps.supportsReasoningSummary && caps.autoReasoningModel?.(model) === true;
+      if (autoReasoning || effort !== undefined) {
+        const reasoningConfig: JsonObject = caps.supportsReasoningSummary ? { summary: 'auto' } : {};
         if (effort !== undefined) reasoningConfig.effort = structuredClone(effort);
         if (Object.keys(reasoningConfig).length > 0) payload.reasoning = reasoningConfig;
       }
     }
 
-    if (deepseekOfficial || mimoDialect) {
+    if (caps.thinkingTranslation === 'enabled_and_disabled') {
       const thinking = string(field(field(source, 'thinking'), 'type'));
       if (thinking === 'disabled') {
         payload.reasoning = { effort: 'none' };
@@ -827,26 +716,26 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
         const effort = effortOption === undefined ? 'high' : effortOption;
         payload.reasoning = { effort: structuredClone(effort) };
       }
-    } else if (dialect === 'zhipu' || dialect === 'minimax') {
+    } else if (caps.thinkingTranslation === 'disabled_fallback_only') {
       const thinking = string(field(field(source, 'thinking'), 'type'));
       if (thinking === 'disabled' && payload.reasoning === undefined) {
         payload.reasoning = { effort: 'none' };
       }
     }
 
-    // include: ['reasoning.encrypted_content'] ONLY for OpenAI/Codex reasoning models and xAI reasoning models.
     const include = field(source, 'include');
-    const allowInclude = dialect === 'openai' || dialect === 'codex' || xaiDialect || dialect === 'generic';
-    if (allowInclude) {
+    if (caps.includePolicy !== 'strip') {
       if (include !== undefined) {
         payload.include = structuredClone(include);
-      } else if ((dialect === 'openai' || dialect === 'codex') && isOpenAiReasoningModel(model)) {
-        payload.include = ['reasoning.encrypted_content'];
-      } else if (xaiDialect && isXaiReasoningModel(model)) {
-        const effort = string(field(payload.reasoning, 'effort')) ?? string(field(source, 'reasoning_effort'));
-        const thinkingType = string(field(field(source, 'thinking'), 'type'));
-        if (effort !== 'none' && thinkingType !== 'disabled') {
+      } else if (caps.autoEncryptedReasoningModel?.(model) === true) {
+        if (caps.includePolicy === 'auto_encrypted_reasoning') {
           payload.include = ['reasoning.encrypted_content'];
+        } else if (caps.includePolicy === 'auto_encrypted_reasoning_unless_disabled') {
+          const effort = string(field(payload.reasoning, 'effort')) ?? string(field(source, 'reasoning_effort'));
+          const thinkingType = string(field(field(source, 'thinking'), 'type'));
+          if (effort !== 'none' && thinkingType !== 'disabled') {
+            payload.include = ['reasoning.encrypted_content'];
+          }
         }
       }
     }
@@ -859,10 +748,13 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
     if (maxTokens !== undefined) payload.max_output_tokens = structuredClone(maxTokens);
     const temperature = field(source, 'temperature');
     if (temperature !== undefined) payload.temperature = structuredClone(temperature);
-    if (deepseekOfficial) {
+    if (caps.supportsTopP) {
       const topP = field(source, 'top_p');
       if (topP !== undefined) payload.top_p = structuredClone(topP);
-      if (asciiLowercase(rustTrim(model)) === 'deepseek-flash') for (const key of ['safety_check', 'title']) {
+    }
+    const modelExtras = caps.modelExtraFields?.[normalizedModel];
+    if (modelExtras) {
+      for (const key of modelExtras) {
         const value = field(source, key);
         if (value !== undefined) payload[key] = structuredClone(value);
       }
@@ -883,16 +775,13 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
       if (converted !== undefined) payload.tool_choice = converted;
     }
     const parallel = field(source, 'parallel_tool_calls');
-    if (parallel !== undefined && !deepseekOfficial) payload.parallel_tool_calls = structuredClone(parallel);
+    if (parallel !== undefined && caps.supportsParallelToolCalls) payload.parallel_tool_calls = structuredClone(parallel);
 
-    // Dialect-specific prompt caching options & bidirectional 400 guards:
-    const allowsPromptCacheKey = dialect === 'openai' || dialect === 'codex'
-      || mistralOfficial || moonshotDialect || dialect === 'generic';
-    if (allowsPromptCacheKey && rawPromptCacheKey !== undefined && rustTrim(rawPromptCacheKey) !== '' && cacheRetention !== 'none') {
+    if (caps.supportsPromptCacheKey && rawPromptCacheKey !== undefined && rustTrim(rawPromptCacheKey) !== '' && cacheRetention !== 'none') {
       payload.prompt_cache_key = clampPromptCacheKey(rustTrim(rawPromptCacheKey));
     }
 
-    if (isOpenAiOfficial) {
+    if (caps.promptCacheOptionsPolicy === 'openai_official' && isOpenAiOfficial) {
       if (isPost55) {
         // >= gpt-5.6 / gpt-6*: NEVER emit prompt_cache_retention; use prompt_cache_options.
         if (explicitCacheRetention === undefined && rawPromptCacheOptions !== undefined) {
@@ -914,33 +803,33 @@ export class OpenAIResponsesAdapter implements ProviderAdapter {
           payload.prompt_cache_retention = structuredClone(rawPromptCacheRetention);
         }
       }
-    } else if (moonshotDialect && cacheRetention !== 'none' && isMoonshotK3OrNewerModel(model) && rawPromptCacheOptions !== undefined) {
+    } else if (
+      caps.promptCacheOptionsPolicy === 'moonshot_k3_passthrough'
+      && cacheRetention !== 'none'
+      && isMoonshotK3OrNewerModel(model)
+      && rawPromptCacheOptions !== undefined
+    ) {
       payload.prompt_cache_options = structuredClone(rawPromptCacheOptions);
     }
 
-    // Ark opt-in stateful caching fields (strictly omitted in stateless mode).
-    if (arkStatefulCaching) {
-      payload.caching = structuredClone(rawCaching!);
-      const expireAt = field(source, 'expire_at');
-      if (expireAt !== undefined) payload.expire_at = structuredClone(expireAt);
-      const prevId = field(source, 'previous_response_id');
-      if (prevId !== undefined) payload.previous_response_id = structuredClone(prevId);
-    }
-
-    // Provider-specific reasoning extensions:
-    if (OpenAIResponsesAdapter.preservesProviderReasoningExtensions(baseUrl)) {
-      const extensionKeys = dashscopeDialect
-        ? ['thinking', 'enable_thinking', 'thinking_budget', 'preserve_thinking']
-        : qianfanDialect
-          ? ['thinking', 'enable_thinking', 'thinking_budget', 'penalty_score']
-          : ['thinking', 'enable_thinking', 'thinking_budget'];
-      for (const key of extensionKeys) {
-        const value = field(source, key);
+    // Opt-in stateful caching fields (strictly omitted in stateless mode).
+    if (statefulCachingActive && caps.statefulCachingFields) {
+      for (const key of caps.statefulCachingFields) {
+        const value = key === 'caching' ? rawCaching : field(source, key);
         if (value !== undefined) payload[key] = structuredClone(value);
       }
     }
 
-    if (allowQwenBreakpoints) {
+    // Provider-specific reasoning extensions on verified official endpoints.
+    const hostExtensionFields = hostSpec
+      ? getDialectCapabilities(hostSpec.responsesDialect).reasoningExtensionFields
+      : [];
+    for (const key of hostExtensionFields) {
+      const value = field(source, key);
+      if (value !== undefined) payload[key] = structuredClone(value);
+    }
+
+    if (allowMessageBreakpoints) {
       const topBreakpoint = field(body, 'prompt_cache_breakpoint');
       if (topBreakpoint !== undefined) payload.prompt_cache_breakpoint = structuredClone(topBreakpoint);
     }

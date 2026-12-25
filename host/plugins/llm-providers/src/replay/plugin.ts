@@ -11,7 +11,7 @@ export const llmReplayPlugin: HostPlugin<LlmReplayConfig> = {
   meta: { id: 'dstu.llm-replay', lane: 'L01-llm-providers', provides: ['llmReplay'], platforms: ['desktop', 'mobile'] },
   apply(ctx, config) {
     const replay = createLlmReplay(config);
-    ctx.effect(() => () => { void replay.stop(); });
+    ctx.effect(() => async () => { await replay.stop(); });
     ctx.provide('llmReplay', replay);
   },
 };
