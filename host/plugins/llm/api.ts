@@ -289,9 +289,9 @@ export interface Model2EventSnapshot {
 export interface Model2EventCollector {
   readonly ended: boolean;
   dispatch(events: readonly import('../llm-providers/api.ts').StreamEvent[]): void;
-  /** Called after the outer stream termination check, including the cancelled path. */
+  /** Finalize pending tool arguments after a non-cancelled stream passes termination checks. */
   finishPending(): void;
-  /** After termination/payload validation: notify tools, then completion (unless cancelled). */
+  /** After validation, publish tools and completion only for a non-cancelled stream. */
   complete(wasCancelled: boolean, enableChainOfThought: boolean): void;
   snapshot(): Model2EventSnapshot;
 }

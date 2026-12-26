@@ -149,9 +149,9 @@ class Collector implements Model2EventCollector {
     this.finalize(true);
   }
   complete(wasCancelled: boolean, enableChainOfThought: boolean): void {
+    if (wasCancelled) return;
     if (this.state.toolCalls.length) logInfo(`[llm_manager] Notifying hooks of ${this.state.toolCalls.length} tool calls`);
     for (const call of this.state.toolCalls) this.hook()?.onToolCall?.({ role: 'assistant', content: '', tool_call: call });
-    if (wasCancelled) return;
     const hook = this.hook();
     if (hook !== null) {
       hook.onComplete?.(this.state.content, this.state.reasoning || null);
