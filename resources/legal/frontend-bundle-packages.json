@@ -1,6 +1,6 @@
 {
   "generatedBy": "scripts/licenses/collect-frontend-bundle-packages.mjs",
-  "packageLockSha256": "2033c1bb9c5bbf4692d16e7d8bac4fbb6957063d2cbddfe9bca70dd679408a91",
+  "packageLockSha256": "8fd7801e069aedb7de7559fe0036202ec4258cb28af81c0e64b6447c8df60b4f",
   "packages": [
     {
       "path": "node_modules/@babel/runtime",
