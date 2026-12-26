@@ -58,7 +58,13 @@
     "process:default",
     "notification:default",
     "opener:default",
-    "opener:allow-open-url",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "http://127.0.0.1:*/deepstudent-bili-bridge/v1/" },
+        { "url": "http://127.0.0.1:*/deepstudent-bili-bridge/v1/deepstudent-bili-bridge.user.js" }
+      ]
+    },
     "opener:allow-default-urls",
     {
       "identifier": "opener:allow-open-path",

@@ -290,9 +290,29 @@ export function currentDataGovernanceOperation(): DataGovernanceOperationSnapsho
   return currentOperation;
 }
 
-function processAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch { return false; }
+function processExited(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
+}
+
+function closeLockFile(lockPath: string, fd: number, remove: boolean): void {
+  try {
+    if (remove) {
+      // Keep the descriptor open during the identity check so its inode cannot
+      // be reused. A replacement may even have the same process and job IDs.
+      const held = fs.fstatSync(fd, { bigint: true });
+      const entry = fs.lstatSync(lockPath, { bigint: true, throwIfNoEntry: false });
+      if (entry?.isFile() && held.ino !== 0n && entry.dev === held.dev && entry.ino === held.ino) {
+        fs.unlinkSync(lockPath);
+      }
+    }
+  } catch (error) {
+    storageLog(LOG_TARGET, 'warn', `释放数据治理操作锁失败 ${JSON.stringify(lockPath)}: ${errorText(error)}`);
+  } finally {
+    try { fs.closeSync(fd); }
+    catch (error) { storageLog(LOG_TARGET, 'warn', `关闭数据治理操作锁失败 ${JSON.stringify(lockPath)}: ${errorText(error)}`); }
+  }
 }
 
 /**
@@ -315,20 +335,22 @@ export function acquireProcessOperationLockAt(
         throw AppError.file_system(`打开数据治理跨进程锁失败 ${JSON.stringify(lockPath)}: ${errorText(error)}`);
       }
       let holder = '';
-      try { holder = rustTrim(fs.readFileSync(lockPath, 'utf8')); }
-      catch (readError) {
+      let existingFd: number | undefined;
+      let stale = false;
+      try {
+        existingFd = fs.openSync(lockPath, 'r');
+        holder = rustTrim(fs.readFileSync(existingFd, 'utf8'));
+        if (holder) {
+          const existing = JSON.parse(holder) as DataGovernanceOperationSnapshot;
+          stale = processExited(existing.process_id);
+        }
+      } catch (readError) {
+        if ((readError as NodeJS.ErrnoException).code === 'ENOENT') continue;
         storageLog(LOG_TARGET, 'warn', `读取数据治理操作锁账本失败 ${JSON.stringify(lockPath)}: ${errorText(readError)}`);
+      } finally {
+        if (existingFd !== undefined) closeLockFile(lockPath, existingFd, stale);
       }
-      let existing: DataGovernanceOperationSnapshot | null = null;
-      try { existing = holder === '' ? null : JSON.parse(holder) as DataGovernanceOperationSnapshot; }
-      catch (parseError) {
-        storageLog(LOG_TARGET, 'warn', `解析数据治理操作锁账本失败 ${JSON.stringify(lockPath)}: ${errorText(parseError)}`);
-      }
-      if (existing && !processAlive(existing.process_id)) {
-        try { fs.unlinkSync(lockPath); }
-        catch (unlinkError) { storageLog(LOG_TARGET, 'warn', `清理失效数据治理操作锁失败 ${JSON.stringify(lockPath)}: ${errorText(unlinkError)}`); }
-        continue;
-      }
+      if (stale) continue;
       const detail = holder === '' ? '' : `（holder=${holder}）`;
       throw AppError.validation(`另一个客户端进程正在执行数据治理操作${detail}: 锁文件已存在`);
     }
@@ -336,7 +358,7 @@ export function acquireProcessOperationLockAt(
       fs.writeFileSync(fd, JSON.stringify(snapshot));
       fs.fsyncSync(fd);
     } catch (error) {
-      fs.closeSync(fd);
+      closeLockFile(lockPath, fd, true);
       throw AppError.file_system(`写入数据治理操作锁账本失败 ${JSON.stringify(lockPath)}: ${errorText(error)}`);
     }
     currentOperation = snapshot;
@@ -346,13 +368,8 @@ export function acquireProcessOperationLockAt(
       release() {
         if (released) return;
         released = true;
-        try { fs.closeSync(fd); }
-        catch (closeError) { storageLog(LOG_TARGET, 'warn', `关闭数据治理操作锁失败 ${JSON.stringify(lockPath)}: ${errorText(closeError)}`); }
-        // The Host uses create-exclusive instead of an advisory lock, so the
-        // file must be removed to let the next operation acquire it.
-        try { fs.unlinkSync(lockPath); }
-        catch (unlinkError) { storageLog(LOG_TARGET, 'warn', `释放数据治理操作锁失败 ${JSON.stringify(lockPath)}: ${errorText(unlinkError)}`); }
-        if (currentOperation?.operation_id === snapshot.operation_id) currentOperation = null;
+        closeLockFile(lockPath, fd, true);
+        if (currentOperation === snapshot) currentOperation = null;
       },
     };
   }
