@@ -28,6 +28,9 @@ vi.mock('@/api/vfsRagApi', async (importOriginal) => {
 
 import {
   getCapabilityStatus,
+  getCapabilityStatusCached,
+  invalidateCapabilityCache,
+  subscribeCapabilityStatus,
   retrieve,
   searchByImage,
   searchByTextAndImage,
@@ -50,7 +53,8 @@ describe('multimodalRagService', () => {
   });
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    invalidateCapabilityCache();
     vfsMultimodalSearch.mockResolvedValue([]);
     vfsMultimodalStats.mockResolvedValue({ totalRecords: 0, dimensions: [] });
   });
@@ -90,6 +94,48 @@ describe('multimodalRagService', () => {
       reason: 'ready',
     });
     expect(vfsInspectRetrievalCapabilities).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not publish a late capability snapshot after a model change', async () => {
+    const old = Promise.withResolvers<ReturnType<typeof capabilitySnapshot>>();
+    vfsInspectRetrievalCapabilities
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce(capabilitySnapshot({ configured: true, healthy: true }));
+    const listener = vi.fn();
+    const unsubscribe = subscribeCapabilityStatus(listener);
+    try {
+      const pending = getCapabilityStatusCached();
+      window.dispatchEvent(new Event('model_assignments_changed'));
+      const current = getCapabilityStatusCached();
+      const concurrent = getCapabilityStatusCached();
+
+      expect(vfsInspectRetrievalCapabilities).toHaveBeenCalledTimes(2);
+      const ready = await current;
+      expect(ready.reason).toBe('ready');
+      old.resolve(capabilitySnapshot({}));
+      expect(await pending).toEqual(ready);
+      expect(await concurrent).toEqual(ready);
+      expect(await getCapabilityStatusCached()).toEqual(ready);
+      expect(vfsInspectRetrievalCapabilities).toHaveBeenCalledTimes(2);
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenCalledWith(ready);
+    } finally {
+      unsubscribe();
+      old.resolve(capabilitySnapshot({}));
+    }
+  });
+
+  it('rechecks an invalidated in-flight probe and leaves temporary failures retryable', async () => {
+    vfsInspectRetrievalCapabilities
+      .mockResolvedValueOnce(capabilitySnapshot({ configured: true, healthy: true }))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(capabilitySnapshot({}));
+    const pending = getCapabilityStatusCached();
+    invalidateCapabilityCache();
+
+    await expect(pending).resolves.toMatchObject({ reason: 'probe_failed', error: 'offline' });
+    await expect(getCapabilityStatusCached()).resolves.toMatchObject({ reason: 'not_configured' });
+    expect(vfsInspectRetrievalCapabilities).toHaveBeenCalledTimes(3);
   });
 
   it.each([

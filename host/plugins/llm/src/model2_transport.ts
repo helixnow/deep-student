@@ -158,23 +158,27 @@ export async function establishModel2(prepared: Model2Prepared, config: ApiConfi
   }
 }
 
-function stampStateScopeOnEvents(events: readonly StreamEvent[], stateScope: string | undefined): readonly StreamEvent[] {
-  if (stateScope === undefined || events.length === 0) return events;
-  let changed = false;
-  const stamped = events.map((event): StreamEvent => {
-    if (event.type === 'ThoughtSignature' && event.value !== '') {
-      changed = true;
-      return { type: 'ThoughtSignature', value: scopeThoughtSignature(event.value, stateScope) };
-    }
-    if (event.type === 'ResponseReasoningItem'
-      && event.value !== null && typeof event.value === 'object' && !Array.isArray(event.value)
-      && !Object.prototype.hasOwnProperty.call(event.value, 'stateScope')) {
-      changed = true;
-      return { type: 'ResponseReasoningItem', value: { ...event.value, stateScope } };
-    }
-    return event;
-  });
-  return changed ? stamped : events;
+function scopedEvent(event: StreamEvent, stateScope?: string): StreamEvent {
+  if (stateScope === undefined) return event;
+  if (event.type === 'ThoughtSignature' && event.value !== '') {
+    return { type: 'ThoughtSignature', value: scopeThoughtSignature(event.value, stateScope) };
+  }
+  if (event.type === 'ResponseReasoningItem'
+    && event.value !== null && typeof event.value === 'object' && !Array.isArray(event.value)
+    && !Object.prototype.hasOwnProperty.call(event.value, 'stateScope')) {
+    return { type: 'ResponseReasoningItem', value: { ...event.value, stateScope } };
+  }
+  return event;
+}
+
+// Parse lazily so a hook can stop delivery between events, even within one buffered frame.
+function* eventsFromRead(blocks: string[], adapter: Model2Prepared['adapter'], done: boolean): Generator<StreamEvent> {
+  for (const block of blocks) {
+    const events = adapter.parseStream(block);
+    if (events.length === 0 && SseEventBuffer.checkDoneMarker(block)) yield { type: 'Done' };
+    else yield* events;
+  }
+  if (done) yield* adapter.finishStream();
 }
 
 export async function readModel2(response: Response, prepared: Model2Prepared, input: UnifiedModel2StreamInput,
@@ -183,11 +187,16 @@ export async function readModel2(response: Response, prepared: Model2Prepared, i
 ): Promise<{ cancelled: boolean; responseBytes: number }> {
   const reader = response.body?.getReader();
   const buffer = new SseEventBuffer();
-  let wasCancelled = false, responseBytes = 0, failure: string | null = null;
+  let responseBytes = 0, failure: string | null = null;
+  const cancelled = () => {
+    logInfo(`[Cancel] 流循环检测到取消信号，准备中断: ${input.streamEvent}`);
+    emitModel2(input, `${input.streamEvent}_cancelled`, { id: requestId, reason: 'user_cancelled', timestamp: model2Timestamp() }, '发送取消事件失败');
+    return { cancelled: true, responseBytes };
+  };
   try {
-    for (;;) {
+    stream: for (;;) {
       const pending = await manager.consumePendingCancel(input.streamEvent);
-      if (cancel.aborted || pending) { wasCancelled = true; break; }
+      if (cancel.aborted || pending) return cancelled();
       let timer: ReturnType<typeof setTimeout> | undefined;
       let removeCancel = (): void => {};
       const read = reader?.read() ?? Promise.resolve({ done: true as const, value: undefined });
@@ -202,7 +211,7 @@ export async function readModel2(response: Response, prepared: Model2Prepared, i
         }),
       ]);
       clearTimeout(timer); removeCancel();
-      if (cancel.aborted || outcome.kind === 'cancel') { wasCancelled = true; break; }
+      if (cancel.aborted || outcome.kind === 'cancel') return cancelled();
       if (outcome.kind === 'idle') {
         logWarn(`[Stream Loop] 空闲超时（600s 无数据），主动结束流: ${input.streamEvent}`);
         failure = responsesStreamInterruptionMessage('idle_timeout', prepared.request.codex); break;
@@ -227,30 +236,22 @@ export async function readModel2(response: Response, prepared: Model2Prepared, i
       const next = outcome.value;
       if (!next.done) responseBytes += next.value.length;
       const blocks = next.done ? buffer.flush() : buffer.processBytes(next.value);
-      for (const block of blocks) {
-        const events = prepared.adapter.parseStream(block);
-        collector.dispatch(events.length === 0 && SseEventBuffer.checkDoneMarker(block)
-          ? [{ type: 'Done' }]
-          : stampStateScopeOnEvents(events, stateScope));
-        if (collector.ended) break;
+      for (const event of eventsFromRead(blocks, prepared.adapter, Boolean(next.done))) {
+        collector.dispatch([scopedEvent(event, stateScope)]);
+        if (cancel.aborted) return cancelled();
+        if (collector.ended) break stream;
       }
-      if (next.done && !collector.ended) collector.dispatch(stampStateScopeOnEvents(prepared.adapter.finishStream(), stateScope));
-      if (collector.ended || next.done) break;
+      if (next.done) break;
     }
-    if (wasCancelled) {
-      logInfo(`[Cancel] 流循环检测到取消信号，准备中断: ${input.streamEvent}`);
-      emitModel2(input, `${input.streamEvent}_cancelled`, { id: requestId, reason: 'user_cancelled', timestamp: model2Timestamp() }, '发送取消事件失败');
-    } else {
-      const state = collector.snapshot();
-      const error = validateStreamTermination(prepared.requiresExplicitStreamCompletion, state.terminalSuccess,
-        state.terminalFailure ?? failure, prepared.request.codex);
-      if (error) throw error;
-    }
+    const terminal = collector.snapshot();
+    const terminationError = validateStreamTermination(prepared.requiresExplicitStreamCompletion, terminal.terminalSuccess,
+      terminal.terminalFailure ?? failure, prepared.request.codex);
+    if (terminationError) throw terminationError;
     collector.finishPending();
     const state = collector.snapshot();
-    const error = validateStreamPayload(wasCancelled, state.content, state.reasoning, state.toolCalls.length);
+    const error = validateStreamPayload(false, state.content, state.reasoning, state.toolCalls.length);
     if (error) throw error;
-    return { cancelled: wasCancelled, responseBytes };
+    return { cancelled: false, responseBytes };
   } finally {
     if (reader) {
       void reader.cancel().catch(error => logDebug(`流释放完成: ${String(error)}`));

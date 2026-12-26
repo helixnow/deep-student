@@ -88,6 +88,84 @@ describe('cmd/translation.rs::decode_base64_image_payload', () => {
 });
 
 describe('pipeline.rs error classification', () => {
+  const preparationTimeoutMs = 120_000;
+
+  function prepareTranslation(prepareRequest: () => Promise<unknown>) {
+    const stop = new AbortController();
+    const clearCancelStream = vi.fn(async () => {});
+    const sendStreamWithSingleRefresh = vi.fn();
+    const fetch = vi.fn();
+    const onChunk = vi.fn();
+    const result = streamTranslate({
+      config: {
+        ...config(2048, null), providerType: 'openai_codex', authMode: 'openai_codex_oauth',
+        apiProtocol: 'openai_responses', supportsOpenaiResponses: true,
+      },
+      apiKey: '', systemPrompt: 'translate', userPrompt: 'hello', streamEvent: 'preparing',
+      onChunk, options: { totalTimeoutMs: preparationTimeoutMs, segmented: true },
+      control: {
+        consumePendingCancel: async () => false, subscribeCancelStream: async () => stop.signal,
+        clearCancelStream, clearCancelArtifacts: async () => {},
+      },
+      runtime: {
+        codex: { prepareRequest, sendStreamWithSingleRefresh } as unknown as LlmCodexAuthService,
+        fetch, sleep: async () => {}, now: Date.now,
+      },
+    }).catch((error: unknown) => error);
+    return { result, stop, sendStreamWithSingleRefresh, fetch, onChunk, clearCancelStream };
+  }
+
+  it.each(['cancel', 'timeout'])('settles on %s during provider preparation before a late failure', async reason => {
+    vi.useFakeTimers();
+    let rejectPreparation!: (error: Error) => void;
+    const prepareRequest = vi.fn(() => new Promise<never>((_, reject) => { rejectPreparation = reject; }));
+    try {
+      const { result, stop, sendStreamWithSingleRefresh, clearCancelStream } = prepareTranslation(prepareRequest);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(prepareRequest).toHaveBeenCalledOnce();
+      if (reason === 'cancel') stop.abort();
+      await vi.advanceTimersByTimeAsync(reason === 'timeout' ? preparationTimeoutMs : 0);
+      expect.soft(clearCancelStream).toHaveBeenCalledWith('preparing');
+      rejectPreparation(new Error('late preparation failure'));
+      if (reason === 'cancel') expect(await result).toBe('cancelled');
+      else expect(await result).toMatchObject({ code: 'timeout_total' });
+      expect(sendStreamWithSingleRefresh).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { phase: 'before the deadline', offset: -1 },
+    { phase: 'at the deadline', offset: 0 },
+    { phase: 'after the deadline', offset: 1 },
+    { phase: 'on cancellation', offset: 1, cancel: true },
+  ])('classifies preparation failure $phase before timers run', async ({ offset, cancel }) => {
+    vi.useFakeTimers();
+    try {
+      const failure = new Error('provider setup failed');
+      let rejectPreparation!: (error: Error) => void;
+      const request = prepareTranslation(() => new Promise<never>((_, reject) => { rejectPreparation = reject; }));
+      await vi.advanceTimersByTimeAsync(0);
+      // Synchronous provider work can cross the deadline before the timeout callback runs.
+      vi.setSystemTime(Date.now() + preparationTimeoutMs + offset);
+      if (cancel) request.stop.abort();
+      rejectPreparation(failure);
+      const result = await request.result;
+      if (offset < 0) expect(result).toBe(failure);
+      else if (cancel) expect(result).toBe('cancelled');
+      else expect(result).toMatchObject({ code: 'timeout_total', retriable: true });
+      expect(request.sendStreamWithSingleRefresh).not.toHaveBeenCalled();
+      expect(request.fetch).not.toHaveBeenCalled();
+      expect(request.onChunk).not.toHaveBeenCalled();
+      expect(request.clearCancelStream).toHaveBeenCalledExactlyOnceWith('preparing');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(['response headers', 'HTTP error body'])('enforces the total timeout while waiting for %s', async phase => {
     vi.useFakeTimers();
     const clearCancelStream = vi.fn(async () => {});
