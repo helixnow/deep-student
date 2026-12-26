@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { deriveScopes, openerApplicationMatches } from '../shell/capabilities.ts';
+import { BuiltinAcl, deriveScopes, openerApplicationMatches, openerUrlAllowed, openerUrlEntries } from '../shell/capabilities.ts';
 
 const roots: string[] = [];
 const temp = () => {
@@ -57,7 +57,69 @@ it('default capability grants path entries to the default application only', () 
     { url: 'tel:*', app: null },
     { url: 'http://*', app: null },
     { url: 'https://*', app: null },
+    { url: 'http://127.0.0.1:*/deepstudent-bili-bridge/v1/', app: null },
+    { url: 'http://127.0.0.1:*/deepstudent-bili-bridge/v1/deepstudent-bili-bridge.user.js', app: null },
   ]);
+});
+
+it('default capability allows only the two exact loopback Bilibili bridge URLs on dynamic ports', () => {
+  const capabilitiesDir = join(import.meta.dirname, '..', '..', 'resources/app', 'capabilities');
+  const mainLocal = { window: 'main', webview: 'main' };
+  const allowedUrls = [
+    'http://127.0.0.1:40347/deepstudent-bili-bridge/v1/#436808ba7a374acfb84a3c632150d663321385b4349a4fc680514040a4a5e0b5',
+    'http://127.0.0.1:41235/deepstudent-bili-bridge/v1/deepstudent-bili-bridge.user.js',
+    'https://example.com/docs',
+    'http://example.com/',
+    'mailto:user@example.com',
+    'tel:+123456',
+  ];
+  const deniedUrls = [
+    'http://127.0.0.1:41235/deepstudent-bili-bridge/v1/probe/seed',
+    'http://127.0.0.1:41235/deepstudent-bili-bridge/v1/probe/redirect',
+    'http://127.0.0.1:41235/deepstudent-bili-bridge/v1/other',
+    'http://127.0.0.1:41235/deepstudent-bili-bridge/v1/deepstudent-bili-bridge.user.js/extra',
+    'http://127.0.0.1:41235/deepstudent-bili-bridge/v1/../../admin',
+    'http://127.0.0.1:41235/',
+    'http://127.0.0.1:8080/admin',
+    'http://localhost:41235/deepstudent-bili-bridge/v1/',
+    'http://evil.example:41235/deepstudent-bili-bridge/v1/',
+    'http://127.0.0.1.evil.example:41235/deepstudent-bili-bridge/v1/deepstudent-bili-bridge.user.js',
+    'https://127.0.0.1:41235/deepstudent-bili-bridge/v1/',
+    'file:///deepstudent-bili-bridge/v1/deepstudent-bili-bridge.user.js',
+  ];
+
+  for (const platform of ['linux', 'darwin', 'win32'] as const) {
+    const acl = BuiltinAcl.fromDirectory(capabilitiesDir, platform);
+    const derived = deriveScopes(capabilitiesDir, platform);
+    const callScope = acl.authorize('plugin:opener|open_url', mainLocal);
+    expect(callScope, platform).not.toBeNull();
+    const callAllow = openerUrlEntries(callScope!.allow);
+    const callDeny = openerUrlEntries(callScope!.deny);
+    const allowed = (url: string, withApp: string | null = null) =>
+      openerUrlAllowed(derived.openerUrlAllow, url, withApp)
+      && !openerUrlAllowed(callDeny, url, withApp)
+      && openerUrlAllowed(callAllow, url, withApp);
+
+    for (const url of allowedUrls) {
+      expect(allowed(url), `${platform} should allow ${url}`).toBe(true);
+    }
+    for (const url of deniedUrls) {
+      expect(allowed(url), `${platform} should deny ${url}`).toBe(false);
+    }
+    // Never allow selecting an external executable (`with`) even for bridge URLs.
+    expect(allowed(allowedUrls[0]!, 'Firefox'), `${platform} with app`).toBe(false);
+    expect(allowed(allowedUrls[1]!, 'Firefox'), `${platform} with app`).toBe(false);
+
+    // Non-main webviews and remote origins remain completely unauthorized for opener|open_url.
+    for (const unauthorized of [
+      { window: 'main', webview: 'browser-content', origin: 'https://attacker.example' },
+      { window: 'main', webview: 'main', origin: 'https://attacker.example' },
+      { window: 'quick-assistant', webview: 'quick-assistant' },
+      { window: 'pomodoro-mini', webview: 'pomodoro-mini' },
+    ]) {
+      expect(acl.authorize('plugin:opener|open_url', unauthorized), `${platform} ${JSON.stringify(unauthorized)}`).toBeNull();
+    }
+  }
 });
 
 it('capability files decode like tauri-utils CapabilityFile and fail closed on bad input', () => {
