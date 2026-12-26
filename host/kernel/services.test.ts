@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { definePlugin, type WindowRef } from './api.ts';
 import { ContractSet } from './contracts.ts';
@@ -197,6 +197,111 @@ describe('backend events', () => {
     expect(calls).toBe(1);
     expect(windowCalls).toBe(1);
     await host.dispose();
+  });
+
+  it('reports rejected app and window listeners without delaying synchronous delivery', async () => {
+    const errors: string[] = [];
+    const seen: unknown[] = [];
+    const listener = definePlugin({
+      meta: { id: 'fixture.async-listener' },
+      apply(ctx) {
+        ctx.backendEvents.listen('fixture-job', async (payload) => {
+          await Promise.resolve();
+          throw new Error(`app failed on ${payload}`);
+        });
+        ctx.backendEvents.listenWindow({ window: 'main', webview: 'main' }, 'fixture-job', async (payload) => {
+          throw new Error(`window failed on ${payload}`);
+        });
+        ctx.backendEvents.listen('fixture-job', payload => seen.push(payload));
+      },
+    });
+    const host = await createTestHost({ plugins: [listener], contracts: contracts() });
+    try {
+      host.ctx.logger.exporter({ levels: { default: 4 }, export(message) {
+        if (message.type === 'error') errors.push(String(message.args[0]));
+      } });
+      host.emitFrontend('fixture-job', 1);
+      host.ctx.backendEvents.emitTo({ kind: 'App' }, 'fixture-job', 2);
+      expect(seen).toEqual([1, 2]);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(errors).toHaveLength(3);
+      for (const error of errors) expect(error).toMatch(/\n\s+at /);
+      expect(errors).toEqual(expect.arrayContaining([
+        expect.stringMatching(/fixture-job.*app failed on 1/s),
+        expect.stringMatching(/fixture-job.*window failed on 1/s),
+        expect.stringMatching(/fixture-job.*app failed on 2/s),
+      ]));
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it('logs thrown and rejected null-prototype dictionaries and continues delivering', async () => {
+    const host = await createTestHost({ contracts: contracts() });
+    const errors: string[] = [];
+    const seen: unknown[] = [];
+    try {
+      host.ctx.logger.exporter({ export(message) {
+        if (message.type === 'error') errors.push(String(message.args[0]));
+      } });
+      const events = host.ctx.backendEvents;
+      events.listen('fixture-task', async () => { throw Object.assign(Object.create(null) as object, { job: 1 }); });
+      events.listen('fixture-task', () => { throw Object.assign(Object.create(null) as object, { job: 2 }); });
+      events.listen('fixture-task', payload => seen.push(payload));
+      host.emitFrontend('fixture-task', 'done');
+      expect(seen).toEqual(['done']);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(errors).toEqual([expect.stringContaining('{"job":2}'), expect.stringContaining('{"job":1}')]);
+    } finally {
+      await host.dispose();
+    }
+  });
+
+  it('isolates a failing log exporter even if the fallback output also fails', async () => {
+    const host = await createTestHost({ contracts: contracts() });
+    const attempts: string[] = [];
+    const writes: string[] = [];
+    const seen: unknown[] = [];
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(chunk => {
+      writes.push(String(chunk));
+      if (writes.length === 2) throw new Error('stderr closed');
+      return true;
+    });
+    try {
+      host.ctx.logger.exporter({ export(message) {
+        if (message.type !== 'error') return;
+        attempts.push(String(message.args[0]));
+        throw new Error('export failed');
+      } });
+      const events = host.ctx.backendEvents;
+      events.listen('fixture-log', async () => { throw new Error('async failure'); });
+      events.listen('fixture-log', () => { throw new Error('sync failure'); });
+      events.listen('fixture-log', async () => { throw new Error('later failure'); });
+      events.listen('fixture-log', payload => seen.push(payload));
+      events.emit('fixture-log', 42);
+      expect(seen).toEqual([42]);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(attempts).toHaveLength(3);
+      expect(attempts[2]).toContain('later failure');
+      expect(writes).toEqual([
+        expect.stringMatching(/fixture-log.*sync failure.*export failed/s),
+        expect.stringMatching(/fixture-log.*async failure.*export failed/s),
+      ]);
+
+      // A broken fallback is retired for this delivery only.
+      events.emit('fixture-log', 43);
+      expect(seen).toEqual([42, 43]);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(attempts).toHaveLength(6);
+      expect(writes.slice(2)).toEqual([
+        expect.stringMatching(/fixture-log.*sync failure.*export failed/s),
+        expect.stringMatching(/fixture-log.*async failure.*export failed/s),
+        expect.stringMatching(/fixture-log.*later failure.*export failed/s),
+      ]);
+    } finally {
+      stderr.mockRestore();
+      await host.dispose();
+    }
   });
 
   it('validates event names like Tauri', () => {

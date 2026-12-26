@@ -15,17 +15,18 @@
  */
 import { Service, type Context } from '@deepseek-ai/cordis';
 import type { BackendEvents, EventTarget, UiEvents, WindowRef } from './api.ts';
+import { errorDisplay } from './error-model.ts';
 import { pluginNamespaces } from './plugin-id.ts';
 import { illegalEventName, isEventNameValid } from './event-name.ts';
 import { emitToFilter, matchAnyOrFilter } from './event-target.ts';
 import { findNonJson, hasRawJson, plainWireOutput } from './json.ts';
-import { assertKernelSurface, describeError, FIBER_DISPOSED, FIBER_FAILED, type KernelState } from './kernel.ts';
+import { assertKernelSurface, describeError, FIBER_DISPOSED, FIBER_FAILED, writeHostStderr, type KernelState } from './kernel.ts';
 import type { BackendEvent } from './protocol.ts';
 
 interface Listener {
   /** 监听器注册的 Tauri target；`listen` 为 Any，`listenWindow` 为 Window{label}。 */
   target: EventTarget;
-  receive(payload: unknown, source: WindowRef): void;
+  receive(payload: unknown, source: WindowRef): unknown;
 }
 
 /**
@@ -128,13 +129,12 @@ export class BackendEventService extends Service implements BackendEvents {
     method: string,
     event: string,
     target: EventTarget,
-    receive: (payload: unknown, source: WindowRef) => void,
+    receive: Listener['receive'],
   ): () => void {
     const fiber = this.ctx.fiber;
     const listener: Listener = { target, receive: (payload, source) => {
       const invoke = () => receive(payload, source);
-      if (this._kernel.execution) this._kernel.execution.run(fiber, invoke);
-      else invoke();
+      return this._kernel.execution ? this._kernel.execution.run(fiber, invoke) : invoke();
     } };
     const dispose = this.ctx.effect(() => {
       let set = this._listeners.get(event);
@@ -184,13 +184,30 @@ export class BackendEventService extends Service implements BackendEvents {
     const set = this._listeners.get(event);
     if (!set) return;
     const filter = emitToFilter(target);
-    const logger = this._kernel.root.logger('backend-events');
+    let fallback: typeof writeHostStderr | undefined = writeHostStderr;
+    const report = (error: unknown): void => {
+      const prefix = `listener of event "${event}" threw:\n`;
+      let detail: string | undefined;
+      try {
+        detail = error instanceof Error ? describeError(error) : errorDisplay(error);
+        this._kernel.root.logger('backend-events').error(prefix + detail);
+      } catch (logError) {
+        try {
+          fallback?.(`[dstu-host] error [backend-events] ${prefix}${detail ?? errorDisplay(error)}\n[dstu-host] logger failed: ${errorDisplay(logError)}\n`);
+        } catch {
+          // Stop retrying a broken stream for this delivery. Keep trying the primary logger.
+          fallback = undefined;
+        }
+      }
+    };
     for (const listener of [...set]) {
       if (!matchAnyOrFilter(listener.target, filter)) continue;
       try {
-        listener.receive(payload, source);
+        // A void callback can still return a promise. Observe it without delaying fan-out.
+        const result = listener.receive(payload, source);
+        if (result !== undefined) void Promise.resolve(result).catch(report);
       } catch (error) {
-        logger.error(`listener of event "${event}" threw:\n${describeError(error)}`);
+        report(error);
       }
     }
   }
