@@ -263,7 +263,9 @@ export async function openAndroidImageWriter(
 
 export async function saveAndroidDocument(file: Blob, fileName: string, mimeType: string): Promise<{ method: string; path?: string } | null> {
   if (fileName.trim() === '' || /[/\\\x00]/.test(fileName)) throw new Error('A file name is required');
-  const selection = await native.createDocument({ fileName, mimeType });
+  // Android's document picker takes a bare, lower-case media type.
+  const type = mimeType.split(';', 1)[0]!.trim().toLowerCase();
+  const selection = await native.createDocument({ fileName, mimeType: type });
   if ('cancelled' in selection) return null;
   const { id } = selection;
   await writeDocument(id, file);
@@ -276,11 +278,16 @@ async function writeDocument(id: string, file: Blob) {
       const chunk = new Uint8Array(await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer());
       await native.writeDocumentChunk({ id, data: encodeBase64(chunk) });
     }
+    await native.closeDocument({ id });
   } catch (error) {
-    await native.closeDocument({ id }).catch(() => undefined);
+    // Even if close failed, the picker can still retain a link to the incomplete output.
+    try {
+      await native.closeDocument({ id, discard: true });
+    } catch (cleanupError) {
+      console.warn('[mobile] unable to release failed document handle:', cleanupError);
+    }
     throw error;
   }
-  await native.closeDocument({ id });
 }
 
 export async function pickAndroidBackup(targetPath: string): Promise<{ path: string; name: string; size: number } | null> {
