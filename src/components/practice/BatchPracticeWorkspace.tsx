@@ -308,7 +308,7 @@ export default function BatchPracticeWorkspace({
     message: string;
   } | null>(null);
   const runtimeKey = useRef(newPracticeId());
-  const [images, setImages] = useState<Record<string, string>>({});
+  const [loadedImages, setLoadedImages] = useState<{ scope: string; urls: Record<string, string> }>();
   const dirtyRef = useRef(false);
   const changeRef = useRef(0);
   const saveRef = useRef<Promise<void> | null>(null);
@@ -946,27 +946,27 @@ export default function BatchPracticeWorkspace({
     && !(revealed && revealed.attempt === attempt?.id && revealed.question === current?.id);
   const canRevealAnswer = Boolean(attempt && !hideSolution);
   const currentImages = current?.images;
-  const lastLoadedImageQuestionIdRef = useRef<string | null>(null);
+  const snapshotId = attemptId ?? draftId;
+  const imageScope = useMemo(() => JSON.stringify([
+    snapshotId, currentQuestionId,
+    currentImages?.map(({ id, hash, mime, role }) => [id, hash, mime, normalizeQuestionImageRole(role)]),
+  ]), [snapshotId, currentQuestionId, currentImages]);
+  const images: Record<string, string> = loadedImages?.scope === imageScope ? loadedImages.urls : {};
   useEffect(() => {
-    let cancelled = false;
-    const currentId = currentQuestionId ?? null;
-    if (lastLoadedImageQuestionIdRef.current !== currentId) {
-      lastLoadedImageQuestionIdRef.current = currentId;
-      setImages({});
-    }
-    if (!currentImages) return;
-    const targetImages = currentImages.filter((image) => {
+    const targetImages = currentImages?.filter((image) => {
       const role = normalizeQuestionImageRole(image.role);
       return role !== 'source' && (canRevealAnswer || role !== 'answer');
     });
-    if (targetImages.length === 0) return;
-    void loadQuestionImageUrls(targetImages).then((next) => {
-      if (!cancelled) setImages(next);
+    if (!targetImages?.length) {
+      setLoadedImages(undefined);
+      return;
+    }
+    let cancelled = false;
+    void loadQuestionImageUrls(targetImages).then((urls) => {
+      if (!cancelled) setLoadedImages({ scope: imageScope, urls });
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [currentQuestionId, currentImages, canRevealAnswer]);
+    return () => { cancelled = true; };
+  }, [imageScope, currentImages, canRevealAnswer]);
   const answers = attempt?.answers ?? draft?.answers ?? {};
   const hasAttemptAnswer = Boolean(
     attempt && current && (hasAnswer(answers[current.id]) || (result && result.status !== 'unanswered')),
@@ -1937,13 +1937,13 @@ export default function BatchPracticeWorkspace({
               )}
             </div>
             {!!question.materials?.length && (
-              <QuestionMaterialView materials={question.materials} canRevealAnswer={canRevealAnswer} />
+              <QuestionMaterialView key={snapshotId} materials={question.materials} canRevealAnswer={canRevealAnswer} />
             )}
             <div ref={questionRef} data-practice-prompt tabIndex={-1} className="rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background w-full min-w-0 max-w-[50rem] text-base sm:text-lg leading-[1.72] text-foreground [&_.katex]:leading-normal">
               <MarkdownRenderer content={question.content} />
             </div>
             <QuestionImagesSection
-              key={current.id}
+              key={imageScope}
               images={current.images ?? []}
               imageUrls={images}
               collapsedClassName="max-h-[420px]"
