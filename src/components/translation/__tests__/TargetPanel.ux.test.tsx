@@ -1,5 +1,5 @@
 import React from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { TargetPanel } from '../TargetPanel';
 
@@ -51,6 +51,24 @@ function renderTargetPanel(overrides: Partial<React.ComponentProps<typeof Target
 }
 
 describe('TargetPanel 学习者交互体验', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it.each([
+    [{ kind: 'desktop', os: 'darwin' }, 'Win32', 'Windows NT', '⌘'],
+    [{ kind: 'desktop', os: 'win32' }, 'MacIntel', 'Macintosh', 'Ctrl'],
+    [{ kind: 'mobile', os: 'ios' }, 'iPad', 'iPad', '⌘'],
+    [undefined, 'MacIntel', 'Macintosh', '⌘'],
+    [undefined, 'Linux x86_64', 'Linux', 'Ctrl'],
+    [undefined, undefined, undefined, 'Ctrl'],
+  ] as const)('shows the save shortcut for shell %j and browser %s', (shell, platform, userAgent, modifier) => {
+    vi.stubGlobal('__DS_PLATFORM__', shell);
+    vi.stubGlobal('navigator', platform ? { platform, userAgent } : undefined);
+    const save = vi.fn();
+    renderTargetPanel({ isEditingTranslation: true, editedTranslation: '你好', onSaveEditedTranslation: save });
+    fireEvent.click(screen.getByTitle((title) => title.endsWith(` · ${modifier} + Enter`)));
+    expect(save).toHaveBeenCalledOnce();
+  });
+
   it('keeps delayed bilingual clipboard feedback out of the single-language view', async () => {
     let resolve!: (value: boolean) => void;
     const result = new Promise<boolean>(done => { resolve = done; });

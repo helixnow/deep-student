@@ -2,7 +2,10 @@
  * Liquid Glass 边缘折射单测（LeonardSEO 共享 map 路线）
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { renderHook, waitFor } from '@testing-library/react';
+import { useDockLiquidGlassFilter } from '../../components/dockLiquidGlass';
 import {
+  acquireLensDisplacementFilter,
   attachLiquidGlassLens,
   bucketRadius,
   buildDisplacementMapImageData,
@@ -11,6 +14,7 @@ import {
   getSharedDisplacementMap,
   resetLiquidGlassLensForTests,
   syncLiquidGlassCapability,
+  useLiquidGlassLens,
 } from '../liquidGlassLens';
 import { resetMaterialTierForTests, setMaterialTier } from '../materialTier';
 
@@ -254,5 +258,70 @@ describe('canUseLiquidGlassLens / 材质降级', () => {
     mockMatchMedia(['(prefers-reduced-transparency: reduce)']);
     resetLiquidGlassLensForTests();
     expect(canUseLiquidGlassLens()).toBe(false);
+  });
+});
+
+describe('liquid glass backdrop capability', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it.each([
+    ['Chrome/131.0 Electron/33.0', false, true],
+    ['Chromium/131.0', false, true],
+    ['Edg/131.0', false, true],
+    ['WebView', true, true],
+    ['AppleWebKit/605.1 Tauri WebView', false, false],
+    ['Firefox/133.0', false, false],
+    ['CriOS/131.0', true, false],
+    ['FxiOS/133.0', true, false],
+  ] as const)('gates both the Dock and panels for %s with window.chrome=%s', (userAgent, chrome, available) => {
+    vi.stubGlobal('navigator', { userAgent });
+    vi.stubGlobal('chrome', chrome ? {} : undefined);
+    const dock = stubEl();
+    const panel = stubEl();
+    const { unmount } = renderHook(() => {
+      useDockLiquidGlassFilter({ current: dock });
+      useLiquidGlassLens({ current: panel });
+    });
+    try {
+      expect(canUseLiquidGlassLens()).toBe(available);
+      expect(dock.getAttribute('data-wb-liquid-surface')).toBe(available ? 'clear' : null);
+      expect(panel.getAttribute('data-wb-liquid-surface')).toBe(available ? 'surface' : null);
+    } finally {
+      unmount();
+      dock.remove();
+      panel.remove();
+    }
+    expect(document.querySelector('#wb-liquid-surface-svg filter')).toBeNull();
+  });
+
+  it('rechecks material and transparency on a mounted surface without remounting the hook', async () => {
+    const media = Object.assign(new EventTarget(), { matches: false });
+    vi.stubGlobal('matchMedia', () => media);
+    const el = stubEl();
+    const { unmount } = renderHook(() => useLiquidGlassLens({ current: el }));
+    try {
+      expect(el.dataset.wbLiquidSurface).toBe('surface');
+      media.matches = true;
+      media.dispatchEvent(new Event('change'));
+      await waitFor(() => expect(el.dataset.wbLiquidSurface).toBeUndefined());
+      expect(acquireLensDisplacementFilter(14)).toBeNull();
+      media.matches = false;
+      media.dispatchEvent(new Event('change'));
+      await waitFor(() => expect(el.dataset.wbLiquidSurface).toBe('surface'));
+      setMaterialTier('minimal');
+      await waitFor(() => expect(el.dataset.wbLiquidSurface).toBeUndefined());
+    } finally {
+      unmount();
+      el.remove();
+    }
+  });
+
+  it('keeps element displacement available on WebKit without enabling backdrop refraction', () => {
+    vi.stubGlobal('navigator', { userAgent: 'AppleWebKit/605.1 Safari/605.1' });
+    vi.stubGlobal('chrome', undefined);
+    expect(canUseLiquidGlassLens()).toBe(false);
+    const filter = acquireLensDisplacementFilter(14);
+    expect(filter).not.toBeNull();
+    filter?.release();
   });
 });

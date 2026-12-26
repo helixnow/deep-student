@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DataMaintenanceSection } from '../data-governance/DataMaintenanceSection';
@@ -65,4 +65,40 @@ it('does not offer the unsupported desktop slot command on the mobile Host', () 
   expect(screen.queryByText('data:data_space.switch_button')).toBeNull();
   expect(screen.getByTestId('data-maintenance-clear-all')).toBeInTheDocument();
   expect(invoke).not.toHaveBeenCalled();
+});
+
+it.each([
+  [{ kind: 'mobile', os: 'android' }, 'Linux', 'Linux', 0, 'mobile'],
+  [{ kind: 'desktop', os: 'win32' }, 'Android', 'Android', 5, 'desktop'],
+  [undefined, 'Macintosh', 'MacIntel', 5, 'mobile'],
+  [undefined, 'Macintosh', 'MacIntel', 0, 'desktop'],
+  [undefined, 'Linux; Android', 'Linux', 5, 'mobile'],
+] as const)('reports the scheduled restart for shell %j, %s, %s, %i touches', async (
+  shell, userAgent, platform, maxTouchPoints, expected,
+) => {
+  vi.stubGlobal('__DS_PLATFORM__', shell);
+  vi.stubGlobal('__DS_WEBUI__', !shell);
+  vi.stubGlobal('navigator', { userAgent, platform, maxTouchPoints });
+  invoke.mockImplementation(async (cmd) => cmd === 'get_data_space_info' ? info : 'scheduled');
+  vi.useFakeTimers();
+  try {
+    render(<DataMaintenanceSection />);
+    fireEvent.click(screen.getByTestId('data-maintenance-clear-all'));
+    fireEvent.click(screen.getByText('data:clear_dialog.step0_confirm'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    const confirm = screen.getByText('data:clear_dialog.step2_confirm_button');
+    expect(confirm).toBeDisabled();
+    fireEvent.change(screen.getByPlaceholderText('data:clear_dialog.step2_placeholder'), {
+      target: { value: 'data:clear_dialog.step2_confirm_text' },
+    });
+    await act(async () => { fireEvent.click(confirm); });
+    expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(
+      shell?.kind === 'desktop'
+        ? ['get_data_space_info', 'purge_all_database_files']
+        : ['purge_all_database_files'],
+    );
+    expect(notify).toHaveBeenCalledWith('success', `data:clear_data.scheduled_${expected}`);
+  } finally {
+    vi.useRealTimers();
+  }
 });
