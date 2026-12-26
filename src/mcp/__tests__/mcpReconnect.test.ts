@@ -4,6 +4,8 @@ import { McpService } from '../mcpService';
 const sdk = vi.hoisted(() => ({
   clients: [] as { onclose?: () => void }[],
   connect: vi.fn<() => Promise<void>>(),
+  ping: vi.fn<() => Promise<void>>(),
+  listTools: vi.fn<() => Promise<{ tools: [] }>>(),
   callTool: vi.fn<() => Promise<{ content: { type: string; text: string }[] }>>(),
 }));
 
@@ -12,6 +14,8 @@ vi.mock('../mcpClientSdk', () => ({
     onclose?: () => void;
     constructor() { sdk.clients.push(this); }
     connect = sdk.connect;
+    request = sdk.ping;
+    listTools = sdk.listTools;
     callTool = sdk.callTool;
     getServerCapabilities() { return {}; }
     async close() { this.onclose?.(); }
@@ -35,6 +39,8 @@ describe('MCP reconnect lifecycle', () => {
     vi.useFakeTimers();
     sdk.clients.length = 0;
     sdk.connect.mockReset().mockResolvedValue(undefined);
+    sdk.ping.mockReset().mockResolvedValue(undefined);
+    sdk.listTools.mockReset().mockResolvedValue({ tools: [] });
     sdk.callTool.mockReset().mockResolvedValue({ content: [{ type: 'text', text: 'ready' }] });
     McpService.init({
       servers: [{ id: 'notes', type: 'websocket', namespace: 'notes:', url: 'wss://example.invalid' }],
@@ -44,6 +50,31 @@ describe('MCP reconnect lifecycle', () => {
   afterEach(() => {
     McpService.dispose();
     vi.useRealTimers();
+  });
+
+  it.each([false, true])('rechecks a rate-limited tool target before dispatch (removed = %s)', async remove => {
+    McpService.init({
+      servers: [{ id: 'notes', type: 'websocket', namespace: 'notes:', url: 'wss://example.invalid' }],
+      rateLimitPerSecond: 1,
+    });
+    await McpService.connectServerById('notes');
+    await expect(McpService.callTool('notes:read')).resolves.toMatchObject({ ok: true });
+    const waiting = McpService.callTool('notes:list');
+    await vi.advanceTimersByTimeAsync(999);
+    expect(sdk.callTool).toHaveBeenCalledOnce();
+    if (remove) McpService.init({ servers: [] });
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sdk.callTool).toHaveBeenCalledTimes(remove ? 1 : 2);
+    if (remove) {
+      await expect(waiting).resolves.toMatchObject({ ok: false, error: expect.stringContaining('[MCP_SERVER_DISCONNECTED]') });
+    } else {
+      await expect(waiting).resolves.toMatchObject({ ok: true, data: [{ text: 'ready' }] });
+      expect(sdk.callTool).toHaveBeenLastCalledWith({ name: 'list', arguments: {} }, undefined, expect.anything());
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sdk.callTool).toHaveBeenCalledTimes(remove ? 1 : 2);
+    expect(sdk.connect).toHaveBeenCalledOnce();
   });
 
   it.each(['passive close', 'initial failure'])('shares a scheduled reconnect after %s with a tool call', async reason => {
@@ -75,6 +106,27 @@ describe('MCP reconnect lifecycle', () => {
     resume();
     await expect(result).resolves.toMatchObject({ ok: true });
     expect(vi.getTimerCount()).toBe(1); // Only the connected client's keepalive.
+  });
+
+  it('joins a keepalive reconnect and ignores a late close from the previous client', async () => {
+    await McpService.connectServerById('notes');
+    const oldClose = sdk.clients[0]!.onclose!;
+    sdk.ping.mockRejectedValue(new Error('network error'));
+    const resume = pauseConnection();
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(sdk.connect).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(sdk.connect).toHaveBeenCalledTimes(2);
+    const pending = McpService.callTool('notes:read');
+    expect(sdk.callTool).not.toHaveBeenCalled();
+    resume();
+    await expect(pending).resolves.toMatchObject({ ok: true });
+    oldClose();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sdk.listTools).toHaveBeenCalledOnce();
+    expect(sdk.connect).toHaveBeenCalledTimes(2);
+    expect(sdk.callTool).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(1);
   });
 
   it('releases the reconnect deadline after two calls recover from the same disconnect', async () => {
