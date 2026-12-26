@@ -3,7 +3,7 @@
  * 之前每次拖动挂一个 `once('blur')`，页面松开鼠标正常结束时不移除，窗口一直不失焦就会越积越多。
  */
 import { EventEmitter } from 'node:events';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const cursor = { x: 0, y: 0 };
 const dipToScreenPointMock = vi.fn((pt: { x: number; y: number }) => ({
@@ -77,6 +77,12 @@ function context(win: FakeBrowserWindow, platform: 'darwin' | 'win32' | 'linux' 
 }
 
 const startDragging = (ctx: CommandContext) => windowPlugin().start_dragging!({ command: 'start_dragging', json: {}, raw: null, headers: {} }, ctx);
+
+beforeEach(() => {
+  // Keep simulated drags independent of the real cursor and buttons on Windows hosts.
+  setWin32GetCursorPosForTest(null);
+  setWin32IsPrimaryMouseDownForTest(null);
+});
 
 afterEach(() => {
   stopWindowDrag('main');
@@ -190,6 +196,60 @@ describe('start_dragging', () => {
         width: 1200,
         height: 800,
       });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops locked-size fallback dragging on an outside release even without SetWindowPos', () => {
+    vi.useFakeTimers();
+    try {
+      setWin32SetWindowPosForTest(null);
+      let mouseDown = true;
+      setWin32IsPrimaryMouseDownForTest(() => mouseDown);
+      const win = new FakeBrowserWindow();
+      startDragging(context(win, 'win32'));
+
+      cursor.x = 30;
+      vi.advanceTimersByTime(8);
+      expect(win.getBounds()).toEqual({ x: 40, y: 20, width: 1200, height: 800 });
+
+      mouseDown = false;
+      cursor.x = 80;
+      vi.advanceTimersByTime(16);
+      expect(win.getBounds()).toEqual({ x: 40, y: 20, width: 1200, height: 800 });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(win.listenerCount('blur')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tracks return movements when GetCursorPos drops out and recovers at 150% scale', () => {
+    vi.useFakeTimers();
+    try {
+      const moves: number[][] = [];
+      setWin32SetWindowPosForTest((_hwnd, _after, x, y) => {
+        moves.push([x, y]);
+        return 1;
+      });
+      cursor.x = 100;
+      let nativeX: number | null = 150;
+      setWin32GetCursorPosForTest(() => nativeX === null ? null : { x: nativeX, y: 0 });
+      startDragging(context(new FakeBrowserWindow(), 'win32'));
+
+      cursor.x = 120;
+      nativeX = 180;
+      vi.advanceTimersByTime(16);
+      cursor.x = 100;
+      nativeX = null;
+      vi.advanceTimersByTime(16);
+      cursor.x = 120;
+      nativeX = 180;
+      vi.advanceTimersByTime(16);
+
+      // Each return is a real move, even though that source last reported the same point.
+      expect(moves).toEqual([[45, 30], [15, 30], [45, 30]]);
     } finally {
       vi.useRealTimers();
     }
