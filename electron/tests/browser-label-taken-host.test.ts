@@ -29,9 +29,9 @@ const MAIN_PAGE = `<!doctype html><meta charset="utf-8"><title>label taken</titl
 </script>`;
 
 describe('browser-content label taken by an app window (real Electron + stub Host)', () => {
-  const cleanups: Array<() => void> = [];
-  afterAll(() => {
-    for (const cleanup of cleanups.splice(0)) cleanup();
+  const cleanups: Array<() => unknown> = [];
+  afterAll(async () => {
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   });
 
   it('RF-W06-browser-content-label-taken: createContentWindow fails with the Tauri label error and creates no surface', async () => {
@@ -45,7 +45,7 @@ describe('browser-content label taken by an app window (real Electron + stub Hos
     const address = server.address();
     if (address === null || typeof address === 'string') throw new Error('no port');
     const tmp = mkdtempSync(join(tmpdir(), 'dstu-label-taken-'));
-    cleanups.push(() => rmSync(tmp, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     const reportPath = join(tmp, 'report.json');
     const profileDir = join(tmp, 'browser-profile');
     const child = await spawnElectron(createRequire(import.meta.url)('electron') as string, [join(import.meta.dirname, '..', 'main.ts')], {
@@ -64,7 +64,12 @@ describe('browser-content label taken by an app window (real Electron + stub Hos
       },
       stdio: 'pipe',
     });
-    cleanups.push(() => child.kill('SIGKILL'));
+    cleanups.push(() => new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      const timer = setTimeout(resolve, 3_000);
+      child.once('exit', () => { clearTimeout(timer); resolve(); });
+      child.kill('SIGKILL');
+    }));
     let output = '';
     child.stdout.on('data', (chunk) => (output += String(chunk)));
     child.stderr.on('data', (chunk) => (output += String(chunk)));

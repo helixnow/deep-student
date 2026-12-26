@@ -99,7 +99,7 @@ async function openEditor(view: 'outline' | 'mindmap', field: 'text' | 'note' = 
   const input = result.container.querySelector<HTMLTextAreaElement>(
     field === 'note' ? 'textarea:not([data-mm-outline-input])' : 'textarea',
   )!;
-  expect(input).toHaveFocus();
+  await waitFor(() => expect(input).toHaveFocus());
   expect(input).toHaveAccessibleName();
   fireEvent.compositionStart(input);
   fireEvent.change(input, { target: { value: '最后一行中文' } });

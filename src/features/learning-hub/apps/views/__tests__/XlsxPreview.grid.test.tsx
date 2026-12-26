@@ -3,7 +3,7 @@ import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { PreviewSearchContext, type CellSearchResults } from '@/components/shared/PreviewSearchContext';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import XlsxPreview from '../XlsxPreview';
 
 vi.mock('@/components/custom-scroll-area', () => ({
@@ -21,8 +21,30 @@ vi.mock('react-i18next', async original => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
+const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+const nativeSetTimeout = window.setTimeout.bind(window);
+const nativeClearTimeout = window.clearTimeout.bind(window);
+
+beforeEach(() => {
+  pendingTimers.clear();
+  vi.spyOn(window, 'setTimeout').mockImplementation(((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
+    const id = nativeSetTimeout(() => {
+      pendingTimers.delete(id);
+      if (typeof fn === 'function') fn(...args);
+    }, ms);
+    pendingTimers.add(id);
+    return id;
+  }) as typeof window.setTimeout);
+  vi.spyOn(window, 'clearTimeout').mockImplementation(((id?: ReturnType<typeof setTimeout>) => {
+    if (id !== undefined) pendingTimers.delete(id);
+    nativeClearTimeout(id);
+  }) as typeof window.clearTimeout);
+});
+
 afterEach(() => {
   cleanup();
+  for (const id of pendingTimers) nativeClearTimeout(id);
+  pendingTimers.clear();
   vi.restoreAllMocks();
 });
 
