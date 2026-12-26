@@ -4,6 +4,7 @@ import { Document, Page, Thumbnail, pdfjs, PasswordResponses } from 'react-pdf';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { useTranslation } from 'react-i18next';
 import { useVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
+import { createPdfPageJump, PROGRAMMATIC_JUMP_LOCK_TTL_MS, shouldSuppressScrollPageSync } from '../pdfPageJump';
 import { PdfSearchResults, type PdfSearchHit } from './PdfSearchResults';
 import { capturePdfHighlightSelection, createPdfHighlights, type PdfHighlightSelection } from '../pdfHighlightSelection';
 import { usePdfSettingsStore, type PdfFitMode } from '../stores/pdfSettingsStore';
@@ -347,45 +348,12 @@ export function getPageSearchTextRenderer(
   return renderer;
 }
 
-/** 跨页程序化跳转稳定锁：防止深页跳页期间虚拟列表测高回弹把 currentPage 覆写漂移 */
-export interface ProgrammaticJumpLock {
-  token: number;
-  targetPage: number;
-  targetRow: number;
-  expiresAt: number;
-  lastAlignedScrollTop: number | null;
-  stableFrames: number;
-  attempts: number;
-  alignedToMatch?: boolean;
-  waitingForViewport?: boolean;
-}
-
-export const PROGRAMMATIC_JUMP_LOCK_TTL_MS = 900;
-
-export function createProgrammaticJumpLock(
-  token: number,
-  targetPage: number,
-  targetRow: number,
-  now: number,
-  ttlMs: number = PROGRAMMATIC_JUMP_LOCK_TTL_MS,
-): ProgrammaticJumpLock {
-  return {
-    token,
-    targetPage,
-    targetRow,
-    expiresAt: now + ttlMs,
-    lastAlignedScrollTop: null,
-    stableFrames: 0,
-    attempts: 0,
-  };
-}
-
-export function shouldSuppressScrollPageSync(
-  lock: ProgrammaticJumpLock | null,
-  now: number,
-): boolean {
-  return lock !== null && now < lock.expiresAt;
-}
+export {
+  createProgrammaticJumpLock,
+  PROGRAMMATIC_JUMP_LOCK_TTL_MS,
+  shouldSuppressScrollPageSync,
+  type ProgrammaticJumpLock,
+} from '../pdfPageJump';
 
 /** 快捷键提示使用平台习惯的修饰键符号 */
 const MOD_KEY_LABEL =
@@ -820,15 +788,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const syncPendingMarkRef = useRef<(() => void) | null>(null);
   const cancelCueRef = useRef<(() => void) | undefined>(undefined);
   const startRectRef = useRef<DOMRect | undefined>(undefined);
-  const interruptReadingJump = useCallback(() => {
-    pendingLibraryRef.current = null;
-    pendingRestoreRef.current = null;
-    unmarkedOriginRef.current = null;
-    pendingCenterRef.current = false;
-    cancelCueRef.current?.();
-    cancelCueRef.current = undefined;
-    startRectRef.current = undefined;
-  }, []);
+  const cancelPendingAnchorRef = useRef<(() => void) | null>(null);
   const currentSearchIndex = searchPosition.index;
   const [isSearching, setIsSearching] = useState<boolean>(false);
   // 增量搜索扫描进度（大文档不再"转圈到全部扫完才出结果"）
@@ -909,10 +869,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   const outlineIdleHandleRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const scrollToPageRef = useRef<(pageNum: number) => void>(() => {});
-  const programmaticJumpRef = useRef<ProgrammaticJumpLock | null>(null);
-  const programmaticJumpTokenRef = useRef(0);
-  const jumpSettleRafRef = useRef<number | null>(null);
-  const jumpSettleTimerRef = useRef<number | null>(null);
+  const [pageJump] = useState(createPdfPageJump);
+  const { release: releaseProgrammaticJumpLock, markLocated: markQuoteLocated } = pageJump;
   const scrollIdleTimerRef = useRef<number | null>(null);
   const isScrollingRef = useRef(false);
   const searchTaskRef = useRef<{ id: number; cancelled: boolean } | null>(null);
@@ -1012,18 +970,6 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     }
   }, [cancelIdle]);
 
-  const releaseProgrammaticJumpLock = useCallback(() => {
-    programmaticJumpRef.current = null;
-    if (jumpSettleRafRef.current !== null) {
-      cancelAnimationFrame(jumpSettleRafRef.current);
-      jumpSettleRafRef.current = null;
-    }
-    if (jumpSettleTimerRef.current !== null) {
-      window.clearTimeout(jumpSettleTimerRef.current);
-      jumpSettleTimerRef.current = null;
-    }
-  }, []);
-
   // Cleanup PDFDocumentProxy and pending idle/jump handles on unmount
   useEffect(() => {
     return () => {
@@ -1110,6 +1056,19 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     file, resourcePath, documentRetryKey, key: loadKeyRef.current + 1, active: true,
   }), [file, resourcePath, documentRetryKey]);
   const resizeAnchorRef = useRef<{ source: typeof fileSourceKey; index: number; fraction: number } | null>(null);
+  // A user gesture and a new reading destination both retire the previous jump.
+  const interruptReadingJump = useCallback(() => {
+    releaseProgrammaticJumpLock();
+    cancelPendingAnchorRef.current?.();
+    resizeAnchorRef.current = null;
+    pendingLibraryRef.current = null;
+    pendingRestoreRef.current = null;
+    unmarkedOriginRef.current = null;
+    pendingCenterRef.current = false;
+    cancelCueRef.current?.();
+    cancelCueRef.current = undefined;
+    startRectRef.current = undefined;
+  }, [releaseProgrammaticJumpLock]);
   const hiddenPageRef = useRef<{ page: number; center: ReadingPosition['center'] } | null>(null);
   const prevFileSourceKeyRef = useRef(fileSourceKey);
   const replacedDocumentRef = useRef(false);
@@ -1347,8 +1306,8 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       if (width <= 0 || height <= 0) return;
       // A kept-alive text layer may become visible without adding any new marks.
       if (pendingCenterRef.current) syncPendingMarkRef.current?.();
-      const pending = programmaticJumpRef.current;
-      if (pending?.waitingForViewport && !pending.alignedToMatch) {
+      const pending = pageJump.pending;
+      if (pending?.waitingForViewport) {
         releaseProgrammaticJumpLock();
         scrollToPageRef.current(pending.targetPage);
       }
@@ -1360,7 +1319,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     // ResizeObserver 回调防抖：批合 CSS 过渡期间的连续触发，
     // 仅在尺寸稳定后调用 updateSize()，避免多轮全量页面重渲染。
     return observeDebouncedResize(container, () => updateSize(), PDF_RESIZE_DEBOUNCE_MS);
-  }, [releaseProgrammaticJumpLock]);
+  }, [pageJump, releaseProgrammaticJumpLock]);
 
   // 点击外部关闭缩放菜单
   useEffect(() => {
@@ -1468,7 +1427,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         outlineIdleHandleRef.current = null;
         if (isStaleDoc()) return;
         // 若正处于深页跳转稳定期，把 worker 通道让给可见页渲染
-        if (shouldSuppressScrollPageSync(programmaticJumpRef.current, performance.now())) {
+        if (shouldSuppressScrollPageSync(pageJump.current, performance.now())) {
           outlineIdleHandleRef.current = scheduleIdle(resolveNextChunk);
           return;
         }
@@ -1506,7 +1465,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     }).catch(() => {
       // 忽略目录加载错误
     });
-  }, [cancelOutlineResolution, scheduleIdle]);
+  }, [cancelOutlineResolution, scheduleIdle, pageJump]);
 
   // 旋转页面（顺时针 / 逆时针）
   const handleRotate = useCallback(() => {
@@ -2091,8 +2050,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     const centerMark = (elRect: DOMRect, vpRect: DOMRect) => {
       // 虚拟列表先按页首对齐。文字层就绪后，页内命中才是滚动目标。
       // 留住页码锁，避免横屏短视口被后续测高拉回页首。
-      const lock = programmaticJumpRef.current;
-      if (lock?.targetPage === currentSearchMatch.pageIndex) lock.alignedToMatch = true;
+      markQuoteLocated(currentSearchMatch.pageIndex);
       const top = Math.max(vpRect.top, searchInputRef.current?.closest('.ds-pdf__search-bar')
         ?.getBoundingClientRect().bottom ?? vpRect.top);
       const readingMargin = Math.max(8, (vpRect.bottom - top) * 0.2);
@@ -2139,7 +2097,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       observer?.disconnect();
       syncPendingMarkRef.current = null;
     };
-  }, [showSearch, currentSearchMatch, searchPosition, updateHistory]);
+  }, [showSearch, currentSearchMatch, searchPosition, updateHistory, markQuoteLocated]);
 
   // 打开侧栏抽屉时清除正文残余划词选区与浮层，避免气泡悬在抽屉上方
   useEffect(() => {
@@ -2658,7 +2616,6 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     ++outlineRequestRef.current;
     const { page, position } = target;
     beginReadingJump(page);
-    resizeAnchorRef.current = null;
     setShowMatches(false);
     if (position) {
       if (zoomCommitTimerRef.current !== null) window.clearTimeout(zoomCommitTimerRef.current);
@@ -3140,13 +3097,6 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     }
   }, []);
   useEffect(() => clearHighlightFocusTimers, [clearHighlightFocusTimers, fileSourceKey]);
-
-  // Once the passage is in view, late page measurements must not pull it
-  // back to the top of the page.
-  const markQuoteLocated = useCallback((pageNumber: number) => {
-    const lock = programmaticJumpRef.current;
-    if (lock?.targetPage === pageNumber) lock.alignedToMatch = true;
-  }, []);
 
   const focusHighlight = useCallback((hl: Pick<Highlight, 'id' | 'pageIndex'>) => {
     clearHighlightFocusTimers();
@@ -4217,6 +4167,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         const viewport = pageContainerRef.current;
         if (viewport) {
           e.preventDefault();
+          interruptReadingJump();
           const delta = viewport.clientHeight * 0.88 * (e.shiftKey ? -1 : 1);
           const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
           viewport.scrollBy({ top: delta, behavior: reduceMotion ? 'auto' : 'smooth' });
@@ -4246,6 +4197,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
           viewport?.clientHeight ?? 0
         );
         if (action === 'scroll' && viewport) {
+          interruptReadingJump();
           const delta = viewport.clientHeight * 0.88 * (e.key === 'PageUp' ? -1 : 1);
           const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
           viewport.scrollBy({ top: delta, behavior: reduceMotion ? 'auto' : 'smooth' });
@@ -4324,6 +4276,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     handleCopyCitation,
     handleJumpBack,
     handleJumpForward,
+    interruptReadingJump,
     goToPage,
     dismissSearch,
     handleRotate,
@@ -4562,15 +4515,15 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     if (page.originalWidth > 0 && page.originalHeight > 0) {
       pageRatiosRef.current.set(page.pageNumber, page.originalHeight / page.originalWidth);
     }
-    const activeLock = programmaticJumpRef.current;
+    const activeLock = pageJump.pending;
     if (
-      activeLock && !activeLock.alignedToMatch &&
+      activeLock &&
       shouldSuppressScrollPageSync(activeLock, performance.now()) &&
       Math.abs(page.pageNumber - activeLock.targetPage) <= 2
     ) {
       scrollToPageRef.current(activeLock.targetPage);
     }
-  }, [fileSourceKey]);
+  }, [fileSourceKey, pageJump]);
 
   // shimmer 占位元素按页缓存：保持元素引用稳定，避免每次渲染新建 JSX
   // 导致 MemoPage 的 props 浅比较永远失败（memo 失效）
@@ -4673,96 +4626,21 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   }, [pageRowCount, pageVirtualizer, pageWidth, containerWidth, viewMode, rotation, basePageSize, coverOffset, trimMargins, fileSourceKey]);
 
   useLayoutEffect(() => {
-    const scheduleSettleStep = (lock: ProgrammaticJumpLock) => {
-      if (jumpSettleRafRef.current !== null) {
-        cancelAnimationFrame(jumpSettleRafRef.current);
-      }
-      jumpSettleRafRef.current = requestAnimationFrame(() => {
-        jumpSettleRafRef.current = null;
-        if (programmaticJumpRef.current !== lock || lock.alignedToMatch) return;
-        const container = pageContainerRef.current;
-        if (!container || pageRowCount === 0) {
-          releaseProgrammaticJumpLock();
-          return;
-        }
-        if (!container.clientWidth || !container.clientHeight) {
-          lock.waitingForViewport = true;
-          return;
-        }
-        const now = performance.now();
-        if (!shouldSuppressScrollPageSync(lock, now) || lock.attempts >= 12) return;
-        lock.attempts += 1;
-
-        const targetEl = container.querySelector(`[data-page-number="${lock.targetPage}"]`);
-        let needsRealign = true;
-        if (targetEl) {
-          const vpTop = container.getBoundingClientRect().top;
-          const elTop = targetEl.getBoundingClientRect().top;
-          const delta = Math.abs(elTop - vpTop);
-          // 顶部误差 ≤ 24px（含视口 padding）且连续两帧 scrollTop 稳定即视为已落位
-          const scrollStable =
-            lock.lastAlignedScrollTop !== null &&
-            Math.abs(container.scrollTop - lock.lastAlignedScrollTop) <= 2;
-          if (delta <= 24 && scrollStable) {
-            lock.stableFrames += 1;
-            needsRealign = false;
-            if (lock.stableFrames >= 2) return;
-          } else {
-            lock.stableFrames = 0;
-          }
-        } else {
-          lock.stableFrames = 0;
-        }
-
-        if (needsRealign) {
-          pageVirtualizer.scrollToIndex(lock.targetRow, { align: 'start' });
-        }
-        lock.lastAlignedScrollTop = container.scrollTop;
-
-        if (jumpSettleTimerRef.current !== null) {
-          window.clearTimeout(jumpSettleTimerRef.current);
-        }
-        jumpSettleTimerRef.current = window.setTimeout(() => {
-          jumpSettleTimerRef.current = null;
-          if (programmaticJumpRef.current === lock) {
-            scheduleSettleStep(lock);
-          }
-        }, 50);
-      });
-    };
-
     scrollToPageRef.current = (pageNum: number) => {
       if (!pageContainerRef.current || pageRowCount === 0) return;
       resizeAnchorRef.current = null;
-      const targetRow = getRowIndexForPage(pageNum);
-      const existing = programmaticJumpRef.current;
-      // 同一目标页在锁期内因行高测准触发的二次对齐：沿用当前锁并刷新位置
-      if (existing && existing.targetPage === pageNum && existing.targetRow === targetRow) {
-        pageVirtualizer.scrollToIndex(targetRow, { align: 'start' });
-        existing.alignedToMatch = false;
-        existing.lastAlignedScrollTop = pageContainerRef.current.scrollTop;
-        existing.stableFrames = 0;
-        scheduleSettleStep(existing);
-        return;
-      }
-      releaseProgrammaticJumpLock();
-      const lock = createProgrammaticJumpLock(
-        ++programmaticJumpTokenRef.current,
+      pageJump.start(
         pageNum,
-        targetRow,
-        performance.now(),
+        getRowIndexForPage(pageNum),
+        () => pageContainerRef.current,
+        row => pageVirtualizer.scrollToIndex(row, { align: 'start' }),
       );
-      programmaticJumpRef.current = lock;
-      // 瞬时定位 + 多帧稳定对齐：防止深页跳转时未测量行高估算变化引发 scrollTop 回弹与 currentPage 漂移
-      pageVirtualizer.scrollToIndex(targetRow, { align: 'start' });
-      lock.lastAlignedScrollTop = pageContainerRef.current.scrollTop;
-      scheduleSettleStep(lock);
     };
     return () => {
-      releaseProgrammaticJumpLock();
+      pageJump.release();
       scrollToPageRef.current = () => {};
     };
-  }, [pageRowCount, pageVirtualizer, getRowIndexForPage, fileSourceKey, releaseProgrammaticJumpLock]);
+  }, [pageRowCount, pageVirtualizer, getRowIndexForPage, fileSourceKey, pageJump]);
 
   useLayoutEffect(() => {
     // Reuse the in-page history alignment once virtual rows are available.
@@ -4797,8 +4675,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
         if (!requestedPage) scrollToPageRef.current(target.page);
         requestedPage = true;
       } else {
-        const lock = programmaticJumpRef.current;
-        if (lock?.targetPage === target.page) lock.alignedToMatch = true;
+        markQuoteLocated(target.page);
       }
       stable = result === 'stable' ? stable + 1 : 0;
       if (stable >= 3 || performance.now() >= deadline) pendingRestoreRef.current = null;
@@ -4806,7 +4683,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
     };
     restore();
     return () => cancelAnimationFrame(frame);
-  }, [jumpHistory, fileSourceKey, pageWidth, zoomMode, pageRowCount, numPages, switchingDocument, initialPage]);
+  }, [jumpHistory, fileSourceKey, pageWidth, zoomMode, pageRowCount, numPages, switchingDocument, initialPage, markQuoteLocated]);
 
   // 在 scrollToPageRef 更新后注册命令。父组件可能在注册回调中立即请求定位。
   useEffect(() => {
@@ -4830,29 +4707,23 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   useEffect(() => {
     const container = pageContainerRef.current;
     if (!container) return;
-    const cancelLockOnUserScroll = () => {
-      interruptReadingJump();
-      resizeAnchorRef.current = null;
-      if (programmaticJumpRef.current) {
-        releaseProgrammaticJumpLock();
-      }
-    };
-    container.addEventListener('wheel', cancelLockOnUserScroll, { passive: true });
-    container.addEventListener('touchstart', cancelLockOnUserScroll, { passive: true });
+    container.addEventListener('wheel', interruptReadingJump, { passive: true });
+    container.addEventListener('touchstart', interruptReadingJump, { passive: true });
     const cancelLockOnKeyboardScroll = (event: KeyboardEvent) => {
-      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
-        cancelLockOnUserScroll();
+      // The viewer handles page keys and Space itself. Arrows scroll natively.
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        interruptReadingJump();
       }
     };
-    container.addEventListener('pointerdown', cancelLockOnUserScroll, { passive: true });
+    container.addEventListener('pointerdown', interruptReadingJump, { passive: true });
     container.addEventListener('keydown', cancelLockOnKeyboardScroll);
     return () => {
-      container.removeEventListener('wheel', cancelLockOnUserScroll);
-      container.removeEventListener('touchstart', cancelLockOnUserScroll);
-      container.removeEventListener('pointerdown', cancelLockOnUserScroll);
+      container.removeEventListener('wheel', interruptReadingJump);
+      container.removeEventListener('touchstart', interruptReadingJump);
+      container.removeEventListener('pointerdown', interruptReadingJump);
       container.removeEventListener('keydown', cancelLockOnKeyboardScroll);
     };
-  }, [fileSourceKey, numPages, releaseProgrammaticJumpLock, interruptReadingJump]);
+  }, [fileSourceKey, numPages, interruptReadingJump]);
 
   // ========== 跨插件互操作：语义锚点定位 + 页边反向链接（Interop Protocol v1） ==========
   // 本阅读器可被识别的资源 id：DSTU sourceId、路径末段与 VFS resourceId（异步解析）
@@ -4947,6 +4818,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
   useEffect(() => setAutoExcerptActive(false), [fileSourceKey, resourcePath]);
   const anchorPulseOverlay = usePdfAnchorReveal({
     documentKey: fileSourceKey,
+    cancelPendingRef: cancelPendingAnchorRef,
     focusScopeId,
     resourceIds: matchedResourceIds,
     containerRef,
@@ -5047,7 +4919,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       // 程序化跳页稳定期内，虚拟列表测高触发的 scroll 回弹不得覆写 currentPage，
       // 也不触发滚动 DPR 降级重绘；交由跳页稳定器把目标行对齐到视口顶。
       // Layout corrections can scroll again after settling. Only user navigation yields the selected page.
-      if (programmaticJumpRef.current || resizeAnchorRef.current || pendingRestoreRef.current) return;
+      if (pageJump.current || resizeAnchorRef.current || pendingRestoreRef.current) return;
 
       if (scrollIdleTimerRef.current !== null) {
         window.clearTimeout(scrollIdleTimerRef.current);
@@ -5060,7 +4932,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
 
       cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
-        if (programmaticJumpRef.current || resizeAnchorRef.current || pendingRestoreRef.current) return;
+        if (pageJump.current || resizeAnchorRef.current || pendingRestoreRef.current) return;
         const items = pageVirtualizer.getVirtualItems();
         if (items.length === 0) return;
 
@@ -5097,7 +4969,7 @@ const EnhancedPdfViewerImpl: React.FC<EnhancedPdfViewerProps> = ({
       }
       setScrollingState(false);
     };
-  }, [getRowPages, numPages, pageVirtualizer, setScrollingState, scrollDprDowngradeEnabled]);
+  }, [getRowPages, numPages, pageVirtualizer, setScrollingState, scrollDprDowngradeEnabled, pageJump]);
 
   // 缩略图宽度与 DPR 从设置读取
   const thumbnailWidth = pdfSettings.thumbnailWidth;
