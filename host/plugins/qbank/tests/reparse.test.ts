@@ -5,7 +5,7 @@ import { createTestHost } from '../../../kernel/testing.ts';
 import { createMigratedStorage } from './support/storage.ts';
 import { createPaths } from '../../../platform/paths/index.ts';
 import qbank from '../index.ts';
-import { vfsTestPorts, vfsTestServices } from './support/vfs-ports.ts';
+import { vfsTestAssetRepos, vfsTestPorts, vfsTestServices } from './support/vfs-ports.ts';
 import * as authoring from '../src/authoring-service.ts';
 import { listDraftSummaries, readDraft } from '../repository/authoring.ts';
 import type {
@@ -120,7 +120,7 @@ async function fixture() {
   }
 
   return {
-    host, db, snapshot, pending, decision, seedJob: firstJob,
+    host, db, snapshot, pending, decision, seedJob: firstJob, blobsDir: path.join(storage.locations.activeDir, 'vfs_blobs'),
     async report(job: string | null): Promise<ReparseReport> {
       return host.invoke('qbank_reparse_report', job === null
         ? { examId: 'exam_1' } : { examId: 'exam_1', jobId: job }) as Promise<ReparseReport>;
@@ -141,6 +141,16 @@ async function fixture() {
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
+function image(f: Fixture, red: number) {
+  const repos = vfsTestAssetRepos();
+  const bytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  bytes[13] = red;
+  const { hash } = repos.blobs.storeBlob(f.db, f.blobsDir, bytes, 'image/gif', 'gif');
+  const name = 'scan-' + red + '.gif';
+  const { id } = repos.files.createFile(f.db, hash, name, bytes.length, 'image', 'image/gif', hash, null);
+  return { id, name, mime: 'image/gif', hash };
+}
+
 async function rejection(promise: Promise<unknown>): Promise<{ message: string }> {
   try {
     await promise;
@@ -151,6 +161,183 @@ async function rejection(promise: Promise<unknown>): Promise<{ message: string }
 }
 
 describe('qbank_legacy_reconcile.rs reparse', () => {
+  it.each(['answer', 'material', 'removed answer'])('checks %s pages even when the text and crops match', async change => {
+    const f = await fixture();
+    try {
+      const env = { db: f.db, ...vfsTestPorts(f.db) };
+      const grouped = change === 'material';
+      const ref = (page: number) => ({ ...questionRef(), page });
+      const question = draft('q2', {
+        group_id: grouped ? 'g1' : null, answer: '42', answer_source_refs: [ref(4)],
+      });
+      const doc = documentWith([question], grouped);
+      if (grouped) {
+        doc.groups[0]!.material_ids = ['m'];
+        doc.materials.push({ local_id: 'm', content: 'Shared', images: [], figures: [], source_refs: [ref(2)] });
+      }
+      const pages = [1, 2, 3, 4].map(page => ({
+        source_id: 'src1', page, blob_hash: `source-blob-${page}`, width: 1000, height: 1400,
+      }));
+      const meta = { ...metadata(), pages, sources: [{ source_id: 'src1', blob_hash: 'source-blob-1', pages: [] }] };
+      const save = () => authoring.saveDraft(env, 'exam_1', doc, meta);
+      const original = authoring.commitDraft(env, save(), ['q2'], 1);
+      // A new extraction can assign a different temporary name to the same source.
+      meta.sources[0]!.source_id = 'scan';
+      for (const page of pages) page.source_id = 'scan';
+      const scan = (page: number) => ({ source_id: 'scan', page, bbox: null });
+      question.source_refs = [scan(1)];
+      question.answer_source_refs = [scan(4)];
+      if (grouped) doc.materials[0]!.source_refs = [scan(2)];
+      expect(authoring.commitDraft(env, save(), ['q2'], 1).question_ids).toEqual(original.question_ids);
+      expect((await f.report(save())).changed_count).toBe(0);
+
+      if (grouped) doc.materials[0]!.source_refs = [scan(3)];
+      else question.answer_source_refs = change === 'removed answer' ? [] : [scan(2)];
+      const job = save();
+      expect(() => authoring.commitDraft(env, job, ['q2'], 1)).toThrow('CONFLICT');
+      const item = (await f.report(job)).items[0]!;
+      expect(item).toMatchObject({ status: 'changed', allowed_actions: ['keep_existing'] });
+      expect(item.changes.map(c => c.field)).toEqual([grouped ? 'materials' : 'answer_source_refs']);
+
+      question.content = 'Revised text';
+      const edited = save();
+      const report = await f.report(edited);
+      expect(report.items[0]!.allowed_actions).toEqual(['keep_existing']);
+      const before = f.snapshot();
+      await expect(f.resolve(edited, [f.decision(report, 'q2', 'replace_existing')], report.report_version))
+        .rejects.toThrow('不允许操作');
+      expect(f.snapshot()).toEqual(before);
+      expect((await f.resolve(edited, [], report.report_version)).kept_local_ids).toEqual(['q2']);
+    } finally { await f.dispose(); }
+  });
+
+  it('reports the changed crop on its source question without offering a new overwrite', async () => {
+    const f = await fixture();
+    try {
+      const env = { db: f.db, ...vfsTestPorts(f.db) };
+      const doc = documentWith([draft('q1'), draft('q2')]);
+      const save = () => authoring.saveDraft(env, 'exam_1', doc, metadata());
+      const scan = image(f, 0);
+      doc.questions[1]!.images = [scan];
+      authoring.commitDraft(env, save(), ['q2'], 1);
+      doc.questions[1]!.images = [{ ...scan, id: 'another-id', name: 'scan.gif', role: ' question ' }];
+      expect((await f.report(save())).changed_count).toBe(0);
+
+      const revised = image(f, 255);
+      doc.questions[1]!.images = [revised];
+      const job = save();
+      expect(() => authoring.commitDraft(env, job, ['q1', 'q2'], 1)).toThrow('CONFLICT');
+      const report = await f.report(job);
+      expect(report.changed_count).toBe(1);
+      expect(report.items[0]).toMatchObject({ local_id: 'q1', status: 'unchanged', changes: [] });
+      expect(report.items[1]).toMatchObject({
+        local_id: 'q2', status: 'changed', allowed_actions: ['keep_existing'],
+        changes: [{ field: 'images', before: [{ hash: scan.hash }], after: [{ hash: revised.hash }] }],
+      });
+      const before = f.snapshot();
+      await expect(f.resolve(job, [f.decision(report, 'q2', 'replace_existing')], report.report_version))
+        .rejects.toThrow('不允许操作');
+      expect(f.snapshot()).toEqual(before);
+      expect(authoring.commitDraft(env, job, ['q1'], 1).imported_count).toBe(0);
+    } finally { await f.dispose(); }
+  });
+
+  it.each(['content', 'answer'])('blocks replacing the last crop on a mixed %s edit but permits a new copy', async field => {
+    const f = await fixture();
+    try {
+      const env = { db: f.db, ...vfsTestPorts(f.db) };
+      const scan = image(f, 0);
+      const doc = documentWith([draft('q2', { images: [scan] })]);
+      const save = () => authoring.saveDraft(env, 'exam_1', doc, metadata());
+      const id = authoring.commitDraft(env, save(), ['q2'], 1).question_ids[0]!;
+      if (field === 'content') {
+        f.db.run("UPDATE questions SET content = 'Hand edit' WHERE id = ?1", [id]);
+      } else {
+        doc.questions[0]!.answer = 'New answer';
+      }
+      doc.questions[0]!.images = [];
+      const job = save();
+      const report = await f.report(job);
+      const item = report.items[0]!;
+      expect(item.changes.map(change => change.field)).toEqual([field, 'images']);
+      expect(item.allowed_actions).toEqual(['keep_existing', 'import_as_new']);
+      expect(item.reason).toContain('清空');
+      const original = () => f.db.get('SELECT content, answer, images_json FROM questions WHERE id = ?1', [id]);
+      const before = original();
+      await expect(f.resolve(job, [f.decision(report, 'q2', 'replace_existing')], report.report_version))
+        .rejects.toThrow('不允许操作');
+      expect(original()).toEqual(before);
+      const result = await f.resolve(job, [f.decision(report, 'q2', 'import_as_new')], report.report_version);
+      expect(original()).toEqual(before);
+      expect(result.replaced_question_ids).toEqual([]);
+      expect(result.imported_question_ids).toHaveLength(1);
+      const copy = env.questions!.getQuestion(f.db, result.imported_question_ids[0]!)!;
+      expect(copy.id).not.toBe(id);
+      expect(copy.images).toEqual([]);
+      expect(copy.content).toBe(doc.questions[0]!.content);
+      expect(copy.answer).toBe(doc.questions[0]!.answer);
+    } finally { await f.dispose(); }
+  });
+
+  it('reports shared material changes for each affected question and rejects stale decisions', async () => {
+    const f = await fixture();
+    try {
+      const env = { db: f.db, ...vfsTestPorts(f.db) };
+      const doc = documentWith([draft('q1'), draft('q2', { group_id: 'reading' }),
+        draft('q3', { original_label: '3', group_id: 'reading' })]);
+      const scan = image(f, 0);
+      doc.materials = [{ local_id: 'passage', content: 'Passage', source_refs: [], figures: [], images: [scan] },
+        { local_id: 'table', content: 'Table', source_refs: [], figures: [], images: [] }];
+      doc.groups = [{ local_id: 'reading', label: 'Reading', material_ids: ['passage', 'table'], question_ids: ['q2', 'q3'] }];
+      const save = (copy: QuestionDocument) => authoring.saveDraft(env, 'exam_1', copy, metadata());
+      const original = authoring.commitDraft(env, save(doc), ['q2', 'q3'], 1);
+      doc.materials[0]!.local_id = 'reassigned';
+      doc.groups[0]!.material_ids[0] = 'reassigned';
+      doc.materials[0]!.images = [{ ...scan, role: 'material' }];
+      expect((await f.report(save(doc))).changed_count).toBe(0);
+
+      const edits: Array<(copy: QuestionDocument) => void> = [
+        copy => { copy.materials[0]!.content = 'Revised passage'; },
+        copy => { copy.materials[0]!.images = []; },
+        copy => { copy.groups[0]!.material_ids.reverse(); },
+      ];
+      for (const edit of edits) {
+        const copy = structuredClone(doc);
+        edit(copy);
+        const job = save(copy);
+        expect(() => authoring.commitDraft(env, job, ['q1', 'q2', 'q3'], 1)).toThrow('CONFLICT');
+        const report = await f.report(job);
+        expect(report.changed_count).toBe(2);
+        expect(report.items[0]!.status).toBe('unchanged');
+        for (const item of report.items.slice(1)) {
+          expect(item).toMatchObject({ status: 'changed', allowed_actions: ['keep_existing'] });
+          expect(item.reason).toContain('reading');
+          expect(item.reason).toContain('共享材料');
+        }
+        expect(report.items[1]!.changes.map(change => change.field)).toEqual(['materials']);
+        expect(report.items[2]!.reason).toContain('q2');
+        expect(report.items[2]!.changes).toEqual([]);
+      }
+
+      doc.materials[0]!.content = 'Edited in draft';
+      doc.questions[1]!.answer = 'Edited answer';
+      const job = save(doc);
+      const stale = await f.report(job);
+      authoring.updateMaterial(env, original.material_ids[0]!, 'Edited in library', 1);
+      const fresh = await f.report(job);
+      expect(fresh.report_version).not.toBe(stale.report_version);
+      expect(fresh.items[1]!.changes.map(change => change.field)).toEqual(['answer', 'materials']);
+      const before = f.snapshot();
+      await expect(f.resolve(job, [], stale.report_version)).rejects.toThrow('报告已变化');
+      await expect(f.resolve(job, [f.decision(fresh, 'q2', 'replace_existing')], fresh.report_version))
+        .rejects.toThrow('不允许操作');
+      expect(f.snapshot()).toEqual(before);
+      const kept = await f.resolve(job, [], fresh.report_version);
+      expect(kept.kept_local_ids).toEqual(['q1', 'q2', 'q3']);
+      expect(await f.resolve(job, [], fresh.report_version)).toEqual(kept);
+    } finally { await f.dispose(); }
+  });
+
   it('reparse_late_import_failure_rolls_back_earlier_replacement', async () => {
     const f = await fixture();
     try {

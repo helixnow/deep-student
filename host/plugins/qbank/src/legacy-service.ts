@@ -15,7 +15,7 @@ import { invalidateExamContentIndex, refreshCanonicalPreview } from '../reposito
 import {
   LegacyConflict, LegacyNotFound, LegacyValidation, auditLegacyCards, bindMigratedCard, hashValue,
   idempotentReceipt, legacySnapshot, mergePreviewUnion, previewCardToDraft, previewPages, rawPreview,
-  savePreview, applyReparseImportMarker, decisionsEqual, draftSourceSlot, examImportState,
+  savePreview, applyReparseImportMarker, decisionsEqual, examImportState,
   imageExists, liveExamExists, loadCanonicalRow, normalizeReparseDecisions, reparseReport, reparseResolveRow,
   replaceCanonicalRow, supportsStandaloneImport, writeExamImportStateText,
   type AuditCard, type MigrationAudit, type MigrationReceipt, type ReparseDecision,
@@ -233,7 +233,7 @@ function importStateJobId(importState: string): JsonValue | undefined {
 }
 
 export function reparse(host: LegacyHost, examId: string, jobId: string | null): ReparseReport {
-  return invoke(() => reparseReport(host.db, examId, jobId));
+  return invoke(() => reparseReport(host.db, examId, jobId, requireQuestions(host)));
 }
 
 export function resolveReparse(host: LegacyHost, examId: string, jobId: string,
@@ -262,7 +262,7 @@ export function resolveReparse(host: LegacyHost, examId: string, jobId: string,
     if (!['ready', 'needs_review', 'partial', 'committed'].includes(draft.status)) {
       throw new LegacyConflict('该草稿已取消或不可复核，请重新载入');
     }
-    const report = reparseReport(tx, examId, jobId);
+    const report = reparseReport(tx, examId, jobId, requireQuestions(host));
     if (report.report_version !== expectedReportVersion) {
       throw new LegacyConflict('重解析报告已变化，请重新载入后再确认操作（未修改任何内容）');
     }

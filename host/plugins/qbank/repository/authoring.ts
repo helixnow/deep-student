@@ -237,6 +237,48 @@ function sourceSlot(question: DraftQuestion, sources: Map<string, string>): stri
   return sha256(JSON.stringify([sourceIds, question.section_path, question.original_label]));
 }
 
+// Re-extraction can assign new local IDs and filenames to the same ordered evidence.
+export function draftEvidenceDiff(document: QuestionDocument, sources: ReadonlyMap<string, string>) {
+  const groups = new Map(document.groups.map(group => [group.local_id, group.material_ids]));
+  const materials = new Map(document.materials.map(material => [material.local_id, material]));
+  const images = (list: readonly QuestionImage[], role: 'question' | 'material') =>
+    list.map(image => ({ hash: image.hash, role: image.role?.trim() || role }));
+  // Several crops may refer to one page. Compare the pages in reading order,
+  // independently of crop coordinates and temporary source names.
+  const pages = (refs: SourceRef[], mapping?: ReadonlyMap<string, string>) => {
+    const unique = new Map<string, { source_id: string | null; page: number | null }>();
+    for (const ref of refs) {
+      const source_id = mapping ? mapping.get(ref.source_id) ?? null : ref.source_id;
+      const page = { source_id, page: ref.page };
+      unique.set(JSON.stringify(page), page);
+    }
+    return [...unique.values()];
+  };
+  const material = (value: Pick<DraftMaterial, 'content' | 'images' | 'source_refs'>,
+    mapping?: ReadonlyMap<string, string>) => ({
+    content: value.content, images: images(value.images, 'material'), pages: pages(value.source_refs, mapping),
+  });
+
+  return (question: DraftQuestion, stored: {
+    images: QuestionImage[]; materials: QuestionMaterial[]; answer_source_refs: SourceRef[];
+  }) => {
+    const changes: { field: 'images' | 'materials' | 'answer_source_refs'; before: JsonValue; after: JsonValue }[] = [];
+    const oldAnswers = pages(stored.answer_source_refs);
+    const newAnswers = pages(question.answer_source_refs, sources);
+    if (!jsonEqual(oldAnswers, newAnswers)) {
+      changes.push({ field: 'answer_source_refs', before: oldAnswers, after: newAnswers });
+    }
+    const before = images(stored.images, 'question');
+    const after = images(question.images, 'question');
+    if (!jsonEqual(before, after)) changes.push({ field: 'images', before, after });
+    const ids = question.group_id === null ? [] : groups.get(question.group_id)!;
+    const previous = stored.materials.map(value => material(value));
+    const next = ids.map(id => material(materials.get(id)!, sources));
+    if (!jsonEqual(previous, next)) changes.push({ field: 'materials', before: previous, after: next });
+    return changes;
+  };
+}
+
 function verifyImages(db: SqlExecutor, images: QuestionImage[]): void {
   for (const image of images) {
     const valid = db.pluck<number>(`SELECT EXISTS(SELECT 1 FROM files f JOIN blobs b ON b.hash = f.blob_hash
@@ -303,13 +345,24 @@ export function commitDraftRows(db: SqlExecutor, draft: AuthoringDraft, selected
   const sources = commitSources(db, draft, stamp);
   const selected = new Set(selectedLocalIds);
   const selectedQuestions = draft.document.questions.filter(question => selected.has(question.local_id));
+  const slots = new Map<string, string>();
+  if (draft.document.mode === 'extract') {
+    for (const question of selectedQuestions) {
+      const key = sourceSlot(question, sources);
+      if (key !== null) slots.set(question.local_id, key);
+    }
+  }
+  const matches = slots.size === 0 ? [] : db.all<{
+    id: string; source_key: string; deleted_at: string | null; provenance_json: string | null;
+  }>(`SELECT id, source_key, deleted_at, provenance_json FROM questions
+      WHERE exam_id = ?1 AND source_key IN (SELECT value FROM json_each(?2))`,
+  [draft.exam_id, JSON.stringify([...slots.values()])]);
+  const bySlot = new Map(matches.map(row => [row.source_key, row]));
   const existing = new Map<string, string>();
   for (const question of selectedQuestions) {
-    const key = draft.document.mode === 'extract' ? sourceSlot(question, sources) : null;
-    if (key === null) continue;
-    const row = db.get<{ id: string; deleted_at: string | null; provenance_json: string | null }>(
-      'SELECT id, deleted_at, provenance_json FROM questions WHERE exam_id = ?1 AND source_key = ?2',
-      [draft.exam_id, key]);
+    const key = slots.get(question.local_id);
+    if (key === undefined) continue;
+    const row = bySlot.get(key);
     if (row === undefined) continue;
     if (row.deleted_at !== null) conflict('该来源题目曾被删除，请明确恢复而非重复导入');
     // qbank_authoring_service.rs:392: unparsable provenance reads as Null (`.ok()`), not an error.
@@ -325,8 +378,17 @@ export function commitDraftRows(db: SqlExecutor, draft: AuthoringDraft, selected
   if (existing.size > 0 && existing.size !== selectedQuestions.length) {
     conflict('同源范围同时含已有与新拆分题目，请先复核，未自动混合导入');
   }
+  const questions = requireQuestions(ports ?? {});
   if (existing.size === selectedQuestions.length) {
     receipt.question_ids = selectedQuestions.map(question => existing.get(question.local_id)!);
+    const stored = new Map(questions.getQuestionsByIds(db, receipt.question_ids).map(row => [row.id, row]));
+    const diffEvidence = draftEvidenceDiff(draft.document, sources);
+    for (const question of selectedQuestions) {
+      const row = stored.get(existing.get(question.local_id)!);
+      if (!row || diffEvidence(question, row).length > 0) {
+        conflict('同源重新解析配图、共享材料或答案来源变化，请复核，未覆盖已有题目');
+      }
+    }
     return receipt;
   }
 
@@ -366,7 +428,6 @@ export function commitDraftRows(db: SqlExecutor, draft: AuthoringDraft, selected
     receipt.group_ids.push(groupId);
   }
 
-  const questions = requireQuestions(ports ?? {});
   const newQuestionIds = new Map<string, string>();
   const deferredParents: { questionId: string; parentLocalId: string }[] = [];
   for (const question of selectedQuestions) {
@@ -405,7 +466,7 @@ export function commitDraftRows(db: SqlExecutor, draft: AuthoringDraft, selected
     const groupId = question.group_id === null ? null : groupIds.get(question.group_id) ?? null;
     const group = draft.document.groups.find(item => item.local_id === question.group_id);
     const groupPositionValue = group === undefined ? null : Math.max(0, group.question_ids.indexOf(question.local_id));
-    const slot = draft.document.mode === 'extract' ? sourceSlot(question, sources) : null;
+    const slot = slots.get(question.local_id) ?? null;
     const provenance = { source_refs: refs, answer_source_refs: answerRefs,
       section_path: question.section_path, original_label: question.original_label,
       imported_content: question.content };
