@@ -4,7 +4,7 @@
  * 每个可选目标（包括「根目录」及所有可移动文件夹）均为可交互 `<button>`，
  * 带有 `aria-selected`、高亮状态与当前目标提示，避免非交互节点导致键盘或辅助技术无法选中。
  */
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Folder,
@@ -17,9 +17,8 @@ import {
 import { DsDialog, DsDialogHeader, DsDialogTitle, DsDialogFooter } from '@/components/ui/DsDialog';
 import { cn } from '@/lib/utils';
 import { DsButton } from '@/components/ui/DsButton';
-import { folderApi } from '@/dstu';
 import type { FolderTreeNode } from '@/dstu/types/folder';
-import { isErr } from '@/shared/result';
+import { useFolderPicker } from '../hooks/useFolderPicker';
 import { CustomScrollArea } from '@/components/custom-scroll-area';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
 import { readCssDurationMs, useMotionPresence } from '@/hooks/useMotionPresence';
@@ -38,12 +37,6 @@ export interface FinderMoveFolderDialogProps {
   confirmLabel?: string;
 }
 
-function withoutReservedFolders(nodes: FolderTreeNode[]): FolderTreeNode[] {
-  return nodes
-    .filter((node) => !isInternalMemoryVfsName(node.folder.title))
-    .map((node) => ({ ...node, children: withoutReservedFolders(node.children ?? []) }));
-}
-
 function collectFolderTitles(
   nodes: FolderTreeNode[],
   map: Map<string, string>,
@@ -51,15 +44,6 @@ function collectFolderTitles(
   for (const node of nodes) {
     map.set(node.folder.id, node.folder.title);
     if (node.children?.length) collectFolderTitles(node.children, map);
-  }
-}
-
-function collectExpandableIds(nodes: FolderTreeNode[], out: Set<string>): void {
-  for (const node of nodes) {
-    if (node.children?.length) {
-      out.add(node.folder.id);
-      collectExpandableIds(node.children, out);
-    }
   }
 }
 
@@ -178,14 +162,9 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
   confirmLabel,
 }) => {
   const { t } = useTranslation(['learningHub', 'common', 'dstu']);
-  const tRef = useRef(t);
-  tRef.current = t;
-  const [tree, setTree] = useState<FolderTreeNode[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const loadSequence = useRef(0);
-  const [error, setError] = useState<string | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+  const {
+    tree, isLoading, error, retry, selectedId, setSelectedId, expandedIds, handleToggleExpand,
+  } = useFolderPicker(open, isInternalMemoryVfsName, 'all');
 
   const excludeSet = useMemo(() => new Set(excludeFolderIds), [excludeFolderIds]);
   const rootLabel = t('learningHub:folder.root');
@@ -200,37 +179,6 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
     ? rootLabel
     : (folderTitleMap.get(selectedId) ?? rootLabel);
 
-  const loadFolderTree = useCallback(async () => {
-    const sequence = ++loadSequence.current;
-    setIsLoading(true);
-    setError(null);
-    setSelectedId(null);
-    try {
-      const result = await folderApi.getFolderTree();
-      if (sequence !== loadSequence.current) return;
-      if (isErr(result)) {
-        setError(result.error.message || tRef.current('learningHub:finder.folderPicker.loadFailed'));
-        return;
-      }
-      const cleaned = withoutReservedFolders(result.value);
-      setTree(cleaned);
-      const initialExpanded = new Set<string>();
-      collectExpandableIds(cleaned, initialExpanded);
-      setExpandedIds(initialExpanded);
-    } catch (err) {
-      if (sequence !== loadSequence.current) return;
-      setError(err instanceof Error && err.message ? err.message : tRef.current('learningHub:finder.folderPicker.loadFailed'));
-    } finally {
-      if (sequence === loadSequence.current) setIsLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    void loadFolderTree();
-    return () => { loadSequence.current += 1; };
-  }, [open, loadFolderTree]);
-
   useEffect(() => {
     if (!open || !inline) return;
     return registerBackHandler(() => {
@@ -238,15 +186,6 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
       return true;
     }, BACK_PRIORITY.overlay);
   }, [open, inline, onOpenChange]);
-
-  const handleToggleExpand = useCallback((id: string) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
 
   const canConfirm = open && !isLoading && !error && (selectedId === null || folderTitleMap.has(selectedId));
   const handleConfirm = () => {
@@ -272,8 +211,8 @@ export const FinderMoveFolderDialog: React.FC<FinderMoveFolderDialogProps> = ({
     </div>
   ) : error ? (
     <div className="flex flex-col items-center justify-center gap-2 h-32 px-5 text-sm text-destructive">
-      <span role="alert">{error}</span>
-      <DsButton size="sm" onClick={() => void loadFolderTree()}>{t('common:retry')}</DsButton>
+      <span role="alert">{error.message || t('learningHub:finder.folderPicker.loadFailed')}</span>
+      <DsButton size="sm" onClick={retry}>{t('common:retry')}</DsButton>
     </div>
   ) : (
     <div
