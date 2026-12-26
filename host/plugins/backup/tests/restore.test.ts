@@ -128,6 +128,7 @@ function makeDataSpace(appData: string, publication: CryptoPublication): DataSpa
   const manager = new DataSpaceManager(appData, publication);
   mkdirSync(manager.slotDir('slotA'), { recursive: true });
   mkdirSync(manager.slotDir('slotB'), { recursive: true });
+  manager.writeState({ active: 'slotA', pending: null });
   writeFileSync(join(manager.slotDir('slotA'), 'active.db'), 'old-slot');
   writeFileSync(join(manager.slotDir('slotB'), 'candidate.db'), 'new-slot');
   return manager;

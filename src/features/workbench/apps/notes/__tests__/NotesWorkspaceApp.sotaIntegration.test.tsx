@@ -413,7 +413,7 @@ describe('NotesWorkspaceApp Wave-2 SOTA Integration', () => {
     triggerResize(1360);
 
     await screen.findByTestId('note-editor-note_1');
-    expect(panelMountCounts.note_1).toBe(1);
+    await waitFor(() => expect(panelMountCounts.note_1).toBe(1));
 
     const courseBaseBtn = screen.getByTestId('notes-open-course-base-btn');
     fireEvent.click(courseBaseBtn);

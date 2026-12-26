@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { describe, expect, it } from 'vitest';
+import { withTimeout } from '../../../platform/concurrency/index.ts';
 import { makeConfig } from './support.ts';
 import { OpenAIAdapter } from '../../llm-providers/api.ts';
 import {
@@ -58,12 +59,11 @@ describe('exam_engine.rs', () => {
       return 'codex-result';
     })());
 
-    const result = await Promise.race([
+    const result = await withTimeout(
       nextOcrResult(closedChannel, localRequests),
-      new Promise<never>((_resolve, reject) => {
-        setTimeout(() => reject(new Error('local request should not be starved by the closed channel')), 1_000);
-      }),
-    ]);
+      1_000,
+      () => new Error('local request should not be starved by the closed channel'),
+    );
 
     expect(result).not.toBeNull();
     expect(result).toEqual([7, { ok: true, value: 'codex-result' }]);

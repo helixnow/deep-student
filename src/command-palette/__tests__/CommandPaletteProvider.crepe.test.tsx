@@ -10,6 +10,10 @@ import { shortcutManager } from '../registry/shortcutManager';
 setupMilkdownTimers();
 
 it('routes blank editor Mod-K through the menu only when the default binding is available', async () => {
+  const originalGetClientRects = Range.prototype.getClientRects;
+  if (!originalGetClientRects) {
+    Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+  }
   const ready = vi.fn();
   const menu = vi.fn();
   const recording = vi.spyOn(shortcutManager, 'isRecording').mockReturnValue(false);
@@ -48,5 +52,6 @@ it('routes blank editor Mod-K through the menu only when the default binding is 
     view.unmount();
     recording.mockRestore();
     customized.mockRestore();
+    Range.prototype.getClientRects = originalGetClientRects;
   }
 });

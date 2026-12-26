@@ -6,6 +6,7 @@ import { EditorView as ProseView } from '@milkdown/prose/view';
 import { history, undo, undoDepth } from '@milkdown/prose/history';
 import type { CrepeEditorApi } from '../types';
 import { bullet, doc, item, p, schema, textPos, wrap } from './blockCommandFixtures';
+import { waitForBlockMenuHost } from './blockMenuHost';
 import { BlockRangeSelection } from '../plugins/blockSelection/range';
 import { resolveBlockHandleTarget, resolveBlockSelection } from '../blockTarget';
 import { CREPE_OPEN_BLOCK_MENU_EVENT } from '../plugins/blockSelection/events';
@@ -98,8 +99,7 @@ async function mountHost() {
   const ref = createRef<CrepeEditorApi>();
   const ready = vi.fn();
   const host = render(<CrepeEditor ref={ref} noteId="note-a" onReady={ready} />);
-  await waitFor(() => expect(ready).toHaveBeenCalledTimes(1));
-  const { view, handle } = instances.at(-1)!;
+  const { view, handle } = await waitForBlockMenuHost(instances, ready, 1);
   const dispatch = vi.spyOn(view, 'dispatch');
   const openSelection = () => act(() => ref.current!.openBlockMenuAtSelection!());
   const openHandle = (keyboard = false) => {
@@ -368,8 +368,7 @@ describe('CrepeEditor desktop block menu host wiring', () => {
     rerender(<CrepeEditor ref={ref} noteId="note-b" onReady={ready} />);
     expect(menu()).toBeNull();
     expect(highlights()).toHaveLength(0);
-    await waitFor(() => expect(ready).toHaveBeenCalledTimes(2));
-    const current = instances.at(-1)!.view;
+    const { view: current } = await waitForBlockMenuHost(instances, ready, 2);
     expect(current).not.toBe(view);
     fireEvent.click(oldButton);
     expect(current.state.doc).toBe(original);
