@@ -4,6 +4,11 @@ import type { IpcPayload, MainToRenderer } from '../../../electron/shell/bridge-
 import type { MobileHttpFetchRequest } from '../../src/shell/http.ts';
 import { MobileShell } from '../../src/shell/mobile-shell.ts';
 import {
+  opfsExists,
+  opfsOpenFileHandle,
+  opfsReadFile,
+  opfsRename,
+  opfsWriteFile,
   readBlobBytes,
   type OpfsDirectoryHandle,
   type OpfsFileHandle,
@@ -287,6 +292,79 @@ describe('MobileShell Tauri plugin bridges (never forwarded to Host ACL)', () =>
     } finally {
       harness.cleanup();
     }
+  });
+
+  it('appends a file selected in a same-origin iframe without dropping its bytes', async () => {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    try {
+      const picker = frame.contentWindow as Window & typeof globalThis;
+      const selected = new picker.File(['more'], 'data.txt');
+      expect(selected).not.toBeInstanceOf(Blob);
+      const root = new MemoryDirectoryHandle('');
+      const getRoot = async () => root;
+      const path = '/deep-student/report.txt';
+      await opfsWriteFile(path, new Blob(['old']), { getRoot });
+      await opfsWriteFile(path, selected, { getRoot, append: true });
+      const bytes = await readBlobBytes(await opfsReadFile(path, { getRoot }));
+      expect(new TextDecoder().decode(bytes)).toBe('oldmore');
+    } finally {
+      frame.remove();
+    }
+  });
+
+  it.each([false, true])('keeps the write failure through the bridge and permits retry (append: %s)', async append => {
+    const harness = createHarness();
+    try {
+      const path = '/deep-student/report.txt';
+      const write = (value: string) => harness.invoke('plugin:fs|write_file', new TextEncoder().encode(value), {
+        path, options: JSON.stringify({ append }),
+      });
+      const read = async () => new TextDecoder().decode((await harness.invoke('plugin:fs|read_file', { path })).body as Uint8Array);
+      await harness.invoke('plugin:fs|mkdir', { path: '/deep-student', options: { recursive: true } });
+      await write('old');
+      const quota = new DOMException('storage quota exceeded', 'QuotaExceededError');
+      const abort = vi.fn(async () => { throw new TypeError('already errored'); });
+      const close = vi.fn(async () => { throw new TypeError('cannot close an errored stream'); });
+      vi.spyOn(MemoryFileHandle.prototype, 'createWritable').mockResolvedValueOnce({
+        async write() { throw quota; }, close, abort,
+      });
+      expect(await write('failed')).toEqual({ ok: false, body: expect.stringContaining(quota.message) });
+      expect(abort).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      expect(await read()).toBe('old');
+      expect(await write('new')).toEqual({ ok: true, body: null });
+      expect(await read()).toBe(append ? 'oldnew' : 'new');
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('does not publish staged bytes on a failed rename or remove the source before close succeeds', async () => {
+    const root = new MemoryDirectoryHandle('');
+    const options = { getRoot: async () => root };
+    const from = '/deep-student/from.txt';
+    const to = '/deep-student/to.txt';
+    const read = async (path: string) => new TextDecoder().decode(await readBlobBytes(await opfsReadFile(path, options)));
+    await opfsWriteFile(from, new Blob(['source']), options);
+    await opfsWriteFile(to, new Blob(['original']), options);
+    const { handle } = await opfsOpenFileHandle(to, options);
+    const staged = await handle.createWritable();
+    const denied = new DOMException('access revoked', 'NotAllowedError');
+    const commitError = new Error('commit failed');
+    vi.spyOn(handle, 'createWritable')
+      .mockResolvedValueOnce({
+        async write(data) { await staged.write(data); throw denied; },
+        close: staged.close,
+      })
+      .mockResolvedValueOnce({ write: staged.write, async close() { throw commitError; } });
+    await expect(opfsRename(from, to, options)).rejects.toBe(denied);
+    expect(await read(to)).toBe('original');
+    await expect(opfsRename(from, to, options)).rejects.toBe(commitError);
+    expect(await read(from)).toBe('source');
+    expect(await read(to)).toBe('original');
+    await opfsRename(from, to, options);
+    expect(await read(to)).toBe('source');
+    expect(await opfsExists(from, options)).toBe(false);
   });
 
   it('handles plugin:http|* fetch lifecycle, JSON body forwarding, data URLs, and cancel', async () => {
