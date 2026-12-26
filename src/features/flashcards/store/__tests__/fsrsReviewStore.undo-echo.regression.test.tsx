@@ -43,6 +43,7 @@ vi.mock('react-i18next', () => ({
 
 import {
   formatInterval,
+  REVIEW_UNDO_LIMIT,
   stopFsrsDayRolloverTimer,
   useFsrsReviewStore,
   type ReviewCard,
@@ -262,6 +263,45 @@ describe('G16 fsrsReviewStore undo, self-echo race, and formatInterval regressio
     expect(next.lastSuspended).toBeNull();
     expect(next.sessionAgainCount).toBe(0);
     expect(next.sessionAgainCardIds).toEqual([]);
+  });
+
+  it('keeps a card in the retry list when its first Again has aged out of undo history', async () => {
+    const others = Array.from({ length: REVIEW_UNDO_LIMIT }, (_, i) => makeCard(`other-${i}`));
+    resetStore([makeCard('repeat'), ...others]);
+    useFsrsReviewStore.setState({ sessionMode: 'batch' });
+    invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === 'fsrs_rate') {
+        const again = args.rating === 1;
+        return {
+          logId: args.clientOpId,
+          dueMs: Date.now() + (again ? 60_000 : 86_400_000),
+          cardState: { state: again ? 1 : 2, lastReviewMs: Date.now() },
+        };
+      }
+      if (cmd === 'fsrs_undo_last_review') {
+        return { changed: true, undoneLogId: args.expectedLogId, state: { id: args.cardStateId } };
+      }
+      return null;
+    });
+
+    const get = useFsrsReviewStore.getState;
+    await get().rate(1);
+    for (const card of others) {
+      expect(get().queue[get().queueIndex].id).toBe(card.id);
+      get().flip();
+      await get().rate(3);
+    }
+    expect(get().reviewHistory.some(receipt => receipt.cardStateId === 'repeat')).toBe(false);
+    expect(get().queue[get().queueIndex].id).toBe('repeat');
+    get().flip();
+    await get().rate(1);
+    expect(get().sessionAgainCount).toBe(2);
+    expect(get().sessionAgainCardIds).toEqual(['repeat']);
+
+    expect(await get().undoLastReview()).toBe(true);
+    expect(get().sessionAgainCount).toBe(1);
+    expect(get().sessionRatingCounts[1]).toBe(1);
+    expect(get().sessionAgainCardIds).toEqual(['repeat']);
   });
 
   it('drops un-logged self-echo during ratingBusy while preserving genuine foreign-logId external rates', async () => {
