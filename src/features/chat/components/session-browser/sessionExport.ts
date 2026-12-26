@@ -65,7 +65,6 @@ async function readSnapshot(sessionId: string) {
   const blocks: BackendBlock[] = [];
   const messageIds = new Set<string>();
   const blockOwners = new Map<string, string>();
-  let paginated = false;
   do {
     const offset = messages.length;
     const page = await exportConversationSnapshotMessages(sessionId, offset, pageSize);
@@ -91,17 +90,18 @@ async function readSnapshot(sessionId: string) {
       if (message.blockIds.some(id => blockOwners.get(id) !== message.id)) throw incompleteExport();
     }
     if (page.nextOffset === null) break;
-    paginated = true;
   } while (messages.length < messageCount);
 
-  // Separate IPC reads do not share a transaction. Reject a revision change between pages.
-  if (paginated) {
-    const latest = await exportConversationSnapshotMeta(sessionId);
-    if (latest.session.id !== sessionId || latest.messageCount !== messageCount
-      || latest.session.updatedAt !== session.updatedAt) throw incompleteExport();
-  }
   const content = JSON.stringify({ format, version, exportedAt, appVersion, session, sessionState, messages, blocks });
   checkSnapshotSize(content);
+
+  // Even a single page is read separately from the metadata. Session state
+  // has its own revision and can change without updating the session row.
+  const latest = await exportConversationSnapshotMeta(sessionId);
+  if (latest.session.id !== sessionId || latest.messageCount !== messageCount
+    || latest.session.updatedAt !== session.updatedAt
+    || latest.sessionState?.sessionId !== sessionState?.sessionId
+    || latest.sessionState?.updatedAt !== sessionState?.updatedAt) throw incompleteExport();
   return { sessionId, format: 'snapshot' as const, content, messageCount };
 }
 
