@@ -103,7 +103,6 @@ interface OcrWorkerState {
   readonly counter: { completed: number };
   readonly allResults: Map<number, [PreparedPage, PdfOcrTextBlock[]]>;
   readonly failedPages: Array<[number, string]>;
-  readonly aborted: { value: boolean };
   /** null: upload worker (no `cached` key); true: backend worker includes `cached: boolean`. */
   readonly emitCachedFlag: true | null;
 }
@@ -226,7 +225,6 @@ function createWorkerState(
     counter: { completed: 0 },
     allResults: new Map<number, [PreparedPage, PdfOcrTextBlock[]]>(),
     failedPages: [],
-    aborted: { value: false },
   };
 }
 
@@ -373,10 +371,9 @@ export class PdfOcrService {
     const semaphore = new Semaphore(MAX_OCR_CONCURRENCY);
     const tasks = new OcrTaskSet();
     let processedCount = 0;
-    let cancelled = false;
 
     for (;;) {
-      if (await this.waitWhilePausedOrCancelled(tempId, cancelRx, pauseRx)) { cancelled = true; break; }
+      if (await this.waitWhilePausedOrCancelled(tempId, cancelRx, pauseRx)) break;
       if (processedCount === totalPages) {
         // Rust :1094-1097 discards these join results, unlike the final drain below.
         await tasks.drain();
@@ -390,25 +387,24 @@ export class PdfOcrService {
       if (processedCount === totalPages && tasks.size === 0) break;
     }
 
-    if (cancelled) state.aborted.value = true;
-    await tasks.drain(log, cancelled);
+    await tasks.drain(log, cancelRx.value);
 
     const successCount = state.allResults.size;
     this.emitProgress({
       type: 'Completed', session_id: tempId, total_pages: totalPages, success_count: successCount,
-      failed_count: state.failedPages.length, has_failures: state.failedPages.length > 0, cancelled,
+      failed_count: state.failedPages.length, has_failures: state.failedPages.length > 0, cancelled: cancelRx.value,
     });
     log.info(`[PDF-OCR] Worker finished: ${tempId} (Success: ${successCount})`);
   }
 
   /** Shared per-page task body of both workers (the cached-flag differs). */
   private async ocrTask(state: OcrWorkerState, page: PreparedPage, totalPages: number): Promise<void> {
-    const { sessionId, cacheDir, cancelRx, counter, allResults, failedPages, aborted } = state;
+    const { sessionId, cacheDir, cancelRx, counter, allResults, failedPages } = state;
     const pageIndex = page.page_index;
-    if (cancelRx.value || aborted.value) return;
+    if (cancelRx.value) return;
 
     const cached = await this.loadCachedBlocks(cacheDir, pageIndex);
-    if (aborted.value) return;
+    if (cancelRx.value) return;
     if (cached !== null) {
       counter.completed += 1;
       allResults.set(pageIndex, [page, cached]);
@@ -419,11 +415,11 @@ export class PdfOcrService {
     let attempt = 0;
     let backoff = INITIAL_BACKOFF_MS;
     for (;;) {
-      if (cancelRx.value || aborted.value) return;
-      let cards: ExamSegmentationCard[];
-      try { cards = await this.callOcrPage(page.image_rel_path, pageIndex); }
+      if (cancelRx.value) return;
+      let cards: ExamSegmentationCard[] | undefined;
+      try { cards = await cancelRx.untilTrue(this.callOcrPage(page.image_rel_path, pageIndex)); }
       catch (error) {
-        if (aborted.value) return;
+        if (cancelRx.value) return;
         const e = errorLike(error);
         const hint = rateLimitHint(e);
         if (hint !== null && attempt < MAX_RETRY_ATTEMPTS) {
@@ -435,7 +431,6 @@ export class PdfOcrService {
             max_attempts: MAX_RETRY_ATTEMPTS, backoff_ms: sleepTime, hint: label,
           });
           if (await this.sleepWithCancel(cancelRx, sleepTime)) return;
-          if (aborted.value) return;
           backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
           continue;
         }
@@ -443,14 +438,14 @@ export class PdfOcrService {
         this.emitError(sessionId, pageIndex, e.message);
         return;
       }
-      if (aborted.value) return;
+      if (cards === undefined || cancelRx.value) return;
       counter.completed += 1;
       const blocks: PdfOcrTextBlock[] = cards.map((c) => ({
         text: c.ocr_text ?? '',
         bbox: { x: c.bbox.x, y: c.bbox.y, width: c.bbox.width, height: c.bbox.height },
       }));
       await this.saveCachedBlocks(cacheDir, pageIndex, blocks);
-      if (aborted.value) return;
+      if (cancelRx.value) return;
       allResults.set(pageIndex, [page, blocks]);
       this.emitPageCompleted(state, page, totalPages, blocks, false);
       return;
@@ -506,11 +501,10 @@ export class PdfOcrService {
     const state = createWorkerState(sessionId, cacheDir, cancelRx, true);
     const semaphore = new Semaphore(MAX_OCR_CONCURRENCY);
     const tasks = new OcrTaskSet();
-    let cancelled = false;
     let startedSent = false;
 
     for (;;) {
-      if (await this.waitWhilePausedOrCancelled(sessionId, cancelRx, pauseRx)) { cancelled = true; break; }
+      if (await this.waitWhilePausedOrCancelled(sessionId, cancelRx, pauseRx)) break;
       // `tokio::time::timeout(100ms, render_rx.recv())`
       const received = await renderChannel.recvTimeout(RENDER_RECV_TIMEOUT_MS, (ms) => this.sleep(ms));
       if (received === 'timeout') continue;
@@ -531,8 +525,7 @@ export class PdfOcrService {
     const renderError = await renderTask;
     if (renderError !== null) log.error(`[PDF-OCR-Backend] 渲染失败: ${renderError}`);
 
-    if (cancelled) state.aborted.value = true;
-    await tasks.drain(log, cancelled);
+    await tasks.drain(log, cancelRx.value);
 
     const totalPages = totalPagesHolder.value;
     const successCount = state.allResults.size;
@@ -547,7 +540,7 @@ export class PdfOcrService {
       type: 'Completed', session_id: sessionId, total_pages: totalPages, success_count: successCount,
       failed_count: totalFailedCount, ocr_failed_count: ocrFailedCount, render_failed_count: renderFailedCount,
       render_failed_pages: renderFailed.map(([idx]) => idx),
-      has_failures: totalFailedCount > 0 || renderError !== null, cancelled,
+      has_failures: totalFailedCount > 0 || renderError !== null, cancelled: cancelRx.value,
     });
     log.info(`[PDF-OCR-Backend] Worker finished: ${sessionId} (Success: ${successCount}, OCR Failed: ${ocrFailedCount}, Render Failed: ${renderFailedCount})`);
   }
@@ -621,12 +614,8 @@ export class PdfOcrService {
 
   /** `sleep_with_cancel`: true when cancelled. */
   async sleepWithCancel(cancelRx: BoolWatch, waitMs: number): Promise<boolean> {
-    if (waitMs === 0) return cancelRx.value;
-    if (cancelRx.value) return true;
-    return Promise.race([
-      this.sleep(waitMs).then(() => false),
-      cancelRx.changed().then(() => cancelRx.value),
-    ]);
+    if (waitMs > 0 && !cancelRx.value) await cancelRx.untilTrue(this.sleep(waitMs));
+    return cancelRx.value;
   }
 
   async enforceCacheBudget(keepDirs: string[]): Promise<void> {

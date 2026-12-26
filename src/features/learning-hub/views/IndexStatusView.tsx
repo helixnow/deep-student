@@ -29,7 +29,7 @@ import IndexDiagnosticPanel from './IndexDiagnosticPanel';
  * - 两套 API 后端均已适配新表，可根据 UI 需求选择使用
  */
 
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { useIsMobile } from '@/hooks/useBreakpoint';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { registerBackHandler, BACK_PRIORITY } from '@/app/navigation/androidBackCoordinator';
@@ -323,8 +323,7 @@ export const IndexStatusView: React.FC = () => {
   const [reindexingIds, setReindexingIds] = useState<Set<string>>(new Set());
 
   // ========== 列表分页（每页 PAGE_SIZE 条，头部计数为全量） ==========
-  const [hasMore, setHasMore] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [nextPage, setNextPage] = useState<{ requestId: number; offset: number; loading?: boolean } | null>(null);
 
   // ========== 内联确认条 ==========
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
@@ -390,17 +389,18 @@ export const IndexStatusView: React.FC = () => {
   }, []);
 
   // ========== 加载数据 ==========
-  // 使用 ref 跟踪请求版本，避免竞态条件
   const requestIdRef = useRef(0);
+  const filters = useMemo(() => ({
+    stateFilter: selectedState === 'all' ? undefined : selectedState,
+    resourceType: selectedType === 'all' ? undefined : selectedType,
+    limit: PAGE_SIZE,
+  }), [selectedState, selectedType]);
 
-  const loadData = useCallback(async () => {
+  const loadFirstPage = useCallback(async () => {
     const currentRequestId = ++requestIdRef.current;
-    debugLog.log('[IndexStatusView] loadData 开始', {
-      requestId: currentRequestId,
-      selectedState,
-      selectedType,
-    });
+    debugLog.log('[IndexStatusView] loadData 开始', { requestId: currentRequestId, ...filters });
     setIsLoading(true);
+    setNextPage(null);
     setError(null);
 
     try {
@@ -409,11 +409,7 @@ export const IndexStatusView: React.FC = () => {
       // disabled 资源的重置现在需要用户通过"重置状态"按钮显式操作
 
       const [data, dims] = await Promise.all([
-        getAllIndexStatus({
-          stateFilter: selectedState === 'all' ? undefined : selectedState,
-          resourceType: selectedType === 'all' ? undefined : selectedType,
-          limit: PAGE_SIZE,
-        }),
+        getAllIndexStatus(filters),
         listDimensions(),
       ]);
       
@@ -436,7 +432,9 @@ export const IndexStatusView: React.FC = () => {
       setSummary(data);
       setDimensions(dims);
       // 满页说明后端可能还有更多条目（头部统计为全量，列表为分页）
-      setHasMore(data.resources.length >= PAGE_SIZE);
+      if (data.resources.length >= PAGE_SIZE) {
+        setNextPage({ requestId: currentRequestId, offset: data.resources.length });
+      }
     } catch (err: unknown) {
       // 检查是否是最新请求
       if (currentRequestId !== requestIdRef.current) {
@@ -456,22 +454,26 @@ export const IndexStatusView: React.FC = () => {
         setIsLoading(false);
       }
     }
-  }, [selectedState, selectedType, t]);
+  }, [filters, t]);
 
-  useEffect(() => {
-    loadData();
-    // 组件卸载时增加请求 ID，使进行中的请求被忽略
+  // 事件回调和重新索引等异步动作完成时只刷新当前筛选。
+  const mountedRef = useRef(true);
+  const loadDataRef = useRef(loadFirstPage);
+  const loadData = useCallback(() => {
+    if (mountedRef.current) return loadDataRef.current();
+  }, []);
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    loadDataRef.current = loadFirstPage;
+    // 头部是全量统计，筛选切换时仅撤下旧列表及其分页入口。
+    setSummary(prev => prev && { ...prev, resources: [] });
+    void loadFirstPage();
     return () => {
+      mountedRef.current = false;
       requestIdRef.current++;
     };
-  }, [loadData]);
-
-  // ★ 2026-02 修复：组件卸载保护 ref，防止 setTimeout 在卸载后触发 setState
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
+  }, [loadFirstPage]);
 
   // ★ 修复：事件监听器中读取最新 summary，避免闭包捕获过期数据导致资源名解析失败
   const summaryRef = useRef<IndexStatusSummary | null>(null);
@@ -479,14 +481,7 @@ export const IndexStatusView: React.FC = () => {
     summaryRef.current = summary;
   }, [summary]);
 
-  // ★ 通过 ref 调用最新 loadData：事件监听只订阅一次，
-  // 不再随筛选条件变化反复注销/重建（消除订阅间隙丢事件的窗口）
   useRefreshOnReturn(loadData, !isLoading);
-
-  const loadDataRef = useRef(loadData);
-  useEffect(() => {
-    loadDataRef.current = loadData;
-  }, [loadData]);
 
   // 批量索引期间节流刷新列表，缩小长任务过程中列表数据的过期窗口
   const lastListRefreshRef = useRef(0);
@@ -494,8 +489,8 @@ export const IndexStatusView: React.FC = () => {
     const now = Date.now();
     if (now - lastListRefreshRef.current < 4000) return;
     lastListRefreshRef.current = now;
-    loadDataRef.current();
-  }, []);
+    loadData();
+  }, [loadData]);
 
   // ========== 监听后端索引进度事件 ==========
   useEffect(() => {
@@ -575,7 +570,7 @@ export const IndexStatusView: React.FC = () => {
             setBatchMessage(payload.message || t('indexStatus.notification.batchCompleted'));
             showGlobalNotification('success', t('indexStatus.notification.batchCompleted'), t('indexStatus.notification.batchCompletedDetail', { success: payload.successCount, fail: payload.failCount }));
             lastListRefreshRef.current = Date.now();
-            loadDataRef.current(); // 刷新列表
+            loadData(); // 刷新列表
             // ★ 2026-02 修复：setTimeout 添加卸载保护
             setTimeout(() => {
               if (!mountedRef.current) return;
@@ -590,7 +585,7 @@ export const IndexStatusView: React.FC = () => {
           case 'failed':
             // 单个资源索引事件
             if (payload.type === 'completed') {
-              loadDataRef.current();
+              loadData();
             }
             break;
         }
@@ -610,8 +605,7 @@ export const IndexStatusView: React.FC = () => {
         unlisten();
       }
     };
-    // 通过 loadDataRef 调用最新 loadData，订阅只随语言变化重建
-  }, [t, throttledListRefresh]);
+  }, [t, throttledListRefresh, loadData]);
 
   // ========== 监听原生多模态索引进度事件 ==========
   // 仅在当前构建包含多模态索引能力时监听进度事件。
@@ -706,7 +700,7 @@ export const IndexStatusView: React.FC = () => {
           // ★ 2026-02 修复：setTimeout 添加卸载保护
           setTimeout(() => {
             if (!mountedRef.current) return;
-            loadDataRef.current();
+            loadData();
           }, 500);
         } else if (payload.phase === 'failed') {
           showGlobalNotification('error', t('indexStatus.notification.mmIndexFailed'), payload.message);
@@ -739,8 +733,7 @@ export const IndexStatusView: React.FC = () => {
         unlisten();
       }
     };
-    // 通过 loadDataRef 调用最新 loadData，订阅只随语言变化重建
-  }, [t, computeMmBatchAggregate]);
+  }, [t, computeMmBatchAggregate, loadData]);
 
   // ========== 重新索引 ==========
   const handleReindex = useCallback(async (resourceId: string) => {
@@ -785,29 +778,24 @@ export const IndexStatusView: React.FC = () => {
 
   // ========== 加载更多（分页拉取，头部计数为全量，列表分页展示） ==========
   const handleLoadMore = useCallback(async () => {
-    if (!summary || loadingMore) return;
-    setLoadingMore(true);
+    // 只有产生该偏移量的请求仍是最新请求时才能翻页，包括刷新与点击同一帧的情况。
+    if (!summary || !nextPage || nextPage.loading || nextPage.requestId !== requestIdRef.current) return;
+    const { offset } = nextPage;
+    const requestId = ++requestIdRef.current;
+    setNextPage({ requestId, offset, loading: true });
     try {
-      const more = await getAllIndexStatus({
-        stateFilter: selectedState === 'all' ? undefined : selectedState,
-        resourceType: selectedType === 'all' ? undefined : selectedType,
-        limit: PAGE_SIZE,
-        offset: summary.resources.length,
-      });
-      setHasMore(more.resources.length >= PAGE_SIZE);
-      setSummary((prev) => {
-        if (!prev) return more;
-        // 去重追加：批量索引过程中列表可能被节流刷新，避免重复行
-        const seen = new Set(prev.resources.map((r) => r.resourceId));
-        const appended = more.resources.filter((r) => !seen.has(r.resourceId));
-        return { ...prev, resources: [...prev.resources, ...appended] };
-      });
+      const more = await getAllIndexStatus({ ...filters, offset });
+      if (requestId !== requestIdRef.current) return;
+      const seen = new Set(summary.resources.map((r) => r.resourceId));
+      const appended = more.resources.filter((r) => !seen.has(r.resourceId));
+      setSummary({ ...summary, resources: [...summary.resources, ...appended] });
+      setNextPage(more.resources.length >= PAGE_SIZE ? { requestId, offset: offset + more.resources.length } : null);
     } catch (err: unknown) {
+      if (requestId !== requestIdRef.current) return;
+      setNextPage({ requestId, offset });
       showGlobalNotification('error', t('indexStatus.notification.unknownError'), err instanceof Error ? err.message : undefined);
-    } finally {
-      setLoadingMore(false);
     }
-  }, [summary, loadingMore, selectedState, selectedType, t]);
+  }, [summary, nextPage, filters, t]);
 
   // ========== 数据透视：查看 OCR（内联 toggle，与文本块查看一致） ==========
   const handleInspectOcr = useCallback(async (resourceId: string) => {
@@ -2657,7 +2645,9 @@ export const IndexStatusView: React.FC = () => {
       
 {/* 分组资源列表 */}
       <CustomScrollArea className="min-h-0 flex-1">
-        {summary.resources.length === 0 ? (
+        {isLoading && !summary.resources.length ? (
+          <div className="py-4 text-center text-sm text-muted-foreground">{t('indexStatus.list.loadingMore')}</div>
+        ) : summary.resources.length === 0 ? (
           selectedState === 'all' && selectedType === 'all' ? (
             /* 真空态：没有任何可索引资源，给引导文案 */
             <div className="flex flex-col items-center justify-center py-16 px-6 text-muted-foreground">
@@ -2814,7 +2804,7 @@ export const IndexStatusView: React.FC = () => {
         )}
 
         {/* 分页提示 + 加载更多（列表为分页拉取，头部计数为全量） */}
-        {summary.resources.length > 0 && hasMore && (
+        {summary.resources.length > 0 && nextPage && (
           <div className="flex flex-col items-center gap-2 py-4 border-t border-border/40">
             {/* 头部计数为全量，仅在无筛选时展示「已加载 X / 全量」 */}
             {selectedState === 'all' && selectedType === 'all' && (
@@ -2826,10 +2816,10 @@ export const IndexStatusView: React.FC = () => {
               variant="outline"
               size="sm"
               onClick={handleLoadMore}
-              disabled={loadingMore}
+              disabled={nextPage.loading}
               className="!h-7 text-xs [@media(pointer:coarse)]:!h-11"
             >
-              {loadingMore ? (
+              {nextPage.loading ? (
                 <>
                   <CircleNotch className="h-3.5 w-3.5 animate-spin" />
                   {t('indexStatus.list.loadingMore')}

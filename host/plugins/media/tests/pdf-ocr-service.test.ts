@@ -9,7 +9,7 @@ import media from '../index.ts';
 import { resolveActiveImagesDir } from '../src/image-base64.ts';
 import { unusedStorage } from './helpers/storage-double.ts';
 import {
-  PdfOcrService, rateLimitHint, renderSize, sanitizePdfFileName,
+  MAX_OCR_CONCURRENCY, PdfOcrService, rateLimitHint, renderSize, sanitizePdfFileName,
 } from '../src/pdf-ocr-service.ts';
 
 type Payload = Record<string, unknown>;
@@ -580,6 +580,60 @@ it('WP-138 cancel drains prior panic, retains completed page, suppresses late pa
     await expect(service.addPage(session.pageTx, id, pageInput(4))).rejects.toMatchObject({ value: SESSION_CLOSED });
     console.log('WP-138 cancel raw', JSON.stringify(capture.trace));
   } finally { late.resolve(); session.pageTx.close(); capture.stop(); }
+});
+
+it.each([2, 3])('upload cancellation keeps only finished pages when the sender closes (total %i)', async (total) => {
+  const late = deferred();
+  const fakes: Fakes = { calls: [], ocr: async (_path, index) => {
+    if (index === 1) await late.promise;
+    return [card('text', index)];
+  } };
+  const h = await start(fakes);
+  const service = productionService(h);
+  const [id, session] = await service.startSession(PDF_B64, null, total);
+  try {
+    for (const index of [0, 1]) await service.addPage(session.pageTx, id, pageInput(index));
+    await until(() => fakes.calls.length === 2 && progress(h, id).some(e => e.type === 'PageCompleted'),
+      'first page saved, second still in flight');
+
+    // Mobile cancellation closes the sender both mid-upload and after the last page.
+    session.cancelTx.send(true);
+    session.pageTx.close();
+    late.resolve();
+    expect(await completed(h, id)).toMatchObject({ cancelled: true, success_count: 1, failed_count: 0 });
+    expect(progress(h, id).map(e => [e.type, e.page_index])).toEqual([
+      ['Started', undefined], ['PageCompleted', 0], ['Completed', undefined],
+    ]);
+    const hash = createHash('sha256').update(Buffer.from(PDF_B64, 'base64')).digest('hex');
+    expect(fs.readdirSync(path.join(root, 'pdf_ocr_cache', hash))).toEqual(['page_00000.json']);
+  } finally { late.resolve(); session.pageTx.close(); }
+});
+
+it.each([1, MAX_OCR_CONCURRENCY + 1])('backend cancellation releases a worker waiting on OCR (%i pages)', async (pageCount) => {
+  const late = deferred();
+  const fakes: Fakes = { calls: [], pageCount, ocr: async (_path, index) => {
+    await late.promise;
+    if (index === 0) throw new Error('rate limit');
+    return [card('late', index)];
+  } };
+  const h = await start(fakes);
+  const pdfPath = path.join(root, 'cancel.pdf');
+  fs.writeFileSync(pdfPath, 'cancel');
+  const id = await h.invoke<string>('start_pdf_ocr_backend', { pdfPath });
+  try {
+    const active = Math.min(pageCount, MAX_OCR_CONCURRENCY);
+    await until(() => fakes.calls.length === active
+      && progress(h, id).filter(e => e.type === 'PageRendered').length === pageCount, 'OCR waiting on provider');
+    expect(await h.invoke('cancel_pdf_ocr_session', { sessionId: id })).toBe(true);
+    expect(await completed(h, id)).toMatchObject({ cancelled: true, success_count: 0, failed_count: 0 });
+    const before = progress(h, id);
+    late.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(progress(h, id)).toEqual(before);
+    expect(fakes.calls).toHaveLength(active);
+    const hash = createHash('sha256').update('cancel').digest('hex');
+    expect(fs.readdirSync(path.join(root, 'pdf_ocr_cache', hash))).toEqual([]);
+  } finally { late.resolve(); }
 });
 
 it('backend session: pause/resume/cancel go through the shared control maps', async () => {

@@ -25,8 +25,7 @@ import * as guards from './document-guards.ts';
 import { pdfEncryptionError } from './pdf-encryption.ts';
 import { MAX_DOCUMENT_SIZE } from './document-guards.ts';
 import { extractEpubPagesFromBytes as extractEpubPages } from './document-epub.ts';
-import { xmlTokens } from './document-xml.ts';
-import { zipDirectory, zipEntryData } from './zip.ts';
+import { editablePptxSlides } from './document-pptx.ts';
 import { validateXlsxEdits, validateXlsxReplacements } from './xlsx-bounds.ts';
 import type { NativePdfium } from '../../../platform/native/pdfium/api.ts';
 import {
@@ -142,69 +141,6 @@ function replaceAllCounting(
     }
   }
   return [current, total];
-}
-
-/**
- * pptx Markdown 表格行（`| a | b |`，至少 5 字节）：分隔行返回 `'separator'`，
- * 否则返回 `trimmed[1..len-1]` 按 `|` 切分并逐格 trim 的单元格。
- */
-function pptxTableRow(trimmed: string): string[] | 'separator' | null {
-  if (Buffer.byteLength(trimmed, 'utf8') < 5 || !trimmed.startsWith('|') || !trimmed.endsWith('|')) return null;
-  const inner = trimmed.slice(1, -1);
-  if ([...inner].every(c => c === '-' || c === '|' || c === ':' || c === ' ')) return 'separator';
-  return inner.split('|').map(cell => rustTrim(cell));
-}
-
-/** WASI returns slide parts in path order. The editable views need the presentation's
- * actual sequence, including manual reordering. Keep all original pages if the map is incomplete. */
-function presentationOrder(bytes: Uint8Array, pages: string[]): string[] {
-  const directory = zipDirectory(bytes);
-  const part = (name: string) => {
-    const entry = directory?.find(item => item.name === name);
-    return entry ? zipEntryData(bytes, entry, guards.MAX_SINGLE_ENTRY_SIZE)?.toString('utf8') : undefined;
-  };
-  const presentation = part('ppt/presentation.xml');
-  const relationships = part('ppt/_rels/presentation.xml.rels');
-  if (!presentation || !relationships) return pages;
-  const byNumber = new Map(pages.map(page => [/^<!-- Slide (\d+) -->/u.exec(page)?.[1], page]));
-  if (byNumber.size !== pages.length || byNumber.has(undefined)) return pages;
-  const byId = new Map<string, string>();
-  for (const token of xmlTokens(relationships)) {
-    if (token.kind !== 'start' || token.local !== 'Relationship' || token.attrs.TargetMode === 'External') continue;
-    const number = /^(?:\.\/|\/)?(?:ppt\/)?slides\/slide(\d+)\.xml$/u.exec(token.attrs.Target ?? '')?.[1];
-    if (number && token.attrs.Id) byId.set(token.attrs.Id, number);
-  }
-  const ordered: string[] = [];
-  const stack: string[] = [];
-  // xmlTokens strips attribute prefixes. Distinguish r:id from the numeric id on the same element.
-  for (const token of xmlTokens(presentation.replace(/(\s)[\w.-]+:id(?=\s*=)/gu, '$1relationshipId'))) {
-    if (token.kind === 'end') { stack.pop(); continue; }
-    if (token.kind !== 'start') continue;
-    if (stack.length === 2 && stack[1] === 'sldIdLst' && token.local === 'sldId') {
-      const number = byId.get(token.attrs.relationshipId ?? '');
-      const page = byNumber.get(number);
-      if (page === undefined) return pages;
-      ordered.push(page);
-      byNumber.delete(number);
-    }
-    stack.push(token.local);
-  }
-  return byNumber.size ? pages : ordered;
-}
-
-/** Rust `str::trim_start_matches(pattern)`：重复剥离同一前缀。 */
-function trimStartMatches(value: string, prefix: string): string {
-  let current = value;
-  while (current.startsWith(prefix)) current = current.slice(prefix.length);
-  return current;
-}
-
-/** Rust `str::lines()`：按 `\n` 切分并去掉行尾 `\r`，末尾空行不计。 */
-function rustLines(text: string): string[] {
-  const lines = text.split('\n').map(line => (line.endsWith('\r') ? line.slice(0, -1) : line));
-  if (lines.length > 0 && lines[lines.length - 1] === '' && text.endsWith('\n')) lines.pop();
-  if (text === '') return [];
-  return lines;
 }
 
 /** F7 writer 的错误文案已是 `ParsingError` Display（`Excel解析错误: …`），还原成同一变体。 */
@@ -641,18 +577,11 @@ export class DocumentParser {
     return [await this.generateDocxFromSpec(spec), total];
   }
 
-  /** Normalize the WASI page marker and bold title to the editable parser's heading boundary.
-   * Keep raw extraction unchanged for consumers that need the original Markdown. */
-  private async extractPptxMarkdown(bytes: Uint8Array): Promise<string> {
+  private async extractEditableSlides(bytes: Uint8Array) {
     this.checkOfficePackage(bytes, 'presentation.pptx');
     const engine = this.officeEngine(pptxUnavailable);
     const pages = await this.officeCall(() => engine.extractPptxPages(bytes));
-    return presentationOrder(bytes, pages).map(page => {
-      const body = page.replace(/^<!-- Slide \d+ -->\s*/u, '');
-      const heading = /^\*\*(.+?)\*\*(?=\r?\n|$)/u.exec(body);
-      if (heading) return '# ' + heading[1] + body.slice(heading[0].length);
-      return /^#{1,2} /u.test(body) ? body : '#\n' + body;
-    }).join('\n\n');
+    return editablePptxSlides(bytes, pages);
   }
 
   /** `generate_pptx_from_spec`（:2773）。 */
@@ -666,61 +595,20 @@ export class DocumentParser {
    * 同页要点+表格拆成 content + table 两页；首页仅一行时视为 title 页。
    */
   async extractPptxAsSpec(bytes: Uint8Array): Promise<Record<string, unknown>> {
-    const markdown = await this.extractPptxMarkdown(bytes);
     const slides: Array<Record<string, unknown>> = [];
-    let title = '';
-    let bullets: string[] = [];
-    let headers: string[] = [];
-    let rows: string[][] = [];
-    let inTable = false;
-    const flush = (): void => {
-      if (title === '' && bullets.length === 0 && headers.length === 0) return;
-      const hasTable = headers.length > 0 || rows.length > 0;
-      const hasBullets = bullets.length > 0;
-      if (hasTable && hasBullets) {
-        slides.push({ type: 'content', title, bullets });
-        slides.push({ type: 'table', title: `${title} - 表格`, headers, rows });
-      } else if (hasTable) {
-        slides.push({ type: 'table', title, headers, rows });
-      } else if (!hasBullets) {
+    for (const { title, bullets, tables } of await this.extractEditableSlides(bytes)) {
+      if (tables.length) {
+        if (bullets.length) slides.push({ type: 'content', title, bullets });
+        const tableTitle = bullets.length ? title + ' - 表格' : title;
+        for (const table of tables) slides.push({ type: 'table', title: tableTitle, ...table });
+      } else if (!bullets.length) {
         slides.push({ type: 'blank', title });
       } else if (slides.length === 0 && bullets.length === 1) {
         slides.push({ type: 'title', title, subtitle: bullets[0] });
       } else {
         slides.push({ type: 'content', title, bullets });
       }
-    };
-    for (const line of rustLines(markdown)) {
-      const trimmed = rustTrim(line);
-      const row = pptxTableRow(trimmed);
-      if (row === 'separator') continue;
-      if (row !== null) {
-        if (!inTable) {
-          inTable = true;
-          headers = row;
-        } else {
-          rows.push(row);
-        }
-        continue;
-      }
-      if (inTable && trimmed !== '' && !trimmed.startsWith('#')) inTable = false;
-      if (trimmed === '') continue;
-      if (trimmed === '#' || trimmed.startsWith('# ') || trimmed.startsWith('## ')) {
-        flush();
-        title = rustTrim(trimmed.replace(/^#+/, ''));
-        bullets = [];
-        headers = [];
-        rows = [];
-        inTable = false;
-      } else if (/^\d+\. /u.test(trimmed)) {
-        bullets.push(trimmed.replace(/^\d+\. /u, ''));
-      } else if (trimmed.startsWith('- ') || trimmed.startsWith('* ') || trimmed.startsWith('• ')) {
-        bullets.push(trimStartMatches(trimStartMatches(trimStartMatches(trimmed, '- '), '* '), '• '));
-      } else if (!inTable) {
-        bullets.push(trimmed);
-      }
     }
-    flush();
     const first = slides[0]?.title;
     return { title: typeof first === 'string' ? first : 'Presentation', slides };
   }
@@ -734,50 +622,14 @@ export class DocumentParser {
 
   /** `extract_pptx_tables`（:3081）：表格遇空行/非表格行或新幻灯片即结束。 */
   async extractPptxTables(bytes: Uint8Array): Promise<Array<Record<string, unknown>>> {
-    const markdown = await this.extractPptxMarkdown(bytes);
-    const tables: Array<Record<string, unknown>> = [];
-    let slideTitle = '';
-    let headers: string[] = [];
-    let rows: string[][] = [];
-    let inTable = false;
-    const flush = (): void => {
-      if (headers.length === 0 && rows.length === 0) return;
-      tables.push({
-        slide_title: slideTitle,
-        headers,
-        rows,
-        row_count: rows.length,
-        col_count: Math.max(headers.length, rows[0]?.length ?? 0),
-      });
-    };
-    for (const line of rustLines(markdown)) {
-      const trimmed = rustTrim(line);
-      if (trimmed === '#' || trimmed.startsWith('# ') || trimmed.startsWith('## ')) {
-        flush();
-        slideTitle = rustTrim(trimmed.replace(/^#+/, ''));
-        headers = [];
-        rows = [];
-        inTable = false;
-        continue;
-      }
-      const row = pptxTableRow(trimmed);
-      if (row === 'separator') continue;
-      if (row !== null) {
-        if (!inTable) {
-          inTable = true;
-          headers = row;
-        } else {
-          rows.push(row);
-        }
-      } else if (inTable && (trimmed === '' || !trimmed.startsWith('|'))) {
-        flush();
-        headers = [];
-        rows = [];
-        inTable = false;
-      }
-    }
-    flush();
-    return tables;
+    const slides = await this.extractEditableSlides(bytes);
+    return slides.flatMap(({ title, tables }) => tables.map(({ headers, rows }) => ({
+      slide_title: title,
+      headers,
+      rows,
+      row_count: rows.length,
+      col_count: Math.max(headers.length, rows[0]?.length ?? 0),
+    })));
   }
 
   /** `generate_xlsx_from_spec`（:3229）。 */
