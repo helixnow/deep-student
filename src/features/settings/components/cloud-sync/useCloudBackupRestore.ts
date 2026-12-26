@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { create } from 'zustand';
 import { useShallow } from 'zustand/react/shallow';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { DATA_GOVERNANCE_EVENTS, notifyLocalDataChange } from '@/events/dataGovernance';
 import { registerEventEntries } from '@/hooks/useEventRegistry';
 import { getErrorMessage } from '@/utils/errorUtils';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
@@ -319,7 +320,7 @@ export function useCloudBackupRestore({
       void loadIncrementalSyncTimestamp();
     };
     const unregister = registerEventEntries([
-      { target: 'window', type: 'data-governance:local-change', listener: onLocalChange },
+      { target: 'window', type: DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE, listener: onLocalChange },
     ]);
     return () => {
       active = false;
@@ -836,7 +837,7 @@ export function useCloudBackupRestore({
       }
 
       if (revision !== getConfigRevision()) return;
-      window.dispatchEvent(new CustomEvent('data-governance:local-change'));
+      notifyLocalDataChange();
       const legacyPartialEncryption = importSummary.result?.stats?.legacy_partial_encryption === true;
       const missingMedia = importSummary.result?.stats?.legacy_anki_media_missing === true;
       if (action === 'import') {

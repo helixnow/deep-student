@@ -103,7 +103,7 @@ import { SyncTab } from '@/features/settings/components/data-governance/SyncTab'
 import { workbenchBus } from '@/features/workbench/core/workbenchBus';
 import { useGlobalSyncStore } from '@/stores/syncStatusStore';
 import { useSettingsShellStore } from '@/stores/settingsShellStore';
-import { APP_EVENTS, addAppEventListener } from '@/events';
+import { APP_EVENTS, addAppEventListener, addTypedEventListener } from '@/events';
 import { consumePendingSettingsRoute } from '@/utils/pendingSettingsTab';
 
 beforeEach(() => {
@@ -143,6 +143,8 @@ describe('Global Persistent Sync Conflict Badge (Desktop StatusBar & 360px Mobil
     const launchSpy = vi.spyOn(workbenchBus, 'launch').mockReturnValue(null);
     const dispatchSpy = vi.spyOn(window, 'dispatchEvent');
     const onBeforeNavigate = vi.fn();
+    const onJump = vi.fn();
+    const offJump = addTypedEventListener('data-governance:jump-to-conflicts', onJump);
     const navEvents: unknown[] = [];
     const settingsEvents: unknown[] = [];
     const offNav = addAppEventListener(APP_EVENTS.NAVIGATE_TO_TAB, (d) => navEvents.push(d));
@@ -174,6 +176,10 @@ describe('Global Persistent Sync Conflict Badge (Desktop StatusBar & 360px Mobil
 
       expect(onBeforeNavigate).toHaveBeenCalledTimes(1);
       expect(launchSpy).toHaveBeenCalledWith({ typeId: 'settings', reason: 'api' });
+      expect(onJump).toHaveBeenCalledTimes(1);
+      expect(onJump).toHaveBeenCalledWith(null, expect.any(CustomEvent));
+      expect(onBeforeNavigate).toHaveBeenCalledBefore(launchSpy);
+      expect(launchSpy).toHaveBeenCalledBefore(onJump);
       expect(useSettingsShellStore.getState().activeTab).toBe('data-governance');
       expect(useSettingsShellStore.getState().dataGovernanceTabTarget?.tab).toBe('sync');
       expect(useGlobalSyncStore.getState().conflictJumpRequestSeq).toBeGreaterThan(0);
@@ -189,11 +195,15 @@ describe('Global Persistent Sync Conflict Badge (Desktop StatusBar & 360px Mobil
       dispatchSpy.mockRestore();
       offNav();
       offSettings();
+      offJump();
     }
   });
 
   it('renders clickable conflict pill in UnifiedMobileHeader (standard & floating menu) and navigates to Sync conflicts', () => {
     const navEvents: unknown[] = [];
+    const onJump = vi.fn();
+    const offJump = addTypedEventListener('data-governance:jump-to-conflicts', onJump);
+    const launchSpy = vi.spyOn(workbenchBus, 'launch').mockReturnValue(null);
     const offNav = addAppEventListener(APP_EVENTS.NAVIGATE_TO_TAB, (d) => navEvents.push(d));
     try {
       act(() => {
@@ -209,6 +219,9 @@ describe('Global Persistent Sync Conflict Badge (Desktop StatusBar & 360px Mobil
       expect(useSettingsShellStore.getState().activeTab).toBe('data-governance');
       expect(useSettingsShellStore.getState().dataGovernanceTabTarget?.tab).toBe('sync');
       expect(navEvents).toEqual([{ tabName: 'settings' }]);
+      expect(onJump).toHaveBeenCalledTimes(1);
+      expect(launchSpy).not.toHaveBeenCalled();
+      expect(useGlobalSyncStore.getState().conflictJumpRequestSeq).toBe(1);
 
       // Also mounts cleanly in floatingMenuButton mode
       activeLocale = 'zh-CN';
@@ -226,6 +239,8 @@ describe('Global Persistent Sync Conflict Badge (Desktop StatusBar & 360px Mobil
       expect(zhBadge).toHaveTextContent('2 组冲突');
     } finally {
       offNav();
+      offJump();
+      launchSpy.mockRestore();
     }
   });
 });

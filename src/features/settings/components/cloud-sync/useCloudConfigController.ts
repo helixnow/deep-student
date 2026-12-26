@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
 import { showGlobalNotification } from '@/components/UnifiedNotification';
+import { dispatchTypedEvent } from '@/events/registry';
+import { DATA_GOVERNANCE_EVENTS } from '@/events/dataGovernance';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
 import * as cloudApi from '@/utils/cloudStorageApi';
 import { parseCommandErrorEnvelope } from '@/api/tauriClient';
@@ -22,6 +24,8 @@ import {
 } from './types';
 
 const console = debugLog as Pick<typeof debugLog, 'log' | 'warn' | 'error' | 'info' | 'debug'>;
+
+export const CLOUD_STORAGE_SOURCE = 'cloud-storage-section';
 
 interface UseCloudConfigControllerOptions {
   t: TFunction;
@@ -462,6 +466,11 @@ export function useCloudConfigController({
     encryptionPassword: encryptionPassword.trim() ? encryptionPassword : undefined,
   }), [provider, webdavConfig.password, s3Config.secretAccessKey, ftpConfig.password, encryptionPassword]);
 
+  const notifyConfigChanged = useCallback(() => {
+    dispatchTypedEvent(DATA_GOVERNANCE_EVENTS.CLOUD_CONFIG_CHANGED, { source: CLOUD_STORAGE_SOURCE });
+    onConfigChanged?.();
+  }, [onConfigChanged]);
+
   const doSaveConfig = useCallback(async (
     allowInsecureOverride = false,
     acceptPreexistingShortPassword = false,
@@ -563,8 +572,7 @@ export function useCloudConfigController({
         localStorage.setItem(cloudApi.CLOUD_STORAGE_SSOT_MIGRATED_STORAGE_KEY, '1');
         showGlobalNotification('success', t('cloudStorage:messages.configSaved'));
       }
-      window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
-      onConfigChanged?.();
+      notifyConfigChanged();
 
       try {
         const status = await cloudApi.getCredentialStatus({ includeGeneration: true });
@@ -592,7 +600,7 @@ export function useCloudConfigController({
       savingRef.current = false;
       setSaving(false);
     }
-  }, [accessIssue, expected, handleAccessError, clearHistory, loadHistory, buildConfig, buildFormCredentials, encryptionPassword, localizeCloudError, markSecureStoreIssue, probeRemoteSyncDataset, t, onConfigChanged, root, webdavConfig.password, s3Config.secretAccessKey, ftpConfig.password]);
+  }, [accessIssue, expected, handleAccessError, clearHistory, loadHistory, buildConfig, buildFormCredentials, encryptionPassword, localizeCloudError, markSecureStoreIssue, probeRemoteSyncDataset, t, notifyConfigChanged, root, webdavConfig.password, s3Config.secretAccessKey, ftpConfig.password]);
 
   const validationErrors = useMemo(() => {
     const errors: string[] = [];
@@ -926,8 +934,7 @@ export function useCloudConfigController({
     if (revision !== formRevisionRef.current) {
       // A new pairing or edits made while the dialog was closing own the form.
       if (userEditedRef.current) handleAccessError({ code: 'E_CLOUD_CONFIG_TARGET_CHANGED' });
-      window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
-      onConfigChanged?.();
+      notifyConfigChanged();
       return;
     }
     localStorage.removeItem(CONFIG_STORAGE_KEY);
@@ -947,9 +954,8 @@ export function useCloudConfigController({
       clearFailed ? 'error' : 'info',
       t(clearFailed ? 'cloudStorage:messages.configClearPartial' : 'cloudStorage:messages.configCleared'),
     );
-    window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
-    onConfigChanged?.();
-  }, [accessIssue, expected, handleAccessError, localizeCloudError, markSecureStoreIssue, resetForm, t, onConfigChanged]);
+    notifyConfigChanged();
+  }, [accessIssue, expected, handleAccessError, localizeCloudError, markSecureStoreIssue, resetForm, t, notifyConfigChanged]);
 
   const disableEncryption = useCallback(async () => {
     if (accessIssue) return;
@@ -960,8 +966,7 @@ export function useCloudConfigController({
       setShowEncryptionPwd(false);
       setSecureStoreIssue(null);
       showGlobalNotification('info', t('cloudStorage:encryption.disabledNotice'));
-      window.dispatchEvent(new CustomEvent('data-governance:cloud-config-changed', { detail: { source: 'cloud-storage-section' } }));
-      onConfigChanged?.();
+      notifyConfigChanged();
     } catch (e: unknown) {
       console.error('Failed to disable end-to-end encryption:', e);
       const secureMessage = markSecureStoreIssue(e, 'write');
@@ -970,7 +975,7 @@ export function useCloudConfigController({
         `${secureMessage ?? t('cloudStorage:encryption.disableFailed')}: ${localizeCloudError(e)}`,
       );
     }
-  }, [accessIssue, expected, localizeCloudError, markSecureStoreIssue, t, onConfigChanged]);
+  }, [accessIssue, expected, localizeCloudError, markSecureStoreIssue, t, notifyConfigChanged]);
 
   const shouldShowFtpOption = FTP_STORAGE_EXPERIMENTAL_ENABLED || hasStoredFtpConfig || provider === 'ftp';
   const ftpDisabledOnMobile = isMobilePlatform();

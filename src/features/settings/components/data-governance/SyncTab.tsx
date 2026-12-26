@@ -29,6 +29,7 @@ import {
 } from "@phosphor-icons/react";
 import { copyTextToClipboard } from "@/utils/clipboardUtils";
 import { addTypedEventListener } from "@/events";
+import { DATA_GOVERNANCE_EVENTS } from "@/events/dataGovernance";
 import { showGlobalNotification } from "@/components/UnifiedNotification";
 
 import { DsButton } from "@/components/ui/DsButton";
@@ -395,7 +396,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
 
   React.useEffect(() => {
     void refreshQuarantineCount();
-    return addTypedEventListener("data-governance:local-change", () => {
+    return addTypedEventListener(DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE, () => {
       void refreshQuarantineCount();
     });
   }, [refreshQuarantineCount, quarantineRefreshKey]);
@@ -455,7 +456,7 @@ export const SyncTab: React.FC<SyncTabProps> = ({
   }, []);
 
   React.useEffect(() => {
-    return addTypedEventListener("data-governance:local-change", () => {
+    return addTypedEventListener(DATA_GOVERNANCE_EVENTS.LOCAL_CHANGE, () => {
       onRefresh();
     });
   }, [onRefresh]);
