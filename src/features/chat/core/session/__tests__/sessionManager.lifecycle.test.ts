@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   adapterGet: vi.fn(),
   adapterDestroy: vi.fn(),
   clearSessionSkills: vi.fn(),
+  invalidateFrozenSessionSystemPrefix: vi.fn(),
 }));
 
 vi.mock('../../store/createChatStore', () => ({
@@ -56,6 +57,10 @@ vi.mock('../../../debug/sessionSwitchPerf', () => ({
 
 vi.mock('../../../skills/progressiveDisclosure', () => ({
   clearSessionSkills: mocks.clearSessionSkills,
+}));
+
+vi.mock('../../../adapters/tauri/sendOptions', () => ({
+  invalidateFrozenSessionSystemPrefix: mocks.invalidateFrozenSessionSystemPrefix,
 }));
 
 import { SessionManagerImpl } from '../sessionManager';
@@ -188,6 +193,109 @@ describe('SessionManager lifecycle races', () => {
     manager.getOrCreate('render-third');
     await vi.waitFor(() => expect(manager.has('render-first')).toBe(false));
     expect(manager.has('render-second')).toBe(true);
+  });
+
+  it.each(['input', 'references', 'attachment'])('keeps unsaved %s after a failed LRU save and retries on the next trim', async kind => {
+    const manager = new SessionManagerImpl();
+    const store = manager.getOrCreate('draft');
+    const state = store.getState();
+    if (kind === 'input') {
+      state.inputValue = 'Unsent question';
+      state.inputValueDirty = true;
+    } else {
+      state.pendingContextRefs = [{ resourceId: 'res_notes', hash: 'notes', typeId: 'file' }];
+      state.pendingContextRefsDirty = true;
+    }
+    if (kind === 'attachment') {
+      state.attachments.push({
+        id: 'draft-file', resourceId: 'res_notes', type: 'document', name: 'notes.pdf',
+        mimeType: 'application/pdf', size: 16, status: 'ready', previewUrl: 'blob:notes',
+      });
+    }
+    const { inputValue, pendingContextRefs, attachments } = state;
+    const save = deferred();
+    mocks.forceImmediateSave.mockReturnValueOnce(save.promise);
+
+    manager.setMaxSessions(0);
+    save.reject(new Error('storage temporarily unavailable'));
+    await expect(save.promise).rejects.toThrow('storage temporarily unavailable');
+
+    expect(manager.peek('draft')).toBe(store);
+    expect(store.getState().inputValue).toBe(inputValue);
+    expect(store.getState().pendingContextRefs).toBe(pendingContextRefs);
+    expect(store.getState().attachments).toBe(attachments);
+    if (kind === 'attachment') expect(attachments[0].previewUrl).toBe('blob:notes');
+    expect(mocks.adapterDestroy).not.toHaveBeenCalled();
+    expect(mocks.autoSaveCleanup).not.toHaveBeenCalled();
+    manager.setMaxSessions(0);
+    await vi.waitFor(() => expect(manager.has('draft')).toBe(false));
+    expect(mocks.forceImmediateSave).toHaveBeenCalledTimes(2);
+    expect(mocks.adapterDestroy).toHaveBeenCalledExactlyOnceWith('draft', 1);
+  });
+
+  it('still trims an unedited conversation if its final save fails', async () => {
+    const manager = new SessionManagerImpl();
+    manager.getOrCreate('clean');
+    mocks.forceImmediateSave.mockRejectedValueOnce(new Error('storage temporarily unavailable'));
+    manager.setMaxSessions(0);
+    await vi.waitFor(() => expect(manager.has('clean')).toBe(false));
+  });
+
+  it('does not spin on persistent save failures or keep a draft after explicit destruction', async () => {
+    const manager = new SessionManagerImpl();
+    const state = manager.getOrCreate('draft').getState();
+    state.inputValue = 'Unsent question';
+    state.inputValueDirty = true;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const save = deferred();
+      mocks.forceImmediateSave.mockReturnValueOnce(save.promise);
+      manager.setMaxSessions(0);
+      save.reject(new Error('offline'));
+      await expect(save.promise).rejects.toThrow('offline');
+      expect(manager.has('draft')).toBe(true);
+      expect(mocks.forceImmediateSave).toHaveBeenCalledTimes(attempt);
+    }
+    expect(mocks.invalidateFrozenSessionSystemPrefix).not.toHaveBeenCalled();
+    mocks.forceImmediateSave.mockRejectedValueOnce(new Error('offline'));
+    await manager.destroy('draft');
+    expect(mocks.invalidateFrozenSessionSystemPrefix).toHaveBeenCalledExactlyOnceWith('draft');
+    expect(manager.has('draft')).toBe(false);
+    expect(mocks.adapterDestroy).toHaveBeenCalledExactlyOnceWith('draft', 1);
+  });
+
+  it('retains references added during a failed save even if the store was initially clean', async () => {
+    const manager = new SessionManagerImpl();
+    const store = manager.getOrCreate('late');
+    const save = deferred();
+    mocks.forceImmediateSave.mockReturnValueOnce(save.promise);
+    manager.setMaxSessions(0);
+    store.getState().pendingContextRefs = [{ resourceId: 'res_late', hash: 'notes', typeId: 'file' }];
+    store.getState().pendingContextRefsDirty = true;
+    save.reject(new Error('offline'));
+    await expect(save.promise).rejects.toThrow('offline');
+    expect(manager.peek('late')).toBe(store);
+    expect(mocks.adapterDestroy).not.toHaveBeenCalled();
+  });
+
+  it('does not let a failed old save cancel a new eviction after reopening the draft', async () => {
+    const manager = new SessionManagerImpl();
+    const store = manager.getOrCreate('reopened');
+    store.getState().pendingContextRefsDirty = true;
+    const first = deferred();
+    const second = deferred();
+    mocks.forceImmediateSave.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+    manager.setMaxSessions(0);
+    expect(manager.getOrCreate('reopened')).toBe(store);
+    manager.setMaxSessions(0);
+    first.reject(new Error('first save failed'));
+    await expect(first.promise).rejects.toThrow('first save failed');
+    expect(manager.peek('reopened')).toBe(store);
+    expect(mocks.adapterDestroy).not.toHaveBeenCalled();
+
+    second.resolve();
+    await vi.waitFor(() => expect(manager.has('reopened')).toBe(false));
+    expect(mocks.adapterDestroy).toHaveBeenCalledExactlyOnceWith('reopened', 1);
   });
 
   it('cancels final eviction when the session becomes current while save is pending', async () => {
