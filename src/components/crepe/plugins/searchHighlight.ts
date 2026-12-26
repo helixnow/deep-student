@@ -11,6 +11,7 @@ import { Plugin, PluginKey, type Transaction, type EditorState } from '@milkdown
 import { Decoration, DecorationSet, type EditorView } from '@milkdown/prose/view';
 import { Fragment, type Node as ProseNode } from '@milkdown/prose/model';
 import { $prose } from '@milkdown/kit/utils';
+import { notifyCrepeSearchDocumentChanged } from '@/events/crepe';
 
 export interface SearchMatch {
   from: number;
@@ -628,7 +629,7 @@ export const searchHighlightPlugin = $prose(() =>
                     .setMeta('addToHistory', false),
                 );
               }
-              view.dom.dispatchEvent(new CustomEvent('notes-search-document-changed'));
+              notifyCrepeSearchDocumentChanged(view.dom);
             }, SEARCH_DOC_CHANGE_DEBOUNCE_MS);
           }
         },
