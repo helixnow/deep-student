@@ -350,13 +350,34 @@ async function readReviewItem(item: ReviewItemWithQuestion): Promise<ReviewItemW
 
 function createReviewPlanStore(examId?: string) {
   // 版本和并发去重都只在同一个实例内生效，避免保活标签互相取消请求。
-  let dueReviewsRequestSeq = 0;
-  let allPlansRequestSeq = 0;
   let statsRequestSeq = 0;
   let calendarRequestSeq = 0;
   const inFlightStatsRequests = new Map<string, Promise<void>>();
-  const inFlightDueReviewsRequests = new Map<string, Promise<void>>();
   let submitInFlight = false;
+
+  // 到期队列和全部计划可同时刷新。每个列表只保留当前读取，二者都结束才解除加载状态。
+  type ListName = 'dueReviews' | 'allPlans';
+  type ListRead = { key?: string; task?: Promise<void> };
+  const pendingLists = new Map<ListName, ListRead>();
+
+  function beginListRead(set: (update: Partial<ReviewPlanState>) => void, list: ListName, key?: string) {
+    const read: ListRead = { key };
+    pendingLists.set(list, read);
+    set({ isLoading: true, error: null });
+
+    const isCurrent = () => pendingLists.get(list) === read;
+    const finish = (update: Partial<ReviewPlanState>) => {
+      if (!isCurrent()) return;
+      pendingLists.delete(list);
+      set({ ...update, isLoading: pendingLists.size > 0 });
+    };
+    const fail = (err: unknown) => {
+      if (!isCurrent()) return;
+      debugLog.error(`[ReviewPlanStore] ${list} failed:`, err);
+      finish({ error: String(err) });
+    };
+    return { read, isCurrent, finish, fail };
+  }
 
   return create<ReviewPlanState>()(devtools(
     subscribeWithSelector((set, get) => ({
@@ -386,89 +407,44 @@ function createReviewPlanStore(examId?: string) {
       // 基本 Setters
       setCurrentExam: (examId) => {
         // 切换考试上下文时，失效旧请求，避免跨考试回写
-        dueReviewsRequestSeq += 1;
-        allPlansRequestSeq += 1;
+        pendingLists.clear();
         statsRequestSeq += 1;
         calendarRequestSeq += 1;
         inFlightStatsRequests.clear();
-        inFlightDueReviewsRequests.clear();
-        set({ currentExamId: examId });
+        set({ currentExamId: examId, isLoading: false, calendarLoading: false, error: null });
       },
 
       // 数据获取
-      loadDueReviews: async (examId, untilDate, options) => {
-        const dedupeKey = `${examId || '__all__'}::${untilDate || ''}`;
-        const existing = inFlightDueReviewsRequests.get(dedupeKey);
+      loadDueReviews: (examId, untilDate, options) => {
+        const key = `${examId || '__all__'}::${untilDate || ''}`;
+        const existing = pendingLists.get('dueReviews');
         // 暂停、恢复或后台修改会改变后续页的偏移量，必须从第一页重新读取。
-        if (existing && !options?.refresh) return existing;
+        if (!options?.refresh && existing?.key === key && existing.task) return existing.task;
 
-        const requestId = ++dueReviewsRequestSeq;
-        set({ isLoading: true, error: null });
-
-        const task = (async () => {
-          try {
-            // 普通接口固定取前 500 条，仅筛选接口支持指定偏移。
-            const plans = await readPlanPages(
-              offset => offset === 0
-                ? invoke<DueReviewsResult>('review_plan_get_due', {
-                    examId: examId || null,
-                    untilDate: untilDate || null,
-                  })
-                : invoke<DueReviewsResult>('review_plan_get_due_with_filter', {
-                    filter: { exam_id: examId || null, until_date: untilDate || null, limit: 500, offset },
-                  }),
-              () => requestId === dueReviewsRequestSeq,
-            );
-
-            if (requestId !== dueReviewsRequestSeq) {
-              return;
-            }
-
-            set({
-              dueReviews: plans,
-              isLoading: false,
-            });
-          } catch (err: unknown) {
-            if (requestId !== dueReviewsRequestSeq) {
-              return;
-            }
-            debugLog.error('[ReviewPlanStore] loadDueReviews failed:', err);
-            set({ error: String(err), isLoading: false });
-          }
-        })().finally(() => {
-          if (inFlightDueReviewsRequests.get(dedupeKey) === task) {
-            inFlightDueReviewsRequests.delete(dedupeKey);
-          }
-        });
-        inFlightDueReviewsRequests.set(dedupeKey, task);
-        return task;
+        const { read, isCurrent, finish, fail } = beginListRead(set, 'dueReviews', key);
+        // 普通接口固定取前 500 条，仅筛选接口支持指定偏移。
+        read.task = readPlanPages(
+          offset => offset === 0
+            ? invoke<DueReviewsResult>('review_plan_get_due', {
+                examId: examId || null,
+                untilDate: untilDate || null,
+              })
+            : invoke<DueReviewsResult>('review_plan_get_due_with_filter', {
+                filter: { exam_id: examId || null, until_date: untilDate || null, limit: 500, offset },
+              }),
+          isCurrent,
+        ).then(plans => finish({ dueReviews: plans }), fail);
+        return read.task;
       },
 
       loadDueReviewsWithFilter: async (filter) => {
-        const requestId = ++dueReviewsRequestSeq;
-        set({ isLoading: true, error: null });
-
+        const { finish, fail } = beginListRead(set, 'dueReviews');
         try {
-          const result = await invoke<DueReviewsResult>('review_plan_get_due_with_filter', {
-            filter,
-          });
-
-          if (requestId !== dueReviewsRequestSeq) {
-            return result;
-          }
-
-          set({
-            dueReviews: result.plans,
-            isLoading: false,
-          });
-
+          const result = await invoke<DueReviewsResult>('review_plan_get_due_with_filter', { filter });
+          finish({ dueReviews: result.plans });
           return result;
         } catch (err: unknown) {
-          if (requestId !== dueReviewsRequestSeq) {
-            throw err;
-          }
-          debugLog.error('[ReviewPlanStore] loadDueReviewsWithFilter failed:', err);
-          set({ error: String(err), isLoading: false });
+          fail(err);
           throw err;
         }
       },
@@ -521,32 +497,12 @@ function createReviewPlanStore(examId?: string) {
         }
       },
 
-      loadAllPlans: async (examId) => {
-        const requestId = ++allPlansRequestSeq;
-        set({ isLoading: true, error: null });
-
-        try {
-          const plans = await readPlanPages(
-            offset => invoke<DueReviewsResult>('review_plan_list_by_exam', { examId, limit: 1000, offset }),
-            () => requestId === allPlansRequestSeq,
-          );
-
-          if (requestId !== allPlansRequestSeq) {
-            return;
-          }
-
-          set({
-            allPlans: plans,
-            currentExamId: examId,
-            isLoading: false,
-          });
-        } catch (err: unknown) {
-          if (requestId !== allPlansRequestSeq) {
-            return;
-          }
-          debugLog.error('[ReviewPlanStore] loadAllPlans failed:', err);
-          set({ error: String(err), isLoading: false });
-        }
+      loadAllPlans: (examId) => {
+        const { isCurrent, finish, fail } = beginListRead(set, 'allPlans');
+        return readPlanPages(
+          offset => invoke<DueReviewsResult>('review_plan_list_by_exam', { examId, limit: 1000, offset }),
+          isCurrent,
+        ).then(plans => finish({ allPlans: plans, currentExamId: examId }), fail);
       },
 
       // 复习计划管理
