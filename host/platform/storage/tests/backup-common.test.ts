@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type { AppError } from '../../errors/api.ts';
 import {
   ZipSecurityCheck,
@@ -15,6 +15,7 @@ import {
   checkPathNotSymlink,
   checkZipSecurity,
   copyDirectorySafe,
+  currentDataGovernanceOperation,
   getAvailableDiskSpace,
   isCryptoSecretBackupRelativePath,
   isSymlink,
@@ -35,6 +36,7 @@ function caught(fn: () => void): AppError {
   throw new Error('expected function to throw');
 }
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -52,6 +54,93 @@ it('process_operation_lock_blocks_a_second_holder', () => {
   first.release();
   const second = acquireProcessOperationLockAt(lockPath, secondSnapshot);
   second.release();
+});
+
+const restore = { operation_id: 'restore', kind: 'restore' as const, started_at: new Date().toISOString(), process_id: process.pid };
+const sync = { ...restore, operation_id: 'sync', kind: 'sync' as const };
+
+it.each(['write', 'fsync'])('allows same-process retry after an interrupted lock ledger %s', phase => {
+  const lockPath = path.join(tmp(), 'operation.lock');
+  const full = Object.assign(new Error('injected ENOSPC'), { code: 'ENOSPC' });
+  if (phase === 'write') {
+    vi.spyOn(fs, 'writeFileSync').mockImplementationOnce(fd => {
+      if (typeof fd !== 'number') throw new Error('expected an open lock file');
+      fs.writeSync(fd, '{"operation_id":');
+      throw full;
+    });
+  } else {
+    vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => { throw full; });
+  }
+  expect(caught(() => acquireProcessOperationLockAt(lockPath, restore))).toMatchObject({
+    error_type: 'FileSystem', message: expect.stringContaining('injected ENOSPC'),
+  });
+  expect(currentDataGovernanceOperation()).toBeNull();
+  const retry = acquireProcessOperationLockAt(lockPath, sync);
+  try {
+    expect(currentDataGovernanceOperation()).toEqual(sync);
+    expect(JSON.parse(fs.readFileSync(lockPath, 'utf8'))).toEqual(sync);
+    expect(caught(() => acquireProcessOperationLockAt(lockPath, restore)).error_type).toBe('Validation');
+  } finally { retry.release(); }
+  expect(fs.existsSync(lockPath)).toBe(false);
+});
+
+it('preserves the lock ledger failure even when closing the descriptor also reports an error', () => {
+  const lockPath = path.join(tmp(), 'operation.lock');
+  const close = fs.closeSync;
+  vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => { throw new Error('injected ENOSPC'); });
+  vi.spyOn(fs, 'closeSync').mockImplementationOnce(fd => {
+    close(fd);
+    throw new Error('secondary close error');
+  });
+  expect(caught(() => acquireProcessOperationLockAt(lockPath, restore))).toMatchObject({
+    error_type: 'FileSystem', message: expect.stringContaining('injected ENOSPC'),
+  });
+  expect(fs.existsSync(lockPath)).toBe(false);
+});
+
+it.each(['failed acquisition', 'release'])('leaves a replacement lock in place during %s', phase => {
+  const lockPath = path.join(tmp(), 'operation.lock');
+  function replace() {
+    fs.renameSync(lockPath, lockPath + '.previous');
+    fs.writeFileSync(lockPath, JSON.stringify(sync), { flag: 'wx' });
+  }
+  if (phase === 'failed acquisition') {
+    vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(() => {
+      replace();
+      throw new Error('injected ENOSPC');
+    });
+    expect(caught(() => acquireProcessOperationLockAt(lockPath, restore)).message).toContain('injected ENOSPC');
+  } else {
+    const lock = acquireProcessOperationLockAt(lockPath, restore);
+    try { replace(); } finally { lock.release(); }
+  }
+  expect(fs.readFileSync(lockPath, 'utf8')).toBe(JSON.stringify(sync));
+  expect(caught(() => acquireProcessOperationLockAt(lockPath, restore)).error_type).toBe('Validation');
+  expect(fs.readFileSync(lockPath, 'utf8')).toBe(JSON.stringify(sync));
+});
+
+it.each(['permission denied', 'replaced'])('keeps a live lock when the stale-owner probe is inconclusive (%s)', reason => {
+  const lockPath = path.join(tmp(), 'operation.lock');
+  fs.writeFileSync(lockPath, JSON.stringify(sync));
+  vi.spyOn(process, 'kill').mockImplementationOnce(() => {
+    if (reason === 'permission denied') throw Object.assign(new Error('denied'), { code: 'EPERM' });
+    fs.renameSync(lockPath, lockPath + '.previous');
+    fs.writeFileSync(lockPath, JSON.stringify(sync), { flag: 'wx' });
+    throw Object.assign(new Error('previous owner exited'), { code: 'ESRCH' });
+  });
+  expect(caught(() => acquireProcessOperationLockAt(lockPath, restore).release()).error_type).toBe('Validation');
+  expect(fs.readFileSync(lockPath, 'utf8')).toBe(JSON.stringify(sync));
+});
+
+it('reclaims the original lock after a confirmed owner exit', () => {
+  const lockPath = path.join(tmp(), 'operation.lock');
+  fs.writeFileSync(lockPath, JSON.stringify(sync));
+  vi.spyOn(process, 'kill').mockImplementationOnce(() => {
+    throw Object.assign(new Error('owner exited'), { code: 'ESRCH' });
+  });
+  const next = acquireProcessOperationLockAt(lockPath, restore);
+  try { expect(JSON.parse(fs.readFileSync(lockPath, 'utf8'))).toEqual(restore); }
+  finally { next.release(); }
 });
 
 it('test_calculate_file_hash_known_content', () => {
