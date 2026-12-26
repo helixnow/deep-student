@@ -2164,64 +2164,52 @@ export class DailySprintService {
         const cardStateId = item.cardStateId;
         if (cardStateId) {
           try {
-            const stateBefore = fsrsSvc.getCardState(cardStateId);
-            const ankiCardId = item.ankiCardId ?? stateBefore?.ankiCardId ?? null;
-            const dbTags = ankiCardId !== null ? fsrsSvc.getCardConceptTags(ankiCardId) : [];
+            const ankiCardId = fsrsSvc.getCardState(cardStateId)?.ankiCardId;
+            if (!ankiCardId) throw appError('NotFound', `fsrs card state not found: ${cardStateId}`);
+            if ([item, ...again].some(attempt => attempt.cardStateId !== cardStateId
+                || (attempt.ankiCardId != null && attempt.ankiCardId !== ankiCardId))) {
+              throw appError('Conflict', 'sprint attempts belong to different cards');
+            }
+            const lapse = rating > 1 ? again[0] : undefined;
+            const progress = examSprintRepo.readSprintCardProgress(
+              this.mistakesDb(), operationId, cardStateId, ankiCardId, rating, lapse !== undefined,
+            );
+            const dbTags = fsrsSvc.getCardConceptTags(ankiCardId);
             const mergedTags = [...new Set([...rawConceptTags, ...dbTags])]
               .map(normalizeConceptTag)
               .filter((t): t is string => t !== null);
             for (const tag of mergedTags) {
               trackConceptBefore(tag, rating >= 3);
             }
-            const preConcept = mergedTags[0] ?? null;
-            const preScore =
-              preConcept !== null && mastery !== null
-                ? (mastery.getState(preConcept)?.score ?? null)
-                : null;
-
-            const compressInterval = (
-              scheduledDays: number,
-              stabilityAfter: number,
-              fsrsParams: readonly number[],
-            ) =>
-              compressIntervalForExamHorizon({
-                scheduledDays,
-                stabilityAfter,
-                daysUntilExam,
-                effectiveTargetRetention,
-                fsrsParams,
-              });
+            const preScore = mergedTags[0] ? mastery?.getState(mergedTags[0])?.score ?? null : null;
             const rate = (attempt: SprintCompletedItemRecord, id: string) => {
               const durationMs = Number.isFinite(attempt.elapsedMs)
                 ? Math.max(100, Math.round(attempt.elapsedMs))
                 : null;
-              return fsrsSvc.rateWithMasteryBias(
-                cardStateId, attempt.rating, durationMs, preScore, null,
-                { operationId: id, desiredRetention: effectiveTargetRetention, compressInterval },
-              );
+              return fsrsSvc.rateWithMasteryBias(cardStateId, attempt.rating, durationMs, preScore, null, {
+                operationId: id,
+                desiredRetention: effectiveTargetRetention,
+                compressInterval: (scheduledDays, stabilityAfter, fsrsParams) => compressIntervalForExamHorizon({
+                  scheduledDays, stabilityAfter, daysUntilExam, effectiveTargetRetention, fsrsParams,
+                }),
+              });
             };
-            if (again[0] && rating >= 2) rate(again[0], `${operationId}:lapse`);
+            // Revalidate the last committed step through FSRS. A completed pair
+            // has already superseded its lapse, which is no longer replayable.
+            if (lapse && !progress.final) rate(lapse, progress.lapseId);
             const rated = rate(item, operationId);
 
             confirmedPass = rating > 1;
             finalRatings.push(rated);
 
             if (mastery !== null) {
-              const tagsForMastery =
-                mergedTags.length > 0
-                  ? mergedTags
-                  : [`card:${rated.cardState.ankiCardId}`];
+              const tagsForMastery = mergedTags.length ? mergedTags : [`card:${ankiCardId}`];
               trackConceptBefore(tagsForMastery[0]!, rating >= 3);
-              const mState = mastery.recordFsrsRatingForLog(
-                rated.logId,
-                rated.cardState.ankiCardId,
-                tagsForMastery,
-                rating,
-              );
-              fsrsSvc.markMasteryReviewSynced(rated.logId);
-              if (mState !== null) {
-                masteryEventsWritten += 1;
+              if (progress.final?.masterySyncedAt == null) {
+                mastery.recordFsrsRatingForLog(rated.logId, ankiCardId, tagsForMastery, rating);
+                fsrsSvc.markMasteryReviewSynced(rated.logId);
               }
+              masteryEventsWritten += 1;
             }
           } catch (error) {
             log.warn(
@@ -2393,24 +2381,6 @@ export class DailySprintService {
       }
     }
 
-    if (finalRatings.length > 0) {
-      const payload = buildFsrsChangedPayloadAfterWrite(
-        true,
-        'user',
-        'rate',
-        finalRatings.map(({ cardState }) => [cardState.id, cardState.ankiCardId] as const),
-        [],
-        finalRatings.map(({ logId }) => logId),
-      );
-      if (payload !== null) {
-        try {
-          this.ctx.backendEvents.emit('fsrs://changed', payload);
-        } catch (error) {
-          log.debug(`[exam-sprint] fsrs://changed emit skipped: ${errorText(error)}`);
-        }
-      }
-    }
-
     const mergedMindmapSignals = new Map<string, ClientMindmapReciteSignal>();
     if (Array.isArray(request.clientMindmapSignalsAfter)) {
       for (const sig of request.clientMindmapSignalsAfter) {
@@ -2508,6 +2478,21 @@ export class DailySprintService {
     this.mistakesDb().transaction((tx) => examSprintRepo.writeSprintSettlement(tx, settlement, utcNow().rfc), { behavior: 'immediate' });
     // Notify open review queues and question banks only after the session commits.
     // A recovered session may contain only receipts, with no new writes here.
+    const payload = buildFsrsChangedPayloadAfterWrite(
+      finalRatings.length > 0,
+      'user',
+      'rate',
+      finalRatings.map(({ cardState }) => [cardState.id, cardState.ankiCardId] as const),
+      [],
+      finalRatings.map(({ logId }) => logId),
+    );
+    if (payload !== null) {
+      try {
+        this.ctx.backendEvents.emit('fsrs://changed', payload);
+      } catch (error) {
+        log.debug(`[exam-sprint] fsrs://changed emit skipped: ${errorText(error)}`);
+      }
+    }
     if (byKind.mistakes > 0) {
       try {
         this.ctx.backendEvents.emit('review://changed', { action: 'submit', reason: 'sprint_settled' });

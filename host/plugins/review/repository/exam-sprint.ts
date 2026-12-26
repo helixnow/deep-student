@@ -125,6 +125,27 @@ export function readSprintCardRating(db: SqlExecutor, operationId: string, state
   [operationId, stateId, ankiCardId]) ?? null;
 }
 
+/** An interrupted card can only have committed a prefix of its planned ratings.
+ * Include tombstones and mismatched owners so neither looks like an unwritten step. */
+export function readSprintCardProgress(
+  db: SqlExecutor, operationId: string, stateId: string, ankiCardId: string, rating: number, withLapse: boolean,
+) {
+  const lapseId = `${operationId}:lapse`;
+  const expected = withLapse ? [lapseId, operationId] : [operationId];
+  const logs = db.all<{
+    id: string; card_state_id: string; anki_card_id: string; rating: number;
+    deleted_at: string | null; masterySyncedAt: string | null;
+  }>(`SELECT id, card_state_id, anki_card_id, rating, deleted_at, mastery_synced_at AS masterySyncedAt
+    FROM fsrs_review_logs WHERE id IN (?1, ?2)
+    ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END`, [operationId, lapseId]);
+  if (logs.some((log, index) => log.id !== expected[index] || log.deleted_at !== null
+      || log.card_state_id !== stateId || log.anki_card_id !== ankiCardId
+      || log.rating !== (log.id === lapseId ? 1 : rating))) {
+    throw appError('Conflict', 'sprint ratings no longer match the committed card reviews');
+  }
+  return { lapseId, final: logs.find(log => log.id === operationId) };
+}
+
 export function readSprintQuestionVerdict(db: SqlExecutor, operationId: string, questionId: string): boolean | null {
   const outcome = db.pluck<string>(`SELECT outcome FROM mastery_events
     WHERE id IN (?1, ?2) AND source = 'qbank' AND item_id = ?3 AND deleted_at IS NULL
