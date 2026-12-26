@@ -11,7 +11,7 @@
  * - 完成：一行结果标题 + 题型分布 + 可勾选的「本次新增」题目列表 + 操作。
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
@@ -39,7 +39,7 @@ import { UnifiedModelSelector, type UnifiedModelInfo } from '@/components/shared
 import { UnifiedDragDropZone, DEFAULT_MAX_UPLOAD_FILE_SIZE, type FileTypeDefinition } from '@/components/shared/UnifiedDragDropZone';
 import type { ApiConfig } from '@/types';
 import { debugLog } from '@/debug-panel/debugMasterSwitch';
-import { describeHeicConversionError, isHeicFile, prepareHeicFiles } from '@/utils/heicConversion';
+import { convertHeicToJpeg, describeHeicConversionError, HeicConversionError, isHeicFile, sniffHeicMime } from '@/utils/heicConversion';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import {
   buildQuestionSourceCoverage,
@@ -56,7 +56,7 @@ import {
 // 导出给题目集启动台的拖放区域复用，保证两处接受的文件类型一致
 export const EXAM_IMAGE_TYPE: FileTypeDefinition = {
   extensions: ['png', 'jpg', 'jpeg', 'webp', 'heic', 'heif'],
-  mimeTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif'],
+  mimeTypes: ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/heic', 'image/heif'],
   description: 'Image',
 };
 export const EXAM_DOCUMENT_TYPE: FileTypeDefinition = {
@@ -100,12 +100,36 @@ type FileCategory = 'image' | 'document';
 interface FileInfo {
   file: File;
   category: FileCategory;
-  previewUrl?: string;
+  pending?: boolean;
+  preview?: React.RefCallback<HTMLImageElement>;
 }
 
-// 支持的格式
-const IMAGE_FORMATS = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/heic'];
-const DOCUMENT_EXTENSIONS = ['.docx', '.xlsx', '.xls', '.txt', '.md', '.pdf', '.json', '.zip'];
+type SelectionEntry = FileInfo | { rejection: string; oversized?: boolean };
+const isSelectedFile = (entry: SelectionEntry): entry is FileInfo => 'file' in entry;
+const hasGenericType = (file: File) => !file.type || file.type === 'application/octet-stream';
+
+// 缩略图挂载时才分配 URL。移除、清空、切换步骤和卸载都由同一个 ref 释放。
+function photoInfo(file: File, pending = false): FileInfo {
+  let url: string | undefined;
+  return {
+    file, category: 'image', pending,
+    preview(node) {
+      if (url) URL.revokeObjectURL(url);
+      url = node ? URL.createObjectURL(file) : undefined;
+      if (node && url) node.src = url;
+    },
+  };
+}
+
+// 有些移动端选择器只返回文件名。明确的图片类型优先，未知类型才回退到扩展名。
+function categorizeFile(file: File): FileCategory | null {
+  const ext = file.name.match(/\.([^.]+)$/)?.[1].toLowerCase() ?? '';
+  if (isHeicFile(file) || EXAM_IMAGE_TYPE.mimeTypes.includes(file.type)
+    || (hasGenericType(file) && EXAM_IMAGE_TYPE.extensions.includes(ext))) {
+    return 'image';
+  }
+  return EXAM_DOCUMENT_TYPE.extensions.includes(ext) ? 'document' : null;
+}
 
 // ★ 上传文件大小上限：引用 UnifiedDragDropZone 的统一默认上限（#62/ATT-09，
 // 与 Tauri 原生拖拽路径保持一致，不再各自硬编码 50MB）。
@@ -239,15 +263,32 @@ const errorMessageOf = (err: unknown): string => {
   return String(err);
 };
 
-const readFileAsBase64 = (file: File) => new Promise<string>((resolve, reject) => {
+class FileReadError extends Error {}
+
+const readFileAsBase64 = (file: Blob) => new Promise<string>((resolve, reject) => {
   const reader = new FileReader();
   reader.onload = () => {
     const dataUrl = reader.result as string;
-    resolve(dataUrl.split(',')[1] || dataUrl);
+    resolve(dataUrl.slice(dataUrl.indexOf(',') + 1));
   };
-  reader.onerror = () => reject(new Error('File read failed'));
+  reader.onerror = reader.onabort = () => reject(new FileReadError());
   reader.readAsDataURL(file);
 });
+
+// 仅对缺少类型的照片读取文件头。浏览器还能显示 GIF、SVG 等，不能仅凭解码成功放行。
+async function preparePhoto(file: File): Promise<FileInfo | null> {
+  if (!isHeicFile(file)) {
+    const head = atob(await readFileAsBase64(file.slice(0, 12)));
+    const heic = sniffHeicMime(Uint8Array.from(head, char => char.charCodeAt(0)));
+    if (!heic) {
+      const supported = head.startsWith('\x89PNG\r\n\x1a\n') || head.startsWith('\xff\xd8\xff')
+        || (head.startsWith('RIFF') && head.slice(8) === 'WEBP');
+      // 复用缩略图本身完成解码校验，不额外解码整张照片。
+      return supported ? photoInfo(file, true) : null;
+    }
+  }
+  return photoInfo(await convertHeicToJpeg(file));
+}
 
 export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
   sessionId,
@@ -279,12 +320,21 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
   const rangeRetrySessionRef = useRef<string | undefined>(undefined);
 
   // 文件状态
-  const [selectedFiles, setSelectedFiles] = useState<FileInfo[]>([]);
+  // 每次选择是一批。转换后的文件超限时只拒绝这一批，不影响此前或后来追加的文件。
+  const [batches, setBatches] = useState<SelectionEntry[][]>([]);
+  const selection = useMemo(() => batches.flat(), [batches]);
+  const selectedFiles = useMemo(() => selection.filter(isSelectedFile), [selection]);
+  const rejections = selection.flatMap(entry => isSelectedFile(entry) ? [] : [entry]);
+  const preparing = selectedFiles.some(info => info.pending);
+  const sizeLimitMessage = t('drag_drop:errors.file_too_large', {
+    size: (MAX_UPLOAD_FILE_SIZE / (1024 * 1024)).toFixed(0),
+  });
   // 拖拽悬停高亮（来自 UnifiedDragDropZone 的拖拽状态回调）
   const [isDragActive, setIsDragActive] = useState(false);
 
   const [step, setStep] = useState<ProcessStep>('select');
-  const [qbankName, setQbankName] = useState('');
+  const firstDocument = batches.map(batch => batch.find(isSelectedFile)).find(entry => entry?.category === 'document');
+  const qbankName = firstDocument?.file.name.replace(/\.[^/.]+$/, '');
   const [isLLMProcessing, setIsLLMProcessing] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   // 取消导入的内联二次确认（不使用模态框）
@@ -704,7 +754,7 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
 
   // 开始处理：图片与文档统一走流式导入，差别只在 content / format / 默认名称
   const handleStartProcess = useCallback(async (sourceRanges: QuestionSourceRange[] = []) => {
-    if (isLLMProcessing || activeImportAttemptRef.current) return;
+    if (preparing || isLLMProcessing || activeImportAttemptRef.current) return;
     if (selectedFiles.length === 0) {
       setError(t('exam_sheet:uploader.select_first_error'));
       return;
@@ -759,7 +809,7 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
       if (!isCurrentImportAttempt(attempt)) return;
       showSummary(response);
     } catch (err: unknown) {
-      const errorMessage = errorMessageOf(err);
+      const errorMessage = err instanceof FileReadError ? t('exam_sheet:aiGeneration.skipReason.read_failed') : errorMessageOf(err);
       debugLog.error('[ExamSheetUploader] 导入失败:', err);
       emitImportDebug('error', 'frontend:invoke-end', `导入 invoke 失败: ${errorMessage}`, { detail: { error: errorMessage } });
       if (!isCurrentImportAttempt(attempt)) return;
@@ -781,7 +831,7 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
         setIsCancelling(false);
       }
     }
-  }, [selectedFiles, qbankName, resolvedSessionName, sessionId, isLLMProcessing, rangeFailure, t, beginImportAttempt, isCurrentImportAttempt, snapshotBaselineCardIds, runStreamImport, showSummary, captureRangeFailure]);
+  }, [preparing, selectedFiles, qbankName, resolvedSessionName, sessionId, isLLMProcessing, rangeFailure, t, beginImportAttempt, isCurrentImportAttempt, snapshotBaselineCardIds, runStreamImport, showSummary, captureRangeFailure]);
 
   // Selection changes the draft only. Formal writes happen in this transaction.
   const handleConfirmSummary = useCallback(async () => {
@@ -827,52 +877,42 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
     }
   }, [pendingDetail, onUploadSuccess, excludedCardIds, isConfirming, importIncomplete, reviewAcknowledged, t]);
 
-  // 判断文件类型
-  const categorizeFile = useCallback((file: File): FileCategory | null => {
-    if (IMAGE_FORMATS.includes(file.type)) {
-      return 'image';
-    }
-    const ext = '.' + (file.name.split('.').pop()?.toLowerCase() || '');
-    if (DOCUMENT_EXTENSIONS.includes(ext)) {
-      return 'document';
-    }
-    return null;
-  }, []);
-
   // 获取当前选择的文件类型
   const currentCategory = selectedFiles.length > 0 ? selectedFiles[0].category : null;
 
-  // 处理文件选择（入参已完成 HEIC→JPEG 预处理）
-  const applySelectedFiles = useCallback((fileArray: File[]) => {
-    const validFiles: FileInfo[] = [];
+  // 异步结果只替换原来的选择项，已删除或清空的位置不会重新出现。
+  const replaceEntry = useCallback((entry: FileInfo, result: SelectionEntry) => {
+    if (!mountedRef.current) return;
+    setBatches(current => current.map(batch => {
+      if (!batch.includes(entry)) return batch;
+      if (isSelectedFile(result) && result.file.size > MAX_UPLOAD_FILE_SIZE) {
+        return batch.map(item => isSelectedFile(item) ? { rejection: item.file.name, oversized: true } : item);
+      }
+      return batch.map(item => item === entry ? result : item);
+    }));
+  }, []);
 
-    for (const file of fileArray) {
+  const handleFileSelect = useCallback((files: FileList | File[]) => {
+    if (!files.length) return;
+    const added: SelectionEntry[] = [];
+    for (const file of Array.from(files)) {
       const category = categorizeFile(file);
       if (!category) {
-        debugLog.warn(`不支持的文件格式: ${file.name} (${file.type})`);
+        added.push({ rejection: file.name });
         continue;
       }
-
-      // ★ 大小校验兜底（点击选择/浏览器拖拽路径不走 UnifiedDragDropZone 的原生路径校验）
-      if (file.size > MAX_UPLOAD_FILE_SIZE) {
-        const sizeMB = (MAX_UPLOAD_FILE_SIZE / (1024 * 1024)).toFixed(0);
-        setError(t('drag_drop:errors.file_too_large', { size: sizeMB }));
-        debugLog.warn(`文件过大被拒绝: ${file.name} (${file.size} bytes)`);
+      // HEIC 沿用转换后 JPEG 的大小限制。
+      if (!isHeicFile(file) && file.size > MAX_UPLOAD_FILE_SIZE) {
+        setError(sizeLimitMessage);
         return;
       }
-
-      const fileInfo: FileInfo = { file, category };
-      if (category === 'image') {
-        fileInfo.previewUrl = URL.createObjectURL(file);
-      }
-      validFiles.push(fileInfo);
+      if (category === 'document') added.push({ file, category });
+      else if (isHeicFile(file) || hasGenericType(file)) added.push({ file, category, pending: true });
+      else added.push(photoInfo(file));
     }
 
-    if (validFiles.length === 0) {
-      setError(t('exam_sheet:uploader.select_valid_file_error'));
-      return;
-    }
-
+    setBatches(current => [...current.map(batch => batch.filter(isSelectedFile)).filter(batch => batch.length), added]);
+    if (!added.some(isSelectedFile)) return;
     setError(null);
     preparedSourceRef.current = null;
     rangeRetrySessionRef.current = undefined;
@@ -880,29 +920,17 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
     setSelectedSourceRanges([]);
     setRangeSelectionValid(false);
     setResumableSession(null);
-    setSelectedFiles(prev => [...prev, ...validFiles]);
-    if (!qbankName && validFiles[0].category === 'document') setQbankName(validFiles[0].file.name.replace(/\.[^/.]+$/, ''));
-  }, [categorizeFile, qbankName, t]);
 
-  // iPhone 照片多为 HEIC：先经平台原生解码转 JPEG（WebView / Android ImageDecoder），
-  // 无法转换的明确提示并剔除，不再把 OCR/视觉模型不认的 HEIC 原样送下游。
-  const handleFileSelect = useCallback((files: FileList | File[]) => {
-    const fileArray = Array.from(files);
-    if (!fileArray.some(isHeicFile)) {
-      applySelectedFiles(fileArray);
-      return;
+    for (const entry of added) {
+      if (!isSelectedFile(entry) || !entry.pending) continue;
+      void preparePhoto(entry.file).then(
+        ready => replaceEntry(entry, ready ?? { rejection: entry.file.name }),
+        (error: unknown) => replaceEntry(entry, { rejection: error instanceof HeicConversionError
+          ? describeHeicConversionError(error, t)
+          : `${entry.file.name} · ${t('exam_sheet:aiGeneration.skipReason.read_failed')}` }),
+      );
     }
-    void prepareHeicFiles(fileArray).then(({ files: prepared, failures }) => {
-      for (const failure of failures) {
-        showGlobalNotification(
-          'error',
-          describeHeicConversionError(failure, t),
-          t('common:utils.notifications.heic_compat_title'),
-        );
-      }
-      if (prepared.length) applySelectedFiles(prepared);
-    });
-  }, [applySelectedFiles, t]);
+  }, [replaceEntry, sizeLimitMessage, t]);
 
   // 接收从题目集启动台拖入的初始文件：自动带入选择流程，消费后通知父组件清空。
   // 以引用记录已消费的数组：StrictMode（dev）双调用 effect 时不会把图片重复添加
@@ -915,35 +943,14 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
     onInitialFilesConsumed?.();
   }, [initialFiles, handleFileSelect, onInitialFilesConsumed]);
 
-  // 移除已选文件
-  const handleRemoveFile = useCallback((index: number) => {
+  const handleRemoveFile = useCallback((entry: FileInfo) => {
     preparedSourceRef.current = null;
     rangeRetrySessionRef.current = undefined;
     setRangeFailure(null);
     setSelectedSourceRanges([]);
     setRangeSelectionValid(false);
     setResumableSession(null);
-    setSelectedFiles(prev => {
-      const file = prev[index];
-      if (file?.previewUrl) {
-        URL.revokeObjectURL(file.previewUrl);
-      }
-      return prev.filter((_, i) => i !== index);
-    });
-  }, []);
-
-  // 清理预览 URL
-  // ★ Bug 修复：原实现以 selectedFiles 为依赖，每次追加文件都会把上一批列表里
-  //   仍在展示的 previewUrl 全部 revoke，导致缩略图变空白。改为仅在卸载时
-  //   统一释放（单个移除/清空路径已各自 revoke）。
-  const selectedFilesRef = useRef(selectedFiles);
-  selectedFilesRef.current = selectedFiles;
-  useEffect(() => {
-    return () => {
-      selectedFilesRef.current.forEach(f => {
-        if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
-      });
-    };
+    setBatches(current => current.map(batch => batch.filter(item => item !== entry)).filter(batch => batch.length));
   }, []);
 
   const handleClick = useCallback(() => {
@@ -965,12 +972,8 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
       void invoke<boolean>('cancel_question_bank_import', { importId: activeAttempt.id })
         .catch(() => undefined);
     }
-    selectedFiles.forEach(f => {
-      if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
-    });
-    setSelectedFiles([]);
+    setBatches([]);
     setStep('select');
-    setQbankName('');
     setError(null);
     setParsedQuestions([]);
     setLlmProgress({ percent: 0, message: '' });
@@ -991,7 +994,7 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
     setIsLLMProcessing(false);
     setIsCancelling(false);
     setShowCancelConfirm(false);
-  }, [selectedFiles]);
+  }, []);
 
   const handleCancelImport = useCallback(async () => {
     const attempt = activeImportAttemptRef.current;
@@ -1072,6 +1075,15 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
   }, [resumableSession, isLLMProcessing, beginImportAttempt, isCurrentImportAttempt, showSummary, captureRangeFailure, t]);
 
   const hasFiles = selectedFiles.length > 0;
+  const renderPhoto = (entry: FileInfo, className: string) => entry.preview ? (
+    <img ref={entry.preview} alt={entry.file.name} className={className}
+      onLoad={() => { if (entry.pending) replaceEntry(entry, { ...entry, pending: false }); }}
+      onError={() => { if (entry.pending) replaceEntry(entry, { rejection: entry.file.name }); }}
+    />
+  ) : (
+    <CircleNotch size={20} className="m-auto animate-spin" aria-label={t('exam_sheet:processing')} />
+  );
+
   const fileInputs = (
     <>
       <input
@@ -1227,12 +1239,8 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
                         className="relative aspect-square rounded-lg overflow-hidden bg-muted group"
                       >
                         {/* 试卷照片多为竖版：顶端对齐，缩略图露出题目开头而不是纸面中部空白 */}
-                        <img
-                          src={fileInfo.previewUrl || ''}
-                          alt={fileInfo.file.name}
-                          className="w-full h-full object-cover object-top"
-                        />
-                        <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); handleRemoveFile(index); }} className="absolute top-1 right-1 !rounded-full border border-border/50 bg-background/85 text-foreground shadow-sm hover:bg-background opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-100" aria-label={t('common:remove', { defaultValue: 'Remove' })}>
+                        {renderPhoto(fileInfo, 'h-full w-full object-cover object-top')}
+                        <DsButton variant="ghost" size="icon" iconOnly onClick={(e) => { e.stopPropagation(); handleRemoveFile(fileInfo); }} className="absolute top-1 right-1 !rounded-full border border-border/50 bg-background/85 text-foreground shadow-sm hover:bg-background opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(pointer:coarse)]:opacity-100" aria-label={t('common:remove', { defaultValue: 'Remove' })}>
                           <X size={12} />
                         </DsButton>
                       </div>
@@ -1246,7 +1254,8 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
                 <div className="space-y-2" data-testid="exam-uploader-selected-document">
                   {selectedFiles.map((info, index) => (
                 <div key={`${info.file.name}-${index}`} className="flex items-center gap-3 rounded-md bg-muted/50 px-3 py-2.5">
-                  <FileText size={20} className="flex-shrink-0 text-muted-foreground" />
+                  {info.category === 'image' ? renderPhoto(info, 'h-5 w-5 shrink-0 object-cover object-top')
+                    : <FileText size={20} className="flex-shrink-0 text-muted-foreground" />}
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-medium">{info.file.name}</div>
                     <div className="text-xs text-muted-foreground">
@@ -1257,7 +1266,7 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
                     variant="ghost"
                     size="icon"
                     iconOnly
-                    onClick={() => handleRemoveFile(index)}
+                    onClick={() => handleRemoveFile(info)}
                                         aria-label={t('exam_sheet:uploader.remove')}
                     title={t('exam_sheet:uploader.remove')}
                   >
@@ -1266,6 +1275,17 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
                 </div>
                   ))}
                 </div>
+              )}
+
+              {rejections.length > 0 && (
+                <details role="alert" className="min-w-0 break-words text-sm text-warning">
+                  <summary className={cn('cursor-pointer', touchRow)}>
+                    {rejections.some(item => item.oversized) ? sizeLimitMessage
+                      : hasFiles ? t('drag_drop:errors.some_files_rejected', { count: rejections.length })
+                      : t('exam_sheet:uploader.select_valid_file_error')}
+                  </summary>
+                  <ul>{rejections.map(({ rejection }, index) => <li key={index}>{rejection}</li>)}</ul>
+                </details>
               )}
 
               {/* 解析模型：图片与文档都经同一条模型管线；没有可选模型时不展示空下拉 */}
@@ -1568,12 +1588,12 @@ export const ExamSheetUploader: React.FC<ExamSheetUploaderProps> = ({
               )}
               <DsButton
                 onClick={() => void handleStartProcess(rangeFailure ? selectedSourceRanges : [])}
-                disabled={isLLMProcessing || (Boolean(rangeFailure) && !rangeSelectionValid)}
+                disabled={preparing || isLLMProcessing || (Boolean(rangeFailure) && !rangeSelectionValid)}
                 className="min-w-0 flex-1 gap-2 whitespace-normal"
                 data-testid="exam-uploader-start"
               >
-                {error ? <ArrowClockwise size={16} /> : <UploadSimple size={16} />}
-                {rangeFailure
+                {preparing ? <CircleNotch size={16} className="animate-spin" /> : error ? <ArrowClockwise size={16} /> : <UploadSimple size={16} />}
+                {preparing ? t('exam_sheet:processing') : rangeFailure
                   ? t('exam_sheet:uploader.ranges.process_selected', { defaultValue: 'Process selected ranges' })
                   : error ? t('common:retry') : t('exam_sheet:uploader.start_recognize')}
               </DsButton>
