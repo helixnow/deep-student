@@ -1429,6 +1429,52 @@ export default function BatchPracticeWorkspace({
       </div>
     );
 
+  const submitGrading = async (action: 'retry' | { correct: boolean; score?: number }) => {
+    if (!attempt || !result || busyRef.current || navigatingRef.current) return;
+    // Claim the write synchronously. Another grading control can fire before React disables it.
+    busyRef.current = true;
+    setBusy(true);
+    attemptMutationVersionRef.current += 1;
+    suppressCompletionToastRef.current = true;
+    const isCurrent = () => mounted.current && surfaceId.current === attempt.id;
+    try {
+      const updated = action === 'retry'
+        ? await practiceApi.retry(attempt.id, question.id)
+        : await practiceApi.grade(attempt.id, question.id, action.correct, action.score);
+      if (!isCurrent()) return;
+      attemptMutationVersionRef.current += 1;
+      setAttempt(updated);
+      setError(null);
+      if (action === 'retry') return;
+
+      const key = `${attempt.id}:${question.id}`;
+      const updatedResult = updated.results.find(row => row.question_id === question.id);
+      const score = action.score ?? (action.correct ? 100 : 0);
+      const persisted = action.score === undefined ? null : parsePracticeManualOverride(result.feedback);
+      setLocalOverrideMeta(prev => ({
+        ...prev,
+        [key]: {
+          score: updatedResult?.score ?? score,
+          status: updatedResult?.status ?? (action.correct ? 'correct' : score === 0 ? 'incorrect' : 'partial'),
+          originalScore: persisted?.originalScore ?? prev[key]?.originalScore
+            ?? (result.status === 'pending' || result.status === 'failed' ? null : result.score),
+          originalStatus: persisted?.originalStatus ?? prev[key]?.originalStatus ?? result.status,
+        },
+      }));
+      if (action.score !== undefined) {
+        setOverrideOpen(false);
+        showGlobalNotification('success', t('batch.manualScoreSaved'));
+      }
+      callbackRef.current?.();
+    } catch (error) {
+      suppressCompletionToastRef.current = false;
+      if (isCurrent()) setError(getErrorMessage(error));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  };
+
   const choiceReview = !!attempt && !!question.options?.length
     && ['single_choice', 'multiple_choice', 'indefinite_choice', 'other'].includes(question.questionType);
   const optionKeys = new Set(question.options?.map(option => option.key.toUpperCase()));
@@ -2271,22 +2317,7 @@ export default function BatchPracticeWorkspace({
                   <DsButton
                     variant="outline"
                     disabled={busy}
-                    onClick={async () => {
-                      attemptMutationVersionRef.current += 1;
-                      suppressCompletionToastRef.current = true;
-                      setBusy(true);
-                      try {
-                        const updated = await practiceApi.retry(attempt.id, question.id);
-                        attemptMutationVersionRef.current += 1;
-                        setAttempt(updated);
-                        setError(null);
-                      } catch (error) {
-                        suppressCompletionToastRef.current = false;
-                        setError(getErrorMessage(error));
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
+                    onClick={() => void submitGrading('retry')}
                   >
                     <ArrowClockwise size={16} />
                     {t('batch.retryGrading')}
@@ -2299,36 +2330,7 @@ export default function BatchPracticeWorkspace({
                         key={String(correct)}
                         variant="outline"
                         disabled={busy}
-                        onClick={async () => {
-                          const prevScore = result?.score ?? null;
-                          const prevStatus = result?.status ?? null;
-                          attemptMutationVersionRef.current += 1;
-                          suppressCompletionToastRef.current = true;
-                          setBusy(true);
-                          try {
-                            const updated = await practiceApi.grade(attempt.id, question.id, correct);
-                            attemptMutationVersionRef.current += 1;
-                            const key = `${attempt.id}:${question.id}`;
-                            const updatedResult = updated.results.find((r) => r.question_id === question.id);
-                            setLocalOverrideMeta((prev) => ({
-                              ...prev,
-                              [key]: {
-                                score: updatedResult?.score ?? (correct ? 100 : 0),
-                                status: updatedResult?.status ?? (correct ? 'correct' : 'incorrect'),
-                                originalScore: prev[key]?.originalScore ?? (prevStatus !== 'pending' && prevStatus !== 'failed' ? prevScore : null),
-                                originalStatus: prev[key]?.originalStatus ?? prevStatus,
-                              },
-                            }));
-                            setAttempt(updated);
-                            setError(null);
-                            callbackRef.current?.();
-                          } catch (error) {
-                            suppressCompletionToastRef.current = false;
-                            setError(getErrorMessage(error));
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
+                        onClick={() => void submitGrading({ correct })}
                       >
                         {correct ? <Check size={16} /> : <X size={16} />}
                         {t(correct ? 'batch.markCorrect' : 'batch.markWrong')}
@@ -2418,53 +2420,8 @@ export default function BatchPracticeWorkspace({
                           size="sm"
                           disabled={busy || !validScore}
                           data-testid="practice-manual-override-save"
-                          onClick={async () => {
-                            if (!validScore) return;
-                            const prevScore = result?.score ?? null;
-                            const prevStatus = result?.status ?? null;
-                            const existingPersisted = parsePracticeManualOverride(result?.feedback);
-                            attemptMutationVersionRef.current += 1;
-                            suppressCompletionToastRef.current = true;
-                            setBusy(true);
-                            try {
-                              const updated = await practiceApi.grade(
-                                attempt.id,
-                                question.id,
-                                overrideScore >= 80,
-                                overrideScore,
-                              );
-                              attemptMutationVersionRef.current += 1;
-                              const key = `${attempt.id}:${question.id}`;
-                              const updatedResult = updated.results.find((r) => r.question_id === question.id);
-                              setLocalOverrideMeta((prev) => ({
-                                ...prev,
-                                [key]: {
-                                  score: updatedResult?.score ?? overrideScore,
-                                  status: updatedResult?.status ?? (overrideScore === 0 ? 'incorrect' : overrideScore >= 80 ? 'correct' : 'partial'),
-                                  originalScore:
-                                    existingPersisted?.originalScore
-                                    ?? prev[key]?.originalScore
-                                    ?? (prevStatus !== 'pending' && prevStatus !== 'failed' ? prevScore : null),
-                                  originalStatus:
-                                    existingPersisted?.originalStatus
-                                    ?? prev[key]?.originalStatus
-                                    ?? prevStatus,
-                                },
-                              }));
-                              setAttempt(updated);
-                              setError(null);
-                              setOverrideOpen(false);
-                              showGlobalNotification(
-                                'success',
-                                t('batch.manualScoreSaved'),
-                              );
-                              callbackRef.current?.();
-                            } catch (error) {
-                              suppressCompletionToastRef.current = false;
-                              setError(getErrorMessage(error));
-                            } finally {
-                              setBusy(false);
-                            }
+                          onClick={() => {
+                            if (validScore) void submitGrading({ correct: overrideScore >= 80, score: overrideScore });
                           }}
                         >
                           <Check size={14} />
