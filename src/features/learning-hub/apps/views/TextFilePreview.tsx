@@ -33,6 +33,7 @@ import { ArrowCounterClockwise, ArrowsDownUp, CaretDown, CaretUp, Check, Copy, D
 import { useTranslation } from 'react-i18next';
 import { DsButton } from '@/components/ui/DsButton';
 import { AppMenu, AppMenuContent, AppMenuItem, AppMenuSeparator, AppMenuTrigger } from '@/components/ui/app-menu';
+import { publishPreviewSelection } from '@/events/filePreviewSelection';
 import { useEventRegistry } from '@/hooks/useEventRegistry';
 import { isWorkbenchHostEnabled, launchWorkbenchApp } from '@/shared/workbenchHost';
 import {
@@ -381,16 +382,16 @@ const CopyTextButton: React.FC<{ text: string; menuLabel?: string }> = ({ text, 
   }
 
   return (
-    <button
-      type="button"
+    <DsButton
+      variant="ghost"
+      size="sm"
       onClick={handleCopy}
-      // 📱 触屏：放大到 ≥44px 触控目标（桌面保持紧凑内联尺寸）
-      className="ui-state-colors inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-2.5"
+      className="gap-1 rounded px-1.5 hover:bg-muted [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-2.5"
       aria-label={t('learningHub:filePreview.copy')}
     >
       {copied ? <Check size={12} className="text-success" aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
       <span>{copied ? t('learningHub:filePreview.copied') : t('learningHub:filePreview.copy')}</span>
-    </button>
+    </DsButton>
   );
 };
 
@@ -627,7 +628,7 @@ const markdownComponents = {
     if (!className && !text.includes('\n')) {
       return (
         <code
-          className="rounded bg-muted px-1.5 py-0.5 font-mono text-[0.875em] font-normal text-foreground before:content-none after:content-none"
+          className="rounded bg-muted px-1.5 py-0.5 font-mono text-sm font-normal text-foreground before:content-none after:content-none"
           {...props}
         >
           {children}
@@ -975,20 +976,15 @@ const CsvTable: React.FC<CsvTableProps> = ({
     const table = tableRef.current;
     if (!table || !isActive) return;
     // The table must still be connected for this final event to bubble.
-    return () => {
-      table.dispatchEvent(new CustomEvent('file-preview-selection', { bubbles: true, detail: {} }));
-    };
+    return () => publishPreviewSelection(table);
   }, [isActive]);
   useEffect(() => {
     if (!isActive) return;
-    tableRef.current?.dispatchEvent(new CustomEvent('file-preview-selection', {
-      bubbles: true,
-      detail: summary ? {
-        selectedText: summary.text,
-        locator: 'cells:' + summary.locator,
-        anchorUri: reference?.anchorUri,
-      } : {},
-    }));
+    publishPreviewSelection(tableRef.current, summary ? {
+      selectedText: summary.text,
+      locator: 'cells:' + summary.locator,
+      anchorUri: reference?.anchorUri,
+    } : {});
   }, [summary, reference, isActive]);
 
   const rows = useMemo(() => {
@@ -1904,10 +1900,10 @@ const TextFilePreviewComponent: React.FC<TextFilePreviewProps> = ({
           <FileMetaBar ext={ext} items={textMetaItems} copyText={content} />
           {truncationNotice && <div className="px-4">{truncationNotice}</div>}
         </div>
-        <div className="flex w-max min-w-full items-stretch">
+        <div className="isolate flex w-max min-w-full items-stretch">
           <div
             aria-hidden="true"
-            className="tfp-gutter sticky left-0 z-[1] shrink-0 select-none border-r border-border/60 bg-background py-3 pl-4 pr-3 text-right font-mono text-sm leading-6 text-muted-foreground/50"
+            className="tfp-gutter sticky left-0 z-sticky shrink-0 select-none border-r border-border/60 bg-background py-3 pl-4 pr-3 text-right font-mono text-sm leading-6 text-muted-foreground/50"
           >
             {gutterRows}
           </div>

@@ -73,10 +73,8 @@ import { type OpenTab, type SplitViewState, MAX_TABS, createTab } from './types/
 import { TabBar } from './components/TabBar';
 import { TabPanelContainer } from './apps/TabPanelContainer';
 import { COMMAND_EVENTS, useCommandEvents } from '@/command-palette/hooks/useCommandEvents';
-import {
-  hasContentSaveHandler,
-  saveContentNow,
-} from '@/features/workbench/apps/content/contentDirtyRegistry';
+import { dispatchTypedEvent } from '@/events';
+import { hasContentSaveHandler, saveContentNow } from '@/shared/content/contentDirtyRegistry';
 import { ContentCloseConfirmationHost } from '@/features/workbench/apps/content/ContentCloseConfirmation';
 import { confirmTabClose, isTabDirty, requestCloseTabs } from './closeTabGate';
 import { NotesChromeSlotContext } from '@/features/notes/notesChromeSlot';
@@ -123,9 +121,7 @@ export const LearningHubPage: React.FC = () => {
                 onCreateAndOpen={handleCreateAndOpen}
                 // 📱 修复：之前未接线，抽屉里的「新建文件夹」点了没有任何反应。
                 // 复用 LearningHubSidebar 已监听的命令事件（learningHub:create-folder）。
-                onNewFolder={() => {
-                  window.dispatchEvent(new CustomEvent('learningHub:create-folder'));
-                }}
+                onNewFolder={() => dispatchTypedEvent('learningHub:create-folder')}
                 onClose={() => setScreenPosition('center')}
                 createDisabled={!finderViewCapabilities.canCreate}
                 // 📱 修复：之前未接线 searchQuery/onSearchChange，抽屉搜索框输入无效

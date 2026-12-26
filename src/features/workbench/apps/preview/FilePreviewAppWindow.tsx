@@ -17,6 +17,9 @@ import {
 import UnifiedAppPanel from '@/features/learning-hub/apps/UnifiedAppPanel';
 import { useReferenceToChat, type SourceType } from '@/features/learning-hub/useReferenceToChat';
 import { useSelectionTargetSessionId } from '@/shared/selection/SelectionTargetSessionContext';
+import { registerEventEntries } from '@/hooks/useEventRegistry';
+import { subscribePreviewSelection, type PreviewSelectionMetadata } from '@/events/filePreviewSelection';
+import { isIOS, isMacOS } from '@/utils/platform';
 import { selectionAnchor } from '@/dstu/selectionAnchor';
 import type { DstuNode } from '@/dstu/types';
 import { MAX_SEARCH_MATCHES, PreviewSearchContext, type CellSearchResults } from '@/components/shared/PreviewSearchContext';
@@ -60,7 +63,7 @@ import './FilePreviewAppWindow.css';
 
 const PRINT_CLEANUP_TIMEOUT_MS = 60_000;
 
-const IS_MAC = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform ?? '');
+const IS_MAC = isMacOS() || isIOS();
 
 function shortcutLabel(key: string): string {
   return IS_MAC ? `⌘${key}` : `Ctrl+${key}`;
@@ -77,11 +80,7 @@ interface SearchState {
   current: number;
 }
 
-export interface PreviewSelectionMetadata {
-  selectedText?: string;
-  locator?: string;
-  anchorUri?: string;
-}
+export type { PreviewSelectionMetadata };
 
 export function getPreviewHighlightNames(instanceKey: string | null): {
   all: string;
@@ -550,11 +549,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
     setPreviewSelection({});
     const root = previewRootRef.current;
     if (!root) return;
-    const handleSelection = (event: Event) => {
-      setPreviewSelection((event as CustomEvent<PreviewSelectionMetadata>).detail ?? {});
-    };
-    root.addEventListener('file-preview-selection', handleSelection);
-    return () => root.removeEventListener('file-preview-selection', handleSelection);
+    return subscribePreviewSelection(root, setPreviewSelection);
   }, [resourceId]);
 
   const navigateSearch = useCallback((delta: number) => {
@@ -637,8 +632,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
       else if (action === 'open') void handleOpen();
       else if (action === 'reveal') void handleReveal();
     };
-    root.addEventListener('file-preview-shell-action', handleShellAction);
-    return () => root.removeEventListener('file-preview-shell-action', handleShellAction);
+    return registerEventEntries([{ target: root, type: 'file-preview-shell-action', listener: handleShellAction }]);
   }, [handleOpen, handleReveal, handleSave, resourceId]);
 
   const handlePrint = useCallback(() => {
@@ -674,7 +668,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
         timeoutId = null;
       }
       root.removeAttribute('data-file-preview-printing');
-      window.removeEventListener('afterprint', cleanup);
+      unregisterPrint();
       if (mediaQuery && typeof mediaQuery.removeEventListener === 'function') {
         mediaQuery.removeEventListener('change', onMediaChange);
       }
@@ -683,7 +677,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
       }
     };
     printCleanupRef.current = cleanup;
-    window.addEventListener('afterprint', cleanup);
+    const unregisterPrint = registerEventEntries([{ target: 'window', type: 'afterprint', listener: cleanup }]);
     if (mediaQuery && typeof mediaQuery.addEventListener === 'function') {
       mediaQuery.addEventListener('change', onMediaChange);
     }
@@ -775,8 +769,7 @@ const FilePreviewAppWindowInner: React.FC<AppWindowProps> = ({
         void handleSave();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return registerEventEntries([{ target: 'window', type: 'keydown', listener: onKeyDown as EventListener }]);
   }, [busyAction, canSearch, closeSearch, handlePrint, handleSave, isActive, navigateSearch, node, openSearchPanel, resourceId, searchOpen]);
 
   const handleSearchInputKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {

@@ -20,13 +20,12 @@ import { dstu } from '@/dstu';
 import { reportError } from '@/shared/result';
 import type { DstuNode } from '@/dstu/types';
 import type { ResourceType } from '../types';
-import type { ContentSaveState } from '@/features/workbench/apps/content/contentDirtyRegistry';
-import type { NoteBreadcrumbItem } from '@/features/notes/components/NotesEditorHeader';
+import type { ContentSaveState } from '@/shared/content';
 import { DsButton } from '@/components/ui/DsButton';
 import { AppContentErrorBoundary } from './AppContentErrorBoundary';
 
 // 🔧 修复：NoteContentView 不使用懒加载（避免 Suspense 导致 Crepe 初始化卡住）
-import NoteContentView from './views/NoteContentView';
+import NoteContentView, { type NoteBreadcrumbProps } from './views/NoteContentView';
 
 // 懒加载其他资源类型的内容视图
 const TextbookContentView = lazy(() => import('./views/TextbookContentView'));
@@ -42,7 +41,7 @@ const MindMapContentView = lazy(() => import('@/features/mindmap/MindMapContentV
 // 类型定义
 // ============================================================================
 
-export interface UnifiedAppPanelProps {
+export interface UnifiedAppPanelProps extends NoteBreadcrumbProps {
   /** 资源类型 */
   type: ResourceType;
   /** 资源 ID */
@@ -86,15 +85,11 @@ export interface UnifiedAppPanelProps {
   externalSettingsNavigation?: boolean;
   /** 外部设置标签当前是否选中（仅与 externalSettingsNavigation 配合使用） */
   externalSettingsOpen?: boolean;
-  /** DSTU 笔记面包屑路径（由工作区或资源库宿主提供） */
-  noteBreadcrumbs?: readonly NoteBreadcrumbItem[];
-  /** 点击面包屑文件夹/笔记项时的宿主定位回调 */
-  onNoteBreadcrumbClick?: (item: NoteBreadcrumbItem) => void;
   /** 右侧常驻大纲已展开时隐藏画布右侧悬浮目录，避免双大纲重叠 */
   suppressFloatingToc?: boolean;
 }
 
-export interface ContentViewProps {
+export interface ContentViewProps extends NoteBreadcrumbProps {
   /** DSTU 节点数据 */
   node: DstuNode;
   /** 展示路径可能不含 ID，读写始终使用 node.path。 */
@@ -123,10 +118,6 @@ export interface ContentViewProps {
   externalSettingsNavigation?: boolean;
   /** 宿主设置标签的受控选中状态 */
   externalSettingsOpen?: boolean;
-  /** DSTU 笔记面包屑路径 */
-  noteBreadcrumbs?: readonly NoteBreadcrumbItem[];
-  /** 点击面包屑项回调 */
-  onNoteBreadcrumbClick?: (item: NoteBreadcrumbItem) => void;
   /** 右侧大纲面板常驻展开时抑制画布悬浮目录 */
   suppressFloatingToc?: boolean;
 }
@@ -420,13 +411,13 @@ export const UnifiedAppPanel: React.FC<UnifiedAppPanelProps> = ({
             variant="outline"
             size="sm"
             onClick={() => setLocalReloadNonce((n) => n + 1)}
-            className="gap-1.5 [@media(pointer:coarse)]:!min-h-11"
+            className="gap-1.5"
           >
             <ArrowClockwise size={14} aria-hidden="true" />
             {t('common:reload')}
           </DsButton>
           {onClose && (
-            <DsButton variant="ghost" size="sm" className="[@media(pointer:coarse)]:!min-h-11" onClick={onClose}>
+            <DsButton variant="ghost" size="sm" onClick={onClose}>
               {t('common:close')}
             </DsButton>
           )}
