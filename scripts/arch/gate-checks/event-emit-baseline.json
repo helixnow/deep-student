@@ -122,41 +122,6 @@
   },
   {
    "rule": "unemitted-event",
-   "file": "src/engines/TemplateAIEngine.ts",
-   "event": "template_ai_stream_${…}",
-   "count": 1,
-   "reason": "TemplateAIEngine 无任何 import 方、也不调用任何命令（死代码）；_start/_error/_cancelled 后缀被通用 `${…}_start` 等发射模式过近似覆盖"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/engines/TemplateAIEngine.ts",
-   "event": "template_ai_stream_${…}_end",
-   "count": 1,
-   "reason": "TemplateAIEngine 无任何 import 方、也不调用任何命令（死代码）；_start/_error/_cancelled 后缀被通用 `${…}_start` 等发射模式过近似覆盖"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/engines/TemplateAIEngine.ts",
-   "event": "template_ai_stream_${…}_json",
-   "count": 1,
-   "reason": "TemplateAIEngine 无任何 import 方、也不调用任何命令（死代码）；_start/_error/_cancelled 后缀被通用 `${…}_start` 等发射模式过近似覆盖"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/engines/TemplateAIEngine.ts",
-   "event": "template_ai_stream_${…}_reasoning",
-   "count": 1,
-   "reason": "TemplateAIEngine 无任何 import 方、也不调用任何命令（死代码）；_start/_error/_cancelled 后缀被通用 `${…}_start` 等发射模式过近似覆盖"
-  },
-  {
-   "rule": "unemitted-event",
-   "file": "src/engines/TemplateAIEngine.ts",
-   "event": "template_ai_stream_${…}_usage",
-   "count": 1,
-   "reason": "TemplateAIEngine 无任何 import 方、也不调用任何命令（死代码）；_start/_error/_cancelled 后缀被通用 `${…}_start` 等发射模式过近似覆盖"
-  },
-  {
-   "rule": "unemitted-event",
    "file": "src/features/chat/workspace/events.ts",
    "event": "workspace_subagent_retry",
    "count": 1,
