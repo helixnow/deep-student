@@ -5,15 +5,11 @@ import {
   isQbankAgentModifyPayload,
   useQbankAgentDiffStore,
 } from '@/stores/qbankAgentDiffStore';
-import {
-  QBANK_FOCUS_EVENT,
-  type QbankFocusEventDetail,
-  QBANK_REFRESH_EVENT,
-  isQbankInlineEditorActive,
-} from '@/features/workbench/agent/drivers/qbankDriver';
-import { collectDomainEntityIds } from '@/features/workbench/agent/domainEvents';
-import { agentFlash, agentFlashMany } from '@/features/workbench/agent/visuals/agentFlash';
-import type { DomainChangePayload } from '@/features/workbench/agent/types';
+import { addTypedEventListener } from '@/events';
+import { collectDomainEntityIds } from '@/events/domainEntityIds';
+import { QBANK_FOCUS_EVENT } from '@/events/examQuestionFocus';
+import { isQbankInlineEditorActive, QBANK_REFRESH_EVENT, type QbankFocusEventDetail } from '@/events/qbank';
+import { agentFlash, agentFlashMany } from '@/shared/utils/agentFlash';
 import type { PracticeMode, Question } from '@/api/questionBankApi';
 import type { GradingMode } from '@/api/practiceApi';
 import {
@@ -21,6 +17,15 @@ import {
   extractQuestionIdFromAnchor,
 } from '../examQuestionInterop';
 import type { ViewMode } from './ExamViewPrimitives';
+
+// qbank:refresh can also come from local imports, including events with no detail.
+// Keep only what the view uses instead of rebuilding a workbench domain event.
+interface RefreshBatch {
+  ids: Set<string>;
+  latest?: { ids: string[]; runId?: string };
+  agentModified: boolean;
+  agentRunId?: string;
+}
 
 export interface UseExamDomainRefreshAndAnchorsOptions {
   sessionId: string;
@@ -75,15 +80,11 @@ export function useExamDomainRefreshAndAnchors({
 }: UseExamDomainRefreshAndAnchorsOptions) {
   // A domain refresh may arrive while an inline editor has focus elsewhere.
   // Keep the latest request until the editor reports that its draft is clean.
-  const pendingQbankRefreshRef = useRef<DomainChangePayload | undefined>(undefined);
-  const hasPendingQbankRefreshRef = useRef(false);
+  const pendingQbankRefreshRef = useRef<RefreshBatch | null>(null);
   // 域刷新去抖队列：批量变更会连发多个 qbank:refresh，合并为一次刷新。
   // 放 ref 而非 effect 局部变量：监听 effect 依赖频繁变化会重建，队列必须存活
   const qbankRefreshDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const queuedRefreshEntityIdsRef = useRef<string[]>([]);
-  const queuedRefreshPayloadRef = useRef<DomainChangePayload | undefined>(undefined);
-  const queuedRefreshAgentModifyRef = useRef(false);
-  const queuedRefreshRunIdRef = useRef<string | undefined>(undefined);
+  const queuedRefreshRef = useRef<RefreshBatch | null>(null);
   const pendingAgentReconcileRef = useRef(false);
   const [agentRefreshTick, setAgentRefreshTick] = useState(0);
   const revealSequencerRef = useRef(createQuestionRevealSequencer());
@@ -96,32 +97,13 @@ export function useExamDomainRefreshAndAnchors({
   // 否则 deps（questions 等）一变就取消，被延迟的刷新会静默丢失
   const qbankDeferredEditorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // 会话切换：清空上一会话排队中的域刷新（entityIds 属于旧会话，不能串台）
-  useEffect(() => {
-    pendingQbankRefreshRef.current = undefined;
-    hasPendingQbankRefreshRef.current = false;
-    flushPendingQbankRefreshRef.current = null;
-    if (qbankRefreshDebounceTimerRef.current) {
-      clearTimeout(qbankRefreshDebounceTimerRef.current);
-      qbankRefreshDebounceTimerRef.current = null;
-    }
-    if (qbankDeferredEditorTimerRef.current) {
-      clearTimeout(qbankDeferredEditorTimerRef.current);
-      qbankDeferredEditorTimerRef.current = null;
-    }
-    queuedRefreshEntityIdsRef.current = [];
-    queuedRefreshPayloadRef.current = undefined;
-    queuedRefreshAgentModifyRef.current = false;
-    queuedRefreshRunIdRef.current = undefined;
+  // Clear both queues on session change or unmount, never on listener re-registration.
+  useEffect(() => () => {
+    pendingQbankRefreshRef.current = null;
+    queuedRefreshRef.current = null;
     pendingAgentReconcileRef.current = false;
     pendingAnchorRevealRef.current = null;
     revealSequencerRef.current.cancel();
-  }, [sessionId, flushPendingQbankRefreshRef]);
-
-  // 卸载时清理仍在排队的域刷新 timer（防止卸载后触发无意义的刷新）
-  useEffect(() => () => {
-    revealSequencerRef.current.cancel();
-    pendingAnchorRevealRef.current = null;
     if (qbankRefreshDebounceTimerRef.current) {
       clearTimeout(qbankRefreshDebounceTimerRef.current);
       qbankRefreshDebounceTimerRef.current = null;
@@ -130,7 +112,7 @@ export function useExamDomainRefreshAndAnchors({
       clearTimeout(qbankDeferredEditorTimerRef.current);
       qbankDeferredEditorTimerRef.current = null;
     }
-  }, []);
+  }, [sessionId, flushPendingQbankRefreshRef]);
 
   /**
    * ACR R1-15：消费 qbankDriver 派发的域刷新 / 聚焦事件。
@@ -138,20 +120,10 @@ export function useExamDomainRefreshAndAnchors({
    * - 聚焦：打开对应题目并 flash
    */
   useEffect(() => {
-    const flashIds = (entityIds: string[] | undefined, payload?: DomainChangePayload) => {
-      const scope = agentFlashRootRef.current;
-      if (!scope) return;
-      const ids =
-        (entityIds?.length ? entityIds : null) ??
-        (payload ? collectDomainEntityIds(payload) : []);
-      agentFlashMany('exam', ids, { scope });
-    };
-
-    const runLocalRefresh = (payload?: DomainChangePayload, mergedEntityIds?: string[]) => {
+    const runLocalRefresh = (batch: RefreshBatch, afterDraft = false) => {
       const currentDraft = draftStateRef.current;
       if (currentDraft.examId === sessionId && currentDraft.dirty) {
-        pendingQbankRefreshRef.current = payload;
-        hasPendingQbankRefreshRef.current = true;
+        pendingQbankRefreshRef.current = batch;
         return;
       }
 
@@ -161,30 +133,27 @@ export function useExamDomainRefreshAndAnchors({
         }
         qbankDeferredEditorTimerRef.current = setTimeout(() => {
           qbankDeferredEditorTimerRef.current = null;
-          runLocalRefresh(payload, mergedEntityIds);
+          runLocalRefresh(batch, afterDraft);
         }, 800);
         return;
       }
 
-      const isAgentModify = isQbankAgentModifyPayload(payload);
-      if (isAgentModify) {
-        useQbankAgentDiffStore
-          .getState()
-          .stageBeforeRefresh(
-            sessionId,
-            questionsRef.current,
-            mergedEntityIds?.length ? mergedEntityIds : payload?.entityIds,
-            payload?.runId,
-          );
+      // A deferred local refresh keeps the latest request. Agent diffs need the whole batch.
+      const ids = afterDraft && !batch.agentModified ? batch.latest?.ids ?? [] : [...batch.ids];
+      if (batch.agentModified) {
+        useQbankAgentDiffStore.getState().stageBeforeRefresh(
+          sessionId, questionsRef.current, ids, batch.agentRunId ?? batch.latest?.runId,
+        );
       }
 
       void refreshQuestionsAndStats()
         .then(() => {
-          if (isAgentModify) {
+          if (batch.agentModified) {
             pendingAgentReconcileRef.current = true;
             setAgentRefreshTick((tick) => tick + 1);
           }
-          flashIds(mergedEntityIds?.length ? mergedEntityIds : payload?.entityIds, payload);
+          const scope = agentFlashRootRef.current;
+          if (scope) agentFlashMany('exam', ids, { scope });
         })
         .catch((err: unknown) => {
           debugLog.warn('[ExamContentView] qbank://changed refresh failed:', err);
@@ -192,75 +161,39 @@ export function useExamDomainRefreshAndAnchors({
     };
 
     const flushPendingRefresh = () => {
-      const currentDraft = draftStateRef.current;
-      if (
-        !hasPendingQbankRefreshRef.current
-        || (currentDraft.examId === sessionId && currentDraft.dirty)
-      ) {
-        return;
-      }
-      const payload = pendingQbankRefreshRef.current;
-      pendingQbankRefreshRef.current = undefined;
-      hasPendingQbankRefreshRef.current = false;
-      runLocalRefresh(payload);
+      const pending = pendingQbankRefreshRef.current;
+      if (!pending) return;
+      pendingQbankRefreshRef.current = null;
+      runLocalRefresh(pending, true);
     };
     flushPendingQbankRefreshRef.current = flushPendingRefresh;
 
-    const onRefresh = (ev: Event) => {
-      const detail = (ev as CustomEvent<DomainChangePayload>).detail;
+    const onRefresh = (detail: Record<string, unknown> | null) => {
+      const batch: RefreshBatch = queuedRefreshRef.current ?? { ids: new Set(), agentModified: false };
+      queuedRefreshRef.current = batch;
       if (detail) {
-        const incomingIds = collectDomainEntityIds(detail);
-        queuedRefreshEntityIdsRef.current.push(...incomingIds);
+        const ids = collectDomainEntityIds(detail);
+        const runId = typeof detail.runId === 'string' ? detail.runId : undefined;
+        const latestIds = Array.isArray(detail.entityIds) && detail.entityIds.length ? detail.entityIds : ids;
+        batch.latest = { ids: latestIds, runId };
+        for (const id of ids) batch.ids.add(id);
         if (isQbankAgentModifyPayload(detail)) {
-          queuedRefreshAgentModifyRef.current = true;
-          if (typeof detail.runId === 'string' && detail.runId) {
-            queuedRefreshRunIdRef.current = detail.runId;
-          }
-          useQbankAgentDiffStore
-            .getState()
-            .stageBeforeRefresh(
-              sessionId,
-              questionsRef.current,
-              incomingIds.length > 0 ? incomingIds : detail.entityIds,
-              detail.runId,
-            );
+          batch.agentModified = true;
+          if (runId) batch.agentRunId = runId;
+          useQbankAgentDiffStore.getState().stageBeforeRefresh(sessionId, questionsRef.current, ids, runId);
         }
-        queuedRefreshPayloadRef.current = detail;
       }
       if (qbankRefreshDebounceTimerRef.current) {
         clearTimeout(qbankRefreshDebounceTimerRef.current);
       }
       qbankRefreshDebounceTimerRef.current = setTimeout(() => {
         qbankRefreshDebounceTimerRef.current = null;
-        const mergedIds = Array.from(new Set(queuedRefreshEntityIdsRef.current));
-        const rawPayload = queuedRefreshPayloadRef.current;
-        const wasAgentModify = queuedRefreshAgentModifyRef.current;
-        const latchedRunId = queuedRefreshRunIdRef.current;
-        queuedRefreshEntityIdsRef.current = [];
-        queuedRefreshPayloadRef.current = undefined;
-        queuedRefreshAgentModifyRef.current = false;
-        queuedRefreshRunIdRef.current = undefined;
-
-        const effectivePayload =
-          wasAgentModify && rawPayload
-            ? {
-                ...rawPayload,
-                source: 'agent' as const,
-                action:
-                  isQbankAgentModifyPayload(rawPayload) && rawPayload.action
-                    ? rawPayload.action
-                    : 'changed',
-                entityIds: mergedIds,
-                ...(latchedRunId ? { runId: latchedRunId } : {}),
-              }
-            : rawPayload;
-
-        runLocalRefresh(effectivePayload, mergedIds);
+        queuedRefreshRef.current = null;
+        runLocalRefresh(batch);
       }, 200);
     };
 
-    const onFocus = (ev: Event) => {
-      const detail = (ev as CustomEvent<QbankFocusEventDetail & { groupId?: string; browseOnly?: boolean }>).detail;
+    const onFocus = (detail: QbankFocusEventDetail & { groupId?: string; browseOnly?: boolean }) => {
       if (detail?.targetScopeId && detail.targetScopeId !== focusScopeId) return;
       if (detail?.targetResourceId && detail.targetResourceId !== sessionId) return;
       const questionId = detail?.questionId;
@@ -293,11 +226,11 @@ export function useExamDomainRefreshAndAnchors({
       detail.acknowledge?.({ handled, previousQuestionId });
     };
 
-    window.addEventListener(QBANK_REFRESH_EVENT, onRefresh);
-    window.addEventListener(QBANK_FOCUS_EVENT, onFocus);
+    const stopRefresh = addTypedEventListener(QBANK_REFRESH_EVENT, onRefresh);
+    const stopFocus = addTypedEventListener(QBANK_FOCUS_EVENT, onFocus);
     return () => {
-      window.removeEventListener(QBANK_REFRESH_EVENT, onRefresh);
-      window.removeEventListener(QBANK_FOCUS_EVENT, onFocus);
+      stopRefresh();
+      stopFocus();
       if (flushPendingQbankRefreshRef.current === flushPendingRefresh) {
         flushPendingQbankRefreshRef.current = null;
       }
@@ -490,19 +423,14 @@ export function useExamDomainRefreshAndAnchors({
   useEffect(() => {
     if (interopIds.length === 0) return;
     const idSet = new Set(interopIds);
-    const onHostFocusQbank = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{ bankId?: string; questionId?: string; splitIfClosed?: boolean }>
-      ).detail;
+    return addTypedEventListener<{ bankId?: string; questionId?: string; splitIfClosed?: boolean }>('DSTU_FOCUS_QBANK', detail => {
       if (!detail?.bankId || !idSet.has(detail.bankId)) return;
       const token = revealSequencerRef.current.next();
       const targetId = detail.questionId?.trim() || null;
       if (!revealQuestionInView(targetId, true, token) && targetId && questionsRef.current.length === 0) {
         pendingAnchorRevealRef.current = { questionId: targetId, pulse: true, token };
       }
-    };
-    window.addEventListener('DSTU_FOCUS_QBANK', onHostFocusQbank);
-    return () => window.removeEventListener('DSTU_FOCUS_QBANK', onHostFocusQbank);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- interopKey summarizes interopIds stably
   }, [interopKey, revealQuestionInView]);
 
