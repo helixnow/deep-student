@@ -77,38 +77,16 @@ function makeCard(id: string, extra: Partial<ReviewCard> = {}): ReviewCard {
 function resetStore(cards: ReviewCard[] = []): void {
   stopFsrsDayRolloverTimer();
   useFsrsReviewStore.setState({
+    ...useFsrsReviewStore.getInitialState(),
     screen: 'session',
     sessionMode: 'due',
     dueCards: cards,
     dueTotal: cards.length,
     queue: cards,
-    queueIndex: 0,
     flipped: true,
     flippedAtMs: Date.now(),
-    loading: false,
-    ratingBusy: false,
-    error: null,
-    errorKind: null,
-    lastRated: null,
-    lastReview: null,
-    reviewHistory: [],
-    lastSuspended: null,
-    retryBatchRequest: null,
-    sessionRatedCount: 0,
-    sessionAgainCount: 0,
-    sessionAgainCardIds: [],
-    sessionRatingCounts: { 1: 0, 2: 0, 3: 0, 4: 0 },
-    sessionStreak: 0,
-    sessionBestStreak: 0,
     sessionStartedAtMs: Date.now(),
-    remainingDueAfterSession: null,
-    ratingPreviews: null,
-    lastSchedule: null,
-    recentLocalLogIds: [],
-    pendingExternalRateIds: [],
-    pendingExternalRatePairs: [],
-    pendingRateOp: null,
-  });
+  }, true);
 }
 
 describe('G16 fsrsReviewStore undo, self-echo race, and formatInterval regressions', () => {
