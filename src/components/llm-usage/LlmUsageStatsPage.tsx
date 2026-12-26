@@ -1,3 +1,4 @@
+import { callerName } from './callerName';
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -164,13 +165,6 @@ export const LlmUsageStatsPage: React.FC<LlmUsageStatsPageProps> = ({ onBack, em
     return `${(ms / 1000).toFixed(1)}s`;
   };
 
-  const getCallerDisplayName = (callerType: string): string => {
-    const normalized = callerType.startsWith('other:') ? 'other' : callerType;
-    const key = `callerTypes.${normalized}`;
-    const translated = t(key);
-    return translated !== key ? translated : callerType;
-  };
-
   const getProviderDisplayName = (providerId?: string): string => {
     if (!providerId?.trim()) {
       return t('recent.unknownProvider');
@@ -213,7 +207,7 @@ export const LlmUsageStatsPage: React.FC<LlmUsageStatsPageProps> = ({ onBack, em
   }));
 
   const callerPieData = byCaller.map((c, i) => ({
-    name: getCallerDisplayName(c.callerType),
+    name: callerName(c, t),
     value: Number(c.requestCount),
     fill: DESIGN.colors.chart[i % DESIGN.colors.chart.length],
   }));
@@ -465,7 +459,7 @@ export const LlmUsageStatsPage: React.FC<LlmUsageStatsPageProps> = ({ onBack, em
                       <TableRow key={call.id}>
                         <TableCell className="font-mono text-xs">{call.modelId}</TableCell>
                         <TableCell>{getProviderDisplayName(call.providerId)}</TableCell>
-                        <TableCell>{getCallerDisplayName(call.callerType)}</TableCell>
+                        <TableCell>{callerName(call, t)}</TableCell>
                         <TableCell className="text-right">{formatNumber(call.totalTokens)}</TableCell>
                         <TableCell className="text-right">{formatDuration(call.durationMs)}</TableCell>
                         <TableCell className="text-right">

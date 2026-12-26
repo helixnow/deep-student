@@ -5,6 +5,7 @@
  * 遵循 简洁风格设计：极简、大留白、精致排版
  */
 
+import { callerName } from './callerName';
 import { useRefreshOnReturn } from '@/hooks/useRefreshOnReturn';
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import {
@@ -57,13 +58,6 @@ const TOOLTIP_CONTENT_STYLE: React.CSSProperties = {
   fontSize: '12px',
   boxShadow: '0 8px 24px -6px hsl(var(--foreground) / 0.12)',
   padding: '8px 12px',
-};
-
-// 调用方显示名称映射（通过 i18n）
-const getCallerDisplayName = (callerType: string, t: (key: string) => string): string => {
-  const key = `callerTypes.${callerType}`;
-  const translated = t(key);
-  return translated !== key ? translated : callerType;
 };
 
 // 格式化模型名称
@@ -463,22 +457,8 @@ const CallerDistribution: React.FC<{ data: CallerTypeSummary[] }> = ({ data }) =
     return [...data]
       .sort((a, b) => Number(b.requestCount) - Number(a.requestCount))
       .map((c, i) => {
-        const localized = c.callerType ? getCallerDisplayName(c.callerType, t) : '';
-        const hasLocalized =
-          Boolean(c.callerType) &&
-          Boolean(localized) &&
-          localized !== c.callerType &&
-          localized !== `callerTypes.${c.callerType}` &&
-          localized !== `llm_usage:callerTypes.${c.callerType}`;
-        const name = hasLocalized
-          ? localized
-          : c.displayName === '文本嵌入'
-            ? getCallerDisplayName('embedding', t)
-            : c.displayName === '其他'
-              ? getCallerDisplayName('other', t)
-              : c.displayName || localized;
         return {
-          name,
+          name: callerName(c, t),
           value: Number(c.requestCount),
           percent: formatPercentage(Number(c.requestCount), total),
           fill: CHART_COLORS[i % CHART_COLORS.length],

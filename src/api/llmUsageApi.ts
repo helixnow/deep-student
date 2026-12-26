@@ -1,130 +1,70 @@
 import { invoke } from '@tauri-apps/api/core';
+import { computePromptCacheMetrics, sanitizeNonNegativeTokens } from '@/utils/promptCacheMetrics';
+import type * as Storage from '../../contracts/ipc/generated/F3-storage';
 
-export interface UsageTrendPoint {
-  timeLabel: string;
-  timestamp: number;
-  totalTokens: number;
-  promptTokens: number;
-  completionTokens: number;
-  requestCount: number;
-  cachedTokens?: number;
-  cacheWriteTokens?: number;
-  estimatedCostUsd?: number;
-  successRate?: number;
-}
-
-export interface ModelSummary {
-  modelId: string;
-  requestCount: number;
-  totalTokens: number;
-  promptTokens: number;
-  completionTokens: number;
-  cachedTokens?: number;
-  cacheWriteTokens?: number;
-  estimatedCostUsd?: number;
-  percentage?: number;
-  avgTokensPerRequest?: number;
-}
-
-export interface CallerTypeSummary {
-  callerType: string;
-  displayName: string;
-  requestCount: number;
-  promptTokens?: number;
-  totalTokens: number;
-  cachedTokens?: number;
-  cacheWriteTokens?: number;
-  estimatedCostUsd?: number;
-  percentage?: number;
-}
-
-export type CallerType =
-  | 'chat_v2'
-  | 'translation'
-  | 'anki'
-  | 'analysis'
-  | 'exam_sheet'
-  | 'memory'
-  | 'vfs_indexing'
-  | 'embedding'
-  | 'reranker'
-  | 'voice_input'
-  | 'media_transcription'
-  | { other: string };
-
-export interface DailySummary {
-  date: string;
-  callerType?: CallerType | null;
-  modelId?: string | null;
-  requestCount: number;
-  successCount: number;
-  errorCount: number;
-  totalPromptTokens: number;
-  totalCompletionTokens: number;
-  totalTokens: number;
-  totalReasoningTokens?: number | null;
-  totalCachedTokens?: number | null;
-  totalEstimatedCostUsd?: number | null;
-  avgDurationMs?: number | null;
-}
-
-export interface UsageSummary {
-  startDate: string;
-  endDate: string;
-  totalRequests: number;
-  successRequests: number;
-  errorRequests: number;
-  totalPromptTokens: number;
-  totalCompletionTokens: number;
-  totalTokens: number;
-  totalReasoningTokens?: number;
-  totalCachedTokens?: number;
-  totalCacheWriteTokens?: number;
-  totalEstimatedCostUsd?: number;
-  avgTokensPerRequest?: number;
-  avgDurationMs?: number;
-  byCallerType?: CallerTypeSummary[];
-  byModel?: ModelSummary[];
-  trendPoints?: UsageTrendPoint[];
-}
-
-export interface UsageRecord {
-  id: string;
-  callerType: string;
-  callerId?: string;
-  variantId?: string;
-  runId?: string;
-  modelId: string;
-  configId?: string;
-  providerId?: string;
-  adapter?: string;
-  tokenSource?: string;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  reasoningTokens?: number;
-  cachedTokens?: number;
-  /** Omitted means unmeasured; an explicit 0 is a measured no-write result. */
-  cacheWriteTokens?: number;
-  estimatedCostUsd?: number;
-  durationMs?: number;
-  success: boolean;
-  errorMessage?: string;
-  createdAt: string;
-}
-
+export type CallerType = Storage.CallerType;
+export type DailySummary = Storage.DailySummary;
+export type ModelSummary = Storage.ModelSummary;
+export type SessionUsageSummary = Storage.SessionUsageSummary;
+export type UsageTrendPoint = Storage.UsageTrendPoint;
 export type TimeGranularity = 'hour' | 'day' | 'week' | 'month';
 
-/** ★ 1.2 会话级用量汇总 */
-export interface SessionUsageSummary {
-  sessionId: string;
-  requestCount: number;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  cachedTokens?: number;
-  cacheWriteTokens?: number;
-  estimatedCostUsd?: number;
+type WithCallerKey<T> = Omit<T, 'callerType'> & { callerType: string };
+export type CallerTypeSummary = WithCallerKey<Storage.CallerTypeSummary> & {
+  completionTokens?: number | null;
+  customLabel?: string;
+  /** Merged groups keep the sum of per-source cache denominators, or null for incomplete data. */
+  effectivePromptTokens?: number | null;
+};
+export type UsageRecord = WithCallerKey<Storage.UsageRecord>;
+export type UsageSummary = Omit<Storage.UsageSummary, 'byCallerType'> & { byCallerType?: CallerTypeSummary[] };
+
+// The charts and recent calls share flat translation keys. Older hosts may already send a string.
+function withCallerKey<T extends { callerType: CallerType | string }>(row: T): WithCallerKey<T> {
+  const key = typeof row.callerType === 'string' ? row.callerType : `other:${row.callerType.other}`;
+  const isEssay = key === 'other:essay' || key === 'other:essay_grading' || key === 'essay_grading';
+  const callerType = isEssay ? 'essay' : key.startsWith('other:') ? 'other' : key;
+  return { ...row, callerType };
+}
+
+function cacheDenominator(row: CallerTypeSummary): number | null {
+  if (row.effectivePromptTokens !== undefined) return row.effectivePromptTokens;
+  const prompt = sanitizeNonNegativeTokens(row.promptTokens);
+  const cached = sanitizeNonNegativeTokens(row.cachedTokens);
+  if (prompt === undefined || cached === undefined || (prompt < cached && row.cacheWriteTokens == null)) return null;
+  // With measured counts, a zero denominator contributes zero to the group.
+  return computePromptCacheMetrics(prompt, cached, row.cacheWriteTokens)?.effectivePromptTokens ?? 0;
+}
+
+// The host groups by the stored caller string before mapping extensions to { other }.
+function callerSummaries(rows: Storage.CallerTypeSummary[]): CallerTypeSummary[] {
+  const groups = new Map<string, CallerTypeSummary>();
+  for (const raw of rows) {
+    const row: CallerTypeSummary = withCallerKey(raw);
+    const label = row.displayName?.trim();
+    if (row.callerType === 'other' && label && label !== '其他' && label.toLowerCase() !== 'other') {
+      row.customLabel = label;
+    }
+    const key = row.customLabel ? `other:${row.customLabel}` : row.callerType;
+    const group = groups.get(key);
+    if (!group) {
+      groups.set(key, row);
+      continue;
+    }
+
+    group.requestCount += row.requestCount;
+    group.totalTokens += row.totalTokens;
+    // A source that excludes cached tokens from its prompt must be normalized before summing.
+    const current = cacheDenominator(group);
+    const next = cacheDenominator(row);
+    group.effectivePromptTokens = current == null || next == null ? null : current + next;
+    for (const field of ['promptTokens', 'completionTokens', 'cachedTokens', 'cacheWriteTokens', 'estimatedCostUsd'] as const) {
+      const value = row[field];
+      if (value != null) group[field] = (group[field] ?? 0) + value;
+    }
+    delete group.percentage;
+  }
+  return [...groups.values()];
 }
 
 export const LlmUsageApi = {
@@ -135,17 +75,19 @@ export const LlmUsageApi = {
     invoke<ModelSummary[]>('llm_usage_by_model', { startDate, endDate }),
 
   getByCaller: (startDate: string, endDate: string): Promise<CallerTypeSummary[]> =>
-    invoke<CallerTypeSummary[]>('llm_usage_by_caller', { startDate, endDate }),
+    invoke<Storage.CallerTypeSummary[]>('llm_usage_by_caller', { startDate, endDate }).then(callerSummaries),
 
-  getSummary: (startDate?: string, endDate?: string): Promise<UsageSummary> =>
-    invoke<UsageSummary>('llm_usage_summary', { startDate, endDate }),
+  getSummary: async (startDate?: string, endDate?: string): Promise<UsageSummary> => {
+    const summary = await invoke<Storage.UsageSummary>('llm_usage_summary', { startDate, endDate });
+    return { ...summary, byCallerType: summary.byCallerType ? callerSummaries(summary.byCallerType) : undefined };
+  },
 
   /** ★ 1.2 会话级累计用量（token + 费用） */
   getSessionSummary: (sessionId: string): Promise<SessionUsageSummary> =>
     invoke<SessionUsageSummary>('llm_usage_session_summary', { sessionId }),
 
   getRecent: (limit?: number): Promise<UsageRecord[]> =>
-    invoke<UsageRecord[]>('llm_usage_recent', { limit }),
+    invoke<Storage.UsageRecord[]>('llm_usage_recent', { limit }).then(rows => rows.map(withCallerKey)),
 
   getDaily: (startDate: string, endDate: string): Promise<DailySummary[]> =>
     invoke<DailySummary[]>('llm_usage_daily', { startDate, endDate }),
