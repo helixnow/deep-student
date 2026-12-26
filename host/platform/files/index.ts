@@ -202,6 +202,19 @@ interface Target {
   readonly boundary: ParsedPath | null;
 }
 
+async function openCheckedFile(target: Target, operation: 'openRead' | 'openFile', mode: OpenFileMode, unixMode = 0o666) {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(target.abs, OPEN_FLAGS[mode], unixMode);
+    const info = await handle.stat();
+    if (info.isDirectory()) throw Object.assign(new Error('Is a directory'), { code: 'EISDIR' });
+    return { handle, size: info.size };
+  } catch (error) {
+    await handle?.close().catch(() => undefined);
+    throw toFileError(operation, target.input, error);
+  }
+}
+
 export interface NodeFilesOptions {
   readonly roots: readonly FileRoot[];
   /**
@@ -449,16 +462,7 @@ export function createNodeFiles(options: NodeFilesOptions): FilesService {
         nonNegativeInteger(options.end, 'end', 'openRead', target.input);
         const chunkSize = options.chunkSize ?? DEFAULT_CHUNK;
         if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) throw new FileError('Other', 'openRead', target.input, `chunkSize must be a positive integer, got ${chunkSize}`);
-        let handle: FileHandle;
-        try {
-          handle = await open(target.abs, 'r');
-          if ((await handle.stat()).isDirectory()) {
-            await handle.close();
-            throw Object.assign(new Error('Is a directory'), { code: 'EISDIR' });
-          }
-        } catch (error) {
-          throw toFileError('openRead', target.input, error);
-        }
+        const { handle } = await openCheckedFile(target, 'openRead', 'read');
         let position = options.start ?? 0;
         const end = options.end;
         let closed = false;
@@ -545,20 +549,8 @@ export function createNodeFiles(options: NodeFilesOptions): FilesService {
         const target = await confine(resolve(path, 'openFile'), 'openFile', true);
         const mode = options.mode ?? 'read';
         if (mode !== 'read' && mode !== 'readWrite') await ensureParent(target, 'openFile', options.createParents);
-        let handle: FileHandle;
-        try {
-          handle = await open(target.abs, OPEN_FLAGS[mode], options.unixMode ?? 0o666);
-        } catch (error) {
-          throw toFileError('openFile', target.input, error);
-        }
-        try {
-          const info = await handle.stat();
-          if (info.isDirectory()) throw Object.assign(new Error('Is a directory'), { code: 'EISDIR' });
-          return randomAccessFile(handle, target.input, mode, info.size);
-        } catch (error) {
-          await handle.close().catch(() => undefined);
-          throw toFileError('openFile', target.input, error);
-        }
+        const { handle, size } = await openCheckedFile(target, 'openFile', mode, options.unixMode);
+        return randomAccessFile(handle, target.input, mode, size);
       },
 
       async stat(path, options = {}) {
